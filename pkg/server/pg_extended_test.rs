@@ -4413,7 +4413,7 @@ fn pg_scalar_13() {
     let unsigned_metadata = unsigned_mysql(&mut mysql);
     let m = query(
         &mut socket,
-        "SELECT a,b,c,d,e FROM public.pg_scalar_13 ORDER BY a",
+        "SELECT a,b,c,d,e FROM public.pg_scalar_13 ORDER BY a NULLS FIRST",
     );
     assert_eq!(
         m.iter().map(|m| m.0).collect::<Vec<_>>(),

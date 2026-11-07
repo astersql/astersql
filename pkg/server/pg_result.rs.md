@@ -41,7 +41,7 @@
 
 核心输入是拥有所有权的 `QueryResult`：`columns` 给出协议可见列名和 MySQL 风格后备类型，`native_types` 保存未被 MySQL wire 截断的原始类型，`rows` 保存 `Value`，`state.affected_rows` 参与完成标签。`pg_type` 的设计不变量是元数据决定 OID，NULL 或某一行的实际值不能改变列类型；`pkg/server/pg_types_test.rs::missing_original_metadata_is_explicitly_unsupported` 验证缺失原生元数据会显式失败。
 
-`CatalogColumnType` 的 230..=241 只在 PG 目录提供者与本编码器之间流通；`pkg/server/pg_catalog.rs` 为目录列选择这些码，`pg_result.rs` 再映射到真实 PostgreSQL OID。注释明确这些码避开原生 MySQL JSON 245 与 DECIMAL 246，不能扩散到共享引擎或 MySQL 协议映射。
+`CatalogColumnType` 的私有编号在 PG 目录提供者与本编码器之间流通。`pkg/server/pg_catalog.rs` 为目录列选择编号，`pg_result.rs` 再映射到真实 PostgreSQL OID。`regproc` 使用内部编号 217，对外仍为 OID 24。原生 DECIMAL 的编号 246 保留给 PostgreSQL numeric 1700。
 
 输出 `Vec<(u8, Vec<u8>)>` 完全拥有消息体。`encode_formats` 不缓存、不修改输入，也不读 `response_lifecycle`/`result_set`；生命周期完成和写耗时由 `pg_conn.rs`、`pg_extended.rs` 的调用层处理。
 

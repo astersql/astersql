@@ -442,12 +442,11 @@ fn count(n: usize) -> io::Result<i16> {
 fn length(n: usize) -> io::Result<i32> {
     i32::try_from(n).map_err(|_| invalid("PostgreSQL result field exceeds maximum length"))
 }
-// Codes 230..242 are unused by native MySQL types, including JSON (245)
-// and DECIMAL (246). They belong exclusively to PG catalog providers. Shared engine
-// NativeType inference and MySQL column/protocol mappings never use them.
+// Private PG catalog codes must be distinct from native engine type codes.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum CatalogColumnType {
+    Regproc = 217, // Native DECIMAL already uses 246.
     // Only NULL (all-IN) mode arrays are exposed by the bounded pg_proc provider.
     NameArray = 218,
     InternalCharArray = 219,
@@ -467,11 +466,11 @@ pub(crate) enum CatalogColumnType {
     PgNodeTree = 243,
     Varchar = 244,
     YesOrNo = 245,
-    Regproc = 246,
 }
 impl CatalogColumnType {
     fn from_code(code: u8) -> Option<Self> {
         Some(match code {
+            217 => Self::Regproc,
             218 => Self::NameArray,
             219 => Self::InternalCharArray,
             230 => Self::InternalChar,
@@ -490,7 +489,6 @@ impl CatalogColumnType {
             243 => Self::PgNodeTree,
             244 => Self::Varchar,
             245 => Self::YesOrNo,
-            246 => Self::Regproc,
             _ => return None,
         })
     }

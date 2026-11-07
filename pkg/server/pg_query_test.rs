@@ -843,7 +843,7 @@ fn postgres_create_table_simple_query() {
 }
 #[test]
 fn simple_query_roundtrip() {
-    let (domain, _) = astersql_session::runtime::CreateUnbootstrappedRootSessionForTest().unwrap();
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
     let driver = Arc::new(ConcreteSessionDriver::new_for_test(
         domain.clone(),
         BootstrapAuthMode::InsecureRootOnly,
@@ -853,7 +853,7 @@ fn simple_query_roundtrip() {
     let service = PgService::start(
         listener,
         driver,
-        Arc::new(CanonicalConnectionDomain::new(domain)),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
         false,
     )
     .unwrap();
@@ -861,7 +861,11 @@ fn simple_query_roundtrip() {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let body = [196610u32.to_be_bytes().as_slice(), b"user\0root\0\0"].concat();
+    let body = [
+        196610u32.to_be_bytes().as_slice(),
+        b"user\0root\0database\0test\0\0",
+    ]
+    .concat();
     socket
         .write_all(&((body.len() + 4) as u32).to_be_bytes())
         .unwrap();
@@ -897,12 +901,20 @@ fn simple_query_roundtrip() {
             "current_catalog"
         };
         assert!(result[0].1[2..].starts_with(&[label.as_bytes(), b"\0"].concat()));
+        let field = &result[0].1[2 + label.len() + 1..];
+        assert_eq!(&field[6..10], &19u32.to_be_bytes());
+        assert_eq!(&field[10..12], &64i16.to_be_bytes());
     }
     let startup_sql = "SELECT round(extract(epoch from pg_postmaster_start_time() at time zone 'UTC')) as startup_time";
     let startup_result = query(&mut socket, startup_sql);
     assert_eq!(
         startup_result.iter().map(|m| m.0).collect::<Vec<_>>(),
-        b"TDCZ"
+        b"TDCZ",
+        "{:?}",
+        startup_result
+            .iter()
+            .map(|(_, body)| String::from_utf8_lossy(body))
+            .collect::<Vec<_>>()
     );
     assert!(startup_result[0].1[2..].starts_with(b"startup_time\0"));
     let type_offset = 2 + b"startup_time\0".len() + 6;
@@ -921,6 +933,18 @@ fn simple_query_roundtrip() {
         .as_secs();
     assert!(timestamp <= now + 1 && timestamp + 60 >= now);
     assert_eq!(query(&mut socket, startup_sql)[1], startup_result[1]);
+    // The database catalog requires owners for the native bootstrap databases.
+    for name in ["test", "mysql", "sys"] {
+        if domain
+            .info_schema()
+            .AllSchemas()
+            .iter()
+            .any(|schema| schema.name.original == name)
+        {
+            let sql = format!("ALTER DATABASE {name} OWNER TO root");
+            assert_eq!(query(&mut socket, &sql)[0].0, b'C', "{sql}");
+        }
+    }
     for sql in [
         "select L.transactionid::varchar::bigint as transaction_id from pg_catalog.pg_locks L where L.transactionid is not null order by pg_catalog.age(L.transactionid) desc limit 1",
         "select N.oid::bigint as id, datname as name, D.description, datistemplate as is_template, datallowconn as allow_connections, pg_catalog.pg_get_userbyid(N.datdba) as \"owner\" from pg_catalog.pg_database N left join pg_catalog.pg_shdescription D on N.oid = D.objoid order by case when datname = pg_catalog.current_database() then -1::bigint else N.oid::bigint end",
@@ -958,7 +982,12 @@ fn simple_query_roundtrip() {
         query(&mut socket, "  ; "),
         vec![(b'I', vec![]), (b'Z', b"I".to_vec())]
     );
-    let multiple = query(&mut socket, "DELETE FROM public.t; SELECT 1");
+    // Query blocks support ordinary DML and SELECT. A DDL mixture must
+    // still reject the whole input before the DELETE can take effect.
+    let multiple = query(
+        &mut socket,
+        "DELETE FROM public.t; CREATE TABLE public.extra (id INT)",
+    );
     assert_eq!(multiple.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
     assert!(multiple[0].1.windows(5).any(|w| w == b"0A000"));
     assert_eq!(
@@ -1018,6 +1047,7 @@ fn simple_query_roundtrip() {
     send(&mut other, b'X', b"");
     send(&mut socket, b'X', b"");
     service.close();
+    domain.close();
 }
 
 #[test]
