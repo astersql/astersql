@@ -2045,6 +2045,10 @@ impl CatalogQuery {
             work: std::cell::Cell::new(0),
         };
         let rows = self.execute_select(&mut execution, true)?;
+        #[cfg(test)]
+        crate::pg_catalog_test::pause_before_catalog_result(&execution.database);
+        // Final row assembly can finish after the last in-flight cancel check.
+        check_catalog_cancel(cancel)?;
         Ok(QueryResult {
             catalog_column_origins: metadata.catalog_column_origins,
             column_origins: metadata.column_origins,

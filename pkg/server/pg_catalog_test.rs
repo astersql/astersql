@@ -29391,3 +29391,358 @@ fn cat14_42() {
         send(socket, b'X', &[]);
     }
 }
+
+const CANCEL_CATALOG_DB: &str = "cat14_43_db";
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct CatalogResultBarrier {
+    entered: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+static CATALOG_RESULT_BARRIER: std::sync::Mutex<Option<CatalogResultBarrier>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn pause_before_catalog_result(database: &str) {
+    if database == CANCEL_CATALOG_DB {
+        let barrier = CATALOG_RESULT_BARRIER.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            // If the test unwinds, dropping the sender also releases the worker.
+            if barrier.entered.send(()).is_ok() {
+                let _ = barrier.resume.recv();
+            }
+        }
+    }
+}
+
+#[test]
+fn cat14_43() {
+    const CATALOG: &str = "WITH anchor AS (SELECT oid AS id FROM pg_catalog.pg_class WHERE relname='cat14_43_t') SELECT id, NULL::oid AS absent FROM anchor";
+    const TABLE: &str = "SELECT id FROM public.cat14_43_t";
+    const UPDATE: &str = "UPDATE public.cat14_43_t SET id=11";
+
+    #[track_caller]
+    fn success(socket: &mut TcpStream, sql: &str, status: u8) -> Vec<(u8, Vec<u8>)> {
+        let messages = query(socket, sql);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{sql}: {messages:?}");
+        assert_eq!(messages.last(), Some(&(b'Z', vec![status])), "{sql}");
+        messages
+    }
+
+    #[track_caller]
+    fn error(message: (u8, Vec<u8>), state: &str) {
+        assert_eq!(message.0, b'E', "unexpected response tag");
+        let fields = String::from_utf8_lossy(&message.1);
+        assert!(
+            fields.split('\0').any(|field| field == format!("C{state}")),
+            "{fields:?}"
+        );
+    }
+
+    fn sync(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        until_ready(socket)
+    }
+
+    fn description(format: i16) -> (u8, Vec<u8>) {
+        let mut body = vec![0, 2];
+        for name in [b"id\0".as_slice(), b"absent\0"] {
+            body.extend(name);
+            body.extend([0; 6]); // No origin for these CTE output columns.
+            body.extend(26u32.to_be_bytes());
+            body.extend(4i16.to_be_bytes());
+            body.extend((-1i32).to_be_bytes());
+            body.extend(format.to_be_bytes());
+        }
+        (b'T', body)
+    }
+
+    fn parse(socket: &mut TcpStream, name: &[u8], sql: &str) {
+        send(socket, b'P', &[name, sql.as_bytes(), b"\0\0\0"].concat());
+    }
+
+    fn bind_catalog(socket: &mut TcpStream, format: i16) {
+        send(
+            socket,
+            b'B',
+            &[
+                b"probe\0catalog\0\0\0\0\0\0\x01".as_slice(),
+                &format.to_be_bytes(),
+            ]
+            .concat(),
+        );
+        send(socket, b'D', b"Pprobe\0");
+        send(socket, b'H', &[]);
+        assert_eq!(read(socket), (b'2', vec![]));
+        assert_eq!(read(socket), description(format));
+    }
+
+    fn send_cancel(address: std::net::SocketAddr, backend_key: &[u8; 8]) {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(CANCEL_TIMEOUT)).unwrap();
+        socket.write_all(&16u32.to_be_bytes()).unwrap();
+        socket.write_all(&80877102u32.to_be_bytes()).unwrap();
+        socket.write_all(backend_key).unwrap();
+        // The CancelRequest connection closes only after the registry lookup.
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    }
+
+    fn arm() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, wait_for_entry) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut barrier = CATALOG_RESULT_BARRIER.lock().unwrap();
+        assert!(barrier.is_none());
+        *barrier = Some(CatalogResultBarrier { entered, resume });
+        (wait_for_entry, release)
+    }
+
+    #[track_caller]
+    fn assert_value(socket: &mut TcpStream, sql: &str, value: &str, status: u8) {
+        let messages = success(socket, sql, status);
+        assert_eq!(
+            messages.iter().filter(|m| m.0 == b'D').collect::<Vec<_>>(),
+            [&(b'D', row(&[Some(value)]))],
+            "{sql}"
+        );
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute("CREATE DATABASE cat14_43_db").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let cleanup = Cleanup(|| {
+        CATALOG_RESULT_BARRIER.lock().unwrap().take();
+        service.close();
+        let database = native.execute("DROP DATABASE cat14_43_db");
+        let reader = native.execute("DROP USER IF EXISTS 'cat14_43_reader'@'%'");
+        let owner = native.execute("DROP USER IF EXISTS 'cat14_43_owner'@'%'");
+        domain.close();
+        if !std::thread::panicking() {
+            database.unwrap();
+            reader.unwrap();
+            owner.unwrap();
+            assert_eq!(service.resource_counts(), (0, 0, 0));
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+
+    let connect = |user: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(CANCEL_TIMEOUT)).unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0{CANCEL_CATALOG_DB}\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let messages = until_ready(&mut socket);
+        assert!(!messages.iter().any(|m| m.0 == b'E'));
+        assert_eq!(messages.last(), Some(&(b'Z', vec![b'I'])));
+        let key: [u8; 8] = messages
+            .into_iter()
+            .find(|m| m.0 == b'K')
+            .unwrap()
+            .1
+            .try_into()
+            .ok()
+            .expect("PG 3.0 BackendKeyData length");
+        success(&mut socket, "SET search_path=public,pg_catalog", b'I');
+        (socket, key)
+    };
+    let (mut admin, _) = connect("root");
+    success(&mut admin, "CREATE ROLE cat14_43_owner LOGIN", b'I');
+    success(&mut admin, "CREATE ROLE cat14_43_reader LOGIN", b'I');
+    success(&mut admin, "ALTER SCHEMA public OWNER TO root", b'I');
+    native
+        .execute("GRANT CREATE,INSERT,UPDATE,SELECT ON cat14_43_db.* TO 'cat14_43_owner'@'%'")
+        .unwrap();
+    success(
+        &mut admin,
+        "GRANT USAGE,CREATE ON SCHEMA public TO cat14_43_owner",
+        b'I',
+    );
+    success(
+        &mut admin,
+        "GRANT USAGE ON SCHEMA public TO cat14_43_reader",
+        b'I',
+    );
+
+    let (mut owner, owner_key) = connect("cat14_43_owner");
+    let (mut reader, reader_key) = connect("cat14_43_reader");
+    success(
+        &mut owner,
+        "CREATE TABLE public.cat14_43_t(id integer)",
+        b'I',
+    );
+    success(&mut owner, "INSERT INTO public.cat14_43_t VALUES (7)", b'I');
+    let table = domain
+        .info_schema()
+        .TableByName(
+            &astersql_infoschema::CiString::new(CANCEL_CATALOG_DB),
+            &astersql_infoschema::CiString::new("cat14_43_t"),
+        )
+        .unwrap();
+    let oid = crate::pg_oid::table_oid(table.Meta().id).unwrap();
+    let text = row(&[Some(&oid.to_string()), None]);
+    let binary = [
+        b"\0\x02\0\0\0\x04".as_slice(),
+        &oid.to_be_bytes(),
+        &(-1i32).to_be_bytes(),
+    ]
+    .concat();
+    let command = (b'C', b"SELECT 1\0".to_vec());
+    let idle = (b'Z', vec![b'I']);
+
+    let denied = query(&mut reader, TABLE);
+    assert_eq!(denied.len(), 2);
+    error(denied[0].clone(), "42501");
+    assert_eq!(denied[1], idle);
+    println!("cat14_43_sql {CATALOG}");
+    for (role, socket, key) in [
+        ("owner", &mut owner, owner_key),
+        ("reader", &mut reader, reader_key),
+    ] {
+        let pid = u32::from_be_bytes(key[..4].try_into().unwrap());
+        parse(socket, b"catalog\0", CATALOG);
+        send(socket, b'D', b"Scatalog\0");
+        assert_eq!(
+            sync(socket),
+            [
+                (b'1', vec![]),
+                (b't', vec![0, 0]),
+                description(0),
+                idle.clone()
+            ]
+        );
+
+        // An idle request must not taint either the next Q or the next Execute.
+        send_cancel(address, &key);
+        assert_eq!(
+            query(socket, CATALOG),
+            [
+                description(0),
+                (b'D', text.clone()),
+                command.clone(),
+                idle.clone()
+            ]
+        );
+        for format in [0, 1] {
+            send_cancel(address, &key);
+            bind_catalog(socket, format);
+            send(socket, b'E', b"probe\0\0\0\0\0");
+            let expected = if format == 0 { &text } else { &binary };
+            assert_eq!(
+                sync(socket),
+                [(b'D', expected.clone()), command.clone(), idle.clone()]
+            );
+        }
+
+        for explicit in [false, true] {
+            for format in [None, Some(0), Some(1)] {
+                if explicit {
+                    success(socket, "BEGIN", b'T');
+                }
+                let preceding_write = role == "owner" && format.is_some();
+                if preceding_write {
+                    parse(socket, b"update\0", UPDATE);
+                    send(socket, b'B', b"write\0update\0\0\0\0\0\0\0");
+                    send(socket, b'E', b"write\0\0\0\0\0");
+                    send(socket, b'H', &[]);
+                    assert_eq!(read(socket), (b'1', vec![]));
+                    assert_eq!(read(socket), (b'2', vec![]));
+                    assert_eq!(read(socket), (b'C', b"UPDATE 1\0".to_vec()));
+                }
+                if let Some(format) = format {
+                    bind_catalog(socket, format);
+                }
+
+                let (entered, resume) = arm();
+                if format.is_some() {
+                    send(socket, b'E', b"probe\0\0\0\0\x01");
+                } else {
+                    send(socket, b'Q', &[CATALOG.as_bytes(), b"\0"].concat());
+                }
+                entered.recv_timeout(CANCEL_TIMEOUT).unwrap();
+                assert!(service.executing_for_test(pid));
+                assert_value(&mut admin, TABLE, "7", b'I');
+                send_cancel(address, &key);
+                resume.send(()).unwrap();
+
+                let status = if explicit { b'E' } else { b'I' };
+                error(read(socket), "57014");
+                if format.is_some() {
+                    // This complete pipeline is sent before Sync and must be discarded.
+                    parse(socket, b"skipped\0", "SELECT 1");
+                    send(socket, b'B', b"skip\0skipped\0\0\0\0\0\0\0");
+                    send(socket, b'E', b"skip\0\0\0\0\0");
+                    assert_eq!(sync(socket), [(b'Z', vec![status])]);
+                    // An explicit block can retain named portals after Sync.
+                    send(socket, b'C', b"Pprobe\0");
+                    assert_eq!(sync(socket), [(b'3', vec![]), (b'Z', vec![status])]);
+                    if preceding_write {
+                        send(socket, b'C', b"Supdate\0");
+                        assert_eq!(sync(socket), [(b'3', vec![]), (b'Z', vec![status])]);
+                    }
+                } else {
+                    assert_eq!(read(socket), (b'Z', vec![status]));
+                }
+                if explicit {
+                    let failed = query(socket, "SELECT 1");
+                    assert_eq!(failed.len(), 2);
+                    error(failed[0].clone(), "25P02");
+                    assert_eq!(failed[1], (b'Z', vec![b'E']));
+                    assert_eq!(sync(socket), [(b'Z', vec![b'E'])]);
+                    success(socket, "ROLLBACK", b'I');
+                }
+                assert_value(socket, "SELECT 1", "1", b'I');
+                assert_value(&mut admin, TABLE, "7", b'I');
+                // Reuse the same named statement after recovery. A canceled
+                // Execute must never populate a portal with a successful result.
+                bind_catalog(socket, format.unwrap_or(0));
+                send(socket, b'E', b"probe\0\0\0\0\0");
+                let expected = if format == Some(1) { &binary } else { &text };
+                send(socket, b'C', b"Pprobe\0");
+                assert_eq!(
+                    sync(socket),
+                    [
+                        (b'D', expected.clone()),
+                        command.clone(),
+                        (b'3', vec![]),
+                        idle.clone()
+                    ]
+                );
+                println!(
+                    "cat14_43_result {role} explicit={explicit} format={format:?} oid={oid} absent=NULL SQLSTATE=57014 Ready={}",
+                    char::from(status)
+                );
+            }
+        }
+        send(socket, b'C', b"Scatalog\0");
+        assert_eq!(sync(socket), [(b'3', vec![]), idle.clone()]);
+    }
+    for mut socket in [owner, reader, admin] {
+        send(&mut socket, b'X', &[]);
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    }
+    drop(cleanup);
+}
