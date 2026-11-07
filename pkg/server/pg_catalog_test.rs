@@ -1791,24 +1791,16 @@ fn pg_introspection_columns_live() {
         .split("```")
         .next()
         .unwrap();
-    let unavailable_owner = query(&mut socket, &types_template.replace("$1", "11"));
-    assert!(
-        unavailable_owner
-            .iter()
-            .any(|m| m.0 == b'E' && m.1.windows(7).any(|w| w == b"C0A000\0")),
-        "type owner facts are unavailable, not SQL NULL: {unavailable_owner:?}"
-    );
-    // Retain sorted nonempty builtin and empty user-namespace coverage without
-    // claiming that the complete owner-bearing client template is supported.
-    let supported_types = types_template.replace(
-        ",\n       pg_catalog.pg_get_userbyid(T.typowner) as \"owner\"",
-        "",
-    );
-    let types = query(&mut socket, &supported_types.replace("$1", "11"));
+    let types = query(&mut socket, &types_template.replace("$1", "11"));
     assert_eq!(
         types[0].0, b'T',
-        "supported builtin identity projection: {types:?}"
+        "complete builtin type template: {types:?}"
     );
+    let type_columns = columns(&types[0].1);
+    assert_eq!(type_columns.len(), 12);
+    assert_eq!(type_columns.last(), Some(&("owner".into(), 19)));
+    // A fresh catalog registers the bootstrapping root as the builtin type owner.
+    let owner_field = row(&[Some("root")]);
     let mut previous = 0u32;
     for (_, body) in types.iter().filter(|(tag, _)| *tag == b'D') {
         let length = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
@@ -1820,12 +1812,16 @@ fn pg_introspection_columns_live() {
             id > previous,
             "ORDER BY 1 must sort projected type OID: {types:?}"
         );
+        assert!(
+            body.ends_with(&owner_field[2..]),
+            "builtin type {id} must expose its registered owner"
+        );
         previous = id;
     }
     assert!(previous > 0, "builtin types must be real nonempty rows");
     let types = query(
         &mut socket,
-        &supported_types.replace("$1", &namespace.to_string()),
+        &types_template.replace("$1", &namespace.to_string()),
     );
     assert_eq!(types[0].0, b'T', "{types:?}");
     assert_eq!(types.iter().filter(|(tag, _)| *tag == b'D').count(), 0);
