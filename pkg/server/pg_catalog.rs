@@ -148,6 +148,8 @@ fn standard_column_type(slot: usize) -> u8 {
 fn tables_identifier(slot: usize) -> bool {
     matches!(slot, 0 | 1 | 2 | 4 | 6 | 7 | 8)
 }
+// Private transport code for the (int2, int4) expansion record.
+const EXPANDED_INDEX_KEY: u8 = 220;
 // Preserve the existing public CTE projection bound independently of provider slots.
 const MAX_CATALOG_CTE_COLUMNS: usize = 24;
 const MAX_CATALOG_ROWS: usize = 16_384;
@@ -804,6 +806,7 @@ impl CatalogQuery {
             }
         }
         self.select.projections = expanded;
+        self.order_cartesian_joins()?;
         for index in 0..self.select.unions.len() {
             let mut query = self.nested(self.select.unions[index].1.clone());
             query.bind()?;
@@ -851,6 +854,107 @@ impl CatalogQuery {
         }
         self.validate()
     }
+    // For a connected list of inner cross joins, evaluate qualified equality
+    // predicates as soon as their input relations are present. Keep other WHERE
+    // predicates in place. This avoids materializing a Cartesian product before
+    // filtering catalog keys, without increasing the row or comparison budgets.
+    fn order_cartesian_joins(&mut self) -> ParseResult<()> {
+        let Some(filter) = &self.select.filter else {
+            return Ok(());
+        };
+        if self.select.joins.len() < 2
+            || !self.select.joins.iter().any(|join| {
+                join.relation.name == "generate_series" && join.relation.function.is_some()
+            })
+            || self
+                .select
+                .joins
+                .iter()
+                .any(|join| join.left || join.natural || join.on != Expr::Boolean(true))
+            || self.relations().any(|relation| {
+                relation.function.as_ref().is_some_and(|function| {
+                    relation.name != "generate_series" || !constant_series(&function.expr)
+                })
+            })
+        {
+            return Ok(());
+        }
+        let relations: Vec<_> = self.relations().cloned().collect();
+        let aliases: std::collections::HashMap<_, _> = relations
+            .iter()
+            .enumerate()
+            .map(|(i, relation)| (relation.alias.as_str(), 1u16 << i))
+            .collect();
+        if aliases.len() != relations.len() {
+            return Ok(());
+        }
+        let mut terms = Vec::new();
+        catalog_conjuncts(filter, &mut terms);
+        let mut predicates = Vec::new();
+        for term in terms {
+            let mask = match term {
+                Expr::Equal(left, right) => catalog_equality_inputs(left, &aliases)
+                    .zip(catalog_equality_inputs(right, &aliases))
+                    .map_or(0, |(left, right)| left | right),
+                _ => 0,
+            };
+            if mask != 0 {
+                self.expr_type(term)?;
+            }
+            predicates.push((mask, term.clone()));
+        }
+        let mut seen = 0;
+        let mut order = Vec::with_capacity(relations.len());
+        for _ in &relations {
+            let next = (0..relations.len())
+                .filter(|i| seen & (1 << i) == 0)
+                .filter_map(|i| {
+                    let bit = 1 << i;
+                    let ready = |mask: u16| mask & bit != 0 && mask & !(seen | bit) == 0;
+                    let connected = predicates
+                        .iter()
+                        .any(|(mask, _)| ready(*mask) && mask & seen != 0);
+                    (seen == 0 || connected).then(|| {
+                        let score = predicates.iter().filter(|(mask, _)| ready(*mask)).count();
+                        (score, std::cmp::Reverse(i))
+                    })
+                })
+                .max();
+            let Some((_, std::cmp::Reverse(i))) = next else {
+                return Ok(());
+            };
+            seen |= 1 << i;
+            order.push(i);
+        }
+        let mut seen = 1 << order[0];
+        let mut joins = Vec::new();
+        for &i in &order[1..] {
+            let bit = 1 << i;
+            seen |= bit;
+            let mut on = None;
+            predicates.retain(|(mask, term)| {
+                if mask & bit != 0 && mask & !seen == 0 {
+                    and_catalog_term(&mut on, term.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            joins.push(pg_catalog_query::Join {
+                left: false,
+                natural: false,
+                relation: relations[i].clone(),
+                on: on.expect("connected join has a predicate"),
+            });
+        }
+        self.select.from = relations[order[0]].clone();
+        self.select.joins = joins;
+        self.select.filter = predicates.into_iter().fold(None, |mut filter, (_, term)| {
+            and_catalog_term(&mut filter, term);
+            filter
+        });
+        Ok(())
+    }
     fn validate(&self) -> ParseResult<()> {
         let mut aliases = std::collections::HashSet::new();
         for (index, relation) in self.relations().enumerate() {
@@ -867,10 +971,13 @@ impl CatalogQuery {
                     scope.select.from.function = None;
                 }
                 scope.expr_type(&function.expr)?;
-                if index != 0 && relation.name == "generate_series" {
+                if index != 0
+                    && relation.name == "generate_series"
+                    && !constant_series(&function.expr)
+                {
                     return Err((
                         "0A000",
-                        "catalog generate_series requires a base source".into(),
+                        "catalog joined generate_series requires int4 constants".into(),
                     ));
                 }
                 if function.ordinality && relation.name != "unnest" {
@@ -918,6 +1025,7 @@ impl CatalogQuery {
                         | "pg_foreign_data_wrapper"
                         | "pg_collation"
                         | "pg_opfamily"
+                        | "pg_settings"
                         | "pg_am"
                         | "pg_amop"
                         | "pg_amproc"
@@ -974,16 +1082,16 @@ impl CatalogQuery {
                     "native transaction age is only available for ordering".into(),
                 ));
             }
-            if let Expr::Call(path, args) = &projection.expr {
-                if matches!(
+            if let Some((input, _)) = expand_index_key(&projection.expr) {
+                reject_nested_catalog_srf(input)?;
+            } else if let Expr::Call(path, args) = &projection.expr
+                && matches!(
                     path.last().map(String::as_str),
                     Some("unnest" | "pg_partition_ancestors")
-                ) {
-                    for arg in args {
-                        reject_nested_catalog_srf(arg)?;
-                    }
-                } else {
-                    reject_nested_catalog_srf(&projection.expr)?;
+                )
+            {
+                for arg in args {
+                    reject_nested_catalog_srf(arg)?;
                 }
             } else {
                 reject_nested_catalog_srf(&projection.expr)?;
@@ -1672,7 +1780,32 @@ impl CatalogQuery {
                     },
                 ))
             }
+            Expr::RecordField(record, field) => {
+                if self.expr_type(record)?.0 != EXPANDED_INDEX_KEY {
+                    return Err((
+                        "42809",
+                        "catalog field selection requires a supported record".into(),
+                    ));
+                }
+                match field.as_str() {
+                    "x" => Ok((2, 0)),
+                    "n" => Ok((3, 0)),
+                    _ => Err(("42703", format!("catalog record has no field {field}"))),
+                }
+            }
             Expr::Call(path, args) => {
+                if let Some((input, _)) = expand_index_key(expr) {
+                    return if self.expr_type(input)?.0
+                        == crate::pg_result::CatalogColumnType::Int2Vector as u8
+                    {
+                        Ok((EXPANDED_INDEX_KEY, 0))
+                    } else {
+                        Err((
+                            "42883",
+                            "_pg_expandarray requires a catalog int2vector".into(),
+                        ))
+                    };
+                }
                 let name = match path.as_slice() {
                     [name] => name.as_str(),
                     [catalog, name] if catalog == "pg_catalog" => name.as_str(),
@@ -2032,8 +2165,14 @@ impl CatalogQuery {
                 if self.expr_type(condition)?.0 != 1 {
                     return Err(("0A000", "unsupported CASE condition".into()));
                 }
-                let yes_type = self.expr_type(yes)?;
-                let no_type = self.expr_type(no)?;
+                // Integer constants choose the PostgreSQL int4 type in CASE,
+                // while explicitly typed branches retain their resolved types.
+                let branch_type = |branch: &Expr| match branch {
+                    Expr::Integer(value) if i32::try_from(*value).is_ok() => Ok((3, 0)),
+                    _ => self.expr_type(branch),
+                };
+                let yes_type = branch_type(yes)?;
+                let no_type = branch_type(no)?;
                 if matches!(**yes, Expr::Null) {
                     return Ok(no_type);
                 }
@@ -2108,7 +2247,15 @@ impl CatalogQuery {
                 },
                 postgresql_text_oid: None,
                 postgresql_array_element: None,
-                postgresql_record_fields: None,
+                postgresql_record_fields: (code == EXPANDED_INDEX_KEY).then(|| {
+                    [21, 23]
+                        .into_iter()
+                        .map(|oid| astersql_session::runtime::PostgreSQLRecordField {
+                            oid,
+                            fields: None,
+                        })
+                        .collect()
+                }),
             })
             .collect();
         // Catalog statement identity belongs to the PG statement name, not an
@@ -2185,7 +2332,7 @@ impl CatalogQuery {
         // compact row slots used internally by the catalog evaluator.
         let local_slot = slot % CATALOG_ROW_WIDTH;
         let attribute = match (relation.name.as_str(), local_slot) {
-            ("pg_namespace", 1) | ("pg_class", 1) | ("pg_description", 2) => {
+            ("pg_namespace", 1) | ("pg_class", 1) | ("pg_description", 2) | ("pg_settings", _) => {
                 SYSTEM_CATALOG_ATTRIBUTES
                     .iter()
                     .find(|column| column.relation == relation.name && column.slot == local_slot)?
@@ -2543,7 +2690,7 @@ impl CatalogQuery {
             }))
         };
         let literal = |expr: &Expr| match expr {
-            Expr::Text(_) | Expr::Integer(_) | Expr::Null => true,
+            Expr::Text(_) | Expr::Integer(_) | Expr::Null | Expr::Parameter(_) => true,
             Expr::TypedLiteral(inner, _, _) => matches!(
                 inner.as_ref(),
                 Expr::Text(_) | Expr::Integer(_) | Expr::Null
@@ -2603,8 +2750,13 @@ impl CatalogQuery {
         let mut providers = Vec::new();
         for relation in self.relations() {
             check_catalog_cancel(execution.cancel)?;
-            if relation.function.is_some() {
-                providers.push(std::sync::Arc::new(Vec::new()));
+            if let Some(function) = &relation.function {
+                if relation.name == "generate_series" && !providers.is_empty() {
+                    let rows = self.series_rows(self, &function.expr, &[], execution)?;
+                    providers.push(execution.materialize(rows)?);
+                } else {
+                    providers.push(std::sync::Arc::new(Vec::new()));
+                }
             } else if let Some(id) = relation.cte_id {
                 providers.push(execution.ctes.borrow()[&id].clone());
             } else {
@@ -2669,7 +2821,9 @@ impl CatalogQuery {
                 check_catalog_cancel(execution.cancel)?;
                 let mut matched = false;
                 let lateral;
-                let right = if let Some(function) = &join.relation.function {
+                let right = if let Some(function) = &join.relation.function
+                    && join.relation.name != "generate_series"
+                {
                     let mut input_scope = self.clone();
                     input_scope.select.joins.truncate(index);
                     let values = match &function.expr {
@@ -3808,6 +3962,10 @@ impl CatalogQuery {
             | "pg_publication"
             | "pg_publication_rel"
             | "pg_publication_namespace" => Vec::new(),
+            "pg_settings" => vec![vec![
+                Value::Text("max_index_keys".into()),
+                Value::Text(astersql_parser_mysql::r#const::MaxKeyParts.to_string()),
+            ]],
             "pg_am" => vec![
                 // pg_am.dat in PostgreSQL 18 defines the adapter's supported
                 // logical table method. No other method is inferred from native storage.
@@ -4150,9 +4308,15 @@ impl CatalogQuery {
                 row[3] = Value::Signed(i64::from(column.type_oid));
                 row[4] = Value::Signed(-1);
                 row[5] = Value::Signed(0);
-                for slot in [6, 8] {
-                    row[slot] = Value::Text("true".into());
-                }
+                row[6] = Value::Text((column.relation != "pg_settings").to_string());
+                row[8] = Value::Text("true".into());
+                let (collation, length) = match column.type_oid {
+                    19 => (950, 64), // name uses the C collation.
+                    25 => (100, -1), // text uses the database default collation.
+                    _ => unreachable!("registered system column type"),
+                };
+                row[15] = Value::Signed(collation);
+                row[16] = Value::Signed(length);
                 for slot in [7, 12] {
                     row[slot] = Value::Text("false".into());
                 }
@@ -4834,6 +4998,21 @@ impl CatalogQuery {
                     })?,
                 ),
                 _ => unreachable!("validated catalog arithmetic"),
+            },
+            Expr::RecordField(record, field) => match evaluate(record)? {
+                Value::Null => Value::Null,
+                Value::Text(record) => {
+                    let (value, ordinal) = record[1..record.len() - 1]
+                        .split_once(',')
+                        .expect("validated key record");
+                    let field = if field == "x" { value } else { ordinal };
+                    if field.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Signed(field.parse().expect("validated key record field"))
+                    }
+                }
+                _ => unreachable!("validated catalog record"),
             },
             Expr::Subscript(input, index) => {
                 let code = self.expr_type(input).expect("validated array").0;
@@ -6551,6 +6730,23 @@ impl CatalogQuery {
             let mut arrays = Vec::new();
             let mut count = 1;
             for projection in &self.select.projections {
+                if let Some((input, field)) = expand_index_key(&projection.expr) {
+                    let mut values = numeric_array_values(&self.evaluate(input, &row, execution)?)?;
+                    for (index, value) in values.iter_mut().enumerate() {
+                        let ordinal = index as i64 + 1;
+                        *value = match field {
+                            Some("x") => continue,
+                            Some("n") => Value::Signed(ordinal),
+                            _ => match value {
+                                Value::Signed(key) => Value::Text(format!("({key},{ordinal})")),
+                                Value::Null => Value::Text(format!("(,{ordinal})")),
+                                _ => unreachable!("validated int2vector"),
+                            },
+                        };
+                    }
+                    arrays.push(Some(values));
+                    continue;
+                }
                 if let Expr::Call(path, args) = &projection.expr {
                     match path.last().map(String::as_str) {
                         Some("unnest") => {
@@ -6645,9 +6841,64 @@ impl CatalogQuery {
     }
 }
 
+fn catalog_conjuncts<'a>(expr: &'a Expr, terms: &mut Vec<&'a Expr>) {
+    if let Expr::And(left, right) = expr {
+        catalog_conjuncts(left, terms);
+        catalog_conjuncts(right, terms);
+    } else {
+        terms.push(expr);
+    }
+}
+
+fn catalog_equality_inputs(
+    expr: &Expr,
+    aliases: &std::collections::HashMap<&str, u16>,
+) -> Option<u16> {
+    match expr {
+        Expr::Column(path) if path.len() == 2 => aliases.get(path[0].as_str()).copied(),
+        Expr::Subscript(array, index) => Some(
+            catalog_equality_inputs(array, aliases)? | catalog_equality_inputs(index, aliases)?,
+        ),
+        Expr::Text(_) | Expr::Integer(_) | Expr::Parameter(_) => Some(0),
+        _ => None,
+    }
+}
+
+fn and_catalog_term(conjunction: &mut Option<Expr>, term: Expr) {
+    *conjunction = Some(match conjunction.take() {
+        Some(previous) => Expr::And(Box::new(previous), Box::new(term)),
+        None => term,
+    });
+}
+
+fn constant_series(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call(_, args)
+        if matches!(args.as_slice(), [Expr::Integer(start), Expr::Integer(end)]
+            if i32::try_from(*start).is_ok() && i32::try_from(*end).is_ok()))
+}
+
+fn expand_index_key(expr: &Expr) -> Option<(&Expr, Option<&str>)> {
+    let (call, field) = match expr {
+        Expr::RecordField(call, field) => (call.as_ref(), Some(field.as_str())),
+        _ => (expr, None),
+    };
+    match call {
+        Expr::Call(path, args)
+            if matches!(path.as_slice(), [schema, name]
+            if schema == "information_schema" && name == "_pg_expandarray") =>
+        {
+            let [input] = args.as_slice() else {
+                return None;
+            };
+            Some((input, field))
+        }
+        _ => None,
+    }
+}
+
 fn reject_nested_catalog_srf(expr: &Expr) -> ParseResult<()> {
     visit_expr(&mut expr.clone(), &mut |expr| {
-        if matches!(expr, Expr::Call(path, _) if matches!(path.last().map(String::as_str), Some("unnest" | "pg_partition_ancestors" | "generate_series")))
+        if matches!(expr, Expr::Call(path, _) if matches!(path.last().map(String::as_str), Some("unnest" | "pg_partition_ancestors" | "generate_series" | "_pg_expandarray")))
         {
             return Err((
                 "0A000",
@@ -6764,9 +7015,10 @@ fn append_catalog_aggregate(output: &mut String, value: &str) -> ConnResult<()> 
 fn has_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::ArrayAgg(_, _) => true,
-        Expr::Cast(e, _) | Expr::TypedLiteral(e, _, _) | Expr::ArrayUnnest { input: e, .. } => {
-            has_aggregate(e)
-        }
+        Expr::Cast(e, _)
+        | Expr::RecordField(e, _)
+        | Expr::TypedLiteral(e, _, _)
+        | Expr::ArrayUnnest { input: e, .. } => has_aggregate(e),
         Expr::Subscript(a, b) | Expr::Arithmetic(a, _, b) => has_aggregate(a) || has_aggregate(b),
         Expr::Call(path, args) => {
             path.last().is_some_and(|name| name == "string_agg") || args.iter().any(has_aggregate)
@@ -6793,7 +7045,7 @@ fn ungrouped_column(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) => true,
         Expr::ArrayAgg(_, _) | Expr::ScalarSubquery(_) => false,
-        Expr::ArrayUnnest { input, .. } => ungrouped_column(input),
+        Expr::ArrayUnnest { input, .. } | Expr::RecordField(input, _) => ungrouped_column(input),
         Expr::Cast(e, _) | Expr::TypedLiteral(e, _, _) => ungrouped_column(e),
         Expr::Subscript(a, b) | Expr::Arithmetic(a, _, b) => {
             ungrouped_column(a) || ungrouped_column(b)
@@ -6994,6 +7246,7 @@ fn visit_expr<E>(
     match expr {
         Expr::TypedLiteral(e, _, _)
         | Expr::Cast(e, _)
+        | Expr::RecordField(e, _)
         | Expr::Not(e)
         | Expr::IsNull(e)
         | Expr::NotNull(e)
@@ -7061,9 +7314,11 @@ fn contains_age(expr: &Expr) -> bool {
         Expr::Call(path, args) => {
             path.last().is_some_and(|name| name == "age") || args.iter().any(contains_age)
         }
-        Expr::Cast(inner, _) | Expr::NotNull(inner) | Expr::IsNull(inner) | Expr::Not(inner) => {
-            contains_age(inner)
-        }
+        Expr::Cast(inner, _)
+        | Expr::RecordField(inner, _)
+        | Expr::NotNull(inner)
+        | Expr::IsNull(inner)
+        | Expr::Not(inner) => contains_age(inner),
         Expr::In(inner, values) => contains_age(inner) || values.iter().any(contains_age),
         Expr::InSubquery(inner, _) => contains_age(inner),
         Expr::ArrayUnnest {
@@ -7100,6 +7355,34 @@ struct SystemCatalogAttribute {
     type_oid: u32,
 }
 const SYSTEM_CATALOG_ATTRIBUTES: &[SystemCatalogAttribute] = &[
+    SystemCatalogAttribute {
+        relation: "pg_settings",
+        slot: 0,
+        attribute: 1,
+        name: "name",
+        type_oid: 25,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_settings",
+        slot: 1,
+        attribute: 2,
+        name: "setting",
+        type_oid: 25,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_attribute",
+        slot: 2,
+        attribute: 2,
+        name: "attname",
+        type_oid: 19,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_constraint",
+        slot: 1,
+        attribute: 2,
+        name: "conname",
+        type_oid: 19,
+    },
     SystemCatalogAttribute {
         relation: "pg_namespace",
         slot: 1,
@@ -7178,6 +7461,9 @@ pub(crate) fn class_rows(
     let mut rows: Vec<_> = crate::pg_oid::SYSTEM_RELATIONS
         .iter()
         .map(|(name, oid)| {
+            if *name == "pg_settings" {
+                return class_row(*oid, name, 11, "v");
+            }
             let mut row = class_row(*oid, name, 11, "r");
             // These registered catalog tables use the supported logical heap method.
             row[15] = Value::Signed(HEAP_ACCESS_METHOD);
@@ -7763,6 +8049,8 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_class", "relpersistence") => (7, internal_char),
         ("pg_class", "relispartition") => (8, 1),
         ("pg_class", "relpartbound") => (25, crate::pg_result::CatalogColumnType::PgNodeTree as u8),
+        ("pg_settings", "name") => (0, 253),
+        ("pg_settings", "setting") => (1, 253),
         ("pg_am", "oid") => (0, oid),
         ("pg_am", "amname") => (1, crate::pg_result::CatalogColumnType::Name as u8),
         ("pg_am", "amtype") => (3, internal_char),

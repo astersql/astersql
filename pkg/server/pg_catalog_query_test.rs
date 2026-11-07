@@ -559,7 +559,7 @@ fn catalog_datagrip_scalar_and_lateral_bounds() {
     ] {
         assert_eq!(parse(&sql).unwrap_err().0, "0A000", "{sql}");
     }
-    let sql = "SELECT oid FROM pg_namespace CROSS JOIN generate_series(1,2) g";
+    let sql = "SELECT oid FROM pg_namespace CROSS JOIN generate_series(1,oid) g";
     assert_eq!(CatalogQuery::parse(sql).unwrap_err().0, "0A000", "{sql}");
 }
 
@@ -593,10 +593,17 @@ fn pg09_23_catalog_ownership() {
         let select = parse(sql).unwrap().unwrap();
         assert_eq!(select.from.name, "pg_namespace");
         assert_eq!(select.joins[0].relation.name, "generate_series");
+        assert!(CatalogQuery::parse(sql).unwrap().is_some(), "{sql}");
+    }
+    for sql in [
+        "SELECT n.oid FROM pg_namespace n CROSS JOIN pg_catalog.generate_series(1,n.oid) AS g",
+        "SELECT n.oid FROM pg_namespace n CROSS JOIN generate_series(1,n.oid) AS g",
+        "SELECT n.oid FROM pg_namespace n CROSS JOIN generate_series(2147483648,2147483649) AS g",
+    ] {
         let (state, message) = CatalogQuery::parse(sql).unwrap_err();
         assert_eq!(state, "0A000", "{sql}");
         assert_eq!(
-            message, "catalog generate_series requires a base source",
+            message, "catalog joined generate_series requires int4 constants",
             "{sql}"
         );
     }

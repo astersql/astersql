@@ -1,0 +1,945 @@
+CALL PK empty database
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+ROWS 0 STATE IDLE
+CALL FK empty database
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+ROWS 0 STATE IDLE
+CALL PK created
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+ROWS 2 STATE IDLE
+CALL FK created
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL PK no keys
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+ROWS 0 STATE IDLE
+CALL FK no keys
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL PK catalog=[null]
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+ROWS 2 STATE IDLE
+CALL FK catalog=[null]
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL PK catalog=[]
+COLUMN 1 TABLE_CAT jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 3 TABLE_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 4 COLUMN_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/0/-1 source=0/0 format=0 base=..
+COLUMN 6 PK_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+ROWS 0 STATE IDLE
+CALL FK catalog=[]
+COLUMN 1 PKTABLE_CAT jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 3 PKTABLE_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 4 PKCOLUMN_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 5 FKTABLE_CAT jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 7 FKTABLE_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 8 FKCOLUMN_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 9 KEY_SEQ jdbc=5/int2 pg=21/0/-1 source=0/0 format=0 base=..
+COLUMN 10 UPDATE_RULE jdbc=5/int2 pg=21/0/-1 source=0/0 format=0 base=..
+COLUMN 11 DELETE_RULE jdbc=5/int2 pg=21/0/-1 source=0/0 format=0 base=..
+COLUMN 12 FK_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 13 PK_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 14 DEFERRABILITY jdbc=5/int2 pg=21/0/-1 source=0/0 format=0 base=..
+ROWS 0 STATE IDLE
+CALL PK catalog=[wrong_catalog]
+COLUMN 1 TABLE_CAT jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 3 TABLE_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 4 COLUMN_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/0/-1 source=0/0 format=0 base=..
+COLUMN 6 PK_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+ROWS 0 STATE IDLE
+CALL FK catalog=[wrong_catalog]
+COLUMN 1 PKTABLE_CAT jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 3 PKTABLE_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 4 PKCOLUMN_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 5 FKTABLE_CAT jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 7 FKTABLE_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 8 FKCOLUMN_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 9 KEY_SEQ jdbc=5/int2 pg=21/0/-1 source=0/0 format=0 base=..
+COLUMN 10 UPDATE_RULE jdbc=5/int2 pg=21/0/-1 source=0/0 format=0 base=..
+COLUMN 11 DELETE_RULE jdbc=5/int2 pg=21/0/-1 source=0/0 format=0 base=..
+COLUMN 12 FK_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 13 PK_NAME jdbc=12/varchar pg=1043/0/-1 source=0/0 format=0 base=..
+COLUMN 14 DEFERRABILITY jdbc=5/int2 pg=21/0/-1 source=0/0 format=0 base=..
+ROWS 0 STATE IDLE
+CALL PK schema NULL
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+ROWS 2 STATE IDLE
+CALL FK schema NULL
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL PK table NULL
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 4 java.lang.String=[id] false [id] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_probe_pkey] false [jdbc_probe_pkey] false
+ROWS 3 STATE IDLE
+CALL FK table NULL
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL PK schema=[]
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+ROWS 0 STATE IDLE
+CALL FK schema=[]
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL PK schema=[pub%]
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+ROWS 0 STATE IDLE
+CALL FK schema=[pub%]
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL PK exact=[]
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+ROWS 0 STATE IDLE
+CALL FK exact=[]
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL PK exact=[jdbc%]
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+ROWS 0 STATE IDLE
+CALL FK exact=[jdbc%]
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL PK exact=[jdbc_____]
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+ROWS 0 STATE IDLE
+CALL FK exact=[jdbc_____]
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL PK exact=[JDBC_PARENT]
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+ROWS 0 STATE IDLE
+CALL FK exact=[JDBC_PARENT]
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL PK no grants hide=false
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+ROWS 2 STATE IDLE
+CALL FK no grants hide=false
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL PK no grants hide=true
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+ROWS 2 STATE IDLE
+CALL FK no grants hide=true
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=0 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL PK granted
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+ROWS 2 STATE IDLE
+CALL FK granted
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL PK revoked
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+ROWS 2 STATE IDLE
+CALL FK revoked
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL FK altered
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL FK dropped
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL FK recreated
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[b] false [b] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[b] false [b] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc_parent] false [jdbc_parent] false
+VALUE 4 java.lang.String=[a] false [a] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc_probe] false [jdbc_probe] false
+VALUE 8 java.lang.String=[a] false [a] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[0] false [0] false
+VALUE 11 java.lang.Integer=[2] false [2] false
+VALUE 12 java.lang.String=[jdbc_probe_fk] false [jdbc_probe_fk] false
+VALUE 13 java.lang.String=[jdbc_parent_pk] false [jdbc_parent_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+CALL PK dotted table
+COLUMN 1 TABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 TABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 TABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 COLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 6 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc.dot] false [jdbc.dot] false
+VALUE 4 java.lang.String=[other] false [other] false
+VALUE 5 java.lang.Integer=[1] false [1] false
+VALUE 6 java.lang.String=[jdbc_dot_pk] false [jdbc_dot_pk] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc.dot] false [jdbc.dot] false
+VALUE 4 java.lang.String=[Mixed_Case] false [Mixed_Case] false
+VALUE 5 java.lang.Integer=[2] false [2] false
+VALUE 6 java.lang.String=[jdbc_dot_pk] false [jdbc_dot_pk] false
+ROWS 2 STATE IDLE
+CALL FK dotted table without FK
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+ROWS 0 STATE IDLE
+CALL FK dotted composite FK
+COLUMN 1 PKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 2 PKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 3 PKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 4 PKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 5 FKTABLE_CAT jdbc=12/name pg=19/64/-1 source=0/0 format=0 base=..
+COLUMN 6 FKTABLE_SCHEM jdbc=12/name pg=19/64/-1 source=2615/2 format=0 base=pg_catalog.pg_namespace.nspname
+COLUMN 7 FKTABLE_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 8 FKCOLUMN_NAME jdbc=12/name pg=19/64/-1 source=1249/2 format=0 base=pg_catalog.pg_attribute.attname
+COLUMN 9 KEY_SEQ jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 10 UPDATE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 11 DELETE_RULE jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+COLUMN 12 FK_NAME jdbc=12/name pg=19/64/-1 source=2606/2 format=0 base=pg_catalog.pg_constraint.conname
+COLUMN 13 PK_NAME jdbc=12/name pg=19/64/-1 source=1259/2 format=0 base=pg_catalog.pg_class.relname
+COLUMN 14 DEFERRABILITY jdbc=4/int4 pg=23/4/-1 source=0/0 format=1 base=..
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc.dot] false [jdbc.dot] false
+VALUE 4 java.lang.String=[other] false [other] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc.dot.child] false [jdbc.dot.child] false
+VALUE 8 java.lang.String=[right_key] false [right_key] false
+VALUE 9 java.lang.Integer=[1] false [1] false
+VALUE 10 java.lang.Integer=[1] false [1] false
+VALUE 11 java.lang.Integer=[0] false [0] false
+VALUE 12 java.lang.String=[jdbc_dot_fk] false [jdbc_dot_fk] false
+VALUE 13 java.lang.String=[jdbc_dot_pk] false [jdbc_dot_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+VALUE 1 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 2 java.lang.String=[public] false [public] false
+VALUE 3 java.lang.String=[jdbc.dot] false [jdbc.dot] false
+VALUE 4 java.lang.String=[Mixed_Case] false [Mixed_Case] false
+VALUE 5 java.lang.String=[cat14_55_catalog] false [cat14_55_catalog] false
+VALUE 6 java.lang.String=[public] false [public] false
+VALUE 7 java.lang.String=[jdbc.dot.child] false [jdbc.dot.child] false
+VALUE 8 java.lang.String=[left_key] false [left_key] false
+VALUE 9 java.lang.Integer=[2] false [2] false
+VALUE 10 java.lang.Integer=[1] false [1] false
+VALUE 11 java.lang.Integer=[0] false [0] false
+VALUE 12 java.lang.String=[jdbc_dot_fk] false [jdbc_dot_fk] false
+VALUE 13 java.lang.String=[jdbc_dot_pk] false [jdbc_dot_pk] false
+VALUE 14 java.lang.Integer=[7] false [7] false
+ROWS 2 STATE IDLE
+SQLSTATE 42P01 STATE FAILED
+SQLSTATE 25P02 STATE FAILED
+RECOVERY 1 IDLE

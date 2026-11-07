@@ -1265,6 +1265,7 @@ pub const PG_SYSTEM_RELATIONS: &[(&str, u32)] = &[
     ("pg_index", 2610),
     ("pg_language", 2612),
     ("pg_namespace", 2615),
+    ("pg_settings", 12104),
     ("pg_description", 2609),
     ("pg_depend", 2608),
     ("pg_database", 1262),

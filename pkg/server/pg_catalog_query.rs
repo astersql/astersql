@@ -33,6 +33,7 @@ pub(crate) enum Expr {
     Cast(Box<Expr>, CastType),
     Arithmetic(Box<Expr>, char, Box<Expr>),
     Subscript(Box<Expr>, Box<Expr>),
+    RecordField(Box<Expr>, String),
     Equal(Box<Expr>, Box<Expr>),
     Regex(Box<Expr>, Box<Expr>),
     Like(Box<Expr>, Box<Expr>),
@@ -789,6 +790,11 @@ impl Parser {
         };
         let mut casts = 0;
         loop {
+            if self.symbol('.') {
+                self.predicate_budget()?;
+                expr = Expr::RecordField(Box::new(expr), self.identifier()?);
+                continue;
+            }
             if self.symbol('[') {
                 self.predicate_budget()?;
                 let index = self.expr()?;
@@ -1338,6 +1344,7 @@ fn label(expr: &Expr) -> String {
     match expr {
         Expr::Column(path) | Expr::Call(path, _) => path.last().unwrap().clone(),
         Expr::RowNumber { .. } => "row_number".into(),
+        Expr::RecordField(_, field) => field.clone(),
         Expr::Cast(expr, _) | Expr::Subscript(expr, _) => label(expr),
         Expr::ScalarSubquery(query) if query.projections.len() == 1 => {
             query.projections[0].name.clone()

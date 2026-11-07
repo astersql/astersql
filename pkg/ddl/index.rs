@@ -395,7 +395,7 @@ pub fn build_index_columns(
     columnar: ColumnarIndexType,
 ) -> Result<(Vec<IndexColumn>, bool), IndexError> {
     // MySQL 兼容限制：一个索引最多 16 个键列。
-    const MAX_KEY_PARTS: usize = 16;
+    use astersql_parser_mysql::r#const::MaxKeyParts as MAX_KEY_PARTS;
     if specifications.len() > MAX_KEY_PARTS {
         return Err(IndexError::TooManyKeyParts {
             actual: specifications.len(),
