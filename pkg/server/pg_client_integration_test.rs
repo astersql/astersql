@@ -311,6 +311,81 @@ fn cat14_53() {
 }
 
 #[test]
+fn cat14_54() {
+    const BOOT: &str = "cat14_54_boot";
+    const SOURCE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/cat14_54/JdbcColumns.java"
+    );
+    let library = std::env::var_os("PG_JDBC_42_7_8")
+        .map(std::path::PathBuf::from)
+        .expect("PG_JDBC_42_7_8 must point to the official PostgreSQL JDBC 42.7.8 JAR");
+    assert!(library.is_file(), "missing PostgreSQL JDBC 42.7.8 JAR");
+    let java = std::env::var_os("PG_JAVA").unwrap_or_else(|| "java".into());
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let address = server.postgres_listener_addr().unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native.execute("CREATE DATABASE cat14_54_boot").unwrap();
+        for phase in ["setup", "workflow"] {
+            if phase == "workflow" {
+                // The native planner also checks the owner's backing DDL grants.
+                native.execute("GRANT CREATE,DROP,ALTER,SELECT ON cat14_54_catalog.* TO 'cat14_54_owner'@'%'").unwrap();
+            }
+            let output = jdbc_source_command(&java, &library, std::path::Path::new(SOURCE))
+                .args(["127.0.0.1", &address.port().to_string(), BOOT, phase])
+                .output()
+                .expect("Java 17 or newer is required for the JDBC catalog regression");
+            let stdout = String::from_utf8(output.stdout).expect("JDBC UTF-8 evidence");
+            if std::env::var_os("CAT14_54_TRACE").is_some() || !output.status.success() {
+                println!("{stdout}");
+            }
+            assert!(
+                output.status.success(),
+                "JDBC {phase} exit={:?}
+{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if phase == "workflow" {
+                let actual = stdout
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("EVIDENCE "));
+                let expected = include_str!("testdata/cat14_54/postgresql18.snapshot").lines();
+                let mut actual = actual.enumerate();
+                for line in expected {
+                    let (number, got) = actual.next().expect("JDBC evidence ended early");
+                    assert_eq!(got, line, "JDBC evidence line {}", number + 1);
+                }
+                assert!(actual.next().is_none(), "unexpected trailing JDBC evidence");
+                println!("JDBC column values and descriptions match PostgreSQL");
+            }
+        }
+    }));
+    server.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cat14_54_catalog",
+        "DROP DATABASE IF EXISTS cat14_54_boot",
+        "DROP USER IF EXISTS 'cat14_54_reader'@'%'",
+        "DROP USER IF EXISTS 'cat14_54_owner'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    for result in cleanup {
+        result.unwrap();
+    }
+    assert!(TcpStream::connect(address).is_err());
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
 fn cat14_52() {
     const BOOT: &str = "cat14_52_boot";
     const SCRIPT: &str = concat!(

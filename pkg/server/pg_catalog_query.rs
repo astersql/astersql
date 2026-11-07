@@ -47,6 +47,11 @@ pub(crate) enum Expr {
     InSubquery(Box<Expr>, Box<Select>),
     ScalarSubquery(Box<Select>),
     ArrayAgg(Box<Expr>, Vec<Ordering>),
+    RowNumber {
+        partition: Vec<String>,
+        order: Vec<String>,
+        descending: bool,
+    },
     TypedLiteral(Box<Expr>, u8, usize),
     Not(Box<Expr>),
     IsNull(Box<Expr>),
@@ -121,6 +126,7 @@ pub(crate) struct Ordering {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cte {
     pub(crate) id: usize,
+    pub(crate) derived: bool,
     pub(crate) query: Select,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -880,29 +886,33 @@ impl Parser {
             self.require_symbol(')')?;
             self.word("as");
             let alias = self.identifier()?;
-            if query.from.name != scalar_relation().name
-                || !query.ctes.is_empty()
-                || !query.joins.is_empty()
-                || query.filter.is_some()
-                || query
-                    .projections
-                    .iter()
-                    .any(|p| !matches!(p.expr, Expr::Integer(_)))
-                || query.unions.iter().any(|(all, arm)| {
-                    !all || arm.from.name != scalar_relation().name
-                        || !arm.joins.is_empty()
-                        || arm.filter.is_some()
-                        || arm
-                            .projections
-                            .iter()
-                            .any(|p| !matches!(p.expr, Expr::Integer(_)))
-                })
+            if query.from.name == scalar_relation().name
+                && (!query.ctes.is_empty()
+                    || !query.joins.is_empty()
+                    || query.filter.is_some()
+                    || query
+                        .projections
+                        .iter()
+                        .any(|p| !matches!(p.expr, Expr::Integer(_)))
+                    || query.unions.iter().any(|(all, arm)| {
+                        !all || arm.from.name != scalar_relation().name
+                            || !arm.joins.is_empty()
+                            || arm.filter.is_some()
+                            || arm
+                                .projections
+                                .iter()
+                                .any(|p| !matches!(p.expr, Expr::Integer(_)))
+                    }))
             {
                 return Err(unsupported(
-                    "catalog derived relations require integer constant SELECTs",
+                    "constant catalog derived relations require integer SELECTs",
                 ));
             }
-            derived.push(Cte { id, query });
+            derived.push(Cte {
+                id,
+                derived: true,
+                query,
+            });
             return Ok(Relation {
                 name: alias.clone(),
                 alias,
@@ -1107,7 +1117,11 @@ impl Parser {
                     projection.name = alias;
                 }
                 self.cte_scope.push((name, id));
-                ctes.push(Cte { id, query });
+                ctes.push(Cte {
+                    id,
+                    derived: false,
+                    query,
+                });
                 if !self.symbol(',') {
                     break;
                 }
@@ -1180,6 +1194,29 @@ impl Parser {
             }
             let expr = if self.symbol('*') {
                 Expr::Column(vec!["*".into()])
+            } else if matches!(self.peek(), Some(Token::Word(name)) if name == "row_number")
+                && self.tokens.get(self.pos + 1) == Some(&Token::Symbol('('))
+            {
+                self.pos += 2;
+                self.require_symbol(')')?;
+                self.require_word("over")?;
+                self.require_symbol('(')?;
+                self.require_word("partition")?;
+                self.require_word("by")?;
+                let partition = self.path()?;
+                self.require_word("order")?;
+                self.require_word("by")?;
+                let order = self.path()?;
+                let descending = self.word("desc");
+                if !descending {
+                    self.word("asc");
+                }
+                self.require_symbol(')')?;
+                Expr::RowNumber {
+                    partition,
+                    order,
+                    descending,
+                }
             } else {
                 self.expr()?
             };
@@ -1300,6 +1337,7 @@ fn scalar_relation() -> Relation {
 fn label(expr: &Expr) -> String {
     match expr {
         Expr::Column(path) | Expr::Call(path, _) => path.last().unwrap().clone(),
+        Expr::RowNumber { .. } => "row_number".into(),
         Expr::Cast(expr, _) | Expr::Subscript(expr, _) => label(expr),
         Expr::ScalarSubquery(query) if query.projections.len() == 1 => {
             query.projections[0].name.clone()

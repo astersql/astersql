@@ -153,7 +153,14 @@ const MAX_CATALOG_CTE_COLUMNS: usize = 24;
 const MAX_CATALOG_ROWS: usize = 16_384;
 const MAX_CATALOG_JOIN_WORK: usize = 100_000;
 const MAX_CATALOG_AGGREGATE_BYTES: usize = 1024 * 1024;
-type CteColumns = std::collections::HashMap<usize, Vec<(String, u8, usize)>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MaterializedColumn {
+    name: String,
+    code: u8,
+    flags: usize,
+    catalog_origin: Option<(u32, i16)>,
+}
+type CteColumns = std::collections::HashMap<usize, Vec<MaterializedColumn>>;
 type CatalogRows = std::sync::Arc<Vec<Vec<Value>>>;
 
 // Shared across every CTE and subquery in one Execute. Provider rows, native
@@ -306,8 +313,11 @@ impl Execution<'_> {
         ))
     }
     fn comparison(&self) -> ConnResult<()> {
+        self.charge_work(1)
+    }
+    fn charge_work(&self, count: usize) -> ConnResult<()> {
         check_catalog_cancel(self.cancel)?;
-        let work = self.work.get() + 1;
+        let work = self.work.get() + count;
         if work > MAX_CATALOG_JOIN_WORK {
             return Err(catalog_work_limit());
         }
@@ -708,7 +718,15 @@ impl CatalogQuery {
                 .map(|p| {
                     query
                         .expr_type(&p.expr)
-                        .map(|(code, flags)| (p.name.clone(), code, flags))
+                        .map(|(code, flags)| MaterializedColumn {
+                            name: p.name.clone(),
+                            code,
+                            flags,
+                            catalog_origin: cte
+                                .derived
+                                .then(|| query.catalog_origin(&p.expr))
+                                .flatten(),
+                        })
                 })
                 .collect::<ParseResult<Vec<_>>>()?;
             self.cte_columns.insert(cte.id, fields);
@@ -936,6 +954,19 @@ impl CatalogQuery {
                 ));
             }
         }
+        if self
+            .select
+            .projections
+            .iter()
+            .filter(|p| matches!(p.expr, Expr::RowNumber { .. }))
+            .count()
+            > 1
+        {
+            return Err((
+                "0A000",
+                "catalog SELECT supports one row_number window".into(),
+            ));
+        }
         for projection in &self.select.projections {
             if contains_age(&projection.expr) {
                 return Err((
@@ -975,6 +1006,12 @@ impl CatalogQuery {
             let expr = self.order_expr(&order.expr)?;
             reject_nested_catalog_srf(expr)?;
             self.expr_type(expr)?;
+            if matches!(expr, Expr::RowNumber { .. }) {
+                return Err((
+                    "0A000",
+                    "order a catalog window from an outer SELECT".into(),
+                ));
+            }
             if has_aggregate(expr) {
                 return Err(("0A000", "catalog aggregate ordering is unsupported".into()));
             }
@@ -994,7 +1031,7 @@ impl CatalogQuery {
             .any(|p| has_aggregate(&p.expr))
         {
             for p in &self.select.projections {
-                if ungrouped_column(&p.expr) {
+                if ungrouped_column(&p.expr) || matches!(p.expr, Expr::RowNumber { .. }) {
                     return Err((
                         "42803",
                         "catalog aggregate contains an ungrouped column".into(),
@@ -1039,7 +1076,7 @@ impl CatalogQuery {
         if let Some(id) = relation.cte_id {
             Ok(self.cte_columns[&id]
                 .iter()
-                .map(|(name, _, _)| name.clone())
+                .map(|field| field.name.clone())
                 .collect())
         } else {
             Err((
@@ -1099,10 +1136,13 @@ impl CatalogQuery {
                 field
             } else if let Some(id) = relation.cte_id {
                 let fields = &self.cte_columns[&id];
-                let mut matches = fields.iter().enumerate().filter(|(_, (n, _, _))| n == name);
+                let mut matches = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| field.name == name);
                 let field = matches
                     .next()
-                    .map(|(slot, (_, code, flags))| (slot, *code, *flags));
+                    .map(|(slot, field)| (slot, field.code, field.flags));
                 if matches.next().is_some() {
                     return Err(("42702", "ambiguous CTE column".into()));
                 }
@@ -1436,6 +1476,15 @@ impl CatalogQuery {
     fn expr_type(&self, expr: &Expr) -> ParseResult<(u8, usize)> {
         match expr {
             Expr::Column(path) => self.column(path).map(|(_, code, flags)| (code, flags)),
+            Expr::RowNumber {
+                partition, order, ..
+            } => {
+                if !numeric_type(self.column(partition)?.1) || !numeric_type(self.column(order)?.1)
+                {
+                    return Err(("0A000", "catalog window keys must be integers".into()));
+                }
+                Ok((8, 0))
+            }
             Expr::Parameter(index) => catalog_parameter_type(self.parameter_oids[*index]),
             Expr::Null | Expr::Text(_) => Ok((253, 0)),
             Expr::TypedLiteral(_, code, flags) => Ok((*code, *flags)),
@@ -1468,12 +1517,12 @@ impl CatalogQuery {
             }
             Expr::Any(value, input) => {
                 let code = self.expr_type(input)?.0;
-                use crate::pg_result::CatalogColumnType::{InternalChar, InternalCharArray};
-                let element = if code == InternalCharArray as u8 {
-                    InternalChar as u8
-                } else {
-                    numeric_array_element(code)
-                        .ok_or_else(|| ("0A000", "unsupported catalog ANY array type".into()))?
+                use crate::pg_result::CatalogColumnType as Type;
+                let element = match code {
+                    c if c == Type::InternalCharArray as u8 => Type::InternalChar as u8,
+                    c if c == Type::NameArray as u8 => Type::Name as u8,
+                    _ => numeric_array_element(code)
+                        .ok_or_else(|| ("0A000", "unsupported catalog ANY array type".into()))?,
                 };
                 self.expr_type(&Expr::Equal(
                     value.clone(),
@@ -1721,6 +1770,18 @@ impl CatalogQuery {
                     ("unnest", [input]) => numeric_array_element(self.expr_type(input)?.0)
                         .map(|code| (code, 0))
                         .ok_or_else(|| ("0A000", "unnest requires a numeric catalog array".into())),
+                    ("nullif", [left, right]) => {
+                        let left_type = self.expr_type(left)?;
+                        let right_type = self.expr_type(right)?.0;
+                        if left_type.0 != right_type
+                            && !matches!(right, Expr::Null)
+                            && !matches!(left, Expr::Null)
+                            && !(textual_type(left_type.0) && textual_type(right_type))
+                        {
+                            return Err(("0A000", "incompatible catalog NULLIF types".into()));
+                        }
+                        Ok(left_type)
+                    }
                     ("current_database" | "current_catalog", []) => {
                         Ok((crate::pg_result::CatalogColumnType::Name as u8, 0))
                     }
@@ -2058,225 +2119,7 @@ impl CatalogQuery {
                 .select
                 .projections
                 .iter()
-                .map(|projection| {
-                    if !self.select.unions.is_empty() {
-                        return None;
-                    }
-                    let Expr::Column(path) = &projection.expr else {
-                        return None;
-                    };
-                    let (slot, _, _) = self.column(path).ok()?;
-                    let relation = self.relations().nth(slot / CATALOG_ROW_WIDTH)?;
-                    if relation.cte_id.is_some() {
-                        return None;
-                    }
-                    // These are PostgreSQL catalog attribute numbers, not the
-                    // compact row slots used internally by the catalog evaluator.
-                    let local_slot = slot % CATALOG_ROW_WIDTH;
-                    let attribute = match (relation.name.as_str(), local_slot) {
-                        ("pg_namespace", 1) | ("pg_class", 1) | ("pg_description", 2) => {
-                            SYSTEM_CATALOG_ATTRIBUTES
-                                .iter()
-                                .find(|column| {
-                                    column.relation == relation.name && column.slot == local_slot
-                                })?
-                                .attribute
-                        }
-                        ("pg_proc", slot) => [
-                            1, 2, 3, 10, 5, 26, 23, 22, 20, 21, 24, 8, 19, 14, 15, 13, 11, 29, 6,
-                            4, 7, 12, 16, -2, 30, 17, 18,
-                        ][slot],
-                        ("pg_type", 0) => 1,
-                        ("pg_type", 1) => 2,
-                        ("pg_type", 2) => 3,
-                        ("pg_type", 3) => 7,
-                        ("pg_type", 4) => 8,
-                        ("pg_type", 5) => 12,
-                        ("pg_type", 6) => 26,
-                        ("pg_type", 7) => 27,
-                        ("pg_type", 8) => 28,
-                        ("pg_type", 9) => 31,
-                        ("pg_type", 10) => 25,
-                        ("pg_type", 11) => 4,
-                        ("pg_type", 12) => 14,
-                        ("pg_type", 13) => 10,
-                        ("pg_type", 16) => 15,
-                        ("pg_type", 17) => 11,
-                        ("pg_type", 18) => 5,
-                        ("pg_type", 19) => 6,
-                        ("pg_type", 20) => 32,
-                        ("pg_attribute", 1) => 5,
-                        ("pg_attribute", 2) => 2,
-                        ("pg_attribute", 4) => 6,
-                        ("pg_attribute", 7) => 17,
-                        ("pg_attribute", 10) => 16,
-                        ("pg_attribute", 14) => 22,
-                        ("pg_description", 6) => 1,
-                        ("pg_description", 7) => 2,
-                        ("pg_description", 9) => 3,
-                        ("pg_shdescription", 6) => 1,
-                        ("pg_shdescription", 7) => 2,
-                        ("pg_shdescription", 2) => 3,
-                        ("pg_authid", 0) => 1,
-                        ("pg_authid", 1) => 2,
-                        ("pg_database", 0) => 1,
-                        ("pg_database", 1) => 2,
-                        ("pg_database", 5) => 3,
-                        ("pg_database", 6) => 18,
-                        ("pg_database", 3) => 6,
-                        ("pg_database", 4) => 7,
-                        ("pg_namespace", 0) => 1,
-                        ("pg_namespace", 5) => 3,
-                        ("pg_namespace", 6) => 4,
-                        ("pg_constraint", 0) => 1,
-                        ("pg_constraint", 1) => 2,
-                        ("pg_constraint", 2) => 4,
-                        ("pg_constraint", 3) => 9,
-                        ("pg_constraint", 4) => 3,
-                        ("pg_constraint", 6) => 11,
-                        ("pg_constraint", 5) => 21,
-                        ("pg_constraint", 7) => 13,
-                        ("pg_constraint", 8) => 22,
-                        ("pg_constraint", 9) => 14,
-                        ("pg_constraint", 10) => 15,
-                        ("pg_constraint", 22) => 16,
-                        ("pg_constraint", 11) => 5,
-                        ("pg_constraint", 12) => 6,
-                        ("pg_constraint", 23) => 8,
-                        ("pg_constraint", 24) => 7,
-                        ("pg_constraint", 25) => 17,
-                        ("pg_constraint", 26) => 18,
-                        ("pg_constraint", 27) => 12,
-                        ("pg_constraint", 28) => 10,
-                        ("pg_constraint", 29) => 20,
-                        ("pg_constraint", 30) => 26,
-                        ("pg_constraint", 31) => 23,
-                        ("pg_constraint", 32) => 24,
-                        ("pg_constraint", 33) => 25,
-                        ("pg_constraint", 13) => 19,
-                        ("pg_constraint", 15) => 27,
-                        ("pg_operator", 0) => 8,
-                        ("pg_operator", 1) => 9,
-                        ("pg_operator", 2) => 10,
-                        ("pg_operator", 3) => 3,
-                        ("pg_operator", 4) => 1,
-                        ("pg_operator", 6) => 2,
-                        ("pg_operator", 7) => 5,
-                        ("pg_index", 0) => 1,
-                        ("pg_index", 1) => 2,
-                        ("pg_index", 2) => 3,
-                        ("pg_index", 3) => 4,
-                        ("pg_index", 4) => 5,
-                        ("pg_index", 5) => 7,
-                        ("pg_index", 6) => 6,
-                        ("pg_index", 13) => 11,
-                        ("pg_index", 14) => 13,
-                        ("pg_index", 7) => 16,
-                        ("pg_index", 8) => 19,
-                        ("pg_index", 10) => 17,
-                        ("pg_index", 9) => 18,
-                        ("pg_index", 11) => 20,
-                        ("pg_index", 12) => 21,
-                        ("pg_index", 15) => 8,
-                        ("pg_index", 16) => 9,
-                        ("pg_index", 17) => 10,
-                        ("pg_index", 18) => 12,
-                        ("pg_index", 19) => 14,
-                        ("pg_index", 20) => 15,
-                        ("pg_amop", slot) if slot <= 8 => [1, 5, 7, 9, 2, 3, 4, 6, 8][slot],
-                        ("pg_amproc", slot) if slot <= 5 => [1, 5, 6, 3, 4, 2][slot],
-                        ("pg_opfamily", 0) => 1,
-                        ("pg_opfamily", slot) if (2..=5).contains(&slot) => [3, 2, 5, 4][slot - 2],
-                        ("pg_opclass", 0) => 1,
-                        ("pg_opclass", 1) => 2,
-                        ("pg_opclass", 3) => 3,
-                        ("pg_opclass", 4) => 7,
-                        ("pg_opclass", 5) => 9,
-                        ("pg_opclass", 6) => 8,
-                        ("pg_opclass", 7) => 6,
-                        ("pg_opclass", 8) => 5,
-                        ("pg_opclass", 9) => 4,
-                        ("pg_attribute", 0) => 1,
-                        ("pg_sequence", 0) => 1,
-                        ("pg_sequence", 1) => 2,
-                        ("pg_attribute", 3) => 3,
-                        ("pg_attribute", 6) => 12,
-                        ("pg_attribute", 9) => 15,
-                        ("pg_attribute", 12) => 13,
-                        ("pg_attribute", 15) => 19,
-                        ("pg_type", 21) => 30,
-                        ("pg_attrdef", 0) => 2,
-                        ("pg_attrdef", 1) => 3,
-                        ("pg_attrdef", 2) => 4,
-                        ("pg_attrdef", 3) => 1,
-                        ("pg_sequence", 2) => 3,
-                        ("pg_sequence", 3) => 4,
-                        ("pg_sequence", 4) => 6,
-                        ("pg_sequence", 5) => 5,
-                        ("pg_sequence", 6) => 7,
-                        ("pg_sequence", 7) => 8,
-                        ("pg_depend", 0) => 1,
-                        ("pg_depend", 1) => 2,
-                        ("pg_depend", 6) => 3,
-                        ("pg_depend", 2) => 4,
-                        ("pg_depend", 3) => 5,
-                        ("pg_depend", 4) => 6,
-                        ("pg_depend", 5) => 7,
-                        ("pg_class", 0) => 1,
-                        ("pg_class", 2) => 3,
-                        ("pg_class", 3) => 18,
-                        ("pg_class", 11) => 6,
-                        ("pg_class", 13) => 32,
-                        ("pg_database", 10) => 4,
-                        ("pg_database", 11) => 5,
-                        ("pg_database", slot @ 12..=15) => (slot + 1) as i16,
-                        ("pg_am", slot @ 0..=3) => (slot + 1) as i16,
-                        (
-                            "pg_inherits"
-                            | "pg_statistic_ext"
-                            | "pg_publication"
-                            | "pg_publication_rel"
-                            | "pg_publication_namespace",
-                            slot,
-                        ) => (slot + 1) as i16,
-                        ("pg_class", 14) => 9,
-                        ("pg_class", 15) => 8,
-                        ("pg_class", 7) => 17,
-                        ("pg_class", 8) => 28,
-                        ("pg_class", slot @ 16..=25) => {
-                            [20, 15, 21, 22, 24, 25, 14, 5, 27, 33][slot - 16]
-                        }
-                        ("pg_foreign_data_wrapper", slot) if slot <= 6 => (slot + 1) as i16,
-                        ("pg_foreign_server", slot) if slot <= 7 => (slot + 1) as i16,
-                        ("pg_foreign_table", slot) if slot <= 2 => (slot + 1) as i16,
-                        ("pg_rewrite", slot) if slot < 8 => [1, 3, 2, 4, 5, 6, 7, 8][slot],
-                        ("pg_collation", 0) => 1,
-                        ("pg_collation", slot) if (2..=10).contains(&slot) => {
-                            [2, 8, 9, 4, 3, 5, 6, 7, 10][slot - 2]
-                        }
-                        ("pg_trigger", slot @ (0 | 1)) => (slot + 1) as i16,
-                        ("pg_trigger", 2) => 4,
-                        ("pg_trigger", 3) => 5,
-                        ("pg_trigger", 4) => 8,
-                        ("pg_policy", 0) => 1,
-                        ("pg_policy", slot @ (2 | 3)) => slot as i16,
-                        ("pg_policy", 4) => 5,
-                        ("pg_policy", 5) => 6,
-                        ("pg_policy", 6) => 4,
-                        ("pg_policy", slot @ (7 | 8)) => slot as i16,
-                        ("pg_tablespace", 0) => 1,
-                        ("pg_tablespace", 1) => 2,
-                        ("pg_tablespace", 5) => 3,
-                        ("pg_tablespace", 8) => 4,
-                        ("pg_tablespace", 10) => 5,
-                        _ => return None,
-                    };
-                    let oid = crate::pg_oid::SYSTEM_RELATIONS
-                        .iter()
-                        .find(|(name, _)| *name == relation.name)?
-                        .1;
-                    Some((oid, attribute))
-                })
+                .map(|projection| self.catalog_origin(&projection.expr))
                 .collect(),
             column_origins: self
                 .select
@@ -2325,6 +2168,222 @@ impl CatalogQuery {
             columns,
             native_types,
         }
+    }
+    fn catalog_origin(&self, expr: &Expr) -> Option<(u32, i16)> {
+        if !self.select.unions.is_empty() {
+            return None;
+        }
+        let Expr::Column(path) = expr else {
+            return None;
+        };
+        let (slot, _, _) = self.column(path).ok()?;
+        let relation = self.relations().nth(slot / CATALOG_ROW_WIDTH)?;
+        if let Some(id) = relation.cte_id {
+            return self.cte_columns[&id][slot % CATALOG_ROW_WIDTH].catalog_origin;
+        }
+        // These are PostgreSQL catalog attribute numbers, not the
+        // compact row slots used internally by the catalog evaluator.
+        let local_slot = slot % CATALOG_ROW_WIDTH;
+        let attribute = match (relation.name.as_str(), local_slot) {
+            ("pg_namespace", 1) | ("pg_class", 1) | ("pg_description", 2) => {
+                SYSTEM_CATALOG_ATTRIBUTES
+                    .iter()
+                    .find(|column| column.relation == relation.name && column.slot == local_slot)?
+                    .attribute
+            }
+            ("pg_proc", slot) => [
+                1, 2, 3, 10, 5, 26, 23, 22, 20, 21, 24, 8, 19, 14, 15, 13, 11, 29, 6, 4, 7, 12, 16,
+                -2, 30, 17, 18,
+            ][slot],
+            ("pg_type", 0) => 1,
+            ("pg_type", 1) => 2,
+            ("pg_type", 2) => 3,
+            ("pg_type", 3) => 7,
+            ("pg_type", 4) => 8,
+            ("pg_type", 5) => 12,
+            ("pg_type", 6) => 26,
+            ("pg_type", 7) => 27,
+            ("pg_type", 8) => 28,
+            ("pg_type", 9) => 31,
+            ("pg_type", 10) => 25,
+            ("pg_type", 11) => 4,
+            ("pg_type", 12) => 14,
+            ("pg_type", 13) => 10,
+            ("pg_type", 16) => 15,
+            ("pg_type", 17) => 11,
+            ("pg_type", 18) => 5,
+            ("pg_type", 19) => 6,
+            ("pg_type", 20) => 32,
+            ("pg_attribute", 1) => 5,
+            ("pg_attribute", 2) => 2,
+            ("pg_attribute", 4) => 6,
+            ("pg_attribute", 7) => 17,
+            ("pg_attribute", 10) => 16,
+            ("pg_attribute", 14) => 22,
+            ("pg_attribute", 16) => 4,
+            ("pg_description", 6) => 1,
+            ("pg_description", 7) => 2,
+            ("pg_description", 9) => 3,
+            ("pg_shdescription", 6) => 1,
+            ("pg_shdescription", 7) => 2,
+            ("pg_shdescription", 2) => 3,
+            ("pg_authid", 0) => 1,
+            ("pg_authid", 1) => 2,
+            ("pg_database", 0) => 1,
+            ("pg_database", 1) => 2,
+            ("pg_database", 5) => 3,
+            ("pg_database", 6) => 18,
+            ("pg_database", 3) => 6,
+            ("pg_database", 4) => 7,
+            ("pg_namespace", 0) => 1,
+            ("pg_namespace", 5) => 3,
+            ("pg_namespace", 6) => 4,
+            ("pg_constraint", 0) => 1,
+            ("pg_constraint", 1) => 2,
+            ("pg_constraint", 2) => 4,
+            ("pg_constraint", 3) => 9,
+            ("pg_constraint", 4) => 3,
+            ("pg_constraint", 6) => 11,
+            ("pg_constraint", 5) => 21,
+            ("pg_constraint", 7) => 13,
+            ("pg_constraint", 8) => 22,
+            ("pg_constraint", 9) => 14,
+            ("pg_constraint", 10) => 15,
+            ("pg_constraint", 22) => 16,
+            ("pg_constraint", 11) => 5,
+            ("pg_constraint", 12) => 6,
+            ("pg_constraint", 23) => 8,
+            ("pg_constraint", 24) => 7,
+            ("pg_constraint", 25) => 17,
+            ("pg_constraint", 26) => 18,
+            ("pg_constraint", 27) => 12,
+            ("pg_constraint", 28) => 10,
+            ("pg_constraint", 29) => 20,
+            ("pg_constraint", 30) => 26,
+            ("pg_constraint", 31) => 23,
+            ("pg_constraint", 32) => 24,
+            ("pg_constraint", 33) => 25,
+            ("pg_constraint", 13) => 19,
+            ("pg_constraint", 15) => 27,
+            ("pg_operator", 0) => 8,
+            ("pg_operator", 1) => 9,
+            ("pg_operator", 2) => 10,
+            ("pg_operator", 3) => 3,
+            ("pg_operator", 4) => 1,
+            ("pg_operator", 6) => 2,
+            ("pg_operator", 7) => 5,
+            ("pg_index", 0) => 1,
+            ("pg_index", 1) => 2,
+            ("pg_index", 2) => 3,
+            ("pg_index", 3) => 4,
+            ("pg_index", 4) => 5,
+            ("pg_index", 5) => 7,
+            ("pg_index", 6) => 6,
+            ("pg_index", 13) => 11,
+            ("pg_index", 14) => 13,
+            ("pg_index", 7) => 16,
+            ("pg_index", 8) => 19,
+            ("pg_index", 10) => 17,
+            ("pg_index", 9) => 18,
+            ("pg_index", 11) => 20,
+            ("pg_index", 12) => 21,
+            ("pg_index", 15) => 8,
+            ("pg_index", 16) => 9,
+            ("pg_index", 17) => 10,
+            ("pg_index", 18) => 12,
+            ("pg_index", 19) => 14,
+            ("pg_index", 20) => 15,
+            ("pg_amop", slot) if slot <= 8 => [1, 5, 7, 9, 2, 3, 4, 6, 8][slot],
+            ("pg_amproc", slot) if slot <= 5 => [1, 5, 6, 3, 4, 2][slot],
+            ("pg_opfamily", 0) => 1,
+            ("pg_opfamily", slot) if (2..=5).contains(&slot) => [3, 2, 5, 4][slot - 2],
+            ("pg_opclass", 0) => 1,
+            ("pg_opclass", 1) => 2,
+            ("pg_opclass", 3) => 3,
+            ("pg_opclass", 4) => 7,
+            ("pg_opclass", 5) => 9,
+            ("pg_opclass", 6) => 8,
+            ("pg_opclass", 7) => 6,
+            ("pg_opclass", 8) => 5,
+            ("pg_opclass", 9) => 4,
+            ("pg_attribute", 0) => 1,
+            ("pg_sequence", 0) => 1,
+            ("pg_sequence", 1) => 2,
+            ("pg_attribute", 3) => 3,
+            ("pg_attribute", 6) => 12,
+            ("pg_attribute", 9) => 15,
+            ("pg_attribute", 12) => 13,
+            ("pg_attribute", 15) => 19,
+            ("pg_type", 21) => 30,
+            ("pg_attrdef", 0) => 2,
+            ("pg_attrdef", 1) => 3,
+            ("pg_attrdef", 2) => 4,
+            ("pg_attrdef", 3) => 1,
+            ("pg_sequence", 2) => 3,
+            ("pg_sequence", 3) => 4,
+            ("pg_sequence", 4) => 6,
+            ("pg_sequence", 5) => 5,
+            ("pg_sequence", 6) => 7,
+            ("pg_sequence", 7) => 8,
+            ("pg_depend", 0) => 1,
+            ("pg_depend", 1) => 2,
+            ("pg_depend", 6) => 3,
+            ("pg_depend", 2) => 4,
+            ("pg_depend", 3) => 5,
+            ("pg_depend", 4) => 6,
+            ("pg_depend", 5) => 7,
+            ("pg_class", 0) => 1,
+            ("pg_class", 2) => 3,
+            ("pg_class", 3) => 18,
+            ("pg_class", 11) => 6,
+            ("pg_class", 13) => 32,
+            ("pg_database", 10) => 4,
+            ("pg_database", 11) => 5,
+            ("pg_database", slot @ 12..=15) => (slot + 1) as i16,
+            ("pg_am", slot @ 0..=3) => (slot + 1) as i16,
+            (
+                "pg_inherits"
+                | "pg_statistic_ext"
+                | "pg_publication"
+                | "pg_publication_rel"
+                | "pg_publication_namespace",
+                slot,
+            ) => (slot + 1) as i16,
+            ("pg_class", 14) => 9,
+            ("pg_class", 15) => 8,
+            ("pg_class", 7) => 17,
+            ("pg_class", 8) => 28,
+            ("pg_class", slot @ 16..=25) => [20, 15, 21, 22, 24, 25, 14, 5, 27, 33][slot - 16],
+            ("pg_foreign_data_wrapper", slot) if slot <= 6 => (slot + 1) as i16,
+            ("pg_foreign_server", slot) if slot <= 7 => (slot + 1) as i16,
+            ("pg_foreign_table", slot) if slot <= 2 => (slot + 1) as i16,
+            ("pg_rewrite", slot) if slot < 8 => [1, 3, 2, 4, 5, 6, 7, 8][slot],
+            ("pg_collation", 0) => 1,
+            ("pg_collation", slot) if (2..=10).contains(&slot) => {
+                [2, 8, 9, 4, 3, 5, 6, 7, 10][slot - 2]
+            }
+            ("pg_trigger", slot @ (0 | 1)) => (slot + 1) as i16,
+            ("pg_trigger", 2) => 4,
+            ("pg_trigger", 3) => 5,
+            ("pg_trigger", 4) => 8,
+            ("pg_policy", 0) => 1,
+            ("pg_policy", slot @ (2 | 3)) => slot as i16,
+            ("pg_policy", 4) => 5,
+            ("pg_policy", 5) => 6,
+            ("pg_policy", 6) => 4,
+            ("pg_policy", slot @ (7 | 8)) => slot as i16,
+            ("pg_tablespace", 0) => 1,
+            ("pg_tablespace", 1) => 2,
+            ("pg_tablespace", 5) => 3,
+            ("pg_tablespace", 8) => 4,
+            ("pg_tablespace", 10) => 5,
+            _ => return None,
+        };
+        let oid = crate::pg_oid::SYSTEM_RELATIONS
+            .iter()
+            .find(|(name, _)| *name == relation.name)?
+            .1;
+        Some((oid, attribute))
     }
     fn relations(&self) -> impl Iterator<Item = &pg_catalog_query::Relation> {
         std::iter::once(&self.select.from)
@@ -3536,12 +3595,11 @@ impl CatalogQuery {
                             }
                         }
                     }
-                    for (id, label, base, length, by_value) in [
-                        (standard.sql_identifier, "sql_identifier", 19, 64, false),
-                        (standard.character_data, "character_data", 1043, -1, false),
-                        (standard.yes_or_no, "yes_or_no", 1043, -1, false),
-                        (standard.cardinal_number, "cardinal_number", 23, 4, true),
-                    ] {
+                    for (id, label, base) in standard_domain_types(&standard) {
+                        let ty = COLUMN_TYPES
+                            .iter()
+                            .find(|ty| ty.oid == base)
+                            .expect("standard domain base type");
                         let mut row = vec![Value::Null; CATALOG_ROW_WIDTH];
                         row[0] = Value::Signed(namespace_oid(id)?);
                         row[1] = Value::Text(label.into());
@@ -3560,8 +3618,8 @@ impl CatalogQuery {
                         row[13] = Value::Text("true".into());
                         row[16] = Value::Signed(0);
                         row[17] = Value::Text(",".into());
-                        row[18] = Value::Signed(length);
-                        row[19] = Value::Text(by_value.to_string());
+                        row[18] = Value::Signed(ty.length);
+                        row[19] = Value::Text(ty.by_value.to_string());
                         rows.push(row);
                     }
                 }
@@ -4113,6 +4171,19 @@ impl CatalogQuery {
                 .find(|f| f.standard.is_some())
             {
                 let standard = fact.standard.unwrap();
+                let domain_length = |domain| {
+                    let (_, _, base) = standard_domain_types(&standard)
+                        .into_iter()
+                        .find(|(id, _, _)| *id == domain)
+                        .expect("registered standard domain");
+                    Value::Signed(
+                        COLUMN_TYPES
+                            .iter()
+                            .find(|ty| ty.oid == base)
+                            .expect("standard domain base type")
+                            .length,
+                    )
+                };
                 let relation = crate::pg_oid::table_oid(standard.columns)?;
                 if name == "pg_class" {
                     let mut row = class_row(
@@ -4136,6 +4207,7 @@ impl CatalogQuery {
                         row[1] = Value::Signed((slot + 1) as i64);
                         row[2] = Value::Text((*label).into());
                         row[3] = Value::Signed(namespace_oid(domain)?);
+                        row[16] = domain_length(domain);
                         row[4] = Value::Signed(-1);
                         row[5] = Value::Signed(0);
                         for i in [6, 7, 12] {
@@ -4188,7 +4260,7 @@ impl CatalogQuery {
                             row[0] = Value::Signed(relation as i64);
                             row[1] = Value::Signed((slot + 1) as i64);
                             row[2] = Value::Text((*label).into());
-                            row[3] = Value::Signed(namespace_oid(if view_id == standard.tables {
+                            let domain = if view_id == standard.tables {
                                 if tables_identifier(slot) {
                                     standard.sql_identifier
                                 } else if matches!(slot, 9 | 10) {
@@ -4230,7 +4302,9 @@ impl CatalogQuery {
                                 standard.character_data
                             } else {
                                 standard.sql_identifier
-                            })?);
+                            };
+                            row[3] = Value::Signed(namespace_oid(domain)?);
+                            row[16] = domain_length(domain);
                             row[4] = Value::Signed(-1);
                             row[5] = Value::Signed(0);
                             for index in [6, 7, 12] {
@@ -4242,6 +4316,15 @@ impl CatalogQuery {
                             rows.push(row);
                         }
                     }
+                }
+            }
+        }
+        if name == "pg_attribute" {
+            for row in &mut rows {
+                let Value::Signed(oid) = row[3] else { continue };
+                if let Some(ty) = COLUMN_TYPES.iter().find(|ty| ty.oid == oid) {
+                    row.resize(row.len().max(17), Value::Null);
+                    row[16] = Value::Signed(ty.length);
                 }
             }
         }
@@ -4785,7 +4868,9 @@ impl CatalogQuery {
                     _ => unreachable!("validated subscript"),
                 }
             }
-            Expr::ArrayAgg(_, _) => return Err(ConnError::UnsupportedCommand(0)),
+            Expr::ArrayAgg(_, _) | Expr::RowNumber { .. } => {
+                return Err(ConnError::UnsupportedCommand(0));
+            }
             Expr::Any(value, input) => {
                 let code = self.expr_type(input).expect("validated ANY array").0;
                 let value = evaluate(value)?;
@@ -4793,19 +4878,20 @@ impl CatalogQuery {
                 if input == Value::Null {
                     return Ok(Value::Null);
                 }
-                let values = if code == crate::pg_result::CatalogColumnType::InternalCharArray as u8
-                {
-                    let Value::Text(text) = input else {
-                        unreachable!("validated char array")
+                use crate::pg_result::CatalogColumnType as Type;
+                let values =
+                    if code == Type::InternalCharArray as u8 || code == Type::NameArray as u8 {
+                        let Value::Text(text) = input else {
+                            unreachable!("validated char array")
+                        };
+                        crate::pg_result::catalog_array_items(&text)
+                            .map_err(|error| ConnError::Session(error.to_string()))?
+                            .into_iter()
+                            .map(|item| item.map_or(Value::Null, Value::Text))
+                            .collect()
+                    } else {
+                        numeric_array_values(&input)?
                     };
-                    crate::pg_result::catalog_array_items(&text)
-                        .map_err(|error| ConnError::Session(error.to_string()))?
-                        .into_iter()
-                        .map(|item| item.map_or(Value::Null, Value::Text))
-                        .collect()
-                } else {
-                    numeric_array_values(&input)?
-                };
                 let mut unknown = false;
                 for element in values {
                     execution.comparison()?;
@@ -5738,6 +5824,14 @@ impl CatalogQuery {
                     }
                     Value::Null
                 }
+                "nullif" => {
+                    let left = evaluate(&args[0])?;
+                    if left == evaluate(&args[1])? {
+                        Value::Null
+                    } else {
+                        left
+                    }
+                }
                 "current_database" | "current_catalog" => {
                     if database.is_empty()
                         || !snapshot.is_some_and(|s| {
@@ -6388,6 +6482,46 @@ impl CatalogQuery {
                 vec![result]
             });
         }
+        if let Some(Expr::RowNumber {
+            partition,
+            order,
+            descending,
+        }) = self
+            .select
+            .projections
+            .iter()
+            .map(|projection| &projection.expr)
+            .find(|expr| matches!(expr, Expr::RowNumber { .. }))
+        {
+            let partition = self.column(partition).expect("validated partition key").0;
+            let order = self.column(order).expect("validated window order").0;
+            let integer = |value: &Value| match value {
+                Value::Signed(value) => Some(*value),
+                Value::Null => None,
+                _ => unreachable!("integer window key"),
+            };
+            let mut keys = Vec::with_capacity(selected.len());
+            for (index, (row, _)) in selected.iter().enumerate() {
+                execution.comparison()?;
+                let order = integer(&row[order]);
+                keys.push((index, integer(&row[partition]), (order.is_none(), order)));
+            }
+            execution.charge_work(keys.len() * (keys.len().max(1).ilog2() as usize + 1))?;
+            keys.sort_by(|(_, a, x), (_, b, y)| {
+                a.cmp(b)
+                    .then_with(|| if *descending { y.cmp(x) } else { x.cmp(y) })
+            });
+            let mut previous = None;
+            let mut ordinal = 0;
+            for (index, partition, _) in keys {
+                if previous != Some(partition) {
+                    previous = Some(partition);
+                    ordinal = 0;
+                }
+                ordinal += 1;
+                selected[index].0.push(Value::Signed(ordinal));
+            }
+        }
         selected.sort_by(|(_, a), (_, b)| {
             for ((a, b), order) in a.iter().zip(b).zip(&self.select.order) {
                 let comparison = match (a, b) {
@@ -6452,6 +6586,8 @@ impl CatalogQuery {
                     .map(|(projection, array)| {
                         if let Some(values) = array {
                             Ok(values.get(index).unwrap_or(&Value::Null).clone())
+                        } else if matches!(projection.expr, Expr::RowNumber { .. }) {
+                            Ok(row.last().expect("window ordinal").clone())
                         } else {
                             self.evaluate(&projection.expr, &row, execution)
                         }
@@ -7747,6 +7883,7 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_attribute", "atthasdef") => (12, 1),
         ("pg_attribute", "xmin") => (13, 8),
         ("pg_attribute", "attcollation") => (15, oid),
+        ("pg_attribute", "attlen") => (16, 2),
         ("pg_type", "typcollation") => (21, oid),
         ("pg_attribute", "attacl") => (14, crate::pg_result::CatalogColumnType::AclArray as u8),
         ("pg_attrdef", "oid") => (3, oid),
@@ -9340,6 +9477,17 @@ fn deparse_default_tree(tree: &str) -> ConnResult<String> {
         }
     };
     Ok(text)
+}
+
+fn standard_domain_types(
+    standard: &astersql_session::runtime::PgStandardSchema,
+) -> [(i64, &'static str, i64); 4] {
+    [
+        (standard.sql_identifier, "sql_identifier", 19),
+        (standard.character_data, "character_data", 1043),
+        (standard.yes_or_no, "yes_or_no", 1043),
+        (standard.cardinal_number, "cardinal_number", 23),
+    ]
 }
 
 fn builtin_collation(oid: i64) -> i64 {
