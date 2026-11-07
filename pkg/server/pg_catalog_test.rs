@@ -31449,3 +31449,277 @@ fn cat14_48() {
         disconnect(socket);
     }
 }
+
+#[test]
+fn cat14_49() {
+    const DB: &str = "cat14_49_refresh";
+    const BOOT_DB: &str = "cat14_49_boot";
+    const OWNER: &str = "cat14_49_owner";
+    const CREATE: &str = "CREATE TABLE public.refresh_probe (id integer)";
+    const SENTINEL: &str = "SELECT id FROM public.cat14_49_sentinel";
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        let databases =
+            [DB, BOOT_DB].map(|db| native.execute(&format!("DROP DATABASE IF EXISTS {db}")));
+        let owner = native.execute(&format!("DROP USER IF EXISTS '{OWNER}'@'%'"));
+        domain.close();
+        if !std::thread::panicking() {
+            for result in databases {
+                result.unwrap();
+            }
+            owner.unwrap();
+            assert_eq!(service.resource_counts(), (0, 0, 0));
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+    let connect = |user: &str, database: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(SNAPSHOT_TIMEOUT)).unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0{database}\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = until_ready(&mut socket);
+        assert!(!startup.iter().any(|m| m.0 == b'E'), "{startup:?}");
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        socket
+    };
+    let terminate = |mut socket: TcpStream| {
+        send(&mut socket, b'X', &[]);
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    };
+
+    native
+        .execute(&format!("CREATE DATABASE {BOOT_DB}"))
+        .unwrap();
+    let mut admin = connect("root", BOOT_DB);
+    refresh_query_ok(&mut admin, &format!("CREATE ROLE {OWNER} LOGIN"), b'I');
+    refresh_query_ok(&mut admin, &format!("CREATE DATABASE {DB}"), b'I');
+    terminate(admin);
+    native
+        .execute(&format!(
+            "GRANT CREATE,DROP,INSERT,SELECT ON {DB}.* TO '{OWNER}'@'%'"
+        ))
+        .unwrap();
+    let mut admin = connect("root", DB);
+    for sql in [
+        "ALTER SCHEMA public OWNER TO root".to_owned(),
+        format!("GRANT CONNECT ON DATABASE {DB} TO {OWNER}"),
+        format!("GRANT USAGE,CREATE ON SCHEMA public TO {OWNER}"),
+    ] {
+        refresh_query_ok(&mut admin, &sql, b'I');
+    }
+    terminate(admin);
+
+    let mut a = connect(OWNER, DB);
+    let mut b = connect(OWNER, DB);
+    for socket in [&mut a, &mut b] {
+        refresh_query_ok(socket, "SET search_path TO public,pg_catalog", b'I');
+    }
+    refresh_query_ok(
+        &mut a,
+        "CREATE TABLE public.cat14_49_sentinel (id integer)",
+        b'I',
+    );
+
+    let assert_error = |message: &(u8, Vec<u8>), state: &str| {
+        assert_eq!(message.0, b'E');
+        let fields: Vec<_> = message.1.split(|byte| *byte == 0).collect();
+        let code = format!("C{state}");
+        for field in [b"SERROR".as_slice(), b"VERROR", code.as_bytes()] {
+            assert!(fields.contains(&field), "{fields:?}");
+        }
+        if state == "0A000" {
+            assert!(
+                fields.contains(&b"MDDL inside a PostgreSQL transaction is unsupported".as_slice())
+            );
+        }
+        println!(
+            "cat14_49 ErrorResponse {}",
+            String::from_utf8_lossy(&message.1).replace('\0', " ")
+        );
+    };
+
+    for (format, stage) in [(None, "Query"), (Some(0), "Parse"), (Some(1), "Execute")] {
+        let select = |socket: &mut TcpStream, sql, columns, rows: &[Vec<Option<&str>>]| {
+            refresh_request(socket, sql, format);
+            assert_refresh_result(&until_ready(socket), format, columns, rows);
+            if format.is_some() {
+                close_refresh_statement(socket);
+            }
+        };
+        let absent = |socket: &mut TcpStream, phase| {
+            select(socket, REFRESH_RELATIONS, REFRESH_RELATION_COLUMNS, &[]);
+            select(socket, REFRESH_ATTRIBUTES, REFRESH_ATTRIBUTE_COLUMNS, &[]);
+            let sentinel = refresh_query_ok(socket, SENTINEL, b'I');
+            assert_eq!(sentinel.iter().map(|m| m.0).collect::<Vec<_>>(), b"TCZ");
+            assert_eq!(sentinel[1].1, b"SELECT 0\0");
+            println!("cat14_49 {stage} {phase} format={format:?} R/C/sentinel=0 Ready=I");
+        };
+        absent(&mut a, "A initial");
+        absent(&mut b, "B initial");
+
+        // A statement prepared in I must still be checked when executed in T.
+        let parse = |socket: &mut TcpStream| {
+            send(
+                socket,
+                b'P',
+                &[b"ddl\0", CREATE.as_bytes(), b"\0\0\0"].concat(),
+            );
+        };
+        if stage == "Execute" {
+            parse(&mut a);
+            send(&mut a, b'S', &[]);
+            assert_eq!(until_ready(&mut a), [(b'1', vec![]), (b'Z', vec![b'I'])]);
+        }
+        assert_eq!(
+            refresh_query_ok(&mut a, "BEGIN", b'T'),
+            [(b'C', b"BEGIN\0".to_vec()), (b'Z', vec![b'T'])]
+        );
+        assert_eq!(
+            refresh_query_ok(
+                &mut a,
+                "INSERT INTO public.cat14_49_sentinel VALUES (7)",
+                b'T'
+            ),
+            [(b'C', b"INSERT 0 1\0".to_vec()), (b'Z', vec![b'T'])]
+        );
+        let pending = refresh_query_ok(&mut a, SENTINEL, b'T');
+        assert_eq!(pending[1], (b'D', row(&[Some("7")])));
+        absent(&mut b, "B while A is T");
+
+        if format.is_none() {
+            let rejected = query(&mut a, CREATE);
+            assert_eq!(rejected.len(), 2, "{rejected:?}");
+            assert_error(&rejected[0], "0A000");
+            assert_eq!(rejected[1], (b'Z', vec![b'E']));
+        } else {
+            if stage == "Parse" {
+                parse(&mut a);
+            } else {
+                send(&mut a, b'B', b"ddl_portal\0ddl\0\0\0\0\0\0\0");
+                send(&mut a, b'H', &[]);
+                assert_eq!(read(&mut a), (b'2', vec![]));
+                send(&mut a, b'E', b"ddl_portal\0\0\0\0\0");
+            }
+            send(&mut a, b'H', &[]);
+            assert_error(&read(&mut a), "0A000");
+            absent(&mut b, "B before A Sync");
+            send(&mut a, b'S', &[]);
+            assert_eq!(until_ready(&mut a), [(b'Z', vec![b'E'])]);
+        }
+        println!("cat14_49 {stage} CREATE rejected Ready=E");
+        absent(&mut b, "B after rejection");
+        let failed = query(&mut a, "SELECT 1 AS ok");
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert_error(&failed[0], "25P02");
+        assert_eq!(failed[1], (b'Z', vec![b'E']));
+        assert_eq!(
+            refresh_query_ok(&mut a, "ROLLBACK", b'I'),
+            [(b'C', b"ROLLBACK\0".to_vec()), (b'Z', vec![b'I'])]
+        );
+        if stage == "Execute" {
+            send(&mut a, b'C', b"Sddl\0");
+            send(&mut a, b'S', &[]);
+            assert_eq!(until_ready(&mut a), [(b'3', vec![]), (b'Z', vec![b'I'])]);
+        }
+        absent(&mut a, "A after rollback");
+        absent(&mut b, "B after rollback");
+        select(
+            &mut a,
+            "SELECT 1 AS ok",
+            &[("ok", 23, 4, 0, 0)],
+            &[vec![Some("1")]],
+        );
+    }
+
+    // Prove the non-root role and both observers can use the same name outside a transaction.
+    refresh_query_ok(&mut a, CREATE, b'I');
+    let relation = domain
+        .info_schema()
+        .TableByName(
+            &astersql_infoschema::CiString::new(DB),
+            &astersql_infoschema::CiString::new("refresh_probe"),
+        )
+        .unwrap();
+    let oid = crate::pg_oid::table_oid(relation.Meta().id)
+        .unwrap()
+        .to_string();
+    let namespace = refresh_query_ok(
+        &mut a,
+        "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='public'",
+        b'I',
+    );
+    let namespace = std::str::from_utf8(&namespace[1].1[6..]).unwrap();
+    assert!(namespace.parse::<u32>().unwrap() > 0);
+    for socket in [&mut a, &mut b] {
+        assert_refresh_result(
+            &refresh_query_ok(socket, REFRESH_RELATIONS, b'I'),
+            None,
+            REFRESH_RELATION_COLUMNS,
+            &[vec![Some(&oid), Some("refresh_probe"), Some(namespace)]],
+        );
+        assert_refresh_result(
+            &refresh_query_ok(socket, REFRESH_ATTRIBUTES, b'I'),
+            None,
+            REFRESH_ATTRIBUTE_COLUMNS,
+            &[vec![
+                Some(&oid),
+                Some("1"),
+                Some("id"),
+                Some("23"),
+                Some("-1"),
+                Some("f"),
+            ]],
+        );
+    }
+    println!(
+        "cat14_49 autocommit control R=({oid},refresh_probe,{namespace}) C=({oid},1,id,23,-1,f) Ready=I"
+    );
+    for sql in [
+        "DROP TABLE public.refresh_probe",
+        "DROP TABLE public.cat14_49_sentinel",
+    ] {
+        refresh_query_ok(&mut a, sql, b'I');
+    }
+    for mut socket in [a, b] {
+        assert_refresh_result(
+            &refresh_query_ok(&mut socket, REFRESH_RELATIONS, b'I'),
+            None,
+            REFRESH_RELATION_COLUMNS,
+            &[],
+        );
+        assert_refresh_result(
+            &refresh_query_ok(&mut socket, REFRESH_ATTRIBUTES, b'I'),
+            None,
+            REFRESH_ATTRIBUTE_COLUMNS,
+            &[],
+        );
+        terminate(socket);
+    }
+}
