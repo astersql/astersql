@@ -41,6 +41,68 @@ fn catalog_table_name(table: &TableInfo) -> String {
     }
 }
 
+// Allocate the implicit index/constraint name under the same writer and
+// snapshot that publish the relation. Subsequent renames retain this name.
+fn assign_postgresql_primary_name(
+    catalog: &MetadataCatalog,
+    database: &str,
+    table: &mut TableInfo,
+) {
+    if !table.ExactName
+        || table.PostgreSQLPrimaryConstraint.is_some()
+        || !(table.PKIsHandle || table.Indices.iter().any(|index| index.Primary))
+    {
+        return;
+    }
+    let namespace = table.PostgreSQLNamespace.as_ref().map(|(id, _)| *id);
+    let name = table
+        .PostgreSQLNamespace
+        .as_ref()
+        .map_or(table.Name.O.as_str(), |(_, name)| name);
+    let in_use = |relation: &TableInfo, candidate: &str| {
+        relation
+            .PostgreSQLNamespace
+            .as_ref()
+            .map_or(relation.Name.O.as_str(), |(_, name)| name)
+            == candidate
+            || relation.PostgreSQLPrimaryConstraint.as_deref() == Some(candidate)
+            || relation.Indices.iter().any(|index| {
+                (!index.Primary && index.Name.O == candidate)
+                    || index.PostgreSQLConstraintName.as_deref() == Some(candidate)
+            })
+            || relation.ForeignKeys.iter().any(|fk| fk.Name.O == candidate)
+            || relation
+                .Constraints
+                .iter()
+                .any(|constraint| constraint.Name.O == candidate)
+            || relation.Columns.iter().any(|column| {
+                column
+                    .PostgreSQLNotNull
+                    .as_ref()
+                    .is_some_and(|(_, name)| name == candidate)
+            })
+    };
+    let mut suffix = "_pkey".to_owned();
+    for counter in 1_u64.. {
+        let prefix = name.floor_char_boundary((63 - suffix.len()).min(name.len()));
+        let candidate = format!("{}{suffix}", &name[..prefix]);
+        if !in_use(table, &candidate)
+            && !catalog.tables.iter().any(|((db, _), relation)| {
+                db == database
+                    && relation.PostgreSQLNamespace.as_ref().map(|(id, _)| *id) == namespace
+                    && in_use(relation, &candidate)
+            })
+        {
+            for index in table.Indices.iter_mut().filter(|index| index.Primary) {
+                index.PostgreSQLConstraintName = Some(candidate.clone());
+            }
+            table.PostgreSQLPrimaryConstraint = Some(candidate);
+            return;
+        }
+        suffix = format!("_pkey{counter}");
+    }
+}
+
 #[derive(Clone, Default)]
 /// 内存中的 DDL 目录：版本、ID 分配器、库表集合。
 pub(crate) struct MetadataCatalog {
@@ -508,6 +570,7 @@ impl DdlMetadataService {
             .get(&database)
             .expect("database inserted above");
         table.DBID = database_info.ID;
+        assign_postgresql_primary_name(catalog, &database, &mut table);
         validate_sequence_owner(catalog, &database, &table, table.PostgreSQLSequenceOwner)?;
         assign_table_physical_ids(catalog, &mut table);
         // Assign once at creation, before any native offset changes. Hidden

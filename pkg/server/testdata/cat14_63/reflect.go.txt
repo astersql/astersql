@@ -1,0 +1,71 @@
+// Copyright 2026 AsterSQL.
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/stdlib"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+func run() error {
+	cfg, err := pgx.ParseConfig("")
+	if err != nil {
+		return fmt.Errorf("invalid client configuration")
+	}
+	cfg.ConnectTimeout = 5 * time.Second
+	cfg.RuntimeParams["search_path"] = "public,pg_catalog"
+	cfg.RuntimeParams["timezone"] = "UTC"
+	cfg.RuntimeParams["client_encoding"] = "UTF8"
+	pool := stdlib.OpenDB(*cfg, stdlib.OptionAfterConnect(func(_ context.Context, conn *pgx.Conn) error {
+		conn.PgConn().Frontend().Trace(os.Stdout, pgproto3.TracerOptions{SuppressTimestamps: true})
+		return nil
+	}))
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{SkipDefaultTransaction: true, DisableAutomaticPing: true, Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	db = db.WithContext(ctx)
+	m := db.Migrator()
+	table := "orm_child"
+	if len(os.Args) == 2 {
+		table = os.Args[1]
+	} else {
+		for _, probe := range [][2]string{{"orm_child", "orm_child_pkey"}, {"orm_child", "orm_fk"}, {"orm_child", "orm_note_idx"}, {"orm_parent", "orm_parent_pkey"}} {
+			fmt.Printf("HasConstraint %s.%s=%t\n", probe[0], probe[1], m.HasConstraint("public."+probe[0], probe[1]))
+		}
+		for _, name := range []string{"orm_child_pkey", "orm_note_idx", "orm_fk"} {
+			fmt.Printf("HasIndex %s=%t\n", name, m.HasIndex("public.orm_child", name))
+		}
+	}
+	indexes, indexErr := m.GetIndexes(table)
+	fmt.Printf("GetIndexes count=%d error=%v\n", len(indexes), indexErr)
+	for _, index := range indexes {
+		primary, hasPrimary := index.PrimaryKey()
+		unique, hasUnique := index.Unique()
+		fmt.Printf("Index %s.%s columns=%q primary=%t/%t unique=%t/%t\n", index.Table(), index.Name(), index.Columns(), primary, hasPrimary, unique, hasUnique)
+	}
+	var one int
+	if err := db.Raw("SELECT 1").Scan(&one).Error; err != nil || one != 1 {
+		return fmt.Errorf("recovery failed: %v", err)
+	}
+	fmt.Println("Recovery=1")
+	return indexErr
+}

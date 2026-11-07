@@ -1263,6 +1263,7 @@ pub const PG_SYSTEM_RELATIONS: &[(&str, u32)] = &[
     ("pg_constraint", 2606),
     ("pg_attrdef", 2604),
     ("pg_index", 2610),
+    ("pg_indexes", 12043),
     ("pg_language", 2612),
     ("pg_namespace", 2615),
     ("pg_settings", 12104),

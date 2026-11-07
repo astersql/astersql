@@ -334,7 +334,17 @@ edge; namespace identity comes from the sequence's stored namespace.
 Table/column renames preserve the reference. Exact-ID and native table drops,
 and column drops, remove owned sequences in the same metadata publication.
 Identity sequences continue to use `ColumnInfo.PostgreSQLIdentity.SequenceID`
-and `i` edges; direct sequence drops remain protected. Alongside DROP COLUMN,
+and `i` edges; direct sequence drops remain protected. On an identity table,
+ordinary PostgreSQL indexes on non-generated columns reuse the synchronous
+index publication path. Renaming an ordinary column updates its index and
+foreign-key references in the existing metadata publication. SET DEFAULT on
+an ordinary column replaces the current default and its catalog identity,
+preserving the original default for rows that predate that column. These
+operations preserve the owning column ID and its internal sequence.
+Implicit PostgreSQL primary-key names are assigned in the same catalog write
+as table creation, respecting names in the namespace and surviving rename.
+
+Alongside DROP COLUMN,
 the bounded adapter accepts one `ALTER TABLE ... ALTER COLUMN ... SET` identity
 option per statement: GENERATED ALWAYS/BY DEFAULT, START, INCREMENT, MINVALUE,
 MAXVALUE, CYCLE or NO CYCLE. `alter_postgresql_identity` validates and publishes

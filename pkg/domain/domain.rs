@@ -744,9 +744,15 @@ const PENDING_ADD_INDEX_PREFIX: &[u8] = b"mDDL:pending-add-index:v1:";
 
 fn pending_add_index_key(database: &str, table: &str, index: &str) -> astersql_kv::Key {
     let mut key = PENDING_ADD_INDEX_PREFIX.to_vec();
-    for component in [database, table, index] {
+    // Native table names and already persisted jobs use a folded table
+    // argument. A PostgreSQL job may carry an exact physical name instead.
+    for component in [
+        &database.to_ascii_lowercase(),
+        table,
+        &index.to_ascii_lowercase(),
+    ] {
         key.extend_from_slice(&(component.len() as u32).to_le_bytes());
-        key.extend_from_slice(component.to_ascii_lowercase().as_bytes());
+        key.extend_from_slice(component.as_bytes());
     }
     astersql_kv::Key(key)
 }
@@ -4568,7 +4574,7 @@ impl Domain {
         let key = pending_add_index_key(database, table, &index.Name.L);
         let job = PendingAddIndexJob {
             database: database.to_ascii_lowercase(),
-            table: table.to_ascii_lowercase(),
+            table: table.to_owned(),
             index,
             partition_count: partition_count.max(1),
             next_partition: 0,

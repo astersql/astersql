@@ -2500,23 +2500,57 @@ impl ConcreteSession {
         } else {
             statement.Table.Schema.L.as_str()
         };
-        if self
-            .resolve_runtime_table(database, relation_name(&statement.Table))
-            .is_some_and(|table| {
-                table
-                    .Columns
-                    .iter()
-                    .any(|column| column.PostgreSQLIdentity.is_some())
-            })
-            && !statement
-                .Specs
+        if let Some(table) = self.resolve_runtime_table(database, relation_name(&statement.Table))
+            && table
+                .Columns
                 .iter()
-                .all(|spec| spec.Tp == ast::AlterTableType::DropColumn)
+                .any(|column| column.PostgreSQLIdentity.is_some())
         {
-            return Err(super::query::pg_union_error(
-                "ALTER of identity tables is not supported in this identity generation increment",
-                "0A000",
-            ));
+            let ordinary_column = |name: &ast::ColumnName| {
+                table.Columns.iter().any(|column| {
+                    column.Name.O == name.Name.O
+                        && column.PostgreSQLIdentity.is_none()
+                        && !column.IsGenerated()
+                })
+            };
+            let supported = statement.Specs.iter().all(|spec| {
+                if spec.Tp == ast::AlterTableType::DropColumn {
+                    return true;
+                }
+                if self.sql_dialect() != ast::SqlDialect::PostgreSQL {
+                    return false;
+                }
+                match spec.Tp {
+                    ast::AlterTableType::AddConstraint => {
+                        spec.Constraint.as_ref().is_some_and(|index| {
+                            index.Tp == ast::ConstraintType::Index
+                                && index.Keys.iter().all(|key| {
+                                    key.Column
+                                        .as_ref()
+                                        .is_some_and(|column| ordinary_column(column))
+                                })
+                                && index
+                                    .Option
+                                    .as_ref()
+                                    .is_none_or(|option| option.Condition.is_none())
+                        })
+                    }
+                    ast::AlterTableType::RenameColumn => spec
+                        .OldColumnName
+                        .as_ref()
+                        .is_some_and(|column| ordinary_column(column)),
+                    ast::AlterTableType::AlterColumn => matches!(spec.NewColumns.as_slice(),
+                        [column] if column.Options.len() == 1 && ordinary_column(&column.Name)
+                    ),
+                    _ => false,
+                }
+            });
+            if !supported {
+                return Err(super::query::pg_union_error(
+                    "ALTER of identity tables is not supported in this identity generation increment",
+                    "0A000",
+                ));
+            }
         }
         let column_is_referenced_by_partial_index =
             |table: &astersql_meta_model::TableInfo, column: &str| {
@@ -3081,11 +3115,10 @@ impl ConcreteSession {
                     continue;
                 }
                 ast::AlterTableType::AlterColumn
-                    if self.sql_dialect() != ast::SqlDialect::PostgreSQL
-                        && spec
-                            .NewColumns
-                            .first()
-                            .is_some_and(|column| !column.Options.is_empty()) =>
+                    if spec
+                        .NewColumns
+                        .first()
+                        .is_some_and(|column| !column.Options.is_empty()) =>
                 {
                     let definition = &spec.NewColumns[0];
                     let (_, info) = self
@@ -3114,6 +3147,17 @@ impl ConcreteSession {
                         &info.Collate,
                     )
                     .map_err(|error| session_error("build ALTER COLUMN default", error))?;
+                    if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
+                        if column.PostgreSQLIdentity.is_some() || column.IsGenerated() {
+                            return Err(super::query::pg_union_error(
+                                "SET DEFAULT on a generated column is unsupported",
+                                "0A000",
+                            ));
+                        }
+                        // The canonical publication allocates a fresh pg_attrdef
+                        // identity while preserving the original column ID and type.
+                        column.PostgreSQLDefaultID = None;
+                    }
                     column.DefaultIsExpr = updated.DefaultIsExpr;
                     column
                         .SetDefaultValue(updated.GetDefaultValue())
@@ -3861,15 +3905,18 @@ impl ConcreteSession {
                     if injected_cancel || runtime_ddl_cancelled(job_id) {
                         return Err(SessionError::new("Cancelled DDL job"));
                     }
-                    let (_, table) = self
-                        .domain
-                        .stats_table(database, &statement.Table.Name.L)
-                        .ok_or_else(|| {
-                            SessionError::new(format!(
-                                "unknown table {database}.{}",
-                                statement.Table.Name.L
-                            ))
-                        })?;
+                    let index_table_name = relation_name(&statement.Table);
+                    let index_table = || {
+                        if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
+                            self.runtime_stats_table(database, index_table_name)
+                        } else {
+                            self.domain.stats_table(database, index_table_name)
+                        }
+                        .map(|(_, table)| table)
+                    };
+                    let table = index_table().ok_or_else(|| {
+                        SessionError::new(format!("unknown table {database}.{index_table_name}"))
+                    })?;
                     let row_count = self.scan_registered_table(&table)?.len();
                     let partial_scan_fault = first_scan_fault || second_scan_fault;
                     if partial_import_fault {
@@ -4182,17 +4229,27 @@ impl ConcreteSession {
                                                 "ALTER TABLE ADD INDEX expression columns are unsupported",
                                             )
                                         })?;
-                                        let offset =
-                                            offsets.get(&column.Name.L).copied().ok_or_else(
-                                                || {
-                                                    SessionError::new(format!(
-                                                        "ALTER TABLE ADD INDEX unknown column '{}'",
-                                                        column.Name.O
-                                                    ))
-                                                },
-                                            )?;
+                                        let offset = if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
+                                            let lookup = column.PostgreSQLParts.last()
+                                                .map_or(column.Name.O.as_str(), |part| part.Lookup.as_str());
+                                            table_columns.iter().position(|candidate| {
+                                                candidate.Name.O == lookup
+                                                    && candidate.State == astersql_meta_model::StatePublic
+                                                    && !candidate.Hidden
+                                            }).ok_or_else(|| super::query::pg_union_error(
+                                                &format!("index column {lookup:?} does not exist"),
+                                                "42703",
+                                            ))?
+                                        } else {
+                                            offsets.get(&column.Name.L).copied().ok_or_else(|| {
+                                                SessionError::new(format!(
+                                                    "ALTER TABLE ADD INDEX unknown column '{}'",
+                                                    column.Name.O
+                                                ))
+                                            })?
+                                        };
                                         Ok(astersql_meta_model::IndexColumn {
-                                            Name: column.Name.clone(),
+                                            Name: table_columns[offset].Name.clone(),
                                             Offset: offset as isize,
                                             Length: part.Length,
                                             ..astersql_meta_model::IndexColumn::default()
@@ -4254,7 +4311,7 @@ impl ConcreteSession {
                     {
                         self.submit_normal_action(
                             database,
-                            &statement.Table.Name.L,
+                            index_table_name,
                             7,
                             serde_json::json!({
                                 "index_args": [{
@@ -4272,21 +4329,17 @@ impl ConcreteSession {
                     self.domain
                         .stage_pending_add_index(
                             database,
-                            &statement.Table.Name.L,
+                            index_table_name,
                             prepared_index,
                             reorg_partition_count,
                         )
                         .map_err(|error| session_error("stage ALTER TABLE ADD INDEX", error))?;
                     self.resume_pending_add_index_jobs()?;
-                    let (_, indexed_table) = self
-                        .domain
-                        .stats_table(database, &statement.Table.Name.L)
-                        .ok_or_else(|| {
-                            SessionError::new(format!(
-                                "unknown table {database}.{} after ADD INDEX",
-                                statement.Table.Name.L
-                            ))
-                        })?;
+                    let indexed_table = index_table().ok_or_else(|| {
+                        SessionError::new(format!(
+                            "unknown table {database}.{index_table_name} after ADD INDEX"
+                        ))
+                    })?;
                     let index = indexed_table
                         .Indices
                         .iter()

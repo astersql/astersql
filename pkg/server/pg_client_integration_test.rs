@@ -490,15 +490,6 @@ fn cat14_55() {
                 let mut actual = actual.enumerate();
                 for line in expected {
                     let (number, got) = actual.next().expect("JDBC evidence ended early");
-                    // The implicit child PK uses the native persisted index
-                    // name. The named composite keys must match the reference.
-                    let line = if line
-                        == "VALUE 6 java.lang.String=[jdbc_probe_pkey] false [jdbc_probe_pkey] false"
-                    {
-                        "VALUE 6 java.lang.String=[PRIMARY] false [PRIMARY] false"
-                    } else {
-                        line
-                    };
                     assert_eq!(got, line, "JDBC evidence line {}", number + 1);
                 }
                 assert!(actual.next().is_none(), "unexpected trailing JDBC evidence");
@@ -638,6 +629,61 @@ fn cat14_52() {
     if let Err(error) = result {
         for error in cleanup.into_iter().filter_map(Result::err) {
             eprintln!("cat14_52 cleanup: {error}");
+        }
+        std::panic::resume_unwind(error);
+    }
+    for result in cleanup {
+        result.unwrap();
+    }
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
+fn cat14_63() {
+    const BOOT: &str = "cat14_63_boot";
+    const WORKFLOW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/cat14_63/workflow.py");
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let address = server.postgres_listener_addr().unwrap();
+    let port = address.port().to_string();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native.execute("CREATE DATABASE cat14_63_boot").unwrap();
+        for phase in ["setup", "workflow"] {
+            if phase == "workflow" {
+                native
+                    .execute("GRANT CREATE,DROP,INSERT,ALTER,INDEX,SELECT ON cat14_63.* TO 'cat14_63_owner'@'%'")
+                    .unwrap();
+            }
+            let output = Command::new("python3")
+                .arg(WORKFLOW)
+                .args(["127.0.0.1", &port, BOOT, phase])
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }));
+    server.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cat14_63",
+        "DROP DATABASE IF EXISTS cat14_63_boot",
+        "DROP USER IF EXISTS 'cat14_63_reader'@'%'",
+        "DROP USER IF EXISTS 'cat14_63_owner'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    if let Err(error) = result {
+        for error in cleanup.into_iter().filter_map(Result::err) {
+            eprintln!("cat14_63 cleanup: {error}");
         }
         std::panic::resume_unwind(error);
     }

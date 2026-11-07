@@ -971,6 +971,12 @@ fn adapt_alter(
             .is_some_and(|token| token.word("default"))
     {
         if let Some(context) = context {
+            let model = existing_alter_table(context, schema.as_deref(), &table)?;
+            // A default update on an identity table must keep the existing
+            // column definition and must not enter the generic MODIFY path.
+            if set && model.Columns.iter().any(|c| c.PostgreSQLIdentity.is_some()) {
+                return apply(sql, edits);
+            }
             let default = if set {
                 let value = tokens
                     .get(clause + 2)
@@ -984,15 +990,7 @@ fn adapt_alter(
             } else {
                 None
             };
-            let definition = existing_column_suffix(
-                context,
-                schema.as_deref(),
-                &table,
-                column,
-                None,
-                true,
-                Some(default),
-            )?;
+            let definition = alter_column_suffix(&model, column, None, true, Some(default))?;
             let end = tokens
                 .iter()
                 .rev()
@@ -1039,17 +1037,12 @@ fn adapt_alter(
     Err(error("0A000", "unsupported PostgreSQL ALTER COLUMN clause"))
 }
 
-fn existing_column_suffix(
+fn existing_alter_table(
     context: &dyn TiDBContext,
     schema: Option<&str>,
     table: &str,
-    column: &str,
-    not_null: Option<bool>,
-    include_type: bool,
-    default_override: Option<Option<String>>,
-) -> ParseResult<String> {
+) -> ParseResult<std::sync::Arc<astersql_meta_model::TableInfo>> {
     use astersql_infoschema::CiString;
-    use astersql_meta_model::DefaultValue;
     let snapshot = context
         .schema_snapshot()
         .ok_or_else(|| error("0A000", "schema snapshot is unavailable"))?;
@@ -1076,11 +1069,34 @@ fn existing_column_suffix(
     let relation = snapshot
         .TableByName(&CiString::new(database), &CiString::new(table))
         .map_err(|error| ("42P01", error.to_string()))?;
-    let model = relation
+    relation
         .Meta()
         .model_meta
-        .as_ref()
-        .ok_or_else(|| error("XX000", "complete table metadata is unavailable"))?;
+        .clone()
+        .ok_or_else(|| error("XX000", "complete table metadata is unavailable"))
+}
+
+fn existing_column_suffix(
+    context: &dyn TiDBContext,
+    schema: Option<&str>,
+    table: &str,
+    column: &str,
+    not_null: Option<bool>,
+    include_type: bool,
+    default_override: Option<Option<String>>,
+) -> ParseResult<String> {
+    let model = existing_alter_table(context, schema, table)?;
+    alter_column_suffix(&model, column, not_null, include_type, default_override)
+}
+
+fn alter_column_suffix(
+    model: &astersql_meta_model::TableInfo,
+    column: &str,
+    not_null: Option<bool>,
+    include_type: bool,
+    default_override: Option<Option<String>>,
+) -> ParseResult<String> {
+    use astersql_meta_model::DefaultValue;
     let column = model
         .Columns
         .iter()

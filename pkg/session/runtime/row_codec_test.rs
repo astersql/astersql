@@ -3,6 +3,29 @@
 use super::row_codec::insert_default_runtime_value;
 
 #[test]
+fn insert_and_existing_rows_use_distinct_column_defaults() {
+    use astersql_meta_model::{ColumnInfo, DefaultValue};
+    let mut column = ColumnInfo::default();
+    column.SetType(astersql_parser_mysql::r#type::TypeVarchar);
+    column
+        .SetOriginDefaultValue(Some(DefaultValue::String(b"draft".to_vec())))
+        .unwrap();
+    column
+        .SetDefaultValue(Some(DefaultValue::String(b"ready".to_vec())))
+        .unwrap();
+    assert_eq!(
+        insert_default_runtime_value(&column).as_deref(),
+        Some("ready")
+    );
+    assert_eq!(
+        super::row_codec::origin_default_runtime_value(&column).as_deref(),
+        Some("draft")
+    );
+    column.SetDefaultValue(None).unwrap();
+    assert_eq!(insert_default_runtime_value(&column), None);
+}
+
+#[test]
 fn timestamp_default_accepts_ast_restored_fractional_precision() {
     for expression in [
         "CURRENT_TIMESTAMP(6)",

@@ -1124,6 +1124,7 @@ impl CatalogQuery {
                         | "pg_type"
                         | "pg_attrdef"
                         | "pg_index"
+                        | "pg_indexes"
                         | "pg_constraint"
                         | "pg_proc"
                         | "pg_language"
@@ -1776,6 +1777,7 @@ impl CatalogQuery {
                 };
                 Ok((array as u8, 0))
             }
+            Expr::CountRows => Ok((8, 0)),
             Expr::ArrayAgg(inner, order) => {
                 for key in order {
                     self.expr_type(&key.expr)?;
@@ -2480,7 +2482,10 @@ impl CatalogQuery {
         // compact row slots used internally by the catalog evaluator.
         let local_slot = slot % CATALOG_ROW_WIDTH;
         let attribute = match (relation.name.as_str(), local_slot) {
-            ("pg_namespace", 1) | ("pg_class", 1) | ("pg_description", 2) | ("pg_settings", _) => {
+            ("pg_namespace", 1)
+            | ("pg_class", 1)
+            | ("pg_description", 2)
+            | ("pg_settings" | "pg_indexes", _) => {
                 SYSTEM_CATALOG_ATTRIBUTES
                     .iter()
                     .find(|column| column.relation == relation.name && column.slot == local_slot)?
@@ -3735,17 +3740,18 @@ impl CatalogQuery {
                     .iter()
                     .filter(|(name, _)| *name != "pg_authid" || administrator)
                     .map(|(name, _)| {
+                        let is_view = *name == "pg_indexes";
                         vec![
                             Value::Text(database.into()),
                             Value::Text("pg_catalog".into()),
                             Value::Text((*name).into()),
-                            Value::Text("BASE TABLE".into()),
+                            Value::Text(if is_view { "VIEW" } else { "BASE TABLE" }.into()),
                             Value::Null,
                             Value::Null,
                             Value::Null,
                             Value::Null,
                             Value::Null,
-                            Value::Text("YES".into()),
+                            Value::Text(if is_view { "NO" } else { "YES" }.into()),
                             Value::Text("NO".into()),
                             Value::Null,
                         ]
@@ -4291,7 +4297,7 @@ impl CatalogQuery {
                 Value::Signed(INTERNAL_LANGUAGE_OID),
                 Value::Text("internal".into()),
             ]],
-            "pg_index" | "pg_constraint" => index_constraint_rows(
+            "pg_index" | "pg_indexes" | "pg_constraint" => index_constraint_rows(
                 name,
                 snapshot
                     .ok_or_else(|| ConnError::Session("schema snapshot is unavailable".into()))?
@@ -4481,7 +4487,9 @@ impl CatalogQuery {
                 row[3] = Value::Signed(i64::from(column.type_oid));
                 row[4] = Value::Signed(-1);
                 row[5] = Value::Signed(0);
-                row[6] = Value::Text((column.relation != "pg_settings").to_string());
+                row[6] = Value::Text(
+                    (!matches!(column.relation, "pg_settings" | "pg_indexes")).to_string(),
+                );
                 row[8] = Value::Text("true".into());
                 let (collation, length) = match column.type_oid {
                     19 => (950, 64), // name uses the C collation.
@@ -5237,7 +5245,7 @@ impl CatalogQuery {
                     _ => unreachable!("validated subscript"),
                 }
             }
-            Expr::ArrayAgg(_, _) | Expr::RowNumber { .. } => {
+            Expr::ArrayAgg(_, _) | Expr::CountRows | Expr::RowNumber { .. } => {
                 return Err(ConnError::UnsupportedCommand(0));
             }
             Expr::Any(value, input) => {
@@ -6834,7 +6842,9 @@ impl CatalogQuery {
             for p in &self.select.projections {
                 let mut expr = p.expr.clone();
                 visit_expr(&mut expr, &mut |expr| {
-                    if let Expr::Call(path, args) = expr
+                    if matches!(expr, Expr::CountRows) {
+                        *expr = Expr::Integer(rows.len() as i64);
+                    } else if let Expr::Call(path, args) = expr
                         && path.last().is_some_and(|name| name == "string_agg")
                     {
                         let mut text = None::<String>;
@@ -7244,7 +7254,7 @@ fn append_catalog_aggregate(output: &mut String, value: &str) -> ConnResult<()> 
 
 fn has_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::ArrayAgg(_, _) => true,
+        Expr::ArrayAgg(_, _) | Expr::CountRows => true,
         Expr::Cast(e, _)
         | Expr::RecordField(e, _)
         | Expr::TypedLiteral(e, _, _)
@@ -7586,6 +7596,41 @@ struct SystemCatalogAttribute {
 }
 const SYSTEM_CATALOG_ATTRIBUTES: &[SystemCatalogAttribute] = &[
     SystemCatalogAttribute {
+        relation: "pg_indexes",
+        slot: 0,
+        attribute: 1,
+        name: "schemaname",
+        type_oid: 19,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_indexes",
+        slot: 1,
+        attribute: 2,
+        name: "tablename",
+        type_oid: 19,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_indexes",
+        slot: 2,
+        attribute: 3,
+        name: "indexname",
+        type_oid: 19,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_indexes",
+        slot: 3,
+        attribute: 4,
+        name: "tablespace",
+        type_oid: 19,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_indexes",
+        slot: 4,
+        attribute: 5,
+        name: "indexdef",
+        type_oid: 25,
+    },
+    SystemCatalogAttribute {
         relation: "pg_settings",
         slot: 0,
         attribute: 1,
@@ -7691,7 +7736,7 @@ pub(crate) fn class_rows(
     let mut rows: Vec<_> = crate::pg_oid::SYSTEM_RELATIONS
         .iter()
         .map(|(name, oid)| {
-            if *name == "pg_settings" {
+            if matches!(*name, "pg_settings" | "pg_indexes") {
                 return class_row(*oid, name, 11, "v");
             }
             let mut row = class_row(*oid, name, 11, "r");
@@ -8376,6 +8421,19 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_class", "relpartbound") => (25, crate::pg_result::CatalogColumnType::PgNodeTree as u8),
         ("pg_settings", "name") => (0, 253),
         ("pg_settings", "setting") => (1, 253),
+        ("pg_indexes", field) => {
+            let attribute = SYSTEM_CATALOG_ATTRIBUTES
+                .iter()
+                .find(|entry| entry.relation == "pg_indexes" && entry.name == field)?;
+            (
+                attribute.slot,
+                if attribute.type_oid == 19 {
+                    crate::pg_result::CatalogColumnType::Name as u8
+                } else {
+                    253
+                },
+            )
+        }
         ("pg_am", "oid") => (0, oid),
         ("pg_am", "amname") => (1, crate::pg_result::CatalogColumnType::Name as u8),
         ("pg_am", "amtype") => (3, internal_char),
@@ -10645,7 +10703,9 @@ fn index_constraint_rows_with_local(
         {
             return Err(unsupported());
         }
-        if relation == "pg_index" && indexes.iter().any(|i| i.State != StatePublic) {
+        if matches!(relation, "pg_index" | "pg_indexes")
+            && indexes.iter().any(|i| i.State != StatePublic)
+        {
             // The PG adapter has no concurrent-index state machine. A native
             // transitional index is unavailable, not an absent successful row.
             return Err(unsupported());
@@ -10710,8 +10770,20 @@ fn index_constraint_rows_with_local(
                 pg_identifier(table_name),
                 names(&columns)
             );
+            if matches!(relation, "pg_index" | "pg_indexes")
+                && index.BackfillState != astersql_meta_model::BackfillStateInapplicable
+            {
+                return Err(unsupported());
+            }
             let mut row = vec![Value::Null; CATALOG_ROW_WIDTH];
-            if relation == "pg_index" {
+            if relation == "pg_indexes" {
+                // Like pg_class.reltablespace, the shared model has no explicit
+                // PostgreSQL tablespace assignment. The view's LEFT JOIN yields NULL.
+                row[0] = Value::Text(schema_name.into());
+                row[1] = Value::Text(table_name.into());
+                row[2] = Value::Text(index.Name.O.clone());
+                row[4] = Value::Text(definition);
+            } else if relation == "pg_index" {
                 row[0] = Value::Signed(oid);
                 row[1] = Value::Signed(relid);
                 row[2] = Value::Signed(columns.len() as i64);
@@ -10751,9 +10823,6 @@ fn index_constraint_rows_with_local(
                 if let Some(classes) = classes {
                     row[9] = Value::Text(classes.join(" "));
                     row[10] = Value::Text(vec!["0"; columns.len()].join(" "));
-                }
-                if index.BackfillState != astersql_meta_model::BackfillStateInapplicable {
-                    return Err(unsupported());
                 }
                 // Only synchronous ordinary indexes are exposed. EXCLUDE,
                 // deferred constraints, CLUSTER, concurrent rebuilds and replica

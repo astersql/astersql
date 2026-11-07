@@ -249,14 +249,21 @@ pub(super) fn datum_to_runtime_value(
 pub(super) fn origin_default_runtime_value(
     column: &astersql_meta_model::ColumnInfo,
 ) -> Option<String> {
-    match column.GetOriginDefaultValue()? {
+    default_runtime_value(column.GetOriginDefaultValue()?, column.DefaultIsExpr)
+}
+
+fn default_runtime_value(
+    value: astersql_meta_model::DefaultValue,
+    is_expression: bool,
+) -> Option<String> {
+    match value {
         astersql_meta_model::DefaultValue::Bool(value) => Some(i64::from(value).to_string()),
         astersql_meta_model::DefaultValue::Int(value) => Some(value.to_string()),
         astersql_meta_model::DefaultValue::Uint(value) => Some(value.to_string()),
         astersql_meta_model::DefaultValue::Float(value) => Some(value.to_string()),
         astersql_meta_model::DefaultValue::String(value) => {
             let value = String::from_utf8_lossy(&value).into_owned();
-            (!column.DefaultIsExpr || value.as_bytes().first().is_some_and(u8::is_ascii_digit))
+            (!is_expression || value.as_bytes().first().is_some_and(u8::is_ascii_digit))
                 .then_some(value)
         }
     }
@@ -363,7 +370,7 @@ pub(super) fn insert_default_runtime_value(
             return Some(value);
         }
     }
-    origin_default_runtime_value(column)
+    default_runtime_value(column.GetDefaultValue()?, false)
 }
 
 /// 运行时字符串转回 Datum。

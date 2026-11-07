@@ -1051,7 +1051,16 @@ fn identifier_parts(
             || statement.as_any().is::<ast::InsertStmt>()
             || statement.as_any().is::<ast::DropTableStmt>()
             || statement.as_any().is::<ast::UpdateStmt>();
-        gate.exact_columns = statement.as_any().is::<ast::SelectStmt>()
+        gate.exact_columns = statement
+            .as_any()
+            .downcast_ref::<ast::CreateIndexStmt>()
+            .is_some_and(|index| {
+                index
+                    .IndexPartSpecifications
+                    .iter()
+                    .all(|key| key.Column.is_some())
+            })
+            || statement.as_any().is::<ast::SelectStmt>()
             || statement.as_any().is::<ast::SetOprStmt>()
             || statement.as_any().is::<ast::InsertStmt>()
             || statement.as_any().is::<ast::UpdateStmt>()

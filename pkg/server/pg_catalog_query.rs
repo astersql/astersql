@@ -48,6 +48,7 @@ pub(crate) enum Expr {
     InSubquery(Box<Expr>, Box<Select>),
     ScalarSubquery(Box<Select>),
     ArrayAgg(Box<Expr>, Vec<Ordering>),
+    CountRows,
     RowNumber {
         partition: Vec<String>,
         order: Vec<String>,
@@ -750,7 +751,13 @@ impl Parser {
                 Some(Token::Word(_) | Token::Quoted(_)) => {
                     let path = self.path()?;
                     if self.symbol('(') {
-                        if path.last().is_some_and(|n| n == "array_agg") {
+                        if (matches!(path.as_slice(), [name] if name == "count")
+                            || matches!(path.as_slice(), [schema, name] if schema == "pg_catalog" && name == "count"))
+                            && self.symbol('*')
+                        {
+                            self.require_symbol(')')?;
+                            Expr::CountRows
+                        } else if path.last().is_some_and(|n| n == "array_agg") {
                             let value = self.expr()?;
                             let mut order = Vec::new();
                             if self.word("order") {
@@ -1368,6 +1375,7 @@ fn scalar_relation() -> Relation {
 fn label(expr: &Expr) -> String {
     match expr {
         Expr::Column(path) | Expr::Call(path, _) => path.last().unwrap().clone(),
+        Expr::CountRows => "count".into(),
         Expr::RowNumber { .. } => "row_number".into(),
         Expr::RecordField(_, field) => field.clone(),
         Expr::Cast(expr, _) | Expr::Subscript(expr, _) => label(expr),
