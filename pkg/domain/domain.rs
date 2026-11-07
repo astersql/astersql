@@ -1934,6 +1934,34 @@ impl Domain {
             .cloned()
     }
 
+    /// Returns entry-count estimates from complete, non-pseudo ANALYZE
+    /// statistics. A missing index is distinct from an analyzed empty index.
+    pub fn analyzed_index_entry_counts(&self, table_id: i64) -> BTreeMap<i64, u64> {
+        let profiles = self
+            .persisted_histograms
+            .lock()
+            .expect("persisted histogram lock poisoned");
+        let Some(profile) = profiles.get(&table_id).filter(|stats| !stats.pseudo) else {
+            return BTreeMap::new();
+        };
+        profile
+            .indexes
+            .iter()
+            .filter(|(_, index)| index.analyzed && index.fully_loaded && index.stats_version == 2)
+            .filter_map(|(&id, index)| {
+                let bucket_count = index.buckets.last().map_or(0, |bucket| bucket.count);
+                let count = u64::try_from(bucket_count)
+                    .ok()?
+                    .checked_add(u64::try_from(index.null_count).ok()?)?;
+                let count = index
+                    .top_n
+                    .iter()
+                    .try_fold(count, |total, (_, count)| total.checked_add(*count))?;
+                Some((id, count))
+            })
+            .collect()
+    }
+
     /// Configures the statistics lease used by asynchronous histogram reloads.
     pub fn set_stats_lease(&self, lease: Duration) -> Result<(), DomainError> {
         self.stats_handle

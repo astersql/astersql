@@ -155,6 +155,9 @@ const MAX_CATALOG_CTE_COLUMNS: usize = 24;
 const MAX_CATALOG_ROWS: usize = 16_384;
 const MAX_CATALOG_JOIN_WORK: usize = 100_000;
 const MAX_CATALOG_AGGREGATE_BYTES: usize = 1024 * 1024;
+const CLASS_RELTUPLES: usize = 26;
+const CLASS_INDEX_TABLE_ID: usize = 27;
+const CLASS_INDEX_ID: usize = 28;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MaterializedColumn {
     name: String,
@@ -184,6 +187,8 @@ struct Execution<'a> {
     type_namespaces: std::cell::RefCell<Option<Vec<astersql_session::runtime::PgNamespaceFact>>>,
     session_identity: std::cell::RefCell<Option<(String, String)>>,
     providers: std::cell::RefCell<std::collections::HashMap<String, CatalogRows>>,
+    index_entry_counts:
+        std::cell::RefCell<std::collections::HashMap<i64, std::collections::BTreeMap<i64, u64>>>,
     ctes: std::cell::RefCell<std::collections::HashMap<usize, CatalogRows>>,
     materialized: std::cell::Cell<usize>,
     work: std::cell::Cell<usize>,
@@ -1790,7 +1795,7 @@ impl CatalogQuery {
                 Ok((array as u8, 0))
             }
             Expr::Arithmetic(left, op, right) => {
-                if *op == '*' {
+                if matches!(op, '*' | '&') {
                     let operand = |expr: &Expr| match expr {
                         Expr::Null => Ok(0),
                         Expr::Integer(n) if i32::try_from(*n).is_ok() => Ok(3),
@@ -1805,7 +1810,12 @@ impl CatalogQuery {
                         // untyped NULL takes its integer peer's type.
                         return Ok((a.max(b), 0));
                     }
-                    return Err(("0A000", "unsupported catalog multiplication types".into()));
+                    let operation = if *op == '*' {
+                        "multiplication"
+                    } else {
+                        "bitwise AND"
+                    };
+                    return Err(("0A000", format!("unsupported catalog {operation} types")));
                 }
                 let a = self.expr_type(left)?.0;
                 let b = self.expr_type(right)?.0;
@@ -2049,6 +2059,16 @@ impl CatalogQuery {
                     ("unnest", [input]) => numeric_array_element(self.expr_type(input)?.0)
                         .map(|code| (code, 0))
                         .ok_or_else(|| ("0A000", "unnest requires a numeric catalog array".into())),
+                    ("btrim", [input, characters])
+                        if [input, characters].into_iter().all(|arg| {
+                            matches!(arg, Expr::Null)
+                                || self
+                                    .expr_type(arg)
+                                    .is_ok_and(|(code, _)| textual_type(code))
+                        }) =>
+                    {
+                        Ok((253, 0))
+                    }
                     ("nullif", [left, right]) => {
                         let left_type = self.expr_type(left)?;
                         let right_type = self.expr_type(right)?.0;
@@ -2483,7 +2503,7 @@ impl CatalogQuery {
         let local_slot = slot % CATALOG_ROW_WIDTH;
         let attribute = match (relation.name.as_str(), local_slot) {
             ("pg_namespace", 1)
-            | ("pg_class", 1)
+            | ("pg_class", 1 | CLASS_RELTUPLES)
             | ("pg_description", 2)
             | ("pg_settings" | "pg_indexes", _) => {
                 SYSTEM_CATALOG_ATTRIBUTES
@@ -2722,6 +2742,7 @@ impl CatalogQuery {
             type_namespaces: Default::default(),
             session_identity: Default::default(),
             providers: Default::default(),
+            index_entry_counts: Default::default(),
             ctes: Default::default(),
             materialized: std::cell::Cell::new(0),
             work: std::cell::Cell::new(0),
@@ -4146,13 +4167,18 @@ impl CatalogQuery {
                 Value::Text(astersql_parser_mysql::r#const::MaxKeyParts.to_string()),
             ]],
             "pg_am" => vec![
-                // pg_am.dat in PostgreSQL 18 defines the adapter's supported
-                // logical table method. No other method is inferred from native storage.
+                // The logical access method identities follow PostgreSQL's pg_am.dat.
                 vec![
                     Value::Signed(HEAP_ACCESS_METHOD),
                     Value::Text("heap".into()),
                     Value::Null,
                     Value::Text("t".into()),
+                ],
+                vec![
+                    Value::Signed(BTREE_ACCESS_METHOD),
+                    Value::Text("btree".into()),
+                    Value::Null,
+                    Value::Text("i".into()),
                 ],
             ],
             "pg_amop" | "pg_amproc" => {
@@ -4494,6 +4520,7 @@ impl CatalogQuery {
                 let (collation, length) = match column.type_oid {
                     19 => (950, 64), // name uses the C collation.
                     25 => (100, -1), // text uses the database default collation.
+                    700 => (0, 4),
                     _ => unreachable!("registered system column type"),
                 };
                 row[15] = Value::Signed(collation);
@@ -5101,6 +5128,25 @@ impl CatalogQuery {
                     .is_some_and(|r| r.name == "pg_class")
                 {
                     let local = slot % CATALOG_ROW_WIDTH;
+                    if local == CLASS_RELTUPLES && row[base] != Value::Null {
+                        let unavailable = || {
+                            database_identity_unavailable("index tuple statistics are unavailable")
+                        };
+                        let (Some(Value::Signed(table)), Some(Value::Signed(index))) = (
+                            row.get(base + CLASS_INDEX_TABLE_ID),
+                            row.get(base + CLASS_INDEX_ID),
+                        ) else {
+                            return Err(unavailable());
+                        };
+                        let mut counts = execution.index_entry_counts.borrow_mut();
+                        let counts = counts.entry(*table).or_insert_with(|| {
+                            execution.context.pg_analyzed_index_entry_counts(*table)
+                        });
+                        return counts
+                            .get(index)
+                            .map(|count| Value::Float(*count as f64))
+                            .ok_or_else(unavailable);
+                    }
                     if local == 15 && row[slot - local] != Value::Null && row[slot] == Value::Null {
                         return Err(database_identity_unavailable(
                             "PostgreSQL access method is unavailable",
@@ -5189,6 +5235,7 @@ impl CatalogQuery {
                     match op {
                         '-' => a.checked_sub(b),
                         '%' => a.checked_rem(b),
+                        '&' => Some(a & b),
                         _ => None,
                     }
                     .ok_or_else(|| {
@@ -6217,14 +6264,18 @@ impl CatalogQuery {
                     ),
                     _ => unreachable!("validated chr"),
                 },
-                // No native index publishes a PostgreSQL access-method OID.
-                // PostgreSQL returns NULL for an unknown method/property.
-                "pg_indexam_has_property" => {
-                    for arg in args {
-                        evaluate(arg)?;
+                "btrim" => match (evaluate(&args[0])?, evaluate(&args[1])?) {
+                    (Value::Null, _) | (_, Value::Null) => Value::Null,
+                    (Value::Text(input), Value::Text(characters)) => {
+                        let characters: std::collections::HashSet<_> = characters.chars().collect();
+                        Value::Text(input.trim_matches(|c| characters.contains(&c)).to_owned())
                     }
-                    Value::Null
-                }
+                    _ => unreachable!("validated btrim"),
+                },
+                "pg_indexam_has_property" => match evaluate(&args[0])? {
+                    Value::Signed(BTREE_ACCESS_METHOD) => Value::Text("true".into()),
+                    _ => Value::Null,
+                },
                 "nullif" => {
                     let left = evaluate(&args[0])?;
                     if left == evaluate(&args[1])? {
@@ -7596,6 +7647,13 @@ struct SystemCatalogAttribute {
 }
 const SYSTEM_CATALOG_ATTRIBUTES: &[SystemCatalogAttribute] = &[
     SystemCatalogAttribute {
+        relation: "pg_class",
+        slot: CLASS_RELTUPLES,
+        attribute: 11,
+        name: "reltuples",
+        type_oid: 700,
+    },
+    SystemCatalogAttribute {
         relation: "pg_indexes",
         slot: 0,
         attribute: 1,
@@ -7698,6 +7756,7 @@ fn namespace_row(oid: i64, name: &str) -> Vec<Value> {
 }
 
 const HEAP_ACCESS_METHOD: i64 = 2;
+const BTREE_ACCESS_METHOD: i64 = 403;
 
 fn class_row(oid: u32, name: &str, namespace: u32, kind: &str) -> Vec<Value> {
     vec![
@@ -7830,6 +7889,15 @@ pub(crate) fn class_rows(
                     if partitioned { "?" } else { "i" },
                 );
                 relation[11] = model.PostgreSQLOwner.map_or(Value::Null, Value::Signed);
+                if !partitioned && index.PostgreSQLBuildComplete && is_ordinary_catalog_index(index)
+                {
+                    relation[15] = Value::Signed(BTREE_ACCESS_METHOD);
+                    if index.ID > 0 {
+                        relation.resize(CLASS_INDEX_ID + 1, Value::Null);
+                        relation[CLASS_INDEX_TABLE_ID] = Value::Signed(model.ID);
+                        relation[CLASS_INDEX_ID] = Value::Signed(index.ID);
+                    }
+                }
                 rows.push(relation);
             }
         }
@@ -8407,6 +8475,7 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_class", "xmin" | "reloptions") => return None,
         ("pg_class", "reltablespace") => (14, oid),
         ("pg_class", "relam") => (15, oid),
+        ("pg_class", "reltuples") => (CLASS_RELTUPLES, 4),
         ("pg_class", "relchecks") => (16, 2),
         ("pg_class", "relhasindex") => (17, 1),
         ("pg_class", "relhasrules") => (18, 1),
@@ -10475,6 +10544,23 @@ fn pg_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+fn is_ordinary_catalog_index(index: &astersql_meta_model::IndexInfo) -> bool {
+    index.Tp == astersql_meta_model::ast::IndexType::Btree
+        && !index.Invisible
+        && !index.Global
+        && !index.Columns.is_empty()
+        && index.Columns.len() <= i16::MAX as usize
+        && !index.MVIndex
+        && index.VectorInfo.is_none()
+        && index.InvertedInfo.is_none()
+        && index.FullTextInfo.is_none()
+        && index.ConditionExprString.is_empty()
+        && index
+            .Columns
+            .iter()
+            .all(|column| column.Length == -1 && !column.UseChangingType)
+}
+
 // Native integer handles have a real primary key but no secondary IndexInfo.
 // Reserve the negative local ID -1 for that projection; ordinary IDs are positive.
 pub(crate) fn catalog_indexes(
@@ -10711,21 +10797,7 @@ fn index_constraint_rows_with_local(
             return Err(unsupported());
         }
         for index in indexes.iter().filter(|i| i.State == StatePublic) {
-            if index.Tp != astersql_meta_model::ast::IndexType::Btree
-                || index.Invisible
-                || index.Global
-                || index.Columns.is_empty()
-                || index.Columns.len() > i16::MAX as usize
-                || index.MVIndex
-                || index.VectorInfo.is_some()
-                || index.InvertedInfo.is_some()
-                || index.FullTextInfo.is_some()
-                || !index.ConditionExprString.is_empty()
-                || index
-                    .Columns
-                    .iter()
-                    .any(|c| c.Length != -1 || c.UseChangingType)
-            {
+            if !is_ordinary_catalog_index(index) {
                 return Err(unsupported());
             }
             let columns = key_columns(

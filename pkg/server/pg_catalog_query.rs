@@ -578,10 +578,17 @@ impl Parser {
     }
     fn scalar(&mut self) -> ParseResult<Expr> {
         let mut expr = self.subtract()?;
-        while self.symbol('|') {
-            self.require_symbol('|')?;
+        loop {
+            let op = if self.symbol('&') {
+                '&'
+            } else if self.symbol('|') {
+                self.require_symbol('|')?;
+                '|'
+            } else {
+                break;
+            };
             self.predicate_budget()?;
-            expr = Expr::Arithmetic(Box::new(expr), '|', Box::new(self.subtract()?));
+            expr = Expr::Arithmetic(Box::new(expr), op, Box::new(self.subtract()?));
         }
         Ok(expr)
     }
@@ -679,6 +686,7 @@ impl Parser {
                         | Expr::Equal(_, _)
                         | Expr::And(_, _)
                         | Expr::Or(_, _)
+                        | Expr::Arithmetic(_, '&', _)
                 ) {
                     return Err(unsupported("unsupported catalog simple CASE operand"));
                 }
@@ -776,6 +784,17 @@ impl Parser {
                             }
                             self.require_symbol(')')?;
                             Expr::ArrayAgg(Box::new(value), order)
+                        } else if matches!(path.as_slice(), [name] if name == "trim")
+                            && self.word("both")
+                        {
+                            let characters = self.expr()?;
+                            self.require_word("from")?;
+                            let input = self.expr()?;
+                            self.require_symbol(')')?;
+                            Expr::Call(
+                                vec!["pg_catalog".into(), "btrim".into()],
+                                vec![input, characters],
+                            )
                         } else {
                             let mut args = Vec::new();
                             if !self.symbol(')') {

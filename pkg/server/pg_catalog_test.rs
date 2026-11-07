@@ -29982,6 +29982,7 @@ fn refresh_row(columns: &[RefreshColumn], format: i16, values: &[Option<&str>]) 
                     21 => value.parse::<i16>().unwrap().to_be_bytes().to_vec(),
                     23 => value.parse::<i32>().unwrap().to_be_bytes().to_vec(),
                     26 => value.parse::<u32>().unwrap().to_be_bytes().to_vec(),
+                    700 => value.parse::<f32>().unwrap().to_be_bytes().to_vec(),
                     19 | 25 => value.as_bytes().to_vec(),
                     _ => unreachable!("refresh probe field type {oid}"),
                 };
@@ -32233,4 +32234,203 @@ fn cat14_65() {
     for socket in [&mut reader, &mut owner, &mut admin] {
         send(socket, b'X', b"");
     }
+}
+
+#[test]
+fn cat14_56_index_facts() {
+    const DB: &str = "cat14_56_index_facts";
+    const ROLE: &str = "cat14_56_index_owner";
+    const INDEX: &str = r#"SELECT t.unique_key, t.position,
+        trim(both '"' from pg_catalog.pg_get_indexdef(t.id, t.position, false)) AS column_name,
+        CASE t.method WHEN 'btree' THEN
+            CASE t.options[t.position - 1] & 1::smallint WHEN 1 THEN 'D' ELSE 'A' END
+        ELSE NULL END AS direction, t.predicate
+        FROM (
+            SELECT ci.oid AS id, i.indisunique AS unique_key,
+                (information_schema._pg_expandarray(i.indkey)).n AS position,
+                i.indoption AS options, am.amname AS method,
+                pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate
+            FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class ci ON ci.oid=i.indexrelid
+            JOIN pg_catalog.pg_am am ON ci.relam=am.oid
+            WHERE ci.relname='Ix%_Facts'
+        ) t ORDER BY t.position"#;
+    const TUPLES: &str =
+        r#"SELECT c.reltuples FROM pg_catalog.pg_class c WHERE c.relname='Ix%_Facts'"#;
+    const PAGES: &str =
+        r#"SELECT c.relpages FROM pg_catalog.pg_class c WHERE c.relname='Ix%_Facts'"#;
+    const TUPLE_COLUMNS: &[RefreshColumn] = &[("reltuples", 700, 4, 1259, 11)];
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute(&format!("CREATE DATABASE {DB}")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let connect = |role: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(SNAPSHOT_TIMEOUT)).unwrap();
+            let body = [
+                196608u32.to_be_bytes().as_slice(),
+                format!("user\0{role}\0database\0{DB}\0\0").as_bytes(),
+            ]
+            .concat();
+            socket
+                .write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&body).unwrap();
+            assert!(until_ready(&mut socket).iter().all(|(tag, _)| *tag != b'E'));
+            socket
+        };
+        let mut admin = connect("root");
+        for sql in [
+            format!("CREATE ROLE {ROLE} LOGIN"),
+            "ALTER SCHEMA public OWNER TO root".to_string(),
+            format!("GRANT CONNECT ON DATABASE {DB} TO {ROLE}"),
+            format!("GRANT USAGE,CREATE ON SCHEMA public TO {ROLE}"),
+        ] {
+            refresh_query_ok(&mut admin, &sql, b'I');
+        }
+        native
+            .execute(&format!(
+                "GRANT ALTER,DROP,CREATE,INSERT,SELECT,INDEX ON {DB}.* TO '{ROLE}'@'%'"
+            ))
+            .unwrap();
+        let mut owner = connect(ROLE);
+        for sql in [
+            r#"CREATE TABLE public."Mixed.Dot" ("Key Col" integer, id integer)"#,
+            r#"CREATE INDEX "Ix%_Facts" ON public."Mixed.Dot" ("Key Col", id)"#,
+            r#"INSERT INTO public."Mixed.Dot" VALUES (1, 1), (NULL, 2)"#,
+        ] {
+            refresh_query_ok(&mut owner, sql, b'I');
+        }
+        let messages = refresh_query_ok(&mut owner, INDEX, b'I');
+        assert_eq!(
+            columns(&messages[0].1),
+            [
+                ("unique_key".into(), 16),
+                ("position".into(), 23),
+                ("column_name".into(), 25),
+                ("direction".into(), 25),
+                ("predicate".into(), 25),
+            ]
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|(tag, _)| *tag == b'D')
+                .map(|(_, bytes)| bytes.clone())
+                .collect::<Vec<_>>(),
+            [
+                row(&[Some("f"), Some("1"), Some("Key Col"), Some("A"), None]),
+                row(&[Some("f"), Some("2"), Some("id"), Some("A"), None]),
+            ]
+        );
+        let mask = refresh_query_ok(
+            &mut owner,
+            "SELECT 3::smallint & 1::smallint AS mask, NULL & 1::smallint AS unknown, pg_catalog.pg_indexam_has_property(oid,'can_order') AS can_order FROM pg_catalog.pg_am WHERE amname='btree'",
+            b'I',
+        );
+        assert_eq!(
+            columns(&mask[0].1),
+            [
+                ("mask".into(), 21),
+                ("unknown".into(), 21),
+                ("can_order".into(), 16)
+            ]
+        );
+        assert!(mask.contains(&(b'D', row(&[Some("1"), None, Some("t")]))));
+        let rejected = |socket: &mut TcpStream, sql: &str, message: &str, state: u8| {
+            let messages = query(socket, sql);
+            assert_eq!(messages.last(), Some(&(b'Z', vec![state])));
+            assert!(
+                !messages.iter().any(|(tag, _)| *tag == b'D'),
+                "{messages:?}"
+            );
+            assert!(
+                messages.iter().any(|(tag, body)| {
+                    *tag == b'E'
+                        && body.windows(7).any(|w| w == b"C0A000\0")
+                        && body.windows(message.len()).any(|w| w == message.as_bytes())
+                }),
+                "{sql}: {messages:?}"
+            );
+        };
+        rejected(
+            &mut owner,
+            TUPLES,
+            "index tuple statistics are unavailable",
+            b'I',
+        );
+        rejected(&mut owner, PAGES, "relpages", b'I');
+        native
+            .execute(&format!("ANALYZE TABLE {DB}.`Mixed.Dot`"))
+            .unwrap();
+
+        for format in [None, Some(0), Some(1)] {
+            refresh_request(&mut owner, TUPLES, format);
+            assert_refresh_result(
+                &until_ready(&mut owner),
+                format,
+                TUPLE_COLUMNS,
+                &[vec![Some("2")]],
+            );
+            if format.is_some() {
+                close_refresh_statement(&mut owner);
+            }
+        }
+
+        refresh_query_ok(&mut owner, "BEGIN", b'T');
+        rejected(&mut owner, PAGES, "relpages", b'E');
+        refresh_query_ok(&mut owner, "ROLLBACK", b'I');
+        assert!(
+            refresh_query_ok(&mut owner, "SELECT 1", b'I').contains(&(b'D', row(&[Some("1")])))
+        );
+        refresh_query_ok(&mut owner, r#"DROP TABLE public."Mixed.Dot""#, b'I');
+        assert_refresh_result(
+            &query(&mut owner, INDEX),
+            None,
+            &[
+                ("unique_key", 16, 1, 2610, 5),
+                ("position", 23, 4, 0, 0),
+                ("column_name", 25, -1, 0, 0),
+                ("direction", 25, -1, 0, 0),
+                ("predicate", 25, -1, 0, 0),
+            ],
+            &[],
+        );
+        for sql in [
+            r#"CREATE TABLE public."Mixed.Dot" (replacement integer)"#,
+            r#"CREATE INDEX "Ix%_Facts" ON public."Mixed.Dot" (replacement)"#,
+        ] {
+            refresh_query_ok(&mut owner, sql, b'I');
+        }
+        rejected(
+            &mut owner,
+            TUPLES,
+            "index tuple statistics are unavailable",
+            b'I',
+        );
+        send(&mut owner, b'X', &[]);
+        send(&mut admin, b'X', &[]);
+    }));
+    service.close();
+    let database = native.execute(&format!("DROP DATABASE IF EXISTS {DB}"));
+    let role = native.execute(&format!("DROP USER IF EXISTS '{ROLE}'@'%'"));
+    domain.close();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+    database.unwrap();
+    role.unwrap();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
 }

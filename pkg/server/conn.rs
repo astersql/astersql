@@ -954,6 +954,12 @@ pub trait TiDBContext: Send + Sync {
     fn pg_local_temporary_models(&self) -> ConnResult<Vec<astersql_meta_model::TableInfo>> {
         Ok(Vec::new())
     }
+    fn pg_analyzed_index_entry_counts(
+        &self,
+        _table_id: i64,
+    ) -> std::collections::BTreeMap<i64, u64> {
+        std::collections::BTreeMap::new()
+    }
     /// Evaluate shared owner/table/column ACL facts for an execution-snapshot model.
     fn pg_standard_table_visible(
         &self,

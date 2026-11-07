@@ -2103,6 +2103,13 @@ impl ConcreteTiDBContext {
 }
 
 impl TiDBContext for ConcreteTiDBContext {
+    fn pg_analyzed_index_entry_counts(
+        &self,
+        table_id: i64,
+    ) -> std::collections::BTreeMap<i64, u64> {
+        self.domain.analyzed_index_entry_counts(table_id)
+    }
+
     fn pg_numeric_locale(
         &self,
         monetary: bool,
