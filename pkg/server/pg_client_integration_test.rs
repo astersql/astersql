@@ -67,6 +67,107 @@ impl Drop for CloseServer<'_> {
 }
 
 #[test]
+fn cat14_50() {
+    const BOOT: &str = "cat14_50_boot";
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/cat14_50/libpq.py");
+    assert!(
+        std::env::var_os("PG_LIBPQ_LIBRARY").is_some(),
+        "PG_LIBPQ_LIBRARY must select a real libpq 18 build"
+    );
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let pg = server.postgres_listener_addr().unwrap();
+    let mysql = server.listener_addr().unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        server.close();
+        let results = [
+            "DROP DATABASE IF EXISTS cli_catalog",
+            "DROP DATABASE IF EXISTS cat14_50_boot",
+            "DROP USER IF EXISTS 'cat14_50_reader'@'%'",
+            "DROP USER IF EXISTS 'cat14_50_owner'@'%'",
+        ]
+        .map(|sql| native.execute(sql));
+        domain.close();
+        if !std::thread::panicking() {
+            for result in results {
+                result.unwrap();
+            }
+            assert!(TcpStream::connect(pg).is_err());
+            assert!(TcpStream::connect(mysql).is_err());
+        }
+    });
+
+    native.execute("CREATE DATABASE cat14_50_boot").unwrap();
+    let run_libpq = |phase| {
+        let result = Command::new("python3")
+            .arg(SCRIPT)
+            .args([
+                "aster",
+                phase,
+                "127.0.0.1",
+                &pg.port().to_string(),
+                BOOT,
+                "root",
+            ])
+            .output()
+            .expect("Python 3 is required to call the external libpq client");
+        println!(
+            "cat14_50 libpq {phase} exit={:?}\n{}",
+            result.status.code(),
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    run_libpq("setup");
+    // The PG owner still uses the native planner for table DDL and INSERT.
+    native
+        .execute("GRANT CREATE,DROP,INSERT,SELECT ON cli_catalog.* TO 'cat14_50_owner'@'%'")
+        .unwrap();
+
+    let mut socket = TcpStream::connect(mysql).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut socket);
+    mysql_query(
+        &mut socket,
+        "CREATE TABLE cat14_50_boot.mysql_probe (id INT)",
+    );
+    mysql_query(
+        &mut socket,
+        "INSERT INTO cat14_50_boot.mysql_probe VALUES (50)",
+    );
+    let mysql_probe = |socket: &mut TcpStream, phase| {
+        let sql = "SELECT id FROM cat14_50_boot.mysql_probe";
+        let rows = mysql_query(socket, sql);
+        println!("cat14_50 MySQL {phase} sql={sql} rows={rows:?}");
+        assert_eq!(rows, vec![vec![Some(b"50".to_vec())]]);
+    };
+    mysql_probe(&mut socket, "before");
+    run_libpq("workflow");
+    mysql_probe(&mut socket, "after");
+    mysql_packet(&mut socket, 0, &[0x0e]); // COM_PING
+    assert_eq!(mysql_read(&mut socket).first(), Some(&0));
+    mysql_packet(&mut socket, 0, &[0x01]); // COM_QUIT
+}
+
+#[test]
 fn pg_core_libpq_insert_readback() {
     let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
     let server = start_client_server(domain, Some(0));
