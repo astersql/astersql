@@ -28663,3 +28663,390 @@ fn cat14_40() {
         "cat14_40: table_oid={oid}; parameter=26; oid column=(1259,1,26,4,-1); text={decimal}, binary={binary:02x?}; NULL and boundaries empty; Bind rejects 08P01/22P03/22P02/22003; Q 42P02; I/T/E recovery and cleanup"
     );
 }
+
+#[test]
+fn cat14_41() {
+    const SOURCE: &str = "FROM pg_catalog.pg_class c WHERE c.relname='cat14_41_t'";
+    const BASE: &str = "SELECT c.oid AS id, NULL::oid AS absent FROM pg_catalog.pg_class c WHERE c.relname='cat14_41_t'";
+
+    // Each pair changes one parser counter. The outer SELECT counts toward
+    // query depth, and the innermost column reference counts as an atom.
+    let joins = |count| {
+        let mut sql =
+            format!("SELECT c.oid AS id, n{count}.oid AS absent FROM pg_catalog.pg_class c");
+        for i in 1..count {
+            sql.push_str(&format!(
+                " JOIN pg_catalog.pg_namespace n{i} ON n{i}.oid=c.relnamespace"
+            ));
+        }
+        sql.push_str(&format!(
+            " LEFT JOIN pg_catalog.pg_namespace n{count} ON n{count}.oid=c.relnamespace AND n{count}.nspname='cat14_41_missing' WHERE c.relname='cat14_41_t'"
+        ));
+        sql
+    };
+    let nested = |count| {
+        let mut expr = "c.oid".to_string();
+        for _ in 1..count {
+            expr = format!("(SELECT {expr} {SOURCE})");
+        }
+        format!("SELECT {expr} AS id, NULL::oid AS absent {SOURCE}")
+    };
+    let ctes = |count| {
+        let mut sql = format!("WITH x1 AS (SELECT c.oid AS id {SOURCE})");
+        for i in 2..=count {
+            sql.push_str(&format!(", x{i} AS (SELECT id FROM x{})", i - 1));
+        }
+        format!("{sql} SELECT id, NULL::oid AS absent FROM x{count}")
+    };
+    let width = |count| {
+        let projections = (1..=count)
+            .map(|i| format!("c.oid AS v{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "WITH x AS (SELECT {projections} {SOURCE}) SELECT v{count} AS id, NULL::oid AS absent FROM x"
+        )
+    };
+    let unions = |arms| format!("{BASE}{}", format!(" UNION ALL {BASE}").repeat(arms));
+    let depth = |count: usize| {
+        format!(
+            "SELECT {}c.oid{} AS id, NULL::oid AS absent {SOURCE}",
+            "(".repeat(count - 1),
+            ")".repeat(count - 1)
+        )
+    };
+    let predicates = |count: usize| format!("{BASE}{}", " AND true".repeat(count - 1));
+    let branches = |count: usize| {
+        format!(
+            "SELECT CASE {} WHEN true THEN c.oid ELSE NULL::oid END AS id, NULL::oid AS absent {SOURCE}",
+            "WHEN false THEN NULL::oid ".repeat(count - 1)
+        )
+    };
+    let cases = [
+        (
+            "join",
+            8,
+            9,
+            joins(8),
+            joins(9),
+            "at most eight joins",
+            1,
+            [(1259, 1), (2615, 1)],
+        ),
+        (
+            "query_depth",
+            8,
+            9,
+            nested(8),
+            nested(9),
+            "nesting exceeds eight levels",
+            1,
+            [(0, 0); 2],
+        ),
+        (
+            "cte_count",
+            16,
+            17,
+            ctes(16),
+            ctes(17),
+            "at most sixteen CTEs",
+            1,
+            [(0, 0); 2],
+        ),
+        (
+            "cte_columns",
+            24,
+            25,
+            width(24),
+            width(25),
+            "CTEs exceed the column limit",
+            1,
+            [(0, 0); 2],
+        ),
+        (
+            "union_arms",
+            16,
+            17,
+            unions(16),
+            unions(17),
+            "at most sixteen UNION arms",
+            17,
+            [(1259, 1), (0, 0)],
+        ),
+        (
+            "expression_depth",
+            64,
+            65,
+            depth(64),
+            depth(65),
+            "expression nesting is too deep",
+            1,
+            [(1259, 1), (0, 0)],
+        ),
+        (
+            "predicates",
+            128,
+            129,
+            predicates(128),
+            predicates(129),
+            "too many catalog predicate terms",
+            1,
+            [(1259, 1), (0, 0)],
+        ),
+        (
+            "case_branches",
+            32,
+            33,
+            branches(32),
+            branches(33),
+            "too many catalog CASE branches",
+            1,
+            [(0, 0); 2],
+        ),
+    ];
+    for (label, lower, upper, accepted, rejected, ..) in &cases {
+        println!("cat14_41_sql {label} {lower} {accepted}");
+        println!("cat14_41_sql {label} {upper} {rejected}");
+    }
+
+    #[track_caller]
+    fn ok(socket: &mut TcpStream, sql: &str, status: u8) -> Vec<(u8, Vec<u8>)> {
+        let messages = query(socket, sql);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{sql}: {messages:?}");
+        assert_eq!(messages.last(), Some(&(b'Z', vec![status])), "{sql}");
+        messages
+    }
+
+    fn parse(socket: &mut TcpStream, sql: &str) {
+        send(
+            socket,
+            b'P',
+            &[b"boundary\0", sql.as_bytes(), b"\0\0\0"].concat(),
+        );
+    }
+
+    #[track_caller]
+    fn rejected(messages: &[(u8, Vec<u8>)], code: &str, diagnostic: &str, status: u8) {
+        assert_eq!(
+            messages.iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"EZ",
+            "expected {code} {diagnostic}: {messages:?}"
+        );
+        let error = String::from_utf8_lossy(&messages[0].1);
+        assert!(
+            error.split('\0').any(|field| field == format!("C{code}")),
+            "{error:?}"
+        );
+        assert!(error.contains(diagnostic), "{error:?}");
+        assert_eq!(messages[1].1, [status]);
+    }
+
+    fn description(origins: [(u32, i16); 2], format: i16) -> (u8, Vec<u8>) {
+        let mut body = vec![0, 2];
+        for (name, (relation, attribute)) in
+            [b"id\0".as_slice(), b"absent\0"].into_iter().zip(origins)
+        {
+            body.extend(name);
+            body.extend(relation.to_be_bytes());
+            body.extend(attribute.to_be_bytes());
+            body.extend(26u32.to_be_bytes());
+            body.extend(4i16.to_be_bytes());
+            body.extend((-1i32).to_be_bytes());
+            body.extend(format.to_be_bytes());
+        }
+        (b'T', body)
+    }
+
+    #[track_caller]
+    fn verify(socket: &mut TcpStream, sql: &str, oid: u32, rows: usize, origins: [(u32, i16); 2]) {
+        let decimal = oid.to_string();
+        let text = row(&[Some(&decimal), None]);
+        let binary = [
+            b"\0\x02\0\0\0\x04".as_slice(),
+            &oid.to_be_bytes(),
+            &(-1i32).to_be_bytes(),
+        ]
+        .concat();
+        let command = (b'C', format!("SELECT {rows}\0").into_bytes());
+        let ready = (b'Z', vec![b'I']);
+        let mut expected = vec![description(origins, 0)];
+        expected.extend(std::iter::repeat_n((b'D', text.clone()), rows));
+        expected.extend([command.clone(), ready.clone()]);
+        assert_eq!(ok(socket, sql, b'I'), expected, "{sql}");
+
+        parse(socket, sql);
+        send(socket, b'D', b"Sboundary\0");
+        send(socket, b'S', &[]);
+        assert_eq!(
+            until_ready(socket),
+            [
+                (b'1', vec![]),
+                (b't', vec![0, 0]),
+                description(origins, 0),
+                ready.clone()
+            ],
+            "{sql}"
+        );
+        for (format, data) in [(0i16, text), (1i16, binary)] {
+            send(
+                socket,
+                b'B',
+                &[
+                    b"portal\0boundary\0\0\0\0\0\0\x01".as_slice(),
+                    &format.to_be_bytes(),
+                ]
+                .concat(),
+            );
+            send(socket, b'D', b"Pportal\0");
+            send(socket, b'E', b"portal\0\0\0\0\0");
+            send(socket, b'C', b"Pportal\0");
+            send(socket, b'S', &[]);
+            let mut expected = vec![(b'2', vec![]), description(origins, format)];
+            expected.extend(std::iter::repeat_n((b'D', data), rows));
+            expected.extend([command.clone(), (b'3', vec![]), ready.clone()]);
+            assert_eq!(until_ready(socket), expected, "{sql}, format {format}");
+        }
+        send(socket, b'C', b"Sboundary\0");
+        send(socket, b'S', &[]);
+        assert_eq!(until_ready(socket), [(b'3', vec![]), ready]);
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute("CREATE DATABASE cat14_41_db").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        let database = native.execute("DROP DATABASE cat14_41_db");
+        let reader = native.execute("DROP USER IF EXISTS 'cat14_41_reader'@'%'");
+        let owner = native.execute("DROP USER IF EXISTS 'cat14_41_owner'@'%'");
+        domain.close();
+        if !std::thread::panicking() {
+            database.unwrap();
+            reader.unwrap();
+            owner.unwrap();
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+
+    let connect = |user: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0cat14_41_db\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let messages = until_ready(&mut socket);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
+        assert_eq!(messages.last(), Some(&(b'Z', vec![b'I'])));
+        ok(&mut socket, "SET search_path=public,pg_catalog", b'I');
+        socket
+    };
+
+    let mut admin = connect("root");
+    ok(&mut admin, "CREATE ROLE cat14_41_owner LOGIN", b'I');
+    ok(&mut admin, "CREATE ROLE cat14_41_reader LOGIN", b'I');
+    ok(&mut admin, "ALTER SCHEMA public OWNER TO root", b'I');
+    native
+        .execute("GRANT ALTER,DROP,CREATE,INSERT,SELECT ON cat14_41_db.* TO 'cat14_41_owner'@'%'")
+        .unwrap();
+    ok(
+        &mut admin,
+        "GRANT USAGE,CREATE ON SCHEMA public TO cat14_41_owner",
+        b'I',
+    );
+    ok(
+        &mut admin,
+        "GRANT USAGE ON SCHEMA public TO cat14_41_reader",
+        b'I',
+    );
+    let mut owner = connect("cat14_41_owner");
+    let mut reader = connect("cat14_41_reader");
+    ok(
+        &mut owner,
+        "CREATE TABLE public.cat14_41_t(id integer)",
+        b'I',
+    );
+    ok(&mut owner, "INSERT INTO public.cat14_41_t VALUES (7)", b'I');
+    let table = domain
+        .info_schema()
+        .TableByName(
+            &astersql_infoschema::CiString::new("cat14_41_db"),
+            &astersql_infoschema::CiString::new("cat14_41_t"),
+        )
+        .unwrap();
+    let oid = crate::pg_oid::table_oid(table.Meta().id).unwrap();
+    const USER_TABLE: &str = "SELECT id FROM public.cat14_41_t";
+    rejected(&query(&mut reader, USER_TABLE), "42501", "", b'I');
+
+    for (user, socket) in [("owner", &mut owner), ("reader", &mut reader)] {
+        for (label, lower, upper, accepted, invalid, diagnostic, rows, origins) in &cases {
+            verify(socket, accepted, oid, *rows, *origins);
+            rejected(&query(socket, invalid), "0A000", diagnostic, b'I');
+            assert!(ok(socket, "SELECT 1", b'I').contains(&(b'D', row(&[Some("1")]))));
+            parse(socket, invalid);
+            // A pipelined Describe must be skipped until Sync after Parse fails.
+            send(socket, b'D', b"Sboundary\0");
+            send(socket, b'S', &[]);
+            rejected(&until_ready(socket), "0A000", diagnostic, b'I');
+
+            ok(socket, "BEGIN", b'T');
+            parse(socket, invalid);
+            send(socket, b'S', &[]);
+            rejected(&until_ready(socket), "0A000", diagnostic, b'E');
+            rejected(&query(socket, "SELECT 1"), "25P02", "", b'E');
+            ok(socket, "ROLLBACK", b'I');
+            verify(socket, accepted, oid, *rows, *origins);
+            println!(
+                "cat14_41_result {user} {label} {lower}/{upper}: rows={rows} id={oid} absent=NULL origins={origins:?} types=(26,4,-1)x2 formats=0/1 SQLSTATE=0A000,25P02 status=I/T/E/I"
+            );
+        }
+    }
+    ok(
+        &mut owner,
+        "GRANT SELECT ON public.cat14_41_t TO cat14_41_reader",
+        b'I',
+    );
+    assert!(ok(&mut reader, USER_TABLE, b'I').contains(&(b'D', row(&[Some("7")]))));
+    ok(
+        &mut owner,
+        "REVOKE SELECT ON public.cat14_41_t FROM cat14_41_reader",
+        b'I',
+    );
+    rejected(&query(&mut reader, USER_TABLE), "42501", "", b'I');
+    ok(&mut owner, "DROP TABLE public.cat14_41_t", b'I');
+    assert_eq!(
+        ok(&mut reader, BASE, b'I'),
+        [
+            description([(1259, 1), (0, 0)], 0),
+            (b'C', b"SELECT 0\0".to_vec()),
+            (b'Z', vec![b'I']),
+        ]
+    );
+    for socket in [&mut reader, &mut owner, &mut admin] {
+        send(socket, b'X', &[]);
+    }
+}
