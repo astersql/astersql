@@ -467,6 +467,7 @@ pub(crate) enum CatalogColumnType {
     PgNodeTree = 243,
     Varchar = 244,
     YesOrNo = 245,
+    Regproc = 246,
 }
 impl CatalogColumnType {
     fn from_code(code: u8) -> Option<Self> {
@@ -489,6 +490,7 @@ impl CatalogColumnType {
             243 => Self::PgNodeTree,
             244 => Self::Varchar,
             245 => Self::YesOrNo,
+            246 => Self::Regproc,
             _ => return None,
         })
     }
@@ -504,6 +506,7 @@ impl CatalogColumnType {
             Self::AclArray => (1034, -1),
             Self::Oid => (26, 4),
             Self::Regclass => (2205, 4),
+            Self::Regproc => (24, 4),
             Self::Int2Array => (1005, -1),
             Self::Int4Array => (1007, -1),
             Self::OidArray => (1028, -1),
@@ -567,6 +570,17 @@ fn pg_type(column: &ColumnInfo, native: Option<&NativeType>) -> io::Result<(u32,
 use astersql_types::pg_array::float_text;
 
 fn value_text(value: &Value, oid: u32) -> io::Result<Option<Vec<u8>>> {
+    if oid == 24 {
+        return match value {
+            Value::Null => Ok(None),
+            Value::Signed(oid) => Ok(Some(
+                crate::pg_catalog::registered_function_name(*oid)
+                    .map_or_else(|| oid.to_string(), str::to_owned)
+                    .into_bytes(),
+            )),
+            _ => Err(invalid("regproc requires its OID carrier")),
+        };
+    }
     if oid == 2206 {
         return match value {
             Value::Null => Ok(None),
@@ -902,6 +916,14 @@ fn value_binary(value: &Value, oid: u32) -> io::Result<Option<Vec<u8>>> {
                 .map(|oid| Some(oid.to_be_bytes().to_vec()))
                 .map_err(|_| invalid("invalid regtype OID")),
             _ => Err(invalid("regtype requires its OID carrier")),
+        };
+    }
+    if oid == 24 {
+        return match value {
+            Value::Signed(oid) => u32::try_from(*oid)
+                .map(|oid| Some(oid.to_be_bytes().to_vec()))
+                .map_err(|_| invalid("invalid regproc OID")),
+            _ => Err(invalid("regproc requires its OID carrier")),
         };
     }
     if oid == 1034 {

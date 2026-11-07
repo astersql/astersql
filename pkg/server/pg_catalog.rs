@@ -734,25 +734,53 @@ impl CatalogQuery {
             self.cte_columns.insert(cte.id, fields);
             self.select.ctes[cte_index].query = query.select;
         }
-        // NATURAL joins compare every shared name and expose it once in
+        // NATURAL and USING compare merged columns and expose them once in
         // unqualified references and SELECT *. Qualified columns retain slots.
         for index in 0..self.select.joins.len() {
-            if !self.select.joins[index].natural {
+            let join = &self.select.joins[index];
+            let natural = join.natural;
+            if !natural && join.using.is_empty() {
                 continue;
             }
-            let right = self.select.joins[index].relation.clone();
-            let right_names = self.relation_names(&right)?;
+            let right = join.relation.clone();
+            let names = if natural {
+                self.relation_names(&right)?
+            } else {
+                join.using.clone()
+            };
             let mut scope = self.clone();
             scope.select.joins.truncate(index);
             let mut on = Expr::Boolean(true);
             let mut seen = std::collections::HashSet::new();
-            for name in right_names {
+            for name in names {
                 if !seen.insert(name.clone()) {
-                    return Err(("42702", "ambiguous NATURAL JOIN column".into()));
+                    return Err(("42702", "ambiguous merged JOIN column".into()));
                 }
-                let field = scope.column(&[name.clone()]);
+                let field = scope.column(std::slice::from_ref(&name));
                 if field.as_ref().is_err_and(|(code, _)| *code == "42702") {
                     return Err(field.unwrap_err());
+                }
+                if !natural {
+                    let right_field = self.column(&[right.alias.clone(), name.clone()]);
+                    if right_field
+                        .as_ref()
+                        .is_err_and(|(code, _)| *code == "42702")
+                    {
+                        return Err(right_field.unwrap_err());
+                    }
+                    let (Ok((_, left_type, _)), Ok((_, right_type, _))) = (&field, right_field)
+                    else {
+                        return Err((
+                            "42703",
+                            format!("JOIN USING column {name} must exist on both sides"),
+                        ));
+                    };
+                    if *left_type != right_type {
+                        return Err((
+                            "0A000",
+                            "catalog JOIN USING requires matching column types".into(),
+                        ));
+                    }
                 }
                 if field.is_ok() {
                     let left = scope
@@ -763,7 +791,7 @@ impl CatalogQuery {
                         Box::new(on),
                         Box::new(Expr::Equal(
                             Box::new(Expr::Column(vec![left.alias.clone(), name.clone()])),
-                            Box::new(Expr::Column(vec![right.alias.clone(), name])),
+                            Box::new(Expr::Column(vec![right.alias.clone(), name.clone()])),
                         )),
                     );
                 }
@@ -777,26 +805,38 @@ impl CatalogQuery {
                 let mut wildcard = Vec::new();
                 for (index, relation) in self.relations().enumerate() {
                     let names = self.relation_names(relation)?;
-                    let natural = index > 0 && self.select.joins[index - 1].natural;
-                    if natural {
-                        // SQL orders merged columns first, preserving their left order.
+                    let join = index.checked_sub(1).map(|i| &self.select.joins[i]);
+                    let merged = |name: &String| {
+                        join.is_some_and(|j| {
+                            if j.natural {
+                                names.contains(name)
+                            } else {
+                                j.using.contains(name)
+                            }
+                        })
+                    };
+                    if let Some(join) = join.filter(|j| j.natural || !j.using.is_empty()) {
+                        // NATURAL keeps left column order. USING lists the merged columns explicitly.
                         let (mut common, remaining): (Vec<pg_catalog_query::Projection>, Vec<_>) =
                             wildcard
                                 .into_iter()
-                                .partition(|p: &pg_catalog_query::Projection| {
-                                    names.contains(&p.name)
-                                });
+                                .partition(|p: &pg_catalog_query::Projection| merged(&p.name));
+                        if !join.natural {
+                            common.sort_by_key(|p| {
+                                join.using.iter().position(|name| name == &p.name)
+                            });
+                        }
                         common.extend(remaining);
                         wildcard = common;
                     }
-                    for name in names {
-                        if natural && seen.contains(&name) {
+                    for name in &names {
+                        if merged(name) && seen.contains(name) {
                             continue;
                         }
                         seen.insert(name.clone());
                         wildcard.push(pg_catalog_query::Projection {
                             expr: Expr::Column(vec![relation.alias.clone(), name.clone()]),
-                            name,
+                            name: name.clone(),
                         });
                     }
                 }
@@ -943,6 +983,7 @@ impl CatalogQuery {
             joins.push(pg_catalog_query::Join {
                 left: false,
                 natural: false,
+                using: Vec::new(),
                 relation: relations[i].clone(),
                 on: on.expect("connected join has a predicate"),
             });
@@ -1486,8 +1527,11 @@ impl CatalogQuery {
             };
             if let Some((slot, code, flags)) = field {
                 if found.is_some() {
-                    if qualifier.is_none() && index > 0 && self.select.joins[index - 1].natural {
-                        continue;
+                    if qualifier.is_none() && index > 0 {
+                        let join = &self.select.joins[index - 1];
+                        if join.natural || join.using.iter().any(|column| column == name) {
+                            continue;
+                        }
                     }
                     return Err(("42702", "ambiguous catalog column".into()));
                 }
@@ -1706,6 +1750,14 @@ impl CatalogQuery {
             Expr::Boolean(_) => Ok((1, astersql_parser_mysql::r#type::IsBooleanFlag)),
             Expr::Cast(inner, target) => {
                 let (code, _) = self.expr_type(inner)?;
+                if *target == CastType::Regproc
+                    && code != crate::pg_result::CatalogColumnType::Regproc as u8
+                    && !numeric_type(code)
+                    && !textual_type(code)
+                    && !matches!(**inner, Expr::Null)
+                {
+                    return Err(("0A000", "regproc requires a function name or OID".into()));
+                }
                 if *target == CastType::Boolean && !matches!(**inner, Expr::Null) && code != 1 {
                     return Err((
                         "0A000",
@@ -1740,7 +1792,6 @@ impl CatalogQuery {
                         | CastType::TypeName
                         | CastType::NamespaceName
                         | CastType::ProcedureName
-                        | CastType::FunctionName
                 ) && !matches!(**inner, Expr::Null)
                     && !numeric_type(code)
                 {
@@ -1763,13 +1814,13 @@ impl CatalogQuery {
                         CastType::Name => crate::pg_result::CatalogColumnType::Name as u8,
                         CastType::Oid => crate::pg_oid::OID_TYPE,
                         CastType::Regclass => crate::pg_oid::REGCLASS_TYPE,
+                        CastType::Regproc => crate::pg_result::CatalogColumnType::Regproc as u8,
                         // No native exclusion operators have a PG name mapping.
                         // The only supported regoper value is zero, displayed as '-'.
                         CastType::OperatorName
                         | CastType::TypeName
                         | CastType::NamespaceName
-                        | CastType::ProcedureName
-                        | CastType::FunctionName => 253,
+                        | CastType::ProcedureName => 253,
                         CastType::IntArray => crate::pg_result::CatalogColumnType::Int4Array as u8,
                         CastType::Int2Array => crate::pg_result::CatalogColumnType::Int2Array as u8,
                     },
@@ -1961,8 +2012,12 @@ impl CatalogQuery {
                         Ok((253, 0))
                     }
                     ("array_upper", [array, dimension])
-                        if numeric_array_element(self.expr_type(array)?.0).is_some()
-                            && numeric_type(self.expr_type(dimension)?.0) =>
+                        if {
+                            let code = self.expr_type(array)?.0;
+                            (numeric_array_element(code).is_some()
+                                || code == crate::pg_result::CatalogColumnType::NameArray as u8)
+                                && numeric_type(self.expr_type(dimension)?.0)
+                        } =>
                     {
                         Ok((3, 0))
                     }
@@ -2462,6 +2517,7 @@ impl CatalogQuery {
             ("pg_attribute", 12) => 13,
             ("pg_attribute", 15) => 19,
             ("pg_type", 21) => 30,
+            ("pg_type", 22) => 16,
             ("pg_attrdef", 0) => 2,
             ("pg_attrdef", 1) => 3,
             ("pg_attrdef", 2) => 4,
@@ -3774,6 +3830,7 @@ impl CatalogQuery {
                         row[17] = Value::Text(",".into());
                         row[18] = Value::Signed(ty.length);
                         row[19] = Value::Text(ty.by_value.to_string());
+                        row[22] = Value::Signed(DOMAIN_INPUT);
                         rows.push(row);
                     }
                 }
@@ -3911,6 +3968,29 @@ impl CatalogQuery {
                     .unwrap_or_default();
                 let mut rows = function_rows();
                 let namespaces = execution.type_namespaces()?;
+                let owner = namespaces
+                    .iter()
+                    .find_map(|f| f.standard.as_ref())
+                    .map(|s| s.owner);
+                let template = &rows[0];
+                let inputs = TYPE_INPUT_FUNCTIONS
+                    .iter()
+                    .map(|function| {
+                        let mut row = template.clone();
+                        row[0] = Value::Signed(function.oid);
+                        row[1] = Value::Text(function.name.into());
+                        row[5] = Value::Text(function.name.into());
+                        row[8] = Value::Text(function.args.into());
+                        row[12] = Value::Signed(function.result);
+                        row[14] = Value::Text(function.volatility.into());
+                        row[15] = Value::Text((function.oid != DOMAIN_INPUT).to_string());
+                        row[19] = owner.map_or(Value::Null, Value::Signed);
+                        row[22] = Value::Text("s".into());
+                        row[25] = Value::Signed(if function.args == INPUT_STRING { 1 } else { 3 });
+                        row
+                    })
+                    .collect::<Vec<_>>();
+                rows.extend(inputs);
                 for function in astersql_session::runtime::pg_extension_declarations(&namespaces) {
                     if rows.len() >= MAX_CATALOG_ROWS {
                         return Err(catalog_row_limit());
@@ -5188,15 +5268,41 @@ impl CatalogQuery {
                 (Value::Signed(oid), CastType::TypeName) => {
                     Value::Text(format_column_type(oid, None)?)
                 }
-                (Value::Signed(0), CastType::FunctionName) => Value::Text("-".into()),
-                (Value::Signed(oid), CastType::FunctionName) => Value::Text(
-                    FUNCTION_INTROSPECTION
-                        .iter()
-                        .find(|f| f.oid == oid)
-                        .ok_or(ConnError::UnsupportedCommand(0))?
-                        .name
-                        .into(),
-                ),
+                (Value::Text(name), CastType::Regproc) => {
+                    if let Ok(oid) = name.trim().parse::<u32>() {
+                        return Ok(Value::Signed(oid.into()));
+                    }
+                    if name.trim() == "-" {
+                        return Ok(Value::Signed(0));
+                    }
+                    let parts = crate::pg_oid::name_parts(&name)?;
+                    let name = match parts.as_slice() {
+                        [name] => Some(name),
+                        [schema, name] if schema == "pg_catalog" => Some(name),
+                        _ => None,
+                    };
+                    Value::Signed(
+                        name.and_then(|name| registered_function_oid(name))
+                            .ok_or_else(|| {
+                                ConnError::PgFunction(astersql_session::runtime::PgFunctionError {
+                                    state: "42883",
+                                    message: "registered function does not exist".into(),
+                                    detail: None,
+                                    hint: None,
+                                    position: None,
+                                })
+                            })?,
+                    )
+                }
+                (Value::Signed(oid), CastType::Varchar)
+                    if self.expr_type(inner).expect("validated cast").0
+                        == crate::pg_result::CatalogColumnType::Regproc as u8 =>
+                {
+                    Value::Text(
+                        registered_function_name(oid)
+                            .map_or_else(|| oid.to_string(), str::to_owned),
+                    )
+                }
                 (Value::Signed(0), CastType::ProcedureName) => Value::Text("-".into()),
                 (Value::Signed(oid), CastType::ProcedureName) => {
                     let function = FUNCTION_INTROSPECTION
@@ -5229,7 +5335,7 @@ impl CatalogQuery {
                         .map_err(|_| ConnError::Session("invalid PG integer value".into()))?,
                 )),
                 (Value::Signed(n), CastType::Bigint) => Value::Signed(n),
-                (Value::Signed(n), CastType::Oid | CastType::Regclass) => {
+                (Value::Signed(n), CastType::Oid | CastType::Regclass | CastType::Regproc) => {
                     Value::Signed(i64::from(u32::try_from(n).map_err(|_| {
                         ConnError::Session("PG oid conversion out of range".into())
                     })?))
@@ -5511,9 +5617,7 @@ impl CatalogQuery {
                         &oids,
                     )
                     .map_err(crate::runtime::session_protocol_error)?;
-                    result.map_or(Value::Null, |v| {
-                        Value::Text(if v { "t" } else { "f" }.into())
-                    })
+                    result.map_or(Value::Null, |v| Value::Text(v.to_string()))
                 }
                 "pg_has_role" => {
                     let mut values = args.iter().map(evaluate).collect::<ConnResult<Vec<_>>>()?;
@@ -6074,6 +6178,22 @@ impl CatalogQuery {
                 "array_upper" => {
                     let array = evaluate(&args[0])?;
                     let dimension = evaluate(&args[1])?;
+                    if self.expr_type(&args[0]).expect("validated array").0
+                        == crate::pg_result::CatalogColumnType::NameArray as u8
+                    {
+                        return match (array, dimension) {
+                            (Value::Text(text), Value::Signed(1)) => {
+                                let values = crate::pg_result::catalog_array_items(&text)
+                                    .map_err(|error| ConnError::Session(error.to_string()))?;
+                                Ok(if values.is_empty() {
+                                    Value::Null
+                                } else {
+                                    Value::Signed(values.len() as i64)
+                                })
+                            }
+                            _ => Ok(Value::Null),
+                        };
+                    }
                     let length = numeric_array_values(&array)?.len();
                     if length == 0 || dimension != Value::Signed(1) {
                         Value::Null
@@ -7827,6 +7947,101 @@ const FUNCTION_INTROSPECTION: &[IntrospectionFunction] = &[
         result: "text",
     },
 ];
+// Input function identities for the catalog's registered PostgreSQL types.
+// The OIDs and signatures are from PG18 pg_type.dat and pg_proc.dat. These
+// declarations describe the wire codecs and do not register SQL callables.
+const DOMAIN_INPUT: i64 = 2597;
+struct TypeInputFunction {
+    oid: i64,
+    name: &'static str,
+    result: i64,
+    args: &'static str,
+    volatility: &'static str,
+}
+impl TypeInputFunction {
+    const fn new(
+        oid: i64,
+        name: &'static str,
+        result: i64,
+        args: &'static str,
+        volatility: &'static str,
+    ) -> Self {
+        Self {
+            oid,
+            name,
+            result,
+            args,
+            volatility,
+        }
+    }
+}
+const INPUT_STRING: &str = "2275";
+const INPUT_WITH_TYPMOD: &str = "2275 26 23";
+const TYPE_INPUT_FUNCTIONS: &[TypeInputFunction] = &[
+    TypeInputFunction::new(1031, "aclitemin", 1033, INPUT_STRING, "s"),
+    TypeInputFunction::new(750, "array_in", 2277, INPUT_WITH_TYPMOD, "s"),
+    TypeInputFunction::new(1242, "boolin", 16, INPUT_STRING, "i"),
+    TypeInputFunction::new(1044, "bpcharin", 1042, INPUT_WITH_TYPMOD, "i"),
+    TypeInputFunction::new(1244, "byteain", 17, INPUT_STRING, "i"),
+    TypeInputFunction::new(1245, "charin", 18, INPUT_STRING, "i"),
+    TypeInputFunction::new(1084, "date_in", 1082, INPUT_STRING, "s"),
+    TypeInputFunction::new(DOMAIN_INPUT, "domain_in", 2276, INPUT_WITH_TYPMOD, "s"),
+    TypeInputFunction::new(200, "float4in", 700, INPUT_STRING, "i"),
+    TypeInputFunction::new(214, "float8in", 701, INPUT_STRING, "i"),
+    TypeInputFunction::new(38, "int2in", 21, INPUT_STRING, "i"),
+    TypeInputFunction::new(40, "int2vectorin", 22, INPUT_STRING, "i"),
+    TypeInputFunction::new(42, "int4in", 23, INPUT_STRING, "i"),
+    TypeInputFunction::new(460, "int8in", 20, INPUT_STRING, "i"),
+    TypeInputFunction::new(1160, "interval_in", 1186, INPUT_WITH_TYPMOD, "s"),
+    TypeInputFunction::new(321, "json_in", 114, INPUT_STRING, "i"),
+    TypeInputFunction::new(3806, "jsonb_in", 3802, INPUT_STRING, "i"),
+    TypeInputFunction::new(34, "namein", 19, INPUT_STRING, "i"),
+    TypeInputFunction::new(1701, "numeric_in", 1700, INPUT_WITH_TYPMOD, "i"),
+    TypeInputFunction::new(1798, "oidin", 26, INPUT_STRING, "i"),
+    TypeInputFunction::new(54, "oidvectorin", 30, INPUT_STRING, "i"),
+    TypeInputFunction::new(195, "pg_node_tree_in", 194, INPUT_STRING, "i"),
+    TypeInputFunction::new(3834, "range_in", 3831, INPUT_WITH_TYPMOD, "s"),
+    TypeInputFunction::new(2290, "record_in", 2249, INPUT_WITH_TYPMOD, "s"),
+    TypeInputFunction::new(2218, "regclassin", 2205, INPUT_STRING, "s"),
+    TypeInputFunction::new(44, "regprocin", 24, INPUT_STRING, "s"),
+    TypeInputFunction::new(2220, "regtypein", 2206, INPUT_STRING, "s"),
+    TypeInputFunction::new(46, "textin", 25, INPUT_STRING, "i"),
+    TypeInputFunction::new(1143, "time_in", 1083, INPUT_WITH_TYPMOD, "s"),
+    TypeInputFunction::new(1312, "timestamp_in", 1114, INPUT_WITH_TYPMOD, "s"),
+    TypeInputFunction::new(1150, "timestamptz_in", 1184, INPUT_WITH_TYPMOD, "s"),
+    TypeInputFunction::new(2952, "uuid_in", 2950, INPUT_STRING, "i"),
+    TypeInputFunction::new(1046, "varcharin", 1043, INPUT_WITH_TYPMOD, "i"),
+];
+
+pub(crate) fn registered_function_name(oid: i64) -> Option<&'static str> {
+    if oid == 0 {
+        return Some("-");
+    }
+    TYPE_INPUT_FUNCTIONS
+        .iter()
+        .find(|f| f.oid == oid)
+        .map(|f| f.name)
+        .or_else(|| {
+            FUNCTION_INTROSPECTION
+                .iter()
+                .find(|f| f.oid == oid)
+                .map(|f| f.name)
+        })
+}
+
+fn registered_function_oid(name: &str) -> Option<i64> {
+    TYPE_INPUT_FUNCTIONS
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| f.oid)
+        .or_else(|| {
+            FUNCTION_INTROSPECTION
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.oid)
+        })
+}
+
 fn function_rows() -> Vec<Vec<Value>> {
     FUNCTION_INTROSPECTION
         .iter()
@@ -8173,6 +8388,7 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_attribute", "attcollation") => (15, oid),
         ("pg_attribute", "attlen") => (16, 2),
         ("pg_type", "typcollation") => (21, oid),
+        ("pg_type", "typinput") => (22, crate::pg_result::CatalogColumnType::Regproc as u8),
         ("pg_attribute", "attacl") => (14, crate::pg_result::CatalogColumnType::AclArray as u8),
         ("pg_attrdef", "oid") => (3, oid),
         ("pg_attrdef", "adrelid") => (0, oid),
@@ -8225,6 +8441,7 @@ struct BuiltinType {
     array: i64,
     length: i64,
     by_value: bool,
+    input: i64,
 }
 // Reuse the catalog's registered identities; ownership is persisted by the
 // initializer, not derived from these declarations during a catalog read.
@@ -8238,6 +8455,7 @@ pub(crate) fn builtin_type_identities() -> Vec<(i64, &'static str, i64, bool)> {
 const COLUMN_TYPES: &[BuiltinType] = &[
     BuiltinType {
         oid: 194,
+        input: 195,
         name: "pg_node_tree",
         display: "pg_node_tree",
         category: "S",
@@ -8249,6 +8467,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 16,
+        input: 1242,
         name: "bool",
         display: "boolean",
         category: "B",
@@ -8260,6 +8479,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 17,
+        input: 1244,
         name: "bytea",
         display: "bytea",
         category: "U",
@@ -8271,6 +8491,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 18,
+        input: 1245,
         name: "char",
         display: "\"char\"",
         category: "Z",
@@ -8282,6 +8503,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 19,
+        input: 34,
         name: "name",
         display: "name",
         category: "S",
@@ -8293,6 +8515,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 20,
+        input: 460,
         name: "int8",
         display: "bigint",
         category: "N",
@@ -8304,6 +8527,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 21,
+        input: 38,
         name: "int2",
         display: "smallint",
         category: "N",
@@ -8315,6 +8539,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 22,
+        input: 40,
         name: "int2vector",
         display: "int2vector",
         category: "A",
@@ -8326,6 +8551,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 23,
+        input: 42,
         name: "int4",
         display: "integer",
         category: "N",
@@ -8336,7 +8562,20 @@ const COLUMN_TYPES: &[BuiltinType] = &[
         by_value: true,
     },
     BuiltinType {
+        oid: 24,
+        input: 44,
+        name: "regproc",
+        display: "regproc",
+        category: "N",
+        kind: "b",
+        element: 0,
+        array: 1008,
+        length: 4,
+        by_value: true,
+    },
+    BuiltinType {
         oid: 25,
+        input: 46,
         name: "text",
         display: "text",
         category: "S",
@@ -8348,6 +8587,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 26,
+        input: 1798,
         name: "oid",
         display: "oid",
         category: "N",
@@ -8359,6 +8599,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 30,
+        input: 54,
         name: "oidvector",
         display: "oidvector",
         category: "A",
@@ -8370,6 +8611,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 114,
+        input: 321,
         name: "json",
         display: "json",
         category: "U",
@@ -8381,6 +8623,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 199,
+        input: 750,
         name: "_json",
         display: "json[]",
         category: "A",
@@ -8392,6 +8635,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 700,
+        input: 200,
         name: "float4",
         display: "real",
         category: "N",
@@ -8403,6 +8647,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 701,
+        input: 214,
         name: "float8",
         display: "double precision",
         category: "N",
@@ -8414,6 +8659,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1000,
+        input: 750,
         name: "_bool",
         display: "boolean[]",
         category: "A",
@@ -8425,6 +8671,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1001,
+        input: 750,
         name: "_bytea",
         display: "bytea[]",
         category: "A",
@@ -8436,6 +8683,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1002,
+        input: 750,
         name: "_char",
         display: "\"char\"[]",
         category: "A",
@@ -8447,6 +8695,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1003,
+        input: 750,
         name: "_name",
         display: "name[]",
         category: "A",
@@ -8458,6 +8707,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1005,
+        input: 750,
         name: "_int2",
         display: "smallint[]",
         category: "A",
@@ -8469,6 +8719,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1006,
+        input: 750,
         name: "_int2vector",
         display: "int2vector[]",
         category: "A",
@@ -8480,6 +8731,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1007,
+        input: 750,
         name: "_int4",
         display: "integer[]",
         category: "A",
@@ -8490,7 +8742,20 @@ const COLUMN_TYPES: &[BuiltinType] = &[
         by_value: false,
     },
     BuiltinType {
+        oid: 1008,
+        input: 750,
+        name: "_regproc",
+        display: "regproc[]",
+        category: "A",
+        kind: "b",
+        element: 24,
+        array: 0,
+        length: -1,
+        by_value: false,
+    },
+    BuiltinType {
         oid: 1009,
+        input: 750,
         name: "_text",
         display: "text[]",
         category: "A",
@@ -8502,6 +8767,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1013,
+        input: 750,
         name: "_oidvector",
         display: "oidvector[]",
         category: "A",
@@ -8513,6 +8779,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1014,
+        input: 750,
         name: "_bpchar",
         display: "character[]",
         category: "A",
@@ -8524,6 +8791,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1015,
+        input: 750,
         name: "_varchar",
         display: "character varying[]",
         category: "A",
@@ -8535,6 +8803,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1016,
+        input: 750,
         name: "_int8",
         display: "bigint[]",
         category: "A",
@@ -8546,6 +8815,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1021,
+        input: 750,
         name: "_float4",
         display: "real[]",
         category: "A",
@@ -8557,6 +8827,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1022,
+        input: 750,
         name: "_float8",
         display: "double precision[]",
         category: "A",
@@ -8568,6 +8839,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1028,
+        input: 750,
         name: "_oid",
         display: "oid[]",
         category: "A",
@@ -8579,6 +8851,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1033,
+        input: 1031,
         name: "aclitem",
         display: "aclitem",
         category: "U",
@@ -8590,6 +8863,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1034,
+        input: 750,
         name: "_aclitem",
         display: "aclitem[]",
         category: "A",
@@ -8601,6 +8875,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1042,
+        input: 1044,
         name: "bpchar",
         display: "character",
         category: "S",
@@ -8612,6 +8887,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1043,
+        input: 1046,
         name: "varchar",
         display: "character varying",
         category: "S",
@@ -8623,6 +8899,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1082,
+        input: 1084,
         name: "date",
         display: "date",
         category: "D",
@@ -8634,6 +8911,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1083,
+        input: 1143,
         name: "time",
         display: "time without time zone",
         category: "D",
@@ -8645,6 +8923,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1114,
+        input: 1312,
         name: "timestamp",
         display: "timestamp without time zone",
         category: "D",
@@ -8656,6 +8935,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1115,
+        input: 750,
         name: "_timestamp",
         display: "timestamp without time zone[]",
         category: "A",
@@ -8667,6 +8947,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1182,
+        input: 750,
         name: "_date",
         display: "date[]",
         category: "A",
@@ -8678,6 +8959,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1183,
+        input: 750,
         name: "_time",
         display: "time without time zone[]",
         category: "A",
@@ -8689,6 +8971,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1184,
+        input: 1150,
         name: "timestamptz",
         display: "timestamp with time zone",
         category: "D",
@@ -8700,6 +8983,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1185,
+        input: 750,
         name: "_timestamptz",
         display: "timestamp with time zone[]",
         category: "A",
@@ -8711,6 +8995,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1186,
+        input: 1160,
         name: "interval",
         display: "interval",
         category: "T",
@@ -8722,6 +9007,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1187,
+        input: 750,
         name: "_interval",
         display: "interval[]",
         category: "A",
@@ -8733,6 +9019,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1231,
+        input: 750,
         name: "_numeric",
         display: "numeric[]",
         category: "A",
@@ -8744,6 +9031,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 1700,
+        input: 1701,
         name: "numeric",
         display: "numeric",
         category: "N",
@@ -8755,6 +9043,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 2205,
+        input: 2218,
         name: "regclass",
         display: "regclass",
         category: "N",
@@ -8766,6 +9055,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 2206,
+        input: 2220,
         name: "regtype",
         display: "regtype",
         category: "N",
@@ -8777,6 +9067,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 2210,
+        input: 750,
         name: "_regclass",
         display: "regclass[]",
         category: "A",
@@ -8788,6 +9079,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 2211,
+        input: 750,
         name: "_regtype",
         display: "regtype[]",
         category: "A",
@@ -8799,6 +9091,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 2249,
+        input: 2290,
         name: "record",
         display: "record",
         category: "P",
@@ -8810,6 +9103,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 2287,
+        input: 750,
         name: "_record",
         display: "record[]",
         category: "P",
@@ -8821,6 +9115,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 2950,
+        input: 2952,
         name: "uuid",
         display: "uuid",
         category: "U",
@@ -8832,6 +9127,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 2951,
+        input: 750,
         name: "_uuid",
         display: "uuid[]",
         category: "A",
@@ -8843,6 +9139,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 3802,
+        input: 3806,
         name: "jsonb",
         display: "jsonb",
         category: "U",
@@ -8854,6 +9151,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 3807,
+        input: 750,
         name: "_jsonb",
         display: "jsonb[]",
         category: "A",
@@ -8865,6 +9163,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 3904,
+        input: 3834,
         name: "int4range",
         display: "int4range",
         category: "R",
@@ -8876,6 +9175,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 3905,
+        input: 750,
         name: "_int4range",
         display: "int4range[]",
         category: "A",
@@ -8887,6 +9187,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 3906,
+        input: 3834,
         name: "numrange",
         display: "numrange",
         category: "R",
@@ -8898,6 +9199,7 @@ const COLUMN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         oid: 3907,
+        input: 750,
         name: "_numrange",
         display: "numrange[]",
         category: "A",
@@ -9822,6 +10124,7 @@ pub(crate) fn column_catalog_rows(
                     Value::Text(t.by_value.to_string()),
                     Value::Null, // range subtype
                     Value::Signed(builtin_collation(t.oid)),
+                    Value::Signed(t.input),
                 ]
             })
             .collect());

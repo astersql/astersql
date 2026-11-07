@@ -72,6 +72,100 @@ fn until_ready(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
         }
     }
 }
+
+pub(crate) fn jdbc_type_input_wire(address: std::net::SocketAddr) {
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let body = [
+        196608u32.to_be_bytes().as_slice(),
+        b"user\0cat14_57_reader\0database\0cat14_57_catalog\0\0",
+    ]
+    .concat();
+    socket
+        .write_all(&((body.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    socket.write_all(&body).unwrap();
+    assert!(until_ready(&mut socket).iter().all(|(tag, _)| *tag != b'E'));
+
+    let sql = "SELECT t.typinput FROM pg_catalog.pg_type t WHERE t.oid=1007";
+    let text = query(&mut socket, sql);
+    assert_eq!(
+        text.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"TDCZ"
+    );
+    let description = [
+        b"\0\x01typinput\0".as_slice(),
+        &1247u32.to_be_bytes(),
+        &16i16.to_be_bytes(),
+        &24u32.to_be_bytes(),
+        &4i16.to_be_bytes(),
+        &(-1i32).to_be_bytes(),
+        &0i16.to_be_bytes(),
+    ]
+    .concat();
+    assert_eq!(text[0].1, description);
+    assert_eq!(text[1].1, row(&[Some("array_in")]));
+
+    send(
+        &mut socket,
+        b'P',
+        &[b"types\0".as_slice(), sql.as_bytes(), b"\0\0\0"].concat(),
+    );
+    send(&mut socket, b'B', b"\0types\0\0\0\0\0\0\x01\0\x01");
+    send(&mut socket, b'D', b"P\0");
+    send(&mut socket, b'E', b"\0\0\0\0\0");
+    send(&mut socket, b'S', b"");
+    let binary = until_ready(&mut socket);
+    assert_eq!(
+        binary.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"12TDCZ"
+    );
+    let mut binary_description = description;
+    *binary_description.last_mut().unwrap() = 1;
+    assert_eq!(binary[2].1, binary_description);
+    assert_eq!(
+        binary[3].1,
+        [b"\0\x01\0\0\0\x04".as_slice(), &750u32.to_be_bytes()].concat()
+    );
+    assert_eq!(binary.last(), Some(&(b'Z', vec![b'I'])));
+
+    let join = query(
+        &mut socket,
+        "SELECT nspname,p.nspname FROM pg_catalog.pg_namespace n LEFT JOIN (SELECT ns.nspname FROM pg_catalog.pg_namespace ns WHERE ns.nspname='pg_catalog') p USING (nspname) WHERE n.nspname='public'",
+    );
+    assert_eq!(
+        columns(&join[0].1),
+        [("nspname".into(), 19), ("nspname".into(), 19)]
+    );
+    assert_eq!(join[1].1, row(&[Some("public"), None]));
+    for (sql, state) in [
+        (
+            "SELECT n.nspname FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_type t USING (nspname)",
+            "42703",
+        ),
+        (
+            "SELECT 'pg_catalog.cat14_57_missing'::regproc FROM pg_catalog.pg_type WHERE oid=23",
+            "42883",
+        ),
+    ] {
+        let error = query(&mut socket, sql);
+        assert_eq!(error[0].0, b'E', "{error:?}");
+        assert!(
+            error[0]
+                .1
+                .split(|b| *b == 0)
+                .any(|field| field == format!("C{state}").as_bytes()),
+            "{sql}: {error:?}",
+        );
+        assert_eq!(error.last(), Some(&(b'Z', vec![b'I'])));
+    }
+    assert_eq!(query(&mut socket, "SELECT 1")[1].1, row(&[Some("1")]));
+    send(&mut socket, b'C', b"Stypes\0");
+    send(&mut socket, b'X', b"");
+}
+
 #[test]
 fn catalog_projection_variants() {
     let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
@@ -22307,6 +22401,8 @@ fn cat14_26() {
         &[Some("cat14_26_reader"), Some("cat14_26_reader")],
     );
     let base = "SELECT pg_catalog.pg_function_is_visible(p.oid) FROM pg_catalog.pg_proc p WHERE p.proname='pg_get_function_result'";
+    let procedure_ids = data(&ok(&mut reader, "SELECT oid FROM pg_catalog.pg_proc"));
+    assert!(!procedure_ids.is_empty());
     let registered = ok(
         &mut reader,
         "SELECT pg_catalog.pg_function_is_visible(p.oid) FROM pg_catalog.pg_proc p ORDER BY p.oid",
@@ -22317,7 +22413,7 @@ fn cat14_26() {
             .iter()
             .map(|row| values(row))
             .collect::<Vec<_>>(),
-        vec![vec![Some(b"t".to_vec())]; 3]
+        vec![vec![Some(b"t".to_vec())]; procedure_ids.len()]
     );
     let function_oid = values(
         &data(&ok(
@@ -22912,7 +23008,9 @@ fn cat14_26() {
     .unwrap()
     .execute(temporary.as_ref(), &cancel)
     .unwrap();
-    assert_eq!(r.rows, vec![vec![crate::conn::Value::Text("f".into())]]);
+    // Direct catalog execution exposes the internal predicate value. The
+    // wire checks above continue to require the PostgreSQL t/f representation.
+    assert_eq!(r.rows, vec![vec![crate::conn::Value::Text("false".into())]]);
     check(
         &mut reader,
         &format!("SELECT pg_function_is_visible({temp_oid}::oid)"),

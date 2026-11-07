@@ -470,6 +470,64 @@ fn cat14_55() {
 }
 
 #[test]
+fn cat14_57() {
+    const BOOT: &str = "cat14_57_boot";
+    const SOURCE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/cat14_57/TypeProbe.java"
+    );
+    let library = std::env::var_os("PG_JDBC_42_7_8")
+        .map(std::path::PathBuf::from)
+        .expect("PG_JDBC_42_7_8 must point to the official PostgreSQL JDBC 42.7.8 JAR");
+    assert!(library.is_file(), "missing PostgreSQL JDBC 42.7.8 JAR");
+    let java = std::env::var_os("PG_JAVA").unwrap_or_else(|| "java".into());
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let address = server.postgres_listener_addr().unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native.execute("CREATE DATABASE cat14_57_boot").unwrap();
+        for phase in ["setup", "workflow"] {
+            let output = jdbc_source_command(&java, &library, std::path::Path::new(SOURCE))
+                .args(["127.0.0.1", &address.port().to_string(), BOOT, phase])
+                .output()
+                .expect("Java 17 or newer is required for the JDBC catalog regression");
+            let stdout = String::from_utf8(output.stdout).expect("JDBC UTF-8 evidence");
+            if std::env::var_os("CAT14_57_TRACE").is_some() || !output.status.success() {
+                println!("{stdout}");
+            }
+            assert!(
+                output.status.success(),
+                "JDBC {phase} exit={:?}
+{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        crate::pg_catalog_test::jdbc_type_input_wire(address);
+    }));
+    server.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cat14_57_catalog",
+        "DROP DATABASE IF EXISTS cat14_57_boot",
+        "DROP USER IF EXISTS 'cat14_57_reader'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    for result in cleanup {
+        result.unwrap();
+    }
+    assert!(TcpStream::connect(address).is_err());
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
 fn cat14_52() {
     const BOOT: &str = "cat14_52_boot";
     const SCRIPT: &str = concat!(

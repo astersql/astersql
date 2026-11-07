@@ -90,7 +90,7 @@ pub(crate) enum CastType {
     TypeName,
     NamespaceName,
     ProcedureName,
-    FunctionName,
+    Regproc,
     IntArray,
     Int2Array,
 }
@@ -116,6 +116,7 @@ pub(crate) struct TableFunction {
 pub(crate) struct Join {
     pub(crate) left: bool,
     pub(crate) natural: bool,
+    pub(crate) using: Vec<String>,
     pub(crate) relation: Relation,
     pub(crate) on: Expr,
 }
@@ -825,10 +826,10 @@ impl Parser {
                 "name" => CastType::Name,
                 "oid" => CastType::Oid,
                 "regclass" => CastType::Regclass,
+                "regproc" => CastType::Regproc,
                 // Keep the supported name conversion atomic: a standalone
                 // reg* result would require a separate catalog wire type.
-                "regtype" | "regnamespace" | "regoperator" | "regprocedure" | "regoper"
-                | "regproc" => {
+                "regtype" | "regnamespace" | "regoperator" | "regprocedure" | "regoper" => {
                     if self.peek() != Some(&Token::Cast) {
                         return Err(unsupported(
                             "catalog object names require a varchar conversion",
@@ -850,7 +851,6 @@ impl Parser {
                         "regtype" => CastType::TypeName,
                         "regnamespace" => CastType::NamespaceName,
                         "regprocedure" => CastType::ProcedureName,
-                        "regproc" => CastType::FunctionName,
                         _ => CastType::OperatorName,
                     }
                 }
@@ -1048,6 +1048,7 @@ impl Parser {
                     | "left"
                     | "join"
                     | "on"
+                    | "using"
                     | "where"
                     | "order"
                     | "limit"
@@ -1273,7 +1274,23 @@ impl Parser {
                 return Err(unsupported("catalog queries support at most eight joins"));
             }
             let relation = self.relation(&mut ctes)?;
+            let mut using = Vec::new();
             let on = if natural || cross {
+                Expr::Boolean(true)
+            } else if self.word("using") {
+                self.require_symbol('(')?;
+                loop {
+                    self.predicate_budget()?;
+                    let name = self.identifier()?;
+                    if using.contains(&name) {
+                        return Err(("42701", "duplicate JOIN USING column".into()));
+                    }
+                    using.push(name);
+                    if !self.symbol(',') {
+                        break;
+                    }
+                }
+                self.require_symbol(')')?;
                 Expr::Boolean(true)
             } else {
                 self.require_word("on")?;
@@ -1282,6 +1299,7 @@ impl Parser {
             joins.push(Join {
                 left,
                 natural,
+                using,
                 relation,
                 on,
             });
