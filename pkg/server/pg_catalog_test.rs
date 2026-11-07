@@ -31038,3 +31038,414 @@ fn cat14_46() {
     disconnect(a);
     disconnect(b);
 }
+
+#[test]
+fn cat14_48() {
+    const DB: &str = "cat14_48_refresh";
+    const OTHER_DB: &str = "cat14_48_other";
+    const BOOT_DB: &str = "cat14_48_boot";
+    const OWNER: &str = "cat14_48_owner";
+    const READER: &str = "cat14_48_reader";
+    const D: &str = "SELECT current_database()";
+    const PATH: &str = "SHOW search_path";
+    const IDENTITY: &str = "SELECT session_user,current_user,current_role";
+    const READ: &str = "SELECT id FROM public.refresh_probe";
+    const DEFINITION: &str =
+        "SELECT pg_catalog.pg_get_viewdef('public.refresh_probe'::text) AS definition";
+    const NS: &str = "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='public'";
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        let databases = [DB, OTHER_DB, BOOT_DB]
+            .map(|db| native.execute(&format!("DROP DATABASE IF EXISTS {db}")));
+        let roles = [OWNER, READER]
+            .map(|role| native.execute(&format!("DROP USER IF EXISTS '{role}'@'%'")));
+        domain.close();
+        if !std::thread::panicking() {
+            for result in databases.into_iter().chain(roles) {
+                result.unwrap();
+            }
+            assert_eq!(service.resource_counts(), (0, 0, 0));
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+
+    let connect = |user, database| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(SNAPSHOT_TIMEOUT)).unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0{database}\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = until_ready(&mut socket);
+        assert!(!startup.iter().any(|m| m.0 == b'E'), "{startup:?}");
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        socket
+    };
+    let disconnect = |mut socket: TcpStream| {
+        send(&mut socket, b'X', &[]);
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    };
+    let command = |socket: &mut TcpStream, sql: &str, state| {
+        refresh_query_ok(socket, sql, state);
+    };
+
+    native
+        .execute(&format!("CREATE DATABASE {BOOT_DB}"))
+        .unwrap();
+    let mut admin = connect("root", BOOT_DB);
+    for role in [OWNER, READER] {
+        command(&mut admin, &format!("CREATE ROLE {role} LOGIN"), b'I');
+    }
+    for (db, creator) in [(DB, OWNER), (OTHER_DB, READER)] {
+        command(&mut admin, &format!("CREATE DATABASE {db}"), b'I');
+        // Ordinary PG table creation still delegates to the native planner.
+        native
+            .execute(&format!(
+                "GRANT CREATE,DROP,INSERT,SELECT ON {db}.* TO '{creator}'@'%'"
+            ))
+            .unwrap();
+        let mut local = connect("root", db);
+        for sql in [
+            "ALTER SCHEMA public OWNER TO root".to_string(),
+            format!("GRANT CONNECT ON DATABASE {db} TO {creator}"),
+            format!("GRANT USAGE,CREATE ON SCHEMA public TO {creator}"),
+        ] {
+            command(&mut local, &sql, b'I');
+        }
+        if db == DB {
+            command(
+                &mut local,
+                &format!("GRANT CONNECT ON DATABASE {db} TO {READER}"),
+                b'I',
+            );
+            command(
+                &mut local,
+                &format!("GRANT USAGE ON SCHEMA public TO {READER}"),
+                b'I',
+            );
+        }
+        disconnect(local);
+    }
+    disconnect(admin);
+
+    let mut a = connect(OWNER, DB);
+    let mut b = connect(OWNER, DB);
+    let mut c = connect(READER, OTHER_DB);
+    let mut reader = connect(READER, DB);
+    for socket in [&mut a, &mut b, &mut c, &mut reader] {
+        command(socket, "SET search_path TO public,pg_catalog", b'I');
+    }
+    command(
+        &mut a,
+        "CREATE TABLE public.refresh_probe (id integer NOT NULL, label varchar(7))",
+        b'I',
+    );
+    command(
+        &mut a,
+        "INSERT INTO public.refresh_probe (id) VALUES (48)",
+        b'I',
+    );
+    command(
+        &mut c,
+        "CREATE TABLE public.refresh_probe (other_id integer)",
+        b'I',
+    );
+
+    let catalog_ids = |socket: &mut TcpStream, database| {
+        let table = domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(database),
+                &astersql_infoschema::CiString::new("refresh_probe"),
+            )
+            .unwrap();
+        let oid = crate::pg_oid::table_oid(table.Meta().id)
+            .unwrap()
+            .to_string();
+        let result = refresh_query_ok(socket, NS, b'I');
+        let namespace = std::str::from_utf8(&result[1].1[6..]).unwrap().to_owned();
+        assert!(namespace.parse::<u32>().unwrap() > 0);
+        assert_refresh_result(
+            &result,
+            None,
+            &[("oid", 26, 4, 2615, 1)],
+            &[vec![Some(&namespace)]],
+        );
+        (oid, namespace)
+    };
+    let (oid, namespace) = catalog_ids(&mut a, DB);
+    let (other_oid, other_namespace) = catalog_ids(&mut c, OTHER_DB);
+    assert_ne!(oid, other_oid);
+    assert_ne!(namespace, other_namespace);
+    let relation = [vec![
+        Some(oid.as_str()),
+        Some("refresh_probe"),
+        Some(namespace.as_str()),
+    ]];
+    let other_relation = [vec![
+        Some(other_oid.as_str()),
+        Some("refresh_probe"),
+        Some(other_namespace.as_str()),
+    ]];
+    let attributes = [
+        vec![
+            Some(oid.as_str()),
+            Some("1"),
+            Some("id"),
+            Some("23"),
+            Some("-1"),
+            Some("t"),
+        ],
+        vec![
+            Some(oid.as_str()),
+            Some("2"),
+            Some("label"),
+            Some("1043"),
+            Some("11"),
+            Some("f"),
+        ],
+    ];
+    let other_attributes = [vec![
+        Some(other_oid.as_str()),
+        Some("1"),
+        Some("other_id"),
+        Some("23"),
+        Some("-1"),
+        Some("f"),
+    ]];
+
+    let select = |socket: &mut TcpStream,
+                  sql,
+                  format,
+                  columns: &[RefreshColumn],
+                  rows: &[Vec<Option<&str>>]| {
+        refresh_request(socket, sql, format);
+        assert_refresh_result(&until_ready(socket), format, columns, rows);
+        println!("cat14_48 sql={sql} format={format:?} rows={rows:?} Ready=I");
+        if format.is_some() {
+            close_refresh_statement(socket);
+        }
+    };
+    let show = |socket: &mut TcpStream, path, format: Option<i16>| {
+        let columns = &[("search_path", 25, -1, 0, 0)];
+        refresh_request(socket, PATH, format);
+        let messages = until_ready(socket);
+        let mut expected = Vec::new();
+        if let Some(format) = format {
+            expected.extend([
+                (b'1', vec![]),
+                (b't', vec![0, 0]),
+                (b'T', refresh_description(columns, 0)),
+                (b'2', vec![]),
+            ]);
+            expected.push((b'T', refresh_description(columns, format)));
+        } else {
+            expected.push((b'T', refresh_description(columns, 0)));
+        }
+        expected.extend([
+            (b'D', row(&[Some(path)])),
+            (b'C', b"SHOW\0".to_vec()),
+            (b'Z', vec![b'I']),
+        ]);
+        assert_eq!(messages, expected, "path={path}");
+        println!("cat14_48 sql={PATH} format={format:?} path={path} Ready=I");
+        if format.is_some() {
+            close_refresh_statement(socket);
+        }
+    };
+    let observe = |socket: &mut TcpStream, database, user, path, format| {
+        let (relations, columns): (&[_], &[_]) = if database == DB {
+            (&relation, &attributes)
+        } else {
+            (&other_relation, &other_attributes)
+        };
+        select(
+            socket,
+            D,
+            format,
+            &[("current_database()", 19, 64, 0, 0)],
+            &[vec![Some(database)]],
+        );
+        select(
+            socket,
+            REFRESH_RELATIONS,
+            format,
+            REFRESH_RELATION_COLUMNS,
+            relations,
+        );
+        show(socket, path, format);
+        select(
+            socket,
+            REFRESH_ATTRIBUTES,
+            format,
+            REFRESH_ATTRIBUTE_COLUMNS,
+            columns,
+        );
+        select(
+            socket,
+            IDENTITY,
+            format,
+            &[
+                ("session_user", 19, 64, 0, 0),
+                ("current_user", 19, 64, 0, 0),
+                ("current_role", 19, 64, 0, 0),
+            ],
+            &[vec![Some(user); 3]],
+        );
+    };
+
+    command(&mut a, "SET search_path TO pg_catalog", b'I');
+    for format in [None, Some(0), Some(1)] {
+        observe(&mut a, DB, OWNER, "pg_catalog", format);
+        observe(&mut c, OTHER_DB, READER, "public, pg_catalog", format);
+        observe(&mut b, DB, OWNER, "public, pg_catalog", format);
+        observe(&mut reader, DB, READER, "public, pg_catalog", format);
+        select(
+            &mut a,
+            DEFINITION,
+            format,
+            &[("definition", 25, -1, 0, 0)],
+            &[vec![None]],
+        );
+    }
+
+    let rejected = |messages: &[(u8, Vec<u8>)], code, state| {
+        let [(b'E', error), (b'Z', ready)] = messages else {
+            panic!("expected error and ReadyForQuery: {messages:?}");
+        };
+        assert_eq!(ready, &[state]);
+        let expected = format!("C{code}");
+        assert!(
+            error
+                .split(|b| *b == 0)
+                .any(|field| field == expected.as_bytes()),
+            "{error:?}"
+        );
+        println!(
+            "cat14_48 error={:?} Ready={}",
+            String::from_utf8_lossy(error),
+            char::from(state)
+        );
+    };
+    let recover = |socket: &mut TcpStream| {
+        select(
+            socket,
+            "SELECT 1 AS ok",
+            None,
+            &[("ok", 23, 4, 0, 0)],
+            &[vec![Some("1")]],
+        );
+    };
+
+    rejected(&query(&mut reader, READ), "42501", b'I');
+    command(
+        &mut b,
+        &format!("GRANT SELECT ON public.refresh_probe TO {READER}"),
+        b'I',
+    );
+    assert!(refresh_query_ok(&mut reader, READ, b'I').contains(&(b'D', row(&[Some("48")]))));
+    command(
+        &mut b,
+        &format!("REVOKE SELECT ON public.refresh_probe FROM {READER}"),
+        b'I',
+    );
+    command(&mut reader, "BEGIN", b'T');
+    rejected(&query(&mut reader, READ), "42501", b'E');
+    rejected(&query(&mut reader, "SELECT 1 AS ok"), "25P02", b'E');
+    command(&mut reader, "ROLLBACK", b'I');
+    recover(&mut reader);
+    assert!(refresh_query_ok(&mut b, READ, b'I').contains(&(b'D', row(&[Some("48")]))));
+
+    // Keep both named portals live across Sync by binding inside transactions.
+    let bind = |socket: &mut TcpStream| send(socket, b'B', b"local_p\0local_s\0\0\0\0\0\0\0");
+    let sync = |socket: &mut TcpStream| {
+        send(socket, b'S', &[]);
+        until_ready(socket)
+    };
+    for socket in [&mut a, &mut b] {
+        command(socket, "BEGIN", b'T');
+        send(
+            socket,
+            b'P',
+            &[b"local_s\0", REFRESH_RELATIONS.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(socket, b'D', b"Slocal_s\0");
+        bind(socket);
+        send(socket, b'D', b"Plocal_p\0");
+        let desc = refresh_description(REFRESH_RELATION_COLUMNS, 0);
+        assert_eq!(
+            sync(socket),
+            [
+                (b'1', vec![]),
+                (b't', vec![0, 0]),
+                (b'T', desc.clone()),
+                (b'2', vec![]),
+                (b'T', desc),
+                (b'Z', vec![b'T'])
+            ]
+        );
+    }
+    disconnect(a);
+    let mut a = connect(OWNER, DB);
+    // Check both names before parsing or binding a new object on this connection.
+    send(&mut a, b'E', b"local_p\0\0\0\0\0");
+    rejected(&sync(&mut a), "34000", b'I');
+    recover(&mut a);
+    bind(&mut a);
+    rejected(&sync(&mut a), "26000", b'I');
+    recover(&mut a);
+
+    send(&mut b, b'E', b"local_p\0\0\0\0\0");
+    assert_eq!(
+        sync(&mut b),
+        [
+            (b'D', row(&relation[0])),
+            (b'C', b"SELECT 1\0".to_vec()),
+            (b'Z', vec![b'T'])
+        ]
+    );
+    send(&mut b, b'C', b"Plocal_p\0");
+    send(&mut b, b'C', b"Slocal_s\0");
+    assert_eq!(
+        sync(&mut b),
+        [(b'3', vec![]), (b'3', vec![]), (b'Z', vec![b'T'])]
+    );
+    command(&mut b, "ROLLBACK", b'I');
+
+    for format in [None, Some(0), Some(1)] {
+        observe(&mut a, DB, OWNER, "public", format);
+        observe(&mut b, DB, OWNER, "public, pg_catalog", format);
+        observe(&mut c, OTHER_DB, READER, "public, pg_catalog", format);
+    }
+    disconnect(reader);
+    command(&mut a, "DROP TABLE public.refresh_probe", b'I');
+    command(&mut c, "DROP TABLE public.refresh_probe", b'I');
+    for socket in [a, b, c] {
+        disconnect(socket);
+    }
+}
