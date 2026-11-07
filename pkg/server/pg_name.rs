@@ -29,9 +29,13 @@ fn quote(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 fn tokens(sql: &str) -> ParseResult<Vec<Token>> {
-    source_tokens(sql, false)
+    source_tokens(sql, false, false)
 }
-fn source_tokens(sql: &str, native: bool) -> ParseResult<Vec<Token>> {
+fn source_tokens(
+    sql: &str,
+    native_identifiers: bool,
+    native_strings: bool,
+) -> ParseResult<Vec<Token>> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -74,9 +78,16 @@ fn source_tokens(sql: &str, native: bool) -> ParseResult<Vec<Token>> {
         let mut name = None;
         let mut quoted = false;
         let mut symbol = None;
-        if b[i] == b'\'' || b[i] == b'"' || native && b[i] == b'`' {
+        if b[i] == b'\'' || b[i] == b'"' || native_identifiers && b[i] == b'`' {
             let delimiter = b[i];
             quoted = delimiter != b'\'';
+            let escapes = native_strings
+                || (start > 0
+                    && matches!(b[start - 1], b'e' | b'E')
+                    && (start == 1
+                        || !(b[start - 2].is_ascii_alphanumeric()
+                            || matches!(b[start - 2], b'_' | b'$')
+                            || b[start - 2] >= 128)));
             i += 1;
             let content = i;
             loop {
@@ -99,8 +110,7 @@ fn source_tokens(sql: &str, native: bool) -> ParseResult<Vec<Token>> {
                     i += 1;
                     break;
                 }
-                // Keep the existing native single-quoted escape behavior.
-                if !quoted && b[i] == b'\\' && i + 1 < b.len() {
+                if !quoted && escapes && b[i] == b'\\' && i + 1 < b.len() {
                     i += 2;
                 } else {
                     i += 1;
@@ -155,7 +165,7 @@ pub(crate) fn stored_view_select(sql: &str) -> ParseResult<String> {
     {
         return Err(error("0A000", "stored view source is not a view SELECT"));
     }
-    let tokens = source_tokens(sql, true)?;
+    let tokens = source_tokens(sql, true, true)?;
     let view = tokens
         .iter()
         .position(|t| t.word("view"))
@@ -1470,9 +1480,11 @@ fn alias_scope(
 
 /// The native index model has no PG ordering/INCLUDE facts. Reject these
 /// declarations before parsing/adaptation can discard them or write metadata.
-pub(crate) fn check_index_options(sql: &str) -> ParseResult<()> {
-    // Command classification also sees internally adapted native identifiers.
-    let parts = source_tokens(sql, true)?;
+pub(crate) fn check_native_index_options(sql: &str) -> ParseResult<()> {
+    check_index_options(&source_tokens(sql, true, true)?)
+}
+
+fn check_index_options(parts: &[Token]) -> ParseResult<()> {
     // No PG clustered storage or replica-identity subsystem is exposed.
     if parts.first().is_some_and(|p| p.word("cluster"))
         || parts.first().is_some_and(|p| p.word("alter"))
@@ -1562,11 +1574,11 @@ pub(crate) fn adapt(
     session: &mut crate::pg_session::PgSession,
 ) -> ParseResult<String> {
     crate::pg_sql::check_returning_aliases(sql)?;
-    check_index_options(sql)?;
     // Native physical partitions have no independent PG relation identities.
     // Gate valid PG partition DDL before the native parser can misdiagnose it
     // as malformed MySQL partition syntax or create partial metadata.
     let parts = tokens(sql)?;
+    check_index_options(&parts)?;
     // User routines have no shared declaration/publication source yet. Keep
     // valid CREATE FUNCTION probes at the capability boundary, before the
     // native parser reports MySQL syntax errors or publishes partial metadata.
@@ -1713,7 +1725,8 @@ pub(crate) fn adapt(
     // it before ON. Omitting explicit btree preserves the native DDL default
     // (pkg/ddl/index.rs); check_index_options rejects other methods first.
     let mut sql = sql;
-    let parts = source_tokens(&sql, true)?;
+    // Relation names have been rewritten, but strings still use PG quoting.
+    let parts = source_tokens(&sql, true, false)?;
     let create_index = parts.first().is_some_and(|p| p.word("create"))
         && (parts.get(1).is_some_and(|p| p.word("index"))
             || parts.get(1).is_some_and(|p| p.word("unique"))

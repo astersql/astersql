@@ -395,33 +395,27 @@ pub(crate) fn values_parameter_source(sql: &str) -> ParseResult<(String, Vec<usi
     Ok((apply(sql, edits)?, insertions))
 }
 
-// PostgreSQL standard string literals preserve backslashes. Translate only
-// DEFAULT literals at the DDL boundary before the native parser sees them;
-// returned definitions must survive an ALTER SET DEFAULT round trip.
-fn default_literal_sql(sql: &str, tokens: &[Token]) -> ParseResult<String> {
-    if !tokens
-        .first()
-        .is_some_and(|t| t.word("create") || t.word("alter"))
-    {
-        return Ok(sql.into());
-    }
+// PostgreSQL ordinary string literals preserve backslashes. Escape them for
+// the native parser. Existing DDL escape-string support is scoped to DEFAULT.
+fn native_literal_sql(sql: &str, tokens: &[Token]) -> ParseResult<String> {
     let mut edits = BTreeMap::new();
-    for (index, _) in tokens.iter().enumerate().filter(|(_, t)| t.word("default")) {
-        let Some(next) = tokens.get(index + 1) else {
-            continue;
-        };
-        let (literal, escape) = if matches!(next.kind, Kind::String) {
-            (next, false)
-        } else if next.word("e") {
-            match tokens.get(index + 2) {
-                Some(t) if matches!(t.kind, Kind::String) && next.end == t.start => (t, true),
-                _ => continue,
-            }
-        } else {
-            continue;
-        };
+    let ddl = tokens
+        .first()
+        .is_some_and(|t| t.word("create") || t.word("alter"));
+    for (index, literal) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches!(t.kind, Kind::String))
+    {
+        let escape = index
+            .checked_sub(1)
+            .and_then(|i| tokens.get(i))
+            .filter(|e| e.word("e") && e.end == literal.start);
         let value = &sql[literal.start..literal.end];
-        if escape {
+        if let Some(prefix) = escape {
+            if !(ddl && index >= 2 && tokens[index - 2].word("default")) {
+                continue;
+            }
             let mut bytes = value.as_bytes().iter().copied();
             while let Some(byte) = bytes.next() {
                 if byte == b'\\'
@@ -432,7 +426,7 @@ fn default_literal_sql(sql: &str, tokens: &[Token]) -> ParseResult<String> {
                     return Err(error("0A000", "unsupported DEFAULT escape string"));
                 }
             }
-            edits.insert(next.start, (literal.end, value.to_owned()));
+            edits.insert(prefix.start, (literal.end, value.to_owned()));
         } else if value.contains('\\') {
             edits.insert(literal.start, (literal.end, value.replace('\\', "\\\\")));
         }
@@ -445,7 +439,7 @@ fn adapt_internal(
     context: Option<&dyn TiDBContext>,
     session: Option<&crate::pg_session::PgSession>,
 ) -> ParseResult<String> {
-    let normalized = default_literal_sql(sql, &tokens(sql)?)?;
+    let normalized = native_literal_sql(sql, &tokens(sql)?)?;
     let sql = normalized.as_str();
     let tokens = tokens(sql)?;
     let Some(first) = tokens.first() else {
@@ -455,6 +449,31 @@ fn adapt_internal(
     for token in &tokens {
         if let Kind::Identifier(name) = &token.kind {
             edits.insert(token.start, (token.end, quote(name)));
+        }
+    }
+    // PostgreSQL coerces an unknown literal in LIMIT to bigint. Simple-protocol
+    // clients can send that literal even when their source argument was numeric.
+    if first.word("select") || first.word("with") {
+        for pair in tokens.windows(2) {
+            let [limit, value] = pair else { unreachable!() };
+            if !limit.word("limit") || !matches!(value.kind, Kind::String) {
+                continue;
+            }
+            let raw = &sql[value.start + 1..value.end - 1];
+            let count = raw.trim().parse::<i64>().map_err(|err| {
+                if matches!(
+                    err.kind(),
+                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                ) {
+                    error("22003", "LIMIT is out of bigint range")
+                } else {
+                    error("22P02", "invalid input syntax for LIMIT")
+                }
+            })?;
+            if count < 0 {
+                return Err(error("2201W", "LIMIT must not be negative"));
+            }
+            edits.insert(value.start, (value.end, count.to_string()));
         }
     }
     for start in values_row_insertions(&tokens) {

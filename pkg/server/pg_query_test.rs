@@ -1034,7 +1034,7 @@ fn current_catalog_adaptation_preserves_sql_boundaries() {
     }
     assert_eq!(
         adapt_query("SELECT current_catalog, 'current_catalog', CURRENT_CATALOG AS name").unwrap(),
-        "SELECT DATABASE() AS current_catalog, 'current_catalog', DATABASE() AS name",
+        "SELECT CURRENT_DATABASE() AS current_catalog, 'current_catalog', CURRENT_DATABASE() AS name",
     );
 }
 

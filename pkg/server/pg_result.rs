@@ -187,9 +187,9 @@ pub(crate) fn adapt_query(sql: &str) -> Result<std::borrow::Cow<'_, str>, (&'sta
                         self.replacements.insert(
                             field.Offset,
                             if field.AsName.L.is_empty() {
-                                "DATABASE() AS current_catalog"
+                                "CURRENT_DATABASE() AS current_catalog"
                             } else {
-                                "DATABASE()"
+                                "CURRENT_DATABASE()"
                             },
                         );
                     }
@@ -266,7 +266,7 @@ pub(crate) fn supported_conflict_action(clause: &ast::PostgreSQLConflictClause) 
 
 fn command_for_phase(sql: &str, prepare: bool) -> Result<PrepareCommand, (&'static str, String)> {
     crate::pg_sql::check_returning_aliases(sql)?;
-    crate::pg_name::check_index_options(sql)?;
+    crate::pg_name::check_native_index_options(sql)?;
     let (statements, _) = astersql_parser::Parser::with_dialect(ast::SqlDialect::PostgreSQL)
         .ParseSQL(sql, &[])
         .map_err(|error| {

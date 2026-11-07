@@ -585,18 +585,25 @@ impl Parser {
         Ok(expr)
     }
     fn subtract(&mut self) -> ParseResult<Expr> {
-        let mut expr = self.remainder()?;
+        let mut expr = self.product()?;
         while self.symbol('-') {
             self.predicate_budget()?;
-            expr = Expr::Arithmetic(Box::new(expr), '-', Box::new(self.remainder()?));
+            expr = Expr::Arithmetic(Box::new(expr), '-', Box::new(self.product()?));
         }
         Ok(expr)
     }
-    fn remainder(&mut self) -> ParseResult<Expr> {
+    fn product(&mut self) -> ParseResult<Expr> {
         let mut expr = self.atom()?;
-        while self.symbol('%') {
+        loop {
+            let op = if self.symbol('%') {
+                '%'
+            } else if self.symbol('*') {
+                '*'
+            } else {
+                break;
+            };
             self.predicate_budget()?;
-            expr = Expr::Arithmetic(Box::new(expr), '%', Box::new(self.atom()?));
+            expr = Expr::Arithmetic(Box::new(expr), op, Box::new(self.atom()?));
         }
         Ok(expr)
     }

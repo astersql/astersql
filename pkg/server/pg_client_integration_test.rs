@@ -311,6 +311,61 @@ fn cat14_53() {
 }
 
 #[test]
+fn cat14_62() {
+    const BOOT: &str = "cat14_62_boot";
+    const WORKFLOW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/cat14_62/workflow.py");
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let address = server.postgres_listener_addr().unwrap();
+    let port = address.port().to_string();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native.execute("CREATE DATABASE cat14_62_boot").unwrap();
+        for phase in ["setup", "workflow"] {
+            if phase == "workflow" {
+                native
+                    .execute("GRANT CREATE,DROP,ALTER,INSERT,SELECT ON cat14_62.* TO 'cat14_62_owner'@'%'")
+                    .unwrap();
+            }
+            let output = Command::new("python3")
+                .arg(WORKFLOW)
+                .args(["127.0.0.1", &port, BOOT, phase])
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }));
+    server.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cat14_62",
+        "DROP DATABASE IF EXISTS cat14_62_boot",
+        "DROP USER IF EXISTS 'cat14_62_reader'@'%'",
+        "DROP USER IF EXISTS 'cat14_62_owner'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    if let Err(error) = result {
+        for error in cleanup.into_iter().filter_map(Result::err) {
+            eprintln!("cat14_62 cleanup: {error}");
+        }
+        std::panic::resume_unwind(error);
+    }
+    for result in cleanup {
+        result.unwrap();
+    }
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
 fn cat14_54() {
     const BOOT: &str = "cat14_54_boot";
     const SOURCE: &str = concat!(

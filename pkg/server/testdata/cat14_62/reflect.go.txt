@@ -1,0 +1,176 @@
+// Copyright 2026 AsterSQL.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/stdlib"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func state(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		return pg.Code
+	}
+	return "client error"
+}
+
+func emit(label string, result any) {
+	data, err := json.Marshal(result)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("RESULT %s %s\n", label, data)
+}
+
+func optional[T any](value T, present bool) *T {
+	if !present {
+		return nil
+	}
+	return &value
+}
+
+type column struct {
+	Name, UDT              string
+	Type, Default, Comment *string
+	Length                 *int64
+	Nullable, Identity     *bool
+	Primary, Unique        *bool
+	Precision, Scale       *int64
+}
+
+func reflectColumns(db *gorm.DB, table string) ([]column, error) {
+	fields, err := db.Migrator().ColumnTypes(table)
+	out := make([]column, 0, len(fields))
+	for _, c := range fields {
+		precision, scale, numeric := c.DecimalSize()
+		out = append(out, column{
+			Name: c.Name(), UDT: c.DatabaseTypeName(), Type: optional(c.ColumnType()),
+			Default: optional(c.DefaultValue()), Comment: optional(c.Comment()),
+			Length: optional(c.Length()), Nullable: optional(c.Nullable()),
+			Identity: optional(c.AutoIncrement()),
+			Primary:  optional(c.PrimaryKey()), Unique: optional(c.Unique()),
+			Precision: optional(precision, numeric), Scale: optional(scale, numeric),
+		})
+	}
+	return out, err
+}
+
+func recoverConnection(db *gorm.DB) error {
+	var n int
+	if err := db.Raw("SELECT 1").Scan(&n).Error; err != nil || n != 1 {
+		return fmt.Errorf("recovery value=%d state=%s", n, state(err))
+	}
+	emit("recovery", n)
+	return nil
+}
+
+func run() error {
+	cfg, err := pgx.ParseConfig("")
+	if err != nil {
+		return errors.New("invalid connection configuration")
+	}
+	cfg.ConnectTimeout = 5 * time.Second
+	cfg.RuntimeParams["search_path"] = "public,pg_catalog"
+	cfg.RuntimeParams["timezone"] = "UTC"
+	pool := stdlib.OpenDB(*cfg, stdlib.OptionAfterConnect(func(_ context.Context, conn *pgx.Conn) error {
+		conn.PgConn().Frontend().Trace(os.Stdout, pgproto3.TracerOptions{SuppressTimestamps: true})
+		return nil
+	}))
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{
+		SkipDefaultTransaction: true, DisableAutomaticPing: true,
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	db = db.WithContext(ctx)
+	tables, err := db.Migrator().GetTables()
+	if err != nil {
+		return fmt.Errorf("GetTables: %s", state(err))
+	}
+	if tables == nil {
+		tables = []string{}
+	}
+	slices.Sort(tables)
+	emit("tables", tables)
+	switch os.Args[1] {
+	case "tables":
+		// pgx substitutes a standard SQL literal for this simple query.
+		const sample = "quote ' and slash \\"
+		var exact string
+		if err := pool.QueryRowContext(ctx, "SELECT $1 AS exact", pgx.QueryExecModeSimpleProtocol, sample).Scan(&exact); err != nil || exact != sample {
+			return fmt.Errorf("standard string round trip: value=%q error=%v", exact, err)
+		}
+	case "columns":
+		cols, err := reflectColumns(db, os.Args[2])
+		emit("columns", cols)
+		emit("state", state(err))
+	case "refresh":
+		before, err := reflectColumns(db, "orm_refresh")
+		if err != nil {
+			return fmt.Errorf("reflect before rename: %s", state(err))
+		}
+		emit("before", before)
+		writer, err := pgx.ConnectConfig(ctx, cfg.Copy())
+		if err != nil {
+			return fmt.Errorf("refresh writer: %s", state(err))
+		}
+		defer writer.Close(ctx)
+		if _, err := writer.Exec(ctx, "ALTER TABLE public.orm_refresh RENAME COLUMN note TO label"); err != nil {
+			return fmt.Errorf("rename: %s", state(err))
+		}
+		after, err := reflectColumns(db, "orm_refresh")
+		if err != nil {
+			return fmt.Errorf("reflect after rename: %s", state(err))
+		}
+		emit("after", after)
+	case "transaction":
+		err := db.Transaction(func(tx *gorm.DB) error {
+			_, missing := reflectColumns(tx, "orm_missing")
+			if state(missing) != "42P01" {
+				return fmt.Errorf("missing relation: %s", state(missing))
+			}
+			var ignored int
+			aborted := tx.Raw("SELECT 1").Scan(&ignored).Error
+			emit("aborted", state(aborted))
+			if state(aborted) != "25P02" {
+				return fmt.Errorf("failed transaction: %s", state(aborted))
+			}
+			return missing
+		})
+		if state(err) != "42P01" {
+			return fmt.Errorf("transaction: %s", state(err))
+		}
+		emit("state", state(err))
+	default:
+		return errors.New("unknown reflection scenario")
+	}
+	return recoverConnection(db)
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

@@ -16,7 +16,7 @@
 
 - `adapt_session_query(sql, startup_epoch_micros)`：先调用内部 `startup_time_query` 识别 `round(extract(epoch from pg_postmaster_start_time() at time zone 'UTC'))`，命中时以服务启动微秒时间生成十进制常量，再交给 `adapt_query`；未命中时直接返回借用或改写后的 SQL。
 - `startup_time_query`：使用嵌套 `token` 逐 token、大小写不敏感匹配，并检查标识符边界。它保留别名或尾随内容给规范解析器验证；无后缀或只有分号时补 `AS round`。正数微秒按 PostgreSQL `ROUND(numeric)` 的半数远离零规则取整。
-- `adapt_query`：仅在输入含大小写不敏感的 `current_catalog` 候选时解析 AST。`CatalogProjection` 只改写无 schema/table 限定、且确实位于 `SelectStmt.Fields` 投影中的同名列；无显式别名时写为 `DATABASE() AS current_catalog`，已有别名时仅写为 `DATABASE()`。
+- `adapt_query`：仅在输入含大小写不敏感的 `current_catalog` 候选时解析 AST。`CatalogProjection` 只改写无 schema/table 限定、且确实位于 `SelectStmt.Fields` 投影中的同名列；无显式别名时写为 `CURRENT_DATABASE() AS current_catalog`，已有别名时仅写为 `CURRENT_DATABASE()`。结果保留 PostgreSQL name 类型。
 - `command`：返回 `Option<&'static str>` 完成标签。支持 SELECT/集合查询、INSERT、UPDATE、DELETE、常用 DDL、BEGIN/COMMIT/ROLLBACK 和 SET；语法错误为 `42601`，不支持的协议语义为 `0A000`。
 - `CatalogColumnType`：为 PG 目录提供者保留 230..=241 的 crate 内类型码，覆盖内部 `"char"`、OID/regclass、数组、vector、bpchar 和 aclitem[]。`from_code` 恢复枚举，`wire_type` 给出 PostgreSQL OID 与 `typlen`。
 - `pg_type`：优先读取 `NativeType`，后备才读 `ColumnInfo`。布尔标志优先；整数按有符号性扩宽，`uint64` 映射 numeric，二进制 charset 映射 bytea，字符串映射 text，时间映射无时区 date/time/timestamp；未知类型报错。

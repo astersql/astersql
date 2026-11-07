@@ -27,7 +27,7 @@
 ## 执行流程
 
 1. 协议层先尝试会话命令，再把 SQL 交给 `CatalogQuery::parse_session` 或 `parse_session_with_types`。当 `public` 位于 `pg_catalog` 前时，后者查询 `SELECT DATABASE()` 并从 snapshot 找出会遮蔽隐式目录名的 public 表，交给 `pg_catalog_query::parse_shadowed`。
-2. `parameters` 跨 CTE、UNION 和子查询统计参数；只有直接 `::oid` 可把未知 OID 推断为 26，其余未知或不支持的参数类型在 Parse 阶段报错。扩展协议 Bind 后由 `bind_values` 校验数量并保存字面表达式。
+2. `parameters` 跨 CTE、UNION 和子查询统计参数；显式 cast 或当前 SELECT 内与已绑定列的等值比较为未指定参数提供类型。缺少可识别类型的参数在 Parse 阶段报错。扩展协议 Bind 后由 `bind_values` 校验数量并保存字面表达式。
 3. `bind` 递归处理作用域和类型：CTE 记录输出列；NATURAL JOIN 按共享列生成等值条件；`*` 仅对具有已知列集合的 CTE 展开；UNION 校验列数并把兼容数值臂提升为 bigint；`validate` 拒绝未知 provider、重复别名、非法函数、非法聚合和作用域越界。
 4. `execute` 固定 schema snapshot 与当前数据库。`execute_select` 先物化 CTE 和 IN 子查询，再执行主查询与 UNION；`execute_rows` 对每个 provider 只构造并缓存一次行集，然后按顺序做连接。LATERAL 表函数逐左行求值，LEFT JOIN 未匹配时补一个 25 槽 NULL 行。
 5. `project` 依次执行 WHERE、排序键、聚合或普通投影。投影中的多个 `unnest` 按 PostgreSQL SRF 语义拉链对齐，短数组补 NULL；之后执行 DISTINCT/LIMIT。最外层显示阶段才把 regclass OID 转成人类可读名称。

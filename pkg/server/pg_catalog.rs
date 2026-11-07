@@ -614,6 +614,13 @@ impl CatalogQuery {
         let mut query = self.nested(select.clone());
         let local = query.clone();
         visit_select_exprs(&mut query.select, &mut |expr| {
+            if let Expr::InSubquery(_, select)
+            | Expr::ScalarSubquery(select)
+            | Expr::ArraySubquery(select) = expr
+            {
+                let mut shadowed = local.relations().map(|r| r.alias.clone()).collect();
+                self.correlate_qualified_descendants(select, &mut shadowed, outer)?;
+            }
             if let Expr::Column(path) = expr {
                 // Local aliases shadow outer ones; unqualified names resolve
                 // locally first. Only unresolved names can be correlated.
@@ -635,24 +642,63 @@ impl CatalogQuery {
                 if path.len() > 1 && local.relations().any(|r| r.alias == path[path.len() - 2]) {
                     return Ok(());
                 }
-                let (_, code, flags) = self.column(path)?;
-                let value = match outer {
-                    None => Expr::Null,
-                    Some((row, execution)) => {
-                        let value = self.evaluate(expr, row, execution).map_err(|error| {
-                            (crate::pg_conn::sqlstate(&error), error.to_string())
-                        })?;
-                        literal(&value, code)
-                    }
-                };
-                *expr = Expr::TypedLiteral(Box::new(value), code, flags);
+                *expr = self.correlated_column(path, outer)?;
             }
             Ok(())
         })?;
         Ok(query)
     }
+
+    fn correlate_qualified_descendants(
+        &self,
+        select: &mut Select,
+        shadowed: &mut Vec<String>,
+        outer: Option<(&[Value], &Execution<'_>)>,
+    ) -> ParseResult<()> {
+        let inherited = shadowed.len();
+        shadowed.push(select.from.alias.clone());
+        shadowed.extend(select.joins.iter().map(|join| join.relation.alias.clone()));
+        let result = visit_select_exprs(select, &mut |expr| {
+            match expr {
+                Expr::Column(path) if path.len() >= 2 => {
+                    let alias = &path[path.len() - 2];
+                    if !shadowed.contains(alias) && self.relations().any(|r| &r.alias == alias) {
+                        *expr = self.correlated_column(path, outer)?;
+                    }
+                }
+                Expr::InSubquery(_, child)
+                | Expr::ScalarSubquery(child)
+                | Expr::ArraySubquery(child) => {
+                    self.correlate_qualified_descendants(child, shadowed, outer)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        shadowed.truncate(inherited);
+        result
+    }
+
+    fn correlated_column(
+        &self,
+        path: &[String],
+        outer: Option<(&[Value], &Execution<'_>)>,
+    ) -> ParseResult<Expr> {
+        let (_, code, flags) = self.column(path)?;
+        let value = match outer {
+            None => Expr::Null,
+            Some((row, execution)) => {
+                let value = self
+                    .evaluate(&Expr::Column(path.to_vec()), row, execution)
+                    .map_err(|error| (crate::pg_conn::sqlstate(&error), error.to_string()))?;
+                literal(&value, code)
+            }
+        };
+        Ok(Expr::TypedLiteral(Box::new(value), code, flags))
+    }
     // Parameters are indexed across the entire statement, including CTEs and
-    // subqueries. Only a direct ::oid cast infers an otherwise unknown type.
+    // subqueries. An explicit cast or comparison with a bound column supplies
+    // a type when the client leaves it unspecified.
     fn parameters(&mut self, supplied: &[u32]) -> ParseResult<()> {
         let mut select = self.select.clone();
         let mut count = 0;
@@ -685,6 +731,36 @@ impl CatalogQuery {
             }
             Ok::<_, (&'static str, String)>(())
         })?;
+        let mut inferred = self.parameter_oids.clone();
+        // Resolve comparisons in their own scope. CTE and nested SELECT
+        // parameters can still use explicit casts, or a client-supplied OID.
+        visit_select_exprs(&mut select, &mut |expr| {
+            let Expr::Equal(left, right) = expr else {
+                return Ok::<_, (&'static str, String)>(());
+            };
+            for (parameter, column) in [
+                (left.as_ref(), right.as_ref()),
+                (right.as_ref(), left.as_ref()),
+            ] {
+                if let (Expr::Parameter(index), Expr::Column(path)) = (parameter, column)
+                    && inferred[*index] == 0
+                    && let Ok((_, code, _)) = self.column(path)
+                {
+                    use crate::pg_result::CatalogColumnType as Type;
+                    inferred[*index] = match code {
+                        code if code == Type::Name as u8 => 19,
+                        code if textual_type(code) => 25,
+                        crate::pg_oid::OID_TYPE => 26,
+                        2 => 21,
+                        3 => 23,
+                        8 => 20,
+                        _ => 0,
+                    };
+                }
+            }
+            Ok(())
+        })?;
+        self.parameter_oids = inferred;
         for oid in &self.parameter_oids {
             catalog_parameter_type(*oid)?;
         }
@@ -1712,6 +1788,23 @@ impl CatalogQuery {
                 Ok((array as u8, 0))
             }
             Expr::Arithmetic(left, op, right) => {
+                if *op == '*' {
+                    let operand = |expr: &Expr| match expr {
+                        Expr::Null => Ok(0),
+                        Expr::Integer(n) if i32::try_from(*n).is_ok() => Ok(3),
+                        _ => self.expr_type(expr).map(|(code, _)| code),
+                    };
+                    let (a, b) = (operand(left)?, operand(right)?);
+                    if matches!(a, 0 | 2 | 3 | 8)
+                        && matches!(b, 0 | 2 | 3 | 8)
+                        && (a != 0 || b != 0)
+                    {
+                        // Integer operators promote to the widest input. An
+                        // untyped NULL takes its integer peer's type.
+                        return Ok((a.max(b), 0));
+                    }
+                    return Err(("0A000", "unsupported catalog multiplication types".into()));
+                }
                 let a = self.expr_type(left)?.0;
                 let b = self.expr_type(right)?.0;
                 if *op == '|'
@@ -1974,7 +2067,7 @@ impl CatalogQuery {
                     {
                         Ok((crate::pg_result::CatalogColumnType::NameArray as u8, 0))
                     }
-                    ("current_schema", []) if self.select.from.name == "pg_namespace" => {
+                    ("current_schema", []) => {
                         Ok((crate::pg_result::CatalogColumnType::Name as u8, 0))
                     }
                     ("pg_partition_ancestors", [arg])
@@ -5067,6 +5160,23 @@ impl CatalogQuery {
             Expr::Arithmetic(left, op, right) => match (evaluate(left)?, evaluate(right)?) {
                 (Value::Null, _) | (_, Value::Null) => Value::Null,
                 (Value::Text(a), Value::Text(b)) if *op == '|' => Value::Text(a + &b),
+                (Value::Signed(a), Value::Signed(b)) if *op == '*' => {
+                    let code = self.expr_type(expr).expect("validated multiplication").0;
+                    let value = a.checked_mul(b).filter(|value| match code {
+                        2 => i16::try_from(*value).is_ok(),
+                        3 => i32::try_from(*value).is_ok(),
+                        _ => true,
+                    });
+                    Value::Signed(value.ok_or_else(|| {
+                        ConnError::PgFunction(astersql_session::runtime::PgFunctionError {
+                            state: "22003",
+                            message: "integer out of range".into(),
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        })
+                    })?)
+                }
                 (Value::Signed(a), Value::Signed(b)) => Value::Signed(
                     match op {
                         '-' => a.checked_sub(b),

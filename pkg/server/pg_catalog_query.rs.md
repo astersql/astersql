@@ -33,7 +33,7 @@
 3. 它在 token 上识别三类 catalog 所有权：显式限定关系/已知对象、未被 `shadowed` 排除的隐式关系、`pg_catalog.pg_is_in_recovery()` 或 `pg_catalog.txid_current()` 标量探针。均不命中时返回 `None`；命中后只允许首词为 `SELECT` 或 `WITH`。
 4. `Parser::query` 建立查询深度与 CTE 作用域边界，`query_inner` 先解析非递归 CTE，再解析主 `SELECT` 和最多 16 个 UNION arm；最终把 CTE定义挂到主 `Select`。
 5. `Parser::select` 按投影、FROM、JOIN、WHERE、ORDER BY、LIMIT 顺序构造 AST。没有 FROM 时，仅允许上述原生 PG 探针，并以内部关系 `__pg_scalar` 表示单行标量来源。
-6. 表达式按 `atom/cast`、余数、减法、拼接、比较、`NOT`、`AND`、`OR` 的优先级递归构造。二字段行相等被展开为两个 `Equal` 的 `And`；`NOT IN` 被表示为 `Not(In(...))`。
+6. 表达式按 `atom/cast`、乘法和余数、减法、拼接、比较、`NOT`、`AND`、`OR` 的优先级递归构造。二字段行相等被展开为两个 `Equal` 的 `And`；`NOT IN` 被表示为 `Not(In(...))`。
 7. `relation` 解析 catalog 关系、CTE 或受支持的表函数。未限定名称先查最近的 CTE，再检查 `shadowed`，最后由 `is_catalog_relation` 验证；显式 `pg_catalog` 永远指向 provider 而不是同名 CTE。
 8. 主查询完成后只容许一个可选分号；剩余 token 被视为不支持的 clause 或多语句。成功 AST回到 `CatalogQuery`，后者负责绑定、求值及协议结果生成，而不是本文件。
 

@@ -415,6 +415,7 @@ impl PgService {
             for (name, value) in [
                 ("client_encoding", "UTF8"),
                 ("server_encoding", "UTF8"),
+                ("standard_conforming_strings", "on"),
                 ("DateStyle", "ISO, MDY"),
                 ("TimeZone", time_zone),
                 ("server_version", astersql_expression::pg_server_version()),
