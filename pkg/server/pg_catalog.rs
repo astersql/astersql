@@ -2303,6 +2303,8 @@ impl CatalogQuery {
         cancel: &CancellationToken,
         execution: &Execution<'_>,
     ) -> ConnResult<Vec<Vec<Value>>> {
+        #[cfg(test)]
+        crate::pg_catalog_test::pause_before_snapshot_provider(database, name, snapshot);
         let mut rows = match name {
             "__pg_scalar" => vec![vec![Value::Null; CATALOG_ROW_WIDTH]],
             "information_schema.table_constraints"

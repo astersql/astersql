@@ -29746,3 +29746,482 @@ fn cat14_43() {
     }
     drop(cleanup);
 }
+
+const SNAPSHOT_CATALOG_DB: &str = "cat14_44_db";
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct CatalogSnapshotBarrier {
+    entered: std::sync::mpsc::Sender<i64>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+static CATALOG_SNAPSHOT_BARRIER: std::sync::Mutex<Option<CatalogSnapshotBarrier>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn pause_before_snapshot_provider(
+    database: &str,
+    provider: &str,
+    snapshot: Option<&astersql_infoschema::SchemaRef>,
+) {
+    // The C and nested probes have already read pg_attribute at this boundary.
+    if database == SNAPSHOT_CATALOG_DB && provider == "pg_class" {
+        let barrier = CATALOG_SNAPSHOT_BARRIER.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            let version = snapshot
+                .expect("catalog schema snapshot")
+                .SchemaMetaVersion();
+            if barrier.entered.send(version).is_ok() {
+                // Dropping the sender during unwinding also releases the worker.
+                let _ = barrier.resume.recv();
+            }
+        }
+    }
+}
+
+#[test]
+fn cat14_44() {
+    const R: &str = "SELECT c.oid,c.relname,c.relnamespace FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname='public' AND c.relname IN ('refresh_probe','refresh_renamed') ORDER BY c.relname";
+    const C: &str = "SELECT a.attrelid,a.attnum,a.attname,a.atttypid,a.atttypmod,a.attnotnull FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid=c.oid JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname='public' AND c.relname IN ('refresh_probe','refresh_renamed') AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
+    const NESTED: &str = "WITH picked AS (SELECT a.attrelid,a.attnum,a.attname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid=c.oid WHERE c.relname IN ('refresh_probe','refresh_renamed') AND a.attnum>0 AND NOT a.attisdropped) SELECT p.attrelid,p.attnum,p.attname,c.relname,pg_catalog.pg_get_viewdef(v.oid) AS definition,pg_catalog.pg_get_viewdef(c.oid) AS absent FROM picked p JOIN picked again ON p.attrelid=again.attrelid AND p.attnum=again.attnum JOIN pg_catalog.pg_class c ON p.attrelid=c.oid JOIN pg_catalog.pg_class v ON v.relname='refresh_view' WHERE c.oid IN (SELECT oid FROM pg_catalog.pg_class WHERE relname IN ('refresh_probe','refresh_renamed')) ORDER BY p.attnum";
+    const GONE: &str =
+        "SELECT pg_catalog.pg_get_viewdef('public.refresh_probe'::text) AS definition";
+    const COLUMNS: &[(&str, u32, i16, u32, i16)] = &[
+        ("attrelid", 26, 4, 1249, 1),
+        ("attnum", 21, 2, 1249, 5),
+        ("attname", 19, 64, 1249, 2),
+        ("atttypid", 26, 4, 1249, 3),
+        ("atttypmod", 23, 4, 1249, 6),
+        ("attnotnull", 16, 1, 1249, 12),
+    ];
+    const NESTED_COLUMNS: &[(&str, u32, i16, u32, i16)] = &[
+        ("attrelid", 26, 4, 0, 0),
+        ("attnum", 21, 2, 0, 0),
+        ("attname", 19, 64, 0, 0),
+        ("relname", 19, 64, 1259, 2),
+        ("definition", 25, -1, 0, 0),
+        ("absent", 25, -1, 0, 0),
+    ];
+    const RELATION_COLUMNS: &[(&str, u32, i16, u32, i16)] = &[
+        ("oid", 26, 4, 1259, 1),
+        ("relname", 19, 64, 1259, 2),
+        ("relnamespace", 26, 4, 1259, 3),
+    ];
+
+    #[track_caller]
+    fn ok(socket: &mut TcpStream, sql: &str, state: u8) -> Vec<(u8, Vec<u8>)> {
+        let result = query(socket, sql);
+        assert!(!result.iter().any(|m| m.0 == b'E'), "{sql}: {result:?}");
+        assert_eq!(result.last(), Some(&(b'Z', vec![state])), "{sql}");
+        result
+    }
+
+    fn request(socket: &mut TcpStream, sql: &str, format: Option<i16>) {
+        if let Some(format) = format {
+            send(socket, b'P', &[b"s\0", sql.as_bytes(), b"\0\0\0"].concat());
+            send(socket, b'D', b"Ss\0");
+            send(
+                socket,
+                b'B',
+                &[b"p\0s\0\0\0\0\0\0\x01".as_slice(), &format.to_be_bytes()].concat(),
+            );
+            send(socket, b'D', b"Pp\0");
+            send(socket, b'E', b"p\0\0\0\0\0");
+            send(socket, b'S', &[]);
+        } else {
+            send(socket, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        }
+    }
+
+    fn close_extended(socket: &mut TcpStream) {
+        send(socket, b'C', b"Pp\0");
+        send(socket, b'C', b"Ss\0");
+        send(socket, b'S', &[]);
+        assert_eq!(
+            until_ready(socket),
+            [(b'3', vec![]), (b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+    }
+
+    #[track_caller]
+    fn assert_result(
+        messages: &[(u8, Vec<u8>)],
+        format: Option<i16>,
+        columns: &[(&str, u32, i16, u32, i16)],
+        rows: &[Vec<Option<&str>>],
+    ) {
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
+        assert_eq!(messages.last(), Some(&(b'Z', vec![b'I'])));
+        let desc = |format: i16| {
+            let mut bytes = (columns.len() as i16).to_be_bytes().to_vec();
+            for &(name, oid, len, table, attr) in columns {
+                bytes.extend(name.as_bytes());
+                bytes.push(0);
+                bytes.extend(table.to_be_bytes());
+                bytes.extend(attr.to_be_bytes());
+                bytes.extend(oid.to_be_bytes());
+                bytes.extend(len.to_be_bytes());
+                bytes.extend((-1i32).to_be_bytes());
+                bytes.extend(format.to_be_bytes());
+            }
+            bytes
+        };
+        let mut expected = Vec::new();
+        if let Some(format) = format {
+            expected.extend([
+                (b'1', vec![]),
+                (b't', vec![0, 0]),
+                (b'T', desc(0)),
+                (b'2', vec![]),
+                (b'T', desc(format)),
+            ]);
+        } else {
+            expected.push((b'T', desc(0)));
+        }
+        for values in rows {
+            let bytes = if format == Some(1) {
+                let mut bytes = (values.len() as i16).to_be_bytes().to_vec();
+                for (value, &(_, oid, _, _, _)) in values.iter().zip(columns) {
+                    if let Some(value) = value {
+                        let encoded = match oid {
+                            16 => vec![u8::from(*value == "t")],
+                            21 => value.parse::<i16>().unwrap().to_be_bytes().to_vec(),
+                            23 => value.parse::<i32>().unwrap().to_be_bytes().to_vec(),
+                            26 => value.parse::<u32>().unwrap().to_be_bytes().to_vec(),
+                            19 | 25 => value.as_bytes().to_vec(),
+                            _ => unreachable!("snapshot probe field type {oid}"),
+                        };
+                        bytes.extend((encoded.len() as i32).to_be_bytes());
+                        bytes.extend(encoded);
+                    } else {
+                        bytes.extend((-1i32).to_be_bytes());
+                    }
+                }
+                bytes
+            } else {
+                row(values)
+            };
+            expected.push((b'D', bytes));
+        }
+        expected.extend([
+            (b'C', format!("SELECT {}\0", rows.len()).into_bytes()),
+            (b'Z', vec![b'I']),
+        ]);
+        assert_eq!(messages, expected, "expected rows {rows:?}");
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute("CREATE DATABASE cat14_44_boot").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        CATALOG_SNAPSHOT_BARRIER.lock().unwrap().take();
+        service.close();
+        let database = native.execute("DROP DATABASE IF EXISTS cat14_44_db");
+        let boot = native.execute("DROP DATABASE cat14_44_boot");
+        let owner = native.execute("DROP USER IF EXISTS 'cat14_44_owner'@'%'");
+        domain.close();
+        if !std::thread::panicking() {
+            database.unwrap();
+            boot.unwrap();
+            owner.unwrap();
+            assert_eq!(service.resource_counts(), (0, 0, 0));
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+    let connect = |user: &str, database: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(SNAPSHOT_TIMEOUT)).unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0{database}\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = until_ready(&mut socket);
+        assert!(!startup.iter().any(|m| m.0 == b'E'), "{startup:?}");
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        socket
+    };
+
+    let mut bootstrap = connect("root", "cat14_44_boot");
+    ok(&mut bootstrap, "CREATE ROLE cat14_44_owner LOGIN", b'I');
+    ok(&mut bootstrap, "CREATE DATABASE cat14_44_db", b'I');
+    send(&mut bootstrap, b'X', &[]);
+    native
+        .execute("GRANT ALTER,DROP,CREATE,INSERT,SELECT ON cat14_44_db.* TO 'cat14_44_owner'@'%'")
+        .unwrap();
+    let mut admin = connect("root", SNAPSHOT_CATALOG_DB);
+    ok(&mut admin, "ALTER SCHEMA public OWNER TO root", b'I');
+    ok(
+        &mut admin,
+        "GRANT CONNECT ON DATABASE cat14_44_db TO cat14_44_owner",
+        b'I',
+    );
+    ok(
+        &mut admin,
+        "GRANT USAGE,CREATE ON SCHEMA public TO cat14_44_owner",
+        b'I',
+    );
+    send(&mut admin, b'X', &[]);
+
+    let mut publisher = connect("cat14_44_owner", SNAPSHOT_CATALOG_DB);
+    let mut reader = connect("cat14_44_owner", SNAPSHOT_CATALOG_DB);
+    for socket in [&mut publisher, &mut reader] {
+        ok(socket, "SET search_path TO public,pg_catalog", b'I');
+    }
+
+    for (sql, description) in [(C, COLUMNS), (NESTED, NESTED_COLUMNS)] {
+        for format in [None, Some(0), Some(1)] {
+            assert_result(&ok(&mut reader, R, b'I'), None, RELATION_COLUMNS, &[]);
+            assert_result(&ok(&mut reader, C, b'I'), None, COLUMNS, &[]);
+            ok(
+                &mut publisher,
+                "CREATE TABLE public.refresh_probe (id integer NOT NULL, label varchar(7))",
+                b'I',
+            );
+            ok(
+                &mut publisher,
+                "CREATE VIEW public.refresh_view AS SELECT id FROM public.refresh_probe",
+                b'I',
+            );
+
+            let snapshot = domain.info_schema();
+            let schema = astersql_infoschema::CiString::new(SNAPSHOT_CATALOG_DB);
+            let oid = crate::pg_oid::table_oid(
+                snapshot
+                    .TableByName(
+                        &schema,
+                        &astersql_infoschema::CiString::new("refresh_probe"),
+                    )
+                    .unwrap()
+                    .Meta()
+                    .id,
+            )
+            .unwrap()
+            .to_string();
+            let ns = ok(
+                &mut reader,
+                "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='public'",
+                b'I',
+            );
+            let ns = &ns.iter().find(|message| message.0 == b'D').unwrap().1;
+            let namespace = std::str::from_utf8(&ns[6..]).unwrap();
+            let old_version = snapshot.SchemaMetaVersion();
+            let r = |name| vec![vec![Some(oid.as_str()), Some(name), Some(namespace)]];
+            let c = |published| {
+                let mut rows = vec![
+                    vec![
+                        Some(oid.as_str()),
+                        Some("1"),
+                        Some("id"),
+                        Some("23"),
+                        Some("-1"),
+                        Some("t"),
+                    ],
+                    vec![
+                        Some(oid.as_str()),
+                        Some("2"),
+                        Some("label"),
+                        Some("1043"),
+                        Some("11"),
+                        Some("f"),
+                    ],
+                ];
+                if published {
+                    rows.push(vec![
+                        Some(oid.as_str()),
+                        Some("3"),
+                        Some("extra"),
+                        Some("23"),
+                        Some("-1"),
+                        Some("f"),
+                    ]);
+                }
+                rows
+            };
+            let nested = |published| {
+                let (name, definition) = if published {
+                    (
+                        "refresh_renamed",
+                        r#"SELECT "id" AS "id" FROM "public"."refresh_renamed""#,
+                    )
+                } else {
+                    (
+                        "refresh_probe",
+                        r#"SELECT "id" AS "id" FROM "public"."refresh_probe""#,
+                    )
+                };
+                c(published)
+                    .into_iter()
+                    .map(|row| vec![row[0], row[1], row[2], Some(name), Some(definition), None])
+                    .collect::<Vec<_>>()
+            };
+            assert_result(
+                &ok(&mut reader, R, b'I'),
+                None,
+                RELATION_COLUMNS,
+                &r("refresh_probe"),
+            );
+            assert_result(&ok(&mut reader, C, b'I'), None, COLUMNS, &c(false));
+            assert_result(
+                &ok(&mut reader, GONE, b'I'),
+                None,
+                &[("definition", 25, -1, 0, 0)],
+                &[vec![None]],
+            );
+
+            let (entered, wait_for_entry) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            assert!(
+                CATALOG_SNAPSHOT_BARRIER
+                    .lock()
+                    .unwrap()
+                    .replace(CatalogSnapshotBarrier { entered, resume })
+                    .is_none()
+            );
+            request(&mut reader, sql, format);
+            assert_eq!(
+                wait_for_entry.recv_timeout(SNAPSHOT_TIMEOUT).unwrap(),
+                old_version
+            );
+
+            ok(
+                &mut publisher,
+                "ALTER TABLE public.refresh_probe RENAME TO refresh_renamed",
+                b'I',
+            );
+            let renamed_version = domain.info_schema().SchemaMetaVersion();
+            ok(
+                &mut publisher,
+                "ALTER TABLE public.refresh_renamed ADD COLUMN extra integer",
+                b'I',
+            );
+            let new_version = domain.info_schema().SchemaMetaVersion();
+            assert!(old_version < renamed_version && renamed_version < new_version);
+
+            release.send(()).unwrap();
+            let is_columns = sql == C;
+            let expected = |published| {
+                if is_columns {
+                    c(published)
+                } else {
+                    nested(published)
+                }
+            };
+            assert_result(
+                &until_ready(&mut reader),
+                format,
+                description,
+                &expected(false),
+            );
+            if format.is_some() {
+                close_extended(&mut reader);
+            }
+            assert_result(
+                &ok(&mut reader, R, b'I'),
+                None,
+                RELATION_COLUMNS,
+                &r("refresh_renamed"),
+            );
+            assert_result(&ok(&mut reader, C, b'I'), None, COLUMNS, &c(true));
+            request(&mut reader, sql, format);
+            assert_result(
+                &until_ready(&mut reader),
+                format,
+                description,
+                &expected(true),
+            );
+            if format.is_some() {
+                close_extended(&mut reader);
+            }
+            println!(
+                "cat14_44 nested={} format={format:?} oid={oid} namespace={namespace} schema_versions={old_version}/{renamed_version}/{new_version} old={:?} new={:?}",
+                !is_columns,
+                expected(false),
+                expected(true)
+            );
+            // Leave the final renamed relation in place for the old-name rejection probe.
+            if !(sql == NESTED && format == Some(1)) {
+                ok(&mut publisher, "DROP VIEW public.refresh_view", b'I');
+                ok(&mut publisher, "DROP TABLE public.refresh_renamed", b'I');
+            }
+        }
+    }
+
+    // A disappeared name rejects the entire command, including in a transaction.
+    for (format, status) in [(None, b'I'), (Some(0), b'I'), (Some(1), b'E')] {
+        if status == b'E' {
+            ok(&mut reader, "BEGIN", b'T');
+        }
+        request(&mut reader, GONE, format);
+        let messages = until_ready(&mut reader);
+        assert_eq!(messages.last(), Some(&(b'Z', vec![status])));
+        let errors = messages
+            .iter()
+            .filter(|message| message.0 == b'E')
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{messages:?}");
+        assert!(
+            errors[0]
+                .1
+                .split(|byte| *byte == 0)
+                .any(|field| field == b"C42P01"),
+            "{messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message.0, b'D' | b'C')),
+            "{messages:?}"
+        );
+        let tags: String = messages
+            .iter()
+            .map(|message| char::from(message.0))
+            .collect();
+        println!(
+            "cat14_44 vanished name format={format:?} tags={tags} SQLSTATE=42P01 Ready={}",
+            char::from(status)
+        );
+        if status == b'E' {
+            let aborted = query(&mut reader, "SELECT 1 AS ok");
+            assert_eq!(aborted.last(), Some(&(b'Z', vec![b'E'])));
+            assert!(aborted.iter().any(
+                |m| m.0 == b'E' && m.1.split(|byte| *byte == 0).any(|field| field == b"C25P02")
+            ));
+            ok(&mut reader, "ROLLBACK", b'I');
+        }
+        if format.is_some() {
+            close_extended(&mut reader);
+        }
+        assert_result(
+            &ok(&mut reader, "SELECT 1 AS ok", b'I'),
+            None,
+            &[("ok", 23, 4, 0, 0)],
+            &[vec![Some("1")]],
+        );
+    }
+    ok(&mut publisher, "DROP VIEW public.refresh_view", b'I');
+    ok(&mut publisher, "DROP TABLE public.refresh_renamed", b'I');
+    for socket in [&mut reader, &mut publisher] {
+        send(socket, b'X', &[]);
+    }
+}
