@@ -1,4 +1,5 @@
 // Copyright 2026 AsterSQL.
+use crate::pg_catalog::CatalogQuery;
 use crate::pg_catalog_query::{CastType, Expr, parse};
 
 #[test]
@@ -76,24 +77,28 @@ fn catalog_projection_syntax_and_boundaries() {
 
 #[test]
 fn catalog_binding_has_explicit_support() {
-    use crate::pg_catalog::CatalogQuery;
     for sql in [
         "select unknown from pg_catalog.pg_database",
         "select x.oid from pg_catalog.pg_database n",
         "select pg_catalog.unknown(oid) from pg_catalog.pg_database",
         "select oid from pg_catalog.pg_database where oid",
         "select datistemplate::bigint from pg_catalog.pg_database",
-        "select current_database() from pg_catalog.pg_locks",
-        "select pg_catalog.age(transactionid) from pg_catalog.pg_locks",
     ] {
         assert_eq!(CatalogQuery::parse(sql).unwrap_err().0, "0A000", "{sql}");
     }
-    assert!(
-        CatalogQuery::parse(
-            "select datname name, oid id from pg_catalog.pg_database order by oid limit 2"
-        )
-        .unwrap()
-        .is_some()
+    for sql in [
+        "select datname name, oid id from pg_catalog.pg_database order by oid limit 2",
+        "select current_database() from pg_catalog.pg_locks",
+        crate::pg_catalog::TRANSACTIONS_SQL,
+    ] {
+        assert!(CatalogQuery::parse(sql).unwrap().is_some(), "{sql}");
+    }
+    let sql = "select pg_catalog.age(transactionid) from pg_catalog.pg_locks";
+    let (state, message) = CatalogQuery::parse(sql).unwrap_err();
+    assert_eq!(state, "0A000");
+    assert_eq!(
+        message,
+        "native transaction age is only available for ordering"
     );
 }
 
@@ -550,11 +555,12 @@ fn catalog_datagrip_scalar_and_lateral_bounds() {
             "SELECT CASE {} ELSE 0 END FROM pg_namespace",
             "WHEN true THEN 1 ".repeat(33)
         ),
-        "SELECT oid FROM pg_namespace CROSS JOIN generate_series(1,2) g".into(),
         "SELECT oid FROM pg_namespace UNION SELECT 1".into(),
     ] {
         assert_eq!(parse(&sql).unwrap_err().0, "0A000", "{sql}");
     }
+    let sql = "SELECT oid FROM pg_namespace CROSS JOIN generate_series(1,2) g";
+    assert_eq!(CatalogQuery::parse(sql).unwrap_err().0, "0A000", "{sql}");
 }
 
 #[test]
@@ -584,7 +590,15 @@ fn pg09_23_catalog_ownership() {
         "SELECT oid FROM pg_namespace CROSS JOIN pg_catalog.generate_series(1,2) AS g",
         "SELECT oid FROM pg_namespace CROSS JOIN generate_series(1,2) AS g",
     ] {
-        assert_eq!(parse(sql).unwrap_err().0, "0A000", "{sql}");
+        let select = parse(sql).unwrap().unwrap();
+        assert_eq!(select.from.name, "pg_namespace");
+        assert_eq!(select.joins[0].relation.name, "generate_series");
+        let (state, message) = CatalogQuery::parse(sql).unwrap_err();
+        assert_eq!(state, "0A000", "{sql}");
+        assert_eq!(
+            message, "catalog generate_series requires a base source",
+            "{sql}"
+        );
     }
 }
 
