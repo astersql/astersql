@@ -33728,3 +33728,302 @@ fn pg11_13() {
     service.close();
     assert!(TcpStream::connect(addr).is_err());
 }
+
+#[test]
+fn cat14_47() {
+    const DB: &str = "cat14_47_refresh";
+    const BOOT_DB: &str = "cat14_47_boot";
+    const OWNER: &str = "cat14_47_owner";
+    const SQL: &str = "SELECT * FROM public.refresh_probe";
+    type Field = (&'static [u8], i16, u32, i16, i32);
+    const FIELDS: &[Field] = &[
+        (b"id\0", 1, 23, 4, -1),
+        (b"label\0", 2, 1043, -1, 11),
+        (b"extra\0", 3, 23, 4, -1),
+    ];
+
+    fn ready(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let message = read(socket);
+            let done = message.0 == b'Z';
+            messages.push(message);
+            if done {
+                return messages;
+            }
+        }
+    }
+
+    fn sync(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        ready(socket)
+    }
+
+    fn command(socket: &mut TcpStream, sql: &str, tag: &str, state: u8) {
+        assert_eq!(
+            query(socket, sql),
+            [(b'C', format!("{tag}\0").into_bytes()), (b'Z', vec![state])],
+            "{sql}"
+        );
+    }
+
+    fn description(source: u32, fields: &[Field], format: i16) -> Vec<u8> {
+        let mut body = (fields.len() as i16).to_be_bytes().to_vec();
+        for &(name, attribute, oid, width, typmod) in fields {
+            body.extend(name);
+            body.extend(source.to_be_bytes());
+            body.extend(attribute.to_be_bytes());
+            body.extend(oid.to_be_bytes());
+            body.extend(width.to_be_bytes());
+            body.extend(typmod.to_be_bytes());
+            body.extend(format.to_be_bytes());
+        }
+        body
+    }
+
+    fn describe_statement(socket: &mut TcpStream, name: &str, expected: Vec<u8>) {
+        parse(socket, name, SQL, &[]);
+        send(socket, b'D', format!("S{name}\0").as_bytes());
+        assert_eq!(
+            sync(socket),
+            [
+                (b'1', vec![]),
+                (b't', vec![0, 0]),
+                (b'T', expected),
+                (b'Z', vec![b'I'])
+            ],
+            "{name}: {SQL}"
+        );
+    }
+
+    fn execute_group(socket: &mut TcpStream, statement: &str, format: i16) {
+        let mut body = format!("p\0{statement}\0").into_bytes();
+        body.extend([0, 0, 0, 0]); // No parameter formats or values.
+        if format == 0 {
+            body.extend([0, 0]);
+        } else {
+            body.extend([0, 1]);
+            body.extend(format.to_be_bytes());
+        }
+        send(socket, b'B', &body);
+        send(socket, b'D', b"Pp\0");
+        execute(socket, "p", 0);
+    }
+
+    fn expect_row(socket: &mut TcpStream, oid: u32, columns: usize, format: i16) {
+        let id = 1i32.to_be_bytes();
+        let id = if format == 0 { b"1".as_slice() } else { &id };
+        let mut data = (columns as i16).to_be_bytes().to_vec();
+        for value in [Some(id), Some(b"probe".as_slice()), None]
+            .into_iter()
+            .take(columns)
+        {
+            let length = value.map_or(-1, |bytes| bytes.len() as i32);
+            data.extend(length.to_be_bytes());
+            data.extend(value.unwrap_or_default());
+        }
+        let desc = description(oid, &FIELDS[..columns], format);
+        send(socket, b'C', b"Pp\0");
+        assert_eq!(
+            sync(socket),
+            [
+                (b'2', vec![]),
+                (b'T', desc.clone()),
+                (b'D', data.clone()),
+                (b'C', b"SELECT 1\0".to_vec()),
+                (b'3', vec![]),
+                (b'Z', vec![b'I'])
+            ],
+            "oid={oid} columns={columns} format={format}"
+        );
+        println!(
+            "cat14_47 oid={oid} columns={columns} format={format} description={desc:?} row={data:?} Ready=I"
+        );
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+
+    // Release the test-local service, databases and role even if an assertion unwinds.
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        let databases =
+            [DB, BOOT_DB].map(|db| native.execute(&format!("DROP DATABASE IF EXISTS {db}")));
+        let owner = native.execute(&format!("DROP USER IF EXISTS '{OWNER}'@'%'"));
+        domain.close();
+        if !std::thread::panicking() {
+            for result in databases {
+                result.unwrap();
+            }
+            owner.unwrap();
+            assert_eq!(service.resource_counts(), (0, 0, 0));
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+    let connect = |user: &str, database: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut body = 196608u32.to_be_bytes().to_vec();
+        body.extend(format!("user\0{user}\0database\0{database}\0\0").as_bytes());
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = ready(&mut socket);
+        assert!(!startup.iter().any(|m| m.0 == b'E'), "{startup:?}");
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        socket
+    };
+    let disconnect = |mut socket: TcpStream| {
+        send(&mut socket, b'X', &[]);
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    };
+
+    native
+        .execute(&format!("CREATE DATABASE {BOOT_DB}"))
+        .unwrap();
+    let mut admin = connect("root", BOOT_DB);
+    command(
+        &mut admin,
+        &format!("CREATE ROLE {OWNER} LOGIN"),
+        "CREATE ROLE",
+        b'I',
+    );
+    command(
+        &mut admin,
+        &format!("CREATE DATABASE {DB}"),
+        "CREATE DATABASE",
+        b'I',
+    );
+    disconnect(admin);
+    native
+        .execute(&format!(
+            "GRANT ALTER,DROP,CREATE,INSERT,SELECT ON {DB}.* TO '{OWNER}'@'%'"
+        ))
+        .unwrap();
+    let mut admin = connect("root", DB);
+    command(
+        &mut admin,
+        "ALTER SCHEMA public OWNER TO root",
+        "ALTER SCHEMA",
+        b'I',
+    );
+    for sql in [
+        format!("GRANT CONNECT ON DATABASE {DB} TO {OWNER}"),
+        format!("GRANT USAGE,CREATE ON SCHEMA public TO {OWNER}"),
+    ] {
+        command(&mut admin, &sql, "GRANT", b'I');
+    }
+    disconnect(admin);
+
+    let mut a = connect(OWNER, DB);
+    let mut b = connect(OWNER, DB);
+    for socket in [&mut a, &mut b] {
+        command(socket, "SET search_path TO public,pg_catalog", "SET", b'I');
+    }
+
+    for (format, in_transaction) in [(0, false), (1, true)] {
+        command(
+            &mut a,
+            "CREATE TABLE public.refresh_probe (id integer NOT NULL, label varchar(7))",
+            "CREATE TABLE",
+            b'I',
+        );
+        command(
+            &mut a,
+            "INSERT INTO public.refresh_probe VALUES (1,'probe')",
+            "INSERT 0 1",
+            b'I',
+        );
+        let table = domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(DB),
+                &astersql_infoschema::CiString::new("refresh_probe"),
+            )
+            .unwrap();
+        let oid = crate::pg_oid::table_oid(table.Meta().id).unwrap();
+
+        describe_statement(&mut b, "m", description(oid, &FIELDS[..2], 0));
+        execute_group(&mut b, "m", format);
+        expect_row(&mut b, oid, 2, format);
+
+        command(
+            &mut a,
+            "ALTER TABLE public.refresh_probe ADD COLUMN extra integer",
+            "ALTER TABLE",
+            b'I',
+        );
+        if in_transaction {
+            command(&mut b, "BEGIN", "BEGIN", b'T');
+        }
+
+        // A Bind error discards the queued Describe and Execute until Sync.
+        // Any BindComplete, stale description or DataRow would violate this contract.
+        execute_group(&mut b, "m", format);
+        let rejected = sync(&mut b);
+        assert_eq!(
+            rejected,
+            [
+                (
+                    b'E',
+                    b"SERROR\0VERROR\0C0A000\0Mcached plan must not change result type\0\0"
+                        .to_vec()
+                ),
+                (b'Z', vec![if in_transaction { b'E' } else { b'I' }])
+            ],
+            "invalidated Bind, format={format}"
+        );
+        println!("cat14_47 invalidated Bind format={format} frames={rejected:?}");
+        if in_transaction {
+            command(&mut b, "ROLLBACK", "ROLLBACK", b'I');
+        }
+        assert_eq!(
+            query(&mut b, "SELECT 1 AS ok"),
+            [
+                (b'T', description(0, &[(b"ok\0", 0, 23, 4, -1)], 0)),
+                (b'D', row(&[Some("1")])),
+                (b'C', b"SELECT 1\0".to_vec()),
+                (b'Z', vec![b'I']),
+            ]
+        );
+
+        describe_statement(&mut b, "m2", description(oid, FIELDS, 0));
+        execute_group(&mut b, "m2", format);
+        expect_row(&mut b, oid, 3, format);
+        for name in ["m", "m2"] {
+            send(&mut b, b'C', format!("S{name}\0").as_bytes());
+        }
+        assert_eq!(
+            sync(&mut b),
+            [(b'3', vec![]), (b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        command(
+            &mut a,
+            "DROP TABLE public.refresh_probe",
+            "DROP TABLE",
+            b'I',
+        );
+    }
+    disconnect(a);
+    disconnect(b);
+}
