@@ -678,6 +678,11 @@ impl CatalogQuery {
         }
         Ok(())
     }
+    pub(crate) fn refresh_execution_path(&mut self, path: Vec<String>) {
+        self.current_schema = path.first().cloned();
+        self.relation_path = path;
+    }
+
     pub(crate) fn parameter_oids(&self) -> &[u32] {
         &self.parameter_oids
     }
@@ -1523,9 +1528,18 @@ impl CatalogQuery {
                 Err(("0A000", "unsupported catalog arithmetic types".into()))
             }
             Expr::Subscript(input, index) => {
-                let element = numeric_array_element(self.expr_type(input)?.0).ok_or_else(|| {
-                    ("0A000", "subscript requires a numeric catalog array".into())
-                })?;
+                let code = self.expr_type(input)?.0;
+                use crate::pg_result::CatalogColumnType::{Name, NameArray};
+                let element = if code == NameArray as u8 {
+                    Name as u8
+                } else {
+                    numeric_array_element(code).ok_or_else(|| {
+                        (
+                            "0A000",
+                            "subscript requires a numeric or name catalog array".into(),
+                        )
+                    })?
+                };
                 if !numeric_type(self.expr_type(index)?.0) && !matches!(**index, Expr::Null) {
                     return Err(("0A000", "array subscript requires an integer".into()));
                 }
@@ -1710,6 +1724,11 @@ impl CatalogQuery {
                     ("current_database" | "current_catalog", []) => {
                         Ok((crate::pg_result::CatalogColumnType::Name as u8, 0))
                     }
+                    ("current_schemas", [arg])
+                        if matches!(arg, Expr::Null) || self.expr_type(arg)?.0 == 1 =>
+                    {
+                        Ok((crate::pg_result::CatalogColumnType::NameArray as u8, 0))
+                    }
                     ("current_schema", []) if self.select.from.name == "pg_namespace" => {
                         Ok((crate::pg_result::CatalogColumnType::Name as u8, 0))
                     }
@@ -1842,7 +1861,7 @@ impl CatalogQuery {
                     {
                         Ok((253, 0))
                     }
-                    ("translate", [text, from, to])
+                    ("translate" | "replace", [text, from, to])
                         if [text, from, to].iter().all(|arg| {
                             matches!(**arg, Expr::Null)
                                 || self
@@ -1872,10 +1891,10 @@ impl CatalogQuery {
                     _ => Err(("0A000", "unsupported catalog function or arguments".into())),
                 }
             }
-            Expr::Regex(value, pattern) => {
+            Expr::Regex(value, pattern) | Expr::Like(value, pattern) => {
                 for input in [value, pattern] {
                     if !matches!(**input, Expr::Null) && !textual_type(self.expr_type(input)?.0) {
-                        return Err(("0A000", "catalog regex requires text".into()));
+                        return Err(("0A000", "catalog pattern matching requires text".into()));
                     }
                 }
                 Ok((1, astersql_parser_mysql::r#type::IsBooleanFlag))
@@ -2053,7 +2072,16 @@ impl CatalogQuery {
                     }
                     // These are PostgreSQL catalog attribute numbers, not the
                     // compact row slots used internally by the catalog evaluator.
-                    let attribute = match (relation.name.as_str(), slot % CATALOG_ROW_WIDTH) {
+                    let local_slot = slot % CATALOG_ROW_WIDTH;
+                    let attribute = match (relation.name.as_str(), local_slot) {
+                        ("pg_namespace", 1) | ("pg_class", 1) | ("pg_description", 2) => {
+                            SYSTEM_CATALOG_ATTRIBUTES
+                                .iter()
+                                .find(|column| {
+                                    column.relation == relation.name && column.slot == local_slot
+                                })?
+                                .attribute
+                        }
                         ("pg_proc", slot) => [
                             1, 2, 3, 10, 5, 26, 23, 22, 20, 21, 24, 8, 19, 14, 15, 13, 11, 29, 6,
                             4, 7, 12, 16, -2, 30, 17, 18,
@@ -2086,7 +2114,6 @@ impl CatalogQuery {
                         ("pg_description", 6) => 1,
                         ("pg_description", 7) => 2,
                         ("pg_description", 9) => 3,
-                        ("pg_description", 2) => 4,
                         ("pg_shdescription", 6) => 1,
                         ("pg_shdescription", 7) => 2,
                         ("pg_shdescription", 2) => 3,
@@ -2099,7 +2126,6 @@ impl CatalogQuery {
                         ("pg_database", 3) => 6,
                         ("pg_database", 4) => 7,
                         ("pg_namespace", 0) => 1,
-                        ("pg_namespace", 1) => 2,
                         ("pg_namespace", 5) => 3,
                         ("pg_namespace", 6) => 4,
                         ("pg_constraint", 0) => 1,
@@ -2197,7 +2223,6 @@ impl CatalogQuery {
                         ("pg_depend", 4) => 6,
                         ("pg_depend", 5) => 7,
                         ("pg_class", 0) => 1,
-                        ("pg_class", 1) => 2,
                         ("pg_class", 2) => 3,
                         ("pg_class", 3) => 18,
                         ("pg_class", 11) => 6,
@@ -2648,6 +2673,46 @@ impl CatalogQuery {
     ) -> ConnResult<Vec<Vec<Value>>> {
         #[cfg(test)]
         crate::pg_catalog_test::pause_before_snapshot_provider(database, name, snapshot);
+        if name != "pg_authid"
+            && crate::pg_oid::SYSTEM_RELATIONS
+                .iter()
+                .any(|(relation, _)| *relation == name)
+            && !context.pg_role_administrator()?
+        {
+            let namespaces = execution.type_namespaces()?;
+            if namespaces.iter().any(|fact| fact.standard.is_some()) {
+                let identity = execution.session_identity()?;
+                let allowed = astersql_session::runtime::pg_system_catalog_select(
+                    name,
+                    &namespaces,
+                    &execution.role_facts()?,
+                    &identity.1,
+                )
+                .map_err(crate::runtime::session_protocol_error)?;
+                if !allowed {
+                    return Err(ConnError::PgFunction(
+                        astersql_session::runtime::PgFunctionError {
+                            state: "42501",
+                            message: format!("permission denied for table {name}"),
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        },
+                    ));
+                }
+            } else if matches!(
+                name,
+                "pg_tablespace"
+                    | "pg_foreign_data_wrapper"
+                    | "pg_foreign_server"
+                    | "pg_foreign_table"
+                    | "pg_policy"
+            ) {
+                return Err(database_identity_unavailable(
+                    "standard catalog identity is unavailable",
+                ));
+            }
+        }
         let mut rows = match name {
             "__pg_scalar" => vec![vec![Value::Null; CATALOG_ROW_WIDTH]],
             "information_schema.table_constraints"
@@ -3977,34 +4042,7 @@ impl CatalogQuery {
             | "pg_foreign_data_wrapper"
             | "pg_foreign_server"
             | "pg_foreign_table"
-            | "pg_policy" => {
-                if !context.pg_role_administrator()? {
-                    let namespaces =
-                        context.pg_namespace_facts().transpose()?.ok_or_else(|| {
-                            database_identity_unavailable("namespace facts are unavailable")
-                        })?;
-                    let identity = execution.session_identity()?;
-                    let allowed = astersql_session::runtime::pg_empty_catalog_select(
-                        name,
-                        &namespaces,
-                        &execution.role_facts()?,
-                        &identity.1,
-                    )
-                    .map_err(crate::runtime::session_protocol_error)?;
-                    if !allowed {
-                        return Err(ConnError::PgFunction(
-                            astersql_session::runtime::PgFunctionError {
-                                state: "42501",
-                                message: format!("permission denied for table {name}"),
-                                detail: None,
-                                hint: None,
-                                position: None,
-                            },
-                        ));
-                    }
-                }
-                Vec::new()
-            }
+            | "pg_policy" => Vec::new(),
             "pg_locks" => {
                 // Native TSO start timestamps are monotonically ordered. They
                 // are not PostgreSQL wraparound XIDs or fabricated lock rows.
@@ -4040,6 +4078,32 @@ impl CatalogQuery {
             }
             _ => unreachable!("validated catalog provider"),
         };
+        if name == "pg_attribute" {
+            for column in SYSTEM_CATALOG_ATTRIBUTES {
+                let oid = crate::pg_oid::SYSTEM_RELATIONS
+                    .iter()
+                    .find(|(relation, _)| *relation == column.relation)
+                    .expect("registered system catalog attribute")
+                    .1;
+                let mut row = vec![Value::Null; CATALOG_ROW_WIDTH];
+                row[0] = Value::Signed(i64::from(oid));
+                row[1] = Value::Signed(i64::from(column.attribute));
+                row[2] = Value::Text(column.name.into());
+                row[3] = Value::Signed(i64::from(column.type_oid));
+                row[4] = Value::Signed(-1);
+                row[5] = Value::Signed(0);
+                for slot in [6, 8] {
+                    row[slot] = Value::Text("true".into());
+                }
+                for slot in [7, 12] {
+                    row[slot] = Value::Text("false".into());
+                }
+                for slot in [9, 10] {
+                    row[slot] = Value::Text(String::new());
+                }
+                rows.push(row);
+            }
+        }
         if matches!(name, "pg_class" | "pg_attribute") {
             if let Some(fact) = context
                 .pg_namespace_facts()
@@ -4692,6 +4756,17 @@ impl CatalogQuery {
                 let code = self.expr_type(input).expect("validated array").0;
                 match (evaluate(input)?, evaluate(index)?) {
                     (Value::Null, _) | (_, Value::Null) => Value::Null,
+                    (Value::Text(text), Value::Signed(index))
+                        if code == crate::pg_result::CatalogColumnType::NameArray as u8 =>
+                    {
+                        let items = crate::pg_result::catalog_array_items(&text)
+                            .map_err(|error| ConnError::Session(error.to_string()))?;
+                        index
+                            .checked_sub(1)
+                            .and_then(|i| usize::try_from(i).ok())
+                            .and_then(|i| items.get(i).cloned().flatten())
+                            .map_or(Value::Null, Value::Text)
+                    }
                     (array, Value::Signed(index)) => {
                         let lower = if matches!(code, c if c==crate::pg_result::CatalogColumnType::Int2Vector as u8 || c==crate::pg_result::CatalogColumnType::OidVector as u8)
                         {
@@ -5038,13 +5113,10 @@ impl CatalogQuery {
                             )),
                         })
                         .collect::<ConnResult<Vec<_>>>()?;
-                    let namespaces = execution
-                        .context
-                        .pg_namespace_facts()
-                        .transpose()?
-                        .ok_or_else(|| {
-                            database_identity_unavailable("namespace facts unavailable")
-                        })?;
+                    let namespaces = execution.type_namespaces()?;
+                    if namespaces.is_empty() {
+                        return Err(database_identity_unavailable("namespace facts unavailable"));
+                    }
                     let result = astersql_session::runtime::pg_has_schema_privilege(
                         &namespaces,
                         &execution.role_facts()?,
@@ -5053,9 +5125,7 @@ impl CatalogQuery {
                         &oids,
                     )
                     .map_err(crate::runtime::session_protocol_error)?;
-                    result.map_or(Value::Null, |v| {
-                        Value::Text(if v { "t" } else { "f" }.into())
-                    })
+                    result.map_or(Value::Null, |v| Value::Text(v.to_string()))
                 }
                 name @ ("has_sequence_privilege"
                 | "has_table_privilege"
@@ -5110,9 +5180,7 @@ impl CatalogQuery {
                             )
                         }
                         .map_err(crate::runtime::session_protocol_error)?;
-                    result.map_or(Value::Null, |v| {
-                        Value::Text(if v { "t" } else { "f" }.into())
-                    })
+                    result.map_or(Value::Null, |v| Value::Text(v.to_string()))
                 }
                 "has_function_privilege" => {
                     let values = args.iter().map(evaluate).collect::<ConnResult<Vec<_>>>()?;
@@ -5568,13 +5636,29 @@ impl CatalogQuery {
                     }
                     _ => unreachable!("validated serial sequence arguments"),
                 },
-                "translate" => match (
+                name @ ("translate" | "replace") => match (
                     evaluate(&args[0])?,
                     evaluate(&args[1])?,
                     evaluate(&args[2])?,
                 ) {
                     (Value::Null, _, _) | (_, Value::Null, _) | (_, _, Value::Null) => Value::Null,
                     (Value::Text(text), Value::Text(from), Value::Text(to)) => {
+                        if name == "replace" {
+                            if from.is_empty() {
+                                return Ok(Value::Text(text));
+                            }
+                            let growth = to.len().saturating_sub(from.len());
+                            if growth > 0
+                                && text.len().saturating_add(
+                                    text.matches(&from).count().saturating_mul(growth),
+                                ) > MAX_CATALOG_AGGREGATE_BYTES
+                            {
+                                return Err(database_identity_unavailable(
+                                    "catalog replace result exceeds the text limit",
+                                ));
+                            }
+                            return Ok(Value::Text(text.replace(&from, &to)));
+                        }
                         let mut replacements = std::collections::HashMap::new();
                         let mut to = to.chars();
                         for c in from.chars() {
@@ -5666,6 +5750,26 @@ impl CatalogQuery {
                     }
                     Value::Text(database.into())
                 }
+                "current_schemas" => match evaluate(&args[0])? {
+                    Value::Null => Value::Null,
+                    Value::Text(include_implicit) => {
+                        let mut path = self.relation_path.clone();
+                        if matches!(include_implicit.as_str(), "true" | "t") {
+                            if !path.iter().any(|name| name == "pg_catalog") {
+                                path.insert(0, "pg_catalog".into());
+                            }
+                            let facts = execution.type_namespaces()?;
+                            if let Some(temp) =
+                                facts.iter().find(|fact| fact.name.starts_with("pg_temp_"))
+                                && !path.contains(&temp.name)
+                            {
+                                path.insert(0, temp.name.clone());
+                            }
+                        }
+                        Value::Text(array_text(path.into_iter().map(Value::Text)))
+                    }
+                    _ => unreachable!("validated current_schemas argument"),
+                },
                 "current_schema" => self
                     .current_schema
                     .as_ref()
@@ -6073,6 +6177,13 @@ impl CatalogQuery {
                 }
                 _ => unreachable!("validated regex operands"),
             },
+            Expr::Like(value, pattern) => match (evaluate(value)?, evaluate(pattern)?) {
+                (Value::Null, _) | (_, Value::Null) => Value::Null,
+                (Value::Text(value), Value::Text(pattern)) => {
+                    Value::Text(catalog_like(&value, &pattern)?.to_string())
+                }
+                _ => unreachable!("validated LIKE operands"),
+            },
             Expr::Equal(left, right) => {
                 if let Some((is_left, literal)) = self
                     .oid_array_literal(left, right)
@@ -6429,6 +6540,57 @@ fn distinct_rows(rows: Vec<Vec<Value>>, execution: &Execution<'_>) -> ConnResult
     Ok(result)
 }
 
+fn catalog_like(value: &str, pattern: &str) -> ConnResult<bool> {
+    use astersql_expression::collate::{WildcardPattern, derivedBinPattern};
+
+    if pattern.len() > 1024 {
+        return Err(database_identity_unavailable(
+            "catalog LIKE pattern is too long",
+        ));
+    }
+    let mut compiled = derivedBinPattern::default();
+    if pattern.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 {
+        compiled.Compile(pattern, b'\\');
+        return Ok(compiled.DoMatch(value));
+    }
+    // PG reports an incomplete escape only when matching reaches it. In a
+    // terminal wildcard run a percent can inspect the escape even when its
+    // following underscores consumed the final character.
+    let prefix = &pattern[..pattern.len() - 1];
+    let mut wildcards = "";
+    let mut escaped = false;
+    for (offset, ch) in prefix.char_indices() {
+        if escaped || !matches!(ch, '%' | '_') {
+            escaped = !escaped && ch == '\\';
+            wildcards = "";
+        } else if wildcards.is_empty() {
+            wildcards = &prefix[offset..];
+        }
+    }
+    let mut reachable = prefix.to_owned();
+    if let Some(first_percent) = wildcards.find('%') {
+        reachable.truncate(prefix.len() - wildcards.len());
+        let underscores = wildcards.bytes().filter(|&b| b == b'_').count();
+        reachable.extend(std::iter::repeat_n('_', underscores.max(first_percent + 1)));
+    } else {
+        reachable.push('_');
+    }
+    reachable.push('%');
+    compiled.Compile(&reachable, b'\\');
+    if !compiled.DoMatch(value) {
+        return Ok(false);
+    }
+    Err(ConnError::PgFunction(
+        astersql_session::runtime::PgFunctionError {
+            detail: None,
+            state: "22025",
+            message: "LIKE pattern must not end with escape character".into(),
+            hint: None,
+            position: None,
+        },
+    ))
+}
+
 fn catalog_text_array(code: u8) -> bool {
     use crate::pg_result::CatalogColumnType::{AclArray, NameArray, TextArray};
     code == AclArray as u8 || code == NameArray as u8 || code == TextArray as u8
@@ -6483,6 +6645,7 @@ fn has_aggregate(expr: &Expr) -> bool {
         Expr::In(inner, values) => has_aggregate(inner) || values.iter().any(has_aggregate),
         Expr::Equal(left, right)
         | Expr::Regex(left, right)
+        | Expr::Like(left, right)
         | Expr::Compare(left, _, right)
         | Expr::And(left, right)
         | Expr::Or(left, right)
@@ -6513,6 +6676,7 @@ fn ungrouped_column(expr: &Expr) -> bool {
         Expr::In(inner, values) => ungrouped_column(inner) || values.iter().any(ungrouped_column),
         Expr::Equal(left, right)
         | Expr::Regex(left, right)
+        | Expr::Like(left, right)
         | Expr::Compare(left, _, right)
         | Expr::And(left, right)
         | Expr::Or(left, right)
@@ -6724,6 +6888,7 @@ fn visit_expr<E>(
         | Expr::Any(a, b)
         | Expr::Equal(a, b)
         | Expr::Regex(a, b)
+        | Expr::Like(a, b)
         | Expr::Compare(a, _, b)
         | Expr::And(a, b)
         | Expr::Or(a, b) => {
@@ -6774,6 +6939,7 @@ fn contains_age(expr: &Expr) -> bool {
         | Expr::Any(left, right)
         | Expr::Equal(left, right)
         | Expr::Regex(left, right)
+        | Expr::Like(left, right)
         | Expr::Compare(left, _, right)
         | Expr::And(left, right)
         | Expr::Or(left, right) => contains_age(left) || contains_age(right),
@@ -6788,6 +6954,38 @@ fn contains_age(expr: &Expr) -> bool {
 pub(crate) fn namespace_oid(id: i64) -> ConnResult<i64> {
     crate::pg_oid::namespace_oid(id).map(i64::from)
 }
+
+// The registered source fields of the schema/table reflection projections.
+struct SystemCatalogAttribute {
+    relation: &'static str,
+    slot: usize,
+    attribute: i16,
+    name: &'static str,
+    type_oid: u32,
+}
+const SYSTEM_CATALOG_ATTRIBUTES: &[SystemCatalogAttribute] = &[
+    SystemCatalogAttribute {
+        relation: "pg_namespace",
+        slot: 1,
+        attribute: 2,
+        name: "nspname",
+        type_oid: 19,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_class",
+        slot: 1,
+        attribute: 2,
+        name: "relname",
+        type_oid: 19,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_description",
+        slot: 2,
+        attribute: 4,
+        name: "description",
+        type_oid: 25,
+    },
+];
 
 fn namespace_row(oid: i64, name: &str) -> Vec<Value> {
     vec![

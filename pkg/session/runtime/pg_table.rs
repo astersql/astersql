@@ -109,17 +109,19 @@ pub fn pg_table_acl_fact(table: &TableInfo, roles: &[PgRoleFact]) -> PgDatabaseF
 }
 // The existing virtual catalog has always admitted PUBLIC SELECT. Persist only
 // explicit overrides, with grantor identity from the registered standard owner.
-fn default_empty_catalog_acl(owner: i64) -> PostgreSQLRelationAcl {
+fn default_catalog_acl(relation: &str, owner: i64) -> PostgreSQLRelationAcl {
     let mut acl = default_table_acl(owner);
-    acl.grants.push(PostgreSQLAclGrant {
-        grantor: owner,
-        grantee: 0,
-        privileges: 2,
-        grant_options: 0,
-    });
+    if relation != "pg_authid" {
+        acl.grants.push(PostgreSQLAclGrant {
+            grantor: owner,
+            grantee: 0,
+            privileges: 2,
+            grant_options: 0,
+        });
+    }
     acl
 }
-fn empty_catalog_fact(
+fn system_catalog_acl_fact(
     relation: &str,
     standard: &PgStandardSchema,
     roles: &[PgRoleFact],
@@ -130,7 +132,7 @@ fn empty_catalog_fact(
     } else {
         standard.foreign_catalog_acl.get(relation).cloned()
     }
-    .unwrap_or_else(|| default_empty_catalog_acl(standard.owner));
+    .unwrap_or_else(|| default_catalog_acl(relation, standard.owner));
     PgDatabaseFact {
         id: PG_SYSTEM_RELATIONS
             .iter()
@@ -151,30 +153,23 @@ fn empty_catalog_fact(
     }
 }
 /// SELECT on the virtual relation uses the same current role graph as table ACLs.
-pub fn pg_empty_catalog_select(
+pub fn pg_system_catalog_select(
     relation: &str,
     namespaces: &[PgNamespaceFact],
     roles: &[PgRoleFact],
     actor: &str,
 ) -> SessionResult<bool> {
-    if !matches!(
-        relation,
-        "pg_tablespace"
-            | "pg_foreign_data_wrapper"
-            | "pg_foreign_server"
-            | "pg_foreign_table"
-            | "pg_policy"
-    ) {
-        return Err(namespace_error(
-            "0A000",
-            "virtual catalog ACL is unsupported",
-        ));
+    if !PG_SYSTEM_RELATIONS
+        .iter()
+        .any(|(name, _)| *name == relation)
+    {
+        return Err(namespace_error("42P01", "system catalog does not exist"));
     }
     let standard = namespaces
         .iter()
         .find_map(|n| n.standard.as_ref())
         .ok_or_else(|| namespace_error("0A000", "standard catalog identity is unavailable"))?;
-    let fact = empty_catalog_fact(relation, standard, roles);
+    let fact = system_catalog_acl_fact(relation, standard, roles);
     if fact.owner.is_none() {
         return Err(namespace_error(
             "0A000",
@@ -273,25 +268,53 @@ fn pg_has_relation_privilege(
             .oid
     };
     let object = values[offset].as_deref().unwrap();
-    let table = if oids[offset] {
+    let system_catalog = |namespace: &str, name: &str| {
+        if namespace != "pg_catalog" {
+            return None;
+        }
+        let relation = PG_SYSTEM_RELATIONS
+            .iter()
+            .find(|(relation, _)| *relation == name)?
+            .0;
+        namespaces
+            .iter()
+            .find_map(|fact| fact.standard.as_ref())
+            .map(|standard| system_catalog_acl_fact(relation, standard, roles))
+    };
+    let by_name = |schema: &str, name: &str| {
+        system_catalog(schema, name)
+            .map(|fact| (fact, false))
+            .or_else(|| {
+                tables
+                    .iter()
+                    .find(|(ns, n, _)| ns == schema && n == name)
+                    .map(|(_, _, table)| {
+                        (pg_table_acl_fact(table, roles), table.Sequence.is_some())
+                    })
+            })
+    };
+    let resolved = if oids[offset] {
         let oid = object
             .parse::<u32>()
-            .map(i64::from)
             .map_err(|_| namespace_error("22P02", "invalid relation OID"))?;
-        tables
-            .iter()
-            .find(|(_, _, t)| pg_table_oid(t.ID) == Some(oid))
+        if let Some((relation, _)) = PG_SYSTEM_RELATIONS.iter().find(|(_, id)| *id == oid) {
+            system_catalog("pg_catalog", relation).map(|fact| (fact, false))
+        } else {
+            tables
+                .iter()
+                .find(|(_, _, t)| pg_table_oid(t.ID) == Some(i64::from(oid)))
+                .map(|(_, _, table)| (pg_table_acl_fact(table, roles), table.Sequence.is_some()))
+        }
     } else {
         let parts = table_name_parts(object)?;
         let found = match parts.as_slice() {
-            [name] => path.iter().find_map(|ns| {
-                tables
-                    .iter()
-                    .find(|(schema, n, _)| schema == ns && n == name)
-            }),
+            [name] => {
+                let implicit = (!path.iter().any(|ns| ns == "pg_catalog"))
+                    .then(|| by_name("pg_catalog", name))
+                    .flatten();
+                implicit.or_else(|| path.iter().find_map(|ns| by_name(ns, name)))
+            }
             [ns, name] => {
-                // Lookup checks the caller's namespace USAGE, independently of
-                // the role whose table ACL is queried (PG RangeVarGetRelid).
                 let namespace = namespaces
                     .iter()
                     .find(|f| f.name == *ns)
@@ -299,9 +322,7 @@ fn pg_has_relation_privilege(
                 if !namespace.usage {
                     return Err(namespace_error("42501", "permission denied for schema"));
                 }
-                tables
-                    .iter()
-                    .find(|(schema, n, _)| schema == ns && n == name)
+                by_name(ns, name)
             }
             _ => {
                 return Err(namespace_error(
@@ -317,22 +338,18 @@ fn pg_has_relation_privilege(
     } else {
         pg_table_privileges(values[offset + 1].as_deref().unwrap())?
     };
-    let Some((_, _, table)) = table else {
+    let Some((fact, is_sequence)) = resolved else {
         return Ok(None);
     };
-    if !sequence && table.Sequence.is_some() {
-        return Err(namespace_error(
-            "0A000",
-            "use sequence privilege queries for sequences",
-        ));
-    }
-    if sequence && table.Sequence.is_none() {
+    if sequence && !is_sequence {
         return Err(namespace_error("42809", "object is not a sequence"));
     }
-    let mask = if table.Sequence.is_some() { 7 } else { u8::MAX };
-    let fact = pg_table_acl_fact(table, roles);
+    let mask = if is_sequence { 7 } else { u8::MAX };
     let mut allowed = false;
     for (bit, option) in modes {
+        if !sequence && is_sequence && bit & 6 == 0 {
+            continue;
+        }
         allowed |= fact.has_privilege_mask(roles, member, bit, option, mask)?;
     }
     Ok(Some(allowed))
@@ -714,14 +731,11 @@ impl ConcreteSession {
         }
         // Explicit pg_catalog qualification cannot bind a user relation. For
         // unqualified names, preserve ordinary search-path shadowing.
-        let virtual_catalog = if !matches!(
-            table.as_str(),
-            "pg_tablespace"
-                | "pg_foreign_data_wrapper"
-                | "pg_foreign_server"
-                | "pg_foreign_table"
-                | "pg_policy"
-        ) {
+        let virtual_catalog = if table == "pg_authid"
+            || !PG_SYSTEM_RELATIONS
+                .iter()
+                .any(|(relation, _)| *relation == table)
+        {
             false
         } else if let Some(schema) = schema {
             schema == "pg_catalog"
@@ -788,7 +802,7 @@ impl ConcreteSession {
                                 .and_then(|acls| acls.get(table))
                                 .cloned()
                         }
-                        .unwrap_or_else(|| default_empty_catalog_acl(owner));
+                        .unwrap_or_else(|| default_catalog_acl(table, owner));
                         super::pg_database::validate_database_acl(
                             &acl.grants,
                             |id| roles.iter().any(|r| r.oid == id),

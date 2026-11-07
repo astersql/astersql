@@ -35,6 +35,7 @@ pub(crate) enum Expr {
     Subscript(Box<Expr>, Box<Expr>),
     Equal(Box<Expr>, Box<Expr>),
     Regex(Box<Expr>, Box<Expr>),
+    Like(Box<Expr>, Box<Expr>),
     Compare(Box<Expr>, CompareOp, Box<Expr>),
     In(Box<Expr>, Vec<Expr>),
     Any(Box<Expr>, Box<Expr>),
@@ -290,6 +291,7 @@ struct Parser {
     predicates: usize,
     query_depth: usize,
     next_cte: usize,
+    constant_select: bool,
     cte_scope: Vec<(String, usize)>,
     shadowed: Vec<String>,
 }
@@ -479,6 +481,9 @@ impl Parser {
             if negate {
                 expr = Expr::Not(Box::new(expr));
             }
+        } else if self.word("like") {
+            self.predicate_budget()?;
+            expr = Expr::Like(Box::new(expr), Box::new(self.scalar()?));
         } else if self.symbol('<') {
             self.predicate_budget()?;
             let op = if self.symbol('>') {
@@ -557,8 +562,7 @@ impl Parser {
             Some(Token::Symbol(
                 '+' | '-' | '/' | '*' | '<' | '>' | '!' | '|' | '&' | '='
             ))
-        ) || self.peek() == Some(&Token::Word("like".into()))
-        {
+        ) {
             return Err(unsupported("unsupported catalog operator"));
         }
         Ok(expr)
@@ -647,14 +651,20 @@ impl Parser {
             let operand = if self.word("when") {
                 None
             } else {
-                let operand = self.scalar()?;
+                let operand = self.expr()?;
                 if !matches!(
                     operand,
-                    Expr::Column(_) | Expr::Text(_) | Expr::Integer(_) | Expr::Null
+                    Expr::Column(_)
+                        | Expr::Text(_)
+                        | Expr::Integer(_)
+                        | Expr::Null
+                        | Expr::Boolean(_)
+                        | Expr::Regex(_, _)
+                        | Expr::Equal(_, _)
+                        | Expr::And(_, _)
+                        | Expr::Or(_, _)
                 ) {
-                    return Err(unsupported(
-                        "catalog simple CASE requires a column or literal",
-                    ));
+                    return Err(unsupported("unsupported catalog simple CASE operand"));
                 }
                 self.require_word("when")?;
                 Some(operand)
@@ -854,7 +864,52 @@ impl Parser {
         }
         Ok(expr)
     }
-    fn relation(&mut self) -> ParseResult<Relation> {
+    fn relation(&mut self, derived: &mut Vec<Cte>) -> ParseResult<Relation> {
+        if self.symbol('(') {
+            if self.next_cte >= 16 {
+                return Err(unsupported(
+                    "catalog queries support at most sixteen materializations",
+                ));
+            }
+            let id = self.next_cte;
+            self.next_cte += 1;
+            let previous = std::mem::replace(&mut self.constant_select, true);
+            let query = self.query();
+            self.constant_select = previous;
+            let query = query?;
+            self.require_symbol(')')?;
+            self.word("as");
+            let alias = self.identifier()?;
+            if query.from.name != scalar_relation().name
+                || !query.ctes.is_empty()
+                || !query.joins.is_empty()
+                || query.filter.is_some()
+                || query
+                    .projections
+                    .iter()
+                    .any(|p| !matches!(p.expr, Expr::Integer(_)))
+                || query.unions.iter().any(|(all, arm)| {
+                    !all || arm.from.name != scalar_relation().name
+                        || !arm.joins.is_empty()
+                        || arm.filter.is_some()
+                        || arm
+                            .projections
+                            .iter()
+                            .any(|p| !matches!(p.expr, Expr::Integer(_)))
+                })
+            {
+                return Err(unsupported(
+                    "catalog derived relations require integer constant SELECTs",
+                ));
+            }
+            derived.push(Cte { id, query });
+            return Ok(Relation {
+                name: alias.clone(),
+                alias,
+                function: None,
+                cte_id: Some(id),
+            });
+        }
         let path = self.path()?;
         if self.symbol('(') {
             if !matches!(
@@ -1110,6 +1165,7 @@ impl Parser {
             select.limit = arm.limit.take();
             select.unions.push((all, arm));
         }
+        ctes.append(&mut select.ctes);
         select.ctes = ctes;
         Ok(select)
     }
@@ -1137,10 +1193,11 @@ impl Parser {
                 break;
             }
         }
+        let mut ctes = Vec::new();
         let from = if self.word("from") {
-            self.relation()?
+            self.relation(&mut ctes)?
         } else {
-            if !identity_scalar(&self.tokens[projection_start..self.pos]) && !oid_scalar(&self.tokens[projection_start..self.pos]) && !self.tokens[projection_start..self.pos].windows(2).any(|w| matches!(&w[0], Token::Word(s) if matches!(s.as_str(), "pg_get_serial_sequence" | "to_regclass" | "pg_get_expr" | "pg_get_viewdef")) && w[1] == Token::Symbol('(')) && !self.tokens[projection_start..self.pos].windows(4).any(|w| {
+            if !(self.constant_select && projections.iter().all(|p| matches!(p.expr, Expr::Integer(_)))) && !identity_scalar(&self.tokens[projection_start..self.pos]) && !oid_scalar(&self.tokens[projection_start..self.pos]) && !self.tokens[projection_start..self.pos].windows(2).any(|w| matches!(&w[0], Token::Word(s) if matches!(s.as_str(), "pg_get_serial_sequence" | "to_regclass" | "pg_get_expr" | "pg_get_viewdef")) && w[1] == Token::Symbol('(')) && !self.tokens[projection_start..self.pos].windows(4).any(|w| {
                 matches!(&w[0],Token::Word(s) if s=="pg_catalog") && w[1]==Token::Symbol('.')
                 && matches!(&w[2],Token::Word(s) if matches!(s.as_str(),"pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef" | "pg_partition_ancestors"))
                 && w[3]==Token::Symbol('(')
@@ -1172,7 +1229,7 @@ impl Parser {
             if joins.len() >= 8 {
                 return Err(unsupported("catalog queries support at most eight joins"));
             }
-            let relation = self.relation()?;
+            let relation = self.relation(&mut ctes)?;
             let on = if natural || cross {
                 Expr::Boolean(true)
             } else {
@@ -1219,7 +1276,7 @@ impl Parser {
             None
         };
         Ok(Select {
-            ctes: Vec::new(),
+            ctes,
             distinct,
             unions: Vec::new(),
             projections,
@@ -1507,6 +1564,7 @@ pub(crate) fn parse_shadowed(sql: &str, shadowed: &[String]) -> ParseResult<Opti
         predicates: 0,
         query_depth: 0,
         next_cte: 0,
+        constant_select: false,
         cte_scope: Vec::new(),
         shadowed: shadowed.to_vec(),
     };

@@ -2314,10 +2314,11 @@ impl Extended {
                         self.session.execute(query, context.as_ref())
                     } else {
                         let catalog = if let Some(mut query) = portal.catalog.clone() {
-                            query.current_schema = self
-                                .session
-                                .effective_schema(context.as_ref())
-                                .map_err(engine)?;
+                            query.refresh_execution_path(
+                                self.session
+                                    .effective_explicit_path(context.as_ref())
+                                    .map_err(engine)?,
+                            );
                             Some(query)
                         } else {
                             None

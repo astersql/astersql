@@ -276,6 +276,32 @@ impl ConcreteSession {
                     {
                         return Err(kv::errors::New("standard schema identity is unavailable"));
                     }
+                    if let Some(standard) = &standard {
+                        // The installed standard schema records the bootstrap owner.
+                        // Materialize the existing PUBLIC usage policy for these
+                        // builtins without migrating arbitrary legacy user ACLs.
+                        for name in ["pg_catalog", "information_schema"] {
+                            let namespace = namespaces.get_mut(name).expect("standard namespace");
+                            if namespace.owner == "root"
+                                && namespace.owner_id.is_none_or(|id| id == standard.owner)
+                                && namespace.explicit_acl == Some(false)
+                                && namespace.grants.is_none()
+                            {
+                                namespace.owner_id = Some(standard.owner);
+                                let mut grants = default_namespace_acl(standard.owner);
+                                if namespace.usage.contains("PUBLIC") {
+                                    grants.push(super::pg_database::PgDatabaseGrant {
+                                        grantor: standard.owner,
+                                        grantee: 0,
+                                        privileges: 1,
+                                        grant_options: 0,
+                                    });
+                                }
+                                namespace.grants = Some(grants);
+                                namespace.explicit_acl = Some(true);
+                            }
+                        }
+                    }
                     for (name, namespace) in &mut namespaces {
                         if namespace.id == 0
                             && !matches!(
@@ -895,7 +921,17 @@ impl ConcreteSession {
         let actor = self.pg_schema_identity();
         let mut result = Vec::new();
         for entry in &self.state.borrow().pg_search_path {
-            let name = if entry == "$user" { &actor } else { entry };
+            let name = match entry.as_str() {
+                "$user" => &actor,
+                "pg_temp" => {
+                    let Some(temp) = namespaces.iter().find(|ns| ns.name.starts_with("pg_temp_"))
+                    else {
+                        continue;
+                    };
+                    &temp.name
+                }
+                _ => entry,
+            };
             if namespaces.iter().any(|ns| ns.name == *name && ns.usage) && !result.contains(name) {
                 result.push(name.clone());
             }
