@@ -19,6 +19,7 @@ pub(crate) enum Token {
     Parameter(usize),
     Symbol(char),
     Cast,
+    NotRegex,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Expr {
@@ -221,6 +222,11 @@ fn lex_with_catalog_escapes(sql: &str, decode_escapes: bool) -> ParseResult<Vec<
         }
         if b[i..].starts_with(b"::") {
             out.push(Token::Cast);
+            i += 2;
+            continue;
+        }
+        if b[i..].starts_with(b"!~") {
+            out.push(Token::NotRegex);
             i += 2;
             continue;
         }
@@ -451,10 +457,13 @@ impl Parser {
             } else {
                 Expr::Equal(Box::new(expr), Box::new(self.scalar()?))
             };
-        } else if self.peek() == Some(&Token::Symbol('~'))
+        } else if matches!(self.peek(), Some(Token::Symbol('~') | Token::NotRegex))
             || (self.tokens.get(self.pos + 1) == Some(&Token::Symbol('(')) && self.word("operator"))
         {
-            if !self.symbol('~') {
+            let negate = self.peek() == Some(&Token::NotRegex);
+            if negate {
+                self.pos += 1;
+            } else if !self.symbol('~') {
                 self.require_symbol('(')?;
                 self.require_word("pg_catalog")?;
                 self.require_symbol('.')?;
@@ -467,6 +476,9 @@ impl Parser {
                 return Err(unsupported("unsupported catalog regex collation"));
             }
             expr = Expr::Regex(Box::new(expr), Box::new(pattern));
+            if negate {
+                expr = Expr::Not(Box::new(expr));
+            }
         } else if self.symbol('<') {
             self.predicate_budget()?;
             let op = if self.symbol('>') {

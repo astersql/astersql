@@ -5435,7 +5435,7 @@ impl CatalogQuery {
                                     }
                                 }
                             }
-                            Value::Text(if visible { "t" } else { "f" }.into())
+                            Value::Text(visible.to_string())
                         }
                         _ => unreachable!("validated visibility OID"),
                     }
@@ -6826,7 +6826,12 @@ fn class_row(oid: u32, name: &str, namespace: u32, kind: &str) -> Vec<Value> {
         // Native storage has no PG tablespace and explicit PG declarations are refused.
         // Zero means no explicit assignment, not a fabricated default object identity.
         Value::Signed(0),
-        Value::Null, // relation access method
+        // Views and sequences have no explicit relation access method.
+        if matches!(kind, "v" | "S") {
+            Value::Signed(0)
+        } else {
+            Value::Null
+        },
     ]
 }
 
@@ -6838,7 +6843,12 @@ pub(crate) fn class_rows(
 ) -> ConnResult<Vec<Vec<Value>>> {
     let mut rows: Vec<_> = crate::pg_oid::SYSTEM_RELATIONS
         .iter()
-        .map(|(name, oid)| class_row(*oid, name, 11, "r"))
+        .map(|(name, oid)| {
+            let mut row = class_row(*oid, name, 11, "r");
+            // These registered catalog tables use the supported logical heap method.
+            row[15] = Value::Signed(HEAP_ACCESS_METHOD);
+            row
+        })
         .collect();
     let Some(schema) = snapshot
         .AllSchemas()
@@ -6888,9 +6898,6 @@ pub(crate) fn class_rows(
         );
         relation[11] = model.PostgreSQLOwner.map_or(Value::Null, Value::Signed);
         let indexes = catalog_indexes(model)?;
-        if matches!(kind, "v" | "S") {
-            relation[15] = Value::Signed(0);
-        }
         if kind == "r" && model.PostgreSQLNumericText {
             // PG CREATE TABLE sets its storage-declaration flags even for
             // public tables whose logical namespace uses the native default.
