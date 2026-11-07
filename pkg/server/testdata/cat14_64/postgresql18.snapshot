@@ -1,0 +1,515 @@
+{
+  "gorm_by_default": {
+    "bind": [
+      "\"\" \"stmtcache_816ae1953ad4255cee9bcd69487619fcc7d6477bdeda665e\" 0 0 1 0",
+      "\"\" \"stmtcache_611eb706222dae0b5c0c59888444fdfdb68fb1f820149ee5\" 2 0 0 2 'cat14_64' 'orm_by_default' 12 0 1 0 1 1 1 1 1 1 0 0 0",
+      "\"\" \"stmtcache_7c3b96c83e5fe8f6c3e3165d0895b177ba069e4fdee6b48a\" 3 0 0 0 3 'cat14_64' 'orm_by_default' 'UNIQUE' 1 0",
+      "\"\" \"stmtcache_0d5226ca3d310798ed99718d9d8e97197fbe1c87505fcc85\" 2 0 0 2 'cat14_64' 'orm_by_default' 3 0 0 0",
+      "\"\" \"stmtcache_157eb2526574b60573bccde6650d0f7a97a1400e5c4c90b6\" 1 0 1 'orm_by_default' 2 0 0",
+      "\"\" \"stmtcache_e004ebd5b5532a4b85984a62f8ad48a81aa3460c1ca07701\" 0 0 1 1"
+    ],
+    "columns": [
+      "Column=\"id\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=false/true default=\"\"/false auto=true/true",
+      "Column=\"plain\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=true/true default=\"\"/false auto=false/false"
+    ],
+    "descriptions": [
+      "current_database:0:0:19:64:-1:0",
+      "current_database:0:0:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:0 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:0 numeric_precision:information_schema.columns:11:23:4:-1:0 numeric_precision_radix:information_schema.columns:12:23:4:-1:0 numeric_scale:information_schema.columns:13:23:4:-1:0 datetime_precision:information_schema.columns:14:23:4:-1:0 ?column?:0:0:23:4:-1:0 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:1 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:1 numeric_precision:information_schema.columns:11:23:4:-1:1 numeric_precision_radix:information_schema.columns:12:23:4:-1:1 numeric_scale:information_schema.columns:13:23:4:-1:1 datetime_precision:information_schema.columns:14:23:4:-1:1 ?column?:0:0:23:4:-1:1 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "id:public.orm_by_default:1:23:4:-1:0 plain:public.orm_by_default:2:23:4:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "?column?:0:0:23:4:-1:0",
+      "?column?:0:0:23:4:-1:1"
+    ],
+    "parameter_oids": [
+      [],
+      [
+        19,
+        19
+      ],
+      [
+        19,
+        19,
+        25
+      ],
+      [
+        19,
+        19
+      ],
+      [
+        19
+      ],
+      []
+    ],
+    "simple": [
+      "\"-- ping\"",
+      "\"SELECT * FROM \"orm_by_default\" LIMIT  '1' \""
+    ],
+    "sql": [
+      "SELECT CURRENT_DATABASE()",
+      "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2",
+      "SELECT constraint_name FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2 AND constraint_type = $3",
+      "SELECT c.column_name, constraint_name, constraint_type FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2",
+      "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type\n\t\tFROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA())\n\t\tWHERE a.attnum > 0 -- hide internal columns\n\t\tAND NOT a.attisdropped -- hide deleted columns\n\t\tAND b.relname = $1",
+      "SELECT 1"
+    ],
+    "state": ""
+  },
+  "gorm_generated": {
+    "bind": [
+      "\"\" \"stmtcache_816ae1953ad4255cee9bcd69487619fcc7d6477bdeda665e\" 0 0 1 0",
+      "\"\" \"stmtcache_611eb706222dae0b5c0c59888444fdfdb68fb1f820149ee5\" 2 0 0 2 'cat14_64' 'orm_generated' 12 0 1 0 1 1 1 1 1 1 0 0 0",
+      "\"\" \"stmtcache_7c3b96c83e5fe8f6c3e3165d0895b177ba069e4fdee6b48a\" 3 0 0 0 3 'cat14_64' 'orm_generated' 'UNIQUE' 1 0",
+      "\"\" \"stmtcache_0d5226ca3d310798ed99718d9d8e97197fbe1c87505fcc85\" 2 0 0 2 'cat14_64' 'orm_generated' 3 0 0 0",
+      "\"\" \"stmtcache_157eb2526574b60573bccde6650d0f7a97a1400e5c4c90b6\" 1 0 1 'orm_generated' 2 0 0",
+      "\"\" \"stmtcache_e004ebd5b5532a4b85984a62f8ad48a81aa3460c1ca07701\" 0 0 1 1"
+    ],
+    "columns": [
+      "Column=\"a\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=true/true default=\"7\"/true auto=false/false",
+      "Column=\"b\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=true/true default=\"\"/false auto=false/false",
+      "Column=\"plain\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=true/true default=\"\"/false auto=false/false"
+    ],
+    "descriptions": [
+      "current_database:0:0:19:64:-1:0",
+      "current_database:0:0:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:0 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:0 numeric_precision:information_schema.columns:11:23:4:-1:0 numeric_precision_radix:information_schema.columns:12:23:4:-1:0 numeric_scale:information_schema.columns:13:23:4:-1:0 datetime_precision:information_schema.columns:14:23:4:-1:0 ?column?:0:0:23:4:-1:0 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:1 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:1 numeric_precision:information_schema.columns:11:23:4:-1:1 numeric_precision_radix:information_schema.columns:12:23:4:-1:1 numeric_scale:information_schema.columns:13:23:4:-1:1 datetime_precision:information_schema.columns:14:23:4:-1:1 ?column?:0:0:23:4:-1:1 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "a:public.orm_generated:1:23:4:-1:0 b:public.orm_generated:2:23:4:-1:0 plain:public.orm_generated:3:23:4:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "?column?:0:0:23:4:-1:0",
+      "?column?:0:0:23:4:-1:1"
+    ],
+    "parameter_oids": [
+      [],
+      [
+        19,
+        19
+      ],
+      [
+        19,
+        19,
+        25
+      ],
+      [
+        19,
+        19
+      ],
+      [
+        19
+      ],
+      []
+    ],
+    "simple": [
+      "\"-- ping\"",
+      "\"SELECT * FROM \"orm_generated\" LIMIT  '1' \""
+    ],
+    "sql": [
+      "SELECT CURRENT_DATABASE()",
+      "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2",
+      "SELECT constraint_name FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2 AND constraint_type = $3",
+      "SELECT c.column_name, constraint_name, constraint_type FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2",
+      "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type\n\t\tFROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA())\n\t\tWHERE a.attnum > 0 -- hide internal columns\n\t\tAND NOT a.attisdropped -- hide deleted columns\n\t\tAND b.relname = $1",
+      "SELECT 1"
+    ],
+    "state": ""
+  },
+  "gorm_granted": {
+    "bind": [
+      "\"\" \"stmtcache_816ae1953ad4255cee9bcd69487619fcc7d6477bdeda665e\" 0 0 1 0",
+      "\"\" \"stmtcache_611eb706222dae0b5c0c59888444fdfdb68fb1f820149ee5\" 2 0 0 2 'cat14_64' 'orm_child' 12 0 1 0 1 1 1 1 1 1 0 0 0",
+      "\"\" \"stmtcache_7c3b96c83e5fe8f6c3e3165d0895b177ba069e4fdee6b48a\" 3 0 0 0 3 'cat14_64' 'orm_child' 'UNIQUE' 1 0",
+      "\"\" \"stmtcache_0d5226ca3d310798ed99718d9d8e97197fbe1c87505fcc85\" 2 0 0 2 'cat14_64' 'orm_child' 3 0 0 0",
+      "\"\" \"stmtcache_157eb2526574b60573bccde6650d0f7a97a1400e5c4c90b6\" 1 0 1 'orm_child' 2 0 0",
+      "\"\" \"stmtcache_e004ebd5b5532a4b85984a62f8ad48a81aa3460c1ca07701\" 0 0 1 1"
+    ],
+    "columns": [
+      "Column=\"id\" dataType=\"int8\" sqlType=\"bigint\"/true length=64/true nullable=false/true default=\"\"/false auto=true/true",
+      "Column=\"a\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=false/true default=\"\"/false auto=false/false",
+      "Column=\"b\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=true/true default=\"\"/false auto=false/false",
+      "Column=\"label\" dataType=\"varchar\" sqlType=\"character varying(30)\"/true length=30/true nullable=true/true default=\"ready\"/true auto=false/false"
+    ],
+    "descriptions": [
+      "current_database:0:0:19:64:-1:0",
+      "current_database:0:0:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:0 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:0 numeric_precision:information_schema.columns:11:23:4:-1:0 numeric_precision_radix:information_schema.columns:12:23:4:-1:0 numeric_scale:information_schema.columns:13:23:4:-1:0 datetime_precision:information_schema.columns:14:23:4:-1:0 ?column?:0:0:23:4:-1:0 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:1 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:1 numeric_precision:information_schema.columns:11:23:4:-1:1 numeric_precision_radix:information_schema.columns:12:23:4:-1:1 numeric_scale:information_schema.columns:13:23:4:-1:1 datetime_precision:information_schema.columns:14:23:4:-1:1 ?column?:0:0:23:4:-1:1 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "id:public.orm_child:1:20:8:-1:0 a:public.orm_child:2:23:4:-1:0 b:public.orm_child:3:23:4:-1:0 label:public.orm_child:4:1043:-1:34:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "?column?:0:0:23:4:-1:0",
+      "?column?:0:0:23:4:-1:1"
+    ],
+    "parameter_oids": [
+      [],
+      [
+        19,
+        19
+      ],
+      [
+        19,
+        19,
+        25
+      ],
+      [
+        19,
+        19
+      ],
+      [
+        19
+      ],
+      []
+    ],
+    "simple": [
+      "\"-- ping\"",
+      "\"SELECT * FROM \"orm_child\" LIMIT  '1' \""
+    ],
+    "sql": [
+      "SELECT CURRENT_DATABASE()",
+      "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2",
+      "SELECT constraint_name FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2 AND constraint_type = $3",
+      "SELECT c.column_name, constraint_name, constraint_type FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2",
+      "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type\n\t\tFROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA())\n\t\tWHERE a.attnum > 0 -- hide internal columns\n\t\tAND NOT a.attisdropped -- hide deleted columns\n\t\tAND b.relname = $1",
+      "SELECT 1"
+    ],
+    "state": ""
+  },
+  "gorm_initial": {
+    "bind": [
+      "\"\" \"stmtcache_816ae1953ad4255cee9bcd69487619fcc7d6477bdeda665e\" 0 0 1 0",
+      "\"\" \"stmtcache_611eb706222dae0b5c0c59888444fdfdb68fb1f820149ee5\" 2 0 0 2 'cat14_64' 'orm_child' 12 0 1 0 1 1 1 1 1 1 0 0 0",
+      "\"\" \"stmtcache_7c3b96c83e5fe8f6c3e3165d0895b177ba069e4fdee6b48a\" 3 0 0 0 3 'cat14_64' 'orm_child' 'UNIQUE' 1 0",
+      "\"\" \"stmtcache_0d5226ca3d310798ed99718d9d8e97197fbe1c87505fcc85\" 2 0 0 2 'cat14_64' 'orm_child' 3 0 0 0",
+      "\"\" \"stmtcache_157eb2526574b60573bccde6650d0f7a97a1400e5c4c90b6\" 1 0 1 'orm_child' 2 0 0",
+      "\"\" \"stmtcache_e004ebd5b5532a4b85984a62f8ad48a81aa3460c1ca07701\" 0 0 1 1"
+    ],
+    "columns": [
+      "Column=\"id\" dataType=\"int8\" sqlType=\"bigint\"/true length=64/true nullable=false/true default=\"\"/false auto=true/true",
+      "Column=\"a\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=false/true default=\"\"/false auto=false/false",
+      "Column=\"b\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=true/true default=\"\"/false auto=false/false",
+      "Column=\"note\" dataType=\"varchar\" sqlType=\"character varying(30)\"/true length=30/true nullable=true/true default=\"draft\"/true auto=false/false"
+    ],
+    "descriptions": [
+      "current_database:0:0:19:64:-1:0",
+      "current_database:0:0:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:0 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:0 numeric_precision:information_schema.columns:11:23:4:-1:0 numeric_precision_radix:information_schema.columns:12:23:4:-1:0 numeric_scale:information_schema.columns:13:23:4:-1:0 datetime_precision:information_schema.columns:14:23:4:-1:0 ?column?:0:0:23:4:-1:0 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:1 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:1 numeric_precision:information_schema.columns:11:23:4:-1:1 numeric_precision_radix:information_schema.columns:12:23:4:-1:1 numeric_scale:information_schema.columns:13:23:4:-1:1 datetime_precision:information_schema.columns:14:23:4:-1:1 ?column?:0:0:23:4:-1:1 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "id:public.orm_child:1:20:8:-1:0 a:public.orm_child:2:23:4:-1:0 b:public.orm_child:3:23:4:-1:0 note:public.orm_child:4:1043:-1:34:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "?column?:0:0:23:4:-1:0",
+      "?column?:0:0:23:4:-1:1"
+    ],
+    "parameter_oids": [
+      [],
+      [
+        19,
+        19
+      ],
+      [
+        19,
+        19,
+        25
+      ],
+      [
+        19,
+        19
+      ],
+      [
+        19
+      ],
+      []
+    ],
+    "simple": [
+      "\"-- ping\"",
+      "\"SELECT * FROM \"orm_child\" LIMIT  '1' \""
+    ],
+    "sql": [
+      "SELECT CURRENT_DATABASE()",
+      "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2",
+      "SELECT constraint_name FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2 AND constraint_type = $3",
+      "SELECT c.column_name, constraint_name, constraint_type FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2",
+      "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type\n\t\tFROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA())\n\t\tWHERE a.attnum > 0 -- hide internal columns\n\t\tAND NOT a.attisdropped -- hide deleted columns\n\t\tAND b.relname = $1",
+      "SELECT 1"
+    ],
+    "state": ""
+  },
+  "gorm_ready": {
+    "bind": [
+      "\"\" \"stmtcache_816ae1953ad4255cee9bcd69487619fcc7d6477bdeda665e\" 0 0 1 0",
+      "\"\" \"stmtcache_611eb706222dae0b5c0c59888444fdfdb68fb1f820149ee5\" 2 0 0 2 'cat14_64' 'orm_child' 12 0 1 0 1 1 1 1 1 1 0 0 0",
+      "\"\" \"stmtcache_7c3b96c83e5fe8f6c3e3165d0895b177ba069e4fdee6b48a\" 3 0 0 0 3 'cat14_64' 'orm_child' 'UNIQUE' 1 0",
+      "\"\" \"stmtcache_0d5226ca3d310798ed99718d9d8e97197fbe1c87505fcc85\" 2 0 0 2 'cat14_64' 'orm_child' 3 0 0 0",
+      "\"\" \"stmtcache_157eb2526574b60573bccde6650d0f7a97a1400e5c4c90b6\" 1 0 1 'orm_child' 2 0 0",
+      "\"\" \"stmtcache_e004ebd5b5532a4b85984a62f8ad48a81aa3460c1ca07701\" 0 0 1 1"
+    ],
+    "columns": [
+      "Column=\"id\" dataType=\"int8\" sqlType=\"bigint\"/true length=64/true nullable=false/true default=\"\"/false auto=true/true",
+      "Column=\"a\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=false/true default=\"\"/false auto=false/false",
+      "Column=\"b\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=true/true default=\"\"/false auto=false/false",
+      "Column=\"label\" dataType=\"varchar\" sqlType=\"character varying(30)\"/true length=30/true nullable=true/true default=\"ready\"/true auto=false/false"
+    ],
+    "descriptions": [
+      "current_database:0:0:19:64:-1:0",
+      "current_database:0:0:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:0 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:0 numeric_precision:information_schema.columns:11:23:4:-1:0 numeric_precision_radix:information_schema.columns:12:23:4:-1:0 numeric_scale:information_schema.columns:13:23:4:-1:0 datetime_precision:information_schema.columns:14:23:4:-1:0 ?column?:0:0:23:4:-1:0 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:1 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:1 numeric_precision:information_schema.columns:11:23:4:-1:1 numeric_precision_radix:information_schema.columns:12:23:4:-1:1 numeric_scale:information_schema.columns:13:23:4:-1:1 datetime_precision:information_schema.columns:14:23:4:-1:1 ?column?:0:0:23:4:-1:1 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "id:public.orm_child:1:20:8:-1:0 a:public.orm_child:2:23:4:-1:0 b:public.orm_child:3:23:4:-1:0 label:public.orm_child:4:1043:-1:34:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "?column?:0:0:23:4:-1:0",
+      "?column?:0:0:23:4:-1:1"
+    ],
+    "parameter_oids": [
+      [],
+      [
+        19,
+        19
+      ],
+      [
+        19,
+        19,
+        25
+      ],
+      [
+        19,
+        19
+      ],
+      [
+        19
+      ],
+      []
+    ],
+    "simple": [
+      "\"-- ping\"",
+      "\"SELECT * FROM \"orm_child\" LIMIT  '1' \""
+    ],
+    "sql": [
+      "SELECT CURRENT_DATABASE()",
+      "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2",
+      "SELECT constraint_name FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2 AND constraint_type = $3",
+      "SELECT c.column_name, constraint_name, constraint_type FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2",
+      "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type\n\t\tFROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA())\n\t\tWHERE a.attnum > 0 -- hide internal columns\n\t\tAND NOT a.attisdropped -- hide deleted columns\n\t\tAND b.relname = $1",
+      "SELECT 1"
+    ],
+    "state": ""
+  },
+  "gorm_rebuilt": {
+    "bind": [
+      "\"\" \"stmtcache_816ae1953ad4255cee9bcd69487619fcc7d6477bdeda665e\" 0 0 1 0",
+      "\"\" \"stmtcache_611eb706222dae0b5c0c59888444fdfdb68fb1f820149ee5\" 2 0 0 2 'cat14_64' 'orm_child' 12 0 1 0 1 1 1 1 1 1 0 0 0",
+      "\"\" \"stmtcache_7c3b96c83e5fe8f6c3e3165d0895b177ba069e4fdee6b48a\" 3 0 0 0 3 'cat14_64' 'orm_child' 'UNIQUE' 1 0",
+      "\"\" \"stmtcache_0d5226ca3d310798ed99718d9d8e97197fbe1c87505fcc85\" 2 0 0 2 'cat14_64' 'orm_child' 3 0 0 0",
+      "\"\" \"stmtcache_157eb2526574b60573bccde6650d0f7a97a1400e5c4c90b6\" 1 0 1 'orm_child' 2 0 0",
+      "\"\" \"stmtcache_e004ebd5b5532a4b85984a62f8ad48a81aa3460c1ca07701\" 0 0 1 1"
+    ],
+    "columns": [
+      "Column=\"replacement\" dataType=\"int4\" sqlType=\"integer\"/true length=32/true nullable=true/true default=\"\"/false auto=false/false"
+    ],
+    "descriptions": [
+      "current_database:0:0:19:64:-1:0",
+      "current_database:0:0:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:0 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:0 numeric_precision:information_schema.columns:11:23:4:-1:0 numeric_precision_radix:information_schema.columns:12:23:4:-1:0 numeric_scale:information_schema.columns:13:23:4:-1:0 datetime_precision:information_schema.columns:14:23:4:-1:0 ?column?:0:0:23:4:-1:0 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:1 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:1 numeric_precision:information_schema.columns:11:23:4:-1:1 numeric_precision_radix:information_schema.columns:12:23:4:-1:1 numeric_scale:information_schema.columns:13:23:4:-1:1 datetime_precision:information_schema.columns:14:23:4:-1:1 ?column?:0:0:23:4:-1:1 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "replacement:public.orm_child:1:23:4:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "constraint_name:information_schema.table_constraints:3:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 constraint_name:information_schema.table_constraints:3:19:64:-1:0 constraint_type:information_schema.table_constraints:7:1043:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "column_name:1249:2:19:64:-1:0 data_type:0:0:25:-1:-1:0",
+      "?column?:0:0:23:4:-1:0",
+      "?column?:0:0:23:4:-1:1"
+    ],
+    "parameter_oids": [
+      [],
+      [
+        19,
+        19
+      ],
+      [
+        19,
+        19,
+        25
+      ],
+      [
+        19,
+        19
+      ],
+      [
+        19
+      ],
+      []
+    ],
+    "simple": [
+      "\"-- ping\"",
+      "\"SELECT * FROM \"orm_child\" LIMIT  '1' \""
+    ],
+    "sql": [
+      "SELECT CURRENT_DATABASE()",
+      "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2",
+      "SELECT constraint_name FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2 AND constraint_type = $3",
+      "SELECT c.column_name, constraint_name, constraint_type FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = $1 AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = $2",
+      "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type\n\t\tFROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA())\n\t\tWHERE a.attnum > 0 -- hide internal columns\n\t\tAND NOT a.attisdropped -- hide deleted columns\n\t\tAND b.relname = $1",
+      "SELECT 1"
+    ],
+    "state": ""
+  },
+  "gorm_revoked": {
+    "bind": [
+      "\"\" \"stmtcache_816ae1953ad4255cee9bcd69487619fcc7d6477bdeda665e\" 0 0 1 0",
+      "\"\" \"stmtcache_611eb706222dae0b5c0c59888444fdfdb68fb1f820149ee5\" 2 0 0 2 'cat14_64' 'orm_child' 12 0 1 0 1 1 1 1 1 1 0 0 0",
+      "\"\" \"stmtcache_e004ebd5b5532a4b85984a62f8ad48a81aa3460c1ca07701\" 0 0 1 1"
+    ],
+    "columns": [],
+    "descriptions": [
+      "current_database:0:0:19:64:-1:0",
+      "current_database:0:0:19:64:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:0 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:0 numeric_precision:information_schema.columns:11:23:4:-1:0 numeric_precision_radix:information_schema.columns:12:23:4:-1:0 numeric_scale:information_schema.columns:13:23:4:-1:0 datetime_precision:information_schema.columns:14:23:4:-1:0 ?column?:0:0:23:4:-1:0 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "column_name:information_schema.columns:4:19:64:-1:0 ?column?:0:0:16:1:-1:1 udt_name:information_schema.columns:28:19:64:-1:0 character_maximum_length:information_schema.columns:9:23:4:-1:1 numeric_precision:information_schema.columns:11:23:4:-1:1 numeric_precision_radix:information_schema.columns:12:23:4:-1:1 numeric_scale:information_schema.columns:13:23:4:-1:1 datetime_precision:information_schema.columns:14:23:4:-1:1 ?column?:0:0:23:4:-1:1 column_default:information_schema.columns:6:1043:-1:-1:0 description:2609:4:25:-1:-1:0 identity_increment:information_schema.columns:38:1043:-1:-1:0",
+      "?column?:0:0:23:4:-1:0",
+      "?column?:0:0:23:4:-1:1"
+    ],
+    "parameter_oids": [
+      [],
+      [
+        19,
+        19
+      ],
+      []
+    ],
+    "simple": [
+      "\"-- ping\"",
+      "\"SELECT * FROM \"orm_child\" LIMIT  '1' \""
+    ],
+    "sql": [
+      "SELECT CURRENT_DATABASE()",
+      "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = $1 AND table_schema = CURRENT_SCHEMA() AND table_name = $2",
+      "SELECT 1"
+    ],
+    "state": "42501"
+  },
+  "jdbc_granted": {
+    "binds": [
+      "$1=<('public')>,type=VARCHAR,$2=<('orm_child')>,type=VARCHAR,$3=<('%')>",
+      "$1=<('public')>,type=VARCHAR,$2=<('Orm.Mixed')>,type=VARCHAR,$3=<('%')>"
+    ],
+    "results": [
+      "EVIDENCE CALL granted",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[id]/[id] | Integer=[-5]/[-5] | String=[int8]/[int8] | Integer=[19]/[19] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[19]/[19] | Integer=[1]/[1] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[YES]/[YES] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[a]/[a] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[2]/[2] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[b]/[b] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[3]/[3] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[label]/[label] | Integer=[12]/[12] | String=[varchar]/[varchar] | Integer=[30]/[30] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=['ready'::character varying]/['ready'::character varying] | NULL/NULL | NULL/NULL | String=[30]/[30] | Integer=[4]/[4] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 4",
+      "EVIDENCE CALL dotted granted",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[Orm.Mixed]/[Orm.Mixed] | String=[Key.ID]/[Key.ID] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[1]/[1] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[YES]/[YES] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[Orm.Mixed]/[Orm.Mixed] | String=[New.Note]/[New.Note] | Integer=[12]/[12] | String=[varchar]/[varchar] | Integer=[7]/[7] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=['dotted'::character varying]/['dotted'::character varying] | NULL/NULL | NULL/NULL | String=[7]/[7] | Integer=[2]/[2] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 2"
+    ]
+  },
+  "jdbc_initial": {
+    "binds": [
+      "$1=<('public')>,type=VARCHAR,$2=<('orm_child')>,type=VARCHAR,$3=<('%')>",
+      "$1=<('public')>,type=VARCHAR,$2=<('orm_generated')>,type=VARCHAR,$3=<('%')>",
+      "$1=<('public')>,type=VARCHAR,$2=<('orm_by_default')>,type=VARCHAR,$3=<('%')>",
+      "$1=<('public')>,type=VARCHAR,$2=<('Orm.Mixed')>,type=VARCHAR,$3=<('%')>"
+    ],
+    "results": [
+      "EVIDENCE CALL initial",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[id]/[id] | Integer=[-5]/[-5] | String=[int8]/[int8] | Integer=[19]/[19] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[19]/[19] | Integer=[1]/[1] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[YES]/[YES] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[a]/[a] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[2]/[2] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[b]/[b] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[3]/[3] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[note]/[note] | Integer=[12]/[12] | String=[varchar]/[varchar] | Integer=[30]/[30] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=['draft'::character varying]/['draft'::character varying] | NULL/NULL | NULL/NULL | String=[30]/[30] | Integer=[4]/[4] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 4",
+      "EVIDENCE CALL generated",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_generated]/[orm_generated] | String=[a]/[a] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=[7]/[7] | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[1]/[1] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_generated]/[orm_generated] | String=[b]/[b] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=[(a + 1)]/[(a + 1)] | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[2]/[2] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[YES]/[YES]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_generated]/[orm_generated] | String=[plain]/[plain] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[3]/[3] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 3",
+      "EVIDENCE CALL identity by default",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_by_default]/[orm_by_default] | String=[id]/[id] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[1]/[1] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[YES]/[YES] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_by_default]/[orm_by_default] | String=[plain]/[plain] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[2]/[2] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 2",
+      "EVIDENCE CALL dotted",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[Orm.Mixed]/[Orm.Mixed] | String=[Key.ID]/[Key.ID] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[1]/[1] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[YES]/[YES] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[Orm.Mixed]/[Orm.Mixed] | String=[New.Note]/[New.Note] | Integer=[12]/[12] | String=[varchar]/[varchar] | Integer=[7]/[7] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=['dotted'::character varying]/['dotted'::character varying] | NULL/NULL | NULL/NULL | String=[7]/[7] | Integer=[2]/[2] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 2"
+    ]
+  },
+  "jdbc_ready": {
+    "binds": [
+      "$1=<('public')>,type=VARCHAR,$2=<('orm_child')>,type=VARCHAR,$3=<('%')>"
+    ],
+    "results": [
+      "EVIDENCE CALL ready",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[id]/[id] | Integer=[-5]/[-5] | String=[int8]/[int8] | Integer=[19]/[19] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[19]/[19] | Integer=[1]/[1] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[YES]/[YES] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[a]/[a] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[2]/[2] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[b]/[b] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[3]/[3] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[label]/[label] | Integer=[12]/[12] | String=[varchar]/[varchar] | Integer=[30]/[30] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=['ready'::character varying]/['ready'::character varying] | NULL/NULL | NULL/NULL | String=[30]/[30] | Integer=[4]/[4] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 4"
+    ]
+  },
+  "jdbc_rebuilt": {
+    "binds": [
+      "$1=<('public')>,type=VARCHAR,$2=<('orm_child')>,type=VARCHAR,$3=<('%')>"
+    ],
+    "results": [
+      "EVIDENCE CALL rebuilt",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[replacement]/[replacement] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[1]/[1] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 1"
+    ]
+  },
+  "jdbc_revoked": {
+    "binds": [
+      "$1=<('public')>,type=VARCHAR,$2=<('orm_child')>,type=VARCHAR,$3=<('%')>",
+      "$1=<('public')>,type=VARCHAR,$2=<('Orm.Mixed')>,type=VARCHAR,$3=<('%')>"
+    ],
+    "results": [
+      "EVIDENCE CALL revoked",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[id]/[id] | Integer=[-5]/[-5] | String=[int8]/[int8] | Integer=[19]/[19] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[19]/[19] | Integer=[1]/[1] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[YES]/[YES] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[a]/[a] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[2]/[2] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[b]/[b] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[3]/[3] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[orm_child]/[orm_child] | String=[label]/[label] | Integer=[12]/[12] | String=[varchar]/[varchar] | Integer=[30]/[30] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=['ready'::character varying]/['ready'::character varying] | NULL/NULL | NULL/NULL | String=[30]/[30] | Integer=[4]/[4] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 4",
+      "EVIDENCE CALL dotted revoked",
+      "EVIDENCE FIELDS TABLE_CAT:12:varchar | TABLE_SCHEM:12:varchar | TABLE_NAME:12:varchar | COLUMN_NAME:12:varchar | DATA_TYPE:5:int2 | TYPE_NAME:12:varchar | COLUMN_SIZE:4:int4 | BUFFER_LENGTH:12:varchar | DECIMAL_DIGITS:4:int4 | NUM_PREC_RADIX:4:int4 | NULLABLE:4:int4 | REMARKS:12:varchar | COLUMN_DEF:12:varchar | SQL_DATA_TYPE:4:int4 | SQL_DATETIME_SUB:4:int4 | CHAR_OCTET_LENGTH:12:varchar | ORDINAL_POSITION:4:int4 | IS_NULLABLE:12:varchar | SCOPE_CATALOG:12:varchar | SCOPE_SCHEMA:12:varchar | SCOPE_TABLE:12:varchar | SOURCE_DATA_TYPE:5:int2 | IS_AUTOINCREMENT:12:varchar | IS_GENERATEDCOLUMN:12:varchar",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[Orm.Mixed]/[Orm.Mixed] | String=[Key.ID]/[Key.ID] | Integer=[4]/[4] | String=[int4]/[int4] | Integer=[10]/[10] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[0]/[0] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[10]/[10] | Integer=[1]/[1] | String=[NO]/[NO] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[YES]/[YES] | String=[NO]/[NO]",
+      "EVIDENCE ROW String=[cat14_64]/[cat14_64] | String=[public]/[public] | String=[Orm.Mixed]/[Orm.Mixed] | String=[New.Note]/[New.Note] | Integer=[12]/[12] | String=[varchar]/[varchar] | Integer=[7]/[7] | NULL/NULL | Integer=[0]/[0] | Integer=[10]/[10] | Integer=[1]/[1] | NULL/NULL | String=['dotted'::character varying]/['dotted'::character varying] | NULL/NULL | NULL/NULL | String=[7]/[7] | Integer=[2]/[2] | String=[YES]/[YES] | NULL/NULL | NULL/NULL | NULL/NULL | NULL/NULL | String=[NO]/[NO] | String=[NO]/[NO]",
+      "EVIDENCE ROWS 2",
+      "EVIDENCE STATE 42501",
+      "EVIDENCE RECOVERY 1"
+    ]
+  },
+  "jdbc_sql": "SELECT * FROM (SELECT current_database() AS current_database, n.nspname,c.relname,a.attname,a.atttypid,a.attnotnull  OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull,a.atttypmod,a.attlen,t.typtypmod,row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum) AS attnum, nullif(a.attidentity, '') as attidentity,nullif(a.attgenerated, '') as attgenerated,pg_catalog.pg_get_expr(def.adbin, def.adrelid) AS adsrc,dsc.description,t.typbasetype,t.typtype  FROM pg_catalog.pg_namespace n  JOIN pg_catalog.pg_class c ON (c.relnamespace = n.oid)  JOIN pg_catalog.pg_attribute a ON (a.attrelid=c.oid)  JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid)  LEFT JOIN pg_catalog.pg_attrdef def ON (a.attrelid=def.adrelid AND a.attnum = def.adnum)  LEFT JOIN pg_catalog.pg_description dsc ON (c.oid=dsc.objoid AND a.attnum = dsc.objsubid)  LEFT JOIN pg_catalog.pg_class dc ON (dc.oid=dsc.classoid AND dc.relname='pg_class')  LEFT JOIN pg_catalog.pg_namespace dn ON (dc.relnamespace=dn.oid AND dn.nspname='pg_catalog')  WHERE c.relkind in ('r','p','v','f','m') and a.attnum > 0 AND NOT a.attisdropped  AND n.nspname LIKE $1 AND c.relname LIKE $2) c WHERE true  AND attname LIKE $3 ORDER BY nspname,c.relname,attnum "
+}

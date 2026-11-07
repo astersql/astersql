@@ -1,0 +1,68 @@
+// Copyright 2026 AsterSQL.
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/stdlib"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := pgx.ParseConfig("")
+	if err != nil {
+		return fmt.Errorf("invalid client configuration")
+	}
+	cfg.ConnectTimeout = 5 * time.Second
+	cfg.RuntimeParams["search_path"] = "public,pg_catalog"
+	cfg.RuntimeParams["timezone"] = "UTC"
+	pool := stdlib.OpenDB(*cfg, stdlib.OptionAfterConnect(func(_ context.Context, conn *pgx.Conn) error {
+		conn.PgConn().Frontend().Trace(os.Stdout, pgproto3.TracerOptions{SuppressTimestamps: true})
+		return nil
+	}))
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{
+		SkipDefaultTransaction: true,
+		DisableAutomaticPing:   true,
+		Logger:                 logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	db = db.WithContext(ctx)
+	target := os.Args[1]
+	columns, colErr := db.Migrator().ColumnTypes(target)
+	for _, col := range columns {
+		sqlType, hasSQLType := col.ColumnType()
+		length, hasLength := col.Length()
+		nullable, hasNullable := col.Nullable()
+		def, hasDefault := col.DefaultValue()
+		auto, hasAuto := col.AutoIncrement()
+		fmt.Printf("Column=%q dataType=%q sqlType=%q/%t length=%d/%t nullable=%t/%t default=%q/%t auto=%t/%t\n",
+			col.Name(), col.DatabaseTypeName(), sqlType, hasSQLType, length, hasLength, nullable, hasNullable, def, hasDefault, auto, hasAuto)
+	}
+	fmt.Printf("ColumnTypes error=%v\n", colErr)
+	var value int
+	if err := db.Raw("SELECT 1").Scan(&value).Error; err != nil || value != 1 {
+		return fmt.Errorf("recovery failed: %v", err)
+	}
+	fmt.Println("Recovery=1")
+	return colErr
+}

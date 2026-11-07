@@ -694,6 +694,67 @@ fn cat14_63() {
 }
 
 #[test]
+fn cat14_64() {
+    const BOOT: &str = "cat14_64_boot";
+    const WORKFLOW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/cat14_64/workflow.py");
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let address = server.postgres_listener_addr().unwrap();
+    let port = address.port().to_string();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native.execute("CREATE DATABASE cat14_64_boot").unwrap();
+        native.execute("CREATE DATABASE cat14_64_native").unwrap();
+        native.execute("CREATE TABLE cat14_64_native.orm_native (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY)").unwrap();
+        for phase in ["setup", "product", "native-generated"] {
+            if phase == "product" {
+                native
+                    .execute("GRANT CREATE,DROP,INSERT,ALTER,INDEX,SELECT,DELETE ON cat14_64.* TO 'cat14_64_owner'@'%'")
+                    .unwrap();
+            }
+            if phase == "native-generated" {
+                native.execute("CREATE TABLE cat14_64_native.orm_native_generated (x INT, y INT GENERATED ALWAYS AS (IFNULL(x,0)) STORED)").unwrap();
+            }
+            let output = Command::new("python3")
+                .arg(WORKFLOW)
+                .args(["127.0.0.1", &port, BOOT, phase])
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }));
+    server.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cat14_64",
+        "DROP DATABASE IF EXISTS cat14_64_boot",
+        "DROP DATABASE IF EXISTS cat14_64_native",
+        "DROP USER IF EXISTS 'cat14_64_reader'@'%'",
+        "DROP USER IF EXISTS 'cat14_64_owner'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    if let Err(error) = result {
+        for error in cleanup.into_iter().filter_map(Result::err) {
+            eprintln!("cat14_64 cleanup: {error}");
+        }
+        std::panic::resume_unwind(error);
+    }
+    for result in cleanup {
+        result.unwrap();
+    }
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
 fn pg_core_libpq_insert_readback() {
     let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
     let server = start_client_server(domain, Some(0));
