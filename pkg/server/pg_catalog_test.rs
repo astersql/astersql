@@ -28362,3 +28362,304 @@ fn cat14_39() {
         "cat14_39: real oid[]1028 aggregation, NULL input, int2[]1005 key order, Q/extended text/binary, rejection/recovery/ACL/cleanup"
     );
 }
+
+#[test]
+fn cat14_40() {
+    const SQL: &str = "SELECT c.oid FROM pg_catalog.pg_class c WHERE c.oid=$1::oid";
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute("CREATE DATABASE cat14_40_db").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        native.execute("DROP DATABASE cat14_40_db").unwrap();
+        for role in ["cat14_40_reader", "cat14_40_owner"] {
+            native
+                .execute(&format!("DROP USER IF EXISTS '{role}'@'%'"))
+                .unwrap();
+        }
+        domain.close();
+        assert!(TcpStream::connect(address).is_err());
+    });
+
+    let connect = |user: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0cat14_40_db\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let messages = until_ready(&mut socket);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
+        socket
+    };
+    #[track_caller]
+    fn ok(socket: &mut TcpStream, sql: &str, status: u8) -> Vec<(u8, Vec<u8>)> {
+        let messages = query(socket, sql);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{sql}: {messages:?}");
+        assert_eq!(messages.last(), Some(&(b'Z', vec![status])));
+        messages
+    }
+    #[track_caller]
+    fn rejected(messages: &[(u8, Vec<u8>)], state: &str, status: u8) {
+        let expected = format!("C{state}");
+        assert_eq!(
+            messages.iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"EZ",
+            "{messages:?}"
+        );
+        assert!(
+            messages[0]
+                .1
+                .split(|b| *b == 0)
+                .any(|field| field == expected.as_bytes()),
+            "{messages:?}"
+        );
+        assert_eq!(messages[1].1, [status]);
+    }
+    fn description(format: i16) -> Vec<u8> {
+        [
+            b"\0\x01oid\0".as_slice(),
+            &1259u32.to_be_bytes(),
+            &1i16.to_be_bytes(),
+            &26u32.to_be_bytes(),
+            &4i16.to_be_bytes(),
+            &(-1i32).to_be_bytes(),
+            &format.to_be_bytes(),
+        ]
+        .concat()
+    }
+    fn bind(input_format: i16, output_format: i16, value: Option<&[u8]>) -> Vec<u8> {
+        let mut body = [
+            b"portal\0route\0".as_slice(),
+            &1i16.to_be_bytes(),
+            &input_format.to_be_bytes(),
+            &1i16.to_be_bytes(),
+            &value.map_or(-1, |bytes| bytes.len() as i32).to_be_bytes(),
+        ]
+        .concat();
+        body.extend(value.unwrap_or_default());
+        body.extend(1i16.to_be_bytes());
+        body.extend(output_format.to_be_bytes());
+        body
+    }
+    fn execute(socket: &mut TcpStream, body: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'B', body);
+        send(socket, b'D', b"Pportal\0");
+        send(socket, b'E', b"portal\0\0\0\0\0");
+        send(socket, b'C', b"Pportal\0");
+        send(socket, b'S', &[]);
+        until_ready(socket)
+    }
+    #[track_caller]
+    fn matched(
+        socket: &mut TcpStream,
+        input_format: i16,
+        output_format: i16,
+        value: Option<&[u8]>,
+        expected: Option<&[u8]>,
+    ) {
+        let messages = execute(socket, &bind(input_format, output_format, value));
+        let mut want = vec![(b'2', vec![]), (b'T', description(output_format))];
+        if let Some(bytes) = expected {
+            want.push((
+                b'D',
+                [
+                    b"\0\x01".as_slice(),
+                    &(bytes.len() as i32).to_be_bytes(),
+                    bytes,
+                ]
+                .concat(),
+            ));
+        }
+        want.push((
+            b'C',
+            if expected.is_some() {
+                b"SELECT 1\0"
+            } else {
+                b"SELECT 0\0"
+            }
+            .to_vec(),
+        ));
+        want.extend([(b'3', vec![]), (b'Z', vec![b'I'])]);
+        assert_eq!(
+            messages, want,
+            "input format {input_format}, output format {output_format}, value {value:?}"
+        );
+    }
+
+    let mut admin = connect("root");
+    ok(&mut admin, "CREATE ROLE cat14_40_owner LOGIN", b'I');
+    ok(&mut admin, "CREATE ROLE cat14_40_reader LOGIN", b'I');
+    ok(&mut admin, "ALTER SCHEMA public OWNER TO root", b'I');
+    native
+        .execute("GRANT ALTER,DROP,CREATE,INSERT,SELECT ON cat14_40_db.* TO 'cat14_40_owner'@'%'")
+        .unwrap();
+    ok(
+        &mut admin,
+        "GRANT USAGE,CREATE ON SCHEMA public TO cat14_40_owner",
+        b'I',
+    );
+    ok(
+        &mut admin,
+        "GRANT USAGE ON SCHEMA public TO cat14_40_reader",
+        b'I',
+    );
+    let mut owner = connect("cat14_40_owner");
+    let mut reader = connect("cat14_40_reader");
+    ok(&mut owner, "CREATE TABLE public.route_t(id integer)", b'I');
+    ok(&mut owner, "INSERT INTO public.route_t VALUES (7)", b'I');
+    ok(&mut reader, "SET search_path=public,pg_catalog", b'I');
+    let table = domain
+        .info_schema()
+        .TableByName(
+            &astersql_infoschema::CiString::new("cat14_40_db"),
+            &astersql_infoschema::CiString::new("route_t"),
+        )
+        .unwrap();
+    let oid = crate::pg_oid::table_oid(table.Meta().id).unwrap();
+    let decimal = oid.to_string();
+    let binary = oid.to_be_bytes();
+    let discovery = ok(
+        &mut reader,
+        "SELECT oid FROM pg_catalog.pg_class WHERE relname='route_t'",
+        b'I',
+    );
+    assert!(discovery.contains(&(b'D', row(&[Some(&decimal)]))));
+
+    for supplied in [false, true] {
+        let mut parse = [
+            b"route\0".as_slice(),
+            SQL.as_bytes(),
+            b"\0",
+            &i16::from(supplied).to_be_bytes(),
+        ]
+        .concat();
+        if supplied {
+            parse.extend(26u32.to_be_bytes());
+        }
+        send(&mut reader, b'P', &parse);
+        send(&mut reader, b'D', b"Sroute\0");
+        send(&mut reader, b'S', &[]);
+        assert_eq!(
+            until_ready(&mut reader),
+            [
+                (b'1', vec![]),
+                (b't', [b"\0\x01".as_slice(), &26u32.to_be_bytes()].concat()),
+                (b'T', description(0)),
+                (b'Z', vec![b'I']),
+            ]
+        );
+        for (infmt, input) in [(0, decimal.as_bytes()), (1, binary.as_slice())] {
+            for (outfmt, output) in [(0, decimal.as_bytes()), (1, binary.as_slice())] {
+                matched(&mut reader, infmt, outfmt, Some(input), Some(output));
+                matched(&mut reader, infmt, outfmt, None, None);
+            }
+        }
+        if !supplied {
+            send(&mut reader, b'C', b"Sroute\0");
+            send(&mut reader, b'S', &[]);
+            assert_eq!(
+                until_ready(&mut reader),
+                [(b'3', vec![]), (b'Z', vec![b'I'])]
+            );
+        }
+    }
+
+    for (infmt, boundary) in [
+        (0, b"0".as_slice()),
+        (1, &[0; 4]),
+        (0, b"4294967295"),
+        (1, &[255; 4]),
+        (0, b"-1"),
+    ] {
+        matched(&mut reader, infmt, 1, Some(boundary), None);
+    }
+    let wrong_count = [b"portal\0route\0".as_slice(), &[0; 6]].concat();
+    for (body, state) in [
+        (wrong_count, "08P01"),
+        (bind(2, 0, Some(decimal.as_bytes())), "08P01"),
+        (bind(0, 2, Some(decimal.as_bytes())), "08P01"),
+        (bind(1, 0, Some(&binary[..3])), "08P01"),
+        (bind(1, 0, Some(&[0; 5])), "22P03"),
+        (bind(0, 0, Some(b"not_an_oid")), "22P02"),
+        (bind(0, 0, Some(b"")), "22P02"),
+        (bind(0, 0, Some(b"4294967296")), "22003"),
+    ] {
+        rejected(&execute(&mut reader, &body), state, b'I');
+        matched(&mut reader, 1, 0, Some(&binary), Some(decimal.as_bytes()));
+    }
+    rejected(&query(&mut reader, SQL), "42P02", b'I');
+    ok(&mut reader, "BEGIN", b'T');
+    rejected(
+        &execute(&mut reader, &bind(0, 0, Some(b"not_an_oid"))),
+        "22P02",
+        b'E',
+    );
+    rejected(&query(&mut reader, "SELECT 1"), "25P02", b'E');
+    ok(&mut reader, "ROLLBACK", b'I');
+    assert!(ok(&mut reader, "SELECT 1", b'I').contains(&(b'D', row(&[Some("1")]))));
+
+    rejected(
+        &query(&mut reader, "SELECT id FROM public.route_t"),
+        "42501",
+        b'I',
+    );
+    ok(
+        &mut owner,
+        "GRANT SELECT ON public.route_t TO cat14_40_reader",
+        b'I',
+    );
+    assert!(
+        ok(&mut reader, "SELECT id FROM public.route_t", b'I').contains(&(b'D', row(&[Some("7")])))
+    );
+    matched(&mut reader, 0, 1, Some(decimal.as_bytes()), Some(&binary));
+    ok(
+        &mut owner,
+        "REVOKE SELECT ON public.route_t FROM cat14_40_reader",
+        b'I',
+    );
+    rejected(
+        &query(&mut reader, "SELECT id FROM public.route_t"),
+        "42501",
+        b'I',
+    );
+    matched(&mut reader, 1, 1, Some(&binary), Some(&binary));
+
+    send(&mut reader, b'C', b"Sroute\0");
+    send(&mut reader, b'S', &[]);
+    assert_eq!(
+        until_ready(&mut reader),
+        [(b'3', vec![]), (b'Z', vec![b'I'])]
+    );
+    ok(&mut owner, "DROP TABLE public.route_t", b'I');
+    for socket in [&mut reader, &mut owner, &mut admin] {
+        send(socket, b'X', &[]);
+    }
+    println!(
+        "cat14_40: table_oid={oid}; parameter=26; oid column=(1259,1,26,4,-1); text={decimal}, binary={binary:02x?}; NULL and boundaries empty; Bind rejects 08P01/22P03/22P02/22003; Q 42P02; I/T/E recovery and cleanup"
+    );
+}
