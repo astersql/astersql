@@ -178,6 +178,7 @@ impl PgSession {
                     | "ALTER TYPE"
                     | "ALTER DOMAIN"
                     | "ALTER VIEW"
+                    | "COMMENT"
                     | "TRUNCATE TABLE"
             )
         ) {
@@ -536,6 +537,7 @@ impl SessionQuery {
                 astersql_session::runtime::PgSchemaCommand::Rename { .. }
                 | astersql_session::runtime::PgSchemaCommand::Owner { .. } => "ALTER SCHEMA",
                 astersql_session::runtime::PgSchemaCommand::RelationOwner { .. } => "ALTER TABLE",
+                astersql_session::runtime::PgSchemaCommand::RelationComment { .. } => "COMMENT",
                 astersql_session::runtime::PgSchemaCommand::FunctionOwner { .. } => {
                     "ALTER FUNCTION"
                 }
@@ -824,6 +826,54 @@ impl SessionQuery {
             Token::Word(name) | Token::Quoted(name) => Some(name.clone()),
             _ => None,
         };
+        if let [
+            Token::Word(comment),
+            Token::Word(on),
+            Token::Word(kind),
+            target @ ..,
+        ] = tokens.as_slice()
+            && comment == "comment"
+            && on == "on"
+            && matches!(kind.as_str(), "table" | "column")
+        {
+            let [name @ .., Token::Word(is), value] = target else {
+                return Err(("42601", "expected COMMENT target and IS value".into()));
+            };
+            if is != "is" {
+                return Err(("42601", "expected IS in COMMENT".into()));
+            }
+            let comment = match value {
+                Token::String(text) => text.clone(),
+                Token::Word(null) if null == "null" => String::new(),
+                _ => return Err(("42601", "expected a comment string or NULL".into())),
+            };
+            let mut relation = name;
+            let column = if kind == "column" {
+                let [table @ .., Token::Symbol('.'), column] = name else {
+                    return Err(("42601", "expected a qualified column name".into()));
+                };
+                relation = table;
+                Some(identifier(column).ok_or(("42601", "expected a column name".into()))?)
+            } else {
+                None
+            };
+            let (schema, table) = match relation {
+                [table] => (None, identifier(table)),
+                [schema, Token::Symbol('.'), table] => (
+                    Some(identifier(schema).ok_or(("42601", "expected a schema name".into()))?),
+                    identifier(table),
+                ),
+                _ => return Err(("42601", "expected a relation name".into())),
+            };
+            return Ok(Some(Self::SchemaUtility(
+                PgSchemaCommand::RelationComment {
+                    schema,
+                    table: table.ok_or(("42601", "expected a relation name".into()))?,
+                    column,
+                    comment,
+                },
+            )));
+        }
         if word(tokens.first(), "reset") && word(tokens.get(1), "role") {
             if tokens.len() != 2 {
                 return Err(("42601", "unexpected RESET ROLE clause".into()));

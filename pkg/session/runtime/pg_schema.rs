@@ -85,6 +85,12 @@ pub enum PgSchemaCommand {
         table: String,
         owner: String,
     },
+    RelationComment {
+        schema: Option<String>,
+        table: String,
+        column: Option<String>,
+        comment: String,
+    },
     TablePrivileges {
         sequence: bool,
         columns: Vec<String>,
@@ -290,6 +296,7 @@ impl ConcreteSession {
                             PgSchemaCommand::TablePrivileges { .. }
                             | PgSchemaCommand::RelationPrivilege { .. }
                             | PgSchemaCommand::RelationOwner { .. }
+                            | PgSchemaCommand::RelationComment { .. }
                             | PgSchemaCommand::FunctionPrivileges { .. }
                             | PgSchemaCommand::TypePrivileges { .. }
                             | PgSchemaCommand::TypeOwner { .. }
@@ -684,6 +691,15 @@ impl ConcreteSession {
                 .map_err(|e| session_error("persist relation owner", e))?;
             return Ok(());
         }
+        if let PgSchemaCommand::RelationComment {
+            schema,
+            table,
+            column,
+            comment,
+        } = command
+        {
+            return self.pg_relation_comment(schema.as_deref(), table, column.as_deref(), comment);
+        }
         if let PgSchemaCommand::RelationPrivilege {
             privilege,
             schema,
@@ -719,6 +735,93 @@ impl ConcreteSession {
             return Err(namespace_error("42501", "permission denied for schema"));
         }
         self.pg_namespaces(Some(command)).map(|_| ())
+    }
+
+    fn pg_relation_comment(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        column: Option<&str>,
+        comment: &str,
+    ) -> SessionResult<()> {
+        use astersql_domain::DomainError;
+        use astersql_meta_model::{StatePublic, TempTableNone};
+
+        if self.sql_dialect() != ast::SqlDialect::PostgreSQL
+            || self.state.borrow().transaction.is_some()
+        {
+            return Err(namespace_error(
+                "0A000",
+                "COMMENT requires PostgreSQL outside a transaction",
+            ));
+        }
+        let _guard = PG_NAMESPACE_DDL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let database = self.current_database();
+        if schema.is_none() && self.local_temporary_table(&database, table).is_some() {
+            return Err(namespace_error(
+                "0A000",
+                "comments on temporary tables are unsupported",
+            ));
+        }
+        let physical = self.pg_bind_relation(schema, table, false)?;
+        let model = self
+            .domain
+            .info_schema()
+            .ModelTableInfoByExactName(&astersql_infoschema::CiString::new(&database), &physical)
+            .map_err(|_| namespace_error("42P01", "relation does not exist"))?;
+        let admin = self.pg_schema_identity() == "root";
+        let enabled = self.pg_enabled_namespace_roles()?;
+        let identities = self.pg_namespace_role_identities()?;
+        self.domain
+            .ddl_update_postgresql_relation(&database, model.ID, |current| {
+                if current.Name.O != model.Name.O || current.State != StatePublic {
+                    return Err(kv::errors::New("relation no longer exists"));
+                }
+                if !current.IsBaseTable()
+                    || current.TempTableType != TempTableNone
+                    || current.Partition.is_some()
+                {
+                    return Err(kv::errors::New(
+                        "comments require an ordinary persistent table",
+                    ));
+                }
+                // Check ownership on the same persisted table that will be updated.
+                let owner = current
+                    .PostgreSQLOwner
+                    .and_then(|id| identities.iter().find(|role| role.oid == id))
+                    .ok_or_else(|| kv::errors::New("relation owner identity is unavailable"))?;
+                if !admin && !enabled.contains(&owner.name) {
+                    return Err(kv::errors::New("must be owner of relation"));
+                }
+                let field = if let Some(column) = column {
+                    &mut current
+                        .Columns
+                        .iter_mut()
+                        .find(|c| c.Name.O == column && c.State == StatePublic && !c.Hidden)
+                        .ok_or_else(|| kv::errors::New("column does not exist"))?
+                        .Comment
+                } else {
+                    &mut current.Comment
+                };
+                *field = comment.to_owned();
+                Ok(())
+            })
+            .map_err(|error| {
+                let DomainError::Ddl(message) = &error else {
+                    return session_error("persist relation comment", error);
+                };
+                let state = match message.as_str() {
+                    "relation no longer exists" => "42P01",
+                    "column does not exist" => "42703",
+                    "must be owner of relation" => "42501",
+                    "comments require an ordinary persistent table"
+                    | "relation owner identity is unavailable" => "0A000",
+                    _ => return session_error("persist relation comment", error),
+                };
+                namespace_error(state, message)
+            })
     }
 
     pub fn pg_schema_privilege_command(

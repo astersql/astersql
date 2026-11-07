@@ -4155,11 +4155,23 @@ impl Domain {
             &mut astersql_meta_model::TableInfo,
         ) -> Result<(), astersql_kv::errors::SharedError>,
     ) -> Result<(), DomainError> {
+        self.ddl_update_postgresql_relation(database, table_id, update)
+    }
+
+    /// Publish a metadata-only update of an existing PostgreSQL relation.
+    pub fn ddl_update_postgresql_relation(
+        &self,
+        database: &str,
+        table_id: i64,
+        update: impl FnOnce(
+            &mut astersql_meta_model::TableInfo,
+        ) -> Result<(), astersql_kv::errors::SharedError>,
+    ) -> Result<(), DomainError> {
         let change = self
             .store
             .with_storage(|store| {
                 self.ddl_metadata
-                    .update_postgresql_acl(store, database, table_id, update)
+                    .update_postgresql_relation(store, database, table_id, update)
             })
             .map_err(|e| DomainError::Ddl(e.to_string()))?;
         self.publish_ddl_metadata_change(change).map(|_| ())

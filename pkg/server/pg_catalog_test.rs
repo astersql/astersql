@@ -31723,3 +31723,391 @@ fn cat14_49() {
         terminate(socket);
     }
 }
+
+#[test]
+fn cat14_65() {
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute("CREATE DATABASE cat14_65_db").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        let results = [
+            "DROP DATABASE IF EXISTS cat14_65_db",
+            "DROP USER IF EXISTS 'cat14_65_owner'@'%'",
+            "DROP USER IF EXISTS 'cat14_65_reader'@'%'",
+        ]
+        .map(|sql| native.execute(sql));
+        domain.close();
+        if !std::thread::panicking() {
+            for result in results {
+                result.unwrap();
+            }
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+    let connect = |user: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let startup = [
+            &196608u32.to_be_bytes()[..],
+            format!("user\0{user}\0database\0cat14_65_db\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&startup).unwrap();
+        let result = until_ready(&mut socket);
+        assert!(result.iter().all(|m| m.0 != b'E'), "{user}: {result:?}");
+        assert_eq!(result.last(), Some(&(b'Z', b"I".to_vec())));
+        socket
+    };
+    #[track_caller]
+    fn ok(s: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        let result = query(s, sql);
+        assert!(result.iter().all(|m| m.0 != b'E'), "{sql}: {result:?}");
+        assert_eq!(result.last(), Some(&(b'Z', b"I".to_vec())), "{sql}");
+        result
+    }
+    fn rows(result: Vec<(u8, Vec<u8>)>) -> Vec<Vec<u8>> {
+        result
+            .into_iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1)
+            .collect()
+    }
+    #[track_caller]
+    fn denied(s: &mut TcpStream, sql: &str, code: &str, status: u8) {
+        let result = query(s, sql);
+        assert_eq!(
+            result.iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"EZ",
+            "{sql}: {result:?}"
+        );
+        assert!(
+            result[0]
+                .1
+                .windows(7)
+                .any(|w| w == format!("C{code}\0").as_bytes()),
+            "{sql}: {result:?}"
+        );
+        assert_eq!(result[1].1, [status]);
+    }
+    fn description(format: i16) -> Vec<u8> {
+        [
+            b"\0\x01description\0".as_slice(),
+            &2609u32.to_be_bytes(),
+            &4i16.to_be_bytes(),
+            &25u32.to_be_bytes(),
+            &(-1i16).to_be_bytes(),
+            &(-1i32).to_be_bytes(),
+            &format.to_be_bytes(),
+        ]
+        .concat()
+    }
+    fn attribute_sql(column: &str) -> String {
+        format!(
+            "SELECT c.oid,a.attnum FROM pg_class c JOIN pg_attribute a ON c.oid=a.attrelid WHERE c.relname='cat14_65_t' AND a.attname='{column}'"
+        )
+    }
+
+    fn relation_oid(row: &[u8]) -> &str {
+        let len = i32::from_be_bytes(row[2..6].try_into().unwrap()) as usize;
+        std::str::from_utf8(&row[6..6 + len]).unwrap()
+    }
+    fn extended_comment(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        send(
+            socket,
+            b'P',
+            &[b"\0".as_slice(), sql.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(socket, b'B', &[0; 8]);
+        send(socket, b'E', &[0; 5]);
+        send(socket, b'S', b"");
+        until_ready(socket)
+    }
+
+    let mut admin = connect("root");
+    for sql in [
+        "CREATE ROLE cat14_65_owner LOGIN",
+        "CREATE ROLE cat14_65_reader LOGIN",
+        "CREATE SCHEMA cat14_65_ns AUTHORIZATION cat14_65_owner",
+        "REVOKE USAGE ON SCHEMA cat14_65_ns FROM PUBLIC",
+        "GRANT USAGE ON SCHEMA cat14_65_ns TO cat14_65_reader",
+    ] {
+        ok(&mut admin, sql);
+    }
+    native
+        .execute("GRANT CREATE ON cat14_65_db.* TO 'cat14_65_owner'@'%'")
+        .unwrap();
+    let mut owner = connect("cat14_65_owner");
+    let mut reader = connect("cat14_65_reader");
+    ok(
+        &mut owner,
+        "CREATE TABLE cat14_65_ns.cat14_65_t (a integer, b integer)",
+    );
+    let key = rows(ok(&mut owner, &attribute_sql("b")));
+    assert_eq!(key.len(), 1);
+    let oid = relation_oid(&key[0]);
+    let oid_binary = oid.parse::<u32>().unwrap().to_be_bytes();
+    assert_eq!(key, [row(&[Some(oid), Some("2")])]);
+    let numeric = format!(
+        "SELECT description FROM pg_catalog.pg_description WHERE objoid={oid} AND classoid=1259 ORDER BY objsubid"
+    );
+    let functions = format!(
+        "SELECT obj_description({oid},'pg_class'),col_description({oid},2) FROM pg_database WHERE datname='cat14_65_db'"
+    );
+    let probe = "SELECT description FROM pg_catalog.pg_description WHERE objoid=$1 AND classoid=1259 AND objsubid=0 AND description=$2";
+    send(
+        &mut reader,
+        b'P',
+        &[
+            b"comment_text\0",
+            probe.as_bytes(),
+            b"\0\0\x02",
+            &26u32.to_be_bytes(),
+            &25u32.to_be_bytes(),
+        ]
+        .concat(),
+    );
+    send(&mut reader, b'D', b"Scomment_text\0");
+    send(&mut reader, b'S', b"");
+    let described = until_ready(&mut reader);
+    assert_eq!(
+        described.iter().map(|m| m.0).collect::<Vec<_>>(),
+        b"1tTZ",
+        "{described:?}"
+    );
+    assert_eq!(described[1].1, b"\0\x02\0\0\0\x1a\0\0\0\x19");
+    assert_eq!(described[2].1, description(0));
+    assert_eq!(described[3].1, b"I");
+
+    let result = ok(
+        &mut owner,
+        "COMMENT ON TABLE cat14_65_ns.cat14_65_t IS 'initial'",
+    );
+    assert_eq!(
+        result,
+        [(b'C', b"COMMENT\0".to_vec()), (b'Z', b"I".to_vec())]
+    );
+    let text = "第二行\n中文 é 😀 '引号' \\";
+    let comment_sql = format!(
+        "COMMENT ON TABLE cat14_65_ns.cat14_65_t IS '{}'",
+        text.replace('\'', "''")
+    );
+    let result = extended_comment(&mut owner, &comment_sql);
+    assert_eq!(
+        result.iter().map(|m| m.0).collect::<Vec<_>>(),
+        b"12CZ",
+        "{result:?}"
+    );
+    assert_eq!(result[2].1, b"COMMENT\0");
+    assert_eq!(result[3].1, b"I");
+    ok(
+        &mut owner,
+        "COMMENT ON COLUMN cat14_65_ns.cat14_65_t.b IS '列注释'",
+    );
+    denied(
+        &mut reader,
+        "SELECT b FROM cat14_65_ns.cat14_65_t",
+        "42501",
+        b'I',
+    );
+    denied(
+        &mut reader,
+        "COMMENT ON TABLE cat14_65_ns.cat14_65_t IS 'forbidden'",
+        "42501",
+        b'I',
+    );
+    ok(
+        &mut owner,
+        "GRANT SELECT ON TABLE cat14_65_ns.cat14_65_t TO cat14_65_reader",
+    );
+    let result = extended_comment(
+        &mut reader,
+        "COMMENT ON COLUMN cat14_65_ns.cat14_65_t.b IS NULL",
+    );
+    assert_eq!(
+        result.iter().map(|m| m.0).collect::<Vec<_>>(),
+        b"12EZ",
+        "{result:?}"
+    );
+    assert!(
+        result[2].1.windows(7).any(|w| w == b"C42501\0"),
+        "{result:?}"
+    );
+    assert_eq!(result[3].1, b"I");
+    ok(
+        &mut owner,
+        "REVOKE SELECT ON TABLE cat14_65_ns.cat14_65_t FROM cat14_65_reader",
+    );
+    assert_eq!(
+        rows(ok(&mut owner, &functions)),
+        [row(&[Some(text), Some("列注释")])]
+    );
+    assert_eq!(rows(ok(&mut reader, "SELECT 1")), [row(&[Some("1")])]);
+    let result = ok(&mut reader, &numeric);
+    assert_eq!(result[0], (b'T', description(0)));
+    assert_eq!(rows(result), [row(&[Some(text)]), row(&[Some("列注释")])]);
+
+    ok(
+        &mut owner,
+        "REVOKE USAGE ON SCHEMA cat14_65_ns FROM cat14_65_reader",
+    );
+    denied(
+        &mut reader,
+        "SELECT b FROM cat14_65_ns.cat14_65_t",
+        "42501",
+        b'I',
+    );
+    for format in [0i16, 1] {
+        let oid_value = if format == 0 {
+            oid.as_bytes()
+        } else {
+            &oid_binary
+        };
+        send(
+            &mut reader,
+            b'B',
+            &[
+                b"\0comment_text\0\0\x01".as_slice(),
+                &format.to_be_bytes(),
+                b"\0\x02",
+                &(oid_value.len() as i32).to_be_bytes(),
+                oid_value,
+                &(text.len() as i32).to_be_bytes(),
+                text.as_bytes(),
+                b"\0\x01",
+                &format.to_be_bytes(),
+            ]
+            .concat(),
+        );
+        send(&mut reader, b'D', b"P\0");
+        send(&mut reader, b'E', &[0; 5]);
+        send(&mut reader, b'S', b"");
+        let result = until_ready(&mut reader);
+        assert_eq!(
+            result.iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"2TDCZ",
+            "{result:?}"
+        );
+        assert_eq!(result[1].1, description(format));
+        assert_eq!(result[4].1, b"I");
+        assert_eq!(rows(result), [row(&[Some(text)])]);
+    }
+
+    denied(
+        &mut owner,
+        "COMMENT ON COLUMN cat14_65_ns.cat14_65_t.missing IS 'x'",
+        "42703",
+        b'I',
+    );
+    denied(
+        &mut owner,
+        "COMMENT ON TABLE cat14_65_ns.missing IS 'x'",
+        "42P01",
+        b'I',
+    );
+    denied(
+        &mut owner,
+        "COMMENT ON TABLE cat14_65_ns.cat14_65_t IS 'x'; SELECT 1",
+        "42601",
+        b'I',
+    );
+    assert_eq!(
+        query(&mut owner, "BEGIN").last(),
+        Some(&(b'Z', b"T".to_vec()))
+    );
+    denied(
+        &mut owner,
+        "COMMENT ON TABLE cat14_65_ns.cat14_65_t IS NULL",
+        "0A000",
+        b'E',
+    );
+    ok(&mut owner, "ROLLBACK");
+    assert_eq!(rows(ok(&mut owner, "SELECT 1")), [row(&[Some("1")])]);
+    for clear in ["''", "NULL"] {
+        ok(
+            &mut owner,
+            &format!("COMMENT ON COLUMN cat14_65_ns.cat14_65_t.b IS {clear}"),
+        );
+        assert_eq!(rows(ok(&mut reader, &numeric)), [row(&[Some(text)])]);
+        assert_eq!(rows(ok(&mut owner, &functions)), [row(&[Some(text), None])]);
+        ok(
+            &mut owner,
+            "COMMENT ON COLUMN cat14_65_ns.cat14_65_t.b IS '列注释'",
+        );
+    }
+    ok(
+        &mut owner,
+        "COMMENT ON TABLE cat14_65_ns.cat14_65_t IS NULL",
+    );
+    assert_eq!(
+        rows(ok(
+            &mut reader,
+            "SELECT c.relname,d.description FROM pg_class c LEFT JOIN pg_description d ON d.objoid=c.oid AND d.classoid=1259 AND d.objsubid=0 WHERE c.relname='cat14_65_t'"
+        )),
+        [row(&[Some("cat14_65_t"), None])]
+    );
+    ok(&mut owner, &comment_sql);
+
+    for alter in ["RENAME COLUMN b TO renamed", "DROP COLUMN a"] {
+        ok(
+            &mut admin,
+            &format!("ALTER TABLE cat14_65_ns.cat14_65_t {alter}"),
+        );
+        assert_eq!(rows(ok(&mut owner, &attribute_sql("renamed"))), key);
+        assert_eq!(
+            rows(ok(&mut reader, &numeric)),
+            [row(&[Some(text)]), row(&[Some("列注释")])]
+        );
+    }
+    ok(&mut admin, "DROP TABLE cat14_65_ns.cat14_65_t");
+    let result = ok(&mut reader, &numeric);
+    assert_eq!(result[0], (b'T', description(0)));
+    assert!(rows(result).is_empty());
+    assert_eq!(rows(ok(&mut owner, &functions)), [row(&[None, None])]);
+    ok(
+        &mut owner,
+        "CREATE TABLE cat14_65_ns.cat14_65_t (renamed integer)",
+    );
+    let recreated = rows(ok(&mut owner, &attribute_sql("renamed")));
+    assert_eq!(recreated.len(), 1);
+    assert_ne!(relation_oid(&recreated[0]), oid);
+    assert!(
+        rows(ok(
+            &mut reader,
+            "SELECT d.description FROM pg_class c JOIN pg_description d ON d.objoid=c.oid AND d.classoid=1259 WHERE c.relname='cat14_65_t'"
+        )).is_empty()
+    );
+    ok(&mut admin, "DROP TABLE cat14_65_ns.cat14_65_t");
+    ok(&mut admin, "DROP SCHEMA cat14_65_ns");
+    send(&mut reader, b'C', b"Scomment_text\0");
+    send(&mut reader, b'S', b"");
+    assert_eq!(
+        until_ready(&mut reader),
+        [(b'3', vec![]), (b'Z', b"I".to_vec())]
+    );
+    for socket in [&mut reader, &mut owner, &mut admin] {
+        send(socket, b'X', b"");
+    }
+}

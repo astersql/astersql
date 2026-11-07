@@ -1342,8 +1342,8 @@ impl DdlMetadataService {
         })
     }
 
-    /// Update relation ACL through the same atomic metadata publication as its owner.
-    pub fn update_postgresql_acl(
+    /// Edit a persisted relation by ID in the canonical DDL transaction.
+    pub fn update_postgresql_relation(
         &self,
         store: &dyn kv::Storage,
         database: &str,
