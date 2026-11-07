@@ -321,7 +321,12 @@ impl DdlMetadataService {
             // Ordinary databases start with explicit durable policy, in the identity transaction.
             transaction.Set(
                 tidb_hash_key(b"PgDatabasePolicy", id.to_string().as_bytes()),
-                br#"{"is_template":false,"allow_connections":true}"#.to_vec(),
+                if owner.is_some() {
+                    // The PG listener creates UTF-8 databases with C locale semantics.
+                    br#"{"is_template":false,"allow_connections":true,"locale":"utf8_c"}"#.to_vec()
+                } else {
+                    br#"{"is_template":false,"allow_connections":true}"#.to_vec()
+                },
             )?;
             if let Some(owner) = owner {
                 transaction.Set(

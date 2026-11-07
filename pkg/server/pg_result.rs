@@ -449,6 +449,7 @@ fn length(n: usize) -> io::Result<i32> {
 #[repr(u8)]
 pub(crate) enum CatalogColumnType {
     // Only NULL (all-IN) mode arrays are exposed by the bounded pg_proc provider.
+    NameArray = 218,
     InternalCharArray = 219,
     InternalChar = 230,
     Oid = 231,
@@ -470,6 +471,7 @@ pub(crate) enum CatalogColumnType {
 impl CatalogColumnType {
     fn from_code(code: u8) -> Option<Self> {
         Some(match code {
+            218 => Self::NameArray,
             219 => Self::InternalCharArray,
             230 => Self::InternalChar,
             231 => Self::Oid,
@@ -492,6 +494,7 @@ impl CatalogColumnType {
     }
     fn wire_type(self) -> (u32, i16) {
         match self {
+            Self::NameArray => (1003, -1),
             Self::InternalCharArray => (1002, -1),
             Self::InternalChar => (18, 1),
             Self::Name => (19, 64),
@@ -959,7 +962,9 @@ fn value_binary(value: &Value, oid: u32) -> io::Result<Option<Vec<u8>>> {
             .to_binary(),
         1700 => binary_numeric(text)?,
         22 | 30 | 1000 | 1001 | 1005 | 1007 | 1009 | 1014 | 1015 | 1182 | 1183 | 1115 | 1185
-        | 1187 | 2951 | 199 | 3807 | 1016 | 1021 | 1022 | 1231 | 1028 => binary_array(text, oid)?,
+        | 1187 | 2951 | 199 | 3807 | 1016 | 1021 | 1022 | 1231 | 1028 | 1003 => {
+            binary_array(text, oid)?
+        }
         1082 => text
             .parse::<astersql_types::pg_temporal::PgDate>()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
@@ -1001,7 +1006,14 @@ enum ArrayTextValue {
     Item(Option<String>),
 }
 
-fn parse_array_text(chars: &[char], position: &mut usize) -> io::Result<ArrayTextValue> {
+fn parse_array_text(
+    chars: &[char],
+    position: &mut usize,
+    dimensions_remaining: usize,
+) -> io::Result<ArrayTextValue> {
+    if dimensions_remaining == 0 {
+        return Err(invalid("too many PostgreSQL array dimensions"));
+    }
     if chars.get(*position) != Some(&'{') {
         return Err(invalid("invalid PostgreSQL array text"));
     }
@@ -1013,7 +1025,7 @@ fn parse_array_text(chars: &[char], position: &mut usize) -> io::Result<ArrayTex
     }
     loop {
         let value = if chars.get(*position) == Some(&'{') {
-            parse_array_text(chars, position)?
+            parse_array_text(chars, position, dimensions_remaining - 1)?
         } else {
             let quoted = chars.get(*position) == Some(&'"');
             if quoted {
@@ -1075,6 +1087,24 @@ fn parse_array_text(chars: &[char], position: &mut usize) -> io::Result<ArrayTex
         }
     }
     Ok(ArrayTextValue::Array(values))
+}
+
+pub(crate) fn catalog_array_items(text: &str) -> io::Result<Vec<Option<String>>> {
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut position = 0;
+    let ArrayTextValue::Array(items) = parse_array_text(&chars, &mut position, 1)? else {
+        unreachable!("array parser returns an array root");
+    };
+    if position != chars.len() {
+        return Err(invalid("trailing PostgreSQL array text"));
+    }
+    items
+        .into_iter()
+        .map(|item| match item {
+            ArrayTextValue::Item(value) => Ok(value),
+            ArrayTextValue::Array(_) => Err(invalid("expected a one-dimensional catalog array")),
+        })
+        .collect()
 }
 
 fn array_shape(value: &ArrayTextValue) -> io::Result<Vec<usize>> {
@@ -1173,6 +1203,7 @@ fn binary_array(text: &str, oid: u32) -> io::Result<Vec<u8>> {
         3807 => 3802,
         1016 => 20,
         1009 => 25,
+        1003 => 19,
         1015 => 1043,
         1014 => 1042,
         1000 => 16,
@@ -1192,7 +1223,7 @@ fn binary_array(text: &str, oid: u32) -> io::Result<Vec<u8>> {
     } else {
         let chars = text.chars().collect::<Vec<_>>();
         let mut position = 0;
-        let parsed = parse_array_text(&chars, &mut position)?;
+        let parsed = parse_array_text(&chars, &mut position, 6)?;
         if position != chars.len() {
             return Err(invalid("trailing PostgreSQL array text"));
         }

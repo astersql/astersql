@@ -1133,6 +1133,7 @@ impl ConcreteSession {
                     warning: None,
                     is_template: None,
                     allow_connections: None,
+                    locale: None,
                     roles: Arc::new(roles.clone()),
                 }),
                 acl_available: true,
@@ -2000,12 +2001,14 @@ impl ConcreteSession {
     }
 }
 
-/// Identities of the three registered PG adapter primitives, not user routines.
+/// Identities of the registered PG adapter primitives, not user routines.
 /// Catalog declarations and explicit ownership updates share this same registry.
 pub const PG_INTROSPECTION_FUNCTION_IDENTITIES: &[(i64, &str)] = &[
     (16000, "pg_get_function_arguments"),
     (16001, "pg_get_function_result"),
     (16002, "pg_get_function_sqlbody"),
+    (2232, "pg_get_function_identity_arguments"),
+    (3808, "pg_get_function_arg_default"),
 ];
 
 impl ConcreteSession {
@@ -2107,6 +2110,7 @@ fn namespace_acl_fact(
         warning: None,
         is_template: None,
         allow_connections: None,
+        locale: None,
         roles: Arc::new(names),
     }
 }

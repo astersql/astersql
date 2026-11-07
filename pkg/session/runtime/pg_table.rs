@@ -103,6 +103,7 @@ pub fn pg_table_acl_fact(table: &TableInfo, roles: &[PgRoleFact]) -> PgDatabaseF
         warning: None,
         is_template: None,
         allow_connections: None,
+        locale: None,
         roles: Arc::new(names),
     }
 }
@@ -145,6 +146,7 @@ fn empty_catalog_fact(
         warning: None,
         is_template: None,
         allow_connections: None,
+        locale: None,
         roles: Arc::new(names),
     }
 }
@@ -1258,8 +1260,13 @@ pub const PG_SYSTEM_RELATIONS: &[(&str, u32)] = &[
     ("pg_shdescription", 2396),
     ("pg_sequence", 2224),
     ("pg_inherits", 2611),
+    ("pg_statistic_ext", 3381),
+    ("pg_publication", 6104),
+    ("pg_publication_rel", 6106),
+    ("pg_publication_namespace", 6237),
     ("pg_opclass", 2616),
     ("pg_opfamily", 2753),
+    ("pg_am", 2601),
     ("pg_amop", 2602),
     ("pg_amproc", 2603),
     ("pg_collation", 3456),

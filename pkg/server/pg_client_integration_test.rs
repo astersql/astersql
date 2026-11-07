@@ -168,6 +168,73 @@ fn cat14_50() {
 }
 
 #[test]
+fn cat14_51() {
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let address = server.postgres_listener_addr().unwrap();
+    native.execute("CREATE DATABASE cat14_51_boot").unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for phase in ["setup", "workflow"] {
+            if phase == "workflow" {
+                native
+                    .execute(
+                        "GRANT CREATE,ALTER,DROP,SELECT ON cli_catalog.* TO 'cat14_51_owner'@'%'",
+                    )
+                    .unwrap();
+            }
+            let output = Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/testdata/cat14_51/psql.py"
+                ))
+                .args([
+                    "127.0.0.1",
+                    &address.port().to_string(),
+                    "cat14_51_boot",
+                    "root",
+                    "0",
+                ])
+                .env("CAT14_51_PHASE", phase)
+                .output()
+                .unwrap();
+            println!(
+                "cat14_51 {phase} exit={:?}\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }));
+    server.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cli_catalog",
+        "DROP DATABASE IF EXISTS cat14_51_boot",
+        "DROP USER IF EXISTS 'cat14_51_owner'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    if let Err(error) = result {
+        for error in cleanup.into_iter().filter_map(Result::err) {
+            eprintln!("cat14_51 cleanup: {error}");
+        }
+        std::panic::resume_unwind(error);
+    }
+    for result in cleanup {
+        result.unwrap();
+    }
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
 fn pg_core_libpq_insert_readback() {
     let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
     let server = start_client_server(domain, Some(0));

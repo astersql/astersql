@@ -94,6 +94,7 @@ pub fn pg_function_facts(
                     warning: None,
                     is_template: None,
                     allow_connections: None,
+                    locale: None,
                     roles: names.clone(),
                 },
             )
@@ -455,7 +456,10 @@ fn function_inputs(namespaces: &[PgNamespaceFact], oid: i64) -> Vec<u32> {
     pg_extension_declarations(namespaces)
         .into_iter()
         .find(|f| f.oid == oid)
-        .map_or_else(|| vec![26], |f| f.arguments)
+        .map_or_else(
+            || if oid == 3808 { vec![26, 23] } else { vec![26] },
+            |f| f.arguments,
+        )
 }
 
 /// Current declarations are read from the same standard-object snapshot as owner/ACL facts.

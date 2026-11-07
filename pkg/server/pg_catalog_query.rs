@@ -33,6 +33,7 @@ pub(crate) enum Expr {
     Arithmetic(Box<Expr>, char, Box<Expr>),
     Subscript(Box<Expr>, Box<Expr>),
     Equal(Box<Expr>, Box<Expr>),
+    Regex(Box<Expr>, Box<Expr>),
     Compare(Box<Expr>, CompareOp, Box<Expr>),
     In(Box<Expr>, Vec<Expr>),
     Any(Box<Expr>, Box<Expr>),
@@ -40,6 +41,7 @@ pub(crate) enum Expr {
         input: Box<Expr>,
         projection: Box<Expr>,
     },
+    ArraySubquery(Box<Select>),
     InSubquery(Box<Expr>, Box<Select>),
     ScalarSubquery(Box<Select>),
     ArrayAgg(Box<Expr>, Vec<Ordering>),
@@ -78,9 +80,11 @@ pub(crate) enum CastType {
     Regclass,
     OperatorName,
     TypeName,
+    NamespaceName,
     ProcedureName,
     FunctionName,
     IntArray,
+    Int2Array,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Projection {
@@ -131,6 +135,10 @@ pub(crate) struct Select {
 }
 
 pub(crate) fn lex(sql: &str) -> ParseResult<Vec<Token>> {
+    lex_with_catalog_escapes(sql, false)
+}
+
+fn lex_with_catalog_escapes(sql: &str, decode_escapes: bool) -> ParseResult<Vec<Token>> {
     let b = sql.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -164,7 +172,9 @@ pub(crate) fn lex(sql: &str) -> ParseResult<Vec<Token>> {
             }
             continue;
         }
-        if matches!(b[i], b'\'' | b'"') {
+        let escape = decode_escapes && matches!(b[i], b'e' | b'E') && b.get(i + 1) == Some(&b'\'');
+        if escape || matches!(b[i], b'\'' | b'"') {
+            i += usize::from(escape);
             let quote = b[i];
             i += 1;
             let mut value = String::new();
@@ -173,7 +183,22 @@ pub(crate) fn lex(sql: &str) -> ParseResult<Vec<Token>> {
                 if i == b.len() {
                     return Err(syntax("unterminated quoted token"));
                 }
-                if b[i] == quote {
+                if escape && b[i] == b'\\' {
+                    value.push_str(&sql[start..i]);
+                    let escaped = match b.get(i + 1) {
+                        Some(b'n') => '\n',
+                        Some(b'r') => '\r',
+                        Some(b't') => '\t',
+                        Some(b'b') => '\u{0008}',
+                        Some(b'f') => '\u{000c}',
+                        Some(b'\\') => '\\',
+                        Some(b'\'') => '\'',
+                        _ => return Err(unsupported("unsupported catalog escape literal")),
+                    };
+                    value.push(escaped);
+                    i += 2;
+                    start = i;
+                } else if b[i] == quote {
                     value.push_str(&sql[start..i]);
                     i += 1;
                     if b.get(i) == Some(&quote) {
@@ -368,6 +393,9 @@ impl Parser {
                         return comma;
                     }
                 }
+                Token::Word(w) if depth == 1 && matches!(w.as_str(), "select" | "with") => {
+                    return false;
+                }
                 Token::Symbol(',') if depth == 1 => comma = true,
                 _ => {}
             }
@@ -423,6 +451,22 @@ impl Parser {
             } else {
                 Expr::Equal(Box::new(expr), Box::new(self.scalar()?))
             };
+        } else if self.peek() == Some(&Token::Symbol('~'))
+            || (self.tokens.get(self.pos + 1) == Some(&Token::Symbol('(')) && self.word("operator"))
+        {
+            if !self.symbol('~') {
+                self.require_symbol('(')?;
+                self.require_word("pg_catalog")?;
+                self.require_symbol('.')?;
+                self.require_symbol('~')?;
+                self.require_symbol(')')?;
+            }
+            self.predicate_budget()?;
+            let pattern = self.scalar()?;
+            if self.word("collate") && self.path()? != ["pg_catalog", "default"] {
+                return Err(unsupported("unsupported catalog regex collation"));
+            }
+            expr = Expr::Regex(Box::new(expr), Box::new(pattern));
         } else if self.symbol('<') {
             self.predicate_budget()?;
             let op = if self.symbol('>') {
@@ -559,32 +603,61 @@ impl Parser {
             Expr::Call(vec!["current_catalog".into()], vec![])
         } else if self.word("array") {
             self.require_symbol('(')?;
-            self.require_word("select")?;
-            let projection = self.expr()?;
-            self.require_word("from")?;
-            let function = self.path()?;
-            if !matches!(function.as_slice(), [name] if name == "unnest")
-                && !matches!(function.as_slice(), [catalog, name] if catalog == "pg_catalog" && name == "unnest")
+            let mut query = self.query()?;
+            self.require_symbol(')')?;
+            if query.from.name == "unnest"
+                && query.from.function.is_some()
+                && query.projections.len() == 1
+                && query.ctes.is_empty()
+                && query.joins.is_empty()
+                && query.unions.is_empty()
+                && query.filter.is_none()
+                && query.order.is_empty()
+                && query.limit.is_none()
+                && !query.distinct
             {
-                return Err(unsupported("catalog ARRAY requires an unnest source"));
-            }
-            self.require_symbol('(')?;
-            let input = self.expr()?;
-            self.require_symbol(')')?;
-            self.require_symbol(')')?;
-            Expr::ArrayUnnest {
-                input: Box::new(input),
-                projection: Box::new(projection),
+                let function = query.from.function.unwrap();
+                let Expr::Call(_, mut args) = function.expr else {
+                    unreachable!()
+                };
+                if args.len() != 1 || function.ordinality {
+                    return Err(unsupported("unsupported catalog unnest arguments"));
+                }
+                Expr::ArrayUnnest {
+                    input: Box::new(args.remove(0)),
+                    projection: Box::new(query.projections.remove(0).expr),
+                }
+            } else {
+                Expr::ArraySubquery(Box::new(query))
             }
         } else if self.word("case") {
             let mut branches = Vec::new();
-            self.require_word("when")?;
+            let operand = if self.word("when") {
+                None
+            } else {
+                let operand = self.scalar()?;
+                if !matches!(
+                    operand,
+                    Expr::Column(_) | Expr::Text(_) | Expr::Integer(_) | Expr::Null
+                ) {
+                    return Err(unsupported(
+                        "catalog simple CASE requires a column or literal",
+                    ));
+                }
+                self.require_word("when")?;
+                Some(operand)
+            };
             loop {
                 self.predicate_budget()?;
                 if branches.len() >= 32 {
                     return Err(unsupported("too many catalog CASE branches"));
                 }
                 let condition = self.expr()?;
+                let condition = if let Some(operand) = &operand {
+                    Expr::Equal(Box::new(operand.clone()), Box::new(condition))
+                } else {
+                    condition
+                };
                 self.require_word("then")?;
                 let yes = self.expr()?;
                 branches.push((condition, yes));
@@ -592,8 +665,11 @@ impl Parser {
                     break;
                 }
             }
-            self.require_word("else")?;
-            let mut no = self.expr()?;
+            let mut no = if self.word("else") {
+                self.expr()?
+            } else {
+                Expr::Null
+            };
             self.require_word("end")?;
             for (condition, yes) in branches.into_iter().rev() {
                 no = Expr::Case {
@@ -702,7 +778,10 @@ impl Parser {
             }
             self.pos += 1;
             let quoted = matches!(self.peek(), Some(Token::Quoted(_)));
-            let target = self.identifier()?;
+            let mut target = self.identifier()?;
+            if target == "pg_catalog" && self.symbol('.') {
+                target = self.identifier()?;
+            }
             let target = match target.as_str() {
                 "char" if quoted => CastType::InternalChar,
                 "char" => CastType::Char,
@@ -714,14 +793,19 @@ impl Parser {
                 "regclass" => CastType::Regclass,
                 // Keep the supported name conversion atomic: a standalone
                 // reg* result would require a separate catalog wire type.
-                "regtype" | "regoperator" | "regprocedure" | "regoper" | "regproc" => {
+                "regtype" | "regnamespace" | "regoperator" | "regprocedure" | "regoper"
+                | "regproc" => {
                     if self.peek() != Some(&Token::Cast) {
                         return Err(unsupported(
                             "catalog object names require a varchar conversion",
                         ));
                     }
                     self.pos += 1;
-                    if !matches!(self.identifier()?.as_str(), "varchar" | "text") {
+                    let mut conversion = self.identifier()?;
+                    if conversion == "pg_catalog" && self.symbol('.') {
+                        conversion = self.identifier()?;
+                    }
+                    if !matches!(conversion.as_str(), "varchar" | "text") {
                         return Err(unsupported("unsupported catalog object name conversion"));
                     }
                     self.casts += 1;
@@ -730,12 +814,20 @@ impl Parser {
                     }
                     match target.as_str() {
                         "regtype" => CastType::TypeName,
+                        "regnamespace" => CastType::NamespaceName,
                         "regprocedure" => CastType::ProcedureName,
                         "regproc" => CastType::FunctionName,
                         _ => CastType::OperatorName,
                     }
                 }
-                "smallint" | "int2" => CastType::Smallint,
+                "smallint" | "int2" => {
+                    if self.symbol('[') {
+                        self.require_symbol(']')?;
+                        CastType::Int2Array
+                    } else {
+                        CastType::Smallint
+                    }
+                }
                 "int" | "integer" | "int4" => {
                     if self.symbol('[') {
                         self.require_symbol(']')?;
@@ -755,7 +847,7 @@ impl Parser {
         if self.symbol('(') {
             if !matches!(
                 path.last().map(String::as_str),
-                Some("unnest" | "pg_indexam_has_property")
+                Some("unnest" | "generate_series" | "pg_indexam_has_property")
             ) || (path.len() != 1 && !(path.len() == 2 && path[0] == "pg_catalog"))
             {
                 return Err(unsupported("unsupported catalog table function"));
@@ -971,7 +1063,37 @@ impl Parser {
             if !select.order.is_empty() || select.limit.is_some() {
                 return Err(syntax("ORDER BY/LIMIT must follow the UNION"));
             }
-            let mut arm = self.select()?;
+            let mut arm = if self.word("values") {
+                self.require_symbol('(')?;
+                let mut values = Vec::new();
+                loop {
+                    let expr = self.expr()?;
+                    if !constant(&expr) {
+                        return Err(unsupported("catalog VALUES requires constant input"));
+                    }
+                    values.push(Projection {
+                        expr,
+                        name: format!("column{}", values.len() + 1),
+                    });
+                    if !self.symbol(',') {
+                        break;
+                    }
+                }
+                self.require_symbol(')')?;
+                Select {
+                    ctes: Vec::new(),
+                    distinct: false,
+                    unions: Vec::new(),
+                    projections: values,
+                    from: scalar_relation(),
+                    joins: Vec::new(),
+                    filter: None,
+                    order: Vec::new(),
+                    limit: None,
+                }
+            } else {
+                self.select()?
+            };
             select.order = std::mem::take(&mut arm.order);
             select.limit = arm.limit.take();
             select.unions.push((all, arm));
@@ -1008,15 +1130,10 @@ impl Parser {
         } else {
             if !identity_scalar(&self.tokens[projection_start..self.pos]) && !oid_scalar(&self.tokens[projection_start..self.pos]) && !self.tokens[projection_start..self.pos].windows(2).any(|w| matches!(&w[0], Token::Word(s) if matches!(s.as_str(), "pg_get_serial_sequence" | "to_regclass" | "pg_get_expr" | "pg_get_viewdef")) && w[1] == Token::Symbol('(')) && !self.tokens[projection_start..self.pos].windows(4).any(|w| {
                 matches!(&w[0],Token::Word(s) if s=="pg_catalog") && w[1]==Token::Symbol('.')
-                && matches!(&w[2],Token::Word(s) if matches!(s.as_str(),"pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef"))
+                && matches!(&w[2],Token::Word(s) if matches!(s.as_str(),"pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef" | "pg_partition_ancestors"))
                 && w[3]==Token::Symbol('(')
             }) { return Err(unsupported("catalog scalar SELECT requires a native PG probe")); }
-            Relation {
-                function: None,
-                cte_id: None,
-                name: "__pg_scalar".into(),
-                alias: "__pg_scalar".into(),
-            }
+            scalar_relation()
         };
         let mut joins = Vec::new();
         loop {
@@ -1102,10 +1219,30 @@ impl Parser {
         })
     }
 }
+fn scalar_relation() -> Relation {
+    Relation {
+        function: None,
+        cte_id: None,
+        name: "__pg_scalar".into(),
+        alias: "__pg_scalar".into(),
+    }
+}
+
 fn label(expr: &Expr) -> String {
     match expr {
         Expr::Column(path) | Expr::Call(path, _) => path.last().unwrap().clone(),
         Expr::Cast(expr, _) | Expr::Subscript(expr, _) => label(expr),
+        Expr::ScalarSubquery(query) if query.projections.len() == 1 => {
+            query.projections[0].name.clone()
+        }
+        Expr::Case { no, .. } => {
+            let name = label(no);
+            if name == "?column?" {
+                "case".into()
+            } else {
+                name
+            }
+        }
         _ => "?column?".into(),
     }
 }
@@ -1121,9 +1258,6 @@ pub(crate) fn is_catalog_relation(name: &str) -> bool {
         name,
         "pg_user" | "pg_roles" | "pg_shadow" | "pg_auth_members"
     ) || name == "pg_opclass"
-        // Recognize the required method catalog so the bounded catalog binder
-        // rejects its unavailable provider with 0A000, rather than 42P01.
-        || name == "pg_am"
         || name == "pg_locks"
         || crate::pg_oid::SYSTEM_RELATIONS
             .iter()
@@ -1302,7 +1436,7 @@ fn oid_scalar(tokens: &[Token]) -> bool {
 }
 
 pub(crate) fn parse_shadowed(sql: &str, shadowed: &[String]) -> ParseResult<Option<Select>> {
-    let tokens = match lex(sql) {
+    let tokens = match lex_with_catalog_escapes(sql, true) {
         Ok(tokens) => tokens,
         Err(error) => {
             // Preserve engine ownership for lexical errors outside catalog SQL.
@@ -1335,7 +1469,7 @@ pub(crate) fn parse_shadowed(sql: &str, shadowed: &[String]) -> ParseResult<Opti
     });
     let scalar_catalog = tokens.windows(2).any(|w| matches!(&w[0], Token::Word(s) if matches!(s.as_str(), "pg_get_serial_sequence" | "to_regclass" | "pg_get_expr" | "pg_get_viewdef")) && w[1] == Token::Symbol('(')) || tokens.windows(4).any(|w| {
         matches!(&w[0], Token::Word(s) if s=="pg_catalog") && w[1]==Token::Symbol('.')
-        && matches!(&w[2], Token::Word(s) if matches!(s.as_str(), "pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef"))
+        && matches!(&w[2], Token::Word(s) if matches!(s.as_str(), "pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef" | "pg_partition_ancestors"))
         && w[3]==Token::Symbol('(')
     });
     let ctes = cte_reference_positions(&tokens);

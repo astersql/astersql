@@ -47,6 +47,7 @@ pub struct PgDatabaseFact {
     pub warning: Option<(&'static str, String)>,
     pub is_template: Option<bool>,
     pub allow_connections: Option<bool>,
+    pub locale: Option<PgDatabaseLocale>,
     pub roles: Arc<BTreeMap<i64, String>>,
 }
 
@@ -184,11 +185,18 @@ fn role_properties_key(oid: i64) -> kv::Key {
     )
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PgDatabaseLocale {
+    Utf8C,
+}
+
 // Missing legacy facts remain unknown until an administrator explicitly sets them.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct DatabasePolicy {
     is_template: Option<bool>,
     allow_connections: Option<bool>,
+    locale: Option<PgDatabaseLocale>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1472,6 +1480,7 @@ impl ConcreteSession {
                             },
                             is_template: policy.is_template,
                             allow_connections: policy.allow_connections,
+                            locale: policy.locale,
                             roles: role_names.clone(),
                         };
                         if fact.acl.is_some() {

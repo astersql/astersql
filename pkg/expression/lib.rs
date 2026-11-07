@@ -281,6 +281,7 @@ mod builtin_other_vec_generated_kernel;
 mod builtin_other_vec_kernel;
 #[path = "builtin_regexp.rs"]
 mod builtin_regexp_kernel;
+pub use builtin_regexp_kernel::RegexpEngine;
 #[path = "builtin_regexp_util.rs"]
 mod builtin_regexp_util_kernel;
 #[path = "builtin_registry.rs"]

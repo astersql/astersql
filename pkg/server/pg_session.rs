@@ -1024,7 +1024,7 @@ impl SessionQuery {
             };
             if tokens.get(index) == Some(&Token::Symbol('(')) {
                 index += 1;
-                // All three accepted primitives have exactly one oid input.
+                // Registered introspection functions start with an oid input.
                 let qualified = tokens.get(index).and_then(&identifier).as_deref()
                     == Some("pg_catalog")
                     && tokens.get(index + 1) == Some(&Token::Symbol('.'));
@@ -1033,7 +1033,27 @@ impl SessionQuery {
                 }
                 let oid = tokens.get(index).and_then(&identifier).as_deref() == Some("oid");
                 index += 1;
+                let inputs_match = if name.as_deref() == Some("pg_get_function_arg_default") {
+                    if tokens.get(index) == Some(&Token::Symbol(',')) {
+                        index += 1;
+                        if word(tokens.get(index), "pg_catalog")
+                            && tokens.get(index + 1) == Some(&Token::Symbol('.'))
+                        {
+                            index += 2;
+                        }
+                        let integer = tokens.get(index).and_then(&identifier).is_some_and(|kind| {
+                            matches!(kind.as_str(), "integer" | "int" | "int4")
+                        });
+                        index += 1;
+                        integer
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
                 if oid
+                    && inputs_match
                     && tokens.get(index) == Some(&Token::Symbol(')'))
                     && word(tokens.get(index + 1), "owner")
                     && word(tokens.get(index + 2), "to")

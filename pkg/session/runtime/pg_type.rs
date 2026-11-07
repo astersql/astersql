@@ -100,6 +100,7 @@ pub fn pg_type_facts(
                     warning: None,
                     is_template: None,
                     allow_connections: None,
+                    locale: None,
                     roles: names.clone(),
                 },
             )

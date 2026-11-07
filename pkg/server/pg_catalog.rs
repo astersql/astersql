@@ -152,6 +152,7 @@ fn tables_identifier(slot: usize) -> bool {
 const MAX_CATALOG_CTE_COLUMNS: usize = 24;
 const MAX_CATALOG_ROWS: usize = 16_384;
 const MAX_CATALOG_JOIN_WORK: usize = 100_000;
+const MAX_CATALOG_AGGREGATE_BYTES: usize = 1024 * 1024;
 type CteColumns = std::collections::HashMap<usize, Vec<(String, u8, usize)>>;
 type CatalogRows = std::sync::Arc<Vec<Vec<Value>>>;
 
@@ -177,8 +178,61 @@ struct Execution<'a> {
     ctes: std::cell::RefCell<std::collections::HashMap<usize, CatalogRows>>,
     materialized: std::cell::Cell<usize>,
     work: std::cell::Cell<usize>,
+    regex: astersql_expression::RegexpEngine,
+    regex_patterns: std::cell::RefCell<std::collections::HashMap<String, u64>>,
 }
 impl Execution<'_> {
+    fn regex_match(&self, value: &str, pattern: String) -> ConnResult<bool> {
+        if pattern.len() > 1024 {
+            return Err(database_identity_unavailable(
+                "catalog regex pattern is too long",
+            ));
+        }
+        // Support the portable literal, grouping, alternation, wildcard and
+        // anchor subset of PG's default ARE mode. Do not reinterpret PG-specific
+        // escapes, character classes, or embedded flags with native semantics.
+        let mut escaped = false;
+        for ch in pattern.chars() {
+            if escaped {
+                if !r"\.^$*+?()[]{}|".contains(ch) {
+                    return Err(database_identity_unavailable(
+                        "unsupported catalog regex escape",
+                    ));
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if matches!(ch, '[' | ']' | '{' | '}' | '?' | '+') {
+                return Err(database_identity_unavailable(
+                    "unsupported catalog regex syntax",
+                ));
+            }
+        }
+        if pattern.is_empty() {
+            return Ok(true);
+        }
+        let mut patterns = self.regex_patterns.borrow_mut();
+        let id = patterns.len() as u64;
+        if id >= 128 && !patterns.contains_key(&pattern) {
+            return Err(database_identity_unavailable(
+                "too many catalog regex patterns",
+            ));
+        }
+        let id = *patterns.entry(pattern.clone()).or_insert(id);
+        self.regex
+            .regexp_like_cached(id, value, &pattern, "cs", true)
+            .map(|matched| matched != 0)
+            .map_err(|error| {
+                ConnError::PgFunction(astersql_session::runtime::PgFunctionError {
+                    state: "2201B",
+                    message: error.to_string(),
+                    detail: None,
+                    hint: None,
+                    position: None,
+                })
+            })
+    }
+
     fn type_namespaces(&self) -> ConnResult<Vec<astersql_session::runtime::PgNamespaceFact>> {
         if self.type_namespaces.borrow().is_none() {
             *self.type_namespaces.borrow_mut() = Some(
@@ -540,21 +594,45 @@ impl CatalogQuery {
             standard_view_id: self.standard_view_id,
         }
     }
-    fn correlated(&self, select: &Select, row: Option<&[Value]>) -> ParseResult<Self> {
+    fn correlated(
+        &self,
+        select: &Select,
+        outer: Option<(&[Value], &Execution<'_>)>,
+    ) -> ParseResult<Self> {
         let mut query = self.nested(select.clone());
         let local = query.clone();
         visit_select_exprs(&mut query.select, &mut |expr| {
             if let Expr::Column(path) = expr {
                 // Local aliases shadow outer ones; unqualified names resolve
                 // locally first. Only unresolved names can be correlated.
-                if local.column(path).is_ok() {
+                if local.column(path).is_ok()
+                    || local.relations().any(|r| {
+                        r.function
+                            .as_ref()
+                            .is_some_and(|function| match path.as_slice() {
+                                [name] => function.columns.contains(name),
+                                [alias, name] => {
+                                    &r.alias == alias && function.columns.contains(name)
+                                }
+                                _ => false,
+                            })
+                    })
+                {
                     return Ok(());
                 }
                 if path.len() > 1 && local.relations().any(|r| r.alias == path[path.len() - 2]) {
                     return Ok(());
                 }
-                let (slot, code, flags) = self.column(path)?;
-                let value = row.map_or(Expr::Null, |row| literal(&row[slot], code));
+                let (_, code, flags) = self.column(path)?;
+                let value = match outer {
+                    None => Expr::Null,
+                    Some((row, execution)) => {
+                        let value = self.evaluate(expr, row, execution).map_err(|error| {
+                            (crate::pg_conn::sqlstate(&error), error.to_string())
+                        })?;
+                        literal(&value, code)
+                    }
+                };
                 *expr = Expr::TypedLiteral(Box::new(value), code, flags);
             }
             Ok(())
@@ -754,15 +832,24 @@ impl CatalogQuery {
         let mut aliases = std::collections::HashSet::new();
         for (index, relation) in self.relations().enumerate() {
             if let Some(function) = &relation.function {
-                if index == 0 {
+                if index == 0 && relation.name != "generate_series" {
                     return Err((
                         "0A000",
                         "catalog table functions require a left source".into(),
                     ));
                 }
                 let mut scope = self.clone();
-                scope.select.joins.truncate(index - 1);
+                scope.select.joins.truncate(index.saturating_sub(1));
+                if index == 0 {
+                    scope.select.from.function = None;
+                }
                 scope.expr_type(&function.expr)?;
+                if index != 0 && relation.name == "generate_series" {
+                    return Err((
+                        "0A000",
+                        "catalog generate_series requires a base source".into(),
+                    ));
+                }
                 if function.ordinality && relation.name != "unnest" {
                     return Err(("0A000", "ordinality requires unnest".into()));
                 }
@@ -808,12 +895,17 @@ impl CatalogQuery {
                         | "pg_foreign_data_wrapper"
                         | "pg_collation"
                         | "pg_opfamily"
+                        | "pg_am"
                         | "pg_amop"
                         | "pg_amproc"
                         | "pg_policy"
                         | "pg_trigger"
                         | "pg_rewrite"
                         | "pg_inherits"
+                        | "pg_statistic_ext"
+                        | "pg_publication"
+                        | "pg_publication_rel"
+                        | "pg_publication_namespace"
                         | "pg_opclass"
                 )
             {
@@ -824,12 +916,15 @@ impl CatalogQuery {
             }
         }
         for (index, join) in self.select.joins.iter().enumerate() {
-            reject_projection_unnest(&join.on)?;
+            reject_nested_catalog_srf(&join.on)?;
             // ON binds only to the accumulated left side and this right side.
             // Later aliases must not accidentally read uninitialized row slots.
             let mut scope = self.clone();
             scope.select.joins.truncate(index + 1);
-            if contains_age(&join.on) || scope.expr_type(&join.on)?.0 != 1 {
+            if has_aggregate(&join.on)
+                || contains_age(&join.on)
+                || scope.expr_type(&join.on)?.0 != 1
+            {
                 return Err((
                     "0A000",
                     "catalog JOIN must be a predicate without age".into(),
@@ -844,34 +939,40 @@ impl CatalogQuery {
                 ));
             }
             if let Expr::Call(path, args) = &projection.expr {
-                if path.last().is_some_and(|name| name == "unnest") {
+                if matches!(
+                    path.last().map(String::as_str),
+                    Some("unnest" | "pg_partition_ancestors")
+                ) {
                     for arg in args {
-                        reject_projection_unnest(arg)?;
+                        reject_nested_catalog_srf(arg)?;
                     }
                 } else {
-                    reject_projection_unnest(&projection.expr)?;
+                    reject_nested_catalog_srf(&projection.expr)?;
                 }
             } else {
-                reject_projection_unnest(&projection.expr)?;
+                reject_nested_catalog_srf(&projection.expr)?;
             }
             self.expr_type(&projection.expr)?;
         }
         if let Some(filter) = &self.select.filter {
-            reject_projection_unnest(filter)?;
+            reject_nested_catalog_srf(filter)?;
             if contains_age(filter) {
                 return Err((
                     "0A000",
                     "native transaction age is only available for ordering".into(),
                 ));
             }
-            if self.expr_type(filter)?.0 != 1 {
+            if has_aggregate(filter) || self.expr_type(filter)?.0 != 1 {
                 return Err(("0A000", "catalog WHERE must be a predicate".into()));
             }
         }
         for order in &self.select.order {
             let expr = self.order_expr(&order.expr)?;
-            reject_projection_unnest(expr)?;
+            reject_nested_catalog_srf(expr)?;
             self.expr_type(expr)?;
+            if has_aggregate(expr) {
+                return Err(("0A000", "catalog aggregate ordering is unsupported".into()));
+            }
             if (self.select.distinct || !self.select.unions.is_empty())
                 && !self.select.projections.iter().any(|p| &p.expr == expr)
             {
@@ -967,6 +1068,9 @@ impl CatalogQuery {
             let field = if let Some(function) = &relation.function {
                 let mut scope = self.clone();
                 scope.select.joins.truncate(index.saturating_sub(1));
+                if index == 0 {
+                    scope.select.from.function = None;
+                }
                 let mut matches = function
                     .columns
                     .iter()
@@ -1127,6 +1231,16 @@ impl CatalogQuery {
                     ("pg_database", "datname") => {
                         Some((1, crate::pg_result::CatalogColumnType::Name as u8, 0))
                     }
+                    ("pg_database", "encoding") => Some((10, 3, 0)),
+                    ("pg_database", "datlocprovider") => Some((
+                        11,
+                        crate::pg_result::CatalogColumnType::InternalChar as u8,
+                        0,
+                    )),
+                    ("pg_database", "datcollate") => Some((12, 253, 0)),
+                    ("pg_database", "datctype") => Some((13, 253, 0)),
+                    ("pg_database", "datlocale") => Some((14, 253, 0)),
+                    ("pg_database", "daticurules") => Some((15, 253, 0)),
                     ("pg_database", "datistemplate") => Some((3, 1, boolean)),
                     ("pg_database", "datallowconn") => Some((4, 1, boolean)),
                     ("pg_database", "datdba") => Some((5, crate::pg_oid::OID_TYPE, 0)),
@@ -1269,12 +1383,76 @@ impl CatalogQuery {
             format!("unsupported catalog column {}", path.join(".")),
         ))
     }
+    fn oid_literal_pair(&self, left: &Expr, right: &Expr) -> ParseResult<Option<(bool, i64)>> {
+        let (is_left, literal, operand) = match (left, right) {
+            (Expr::Text(literal), operand) => (true, literal, operand),
+            (operand, Expr::Text(literal)) => (false, literal, operand),
+            _ => return Ok(None),
+        };
+        if !matches!(
+            self.expr_type(operand)?.0,
+            crate::pg_oid::OID_TYPE | crate::pg_oid::REGCLASS_TYPE
+        ) {
+            return Ok(None);
+        }
+        literal
+            .trim()
+            .parse::<u32>()
+            .map(|oid| Some((is_left, i64::from(oid))))
+            .map_err(|_| ("22P02", "invalid input syntax for catalog OID".into()))
+    }
+
+    fn oid_array_literal(
+        &self,
+        left: &Expr,
+        right: &Expr,
+    ) -> ParseResult<Option<(bool, Vec<Value>)>> {
+        let (left, literal, operand) = match (left, right) {
+            (Expr::Text(literal), operand) => (true, literal, operand),
+            (operand, Expr::Text(literal)) => (false, literal, operand),
+            _ => return Ok(None),
+        };
+        if self.expr_type(operand)?.0 != crate::pg_result::CatalogColumnType::OidArray as u8 {
+            return Ok(None);
+        }
+        let invalid = |_| ("22P02", "invalid input syntax for catalog OID array".into());
+        let values = crate::pg_result::catalog_array_items(literal).map_err(invalid)?;
+        let mut result = Vec::new();
+        for item in values {
+            result.push(match item {
+                Some(text) => Value::Signed(i64::from(text.parse::<u32>().map_err(|_| {
+                    ("22P02", "invalid input syntax for catalog OID array".into())
+                })?)),
+                None => Value::Null,
+            });
+        }
+        Ok(Some((left, result)))
+    }
     fn expr_type(&self, expr: &Expr) -> ParseResult<(u8, usize)> {
         match expr {
             Expr::Column(path) => self.column(path).map(|(_, code, flags)| (code, flags)),
             Expr::Parameter(index) => catalog_parameter_type(self.parameter_oids[*index]),
             Expr::Null | Expr::Text(_) => Ok((253, 0)),
             Expr::TypedLiteral(_, code, flags) => Ok((*code, *flags)),
+            Expr::ArraySubquery(select) => {
+                let mut query = self.correlated(select, None)?;
+                query.bind()?;
+                if query.select.projections.len() != 1
+                    || !textual_type(query.expr_type(&query.select.projections[0].expr)?.0)
+                {
+                    return Err(("0A000", "catalog ARRAY requires one text column".into()));
+                }
+                let element = query.expr_type(&query.select.projections[0].expr)?.0;
+                use crate::pg_result::CatalogColumnType::{Name, NameArray, TextArray};
+                Ok((
+                    if element == Name as u8 {
+                        NameArray
+                    } else {
+                        TextArray
+                    } as u8,
+                    0,
+                ))
+            }
             Expr::ScalarSubquery(select) => {
                 let mut query = self.correlated(select, None)?;
                 query.bind()?;
@@ -1284,8 +1462,14 @@ impl CatalogQuery {
                 query.expr_type(&query.select.projections[0].expr)
             }
             Expr::Any(value, input) => {
-                let element = numeric_array_element(self.expr_type(input)?.0)
-                    .ok_or_else(|| ("0A000", "ANY requires a numeric catalog array".into()))?;
+                let code = self.expr_type(input)?.0;
+                use crate::pg_result::CatalogColumnType::{InternalChar, InternalCharArray};
+                let element = if code == InternalCharArray as u8 {
+                    InternalChar as u8
+                } else {
+                    numeric_array_element(code)
+                        .ok_or_else(|| ("0A000", "unsupported catalog ANY array type".into()))?
+                };
                 self.expr_type(&Expr::Equal(
                     value.clone(),
                     Box::new(Expr::TypedLiteral(Box::new(Expr::Null), element, 0)),
@@ -1373,7 +1557,7 @@ impl CatalogQuery {
                         "boolean to bigint catalog casts are unsupported".into(),
                     ));
                 }
-                if *target == CastType::IntArray
+                if matches!(target, CastType::IntArray | CastType::Int2Array)
                     && !matches!(**inner, Expr::Null)
                     && numeric_array_element(code).is_none()
                 {
@@ -1383,6 +1567,7 @@ impl CatalogQuery {
                     target,
                     CastType::OperatorName
                         | CastType::TypeName
+                        | CastType::NamespaceName
                         | CastType::ProcedureName
                         | CastType::FunctionName
                 ) && !matches!(**inner, Expr::Null)
@@ -1411,9 +1596,11 @@ impl CatalogQuery {
                         // The only supported regoper value is zero, displayed as '-'.
                         CastType::OperatorName
                         | CastType::TypeName
+                        | CastType::NamespaceName
                         | CastType::ProcedureName
                         | CastType::FunctionName => 253,
                         CastType::IntArray => crate::pg_result::CatalogColumnType::Int4Array as u8,
+                        CastType::Int2Array => crate::pg_result::CatalogColumnType::Int2Array as u8,
                     },
                     if *target == CastType::Boolean {
                         astersql_parser_mysql::r#type::IsBooleanFlag
@@ -1526,15 +1713,81 @@ impl CatalogQuery {
                     ("current_schema", []) if self.select.from.name == "pg_namespace" => {
                         Ok((crate::pg_result::CatalogColumnType::Name as u8, 0))
                     }
+                    ("pg_partition_ancestors", [arg])
+                        if matches!(arg, Expr::Null | Expr::Text(_))
+                            || numeric_type(self.expr_type(arg)?.0) =>
+                    {
+                        Ok((crate::pg_oid::REGCLASS_TYPE, 0))
+                    }
+                    ("pg_relation_is_publishable" | "pg_get_statisticsobjdef_columns", [arg])
+                        if matches!(arg, Expr::Null | Expr::Text(_))
+                            || numeric_type(self.expr_type(arg)?.0) =>
+                    {
+                        Ok(if name == "pg_relation_is_publishable" {
+                            (1, astersql_parser_mysql::r#type::IsBooleanFlag)
+                        } else {
+                            (253, 0)
+                        })
+                    }
+                    ("generate_series", [start, end])
+                        if [start, end].iter().all(|arg| {
+                            matches!(arg, Expr::Null)
+                                || self
+                                    .expr_type(arg)
+                                    .is_ok_and(|(code, _)| numeric_type(code))
+                        }) =>
+                    {
+                        Ok((3, 0))
+                    }
+                    ("string_agg", [input, delimiter])
+                        if !has_aggregate(input)
+                            && !has_aggregate(delimiter)
+                            && textual_type(self.expr_type(input)?.0)
+                            && textual_type(self.expr_type(delimiter)?.0) =>
+                    {
+                        Ok((253, 0))
+                    }
+                    ("array_upper", [array, dimension])
+                        if numeric_array_element(self.expr_type(array)?.0).is_some()
+                            && numeric_type(self.expr_type(dimension)?.0) =>
+                    {
+                        Ok((3, 0))
+                    }
+                    ("pg_encoding_to_char", [arg])
+                        if self.expr_type(arg)?.0 == 3
+                            || matches!(arg, Expr::Integer(_) | Expr::Null) =>
+                    {
+                        Ok((crate::pg_result::CatalogColumnType::Name as u8, 0))
+                    }
+                    ("array_length", [array, dimension])
+                        if catalog_text_array(self.expr_type(array)?.0)
+                            && numeric_type(self.expr_type(dimension)?.0) =>
+                    {
+                        Ok((3, 0))
+                    }
+                    ("array_to_string", [array, delimiter])
+                        if catalog_text_array(self.expr_type(array)?.0)
+                            && textual_type(self.expr_type(delimiter)?.0) =>
+                    {
+                        Ok((253, 0))
+                    }
                     ("pg_get_userbyid", [arg])
                         if matches!(arg, Expr::Null) || numeric_type(self.expr_type(arg)?.0) =>
                     {
                         Ok((crate::pg_result::CatalogColumnType::Name as u8, 0))
                     }
+                    ("pg_get_function_arg_default", [oid, index])
+                        if (matches!(oid, Expr::Null) || numeric_type(self.expr_type(oid)?.0))
+                            && (matches!(index, Expr::Null)
+                                || numeric_type(self.expr_type(index)?.0)) =>
+                    {
+                        Ok((253, 0))
+                    }
                     (name, [oid])
-                        if FUNCTION_INTROSPECTION
-                            .iter()
-                            .any(|function| function.name == name)
+                        if name != "pg_get_function_arg_default"
+                            && FUNCTION_INTROSPECTION
+                                .iter()
+                                .any(|function| function.name == name)
                             && (matches!(oid, Expr::Null)
                                 || numeric_type(self.expr_type(oid)?.0)) =>
                     {
@@ -1619,9 +1872,23 @@ impl CatalogQuery {
                     _ => Err(("0A000", "unsupported catalog function or arguments".into())),
                 }
             }
+            Expr::Regex(value, pattern) => {
+                for input in [value, pattern] {
+                    if !matches!(**input, Expr::Null) && !textual_type(self.expr_type(input)?.0) {
+                        return Err(("0A000", "catalog regex requires text".into()));
+                    }
+                }
+                Ok((1, astersql_parser_mysql::r#type::IsBooleanFlag))
+            }
             Expr::Equal(left, right) | Expr::Compare(left, _, right) => {
                 let left_type = self.expr_type(left)?.0;
                 let right_type = self.expr_type(right)?.0;
+                if matches!(expr, Expr::Equal(_, _))
+                    && (self.oid_literal_pair(left, right)?.is_some()
+                        || self.oid_array_literal(left, right)?.is_some())
+                {
+                    return Ok((1, astersql_parser_mysql::r#type::IsBooleanFlag));
+                }
                 if !matches!(**left, Expr::Null)
                     && !matches!(**right, Expr::Null)
                     && left_type != right_type
@@ -1773,6 +2040,9 @@ impl CatalogQuery {
                 .projections
                 .iter()
                 .map(|projection| {
+                    if !self.select.unions.is_empty() {
+                        return None;
+                    }
                     let Expr::Column(path) = &projection.expr else {
                         return None;
                     };
@@ -1907,6 +2177,8 @@ impl CatalogQuery {
                         ("pg_attribute", 6) => 12,
                         ("pg_attribute", 9) => 15,
                         ("pg_attribute", 12) => 13,
+                        ("pg_attribute", 15) => 19,
+                        ("pg_type", 21) => 30,
                         ("pg_attrdef", 0) => 2,
                         ("pg_attrdef", 1) => 3,
                         ("pg_attrdef", 2) => 4,
@@ -1930,7 +2202,25 @@ impl CatalogQuery {
                         ("pg_class", 3) => 18,
                         ("pg_class", 11) => 6,
                         ("pg_class", 13) => 32,
+                        ("pg_database", 10) => 4,
+                        ("pg_database", 11) => 5,
+                        ("pg_database", slot @ 12..=15) => (slot + 1) as i16,
+                        ("pg_am", slot @ 0..=3) => (slot + 1) as i16,
+                        (
+                            "pg_inherits"
+                            | "pg_statistic_ext"
+                            | "pg_publication"
+                            | "pg_publication_rel"
+                            | "pg_publication_namespace",
+                            slot,
+                        ) => (slot + 1) as i16,
                         ("pg_class", 14) => 9,
+                        ("pg_class", 15) => 8,
+                        ("pg_class", 7) => 17,
+                        ("pg_class", 8) => 28,
+                        ("pg_class", slot @ 16..=25) => {
+                            [20, 15, 21, 22, 24, 25, 14, 5, 27, 33][slot - 16]
+                        }
                         ("pg_foreign_data_wrapper", slot) if slot <= 6 => (slot + 1) as i16,
                         ("pg_foreign_server", slot) if slot <= 7 => (slot + 1) as i16,
                         ("pg_foreign_table", slot) if slot <= 2 => (slot + 1) as i16,
@@ -1968,6 +2258,9 @@ impl CatalogQuery {
                 .projections
                 .iter()
                 .map(|projection| {
+                    if !self.select.unions.is_empty() {
+                        return None;
+                    }
                     let Expr::Column(path) = &projection.expr else {
                         return None;
                     };
@@ -2047,6 +2340,8 @@ impl CatalogQuery {
             ctes: Default::default(),
             materialized: std::cell::Cell::new(0),
             work: std::cell::Cell::new(0),
+            regex: astersql_expression::RegexpEngine::with_constants(false, true, true),
+            regex_patterns: Default::default(),
         };
         let rows = self.execute_select(&mut execution, true)?;
         #[cfg(test)]
@@ -2154,30 +2449,67 @@ impl CatalogQuery {
     }
     // Restrict database/namespace/relation owner lookups before JOIN reads their owner.
     // Unrelated legacy objects must not reject an explicitly selected object.
-    // Only a base-relation name equality (or an AND conjunct) is safe here;
+    // Only a base-relation identity equality (or an AND conjunct) is safe here;
     // keep the full WHERE evaluation after joins, including NULL-extension.
-    fn owner_object_name_filter<'a>(&self, expr: &'a Expr) -> Option<&'a Expr> {
-        let name = |expr: &Expr| {
+    fn base_identity_filter<'a>(&self, expr: &'a Expr) -> Option<&'a Expr> {
+        let identity = |expr: &Expr| {
             matches!(expr, Expr::Column(path)
-            if self.column(path).is_ok_and(|column| column.0 == 1))
+            if self.column(path).is_ok_and(|(slot, code, _)| {
+                slot == 1 || (slot == 0 && code == crate::pg_oid::OID_TYPE)
+            }))
         };
         let literal = |expr: &Expr| match expr {
-            Expr::Text(_) | Expr::Null => true,
-            Expr::TypedLiteral(inner, _, _) => matches!(inner.as_ref(), Expr::Text(_) | Expr::Null),
+            Expr::Text(_) | Expr::Integer(_) | Expr::Null => true,
+            Expr::TypedLiteral(inner, _, _) => matches!(
+                inner.as_ref(),
+                Expr::Text(_) | Expr::Integer(_) | Expr::Null
+            ),
             _ => false,
         };
         match expr {
             Expr::Equal(left, right)
-                if (name(left) && literal(right)) || (literal(left) && name(right)) =>
+                if (identity(left) && literal(right)) || (literal(left) && identity(right)) =>
             {
                 Some(expr)
             }
+            Expr::Regex(left, right) if identity(left) && literal(right) => Some(expr),
             Expr::And(left, right) => self
-                .owner_object_name_filter(left)
-                .or_else(|| self.owner_object_name_filter(right)),
+                .base_identity_filter(left)
+                .or_else(|| self.base_identity_filter(right)),
             _ => None,
         }
     }
+    fn series_rows(
+        &self,
+        scope: &Self,
+        expr: &Expr,
+        row: &[Value],
+        execution: &Execution<'_>,
+    ) -> ConnResult<Vec<Vec<Value>>> {
+        let Expr::Call(_, args) = expr else {
+            unreachable!("validated series")
+        };
+        let (Value::Signed(start), Value::Signed(end)) = (
+            scope.evaluate(&args[0], row, execution)?,
+            scope.evaluate(&args[1], row, execution)?,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let start = i32::try_from(start).map_err(|_| ConnError::UnsupportedCommand(0))?;
+        let end = i32::try_from(end).map_err(|_| ConnError::UnsupportedCommand(0))?;
+        let mut rows = Vec::new();
+        for value in start..=end {
+            execution.comparison()?;
+            if rows.len() >= MAX_CATALOG_ROWS {
+                return Err(catalog_row_limit());
+            }
+            let mut generated = vec![Value::Null; CATALOG_ROW_WIDTH];
+            generated[0] = Value::Signed(i64::from(value));
+            rows.push(generated);
+        }
+        Ok(rows)
+    }
+
     fn execute_rows(
         &self,
         execution: &Execution<'_>,
@@ -2213,7 +2545,14 @@ impl CatalogQuery {
                 providers.push(execution.providers.borrow()[&relation.name].clone());
             }
         }
-        let mut rows = (*providers[0]).clone();
+        let mut rows = if let Some(function) = &self.select.from.function {
+            let mut scope = self.clone();
+            scope.select.joins.clear();
+            scope.select.from.function = None;
+            self.series_rows(&scope, &function.expr, &[], execution)?
+        } else {
+            providers[0].as_ref().clone()
+        };
         if matches!(
             self.select.from.name.as_str(),
             "pg_database" | "pg_namespace" | "pg_class" | "pg_type" | "pg_proc"
@@ -2224,7 +2563,7 @@ impl CatalogQuery {
                 .select
                 .filter
                 .as_ref()
-                .and_then(|e| self.owner_object_name_filter(e))
+                .and_then(|e| self.base_identity_filter(e))
             {
                 let mut selected = Vec::new();
                 for row in rows {
@@ -3340,6 +3679,22 @@ impl CatalogQuery {
             // policies, triggers and rewrite rules) have no native PG object
             // identity or definition. MySQL collations are not PG collations.
             "pg_inherits" | "pg_aggregate" => Vec::new(),
+            // Neither the PG DDL adapter nor the shared model can create these
+            // objects. Their relation definitions still supply typed empty results.
+            "pg_statistic_ext"
+            | "pg_publication"
+            | "pg_publication_rel"
+            | "pg_publication_namespace" => Vec::new(),
+            "pg_am" => vec![
+                // pg_am.dat in PostgreSQL 18 defines the adapter's supported
+                // logical table method. No other method is inferred from native storage.
+                vec![
+                    Value::Signed(HEAP_ACCESS_METHOD),
+                    Value::Text("heap".into()),
+                    Value::Null,
+                    Value::Text("t".into()),
+                ],
+            ],
             "pg_amop" | "pg_amproc" => {
                 // Internal integer index class IDs do not supply the required
                 // family/operator/procedure/type membership facts. An empty
@@ -3358,13 +3713,48 @@ impl CatalogQuery {
                 ));
             }
             "pg_collation" => {
-                // PostgreSQL requires built-in collations even without user
-                // objects. Native MySQL IDs do not prove PG provider, locale or
-                // comparison semantics; NULL attributes cannot replace those
-                // missing facts. Refuse before filters/joins/LIMIT can hide them.
-                return Err(database_identity_unavailable(
-                    "PostgreSQL collation provider, locale and comparison semantics are unavailable",
-                ));
+                let id = snapshot
+                    .and_then(|snapshot| {
+                        snapshot.SchemaByName(&astersql_infoschema::CiString::new(database))
+                    })
+                    .map(|schema| schema.id);
+                if !execution
+                    .database_facts()?
+                    .iter()
+                    .any(|fact| Some(fact.id) == id && fact.locale.is_some())
+                {
+                    return Err(database_identity_unavailable(
+                        "PostgreSQL collation provider, locale and comparison semantics are unavailable",
+                    ));
+                }
+                let owner = execution
+                    .type_namespaces()?
+                    .iter()
+                    .find(|ns| ns.name == "pg_catalog")
+                    .and_then(|ns| ns.owner);
+                [
+                    (100, "default", "d", None),
+                    (950, "C", "c", Some("C")),
+                    (951, "POSIX", "c", Some("POSIX")),
+                ]
+                .into_iter()
+                .map(|(oid, name, provider, locale)| {
+                    let locale = locale.map_or(Value::Null, |s| Value::Text(s.into()));
+                    vec![
+                        Value::Signed(oid),
+                        Value::Null,
+                        Value::Text(name.into()),
+                        locale.clone(),
+                        locale,
+                        owner.map_or(Value::Null, Value::Signed),
+                        Value::Signed(11),
+                        Value::Text(provider.into()),
+                        Value::Text("true".into()),
+                        Value::Signed(-1),
+                        Value::Null,
+                    ]
+                })
+                .collect()
             }
             "pg_rewrite" => {
                 // A stored view definition does not provide a PG rule identity or
@@ -3524,7 +3914,7 @@ impl CatalogQuery {
                                     "PostgreSQL database identity is unavailable",
                                 )
                             })?;
-                            Ok(vec![
+                            let mut row = vec![
                                 Value::Signed(oid),
                                 Value::Text(schema.name.original.clone()),
                                 Value::Null,
@@ -3546,7 +3936,21 @@ impl CatalogQuery {
                                 // nullable bigint state_number, never a native TSO.
                                 Value::Null,
                                 Value::Null,
-                            ])
+                            ];
+                            if matches!(
+                                facts.get(&schema.id).and_then(|f| f.locale),
+                                Some(astersql_session::runtime::PgDatabaseLocale::Utf8C)
+                            ) {
+                                row.extend([
+                                    Value::Signed(6),
+                                    Value::Text("c".into()),
+                                    Value::Text("C".into()),
+                                    Value::Text("C".into()),
+                                    Value::Null,
+                                    Value::Null,
+                                ]);
+                            }
+                            Ok(row)
                         })
                         .collect::<ConnResult<Vec<_>>>()?
                 }
@@ -3788,6 +4192,18 @@ impl CatalogQuery {
                 let slot = self.column(path).expect("validated column").0;
                 let local = slot % CATALOG_ROW_WIDTH;
                 let base = slot - local;
+                if local == 15
+                    && row[base] != Value::Null
+                    && row[slot] == Value::Null
+                    && self
+                        .relations()
+                        .nth(slot / CATALOG_ROW_WIDTH)
+                        .is_some_and(|r| r.name == "pg_attribute")
+                {
+                    return Err(database_identity_unavailable(
+                        "PostgreSQL column collation is unavailable",
+                    ));
+                }
                 if let Some(relation) = self.relations().nth(slot / CATALOG_ROW_WIDTH) {
                     if matches!(relation.name.as_str(), "pg_user" | "pg_roles")
                         && row[base] != Value::Null
@@ -3994,6 +4410,18 @@ impl CatalogQuery {
                     .relations()
                     .nth(slot / CATALOG_ROW_WIDTH)
                     .is_some_and(|r| r.name == "pg_database")
+                    && (10..=15).contains(&local)
+                    && row[base] != Value::Null
+                    && row[base + 10] == Value::Null
+                {
+                    return Err(database_identity_unavailable(
+                        "PostgreSQL database locale is unavailable",
+                    ));
+                }
+                if self
+                    .relations()
+                    .nth(slot / CATALOG_ROW_WIDTH)
+                    .is_some_and(|r| r.name == "pg_database")
                     && local == 6
                     && row[base] != Value::Null
                 {
@@ -4181,6 +4609,20 @@ impl CatalogQuery {
                     .is_some_and(|r| r.name == "pg_class")
                 {
                     let local = slot % CATALOG_ROW_WIDTH;
+                    if local == 15 && row[slot - local] != Value::Null && row[slot] == Value::Null {
+                        return Err(database_identity_unavailable(
+                            "PostgreSQL access method is unavailable",
+                        ));
+                    }
+                    if matches!(local, 7 | 8 | 16..=25)
+                        && row[slot - local] != Value::Null
+                        && (row[slot - local + 15] == Value::Null
+                            || (local != 25 && row[slot] == Value::Null))
+                    {
+                        return Err(database_identity_unavailable(
+                            "PostgreSQL relation detail is unavailable",
+                        ));
+                    }
                     if local == 3 && row[slot] == Value::Text("?".into()) {
                         return Err(database_identity_unavailable(
                             "native physical partition is not a PostgreSQL partitioned relation",
@@ -4270,12 +4712,25 @@ impl CatalogQuery {
             }
             Expr::ArrayAgg(_, _) => return Err(ConnError::UnsupportedCommand(0)),
             Expr::Any(value, input) => {
+                let code = self.expr_type(input).expect("validated ANY array").0;
                 let value = evaluate(value)?;
                 let input = evaluate(input)?;
                 if input == Value::Null {
                     return Ok(Value::Null);
                 }
-                let values = numeric_array_values(&input)?;
+                let values = if code == crate::pg_result::CatalogColumnType::InternalCharArray as u8
+                {
+                    let Value::Text(text) = input else {
+                        unreachable!("validated char array")
+                    };
+                    crate::pg_result::catalog_array_items(&text)
+                        .map_err(|error| ConnError::Session(error.to_string()))?
+                        .into_iter()
+                        .map(|item| item.map_or(Value::Null, Value::Text))
+                        .collect()
+                } else {
+                    numeric_array_values(&input)?
+                };
                 let mut unknown = false;
                 for element in values {
                     execution.comparison()?;
@@ -4306,10 +4761,33 @@ impl CatalogQuery {
                 }
                 Value::Text(array_text(values.into_iter()))
             }
+            Expr::ArraySubquery(select) => {
+                let query = self.correlated(select, Some((row, execution))).map_err(
+                    |(state, message)| {
+                        ConnError::PgFunction(astersql_session::runtime::PgFunctionError {
+                            state,
+                            message,
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        })
+                    },
+                )?;
+                let rows = query.execute_select(execution, false)?;
+                Value::Text(array_text(rows.into_iter().map(|mut row| row.remove(0))))
+            }
             Expr::ScalarSubquery(select) => {
-                let query = self
-                    .correlated(select, Some(row))
-                    .map_err(|(_, message)| ConnError::Session(message))?;
+                let query = self.correlated(select, Some((row, execution))).map_err(
+                    |(state, message)| {
+                        ConnError::PgFunction(astersql_session::runtime::PgFunctionError {
+                            state,
+                            message,
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        })
+                    },
+                )?;
                 let rows = query.execute_select(execution, false)?;
                 if rows.len() > 1 {
                     return Err(ConnError::PgFunction(
@@ -4336,18 +4814,37 @@ impl CatalogQuery {
             Expr::Cast(inner, target) => match (evaluate(inner)?, target) {
                 (Value::Null, _) => Value::Null,
                 (Value::Text(s), CastType::Boolean) => Value::Text(s),
-                (Value::Text(s), CastType::IntArray) => {
+                (Value::Text(s), CastType::IntArray | CastType::Int2Array) => {
                     let values = numeric_array_values(&Value::Text(s))?;
                     for value in &values {
                         if let Value::Signed(n) = value {
-                            i32::try_from(*n).map_err(|_| {
-                                ConnError::Session("PG int[] conversion out of range".into())
-                            })?;
+                            if if *target == CastType::Int2Array {
+                                i16::try_from(*n).is_err()
+                            } else {
+                                i32::try_from(*n).is_err()
+                            } {
+                                return Err(ConnError::Session(
+                                    "PG integer array conversion out of range".into(),
+                                ));
+                            }
                         }
                     }
                     Value::Text(array_text(values.into_iter()))
                 }
                 (Value::Text(s), CastType::Char) => Value::Text(s.chars().take(1).collect()),
+                (Value::Signed(oid), CastType::NamespaceName) => {
+                    let namespaces = execution.type_namespaces()?;
+                    let name = namespaces.iter().find(|ns| {
+                        if ns.name == "pg_catalog" {
+                            oid == 11
+                        } else {
+                            namespace_oid(ns.id).is_ok_and(|id| id == oid)
+                        }
+                    });
+                    Value::Text(
+                        name.map_or_else(|| oid.to_string(), |ns| crate::pg_oid::quoted(&ns.name)),
+                    )
+                }
                 (Value::Signed(oid), CastType::TypeName) => {
                     Value::Text(format_column_type(oid, None)?)
                 }
@@ -4366,7 +4863,7 @@ impl CatalogQuery {
                         .iter()
                         .find(|f| f.oid == oid)
                         .ok_or(ConnError::UnsupportedCommand(0))?;
-                    Value::Text(format!("{}(oid)", function.name))
+                    Value::Text(format!("{}({})", function.name, function.arguments))
                 }
                 (Value::Signed(0), CastType::OperatorName) => Value::Text("-".into()),
                 (Value::Signed(_), CastType::OperatorName) => {
@@ -5173,12 +5670,92 @@ impl CatalogQuery {
                     .current_schema
                     .as_ref()
                     .map_or(Value::Null, |s| Value::Text(s.clone())),
+                "pg_get_statisticsobjdef_columns" => {
+                    // A missing extended statistics object has no definition.
+                    evaluate(&Expr::Cast(Box::new(args[0].clone()), CastType::Oid))?;
+                    Value::Null
+                }
+                "pg_relation_is_publishable" => {
+                    let arg = Expr::Cast(Box::new(args[0].clone()), CastType::Regclass);
+                    let Value::Signed(oid) = evaluate(&arg)? else {
+                        return Ok(Value::Null);
+                    };
+                    let snapshot = snapshot.ok_or(ConnError::UnsupportedCommand(0))?;
+                    Value::Text(
+                        class_rows(snapshot, database)?
+                            .iter()
+                            .any(|row| {
+                                row[0] == Value::Signed(oid)
+                                    && row[2] != Value::Signed(11)
+                                    && row[3] == Value::Text("r".into())
+                                    && row[7] == Value::Text("p".into())
+                                    && row[15] == Value::Signed(HEAP_ACCESS_METHOD)
+                            })
+                            .to_string(),
+                    )
+                }
+                "array_upper" => {
+                    let array = evaluate(&args[0])?;
+                    let dimension = evaluate(&args[1])?;
+                    let length = numeric_array_values(&array)?.len();
+                    if length == 0 || dimension != Value::Signed(1) {
+                        Value::Null
+                    } else {
+                        let input = match &args[0] {
+                            Expr::Cast(input, CastType::Int2Array | CastType::IntArray) => {
+                                input.as_ref()
+                            }
+                            input => input,
+                        };
+                        let code = self.expr_type(input).expect("validated array").0;
+                        use crate::pg_result::CatalogColumnType::{Int2Vector, OidVector};
+                        Value::Signed(
+                            length as i64
+                                - i64::from(code == Int2Vector as u8 || code == OidVector as u8),
+                        )
+                    }
+                }
+                "pg_encoding_to_char" => match evaluate(&args[0])? {
+                    Value::Null => Value::Null,
+                    Value::Signed(6) => Value::Text("UTF8".into()),
+                    _ => {
+                        return Err(database_identity_unavailable(
+                            "unsupported PostgreSQL encoding",
+                        ));
+                    }
+                },
+                "array_length" | "array_to_string" => {
+                    match (evaluate(&args[0])?, evaluate(&args[1])?) {
+                        (Value::Null, _) | (_, Value::Null) => Value::Null,
+                        (Value::Text(text), argument) => {
+                            let values = crate::pg_result::catalog_array_items(&text)
+                                .map_err(|error| ConnError::Session(error.to_string()))?;
+                            match argument {
+                                Value::Signed(1) if !values.is_empty() => {
+                                    Value::Signed(values.len() as i64)
+                                }
+                                Value::Signed(_) => Value::Null,
+                                Value::Text(delimiter) => Value::Text(
+                                    values
+                                        .into_iter()
+                                        .flatten()
+                                        .collect::<Vec<_>>()
+                                        .join(&delimiter),
+                                ),
+                                _ => unreachable!("validated array function argument"),
+                            }
+                        }
+                        _ => unreachable!("validated catalog array"),
+                    }
+                }
                 "pg_get_userbyid" => match evaluate(&args[0])? {
                     Value::Null => Value::Null,
                     Value::Signed(oid) => execution.role_name(oid)?,
                     _ => unreachable!("validated role OID"),
                 },
                 "pg_get_function_arguments"
+                | "pg_get_function_identity_arguments"
+                | "pg_get_function_arg_default"
                 | "pg_get_function_result"
                 | "pg_get_function_sqlbody" => {
                     let functions = astersql_session::runtime::pg_function_facts(
@@ -5224,7 +5801,13 @@ impl CatalogQuery {
                         .find(|function| function.oid == oid)
                         .ok_or(ConnError::UnsupportedCommand(0))?;
                     match path.last().unwrap().as_str() {
-                        "pg_get_function_arguments" => Value::Text(function.arguments.into()),
+                        "pg_get_function_arguments" | "pg_get_function_identity_arguments" => {
+                            Value::Text(function.arguments.into())
+                        }
+                        "pg_get_function_arg_default" => {
+                            evaluate(&args[1])?;
+                            Value::Null
+                        }
                         "pg_get_function_result" => Value::Text(function.result.into()),
                         // Native PG adapter primitives have no SQL-language body.
                         _ => Value::Null,
@@ -5483,10 +6066,40 @@ impl CatalogQuery {
                 },
                 _ => unreachable!("validated function"),
             },
-            Expr::Equal(left, right) => match (evaluate(left)?, evaluate(right)?) {
+            Expr::Regex(value, pattern) => match (evaluate(value)?, evaluate(pattern)?) {
                 (Value::Null, _) | (_, Value::Null) => Value::Null,
-                (left, right) => Value::Text((left == right).to_string()),
+                (Value::Text(value), Value::Text(pattern)) => {
+                    Value::Text(execution.regex_match(&value, pattern)?.to_string())
+                }
+                _ => unreachable!("validated regex operands"),
             },
+            Expr::Equal(left, right) => {
+                if let Some((is_left, literal)) = self
+                    .oid_array_literal(left, right)
+                    .expect("validated catalog equality")
+                {
+                    let value = evaluate(if is_left { right } else { left })?;
+                    return if value == Value::Null {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(Value::Text(
+                            (numeric_array_values(&value)? == literal).to_string(),
+                        ))
+                    };
+                }
+                let pair = self
+                    .oid_literal_pair(left, right)
+                    .expect("validated catalog equality");
+                let values = match pair {
+                    Some((true, oid)) => (Value::Signed(oid), evaluate(right)?),
+                    Some((false, oid)) => (evaluate(left)?, Value::Signed(oid)),
+                    None => (evaluate(left)?, evaluate(right)?),
+                };
+                match values {
+                    (Value::Null, _) | (_, Value::Null) => Value::Null,
+                    (left, right) => Value::Text((left == right).to_string()),
+                }
+            }
             Expr::Compare(left, op, right) => match (evaluate(left)?, evaluate(right)?) {
                 (Value::Null, _) | (_, Value::Null) => Value::Null,
                 (left, right) => {
@@ -5607,7 +6220,28 @@ impl CatalogQuery {
             for p in &self.select.projections {
                 let mut expr = p.expr.clone();
                 visit_expr(&mut expr, &mut |expr| {
-                    if matches!(expr, Expr::ArrayAgg(_, _)) {
+                    if let Expr::Call(path, args) = expr
+                        && path.last().is_some_and(|name| name == "string_agg")
+                    {
+                        let mut text = None::<String>;
+                        for row in &rows {
+                            execution.comparison()?;
+                            if let Value::Text(value) = self.evaluate(&args[0], row, execution)? {
+                                if let Some(text) = &mut text {
+                                    if let Value::Text(delimiter) =
+                                        self.evaluate(&args[1], row, execution)?
+                                    {
+                                        append_catalog_aggregate(text, &delimiter)?;
+                                    }
+                                    append_catalog_aggregate(text, &value)?;
+                                } else {
+                                    let output = text.insert(String::new());
+                                    append_catalog_aggregate(output, &value)?;
+                                }
+                            }
+                        }
+                        *expr = text.map_or(Expr::Null, Expr::Text);
+                    } else if matches!(expr, Expr::ArrayAgg(_, _)) {
                         // Preserve the validated element identity through aggregate materialization.
                         let array_type = self
                             .expr_type(expr)
@@ -5673,11 +6307,23 @@ impl CatalogQuery {
             let mut count = 1;
             for projection in &self.select.projections {
                 if let Expr::Call(path, args) = &projection.expr {
-                    if path.last().is_some_and(|name| name == "unnest") {
-                        let values =
-                            numeric_array_values(&self.evaluate(&args[0], &row, execution)?)?;
-                        arrays.push(Some(values));
-                        continue;
+                    match path.last().map(String::as_str) {
+                        Some("unnest") => {
+                            let values =
+                                numeric_array_values(&self.evaluate(&args[0], &row, execution)?)?;
+                            arrays.push(Some(values));
+                            continue;
+                        }
+                        Some("pg_partition_ancestors") => {
+                            self.evaluate(
+                                &Expr::Cast(Box::new(args[0].clone()), CastType::Regclass),
+                                &row,
+                                execution,
+                            )?;
+                            arrays.push(Some(Vec::new()));
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 arrays.push(None);
@@ -5752,12 +6398,13 @@ impl CatalogQuery {
     }
 }
 
-fn reject_projection_unnest(expr: &Expr) -> ParseResult<()> {
+fn reject_nested_catalog_srf(expr: &Expr) -> ParseResult<()> {
     visit_expr(&mut expr.clone(), &mut |expr| {
-        if matches!(expr, Expr::Call(path, _) if path.last().is_some_and(|name| name == "unnest")) {
+        if matches!(expr, Expr::Call(path, _) if matches!(path.last().map(String::as_str), Some("unnest" | "pg_partition_ancestors" | "generate_series")))
+        {
             return Err((
                 "0A000",
-                "unnest is only supported as a direct catalog projection".into(),
+                "catalog set-returning function requires a supported projection or source".into(),
             ));
         }
         Ok(())
@@ -5782,6 +6429,11 @@ fn distinct_rows(rows: Vec<Vec<Value>>, execution: &Execution<'_>) -> ConnResult
     Ok(result)
 }
 
+fn catalog_text_array(code: u8) -> bool {
+    use crate::pg_result::CatalogColumnType::{AclArray, NameArray, TextArray};
+    code == AclArray as u8 || code == NameArray as u8 || code == TextArray as u8
+}
+
 fn textual_type(code: u8) -> bool {
     if code == crate::pg_result::CatalogColumnType::Varchar as u8
         || code == crate::pg_result::CatalogColumnType::YesOrNo as u8
@@ -5803,6 +6455,14 @@ fn literal(value: &Value, code: u8) -> Expr {
         _ => unreachable!("catalog scalar value"),
     }
 }
+fn append_catalog_aggregate(output: &mut String, value: &str) -> ConnResult<()> {
+    if value.len() > MAX_CATALOG_AGGREGATE_BYTES - output.len() {
+        return Err(catalog_row_limit());
+    }
+    output.push_str(value);
+    Ok(())
+}
+
 fn has_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::ArrayAgg(_, _) => true,
@@ -5810,7 +6470,23 @@ fn has_aggregate(expr: &Expr) -> bool {
             has_aggregate(e)
         }
         Expr::Subscript(a, b) | Expr::Arithmetic(a, _, b) => has_aggregate(a) || has_aggregate(b),
-        Expr::Call(_, args) => args.iter().any(has_aggregate),
+        Expr::Call(path, args) => {
+            path.last().is_some_and(|name| name == "string_agg") || args.iter().any(has_aggregate)
+        }
+        Expr::Case { condition, yes, no } => {
+            has_aggregate(condition) || has_aggregate(yes) || has_aggregate(no)
+        }
+        Expr::Not(inner)
+        | Expr::IsNull(inner)
+        | Expr::NotNull(inner)
+        | Expr::InSubquery(inner, _) => has_aggregate(inner),
+        Expr::In(inner, values) => has_aggregate(inner) || values.iter().any(has_aggregate),
+        Expr::Equal(left, right)
+        | Expr::Regex(left, right)
+        | Expr::Compare(left, _, right)
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::Any(left, right) => has_aggregate(left) || has_aggregate(right),
         _ => false,
     }
 }
@@ -5823,7 +6499,24 @@ fn ungrouped_column(expr: &Expr) -> bool {
         Expr::Subscript(a, b) | Expr::Arithmetic(a, _, b) => {
             ungrouped_column(a) || ungrouped_column(b)
         }
-        Expr::Call(_, args) => args.iter().any(ungrouped_column),
+        Expr::Call(path, args) => {
+            !path.last().is_some_and(|name| name == "string_agg")
+                && args.iter().any(ungrouped_column)
+        }
+        Expr::Case { condition, yes, no } => {
+            ungrouped_column(condition) || ungrouped_column(yes) || ungrouped_column(no)
+        }
+        Expr::Not(inner)
+        | Expr::IsNull(inner)
+        | Expr::NotNull(inner)
+        | Expr::InSubquery(inner, _) => ungrouped_column(inner),
+        Expr::In(inner, values) => ungrouped_column(inner) || values.iter().any(ungrouped_column),
+        Expr::Equal(left, right)
+        | Expr::Regex(left, right)
+        | Expr::Compare(left, _, right)
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::Any(left, right) => ungrouped_column(left) || ungrouped_column(right),
         _ => false,
     }
 }
@@ -5960,7 +6653,10 @@ fn visit_all_select_exprs<E>(
         visit_all_select_exprs(arm, visitor)?;
     }
     visit_select_exprs(select, &mut |expr| {
-        if let Expr::InSubquery(_, query) | Expr::ScalarSubquery(query) = expr {
+        if let Expr::InSubquery(_, query)
+        | Expr::ScalarSubquery(query)
+        | Expr::ArraySubquery(query) = expr
+        {
             visit_all_select_exprs(query, visitor)?;
         }
         visitor(expr)
@@ -6027,6 +6723,7 @@ fn visit_expr<E>(
         | Expr::Arithmetic(a, _, b)
         | Expr::Any(a, b)
         | Expr::Equal(a, b)
+        | Expr::Regex(a, b)
         | Expr::Compare(a, _, b)
         | Expr::And(a, b)
         | Expr::Or(a, b) => {
@@ -6076,6 +6773,7 @@ fn contains_age(expr: &Expr) -> bool {
         | Expr::Arithmetic(left, _, right)
         | Expr::Any(left, right)
         | Expr::Equal(left, right)
+        | Expr::Regex(left, right)
         | Expr::Compare(left, _, right)
         | Expr::And(left, right)
         | Expr::Or(left, right) => contains_age(left) || contains_age(right),
@@ -6107,6 +6805,8 @@ fn namespace_row(oid: i64, name: &str) -> Vec<Value> {
     ]
 }
 
+const HEAP_ACCESS_METHOD: i64 = 2;
+
 fn class_row(oid: u32, name: &str, namespace: u32, kind: &str) -> Vec<Value> {
     vec![
         Value::Signed(i64::from(oid)),
@@ -6126,6 +6826,7 @@ fn class_row(oid: u32, name: &str, namespace: u32, kind: &str) -> Vec<Value> {
         // Native storage has no PG tablespace and explicit PG declarations are refused.
         // Zero means no explicit assignment, not a fabricated default object identity.
         Value::Signed(0),
+        Value::Null, // relation access method
     ]
 }
 
@@ -6186,8 +6887,38 @@ pub(crate) fn class_rows(
             kind,
         );
         relation[11] = model.PostgreSQLOwner.map_or(Value::Null, Value::Signed);
+        let indexes = catalog_indexes(model)?;
+        if matches!(kind, "v" | "S") {
+            relation[15] = Value::Signed(0);
+        }
+        if kind == "r" && model.PostgreSQLNumericText {
+            // PG CREATE TABLE sets its storage-declaration flags even for
+            // public tables whose logical namespace uses the native default.
+            relation[15] = Value::Signed(HEAP_ACCESS_METHOD);
+            relation.extend([
+                Value::Signed(model.PostgreSQLChecks.len() as i64),
+                Value::Text(
+                    indexes
+                        .iter()
+                        .any(|index| index.State == astersql_meta_model::StatePublic)
+                        .to_string(),
+                ),
+                Value::Text("false".into()), // no user rewrite-rule DDL
+                // FK trigger rows have no PG identity yet.
+                if model.ForeignKeys.is_empty() {
+                    Value::Text("false".into())
+                } else {
+                    Value::Null
+                },
+                Value::Text("false".into()), // no RLS DDL
+                Value::Text("false".into()),
+                Value::Signed(0),        // no independent TOAST relation
+                Value::Signed(0),        // no typed-table DDL
+                Value::Text("d".into()), // no ALTER REPLICA IDENTITY
+            ]);
+        }
         rows.push(relation);
-        for index in &catalog_indexes(model)? {
+        for index in &indexes {
             if index.State == astersql_meta_model::StatePublic {
                 let mut relation = class_row(
                     crate::pg_oid::index_oid(model.ID, index.ID)
@@ -6419,7 +7150,6 @@ struct IntrospectionFunction {
     namespace: i64,
     input_types: &'static [i64],
     result_type: i64,
-    argument_name: &'static str,
     arguments: &'static str,
     result: &'static str,
 }
@@ -6430,8 +7160,7 @@ const FUNCTION_INTROSPECTION: &[IntrospectionFunction] = &[
         namespace: 11,
         input_types: &[26],
         result_type: 25,
-        argument_name: "function_oid",
-        arguments: "function_oid oid",
+        arguments: "oid",
         result: "text",
     },
     IntrospectionFunction {
@@ -6440,8 +7169,7 @@ const FUNCTION_INTROSPECTION: &[IntrospectionFunction] = &[
         namespace: 11,
         input_types: &[26],
         result_type: 25,
-        argument_name: "function_oid",
-        arguments: "function_oid oid",
+        arguments: "oid",
         result: "text",
     },
     IntrospectionFunction {
@@ -6450,8 +7178,25 @@ const FUNCTION_INTROSPECTION: &[IntrospectionFunction] = &[
         namespace: 11,
         input_types: &[26],
         result_type: 25,
-        argument_name: "function_oid",
-        arguments: "function_oid oid",
+        arguments: "oid",
+        result: "text",
+    },
+    IntrospectionFunction {
+        oid: astersql_session::runtime::PG_INTROSPECTION_FUNCTION_IDENTITIES[3].0,
+        name: astersql_session::runtime::PG_INTROSPECTION_FUNCTION_IDENTITIES[3].1,
+        namespace: 11,
+        input_types: &[26],
+        result_type: 25,
+        arguments: "oid",
+        result: "text",
+    },
+    IntrospectionFunction {
+        oid: astersql_session::runtime::PG_INTROSPECTION_FUNCTION_IDENTITIES[4].0,
+        name: astersql_session::runtime::PG_INTROSPECTION_FUNCTION_IDENTITIES[4].1,
+        namespace: 11,
+        input_types: &[26, 23],
+        result_type: 25,
+        arguments: "oid, integer",
         result: "text",
     },
 ];
@@ -6466,8 +7211,8 @@ fn function_rows() -> Vec<Vec<Value>> {
                 Value::Text("f".into()),
                 Value::Signed(INTERNAL_LANGUAGE_OID),
                 Value::Text(function.name.into()),
-                Value::Text(format!("{{{}}}", function.argument_name)), // argument names
-                Value::Null,                                            // all arguments are IN
+                Value::Null, // pg_proc.dat declares unnamed input arguments
+                Value::Null, // all arguments are IN
                 Value::Text(
                     function
                         .input_types
@@ -6637,13 +7382,49 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_inherits", "inhrelid") => (0, oid),
         ("pg_inherits", "inhparent") => (1, oid),
         ("pg_inherits", "inhseqno") => (2, 3),
+        ("pg_inherits", "inhdetachpending") => (3, 1),
+        ("pg_statistic_ext", "oid") => (0, oid),
+        ("pg_statistic_ext", "stxrelid") => (1, oid),
+        ("pg_statistic_ext", "stxname") => (2, crate::pg_result::CatalogColumnType::Name as u8),
+        ("pg_statistic_ext", "stxnamespace") => (3, oid),
+        ("pg_statistic_ext", "stxstattarget") => (6, 2),
+        ("pg_statistic_ext", "stxkind") => (
+            7,
+            crate::pg_result::CatalogColumnType::InternalCharArray as u8,
+        ),
+        ("pg_publication", "oid") => (0, oid),
+        ("pg_publication", "pubname") => (1, crate::pg_result::CatalogColumnType::Name as u8),
+        ("pg_publication", "puballtables") => (3, 1),
+        ("pg_publication_namespace", "pnpubid") => (1, oid),
+        ("pg_publication_namespace", "pnnspid") => (2, oid),
+        ("pg_publication_rel", "prpubid") => (1, oid),
+        ("pg_publication_rel", "prrelid") => (2, oid),
+        ("pg_publication_rel", "prqual") => {
+            (3, crate::pg_result::CatalogColumnType::PgNodeTree as u8)
+        }
+        ("pg_publication_rel", "prattrs") => {
+            (4, crate::pg_result::CatalogColumnType::Int2Vector as u8)
+        }
         // No PG transaction/storage/partition/ACL facts back these fields yet.
         // Refuse the requested field at bind time, including LIMIT 0 and predicates.
-        (
-            "pg_class",
-            "xmin" | "reloptions" | "relpersistence" | "relispartition" | "relpartbound" | "relam",
-        ) => return None,
+        ("pg_class", "xmin" | "reloptions") => return None,
         ("pg_class", "reltablespace") => (14, oid),
+        ("pg_class", "relam") => (15, oid),
+        ("pg_class", "relchecks") => (16, 2),
+        ("pg_class", "relhasindex") => (17, 1),
+        ("pg_class", "relhasrules") => (18, 1),
+        ("pg_class", "relhastriggers") => (19, 1),
+        ("pg_class", "relrowsecurity") => (20, 1),
+        ("pg_class", "relforcerowsecurity") => (21, 1),
+        ("pg_class", "reltoastrelid") => (22, oid),
+        ("pg_class", "reloftype") => (23, oid),
+        ("pg_class", "relreplident") => (24, internal_char),
+        ("pg_class", "relpersistence") => (7, internal_char),
+        ("pg_class", "relispartition") => (8, 1),
+        ("pg_class", "relpartbound") => (25, crate::pg_result::CatalogColumnType::PgNodeTree as u8),
+        ("pg_am", "oid") => (0, oid),
+        ("pg_am", "amname") => (1, crate::pg_result::CatalogColumnType::Name as u8),
+        ("pg_am", "amtype") => (3, internal_char),
         ("pg_class", "relowner") => (11, oid),
         ("pg_class", "relacl") => (13, crate::pg_result::CatalogColumnType::AclArray as u8),
         ("pg_depend", "classid") => (0, oid),
@@ -6760,6 +7541,8 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         }
         ("pg_attribute", "atthasdef") => (12, 1),
         ("pg_attribute", "xmin") => (13, 8),
+        ("pg_attribute", "attcollation") => (15, oid),
+        ("pg_type", "typcollation") => (21, oid),
         ("pg_attribute", "attacl") => (14, crate::pg_result::CatalogColumnType::AclArray as u8),
         ("pg_attrdef", "oid") => (3, oid),
         ("pg_attrdef", "adrelid") => (0, oid),
@@ -8354,6 +9137,14 @@ fn deparse_default_tree(tree: &str) -> ConnResult<String> {
     Ok(text)
 }
 
+fn builtin_collation(oid: i64) -> i64 {
+    match oid {
+        19 => 950,
+        25 | 1042 | 1043 | 1003 | 1009 | 1014 | 1015 => 100,
+        _ => 0,
+    }
+}
+
 pub(crate) fn column_catalog_rows(
     relation: &str,
     snapshot: &dyn astersql_infoschema::InfoSchema,
@@ -8388,6 +9179,8 @@ pub(crate) fn column_catalog_rows(
                     Value::Text(",".into()),
                     Value::Signed(t.length),
                     Value::Text(t.by_value.to_string()),
+                    Value::Null, // range subtype
+                    Value::Signed(builtin_collation(t.oid)),
                 ]
             })
             .collect());
@@ -8439,6 +9232,8 @@ pub(crate) fn column_catalog_rows(
                         Value::Null,
                         Value::Text("false".into()),
                         Value::Null,
+                        Value::Null,
+                        Value::Signed(0),
                     ]);
                     if rows.len() > MAX_CATALOG_ROWS {
                         return Err(catalog_row_limit());
@@ -8547,6 +9342,12 @@ pub(crate) fn column_catalog_rows(
                             .to_string(),
                     ),
                     Value::Null,
+                    Value::Null, // ACL is resolved against the session actor
+                    if builtin_collation(oid) == 0 || model.PostgreSQLNumericText {
+                        Value::Signed(builtin_collation(oid))
+                    } else {
+                        Value::Null
+                    },
                 ]);
             }
             if rows.len() > MAX_CATALOG_ROWS {

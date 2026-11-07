@@ -110,8 +110,8 @@ mod pg_record;
 #[cfg(test)]
 mod pg_record_test;
 pub use pg_database::{
-    PgDatabaseCommand, PgDatabaseFact, PgRoleAttributes, PgRoleCommand, PgRoleFact,
-    pg_database_privileges, pg_has_database_privilege, pg_role_reachable,
+    PgDatabaseCommand, PgDatabaseFact, PgDatabaseLocale, PgRoleAttributes, PgRoleCommand,
+    PgRoleFact, pg_database_privileges, pg_has_database_privilege, pg_role_reachable,
 };
 mod pg_function;
 mod pg_schema;

@@ -2369,15 +2369,17 @@ where pronamespace = ?::oid
     assert_eq!(
         data,
         [
-            "pg_get_function_arguments",
-            "pg_get_function_result",
-            "pg_get_function_sqlbody"
+            ("pg_get_function_arg_default", "oid, integer"),
+            ("pg_get_function_arguments", "oid"),
+            ("pg_get_function_identity_arguments", "oid"),
+            ("pg_get_function_result", "oid"),
+            ("pg_get_function_sqlbody", "oid"),
         ]
-        .map(|name| row(&[
+        .map(|(name, args)| row(&[
             Some(name),
             Some("f"),
             Some("internal"),
-            Some("function_oid oid"),
+            Some(args),
             Some("text"),
             None,
             Some(name)
@@ -4231,16 +4233,19 @@ fn pg13_007_contract() {
             "{got:?}"
         );
     }
-    for field in [
-        "xmin",
-        "relam",
-        "relpartbound",
-        "reltablespace",
-        "relacl",
-        "reloptions",
-        "relpersistence",
-        "relispartition",
-    ] {
+    let details = query(
+        &mut a,
+        "SELECT relam,relpartbound,reltablespace,relacl,relpersistence,relispartition FROM pg_class WHERE relname='rel_t'",
+    );
+    assert_eq!(details[0].0, b'T', "{details:?}");
+    assert_eq!(
+        details[1],
+        (
+            b'D',
+            row(&[Some("2"), None, Some("0"), None, Some("p"), Some("f")])
+        )
+    );
+    for field in ["xmin", "reloptions"] {
         let got = query(
             &mut a,
             &format!("SELECT c.{field} FROM pg_catalog.pg_class c WHERE c.relname='rel_t'"),
@@ -4282,7 +4287,7 @@ fn pg13_007_contract() {
     drop(c);
     drop(cleanup);
     println!(
-        "pg13_007_contract: kinds=2 owner_connections=2 owner_transfer=1 legacy_adoption=1 owner_drop_guard=1 cross_database=1 rejected_projections_recovered=8 cleanup=1"
+        "pg13_007_contract: kinds=2 owner_connections=2 owner_transfer=1 legacy_adoption=1 owner_drop_guard=1 cross_database=1 relation_details=6 rejected_projections_recovered=2 cleanup=1"
     );
 }
 
@@ -10330,10 +10335,12 @@ fn cat14_02() {
         (1034, -1, -1, 0),
     ];
     assert_eq!(description(&baseline[0].1), types);
-    let names = [
-        "pg_get_function_arguments",
-        "pg_get_function_result",
-        "pg_get_function_sqlbody",
+    let signatures: [(u32, &str, &[u32]); 5] = [
+        (2232, "pg_get_function_identity_arguments", &[26]),
+        (3808, "pg_get_function_arg_default", &[26, 23]),
+        (16000, "pg_get_function_arguments", &[26]),
+        (16001, "pg_get_function_result", &[26]),
+        (16002, "pg_get_function_sqlbody", &[26]),
     ];
     let rows: Vec<_> = baseline
         .iter()
@@ -10342,17 +10349,23 @@ fn cat14_02() {
         .collect();
     assert_eq!(
         rows,
-        names
+        signatures
             .iter()
-            .enumerate()
-            .map(|(i, name)| row(&[
-                Some(&(16000 + i).to_string()),
-                Some(name),
-                Some("11"),
-                Some("26"),
-                Some("25"),
-                None,
-            ]))
+            .map(|(oid, name, inputs)| {
+                let inputs = inputs
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                row(&[
+                    Some(&oid.to_string()),
+                    Some(name),
+                    Some("11"),
+                    Some(&inputs),
+                    Some("25"),
+                    None,
+                ])
+            })
             .collect::<Vec<_>>()
     );
     let empty = ok(
@@ -10379,14 +10392,14 @@ fn cat14_02() {
             .filter(|m| m.0 == b'D')
             .map(|m| m.1.clone())
             .collect::<Vec<_>>(),
-        names
+        signatures
             .iter()
-            .map(|name| row(&[
-                Some("{function_oid}"),
+            .map(|(_, name, inputs)| row(&[
                 None,
                 None,
                 None,
-                Some("1"),
+                None,
+                Some(&inputs.len().to_string()),
                 Some("0"),
                 Some("0"),
                 Some("f"),
@@ -10412,8 +10425,9 @@ fn cat14_02() {
             .filter(|m| m.0 == b'D')
             .map(|m| m.1.clone())
             .collect::<Vec<_>>(),
-        (16000..16003)
-            .map(|oid| row(&[
+        signatures
+            .iter()
+            .map(|(oid, _, _)| row(&[
                 Some(&oid.to_string()),
                 Some("12"),
                 Some("internal"),
@@ -10440,8 +10454,9 @@ fn cat14_02() {
             .filter(|m| m.0 == b'D')
             .map(|m| m.1.clone())
             .collect::<Vec<_>>(),
-        (16000..16003)
-            .map(|oid| row(&[Some(&oid.to_string()), Some("26"), Some("oid")]))
+        signatures
+            .iter()
+            .map(|(oid, _, _)| row(&[Some(&oid.to_string()), Some("26"), Some("oid")]))
             .collect::<Vec<_>>()
     );
     // Missing cost/version facts must fail at binding, even for an empty relation.
@@ -10596,25 +10611,35 @@ fn cat14_02() {
             expected
         );
         let data: Vec<_> = messages.iter().filter(|m| m.0 == b'D').collect();
-        assert_eq!(data.len(), if value == Some(11) { 3 } else { 0 });
+        assert_eq!(
+            data.len(),
+            if value == Some(11) {
+                signatures.len()
+            } else {
+                0
+            }
+        );
         if value == Some(11) && !binary {
             assert_eq!(data.iter().map(|m| m.1.clone()).collect::<Vec<_>>(), rows);
         }
         if value == Some(11) && binary {
             for (i, m) in data.iter().enumerate() {
-                let vector = [
+                let (oid, name, inputs) = signatures[i];
+                let mut vector = [
                     &1i32.to_be_bytes()[..],
                     &0i32.to_be_bytes(),
                     &26u32.to_be_bytes(),
-                    &1i32.to_be_bytes(),
+                    &(inputs.len() as i32).to_be_bytes(),
                     &0i32.to_be_bytes(),
-                    &4i32.to_be_bytes(),
-                    &26u32.to_be_bytes(),
                 ]
                 .concat();
+                for input in inputs {
+                    vector.extend_from_slice(&4i32.to_be_bytes());
+                    vector.extend_from_slice(&input.to_be_bytes());
+                }
                 let values = [
-                    Some((16000u32 + i as u32).to_be_bytes().to_vec()),
-                    Some(names[i].as_bytes().to_vec()),
+                    Some(oid.to_be_bytes().to_vec()),
+                    Some(name.as_bytes().to_vec()),
                     Some(11u32.to_be_bytes().to_vec()),
                     Some(vector),
                     Some(25u32.to_be_bytes().to_vec()),
@@ -10679,13 +10704,16 @@ fn cat14_02() {
             .map(|(oid, len)| (*oid, len, -1, 1))
             .collect::<Vec<_>>()
     );
-    assert_eq!(detail_binary.iter().filter(|m| m.0 == b'D').count(), 3);
+    assert_eq!(
+        detail_binary.iter().filter(|m| m.0 == b'D').count(),
+        signatures.len()
+    );
     for message in detail_binary.iter().filter(|m| m.0 == b'D') {
         let mut pos = 2;
         for field in 0..17 {
             let len = i32::from_be_bytes(message.1[pos..pos + 4].try_into().unwrap());
             pos += 4;
-            if [1, 2, 3, 16].contains(&field) {
+            if [0, 1, 2, 3, 16].contains(&field) {
                 assert_eq!(len, -1);
             } else {
                 assert!(len >= 0);
@@ -10702,7 +10730,7 @@ fn cat14_02() {
     assert!(!until_ready(&mut socket).iter().any(|m| m.0 == b'E'));
     send(&mut socket, b'X', b"");
     println!(
-        "cat14_02: three signatures; Q/extended text/binary/NULL/zero describe; language/type joins; cost/version Parse gates; DDL refusal; stable after unrelated DDL; cleanup"
+        "cat14_02: five signatures; Q/extended text/binary/NULL/zero describe; language/type joins; cost/version Parse gates; DDL refusal; stable after unrelated DDL; cleanup"
     );
 }
 
@@ -10769,7 +10797,7 @@ fn cat14_03() {
     }
 
     let sql = "SELECT pg_catalog.pg_get_function_arguments(oid),pg_catalog.pg_get_function_result(oid),pg_catalog.pg_get_function_sqlbody(oid) FROM pg_catalog.pg_proc WHERE oid=$1";
-    let expected = row(&[Some("function_oid oid"), Some("text"), None]);
+    let expected = row(&[Some("oid"), Some("text"), None]);
     let types = vec![(25, -1, -1, 0); 3];
     send(
         &mut socket,
@@ -10875,13 +10903,14 @@ fn cat14_03() {
             .filter(|m| m.0 == b'D')
             .map(|m| m.1.clone())
             .collect::<Vec<_>>(),
-        (16000..=16002)
+        [2232, 3808, 16000, 16001, 16002]
+            .into_iter()
             .map(|oid| row(&[
                 Some(&oid.to_string()),
-                Some("26"),
+                Some(if oid == 3808 { "26 23" } else { "26" }),
                 Some("25"),
                 Some("internal"),
-                Some("function_oid oid"),
+                Some(if oid == 3808 { "oid, integer" } else { "oid" }),
                 Some("text"),
                 None
             ]))
