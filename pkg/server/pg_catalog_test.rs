@@ -29834,6 +29834,46 @@ fn close_refresh_statement(socket: &mut TcpStream) {
     );
 }
 
+fn refresh_description(columns: &[RefreshColumn], format: i16) -> Vec<u8> {
+    let mut bytes = (columns.len() as i16).to_be_bytes().to_vec();
+    for &(name, oid, len, table, attr) in columns {
+        bytes.extend(name.as_bytes());
+        bytes.push(0);
+        bytes.extend(table.to_be_bytes());
+        bytes.extend(attr.to_be_bytes());
+        bytes.extend(oid.to_be_bytes());
+        bytes.extend(len.to_be_bytes());
+        bytes.extend((-1i32).to_be_bytes());
+        bytes.extend(format.to_be_bytes());
+    }
+    bytes
+}
+
+fn refresh_row(columns: &[RefreshColumn], format: i16, values: &[Option<&str>]) -> Vec<u8> {
+    if format == 1 {
+        let mut bytes = (values.len() as i16).to_be_bytes().to_vec();
+        for (value, &(_, oid, _, _, _)) in values.iter().zip(columns) {
+            if let Some(value) = value {
+                let encoded = match oid {
+                    16 => vec![u8::from(*value == "t")],
+                    21 => value.parse::<i16>().unwrap().to_be_bytes().to_vec(),
+                    23 => value.parse::<i32>().unwrap().to_be_bytes().to_vec(),
+                    26 => value.parse::<u32>().unwrap().to_be_bytes().to_vec(),
+                    19 | 25 => value.as_bytes().to_vec(),
+                    _ => unreachable!("refresh probe field type {oid}"),
+                };
+                bytes.extend((encoded.len() as i32).to_be_bytes());
+                bytes.extend(encoded);
+            } else {
+                bytes.extend((-1i32).to_be_bytes());
+            }
+        }
+        bytes
+    } else {
+        row(values)
+    }
+}
+
 #[track_caller]
 fn assert_refresh_result(
     messages: &[(u8, Vec<u8>)],
@@ -29843,56 +29883,20 @@ fn assert_refresh_result(
 ) {
     assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
     assert_eq!(messages.last(), Some(&(b'Z', vec![b'I'])));
-    let desc = |format: i16| {
-        let mut bytes = (columns.len() as i16).to_be_bytes().to_vec();
-        for &(name, oid, len, table, attr) in columns {
-            bytes.extend(name.as_bytes());
-            bytes.push(0);
-            bytes.extend(table.to_be_bytes());
-            bytes.extend(attr.to_be_bytes());
-            bytes.extend(oid.to_be_bytes());
-            bytes.extend(len.to_be_bytes());
-            bytes.extend((-1i32).to_be_bytes());
-            bytes.extend(format.to_be_bytes());
-        }
-        bytes
-    };
     let mut expected = Vec::new();
     if let Some(format) = format {
         expected.extend([
             (b'1', vec![]),
             (b't', vec![0, 0]),
-            (b'T', desc(0)),
+            (b'T', refresh_description(columns, 0)),
             (b'2', vec![]),
-            (b'T', desc(format)),
+            (b'T', refresh_description(columns, format)),
         ]);
     } else {
-        expected.push((b'T', desc(0)));
+        expected.push((b'T', refresh_description(columns, 0)));
     }
     for values in rows {
-        let bytes = if format == Some(1) {
-            let mut bytes = (values.len() as i16).to_be_bytes().to_vec();
-            for (value, &(_, oid, _, _, _)) in values.iter().zip(columns) {
-                if let Some(value) = value {
-                    let encoded = match oid {
-                        16 => vec![u8::from(*value == "t")],
-                        21 => value.parse::<i16>().unwrap().to_be_bytes().to_vec(),
-                        23 => value.parse::<i32>().unwrap().to_be_bytes().to_vec(),
-                        26 => value.parse::<u32>().unwrap().to_be_bytes().to_vec(),
-                        19 | 25 => value.as_bytes().to_vec(),
-                        _ => unreachable!("refresh probe field type {oid}"),
-                    };
-                    bytes.extend((encoded.len() as i32).to_be_bytes());
-                    bytes.extend(encoded);
-                } else {
-                    bytes.extend((-1i32).to_be_bytes());
-                }
-            }
-            bytes
-        } else {
-            row(values)
-        };
-        expected.push((b'D', bytes));
+        expected.push((b'D', refresh_row(columns, format.unwrap_or(0), values)));
     }
     expected.extend([
         (b'C', format!("SELECT {}\0", rows.len()).into_bytes()),
@@ -30652,4 +30656,385 @@ fn cat14_45() {
         send(&mut socket, b'X', &[]);
         assert_eq!(socket.read(&mut [0]).unwrap(), 0);
     }
+}
+
+#[test]
+fn cat14_46() {
+    const DB: &str = "cat14_46_refresh";
+    const BOOT_DB: &str = "cat14_46_boot";
+    const OWNER: &str = "cat14_46_owner";
+    const R: &str = REFRESH_RELATIONS;
+    const R_COLUMNS: &[RefreshColumn] = REFRESH_RELATION_COLUMNS;
+    // ADD COLUMN leaves R unchanged. Page this second projection too so a
+    // resume that re-reads the published catalog would expose the new column.
+    const SUSPENDED_COLUMNS: &str = "SELECT a.attrelid,a.attnum,a.attname,a.atttypid,a.atttypmod,a.attnotnull FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid=c.oid JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname='public' AND c.relname='refresh_probe' AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
+    const C_COLUMNS: &[RefreshColumn] = REFRESH_ATTRIBUTE_COLUMNS;
+
+    fn sync(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        until_ready(socket)
+    }
+    fn parse(socket: &mut TcpStream, name: &str, sql: &str, columns: &[RefreshColumn]) {
+        send(socket, b'P', format!("{name}\0{sql}\0\0\0").as_bytes());
+        send(socket, b'D', format!("S{name}\0").as_bytes());
+        assert_eq!(
+            sync(socket),
+            [
+                (b'1', vec![]),
+                (b't', vec![0, 0]),
+                (b'T', refresh_description(columns, 0)),
+                (b'Z', vec![b'I']),
+            ],
+            "{sql}"
+        );
+    }
+    fn bind(socket: &mut TcpStream, portal: &str, statement: &str, format: i16) {
+        let mut body = format!("{portal}\0{statement}\0").into_bytes();
+        body.extend([0, 0, 0, 0]); // No parameters or parameter formats.
+        if format == 0 {
+            body.extend([0, 0]); // Default text.
+        } else {
+            body.extend([0, 1]);
+            body.extend(format.to_be_bytes());
+        }
+        send(socket, b'B', &body);
+    }
+    fn execute(socket: &mut TcpStream, portal: &str, max_rows: u32) {
+        let mut body = format!("{portal}\0").into_bytes();
+        body.extend(max_rows.to_be_bytes());
+        send(socket, b'E', &body);
+    }
+    fn command(socket: &mut TcpStream, sql: &str, tag: &str, state: u8) {
+        assert_eq!(
+            refresh_query_ok(socket, sql, state),
+            [(b'C', format!("{tag}\0").into_bytes()), (b'Z', vec![state]),],
+            "{sql}"
+        );
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        let databases =
+            [DB, BOOT_DB].map(|db| native.execute(&format!("DROP DATABASE IF EXISTS {db}")));
+        let owner = native.execute(&format!("DROP USER IF EXISTS '{OWNER}'@'%'"));
+        domain.close();
+        if !std::thread::panicking() {
+            for result in databases {
+                result.unwrap();
+            }
+            owner.unwrap();
+            assert_eq!(service.resource_counts(), (0, 0, 0));
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+    let connect = |user: &str, database: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(SNAPSHOT_TIMEOUT)).unwrap();
+        let mut body = 196608u32.to_be_bytes().to_vec();
+        body.extend(format!("user\0{user}\0database\0{database}\0\0").as_bytes());
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = until_ready(&mut socket);
+        assert!(!startup.iter().any(|m| m.0 == b'E'), "{startup:?}");
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        socket
+    };
+    let disconnect = |mut socket: TcpStream| {
+        send(&mut socket, b'X', &[]);
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    };
+    native
+        .execute(&format!("CREATE DATABASE {BOOT_DB}"))
+        .unwrap();
+    let mut admin = connect("root", BOOT_DB);
+    command(
+        &mut admin,
+        &format!("CREATE ROLE {OWNER} LOGIN"),
+        "CREATE ROLE",
+        b'I',
+    );
+    command(
+        &mut admin,
+        &format!("CREATE DATABASE {DB}"),
+        "CREATE DATABASE",
+        b'I',
+    );
+    disconnect(admin);
+    native
+        .execute(&format!(
+            "GRANT ALTER,DROP,CREATE,INSERT,SELECT ON {DB}.* TO '{OWNER}'@'%'"
+        ))
+        .unwrap();
+    let mut admin = connect("root", DB);
+    command(
+        &mut admin,
+        "ALTER SCHEMA public OWNER TO root",
+        "ALTER SCHEMA",
+        b'I',
+    );
+    for sql in [
+        format!("GRANT CONNECT ON DATABASE {DB} TO {OWNER}"),
+        format!("GRANT USAGE,CREATE ON SCHEMA public TO {OWNER}"),
+    ] {
+        command(&mut admin, &sql, "GRANT", b'I');
+    }
+    disconnect(admin);
+
+    let table_oid = |name: &str| {
+        let table = domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(DB),
+                &astersql_infoschema::CiString::new(name),
+            )
+            .unwrap();
+        crate::pg_oid::table_oid(table.Meta().id)
+            .unwrap()
+            .to_string()
+    };
+    let mut a = connect(OWNER, DB);
+    let mut b = connect(OWNER, DB);
+    for socket in [&mut a, &mut b] {
+        command(socket, "SET search_path TO public,pg_catalog", "SET", b'I');
+    }
+    let ns = refresh_query_ok(
+        &mut a,
+        "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='public'",
+        b'I',
+    );
+    let namespace = std::str::from_utf8(&ns[1].1[6..]).unwrap();
+    assert!(namespace.parse::<u32>().unwrap() > 0);
+    fn relation<'a>(oid: &'a str, name: &'static str, namespace: &'a str) -> Vec<Option<&'a str>> {
+        vec![Some(oid), Some(name), Some(namespace)]
+    }
+
+    for format in [0, 1] {
+        let fresh = |socket: &mut TcpStream, portal: &str, rows: &[Vec<Option<&str>>]| {
+            bind(socket, portal, "s", format);
+            send(socket, b'D', format!("P{portal}\0").as_bytes());
+            execute(socket, portal, 0);
+            send(socket, b'C', format!("P{portal}\0").as_bytes());
+            let mut expected = vec![
+                (b'2', vec![]),
+                (b'T', refresh_description(R_COLUMNS, format)),
+            ];
+            expected.extend(
+                rows.iter()
+                    .map(|values| (b'D', refresh_row(R_COLUMNS, format, values))),
+            );
+            expected.extend([
+                (b'C', format!("SELECT {}\0", rows.len()).into_bytes()),
+                (b'3', vec![]),
+                (b'Z', vec![b'I']),
+            ]);
+            assert_eq!(sync(socket), expected, "{portal}: {rows:?}");
+        };
+
+        command(
+            &mut a,
+            "CREATE TABLE public.refresh_probe (id integer NOT NULL, label varchar(7))",
+            "CREATE TABLE",
+            b'I',
+        );
+        let oid = table_oid("refresh_probe");
+        for socket in [&mut a, &mut b] {
+            assert_refresh_result(
+                &refresh_query_ok(socket, R, b'I'),
+                None,
+                R_COLUMNS,
+                &[relation(&oid, "refresh_probe", namespace)],
+            );
+            parse(socket, "s", R, R_COLUMNS);
+        }
+        command(
+            &mut a,
+            "ALTER TABLE public.refresh_probe RENAME TO refresh_renamed",
+            "ALTER TABLE",
+            b'I',
+        );
+        for socket in [&mut a, &mut b] {
+            let renamed = [relation(&oid, "refresh_renamed", namespace)];
+            fresh(socket, "p", &renamed);
+            assert_refresh_result(
+                &refresh_query_ok(socket, R, b'I'),
+                None,
+                R_COLUMNS,
+                &renamed,
+            );
+        }
+        command(
+            &mut a,
+            "DROP TABLE public.refresh_renamed",
+            "DROP TABLE",
+            b'I',
+        );
+        for socket in [&mut a, &mut b] {
+            fresh(socket, "q", &[]);
+            assert_refresh_result(&refresh_query_ok(socket, R, b'I'), None, R_COLUMNS, &[]);
+        }
+
+        send(&mut b, b'C', b"Ss\0");
+        assert_eq!(sync(&mut b), [(b'3', vec![]), (b'Z', vec![b'I'])]);
+        bind(&mut b, "missing", "s", format);
+        execute(&mut b, "missing", 0); // Ignored until Sync after the rejected Bind.
+        let rejected = sync(&mut b);
+        assert_eq!(
+            rejected,
+            [
+                (
+                    b'E',
+                    b"SERROR\0VERROR\0C26000\0Munknown prepared statement\0\0".to_vec()
+                ),
+                (b'Z', vec![b'I']),
+            ]
+        );
+        assert_refresh_result(
+            &refresh_query_ok(&mut b, "SELECT 1 AS ok", b'I'),
+            None,
+            &[("ok", 23, 4, 0, 0)],
+            &[vec![Some("1")]],
+        );
+        fresh(&mut a, "after_close", &[]);
+        send(&mut a, b'C', b"Ss\0");
+        assert_eq!(sync(&mut a), [(b'3', vec![]), (b'Z', vec![b'I'])]);
+        println!(
+            "cat14_46 format={format} R={R} rename_oid={oid} namespace={namespace} drop=empty rejected={:?} Ready=I",
+            String::from_utf8_lossy(&rejected[0].1)
+        );
+
+        command(
+            &mut a,
+            "CREATE TABLE public.refresh_probe (id integer NOT NULL, label varchar(7))",
+            "CREATE TABLE",
+            b'I',
+        );
+        command(
+            &mut a,
+            "CREATE TABLE public.refresh_renamed (id integer)",
+            "CREATE TABLE",
+            b'I',
+        );
+        let probe_oid = table_oid("refresh_probe");
+        let renamed_oid = table_oid("refresh_renamed");
+        assert_ne!(probe_oid, renamed_oid);
+        let id = [
+            Some(probe_oid.as_str()),
+            Some("1"),
+            Some("id"),
+            Some("23"),
+            Some("-1"),
+            Some("t"),
+        ];
+        let label = [
+            Some(probe_oid.as_str()),
+            Some("2"),
+            Some("label"),
+            Some("1043"),
+            Some("11"),
+            Some("f"),
+        ];
+        let extra = [
+            Some(probe_oid.as_str()),
+            Some("3"),
+            Some("extra"),
+            Some("23"),
+            Some("-1"),
+            Some("f"),
+        ];
+        parse(&mut b, "s", R, R_COLUMNS);
+        parse(&mut b, "columns", SUSPENDED_COLUMNS, C_COLUMNS);
+        command(&mut b, "BEGIN", "BEGIN", b'T');
+        let pages = [
+            (
+                "p",
+                "s",
+                R_COLUMNS,
+                relation(&probe_oid, "refresh_probe", namespace),
+                relation(&renamed_oid, "refresh_renamed", namespace),
+            ),
+            ("attrs", "columns", C_COLUMNS, id.to_vec(), label.to_vec()),
+        ];
+        for (portal, statement, columns, first, _) in &pages {
+            bind(&mut b, portal, statement, format);
+            send(&mut b, b'D', format!("P{portal}\0").as_bytes());
+            execute(&mut b, portal, 1);
+            assert_eq!(
+                sync(&mut b),
+                [
+                    (b'2', vec![]),
+                    (b'T', refresh_description(columns, format)),
+                    (b'D', refresh_row(columns, format, first)),
+                    (b's', vec![]),
+                    (b'Z', vec![b'T']),
+                ]
+            );
+        }
+
+        command(
+            &mut a,
+            "ALTER TABLE public.refresh_probe ADD COLUMN extra integer",
+            "ALTER TABLE",
+            b'I',
+        );
+        assert_refresh_result(
+            &refresh_query_ok(&mut a, SUSPENDED_COLUMNS, b'I'),
+            None,
+            C_COLUMNS,
+            &[id.to_vec(), label.to_vec(), extra.to_vec()],
+        );
+        for (portal, statement, columns, first, second) in &pages {
+            execute(&mut b, portal, 0);
+            send(&mut b, b'C', format!("P{portal}\0").as_bytes());
+            send(&mut b, b'C', format!("S{statement}\0").as_bytes());
+            assert_eq!(
+                sync(&mut b),
+                [
+                    (b'D', refresh_row(columns, format, second)),
+                    (b'C', b"SELECT 1\0".to_vec()),
+                    (b'3', vec![]),
+                    (b'3', vec![]),
+                    (b'Z', vec![b'T']),
+                ]
+            );
+            println!(
+                "cat14_46 format={format} portal={portal} old_pages={first:?}/{second:?} new_column={extra:?} Ready=T"
+            );
+        }
+        command(&mut b, "ROLLBACK", "ROLLBACK", b'I');
+        command(
+            &mut a,
+            "DROP TABLE public.refresh_probe",
+            "DROP TABLE",
+            b'I',
+        );
+        command(
+            &mut a,
+            "DROP TABLE public.refresh_renamed",
+            "DROP TABLE",
+            b'I',
+        );
+    }
+    disconnect(a);
+    disconnect(b);
 }
