@@ -29050,3 +29050,344 @@ fn cat14_41() {
         send(socket, b'X', &[]);
     }
 }
+
+#[test]
+fn cat14_42() {
+    const CLASSES: &str = "SELECT oid FROM pg_catalog.pg_class";
+    const ANCHOR: &str =
+        "anchor AS (SELECT oid AS id FROM pg_catalog.pg_class WHERE relname='cat14_42_t')";
+    const BULK: &str = "x AS (SELECT oid FROM pg_catalog.pg_class WHERE relname >= 'cat14_42_bulk_000' AND relname <= 'cat14_42_bulk_099' ORDER BY oid LIMIT 100)";
+    const USER_TABLE: &str = "SELECT id FROM public.cat14_42_t";
+    const OUTPUT: &str = "SELECT id, NULL::oid AS absent FROM anchor";
+
+    #[track_caller]
+    fn ok(socket: &mut TcpStream, sql: &str, status: u8) -> Vec<(u8, Vec<u8>)> {
+        let messages = query(socket, sql);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{sql}: {messages:?}");
+        assert_eq!(messages.last(), Some(&(b'Z', vec![status])), "{sql}");
+        messages
+    }
+
+    #[track_caller]
+    fn rejected(messages: &[(u8, Vec<u8>)], code: &str, diagnostic: &str, status: u8) {
+        assert_eq!(
+            messages.iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"EZ",
+            "{messages:?}"
+        );
+        let error = String::from_utf8_lossy(&messages[0].1);
+        assert!(
+            error.split('\0').any(|field| field == format!("C{code}")),
+            "{error:?}"
+        );
+        assert!(error.contains(diagnostic), "{error:?}");
+        assert_eq!(messages[1].1, [status]);
+    }
+
+    fn sync(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        until_ready(socket)
+    }
+
+    fn description(origin: (u32, i16), format: i16) -> (u8, Vec<u8>) {
+        let mut body = vec![0, 2];
+        for (name, (relation, attribute)) in [(b"id\0".as_slice(), origin), (b"absent\0", (0, 0))] {
+            body.extend(name);
+            body.extend(relation.to_be_bytes());
+            body.extend(attribute.to_be_bytes());
+            body.extend(26u32.to_be_bytes());
+            body.extend(4i16.to_be_bytes());
+            body.extend((-1i32).to_be_bytes());
+            body.extend(format.to_be_bytes());
+        }
+        (b'T', body)
+    }
+
+    #[track_caller]
+    fn parse(socket: &mut TcpStream, sql: &str, status: u8) {
+        send(
+            socket,
+            b'P',
+            &[b"budget\0", sql.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(socket, b'D', b"Sbudget\0");
+        assert_eq!(
+            sync(socket),
+            [
+                (b'1', vec![]),
+                (b't', vec![0, 0]),
+                description((0, 0), 0),
+                (b'Z', vec![status])
+            ],
+            "{sql}"
+        );
+    }
+
+    #[track_caller]
+    fn bind(socket: &mut TcpStream, format: i16) {
+        send(
+            socket,
+            b'B',
+            &[
+                b"portal\0budget\0\0\0\0\0\0\x01".as_slice(),
+                &format.to_be_bytes(),
+            ]
+            .concat(),
+        );
+        send(socket, b'D', b"Pportal\0");
+        send(socket, b'H', &[]);
+        assert_eq!(read(socket), (b'2', vec![]));
+        assert_eq!(read(socket), description((0, 0), format));
+    }
+
+    fn close(socket: &mut TcpStream, name: &[u8]) {
+        send(socket, b'C', name);
+    }
+
+    #[track_caller]
+    fn accepted(socket: &mut TcpStream, sql: &str, oid: u32) {
+        let text = row(&[Some(&oid.to_string()), None]);
+        let binary = [
+            b"\0\x02\0\0\0\x04".as_slice(),
+            &oid.to_be_bytes(),
+            &(-1i32).to_be_bytes(),
+        ]
+        .concat();
+        let command = (b'C', b"SELECT 1\0".to_vec());
+        let idle = (b'Z', vec![b'I']);
+        assert_eq!(
+            ok(socket, sql, b'I'),
+            [
+                description((0, 0), 0),
+                (b'D', text.clone()),
+                command.clone(),
+                idle.clone()
+            ]
+        );
+        parse(socket, sql, b'I');
+        for (format, data) in [(0, text), (1, binary)] {
+            bind(socket, format);
+            send(socket, b'E', b"portal\0\0\0\0\x01");
+            close(socket, b"Pportal\0");
+            assert_eq!(
+                sync(socket),
+                [(b'D', data), command.clone(), (b'3', vec![]), idle.clone()]
+            );
+        }
+        close(socket, b"Sbudget\0");
+        assert_eq!(sync(socket), [(b'3', vec![]), idle]);
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute("CREATE DATABASE cat14_42_db").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        let database = native.execute("DROP DATABASE cat14_42_db");
+        let reader = native.execute("DROP USER IF EXISTS 'cat14_42_reader'@'%'");
+        let owner = native.execute("DROP USER IF EXISTS 'cat14_42_owner'@'%'");
+        domain.close();
+        if !std::thread::panicking() {
+            database.unwrap();
+            reader.unwrap();
+            owner.unwrap();
+            assert!(TcpStream::connect(address).is_err());
+        }
+    });
+
+    let connect = |user: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0cat14_42_db\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let messages = until_ready(&mut socket);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
+        assert_eq!(messages.last(), Some(&(b'Z', vec![b'I'])));
+        ok(&mut socket, "SET search_path=public,pg_catalog", b'I');
+        socket
+    };
+    let mut admin = connect("root");
+    ok(&mut admin, "CREATE ROLE cat14_42_owner LOGIN", b'I');
+    ok(&mut admin, "CREATE ROLE cat14_42_reader LOGIN", b'I');
+    ok(&mut admin, "ALTER SCHEMA public OWNER TO root", b'I');
+    native
+        .execute("GRANT ALTER,DROP,CREATE,INSERT,SELECT ON cat14_42_db.* TO 'cat14_42_owner'@'%'")
+        .unwrap();
+    ok(
+        &mut admin,
+        "GRANT USAGE,CREATE ON SCHEMA public TO cat14_42_owner",
+        b'I',
+    );
+    ok(
+        &mut admin,
+        "GRANT USAGE ON SCHEMA public TO cat14_42_reader",
+        b'I',
+    );
+
+    let mut owner = connect("cat14_42_owner");
+    let mut reader = connect("cat14_42_reader");
+    ok(
+        &mut owner,
+        "CREATE TABLE public.cat14_42_t(id integer)",
+        b'I',
+    );
+    ok(&mut owner, "INSERT INTO public.cat14_42_t VALUES (7)", b'I');
+    let table = domain
+        .info_schema()
+        .TableByName(
+            &astersql_infoschema::CiString::new("cat14_42_db"),
+            &astersql_infoschema::CiString::new("cat14_42_t"),
+        )
+        .unwrap();
+    let oid = crate::pg_oid::table_oid(table.Meta().id).unwrap();
+    let provider_count = |socket: &mut TcpStream| {
+        ok(socket, CLASSES, b'I')
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .count()
+    };
+    let before = provider_count(&mut owner);
+    for index in 0..100 {
+        ok(
+            &mut owner,
+            &format!("CREATE TABLE public.cat14_42_bulk_{index:03}(id integer)"),
+            b'I',
+        );
+    }
+    let provider_rows = provider_count(&mut owner);
+    assert_eq!(provider_rows, before + 100);
+    assert_eq!(provider_count(&mut reader), provider_rows);
+    rejected(&query(&mut reader, USER_TABLE), "42501", "", b'I');
+
+    // Charge the provider once, plus anchor (1), x (100), wide (10,000),
+    // and the separately materialized IN subquery, all in one Execute.
+    let tail = 16_384 - (provider_rows + 1 + 100 + 10_000);
+    let rows = |tail| {
+        format!(
+            "WITH {ANCHOR}, {BULK}, wide AS (SELECT a.oid FROM x a CROSS JOIN x b) \
+         {OUTPUT} WHERE id NOT IN (SELECT oid FROM wide LIMIT {tail}) LIMIT 1"
+        )
+    };
+    // The common comparison cost is 1+100+97 for projections, 9*(100*100+1)
+    // for the sibling CTEs, 97*100+1 for the first IN subquery, 1 IN comparison,
+    // 45 projections and 45 IN comparisons for the second, and 1 result.
+    let mut comparisons = format!("WITH {ANCHOR}, {BULK}, y AS (SELECT oid FROM x LIMIT 97)");
+    for index in 0..9 {
+        comparisons.push_str(&format!(
+            ", step{index} AS (SELECT a.oid FROM x a CROSS JOIN x b LIMIT 1)"
+        ));
+    }
+    comparisons.push_str(&format!(
+        " {OUTPUT} WHERE id NOT IN (SELECT a.oid FROM y a CROSS JOIN x b LIMIT 1) \
+         AND id NOT IN (SELECT oid FROM x LIMIT 45)"
+    ));
+    let cases = [
+        (
+            "rows",
+            16_384,
+            rows(tail),
+            rows(tail + 1),
+            "row limit exceeded",
+        ),
+        (
+            "comparisons",
+            100_000,
+            format!("{comparisons} LIMIT 1"),
+            format!("{comparisons} AND id NOT IN (0::oid) LIMIT 1"),
+            "join work limit exceeded",
+        ),
+    ];
+    println!(
+        "cat14_42_fixture native_tables=101 provider_rows={provider_rows} before={before} subquery_rows={tail}/{}",
+        tail + 1
+    );
+    for (label, count, good, bad, _) in &cases {
+        println!("cat14_42_sql {label} {count} {good}");
+        println!("cat14_42_sql {label} {} {bad}", count + 1);
+    }
+    for (user, socket) in [("owner", &mut owner), ("reader", &mut reader)] {
+        for (label, count, good, bad, diagnostic) in &cases {
+            let started = std::time::Instant::now();
+            accepted(socket, good, oid);
+            rejected(&query(socket, bad), "54000", diagnostic, b'I');
+            assert!(ok(socket, "SELECT 1", b'I').contains(&(b'D', row(&[Some("1")]))));
+
+            // Parse/Bind/Describe succeed. Only Execute can fail, before any row,
+            // command completion or suspension. Rebind the same statement after
+            // failure to guard against a partial result surviving in the cache.
+            parse(socket, bad, b'I');
+            for (format, status) in [(0, b'I'), (1, b'E')] {
+                if status == b'E' {
+                    ok(socket, "BEGIN", b'T');
+                }
+                bind(socket, format);
+                send(socket, b'E', b"portal\0\0\0\0\x01");
+                rejected(&sync(socket), "54000", diagnostic, status);
+                if status == b'E' {
+                    rejected(&query(socket, "SELECT 1"), "25P02", "", b'E');
+                    ok(socket, "ROLLBACK", b'I');
+                }
+                close(socket, b"Pportal\0");
+                assert_eq!(sync(socket), [(b'3', vec![]), (b'Z', vec![b'I'])]);
+            }
+            close(socket, b"Sbudget\0");
+            assert_eq!(sync(socket), [(b'3', vec![]), (b'Z', vec![b'I'])]);
+            accepted(socket, good, oid);
+            println!(
+                "cat14_42_result {user} {label} {count}/{}: id={oid} absent=NULL types=(26,4,-1)x2 origins=(0,0)x2 formats=0/1 SQLSTATE=54000,25P02 status=I/T/E/I elapsed={:?}",
+                count + 1,
+                started.elapsed()
+            );
+        }
+    }
+    ok(
+        &mut owner,
+        "GRANT SELECT ON public.cat14_42_t TO cat14_42_reader",
+        b'I',
+    );
+    assert!(ok(&mut reader, USER_TABLE, b'I').contains(&(b'D', row(&[Some("7")]))));
+    ok(
+        &mut owner,
+        "REVOKE SELECT ON public.cat14_42_t FROM cat14_42_reader",
+        b'I',
+    );
+    rejected(&query(&mut reader, USER_TABLE), "42501", "", b'I');
+    ok(&mut owner, "DROP TABLE public.cat14_42_t", b'I');
+    assert_eq!(
+        ok(&mut reader, &format!("WITH {ANCHOR} {OUTPUT}"), b'I'),
+        [
+            description((0, 0), 0),
+            (b'C', b"SELECT 0\0".to_vec()),
+            (b'Z', vec![b'I'])
+        ]
+    );
+    for socket in [&mut reader, &mut owner, &mut admin] {
+        send(socket, b'X', &[]);
+    }
+}
