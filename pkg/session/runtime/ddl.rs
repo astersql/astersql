@@ -806,6 +806,17 @@ impl ConcreteSession {
         // existing durable catalog; MySQL keeps its canonical folded spelling.
         table.Name = ast::NewCIStr(relation_name(&statement.Table));
         table.ExactName = self.sql_dialect() == ast::SqlDialect::PostgreSQL;
+        // Certify only the declaration we parsed, including when CREATE LIKE
+        // copied a model that carried the source table's options.
+        table.PostgreSQLStorageOptions = (table.ExactName
+            && statement.ReferTable.is_none()
+            && statement.Select.is_none()
+            && statement.Options.is_empty()
+            && statement.Partition.is_none()
+            && statement.TemporaryKeyword == ast::TemporaryKeyword::None
+            && shard_row_id_bits.is_none()
+            && pre_split_regions.is_none())
+        .then(Vec::new);
         if !table.ExactName && statement.ReferTable.is_none() {
             // A native table UNIQUE declaration is also a real constraint.
             // Capture its source while the AST exists; standalone CREATE INDEX

@@ -119,6 +119,13 @@ pub struct TableInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub PostgreSQLNamespace: Option<(i64, String)>,
+    /// Declared PG storage options. None means unknown; an empty list records
+    /// that the CREATE TABLE declaration specified no options.
+    #[serde(
+        rename = "postgresql_storage_options",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub PostgreSQLStorageOptions: Option<Vec<String>>,
     /// Declared PG primary constraint, including PKIsHandle without an index row.
     #[serde(
         rename = "postgresql_primary_constraint",

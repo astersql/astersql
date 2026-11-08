@@ -4335,6 +4335,35 @@ fn pg13_007_contract() {
             row(&[Some("2"), None, Some("0"), None, Some("p"), Some("f")])
         )
     );
+    let storage_options = |name: &str| {
+        let snapshot = domain.info_schema();
+        let tables = snapshot
+            .SchemaTableInfos(&astersql_infoschema::CiString::new("pg13_007_admin"))
+            .unwrap();
+        let table = tables
+            .iter()
+            .filter_map(|table| table.model_meta.as_deref())
+            .find(|table| table.Name.O == name)
+            .unwrap();
+        serde_json::to_value(table)
+            .unwrap()
+            .get("postgresql_storage_options")
+            .cloned()
+    };
+    assert_eq!(storage_options("rel_t"), Some(serde_json::json!([])));
+    for sql in [
+        "ALTER TABLE public.rel_t RENAME TO rel_renamed",
+        "ALTER TABLE public.rel_renamed RENAME TO rel_t",
+    ] {
+        let result = query(&mut a, sql);
+        assert!(!result.iter().any(|m| m.0 == b'E'), "{sql}: {result:?}");
+    }
+    domain.reload().unwrap();
+    assert_eq!(storage_options("rel_t"), Some(serde_json::json!([])));
+    native
+        .execute("CREATE TABLE pg13_007_admin.native_copy LIKE pg13_007_admin.rel_t")
+        .unwrap();
+    assert_eq!(storage_options("native_copy"), None);
     for field in ["xmin", "reloptions"] {
         let got = query(
             &mut a,
@@ -4359,6 +4388,7 @@ fn pg13_007_contract() {
     assert!(legacy[0].1.windows(5).any(|s| s == b"0A000"));
     let adopted = query(&mut a, "ALTER TABLE public.legacy OWNER TO root");
     assert!(!adopted.iter().any(|m| m.0 == b'E'), "{adopted:?}");
+    assert_eq!(storage_options("legacy"), None);
     let legacy = query(
         &mut b,
         "SELECT c.relowner FROM pg_class c WHERE c.relname='legacy'",
