@@ -158,6 +158,7 @@ const MAX_CATALOG_AGGREGATE_BYTES: usize = 1024 * 1024;
 const CLASS_RELTUPLES: usize = 26;
 const CLASS_INDEX_TABLE_ID: usize = 27;
 const CLASS_INDEX_ID: usize = 28;
+const CLASS_RELPAGES: usize = 29;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MaterializedColumn {
     name: String,
@@ -2503,7 +2504,7 @@ impl CatalogQuery {
         let local_slot = slot % CATALOG_ROW_WIDTH;
         let attribute = match (relation.name.as_str(), local_slot) {
             ("pg_namespace", 1)
-            | ("pg_class", 1 | CLASS_RELTUPLES)
+            | ("pg_class", 1 | CLASS_RELTUPLES | CLASS_RELPAGES)
             | ("pg_description", 2)
             | ("pg_settings" | "pg_indexes", _) => {
                 SYSTEM_CATALOG_ATTRIBUTES
@@ -4514,13 +4515,18 @@ impl CatalogQuery {
                 row[4] = Value::Signed(-1);
                 row[5] = Value::Signed(0);
                 row[6] = Value::Text(
-                    (!matches!(column.relation, "pg_settings" | "pg_indexes")).to_string(),
+                    (!matches!(
+                        (column.relation, column.slot),
+                        ("pg_settings" | "pg_indexes", _)
+                            | ("pg_class", CLASS_RELTUPLES | CLASS_RELPAGES)
+                    ))
+                    .to_string(),
                 );
                 row[8] = Value::Text("true".into());
                 let (collation, length) = match column.type_oid {
                     19 => (950, 64), // name uses the C collation.
                     25 => (100, -1), // text uses the database default collation.
-                    700 => (0, 4),
+                    23 | 700 => (0, 4),
                     _ => unreachable!("registered system column type"),
                 };
                 row[15] = Value::Signed(collation);
@@ -5128,24 +5134,20 @@ impl CatalogQuery {
                     .is_some_and(|r| r.name == "pg_class")
                 {
                     let local = slot % CATALOG_ROW_WIDTH;
-                    if local == CLASS_RELTUPLES && row[base] != Value::Null {
-                        let unavailable = || {
-                            database_identity_unavailable("index tuple statistics are unavailable")
-                        };
+                    if local == CLASS_RELTUPLES {
                         let (Some(Value::Signed(table)), Some(Value::Signed(index))) = (
                             row.get(base + CLASS_INDEX_TABLE_ID),
                             row.get(base + CLASS_INDEX_ID),
                         ) else {
-                            return Err(unavailable());
+                            return Ok(Value::Null);
                         };
                         let mut counts = execution.index_entry_counts.borrow_mut();
                         let counts = counts.entry(*table).or_insert_with(|| {
                             execution.context.pg_analyzed_index_entry_counts(*table)
                         });
-                        return counts
+                        return Ok(counts
                             .get(index)
-                            .map(|count| Value::Float(*count as f64))
-                            .ok_or_else(unavailable);
+                            .map_or(Value::Null, |count| Value::Float(*count as f64)));
                     }
                     if local == 15 && row[slot - local] != Value::Null && row[slot] == Value::Null {
                         return Err(database_identity_unavailable(
@@ -7654,6 +7656,13 @@ const SYSTEM_CATALOG_ATTRIBUTES: &[SystemCatalogAttribute] = &[
         type_oid: 700,
     },
     SystemCatalogAttribute {
+        relation: "pg_class",
+        slot: CLASS_RELPAGES,
+        attribute: 10,
+        name: "relpages",
+        type_oid: 23,
+    },
+    SystemCatalogAttribute {
         relation: "pg_indexes",
         slot: 0,
         attribute: 1,
@@ -8476,6 +8485,9 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_class", "reltablespace") => (14, oid),
         ("pg_class", "relam") => (15, oid),
         ("pg_class", "reltuples") => (CLASS_RELTUPLES, 4),
+        // KV index storage has no PostgreSQL relation pages. The catalog
+        // row's default SQL NULL preserves pgJDBC's int4 PAGES field.
+        ("pg_class", "relpages") => (CLASS_RELPAGES, 3),
         ("pg_class", "relchecks") => (16, 2),
         ("pg_class", "relhasindex") => (17, 1),
         ("pg_class", "relhasrules") => (18, 1),

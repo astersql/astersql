@@ -32255,11 +32255,12 @@ fn cat14_56_index_facts() {
             JOIN pg_catalog.pg_am am ON ci.relam=am.oid
             WHERE ci.relname='Ix%_Facts'
         ) t ORDER BY t.position"#;
-    const TUPLES: &str =
-        r#"SELECT c.reltuples FROM pg_catalog.pg_class c WHERE c.relname='Ix%_Facts'"#;
-    const PAGES: &str =
-        r#"SELECT c.relpages FROM pg_catalog.pg_class c WHERE c.relname='Ix%_Facts'"#;
-    const TUPLE_COLUMNS: &[RefreshColumn] = &[("reltuples", 700, 4, 1259, 11)];
+    const STATS: &str =
+        r#"SELECT c.reltuples,c.relpages FROM pg_catalog.pg_class c WHERE c.relname='Ix%_Facts'"#;
+    const STAT_COLUMNS: &[RefreshColumn] = &[
+        ("reltuples", 700, 4, 1259, 11),
+        ("relpages", 23, 4, 1259, 10),
+    ];
 
     let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
     native.execute(&format!("CREATE DATABASE {DB}")).unwrap();
@@ -32349,52 +32350,25 @@ fn cat14_56_index_facts() {
             ]
         );
         assert!(mask.contains(&(b'D', row(&[Some("1"), None, Some("t")]))));
-        let rejected = |socket: &mut TcpStream, sql: &str, message: &str, state: u8| {
-            let messages = query(socket, sql);
-            assert_eq!(messages.last(), Some(&(b'Z', vec![state])));
-            assert!(
-                !messages.iter().any(|(tag, _)| *tag == b'D'),
-                "{messages:?}"
-            );
-            assert!(
-                messages.iter().any(|(tag, body)| {
-                    *tag == b'E'
-                        && body.windows(7).any(|w| w == b"C0A000\0")
-                        && body.windows(message.len()).any(|w| w == message.as_bytes())
-                }),
-                "{sql}: {messages:?}"
-            );
+        let assert_stats = |socket: &mut TcpStream, tuples: Option<&str>| {
+            for format in [None, Some(0), Some(1)] {
+                refresh_request(socket, STATS, format);
+                assert_refresh_result(
+                    &until_ready(socket),
+                    format,
+                    STAT_COLUMNS,
+                    &[vec![tuples, None]],
+                );
+                if format.is_some() {
+                    close_refresh_statement(socket);
+                }
+            }
         };
-        rejected(
-            &mut owner,
-            TUPLES,
-            "index tuple statistics are unavailable",
-            b'I',
-        );
-        rejected(&mut owner, PAGES, "relpages", b'I');
+        assert_stats(&mut owner, None);
         native
             .execute(&format!("ANALYZE TABLE {DB}.`Mixed.Dot`"))
             .unwrap();
-
-        for format in [None, Some(0), Some(1)] {
-            refresh_request(&mut owner, TUPLES, format);
-            assert_refresh_result(
-                &until_ready(&mut owner),
-                format,
-                TUPLE_COLUMNS,
-                &[vec![Some("2")]],
-            );
-            if format.is_some() {
-                close_refresh_statement(&mut owner);
-            }
-        }
-
-        refresh_query_ok(&mut owner, "BEGIN", b'T');
-        rejected(&mut owner, PAGES, "relpages", b'E');
-        refresh_query_ok(&mut owner, "ROLLBACK", b'I');
-        assert!(
-            refresh_query_ok(&mut owner, "SELECT 1", b'I').contains(&(b'D', row(&[Some("1")])))
-        );
+        assert_stats(&mut owner, Some("2"));
         refresh_query_ok(&mut owner, r#"DROP TABLE public."Mixed.Dot""#, b'I');
         assert_refresh_result(
             &query(&mut owner, INDEX),
@@ -32414,12 +32388,11 @@ fn cat14_56_index_facts() {
         ] {
             refresh_query_ok(&mut owner, sql, b'I');
         }
-        rejected(
-            &mut owner,
-            TUPLES,
-            "index tuple statistics are unavailable",
-            b'I',
-        );
+        assert_stats(&mut owner, None);
+        native
+            .execute(&format!("ANALYZE TABLE {DB}.`Mixed.Dot`"))
+            .unwrap();
+        assert_stats(&mut owner, Some("0"));
         send(&mut owner, b'X', &[]);
         send(&mut admin, b'X', &[]);
     }));
