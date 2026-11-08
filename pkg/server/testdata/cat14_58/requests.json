@@ -1,0 +1,5773 @@
+{
+  "client": "DataGrip 2025.1.3 DB-251.26094.87",
+  "os": "macOS 26.1 (25B78) arm64",
+  "jre": "JBR-21.0.7+9-895.130-jcef (build 21.0.7+9-b895.130)",
+  "driver": "pgJDBC 42.7.13 (JDBC4.2)",
+  "driver_sha256": "6e0e4cc2d8cae902084f8a2b18728b073a6fd9d1f87c9d8bff8f298c18185b93",
+  "reference": "PostgreSQL 18.6",
+  "datagrip_session": 272894638,
+  "captured_at": "2026-11-08T14:40:38+08:00",
+  "wire_sha256": "a8f1515fa4fd0566c03a227ee44b5bc7b5782c78d05ab530afb76b020343dec3",
+  "field_order": [
+    "name",
+    "table_oid",
+    "attribute_number",
+    "type_oid",
+    "typlen",
+    "typmod",
+    "format"
+  ],
+  "requests": [
+    {
+      "number": 1,
+      "target": null,
+      "sql": "select version()",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "response": {
+        "fields": [
+          [
+            "version",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 2,
+      "target": null,
+      "sql": "SET application_name = 'DataGrip 2025.1.3'",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "response": {
+        "fields": [],
+        "sqlstate": null,
+        "C": "SET",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 3,
+      "target": null,
+      "sql": "select current_database() as a, current_schemas(false) as b",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250098",
+        "sql": "select current_database() as a, current_schemas(false) as b"
+      },
+      "response": {
+        "fields": [
+          [
+            "a",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "b",
+            0,
+            0,
+            1003,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 4,
+      "target": null,
+      "sql": "select current_database(), current_schema(), current_user",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "response": {
+        "fields": [
+          [
+            "current_database",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "current_schema",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "current_user",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 5,
+      "target": null,
+      "sql": "select round(extract(epoch from pg_postmaster_start_time() at time zone 'UTC')) as startup_time",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250099",
+        "sql": "select round(extract(epoch from pg_postmaster_start_time() at time zone 'UTC')) as startup_time"
+      },
+      "response": {
+        "fields": [
+          [
+            "startup_time",
+            0,
+            0,
+            1700,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 6,
+      "target": null,
+      "sql": "select L.transactionid::varchar::bigint as transaction_id\nfrom pg_catalog.pg_locks L\nwhere L.transactionid is not null\norder by pg_catalog.age(L.transactionid) desc\nlimit 1",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250100",
+        "sql": "select L.transactionid::varchar::bigint as transaction_id\nfrom pg_catalog.pg_locks L\nwhere L.transactionid is not null\norder by pg_catalog.age(L.transactionid) desc\nlimit 1"
+      },
+      "response": {
+        "fields": [
+          [
+            "transaction_id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 7,
+      "target": null,
+      "sql": "select case\n  when pg_catalog.pg_is_in_recovery()\n    then null\n  else\n    (pg_catalog.txid_current() % 4294967296)::varchar::bigint\n  end as current_txid",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250101",
+        "sql": "select case\n  when pg_catalog.pg_is_in_recovery()\n    then null\n  else\n    (pg_catalog.txid_current() % 4294967296)::varchar::bigint\n  end as current_txid"
+      },
+      "response": {
+        "fields": [
+          [
+            "current_txid",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 8,
+      "target": "db",
+      "sql": "select N.oid::bigint as id,\n       datname as name,\n       D.description,\n       datistemplate as is_template,\n       datallowconn as allow_connections,\n       pg_catalog.pg_get_userbyid(N.datdba) as \"owner\"\nfrom pg_catalog.pg_database N\n  left join pg_catalog.pg_shdescription D on N.oid = D.objoid\norder by case when datname = pg_catalog.current_database() then -1::bigint else N.oid::bigint end",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250102",
+        "sql": "select N.oid::bigint as id,\n       datname as name,\n       D.description,\n       datistemplate as is_template,\n       datallowconn as allow_connections,\n       pg_catalog.pg_get_userbyid(N.datdba) as \"owner\"\nfrom pg_catalog.pg_database N\n  left join pg_catalog.pg_shdescription D on N.oid = D.objoid\norder by case when datname = pg_catalog.current_database() then -1::bigint else N.oid::bigint end"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "name",
+            1262,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "description",
+            2396,
+            3,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "is_template",
+            1262,
+            6,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "allow_connections",
+            1262,
+            7,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "3136333836",
+            "63617431345f35385f63617074757265",
+            null,
+            "66",
+            "74",
+            "63617431345f35385f6f776e6572"
+          ],
+          [
+            "31",
+            "74656d706c61746531",
+            "64656661756c742074656d706c61746520666f72206e657720646174616261736573",
+            "74",
+            "74",
+            "63617431345f35385f61646d696e"
+          ],
+          [
+            "34",
+            "74656d706c61746530",
+            "756e6d6f6469666961626c6520656d707479206461746162617365",
+            "74",
+            "66",
+            "63617431345f35385f61646d696e"
+          ],
+          [
+            "35",
+            "706f737467726573",
+            "64656661756c742061646d696e69737472617469766520636f6e6e656374696f6e206461746162617365",
+            "66",
+            "74",
+            "63617431345f35385f61646d696e"
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 9,
+      "target": "schema",
+      "sql": "select N.oid::bigint as id,\n       N.xmin as state_number,\n       nspname as name,\n       D.description,\n       pg_catalog.pg_get_userbyid(N.nspowner) as \"owner\"\nfrom pg_catalog.pg_namespace N\n  left join pg_catalog.pg_description D on N.oid = D.objoid\norder by case when nspname = pg_catalog.current_schema() then -1::bigint else N.oid::bigint end",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250103",
+        "sql": "select N.oid::bigint as id,\n       N.xmin as state_number,\n       nspname as name,\n       D.description,\n       pg_catalog.pg_get_userbyid(N.nspowner) as \"owner\"\nfrom pg_catalog.pg_namespace N\n  left join pg_catalog.pg_description D on N.oid = D.objoid\norder by case when nspname = pg_catalog.current_schema() then -1::bigint else N.oid::bigint end"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2615,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "description",
+            2609,
+            4,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "32323030",
+            "373630",
+            "7075626c6963",
+            "7374616e64617264207075626c696320736368656d61",
+            "70675f64617461626173655f6f776e6572"
+          ],
+          [
+            "3131",
+            "353435",
+            "70675f636174616c6f67",
+            "73797374656d20636174616c6f6720736368656d61",
+            "63617431345f35385f61646d696e"
+          ],
+          [
+            "3939",
+            "31",
+            "70675f746f617374",
+            "726573657276656420736368656d6120666f7220544f415354207461626c6573",
+            "63617431345f35385f61646d696e"
+          ],
+          [
+            "3132373932",
+            "353531",
+            "696e666f726d6174696f6e5f736368656d61",
+            null,
+            "63617431345f35385f61646d696e"
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 10,
+      "target": null,
+      "sql": "SELECT typinput='pg_catalog.array_in'::regproc as is_array, typtype, typname, pg_type.oid   FROM pg_catalog.pg_type   LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r           from pg_namespace as ns           join ( select s.r, (current_schemas(false))[s.r] as nspname                    from generate_series(1, array_upper(current_schemas(false), 1)) as s(r) ) as r          using ( nspname )        ) as sp     ON sp.nspoid = typnamespace  WHERE pg_type.oid = $1  ORDER BY sp.r, pg_type.oid DESC",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "000000000000001c"
+      ],
+      "result_formats": [],
+      "response": {
+        "fields": [
+          [
+            "is_array",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "typtype",
+            1247,
+            7,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "typname",
+            1247,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "oid",
+            1247,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 11,
+      "target": null,
+      "sql": "show DateStyle",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250104",
+        "sql": "show DateStyle"
+      },
+      "response": {
+        "fields": [
+          [
+            "DateStyle",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SHOW",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 12,
+      "target": null,
+      "sql": "select name, is_dst from pg_catalog.pg_timezone_names\nunion distinct\nselect abbrev as name, is_dst from pg_catalog.pg_timezone_abbrevs",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250105",
+        "sql": "select name, is_dst from pg_catalog.pg_timezone_names\nunion distinct\nselect abbrev as name, is_dst from pg_catalog.pg_timezone_abbrevs"
+      },
+      "response": {
+        "fields": [
+          [
+            "name",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "is_dst",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 783",
+        "Z": "I",
+        "row_count": 783
+      }
+    },
+    {
+      "number": 13,
+      "target": null,
+      "sql": "select R.oid::bigint as role_id, rolname as role_name,\n  rolsuper is_super, rolinherit is_inherit,\n  rolcreaterole can_createrole, rolcreatedb can_createdb,\n  rolcanlogin can_login, rolreplication /* false */ is_replication,\n  rolconnlimit conn_limit, rolvaliduntil valid_until,\n  rolbypassrls /* false */ bypass_rls, rolconfig config,\n  D.description\nfrom pg_catalog.pg_roles R\n  left join pg_catalog.pg_shdescription D on D.objoid = R.oid",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250106",
+        "sql": "select R.oid::bigint as role_id, rolname as role_name,\n  rolsuper is_super, rolinherit is_inherit,\n  rolcreaterole can_createrole, rolcreatedb can_createdb,\n  rolcanlogin can_login, rolreplication /* false */ is_replication,\n  rolconnlimit conn_limit, rolvaliduntil valid_until,\n  rolbypassrls /* false */ bypass_rls, rolconfig config,\n  D.description\nfrom pg_catalog.pg_roles R\n  left join pg_catalog.pg_shdescription D on D.objoid = R.oid"
+      },
+      "response": {
+        "fields": [
+          [
+            "role_id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "role_name",
+            12000,
+            1,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "is_super",
+            12000,
+            2,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "is_inherit",
+            12000,
+            3,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "can_createrole",
+            12000,
+            4,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "can_createdb",
+            12000,
+            5,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "can_login",
+            12000,
+            6,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "is_replication",
+            12000,
+            7,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "conn_limit",
+            12000,
+            8,
+            23,
+            4,
+            -1,
+            0
+          ],
+          [
+            "valid_until",
+            12000,
+            10,
+            1184,
+            8,
+            -1,
+            0
+          ],
+          [
+            "bypass_rls",
+            12000,
+            11,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "config",
+            12000,
+            12,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "description",
+            2396,
+            3,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 19",
+        "Z": "I",
+        "row_count": 19
+      }
+    },
+    {
+      "number": 14,
+      "target": null,
+      "sql": "select member id, roleid role_id, admin_option\n          from pg_catalog.pg_auth_members order by id, roleid::text",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250107",
+        "sql": "select member id, roleid role_id, admin_option\n          from pg_catalog.pg_auth_members order by id, roleid::text"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            1261,
+            3,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "role_id",
+            1261,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "admin_option",
+            1261,
+            5,
+            16,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 3",
+        "Z": "I",
+        "row_count": 3
+      }
+    },
+    {
+      "number": 15,
+      "target": null,
+      "sql": "select T.oid::bigint as id, T.spcname as name,\n       T.xmin as state_number, pg_catalog.pg_get_userbyid(T.spcowner) as owner,\n       pg_catalog.pg_tablespace_location(T.oid) /* null */ as location,\n       T.spcoptions /* null */ as options,\n       D.description as comment\nfrom pg_catalog.pg_tablespace T\n  left join pg_catalog.pg_shdescription D on D.objoid = T.oid\n--  where pg_catalog.age(T.xmin) <= #TXAGE",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250108",
+        "sql": "select T.oid::bigint as id, T.spcname as name,\n       T.xmin as state_number, pg_catalog.pg_get_userbyid(T.spcowner) as owner,\n       pg_catalog.pg_tablespace_location(T.oid) /* null */ as location,\n       T.spcoptions /* null */ as options,\n       D.description as comment\nfrom pg_catalog.pg_tablespace T\n  left join pg_catalog.pg_shdescription D on D.objoid = T.oid\n--  where pg_catalog.age(T.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "name",
+            1213,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            1213,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "location",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "options",
+            1213,
+            5,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "comment",
+            2396,
+            3,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 2",
+        "Z": "I",
+        "row_count": 2
+      }
+    },
+    {
+      "number": 16,
+      "target": null,
+      "sql": "select T.oid as object_id,\n                 T.spcacl as acl\n          from pg_catalog.pg_tablespace T \n          union all\n          select T.oid as object_id,\n                 T.datacl as acl\n          from pg_catalog.pg_database T ",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250109",
+        "sql": "select T.oid as object_id,\n                 T.spcacl as acl\n          from pg_catalog.pg_tablespace T \n          union all\n          select T.oid as object_id,\n                 T.datacl as acl\n          from pg_catalog.pg_database T"
+      },
+      "response": {
+        "fields": [
+          [
+            "object_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "acl",
+            0,
+            0,
+            1034,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 6",
+        "Z": "I",
+        "row_count": 6
+      }
+    },
+    {
+      "number": 17,
+      "target": null,
+      "sql": "SELECT typinput='pg_catalog.array_in'::regproc as is_array, typtype, typname, pg_type.oid   FROM pg_catalog.pg_type   LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r           from pg_namespace as ns           join ( select s.r, (current_schemas(false))[s.r] as nspname                    from generate_series(1, array_upper(current_schemas(false), 1)) as s(r) ) as r          using ( nspname )        ) as sp     ON sp.nspoid = typnamespace  WHERE pg_type.oid = $1  ORDER BY sp.r, pg_type.oid DESC",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "000000000000040a"
+      ],
+      "result_formats": [],
+      "response": {
+        "fields": [
+          [
+            "is_array",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "typtype",
+            1247,
+            7,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "typname",
+            1247,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "oid",
+            1247,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 18,
+      "target": null,
+      "sql": "SELECT e.typdelim FROM pg_catalog.pg_type t, pg_catalog.pg_type e WHERE t.oid = $1 and t.typelem = e.oid",
+      "parse_types": [
+        23
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000040a"
+      ],
+      "result_formats": [],
+      "response": {
+        "fields": [
+          [
+            "typdelim",
+            1247,
+            11,
+            18,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 19,
+      "target": null,
+      "sql": "SELECT e.oid, n.nspname = ANY(current_schemas(true)), n.nspname, e.typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_type e ON t.typelem = e.oid JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid = $1",
+      "parse_types": [
+        23
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000040a"
+      ],
+      "result_formats": [],
+      "response": {
+        "fields": [
+          [
+            "oid",
+            1247,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "?column?",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "nspname",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "typname",
+            1247,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 20,
+      "target": null,
+      "sql": "SELECT typinput='pg_catalog.array_in'::regproc as is_array, typtype, typname, pg_type.oid   FROM pg_catalog.pg_type   LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r           from pg_namespace as ns           join ( select s.r, (current_schemas(false))[s.r] as nspname                    from generate_series(1, array_upper(current_schemas(false), 1)) as s(r) ) as r          using ( nspname )        ) as sp     ON sp.nspoid = typnamespace  WHERE pg_type.oid = $1  ORDER BY sp.r, pg_type.oid DESC",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000409"
+      ],
+      "result_formats": [],
+      "response": {
+        "fields": [
+          [
+            "is_array",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "typtype",
+            1247,
+            7,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "typname",
+            1247,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "oid",
+            1247,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 21,
+      "target": null,
+      "sql": "select N.oid::bigint as id,\n       N.xmin as state_number,\n       nspname as name,\n       D.description,\n       pg_catalog.pg_get_userbyid(N.nspowner) as \"owner\"\nfrom pg_catalog.pg_namespace N\n  left join pg_catalog.pg_description D on N.oid = D.objoid\norder by case when nspname = pg_catalog.current_schema() then -1::bigint else N.oid::bigint end",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250110",
+        "sql": "select N.oid::bigint as id,\n       N.xmin as state_number,\n       nspname as name,\n       D.description,\n       pg_catalog.pg_get_userbyid(N.nspowner) as \"owner\"\nfrom pg_catalog.pg_namespace N\n  left join pg_catalog.pg_description D on N.oid = D.objoid\norder by case when nspname = pg_catalog.current_schema() then -1::bigint else N.oid::bigint end"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2615,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "description",
+            2609,
+            4,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 22,
+      "target": null,
+      "sql": "select N.oid::bigint as id,\n       N.xmin as state_number,\n       nspname as name,\n       D.description,\n       pg_catalog.pg_get_userbyid(N.nspowner) as \"owner\"\nfrom pg_catalog.pg_namespace N\n  left join pg_catalog.pg_description D on N.oid = D.objoid\norder by case when nspname = pg_catalog.current_schema() then -1::bigint else N.oid::bigint end",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250111",
+        "sql": "select N.oid::bigint as id,\n       N.xmin as state_number,\n       nspname as name,\n       D.description,\n       pg_catalog.pg_get_userbyid(N.nspowner) as \"owner\"\nfrom pg_catalog.pg_namespace N\n  left join pg_catalog.pg_description D on N.oid = D.objoid\norder by case when nspname = pg_catalog.current_schema() then -1::bigint else N.oid::bigint end"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2615,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "description",
+            2609,
+            4,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 23,
+      "target": null,
+      "sql": "select usesuper\nfrom pg_user\nwhere usename = current_user",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250112",
+        "sql": "select usesuper\nfrom pg_user\nwhere usename = current_user"
+      },
+      "response": {
+        "fields": [
+          [
+            "usesuper",
+            12014,
+            4,
+            16,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 24,
+      "target": null,
+      "sql": "select t.oid as id,\n       t.xmin as state_number,\n       t.evtname as name,\n       t.evtevent as event,\n       t.evtfoid as routine_id,\n       pg_catalog.pg_get_userbyid(t.evtowner) as owner,\n       t.evttags as tags,\n       case when t.evtenabled = 'D' then 1 else 0 end as is_disabled\nfrom pg_catalog.pg_event_trigger t\n--  where pg_catalog.age(t.xmin) <= #TXAGE",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250113",
+        "sql": "select t.oid as id,\n       t.xmin as state_number,\n       t.evtname as name,\n       t.evtevent as event,\n       t.evtfoid as routine_id,\n       pg_catalog.pg_get_userbyid(t.evtowner) as owner,\n       t.evttags as tags,\n       case when t.evtenabled = 'D' then 1 else 0 end as is_disabled\nfrom pg_catalog.pg_event_trigger t\n--  where pg_catalog.age(t.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            3466,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            3466,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            3466,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "event",
+            3466,
+            3,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "routine_id",
+            3466,
+            5,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "tags",
+            3466,
+            7,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "is_disabled",
+            0,
+            0,
+            23,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 25,
+      "target": null,
+      "sql": "select fdw.oid as id,\n       fdw.xmin as state_number,\n       fdw.fdwname as name,\n       pr.proname as handler,\n       nspc.nspname as handler_schema,\n       pr2.proname as validator,\n       nspc2.nspname as validator_schema,\n       fdw.fdwoptions as options,\n       pg_catalog.pg_get_userbyid(fdw.fdwowner) as \"owner\"\nfrom pg_catalog.pg_foreign_data_wrapper fdw\n     left outer join pg_catalog.pg_proc pr on fdw.fdwhandler = pr.oid\n     left outer join pg_catalog.pg_namespace nspc on pr.pronamespace = nspc.oid\n     left outer join pg_catalog.pg_proc pr2 on fdw.fdwvalidator = pr2.oid\n     left outer join pg_catalog.pg_namespace nspc2 on pr2.pronamespace = nspc2.oid\n  --  where pg_catalog.age(fdw.xmin) <= #TXAGE",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250114",
+        "sql": "select fdw.oid as id,\n       fdw.xmin as state_number,\n       fdw.fdwname as name,\n       pr.proname as handler,\n       nspc.nspname as handler_schema,\n       pr2.proname as validator,\n       nspc2.nspname as validator_schema,\n       fdw.fdwoptions as options,\n       pg_catalog.pg_get_userbyid(fdw.fdwowner) as \"owner\"\nfrom pg_catalog.pg_foreign_data_wrapper fdw\n     left outer join pg_catalog.pg_proc pr on fdw.fdwhandler = pr.oid\n     left outer join pg_catalog.pg_namespace nspc on pr.pronamespace = nspc.oid\n     left outer join pg_catalog.pg_proc pr2 on fdw.fdwvalidator = pr2.oid\n     left outer join pg_catalog.pg_namespace nspc2 on pr2.pronamespace = nspc2.oid\n  --  where pg_catalog.age(fdw.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            2328,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2328,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            2328,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "handler",
+            1255,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "handler_schema",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "validator",
+            1255,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "validator_schema",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "options",
+            2328,
+            7,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 26,
+      "target": null,
+      "sql": "select srv.oid as id,\n       srv.srvfdw as fdw_id,\n       srv.xmin as state_number,\n       srv.srvname as name,\n       srv.srvtype as type,\n       srv.srvversion as version,\n       srv.srvoptions as options,\n       pg_catalog.pg_get_userbyid(srv.srvowner) as \"owner\"\nfrom pg_catalog.pg_foreign_server srv\n  --  where pg_catalog.age(srv.xmin) <= #TXAGE",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250115",
+        "sql": "select srv.oid as id,\n       srv.srvfdw as fdw_id,\n       srv.xmin as state_number,\n       srv.srvname as name,\n       srv.srvtype as type,\n       srv.srvversion as version,\n       srv.srvoptions as options,\n       pg_catalog.pg_get_userbyid(srv.srvowner) as \"owner\"\nfrom pg_catalog.pg_foreign_server srv\n  --  where pg_catalog.age(srv.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            1417,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "fdw_id",
+            1417,
+            4,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            1417,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            1417,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "type",
+            1417,
+            5,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "version",
+            1417,
+            6,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "options",
+            1417,
+            8,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 27,
+      "target": null,
+      "sql": "select umid as id,\n       srvid as server_id,\n       usename as user,\n       umoptions as options\nfrom pg_catalog.pg_user_mappings\norder by server_id",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250116",
+        "sql": "select umid as id,\n       srvid as server_id,\n       usename as user,\n       umoptions as options\nfrom pg_catalog.pg_user_mappings\norder by server_id"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            12338,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "server_id",
+            12338,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "user",
+            12338,
+            5,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "options",
+            12338,
+            6,
+            1009,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 28,
+      "target": null,
+      "sql": "select A.oid as access_method_id,\n       A.xmin as state_number,\n       A.amname as access_method_name\n       ,\n       A.amhandler::oid as handler_id,\n       pg_catalog.quote_ident(N.nspname) || '.' || pg_catalog.quote_ident(P.proname) as handler_name,\n       A.amtype as access_method_type\n       \nfrom pg_am A\n  join pg_proc P on A.amhandler::oid = P.oid\n  join pg_namespace N on P.pronamespace = N.oid\n  \n--  where pg_catalog.age(A.xmin) <= #TXAGE",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250117",
+        "sql": "select A.oid as access_method_id,\n       A.xmin as state_number,\n       A.amname as access_method_name\n       ,\n       A.amhandler::oid as handler_id,\n       pg_catalog.quote_ident(N.nspname) || '.' || pg_catalog.quote_ident(P.proname) as handler_name,\n       A.amtype as access_method_type\n       \nfrom pg_am A\n  join pg_proc P on A.amhandler::oid = P.oid\n  join pg_namespace N on P.pronamespace = N.oid\n  \n--  where pg_catalog.age(A.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "access_method_id",
+            2601,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2601,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "access_method_name",
+            2601,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "handler_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "handler_name",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "access_method_type",
+            2601,
+            4,
+            18,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 7",
+        "Z": "I",
+        "row_count": 7
+      }
+    },
+    {
+      "number": 29,
+      "target": null,
+      "sql": "select E.oid        as id,\n       E.xmin       as state_number,\n       extname      as name,\n       extversion   as version,\n       extnamespace as schema_id,\n       nspname      as schema_name\n       ,\n       array(select unnest\n             from unnest(available_versions)\n             where unnest > extversion) as available_updates\n       \nfrom pg_catalog.pg_extension E\n       join pg_namespace N on E.extnamespace = N.oid\n       left join (select name, array_agg(version) as available_versions\n                  from pg_available_extension_versions()\n                  group by name) V on E.extname = V.name\n       \n--  where pg_catalog.age(E.xmin) <= #TXAGE",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250118",
+        "sql": "select E.oid        as id,\n       E.xmin       as state_number,\n       extname      as name,\n       extversion   as version,\n       extnamespace as schema_id,\n       nspname      as schema_name\n       ,\n       array(select unnest\n             from unnest(available_versions)\n             where unnest > extversion) as available_updates\n       \nfrom pg_catalog.pg_extension E\n       join pg_namespace N on E.extnamespace = N.oid\n       left join (select name, array_agg(version) as available_versions\n                  from pg_available_extension_versions()\n                  group by name) V on E.extname = V.name\n       \n--  where pg_catalog.age(E.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            3079,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            3079,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            3079,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "version",
+            3079,
+            6,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "schema_id",
+            3079,
+            4,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "schema_name",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "available_updates",
+            0,
+            0,
+            1009,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 30,
+      "target": null,
+      "sql": "select l.oid as id, l.xmin state_number, lanname as name, lanpltrusted as trusted,\n       h.proname as handler, hs.nspname as handlerSchema,\n       i.proname as inline, isc.nspname as inlineSchema,\n       v.proname as validator, vs.nspname as validatorSchema\nfrom pg_catalog.pg_language l\n    left join pg_catalog.pg_proc h on h.oid = lanplcallfoid\n    left join pg_catalog.pg_namespace hs on hs.oid = h.pronamespace\n    left join pg_catalog.pg_proc i on i.oid = laninline\n    left join pg_catalog.pg_namespace isc on isc.oid = i.pronamespace\n    left join pg_catalog.pg_proc v on v.oid = lanvalidator\n    left join pg_catalog.pg_namespace vs on vs.oid = v.pronamespace\n--  where pg_catalog.age(l.xmin) <= #TXAGE\norder by lanname",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250119",
+        "sql": "select l.oid as id, l.xmin state_number, lanname as name, lanpltrusted as trusted,\n       h.proname as handler, hs.nspname as handlerSchema,\n       i.proname as inline, isc.nspname as inlineSchema,\n       v.proname as validator, vs.nspname as validatorSchema\nfrom pg_catalog.pg_language l\n    left join pg_catalog.pg_proc h on h.oid = lanplcallfoid\n    left join pg_catalog.pg_namespace hs on hs.oid = h.pronamespace\n    left join pg_catalog.pg_proc i on i.oid = laninline\n    left join pg_catalog.pg_namespace isc on isc.oid = i.pronamespace\n    left join pg_catalog.pg_proc v on v.oid = lanvalidator\n    left join pg_catalog.pg_namespace vs on vs.oid = v.pronamespace\n--  where pg_catalog.age(l.xmin) <= #TXAGE\norder by lanname"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            2612,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2612,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            2612,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "trusted",
+            2612,
+            5,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "handler",
+            1255,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "handlerschema",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "inline",
+            1255,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "inlineschema",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "validator",
+            1255,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "validatorschema",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 31,
+      "target": null,
+      "sql": "select D.objoid id, case\n    when 'pg_catalog.pg_event_trigger'::regclass = classoid then 'T'\n    when 'pg_catalog.pg_am'::regclass = classoid then 'A'\n    when 'pg_catalog.pg_cast'::regclass = classoid then 'C'\n    when 'pg_catalog.pg_foreign_data_wrapper'::regclass = classoid then 'W'\n    when 'pg_catalog.pg_foreign_server'::regclass = classoid then 'S'\n    when 'pg_catalog.pg_language'::regclass = classoid then 'L'\n    when 'pg_catalog.pg_extension'::regclass = classoid then 'E'\n    \n  end as kind,\n  D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\nwhere classoid in (\n  'pg_catalog.pg_event_trigger'::regclass,\n  'pg_catalog.pg_am'::regclass,\n  'pg_catalog.pg_cast'::regclass,\n  'pg_catalog.pg_foreign_data_wrapper'::regclass,\n  'pg_catalog.pg_foreign_server'::regclass,\n  'pg_catalog.pg_language'::regclass\n  ,\n  'pg_catalog.pg_extension'::regclass\n  \n)\n--  and pg_catalog.age(D.xmin) <= #TXAGE",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250120",
+        "sql": "select D.objoid id, case\n    when 'pg_catalog.pg_event_trigger'::regclass = classoid then 'T'\n    when 'pg_catalog.pg_am'::regclass = classoid then 'A'\n    when 'pg_catalog.pg_cast'::regclass = classoid then 'C'\n    when 'pg_catalog.pg_foreign_data_wrapper'::regclass = classoid then 'W'\n    when 'pg_catalog.pg_foreign_server'::regclass = classoid then 'S'\n    when 'pg_catalog.pg_language'::regclass = classoid then 'L'\n    when 'pg_catalog.pg_extension'::regclass = classoid then 'E'\n    \n  end as kind,\n  D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\nwhere classoid in (\n  'pg_catalog.pg_event_trigger'::regclass,\n  'pg_catalog.pg_am'::regclass,\n  'pg_catalog.pg_cast'::regclass,\n  'pg_catalog.pg_foreign_data_wrapper'::regclass,\n  'pg_catalog.pg_foreign_server'::regclass,\n  'pg_catalog.pg_language'::regclass\n  ,\n  'pg_catalog.pg_extension'::regclass\n  \n)\n--  and pg_catalog.age(D.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            2609,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "kind",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "sub_id",
+            2609,
+            3,
+            23,
+            4,
+            -1,
+            0
+          ],
+          [
+            "description",
+            2609,
+            4,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 12",
+        "Z": "I",
+        "row_count": 12
+      }
+    },
+    {
+      "number": 32,
+      "target": null,
+      "sql": "select T.oid as object_id,\n                 T.fdwacl as acl\n          from pg_catalog.pg_foreign_data_wrapper T \n          union all\n          select T.oid as object_id,\n                 T.lanacl as acl\n          from pg_catalog.pg_language T \n          union all\n          select T.oid as object_id,\n                 T.nspacl as acl\n          from pg_catalog.pg_namespace T \n          union all\n          select T.oid as object_id,\n                 T.srvacl as acl\n          from pg_catalog.pg_foreign_server T \n          ",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250121",
+        "sql": "select T.oid as object_id,\n                 T.fdwacl as acl\n          from pg_catalog.pg_foreign_data_wrapper T \n          union all\n          select T.oid as object_id,\n                 T.lanacl as acl\n          from pg_catalog.pg_language T \n          union all\n          select T.oid as object_id,\n                 T.nspacl as acl\n          from pg_catalog.pg_namespace T \n          union all\n          select T.oid as object_id,\n                 T.srvacl as acl\n          from pg_catalog.pg_foreign_server T"
+      },
+      "response": {
+        "fields": [
+          [
+            "object_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "acl",
+            0,
+            0,
+            1034,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 8",
+        "Z": "I",
+        "row_count": 8
+      }
+    },
+    {
+      "number": 33,
+      "target": null,
+      "sql": "select C.oid,\n       C.xmin as state_number,\n       C.castsource as castsource_id,\n       pg_catalog.quote_ident(SN.nspname) || '.' || pg_catalog.quote_ident(S.typname) as castsource_name,\n       C.casttarget as casttarget_id,\n       pg_catalog.quote_ident(TN.nspname) || '.' || pg_catalog.quote_ident(T.typname) as casttarget_name,\n       C.castfunc as castfunc_id,\n       pg_catalog.quote_ident(FN.nspname) || '.' || pg_catalog.quote_ident(F.proname) as castfunc_name,\n       C.castcontext,\n       C.castmethod\nfrom pg_cast C\n     left outer join pg_proc F on C.castfunc::oid = F.oid\n     left outer join pg_namespace FN on F.pronamespace = FN.oid\n     join pg_type S on C.castsource::oid = S.oid\n     join pg_namespace SN on S.typnamespace = SN.oid\n     join pg_type T on C.casttarget::oid = T.oid\n     join pg_namespace TN on T.typnamespace = TN.oid\n--  where pg_catalog.age(C.xmin) <= #TXAGE",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250122",
+        "sql": "select C.oid,\n       C.xmin as state_number,\n       C.castsource as castsource_id,\n       pg_catalog.quote_ident(SN.nspname) || '.' || pg_catalog.quote_ident(S.typname) as castsource_name,\n       C.casttarget as casttarget_id,\n       pg_catalog.quote_ident(TN.nspname) || '.' || pg_catalog.quote_ident(T.typname) as casttarget_name,\n       C.castfunc as castfunc_id,\n       pg_catalog.quote_ident(FN.nspname) || '.' || pg_catalog.quote_ident(F.proname) as castfunc_name,\n       C.castcontext,\n       C.castmethod\nfrom pg_cast C\n     left outer join pg_proc F on C.castfunc::oid = F.oid\n     left outer join pg_namespace FN on F.pronamespace = FN.oid\n     join pg_type S on C.castsource::oid = S.oid\n     join pg_namespace SN on S.typnamespace = SN.oid\n     join pg_type T on C.casttarget::oid = T.oid\n     join pg_namespace TN on T.typnamespace = TN.oid\n--  where pg_catalog.age(C.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "oid",
+            2605,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2605,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "castsource_id",
+            2605,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "castsource_name",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "casttarget_id",
+            2605,
+            3,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "casttarget_name",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "castfunc_id",
+            2605,
+            4,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "castfunc_name",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "castcontext",
+            2605,
+            5,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "castmethod",
+            2605,
+            6,
+            18,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 235",
+        "Z": "I",
+        "row_count": 235
+      }
+    },
+    {
+      "number": 34,
+      "target": null,
+      "sql": "select E.oid   as extension_id,\n       D.objid as member_id\nfrom pg_extension E join pg_depend D\n  on E.oid = D.refobjid and\n     D.refclassid = 'pg_extension'::regclass::oid\nwhere D.deptype = 'e'\norder by extension_id",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250123",
+        "sql": "select E.oid   as extension_id,\n       D.objid as member_id\nfrom pg_extension E join pg_depend D\n  on E.oid = D.refobjid and\n     D.refclassid = 'pg_extension'::regclass::oid\nwhere D.deptype = 'e'\norder by extension_id"
+      },
+      "response": {
+        "fields": [
+          [
+            "extension_id",
+            3079,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "member_id",
+            2608,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 35,
+      "target": "seq",
+      "sql": "select cls.xmin as sequence_state_number,\n       sq.seqrelid as sequence_id,\n       cls.relname as sequence_name,\n       pg_catalog.format_type(sq.seqtypid, null) as data_type,\n       sq.seqstart as start_value,\n       sq.seqincrement as inc_value,\n       sq.seqmin as min_value,\n       sq.seqmax as max_value,\n       sq.seqcache as cache_size,\n       sq.seqcycle as cycle_option,\n       pg_catalog.pg_get_userbyid(cls.relowner) as \"owner\"\nfrom pg_catalog.pg_sequence sq\n    join pg_class cls on sq.seqrelid = cls.oid\n    where cls.relnamespace = $1::oid\n--  and pg_catalog.age(cls.xmin) <= #TXAGE\n--  and cls.relname in ( :[*f_names] )",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250124",
+        "sql": "select cls.xmin as sequence_state_number,\n       sq.seqrelid as sequence_id,\n       cls.relname as sequence_name,\n       pg_catalog.format_type(sq.seqtypid, null) as data_type,\n       sq.seqstart as start_value,\n       sq.seqincrement as inc_value,\n       sq.seqmin as min_value,\n       sq.seqmax as max_value,\n       sq.seqcache as cache_size,\n       sq.seqcycle as cycle_option,\n       pg_catalog.pg_get_userbyid(cls.relowner) as \"owner\"\nfrom pg_catalog.pg_sequence sq\n    join pg_class cls on sq.seqrelid = cls.oid\n    where cls.relnamespace = ?::oid\n--  and pg_catalog.age(cls.xmin) <= #TXAGE\n--  and cls.relname in ( :[*f_names] )"
+      },
+      "response": {
+        "fields": [
+          [
+            "sequence_state_number",
+            1259,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "sequence_id",
+            2224,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "sequence_name",
+            1259,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "data_type",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "start_value",
+            2224,
+            3,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "inc_value",
+            2224,
+            4,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "min_value",
+            2224,
+            6,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "max_value",
+            2224,
+            5,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "cache_size",
+            2224,
+            7,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "cycle_option",
+            2224,
+            8,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "373631",
+            "3136343031",
+            "64675f646f635f73",
+            "626967696e74",
+            "37",
+            "33",
+            "31",
+            "313030",
+            "35",
+            "74",
+            "63617431345f35385f6f776e6572"
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 36,
+      "target": null,
+      "sql": "select T.oid as type_id,\n       T.xmin as type_state_number,\n       T.typname as type_name,\n       T.typtype as type_sub_kind,\n       T.typcategory as type_category,\n       T.typrelid as class_id,\n       T.typbasetype as base_type_id,\n       case when T.typtype in ('c','e') then null\n            else pg_catalog.format_type(T.typbasetype, T.typtypmod) end as type_def,\n       T.typndims as dimensions_number,\n       T.typdefault as default_expression,\n       T.typnotnull as mandatory,\n       pg_catalog.pg_get_userbyid(T.typowner) as \"owner\"\nfrom pg_catalog.pg_type T\n         left outer join pg_catalog.pg_class C\n             on T.typrelid = C.oid\nwhere T.typnamespace = $1::oid\n  --  and T.typname in ( :[*f_names] )\n  --  and pg_catalog.age(T.xmin) <= #TXAGE\n  and (T.typtype in ('d','e') or\n       C.relkind = 'c'::\"char\" or\n       (T.typtype = 'b' and (T.typelem = 0 OR T.typcategory <> 'A')) or\n       T.typtype = 'p' and not T.typisdefined)\norder by 1",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250125",
+        "sql": "select T.oid as type_id,\n       T.xmin as type_state_number,\n       T.typname as type_name,\n       T.typtype as type_sub_kind,\n       T.typcategory as type_category,\n       T.typrelid as class_id,\n       T.typbasetype as base_type_id,\n       case when T.typtype in ('c','e') then null\n            else pg_catalog.format_type(T.typbasetype, T.typtypmod) end as type_def,\n       T.typndims as dimensions_number,\n       T.typdefault as default_expression,\n       T.typnotnull as mandatory,\n       pg_catalog.pg_get_userbyid(T.typowner) as \"owner\"\nfrom pg_catalog.pg_type T\n         left outer join pg_catalog.pg_class C\n             on T.typrelid = C.oid\nwhere T.typnamespace = ?::oid\n  --  and T.typname in ( :[*f_names] )\n  --  and pg_catalog.age(T.xmin) <= #TXAGE\n  and (T.typtype in ('d','e') or\n       C.relkind = 'c'::\"char\" or\n       (T.typtype = 'b' and (T.typelem = 0 OR T.typcategory <> 'A')) or\n       T.typtype = 'p' and not T.typisdefined)\norder by 1"
+      },
+      "response": {
+        "fields": [
+          [
+            "type_id",
+            1247,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "type_state_number",
+            1247,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "type_name",
+            1247,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "type_sub_kind",
+            1247,
+            7,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "type_category",
+            1247,
+            8,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "class_id",
+            1247,
+            12,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "base_type_id",
+            1247,
+            26,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "type_def",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "dimensions_number",
+            1247,
+            28,
+            23,
+            4,
+            -1,
+            0
+          ],
+          [
+            "default_expression",
+            1247,
+            31,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "mandatory",
+            1247,
+            25,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 37,
+      "target": "table",
+      "sql": "select T.relkind as table_kind,\n       T.relname as table_name,\n       T.oid as table_id,\n       T.xmin as table_state_number,\n       false /* T.relhasoids */ as table_with_oids,\n       T.reltablespace as tablespace_id,\n       T.reloptions as options,\n       T.relpersistence as persistence,\n       (select pg_catalog.array_agg(inhparent::bigint order by inhseqno)::varchar from pg_catalog.pg_inherits where T.oid = inhrelid) as ancestors,\n       (select pg_catalog.array_agg(inhrelid::bigint order by inhrelid)::varchar from pg_catalog.pg_inherits where T.oid = inhparent) as successors,\n       T.relispartition /* false */ as is_partition,\n       pg_catalog.pg_get_partkeydef(T.oid) /* null */ as partition_key,\n       pg_catalog.pg_get_expr(T.relpartbound, T.oid) /* null */ as partition_expression,\n       T.relam am_id,\n       pg_catalog.pg_get_userbyid(T.relowner) as \"owner\"\nfrom pg_catalog.pg_class T\nwhere relnamespace = $1::oid\n       and relkind in ('r', 'm', 'v', 'f', 'p')\n--  and pg_catalog.age(T.xmin) <= #TXAGE\n--  and T.relname in ( :[*f_names] )\norder by table_kind, table_id",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250126",
+        "sql": "select T.relkind as table_kind,\n       T.relname as table_name,\n       T.oid as table_id,\n       T.xmin as table_state_number,\n       false /* T.relhasoids */ as table_with_oids,\n       T.reltablespace as tablespace_id,\n       T.reloptions as options,\n       T.relpersistence as persistence,\n       (select pg_catalog.array_agg(inhparent::bigint order by inhseqno)::varchar from pg_catalog.pg_inherits where T.oid = inhrelid) as ancestors,\n       (select pg_catalog.array_agg(inhrelid::bigint order by inhrelid)::varchar from pg_catalog.pg_inherits where T.oid = inhparent) as successors,\n       T.relispartition /* false */ as is_partition,\n       pg_catalog.pg_get_partkeydef(T.oid) /* null */ as partition_key,\n       pg_catalog.pg_get_expr(T.relpartbound, T.oid) /* null */ as partition_expression,\n       T.relam am_id,\n       pg_catalog.pg_get_userbyid(T.relowner) as \"owner\"\nfrom pg_catalog.pg_class T\nwhere relnamespace = ?::oid\n       and relkind in ('r', 'm', 'v', 'f', 'p')\n--  and pg_catalog.age(T.xmin) <= #TXAGE\n--  and T.relname in ( :[*f_names] )\norder by table_kind, table_id"
+      },
+      "response": {
+        "fields": [
+          [
+            "table_kind",
+            1259,
+            18,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "table_name",
+            1259,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "table_id",
+            1259,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "table_state_number",
+            1259,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "table_with_oids",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "tablespace_id",
+            1259,
+            9,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "options",
+            1259,
+            33,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "persistence",
+            1259,
+            17,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "ancestors",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "successors",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "is_partition",
+            1259,
+            28,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "partition_key",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "partition_expression",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "am_id",
+            1259,
+            7,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "72",
+            "64675f646f63",
+            "3136333837",
+            "373631",
+            "66",
+            "30",
+            null,
+            "70",
+            null,
+            null,
+            "66",
+            null,
+            null,
+            "32",
+            "63617431345f35385f6f776e6572"
+          ],
+          [
+            "76",
+            "64675f646f635f76",
+            "3136333937",
+            "373631",
+            "66",
+            "30",
+            null,
+            "70",
+            null,
+            null,
+            "66",
+            null,
+            null,
+            "30",
+            "63617431345f35385f6f776e6572"
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 2",
+        "Z": "I",
+        "row_count": 2
+      }
+    },
+    {
+      "number": 38,
+      "target": null,
+      "sql": "select ft.ftrelid as table_id,\n       srv.srvname as table_server,\n       ft.ftoptions as table_options,\n       pg_catalog.pg_get_userbyid(cls.relowner) as \"owner\"\nfrom pg_catalog.pg_foreign_table ft\n     left outer join pg_catalog.pg_foreign_server srv on ft.ftserver = srv.oid\n     join pg_catalog.pg_class cls on ft.ftrelid = cls.oid\nwhere cls.relnamespace = $1::oid\n  --  and pg_catalog.age(ft.xmin) <= #TXAGE\n  --  and cls.relname in ( :[*f_names] )\norder by table_id",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250127",
+        "sql": "select ft.ftrelid as table_id,\n       srv.srvname as table_server,\n       ft.ftoptions as table_options,\n       pg_catalog.pg_get_userbyid(cls.relowner) as \"owner\"\nfrom pg_catalog.pg_foreign_table ft\n     left outer join pg_catalog.pg_foreign_server srv on ft.ftserver = srv.oid\n     join pg_catalog.pg_class cls on ft.ftrelid = cls.oid\nwhere cls.relnamespace = ?::oid\n  --  and pg_catalog.age(ft.xmin) <= #TXAGE\n  --  and cls.relname in ( :[*f_names] )\norder by table_id"
+      },
+      "response": {
+        "fields": [
+          [
+            "table_id",
+            3118,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "table_server",
+            1417,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "table_options",
+            3118,
+            3,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 39,
+      "target": null,
+      "sql": "with schema_procs as (select prorettype, proargtypes, proallargtypes\n                      from pg_catalog.pg_proc\n                      where pronamespace = $1::oid\n                        /* and pg_catalog.age(xmin) <= #TXAGE */ ),\n     schema_opers as (select oprleft, oprright, oprresult\n                      from pg_catalog.pg_operator\n                      where oprnamespace = $2::oid\n                        /* and pg_catalog.age(xmin) <= #TXAGE */ ),\n     schema_aggregates as (select A.aggtranstype , A.aggmtranstype \n                           from pg_catalog.pg_aggregate A\n                           join pg_catalog.pg_proc P\n                             on A.aggfnoid = P.oid\n                           where P.pronamespace = $3::oid\n                           /* and (pg_catalog.age(A.xmin) <= #TXAGE or pg_catalog.age(P.xmin) <= #TXAGE) */),\n     schema_arg_types as ( select prorettype as type_id\n                           from schema_procs\n                           union\n                           select distinct unnest(proargtypes) as type_id\n                           from schema_procs\n                           union\n                           select distinct unnest(proallargtypes) as type_id\n                           from schema_procs\n                           union\n                           select oprleft as type_id\n                           from schema_opers\n                           where oprleft is not null\n                           union\n                           select oprright as type_id\n                           from schema_opers\n                           where oprright is not null\n                           union\n                           select oprresult as type_id\n                           from schema_opers\n                           where oprresult is not null\n                           union\n                           select aggtranstype::oid as type_id\n                           from schema_aggregates\n                           union\n                           select aggmtranstype::oid as type_id\n                           from schema_aggregates\n                           \n                           )\nselect type_id, pg_catalog.format_type(type_id, null) as type_spec\nfrom schema_arg_types\nwhere type_id <> 0 -- todo unclear how to frag",
+      "parse_types": [
+        20,
+        20,
+        20
+      ],
+      "param_formats": [
+        1,
+        1,
+        1
+      ],
+      "params_hex": [
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250128",
+        "sql": "with schema_procs as (select prorettype, proargtypes, proallargtypes\n                      from pg_catalog.pg_proc\n                      where pronamespace = ?::oid\n                        /* and pg_catalog.age(xmin) <= #TXAGE */ ),\n     schema_opers as (select oprleft, oprright, oprresult\n                      from pg_catalog.pg_operator\n                      where oprnamespace = ?::oid\n                        /* and pg_catalog.age(xmin) <= #TXAGE */ ),\n     schema_aggregates as (select A.aggtranstype , A.aggmtranstype \n                           from pg_catalog.pg_aggregate A\n                           join pg_catalog.pg_proc P\n                             on A.aggfnoid = P.oid\n                           where P.pronamespace = ?::oid\n                           /* and (pg_catalog.age(A.xmin) <= #TXAGE or pg_catalog.age(P.xmin) <= #TXAGE) */),\n     schema_arg_types as ( select prorettype as type_id\n                           from schema_procs\n                           union\n                           select distinct unnest(proargtypes) as type_id\n                           from schema_procs\n                           union\n                           select distinct unnest(proallargtypes) as type_id\n                           from schema_procs\n                           union\n                           select oprleft as type_id\n                           from schema_opers\n                           where oprleft is not null\n                           union\n                           select oprright as type_id\n                           from schema_opers\n                           where oprright is not null\n                           union\n                           select oprresult as type_id\n                           from schema_opers\n                           where oprresult is not null\n                           union\n                           select aggtranstype::oid as type_id\n                           from schema_aggregates\n                           union\n                           select aggmtranstype::oid as type_id\n                           from schema_aggregates\n                           \n                           )\nselect type_id, pg_catalog.format_type(type_id, null) as type_spec\nfrom schema_arg_types\nwhere type_id <> 0 -- todo unclear how to frag"
+      },
+      "response": {
+        "fields": [
+          [
+            "type_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "type_spec",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 40,
+      "target": null,
+      "sql": "with languages as (select oid as lang_oid, lanname as lang\n                   from pg_catalog.pg_language),\n     routines as (select proname as r_name,\n                         prolang as lang_oid,\n                         oid as r_id,\n                         xmin as r_state_number,\n                         proargnames as arg_names,\n                         proargmodes as arg_modes,\n                         proargtypes::int[] as in_arg_types,\n                         proallargtypes::int[] as all_arg_types,\n                         pg_catalog.pg_get_expr(proargdefaults, 0) as arg_defaults,\n                         provariadic as arg_variadic_id,\n                         prorettype as ret_type_id,\n                         proretset as ret_set,\n                         prokind /* case when proiswindow then 'w'\n                                                when proisagg then 'a'\n                                                else 'f'\n                                           end */ as kind,\n                         provolatile as volatile_kind,\n                         proisstrict as is_strict,\n                         prosecdef as is_security_definer,\n                         proconfig as configuration_parameters,\n                         procost as cost,\n                         pg_catalog.pg_get_userbyid(proowner) as \"owner\",\n                         prorows as rows ,\n                         proleakproof as is_leakproof  ,\n                         proparallel as concurrency_kind \n                  from pg_catalog.pg_proc\n                  where pronamespace = $1::oid\n                    --  and proname in ( :[*f_names] )\n                    and not (prokind = 'a') /* proisagg */\n                    /* and pg_catalog.age(xmin) <= #TXAGE */)\nselect *\nfrom routines natural join languages",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250129",
+        "sql": "with languages as (select oid as lang_oid, lanname as lang\n                   from pg_catalog.pg_language),\n     routines as (select proname as r_name,\n                         prolang as lang_oid,\n                         oid as r_id,\n                         xmin as r_state_number,\n                         proargnames as arg_names,\n                         proargmodes as arg_modes,\n                         proargtypes::int[] as in_arg_types,\n                         proallargtypes::int[] as all_arg_types,\n                         pg_catalog.pg_get_expr(proargdefaults, 0) as arg_defaults,\n                         provariadic as arg_variadic_id,\n                         prorettype as ret_type_id,\n                         proretset as ret_set,\n                         prokind /* case when proiswindow then 'w'\n                                                when proisagg then 'a'\n                                                else 'f'\n                                           end */ as kind,\n                         provolatile as volatile_kind,\n                         proisstrict as is_strict,\n                         prosecdef as is_security_definer,\n                         proconfig as configuration_parameters,\n                         procost as cost,\n                         pg_catalog.pg_get_userbyid(proowner) as \"owner\",\n                         prorows as rows ,\n                         proleakproof as is_leakproof  ,\n                         proparallel as concurrency_kind \n                  from pg_catalog.pg_proc\n                  where pronamespace = ?::oid\n                    --  and proname in ( :[*f_names] )\n                    and not (prokind = 'a') /* proisagg */\n                    /* and pg_catalog.age(xmin) <= #TXAGE */)\nselect *\nfrom routines natural join languages"
+      },
+      "response": {
+        "fields": [
+          [
+            "lang_oid",
+            1255,
+            5,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "r_name",
+            1255,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "r_id",
+            1255,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "r_state_number",
+            1255,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "arg_names",
+            1255,
+            23,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "arg_modes",
+            1255,
+            22,
+            1002,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "in_arg_types",
+            0,
+            0,
+            1007,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "all_arg_types",
+            0,
+            0,
+            1007,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "arg_defaults",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "arg_variadic_id",
+            1255,
+            8,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "ret_type_id",
+            1255,
+            19,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "ret_set",
+            1255,
+            14,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "kind",
+            1255,
+            10,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "volatile_kind",
+            1255,
+            15,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "is_strict",
+            1255,
+            13,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "is_security_definer",
+            1255,
+            11,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "configuration_parameters",
+            1255,
+            29,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "cost",
+            1255,
+            6,
+            700,
+            4,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "rows",
+            1255,
+            7,
+            700,
+            4,
+            -1,
+            0
+          ],
+          [
+            "is_leakproof",
+            1255,
+            12,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "concurrency_kind",
+            1255,
+            16,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "lang",
+            2612,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 41,
+      "target": null,
+      "sql": "select P.oid as aggregate_id,\n       P.xmin as state_number,\n       P.proname as aggregate_name,\n       P.proargnames as arg_names,\n       P.proargmodes as arg_modes,\n       P.proargtypes::int[] as in_arg_types,\n       P.proallargtypes::int[] as all_arg_types,\n       A.aggtransfn::oid as transition_function_id,\n       A.aggtransfn::regproc::text as transition_function_name,\n       A.aggtranstype as transition_type,\n       A.aggfinalfn::oid as final_function_id,\n       case when A.aggfinalfn::oid = 0 then null else A.aggfinalfn::regproc::varchar end as final_function_name,\n       case when A.aggfinalfn::oid = 0 then 0 else P.prorettype end as final_return_type,\n       A.agginitval as initial_value,\n       A.aggsortop as sort_operator_id,\n       case when A.aggsortop = 0 then null else A.aggsortop::regoper::varchar end as sort_operator_name,\n       pg_catalog.pg_get_userbyid(P.proowner) as \"owner\"\n       ,\n       A.aggfinalextra as final_extra,\n       A.aggtransspace as state_size,\n       A.aggmtransfn::oid as moving_transition_id,\n       case when A.aggmtransfn::oid = 0 then null else A.aggmtransfn::regproc::varchar end as moving_transition_name,\n       A.aggminvtransfn::oid as inverse_transition_id,\n       case when A.aggminvtransfn::oid = 0 then null else A.aggminvtransfn::regproc::varchar end as inverse_transition_name,\n       A.aggmtranstype::oid as moving_state_type,\n       A.aggmtransspace as moving_state_size,\n       A.aggmfinalfn::oid as moving_final_id,\n       case when A.aggmfinalfn::oid = 0 then null else A.aggmfinalfn::regproc::varchar end as moving_final_name,\n       A.aggmfinalextra as moving_final_extra,\n       A.aggminitval as moving_initial_value,\n       A.aggkind as aggregate_kind,\n       A.aggnumdirectargs as direct_args\n       \n       ,\n       A.aggcombinefn::oid as combine_function_id,\n       case when A.aggcombinefn::oid = 0 then null else A.aggcombinefn::regproc::varchar end as combine_function_name,\n       A.aggserialfn::oid as serialization_function_id,\n       case when A.aggserialfn::oid = 0 then null else A.aggserialfn::regproc::varchar end as serialization_function_name,\n       A.aggdeserialfn::oid as deserialization_function_id,\n       case when A.aggdeserialfn::oid = 0 then null else A.aggdeserialfn::regproc::varchar end as deserialization_function_name,\n       P.proparallel as concurrency_kind\n       \nfrom pg_catalog.pg_aggregate A\njoin pg_catalog.pg_proc P\n  on A.aggfnoid = P.oid\nwhere P.pronamespace = $1::oid\n--  and P.proname in ( :[*f_names] )\n--  and (pg_catalog.age(A.xmin) <= #TXAGE or pg_catalog.age(P.xmin) <= #TXAGE)\norder by P.oid",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250130",
+        "sql": "select P.oid as aggregate_id,\n       P.xmin as state_number,\n       P.proname as aggregate_name,\n       P.proargnames as arg_names,\n       P.proargmodes as arg_modes,\n       P.proargtypes::int[] as in_arg_types,\n       P.proallargtypes::int[] as all_arg_types,\n       A.aggtransfn::oid as transition_function_id,\n       A.aggtransfn::regproc::text as transition_function_name,\n       A.aggtranstype as transition_type,\n       A.aggfinalfn::oid as final_function_id,\n       case when A.aggfinalfn::oid = 0 then null else A.aggfinalfn::regproc::varchar end as final_function_name,\n       case when A.aggfinalfn::oid = 0 then 0 else P.prorettype end as final_return_type,\n       A.agginitval as initial_value,\n       A.aggsortop as sort_operator_id,\n       case when A.aggsortop = 0 then null else A.aggsortop::regoper::varchar end as sort_operator_name,\n       pg_catalog.pg_get_userbyid(P.proowner) as \"owner\"\n       ,\n       A.aggfinalextra as final_extra,\n       A.aggtransspace as state_size,\n       A.aggmtransfn::oid as moving_transition_id,\n       case when A.aggmtransfn::oid = 0 then null else A.aggmtransfn::regproc::varchar end as moving_transition_name,\n       A.aggminvtransfn::oid as inverse_transition_id,\n       case when A.aggminvtransfn::oid = 0 then null else A.aggminvtransfn::regproc::varchar end as inverse_transition_name,\n       A.aggmtranstype::oid as moving_state_type,\n       A.aggmtransspace as moving_state_size,\n       A.aggmfinalfn::oid as moving_final_id,\n       case when A.aggmfinalfn::oid = 0 then null else A.aggmfinalfn::regproc::varchar end as moving_final_name,\n       A.aggmfinalextra as moving_final_extra,\n       A.aggminitval as moving_initial_value,\n       A.aggkind as aggregate_kind,\n       A.aggnumdirectargs as direct_args\n       \n       ,\n       A.aggcombinefn::oid as combine_function_id,\n       case when A.aggcombinefn::oid = 0 then null else A.aggcombinefn::regproc::varchar end as combine_function_name,\n       A.aggserialfn::oid as serialization_function_id,\n       case when A.aggserialfn::oid = 0 then null else A.aggserialfn::regproc::varchar end as serialization_function_name,\n       A.aggdeserialfn::oid as deserialization_function_id,\n       case when A.aggdeserialfn::oid = 0 then null else A.aggdeserialfn::regproc::varchar end as deserialization_function_name,\n       P.proparallel as concurrency_kind\n       \nfrom pg_catalog.pg_aggregate A\njoin pg_catalog.pg_proc P\n  on A.aggfnoid = P.oid\nwhere P.pronamespace = ?::oid\n--  and P.proname in ( :[*f_names] )\n--  and (pg_catalog.age(A.xmin) <= #TXAGE or pg_catalog.age(P.xmin) <= #TXAGE)\norder by P.oid"
+      },
+      "response": {
+        "fields": [
+          [
+            "aggregate_id",
+            1255,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            1255,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "aggregate_name",
+            1255,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "arg_names",
+            1255,
+            23,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "arg_modes",
+            1255,
+            22,
+            1002,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "in_arg_types",
+            0,
+            0,
+            1007,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "all_arg_types",
+            0,
+            0,
+            1007,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "transition_function_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "transition_function_name",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "transition_type",
+            2600,
+            17,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "final_function_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "final_function_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "final_return_type",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "initial_value",
+            2600,
+            21,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "sort_operator_id",
+            2600,
+            16,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "sort_operator_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "final_extra",
+            2600,
+            12,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "state_size",
+            2600,
+            18,
+            23,
+            4,
+            -1,
+            0
+          ],
+          [
+            "moving_transition_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "moving_transition_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "inverse_transition_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "inverse_transition_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "moving_state_type",
+            2600,
+            19,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "moving_state_size",
+            2600,
+            20,
+            23,
+            4,
+            -1,
+            0
+          ],
+          [
+            "moving_final_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "moving_final_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "moving_final_extra",
+            2600,
+            13,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "moving_initial_value",
+            2600,
+            22,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "aggregate_kind",
+            2600,
+            2,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "direct_args",
+            2600,
+            3,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "combine_function_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "combine_function_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "serialization_function_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "serialization_function_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "deserialization_function_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "deserialization_function_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "concurrency_kind",
+            1255,
+            16,
+            18,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 42,
+      "target": null,
+      "sql": "select O.oid as op_id,\n       O.xmin as state_number,\n       oprname as op_name,\n       oprkind as op_kind,\n       oprleft as arg_left_type_id,\n       oprright as arg_right_type_id,\n       oprresult as arg_result_type_id,\n       oprcode::oid as main_id,\n       oprcode::varchar as main_name,\n       oprrest::oid as restrict_id,\n       oprrest::varchar as restrict_name,\n       oprjoin::oid as join_id,\n       oprjoin::varchar as join_name,\n       oprcom::oid as com_id,\n       oprcom::regoper::varchar as com_name,\n       oprnegate::oid as neg_id,\n       oprnegate::regoper::varchar as neg_name,\n       oprcanmerge as merges,\n       oprcanhash as hashes,\n       pg_catalog.pg_get_userbyid(O.oprowner) as \"owner\"\nfrom pg_catalog.pg_operator O\nwhere oprnamespace = $1::oid\n  --  and oprname in ( :[*f_names] )\n  --  and pg_catalog.age(xmin) <= #TXAGE",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250131",
+        "sql": "select O.oid as op_id,\n       O.xmin as state_number,\n       oprname as op_name,\n       oprkind as op_kind,\n       oprleft as arg_left_type_id,\n       oprright as arg_right_type_id,\n       oprresult as arg_result_type_id,\n       oprcode::oid as main_id,\n       oprcode::varchar as main_name,\n       oprrest::oid as restrict_id,\n       oprrest::varchar as restrict_name,\n       oprjoin::oid as join_id,\n       oprjoin::varchar as join_name,\n       oprcom::oid as com_id,\n       oprcom::regoper::varchar as com_name,\n       oprnegate::oid as neg_id,\n       oprnegate::regoper::varchar as neg_name,\n       oprcanmerge as merges,\n       oprcanhash as hashes,\n       pg_catalog.pg_get_userbyid(O.oprowner) as \"owner\"\nfrom pg_catalog.pg_operator O\nwhere oprnamespace = ?::oid\n  --  and oprname in ( :[*f_names] )\n  --  and pg_catalog.age(xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "op_id",
+            2617,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2617,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "op_name",
+            2617,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "op_kind",
+            2617,
+            5,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "arg_left_type_id",
+            2617,
+            8,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "arg_right_type_id",
+            2617,
+            9,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "arg_result_type_id",
+            2617,
+            10,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "main_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "main_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "restrict_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "restrict_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "join_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "join_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "com_id",
+            2617,
+            11,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "com_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "neg_id",
+            2617,
+            12,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "neg_name",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "merges",
+            2617,
+            6,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "hashes",
+            2617,
+            7,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 43,
+      "target": null,
+      "sql": "select oid as id,\n       xmin as state_number,\n       collname as name,\n       collcollate as lc_collate,\n       collctype as lc_ctype,\n       pg_catalog.pg_get_userbyid(collowner) as \"owner\"\nfrom pg_catalog.pg_collation\nwhere collnamespace = $1::oid\n  --  and collname in ( :[*f_names] )\n  --  and pg_catalog.age(xmin) <= #TXAGE",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250132",
+        "sql": "select oid as id,\n       xmin as state_number,\n       collname as name,\n       collcollate as lc_collate,\n       collctype as lc_ctype,\n       pg_catalog.pg_get_userbyid(collowner) as \"owner\"\nfrom pg_catalog.pg_collation\nwhere collnamespace = ?::oid\n  --  and collname in ( :[*f_names] )\n  --  and pg_catalog.age(xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            3456,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            3456,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            3456,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "lc_collate",
+            3456,
+            8,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "lc_ctype",
+            3456,
+            9,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 44,
+      "target": null,
+      "sql": "select O.oid as id,\n       O.xmin as state_number,\n       opcname as name,\n       opcintype::regtype::varchar as in_type,\n       case when opckeytype = 0 then null else opckeytype::regtype::varchar end as key_type,\n       opcdefault as is_default,\n       opcfamily as family_id,\n       opfname as family,\n       opcmethod as access_method_id,\n       pg_catalog.pg_get_userbyid(O.opcowner) as \"owner\"\nfrom pg_catalog.pg_opclass O join pg_catalog.pg_opfamily F on F.oid = opcfamily\nwhere opcnamespace = $1::oid\n  --  and opcname in ( :[*f_names] )\n  --  and pg_catalog.age(O.xmin) <= #TXAGE",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250133",
+        "sql": "select O.oid as id,\n       O.xmin as state_number,\n       opcname as name,\n       opcintype::regtype::varchar as in_type,\n       case when opckeytype = 0 then null else opckeytype::regtype::varchar end as key_type,\n       opcdefault as is_default,\n       opcfamily as family_id,\n       opfname as family,\n       opcmethod as access_method_id,\n       pg_catalog.pg_get_userbyid(O.opcowner) as \"owner\"\nfrom pg_catalog.pg_opclass O join pg_catalog.pg_opfamily F on F.oid = opcfamily\nwhere opcnamespace = ?::oid\n  --  and opcname in ( :[*f_names] )\n  --  and pg_catalog.age(O.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            2616,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2616,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            2616,
+            3,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "in_type",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "key_type",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "is_default",
+            2616,
+            8,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "family_id",
+            2616,
+            6,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "family",
+            2753,
+            3,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "access_method_id",
+            2616,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 45,
+      "target": null,
+      "sql": "select O.oid as id,\n       O.xmin as state_number,\n       opfname as name,\n       opfmethod as access_method_id,\n       pg_catalog.pg_get_userbyid(O.opfowner) as \"owner\"\nfrom pg_catalog.pg_opfamily O\nwhere opfnamespace = $1::oid\n  --  and opfname in ( :[*f_names] )\n  --  and pg_catalog.age(xmin) <= #TXAGE",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250134",
+        "sql": "select O.oid as id,\n       O.xmin as state_number,\n       opfname as name,\n       opfmethod as access_method_id,\n       pg_catalog.pg_get_userbyid(O.opfowner) as \"owner\"\nfrom pg_catalog.pg_opfamily O\nwhere opfnamespace = ?::oid\n  --  and opfname in ( :[*f_names] )\n  --  and pg_catalog.age(xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            2753,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            2753,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "name",
+            2753,
+            3,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "access_method_id",
+            2753,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "owner",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 46,
+      "target": null,
+      "sql": "select O.oid as id,\n       O.amopstrategy as strategy,\n       O.amopopr as op_id,\n       O.amopopr::regoperator::varchar as op_sig,\n       O.amopsortfamily /* null */ as sort_family_id,\n       SF.opfname /* null */ as sort_family,\n       O.amopfamily as family_id,\n       C.oid as class_id\nfrom pg_catalog.pg_amop O\n    left join pg_opfamily F on O.amopfamily = F.oid\n    left join pg_opfamily SF on O.amopsortfamily = SF.oid\n    left join pg_depend D on D.classid = 'pg_amop'::regclass and O.oid = D.objid and D.objsubid = 0\n    left join pg_opclass C on D.refclassid = 'pg_opclass'::regclass and C.oid = D.refobjid and D.refobjsubid = 0\nwhere C.opcnamespace = $1::oid or C.opcnamespace is null and F.opfnamespace = $2::oid\n  --  and pg_catalog.age(O.xmin) <= #TXAGE\norder by C.oid, F.oid",
+      "parse_types": [
+        20,
+        20
+      ],
+      "param_formats": [
+        1,
+        1
+      ],
+      "params_hex": [
+        "0000000000000898",
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250135",
+        "sql": "select O.oid as id,\n       O.amopstrategy as strategy,\n       O.amopopr as op_id,\n       O.amopopr::regoperator::varchar as op_sig,\n       O.amopsortfamily /* null */ as sort_family_id,\n       SF.opfname /* null */ as sort_family,\n       O.amopfamily as family_id,\n       C.oid as class_id\nfrom pg_catalog.pg_amop O\n    left join pg_opfamily F on O.amopfamily = F.oid\n    left join pg_opfamily SF on O.amopsortfamily = SF.oid\n    left join pg_depend D on D.classid = 'pg_amop'::regclass and O.oid = D.objid and D.objsubid = 0\n    left join pg_opclass C on D.refclassid = 'pg_opclass'::regclass and C.oid = D.refobjid and D.refobjsubid = 0\nwhere C.opcnamespace = ?::oid or C.opcnamespace is null and F.opfnamespace = ?::oid\n  --  and pg_catalog.age(O.xmin) <= #TXAGE\norder by C.oid, F.oid"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            2602,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "strategy",
+            2602,
+            5,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "op_id",
+            2602,
+            7,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "op_sig",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "sort_family_id",
+            2602,
+            9,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "sort_family",
+            2753,
+            3,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "family_id",
+            2602,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "class_id",
+            2616,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 47,
+      "target": null,
+      "sql": "select P.oid as id,\n       P.amprocnum as num,\n       P.amproc::oid as proc_id,\n       P.amproc::regprocedure::varchar as proc_sig,\n       P.amproclefttype::regtype::varchar as left_type,\n       P.amprocrighttype::regtype::varchar as right_type,\n       P.amprocfamily as family_id,\n       C.oid as class_id\nfrom pg_catalog.pg_amproc P\n    left join pg_opfamily F on P.amprocfamily = F.oid\n    left join pg_depend D on D.classid = 'pg_amproc'::regclass and P.oid = D.objid and D.objsubid = 0\n    left join pg_opclass C on D.refclassid = 'pg_opclass'::regclass and C.oid = D.refobjid and D.refobjsubid = 0\nwhere C.opcnamespace = $1::oid or C.opcnamespace is null and F.opfnamespace = $2::oid\n  --  and pg_catalog.age(P.xmin) <= #TXAGE\norder by C.oid, F.oid",
+      "parse_types": [
+        20,
+        20
+      ],
+      "param_formats": [
+        1,
+        1
+      ],
+      "params_hex": [
+        "0000000000000898",
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250136",
+        "sql": "select P.oid as id,\n       P.amprocnum as num,\n       P.amproc::oid as proc_id,\n       P.amproc::regprocedure::varchar as proc_sig,\n       P.amproclefttype::regtype::varchar as left_type,\n       P.amprocrighttype::regtype::varchar as right_type,\n       P.amprocfamily as family_id,\n       C.oid as class_id\nfrom pg_catalog.pg_amproc P\n    left join pg_opfamily F on P.amprocfamily = F.oid\n    left join pg_depend D on D.classid = 'pg_amproc'::regclass and P.oid = D.objid and D.objsubid = 0\n    left join pg_opclass C on D.refclassid = 'pg_opclass'::regclass and C.oid = D.refobjid and D.refobjsubid = 0\nwhere C.opcnamespace = ?::oid or C.opcnamespace is null and F.opfnamespace = ?::oid\n  --  and pg_catalog.age(P.xmin) <= #TXAGE\norder by C.oid, F.oid"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            2603,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "num",
+            2603,
+            5,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "proc_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "proc_sig",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "left_type",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "right_type",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "family_id",
+            2603,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "class_id",
+            2616,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 48,
+      "target": "column",
+      "sql": "with T as ( select --  distinct\n                  T.oid as table_id, T.relname as table_name\n            from pg_catalog.pg_class T\n                 --  , pg_catalog.pg_attribute A\n            where T.relnamespace = $1::oid\n              and T.relkind in ('r', 'm', 'v', 'f', 'p')\n              --  and (pg_catalog.age(A.xmin) <= #TXAGE or pg_catalog.age(T.xmin) <= #TXAGE)\n              --  and A.attrelid = T.oid\n             --  and T.relname in ( :[*f_names] )\n            )\nselect T.table_id,\n       C.attnum as column_position,\n       C.attname as column_name,\n       C.xmin as column_state_number,\n       C.atttypmod as type_mod,\n       C.attndims as dimensions_number,\n       pg_catalog.format_type(C.atttypid, C.atttypmod) as type_spec,\n       C.atttypid as type_id,\n       C.attnotnull as mandatory,\n       pg_catalog.pg_get_expr(D.adbin, T.table_id) /* D.adsrc */ as column_default_expression,\n       not C.attislocal as column_is_inherited,\n       C.attfdwoptions as options,\n       C.attisdropped as column_is_dropped,\n       C.attidentity /* null */ as identity_kind,\n       C.attgenerated /* null */ as generated\nfrom T\n  join pg_catalog.pg_attribute C on T.table_id = C.attrelid\n  left join pg_catalog.pg_attrdef D on (C.attrelid, C.attnum) = (D.adrelid, D.adnum)\nwhere attnum > 0\norder by table_id, attnum",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250137",
+        "sql": "with T as ( select --  distinct\n                  T.oid as table_id, T.relname as table_name\n            from pg_catalog.pg_class T\n                 --  , pg_catalog.pg_attribute A\n            where T.relnamespace = ?::oid\n              and T.relkind in ('r', 'm', 'v', 'f', 'p')\n              --  and (pg_catalog.age(A.xmin) <= #TXAGE or pg_catalog.age(T.xmin) <= #TXAGE)\n              --  and A.attrelid = T.oid\n             --  and T.relname in ( :[*f_names] )\n            )\nselect T.table_id,\n       C.attnum as column_position,\n       C.attname as column_name,\n       C.xmin as column_state_number,\n       C.atttypmod as type_mod,\n       C.attndims as dimensions_number,\n       pg_catalog.format_type(C.atttypid, C.atttypmod) as type_spec,\n       C.atttypid as type_id,\n       C.attnotnull as mandatory,\n       pg_catalog.pg_get_expr(D.adbin, T.table_id) /* D.adsrc */ as column_default_expression,\n       not C.attislocal as column_is_inherited,\n       C.attfdwoptions as options,\n       C.attisdropped as column_is_dropped,\n       C.attidentity /* null */ as identity_kind,\n       C.attgenerated /* null */ as generated\nfrom T\n  join pg_catalog.pg_attribute C on T.table_id = C.attrelid\n  left join pg_catalog.pg_attrdef D on (C.attrelid, C.attnum) = (D.adrelid, D.adnum)\nwhere attnum > 0\norder by table_id, attnum"
+      },
+      "response": {
+        "fields": [
+          [
+            "table_id",
+            1259,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "column_position",
+            1249,
+            5,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "column_name",
+            1249,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "column_state_number",
+            1249,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "type_mod",
+            1249,
+            6,
+            23,
+            4,
+            -1,
+            0
+          ],
+          [
+            "dimensions_number",
+            1249,
+            7,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "type_spec",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "type_id",
+            1249,
+            3,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "mandatory",
+            1249,
+            12,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "column_default_expression",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "column_is_inherited",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "options",
+            1249,
+            24,
+            1009,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "column_is_dropped",
+            1249,
+            17,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "identity_kind",
+            1249,
+            15,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "generated",
+            1249,
+            16,
+            18,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "3136333837",
+            "31",
+            "6964",
+            "373536",
+            "2d31",
+            "30",
+            "696e7465676572",
+            "3233",
+            "74",
+            null,
+            "66",
+            null,
+            "66",
+            "",
+            ""
+          ],
+          [
+            "3136333837",
+            "32",
+            "6e6f7465",
+            "373536",
+            "3334",
+            "30",
+            "6368617261637465722076617279696e6728333029",
+            "31303433",
+            "66",
+            "277265616479273a3a6368617261637465722076617279696e67",
+            "66",
+            null,
+            "66",
+            "",
+            ""
+          ],
+          [
+            "3136333937",
+            "31",
+            "6964",
+            "373538",
+            "2d31",
+            "30",
+            "696e7465676572",
+            "3233",
+            "66",
+            null,
+            "66",
+            null,
+            "66",
+            "",
+            ""
+          ],
+          [
+            "3136333937",
+            "32",
+            "6e6f7465",
+            "373538",
+            "3334",
+            "30",
+            "6368617261637465722076617279696e6728333029",
+            "31303433",
+            "66",
+            null,
+            "66",
+            null,
+            "66",
+            "",
+            ""
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 49,
+      "target": "index",
+      "sql": "select tab.oid               table_id,\n       tab.relkind           table_kind,\n       ind_stor.relname      index_name,\n       ind_head.indexrelid   index_id,\n       ind_stor.xmin         state_number,\n       ind_head.indisunique  is_unique,\n       ind_head.indisprimary is_primary,\n       ind_head.indnullsnotdistinct /* false */ nulls_not_distinct,\n       pg_catalog.pg_get_expr(ind_head.indpred, ind_head.indrelid) as condition,\n       (select pg_catalog.array_agg(inhparent::bigint order by inhseqno)::varchar from pg_catalog.pg_inherits where ind_stor.oid = inhrelid) as ancestors,\n       ind_stor.reltablespace tablespace_id,\n       opcmethod as access_method_id\nfrom pg_catalog.pg_class tab\n         join pg_catalog.pg_index ind_head\n              on ind_head.indrelid = tab.oid\n         join pg_catalog.pg_class ind_stor\n              on tab.relnamespace = ind_stor.relnamespace and ind_stor.oid = ind_head.indexrelid\n         left join pg_catalog.pg_opclass on pg_opclass.oid = ANY(indclass)\nwhere tab.relnamespace = $1::oid\n        and tab.relkind in ('r', 'm', 'v', 'p')\n        and ind_stor.relkind in ('i', 'I')\n--  and tab.relname in ( :[*f_names] )\n--  and pg_catalog.age(ind_stor.xmin) <= #TXAGE",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250138",
+        "sql": "select tab.oid               table_id,\n       tab.relkind           table_kind,\n       ind_stor.relname      index_name,\n       ind_head.indexrelid   index_id,\n       ind_stor.xmin         state_number,\n       ind_head.indisunique  is_unique,\n       ind_head.indisprimary is_primary,\n       ind_head.indnullsnotdistinct /* false */ nulls_not_distinct,\n       pg_catalog.pg_get_expr(ind_head.indpred, ind_head.indrelid) as condition,\n       (select pg_catalog.array_agg(inhparent::bigint order by inhseqno)::varchar from pg_catalog.pg_inherits where ind_stor.oid = inhrelid) as ancestors,\n       ind_stor.reltablespace tablespace_id,\n       opcmethod as access_method_id\nfrom pg_catalog.pg_class tab\n         join pg_catalog.pg_index ind_head\n              on ind_head.indrelid = tab.oid\n         join pg_catalog.pg_class ind_stor\n              on tab.relnamespace = ind_stor.relnamespace and ind_stor.oid = ind_head.indexrelid\n         left join pg_catalog.pg_opclass on pg_opclass.oid = ANY(indclass)\nwhere tab.relnamespace = ?::oid\n        and tab.relkind in ('r', 'm', 'v', 'p')\n        and ind_stor.relkind in ('i', 'I')\n--  and tab.relname in ( :[*f_names] )\n--  and pg_catalog.age(ind_stor.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "table_id",
+            1259,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "table_kind",
+            1259,
+            18,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "index_name",
+            1259,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "index_id",
+            2610,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            1259,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "is_unique",
+            2610,
+            5,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "is_primary",
+            2610,
+            7,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "nulls_not_distinct",
+            2610,
+            6,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "condition",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "ancestors",
+            0,
+            0,
+            1043,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "tablespace_id",
+            1259,
+            9,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "access_method_id",
+            2616,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "3136333837",
+            "72",
+            "64675f646f635f706b6579",
+            "3136333932",
+            "373536",
+            "74",
+            "74",
+            "66",
+            null,
+            null,
+            "30",
+            "343033"
+          ],
+          [
+            "3136333837",
+            "72",
+            "64675f646f635f6e6f74655f6964",
+            "3136333934",
+            "373536",
+            "74",
+            "66",
+            "66",
+            null,
+            null,
+            "30",
+            "343033"
+          ],
+          [
+            "3136333837",
+            "72",
+            "64675f646f635f6e6f74655f6964",
+            "3136333934",
+            "373536",
+            "74",
+            "66",
+            "66",
+            null,
+            null,
+            "30",
+            "343033"
+          ],
+          [
+            "3136333837",
+            "72",
+            "64675f646f635f6e6f7465",
+            "3136333936",
+            "373537",
+            "66",
+            "66",
+            "66",
+            null,
+            null,
+            "30",
+            "343033"
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 50,
+      "target": "index-column",
+      "sql": "/* with T as (\n  select T.oid as oid\n  from pg_catalog.pg_class T\n  where T.relnamespace = :schema_id::oid\n    and T.relkind in ('r', 'm', 'v', 'p', 'f')\n    and T.relname in ( :[*f_names] )\n)\n*/\nselect ind_head.indexrelid index_id,\n       k col_idx,\n       k <= indnkeyatts /* true */ in_key,\n       ind_head.indkey[k-1] column_position,\n       ind_head.indoption[k-1] column_options,\n       ind_head.indcollation[k-1] /* null */ as collation,\n       colln.nspname /* null */ as collation_schema,\n       collname /* null */ as collation_str,\n       ind_head.indclass[k-1] as opclass,\n       case when opcdefault then null else opcn.nspname end as opclass_schema,\n       case when opcdefault then null else opcname end as opclass_str,\n       case\n           when indexprs is null then null\n           when ind_head.indkey[k-1] = 0 then chr(27) || pg_catalog.pg_get_indexdef(ind_head.indexrelid, k::int, true)\n           else pg_catalog.pg_get_indexdef(ind_head.indexrelid, k::int, true)\n       end as expression,\n       amcanorder can_order\nfrom pg_catalog.pg_index /* (select *, pg_catalog.generate_subscripts(indkey::int[], 1) + 1 k from pg_catalog.pg_index) */ ind_head\n         join pg_catalog.pg_class ind_stor\n              on ind_stor.oid = ind_head.indexrelid\ncross join unnest(ind_head.indkey) with ordinality u(u, k)\nleft join pg_catalog.pg_collation\non pg_collation.oid = ind_head.indcollation[k-1]\nleft join pg_catalog.pg_namespace colln on collnamespace = colln.oid\ncross join pg_catalog.pg_indexam_has_property(ind_stor.relam, 'can_order') amcanorder /* left join pg_catalog.pg_am am on ind_stor.relam = am.oid*/\n         left join pg_catalog.pg_opclass\n                   on pg_opclass.oid = ind_head.indclass[k-1]\n         left join pg_catalog.pg_namespace opcn on opcnamespace = opcn.oid\n  --  join T on ind_head.indrelid = T.oid\nwhere ind_stor.relnamespace = $1::oid\n  and ind_stor.relkind in ('i', 'I')\n--  and pg_catalog.age(ind_stor.xmin) <= #TXAGE\norder by index_id, k",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250139",
+        "sql": "/* with T as (\n  select T.oid as oid\n  from pg_catalog.pg_class T\n  where T.relnamespace = :schema_id::oid\n    and T.relkind in ('r', 'm', 'v', 'p', 'f')\n    and T.relname in ( :[*f_names] )\n)\n*/\nselect ind_head.indexrelid index_id,\n       k col_idx,\n       k <= indnkeyatts /* true */ in_key,\n       ind_head.indkey[k-1] column_position,\n       ind_head.indoption[k-1] column_options,\n       ind_head.indcollation[k-1] /* null */ as collation,\n       colln.nspname /* null */ as collation_schema,\n       collname /* null */ as collation_str,\n       ind_head.indclass[k-1] as opclass,\n       case when opcdefault then null else opcn.nspname end as opclass_schema,\n       case when opcdefault then null else opcname end as opclass_str,\n       case\n           when indexprs is null then null\n           when ind_head.indkey[k-1] = 0 then chr(27) || pg_catalog.pg_get_indexdef(ind_head.indexrelid, k::int, true)\n           else pg_catalog.pg_get_indexdef(ind_head.indexrelid, k::int, true)\n       end as expression,\n       amcanorder can_order\nfrom pg_catalog.pg_index /* (select *, pg_catalog.generate_subscripts(indkey::int[], 1) + 1 k from pg_catalog.pg_index) */ ind_head\n         join pg_catalog.pg_class ind_stor\n              on ind_stor.oid = ind_head.indexrelid\ncross join unnest(ind_head.indkey) with ordinality u(u, k)\nleft join pg_catalog.pg_collation\non pg_collation.oid = ind_head.indcollation[k-1]\nleft join pg_catalog.pg_namespace colln on collnamespace = colln.oid\ncross join pg_catalog.pg_indexam_has_property(ind_stor.relam, 'can_order') amcanorder /* left join pg_catalog.pg_am am on ind_stor.relam = am.oid*/\n         left join pg_catalog.pg_opclass\n                   on pg_opclass.oid = ind_head.indclass[k-1]\n         left join pg_catalog.pg_namespace opcn on opcnamespace = opcn.oid\n  --  join T on ind_head.indrelid = T.oid\nwhere ind_stor.relnamespace = ?::oid\n  and ind_stor.relkind in ('i', 'I')\n--  and pg_catalog.age(ind_stor.xmin) <= #TXAGE\norder by index_id, k"
+      },
+      "response": {
+        "fields": [
+          [
+            "index_id",
+            2610,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "col_idx",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "in_key",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "column_position",
+            0,
+            0,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "column_options",
+            0,
+            0,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "collation",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "collation_schema",
+            2615,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "collation_str",
+            3456,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "opclass",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "opclass_schema",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "opclass_str",
+            0,
+            0,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "expression",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "can_order",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "3136333932",
+            "31",
+            "74",
+            "31",
+            "30",
+            "30",
+            null,
+            null,
+            "31393738",
+            null,
+            null,
+            null,
+            "74"
+          ],
+          [
+            "3136333934",
+            "31",
+            "74",
+            "32",
+            "30",
+            "313030",
+            "70675f636174616c6f67",
+            "64656661756c74",
+            "33313236",
+            null,
+            null,
+            null,
+            "74"
+          ],
+          [
+            "3136333934",
+            "32",
+            "74",
+            "31",
+            "30",
+            "30",
+            null,
+            null,
+            "31393738",
+            null,
+            null,
+            null,
+            "74"
+          ],
+          [
+            "3136333936",
+            "31",
+            "74",
+            "32",
+            "30",
+            "313030",
+            "70675f636174616c6f67",
+            "64656661756c74",
+            "33313236",
+            null,
+            null,
+            null,
+            "74"
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 4",
+        "Z": "I",
+        "row_count": 4
+      }
+    },
+    {
+      "number": 51,
+      "target": "constraint",
+      "sql": "select T.oid table_id,\n       relkind table_kind,\n       C.oid::bigint con_id,\n       C.xmin::varchar::bigint con_state_id,\n       conname con_name,\n       contype con_kind,\n       conkey con_columns,\n       conindid index_id,\n       confrelid ref_table_id,\n       condeferrable is_deferrable,\n       condeferred is_init_deferred,\n       confupdtype on_update,\n       confdeltype on_delete,\n      connoinherit no_inherit,\n      pg_catalog.pg_get_expr(conbin, T.oid) /* consrc */ con_expression,\n       confkey ref_columns,\n       conexclop::int[] excl_operators,\n       array(select unnest::regoper::varchar from unnest(conexclop)) excl_operators_str\nfrom pg_catalog.pg_constraint C\n         join pg_catalog.pg_class T\n              on C.conrelid = T.oid\n   where relkind in ('r', 'v', 'f', 'p')\n     and relnamespace = $1::oid\n     and contype in ('p', 'u', 'f', 'c', 'x')\n     and connamespace = $2::oid\n--  and pg_catalog.age(T.xmin) <= #TXAGE or pg_catalog.age(c.xmin) <= #TXAGE",
+      "parse_types": [
+        20,
+        20
+      ],
+      "param_formats": [
+        1,
+        1
+      ],
+      "params_hex": [
+        "0000000000000898",
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250140",
+        "sql": "select T.oid table_id,\n       relkind table_kind,\n       C.oid::bigint con_id,\n       C.xmin::varchar::bigint con_state_id,\n       conname con_name,\n       contype con_kind,\n       conkey con_columns,\n       conindid index_id,\n       confrelid ref_table_id,\n       condeferrable is_deferrable,\n       condeferred is_init_deferred,\n       confupdtype on_update,\n       confdeltype on_delete,\n      connoinherit no_inherit,\n      pg_catalog.pg_get_expr(conbin, T.oid) /* consrc */ con_expression,\n       confkey ref_columns,\n       conexclop::int[] excl_operators,\n       array(select unnest::regoper::varchar from unnest(conexclop)) excl_operators_str\nfrom pg_catalog.pg_constraint C\n         join pg_catalog.pg_class T\n              on C.conrelid = T.oid\n   where relkind in ('r', 'v', 'f', 'p')\n     and relnamespace = ?::oid\n     and contype in ('p', 'u', 'f', 'c', 'x')\n     and connamespace = ?::oid\n--  and pg_catalog.age(T.xmin) <= #TXAGE or pg_catalog.age(c.xmin) <= #TXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "table_id",
+            1259,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "table_kind",
+            1259,
+            18,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "con_id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "con_state_id",
+            0,
+            0,
+            20,
+            8,
+            -1,
+            0
+          ],
+          [
+            "con_name",
+            2606,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "con_kind",
+            2606,
+            4,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "con_columns",
+            2606,
+            21,
+            1005,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "index_id",
+            2606,
+            11,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "ref_table_id",
+            2606,
+            13,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "is_deferrable",
+            2606,
+            5,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "is_init_deferred",
+            2606,
+            6,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "on_update",
+            2606,
+            14,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "on_delete",
+            2606,
+            15,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "no_inherit",
+            2606,
+            19,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "con_expression",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "ref_columns",
+            2606,
+            22,
+            1005,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "excl_operators",
+            0,
+            0,
+            1007,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "excl_operators_str",
+            0,
+            0,
+            1015,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "3136333837",
+            "72",
+            "3136333933",
+            "373536",
+            "64675f646f635f706b6579",
+            "70",
+            "7b317d",
+            "3136333932",
+            "30",
+            "66",
+            "66",
+            "20",
+            "20",
+            "74",
+            null,
+            null,
+            null,
+            "7b7d"
+          ],
+          [
+            "3136333837",
+            "72",
+            "3136333935",
+            "373536",
+            "64675f646f635f6e6f74655f6964",
+            "75",
+            "7b322c317d",
+            "3136333934",
+            "30",
+            "66",
+            "66",
+            "20",
+            "20",
+            "74",
+            null,
+            null,
+            null,
+            "7b7d"
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 2",
+        "Z": "I",
+        "row_count": 2
+      }
+    },
+    {
+      "number": 52,
+      "target": null,
+      "sql": "select R.ev_class as table_id,\n       R.oid as rule_id,\n       R.xmin as rule_state_number,\n       R.rulename as rule_name,\n       pg_catalog.translate(ev_type,'1234','SUID') as rule_event_code,\n       R.ev_enabled as rule_fire_mode,\n       R.is_instead as rule_is_instead\nfrom pg_catalog.pg_rewrite R\nwhere R.ev_class in (\n  select oid\n  from pg_catalog.pg_class\n  where relnamespace = $1::oid\n--  and relname in ( :[*f_names] )\n)\n  --  and pg_catalog.age(R.xmin) <= #TXAGE\n  and R.rulename != '_RETURN'::name\norder by R.ev_class::bigint, ev_type",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250141",
+        "sql": "select R.ev_class as table_id,\n       R.oid as rule_id,\n       R.xmin as rule_state_number,\n       R.rulename as rule_name,\n       pg_catalog.translate(ev_type,'1234','SUID') as rule_event_code,\n       R.ev_enabled as rule_fire_mode,\n       R.is_instead as rule_is_instead\nfrom pg_catalog.pg_rewrite R\nwhere R.ev_class in (\n  select oid\n  from pg_catalog.pg_class\n  where relnamespace = ?::oid\n--  and relname in ( :[*f_names] )\n)\n  --  and pg_catalog.age(R.xmin) <= #TXAGE\n  and R.rulename != '_RETURN'::name\norder by R.ev_class::bigint, ev_type"
+      },
+      "response": {
+        "fields": [
+          [
+            "table_id",
+            2618,
+            3,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "rule_id",
+            2618,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "rule_state_number",
+            2618,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "rule_name",
+            2618,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "rule_event_code",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "rule_fire_mode",
+            2618,
+            5,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "rule_is_instead",
+            2618,
+            6,
+            16,
+            1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 53,
+      "target": null,
+      "sql": "select\n       P.oid id,\n       P.xmin as state_number,\n       polname policyname,\n       polrelid table_id,\n       polpermissive /* true */ as permissive,\n       polroles roles,\n       polcmd cmd,\n       pg_get_expr(polqual, polrelid) qual,\n       pg_get_expr(polwithcheck, polrelid) with_check\nfrom pg_catalog.pg_policy P\n       join pg_catalog.pg_class C on polrelid = C.oid\nwhere relnamespace = $1::oid\n  --  and C.relname in ( :[*f_names] )\n  --  and pg_catalog.age(P.xmin) <= #TXAGE\norder by polrelid",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250142",
+        "sql": "select\n       P.oid id,\n       P.xmin as state_number,\n       polname policyname,\n       polrelid table_id,\n       polpermissive /* true */ as permissive,\n       polroles roles,\n       polcmd cmd,\n       pg_get_expr(polqual, polrelid) qual,\n       pg_get_expr(polwithcheck, polrelid) with_check\nfrom pg_catalog.pg_policy P\n       join pg_catalog.pg_class C on polrelid = C.oid\nwhere relnamespace = ?::oid\n  --  and C.relname in ( :[*f_names] )\n  --  and pg_catalog.age(P.xmin) <= #TXAGE\norder by polrelid"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            3256,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "state_number",
+            3256,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "policyname",
+            3256,
+            2,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "table_id",
+            3256,
+            3,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "permissive",
+            3256,
+            5,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "roles",
+            3256,
+            6,
+            1028,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "cmd",
+            3256,
+            4,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "qual",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "with_check",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 54,
+      "target": null,
+      "sql": "select T.tgrelid as table_id,\n       T.oid as trigger_id,\n       T.xmin as trigger_state_number,\n       T.tgname as trigger_name,\n       T.tgfoid as function_id,\n       pg_catalog.encode(T.tgargs, 'escape') as function_args,\n       T.tgtype as bits,\n       T.tgdeferrable as is_deferrable,\n       T.tginitdeferred as is_init_deferred,\n       T.tgenabled as trigger_fire_mode,\n       T.tgattr as columns,\n       T.tgconstraint != 0 as is_constraint,\n       T.tgoldtable /* null */ as old_table_name,\n       T.tgnewtable /* null */ as new_table_name,\n       pg_catalog.pg_get_triggerdef(T.oid, true) as source_code\nfrom pg_catalog.pg_trigger T\njoin pg_catalog.pg_class TAB on TAB.oid = T.tgrelid and TAB.relnamespace = $1::oid\nwhere true\n  --  and TAB.relname in ( :[*f_names] )\n  --  and pg_catalog.age(T.xmin) <= #TXAGE\n  and not T.tgisinternal",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250143",
+        "sql": "select T.tgrelid as table_id,\n       T.oid as trigger_id,\n       T.xmin as trigger_state_number,\n       T.tgname as trigger_name,\n       T.tgfoid as function_id,\n       pg_catalog.encode(T.tgargs, 'escape') as function_args,\n       T.tgtype as bits,\n       T.tgdeferrable as is_deferrable,\n       T.tginitdeferred as is_init_deferred,\n       T.tgenabled as trigger_fire_mode,\n       T.tgattr as columns,\n       T.tgconstraint != 0 as is_constraint,\n       T.tgoldtable /* null */ as old_table_name,\n       T.tgnewtable /* null */ as new_table_name,\n       pg_catalog.pg_get_triggerdef(T.oid, true) as source_code\nfrom pg_catalog.pg_trigger T\njoin pg_catalog.pg_class TAB on TAB.oid = T.tgrelid and TAB.relnamespace = ?::oid\nwhere true\n  --  and TAB.relname in ( :[*f_names] )\n  --  and pg_catalog.age(T.xmin) <= #TXAGE\n  and not T.tgisinternal"
+      },
+      "response": {
+        "fields": [
+          [
+            "table_id",
+            2620,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "trigger_id",
+            2620,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "trigger_state_number",
+            2620,
+            -2,
+            28,
+            4,
+            -1,
+            0
+          ],
+          [
+            "trigger_name",
+            2620,
+            4,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "function_id",
+            2620,
+            5,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "function_args",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "bits",
+            2620,
+            6,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "is_deferrable",
+            2620,
+            12,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "is_init_deferred",
+            2620,
+            13,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "trigger_fire_mode",
+            2620,
+            7,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "columns",
+            2620,
+            15,
+            22,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "is_constraint",
+            0,
+            0,
+            16,
+            1,
+            -1,
+            0
+          ],
+          [
+            "old_table_name",
+            2620,
+            18,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "new_table_name",
+            2620,
+            19,
+            19,
+            64,
+            -1,
+            0
+          ],
+          [
+            "source_code",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 55,
+      "target": null,
+      "sql": "select D.objoid id, C.relkind::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_class C on D.objoid = C.oid\nwhere C.relnamespace = $1::oid and C.relkind != 'c' and D.classoid = 'pg_catalog.pg_class'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- all table-like things + seqs + iets anders?\nunion all\nselect T.oid id, 'T'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_type T on T.oid = D.objoid or T.typrelid = D.objoid\n  left join pg_catalog.pg_class C on T.typrelid = C.oid\nwhere T.typnamespace = $2::oid and (C.relkind = 'c' or C.relkind is null)\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- relkind = c (composite types?)\nunion all\nselect D.objoid id, pg_catalog.translate(C.contype, 'pufc', 'kkxz')::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_constraint C on D.objoid = C.oid\nwhere C.connamespace = $3::oid and D.classoid = 'pg_catalog.pg_constraint'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- table constraints\nunion all\nselect D.objoid id, 't'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_trigger T on T.oid = D.objoid\n  join pg_catalog.pg_class C on C.oid = T.tgrelid\nwhere C.relnamespace = $4::oid and D.classoid = 'pg_catalog.pg_trigger'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- triggers\nunion all\nselect D.objoid id, 'R'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_rewrite R on R.oid = D.objoid\n  join pg_catalog.pg_class C on C.oid = R.ev_class\nwhere C.relnamespace = $5::oid and D.classoid = 'pg_catalog.pg_rewrite'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- rules\nunion all\nselect D.objoid id, 'F'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_proc P on P.oid = D.objoid\nwhere P.pronamespace = $6::oid and D.classoid = 'pg_catalog.pg_proc'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- more routines\nunion all\nselect D.objoid id, 'O'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_operator O on O.oid = D.objoid\nwhere O.oprnamespace = $7::oid and D.classoid = 'pg_catalog.pg_operator'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- operators\nunion all\nselect D.objoid id, 'f'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_opfamily O on O.oid = D.objoid\nwhere O.opfnamespace = $8::oid and D.classoid = 'pg_catalog.pg_opfamily'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- op families\nunion all\nselect D.objoid id, 'c'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_opclass O on O.oid = D.objoid\nwhere O.opcnamespace = $9::oid and D.classoid = 'pg_catalog.pg_opclass'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- op class\n  union all\nselect D.objoid id, 'C'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_collation C on C.oid = D.objoid\nwhere C.collnamespace = $10::oid and D.classoid = 'pg_catalog.pg_collation'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n\n-- collations\n  union all\nselect D.objoid id, 'P'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n       join pg_catalog.pg_policy P on P.oid = D.objoid\n       join pg_catalog.pg_class C on P.polrelid = C.oid\nwhere C.relnamespace = $11::oid and D.classoid = 'pg_catalog.pg_policy'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n\n-- security policies (also by table name...)",
+      "parse_types": [
+        20,
+        20,
+        20,
+        20,
+        20,
+        20,
+        20,
+        20,
+        20,
+        20,
+        20
+      ],
+      "param_formats": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "params_hex": [
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250144",
+        "sql": "select D.objoid id, C.relkind::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_class C on D.objoid = C.oid\nwhere C.relnamespace = ?::oid and C.relkind != 'c' and D.classoid = 'pg_catalog.pg_class'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- all table-like things + seqs + iets anders?\nunion all\nselect T.oid id, 'T'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_type T on T.oid = D.objoid or T.typrelid = D.objoid\n  left join pg_catalog.pg_class C on T.typrelid = C.oid\nwhere T.typnamespace = ?::oid and (C.relkind = 'c' or C.relkind is null)\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- relkind = c (composite types?)\nunion all\nselect D.objoid id, pg_catalog.translate(C.contype, 'pufc', 'kkxz')::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_constraint C on D.objoid = C.oid\nwhere C.connamespace = ?::oid and D.classoid = 'pg_catalog.pg_constraint'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- table constraints\nunion all\nselect D.objoid id, 't'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_trigger T on T.oid = D.objoid\n  join pg_catalog.pg_class C on C.oid = T.tgrelid\nwhere C.relnamespace = ?::oid and D.classoid = 'pg_catalog.pg_trigger'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- triggers\nunion all\nselect D.objoid id, 'R'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_rewrite R on R.oid = D.objoid\n  join pg_catalog.pg_class C on C.oid = R.ev_class\nwhere C.relnamespace = ?::oid and D.classoid = 'pg_catalog.pg_rewrite'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- rules\nunion all\nselect D.objoid id, 'F'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_proc P on P.oid = D.objoid\nwhere P.pronamespace = ?::oid and D.classoid = 'pg_catalog.pg_proc'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- more routines\nunion all\nselect D.objoid id, 'O'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_operator O on O.oid = D.objoid\nwhere O.oprnamespace = ?::oid and D.classoid = 'pg_catalog.pg_operator'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- operators\nunion all\nselect D.objoid id, 'f'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_opfamily O on O.oid = D.objoid\nwhere O.opfnamespace = ?::oid and D.classoid = 'pg_catalog.pg_opfamily'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- op families\nunion all\nselect D.objoid id, 'c'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_opclass O on O.oid = D.objoid\nwhere O.opcnamespace = ?::oid and D.classoid = 'pg_catalog.pg_opclass'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n-- op class\n  union all\nselect D.objoid id, 'C'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n  join pg_catalog.pg_collation C on C.oid = D.objoid\nwhere C.collnamespace = ?::oid and D.classoid = 'pg_catalog.pg_collation'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n\n-- collations\n  union all\nselect D.objoid id, 'P'::char as kind, D.objsubid sub_id, D.description\nfrom pg_catalog.pg_description D\n       join pg_catalog.pg_policy P on P.oid = D.objoid\n       join pg_catalog.pg_class C on P.polrelid = C.oid\nwhere C.relnamespace = ?::oid and D.classoid = 'pg_catalog.pg_policy'::regclass\n--  and pg_catalog.age(D.xmin) <= #TXAGE\n\n-- security policies (also by table name...)"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "kind",
+            0,
+            0,
+            1042,
+            -1,
+            5,
+            0
+          ],
+          [
+            "sub_id",
+            0,
+            0,
+            23,
+            4,
+            -1,
+            0
+          ],
+          [
+            "description",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 56,
+      "target": null,
+      "sql": "select T.oid as object_id,\n                 T.relacl as acl\n          from pg_catalog.pg_class T\n          where relnamespace = $1::oid \n          union all\n          select T.oid as object_id,\n                 T.proacl as acl\n          from pg_catalog.pg_proc T\n          where pronamespace = $2::oid \n          union all\n          select T.oid as object_id,\n                 T.typacl as acl\n          from pg_catalog.pg_type T\n          where typnamespace = $3::oid \n          order by object_id",
+      "parse_types": [
+        20,
+        20,
+        20
+      ],
+      "param_formats": [
+        1,
+        1,
+        1
+      ],
+      "params_hex": [
+        "0000000000000898",
+        "0000000000000898",
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250145",
+        "sql": "select T.oid as object_id,\n                 T.relacl as acl\n          from pg_catalog.pg_class T\n          where relnamespace = ?::oid \n          union all\n          select T.oid as object_id,\n                 T.proacl as acl\n          from pg_catalog.pg_proc T\n          where pronamespace = ?::oid \n          union all\n          select T.oid as object_id,\n                 T.typacl as acl\n          from pg_catalog.pg_type T\n          where typnamespace = ?::oid \n          order by object_id"
+      },
+      "response": {
+        "fields": [
+          [
+            "object_id",
+            0,
+            0,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "acl",
+            0,
+            0,
+            1034,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 10",
+        "Z": "I",
+        "row_count": 10
+      }
+    },
+    {
+      "number": 57,
+      "target": null,
+      "sql": "select T.oid as object_id,\n               A.attnum as attr_position,\n               A.attacl as acl\n        from pg_catalog.pg_attribute A join pg_catalog.pg_class T on T.oid = A.attrelid\n        where relnamespace = $1::oid\n          and attnum > 0 \n        order by object_id, attr_position",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250146",
+        "sql": "select T.oid as object_id,\n               A.attnum as attr_position,\n               A.attacl as acl\n        from pg_catalog.pg_attribute A join pg_catalog.pg_class T on T.oid = A.attrelid\n        where relnamespace = ?::oid\n          and attnum > 0 \n        order by object_id, attr_position"
+      },
+      "response": {
+        "fields": [
+          [
+            "object_id",
+            1259,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "attr_position",
+            1249,
+            5,
+            21,
+            2,
+            -1,
+            0
+          ],
+          [
+            "acl",
+            1249,
+            22,
+            1034,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 11",
+        "Z": "I",
+        "row_count": 11
+      }
+    },
+    {
+      "number": 58,
+      "target": "view",
+      "sql": "select\n       T.relkind as view_kind,\n       T.oid as view_id,\n       pg_catalog.pg_get_viewdef(T.oid, true) as source_text\nfrom pg_catalog.pg_class T\n  join pg_catalog.pg_namespace N on T.relnamespace = N.oid\nwhere N.oid = $1::oid\n  and T.relkind in ('m','v')\n  --  and T.relname in ( :[*f_names] )\n  --  and (pg_catalog.age(T.xmin) <= #SRCTXAGE or exists(\n  --  select A.attrelid from pg_catalog.pg_attribute A where A.attrelid = T.oid and pg_catalog.age(A.xmin) <= #SRCTXAGE))",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250147",
+        "sql": "select\n       T.relkind as view_kind,\n       T.oid as view_id,\n       pg_catalog.pg_get_viewdef(T.oid, true) as source_text\nfrom pg_catalog.pg_class T\n  join pg_catalog.pg_namespace N on T.relnamespace = N.oid\nwhere N.oid = ?::oid\n  and T.relkind in ('m','v')\n  --  and T.relname in ( :[*f_names] )\n  --  and (pg_catalog.age(T.xmin) <= #SRCTXAGE or exists(\n  --  select A.attrelid from pg_catalog.pg_attribute A where A.attrelid = T.oid and pg_catalog.age(A.xmin) <= #SRCTXAGE))"
+      },
+      "response": {
+        "fields": [
+          [
+            "view_kind",
+            1259,
+            18,
+            18,
+            1,
+            -1,
+            0
+          ],
+          [
+            "view_id",
+            1259,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "source_text",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "rows": [
+          [
+            "76",
+            "3136333937",
+            "2053454c4543542069642c0a202020206e6f74650a20202046524f4d2064675f646f633b"
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 1",
+        "Z": "I",
+        "row_count": 1
+      }
+    },
+    {
+      "number": 59,
+      "target": null,
+      "sql": "with A as (\n  select oid as table_id, pg_catalog.upper(relkind) as table_kind\n  from pg_catalog.pg_class\n  where relnamespace = $1::oid\n    and relkind in ('r', 'm', 'v', 'f', 'p')\n--  and relname in ( :[*f_names] )\n)\nselect table_kind,\n       table_id,\n       R.oid as rule_id,\n       pg_catalog.pg_get_ruledef(R.oid, true) as source_text\nfrom A join pg_catalog.pg_rewrite R\n        on A.table_id = R.ev_class\nwhere R.rulename != '_RETURN'::name\n  --  and pg_catalog.age(R.xmin) <= #SRCTXAGE",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250148",
+        "sql": "with A as (\n  select oid as table_id, pg_catalog.upper(relkind) as table_kind\n  from pg_catalog.pg_class\n  where relnamespace = ?::oid\n    and relkind in ('r', 'm', 'v', 'f', 'p')\n--  and relname in ( :[*f_names] )\n)\nselect table_kind,\n       table_id,\n       R.oid as rule_id,\n       pg_catalog.pg_get_ruledef(R.oid, true) as source_text\nfrom A join pg_catalog.pg_rewrite R\n        on A.table_id = R.ev_class\nwhere R.rulename != '_RETURN'::name\n  --  and pg_catalog.age(R.xmin) <= #SRCTXAGE"
+      },
+      "response": {
+        "fields": [
+          [
+            "table_kind",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "table_id",
+            1259,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "rule_id",
+            2618,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "source_text",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 60,
+      "target": null,
+      "sql": "with system_languages as ( select oid as lang\n                           from pg_catalog.pg_language\n                           where lanname in ('c','internal') )\nselect oid as id,\n       pg_catalog.pg_get_function_arguments(oid) as arguments_def,\n       pg_catalog.pg_get_function_result(oid) as result_def,\n       pg_catalog.pg_get_function_sqlbody(oid) /* null */ as sqlbody_def,\n       prosrc as source_text\nfrom pg_catalog.pg_proc\nwhere pronamespace = $1::oid\n  --  and pg_proc.proname in ( :[*f_names] )\n  --  and pg_catalog.age(xmin) <= #SRCTXAGE\n  and not (prokind = 'a') /* proisagg */\n  and prolang not in (select lang from system_languages)\n  and prosrc is not null",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250149",
+        "sql": "with system_languages as ( select oid as lang\n                           from pg_catalog.pg_language\n                           where lanname in ('c','internal') )\nselect oid as id,\n       pg_catalog.pg_get_function_arguments(oid) as arguments_def,\n       pg_catalog.pg_get_function_result(oid) as result_def,\n       pg_catalog.pg_get_function_sqlbody(oid) /* null */ as sqlbody_def,\n       prosrc as source_text\nfrom pg_catalog.pg_proc\nwhere pronamespace = ?::oid\n  --  and pg_proc.proname in ( :[*f_names] )\n  --  and pg_catalog.age(xmin) <= #SRCTXAGE\n  and not (prokind = 'a') /* proisagg */\n  and prolang not in (select lang from system_languages)\n  and prosrc is not null"
+      },
+      "response": {
+        "fields": [
+          [
+            "id",
+            1255,
+            1,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "arguments_def",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "result_def",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "sqlbody_def",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ],
+          [
+            "source_text",
+            1255,
+            26,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 61,
+      "target": "own",
+      "sql": "select D.objid as dependent_id,\n       D.refobjid as owner_id,\n       D.refobjsubid as owner_subobject_id\nfrom pg_depend D\n  join pg_class C_SEQ on D.objid    = C_SEQ.oid and D.classid    = 'pg_class'::regclass::oid\n  join pg_class C_TAB on D.refobjid = C_TAB.oid and D.refclassid = 'pg_class'::regclass::oid\nwhere C_SEQ.relkind = 'S'\n  and C_TAB.relkind = 'r'\n  and D.refobjsubid <> 0\n  and (D.deptype = 'a' or D.deptype = 'i')\n  and C_TAB.relnamespace = $1::oid\norder by owner_id",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250150",
+        "sql": "select D.objid as dependent_id,\n       D.refobjid as owner_id,\n       D.refobjsubid as owner_subobject_id\nfrom pg_depend D\n  join pg_class C_SEQ on D.objid    = C_SEQ.oid and D.classid    = 'pg_class'::regclass::oid\n  join pg_class C_TAB on D.refobjid = C_TAB.oid and D.refclassid = 'pg_class'::regclass::oid\nwhere C_SEQ.relkind = 'S'\n  and C_TAB.relkind = 'r'\n  and D.refobjsubid <> 0\n  and (D.deptype = 'a' or D.deptype = 'i')\n  and C_TAB.relnamespace = ?::oid\norder by owner_id"
+      },
+      "response": {
+        "fields": [
+          [
+            "dependent_id",
+            2608,
+            2,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "owner_id",
+            2608,
+            5,
+            26,
+            4,
+            -1,
+            0
+          ],
+          [
+            "owner_subobject_id",
+            2608,
+            6,
+            23,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "rows": [],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 62,
+      "target": null,
+      "sql": "select distinct connamespace as schema_id\nfrom pg_catalog.pg_constraint F,\n     pg_catalog.pg_class O\nwhere F.contype = 'f'\n  and F.confrelid = O.oid\n  and O.relnamespace in ($1)",
+      "parse_types": [
+        20
+      ],
+      "param_formats": [
+        1
+      ],
+      "params_hex": [
+        "0000000000000898"
+      ],
+      "result_formats": [],
+      "datagrip_log": {
+        "category": "内省",
+        "statement": "51250151",
+        "sql": "select distinct connamespace as schema_id\nfrom pg_catalog.pg_constraint F,\n     pg_catalog.pg_class O\nwhere F.contype = 'f'\n  and F.confrelid = O.oid\n  and O.relnamespace in (?)"
+      },
+      "response": {
+        "fields": [
+          [
+            "schema_id",
+            2606,
+            3,
+            26,
+            4,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SELECT 0",
+        "Z": "I",
+        "row_count": 0
+      }
+    },
+    {
+      "number": 63,
+      "target": null,
+      "sql": "SHOW TRANSACTION ISOLATION LEVEL",
+      "parse_types": [],
+      "param_formats": [],
+      "params_hex": [],
+      "result_formats": [],
+      "response": {
+        "fields": [
+          [
+            "transaction_isolation",
+            0,
+            0,
+            25,
+            -1,
+            -1,
+            0
+          ]
+        ],
+        "sqlstate": null,
+        "C": "SHOW",
+        "Z": "I",
+        "row_count": 1
+      }
+    }
+  ]
+}

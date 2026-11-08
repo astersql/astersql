@@ -639,6 +639,57 @@ fn cat14_52() {
 }
 
 #[test]
+fn cat14_58() {
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/cat14_58/replay.py");
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let address = server.postgres_listener_addr().unwrap();
+    let port = address.port().to_string();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native.execute("CREATE DATABASE cat14_58_boot").unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("python3")
+                .arg(SCRIPT)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "cat14_58 {args:?} failed: {status}");
+        };
+        run(&["127.0.0.1", &port, "cat14_58_boot", "setup"]);
+        native
+            .execute(
+                "GRANT CREATE, DROP, INSERT, SELECT ON cat14_58_capture.* TO 'cat14_58_owner'@'%'",
+            )
+            .unwrap();
+        run(&["127.0.0.1", &port, "cat14_58_boot", "workflow"]);
+    }));
+    server.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cat14_58_capture",
+        "DROP DATABASE IF EXISTS cat14_58_boot",
+        "DROP USER IF EXISTS 'cat14_58_reader'@'%'",
+        "DROP USER IF EXISTS 'cat14_58_owner'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    if let Err(error) = result {
+        for error in cleanup.into_iter().filter_map(Result::err) {
+            eprintln!("cat14_58 cleanup: {error}");
+        }
+        std::panic::resume_unwind(error);
+    }
+    for result in cleanup {
+        result.unwrap();
+    }
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
 fn cat14_63() {
     const BOOT: &str = "cat14_63_boot";
     const WORKFLOW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/cat14_63/workflow.py");
