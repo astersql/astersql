@@ -757,6 +757,56 @@ fn cat14_58() {
 }
 
 #[test]
+fn cat14_59_xid_probe() {
+    const SCRIPT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/cat14_59/xid_contract.py"
+    );
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server_with_auth(
+        domain.clone(),
+        Some(0),
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    let _close = CloseServer(&server);
+    let address = server.postgres_listener_addr().unwrap();
+    let host = address.ip().to_string();
+    let port = address.port().to_string();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native.execute("CREATE DATABASE cat14_59_boot").unwrap();
+        Command::new("python3")
+            .arg(SCRIPT)
+            .args(["--side", "astersql"])
+            .args(["--writer", &host, &port])
+            .args(["--other-writer", &host, &port])
+            .args(["--reader", &host, &port])
+            .args(["--boot-db", "cat14_59_boot"])
+            .args([
+                "--database",
+                "cat14_59_xid",
+                "--reader-role",
+                "cat14_59_reader",
+            ])
+            .status()
+            .expect("run the cat14_59 libpq probe")
+    }));
+    server.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cat14_59_xid",
+        "DROP DATABASE IF EXISTS cat14_59_boot",
+        "DROP USER IF EXISTS 'cat14_59_reader'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    for cleanup in cleanup {
+        cleanup.unwrap();
+    }
+    let status = result.unwrap_or_else(|error| std::panic::resume_unwind(error));
+    assert!(TcpStream::connect(address).is_err());
+    assert!(status.success(), "cat14_59 xid probe failed: {status}");
+}
+
+#[test]
 fn cat14_63() {
     const BOOT: &str = "cat14_63_boot";
     const WORKFLOW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/cat14_63/workflow.py");
