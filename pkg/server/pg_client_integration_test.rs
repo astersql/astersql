@@ -756,6 +756,185 @@ fn cat14_58() {
     assert!(TcpStream::connect(address).is_err());
 }
 
+// Explicit modes keep ordinary unit runs from starting external services.
+#[test]
+fn cat14_59_realtikv() {
+    let Ok(mode) = std::env::var("PG59_MODE") else {
+        return;
+    };
+    if mode == "schedule" {
+        let status = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/cat14_59/realtikv.py"
+            ))
+            .env("PG59_TEST_BINARY", std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "real TiKV scheduler failed: {status}");
+        return;
+    }
+    assert_eq!(mode, "worker");
+    let required = |name| std::env::var(name).unwrap_or_else(|_| panic!("{name} required"));
+    let pg: u16 = required("PG59_PG_PORT").parse().unwrap();
+    let pg_enabled = match required("PG59_ENABLE_PG").as_str() {
+        "1" => true,
+        "0" => false,
+        other => panic!("invalid PG59_ENABLE_PG {other}"),
+    };
+    let mysql: u16 = required("PG59_MYSQL_PORT").parse().unwrap();
+    let status: u16 = required("PG59_STATUS_PORT").parse().unwrap();
+    astersql_domain_serverinfo::SetGlobalServerConfig(astersql_domain_serverinfo::ServerConfig {
+        Port: u32::from(mysql),
+        StatusPort: u32::from(status),
+        ..Default::default()
+    });
+    let store = astersql_store_driver::TiKVDriver::default()
+        .Open(&format!("tikv://{}?disableGC=true", required("PG59_PD")))
+        .unwrap();
+    assert!(store.has_real_client_runtime());
+    let factory =
+        astersql_session::runtime::CanonicalSessionFactory::from_tikv_store(store).unwrap();
+    let domain = factory.domain().clone();
+    assert!(domain.server_info_syncer().is_some());
+    let native = factory.create_session();
+    if required("PG59_NODE") == "a" {
+        native
+            .execute("CREATE DATABASE IF NOT EXISTS cat14_59_boot")
+            .unwrap();
+    }
+    struct Driver;
+    impl crate::server::ServerDriver for Driver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: mysql,
+            postgres_port: pg_enabled.then_some(pg),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(Driver),
+    );
+    server
+        .set_connection_runtime(
+            Arc::new(ConcreteSessionDriver::new_for_test(
+                domain.clone(),
+                BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+            )),
+            Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        )
+        .unwrap();
+    server
+        .run(Arc::new(crate::runtime::CanonicalServerDomain::new(
+            domain.clone(),
+        )))
+        .unwrap();
+    let _close = CloseServer(&server);
+    std::fs::write(
+        required("PG59_READY"),
+        serde_json::json!({
+            "pid": std::process::id(), "pg": pg, "mysql": mysql, "node": required("PG59_NODE"),
+            "pd": required("PG59_PD"), "pg_enabled": pg_enabled, "counter": native.pg_xid_current_count().unwrap()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    use std::io::BufRead;
+    for command in std::io::stdin().lock().lines() {
+        let command = command.unwrap();
+        match command.as_str() {
+            "mysql" | "mysql-isolated" => {
+                let isolated = command == "mysql-isolated";
+                let before = native.pg_xid_current_count().unwrap();
+                let active_before = if isolated {
+                    assert!(domain.active_pg_xids().is_err());
+                    None
+                } else {
+                    Some(domain.active_pg_xids().unwrap())
+                };
+                // Poison only the disposable fixture's PG counter. Any accidental
+                // MySQL access to PG identity state must now fail, even a read.
+                let write_counter = |value: Vec<u8>| {
+                    domain
+                        .storage_handle()
+                        .with_storage(|store| {
+                            astersql_kv::RunInNewTxn(
+                                &astersql_kv::Context::default(),
+                                store,
+                                false,
+                                |_, txn| {
+                                    txn.Set(
+                                        astersql_meta::transaction_meta_string_key(
+                                            b"PgTransactionID",
+                                        ),
+                                        value.clone(),
+                                    )
+                                },
+                            )
+                        })
+                        .unwrap();
+                };
+                if isolated {
+                    write_counter(b"unavailable".to_vec());
+                    assert!(native.pg_xid_current_count().is_err());
+                }
+                let started = std::time::Instant::now();
+                let mut socket = TcpStream::connect(server.listener_addr().unwrap()).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                mysql_handshake(&mut socket);
+                for sql in [
+                    "CREATE TABLE IF NOT EXISTS cat14_59_boot.mysql_probe (id INT)",
+                    "DELETE FROM cat14_59_boot.mysql_probe",
+                    "BEGIN",
+                    "INSERT INTO cat14_59_boot.mysql_probe VALUES (7)",
+                    "ROLLBACK",
+                ] {
+                    mysql_query(&mut socket, sql);
+                }
+                assert!(
+                    mysql_query(&mut socket, "SELECT id FROM cat14_59_boot.mysql_probe").is_empty()
+                );
+                mysql_query(
+                    &mut socket,
+                    "INSERT INTO cat14_59_boot.mysql_probe VALUES (8)",
+                );
+                assert_eq!(
+                    mysql_query(&mut socket, "SELECT id FROM cat14_59_boot.mysql_probe"),
+                    vec![vec![Some(b"8".to_vec())]]
+                );
+                mysql_packet(&mut socket, 0, &[0x01]);
+                let elapsed = started.elapsed();
+                if isolated {
+                    assert!(native.pg_xid_current_count().is_err());
+                    assert!(domain.active_pg_xids().is_err());
+                    write_counter(before.to_string().into_bytes());
+                } else {
+                    assert_eq!(Some(domain.active_pg_xids().unwrap()), active_before);
+                }
+                assert_eq!(native.pg_xid_current_count().unwrap(), before);
+                println!(
+                    "PG59_ACK {}",
+                    serde_json::json!({"mysql_queries":8,"elapsed_us":elapsed.as_micros(),"pg_counter":before,"active":active_before,"pg_state_unreadable":isolated})
+                );
+                std::io::stdout().flush().unwrap();
+            }
+            "stop" => break,
+            other => panic!("unknown worker command {other}"),
+        }
+    }
+    server.close();
+    domain.close();
+}
+
 #[test]
 fn cat14_59_xid_probe() {
     const SCRIPT: &str = concat!(

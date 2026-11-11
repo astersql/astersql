@@ -8090,6 +8090,7 @@ dependencies = [
  "astersql-statistics-handle-initstats",
  "astersql-statistics-handle-util",
  "astersql-store",
+ "astersql-store-driver",
  "astersql-store-driver-error",
  "astersql-store-helper",
  "astersql-store-mockstore",
