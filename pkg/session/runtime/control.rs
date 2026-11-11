@@ -1026,13 +1026,18 @@ impl ConcreteSession {
                 );
             }
         }
+        let namespace_dirty = std::mem::take(&mut self.state.borrow_mut().pg_namespace_dirty);
+        let _namespace_commit_guard = namespace_dirty.then(|| {
+            super::pg_schema::PG_NAMESPACE_DDL_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         let pending_schema = self.state.borrow_mut().pending_create_schema.take();
         self.state.borrow_mut().pending_create_jobs.clear();
         // Keep the metadata check and actual user commit ordered with ordinary
         // canonical writers; do not hold this lock across SQL statements.
-        let _ddl_commit_guard = pending_schema
-            .as_ref()
-            .map(|_| self.domain.lock_transactional_ddl());
+        let _ddl_commit_guard = (pending_schema.is_some() || namespace_dirty)
+            .then(|| self.domain.lock_transactional_ddl());
         let (
             transaction,
             had_transaction,
@@ -1270,16 +1275,17 @@ impl ConcreteSession {
                         },
                     )
                     .map_err(|error| session_error("open commit conflict snapshot", error))?;
-                let runtime_conflict = (!was_pessimistic || !constraint_check_in_place) && {
-                    let epochs = RUNTIME_KEY_COMMIT_EPOCHS
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    transaction_write_keys.iter().any(|key| {
-                        epochs
-                            .get(key)
-                            .is_some_and(|epoch| *epoch > transaction_read_epoch)
-                    })
-                };
+                let runtime_conflict =
+                    (namespace_dirty || !was_pessimistic || !constraint_check_in_place) && {
+                        let epochs = RUNTIME_KEY_COMMIT_EPOCHS
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        transaction_write_keys.iter().any(|key| {
+                            epochs
+                                .get(key)
+                                .is_some_and(|epoch| *epoch > transaction_read_epoch)
+                        })
+                    };
                 let mut conflict_keys = transaction_write_keys
                     .iter()
                     .map(|key| key.key.clone())
@@ -1292,14 +1298,14 @@ impl ConcreteSession {
                 let uses_tikv = self.domain.storage().with_storage(|store| store.Name()) == "TiKV";
                 let conflict = !uses_tikv
                     && (runtime_conflict
-                        || (!was_pessimistic
+                        || ((namespace_dirty || !was_pessimistic)
                             && Self::snapshots_differ_on_keys(
                                 transaction.GetSnapshot(),
                                 latest.as_ref(),
                                 &conflict_keys,
                             )?));
                 if conflict {
-                    if in_restricted_sql && allow_mutation_retry {
+                    if in_restricted_sql && allow_mutation_retry && !namespace_dirty {
                         let mutations = transaction_write_keys
                             .iter()
                             .map(|key| {
@@ -1363,10 +1369,15 @@ impl ConcreteSession {
                             )
                         })
                         .unwrap_or_else(|| ", reason=Optimistic".to_owned());
-                        Err(SessionError::new(format!(
+                        let message = format!(
                             "[kv:9007]Write conflict, transaction commit failed{detail} {}",
                             astersql_kv::TxnRetryableMark
-                        )))
+                        );
+                        Err(if namespace_dirty {
+                            super::pg_schema::namespace_error("40001", &message)
+                        } else {
+                            SessionError::new(message)
+                        })
                     }
                 } else {
                     transaction
@@ -1383,7 +1394,12 @@ impl ConcreteSession {
                                         )
                                     })
                                     .unwrap_or_default();
-                                SessionError::new(format!("{error}{detail}"))
+                                let message = format!("{error}{detail}");
+                                if namespace_dirty {
+                                    super::pg_schema::namespace_error("40001", &message)
+                                } else {
+                                    SessionError::new(message)
+                                }
                             } else {
                                 session_error("commit transaction", error)
                             }

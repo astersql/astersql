@@ -32437,3 +32437,326 @@ fn cat14_56_index_facts() {
     role.unwrap();
     assert_eq!(service.resource_counts(), (0, 0, 0));
 }
+
+/// Real SQL writers and a non-owner reader share the namespace metadata transaction.
+#[test]
+fn cat14_59_namespace_atomic() {
+    const DB: &str = "cat14_59_atomic";
+    const READER: &str = "cat14_59_atomic_reader";
+    fn value(socket: &mut TcpStream, sql: &str, expected: &[Option<&str>], status: u8) {
+        let messages = refresh_query_ok(socket, sql, status);
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| m.1.clone())
+                .collect::<Vec<_>>(),
+            vec![row(expected)],
+            "{sql}"
+        );
+    }
+    fn absent(socket: &mut TcpStream, name: &str) {
+        let messages = refresh_query_ok(
+            socket,
+            &format!("SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname='{name}'"),
+            b'I',
+        );
+        assert!(
+            !messages.iter().any(|m| m.0 == b'D'),
+            "{name}: {messages:?}"
+        );
+    }
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute(&format!("CREATE DATABASE {DB}")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let connect = |role: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let body = [
+                196608u32.to_be_bytes().as_slice(),
+                format!("user\0{role}\0database\0{DB}\0\0").as_bytes(),
+            ]
+            .concat();
+            socket
+                .write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&body).unwrap();
+            assert!(until_ready(&mut socket).iter().all(|m| m.0 != b'E'));
+            socket
+        };
+        let mut first = connect("root");
+        let mut second = connect("root");
+        refresh_query_ok(&mut first, &format!("CREATE ROLE {READER} LOGIN"), b'I');
+        refresh_query_ok(
+            &mut first,
+            &format!("GRANT CONNECT ON DATABASE {DB} TO {READER}"),
+            b'I',
+        );
+        let mut reader = connect(READER);
+        let database = domain
+            .info_schema()
+            .SchemaByName(&astersql_infoschema::CiString::new(DB))
+            .unwrap()
+            .id;
+        let committed = || -> serde_json::Value {
+            domain.storage_handle().with_storage(|store| {
+                let mut txn = store.Begin(&[]).unwrap();
+                let key = astersql_meta::transaction_meta_hash_key(
+                    b"PgNamespaces",
+                    database.to_string().as_bytes(),
+                );
+                let result = txn
+                    .Get(&astersql_kv::Context::default(), key, &[])
+                    .ok()
+                    .map(|v| serde_json::from_slice(&v.Value).unwrap())
+                    .unwrap_or(serde_json::json!({}));
+                txn.Rollback().unwrap();
+                result
+            })
+        };
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        refresh_query_ok(&mut first, "CREATE SCHEMA atomic_a", b'T');
+        refresh_query_ok(&mut first, "CREATE SCHEMA atomic_b", b'T');
+        refresh_query_ok(
+            &mut first,
+            &format!("GRANT USAGE ON SCHEMA atomic_a TO {READER}"),
+            b'T',
+        );
+        value(
+            &mut first,
+            "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname='atomic_a'",
+            &[Some("atomic_a")],
+            b'T',
+        );
+        value(
+            &mut first,
+            &format!("SELECT has_schema_privilege('{READER}','atomic_a','USAGE')"),
+            &[Some("t")],
+            b'T',
+        );
+        absent(&mut reader, "atomic_a");
+        assert!(committed().get("atomic_a").is_none());
+        let identity = refresh_query_ok(&mut first, "SELECT pg_catalog.txid_current()", b'T');
+        let bytes = &identity.iter().find(|m| m.0 == b'D').unwrap().1;
+        let xid: u32 = std::str::from_utf8(&bytes[6..]).unwrap().parse().unwrap();
+        refresh_query_ok(&mut first, "COMMIT", b'I');
+        value(
+            &mut reader,
+            "SELECT has_schema_privilege('atomic_a','USAGE'),has_schema_privilege('atomic_b','USAGE')",
+            &[Some("t"), Some("f")],
+            b'I',
+        );
+        let created = committed();
+        assert_eq!(created["atomic_a"]["xid"], xid);
+        assert_eq!(created["atomic_b"]["xid"], xid);
+        assert_ne!(created["atomic_a"]["id"], created["atomic_b"]["id"]);
+        // Repeating an effective GRANT preserves the row version and unrelated rows.
+        refresh_query_ok(
+            &mut first,
+            &format!("GRANT USAGE ON SCHEMA atomic_a TO {READER}"),
+            b'I',
+        );
+        assert_eq!(committed(), created);
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        refresh_query_ok(
+            &mut first,
+            &format!("REVOKE USAGE ON SCHEMA atomic_a FROM {READER}"),
+            b'T',
+        );
+        value(
+            &mut first,
+            &format!("SELECT has_schema_privilege('{READER}','atomic_a','USAGE')"),
+            &[Some("f")],
+            b'T',
+        );
+        value(
+            &mut reader,
+            "SELECT has_schema_privilege('atomic_a','USAGE')",
+            &[Some("t")],
+            b'I',
+        );
+        refresh_query_ok(&mut first, "ROLLBACK", b'I');
+        assert_eq!(committed(), created);
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        refresh_query_ok(
+            &mut first,
+            &format!("REVOKE USAGE ON SCHEMA atomic_a FROM {READER}"),
+            b'T',
+        );
+        refresh_query_ok(&mut first, "COMMIT", b'I');
+        value(
+            &mut reader,
+            "SELECT has_schema_privilege('atomic_a','USAGE')",
+            &[Some("f")],
+            b'I',
+        );
+        let revoked = committed();
+        assert_ne!(revoked["atomic_a"]["xid"], created["atomic_a"]["xid"]);
+        assert_eq!(revoked["atomic_b"], created["atomic_b"]);
+        refresh_query_ok(
+            &mut first,
+            &format!("REVOKE USAGE ON SCHEMA atomic_a FROM {READER}"),
+            b'I',
+        );
+        assert_eq!(committed(), revoked, "idempotent REVOKE preserves versions");
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        refresh_query_ok(
+            &mut first,
+            &format!("GRANT USAGE ON SCHEMA atomic_b TO {READER}"),
+            b'T',
+        );
+        value(
+            &mut first,
+            &format!("SELECT has_schema_privilege('{READER}','atomic_b','USAGE')"),
+            &[Some("t")],
+            b'T',
+        );
+        value(
+            &mut reader,
+            "SELECT has_schema_privilege('atomic_b','USAGE')",
+            &[Some("f")],
+            b'I',
+        );
+        refresh_query_ok(&mut first, "ROLLBACK", b'I');
+        assert_eq!(committed(), revoked);
+        // An unauthorized user cannot publish ACL changes or retain a partial schema.
+        refresh_query_ok(&mut reader, "BEGIN", b'T');
+        let denied = query(
+            &mut reader,
+            &format!("GRANT USAGE ON SCHEMA atomic_a TO {READER}"),
+        );
+        assert!(
+            denied
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"42501"))
+        );
+        assert_eq!(denied.last(), Some(&(b'Z', b"E".to_vec())));
+        refresh_query_ok(&mut reader, "ROLLBACK", b'I');
+        assert_eq!(committed(), revoked);
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        refresh_query_ok(&mut first, "CREATE SCHEMA atomic_rollback", b'T');
+        let duplicate = query(&mut first, "CREATE SCHEMA atomic_a");
+        assert!(
+            duplicate
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"42P06"))
+        );
+        let aborted = query(&mut first, "SELECT 1");
+        assert!(
+            aborted
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"25P02"))
+        );
+        refresh_query_ok(&mut first, "COMMIT", b'I'); // failed block rolls back
+        absent(&mut reader, "atomic_rollback");
+        assert_eq!(committed(), revoked);
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        refresh_query_ok(&mut first, "CREATE SCHEMA atomic_disconnect", b'T');
+        drop(first);
+        let mut first = connect("root");
+        absent(&mut reader, "atomic_disconnect");
+        // A failed storage commit drops all staged namespace and ACL mutations.
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        refresh_query_ok(&mut first, "CREATE SCHEMA atomic_commit_failure", b'T');
+        refresh_query_ok(
+            &mut first,
+            &format!("GRANT USAGE ON SCHEMA atomic_commit_failure TO {READER}"),
+            b'T',
+        );
+        let fault = astersql_testkit_testfailpoint::enable(
+            "github.com/pingcap/tidb/pkg/session/mockCommitError8942",
+            "return",
+        );
+        let failed = query(&mut first, "COMMIT");
+        drop(fault);
+        assert!(failed.iter().any(|m| m.0 == b'E'), "{failed:?}");
+        assert_eq!(failed.last(), Some(&(b'Z', b"I".to_vec())));
+        absent(&mut reader, "atomic_commit_failure");
+        assert_eq!(committed(), revoked);
+        // Prepare outside the transaction, then recheck the concrete utility at Execute.
+        send(
+            &mut first,
+            b'P',
+            b"atomic_schema\0CREATE SCHEMA atomic_extended\0\0\0",
+        );
+        send(&mut first, b'S', b"");
+        assert!(!until_ready(&mut first).iter().any(|m| m.0 == b'E'));
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        send(&mut first, b'B', b"\0atomic_schema\0\0\0\0\0\0\0");
+        send(&mut first, b'E', b"\0\0\0\0\0");
+        send(&mut first, b'S', b"");
+        let extended = until_ready(&mut first);
+        assert!(!extended.iter().any(|m| m.0 == b'E'), "{extended:?}");
+        assert_eq!(extended.last(), Some(&(b'Z', b"T".to_vec())));
+        absent(&mut reader, "atomic_extended");
+        refresh_query_ok(&mut first, "ROLLBACK", b'I');
+        absent(&mut reader, "atomic_extended");
+        // Sharing GRANT/REVOKE tags does not open unrelated object DDL.
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        let gated = query(
+            &mut first,
+            &format!("GRANT SELECT ON TABLE public.missing TO {READER}"),
+        );
+        assert!(
+            gated
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"0A000")),
+            "{gated:?}"
+        );
+        refresh_query_ok(&mut first, "ROLLBACK", b'I');
+        // Both transactions mutate the same durable map. A conflicting commit must
+        // fail rather than replaying stale bytes over the other writer's schema.
+        refresh_query_ok(&mut first, "BEGIN", b'T');
+        refresh_query_ok(&mut second, "BEGIN", b'T');
+        refresh_query_ok(&mut first, "CREATE SCHEMA atomic_c", b'T');
+        refresh_query_ok(&mut second, "CREATE SCHEMA atomic_d", b'T');
+        refresh_query_ok(&mut first, "COMMIT", b'I');
+        let conflict = query(&mut second, "COMMIT");
+        assert!(conflict.iter().any(|m| m.0 == b'E'), "{conflict:?}");
+        assert!(
+            conflict
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"40001")),
+            "{conflict:?}"
+        );
+        eprintln!(
+            "namespace create XID={xid}; revoke XID={}; concurrent commit SQLSTATE=40001; injected failed commit=XX000/I; duplicate=42P06/E; denied=42501/E; aborted=25P02/E",
+            revoked["atomic_a"]["xid"]
+        );
+        absent(&mut reader, "atomic_d");
+        refresh_query_ok(&mut second, "BEGIN", b'T');
+        refresh_query_ok(&mut second, "CREATE SCHEMA atomic_d", b'T');
+        refresh_query_ok(&mut second, "COMMIT", b'I');
+        for name in ["atomic_a", "atomic_b", "atomic_c", "atomic_d"] {
+            assert!(committed().get(name).is_some(), "{name}");
+        }
+        assert_eq!(committed()["atomic_b"], created["atomic_b"]);
+        drop(first);
+        drop(second);
+        drop(reader);
+    }));
+    service.close();
+    native.execute(&format!("DROP DATABASE {DB}")).unwrap();
+    let cleanup = native
+        .execute(&format!("DROP USER '{READER}'@'%'"))
+        .map(|_| ());
+    domain.close();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+    cleanup.unwrap();
+}

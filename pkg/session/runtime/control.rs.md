@@ -298,3 +298,7 @@ execute_grant 先解析永久元数据并复用 executor 白名单校验；规�
 ## 2026-11-07 正式函数解析接线
 
 协议Parse/Describe沿原解析器并提供当前数据库/连接正式登记名，支持真实零参数扩展，保留未知函数拒绝和不执行回调的元数据分析。
+
+namespace 事务写入以 `pg_namespace_dirty` 标记进入已有提交/回滚路径；结束尝试取走并清空标记，namespace 锁与 canonical writer 锁只覆盖提交阶段，避免与隐式 namespace 写入交错通过 mock-store 冲突检查。映射和分配器写键沿既有 transaction_write_keys 校验，发生冲突不得重放用户事务的旧映射。
+
+namespace 元数据没有使用普通行锁，故即使会话默认是悲观事务，也必须比较其元数据写键的新旧快照与提交 epoch。namespace 冲突返回 PG 40001，调用者以新事务重读并重试；restricted SQL 也不允许重放旧 namespace 映射。

@@ -313,6 +313,7 @@ pub(super) struct SessionState {
     pub(super) pg_statement_time: f64,
     pub(super) pg_transaction_time: Option<f64>,
     pub(super) pg_xid: Option<u32>,
+    pub(super) pg_namespace_dirty: bool,
     pub(super) pg_bound_date_constants: HashMap<usize, String>,
     pub(super) mysql_bound_parameters: Option<Vec<astersql_types::datum::Datum>>,
     /// Original prepared projections retain ParamMarker/DeferredExpr semantics
@@ -584,6 +585,7 @@ impl Default for SessionState {
             pg_statement_time: 0.0,
             pg_transaction_time: None,
             pg_xid: None,
+            pg_namespace_dirty: false,
             pg_bound_date_constants: HashMap::new(),
             mysql_bound_parameters: None,
             mysql_bound_projection_fields: None,

@@ -960,7 +960,7 @@ pub(crate) enum SessionRequest {
     },
     Execute {
         statements: Vec<String>,
-        response: mpsc::SyncSender<ConnResult<Vec<QueryResult>>>,
+        response: mpsc::SyncSender<(ConnResult<Vec<QueryResult>>, ConcreteProtocolState)>,
     },
     FieldList {
         table: String,
@@ -1411,7 +1411,7 @@ fn run_session_worker(
                     statements,
                     None,
                 );
-                let _ = response.send(result);
+                let _ = response.send((result, session.protocol_state()));
             }
             SessionRequest::FieldList {
                 table,
@@ -2572,7 +2572,16 @@ impl TiDBContext for ConcreteTiDBContext {
             statements,
             response: response_tx,
         })?;
-        let mut results = response_rx.recv().map_err(packet_error)??;
+        let (execution, state) = response_rx.recv().map_err(packet_error)?;
+        if self.dialect == astersql_parser_ast::SqlDialect::PostgreSQL {
+            // A failed COMMIT can end the engine transaction. Refresh before
+            // returning the error so ReadyForQuery reflects that actual state.
+            *self
+                .state
+                .lock()
+                .map_err(|_| ConnError::Poisoned("session state"))? = map_protocol_state(state);
+        }
+        let mut results = execution?;
         for result in &mut results {
             result.response_lifecycle = Some(self.response_lifecycle()?);
         }

@@ -505,9 +505,12 @@ impl PgService {
                         }
                         let session_query = crate::pg_session::SessionQuery::parse(sql);
                         if let Ok(Some(query)) = &session_query {
-                            if let Err((state, message)) = extended
-                                .session
-                                .check_transaction_command(Some(query.command()), context.as_ref())
+                            if let Err((state, message)) =
+                                extended.session.check_session_transaction_command(
+                                    Some(query.command()),
+                                    Some(query),
+                                    context.as_ref(),
+                                )
                             {
                                 extended.session.record_error(context.as_ref());
                                 write_error(socket, "ERROR", state, &message)?;

@@ -1997,3 +1997,51 @@ fn cat14_23_historical_function_acl_is_not_backfilled() {
     );
     domain.close();
 }
+
+#[test]
+fn cat14_59_namespace_transaction_versions() {
+    let (domain, native) = CreateAnalyzeSession().unwrap();
+    native.pg_register_bootstrap_role().unwrap();
+    let writer = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    let reader = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    let fact = |session: &ConcreteSession, name: &str| {
+        session
+            .pg_namespace_facts()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.name == name)
+    };
+    assert_eq!(
+        fact(&writer, "public").unwrap().xid,
+        None,
+        "historical rows have no invented XID"
+    );
+    // Match listener authentication/bootstrap before opening the user snapshot.
+    writer
+        .pg_schema_command(&PgSchemaCommand::Create("atomic_version_seed".into()))
+        .unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer
+        .pg_schema_command(&PgSchemaCommand::Create("atomic_version_a".into()))
+        .unwrap();
+    writer
+        .pg_schema_command(&PgSchemaCommand::Create("atomic_version_b".into()))
+        .unwrap();
+    let xid = writer.pg_current_xid().unwrap();
+    assert_eq!(fact(&writer, "atomic_version_a").unwrap().xid, Some(xid));
+    assert_eq!(fact(&writer, "atomic_version_b").unwrap().xid, Some(xid));
+    assert!(fact(&reader, "atomic_version_a").is_none());
+    writer.execute("COMMIT").unwrap();
+    assert_eq!(writer.pg_current_xid(), None);
+    assert_eq!(fact(&reader, "atomic_version_a").unwrap().xid, Some(xid));
+    writer.execute("BEGIN").unwrap();
+    writer
+        .pg_schema_command(&PgSchemaCommand::Create("atomic_version_rollback".into()))
+        .unwrap();
+    writer.execute("ROLLBACK").unwrap();
+    assert!(fact(&writer, "atomic_version_rollback").is_none());
+    assert!(fact(&reader, "atomic_version_rollback").is_none());
+    assert_eq!(fact(&reader, "atomic_version_b").unwrap().xid, Some(xid));
+    assert_eq!(fact(&reader, "public").unwrap().xid, None);
+    domain.close();
+}

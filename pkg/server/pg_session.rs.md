@@ -161,3 +161,9 @@ SessionQuery::parse在原生解析/副作用之前拒绝CREATE/ALTER/DROP POLICY
 复用既有有界PG lexer，在native解析/元数据副作用前拒绝CREATE [OR REPLACE] [CONSTRAINT] TRIGGER、ALTER/DROP TRIGGER及ALTER TABLE ENABLE [ALWAYS|REPLICA]/DISABLE TRIGGER，SQLSTATE 0A000。ALTER TABLE沿已有RLS扫描器跳过ONLY/IF EXISTS/限定引号关系名/继承星号，并识别顶层复合action，避免先执行前序ADD COLUMN。普通表/列名、字符串、注释和GRANT TRIGGER保持现有分派。错误不包含输入SQL、函数体或选项值。此接线仅拒绝未支持能力，不创建触发器执行/身份子系统。
 
 独立词法边界`pg_session_test::cat14_31_trigger_parser`；真实非root服务、目录与无副作用回归`pg_catalog_test::cat14_31`。
+
+## namespace 事务门禁
+
+`check_session_transaction_command` 根据已解析的 `SchemaUtility` 类别，仅放行有会话 KV 接线的 Create、CreateOwned、Privileges、Usage、RevokeAll；仍先经过失败事务的 25P02 检查。简单协议和扩展协议 Parse/Execute 都调用该检查，协议 completion tag 继续使用 `command()`。表、函数、类型等其他 GRANT/REVOKE 不因共享 tag 被放行。
+
+邻近回归发现 VIEW 和 DROP INDEX 在后续适配器实现后已可执行，旧夹具的解析错误断言不再成立。本批将 CREATE VIEW、DROP INDEX 加入原有事务 DDL 拒绝列表；DROP VIEW 已有门禁保留。pg12_transaction_libpq.py 按实际 0A000 拒绝阶段断言，继续验证无隐式提交、无 schema 版本变化、双协议恢复和原生 MySQL 共存。

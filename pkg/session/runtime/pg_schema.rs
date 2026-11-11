@@ -133,8 +133,11 @@ pub enum PgSchemaCommand {
     },
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Namespace {
+    /// PG transaction that last changed this durable row; legacy rows stay unknown.
+    #[serde(default)]
+    xid: Option<u32>,
     #[serde(default)]
     id: i64,
     owner: String,
@@ -210,450 +213,484 @@ impl ConcreteSession {
         let context = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
         let standard = self.pg_standard_schema(false)?;
         let mut result = BTreeMap::new();
-        self.domain
-            .storage_handle()
-            .with_storage(|store| {
-                kv::RunInNewTxn(&context, store, true, |_, transaction| {
-                    let key = astersql_meta::transaction_meta_hash_key(
-                        b"PgNamespaces",
-                        database.id.to_string().as_bytes(),
-                    );
-                    let mut namespaces: BTreeMap<String, Namespace> =
-                        match transaction.Get(&context, key.clone(), &[]) {
-                            Ok(value) => serde_json::from_slice(&value.Value)
-                                .map_err(|e| kv::errors::New(e.to_string()))?,
-                            Err(error) if kv::IsErrNotFound(&error) => BTreeMap::from([
-                                (
-                                    "public".into(),
-                                    Namespace {
-                                        explicit_acl: Some(false),
-                                        grants: None,
-                                        owner_usage: true,
-                                        owner_create: true,
-                                        id: 0,
-                                        owner: "root".into(),
-                                        owner_id: None,
-                                        usage: BTreeSet::from(["PUBLIC".into()]),
-                                        create: BTreeSet::new(),
-                                    },
-                                ),
-                                (
-                                    "pg_catalog".into(),
-                                    Namespace {
-                                        explicit_acl: Some(false),
-                                        grants: None,
-                                        owner_usage: true,
-                                        owner_create: true,
-                                        id: 0,
-                                        owner: "root".into(),
-                                        owner_id: None,
-                                        usage: BTreeSet::from(["PUBLIC".into()]),
-                                        create: BTreeSet::new(),
-                                    },
-                                ),
-                            ]),
-                            Err(error) => return Err(error),
-                        };
-                    if let Some(standard) = &standard {
-                        namespaces
-                            .entry("information_schema".into())
-                            .or_insert_with(|| Namespace {
-                                id: standard.namespace,
-                                owner: "root".into(),
-                                owner_id: None,
-                                usage: BTreeSet::from(["PUBLIC".into()]),
-                                create: BTreeSet::new(),
+        let xid = command.map(|_| self.pg_transaction_xid()).transpose()?;
+        let key = astersql_meta::transaction_meta_hash_key(
+            b"PgNamespaces",
+            database.id.to_string().as_bytes(),
+        );
+        let mut changed = false;
+        let mut apply = |transaction: &mut dyn kv::Transaction| {
+            command_warning = None;
+            let mut namespaces: BTreeMap<String, Namespace> =
+                match transaction.Get(&context, key.clone(), &[]) {
+                    Ok(value) => serde_json::from_slice(&value.Value)
+                        .map_err(|e| kv::errors::New(e.to_string()))?,
+                    Err(error) if kv::IsErrNotFound(&error) => BTreeMap::from([
+                        (
+                            "public".into(),
+                            Namespace {
+                                xid: None,
                                 explicit_acl: Some(false),
                                 grants: None,
                                 owner_usage: true,
                                 owner_create: true,
-                            });
-                    }
-                    if let Some(standard) = &standard
-                        && namespaces
-                            .get("information_schema")
-                            .is_none_or(|ns| ns.id != standard.namespace)
+                                id: 0,
+                                owner: "root".into(),
+                                owner_id: None,
+                                usage: BTreeSet::from(["PUBLIC".into()]),
+                                create: BTreeSet::new(),
+                            },
+                        ),
+                        (
+                            "pg_catalog".into(),
+                            Namespace {
+                                xid: None,
+                                explicit_acl: Some(false),
+                                grants: None,
+                                owner_usage: true,
+                                owner_create: true,
+                                id: 0,
+                                owner: "root".into(),
+                                owner_id: None,
+                                usage: BTreeSet::from(["PUBLIC".into()]),
+                                create: BTreeSet::new(),
+                            },
+                        ),
+                    ]),
+                    Err(error) => return Err(error),
+                };
+            if let Some(standard) = &standard {
+                namespaces
+                    .entry("information_schema".into())
+                    .or_insert_with(|| Namespace {
+                        xid: None,
+                        id: standard.namespace,
+                        owner: "root".into(),
+                        owner_id: None,
+                        usage: BTreeSet::from(["PUBLIC".into()]),
+                        create: BTreeSet::new(),
+                        explicit_acl: Some(false),
+                        grants: None,
+                        owner_usage: true,
+                        owner_create: true,
+                    });
+            }
+            if let Some(standard) = &standard
+                && namespaces
+                    .get("information_schema")
+                    .is_none_or(|ns| ns.id != standard.namespace)
+            {
+                return Err(kv::errors::New("standard schema identity is unavailable"));
+            }
+            if let Some(standard) = &standard {
+                // The installed standard schema records the bootstrap owner.
+                // Materialize the existing PUBLIC usage policy for these
+                // builtins without migrating arbitrary legacy user ACLs.
+                for name in ["pg_catalog", "information_schema"] {
+                    let namespace = namespaces.get_mut(name).expect("standard namespace");
+                    if namespace.owner == "root"
+                        && namespace.owner_id.is_none_or(|id| id == standard.owner)
+                        && namespace.explicit_acl == Some(false)
+                        && namespace.grants.is_none()
                     {
-                        return Err(kv::errors::New("standard schema identity is unavailable"));
-                    }
-                    if let Some(standard) = &standard {
-                        // The installed standard schema records the bootstrap owner.
-                        // Materialize the existing PUBLIC usage policy for these
-                        // builtins without migrating arbitrary legacy user ACLs.
-                        for name in ["pg_catalog", "information_schema"] {
-                            let namespace = namespaces.get_mut(name).expect("standard namespace");
-                            if namespace.owner == "root"
-                                && namespace.owner_id.is_none_or(|id| id == standard.owner)
-                                && namespace.explicit_acl == Some(false)
-                                && namespace.grants.is_none()
-                            {
-                                namespace.owner_id = Some(standard.owner);
-                                let mut grants = default_namespace_acl(standard.owner);
-                                if namespace.usage.contains("PUBLIC") {
-                                    grants.push(super::pg_database::PgDatabaseGrant {
-                                        grantor: standard.owner,
-                                        grantee: 0,
-                                        privileges: 1,
-                                        grant_options: 0,
-                                    });
-                                }
-                                namespace.grants = Some(grants);
-                                namespace.explicit_acl = Some(true);
-                            }
+                        namespace.owner_id = Some(standard.owner);
+                        let mut grants = default_namespace_acl(standard.owner);
+                        if namespace.usage.contains("PUBLIC") {
+                            grants.push(super::pg_database::PgDatabaseGrant {
+                                grantor: standard.owner,
+                                grantee: 0,
+                                privileges: 1,
+                                grant_options: 0,
+                            });
                         }
+                        namespace.grants = Some(grants);
+                        namespace.explicit_acl = Some(true);
                     }
-                    for (name, namespace) in &mut namespaces {
-                        if namespace.id == 0
-                            && !matches!(
-                                name.as_str(),
-                                "public" | "pg_catalog" | "information_schema"
-                            )
+                }
+            }
+            for (name, namespace) in &mut namespaces {
+                if namespace.id == 0
+                    && !matches!(
+                        name.as_str(),
+                        "public" | "pg_catalog" | "information_schema"
+                    )
+                {
+                    if command.is_none() {
+                        return Err(kv::errors::New(
+                            "namespace identity requires explicit migration",
+                        ));
+                    }
+                    namespace.id = allocate_namespace_id(transaction, &context)?;
+                }
+            }
+            if let Some(command) = command {
+                let before = namespaces.clone();
+                match command {
+                    PgSchemaCommand::TablePrivileges { .. }
+                    | PgSchemaCommand::RelationPrivilege { .. }
+                    | PgSchemaCommand::RelationOwner { .. }
+                    | PgSchemaCommand::RelationComment { .. }
+                    | PgSchemaCommand::FunctionPrivileges { .. }
+                    | PgSchemaCommand::TypePrivileges { .. }
+                    | PgSchemaCommand::TypeOwner { .. }
+                    | PgSchemaCommand::FunctionOwner { .. } => {
+                        unreachable!("handled before namespace transaction")
+                    }
+                    PgSchemaCommand::Create(name) => {
+                        if namespaces.contains_key(name) {
+                            return Err(kv::errors::New("schema already exists"));
+                        }
+                        namespaces.insert(
+                            name.clone(),
+                            Namespace {
+                                xid: None,
+                                explicit_acl: Some(false),
+                                grants: command_owner_id.map(default_namespace_acl),
+                                owner_usage: true,
+                                owner_create: true,
+                                id: allocate_namespace_id(transaction, &context)?,
+                                owner: actor.clone(),
+                                owner_id: command_owner_id,
+                                usage: BTreeSet::new(),
+                                create: BTreeSet::new(),
+                            },
+                        );
+                    }
+                    PgSchemaCommand::CreateOwned { schema, owner } => {
+                        if actor != "root" && owner != &actor {
+                            return Err(kv::errors::New("permission denied to create schema"));
+                        }
+                        if namespaces.contains_key(schema) {
+                            return Err(kv::errors::New("schema already exists"));
+                        }
+                        namespaces.insert(
+                            schema.clone(),
+                            Namespace {
+                                xid: None,
+                                id: allocate_namespace_id(transaction, &context)?,
+                                owner: owner.clone(),
+                                owner_id: command_owner_id,
+                                usage: BTreeSet::new(),
+                                create: BTreeSet::new(),
+                                explicit_acl: Some(false),
+                                grants: command_owner_id.map(default_namespace_acl),
+                                owner_usage: true,
+                                owner_create: true,
+                            },
+                        );
+                    }
+                    PgSchemaCommand::Owner { schema, owner } => {
+                        let existing = namespaces
+                            .get_mut(schema)
+                            .ok_or_else(|| kv::errors::New("schema does not exist"))?;
+                        if actor != "root" {
+                            return Err(kv::errors::New("must be owner of schema"));
+                        }
+                        if let (Some(old), Some(new), Some(grants)) = (
+                            existing.owner_id,
+                            command_owner_id,
+                            existing.grants.as_mut(),
+                        ) {
+                            let mut merged = BTreeMap::<(i64, i64), (u8, u8)>::new();
+                            for e in grants.iter() {
+                                let key = (
+                                    if e.grantor == old { new } else { e.grantor },
+                                    if e.grantee == old { new } else { e.grantee },
+                                );
+                                let v = merged.entry(key).or_default();
+                                v.0 |= e.privileges;
+                                v.1 |= e.grant_options;
+                            }
+                            *grants = merged
+                                .into_iter()
+                                .map(|((grantor, grantee), (privileges, grant_options))| {
+                                    super::pg_database::PgDatabaseGrant {
+                                        grantor,
+                                        grantee,
+                                        privileges,
+                                        grant_options,
+                                    }
+                                })
+                                .collect();
+                        }
+                        existing.owner = owner.clone();
+                        existing.owner_id = command_owner_id;
+                    }
+                    PgSchemaCommand::Privileges {
+                        schema,
+                        grantee,
+                        public,
+                        privileges,
+                        grant,
+                        grant_option,
+                        cascade,
+                    } => {
+                        let ns = namespaces
+                            .get_mut(schema)
+                            .ok_or_else(|| kv::errors::New("schema does not exist"))?;
+                        let roles = grant_roles.as_ref().unwrap();
+                        // Only an explicit admin command migrates the known public
+                        // defaults, after ownership has explicitly been assigned.
+                        // Reads and unknown historical grants never infer an ACL.
+                        if actor == "root"
+                            && schema == "public"
+                            && ns.owner_id.is_some()
+                            && ns.grants.is_none()
+                            && ns.explicit_acl == Some(false)
+                            && ns.usage.iter().chain(&ns.create).all(|r| r == "PUBLIC")
                         {
-                            if command.is_none() {
-                                return Err(kv::errors::New(
-                                    "namespace identity requires explicit migration",
-                                ));
+                            let owner = ns.owner_id.unwrap();
+                            let mut grants = default_namespace_acl(owner);
+                            let privileges = u8::from(ns.usage.contains("PUBLIC"))
+                                | (u8::from(ns.create.contains("PUBLIC")) << 2);
+                            if privileges != 0 {
+                                grants.push(super::pg_database::PgDatabaseGrant {
+                                    grantor: owner,
+                                    grantee: 0,
+                                    privileges,
+                                    grant_options: 0,
+                                });
                             }
-                            namespace.id = allocate_namespace_id(transaction, &context)?;
+                            ns.grants = Some(grants);
+                            ns.explicit_acl = Some(true);
+                        }
+                        let fact = namespace_acl_fact(ns, roles);
+                        fact.validate_acl()
+                            .map_err(|e| kv::errors::New(e.to_string()))?;
+                        let owner = fact
+                            .owner
+                            .as_ref()
+                            .ok_or_else(|| {
+                                kv::errors::New("schema ACL requires explicit migration")
+                            })?
+                            .0;
+                        let actor_id = roles
+                            .iter()
+                            .find(|r| r.name == actor)
+                            .ok_or_else(|| kv::errors::New("schema ACL role is unavailable"))?
+                            .oid;
+                        let grantee = if *public {
+                            0
+                        } else {
+                            roles
+                                .iter()
+                                .find(|r| r.name == *grantee)
+                                .ok_or_else(|| {
+                                    kv::errors::New("schema grantee role does not exist")
+                                })?
+                                .oid
+                        };
+                        if *grant && *grant_option && grantee == 0 {
+                            return Err(kv::errors::New(
+                                "grant options cannot be granted to PUBLIC",
+                            ));
+                        }
+                        let bits = if privileges == "ALL" {
+                            5
+                        } else {
+                            pg_schema_privileges(privileges)
+                                .map_err(|e| kv::errors::New(e.to_string()))?
+                                .iter()
+                                .fold(0, |b, (v, _)| b | v)
+                        };
+                        let (warning, modified) = super::pg_database::update_object_acl(
+                            ns.grants.as_mut().unwrap(),
+                            owner,
+                            &actor,
+                            actor_id,
+                            roles,
+                            bits,
+                            grantee,
+                            *grant,
+                            *grant_option,
+                            *cascade,
+                            privileges == "ALL",
+                        )?;
+                        command_warning = warning;
+                        if modified {
+                            ns.explicit_acl = Some(true);
                         }
                     }
-                    if let Some(command) = command {
-                        match command {
-                            PgSchemaCommand::TablePrivileges { .. }
-                            | PgSchemaCommand::RelationPrivilege { .. }
-                            | PgSchemaCommand::RelationOwner { .. }
-                            | PgSchemaCommand::RelationComment { .. }
-                            | PgSchemaCommand::FunctionPrivileges { .. }
-                            | PgSchemaCommand::TypePrivileges { .. }
-                            | PgSchemaCommand::TypeOwner { .. }
-                            | PgSchemaCommand::FunctionOwner { .. } => {
-                                unreachable!("handled before namespace transaction")
-                            }
-                            PgSchemaCommand::Create(name) => {
-                                if namespaces.contains_key(name) {
-                                    return Err(kv::errors::New("schema already exists"));
-                                }
-                                namespaces.insert(
-                                    name.clone(),
-                                    Namespace {
-                                        explicit_acl: Some(false),
-                                        grants: command_owner_id.map(default_namespace_acl),
-                                        owner_usage: true,
-                                        owner_create: true,
-                                        id: allocate_namespace_id(transaction, &context)?,
-                                        owner: actor.clone(),
-                                        owner_id: command_owner_id,
-                                        usage: BTreeSet::new(),
-                                        create: BTreeSet::new(),
-                                    },
-                                );
-                            }
-                            PgSchemaCommand::CreateOwned { schema, owner } => {
-                                if actor != "root" && owner != &actor {
-                                    return Err(kv::errors::New(
-                                        "permission denied to create schema",
-                                    ));
-                                }
-                                if namespaces.contains_key(schema) {
-                                    return Err(kv::errors::New("schema already exists"));
-                                }
-                                namespaces.insert(
-                                    schema.clone(),
-                                    Namespace {
-                                        id: allocate_namespace_id(transaction, &context)?,
-                                        owner: owner.clone(),
-                                        owner_id: command_owner_id,
-                                        usage: BTreeSet::new(),
-                                        create: BTreeSet::new(),
-                                        explicit_acl: Some(false),
-                                        grants: command_owner_id.map(default_namespace_acl),
-                                        owner_usage: true,
-                                        owner_create: true,
-                                    },
-                                );
-                            }
-                            PgSchemaCommand::Owner { schema, owner } => {
-                                let existing = namespaces
-                                    .get_mut(schema)
-                                    .ok_or_else(|| kv::errors::New("schema does not exist"))?;
-                                if actor != "root" {
-                                    return Err(kv::errors::New("must be owner of schema"));
-                                }
-                                if let (Some(old), Some(new), Some(grants)) = (
-                                    existing.owner_id,
-                                    command_owner_id,
-                                    existing.grants.as_mut(),
-                                ) {
-                                    let mut merged = BTreeMap::<(i64, i64), (u8, u8)>::new();
-                                    for e in grants.iter() {
-                                        let key = (
-                                            if e.grantor == old { new } else { e.grantor },
-                                            if e.grantee == old { new } else { e.grantee },
-                                        );
-                                        let v = merged.entry(key).or_default();
-                                        v.0 |= e.privileges;
-                                        v.1 |= e.grant_options;
-                                    }
-                                    *grants = merged
-                                        .into_iter()
-                                        .map(|((grantor, grantee), (privileges, grant_options))| {
-                                            super::pg_database::PgDatabaseGrant {
-                                                grantor,
-                                                grantee,
-                                                privileges,
-                                                grant_options,
-                                            }
-                                        })
-                                        .collect();
-                                }
-                                existing.owner = owner.clone();
-                                existing.owner_id = command_owner_id;
-                            }
-                            PgSchemaCommand::Privileges {
-                                schema,
-                                grantee,
-                                public,
-                                privileges,
-                                grant,
-                                grant_option,
-                                cascade,
-                            } => {
-                                let ns = namespaces
-                                    .get_mut(schema)
-                                    .ok_or_else(|| kv::errors::New("schema does not exist"))?;
-                                let roles = grant_roles.as_ref().unwrap();
-                                // Only an explicit admin command migrates the known public
-                                // defaults, after ownership has explicitly been assigned.
-                                // Reads and unknown historical grants never infer an ACL.
-                                if actor == "root"
-                                    && schema == "public"
-                                    && ns.owner_id.is_some()
-                                    && ns.grants.is_none()
-                                    && ns.explicit_acl == Some(false)
-                                    && ns.usage.iter().chain(&ns.create).all(|r| r == "PUBLIC")
-                                {
-                                    let owner = ns.owner_id.unwrap();
-                                    let mut grants = default_namespace_acl(owner);
-                                    let privileges = u8::from(ns.usage.contains("PUBLIC"))
-                                        | (u8::from(ns.create.contains("PUBLIC")) << 2);
-                                    if privileges != 0 {
-                                        grants.push(super::pg_database::PgDatabaseGrant {
-                                            grantor: owner,
-                                            grantee: 0,
-                                            privileges,
-                                            grant_options: 0,
-                                        });
-                                    }
-                                    ns.grants = Some(grants);
-                                    ns.explicit_acl = Some(true);
-                                }
-                                let fact = namespace_acl_fact(ns, roles);
-                                fact.validate_acl()
-                                    .map_err(|e| kv::errors::New(e.to_string()))?;
-                                let owner = fact
-                                    .owner
-                                    .as_ref()
-                                    .ok_or_else(|| {
-                                        kv::errors::New("schema ACL requires explicit migration")
-                                    })?
-                                    .0;
-                                let actor_id = roles
-                                    .iter()
-                                    .find(|r| r.name == actor)
-                                    .ok_or_else(|| {
-                                        kv::errors::New("schema ACL role is unavailable")
-                                    })?
-                                    .oid;
-                                let grantee = if *public {
-                                    0
-                                } else {
-                                    roles
-                                        .iter()
-                                        .find(|r| r.name == *grantee)
-                                        .ok_or_else(|| {
-                                            kv::errors::New("schema grantee role does not exist")
-                                        })?
-                                        .oid
-                                };
-                                if *grant && *grant_option && grantee == 0 {
-                                    return Err(kv::errors::New(
-                                        "grant options cannot be granted to PUBLIC",
-                                    ));
-                                }
-                                let bits = if privileges == "ALL" {
-                                    5
-                                } else {
-                                    pg_schema_privileges(privileges)
-                                        .map_err(|e| kv::errors::New(e.to_string()))?
-                                        .iter()
-                                        .fold(0, |b, (v, _)| b | v)
-                                };
-                                let (warning, modified) = super::pg_database::update_object_acl(
-                                    ns.grants.as_mut().unwrap(),
-                                    owner,
-                                    &actor,
-                                    actor_id,
-                                    roles,
-                                    bits,
-                                    grantee,
-                                    *grant,
-                                    *grant_option,
-                                    *cascade,
-                                    privileges == "ALL",
-                                )?;
-                                command_warning = warning;
-                                if modified {
-                                    ns.explicit_acl = Some(true);
-                                }
-                            }
-                            PgSchemaCommand::RevokeAll { .. } | PgSchemaCommand::Usage { .. } => {
-                                unreachable!("normalized before namespace transaction")
-                            }
-                            PgSchemaCommand::Rename { schema, name } => {
-                                if matches!(
-                                    schema.as_str(),
-                                    "public" | "pg_catalog" | "information_schema"
-                                ) || name.starts_with("pg_")
-                                {
-                                    return Err(kv::errors::New(
-                                        "renaming built-in schema is unsupported",
-                                    ));
-                                }
-                                if namespaces.contains_key(name) {
-                                    return Err(kv::errors::New("schema already exists"));
-                                }
-                                let existing = namespaces
-                                    .get(schema)
-                                    .ok_or_else(|| kv::errors::New("schema does not exist"))?;
-                                if actor != "root" && actor != existing.owner {
-                                    return Err(kv::errors::New("must be owner of schema"));
-                                }
-                                let existing = namespaces.remove(schema).unwrap();
-                                namespaces.insert(name.clone(), existing);
-                            }
-                            PgSchemaCommand::Drop(name) => {
-                                if matches!(
-                                    name.as_str(),
-                                    "public" | "pg_catalog" | "information_schema"
-                                ) {
-                                    return Err(kv::errors::New(
-                                        "dropping built-in schema is unsupported",
-                                    ));
-                                }
-                                let schema = namespaces
-                                    .get(name)
-                                    .ok_or_else(|| kv::errors::New("schema does not exist"))?;
-                                if actor != "root" && actor != schema.owner {
-                                    return Err(kv::errors::New("must be owner of schema"));
-                                }
-                                let key =
-                                    astersql_meta::transaction_meta_string_key(b"PgStandardSchema");
-                                match transaction.Get(&context, key, &[]) {
-                                    Ok(value) => {
-                                        let standard: PgStandardSchema =
-                                            serde_json::from_slice(&value.Value)
-                                                .map_err(|e| kv::errors::New(e.to_string()))?;
-                                        if standard.extension_functions.values().any(|f| {
-                                            f.database == database.id && f.namespace == schema.id
-                                        }) {
-                                            return Err(kv::errors::New(
-                                                "cannot drop schema because it is not empty",
-                                            ));
-                                        }
-                                    }
-                                    Err(error) if kv::IsErrNotFound(&error) => {}
-                                    Err(error) => return Err(error),
-                                }
-                                if self
-                                    .domain
-                                    .info_schema()
-                                    .SchemaTableInfos(&database.name)
-                                    .map_err(|e| kv::errors::New(e.to_string()))?
-                                    .iter()
-                                    .any(|table| {
-                                        table.model_meta.as_ref().is_some_and(|table| {
-                                            table
-                                                .PostgreSQLNamespace
-                                                .as_ref()
-                                                .is_some_and(|(id, _)| *id == schema.id)
-                                        })
-                                    })
+                    PgSchemaCommand::RevokeAll { .. } | PgSchemaCommand::Usage { .. } => {
+                        unreachable!("normalized before namespace transaction")
+                    }
+                    PgSchemaCommand::Rename { schema, name } => {
+                        if matches!(
+                            schema.as_str(),
+                            "public" | "pg_catalog" | "information_schema"
+                        ) || name.starts_with("pg_")
+                        {
+                            return Err(kv::errors::New("renaming built-in schema is unsupported"));
+                        }
+                        if namespaces.contains_key(name) {
+                            return Err(kv::errors::New("schema already exists"));
+                        }
+                        let existing = namespaces
+                            .get(schema)
+                            .ok_or_else(|| kv::errors::New("schema does not exist"))?;
+                        if actor != "root" && actor != existing.owner {
+                            return Err(kv::errors::New("must be owner of schema"));
+                        }
+                        let existing = namespaces.remove(schema).unwrap();
+                        namespaces.insert(name.clone(), existing);
+                    }
+                    PgSchemaCommand::Drop(name) => {
+                        if matches!(
+                            name.as_str(),
+                            "public" | "pg_catalog" | "information_schema"
+                        ) {
+                            return Err(kv::errors::New("dropping built-in schema is unsupported"));
+                        }
+                        let schema = namespaces
+                            .get(name)
+                            .ok_or_else(|| kv::errors::New("schema does not exist"))?;
+                        if actor != "root" && actor != schema.owner {
+                            return Err(kv::errors::New("must be owner of schema"));
+                        }
+                        let key = astersql_meta::transaction_meta_string_key(b"PgStandardSchema");
+                        match transaction.Get(&context, key, &[]) {
+                            Ok(value) => {
+                                let standard: PgStandardSchema =
+                                    serde_json::from_slice(&value.Value)
+                                        .map_err(|e| kv::errors::New(e.to_string()))?;
+                                if standard
+                                    .extension_functions
+                                    .values()
+                                    .any(|f| f.database == database.id && f.namespace == schema.id)
                                 {
                                     return Err(kv::errors::New(
                                         "cannot drop schema because it is not empty",
                                     ));
                                 }
-                                namespaces.remove(name);
                             }
+                            Err(error) if kv::IsErrNotFound(&error) => {}
+                            Err(error) => return Err(error),
                         }
-                        // Remove the empty extension record after the last owned schema
-                        // is dropped, retaining modified built-in ACLs when present.
-                        let defaults = namespaces.len() == (if standard.is_some() { 3 } else { 2 })
-                            && namespaces.iter().all(|(name, ns)| {
-                                matches!(
-                                    name.as_str(),
-                                    "public" | "pg_catalog" | "information_schema"
-                                ) && ns.explicit_acl == Some(false)
-                                    && ns.owner == "root"
-                                    // Explicit ownership must survive default-record cleanup.
-                                    && ns.owner_id.is_none()
-                                    && ns.usage == BTreeSet::from(["PUBLIC".into()])
-                            });
-                        if defaults {
-                            transaction.Delete(key.clone())?;
-                        } else {
-                            transaction.Set(
-                                key.clone(),
-                                serde_json::to_vec(&namespaces)
-                                    .map_err(|e| kv::errors::New(e.to_string()))?,
-                            )?;
+                        if self
+                            .domain
+                            .info_schema()
+                            .SchemaTableInfos(&database.name)
+                            .map_err(|e| kv::errors::New(e.to_string()))?
+                            .iter()
+                            .any(|table| {
+                                table.model_meta.as_ref().is_some_and(|table| {
+                                    table
+                                        .PostgreSQLNamespace
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| *id == schema.id)
+                                })
+                            })
+                        {
+                            return Err(kv::errors::New(
+                                "cannot drop schema because it is not empty",
+                            ));
                         }
+                        namespaces.remove(name);
                     }
-                    result = namespaces;
-                    Ok(())
-                })
+                }
+                for (name, namespace) in &mut namespaces {
+                    if before.get(name) != Some(namespace) {
+                        namespace.xid = xid;
+                    }
+                }
+                changed = namespaces != before;
+                // Remove the empty extension record after the last owned schema
+                // is dropped, retaining modified built-in ACLs when present.
+                if changed {
+                    let defaults = namespaces.len() == (if standard.is_some() { 3 } else { 2 })
+                        && namespaces.iter().all(|(name, ns)| {
+                            matches!(name.as_str(), "public" | "pg_catalog" | "information_schema")
+                                && ns.explicit_acl == Some(false)
+                                && ns.owner == "root"
+                                // Explicit ownership must survive default-record cleanup.
+                                && ns.owner_id.is_none()
+                                && ns.usage == BTreeSet::from(["PUBLIC".into()])
+                        });
+                    if defaults {
+                        transaction.Delete(key.clone())?;
+                    } else {
+                        transaction.Set(
+                            key.clone(),
+                            serde_json::to_vec(&namespaces)
+                                .map_err(|e| kv::errors::New(e.to_string()))?,
+                        )?;
+                    }
+                }
+            }
+            result = namespaces;
+            Ok(())
+        };
+        let outcome = if self.state.borrow().transaction.is_some() {
+            let mut state = self.state.borrow_mut();
+            let outcome = apply(
+                state
+                    .transaction
+                    .as_mut()
+                    .expect("active transaction")
+                    .as_mut(),
+            );
+            if outcome.is_ok() && changed {
+                state.pg_namespace_dirty = true;
+                // Include both the durable map and allocator in the existing
+                // mock-store conflict checks. TiKV validates them at prewrite.
+                for key in [
+                    key.clone(),
+                    astersql_meta::transaction_meta_string_key(b"NextGlobalID"),
+                ] {
+                    state.transaction_write_keys.insert(RuntimeRowLockKey {
+                        domain_id: Arc::as_ptr(&self.domain) as usize,
+                        key: key.0,
+                    });
+                }
+            }
+            outcome
+        } else {
+            let _writer = command.map(|_| self.domain.lock_transactional_ddl());
+            self.domain.storage_handle().with_storage(|store| {
+                kv::RunInNewTxn(&context, store, true, |_, transaction| apply(transaction))
             })
-            .map_err(|e| match e.to_string().as_str() {
-                "standard schema identity is unavailable" => {
-                    namespace_error("0A000", "standard schema identity is unavailable")
-                }
-                "namespace identity requires explicit migration" => namespace_error(
-                    "0A000",
-                    "namespace identity requires explicit administrator migration",
-                ),
-                "dependent database privileges exist" => {
-                    namespace_error("2BP01", "dependent schema privileges exist")
-                }
-                "database privilege requires grant option" => {
-                    namespace_error("42501", "permission denied for schema")
-                }
-                "grant options cannot be granted to PUBLIC" => {
-                    namespace_error("0LP01", "grant options cannot be granted to PUBLIC")
-                }
-                "schema grantee role does not exist" => {
-                    namespace_error("42704", "schema grantee role does not exist")
-                }
-                message
-                    if message.contains("ACL")
-                        || message.contains("membership unknown")
-                        || message.contains("facts are unavailable") =>
-                {
-                    namespace_error("0A000", message)
-                }
-                "schema already exists" => namespace_error("42P06", "schema already exists"),
-                "schema does not exist" => namespace_error("3F000", "schema does not exist"),
-                "cannot drop schema because it is not empty" => {
-                    namespace_error("2BP01", "cannot drop schema because it is not empty")
-                }
-                "must be owner of schema" | "permission denied to create schema" => {
-                    namespace_error("42501", "permission denied for schema")
-                }
-                "renaming built-in schema is unsupported"
-                | "dropping built-in schema is unsupported" => {
-                    namespace_error("0A000", "built-in schema operation is unsupported")
-                }
-                _ => session_error("PostgreSQL schema metadata", e),
-            })?;
+        };
+        outcome.map_err(|e| match e.to_string().as_str() {
+            "standard schema identity is unavailable" => {
+                namespace_error("0A000", "standard schema identity is unavailable")
+            }
+            "namespace identity requires explicit migration" => namespace_error(
+                "0A000",
+                "namespace identity requires explicit administrator migration",
+            ),
+            "dependent database privileges exist" => {
+                namespace_error("2BP01", "dependent schema privileges exist")
+            }
+            "database privilege requires grant option" => {
+                namespace_error("42501", "permission denied for schema")
+            }
+            "grant options cannot be granted to PUBLIC" => {
+                namespace_error("0LP01", "grant options cannot be granted to PUBLIC")
+            }
+            "schema grantee role does not exist" => {
+                namespace_error("42704", "schema grantee role does not exist")
+            }
+            message
+                if message.contains("ACL")
+                    || message.contains("membership unknown")
+                    || message.contains("facts are unavailable") =>
+            {
+                namespace_error("0A000", message)
+            }
+            "schema already exists" => namespace_error("42P06", "schema already exists"),
+            "schema does not exist" => namespace_error("3F000", "schema does not exist"),
+            "cannot drop schema because it is not empty" => {
+                namespace_error("2BP01", "cannot drop schema because it is not empty")
+            }
+            "must be owner of schema" | "permission denied to create schema" => {
+                namespace_error("42501", "permission denied for schema")
+            }
+            "renaming built-in schema is unsupported"
+            | "dropping built-in schema is unsupported" => {
+                namespace_error("0A000", "built-in schema operation is unsupported")
+            }
+            _ => session_error("PostgreSQL schema metadata", e),
+        })?;
         Ok((result, command_warning))
     }
 
@@ -943,6 +980,8 @@ impl ConcreteSession {
 /// Authoritative namespace facts; unavailable USAGE is distinct from absence.
 #[derive(Clone, Debug)]
 pub struct PgNamespaceFact {
+    /// Last modifying PG transaction, absent for historical and temporary rows.
+    pub xid: Option<u32>,
     pub id: i64,
     pub name: String,
     pub usage: bool,
@@ -1103,6 +1142,7 @@ impl ConcreteSession {
                     }
                 };
                 Ok(PgNamespaceFact {
+                    xid: namespace.xid,
                     standard: (name == "information_schema")
                         .then(|| standard.clone())
                         .flatten(),
@@ -1154,6 +1194,7 @@ impl ConcreteSession {
             .copied()
         {
             facts.push(PgNamespaceFact {
+                xid: None,
                 id,
                 name: format!("pg_temp_{id}"),
                 usage: true,

@@ -60,3 +60,13 @@ PgStandardSchema新增按database ID保存的tablespace_catalog_acls，字段ser
 PgStandardSchema的foreign_catalog_acls映射复用于已注册空pg_policy目录的按库ACL覆盖。保留历史序列化字段名及默认读取语义，不迁移旧记录；现有namespace事实过滤和DROP ROLE依赖遍历已经处理映射中的所有目录，无需新字段或新事务路径。
 
 聚焦回归：`pg_catalog_test::cat14_30`及`pg_session_test::cat14_30_policy_parser`。
+
+## 事务化 namespace 写入（PG 事务身份批次 3）
+
+`pg_namespaces` 的同一读改写闭包接受 `&mut dyn kv::Transaction`。有活动会话事务时使用该事务，目录与权限自身读取包含其未提交写入；无活动事务时使用既有 `RunInNewTxn` 原子提交及重试。各行的可空 `xid` 来自唯一 `ConcreteSession::pg_transaction_xid`；历史行不反推身份，只有实际改变的行更新版本，幂等 ACL 与其他 schema 保留版本。
+
+`SessionState.pg_namespace_dirty` 让会话提交复用 namespace 与 canonical writer 锁，锁只跨提交尝试持有。namespace 映射键和全局身份分配键加入既有 mock-store 冲突检查；真实 TiKV 仍在 prewrite 验证。冲突传给用户并由新事务重读后重试，禁止重放旧的整张映射。提交失败、回滚和断连走既有 KV 清理路径。schema 不进入 native infoschema，无新增 backfill 或 MySQL DDL 变化。
+
+server 仅对 CREATE SCHEMA 及 namespace ACL 的具体解析类别解除事务门禁；其他 GRANT/REVOKE、DROP/ALTER SCHEMA 和其他 DDL 保留原门禁。聚焦验证 `pg_catalog_test::cat14_59_namespace_atomic` 使用真实 Domain、SQL driver、两个 root 写连接及非 owner LOGIN reader，验证提交、回滚、失败清理、同库映射冲突及重试后的其他 schema 保留。目录 `xmin` 的 wire 类型和投影由后续批次接线。
+
+`PgNamespaceFact.xid: Option<u32>` 只暴露持久行版本，临时行与缺字段的历史行保留 None。`runtime::pg_schema_test::cat14_59_namespace_transaction_versions` 验证自身读取的版本、跨会话提交后版本和回滚清理，不依赖目录 wire 的后续投影。

@@ -1656,8 +1656,11 @@ impl Extended {
         if command.is_none() {
             return Err(error("0A000", "empty prepared statements are unsupported"));
         }
-        self.session
-            .check_transaction_command(command, context.as_ref())?;
+        self.session.check_session_transaction_command(
+            command,
+            session_query.as_ref(),
+            context.as_ref(),
+        )?;
         if postgresql_conflict.is_some() {
             conflict_plan(&original_sql, context.as_ref(), false)?;
         }
@@ -2236,8 +2239,11 @@ impl Extended {
                     .portals
                     .get_mut(&name)
                     .ok_or_else(|| error("34000", "unknown portal"))?;
-                self.session
-                    .check_transaction_command(portal.command, context.as_ref())?;
+                self.session.check_session_transaction_command(
+                    portal.command,
+                    portal.session_query.as_ref(),
+                    context.as_ref(),
+                )?;
                 if portal.stream.is_some() || portal.stream_failed {
                     return portal.stream_page(limit, context);
                 }

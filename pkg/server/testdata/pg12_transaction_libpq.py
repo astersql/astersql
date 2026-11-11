@@ -536,17 +536,16 @@ def other_ddl_gate(A, B, side, record, extended, operation):
         boundary = dict(mode='extended' if extended else 'simple', operation=operation, setup=setup, baseline=baseline, ddl=r)
         record.setdefault('other_ddl_boundaries', []).append(boundary)
         if side == 'aster':
-            expected_code = '42P01' if operation in ('create_view','drop_view') else '42601' if operation == 'drop_index' else '0A000'
+            expected_code = '0A000'
             assert r['diagnostics']['C'] == expected_code and r['transaction'] == 'E', r
-            if operation in ('create_index','create_sequence','drop_sequence'):
+            if operation in ('create_index','drop_index','create_view','drop_view','create_sequence','drop_sequence'):
                 assert r['diagnostics']['M'] == 'DDL inside a PostgreSQL transaction is unsupported', r
             assert not r['command'] and not r['rows'] and not r['columns'], r
             assert r['tags'] == ['E','Z'], r
             after_version = schema_version()
             boundary['schema_versions'] = [before_version, after_version]
             assert before_version == after_version, boundary
-            boundary['rejection_stage'] = dict(create_view='relation adaptation', drop_view='relation adaptation',
-                drop_index='parser', alter_sequence='command adaptation').get(operation, 'transaction gate')
+            boundary['rejection_stage'] = dict(alter_sequence='command adaptation').get(operation, 'transaction gate')
             boundary['protocol_stage'] = 'Parse' if extended else 'Q'
             unchanged(B)
             r = query('SELECT 1::int4')
@@ -573,8 +572,7 @@ def other_ddl_gate(A, B, side, record, extended, operation):
             A.query(('DROP VIEW' if kind == 'v' else 'DROP SEQUENCE') + ' public.txddl_probe')
         else:
             assert kind == 'i', baseline
-            # Dropping the owning table removes its index even on the product
-            # whose PostgreSQL DROP INDEX syntax is rejected by the parser.
+            # Dropping the owning table removes its index during fixture cleanup.
     A.query('DROP TABLE public.txddl_sentinel')
     assert B.query(directory)['rows'] == []
     record['cleanup'].append(dict(operation=operation, mode='extended' if extended else 'simple', objects_dropped=True))

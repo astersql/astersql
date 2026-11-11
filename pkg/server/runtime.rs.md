@@ -175,3 +175,5 @@ PgSchemaPrivileges请求在连接自己的ConcreteSession worker执行，共享s
 ## 2026-11-07 正式函数解析接线
 
 无上下文的拆句检查遇到PG 42883时，转原SQL worker使用当前连接真实登记重验整条输入，成功前不执行任何语句；普通已知输入与MySQL拆句路径保持。
+
+PG namespace 事务的失败 COMMIT 可能已经结束底层事务。Execute worker 回复同时携带实际 ConcreteProtocolState，PG 接收端在传播错误前刷新状态，使 ReadyForQuery 返回 I；普通语句失败仍由实际活动事务返回 E。MySQL 接收端沿原来的成功结果更新状态，未改变其错误路径。

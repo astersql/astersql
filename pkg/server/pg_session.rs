@@ -141,6 +141,25 @@ impl PgSession {
         }
     }
 
+    pub(crate) fn check_session_transaction_command(
+        &mut self,
+        command: Option<&str>,
+        query: Option<&SessionQuery>,
+        context: &dyn TiDBContext,
+    ) -> Result<(), (&'static str, String)> {
+        let wired = matches!(
+            query,
+            Some(SessionQuery::SchemaUtility(
+                astersql_session::runtime::PgSchemaCommand::Create(_)
+                    | astersql_session::runtime::PgSchemaCommand::CreateOwned { .. }
+                    | astersql_session::runtime::PgSchemaCommand::Privileges { .. }
+                    | astersql_session::runtime::PgSchemaCommand::Usage { .. }
+                    | astersql_session::runtime::PgSchemaCommand::RevokeAll { .. }
+            ))
+        );
+        self.check_transaction_command(if wired { None } else { command }, context)
+    }
+
     pub(crate) fn check_transaction_command(
         &mut self,
         command: Option<&str>,
@@ -161,7 +180,9 @@ impl PgSession {
             command,
             Some(
                 "CREATE TABLE"
+                    | "CREATE VIEW"
                     | "CREATE INDEX"
+                    | "DROP INDEX"
                     | "DROP VIEW"
                     | "CREATE SEQUENCE"
                     | "DROP SEQUENCE"
