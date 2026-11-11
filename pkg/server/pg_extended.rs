@@ -973,7 +973,7 @@ fn catalog_parameter(oid: u32, value: Option<&[u8]>) -> Result<crate::pg_catalog
         // A legal tree is obtained from the typed catalog provider instead.
         return Err(error("0A000", "cannot accept a value of type pg_node_tree"));
     }
-    if oid == 26 {
+    if matches!(oid, 26 | 28) {
         let text =
             std::str::from_utf8(value).map_err(|_| error("22021", "OID parameter is not UTF-8"))?;
         if text.contains('\0') {
@@ -1037,7 +1037,7 @@ fn catalog_binary_parameter(
     // JDBC can bind a schema identifier as int4/int8 and cast it to oid in
     // SQL, or bind an oid directly. OIDs preserve the full unsigned range.
     Ok(match oid {
-        26 => {
+        26 | 28 => {
             if value.len() < 4 {
                 return Err(error("08P01", "insufficient data left in OID parameter"));
             }

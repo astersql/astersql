@@ -911,6 +911,16 @@ pub trait TiDBContext: Send + Sync {
         Err(ConnError::UnsupportedCommand(0))
     }
 
+    fn pg_active_xids(&self) -> ConnResult<Vec<u32>> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+    fn pg_age_reference(&self) -> ConnResult<u32> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+    fn pg_release_xid(&self) -> ConnResult<()> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+
     /// Structured shared-session actors; never derive them from audit strings.
     fn pg_session_identity(&self) -> ConnResult<(String, String)> {
         Err(ConnError::UnsupportedCommand(0))

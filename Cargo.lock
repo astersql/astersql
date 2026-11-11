@@ -8027,6 +8027,7 @@ dependencies = [
  "astersql-domain",
  "astersql-domain-crossks",
  "astersql-domain-infosync",
+ "astersql-domain-serverinfo",
  "astersql-errno",
  "astersql-executor",
  "astersql-executor-mppcoordmanager",

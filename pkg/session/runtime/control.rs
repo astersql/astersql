@@ -970,7 +970,24 @@ impl ConcreteSession {
         let mut locale_before = self.state.borrow().pg_lc_time.clone();
         let mut numeric_before = self.state.borrow().pg_numeric_locales.clone();
         let mut interval_before = self.state.borrow().pg_interval_settings.clone();
-        let result = self.finish_transaction_with_retry_inner(commit, allow_mutation_retry);
+        let pg_xid = self.pg_current_xid();
+        let registry = if commit && pg_xid.is_some() {
+            self.domain
+                .active_pg_xids()
+                .map(|_| ())
+                .map_err(|e| session_error("validate PostgreSQL transaction registration", e))
+        } else {
+            Ok(())
+        };
+        // Lost membership must not let a previously visible transaction commit.
+        let result = self
+            .finish_transaction_with_retry_inner(commit && registry.is_ok(), allow_mutation_retry)
+            .and(registry);
+        let pg_cleanup = pg_xid
+            .filter(|_| self.state.borrow().transaction.is_none())
+            .map(|xid| self.domain.set_pg_xid_active(xid, false))
+            .transpose()
+            .map_err(|e| session_error("release PostgreSQL transaction identity", e));
         if result.is_err() && self.state.borrow().transaction.is_none() {
             locale_before.finish(false);
             self.state.borrow_mut().pg_lc_time = locale_before;
@@ -981,7 +998,7 @@ impl ConcreteSession {
             interval_before.finish(false);
             self.state.borrow_mut().pg_interval_settings = interval_before;
         }
-        result
+        result.and(pg_cleanup.map(|_| ()))
     }
 
     fn finish_transaction_with_retry_inner(

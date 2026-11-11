@@ -167,3 +167,8 @@ SessionQuery::parse在原生解析/副作用之前拒绝CREATE/ALTER/DROP POLICY
 `check_session_transaction_command` 根据已解析的 `SchemaUtility` 类别，仅放行有会话 KV 接线的 Create、CreateOwned、Privileges、Usage、RevokeAll；仍先经过失败事务的 25P02 检查。简单协议和扩展协议 Parse/Execute 都调用该检查，协议 completion tag 继续使用 `command()`。表、函数、类型等其他 GRANT/REVOKE 不因共享 tag 被放行。
 
 邻近回归发现 VIEW 和 DROP INDEX 在后续适配器实现后已可执行，旧夹具的解析错误断言不再成立。本批将 CREATE VIEW、DROP INDEX 加入原有事务 DDL 拒绝列表；DROP VIEW 已有门禁保留。pg12_transaction_libpq.py 按实际 0A000 拒绝阶段断言，继续验证无隐式提交、无 schema 版本变化、双协议恢复和原生 MySQL 共存。
+
+
+## PG 活跃事务与锁探针
+
+record_error 进入 E 时撤销 PG XID 锁，保留既有失败块协议和显式回滚状态；删除失败保守保留登记。

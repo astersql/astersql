@@ -842,6 +842,7 @@ pub struct Domain {
         RwLock<Option<std::sync::Weak<dyn astersql_session_sessmgr::InfoSchemaCoordinator>>>,
     external_workload_manager: RwLock<Option<Arc<Mutex<Box<dyn astersql_extworkload::Manager>>>>>,
     server_info_syncer: RwLock<Option<Arc<Mutex<Box<astersql_domain_serverinfo::Syncer>>>>>,
+    pg_active_xids: Mutex<BTreeSet<u32>>,
     cross_ks_manager: RwLock<Option<Arc<astersql_domain_crossks::Manager>>>,
     embed_fn: RwLock<Option<Arc<astersql_inference::EmbedFn>>>,
     ttl_job_manager_started: AtomicBool,
@@ -1543,6 +1544,7 @@ impl Domain {
             schema_coordinator: RwLock::new(None),
             external_workload_manager: RwLock::new(None),
             server_info_syncer: RwLock::new(None),
+            pg_active_xids: Mutex::new(BTreeSet::new()),
             cross_ks_manager: RwLock::new(None),
             embed_fn: RwLock::new(None),
             ttl_job_manager_started: AtomicBool::new(false),
@@ -5762,6 +5764,109 @@ impl Domain {
             .read()
             .expect("server info syncer lock poisoned")
             .clone()
+    }
+
+    fn pg_xid_prefix(&self) -> String {
+        // The etcd client already scopes the cluster; encode keyspace without
+        // permitting separators in user-supplied names.
+        let keyspace: String = self
+            .config
+            .keyspace
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("/astersql/pg-active-xids/{keyspace}/")
+    }
+
+    /// Publish before exposing an explicit PG XID. Lease expiry bounds stale
+    /// rows after process death, without touching TiKV transaction state.
+    pub fn set_pg_xid_active(&self, xid: u32, active: bool) -> Result<(), DomainError> {
+        let mut local = self.pg_active_xids.lock().expect("PG XID lock poisoned");
+        if let Some(syncer) = self.server_info_syncer() {
+            let syncer = syncer.lock().expect("server info syncer lock poisoned");
+            let client = syncer.etcdCli.as_ref().ok_or_else(|| {
+                DomainError::Worker("PG XID registry has no cluster client".into())
+            })?;
+            let ctx = astersql_domain_serverinfo::Context::Background()
+                .WithTimeout(Duration::from_secs(3));
+            let key = format!("{}{xid}", self.pg_xid_prefix());
+            if active {
+                let session = syncer
+                    .session
+                    .as_ref()
+                    .filter(|s| !s.Done())
+                    .ok_or_else(|| {
+                        DomainError::Worker("PG XID registry lease is unavailable".into())
+                    })?;
+                // A lost/replaced registration must never silently accept new XIDs.
+                let owner = client
+                    .Get(&ctx, &syncer.serverInfoPath, false)
+                    .map_err(|e| DomainError::Worker(format!("read PG XID owner lease: {e}")))?;
+                if !owner
+                    .iter()
+                    .any(|entry| entry.lease == Some(session.Lease()))
+                {
+                    return Err(DomainError::Worker("PG XID owner lease was lost".into()));
+                }
+                client.Put(
+                    &ctx,
+                    &key,
+                    xid.to_string().into_bytes(),
+                    Some(session.Lease()),
+                )
+            } else {
+                client.Delete(&ctx, &key)
+            }
+            .map_err(|e| DomainError::Worker(format!("publish PG XID lifecycle: {e}")))?;
+        }
+        if active {
+            local.insert(xid);
+        } else {
+            local.remove(&xid);
+        }
+        Ok(())
+    }
+
+    /// Read all PG identities, without MySQL diagnostic user filtering. A
+    /// cluster read failure is an error, never a partial local-only answer.
+    pub fn active_pg_xids(&self) -> Result<Vec<u32>, DomainError> {
+        let local = self.pg_active_xids.lock().expect("PG XID lock poisoned");
+        if let Some(syncer) = self.server_info_syncer() {
+            let syncer = syncer.lock().expect("server info syncer lock poisoned");
+            let client = syncer.etcdCli.as_ref().ok_or_else(|| {
+                DomainError::Worker("PG XID registry has no cluster client".into())
+            })?;
+            let ctx = astersql_domain_serverinfo::Context::Background()
+                .WithTimeout(Duration::from_secs(3));
+            let prefix = self.pg_xid_prefix();
+            let entries = client
+                .Get(&ctx, &prefix, true)
+                .map_err(|e| DomainError::Worker(format!("read cluster PG XIDs: {e}")))?;
+            let mut xids = BTreeSet::new();
+            for entry in entries {
+                let xid = entry
+                    .key
+                    .strip_prefix(&prefix)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|x| *x >= 3)
+                    .ok_or_else(|| DomainError::Worker("invalid cluster PG XID key".into()))?;
+                if entry.value != xid.to_string().as_bytes() || entry.lease.is_none() {
+                    return Err(DomainError::Worker(
+                        "invalid cluster PG XID registration".into(),
+                    ));
+                }
+                xids.insert(xid);
+            }
+            // Do not silently omit this node's still-running transactions after
+            // lease expiry. The aborted node must reconnect/rollback explicitly.
+            if !local.is_subset(&xids) {
+                return Err(DomainError::Worker(
+                    "active PG XID registration was lost".into(),
+                ));
+            }
+            return Ok(xids.into_iter().collect());
+        }
+        Ok(local.iter().copied().collect())
     }
 
     /// Install the cross-keyspace session manager used by this serving Domain.

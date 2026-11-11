@@ -2531,3 +2531,288 @@ fn cat14_59_xid_lifecycle() {
     restarted.close();
     domain.close();
 }
+
+#[test]
+fn cat14_59_active_xid() {
+    let (service, addr, domain) = start_with_domain();
+    struct Guard(Arc<PgService>, Arc<astersql_domain::Domain>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.close();
+            self.1.close();
+        }
+    }
+    let _guard = Guard(service.clone(), domain.clone());
+    let mut writer = connect(addr);
+    let mut reader = connect(addr);
+    let capture: serde_json::Value =
+        serde_json::from_str(include_str!("testdata/cat14_58/requests.json")).unwrap();
+    let sql = capture["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["number"] == 6)
+        .unwrap()["sql"]
+        .as_str()
+        .unwrap();
+    fn value(messages: &[(u8, Vec<u8>)]) -> Option<String> {
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
+        messages
+            .iter()
+            .find(|m| m.0 == b'D')
+            .map(|m| String::from_utf8(m.1[6..].to_vec()).unwrap())
+    }
+    assert_eq!(value(&query(&mut reader, sql)), None);
+    query(&mut writer, "BEGIN");
+    let xid = value(&query(&mut writer, "SELECT pg_catalog.txid_current()")).unwrap();
+    assert_eq!(
+        value(&query(&mut reader, sql)),
+        Some(xid.clone()),
+        "assigned read-only XID must be visible to another connection"
+    );
+    query(&mut reader, "BEGIN");
+    let newer = value(&query(&mut reader, "SELECT pg_catalog.txid_current()")).unwrap();
+    assert_ne!(newer, xid);
+    assert_eq!(value(&query(&mut reader, sql)), Some(xid.clone()));
+    query(&mut reader, "COMMIT");
+    assert_eq!(value(&query(&mut reader, sql)), Some(xid.clone()));
+    query(&mut writer, "COMMIT");
+    assert_eq!(value(&query(&mut reader, sql)), None);
+    query(&mut writer, "BEGIN");
+    value(&query(&mut writer, "SELECT pg_catalog.txid_current()"));
+    query(&mut writer, "ROLLBACK");
+    assert_eq!(value(&query(&mut reader, sql)), None);
+    query(&mut writer, "BEGIN");
+    value(&query(&mut writer, "SELECT pg_catalog.txid_current()"));
+    let error = query(&mut writer, "SELECT * FROM public.cat14_59_absent");
+    assert_eq!(error.last(), Some(&(b'Z', b"E".to_vec())));
+    assert_eq!(
+        value(&query(&mut reader, sql)),
+        None,
+        "PG abort releases XID lock before ROLLBACK"
+    );
+    assert_eq!(
+        error_state(&query(&mut writer, "SELECT 1")[0].1),
+        Some("25P02")
+    );
+    query(&mut writer, "ROLLBACK");
+    query(&mut writer, "BEGIN");
+    let disconnected = value(&query(&mut writer, "SELECT pg_catalog.txid_current()")).unwrap();
+    drop(writer);
+    for attempt in 0..100 {
+        if value(&query(&mut reader, sql)).is_none() {
+            break;
+        }
+        assert!(attempt < 99, "disconnected XID {disconnected} remains");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Real session workers on two Domains share storage and a lease-backed
+    // cluster registry. MemoryEtcd controls transport faults, never SQL results.
+    let etcd = Arc::new(astersql_domain_serverinfo::MemoryEtcdClient::default());
+    let options = [astersql_domain_serverinfo::SyncerOption::WithoutStatusEndpointClaim];
+    domain
+        .install_server_info_syncer("batch5-a".into(), etcd.clone(), &options)
+        .unwrap();
+    let remote = Arc::new(astersql_domain::Domain::new_with_storage_handle(
+        domain.storage_handle(),
+        Arc::new(astersql_domain::KvInfoSchemaLoader::new()),
+        astersql_domain::DomainConfig::default(),
+    ));
+    remote.reload().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_addr = listener.local_addr().unwrap();
+    // Distinct real listeners must advertise distinct SQL addresses; otherwise
+    // the existing stale-node cleanup correctly evicts the first registration.
+    let config = astersql_domain_serverinfo::GetGlobalServerConfig();
+    struct RestoreConfig(astersql_domain_serverinfo::ServerConfig);
+    impl Drop for RestoreConfig {
+        fn drop(&mut self) {
+            astersql_domain_serverinfo::SetGlobalServerConfig(self.0.clone());
+        }
+    }
+    let restore_config = RestoreConfig(config.clone());
+    let mut remote_config = config;
+    remote_config.Port = u32::from(remote_addr.port());
+    astersql_domain_serverinfo::SetGlobalServerConfig(remote_config);
+    remote
+        .install_server_info_syncer("batch5-b".into(), etcd.clone(), &options)
+        .unwrap();
+    drop(restore_config);
+    let remote_service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            remote.clone(),
+            BootstrapAuthMode::InsecureRootOnly,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(remote.clone())),
+        false,
+    )
+    .unwrap();
+    let _remote_guard = Guard(remote_service, remote.clone());
+    let mut other = connect(remote_addr);
+    query(&mut reader, "BEGIN");
+    let older = value(&query(&mut reader, "SELECT pg_catalog.txid_current()")).unwrap();
+    assert_eq!(value(&query(&mut other, sql)), Some(older.clone()));
+    query(&mut other, "BEGIN");
+    let later = value(&query(&mut other, "SELECT pg_catalog.txid_current()")).unwrap();
+    assert_eq!(
+        later.parse::<u32>().unwrap(),
+        older.parse::<u32>().unwrap() + 1
+    );
+    assert_eq!(value(&query(&mut other, sql)), Some(older.clone()));
+    // age() is int4 and uses our own XID in an assigned transaction.
+    assert_eq!(
+        value(&query(
+            &mut other,
+            "SELECT transactionid FROM pg_catalog.pg_locks ORDER BY transactionid LIMIT 1"
+        )),
+        Some(older.clone())
+    );
+    let age = query(
+        &mut other,
+        &format!("SELECT pg_catalog.age('{older}'::xid)"),
+    );
+    assert_eq!(value(&age), Some("1".into()));
+    let description = &age.iter().find(|m| m.0 == b'T').unwrap().1;
+    let name_end = description[2..].iter().position(|b| *b == 0).unwrap() + 2;
+    assert_eq!(
+        u32::from_be_bytes(description[name_end + 7..name_end + 11].try_into().unwrap()),
+        23
+    );
+    for reserved in [0, 1, 2] {
+        assert_eq!(
+            value(&query(
+                &mut other,
+                &format!("SELECT pg_catalog.age('{reserved}'::xid)")
+            )),
+            Some(i32::MAX.to_string())
+        );
+    }
+    let null = query(&mut other, "SELECT pg_catalog.age(NULL::xid)");
+    assert!(!null.iter().any(|m| m.0 == b'E'), "{null:?}");
+    assert_eq!(
+        &null.iter().find(|m| m.0 == b'D').unwrap().1[2..6],
+        &(-1i32).to_be_bytes()
+    );
+    let high = later.parse::<u32>().unwrap().wrapping_sub(u32::MAX) as i32;
+    assert_eq!(
+        value(&query(
+            &mut other,
+            "SELECT pg_catalog.age('4294967295'::xid)"
+        )),
+        Some(high.to_string())
+    );
+    // Prepared age(xid) reuses the registered XID parameter identity.
+    parse(
+        &mut other,
+        "pg_age",
+        "SELECT pg_catalog.age($1::xid)",
+        &[28],
+    );
+    assert_eq!(read(&mut other).0, b'1');
+    bind_int(
+        &mut other,
+        "pg_age_portal",
+        "pg_age",
+        older.parse().unwrap(),
+    );
+    assert_eq!(read(&mut other).0, b'2');
+    execute(&mut other, "pg_age_portal");
+    let message = read(&mut other);
+    assert_eq!(message.0, b'D', "{message:?}");
+    assert_eq!(&message.1[6..], b"1");
+    assert_eq!(read(&mut other).0, b'C');
+    sync(&mut other, b'T');
+    // Binary xid parameter preserves the full unsigned range; binary int4 age.
+    let mut body = b"pg_age_binary\0pg_age\0".to_vec();
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&4i32.to_be_bytes());
+    body.extend_from_slice(&u32::MAX.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    send(&mut other, b'B', &body);
+    assert_eq!(read(&mut other).0, b'2');
+    execute(&mut other, "pg_age_binary");
+    let row = read(&mut other);
+    assert_eq!(row.0, b'D', "{row:?}");
+    assert_eq!(&row.1[6..], &high.to_be_bytes());
+    assert_eq!(read(&mut other).0, b'C');
+    sync(&mut other, b'T');
+    query(&mut other, "COMMIT");
+    assert_eq!(
+        value(&query(&mut other, sql)),
+        Some(older.clone()),
+        "newer commit must retain the older remote transaction"
+    );
+    assert_eq!(
+        value(&query(
+            &mut other,
+            &format!("SELECT pg_catalog.age('{older}'::xid)")
+        )),
+        Some("2".into()),
+        "unassigned reader uses next unallocated XID"
+    );
+    etcd.FailNextGets(1);
+    let failure = query(&mut other, sql);
+    assert!(
+        failure.iter().any(|m| m.0 == b'E'),
+        "remote failure must never become empty or local-only: {failure:?}"
+    );
+    assert_eq!(
+        error_state(&failure.iter().find(|m| m.0 == b'E').unwrap().1),
+        Some("XX000")
+    );
+    assert_eq!(value(&query(&mut other, sql)), Some(older.clone()));
+    query(&mut reader, "ROLLBACK");
+    assert_eq!(value(&query(&mut other, sql)), None);
+    // Lost ownership cannot publish a new XID or commit an existing one.
+    query(&mut other, "BEGIN");
+    value(&query(&mut other, "SELECT pg_catalog.txid_current()"));
+    let staged = query(&mut other, "CREATE SCHEMA batch5_lost_lease");
+    assert!(!staged.iter().any(|m| m.0 == b'E'), "{staged:?}");
+    remote
+        .server_info_syncer()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .RevokeSession();
+    let lost = query(&mut other, "COMMIT");
+    assert!(lost.iter().any(|m| m.0 == b'E'), "{lost:?}");
+    assert_eq!(lost.last(), Some(&(b'Z', b"I".to_vec())));
+    assert_eq!(value(&query(&mut reader, sql)), None);
+    assert_eq!(
+        value(&query(
+            &mut reader,
+            "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname = 'batch5_lost_lease'"
+        )),
+        None,
+        "lost registration must rollback actual catalog writes"
+    );
+    query(&mut other, "BEGIN");
+    let denied = query(&mut other, "SELECT pg_catalog.txid_current()");
+    assert!(denied.iter().any(|m| m.0 == b'E'), "{denied:?}");
+    query(&mut other, "ROLLBACK");
+    for (statement, expected) in [
+        ("SELECT pg_catalog.age(1)", "42883"),
+        ("SELECT pg_catalog.age(NULL)", "42725"),
+        ("SELECT pg_catalog.age('4294967296'::xid)", "22003"),
+    ] {
+        let error = query(&mut reader, statement);
+        assert_eq!(
+            error_state(
+                &error
+                    .iter()
+                    .find(|m| m.0 == b'E')
+                    .expect("invalid signature or bound must fail")
+                    .1
+            ),
+            Some(expected),
+            "{statement}: {error:?}"
+        );
+    }
+    eprintln!(
+        "active PG XIDs: same-node older={xid}, newer={newer}, disconnected={disconnected}; cross-Domain older={older}, newer={later}; transport failure=XX000; lost lease fenced; commit/rollback/error/disconnect cleaned"
+    );
+}

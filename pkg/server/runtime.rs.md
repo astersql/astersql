@@ -181,3 +181,8 @@ PG namespace 事务的失败 COMMIT 可能已经结束底层事务。Execute wor
 ## PG namespace 显式初始化（事务身份批次 4）
 
 PG 握手先无数据库创建 worker，再鉴权并调用 use_db。成功选择数据库后，专用 PgInitializeNamespaces 请求让同一 worker 显式发布该数据库的新 namespace 映射，然后才返回 ReadyForQuery；只在 worker 创建时初始化不足以覆盖 startup database。MySQL use_db 不走此请求，目录事实读取也不触发初始化。
+
+
+## PG 活跃事务与锁探针
+
+SQL worker 转发 PgActiveXids/PgAgeReference/PgReleaseXid 请求到当前真实 session/Domain，保留线程所有权及错误传播。

@@ -120,3 +120,8 @@
 `ConcreteSession::pg_allocate_xid` 复用 `kv::RunInNewTxn`，在独立提交的 `transaction_meta_string_key(b"PgTransactionID")` 中逐号预留 3 至 u32::MAX。只在提交成功后返回；用户事务回滚不能回收号码。KV 可重试错误由现有重试器重读并重试，耗尽返回 SQLSTATE 54000，禁止回绕。每次首次分配新增一次独立 KV 事务（开始、点读、写入、提交）；显式事务及单次目录 Execution 内的重复调用不新增分配请求。
 
 `pg_xid_current_count` 在新 KV 事务中读取已提交计数（尚未分配时为 2）；`pg_current_xid` 无副作用地返回显式事务的可选身份；`pg_transaction_xid` 按需分配并在 SessionState.pg_xid 缓存。control.rs 的事务结束路径在提交尝试前清空缓存，成功、回滚和失败提交均不会泄漏到下一事务。隐式请求由目录 Execution 缓存返回值。目录写入批次应复用同一个会话接口，不能另建分配器。原生 TSO、MySQL 事务及活跃事务探针保持原有实现。
+
+
+## PG 活跃事务与锁探针
+
+pg_transaction_xid 在显式事务首次对外发布前登记真实 PG XID；pg_release_xid 用于 PG 失败块即时撤销锁。pg_age_reference 使用本事务已分配 XID，否则读持久计数的下一个号码，不新增分配。

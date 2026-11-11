@@ -188,6 +188,7 @@ struct Execution<'a> {
     type_namespaces: std::cell::RefCell<Option<Vec<astersql_session::runtime::PgNamespaceFact>>>,
     session_identity: std::cell::RefCell<Option<(String, String)>>,
     pg_xid: std::cell::Cell<Option<u32>>,
+    pg_age_reference: std::cell::Cell<Option<u32>>,
     providers: std::cell::RefCell<std::collections::HashMap<String, CatalogRows>>,
     index_entry_counts:
         std::cell::RefCell<std::collections::HashMap<i64, std::collections::BTreeMap<i64, u64>>>,
@@ -726,6 +727,7 @@ impl CatalogQuery {
                     if self.parameter_oids[index] == 0 {
                         self.parameter_oids[index] = match target {
                             CastType::Oid => 26,
+                            CastType::Xid => 28,
                             CastType::Boolean => 16,
                             CastType::Integer => 23,
                             CastType::Smallint => 21,
@@ -1177,14 +1179,8 @@ impl CatalogQuery {
             // Later aliases must not accidentally read uninitialized row slots.
             let mut scope = self.clone();
             scope.select.joins.truncate(index + 1);
-            if has_aggregate(&join.on)
-                || contains_age(&join.on)
-                || scope.expr_type(&join.on)?.0 != 1
-            {
-                return Err((
-                    "0A000",
-                    "catalog JOIN must be a predicate without age".into(),
-                ));
+            if has_aggregate(&join.on) || scope.expr_type(&join.on)?.0 != 1 {
+                return Err(("0A000", "catalog JOIN must be a predicate".into()));
             }
         }
         if self
@@ -1201,12 +1197,6 @@ impl CatalogQuery {
             ));
         }
         for projection in &self.select.projections {
-            if contains_age(&projection.expr) {
-                return Err((
-                    "0A000",
-                    "native transaction age is only available for ordering".into(),
-                ));
-            }
             if let Some((input, _)) = expand_index_key(&projection.expr) {
                 reject_nested_catalog_srf(input)?;
             } else if let Expr::Call(path, args) = &projection.expr
@@ -1225,12 +1215,6 @@ impl CatalogQuery {
         }
         if let Some(filter) = &self.select.filter {
             reject_nested_catalog_srf(filter)?;
-            if contains_age(filter) {
-                return Err((
-                    "0A000",
-                    "native transaction age is only available for ordering".into(),
-                ));
-            }
             if has_aggregate(filter) || self.expr_type(filter)?.0 != 1 {
                 return Err(("0A000", "catalog WHERE must be a predicate".into()));
             }
@@ -1604,7 +1588,9 @@ impl CatalogQuery {
                         Some((9, crate::pg_result::CatalogColumnType::TextArray as u8, 0))
                     }
                     ("pg_authid", "rolpassword") => Some((2, 253, 0)),
-                    ("pg_locks", "transactionid") => Some((0, 8, 0)),
+                    ("pg_locks", "transactionid") => {
+                        Some((0, crate::pg_result::CatalogColumnType::Xid as u8, 0))
+                    }
                     ("pg_description" | "pg_shdescription", _) => {
                         description_column(&relation.name, name)
                     }
@@ -1867,6 +1853,13 @@ impl CatalogQuery {
                 {
                     return Err(("0A000", "regproc requires a function name or OID".into()));
                 }
+                if *target == CastType::Xid
+                    && !matches!(**inner, Expr::Null)
+                    && !textual_type(code)
+                    && code != crate::pg_result::CatalogColumnType::Xid as u8
+                {
+                    return Err(("42846", "cannot cast this catalog type to xid".into()));
+                }
                 if *target == CastType::Boolean && !matches!(**inner, Expr::Null) && code != 1 {
                     return Err((
                         "0A000",
@@ -1922,6 +1915,7 @@ impl CatalogQuery {
                         CastType::Varchar => 253,
                         CastType::Name => crate::pg_result::CatalogColumnType::Name as u8,
                         CastType::Oid => crate::pg_oid::OID_TYPE,
+                        CastType::Xid => crate::pg_result::CatalogColumnType::Xid as u8,
                         CastType::Regclass => crate::pg_oid::REGCLASS_TYPE,
                         CastType::Regproc => crate::pg_result::CatalogColumnType::Regproc as u8,
                         // No native exclusion operators have a PG name mapping.
@@ -2251,11 +2245,19 @@ impl CatalogQuery {
                     {
                         Ok((253, 0))
                     }
-                    ("age", [Expr::Column(path)])
-                        if self.select.from.name == "pg_locks" && self.column(path)?.0 == 0 =>
+                    ("age", [arg])
+                        if self.expr_type(arg)?.0
+                            == crate::pg_result::CatalogColumnType::Xid as u8 =>
                     {
-                        Ok((8, 0))
+                        Ok((3, 0))
                     }
+                    ("age", [Expr::Null]) => {
+                        Err(("42725", "function age(unknown) is not unique".into()))
+                    }
+                    ("age", _) => Err((
+                        "42883",
+                        "function age with these argument types does not exist".into(),
+                    )),
                     _ => Err(("0A000", "unsupported catalog function or arguments".into())),
                 }
             }
@@ -2747,6 +2749,7 @@ impl CatalogQuery {
             type_namespaces: Default::default(),
             session_identity: Default::default(),
             pg_xid: Default::default(),
+            pg_age_reference: Default::default(),
             providers: Default::default(),
             index_entry_counts: Default::default(),
             ctes: Default::default(),
@@ -4470,39 +4473,11 @@ impl CatalogQuery {
             | "pg_foreign_server"
             | "pg_foreign_table"
             | "pg_policy" => Vec::new(),
-            "pg_locks" => {
-                // Native TSO start timestamps are monotonically ordered. They
-                // are not PostgreSQL wraparound XIDs or fabricated lock rows.
-                let results = context.execute_query(
-                    "SELECT ID FROM information_schema.tidb_trx",
-                    false,
-                    cancel,
-                )?;
-                let mut transactions = Vec::new();
-                for result in &results {
-                    for row in &result.rows {
-                        let id = match row.first() {
-                            Some(Value::Text(value)) => value.parse::<i64>().map_err(|e| {
-                                ConnError::Session(format!("invalid native transaction ID: {e}"))
-                            })?,
-                            Some(Value::Signed(value)) => *value,
-                            Some(Value::Unsigned(value)) => i64::try_from(*value).map_err(|e| {
-                                ConnError::Session(format!(
-                                    "native transaction ID exceeds bigint: {e}"
-                                ))
-                            })?,
-                            Some(Value::Null) => continue,
-                            _ => {
-                                return Err(ConnError::Session(
-                                    "missing native transaction ID".into(),
-                                ));
-                            }
-                        };
-                        transactions.push(vec![Value::Signed(id)]);
-                    }
-                }
-                transactions
-            }
+            "pg_locks" => context
+                .pg_active_xids()?
+                .into_iter()
+                .map(|xid| vec![Value::Signed(i64::from(xid))])
+                .collect(),
             _ => unreachable!("validated catalog provider"),
         };
         if name == "pg_attribute" {
@@ -5405,6 +5380,30 @@ impl CatalogQuery {
             Expr::Text(s) => Value::Text(s.clone()),
             Expr::Cast(inner, target) => match (evaluate(inner)?, target) {
                 (Value::Null, _) => Value::Null,
+                (Value::Signed(n), CastType::Xid) => Value::Signed(n),
+                (Value::Text(s), CastType::Xid) => {
+                    let n = s.trim().parse::<i64>().map_err(|_| {
+                        ConnError::PgFunction(astersql_session::runtime::PgFunctionError {
+                            state: "22P02",
+                            message: "invalid input syntax for type xid".into(),
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        })
+                    })?;
+                    if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&n) {
+                        return Err(ConnError::PgFunction(
+                            astersql_session::runtime::PgFunctionError {
+                                state: "22003",
+                                message: "value is out of range for type xid".into(),
+                                detail: None,
+                                hint: None,
+                                position: None,
+                            },
+                        ));
+                    }
+                    Value::Signed(i64::from(n as u32))
+                }
                 (Value::Text(s), CastType::Boolean) => Value::Text(s),
                 (Value::Text(s), CastType::IntArray | CastType::Int2Array) => {
                     let values = numeric_array_values(&Value::Text(s))?;
@@ -6709,15 +6708,27 @@ impl CatalogQuery {
                         _ => return Err(ConnError::UnsupportedCommand(0)),
                     }
                 }
-                // Preserve the native oldest-transaction meaning: smaller TSO
-                // has greater age. This is ordering, not a fabricated PG XID.
                 "age" => match evaluate(&args[0])? {
-                    Value::Signed(n) => Value::Signed(n.checked_neg().ok_or_else(|| {
-                        ConnError::Session(
-                            "native transaction age ordering overflows bigint".into(),
-                        )
-                    })?),
-                    _ => Value::Null,
+                    Value::Null => Value::Null,
+                    Value::Signed(n) => {
+                        let xid = u32::try_from(n)
+                            .map_err(|_| ConnError::Session("invalid PostgreSQL XID".into()))?;
+                        let age = if xid < 3 {
+                            i32::MAX
+                        } else {
+                            let reference = match execution.pg_age_reference.get() {
+                                Some(reference) => reference,
+                                None => {
+                                    let reference = execution.context.pg_age_reference()?;
+                                    execution.pg_age_reference.set(Some(reference));
+                                    reference
+                                }
+                            };
+                            reference.wrapping_sub(xid) as i32
+                        };
+                        Value::Signed(i64::from(age))
+                    }
+                    _ => return Err(ConnError::UnsupportedCommand(0)),
                 },
                 _ => unreachable!("validated function"),
             },
@@ -7463,6 +7474,7 @@ fn catalog_parameter_type(oid: u32) -> ParseResult<(u8, usize)> {
     Ok(match oid {
         0 => return Err(("42P18", "could not determine catalog parameter type".into())),
         26 => (crate::pg_oid::OID_TYPE, 0),
+        28 => (crate::pg_result::CatalogColumnType::Xid as u8, 0),
         19 => (crate::pg_result::CatalogColumnType::Name as u8, 0),
         194 => (crate::pg_result::CatalogColumnType::PgNodeTree as u8, 0),
         16 => (1, astersql_parser_mysql::r#type::IsBooleanFlag),
@@ -7586,38 +7598,6 @@ fn description_column(relation: &str, name: &str) -> Option<(usize, u8, usize)> 
         }
         ("pg_description", "objsubid") => Some((9, 3, 0)),
         _ => None,
-    }
-}
-
-fn contains_age(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call(path, args) => {
-            path.last().is_some_and(|name| name == "age") || args.iter().any(contains_age)
-        }
-        Expr::Cast(inner, _)
-        | Expr::RecordField(inner, _)
-        | Expr::NotNull(inner)
-        | Expr::IsNull(inner)
-        | Expr::Not(inner) => contains_age(inner),
-        Expr::In(inner, values) => contains_age(inner) || values.iter().any(contains_age),
-        Expr::InSubquery(inner, _) => contains_age(inner),
-        Expr::ArrayUnnest {
-            input: left,
-            projection: right,
-        }
-        | Expr::Subscript(left, right)
-        | Expr::Arithmetic(left, _, right)
-        | Expr::Any(left, right)
-        | Expr::Equal(left, right)
-        | Expr::Regex(left, right)
-        | Expr::Like(left, right)
-        | Expr::Compare(left, _, right)
-        | Expr::And(left, right)
-        | Expr::Or(left, right) => contains_age(left) || contains_age(right),
-        Expr::Case { condition, yes, no } => {
-            contains_age(condition) || contains_age(yes) || contains_age(no)
-        }
-        _ => false,
     }
 }
 

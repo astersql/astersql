@@ -872,6 +872,15 @@ pub(crate) enum SessionRequest {
     CatalogSchemaSnapshot {
         response: mpsc::SyncSender<astersql_infoschema::SchemaRef>,
     },
+    PgActiveXids {
+        response: mpsc::SyncSender<ConnResult<Vec<u32>>>,
+    },
+    PgAgeReference {
+        response: mpsc::SyncSender<ConnResult<u32>>,
+    },
+    PgReleaseXid {
+        response: mpsc::SyncSender<ConnResult<()>>,
+    },
     PgTransactionXid {
         response: mpsc::SyncSender<ConnResult<u32>>,
     },
@@ -1136,6 +1145,20 @@ fn run_session_worker(
                     )
                     .map_err(session_protocol_error);
                 let _ = response.send(result);
+            }
+            SessionRequest::PgActiveXids { response } => {
+                let _ = response.send(
+                    session
+                        .domain()
+                        .active_pg_xids()
+                        .map_err(|e| ConnError::Session(e.to_string())),
+                );
+            }
+            SessionRequest::PgAgeReference { response } => {
+                let _ = response.send(session.pg_age_reference().map_err(session_protocol_error));
+            }
+            SessionRequest::PgReleaseXid { response } => {
+                let _ = response.send(session.pg_release_xid().map_err(session_protocol_error));
             }
             SessionRequest::PgTransactionXid { response } => {
                 let _ = response.send(session.pg_transaction_xid().map_err(session_protocol_error));
@@ -2389,6 +2412,21 @@ impl TiDBContext for ConcreteTiDBContext {
             })
             .and_then(|_| rx.recv().map_err(packet_error)?),
         )
+    }
+    fn pg_active_xids(&self) -> ConnResult<Vec<u32>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgActiveXids { response: tx })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_age_reference(&self) -> ConnResult<u32> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgAgeReference { response: tx })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_release_xid(&self) -> ConnResult<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgReleaseXid { response: tx })?;
+        rx.recv().map_err(packet_error)?
     }
     fn pg_transaction_xid(&self) -> ConnResult<u32> {
         let (tx, rx) = mpsc::sync_channel(1);

@@ -259,6 +259,9 @@ impl PgSession {
     pub(crate) fn record_error(&mut self, context: &dyn TiDBContext) {
         if context.in_transaction() {
             self.failed_transaction = true;
+            // A failed PG block no longer owns an XID lock. Keep engine/wire
+            // rollback state intact; failed registry deletion remains conservative.
+            let _ = context.pg_release_xid();
         }
     }
 

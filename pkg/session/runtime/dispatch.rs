@@ -4981,6 +4981,11 @@ impl Drop for super::session::ConcreteSessionInner {
         if let Some(mut transaction) = self.state.get_mut().transaction.take() {
             let _ = transaction.Rollback();
         }
+        if let Some(xid) = self.state.get_mut().pg_xid.take() {
+            // Destruction is best-effort: failed deletion retains a conservative
+            // row until the serving node lease expires.
+            let _ = self.domain.set_pg_xid_active(xid, false);
+        }
         release_runtime_row_locks(self.row_lock_owner, None);
         RUNTIME_TXN_INFOS
             .lock()

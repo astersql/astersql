@@ -153,3 +153,8 @@ TiDBContext新增pg_schema_privileges命令桥接，返回共享层瞬时ACL通�
 ## 2026-11-07 目录任务26：真实函数签名可见性
 
 TiDBContext正式PG登记/卸载API默认不支持；实际上下文必须转canonical worker核验真实namespace、owner、持久身份，不提供SQL UDF或HTTP接口。
+
+
+## PG 活跃事务与锁探针
+
+TiDBContext 的 pg_active_xids、pg_age_reference、pg_release_xid 提供 PG 专用锁/age/失败块接线；默认实现拒绝，避免伪造空快照。

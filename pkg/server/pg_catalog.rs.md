@@ -222,3 +222,8 @@ provider使用Execution单次快照、当前数据库与连接临时模型。普
 ## namespace 事务版本（PG 身份批次 4）
 
 pg_namespace 的 slot 8 消费同一 PgNamespaceFact 中的 xid，声明为共享 CatalogColumnType::Xid，来源 2615/-2。缺失来源保持 NULL，不以 OID、TSO 或当前读取事务替代；直接投影保留来源，varchar/bigint 转换仍走现有表达式路径。冻结 DG-SCHEMA 和预备语句每次执行重新读取事实，ACL 变化更新目标行版本，OID 保持对象身份。
+
+
+## PG 活跃事务与锁探针
+
+pg_locks.transactionid 使用真实 PG XID（xid/28），从 Domain 汇总本地/租约登记；冻结 DataGrip 请求仍返回 bigint。age(xid) 返回 int4，用语句缓存的当前事务/下一 XID 作 32 位差，0/1/2 为 int4::MAX，NULL 保持 NULL。不扫描 TiKV 锁、不改变底层事务状态。

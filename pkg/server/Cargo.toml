@@ -121,6 +121,7 @@ rustls = "0.23"
 "astersql-util-plancodec" = { package = "astersql-util-plancodec", path = "../util/plancodec" }
 
 [dev-dependencies]
+"astersql-domain-serverinfo" = { package = "astersql-domain-serverinfo", path = "../domain/serverinfo" }
 "astersql-meta" = { path = "../meta" }
 "astersql-testkit-testfailpoint" = { path = "../testkit/testfailpoint" }
 "astersql-domain-crossks" = { package = "astersql-domain-crossks", path = "../domain/crossks" }

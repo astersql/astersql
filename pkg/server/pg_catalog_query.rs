@@ -86,6 +86,7 @@ pub(crate) enum CastType {
     Smallint,
     Varchar,
     Oid,
+    Xid,
     Regclass,
     OperatorName,
     TypeName,
@@ -858,6 +859,7 @@ impl Parser {
                 "varchar" | "text" => CastType::Varchar,
                 "name" => CastType::Name,
                 "oid" => CastType::Oid,
+                "xid" => CastType::Xid,
                 "regclass" => CastType::Regclass,
                 "regproc" => CastType::Regproc,
                 // Keep the supported name conversion atomic: a standalone
@@ -1276,7 +1278,7 @@ impl Parser {
         } else {
             if !(self.constant_select && projections.iter().all(|p| matches!(p.expr, Expr::Integer(_)))) && !identity_scalar(&self.tokens[projection_start..self.pos]) && !oid_scalar(&self.tokens[projection_start..self.pos]) && !self.tokens[projection_start..self.pos].windows(2).any(|w| matches!(&w[0], Token::Word(s) if matches!(s.as_str(), "pg_get_serial_sequence" | "to_regclass" | "pg_get_expr" | "pg_get_viewdef")) && w[1] == Token::Symbol('(')) && !self.tokens[projection_start..self.pos].windows(4).any(|w| {
                 matches!(&w[0],Token::Word(s) if s=="pg_catalog") && w[1]==Token::Symbol('.')
-                && matches!(&w[2],Token::Word(s) if matches!(s.as_str(),"pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef" | "pg_partition_ancestors"))
+                && matches!(&w[2],Token::Word(s) if matches!(s.as_str(),"age" | "pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef" | "pg_partition_ancestors"))
                 && w[3]==Token::Symbol('(')
             }) { return Err(unsupported("catalog scalar SELECT requires a native PG probe")); }
             scalar_relation()
@@ -1635,7 +1637,7 @@ pub(crate) fn parse_shadowed(sql: &str, shadowed: &[String]) -> ParseResult<Opti
     });
     let scalar_catalog = tokens.windows(2).any(|w| matches!(&w[0], Token::Word(s) if matches!(s.as_str(), "pg_get_serial_sequence" | "to_regclass" | "pg_get_expr" | "pg_get_viewdef")) && w[1] == Token::Symbol('(')) || tokens.windows(4).any(|w| {
         matches!(&w[0], Token::Word(s) if s=="pg_catalog") && w[1]==Token::Symbol('.')
-        && matches!(&w[2], Token::Word(s) if matches!(s.as_str(), "pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef" | "pg_partition_ancestors"))
+        && matches!(&w[2], Token::Word(s) if matches!(s.as_str(), "age" | "pg_is_in_recovery" | "txid_current" | "format_type" | "pg_get_indexdef" | "pg_get_constraintdef" | "pg_partition_ancestors"))
         && w[3]==Token::Symbol('(')
     });
     let ctes = cte_reference_positions(&tokens);

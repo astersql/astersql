@@ -108,3 +108,8 @@ ddl_complete_postgresql_index 将运行时已经完成的 PG 同步索引构建�
 ## 表授权（目录任务19）
 
 ddl_update_postgresql_acl转发至CanonicalDdlCatalog并沿publish_ddl_metadata_change刷新共享InfoSchema；权限由会话层检查，内部API不成为新的SQL管理入口。
+
+
+## PG 活跃事务与锁探针
+
+PG 活跃事务由 set_pg_xid_active/active_pg_xids 管理。已注册节点按 keyspace 将共享 PG XID 写入 /astersql/pg-active-xids/<hex-keyspace>/<xid>，绑定现有 server-info 租约；无 syncer 的单 Domain 使用本地集合。读取错误、非法记录和本节点丢失登记显式返回错误，不回退 MySQL TIDB_TRX。进程异常保守保留至租约过期；租约恢复不伪造旧事务登记。

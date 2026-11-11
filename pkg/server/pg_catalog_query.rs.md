@@ -132,3 +132,8 @@ has_column_privilege/has_any_column_privilege无FROM标量查询接既有Catalog
 任务25补充：identity_scalar同样识别无FROM的pg_type_is_visible，Q与扩展Parse共用既有CatalogQuery求值；带目录FROM入口不变。
 
 任务26：identity_scalar识别无FROM的pg_function_is_visible，复用目录绑定和扩展协议入口；有原生FROM的普通表达式注册仍沿原归属，不构造静态函数行。
+
+
+## PG 活跃事务与锁探针
+
+目录语法支持 xid cast 与 pg_catalog.age 标量入口，保持 age(xid) 的类型身份，支持保留值与边界验证。

@@ -347,15 +347,41 @@ impl ConcreteSession {
         self.state.borrow().pg_xid
     }
 
+    /// Abort removes the PG transaction lock immediately, while the wire layer
+    /// retains failed-block state until COMMIT/ROLLBACK.
+    pub fn pg_release_xid(&self) -> SessionResult<()> {
+        if let Some(xid) = self.pg_current_xid() {
+            self.domain
+                .set_pg_xid_active(xid, false)
+                .map_err(|e| session_error("release PostgreSQL transaction identity", e))?;
+        }
+        Ok(())
+    }
+
+    /// PostgreSQL age uses this transaction's XID, or the next unallocated XID
+    /// when the caller has not assigned one. Reading never allocates an XID.
+    pub fn pg_age_reference(&self) -> SessionResult<u32> {
+        Ok(match self.pg_current_xid() {
+            Some(xid) => xid,
+            None => self.pg_xid_current_count()?.wrapping_add(1),
+        })
+    }
+
     /// Lazily assign the identity shared by all requests in an explicit transaction.
     /// An implicit caller retains the returned identity for its statement execution.
     pub fn pg_transaction_xid(&self) -> SessionResult<u32> {
         if let Some(xid) = self.pg_current_xid() {
+            self.domain
+                .active_pg_xids()
+                .map_err(|e| session_error("validate PostgreSQL transaction identity", e))?;
             return Ok(xid);
         }
         let xid = self.pg_allocate_xid()?;
         let mut state = self.state.borrow_mut();
         if state.transaction.is_some() {
+            self.domain
+                .set_pg_xid_active(xid, true)
+                .map_err(|e| session_error("register PostgreSQL transaction identity", e))?;
             state.pg_xid = Some(xid);
         }
         Ok(xid)
