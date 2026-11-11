@@ -67,6 +67,13 @@ PgStandardSchema的foreign_catalog_acls映射复用于已注册空pg_policy目�
 
 `SessionState.pg_namespace_dirty` 让会话提交复用 namespace 与 canonical writer 锁，锁只跨提交尝试持有。namespace 映射键和全局身份分配键加入既有 mock-store 冲突检查；真实 TiKV 仍在 prewrite 验证。冲突传给用户并由新事务重读后重试，禁止重放旧的整张映射。提交失败、回滚和断连走既有 KV 清理路径。schema 不进入 native infoschema，无新增 backfill 或 MySQL DDL 变化。
 
-server 仅对 CREATE SCHEMA 及 namespace ACL 的具体解析类别解除事务门禁；其他 GRANT/REVOKE、DROP/ALTER SCHEMA 和其他 DDL 保留原门禁。聚焦验证 `pg_catalog_test::cat14_59_namespace_atomic` 使用真实 Domain、SQL driver、两个 root 写连接及非 owner LOGIN reader，验证提交、回滚、失败清理、同库映射冲突及重试后的其他 schema 保留。目录 `xmin` 的 wire 类型和投影由后续批次接线。
+server 仅对 CREATE SCHEMA 及 namespace ACL 的具体解析类别解除事务门禁；其他 GRANT/REVOKE、DROP/ALTER SCHEMA 和其他 DDL 保留原门禁。聚焦验证 `pg_catalog_test::cat14_59_namespace_atomic` 使用真实 Domain、SQL driver、两个 root 写连接及非 owner LOGIN reader，验证提交、回滚、失败清理、同库映射冲突及重试后的其他 schema 保留。目录 `xmin` 的 wire 类型和投影已由批次 4 接线，见 pg_catalog.rs.md 与 pg_result.rs.md。
 
-`PgNamespaceFact.xid: Option<u32>` 只暴露持久行版本，临时行与缺字段的历史行保留 None。`runtime::pg_schema_test::cat14_59_namespace_transaction_versions` 验证自身读取的版本、跨会话提交后版本和回滚清理，不依赖目录 wire 的后续投影。
+`PgNamespaceFact.xid: Option<u32>` 只暴露持久行版本，临时行与缺字段的历史行保留 None。`runtime::pg_schema_test::cat14_59_namespace_transaction_versions` 验证自身读取的版本、跨会话提交后版本和回滚清理，独立验证目录 wire 投影之前的持久事实。
+
+
+## namespace 初始发布版本（PG 身份批次 4）
+
+显式 `pg_initialize_standard_schema[_with_types]` 在标准声明就绪后检查当前数据库的 PgNamespaces。仅不存在映射时通过唯一 pg_allocate_xid 预留身份，再在原有 KV 重试事务中原子发布 public、pg_catalog、information_schema 及同一 XID；全新映射同时记录标准初始化的 root owner 与默认 ACL，供原请求读取 owner。事务内再次检查，遇到并发已发布映射时保留现值。重复启动和目录读取不分配；已有映射缺失 xid 不补造历史。初始化提交失败不会暴露未提交版本，预留号码允许形成空洞。
+
+默认 ACL 的 PUBLIC grantee 是 OID 0；legacy usage/create 名字集合中的 PUBLIC 不构成 quoted "PUBLIC" 角色的依赖。真实同名角色和 grantor/grantee 继续按稳定 OID 校验，owner 依赖检查保持。

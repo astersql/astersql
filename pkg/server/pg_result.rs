@@ -446,6 +446,7 @@ fn length(n: usize) -> io::Result<i32> {
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum CatalogColumnType {
+    Xid = 216,
     Regproc = 217, // Native DECIMAL already uses 246.
     // Only NULL (all-IN) mode arrays are exposed by the bounded pg_proc provider.
     NameArray = 218,
@@ -470,6 +471,7 @@ pub(crate) enum CatalogColumnType {
 impl CatalogColumnType {
     fn from_code(code: u8) -> Option<Self> {
         Some(match code {
+            216 => Self::Xid,
             217 => Self::Regproc,
             218 => Self::NameArray,
             219 => Self::InternalCharArray,
@@ -502,6 +504,7 @@ impl CatalogColumnType {
             Self::Varchar | Self::YesOrNo => (1043, -1),
             Self::Char => (1042, -1),
             Self::AclArray => (1034, -1),
+            Self::Xid => (28, 4),
             Self::Oid => (26, 4),
             Self::Regclass => (2205, 4),
             Self::Regproc => (24, 4),
@@ -568,6 +571,20 @@ fn pg_type(column: &ColumnInfo, native: Option<&NativeType>) -> io::Result<(u32,
 use astersql_types::pg_array::float_text;
 
 fn value_text(value: &Value, oid: u32) -> io::Result<Option<Vec<u8>>> {
+    if oid == 28 {
+        return match value {
+            Value::Null => Ok(None),
+            Value::Signed(n) => u32::try_from(*n)
+                .map(|n| Some(n.to_string().into_bytes()))
+                .map_err(|_| invalid("xid out of range")),
+            Value::Unsigned(n) => u32::try_from(*n)
+                .map(|n| Some(n.to_string().into_bytes()))
+                .map_err(|_| invalid("xid out of range")),
+            _ => Err(invalid(
+                "xid requires an unsigned four-byte integer carrier",
+            )),
+        };
+    }
     if oid == 24 {
         return match value {
             Value::Null => Ok(None),
@@ -955,7 +972,7 @@ fn value_binary(value: &Value, oid: u32) -> io::Result<Option<Vec<u8>>> {
         21 => text.parse::<i16>().map_err(bad)?.to_be_bytes().to_vec(),
         23 => text.parse::<i32>().map_err(bad)?.to_be_bytes().to_vec(),
         20 => text.parse::<i64>().map_err(bad)?.to_be_bytes().to_vec(),
-        26 | 2205 => text.parse::<u32>().map_err(bad)?.to_be_bytes().to_vec(),
+        26 | 28 | 2205 => text.parse::<u32>().map_err(bad)?.to_be_bytes().to_vec(),
         700 => text
             .parse::<f32>()
             .map_err(|_| invalid("invalid float4"))?
@@ -1379,15 +1396,16 @@ pub(crate) fn encode_formats_interval(
             if catalog_origin.is_some() && native_origin.is_some() {
                 return Err(invalid("conflicting native and catalog column origins"));
             }
-            let (table_oid, attribute) = if let Some((oid, attribute)) = catalog_origin {
-                if attribute <= 0
+            let (table_oid, attribute) = if let Some((origin_oid, attribute)) = catalog_origin {
+                // xmin is a system attribute; only its xid type proves that origin.
+                if (attribute <= 0 && !(attribute == -2 && *oid == 28))
                     || !crate::pg_oid::SYSTEM_RELATIONS
                         .iter()
-                        .any(|(_, registered)| *registered == oid)
+                        .any(|(_, registered)| *registered == origin_oid)
                 {
                     return Err(invalid("unregistered catalog column origin"));
                 }
-                (oid, attribute)
+                (origin_oid, attribute)
             } else {
                 match native_origin {
                     Some(origin) if origin.attribute_number > 0 => (

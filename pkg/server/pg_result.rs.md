@@ -287,3 +287,8 @@ CatalogColumnType::PgNodeTree 将目录表达式/谓词的描述映射为 pg_nod
 PG18 aclitem没有typsend。NULL aclitem[]在binary模式仍为NULL；非NULL（包括显式空数组）以带源PgFunctionError拒绝42883，不把ACL字符串当二进制数组。encoding_sqlstate保留该源SQLSTATE。
 
 聚焦行为回归：`pg_catalog_test::cat14_17`。
+
+
+## namespace 事务版本（PG 身份批次 4）
+
+`CatalogColumnType::Xid`（内部 code 216）独立于 OID，描述为 PostgreSQL xid/OID 28、长度 4、typmod -1。有界整数载体以无符号十进制文本或四字节大端二进制编码；负数和大于 u32::MAX 的值在写出响应前拒绝。pg_namespace 的 xmin 使用系统属性 -2，编码器允许其已注册系统来源，其余非法负属性仍拒绝。

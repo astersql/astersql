@@ -181,6 +181,14 @@ impl ConcreteSession {
         &self,
         command: Option<&PgSchemaCommand>,
     ) -> SessionResult<(BTreeMap<String, Namespace>, Option<(&'static str, String)>)> {
+        self.pg_namespaces_with_publication(command, None)
+    }
+
+    fn pg_namespaces_with_publication(
+        &self,
+        command: Option<&PgSchemaCommand>,
+        publication: Option<u32>,
+    ) -> SessionResult<(BTreeMap<String, Namespace>, Option<(&'static str, String)>)> {
         let database = self
             .domain
             .info_schema()
@@ -221,44 +229,45 @@ impl ConcreteSession {
         let mut changed = false;
         let mut apply = |transaction: &mut dyn kv::Transaction| {
             command_warning = None;
-            let mut namespaces: BTreeMap<String, Namespace> =
-                match transaction.Get(&context, key.clone(), &[]) {
-                    Ok(value) => serde_json::from_slice(&value.Value)
-                        .map_err(|e| kv::errors::New(e.to_string()))?,
-                    Err(error) if kv::IsErrNotFound(&error) => BTreeMap::from([
-                        (
-                            "public".into(),
-                            Namespace {
-                                xid: None,
-                                explicit_acl: Some(false),
-                                grants: None,
-                                owner_usage: true,
-                                owner_create: true,
-                                id: 0,
-                                owner: "root".into(),
-                                owner_id: None,
-                                usage: BTreeSet::from(["PUBLIC".into()]),
-                                create: BTreeSet::new(),
-                            },
-                        ),
-                        (
-                            "pg_catalog".into(),
-                            Namespace {
-                                xid: None,
-                                explicit_acl: Some(false),
-                                grants: None,
-                                owner_usage: true,
-                                owner_create: true,
-                                id: 0,
-                                owner: "root".into(),
-                                owner_id: None,
-                                usage: BTreeSet::from(["PUBLIC".into()]),
-                                create: BTreeSet::new(),
-                            },
-                        ),
-                    ]),
-                    Err(error) => return Err(error),
-                };
+            let stored = transaction.Get(&context, key.clone(), &[]);
+            let fresh = stored.as_ref().is_err_and(kv::IsErrNotFound);
+            let mut namespaces: BTreeMap<String, Namespace> = match stored {
+                Ok(value) => serde_json::from_slice(&value.Value)
+                    .map_err(|e| kv::errors::New(e.to_string()))?,
+                Err(error) if kv::IsErrNotFound(&error) => BTreeMap::from([
+                    (
+                        "public".into(),
+                        Namespace {
+                            xid: None,
+                            explicit_acl: Some(false),
+                            grants: None,
+                            owner_usage: true,
+                            owner_create: true,
+                            id: 0,
+                            owner: "root".into(),
+                            owner_id: None,
+                            usage: BTreeSet::from(["PUBLIC".into()]),
+                            create: BTreeSet::new(),
+                        },
+                    ),
+                    (
+                        "pg_catalog".into(),
+                        Namespace {
+                            xid: None,
+                            explicit_acl: Some(false),
+                            grants: None,
+                            owner_usage: true,
+                            owner_create: true,
+                            id: 0,
+                            owner: "root".into(),
+                            owner_id: None,
+                            usage: BTreeSet::from(["PUBLIC".into()]),
+                            create: BTreeSet::new(),
+                        },
+                    ),
+                ]),
+                Err(error) => return Err(error),
+            };
             if let Some(standard) = &standard {
                 namespaces
                     .entry("information_schema".into())
@@ -307,6 +316,31 @@ impl ConcreteSession {
                         namespace.explicit_acl = Some(true);
                     }
                 }
+            }
+            // Only a newly published map has a verifiable initialization version.
+            // Existing legacy rows retain their missing provenance.
+            if fresh && let Some(xid) = publication {
+                let owner = standard
+                    .as_ref()
+                    .expect("explicit standard initialization")
+                    .owner;
+                for namespace in namespaces.values_mut() {
+                    namespace.xid = Some(xid);
+                    namespace.owner_id = Some(owner);
+                    let mut grants = default_namespace_acl(owner);
+                    grants.push(super::pg_database::PgDatabaseGrant {
+                        grantor: owner,
+                        grantee: 0,
+                        privileges: 1,
+                        grant_options: 0,
+                    });
+                    namespace.grants = Some(grants);
+                    namespace.explicit_acl = Some(true);
+                }
+                transaction.Set(
+                    key.clone(),
+                    serde_json::to_vec(&namespaces).map_err(|e| kv::errors::New(e.to_string()))?,
+                )?;
             }
             for (name, namespace) in &mut namespaces {
                 if namespace.id == 0
@@ -1431,7 +1465,7 @@ pub struct PgStandardSchema {
 impl ConcreteSession {
     pub fn pg_initialize_standard_schema(&self) -> SessionResult<()> {
         self.pg_standard_schema(true)?;
-        Ok(())
+        self.pg_initialize_namespace_versions()
     }
     /// Register the server's existing builtin declarations during explicit startup.
     /// Only a newly created standard record receives the bootstrap ownership fact.
@@ -1440,8 +1474,43 @@ impl ConcreteSession {
         types: &[(i64, &str, i64, bool)],
     ) -> SessionResult<()> {
         self.pg_standard_schema_with_types(true, types)?;
+        self.pg_initialize_namespace_versions()
+    }
+    /// Publish fresh built-in namespace rows at explicit startup, never on read.
+    pub fn pg_initialize_namespace_versions(&self) -> SessionResult<()> {
+        let Some(database) = self
+            .domain
+            .info_schema()
+            .SchemaByName(&astersql_infoschema::CiString::new(self.current_database()))
+        else {
+            return Ok(());
+        };
+        let key = astersql_meta::transaction_meta_hash_key(
+            b"PgNamespaces",
+            database.id.to_string().as_bytes(),
+        );
+        let ctx = kv::Context::default();
+        let exists = self
+            .domain
+            .storage_handle()
+            .with_storage(|store| {
+                let mut txn = store.Begin(&[])?;
+                let stored = txn.Get(&ctx, key, &[]);
+                txn.Rollback()?;
+                match stored {
+                    Ok(_) => Ok(true),
+                    Err(e) if kv::IsErrNotFound(&e) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            })
+            .map_err(|e| session_error("read namespace initialization", e))?;
+        if !exists {
+            let xid = self.pg_allocate_xid()?;
+            self.pg_namespaces_with_publication(None, Some(xid))?;
+        }
         Ok(())
     }
+
     pub(super) fn pg_standard_schema(
         &self,
         initialize: bool,
@@ -2299,8 +2368,9 @@ pub(super) fn namespace_role_dependency(
     };
     if namespaces.values().any(|ns| {
         ns.owner_id == Some(oid)
-            || ns.usage.contains(role)
-            || ns.create.contains(role)
+            // The legacy name PUBLIC denotes pseudo-role OID 0. A quoted
+            // role named "PUBLIC" is a distinct identity, tracked by grants.
+            || (role != "PUBLIC" && (ns.usage.contains(role) || ns.create.contains(role)))
             || ns
                 .grants
                 .as_ref()

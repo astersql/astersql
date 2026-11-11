@@ -32760,3 +32760,372 @@ fn cat14_59_namespace_atomic() {
     }
     cleanup.unwrap();
 }
+
+#[test]
+fn cat14_59_namespace_wire() {
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native.execute("CREATE DATABASE cat14_59_wire").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let connect = |role: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let body = [
+                196608u32.to_be_bytes().as_slice(),
+                format!("user\0{role}\0database\0cat14_59_wire\0\0").as_bytes(),
+            ]
+            .concat();
+            socket
+                .write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&body).unwrap();
+            assert!(until_ready(&mut socket).iter().all(|m| m.0 != b'E'));
+            socket
+        };
+        let mut socket = connect("root");
+        refresh_query_ok(&mut socket, "CREATE ROLE wire_reader LOGIN", b'I');
+        refresh_query_ok(
+            &mut socket,
+            "GRANT CONNECT ON DATABASE cat14_59_wire TO wire_reader",
+            b'I',
+        );
+        let mut reader = connect("wire_reader");
+        refresh_query_ok(&mut socket, "CREATE SCHEMA wire_a", b'I');
+        let messages = refresh_query_ok(
+            &mut socket,
+            "SELECT xmin FROM pg_catalog.pg_namespace WHERE nspname='wire_a'",
+            b'I',
+        );
+        let expected = [
+            b"\0\x01xmin\0".as_slice(),
+            &2615u32.to_be_bytes(),
+            &(-2i16).to_be_bytes(),
+            &28u32.to_be_bytes(),
+            &4i16.to_be_bytes(),
+            &(-1i32).to_be_bytes(),
+            &0i16.to_be_bytes(),
+        ]
+        .concat();
+        assert_eq!(messages[0], (b'T', expected));
+        assert_ne!(messages[1].1, row(&[None]));
+
+        fn cells(body: &[u8]) -> Vec<Option<Vec<u8>>> {
+            let count = u16::from_be_bytes(body[..2].try_into().unwrap());
+            let mut at = 2;
+            (0..count)
+                .map(|_| {
+                    let len = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                    at += 4;
+                    if len < 0 {
+                        None
+                    } else {
+                        let v = body[at..at + len as usize].to_vec();
+                        at += len as usize;
+                        Some(v)
+                    }
+                })
+                .collect()
+        }
+        let frozen: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/cat14_58/requests.json")).unwrap();
+        let sql = frozen["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["target"] == "schema")
+            .unwrap()["sql"]
+            .as_str()
+            .unwrap();
+        let snapshot = |socket: &mut TcpStream| {
+            refresh_query_ok(socket, sql, b'I')
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| {
+                    let fields = cells(&m.1);
+                    (
+                        String::from_utf8(fields[2].clone().unwrap()).unwrap(),
+                        fields,
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        send(
+            &mut reader,
+            b'P',
+            &[b"dg_schema\0".as_slice(), sql.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(&mut reader, b'S', b"");
+        assert_eq!(
+            until_ready(&mut reader)
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>(),
+            b"1Z"
+        );
+        let before = snapshot(&mut socket);
+        for name in ["public", "pg_catalog", "information_schema", "wire_a"] {
+            assert!(before[name][1].is_some(), "published version for {name}");
+        }
+        refresh_query_ok(&mut socket, "CREATE SCHEMA wire_b", b'I');
+        let created = snapshot(&mut socket);
+        assert_eq!(created["wire_a"], before["wire_a"]);
+        let raw = "SELECT xmin FROM pg_catalog.pg_namespace WHERE nspname='wire_a'";
+        send(
+            &mut socket,
+            b'P',
+            &[b"wire_versions\0".as_slice(), raw.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(&mut socket, b'S', b"");
+        assert_eq!(
+            until_ready(&mut socket)
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>(),
+            b"1Z"
+        );
+        for iteration in 0..4 {
+            if iteration == 2 {
+                refresh_query_ok(&mut socket, "GRANT USAGE ON SCHEMA wire_a TO PUBLIC", b'I');
+            }
+            let current = snapshot(&mut socket);
+            assert_eq!(
+                current["wire_a"][0], before["wire_a"][0],
+                "stable object OID"
+            );
+            assert_eq!(
+                current["wire_b"], created["wire_b"],
+                "unrelated row version"
+            );
+            if iteration >= 2 {
+                assert_ne!(current["wire_a"][1], before["wire_a"][1]);
+            }
+            assert_eq!(
+                snapshot(&mut reader),
+                current,
+                "non-owner reads committed versions"
+            );
+            for format in [0i16, 1] {
+                send(
+                    &mut reader,
+                    b'B',
+                    &[
+                        b"\0dg_schema\0\0\0\0\0\0\x01".as_slice(),
+                        &format.to_be_bytes(),
+                    ]
+                    .concat(),
+                );
+                send(&mut reader, b'D', b"P\0");
+                send(&mut reader, b'E', b"\0\0\0\0\0");
+                send(&mut reader, b'S', b"");
+                let bound = until_ready(&mut reader);
+                assert!(!bound.iter().any(|m| m.0 == b'E'), "{bound:?}");
+                for message in bound.iter().filter(|m| m.0 == b'D') {
+                    let fields = cells(&message.1);
+                    let name = String::from_utf8(fields[2].clone().unwrap()).unwrap();
+                    let mut expected = current[&name].clone();
+                    if format == 1 {
+                        let id: i64 = std::str::from_utf8(expected[0].as_ref().unwrap())
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        expected[0] = Some(id.to_be_bytes().to_vec());
+                        let xid: u32 = std::str::from_utf8(expected[1].as_ref().unwrap())
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        expected[1] = Some(xid.to_be_bytes().to_vec());
+                    }
+                    assert_eq!(fields, expected);
+                }
+                assert_eq!(bound.iter().filter(|m| m.0 == b'D').count(), current.len());
+            }
+            for format in [0i16, 1] {
+                send(
+                    &mut socket,
+                    b'B',
+                    &[
+                        b"\0wire_versions\0\0\0\0\0\0\x01".as_slice(),
+                        &format.to_be_bytes(),
+                    ]
+                    .concat(),
+                );
+                send(&mut socket, b'D', b"P\0");
+                send(&mut socket, b'E', b"\0\0\0\0\0");
+                send(&mut socket, b'S', b"");
+                let bound = until_ready(&mut socket);
+                assert_eq!(
+                    bound.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"2TDCZ",
+                    "{bound:?}"
+                );
+                let mut description = messages[0].1.clone();
+                *description.last_mut().unwrap() = format as u8;
+                assert_eq!(bound[1].1, description);
+                let xid: u32 = std::str::from_utf8(current["wire_a"][1].as_ref().unwrap())
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(
+                    cells(&bound[2].1),
+                    vec![Some(if format == 1 {
+                        xid.to_be_bytes().to_vec()
+                    } else {
+                        xid.to_string().into_bytes()
+                    })]
+                );
+            }
+        }
+        let cast = refresh_query_ok(
+            &mut socket,
+            "SELECT xmin::varchar::bigint FROM pg_catalog.pg_namespace WHERE nspname='wire_a'",
+            b'I',
+        );
+        assert_eq!(columns(&cast[0].1)[0].1, 20);
+        assert_eq!(cells(&cast[1].1)[0], snapshot(&mut socket)["wire_a"][1]);
+        // The shared result identity accepts the entire unsigned range in both formats.
+        for value in [0u32, 2147483648, u32::MAX] {
+            let result = crate::conn::QueryResult {
+                native_types: vec![crate::conn::NativeType {
+                    code: crate::pg_result::CatalogColumnType::Xid as u8,
+                    flags: 0,
+                    length: 4,
+                    decimal: -1,
+                    postgresql_text_oid: None,
+                    postgresql_array_element: None,
+                    postgresql_record_fields: None,
+                }],
+                columns: vec![crate::conn::ColumnInfo {
+                    name: "xmin".into(),
+                    column_type: crate::pg_result::CatalogColumnType::Xid as u8,
+                    schema: String::new(),
+                    table: String::new(),
+                    org_table: String::new(),
+                    org_name: String::new(),
+                    charset: 63,
+                    column_length: 4,
+                    flags: 0,
+                    decimals: 0,
+                    default_value: None,
+                }],
+                rows: vec![vec![crate::conn::Value::Unsigned(u64::from(value))]],
+                ..Default::default()
+            };
+            for format in [0, 1] {
+                let encoded =
+                    crate::pg_result::encode_formats(&result, "SELECT 1", &[format]).unwrap();
+                assert_eq!(
+                    cells(&encoded[1].1),
+                    vec![Some(if format == 1 {
+                        value.to_be_bytes().to_vec()
+                    } else {
+                        value.to_string().into_bytes()
+                    })]
+                );
+            }
+        }
+        for value in [
+            crate::conn::Value::Signed(-1),
+            crate::conn::Value::Unsigned(u64::from(u32::MAX) + 1),
+        ] {
+            let result = crate::conn::QueryResult {
+                native_types: vec![crate::conn::NativeType {
+                    code: crate::pg_result::CatalogColumnType::Xid as u8,
+                    flags: 0,
+                    length: 4,
+                    decimal: -1,
+                    postgresql_text_oid: None,
+                    postgresql_array_element: None,
+                    postgresql_record_fields: None,
+                }],
+                columns: vec![crate::conn::ColumnInfo {
+                    name: "xmin".into(),
+                    column_type: crate::pg_result::CatalogColumnType::Xid as u8,
+                    schema: String::new(),
+                    table: String::new(),
+                    org_table: String::new(),
+                    org_name: String::new(),
+                    charset: 63,
+                    column_length: 4,
+                    flags: 0,
+                    decimals: 0,
+                    default_value: None,
+                }],
+                rows: vec![vec![value]],
+                ..Default::default()
+            };
+            for format in [0, 1] {
+                assert!(crate::pg_result::encode_formats(&result, "SELECT 1", &[format]).is_err());
+            }
+        }
+        domain.storage_handle().with_storage(|store| {
+            let mut txn = store.Begin(&[]).unwrap();
+            txn.Set(
+                astersql_meta::transaction_meta_string_key(b"PgTransactionID"),
+                (u32::MAX - 1).to_string().into_bytes(),
+            )
+            .unwrap();
+            txn.Commit(&astersql_kv::Context::default()).unwrap();
+        });
+        refresh_query_ok(
+            &mut socket,
+            "REVOKE USAGE ON SCHEMA wire_a FROM PUBLIC",
+            b'I',
+        );
+        let boundary = snapshot(&mut reader);
+        assert_eq!(
+            boundary["wire_a"][1],
+            Some(u32::MAX.to_string().into_bytes())
+        );
+        assert_eq!(boundary["wire_a"][0], before["wire_a"][0]);
+        assert_eq!(boundary["wire_b"], created["wire_b"]);
+        send(
+            &mut reader,
+            b'P',
+            &[b"edge\0".as_slice(), raw.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(&mut reader, b'B', b"\0edge\0\0\0\0\0\0\x01\0\x01");
+        send(&mut reader, b'E', b"\0\0\0\0\0");
+        send(&mut reader, b'S', b"");
+        let maximum = until_ready(&mut reader);
+        assert!(!maximum.iter().any(|m| m.0 == b'E'), "{maximum:?}");
+        assert_eq!(
+            cells(&maximum.iter().find(|m| m.0 == b'D').unwrap().1),
+            vec![Some(vec![255; 4])]
+        );
+        let exhausted = query(&mut socket, "GRANT USAGE ON SCHEMA wire_a TO PUBLIC");
+        assert!(
+            exhausted
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"54000")),
+            "{exhausted:?}"
+        );
+        assert_eq!(
+            snapshot(&mut reader),
+            boundary,
+            "exhaustion cannot publish a row version"
+        );
+        eprintln!(
+            "namespace wire: Q and frozen DG-SCHEMA, non-owner text/binary repeated Bind, 2615/-2 oid=28 len=4 typmod=-1, maximum=4294967295 binary=ffffffff, exhaustion=54000"
+        );
+        send(&mut reader, b'X', b"");
+        send(&mut socket, b'X', b"");
+    }));
+    service.close();
+    domain.close();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}

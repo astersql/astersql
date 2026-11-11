@@ -177,3 +177,7 @@ PgSchemaPrivileges请求在连接自己的ConcreteSession worker执行，共享s
 无上下文的拆句检查遇到PG 42883时，转原SQL worker使用当前连接真实登记重验整条输入，成功前不执行任何语句；普通已知输入与MySQL拆句路径保持。
 
 PG namespace 事务的失败 COMMIT 可能已经结束底层事务。Execute worker 回复同时携带实际 ConcreteProtocolState，PG 接收端在传播错误前刷新状态，使 ReadyForQuery 返回 I；普通语句失败仍由实际活动事务返回 E。MySQL 接收端沿原来的成功结果更新状态，未改变其错误路径。
+
+## PG namespace 显式初始化（事务身份批次 4）
+
+PG 握手先无数据库创建 worker，再鉴权并调用 use_db。成功选择数据库后，专用 PgInitializeNamespaces 请求让同一 worker 显式发布该数据库的新 namespace 映射，然后才返回 ReadyForQuery；只在 worker 创建时初始化不足以覆盖 startup database。MySQL use_db 不走此请求，目录事实读取也不触发初始化。

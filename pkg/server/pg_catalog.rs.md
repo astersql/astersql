@@ -217,3 +217,8 @@ provider复用单次Execution的当前数据库schema快照与连接临时模型
 `pg_rewrite`绑定oid/ev_class/rulename/ev_type/ev_enabled/is_instead/ev_qual/ev_action八列，类型26/26/19/18/18/16/194/194，来源OID2618，属性号1/3/2/4/5/6/7/8。空集及LEFT JOIN的NULL保留完整描述，char/bool/pg_node_tree复用已有codec；未知列42703，未支持系统属性0A000。
 
 provider使用Execution单次快照、当前数据库与连接临时模型。普通表无规则时可空；有View或MaterializedView的模型时，因缺真实PG规则身份与节点树，在输出前返回0A000，不从viewdef伪造_RETURN。此门禁在过滤/JOIN/LIMIT前物化，故当前库存在视图时所有pg_rewrite读取均保守拒绝；每次Execute重取事实，drop最后视图后恢复，其他数据库不受影响。未引入规则对象系统或DDL执行器。未来上游发布真实规则事实时须同步替换此门禁。聚焦回归`pg_catalog_test::cat14_32`。
+
+
+## namespace 事务版本（PG 身份批次 4）
+
+pg_namespace 的 slot 8 消费同一 PgNamespaceFact 中的 xid，声明为共享 CatalogColumnType::Xid，来源 2615/-2。缺失来源保持 NULL，不以 OID、TSO 或当前读取事务替代；直接投影保留来源，varchar/bigint 转换仍走现有表达式路径。冻结 DG-SCHEMA 和预备语句每次执行重新读取事实，ACL 变化更新目标行版本，OID 保持对象身份。

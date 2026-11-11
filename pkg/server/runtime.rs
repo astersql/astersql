@@ -890,6 +890,9 @@ pub(crate) enum SessionRequest {
         table: Arc<astersql_meta_model::TableInfo>,
         response: mpsc::SyncSender<ConnResult<bool>>,
     },
+    PgInitializeNamespaces {
+        response: mpsc::SyncSender<ConnResult<()>>,
+    },
     PgNamespaceFacts {
         response: mpsc::SyncSender<ConnResult<Vec<astersql_session::runtime::PgNamespaceFact>>>,
     },
@@ -1199,6 +1202,13 @@ fn run_session_worker(
                 let _ = response.send(
                     session
                         .pg_unregister_extension_function(oid)
+                        .map_err(session_protocol_error),
+                );
+            }
+            SessionRequest::PgInitializeNamespaces { response } => {
+                let _ = response.send(
+                    session
+                        .pg_initialize_namespace_versions()
                         .map_err(session_protocol_error),
                 );
             }
@@ -2542,7 +2552,15 @@ impl TiDBContext for ConcreteTiDBContext {
     fn use_db(&self, db: &str, cancel: &CancellationToken) -> ConnResult<()> {
         self.ensure_not_cancelled(cancel)?;
         let sql = format!("USE `{}`", db.replace('`', "``"));
-        self.execute_query(&sql, false, cancel).map(|_| ())
+        self.execute_query(&sql, false, cancel)?;
+        if self.dialect == astersql_parser_ast::SqlDialect::PostgreSQL {
+            // PG selects the startup database only after authentication. Publish
+            // its initial rows here, before any catalog reads or user transaction.
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.send_request(SessionRequest::PgInitializeNamespaces { response: tx })?;
+            rx.recv().map_err(packet_error)??;
+        }
+        Ok(())
     }
 
     fn execute_query(

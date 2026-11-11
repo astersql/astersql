@@ -2045,3 +2045,120 @@ fn cat14_59_namespace_transaction_versions() {
     assert_eq!(fact(&reader, "public").unwrap().xid, None);
     domain.close();
 }
+
+#[test]
+fn cat14_59_namespace_initialization_versions() {
+    let (domain, native) = CreateAnalyzeSession().unwrap();
+    native.pg_register_bootstrap_role().unwrap();
+    let pg = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    assert!(
+        pg.pg_namespace_facts()
+            .unwrap()
+            .iter()
+            .all(|f| f.xid.is_none())
+    );
+    pg.pg_initialize_standard_schema().unwrap();
+    let published = pg.pg_namespace_facts().unwrap();
+    let xid = published[0].xid.expect("explicit publication XID");
+    assert_eq!(published.len(), 3);
+    assert!(published.iter().all(|f| f.xid == Some(xid)));
+    assert_eq!(pg.pg_xid_current_count().unwrap(), xid);
+    let reloaded = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    reloaded.pg_initialize_standard_schema().unwrap();
+    let versions = |session: &ConcreteSession| {
+        session
+            .pg_namespace_facts()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.name, f.id, f.xid))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(versions(&pg), versions(&reloaded));
+    assert_eq!(
+        pg.pg_xid_current_count().unwrap(),
+        xid,
+        "reads and repeated startup do not allocate"
+    );
+    let database = domain
+        .info_schema()
+        .SchemaByName(&astersql_infoschema::CiString::new(pg.current_database()))
+        .unwrap();
+    native.execute("CREATE USER 'PUBLIC'@'%'").unwrap();
+    let named_public = native.pg_database_role_id("PUBLIC").unwrap();
+    domain.storage_handle().with_storage(|store| {
+        let mut txn = store.Begin(&[]).unwrap();
+        assert!(
+            super::pg_schema::namespace_role_dependency(
+                txn.as_ref(),
+                &kv::Context::default(),
+                database.id,
+                named_public,
+                "PUBLIC"
+            )
+            .is_ok(),
+            "PUBLIC usage is not a reference to the quoted role"
+        );
+        let owner = published[0].owner.unwrap();
+        assert!(
+            super::pg_schema::namespace_role_dependency(
+                txn.as_ref(),
+                &kv::Context::default(),
+                database.id,
+                owner,
+                "root"
+            )
+            .is_err(),
+            "real owner dependencies remain protected"
+        );
+        txn.Rollback().unwrap();
+    });
+    let key = astersql_meta::transaction_meta_hash_key(
+        b"PgNamespaces",
+        database.id.to_string().as_bytes(),
+    );
+    let ctx = kv::Context::default();
+    domain
+        .storage_handle()
+        .with_storage(|store| {
+            kv::RunInNewTxn(&ctx, store, true, |_, txn| {
+                let bytes = txn.Get(&ctx, key.clone(), &[])?.Value;
+                let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                legacy["public"].as_object_mut().unwrap().remove("xid");
+                txn.Set(key.clone(), serde_json::to_vec(&legacy).unwrap())
+            })
+        })
+        .unwrap();
+    reloaded.pg_initialize_standard_schema().unwrap();
+    assert!(
+        reloaded
+            .pg_namespace_facts()
+            .unwrap()
+            .iter()
+            .find(|f| f.name == "public")
+            .unwrap()
+            .xid
+            .is_none()
+    );
+    assert_eq!(
+        pg.pg_xid_current_count().unwrap(),
+        xid,
+        "legacy rows do not invent publication"
+    );
+    let expected = versions(&pg);
+    let storage = domain.storage_handle();
+    domain.close();
+    let loaded = std::sync::Arc::new(astersql_domain::Domain::new_with_storage_handle(
+        storage,
+        std::sync::Arc::new(astersql_domain::KvInfoSchemaLoader::new()),
+        astersql_domain::DomainConfig::default(),
+    ));
+    loaded.reload().unwrap();
+    let reopened = ConcreteSession::new_with_dialect(loaded.clone(), ast::SqlDialect::PostgreSQL);
+    reopened.pg_initialize_standard_schema().unwrap();
+    assert_eq!(
+        versions(&reopened),
+        expected,
+        "Domain reload preserves versions and missing legacy sources"
+    );
+    loaded.close();
+}

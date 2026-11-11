@@ -1533,7 +1533,9 @@ impl CatalogQuery {
                     ("pg_namespace", "nspacl") => {
                         Some((6, crate::pg_result::CatalogColumnType::AclArray as u8, 0))
                     }
-                    ("pg_namespace", "xmin") => Some((8, 8, 0)),
+                    ("pg_namespace", "xmin") => {
+                        Some((8, crate::pg_result::CatalogColumnType::Xid as u8, 0))
+                    }
                     ("pg_tablespace", "oid") => Some((0, crate::pg_oid::OID_TYPE, 0)),
                     ("pg_tablespace", "spcname") => {
                         Some((1, crate::pg_result::CatalogColumnType::Name as u8, 0))
@@ -2560,6 +2562,7 @@ impl CatalogQuery {
             ("pg_namespace", 0) => 1,
             ("pg_namespace", 5) => 3,
             ("pg_namespace", 6) => 4,
+            ("pg_namespace", 8) => -2,
             ("pg_constraint", 0) => 1,
             ("pg_constraint", 1) => 2,
             ("pg_constraint", 2) => 4,
@@ -11263,6 +11266,9 @@ fn namespace_rows_for_context(
                 );
                 row[5] = fact.owner.map_or(Value::Null, Value::Signed);
                 row[6] = fact.acl.map_or(Value::Null, Value::Text);
+                row[8] = fact
+                    .xid
+                    .map_or(Value::Null, |xid| Value::Signed(i64::from(xid)));
                 // Internal source marker, never exposed as a catalog attribute.
                 row[7] = Value::Signed(i64::from(fact.acl_available));
                 Ok(row)
