@@ -3,7 +3,7 @@
 
 批次：【批次 61】 依赖批次58
 
-状态：未开始
+状态：已阻塞
 
 目的：完成DG-VIEW/SEQ/OWN及函数源码对应的单一目录行为及当前证据。
 
@@ -101,8 +101,8 @@ Bazel按根完整触发清单判断：新workspace、Bazel文件、Go增删改�
 ## 进度（Progress）
 
 
-- [ ] 接口/来源与范围核验。
-- [ ] 行为验证或文档核验与证据。
+- [x] 接口/来源与范围核验。
+- [x] 完成失败验证及 PostgreSQL 18.4/18.6 差分诊断，定位上游缺口。
 - [ ] Ready检查、自审及提交交接。
 
 ## 发现（Surprises & Discoveries）
@@ -118,4 +118,55 @@ Bazel按根完整触发清单判断：新workspace、Bazel文件、Go增删改�
 ## 结果（Outcomes & Retrospective）
 
 
-尚无实施结果；完成时填入实际证据、仍存在的缺口和交接SHA，不能复制预期作为结果。
+2026-11-08：在基线 `2718d8b24abe3ad8f398bc85f19bdba5c9dd4073` 执行。批次 58 的冻结与回归提交 `23343e1945f285488720892c82f7f4449cdc6b73` 及其 45、52 依赖提交 `1df8e9f380490e1a9f0ffc79a992bc512ddbad95`、`d6701f9b4e0d2f2afff293cf0f426e18bef2c8f9` 均为 HEAD 祖先。查阅批次 58 留存证据，DataGrip 2025.1.3 / DB-251.26094.87、pgJDBC 42.7.13 的 35/58/60/61 号实采输入已齐备。本轮按原文代发，只把参数替换为各端 public 的实际 OID。Parse 参数保留 int8/20、Bind 保留二进制格式 1、默认结果文本。源冻结文件 SHA-256 为 `db8a53aae38ea612daa9921ce0d1219860642a2ff06cded3d77162c8f27d833a`。这是大计划 19 的本任务局部输入证据，完整 UI 验收仍由大计划 19 承接。
+
+| 冻结请求 | PostgreSQL 18.4 / 18.6 | AsterSQL |
+| --- | --- | --- |
+| DG-SEQ（35 / 51250124） | 独立序列一行，参数 7/3/1/100/5/true，owner 为实际创建角色。版本字段 xid/28、长度 4、来源 1259/-2、typmod -1，样本 763；owner 列的实采类型为 name/19（路线图表格写 text/25，未改原 SQL）。identity 内部序列能按同一 ID 查到 1/1/1/9223372036854775807/1/false。 | 原 SQL 的 Q 和 Parse+Describe 都在 `cls.xmin` 报 `0A000 unsupported catalog column cls.xmin`，Sync 后 I，SELECT 1 成功。独立探针从真实 `pg_sequence` 读到同样参数，独立序列本端 OID 1073742182；诊断投影不能替代冻结请求。 |
+| DG-VIEW（58 / 51250147） | 初始为真实 SELECT id、note FROM dg_doc；删除后零行，重建后只含 id 并有新 OID。 | 真实视图 OID 1073742180；返回 `SELECT "id" AS "id", "note" AS "note" FROM "public"."dg_doc"`，两端格式不同。相同 prepared statement 在撤销底表 SELECT 后仍能读定义，底表直读为 42501；删除后零行，重建后只含 id、OID 1073742188。描述同参考：18/26/25，来源 1259/18、1259/1、0/0。 |
+| 函数源码（60 / 51250149） | 创建 SQL 函数后返回本端 OID、`a integer`、`integer`、SQL NULL、`SELECT a + 1`；删除后零行。 | 空 public 中描述匹配（26/25/25/25/25，首末来源 1255/1 与 1255/26），零行。真实 SQL 函数夹具的 CREATE 在准备阶段返回 `0A000 PostgreSQL user functions are unsupported`，I；回放仍零行，SELECT 1 成功。零行仅证明无此对象时的行为，未验证已注册用户函数源码。 |
+| DG-OWN（61 / 51250150） | 独立序列零行，identity 创建后返回其序列 OID、表 OID、列号 1，删除表后恢复零行。 | 同行为。本端样本 1073742186 / 1073742184 / 1；同一序列 OID 经 `pg_get_serial_sequence` 与 `pg_sequence` 闭环，`pg_depend.deptype=i`、`pg_attribute.attidentity=a`。描述为 26/26/23、长度均为 4、来源 2608/2、5、6。 |
+
+使用真实 Domain、ConcreteSessionDriver、PgService 和 CatalogQuery 的临时 `pg_datagrip_test::cat14_61`，分别用真实 owner、非 owner reader 连接；root 只做夹具初始化。可准备的冻结请求均比较 Q、扩展文本/二进制绑定、两种结果格式解码后的值和 NULL。NULL 和最大合法 OID 零行，描述保留；越界参数在有匹配候选行的夹具中为 22003，事务 T→E，后续请求为 25P02，ROLLBACK→I 后 SELECT 1 成功。首次参考探针在删除 identity 后测试 OWN 越界，参考端没有候选行、未求值 cast，返回 SELECT 0 / T；移到仍有拥有边时再测。首次 AsterSQL 探针使用未支持的 `DROP SEQUENCE IF EXISTS` 清理，改用夹具已创建的 `DROP SEQUENCE` 重跑。最终失败来自测试末尾的两个验收差异，非编译或清理失败。
+
+WIP 验证用于定位行为阻塞。精确命令及退出状态：
+
+    cargo fmt --all  # 两轮均 0
+    cargo test -p astersql-server --lib pg_datagrip_test::cat14_61 -- --exact --nocapture --test-threads=1  # 两轮均 101；最终 1 项有效，0 通过、1 失败
+    bash /tmp/cat14_61.Dfmh9C/reference.sh /opt/homebrew/opt/postgresql@18/bin  # 最终 0，1 组带断言回放、149 条协议观察
+    bash /tmp/cat14_61.Dfmh9C/reference.sh /Users/Shared/work/dir/data/software/postgresql-18.6-reference/install/bin  # 最终 0，1 组带断言回放、149 条协议观察
+    git diff --check  # 0
+
+两轮动态领取槽位 1，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`。各阶段退出后释放本任务的锁，保留缓存；临时 Rust 测试已撤除。参考端的私有服务、数据目录已删除；AsterSQL 测试关闭 prepared statement、连接和监听器并清理本轮库、对象与角色。没有 Go 或 Bazel 变更，未触发 Bazel 准备；未交付代码，未运行 Ready 的 lint 和格式复核。
+
+完整取证与复现脚本在 `/tmp/cat14_61.Dfmh9C`：`stage.sh`、`test.rs`、`probe.py`、`wire.py` 及冻结请求副本。最终 `aster.log` 有 124 条协议观察，SHA-256 `aa3686202a9ee19193ad000d7123413d9b20f59d023478293b4bd874461b72a9`。参考端 `180004.log` 和 `180006.log` 内保存 `pg_config`、二进制 SHA-256、完整构建、字段和值。18.4 Homebrew 为 aarch64-apple-darwin25.4.0 / Apple clang 21.0.0，18.6 为 aarch64-apple-darwin25.1.0 / Apple clang 16.0.0。最终参考日志 SHA-256 分别为 `73f53aefaefd4e3766ea8722be5a0b1bd0ac058599e580a644957d90b45cb052`、`f2ab4e3002e3b0ce217bcaef6f6d6d14ab541a7b34ef38bc41cec73000a68799`。
+
+最小恢复条件：大计划 13 的共享目录事实与大计划 12 的事务接口提供 `pg_class` 关系行的真实 PostgreSQL xmin、快照可见性及 xid 结果编码，然后在现有 catalog 路径接入。函数源码的非空分支需要大计划 7/8 的用户 SQL 函数注册、语言与持久源码事实；现有有限内建函数反解和公开目录零行不覆盖此分支。不得用原生 TSO、固定值或人工源码补齐验收。正确性与兼容性风险集中在目录版本驱动的增量刷新和已注册函数源码；真实 DataGrip UI、TiKV、并发 DDL 和大目录性能未验证。无交付提交；只保留本任务的阻塞记录。
+
+### 2026-11-08 恢复审计
+
+重新核对工作区与可用 Git 历史，HEAD 仍为 `2718d8b24abe3ad8f398bc85f19bdba5c9dd4073`。复用批次 58 的原始请求与参数格式。原请求的断言保持，额外探针用于隔离各自的阻塞。
+
+- **序列只缺版本投影。** 仅在独立诊断副本移除首个 `cls.xmin` 投影，保留原 JOIN、参数、其余十列和 owner 解析。真实非 owner 连接在三端均读到本端序列 OID、`dg_doc_s`、`bigint`、`7/3/1/100/5/true` 和 `cat14_61_owner`，十列描述逐字段匹配冻结记录。未改动的 DG-SEQ 在 AsterSQL 的 Q 与 Parse 仍返回 `0A000`。在两套参考端，固定同一个序列 OID，`nextval` 和回滚的 `ALTER SEQUENCE` 之后 `xmin` 均仍为 763。提交修改 increment 后为 767，提交恢复原 increment 后为 768。用当前序列值、对象 OID 或序列声明的散列无法复现此变化。历史实现的 `pg_class.xmin` 只返回 NULL，`3647d410ed23d7760af3fba21cfb4decbf7ebdfc` 明确设立了能力门禁。当前 `class_rows` 消费的模型提供 TSO 与 Revision，`txid_current` 读取本会话的 `@@tidb_current_ts`，`CatalogColumnType` 未提供 xid/28。旧实现、查询时的事务或现有字段均无法提供该关系行版本。
+- **现有反解覆盖已知内建函数。** 真实非 owner 通过 `pg_proc` 取 `pg_get_function_result` 的本端 OID，反解得到 `internal / oid / text / NULL / pg_get_function_result`，三端一致。真实用户函数夹具仍返回 `0A000`。`pg_extension_declarations` 暴露已注册回调，但 `pg_proc` 投影沿用 `internal` 语言，冻结请求明确过滤该语言。声明中的 `implementation` 是回调实现标识，现有反解只查 `FUNCTION_INTROSPECTION`。将回调语言改为 SQL 或将标识当成 SQL 源码会改变语义。需要真实 SQL 语言、已绑定签名和持久定义的接口。
+- **相邻验证。** 现有 `pg_introspection_relations_live` 通过。现有 `pg_introspection_functions_live` 在无生产修改的基线上失败于 [pg_catalog_test.rs:2453](../../pkg/server/pg_catalog_test.rs#L2453)，其查询将反解投影应用于整个 `pg_catalog`，执行返回 `0A000`。此查询和本轮按实际内建函数名限定的探针是不同输入。保留该回归的原断言。它不改变冻结 DG-SEQ 与用户函数夹具的失败归因。
+
+动态领取槽位 1，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`。验证记录为 WIP，阶段退出后已释放锁、保留缓存，临时 Rust 测试已撤除，两套参考实例已关闭并移除私有数据目录。
+
+    cargo fmt --all  # 0
+    cargo test -p astersql-server --lib pg_datagrip_test::cat14_61 -- --exact --nocapture --test-threads=1  # 101，1 项，运行期验收断言失败
+    cargo test -p astersql-server --lib pg_catalog_test::pg_introspection_relations_live -- --exact --nocapture --test-threads=1  # 0，1 项通过
+    cargo test -p astersql-server --lib pg_catalog_test::pg_introspection_functions_live -- --exact --nocapture --test-threads=1  # 101，1 项，运行期断言失败
+    bash /tmp/cat14_61_resume.3NsPnd/reference.sh /opt/homebrew/opt/postgresql@18/bin  # 0，1 组回放、177 条观察
+    bash /tmp/cat14_61_resume.3NsPnd/reference.sh /Users/Shared/work/dir/data/software/postgresql-18.6-reference/install/bin  # 0，1 组回放、177 条观察
+    git diff --check  # 0
+
+复现材料在 `/tmp/cat14_61_resume.3NsPnd`。最终 `aster.log` 有 126 条协议观察，SHA-256 `35e6427249da53d26d470783e79a24cb921fdc47a02aad6464b0a3a946a773e4`。本轮可准备请求继续验证真实视图、identity 依赖、权限、NULL 和恢复。Ready 与交付须等原请求具备真实验收条件。恢复仍需要上游发布真实关系行 xmin 和 xid wire 类型，以及可在现有目录反解入口消费的持久用户 SQL 函数定义。只更新本任务阻塞记录。
+
+### 2026-11-09 客户端替代路径
+
+在 `6a330cdc5d9ea98f8684bdc7845b55240bba6229` 上，以 DataGrip 2025.1.3 随附 JBR 21.0.7 和批次 58 的 pgJDBC 42.7.13 实际连接临时 AsterSQL。真实非 owner 的 `DatabaseMetaData` 能列出 schema、表、视图、独立序列、identity 序列、列和主键索引。SQL 控制台可以直接调用 `pg_get_viewdef`、查询 `pg_sequence` 获取定义及真实序列参数。JDBC `getFunctions` 返回 `42601 expected )`。该驱动的查询含 `substring(pg_get_function_result(p.oid) from 0 for 6)`，可供后续定位，尚未隔离到具体解析分支。DataGrip 界面和同步失败时的对象树行为尚未验证。
+
+原始初次内省请求 35 中，增量过滤 `age(cls.xmin)` 已在注释内，而 `cls.xmin` 仍在投影中。因此仅关闭增量内省无法消除该已知查询的依赖。改用 JDBC 元数据是独立路径，可在隔离数据源验证对象树。原冻结验收仍需要目录事务身份与持久 SQL 函数定义。
+
+WIP 临时诊断用槽位 1，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`。运行 `cargo fmt --all` 与 `cargo test -p astersql-server --lib pg_datagrip_test::cat14_61 -- --exact --nocapture --test-threads=1`，均退出 0。这里的 1 项测试执行的是 JDBC 诊断脚本，其逐项报告成功和失败，不代表冻结请求验收通过。脚本与日志在 `/tmp/cat14_61_jdbc.y4kK1l`，日志 SHA-256 `d8fcd0b61b578e61cd2e75298761d5bad9c19696367372bcec856da2b790658f`。已清理临时实例、测试源码和槽位锁，保留缓存。

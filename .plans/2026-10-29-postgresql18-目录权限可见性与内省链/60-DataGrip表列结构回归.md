@@ -3,7 +3,7 @@
 
 批次：【批次 60】 依赖批次58
 
-状态：未开始
+状态：已阻塞
 
 目的：完成DG-TABLE/COLUMN/INDEX/INDEX-COL/CONSTRAINT对应的单一目录行为及当前证据。
 
@@ -27,6 +27,10 @@
 
 
 大计划19精确客户端build和完整实采SQL；13相应对象/定义事实，UI最终通过不由模板回放推导。
+
+2026-11-09 上游交接见 [目录上游事实子计划](../2026-11-09-postgresql18-目录上游事实/plan.md)。大计划 12 接 [目录行事务身份](../2026-11-09-postgresql18-目录上游事实/2-目录行事务身份.md)，大计划 13 接 [关系选项来源](../2026-11-09-postgresql18-目录上游事实/1-关系选项来源.md)及[索引注册与比较事实](../2026-11-09-postgresql18-目录上游事实/3-索引注册与比较事实.md)。三个接口有当前运行证据后，再用批次 58 的原始冻结 SQL 与实采绑定完成本任务的聚焦验收、Ready 检查、证据和提交交接。
+
+大计划 13 的普通持久表选项来源已在 `0276226563d5ce7dd8dc556d6c3ba6654f486773` 落地。后续目录可读取同一快照的 `TableInfo::PostgreSQLStorageOptions`，空列表表示确认无显式选项，字段缺失表示未知。当前 `pg_class.reloptions` 仍待接入。目录行 XID 和索引注册事实尚无实现交付，因此本任务继续保持 `状态：已阻塞`。
 
 依赖批次58。线性执行按编号1至66；每批仅本任务，共享pg_catalog、测试文件、cargo fmt、make lint和外部服务不并行。业务依赖只以上列为准；被阻塞时可按编号选择无该依赖的后续任务，但不得重叠执行共享写入或验证。依赖任务已删除时读取其完整提交SHA和保留证据，不能把删除当完成。
 
@@ -101,8 +105,9 @@ Bazel按根完整触发清单判断：新workspace、Bazel文件、Go增删改�
 ## 进度（Progress）
 
 
-- [ ] 接口/来源与范围核验。
-- [ ] 行为验证或文档核验与证据。
+- [x] 核对批次 58 的提交、冻结来源和本任务的局部接口。
+- [x] 在两个参考端及 AsterSQL 运行聚焦回放，保存运行期失败证据。
+- [ ] 上游提供所需事实后，补齐局部接线并以同一组输入验证通过。
 - [ ] Ready检查、自审及提交交接。
 
 ## 发现（Surprises & Discoveries）
@@ -110,12 +115,68 @@ Bazel按根完整触发清单判断：新workspace、Bazel文件、Go增删改�
 
 2026-10-29：本轮仅计划，未运行本任务验证。已知接口限制见上文；后续仅在这里记录新发现及证据。
 
+2026-11-08：实施基线为 `2718d8b24abe3ad8f398bc85f19bdba5c9dd4073`。批次 58 的冻结产物和回归提交 `23343e1945f285488720892c82f7f4449cdc6b73` 是当前 HEAD 的祖先，已核对留存证据。冻结文件 SHA-256 为 `db8a53aae38ea612daa9921ce0d1219860642a2ff06cded3d77162c8f27d833a`。本机 DataGrip DB-251.26094.87、JBR 21.0.7+9-895.130 和 pgJDBC 42.7.13 JAR SHA-256 `6e0e4cc2d8cae902084f8a2b18728b073a6fd9d1f87c9d8bff8f298c18185b93` 与批次 58 记录一致。大计划 19 所需精确请求输入已具备，本轮复用冻结实采，没有新触发 UI 内省。
+
+大计划 13 的局部接口仅部分满足。现有 provider 提供可用的表、列、索引和约束关联，但 `pg_catalog.rs` 的 `pg_class` 字段绑定仍明确拒绝 `xmin` 和 `reloptions`，属性与约束的旧 `xmin` 槽给出 NULL。原生表模型的 TSO 和 Revision 缺少 PostgreSQL 目录行版本语义，结果类型也没有 xid/28。索引事实提交 `4b02f6cb34aad3766145896942636be3307cb8f1` 已提供已分析索引信息，但 `provider_rows` 仍拒绝 `pg_opclass` 和 `pg_opfamily`。索引内部类标识不足以提供操作符类、族、方法和列类型的注册关联。
+
 ## 决策（Decision Log）
 
 
 2026-10-29：选择复用共享事实与现有目录入口；另一方案是按客户端构造静态返回，会伪造权限/身份，因此不采用。功能缺口交主责，避免递归扩大范围。
 
+2026-11-08：使用临时 `pg_datagrip_test::cat14_60` 和真实 Domain、ConcreteSessionDriver、PgService、CatalogQuery 取得失败证据。独立集群中的 owner 创建夹具，真正的非 owner LOGIN 读者重放五条原始 SQL。Bind 采用实采 int8/20、逐参数二进制格式和默认文本结果，仅用本端实际 public OID 替换动态身份。Q 只替换参数标记。临时测试执行后撤回，复现源和逐字段记录保存在下文审计目录。阻塞涉及上游事务与持久元数据，保留目录门禁，避免以假 XID、虚拟 opclass 或返回空集通过。
+
 ## 结果（Outcomes & Retrospective）
 
 
-尚无实施结果；完成时填入实际证据、仍存在的缺口和交接SHA，不能复制预期作为结果。
+### 运行结果
+
+| 冻结请求 | PostgreSQL 18.4 / 18.6 | AsterSQL |
+| --- | --- | --- |
+| DG-TABLE（37） | 1 行，`table_state_number` 为 xid/28、长度 4、来源 1259/-2，无继承父子为 NULL | Q 与 Parse 都在 `t.xmin` 报 `0A000`，Sync 后 I |
+| DG-COLUMN（48） | 2 行，属性号 1/2，类型 int4/23 与 varchar/1043，typmod -1/34，默认值为 NULL 与 `'ready'::character varying` | 2 行，列号、类型、typmod 和默认值相同。`column_state_number` 为 NULL，描述为 int8/20、长度 8、来源 0/0，参考为 xid/28、4、1249/-2。`dimensions_number` 为 int4/23、4、0/0，参考为 int2/21、2、1249/7。`table_id` 和 `options` 来源为 0/0，参考分别为 1259/1 和 1249/24 |
+| DG-INDEX（49） | 4 行，复合索引按两个匹配的操作符类产生两行，`state_number` 为 xid/28、4、1259/-2 | Q 与 Parse 都在 `ind_stor.xmin` 报 `0A000`，Sync 后 I |
+| DG-INDEX-COL（50） | 4 行，复合索引 `col_idx=1/2` 分别关联 `column_position=2/1`，`can_order=t` | Parse/Describe 成功，Q 与 Execute 报 `0A000`，原因为操作符族、类和访问方法注册事实不可用。Sync 后 I，随后 `SELECT 1` 成功 |
+| DG-CONSTRAINT（51） | 2 行，复合唯一约束 `con_columns={2,1}`，`index_id` 匹配本端索引，`con_state_id` 非 NULL | 2 行，复合键顺序、索引身份和适用 NULL 匹配。`con_state_id` 为 NULL，`excl_operators_str` 描述为 text[]/1009，参考为 varchar[]/1015 |
+
+三端均通过真实 GRANT 读到夹具表，REVOKE 后直接 SELECT 为 `42501`。AsterSQL 的 DG-COLUMN 与 DG-CONSTRAINT 在文本和二进制结果中返回 2 行。NULL 与最大 OID 保留描述并返回零行。DG-CONSTRAINT 单独替换左或右 namespace 参数也返回零行。负数和大于最大值的参数在 T 中返回 `22003`，Sync 后 E，后续 SELECT 报 `25P02`，ROLLBACK 后 I，`SELECT 1` 成功。另一个连接改名后，原准备语句的 DG-COLUMN 返回 `id,label`，删表后两条查询均零行，重建后返回新表 OID、新索引关联及 `id,note`。另外三条仍受上述门禁影响。两个参考端的五条准备语句都看到删表后的零行和重建后的结果。
+
+### 验证命令与清理
+
+使用 WIP 聚焦验证定位既有行为差异。两个参考端分别完成一次带断言的五请求工作流，各有 148 条协议观察，逐字段回执相同。AsterSQL 有 95 条协议观察，聚焦测试 1 项有效、1 项失败，失败来自运行期契约断言。完整 `pg_config`、服务端版本、字段描述、SQLSTATE、I/T/E、原始 text/binary 值及 NULL 记录保存在 `/tmp/cat14_60.PDsyws` 的 `180004.log`、`180006.log`、`aster.log`。同目录的 `probe.py`、`diagnostic.rs` 和阶段脚本保存复现入口。
+
+    git merge-base --is-ancestor 23343e1945f285488720892c82f7f4449cdc6b73 HEAD  # 0
+    shasum -a 256 pkg/server/testdata/cat14_58/requests.json  # 0
+    bash /tmp/cat14_60.PDsyws/reference.sh /opt/homebrew/opt/postgresql@18/bin  # 0
+    bash /tmp/cat14_60.PDsyws/reference.sh /Users/Shared/work/dir/data/software/postgresql-18.6-reference/install/bin  # 0
+    bash /tmp/cat14_60.PDsyws/stage.sh  # 101，包含以下两个命令
+    cargo fmt --all  # 0
+    cargo test -p astersql-server --lib pg_datagrip_test::cat14_60 -- --exact --nocapture --test-threads=1  # 101，0 通过、1 失败、0 忽略
+    python3 /tmp/cat14_60.PDsyws/summarize.py  # 0
+    git diff --check  # 0
+
+18.4 Homebrew 为 aarch64-apple-darwin25.4.0 / Apple clang 21.0.0，postgres SHA-256 `9e120e78126eff196e43ac2c9485b7f0162c07d7902d04ee7add95bf073e10f4`。18.6 为 aarch64-apple-darwin25.1.0 / Apple clang 16.0.0，postgres SHA-256 `b1bb5425225d13f1b9265112da8662b2822fe643aee03fa415c1a37db8aabb2f`。
+
+实际动态领取槽位 1，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`。先关闭 portal、statement 和连接，再关闭自有 AsterSQL 监听器，清理本轮库和角色并关闭 Domain，最后确认监听不可连接。两个参考实例使用私有 Unix socket，均已关闭并删除数据目录。槽位使用进程退出后释放锁，保留缓存。工作区仅更新本任务文件，源码和测试已恢复，`plan.md` SHA-256 仍为 `3b314c2b6914665de82a6be9319b8797375c2088b2d14deae0fbd1dac7414edd`。无交付提交，未进入 Ready lint 或格式复检，无 Bazel 准备触发项。
+
+### 恢复条件
+
+大计划 13 的共享目录和大计划 12 的事务主责需提供关系、属性与约束的已提交目录行版本及 xid wire 支持，并接入已支持关系所需的真实存储字段。索引目录主责需提供冻结请求所用操作符类、族、方法、排序规则及列类型关联。接口到位后恢复独立回归，补齐 `attndims`、投影来源和 varchar[] 描述的局部接线，并以同一组输入复验。当前兼容性风险集中在依赖版本提示的增量刷新及索引内省，未验证完整 DataGrip UI、真实 TiKV、并发 DDL 或大目录性能。
+
+### 继续执行后的局部接线与替代路径验证
+
+2026-11-08 复查时 HEAD 仍为 `2718d8b24abe3ad8f398bc85f19bdba5c9dd4073`，server、domain、session、meta 和 KV 没有新增实现差异。重新验证批次 58 的提交祖先关系与实采文件散列，复用上面的两版参考端构建和回执。以下临时原型和分离探针使用同一隔离夹具、真实非 owner 连接，验收仍执行原始冻结 SQL 和原断言。
+
+- **列与约束的描述可局部修正。** 原型将 `attndims` 接到现有 int2 wire 类型，补齐 `attndims`、`attfdwoptions` 和直接 CTE 列的来源，并在保留显式 varchar 转换后复用现有 varchar[] 编码。最终 DG-COLUMN 在文本和二进制结果中仅余 `column_state_number` 的描述差异，实际值仍为 NULL。DG-CONSTRAINT 的 18 列描述与参考一致，最后一列为 varchar[]/1015、typmod -1，文本空数组和二进制的空数组元素 OID 1043 均与参考一致。`con_state_id` 仍为 NULL。路线图允许部分约束模板明确记录可空状态提示，即使这一分支按该策略处理，表、列和索引的完整目标仍未满足。
+- **表查询有独立于 XID 的关系字段门槛。** 仅在诊断副本去掉 `t.xmin` 后得到 `0A000 unsupported catalog column t.reloptions`。再去掉 `t.reloptions` 后，真实非 owner 读者得到一行，能读到本端表 OID、owner、heap AM 和无父子关系的 NULL。该诊断证明其余事实可复用。冻结 DG-TABLE 仍要求真实关系行 XID 和适用的存储选项，不能将两个投影删去或将原生 TSO/Revision 当作 PostgreSQL XID。
+- **索引已有键顺序、整数类标识和默认排序规则，缺少可连接的注册事实。** DG-INDEX 的诊断副本只去掉 `ind_stor.xmin`，仍因操作符类注册报 `0A000`。在原 varchar/int 复合键上，`pg_index.indkey` 正确返回 `2 1`，请求 `indclass/indcollation` 时报告缺辅助身份。另建纯整数索引后，单独查询返回 `indkey=1, indclass=1978, indcollation=0`，但该索引 JOIN `pg_opclass` 仍返回注册事实 `0A000`。同一连接能从 `pg_collation` 读到 `100/default`，该记录尚不足以确定 varchar 键实际采用的排序规则与操作符类。改变夹具列类型或用常量补一条注册行不能保留冻结输入所需事实。
+
+本轮三个原型阶段均用动态槽位 1，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`。第一轮索引诊断误将辅助字段作为已支持字段，收到能力拒绝后将键序和辅助字段探针分开。第二轮识别到 varchar[] 复用了原生长度 64，导致 typmod 68，第三轮将未约束长度传给现有编码器后得到正确的 -1。三轮 `cargo fmt --all` 都退出 0，精确回归各运行 1 项、各失败 1 项、均退出 101。最终轮的 106 条协议观察显示失败集中于真实目录行版本及索引注册；两个参考端已有的 148 条回执仍相同。原型、诊断测试和临时服务已清理，所有槽位使用进程已退出，锁已释放，缓存保留。复现材料在 `/tmp/cat14_60_resume.WLbsHp`，最终日志 SHA-256 为 `2b5687ca4c40979ce1dcfcf03b3677fee2d99fe5f14f37d09669ffd820ae7d83`。
+
+    bash /tmp/cat14_60_resume.WLbsHp/stage.sh prototype  # 三次，均 101
+    cargo fmt --all  # 阶段内，三次均 0
+    cargo test -p astersql-server --lib pg_datagrip_test::cat14_60 -- --exact --nocapture --test-threads=1  # 阶段内，三次均 101
+    python3 /tmp/cat14_60_resume.WLbsHp/compare.py  # 0
+    git diff --check  # 0
+
+最小恢复条件仍为上游可消费接口。关系、属性和完整约束版本需要共享目录的真实 PostgreSQL 行 XID、快照可见性和 wire 描述，关系还需要可证明的实际选项或无选项事实。索引侧需要给现有整数键及实采 varchar 键提供可连接的真实注册和比较规则关联。若改验收为受限全量刷新，需要验收方明确调整真实 SQL、状态字段及索引覆盖的契约。当前未进入 Ready 或提交阶段，只有本编号文件新增阻塞证据。

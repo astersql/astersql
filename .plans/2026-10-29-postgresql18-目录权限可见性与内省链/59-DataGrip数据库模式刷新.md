@@ -3,7 +3,7 @@
 
 批次：【批次 59】 依赖批次58
 
-状态：未开始
+状态：已阻塞
 
 目的：完成DG-DB/SCHEMA与辅助事务/角色模板对应的单一目录行为及当前证据。
 
@@ -101,8 +101,10 @@ Bazel按根完整触发清单判断：新workspace、Bazel文件、Go增删改�
 ## 进度（Progress）
 
 
-- [ ] 接口/来源与范围核验。
-- [ ] 行为验证或文档核验与证据。
+- [x] 核验批次 58 的提交、冻结请求和本任务需要的共享接口。
+- [x] 三端诊断回放并复核 DDL、权限、OID 和事务恢复边界。
+- [x] 复核显式数据库迁移路径，并以同一预备语句验证授权变更后的 namespace 版本。
+- [ ] 共享事实到位后新增并运行正式 `cat14_59` 回归。
 - [ ] Ready检查、自审及提交交接。
 
 ## 发现（Surprises & Discoveries）
@@ -118,4 +120,73 @@ Bazel按根完整触发清单判断：新workspace、Bazel文件、Go增删改�
 ## 结果（Outcomes & Retrospective）
 
 
-尚无实施结果；完成时填入实际证据、仍存在的缺口和交接SHA，不能复制预期作为结果。
+2026-11-08，WIP 诊断基线 `2718d8b24abe3ad8f398bc85f19bdba5c9dd4073`。`git merge-base --is-ancestor 23343e1945f285488720892c82f7f4449cdc6b73 HEAD` 退出 0。已核对批次 58 的留存证据、DataGrip DB-251.26094.87/pgJDBC 42.7.13 实采，以及冻结文件 SHA-256 `db8a53aae38ea612daa9921ce0d1219860642a2ff06cded3d77162c8f27d833a`。大计划 19 提供的精确请求输入已具备，本批的产品行为仍受下列共享接口阻塞。
+
+| 请求（冻结编号） | AsterSQL 观察 | PostgreSQL 18.4 和 18.6 观察 |
+| --- | --- | --- |
+| 当前会话身份（4） | 当前库、public、真实 reader 各返回 name/19，描述与参考一致 | 1 行 |
+| 启动时间（5） | 1 行，numeric/1700，文本带 `.0` | 1 行，numeric/1700，文本为整数 |
+| 锁与当前事务（6、7） | 空闲锁查询 0 行，bigint/20；当前事务返回 0。源码分别取原生 `tidb_trx` ID 与 `@@tidb_current_ts`，没有 PostgreSQL XID 事实 | 空闲锁查询 0 行，bigint/20；本轮当前事务样本为 760，数值随参考实例事务变化 |
+| DG-DB（8） | 全量查询 `0A000`，要求显式迁移数据库 owner 或 policy。仅取当前夹具库的 owner/template/allowconn 成功，返回 reader 所在库的实际 owner、f/t；未迁移库仍在全量目录中 | 4 行，含 template0/1、postgres 和夹具库，使用真实 owner/policy；共享注释与 SQL NULL 均有 |
+| DG-SCHEMA（9、21、22） | 各 3 行，`state_number` 全部 NULL，描述 int8/20、长度 8、来源 0/0；public 注释 NULL | 各 4 行，`state_number` 为 xid/28、长度 4、来源 2615/-2、typmod -1；public 有标准注释 |
+| 角色与成员（13、14、23） | 角色投影 `0A000`，需要显式 role policy；空成员夹具结果 0 行且来源均为 0/0；非 owner `usesuper=f`，来源 0/0 | 角色 19 行，成员含 3 个内建边且来源 1261/3、1261/2、1261/5；`usesuper=f` 来源 12014/4 |
+| Tablespace 与 ACL（15、16、32） | 分别 `0A000`：`t.xmin` 不支持、数据库 ACL 需要迁移、`t.lanacl` 不支持 | 文本分别 2、6、8 行；16 和 32 的全二进制输出均报 `42883`（aclitem 无 binary output） |
+
+使用已注册的真实 Domain、ConcreteSessionDriver、Server 和 PostgreSQL listener，复用批次 58 的临时库和非 owner LOGIN 夹具。每端均完成 14 个冻结请求的 Q、扩展文本及扩展二进制共 42 次，另有 19 个边界和恢复观察。每条日志保留实际值/NULL、字段 OID/长度/typmod/来源/格式、命令标签、SQLSTATE 和 I/T/E。SQL 无参数的冻结模板保持原样，OID 参数边界使用独立探针。
+
+同一 reader 在另一个连接提交 CREATE/DROP SCHEMA 后看到临时 schema 行出现和消失。真实 GRANT/REVOKE USAGE 令 `has_schema_privilege` 从 t 回到 f。产品新增行仍给 NULL xmin，参考端同一行有 xid。独立扩展探针绑定 oid/26 时，NULL 和 4294967295 均为零行并保留描述，4294967296 返回 `22003` 并经 Sync 回 I。产品事务内 DG-DB 返回 `0A000` 并由 T 进入 E，后续 SELECT 为 `25P02`，ROLLBACK 回 I，SELECT 1 成功。参考端 DG-DB 在 T 成功，ROLLBACK 后回 I。
+
+主阻塞在共享 PG 目录事务及元数据。大计划 13 的命名空间和目录事实提供方需提供可追溯的 namespace XID 或先确定兼容策略，事务执行层需提供对应的 PG 事务身份与可见性。现有 `PgNamespaceFact` 只携带身份、owner、ACL 等信息，`CatalogColumnType` 没有 xid 编码，`pg_locks` 和 `txid_current` 的原生 TSO 不能充当 PG XID。数据库和角色事实提供方还需明确处理旧库及内建库的 owner/policy/ACL、共享注释和未迁移角色属性。改变目录门禁或填常量会掩盖缺失事实，因此本轮保留生产代码。性能风险尚未测量，正确性和兼容性风险集中在跨 DDL 的事务身份、全量目录读和旧数据迁移。
+
+### 诊断命令与清理
+
+以下命令从仓库根目录执行。诊断脚本和三端逐字段 JSONL 保存在 `/tmp/cat14_59.jFqjGX`，其中 `aster.jsonl`、`180004.jsonl`、`180006.jsonl` 各有 61 条。AsterSQL 临时脚本通过 PATH 包装在原测试退出前重放，原回归的退出码只证明夹具和批次 58 回归成功。第一次诊断因 Python 从 crate 目录启动、冻结文件使用相对路径而退出 101（1 项失败，未开始本批回放）。改用绝对路径后两轮 AsterSQL 诊断均退出 0（每轮 1 项既有回归通过）。
+
+    bash /tmp/cat14_59.jFqjGX/stage.sh
+    # 槽位内执行，退出 0
+    cargo fmt --all
+    cargo test -p astersql-server --lib pg_client_integration_test::cat14_58 -- --exact --nocapture --test-threads=1
+
+    bash /tmp/cat14_59.jFqjGX/reference.sh /opt/homebrew/opt/postgresql@18/bin 180004
+    bash /tmp/cat14_59.jFqjGX/reference.sh /Users/Shared/work/dir/data/software/postgresql-18.6-reference/install/bin 180006
+    # 两端各退出 0
+    git diff --check
+
+实际动态领取槽位 1，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`。全部 Cargo 和槽位产物使用进程结束后清理本任务锁，保留缓存。参考端使用私有 Unix socket 和 UTF8 临时集群，退出时均关闭并删除。18.4 Homebrew 为 aarch64-apple-darwin25.4.0 / Apple clang 21.0.0，postgres SHA-256 `9e120e78126eff196e43ac2c9485b7f0162c07d7902d04ee7add95bf073e10f4`。18.6 为 aarch64-apple-darwin25.1.0 / Apple clang 16.0.0，postgres SHA-256 `b1bb5425225d13f1b9265112da8662b2822fe643aee03fa415c1a37db8aabb2f`。
+
+正式 `pg_datagrip_test::cat14_59`、提交和 Ready 检查尚未进行。未验证真实 TiKV、活跃 PG 锁 XID、目录规模性能和完整 GUI 刷新。无实现或交付提交，本文件保留以便共享接口到位后接续。
+
+### 继续执行后的证据与恢复条件
+
+2026-11-08 复查工作区。HEAD 仍为 `2718d8b24abe3ad8f398bc85f19bdba5c9dd4073`，server/session/meta/kv 没有新增实现差异。复用批次 58 的冻结 SQL 和隔离集群，在原有诊断上新增以下验证。
+
+- **数据库可通过现有迁移恢复列表。** 在新建的隔离 AsterSQL 集群中，管理员分别对 `cat14_58_boot`、`mysql`、`sys`、`test` 成功执行 `ALTER DATABASE … OWNER TO root`、`ALTER DATABASE … IS_TEMPLATE false` 和 `ALTER DATABASE … ALLOW_CONNECTIONS true`。同一非 owner 连接随即用未改写的 DG-DB 得到五条真实记录，当前库排首且 owner 正确。原 `0A000` 可由显式迁移解决，无须修改目录门禁，也无需把旧库排除。持久共享注释仍缺事实，产品 `COMMENT ON DATABASE` 报 `0A000`，两套参考端执行后都能在 DG-DB 读到注释。
+- **预备语句刷新已能看到新旧行，缺少真实版本。** Reader 在 DDL 前 Parse 一次，随后在同一连接逐次 Bind/Execute。独立管理员连接的 CREATE 和 DROP 使用户 schema 行出现及消失，三端的 schema OID 在 CREATE、GRANT、REVOKE 之间保持不变。两套参考端同一行的 `xmin` 样本依次为 768、770、771，列描述均为 xid/28、长度 4、来源 2615/-2、typmod -1。AsterSQL 同一行三次均是 NULL，列描述仍为 int8/20、长度 8、来源 0/0、typmod -1。参考端 `COMMENT ON SCHEMA` 更新注释且保留已有 `xmin`，产品语法入口返回 `42601`。
+- **局部替代路径的边界。** 持久 `Namespace` 和传输用的 `PgNamespaceFact` 都没有行版本 XID。稳定 namespace OID 在上述授权变更中不变，全库 schema 版本与 KV TSO 则没有同一目录行的 PG 事务语义。只接 xid 类型或返回有类型 NULL 仍不能通过实际值断言。路线图对 CON-TEMPLATE 明确允许带偏差记录的可空状态提示，DG-SCHEMA 则要求真实 xid。现有权限、预备语句重执行和数据库迁移路径已可复用，缺口在共享事实与对应协议编码。
+
+最小恢复条件是由目录事务和共享元数据主责提供已提交 namespace 行的 xid、事务查询可见的 PG XID，以及对应结果编码。数据库列表的非 owner 夹具可直接用上述显式迁移路径。共享对象注释和未迁移角色策略仍需依照各自能力契约提供来源或由验收方明确允许缺口。若验收方决定采用仅保证全量刷新的兼容模式，需先明确改写 DG-SCHEMA 与辅助事务模板的验收目标，再验证冻结客户端对该模式的行为。
+
+本轮 WIP 在动态槽位 1 执行，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`。使用以下命令，脚本和原始输出保存在 `/tmp/cat14_59_resume.7QS1Wv`。
+
+    bash /tmp/cat14_59_resume.7QS1Wv/stage.sh
+    # 内部 cargo fmt --all 退出 0
+    # 内部 cargo test -p astersql-server --lib pg_client_integration_test::cat14_58 -- --exact --nocapture --test-threads=1 退出 0，既有回归 1 项通过
+    bash /tmp/cat14_59_resume.7QS1Wv/reference.sh /opt/homebrew/opt/postgresql@18/bin 180004
+    bash /tmp/cat14_59_resume.7QS1Wv/reference.sh /Users/Shared/work/dir/data/software/postgresql-18.6-reference/install/bin 180006
+    # 两个参考脚本均退出 0
+    python3 /tmp/cat14_59_resume.7QS1Wv/check.py
+    # 参考端 2 项断言通过，AsterSQL 1 项断言失败，退出 1
+    git diff --check
+    # 退出 0
+
+AsterSQL 日志有 87 条观察，两套参考各有 74 条。复用了前轮的 61 项输入和断言，并分别增加 26、13、13 项观察。退出时已关闭预备语句和临时连接，服务和参考集群已清理，Cargo 槽位已释放且保留缓存。差分失败来自当前实现缺少必需行为，正式 `cat14_59` 和 Ready 检查待共享接口具备后执行。
+
+### 2026-11-09 分布式影响核验
+
+按用户限定，只有不影响分布式行为才实施 XID 接线。基线 `7fd947dc12faeea7504bc480f2d194d821606da1` 新增的 [目录行事务身份](../2026-11-09-postgresql18-目录上游事实/2-目录行事务身份.md) 是上游设计，仍未实现。当前 `pg_locks` 从 `information_schema.tidb_trx` 读取 `RUNTIME_TXN_INFOS`，该表是进程内存且按 Domain 过滤。`txid_current()` 读取原生事务时间戳，`age` 仅用负时间戳排序。任何保持原验收的实现都要有跨 SQL 节点的有序事务身份和活跃状态，并使节点异常退出后的可见状态与事务结果一致。分配或登记额外写入共享 KV、协调节点状态及读取远端活跃事务，均会影响分布式 PG 路径，即使底层 KV 提交与回滚协议可以保留。进程内编号和仅观察本节点活跃事务无法通过跨节点场景。
+
+在隔离 AsterSQL 中以两个 writer 和一个非 owner reader 运行临时线协议探针，冻结请求 6 和 7 分别返回完整原生 TSO 与其取模结果，未读出同一个 PG 事务身份。正式三连接场景更早遇到另一处独立门槛，显式 BEGIN 内 CREATE SCHEMA 在 `pg_session.rs` 被 `0A000` 拒绝，状态从 T 到 E。ROLLBACK 后恢复 I，reader 未见新增行。仅补 `xmin` 结果类型无法让三连接事务场景通过。
+
+验证在临时目录进行，未改生产代码和已注册测试。使用 `bash /tmp/cat14_59_distribution.WEWr4M/stage.sh`，动态槽位 1，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`。`cargo fmt --all` 退出 0，`cargo test -p astersql-server --lib pg_client_integration_test::cat14_58 -- --exact --nocapture --test-threads=1` 退出 0，既有回归 1 项通过，AsterSQL 三连接诊断保留 13 条观察。对该日志检查 CREATE 必须成功并留在 T 的断言实际失败，退出 1。`python3 /tmp/cat14_59_xid_contract.KdyOZu/probe.py` 在 PostgreSQL 18.6 退出 0，通过同一事务创建、跨连接可见性、提交顺序、活跃最旧 XID 与回滚断言。`git diff --check` 退出 0。槽位已释放并保留缓存。未执行 RealTiKV 多节点回归。
+
+最小恢复条件是已有共享层交付可复用的集群 PG XID 和事务化 schema 写入，或明确允许新增 PG 专用的跨节点事务协调并纳入多节点验证。应在两个 SQL 节点共用 TiKV 的环境复用三连接断言，验证节点重启或断连清理、较新事务先提交、目录行原子发布，以及原 MySQL 和非 PG KV 路径的隔离。共享能力具备前保持 `状态：已阻塞`，保留任务文件。
