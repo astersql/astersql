@@ -37,7 +37,7 @@
 
 目录行使用 `Vec<Value>`，每个关系占 25 个固定槽，连接时直接拼接，因此 `column` 的槽位计算是整个执行器的重要不变量。provider 与 CTE 行以 `Arc<Vec<Vec<Value>>>` 缓存；缓存只存在于单次 `Execution`，不会跨查询共享。
 
-`Execution.snapshot` 是一次执行唯一的 schema 视图；`database` 同样只获取一次。`pg_class`、`pg_attribute`、`pg_index`、regclass 显示和定义反解都应使用这组一致数据。当前用户、事务列表和当前 TSO 则通过 `TiDBContext` 的受控查询或身份接口获取：`mysql.user` 映射 `pg_user`，`information_schema.tidb_trx` 映射 `pg_locks.transactionid`，`@@tidb_current_ts` 支撑 `txid_current()`。
+`Execution.snapshot` 是一次执行唯一的 schema 视图；`database` 同样只获取一次。`pg_class`、`pg_attribute`、`pg_index`、regclass 显示和定义反解都应使用这组一致数据。当前用户、事务列表和 PG 事务身份则通过 `TiDBContext` 的受控查询或身份接口获取：`mysql.user` 映射 `pg_user`，`information_schema.tidb_trx` 映射 `pg_locks.transactionid`，`TiDBContext::pg_transaction_xid` 支撑 `txid_current()`，一次 Execution 缓存同一个身份；显式事务在会话中继续复用，号码由独立 KV 事务持久分配。
 
 OID 身份由 `pg_oid` 统一生成；`namespace_oid`、`table_oid`、`index_oid` 与 `SYSTEM_RELATIONS` 保证 provider、regclass 和定义查询指向同一对象。`COLUMN_TYPES` 只登记当前可可靠映射的内建类型。FDW、策略等尚无安装能力的 provider 保留列类型并返回空行；触发器读取须先核实当前库无FK，否则因缺PG内部trigger/function身份返回0A000。rewrite读取须先核实当前库无视图，否则因缺规则身份/定义返回0A000；PG collation/operator family等其他缺口沿各自任务处理。
 

@@ -1056,6 +1056,7 @@ impl ConcreteSession {
             let mut state = self.state.borrow_mut();
             let transaction = state.transaction.take();
             state.pg_transaction_time = None;
+            state.pg_xid = None;
             state.pg_interval_settings.finish(commit);
             state.pg_lc_time.finish(commit);
             for locale in &mut state.pg_numeric_locales {
@@ -1534,6 +1535,7 @@ impl ConcreteSession {
         for locale in &mut state.pg_numeric_locales {
             locale.begin();
         }
+        state.pg_xid = None;
         state.transaction = Some(transaction);
         state.transaction_info_schema = Some(transaction_info_schema);
         self.transaction_mdl.clear();

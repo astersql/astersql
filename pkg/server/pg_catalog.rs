@@ -187,6 +187,7 @@ struct Execution<'a> {
     role_facts: std::cell::RefCell<Option<Vec<astersql_session::runtime::PgRoleFact>>>,
     type_namespaces: std::cell::RefCell<Option<Vec<astersql_session::runtime::PgNamespaceFact>>>,
     session_identity: std::cell::RefCell<Option<(String, String)>>,
+    pg_xid: std::cell::Cell<Option<u32>>,
     providers: std::cell::RefCell<std::collections::HashMap<String, CatalogRows>>,
     index_entry_counts:
         std::cell::RefCell<std::collections::HashMap<i64, std::collections::BTreeMap<i64, u64>>>,
@@ -2742,6 +2743,7 @@ impl CatalogQuery {
             role_facts: Default::default(),
             type_namespaces: Default::default(),
             session_identity: Default::default(),
+            pg_xid: Default::default(),
             providers: Default::default(),
             index_entry_counts: Default::default(),
             ctes: Default::default(),
@@ -6226,33 +6228,15 @@ impl CatalogQuery {
                 }
                 "pg_is_in_recovery" => Value::Text("false".into()),
                 "txid_current" => {
-                    let results = execution.context.execute_query(
-                        "SELECT @@tidb_current_ts",
-                        false,
-                        execution.cancel,
-                    )?;
-                    match results
-                        .first()
-                        .and_then(|r| r.rows.first())
-                        .and_then(|r| r.first())
-                    {
-                        Some(Value::Text(ts)) => Value::Signed(ts.parse().map_err(|_| {
-                            ConnError::Session("invalid native transaction timestamp".into())
-                        })?),
-                        Some(Value::Unsigned(ts)) => {
-                            Value::Signed(i64::try_from(*ts).map_err(|_| {
-                                ConnError::Session(
-                                    "native transaction timestamp exceeds bigint".into(),
-                                )
-                            })?)
+                    let xid = match execution.pg_xid.get() {
+                        Some(xid) => xid,
+                        None => {
+                            let xid = execution.context.pg_transaction_xid()?;
+                            execution.pg_xid.set(Some(xid));
+                            xid
                         }
-                        Some(Value::Signed(ts)) => Value::Signed(*ts),
-                        _ => {
-                            return Err(ConnError::Session(
-                                "missing native transaction timestamp".into(),
-                            ));
-                        }
-                    }
+                    };
+                    Value::Signed(i64::from(xid))
                 }
                 "chr" => match evaluate(&args[0])? {
                     Value::Null => Value::Null,

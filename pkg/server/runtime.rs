@@ -872,6 +872,9 @@ pub(crate) enum SessionRequest {
     CatalogSchemaSnapshot {
         response: mpsc::SyncSender<astersql_infoschema::SchemaRef>,
     },
+    PgTransactionXid {
+        response: mpsc::SyncSender<ConnResult<u32>>,
+    },
     PgSequence {
         command: astersql_session::runtime::PgSequenceCommand,
         response: mpsc::SyncSender<ConnResult<Option<i64>>>,
@@ -1130,6 +1133,9 @@ fn run_session_worker(
                     )
                     .map_err(session_protocol_error);
                 let _ = response.send(result);
+            }
+            SessionRequest::PgTransactionXid { response } => {
+                let _ = response.send(session.pg_transaction_xid().map_err(session_protocol_error));
             }
             SessionRequest::PgSequence { command, response } => {
                 let _ = response.send(
@@ -2373,6 +2379,11 @@ impl TiDBContext for ConcreteTiDBContext {
             })
             .and_then(|_| rx.recv().map_err(packet_error)?),
         )
+    }
+    fn pg_transaction_xid(&self) -> ConnResult<u32> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgTransactionXid { response: tx })?;
+        rx.recv().map_err(packet_error)?
     }
     fn pg_sequence(
         &self,

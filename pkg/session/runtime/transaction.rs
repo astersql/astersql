@@ -272,3 +272,92 @@ pub(super) fn runtime_txn_scope(labels: &HashMap<String, String>) -> String {
         .cloned()
         .unwrap_or_else(|| "global".to_owned())
 }
+
+const PG_XID_COUNTER: &[u8] = b"PgTransactionID";
+const PG_XID_EXHAUSTED: &str = "PostgreSQL transaction identity exhausted";
+
+fn read_pg_xid_counter(
+    txn: &dyn kv::Transaction,
+    ctx: &kv::Context,
+) -> Result<u32, kv::errors::SharedError> {
+    let key = astersql_meta::transaction_meta_string_key(PG_XID_COUNTER);
+    match txn.Get(ctx, key, &[]) {
+        Ok(value) => std::str::from_utf8(&value.Value)
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value >= 3)
+            .ok_or_else(|| kv::errors::New("invalid PostgreSQL transaction identity counter")),
+        Err(error) if kv::IsErrNotFound(&error) => Ok(2),
+        Err(error) => Err(error),
+    }
+}
+
+impl ConcreteSession {
+    /// Reserve one cluster-wide PG XID in its own committed KV transaction.
+    /// Rollback of the caller cannot recycle an identity already exposed to SQL.
+    /// No block reservation or wraparound is allowed without catalog freezing.
+    pub fn pg_allocate_xid(&self) -> SessionResult<u32> {
+        let ctx = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+        let mut allocated = None;
+        self.domain
+            .storage_handle()
+            .with_storage(|store| {
+                kv::RunInNewTxn(&ctx, store, true, |ctx, txn| {
+                    let next = read_pg_xid_counter(txn, ctx)?
+                        .checked_add(1)
+                        .ok_or_else(|| kv::errors::New(PG_XID_EXHAUSTED))?;
+                    txn.Set(
+                        astersql_meta::transaction_meta_string_key(PG_XID_COUNTER),
+                        next.to_string().into_bytes(),
+                    )?;
+                    allocated = Some(next);
+                    Ok(())
+                })
+            })
+            .map_err(|error| {
+                if error.to_string() == PG_XID_EXHAUSTED {
+                    super::pg_schema::namespace_error("54000", PG_XID_EXHAUSTED)
+                } else {
+                    session_error("allocate PostgreSQL transaction identity", error)
+                }
+            })?;
+        allocated.ok_or_else(|| SessionError::new("PostgreSQL identity allocation made no attempt"))
+    }
+
+    /// Read the last committed allocation (2 before the first normal PG XID).
+    /// Use a fresh KV transaction so this also works inside an older SQL snapshot.
+    pub fn pg_xid_current_count(&self) -> SessionResult<u32> {
+        self.domain
+            .storage_handle()
+            .with_storage(|store| {
+                let mut txn = store.Begin(&[])?;
+                let result = read_pg_xid_counter(txn.as_ref(), &kv::Context::default());
+                let rollback = txn.Rollback();
+                let count = result?;
+                rollback?;
+                Ok(count)
+            })
+            .map_err(|error: kv::errors::SharedError| {
+                session_error("read PostgreSQL transaction identity counter", error)
+            })
+    }
+
+    /// Inspect the current explicit transaction without allocating an identity.
+    pub fn pg_current_xid(&self) -> Option<u32> {
+        self.state.borrow().pg_xid
+    }
+
+    /// Lazily assign the identity shared by all requests in an explicit transaction.
+    /// An implicit caller retains the returned identity for its statement execution.
+    pub fn pg_transaction_xid(&self) -> SessionResult<u32> {
+        if let Some(xid) = self.pg_current_xid() {
+            return Ok(xid);
+        }
+        let xid = self.pg_allocate_xid()?;
+        let mut state = self.state.borrow_mut();
+        if state.transaction.is_some() {
+            state.pg_xid = Some(xid);
+        }
+        Ok(xid)
+    }
+}

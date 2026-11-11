@@ -2277,3 +2277,257 @@ fn pg12_mysql_ddl_coexist() {
     assert!(TcpStream::connect(mysql_addr).is_err());
     assert!(TcpStream::connect(pg_addr).is_err());
 }
+
+#[test]
+fn cat14_59_xid_lifecycle() {
+    struct RuntimeGuard(Arc<PgService>, Arc<astersql_domain::Domain>);
+    impl Drop for RuntimeGuard {
+        fn drop(&mut self) {
+            self.0.close();
+            self.1.close();
+        }
+    }
+    fn xid(socket: &mut TcpStream) -> u64 {
+        let messages = query(
+            socket,
+            "SELECT pg_catalog.txid_current(), pg_catalog.txid_current()",
+        );
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
+        let row = &messages.iter().find(|m| m.0 == b'D').unwrap().1;
+        let mut pos = 2;
+        let mut values = Vec::new();
+        for _ in 0..2 {
+            let len = i32::from_be_bytes(row[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            values.push(
+                std::str::from_utf8(&row[pos..pos + len])
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap(),
+            );
+            pos += len;
+        }
+        assert_eq!(
+            values[0], values[1],
+            "one logical transaction must have one identity"
+        );
+        assert!(
+            (3..=u32::MAX as u64).contains(&values[0]),
+            "PG XID must be independent of native TSO: {values:?}"
+        );
+        values[0]
+    }
+    let (service, addr, domain) = start_with_domain();
+    let _runtime = RuntimeGuard(service.clone(), domain.clone());
+    let observer = astersql_session::runtime::ConcreteSession::new_with_dialect(
+        domain.clone(),
+        astersql_parser_ast::SqlDialect::PostgreSQL,
+    );
+    assert_eq!(observer.pg_current_xid(), None);
+    assert_eq!(observer.pg_xid_current_count().unwrap(), 2);
+    observer.execute("BEGIN").unwrap();
+    observer.execute("SELECT 1").unwrap();
+    assert_eq!(
+        observer.pg_current_xid(),
+        None,
+        "BEGIN and ordinary reads allocate no PG identity"
+    );
+    observer.execute("ROLLBACK").unwrap();
+    assert_eq!(observer.pg_xid_current_count().unwrap(), 2);
+    drop(observer);
+    let mut first = connect(addr);
+    let mut second = connect(addr);
+    let implicit = xid(&mut first);
+    assert_eq!(xid(&mut first), implicit + 1);
+    query(&mut first, "BEGIN");
+    let older = xid(&mut first);
+    assert_eq!(xid(&mut first), older);
+    let capture: serde_json::Value =
+        serde_json::from_str(include_str!("testdata/cat14_58/requests.json")).unwrap();
+    let sql = capture["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["number"] == 7)
+        .unwrap()["sql"]
+        .as_str()
+        .unwrap();
+    let frozen = query(&mut first, sql);
+    let row = &frozen
+        .iter()
+        .find(|m| m.0 == b'D')
+        .expect("frozen DataGrip txid template returns a row")
+        .1;
+    assert_eq!(&row[6..], older.to_string().as_bytes());
+    query(&mut second, "BEGIN");
+    let newer = xid(&mut second);
+    assert_eq!(newer, older + 1);
+    query(&mut second, "COMMIT");
+    assert_eq!(
+        xid(&mut first),
+        older,
+        "commit order cannot change allocation order"
+    );
+    let error = query(&mut first, "SELECT * FROM public.cat14_59_missing");
+    assert_eq!(error.last(), Some(&(b'Z', b"E".to_vec())));
+    let blocked = query(&mut first, "SELECT pg_catalog.txid_current()");
+    assert_eq!(error_state(&blocked[0].1), Some("25P02"));
+    query(&mut first, "ROLLBACK");
+    assert_eq!(
+        xid(&mut first),
+        newer + 1,
+        "rollback cannot recycle an exposed XID"
+    );
+    query(&mut first, "BEGIN");
+    let disconnected = xid(&mut first);
+    drop(first);
+    let mut reconnected = connect(addr);
+    assert_eq!(xid(&mut reconnected), disconnected + 1);
+    drop(reconnected);
+    drop(second);
+    service.close();
+    // Reload Domain and SQL workers over the same storage handle: no process-local allocator.
+    let storage = domain.storage_handle();
+    domain.close();
+    let domain = Arc::new(astersql_domain::Domain::new_with_storage_handle(
+        storage,
+        Arc::new(astersql_domain::KvInfoSchemaLoader::new()),
+        astersql_domain::DomainConfig::default(),
+    ));
+    domain.reload().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let restarted = PgService::start(
+        listener,
+        driver,
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let _restarted_runtime = RuntimeGuard(restarted.clone(), domain.clone());
+    let mut socket = connect(addr);
+    let after_restart = xid(&mut socket);
+    assert_eq!(after_restart, disconnected + 2);
+    eprintln!(
+        "XID lifecycle: implicit={implicit}, older={older}, newer={newer}, disconnected={disconnected}, restarted={after_restart}; failed transaction SQLSTATE=25P02"
+    );
+    // Existing internal-transaction failpoint: failed allocation is not published;
+    // a retry must reread durable state rather than reuse a tentative result.
+    let allocator = astersql_session::runtime::ConcreteSession::new_with_dialect(
+        domain.clone(),
+        astersql_parser_ast::SqlDialect::PostgreSQL,
+    );
+    let fault =
+        astersql_testkit_testfailpoint::enable("mockCommitErrorInNewTxn", "return(no_retry)");
+    let failure = allocator.pg_allocate_xid().unwrap_err();
+    assert!(
+        failure.to_string().contains("mock commit error"),
+        "{failure}"
+    );
+    drop(fault);
+    assert_eq!(
+        allocator.pg_xid_current_count().unwrap() as u64,
+        after_restart
+    );
+    let retry =
+        astersql_testkit_testfailpoint::enable("mockCommitErrorInNewTxn", "return(retry_once)");
+    assert_eq!(
+        allocator.pg_allocate_xid().unwrap() as u64,
+        after_restart + 1
+    );
+    drop(retry);
+    assert_eq!(
+        allocator.pg_xid_current_count().unwrap() as u64,
+        after_restart + 1
+    );
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut socket = connect(addr);
+                barrier.wait();
+                (0..8).map(|_| xid(&mut socket)).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    barrier.wait();
+    let mut ids: Vec<_> = workers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        ((after_restart + 2)..(after_restart + 18)).collect::<Vec<_>>()
+    );
+    allocator.execute("BEGIN").unwrap();
+    assert_eq!(allocator.pg_current_xid(), None);
+    let current = allocator.pg_transaction_xid().unwrap();
+    assert_eq!(allocator.pg_current_xid(), Some(current));
+    assert_eq!(allocator.pg_transaction_xid().unwrap(), current);
+    allocator.execute("COMMIT").unwrap();
+    assert_eq!(allocator.pg_current_xid(), None);
+    allocator.execute("BEGIN").unwrap();
+    assert_eq!(allocator.pg_transaction_xid().unwrap(), current + 1);
+    allocator.execute("ROLLBACK").unwrap();
+    assert_eq!(allocator.pg_current_xid(), None);
+    allocator.execute("BEGIN").unwrap();
+    let failed_commit_xid = allocator.pg_transaction_xid().unwrap();
+    allocator.InjectNextDmlCommitError("cat14_59 deterministic commit failure");
+    let commit_error = allocator
+        .execute("COMMIT")
+        .err()
+        .expect("injected commit must fail");
+    assert!(
+        commit_error
+            .to_string()
+            .contains("cat14_59 deterministic commit failure")
+    );
+    assert_eq!(
+        allocator.pg_current_xid(),
+        None,
+        "a failed commit also clears the current identity"
+    );
+    assert_eq!(allocator.pg_xid_current_count().unwrap(), failed_commit_xid);
+    allocator.execute("BEGIN").unwrap();
+    assert_eq!(
+        allocator.pg_transaction_xid().unwrap(),
+        failed_commit_xid + 1
+    );
+    allocator.execute("ROLLBACK").unwrap();
+    drop(allocator);
+    // Seed the final available number; no wraparound or metadata writes on exhaustion.
+    let key = astersql_meta::transaction_meta_string_key(b"PgTransactionID");
+    domain.storage_handle().with_storage(|store| {
+        let mut txn = store.Begin(&[]).unwrap();
+        txn.Set(key.clone(), (u32::MAX - 1).to_string().into_bytes())
+            .unwrap();
+        txn.Commit(&astersql_kv::Context::default()).unwrap();
+    });
+    assert_eq!(xid(&mut socket), u32::MAX as u64);
+    let before = domain.info_schema().SchemaMetaVersion();
+    let exhausted = query(&mut socket, "SELECT pg_catalog.txid_current()");
+    assert_eq!(error_state(&exhausted[0].1), Some("54000"), "{exhausted:?}");
+    assert_eq!(domain.info_schema().SchemaMetaVersion(), before);
+    domain.storage_handle().with_storage(|store| {
+        let mut txn = store.Begin(&[]).unwrap();
+        assert_eq!(
+            txn.Get(&astersql_kv::Context::default(), key, &[])
+                .unwrap()
+                .Value,
+            u32::MAX.to_string().as_bytes()
+        );
+        txn.Rollback().unwrap();
+    });
+    eprintln!(
+        "retry/no_retry, failed user commit, 16 concurrent allocations, Domain reload and exhausted SQLSTATE=54000 verified"
+    );
+    drop(socket);
+    restarted.close();
+    domain.close();
+}

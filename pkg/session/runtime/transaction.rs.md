@@ -114,3 +114,9 @@
 - 更改事务条目默认限制或作用域推导时，同步核对 Go `pkg/config/config.go`、Rust 的全局/会话覆盖路径及 `kv::TxnScope` 设置，避免配置展示值和执行值分离。
 
 建议直接测试目标是 `pkg/session/runtime/transaction_test.rs`；跨流程回归应扩展相应的独立 `control`/正常 DDL/系统查询测试文件。当前直接测试只覆盖死锁历史容量及完整事件保留，其他关键不变量需要在相关运行时测试中补充时保持聚焦。
+
+## PostgreSQL 事务身份
+
+`ConcreteSession::pg_allocate_xid` 复用 `kv::RunInNewTxn`，在独立提交的 `transaction_meta_string_key(b"PgTransactionID")` 中逐号预留 3 至 u32::MAX。只在提交成功后返回；用户事务回滚不能回收号码。KV 可重试错误由现有重试器重读并重试，耗尽返回 SQLSTATE 54000，禁止回绕。每次首次分配新增一次独立 KV 事务（开始、点读、写入、提交）；显式事务及单次目录 Execution 内的重复调用不新增分配请求。
+
+`pg_xid_current_count` 在新 KV 事务中读取已提交计数（尚未分配时为 2）；`pg_current_xid` 无副作用地返回显式事务的可选身份；`pg_transaction_xid` 按需分配并在 SessionState.pg_xid 缓存。control.rs 的事务结束路径在提交尝试前清空缓存，成功、回滚和失败提交均不会泄漏到下一事务。隐式请求由目录 Execution 缓存返回值。目录写入批次应复用同一个会话接口，不能另建分配器。原生 TSO、MySQL 事务及活跃事务探针保持原有实现。
