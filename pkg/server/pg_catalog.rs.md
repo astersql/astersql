@@ -233,3 +233,7 @@ pg_locks.transactionid 使用真实 PG XID（xid/28），从 Domain 汇总本地
 pg_shdescription 消费显式持久的数据库注释，classoid=1262；pg_description 在既有关系/列/索引/序列来源上合并 namespace 注释，classoid=2615、objsubid=0。对象使用既有 OID 编码，先按活跃原生身份过滤，故重名重建不会复用旧注释；shobj_description/obj_description 在既有目录执行链自动消费同一提供器。
 
 pg_language 增加 lanowner/lanacl 投影。只有持久 internal 注册已知时，默认 ACL 才输出 aclitem[]/1034 的 SQL NULL；旧注册缺字段依旧 0A000，不用目录表 SELECT ACL 或调用者身份替代。无真实 tablespace 的 xmin 请求仍拒绝，不构造 pg_default/pg_global。其他既有角色/成员来源描述差异保留，不声称完整 PG 系统目录等价。
+
+## 2026-11-12 DataGrip namespace 版本类型发现
+
+`COLUMN_TYPES` 登记 xid/28 与对应数组身份 _xid/1011，供原始 pgJDBC OID 28 类型查询识别 DG-SCHEMA 的 state_number。类型输入身份分别为 50/750，scalar 长度4、by-value，数组元素28、长度-1、by-reference；这些常量逐项对照 PostgreSQL 18.4/18.6 实例。复用现有 pg_type 提供器、内建类型身份和既有 xid 结果编码，不新增 XID 分配、数组 codec 或事务路径。聚焦回归 `pg_datagrip_test::cat14_59` 同时覆盖原始类型发现与两条类型事实的文本/二进制结果。

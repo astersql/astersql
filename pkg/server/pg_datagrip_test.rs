@@ -1113,3 +1113,52 @@ fn cat14_59_database_facts() {
         "database and auxiliary facts must satisfy their original requests"
     );
 }
+
+#[test]
+fn cat14_59() {
+    use crate::pg_conn::PgService;
+    use crate::runtime::CanonicalConnectionDomain;
+    use std::sync::Arc;
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native
+        .execute("CREATE DATABASE cat14_59_refresh_boot")
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let result = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/cat14_59/refresh.py"
+        ))
+        .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
+        .status();
+    service.close();
+    let cleanup = [
+        "DROP DATABASE IF EXISTS cat14_59_added",
+        "DROP DATABASE IF EXISTS cat14_59_refresh",
+        "DROP DATABASE IF EXISTS cat14_59_refresh_boot",
+        "DROP USER IF EXISTS 'cat14_59_refresh_reader'@'%'",
+        "DROP USER IF EXISTS 'cat14_59_refresh_group'@'%'",
+    ]
+    .map(|sql| native.execute(sql));
+    domain.close();
+    for result in cleanup {
+        result.unwrap();
+    }
+    assert!(std::net::TcpStream::connect(address).is_err());
+    assert!(
+        result.unwrap().success(),
+        "original DataGrip database/schema refresh contract"
+    );
+}
