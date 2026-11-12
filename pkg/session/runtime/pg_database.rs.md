@@ -48,3 +48,9 @@ validate_database_acl开放到同级runtime模块供虚拟目录ACL复用，不�
 ## 2026-11-07 任务29外部对象空关系
 
 既有DROP ROLE依赖扫描读取当前活跃数据库对应的foreign_catalog_acls，拒绝删除仍作grantor/grantee的角色（2BP01），保留KV错误。回归cat14_29分别验证三个目录的group依赖；不引入FDW对象owner生命周期。
+
+## 2026-11-12 显式 bootstrap 与历史数据库 ACL 声明
+
+`PgRoleCommand::DeclareBootstrap` 只由管理员显式调用，为尚无属性的 root 保存已批准的开发管理员声明：LOGIN/SUPERUSER/CREATEDB/CREATEROLE/INHERIT，NOREPLICATION/NOBYPASSRLS，连接上限 -1。身份与成员边保持，已有声明不覆盖，原生过期状态仍由已有事实门禁处理；普通认证和读取不迁移。
+
+`PgDatabaseCommand::AdoptAcl` 只由 root 按数据库显式执行。在原 owner/CONNECT 元数据事务中，仅对 ACL 缺失记录保存 owner 全部普通权限、已知 PUBLIC/角色 CONNECT，各 grant option 为 0，默认标记为 false。不推断旧 TEMP/CREATE，不影响 MySQL 权限；已有完整 ACL 和后续授权保持。身份、权限位与授权者仍经原校验，失败不发布部分记录。

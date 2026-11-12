@@ -1067,3 +1067,49 @@ fn pg_datagrip_function_acl_row_width() {
     drop(context);
     domain.close();
 }
+
+#[test]
+fn cat14_59_database_facts() {
+    use crate::pg_conn::PgService;
+    use crate::runtime::CanonicalConnectionDomain;
+    use std::sync::Arc;
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    native
+        .execute("CREATE DATABASE cat14_59_facts_boot")
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let result = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/cat14_59/database_facts.py"
+        ))
+        .args(["127.0.0.1", &address.port().to_string()])
+        .status();
+    service.close();
+    for sql in [
+        "DROP DATABASE IF EXISTS cat14_59_facts",
+        "DROP DATABASE IF EXISTS cat14_59_facts_boot",
+        "DROP DATABASE IF EXISTS cat14_59_facts_added",
+        "DROP USER IF EXISTS 'cat14_59_facts_reader'@'%'",
+        "DROP USER IF EXISTS 'cat14_59_facts_group'@'%'",
+    ] {
+        native.execute(sql).unwrap();
+    }
+    domain.close();
+    assert!(std::net::TcpStream::connect(address).is_err());
+    assert!(
+        result.unwrap().success(),
+        "database and auxiliary facts must satisfy their original requests"
+    );
+}

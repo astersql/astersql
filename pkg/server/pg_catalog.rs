@@ -4328,10 +4328,22 @@ impl CatalogQuery {
                     row
                 })
                 .collect(),
-            "pg_language" => vec![vec![
-                Value::Signed(INTERNAL_LANGUAGE_OID),
-                Value::Text("internal".into()),
-            ]],
+            "pg_language" => {
+                let owner = context
+                    .pg_namespace_facts()
+                    .transpose()?
+                    .into_iter()
+                    .flatten()
+                    .find_map(|f| f.standard)
+                    .and_then(|s| s.internal_language_owner);
+                vec![vec![
+                    Value::Signed(INTERNAL_LANGUAGE_OID),
+                    Value::Text("internal".into()),
+                    owner.map_or(Value::Null, Value::Signed),
+                    Value::Null,
+                    Value::Signed(i64::from(owner.is_some())),
+                ]]
+            }
             "pg_index" | "pg_indexes" | "pg_constraint" => index_constraint_rows(
                 name,
                 snapshot
@@ -4386,9 +4398,8 @@ impl CatalogQuery {
                         .into_iter()
                         .map(|f| (f.id, f))
                         .collect::<std::collections::BTreeMap<_, _>>();
-                    // Native schema metadata has no shared-description rows. A
-                    // LEFT JOIN to this empty relation keeps every schema and
-                    // gives all right-side fields NULL, regardless of its predicate.
+                    // Enumerate every real database independently of CONNECT;
+                    // shared descriptions are joined by the catalog evaluator.
                     schemas
                         .into_iter()
                         // Serving DDL reloads register native memory-only system
@@ -4450,17 +4461,23 @@ impl CatalogQuery {
                         .collect::<ConnResult<Vec<_>>>()?
                 }
             }
-            // Native databases have no shared comment source. Table, column,
-            // index and sequence comments are projected separately below.
-            "pg_shdescription" => Vec::new(),
-            "pg_description" | "pg_sequence" => native_metadata_rows(
-                name,
-                snapshot
-                    .ok_or_else(|| ConnError::Session("schema snapshot is unavailable".into()))?
-                    .as_ref(),
-                database,
-                cancel,
-            )?,
+            // Shared database and local namespace comments retain their real
+            // object classes; native relation comments remain in the local provider.
+            "pg_shdescription" => catalog_object_comments(context, database, true)?,
+            "pg_description" | "pg_sequence" => {
+                let mut rows = native_metadata_rows(
+                    name,
+                    snapshot
+                        .ok_or_else(|| ConnError::Session("schema snapshot is unavailable".into()))?
+                        .as_ref(),
+                    database,
+                    cancel,
+                )?;
+                if name == "pg_description" {
+                    rows.extend(catalog_object_comments(context, database, false)?);
+                }
+                rows
+            }
             // The shared model/native grammar has no RLS or policy objects;
             // SessionQuery rejects POLICY and every RLS state mutation before
             // publication. Thus this absence is an execution capability, not an
@@ -4707,6 +4724,17 @@ impl CatalogQuery {
                 {
                     return Err(database_identity_unavailable(
                         "PostgreSQL column collation is unavailable",
+                    ));
+                }
+                if self
+                    .relations()
+                    .nth(slot / CATALOG_ROW_WIDTH)
+                    .is_some_and(|r| r.name == "pg_language")
+                    && matches!(local, 2 | 3)
+                    && row[base + 4] != Value::Signed(1)
+                {
+                    return Err(database_identity_unavailable(
+                        "internal language ACL registration is unavailable",
                     ));
                 }
                 if let Some(relation) = self.relations().nth(slot / CATALOG_ROW_WIDTH) {
@@ -7881,7 +7909,58 @@ pub(crate) fn class_rows(
     Ok(rows)
 }
 
-// Both providers read the execution snapshot and share pg_class identities.
+/// Project only live object identities, with the actual description class.
+fn catalog_object_comments(
+    context: &dyn TiDBContext,
+    database: &str,
+    shared: bool,
+) -> ConnResult<Vec<Vec<Value>>> {
+    let facts = context
+        .pg_namespace_facts()
+        .transpose()?
+        .unwrap_or_default();
+    let Some(standard) = facts.iter().find_map(|f| f.standard.as_ref()) else {
+        return Ok(Vec::new());
+    };
+    let snapshot = context
+        .schema_snapshot()
+        .ok_or_else(|| ConnError::Session("schema snapshot is unavailable".into()))?;
+    let mut rows = Vec::new();
+    let mut push = |oid, class, text: &str| {
+        let mut row = vec![Value::Null; 10];
+        row[2] = Value::Text(text.into());
+        row[6] = Value::Signed(oid);
+        row[7] = Value::Signed(class);
+        row[9] = Value::Signed(0);
+        rows.push(row);
+    };
+    if shared {
+        for db in snapshot.AllSchemas() {
+            if let Some(comment) = standard.database_comments.get(&db.id) {
+                push(namespace_oid(db.id)?, 1262, comment);
+            }
+        }
+    } else if let Some(db) = snapshot.SchemaByName(&astersql_infoschema::CiString::new(database)) {
+        if let Some(comments) = standard.namespace_comments.get(&db.id) {
+            for ns in &facts {
+                if let Some(comment) = comments.get(&ns.id) {
+                    push(
+                        if ns.name == "pg_catalog" {
+                            11
+                        } else {
+                            namespace_oid(ns.id)?
+                        },
+                        2615,
+                        comment,
+                    );
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+// Both native providers read the execution snapshot and share pg_class identities.
 fn native_metadata_rows(
     name: &str,
     snapshot: &dyn astersql_infoschema::InfoSchema,
@@ -8533,6 +8612,8 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_proc", "pronargdefaults") => (26, 2),
         ("pg_language", "oid") => (0, oid),
         ("pg_language", "lanname") => (1, crate::pg_result::CatalogColumnType::Name as u8),
+        ("pg_language", "lanowner") => (2, oid),
+        ("pg_language", "lanacl") => (3, crate::pg_result::CatalogColumnType::AclArray as u8),
         ("pg_index", "indexrelid") => (0, oid),
         ("pg_index", "indrelid") => (1, oid),
         ("pg_index", "indnatts") => (2, 2),

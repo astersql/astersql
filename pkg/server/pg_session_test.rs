@@ -212,10 +212,20 @@ fn pg13_037_constraint_utility_boundaries() {
 
 #[test]
 fn cat14_06_shared_comment_gate() {
-    for target in ["DATABASE comment_db", "ROLE root", "TABLESPACE pg_default"] {
+    for target in ["ROLE root", "TABLESPACE pg_default"] {
         for value in ["'库 中文'", "''", "NULL"] {
             let sql = format!("/* gate */ COMMENT ON {target} IS {value};");
             assert_eq!(SessionQuery::parse(&sql).unwrap_err().0, "0A000", "{sql}");
+        }
+    }
+    for target in ["DATABASE comment_db", "SCHEMA public"] {
+        for value in ["'库 中文'", "''", "NULL"] {
+            assert!(matches!(
+                SessionQuery::parse(&format!("COMMENT ON {target} IS {value}")),
+                Ok(Some(SessionQuery::SchemaUtility(
+                    astersql_session::runtime::PgSchemaCommand::CatalogComment { .. }
+                )))
+            ));
         }
     }
     assert!(
@@ -434,5 +444,27 @@ fn cat14_31_trigger_parser() {
         "GRANT TRIGGER ON public.t TO reader",
     ] {
         assert!(SessionQuery::parse(sql).is_ok(), "{sql}");
+    }
+}
+
+#[test]
+fn cat14_59_language_policy_boundary() {
+    for sql in [
+        "CREATE LANGUAGE sql",
+        "ALTER LANGUAGE internal RENAME TO other",
+        "GRANT USAGE ON LANGUAGE internal TO reader",
+        "REVOKE ALL ON LANGUAGE internal FROM PUBLIC",
+    ] {
+        assert_eq!(SessionQuery::parse(sql).unwrap_err().0, "0A000", "{sql}");
+    }
+    assert!(matches!(
+        SessionQuery::parse("ALTER LANGUAGE internal OWNER TO root"),
+        Ok(Some(SessionQuery::SchemaUtility(_)))
+    ));
+    for sql in [
+        "ALTER ROLE root SET astersql.bootstrap_policy TO 'unsupported'",
+        "ALTER DATABASE test SET astersql.legacy_acl_policy TO 'default_public'",
+    ] {
+        assert_eq!(SessionQuery::parse(sql).unwrap_err().0, "0A000", "{sql}");
     }
 }

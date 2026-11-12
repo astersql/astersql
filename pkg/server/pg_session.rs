@@ -193,6 +193,8 @@ impl PgSession {
                     | "DROP SCHEMA"
                     | "GRANT"
                     | "REVOKE"
+                    | "ALTER ROLE"
+                    | "ALTER LANGUAGE"
                     | "ALTER FUNCTION"
                     | "ALTER SCHEMA"
                     | "ALTER TABLE"
@@ -531,6 +533,7 @@ impl SessionQuery {
             }
             Self::RoleUtility(command) => {
                 match command {
+                    astersql_session::runtime::PgRoleCommand::DeclareBootstrap => "ALTER ROLE",
                     astersql_session::runtime::PgRoleCommand::Create { .. } => "CREATE ROLE",
                     astersql_session::runtime::PgRoleCommand::Drop { .. } => "DROP ROLE",
                     astersql_session::runtime::PgRoleCommand::Membership { grant, .. } => {
@@ -539,7 +542,8 @@ impl SessionQuery {
                 }
             }
             Self::DatabaseUtility(command) => match command {
-                astersql_session::runtime::PgDatabaseCommand::Owner { .. }
+                astersql_session::runtime::PgDatabaseCommand::AdoptAcl { .. }
+                | astersql_session::runtime::PgDatabaseCommand::Owner { .. }
                 | astersql_session::runtime::PgDatabaseCommand::Policy { .. } => "ALTER DATABASE",
                 astersql_session::runtime::PgDatabaseCommand::Privileges {
                     grant: true, ..
@@ -555,6 +559,10 @@ impl SessionQuery {
                 }
             },
             Self::SchemaUtility(command) => match command {
+                astersql_session::runtime::PgSchemaCommand::CatalogComment { .. } => "COMMENT",
+                astersql_session::runtime::PgSchemaCommand::InternalLanguage { .. } => {
+                    "ALTER LANGUAGE"
+                }
                 astersql_session::runtime::PgSchemaCommand::Create(_)
                 | astersql_session::runtime::PgSchemaCommand::CreateOwned { .. } => "CREATE SCHEMA",
                 astersql_session::runtime::PgSchemaCommand::Drop(_) => "DROP SCHEMA",
@@ -824,11 +832,109 @@ impl SessionQuery {
             return Ok(Some(Self::Sequence(command, name)));
         }
         let word = |token: Option<&Token>, expected: &str| matches!(token,Some(Token::Word(w)) if w==expected);
+        let identifier = |token: &Token| match token {
+            Token::Word(name) | Token::Quoted(name) => Some(name.clone()),
+            _ => None,
+        };
+        // Explicit AsterSQL policy declarations are bounded maintenance operations,
+        // not implicit effects of ordinary OWNER/CONNECT or general role settings.
+        if let [
+            Token::Word(alter),
+            Token::Word(kind),
+            target,
+            Token::Word(set),
+            Token::Word(prefix),
+            Token::Symbol('.'),
+            Token::Word(setting),
+            Token::Word(to),
+            Token::String(value),
+        ] = tokens.as_slice()
+            && alter == "alter"
+            && set == "set"
+            && prefix == "astersql"
+            && to == "to"
+        {
+            let name = identifier(target).ok_or(("42601", "expected policy object".into()))?;
+            if kind == "role" && setting == "bootstrap_policy" {
+                if name != "root" || value != "administrator" {
+                    return Err(("0A000", "unsupported bootstrap policy declaration".into()));
+                }
+                return Ok(Some(Self::RoleUtility(
+                    astersql_session::runtime::PgRoleCommand::DeclareBootstrap,
+                )));
+            }
+            if kind == "database" && setting == "legacy_acl_policy" {
+                if value != "preserve_connect" {
+                    return Err(("0A000", "unsupported legacy ACL policy".into()));
+                }
+                return Ok(Some(Self::DatabaseUtility(PgDatabaseCommand::AdoptAcl {
+                    database: name,
+                })));
+            }
+        }
+        if let [
+            Token::Word(alter),
+            Token::Word(language),
+            name,
+            Token::Word(owner),
+            Token::Word(to),
+            role,
+        ] = tokens.as_slice()
+            && alter == "alter"
+            && language == "language"
+            && owner == "owner"
+            && to == "to"
+        {
+            return Ok(Some(Self::SchemaUtility(
+                PgSchemaCommand::InternalLanguage {
+                    name: identifier(name).ok_or(("42601", "expected language name".into()))?,
+                    owner: identifier(role).ok_or(("42601", "expected language owner".into()))?,
+                },
+            )));
+        }
+        if ((word(tokens.first(), "create")
+            || word(tokens.first(), "alter")
+            || word(tokens.first(), "drop"))
+            && word(tokens.get(1), "language"))
+            || ((word(tokens.first(), "grant") || word(tokens.first(), "revoke"))
+                && tokens
+                    .windows(2)
+                    .any(|w| word(w.first(), "on") && word(w.get(1), "language")))
+        {
+            return Err((
+                "0A000",
+                "user language administration is unsupported".into(),
+            ));
+        }
+        if let [
+            Token::Word(comment),
+            Token::Word(on),
+            Token::Word(kind),
+            name,
+            Token::Word(is),
+            value,
+        ] = tokens.as_slice()
+            && comment == "comment"
+            && on == "on"
+            && is == "is"
+            && matches!(kind.as_str(), "database" | "schema")
+        {
+            let comment = match value {
+                Token::String(s) => Some(s.clone()),
+                Token::Word(s) if s == "null" => None,
+                _ => return Err(("42601", "expected comment string or NULL".into())),
+            };
+            return Ok(Some(Self::SchemaUtility(PgSchemaCommand::CatalogComment {
+                database: kind == "database",
+                name: identifier(name).ok_or(("42601", "expected comment object".into()))?,
+                comment,
+            })));
+        }
         // Shared objects have no durable comment source yet. Refuse before
         // native parsing or writes, including comment removal requests.
         if word(tokens.first(), "comment")
             && word(tokens.get(1), "on")
-            && ["database", "role", "tablespace"]
+            && ["role", "tablespace"]
                 .iter()
                 .any(|target| word(tokens.get(2), target))
         {
@@ -846,10 +952,6 @@ impl SessionQuery {
             return Err(("0A000", "NULLS NOT DISTINCT keys are not supported".into()));
         }
         use astersql_session::runtime::PgSchemaCommand;
-        let identifier = |token: &Token| match token {
-            Token::Word(name) | Token::Quoted(name) => Some(name.clone()),
-            _ => None,
-        };
         if let [
             Token::Word(comment),
             Token::Word(on),

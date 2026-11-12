@@ -33,6 +33,15 @@ impl PgTablePrivilege {
 
 #[derive(Clone, Debug)]
 pub enum PgSchemaCommand {
+    CatalogComment {
+        database: bool,
+        name: String,
+        comment: Option<String>,
+    },
+    InternalLanguage {
+        name: String,
+        owner: String,
+    },
     FunctionOwner {
         schema: Option<String>,
         name: String,
@@ -360,7 +369,9 @@ impl ConcreteSession {
             if let Some(command) = command {
                 let before = namespaces.clone();
                 match command {
-                    PgSchemaCommand::TablePrivileges { .. }
+                    PgSchemaCommand::CatalogComment { .. }
+                    | PgSchemaCommand::InternalLanguage { .. }
+                    | PgSchemaCommand::TablePrivileges { .. }
                     | PgSchemaCommand::RelationPrivilege { .. }
                     | PgSchemaCommand::RelationOwner { .. }
                     | PgSchemaCommand::RelationComment { .. }
@@ -731,6 +742,12 @@ impl ConcreteSession {
     pub fn pg_schema_command(&self, command: &PgSchemaCommand) -> SessionResult<()> {
         if matches!(
             command,
+            PgSchemaCommand::CatalogComment { .. } | PgSchemaCommand::InternalLanguage { .. }
+        ) {
+            return self.pg_catalog_metadata_command(command);
+        }
+        if matches!(
+            command,
             PgSchemaCommand::Usage { .. }
                 | PgSchemaCommand::RevokeAll { .. }
                 | PgSchemaCommand::Privileges { .. }
@@ -832,6 +849,186 @@ impl ConcreteSession {
             return Err(namespace_error("42501", "permission denied for schema"));
         }
         self.pg_namespaces(Some(command)).map(|_| ())
+    }
+
+    /// Store narrow catalog facts in the same durable standard-object transaction.
+    /// COMMENT preserves namespace fields and their published row versions.
+    fn pg_catalog_metadata_command(&self, command: &PgSchemaCommand) -> SessionResult<()> {
+        if self.state.borrow().transaction.is_some() {
+            return Err(namespace_error(
+                "0A000",
+                "catalog metadata administration inside a transaction is unsupported",
+            ));
+        }
+        let _guard = PG_NAMESPACE_DDL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let actor = self.pg_schema_identity();
+        let is_admin = self.pg_role_administrator();
+        let language = matches!(command, PgSchemaCommand::InternalLanguage { .. });
+        if language && !is_admin {
+            return Err(namespace_error(
+                "42501",
+                "language registration requires administrator",
+            ));
+        }
+        let current = self.current_database();
+        let (target_database, schema_name) = match command {
+            PgSchemaCommand::CatalogComment {
+                database: true,
+                name,
+                ..
+            } => (name.as_str(), None),
+            PgSchemaCommand::CatalogComment { name, .. } => (current.as_str(), Some(name.as_str())),
+            PgSchemaCommand::InternalLanguage { name, owner } => {
+                if name != "internal" {
+                    return Err(namespace_error("42704", "language does not exist"));
+                }
+                if owner != "root" {
+                    return Err(namespace_error(
+                        "0A000",
+                        "internal language owner is fixed by its registration",
+                    ));
+                }
+                (current.as_str(), None)
+            }
+            _ => unreachable!(),
+        };
+        let database = self
+            .domain
+            .info_schema()
+            .SchemaByName(&astersql_infoschema::CiString::new(target_database))
+            .ok_or_else(|| namespace_error("3D000", "database does not exist"))?;
+        let roles = self.pg_namespace_role_identities()?;
+        let actor_id = roles.iter().find(|f| f.name == actor).map(|f| f.oid);
+        let root = roles.iter().find(|f| f.name == "root").map(|f| f.oid);
+        // Resolve inherited ownership using the existing declared membership graph.
+        let inherited = if is_admin {
+            BTreeSet::new()
+        } else {
+            self.pg_enabled_namespace_roles()?
+        };
+        let ctx = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+        self.domain
+            .storage_handle()
+            .with_storage(|store| {
+                kv::RunInNewTxn(&ctx, store, true, |_, txn| {
+                    txn.Get(
+                        &ctx,
+                        astersql_meta::transaction_meta_hash_key(
+                            b"DBs",
+                            format!("DB:{}", database.id).as_bytes(),
+                        ),
+                        &[],
+                    )?;
+                    let key = astersql_meta::transaction_meta_string_key(b"PgStandardSchema");
+                    let stored = txn.Get(&ctx, key.clone(), &[])?;
+                    let mut standard: PgStandardSchema = serde_json::from_slice(&stored.Value)
+                        .map_err(|e| kv::errors::New(e.to_string()))?;
+                    if language {
+                        let root =
+                            root.ok_or_else(|| kv::errors::New("catalog owner is unavailable"))?;
+                        if standard.internal_language_owner.is_none() {
+                            standard.internal_language_owner = Some(root);
+                        }
+                    } else {
+                        let (owner, object) = if let Some(name) = schema_name {
+                            let stored = txn.Get(
+                                &ctx,
+                                astersql_meta::transaction_meta_hash_key(
+                                    b"PgNamespaces",
+                                    database.id.to_string().as_bytes(),
+                                ),
+                                &[],
+                            )?;
+                            // Guard the authorization source against concurrent owner/drop
+                            // updates without changing any namespace field or its XID.
+                            if !is_admin {
+                                txn.Set(
+                                    astersql_meta::transaction_meta_hash_key(
+                                        b"PgNamespaces",
+                                        database.id.to_string().as_bytes(),
+                                    ),
+                                    stored.Value.clone(),
+                                )?;
+                            }
+                            let namespaces: BTreeMap<String, Namespace> =
+                                serde_json::from_slice(&stored.Value)
+                                    .map_err(|e| kv::errors::New(e.to_string()))?;
+                            let ns = namespaces
+                                .get(name)
+                                .ok_or_else(|| kv::errors::New("comment schema does not exist"))?;
+                            if name != "public" && name != "pg_catalog" && ns.id <= 0 {
+                                return Err(kv::errors::New(
+                                    "comment namespace identity is unavailable",
+                                ));
+                            }
+                            (
+                                ns.owner_id,
+                                if name == "public" { database.id } else { ns.id },
+                            )
+                        } else {
+                            let key = astersql_meta::transaction_meta_hash_key(
+                                b"PgDatabaseOwners",
+                                database.id.to_string().as_bytes(),
+                            );
+                            let owner = match txn.Get(&ctx, key.clone(), &[]) {
+                                Ok(stored) => {
+                                    if !is_admin {
+                                        txn.Set(key, stored.Value.clone())?;
+                                    }
+                                    Some(
+                                        serde_json::from_slice::<i64>(&stored.Value)
+                                            .map_err(|e| kv::errors::New(e.to_string()))?,
+                                    )
+                                }
+                                Err(error) if kv::IsErrNotFound(&error) => None,
+                                Err(error) => return Err(error),
+                            };
+                            (owner, database.id)
+                        };
+                        let owns = owner.is_some()
+                            && (owner == actor_id
+                                || roles
+                                    .iter()
+                                    .any(|f| Some(f.oid) == owner && inherited.contains(&f.name)));
+                        if !is_admin && !owns {
+                            return Err(kv::errors::New("comment requires object owner"));
+                        }
+                        let comments = if schema_name.is_some() {
+                            standard.namespace_comments.entry(database.id).or_default()
+                        } else {
+                            &mut standard.database_comments
+                        };
+                        let PgSchemaCommand::CatalogComment { comment, .. } = command else {
+                            unreachable!()
+                        };
+                        if let Some(text) = comment.as_ref().filter(|s| !s.is_empty()) {
+                            comments.insert(object, text.clone());
+                        } else {
+                            comments.remove(&object);
+                        }
+                    }
+                    txn.Set(
+                        key,
+                        serde_json::to_vec(&standard)
+                            .map_err(|e| kv::errors::New(e.to_string()))?,
+                    )?;
+                    Ok(())
+                })
+            })
+            .map_err(|e| match e.to_string().as_str() {
+                "comment requires object owner" => {
+                    namespace_error("42501", "comment requires object owner")
+                }
+                "comment namespace identity is unavailable" => {
+                    namespace_error("0A000", "namespace identity requires explicit migration")
+                }
+                "comment schema does not exist" => {
+                    namespace_error("3F000", "schema does not exist")
+                }
+                _ => session_error("persist PostgreSQL catalog fact", e),
+            })
     }
 
     fn pg_relation_comment(
@@ -1387,6 +1584,15 @@ pub(super) struct BuiltinTypeIdentity {
 /// server from these globally allocated IDs, never copied from a reference build.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PgStandardSchema {
+    /// Shared database comments keyed by native identity; never by a reused name.
+    #[serde(default)]
+    pub database_comments: BTreeMap<i64, String>,
+    /// Database-local namespace comments, independent of the namespace row/XID.
+    #[serde(default)]
+    pub namespace_comments: BTreeMap<i64, BTreeMap<i64, String>>,
+    /// An absent historical declaration is distinct from the registered default ACL.
+    #[serde(default)]
+    pub internal_language_owner: Option<i64>,
     /// Database-local overrides for registered empty FDW and policy catalogs.
     /// Keep the original persisted field name for existing databases.
     #[serde(default)]
@@ -1543,6 +1749,9 @@ impl ConcreteSession {
                         Err(e) if kv::IsErrNotFound(&e) && initialize => {
                             created = true;
                             let standard = PgStandardSchema {
+                                database_comments: BTreeMap::new(),
+                                namespace_comments: BTreeMap::new(),
+                                internal_language_owner: owner,
                                 foreign_catalog_acls: BTreeMap::new(),
                                 foreign_catalog_acl: BTreeMap::new(),
                                 tablespace_catalog_acls: BTreeMap::new(),

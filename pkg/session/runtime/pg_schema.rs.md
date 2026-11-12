@@ -77,3 +77,9 @@ server 仅对 CREATE SCHEMA 及 namespace ACL 的具体解析类别解除事务�
 显式 `pg_initialize_standard_schema[_with_types]` 在标准声明就绪后检查当前数据库的 PgNamespaces。仅不存在映射时通过唯一 pg_allocate_xid 预留身份，再在原有 KV 重试事务中原子发布 public、pg_catalog、information_schema 及同一 XID；全新映射同时记录标准初始化的 root owner 与默认 ACL，供原请求读取 owner。事务内再次检查，遇到并发已发布映射时保留现值。重复启动和目录读取不分配；已有映射缺失 xid 不补造历史。初始化提交失败不会暴露未提交版本，预留号码允许形成空洞。
 
 默认 ACL 的 PUBLIC grantee 是 OID 0；legacy usage/create 名字集合中的 PUBLIC 不构成 quoted "PUBLIC" 角色的依赖。真实同名角色和 grantor/grantee 继续按稳定 OID 校验，owner 依赖检查保持。
+
+## 2026-11-12 数据库/schema 注释与 internal 注册
+
+PgStandardSchema 的 database_comments 按数据库原生 ID 保存共享注释，namespace_comments 按数据库/namespace ID 保存局部注释；两者保留 serde(default) 以兼容旧记录。CatalogComment 使用原元数据 KV 事务，验证真实对象及 owner/管理员，NULL/空串删除。非管理员的授权来源加入同值写冲突保护；namespace 字段和 XID 不变。目录投影只读取活跃身份，删除重建不继承旧注释。
+
+internal_language_owner 只在新的标准对象注册事务记录；旧字段缺失不会在启动或读取时补出。InternalLanguage 允许管理员对已有 internal 显式登记 root owner，以表示已声明的默认无显式 ACL；其他语言/owner 或用户授权接口仍拒绝。此字段与目录关系的 SELECT ACL 无关。所有新元数据管理命令在显式用户事务内拒绝，未引入新提交协议。

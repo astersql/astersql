@@ -636,3 +636,168 @@ fn cat14_18_database_acl_admin_ignores_unrelated_legacy_roles() {
         .unwrap();
     domain.close();
 }
+
+#[test]
+fn cat14_59_explicit_policy_preserves_identity_membership_and_acl() {
+    let (domain, native) = CreateAnalyzeSession().unwrap();
+    native.pg_register_bootstrap_role().unwrap();
+    native
+        .pg_role_command(&PgRoleCommand::Create {
+            name: "facts_group".into(),
+            can_login: false,
+        })
+        .unwrap();
+    // An actual pre-declaration native membership must survive, without
+    // inventing its still-unknown PG option provenance.
+    native
+        .execute("GRANT 'facts_group'@'%' TO 'root'@'%'")
+        .unwrap();
+    let before = native
+        .pg_role_facts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "root")
+        .unwrap();
+    assert!(before.attributes.is_none());
+    native
+        .pg_role_command(&PgRoleCommand::DeclareBootstrap)
+        .unwrap();
+    let observer = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    let declared = observer
+        .pg_role_facts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "root")
+        .unwrap();
+    assert_eq!(before.oid, declared.oid);
+    assert_eq!(
+        serde_json::to_value(&before.memberships).unwrap(),
+        serde_json::to_value(&declared.memberships).unwrap()
+    );
+    let a = declared.attributes.unwrap();
+    assert!(a.superuser && a.create_db && a.create_role == Some(true));
+    assert!(!a.replication && !a.bypass_rls);
+    assert_eq!(a.connection_limit, Some(-1));
+    native
+        .pg_role_command(&PgRoleCommand::DeclareBootstrap)
+        .unwrap();
+    native
+        .pg_role_command(&PgRoleCommand::Membership {
+            role: "facts_group".into(),
+            member: "root".into(),
+            grant: true,
+            admin: Some(false),
+            inherit: Some(true),
+            set: Some(true),
+        })
+        .unwrap();
+    let known_edges = || {
+        observer
+            .pg_role_facts()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == "root")
+            .unwrap()
+            .memberships
+    };
+    let before_repeat = serde_json::to_value(known_edges()).unwrap();
+    native
+        .pg_role_command(&PgRoleCommand::DeclareBootstrap)
+        .unwrap();
+    assert_eq!(serde_json::to_value(known_edges()).unwrap(), before_repeat);
+    native.execute("CREATE DATABASE facts_legacy").unwrap();
+    native
+        .pg_database_facts(Some(&PgDatabaseCommand::Owner {
+            database: "facts_legacy".into(),
+            role: "root".into(),
+        }))
+        .unwrap();
+    native
+        .pg_database_facts(Some(&PgDatabaseCommand::Connect {
+            database: "facts_legacy".into(),
+            role: "PUBLIC".into(),
+            grant: false,
+        }))
+        .unwrap();
+    native
+        .pg_database_facts(Some(&PgDatabaseCommand::Connect {
+            database: "facts_legacy".into(),
+            role: "facts_group".into(),
+            grant: true,
+        }))
+        .unwrap();
+    let fact = |session: &ConcreteSession| {
+        session
+            .pg_database_facts(None)
+            .unwrap()
+            .into_iter()
+            .find(|f| {
+                f.owner.as_ref().is_some_and(|(_, n)| n == "root")
+                    && f.id
+                        == domain
+                            .info_schema()
+                            .SchemaByName(&astersql_infoschema::CiString::new("facts_legacy"))
+                            .unwrap()
+                            .id
+            })
+            .unwrap()
+    };
+    assert!(fact(&observer).acl.is_none());
+    native
+        .pg_database_facts(Some(&PgDatabaseCommand::AdoptAcl {
+            database: "facts_legacy".into(),
+        }))
+        .unwrap();
+    let adopted = fact(&observer);
+    assert!(!adopted.acl_default);
+    let roles = observer.pg_role_facts().unwrap();
+    let member = roles.iter().find(|r| r.name == "facts_group").unwrap().oid;
+    assert!(adopted.has_privilege(&roles, member, 1, false).unwrap());
+    assert!(!adopted.has_privilege(&roles, member, 2, false).unwrap());
+    assert!(!adopted.has_privilege(&roles, member, 4, false).unwrap());
+    assert!(!adopted.acl.as_ref().unwrap().iter().any(|g| g.grantee == 0));
+    native
+        .pg_database_facts(Some(&PgDatabaseCommand::Privileges {
+            database: "facts_legacy".into(),
+            role: "facts_group".into(),
+            public: false,
+            privileges: "CREATE".into(),
+            grant: true,
+            grant_option: true,
+            cascade: false,
+        }))
+        .unwrap();
+    let with_grant = fact(&observer).acl;
+    native
+        .pg_database_facts(Some(&PgDatabaseCommand::AdoptAcl {
+            database: "facts_legacy".into(),
+        }))
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(with_grant).unwrap(),
+        serde_json::to_value(fact(&observer).acl).unwrap()
+    );
+    let mut denied = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    denied.SetAuthenticatedUser("facts_group".into(), false);
+    assert_eq!(
+        denied
+            .pg_role_command(&PgRoleCommand::DeclareBootstrap)
+            .unwrap_err()
+            .pg_function_error()
+            .unwrap()
+            .state,
+        "42501"
+    );
+    assert_eq!(
+        denied
+            .pg_database_facts(Some(&PgDatabaseCommand::AdoptAcl {
+                database: "facts_legacy".into()
+            }))
+            .unwrap_err()
+            .pg_function_error()
+            .unwrap()
+            .state,
+        "42501"
+    );
+    domain.close();
+}

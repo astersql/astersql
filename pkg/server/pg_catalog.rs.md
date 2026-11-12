@@ -227,3 +227,9 @@ pg_namespace 的 slot 8 消费同一 PgNamespaceFact 中的 xid，声明为共�
 ## PG 活跃事务与锁探针
 
 pg_locks.transactionid 使用真实 PG XID（xid/28），从 Domain 汇总本地/租约登记；冻结 DataGrip 请求仍返回 bigint。age(xid) 返回 int4，用语句缓存的当前事务/下一 XID 作 32 位差，0/1/2 为 int4::MAX，NULL 保持 NULL。不扫描 TiKV 锁、不改变底层事务状态。
+
+## 2026-11-12 真实共享注释和 internal ACL
+
+pg_shdescription 消费显式持久的数据库注释，classoid=1262；pg_description 在既有关系/列/索引/序列来源上合并 namespace 注释，classoid=2615、objsubid=0。对象使用既有 OID 编码，先按活跃原生身份过滤，故重名重建不会复用旧注释；shobj_description/obj_description 在既有目录执行链自动消费同一提供器。
+
+pg_language 增加 lanowner/lanacl 投影。只有持久 internal 注册已知时，默认 ACL 才输出 aclitem[]/1034 的 SQL NULL；旧注册缺字段依旧 0A000，不用目录表 SELECT ACL 或调用者身份替代。无真实 tablespace 的 xmin 请求仍拒绝，不构造 pg_default/pg_global。其他既有角色/成员来源描述差异保留，不声称完整 PG 系统目录等价。

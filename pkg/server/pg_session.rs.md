@@ -172,3 +172,9 @@ SessionQuery::parse在原生解析/副作用之前拒绝CREATE/ALTER/DROP POLICY
 ## PG 活跃事务与锁探针
 
 record_error 进入 E 时撤销 PG XID 锁，保留既有失败块协议和显式回滚状态；删除失败保守保留登记。
+
+## 2026-11-12 目录事实声明入口
+
+两个 AsterSQL 专用显式策略入口为 `ALTER ROLE root SET astersql.bootstrap_policy TO 'administrator'` 和 `ALTER DATABASE <db> SET astersql.legacy_acl_policy TO 'preserve_connect'`。它们分别转发既有 RoleUtility/DatabaseUtility 中的窄声明，不是普通 GUC 存储，也不自动作用于所有原生账户/历史库。仅支持这里列出的策略名和值；身份鉴权在运行层执行。
+
+`ALTER LANGUAGE internal OWNER TO root` 转发现有 SchemaUtility 的显式注册；`COMMENT ON DATABASE <db> IS <string-or-NULL>` 和 `COMMENT ON SCHEMA <schema> IS <string-or-NULL>` 转发同一元数据事务。角色/tablespace 注释和其他 language 能力仍门禁拒绝；显式用户事务内不执行这些元数据管理命令。客户端原始内省 SQL 无改写。

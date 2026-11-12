@@ -2162,3 +2162,82 @@ fn cat14_59_namespace_initialization_versions() {
     );
     loaded.close();
 }
+
+#[test]
+fn cat14_59_catalog_fact_persistence_and_legacy_registration() {
+    let (domain, native) = CreateAnalyzeSession().unwrap();
+    native.pg_register_bootstrap_role().unwrap();
+    let mut pg = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    pg.SetAuthenticatedUser("root".into(), false);
+    pg.pg_initialize_standard_schema().unwrap();
+    let versions = |s: &ConcreteSession| {
+        s.pg_namespace_facts()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.name, f.id, f.xid))
+            .collect::<Vec<_>>()
+    };
+    let before = versions(&pg);
+    pg.pg_schema_command(&PgSchemaCommand::CatalogComment {
+        database: false,
+        name: "public".into(),
+        comment: Some("注释 é".into()),
+    })
+    .unwrap();
+    let reopened = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    let standard = || {
+        reopened
+            .pg_namespace_facts()
+            .unwrap()
+            .into_iter()
+            .find_map(|f| f.standard)
+            .unwrap()
+    };
+    assert_eq!(versions(&reopened), before);
+    assert!(
+        standard()
+            .namespace_comments
+            .values()
+            .any(|m| m.values().any(|v| v == "注释 é"))
+    );
+    let key = astersql_meta::transaction_meta_string_key(b"PgStandardSchema");
+    domain
+        .storage_handle()
+        .with_storage(|store| {
+            kv::RunInNewTxn(&kv::Context::default(), store, true, |_, txn| {
+                let mut json: serde_json::Value = serde_json::from_slice(
+                    &txn.Get(&kv::Context::default(), key.clone(), &[])?.Value,
+                )
+                .unwrap();
+                json.as_object_mut()
+                    .unwrap()
+                    .remove("internal_language_owner");
+                txn.Set(key.clone(), serde_json::to_vec(&json).unwrap())
+            })
+        })
+        .unwrap();
+    assert!(standard().internal_language_owner.is_none());
+    pg.pg_initialize_standard_schema().unwrap();
+    assert!(
+        standard().internal_language_owner.is_none(),
+        "startup must not infer historical policy"
+    );
+    pg.pg_schema_command(&PgSchemaCommand::InternalLanguage {
+        name: "internal".into(),
+        owner: "root".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        standard().internal_language_owner,
+        Some(native.pg_database_role_id("root").unwrap())
+    );
+    pg.pg_schema_command(&PgSchemaCommand::CatalogComment {
+        database: false,
+        name: "public".into(),
+        comment: None,
+    })
+    .unwrap();
+    assert!(standard().namespace_comments.values().all(|m| m.is_empty()));
+    assert_eq!(versions(&pg), before);
+    domain.close();
+}

@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Explicit administrator operations; reads never adopt legacy databases.
 #[derive(Clone, Debug)]
 pub enum PgDatabaseCommand {
+    /// Explicit least-privilege adoption, independently of owner/CONNECT changes.
+    AdoptAcl {
+        database: String,
+    },
     Owner {
         database: String,
         role: String,
@@ -153,6 +157,8 @@ impl Default for PgRoleAttributes {
 /// Bounded PG declarations use native accounts and the existing persistent OID map.
 #[derive(Clone, Debug)]
 pub enum PgRoleCommand {
+    /// Declare only the already privileged development bootstrap identity.
+    DeclareBootstrap,
     Create {
         name: String,
         can_login: bool,
@@ -818,6 +824,38 @@ impl ConcreteSession {
                 "role administration requires an administrator",
             ));
         }
+        if matches!(command, PgRoleCommand::DeclareBootstrap) {
+            let oid = self.pg_database_role_id("root")?;
+            let ctx = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+            return self
+                .domain
+                .storage_handle()
+                .with_storage(|store| {
+                    kv::RunInNewTxn(&ctx, store, true, |_, txn| {
+                        let mut props: Option<RoleProperties> =
+                            load(txn, &ctx, role_properties_key(oid))?;
+                        let props = props
+                            .as_mut()
+                            .ok_or_else(|| kv::errors::New("bootstrap identity is unavailable"))?;
+                        if props.attributes.is_none() {
+                            props.can_login = true;
+                            props.attributes = Some(PgRoleAttributes {
+                                superuser: true,
+                                create_db: true,
+                                create_role: Some(true),
+                                ..PgRoleAttributes::default()
+                            });
+                            txn.Set(
+                                role_properties_key(oid),
+                                serde_json::to_vec(props)
+                                    .map_err(|e| kv::errors::New(e.to_string()))?,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                })
+                .map_err(|e| session_error("declare bootstrap PostgreSQL policy", e));
+        }
         if let PgRoleCommand::Membership {
             role,
             member,
@@ -832,7 +870,7 @@ impl ConcreteSession {
         let (name, can_login) = match command {
             PgRoleCommand::Create { name, can_login } => (name, Some(*can_login)),
             PgRoleCommand::Drop { name } => (name, None),
-            PgRoleCommand::Membership { .. } => unreachable!(),
+            PgRoleCommand::Membership { .. } | PgRoleCommand::DeclareBootstrap => unreachable!(),
         };
         if name.is_empty() {
             return Err(namespace_error("42602", "role name must not be empty"));
@@ -1176,7 +1214,8 @@ impl ConcreteSession {
         let schemas = snapshot.AllSchemas();
         let target = match command {
             Some(
-                PgDatabaseCommand::Owner { database, .. }
+                PgDatabaseCommand::AdoptAcl { database }
+                | PgDatabaseCommand::Owner { database, .. }
                 | PgDatabaseCommand::Privileges { database, .. }
                 | PgDatabaseCommand::Connect { database, .. }
                 | PgDatabaseCommand::Policy { database, .. },
@@ -1289,6 +1328,55 @@ impl ConcreteSession {
                         )?;
                     }
                     let roles: BTreeMap<String, i64> = load(txn, &ctx, role_key())?;
+                    if let (Some(id), Some(PgDatabaseCommand::AdoptAcl { .. })) = (target, command)
+                    {
+                        let mut access: Access = load(txn, &ctx, access_key(id))?;
+                        if access.acl.is_none() {
+                            let owner: Option<i64> = load(txn, &ctx, owner_key(id))?;
+                            let owner = owner
+                                .filter(|oid| roles.values().any(|id| id == oid))
+                                .ok_or_else(|| {
+                                    kv::errors::New("database ACL requires explicit migration")
+                                })?;
+                            let mut entries = vec![PgDatabaseGrant {
+                                grantor: owner,
+                                grantee: owner,
+                                privileges: 7,
+                                grant_options: 0,
+                            }];
+                            if access.public {
+                                entries.push(PgDatabaseGrant {
+                                    grantor: owner,
+                                    grantee: 0,
+                                    privileges: 1,
+                                    grant_options: 0,
+                                });
+                            }
+                            for grantee in &access.roles {
+                                if *grantee != owner {
+                                    entries.push(PgDatabaseGrant {
+                                        grantor: owner,
+                                        grantee: *grantee,
+                                        privileges: 1,
+                                        grant_options: 0,
+                                    });
+                                }
+                            }
+                            validate_database_acl(
+                                &entries,
+                                |id| roles.values().any(|value| *value == id),
+                                7,
+                            )
+                            .map_err(|e| kv::errors::New(e.to_string()))?;
+                            access.acl = Some(entries);
+                            access.default_acl = false;
+                            txn.Set(
+                                access_key(id),
+                                serde_json::to_vec(&access)
+                                    .map_err(|e| kv::errors::New(e.to_string()))?,
+                            )?;
+                        }
+                    }
                     if let (Some(id), Some(cmd)) = (target, command) {
                         let mutation = match cmd {
                             PgDatabaseCommand::Connect { role, grant, .. } => {

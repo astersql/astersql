@@ -12241,7 +12241,7 @@ fn cat14_06() {
             assert_eq!(description(&r[0].1), vec![(25, -1, -1, 0)]);
             assert_eq!(origins(&r[0].1), vec![(0, 0)]);
         }
-        for target in ["DATABASE cat14_06_db", "ROLE root", "TABLESPACE pg_default"] {
+        for target in ["ROLE root", "TABLESPACE pg_default"] {
             for value in ["'库 中文'", "''", "NULL"] {
                 let sql = format!("COMMENT ON {target} IS {value}");
                 let r = query(&mut s, &sql);
