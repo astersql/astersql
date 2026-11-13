@@ -262,4 +262,10 @@ pg_index逐键读取当前不可变TableInfo声明。既有有符号整数关联
 
 `bind` 在普通 CTE 与派生表中均通过 `MaterializedColumn.catalog_origin` 传播直接列来源，表达式、显式 cast 和 UNION 不冒充原始列。`attndims` 为 int2/21、长度2、来源1249/7；`attfdwoptions` 为 text[]/1009、来源1249/24。因此冻结 RetrieveColumns 的 CTE table_id 保留 pg_class 的1259/1，而列状态继续消费持久 xmin/28。
 
-`expr_type` 区分显式 varchar/1043 与 text/25；`ArraySubquery`、`ArrayUnnest` 保留 varchar[]/1015 的元素身份。目录元数据将无长度声明的 varchar 和 varchar[] 的 native length 设为 -1，避免默认64被编码为typmod68。约束 xmin::varchar::bigint 仍为bigint，regoper::varchar 的空数组也保持1015、typmod -1，二进制数组头元素OID1043。`cat60_descriptions` 经真实PgService和双版本libpq探针覆盖冻结请求48/51的完整描述、绑定、NULL及非空数组；五请求的整体回放仍由后续任务负责。
+`expr_type` 区分显式 varchar/1043 与 text/25；`ArraySubquery`、`ArrayUnnest` 保留 varchar[]/1015 的元素身份。目录元数据将无长度声明的 varchar 和 varchar[] 的 native length 设为 -1，避免默认64被编码为typmod68。约束 xmin::varchar::bigint 仍为bigint，regoper::varchar 的空数组也保持1015、typmod -1，二进制数组头元素OID1043。`cat60_descriptions` 经真实PgService和双版本libpq探针覆盖冻结请求48/51的完整描述、绑定、NULL及非空数组；五请求的整体回放由下述 `cat14_60` 覆盖。
+
+## 冻结表列内省回归
+
+`catalog_origin` 为 `pg_class.relam`（内部槽15）报告 PostgreSQL 18 属性号7；内部槽位不等于系统目录属性号。`pg_datagrip_test::cat14_60` 通过真实服务和非owner libpq连接回放五条冻结SQL，校验全部字段描述、text/binary值、独立namespace绑定、错误恢复、prepared刷新和物化portal快照。
+
+`reloptions_identity_filter` 也识别字面量的既有 bigint cast，使 Q 回放的 int8 绑定与扩展路径等价。它仍只提前应用 `pg_class` 的基础身份条件；不接受任意表达式、不跳过被选中对象的未知选项门禁。

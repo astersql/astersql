@@ -2696,7 +2696,7 @@ impl CatalogQuery {
                 slot,
             ) => (slot + 1) as i16,
             ("pg_class", 14) => 9,
-            ("pg_class", 15) => 8,
+            ("pg_class", 15) => 7,
             ("pg_class", 7) => 17,
             ("pg_class", 8) => 28,
             ("pg_class", slot @ 16..=25) => [20, 15, 21, 22, 24, 25, 14, 5, 27, 33][slot - 16],
@@ -2928,7 +2928,11 @@ impl CatalogQuery {
                 Expr::TypedLiteral(inner, _, _)
                 | Expr::Cast(
                     inner,
-                    CastType::Oid | CastType::Name | CastType::Varchar | CastType::Text,
+                    CastType::Oid
+                    | CastType::Bigint
+                    | CastType::Name
+                    | CastType::Varchar
+                    | CastType::Text,
                 ) => literal(inner),
                 _ => false,
             }

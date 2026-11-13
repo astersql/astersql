@@ -4,6 +4,41 @@ use crate::pg_catalog::CatalogQuery;
 use crate::runtime::{BootstrapAuthMode, ConcreteSessionDriver};
 
 #[test]
+fn cat14_60() {
+    use crate::pg_conn::PgService;
+    use crate::runtime::CanonicalConnectionDomain;
+    use std::sync::Arc;
+
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let result = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/cat14_60/frozen_chain.py"
+        ))
+        .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
+        .status();
+    service.close();
+    domain.close();
+    assert!(std::net::TcpStream::connect(address).is_err());
+    assert!(
+        result.unwrap().success(),
+        "five frozen table/column/index/constraint requests"
+    );
+}
+
+#[test]
 fn cat60_descriptions() {
     use crate::pg_conn::PgService;
     use crate::runtime::CanonicalConnectionDomain;
