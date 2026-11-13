@@ -146,6 +146,16 @@ fn cat60_row_creation() {
             .unwrap() as u32;
         assert!(implicit_xid > fresh);
         versions(&implicit, implicit_xid);
+        recovered
+            .execute("CREATE GLOBAL TEMPORARY TABLE cat60_global (a integer) ON COMMIT DELETE ROWS")
+            .unwrap();
+        assert!(
+            durable(&domain, "cat60_global")
+                .unwrap()
+                .get("postgresql_catalog_row_versions")
+                .is_none(),
+            "global temporary table must not acquire persistent PG row versions"
+        );
         native
             .execute("CREATE TABLE cat60_native (a integer)")
             .unwrap();

@@ -1118,6 +1118,7 @@ impl ConcreteSession {
             return Ok(());
         }
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL
+            && table.TempTableType == astersql_meta_model::TempTableNone
             && table.Partition.is_none()
             && table.Sequence.is_none()
             && table.Columns.iter().all(|c| c.PostgreSQLIdentity.is_none())
