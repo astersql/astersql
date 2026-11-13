@@ -148,3 +148,11 @@ PG普通表创建把owner和默认表ACL存入同一TableInfo；原生CREATE LIK
 ## 类型USAGE（任务22）
 
 PostgreSQL CREATE TABLE沿原声明验证入口，用FieldType的真实PG类型OID查询共享USAGE权限；数组依元素类型检查。权限失败在分配和发布表元数据之前42501，旧ACL缺源0A000。读取已有列或显式cast不新增类型USAGE门禁，与PG18一致。MySQL路径不变。
+
+## PostgreSQL CREATE 初始目录行 XID（2026-11-13）
+
+普通持久 PG CREATE 在本地临时表分支返回后，通过共享 `pg_transaction_xid()` 取得写者实际 PG XID，将关系、可见列、索引关系与声明约束的独立版本写入 `TableInfo.PostgreSQLCatalogRowVersions`。列/索引局部 ID 已由既有建表器分配，表 ID 由 canonical 发布分配，版本集合因此随所属表获得稳定外层身份。约束键复用现有验证事实身份，handle 主键沿用 `-1`，初始世代为 1。
+
+该字段随原有 `stage_create_table` 或 `ddl_create_table` 序列化，不另开元数据写入事务。显式事务内两表共用 XID；其他会话只见提交事实，回滚或 session Drop 一并丢弃待发布版本。保留公开 PG 入口的事务 DDL 门禁及内部普通表限制，不为临时表、分区表、identity/sequence、CREATE LIKE 或 CREATE SELECT 认证版本。精确测试为 `cargo test -p astersql-server --lib pg_catalog_test::cat60_row_creation -- --exact --nocapture --test-threads=1`，运行前须按任务领取共享 Cargo 槽位。
+
+CREATE LIKE 的模型复制边界会先清空来源行版本；只有准入的 PG CREATE 分支重新记录新事实，native LIKE 不继承源表 XID。

@@ -85,6 +85,17 @@ pub struct PostgreSQLRelationAcl {
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct TableInfo {
+    /// Initial PG catalog row versions, scoped by this persistent relation ID.
+    /// Keys: r (relation), a:<column ID>, i:<index ID> (including handle -1),
+    /// c:<persistent constraint validation key>. Values are (generation, PG XID).
+    /// Index/column IDs are never reused; initial constraints have generation 1,
+    /// with NOT NULL also retaining its declaration generation in the row key.
+    /// Missing entries are unknown facts, never inferred from Revision or TSO.
+    #[serde(
+        rename = "postgresql_catalog_row_versions",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub PostgreSQLCatalogRowVersions: HashMap<String, (i64, u32)>,
     /// Durable PG attribute slots in attnum order: (persistent column ID, dropped).
     /// Kept independently of the native column vector, which DROP reorders.
     #[serde(

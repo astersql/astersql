@@ -104,3 +104,11 @@ TableInfo.PostgreSQLAcl可空，缺失表示历史来源未知。PostgreSQLRelat
 ## 2026-11-06 列授权事实与查询（任务20）
 
 PostgreSQLColumnAcls以持久column ID关联列ACL，Some(empty map)表示新PG关系已知列默认NULL，None为旧来源未知并要求显式迁移。逐列显式空ACL仍区别于默认NULL。创建表/视图初始化该事实；列rename保留ID关联，drop清除对应项，owner转移重写真实grantor/grantee。
+
+## PostgreSQL 初始目录行版本（2026-11-13）
+
+`PostgreSQLCatalogRowVersions` 在现有表元数据中保存独立目录行的 `(generation, xid)`，表 ID 是外层作用域。`r` 对应关系，`a:<列ID>` 对应可见属性，`i:<索引ID>` 对应索引关系；handle 主键沿现有目录使用 `i:-1`。`c:<约束验证键>` 对应真实主键/唯一/CHECK/NOT NULL/外键声明，复用 `PostgreSQLImmediateConstraintValidation` 的持久身份；NOT NULL 键还包含声明世代。初始世代为 1；以后修改必须按受影响行维护，不能把这个集合当整表 Revision。
+
+字段缺省为空且空集合不输出 JSON，历史/native 表保持未知，不从 TSO、对象 ID 或读取时间补造。普通持久 PG CREATE 在 session 中取得真实共享 PG XID，随后与表、列和索引元数据一起进入原子 canonical 发布；显式事务内多次 CREATE 复用同一 XID。独立行为测试是 `pg_catalog_test::cat60_row_creation`，参考端复现入口为 `pkg/server/testdata/cat14_60/row_creation.py`。本步骤只记录初始事实，目录 wire 投影和后续更新规则由后续任务接入。
+
+CREATE LIKE 的模型复制边界会先清空来源行版本；只有准入的 PG CREATE 分支重新记录新事实，native LIKE 不继承源表 XID。

@@ -725,6 +725,9 @@ impl ConcreteSession {
                 session_error("build CREATE TABLE metadata", error)
             })?
         };
+        // CREATE LIKE copies a model, not the source catalog rows' provenance.
+        // Only the admitted PG creation path below may certify fresh versions.
+        table.PostgreSQLCatalogRowVersions.clear();
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
             table.PostgreSQLNamespace = self.pg_relation_namespace(&table.Name.O)?;
             table.PostgreSQLOwner = Some(self.pg_database_role_id(&self.pg_schema_identity())?);
@@ -1113,6 +1116,33 @@ impl ConcreteSession {
                 table,
             );
             return Ok(());
+        }
+        if self.sql_dialect() == ast::SqlDialect::PostgreSQL
+            && table.Partition.is_none()
+            && table.Sequence.is_none()
+            && table.Columns.iter().all(|c| c.PostgreSQLIdentity.is_none())
+            && statement.ReferTable.is_none()
+            && statement.Select.is_none()
+        {
+            // Capture the writer's actual PG identity before either publication
+            // path serializes the table. Explicit CREATEs share the user XID;
+            // standalone CREATE gets a statement XID from the same allocator.
+            // Local temporary tables returned above and never acquire durable facts.
+            let xid = self.pg_transaction_xid()?;
+            let mut versions = HashMap::from([("r".to_owned(), (1, xid))]);
+            for column in table.Columns.iter().filter(|c| !c.Hidden) {
+                versions.insert(format!("a:{}", column.ID), (1, xid));
+            }
+            for index in &table.Indices {
+                versions.insert(format!("i:{}", index.ID), (1, xid));
+            }
+            if table.PKIsHandle && !table.Indices.iter().any(|i| i.Primary) {
+                versions.insert("i:-1".into(), (1, xid));
+            }
+            for identity in table.PostgreSQLImmediateConstraintValidation.keys() {
+                versions.insert(format!("c:{identity}"), (1, xid));
+            }
+            table.PostgreSQLCatalogRowVersions = versions;
         }
         if let Some(system_table_id) = Self::ddl_system_table_id(&database, &statement.Table.Name.L)
         {

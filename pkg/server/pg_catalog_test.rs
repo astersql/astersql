@@ -6,6 +6,235 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[test]
+fn cat60_row_creation() {
+    use astersql_domain::{InfoSchemaLoader, KvInfoSchemaLoader};
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::ConcreteSession;
+    fn durable(domain: &astersql_domain::Domain, name: &str) -> Option<serde_json::Value> {
+        domain.storage_handle().with_storage(|store| {
+            let loaded = KvInfoSchemaLoader::new()
+                .load_info_schema(store, "SYSTEM")
+                .unwrap();
+            loaded
+                .schema
+                .ModelTableInfoByExactName(&astersql_infoschema::CiString::new("test"), name)
+                .ok()
+                .map(|t| serde_json::to_value(t.as_ref()).unwrap())
+        })
+    }
+    fn versions(table: &serde_json::Value, xid: u32) {
+        let facts = table["postgresql_catalog_row_versions"]
+            .as_object()
+            .expect("published PG table must persist independent catalog row versions");
+        let mut keys = vec!["r".to_owned()];
+        for column in table["cols"].as_array().unwrap() {
+            let id = column["id"].as_i64().unwrap();
+            keys.push(format!("a:{id}"));
+            if let Some(nn) = column["postgresql_not_null"].as_array() {
+                keys.push(format!("c:n:{id}:{}", nn[0]));
+            }
+        }
+        for index in table["index_info"].as_array().unwrap() {
+            let id = index["id"].as_i64().unwrap();
+            keys.push(format!("i:{id}"));
+            if index["is_primary"] == true || !index["postgresql_constraint_name"].is_null() {
+                keys.push(format!("c:i:{id}"));
+            }
+        }
+        if table["pk_is_handle"] == true {
+            keys.extend(["i:-1".to_owned(), "c:i:-1".to_owned()]);
+        }
+        assert_eq!(
+            facts.len(),
+            keys.len(),
+            "all and only initial catalog rows: {facts:?}"
+        );
+        for key in keys {
+            assert_eq!(facts[&key], serde_json::json!([1, xid]), "{key}");
+        }
+    }
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let writer = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+        let reader = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+        writer.pg_initialize_standard_schema().unwrap();
+        writer.execute("BEGIN").unwrap();
+        let xid = writer.pg_transaction_xid().unwrap();
+        for name in ["cat60_first", "cat60_second"] {
+            writer.execute(&format!("CREATE TABLE {name} (a integer PRIMARY KEY, b integer, CONSTRAINT {name}_uq UNIQUE (a,b))")).unwrap();
+            assert!(durable(&domain, name).is_none());
+            assert!(reader.execute(&format!("SELECT a,b FROM {name}")).is_err());
+            writer.execute(&format!("SELECT a,b FROM {name}")).unwrap();
+            assert_eq!(writer.pg_transaction_xid().unwrap(), xid);
+        }
+        writer.execute("COMMIT").unwrap();
+        let first = durable(&domain, "cat60_first").unwrap();
+        let second = durable(&domain, "cat60_second").unwrap();
+        assert_eq!(first["cols"].as_array().unwrap().len(), 2);
+        assert!(
+            first["pk_is_handle"] == true
+                || first["index_info"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|i| i["is_primary"] == true)
+        );
+        assert!(
+            first["index_info"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["is_unique"] == true
+                    && i["idx_cols"].as_array().unwrap().len() == 2
+                    && !i["postgresql_constraint_name"].is_null())
+        );
+        versions(&first, xid);
+        versions(&second, xid);
+        assert_ne!(first["id"], second["id"]);
+        reader.execute("SELECT a,b FROM cat60_first").unwrap();
+        domain.reload().unwrap();
+        assert_eq!(durable(&domain, "cat60_first").unwrap(), first);
+        let reloaded = domain.table_by_name("test", "cat60_first").unwrap();
+        assert_eq!(serde_json::to_value(reloaded.as_ref()).unwrap(), first);
+        writer.execute("BEGIN").unwrap();
+        let later = writer.pg_transaction_xid().unwrap();
+        assert!(later > xid);
+        writer
+            .execute("CREATE TABLE cat60_rollback (a integer PRIMARY KEY,b integer)")
+            .unwrap();
+        writer.execute("ROLLBACK").unwrap();
+        assert!(durable(&domain, "cat60_rollback").is_none());
+        {
+            let disconnected =
+                ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+            disconnected.execute("BEGIN").unwrap();
+            assert!(disconnected.pg_transaction_xid().unwrap() > later);
+            disconnected
+                .execute("CREATE TABLE cat60_disconnect (a integer PRIMARY KEY,b integer)")
+                .unwrap();
+        }
+        assert!(durable(&domain, "cat60_disconnect").is_none());
+        writer.execute("BEGIN").unwrap();
+        assert!(
+            writer
+                .execute("CREATE TABLE cat60_first (a integer)")
+                .is_err()
+        );
+        writer.execute("ROLLBACK").unwrap();
+        writer.execute("SELECT a,b FROM cat60_first").unwrap();
+        assert_eq!(durable(&domain, "cat60_first").unwrap(), first);
+        let recovered = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+        recovered.execute("BEGIN").unwrap();
+        let fresh = recovered.pg_transaction_xid().unwrap();
+        assert!(fresh > later);
+        recovered
+            .execute("CREATE TABLE cat60_recovered (a integer PRIMARY KEY,b integer)")
+            .unwrap();
+        recovered.execute("COMMIT").unwrap();
+        versions(&durable(&domain, "cat60_recovered").unwrap(), fresh);
+        recovered
+            .execute("CREATE TABLE IF NOT EXISTS cat60_first (a integer)")
+            .unwrap();
+        assert_eq!(durable(&domain, "cat60_first").unwrap(), first);
+        recovered
+            .execute("CREATE TABLE cat60_implicit (a integer PRIMARY KEY,b integer)")
+            .unwrap();
+        let implicit = durable(&domain, "cat60_implicit").unwrap();
+        let implicit_xid = implicit["postgresql_catalog_row_versions"]["r"][1]
+            .as_u64()
+            .unwrap() as u32;
+        assert!(implicit_xid > fresh);
+        versions(&implicit, implicit_xid);
+        native
+            .execute("CREATE TABLE cat60_native (a integer)")
+            .unwrap();
+        let legacy = durable(&domain, "cat60_native").unwrap();
+        assert!(legacy.get("postgresql_catalog_row_versions").is_none());
+        let decoded: astersql_meta_model::TableInfo = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.PostgreSQLCatalogRowVersions.is_empty());
+        native
+            .execute("CREATE TABLE cat60_native_like LIKE cat60_first")
+            .unwrap();
+        assert!(
+            durable(&domain, "cat60_native_like")
+                .unwrap()
+                .get("postgresql_catalog_row_versions")
+                .is_none(),
+            "native CREATE LIKE must not inherit PG row versions"
+        );
+
+        struct CloseService(Arc<PgService>);
+        impl Drop for CloseService {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = CloseService(
+            PgService::start(
+                listener,
+                Arc::new(ConcreteSessionDriver::new_for_test(
+                    domain.clone(),
+                    BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+                )),
+                Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+                false,
+            )
+            .unwrap(),
+        );
+        {
+            let connect = |role: &str| {
+                let mut socket = TcpStream::connect(address).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(15)))
+                    .unwrap();
+                let body = [
+                    196608u32.to_be_bytes().as_slice(),
+                    format!("user\0{role}\0database\0test\0\0").as_bytes(),
+                ]
+                .concat();
+                socket
+                    .write_all(&((body.len() + 4) as u32).to_be_bytes())
+                    .unwrap();
+                socket.write_all(&body).unwrap();
+                let startup = until_ready(&mut socket);
+                assert!(startup.iter().all(|m| m.0 != b'E'), "{startup:?}");
+                socket
+            };
+            let mut admin = connect("root");
+            refresh_query_ok(&mut admin, "CREATE ROLE cat60_reader LOGIN", b'I');
+            refresh_query_ok(
+                &mut admin,
+                "GRANT CONNECT ON DATABASE test TO cat60_reader",
+                b'I',
+            );
+            let mut nonowner = connect("cat60_reader");
+            let identity = refresh_query_ok(&mut nonowner, "SELECT current_user", b'I');
+            assert!(identity.contains(&(b'D', row(&[Some("cat60_reader")]))));
+            let catalog = refresh_query_ok(
+                &mut nonowner,
+                "SELECT relname FROM pg_class WHERE relname='cat60_first'",
+                b'I',
+            );
+            assert!(catalog.contains(&(b'D', row(&[Some("cat60_first")]))));
+            let denied = query(&mut nonowner, "SELECT a,b FROM cat60_first");
+            assert_eq!(denied[0].0, b'E');
+            assert!(denied[0].1.windows(5).any(|w| w == b"42501"), "{denied:?}");
+            drop(nonowner);
+            refresh_query_ok(&mut admin, "DROP ROLE cat60_reader", b'I');
+        }
+        drop(service);
+        assert!(TcpStream::connect(address).is_err(), "listener leaked");
+    }));
+    drop(native);
+    domain.close();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
 fn read(socket: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut header = [0; 5];
     socket.read_exact(&mut header).unwrap();

@@ -161,7 +161,13 @@ canonical table metadata and schema version without committing, and the session
 writes the durable DDL history entry on that same transaction. A private schema
 allows the creator's subsequent DML to resolve the table. Other sessions continue
 to use committed metadata. User COMMIT publishes the schema after KV commit;
-ROLLBACK discards metadata, history and rows together. Existing transaction MDL
+ROLLBACK discards metadata, history and rows together. Ordinary persistent PG
+CREATE also captures the session PG XID in `TableInfo.PostgreSQLCatalogRowVersions`
+for independently identified relation, attribute, index-relation and constraint
+rows. These initial generation/XID facts share the same metadata write and are
+discarded on rollback or disconnect; legacy rows stay unknown. Catalog wire
+projection and later row-version maintenance are separate follow-up steps.
+Existing transaction MDL
 is retained until the user transaction ends. MySQL keeps its implicit DDL commit.
 
 The creator's INFORMATION_SCHEMA table, column and constraint reads use the
