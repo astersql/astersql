@@ -83,3 +83,7 @@ server 仅对 CREATE SCHEMA 及 namespace ACL 的具体解析类别解除事务�
 PgStandardSchema 的 database_comments 按数据库原生 ID 保存共享注释，namespace_comments 按数据库/namespace ID 保存局部注释；两者保留 serde(default) 以兼容旧记录。CatalogComment 使用原元数据 KV 事务，验证真实对象及 owner/管理员，NULL/空串删除。非管理员的授权来源加入同值写冲突保护；namespace 字段和 XID 不变。目录投影只读取活跃身份，删除重建不继承旧注释。
 
 internal_language_owner 只在新的标准对象注册事务记录；旧字段缺失不会在启动或读取时补出。InternalLanguage 允许管理员对已有 internal 显式登记 root owner，以表示已声明的默认无显式 ACL；其他语言/owner 或用户授权接口仍拒绝。此字段与目录关系的 SELECT ACL 无关。所有新元数据管理命令在显式用户事务内拒绝，未引入新提交协议。
+
+## btree 注册 owner（表列内省任务5）
+
+`PgStandardSchema.btree_registration_owner` 在新建标准对象的同一KV事务中记录真实bootstrap角色OID，为server中已验证的有界btree类/族注册提供独立owner来源。该字段与标准视图owner、namespace owner及internal语言owner独立；serde缺省为None，旧记录在重新初始化/重载时不补造。类与族的固定身份及实际键声明关联在pg_catalog共享注册来源中维护，不增加索引或事务子系统。近邻持久化回归为 `cat14_59_catalog_fact_persistence_and_legacy_registration`，真实服务消费者为server的 `cat60_index_registration`。

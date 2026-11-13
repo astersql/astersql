@@ -1584,6 +1584,10 @@ pub(super) struct BuiltinTypeIdentity {
 /// server from these globally allocated IDs, never copied from a reference build.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PgStandardSchema {
+    /// Owner recorded when the bounded btree classes/families are registered.
+    /// Historical absence is not inferred from a view or namespace owner.
+    #[serde(default)]
+    pub btree_registration_owner: Option<i64>,
     /// Shared database comments keyed by native identity; never by a reused name.
     #[serde(default)]
     pub database_comments: BTreeMap<i64, String>,
@@ -1749,6 +1753,7 @@ impl ConcreteSession {
                         Err(e) if kv::IsErrNotFound(&e) && initialize => {
                             created = true;
                             let standard = PgStandardSchema {
+                                btree_registration_owner: owner,
                                 database_comments: BTreeMap::new(),
                                 namespace_comments: BTreeMap::new(),
                                 internal_language_owner: owner,

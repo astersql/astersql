@@ -4202,13 +4202,74 @@ impl CatalogQuery {
                 ));
             }
             "pg_opfamily" | "pg_opclass" => {
-                // Integer key encodings establish the internal index class IDs,
-                // but not complete PG family/method/owner registration facts.
-                // Refuse before filters, joins or LIMIT can hide missing builtins;
-                // a partial class row or empty family would misrepresent indexes.
-                return Err(database_identity_unavailable(
-                    "PostgreSQL operator family, class and access method registration facts are unavailable",
-                ));
+                let database_id = snapshot
+                    .and_then(|snapshot| {
+                        snapshot.SchemaByName(&astersql_infoschema::CiString::new(database))
+                    })
+                    .map(|schema| schema.id);
+                // Only the verified C/UTF8 deployment has the complete bounded
+                // registration. Unknown locales refuse before filters or LIMIT.
+                if !execution.database_facts()?.iter().any(|fact| {
+                    Some(fact.id) == database_id
+                        && matches!(
+                            fact.locale,
+                            Some(astersql_session::runtime::PgDatabaseLocale::Utf8C)
+                        )
+                }) {
+                    return Err(database_identity_unavailable(
+                        "PostgreSQL btree comparison registration is unavailable",
+                    ));
+                }
+                let owner = execution
+                    .type_namespaces()?
+                    .iter()
+                    .find_map(|fact| {
+                        fact.standard
+                            .as_ref()
+                            .and_then(|standard| standard.btree_registration_owner)
+                    })
+                    .ok_or_else(|| {
+                        database_identity_unavailable(
+                            "PostgreSQL btree registration owner is unavailable",
+                        )
+                    })?;
+                if name == "pg_opclass" {
+                    BTREE_OPCLASSES
+                        .iter()
+                        .map(|class| {
+                            vec![
+                                Value::Signed(class.oid),
+                                Value::Signed(BTREE_ACCESS_METHOD),
+                                Value::Null,
+                                Value::Text(class.name.into()),
+                                Value::Signed(class.input),
+                                Value::Signed(0),
+                                Value::Text("true".into()),
+                                Value::Signed(class.family),
+                                Value::Signed(owner),
+                                Value::Signed(11),
+                            ]
+                        })
+                        .collect()
+                } else {
+                    // The families are projected from the same class registry;
+                    // integer widths intentionally share integer_ops.
+                    let mut seen = std::collections::BTreeSet::new();
+                    BTREE_OPCLASSES
+                        .iter()
+                        .filter(|class| seen.insert(class.family))
+                        .map(|class| {
+                            vec![
+                                Value::Signed(class.family),
+                                Value::Null,
+                                Value::Text(class.family_name.into()),
+                                Value::Signed(BTREE_ACCESS_METHOD),
+                                Value::Signed(owner),
+                                Value::Signed(11),
+                            ]
+                        })
+                        .collect()
+                }
             }
             "pg_collation" => {
                 let id = snapshot
@@ -8430,7 +8491,6 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_collation", "collencoding") => (9, 3),
         ("pg_collation", "colllocale") => (10, 253),
         ("pg_opfamily", "oid") => (0, oid),
-        ("pg_opfamily", "xmin") => (1, 8),
         ("pg_opfamily", "opfname") => (2, crate::pg_result::CatalogColumnType::Name as u8),
         ("pg_opfamily", "opfmethod") => (3, oid),
         ("pg_opfamily", "opfowner") => (4, oid),
@@ -8471,7 +8531,6 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_rewrite", "is_instead") => (5, 1),
         ("pg_rewrite", "ev_qual") => (6, crate::pg_result::CatalogColumnType::PgNodeTree as u8),
         ("pg_rewrite", "ev_action") => (7, crate::pg_result::CatalogColumnType::PgNodeTree as u8),
-        ("pg_opclass", "xmin") => (2, 8),
         ("pg_opclass", "opcname") => (3, crate::pg_result::CatalogColumnType::Name as u8),
         ("pg_opclass", "opcintype") => (4, oid),
         ("pg_opclass", "opckeytype") => (5, oid),
@@ -10744,15 +10803,70 @@ pub(crate) fn catalog_indexes(
     Ok(indexes)
 }
 
-// PostgreSQL 18.6 pg_opclass.dat: integer_ops family, btree method 403.
-// The relational runtime encodes signed integer datums in ordered keys and
-// checks unique integer keys immediately; arbitrary native collations and
-// custom methods do not establish equivalence to these builtins.
-const INTEGER_OPCLASSES: &[(i64, &str, i64)] = &[
-    (1979, "int2_ops", 21),
-    (1978, "int4_ops", 23),
-    (3124, "int8_ops", 20),
+// Verified against PostgreSQL 18.4 and 18.6. Registration and actual key
+// association share this source; varchar is binary-compatible with text, not a
+// separate varchar opclass. Family members (pg_amop/pg_amproc) remain unavailable.
+struct BtreeOpclass {
+    oid: i64,
+    name: &'static str,
+    input: i64,
+    family: i64,
+    family_name: &'static str,
+}
+const BTREE_OPCLASSES: &[BtreeOpclass] = &[
+    BtreeOpclass {
+        oid: 1979,
+        name: "int2_ops",
+        input: 21,
+        family: 1976,
+        family_name: "integer_ops",
+    },
+    BtreeOpclass {
+        oid: 1978,
+        name: "int4_ops",
+        input: 23,
+        family: 1976,
+        family_name: "integer_ops",
+    },
+    BtreeOpclass {
+        oid: 3124,
+        name: "int8_ops",
+        input: 20,
+        family: 1976,
+        family_name: "integer_ops",
+    },
+    BtreeOpclass {
+        oid: 3126,
+        name: "text_ops",
+        input: 25,
+        family: 1994,
+        family_name: "text_ops",
+    },
 ];
+
+// The column's durable declaration must certify the comparator used by both
+// runtime_value_to_datum and the actual index encoder; database locale alone
+// cannot establish that an old/native varchar index has C comparison semantics.
+fn btree_key_registration(column: &astersql_meta_model::ColumnInfo) -> Option<(i64, i64)> {
+    if astersql_parser_mysql::r#type::HasUnsignedFlag(column.GetFlag()) {
+        return None;
+    }
+    let oid = native_column_type(column).ok()?.0;
+    let (input, collation) = match oid {
+        21 | 23 | 20 => (oid, 0),
+        1043 if column.FieldType.IsPostgreSQLDeclaration()
+            && column.FieldType.PostgreSQLTextOid() == Some(1043)
+            && column.GetCollate() == "utf8mb4_0900_bin" =>
+        {
+            (25, 100)
+        }
+        _ => return None,
+    };
+    BTREE_OPCLASSES
+        .iter()
+        .find(|class| class.input == input)
+        .map(|class| (class.oid, collation))
+}
 // Read the version from the same immutable model that supplies object identity.
 // An absent/invalid certificate remains unknown, never a synthesized transaction.
 fn catalog_row_xmin(model: &astersql_meta_model::TableInfo, key: &str) -> Value {
@@ -10991,27 +11105,32 @@ fn index_constraint_rows_with_local(
                 // with direction/NULL ordering or INCLUDE are rejected before DDL
                 // because the native model cannot preserve those facts.
                 row[8] = Value::Text(vec!["0"; columns.len()].join(" "));
-                // Signed integer keys use the same ordered integer encoding and
-                // equality checks as the runtime's relational indexes. No string
-                // collation or noninteger operator class is inferred here.
-                let classes: Option<Vec<_>> = index
+                let registrations: Option<Vec<_>> = index
                     .Columns
                     .iter()
                     .map(|key| {
-                        let column = model.Columns.iter().find(|c| c.Name.O == key.Name.O)?;
-                        if astersql_parser_mysql::r#type::HasUnsignedFlag(column.GetFlag()) {
-                            return None;
-                        }
-                        let oid = native_column_type(column).ok()?.0;
-                        INTEGER_OPCLASSES
+                        let column = model
+                            .Columns
                             .iter()
-                            .find(|(_, _, input)| *input == oid)
-                            .map(|(oid, _, _)| oid.to_string())
+                            .find(|column| column.Name.O == key.Name.O)?;
+                        btree_key_registration(column)
                     })
                     .collect();
-                if let Some(classes) = classes {
-                    row[9] = Value::Text(classes.join(" "));
-                    row[10] = Value::Text(vec!["0"; columns.len()].join(" "));
+                if let Some(registrations) = registrations {
+                    row[9] = Value::Text(
+                        registrations
+                            .iter()
+                            .map(|(class, _)| class.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                    row[10] = Value::Text(
+                        registrations
+                            .iter()
+                            .map(|(_, collation)| collation.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
                 }
                 // Only synchronous ordinary indexes are exposed. EXCLUDE,
                 // deferred constraints, CLUSTER, concurrent rebuilds and replica

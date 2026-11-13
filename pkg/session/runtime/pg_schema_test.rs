@@ -2194,6 +2194,10 @@ fn cat14_59_catalog_fact_persistence_and_legacy_registration() {
             .unwrap()
     };
     assert_eq!(versions(&reopened), before);
+    assert_eq!(
+        standard().btree_registration_owner,
+        Some(native.pg_database_role_id("root").unwrap())
+    );
     assert!(
         standard()
             .namespace_comments
@@ -2211,13 +2215,22 @@ fn cat14_59_catalog_fact_persistence_and_legacy_registration() {
                 .unwrap();
                 json.as_object_mut()
                     .unwrap()
+                    .remove("btree_registration_owner");
+                json.as_object_mut()
+                    .unwrap()
                     .remove("internal_language_owner");
                 txn.Set(key.clone(), serde_json::to_vec(&json).unwrap())
             })
         })
         .unwrap();
+    assert!(standard().btree_registration_owner.is_none());
     assert!(standard().internal_language_owner.is_none());
     pg.pg_initialize_standard_schema().unwrap();
+    domain.reload().unwrap();
+    assert!(
+        standard().btree_registration_owner.is_none(),
+        "historical btree registration is not inferred at startup/reload"
+    );
     assert!(
         standard().internal_language_owner.is_none(),
         "startup must not infer historical policy"

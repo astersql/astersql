@@ -34360,3 +34360,263 @@ fn cat60_varchar_index_order() {
         std::panic::resume_unwind(error);
     }
 }
+
+#[test]
+fn cat60_index_registration() {
+    fn refresh_error_state(messages: &[(u8, Vec<u8>)]) -> String {
+        messages
+            .iter()
+            .find(|m| m.0 == b'E')
+            .and_then(|m| m.1.split(|b| *b == 0).find(|v| v.first() == Some(&b'C')))
+            .map(|v| String::from_utf8_lossy(&v[1..]).into_owned())
+            .unwrap_or_else(|| "success".into())
+    }
+    const REGISTRY: &str = "SELECT c.oid,c.opcname,c.opcmethod,c.opcintype,c.opckeytype,c.opcdefault,c.opcfamily,c.opcnamespace,f.opfname,f.opfmethod,f.opfnamespace,a.amname,pg_indexam_has_property(a.oid,'can_order'),c.opcowner=f.opfowner,c.opcowner=n.nspowner FROM pg_opclass c JOIN pg_opfamily f ON c.opcfamily=f.oid JOIN pg_am a ON c.opcmethod=a.oid JOIN pg_namespace n ON c.opcnamespace=n.oid WHERE c.oid IN (1978,1979,3124,3126) ORDER BY c.oid";
+    const INDEX: &str = "SELECT c.relname,i.indkey,i.indclass,i.indcollation FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid='public.cat60_registration'::regclass::oid ORDER BY c.relname";
+    fn expect(socket: &mut TcpStream, sql: &str, expected: Vec<Vec<u8>>) {
+        let got = refresh_query_ok(socket, sql, b'I');
+        assert_eq!(
+            got.iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| m.1.clone())
+                .collect::<Vec<_>>(),
+            expected,
+            "{sql}"
+        );
+    }
+    fn indexes(socket: &mut TcpStream) {
+        expect(
+            socket,
+            INDEX,
+            vec![
+                row(&[
+                    Some("cat60_registration_key"),
+                    Some("2 1"),
+                    Some("3126 1978"),
+                    Some("100 0"),
+                ]),
+                row(&[
+                    Some("cat60_registration_note"),
+                    Some("2"),
+                    Some("3126"),
+                    Some("100"),
+                ]),
+                row(&[
+                    Some("cat60_registration_pkey"),
+                    Some("1"),
+                    Some("1978"),
+                    Some("0"),
+                ]),
+            ],
+        );
+        for (slot, class, typ, family, collation) in [
+            (0, "3126", "25", "1994", "100"),
+            (1, "1978", "23", "1976", "0"),
+        ] {
+            expect(
+                socket,
+                &format!(
+                    "SELECT o.oid,o.opcintype,f.oid,a.amname,i.indcollation[{slot}] FROM pg_index i JOIN pg_class c ON i.indexrelid=c.oid JOIN pg_opclass o ON o.oid=i.indclass[{slot}] JOIN pg_opfamily f ON f.oid=o.opcfamily JOIN pg_am a ON a.oid=f.opfmethod WHERE c.relname='cat60_registration_key'"
+                ),
+                vec![row(&[
+                    Some(class),
+                    Some(typ),
+                    Some(family),
+                    Some("btree"),
+                    Some(collation),
+                ])],
+            );
+        }
+    }
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let connect = |user: &str, db: &str| {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0{db}\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = until_ready(&mut socket);
+        assert!(!startup.iter().any(|m| m.0 == b'E'), "{startup:?}");
+        socket
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut boot = connect("root", "test");
+        refresh_query_ok(
+            &mut boot,
+            "CREATE ROLE cat60_registration_reader LOGIN",
+            b'I',
+        );
+        refresh_query_ok(&mut boot, "CREATE DATABASE cat60_registration_db", b'I');
+        let mut owner = connect("root", "cat60_registration_db");
+        let mut reader = connect("cat60_registration_reader", "cat60_registration_db");
+        expect(
+            &mut reader,
+            REGISTRY,
+            [
+                ("1978", "int4_ops", "23", "1976", "integer_ops"),
+                ("1979", "int2_ops", "21", "1976", "integer_ops"),
+                ("3124", "int8_ops", "20", "1976", "integer_ops"),
+                ("3126", "text_ops", "25", "1994", "text_ops"),
+            ]
+            .iter()
+            .map(|(oid, name, typ, fam, fname)| {
+                row(&[
+                    Some(oid),
+                    Some(name),
+                    Some("403"),
+                    Some(typ),
+                    Some("0"),
+                    Some("t"),
+                    Some(fam),
+                    Some("11"),
+                    Some(fname),
+                    Some("403"),
+                    Some("11"),
+                    Some("btree"),
+                    Some("t"),
+                    Some("t"),
+                    Some("t"),
+                ])
+            })
+            .collect(),
+        );
+        for _cycle in 0..2 {
+            refresh_query_ok(
+                &mut owner,
+                "CREATE TABLE public.cat60_registration (id integer PRIMARY KEY,note varchar(30),CONSTRAINT cat60_registration_key UNIQUE(note,id))",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "INSERT INTO cat60_registration VALUES (1,'a'),(2,'a ')",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "CREATE INDEX cat60_registration_note ON cat60_registration(note)",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "GRANT SELECT ON cat60_registration TO cat60_registration_reader",
+                b'I',
+            );
+            indexes(&mut reader);
+            assert_eq!(
+                refresh_error_state(&query(
+                    &mut reader,
+                    "INSERT INTO cat60_registration VALUES (99,'forbidden')"
+                )),
+                "42501"
+            );
+            refresh_query_ok(
+                &mut owner,
+                "ALTER TABLE cat60_registration RENAME COLUMN note TO label",
+                b'I',
+            );
+            domain.reload().unwrap();
+            assert_eq!(
+                refresh_query_ok(&mut reader, REGISTRY, b'I')
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .count(),
+                4
+            );
+            indexes(&mut reader);
+            expect(
+                &mut reader,
+                "SELECT id FROM cat60_registration WHERE label='a'",
+                vec![row(&[Some("1")])],
+            );
+            refresh_query_ok(&mut owner, "DROP INDEX cat60_registration_note", b'I');
+            refresh_query_ok(
+                &mut owner,
+                "CREATE INDEX cat60_registration_note ON cat60_registration(label)",
+                b'I',
+            );
+            indexes(&mut reader);
+            for sql in [
+                "CREATE INDEX bad_expr ON cat60_registration ((lower(label)))",
+                "CREATE INDEX bad_include ON cat60_registration(id) INCLUDE(label)",
+                "CREATE INDEX bad_method ON cat60_registration USING hash(id)",
+            ] {
+                let got = query(&mut owner, sql);
+                assert_eq!(refresh_error_state(&got), "0A000", "{sql}: {got:?}");
+            }
+            refresh_query_ok(&mut owner, "DROP TABLE cat60_registration", b'I');
+        }
+        // Native keys in a verified database still need their own declaration.
+        native.execute("USE cat60_registration_db").unwrap();
+        native
+            .execute("CREATE TABLE cat60_native_keys (v varchar(30), INDEX idx(v(3)))")
+            .unwrap();
+        assert_eq!(
+            refresh_error_state(&query(&mut reader, "SELECT indclass FROM pg_index")),
+            "0A000"
+        );
+        native.execute("DROP TABLE cat60_native_keys").unwrap();
+        native
+            .execute("CREATE TABLE cat60_native_keys (v varchar(30), INDEX idx(v))")
+            .unwrap();
+        assert_eq!(
+            refresh_error_state(&query(&mut reader, "SELECT indclass FROM pg_index")),
+            "0A000"
+        );
+        native.execute("DROP TABLE cat60_native_keys").unwrap();
+        for sql in [
+            "SELECT xmin FROM pg_opclass",
+            "SELECT xmin FROM pg_opfamily",
+        ] {
+            assert_eq!(refresh_error_state(&query(&mut reader, sql)), "0A000");
+        }
+        refresh_query_ok(
+            &mut boot,
+            "CREATE TABLE cat60_registration_unknown (v varchar(30), UNIQUE(v))",
+            b'I',
+        );
+        for sql in [
+            "SELECT indclass FROM pg_index",
+            "SELECT oid FROM pg_opclass WHERE oid=3126 LIMIT 0",
+            "SELECT oid FROM pg_opfamily WHERE opfname='text_ops'",
+        ] {
+            let got = query(&mut boot, sql);
+            assert_eq!(refresh_error_state(&got), "0A000", "{sql}: {got:?}");
+        }
+        refresh_query_ok(&mut boot, "DROP TABLE cat60_registration_unknown", b'I');
+        for sql in ["SELECT oid FROM pg_amop", "SELECT oid FROM pg_amproc"] {
+            assert_eq!(refresh_error_state(&query(&mut reader, sql)), "0A000");
+        }
+        send(&mut reader, b'X', &[]);
+        send(&mut owner, b'X', &[]);
+        refresh_query_ok(&mut boot, "DROP DATABASE cat60_registration_db", b'I');
+        refresh_query_ok(&mut boot, "DROP ROLE cat60_registration_reader", b'I');
+        send(&mut boot, b'X', &[]);
+    }));
+    service.close();
+    domain.close();
+    drop(native);
+    assert!(TcpStream::connect(addr).is_err());
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
