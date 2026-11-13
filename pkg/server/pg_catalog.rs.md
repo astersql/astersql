@@ -237,3 +237,9 @@ pg_language 增加 lanowner/lanacl 投影。只有持久 internal 注册已知�
 ## 2026-11-12 DataGrip namespace 版本类型发现
 
 `COLUMN_TYPES` 登记 xid/28 与对应数组身份 _xid/1011，供原始 pgJDBC OID 28 类型查询识别 DG-SCHEMA 的 state_number。类型输入身份分别为 50/750，scalar 长度4、by-value，数组元素28、长度-1、by-reference；这些常量逐项对照 PostgreSQL 18.4/18.6 实例。复用现有 pg_type 提供器、内建类型身份和既有 xid 结果编码，不新增 XID 分配、数组 codec 或事务路径。聚焦回归 `pg_datagrip_test::cat14_59` 同时覆盖原始类型发现与两条类型事实的文本/二进制结果。
+
+## 2026-11-13 普通持久表目录行 xmin
+
+pg_class slot4、pg_attribute slot13、pg_constraint slot16 从提供对象身份的同一不可变 TableInfo.PostgreSQLCatalogRowVersions 读取独立版本，分别使用 r/i:<索引ID>、a:<列ID>、c:<约束验证键>。声明统一复用 CatalogColumnType::Xid 和既有文本/二进制编码，来源1259/1249/2606，属性号-2，长度4、typmod -1。仅直接列投影保留来源，转换不伪称物理列。
+
+缺失或无效认证不从对象ID、TSO或读取事务补造；访问已存在行的未知xmin返回0A000，LEFT JOIN不存在行仍为SQL NULL。约束版本不由validation布尔值推断。Execute复用现有单快照，后续Execute看到新提交；已物化portal保留旧行版本。pg_class.reloptions及其他未实现系统目录版本门禁保持。聚焦测试pg_catalog_test::cat60_row_xmin_wire覆盖真实非owner服务、来源/codec、cast、跨提交portal、同步屏障快照、最大XID与耗尽不发布。

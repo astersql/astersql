@@ -2564,7 +2564,10 @@ impl CatalogQuery {
             ("pg_namespace", 0) => 1,
             ("pg_namespace", 5) => 3,
             ("pg_namespace", 6) => 4,
-            ("pg_namespace", 8) => -2,
+            ("pg_namespace", 8)
+            | ("pg_class", 4)
+            | ("pg_attribute", 13)
+            | ("pg_constraint", 16) => -2,
             ("pg_constraint", 0) => 1,
             ("pg_constraint", 1) => 2,
             ("pg_constraint", 2) => 4,
@@ -4714,6 +4717,22 @@ impl CatalogQuery {
                 let slot = self.column(path).expect("validated column").0;
                 let local = slot % CATALOG_ROW_WIDTH;
                 let base = slot - local;
+                if row[base] != Value::Null
+                    && row[slot] == Value::Null
+                    && self
+                        .relations()
+                        .nth(slot / CATALOG_ROW_WIDTH)
+                        .is_some_and(|r| {
+                            matches!(
+                                (r.name.as_str(), local),
+                                ("pg_class", 4) | ("pg_attribute", 13) | ("pg_constraint", 16)
+                            )
+                        })
+                {
+                    return Err(database_identity_unavailable(
+                        "PostgreSQL catalog row version is unavailable",
+                    ));
+                }
                 if local == 15
                     && row[base] != Value::Null
                     && row[slot] == Value::Null
@@ -7854,6 +7873,7 @@ pub(crate) fn class_rows(
             namespace,
             kind,
         );
+        relation[4] = catalog_row_xmin(model, "r");
         relation[11] = model.PostgreSQLOwner.map_or(Value::Null, Value::Signed);
         let indexes = catalog_indexes(model)?;
         if kind == "r" && model.PostgreSQLNumericText {
@@ -7892,6 +7912,7 @@ pub(crate) fn class_rows(
                     namespace,
                     if partitioned { "?" } else { "i" },
                 );
+                relation[4] = catalog_row_xmin(model, &format!("i:{}", index.ID));
                 relation[11] = model.PostgreSQLOwner.map_or(Value::Null, Value::Signed);
                 if !partitioned && index.PostgreSQLBuildComplete && is_ordinary_catalog_index(index)
                 {
@@ -8525,9 +8546,10 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_publication_rel", "prattrs") => {
             (4, crate::pg_result::CatalogColumnType::Int2Vector as u8)
         }
-        // No PG transaction/storage/partition/ACL facts back these fields yet.
+        // Storage options still have no durable PostgreSQL declaration.
         // Refuse the requested field at bind time, including LIMIT 0 and predicates.
-        ("pg_class", "xmin" | "reloptions") => return None,
+        ("pg_class", "reloptions") => return None,
+        ("pg_class", "xmin") => (4, crate::pg_result::CatalogColumnType::Xid as u8),
         ("pg_class", "reltablespace") => (14, oid),
         ("pg_class", "relam") => (15, oid),
         ("pg_class", "reltuples") => (CLASS_RELTUPLES, 4),
@@ -8665,7 +8687,7 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_constraint", "connoinherit") => (13, 1),
         ("pg_constraint", "conbin") => (14, crate::pg_result::CatalogColumnType::PgNodeTree as u8),
         ("pg_constraint", "conexclop") => (15, crate::pg_result::CatalogColumnType::OidArray as u8),
-        ("pg_constraint", "xmin") => (16, 8),
+        ("pg_constraint", "xmin") => (16, crate::pg_result::CatalogColumnType::Xid as u8),
         ("pg_attribute", "attrelid") => (0, oid),
         ("pg_attribute", "attnum") => (1, 2),
         ("pg_attribute", "attname") => (2, crate::pg_result::CatalogColumnType::Name as u8),
@@ -8681,7 +8703,7 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
             (11, crate::pg_result::CatalogColumnType::TextArray as u8)
         }
         ("pg_attribute", "atthasdef") => (12, 1),
-        ("pg_attribute", "xmin") => (13, 8),
+        ("pg_attribute", "xmin") => (13, crate::pg_result::CatalogColumnType::Xid as u8),
         ("pg_attribute", "attcollation") => (15, oid),
         ("pg_attribute", "attlen") => (16, 2),
         ("pg_type", "typcollation") => (21, oid),
@@ -10606,7 +10628,7 @@ pub(crate) fn column_catalog_rows(
                             .unwrap_or(has_definition)
                             .to_string(),
                     ),
-                    Value::Null,
+                    catalog_row_xmin(model, &format!("a:{}", column.ID)),
                     Value::Null, // ACL is resolved against the session actor
                     if builtin_collation(oid) == 0 || model.PostgreSQLNumericText {
                         Value::Signed(builtin_collation(oid))
@@ -10731,6 +10753,16 @@ const INTEGER_OPCLASSES: &[(i64, &str, i64)] = &[
     (1978, "int4_ops", 23),
     (3124, "int8_ops", 20),
 ];
+// Read the version from the same immutable model that supplies object identity.
+// An absent/invalid certificate remains unknown, never a synthesized transaction.
+fn catalog_row_xmin(model: &astersql_meta_model::TableInfo, key: &str) -> Value {
+    model
+        .PostgreSQLCatalogRowVersions
+        .get(key)
+        .filter(|(generation, xid)| *generation > 0 && *xid >= 3)
+        .map_or(Value::Null, |(_, xid)| Value::Signed(i64::from(*xid)))
+}
+
 // A certificate is written only by synchronous PG CREATE TABLE after rejecting
 // deferred/NOT VALID/partition forms, before publishing its empty storage. Native
 // legacy models and subsequently introduced identities have no certificate.
@@ -10740,6 +10772,7 @@ fn constraint_state_row(
     key: &str,
     enforced: bool,
 ) {
+    row[16] = catalog_row_xmin(model, &format!("c:{key}"));
     if model.Partition.is_some() {
         return;
     }

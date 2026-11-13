@@ -457,6 +457,377 @@ fn cat60_row_mutation() {
     }
 }
 
+#[test]
+fn cat60_row_xmin_wire() {
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::ConcreteSession;
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let writer = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+        writer
+            .pg_initialize_standard_schema_with_types(&crate::pg_catalog::builtin_type_identities())
+            .unwrap();
+        writer.execute("CREATE TABLE cat60_wire (a integer PRIMARY KEY,b integer,CONSTRAINT cat60_wire_uq UNIQUE(a,b))").unwrap();
+        let initial = domain.table_by_name("test", "cat60_wire").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        struct Close(Arc<PgService>);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let service = Close(
+            PgService::start(
+                listener,
+                Arc::new(ConcreteSessionDriver::new_for_test(
+                    domain.clone(),
+                    BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+                )),
+                Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+                false,
+            )
+            .unwrap(),
+        );
+        let connect = |role: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let body = [
+                196608u32.to_be_bytes().as_slice(),
+                format!("user\0{role}\0database\0test\0\0").as_bytes(),
+            ]
+            .concat();
+            socket
+                .write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&body).unwrap();
+            assert!(until_ready(&mut socket).iter().all(|m| m.0 != b'E'));
+            socket
+        };
+        let mut admin = connect("root");
+        refresh_query_ok(&mut admin, "CREATE ROLE cat60_mutation_reader LOGIN", b'I');
+        refresh_query_ok(
+            &mut admin,
+            "GRANT CONNECT ON DATABASE test TO cat60_mutation_reader",
+            b'I',
+        );
+        let mut reader = connect("cat60_mutation_reader");
+        let current = || domain.table_by_name("test", "cat60_wire").unwrap();
+        let sqls = [
+            (
+                "SELECT xmin FROM pg_class WHERE relname='cat60_wire'".to_string(),
+                1259u32,
+                "r".to_string(),
+            ),
+            (
+                "SELECT xmin FROM pg_class WHERE relname='cat60_wire_uq'".to_string(),
+                1259,
+                format!(
+                    "i:{}",
+                    initial
+                        .Indices
+                        .iter()
+                        .find(|i| i.Name.O == "cat60_wire_uq")
+                        .unwrap()
+                        .ID
+                ),
+            ),
+            (
+                format!(
+                    "SELECT xmin FROM pg_attribute WHERE attrelid={} AND attname='b'",
+                    crate::pg_oid::table_oid(initial.ID).unwrap()
+                ),
+                1249,
+                format!("a:{}", initial.Columns[1].ID),
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='cat60_wire_uq'".to_string(),
+                2606,
+                format!(
+                    "c:i:{}",
+                    initial
+                        .Indices
+                        .iter()
+                        .find(|i| i.Name.O == "cat60_wire_uq")
+                        .unwrap()
+                        .ID
+                ),
+            ),
+        ];
+        let check = |socket: &mut TcpStream, sql: &str, origin: u32, xid: u32| {
+            let messages = refresh_query_ok(socket, sql, b'I');
+            let description = [
+                b"\0\x01xmin\0".as_slice(),
+                &origin.to_be_bytes(),
+                &(-2i16).to_be_bytes(),
+                &28u32.to_be_bytes(),
+                &4i16.to_be_bytes(),
+                &(-1i32).to_be_bytes(),
+                &0i16.to_be_bytes(),
+            ]
+            .concat();
+            assert_eq!(messages[0], (b'T', description.clone()), "{sql}");
+            assert_eq!(messages[1], (b'D', row(&[Some(&xid.to_string())])), "{sql}");
+            send(
+                socket,
+                b'P',
+                &[b"wire\0".as_slice(), sql.as_bytes(), b"\0\0\0"].concat(),
+            );
+            send(socket, b'S', b"");
+            assert_eq!(
+                until_ready(socket).iter().map(|m| m.0).collect::<Vec<_>>(),
+                b"1Z"
+            );
+            for format in [0i16, 1] {
+                send(
+                    socket,
+                    b'B',
+                    &[b"\0wire\0\0\0\0\0\0\x01".as_slice(), &format.to_be_bytes()].concat(),
+                );
+                send(socket, b'D', b"P\0");
+                send(socket, b'E', b"\0\0\0\0\0");
+                send(socket, b'S', b"");
+                let bound = until_ready(socket);
+                assert_eq!(
+                    bound.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"2TDCZ",
+                    "{bound:?}"
+                );
+                let mut desc = description.clone();
+                *desc.last_mut().unwrap() = format as u8;
+                assert_eq!(bound[1], (b'T', desc));
+                let expected = if format == 0 {
+                    row(&[Some(&xid.to_string())])
+                } else {
+                    [
+                        &1i16.to_be_bytes()[..],
+                        &4i32.to_be_bytes(),
+                        &xid.to_be_bytes(),
+                    ]
+                    .concat()
+                };
+                assert_eq!(bound[2], (b'D', expected));
+            }
+            send(socket, b'C', b"Swire\0");
+            send(socket, b'S', b"");
+            assert_eq!(
+                until_ready(socket).iter().map(|m| m.0).collect::<Vec<_>>(),
+                b"3Z"
+            );
+        };
+        for (sql, origin, key) in &sqls {
+            check(
+                &mut reader,
+                sql,
+                *origin,
+                current().PostgreSQLCatalogRowVersions[key].1,
+            );
+        }
+        // The unchanged full PG18 column template now works for certified rows.
+        let doc = include_str!("../../docs/postgresql-protocol-first-phase.md");
+        let template = doc
+            .split("#### RetrieveColumns")
+            .nth(1)
+            .unwrap()
+            .split("```sql")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        let schema = domain
+            .info_schema()
+            .SchemaByName(&astersql_infoschema::CiString::new("test"))
+            .unwrap();
+        let template = template.replace(
+            "$1",
+            &crate::pg_oid::namespace_oid(schema.id).unwrap().to_string(),
+        );
+        let complete = refresh_query_ok(&mut reader, &template, b'I');
+        assert_eq!(
+            columns(&complete[0].1)[3],
+            ("column_state_number".into(), 28)
+        );
+        assert_eq!(complete.iter().filter(|m| m.0 == b'D').count(), 2);
+        let cast = refresh_query_ok(
+            &mut reader,
+            "SELECT xmin::varchar::bigint FROM pg_class WHERE relname='cat60_wire'",
+            b'I',
+        );
+        assert_eq!(
+            cast[1],
+            (
+                b'D',
+                row(&[Some(
+                    &initial.PostgreSQLCatalogRowVersions["r"].1.to_string()
+                )])
+            )
+        );
+        // One materialized portal keeps its two copies of the row across a commit.
+        let repeated = format!("{} UNION ALL {}", sqls[0].0, sqls[0].0);
+        send(
+            &mut reader,
+            b'P',
+            &[b"frozen\0".as_slice(), repeated.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(&mut reader, b'B', b"held\0frozen\0\0\0\0\0\0\0");
+        send(&mut reader, b'E', b"held\0\0\0\0\x01");
+        send(&mut reader, b'H', b"");
+        let mut first = Vec::new();
+        loop {
+            let m = read(&mut reader);
+            let done = m.0 == b's';
+            first.push(m);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(first.iter().map(|m| m.0).collect::<Vec<_>>(), b"12Ds");
+        refresh_query_ok(
+            &mut admin,
+            "GRANT SELECT ON cat60_wire TO cat60_mutation_reader",
+            b'I',
+        );
+        let updated = current();
+        assert_ne!(
+            updated.PostgreSQLCatalogRowVersions["r"],
+            initial.PostgreSQLCatalogRowVersions["r"]
+        );
+        send(&mut reader, b'E', b"held\0\0\0\0\0");
+        send(&mut reader, b'S', b"");
+        let rest = until_ready(&mut reader);
+        assert_eq!(rest[0], first[2]);
+        check(
+            &mut reader,
+            &sqls[0].0,
+            1259,
+            updated.PostgreSQLCatalogRowVersions["r"].1,
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        *CAT60_XMIN_BARRIER.lock().unwrap() = Some(CatalogSnapshotBarrier {
+            entered: entered_tx,
+            resume: resume_rx,
+        });
+        let same_snapshot = "SELECT a.attname,a.xmin,c.xmin,c.oid FROM pg_attribute a JOIN pg_class c ON a.attrelid=c.oid WHERE c.relname='cat60_wire' AND a.attname='b'";
+        let worker = std::thread::spawn(move || {
+            let messages = refresh_query_ok(&mut reader, same_snapshot, b'I');
+            (reader, messages)
+        });
+        entered_rx.recv_timeout(SNAPSHOT_TIMEOUT).unwrap();
+        refresh_query_ok(&mut admin, "GRANT SELECT ON cat60_wire TO PUBLIC", b'I');
+        refresh_query_ok(
+            &mut admin,
+            "ALTER TABLE cat60_wire RENAME COLUMN b TO renamed",
+            b'I',
+        );
+        resume_tx.send(()).unwrap();
+        let (mut reader, snapshot_rows) = worker.join().unwrap();
+        assert_eq!(
+            snapshot_rows[1],
+            (
+                b'D',
+                row(&[
+                    Some("b"),
+                    Some(
+                        &updated.PostgreSQLCatalogRowVersions[&sqls[2].2]
+                            .1
+                            .to_string()
+                    ),
+                    Some(&updated.PostgreSQLCatalogRowVersions["r"].1.to_string()),
+                    Some(&crate::pg_oid::table_oid(initial.ID).unwrap().to_string())
+                ])
+            )
+        );
+        let fresh = current();
+        check(
+            &mut reader,
+            &sqls[2].0.replace("attname='b'", "attname='renamed'"),
+            1249,
+            fresh.PostgreSQLCatalogRowVersions[&sqls[2].2].1,
+        );
+        send(&mut reader, b'C', b"Pheld\0");
+        send(&mut reader, b'S', b"");
+        let _ = until_ready(&mut reader);
+        send(&mut reader, b'C', b"Sfrozen\0");
+        send(&mut reader, b'S', b"");
+        let _ = until_ready(&mut reader);
+        let null = refresh_query_ok(
+            &mut reader,
+            "SELECT c.xmin FROM pg_class t LEFT JOIN pg_class c ON c.oid=0 WHERE t.relname='cat60_wire'",
+            b'I',
+        );
+        assert_eq!(null[1], (b'D', row(&[None])));
+        native.execute("CREATE TABLE cat60_native (a INT)").unwrap();
+        let unknown = query(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='cat60_native'",
+        );
+        assert!(
+            unknown
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"0A000")),
+            "{unknown:?}"
+        );
+        native.execute("DROP TABLE cat60_native").unwrap();
+        drop(reader);
+        refresh_query_ok(
+            &mut admin,
+            "REVOKE SELECT ON cat60_wire FROM cat60_mutation_reader",
+            b'I',
+        );
+        refresh_query_ok(&mut admin, "DROP ROLE cat60_mutation_reader", b'I');
+        domain.storage_handle().with_storage(|store| {
+            let mut txn = store.Begin(&[]).unwrap();
+            txn.Set(
+                astersql_meta::transaction_meta_string_key(b"PgTransactionID"),
+                (u32::MAX - 1).to_string().into_bytes(),
+            )
+            .unwrap();
+            txn.Commit(&astersql_kv::Context::default()).unwrap();
+        });
+        refresh_query_ok(&mut admin, "GRANT SELECT ON cat60_wire TO PUBLIC", b'I');
+        check(&mut admin, &sqls[0].0, 1259, u32::MAX);
+        let boundary = current();
+        for sql in [
+            "GRANT SELECT ON cat60_wire TO PUBLIC",
+            "CREATE TABLE cat60_exhausted (a integer)",
+        ] {
+            let exhausted = query(&mut admin, sql);
+            assert!(
+                exhausted
+                    .iter()
+                    .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"54000")),
+                "{exhausted:?}"
+            );
+        }
+        assert_eq!(
+            current().PostgreSQLCatalogRowVersions,
+            boundary.PostgreSQLCatalogRowVersions
+        );
+        assert!(domain.table_by_name("test", "cat60_exhausted").is_err());
+        for value in [0u32, 2147483648, u32::MAX] {
+            let q = refresh_query_ok(
+                &mut admin,
+                &format!("SELECT '{value}'::xid FROM pg_class WHERE relname='cat60_wire'"),
+                b'I',
+            );
+            assert_eq!(q[1], (b'D', row(&[Some(&value.to_string())])));
+        }
+        native.execute("DROP TABLE cat60_wire").unwrap();
+        drop(admin);
+        drop(service);
+        assert!(TcpStream::connect(address).is_err());
+    }));
+    drop(native);
+    domain.close();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
 fn read(socket: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut header = [0; 5];
     socket.read_exact(&mut header).unwrap();
@@ -2228,10 +2599,20 @@ fn pg_introspection_columns_live() {
         .find(|s| s.name.lower == "test")
         .unwrap();
     let namespace = crate::pg_oid::namespace_oid(schema.id).unwrap();
+    // Native metadata has no certified PG row version. Keep the original
+    // template's gate explicit, then exercise every backed structural field.
+    let unavailable = query(&mut socket, &template.replace("$1", &namespace.to_string()));
+    assert!(
+        unavailable
+            .iter()
+            .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"0A000")),
+        "{unavailable:?}"
+    );
+    let template = template.replace("       C.xmin as column_state_number,\n", "");
     let full = query(&mut socket, &template.replace("$1", &namespace.to_string()));
     assert_eq!(full[0].0, b'T', "complete PG18 column template: {full:?}");
     assert_eq!(full.iter().filter(|(tag, _)| *tag == b'D').count(), 5);
-    assert_eq!(columns(&full[0].1)[11].1, 1009);
+    assert_eq!(columns(&full[0].1)[10].1, 1009);
     let types_template = source
         .split("#### RetrieveDataTypes")
         .nth(1)
@@ -2410,9 +2791,19 @@ fn pg_introspection_columns_live() {
     }
     let result = query(
         &mut socket,
-        "SELECT xmin,attfdwoptions,attidentity,attgenerated FROM pg_attribute WHERE attrelid='public.columns_live'::regclass::oid AND attname='id'",
+        "SELECT attfdwoptions,attidentity,attgenerated FROM pg_attribute WHERE attrelid='public.columns_live'::regclass::oid AND attname='id'",
     );
-    assert_eq!(result[1], (b'D', row(&[None, None, Some(""), Some("")])));
+    assert_eq!(result[1], (b'D', row(&[None, Some(""), Some("")])));
+    let unknown = query(
+        &mut socket,
+        "SELECT xmin FROM pg_attribute WHERE attrelid='public.columns_live'::regclass::oid AND attname='id'",
+    );
+    assert!(
+        unknown
+            .iter()
+            .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"0A000")),
+        "{unknown:?}"
+    );
     let result = query(
         &mut socket,
         "SELECT format_type(NULL,NULL), format_type(0,-1), format_type(999999,-1), format_type(1042,NULL), format_type(1042,-1), format_type(23,7), format_type(1009,NULL), pg_get_expr(NULL,0) FROM pg_type LIMIT 1",
@@ -2625,10 +3016,20 @@ fn pg_introspection_constraints_live() {
             ])));
     let result = query(
         &mut socket,
-        "SELECT conname,contype,conkey,confkey,confupdtype,confdeltype,pg_get_constraintdef(oid),xmin FROM pg_constraint WHERE conrelid='public.constraints_child'::regclass::oid",
+        "SELECT conname,contype,conkey,confkey,confupdtype,confdeltype,pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='public.constraints_child'::regclass::oid",
     );
     assert_eq!(result[0].0, b'T', "real FK catalog: {result:?}");
-    assert!(result.iter().any(|m| m.0==b'D' && m.1==row(&[Some("fk_parent"),Some("f"),Some("{1,2}"),Some("{1,2}"),Some("r"),Some("c"),Some("FOREIGN KEY (\"a\", \"b\") REFERENCES public.\"constraints_parent\" (\"a\", \"b\") ON UPDATE RESTRICT ON DELETE CASCADE"),None])),"{result:?}");
+    assert!(result.iter().any(|m| m.0==b'D' && m.1==row(&[Some("fk_parent"),Some("f"),Some("{1,2}"),Some("{1,2}"),Some("r"),Some("c"),Some("FOREIGN KEY (\"a\", \"b\") REFERENCES public.\"constraints_parent\" (\"a\", \"b\") ON UPDATE RESTRICT ON DELETE CASCADE")])),"{result:?}");
+    let unknown = query(
+        &mut socket,
+        "SELECT xmin FROM pg_constraint WHERE conrelid='public.constraints_child'::regclass::oid",
+    );
+    assert!(
+        unknown
+            .iter()
+            .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"0A000")),
+        "{unknown:?}"
+    );
     let result = query(
         &mut socket,
         "SELECT conname,contype,conkey,pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='public.constraints_parent'::regclass::oid ORDER BY conname",
@@ -4815,7 +5216,18 @@ fn pg13_007_contract() {
         .execute("CREATE TABLE pg13_007_admin.native_copy LIKE pg13_007_admin.rel_t")
         .unwrap();
     assert_eq!(storage_options("native_copy"), None);
-    for field in ["xmin", "reloptions"] {
+    let versions = domain.table_by_name("pg13_007_admin", "rel_t").unwrap();
+    let known = query(&mut a, "SELECT xmin FROM pg_class WHERE relname='rel_t'");
+    assert_eq!(
+        known[1],
+        (
+            b'D',
+            row(&[Some(
+                &versions.PostgreSQLCatalogRowVersions["r"].1.to_string()
+            )])
+        )
+    );
+    for field in ["reloptions"] {
         let got = query(
             &mut a,
             &format!("SELECT c.{field} FROM pg_catalog.pg_class c WHERE c.relname='rel_t'"),
@@ -30362,11 +30774,31 @@ struct CatalogSnapshotBarrier {
 static CATALOG_SNAPSHOT_BARRIER: std::sync::Mutex<Option<CatalogSnapshotBarrier>> =
     std::sync::Mutex::new(None);
 
+static CAT60_XMIN_BARRIER: std::sync::Mutex<Option<CatalogSnapshotBarrier>> =
+    std::sync::Mutex::new(None);
+
 pub(crate) fn pause_before_snapshot_provider(
     database: &str,
     provider: &str,
     snapshot: Option<&astersql_infoschema::SchemaRef>,
 ) {
+    if database == "test"
+        && provider == "pg_class"
+        && snapshot.is_some_and(|s| {
+            s.SchemaTableInfos(&astersql_infoschema::CiString::new("test"))
+                .is_ok_and(|tables| tables.iter().any(|t| t.name.original == "cat60_wire"))
+        })
+    {
+        if let Some(barrier) = CAT60_XMIN_BARRIER.lock().unwrap().take() {
+            if barrier
+                .entered
+                .send(snapshot.unwrap().SchemaMetaVersion())
+                .is_ok()
+            {
+                let _ = barrier.resume.recv_timeout(SNAPSHOT_TIMEOUT);
+            }
+        }
+    }
     // The C and nested probes have already read pg_attribute at this boundary.
     if database == SNAPSHOT_CATALOG_DB && provider == "pg_class" {
         let barrier = CATALOG_SNAPSHOT_BARRIER.lock().unwrap().take();
