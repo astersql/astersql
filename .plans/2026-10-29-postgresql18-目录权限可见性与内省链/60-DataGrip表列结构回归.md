@@ -100,7 +100,7 @@ Bazel按根完整触发清单判断：新workspace、Bazel文件、Go增删改�
 
 标记已完成前，保存文件/符号、行为断言、精确命令、退出码、有效测试数量、当前完整SHA、正确性/兼容性/性能风险及未验证项；Rust任务另记录实际槽位与绝对CARGO_TARGET_DIR。将证据摘要及提交SHA追加到`.plans/2026-10-29-postgresql18-目录权限可见性与内省链/接口与证据.md`相应任务条目，供删除任务文件后追溯；该文件仅在串行批次更新。
 
-有实际代码/测试/配置/文档变更时使用`$git-commit`只提交本任务变更，排除无关工作区内容；只有编号文件状态更新或删除不单独提交。成功后按prompt删除本编号文件。因无关环境无法验证可标`已完成，待回归`并保留本文件及具体缺证，不宣称通过；缺必要实现/接口应标`已阻塞`，不能包装为环境问题。不得修改只读plan.md。
+有实际代码/测试/配置/文档变更时使用`$git-commit`只提交本任务变更，排除无关工作区内容；只有编号文件状态更新或删除不单独提交。成功后按prompt删除本编号文件。因无关环境无法验证可标`待回归`并保留本文件及具体缺证，不宣称通过；缺必要实现/接口应标`已阻塞`，不能包装为环境问题。不得修改只读plan.md。
 
 ## 进度（Progress）
 
@@ -180,3 +180,16 @@ Bazel按根完整触发清单判断：新workspace、Bazel文件、Go增删改�
     git diff --check  # 0
 
 最小恢复条件仍为上游可消费接口。关系、属性和完整约束版本需要共享目录的真实 PostgreSQL 行 XID、快照可见性和 wire 描述，关系还需要可证明的实际选项或无选项事实。索引侧需要给现有整数键及实采 varchar 键提供可连接的真实注册和比较规则关联。若改验收为受限全量刷新，需要验收方明确调整真实 SQL、状态字段及索引覆盖的契约。当前未进入 Ready 或提交阶段，只有本编号文件新增阻塞证据。
+
+
+### 2026-11-12 当前上游交付复核
+
+执行基线 `953c2adf2747c088b8ecd224f7dd8587eaf8ac07`。本轮仅复核恢复前提，状态仍为已阻塞；未修改生产代码、测试或只读 plan.md，未重跑旧临时原型。工作区原有 PG事务身份与DataGrip刷新批次 2–7 编号文件删除属于其他工作，未触碰。
+
+此前“没有 xid wire 支持”的描述已被后续交付部分替代：共享持久 PG XID 分配已由 `67a4a87dbf7776c8149ac0646271f105d4c18b9e` 提供，namespace 持久版本及 xid wire 由 `bc4bd8c917838291909a88ec1b9fdd9269839fa3` 提供；DataGrip 类型发现修复为 `ced54074d228dc9371924f2dc17f00185dc4d3fb`。这些交付的运行证据见 `../2026-11-09-postgresql18-PG事务身份与DataGrip刷新/证据.md`。后续目录行版本主责必须复用现有分配器和编码，不能再次建设。namespace 的通过证据不代表关系、属性、索引关系或约束已持久化逐行版本。
+
+当前源码仍确认两项必要上游接口缺失：`pkg/server/pg_catalog.rs:8530` 的 `column_catalog_field` 明确拒绝 pg_class.xmin/reloptions；pg_attribute.xmin 和 pg_constraint.xmin 仍绑定旧 int8 槽（8684/8668），不具备本任务要求的逐行 xid 来源。`provider_rows` 在 4201–4207 对 pg_opfamily/pg_opclass 明确返回注册事实不可用。TableInfo::PostgreSQLStorageOptions 已存在，但目录尚未消费。上游 `目录上游事实/2-目录行事务身份.md`、`3-索引注册与比较事实.md` 均保留未开始和待验证状态，没有对应行为通过交接。最新 DataGrip 数据库/模式刷新证据明确将 37/48/49/50/51 留给任务 60，未宣布这些请求通过。
+
+复核命令：`~/.rustcodegraph/bin/rustcodegraph status`、`node column_catalog_field --file pkg/server/pg_catalog.rs`、`node --file pkg/server/pg_catalog.rs --offset 3060 --limit 100` 及相关提交历史/上游证据读取均完成；索引已有 11954 个文件，定位结果用当前源码搜索交叉核对。`git merge-base --is-ancestor 23343e1945f285488720892c82f7f4449cdc6b73 HEAD` 退出 0；`shasum -a 256 pkg/server/testdata/cat14_58/requests.json` 退出 0，散列仍为 `db8a53aae38ea612daa9921ce0d1219860642a2ff06cded3d77162c8f27d833a`；`git diff --check` 退出 0。
+
+本轮未领取 Cargo 槽位、未运行 Cargo/Ready/make lint，新增有效测试数 0；这是恢复前提审查，不构成新的运行期回归通过证据。正确性和兼容性风险仍为增量刷新版本及复合索引内省；未测 GUI、真实 TiKV、并发 DDL 或性能。按本任务范围约束，不能在此扩建目录版本与索引比较子系统。下一步先完成目录上游事实任务 2、3 的独立行为验证与交接，再恢复同一冻结输入及原验收断言；本编号文件保留，不因 namespace 已完成而删除或标成功。仅更新编号任务的阻塞事实，不单独提交。
