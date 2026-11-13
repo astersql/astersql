@@ -733,7 +733,8 @@ impl CatalogQuery {
                             CastType::Boolean => 16,
                             CastType::Integer => 23,
                             CastType::Smallint => 21,
-                            CastType::Varchar => 25,
+                            CastType::Varchar => 1043,
+                            CastType::Text => 25,
                             CastType::Name => 19,
                             _ => 0,
                         };
@@ -811,10 +812,9 @@ impl CatalogQuery {
                             name: p.name.clone(),
                             code,
                             flags,
-                            catalog_origin: cte
-                                .derived
-                                .then(|| query.catalog_origin(&p.expr))
-                                .flatten(),
+                            // Direct catalog columns retain their origin through
+                            // both named CTEs and derived tables, independently of aliases.
+                            catalog_origin: query.catalog_origin(&p.expr),
                         })
                 })
                 .collect::<ParseResult<Vec<_>>>()?;
@@ -1723,10 +1723,14 @@ impl CatalogQuery {
                     return Err(("0A000", "catalog ARRAY requires one text column".into()));
                 }
                 let element = query.expr_type(&query.select.projections[0].expr)?.0;
-                use crate::pg_result::CatalogColumnType::{Name, NameArray, TextArray};
+                use crate::pg_result::CatalogColumnType::{
+                    Name, NameArray, TextArray, Varchar, VarcharArray,
+                };
                 Ok((
                     if element == Name as u8 {
                         NameArray
+                    } else if element == Varchar as u8 {
+                        VarcharArray
                     } else {
                         TextArray
                     } as u8,
@@ -1770,6 +1774,9 @@ impl CatalogQuery {
                     8 => crate::pg_result::CatalogColumnType::Int8Array,
                     crate::pg_oid::OID_TYPE => crate::pg_result::CatalogColumnType::OidArray,
                     253 => crate::pg_result::CatalogColumnType::TextArray,
+                    c if c == crate::pg_result::CatalogColumnType::Varchar as u8 => {
+                        crate::pg_result::CatalogColumnType::VarcharArray
+                    }
                     _ => return Err(("0A000", "unsupported unnest projection type".into())),
                 };
                 Ok((array as u8, 0))
@@ -1914,7 +1921,8 @@ impl CatalogQuery {
                         CastType::Bigint => 8,
                         CastType::Integer => 3,
                         CastType::Smallint => 2,
-                        CastType::Varchar => 253,
+                        CastType::Varchar => crate::pg_result::CatalogColumnType::Varchar as u8,
+                        CastType::Text => 253,
                         CastType::Name => crate::pg_result::CatalogColumnType::Name as u8,
                         CastType::Oid => crate::pg_oid::OID_TYPE,
                         CastType::Xid => crate::pg_result::CatalogColumnType::Xid as u8,
@@ -2413,7 +2421,9 @@ impl CatalogQuery {
                 flags,
                 length: if code == crate::pg_result::CatalogColumnType::YesOrNo as u8 {
                     3
-                } else if code == crate::pg_result::CatalogColumnType::Varchar as u8 {
+                } else if code == crate::pg_result::CatalogColumnType::Varchar as u8
+                    || code == crate::pg_result::CatalogColumnType::VarcharArray as u8
+                {
                     -1
                 } else {
                     64
@@ -2545,8 +2555,10 @@ impl CatalogQuery {
             ("pg_attribute", 1) => 5,
             ("pg_attribute", 2) => 2,
             ("pg_attribute", 4) => 6,
+            ("pg_attribute", 5) => 7,
             ("pg_attribute", 7) => 17,
             ("pg_attribute", 10) => 16,
+            ("pg_attribute", 11) => 24,
             ("pg_attribute", 14) => 22,
             ("pg_attribute", 16) => 4,
             ("pg_description", 6) => 1,
@@ -2914,9 +2926,10 @@ impl CatalogQuery {
             match expr {
                 Expr::Text(_) | Expr::Integer(_) | Expr::Null | Expr::Parameter(_) => true,
                 Expr::TypedLiteral(inner, _, _)
-                | Expr::Cast(inner, CastType::Oid | CastType::Name | CastType::Varchar) => {
-                    literal(inner)
-                }
+                | Expr::Cast(
+                    inner,
+                    CastType::Oid | CastType::Name | CastType::Varchar | CastType::Text,
+                ) => literal(inner),
                 _ => false,
             }
         }
@@ -5626,7 +5639,7 @@ impl CatalogQuery {
                             })?,
                     )
                 }
-                (Value::Signed(oid), CastType::Varchar)
+                (Value::Signed(oid), CastType::Varchar | CastType::Text)
                     if self.expr_type(inner).expect("validated cast").0
                         == crate::pg_result::CatalogColumnType::Regproc as u8 =>
                 {
@@ -5701,7 +5714,7 @@ impl CatalogQuery {
                             .unwrap_or_default(),
                     )?))
                 }
-                (Value::Signed(n), CastType::Varchar) => {
+                (Value::Signed(n), CastType::Varchar | CastType::Text) => {
                     if self.expr_type(inner).expect("validated expression").0
                         == crate::pg_oid::REGCLASS_TYPE
                     {
@@ -5741,7 +5754,7 @@ impl CatalogQuery {
                     }
                     Value::Text(s)
                 }
-                (Value::Text(s), CastType::Varchar) => Value::Text(s),
+                (Value::Text(s), CastType::Varchar | CastType::Text) => Value::Text(s),
                 (Value::Text(s), CastType::Bigint) => {
                     Value::Signed(s.parse().map_err(|_| {
                         ConnError::Session("catalog bigint conversion failed".into())
@@ -7472,8 +7485,11 @@ fn catalog_like(value: &str, pattern: &str) -> ConnResult<bool> {
 }
 
 fn catalog_text_array(code: u8) -> bool {
-    use crate::pg_result::CatalogColumnType::{AclArray, NameArray, TextArray};
-    code == AclArray as u8 || code == NameArray as u8 || code == TextArray as u8
+    use crate::pg_result::CatalogColumnType::{AclArray, NameArray, TextArray, VarcharArray};
+    code == AclArray as u8
+        || code == NameArray as u8
+        || code == TextArray as u8
+        || code == VarcharArray as u8
 }
 
 fn textual_type(code: u8) -> bool {
@@ -8866,7 +8882,7 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_attribute", "attname") => (2, crate::pg_result::CatalogColumnType::Name as u8),
         ("pg_attribute", "atttypid") => (3, oid),
         ("pg_attribute", "atttypmod") => (4, 3),
-        ("pg_attribute", "attndims") => (5, 3),
+        ("pg_attribute", "attndims") => (5, 2),
         ("pg_attribute", "attnotnull") => (6, 1),
         ("pg_attribute", "attisdropped") => (7, 1),
         ("pg_attribute", "attislocal") => (8, 1),

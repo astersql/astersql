@@ -292,3 +292,7 @@ PG18 aclitem没有typsend。NULL aclitem[]在binary模式仍为NULL；非NULL（
 ## namespace 事务版本（PG 身份批次 4）
 
 `CatalogColumnType::Xid`（内部 code 216）独立于 OID，描述为 PostgreSQL xid/OID 28、长度 4、typmod -1。有界整数载体以无符号十进制文本或四字节大端二进制编码；负数和大于 u32::MAX 的值在写出响应前拒绝。pg_namespace 的 xmin 使用系统属性 -2，编码器允许其已注册系统来源，其余非法负属性仍拒绝。
+
+## 目录 varchar[] 身份
+
+`CatalogColumnType::VarcharArray` 使用私有码221，经 `from_code` / `wire_type` 声明1015、变长-1。无长度cast的typmod由目录提供者的native length=-1保留；文本与二进制仍使用既有数组编码器。`binary_array` 对1015使用元素OID1043，包括零维空数组头，不因空值改成text[]。真实服务回归见 `pg_datagrip_test::cat60_descriptions`。

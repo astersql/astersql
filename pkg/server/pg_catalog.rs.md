@@ -257,3 +257,9 @@ pg_index逐键读取当前不可变TableInfo声明。既有有符号整数关联
 `project`在LIMIT 0与完整谓词求值前检查被引用的选项来源，`reloptions_identity_filter`仅保留关系oid/relname/namespace/kind的等值或IN合取限制，排除无关旧对象和未投影的索引；`evaluate`在访问未知真实行时返回0A000，LEFT JOIN未匹配行保持NULL。没有声明来源的native/临时/索引关系不从父表复制选项，不开放存储参数DDL或迁移旧记录。改名沿用持久声明，新建表重新认证空声明。
 
 `pg_catalog_test::cat60_reloptions`经真实Domain、ConcreteSessionDriver和PgService验证非owner读取、Q/扩展text与binary、来源描述、改名/删建、真实元数据发布的非空声明和未知来源门禁。两版PG18参考复现入口为`pkg/server/testdata/cat14_60/reloptions.py --pg-bin <bin-dir>`。
+
+## 冻结表列与约束描述
+
+`bind` 在普通 CTE 与派生表中均通过 `MaterializedColumn.catalog_origin` 传播直接列来源，表达式、显式 cast 和 UNION 不冒充原始列。`attndims` 为 int2/21、长度2、来源1249/7；`attfdwoptions` 为 text[]/1009、来源1249/24。因此冻结 RetrieveColumns 的 CTE table_id 保留 pg_class 的1259/1，而列状态继续消费持久 xmin/28。
+
+`expr_type` 区分显式 varchar/1043 与 text/25；`ArraySubquery`、`ArrayUnnest` 保留 varchar[]/1015 的元素身份。目录元数据将无长度声明的 varchar 和 varchar[] 的 native length 设为 -1，避免默认64被编码为typmod68。约束 xmin::varchar::bigint 仍为bigint，regoper::varchar 的空数组也保持1015、typmod -1，二进制数组头元素OID1043。`cat60_descriptions` 经真实PgService和双版本libpq探针覆盖冻结请求48/51的完整描述、绑定、NULL及非空数组；五请求的整体回放仍由后续任务负责。

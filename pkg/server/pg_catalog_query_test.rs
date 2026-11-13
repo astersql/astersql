@@ -266,7 +266,7 @@ fn pg_introspection_oid_live_casts() {
     );
     assert_eq!(
         columns(&text[0].1),
-        vec![("relation".into(), 25), ("id".into(), 26)]
+        vec![("relation".into(), 1043), ("id".into(), 26)]
     );
     assert!(text.contains(&(b'D', row(&[Some("pg_class"), Some("1259")]))));
     for (value, state) in [

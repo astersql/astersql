@@ -137,3 +137,7 @@ has_column_privilege/has_any_column_privilege无FROM标量查询接既有Catalog
 ## PG 活跃事务与锁探针
 
 目录语法支持 xid cast 与 pg_catalog.age 标量入口，保持 age(xid) 的类型身份，支持保留值与边界验证。
+
+## 对象名转换的最终类型
+
+受限的 regtype/regnamespace/regprocedure/regoper 名字转换仍要求紧随 varchar 或 text。`Parser::expr_inner` 将内部名字转换与最终字符串 cast 分成两个 AST 节点，保留 varchar/1043 和 text/25 的不同身份，数组推导因此分别得到varchar[]/1015或text[]/1009。此接线不开放独立regoper结果或其他对象名映射，也不改变原先cast预算。`pg_datagrip_test::cat60_descriptions` 用未改动冻结约束SQL覆盖该路径。

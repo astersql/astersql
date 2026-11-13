@@ -85,6 +85,7 @@ pub(crate) enum CastType {
     Integer,
     Smallint,
     Varchar,
+    Text,
     Oid,
     Xid,
     Regclass,
@@ -856,7 +857,8 @@ impl Parser {
                 "char" => CastType::Char,
                 "boolean" | "bool" => CastType::Boolean,
                 "bigint" => CastType::Bigint,
-                "varchar" | "text" => CastType::Varchar,
+                "varchar" => CastType::Varchar,
+                "text" => CastType::Text,
                 "name" => CastType::Name,
                 "oid" => CastType::Oid,
                 "xid" => CastType::Xid,
@@ -882,11 +884,19 @@ impl Parser {
                     if self.casts > 128 {
                         return Err(unsupported("too many catalog casts"));
                     }
-                    match target.as_str() {
+                    let object_name = match target.as_str() {
                         "regtype" => CastType::TypeName,
                         "regnamespace" => CastType::NamespaceName,
                         "regprocedure" => CastType::ProcedureName,
                         _ => CastType::OperatorName,
+                    };
+                    // Keep the required final conversion in the AST: varchar
+                    // and text have distinct scalar and array wire identities.
+                    expr = Expr::Cast(Box::new(expr), object_name);
+                    if conversion == "varchar" {
+                        CastType::Varchar
+                    } else {
+                        CastType::Text
                     }
                 }
                 "smallint" | "int2" => {

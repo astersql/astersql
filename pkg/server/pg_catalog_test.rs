@@ -1073,7 +1073,7 @@ fn catalog_projection_variants() {
     );
     assert_eq!(
         columns(&cast[0].1),
-        vec![("text_id".into(), 25), ("id".into(), 20)]
+        vec![("text_id".into(), 1043), ("id".into(), 20)]
     );
     assert_eq!(
         cast[1],
@@ -2367,7 +2367,7 @@ fn pg_introspection_cte_live() {
     );
     assert_eq!(
         columns(&result[0].1),
-        vec![("id".into(), 25), ("id".into(), 2205)]
+        vec![("id".into(), 1043), ("id".into(), 2205)]
     );
     assert_eq!(
         result[1],
