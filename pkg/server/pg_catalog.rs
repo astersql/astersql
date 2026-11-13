@@ -159,6 +159,8 @@ const CLASS_RELTUPLES: usize = 26;
 const CLASS_INDEX_TABLE_ID: usize = 27;
 const CLASS_INDEX_ID: usize = 28;
 const CLASS_RELPAGES: usize = 29;
+const CLASS_RELOPTIONS: usize = 30;
+const CLASS_RELOPTIONS_KNOWN: usize = 31;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MaterializedColumn {
     name: String,
@@ -2668,6 +2670,7 @@ impl CatalogQuery {
             ("pg_class", 3) => 18,
             ("pg_class", 11) => 6,
             ("pg_class", 13) => 32,
+            ("pg_class", CLASS_RELOPTIONS) => 33,
             ("pg_database", 10) => 4,
             ("pg_database", 11) => 5,
             ("pg_database", slot @ 12..=15) => (slot + 1) as i16,
@@ -2894,6 +2897,45 @@ impl CatalogQuery {
             Expr::And(left, right) => self
                 .base_identity_filter(left)
                 .or_else(|| self.base_identity_filter(right)),
+            _ => None,
+        }
+    }
+    // Only object identity conjuncts may restrict the source capability check.
+    // Never use arbitrary predicates (including constant false) to certify unknown options.
+    fn reloptions_identity_filter(&self, expr: &Expr) -> Option<Expr> {
+        let identity = |expr: &Expr| {
+            matches!(expr, Expr::Column(path) if self.column(path).is_ok_and(|(slot, _, _)| {
+                slot % CATALOG_ROW_WIDTH <= 3
+                    && self.relations().nth(slot / CATALOG_ROW_WIDTH)
+                        .is_some_and(|r| r.cte_id.is_none() && r.name == "pg_class")
+            }))
+        };
+        fn literal(expr: &Expr) -> bool {
+            match expr {
+                Expr::Text(_) | Expr::Integer(_) | Expr::Null | Expr::Parameter(_) => true,
+                Expr::TypedLiteral(inner, _, _)
+                | Expr::Cast(inner, CastType::Oid | CastType::Name | CastType::Varchar) => {
+                    literal(inner)
+                }
+                _ => false,
+            }
+        }
+        match expr {
+            Expr::Equal(left, right)
+                if (identity(left) && literal(right)) || (literal(left) && identity(right)) =>
+            {
+                Some(expr.clone())
+            }
+            Expr::In(left, values) if identity(left) && values.iter().all(literal) => {
+                Some(expr.clone())
+            }
+            Expr::And(left, right) => match (
+                self.reloptions_identity_filter(left),
+                self.reloptions_identity_filter(right),
+            ) {
+                (Some(left), Some(right)) => Some(Expr::And(Box::new(left), Box::new(right))),
+                (left, right) => left.or(right),
+            },
             _ => None,
         }
     }
@@ -4579,14 +4621,17 @@ impl CatalogQuery {
                     (!matches!(
                         (column.relation, column.slot),
                         ("pg_settings" | "pg_indexes", _)
-                            | ("pg_class", CLASS_RELTUPLES | CLASS_RELPAGES)
+                            | (
+                                "pg_class",
+                                CLASS_RELTUPLES | CLASS_RELPAGES | CLASS_RELOPTIONS
+                            )
                     ))
                     .to_string(),
                 );
                 row[8] = Value::Text("true".into());
                 let (collation, length) = match column.type_oid {
-                    19 => (950, 64), // name uses the C collation.
-                    25 => (100, -1), // text uses the database default collation.
+                    19 => (950, 64),        // name uses the C collation.
+                    25 | 1009 => (100, -1), // text and text[] use the database default collation.
                     23 | 700 => (0, 4),
                     _ => unreachable!("registered system column type"),
                 };
@@ -5222,6 +5267,14 @@ impl CatalogQuery {
                     .is_some_and(|r| r.name == "pg_class")
                 {
                     let local = slot % CATALOG_ROW_WIDTH;
+                    if local == CLASS_RELOPTIONS
+                        && row[base] != Value::Null
+                        && row[base + CLASS_RELOPTIONS_KNOWN] != Value::Signed(1)
+                    {
+                        return Err(database_identity_unavailable(
+                            "PostgreSQL relation storage options are unavailable",
+                        ));
+                    }
                     if local == CLASS_RELTUPLES {
                         let (Some(Value::Signed(table)), Some(Value::Signed(index))) = (
                             row.get(base + CLASS_INDEX_TABLE_ID),
@@ -6961,6 +7014,47 @@ impl CatalogQuery {
         execution: &Execution<'_>,
         display: bool,
     ) -> ConnResult<Vec<Vec<Value>>> {
+        // Check referenced option sources before LIMIT and predicate short-circuiting.
+        // A safe base identity restriction still excludes unrelated legacy objects.
+        let mut option_columns = Vec::new();
+        visit_select_exprs(&mut self.select.clone(), &mut |expr| {
+            if let Expr::Column(path) = expr {
+                // ORDER BY may name an output alias rather than a provider column.
+                let Ok((slot, _, _)) = self.column(path) else {
+                    return Ok(());
+                };
+                if slot % CATALOG_ROW_WIDTH == CLASS_RELOPTIONS
+                    && self
+                        .relations()
+                        .nth(slot / CATALOG_ROW_WIDTH)
+                        .is_some_and(|relation| {
+                            relation.cte_id.is_none() && relation.name == "pg_class"
+                        })
+                {
+                    option_columns.push(expr.clone());
+                }
+            }
+            Ok::<_, ConnError>(())
+        })?;
+        if !option_columns.is_empty() {
+            let identity = self
+                .select
+                .filter
+                .as_ref()
+                .and_then(|expr| self.reloptions_identity_filter(expr));
+            for row in &rows {
+                check_catalog_cancel(execution.cancel)?;
+                if let Some(identity) = &identity {
+                    if !matches!(self.evaluate(identity, row, execution)?, Value::Text(s) if s == "true")
+                    {
+                        continue;
+                    }
+                }
+                for column in &option_columns {
+                    self.evaluate(column, row, execution)?;
+                }
+            }
+        }
         if self.select.limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -7725,6 +7819,13 @@ struct SystemCatalogAttribute {
 const SYSTEM_CATALOG_ATTRIBUTES: &[SystemCatalogAttribute] = &[
     SystemCatalogAttribute {
         relation: "pg_class",
+        slot: CLASS_RELOPTIONS,
+        attribute: 33,
+        name: "reloptions",
+        type_oid: 1009,
+    },
+    SystemCatalogAttribute {
+        relation: "pg_class",
         slot: CLASS_RELTUPLES,
         attribute: 11,
         name: "reltuples",
@@ -7962,6 +8063,17 @@ pub(crate) fn class_rows(
                 Value::Signed(0),        // no typed-table DDL
                 Value::Text("d".into()), // no ALTER REPLICA IDENTITY
             ]);
+        }
+        if kind == "r" && model.TempTableType == astersql_meta_model::TempTableNone {
+            if let Some(options) = &model.PostgreSQLStorageOptions {
+                relation.resize(CLASS_RELOPTIONS_KNOWN + 1, Value::Null);
+                relation[CLASS_RELOPTIONS_KNOWN] = Value::Signed(1);
+                // A known empty declaration is SQL NULL, not an empty array.
+                if !options.is_empty() {
+                    relation[CLASS_RELOPTIONS] =
+                        Value::Text(array_text(options.iter().cloned().map(Value::Text)));
+                }
+            }
         }
         rows.push(relation);
         for index in &indexes {
@@ -8605,9 +8717,11 @@ fn column_catalog_field(relation: &str, name: &str) -> Option<(usize, u8, usize)
         ("pg_publication_rel", "prattrs") => {
             (4, crate::pg_result::CatalogColumnType::Int2Vector as u8)
         }
-        // Storage options still have no durable PostgreSQL declaration.
-        // Refuse the requested field at bind time, including LIMIT 0 and predicates.
-        ("pg_class", "reloptions") => return None,
+        // Ordinary persistent tables read the saved declaration from this execution snapshot.
+        ("pg_class", "reloptions") => (
+            CLASS_RELOPTIONS,
+            crate::pg_result::CatalogColumnType::TextArray as u8,
+        ),
         ("pg_class", "xmin") => (4, crate::pg_result::CatalogColumnType::Xid as u8),
         ("pg_class", "reltablespace") => (14, oid),
         ("pg_class", "relam") => (15, oid),

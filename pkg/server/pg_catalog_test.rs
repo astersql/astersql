@@ -5227,19 +5227,11 @@ fn pg13_007_contract() {
             )])
         )
     );
-    for field in ["reloptions"] {
-        let got = query(
-            &mut a,
-            &format!("SELECT c.{field} FROM pg_catalog.pg_class c WHERE c.relname='rel_t'"),
-        );
-        assert_eq!(got[0].0, b'E', "{field}: {got:?}");
-        assert!(
-            got[0].1.windows(5).any(|s| s == b"0A000"),
-            "{field}: {got:?}"
-        );
-        let recovered = query(&mut a, sql);
-        assert!(!recovered.iter().any(|m| m.0 == b'E'), "{recovered:?}");
-    }
+    let options = query(
+        &mut a,
+        "SELECT reloptions FROM pg_class WHERE relname='rel_t'",
+    );
+    assert_eq!(options[1], (b'D', row(&[None])));
     native
         .execute("CREATE TABLE pg13_007_admin.legacy(id INT)")
         .unwrap();
@@ -34611,6 +34603,351 @@ fn cat60_index_registration() {
         refresh_query_ok(&mut boot, "DROP DATABASE cat60_registration_db", b'I');
         refresh_query_ok(&mut boot, "DROP ROLE cat60_registration_reader", b'I');
         send(&mut boot, b'X', &[]);
+    }));
+    service.close();
+    domain.close();
+    drop(native);
+    assert!(TcpStream::connect(addr).is_err());
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+fn cat60_reloptions() {
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let connect = |user: &str| {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0test\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        assert!(!until_ready(&mut socket).iter().any(|m| m.0 == b'E'));
+        socket
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut owner = connect("root");
+        refresh_query_ok(&mut owner, "CREATE ROLE cat60_options_reader LOGIN", b'I');
+        refresh_query_ok(
+            &mut owner,
+            "GRANT CONNECT ON DATABASE test TO cat60_options_reader",
+            b'I',
+        );
+        let mut reader = connect("cat60_options_reader");
+        refresh_query_ok(&mut owner, "CREATE TABLE cat60_options (id integer)", b'I');
+        let initial = domain.table_by_name("test", "cat60_options").unwrap();
+        assert_eq!(initial.PostgreSQLStorageOptions, Some(vec![]));
+        let sql = "SELECT reloptions FROM pg_class WHERE relname='cat60_options'";
+        let description = [
+            b"\0\x01reloptions\0".as_slice(),
+            &1259u32.to_be_bytes(),
+            &33i16.to_be_bytes(),
+            &1009u32.to_be_bytes(),
+            &(-1i16).to_be_bytes(),
+            &(-1i32).to_be_bytes(),
+            &0i16.to_be_bytes(),
+        ]
+        .concat();
+        let check = |socket: &mut TcpStream| {
+            let messages = refresh_query_ok(socket, sql, b'I');
+            assert_eq!(messages[0], (b'T', description.clone()));
+            assert_eq!(messages[1], (b'D', row(&[None])));
+        };
+        check(&mut reader);
+        refresh_query_ok(
+            &mut owner,
+            "CREATE INDEX cat60_options_idx ON cat60_options(id)",
+            b'I',
+        );
+        let namespace = refresh_query_ok(
+            &mut reader,
+            "SELECT relnamespace FROM pg_class WHERE relname='cat60_options'",
+            b'I',
+        );
+        let namespace = std::str::from_utf8(&namespace[1].1[6..])
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let enumerated = refresh_query_ok(
+            &mut reader,
+            &format!(
+                "SELECT reloptions FROM pg_class WHERE relnamespace={namespace}::oid AND relkind IN ('r','m','v','f','p')"
+            ),
+            b'I',
+        );
+        assert_eq!(
+            enumerated
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| m.1.clone())
+                .collect::<Vec<_>>(),
+            vec![row(&[None])]
+        );
+
+        let enumerated_sql = "SELECT reloptions FROM pg_class WHERE relnamespace=$1::oid AND relkind IN ('r','m','v','f','p')";
+        send(
+            &mut reader,
+            b'P',
+            &[
+                b"enumerate\0".as_slice(),
+                enumerated_sql.as_bytes(),
+                b"\0\0\0",
+            ]
+            .concat(),
+        );
+        let parameter = namespace.to_string();
+        send(
+            &mut reader,
+            b'B',
+            &[
+                b"\0enumerate\0\0\0\0\x01".as_slice(),
+                &(parameter.len() as i32).to_be_bytes(),
+                parameter.as_bytes(),
+                b"\0\0",
+            ]
+            .concat(),
+        );
+        send(&mut reader, b'E', b"\0\0\0\0\0");
+        send(&mut reader, b'S', b"");
+        let enumerated = until_ready(&mut reader);
+        assert_eq!(
+            enumerated.iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"12DCZ",
+            "{enumerated:?}"
+        );
+        assert_eq!(enumerated[2], (b'D', row(&[None])));
+        send(&mut reader, b'C', b"Senumerate\0");
+        send(&mut reader, b'S', b"");
+        assert_eq!(
+            until_ready(&mut reader)
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>(),
+            b"3Z"
+        );
+
+        let extended = |reader: &mut TcpStream, sql: &str, text: Option<&str>| {
+            for format in [0i16, 1] {
+                send(
+                    reader,
+                    b'P',
+                    &[b"options\0".as_slice(), sql.as_bytes(), b"\0\0\0"].concat(),
+                );
+                send(
+                    reader,
+                    b'B',
+                    &[
+                        b"\0options\0\0\0\0\0\0\x01".as_slice(),
+                        &format.to_be_bytes(),
+                    ]
+                    .concat(),
+                );
+                send(reader, b'D', b"P\0");
+                send(reader, b'E', b"\0\0\0\0\0");
+                send(reader, b'S', b"");
+                let messages = until_ready(reader);
+                assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), b"12TDCZ");
+                let mut desc = description.clone();
+                *desc.last_mut().unwrap() = format as u8;
+                assert_eq!(messages[2], (b'T', desc));
+                let expected = if format == 0 || text.is_none() {
+                    row(&[text])
+                } else {
+                    let values = ["fillfactor=70", "autovacuum_enabled=false"];
+                    let mut value = [
+                        1i32.to_be_bytes(),
+                        0i32.to_be_bytes(),
+                        25i32.to_be_bytes(),
+                        2i32.to_be_bytes(),
+                        1i32.to_be_bytes(),
+                    ]
+                    .concat();
+                    for item in values {
+                        value.extend_from_slice(&(item.len() as i32).to_be_bytes());
+                        value.extend_from_slice(item.as_bytes());
+                    }
+                    [
+                        &1i16.to_be_bytes()[..],
+                        &(value.len() as i32).to_be_bytes(),
+                        value.as_slice(),
+                    ]
+                    .concat()
+                };
+                assert_eq!(messages[3], (b'D', expected));
+                send(reader, b'C', b"Soptions\0");
+                send(reader, b'S', b"");
+                assert_eq!(
+                    until_ready(reader).iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"3Z"
+                );
+            }
+        };
+        extended(&mut reader, sql, None);
+        let attributes = refresh_query_ok(
+            &mut reader,
+            "SELECT attnum,atttypid,attnotnull FROM pg_attribute WHERE attrelid=1259 AND attname='reloptions'",
+            b'I',
+        );
+        assert_eq!(
+            attributes[1],
+            (b'D', row(&[Some("33"), Some("1009"), Some("f")]))
+        );
+        let denied = query(&mut reader, "SELECT id FROM cat60_options");
+        assert!(denied[0].1.windows(5).any(|s| s == b"42501"));
+        refresh_query_ok(
+            &mut owner,
+            "ALTER TABLE cat60_options RENAME TO cat60_options_renamed",
+            b'I',
+        );
+        assert_eq!(
+            domain
+                .table_by_name("test", "cat60_options_renamed")
+                .unwrap()
+                .PostgreSQLStorageOptions,
+            Some(vec![])
+        );
+        refresh_query_ok(
+            &mut owner,
+            "ALTER TABLE cat60_options_renamed RENAME TO cat60_options",
+            b'I',
+        );
+        check(&mut reader);
+        refresh_query_ok(&mut owner, "DROP TABLE cat60_options", b'I');
+        refresh_query_ok(&mut owner, "CREATE TABLE cat60_options (id integer)", b'I');
+        assert_ne!(
+            initial.ID,
+            domain.table_by_name("test", "cat60_options").unwrap().ID
+        );
+        check(&mut reader);
+        // Import a declaration through canonical publication; PG SQL still refuses storage parameters.
+        let mut imported = domain
+            .table_by_name("test", "cat60_options")
+            .unwrap()
+            .as_ref()
+            .clone();
+        imported.ID = 0;
+        imported.Name = astersql_parser_ast::NewCIStr("cat60_options_imported");
+        imported.PostgreSQLNamespace = None;
+        imported.PostgreSQLStorageOptions = Some(vec![
+            "fillfactor=70".into(),
+            "autovacuum_enabled=false".into(),
+        ]);
+        domain.ddl_create_table("test", imported, false).unwrap();
+        domain.reload().unwrap();
+        let got = refresh_query_ok(
+            &mut reader,
+            "SELECT reloptions FROM pg_class WHERE relname='cat60_options_imported'",
+            b'I',
+        );
+        assert_eq!(
+            got[1],
+            (
+                b'D',
+                row(&[Some("{fillfactor=70,autovacuum_enabled=false}")])
+            )
+        );
+        extended(
+            &mut reader,
+            "SELECT reloptions FROM pg_class WHERE relname='cat60_options_imported'",
+            Some("{fillfactor=70,autovacuum_enabled=false}"),
+        );
+        let imported_id = domain
+            .table_by_name("test", "cat60_options_imported")
+            .unwrap()
+            .ID;
+        refresh_query_ok(
+            &mut owner,
+            "ALTER TABLE cat60_options_imported RENAME TO cat60_options_moved",
+            b'I',
+        );
+        extended(
+            &mut reader,
+            "SELECT reloptions FROM pg_class WHERE relname='cat60_options_moved'",
+            Some("{fillfactor=70,autovacuum_enabled=false}"),
+        );
+        refresh_query_ok(&mut owner, "DROP TABLE cat60_options_moved", b'I');
+        refresh_query_ok(
+            &mut owner,
+            "CREATE TABLE cat60_options_imported (id integer)",
+            b'I',
+        );
+        assert_ne!(
+            domain
+                .table_by_name("test", "cat60_options_imported")
+                .unwrap()
+                .ID,
+            imported_id
+        );
+        extended(
+            &mut reader,
+            "SELECT reloptions FROM pg_class WHERE relname='cat60_options_imported'",
+            None,
+        );
+        let joined = refresh_query_ok(
+            &mut reader,
+            "SELECT t.reloptions,c.reloptions FROM pg_class t JOIN pg_class c ON t.oid=c.oid WHERE t.relname='cat60_options'",
+            b'I',
+        );
+        assert_eq!(joined[1], (b'D', row(&[None, None])));
+        let missing = refresh_query_ok(
+            &mut reader,
+            "SELECT c.reloptions FROM pg_class t LEFT JOIN pg_class c ON c.oid=0 WHERE t.relname='cat60_options'",
+            b'I',
+        );
+        assert_eq!(missing[1], (b'D', row(&[None])));
+        for ddl in [
+            "CREATE TABLE cat60_bad_options (id integer) WITH (fillfactor=70)",
+            "ALTER TABLE cat60_options SET (fillfactor=70)",
+        ] {
+            let got = query(&mut owner, ddl);
+            assert_eq!(got[0].0, b'E', "{ddl}: {got:?}");
+            assert!(
+                got[0].1.windows(5).any(|s| s == b"0A000" || s == b"42601"),
+                "{ddl}: {got:?}"
+            );
+        }
+        assert!(domain.table_by_name("test", "cat60_bad_options").is_err());
+        check(&mut reader);
+        native
+            .execute("CREATE TABLE cat60_options_unknown (id INT)")
+            .unwrap();
+        for sql in [
+            "SELECT reloptions FROM pg_class WHERE relname='cat60_options_unknown'",
+            "SELECT reloptions FROM pg_class WHERE relname='cat60_options_unknown' LIMIT 0",
+            "SELECT reloptions FROM pg_class WHERE relname='cat60_options_unknown' AND false",
+            "SELECT oid FROM pg_class WHERE relname='cat60_options_unknown' AND reloptions IS NULL",
+        ] {
+            let got = query(&mut reader, sql);
+            assert_eq!(got[0].0, b'E', "{sql}: {got:?}");
+            assert!(got[0].1.windows(5).any(|s| s == b"0A000"), "{sql}: {got:?}");
+        }
+        check(&mut reader);
+        native.execute("DROP TABLE cat60_options_unknown").unwrap();
+        refresh_query_ok(&mut owner, "DROP TABLE cat60_options_imported", b'I');
+        refresh_query_ok(&mut owner, "DROP TABLE cat60_options", b'I');
+        send(&mut reader, b'X', &[]);
+        refresh_query_ok(&mut owner, "DROP ROLE cat60_options_reader", b'I');
+        send(&mut owner, b'X', &[]);
     }));
     service.close();
     domain.close();

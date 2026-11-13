@@ -242,10 +242,18 @@ pg_language 增加 lanowner/lanacl 投影。只有持久 internal 注册已知�
 
 pg_class slot4、pg_attribute slot13、pg_constraint slot16 从提供对象身份的同一不可变 TableInfo.PostgreSQLCatalogRowVersions 读取独立版本，分别使用 r/i:<索引ID>、a:<列ID>、c:<约束验证键>。声明统一复用 CatalogColumnType::Xid 和既有文本/二进制编码，来源1259/1249/2606，属性号-2，长度4、typmod -1。仅直接列投影保留来源，转换不伪称物理列。
 
-缺失或无效认证不从对象ID、TSO或读取事务补造；访问已存在行的未知xmin返回0A000，LEFT JOIN不存在行仍为SQL NULL。约束版本不由validation布尔值推断。Execute复用现有单快照，后续Execute看到新提交；已物化portal保留旧行版本。pg_class.reloptions及其他未实现系统目录版本门禁保持。聚焦测试pg_catalog_test::cat60_row_xmin_wire覆盖真实非owner服务、来源/codec、cast、跨提交portal、同步屏障快照、最大XID与耗尽不发布。
+缺失或无效认证不从对象ID、TSO或读取事务补造；访问已存在行的未知xmin返回0A000，LEFT JOIN不存在行仍为SQL NULL。约束版本不由validation布尔值推断。Execute复用现有单快照，后续Execute看到新提交；已物化portal保留旧行版本。未实现系统目录版本门禁保持；pg_class.reloptions的真实声明接线见下节。聚焦测试pg_catalog_test::cat60_row_xmin_wire覆盖真实非owner服务、来源/codec、cast、跨提交portal、同步屏障快照、最大XID与耗尽不发布。
 
 ## 2026-11-13 普通 btree 键注册关联
 
 `BTREE_OPCLASSES` 统一提供 int2/int4/int8 的 integer_ops/1976 和 text_ops/1994 注册及实际键关联，方法为 btree/403。操作符类 OID 为1979/1978/3124/3126，输入类型21/23/20/25，默认类为true、key type为0、namespace为11；类与族 owner 消费标准注册事务持久化的 `PgStandardSchema.btree_registration_owner`，不从调用者或可变schema/view owner推断。pg_opclass/pg_opfamily提供器只在已有C/UTF8数据库事实与注册owner均已知时开放；历史缺失、未知locale在WHERE/JOIN/LIMIT前仍拒绝。pg_amop/pg_amproc保持原必需事实门禁。
 
 pg_index逐键读取当前不可变TableInfo声明。既有有符号整数关联零collation；varchar仅在持久PG1043声明及实际utf8mb4_0900_bin比较器同时满足时关联text_ops/3126与默认collation/100，类输入为text/25。数据库locale本身不能认证旧表。复合键保持实际槽位，未验证类型/规则继续拒绝辅助身份投影；表达式、前缀、INCLUDE及其他方法保留原准入门禁。聚焦真实Domain/driver/service测试为 `cat60_index_registration`，双版本独立参考脚本为 `testdata/cat14_60/index_registration.py`。这只登记已验证的四类和两族，不声明通用PG操作符注册系统或family成员完整性。
+
+## 普通持久关系选项来源（任务6）
+
+`class_rows`只从当前Execution单快照中的`TableInfo.PostgreSQLStorageOptions`读取普通持久表声明。`Some([])`经私有已知标记区分未知`None`，SQL输出为NULL；非空列表逐项进入现有text[]编码器。目录绑定将`reloptions`描述为text[]/1009，来源pg_class/1259第33列；pg_attribute同步登记其可空、默认比较规则100和变长类型事实。
+
+`project`在LIMIT 0与完整谓词求值前检查被引用的选项来源，`reloptions_identity_filter`仅保留关系oid/relname/namespace/kind的等值或IN合取限制，排除无关旧对象和未投影的索引；`evaluate`在访问未知真实行时返回0A000，LEFT JOIN未匹配行保持NULL。没有声明来源的native/临时/索引关系不从父表复制选项，不开放存储参数DDL或迁移旧记录。改名沿用持久声明，新建表重新认证空声明。
+
+`pg_catalog_test::cat60_reloptions`经真实Domain、ConcreteSessionDriver和PgService验证非owner读取、Q/扩展text与binary、来源描述、改名/删建、真实元数据发布的非空声明和未知来源门禁。两版PG18参考复现入口为`pkg/server/testdata/cat14_60/reloptions.py --pg-bin <bin-dir>`。
