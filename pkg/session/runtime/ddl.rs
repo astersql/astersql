@@ -3573,11 +3573,14 @@ impl ConcreteSession {
                         continue;
                     }
                     self.domain
-                        .ddl_change_column(
+                        .ddl_change_column_with_pg_xid(
                             database,
                             &statement.Table.Name.L,
                             &old_name.Name.L,
                             column,
+                            (self.sql_dialect() == ast::SqlDialect::PostgreSQL)
+                                .then(|| self.pg_transaction_xid())
+                                .transpose()?,
                         )
                         .map_err(|error| session_error("ALTER TABLE RENAME COLUMN", error))?;
                     handled_additive_spec = true;
@@ -4397,7 +4400,14 @@ impl ConcreteSession {
                         self.backfill_relational_index(&indexed_table, &index)?;
                         if indexed_table.ExactName {
                             self.domain
-                                .ddl_complete_postgresql_index(database, indexed_table.ID, index.ID)
+                                .ddl_complete_postgresql_index(
+                                    database,
+                                    indexed_table.ID,
+                                    index.ID,
+                                    (self.sql_dialect() == ast::SqlDialect::PostgreSQL)
+                                        .then(|| self.pg_transaction_xid())
+                                        .transpose()?,
+                                )
                                 .map_err(|error| {
                                     session_error("publish synchronous index completion", error)
                                 })?;

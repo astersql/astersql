@@ -165,8 +165,12 @@ ROLLBACK discards metadata, history and rows together. Ordinary persistent PG
 CREATE also captures the session PG XID in `TableInfo.PostgreSQLCatalogRowVersions`
 for independently identified relation, attribute, index-relation and constraint
 rows. These initial generation/XID facts share the same metadata write and are
-discarded on rollback or disconnect; legacy rows stay unknown. Catalog wire
-projection and later row-version maintenance are separate follow-up steps.
+discarded on rollback or disconnect; legacy rows stay unknown. Ordinary PG table
+grants rewrite only the known relation version, including
+repeated same-value grants. Column rename updates only the known target attribute
+version in the canonical write. Synchronous ADD INDEX certifies its independent
+initial relation version after backfill, retaining it on completion retries.
+Catalog wire projection remains a separate follow-up step.
 Existing transaction MDL
 is retained until the user transaction ends. MySQL keeps its implicit DDL commit.
 

@@ -156,3 +156,8 @@ PostgreSQL CREATE TABLE沿原声明验证入口，用FieldType的真实PG类型O
 该字段随原有 `stage_create_table` 或 `ddl_create_table` 序列化，不另开元数据写入事务。显式事务内两表共用 XID；其他会话只见提交事实，回滚或 session Drop 一并丢弃待发布版本。保留公开 PG 入口的事务 DDL 门禁及内部普通表限制，不为临时表、分区表、identity/sequence、CREATE LIKE 或 CREATE SELECT 认证版本。精确测试为 `cargo test -p astersql-server --lib pg_catalog_test::cat60_row_creation -- --exact --nocapture --test-threads=1`，运行前须按任务领取共享 Cargo 槽位。
 
 CREATE LIKE 的模型复制边界会先清空来源行版本；只有准入的 PG CREATE 分支重新记录新事实，native LIKE 不继承源表 XID。
+
+
+## 2026-11-13 目录行更新粒度
+
+Ordinary PG column rename carries the writer PG XID into the canonical column replacement, changing only its existing attribute version. Successful synchronous ordinary ADD INDEX certifies its independent initial relation version in the build-completion publication. Public transaction-block DDL capability gates are unchanged.

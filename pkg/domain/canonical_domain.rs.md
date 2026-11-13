@@ -150,3 +150,8 @@ update_postgresql_acl沿现有metadata-only事务编辑TableInfo并发布schema 
 owner转移沿既有metadata事务同时重写合并表/列ACL身份；canonical DROP COLUMN删除被移除column ID的ACL。稳定表OID和列ID不因owner改变。
 
 任务21：新identity内部序列在原create_table元数据事务随owner保存独立默认序列ACL（USAGE/SELECT/UPDATE），避免实际序列执行与目录ACL来源分裂。既有身份、生命周期、schema版本更新与分配算法不变；不迁移历史缺源对象。
+
+
+## 2026-11-13 目录行更新粒度
+
+PG rename uses change_column_with_pg_xid to update only the known a:<column ID> row in the existing canonical write. Native callers retain the original wrapper. complete_postgresql_index records a new i:<index ID> only with the PG writer XID and an already certified parent, after successful synchronous backfill; retries preserve the first version. Neither operation fabricates missing legacy facts.

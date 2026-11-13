@@ -4462,11 +4462,23 @@ impl Domain {
         old_name: &str,
         column: astersql_meta_model::ColumnInfo,
     ) -> Result<(), DomainError> {
+        self.ddl_change_column_with_pg_xid(database, table, old_name, column, None)
+    }
+
+    /// Publish a PG column rename with its writer's catalog row version.
+    pub fn ddl_change_column_with_pg_xid(
+        &self,
+        database: &str,
+        table: &str,
+        old_name: &str,
+        column: astersql_meta_model::ColumnInfo,
+        xid: Option<u32>,
+    ) -> Result<(), DomainError> {
         let change = self
             .store
             .with_storage(|store| {
                 self.ddl_metadata
-                    .change_column(store, database, table, old_name, column)
+                    .change_column_with_pg_xid(store, database, table, old_name, column, xid)
             })
             .map_err(|error| DomainError::Ddl(error.to_string()))?;
         self.publish_ddl_metadata_change(change).map(|_| ())
@@ -4579,12 +4591,13 @@ impl Domain {
         database: &str,
         table_id: i64,
         index_id: i64,
+        xid: Option<u32>,
     ) -> Result<(), DomainError> {
         let change = self
             .store
             .with_storage(|store| {
                 self.ddl_metadata
-                    .complete_postgresql_index(store, database, table_id, index_id)
+                    .complete_postgresql_index(store, database, table_id, index_id, xid)
             })
             .map_err(|e| DomainError::Ddl(e.to_string()))?;
         self.publish_ddl_metadata_change(change).map(|_| ())

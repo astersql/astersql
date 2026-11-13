@@ -113,3 +113,8 @@ ddl_update_postgresql_acl转发至CanonicalDdlCatalog并沿publish_ddl_metadata_
 ## PG 活跃事务与锁探针
 
 PG 活跃事务由 set_pg_xid_active/active_pg_xids 管理。已注册节点按 keyspace 将共享 PG XID 写入 /astersql/pg-active-xids/<hex-keyspace>/<xid>，绑定现有 server-info 租约；无 syncer 的单 Domain 使用本地集合。读取错误、非法记录和本节点丢失登记显式返回错误，不回退 MySQL TIDB_TRX。进程异常保守保留至租约过期；租约恢复不伪造旧事务登记。
+
+
+## 2026-11-13 目录行更新粒度
+
+ddl_change_column_with_pg_xid and ddl_complete_postgresql_index carry the session PG writer identity through the existing canonical metadata write/publication. No separate version write or new transaction subsystem is introduced.

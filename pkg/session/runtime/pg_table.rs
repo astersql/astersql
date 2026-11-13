@@ -894,6 +894,7 @@ impl ConcreteSession {
             bits
         };
         let mut warning = None;
+        let xid = self.pg_transaction_xid()?;
         self.domain
             .ddl_update_postgresql_acl(&database, model.ID, |model| {
                 let fact = pg_table_acl_fact(model, &roles);
@@ -924,6 +925,11 @@ impl ConcreteSession {
                         .map_err(|e| kv::errors::New(e.to_string()))?;
                 }
                 if ids.is_empty() {
+                    // PG rewrites pg_class even for a repeated same-value GRANT.
+                    // Preserve unknown legacy facts and every unrelated row version.
+                    if let Some(version) = model.PostgreSQLCatalogRowVersions.get_mut("r") {
+                        version.1 = xid;
+                    }
                     let acl = model
                         .PostgreSQLAcl
                         .as_mut()

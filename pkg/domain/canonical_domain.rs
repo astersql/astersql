@@ -1991,6 +1991,7 @@ impl DdlMetadataService {
         database: &str,
         table_id: i64,
         index_id: i64,
+        xid: Option<u32>,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         let database = database.to_ascii_lowercase();
         self.mutate(store, move |catalog| {
@@ -2012,6 +2013,15 @@ impl DdlMetadataService {
                 return Err(kv::errors::New(
                     "index construction is not synchronous/public",
                 ));
+            }
+            if let Some(xid) = xid {
+                // Initial identity is certified only after successful synchronous
+                // backfill. Retrying completion must retain the original version.
+                if new.PostgreSQLCatalogRowVersions.contains_key("r") {
+                    new.PostgreSQLCatalogRowVersions
+                        .entry(format!("i:{index_id}"))
+                        .or_insert((1, xid));
+                }
             }
             index.PostgreSQLBuildComplete = true;
             catalog.tables.insert(key, new.clone());
@@ -2138,7 +2148,20 @@ impl DdlMetadataService {
         database: &str,
         table: &str,
         old_name: &str,
+        column: astersql_meta_model::ColumnInfo,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        self.change_column_with_pg_xid(store, database, table, old_name, column, None)
+    }
+
+    /// Carry a PG rename writer identity into the same canonical publication.
+    pub fn change_column_with_pg_xid(
+        &self,
+        store: &dyn kv::Storage,
+        database: &str,
+        table: &str,
+        old_name: &str,
         mut column: astersql_meta_model::ColumnInfo,
+        xid: Option<u32>,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         let database = database.to_ascii_lowercase();
         let table = table.to_ascii_lowercase();
@@ -2175,6 +2198,16 @@ impl DdlMetadataService {
             column.PostgreSQLGenerated = previous.PostgreSQLGenerated.clone();
             column.PostgreSQLDefaultID = previous.PostgreSQLDefaultID;
             column.PostgreSQLHasDefault = previous.PostgreSQLHasDefault;
+            if previous.Name.O != column.Name.O {
+                if let Some(xid) = xid {
+                    if let Some(version) = new
+                        .PostgreSQLCatalogRowVersions
+                        .get_mut(&format!("a:{}", column.ID))
+                    {
+                        version.1 = xid;
+                    }
+                }
+            }
             new.Columns[offset] = column;
             // Rename changes spelling, never the expression's dependency IDs.
             // Keep the existing native evaluator's input in the same atomic DDL

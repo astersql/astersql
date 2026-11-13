@@ -245,6 +245,218 @@ fn cat60_row_creation() {
     }
 }
 
+#[test]
+fn cat60_row_mutation() {
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::ConcreteSession;
+    fn facts(domain: &astersql_domain::Domain) -> astersql_meta_model::TableInfo {
+        domain
+            .table_by_name("test", "cat60_mutation")
+            .unwrap()
+            .as_ref()
+            .clone()
+    }
+    fn changed(
+        before: &astersql_meta_model::TableInfo,
+        after: &astersql_meta_model::TableInfo,
+        keys: &[String],
+    ) {
+        for (key, value) in &before.PostgreSQLCatalogRowVersions {
+            let new = after.PostgreSQLCatalogRowVersions.get(key).unwrap();
+            if keys.contains(key) {
+                assert!(
+                    new.1 > value.1,
+                    "row {key} must acquire the modifying PG XID: {value:?} -> {new:?}"
+                );
+                assert_eq!(new.0, value.0);
+            } else {
+                assert_eq!(new, value, "unaffected row {key}");
+            }
+        }
+    }
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let writer = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+        writer
+            .pg_initialize_standard_schema_with_types(&crate::pg_catalog::builtin_type_identities())
+            .unwrap();
+        writer.execute("CREATE TABLE cat60_mutation (a integer PRIMARY KEY,b integer,CONSTRAINT cat60_mutation_uq UNIQUE(a,b))").unwrap();
+        let initial = facts(&domain);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        struct Close(Arc<PgService>);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let service = Close(
+            PgService::start(
+                listener,
+                Arc::new(ConcreteSessionDriver::new_for_test(
+                    domain.clone(),
+                    BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+                )),
+                Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+                false,
+            )
+            .unwrap(),
+        );
+        let connect = |role: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let body = [
+                196608u32.to_be_bytes().as_slice(),
+                format!("user\0{role}\0database\0test\0\0").as_bytes(),
+            ]
+            .concat();
+            socket
+                .write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&body).unwrap();
+            assert!(until_ready(&mut socket).iter().all(|m| m.0 != b'E'));
+            socket
+        };
+        let mut admin = connect("root");
+        refresh_query_ok(&mut admin, "CREATE ROLE cat60_mutation_reader LOGIN", b'I');
+        refresh_query_ok(
+            &mut admin,
+            "GRANT CONNECT ON DATABASE test TO cat60_mutation_reader",
+            b'I',
+        );
+        let mut reader = connect("cat60_mutation_reader");
+        let select = "SELECT a,b FROM cat60_mutation";
+        assert!(query(&mut reader, select).iter().any(|m| m.0 == b'E'));
+        let mut previous = initial.clone();
+        for _ in 0..2 {
+            refresh_query_ok(
+                &mut admin,
+                "GRANT SELECT ON cat60_mutation TO cat60_mutation_reader",
+                b'I',
+            );
+            let current = facts(&domain);
+            changed(&previous, &current, &["r".into()]);
+            assert_eq!(
+                current.PostgreSQLCatalogRowVersions["r"].1,
+                writer.pg_xid_current_count().unwrap()
+            );
+            refresh_query_ok(&mut reader, select, b'I');
+            previous = current;
+        }
+        refresh_query_ok(
+            &mut admin,
+            "ALTER TABLE cat60_mutation RENAME COLUMN b TO renamed",
+            b'I',
+        );
+        let renamed = facts(&domain);
+        changed(
+            &previous,
+            &renamed,
+            &[format!("a:{}", initial.Columns[1].ID)],
+        );
+        assert_eq!(renamed.ID, initial.ID);
+        assert_eq!(
+            renamed.PostgreSQLCatalogRowVersions[&format!("a:{}", initial.Columns[1].ID)].1,
+            writer.pg_xid_current_count().unwrap()
+        );
+        refresh_query_ok(&mut reader, "SELECT a,renamed FROM cat60_mutation", b'I');
+        refresh_query_ok(
+            &mut admin,
+            "CREATE INDEX cat60_mutation_added ON cat60_mutation(renamed)",
+            b'I',
+        );
+        let indexed = facts(&domain);
+        changed(&renamed, &indexed, &[]);
+        let added = indexed
+            .Indices
+            .iter()
+            .find(|i| i.Name.O == "cat60_mutation_added")
+            .unwrap();
+        assert!(added.PostgreSQLBuildComplete);
+        let version = indexed
+            .PostgreSQLCatalogRowVersions
+            .get(&format!("i:{}", added.ID))
+            .expect("new synchronous index needs a creation version");
+        assert_eq!(version.0, 1);
+        assert_eq!(version.1, writer.pg_xid_current_count().unwrap());
+        domain
+            .ddl_complete_postgresql_index(
+                "test",
+                indexed.ID,
+                added.ID,
+                Some(writer.pg_transaction_xid().unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            facts(&domain).PostgreSQLCatalogRowVersions,
+            indexed.PostgreSQLCatalogRowVersions
+        );
+        assert!(version.1 > renamed.PostgreSQLCatalogRowVersions["r"].1);
+        domain.reload().unwrap();
+        assert_eq!(
+            facts(&domain).PostgreSQLCatalogRowVersions,
+            indexed.PostgreSQLCatalogRowVersions
+        );
+        let invalid = query(
+            &mut admin,
+            "ALTER TABLE cat60_mutation RENAME COLUMN missing TO bad",
+        );
+        assert!(invalid.iter().any(|m| m.0 == b'E'));
+        assert_eq!(
+            facts(&domain).PostgreSQLCatalogRowVersions,
+            indexed.PostgreSQLCatalogRowVersions
+        );
+        refresh_query_ok(&mut admin, "BEGIN", b'T');
+        let refused = query(
+            &mut admin,
+            "GRANT SELECT ON cat60_mutation TO cat60_mutation_reader",
+        );
+        assert!(
+            refused
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|v| v == b"0A000")),
+            "{refused:?}"
+        );
+        refresh_query_ok(&mut admin, "ROLLBACK", b'I');
+        assert_eq!(
+            facts(&domain).PostgreSQLCatalogRowVersions,
+            indexed.PostgreSQLCatalogRowVersions
+        );
+        refresh_query_ok(&mut reader, "SELECT a,renamed FROM cat60_mutation", b'I');
+        refresh_query_ok(&mut admin, "DROP TABLE cat60_mutation", b'I');
+        refresh_query_ok(
+            &mut admin,
+            "CREATE TABLE cat60_mutation (a integer PRIMARY KEY,b integer,CONSTRAINT cat60_mutation_uq UNIQUE(a,b))",
+            b'I',
+        );
+        let recreated = facts(&domain);
+        assert_ne!(recreated.ID, initial.ID);
+        assert!(
+            recreated
+                .PostgreSQLCatalogRowVersions
+                .values()
+                .all(|v| v.0 == 1 && v.1 > version.1)
+        );
+        assert!(
+            query(&mut reader, select).iter().any(|m| m.0 == b'E'),
+            "old grant must not transfer to new object"
+        );
+        drop(reader);
+        refresh_query_ok(&mut admin, "DROP TABLE cat60_mutation", b'I');
+        refresh_query_ok(&mut admin, "DROP ROLE cat60_mutation_reader", b'I');
+        drop(admin);
+        drop(service);
+        assert!(TcpStream::connect(address).is_err());
+    }));
+    drop(native);
+    domain.close();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
 fn read(socket: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut header = [0; 5];
     socket.read_exact(&mut header).unwrap();
