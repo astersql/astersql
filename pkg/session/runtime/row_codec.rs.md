@@ -138,3 +138,10 @@ PostgreSQLFloatText标记的float4/8列使用现有string Datum存储规范目�
 ## PostgreSQL CHECK / NOT NULL metadata
 
 Before encoding a PostgreSQL row for write, validate CHECK constraints through the shared bound-expression path. This covers ordinary UPDATE as well as INSERT and conflict-update writes.
+
+
+## PostgreSQL varchar 索引比较规则
+
+PG bpchar/varchar（1042/1043）在长度/尾空格类型转换之后构造 `NewCollationStringDatum(value, column.GetCollate())`，使Datum携带持久列规则，不再回到 `NewStringDatum` 的MySQL默认。已认证C/UTF8库的默认varchar规则由建表入口持久选择 utf8mb4_0900_bin；其比较键保留全部UTF8字节。索引写入、backfill_relational_index、二级索引范围边界都复用本转换，因此启用或关闭new collation编码不会改变这些C键的字节顺序。未知locale列保持既有规则，不在读时认证或迁移。
+
+独立近邻测试 `pg_varchar_index_datum_keeps_declared_no_padding_collation` 比较固定新旧Encoder的键并检查Datum规则；真实Domain和PgService路径见server的 `cat60_varchar_index_order`。

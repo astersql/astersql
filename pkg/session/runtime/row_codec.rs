@@ -431,7 +431,15 @@ pub(super) fn runtime_value_to_datum(
         return pg_varchar_relational_value(Some(value.clone()), &column.FieldType, false).map(
             |value| {
                 value
-                    .map(astersql_types::datum::NewStringDatum)
+                    .map(|value| {
+                        // The persisted PG column declaration must also govern
+                        // write/backfill keys and index cursor bounds, rather
+                        // than NewStringDatum's process-wide MySQL default.
+                        astersql_types::datum::NewCollationStringDatum(
+                            value,
+                            column.GetCollate().to_owned(),
+                        )
+                    })
                     .unwrap_or_default()
             },
         );

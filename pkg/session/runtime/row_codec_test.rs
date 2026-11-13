@@ -732,3 +732,31 @@ fn port_87ffb1fda6_reverse_join_golden_results() {
         );
     }
 }
+
+#[test]
+fn pg_varchar_index_datum_keeps_declared_no_padding_collation() {
+    let mut column = astersql_meta_model::ColumnInfo::default();
+    column.SetType(astersql_parser_mysql::r#type::TypeVarchar);
+    column.FieldType.SetPostgreSQLTextOid(1043);
+    column.SetCollate("utf8mb4_0900_bin".into());
+    for value in ["", "A", "a", "a ", "é", "é"] {
+        let datum = super::row_codec::runtime_value_to_datum(
+            Some(&value.to_owned()),
+            &column,
+            astersql_types::Flags::default(),
+        )
+        .unwrap();
+        assert_eq!(datum.Collation(), column.GetCollate());
+        let new = astersql_tablecodec::codec::NewEncoder(true)
+            .EncodeKey(
+                astersql_tablecodec::time::UTC,
+                Vec::new(),
+                vec![datum.clone()],
+            )
+            .unwrap();
+        let old = astersql_tablecodec::codec::NewEncoder(false)
+            .EncodeKey(astersql_tablecodec::time::UTC, Vec::new(), vec![datum])
+            .unwrap();
+        assert_eq!(new, old, "C/UTF8 keys retain every byte: {value:?}");
+    }
+}

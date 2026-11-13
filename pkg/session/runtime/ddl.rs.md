@@ -161,3 +161,10 @@ CREATE LIKE 的模型复制边界会先清空来源行版本；只有准入的 P
 ## 2026-11-13 目录行更新粒度
 
 Ordinary PG column rename carries the writer PG XID into the canonical column replacement, changing only its existing attribute version. Successful synchronous ordinary ADD INDEX certifies its independent initial relation version in the build-completion publication. Public transaction-block DDL capability gates are unchanged.
+
+
+## PostgreSQL C/UTF8 varchar 比较声明
+
+`execute_create_table` 从 `pg_database_facts` 读取目标数据库的持久 `PgDatabaseLocale::Utf8C`。该事实来自 `DdlMetadataService::create_database_owned` 在数据库身份事务中写入的 `PgDatabasePolicy.locale=utf8_c`，不是从默认MySQL collation或目录OID推断。对该数据库中未显式指定其他表/列collation的PG varchar（OID1043），建表原子发布 `FieldType` 的 utf8mb4/utf8mb4_0900_bin：现有 derivedBinCollator 的比较和键保留UTF8字节及尾空格，与参考C/UTF8 varchar一致。历史/native库locale未知时不补造，bpchar和显式collation仍沿原声明。
+
+索引写入、同步回填及范围游标均经 `runtime_value_to_datum` 消费这个持久列规则；Domain重载后继续从同一列模型恢复，不依赖会话或全局默认。未增加数据库locale产品选项或放开pg_opclass等注册门禁。行为测试为 `pg_catalog_test::cat60_varchar_index_order`，包含两种编码模式、真实非owner、混合键和回填/更新/重载。

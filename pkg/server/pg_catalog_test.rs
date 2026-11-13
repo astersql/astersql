@@ -34012,3 +34012,351 @@ fn cat14_59_namespace_wire() {
         std::panic::resume_unwind(error);
     }
 }
+
+#[test]
+fn cat60_varchar_index_order() {
+    // Exercise deployment's new-collation encoding as well as the legacy mode;
+    // restore the setting even when a real SQL assertion fails.
+    struct CollationMode(bool);
+    impl Drop for CollationMode {
+        fn drop(&mut self) {
+            astersql_tablecodec::collate::SetNewCollationEnabledForTest(self.0);
+        }
+    }
+    let _mode = CollationMode(astersql_tablecodec::collate::NewCollationEnabled());
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let connect = |user: &str, database: &str| {
+        eprintln!("connecting {user} database={database}");
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0{database}\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = until_ready(&mut socket);
+        assert!(!startup.iter().any(|m| m.0 == b'E'), "{startup:?}");
+        socket
+    };
+    fn ids(socket: &mut TcpStream, sql: &str, expected: &[&str]) {
+        let got = refresh_query_ok(socket, sql, b'I');
+        let actual: Vec<_> = got
+            .into_iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1)
+            .collect();
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|id| row(&[Some(id)]))
+                .collect::<Vec<_>>(),
+            "{sql}"
+        );
+    }
+    fn index_handles(domain: &astersql_domain::Domain, database: &str, name: &str) -> Vec<i64> {
+        let table = domain.table_by_name(database, name).unwrap();
+        let index = table
+            .Indices
+            .iter()
+            .find(|index| index.Name.O == format!("{name}_key"))
+            .unwrap();
+        let prefix = astersql_tablecodec::EncodeTableIndexPrefix(table.ID, index.ID).0;
+        let handles = domain.storage_handle().with_storage(|store| {
+            let mut txn = store.Begin(&[]).unwrap();
+            let mut iter = txn
+                .Iter(
+                    astersql_kv::Key(prefix.clone()),
+                    Some(astersql_kv::Key(prefix).PrefixNext()),
+                )
+                .unwrap();
+            let mut handles = Vec::new();
+            while iter.Valid() {
+                handles.push(
+                    astersql_tablecodec::DecodeIndexHandle(
+                        iter.Key().0,
+                        iter.Value(),
+                        index.Columns.len(),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .IntValue(),
+                );
+                iter.Next().unwrap();
+            }
+            iter.Close();
+            txn.Rollback().unwrap();
+            handles
+        });
+        eprintln!(
+            "real ordered KV index {database}.{name}/{}: {handles:?}",
+            index.ID
+        );
+        handles
+    }
+    fn full_rows(socket: &mut TcpStream, table: &str, values: &[Option<&str>]) {
+        // No WHERE/ORDER BY: relational_secondary_index_access has no candidate,
+        // so this independently checks all table records against indexed reads.
+        let sql = format!("SELECT id,note FROM {table}");
+        let mut actual = refresh_query_ok(socket, &sql, b'I')
+            .into_iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1)
+            .collect::<Vec<_>>();
+        let mut expected = values
+            .iter()
+            .enumerate()
+            .map(|(n, value)| row(&[Some(&(n + 1).to_string()), *value]))
+            .collect::<Vec<_>>();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected, "{sql}");
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut boot = connect("root", "test");
+        refresh_query_ok(
+            &mut boot,
+            "CREATE TABLE cat60_unknown_locale (v varchar(30))",
+            b'I',
+        );
+        assert_eq!(
+            domain
+                .table_by_name("test", "cat60_unknown_locale")
+                .unwrap()
+                .Columns[0]
+                .GetCollate(),
+            "utf8mb4_bin"
+        );
+        refresh_query_ok(&mut boot, "DROP TABLE cat60_unknown_locale", b'I');
+        native
+            .execute("CREATE TABLE cat60_native_collation (v VARCHAR(30))")
+            .unwrap();
+        assert_eq!(
+            domain
+                .table_by_name("test", "cat60_native_collation")
+                .unwrap()
+                .Columns[0]
+                .GetCollate(),
+            "utf8mb4_bin"
+        );
+        native.execute("DROP TABLE cat60_native_collation").unwrap();
+        refresh_query_ok(&mut boot, "CREATE ROLE cat60_order_reader LOGIN", b'I');
+        for enabled in [true, false] {
+            astersql_tablecodec::collate::SetNewCollationEnabledForTest(enabled);
+            let db = if enabled {
+                "cat60_order_new"
+            } else {
+                "cat60_order_old"
+            };
+            refresh_query_ok(&mut boot, &format!("CREATE DATABASE {db}"), b'I');
+            let mut owner = connect("root", db);
+            refresh_query_ok(
+                &mut owner,
+                &format!("GRANT CONNECT ON DATABASE {db} TO cat60_order_reader"),
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA public TO cat60_order_reader",
+                b'I',
+            );
+            let collation = refresh_query_ok(
+                &mut owner,
+                "SELECT collname FROM pg_collation WHERE oid=100",
+                b'I',
+            );
+            assert!(collation.contains(&(b'D', row(&[Some("default")]))));
+            let mut reader = connect("cat60_order_reader", db);
+            for (table, inline) in [("cat60_inline", true), ("cat60_backfill", false)] {
+                let constraint = if inline {
+                    format!(", CONSTRAINT {table}_key UNIQUE(note,id)")
+                } else {
+                    String::new()
+                };
+                refresh_query_ok(
+                    &mut owner,
+                    &format!(
+                        "CREATE TABLE public.{table} (id integer PRIMARY KEY,note varchar(30) DEFAULT 'ready'{constraint})"
+                    ),
+                    b'I',
+                );
+                refresh_query_ok(
+                    &mut owner,
+                    &format!(
+                        "INSERT INTO {table} VALUES (1,'A'),(2,'a'),(3,'a '),(4,'é'),(5,'é'),(6,''),(7,NULL)"
+                    ),
+                    b'I',
+                );
+                if !inline {
+                    refresh_query_ok(
+                        &mut owner,
+                        &format!("CREATE UNIQUE INDEX {table}_key ON {table}(note,id)"),
+                        b'I',
+                    );
+                }
+                refresh_query_ok(
+                    &mut owner,
+                    &format!("GRANT SELECT ON {table} TO cat60_order_reader"),
+                    b'I',
+                );
+                // Unique text-only backfill is deliberately stronger than the
+                // frozen mixed key: all the distinct C strings must coexist.
+                refresh_query_ok(
+                    &mut owner,
+                    &format!("CREATE UNIQUE INDEX {table}_text ON {table}(note)"),
+                    b'I',
+                );
+                let model = domain.table_by_name(db, table).unwrap();
+                assert_eq!(model.Columns[1].GetCollate(), "utf8mb4_0900_bin");
+                assert_eq!(index_handles(&domain, db, table), vec![7, 6, 1, 2, 3, 5, 4]);
+                full_rows(
+                    &mut reader,
+                    table,
+                    &[
+                        Some("A"),
+                        Some("a"),
+                        Some("a "),
+                        Some("é"),
+                        Some("é"),
+                        Some(""),
+                        None,
+                    ],
+                );
+                let denied = query(
+                    &mut reader,
+                    &format!("INSERT INTO {table} VALUES (99,'forbidden')"),
+                );
+                assert!(
+                    denied
+                        .iter()
+                        .any(|m| m.0 == b'E' && m.1.windows(5).any(|v| v == b"42501")),
+                    "{denied:?}"
+                );
+                ids(
+                    &mut reader,
+                    &format!("SELECT id FROM {table} ORDER BY note NULLS LAST"),
+                    &["6", "1", "2", "3", "5", "4", "7"],
+                );
+                ids(
+                    &mut reader,
+                    &format!("SELECT id FROM {table} WHERE note='a'"),
+                    &["2"],
+                );
+                ids(
+                    &mut reader,
+                    &format!("SELECT id FROM {table} WHERE note='a '"),
+                    &["3"],
+                );
+                for (value, id) in [("A", "1"), ("é", "4"), ("é", "5"), ("", "6")] {
+                    ids(
+                        &mut reader,
+                        &format!("SELECT id FROM {table} WHERE note='{value}'"),
+                        &[id],
+                    );
+                }
+
+                ids(
+                    &mut reader,
+                    &format!(
+                        "SELECT id FROM {table} WHERE note >= 'a' AND note < 'é' ORDER BY note"
+                    ),
+                    &["2", "3", "5"],
+                );
+                let rejected = query(&mut owner, &format!("INSERT INTO {table} VALUES (90,'a')"));
+                assert!(
+                    rejected
+                        .iter()
+                        .any(|m| m.0 == b'E' && m.1.windows(5).any(|v| v == b"23505")),
+                    "{rejected:?}"
+                );
+                refresh_query_ok(
+                    &mut owner,
+                    &format!("INSERT INTO {table} VALUES (8,'a  '),(9,NULL)"),
+                    b'I',
+                );
+                refresh_query_ok(
+                    &mut owner,
+                    &format!("UPDATE {table} SET note='B' WHERE id=2"),
+                    b'I',
+                );
+                ids(
+                    &mut reader,
+                    &format!("SELECT id FROM {table} WHERE note='B'"),
+                    &["2"],
+                );
+                ids(
+                    &mut reader,
+                    &format!("SELECT id FROM {table} WHERE note='a'"),
+                    &[],
+                );
+                domain.reload().unwrap();
+                assert_eq!(
+                    domain.table_by_name(db, table).unwrap().Columns[1].GetCollate(),
+                    "utf8mb4_0900_bin"
+                );
+                assert_eq!(
+                    index_handles(&domain, db, table),
+                    vec![7, 9, 6, 1, 2, 3, 8, 5, 4]
+                );
+                full_rows(
+                    &mut reader,
+                    table,
+                    &[
+                        Some("A"),
+                        Some("B"),
+                        Some("a "),
+                        Some("é"),
+                        Some("é"),
+                        Some(""),
+                        None,
+                        Some("a  "),
+                        None,
+                    ],
+                );
+                ids(
+                    &mut reader,
+                    &format!(
+                        "SELECT id FROM {table} WHERE note >= 'a' AND note < 'é' ORDER BY note"
+                    ),
+                    &["3", "8", "5"],
+                );
+                ids(
+                    &mut reader,
+                    &format!("SELECT id FROM {table} WHERE id >= 1 ORDER BY id,note"),
+                    &["1", "2", "3", "4", "5", "6", "7", "8", "9"],
+                );
+                refresh_query_ok(&mut owner, &format!("DROP TABLE {table}"), b'I');
+            }
+            send(&mut reader, b'X', &[]);
+            send(&mut owner, b'X', &[]);
+            refresh_query_ok(&mut boot, &format!("DROP DATABASE {db}"), b'I');
+        }
+        refresh_query_ok(&mut boot, "DROP ROLE cat60_order_reader", b'I');
+        send(&mut boot, b'X', &[]);
+    }));
+    service.close();
+    domain.close();
+    drop(native);
+    assert!(TcpStream::connect(addr).is_err());
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}

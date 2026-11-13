@@ -1050,6 +1050,26 @@ impl ConcreteSession {
             table.PostgreSQLNumericText = true;
             table.PostgreSQLFloatText = true;
             table.PostgreSQLDateText = true;
+            // PG-owned database creation certifies C/UTF8 in its canonical
+            // identity transaction. Only that fact permits a default varchar
+            // declaration to select the existing no-padding binary comparator;
+            // legacy databases and explicit native collations stay unchanged.
+            let database_id = self
+                .domain
+                .info_schema()
+                .SchemaByName(&astersql_infoschema::CiString::new(&database))
+                .map(|schema| schema.id);
+            let utf8_c = self.pg_database_facts(None)?.iter().any(|fact| {
+                Some(fact.id) == database_id
+                    && matches!(
+                        fact.locale,
+                        Some(super::pg_database::PgDatabaseLocale::Utf8C)
+                    )
+            });
+            let default_collation = !statement
+                .Options
+                .iter()
+                .any(|option| option.Tp == ast::TableOptionType::Collate);
             // Keep PG modifiers from the AST, including unconstrained numeric
             // and negative scale, rather than MySQL DECIMAL defaults.
             for (column, definition) in table.Columns.iter_mut().zip(&statement.Cols) {
@@ -1079,6 +1099,17 @@ impl ConcreteSession {
                         },
                     );
                     column.SetFlen(length);
+                    if column.FieldType.PostgreSQLTextOid() == Some(1043)
+                        && utf8_c
+                        && default_collation
+                        && !definition
+                            .Options
+                            .iter()
+                            .any(|option| option.Tp == ast::ColumnOptionType::Collate)
+                    {
+                        column.SetCharset("utf8mb4".into());
+                        column.SetCollate("utf8mb4_0900_bin".into());
+                    }
                 }
                 // PG TIMESTAMP is a wall clock; never catalog it as MySQL's
                 // timezone-dependent native TIMESTAMP storage identity.
