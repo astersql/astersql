@@ -4337,7 +4337,13 @@ impl ConcreteSession {
         drop(state);
         let (mut statements, parser_warnings) = self
             .parse_registered_with_warnings(&normalized_sql, sql_mode)
-            .map_err(|error| self.normalize_mysql_function_parse_error(error))?;
+            .map_err(|error| {
+                if astersql_privilege_privileges::pg_scram_sql_for_observation(sql) != sql {
+                    SessionError::new("invalid SCRAM credential statement")
+                } else {
+                    self.normalize_mysql_function_parse_error(error)
+                }
+            })?;
         self.apply_pg_date_constants(&mut statements);
         self.apply_pg_float4_constants(&mut statements);
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
@@ -4388,6 +4394,20 @@ impl ConcreteSession {
                 self.end_expired_pessimistic_transaction()?;
             }
             let current_sql = statement_sql.get(index).map(String::as_str).unwrap_or(sql);
+            let observed_sql = if statement
+                .as_any()
+                .downcast_ref::<ast::CreateUserStmt>()
+                .is_some_and(|create| {
+                    create.Specs.iter().any(|spec| {
+                        spec.AuthOpt.as_ref().is_some_and(|auth| {
+                            auth.AuthPlugin == astersql_privilege_privileges::PG_SCRAM_AUTH_PLUGIN
+                        })
+                    })
+                }) {
+                "[SCRAM credential statement redacted]"
+            } else {
+                astersql_privilege_privileges::pg_scram_sql_for_observation(current_sql)
+            };
             let non_prepared_cache_key = if statement.as_any().is::<ast::SelectStmt>()
                 && current_sql.to_ascii_lowercase().contains(" from ")
                 && self.state.borrow().non_prepared_plan_cache
@@ -4452,7 +4472,7 @@ impl ConcreteSession {
             );
             variables.SetPrevTraceID(trace_id.clone());
             let trace_context = TraceContext::default().with_trace_id(trace_id);
-            let mut trace_fields = vec![TraceField::string("sql", current_sql.to_owned())];
+            let mut trace_fields = vec![TraceField::string("sql", observed_sql.to_owned())];
             if !previous_trace_id.is_empty() {
                 trace_fields.push(TraceField::string(
                     "prev_trace_id",
@@ -4557,7 +4577,7 @@ impl ConcreteSession {
                 state.last_dml_report = None;
                 state.last_message.clear();
             }
-            self.begin_txn_statement_observation(current_sql);
+            self.begin_txn_statement_observation(observed_sql);
             if current_sql.contains("/* sleep */") {
                 astersql_testkit_testfailpoint::inject(
                     "github.com/pingcap/tidb/pkg/session/mockStmtSlow",
@@ -4611,14 +4631,14 @@ impl ConcreteSession {
             }
             if execution.is_ok() {
                 self.record_statement_metric(statement.as_ref());
-                self.record_runtime_statement_plan(current_sql);
+                self.record_runtime_statement_plan(observed_sql);
                 if let Some(key) = non_prepared_cache_key {
                     let mut state = self.state.borrow_mut();
                     state.non_prepared_plan_cache_keys.insert(key);
                     state.last_plan_from_cache = non_prepared_cache_hit;
                 }
             }
-            self.log_general_query(statement.as_ref(), current_sql);
+            self.log_general_query(statement.as_ref(), observed_sql);
             self.state
                 .borrow_mut()
                 .statement_mem_arbitrator_query_reserved = None;
@@ -4650,12 +4670,12 @@ impl ConcreteSession {
                     }
                 }
             }
-            let observation = self.finish_txn_statement_observation(current_sql);
+            let observation = self.finish_txn_statement_observation(observed_sql);
             let restore = guard
                 .Finish()
                 .map_err(|error| session_error("restore statement SET_VAR hints", error));
             let slow_log_items = astersql_sessionctx_variable::slow_log::SlowQueryLogItems {
-                SQL: current_sql.to_owned(),
+                SQL: observed_sql.to_owned(),
                 Succ: execution.is_ok(),
                 IsSyncStatsFailed: variables.StmtCtx.IsSyncStatsFailed(),
                 PlanFromBinding: variables

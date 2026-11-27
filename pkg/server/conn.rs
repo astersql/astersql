@@ -1127,6 +1127,17 @@ pub trait TiDBContext: Send + Sync {
             "PostgreSQL date context unavailable".into(),
         ))
     }
+    /// Read a verifier for a matched shared account without authenticating the session.
+    fn pg_scram_credentials(
+        &self,
+        user: &str,
+        peer_host: &str,
+    ) -> ConnResult<astersql_privilege_privileges::PgScramCredentials> {
+        Err(ConnError::AccessDenied {
+            user: user.into(),
+            host: peer_host.into(),
+        })
+    }
     fn auth_plugin_for_user(&self, user: &str, host: &str) -> ConnResult<String>;
     fn authenticate(&self, request: &AuthRequest) -> ConnResult<()>;
     fn set_compression(&self, algorithm: CompressionAlgorithm, zstd_level: i32);

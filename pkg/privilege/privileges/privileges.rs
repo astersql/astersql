@@ -169,6 +169,9 @@ impl UserPrivileges {
     }
     /// 检查存储的认证哈希格式是否合法（按插件类型）。
     pub fn isValidHash(&self, record: &UserRecord) -> bool {
+        if record.AuthPlugin == PG_SCRAM_AUTH_PLUGIN {
+            return false;
+        }
         if record.AuthenticationString.is_empty() {
             return true;
         }
@@ -486,14 +489,11 @@ impl UserPrivileges {
                 user: user.into(),
                 host: host.into(),
             })?;
-        if !record.UserAttributesInfo.PasswordLocking.AutoAccountLocked {
-            return Ok(false);
-        }
         let lock = &record.UserAttributesInfo.PasswordLocking;
-        if lock.PasswordLockTimeDays != -1
-            && now_unix() - lock.AutoLockedLastChanged > lock.PasswordLockTimeDays * 86400
-        {
-            return Ok(true);
+        match auto_lock_state(lock) {
+            AutoLockState::Inactive => return Ok(false),
+            AutoLockState::Elapsed => return Ok(true),
+            AutoLockState::Active => {}
         }
         Err(GenerateAccountAutoLockErr(
             lock.FailedLoginAttempts,
@@ -507,6 +507,45 @@ impl UserPrivileges {
             "locked",
         ))
     }
+    /// Select a verifier from the same account snapshot used to check account policy.
+    pub fn pg_scram_credentials(
+        &self,
+        user: &str,
+        peer_host: &str,
+        session: &SessionVars,
+    ) -> Option<PgScramCredentials> {
+        if SkipWithGrant() {
+            return None;
+        }
+
+        let cache = self.Handle.Get();
+        let record = cache.connectionVerification(user, peer_host)?;
+        if record.AuthPlugin != PG_SCRAM_AUTH_PLUGIN
+            || record.AccountLocked
+            || auto_lock_state(&record.UserAttributesInfo.PasswordLocking) == AutoLockState::Active
+            || self.CheckPasswordExpired(session, record).ok()?
+        {
+            return None;
+        }
+        let matched_user = &record.base.User;
+        let matched_host = &record.base.Host;
+        let global = cache
+            .global_priv
+            .iter()
+            .find(|global| global.base.fullyMatch(matched_user, matched_host))
+            .or_else(|| cache.matchGlobalPriv(user, peer_host));
+        if global.is_some_and(|global| !self.checkSSL(global, session.tls_state.as_ref())) {
+            return None;
+        }
+        Some(PgScramCredentials {
+            login_user: user.to_owned(),
+            peer_host: peer_host.to_owned(),
+            matched_user: matched_user.clone(),
+            matched_host: matched_host.clone(),
+            verifier: PgScramVerifier::parse_for_account(&record.AuthenticationString)?,
+        })
+    }
+
     /// 该用户是否启用了自动账户锁定策略。
     pub fn IsAccountAutoLockEnabled(&mut self, user: &str, host: &str) -> bool {
         if SkipWithGrant() {
@@ -808,6 +847,26 @@ pub fn VerificationInfoWithSessionToken(
         password_expired: false,
         resource_group_name: record.ResourceGroup.clone(),
     })
+}
+
+#[derive(PartialEq, Eq)]
+enum AutoLockState {
+    Inactive,
+    Elapsed,
+    Active,
+}
+
+fn auto_lock_state(lock: &PasswordLocking) -> AutoLockState {
+    if !lock.AutoAccountLocked {
+        AutoLockState::Inactive
+    } else if lock.PasswordLockTimeDays != -1
+        && now_unix().saturating_sub(lock.AutoLockedLastChanged)
+            > lock.PasswordLockTimeDays.saturating_mul(86400)
+    {
+        AutoLockState::Elapsed
+    } else {
+        AutoLockState::Active
+    }
 }
 
 /// 当前 Unix 秒时间戳。

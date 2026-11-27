@@ -27,6 +27,10 @@ mod cache;
 #[cfg(test)]
 mod errors_test;
 pub use cache::*;
+mod pg_scram;
+pub use pg_scram::{
+    PG_SCRAM_AUTH_PLUGIN, PgScramCredentials, PgScramVerifier, pg_scram_sql_for_observation,
+};
 mod privileges;
 pub use privileges::*;
 mod tidb_auth_token;

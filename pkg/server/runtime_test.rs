@@ -1250,3 +1250,226 @@ fn cat14_07_authenticated_host_is_preserved() {
         .execute("DROP USER 'cat14_07@host'@'127.0.0.1'")
         .unwrap();
 }
+
+fn scram_account_verifier() -> &'static str {
+    // Public RFC 7677 fixture, independent of the production reader.
+    concat!(
+        "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$",
+        "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:",
+        "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=",
+    )
+}
+
+#[test]
+fn pg15_scram_credentials_imports_a_shared_account() {
+    let (_domain, admin) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let verifier = scram_account_verifier();
+    let created = admin.execute(&format!(
+        "CREATE USER 'pg11_import'@'127.0.0.1' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}'"
+    ));
+    assert!(
+        created.is_ok(),
+        "the shared account writer must accept a valid SCRAM verifier"
+    );
+    admin
+        .execute("DROP USER 'pg11_import'@'127.0.0.1'")
+        .unwrap();
+}
+
+#[test]
+fn pg15_scram_credentials_bind_account_policy_across_restart() {
+    struct StoreDirectory(std::path::PathBuf);
+    impl Drop for StoreDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let mut random = [0; 8];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut random)
+        .unwrap();
+    let path = std::env::temp_dir().join(format!("pg11-scram-{:016x}", u64::from_be_bytes(random)));
+    std::fs::create_dir(&path).unwrap();
+    let directory = StoreDirectory(path);
+    let open = || {
+        Arc::new(
+            astersql_session::runtime::CanonicalSessionFactory::from_local_store(&directory.0)
+                .expect("open production local account storage"),
+        )
+    };
+    let factory = open();
+    let admin = factory.create_session();
+    let verifier = scram_account_verifier();
+    let import = |user, host, suffix| {
+        format!(
+            "CREATE USER '{user}'@'{host}' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}' {suffix}"
+        )
+    };
+
+    for (user, host, policy) in [
+        ("pg11_host", "127.0.0.1", ""),
+        ("pg11_shadow", "%", ""),
+        ("pg11_locked", "%", "ACCOUNT LOCK"),
+        ("pg11_expired", "%", "PASSWORD EXPIRE"),
+        ("pg11_tls", "%", "REQUIRE SSL"),
+        ("pg11_missing", "127.0.0.1", ""),
+    ] {
+        let result = admin.execute(&import(user, host, policy));
+        assert!(result.is_ok(), "import shared account {user}");
+    }
+    for statement in [
+        "CREATE USER 'pg11_shadow'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'sample'",
+        "CREATE USER 'pg11_legacy'@'%' IDENTIFIED WITH mysql_native_password BY ''",
+        "CREATE ROLE 'pg11_nologin'@'%'",
+    ] {
+        admin.execute(statement).unwrap();
+    }
+    assert!(
+        admin
+            .execute(&import("pg11_nologin", "127.0.0.1", ""))
+            .is_ok()
+    );
+
+    for input in [
+        "BY 'never-persist-this'",
+        "AS ''",
+        "AS 'invalid-scram-value'",
+        &format!("AS '{}'", verifier.replacen("4096:", "1000001:", 1)),
+    ] {
+        let sql = format!(
+            "CREATE USER 'pg11_rejected'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' {input}"
+        );
+        let error = admin
+            .execute(&sql)
+            .err()
+            .expect("invalid import must fail")
+            .to_string();
+        assert_eq!(error, "invalid PostgreSQL SCRAM verifier");
+    }
+
+    let mut rows = admin
+        .execute("SHOW CREATE USER 'pg11_host'@'127.0.0.1'")
+        .unwrap();
+    let row = rows[0].next_row().unwrap().unwrap();
+    assert!(
+        !row[0].contains(verifier),
+        "account display must omit the verifier"
+    );
+
+    let check = |factory: Arc<astersql_session::runtime::CanonicalSessionFactory>, reopened| {
+        let driver =
+            ConcreteSessionDriver::new(factory.clone(), BootstrapAuthMode::SecureUnsupported);
+        let (_client, server) = tcp_pair();
+        let peer = server.peer_addr().unwrap().ip().to_string();
+        let ctx = driver
+            .open_ctx_with_dialect(
+                11011,
+                0,
+                45,
+                "",
+                None,
+                astersql_parser_ast::SqlDialect::PostgreSQL,
+            )
+            .unwrap();
+        let identity_before = ctx.pg_session_identity();
+        assert!(
+            matches!(&identity_before, Err(ConnError::PgFunction(error)) if error.state == "28000")
+        );
+        for (user, host) in [("pg11_host", "127.0.0.1"), ("pg11_shadow", "%")] {
+            let actual_peer = if host == "%" { "192.0.2.20" } else { &peer };
+            let account = ctx
+                .pg_scram_credentials(user, actual_peer)
+                .expect("eligible SCRAM account");
+            assert_eq!(account.login_user, user);
+            assert_eq!(account.peer_host, actual_peer);
+            assert_eq!(account.matched_user, user);
+            assert_eq!(account.matched_host, host);
+            assert_eq!(account.verifier.iterations, 4096);
+            assert_eq!(account.verifier.salt.len(), 16);
+        }
+
+        for user in [
+            "pg11_unknown",
+            "pg11_shadow",
+            "pg11_locked",
+            "pg11_expired",
+            "pg11_tls",
+            "pg11_legacy",
+            "pg11_nologin",
+            "pg11_rejected",
+            "root",
+        ] {
+            assert!(
+                matches!(
+                    ctx.pg_scram_credentials(user, &peer),
+                    Err(ConnError::AccessDenied { .. })
+                ),
+                "account policy must refuse {user}"
+            );
+        }
+        assert!(ctx.pg_scram_credentials("pg11_host", "192.0.2.20").is_err());
+        assert_eq!(ctx.pg_session_identity(), identity_before);
+        assert!(ctx.pg_scram_credentials("pg11_host", &peer).is_ok());
+        assert_eq!(
+            ctx.pg_scram_credentials("pg11_missing", &peer).is_err(),
+            reopened
+        );
+        ctx.close().unwrap();
+
+        let driver =
+            ConcreteSessionDriver::new(factory, BootstrapAuthMode::BootstrapRootAndNativeAccounts);
+        let native_ctx = driver.open_ctx(11012, 0, 45, "", None).unwrap();
+        assert!(native_ctx.authenticate(&auth("pg11_host", &[])).is_err());
+        native_ctx.authenticate(&auth("pg11_legacy", &[])).unwrap();
+        let error = native_ctx
+            .execute_query(
+                &import("pg11_unauthorized", "%", ""),
+                false,
+                &CancellationToken::new(),
+            )
+            .err()
+            .expect("an unprivileged account may not import a verifier");
+        assert_eq!(
+            error.to_string(),
+            "SCRAM credential import requires CREATE USER privilege"
+        );
+        native_ctx.close().unwrap();
+    };
+    check(factory.clone(), false);
+    // Simulate a legacy or damaged stored account with a NULL credential.
+    admin.execute(
+        "UPDATE mysql.user SET authentication_string=NULL WHERE User='pg11_missing' AND Host='127.0.0.1'"
+    ).unwrap();
+    drop(rows);
+    drop(admin);
+    factory.domain().close();
+    drop(factory);
+
+    let factory = open();
+    check(factory.clone(), true);
+    let admin = factory.create_session();
+    admin
+        .execute(
+            "DROP USER 'pg11_host'@'127.0.0.1', 'pg11_shadow'@'%', 'pg11_shadow'@'127.0.0.1',
+         'pg11_locked'@'%', 'pg11_expired'@'%', 'pg11_tls'@'%', 'pg11_legacy'@'%',
+         'pg11_nologin'@'127.0.0.1', 'pg11_nologin'@'%', 'pg11_missing'@'127.0.0.1'",
+        )
+        .unwrap();
+    let driver = ConcreteSessionDriver::new(factory.clone(), BootstrapAuthMode::SecureUnsupported);
+    let ctx = driver
+        .open_ctx_with_dialect(
+            11013,
+            0,
+            45,
+            "",
+            None,
+            astersql_parser_ast::SqlDialect::PostgreSQL,
+        )
+        .unwrap();
+    assert!(ctx.pg_scram_credentials("pg11_host", "127.0.0.1").is_err());
+    ctx.close().unwrap();
+    drop((driver, admin));
+    factory.domain().close();
+}

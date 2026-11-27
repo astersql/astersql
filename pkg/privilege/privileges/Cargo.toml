@@ -9,6 +9,7 @@ path = "lib.rs"
 
 [dependencies]
 astersql-util = { path = "../../util" }
+base64 = "0.22"
 hex = "0.4"
 jsonwebtoken = "9"
 sem = { package = "astersql-util-sem-compat", path = "../../util/sem/compat" }
@@ -18,7 +19,6 @@ sha1 = "0.10"
 thiserror = "2"
 
 [dev-dependencies]
-base64 = "0.22"
 openssl = "0.10"
 serial_test = "3"
 tempfile = "3"

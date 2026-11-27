@@ -1878,10 +1878,8 @@ impl ConcreteSession {
         }
     }
 
-    /// Loads the persisted, query-facing metadata caches used by diagnostic
-    /// sessions. Every source is scanned read-only; no bootstrap, upgrade,
-    /// ownership, GC, or usage writer is started here.
-    pub(crate) fn load_diagnostic_metadata_readers(&self) -> SessionResult<()> {
+    /// Rebuild the shared account and grant snapshot from the persisted system tables.
+    fn load_persisted_privileges(&self) -> SessionResult<()> {
         use astersql_privilege_privileges::{MySQLPrivilege, PrivilegeRow};
 
         let rows = |table_name: &str| -> SessionResult<Vec<PrivilegeRow>> {
@@ -1893,12 +1891,41 @@ impl ConcreteSession {
                     .map(|(_, row)| {
                         row.into_iter()
                             .map(|(name, value)| {
+                                let name = name.to_ascii_lowercase();
                                 let value = match value {
                                     None => serde_json::Value::Null,
+                                    Some(text) if name == "password_last_changed" => {
+                                        chrono::NaiveDateTime::parse_from_str(
+                                            &text,
+                                            "%Y-%m-%d %H:%M:%S%.f",
+                                        )
+                                        .map(|time| {
+                                            serde_json::Value::from(time.and_utc().timestamp())
+                                        })
+                                        .unwrap_or(serde_json::Value::String(text))
+                                    }
+                                    Some(text)
+                                        if matches!(
+                                            name.as_str(),
+                                            "user"
+                                                | "host"
+                                                | "plugin"
+                                                | "authentication_string"
+                                                | "token_issuer"
+                                                | "to_user"
+                                                | "to_host"
+                                                | "from_user"
+                                                | "from_host"
+                                                | "default_role_user"
+                                                | "default_role_host"
+                                        ) =>
+                                    {
+                                        serde_json::Value::String(text)
+                                    }
                                     Some(text) => serde_json::from_str(&text)
                                         .unwrap_or(serde_json::Value::String(text)),
                                 };
-                                (name.to_ascii_lowercase(), value)
+                                (name, value)
                             })
                             .collect()
                     })
@@ -1919,47 +1946,53 @@ impl ConcreteSession {
             for row in rows("user")? {
                 privileges
                     .decodeUserTableRow(&row)
-                    .map_err(|error| session_error("load diagnostic mysql.user", error))?;
+                    .map_err(|error| session_error("load persisted mysql.user", error))?;
             }
             for row in rows("global_priv")? {
                 privileges
                     .decodeGlobalPrivTableRow(&row)
-                    .map_err(|error| session_error("load diagnostic mysql.global_priv", error))?;
+                    .map_err(|error| session_error("load persisted mysql.global_priv", error))?;
             }
             for row in rows("global_grants")? {
                 privileges
                     .decodeGlobalGrantsTableRow(&row)
-                    .map_err(|error| session_error("load diagnostic mysql.global_grants", error))?;
+                    .map_err(|error| session_error("load persisted mysql.global_grants", error))?;
             }
             for row in rows("db")? {
                 privileges
                     .decodeDBTableRow(&row)
-                    .map_err(|error| session_error("load diagnostic mysql.db", error))?;
+                    .map_err(|error| session_error("load persisted mysql.db", error))?;
             }
             for row in rows("tables_priv")? {
                 privileges
                     .decodeTablesPrivTableRow(&row)
-                    .map_err(|error| session_error("load diagnostic mysql.tables_priv", error))?;
+                    .map_err(|error| session_error("load persisted mysql.tables_priv", error))?;
             }
             for row in rows("columns_priv")? {
                 privileges
                     .decodeColumnsPrivTableRow(&row)
-                    .map_err(|error| session_error("load diagnostic mysql.columns_priv", error))?;
+                    .map_err(|error| session_error("load persisted mysql.columns_priv", error))?;
             }
             for row in rows("default_roles")? {
                 privileges
                     .decodeDefaultRoleTableRow(&row)
-                    .map_err(|error| session_error("load diagnostic mysql.default_roles", error))?;
+                    .map_err(|error| session_error("load persisted mysql.default_roles", error))?;
             }
             for row in rows("role_edges")? {
                 privileges
                     .decodeRoleEdgesTable(&row)
-                    .map_err(|error| session_error("load diagnostic mysql.role_edges", error))?;
+                    .map_err(|error| session_error("load persisted mysql.role_edges", error))?;
             }
             privileges.SortUserTable();
             runtime_privilege_handle(&self.domain).merge(privileges);
         }
 
+        Ok(())
+    }
+
+    /// Load read-only privilege and binding metadata for diagnostic sessions.
+    pub(crate) fn load_diagnostic_metadata_readers(&self) -> SessionResult<()> {
+        self.load_persisted_privileges()?;
         if let Some(table) = self.resolve_runtime_table("mysql", "bind_info") {
             for (_, row) in self.scan_registered_table(&table)? {
                 let field = |name: &str| row.get(name).and_then(Clone::clone).unwrap_or_default();
@@ -3258,6 +3291,9 @@ pub fn BootstrapCanonicalDomain(domain: Arc<Domain>) -> SessionResult<ConcreteSe
                 .map_err(|error| session_error("load bootstrap ANALYZE variable", error))?;
             domain.set_global_system_variable(name, value);
         }
+    }
+    if was_bootstrapped {
+        session.load_persisted_privileges()?;
     }
     domain.storage_handle().with_storage(|store| {
         super::bootstrap_wait::finish_store_bootstrap_version(store, unsafe {

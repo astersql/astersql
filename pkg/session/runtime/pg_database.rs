@@ -1783,6 +1783,63 @@ impl ConcreteSession {
             })
     }
 
+    /// Read SCRAM material without assigning a session identity.
+    pub fn pg_scram_credentials(
+        &self,
+        user: &str,
+        peer_host: &str,
+        tls_state: Option<astersql_privilege_privileges::TlsConnectionState>,
+    ) -> Option<astersql_privilege_privileges::PgScramCredentials> {
+        if self.sql_dialect() != ast::SqlDialect::PostgreSQL
+            || astersql_config::get_global_config()
+                .security
+                .skip_grant_table
+        {
+            return None;
+        }
+        let lifetime_var = astersql_sessionctx_vardef::DefaultPasswordLifetime;
+        let default_password_lifetime = self
+            .select_variable(&format!("global.{lifetime_var}"), true)
+            .ok()?
+            .parse()
+            .ok()?;
+        let credentials = astersql_privilege_privileges::NewUserPrivileges(
+            runtime_privilege_handle(&self.domain),
+        )
+        .pg_scram_credentials(
+            user,
+            peer_host,
+            &astersql_privilege_privileges::SessionVars {
+                tls_state,
+                default_password_lifetime,
+            },
+        )?;
+        let ctx = kv::Context::default();
+        self.domain
+            .storage_handle()
+            .with_storage(|store| {
+                kv::RunInNewTxn(&ctx, store, false, |_, txn| {
+                    let roles: BTreeMap<String, i64> = load(txn, &ctx, role_key())?;
+                    // The existing PG role catalog represents host-independent roles.
+                    // A host-specific shared account can rely on its own login policy
+                    // when no PostgreSQL role of that name has been declared.
+                    let permitted = if let Some(oid) = roles.get(&credentials.matched_user) {
+                        let policy: Option<RoleProperties> =
+                            load(txn, &ctx, role_properties_key(*oid))?;
+                        policy.is_some_and(|props| props.can_login)
+                    } else {
+                        credentials.matched_host != "%"
+                    };
+                    if !permitted {
+                        return Err(kv::errors::New("role cannot login"));
+                    }
+                    Ok(())
+                })
+            })
+            .ok()?;
+        Some(credentials)
+    }
+
     /// Authenticate against the existing shared account owner, including locks and expiry.
     pub fn pg_verify_native_account(
         &self,

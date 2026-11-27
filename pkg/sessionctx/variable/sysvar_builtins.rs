@@ -1804,6 +1804,14 @@ fn register_getters_and_defaults() {
 
 /// 注册仅全局作用域的系统变量。
 fn register_global_vars() {
+    RegisterSysVar(int_var(
+        vardef::DefaultPasswordLifetime,
+        0,
+        vardef::ScopeGlobal,
+        0,
+        u64::from(u16::MAX),
+    ));
+
     let mut cloud_storage_uri = string_var(vardef::TiDBCloudStorageURI, "", vardef::ScopeGlobal);
     cloud_storage_uri.GetGlobal = Some(Arc::new(|_, _| {
         Ok(parser_ast::misc::redact_url(

@@ -715,7 +715,7 @@ impl SessionDriver for ConcreteSessionDriver {
         capability: u32,
         collation: u8,
         database: &str,
-        _tls_state: Option<&TlsState>,
+        tls_state: Option<&TlsState>,
         dialect: astersql_parser_ast::SqlDialect,
     ) -> ConnResult<Arc<dyn TiDBContext>> {
         astersql_expression::install_extension_function_hooks();
@@ -771,6 +771,7 @@ impl SessionDriver for ConcreteSessionDriver {
             requests: Mutex::new(Some(request_tx)),
             worker: Mutex::new(Some(worker)),
             auth_mode: self.auth_mode,
+            tls_state: tls_state.cloned(),
             state: Mutex::new(SessionState {
                 status: 0x0002,
                 resource_group: "default".to_owned(),
@@ -811,6 +812,7 @@ struct ConcreteTiDBContext {
     requests: Mutex<Option<Arc<mpsc::Sender<SessionRequest>>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     auth_mode: BootstrapAuthMode,
+    tls_state: Option<TlsState>,
     state: Mutex<SessionState>,
     connection_status: AtomicI32,
     compression: Mutex<(CompressionAlgorithm, i32)>,
@@ -864,6 +866,12 @@ pub(crate) enum SessionRequest {
     PgDatabaseFacts {
         command: Option<astersql_session::runtime::PgDatabaseCommand>,
         response: mpsc::SyncSender<ConnResult<Vec<astersql_session::runtime::PgDatabaseFact>>>,
+    },
+    PgScramCredentials {
+        user: String,
+        peer_host: String,
+        tls_state: Option<astersql_privilege_privileges::TlsConnectionState>,
+        response: mpsc::SyncSender<Option<astersql_privilege_privileges::PgScramCredentials>>,
     },
     VerifyNativeAccount {
         request: AuthRequest,
@@ -1140,6 +1148,14 @@ fn run_session_worker(
                         .pg_database_facts(command.as_ref())
                         .map_err(session_protocol_error),
                 );
+            }
+            SessionRequest::PgScramCredentials {
+                user,
+                peer_host,
+                tls_state,
+                response,
+            } => {
+                let _ = response.send(session.pg_scram_credentials(&user, &peer_host, tls_state));
             }
             SessionRequest::VerifyNativeAccount { request, response } => {
                 let result = session
@@ -2188,7 +2204,15 @@ impl ConcreteTiDBContext {
                 })?;
                 rx.recv().map_err(packet_error)?
             }
-            Err(error) => Err(session_protocol_error(error)),
+            Err(error) => {
+                let diagnostic = astersql_privilege_privileges::pg_scram_sql_for_observation(sql);
+                if diagnostic != sql {
+                    return Err(ConnError::Session(
+                        "invalid SCRAM credential statement".into(),
+                    ));
+                }
+                Err(session_protocol_error(error))
+            }
         }
     }
 
@@ -2609,6 +2633,28 @@ impl TiDBContext for ConcreteTiDBContext {
         self.state().status & 0x0001 != 0
     }
 
+    fn pg_scram_credentials(
+        &self,
+        user: &str,
+        peer_host: &str,
+    ) -> ConnResult<astersql_privilege_privileges::PgScramCredentials> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgScramCredentials {
+            user: user.to_owned(),
+            peer_host: peer_host.to_owned(),
+            // PG TLS state currently proves encryption. Client certificates are not used.
+            tls_state: self.tls_state.as_ref().map(|_| Default::default()),
+            response,
+        })?;
+        result
+            .recv()
+            .map_err(packet_error)?
+            .ok_or_else(|| ConnError::AccessDenied {
+                user: user.to_owned(),
+                host: peer_host.to_owned(),
+            })
+    }
+
     fn auth_plugin_for_user(&self, _user: &str, _host: &str) -> ConnResult<String> {
         Ok(AUTH_NATIVE_PASSWORD.to_owned())
     }
@@ -2666,7 +2712,7 @@ impl TiDBContext for ConcreteTiDBContext {
     fn set_process_info(&self, sql: &str, command: u8) {
         if let Ok(mut process_info) = self.process_info.lock() {
             *process_info = SessionProcessSnapshot {
-                sql: sql.to_owned(),
+                sql: astersql_privilege_privileges::pg_scram_sql_for_observation(sql).to_owned(),
                 command,
                 start_time: SystemTime::now(),
             };
@@ -2729,7 +2775,8 @@ impl TiDBContext for ConcreteTiDBContext {
             *self
                 .last_statement
                 .lock()
-                .map_err(|_| ConnError::Poisoned("last statement"))? = statement.clone();
+                .map_err(|_| ConnError::Poisoned("last statement"))? =
+                astersql_privilege_privileges::pg_scram_sql_for_observation(statement).to_owned();
         }
         let (response_tx, response_rx) = mpsc::sync_channel(1);
         self.send_request(SessionRequest::Execute {
@@ -2824,7 +2871,8 @@ impl TiDBContext for ConcreteTiDBContext {
             *self
                 .last_statement
                 .lock()
-                .map_err(|_| ConnError::Poisoned("last statement"))? = statement.clone();
+                .map_err(|_| ConnError::Poisoned("last statement"))? =
+                astersql_privilege_privileges::pg_scram_sql_for_observation(statement).to_owned();
         }
         let (response_tx, response_rx) = mpsc::sync_channel(1);
         self.send_request(SessionRequest::ExecuteStreaming {

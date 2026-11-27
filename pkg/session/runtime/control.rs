@@ -5716,6 +5716,70 @@ impl ConcreteSession {
             .find(|option| option.Type == ast::AuthTokenOrTLSOptionType::TokenIssuer)
             .map(|option| option.Value.as_str())
             .unwrap_or_default();
+        let account_locked = statement.IsCreateRole
+            || statement
+                .PasswordOrLockOptions
+                .iter()
+                .rev()
+                .find_map(|option| match option.Type {
+                    ast::PasswordOrLockOptionType::Lock => Some(true),
+                    ast::PasswordOrLockOptionType::Unlock => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+        let password_expired = statement
+            .PasswordOrLockOptions
+            .iter()
+            .any(|option| option.Type == ast::PasswordOrLockOptionType::PasswordExpire);
+        let scram_plugin = astersql_privilege_privileges::PG_SCRAM_AUTH_PLUGIN;
+        let importing_scram = statement.Specs.iter().any(|spec| {
+            spec.AuthOpt
+                .as_ref()
+                .is_some_and(|option| option.AuthPlugin == scram_plugin)
+        });
+        if importing_scram {
+            let caller = self.login_user.as_deref().unwrap_or("root");
+            let caller_host = self.authenticated_host.as_deref().unwrap_or("%");
+            if astersql_config::get_global_config()
+                .security
+                .skip_grant_table
+                || !privileges.RequestVerification(
+                    &self.active_roles.borrow(),
+                    caller,
+                    caller_host,
+                    "",
+                    "",
+                    "",
+                    astersql_privilege_privileges::CreateUserPriv,
+                )
+            {
+                return Err(SessionError::new(
+                    "SCRAM credential import requires CREATE USER privilege",
+                ));
+            }
+            if statement.IsCreateRole
+                || statement.PasswordOrLockOptions.iter().any(|option| {
+                    !matches!(
+                        option.Type,
+                        ast::PasswordOrLockOptionType::Lock
+                            | ast::PasswordOrLockOptionType::Unlock
+                            | ast::PasswordOrLockOptionType::PasswordExpire
+                            | ast::PasswordOrLockOptionType::PasswordExpireDefault
+                    )
+                })
+            {
+                return Err(SessionError::new(
+                    "unsupported SCRAM account password policy",
+                ));
+            }
+        }
+        let persist_error = |error| {
+            if importing_scram {
+                SessionError::new("could not persist SCRAM account")
+            } else {
+                error
+            }
+        };
         let mut persisted_rows = Vec::new();
         let mut new_users = Vec::new();
         for spec in &statement.Specs {
@@ -5733,19 +5797,35 @@ impl ConcreteSession {
                     "user '{user}'@'{host}' already exists"
                 )));
             }
-            let (password, valid) =
-                astersql_executor::utils::encodePasswordWithPlugin(spec, None, &default_plugin);
-            if !valid {
-                return Err(SessionError::new(format!(
-                    "invalid password hash for user '{user}'@'{host}'"
-                )));
-            }
             let plugin = spec
                 .AuthOpt
                 .as_ref()
                 .map(|option| option.AuthPlugin.as_str())
                 .filter(|plugin| !plugin.is_empty())
                 .unwrap_or(&default_plugin);
+            let password = if plugin == scram_plugin {
+                let option = spec
+                    .AuthOpt
+                    .as_ref()
+                    .filter(|option| option.AuthPlugin == scram_plugin && !option.ByAuthString);
+                let verifier = option.map(|option| option.HashString.as_str());
+                let Some(verifier) = verifier.filter(|value| {
+                    astersql_privilege_privileges::PgScramVerifier::parse_for_account(value)
+                        .is_some()
+                }) else {
+                    return Err(SessionError::new("invalid PostgreSQL SCRAM verifier"));
+                };
+                verifier.to_owned()
+            } else {
+                let (password, valid) =
+                    astersql_executor::utils::encodePasswordWithPlugin(spec, None, &default_plugin);
+                if !valid {
+                    return Err(SessionError::new(format!(
+                        "invalid password hash for user '{user}'@'{host}'"
+                    )));
+                }
+                password
+            };
             let record_token_issuer = if plugin == "tidb_auth_token" {
                 if token_issuer.is_empty() {
                     self.state.borrow_mut().current_warnings.push(SessionWarning::warning(
@@ -5765,12 +5845,18 @@ impl ConcreteSession {
                 ""
             };
             persisted_rows.push(format!(
-                "({}, {}, {}, {}, {})",
+                "({}, {}, {}, {}, {}, {}, {})",
                 quote(&host),
                 quote(user),
                 quote(&password),
                 quote(plugin),
                 quote(record_token_issuer),
+                if account_locked { "'Y'" } else { "'N'" },
+                if plugin == scram_plugin && password_expired {
+                    "'Y'"
+                } else {
+                    "'N'"
+                },
             ));
             new_users.push((
                 host,
@@ -5785,18 +5871,18 @@ impl ConcreteSession {
         }
 
         let insert_sql = format!(
-            "INSERT {}INTO mysql.user (Host, User, authentication_string, plugin, Token_issuer) VALUES {}",
+            "INSERT {}INTO mysql.user (Host, User, authentication_string, plugin, Token_issuer, Account_locked, Password_expired) VALUES {}",
             if statement.IfNotExists { "IGNORE " } else { "" },
             persisted_rows.join(", "),
         );
-        let statements = parse(&insert_sql)?;
+        let statements = parse(&insert_sql).map_err(persist_error)?;
         let insert = statements
             .first()
             .and_then(|statement| statement.as_any().downcast_ref::<ast::InsertStmt>())
             .ok_or_else(|| SessionError::new("CREATE USER persistence did not parse as INSERT"))?;
         self.begin_transaction(&ast::BeginStmt::default())?;
         let result = (|| {
-            self.execute_insert(insert)?;
+            self.execute_insert(insert).map_err(persist_error)?;
             if let Some(value) = priv_data.as_deref().filter(|value| !value.is_empty()) {
                 for (host, user, _, _, _) in &new_users {
                     self.persist_account_tls(&mut privileges, user, host, value)?;
@@ -5808,23 +5894,12 @@ impl ConcreteSession {
             self.finish_transaction(false)?;
             return Err(error);
         }
-        self.finish_transaction(true)?;
+        self.finish_transaction(true).map_err(persist_error)?;
 
         let declared_users = new_users
             .iter()
             .map(|(host, user, _, _, _)| (host.clone(), user.clone()))
             .collect::<Vec<_>>();
-        let account_locked = statement.IsCreateRole
-            || statement
-                .PasswordOrLockOptions
-                .iter()
-                .rev()
-                .find_map(|option| match option.Type {
-                    ast::PasswordOrLockOptionType::Lock => Some(true),
-                    ast::PasswordOrLockOptionType::Unlock => Some(false),
-                    _ => None,
-                })
-                .unwrap_or(false);
         let attribute =
             statement
                 .CommentOrAttributeOption
@@ -5853,18 +5928,24 @@ impl ConcreteSession {
                 record.AuthenticationString = password.clone();
                 record.AuthPlugin = plugin.clone();
                 record.AccountLocked = account_locked;
+                if plugin == scram_plugin {
+                    record.PasswordExpired = password_expired;
+                    record.PasswordLifeTime = -1;
+                    record.PasswordLastChanged = Utc::now().timestamp();
+                }
                 record.AuthTokenIssuer = token_issuer.clone();
                 privileges.user.push(record);
             }
-            let authentication = if password.is_empty() && plugin == "auth_socket" {
-                format!("IDENTIFIED WITH '{plugin}'")
-            } else {
-                format!(
-                    "IDENTIFIED WITH '{}' AS '{}'",
-                    plugin.replace('\'', "''"),
-                    password.replace('\'', "''")
-                )
-            };
+            let authentication =
+                if plugin == scram_plugin || (password.is_empty() && plugin == "auth_socket") {
+                    format!("IDENTIFIED WITH '{plugin}'")
+                } else {
+                    format!(
+                        "IDENTIFIED WITH '{}' AS '{}'",
+                        plugin.replace('\'', "''"),
+                        password.replace('\'', "''")
+                    )
+                };
             let require = privileges
                 .global_priv
                 .iter()

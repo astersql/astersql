@@ -286,7 +286,7 @@ impl baseRecord {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 /// `mysql.user` 表一行：认证信息与全局静态权限。
 pub struct UserRecord {
     pub base: baseRecord,
@@ -302,6 +302,17 @@ pub struct UserRecord {
     pub PasswordLifeTime: i64,
     pub MaxUserConnections: i64,
     pub ResourceGroup: String,
+}
+
+impl std::fmt::Debug for UserRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserRecord")
+            .field("base", &self.base)
+            .field("AuthPlugin", &self.AuthPlugin)
+            .field("AccountLocked", &self.AccountLocked)
+            .field("PasswordExpired", &self.PasswordExpired)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UserRecord {
