@@ -1138,6 +1138,14 @@ pub trait TiDBContext: Send + Sync {
             host: peer_host.into(),
         })
     }
+    fn pg_finish_scram(&self, _identity: crate::pg_scram::VerifiedScramIdentity) -> ConnResult<()> {
+        Err(ConnError::Session(
+            "PostgreSQL SCRAM identity handoff unavailable".into(),
+        ))
+    }
+    fn pg_uses_legacy_startup_auth(&self, _user: &str) -> bool {
+        false
+    }
     fn auth_plugin_for_user(&self, user: &str, host: &str) -> ConnResult<String>;
     fn authenticate(&self, request: &AuthRequest) -> ConnResult<()>;
     fn set_compression(&self, algorithm: CompressionAlgorithm, zstd_level: i32);

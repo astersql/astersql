@@ -62,6 +62,16 @@ impl ObservedDriver {
                 .count(),
         )
     }
+
+    pub(super) fn latest_context(&self) -> Arc<dyn TiDBContext> {
+        self.contexts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+    }
 }
 
 impl SessionDriver for ObservedDriver {
@@ -166,7 +176,7 @@ impl CertificateDirectory {
         );
     }
 
-    fn self_signed() -> Self {
+    pub(super) fn self_signed() -> Self {
         let directory = Self::new();
         directory.openssl(&[
             "req",
@@ -370,7 +380,7 @@ fn receive(stream: &mut impl Read) -> (u8, Vec<u8>) {
     (header[0], body)
 }
 
-fn tls_connect(
+pub(super) fn tls_connect(
     addr: SocketAddr,
     config: &Arc<ClientConfig>,
 ) -> StreamOwned<ClientConnection, TcpStream> {
@@ -416,7 +426,7 @@ fn assert_tls_closed(stream: &mut impl Read) {
     );
 }
 
-fn client_config(root: &Path) -> Arc<ClientConfig> {
+pub(super) fn client_config(root: &Path) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(root).unwrap())

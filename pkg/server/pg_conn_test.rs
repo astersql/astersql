@@ -1,12 +1,18 @@
 // Copyright 2026 AsterSQL.
 use crate::pg_conn::PgService;
+use crate::pg_tls_test::{
+    CertificateDirectory, ObservedConnectionDomain, ObservedDriver, client_config, listener_config,
+    start_server_with_runtime, tls_connect,
+};
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
+use aws_lc_rs::{digest, hmac, pbkdf2};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-fn message(s: &mut TcpStream) -> (u8, Vec<u8>) {
+fn message(s: &mut impl Read) -> (u8, Vec<u8>) {
     let mut h = [0; 5];
     s.read_exact(&mut h).unwrap();
     let len = u32::from_be_bytes(h[1..].try_into().unwrap()) as usize;
@@ -15,11 +21,12 @@ fn message(s: &mut TcpStream) -> (u8, Vec<u8>) {
     s.read_exact(&mut body).unwrap();
     (h[0], body)
 }
-fn send(s: &mut TcpStream, tag: u8, body: &[u8]) {
+fn send(s: &mut impl Write, tag: u8, body: &[u8]) {
     s.write_all(&[tag]).unwrap();
     s.write_all(&((body.len() + 4) as u32).to_be_bytes())
         .unwrap();
     s.write_all(body).unwrap();
+    s.flush().unwrap();
 }
 fn startup(addr: std::net::SocketAddr, user: &str, version: u32) -> TcpStream {
     let mut s = TcpStream::connect(addr).unwrap();
@@ -75,6 +82,273 @@ fn startup_auth_roundtrip() {
     let mut eof = [0];
     assert_eq!(s.read(&mut eof).unwrap(), 0);
     service.close();
+}
+
+#[test]
+fn pg15_scram_exchange() {
+    let (domain, admin) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let mut pg_admin = astersql_session::runtime::ConcreteSession::new_with_dialect(
+        domain.clone(),
+        astersql_parser_ast::SqlDialect::PostgreSQL,
+    );
+    pg_admin.SetAuthenticatedUser("root".into(), true);
+    pg_admin
+        .execute("CREATE DATABASE pg12_exchange_db")
+        .unwrap();
+    // Public RFC 7677 verifier, imported through the production account writer.
+    let verifier = concat!(
+        "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$",
+        "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:",
+        "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=",
+    );
+    assert!(
+        admin
+            .execute(&format!(
+                "CREATE USER 'pg12_exchange'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}' REQUIRE SSL"
+            ))
+            .is_ok(),
+        "import the shared SCRAM account"
+    );
+    let certificates = CertificateDirectory::self_signed();
+    let certificate = certificates.0.join("cert.pem");
+    let client = client_config(&certificate);
+    let config = listener_config(&certificate, &certificates.0.join("key.pem"));
+    let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::SecureUnsupported,
+    )));
+    let ids = Arc::new(ObservedConnectionDomain::new(Arc::new(
+        CanonicalConnectionDomain::new(domain.clone()),
+    )));
+    let server = start_server_with_runtime(config, driver.clone(), ids.clone());
+    let addr = server.0.postgres_listener_addr().unwrap();
+    let service = server.0.postgres_service_for_test();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert_eq!(ids.allocated_count(), 0);
+
+    let start = |version: u32, database: &str| {
+        let mut socket = tls_connect(addr, &client);
+        let mut packet = version.to_be_bytes().to_vec();
+        packet
+            .extend_from_slice(format!("user\0pg12_exchange\0database\0{database}\0\0").as_bytes());
+        socket
+            .write_all(&((packet.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&packet).unwrap();
+        socket.flush().unwrap();
+        assert_eq!(scram_auth_message(&mut socket, 10), b"SCRAM-SHA-256\0\0");
+        assert_eq!(service.resource_counts().0, 0);
+        assert_eq!(driver.latest_context().last_statement(), "");
+        socket
+    };
+    let await_idle = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.resource_counts().1 != 0 || ids.allocated_count() != 0 {
+            assert!(Instant::now() < deadline, "connection cleanup timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(service.resource_counts().0, 0);
+        assert_eq!(driver.session_counts().2, 0);
+    };
+    let good_login = |version, key_len, binding| {
+        let mut socket = start(version, "pg12_exchange_db");
+        let (nonce, final_message, signature) = scram_client_proof(&mut socket, b"pencil", binding);
+        send(&mut socket, b'p', final_message.as_bytes());
+        assert!(
+            scram_auth_message(&mut socket, 12) == signature.as_bytes(),
+            "server signature must match the client's derivation"
+        );
+        assert!(scram_auth_message(&mut socket, 0).is_empty());
+        let key = loop {
+            let (tag, body) = message(&mut socket);
+            if tag == b'K' {
+                break body;
+            }
+            assert_eq!(tag, b'S');
+        };
+        assert_eq!(key.len(), key_len);
+        assert_eq!(message(&mut socket), (b'Z', b"I".to_vec()));
+        assert_eq!(service.resource_counts().0, 1);
+        send(&mut socket, b'Q', b"SELECT 1\0");
+        let (tag, row_description) = message(&mut socket);
+        assert_eq!(tag, b'T');
+        let name_end = row_description[2..].iter().position(|&b| b == 0).unwrap() + 2;
+        assert_eq!(
+            &row_description[name_end + 7..name_end + 11],
+            &23u32.to_be_bytes()
+        );
+        assert_eq!(message(&mut socket), (b'D', b"\0\x01\0\0\0\x011".to_vec()));
+        assert_eq!(message(&mut socket).0, b'C');
+        assert_eq!(message(&mut socket), (b'Z', b"I".to_vec()));
+        send(&mut socket, b'X', b"");
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        await_idle();
+        nonce
+    };
+    let first_nonce = good_login(196608, 8, "n");
+
+    let mut socket = start(196610, "pg12_missing_database");
+    let context = driver.latest_context();
+    let (_, final_message, _) = scram_client_proof(&mut socket, b"wrong password", "y");
+    send(&mut socket, b'p', final_message.as_bytes());
+    assert_scram_rejected(&mut socket, b"C28P01");
+    assert_eq!(context.last_statement(), "");
+    drop(context);
+    await_idle();
+
+    let commands: [(u8, &[u8]); 4] = [
+        (b'Q', b"CREATE DATABASE pg12_never_created\0"),
+        (b'P', b"s\0CREATE DATABASE pg12_never_created\0\0\0"),
+        (b'B', b"p\0s\0\0\0\0\0\0\0"),
+        (b'E', b"p\0\0\0\0\0"),
+    ];
+    for after_continue in [false, true] {
+        for (tag, body) in commands {
+            let mut socket = start(196610, "pg12_exchange_db");
+            let context = driver.latest_context();
+            if after_continue {
+                scram_client_proof(&mut socket, b"pencil", "n");
+                assert_eq!(service.resource_counts().0, 0);
+            }
+            send(&mut socket, tag, body);
+            assert_scram_rejected(&mut socket, b"C08P01");
+            assert_eq!(context.last_statement(), "");
+            drop(context);
+            await_idle();
+        }
+    }
+    for mechanism in ["SCRAM-SHA-256-PLUS", "OAUTHBEARER", "GSSAPI", "unknown"] {
+        let mut socket = start(196610, "pg12_exchange_db");
+        scram_initial(&mut socket, mechanism, "n,,n=,r=client-nonce");
+        assert_scram_rejected(&mut socket, b"C08P01");
+        await_idle();
+    }
+    let mut socket = start(196610, "pg12_exchange_db");
+    let (_, final_message, _) = scram_client_proof(&mut socket, b"pencil", "n");
+    send(
+        &mut socket,
+        b'p',
+        final_message.replacen("c=biws", "c=eSws", 1).as_bytes(),
+    );
+    assert_scram_rejected(&mut socket, b"C08P01");
+    await_idle();
+
+    let last_nonce = good_login(196610, 36, "y");
+    assert!(
+        first_nonce != last_nonce,
+        "server nonce must change per connection"
+    );
+    assert_eq!(driver.session_counts(), (16, 16, 0));
+    server.0.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert_eq!(ids.allocated_count(), 0);
+    assert!(
+        !domain
+            .info_schema()
+            .AllSchemas()
+            .iter()
+            .any(|db| db.name.lower == "pg12_never_created")
+    );
+    admin.execute("DROP USER 'pg12_exchange'@'%'").unwrap();
+    pg_admin.execute("DROP DATABASE pg12_exchange_db").unwrap();
+    let certificate_path = certificates.0.clone();
+    drop(certificates);
+    assert!(!certificate_path.exists());
+}
+
+fn scram_auth_message(socket: &mut impl Read, code: u32) -> Vec<u8> {
+    let (tag, body) = message(socket);
+    let state = (tag == b'E')
+        .then(|| {
+            body.split(|&byte| byte == 0)
+                .find(|field| field.len() == 6 && field[0] == b'C')
+                .and_then(|field| std::str::from_utf8(&field[1..]).ok())
+        })
+        .flatten();
+    let detail = [
+        "could not establish PostgreSQL session identity",
+        "complete PostgreSQL role facts are unavailable",
+        "database role superuser policy is unknown",
+        "no current database selected",
+        "PostgreSQL database is unavailable",
+    ]
+    .into_iter()
+    .find(|text| body.windows(text.len()).any(|part| part == text.as_bytes()));
+    assert_eq!(
+        tag, b'R',
+        "expected authentication message {code}, SQLSTATE {state:?}, {detail:?}"
+    );
+    assert_eq!(u32::from_be_bytes(body[..4].try_into().unwrap()), code);
+    body[4..].to_vec()
+}
+
+fn scram_initial(socket: &mut impl Write, mechanism: &str, first: &str) {
+    let mut initial = mechanism.as_bytes().to_vec();
+    initial.push(0);
+    initial.extend_from_slice(&(first.len() as u32).to_be_bytes());
+    initial.extend_from_slice(first.as_bytes());
+    send(socket, b'p', &initial);
+}
+
+fn scram_client_proof(
+    socket: &mut (impl Read + Write),
+    password: &[u8],
+    binding: &str,
+) -> (String, String, String) {
+    let first_bare = "n=,r=client-nonce";
+    let gs2 = format!("{binding},,");
+    scram_initial(socket, "SCRAM-SHA-256", &format!("{gs2}{first_bare}"));
+    let server_first = String::from_utf8(scram_auth_message(socket, 11)).unwrap();
+    let fields: Vec<_> = server_first.split(',').collect();
+    assert_eq!(fields.len(), 3);
+    let nonce = fields[0].strip_prefix("r=").unwrap();
+    assert!(nonce.starts_with("client-nonce") && nonce.len() > "client-nonce".len());
+    let salt = fields[1].strip_prefix("s=").unwrap();
+    assert!(salt == "W22ZaJ0SNY7soEsUEjb6gQ==", "use the imported salt");
+    assert_eq!(fields[2], "i=4096");
+    let final_bare = format!("c={},r={nonce}", STANDARD.encode(gs2));
+    let transcript = format!("{first_bare},{server_first},{final_bare}");
+
+    let mut salted_password = [0; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        4096.try_into().unwrap(),
+        &STANDARD.decode(salt).unwrap(),
+        password,
+        &mut salted_password,
+    );
+    let sign = |key: &[u8], data: &[u8]| hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data);
+    let client_key = sign(&salted_password, b"Client Key");
+    let stored_key = digest::digest(&digest::SHA256, client_key.as_ref());
+    let client_signature = sign(stored_key.as_ref(), transcript.as_bytes());
+    let proof: Vec<_> = client_key
+        .as_ref()
+        .iter()
+        .zip(client_signature.as_ref())
+        .map(|(key, signature)| key ^ signature)
+        .collect();
+    let server_key = sign(&salted_password, b"Server Key");
+    let signature = sign(server_key.as_ref(), transcript.as_bytes());
+    (
+        nonce.to_owned(),
+        format!("{final_bare},p={}", STANDARD.encode(proof)),
+        format!("v={}", STANDARD.encode(signature.as_ref())),
+    )
+}
+
+fn assert_scram_rejected(socket: &mut impl Read, sqlstate: &[u8]) {
+    let (tag, error) = message(socket);
+    assert_eq!(tag, b'E');
+    assert!(
+        error
+            .split(|byte| *byte == 0)
+            .any(|field| field == sqlstate)
+    );
+    assert_eq!(
+        socket.read(&mut [0]).unwrap(),
+        0,
+        "a rejected exchange must close without Final, Ok, K, or Z"
+    );
 }
 
 #[test]

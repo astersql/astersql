@@ -712,11 +712,9 @@ impl ConcreteSession {
                         }
                         let props: Option<RoleProperties> =
                             load(txn, &ctx, role_properties_key(oid))?;
-                        let expiry_changed = accounts
-                            .user
-                            .iter()
-                            .find(|r| r.base.User == name)
-                            .is_some_and(|r| r.PasswordExpired || r.PasswordLifeTime > 0);
+                        let account = accounts.user.iter().find(|r| r.base.User == name);
+                        let expiry_changed =
+                            account.is_some_and(|r| r.PasswordExpired || r.PasswordLifeTime > 0);
                         let identity = astersql_privilege_privileges::RoleIdentity::new(&name, "%");
                         let mut memberships = Vec::new();
                         if let Some(edges) = accounts.role_graph.get(&identity) {
@@ -742,6 +740,13 @@ impl ConcreteSession {
                             }
                         }
                         memberships.sort_by_key(|e| e.roleid);
+                        // The explicit PostgreSQL SCRAM import declares a login role.
+                        // Its existing record carries no privileged PG role options.
+                        let scram_login = name != "root"
+                            && props.as_ref().is_some_and(|p| p.can_login)
+                            && account.is_some_and(|r| {
+                                r.AuthPlugin == astersql_privilege_privileges::PG_SCRAM_AUTH_PLUGIN
+                            });
                         facts.push(PgRoleFact {
                             memberships,
                             oid,
@@ -751,7 +756,9 @@ impl ConcreteSession {
                                 .as_ref()
                                 .is_some_and(|p| p.attributes.is_some())
                                 && !expiry_changed,
-                            attributes: props.and_then(|p| p.attributes),
+                            attributes: props
+                                .and_then(|p| p.attributes)
+                                .or_else(|| scram_login.then(PgRoleAttributes::default)),
                         });
                     }
                     Ok(())

@@ -1,12 +1,11 @@
 // Copyright 2026 AsterSQL.
 //! Independent PostgreSQL 3.0/3.2 negotiation and connection lifecycle.
-//! The canonical driver currently supports only insecure root with an empty
-//! password. No trust fallback or PostgreSQL-specific execution semantics exist.
 use crate::conn::{
     AUTH_NATIVE_PASSWORD, AuthIdentity, AuthRequest, CancellationToken, ConnectionDomain,
     SessionDriver, TiDBContext,
 };
 use crate::pg_protocol::{MAX_STARTUP_LENGTH, PROTOCOL_VERSION_30, parse_startup};
+use crate::pg_scram::{ClientFirst, FinalError, MECHANISM};
 use crate::pg_transport::{PG_IO_TIMEOUT, PgHandshakeIo, PgShutdown, PgTransport};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
@@ -358,37 +357,44 @@ impl PgService {
             }
         };
         let result = (|| {
-            let plugin = context
-                .auth_plugin_for_user(user, &peer_host)
-                .map_err(|e| invalid(&e.to_string()))?;
-            if plugin != AUTH_NATIVE_PASSWORD {
-                write_error(
-                    socket,
-                    "FATAL",
-                    "0A000",
-                    "unsupported authentication plugin",
-                )?;
-                return Ok(false);
-            }
-            // The canonical driver explicitly validates empty native credentials.
-            // libpq refuses an empty PasswordMessage after a password challenge;
-            // authenticate first and emit AuthenticationOk only on real success.
-            // SecureUnsupported and non-root identities still fail in the driver.
-            let request = AuthRequest {
-                identity: AuthIdentity {
-                    username: user.clone(),
-                    hostname: peer_host,
-                    plugin,
-                },
-                auth_data: Vec::new(),
-                salt: Vec::new(),
-                tls_state,
-                attributes: BTreeMap::new(),
+            let scram_final = if context.pg_uses_legacy_startup_auth(user) {
+                // The driver explicitly selects the existing bootstrap/native path
+                // before any SASL exchange starts.
+                let plugin = context
+                    .auth_plugin_for_user(user, &peer_host)
+                    .map_err(|e| invalid(&e.to_string()))?;
+                if plugin != AUTH_NATIVE_PASSWORD {
+                    write_error(
+                        socket,
+                        "FATAL",
+                        "0A000",
+                        "unsupported authentication plugin",
+                    )?;
+                    return Ok(false);
+                }
+                let request = AuthRequest {
+                    identity: AuthIdentity {
+                        username: user.clone(),
+                        hostname: peer_host,
+                        plugin,
+                    },
+                    auth_data: Vec::new(),
+                    salt: Vec::new(),
+                    tls_state,
+                    attributes: BTreeMap::new(),
+                };
+                if let Err(e) = context.authenticate(&request) {
+                    write_error(socket, "FATAL", "28P01", &e.to_string())?;
+                    return Ok(false);
+                }
+                None
+            } else {
+                let Some(signature) = scram_exchange(socket, context.as_ref(), user, &peer_host)?
+                else {
+                    return Ok(false);
+                };
+                Some(signature)
             };
-            if let Err(e) = context.authenticate(&request) {
-                write_error(socket, "FATAL", "28P01", &e.to_string())?;
-                return Ok(false);
-            }
             if let Some(db) = startup.parameters.get("database").filter(|s| !s.is_empty()) {
                 if let Err(e) = context.use_db(db, &CancellationToken::new()) {
                     let state = if matches!(&e, crate::conn::ConnError::PgFunction(_)) {
@@ -461,7 +467,10 @@ impl PgService {
                     return Ok(false);
                 }
             }
-            write_message(socket, b'R', &0u32.to_be_bytes())?;
+            if let Some(message) = scram_final {
+                write_authentication(socket, 12, message.as_bytes())?;
+            }
+            write_authentication(socket, 0, b"")?;
             // PG protocol compatibility baseline; retain the product identity.
             for (name, value) in [
                 ("client_encoding", "UTF8"),
@@ -1235,6 +1244,67 @@ impl PgService {
         Ok(execute(&context))
     }
 }
+fn scram_exchange(
+    socket: &mut PgTransport,
+    context: &dyn TiDBContext,
+    user: &str,
+    peer_host: &str,
+) -> io::Result<Option<String>> {
+    let failure = |socket: &mut PgTransport| {
+        write_error(socket, "FATAL", "28P01", "password authentication failed")?;
+        Ok(None)
+    };
+    let Ok(credentials) = context.pg_scram_credentials(user, peer_host) else {
+        return failure(socket);
+    };
+    let mut mechanisms = MECHANISM.as_bytes().to_vec();
+    mechanisms.extend_from_slice(b"\0\0");
+    write_authentication(socket, 10, &mechanisms)?;
+
+    let initial = read_sasl_response(socket)?;
+    let first = ClientFirst::parse_initial(&initial)
+        .ok_or_else(|| invalid("invalid SASL initial response"))?;
+    let mut suffix = [0; 18];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut suffix)
+        .map_err(|_| invalid("secure random unavailable"))?;
+    let (nonce, challenge) = first.challenge(&credentials.verifier, &suffix);
+    write_authentication(socket, 11, challenge.as_bytes())?;
+
+    let response = read_sasl_response(socket)?;
+    let (signature, identity) = match first.verify_final(&response, &nonce, &challenge, credentials)
+    {
+        Ok(verified) => verified,
+        Err(FinalError::Invalid) => return Err(invalid("invalid SCRAM final response")),
+        Err(FinalError::InvalidPassword) => return failure(socket),
+    };
+    if context.pg_finish_scram(identity).is_err() {
+        write_error(
+            socket,
+            "FATAL",
+            "08006",
+            "could not establish PostgreSQL session identity",
+        )?;
+        return Ok(None);
+    }
+    Ok(Some(signature))
+}
+
+fn read_sasl_response(socket: &mut PgTransport) -> io::Result<Vec<u8>> {
+    let (tag, body) = read_message(socket)?;
+    if tag != b'p' {
+        return Err(invalid("expected SASL response during authentication"));
+    }
+    Ok(body)
+}
+
+fn write_authentication(socket: &mut PgTransport, code: u32, data: &[u8]) -> io::Result<()> {
+    let mut body = code.to_be_bytes().to_vec();
+    body.extend_from_slice(data);
+    write_message(socket, b'R', &body)
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }

@@ -419,6 +419,7 @@ pub enum BootstrapAuthMode {
     InsecureRootOnly,
     /// Bootstrap root plus verification of real native accounts (including empty-password accounts).
     BootstrapRootAndNativeAccounts,
+    /// Disable native bootstrap authentication. PG may still verify shared SCRAM credentials.
     SecureUnsupported,
 }
 
@@ -2653,6 +2654,27 @@ impl TiDBContext for ConcreteTiDBContext {
                 user: user.to_owned(),
                 host: peer_host.to_owned(),
             })
+    }
+
+    fn pg_finish_scram(&self, identity: crate::pg_scram::VerifiedScramIdentity) -> ConnResult<()> {
+        let (username, login_host, authenticated_host) = identity.into_parts();
+        let (response, result) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::SetAuthenticatedUser {
+            username,
+            login_host,
+            authenticated_host,
+            has_process_privilege: false,
+            response,
+        })?;
+        result.recv().map_err(packet_error)?
+    }
+
+    fn pg_uses_legacy_startup_auth(&self, user: &str) -> bool {
+        match self.auth_mode {
+            BootstrapAuthMode::InsecureRootOnly => user == "root",
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts => true,
+            BootstrapAuthMode::SecureUnsupported => false,
+        }
     }
 
     fn auth_plugin_for_user(&self, _user: &str, _host: &str) -> ConnResult<String> {
