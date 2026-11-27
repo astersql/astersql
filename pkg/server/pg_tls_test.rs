@@ -1,12 +1,13 @@
 // Copyright 2026 AsterSQL.
 use crate::conn::{ConnResult, SessionDriver, TiDBContext, TlsState};
 use crate::pg_conn::PgService;
+use crate::pg_transport::PgHandshakeIo;
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
 use crate::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 use astersql_parser_ast::SqlDialect;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -237,6 +238,14 @@ impl CertificateDirectory {
             chain.extend(std::fs::read(self.0.join("intermediate.pem")).unwrap());
         }
         self.write("chain.pem", &chain);
+    }
+}
+
+struct RunningPg(Arc<PgService>);
+
+impl Drop for RunningPg {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -559,14 +568,6 @@ fn pg15_tls_negotiation() {
 
 #[test]
 fn pg15_tls_no_downgrade() {
-    struct RunningPg(Arc<PgService>);
-
-    impl Drop for RunningPg {
-        fn drop(&mut self) {
-            self.0.close();
-        }
-    }
-
     let certificates = CertificateDirectory::self_signed();
     let cert = certificates.0.join("cert.pem");
     let key = certificates.0.join("key.pem");
@@ -903,4 +904,218 @@ fn pg15_tls_certificate_chain_and_hostname() {
     let path = certificates.0.clone();
     drop(certificates);
     assert!(!path.exists(), "temporary TLS fixture was not removed");
+}
+
+#[test]
+fn pg15_tls_deadline() {
+    const BUDGET: Duration = Duration::from_millis(900);
+    const TOLERANCE: Duration = Duration::from_millis(250);
+    let certificates = CertificateDirectory::self_signed();
+    let cert = certificates.0.join("cert.pem");
+    let client = client_config(&cert);
+    let tls = Server::new_test(
+        listener_config(&cert, &certificates.0.join("key.pem")),
+        Arc::new(ListenerDriver),
+    )
+    .sql_tls_config()
+    .unwrap();
+    let (driver, domain) = observed_runtime(BootstrapAuthMode::InsecureRootOnly);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = RunningPg(
+        PgService::start_with_tls_deadline(
+            listener,
+            driver.clone(),
+            domain,
+            true,
+            move || Some(tls.clone()),
+            BUDGET,
+        )
+        .unwrap(),
+    );
+    assert_eq!(service.0.resource_counts(), (0, 0, 0));
+
+    let assert_no_session = || {
+        let deadline = Instant::now() + TOLERANCE;
+        while service.0.resource_counts().1 != 0 {
+            assert!(Instant::now() < deadline, "handshake socket not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(service.0.resource_counts().0, 0, "cancel registry");
+        assert!(driver.opened.lock().unwrap().is_empty());
+    };
+
+    let mut hello = Vec::new();
+    ClientConnection::new(client.clone(), ServerName::try_from("localhost").unwrap())
+        .unwrap()
+        .write_tls(&mut hello)
+        .unwrap();
+    let mut socket = connect(addr);
+    let accepted = Instant::now();
+    request_tls(&mut socket);
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut bytes_sent = 0;
+    for byte in hello {
+        match socket.write_all(&[byte]) {
+            Ok(()) => bytes_sent += 1,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("writing a ClientHello byte failed: {error}"),
+        }
+        match socket.read(&mut [0]) {
+            Ok(0) => break,
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) => {}
+            response => panic!("unexpected response during incomplete ClientHello: {response:?}"),
+        }
+        assert!(
+            accepted.elapsed() < BUDGET + TOLERANCE,
+            "ongoing ClientHello bytes kept the handshake open for {:?}",
+            accepted.elapsed()
+        );
+    }
+    let elapsed = accepted.elapsed();
+    eprintln!("dripped ClientHello closed after {elapsed:?}, {bytes_sent} bytes sent");
+    assert!(bytes_sent > 8);
+    assert!((BUDGET - TOLERANCE..BUDGET + TOLERANCE).contains(&elapsed));
+    assert_no_session();
+
+    let mut socket = connect(addr);
+    let accepted = Instant::now();
+    socket.write_all(GSS_REQUEST_FRAME).unwrap();
+    expect_negotiation_byte(&mut socket, b'N');
+    socket
+        .set_read_timeout(Some(Duration::from_millis(450)))
+        .unwrap();
+    let error = socket.read(&mut [0]).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ));
+    request_tls(&mut socket);
+    socket.write_all(b"\x16\x03\x01").unwrap();
+    socket
+        .set_read_timeout(Some(BUDGET - Duration::from_millis(200)))
+        .unwrap();
+    assert_tls_closed(&mut socket);
+    let elapsed = accepted.elapsed();
+    eprintln!("partial TLS record after GSS probe closed after {elapsed:?}");
+    assert!((BUDGET - TOLERANCE..BUDGET + TOLERANCE).contains(&elapsed));
+    assert_no_session();
+
+    for (label, bytes, end_of_input) in [
+        ("EOF during TLS record", &b"\x16\x03\x01"[..], true),
+        (
+            "peer fatal TLS alert",
+            &b"\x15\x03\x03\x00\x02\x02\x28"[..],
+            false,
+        ),
+    ] {
+        let mut socket = connect(addr);
+        request_tls(&mut socket);
+        let started = Instant::now();
+        socket.set_read_timeout(Some(BUDGET - TOLERANCE)).unwrap();
+        socket.write_all(bytes).unwrap();
+        if end_of_input {
+            socket.shutdown(Shutdown::Write).unwrap();
+        }
+        assert_tls_closed(&mut socket);
+        eprintln!("{label} closed after {:?}", started.elapsed());
+        assert_no_session();
+    }
+
+    let mut stream = tls_connect(addr, &client);
+    assert!(driver.opened.lock().unwrap().is_empty());
+    stream
+        .sock
+        .set_read_timeout(Some(BUDGET + TOLERANCE))
+        .unwrap();
+    let error = stream.read(&mut [0]).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ));
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(&startup(196610, "root")).unwrap();
+    assert_eq!(receive(&mut stream), (b'R', vec![0; 4]));
+    for _ in 0..6 {
+        assert_eq!(receive(&mut stream).0, b'S');
+    }
+    let (tag, key) = receive(&mut stream);
+    assert_eq!((tag, key.len()), (b'K', 36));
+    assert_eq!(receive(&mut stream), (b'Z', b"I".to_vec()));
+    assert!(matches!(&driver.opened.lock().unwrap()[..], [Some(_)]));
+    assert_eq!(service.0.resource_counts().0, 1);
+    send(&mut stream, b'Q', b"SELECT 1\0");
+    assert_eq!(receive(&mut stream).0, b'T');
+    assert_eq!(receive(&mut stream), (b'D', vec![0, 1, 0, 0, 0, 1, b'1']));
+    assert_eq!(receive(&mut stream), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(receive(&mut stream), (b'Z', b"I".to_vec()));
+    send(&mut stream, b'X', b"");
+    assert_tls_closed(&mut stream);
+    service.0.close();
+    assert_eq!(service.0.resource_counts(), (0, 0, 0));
+    let path = certificates.0.clone();
+    drop(certificates);
+    assert!(!path.exists());
+}
+
+#[test]
+fn pg15_tls_deadline_bounds_blocked_write() {
+    const BUDGET: Duration = Duration::from_millis(200);
+    const TOLERANCE: Duration = Duration::from_millis(250);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut sender = connect(addr);
+    let (_unread_peer, _) = listener.accept().unwrap();
+    let data = [0; 65536];
+    sender.set_nonblocking(true).unwrap();
+    let mut saturated = false;
+    for _ in 0..1024 {
+        match sender.write(&data) {
+            Ok(n) => assert_ne!(n, 0),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                saturated = true;
+                break;
+            }
+            Err(error) => panic!("filling the send buffer failed: {error}"),
+        }
+    }
+    assert!(saturated, "TCP send buffer never filled");
+    sender.set_nonblocking(false).unwrap();
+
+    let started = Instant::now();
+    let mut transport = PgHandshakeIo::new(sender, Some(started + BUDGET));
+    let chunks = [IoSlice::new(&data), IoSlice::new(&data)];
+    let error = loop {
+        match transport.write_vectored(&chunks) {
+            Ok(n) => {
+                assert_ne!(n, 0);
+                assert!(started.elapsed() < BUDGET + TOLERANCE);
+            }
+            Err(error) => break error,
+        }
+    };
+    let elapsed = started.elapsed();
+    eprintln!("blocked TLS socket write returned after {elapsed:?}");
+    assert!(matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ));
+    assert!((BUDGET - Duration::from_millis(50)..BUDGET + TOLERANCE).contains(&elapsed));
 }

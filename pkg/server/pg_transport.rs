@@ -1,10 +1,12 @@
 // Copyright 2026 AsterSQL.
 use crate::conn::TlsState;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub(crate) const PG_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The listener can interrupt a worker without gaining a PostgreSQL I/O path.
 pub(crate) struct PgShutdown(TcpStream);
@@ -20,12 +22,88 @@ impl PgShutdown {
 }
 
 pub(crate) enum PgTransport {
-    Plain(TcpStream),
+    Plain(PgHandshakeIo),
     Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
     Closed,
 }
 
+pub(crate) struct PgHandshakeIo {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl PgHandshakeIo {
+    pub(crate) fn new(stream: TcpStream, deadline: Option<Instant>) -> Self {
+        Self { stream, deadline }
+    }
+
+    fn remaining(&self) -> io::Result<Option<Duration>> {
+        self.deadline
+            .map(|deadline| {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "PostgreSQL TLS handshake deadline exceeded",
+                    ));
+                }
+                Ok(deadline - now)
+            })
+            .transpose()
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if self.remaining()?.is_some() {
+            self.stream.set_read_timeout(Some(PG_IO_TIMEOUT))?;
+            self.stream.set_write_timeout(Some(PG_IO_TIMEOUT))?;
+            self.deadline = None;
+        }
+        Ok(())
+    }
+
+    fn set_write_budget(&self) -> io::Result<()> {
+        if let Some(remaining) = self.remaining()? {
+            self.stream.set_write_timeout(Some(remaining))?;
+        }
+        Ok(())
+    }
+}
+
+// rustls can perform multiple reads and writes in one complete_io call.
+// Recompute the timeout at each underlying socket operation.
+impl Read for PgHandshakeIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(remaining) = self.remaining()? {
+            self.stream.set_read_timeout(Some(remaining))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl Write for PgHandshakeIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.set_write_budget()?;
+        self.stream.write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.set_write_budget()?;
+        self.stream.write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 impl PgTransport {
+    pub(crate) fn finish_negotiation(&mut self) -> io::Result<()> {
+        if let Self::Plain(stream) = self {
+            stream.finish()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn upgrade_tls(&mut self, config: Arc<ServerConfig>) -> io::Result<()> {
         // Move the sole PostgreSQL I/O owner before accepting SSLRequest.
         // A failed handshake therefore leaves no stream for an ErrorResponse.
@@ -40,7 +118,8 @@ impl PgTransport {
         while connection.is_handshaking() {
             connection.complete_io(&mut stream)?;
         }
-        *self = Self::Tls(Box::new(StreamOwned::new(connection, stream)));
+        stream.finish()?;
+        *self = Self::Tls(Box::new(StreamOwned::new(connection, stream.stream)));
         Ok(())
     }
 
@@ -78,7 +157,7 @@ impl PgTransport {
 
     fn socket(&self) -> io::Result<&TcpStream> {
         match self {
-            Self::Plain(stream) => Ok(stream),
+            Self::Plain(stream) => Ok(&stream.stream),
             Self::Tls(stream) => Ok(stream.get_ref()),
             Self::Closed => Err(io::ErrorKind::NotConnected.into()),
         }

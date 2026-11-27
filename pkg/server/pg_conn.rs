@@ -7,7 +7,7 @@ use crate::conn::{
     SessionDriver, TiDBContext,
 };
 use crate::pg_protocol::{MAX_STARTUP_LENGTH, PROTOCOL_VERSION_30, parse_startup};
-use crate::pg_transport::{PgShutdown, PgTransport};
+use crate::pg_transport::{PG_IO_TIMEOUT, PgHandshakeIo, PgShutdown, PgTransport};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SSL_REQUEST: u32 = 80877103;
 const GSS_REQUEST: u32 = 80877104;
@@ -99,6 +99,24 @@ impl PgService {
         require_secure_transport: bool,
         tls_config: impl Fn() -> Option<Arc<rustls::ServerConfig>> + Send + 'static,
     ) -> io::Result<Arc<Self>> {
+        Self::start_with_tls_deadline(
+            listener,
+            driver,
+            domain,
+            require_secure_transport,
+            tls_config,
+            PG_IO_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn start_with_tls_deadline(
+        listener: TcpListener,
+        driver: Arc<dyn SessionDriver>,
+        domain: Arc<dyn ConnectionDomain>,
+        require_secure_transport: bool,
+        tls_config: impl Fn() -> Option<Arc<rustls::ServerConfig>> + Send + 'static,
+        handshake_timeout: Duration,
+    ) -> io::Result<Arc<Self>> {
         listener.set_nonblocking(true)?;
         let service = Arc::new(Self {
             startup_epoch_micros: std::time::SystemTime::now()
@@ -114,6 +132,7 @@ impl PgService {
                 while !owner.stopped.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            let accepted = Instant::now();
                             let id = domain.next_connection_id();
                             let Ok(control) = PgShutdown::new(&stream) else {
                                 domain.release_connection_id(id);
@@ -124,13 +143,16 @@ impl PgService {
                             let driver = driver.clone();
                             let connection_domain = domain.clone();
                             let tls_config = tls_config();
+                            let deadline =
+                                tls_config.as_ref().map(|_| accepted + handshake_timeout);
                             let result = thread::Builder::new()
                                 .name(format!("astersql-pg-{id}"))
                                 .spawn(move || {
                                     let _ = stream.set_nonblocking(false);
-                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                                    let mut socket = PgTransport::Plain(stream);
+                                    let _ = stream.set_read_timeout(Some(PG_IO_TIMEOUT));
+                                    let _ = stream.set_write_timeout(Some(PG_IO_TIMEOUT));
+                                    let mut socket =
+                                        PgTransport::Plain(PgHandshakeIo::new(stream, deadline));
                                     let result = connection_owner.negotiate(
                                         &mut socket,
                                         id,
@@ -245,6 +267,7 @@ impl PgService {
                     }
                 }
                 CANCEL_REQUEST => {
+                    socket.finish_negotiation()?;
                     if !(16..=268).contains(&packet.len()) {
                         return Err(invalid("invalid cancel key length"));
                     }
@@ -252,13 +275,16 @@ impl PgService {
                     self.cancel(pid, &packet[12..]);
                     return Ok(());
                 }
-                _ => match parse_startup(&packet) {
-                    Ok(startup) => break startup,
-                    Err(error) => {
-                        write_error(socket, "FATAL", "0A000", &error.to_string())?;
-                        return Ok(());
+                _ => {
+                    socket.finish_negotiation()?;
+                    match parse_startup(&packet) {
+                        Ok(startup) => break startup,
+                        Err(error) => {
+                            write_error(socket, "FATAL", "0A000", &error.to_string())?;
+                            return Ok(());
+                        }
                     }
-                },
+                }
             }
         };
         let tls_state = socket.tls_state();
