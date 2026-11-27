@@ -8135,6 +8135,7 @@ dependencies = [
  "astersql-util-traceevent",
  "astersql-util-tracing",
  "astersql-util-versioninfo",
+ "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "rustls 0.23.45",

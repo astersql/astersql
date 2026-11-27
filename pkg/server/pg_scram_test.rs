@@ -8,8 +8,87 @@ const SALT: &str = "W22ZaJ0SNY7soEsUEjb6gQ==";
 const STORED_KEY: &str = "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=";
 const SERVER_KEY: &str = "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=";
 
+// The raw message bytes, proof and signature come from RFC 7677 section 3.
+const CLIENT_FIRST_BARE: &[u8] = b"n=user,r=rOprNGfwEbeRWgbNEkqO";
+const SERVER_FIRST: &[u8] =
+    b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+const CLIENT_FINAL_WITHOUT_PROOF: &[u8] =
+    b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+const CLIENT_PROOF: &str = "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+const SERVER_SIGNATURE: &str = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
 fn verifier(iterations: &str, salt: &str, stored_key: &str, server_key: &str) -> String {
     format!("SCRAM-SHA-256${iterations}:{salt}${stored_key}:{server_key}")
+}
+
+fn proof_fixture() -> (ScramVerifier, [u8; 32]) {
+    let input = verifier("4096", SALT, STORED_KEY, SERVER_KEY);
+    let verifier = ScramVerifier::parse(Some(&input)).expect("valid RFC 7677 verifier fixture");
+    let proof = STANDARD
+        .decode(CLIENT_PROOF)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .expect("valid RFC 7677 proof fixture");
+    (verifier, proof)
+}
+
+#[test]
+fn pg15_scram_proof_accepts_rfc_vector_and_signs() {
+    let (verifier, proof) = proof_fixture();
+    let signature = verifier
+        .verify_proof(
+            CLIENT_FIRST_BARE,
+            SERVER_FIRST,
+            CLIENT_FINAL_WITHOUT_PROOF,
+            proof,
+        )
+        .expect("valid proof must produce a server signature");
+    assert!(
+        STANDARD.encode(signature) == SERVER_SIGNATURE,
+        "server signature must match the RFC 7677 fixture"
+    );
+}
+
+#[test]
+fn pg15_scram_proof_rejects_wrong_proof() {
+    let (verifier, mut proof) = proof_fixture();
+    proof[0] ^= 1;
+    assert!(
+        verifier
+            .verify_proof(
+                CLIENT_FIRST_BARE,
+                SERVER_FIRST,
+                CLIENT_FINAL_WITHOUT_PROOF,
+                proof
+            )
+            .is_none(),
+        "wrong proof must not produce a server signature"
+    );
+}
+
+#[test]
+fn pg15_scram_proof_rejects_each_changed_auth_message_component() {
+    let (verifier, proof) = proof_fixture();
+    let transcript = [CLIENT_FIRST_BARE, SERVER_FIRST, CLIENT_FINAL_WITHOUT_PROOF];
+    for (index, component) in [
+        "client-first-bare",
+        "server-first",
+        "client-final-without-proof",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Add a valid optional attribute to change this component's raw bytes.
+        let changed = [transcript[index], b",z=changed"].concat();
+        let mut messages = transcript;
+        messages[index] = &changed;
+        assert!(
+            verifier
+                .verify_proof(messages[0], messages[1], messages[2], proof)
+                .is_none(),
+            "changing {component} must invalidate the proof"
+        );
+    }
 }
 
 #[test]
