@@ -104,7 +104,7 @@ impl PgTransport {
         Ok(())
     }
 
-    pub(crate) fn upgrade_tls(&mut self, config: Arc<ServerConfig>) -> io::Result<()> {
+    pub(crate) fn upgrade_tls(&mut self, mut config: Arc<ServerConfig>) -> io::Result<()> {
         // Move the sole PostgreSQL I/O owner before accepting SSLRequest.
         // A failed handshake therefore leaves no stream for an ErrorResponse.
         let Self::Plain(mut stream) = std::mem::replace(self, Self::Closed) else {
@@ -113,6 +113,9 @@ impl PgTransport {
                 "TLS requires a plain stream",
             ));
         };
+        // Libpq offers PostgreSQL ALPN even when TLS follows SSLRequest.
+        // Keep the shared SQL TLS configuration intact for other listeners.
+        Arc::make_mut(&mut config).alpn_protocols = vec![b"postgresql".to_vec()];
         let mut connection = ServerConnection::new(config).map_err(io::Error::other)?;
         stream.write_all(b"S")?;
         while connection.is_handshaking() {

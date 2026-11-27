@@ -24,6 +24,155 @@ fn pg_introspection_clients_mysql_only() {
 }
 
 #[test]
+fn pg15_libpq_tls() {
+    use crate::pg_tls_test::{
+        CertificateDirectory, ObservedConnectionDomain, ObservedDriver, listener_config,
+        start_server_with_runtime,
+    };
+    use std::time::Instant;
+
+    let certificates = CertificateDirectory::ca_chain();
+    let chain = certificates.0.join("chain.pem");
+    let key = certificates.0.join("leaf.key");
+    certificates.install_chain("leaf.pem", true);
+
+    // MySQL applies the shared account quota after its handshake reply.
+    let (kernel, native) =
+        astersql_session::runtime::CreateUnbootstrappedRootSessionForTest().unwrap();
+    native
+        .execute("CREATE DATABASE IF NOT EXISTS test")
+        .unwrap();
+    drop(native);
+    let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
+        kernel.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    )));
+    let domain = Arc::new(ObservedConnectionDomain::new(Arc::new(
+        CanonicalConnectionDomain::new(kernel),
+    )));
+    let config = listener_config(&chain, &key);
+    let tls = start_server_with_runtime(config.clone(), driver.clone(), domain.clone());
+    let mut plain_config = config;
+    plain_config.sql_tls_certificate = None;
+    plain_config.sql_tls_key = None;
+    let plain = start_server_with_runtime(plain_config, driver.clone(), domain.clone());
+    let tls_service = tls.0.postgres_service_for_test();
+    let plain_service = plain.0.postgres_service_for_test();
+    let tls_addr = tls.0.postgres_listener_addr().unwrap();
+    let plain_addr = plain.0.postgres_listener_addr().unwrap();
+    assert_eq!(tls_service.resource_counts(), (0, 0, 0));
+    assert_eq!(plain_service.resource_counts(), (0, 0, 0));
+    assert_eq!(domain.allocated_count(), 0);
+    assert_eq!(driver.session_counts(), (0, 0, 0));
+
+    let mysql_addr = tls.0.listener_addr().unwrap();
+    let mut mysql = TcpStream::connect(mysql_addr).unwrap();
+    mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut mysql);
+    let ping_mysql = |mysql: &mut TcpStream| {
+        mysql_packet(mysql, 0, &[0x0e]); // COM_PING
+        assert_eq!(mysql_read(mysql).first(), Some(&0));
+    };
+    ping_mysql(&mut mysql);
+    let mysql_ids = domain.allocated_count();
+    assert_eq!(mysql_ids, 1);
+
+    let assert_idle = |case| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (tls_active, tls_sockets, _) = tls_service.resource_counts();
+            let (plain_active, plain_sockets, _) = plain_service.resource_counts();
+            let ids = domain.allocated_count();
+            let contexts = driver.session_counts().2;
+            if (tls_active, tls_sockets, plain_active, plain_sockets) == (0, 0, 0, 0)
+                && ids == mysql_ids
+                && contexts == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{case}: PG connection cleanup timed out, TLS active/socket={tls_active}/{tls_sockets}, plain active/socket={plain_active}/{plain_sockets}, ids={ids}, contexts={contexts}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    for protocol in ["3.0", "3.2"] {
+        let probe = |case| {
+            let before = driver.session_counts();
+            let output = Command::new("python3")
+                .arg("-E")
+                .env("LC_ALL", "C")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/testdata/pg_security_libpq.py"
+                ))
+                .args(["tls", protocol, case])
+                .arg(tls_addr.port().to_string())
+                .arg(plain_addr.port().to_string())
+                .arg(&certificates.0)
+                .output()
+                .expect("run the independent libpq TLS probe");
+            assert!(
+                output.status.success(),
+                "protocol {protocol}, {case}: libpq probe failed ({})\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_idle(case);
+            let opened = usize::from(case == "trusted");
+            assert_eq!(
+                driver.session_counts(),
+                (before.0 + opened, before.1 + opened, 0),
+                "protocol {protocol}, {case}: PG session handoff"
+            );
+            println!("{}", String::from_utf8_lossy(&output.stdout).trim_end());
+        };
+
+        probe("trusted");
+        for (case, leaf, include_intermediate) in [
+            ("untrusted-ca", "leaf.pem", true),
+            ("wrong-hostname", "leaf.pem", true),
+            ("missing-intermediate", "leaf.pem", false),
+            ("expired-leaf", "expired.pem", true),
+        ] {
+            certificates.install_chain(leaf, include_intermediate);
+            tls.0.reload_tls(false).unwrap();
+            probe(case);
+            certificates.install_chain("leaf.pem", true);
+            tls.0.reload_tls(false).unwrap();
+            probe("trusted");
+        }
+        for case in ["refuse-require", "refuse-verify-full"] {
+            probe(case);
+            probe("trusted");
+        }
+        ping_mysql(&mut mysql);
+    }
+
+    mysql_packet(&mut mysql, 0, &[0x01]); // COM_QUIT
+    drop(mysql);
+    tls.0.close();
+    plain.0.close();
+    assert_eq!(tls_service.resource_counts(), (0, 0, 0));
+    assert_eq!(plain_service.resource_counts(), (0, 0, 0));
+    assert_eq!(domain.allocated_count(), 0);
+    assert_eq!(driver.session_counts(), (14, 14, 0));
+    for address in [tls_addr, plain_addr, mysql_addr] {
+        assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+    }
+    let path = certificates.0.clone();
+    drop(certificates);
+    assert!(!path.exists(), "temporary TLS fixture was not removed");
+}
+
+#[test]
 fn pg_introspection_clients_stored_view_source() {
     for (stored, expected) in [
         (

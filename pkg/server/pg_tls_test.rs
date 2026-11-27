@@ -35,10 +35,33 @@ impl Domain for ListenerDriver {
 
 // Observe the transport handoff and delegate session opening, authentication
 // and SQL execution to the production session driver.
-struct ObservedDriver {
+pub(super) struct ObservedDriver {
     inner: ConcreteSessionDriver,
     opened: Mutex<Vec<Option<TlsState>>>,
     contexts: Mutex<Vec<Weak<dyn TiDBContext>>>,
+}
+
+impl ObservedDriver {
+    pub(super) fn new(inner: ConcreteSessionDriver) -> Self {
+        Self {
+            inner,
+            opened: Mutex::new(Vec::new()),
+            contexts: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn session_counts(&self) -> (usize, usize, usize) {
+        let opened = self.opened.lock().unwrap();
+        let contexts = self.contexts.lock().unwrap();
+        (
+            opened.len(),
+            opened.iter().filter(|state| state.is_some()).count(),
+            contexts
+                .iter()
+                .filter(|ctx| ctx.strong_count() != 0)
+                .count(),
+        )
+    }
 }
 
 impl SessionDriver for ObservedDriver {
@@ -72,9 +95,22 @@ impl SessionDriver for ObservedDriver {
     }
 }
 
-struct ObservedConnectionDomain {
+pub(super) struct ObservedConnectionDomain {
     inner: Arc<CanonicalConnectionDomain>,
     allocated: Mutex<HashSet<u64>>,
+}
+
+impl ObservedConnectionDomain {
+    pub(super) fn new(inner: Arc<CanonicalConnectionDomain>) -> Self {
+        Self {
+            inner,
+            allocated: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub(super) fn allocated_count(&self) -> usize {
+        self.allocated.lock().unwrap().len()
+    }
 }
 
 impl ConnectionDomain for ObservedConnectionDomain {
@@ -90,7 +126,7 @@ impl ConnectionDomain for ObservedConnectionDomain {
     }
 }
 
-struct CertificateDirectory(PathBuf);
+pub(super) struct CertificateDirectory(pub(super) PathBuf);
 
 impl Drop for CertificateDirectory {
     fn drop(&mut self) {
@@ -156,7 +192,7 @@ impl CertificateDirectory {
         directory
     }
 
-    fn ca_chain() -> Self {
+    pub(super) fn ca_chain() -> Self {
         let directory = Self::new();
         for name in ["root", "other-root"] {
             directory.openssl(&[
@@ -255,7 +291,7 @@ impl CertificateDirectory {
         std::fs::write(self.0.join(name), bytes).unwrap();
     }
 
-    fn install_chain(&self, leaf: &str, include_intermediate: bool) {
+    pub(super) fn install_chain(&self, leaf: &str, include_intermediate: bool) {
         let mut chain = std::fs::read(self.0.join(leaf)).unwrap();
         if include_intermediate {
             chain.extend(std::fs::read(self.0.join("intermediate.pem")).unwrap());
@@ -272,7 +308,7 @@ impl Drop for RunningPg {
     }
 }
 
-struct RunningServer(Arc<Server>);
+pub(super) struct RunningServer(pub(super) Arc<Server>);
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
@@ -394,7 +430,7 @@ fn client_config(root: &Path) -> Arc<ClientConfig> {
     )
 }
 
-fn listener_config(cert: &Path, key: &Path) -> ServerConfig {
+pub(super) fn listener_config(cert: &Path, key: &Path) -> ServerConfig {
     ServerConfig {
         host: "127.0.0.1".into(),
         port: 0,
@@ -417,7 +453,7 @@ fn start_server(config: ServerConfig) -> (RunningServer, Arc<ObservedDriver>) {
     )
 }
 
-fn start_server_with_runtime(
+pub(super) fn start_server_with_runtime(
     config: ServerConfig,
     driver: Arc<ObservedDriver>,
     domain: Arc<dyn ConnectionDomain>,
@@ -436,11 +472,10 @@ fn observed_runtime(
     native
         .execute("CREATE DATABASE IF NOT EXISTS test")
         .unwrap();
-    let driver = Arc::new(ObservedDriver {
-        inner: ConcreteSessionDriver::new_for_test(domain.clone(), auth_mode),
-        opened: Mutex::new(Vec::new()),
-        contexts: Mutex::new(Vec::new()),
-    });
+    let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        auth_mode,
+    )));
     (driver, Arc::new(CanonicalConnectionDomain::new(domain)))
 }
 
@@ -812,10 +847,7 @@ fn pg15_tls_shutdown_releases_all_connection_stages() {
     let client = client_config(&cert);
     let config = listener_config(&cert, &key);
     let (driver, domain) = observed_runtime(BootstrapAuthMode::InsecureRootOnly);
-    let domain = Arc::new(ObservedConnectionDomain {
-        inner: domain,
-        allocated: Mutex::new(HashSet::new()),
-    });
+    let domain = Arc::new(ObservedConnectionDomain::new(domain));
     let start = || start_server_with_runtime(config.clone(), driver.clone(), domain.clone());
     let assert_released = |service: &PgService| {
         assert_eq!(service.resource_counts(), (0, 0, 0));
