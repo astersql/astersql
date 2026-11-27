@@ -383,3 +383,7 @@ The relational result-type helper carries percentile_cont as float8 before execu
 ## Ordered-set client diagnostics
 
 Existing PgFunctionError constructors leave optional detail absent, preserving prior type/conditional diagnostics.
+
+## PostgreSQL 标量函数缺失诊断
+
+普通标量分派无法解析 PostgreSQL 调用时，使用已有函数诊断生成 42883 并保留调用位置。持久定义删除后，直接调用可沿该入口报告缺失的签名。

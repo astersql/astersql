@@ -364,7 +364,7 @@ pub use expropt::{
     SessionVarsPropProvider,
 };
 pub use extension_kernel::{
-    PgExtensionDeclaration, PgExtensionError, build_pg_extension,
+    PgExtensionDeclaration, PgExtensionError, build_pg_extension, eval_pg_scalar_int4_operator,
     init as install_extension_function_hooks, pg_extension_is_linked,
     pg_table_visibility_definition, register_pg_extension, remove_pg_extension,
     remove_pg_extension_scope, validate_pg_extension,

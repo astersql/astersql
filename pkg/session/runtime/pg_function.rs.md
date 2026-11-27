@@ -23,3 +23,9 @@
 `ConcreteSession::pg_drop_sql_function(schema, name, arguments: &[u32]) -> SessionResult<i64>` 使用精确输入签名，要求 schema USAGE，且由有效 owner 或 bootstrap root 删除。成功返回被删 OID，并同时清除关联 ACL。找不到签名返回 42883。schema 不存在返回 3F000，schema 或 owner 权限不足返回 42501，owner 不存在由角色层返回 42704。非法函数或参数名返回 42602，解析错误返回 42601，暂不支持的定义、临时 schema、非 PG 会话及事务内定义变更返回 0A000。并发 schema 变化返回 40001。其他存储失败沿用 SessionError 的 KV 错误上下文。
 
 使用同一次 `ConcreteSession::pg_namespace_facts()` 的结果调用 `pg_sql_function_definitions(&namespaces)` 枚举本库的 `&PgSqlFunctionDefinition`，按 `namespace` 和 `spec.argument_type` 绑定，按 `oid` 关联目录。读取 `pg_sql_function_acl(&namespaces, oid)` 可取得该记录在同一快照中的 EXECUTE ACL，其默认 grantor 为持久 owner，grantee 为 owner 和 PUBLIC（0）。回调入口继续使用 `pg_extension_declarations`。任务 4 接入求值，任务 5 接入 SQL DDL，任务 6 接入 pg_proc 和反解。
+
+## PostgreSQL 18 有界 SQL 标量函数执行
+
+普通查询以本库的持久 SQL 定义和已注册回调为候选，按 namespace、search_path 与输入签名选择实际 OID。SQL 定义沿用 `GRANT/REVOKE EXECUTE` 的事实和角色校验。调用时从持久源码解析投影 AST，在解析校验后把命名参数和 `$1` 绑定到同一个可空 int4 值槽。
+
+执行只接纳 int4 范围字面量、NULL 和上述整数算术。每级运算检查 int4 范围，中间溢出返回 22003，除零返回 22012。NULL 输入仍执行函数体，因此与入参无关的非 NULL 常量可正常返回。调用重新读取定义与权限并解析函数体，DROP 后重建会取得新的 OID 和源码。回调继续使用独立的 Domain 注册表。

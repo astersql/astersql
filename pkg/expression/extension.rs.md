@@ -126,3 +126,7 @@ Rust 独立测试目前直接覆盖空定义、缺回调、内建冲突、成功
 ## 2026-11-07 目录任务26：真实函数签名可见性
 
 新增PgExtensionDeclaration与existing extensionFuncs typed登记/卸载/构建接口，复用原extensionFuncClass/getFunction和真实回调；声明参数OID与结果OID受检，保留int4/int8身份。PG回调要求SessionVars、权限和CurrentUser真实属性；后者按当前Execute快照读取，不原地修改共享SessionVars；旧Go扩展仍消费原属性语义。pg_table_visibility_definition是真实语句快照工厂。
+
+## PostgreSQL 持久标量函数的整数运算
+
+`eval_pg_scalar_int4_operator` 接收已绑定的可空 int4 操作数，复用表达式工厂构建算术运算。每级求值检查 int4 结果范围，保留 PostgreSQL 的 NULL 和除零诊断。持久函数体的解析、参数槽和 EXECUTE 权限仍由 session 管理。

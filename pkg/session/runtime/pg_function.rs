@@ -125,12 +125,35 @@ fn sql_function_projection(select: &ast::SelectStmt) -> Option<&ast::ExprNode> {
     }
 }
 
-fn sql_integer_expression(expression: &ast::ExprNode, parameter: Option<&str>) -> bool {
+// A leading minus can make the unsuffixed boundary literal an int4.
+fn sql_int4_literal(expression: &ast::ExprNode) -> Option<Option<i32>> {
     match &expression.Kind {
-        ast::ExprKind::Value(value) => matches!(
-            value.Datum,
-            ast::ValueDatum::Int64(_) | ast::ValueDatum::Uint64(_) | ast::ValueDatum::Null
-        ),
+        ast::ExprKind::Value(value) => match value.Datum {
+            ast::ValueDatum::Int64(value) => i32::try_from(value).ok().map(Some),
+            ast::ValueDatum::Uint64(value) => i32::try_from(value).ok().map(Some),
+            ast::ValueDatum::Null => Some(None),
+            _ => None,
+        },
+        ast::ExprKind::Unary { Op, V } if Op == "-" => match &V.Kind {
+            ast::ExprKind::Value(value)
+                if matches!(
+                    value.Datum,
+                    ast::ValueDatum::Int64(2147483648) | ast::ValueDatum::Uint64(2147483648)
+                ) =>
+            {
+                Some(Some(i32::MIN))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn sql_integer_expression(expression: &ast::ExprNode, parameter: Option<&str>) -> bool {
+    if sql_int4_literal(expression).is_some() {
+        return true;
+    }
+    match &expression.Kind {
         ast::ExprKind::Column(column) => match column.PostgreSQLParts.as_slice() {
             [name] => Some(name.Lookup.as_str()) == parameter,
             [] if column.Schema.O.is_empty() && column.Table.O.is_empty() => {
@@ -150,6 +173,118 @@ fn sql_integer_expression(expression: &ast::ExprNode, parameter: Option<&str>) -
         }
         _ => false,
     }
+}
+
+fn pg_int4_function_error(error: astersql_expression::PgInt4Error) -> SessionError {
+    namespace_error(error.sqlstate(), &error.to_string())
+}
+
+fn evaluate_sql_integer_expression(
+    expression: &ast::ExprNode,
+    parameter: Option<i32>,
+    context: &dyn astersql_expression::BuildContext,
+) -> SessionResult<Option<i32>> {
+    if let Some(literal) = sql_int4_literal(expression) {
+        return Ok(literal);
+    }
+    // parse_expression has already bound both forms to the single input slot.
+    let eval =
+        |operand: &ast::ExprNode| evaluate_sql_integer_expression(operand, parameter, context);
+    let (operator, operands) = match &expression.Kind {
+        ast::ExprKind::Column(_) | ast::ExprKind::ParamMarker { .. } => return Ok(parameter),
+        ast::ExprKind::Parentheses(inner) => return eval(inner),
+        ast::ExprKind::Unary { Op, V } if Op == "+" => return eval(V),
+        ast::ExprKind::Unary { V, .. } => ("unaryminus", vec![eval(V)?]),
+        ast::ExprKind::Binary { Op, L, R } => (Op.as_str(), vec![eval(L)?, eval(R)?]),
+        _ => {
+            return Err(namespace_error(
+                "0A000",
+                "unsupported SQL function expression",
+            ));
+        }
+    };
+    astersql_expression::eval_pg_scalar_int4_operator(context, operator, &operands).map_err(
+        |error| {
+            let error = pg_extension_execution_error(error);
+            error.pg_int4_error().map_or(error, pg_int4_function_error)
+        },
+    )
+}
+
+pub(super) enum PgDeclaredFunction {
+    Sql(PgSqlFunctionDefinition),
+    Extension(astersql_expression::PgExtensionDeclaration),
+}
+
+impl PgDeclaredFunction {
+    pub(super) fn result_oid(&self) -> u32 {
+        match self {
+            Self::Sql(f) => f.spec.return_type,
+            Self::Extension(f) => f.result,
+        }
+    }
+
+    fn oid(&self) -> i64 {
+        match self {
+            Self::Sql(f) => f.oid,
+            Self::Extension(f) => f.oid,
+        }
+    }
+
+    fn candidate(
+        &self,
+        schema: String,
+    ) -> astersql_expression::formal_registry::PgDeclaredCandidate {
+        let arguments = match self {
+            Self::Sql(f) => vec![f.spec.argument_type],
+            Self::Extension(f) => f.arguments.clone(),
+        };
+        astersql_expression::formal_registry::PgDeclaredCandidate {
+            schema,
+            signature: astersql_expression::formal_registry::PgFunctionCandidate {
+                arguments,
+                result: self.result_oid(),
+            },
+            variadic: None,
+            default_arguments: 0,
+        }
+    }
+}
+
+/// Identify SELECT paths that must use the session-owned function binder.
+fn pg_query_uses_sql_function(node: &dyn ast::Node, namespaces: &[PgNamespaceFact]) -> bool {
+    let names = pg_sql_function_definitions(namespaces)
+        .map(|f| f.name.as_str())
+        .collect::<HashSet<_>>();
+    if names.is_empty() {
+        return false;
+    }
+    struct Calls<'a> {
+        names: HashSet<&'a str>,
+        found: bool,
+    }
+    impl ast::Visitor for Calls<'_> {
+        fn enter(&mut self, node: &dyn ast::Node) -> bool {
+            if let Some(ast::ExprNode {
+                Kind: ast::ExprKind::Function { FnName, .. },
+                ..
+            }) = node.as_any().downcast_ref::<ast::ExprNode>()
+            {
+                self.found |= self.names.contains(FnName.O.as_str());
+            }
+            self.found
+        }
+
+        fn leave(&mut self, _: &dyn ast::Node) -> bool {
+            !self.found
+        }
+    }
+    let mut calls = Calls {
+        names,
+        found: false,
+    };
+    node.accept(&mut calls);
+    calls.found
 }
 
 fn sql_function_signature_matches(
@@ -425,6 +560,10 @@ pub fn pg_function_facts(
             .into_iter()
             .map(|f| (f.namespace_name, f.name, f.oid, Some(f.owner))),
     );
+    types.extend(pg_sql_function_definitions(namespaces).filter_map(|f| {
+        let namespace = namespaces.iter().find(|n| n.id == f.namespace)?;
+        Some((namespace.name.clone(), f.name.clone(), f.oid, Some(f.owner)))
+    }));
     types
         .into_iter()
         .map(|(schema, name, id, owner)| {
@@ -809,6 +948,9 @@ pub fn function_signature_parts(signature: &str) -> SessionResult<(Vec<String>, 
     ))
 }
 fn function_inputs(namespaces: &[PgNamespaceFact], oid: i64) -> Vec<u32> {
+    if let Some(function) = pg_sql_function_definitions(namespaces).find(|f| f.oid == oid) {
+        return vec![function.spec.argument_type];
+    }
     pg_extension_declarations(namespaces)
         .into_iter()
         .find(|f| f.oid == oid)
@@ -1094,11 +1236,19 @@ impl ConcreteSession {
         astersql_expression::remove_pg_extension(self.pg_extension_scope(), oid);
         Ok(())
     }
-    pub(super) fn pg_resolve_extension(
+    pub(super) fn pg_select_uses_declared_function(&self, select: &ast::SelectStmt) -> bool {
+        self.sql_dialect() == ast::SqlDialect::PostgreSQL
+            && self.pg_namespace_facts().is_ok_and(|namespaces| {
+                !pg_extension_declarations(&namespaces).is_empty()
+                    || pg_query_uses_sql_function(select, &namespaces)
+            })
+    }
+
+    pub(super) fn pg_resolve_declared_function(
         &self,
         expression: &ast::ExprNode,
         source_fields: &[ConcreteResultField],
-    ) -> SessionResult<Option<astersql_expression::PgExtensionDeclaration>> {
+    ) -> SessionResult<Option<PgDeclaredFunction>> {
         let ast::ExprKind::Function {
             FnName,
             Schema,
@@ -1108,10 +1258,19 @@ impl ConcreteSession {
             return Ok(None);
         };
         let namespaces = self.pg_namespace_facts()?;
-        let functions = pg_extension_declarations(&namespaces)
+        let mut functions = pg_extension_declarations(&namespaces)
             .into_iter()
             .filter(|f| f.name == FnName.O)
+            .map(|f| (f.namespace_name.clone(), PgDeclaredFunction::Extension(f)))
             .collect::<Vec<_>>();
+        functions.extend(
+            pg_sql_function_definitions(&namespaces)
+                .filter(|f| f.name == FnName.O)
+                .filter_map(|f| {
+                    let namespace = namespaces.iter().find(|n| n.id == f.namespace)?;
+                    Some((namespace.name.clone(), PgDeclaredFunction::Sql(f.clone())))
+                }),
+        );
         if functions.is_empty() {
             return Ok(None);
         }
@@ -1133,32 +1292,30 @@ impl ConcreteSession {
         } else {
             path.retain(|s| s != "pg_temp" && !s.starts_with("pg_temp_"));
         }
+        let has_sql_candidate = functions.iter().any(|(schema, function)| {
+            path.contains(schema) && matches!(function, PgDeclaredFunction::Sql(_))
+        });
         let inputs = Args
             .iter()
             .map(|arg| {
-                match self
-                    .relational_query_expression_type_from_sources(arg, source_fields)
-                    .GetType()
-                {
-                    astersql_parser_mysql::r#type::TypeLong => 23,
-                    astersql_parser_mysql::r#type::TypeLonglong => 20,
+                use astersql_parser_mysql::r#type::{TypeLong, TypeLonglong, TypeNull};
+                let kind = if has_sql_candidate {
+                    self.pg_signature_input_type(arg, source_fields)
+                } else {
+                    self.relational_query_expression_type_from_sources(arg, source_fields)
+                        .GetType()
+                };
+                match kind {
+                    TypeLong => 23,
+                    TypeLonglong => 20,
+                    TypeNull if has_sql_candidate => 0,
                     _ => 25,
                 }
             })
             .collect::<Vec<_>>();
         let candidates = functions
             .iter()
-            .map(
-                |f| astersql_expression::formal_registry::PgDeclaredCandidate {
-                    schema: f.namespace_name.clone(),
-                    signature: astersql_expression::formal_registry::PgFunctionCandidate {
-                        arguments: f.arguments.clone(),
-                        result: f.result,
-                    },
-                    variadic: None,
-                    default_arguments: 0,
-                },
-            )
+            .map(|(schema, function)| function.candidate(schema.clone()))
             .collect::<Vec<_>>();
         let selected = astersql_expression::formal_registry::select_pg_declared_candidate(
             &inputs,
@@ -1170,35 +1327,72 @@ impl ConcreteSession {
             |_| false,
         )
         .map_err(|s| namespace_error(s, "function does not exist for these argument types"))?;
-        Ok(Some(
-            functions[candidates
-                .iter()
-                .position(|c| std::ptr::eq(c, selected))
-                .unwrap()]
-            .clone(),
-        ))
+        let index = candidates
+            .iter()
+            .position(|c| std::ptr::eq(c, selected))
+            .unwrap();
+        Ok(Some(functions.swap_remove(index).1))
     }
-    pub(super) fn pg_evaluate_extension(
+
+    pub(super) fn pg_evaluate_declared_function(
+        &self,
+        function: &PgDeclaredFunction,
+        values: Vec<Option<String>>,
+    ) -> SessionResult<Option<String>> {
+        self.pg_check_function_execute(function)?;
+        match function {
+            PgDeclaredFunction::Extension(declaration) => {
+                self.pg_evaluate_extension(declaration, values)
+            }
+            PgDeclaredFunction::Sql(definition) => {
+                let [value] = values.as_slice() else {
+                    return Err(namespace_error(
+                        "42883",
+                        "SQL function requires one argument",
+                    ));
+                };
+                let parameter = astersql_expression::pg_cast_int4(value.as_deref())
+                    .map_err(pg_int4_function_error)?;
+                let expression = definition.spec.parse_expression()?;
+                let eval = astersql_expression_exprstatic::NewEvalContext(vec![
+                    astersql_expression_exprstatic::WithSQLDialect(ast::SqlDialect::PostgreSQL),
+                ]);
+                let context = astersql_expression_exprstatic::NewExprContext(vec![
+                    astersql_expression_exprstatic::WithEvalCtx(Arc::new(eval)),
+                ]);
+                evaluate_sql_integer_expression(&expression, parameter, &context)
+                    .map(|value| value.map(|value| value.to_string()))
+            }
+        }
+    }
+
+    fn pg_check_function_execute(&self, function: &PgDeclaredFunction) -> SessionResult<()> {
+        let namespaces = self.pg_namespace_facts()?;
+        let roles = self.pg_role_facts()?;
+        let functions = pg_function_facts(&namespaces, &roles);
+        match pg_has_function_privilege(
+            &functions,
+            &[],
+            &namespaces,
+            &roles,
+            &self.pg_schema_identity(),
+            &[Some(function.oid().to_string()), Some("EXECUTE".into())],
+            &[true, false],
+        )? {
+            Some(true) => Ok(()),
+            None if matches!(function, PgDeclaredFunction::Sql(_)) => {
+                Err(namespace_error("42883", "function does not exist"))
+            }
+            _ => Err(namespace_error("42501", "permission denied for function")),
+        }
+    }
+
+    fn pg_evaluate_extension(
         &self,
         declaration: &astersql_expression::PgExtensionDeclaration,
         values: Vec<Option<String>>,
     ) -> SessionResult<Option<String>> {
         use astersql_expression::BuildContext;
-        let namespaces = self.pg_namespace_facts()?;
-        let roles = self.pg_role_facts()?;
-        let functions = pg_function_facts(&namespaces, &roles);
-        if pg_has_function_privilege(
-            &functions,
-            &self.pg_effective_path()?,
-            &namespaces,
-            &roles,
-            &self.pg_schema_identity(),
-            &[Some(declaration.oid.to_string()), Some("EXECUTE".into())],
-            &[true, false],
-        )? != Some(true)
-        {
-            return Err(namespace_error("42501", "permission denied for function"));
-        }
         // PG SET ROLE changes the privilege principal, not the authenticated
         // identity exposed to callbacks. Reuse the existing INHERIT-filtered view.
         let selected = self.active_roles.borrow().first().cloned();
@@ -1426,6 +1620,13 @@ impl ConcreteSession {
                 .SchemaByName(&astersql_infoschema::CiString::new(self.current_database()))
             {
                 if let Some(standard) = self.pg_standard_schema(false)? {
+                    names.extend(
+                        standard
+                            .sql_functions
+                            .values()
+                            .filter(|f| f.database == database.id)
+                            .map(|f| f.name.clone()),
+                    );
                     names.extend(
                         standard
                             .extension_functions

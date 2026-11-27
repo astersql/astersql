@@ -205,3 +205,7 @@ SQL worker会话销毁清理其临时声明的真实工厂；原认证与有效�
 ## PG 活跃事务与锁探针
 
 ConcreteSessionInner 析构在既有 KV 回滚后尽力撤销 PG XID，覆盖客户端断连；登记删除失败保守保留至节点租约过期。
+
+## PostgreSQL 持久标量函数
+
+含本库持久 SQL 函数的 SELECT 沿用 session 的关系表达式绑定和执行入口。PostgreSQL 集合查询通过既有关系执行入口处理各分支的签名、结果描述和 EXECUTE 校验。

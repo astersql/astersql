@@ -3560,7 +3560,9 @@ impl ConcreteSession {
             {
                 return Ok(Some(self.finish_select_into(select, result)?));
             }
-            if self.relational_select_requires_full_query(select) {
+            if self.pg_select_uses_declared_function(select)
+                || self.relational_select_requires_full_query(select)
+            {
                 let result = self.execute_full_relational_select(select)?;
                 return Ok(Some(self.finish_select_into(select, result)?));
             }

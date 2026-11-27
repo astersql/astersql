@@ -1693,7 +1693,7 @@ impl ConcreteSession {
         group_rows: Option<&[HashMap<String, Option<String>>]>,
     ) -> SessionResult<Option<String>> {
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
-            if let Some(declaration) = self.pg_resolve_extension(expression, &[])? {
+            if let Some(declaration) = self.pg_resolve_declared_function(expression, &[])? {
                 let ast::ExprKind::Function { Args, .. } = &expression.Kind else {
                     unreachable!()
                 };
@@ -1701,7 +1701,7 @@ impl ConcreteSession {
                     .iter()
                     .map(|arg| self.relational_query_expression_value(arg, row, group_rows))
                     .collect::<SessionResult<Vec<_>>>()?;
-                return self.pg_evaluate_extension(&declaration, values);
+                return self.pg_evaluate_declared_function(&declaration, values);
             }
         }
         if let Some(value) = pg_numeric_literal_value(expression) {
@@ -2015,7 +2015,7 @@ impl ConcreteSession {
                 .iter()
                 .map(|arg| {
                     if Args.len() == 3 {
-                        self.pg_date_trunc_input_type(arg, &[])
+                        self.pg_signature_input_type(arg, &[])
                     } else {
                         self.pg_case_input_type(arg, &[]).GetType()
                     }
@@ -3714,13 +3714,6 @@ impl ConcreteSession {
     }
 
     pub(crate) fn relational_select_requires_full_query(&self, select: &ast::SelectStmt) -> bool {
-        if self.sql_dialect() == ast::SqlDialect::PostgreSQL
-            && self
-                .pg_namespace_facts()
-                .is_ok_and(|n| !super::pg_function::pg_extension_declarations(&n).is_empty())
-        {
-            return true;
-        }
         fn has_pg_query_expression(expression: &ast::ExprNode) -> bool {
             struct Calls(bool);
             impl ast::ExprNodeVisitor for Calls {
@@ -4133,13 +4126,13 @@ impl ConcreteSession {
 
     // Three-argument date_trunc has one candidate. Keep untyped parameters
     // unknown until protocol constraints assign their source identity.
-    fn pg_date_trunc_input_type(
+    pub(super) fn pg_signature_input_type(
         &self,
         expression: &ast::ExprNode,
         sources: &[ConcreteResultField],
     ) -> u8 {
         match &expression.Kind {
-            ast::ExprKind::Parentheses(inner) => self.pg_date_trunc_input_type(inner, sources),
+            ast::ExprKind::Parentheses(inner) => self.pg_signature_input_type(inner, sources),
             ast::ExprKind::ParamMarker { .. } => astersql_parser_mysql::r#type::TypeNull,
             _ => self.pg_case_input_type(expression, sources).GetType(),
         }
@@ -5030,7 +5023,7 @@ impl ConcreteSession {
                         .iter()
                         .map(|arg| {
                             if Args.len() == 3 {
-                                self.session.pg_date_trunc_input_type(arg, self.sources)
+                                self.session.pg_signature_input_type(arg, self.sources)
                             } else {
                                 self.session.pg_case_input_type(arg, self.sources).GetType()
                             }
@@ -6715,14 +6708,17 @@ impl ConcreteSession {
         source_fields: &[ConcreteResultField],
     ) -> astersql_parser_types::types::FieldType {
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
-            if let Ok(Some(declaration)) = self.pg_resolve_extension(expression, source_fields) {
-                let mut field = astersql_parser_types::NewFieldType(match declaration.result {
-                    23 => astersql_parser_mysql::r#type::TypeLong,
-                    20 => astersql_parser_mysql::r#type::TypeLonglong,
-                    16 => astersql_parser_mysql::r#type::TypeTiny,
-                    _ => astersql_parser_mysql::r#type::TypeVarString,
-                });
-                if declaration.result == 16 {
+            if let Ok(Some(declaration)) =
+                self.pg_resolve_declared_function(expression, source_fields)
+            {
+                let mut field =
+                    astersql_parser_types::NewFieldType(match declaration.result_oid() {
+                        23 => astersql_parser_mysql::r#type::TypeLong,
+                        20 => astersql_parser_mysql::r#type::TypeLonglong,
+                        16 => astersql_parser_mysql::r#type::TypeTiny,
+                        _ => astersql_parser_mysql::r#type::TypeVarString,
+                    });
+                if declaration.result_oid() == 16 {
                     field.AddFlag(astersql_parser_mysql::r#type::IsBooleanFlag);
                 }
                 return field;
@@ -6842,7 +6838,7 @@ impl ConcreteSession {
                     .iter()
                     .map(|arg| {
                         if Args.len() == 3 {
-                            self.pg_date_trunc_input_type(arg, source_fields)
+                            self.pg_signature_input_type(arg, source_fields)
                         } else {
                             self.pg_case_input_type(arg, source_fields).GetType()
                         }

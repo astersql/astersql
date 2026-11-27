@@ -614,6 +614,41 @@ pub fn build_pg_extension(
     crate::NewFunctionFromClass(ctx, &declaration.name, entry.1.as_ref(), args)
 }
 
+/// Evaluate a bound SQL-function operator with an int4 value at every node.
+pub fn eval_pg_scalar_int4_operator(
+    context: &dyn BuildContext,
+    operator: &str,
+    operands: &[Option<i32>],
+) -> Result<Option<i32>, Error> {
+    fn diagnostic(error: crate::PgInt4Error) -> Error {
+        crate::contextutil::errors::SharedError::new(error).into()
+    }
+
+    // The shared integer modulo path implements MySQL's NULL-on-zero behavior.
+    if let ("%", [Some(_), Some(0)]) = (operator, operands) {
+        return Err(diagnostic(crate::PgInt4Error::DivisionByZero));
+    }
+    let field_type = *types::NewFieldType(mysql::TypeLong);
+    let arguments = operands
+        .iter()
+        .map(|value| {
+            let mut argument = value.map_or_else(crate::NewNull, |value| {
+                crate::NewInt64Const(i64::from(value))
+            });
+            argument.RetType = Some(field_type.clone());
+            Box::new(argument) as ExprBox
+        })
+        .collect();
+    let expression = crate::NewFunctionBase(context, operator, field_type, arguments)?;
+    let (value, null) = expression.EvalInt(context.GetEvalCtx(), chunk::Row::default())?;
+    if null {
+        return Ok(None);
+    }
+    i32::try_from(value)
+        .map(Some)
+        .map_err(|_| diagnostic(crate::PgInt4Error::OutOfRange))
+}
+
 /// A real factory backed by statement-owned relation identities, not a catalog-only declaration.
 pub fn pg_table_visibility_definition() -> Arc<extension::FunctionDef> {
     Arc::new(extension::FunctionDef {

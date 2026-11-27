@@ -3265,6 +3265,24 @@ pub(super) fn relational_expression_value(
                     std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
                     Ok(Some("0".to_owned()))
                 }
+                _ if !astersql_expression::formal_registry::IsFunctionSupported(&name)
+                    && PG_CAST_TABLE.with(|slot| slot.borrow().is_some()) =>
+                {
+                    let types = PG_CAST_TABLE.with(|slot| {
+                        let table = slot.borrow();
+                        let table = table.as_ref().expect("PostgreSQL scalar context");
+                        Args.iter()
+                            .map(|arg| {
+                                super::query::pg_integer_literal_type(arg)
+                                    .unwrap_or_else(|| relational_expression_type(arg, table))
+                                    .GetType()
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    Err(super::function_diagnostics::no_matching_function(
+                        expression, &types,
+                    ))
+                }
                 _ => Err(SessionError::new(format!(
                     "unsupported scalar function {}",
                     FnName.O

@@ -429,3 +429,7 @@ has_column_privilege/has_any_column_privilege复用statement-owned PgDatabasePri
 ## 2026-11-07 目录任务26：真实函数签名可见性
 
 PG普通SELECT及描述通过现有relational递归处理已登记函数，输入OID走原select_pg_declared_candidate，直接选原工厂，保留结果OID/bool标志；每个Execute重新消费路径/权限。
+
+## PostgreSQL 持久标量函数查询绑定
+
+投影描述和执行共同解析持久 SQL 函数与已注册回调的 namespace 和输入签名。含持久函数调用的 SELECT 进入完整查询路径，函数结果列采用声明类型，行值由当前绑定的函数对象求值。
