@@ -87,3 +87,9 @@ internal_language_owner 只在新的标准对象注册事务记录；旧字段�
 ## btree 注册 owner（表列内省任务5）
 
 `PgStandardSchema.btree_registration_owner` 在新建标准对象的同一KV事务中记录真实bootstrap角色OID，为server中已验证的有界btree类/族注册提供独立owner来源。该字段与标准视图owner、namespace owner及internal语言owner独立；serde缺省为None，旧记录在重新初始化/重载时不补造。类与族的固定身份及实际键声明关联在pg_catalog共享注册来源中维护，不增加索引或事务子系统。近邻持久化回归为 `cat14_59_catalog_fact_persistence_and_legacy_registration`，真实服务消费者为server的 `cat60_index_registration`。
+
+## PostgreSQL 18 持久 SQL 函数（定义与依赖任务 3）
+
+`PgStandardSchema.sql_functions` 按既有全局分配器派生的函数 OID 保存定义，快照只保留当前数据库的定义。当前库的 EXECUTE ACL 复用 `function_acl_overrides`。定义与 ACL 一起提交，schema DROP 事务把持久 SQL 函数与既有回调声明都视为 schema 依赖。schema 名从同一快照的稳定 namespace ID 解析。函数定义变更验证 namespace 版本，并将原 namespace 值加入同一 KV 写集以避免并发删除或授权变更绕过验证。
+
+旧记录缺少 `sql_functions` 时解码为空映射，空映射省略序列化。新增存储与定义数量及源码长度成正比，沿用标准对象单条 JSON 记录的读改写，写入会重编码整条记录。定向 KV 生命周期测试为 `runtime::pg_function_test::cat61_definition_persistence`。

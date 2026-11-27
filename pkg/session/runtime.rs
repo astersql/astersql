@@ -114,10 +114,13 @@ pub use pg_database::{
     PgRoleFact, pg_database_privileges, pg_has_database_privilege, pg_role_reachable,
 };
 mod pg_function;
+#[cfg(test)]
+mod pg_function_test;
 mod pg_schema;
 pub use pg_function::{
-    pg_extension_declarations, pg_function_acl_text, pg_function_facts, pg_function_privileges,
-    pg_has_function_privilege,
+    PgSqlFunctionDefinition, PgSqlFunctionSpec, pg_extension_declarations, pg_function_acl_text,
+    pg_function_facts, pg_function_privileges, pg_has_function_privilege, pg_sql_function_acl,
+    pg_sql_function_definitions,
 };
 mod pg_type;
 pub use pg_type::{pg_has_type_privilege, pg_type_acl_text, pg_type_facts, pg_type_privileges};

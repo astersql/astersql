@@ -602,6 +602,9 @@ impl ConcreteSession {
                                     .extension_functions
                                     .values()
                                     .any(|f| f.database == database.id && f.namespace == schema.id)
+                                    || standard.sql_functions.values().any(|f| {
+                                        f.database == database.id && f.namespace == schema.id
+                                    })
                                 {
                                     return Err(kv::errors::New(
                                         "cannot drop schema because it is not empty",
@@ -1228,6 +1231,54 @@ pub struct PgNamespaceFact {
     pub standard: Option<PgStandardSchema>,
 }
 
+/// Keep the authorization source in the write set of the function DDL transaction.
+pub(super) fn guard_function_namespace(
+    txn: &mut dyn kv::Transaction,
+    context: &kv::Context,
+    database: i64,
+    expected: &PgNamespaceFact,
+) -> Result<(), kv::errors::SharedError> {
+    // The native database ID is used as public's namespace identity.
+    let key =
+        astersql_meta::transaction_meta_hash_key(b"PgNamespaces", database.to_string().as_bytes());
+    let (namespaces, bytes) = match txn.Get(context, key.clone(), &[]) {
+        Ok(stored) => (
+            serde_json::from_slice::<BTreeMap<String, Namespace>>(&stored.Value)
+                .map_err(|e| kv::errors::New(e.to_string()))?,
+            Some(stored.Value),
+        ),
+        Err(error) if kv::IsErrNotFound(&error) => (BTreeMap::new(), None),
+        Err(error) => return Err(error),
+    };
+    let unchanged = match namespaces.get(&expected.name) {
+        Some(namespace) => {
+            let id = if expected.name == "public" {
+                database
+            } else {
+                namespace.id
+            };
+            id == expected.id && namespace.xid == expected.xid
+        }
+        None => {
+            expected.xid.is_none()
+                && matches!(
+                    expected.name.as_str(),
+                    "public" | "pg_catalog" | "information_schema"
+                )
+        }
+    };
+    if !unchanged {
+        return Err(kv::errors::SharedError::new(namespace_error(
+            "40001",
+            "schema changed during SQL function definition update",
+        )));
+    }
+    match bytes {
+        Some(bytes) => txn.Set(key, bytes),
+        None => txn.Delete(key),
+    }
+}
+
 pub(super) fn allocate_namespace_id(
     transaction: &mut dyn kv::Transaction,
     context: &kv::Context,
@@ -1329,6 +1380,9 @@ impl ConcreteSession {
                 standard.tablespace_catalog_acls.get(&database.id).cloned();
             standard
                 .extension_functions
+                .retain(|_, f| f.database == database.id);
+            standard
+                .sql_functions
                 .retain(|_, f| f.database == database.id);
             standard.extension_functions.extend(
                 self.state
@@ -1612,6 +1666,9 @@ pub struct PgStandardSchema {
     pub(super) tablespace_catalog_acl: Option<astersql_meta_model::PostgreSQLRelationAcl>,
     #[serde(default)]
     pub extension_functions: BTreeMap<i64, astersql_expression::PgExtensionDeclaration>,
+    /// Durable SQL-language definitions, keyed by their allocated function OID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) sql_functions: BTreeMap<i64, super::pg_function::PgSqlFunctionDefinition>,
     // Declarations register identities on upgrade, never unknown historical owners.
     #[serde(default)]
     pub(super) builtin_types: BTreeMap<String, BuiltinTypeIdentity>,
@@ -1762,6 +1819,7 @@ impl ConcreteSession {
                                 tablespace_catalog_acls: BTreeMap::new(),
                                 tablespace_catalog_acl: None,
                                 extension_functions: BTreeMap::new(),
+                                sql_functions: BTreeMap::new(),
                                 builtin_types: BTreeMap::new(),
                                 function_acl_initialized: true,
                                 function_acls: BTreeMap::new(),

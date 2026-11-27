@@ -1,10 +1,363 @@
 // Copyright 2026 AsterSQL.
-//! Function EXECUTE over the existing standard-object record and canonical object ACL engine.
+//! PostgreSQL function definitions and EXECUTE ACLs over the standard-object record.
 use super::pg_database::{PgDatabaseFact, PgDatabaseGrant, PgRoleFact, update_object_acl};
 use super::pg_schema::{PG_NAMESPACE_DDL_LOCK, namespace_error};
 use super::*;
 use astersql_meta_model::PostgreSQLRelationAcl;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PgSqlFunctionSpec {
+    pub argument_type: u32,
+    pub argument_name: Option<String>,
+    pub return_type: u32,
+    pub language: String,
+    pub security_definer: bool,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PgSqlFunctionDefinition {
+    pub oid: i64,
+    pub database: i64,
+    pub namespace: i64,
+    pub name: String,
+    pub owner: i64,
+    pub spec: PgSqlFunctionSpec,
+}
+
+/// Definitions from the current database's committed namespace snapshot.
+pub fn pg_sql_function_definitions(
+    namespaces: &[PgNamespaceFact],
+) -> impl Iterator<Item = &PgSqlFunctionDefinition> {
+    namespaces
+        .iter()
+        .find_map(|namespace| namespace.standard.as_ref())
+        .into_iter()
+        .flat_map(|standard| standard.sql_functions.values())
+}
+
+/// The EXECUTE ACL persisted for a SQL definition in this snapshot.
+pub fn pg_sql_function_acl(
+    namespaces: &[PgNamespaceFact],
+    oid: i64,
+) -> Option<&PostgreSQLRelationAcl> {
+    let standard = namespaces.iter().find_map(|n| n.standard.as_ref())?;
+    standard.sql_functions.get(&oid)?;
+    standard.function_acls.get(&oid)
+}
+
+fn valid_function_identifier(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 63 && !name.contains('\0')
+}
+
+fn validate_sql_function_spec(spec: &PgSqlFunctionSpec) -> SessionResult<()> {
+    if spec.argument_type != 23
+        || spec.return_type != 23
+        || !spec.language.eq_ignore_ascii_case("sql")
+        || spec.security_definer
+    {
+        return Err(namespace_error(
+            "0A000",
+            "SQL functions require one integer input, integer result, LANGUAGE SQL and SECURITY INVOKER",
+        ));
+    }
+    if spec
+        .argument_name
+        .as_deref()
+        .is_some_and(|n| !valid_function_identifier(n))
+    {
+        return Err(namespace_error(
+            "42602",
+            "invalid SQL function parameter name",
+        ));
+    }
+    spec.parse_expression().map(|_| ())
+}
+
+impl PgSqlFunctionSpec {
+    /// Parse the original string body within the supported scalar expression grammar.
+    pub fn parse_expression(&self) -> SessionResult<ast::ExprNode> {
+        if self.source.contains('\0') {
+            return Err(namespace_error("42601", "invalid SQL function body"));
+        }
+        let mut parser = astersql_parser::Parser::with_dialect(ast::SqlDialect::PostgreSQL);
+        let (statements, _) = parser
+            .ParseSQL(&self.source, &[])
+            .map_err(|_| namespace_error("42601", "invalid SQL function body"))?;
+        let expression = match statements.as_slice() {
+            [statement] => statement.as_any().downcast_ref::<ast::SelectStmt>(),
+            _ => None,
+        }
+        .and_then(sql_function_projection);
+        expression
+            .filter(|expr| sql_integer_expression(expr, self.argument_name.as_deref()))
+            .cloned()
+            .ok_or_else(|| {
+                namespace_error(
+                    "0A000",
+                    "SQL function body must be a single SELECT of an integer scalar expression",
+                )
+            })
+    }
+}
+
+fn sql_function_projection(select: &ast::SelectStmt) -> Option<&ast::ExprNode> {
+    if select.Kind != ast::SelectStmtKind::Select
+        || select.From.is_some()
+        || select.Where.is_some()
+        || select.Distinct
+        || !select.GroupBy.is_empty()
+        || select.Having.is_some()
+        || !select.OrderBy.is_empty()
+        || select.Limit.is_some()
+        || select.With.is_some()
+        || !select.WindowSpecs.is_empty()
+        || select.lock_info.is_some()
+        || select.SelectIntoOpt.is_some()
+    {
+        return None;
+    }
+    match select.Fields.Fields.as_slice() {
+        [field] => field.Expr.as_ref(),
+        _ => None,
+    }
+}
+
+fn sql_integer_expression(expression: &ast::ExprNode, parameter: Option<&str>) -> bool {
+    match &expression.Kind {
+        ast::ExprKind::Value(value) => matches!(
+            value.Datum,
+            ast::ValueDatum::Int64(_) | ast::ValueDatum::Uint64(_) | ast::ValueDatum::Null
+        ),
+        ast::ExprKind::Column(column) => match column.PostgreSQLParts.as_slice() {
+            [name] => Some(name.Lookup.as_str()) == parameter,
+            [] if column.Schema.O.is_empty() && column.Table.O.is_empty() => {
+                Some(column.Name.O.as_str()) == parameter
+            }
+            _ => false,
+        },
+        ast::ExprKind::ParamMarker { .. } => expression.PostgreSQLParameterIndex() == Some(1),
+        ast::ExprKind::Parentheses(inner) => sql_integer_expression(inner, parameter),
+        ast::ExprKind::Unary { Op, V } => {
+            matches!(Op.as_str(), "+" | "-") && sql_integer_expression(V, parameter)
+        }
+        ast::ExprKind::Binary { Op, L, R } => {
+            matches!(Op.as_str(), "+" | "-" | "*" | "/" | "%")
+                && sql_integer_expression(L, parameter)
+                && sql_integer_expression(R, parameter)
+        }
+        _ => false,
+    }
+}
+
+fn sql_function_signature_matches(
+    function: &PgSqlFunctionDefinition,
+    namespace: i64,
+    name: &str,
+    arguments: &[u32],
+) -> bool {
+    function.namespace == namespace
+        && function.name == name
+        && arguments == [function.spec.argument_type]
+}
+
+fn allocate_function_oid(
+    txn: &mut dyn kv::Transaction,
+    context: &kv::Context,
+) -> Result<i64, kv::errors::SharedError> {
+    let id = super::pg_schema::allocate_namespace_id(txn, context)?;
+    Ok(id * 2 + 16384)
+}
+
+impl ConcreteSession {
+    fn pg_check_sql_function_ddl(&self) -> SessionResult<()> {
+        if self.sql_dialect() != ast::SqlDialect::PostgreSQL
+            || self.state.borrow().transaction.is_some()
+        {
+            return Err(namespace_error(
+                "0A000",
+                "SQL function definition changes require PostgreSQL outside a transaction",
+            ));
+        }
+        Ok(())
+    }
+
+    fn pg_sql_function_namespace<'a>(
+        &self,
+        namespaces: &'a [PgNamespaceFact],
+        schema: &str,
+    ) -> SessionResult<&'a PgNamespaceFact> {
+        if schema == "pg_temp"
+            || self
+                .state
+                .borrow()
+                .pg_temporary_namespaces
+                .get(&self.current_database())
+                .is_some_and(|(id, _)| schema == format!("pg_temp_{id}"))
+        {
+            return Err(namespace_error(
+                "0A000",
+                "temporary SQL functions are unsupported",
+            ));
+        }
+        namespaces
+            .iter()
+            .find(|ns| ns.name == schema)
+            .ok_or_else(|| namespace_error("3F000", "schema does not exist"))
+    }
+
+    fn pg_update_sql_definitions(
+        &self,
+        mut apply: impl FnMut(
+            &mut PgStandardSchema,
+            &mut dyn kv::Transaction,
+            &kv::Context,
+        ) -> Result<i64, kv::errors::SharedError>,
+    ) -> SessionResult<i64> {
+        let _writer = self.domain.lock_transactional_ddl();
+        let context = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+        let mut oid = 0;
+        self.domain
+            .storage_handle()
+            .with_storage(|store| {
+                kv::RunInNewTxn(&context, store, true, |_, txn| {
+                    let key = astersql_meta::transaction_meta_string_key(b"PgStandardSchema");
+                    let value = txn.Get(&context, key.clone(), &[])?;
+                    let mut standard: PgStandardSchema = serde_json::from_slice(&value.Value)
+                        .map_err(|e| kv::errors::New(e.to_string()))?;
+                    oid = apply(&mut standard, txn, &context)?;
+                    txn.Set(
+                        key,
+                        serde_json::to_vec(&standard)
+                            .map_err(|e| kv::errors::New(e.to_string()))?,
+                    )
+                })
+            })
+            .map_err(|error| {
+                error
+                    .downcast_ref::<SessionError>()
+                    .cloned()
+                    .unwrap_or_else(|| session_error("persist SQL function definition", error))
+            })?;
+        Ok(oid)
+    }
+
+    /// Create a committed SQL definition in a resolved, persistent schema.
+    /// Identifiers are already decoded and PostgreSQL-folded by the caller.
+    pub fn pg_create_sql_function(
+        &self,
+        schema: &str,
+        name: &str,
+        mut spec: PgSqlFunctionSpec,
+    ) -> SessionResult<i64> {
+        self.pg_check_sql_function_ddl()?;
+        if !valid_function_identifier(name) {
+            return Err(namespace_error("42602", "invalid SQL function name"));
+        }
+        validate_sql_function_spec(&spec)?;
+        spec.language.make_ascii_lowercase();
+        let _guard = PG_NAMESPACE_DDL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let namespaces = self.pg_namespace_facts()?;
+        let namespace = self.pg_sql_function_namespace(&namespaces, schema)?;
+        if !namespace.can_create {
+            return Err(namespace_error("42501", "permission denied for schema"));
+        }
+        let database = self
+            .domain
+            .info_schema()
+            .SchemaByName(&astersql_infoschema::CiString::new(self.current_database()))
+            .ok_or_else(|| namespace_error("3D000", "no current database"))?
+            .id;
+        let owner = self.pg_database_role_id(&self.pg_schema_identity())?;
+        let arguments = [spec.argument_type];
+        self.pg_update_sql_definitions(|standard, txn, context| {
+            super::pg_schema::guard_function_namespace(txn, context, database, namespace)?;
+            if standard.sql_functions.values().any(|f| {
+                f.database == database
+                    && sql_function_signature_matches(f, namespace.id, name, &arguments)
+            }) || standard.extension_functions.values().any(|f| {
+                f.database == database
+                    && f.namespace == namespace.id
+                    && f.name == name
+                    && f.arguments == arguments
+            }) {
+                return Err(kv::errors::SharedError::new(namespace_error(
+                    "42723",
+                    "function already exists",
+                )));
+            }
+            let oid = allocate_function_oid(txn, context)?;
+            standard.sql_functions.insert(
+                oid,
+                PgSqlFunctionDefinition {
+                    oid,
+                    database,
+                    namespace: namespace.id,
+                    name: name.into(),
+                    owner,
+                    spec: spec.clone(),
+                },
+            );
+            standard
+                .function_acl_overrides
+                .entry(database)
+                .or_default()
+                .insert(oid, default_acl(owner));
+            Ok(oid)
+        })
+    }
+
+    /// Drop a committed SQL definition by its exact input signature and return its former OID.
+    pub fn pg_drop_sql_function(
+        &self,
+        schema: &str,
+        name: &str,
+        arguments: &[u32],
+    ) -> SessionResult<i64> {
+        self.pg_check_sql_function_ddl()?;
+        let _guard = PG_NAMESPACE_DDL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let namespaces = self.pg_namespace_facts()?;
+        let namespace = self.pg_sql_function_namespace(&namespaces, schema)?;
+        if !namespace.usage {
+            return Err(namespace_error("42501", "permission denied for schema"));
+        }
+        let definition = pg_sql_function_definitions(&namespaces)
+            .find(|f| sql_function_signature_matches(f, namespace.id, name, arguments))
+            .ok_or_else(|| namespace_error("42883", "function does not exist"))?;
+        let actor = self.pg_schema_identity();
+        let owner = self.pg_database_role_id(&actor)?;
+        self.pg_update_sql_definitions(|standard, txn, context| {
+            super::pg_schema::guard_function_namespace(
+                txn,
+                context,
+                definition.database,
+                namespace,
+            )?;
+            let function = standard.sql_functions.get(&definition.oid).ok_or_else(|| {
+                kv::errors::SharedError::new(namespace_error("42883", "function does not exist"))
+            })?;
+            if function.owner != owner && actor != "root" {
+                return Err(kv::errors::SharedError::new(namespace_error(
+                    "42501",
+                    "must be owner of function",
+                )));
+            }
+            let oid = function.oid;
+            let database = function.database;
+            standard.sql_functions.remove(&oid);
+            if let Some(acls) = standard.function_acl_overrides.get_mut(&database) {
+                acls.remove(&oid);
+            }
+            Ok(oid)
+        })
+    }
+}
 
 pub fn pg_function_privileges(text: &str) -> SessionResult<Vec<(u8, bool)>> {
     text.split(',')
@@ -350,6 +703,9 @@ pub(super) fn function_role_dependency(
     if s.extension_functions
         .values()
         .any(|f| f.database == database && f.owner == role)
+        || s.sql_functions
+            .values()
+            .any(|f| f.database == database && f.owner == role)
     {
         return Err(kv::errors::New("role has function dependencies"));
     }
@@ -582,6 +938,11 @@ impl ConcreteSession {
         }
         astersql_expression::validate_pg_extension(&declaration, definition.clone())
             .map_err(|e| session_error("validate PG extension", e))?;
+        if pg_sql_function_definitions(&namespaces).any(|f| {
+            sql_function_signature_matches(f, ns.id, &declaration.name, &declaration.arguments)
+        }) {
+            return Err(namespace_error("42723", "function already exists"));
+        }
         if let Some(existing) = pg_extension_declarations(&namespaces)
             .into_iter()
             .find(|f| {
@@ -615,12 +976,7 @@ impl ConcreteSession {
             .storage_handle()
             .with_storage(|store| {
                 kv::RunInNewTxn(&context, store, true, |_, txn| {
-                    let id = super::pg_schema::allocate_namespace_id(txn, &context)?;
-                    declaration.oid = id
-                        .checked_mul(2)
-                        .and_then(|id| id.checked_add(16384))
-                        .filter(|id| *id < 0x4000_0000)
-                        .ok_or_else(|| kv::errors::New("function OID exhausted"))?;
+                    declaration.oid = allocate_function_oid(txn, &context)?;
                     if !declaration.temporary {
                         let key = astersql_meta::transaction_meta_string_key(b"PgStandardSchema");
                         let value = txn.Get(&context, key.clone(), &[])?;
@@ -632,8 +988,19 @@ impl ConcreteSession {
                                 && f.namespace == ns.id
                                 && f.name == declaration.name
                                 && f.arguments == declaration.arguments
+                        }) || standard.sql_functions.values().any(|f| {
+                            f.database == database
+                                && sql_function_signature_matches(
+                                    f,
+                                    ns.id,
+                                    &declaration.name,
+                                    &declaration.arguments,
+                                )
                         }) {
-                            return Err(kv::errors::New("function already exists"));
+                            return Err(kv::errors::SharedError::new(namespace_error(
+                                "42723",
+                                "function already exists",
+                            )));
                         }
                         standard
                             .extension_functions
@@ -647,7 +1014,12 @@ impl ConcreteSession {
                     Ok(())
                 })
             })
-            .map_err(|e| session_error("publish PG extension", e))?;
+            .map_err(|error| {
+                error
+                    .downcast_ref::<SessionError>()
+                    .cloned()
+                    .unwrap_or_else(|| session_error("publish PG extension", error))
+            })?;
         // Publication holds the same registry/metadata DDL boundary; readers with
         // a missing implementation refuse instead of executing another object.
         astersql_expression::register_pg_extension(
