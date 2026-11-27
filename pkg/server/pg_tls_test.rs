@@ -4,10 +4,10 @@ use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessi
 use crate::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 use astersql_parser_ast::SqlDialect;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -81,11 +81,60 @@ impl CertificateDirectory {
             .fill(&mut suffix)
             .unwrap();
         let path = std::env::temp_dir().join(format!("pg-tls-{:016x}", u64::from_be_bytes(suffix)));
-        std::fs::create_dir(&path).unwrap();
-        let directory = Self(path);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).unwrap();
+        Self(path)
+    }
+
+    fn openssl(&self, args: &[&str]) {
         let output = Command::new("openssl")
-            .current_dir(&directory.0)
-            .args([
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .expect("run openssl to generate the temporary TLS fixture");
+        assert!(
+            output.status.success(),
+            "openssl {} failed with {}",
+            args[0],
+            output.status
+        );
+    }
+
+    fn self_signed() -> Self {
+        let directory = Self::new();
+        directory.openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.pem",
+        ]);
+        directory
+    }
+
+    fn ca_chain() -> Self {
+        let directory = Self::new();
+        for name in ["root", "other-root"] {
+            directory.openssl(&[
                 "req",
                 "-x509",
                 "-newkey",
@@ -94,22 +143,99 @@ impl CertificateDirectory {
                 "ec_paramgen_curve:prime256v1",
                 "-nodes",
                 "-days",
-                "1",
+                "7",
                 "-subj",
-                "/CN=localhost",
+                &format!("/CN={name}"),
                 "-addext",
-                "subjectAltName=DNS:localhost",
+                "basicConstraints=critical,CA:TRUE",
                 "-addext",
-                "basicConstraints=critical,CA:FALSE",
+                "keyUsage=critical,keyCertSign",
                 "-keyout",
-                "key.pem",
+                &format!("{name}.key"),
                 "-out",
-                "cert.pem",
-            ])
-            .output()
-            .expect("run openssl to generate the temporary TLS fixture");
-        assert!(output.status.success(), "generate temporary TLS fixture");
+                &format!("{name}.pem"),
+            ]);
+        }
+        for (name, hostname) in [("intermediate", "Test Intermediate"), ("leaf", "localhost")] {
+            directory.openssl(&[
+                "req",
+                "-new",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-subj",
+                &format!("/CN={hostname}"),
+                "-keyout",
+                &format!("{name}.key"),
+                "-out",
+                &format!("{name}.csr"),
+            ]);
+        }
+        directory.write(
+            "intermediate.ext",
+            b"basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\n",
+        );
+        directory.openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "intermediate.csr",
+            "-CA",
+            "root.pem",
+            "-CAkey",
+            "root.key",
+            "-CAcreateserial",
+            "-days",
+            "5",
+            "-extfile",
+            "intermediate.ext",
+            "-out",
+            "intermediate.pem",
+        ]);
+
+        directory.write("index.txt", b"");
+        directory.write("serial", b"01\n");
+        directory.write(
+            "ca.cnf",
+            b"[ca]\ndefault_ca=issuer\n[issuer]\ndatabase=index.txt\nserial=serial\nnew_certs_dir=.\n\
+              certificate=intermediate.pem\nprivate_key=intermediate.key\ndefault_md=sha256\n\
+              default_days=2\nunique_subject=no\npolicy=subject\nx509_extensions=server\n\
+              [subject]\ncommonName=supplied\n[server]\nbasicConstraints=critical,CA:FALSE\n\
+              keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n",
+        );
+        directory.openssl(&[
+            "ca", "-batch", "-notext", "-config", "ca.cnf", "-in", "leaf.csr", "-out", "leaf.pem",
+        ]);
+        directory.openssl(&[
+            "ca",
+            "-batch",
+            "-notext",
+            "-config",
+            "ca.cnf",
+            "-startdate",
+            "20000101000000Z",
+            "-enddate",
+            "20010101000000Z",
+            "-in",
+            "leaf.csr",
+            "-out",
+            "expired.pem",
+        ]);
         directory
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.0.join(name), bytes).unwrap();
+    }
+
+    fn install_chain(&self, leaf: &str, include_intermediate: bool) {
+        let mut chain = std::fs::read(self.0.join(leaf)).unwrap();
+        if include_intermediate {
+            chain.extend(std::fs::read(self.0.join("intermediate.pem")).unwrap());
+        }
+        self.write("chain.pem", &chain);
     }
 }
 
@@ -176,14 +302,23 @@ fn tls_connect(
     addr: SocketAddr,
     config: &Arc<ClientConfig>,
 ) -> StreamOwned<ClientConnection, TcpStream> {
-    let mut socket = connect(addr);
-    request_tls(&mut socket);
-    let mut connection =
-        ClientConnection::new(config.clone(), ServerName::try_from("localhost").unwrap()).unwrap();
+    let (mut connection, mut socket) = begin_tls(addr, config, "localhost");
     while connection.is_handshaking() {
         connection.complete_io(&mut socket).unwrap();
     }
     StreamOwned::new(connection, socket)
+}
+
+fn begin_tls(
+    addr: SocketAddr,
+    config: &Arc<ClientConfig>,
+    hostname: &'static str,
+) -> (ClientConnection, TcpStream) {
+    let mut socket = connect(addr);
+    request_tls(&mut socket);
+    let connection =
+        ClientConnection::new(config.clone(), ServerName::try_from(hostname).unwrap()).unwrap();
+    (connection, socket)
 }
 
 fn assert_error(stream: &mut impl Read, state: &[u8]) {
@@ -201,22 +336,36 @@ fn assert_tls_closed(stream: &mut impl Read) {
     );
 }
 
-#[test]
-fn pg15_tls_stream_startup_and_queries() {
-    let certificates = CertificateDirectory::new();
-    let cert = certificates.0.join("cert.pem");
-    let key = certificates.0.join("key.pem");
+fn client_config(root: &Path) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots
-        .add(CertificateDer::from_pem_file(&cert).unwrap())
+        .add(CertificateDer::from_pem_file(root).unwrap())
         .unwrap();
-    let client = Arc::new(
+    Arc::new(
         ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth(),
-    );
+    )
+}
+
+fn listener_config(cert: &Path, key: &Path) -> ServerConfig {
+    ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        postgres_port: Some(0),
+        sql_tls_certificate: Some(cert.to_str().unwrap().into()),
+        sql_tls_key: Some(key.to_str().unwrap().into()),
+        status: StatusConfig {
+            report_status: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn start_server(config: ServerConfig) -> (RunningServer, Arc<ObservedDriver>) {
     let (domain, native) =
         astersql_session::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
     native.execute("CREATE DATABASE test").unwrap();
@@ -227,21 +376,7 @@ fn pg15_tls_stream_startup_and_queries() {
         ),
         opened: Mutex::new(Vec::new()),
     });
-    let server = RunningServer(Server::new_test(
-        ServerConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            postgres_port: Some(0),
-            sql_tls_certificate: Some(cert.to_str().unwrap().into()),
-            sql_tls_key: Some(key.to_str().unwrap().into()),
-            status: StatusConfig {
-                report_status: false,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(ListenerDriver),
-    ));
+    let server = RunningServer(Server::new_test(config, Arc::new(ListenerDriver)));
     server
         .0
         .set_connection_runtime(
@@ -250,6 +385,16 @@ fn pg15_tls_stream_startup_and_queries() {
         )
         .unwrap();
     server.0.run(Arc::new(ListenerDriver)).unwrap();
+    (server, driver)
+}
+
+#[test]
+fn pg15_tls_stream_startup_and_queries() {
+    let certificates = CertificateDirectory::self_signed();
+    let cert = certificates.0.join("cert.pem");
+    let key = certificates.0.join("key.pem");
+    let client = client_config(&cert);
+    let (server, driver) = start_server(listener_config(&cert, &key));
     let addr = server.0.postgres_listener_addr().unwrap();
     let service = server.0.postgres_service_for_test();
     assert_eq!(service.resource_counts(), (0, 0, 0));
@@ -341,4 +486,138 @@ fn pg15_tls_stream_startup_and_queries() {
     assert_eq!(pending.read(&mut [0]).unwrap(), 0);
     assert!(TcpStream::connect(addr).is_err());
     assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg15_tls_certificate_chain_and_hostname() {
+    let certificates = CertificateDirectory::ca_chain();
+    let chain = certificates.0.join("chain.pem");
+    let key = certificates.0.join("leaf.key");
+    certificates.install_chain("leaf.pem", true);
+
+    let wrong_key = certificates.0.join("intermediate.key");
+    let error = Server::new(
+        listener_config(&chain, &wrong_key),
+        Arc::new(ListenerDriver),
+    )
+    .err()
+    .expect("SQL TLS configuration must reject a mismatched private key");
+    assert!(error.contains("KeyMismatch"), "expected TLS key mismatch");
+
+    let trusted = client_config(&certificates.0.join("root.pem"));
+    let untrusted = client_config(&certificates.0.join("other-root.pem"));
+    let (server, driver) = start_server(listener_config(&chain, &key));
+    let addr = server.0.postgres_listener_addr().unwrap();
+    let service = server.0.postgres_service_for_test();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+
+    let expected_chain = ["leaf.pem", "intermediate.pem"]
+        .map(|name| CertificateDer::from_pem_file(certificates.0.join(name)).unwrap());
+    // A completed worker's join handle is reaped on the next accept or close.
+    let wait_for_connection_cleanup = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (sessions, sockets, _) = service.resource_counts();
+            if (sessions, sockets) == (0, 0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "PG connection cleanup timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let assert_healthy_startup = |version, key_len| {
+        let mut stream = tls_connect(addr, &trusted);
+        assert!(
+            stream.conn.peer_certificates() == Some(expected_chain.as_slice()),
+            "the PG listener must send the leaf and its intermediate in order"
+        );
+        let before_startup = driver.opened.lock().unwrap().len();
+        stream.write_all(&startup(version, "root")).unwrap();
+        assert_eq!(receive(&mut stream), (b'R', vec![0; 4]));
+        for _ in 0..6 {
+            assert_eq!(receive(&mut stream).0, b'S');
+        }
+        let (tag, key) = receive(&mut stream);
+        assert_eq!((tag, key.len()), (b'K', key_len));
+        assert_eq!(receive(&mut stream), (b'Z', b"I".to_vec()));
+        assert!(matches!(
+            &driver.opened.lock().unwrap()[before_startup..],
+            [Some(_)]
+        ));
+        assert_eq!(service.resource_counts().0, 1);
+        send(&mut stream, b'X', b"");
+        assert_tls_closed(&mut stream);
+        wait_for_connection_cleanup();
+    };
+
+    assert_healthy_startup(196608, 8);
+    for (case, leaf, has_intermediate, config, hostname) in [
+        ("untrusted CA", "leaf.pem", true, &untrusted, "localhost"),
+        ("wrong hostname", "leaf.pem", true, &trusted, "wrong.test"),
+        (
+            "missing intermediate",
+            "leaf.pem",
+            false,
+            &trusted,
+            "localhost",
+        ),
+        ("expired leaf", "expired.pem", true, &trusted, "localhost"),
+    ] {
+        certificates.install_chain(leaf, has_intermediate);
+        server.0.reload_tls(false).unwrap();
+        let before = driver.opened.lock().unwrap().len();
+        let (mut connection, mut socket) = begin_tls(addr, config, hostname);
+        assert_eq!(service.resource_counts().1, 1);
+        let error = loop {
+            assert!(connection.is_handshaking(), "{case}: handshake succeeded");
+            match connection.complete_io(&mut socket) {
+                Ok((read, written)) => assert_ne!((read, written), (0, 0), "{case}"),
+                Err(error) => break error,
+            }
+        };
+        let tls_error = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<rustls::Error>());
+        assert!(
+            matches!(
+                (case, tls_error),
+                (
+                    "untrusted CA" | "missing intermediate",
+                    Some(rustls::Error::InvalidCertificate(
+                        CertificateError::UnknownIssuer
+                    ))
+                ) | (
+                    "expired leaf",
+                    Some(rustls::Error::InvalidCertificate(
+                        CertificateError::Expired | CertificateError::ExpiredContext { .. }
+                    ))
+                ) | (
+                    "wrong hostname",
+                    Some(rustls::Error::InvalidCertificate(
+                        CertificateError::NotValidForName
+                            | CertificateError::NotValidForNameContext { .. }
+                    ))
+                )
+            ),
+            "{case}: unexpected certificate validation result: {error}"
+        );
+        match socket.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("{case}: expected the server to close the TCP stream, got {result:?}"),
+        }
+        wait_for_connection_cleanup();
+        assert_eq!(driver.opened.lock().unwrap().len(), before, "{case}");
+    }
+
+    certificates.install_chain("leaf.pem", true);
+    server.0.reload_tls(false).unwrap();
+    assert_healthy_startup(196610, 36);
+    server.0.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(addr).is_err());
+
+    let path = certificates.0.clone();
+    drop(certificates);
+    assert!(!path.exists(), "temporary TLS fixture was not removed");
 }
