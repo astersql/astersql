@@ -11299,6 +11299,39 @@ fn cat14_02() {
             })
             .collect()
     }
+    ok(
+        &mut socket,
+        "CREATE FUNCTION public.cat14_02_f(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
+    );
+    let definition = "SELECT proname,prolang,proargtypes,prorettype,prosrc FROM pg_proc WHERE proname='cat14_02_f'";
+    assert_eq!(
+        ok(&mut socket, definition)[1],
+        (
+            b'D',
+            row(&[
+                Some("cat14_02_f"),
+                Some("14"),
+                Some("23"),
+                Some("23"),
+                Some("SELECT $1")
+            ])
+        )
+    );
+    ok(&mut socket, "SELECT 1");
+    send(&mut socket,b'P',&[b"no_user_ddl\0".as_slice(),b"/* bounded capability */ CREATE OR REPLACE FUNCTION public.cat14_02_f(bigint) RETURNS bigint LANGUAGE SQL AS 'SELECT $1'\0",&0u16.to_be_bytes()].concat());
+    send(&mut socket, b'S', b"");
+    let error = until_ready(&mut socket);
+    assert!(
+        error
+            .iter()
+            .any(|m| m.0 == b'E' && m.1.windows(7).any(|w| w == b"C0A000\0")),
+        "{error:?}"
+    );
+    assert!(!error.iter().any(|m| m.0 == b'1'));
+    ok(&mut socket, "SELECT 'CREATE FUNCTION' AS literal");
+    ok(&mut socket, "DROP FUNCTION public.cat14_02_f(integer)");
+    let nonexistent = ok(&mut socket, definition);
+    assert!(!nonexistent.iter().any(|m| m.0 == b'D'));
     let sql = "SELECT oid,proname,pronamespace,proargtypes,prorettype,proacl FROM pg_catalog.pg_proc WHERE pronamespace=11 ORDER BY oid";
     let baseline = ok(&mut socket, sql);
     let types = vec![
@@ -11469,32 +11502,6 @@ fn cat14_02() {
         assert!(!error.iter().any(|m| m.0 == b'1'));
         ok(&mut socket, "SELECT 1");
     }
-    let ddl = query(
-        &mut socket,
-        "CREATE FUNCTION public.cat14_02_f(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
-    );
-    assert!(
-        ddl.iter()
-            .any(|m| m.0 == b'E' && m.1.windows(7).any(|w| w == b"C0A000\0")),
-        "{ddl:?}"
-    );
-    ok(&mut socket, "SELECT 1");
-    send(&mut socket,b'P',&[b"no_user_ddl\0".as_slice(),b"/* bounded capability */ CREATE OR REPLACE FUNCTION public.cat14_02_f(bigint) RETURNS bigint LANGUAGE SQL AS 'SELECT $1'\0",&0u16.to_be_bytes()].concat());
-    send(&mut socket, b'S', b"");
-    let error = until_ready(&mut socket);
-    assert!(
-        error
-            .iter()
-            .any(|m| m.0 == b'E' && m.1.windows(7).any(|w| w == b"C0A000\0")),
-        "{error:?}"
-    );
-    assert!(!error.iter().any(|m| m.0 == b'1'));
-    ok(&mut socket, "SELECT 'CREATE FUNCTION' AS literal");
-    let nonexistent = ok(
-        &mut socket,
-        "SELECT proname FROM pg_proc WHERE proname='cat14_02_f'",
-    );
-    assert!(!nonexistent.iter().any(|m| m.0 == b'D'));
     assert_eq!(
         query(&mut socket, "BEGIN").last(),
         Some(&(b'Z', vec![b'T']))
@@ -11705,7 +11712,7 @@ fn cat14_02() {
     assert!(!until_ready(&mut socket).iter().any(|m| m.0 == b'E'));
     send(&mut socket, b'X', b"");
     println!(
-        "cat14_02: five signatures; Q/extended text/binary/NULL/zero describe; language/type joins; cost/version Parse gates; DDL refusal; stable after unrelated DDL; cleanup"
+        "cat14_02: five signatures; Q/extended text/binary/NULL/zero describe; language/type joins; cost/version Parse gates; bounded DDL, unsupported replacement, and removal; stable after unrelated DDL; cleanup"
     );
 }
 
@@ -23276,6 +23283,21 @@ fn cat14_26() {
     send(&mut bootstrap, b'X', b"");
     let mut admin = connect("root");
     let mut reader = connect("cat14_26_reader");
+    ok(
+        &mut admin,
+        "CREATE FUNCTION public.cat14_26_f(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
+    );
+    let signature = "SELECT proargtypes,prorettype,pg_function_is_visible(oid) FROM pg_proc WHERE proname='cat14_26_f'";
+    check(&mut reader, signature, &[Some("23"), Some("23"), Some("t")]);
+    denied(
+        &mut admin,
+        "CREATE FUNCTION public.cat14_26_f(bigint) RETURNS bigint LANGUAGE SQL AS 'SELECT $1'",
+        "0A000",
+        b'I',
+    );
+    check(&mut reader, signature, &[Some("23"), Some("23"), Some("t")]);
+    ok(&mut admin, "DROP FUNCTION public.cat14_26_f(integer)");
+    assert!(data(&ok(&mut reader, signature)).is_empty());
     check(
         &mut reader,
         "SELECT session_user,current_user",
@@ -23372,20 +23394,6 @@ fn cat14_26() {
         &mut reader,
         &format!("SELECT pg_get_function_result({function_oid}::oid)"),
         &[Some("text")],
-    );
-    // Current user routine DDL must reject before publishing a fake signature.
-    for sql in [
-        "CREATE FUNCTION public.cat14_26_f(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
-        "CREATE FUNCTION public.cat14_26_f(bigint) RETURNS bigint LANGUAGE SQL AS 'SELECT $1'",
-    ] {
-        denied(&mut admin, sql, "0A000", b'I');
-    }
-    assert!(
-        data(&ok(
-            &mut reader,
-            "SELECT oid FROM pg_proc WHERE proname='cat14_26_f'"
-        ))
-        .is_empty()
     );
     ok(&mut reader, "BEGIN");
     denied(
@@ -24086,7 +24094,7 @@ fn cat14_26() {
         send(s, b'X', b"");
     }
     eprintln!(
-        "cat14_26: nonroot_authenticated_workers=2 visibility_binds=24 registered_function=1 path_refresh=1 execute_independent=1 unsupported_ddl=2 recovery=1 cleanup=1"
+        "cat14_26: nonroot_authenticated_workers=2 visibility_binds=24 registered_function=1 path_refresh=1 execute_independent=1 sql_function_lifecycle=1 unsupported_ddl=1 recovery=1 cleanup=1"
     );
 }
 

@@ -234,6 +234,14 @@ pg_shdescription 消费显式持久的数据库注释，classoid=1262；pg_descr
 
 pg_language 增加 lanowner/lanacl 投影。只有持久 internal 注册已知时，默认 ACL 才输出 aclitem[]/1034 的 SQL NULL；旧注册缺字段依旧 0A000，不用目录表 SELECT ACL 或调用者身份替代。无真实 tablespace 的 xmin 请求仍拒绝，不构造 pg_default/pg_global。其他既有角色/成员来源描述差异保留，不声称完整 PG 系统目录等价。
 
+## 持久 SQL 函数目录与定义反解（定义依赖解阻任务 6）
+
+`pg_proc` 与定义反解共享一次 `Execution` 的 namespace 快照。`pg_sql_function_definitions` 已按当前数据库筛选，目录直接投影持久 OID、所属命名空间、定义者、参数名和类型、返回类型、语言及原始 `prosrc`。`pg_language` 为 SQL 语言提供 PostgreSQL OID 14 和名称 `sql`。内建原语、类型输入身份和 extension 回调继续使用 `internal`。SQL 语言的 owner/ACL 需要独立持久事实。
+
+`pg_get_function_arguments` 和 `pg_get_function_identity_arguments` 渲染已存签名，`pg_get_function_result` 渲染已存结果类型。字符串体只在 `prosrc`，`pg_get_function_sqlbody` 返回 SQL NULL。反解权限仍由被调用的内省原语自身的 EXECUTE ACL 决定。新的 Bind 可看到创建、删除与重建后的定义，底表 SELECT 权限变化不影响定义读取。
+
+`cat61_functions` 回放冻结请求 60，逐字段验证 Q 与扩展协议、文本和二进制格式、SQL NULL 及 1255/1 和 1255/26 两个来源。旧的宽内建枚举涉及类型输入身份的反解与 ACL，当前仍有独立缺口。
+
 ## 2026-11-12 DataGrip namespace 版本类型发现
 
 `COLUMN_TYPES` 登记 xid/28 与对应数组身份 _xid/1011，供原始 pgJDBC OID 28 类型查询识别 DG-SCHEMA 的 state_number。类型输入身份分别为 50/750，scalar 长度4、by-value，数组元素28、长度-1、by-reference；这些常量逐项对照 PostgreSQL 18.4/18.6 实例。复用现有 pg_type 提供器、内建类型身份和既有 xid 结果编码，不新增 XID 分配、数组 codec 或事务路径。聚焦回归 `pg_datagrip_test::cat14_59` 同时覆盖原始类型发现与两条类型事实的文本/二进制结果。

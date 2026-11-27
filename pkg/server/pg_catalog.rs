@@ -170,6 +170,7 @@ struct MaterializedColumn {
 }
 type CteColumns = std::collections::HashMap<usize, Vec<MaterializedColumn>>;
 type CatalogRows = std::sync::Arc<Vec<Vec<Value>>>;
+type FunctionPrivilegeFacts = Vec<(String, String, astersql_session::runtime::PgDatabaseFact)>;
 
 // Shared across every CTE and subquery in one Execute. Provider rows, native
 // identity resolution and regclass conversions all use this single snapshot.
@@ -188,6 +189,7 @@ struct Execution<'a> {
     table_privileges: std::cell::RefCell<Option<TablePrivilegeSnapshot>>,
     role_facts: std::cell::RefCell<Option<Vec<astersql_session::runtime::PgRoleFact>>>,
     type_namespaces: std::cell::RefCell<Option<Vec<astersql_session::runtime::PgNamespaceFact>>>,
+    function_privileges: std::cell::RefCell<Option<FunctionPrivilegeFacts>>,
     session_identity: std::cell::RefCell<Option<(String, String)>>,
     pg_xid: std::cell::Cell<Option<u32>>,
     pg_age_reference: std::cell::Cell<Option<u32>>,
@@ -252,7 +254,9 @@ impl Execution<'_> {
             })
     }
 
-    fn type_namespaces(&self) -> ConnResult<Vec<astersql_session::runtime::PgNamespaceFact>> {
+    fn type_namespaces(
+        &self,
+    ) -> ConnResult<std::cell::Ref<'_, [astersql_session::runtime::PgNamespaceFact]>> {
         if self.type_namespaces.borrow().is_none() {
             *self.type_namespaces.borrow_mut() = Some(
                 self.context
@@ -261,7 +265,24 @@ impl Execution<'_> {
                     .unwrap_or_default(),
             );
         }
-        Ok(self.type_namespaces.borrow().as_ref().unwrap().clone())
+        Ok(std::cell::Ref::map(
+            self.type_namespaces.borrow(),
+            |facts| facts.as_deref().unwrap(),
+        ))
+    }
+
+    fn function_privileges(&self) -> ConnResult<std::cell::Ref<'_, FunctionPrivilegeFacts>> {
+        if self.function_privileges.borrow().is_none() {
+            let facts = astersql_session::runtime::pg_function_facts(
+                &self.type_namespaces()?,
+                &self.role_facts()?,
+            );
+            *self.function_privileges.borrow_mut() = Some(facts);
+        }
+        Ok(std::cell::Ref::map(
+            self.function_privileges.borrow(),
+            |facts| facts.as_ref().unwrap(),
+        ))
     }
 
     fn table_privileges(&self) -> ConnResult<std::cell::Ref<'_, TablePrivilegeSnapshot>> {
@@ -2765,6 +2786,7 @@ impl CatalogQuery {
             table_privileges: Default::default(),
             role_facts: Default::default(),
             type_namespaces: Default::default(),
+            function_privileges: Default::default(),
             session_identity: Default::default(),
             pg_xid: Default::default(),
             pg_age_reference: Default::default(),
@@ -4136,34 +4158,11 @@ impl CatalogQuery {
                 cancel,
             )?,
             "pg_proc" => {
-                let owners = context
-                    .pg_namespace_facts()
-                    .transpose()?
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find_map(|fact| fact.standard)
-                    .map(|standard| {
-                        let mut owners = standard.function_owners;
-                        if let Some(overrides) = snapshot
-                            .and_then(|snapshot| {
-                                snapshot.SchemaByName(&astersql_infoschema::CiString::new(database))
-                            })
-                            .and_then(|database| {
-                                standard.function_owner_overrides.get(&database.id)
-                            })
-                        {
-                            owners.extend(overrides);
-                        }
-                        owners
-                    })
-                    .unwrap_or_default();
-                let mut rows = function_rows();
                 let namespaces = execution.type_namespaces()?;
-                let owner = namespaces
-                    .iter()
-                    .find_map(|f| f.standard.as_ref())
-                    .map(|s| s.owner);
-                let template = &rows[0];
+                let standard = namespaces.iter().find_map(|f| f.standard.as_ref());
+                let owner = standard.map(|s| s.owner);
+                let mut rows = function_rows();
+                let template = rows[0].clone();
                 let inputs = TYPE_INPUT_FUNCTIONS
                     .iter()
                     .map(|function| {
@@ -4186,7 +4185,7 @@ impl CatalogQuery {
                     if rows.len() >= MAX_CATALOG_ROWS {
                         return Err(catalog_row_limit());
                     }
-                    let mut row = function_rows().remove(0);
+                    let mut row = template.clone();
                     row[0] = Value::Signed(function.oid);
                     row[1] = Value::Text(function.name.clone());
                     row[2] = Value::Signed(if function.namespace_name == "pg_catalog" {
@@ -4210,16 +4209,31 @@ impl CatalogQuery {
                     row[25] = Value::Signed(function.arguments.len() as i64);
                     rows.push(row);
                 }
-                rows.into_iter()
-                    .map(|mut row| {
-                        if let Value::Signed(oid) = row[0] {
-                            if let Some(owner) = owners.get(&oid) {
-                                row[19] = Value::Signed(*owner);
-                            }
+                if let Some(standard) = standard {
+                    for row in &mut rows {
+                        if let Value::Signed(oid) = row[0]
+                            && let Some(owner) = standard.function_owners.get(&oid)
+                        {
+                            row[19] = Value::Signed(*owner);
                         }
-                        row
-                    })
-                    .collect()
+                    }
+                }
+                let catalog_namespace = namespaces.iter().find(|n| n.name == "pg_catalog");
+                for function in astersql_session::runtime::pg_sql_function_definitions(&namespaces)
+                {
+                    check_catalog_cancel(cancel)?;
+                    if rows.len() >= MAX_CATALOG_ROWS {
+                        return Err(catalog_row_limit());
+                    }
+                    let namespace = if catalog_namespace.is_some_and(|n| n.id == function.namespace)
+                    {
+                        11
+                    } else {
+                        namespace_oid(function.namespace)?
+                    };
+                    rows.push(sql_function_row(template.clone(), function, namespace)?);
+                }
+                rows
             }
             // Native physical partitions are not independent SQL relations in
             // this adapter. There are no PG inheritance edges to those objects.
@@ -4452,20 +4466,29 @@ impl CatalogQuery {
                 })
                 .collect(),
             "pg_language" => {
-                let owner = context
-                    .pg_namespace_facts()
-                    .transpose()?
-                    .into_iter()
-                    .flatten()
-                    .find_map(|f| f.standard)
+                let namespaces = execution.type_namespaces()?;
+                let owner = namespaces
+                    .iter()
+                    .find_map(|f| f.standard.as_ref())
                     .and_then(|s| s.internal_language_owner);
-                vec![vec![
-                    Value::Signed(INTERNAL_LANGUAGE_OID),
-                    Value::Text("internal".into()),
-                    owner.map_or(Value::Null, Value::Signed),
-                    Value::Null,
-                    Value::Signed(i64::from(owner.is_some())),
-                ]]
+                vec![
+                    vec![
+                        Value::Signed(INTERNAL_LANGUAGE_OID),
+                        Value::Text("internal".into()),
+                        owner.map_or(Value::Null, Value::Signed),
+                        Value::Null,
+                        Value::Signed(i64::from(owner.is_some())),
+                    ],
+                    // The SQL language is registered by the DDL adapter. This
+                    // projection has no separate language owner or ACL fact.
+                    vec![
+                        Value::Signed(SQL_LANGUAGE_OID),
+                        Value::Text("sql".into()),
+                        Value::Null,
+                        Value::Null,
+                        Value::Signed(0),
+                    ],
+                ]
             }
             "pg_index" | "pg_indexes" | "pg_constraint" => index_constraint_rows(
                 name,
@@ -4876,7 +4899,7 @@ impl CatalogQuery {
                     && row[base + 4] != Value::Signed(1)
                 {
                     return Err(database_identity_unavailable(
-                        "internal language ACL registration is unavailable",
+                        "language ACL registration is unavailable",
                     ));
                 }
                 if let Some(relation) = self.relations().nth(slot / CATALOG_ROW_WIDTH) {
@@ -5153,11 +5176,7 @@ impl CatalogQuery {
                     && row[base] != Value::Null
                 {
                     // Only an actual proacl projection requires ACL provenance; identity lookups stay usable.
-                    let roles = execution.role_facts()?;
-                    let types = astersql_session::runtime::pg_function_facts(
-                        &execution.type_namespaces()?,
-                        &roles,
-                    );
+                    let types = execution.function_privileges()?;
                     let fact = &types
                         .iter()
                         .find(|(_, _, f)| row[base] == Value::Signed(f.id))
@@ -6590,10 +6609,7 @@ impl CatalogQuery {
                 | "pg_get_function_arg_default"
                 | "pg_get_function_result"
                 | "pg_get_function_sqlbody" => {
-                    let functions = astersql_session::runtime::pg_function_facts(
-                        &execution.type_namespaces()?,
-                        &execution.role_facts()?,
-                    );
+                    let namespaces = execution.type_namespaces()?;
                     let function_oid =
                         astersql_session::runtime::PG_INTROSPECTION_FUNCTION_IDENTITIES
                             .iter()
@@ -6601,9 +6617,9 @@ impl CatalogQuery {
                             .unwrap()
                             .0;
                     let allowed = astersql_session::runtime::pg_has_function_privilege(
-                        &functions,
+                        &execution.function_privileges()?,
                         &self.relation_path,
-                        &execution.type_namespaces()?,
+                        &namespaces,
                         &execution.role_facts()?,
                         &execution.session_identity()?.1,
                         &[Some(function_oid.to_string()), Some("EXECUTE".into())],
@@ -6628,11 +6644,46 @@ impl CatalogQuery {
                     let Value::Signed(oid) = value else {
                         unreachable!("validated function oid");
                     };
+                    let name = path.last().unwrap().as_str();
+                    if let Some(definition) =
+                        astersql_session::runtime::pg_sql_function_definitions(&namespaces)
+                            .find(|f| f.oid == oid)
+                    {
+                        let spec = &definition.spec;
+                        return match name {
+                            "pg_get_function_arguments" | "pg_get_function_identity_arguments" => {
+                                let ty = format_column_type(spec.argument_type.into(), None)?;
+                                Ok(Value::Text(match &spec.argument_name {
+                                    Some(name) => {
+                                        // PostgreSQL's deparser quotes '$' even though
+                                        // it can appear in an unquoted identifier.
+                                        let name = if name.contains('$') {
+                                            format!("\"{}\"", name.replace('"', "\"\""))
+                                        } else {
+                                            crate::pg_oid::quoted(name)
+                                        };
+                                        format!("{name} {ty}")
+                                    }
+                                    None => ty,
+                                }))
+                            }
+                            "pg_get_function_result" => Ok(Value::Text(format_column_type(
+                                spec.return_type.into(),
+                                None,
+                            )?)),
+                            "pg_get_function_arg_default" => {
+                                evaluate(&args[1])?;
+                                Ok(Value::Null)
+                            }
+                            // LANGUAGE SQL string bodies are stored in prosrc.
+                            _ => Ok(Value::Null),
+                        };
+                    }
                     let function = FUNCTION_INTROSPECTION
                         .iter()
                         .find(|function| function.oid == oid)
                         .ok_or(ConnError::UnsupportedCommand(0))?;
-                    match path.last().unwrap().as_str() {
+                    match name {
                         "pg_get_function_arguments" | "pg_get_function_identity_arguments" => {
                             Value::Text(function.arguments.into())
                         }
@@ -8383,6 +8434,7 @@ fn sequence_dependency_rows(
 // programs are unsupported (session/runtime/system_query.rs). No user routine
 // is invented in public. Synthetic OIDs stay below pg_oid's native range.
 const INTERNAL_LANGUAGE_OID: i64 = 12;
+const SQL_LANGUAGE_OID: i64 = 14;
 struct IntrospectionFunction {
     oid: i64,
     name: &'static str,
@@ -8576,6 +8628,42 @@ fn function_rows() -> Vec<Vec<Value>> {
             ]
         })
         .collect()
+}
+
+fn sql_function_row(
+    mut row: Vec<Value>,
+    function: &astersql_session::runtime::PgSqlFunctionDefinition,
+    namespace: i64,
+) -> ConnResult<Vec<Value>> {
+    use astersql_types::pg_array::{PgArray, PgArrayElement};
+
+    let spec = &function.spec;
+    row[0] = Value::Signed(function.oid);
+    row[1] = Value::Text(function.name.clone());
+    row[2] = Value::Signed(namespace);
+    row[4] = match spec.language.as_str() {
+        "sql" => Value::Signed(SQL_LANGUAGE_OID),
+        _ => return Err(ConnError::UnsupportedCommand(0)),
+    };
+    row[5] = Value::Text(spec.source.clone());
+    if let Some(name) = &spec.argument_name {
+        let names = PgArray::new(
+            25,
+            -1,
+            vec![1],
+            vec![1],
+            vec![Some(PgArrayElement::Text(name.clone()))],
+        )
+        .and_then(|array| array.to_text(b','))
+        .map_err(|error| ConnError::Session(error.to_string()))?;
+        row[6] = Value::Text(names);
+    }
+    row[8] = Value::Text(spec.argument_type.to_string());
+    row[12] = Value::Signed(spec.return_type.into());
+    row[14] = Value::Text("v".into());
+    row[16] = Value::Text(spec.security_definer.to_string());
+    row[19] = Value::Signed(function.owner);
+    Ok(row)
 }
 
 // Optional arrays retain their PG element type even without native FDW options.

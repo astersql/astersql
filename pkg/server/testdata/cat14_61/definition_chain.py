@@ -207,19 +207,54 @@ def sequence(replay, owner, reader_role, cleanup, reference):
                     CREATE_SEQUENCE, SEQUENCE_OPTIONS)
 
 
-def functions(replay, owner, _reader_role, _cleanup):
+def functions(replay, owner, reader_role, cleanup):
     lib = replay.lib
+    ddl = lib['ddl']
+    create(cleanup, lib, owner, 'CREATE TABLE public.cat61_function_table (id integer)',
+           'DROP TABLE public.cat61_function_table')
+    ddl(owner, 'INSERT INTO public.cat61_function_table VALUES (7)')
+    select = 'SELECT id FROM public.cat61_function_table'
     with replay.prepare(60):
         replay.rows(60, [])
-        with ExitStack() as routine:
-            create(routine, lib, owner, CREATE_FUNCTION, 'DROP FUNCTION public.cat61_add(integer)')
-            oid = checked_oid(replay.scalar(
-                "SELECT oid FROM pg_catalog.pg_proc WHERE proname='cat61_add' "
-                f"AND pronamespace={replay.namespace}"
-            ))
-            replay.rows(60, [[oid, b'a integer', b'integer', None, b'SELECT a + 1']])
-            replay.boundaries(60)
-        replay.rows(60, [])
+        assert replay.query(
+            'SELECT pg_get_function_arguments(NULL::oid), pg_get_function_result(NULL::oid), '
+            'pg_get_function_sqlbody(NULL::oid) FROM pg_catalog.pg_language WHERE oid=14'
+        ) == [[None, None, None]]
+        previous_oid = None
+        for statement, arguments, argument_names, source in (
+            (CREATE_FUNCTION, b'a integer', b'{a}', b'SELECT a + 1'),
+            ("CREATE FUNCTION public.cat61_add(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1 + 2'",
+             b'integer', None, b'SELECT $1 + 2'),
+            ('CREATE FUNCTION public.cat61_add("a$" integer) '
+             "RETURNS integer LANGUAGE SQL AS 'SELECT $1 + 3'",
+             b'"a$" integer', b'{a$}', b'SELECT $1 + 3'),
+        ):
+            with ExitStack() as routine:
+                create(routine, lib, owner, statement, 'DROP FUNCTION public.cat61_add(integer)')
+                observed = replay.execute(60, replay.namespace)[1]
+                assert len(observed) == 1, ('frozen request 60 after CREATE FUNCTION', observed)
+                oid = checked_oid(observed[0][0])
+                assert oid != previous_oid
+                assert replay.query(
+                    "SELECT p.oid, p.prolang, l.lanname, pg_get_userbyid(p.proowner), "
+                    "p.proargtypes, p.prorettype, p.pronargs, p.pronargdefaults, "
+                    "p.proargnames, pg_get_function_identity_arguments(p.oid), "
+                    "pg_get_function_arg_default(p.oid, 1), pg_function_is_visible(p.oid) "
+                    "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON p.prolang=l.oid "
+                    f"WHERE p.pronamespace={replay.namespace} AND p.proname='cat61_add'"
+                ) == [[oid, b'14', b'sql', b'cat61_functions_owner', b'23', b'23',
+                       b'1', b'0', argument_names, arguments, None, b't']]
+                rows = [[oid, arguments, b'integer', None, source]]
+                ddl(owner, f'GRANT SELECT ON TABLE public.cat61_function_table TO {reader_role}')
+                assert replay.query(select) == [[b'7']]
+                replay.rows(60, rows)
+                ddl(owner, f'REVOKE SELECT ON TABLE public.cat61_function_table FROM {reader_role}')
+                replay.query(select, expected=lib['FATAL_ERROR'], code='42501')
+                replay.rows(60, rows)
+                if previous_oid is None:
+                    replay.boundaries(60)
+                previous_oid = oid
+            replay.rows(60, [])
 
 
 def workflow(lib, endpoint, bootstrap, case, frozen, common, precreated_view_owner=False, *, reference=False):
