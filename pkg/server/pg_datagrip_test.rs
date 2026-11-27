@@ -3,6 +3,92 @@ use crate::conn::{CancellationToken, SessionDriver, TiDBContext, Value};
 use crate::pg_catalog::CatalogQuery;
 use crate::runtime::{BootstrapAuthMode, ConcreteSessionDriver};
 
+fn run_cat61(case: &str) {
+    use crate::pg_conn::PgService;
+    use crate::runtime::CanonicalConnectionDomain;
+    use astersql_session::runtime::PgRoleCommand;
+    use std::sync::Arc;
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let view_owner = matches!(case, "view_own" | "all");
+    if view_owner {
+        native
+            .pg_role_command(&PgRoleCommand::Create {
+                name: "cat61_view_own_owner".into(),
+                can_login: true,
+            })
+            .unwrap();
+        // The bound-view binder checks the native SELECT privilege for the
+        // owner. Reader grants and revocations use the PostgreSQL ACL path.
+        native
+            .execute("GRANT SELECT ON cat61_view_own.* TO 'cat61_view_own_owner'@'%'")
+            .unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let mut replay = std::process::Command::new("python3");
+    replay
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/cat14_61/definition_chain.py"
+        ))
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &address.port().to_string(),
+            "--case",
+            case,
+        ]);
+    if view_owner {
+        replay.arg("--precreated-view-owner");
+    }
+    let result = replay.status();
+    service.close();
+    let cleanup = view_owner.then(|| {
+        native.pg_role_command(&PgRoleCommand::Drop {
+            name: "cat61_view_own_owner".into(),
+        })
+    });
+    domain.close();
+    if let Some(cleanup) = cleanup {
+        cleanup.unwrap();
+    }
+    assert!(std::net::TcpStream::connect(address).is_err());
+    let status = result.expect("run cat14_61 protocol replay");
+    assert!(status.success(), "cat14_61 {case} exited with {status}");
+}
+
+#[test]
+fn cat61_view_own() {
+    run_cat61("view_own");
+}
+
+#[test]
+fn cat61_sequence() {
+    run_cat61("sequence");
+}
+
+#[test]
+fn cat61_functions() {
+    run_cat61("functions");
+}
+
+#[test]
+fn cat14_61() {
+    run_cat61("all");
+}
+
 #[test]
 fn cat14_60() {
     use crate::pg_conn::PgService;
