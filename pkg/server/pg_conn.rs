@@ -218,21 +218,24 @@ impl PgService {
         secure: bool,
         tls_config: Option<&Arc<rustls::ServerConfig>>,
     ) -> io::Result<()> {
-        // One negotiation request per mechanism; repeated negotiation cannot
-        // keep an unauthenticated worker alive indefinitely.
+        // Each plaintext probe is allowed once. A refused GSS probe may be
+        // followed by SSL, but TLS ends encryption negotiation.
         let mut ssl = false;
         let mut gss = false;
         let startup = loop {
             let packet = read_initial(socket)?;
             let code = u32::from_be_bytes(packet[4..8].try_into().unwrap());
             match code {
-                SSL_REQUEST | GSS_REQUEST if packet.len() == 8 => {
+                SSL_REQUEST | GSS_REQUEST => {
+                    if socket.tls_state().is_some() {
+                        return Err(invalid("encryption request inside TLS"));
+                    }
                     let seen = if code == SSL_REQUEST {
                         &mut ssl
                     } else {
                         &mut gss
                     };
-                    if *seen || socket.tls_state().is_some() {
+                    if *seen {
                         return Err(invalid("repeated encryption request"));
                     }
                     *seen = true;
@@ -1210,15 +1213,20 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 fn read_initial(socket: &mut PgTransport) -> io::Result<Vec<u8>> {
-    let mut header = [0; 4];
-    socket.read_exact(&mut header)?;
-    let len = u32::from_be_bytes(header) as usize;
-    if !(8..=MAX_STARTUP_LENGTH).contains(&len) {
+    let mut header = [0; 8];
+    socket.read_exact(&mut header[..4])?;
+    let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+    if !(header.len()..=MAX_STARTUP_LENGTH).contains(&len) {
         return Err(invalid("invalid startup length"));
     }
+    socket.read_exact(&mut header[4..])?;
+    let code = u32::from_be_bytes(header[4..].try_into().unwrap());
+    if matches!(code, SSL_REQUEST | GSS_REQUEST) && len != header.len() {
+        return Err(invalid("invalid encryption request length"));
+    }
     let mut packet = vec![0; len];
-    packet[..4].copy_from_slice(&header);
-    socket.read_exact(&mut packet[4..])?;
+    packet[..header.len()].copy_from_slice(&header);
+    socket.read_exact(&mut packet[header.len()..])?;
     Ok(packet)
 }
 pub(crate) fn read_message(socket: &mut PgTransport) -> io::Result<(u8, Vec<u8>)> {

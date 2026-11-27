@@ -5,8 +5,8 @@ use crate::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 use astersql_parser_ast::SqlDialect;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -259,14 +259,17 @@ fn connect(addr: SocketAddr) -> TcpStream {
 }
 
 fn request_tls(socket: &mut TcpStream) {
-    socket.write_all(b"\0\0\0\x08\x04\xd2\x16\x2f").unwrap();
+    socket.write_all(SSL_REQUEST_FRAME).unwrap();
+    expect_negotiation_byte(socket, b'S');
+}
+
+const SSL_REQUEST_FRAME: &[u8; 8] = b"\0\0\0\x08\x04\xd2\x16\x2f";
+const GSS_REQUEST_FRAME: &[u8; 8] = b"\0\0\0\x08\x04\xd2\x16\x30";
+
+fn expect_negotiation_byte(socket: &mut TcpStream, expected: u8) {
     let mut response = [0];
     socket.read_exact(&mut response).unwrap();
-    assert_eq!(
-        response,
-        [b'S'],
-        "configured PostgreSQL listener must accept SSLRequest"
-    );
+    assert_eq!(response, [expected], "unexpected encryption response");
 }
 
 fn startup(version: u32, user: &str) -> Vec<u8> {
@@ -302,7 +305,14 @@ fn tls_connect(
     addr: SocketAddr,
     config: &Arc<ClientConfig>,
 ) -> StreamOwned<ClientConnection, TcpStream> {
-    let (mut connection, mut socket) = begin_tls(addr, config, "localhost");
+    let (connection, socket) = begin_tls(addr, config, "localhost");
+    complete_tls(connection, socket)
+}
+
+fn complete_tls(
+    mut connection: ClientConnection,
+    mut socket: TcpStream,
+) -> StreamOwned<ClientConnection, TcpStream> {
     while connection.is_handshaking() {
         connection.complete_io(&mut socket).unwrap();
     }
@@ -321,6 +331,7 @@ fn begin_tls(
     (connection, socket)
 }
 
+#[track_caller]
 fn assert_error(stream: &mut impl Read, state: &[u8]) {
     let (tag, body) = receive(stream);
     assert_eq!(tag, b'E');
@@ -386,6 +397,160 @@ fn start_server(config: ServerConfig) -> (RunningServer, Arc<ObservedDriver>) {
         .unwrap();
     server.0.run(Arc::new(ListenerDriver)).unwrap();
     (server, driver)
+}
+
+#[test]
+fn pg15_tls_negotiation() {
+    let certificates = CertificateDirectory::self_signed();
+    let cert = certificates.0.join("cert.pem");
+    let key = certificates.0.join("key.pem");
+    let client = client_config(&cert);
+    let config = listener_config(&cert, &key);
+    let (server, driver) = start_server(config.clone());
+    let addr = server.0.postgres_listener_addr().unwrap();
+    let service = server.0.postgres_service_for_test();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    let wait_for_socket_cleanup = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.resource_counts().1 != 0 {
+            assert!(Instant::now() < deadline, "PG socket cleanup timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(service.resource_counts().0, 0);
+    };
+
+    for packet in [&SSL_REQUEST_FRAME[..3], &SSL_REQUEST_FRAME[..7]] {
+        let mut socket = connect(addr);
+        socket.write_all(packet).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+        assert_error(&mut socket, b"C08P01");
+        wait_for_socket_cleanup();
+    }
+    let mut socket = connect(addr);
+    socket.write_all(GSS_REQUEST_FRAME).unwrap();
+    expect_negotiation_byte(&mut socket, b'N');
+    socket.write_all(GSS_REQUEST_FRAME).unwrap();
+    assert_error(&mut socket, b"C08P01");
+    wait_for_socket_cleanup();
+
+    for request in [SSL_REQUEST_FRAME, GSS_REQUEST_FRAME] {
+        let mut stream = tls_connect(addr, &client);
+        stream.write_all(request).unwrap();
+        assert_error(&mut stream, b"C08P01");
+        wait_for_socket_cleanup();
+    }
+
+    let mut socket = connect(addr);
+    let mut connection =
+        ClientConnection::new(client.clone(), ServerName::try_from("localhost").unwrap()).unwrap();
+    assert!(connection.write_tls(&mut socket).unwrap() > 0);
+    // A direct ClientHello cannot advance the connection into the TLS phase.
+    let (tag, body) = receive(&mut socket);
+    assert_eq!(tag, b'E');
+    assert!(
+        body.split(|byte| *byte == 0)
+            .any(|field| field == b"C08P01")
+    );
+    match socket.read(&mut [0]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("expected closure after direct ClientHello, got {result:?}"),
+    }
+    wait_for_socket_cleanup();
+
+    for length in [7u32, (crate::pg_protocol::MAX_STARTUP_LENGTH + 1) as u32] {
+        let mut socket = connect(addr);
+        socket.write_all(&length.to_be_bytes()).unwrap();
+        assert_error(&mut socket, b"C08P01");
+        wait_for_socket_cleanup();
+    }
+    for request in [SSL_REQUEST_FRAME, GSS_REQUEST_FRAME] {
+        let mut socket = connect(addr);
+        let mut frame = *request;
+        frame[..4].copy_from_slice(&9u32.to_be_bytes());
+        socket.write_all(&[&frame[..], b"\0"].concat()).unwrap();
+        assert_error(&mut socket, b"C08P01");
+        wait_for_socket_cleanup();
+
+        let mut socket = connect(addr);
+        // Once the special request code arrives, no payload is needed to
+        // reject this length. Keep the write half open to prove it.
+        socket.write_all(&frame).unwrap();
+        assert_error(&mut socket, b"C08P01");
+        wait_for_socket_cleanup();
+    }
+    assert!(driver.opened.lock().unwrap().is_empty());
+
+    let (plain, plain_driver) = start_server(ServerConfig {
+        sql_tls_certificate: None,
+        sql_tls_key: None,
+        ..config
+    });
+    let plain_service = plain.0.postgres_service_for_test();
+    let mut socket = connect(plain.0.postgres_listener_addr().unwrap());
+    socket.write_all(SSL_REQUEST_FRAME).unwrap();
+    expect_negotiation_byte(&mut socket, b'N');
+    socket.write_all(SSL_REQUEST_FRAME).unwrap();
+    assert_error(&mut socket, b"C08P01");
+    assert!(plain_driver.opened.lock().unwrap().is_empty());
+    plain.0.close();
+    assert_eq!(plain_service.resource_counts(), (0, 0, 0));
+
+    for after_gss in [false, true] {
+        let mut socket = connect(addr);
+        if after_gss {
+            socket.write_all(GSS_REQUEST_FRAME).unwrap();
+            expect_negotiation_byte(&mut socket, b'N');
+        }
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        for fragment in [&SSL_REQUEST_FRAME[..3], &SSL_REQUEST_FRAME[3..7]] {
+            socket.write_all(fragment).unwrap();
+            let error = socket.read(&mut [0]).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ));
+        }
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket.write_all(&SSL_REQUEST_FRAME[7..]).unwrap();
+        expect_negotiation_byte(&mut socket, b'S');
+        let connection =
+            ClientConnection::new(client.clone(), ServerName::try_from("localhost").unwrap())
+                .unwrap();
+        let mut stream = complete_tls(connection, socket);
+        let before = driver.opened.lock().unwrap().len();
+        assert_eq!(service.resource_counts().0, 0);
+        stream.write_all(&startup(196610, "root")).unwrap();
+        assert_eq!(receive(&mut stream), (b'R', vec![0; 4]));
+        for _ in 0..6 {
+            assert_eq!(receive(&mut stream).0, b'S');
+        }
+        assert_eq!(receive(&mut stream).0, b'K');
+        assert_eq!(receive(&mut stream), (b'Z', b"I".to_vec()));
+        assert!(matches!(
+            &driver.opened.lock().unwrap()[before..],
+            [Some(_)]
+        ));
+        assert_eq!(service.resource_counts().0, 1);
+        send(&mut stream, b'Q', b"SELECT 1\0");
+        assert_eq!(receive(&mut stream).0, b'T');
+        assert_eq!(receive(&mut stream), (b'D', vec![0, 1, 0, 0, 0, 1, b'1']));
+        assert_eq!(receive(&mut stream), (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(receive(&mut stream), (b'Z', b"I".to_vec()));
+        send(&mut stream, b'X', b"");
+        assert_tls_closed(&mut stream);
+        wait_for_socket_cleanup();
+    }
+    server.0.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(addr).is_err());
+    let path = certificates.0.clone();
+    drop(certificates);
+    assert!(!path.exists(), "temporary TLS fixture was not removed");
 }
 
 #[test]
