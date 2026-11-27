@@ -1,12 +1,13 @@
 // Copyright 2026 AsterSQL.
 use crate::conn::{ConnResult, SessionDriver, TiDBContext, TlsState};
+use crate::pg_conn::PgService;
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
 use crate::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 use astersql_parser_ast::SqlDialect;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -377,26 +378,29 @@ fn listener_config(cert: &Path, key: &Path) -> ServerConfig {
 }
 
 fn start_server(config: ServerConfig) -> (RunningServer, Arc<ObservedDriver>) {
-    let (domain, native) =
-        astersql_session::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
-    native.execute("CREATE DATABASE test").unwrap();
-    let driver = Arc::new(ObservedDriver {
-        inner: ConcreteSessionDriver::new_for_test(
-            domain.clone(),
-            BootstrapAuthMode::InsecureRootOnly,
-        ),
-        opened: Mutex::new(Vec::new()),
-    });
+    let (driver, domain) = observed_runtime(BootstrapAuthMode::InsecureRootOnly);
     let server = RunningServer(Server::new_test(config, Arc::new(ListenerDriver)));
     server
         .0
-        .set_connection_runtime(
-            driver.clone(),
-            Arc::new(CanonicalConnectionDomain::new(domain)),
-        )
+        .set_connection_runtime(driver.clone(), domain)
         .unwrap();
     server.0.run(Arc::new(ListenerDriver)).unwrap();
     (server, driver)
+}
+
+fn observed_runtime(
+    auth_mode: BootstrapAuthMode,
+) -> (Arc<ObservedDriver>, Arc<CanonicalConnectionDomain>) {
+    let (domain, native) =
+        astersql_session::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+    native
+        .execute("CREATE DATABASE IF NOT EXISTS test")
+        .unwrap();
+    let driver = Arc::new(ObservedDriver {
+        inner: ConcreteSessionDriver::new_for_test(domain.clone(), auth_mode),
+        opened: Mutex::new(Vec::new()),
+    });
+    (driver, Arc::new(CanonicalConnectionDomain::new(domain)))
 }
 
 #[test]
@@ -548,6 +552,120 @@ fn pg15_tls_negotiation() {
     server.0.close();
     assert_eq!(service.resource_counts(), (0, 0, 0));
     assert!(TcpStream::connect(addr).is_err());
+    let path = certificates.0.clone();
+    drop(certificates);
+    assert!(!path.exists(), "temporary TLS fixture was not removed");
+}
+
+#[test]
+fn pg15_tls_no_downgrade() {
+    struct RunningPg(Arc<PgService>);
+
+    impl Drop for RunningPg {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    let certificates = CertificateDirectory::self_signed();
+    let cert = certificates.0.join("cert.pem");
+    let key = certificates.0.join("key.pem");
+    let client = client_config(&cert);
+    let tls = Server::new_test(listener_config(&cert, &key), Arc::new(ListenerDriver))
+        .sql_tls_config()
+        .unwrap();
+    let start = |tls_config: Option<Arc<rustls::ServerConfig>>, auth_mode| {
+        let (driver, domain) = observed_runtime(auth_mode);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service =
+            PgService::start_with_tls(listener, driver.clone(), domain, true, move || {
+                tls_config.clone()
+            })
+            .unwrap();
+        assert_eq!(service.resource_counts(), (0, 0, 0));
+        (RunningPg(service), driver, addr)
+    };
+    let assert_idle = |service: &PgService| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.resource_counts().1 != 0 {
+            assert!(Instant::now() < deadline, "PG socket cleanup timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(service.resource_counts().0, 0, "cancel registry");
+    };
+
+    let (without_tls, driver, addr) = start(None, BootstrapAuthMode::InsecureRootOnly);
+    let mut socket = connect(addr);
+    socket.write_all(SSL_REQUEST_FRAME).unwrap();
+    expect_negotiation_byte(&mut socket, b'N');
+    socket.write_all(&startup(196610, "root")).unwrap();
+    assert_error(&mut socket, b"C08004");
+    assert_idle(&without_tls.0);
+    assert!(driver.opened.lock().unwrap().is_empty());
+    without_tls.0.close();
+    assert_eq!(without_tls.0.resource_counts(), (0, 0, 0));
+
+    // Deliberately configure the real driver to accept the isolated development
+    // account so a transport bypass would open a session and could admit root.
+    let (with_tls, driver, addr) = start(Some(tls.clone()), BootstrapAuthMode::InsecureRootOnly);
+    let mut socket = connect(addr);
+    socket.write_all(&startup(196610, "root")).unwrap();
+    assert_error(&mut socket, b"C08004");
+    assert_idle(&with_tls.0);
+    assert!(driver.opened.lock().unwrap().is_empty());
+
+    let mut socket = connect(addr);
+    request_tls(&mut socket);
+    socket.write_all(&startup(196610, "root")).unwrap();
+    let mut response = Vec::new();
+    if let Err(error) = socket.read_to_end(&mut response) {
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+    if !response.is_empty() {
+        // A failed handshake may send a fatal TLS alert, followed by closure.
+        // Any PostgreSQL frame before or after that alert would be a downgrade.
+        assert_eq!(response.len(), 7);
+        assert_eq!(response[0], 21);
+        assert_eq!(&response[3..6], &[0, 2, 2]);
+    }
+    assert_idle(&with_tls.0);
+    assert!(driver.opened.lock().unwrap().is_empty());
+
+    let mut stream = tls_connect(addr, &client);
+    assert!(driver.opened.lock().unwrap().is_empty());
+    stream.write_all(&startup(196610, "root")).unwrap();
+    assert_eq!(receive(&mut stream), (b'R', vec![0; 4]));
+    for _ in 0..6 {
+        assert_eq!(receive(&mut stream).0, b'S');
+    }
+    let (tag, key) = receive(&mut stream);
+    assert_eq!((tag, key.len()), (b'K', 36));
+    assert_eq!(receive(&mut stream), (b'Z', b"I".to_vec()));
+    assert!(matches!(&driver.opened.lock().unwrap()[..], [Some(_)]));
+    assert_eq!(with_tls.0.resource_counts().0, 1);
+    send(&mut stream, b'Q', b"SELECT 1\0");
+    assert_eq!(receive(&mut stream).0, b'T');
+    assert_eq!(receive(&mut stream), (b'D', vec![0, 1, 0, 0, 0, 1, b'1']));
+    assert_eq!(receive(&mut stream), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(receive(&mut stream), (b'Z', b"I".to_vec()));
+    send(&mut stream, b'X', b"");
+    assert_tls_closed(&mut stream);
+    assert_idle(&with_tls.0);
+    with_tls.0.close();
+    assert_eq!(with_tls.0.resource_counts(), (0, 0, 0));
+
+    let (secure, driver, addr) = start(Some(tls), BootstrapAuthMode::SecureUnsupported);
+    let mut stream = tls_connect(addr, &client);
+    assert!(driver.opened.lock().unwrap().is_empty());
+    stream.write_all(&startup(196610, "root")).unwrap();
+    assert_error(&mut stream, b"C28P01");
+    assert!(matches!(&driver.opened.lock().unwrap()[..], [Some(_)]));
+    assert_idle(&secure.0);
+    secure.0.close();
+    assert_eq!(secure.0.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(addr).is_err());
+
     let path = certificates.0.clone();
     drop(certificates);
     assert!(!path.exists(), "temporary TLS fixture was not removed");
