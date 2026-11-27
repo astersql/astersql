@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import runpy
 import signal
+import socket
 import struct
 
 HERE = Path(__file__).resolve().parent
@@ -39,6 +40,7 @@ class Replay:
         if 35 in self.fields:
             assert self.fields[35][-1] == ('owner', 19, 64, -1, 0, 0, 0)
         self.common = common
+        self.default_bind_checked = set()
         self.namespace = int(self.scalar("SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='public'"))
         assert 0 < self.namespace < MAX_OID
 
@@ -66,6 +68,35 @@ class Replay:
         sql = self.common['simple'](self.requests[n]['sql'], [value])
         return self.lib['query'](self.reader, sql, **kwargs)
 
+    def check_default_bind(self, n, row_count):
+        # PQexecPrepared sends an explicit result format. Send the captured
+        # empty format list over the already authenticated test connection.
+        parameter = struct.pack('!q', self.namespace)
+        bind = b'\0' + f'frozen{n}'.encode() + b'\0'
+        bind += struct.pack('!hhhi', 1, 1, 1, len(parameter)) + parameter + b'\0\0'
+        frames = ((b'B', bind), (b'D', b'P\0'), (b'E', b'\0' + struct.pack('!i', 0)), (b'S', b''))
+        fd = self.lib['api']('PQsocket', self.lib['i'], self.lib['p'])(self.reader)
+        with socket.socket(fileno=os.dup(fd)) as wire, wire.makefile('rb') as response:
+            wire.settimeout(15)
+            wire.sendall(b''.join(tag + struct.pack('!I', len(body) + 4) + body
+                                  for tag, body in frames))
+            received = []
+            while True:
+                tag = response.read(1)
+                assert tag, 'unexpected DataGrip replay EOF'
+                size, = struct.unpack('!I', response.read(4))
+                body = response.read(size - 4)
+                assert len(body) == size - 4
+                received.append((tag, body))
+                if tag == b'Z':
+                    break
+        self.lib['record'](operation='frozen default Bind', request=n, param_formats=[1],
+                           params_hex=[parameter.hex()], result_formats=[],
+                           response=[(tag.decode(), body.hex()) for tag, body in received])
+        assert [tag for tag, _ in received] == [b'2', b'T', *([b'D'] * row_count), b'C', b'Z'], received
+        assert received[-2:] == [(b'C', f'SELECT {row_count}\0'.encode()), (b'Z', b'I')]
+        return [body for _, body in received[1:-2]]
+
     def rows(self, n, expected, value=CURRENT_NAMESPACE, *, normalize=None):
         if value is CURRENT_NAMESPACE:
             value = self.namespace
@@ -77,6 +108,27 @@ class Replay:
             assert observed == wanted, (n, observed, wanted)
 
         check(self.simple(n, value), fields, expected)
+        if expected and n not in self.default_bind_checked and value == self.namespace:
+            description = struct.pack('!h', len(fields)) + b''.join(
+                name.encode() + b'\0' + struct.pack('!IhIhih', table, col, oid, size, mod, fmt)
+                for name, oid, size, mod, table, col, fmt in fields)
+            raw_description, *raw_rows = self.check_default_bind(n, len(expected))
+            assert raw_description == description, (n, raw_description, description)
+            observed = []
+            for raw in raw_rows:
+                count, = struct.unpack_from('!h', raw)
+                assert count == len(fields)
+                offset = 2
+                row = []
+                for _ in fields:
+                    length, = struct.unpack_from('!i', raw, offset)
+                    offset += 4
+                    row.append(None if length == -1 else raw[offset:offset + length])
+                    offset += max(0, length)
+                assert offset == len(raw)
+                observed.append(row)
+            assert (normalize(observed) if normalize else observed) == expected, (n, observed, expected)
+            self.default_bind_checked.add(n)
         for fmt in (0, 1):
             described = [(*field[:-1], fmt) for field in fields]
             rows = expected
@@ -221,14 +273,14 @@ def functions(replay, owner, reader_role, cleanup):
             'pg_get_function_sqlbody(NULL::oid) FROM pg_catalog.pg_language WHERE oid=14'
         ) == [[None, None, None]]
         previous_oid = None
-        for statement, arguments, argument_names, source in (
+        for increment, (statement, arguments, argument_names, source) in enumerate((
             (CREATE_FUNCTION, b'a integer', b'{a}', b'SELECT a + 1'),
             ("CREATE FUNCTION public.cat61_add(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1 + 2'",
              b'integer', None, b'SELECT $1 + 2'),
             ('CREATE FUNCTION public.cat61_add("a$" integer) '
              "RETURNS integer LANGUAGE SQL AS 'SELECT $1 + 3'",
              b'"a$" integer', b'{a$}', b'SELECT $1 + 3'),
-        ):
+        ), start=1):
             with ExitStack() as routine:
                 create(routine, lib, owner, statement, 'DROP FUNCTION public.cat61_add(integer)')
                 observed = replay.execute(60, replay.namespace)[1]
@@ -244,6 +296,9 @@ def functions(replay, owner, reader_role, cleanup):
                     f"WHERE p.pronamespace={replay.namespace} AND p.proname='cat61_add'"
                 ) == [[oid, b'14', b'sql', b'cat61_functions_owner', b'23', b'23',
                        b'1', b'0', argument_names, arguments, None, b't']]
+                assert replay.query(
+                    'SELECT public.cat61_add(7), public.cat61_add(NULL::integer)'
+                ) == [[str(7 + increment).encode(), None]]
                 rows = [[oid, arguments, b'integer', None, source]]
                 ddl(owner, f'GRANT SELECT ON TABLE public.cat61_function_table TO {reader_role}')
                 assert replay.query(select) == [[b'7']]
@@ -284,6 +339,7 @@ def workflow(lib, endpoint, bootstrap, case, frozen, common, precreated_view_own
             else:
                 {'view_own': view_own, 'functions': functions}[case](
                     replay, writer, reader, objects)
+            assert replay.default_bind_checked == set(CASE_REQUESTS[case])
     lib['record'](case=case, passed=True, cleanup='objects, connections, database and case-created roles')
 
 
