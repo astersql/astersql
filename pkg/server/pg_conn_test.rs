@@ -386,6 +386,238 @@ fn pg15_scram_identity() {
     assert!(!certificate_path.exists());
 }
 
+#[test]
+fn pg15_scram_authorization() {
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::{
+        ConcreteSession, CreateAnalyzeSession, PgDatabaseCommand, PgSchemaCommand,
+    };
+
+    const QUERY: &[u8] = b"SELECT id FROM public.auth_probe\0";
+    let (domain, native_admin) = CreateAnalyzeSession().unwrap();
+    import_scram_user(&native_admin, "scram_reader");
+    let mut database_admin =
+        ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+    database_admin.SetAuthenticatedUser("root".into(), true);
+    database_admin
+        .execute("CREATE DATABASE scram_authz")
+        .unwrap();
+    let mut owner = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+    owner.SetAuthenticatedUser("root".into(), true);
+    owner.execute("USE scram_authz").unwrap();
+    owner
+        .pg_schema_command(&PgSchemaCommand::Owner {
+            schema: "public".into(),
+            owner: "root".into(),
+        })
+        .unwrap();
+    // The direct session takes physical names. The listener resolves public.auth_probe.
+    owner
+        .execute("CREATE TABLE auth_probe (id integer)")
+        .unwrap();
+    owner.execute("INSERT INTO auth_probe VALUES (1)").unwrap();
+    let connect_grant = |role: &str, public, grant| {
+        owner
+            .pg_database_facts(Some(&PgDatabaseCommand::Privileges {
+                database: "scram_authz".into(),
+                role: role.into(),
+                public,
+                privileges: "CONNECT".into(),
+                grant,
+                grant_option: false,
+                cascade: false,
+            }))
+            .unwrap();
+    };
+    let usage_grant = |role: &str, public, grant| {
+        owner
+            .pg_schema_privilege_command(&PgSchemaCommand::Privileges {
+                schema: "public".into(),
+                grantee: role.into(),
+                public,
+                privileges: "USAGE".into(),
+                grant,
+                grant_option: false,
+                cascade: false,
+            })
+            .unwrap();
+    };
+    let select_grant = |grant| {
+        owner
+            .pg_schema_privilege_command(&PgSchemaCommand::TablePrivileges {
+                sequence: false,
+                columns: Vec::new(),
+                schema: Some("public".into()),
+                table: "auth_probe".into(),
+                grantee: "scram_reader".into(),
+                public: false,
+                privileges: "SELECT".into(),
+                grant,
+                grant_option: false,
+                cascade: false,
+            })
+            .unwrap();
+    };
+    connect_grant("PUBLIC", true, false);
+    usage_grant("PUBLIC", true, false);
+    connect_grant("scram_reader", false, true);
+    usage_grant("scram_reader", false, true);
+    select_grant(true);
+
+    let certificates = CertificateDirectory::self_signed();
+    let certificate = certificates.0.join("cert.pem");
+    let client = client_config(&certificate);
+    let config = listener_config(&certificate, &certificates.0.join("key.pem"));
+    let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::SecureUnsupported,
+    )));
+    let ids = Arc::new(ObservedConnectionDomain::new(Arc::new(
+        CanonicalConnectionDomain::new(domain.clone()),
+    )));
+    let server = start_server_with_runtime(config, driver.clone(), ids.clone());
+    let addr = server.0.postgres_listener_addr().unwrap();
+    let service = server.0.postgres_service_for_test();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert_eq!(ids.allocated_count(), 0);
+
+    let await_idle = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.resource_counts().1 != 0
+            || ids.allocated_count() != 0
+            || driver.session_counts().2 != 0
+        {
+            assert!(Instant::now() < deadline, "connection cleanup timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(service.resource_counts().0, 0);
+    };
+    let start = || {
+        let mut socket = tls_connect(addr, &client);
+        let packet = [
+            &196610u32.to_be_bytes()[..],
+            b"user\0scram_reader\0database\0scram_authz\0\0",
+        ]
+        .concat();
+        socket
+            .write_all(&((packet.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&packet).unwrap();
+        socket.flush().unwrap();
+        assert_eq!(scram_auth_message(&mut socket, 10), b"SCRAM-SHA-256\0\0");
+        let context = driver.latest_context();
+        let (_, response, signature) = scram_client_proof(&mut socket, b"pencil", "n", "root");
+        assert_eq!(service.resource_counts().0, 0);
+        assert_eq!(context.last_statement(), "");
+        send(&mut socket, b'p', response.as_bytes());
+        (socket, context, signature)
+    };
+    let login = || {
+        let (mut socket, context, signature) = start();
+        assert!(
+            scram_auth_message(&mut socket, 12) == signature.as_bytes(),
+            "server signature mismatch"
+        );
+        assert!(scram_auth_message(&mut socket, 0).is_empty());
+        loop {
+            let (tag, body) = message(&mut socket);
+            if tag == b'K' {
+                assert_eq!(body.len(), 36);
+                break;
+            }
+            assert_eq!(tag, b'S');
+        }
+        assert_eq!(message(&mut socket), (b'Z', b"I".to_vec()));
+        assert_eq!(context.user_identity().unwrap(), "scram_reader@%");
+        assert_eq!(service.resource_counts().0, 1);
+        socket
+    };
+    let finish = |mut socket: rustls::StreamOwned<rustls::ClientConnection, TcpStream>| {
+        send(&mut socket, b'X', b"");
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        await_idle();
+    };
+    fn assert_one(socket: &mut (impl Read + Write), query: &[u8]) {
+        send(socket, b'Q', query);
+        let (tag, description) = message(socket);
+        assert_eq!(
+            tag, b'T',
+            "expected row description for {query:?}, received {description:?}"
+        );
+        assert_eq!(&description[..2], &1u16.to_be_bytes());
+        let metadata = &description[3 + description[2..].iter().position(|&b| b == 0).unwrap()..];
+        assert_eq!(&metadata[6..10], &23u32.to_be_bytes());
+        assert_eq!(&metadata[10..12], &4i16.to_be_bytes());
+        assert_eq!(&metadata[12..16], &(-1i32).to_be_bytes());
+        assert_eq!(&metadata[16..], &0i16.to_be_bytes());
+        assert_eq!(message(socket), (b'D', b"\0\x01\0\0\0\x011".to_vec()));
+        assert_eq!(message(socket), (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(message(socket), (b'Z', b"I".to_vec()));
+    }
+    fn assert_denied(socket: &mut impl Read, severity: &[u8], diagnostic: &[u8]) {
+        let (tag, error) = message(socket);
+        assert_eq!(tag, b'E');
+        let fields: Vec<_> = error.split(|&byte| byte == 0).collect();
+        let state = fields.iter().find_map(|field| field.strip_prefix(b"C"));
+        assert_eq!(state, Some(b"42501".as_slice()));
+        assert!(fields.contains(&severity));
+        assert!(fields.iter().any(|field| field.starts_with(diagnostic)));
+    }
+    let check_granted = || {
+        let mut socket = login();
+        assert_one(&mut socket, QUERY);
+        finish(socket);
+    };
+
+    check_granted();
+    connect_grant("scram_reader", false, false);
+    let (mut denied, context, _) = start();
+    assert_denied(&mut denied, b"SFATAL", b"Mpermission denied for database");
+    assert_eq!(denied.read(&mut [0]).unwrap(), 0);
+    assert_eq!(context.last_statement(), "USE `scram_authz`");
+    drop(context);
+    drop(denied);
+    await_idle();
+    connect_grant("scram_reader", false, true);
+    check_granted();
+
+    let reader_usage = |grant| usage_grant("scram_reader", false, grant);
+    for (set_grant, diagnostic) in [
+        (
+            &reader_usage as &dyn Fn(bool),
+            b"Mpermission denied for schema".as_slice(),
+        ),
+        (&select_grant, b"Mpermission denied for table".as_slice()),
+    ] {
+        set_grant(false);
+        let mut socket = login();
+        send(&mut socket, b'Q', QUERY);
+        assert_denied(&mut socket, b"SERROR", diagnostic);
+        assert_eq!(message(&mut socket), (b'Z', b"I".to_vec()));
+        assert_one(&mut socket, b"SELECT 1\0");
+        finish(socket);
+        set_grant(true);
+        check_granted();
+    }
+
+    server.0.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert_eq!(ids.allocated_count(), 0);
+    assert_eq!(driver.session_counts(), (7, 7, 0));
+    select_grant(false);
+    usage_grant("scram_reader", false, false);
+    connect_grant("scram_reader", false, false);
+    owner.execute("DROP TABLE auth_probe").unwrap();
+    drop(owner);
+    database_admin.execute("DROP DATABASE scram_authz").unwrap();
+    native_admin
+        .execute("DROP USER 'scram_reader'@'%'")
+        .unwrap();
+    let certificate_path = certificates.0.clone();
+    drop(certificates);
+    assert!(!certificate_path.exists());
+}
+
 fn import_scram_user(admin: &astersql_session::runtime::ConcreteSession, user: &str) {
     // Public RFC 7677 verifier, imported through the production account writer.
     let verifier = concat!(
