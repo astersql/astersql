@@ -779,6 +779,7 @@ impl SessionDriver for ConcreteSessionDriver {
                 ..SessionState::default()
             }),
             connection_status: AtomicI32::new(0),
+            pg_connection_admin: AtomicBool::new(false),
             compression: Mutex::new((CompressionAlgorithm::None, 0)),
             process_info: Mutex::new(SessionProcessSnapshot {
                 sql: String::new(),
@@ -816,6 +817,7 @@ struct ConcreteTiDBContext {
     tls_state: Option<TlsState>,
     state: Mutex<SessionState>,
     connection_status: AtomicI32,
+    pg_connection_admin: AtomicBool,
     compression: Mutex<(CompressionAlgorithm, i32)>,
     process_info: Mutex<SessionProcessSnapshot>,
     last_statement: Mutex<String>,
@@ -977,6 +979,10 @@ pub(crate) enum SessionRequest {
     },
     UserIdentity {
         response: mpsc::SyncSender<String>,
+    },
+    BindPgScramIdentity {
+        identity: crate::pg_scram::VerifiedScramIdentity,
+        response: mpsc::SyncSender<ConnResult<bool>>,
     },
     SetAuthenticatedUser {
         username: String,
@@ -1441,6 +1447,13 @@ fn run_session_worker(
                 response,
             } => {
                 let _ = response.send(results.operate(id, operation));
+            }
+            SessionRequest::BindPgScramIdentity { identity, response } => {
+                let (username, peer_host, matched_host) = identity.into_parts();
+                let result = session
+                    .pg_bind_scram_identity(username, peer_host, matched_host)
+                    .map_err(session_protocol_error);
+                let _ = response.send(result);
             }
             SessionRequest::SetAuthenticatedUser {
                 username,
@@ -2657,16 +2670,12 @@ impl TiDBContext for ConcreteTiDBContext {
     }
 
     fn pg_finish_scram(&self, identity: crate::pg_scram::VerifiedScramIdentity) -> ConnResult<()> {
-        let (username, login_host, authenticated_host) = identity.into_parts();
         let (response, result) = mpsc::sync_channel(1);
-        self.send_request(SessionRequest::SetAuthenticatedUser {
-            username,
-            login_host,
-            authenticated_host,
-            has_process_privilege: false,
-            response,
-        })?;
-        result.recv().map_err(packet_error)?
+        self.send_request(SessionRequest::BindPgScramIdentity { identity, response })?;
+        let is_connection_admin = result.recv().map_err(packet_error)??;
+        self.pg_connection_admin
+            .store(is_connection_admin, Ordering::Release);
+        Ok(())
     }
 
     fn pg_uses_legacy_startup_auth(&self, user: &str) -> bool {
@@ -2716,7 +2725,9 @@ impl TiDBContext for ConcreteTiDBContext {
                 has_process_privilege: allowed,
                 response: response_tx,
             })?;
-            response_rx.recv().map_err(packet_error)?
+            response_rx.recv().map_err(packet_error)??;
+            self.pg_connection_admin.store(true, Ordering::Release);
+            Ok(())
         } else {
             Err(ConnError::AccessDenied {
                 user: request.identity.username.clone(),
@@ -2752,7 +2763,8 @@ impl TiDBContext for ConcreteTiDBContext {
     }
 
     fn is_connection_admin(&self) -> bool {
-        true
+        self.dialect != astersql_parser_ast::SqlDialect::PostgreSQL
+            || self.pg_connection_admin.load(Ordering::Acquire)
     }
 
     fn execute_init_connect(&self, sql: &str) -> ConnResult<()> {

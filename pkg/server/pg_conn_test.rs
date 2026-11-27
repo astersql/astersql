@@ -95,20 +95,7 @@ fn pg15_scram_exchange() {
     pg_admin
         .execute("CREATE DATABASE pg12_exchange_db")
         .unwrap();
-    // Public RFC 7677 verifier, imported through the production account writer.
-    let verifier = concat!(
-        "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$",
-        "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:",
-        "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=",
-    );
-    assert!(
-        admin
-            .execute(&format!(
-                "CREATE USER 'pg12_exchange'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}' REQUIRE SSL"
-            ))
-            .is_ok(),
-        "import the shared SCRAM account"
-    );
+    import_scram_user(&admin, "pg12_exchange");
     let certificates = CertificateDirectory::self_signed();
     let certificate = certificates.0.join("cert.pem");
     let client = client_config(&certificate);
@@ -152,7 +139,8 @@ fn pg15_scram_exchange() {
     };
     let good_login = |version, key_len, binding| {
         let mut socket = start(version, "pg12_exchange_db");
-        let (nonce, final_message, signature) = scram_client_proof(&mut socket, b"pencil", binding);
+        let (nonce, final_message, signature) =
+            scram_client_proof(&mut socket, b"pencil", binding, "");
         send(&mut socket, b'p', final_message.as_bytes());
         assert!(
             scram_auth_message(&mut socket, 12) == signature.as_bytes(),
@@ -189,7 +177,7 @@ fn pg15_scram_exchange() {
 
     let mut socket = start(196610, "pg12_missing_database");
     let context = driver.latest_context();
-    let (_, final_message, _) = scram_client_proof(&mut socket, b"wrong password", "y");
+    let (_, final_message, _) = scram_client_proof(&mut socket, b"wrong password", "y", "");
     send(&mut socket, b'p', final_message.as_bytes());
     assert_scram_rejected(&mut socket, b"C28P01");
     assert_eq!(context.last_statement(), "");
@@ -207,7 +195,7 @@ fn pg15_scram_exchange() {
             let mut socket = start(196610, "pg12_exchange_db");
             let context = driver.latest_context();
             if after_continue {
-                scram_client_proof(&mut socket, b"pencil", "n");
+                scram_client_proof(&mut socket, b"pencil", "n", "");
                 assert_eq!(service.resource_counts().0, 0);
             }
             send(&mut socket, tag, body);
@@ -224,7 +212,7 @@ fn pg15_scram_exchange() {
         await_idle();
     }
     let mut socket = start(196610, "pg12_exchange_db");
-    let (_, final_message, _) = scram_client_proof(&mut socket, b"pencil", "n");
+    let (_, final_message, _) = scram_client_proof(&mut socket, b"pencil", "n", "");
     send(
         &mut socket,
         b'p',
@@ -254,6 +242,163 @@ fn pg15_scram_exchange() {
     let certificate_path = certificates.0.clone();
     drop(certificates);
     assert!(!certificate_path.exists());
+}
+
+#[test]
+fn pg15_scram_identity() {
+    let (domain, admin) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let mut pg_admin = astersql_session::runtime::ConcreteSession::new_with_dialect(
+        domain.clone(),
+        astersql_parser_ast::SqlDialect::PostgreSQL,
+    );
+    pg_admin.SetAuthenticatedUser("root".into(), true);
+    pg_admin
+        .execute("CREATE DATABASE pg13_identity_db")
+        .unwrap();
+    for user in ["pg13_reader", "pg13_operator"] {
+        import_scram_user(&admin, user);
+    }
+    admin
+        .execute("GRANT CONNECTION_ADMIN ON *.* TO 'pg13_operator'@'%'")
+        .unwrap();
+    admin
+        .execute("GRANT PROCESS ON *.* TO 'pg13_operator'@'%'")
+        .unwrap();
+
+    let certificates = CertificateDirectory::self_signed();
+    let certificate = certificates.0.join("cert.pem");
+    let client = client_config(&certificate);
+    let config = listener_config(&certificate, &certificates.0.join("key.pem"));
+    let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::SecureUnsupported,
+    )));
+    let ids = Arc::new(ObservedConnectionDomain::new(Arc::new(
+        CanonicalConnectionDomain::new(domain),
+    )));
+    let server = start_server_with_runtime(config, driver.clone(), ids.clone());
+    let addr = server.0.postgres_listener_addr().unwrap();
+    let service = server.0.postgres_service_for_test();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert_eq!(ids.allocated_count(), 0);
+
+    let login = |user: &str, client_first_user: &str, active_before| {
+        let mut socket = tls_connect(addr, &client);
+        let mut packet = 196610u32.to_be_bytes().to_vec();
+        packet
+            .extend_from_slice(format!("user\0{user}\0database\0pg13_identity_db\0\0").as_bytes());
+        socket
+            .write_all(&((packet.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&packet).unwrap();
+        socket.flush().unwrap();
+        assert_eq!(scram_auth_message(&mut socket, 10), b"SCRAM-SHA-256\0\0");
+        let context = driver.latest_context();
+        let (_, final_message, signature) =
+            scram_client_proof(&mut socket, b"pencil", "n", client_first_user);
+        assert_eq!(service.resource_counts().0, active_before);
+        assert_eq!(context.user_identity().unwrap(), "");
+        assert_eq!(context.last_statement(), "");
+
+        send(&mut socket, b'p', final_message.as_bytes());
+        assert!(
+            scram_auth_message(&mut socket, 12) == signature.as_bytes(),
+            "server signature must match the client's derivation"
+        );
+        assert!(scram_auth_message(&mut socket, 0).is_empty());
+        loop {
+            let (tag, body) = message(&mut socket);
+            if tag == b'K' {
+                assert_eq!(body.len(), 36);
+                break;
+            }
+            assert_eq!(tag, b'S');
+        }
+        assert_eq!(message(&mut socket), (b'Z', b"I".to_vec()));
+        (socket, context)
+    };
+
+    fn assert_current_user(socket: &mut (impl Read + Write), expected: &str) {
+        send(socket, b'Q', b"SELECT current_user\0");
+        let (tag, description) = message(socket);
+        if tag == b'E' {
+            let state = description
+                .split(|&byte| byte == 0)
+                .find(|field| field.len() == 6 && field[0] == b'C')
+                .and_then(|field| std::str::from_utf8(&field[1..]).ok());
+            panic!("current_user failed with SQLSTATE {state:?}");
+        }
+        assert_eq!(tag, b'T');
+        assert_eq!(&description[..2], &1u16.to_be_bytes());
+        let name_end = description[2..].iter().position(|&b| b == 0).unwrap() + 2;
+        assert_eq!(&description[2..name_end], b"current_user");
+        assert_eq!(
+            &description[name_end + 7..name_end + 11],
+            &19u32.to_be_bytes()
+        );
+        let mut row = 1u16.to_be_bytes().to_vec();
+        row.extend_from_slice(&(expected.len() as u32).to_be_bytes());
+        row.extend_from_slice(expected.as_bytes());
+        assert_eq!(message(socket), (b'D', row));
+        assert_eq!(message(socket), (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(message(socket), (b'Z', b"I".to_vec()));
+    }
+
+    let (mut reader, reader_context) = login("pg13_reader", "root", 0);
+    let (mut operator, operator_context) = login("pg13_operator", "", 1);
+    assert_eq!(service.resource_counts().0, 2);
+    assert_eq!(ids.allocated_count(), 2);
+    for (socket, context, expected) in [
+        (&mut reader, &reader_context, "pg13_reader"),
+        (&mut operator, &operator_context, "pg13_operator"),
+    ] {
+        assert_eq!(context.user_identity().unwrap(), format!("{expected}@%"));
+        assert_eq!(
+            context.pg_session_identity().unwrap(),
+            (expected.into(), expected.into())
+        );
+        assert_current_user(socket, expected);
+    }
+    assert!(operator_context.is_connection_admin());
+    assert!(
+        !reader_context.is_connection_admin(),
+        "an ungranted session must have no connection-admin privilege"
+    );
+
+    send(&mut operator, b'X', b"");
+    assert_eq!(operator.read(&mut [0]).unwrap(), 0);
+    drop(operator_context);
+    assert_current_user(&mut reader, "pg13_reader");
+    assert!(!reader_context.is_connection_admin());
+    send(&mut reader, b'X', b"");
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    drop(reader_context);
+    server.0.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert_eq!(ids.allocated_count(), 0);
+    assert_eq!(driver.session_counts(), (2, 2, 0));
+    admin
+        .execute("DROP USER 'pg13_reader'@'%', 'pg13_operator'@'%'")
+        .unwrap();
+    pg_admin.execute("DROP DATABASE pg13_identity_db").unwrap();
+    let certificate_path = certificates.0.clone();
+    drop(certificates);
+    assert!(!certificate_path.exists());
+}
+
+fn import_scram_user(admin: &astersql_session::runtime::ConcreteSession, user: &str) {
+    // Public RFC 7677 verifier, imported through the production account writer.
+    let verifier = concat!(
+        "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$",
+        "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:",
+        "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=",
+    );
+    assert!(
+        admin.execute(&format!(
+            "CREATE USER '{user}'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}' REQUIRE SSL"
+        )).is_ok(),
+        "import the shared SCRAM account"
+    );
 }
 
 fn scram_auth_message(socket: &mut impl Read, code: u32) -> Vec<u8> {
@@ -294,8 +439,9 @@ fn scram_client_proof(
     socket: &mut (impl Read + Write),
     password: &[u8],
     binding: &str,
+    client_first_user: &str,
 ) -> (String, String, String) {
-    let first_bare = "n=,r=client-nonce";
+    let first_bare = format!("n={client_first_user},r=client-nonce");
     let gs2 = format!("{binding},,");
     scram_initial(socket, "SCRAM-SHA-256", &format!("{gs2}{first_bare}"));
     let server_first = String::from_utf8(scram_auth_message(socket, 11)).unwrap();

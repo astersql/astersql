@@ -1847,6 +1847,34 @@ impl ConcreteSession {
         Some(credentials)
     }
 
+    /// Bind the account verified by SCRAM and read its connection privileges.
+    pub fn pg_bind_scram_identity(
+        &mut self,
+        username: String,
+        peer_host: String,
+        matched_host: String,
+    ) -> SessionResult<bool> {
+        use astersql_privilege_privileges::{PG_SCRAM_AUTH_PLUGIN, ProcessPriv, SuperPriv};
+
+        let privileges = runtime_privilege_handle(&self.domain).Get();
+        let account = privileges
+            .matchIdentity(&username, &peer_host, false)
+            .filter(|account| {
+                account.Host() == matched_host && account.AuthPlugin == PG_SCRAM_AUTH_PLUGIN
+            })
+            .ok_or_else(|| namespace_error("28000", "authenticated account changed"))?;
+        let has_process_privilege = account.Privileges & ProcessPriv != 0;
+        // CONNECTION_ADMIN accepts SUPER as in the shared privilege manager.
+        // Dynamic grants must belong to the same account selected for SCRAM.
+        let is_connection_admin = account.Privileges & SuperPriv != 0
+            || privileges.dynamic_priv.iter().any(|grant| {
+                grant.base.fullyMatch(&username, &matched_host)
+                    && grant.PrivilegeName.eq_ignore_ascii_case("CONNECTION_ADMIN")
+            });
+        self.SetAuthenticatedIdentity(username, peer_host, matched_host, has_process_privilege);
+        Ok(is_connection_admin)
+    }
+
     /// Authenticate against the existing shared account owner, including locks and expiry.
     pub fn pg_verify_native_account(
         &self,

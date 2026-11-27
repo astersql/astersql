@@ -445,7 +445,7 @@ fn length(n: usize) -> io::Result<i32> {
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum CatalogColumnType {
-    VarcharArray = 221,
+    VarcharArray = 215, // Native TypePgName uses 221.
     Xid = 216,
     Regproc = 217, // Native DECIMAL already uses 246.
     // Only NULL (all-IN) mode arrays are exposed by the bounded pg_proc provider.
@@ -471,7 +471,7 @@ pub(crate) enum CatalogColumnType {
 impl CatalogColumnType {
     fn from_code(code: u8) -> Option<Self> {
         Some(match code {
-            221 => Self::VarcharArray,
+            215 => Self::VarcharArray,
             216 => Self::Xid,
             217 => Self::Regproc,
             218 => Self::NameArray,

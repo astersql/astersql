@@ -2,6 +2,60 @@
 use super::*;
 
 #[test]
+fn pg15_scram_identity_account_grants_follow_the_matched_host() {
+    let (domain, admin) = CreateAnalyzeSession().unwrap();
+    let verifier = concat!(
+        "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$",
+        "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:",
+        "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=",
+    );
+    for host in ["%", "127.0.0.1"] {
+        assert!(
+            admin
+                .execute(&format!(
+                    "CREATE USER 'pg13_grants'@'{host}' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}'"
+                ))
+                .is_ok(),
+            "import the shared SCRAM account"
+        );
+    }
+    for privilege in ["PROCESS", "CONNECTION_ADMIN"] {
+        admin
+            .execute(&format!("GRANT {privilege} ON *.* TO 'pg13_grants'@'%'"))
+            .unwrap();
+    }
+
+    let mut remote = ConcreteSession::new_with_dialect(domain.clone(), ast::SqlDialect::PostgreSQL);
+    let mut local = ConcreteSession::new_with_dialect(domain, ast::SqlDialect::PostgreSQL);
+    assert!(
+        remote
+            .pg_bind_scram_identity("pg13_grants".into(), "192.0.2.1".into(), "%".into())
+            .unwrap()
+    );
+    assert!(remote.has_process_privilege);
+    assert_eq!(remote.login_host.as_deref(), Some("192.0.2.1"));
+    assert_eq!(remote.authenticated_user_string(), "pg13_grants@%");
+
+    assert!(
+        !local
+            .pg_bind_scram_identity("pg13_grants".into(), "127.0.0.1".into(), "127.0.0.1".into())
+            .unwrap()
+    );
+    assert!(!local.has_process_privilege);
+    assert_eq!(local.login_host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(local.authenticated_user_string(), "pg13_grants@127.0.0.1");
+    assert!(remote.has_process_privilege);
+
+    assert!(
+        local
+            .pg_bind_scram_identity("pg13_grants".into(), "127.0.0.1".into(), "%".into())
+            .is_err()
+    );
+    assert!(!local.has_process_privilege);
+    assert_eq!(local.authenticated_user_string(), "pg13_grants@127.0.0.1");
+}
+
+#[test]
 fn database_reads_do_not_allocate_and_corrupt_owner_is_rejected() {
     let (domain, native) = CreateAnalyzeSession().unwrap();
     native.execute("CREATE DATABASE pg13_legacy_read").unwrap();
