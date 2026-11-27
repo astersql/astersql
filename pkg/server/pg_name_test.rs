@@ -1327,3 +1327,67 @@ fn pg13_005_view_source_namespace() {
         "CREATE VIEW `db`.rel_v AS SELECT id FROM `db`.rel_t"
     );
 }
+
+#[test]
+fn cat61_function_ddl_tokens() {
+    use crate::conn::PgSqlFunctionCommand;
+    use crate::pg_session::SessionQuery;
+
+    let parsed = SessionQuery::parse(
+        r#"/* CREATE PROCEDURE */ CREATE FUNCTION "AS"."Mixed"("Arg" pg_catalog.int4)
+            RETURNS int AS 'SELECT "Arg" + 1 /* ''; DROP FUNCTION */' LANGUAGE SQL SECURITY INVOKER;"#,
+    )
+    .unwrap();
+    let Some(SessionQuery::SqlFunction {
+        schema,
+        name,
+        command: PgSqlFunctionCommand::Create(spec),
+    }) = parsed
+    else {
+        panic!("{parsed:?}");
+    };
+    assert_eq!(schema.as_deref(), Some("AS"));
+    assert_eq!(name, "Mixed");
+    assert_eq!(spec.argument_name.as_deref(), Some("Arg"));
+    assert_eq!(spec.argument_type, 23);
+    assert_eq!(spec.return_type, 23);
+    assert_eq!(spec.source, r#"SELECT "Arg" + 1 /* '; DROP FUNCTION */"#);
+    assert!(!spec.security_definer);
+
+    assert!(matches!(
+        SessionQuery::parse("DROP FUNCTION F(pg_catalog.int4) RESTRICT;").unwrap(),
+        Some(SessionQuery::SqlFunction {
+            schema: None,
+            name,
+            command: PgSqlFunctionCommand::Drop { argument_type: 23 },
+        }) if name == "f"
+    ));
+    for sql in [
+        "CREATE OR REPLACE FUNCTION f(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
+        "CREATE FUNCTION f(integer) RETURNS bigint LANGUAGE SQL AS 'SELECT $1'",
+        "CREATE FUNCTION f(bigint) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
+        "CREATE FUNCTION f(integer, integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
+        "CREATE FUNCTION f(i integer DEFAULT 1) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
+        "CREATE FUNCTION f(OUT i integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
+        "CREATE FUNCTION f(integer) RETURNS SETOF integer LANGUAGE SQL AS 'SELECT $1'",
+        "CREATE FUNCTION f(integer) RETURNS integer LANGUAGE plpgsql AS 'SELECT $1'",
+        "CREATE FUNCTION f(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1' SECURITY DEFINER",
+        "CREATE FUNCTION f(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1' IMMUTABLE",
+        "CREATE FUNCTION f(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'; DROP FUNCTION f(integer)",
+        "CREATE PROCEDURE f(integer) LANGUAGE SQL AS 'SELECT $1'",
+        "CREATE AGGREGATE f(integer) (SFUNC = s, STYPE = integer)",
+        "DROP FUNCTION f",
+        "DROP FUNCTION f(bigint)",
+        "DROP FUNCTION f(integer) CASCADE",
+        "DROP FUNCTION f(integer), g(integer)",
+        "DROP ROUTINE f(integer)",
+        "DROP PROCEDURE f(integer)",
+    ] {
+        assert_eq!(SessionQuery::parse(sql).unwrap_err().0, "0A000", "{sql}");
+    }
+    assert!(
+        SessionQuery::parse("SELECT 'DROP FUNCTION f(integer)'")
+            .unwrap()
+            .is_none()
+    );
+}

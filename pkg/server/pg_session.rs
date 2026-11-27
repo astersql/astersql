@@ -1,10 +1,17 @@
 // Copyright 2026 AsterSQL.
 //! Connection-private PostgreSQL search path; never changes the native SQL mode.
-use crate::conn::{ColumnInfo, NativeType, PreparedMetadata, QueryResult, TiDBContext, Value};
+use crate::conn::{
+    ColumnInfo, NativeType, PgSqlFunctionCommand, PreparedMetadata, QueryResult, TiDBContext, Value,
+};
 use crate::pg_catalog_query::{ParseResult, Token, lex};
 
 #[derive(Clone, Debug)]
 pub(crate) enum SessionQuery {
+    SqlFunction {
+        schema: Option<String>,
+        name: String,
+        command: PgSqlFunctionCommand,
+    },
     SetRole(Option<String>),
     ResetRole,
     Sequence(astersql_session::runtime::PgSequenceCommand, Option<String>),
@@ -181,6 +188,8 @@ impl PgSession {
             Some(
                 "CREATE TABLE"
                     | "CREATE VIEW"
+                    | "CREATE FUNCTION"
+                    | "DROP FUNCTION"
                     | "CREATE INDEX"
                     | "DROP INDEX"
                     | "DROP VIEW"
@@ -330,6 +339,17 @@ impl PgSession {
     ) -> crate::conn::ConnResult<QueryResult> {
         self.database_notices.clear();
         let value = match query {
+            SessionQuery::SqlFunction {
+                schema,
+                name,
+                command,
+            } => {
+                if schema.is_none() {
+                    self.effective_explicit_path(context)?;
+                }
+                context.pg_sql_function_ddl(schema.clone(), name.clone(), command.clone())?;
+                None
+            }
             SessionQuery::SetRole(role) => {
                 context.pg_set_role(role.clone())?;
                 None
@@ -506,6 +526,10 @@ impl SessionQuery {
     }
     pub(crate) fn command(&self) -> &'static str {
         match self {
+            Self::SqlFunction { command, .. } => match command {
+                PgSqlFunctionCommand::Create(_) => "CREATE FUNCTION",
+                PgSqlFunctionCommand::Drop { .. } => "DROP FUNCTION",
+            },
             Self::SetRole(_) => "SET",
             Self::ResetRole => "RESET",
             Self::Sequence(command, _) => match command {
@@ -686,6 +710,9 @@ impl SessionQuery {
         };
         if tokens.last() == Some(&Token::Symbol(';')) {
             tokens.pop();
+        }
+        if let Some(query) = crate::pg_name::function_ddl(&tokens)? {
+            return Ok(Some(query));
         }
         // Reject unsupported storage declarations before sequence adapters,
         // native parsing, or metadata publication. Quoted identifiers, strings,

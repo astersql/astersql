@@ -290,3 +290,7 @@ catalog_parameter 的 OID 26 文本输入支持 0..u32::MAX 及 PostgreSQL oidin
 ## PG 活跃事务与锁探针
 
 目录绑定支持 xid/OID 28 的文本与四字节无符号大端参数，复用现有 OID 输入检查，不改普通 SQL 参数路径。
+
+## 持久 SQL 函数 DDL
+
+SQL 函数 CREATE/DROP 复用扩展协议的 session utility。Parse 和 Describe 只返回命令元数据，Bind 不绑定函数字符串体里的 `$1`，Execute 才向当前会话 worker 提交定义变更。错误沿既有 Sync 恢复，普通 SQL 函数调用继续走绑定、类型推断和执行链。

@@ -2,8 +2,9 @@
 //! PG-only relation resolution. Token spans preserve literals/comments; query
 //! scopes distinguish CTE references from native relations. The native parser
 //! still validates the resulting statement and owns object lookup/authorization.
-use crate::conn::{CancellationToken, TiDBContext, Value};
+use crate::conn::{CancellationToken, PgSqlFunctionCommand, TiDBContext, Value};
 use crate::pg_catalog_query::ParseResult;
+use crate::pg_catalog_query::Token as SqlToken;
 use std::collections::{BTreeMap, HashSet};
 
 struct Token {
@@ -1577,6 +1578,143 @@ fn check_index_options(parts: &[Token]) -> ParseResult<()> {
     Ok(())
 }
 
+/// Bounded SQL routine DDL, recognized before native adaptation in both protocols.
+pub(crate) fn function_ddl(
+    parts: &[SqlToken],
+) -> ParseResult<Option<crate::pg_session::SessionQuery>> {
+    use SqlToken::{Quoted, String as Literal, Symbol, Word};
+    let word =
+        |token: Option<&SqlToken>, value: &str| matches!(token, Some(Word(name)) if name == value);
+    let unsupported = || {
+        error(
+            "0A000",
+            "unsupported PostgreSQL function declaration or signature",
+        )
+    };
+    let create = word(parts.first(), "create");
+    let drop = word(parts.first(), "drop");
+    if !create && !drop {
+        return Ok(None);
+    }
+    let mut object = 1;
+    if create && word(parts.get(1), "or") && word(parts.get(2), "replace") {
+        object = 3;
+    }
+    if ["procedure", "aggregate", "routine"]
+        .iter()
+        .any(|kind| word(parts.get(object), kind))
+    {
+        return Err(unsupported());
+    }
+    if !word(parts.get(object), "function") {
+        return Ok(None);
+    }
+    if object != 1 {
+        return Err(unsupported());
+    }
+
+    let (schema, name, signature) = match &parts[2..] {
+        [
+            Word(schema) | Quoted(schema),
+            Symbol('.'),
+            Word(name) | Quoted(name),
+            Symbol('('),
+            tail @ ..,
+        ] => (Some(schema.clone()), name.clone(), tail),
+        [Word(name) | Quoted(name), Symbol('('), tail @ ..] => (None, name.clone(), tail),
+        _ => return Err(unsupported()),
+    };
+    let close = signature
+        .iter()
+        .position(|token| *token == Symbol(')'))
+        .ok_or_else(|| error("42601", "unterminated function signature"))?;
+    let (arguments, tail) = (&signature[..close], &signature[close + 1..]);
+    let int4 = |parts: &[SqlToken]| match parts {
+        [Word(name)] if matches!(name.as_str(), "integer" | "int" | "int4") => true,
+        [Word(name) | Quoted(name)] if name == "int4" => true,
+        [
+            Word(schema) | Quoted(schema),
+            Symbol('.'),
+            Word(name) | Quoted(name),
+        ] => schema == "pg_catalog" && name == "int4",
+        _ => false,
+    };
+    let command = if drop {
+        if !int4(arguments)
+            || !(tail.is_empty() || tail.len() == 1 && word(tail.first(), "restrict"))
+        {
+            return Err(unsupported());
+        }
+        PgSqlFunctionCommand::Drop { argument_type: 23 }
+    } else {
+        let argument_name = match arguments {
+            arguments if int4(arguments) => None,
+            [part @ (Word(name) | Quoted(name)), kind @ ..]
+                if int4(kind)
+                    && !["in", "out", "inout", "variadic"]
+                        .iter()
+                        .any(|mode| word(Some(part), mode)) =>
+            {
+                Some(name.clone())
+            }
+            _ => return Err(unsupported()),
+        };
+        let [Word(returns), result @ ..] = tail else {
+            return Err(unsupported());
+        };
+        if returns != "returns" {
+            return Err(unsupported());
+        }
+        let result_length = if result.get(1) == Some(&Symbol('.')) {
+            3
+        } else {
+            1
+        };
+        if !result.get(..result_length).is_some_and(int4) {
+            return Err(unsupported());
+        }
+        let mut options = &result[result_length..];
+        let mut body = None;
+        let mut sql_language = false;
+        let mut invoker = false;
+        while !options.is_empty() {
+            match options {
+                [Word(key), Word(lang) | Quoted(lang), rest @ ..]
+                    if key == "language" && lang == "sql" && !sql_language =>
+                {
+                    sql_language = true;
+                    options = rest;
+                }
+                [Word(key), Literal(source), rest @ ..] if key == "as" && body.is_none() => {
+                    body = Some(source.clone());
+                    options = rest;
+                }
+                [Word(key), Word(mode), rest @ ..]
+                    if key == "security" && mode == "invoker" && !invoker =>
+                {
+                    invoker = true;
+                    options = rest;
+                }
+                _ => return Err(unsupported()),
+            }
+        }
+        let source = body.filter(|_| sql_language).ok_or_else(unsupported)?;
+        PgSqlFunctionCommand::Create(astersql_session::runtime::PgSqlFunctionSpec {
+            argument_type: 23,
+            argument_name,
+            return_type: 23,
+            language: "sql".into(),
+            security_definer: false,
+            source,
+        })
+    };
+    Ok(Some(crate::pg_session::SessionQuery::SqlFunction {
+        schema,
+        name,
+        command,
+    }))
+}
+
 pub(crate) fn adapt(
     sql: &str,
     context: &dyn TiDBContext,
@@ -1588,16 +1726,21 @@ pub(crate) fn adapt(
     // as malformed MySQL partition syntax or create partial metadata.
     let parts = tokens(sql)?;
     check_index_options(&parts)?;
-    // User routines have no shared declaration/publication source yet. Keep
-    // valid CREATE FUNCTION probes at the capability boundary, before the
-    // native parser reports MySQL syntax errors or publishes partial metadata.
-    if parts.first().is_some_and(|t| t.word("create"))
-        && (parts.get(1).is_some_and(|t| t.word("function"))
-            || (parts.get(1).is_some_and(|t| t.word("or"))
-                && parts.get(2).is_some_and(|t| t.word("replace"))
-                && parts.get(3).is_some_and(|t| t.word("function"))))
-    {
-        return Err(error("0A000", "PostgreSQL user functions are unsupported"));
+    // Routine DDL has to pass the PG session utility parser. Keep it out of
+    // the native path even when the utility lexer cannot tokenize the SQL.
+    let word = |i: usize, value| parts.get(i).is_some_and(|t| t.word(value));
+    if word(0, "create") || word(0, "drop") {
+        let object = if word(0, "create") && word(1, "or") && word(2, "replace") {
+            3
+        } else {
+            1
+        };
+        if ["function", "procedure", "aggregate", "routine"]
+            .iter()
+            .any(|kind| word(object, kind))
+        {
+            return Err(error("0A000", "unsupported PostgreSQL routine DDL"));
+        }
     }
     if parts.first().is_some_and(|t| t.word("create"))
         && parts

@@ -159,3 +159,7 @@ check_index_options 同时拒绝无持久事实支撑的 NULLS NOT DISTINCT、CO
 无显式schema的CREATE TEMP TABLE跳过显式search_path schema的CREATE判断；临时命名空间归连接所有，数据库TEMPORARY在共享分配器检查。普通永久关系绑定保持原有schema门禁。
 
 聚焦行为回归：`pg_catalog_test::cat14_17`。
+
+## 持久 SQL 函数 DDL
+
+CREATE FUNCTION 和 DROP FUNCTION 在原生 SQL 适配前经 `function_ddl` 识别。PG 词法器跳过注释并解码标识符和单引号体，保留体内的字面文本。入口只接受一个整数参数和整数结果，语言为 SQL，按调用者权限执行。DROP 按整数输入签名解析，支持默认或明确的 RESTRICT。未接通的 routine 类别及修饰返回 `0A000`。

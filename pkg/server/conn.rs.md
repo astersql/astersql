@@ -158,3 +158,7 @@ TiDBContext正式PG登记/卸载API默认不支持；实际上下文必须转can
 ## PG 活跃事务与锁探针
 
 TiDBContext 的 pg_active_xids、pg_age_reference、pg_release_xid 提供 PG 专用锁/age/失败块接线；默认实现拒绝，避免伪造空快照。
+
+## 持久 SQL 函数 DDL
+
+`TiDBContext::pg_sql_function_ddl` 将解析后的函数名、整数签名及 CREATE 源码或 DROP 命令交给当前连接的 PostgreSQL 会话 worker。接口把实际存储错误返回协议层。

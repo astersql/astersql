@@ -468,3 +468,307 @@ fn cat14_59_language_policy_boundary() {
         assert_eq!(SessionQuery::parse(sql).unwrap_err().0, "0A000", "{sql}");
     }
 }
+
+#[test]
+fn cat61_sql_function_ddl() {
+    use crate::pg_conn::PgService;
+    use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::{ConcreteSession, pg_sql_function_definitions};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn send(socket: &mut TcpStream, tag: u8, body: &[u8]) {
+        socket.write_all(&[tag]).unwrap();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(body).unwrap();
+    }
+
+    fn ready(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let mut header = [0; 5];
+            socket.read_exact(&mut header).unwrap();
+            let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+            assert!((4..1 << 20).contains(&length));
+            let mut body = vec![0; length - 4];
+            socket.read_exact(&mut body).unwrap();
+            messages.push((header[0], body));
+            if header[0] == b'Z' {
+                return messages;
+            }
+        }
+    }
+
+    fn query(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        ready(socket)
+    }
+
+    #[track_caller]
+    fn ok(socket: &mut TcpStream, sql: &str, tag: &str) -> Vec<(u8, Vec<u8>)> {
+        let messages = query(socket, sql);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{sql}: {messages:?}");
+        assert!(messages.contains(&(b'C', [tag.as_bytes(), b"\0"].concat())));
+        messages
+    }
+
+    #[track_caller]
+    fn denied(messages: &[(u8, Vec<u8>)], state: &str, status: u8) {
+        assert!(
+            messages.iter().any(|(tag, body)| {
+                *tag == b'E'
+                    && body
+                        .windows(7)
+                        .any(|w| w == format!("C{state}\0").as_bytes())
+            }),
+            "{messages:?}"
+        );
+        assert!(!messages.iter().any(|m| matches!(m.0, b'D' | b'C')));
+        assert_eq!(messages.last(), Some(&(b'Z', vec![status])));
+    }
+
+    #[track_caller]
+    fn check(socket: &mut TcpStream, sql: &str, value: &str) {
+        let messages = ok(socket, sql, "SELECT 1");
+        let row = [
+            &1u16.to_be_bytes()[..],
+            &(value.len() as u32).to_be_bytes(),
+            value.as_bytes(),
+        ]
+        .concat();
+        assert!(messages.contains(&(b'D', row)), "{sql}: {messages:?}");
+        assert_eq!(messages.last(), Some(&(b'Z', vec![b'I'])));
+    }
+
+    fn parse(socket: &mut TcpStream, name: &str, sql: &str, types: &[u32]) {
+        let mut body = format!("{name}\0{sql}\0").into_bytes();
+        body.extend((types.len() as u16).to_be_bytes());
+        for oid in types {
+            body.extend(oid.to_be_bytes());
+        }
+        send(socket, b'P', &body);
+    }
+
+    fn utility(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        parse(socket, "", sql, &[]);
+        send(socket, b'D', b"S\0");
+        send(socket, b'B', b"\0\0\0\0\0\0\0\0");
+        send(socket, b'E', b"\0\0\0\0\0");
+        send(socket, b'S', b"");
+        ready(socket)
+    }
+
+    fn bound(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut bind = b"\0call\0".to_vec();
+        bind.extend(0u16.to_be_bytes());
+        bind.extend(1u16.to_be_bytes());
+        bind.extend(1u32.to_be_bytes());
+        bind.push(b'1');
+        bind.extend(1u16.to_be_bytes());
+        bind.extend(1u16.to_be_bytes());
+        send(socket, b'B', &bind);
+        send(socket, b'D', b"P\0");
+        send(socket, b'E', b"\0\0\0\0\0");
+        send(socket, b'S', b"");
+        ready(socket)
+    }
+
+    #[track_caller]
+    fn binary_result(messages: &[(u8, Vec<u8>)], value: i32) {
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
+        let description = &messages.iter().find(|m| m.0 == b'T').unwrap().1;
+        let end = 2 + description[2..].iter().position(|b| *b == 0).unwrap();
+        assert_eq!(&description[end + 7..end + 11], &23u32.to_be_bytes());
+        assert_eq!(&description[end + 17..end + 19], &1u16.to_be_bytes());
+        assert!(
+            messages.contains(&(
+                b'D',
+                [
+                    &1u16.to_be_bytes()[..],
+                    &4u32.to_be_bytes(),
+                    &value.to_be_bytes()
+                ]
+                .concat()
+            )),
+            "{messages:?}"
+        );
+        assert_eq!(messages.last(), Some(&(b'Z', vec![b'I'])));
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        service.close();
+        for database in ["cat61_function_a", "cat61_function_b"] {
+            let _ = native.execute(&format!("DROP DATABASE IF EXISTS {database}"));
+        }
+        for user in ["cat61_owner", "cat61_reader"] {
+            let _ = native.execute(&format!("DROP USER IF EXISTS '{user}'@'%'"));
+        }
+        domain.close();
+        assert!(TcpStream::connect(address).is_err());
+    });
+    for database in ["cat61_function_a", "cat61_function_b"] {
+        native
+            .execute(&format!("CREATE DATABASE {database}"))
+            .unwrap();
+    }
+    let connect = |user: &str, database: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let body = [
+            &196608u32.to_be_bytes()[..],
+            format!("user\0{user}\0database\0{database}\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let messages = ready(&mut socket);
+        assert!(!messages.iter().any(|m| m.0 == b'E'), "{messages:?}");
+        socket
+    };
+
+    let mut root = connect("root", "cat61_function_a");
+    ok(&mut root, "CREATE ROLE cat61_owner LOGIN", "CREATE ROLE");
+    ok(&mut root, "CREATE ROLE cat61_reader LOGIN", "CREATE ROLE");
+    for database in ["cat61_function_a", "cat61_function_b"] {
+        let mut admin = connect("root", database);
+        ok(
+            &mut admin,
+            "GRANT CREATE ON SCHEMA public TO cat61_owner",
+            "GRANT",
+        );
+    }
+
+    let mut owner = connect("cat61_owner", "cat61_function_a");
+    let mut reader = connect("cat61_reader", "cat61_function_a");
+    let mut second = connect("cat61_owner", "cat61_function_b");
+    let create = "CREATE FUNCTION public.cat61_add(a integer) RETURNS integer LANGUAGE SQL AS 'SELECT a + 1'";
+    let observer = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+    observer.execute("USE cat61_function_a").unwrap();
+    let definition_oid = |name: &str| {
+        let namespaces = observer.pg_namespace_facts().unwrap();
+        pg_sql_function_definitions(&namespaces)
+            .find(|definition| definition.name == name)
+            .map(|definition| definition.oid)
+    };
+    let call = "SELECT public.cat61_add(1)";
+    let drop = "DROP FUNCTION public.cat61_add(integer)";
+    ok(&mut owner, create, "CREATE FUNCTION");
+    let original_oid = definition_oid("cat61_add").unwrap();
+    check(&mut reader, call, "2");
+    parse(
+        &mut reader,
+        "call",
+        "SELECT public.cat61_add($1::integer)",
+        &[23],
+    );
+    send(&mut reader, b'D', b"Scall\0");
+    send(&mut reader, b'S', b"");
+    let messages = ready(&mut reader);
+    assert!(
+        messages.contains(&(b't', vec![0, 1, 0, 0, 0, 23])),
+        "{messages:?}"
+    );
+    assert!(messages.iter().any(|m| m.0 == b'T'));
+    binary_result(&bound(&mut reader), 2);
+    denied(&query(&mut owner, create), "42723", b'I');
+    denied(&query(&mut reader, drop), "42501", b'I');
+    denied(
+        &query(
+            &mut reader,
+            "CREATE FUNCTION public.cat61_denied(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1'",
+        ),
+        "42501",
+        b'I',
+    );
+    denied(
+        &query(&mut owner, "SELECT public.cat61_denied(1)"),
+        "42883",
+        b'I',
+    );
+    denied(
+        &query(
+            &mut owner,
+            "CREATE FUNCTION public.cat61_bad(integer) RETURNS integer LANGUAGE SQL AS 'SELECT ''not an integer'''",
+        ),
+        "0A000",
+        b'I',
+    );
+    denied(
+        &query(&mut owner, "SELECT public.cat61_bad(1)"),
+        "42883",
+        b'I',
+    );
+    assert!(definition_oid("cat61_denied").is_none());
+    assert!(definition_oid("cat61_bad").is_none());
+    denied(&query(&mut second, call), "42883", b'I');
+
+    let messages = utility(
+        &mut second,
+        "CREATE FUNCTION /* AS */ public.cat61_add(integer) RETURNS integer AS 'SELECT $1 + 9 /* ''; */' LANGUAGE SQL",
+    );
+    assert!(messages.contains(&(b'n', vec![])), "{messages:?}");
+    assert!(
+        messages.contains(&(b'C', b"CREATE FUNCTION\0".to_vec())),
+        "{messages:?}"
+    );
+    check(&mut second, call, "10");
+    check(&mut reader, call, "2");
+
+    let messages = ok(&mut owner, "BEGIN", "BEGIN");
+    assert_eq!(messages.last(), Some(&(b'Z', vec![b'T'])));
+    denied(&utility(&mut owner, drop), "0A000", b'E');
+    denied(&query(&mut owner, "SELECT 1"), "25P02", b'E');
+    ok(&mut owner, "ROLLBACK", "ROLLBACK");
+    check(&mut owner, call, "2");
+    ok(&mut owner, "SET search_path TO pg_catalog, public", "SET");
+    ok(&mut owner, "DROP FUNCTION cat61_add(int4)", "DROP FUNCTION");
+    assert!(definition_oid("cat61_add").is_none());
+    denied(&query(&mut reader, call), "42883", b'I');
+    denied(&bound(&mut reader), "42883", b'I');
+    check(&mut reader, "SELECT 1", "1");
+
+    ok(&mut owner, "RESET search_path", "RESET");
+    ok(
+        &mut owner,
+        "CREATE FUNCTION cat61_add(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1 + 3'",
+        "CREATE FUNCTION",
+    );
+    assert_ne!(definition_oid("cat61_add").unwrap(), original_oid);
+    binary_result(&bound(&mut reader), 4);
+    check(&mut second, call, "10");
+    let messages = utility(&mut second, drop);
+    assert!(
+        messages.contains(&(b'C', b"DROP FUNCTION\0".to_vec())),
+        "{messages:?}"
+    );
+    denied(&query(&mut second, call), "42883", b'I');
+    ok(&mut owner, drop, "DROP FUNCTION");
+}

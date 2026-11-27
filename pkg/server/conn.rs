@@ -905,6 +905,13 @@ pub struct SessionProcessSnapshot {
     pub start_time: SystemTime,
 }
 
+/// Persistent PostgreSQL SQL function changes supported by the session worker.
+#[derive(Clone, Debug)]
+pub enum PgSqlFunctionCommand {
+    Create(astersql_session::runtime::PgSqlFunctionSpec),
+    Drop { argument_type: u32 },
+}
+
 pub trait TiDBContext: Send + Sync {
     /// Assign the shared PG identity in the connection's owning session worker.
     fn pg_transaction_xid(&self) -> ConnResult<u32> {
@@ -954,6 +961,16 @@ pub trait TiDBContext: Send + Sync {
         Err(ConnError::Session(
             "PostgreSQL database metadata unavailable".into(),
         ))
+    }
+
+    /// Publish or remove a SQL function through the authenticated PG session worker.
+    fn pg_sql_function_ddl(
+        &self,
+        _schema: Option<String>,
+        _name: String,
+        _command: PgSqlFunctionCommand,
+    ) -> ConnResult<()> {
+        Err(ConnError::UnsupportedCommand(0))
     }
 
     /// Dispatch PG sequence operations to the connection's shared session worker.

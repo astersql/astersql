@@ -178,3 +178,7 @@ record_error 进入 E 时撤销 PG XID 锁，保留既有失败块协议和显�
 两个 AsterSQL 专用显式策略入口为 `ALTER ROLE root SET astersql.bootstrap_policy TO 'administrator'` 和 `ALTER DATABASE <db> SET astersql.legacy_acl_policy TO 'preserve_connect'`。它们分别转发既有 RoleUtility/DatabaseUtility 中的窄声明，不是普通 GUC 存储，也不自动作用于所有原生账户/历史库。仅支持这里列出的策略名和值；身份鉴权在运行层执行。
 
 `ALTER LANGUAGE internal OWNER TO root` 转发现有 SchemaUtility 的显式注册；`COMMENT ON DATABASE <db> IS <string-or-NULL>` 和 `COMMENT ON SCHEMA <schema> IS <string-or-NULL>` 转发同一元数据事务。角色/tablespace 注释和其他 language 能力仍门禁拒绝；显式用户事务内不执行这些元数据管理命令。客户端原始内省 SQL 无改写。
+
+## 持久 SQL 函数 DDL
+
+`SessionQuery::SqlFunction` 为简单查询和扩展协议提供同一条会话命令。CREATE/DROP 使用各自的命令标签及空结果元数据。事务门禁在 worker 发布前拒绝操作，事务错误由既有 ReadyForQuery 和 Sync/ROLLBACK 流程恢复。未限定名称使用当前会话的 search path。

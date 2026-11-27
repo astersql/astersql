@@ -186,3 +186,7 @@ PG 握手先无数据库创建 worker，再鉴权并调用 use_db。成功选择
 ## PG 活跃事务与锁探针
 
 SQL worker 转发 PgActiveXids/PgAgeReference/PgReleaseXid 请求到当前真实 session/Domain，保留线程所有权及错误传播。
+
+## 持久 SQL 函数 DDL
+
+`SessionRequest::PgSqlFunctionDdl` 在已认证的连接 worker 上调用会话的持久创建和删除 API。未限定的 CREATE 使用有效 search path 的首个 schema，未限定的 DROP 按函数查找顺序定位精确签名，包含隐式 `pg_catalog` 并跳过临时 schema。持久 API 在提交时验证权限、冲突及定义合法性，并原子更新定义和 ACL。

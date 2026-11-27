@@ -40,8 +40,8 @@ use astersql_util_sqlkiller::sqlkiller::{QueryInterrupted, SQLKiller};
 use crate::conn::{
     AUTH_NATIVE_PASSWORD, AuthRequest, CancellationToken, ColumnInfo, Command,
     CompressionAlgorithm, ConnError, ConnResult, ConnectionAliveProbe, ConnectionDomain, PacketIo,
-    PreparedMetadata, QueryResult, ResponseLifecycle, SessionDriver, SessionProcessSnapshot,
-    SessionState, TiDBContext, TlsState, Value,
+    PgSqlFunctionCommand, PreparedMetadata, QueryResult, ResponseLifecycle, SessionDriver,
+    SessionProcessSnapshot, SessionState, TiDBContext, TlsState, Value,
 };
 use crate::server::{Domain as ServerDomain, ServerDriver};
 
@@ -884,6 +884,12 @@ pub(crate) enum SessionRequest {
     PgTransactionXid {
         response: mpsc::SyncSender<ConnResult<u32>>,
     },
+    PgSqlFunctionDdl {
+        schema: Option<String>,
+        name: String,
+        command: PgSqlFunctionCommand,
+        response: mpsc::SyncSender<ConnResult<()>>,
+    },
     PgSequence {
         command: astersql_session::runtime::PgSequenceCommand,
         response: mpsc::SyncSender<ConnResult<Option<i64>>>,
@@ -1162,6 +1168,14 @@ fn run_session_worker(
             }
             SessionRequest::PgTransactionXid { response } => {
                 let _ = response.send(session.pg_transaction_xid().map_err(session_protocol_error));
+            }
+            SessionRequest::PgSqlFunctionDdl {
+                schema,
+                name,
+                command,
+                response,
+            } => {
+                let _ = response.send(pg_sql_function_ddl(&session, schema, &name, command));
             }
             SessionRequest::PgSequence { command, response } => {
                 let _ = response.send(
@@ -1639,6 +1653,85 @@ fn field_list_on_session(
 #[cfg(test)]
 pub(crate) static DIALECT_EXECUTIONS: Mutex<Vec<(String, astersql_parser_ast::SqlDialect)>> =
     Mutex::new(Vec::new());
+
+fn pg_sql_function_ddl(
+    session: &ConcreteSession,
+    schema: Option<String>,
+    name: &str,
+    command: PgSqlFunctionCommand,
+) -> ConnResult<()> {
+    use astersql_session::runtime::{
+        PgFunctionError, pg_extension_declarations, pg_sql_function_definitions,
+    };
+
+    let diagnostic = |state, message: &str| {
+        ConnError::PgFunction(PgFunctionError {
+            state,
+            message: message.into(),
+            detail: None,
+            hint: None,
+            position: None,
+        })
+    };
+    let schema = match (schema, &command) {
+        (Some(schema), _) => schema,
+        (None, PgSqlFunctionCommand::Create(_)) => session
+            .pg_effective_path()
+            .map_err(session_protocol_error)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| diagnostic("3F000", "no schema has been selected to create in"))?,
+        (None, PgSqlFunctionCommand::Drop { argument_type }) => {
+            let mut path = session
+                .pg_effective_path()
+                .map_err(session_protocol_error)?;
+            // Match the function binder's implicit catalog and temporary schema rules.
+            if !path.iter().any(|schema| schema == "pg_catalog") {
+                path.insert(0, "pg_catalog".into());
+            }
+            let namespaces = session
+                .pg_namespace_facts()
+                .map_err(session_protocol_error)?;
+            let extensions = pg_extension_declarations(&namespaces);
+            let arguments = [*argument_type];
+            let (schema, extension) = path
+                .iter()
+                .filter(|schema| !schema.starts_with("pg_temp_"))
+                .find_map(|schema| {
+                    let ns = namespaces
+                        .iter()
+                        .find(|ns| &ns.name == schema && ns.usage)?;
+                    let exists = pg_sql_function_definitions(&namespaces).any(|definition| {
+                        definition.namespace == ns.id
+                            && definition.name == name
+                            && definition.spec.argument_type == *argument_type
+                    });
+                    let extension = extensions.iter().any(|definition| {
+                        definition.namespace == ns.id
+                            && definition.name == name
+                            && definition.arguments == arguments
+                    });
+                    (exists || extension).then_some((schema, extension))
+                })
+                .ok_or_else(|| diagnostic("42883", "function does not exist"))?;
+            if extension {
+                return Err(diagnostic(
+                    "0A000",
+                    "DROP FUNCTION only supports stored SQL functions",
+                ));
+            }
+            schema.clone()
+        }
+    };
+    match command {
+        PgSqlFunctionCommand::Create(spec) => session.pg_create_sql_function(&schema, name, spec),
+        PgSqlFunctionCommand::Drop { argument_type } => {
+            session.pg_drop_sql_function(&schema, name, &[argument_type])
+        }
+    }
+    .map(|_| ())
+    .map_err(session_protocol_error)
+}
 
 pub(crate) fn session_protocol_error(error: astersql_session::SessionError) -> ConnError {
     if let Some(cause) = astersql_parser_terror::errors::Cause(Some(&error.clone().into_shared()))
@@ -2431,6 +2524,21 @@ impl TiDBContext for ConcreteTiDBContext {
     fn pg_transaction_xid(&self) -> ConnResult<u32> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send_request(SessionRequest::PgTransactionXid { response: tx })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_sql_function_ddl(
+        &self,
+        schema: Option<String>,
+        name: String,
+        command: PgSqlFunctionCommand,
+    ) -> ConnResult<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgSqlFunctionDdl {
+            schema,
+            name,
+            command,
+            response: tx,
+        })?;
         rx.recv().map_err(packet_error)?
     }
     fn pg_sequence(
