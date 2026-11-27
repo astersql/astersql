@@ -1,5 +1,5 @@
 // Copyright 2026 AsterSQL.
-use crate::conn::{ConnResult, SessionDriver, TiDBContext, TlsState};
+use crate::conn::{ConnResult, ConnectionDomain, SessionDriver, TiDBContext, TlsState};
 use crate::pg_conn::PgService;
 use crate::pg_transport::PgHandshakeIo;
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
@@ -7,11 +7,12 @@ use crate::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 use astersql_parser_ast::SqlDialect;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use std::collections::HashSet;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 struct ListenerDriver;
@@ -37,6 +38,7 @@ impl Domain for ListenerDriver {
 struct ObservedDriver {
     inner: ConcreteSessionDriver,
     opened: Mutex<Vec<Option<TlsState>>>,
+    contexts: Mutex<Vec<Weak<dyn TiDBContext>>>,
 }
 
 impl SessionDriver for ObservedDriver {
@@ -62,8 +64,29 @@ impl SessionDriver for ObservedDriver {
         dialect: SqlDialect,
     ) -> ConnResult<Arc<dyn TiDBContext>> {
         self.opened.lock().unwrap().push(tls.cloned());
-        self.inner
-            .open_ctx_with_dialect(id, capability, collation, database, tls, dialect)
+        let context = self
+            .inner
+            .open_ctx_with_dialect(id, capability, collation, database, tls, dialect)?;
+        self.contexts.lock().unwrap().push(Arc::downgrade(&context));
+        Ok(context)
+    }
+}
+
+struct ObservedConnectionDomain {
+    inner: Arc<CanonicalConnectionDomain>,
+    allocated: Mutex<HashSet<u64>>,
+}
+
+impl ConnectionDomain for ObservedConnectionDomain {
+    fn next_connection_id(&self) -> u64 {
+        let id = self.inner.next_connection_id();
+        assert!(self.allocated.lock().unwrap().insert(id));
+        id
+    }
+
+    fn release_connection_id(&self, id: u64) {
+        self.inner.release_connection_id(id);
+        assert!(self.allocated.lock().unwrap().remove(&id));
     }
 }
 
@@ -388,13 +411,21 @@ fn listener_config(cert: &Path, key: &Path) -> ServerConfig {
 
 fn start_server(config: ServerConfig) -> (RunningServer, Arc<ObservedDriver>) {
     let (driver, domain) = observed_runtime(BootstrapAuthMode::InsecureRootOnly);
+    (
+        start_server_with_runtime(config, driver.clone(), domain),
+        driver,
+    )
+}
+
+fn start_server_with_runtime(
+    config: ServerConfig,
+    driver: Arc<ObservedDriver>,
+    domain: Arc<dyn ConnectionDomain>,
+) -> RunningServer {
     let server = RunningServer(Server::new_test(config, Arc::new(ListenerDriver)));
-    server
-        .0
-        .set_connection_runtime(driver.clone(), domain)
-        .unwrap();
+    server.0.set_connection_runtime(driver, domain).unwrap();
     server.0.run(Arc::new(ListenerDriver)).unwrap();
-    (server, driver)
+    server
 }
 
 fn observed_runtime(
@@ -408,6 +439,7 @@ fn observed_runtime(
     let driver = Arc::new(ObservedDriver {
         inner: ConcreteSessionDriver::new_for_test(domain.clone(), auth_mode),
         opened: Mutex::new(Vec::new()),
+        contexts: Mutex::new(Vec::new()),
     });
     (driver, Arc::new(CanonicalConnectionDomain::new(domain)))
 }
@@ -770,6 +802,141 @@ fn pg15_tls_stream_startup_and_queries() {
     assert_eq!(pending.read(&mut [0]).unwrap(), 0);
     assert!(TcpStream::connect(addr).is_err());
     assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg15_tls_shutdown_releases_all_connection_stages() {
+    let certificates = CertificateDirectory::self_signed();
+    let cert = certificates.0.join("cert.pem");
+    let key = certificates.0.join("key.pem");
+    let client = client_config(&cert);
+    let config = listener_config(&cert, &key);
+    let (driver, domain) = observed_runtime(BootstrapAuthMode::InsecureRootOnly);
+    let domain = Arc::new(ObservedConnectionDomain {
+        inner: domain,
+        allocated: Mutex::new(HashSet::new()),
+    });
+    let start = || start_server_with_runtime(config.clone(), driver.clone(), domain.clone());
+    let assert_released = |service: &PgService| {
+        assert_eq!(service.resource_counts(), (0, 0, 0));
+        assert!(domain.allocated.lock().unwrap().is_empty());
+        assert!(
+            driver
+                .contexts
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|context| context.upgrade().is_none()),
+            "shared session contexts are still owned"
+        );
+    };
+    let authenticate = |addr| {
+        let mut stream = tls_connect(addr, &client);
+        stream.write_all(&startup(196610, "root")).unwrap();
+        assert_eq!(receive(&mut stream), (b'R', vec![0; 4]));
+        for _ in 0..6 {
+            assert_eq!(receive(&mut stream).0, b'S');
+        }
+        let (tag, key) = receive(&mut stream);
+        assert_eq!((tag, key.len()), (b'K', 36));
+        assert_eq!(receive(&mut stream), (b'Z', b"I".to_vec()));
+        stream
+    };
+
+    let server = start();
+    let addr = server.0.postgres_listener_addr().unwrap();
+    let service = server.0.postgres_service_for_test();
+    assert_released(&service);
+
+    let mut authenticated = authenticate(addr);
+    for (sql, tag, status) in [
+        (
+            &b"CREATE TABLE public.tls_shutdown_rows (id INT PRIMARY KEY)\0"[..],
+            &b"CREATE TABLE\0"[..],
+            b'I',
+        ),
+        (b"BEGIN\0", b"BEGIN\0", b'T'),
+        (
+            b"INSERT INTO public.tls_shutdown_rows VALUES (1)\0",
+            b"INSERT 0 1\0",
+            b'T',
+        ),
+    ] {
+        send(&mut authenticated, b'Q', sql);
+        assert_eq!(receive(&mut authenticated), (b'C', tag.to_vec()));
+        assert_eq!(receive(&mut authenticated), (b'Z', vec![status]));
+    }
+
+    let mut awaiting_ssl = connect(addr);
+    // A refused GSS probe proves the worker accepted the socket and is
+    // waiting for the next negotiation packet, here an SSLRequest.
+    awaiting_ssl.write_all(GSS_REQUEST_FRAME).unwrap();
+    expect_negotiation_byte(&mut awaiting_ssl, b'N');
+
+    let (mut handshake, mut handshaking) = begin_tls(addr, &client, "localhost");
+    let mut client_hello = Vec::new();
+    handshake.write_tls(&mut client_hello).unwrap();
+    // Keep the server blocked on a real, incomplete ClientHello after S.
+    handshaking.write_all(&client_hello[..3]).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while service.resource_counts() != (1, 3, 3) {
+        assert!(Instant::now() < deadline, "expected all three PG workers");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(domain.allocated.lock().unwrap().len(), 3);
+    assert!(matches!(&driver.opened.lock().unwrap()[..], [Some(_)]));
+    assert!(driver.contexts.lock().unwrap()[0].upgrade().is_some());
+
+    let started = Instant::now();
+    server.0.close();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown must interrupt the blocked sockets before the handshake deadline"
+    );
+    assert_tls_closed(&mut awaiting_ssl);
+    assert_tls_closed(&mut handshaking);
+    match authenticated.read(&mut [0]) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) => {}
+        result => panic!("authenticated TLS socket did not close: {result:?}"),
+    }
+    assert!(server.0.postgres_listener_addr().is_none());
+    assert!(TcpStream::connect(addr).is_err());
+    assert_released(&service);
+    server.0.close();
+    service.close();
+    assert_released(&service);
+    assert_eq!(driver.contexts.lock().unwrap().len(), 1);
+
+    // Restart against the same kernel and storage to verify the uncommitted
+    // write was rolled back and both rejection and normal termination clean up.
+    let restarted = start();
+    let addr = restarted.0.postgres_listener_addr().unwrap();
+    let service = restarted.0.postgres_service_for_test();
+    assert_released(&service);
+    let mut rejected = tls_connect(addr, &client);
+    rejected.write_all(&startup(196610, "intruder")).unwrap();
+    assert_error(&mut rejected, b"C28P01");
+
+    let mut healthy = authenticate(addr);
+    send(
+        &mut healthy,
+        b'Q',
+        b"SELECT id FROM public.tls_shutdown_rows\0",
+    );
+    assert_eq!(receive(&mut healthy).0, b'T');
+    assert_eq!(receive(&mut healthy), (b'C', b"SELECT 0\0".to_vec()));
+    assert_eq!(receive(&mut healthy), (b'Z', b"I".to_vec()));
+    send(&mut healthy, b'X', b"");
+    assert_tls_closed(&mut healthy);
+    restarted.0.close();
+    assert_released(&service);
+    assert_eq!(driver.contexts.lock().unwrap().len(), 3);
 }
 
 #[test]
