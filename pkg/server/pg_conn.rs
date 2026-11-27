@@ -503,6 +503,9 @@ impl PgService {
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
                     Err(e) => return Err(e),
                 };
+                if tag == b'p' {
+                    return Err(invalid("unexpected authentication response after startup"));
+                }
                 if tag == b'X' && body.is_empty() {
                     return Ok(true);
                 }
@@ -1269,12 +1272,11 @@ fn scram_exchange(
         .secure_random
         .fill(&mut suffix)
         .map_err(|_| invalid("secure random unavailable"))?;
-    let (nonce, challenge) = first.challenge(&credentials.verifier, &suffix);
-    write_authentication(socket, 11, challenge.as_bytes())?;
+    let pending = first.challenge(credentials, &suffix);
+    write_authentication(socket, 11, pending.server_first().as_bytes())?;
 
     let response = read_sasl_response(socket)?;
-    let (signature, identity) = match first.verify_final(&response, &nonce, &challenge, credentials)
-    {
+    let (signature, identity) = match pending.verify_final(&response) {
         Ok(verified) => verified,
         Err(FinalError::Invalid) => return Err(invalid("invalid SCRAM final response")),
         Err(FinalError::InvalidPassword) => return failure(socket),

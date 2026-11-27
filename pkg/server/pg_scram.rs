@@ -55,29 +55,50 @@ impl<'a> ClientFirst<'a> {
         })
     }
 
-    pub(crate) fn challenge(&self, verifier: &PgScramVerifier, suffix: &[u8]) -> (String, String) {
+    pub(crate) fn challenge(
+        self,
+        credentials: PgScramCredentials,
+        suffix: &[u8],
+    ) -> PendingScram<'a> {
         let nonce = format!("{}{}", self.nonce, STANDARD.encode(suffix));
         let server_first = format!(
             "r={nonce},s={},i={}",
-            STANDARD.encode(&verifier.salt),
-            verifier.iterations
+            STANDARD.encode(&credentials.verifier.salt),
+            credentials.verifier.iterations
         );
-        (nonce, server_first)
+        PendingScram {
+            first: self,
+            nonce,
+            server_first,
+            credentials,
+        }
+    }
+}
+
+/// A challenge accepts exactly one final response, including on failure.
+pub(crate) struct PendingScram<'a> {
+    first: ClientFirst<'a>,
+    nonce: String,
+    server_first: String,
+    credentials: PgScramCredentials,
+}
+
+impl PendingScram<'_> {
+    pub(crate) fn server_first(&self) -> &str {
+        &self.server_first
     }
 
     pub(crate) fn verify_final(
-        &self,
+        self,
         response: &[u8],
-        nonce: &str,
-        server_first: &str,
-        credentials: PgScramCredentials,
     ) -> Result<(String, VerifiedScramIdentity), FinalError> {
         let response = std::str::from_utf8(response).map_err(|_| FinalError::Invalid)?;
         let fields = attributes(response).ok_or(FinalError::Invalid)?;
         let [('c', binding), ('r', returned_nonce), .., ('p', proof)] = fields.as_slice() else {
             return Err(FinalError::Invalid);
         };
-        if *binding != STANDARD.encode(self.header) || *returned_nonce != nonce {
+        if *binding != STANDARD.encode(self.first.header) || *returned_nonce != self.nonce.as_str()
+        {
             return Err(FinalError::Invalid);
         }
         let (without_proof, _) = response.rsplit_once(",p=").ok_or(FinalError::Invalid)?;
@@ -88,9 +109,9 @@ impl<'a> ClientFirst<'a> {
             return Err(FinalError::Invalid);
         }
         let signature = verify_proof(
-            &credentials.verifier,
-            self.bare.as_bytes(),
-            server_first.as_bytes(),
+            &self.credentials.verifier,
+            self.first.bare.as_bytes(),
+            self.server_first.as_bytes(),
             without_proof.as_bytes(),
             decoded,
         )
@@ -98,9 +119,9 @@ impl<'a> ClientFirst<'a> {
         Ok((
             format!("v={}", STANDARD.encode(signature)),
             VerifiedScramIdentity {
-                matched_user: credentials.matched_user,
-                peer_host: credentials.peer_host,
-                matched_host: credentials.matched_host,
+                matched_user: self.credentials.matched_user,
+                peer_host: self.credentials.peer_host,
+                matched_host: self.credentials.matched_host,
             },
         ))
     }
@@ -121,6 +142,10 @@ fn attributes(message: &str) -> Option<Vec<(char, &str)>> {
         };
         // RFC 5802 reserves 'm' for mandatory extensions.
         if !key.is_ascii_alphabetic() || key == b'm' || seen[key as usize] || value.contains('\0') {
+            return None;
+        }
+        // PostgreSQL clients may omit the username value in client-first.
+        if value.is_empty() && !(key == b'n' && fields.is_empty()) {
             return None;
         }
         seen[key as usize] = true;

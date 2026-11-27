@@ -1,7 +1,8 @@
 // Copyright 2026 AsterSQL.
 
-use crate::pg_scram::verify_proof;
-use astersql_privilege_privileges::PgScramVerifier as ScramVerifier;
+use crate::pg_scram::{ClientFirst, FinalError, MECHANISM, verify_proof};
+use astersql_privilege_privileges::{PgScramCredentials, PgScramVerifier as ScramVerifier};
+use aws_lc_rs::{digest, hmac};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 // Fixed fixture derived independently from the public RFC 7677 section 3 example.
@@ -31,6 +32,140 @@ fn proof_fixture() -> (ScramVerifier, [u8; 32]) {
         .and_then(|bytes| bytes.try_into().ok())
         .expect("valid RFC 7677 proof fixture");
     (verifier, proof)
+}
+
+fn initial_parser_input(first: &[u8]) -> Vec<u8> {
+    [
+        MECHANISM.as_bytes(),
+        b"\0",
+        &i32::try_from(first.len()).unwrap().to_be_bytes(),
+        first,
+    ]
+    .concat()
+}
+
+fn credentials_fixture() -> PgScramCredentials {
+    PgScramCredentials {
+        login_user: "fixture".into(),
+        peer_host: "localhost".into(),
+        matched_user: "fixture".into(),
+        matched_host: "%".into(),
+        verifier: ScramVerifier {
+            iterations: 4096,
+            salt: vec![7; 16],
+            stored_key: [0; 32],
+            server_key: [1; 32],
+        },
+    }
+}
+
+#[test]
+fn pg15_scram_frames_initial_parser_rejects_invalid_input() {
+    let valid = initial_parser_input(b"n,,n=,r=client,z=optional");
+    assert!(ClientFirst::parse_initial(&valid).is_some());
+
+    let length_offset = MECHANISM.len() + 1;
+    let mut wrong_length = valid.clone();
+    wrong_length[length_offset..length_offset + 4].copy_from_slice(&i32::MAX.to_be_bytes());
+    for (case, input) in [
+        ("truncated length", valid[..length_offset + 3].to_vec()),
+        ("truncated first", valid[..valid.len() - 1].to_vec()),
+        ("declared length exceeds input", wrong_length),
+        ("missing first", initial_parser_input(b"")),
+        (
+            "final instead of first",
+            initial_parser_input(b"c=biws,r=client,p=AAAA"),
+        ),
+        (
+            "duplicate attribute",
+            initial_parser_input(b"n,,n=,r=client,r=other"),
+        ),
+        (
+            "mandatory extension",
+            initial_parser_input(b"n,,m=required,n=,r=client"),
+        ),
+        (
+            "empty extension",
+            initial_parser_input(b"n,,n=,r=client,z="),
+        ),
+    ] {
+        assert!(
+            ClientFirst::parse_initial(&input).is_none(),
+            "{case} must not produce a client-first state"
+        );
+    }
+}
+
+#[test]
+fn pg15_scram_frames_invalid_final_yields_no_identity() {
+    let input = initial_parser_input(b"n,,n=,r=client");
+    let suffix = b"synthetic suffix";
+    let nonce = format!("client{}", STANDARD.encode(suffix));
+    for (case, binding, extension, proof) in [
+        ("duplicate attribute", "biws", ",c=biws", CLIENT_PROOF),
+        ("mandatory extension", "biws", ",m=required", CLIENT_PROOF),
+        ("empty extension", "biws", ",z=", CLIENT_PROOF),
+        ("wrong channel binding", "eSws", "", CLIENT_PROOF),
+        (
+            "wrong decoded proof length",
+            "biws",
+            "",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+        ),
+        (
+            "invalid base64",
+            "biws",
+            "",
+            "!AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+        ("missing proof", "biws", "", ""),
+    ] {
+        let first = ClientFirst::parse_initial(&input).expect("synthetic client-first is valid");
+        let response = if proof.is_empty() {
+            format!("c={binding},r={nonce}{extension}")
+        } else {
+            format!("c={binding},r={nonce}{extension},p={proof}")
+        };
+        let pending = first.challenge(credentials_fixture(), suffix);
+        let result = pending.verify_final(response.as_bytes());
+        assert!(
+            matches!(result, Err(FinalError::Invalid)),
+            "{case} must fail validation before releasing an identity"
+        );
+    }
+}
+
+#[test]
+fn pg15_scram_frames_valid_final_releases_matched_identity() {
+    let input = initial_parser_input(b"n,,n=,r=client");
+    let first = ClientFirst::parse_initial(&input).expect("synthetic client-first is valid");
+    let suffix = b"synthetic suffix";
+    let final_bare = format!("c=biws,r=client{}", STANDARD.encode(suffix));
+
+    let mut credentials = credentials_fixture();
+    let client_key = [42_u8; 32];
+    let stored_key = digest::digest(&digest::SHA256, &client_key);
+    credentials
+        .verifier
+        .stored_key
+        .copy_from_slice(stored_key.as_ref());
+    let pending = first.challenge(credentials, suffix);
+    let transcript = format!("n=,r=client,{},{final_bare}", pending.server_first());
+    let client_signature = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, stored_key.as_ref()),
+        transcript.as_bytes(),
+    );
+    let proof: [u8; 32] =
+        std::array::from_fn(|index| client_key[index] ^ client_signature.as_ref()[index]);
+    let response = format!("{final_bare},p={}", STANDARD.encode(proof));
+    let Ok((_, identity)) = pending.verify_final(response.as_bytes()) else {
+        panic!("valid proof must release the matched identity");
+    };
+    let (user, peer_host, matched_host) = identity.into_parts();
+    assert_eq!(
+        (user.as_str(), peer_host.as_str(), matched_host.as_str()),
+        ("fixture", "localhost", "%")
+    );
 }
 
 #[test]
