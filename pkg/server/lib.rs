@@ -44,6 +44,9 @@ mod pg_oid_test;
 /// PostgreSQL 3.2 startup framing.
 pub mod pg_protocol;
 pub mod pg_result;
+mod pg_scram;
+#[cfg(test)]
+mod pg_scram_test;
 #[cfg(test)]
 mod pg_tls_test;
 mod pg_transport;
