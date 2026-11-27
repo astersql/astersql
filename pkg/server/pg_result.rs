@@ -4,7 +4,6 @@ use crate::conn::{ColumnInfo, NativeType, QueryResult, Value};
 use crate::pg_conn::write_message;
 use astersql_parser_ast as ast;
 use std::io;
-use std::net::TcpStream;
 
 fn parser_error(message: String) -> (&'static str, String) {
     let state = if message == "PostgreSQL float precision must be between 1 and 53"
@@ -1592,7 +1591,7 @@ pub(crate) fn encode_formats_interval(
     Ok(messages)
 }
 pub(crate) fn write_result(
-    socket: &mut TcpStream,
+    socket: &mut impl io::Write,
     result: &QueryResult,
     command: &str,
     style: astersql_types::pg_temporal::PgIntervalStyle,

@@ -7,9 +7,10 @@ use crate::conn::{
     SessionDriver, TiDBContext,
 };
 use crate::pg_protocol::{MAX_STARTUP_LENGTH, PROTOCOL_VERSION_30, parse_startup};
+use crate::pg_transport::{PgShutdown, PgTransport};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -48,7 +49,7 @@ pub struct PgService {
     stopped: AtomicBool,
     accept: Mutex<Option<JoinHandle<()>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
-    sockets: Mutex<HashMap<u64, TcpStream>>,
+    sockets: Mutex<HashMap<u64, PgShutdown>>,
     active: Mutex<HashMap<u32, Active>>,
 }
 impl PgService {
@@ -88,6 +89,16 @@ impl PgService {
         domain: Arc<dyn ConnectionDomain>,
         require_secure_transport: bool,
     ) -> io::Result<Arc<Self>> {
+        Self::start_with_tls(listener, driver, domain, require_secure_transport, || None)
+    }
+
+    pub(crate) fn start_with_tls(
+        listener: TcpListener,
+        driver: Arc<dyn SessionDriver>,
+        domain: Arc<dyn ConnectionDomain>,
+        require_secure_transport: bool,
+        tls_config: impl Fn() -> Option<Arc<rustls::ServerConfig>> + Send + 'static,
+    ) -> io::Result<Arc<Self>> {
         listener.set_nonblocking(true)?;
         let service = Arc::new(Self {
             startup_epoch_micros: std::time::SystemTime::now()
@@ -102,9 +113,9 @@ impl PgService {
             .spawn(move || {
                 while !owner.stopped.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((mut socket, _)) => {
+                        Ok((stream, _)) => {
                             let id = domain.next_connection_id();
-                            let Ok(control) = socket.try_clone() else {
+                            let Ok(control) = PgShutdown::new(&stream) else {
                                 domain.release_connection_id(id);
                                 continue;
                             };
@@ -112,19 +123,24 @@ impl PgService {
                             let connection_owner = owner.clone();
                             let driver = driver.clone();
                             let connection_domain = domain.clone();
+                            let tls_config = tls_config();
                             let result = thread::Builder::new()
                                 .name(format!("astersql-pg-{id}"))
                                 .spawn(move || {
-                                    let _ = socket.set_nonblocking(false);
-                                    let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
-                                    let _ = socket.set_write_timeout(Some(Duration::from_secs(10)));
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                                    let mut socket = PgTransport::Plain(stream);
                                     let result = connection_owner.negotiate(
                                         &mut socket,
                                         id,
                                         driver.as_ref(),
                                         require_secure_transport,
+                                        tls_config.as_ref(),
                                     );
-                                    if let Err(error) = result {
+                                    if let Err(error) = result
+                                        && socket.can_write_pg()
+                                    {
                                         let _ = write_error(
                                             &mut socket,
                                             "FATAL",
@@ -143,7 +159,7 @@ impl PgService {
                                             }
                                         }
                                     }
-                                    let _ = socket.shutdown(Shutdown::Both);
+                                    socket.close();
                                     connection_owner.sockets.lock().unwrap().remove(&id);
                                     connection_domain.release_connection_id(id);
                                 });
@@ -188,7 +204,7 @@ impl PgService {
             active.context.cancel();
         }
         for socket in self.sockets.lock().unwrap().values() {
-            let _ = socket.shutdown(Shutdown::Both);
+            socket.shutdown();
         }
         for worker in std::mem::take(&mut *self.workers.lock().unwrap()) {
             let _ = worker.join();
@@ -196,10 +212,11 @@ impl PgService {
     }
     fn negotiate(
         &self,
-        socket: &mut TcpStream,
+        socket: &mut PgTransport,
         id: u64,
         driver: &dyn SessionDriver,
         secure: bool,
+        tls_config: Option<&Arc<rustls::ServerConfig>>,
     ) -> io::Result<()> {
         // One negotiation request per mechanism; repeated negotiation cannot
         // keep an unauthenticated worker alive indefinitely.
@@ -215,11 +232,14 @@ impl PgService {
                     } else {
                         &mut gss
                     };
-                    if *seen {
+                    if *seen || socket.tls_state().is_some() {
                         return Err(invalid("repeated encryption request"));
                     }
                     *seen = true;
-                    socket.write_all(b"N")?;
+                    match (code, tls_config) {
+                        (SSL_REQUEST, Some(config)) => socket.upgrade_tls(config.clone())?,
+                        _ => socket.write_all(b"N")?,
+                    }
                 }
                 CANCEL_REQUEST => {
                     if !(16..=268).contains(&packet.len()) {
@@ -238,12 +258,13 @@ impl PgService {
                 },
             }
         };
-        if secure {
+        let tls_state = socket.tls_state();
+        if secure && tls_state.is_none() {
             write_error(
                 socket,
                 "FATAL",
                 "08004",
-                "PostgreSQL TLS is not supported; secure transport is required",
+                "PostgreSQL secure transport is required",
             )?;
             return Ok(());
         }
@@ -291,13 +312,14 @@ impl PgService {
         let pid = astersql_expression::pg_backend_pid(id)
             .ok_or_else(|| invalid("missing PostgreSQL connection identity"))?
             as u32;
+        let peer_host = socket.peer_addr()?.ip().to_string();
         // Open without a database, then select it only after authentication.
         let context = match driver.open_ctx_with_dialect(
             id,
             0,
             45,
             "",
-            None,
+            tls_state.as_ref(),
             astersql_parser_ast::SqlDialect::PostgreSQL,
         ) {
             Ok(c) => c,
@@ -308,7 +330,7 @@ impl PgService {
         };
         let result = (|| {
             let plugin = context
-                .auth_plugin_for_user(user, &socket.peer_addr()?.ip().to_string())
+                .auth_plugin_for_user(user, &peer_host)
                 .map_err(|e| invalid(&e.to_string()))?;
             if plugin != AUTH_NATIVE_PASSWORD {
                 write_error(
@@ -326,12 +348,12 @@ impl PgService {
             let request = AuthRequest {
                 identity: AuthIdentity {
                     username: user.clone(),
-                    hostname: socket.peer_addr()?.ip().to_string(),
+                    hostname: peer_host,
                     plugin,
                 },
                 auth_data: Vec::new(),
                 salt: Vec::new(),
-                tls_state: None,
+                tls_state,
                 attributes: BTreeMap::new(),
             };
             if let Err(e) = context.authenticate(&request) {
@@ -981,7 +1003,7 @@ impl PgService {
     /// semicolons in literals/comments never become protocol boundaries.
     fn query_block(
         &self,
-        socket: &mut TcpStream,
+        socket: &mut PgTransport,
         pid: u32,
         sql: &str,
         session: &mut crate::pg_session::PgSession,
@@ -1187,7 +1209,7 @@ impl PgService {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn read_initial(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
+fn read_initial(socket: &mut PgTransport) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     socket.read_exact(&mut header)?;
     let len = u32::from_be_bytes(header) as usize;
@@ -1199,7 +1221,7 @@ fn read_initial(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
     socket.read_exact(&mut packet[4..])?;
     Ok(packet)
 }
-pub(crate) fn read_message(socket: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+pub(crate) fn read_message(socket: &mut PgTransport) -> io::Result<(u8, Vec<u8>)> {
     let mut header = [0; 5];
     socket.read_exact(&mut header)?;
     let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
@@ -1210,13 +1232,15 @@ pub(crate) fn read_message(socket: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> 
     socket.read_exact(&mut body)?;
     Ok((header[0], body))
 }
-pub(crate) fn write_message(socket: &mut TcpStream, tag: u8, body: &[u8]) -> io::Result<()> {
-    socket.write_all(&[tag])?;
-    socket.write_all(&((body.len() + 4) as u32).to_be_bytes())?;
-    socket.write_all(body)
+pub(crate) fn write_message(socket: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
+    let mut header = [tag; 5];
+    header[1..].copy_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    socket.write_all(&header)?;
+    socket.write_all(body)?;
+    socket.flush()
 }
 pub(crate) fn write_error(
-    socket: &mut TcpStream,
+    socket: &mut PgTransport,
     severity: &str,
     state: &str,
     message: &str,
@@ -1228,7 +1252,7 @@ pub(crate) fn write_error(
 /// otherwise use the formal parser's quote/EOF cursor. Never locate errors in
 /// adapted SQL or infer a position from an engine message.
 pub(crate) fn write_sql_error(
-    socket: &mut TcpStream,
+    socket: &mut PgTransport,
     state: &str,
     message: &str,
     original_sql: &str,
@@ -1309,7 +1333,7 @@ pub(crate) fn write_sql_error(
 }
 
 fn write_error_position(
-    socket: &mut TcpStream,
+    socket: &mut PgTransport,
     severity: &str,
     state: &str,
     message: &str,
@@ -1319,7 +1343,7 @@ fn write_error_position(
 }
 
 pub(crate) fn write_function_error(
-    socket: &mut TcpStream,
+    socket: &mut PgTransport,
     state: &str,
     message: &str,
     position: Option<usize>,
@@ -1348,7 +1372,7 @@ pub(crate) fn temporal_error_detail(error: &crate::conn::ConnError) -> Option<&'
 }
 
 pub(crate) fn write_error_detail(
-    socket: &mut TcpStream,
+    socket: &mut PgTransport,
     state: &str,
     message: &str,
     detail: &str,
@@ -1357,7 +1381,7 @@ pub(crate) fn write_error_detail(
 }
 
 pub(crate) fn write_function_error_with_severity(
-    socket: &mut TcpStream,
+    socket: &mut PgTransport,
     severity: &str,
     state: &str,
     message: &str,

@@ -44,6 +44,9 @@ mod pg_oid_test;
 /// PostgreSQL 3.2 startup framing.
 pub mod pg_protocol;
 pub mod pg_result;
+#[cfg(test)]
+mod pg_tls_test;
+mod pg_transport;
 mod protocol_result;
 /// gRPC / RPC 服务端。
 pub mod rpc_server;

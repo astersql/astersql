@@ -767,7 +767,7 @@ pub struct Server {
     performance_schema_account_totals: Mutex<HashMap<(Option<String>, Option<String>), u64>>,
     active_tokens: AtomicUsize,
     tls_config: RwLock<Option<Arc<TlsConfig>>>,
-    session_tls_config: RwLock<Option<Arc<rustls::ServerConfig>>>,
+    session_tls_config: Arc<RwLock<Option<Arc<rustls::ServerConfig>>>>,
     standby: Arc<dyn StandbyController>,
     auto_id_service: RwLock<Option<Arc<dyn AutoIdService>>>,
 }
@@ -836,7 +836,7 @@ impl Server {
             performance_schema_account_totals: Mutex::new(HashMap::new()),
             active_tokens: AtomicUsize::new(0),
             tls_config: RwLock::new(tls_config.map(Arc::new)),
-            session_tls_config: RwLock::new(session_tls_config),
+            session_tls_config: Arc::new(RwLock::new(session_tls_config)),
             standby,
             auto_id_service: RwLock::new(None),
         });
@@ -906,6 +906,16 @@ impl Server {
             .postgres_addr
             .read()
             .expect("PostgreSQL address lock poisoned")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn postgres_service_for_test(&self) -> Arc<crate::pg_conn::PgService> {
+        self.postgres_service
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone()
     }
 
     pub fn listener_addr(&self) -> Option<SocketAddr> {
@@ -1163,11 +1173,18 @@ impl Server {
         let Some(domain) = self.connection_domain.read().unwrap().clone() else {
             return Ok(());
         };
-        let service = crate::pg_conn::PgService::start(
+        let tls_config = self.session_tls_config.clone();
+        let service = crate::pg_conn::PgService::start_with_tls(
             listener,
             driver,
             domain,
             astersql_util::misc::RequireSecureTransportEnabled(),
+            move || {
+                tls_config
+                    .read()
+                    .expect("session TLS config lock poisoned")
+                    .clone()
+            },
         )
         .map_err(|e| e.to_string())?;
         *self.postgres_service.lock().unwrap() = Some(service);

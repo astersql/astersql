@@ -3,9 +3,9 @@
 use crate::conn::{CancellationToken, PreparedMetadata, QueryResult, TiDBContext};
 use crate::conn_stmt::BinaryParam;
 use crate::pg_conn::{sqlstate, write_error, write_message};
+use crate::pg_transport::PgTransport;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::TcpStream;
 use std::sync::Arc;
 
 type Error = (&'static str, String);
@@ -1348,7 +1348,7 @@ impl Extended {
         &mut self,
         tag: u8,
         body: &[u8],
-        socket: &mut TcpStream,
+        socket: &mut PgTransport,
         context: &Arc<dyn TiDBContext>,
         execute: impl FnOnce(
             u32,
