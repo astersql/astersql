@@ -118,3 +118,5 @@ PG 活跃事务由 set_pg_xid_active/active_pg_xids 管理。已注册节点按 
 ## 2026-11-13 目录行更新粒度
 
 ddl_change_column_with_pg_xid and ddl_complete_postgresql_index carry the session PG writer identity through the existing canonical metadata write/publication. No separate version write or new transaction subsystem is introduced.
+
+The PostgreSQL identity and sequence rename entrypoints carry the statement XID to canonical metadata before publishing a new InfoSchema. Existing native CREATE TABLE and RENAME TABLE callers retain their original entrypoints.

@@ -2420,7 +2420,7 @@ fn pg13_036_identity_alteration_is_atomic() {
         },
     });
     let created = service
-        .create_table(
+        .create_table_with_identity_xid(
             storage.as_ref(),
             "test",
             TableInfo {
@@ -2431,6 +2431,7 @@ fn pg13_036_identity_alteration_is_atomic() {
                 ..Default::default()
             },
             false,
+            Some(10),
         )
         .unwrap();
     let table = created
@@ -2445,15 +2446,24 @@ fn pg13_036_identity_alteration_is_atomic() {
         .as_ref()
         .unwrap()
         .SequenceID;
+    let initial_sequence = created
+        .new_tables
+        .iter()
+        .find(|(_, t)| t.ID == sid)
+        .unwrap();
+    assert_eq!(
+        initial_sequence.1.PostgreSQLCatalogRowVersions.get("r"),
+        Some(&(1, 10))
+    );
     let mut version = created.schema_version;
-    for (option, value) in [
-        ("generated", 1),
-        ("increment", 3),
-        ("start", 11),
-        ("cycle", 1),
+    for (option, value, xid, expected_xmin) in [
+        ("generated", 1, None, 10),
+        ("increment", 3, Some(12), 12),
+        ("start", 11, Some(13), 13),
+        ("cycle", 1, Some(14), 14),
     ] {
         let change = service
-            .alter_postgresql_identity(storage.as_ref(), "test", table.ID, cid, option, value)
+            .alter_postgresql_identity(storage.as_ref(), "test", table.ID, cid, option, value, xid)
             .unwrap();
         assert_eq!(change.schema_version, version + 1);
         version = change.schema_version;
@@ -2469,6 +2479,10 @@ fn pg13_036_identity_alteration_is_atomic() {
             .map(|t| &t.1)
             .find(|t| t.ID == sid)
             .unwrap();
+        assert_eq!(
+            sequence.PostgreSQLCatalogRowVersions.get("r"),
+            Some(&(1, expected_xmin))
+        );
         let identity = owner.Columns[0].PostgreSQLIdentity.as_ref().unwrap();
         assert_eq!(identity.SequenceID, sid);
         assert_eq!(
@@ -2486,7 +2500,15 @@ fn pg13_036_identity_alteration_is_atomic() {
     ] {
         assert!(
             service
-                .alter_postgresql_identity(storage.as_ref(), "test", table.ID, cid, option, value)
+                .alter_postgresql_identity(
+                    storage.as_ref(),
+                    "test",
+                    table.ID,
+                    cid,
+                    option,
+                    value,
+                    Some(15),
+                )
                 .is_err()
         );
     }
@@ -2500,6 +2522,11 @@ fn pg13_036_identity_alteration_is_atomic() {
         .unwrap()
         .ModelMeta()
         .unwrap();
+    let durable_sequence = loaded.schema.TableByID(sid).unwrap().ModelMeta().unwrap();
+    assert_eq!(
+        durable_sequence.PostgreSQLCatalogRowVersions.get("r"),
+        Some(&(1, 14))
+    );
     let identity = durable.Columns[0].PostgreSQLIdentity.as_ref().unwrap();
     assert!(identity.Always && identity.Sequence.Cycle);
     assert_eq!(identity.Sequence.Start, 11);

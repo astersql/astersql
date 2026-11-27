@@ -201,45 +201,10 @@ def view_own(replay, owner, reader_role, cleanup):
         assert replay.query(f'SELECT seqrelid FROM pg_catalog.pg_sequence WHERE seqrelid={int(sequence)}') == []
 
 
-def sequence(replay, owner, reader_role, cleanup):
-    lib = replay.lib
-    ddl = lib['ddl']
-    current_name = 'dg_doc_s'
-
-    def drop():
-        ddl(owner, f'DROP SEQUENCE public.{current_name}')
-
-    ddl(owner, CREATE_SEQUENCE)
-    cleanup.callback(drop)
-    oid = replay.relation(current_name, 'S')
-    nextval = "SELECT pg_catalog.nextval('public.dg_doc_s'::regclass)"
-
-    with replay.prepare(35):
-        replay.simple(35, replay.namespace)
-
-        def version(phase):
-            assert replay.relation(current_name, 'S') == oid
-            xid = replay.scalar(f'SELECT xmin FROM pg_catalog.pg_class WHERE oid={int(oid)}')
-            assert xid is not None and 3 <= int(xid) <= MAX_OID, (phase, xid)
-            replay.rows(35, [[xid, oid, current_name.encode(), b'bigint', *SEQUENCE_OPTIONS,
-                              b'cat61_sequence_owner']])
-            lib['record'](phase=phase, sequence_oid=int(oid), xmin=int(xid))
-            return xid
-
-        before = version('create sequence')
-        replay.boundaries(35)
-        replay.query(nextval, expected=lib['FATAL_ERROR'], code='42501')
-        assert lib['query'](owner, nextval)[1] == [[b'7']]
-        assert version('owner nextval') == before
-        ddl(owner, f'GRANT USAGE ON SEQUENCE public.{current_name} TO {reader_role}')
-        granted = version('grant usage')
-        assert granted != before
-        # CACHE 5 reserves 7..19 in the owner's session. The reader starts at 22.
-        assert replay.query(nextval) == [[b'22']]
-        assert version('reader nextval') == granted
-        ddl(owner, f'ALTER SEQUENCE public.{current_name} RENAME TO dg_doc_s_renamed')
-        current_name = 'dg_doc_s_renamed'
-        assert version('rename sequence') not in (before, granted)
+def sequence(replay, owner, reader_role, cleanup, reference):
+    versions = runpy.run_path(str(HERE / 'sequence_versions.py'))
+    versions['run'](replay, owner, reader_role, cleanup, reference,
+                    CREATE_SEQUENCE, SEQUENCE_OPTIONS)
 
 
 def functions(replay, owner, _reader_role, _cleanup):
@@ -257,7 +222,7 @@ def functions(replay, owner, _reader_role, _cleanup):
         replay.rows(60, [])
 
 
-def workflow(lib, endpoint, bootstrap, case, frozen, common, precreated_view_owner=False):
+def workflow(lib, endpoint, bootstrap, case, frozen, common, precreated_view_owner=False, *, reference=False):
     database = f'cat61_{case}'
     owner = f'{database}_owner'
     reader = f'{database}_reader'
@@ -279,8 +244,11 @@ def workflow(lib, endpoint, bootstrap, case, frozen, common, precreated_view_own
               connect(*endpoint, database, reader) as observer,
               ExitStack() as objects):
             replay = Replay(lib, observer, frozen, CASE_REQUESTS[case], common)
-            {'view_own': view_own, 'sequence': sequence, 'functions': functions}[case](
-                replay, writer, reader, objects)
+            if case == 'sequence':
+                sequence(replay, writer, reader, objects, reference)
+            else:
+                {'view_own': view_own, 'functions': functions}[case](
+                    replay, writer, reader, objects)
     lib['record'](case=case, passed=True, cleanup='objects, connections, database and case-created roles')
 
 
@@ -331,7 +299,7 @@ def main():
                             'SELECT datcollate,datctype FROM pg_database WHERE datname=current_database()'):
                     lib['query'](admin, sql)
             for case in cases:
-                workflow(lib, endpoint, 'postgres', case, frozen, common)
+                workflow(lib, endpoint, 'postgres', case, frozen, common, reference=True)
     else:
         for case in cases:
             workflow(lib, (args.host, args.port), 'test', case, frozen, common,

@@ -519,8 +519,25 @@ impl DdlMetadataService {
         table: TableInfo,
         if_not_exists: bool,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        self.create_table_with_identity_xid(store, database, table, if_not_exists, None)
+    }
+
+    pub(crate) fn create_table_with_identity_xid(
+        &self,
+        store: &dyn kv::Storage,
+        database: &str,
+        table: TableInfo,
+        if_not_exists: bool,
+        identity_sequence_xid: Option<u32>,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         self.mutate(store, move |catalog| {
-            Self::create_table_change(catalog, database, table, if_not_exists)
+            Self::create_table_change(
+                catalog,
+                database,
+                table,
+                if_not_exists,
+                identity_sequence_xid,
+            )
         })
     }
 
@@ -529,6 +546,7 @@ impl DdlMetadataService {
         database: &str,
         mut table: TableInfo,
         if_not_exists: bool,
+        identity_sequence_xid: Option<u32>,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         let database = database.to_ascii_lowercase();
         let key = (database.clone(), catalog_table_name(&table));
@@ -615,6 +633,11 @@ impl DdlMetadataService {
                         .map(|(id, name)| (*id, format!("{name}__identity_{}", column.ID))),
                     ..Default::default()
                 };
+                if let Some(xid) = identity_sequence_xid {
+                    sequence
+                        .PostgreSQLCatalogRowVersions
+                        .insert("r".into(), (1, xid));
+                }
                 assign_table_physical_ids(catalog, &mut sequence);
                 identity.SequenceID = sequence.ID;
                 catalog.tables.insert(key, sequence.clone());
@@ -728,7 +751,7 @@ impl DdlMetadataService {
         let mut job_id = 0;
         let change = Self::mutate_transaction(transaction, |catalog, _| {
             job_id = allocate_id(catalog);
-            Self::create_table_change(catalog, database, table, if_not_exists)
+            Self::create_table_change(catalog, database, table, if_not_exists, None)
         })?;
         let schema = build_info_schema(&read_catalog(transaction)?);
         Ok((change, schema, job_id))
@@ -1077,6 +1100,15 @@ impl DdlMetadataService {
         store: &dyn kv::Storage,
         renames: Vec<(String, String, String, String)>,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        self.rename_tables_with_sequence_xid(store, renames, None)
+    }
+
+    pub(crate) fn rename_tables_with_sequence_xid(
+        &self,
+        store: &dyn kv::Storage,
+        renames: Vec<(String, String, String, String)>,
+        sequence_writer: Option<(i64, u32)>,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         self.mutate(store, move |catalog| {
             let renames = renames
                 .into_iter()
@@ -1161,6 +1193,14 @@ impl DdlMetadataService {
                     )));
                 }
                 change.old_tables.push((old_database, table.clone()));
+                if let Some((sequence_id, xid)) = sequence_writer {
+                    if table.ID != sequence_id || table.Sequence.is_none() {
+                        return Err(kv::errors::New("sequence identity changed before RENAME"));
+                    }
+                    if let Some(version) = table.PostgreSQLCatalogRowVersions.get_mut("r") {
+                        version.1 = xid;
+                    }
+                }
                 let old_database_id = table.DBID;
                 let new_database_id = catalog
                     .databases
@@ -1505,6 +1545,7 @@ impl DdlMetadataService {
         column_id: i64,
         option: &str,
         value: i64,
+        sequence_xid: Option<u32>,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         self.mutate(store, |catalog| {
             let (key, old) = catalog
@@ -1569,6 +1610,14 @@ impl DdlMetadataService {
                 return Err(kv::errors::New("invalid identity sequence bounds"));
             }
             identity.Sequence = config.clone();
+            // Sequence parameter options rewrite pg_class. SET GENERATED only
+            // changes the owning attribute's generation mode.
+            if let Some(xid) = sequence_xid
+                && option != "generated"
+                && let Some(version) = seq_new.PostgreSQLCatalogRowVersions.get_mut("r")
+            {
+                version.1 = xid;
+            }
             catalog.tables.insert(key, new.clone());
             catalog.tables.insert(seq_key, seq_new.clone());
             Ok(DdlMetadataChange {

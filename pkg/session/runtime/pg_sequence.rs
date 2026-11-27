@@ -105,6 +105,18 @@ impl ConcreteSession {
                 "sequence operation requires PostgreSQL dialect",
             ));
         }
+        // ALTER SEQUENCE has its own command tag. Its metadata writer is
+        // standalone, so reject it before a user transaction could leak a commit.
+        if matches!(
+            command,
+            PgSequenceCommand::OwnedBy { .. } | PgSequenceCommand::Rename { .. }
+        ) && self.state.borrow().transaction.is_some()
+        {
+            return Err(namespace_error(
+                "0A000",
+                "DDL inside a PostgreSQL transaction is unsupported",
+            ));
+        }
         if let PgSequenceCommand::AlterIdentity {
             schema,
             name,
@@ -135,8 +147,18 @@ impl ConcreteSession {
             if column.PostgreSQLIdentity.is_none() {
                 return Err(namespace_error("55000", "column is not an identity column"));
             }
+            let sequence_xid = (option != "generated")
+                .then(|| self.pg_transaction_xid())
+                .transpose()?;
             self.domain
-                .ddl_alter_postgresql_identity(&database, table.ID, column.ID, option, *value)
+                .ddl_alter_postgresql_identity(
+                    &database,
+                    table.ID,
+                    column.ID,
+                    option,
+                    *value,
+                    sequence_xid,
+                )
                 .map_err(|e| {
                     namespace_error(
                         if e.to_string().contains("unsupported") {
@@ -250,7 +272,13 @@ impl ConcreteSession {
                 }
                 let target = self.pg_bind_relation(schema, new_name, true)?;
                 self.domain
-                    .ddl_rename_tables(vec![(database.clone(), physical, database, target)])
+                    .ddl_rename_postgresql_sequence(
+                        &database,
+                        physical,
+                        target,
+                        table.ID,
+                        self.pg_transaction_xid()?,
+                    )
                     .map_err(|e| session_error("rename sequence", e))?;
                 Ok(None)
             }

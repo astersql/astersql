@@ -1259,6 +1259,10 @@ impl ConcreteSession {
             }
             return Ok(());
         }
+        let identity_sequence_xid = (self.sql_dialect() == ast::SqlDialect::PostgreSQL
+            && table.Columns.iter().any(|c| c.PostgreSQLIdentity.is_some()))
+        .then(|| self.pg_transaction_xid())
+        .transpose()?;
         let job_id = begin_runtime_ddl_job(
             &self.domain,
             &database,
@@ -1268,7 +1272,12 @@ impl ConcreteSession {
         let job_guard = RuntimeDdlJobGuard::new(job_id);
         let result = (|| {
             self.domain
-                .ddl_create_table(&database, table, statement.IfNotExists)
+                .ddl_create_table_with_identity_xid(
+                    &database,
+                    table,
+                    statement.IfNotExists,
+                    identity_sequence_xid,
+                )
                 .map_err(|error| session_error("persist CREATE TABLE metadata", error))?;
             self.pre_split_and_scatter(&database, relation_name(&statement.Table))?;
             self.update_self_version_with_retry()?;
@@ -1814,6 +1823,9 @@ impl ConcreteSession {
         };
         if let Some(owner) = table.PostgreSQLOwner {
             table.PostgreSQLAcl = Some(super::pg_table::default_sequence_acl(owner));
+            table
+                .PostgreSQLCatalogRowVersions
+                .insert("r".into(), (1, self.pg_transaction_xid()?));
         }
         self.domain
             .ddl_create_table(&database, table, statement.IfNotExists)

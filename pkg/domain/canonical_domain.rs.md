@@ -155,3 +155,5 @@ owner转移沿既有metadata事务同时重写合并表/列ACL身份；canonical
 ## 2026-11-13 目录行更新粒度
 
 PG rename uses change_column_with_pg_xid to update only the known a:<column ID> row in the existing canonical write. Native callers retain the original wrapper. complete_postgresql_index records a new i:<index ID> only with the PG writer XID and an already certified parent, after successful synchronous backfill; retries preserve the first version. Neither operation fabricates missing legacy facts.
+
+Identity sequences acquire their own initial `r` row version when they receive a physical ID in the CREATE TABLE transaction. Sequence rename checks the expected ID before changing its existing `r` version. Identity parameter updates write the known internal sequence version in the same transaction as the declaration. SET GENERATED and OWNED BY leave the sequence row version intact. Later DDL preserves missing historical version facts.
