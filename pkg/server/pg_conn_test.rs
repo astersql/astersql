@@ -450,19 +450,11 @@ impl ScramBudgetFixture {
     }
 
     fn connect(&self, user: &str) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
-        let mut socket = tls_connect(
+        scram_budget_connect(
             self.server.0.postgres_listener_addr().unwrap(),
             &self.client,
-        );
-        let mut packet = 196610u32.to_be_bytes().to_vec();
-        packet.extend_from_slice(format!("user\0{user}\0database\0pg17_budget\0\0").as_bytes());
-        socket
-            .write_all(&((packet.len() + 4) as u32).to_be_bytes())
-            .unwrap();
-        socket.write_all(&packet).unwrap();
-        socket.flush().unwrap();
-        assert_eq!(scram_auth_message(&mut socket, 10), b"SCRAM-SHA-256\0\0");
-        socket
+            user,
+        )
     }
 
     fn await_idle(&self) {
@@ -494,6 +486,23 @@ impl ScramBudgetFixture {
             "queued SQL must not create a database"
         );
     }
+}
+
+fn scram_budget_connect(
+    address: std::net::SocketAddr,
+    client: &Arc<rustls::ClientConfig>,
+    user: &str,
+) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    let mut socket = tls_connect(address, client);
+    let mut packet = 196610u32.to_be_bytes().to_vec();
+    packet.extend_from_slice(format!("user\0{user}\0database\0pg17_budget\0\0").as_bytes());
+    socket
+        .write_all(&((packet.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    socket.write_all(&packet).unwrap();
+    socket.flush().unwrap();
+    assert_eq!(scram_auth_message(&mut socket, 10), b"SCRAM-SHA-256\0\0");
+    socket
 }
 
 impl Drop for ScramBudgetFixture {
@@ -530,6 +539,208 @@ fn assert_budget_login(socket: &mut (impl Read + Write), signature: &str) {
     assert_eq!(message(socket), (b'Z', b"I".to_vec()));
     send(socket, b'X', b"");
     assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+}
+
+fn scram_shutdown_clients(fixture: &ScramBudgetFixture) -> Vec<ScramShutdownClient> {
+    let mut clients = Vec::new();
+    for stage in [
+        "before client-first",
+        "after server-first",
+        "partial client-final",
+    ] {
+        let mut socket = fixture.connect("pg17_budget");
+        let context = fixture.driver.latest_context();
+        assert_eq!(context.user_identity().unwrap(), "", "{stage}");
+        if stage != "before client-first" {
+            let (_, response, _) = scram_client_proof(&mut socket, b"pencil", "n", "");
+            if stage == "partial client-final" {
+                let mut frame = Vec::new();
+                send(&mut frame, b'p', response.as_bytes());
+                socket.write_all(&frame[..6]).unwrap();
+                socket.flush().unwrap();
+            }
+        }
+        clients.push(ScramShutdownClient {
+            stage,
+            socket,
+            context,
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.service.resource_counts() != (0, 3, 3) {
+        assert!(
+            Instant::now() < deadline,
+            "expected three pending PG workers"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fixture.driver.session_counts(), (3, 3, 3));
+    assert_eq!(fixture.ids.allocated_count(), 3);
+    clients
+}
+
+struct ScramShutdownClient {
+    stage: &'static str,
+    socket: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    context: Arc<dyn crate::conn::TiDBContext>,
+}
+
+fn assert_scram_context_closed(context: &dyn crate::conn::TiDBContext, stage: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while context.user_identity().is_ok() {
+        assert!(Instant::now() < deadline, "{stage}: context still open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(context.last_statement(), "", "{stage}");
+}
+
+fn assert_scram_healthy(mut socket: impl Read + Write) {
+    let (_, response, signature) = scram_client_proof(&mut socket, b"pencil", "n", "");
+    send(&mut socket, b'p', response.as_bytes());
+    assert_budget_login(&mut socket, &signature);
+}
+
+fn assert_scram_transport_closed(socket: &mut impl Read, stage: &str) {
+    let result = socket.read(&mut [0]);
+    assert!(
+        matches!(result, Ok(0))
+            || matches!(&result, Err(error) if matches!(error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)),
+        "{stage}: expected transport closure with no further PostgreSQL message"
+    );
+}
+
+fn assert_scram_workers_reaped(fixture: &ScramBudgetFixture) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let counts = fixture.service.resource_counts();
+        if counts == (0, 0, 0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected idle active/socket/worker counts (0, 0, 0), got {counts:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn pg15_scram_shutdown_disconnect_reaps_all_stages() {
+    let fixture = ScramBudgetFixture::start();
+    let contexts: Vec<_> = scram_shutdown_clients(&fixture)
+        .into_iter()
+        .map(
+            |ScramShutdownClient {
+                 stage,
+                 socket,
+                 context,
+             }| {
+                drop(socket);
+                (stage, context)
+            },
+        )
+        .collect();
+    for (stage, context) in &contexts {
+        assert_scram_context_closed(context.as_ref(), stage);
+    }
+    drop(contexts);
+    fixture.await_idle();
+    assert_scram_workers_reaped(&fixture);
+    assert_scram_healthy(fixture.connect("pg17_budget"));
+    fixture.finish();
+}
+
+#[test]
+fn pg15_scram_shutdown_deadline_reaps_all_stages() {
+    let fixture = ScramBudgetFixture::start();
+    let clients = scram_shutdown_clients(&fixture);
+    for ScramShutdownClient {
+        stage,
+        mut socket,
+        context,
+    } in clients
+    {
+        socket
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        assert_scram_transport_closed(&mut socket, stage);
+        assert_scram_context_closed(context.as_ref(), stage);
+    }
+    fixture.await_idle();
+    assert_scram_workers_reaped(&fixture);
+    assert_scram_healthy(fixture.connect("pg17_budget"));
+    fixture.finish();
+}
+
+#[test]
+fn pg15_scram_shutdown_stop_reaps_all_stages() {
+    let fixture = ScramBudgetFixture::start();
+    let clients = scram_shutdown_clients(&fixture);
+    let address = fixture.server.0.postgres_listener_addr().unwrap();
+    let started = Instant::now();
+    fixture.server.0.close();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    for ScramShutdownClient {
+        stage,
+        mut socket,
+        context,
+    } in clients
+    {
+        assert_scram_transport_closed(&mut socket, stage);
+        assert!(
+            context.user_identity().is_err(),
+            "{stage}: context still open"
+        );
+        assert_eq!(context.last_statement(), "", "{stage}");
+    }
+    assert!(fixture.server.0.postgres_listener_addr().is_none());
+    assert!(TcpStream::connect(address).is_err());
+    fixture.finish();
+    fixture.service.close();
+    assert_eq!(fixture.service.resource_counts(), (0, 0, 0));
+
+    let cert = fixture._certificates.0.join("cert.pem");
+    let key = fixture._certificates.0.join("key.pem");
+    let restarted = start_server_with_runtime(
+        listener_config(&cert, &key),
+        fixture.driver.clone(),
+        fixture.ids.clone(),
+    );
+    let restarted_service = restarted.0.postgres_service_for_test();
+    assert_scram_healthy(scram_budget_connect(
+        restarted.0.postgres_listener_addr().unwrap(),
+        &fixture.client,
+        "pg17_budget",
+    ));
+    restarted.0.close();
+    assert_eq!(restarted_service.resource_counts(), (0, 0, 0));
+    assert_eq!(fixture.driver.session_counts(), (4, 4, 0));
+    assert_eq!(fixture.ids.allocated_count(), 0);
+}
+
+#[test]
+fn pg15_scram_shutdown_rejects_queued_sql_and_keeps_cancel_separate() {
+    let fixture = ScramBudgetFixture::start();
+    let mut pending = fixture.connect("pg17_budget");
+    let context = fixture.driver.latest_context();
+    let (_, _, _) = scram_client_proof(&mut pending, b"pencil", "n", "");
+    assert_eq!(fixture.service.resource_counts().0, 0);
+    assert_eq!(fixture.ids.allocated_count(), 1);
+
+    // Independent CancelRequest, with a synthetic key, creates no session
+    // and does not authenticate or close the ongoing SCRAM connection.
+    let address = fixture.server.0.postgres_listener_addr().unwrap();
+    cancel_packet(address, &[0; 36]);
+    assert_eq!(fixture.driver.session_counts(), (1, 1, 1));
+    assert_eq!(context.user_identity().unwrap(), "");
+
+    send(&mut pending, b'Q', b"CREATE DATABASE pg17_never_created\0");
+    assert_scram_rejected(&mut pending, b"C08P01");
+    assert_scram_context_closed(context.as_ref(), "queued Query");
+    drop(context);
+    fixture.finish();
 }
 
 #[test]

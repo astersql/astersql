@@ -137,6 +137,7 @@ impl PgService {
             .name("astersql-pg-accept".into())
             .spawn(move || {
                 while !owner.stopped.load(Ordering::Acquire) {
+                    owner.reap_finished_workers();
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let accepted = Instant::now();
@@ -172,34 +173,12 @@ impl PgService {
                                     {
                                         let _ = write_connection_failure(&mut socket, &error);
                                     }
-                                    if let Some(pid) = astersql_expression::pg_backend_pid(id) {
-                                        let mut registry = connection_owner.active.lock().unwrap();
-                                        if registry
-                                            .get(&(pid as u32))
-                                            .is_some_and(|entry| entry.connection_id == id)
-                                        {
-                                            if let Some(active) = registry.remove(&(pid as u32)) {
-                                                let _ = active.context.close();
-                                            }
-                                        }
-                                    }
                                     socket.close();
                                     connection_owner.sockets.lock().unwrap().remove(&id);
                                     connection_domain.release_connection_id(id);
                                 });
                             match result {
-                                Ok(worker) => {
-                                    let mut workers = owner.workers.lock().unwrap();
-                                    let mut i = 0;
-                                    while i < workers.len() {
-                                        if workers[i].is_finished() {
-                                            let _ = workers.swap_remove(i).join();
-                                        } else {
-                                            i += 1;
-                                        }
-                                    }
-                                    workers.push(worker);
-                                }
+                                Ok(worker) => owner.workers.lock().unwrap().push(worker),
                                 Err(_) => {
                                     owner.sockets.lock().unwrap().remove(&id);
                                     domain.release_connection_id(id);
@@ -216,6 +195,25 @@ impl PgService {
         *service.accept.lock().unwrap() = Some(worker);
         Ok(service)
     }
+
+    fn reap_finished_workers(&self) {
+        let socket_count = self.sockets.lock().unwrap().len();
+        let mut workers = self.workers.lock().unwrap();
+        // Each worker unregisters its socket before exiting. Skip the scan
+        // while every tracked worker still has a registered socket.
+        if workers.len() <= socket_count {
+            return;
+        }
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].is_finished() {
+                let _ = workers.swap_remove(index).join();
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     pub fn close(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -477,7 +475,6 @@ impl PgService {
                         catalog_cancel: Arc::new(CancellationToken::new()),
                     });
                 } else {
-                    let _ = context.close();
                     write_error(
                         socket,
                         "FATAL",
