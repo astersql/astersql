@@ -24,6 +24,210 @@ fn pg_introspection_clients_mysql_only() {
 }
 
 #[test]
+fn pg15_libpq_scram() {
+    use crate::pg_tls_test::{
+        CertificateDirectory, ObservedConnectionDomain, ObservedDriver, listener_config,
+        start_server_with_runtime,
+    };
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::{
+        ConcreteSession, CreateAnalyzeSession, PgDatabaseCommand, PgSchemaCommand,
+    };
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Stdio};
+    use std::time::Instant;
+
+    const READER: &str = "scram_reader";
+    const DATABASE: &str = "scram_libpq";
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pg_security_libpq.py");
+
+    let (kernel, native) = CreateAnalyzeSession().unwrap();
+    crate::pg_conn_test::import_scram_user(&native, READER);
+    native
+        .execute("CREATE TABLE test.scram_mysql_probe (id INT)")
+        .unwrap();
+    native
+        .execute("INSERT INTO test.scram_mysql_probe VALUES (31)")
+        .unwrap();
+    let mut owner = ConcreteSession::new_with_dialect(kernel.clone(), SqlDialect::PostgreSQL);
+    owner.SetAuthenticatedUser("root".into(), true);
+    owner.execute("CREATE DATABASE scram_libpq").unwrap();
+    owner.execute("USE scram_libpq").unwrap();
+    owner
+        .pg_schema_command(&PgSchemaCommand::Owner {
+            schema: "public".into(),
+            owner: "root".into(),
+        })
+        .unwrap();
+    owner
+        .execute("CREATE TABLE auth_probe (id integer)")
+        .unwrap();
+    owner.execute("INSERT INTO auth_probe VALUES (1)").unwrap();
+    for (role, public, grant) in [("PUBLIC", true, false), (READER, false, true)] {
+        owner
+            .pg_database_facts(Some(&PgDatabaseCommand::Privileges {
+                database: DATABASE.into(),
+                role: role.into(),
+                public,
+                privileges: "CONNECT".into(),
+                grant,
+                grant_option: false,
+                cascade: false,
+            }))
+            .unwrap();
+        owner
+            .pg_schema_privilege_command(&PgSchemaCommand::Privileges {
+                schema: "public".into(),
+                grantee: role.into(),
+                public,
+                privileges: "USAGE".into(),
+                grant,
+                grant_option: false,
+                cascade: false,
+            })
+            .unwrap();
+    }
+    owner
+        .pg_schema_privilege_command(&PgSchemaCommand::TablePrivileges {
+            sequence: false,
+            columns: Vec::new(),
+            schema: Some("public".into()),
+            table: "auth_probe".into(),
+            grantee: READER.into(),
+            public: false,
+            privileges: "SELECT".into(),
+            grant: true,
+            grant_option: false,
+            cascade: false,
+        })
+        .unwrap();
+
+    let certificates = CertificateDirectory::ca_chain();
+    certificates.install_chain("leaf.pem", true);
+    let config = listener_config(
+        &certificates.0.join("chain.pem"),
+        &certificates.0.join("leaf.key"),
+    );
+    // The bootstrap exception is for the fixture's MySQL root only. The
+    // non-root PG account uses the normal shared SCRAM path and requires TLS.
+    let driver = Arc::new(ObservedDriver::new(
+        ConcreteSessionDriver::from_initialized_domain(
+            kernel.clone(),
+            BootstrapAuthMode::InsecureRootOnly,
+        ),
+    ));
+    let ids = Arc::new(ObservedConnectionDomain::new(Arc::new(
+        CanonicalConnectionDomain::new(kernel),
+    )));
+    let server = start_server_with_runtime(config, driver.clone(), ids.clone());
+    let pg = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let service = server.0.postgres_service_for_test();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    let mut mysql = TcpStream::connect(mysql_addr).unwrap();
+    mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut mysql);
+    let read_mysql = |socket: &mut TcpStream| {
+        assert_eq!(
+            mysql_query(socket, "SELECT id FROM test.scram_mysql_probe"),
+            vec![vec![Some(b"31".to_vec())]],
+        );
+    };
+    read_mysql(&mut mysql);
+    assert_eq!(ids.allocated_count(), 1);
+
+    struct Probe(Child);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+
+    let command = || {
+        let mut command = Command::new("python3");
+        command.args(["-E", SCRIPT]).env("LC_ALL", "C");
+        command
+    };
+    let mut opened = 0;
+    for protocol in ["3.0", "3.2"] {
+        for case in ["success", "wrong-password", "binding-required", "recovery"] {
+            let mut probe = Probe(
+                command()
+                    .args(["scram", "target", protocol, case])
+                    .arg(pg.port().to_string())
+                    .arg(certificates.0.join("root.pem"))
+                    .args([READER, DATABASE])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("start independent libpq probe"),
+            );
+            let mut output = BufReader::new(probe.0.stdout.take().unwrap());
+            let mut evidence = String::new();
+            output.read_line(&mut evidence).unwrap();
+            assert!(
+                evidence.starts_with("libpq "),
+                "protocol {protocol}, {case}: probe did not reach its checkpoint"
+            );
+            if matches!(case, "success" | "recovery") {
+                assert_eq!(service.resource_counts().0, 1);
+                assert_eq!(
+                    driver.latest_context().user_identity().unwrap(),
+                    "scram_reader@%"
+                );
+            }
+            read_mysql(&mut mysql);
+            drop(probe.0.stdin.take());
+            assert!(probe.0.wait().unwrap().success(), "libpq probe failed");
+            opened += 1;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while service.resource_counts() != (0, 0, 0)
+                || ids.allocated_count() != 1
+                || driver.session_counts().2 != 0
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "PG resources did not return to baseline"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(driver.session_counts(), (opened, opened, 0));
+            println!("{}", evidence.trim_end());
+        }
+    }
+    read_mysql(&mut mysql);
+    mysql_packet(&mut mysql, 0, &[0x01]);
+    drop(mysql);
+    server.0.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert_eq!(ids.allocated_count(), 0);
+    for addr in [pg, mysql_addr] {
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err());
+    }
+    println!(
+        "same MySQL connection read 31 before, during and after PG; active/socket/worker=(0,0,0), IDs=1 between probes, 0 after shutdown"
+    );
+    let certificate_path = certificates.0.clone();
+    drop(certificates);
+    assert!(!certificate_path.exists());
+
+    assert!(
+        command()
+            .args(["scram", "reference"])
+            .status()
+            .expect("start PostgreSQL 18.6 reference probe")
+            .success(),
+        "PostgreSQL 18.6 reference probe failed"
+    );
+}
+
+#[test]
 fn pg15_libpq_tls() {
     use crate::pg_tls_test::{
         CertificateDirectory, ObservedConnectionDomain, ObservedDriver, listener_config,

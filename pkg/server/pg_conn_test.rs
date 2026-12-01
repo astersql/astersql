@@ -1708,7 +1708,7 @@ const RFC_SCRAM_VERIFIER: &str = concat!(
     "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=",
 );
 
-fn import_scram_user(admin: &astersql_session::runtime::ConcreteSession, user: &str) {
+pub(super) fn import_scram_user(admin: &astersql_session::runtime::ConcreteSession, user: &str) {
     assert!(
         admin.execute(&format!(
             "CREATE USER '{user}'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{RFC_SCRAM_VERIFIER}' REQUIRE SSL"

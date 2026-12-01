@@ -1,9 +1,11 @@
-"""Independent PostgreSQL TLS policy probe driven by the Rust server test."""
+"""Independent PostgreSQL TLS and SCRAM probe driven by the Rust server test."""
 
 import ctypes as c
 import ctypes.util
 import os
 from pathlib import Path
+import re
+import secrets
 import select
 import signal
 import socket
@@ -13,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 
+REFERENCE_DSN = os.environ.get("PG18_REFERENCE_DSN")
+REFERENCE_PASSFILE = os.environ.get("PGPASSFILE")
 library = os.environ.get("PG_LIBPQ_LIBRARY")
 if not library:
     library = (
@@ -53,6 +57,33 @@ field_type = api("PQftype", c.c_uint, ptr, integer)
 is_null = api("PQgetisnull", integer, ptr, integer, integer)
 value = api("PQgetvalue", text, ptr, integer, integer)
 
+connect_start = api("PQconnectStartParams", ptr, c.POINTER(text), c.POINTER(text), integer)
+connect_poll = api("PQconnectPoll", integer, ptr)
+socket_fd = api("PQsocket", integer, ptr)
+trace = api("PQtrace", None, ptr, ptr)
+untrace = api("PQuntrace", None, ptr)
+trace_flags = api("PQsetTraceFlags", None, ptr, integer)
+error_field = api("PQresultErrorField", text, ptr, integer)
+field_name = api("PQfname", text, ptr, integer)
+field_size = api("PQfsize", integer, ptr, integer)
+field_modifier = api("PQfmod", integer, ptr, integer)
+field_format = api("PQfformat", integer, ptr, integer)
+server_version = api("PQserverVersion", integer, ptr)
+parameter_status = api("PQparameterStatus", text, ptr, text)
+
+
+class ConnectionOption(c.Structure):
+    _fields_ = [
+        ("keyword", text), ("envvar", text), ("compiled", text), ("value", text),
+        ("label", text), ("display", text), ("display_size", integer),
+    ]
+
+
+connection_info = api("PQconninfo", c.POINTER(ConnectionOption), ptr)
+free_connection_info = api("PQconninfoFree", None, c.POINTER(ConnectionOption))
+TRACE_LINE = re.compile(rb"^([FB])\t(?:\d+|NN)\t(\w+)([^\r\n]*)$", re.MULTILINE)
+
+
 CERTIFICATE_ERRORS = {
     "untrusted-ca": b"certificate verify failed",
     "wrong-hostname": b"does not match host name",
@@ -81,12 +112,7 @@ def connection(port, protocol, ca, host="localhost", mode="verify-full"):
         "connect_timeout": "5",
         "passfile": str(ca.with_name("unused-passfile")),
     }
-    array = text * (len(options) + 1)
-    conn = connect(
-        array(*(key.encode() for key in options), None),
-        array(*(os.fsencode(item) for item in options.values()), None),
-        0,
-    )
+    conn = connect(*connection_params(list(options.items())), 0)
     assert conn, "libpq returned no connection handle"
     try:
         yield conn
@@ -172,8 +198,292 @@ def reject_plaintext(upstream_port, protocol, ca, mode):
     return f"{mode}: SSLRequest, N, EOF, no retry"
 
 
+def libc_api(name, result, *args):
+    function = getattr(c.CDLL(None), name)
+    function.restype, function.argtypes = result, args
+    return function
+
+
+open_memstream = libc_api("open_memstream", ptr, c.POINTER(ptr), c.POINTER(c.c_size_t))
+flush_stream = libc_api("fflush", integer, ptr)
+close_stream = libc_api("fclose", integer, ptr)
+free_buffer = libc_api("free", None, ptr)
+
+
+# A public RFC 7677 fixture is imported by the target's shared account path.
+SCRAM_FIXTURE_PASSWORD = "pencil"
+AUTH_STEPS = [
+    ("B", "AuthenticationSASL"),
+    ("F", "SASLInitialResponse"),
+    ("B", "AuthenticationSASLContinue"),
+    ("F", "SASLResponse"),
+]
+SSL_START = [("F", "SSLRequest"), ("B", "SSLResponse"), ("F", "StartupMessage")]
+QUERY_STEPS = [
+    ("F", "Query"), ("B", "RowDescription"), ("B", "DataRow"),
+    ("B", "CommandComplete"), ("B", "ReadyForQuery"),
+]
+
+
+def connection_params(options):
+    array = text * (len(options) + 1)
+    return (
+        array(*(key.encode() for key, _ in options), None),
+        array(*(os.fsencode(item) for _, item in options), None),
+    )
+
+
+@contextmanager
+def traced_connection(options):
+    buffer, size = ptr(), c.c_size_t()
+    stream = open_memstream(c.byref(buffer), c.byref(size))
+    assert stream, "could not open an in-memory libpq trace"
+    conn = None
+    try:
+        conn = connect_start(*connection_params(options), 0)
+        assert conn, "libpq returned no connection handle"
+        trace(conn, stream)
+        # libpq regression mode suppresses SCRAM payloads and backend keys.
+        trace_flags(conn, 3)
+        direction = 2  # PGRES_POLLING_WRITING before the initial poll.
+        while direction in (1, 2):
+            fd = socket_fd(conn)
+            if fd < 0:
+                break
+            readable, writable, _ = select.select(
+                [fd] if direction == 1 else [], [fd] if direction == 2 else [], [], 5,
+            )
+            assert readable or writable, "libpq startup timed out"
+            direction = connect_poll(conn)
+
+        def snapshot():
+            assert flush_stream(stream) == 0, "could not flush libpq trace"
+            raw = c.string_at(buffer, size.value)
+            return [
+                (peer.decode(), message.decode(), detail)
+                for peer, message, detail in TRACE_LINE.findall(raw)
+            ]
+
+        yield conn, snapshot
+    finally:
+        if conn:
+            untrace(conn)
+            finish(conn)
+        close_stream(stream)
+        free_buffer(buffer)
+
+
+def scram_options(protocol, case, user, database, password):
+    return [
+        ("dbname", database), ("user", user), ("password", password),
+        ("sslmode", "verify-full"), ("sslcertmode", "disable"),
+        ("sslnegotiation", "postgres"), ("gssencmode", "disable"),
+        ("min_protocol_version", protocol), ("max_protocol_version", protocol),
+        ("channel_binding", "require" if case == "binding-required" else "disable"),
+        ("require_auth", "scram-sha-256"), ("connect_timeout", "5"),
+    ]
+
+
+def checked_query(conn, sql, expected_status):
+    result = execute(conn, sql)
+    assert result, "libpq returned no result handle"
+    if result_status(result) != expected_status:
+        state = error_field(result, ord("C"))
+        clear(result)
+        state = state.decode() if state and re.fullmatch(rb"[0-9A-Z]{5}", state) else "none"
+        raise AssertionError(f"SQL failed, SQLSTATE={state}")
+    return result
+
+
+def query_row(conn, sql, length):
+    result = checked_query(conn, sql, 2)
+    try:
+        assert (rows(result), columns(result)) == (1, length), "unexpected result shape"
+        return tuple(
+            (
+                value(result, 0, column), is_null(result, 0, column),
+                field_name(result, column), field_type(result, column), field_size(result, column),
+                field_modifier(result, column), field_format(result, column),
+            )
+            for column in range(length)
+        )
+    finally:
+        clear(result)
+
+
+def inspect_scram(side, protocol, case, user, options):
+    with traced_connection(options) as (conn, snapshot):
+        if case == "wrong-password" or (case == "binding-required" and side == "target"):
+            assert status(conn) == 1, "libpq accepted a rejected login"
+            messages = snapshot()
+            if case == "wrong-password":
+                assert [(peer, msg) for peer, msg, _ in messages] == (
+                    SSL_START + AUTH_STEPS + [("B", "ErrorResponse")]
+                ), "wrong-password login advanced past SCRAM proof or did not reach it"
+                assert re.search(rb' C "28P01"(?: |$)', messages[-1][2]), (
+                    "wrong-password login did not report SQLSTATE 28P01"
+                )
+                state = "28P01"
+            else:
+                # libpq 18 rejects the mechanism before tracing AuthenticationSASL.
+                assert [(peer, msg) for peer, msg, _ in messages] == SSL_START, (
+                    "channel binding rejection sent an unexpected authentication response"
+                )
+                assert b"server did not offer an authentication method that supports channel binding" in error(conn), (
+                    "libpq did not diagnose missing channel binding support"
+                )
+                state = "none (client rejected mechanism)"
+            result = f"rejected, SQLSTATE={state}, no ready/query"
+        else:
+            assert status(conn) == 0, "verified SCRAM login failed"
+            assert ssl_in_use(conn) == 1, "login did not use TLS"
+            assert protocol_version(conn) == {"3.0": 30000, "3.2": 30002}[protocol]
+            assert transaction_status(conn) == 0, "login did not become idle"
+            identity, = query_row(conn, b"SELECT current_user", 1)
+            row = query_row(conn, b"SELECT id, CAST(NULL AS integer) AS missing FROM public.auth_probe", 2)
+            assert identity == (user.encode(), 0, b"current_user", 19, 64, -1, 0), (
+                f"unexpected current_user scalar: {identity!r}"
+            )
+            assert row == (
+                (b"1", 0, b"id", 23, 4, -1, 0),
+                (b"", 1, b"missing", 23, 4, -1, 0),
+            ), f"unexpected authorized row: {row!r}"
+            assert transaction_status(conn) == 0, "query did not return to idle"
+            messages = snapshot()
+            order = [(peer, msg) for peer, msg, _ in messages]
+            # libpq 18 does not print AuthenticationOk; successful PQconnectPoll
+            # requires accepting that message before processing ReadyForQuery.
+            prefix = SSL_START + AUTH_STEPS + [("B", "AuthenticationSASLFinal")]
+            assert order[:len(prefix)] == prefix, f"unexpected TLS/SCRAM message order: {order}"
+            assert order[-12:] == [
+                ("B", "BackendKeyData"), ("B", "ReadyForQuery"),
+            ] + QUERY_STEPS * 2, f"unexpected startup or query completion order: {order}"
+            parameters = order[len(prefix):-12]
+            assert parameters and all(step == ("B", "ParameterStatus") for step in parameters)
+            for _, msg, detail in messages:
+                if msg == "ReadyForQuery":
+                    assert detail.strip() == b"I", "unexpected ReadyForQuery transaction state"
+            mechanism = b"SCRAM-SHA-256-PLUS" if case == "binding-required" else b"SCRAM-SHA-256"
+            assert messages[4][2].split()[0] == b'"' + mechanism + b'"', "unexpected SCRAM mechanism"
+            result = (
+                f"build={parameter_status(conn, b'server_version').decode()}, "
+                f"verify-full, {mechanism.decode()}, "
+                f"(value, NULL flag, name, OID, size, typmod, format)={identity!r},{row!r}"
+            )
+        assert messages[1][2].strip() == b"S", "server did not accept SSLRequest"
+        sequence = ">".join(msg for _, msg, _ in messages)
+        print(f"libpq {version()} {side} protocol {protocol} {case}: {result}; {sequence}", flush=True)
+        if side == "target":
+            # Keep each successful PG session alive while Rust reads on the same Server's MySQL connection.
+            sys.stdin.readline()
+
+
+def reference_scram():
+    assert REFERENCE_DSN, "PG18_REFERENCE_DSN must select a TLS-enabled PostgreSQL 18.6 reference"
+    # The DSN is expanded by libpq. Diagnostics below use only allowlisted fields.
+    options = [("dbname", REFERENCE_DSN)]
+    if REFERENCE_PASSFILE:
+        options.append(("passfile", REFERENCE_PASSFILE))
+    options.extend([("sslmode", "verify-full"), ("gssencmode", "disable"), ("connect_timeout", "5")])
+
+    def open_reference(params):
+        conn = connect(*connection_params(params), 1)
+        assert conn, "libpq returned no reference handle"
+        return conn
+
+    def command(conn, sql):
+        clear(checked_query(conn, sql.encode(), 1))
+
+    admin = open_reference(options)
+    role = "pg20_" + secrets.token_hex(8)
+    database = role + "_db"
+    temporary_password = secrets.token_hex(24)
+    role_created = database_created = False
+    try:
+        assert status(admin) == 0 and ssl_in_use(admin) == 1, "reference admin verify-full connection failed"
+        assert server_version(admin) == 180006, "reference must be exactly PostgreSQL 18.6"
+        build, = query_row(admin, b"SELECT version()", 1)
+        print(f"libpq {version()} reference build: {build[0].decode()}", flush=True)
+        command(admin, "SET password_encryption = 'scram-sha-256'")
+        command(admin, f"CREATE ROLE {role} LOGIN PASSWORD '{temporary_password}'")
+        role_created = True
+        command(admin, f"CREATE DATABASE {database}")
+        database_created = True
+        command(admin, f"REVOKE CONNECT ON DATABASE {database} FROM PUBLIC")
+        command(admin, f"GRANT CONNECT ON DATABASE {database} TO {role}")
+        owner = open_reference(options + [("dbname", database)])
+        try:
+            assert status(owner) == 0, "could not connect to the isolated reference database"
+            command(owner, "CREATE TABLE public.auth_probe (id integer)")
+            command(owner, "INSERT INTO public.auth_probe VALUES (1)")
+            command(owner, "REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+            command(owner, f"GRANT USAGE ON SCHEMA public TO {role}")
+            command(owner, f"GRANT SELECT ON TABLE public.auth_probe TO {role}")
+        finally:
+            finish(owner)
+
+        settings = connection_info(admin)
+        assert settings, "could not obtain reference connection options"
+        try:
+            location = []
+            for option in settings:
+                if not option.keyword:
+                    break
+                if option.keyword in (b"host", b"hostaddr", b"port", b"sslrootcert") and option.value:
+                    location.append((option.keyword.decode(), option.value))
+        finally:
+            free_connection_info(settings)
+
+        for protocol in ("3.0", "3.2"):
+            for case in ("success", "wrong-password", "binding-required", "recovery"):
+                password = temporary_password + "0" if case == "wrong-password" else temporary_password
+                inspect_scram("reference", protocol, case, role, location + scram_options(
+                    protocol, case, role, database, password,
+                ))
+    finally:
+        try:
+            if database_created:
+                command(admin, f"DROP DATABASE {database}")
+        finally:
+            try:
+                if role_created:
+                    command(admin, f"DROP ROLE {role}")
+            finally:
+                finish(admin)
+    print("reference temporary database and role removed", flush=True)
+
+
+def scram_main(args):
+    if args == ["reference"]:
+        reference_scram()
+        return
+    side, protocol, case, port, ca, user, database = args
+    assert side == "target"
+    password = SCRAM_FIXTURE_PASSWORD + "0" if case == "wrong-password" else SCRAM_FIXTURE_PASSWORD
+    location = [("host", "localhost"), ("hostaddr", "127.0.0.1"), ("port", port), ("sslrootcert", ca)]
+    inspect_scram(side, protocol, case, user, location + scram_options(
+        protocol, case, user, database, password,
+    ))
+
+
+
+def interrupted(_signum, _frame):
+    raise AssertionError("libpq probe interrupted or timed out")
+
+
 def main():
     # Bound PQexec as well as connection setup and the relay's socket reads.
+    if sys.argv[1] == "scram":
+        for sig in (signal.SIGALRM, signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, interrupted)
+        signal.alarm(45 if sys.argv[2:] == ["reference"] else 20)
+        try:
+            scram_main(sys.argv[2:])
+        except AssertionError as failure:
+            sys.exit(str(failure) or "libpq SCRAM assertion failed")
+        finally:
+            signal.alarm(0)
+        return
     signal.alarm(20)
     mode, protocol, case, tls_port, plain_port, path = sys.argv[1:]
     assert mode == "tls"
