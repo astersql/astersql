@@ -24,11 +24,10 @@ use chrono::TimeZone;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::sync::Mutex;
 use task_stmtsummary_v2::*;
 
 /// 串行化依赖全局日志路径的文件测试，避免互相覆盖。
-static FILE_TEST_LOCK: Mutex<()> = Mutex::new(());
+use crate::testkit::STMT_SUMMARY_FILE_TEST_LOCK as FILE_TEST_LOCK;
 
 #[test]
 fn go_merge_38_history_reader_open_ended_ranges() {

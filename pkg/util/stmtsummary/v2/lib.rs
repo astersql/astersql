@@ -44,6 +44,7 @@ pub use column::*;
 mod logger;
 pub use logger::*;
 mod reader;
+mod reader_projection;
 pub use reader::*;
 mod stmtsummary;
 pub use stmtsummary::*;
@@ -51,6 +52,7 @@ pub use stmtsummary::*;
 #[cfg(test)]
 pub mod testkit {
     pub(crate) static SQL_LENGTH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static STMT_SUMMARY_FILE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     pub mod testsetup {
         pub use testsetup_dependency::*;
     }
@@ -75,6 +77,10 @@ mod main_test {
 #[cfg(test)]
 #[path = "reader_test.rs"]
 mod reader_test;
+
+#[cfg(test)]
+#[path = "reader_projection_test.rs"]
+mod reader_projection_test;
 
 #[cfg(test)]
 #[path = "record_test.rs"]

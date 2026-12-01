@@ -45,7 +45,7 @@
 - 最新执行状态：`PlanInCache`、`PlanInBinding`、`StorageKV`、`StorageMPP` 在 `Add` 中由本次输入覆盖；`PlanCacheUnqualifiedLastReason` 保存最近一次非空原因。`Merge` 只合并其代码明确覆盖的聚合字段，不能假设所有“最新状态”字段都会被另一个记录覆盖。
 - 全局配置：两个原子上限对进程内所有 v2 摘要实例生效。`StmtSummary::SetMaxSQLLength` 会同步 `GLOBAL_MAX_SQL_LENGTH`；测试通过全局互斥锁串行修改并在断言后恢复默认值。
 
-`StmtRecord` 可被克隆用于窗口快照和驱逐日志。Serde 默认把字段改成 snake_case；`Begin`、`End`、`Digest`、`ExecCount` 和 IA 字段有显式契约。`SystemTime`、`Duration`、集合/映射的持久化格式因此也是日志兼容面，修改字段或 serde 属性需要考虑历史记录反序列化。
+`StmtRecord` 可被克隆用于窗口快照和驱逐日志。Serde 默认把字段改成 snake_case；`Begin`、`End`、`Digest`、`ExecCount` 和 IA 字段有显式契约。历史文本投影涉及的字段额外接受 Go 日志的 `normalized_sql`、`binding_sql`、`sample_sql`、`prev_sql`、`sample_plan`、`sample_binary_plan`、`plan_hint` 与 `plan_cache_unqualified_last_reason` 拼写；这些 alias 只扩展反序列化兼容性，不改变 Rust 既有序列化键。`SystemTime`、`Duration`、集合/映射的持久化格式因此也是日志兼容面，修改字段或 serde 属性需要考虑历史记录反序列化。
 
 ## 依赖与调用关系
 

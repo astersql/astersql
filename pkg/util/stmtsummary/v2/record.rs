@@ -129,18 +129,24 @@ pub struct StmtRecord {
     pub Digest: String,
     pub PlanDigest: String,
     pub StmtType: String,
+    #[serde(alias = "normalized_sql")]
     pub NormalizedSQL: String,
     pub TableNames: String,
     pub IsInternal: bool,
+    #[serde(alias = "binding_sql")]
     pub BindingSQL: String,
     pub BindingDigest: String,
     #[serde(rename = "sample_sql", alias = "sample_s_q_l")]
     pub SampleSQL: String,
     pub Charset: String,
     pub Collation: String,
+    #[serde(alias = "prev_sql")]
     pub PrevSQL: String,
+    #[serde(alias = "sample_plan")]
     pub SamplePlan: String,
+    #[serde(alias = "sample_binary_plan")]
     pub SampleBinaryPlan: String,
+    #[serde(alias = "plan_hint")]
     pub PlanHint: String,
     pub IndexNames: Vec<String>,
     #[serde(rename = "exec_count")]
@@ -255,6 +261,7 @@ pub struct StmtRecord {
     pub MaxWRU: f64,
     pub MaxRUWaitDuration: Duration,
     pub PlanCacheUnqualifiedCount: i64,
+    #[serde(alias = "plan_cache_unqualified_last_reason")]
     pub PlanCacheUnqualifiedLastReason: String,
     pub SumMemArbitration: f64,
     pub MaxMemArbitration: f64,

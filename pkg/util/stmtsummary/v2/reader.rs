@@ -21,6 +21,7 @@
 
 #![allow(dead_code, non_camel_case_types, non_snake_case)]
 
+use crate::reader_projection::{StmtRecordProjection, makeStmtRecordProjection};
 use crate::{
     ColumnContext, ColumnFactory, ColumnValue, StmtRecord, makeColumnFactories, model, types,
 };
@@ -438,6 +439,7 @@ pub fn NewHistoryReader(
         time_ranges,
     ));
     let factories = makeColumnFactories(columns);
+    let projection = makeStmtRecordProjection(columns);
     let context = ColumnContext::new(instance_addr, time_location);
     let scheduler_cancelled = Arc::clone(&cancelled);
     let scheduler = thread::spawn(move || {
@@ -446,6 +448,7 @@ pub fn NewHistoryReader(
             concurrent,
             context,
             factories,
+            projection,
             checker,
             scheduler_cancelled,
             rows_tx,
@@ -508,6 +511,7 @@ fn scheduleTasks(
     concurrent: usize,
     context: ColumnContext,
     factories: Vec<ColumnFactory>,
+    projection: Option<StmtRecordProjection>,
     checker: Arc<StmtChecker>,
     cancelled: Arc<AtomicBool>,
     rows_tx: Sender<Vec<Vec<ColumnValue>>>,
@@ -538,6 +542,7 @@ fn scheduleTasks(
         let parse_error_tx = error_tx.clone();
         let context = context.clone();
         let factories = factories.clone();
+        let projection = projection;
         workers.push(thread::spawn(move || {
             scanWorker(
                 files_rx,
@@ -551,6 +556,7 @@ fn scheduleTasks(
                 lines_rx,
                 &context,
                 &factories,
+                projection,
                 parse_checker,
                 parse_cancelled,
                 rows_tx,
@@ -566,9 +572,10 @@ fn scheduleTasks(
         let error_tx = error_tx.clone();
         let context = context.clone();
         let factories = factories.clone();
+        let projection = projection;
         workers.push(thread::spawn(move || {
             parseWorker(
-                lines_rx, &context, &factories, checker, cancelled, rows_tx, error_tx,
+                lines_rx, &context, &factories, projection, checker, cancelled, rows_tx, error_tx,
             );
         }));
     }
@@ -799,17 +806,17 @@ fn skipJSONValue(line: &[u8], mut i: usize) -> Option<usize> {
 
 /// 持久化 JSON 行：完整 StmtRecord + 可选 evicted 标记。
 #[derive(Deserialize)]
-struct stmtPersistedRecord {
+pub(crate) struct stmtPersistedRecord {
     #[serde(flatten)]
-    record: StmtRecord,
+    pub(crate) record: StmtRecord,
     #[serde(default, rename = "evicted")]
-    evicted: bool,
+    pub(crate) evicted: bool,
 }
 
 // The source regression requires encoding/json's last case-folded digest and
 // replacement of invalid UTF-8. Keep the normal typed path for ordinary records;
 // normalize only exceptional shapes at this historical-log boundary.
-fn decodePersistedRecord(
+pub(crate) fn decodePersistedRecord(
     line: &[u8],
     digest: Option<&str>,
 ) -> Result<stmtPersistedRecord, serde_json::Error> {
@@ -852,6 +859,7 @@ fn parseWorker(
     lines_rx: Receiver<Vec<Vec<u8>>>,
     context: &ColumnContext,
     factories: &[ColumnFactory],
+    projection: Option<StmtRecordProjection>,
     checker: Arc<StmtChecker>,
     cancelled: Arc<AtomicBool>,
     rows_tx: Sender<Vec<Vec<ColumnValue>>>,
@@ -869,7 +877,17 @@ fn parseWorker(
             {
                 continue;
             }
-            let Ok(persisted) = decodePersistedRecord(&line, digest) else {
+            let projected;
+            let decode_line = if let Some(projection) = projection {
+                projected = match projection.project(&line) {
+                    Ok(projected) => projected,
+                    Err(_) => continue,
+                };
+                projected.as_slice()
+            } else {
+                line.as_slice()
+            };
+            let Ok(persisted) = decodePersistedRecord(decode_line, digest) else {
                 continue;
             };
             // 历史查询跳过淘汰汇总行，仅保留真实 digest 记录。
