@@ -22,30 +22,30 @@ impl PgShutdown {
 }
 
 pub(crate) enum PgTransport {
-    Plain(PgHandshakeIo),
-    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+    Plain(PgDeadlineIo),
+    Tls(Box<StreamOwned<ServerConnection, PgDeadlineIo>>),
     Closed,
 }
 
-pub(crate) struct PgHandshakeIo {
+pub(crate) struct PgDeadlineIo {
     stream: TcpStream,
-    deadline: Option<Instant>,
+    deadline: Option<(Instant, &'static str)>,
 }
 
-impl PgHandshakeIo {
+impl PgDeadlineIo {
     pub(crate) fn new(stream: TcpStream, deadline: Option<Instant>) -> Self {
-        Self { stream, deadline }
+        Self {
+            stream,
+            deadline: deadline.map(|at| (at, "PostgreSQL TLS handshake deadline exceeded")),
+        }
     }
 
-    fn remaining(&self) -> io::Result<Option<Duration>> {
+    pub(crate) fn remaining(&self, now: impl FnOnce() -> Instant) -> io::Result<Option<Duration>> {
         self.deadline
-            .map(|deadline| {
-                let now = Instant::now();
+            .map(|(deadline, message)| {
+                let now = now();
                 if now >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "PostgreSQL TLS handshake deadline exceeded",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, message));
                 }
                 Ok(deadline - now)
             })
@@ -53,7 +53,7 @@ impl PgHandshakeIo {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        if self.remaining()?.is_some() {
+        if self.remaining(Instant::now)?.is_some() {
             self.stream.set_read_timeout(Some(PG_IO_TIMEOUT))?;
             self.stream.set_write_timeout(Some(PG_IO_TIMEOUT))?;
             self.deadline = None;
@@ -62,25 +62,25 @@ impl PgHandshakeIo {
     }
 
     fn set_write_budget(&self) -> io::Result<()> {
-        if let Some(remaining) = self.remaining()? {
+        if let Some(remaining) = self.remaining(Instant::now)? {
             self.stream.set_write_timeout(Some(remaining))?;
         }
         Ok(())
     }
 }
 
-// rustls can perform multiple reads and writes in one complete_io call.
+// rustls can perform multiple socket operations in one blocking I/O call.
 // Recompute the timeout at each underlying socket operation.
-impl Read for PgHandshakeIo {
+impl Read for PgDeadlineIo {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(remaining) = self.remaining()? {
+        if let Some(remaining) = self.remaining(Instant::now)? {
             self.stream.set_read_timeout(Some(remaining))?;
         }
         self.stream.read(buf)
     }
 }
 
-impl Write for PgHandshakeIo {
+impl Write for PgDeadlineIo {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.set_write_budget()?;
         self.stream.write(buf)
@@ -97,6 +97,28 @@ impl Write for PgHandshakeIo {
 }
 
 impl PgTransport {
+    pub(crate) fn begin_authentication(&mut self, deadline: Instant) -> io::Result<()> {
+        self.deadline_io()?.deadline =
+            Some((deadline, "PostgreSQL authentication deadline exceeded"));
+        Ok(())
+    }
+
+    pub(crate) fn check_deadline(&mut self) -> io::Result<()> {
+        self.deadline_io()?.remaining(Instant::now).map(|_| ())
+    }
+
+    pub(crate) fn finish_authentication(&mut self) -> io::Result<()> {
+        self.deadline_io()?.finish()
+    }
+
+    fn deadline_io(&mut self) -> io::Result<&mut PgDeadlineIo> {
+        match self {
+            Self::Plain(stream) => Ok(stream),
+            Self::Tls(stream) => Ok(&mut stream.sock),
+            Self::Closed => Err(io::ErrorKind::NotConnected.into()),
+        }
+    }
+
     pub(crate) fn finish_negotiation(&mut self) -> io::Result<()> {
         if let Self::Plain(stream) = self {
             stream.finish()?;
@@ -122,7 +144,7 @@ impl PgTransport {
             connection.complete_io(&mut stream)?;
         }
         stream.finish()?;
-        *self = Self::Tls(Box::new(StreamOwned::new(connection, stream.stream)));
+        *self = Self::Tls(Box::new(StreamOwned::new(connection, stream)));
         Ok(())
     }
 
@@ -161,7 +183,7 @@ impl PgTransport {
     fn socket(&self) -> io::Result<&TcpStream> {
         match self {
             Self::Plain(stream) => Ok(&stream.stream),
-            Self::Tls(stream) => Ok(stream.get_ref()),
+            Self::Tls(stream) => Ok(&stream.get_ref().stream),
             Self::Closed => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -177,6 +199,8 @@ impl PgTransport {
 
 impl Read for PgTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // rustls may return buffered plaintext without touching the socket.
+        self.check_deadline()?;
         match self {
             Self::Plain(stream) => stream.read(buf),
             Self::Tls(stream) => stream.read(buf),
@@ -187,10 +211,12 @@ impl Read for PgTransport {
 
 impl Write for PgTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check_deadline()?;
         self.writer()?.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.check_deadline()?;
         self.writer()?.flush()
     }
 }

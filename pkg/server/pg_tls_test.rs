@@ -1,7 +1,7 @@
 // Copyright 2026 AsterSQL.
 use crate::conn::{ConnResult, ConnectionDomain, SessionDriver, TiDBContext, TlsState};
 use crate::pg_conn::PgService;
-use crate::pg_transport::PgHandshakeIo;
+use crate::pg_transport::PgDeadlineIo;
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
 use crate::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 use astersql_parser_ast::SqlDialect;
@@ -1309,7 +1309,7 @@ fn pg15_tls_deadline_bounds_blocked_write() {
     sender.set_nonblocking(false).unwrap();
 
     let started = Instant::now();
-    let mut transport = PgHandshakeIo::new(sender, Some(started + BUDGET));
+    let mut transport = PgDeadlineIo::new(sender, Some(started + BUDGET));
     let chunks = [IoSlice::new(&data), IoSlice::new(&data)];
     let error = loop {
         match transport.write_vectored(&chunks) {

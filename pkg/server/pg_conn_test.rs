@@ -383,6 +383,327 @@ fn pg15_scram_exchange() {
     assert!(!certificate_path.exists());
 }
 
+struct ScramBudgetFixture {
+    server: crate::pg_tls_test::RunningServer,
+    service: Arc<PgService>,
+    driver: Arc<ObservedDriver>,
+    ids: Arc<ObservedConnectionDomain>,
+    client: Arc<rustls::ClientConfig>,
+    _certificates: CertificateDirectory,
+    admin: astersql_session::runtime::ConcreteSession,
+    pg_admin: astersql_session::runtime::ConcreteSession,
+}
+
+impl ScramBudgetFixture {
+    fn start() -> Self {
+        let (domain, admin) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+        let mut pg_admin = astersql_session::runtime::ConcreteSession::new_with_dialect(
+            domain.clone(),
+            astersql_parser_ast::SqlDialect::PostgreSQL,
+        );
+        pg_admin.SetAuthenticatedUser("root".into(), true);
+        pg_admin.execute("CREATE DATABASE pg17_budget").unwrap();
+        import_scram_user(&admin, "pg17_budget");
+        for iterations in [0, 4095, 1_000_001] {
+            assert!(
+                admin.execute(&format!(
+                    "CREATE USER 'pg17_rejected_{iterations}'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{}' REQUIRE SSL",
+                    RFC_SCRAM_VERIFIER.replacen("$4096:", &format!("${iterations}:"), 1)
+                )).is_err(),
+                "reject an out-of-policy verifier at import"
+            );
+        }
+        for (user, iterations) in [("pg17_in_range", 4097), ("pg17_upper", 1_000_000)] {
+            assert!(
+                admin.execute(&format!(
+                    "CREATE USER '{user}'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{}' REQUIRE SSL",
+                    RFC_SCRAM_VERIFIER.replacen("$4096:", &format!("${iterations}:"), 1)
+                )).is_ok(),
+                "accept a verifier within the iteration policy"
+            );
+        }
+        let certificates = CertificateDirectory::self_signed();
+        let cert = certificates.0.join("cert.pem");
+        let client = client_config(&cert);
+        let config = listener_config(&cert, &certificates.0.join("key.pem"));
+        let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::SecureUnsupported,
+        )));
+        let ids = Arc::new(ObservedConnectionDomain::new(Arc::new(
+            CanonicalConnectionDomain::new(domain),
+        )));
+        let server = start_server_with_runtime(config, driver.clone(), ids.clone());
+        let service = server.0.postgres_service_for_test();
+        assert_eq!(service.resource_counts(), (0, 0, 0));
+        assert_eq!(ids.allocated_count(), 0);
+        Self {
+            server,
+            service,
+            driver,
+            ids,
+            client,
+            _certificates: certificates,
+            admin,
+            pg_admin,
+        }
+    }
+
+    fn connect(&self, user: &str) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        let mut socket = tls_connect(
+            self.server.0.postgres_listener_addr().unwrap(),
+            &self.client,
+        );
+        let mut packet = 196610u32.to_be_bytes().to_vec();
+        packet.extend_from_slice(format!("user\0{user}\0database\0pg17_budget\0\0").as_bytes());
+        socket
+            .write_all(&((packet.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&packet).unwrap();
+        socket.flush().unwrap();
+        assert_eq!(scram_auth_message(&mut socket, 10), b"SCRAM-SHA-256\0\0");
+        socket
+    }
+
+    fn await_idle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (active, sockets, _) = self.service.resource_counts();
+            assert_eq!(active, 0);
+            let (_, _, contexts) = self.driver.session_counts();
+            if sockets == 0 && contexts == 0 && self.ids.allocated_count() == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "authentication resources were not released"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn finish(&self) {
+        self.await_idle();
+        self.server.0.close();
+        assert_eq!(self.service.resource_counts(), (0, 0, 0));
+        let (opened, tls, retained) = self.driver.session_counts();
+        assert_eq!((tls, retained), (opened, 0));
+        assert_eq!(self.ids.allocated_count(), 0);
+        assert!(
+            self.pg_admin.execute("USE pg17_never_created").is_err(),
+            "queued SQL must not create a database"
+        );
+    }
+}
+
+impl Drop for ScramBudgetFixture {
+    fn drop(&mut self) {
+        self.server.0.close();
+        for user in ["pg17_budget", "pg17_in_range", "pg17_upper"] {
+            let _ = self.admin.execute(&format!("DROP USER '{user}'@'%'"));
+        }
+        let _ = self.pg_admin.execute("DROP DATABASE pg17_budget");
+    }
+}
+
+fn assert_budget_login(socket: &mut (impl Read + Write), signature: &str) {
+    assert!(
+        scram_auth_message(socket, 12) == signature.as_bytes(),
+        "server signature must match the client's derivation"
+    );
+    assert!(scram_auth_message(socket, 0).is_empty());
+    loop {
+        let (tag, _) = message(socket);
+        if tag == b'K' {
+            break;
+        }
+        assert_eq!(tag, b'S');
+    }
+    assert_eq!(message(socket), (b'Z', b"I".to_vec()));
+    send(socket, b'Q', b"SELECT 1\0");
+    let (tag, columns) = message(socket);
+    assert_eq!(tag, b'T');
+    let name_end = columns[2..].iter().position(|&byte| byte == 0).unwrap() + 2;
+    assert_eq!(&columns[name_end + 7..name_end + 11], &23u32.to_be_bytes());
+    assert_eq!(message(socket), (b'D', b"\0\x01\0\0\0\x011".to_vec()));
+    assert_eq!(message(socket).0, b'C');
+    assert_eq!(message(socket), (b'Z', b"I".to_vec()));
+    send(socket, b'X', b"");
+    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn pg15_scram_budget_deadline_boundary() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut socket = crate::pg_transport::PgTransport::Plain(
+        crate::pg_transport::PgDeadlineIo::new(stream, None),
+    );
+    let boundary = Instant::now() + Duration::from_secs(10);
+    socket.begin_authentication(boundary).unwrap();
+    let crate::pg_transport::PgTransport::Plain(io) = socket else {
+        unreachable!()
+    };
+    let tick = Duration::from_nanos(1);
+    assert_eq!(io.remaining(|| boundary - tick).unwrap(), Some(tick));
+    for now in [boundary, boundary + tick] {
+        assert_eq!(
+            io.remaining(|| now).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+}
+
+#[test]
+fn pg15_scram_budget_total_deadline() {
+    let fixture = ScramBudgetFixture::start();
+    let service = &fixture.service;
+    let mut first = fixture.connect("pg17_budget");
+    let first_context = fixture.driver.latest_context();
+    let mut final_socket = fixture.connect("pg17_budget");
+    let final_context = fixture.driver.latest_context();
+    for context in [&first_context, &final_context] {
+        assert_eq!(context.user_identity().unwrap(), "");
+    }
+    let mut initial_wire = Vec::new();
+    scram_initial(&mut initial_wire, MECHANISM, "n,,n=,r=client-nonce");
+    let started = Instant::now();
+    for index in 0..3 {
+        first.write_all(&initial_wire[index..=index]).unwrap();
+        first.flush().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // The second exchange spends time in both phases. Each gap is well below
+    // the socket timeout and a per-round deadline would still accept its proof.
+    let (_, final_body, _) = scram_client_proof(&mut final_socket, b"pencil", "n", "");
+    let mut final_wire = Vec::new();
+    send(&mut final_wire, b'p', final_body.as_bytes());
+    for index in 0..3 {
+        for (socket, byte) in [
+            (&mut first, initial_wire[3 + index]),
+            (&mut final_socket, final_wire[index]),
+        ] {
+            socket.write_all(&[byte]).unwrap();
+            socket.flush().unwrap();
+        }
+        assert_eq!(service.resource_counts(), (0, 2, 2));
+        assert_eq!(fixture.ids.allocated_count(), 2);
+        std::thread::sleep(Duration::from_millis(1400));
+    }
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    for (socket, rest) in [
+        (&mut first, &initial_wire[6..]),
+        (&mut final_socket, &final_wire[3..]),
+    ] {
+        // A late write can still be accepted in the local TCP send buffer.
+        let _ = socket.write_all(rest).and_then(|()| socket.flush());
+        let result = socket.read(&mut [0]);
+        assert!(
+            matches!(result, Ok(0))
+                || matches!(&result, Err(error) if matches!(error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)),
+            "expired authentication sent another PG message or stayed open"
+        );
+    }
+    for context in [first_context, final_context] {
+        assert!(
+            context.user_identity().is_err(),
+            "authentication context closed"
+        );
+        assert_eq!(context.last_statement(), "");
+    }
+    fixture.await_idle();
+    let mut healthy = fixture.connect("pg17_budget");
+    let (_, response, signature) = scram_client_proof(&mut healthy, b"pencil", "n", "");
+    send(&mut healthy, b'p', response.as_bytes());
+    assert_budget_login(&mut healthy, &signature);
+    fixture.finish();
+}
+
+#[test]
+fn pg15_scram_budget_exchange_bytes_and_rounds() {
+    const WIRE_LIMIT: usize = 8192;
+    let fixture = ScramBudgetFixture::start();
+    for (user, iterations) in [("pg17_in_range", 4097), ("pg17_upper", 1_000_000)] {
+        let mut socket = fixture.connect(user);
+        scram_initial(&mut socket, MECHANISM, "n,,n=,r=client-nonce,i=2147483647");
+        assert!(
+            scram_auth_message(&mut socket, 11).ends_with(format!(",i={iterations}").as_bytes())
+        );
+        drop(socket);
+        fixture.await_idle();
+    }
+
+    for wire_bytes in [WIRE_LIMIT - 1, WIRE_LIMIT, WIRE_LIMIT + 1] {
+        let mut socket = fixture.connect("pg17_budget");
+        let context = fixture.driver.latest_context();
+        assert_eq!(context.user_identity().unwrap(), "");
+        let mut initial_wire = Vec::new();
+        const FIRST_BARE: &str = "n=,r=client-nonce,x=";
+        scram_initial(&mut initial_wire, MECHANISM, &format!("n,,{FIRST_BARE}"));
+        // The fixture sends a 12-byte nonce, and the server adds 24 printable
+        // bytes. c=biws,r= and ,p= add 12 bytes, the encoded proof 44.
+        const FINAL_WIRE_LEN: usize = 5 + 12 + 24 + 12 + 44;
+        let padding = "a".repeat(wire_bytes - initial_wire.len() - FINAL_WIRE_LEN);
+        let first_bare = format!("{FIRST_BARE}{padding}");
+        initial_wire.clear();
+        scram_initial(&mut initial_wire, MECHANISM, &format!("n,,{first_bare}"));
+        socket.write_all(&initial_wire).unwrap();
+        socket.flush().unwrap();
+        let challenge = String::from_utf8(scram_auth_message(&mut socket, 11)).unwrap();
+        let (_, response, signature) =
+            scram_proof_for_challenge(b"pencil", "n,,", &first_bare, &challenge);
+        assert_eq!(initial_wire.len() + response.len() + 5, wire_bytes);
+        if wire_bytes <= WIRE_LIMIT {
+            send(&mut socket, b'p', response.as_bytes());
+            assert_budget_login(&mut socket, &signature);
+        } else {
+            // Reject from the length header without waiting on or allocating the body.
+            let mut header = vec![b'p'];
+            header.extend_from_slice(&((response.len() + 4) as u32).to_be_bytes());
+            socket.write_all(&header).unwrap();
+            socket.flush().unwrap();
+            socket
+                .sock
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_scram_rejected(&mut socket, b"C08P01");
+            assert!(
+                context.user_identity().is_err(),
+                "authentication context closed"
+            );
+            assert_eq!(context.last_statement(), "");
+        }
+        drop(context);
+        fixture.await_idle();
+    }
+
+    // A repeated initial response in the second slot cannot restart the
+    // exchange or let a third response or a queued SQL command execute.
+    let mut socket = fixture.connect("pg17_budget");
+    let context = fixture.driver.latest_context();
+    assert_eq!(context.user_identity().unwrap(), "");
+    let (_, response, _) = scram_client_proof(&mut socket, b"pencil", "n", "");
+    let mut pipelined = Vec::new();
+    scram_initial(&mut pipelined, MECHANISM, "n,,n=,r=client-nonce");
+    send(&mut pipelined, b'p', response.as_bytes());
+    send(
+        &mut pipelined,
+        b'Q',
+        b"CREATE DATABASE pg17_never_created\0",
+    );
+    socket.write_all(&pipelined).unwrap();
+    socket.flush().unwrap();
+    assert_scram_rejected(&mut socket, b"C08P01");
+    assert!(
+        context.user_identity().is_err(),
+        "authentication context closed"
+    );
+    assert_eq!(context.last_statement(), "");
+    drop(context);
+    fixture.finish();
+}
+
 #[test]
 fn pg15_scram_replay_isolates_pending_exchanges() {
     const FIRST_BARE: &str = "n=,r=client-nonce";

@@ -5,8 +5,8 @@ use crate::conn::{
     SessionDriver, TiDBContext,
 };
 use crate::pg_protocol::{MAX_STARTUP_LENGTH, PROTOCOL_VERSION_30, parse_startup};
-use crate::pg_scram::{ClientFirst, FinalError, MECHANISM};
-use crate::pg_transport::{PG_IO_TIMEOUT, PgHandshakeIo, PgShutdown, PgTransport};
+use crate::pg_scram::{ClientFirst, FinalError, MECHANISM, VerifiedScramIdentity};
+use crate::pg_transport::{PG_IO_TIMEOUT, PgDeadlineIo, PgShutdown, PgTransport};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -21,6 +21,8 @@ const SSL_REQUEST: u32 = 80877103;
 const GSS_REQUEST: u32 = 80877104;
 const CANCEL_REQUEST: u32 = 80877102;
 const MAX_MESSAGE: usize = 1 << 20;
+// Count both frontend SCRAM frames, including the tag and length fields.
+const MAX_SCRAM_WIRE_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum FrontendPhase {
@@ -157,7 +159,7 @@ impl PgService {
                                     let _ = stream.set_read_timeout(Some(PG_IO_TIMEOUT));
                                     let _ = stream.set_write_timeout(Some(PG_IO_TIMEOUT));
                                     let mut socket =
-                                        PgTransport::Plain(PgHandshakeIo::new(stream, deadline));
+                                        PgTransport::Plain(PgDeadlineIo::new(stream, deadline));
                                     let result = connection_owner.negotiate(
                                         &mut socket,
                                         id,
@@ -342,6 +344,8 @@ impl PgService {
             .ok_or_else(|| invalid("missing PostgreSQL connection identity"))?
             as u32;
         let peer_host = socket.peer_addr()?.ip().to_string();
+        // Use one deadline across both SCRAM rounds and the startup handoff.
+        socket.begin_authentication(Instant::now() + PG_IO_TIMEOUT)?;
         // Open without a database, then select it only after authentication.
         let context = match driver.open_ctx_with_dialect(
             id,
@@ -358,6 +362,7 @@ impl PgService {
             }
         };
         let result = (|| {
+            socket.check_deadline()?;
             let scram_final = if context.pg_uses_legacy_startup_auth(user) {
                 // The driver explicitly selects the existing bootstrap/native path
                 // before any SASL exchange starts.
@@ -390,12 +395,24 @@ impl PgService {
                 }
                 None
             } else {
-                let Some(signature) = scram_exchange(socket, context.as_ref(), user, &peer_host)?
+                let Some((signature, identity)) =
+                    scram_exchange(socket, context.as_ref(), user, &peer_host)?
                 else {
                     return Ok(false);
                 };
+                socket.check_deadline()?;
+                if context.pg_finish_scram(identity).is_err() {
+                    write_error(
+                        socket,
+                        "FATAL",
+                        "08006",
+                        "could not establish PostgreSQL session identity",
+                    )?;
+                    return Ok(false);
+                }
                 Some(signature)
             };
+            socket.check_deadline()?;
             if let Some(db) = startup.parameters.get("database").filter(|s| !s.is_empty()) {
                 if let Err(e) = context.use_db(db, &CancellationToken::new()) {
                     let state = if matches!(&e, crate::conn::ConnError::PgFunction(_)) {
@@ -407,6 +424,7 @@ impl PgService {
                     return Ok(false);
                 }
             }
+            socket.check_deadline()?;
             let time_zone = startup
                 .parameters
                 .iter()
@@ -448,6 +466,7 @@ impl PgService {
                 .map_err(|_| invalid("secure random unavailable"))?;
             {
                 let mut registry = self.active.lock().unwrap();
+                socket.check_deadline()?;
                 if let std::collections::hash_map::Entry::Vacant(entry) = registry.entry(pid) {
                     entry.insert(Active {
                         connection_id: id,
@@ -495,6 +514,7 @@ impl PgService {
                 b'Z',
                 if context.in_transaction() { b"T" } else { b"I" },
             )?;
+            socket.finish_authentication()?;
             socket.set_read_timeout(Some(context.wait_timeout()))?;
             let mut extended = crate::pg_extended::Extended::new(self.startup_epoch_micros);
             extended.session = pg_session;
@@ -1250,8 +1270,8 @@ pub(crate) fn scram_exchange(
     context: &dyn TiDBContext,
     user: &str,
     peer_host: &str,
-) -> io::Result<Option<String>> {
-    fn failure(socket: &mut impl Write) -> io::Result<Option<String>> {
+) -> io::Result<Option<(String, VerifiedScramIdentity)>> {
+    fn failure(socket: &mut impl Write) -> io::Result<Option<(String, VerifiedScramIdentity)>> {
         write_error(socket, "FATAL", "28P01", "password authentication failed")?;
         Ok(None)
     }
@@ -1262,7 +1282,9 @@ pub(crate) fn scram_exchange(
     mechanisms.extend_from_slice(b"\0\0");
     write_authentication(socket, 10, &mechanisms)?;
 
-    let initial = read_sasl_response(socket)?;
+    // The two phases each consume one response and share the same byte budget.
+    let mut remaining = MAX_SCRAM_WIRE_BYTES;
+    let initial = read_sasl_response(socket, &mut remaining)?;
     let first = ClientFirst::parse_initial(&initial)
         .ok_or_else(|| invalid("invalid SASL initial response"))?;
     let mut suffix = [0; 18];
@@ -1273,26 +1295,20 @@ pub(crate) fn scram_exchange(
     let pending = first.challenge(credentials, &suffix);
     write_authentication(socket, 11, pending.server_first().as_bytes())?;
 
-    let response = read_sasl_response(socket)?;
-    let (signature, identity) = match pending.verify_final(&response) {
-        Ok(verified) => verified,
-        Err(FinalError::Invalid) => return Err(invalid("invalid SCRAM final response")),
-        Err(FinalError::InvalidPassword) => return failure(socket),
-    };
-    if context.pg_finish_scram(identity).is_err() {
-        write_error(
-            socket,
-            "FATAL",
-            "08006",
-            "could not establish PostgreSQL session identity",
-        )?;
-        return Ok(None);
+    let response = read_sasl_response(socket, &mut remaining)?;
+    match pending.verify_final(&response) {
+        Ok(verified) => Ok(Some(verified)),
+        Err(FinalError::Invalid) => Err(invalid("invalid SCRAM final response")),
+        Err(FinalError::InvalidPassword) => failure(socket),
     }
-    Ok(Some(signature))
 }
 
-fn read_sasl_response(socket: &mut impl Read) -> io::Result<Vec<u8>> {
-    let (_, body) = read_message(socket, FrontendPhase::Sasl)?;
+fn read_sasl_response(socket: &mut impl Read, remaining: &mut usize) -> io::Result<Vec<u8>> {
+    let (_, body) =
+        read_message_with_wire_limit(socket, FrontendPhase::Sasl, *remaining, |size| {
+            vec![0; size]
+        })?;
+    *remaining -= body.len() + 5;
     Ok(body)
 }
 
@@ -1334,13 +1350,30 @@ pub(crate) fn read_message_with_buffer(
     phase: FrontendPhase,
     allocate_body: impl FnOnce(usize) -> Vec<u8>,
 ) -> io::Result<(u8, Vec<u8>)> {
+    read_message_with_wire_limit(socket, phase, usize::MAX, allocate_body)
+}
+
+fn read_message_with_wire_limit(
+    socket: &mut impl Read,
+    phase: FrontendPhase,
+    max_wire_bytes: usize,
+    allocate_body: impl FnOnce(usize) -> Vec<u8>,
+) -> io::Result<(u8, Vec<u8>)> {
     let mut header = [0; 5];
+    let budget_error = || invalid("SASL exchange byte budget exceeded");
+    let max_body = max_wire_bytes
+        .checked_sub(header.len())
+        .ok_or_else(budget_error)?;
     socket.read_exact(&mut header)?;
     let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
     if !(4..=MAX_MESSAGE).contains(&len) {
         return Err(invalid("invalid message length"));
     }
-    let mut body = allocate_body(len - 4);
+    let body_len = len - 4;
+    if body_len > max_body {
+        return Err(budget_error());
+    }
+    let mut body = allocate_body(body_len);
     socket.read_exact(&mut body)?;
     let tag = header[0];
     match (phase, tag) {
