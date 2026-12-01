@@ -24,6 +24,9 @@ pub mod infoschema;
 /// 错误码数值区间与 Go 对齐的回归测试。
 #[cfg(test)]
 mod errcode_1_aster_unit_test;
+/// 逐提交核对匿名预留错误码的源码级回归测试。
+#[cfg(test)]
+mod errcode_test;
 /// 错误名表覆盖度与统计快照 / 并发增量测试。
 #[cfg(test)]
 mod errname_2_aster_unit_test;

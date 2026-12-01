@@ -1118,6 +1118,8 @@ pub const ErrKeyTooLarge: u16 = 8178;
 pub const ErrTimeStampInDSTTransition: u16 = 8179;
 pub const ErrQueryExecStopped: u16 = 8180;
 const _: u16 = 8181; // reserved for ErrPDTimestampLagsTooMuch
+const _: u16 = 8182; // reserved for ErrMVAdvisoryLockConflict
+const _: u16 = 8183; // reserved for ErrMVRefreshLogBaselineChanged
 
 // Error codes used by TiDB ddl package
 // DDL（数据定义语言：建表/改表等）子系统使用的错误码。

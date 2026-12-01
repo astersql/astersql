@@ -8,7 +8,7 @@
 
 1. 为兼容 MySQL 客户端和 Go 实现提供稳定的 `u16` 错误编号。编号是协议标识，不能因重排、重命名或代码整理而自动重新分配。
 2. 集中维护多个编号域：经典 MySQL 范围、MySQL 8 扩展、MariaDB 扩展、TiDB 自定义范围、DDL/资源组范围和分布式存储范围。
-3. 保留特殊边界和空洞，包括匿名 `const _: u16 = 8181` 以及禁止本仓库占用的 `[8800, 8900)` 下游预留区间。
+3. 保留特殊边界和空洞，包括匿名 `const _: u16 = 8181`、为物化视图错误预留的 8182/8183，以及禁止本仓库占用的 `[8800, 8900)` 下游预留区间。
 4. 给 `errname.rs`、错误类别包装器及业务代码提供共享的编译期常量，避免各子系统各自硬编码同一 errno。
 
 本文件不是错误注册表的完整实现：编号到文案的完整性由 `errname.rs` 和独立测试保证；SQLSTATE、错误严重级别、重试策略以及 Error/Warn/Ignore 决策也分别由其他模块负责。
@@ -21,11 +21,12 @@
 - `ErrOnlyOneDefaultPartionAllowed = 4030` 至 `ErrSequenceInvalidTableStructure = 4141`：MariaDB 兼容错误。
 - `ErrMemExceedThreshold = 8001` 起的一组常量：TiDB 自定义错误，覆盖事务、类型、优化器、执行器、权限、TTL、导入等子系统。
 - 匿名常量 `const _: u16 = 8181`：为 `ErrPDTimestampLagsTooMuch` 保留编号，但不向调用方导出可使用的符号。
+- 匿名常量 `const _: u16 = 8182` 和 `const _: u16 = 8183`：分别为 `ErrMVAdvisoryLockConflict` 与 `ErrMVRefreshLogBaselineChanged` 预留编号；对应具名错误码属于后继提交，本次不提前公开。
 - `ErrUnsupportedDDLOperation = 8200` 起的一组常量：DDL 错误；`ErrResourceGroupExists = 8248` 起的一组常量单独按资源组语义排列。两组的数值区间交错，因此新增项必须检查全文件而不能只看相邻行。
 - `ErrEngineAttributeInvalidFormat = 8270` 至 `ErrMaxKeysReadExceeded = 8274`：文件注释标为未来用途预留的具名槽位；这些名称已经是公开 API，不能当作匿名空洞复用。
 - `ErrPDServerTimeout = 9001` 至 `ErrSharedLockLost = 9015`：TiKV、PD、TiFlash 及事务存储相关错误；`ErrUserPrefixMismatch = 20003` 是当前文件中的高位 keyspace 用户名前缀错误。
 
-源码中没有 struct、enum、trait、函数、`impl` 或条件编译项；公开 API 由 1159 个具名 `pub const u16` 组成，另有一个不导出的匿名保留值。
+源码中没有 struct、enum、trait、函数、`impl` 或条件编译项；公开 API 由 1159 个具名 `pub const u16` 组成，另有三个不导出的匿名保留值。
 
 ## 执行流程
 
@@ -47,7 +48,7 @@ RustCodeGraph 的文件级索引显示 `errcode.rs` 被 47 个 Rust 文件使用
 - 名称和值必须与 `pkg/errno/errcode.go` 保持一致；本次静态抽取核对到两侧均为 1159 个具名常量，名称集合相同且没有数值差异。
 - 编号不要求连续或唯一。边界别名、兼容别名可以共享数值，历史空洞必须保留。
 - `[8800, 8900)` 专供下游 fork，当前仓库不得新增该范围的错误码。
-- 8181 仅占位，不能因没有公开名称就随意复用。
+- 8181、8182 和 8183 仅占位，不能因没有公开名称就随意复用；其中 8182/8183 的具名物化视图错误码由后继提交负责引入。
 - 声明分组表达来源和维护归属，而不是可据以二分查找的排序结构；消费者应按符号使用，不能依赖源码行序。
 
 ## 依赖与调用关系
@@ -68,7 +69,7 @@ RustCodeGraph 的文件级索引显示 `errcode.rs` 被 47 个 Rust 文件使用
 
 由于只有常量声明，本文件不会产生或传播 Rust `Result`/panic。它的“错误处理”职责是让其他层使用正确且稳定的编号，主要风险是静态数据错误：重复占用不应复用的编号、错配消息、侵入预留区间、溢出 `u16`，或与 Go 版本漂移。
 
-边界由独立测试覆盖：[`errcode_1_aster_unit_test.rs`](./errcode_1_aster_unit_test.rs) 抽查经典 MySQL、MySQL 8、MariaDB、TiDB、DDL、资源组及分布式存储锚点；[`errname_test.rs`](./errname_test.rs) 对照嵌入的 Go `errcode.go` 检查每个 Go 错误码均有消息，并禁止 `[8800, 8900)`；[`errname_2_aster_unit_test.rs`](./errname_2_aster_unit_test.rs) 抽查关键文案和脱敏位置。后者说明“编号存在”还不足以完成扩展，消息及敏感参数元数据也必须同步。
+边界由独立测试覆盖：[`errcode_1_aster_unit_test.rs`](./errcode_1_aster_unit_test.rs) 抽查经典 MySQL、MySQL 8、MariaDB、TiDB、DDL、资源组及分布式存储锚点；[`errcode_test.rs`](./errcode_test.rs) 核对 2905f2bdf0e 提交新增的 8182/8183 仍是匿名预留位且未提前导出具名常量；[`errname_test.rs`](./errname_test.rs) 对照嵌入的 Go `errcode.go` 检查每个 Go 错误码均有消息，并禁止 `[8800, 8900)`；[`errname_2_aster_unit_test.rs`](./errname_2_aster_unit_test.rs) 抽查关键文案和脱敏位置。后者说明“编号存在”还不足以完成扩展，消息及敏感参数元数据也必须同步。
 
 ## 并发与资源生命周期
 
@@ -88,7 +89,7 @@ Go 测试 [`errname_test.go`](./errname_test.go) 会嵌入并解析 `errcode.go`
 
 新增或迁移错误码时应按以下顺序处理：
 
-1. 先确认编号来源与所有权：MySQL/MariaDB 兼容号沿用上游值，TiDB 自定义号选择所属分组；不得使用 8181 或 `[8800, 8900)`，也不能仅根据相邻行判断可用空洞。
+1. 先确认编号来源与所有权：MySQL/MariaDB 兼容号沿用上游值，TiDB 自定义号选择所属分组；不得使用 8181、8182、8183 或 `[8800, 8900)`，也不能仅根据相邻行判断可用空洞。
 2. 在 `errcode.go` 与 `errcode.rs` 同步同名同值声明，保留必要的历史拼写和兼容别名。若编号大于 65535，当前 `u16` API 无法表达，必须先评估协议与全链路类型，不能强制截断。
 3. 在 `errname.go` 与 `errname.rs` 同步消息模板和脱敏参数位置。涉及 SQLSTATE、错误类别、重试集合或 Error/Warn/Ignore 分组时，还要修改对应消费者，而不是把策略塞进本常量文件。
 4. 在独立 Rust 测试文件中增加有代表性的锚点或行为断言；不要把 `#[cfg(test)]` 测试内嵌进 `errcode.rs`。至少同步 `errcode_1_aster_unit_test.rs`，消息/保留区间影响还应覆盖 `errname_test.rs` 或 `errname_2_aster_unit_test.rs`，具体业务包装则在所属 crate 的测试中验证。
