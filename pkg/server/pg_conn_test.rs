@@ -1,5 +1,9 @@
 // Copyright 2026 AsterSQL.
-use crate::pg_conn::PgService;
+use crate::conn::{SessionDriver, TlsState};
+use crate::pg_conn::{
+    FrontendPhase, PgService, read_message, read_message_with_buffer, scram_exchange,
+    write_connection_failure,
+};
 use crate::pg_tls_test::{
     CertificateDirectory, ObservedConnectionDomain, ObservedDriver, client_config, listener_config,
     start_server_with_runtime, tls_connect,
@@ -7,7 +11,7 @@ use crate::pg_tls_test::{
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
 use aws_lc_rs::{digest, hmac, pbkdf2};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::io::{Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +32,139 @@ fn send(s: &mut impl Write, tag: u8, body: &[u8]) {
     s.write_all(body).unwrap();
     s.flush().unwrap();
 }
+
+#[test]
+fn pg15_scram_frames_production_reader_checks_length_before_body() {
+    const LIMIT: u32 = 1 << 20;
+    for length in [0, 3, LIMIT + 1] {
+        let mut header = [b'p', 0, 0, 0, 0];
+        header[1..].copy_from_slice(&length.to_be_bytes());
+        let mut reader = header.as_slice().chain(io::repeat(0).take(1));
+        let error = read_message_with_buffer(&mut reader, FrontendPhase::Sasl, |_| {
+            panic!("invalid length must not allocate a body")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "invalid message length");
+        assert_eq!(reader.into_inner().1.limit(), 1, "body was read");
+    }
+    for length in [4, LIMIT - 1, LIMIT] {
+        let mut header = [b'p', 0, 0, 0, 0];
+        header[1..].copy_from_slice(&length.to_be_bytes());
+        let mut reader = header
+            .as_slice()
+            .chain(io::repeat(0).take(u64::from(length - 4)));
+        let (tag, body) = read_message(&mut reader, FrontendPhase::Sasl).unwrap();
+        assert_eq!(tag, b'p');
+        assert_eq!(body.len(), (length - 4) as usize);
+    }
+    for mut reader in [&b"p\0\0"[..], &b"p\0\0\0\x06x"[..]] {
+        let error = read_message(&mut reader, FrontendPhase::Sasl).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+}
+
+#[derive(Default)]
+struct MemoryExchange {
+    input: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+}
+
+impl Read for MemoryExchange {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.input.read(buffer)
+    }
+}
+
+impl Write for MemoryExchange {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.output.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn pg15_scram_frames_auth_exchange_stops_before_session_handoff() {
+    let (domain, admin) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let user = "pg15_memory_guard";
+    import_scram_user(&admin, user);
+    let driver = ConcreteSessionDriver::new_for_test(domain, BootstrapAuthMode::SecureUnsupported);
+    let tls = TlsState {
+        version: 0x0304,
+        cipher_suite: 0x1301,
+    };
+    for (id, after_first) in [(41, false), (42, true)] {
+        let context = driver
+            .open_ctx_with_dialect(
+                id,
+                0,
+                45,
+                "",
+                Some(&tls),
+                astersql_parser_ast::SqlDialect::PostgreSQL,
+            )
+            .unwrap();
+        let mut input = Vec::new();
+        if after_first {
+            scram_initial(&mut input, "SCRAM-SHA-256", "n,,n=,r=fixture");
+        }
+        send(&mut input, b'S', b"");
+        let mut wire = MemoryExchange {
+            input: Cursor::new(input),
+            ..Default::default()
+        };
+        let error = scram_exchange(&mut wire, context.as_ref(), user, "127.0.0.1")
+            .err()
+            .expect("out-of-order input must terminate authentication");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        write_connection_failure(&mut wire, &error).unwrap();
+        let mut output = wire.output.as_slice();
+        scram_auth_message(&mut output, 10);
+        if after_first {
+            scram_auth_message(&mut output, 11);
+        }
+        assert_terminal_protocol_error(output, b"Mexpected SASL response during authentication");
+        assert_eq!(context.user_identity().unwrap(), "");
+        assert_eq!(context.last_statement(), "");
+        context.close().unwrap();
+    }
+    admin.execute("DROP USER 'pg15_memory_guard'@'%'").unwrap();
+}
+
+#[test]
+fn pg15_scram_frames_ready_reader_stops_before_sql_dispatch() {
+    // A second authentication response is separate from the startup messages
+    // already emitted by the time the ready reader runs.
+    let mut input = &b"p\0\0\0\x04Q\0\0\0\x0dSELECT 1\0"[..];
+    let error = read_message(&mut input, FrontendPhase::Ready).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        input, b"Q\0\0\0\x0dSELECT 1\0",
+        "queued query must stay unread"
+    );
+    let mut output = Vec::new();
+    write_connection_failure(&mut output, &error).unwrap();
+    assert_terminal_protocol_error(
+        &output,
+        b"Munexpected authentication response after startup",
+    );
+}
+
+fn assert_terminal_protocol_error(mut output: &[u8], expected: &[u8]) {
+    let (tag, body) = message(&mut output);
+    assert_eq!(tag, b'E');
+    for field in [b"SFATAL".as_slice(), b"C08P01", expected] {
+        assert!(body.split(|byte| *byte == 0).any(|value| value == field));
+    }
+    assert!(
+        output.is_empty(),
+        "terminal error must be the last response"
+    );
+}
+
 fn startup(addr: std::net::SocketAddr, user: &str, version: u32) -> TcpStream {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();

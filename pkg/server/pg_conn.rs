@@ -22,6 +22,12 @@ const GSS_REQUEST: u32 = 80877104;
 const CANCEL_REQUEST: u32 = 80877102;
 const MAX_MESSAGE: usize = 1 << 20;
 
+#[derive(Clone, Copy)]
+pub(crate) enum FrontendPhase {
+    Sasl,
+    Ready,
+}
+
 // The target backend's startup version determines the cancellation format;
 // CancelRequest itself carries no protocol version.
 fn cancel_key_length(protocol_version: u32) -> usize {
@@ -162,12 +168,7 @@ impl PgService {
                                     if let Err(error) = result
                                         && socket.can_write_pg()
                                     {
-                                        let _ = write_error(
-                                            &mut socket,
-                                            "FATAL",
-                                            "08P01",
-                                            &error.to_string(),
-                                        );
+                                        let _ = write_connection_failure(&mut socket, &error);
                                     }
                                     if let Some(pid) = astersql_expression::pg_backend_pid(id) {
                                         let mut registry = connection_owner.active.lock().unwrap();
@@ -498,14 +499,11 @@ impl PgService {
             let mut extended = crate::pg_extended::Extended::new(self.startup_epoch_micros);
             extended.session = pg_session;
             loop {
-                let (tag, body) = match read_message(socket) {
+                let (tag, body) = match read_message(socket, FrontendPhase::Ready) {
                     Ok(m) => m,
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
                     Err(e) => return Err(e),
                 };
-                if tag == b'p' {
-                    return Err(invalid("unexpected authentication response after startup"));
-                }
                 if tag == b'X' && body.is_empty() {
                     return Ok(true);
                 }
@@ -1247,16 +1245,16 @@ impl PgService {
         Ok(execute(&context))
     }
 }
-fn scram_exchange(
-    socket: &mut PgTransport,
+pub(crate) fn scram_exchange(
+    socket: &mut (impl Read + Write),
     context: &dyn TiDBContext,
     user: &str,
     peer_host: &str,
 ) -> io::Result<Option<String>> {
-    let failure = |socket: &mut PgTransport| {
+    fn failure(socket: &mut impl Write) -> io::Result<Option<String>> {
         write_error(socket, "FATAL", "28P01", "password authentication failed")?;
         Ok(None)
-    };
+    }
     let Ok(credentials) = context.pg_scram_credentials(user, peer_host) else {
         return failure(socket);
     };
@@ -1293,15 +1291,12 @@ fn scram_exchange(
     Ok(Some(signature))
 }
 
-fn read_sasl_response(socket: &mut PgTransport) -> io::Result<Vec<u8>> {
-    let (tag, body) = read_message(socket)?;
-    if tag != b'p' {
-        return Err(invalid("expected SASL response during authentication"));
-    }
+fn read_sasl_response(socket: &mut impl Read) -> io::Result<Vec<u8>> {
+    let (_, body) = read_message(socket, FrontendPhase::Sasl)?;
     Ok(body)
 }
 
-fn write_authentication(socket: &mut PgTransport, code: u32, data: &[u8]) -> io::Result<()> {
+fn write_authentication(socket: &mut impl Write, code: u32, data: &[u8]) -> io::Result<()> {
     let mut body = code.to_be_bytes().to_vec();
     body.extend_from_slice(data);
     write_message(socket, b'R', &body)
@@ -1327,16 +1322,38 @@ fn read_initial(socket: &mut PgTransport) -> io::Result<Vec<u8>> {
     socket.read_exact(&mut packet[header.len()..])?;
     Ok(packet)
 }
-pub(crate) fn read_message(socket: &mut PgTransport) -> io::Result<(u8, Vec<u8>)> {
+pub(crate) fn read_message(
+    socket: &mut impl Read,
+    phase: FrontendPhase,
+) -> io::Result<(u8, Vec<u8>)> {
+    read_message_with_buffer(socket, phase, |size| vec![0; size])
+}
+
+pub(crate) fn read_message_with_buffer(
+    socket: &mut impl Read,
+    phase: FrontendPhase,
+    allocate_body: impl FnOnce(usize) -> Vec<u8>,
+) -> io::Result<(u8, Vec<u8>)> {
     let mut header = [0; 5];
     socket.read_exact(&mut header)?;
     let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
     if !(4..=MAX_MESSAGE).contains(&len) {
         return Err(invalid("invalid message length"));
     }
-    let mut body = vec![0; len - 4];
+    let mut body = allocate_body(len - 4);
     socket.read_exact(&mut body)?;
-    Ok((header[0], body))
+    let tag = header[0];
+    match (phase, tag) {
+        (FrontendPhase::Sasl, b'p') => {}
+        (FrontendPhase::Sasl, _) => {
+            return Err(invalid("expected SASL response during authentication"));
+        }
+        (FrontendPhase::Ready, b'p') => {
+            return Err(invalid("unexpected authentication response after startup"));
+        }
+        (FrontendPhase::Ready, _) => {}
+    }
+    Ok((tag, body))
 }
 pub(crate) fn write_message(socket: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
     let mut header = [tag; 5];
@@ -1346,12 +1363,19 @@ pub(crate) fn write_message(socket: &mut impl Write, tag: u8, body: &[u8]) -> io
     socket.flush()
 }
 pub(crate) fn write_error(
-    socket: &mut PgTransport,
+    socket: &mut impl Write,
     severity: &str,
     state: &str,
     message: &str,
 ) -> io::Result<()> {
     write_error_position(socket, severity, state, message, None)
+}
+
+pub(crate) fn write_connection_failure(
+    socket: &mut impl Write,
+    error: &io::Error,
+) -> io::Result<()> {
+    write_error(socket, "FATAL", "08P01", &error.to_string())
 }
 
 /// Relation resolution supplies its original character cursor; syntax errors
@@ -1439,7 +1463,7 @@ pub(crate) fn write_sql_error(
 }
 
 fn write_error_position(
-    socket: &mut PgTransport,
+    socket: &mut impl Write,
     severity: &str,
     state: &str,
     message: &str,
@@ -1487,7 +1511,7 @@ pub(crate) fn write_error_detail(
 }
 
 pub(crate) fn write_function_error_with_severity(
-    socket: &mut PgTransport,
+    socket: &mut impl Write,
     severity: &str,
     state: &str,
     message: &str,
