@@ -19,5 +19,13 @@ mod commit_7e84fb645a_test;
 pub mod consistenthash;
 pub mod executor;
 pub mod server_maintainer;
+pub mod service;
+pub mod service_settings;
+pub mod task_handler;
 pub mod time_proxy;
 pub mod utils;
+
+#[cfg(test)]
+mod mvservice_test;
+#[cfg(test)]
+mod task_handler_test;

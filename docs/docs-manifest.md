@@ -1401,6 +1401,9 @@
 - [ ] [`pkg/mvservice/consistenthash.rs.md`](../pkg/mvservice/consistenthash.rs.md)
 - [ ] [`pkg/mvservice/executor.rs.md`](../pkg/mvservice/executor.rs.md)
 - [ ] [`pkg/mvservice/server_maintainer.rs.md`](../pkg/mvservice/server_maintainer.rs.md)
+- [ ] [`pkg/mvservice/service.rs.md`](../pkg/mvservice/service.rs.md)
+- [ ] [`pkg/mvservice/service_settings.rs.md`](../pkg/mvservice/service_settings.rs.md)
+- [ ] [`pkg/mvservice/task_handler.rs.md`](../pkg/mvservice/task_handler.rs.md)
 - [ ] [`pkg/mvservice/time_proxy.rs.md`](../pkg/mvservice/time_proxy.rs.md)
 - [ ] [`pkg/mvservice/utils.rs.md`](../pkg/mvservice/utils.rs.md)
 
