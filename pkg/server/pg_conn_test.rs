@@ -4,11 +4,13 @@ use crate::pg_conn::{
     FrontendPhase, PgService, read_message, read_message_with_buffer, scram_exchange,
     write_connection_failure,
 };
+use crate::pg_scram::{ClientFirst, FinalError, MECHANISM};
 use crate::pg_tls_test::{
     CertificateDirectory, ObservedConnectionDomain, ObservedDriver, client_config, listener_config,
     start_server_with_runtime, tls_connect,
 };
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
+use astersql_privilege_privileges::{PgScramCredentials, PgScramVerifier};
 use aws_lc_rs::{digest, hmac, pbkdf2};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::io::{self, Cursor, Read, Write};
@@ -382,6 +384,93 @@ fn pg15_scram_exchange() {
 }
 
 #[test]
+fn pg15_scram_replay_isolates_pending_exchanges() {
+    const FIRST_BARE: &str = "n=,r=client-nonce";
+    let first = format!("n,,{FIRST_BARE}");
+    let initial = [
+        MECHANISM.as_bytes(),
+        b"\0",
+        &i32::try_from(first.len()).unwrap().to_be_bytes(),
+        first.as_bytes(),
+    ]
+    .concat();
+
+    let challenge = |user: &str, peer_host: &str, suffix: &[u8]| {
+        ClientFirst::parse_initial(&initial)
+            .expect("synthetic client-first must parse")
+            .challenge(
+                PgScramCredentials {
+                    login_user: user.into(),
+                    matched_user: user.into(),
+                    peer_host: peer_host.into(),
+                    matched_host: "%".into(),
+                    verifier: PgScramVerifier::parse(Some(RFC_SCRAM_VERIFIER))
+                        .expect("public verifier fixture must parse"),
+                },
+                suffix,
+            )
+    };
+
+    for second_user in ["fixture_reader", "fixture_operator"] {
+        // Identical client-first and verifier isolate the server challenge and
+        // authenticated identity as the state specific to each exchange.
+        let first = challenge("fixture_reader", "peer-a", &[0x01; 18]);
+        let second = challenge(second_user, "peer-b", &[0x02; 18]);
+        assert!(
+            first.server_first() != second.server_first(),
+            "distinct server suffixes must produce distinct challenges"
+        );
+
+        let bad_nonce = challenge("fixture_reader", "peer-c", &[0x03; 18]);
+        let invalid_response = format!(
+            "c=biws,r=client-nonce-unissued,p={}",
+            STANDARD.encode([0_u8; 32])
+        );
+        assert!(
+            matches!(
+                bad_nonce.verify_final(invalid_response.as_bytes()),
+                Err(FinalError::Invalid)
+            ),
+            "an unissued nonce must fail validation before identity handoff"
+        );
+
+        let bad_proof = challenge("fixture_reader", "peer-d", &[0x04; 18]);
+        let (_, invalid_response, _) = scram_proof_for_challenge(
+            b"pencil",
+            "n,,",
+            "n=,r=client-nonce,z=unissued",
+            bad_proof.server_first(),
+        );
+        assert!(
+            matches!(
+                bad_proof.verify_final(invalid_response.as_bytes()),
+                Err(FinalError::InvalidPassword)
+            ),
+            "the issued nonce alone cannot authenticate a different transcript"
+        );
+
+        for (pending, user, peer) in [
+            (second, second_user, "peer-b"),
+            (first, "fixture_reader", "peer-a"),
+        ] {
+            let (_, response, expected_signature) =
+                scram_proof_for_challenge(b"pencil", "n,,", FIRST_BARE, pending.server_first());
+            let Ok((signature, identity)) = pending.verify_final(response.as_bytes()) else {
+                panic!("each pending exchange must still accept its own proof");
+            };
+            assert!(
+                signature == expected_signature,
+                "each server signature must match its own transcript"
+            );
+            assert_eq!(
+                identity.into_parts(),
+                (user.into(), peer.into(), "%".into())
+            );
+        }
+    }
+}
+
+#[test]
 fn pg15_scram_identity() {
     let (domain, admin) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
     let mut pg_admin = astersql_session::runtime::ConcreteSession::new_with_dialect(
@@ -431,7 +520,7 @@ fn pg15_scram_identity() {
         socket.flush().unwrap();
         assert_eq!(scram_auth_message(&mut socket, 10), b"SCRAM-SHA-256\0\0");
         let context = driver.latest_context();
-        let (_, final_message, signature) =
+        let (nonce, final_message, signature) =
             scram_client_proof(&mut socket, b"pencil", "n", client_first_user);
         assert_eq!(service.resource_counts().0, active_before);
         assert_eq!(context.user_identity().unwrap(), "");
@@ -452,7 +541,7 @@ fn pg15_scram_identity() {
             assert_eq!(tag, b'S');
         }
         assert_eq!(message(&mut socket), (b'Z', b"I".to_vec()));
-        (socket, context)
+        (socket, context, nonce)
     };
 
     fn assert_current_user(socket: &mut (impl Read + Write), expected: &str) {
@@ -481,8 +570,12 @@ fn pg15_scram_identity() {
         assert_eq!(message(socket), (b'Z', b"I".to_vec()));
     }
 
-    let (mut reader, reader_context) = login("pg13_reader", "root", 0);
-    let (mut operator, operator_context) = login("pg13_operator", "", 1);
+    let (mut reader, reader_context, reader_nonce) = login("pg13_reader", "root", 0);
+    let (mut operator, operator_context, operator_nonce) = login("pg13_operator", "", 1);
+    assert!(
+        reader_nonce != operator_nonce,
+        "independent TLS logins with the same client nonce must receive distinct server nonces"
+    );
     assert_eq!(service.resource_counts().0, 2);
     assert_eq!(ids.allocated_count(), 2);
     for (socket, context, expected) in [
@@ -755,16 +848,17 @@ fn pg15_scram_authorization() {
     assert!(!certificate_path.exists());
 }
 
+// Public RFC 7677 verifier shared by the synthetic and real-account fixtures.
+const RFC_SCRAM_VERIFIER: &str = concat!(
+    "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$",
+    "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:",
+    "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=",
+);
+
 fn import_scram_user(admin: &astersql_session::runtime::ConcreteSession, user: &str) {
-    // Public RFC 7677 verifier, imported through the production account writer.
-    let verifier = concat!(
-        "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$",
-        "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:",
-        "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=",
-    );
     assert!(
         admin.execute(&format!(
-            "CREATE USER '{user}'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}' REQUIRE SSL"
+            "CREATE USER '{user}'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{RFC_SCRAM_VERIFIER}' REQUIRE SSL"
         )).is_ok(),
         "import the shared SCRAM account"
     );
@@ -814,6 +908,15 @@ fn scram_client_proof(
     let gs2 = format!("{binding},,");
     scram_initial(socket, "SCRAM-SHA-256", &format!("{gs2}{first_bare}"));
     let server_first = String::from_utf8(scram_auth_message(socket, 11)).unwrap();
+    scram_proof_for_challenge(password, &gs2, &first_bare, &server_first)
+}
+
+fn scram_proof_for_challenge(
+    password: &[u8],
+    gs2: &str,
+    first_bare: &str,
+    server_first: &str,
+) -> (String, String, String) {
     let fields: Vec<_> = server_first.split(',').collect();
     assert_eq!(fields.len(), 3);
     let nonce = fields[0].strip_prefix("r=").unwrap();
