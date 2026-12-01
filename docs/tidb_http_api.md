@@ -27,6 +27,9 @@ listener entirely. Normal-mode HTTP API availability is unchanged.
 
 ## HTTP endpoints
 
+The normal status listener routes HTTP/1.1 requests, including PATCH, to the HTTP
+API handlers. Each endpoint determines which methods and parameters it accepts.
+
 1. Get the current status of TiDB, including the connections, version, and `git_hash`.
 
     ```shell
@@ -638,15 +641,17 @@ timezone.*
      curl http://{TiDBIP}:10080/stats/dump/{db}/{table}
      ```
 
-30. Get statistics data of specific table and timestamp.
+30. Download a plan replayer file.
 
      ```shell
-     curl http://{TiDBIP}:10080/stats/dump/{db}/{table}/{yyyyMMddHHmmss}
+     curl http://{TiDBIP}:10080/plan_replayer/dump/{filename} --output plan_replayer.zip
      ```
 
-     ```shell
-     curl http://{TiDBIP}:10080/stats/dump/{db}/{table}/{yyyy-MM-dd HH:mm:ss}
-     ```
+     Method: `GET`. `{filename}` is the file token that `PLAN REPLAYER DUMP` returns, or a `token` value in `mysql.plan_replayer_status`.
+
+     The response is the ZIP file. If this TiDB instance does not have the file, it requests the file from the other TiDB instances. If no instance has the file, the API returns HTTP 404.
+
+     TiDB returns the file as it is stored and does not add statistics to it. A `capture_replayer_*` file from an older TiDB version can have no statistics, if `tidb_enable_historical_stats_for_capture` was `ON` when TiDB captured it. TiDB writes a warning to its log for each request for a `capture_replayer_*` file.
 
 31. Resume the binlog writing when Pump is recovered.
 
@@ -1292,3 +1297,149 @@ Example response:
  ]
 }
 ```
+
+### Region cache status and refresh
+
+These APIs let an operator inspect and refresh TiDB's local region cache for one TiKV store after leader eviction, while the old TiKV is still online. They are registered on the status port for both classic and TiDB-X. `GET` reads local cache state and may drop unresolved failures whose original key range is fully covered by cached regions that have already left the store. `POST` starts a background refresh for every in-process store/keyspace and returns a snapshot taken when each task starts or is reused; it does not wait for probes to finish. Concurrent `POST`s for the same store share one in-flight job. Each background job uses its own store lifecycle context and independent 2-minute deadline. Callers should issue one `POST`, then poll `GET` until every relevant store reports `ready=true`.
+
+`ready` is true only when no matching cache entries remain, no unresolved refresh failures remain, and no refresh is in progress. `GET` and `POST` return status counters without refresh error details; callers must inspect `ready` to determine completion. Cache entries that expire or are deleted during a failed probe are not treated as successfully refreshed. Region-cache TTL expiry is also not refresh success: if the operator times out, stop waiting for `ready`, wait the original region-cache TTL, then restart. Do not treat a later `ready=true` caused only by expiry as a completed refresh.
+
+Matching entries are cached working-leader routes to the target store. `ready=true` does not indicate that all traffic to the store has drained: follower or mixed reads and forwarding-proxy requests can still reach it. Restarting the store can therefore still cause request retries or timeouts. Readiness also does not establish global leader eviction or new-leader reachability.
+
+`observed_at` is a Unix timestamp. For multiple in-process stores it is the oldest store observation, not the last store in the loop. Each `stores[]` entry has its own `observed_at` when `detail=1`.
+
+For GET and POST startup snapshots, `in_progress` is true when any participating store/keyspace has a running refresh. The POST startup snapshot reports `in_progress=true` for tasks it starts or reuses, even if they finish before the response is sent. GET returns the current progress and completion state. A reset failure returns an error instead of a startup snapshot for that store.
+
+Leftover failures from that fallback stay until the original range is fully covered off-store, or until the next rolling posts `reset=1`. `reset=1` drops unresolved failures and the idle task, then runs a new refresh. If a refresh is already running for that store, reset does not cancel it and the POST returns `store cache refresh is in progress` so the caller can retry. It is not a success signal. Do not pass `reset=1` while polling the same rolling.
+
+`GET` does not reload missing or expired regions. The background refresh recovers missing range coverage in batches of at most 128 regions from PD, waiting 100 ms between consecutive batches of a range, and continues until the range is covered or the job context ends. Cancellation interrupts this wait. A long split chain therefore remains one refresh task; it does not require repeated `POST`s. If a job times out or fails, a later `POST` without `reset` starts or reuses a retry for the unresolved entries.
+
+Usage:
+
+```shell
+curl "http://{TiDBIP}:10080/regions/cache/status?store_id={id}"
+curl -X POST "http://{TiDBIP}:10080/regions/cache/refresh?store_id={id}"
+curl -X POST "http://{TiDBIP}:10080/regions/cache/refresh?store_id={id}&reset=1"
+```
+
+Parameters:
+
+- `store_id`: required positive integer. Missing, zero, or non-integer values return HTTP 400.
+- `reset`: optional on `POST` only. `1` or `true` clears leftover failures from a previous rolling or TTL fallback, then refreshes. If a refresh is in progress, the store is left running and the response is not ready. Omit it during an in-progress rolling.
+- `detail`: optional on either route. `1` or `true` includes per-store entries in `stores`; otherwise `stores` is omitted.
+
+The status route accepts only `GET`. The refresh route accepts only `POST`. Other methods return HTTP 405.
+
+Example `GET` response with `detail=1`:
+
+```json
+{
+  "failed": 0,
+  "remaining": 9,
+  "ready": false,
+  "observed_at": 1720000000,
+  "stores": [
+    {
+      "cluster_id": 123,
+      "failed": 0,
+      "remaining": 9,
+      "ready": false,
+      "observed_at": 1720000000
+    }
+  ]
+}
+```
+
+`stores` is one entry per in-process TiKV store (each keyspace / PD cluster). Top-level counters are the sum of those entries and are not labeled with a single keyspace.
+
+Example `POST` response with `detail=1`:
+
+```json
+{
+  "failed": 0,
+  "remaining": 9,
+  "ready": false,
+  "in_progress": true,
+  "observed_at": 1720000000,
+  "stores": [
+    {
+      "cluster_id": 123,
+      "failed": 0,
+      "remaining": 9,
+      "ready": false,
+      "in_progress": true,
+      "observed_at": 1720000000
+    }
+  ]
+}
+```
+
+
+## Active jobs across keyspaces
+
+`POST /keyspaces/jobs/active` counts DDL jobs in the queue and active IMPORT INTO
+jobs in a batch of user keyspaces. It is available only on a NextGen TiDB server
+running in the `SYSTEM` keyspace. Classic TiDB, user-keyspace servers, and
+diagnostic mode do not expose this endpoint.
+
+Send a JSON object with these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `keyspaces` | Required array of 1 to 1,000 valid user-keyspace names. Duplicates count toward the limit and are checked once, in first-occurrence order. `SYSTEM` is not accepted. |
+| `concurrency` | Optional integer limiting simultaneous keyspace checks per request. Defaults to 1. Values below 1 become 1; values above the process's usable CPU count become that CPU count. |
+
+```shell
+curl -X POST 'http://{TiDBIP}:10080/keyspaces/jobs/active' \
+  -H 'Content-Type: application/json' \
+  -d '{"keyspaces":["tenant_a","tenant_b"],"concurrency":2}'
+```
+
+Example HTTP 200 response:
+
+```json
+{
+  "keyspaces": [
+    {"keyspace": "tenant_a", "ddl_jobs": 2, "import_jobs": 1},
+    {"keyspace": "tenant_b", "error": "failed to check keyspace"}
+  ]
+}
+```
+
+Each successful result includes both counts, including zeros. An unsuccessful
+result contains `error` and omits both counts; successful results from other
+keyspaces are preserved. Results follow the input order after deduplication.
+The JSON request body can be up to 256 KiB, including whitespace. Split larger
+bodies or lists longer than 1,000 entries across requests. Oversized or
+malformed requests return HTTP 400 before any keyspace is checked. Methods
+other than POST that reach the HTTP status router return HTTP 405.
+
+Only one active-jobs request can check keyspaces at a time in a TiDB process.
+An overlapping valid request returns HTTP 429 before checking any keyspaces.
+Retry with backoff after the active request's checks finish. This limit remains
+in effect until all of that request's checks finish, including initialization
+that outlives its deadline. The limit is released before writing the response,
+so a slow client receiving results does not block later polls. Use smaller
+batches when cold keyspaces take too long to check, and avoid overlapping polls
+to the same server.
+
+DDL counts include every row in `mysql.tidb_ddl_job`. A job counts until DDL
+removes it from the queue during finalization, including while a job marked
+`done` awaits schema synchronization. IMPORT INTO counts include pending and
+running jobs in each user keyspace's import-job table. Pausing an underlying
+DXF task keeps its import job active. Finished, failed, and cancelled imports are
+excluded. Counts are observations made during the request, not a cluster-wide
+atomic snapshot.
+
+PD keyspace lookups, SQL queries, waits for another caller to open or close a
+runtime, and storage-open retry delays honor request cancellation. They share
+one two-minute timeout across the batch, subject to any earlier request deadline.
+Individual runtime and session initialization operations and teardown can take longer.
+The handler returns the borrowed session to the pool on success and discards it
+if a query fails, including during result-set cleanup. It then releases its
+runtime handle without closing an idle runtime, so subsequent polls and DXF tasks
+can reuse it. The existing runtime manager evicts runtimes after 30 minutes without
+a holder, checking once per minute. Polling many distinct keyspaces can therefore
+retain their runtime resources during this window. The request limit bounds concurrent
+polling work; it does not bound the number of retained runtimes. An active cold
+check can still contend with DXF startup for the TiKV driver's store-open lock.
