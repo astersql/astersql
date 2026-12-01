@@ -8,7 +8,7 @@
 
 1. 定义轻量 HTTP 抽象：`Method`、`Request`、`Response`、`Handler`、`Route` 与线程安全的 `Router`。
 2. 用 `build_status_router` 注册完整 status 路由表面，并将请求桥接到 Server/Domain、TiKV handler、DXF handler、TTL handler、升级 handler、外部存储及指标注册表。
-3. 由 `start_status_http` 创建可选 TLS 的非阻塞 `TcpListener`，在 `serve_status_loop` 中接收连接，再由 `serve_stream` 解析单个 HTTP/1.1 请求和写回响应。
+3. 由 `start_status_http` 创建可选 TLS 的非阻塞 `TcpListener`，再包装为会跟踪已接受连接的 `StatusListener`；`serve_status_loop` 接收连接，`serve_stream` 解析单个 HTTP/1.1 请求和写回响应。
 4. 提供少量本地实现：`/status`、`/metrics`、`/variables/global`、plan-replayer 下载、ballast、诊断端点、server info，以及 handler 不可用时按类别返回 503。
 5. 维护 Go status server 的外部契约，包括 `serve_error` 的 `X-Go-Pprof` 头和换行、profiling 请求审计字段、ballast 错误文本、若干 JSON 形状和路由名称。
 
@@ -28,7 +28,7 @@
 - `tikv_request`、`tikv_tool`、`tikv_response`：把路径、query、form、body 和方法转换为 TiKV handler 请求，使用 Domain 提供的运行时，并将动态返回值恢复成 Go 兼容 JSON。
 - `TtlStatusRuntime`：实现 TTL handler 的运行时 trait。当前只对 `test_ttl.t1` 模拟成功，其他表返回不存在，因此是局部适配而非完整 Session/Domain TTL 接线。
 - `build_status_router(Arc<Server>) -> Router`：本文件的路由装配中心。
-- `Server::start_status_http`：生产启动入口；处理禁用、重复启动、TLS、监听器和 worker 保存。
+- `Server::start_status_http`：生产启动入口；处理禁用、重复启动、TLS、`StatusListener` 包装、监听器和 worker 保存。
 - `build_status_tls_config`：要求证书和私钥成对；Common Name 白名单还要求 CA；最终借助 `astersql_util::security` 构造 rustls server config。
 - `serve_status_loop`、`serve_stream`、`parse_target`：分别负责监听生命周期、单连接请求/响应和 request-target 拆分。
 
@@ -37,9 +37,9 @@
 冻结增量：`start_status_http` 仍先检查 report_status 和已有 listener，再读取进程诊断状态，选择完整 router 或 `build_diagnostic_router`。诊断 router 仅允许 GET `/status`、`/metrics` 和 `/debug/pprof/cmdline`、profile、symbol、trace、通配路径；这些路径的其他方法以备用路由返回 405，未注册的 `/info`、`/settings` 等返回 404。profiling 路由保留 profiling 标记。诊断 TLS 仍使用已有证书/CA 校验配置，并将 ALPN 限为 http/1.1；没有 TLS 配置仍可提供明文 HTTP。白名单控制 HTTP 路由表面，不表示绑定地址强制 loopback，也不构成 SQL 或存储只读隔离。
 
 1. `Server::run` 在 Domain 安装完成后调用 `start_status_http`。若 `report_status` 为 false，或已经保存了 status listener，函数直接成功返回。
-2. `start_status_http` 先用 `build_status_tls_config` 校验 TLS 配置，再 bind `status.host:status.port`，设为 nonblocking，克隆 listener 保存到 `Server`，根据诊断开关构造 `build_status_router` 或 `build_diagnostic_router`，最后启动名为 `astersql-status-http` 的 worker。
+2. `start_status_http` 先用 `build_status_tls_config` 校验 TLS 配置，再 bind `status.host:status.port`，设为 nonblocking，并包装为共享状态的 `StatusListener`。一个 clone 保存到 `Server` 供关闭路径使用，另一个交给名为 `astersql-status-http` 的 worker；随后根据诊断开关构造 `build_status_router` 或 `build_diagnostic_router`。
 3. `build_status_router` 按顺序注册路由。第一组是 `/status`、`/metrics` 和 NextGen 条件下的 `/variables/global`；随后是 settings、info、pprof/debug、schema/MVCC/table/region/DDL/TiFlash/DXF/ingest/plan-replayer、standby 子路由、尚未接线的类型化占位路由、extract 和根路径。
-4. `serve_status_loop` 在 `server.health() && !server.force_shutdown()` 时 accept。`WouldBlock` 休眠 10 ms；每个连接另起一个 `astersql-status-request` 线程。配置 TLS 时先创建 `rustls::ServerConnection`，否则直接处理 TCP stream。
+4. `serve_status_loop` 在 `server.health() && !server.force_shutdown()` 时通过 `StatusListener::accept` 接收并登记连接。`WouldBlock` 休眠 1 ms；每个连接另起一个 `astersql-status-request` 线程。配置 TLS 时先创建 `rustls::ServerConnection`，否则直接处理已登记的 `StatusConnection`。
 5. `serve_stream` 最多读取 64 KiB 一次，解析请求行和 `\r\n\r\n` 后的 body，调用 `parse_target` 形成 `Request`，再交给 `Router::handle_from`。
 6. `Router::handle_from` 持有路由表锁并查找首个“方法约束通过且路径匹配”的 Route；profiling 路由先调用 `log_profiling_request`，然后执行 handler。未命中返回 404。
 7. 各桥接 handler 从路径分段和 query 构造下游请求，从 `Server::domain()` 获取真实运行时；运行时不存在时通常调用 `unavailable(HandlerKind)` 返回带类别的 503，而明确的资源不存在、方法错误或输入错误分别使用 404、405/400。
@@ -51,7 +51,7 @@
 - `Route` 保存 pattern、可选方法、共享 handler 和 profiling 标志；路径变量在各 handler 内再次按分段解析，而非由 Router 注入。
 - `Ballast.bytes` 是真实占用的字节向量。显式上限优先；上限为 0 时，Linux 从 `/proc/meminfo` 读取物理内存并取 `min(2 GiB, 总内存/4)`，其他平台或探测失败回退到 2 GiB。
 - `Request.query` 对重复键只保留收集过程中的 map 结果，不能表达完整 URL query 语义；需要 Go `URL.Query().Get` 相容行为的 profiling 逻辑改读 `raw_query`，保留首值、跳过分号对和非法编码，只记录 `seconds/debug/gc` 的非空值。
-- status listener 与 worker 句柄存入 `Server`，关闭行为由 `Server` 的健康/强制关闭状态及其 listener/worker 生命周期共同控制。
+- status listener 与 worker 句柄存入 `Server`。`StatusListener` 另持有活动连接的 socket clone；请求线程结束时注销，Server 关闭时统一 `shutdown(Both)`，因此静默 TCP、半包 HTTP 和尚未发送 ClientHello 的 TLS 连接都不会把请求线程永久留在阻塞读取中。
 - `Status.version` 来自 `CARGO_PKG_VERSION`，`git_hash` 来自可选编译变量 `ASTER_GIT_HASH`；`initialized_statistics_percentage` 当前不是动态统计值。
 - handler 桥接返回的数据含 `Box<dyn Any>` 风格动态值；`tikv_response` 按已知类型逐层 downcast 并序列化。未知类型降为 JSON `null`，因此扩展下游返回类型时必须同步这里。
 
@@ -74,7 +74,7 @@
 
 ## 错误处理与边界
 
-- 启动阶段的 TLS 配置、bind、nonblocking、listener clone 和 worker spawn 错误均转换成带操作上下文的 `String` 返回给调用者。
+- 启动阶段的 TLS 配置、bind、nonblocking、listener 包装和 worker spawn 错误均转换成带操作上下文的 `String` 返回给调用者。
 - TLS 证书/私钥缺一不可；设置 CN 白名单但缺少 CA 会提前失败。TLS 握手配置创建失败时，请求线程不写响应便结束。
 - 路由表或 ballast 的互斥锁中毒使用 `expect`，会 panic，而不是转成 HTTP 500。
 - `serve_stream` 只执行一次、最多 64 KiB 的 read，不解析 Content-Length、chunked encoding，也不填充 headers；慢请求、分片 body、大请求和 keep-alive 不具备完整 HTTP server 语义。读写错误大多被静默丢弃，连接采用 `Connection: close`。
@@ -87,8 +87,8 @@
 
 ## 并发与资源生命周期
 
-- 主 listener 使用 nonblocking accept 和 10 ms 退避；一个 status worker 管 accept，每个已接收连接新建一个 OS 线程。当前没有线程池、并发上限、读取超时或显式 backpressure，诊断端口暴露范围应由部署配置控制。
-- `Arc<Server>` 使 worker 持有服务状态；循环定期观察 `health` 与 `force_shutdown`。`pkg/server/http_status_test.rs::status_listener_reports_health_and_exits_during_shutdown` 验证 `Server::close` 后 status 与 MySQL listener 都停止接收连接。
+- 主 listener 使用 nonblocking accept 和 1 ms 退避；一个 status worker 管 accept，每个已接收连接新建一个 OS 线程。当前没有线程池、并发上限、读取超时或显式 backpressure，诊断端口暴露范围应由部署配置控制。
+- `Arc<Server>` 使 worker 持有服务状态；循环定期观察 `health` 与 `force_shutdown`。`StatusListener` 在 accept 返回后、请求线程启动前登记连接，并在关闭标志与登记之间做二次检查；`pkg/server/status_listener_test.rs` 验证三类阻塞输入和 Close/Accept 竞态都会释放连接。
 - Router clone 共享同一 `Arc<Mutex<Vec<Route>>>`；请求执行期间 `handle_from` 仍持有 routes 锁。handler 若尝试修改同一路由表可能死锁，耗时 handler 也会串行阻塞其他请求取得路由锁；新增 handler 应避免回调 Router 注册接口。
 - ballast 的读取和 resize 均由独立 Mutex 串行化。resize 可能产生大额分配或释放，应受 `max_size` 与运维权限保护。
 - TLS config 用 `Arc` 共享给请求线程；每个连接创建独立 `rustls::ServerConnection`。
@@ -99,6 +99,7 @@
 仍有明确差异：
 
 - Go 使用 `net/http`、gorilla mux、cmux，并在 status 监听器上复用 HTTP、gRPC/channelz；Rust 是轻量单请求 HTTP/1.1 parser，本文件没有复刻 cmux/gRPC 服务。
+- Go 来源提交 `07b758bf9383caa3fb3e706de44c06b011862540` 在非诊断模式用 `statusListener` 跟踪 cmux 尚在分类的连接；Rust 没有 cmux/net/http 的分层，所有模式都由同一个轻量请求线程直接读取 socket，因此统一通过 `StatusListener` 落实相同的关闭语义。
 - Go pprof、traceevent、GOGC 与 debug zip 连接 Go runtime；Rust 返回进程派生的诊断文本，格式不兼容 Go profiling 工具。
 - Rust 的若干路由在 runtime 未提供时返回类型化 503；Go 通常直接构造完整 handler。文件注释也明确这些是尚未挂载服务的占位。
 - `TtlStatusRuntime` 当前仅为固定测试表提供成功路径，不等价于 Go 中使用真实 session/domain 触发 TTL job 的完整实现。

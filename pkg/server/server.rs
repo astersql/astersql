@@ -50,6 +50,7 @@ use crate::runtime::UnixPacketIo;
 use crate::standby::{
     StandbyController, StandbyReadyServer, StandbyShutdownServer, noop_standby_controller,
 };
+use crate::status_listener::StatusListener;
 
 /// 默认客户端 capability 位掩码（MySQL 协议能力标志）。
 pub const DEFAULT_CAPABILITY: u32 = 0x01ff_ffff;
@@ -737,7 +738,7 @@ pub struct Server {
     postgres_service: Mutex<Option<Arc<crate::pg_conn::PgService>>>,
     #[cfg(unix)]
     unix_listener: Mutex<Option<UnixListener>>,
-    status_listener: Mutex<Option<TcpListener>>,
+    status_listener: Mutex<Option<StatusListener>>,
     listen_addr: RwLock<Option<SocketAddr>>,
     postgres_addr: RwLock<Option<SocketAddr>>,
     status_addr: RwLock<Option<SocketAddr>>,
@@ -1519,10 +1520,8 @@ impl Server {
     }
 
     /// 设置状态服务监听器并记录地址。
-    pub(crate) fn set_status_listener(&self, listener: TcpListener) -> Result<(), String> {
-        let address = listener
-            .local_addr()
-            .map_err(|error| format!("read status listener address: {error}"))?;
+    pub(crate) fn set_status_listener(&self, listener: StatusListener) {
+        let address = listener.local_addr();
         *self
             .status_addr
             .write()
@@ -1531,7 +1530,15 @@ impl Server {
             .status_listener
             .lock()
             .expect("status listener lock poisoned") = Some(listener);
-        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_connection_count(&self) -> usize {
+        self.status_listener
+            .lock()
+            .expect("status listener lock poisoned")
+            .as_ref()
+            .map_or(0, StatusListener::active_connection_count)
     }
 
     /// 保存 status worker，以便关闭时等待其退出。
@@ -1576,10 +1583,14 @@ impl Server {
             .lock()
             .expect("Unix listener lock poisoned")
             .take();
-        self.status_listener
+        if let Some(listener) = self
+            .status_listener
             .lock()
             .expect("status listener lock poisoned")
-            .take();
+            .take()
+        {
+            let _ = listener.close();
+        }
         *self
             .listen_addr
             .write()
@@ -2522,9 +2533,13 @@ impl Drop for Server {
             .get_mut()
             .expect("listener lock poisoned")
             .take();
-        self.status_listener
+        if let Some(listener) = self
+            .status_listener
             .get_mut()
             .expect("status listener lock poisoned")
-            .take();
+            .take()
+        {
+            let _ = listener.close();
+        }
     }
 }

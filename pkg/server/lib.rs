@@ -61,6 +61,8 @@ pub mod server;
 pub mod standby;
 /// 连接/查询统计。
 pub mod stat;
+/// status listener 与已接受连接的统一关闭生命周期。
+mod status_listener;
 /// 按用户维度的连接数限制与计数。
 pub mod user_connections;
 
@@ -147,6 +149,9 @@ mod standby_test;
 #[cfg(test)]
 #[path = "stat_test.rs"]
 mod stat_test;
+#[cfg(test)]
+#[path = "status_listener_test.rs"]
+mod status_listener_test;
 #[cfg(test)]
 #[path = "tidb_library_test.rs"]
 mod tidb_library_test;

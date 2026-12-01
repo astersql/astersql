@@ -28,6 +28,7 @@ use std::time::Duration;
 use crate::extract::ExtractTaskServeHandler;
 use crate::http_handler::{HandlerKind, TikvHandlerTool};
 use crate::server::Server;
+use crate::status_listener::StatusListener;
 use astersql_config::diagnosticmode;
 
 /// 默认 status HTTP 端口。
@@ -2371,10 +2372,10 @@ impl Server {
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("set status listener nonblocking: {error}"))?;
-        let worker_listener = listener
-            .try_clone()
-            .map_err(|error| format!("clone status listener: {error}"))?;
-        self.set_status_listener(listener)?;
+        let listener = StatusListener::new(listener)
+            .map_err(|error| format!("wrap status listener: {error}"))?;
+        let worker_listener = listener.clone();
+        self.set_status_listener(listener);
         let server = Arc::clone(self);
         let router = if diagnostic {
             build_diagnostic_router(Arc::clone(self))
@@ -2438,7 +2439,7 @@ fn build_status_tls_config(
 /// Accept 循环：健康且未强制关闭时处理连接；WouldBlock 则短暂休眠。
 fn serve_status_loop(
     server: Arc<Server>,
-    listener: TcpListener,
+    listener: StatusListener,
     router: Router,
     tls_config: Option<Arc<rustls::ServerConfig>>,
 ) {

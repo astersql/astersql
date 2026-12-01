@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-- 校验 `ServerConfig`，构造 SQL TLS/AutoTLS 配置，并管理 MySQL TCP、可选 Unix socket、可选 PostgreSQL 和 status HTTP 监听器。
+- 校验 `ServerConfig`，构造 SQL TLS/AutoTLS 配置，并管理 MySQL TCP、可选 Unix socket、可选 PostgreSQL 和会跟踪活动连接的 status HTTP 监听器。
 - 运行 MySQL accept 循环，为每条 socket 创建 `ClientConn` 和独立 worker，区分握手前 `pending_clients` 与握手后 `clients`。
 - 实现连接上限、capability、进程/事务/状态变量视图、performance-schema 账户连接汇总、KILL 与正常关闭消息缓存。
 - 作为 `SessionManager`、`InfoSchemaCoordinator`、`NormalCloseKiller` 和 `ConnectionServer` 的适配器，把 server 状态提供给 session/DDL/连接层。
@@ -25,7 +25,7 @@
 - `ManagedConnection`：将 `kill_query` 与 `close` 分开，这是 `KILL QUERY` 不应断开客户端的核心契约；可选提供 `TransactionMDL`。
 - `Domain`：status/session-manager 所需的 domain 门面；除 `server_id`、`start_timestamp` 外，多数能力有空值或显式错误默认实现，生产完整度取决于调用方注入的具体实现。
 - `NormalCloseCache`：按 `(keyspace, connection_id)` 保存最多 1000 条消息；重复键刷新到队尾，超限淘汰最旧键。
-- `Server`：所有共享状态的中心对象；关键入口为 `new/with_standby`、`set_connection_runtime`、`run`、`register_connection`、`kill`、`drain_clients` 和 `close`。
+- `Server`：所有共享状态的中心对象；关键入口为 `new/with_standby`、`set_connection_runtime`、`run`、`register_connection`、`kill`、`drain_clients` 和 `close`。其 `status_listener` 保存 `StatusListener` 而不是裸 `TcpListener`，以便关闭时同时中断未完成的 status 请求读取。
 
 ## 执行流程
 
@@ -38,7 +38,7 @@
 5. 新 `ClientConn` 先进入 `pending_clients`，连接线程执行握手；失败时关闭并移除，成功时记录 `login_success`、移除 pending，然后执行 `ClientConn::Run`。连接层通过 `ConnectionServer` 回调登记/注销正式连接。
 6. `register_connection` 先拒绝 shutdown，再原子获取连接令牌并检查重复 ID；成功后更新用户账户累计值、总接受数、standby 活跃通知与条件变量。`unregister_connection` 只在确实移除时归还令牌并唤醒等待者。
 7. `kill` 在 query-only 分支仅调用 `kill_query`；连接终止分支可记录正常关闭消息，随后先 `close` 再 `kill_query`，避免阻塞或已脱离客户端的 SQL 继续执行。找不到普通连接时，`SessionManager::Kill` 转交 domain 的系统进程追踪器。
-8. `drain_clients` 先进入 shutdown 并关闭监听，等待 `drain_wait`；仍有连接则取消当前语句，再等待 `cancel_wait`，最后关闭残余连接。`close` 是更彻底且幂等的收尾：通知 standby、关闭监听、join listener worker、关闭 pending/registered 连接、join connection worker、关闭 AutoID 并清 `running`。
+8. `drain_clients` 先进入 shutdown 并关闭监听，等待 `drain_wait`；仍有连接则取消当前语句，再等待 `cancel_wait`，最后关闭残余连接。`close` 是更彻底且幂等的收尾：通知 standby、调用 `StatusListener::close` 关闭监听及全部已接受 status 连接、join listener worker、关闭 pending/registered 连接、join connection worker、关闭 AutoID 并清 `running`。
 
 ## 数据与状态
 
@@ -74,13 +74,14 @@ accept 循环把单连接 transport 构造、握手及线程创建失败隔离�
 
 listener worker 和每连接 worker 都是命名 OS 线程。listener 被设为非阻塞，通过 10ms sleep 处理 `WouldBlock`；连接 socket 随后切回阻塞模式，由每连接线程运行握手与命令循环。`connection_workers` 暂存全部 join handle，直到 `close` 统一回收。
 
-关闭顺序有意先置 shutdown/不健康并关闭 listener，使新连接停止进入，再 join accept/status worker；之后关闭 pending 握手、终止已登记连接并等待所有 connection worker，最后关闭 AutoID。`close_started.swap` 防止重复 join/关闭，`Drop` 只提供最后的监听器与 PostgreSQL service 兜底，不替代显式 `close` 的连接/worker 收敛。
+关闭顺序有意先置 shutdown/不健康并关闭 listener，使新连接停止进入，再 join accept/status worker；status listener 关闭会先设置共享 closed 标志、移出活动连接表，再关闭监听 socket 并对每条已接受连接执行双向 shutdown。这样 silent TCP、partial HTTP 与 silent TLS 请求线程能退出；关闭与 Accept 重叠时，Accept 在登记前看到 closed 后立即关闭刚返回的连接。之后关闭 pending 握手、终止已登记连接并等待所有 connection worker，最后关闭 AutoID。`close_started.swap` 防止重复 join/关闭，`Drop` 只提供最后的监听器与 PostgreSQL service 兜底，不替代显式 `close` 的连接/worker 收敛。
 
 涉及连接回调时先在锁内复制 `Arc` 列表，再在锁外调用 `close`/`kill_query`，避免外部实现回调重入 `Server` 时持有 clients 锁。`register_connection` 在更新完映射后主动释放写锁才通知 standby 和条件变量。正常关闭缓存、账户累计和内部 session 各自使用独立锁，避免与高频连接表共享同一临界区。
 
 ## 与 Go 版本的对应关系
 
 - `Server`、`NewServer/Run/Close`、listener 与连接表直接对应 `pkg/server/server.go::Server` 及其同名方法；Rust 把 Go 的 goroutine/wait group 改为显式 `JoinHandle`，并把 MySQL、PostgreSQL、status listener 的地址分别保存。
+- 来源提交 `07b758bf9383caa3fb3e706de44c06b011862540` 在 Go `closeListener` 中显式关闭 `statusListener`；Rust 对应由 `close_listeners` 取出并关闭 `StatusListener`，同时保留重复关闭幂等和关闭后拒绝 Accept 的行为。
 - `ManagedConnection` 与 `SessionManager` 实现对应 Go `clientConn` 和 server 的 process/KILL/TLS 接口。Rust 明确拆分 `kill_query` 与 `close`；非 query KILL 仍会二者都调用，对齐 Go `kill` 最终总会执行 `killQuery` 的行为。
 - `drain_clients` 保留“自然退出、取消执行、关闭残余连接”的三阶段意图，但 Rust 用 `Condvar` 等待连接表归零；Go 版还等待每个 session 的 commit wait group，并检查连接状态/事务，这部分在 Rust 本文件中尚无等价逻辑。
 - Go `KillSysProcesses` 直接操作 domain 的系统进程追踪器；Rust `kill_system_processes` 只关闭 `clients` 中标记为 system 的连接，而找不到 ID 的单次 `SessionManager::Kill` 才调用 `Domain::kill_system_process`。
