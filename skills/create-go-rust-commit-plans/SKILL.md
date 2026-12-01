@@ -11,9 +11,9 @@ description: 当需要把 Go 提交历史逐提交规划为严格对齐 Rust 的
 
 ## 准备
 
-完整阅读 `./skills/create-task-plans/SKILL.md`、根 `AGENTS.md` 和 `PLANS.md`。沿用通用技能的计划、批次、Cargo 共享槽位和自审要求；冲突时以本技能和 `AGENTS.md` 为准。
+完整使用技能 create-task-plans 技能、根 `AGENTS.md` 和 `PLANS.md`。沿用通用技能的计划、批次、Cargo 共享槽位和自审要求；冲突时以本技能和 `AGENTS.md` 为准。
 
-读取用户指定的提交范围，以及目标模块的 `doc.go`（存在时）、Go/Rust 实现、接线、独立 Rust 测试、Cargo manifest、相邻 `.rs.md` 和 `docs/docs-manifest.md`。DDL 任务额外读取 `docs/agents/ddl/README.md`。代码导航优先使用 `./skills/rustcodegraph/SKILL.md`；Git 差异、文档、配置和未索引内容使用 `git`、`rg` 与文件读取。
+读取用户指定的提交范围，以及目标模块的 `doc.go`（存在时）、Go/Rust 实现、接线、独立 Rust 测试、Cargo manifest、相邻 `.rs.md` 和 `docs/docs-manifest.md`。DDL 任务额外读取 `docs/agents/ddl/README.md`。代码导航优先使用技能 rustcodegraph；Git 差异、文档、配置和未索引内容使用 `git`、`rg` 与文件读取。
 
 ## 唯一允许的输出
 
