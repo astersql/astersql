@@ -2,7 +2,7 @@
 
 批次：【批次 22】；依赖批次：1、9、10、11、20。
 
-状态：未开始
+状态：已阻塞
 
 目的：普通和非ASCII口令、SASLprep禁止序列及非法UTF8原字节回退遵循参考行为，客户端与共享凭证来源不静默改密码。
 
@@ -78,19 +78,27 @@ crate为 `astersql-server`，manifest在 `pkg/server/Cargo.toml`，workspace在�
 
 ## Progress
 
-- [ ] 核对依赖、生产入口与本任务范围。
+- [x] 核对依赖、生产入口与本任务范围，确认生产 verifier 生成方的口令字节策略缺失。
 - [ ] 记录失败验证或已有正确行为的当前证据。
 - [ ] 完成最小实现及聚焦通过验证。
 - [ ] 完成Ready适用检查、自审、提交和交接。
 
 ## Surprises & Discoveries
 
-规划期只有静态源码证据，本任务未执行。后续仅在本节记录本任务的新发现和安全证据。
+2026-12-01 核对批次 1、9、10、11、20。批次 1 调查见 `fbbde0c9f5a60859475d3fbdb3471c56da86379b`。批次 9、10 的 verifier 解析及 proof 校验分别见 `eabafb558ab079035399ffd21d36d817438ae15b` 和 `3f69c15d6af68fddc4dfeed23edd8b2b98803cb3`。批次 11 的共享账户导入及读取见 `d3449e3cc46f62a2f77fd3f292f34ba19fbecd14`。批次 20 的真实 libpq/TLS 夹具见 `cf5b8db44d76ffc84c640929402f386830351db4`，使用 PostgreSQL 18.6 参考端，覆盖普通口令、错口令、通道绑定及恢复。
+
+最小接口核对：`pkg/session/runtime/control.rs` 的 `execute_create_user` 从 `AS` 读取并校验预计算 verifier，明确不接受该插件的 `BY` 口令输入。`pkg/privilege/privileges/privileges.rs` 的 `pg_scram_credentials` 从匹配账户读取该 verifier 并交给认证消费者。现有批次 20 夹具在目标端导入固定测试 verifier，在参考端通过临时角色生成凭证。源码、计划与仓库文档检索未找到 AsterSQL 生产导入所配套的 verifier 生成方，或该生成方针对 PostgreSQL SASLprep、禁止序列和非法 UTF-8 原字节回退的字节契约。
 
 ## Decision Log
 
 2026-10-29：沿来源大计划15限定的单一行为拆分；复用共享内核，缺生产依赖则阻塞；不把开发认证升级为生产证据。实现选择和有依据的预算数值在此续记。
 
+2026-12-01：按依赖门槛保留本卡。恢复执行需要共享凭证所有者确认生产导入实际使用的 verifier 生成入口，并提供上述字节策略及可用于隔离角色的调用方式。参考端单独生成的测试凭证只能验证该参考路径。
+
+2026-12-01 续查：当前 HEAD 仍为 `cf5b8db44d76ffc84c640929402f386830351db4`。`git log cf5b8db44d..HEAD` 和共享凭证及 libpq 夹具路径的工作区核对均无后续变更。用 `rg` 检索 SCRAM 插件、SASLprep 和 verifier 生成接口，并以 `git log --all` 交叉检查口令字节策略相关提交，仍只找到共享账户导入、读取和 proof 校验。重新核对 `control.rs:5806`、`privileges.rs:511`、`pg_client_integration_test.rs:45`、`pg_security_libpq.py:381`，现有夹具的目标端导入与参考端生成仍各自独立。续查 `git diff --check` 退出 0，阻塞条件维持。
+
 ## Outcomes & Retrospective
 
-尚未实施；完成时填写实际行为、证据、剩余限制和交付SHA，不修改整体plan.md。
+已完成 WIP 静态核对，Ready 验收待依赖解除。`rustcodegraph status`、`rustcodegraph explore 'pg15_libpq_production_auth pg_security_libpq saslprep scram_verifier'`、前序 Git 提交与生产源码检查完成。`rg -n 'pg15_scram_password_bytes|password-bytes' pkg/server/pg_client_integration_test.rs pkg/server/testdata/pg_security_libpq.py` 退出 1，现有入口无该测试或模式。`git diff --check` 退出 0。
+
+目标及相邻 Cargo 测试、`cargo fmt --all` 和 `make lint` 未执行，未领取槽位，未设置 Cargo 缓存路径，运行期有效测试数为 0。18.4 与 18.6 均无本批口令字节兼容证据，TLS 消息顺序、SQLSTATE、SQL 副作用、资源回收、恢复及性能均未采集。只有任务文件状态与证据更新，无提交。
