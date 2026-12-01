@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::vardef;
 use crate::variable::{format_go_duration, parse_go_duration};
@@ -141,6 +141,49 @@ fn float_var(name: &str, value: f64, scope: vardef::ScopeFlag, min: i64, max: u6
         MaxValue: max,
         ..SysVar::default()
     }
+}
+
+/// Rejects NaN after the generic float range normalization.
+fn validate_float_not_nan(
+    name: &'static str,
+) -> Arc<
+    dyn Fn(&mut SessionVars, &str, &str, vardef::ScopeFlag) -> Result<String, VariableError>
+        + Send
+        + Sync,
+> {
+    Arc::new(move |_, normalized, original, _| {
+        let value = normalized
+            .parse::<f64>()
+            .map_err(|_| VariableError::wrong_type(name))?;
+        if value.is_nan() {
+            return Err(VariableError::wrong_value(name, original));
+        }
+        Ok(normalized.to_owned())
+    })
+}
+
+/// Enforces the minimum auto-analyze ratio used by table and MLog analysis.
+fn validate_auto_analyze_ratio(
+    name: &'static str,
+) -> Arc<
+    dyn Fn(&mut SessionVars, &str, &str, vardef::ScopeFlag) -> Result<String, VariableError>
+        + Send
+        + Sync,
+> {
+    Arc::new(move |_, normalized, _, _| {
+        let ratio = normalized
+            .parse::<f64>()
+            .map_err(|_| VariableError::wrong_type(name))?;
+        const MIN_RATIO: f64 = 0.00001;
+        const TOLERANCE: f64 = 1e-9;
+        if ratio.is_nan() || (ratio < MIN_RATIO && (ratio - MIN_RATIO).abs() > TOLERANCE) {
+            return Err(VariableError::new(
+                VariableErrorKind::InvalidValue,
+                format!("the value of {name} should be greater than or equal to {MIN_RATIO:.6}"),
+            ));
+        }
+        Ok(normalized.to_owned())
+    })
 }
 
 /// 构造枚举类型系统变量骨架。
@@ -320,6 +363,142 @@ fn register_compatibility_vars() {
         Ok(BoolToOnOff(vardef::MLogLogSlowPurge.Load()))
     }));
     RegisterSysVar(log_slow_purge);
+
+    let mut task_max = int_var(
+        vardef::TiDBMViewTaskMax,
+        vardef::DefTiDBMViewTaskMax,
+        vardef::ScopeGlobal,
+        0,
+        256,
+    );
+    task_max.SetGlobal = Some(Arc::new(|_, _, value| {
+        let value = value
+            .parse::<i32>()
+            .map_err(|_| VariableError::wrong_type(vardef::TiDBMViewTaskMax))?;
+        if let Some(setter) = crate::get_mv_service_task_max_concurrency_hook() {
+            setter(value);
+        }
+        Ok(())
+    }));
+    RegisterSysVar(task_max);
+
+    let mut refresh_ratio = float_var(
+        vardef::TiDBMViewTaskRefreshRatio,
+        vardef::DefTiDBMViewTaskRefreshRatio,
+        vardef::ScopeGlobal,
+        0,
+        1,
+    );
+    refresh_ratio.Validation = Some(Arc::new(|_, normalized, original, _| {
+        let value = normalized
+            .parse::<f64>()
+            .map_err(|_| VariableError::wrong_type(vardef::TiDBMViewTaskRefreshRatio))?;
+        if value.is_nan() || value <= 0.0 || value >= 1.0 {
+            return Err(VariableError::wrong_value(
+                vardef::TiDBMViewTaskRefreshRatio,
+                original,
+            ));
+        }
+        Ok(normalized.to_owned())
+    }));
+    refresh_ratio.SetGlobal = Some(Arc::new(|_, _, value| {
+        let value = value
+            .parse::<f64>()
+            .map_err(|_| VariableError::wrong_type(vardef::TiDBMViewTaskRefreshRatio))?;
+        if let Some(setter) = crate::get_mv_service_refresh_task_concurrency_ratio_hook() {
+            setter(value);
+        }
+        Ok(())
+    }));
+    RegisterSysVar(refresh_ratio);
+
+    let mut cpu_threshold = float_var(
+        vardef::TiDBMViewTaskThresholdCPU,
+        vardef::DefTiDBMViewTaskThresholdCPU,
+        vardef::ScopeGlobal,
+        0,
+        1,
+    );
+    cpu_threshold.Validation = Some(validate_float_not_nan(vardef::TiDBMViewTaskThresholdCPU));
+    cpu_threshold.SetGlobal = Some(Arc::new(|_, _, value| {
+        let value = value
+            .parse::<f64>()
+            .map_err(|_| VariableError::wrong_type(vardef::TiDBMViewTaskThresholdCPU))?;
+        if let Some(setter) = crate::get_mv_service_task_threshold_cpu_hook() {
+            setter(value);
+        }
+        Ok(())
+    }));
+    RegisterSysVar(cpu_threshold);
+
+    let mut memory_threshold = float_var(
+        vardef::TiDBMViewTaskThresholdMemory,
+        vardef::DefTiDBMViewTaskThresholdMemory,
+        vardef::ScopeGlobal,
+        0,
+        1,
+    );
+    memory_threshold.Validation =
+        Some(validate_float_not_nan(vardef::TiDBMViewTaskThresholdMemory));
+    memory_threshold.SetGlobal = Some(Arc::new(|_, _, value| {
+        let value = value
+            .parse::<f64>()
+            .map_err(|_| VariableError::wrong_type(vardef::TiDBMViewTaskThresholdMemory))?;
+        if let Some(setter) = crate::get_mv_service_task_threshold_memory_hook() {
+            setter(value);
+        }
+        Ok(())
+    }));
+    RegisterSysVar(memory_threshold);
+
+    let mut refresh_history = int_var(
+        vardef::TiDBMViewRefreshHistTime,
+        vardef::DefTiDBMViewRefreshHistTime,
+        vardef::ScopeGlobal,
+        1,
+        8760,
+    );
+    refresh_history.SetGlobal = Some(Arc::new(|_, _, value| {
+        let hours = value
+            .parse::<u64>()
+            .map_err(|_| VariableError::wrong_type(vardef::TiDBMViewRefreshHistTime))?;
+        if let Some(setter) = crate::get_mv_service_mview_refresh_hist_retention_hook() {
+            setter(Duration::from_secs(hours * 60 * 60));
+        }
+        Ok(())
+    }));
+    RegisterSysVar(refresh_history);
+
+    let mut purge_history = int_var(
+        vardef::TiDBMLogPurgeHistTime,
+        vardef::DefTiDBMLogPurgeHistTime,
+        vardef::ScopeGlobal,
+        1,
+        8760,
+    );
+    purge_history.SetGlobal = Some(Arc::new(|_, _, value| {
+        let hours = value
+            .parse::<u64>()
+            .map_err(|_| VariableError::wrong_type(vardef::TiDBMLogPurgeHistTime))?;
+        if let Some(setter) = crate::get_mv_service_mlog_purge_hist_retention_hook() {
+            setter(Duration::from_secs(hours * 60 * 60));
+        }
+        Ok(())
+    }));
+    RegisterSysVar(purge_history);
+
+    let mut mlog_auto_analyze_ratio = float_var(
+        vardef::TiDBMLogAutoAnalyzeRatio,
+        vardef::DefMLogAutoAnalyzeRatio,
+        vardef::ScopeGlobal,
+        0,
+        u64::MAX,
+    );
+    mlog_auto_analyze_ratio.Validation = Some(validate_auto_analyze_ratio(
+        vardef::TiDBMLogAutoAnalyzeRatio,
+    ));
+    RegisterSysVar(mlog_auto_analyze_ratio);
+
     RegisterSysVar(unsigned_var(
         vardef::Port,
         4000,

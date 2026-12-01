@@ -22,6 +22,7 @@
 - `UnlimitedRateLimiter::Allow` 恒返回 `true`，作为 `GlobalSlowLogRateLimiter` 的无限速实现。它没有令牌桶状态。
 - `GlobalSlowLogRulesValue` 目前只含 `RulesMap: HashMap<i64, String>`；`GlobalSlowLogRules` 再以 `LazyLock<RwLock<_>>` 包装。
 - 变量名常量（`TiDB*` 等）定义 SQL/配置键；`Def*`、`Min*`、`Max*` 定义默认值与边界；`On`、`Off`、`Warn` 等定义规范文本。
+- 物化视图维护变量包含任务最大并发、刷新任务比例、CPU/内存背压阈值、刷新/清理历史保留时间和 MLog 自动分析比例；相应默认值为 `0`、`0.6`、`0.8`、`0.8`、`168` 小时、`168` 小时和 `10.0`。
 - 进程全局 `static` 可按用途分为：日志与诊断（如 `ProcessGeneralLog`、`QueryLogMaxLen`）、统计分析（如 `RunAutoAnalyze`、`AnalyzeColumnOptions`）、DDL（如 `DDLReorgWorkerCounter`、`DDLErrorCountLimit`）、内存与计划缓存、TTL、资源控制、schema/事务限制、连接属性计数及 embedding 配置。
 - `ExchangeCompressionMode(i32)` 保留 Go 枚举数值；`Name` 返回规范名，`ToTipbCompressionMode` 转为本地 `CompressionMode`，`ToExchangeCompressionMode` 对输入做 ASCII 大写后返回 `(模式, 是否识别)`。
 - `ScopeFlag(u8)` 支持 `BitOr`；`ScopeNone`、`ScopeGlobal`、`ScopeSession`、`ScopeInstance` 是位标志。`String` 固定按 `SESSION,GLOBAL,INSTANCE` 顺序输出。
@@ -114,3 +115,7 @@ Go 测试 `pkg/sessionctx/vardef/tidb_vars_test.go` 的 `TestIsMDLEnabledInNextG
 6. 测试必须继续放在独立文件。优先扩展 `pkg/sessionctx/vardef/tidb_vars_2_aster_unit_test.rs`（类型、默认值、原子访问、时间和内核分支）或 `pkg/sessionctx/vardef/tidb_vars_test.rs`（Go 同名测试/并发行为），并用恢复守卫还原所有被修改的静态状态；Go 语义变化时同步核对 `tidb_vars.go` 与 `tidb_vars_test.go`。
 
 主要兼容风险是 SQL 名称/默认值漂移、Go iota 数值或协议枚举不一致、作用域错误以及 Classic/NextGen 分支倒置；主要正确性风险是绕过校验写入全局状态或多原子更新破坏不变量；主要性能风险是高频读取字符串产生克隆、扩大 `SeqCst` 原子使用，以及在全局 `RwLock` 内执行重工作。
+
+### 来源 `1a3583152c6` 的物化视图变量增量
+
+本增量补齐七个 SQL 名称和默认值。`tidb_mview_task_max` 为 `0` 时由服务选择运行时 CPU 并发；刷新任务比例默认 `0.6`，CPU/内存背压阈值均为 `0.8`；刷新历史和 MLog 清理历史默认保留 `168` 小时；MLog 自动分析比例默认 `10.0`。这些声明由 `pkg/sessionctx/variable/sysvar_builtins.rs` 注册，单独存在于 vardef 不代表可写入口已经接线。

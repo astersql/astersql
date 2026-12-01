@@ -22,11 +22,18 @@
 // 解耦变量包与具体实现，便于测试替换与延迟绑定。
 
 use std::sync::{Arc, LazyLock, RwLock};
+use std::time::Duration;
 
 use crate::{Context, VariableError};
 
 /// 设置 `i64` 值的钩子类型。
 pub type Int64Setter = Arc<dyn Fn(i64) + Send + Sync>;
+/// Sets a materialized-view service integer option.
+pub type Int32Setter = Arc<dyn Fn(i32) + Send + Sync>;
+/// Sets a materialized-view service floating-point option.
+pub type Float64Setter = Arc<dyn Fn(f64) + Send + Sync>;
+/// Sets a materialized-view service duration option.
+pub type InfallibleDurationSetter = Arc<dyn Fn(Duration) + Send + Sync>;
 /// 读取 `i64` 值的钩子类型。
 pub type Int64Getter = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// 设置字符串键值对并可能失败的钩子。
@@ -140,6 +147,42 @@ hook_slot!(
     BoolSetter,
     set_global_resource_control_hook,
     get_global_resource_control_hook
+);
+hook_slot!(
+    SET_MV_SERVICE_TASK_MAX_CONCURRENCY,
+    Int32Setter,
+    set_mv_service_task_max_concurrency_hook,
+    get_mv_service_task_max_concurrency_hook
+);
+hook_slot!(
+    SET_MV_SERVICE_REFRESH_TASK_CONCURRENCY_RATIO,
+    Float64Setter,
+    set_mv_service_refresh_task_concurrency_ratio_hook,
+    get_mv_service_refresh_task_concurrency_ratio_hook
+);
+hook_slot!(
+    SET_MV_SERVICE_TASK_THRESHOLD_CPU,
+    Float64Setter,
+    set_mv_service_task_threshold_cpu_hook,
+    get_mv_service_task_threshold_cpu_hook
+);
+hook_slot!(
+    SET_MV_SERVICE_TASK_THRESHOLD_MEMORY,
+    Float64Setter,
+    set_mv_service_task_threshold_memory_hook,
+    get_mv_service_task_threshold_memory_hook
+);
+hook_slot!(
+    SET_MV_SERVICE_MVIEW_REFRESH_HIST_RETENTION,
+    InfallibleDurationSetter,
+    set_mv_service_mview_refresh_hist_retention_hook,
+    get_mv_service_mview_refresh_hist_retention_hook
+);
+hook_slot!(
+    SET_MV_SERVICE_MLOG_PURGE_HIST_RETENTION,
+    InfallibleDurationSetter,
+    set_mv_service_mlog_purge_hist_retention_hook,
+    get_mv_service_mlog_purge_hist_retention_hook
 );
 hook_slot!(
     VALIDATE_CLOUD_STORAGE_URI,

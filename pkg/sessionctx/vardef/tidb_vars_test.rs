@@ -22,6 +22,28 @@ use std::thread;
 use astersql_sessionctx_vardef::*;
 
 #[test]
+fn test_tidb_vars_commit_1a35831() {
+    assert_eq!(TiDBMLogAutoAnalyzeRatio, "tidb_mlog_auto_analyze_ratio");
+    assert_eq!(TiDBMViewTaskMax, "tidb_mview_task_max");
+    assert_eq!(TiDBMViewTaskRefreshRatio, "tidb_mview_task_refresh_ratio");
+    assert_eq!(TiDBMViewTaskThresholdCPU, "tidb_mview_task_threshold_cpu");
+    assert_eq!(
+        TiDBMViewTaskThresholdMemory,
+        "tidb_mview_task_threshold_memory"
+    );
+    assert_eq!(TiDBMViewRefreshHistTime, "tidb_mview_refresh_hist_time");
+    assert_eq!(TiDBMLogPurgeHistTime, "tidb_mlog_purge_hist_time");
+
+    assert_eq!(DefMLogAutoAnalyzeRatio, 10.0);
+    assert_eq!(DefTiDBMViewTaskMax, 0);
+    assert_eq!(DefTiDBMViewTaskRefreshRatio, 0.6);
+    assert_eq!(DefTiDBMViewTaskThresholdCPU, 0.8);
+    assert_eq!(DefTiDBMViewTaskThresholdMemory, 0.8);
+    assert_eq!(DefTiDBMViewRefreshHistTime, 168);
+    assert_eq!(DefTiDBMLogPurgeHistTime, 168);
+}
+
+#[test]
 fn go_merge_47_analyze_defaults_are_atomic_and_have_go_bounds() {
     assert_eq!(DefTiDBAnalyzeDefaultNumBuckets, 256);
     assert_eq!(DefTiDBAnalyzeDefaultNumTopN, 100);

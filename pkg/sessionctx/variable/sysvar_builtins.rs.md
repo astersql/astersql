@@ -20,6 +20,7 @@
 - 六个 `*_var` 构造器：只创建元数据骨架，不注册、不执行钩子。`scope_both()` 返回 global/session 的位或组合。
 - `noop_sys_var()` / `register_noop_compatibility_vars()`：把静态 noop 元数据转换成完整 `SysVar`；显式处理 Go 风格最大值常量，标记 `IsNoop`，并仅在 `GetSysVar` 未命中时注册。
 - `register_compatibility_vars()`：补充 MLog、端口、编译平台、GC、异步提交、统计并发等基础兼容定义；其中若干变量有额外验证或直接写入 `vardef` 状态。
+- `validate_float_not_nan()` / `validate_auto_analyze_ratio()`：前者在通用浮点范围归一化后拒绝 NaN；后者保持 Go 的 `0.00001` 最小值与 `1e-9` 容差，用于 MLog 自动分析比例。
 - `register_basic_clamped_vars()`：注册 TiFlash/MPP、执行时限、事务文件、DML、DDL 并发和数值钳制变量；`ddl_write_speed()` 使用 `ParseGoSize` 复现 Go 的二进制单位语法，并限制到 `0..=1 PiB`。
 - `register_planner_tuning_vars()`：注册执行器并发、join、选择性、range、隔离读引擎等优化器参数；可用于 `SET_VAR` 的定义会设置 `IsHintUpdatableVerified`，需要强类型状态的定义附带 `SetSession`。
 - `register_sql_and_session_vars()`：注册 MySQL/TiDB 建连所需变量及 `sql_mode`、时区、事务隔离、只读/noop 约束、replica read 和 TiFlash 策略。
@@ -57,6 +58,8 @@ range-count 在 `register_planner_tuning_vars` 和稍后的 `register_getters_an
 - 外部动态状态：部分 getter/setter 访问 `vardef` 中的原子/动态容器、`config::get_global_config()`、`GlobalVarsAccessor`、flight recorder 或系统时间。
 
 重要不变量包括：GOGC minimum 必须小于 maximum；server memory GC trigger 必须位于 `(0, 1)` 且高于 tuner threshold 加安全间距；restricted read-only 开启时不能关闭 super read-only；next-gen kernel 下受配置门控的 foreign-key shared-lock 不能由用户开启；兼容 noop 定义不得覆盖真实定义。
+
+物化视图维护变量均为非敏感、仅 GLOBAL 定义。任务最大并发范围为 `0..=256`；刷新任务比例严格位于 `(0, 1)`；CPU/内存阈值按通用规则钳制到 `0..=1` 并额外拒绝 NaN；两项历史保留时间钳制到 `1..=8760` 小时。有效全局写入会在持久化 accessor 之前调用 `tidb_vars.rs` 中对应的可选服务 hook；未注册 hook 时仍可成功持久化。MLog 自动分析比例无服务 hook，低于容差允许范围或 NaN 时拒绝且不更新 accessor。
 
 ## 依赖与调用关系
 
@@ -98,6 +101,8 @@ RustCodeGraph 将该文件标记为被 `pkg/session/runtime/planning.rs`、`pkg/
 ## 与 Go 版本的对应关系
 
 MV runtime 所需 div_precision_increment、mview_enable、shuffle batch 与四个维护参数在既有注册表接线：维护内存默认2GiB、导入线程默认0、磁盘配额默认空，维护引擎复用现有引擎校验。
+
+来源 `1a3583152c6555304cf26e27abdc9f6bb62d8f84` 新增的七个物化视图服务变量在 `register_compatibility_vars()` 中按 Go `defaultSysVars` 注册。Go 的 `SetGlobal` 读取 `atomic.Pointer`；Rust 通过锁保护的可选 `Arc` hook 取得克隆后调用，保留“未注册即无副作用成功”、验证失败不调用 callback、时长从小时转换为 `Duration` 的行为。对应测试在独立的 `sysvar_test.rs` 中覆盖默认值、GLOBAL scope、非敏感标记、边界钳制、NaN 拒绝、callback 与 accessor 不被非法值更新。
 
 本 Rust 文件把 Go 的单一大表按职责拆成多个 `register_*` 函数，但仍保持 `Scope`、类型、默认值、上下界、alias、hint 可更新标志和 hook 语义。
 

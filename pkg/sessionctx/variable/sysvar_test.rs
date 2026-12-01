@@ -21,11 +21,203 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use astersql_sessionctx_variable::*;
 use chrono::FixedOffset;
 use serial_test::serial;
+
+struct MvServiceHookReset;
+
+impl Drop for MvServiceHookReset {
+    fn drop(&mut self) {
+        set_mv_service_task_max_concurrency_hook(None);
+        set_mv_service_refresh_task_concurrency_ratio_hook(None);
+        set_mv_service_task_threshold_cpu_hook(None);
+        set_mv_service_task_threshold_memory_hook(None);
+        set_mv_service_mview_refresh_hist_retention_hook(None);
+        set_mv_service_mlog_purge_hist_retention_hook(None);
+    }
+}
+
+#[test]
+#[serial]
+fn TestMVServiceGlobalSysVars() {
+    let _reset = MvServiceHookReset;
+    let (mut vars, accessor) = session();
+
+    for (name, value) in [
+        (vardef::TiDBMViewTaskMax, "0"),
+        (vardef::TiDBMViewTaskRefreshRatio, "0.6"),
+        (vardef::TiDBMViewTaskThresholdCPU, "0.8"),
+        (vardef::TiDBMViewTaskThresholdMemory, "0.8"),
+        (vardef::TiDBMViewRefreshHistTime, "168"),
+        (vardef::TiDBMLogPurgeHistTime, "168"),
+        (vardef::TiDBMLogAutoAnalyzeRatio, "10"),
+    ] {
+        let variable = sysvar(name);
+        assert_eq!(variable.Scope, vardef::ScopeGlobal, "{name}");
+        assert!(!variable.IsSensitive, "{name}");
+        assert_eq!(accessor.get(name).as_deref(), Some(value), "{name}");
+    }
+
+    let task_max = Arc::new(AtomicI32::new(-1));
+    let refresh_ratio = Arc::new(AtomicU64::new((-1.0_f64).to_bits()));
+    let cpu = Arc::new(AtomicU64::new((-1.0_f64).to_bits()));
+    let memory = Arc::new(AtomicU64::new((-1.0_f64).to_bits()));
+    let refresh_hist = Arc::new(Mutex::new(Duration::ZERO));
+    let purge_hist = Arc::new(Mutex::new(Duration::ZERO));
+
+    set_mv_service_task_max_concurrency_hook(Some({
+        let task_max = Arc::clone(&task_max);
+        Arc::new(move |value| task_max.store(value, Ordering::SeqCst))
+    }));
+    set_mv_service_refresh_task_concurrency_ratio_hook(Some({
+        let refresh_ratio = Arc::clone(&refresh_ratio);
+        Arc::new(move |value| refresh_ratio.store(value.to_bits(), Ordering::SeqCst))
+    }));
+    set_mv_service_task_threshold_cpu_hook(Some({
+        let cpu = Arc::clone(&cpu);
+        Arc::new(move |value| cpu.store(value.to_bits(), Ordering::SeqCst))
+    }));
+    set_mv_service_task_threshold_memory_hook(Some({
+        let memory = Arc::clone(&memory);
+        Arc::new(move |value| memory.store(value.to_bits(), Ordering::SeqCst))
+    }));
+    set_mv_service_mview_refresh_hist_retention_hook(Some({
+        let refresh_hist = Arc::clone(&refresh_hist);
+        Arc::new(move |value| *refresh_hist.lock().unwrap() = value)
+    }));
+    set_mv_service_mlog_purge_hist_retention_hook(Some({
+        let purge_hist = Arc::clone(&purge_hist);
+        Arc::new(move |value| *purge_hist.lock().unwrap() = value)
+    }));
+
+    assert_eq!(
+        global_set(&mut vars, &accessor, vardef::TiDBMViewTaskMax, "0").unwrap(),
+        "0"
+    );
+    assert_eq!(task_max.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        global_set(&mut vars, &accessor, vardef::TiDBMViewTaskMax, "257").unwrap(),
+        "256"
+    );
+    assert_eq!(task_max.load(Ordering::SeqCst), 256);
+
+    global_set(
+        &mut vars,
+        &accessor,
+        vardef::TiDBMViewTaskRefreshRatio,
+        "0.6",
+    )
+    .unwrap();
+    assert_eq!(f64::from_bits(refresh_ratio.load(Ordering::SeqCst)), 0.6);
+    assert!(global_set(&mut vars, &accessor, vardef::TiDBMViewTaskRefreshRatio, "1").is_err());
+    assert!(global_set(&mut vars, &accessor, vardef::TiDBMViewTaskRefreshRatio, "0").is_err());
+    assert_eq!(f64::from_bits(refresh_ratio.load(Ordering::SeqCst)), 0.6);
+
+    global_set(
+        &mut vars,
+        &accessor,
+        vardef::TiDBMViewTaskThresholdCPU,
+        "0.7",
+    )
+    .unwrap();
+    assert_eq!(f64::from_bits(cpu.load(Ordering::SeqCst)), 0.7);
+    global_set(
+        &mut vars,
+        &accessor,
+        vardef::TiDBMViewTaskThresholdMemory,
+        "0.6",
+    )
+    .unwrap();
+    assert_eq!(f64::from_bits(memory.load(Ordering::SeqCst)), 0.6);
+
+    global_set(&mut vars, &accessor, vardef::TiDBMViewRefreshHistTime, "24").unwrap();
+    assert_eq!(
+        *refresh_hist.lock().unwrap(),
+        Duration::from_secs(24 * 3600)
+    );
+    global_set(&mut vars, &accessor, vardef::TiDBMLogPurgeHistTime, "48").unwrap();
+    assert_eq!(*purge_hist.lock().unwrap(), Duration::from_secs(48 * 3600));
+    assert_eq!(
+        global_set(&mut vars, &accessor, vardef::TiDBMViewRefreshHistTime, "0").unwrap(),
+        "1"
+    );
+    assert_eq!(*refresh_hist.lock().unwrap(), Duration::from_secs(3600));
+    assert_eq!(
+        global_set(&mut vars, &accessor, vardef::TiDBMLogPurgeHistTime, "8761").unwrap(),
+        "8760"
+    );
+    assert_eq!(
+        *purge_hist.lock().unwrap(),
+        Duration::from_secs(8760 * 3600)
+    );
+}
+
+#[test]
+#[serial]
+fn TestMVServiceFloatSysVarsRejectNaN() {
+    let _reset = MvServiceHookReset;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let float_hook = || {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }) as Float64Setter
+    };
+    set_mv_service_refresh_task_concurrency_ratio_hook(Some(float_hook()));
+    set_mv_service_task_threshold_cpu_hook(Some(float_hook()));
+    set_mv_service_task_threshold_memory_hook(Some(float_hook()));
+
+    for name in [
+        vardef::TiDBMViewTaskRefreshRatio,
+        vardef::TiDBMViewTaskThresholdCPU,
+        vardef::TiDBMViewTaskThresholdMemory,
+        vardef::TiDBMLogAutoAnalyzeRatio,
+    ] {
+        let (mut vars, accessor) = session();
+        global_set(&mut vars, &accessor, name, "0.5").unwrap();
+        let previous_calls = calls.load(Ordering::SeqCst);
+        for value in ["NaN", "nan", "NAN"] {
+            let error = global_set(&mut vars, &accessor, name, value).unwrap_err();
+            assert!(error.to_string().contains(name), "{name}: {value}");
+            assert_eq!(accessor.get(name).as_deref(), Some("0.5"));
+            assert_eq!(calls.load(Ordering::SeqCst), previous_calls);
+        }
+    }
+}
+
+#[test]
+fn TestTiDBMLogAutoAnalyzeRatio() {
+    let (mut vars, accessor) = session();
+    assert_eq!(
+        accessor.get(vardef::TiDBMLogAutoAnalyzeRatio).as_deref(),
+        Some("10")
+    );
+    assert_eq!(
+        global_set(&mut vars, &accessor, vardef::TiDBMLogAutoAnalyzeRatio, "20").unwrap(),
+        "20"
+    );
+    for value in ["0", "0.000009999"] {
+        assert!(
+            global_set(
+                &mut vars,
+                &accessor,
+                vardef::TiDBMLogAutoAnalyzeRatio,
+                value
+            )
+            .is_err(),
+            "{value}"
+        );
+        assert_eq!(
+            accessor.get(vardef::TiDBMLogAutoAnalyzeRatio).as_deref(),
+            Some("20")
+        );
+    }
+}
 
 #[test]
 fn shared_lock_upgrade_defaults_off_and_is_gated_to_next_gen() {

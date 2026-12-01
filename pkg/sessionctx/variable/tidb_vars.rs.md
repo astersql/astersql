@@ -7,7 +7,7 @@
 ## 核心职责
 
 1. 用带 `Send + Sync` 约束的 `Arc<dyn Fn...>` 类型别名统一描述实例级回调的参数、返回值和可跨线程共享性。
-2. 用 `hook_slot!` 为 17 类可选回调生成全局槽位及注册/读取函数，使变量层无需依赖副作用的实际实现模块。
+2. 用 `hook_slot!` 为 23 类可选回调生成全局槽位及注册/读取函数，使变量层无需依赖副作用的实际实现模块。
 3. 为启用/禁用全局资源控制维护两个始终有值的回调，默认实现为空操作。
 4. 为 DDL Owner 和 Stats Owner 提供“未注册即成功”的内部调用包装，供 `varsutil.rs` 的开关函数使用。
 5. 提供 `clear_instance_hooks_for_test`，清理四个 Owner 相关可选槽位，减少串行测试之间的全局状态污染。
@@ -16,9 +16,9 @@
 
 ## 主要符号
 
-- 回调类型：`Int64Setter`、`Int64Getter`、`StringPairSetter`、`BoolSetter`、`FallibleBoolSetter`、`FallibleVoidHook`、`ContextTimestampSetter`、`ContextTimestampGetter`、`ContextStringValidator`、`DurationSetter`、`ContextSizeSetter`、`U32Setter`、`VoidHook`。所有类型都以 `Arc` 持有动态函数，并要求函数对象 `Send + Sync`。带失败语义的类型返回 `Result<_, VariableError>`。
+- 回调类型：`Int64Setter`、`Int32Setter`、`Float64Setter`、`InfallibleDurationSetter`、`Int64Getter`、`StringPairSetter`、`BoolSetter`、`FallibleBoolSetter`、`FallibleVoidHook`、`ContextTimestampSetter`、`ContextTimestampGetter`、`ContextStringValidator`、`DurationSetter`、`ContextSizeSetter`、`U32Setter`、`VoidHook`。所有类型都以 `Arc` 持有动态函数，并要求函数对象 `Send + Sync`。带失败语义的类型返回 `Result<_, VariableError>`。
 - `hook_slot!($slot, $ty, $setter, $getter)`：为每个可选钩子生成一个 `LazyLock<RwLock<Option<T>>>` 静态槽位、一个接受 `Option<T>` 的公开注册函数，以及一个克隆并返回 `Option<T>` 的公开读取函数。传入 `None` 即注销。
-- 由宏生成的 17 组槽位覆盖：Analyze 内存配额的 set/get、统计缓存容量、PD 客户端动态选项、MDL、DDL 启停、Fast Create Table、外部时间戳 set/get、全局资源控制布尔设置、云存储 URI 校验、低精度 TSO 更新间隔、Schema 缓存大小、Stats Owner 启停、PD metadata circuit breaker 错误率阈值。
+- 由宏生成的 23 组槽位覆盖：Analyze 内存配额的 set/get、统计缓存容量、PD 客户端动态选项、MDL、DDL 启停、Fast Create Table、外部时间戳 set/get、全局资源控制布尔设置、六项 MV 服务配置、云存储 URI 校验、低精度 TSO 更新间隔、Schema 缓存大小、Stats Owner 启停、PD metadata circuit breaker 错误率阈值。
 - `ENABLE_GLOBAL_RESOURCE_CONTROL`、`DISABLE_GLOBAL_RESOURCE_CONTROL`：两个非 `Option` 的 `LazyLock<RwLock<VoidHook>>`，初始回调为 `Arc::new(|| {})`。
 - `set_enable_global_resource_control_hook`、`set_disable_global_resource_control_hook`：替换上述两个资源控制回调。
 - `enable_global_resource_control`、`disable_global_resource_control`：读取并克隆回调后执行。
@@ -31,13 +31,15 @@
 
 当前仓库中已能确认的生产消费链是：`pkg/sessionctx/variable/varsutil.rs::switchDDL(enabled)` 根据布尔值调用 `call_enable_ddl_hook` 或 `call_disable_ddl_hook`；`switchStats(enabled)` 同样分派到 Stats Owner 的启用/禁用包装。四个包装用 `Option::map_or(Ok(()), |hook| hook())`，因此未注入时是无副作用的成功，已注入时原样传播回调结果。
 
+物化视图六个槽位由 `sysvar_builtins.rs` 的 GLOBAL 系统变量写入路径消费：最大并发传 `i32`，刷新任务比例和两项背压阈值传 `f64`，刷新/清理历史保留传 `Duration`。每次先通过 getter 克隆可选 `Arc`，锁释放后才执行；槽位为空时 SET 仍成功，只跳过本地服务更新。
+
 资源控制的执行路径略有不同：注册函数直接替换非可选槽位；`enable_global_resource_control`/`disable_global_resource_control` 先在读锁下克隆 `Arc`，释放读锁后再调用。默认空回调保证调用者不需要判空。
 
 RustCodeGraph 将本文件列为被 `varsutil.rs`、`tidb_vars_test.rs` 和 `tidb_vars_4_aster_unit_test.rs` 使用；对宏生成访问器的图解析不完整，因此其他槽位是否接线又用全仓 `rg` 复核。当前未发现除本文件及测试外对那些访问器的 Rust 调用，文档据此只将它们描述为已定义的注入接口，而不声称已进入运行主链。
 
 ## 数据与状态
 
-所有槽位都是进程级 `static` 状态，首次访问时由 `LazyLock` 初始化。17 个宏槽位初值为 `None`；两个全局资源控制槽位初值为可调用的空函数。状态不属于 `SessionVars`，也不会随连接关闭自动恢复。
+所有槽位都是进程级 `static` 状态，首次访问时由 `LazyLock` 初始化。23 个宏槽位初值为 `None`；两个全局资源控制槽位初值为可调用的空函数。状态不属于 `SessionVars`，也不会随连接关闭自动恢复。
 
 `Arc` 让读取者获得回调所有权的廉价克隆，注册者替换槽位后，已取得的旧 `Arc` 仍可安全执行。`ContextTimestampSetter`、`ContextTimestampGetter`、`ContextStringValidator`、`ContextSizeSetter` 虽接收 `&Context`，但当前 `pkg/sessionctx/variable/variable.rs::Context` 只是 `Default` 的轻量占位结构；不能据此假定它已携带 Go `context.Context` 的取消、截止时间或请求值语义。
 
@@ -49,7 +51,7 @@ RustCodeGraph 将本文件列为被 `varsutil.rs`、`tidb_vars_test.rs` 和 `tid
 - 已确认调用者：`varsutil.rs::switchDDL` 调用两个 DDL 包装，`varsutil.rs::switchStats` 调用两个 Stats Owner 包装。`tidb_vars_4_aster_unit_test.rs::optional_instance_hooks_are_safe_and_injectable` 覆盖这条分派链。
 - 已确认测试调用者：`tidb_vars_test.rs::global_resource_control_hooks_can_replace_themselves` 直接注册并从新线程调用资源控制钩子；`tidb_vars_4_aster_unit_test.rs` 注册 DDL/Stats Owner 回调并检查调用顺序。
 - 下游依赖：槽位管理只调用 `std::sync::{Arc, LazyLock, RwLock}`。回调失败统一使用 crate 内 `VariableError`；上下文参数使用 crate 内 `Context`。
-- 尚未发现 Rust 消费者的接口：除 DDL/Stats Owner 和资源控制调用函数外，其余宏槽位目前只有定义。`pkg/domain/domain_sysvars.rs` 存在名称相近的实例方法，但全仓搜索未显示它们注册到本文件槽位，不能将名称相似当作调用边。
+- 尚未发现 Rust 消费者的接口：除 DDL/Stats Owner、资源控制调用函数和六项 MV 服务 getter 外，其余宏槽位目前只有定义。`pkg/domain/domain_sysvars.rs` 存在名称相近的实例方法，但全仓搜索未显示它们注册到本文件槽位，不能将名称相似当作调用边。
 
 RustCodeGraph 的 `node --file` 能完整列出本文件及三个使用文件，但 `callers/callees` 对宏展开访问器及这组跨模块调用未返回完整边；因此本节调用关系同时以 `varsutil.rs` 的直接源码调用和全仓符号搜索作为证据。
 
@@ -59,7 +61,7 @@ RustCodeGraph 的 `node --file` 能完整列出本文件及三个使用文件，
 
 可选槽位默认 `None`。只有四个 `call_*_hook` 明确定义了“缺少回调等价于成功”；宏生成的 getter 只返回 `Option`，其他调用者必须自行决定缺失回调的语义。资源控制槽位则用空函数消除缺失分支。
 
-`clear_instance_hooks_for_test` 是局部清理工具，不是全注册表复位函数。测试若修改其他槽位或两个非可选资源控制槽位，必须自行恢复，并用串行化手段避免与并发用例争用全局状态。
+`clear_instance_hooks_for_test` 是局部清理工具，不是全注册表复位函数。它不会清除新增的六项 MV 服务槽位；相关测试使用独立 `Drop` 守卫逐项写回 `None`。测试若修改其他槽位或两个非可选资源控制槽位，也必须自行恢复，并用串行化手段避免与并发用例争用全局状态。
 
 回调签名之间的错误能力不同：`Int64Setter`、`BoolSetter`、`U32Setter`、`VoidHook` 无法向调用者报告失败；其他带 `Result` 的类型可以。新增钩子时应按真实失败语义选择签名，不能为了方便丢弃底层错误。
 
@@ -74,6 +76,8 @@ RustCodeGraph 的 `node --file` 能完整列出本文件及三个使用文件，
 ## 与 Go 版本的对应关系
 
 Rust 没有照搬 Go 的可变全局函数变量，而是统一封装为锁保护的访问器；Go 只对部分入口使用 `atomic.Pointer`，其他入口是可为 `nil` 的函数变量。
+
+来源 `1a3583152c6555304cf26e27abdc9f6bb62d8f84` 的六项 MV 服务 `atomic.Pointer` 在 Rust 中分别使用 `Int32Setter`、`Float64Setter` 和 `InfallibleDurationSetter` 槽位表达；`sysvar_builtins.rs` 已消费这些 getter。实际 MV 服务对象向这些槽位注册 callback 属于其组件接线范围，本提交不递归补建该子系统。
 
 存在两项重要迁移差异：Go 文件包含 `UpdateExternalWorkloadTTLJobEnable func(context.Context, bool) error`，Rust 本文件没有对应类型或槽位；Rust 的 `Context` 当前是轻量占位，尚不等价于 Go `context.Context`。此外，Go 的 `varsutil.go::switchDDL`/`switchStats` 直接判空调用包变量，Rust 将相同行为收敛到四个 `call_*_hook` 包装中。
 

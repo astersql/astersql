@@ -194,6 +194,9 @@ pub const TiDBOptWriteRowID: &str = "tidb_opt_write_row_id";
 // TiDBAutoAnalyzeRatio will run if (table modify count)/(table row count) is greater than this value.
 pub const TiDBAutoAnalyzeRatio: &str = "tidb_auto_analyze_ratio";
 
+/// Controls automatic analysis of materialized-view logs.
+pub const TiDBMLogAutoAnalyzeRatio: &str = "tidb_mlog_auto_analyze_ratio";
+
 // TiDBAutoAnalyzeStartTime will run if current time is within start time and end time.
 pub const TiDBAutoAnalyzeStartTime: &str = "tidb_auto_analyze_start_time";
 pub const TiDBAutoAnalyzeEndTime: &str = "tidb_auto_analyze_end_time";
@@ -254,6 +257,18 @@ pub const TiDBMLogLogSlowPurge: &str = "tidb_mlog_log_slow_purge";
 
 // TiDBMemQuotaQuery controls the memory quota of a query.
 pub const TiDBMemQuotaQuery: &str = "tidb_mem_quota_query"; // Bytes.;
+/// Controls materialized-view background task concurrency; zero uses the runtime CPU count.
+pub const TiDBMViewTaskMax: &str = "tidb_mview_task_max";
+/// Controls the share of materialized-view task concurrency reserved for refresh work.
+pub const TiDBMViewTaskRefreshRatio: &str = "tidb_mview_task_refresh_ratio";
+/// Controls the CPU threshold at which materialized-view tasks apply backpressure.
+pub const TiDBMViewTaskThresholdCPU: &str = "tidb_mview_task_threshold_cpu";
+/// Controls the memory threshold at which materialized-view tasks apply backpressure.
+pub const TiDBMViewTaskThresholdMemory: &str = "tidb_mview_task_threshold_memory";
+/// Controls materialized-view refresh history retention in hours.
+pub const TiDBMViewRefreshHistTime: &str = "tidb_mview_refresh_hist_time";
+/// Controls materialized-view-log purge history retention in hours.
+pub const TiDBMLogPurgeHistTime: &str = "tidb_mlog_purge_hist_time";
 // TiDBMemQuotaApplyCache controls the memory quota of a query.
 pub const TiDBMemQuotaApplyCache: &str = "tidb_mem_quota_apply_cache";
 
@@ -1681,6 +1696,7 @@ pub const DefOptPreferRangeScan: bool = true;
 pub const DefOptEnableNoDecorrelateInSelect: bool = false;
 pub const DefOptEnableAlternativeLogicalPlans: bool = false;
 pub const DefOptEnableSemiJoinRewrite: bool = false;
+pub const DefMLogAutoAnalyzeRatio: f64 = 10.0;
 pub const DefBatchInsert: bool = false;
 pub const DefBatchDelete: bool = false;
 pub const DefBatchCommit: bool = false;
@@ -1699,6 +1715,12 @@ pub const DefTiDBMLogPurgeMinRate: u64 = 2_000;
 pub const DefTiDBMLogPurgeRateBudgetRatio: f64 = 0.5;
 pub const DefTiDBMLogPurgeDeleteTiFlashThreads: i64 = 0;
 pub const DefTiDBMLogLogSlowPurge: bool = false;
+pub const DefTiDBMViewTaskMax: i64 = 0;
+pub const DefTiDBMViewTaskRefreshRatio: f64 = 0.6;
+pub const DefTiDBMViewTaskThresholdCPU: f64 = 0.8;
+pub const DefTiDBMViewTaskThresholdMemory: f64 = 0.8;
+pub const DefTiDBMViewRefreshHistTime: i64 = 168;
+pub const DefTiDBMLogPurgeHistTime: i64 = 168;
 pub const DefMaxPreparedStmtCount: i64 = -1;
 pub const DefWaitTimeout: i64 = 28800;
 pub const DefTiDBMemQuotaApplyCache: i64 = 32 << 20; // 32MB.;
