@@ -290,7 +290,7 @@ pub struct AuthIdentity {
     pub plugin: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 /// 提交给 Session 的完整鉴权请求。
 pub struct AuthRequest {
     pub identity: AuthIdentity,
@@ -298,6 +298,17 @@ pub struct AuthRequest {
     pub salt: Vec<u8>,
     pub tls_state: Option<TlsState>,
     pub attributes: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for AuthRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthRequest")
+            .field("auth_data_len", &self.auth_data.len())
+            .field("salt_len", &self.salt.len())
+            .field("tls", &self.tls_state.is_some())
+            .field("attribute_count", &self.attributes.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default)]

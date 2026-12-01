@@ -3,6 +3,7 @@
 use astersql_privilege_privileges::{PgScramCredentials, PgScramVerifier};
 use aws_lc_rs::{constant_time, digest, hmac};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::sync::OnceLock;
 
 const KEY_LEN: usize = 32;
 pub(crate) const MECHANISM: &str = "SCRAM-SHA-256";
@@ -60,17 +61,57 @@ impl<'a> ClientFirst<'a> {
         credentials: PgScramCredentials,
         suffix: &[u8],
     ) -> PendingScram<'a> {
+        let identity = VerifiedScramIdentity {
+            matched_user: credentials.matched_user,
+            peer_host: credentials.peer_host,
+            matched_host: credentials.matched_host,
+        };
+        self.challenge_with_verifier(credentials.verifier, Some(identity), suffix)
+    }
+
+    pub(crate) fn challenge_unavailable(
+        self,
+        user: &str,
+        suffix: &[u8],
+    ) -> Result<PendingScram<'a>, aws_lc_rs::error::Unspecified> {
+        // A process-keyed, per-user salt is stable across retries just like a
+        // real verifier's salt. Use the default SCRAM salt size and work factor.
+        static SALT_KEY: OnceLock<Result<hmac::Key, aws_lc_rs::error::Unspecified>> =
+            OnceLock::new();
+        let key = SALT_KEY
+            .get_or_init(|| {
+                hmac::Key::generate(hmac::HMAC_SHA256, &aws_lc_rs::rand::SystemRandom::new())
+            })
+            .as_ref()
+            .map_err(|_| aws_lc_rs::error::Unspecified)?;
+        let salt = hmac::sign(key, user.as_bytes());
+        let verifier = PgScramVerifier {
+            iterations: 4096,
+            salt: salt.as_ref()[..16].to_vec(),
+            stored_key: [0; KEY_LEN],
+            server_key: [0; KEY_LEN],
+        };
+        Ok(self.challenge_with_verifier(verifier, None, suffix))
+    }
+
+    fn challenge_with_verifier(
+        self,
+        verifier: PgScramVerifier,
+        identity: Option<VerifiedScramIdentity>,
+        suffix: &[u8],
+    ) -> PendingScram<'a> {
         let nonce = format!("{}{}", self.nonce, STANDARD.encode(suffix));
         let server_first = format!(
             "r={nonce},s={},i={}",
-            STANDARD.encode(&credentials.verifier.salt),
-            credentials.verifier.iterations
+            STANDARD.encode(&verifier.salt),
+            verifier.iterations
         );
         PendingScram {
             first: self,
             nonce,
             server_first,
-            credentials,
+            verifier,
+            identity,
         }
     }
 }
@@ -80,7 +121,8 @@ pub(crate) struct PendingScram<'a> {
     first: ClientFirst<'a>,
     nonce: String,
     server_first: String,
-    credentials: PgScramCredentials,
+    verifier: PgScramVerifier,
+    identity: Option<VerifiedScramIdentity>,
 }
 
 impl PendingScram<'_> {
@@ -109,21 +151,15 @@ impl PendingScram<'_> {
             return Err(FinalError::Invalid);
         }
         let signature = verify_proof(
-            &self.credentials.verifier,
+            &self.verifier,
             self.first.bare.as_bytes(),
             self.server_first.as_bytes(),
             without_proof.as_bytes(),
             decoded,
         )
         .ok_or(FinalError::InvalidPassword)?;
-        Ok((
-            format!("v={}", STANDARD.encode(signature)),
-            VerifiedScramIdentity {
-                matched_user: self.credentials.matched_user,
-                peer_host: self.credentials.peer_host,
-                matched_host: self.credentials.matched_host,
-            },
-        ))
+        let identity = self.identity.ok_or(FinalError::InvalidPassword)?;
+        Ok((format!("v={}", STANDARD.encode(signature)), identity))
     }
 }
 

@@ -5,6 +5,7 @@ use crate::pg_transport::PgDeadlineIo;
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
 use crate::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 use astersql_parser_ast::SqlDialect;
+use astersql_session::runtime::{ConcreteSession, CreateAnalyzeSession};
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::collections::HashSet;
@@ -352,7 +353,12 @@ fn expect_negotiation_byte(socket: &mut TcpStream, expected: u8) {
 }
 
 fn startup(version: u32, user: &str) -> Vec<u8> {
-    let parameters = [b"user\0", user.as_bytes(), b"\0database\0test\0\0"].concat();
+    let parameters = [
+        b"user\0",
+        user.as_bytes(),
+        b"\0database\0pg_tls_fixture\0\0",
+    ]
+    .concat();
     [
         &((parameters.len() + 8) as u32).to_be_bytes()[..],
         &version.to_be_bytes(),
@@ -477,11 +483,11 @@ pub(super) fn start_server_with_runtime(
 fn observed_runtime(
     auth_mode: BootstrapAuthMode,
 ) -> (Arc<ObservedDriver>, Arc<CanonicalConnectionDomain>) {
-    let (domain, native) =
-        astersql_session::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
-    native
-        .execute("CREATE DATABASE IF NOT EXISTS test")
-        .unwrap();
+    let (domain, _) = CreateAnalyzeSession().unwrap();
+    // Startup resolves real PostgreSQL namespace facts before ReadyForQuery.
+    let mut admin = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+    admin.SetAuthenticatedUser("root".into(), true);
+    admin.execute("CREATE DATABASE pg_tls_fixture").unwrap();
     let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
         domain.clone(),
         auth_mode,
@@ -737,7 +743,7 @@ fn pg15_tls_no_downgrade() {
     let mut stream = tls_connect(addr, &client);
     assert!(driver.opened.lock().unwrap().is_empty());
     stream.write_all(&startup(196610, "root")).unwrap();
-    assert_error(&mut stream, b"C28P01");
+    crate::pg_conn_test::assert_unavailable_scram_account(&mut stream);
     assert!(matches!(&driver.opened.lock().unwrap()[..], [Some(_)]));
     assert_idle(&secure.0);
     secure.0.close();
@@ -787,7 +793,7 @@ fn pg15_tls_stream_startup_and_queries() {
     let mut invalid = tls_connect(addr, &client);
     assert!(driver.opened.lock().unwrap().is_empty());
     invalid.write_all(&startup(196610, "intruder")).unwrap();
-    assert_error(&mut invalid, b"C28P01");
+    crate::pg_conn_test::assert_unavailable_scram_account(&mut invalid);
 
     for (version, key_len) in [(196608, 8), (196610, 36)] {
         let mut stream = tls_connect(addr, &client);
@@ -963,7 +969,7 @@ fn pg15_tls_shutdown_releases_all_connection_stages() {
     assert_released(&service);
     let mut rejected = tls_connect(addr, &client);
     rejected.write_all(&startup(196610, "intruder")).unwrap();
-    assert_error(&mut rejected, b"C28P01");
+    crate::pg_conn_test::assert_unavailable_scram_account(&mut rejected);
 
     let mut healthy = authenticate(addr);
     send(

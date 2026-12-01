@@ -1,5 +1,5 @@
 // Copyright 2026 AsterSQL.
-use crate::conn::{SessionDriver, TlsState};
+use crate::conn::{AuthIdentity, AuthRequest, SessionDriver, TlsState};
 use crate::pg_conn::{
     FrontendPhase, PgService, read_message, read_message_with_buffer, scram_exchange,
     write_connection_failure,
@@ -210,9 +210,7 @@ fn startup_auth_roundtrip() {
     assert_eq!(key.len(), 36);
     assert_eq!(message(&mut s), (b'Z', b"I".to_vec()));
     let mut bad = startup(addr, "intruder", 196610);
-    let e = message(&mut bad);
-    assert_eq!(e.0, b'E');
-    assert!(e.1.windows(5).any(|w| w == b"28P01"));
+    assert_unavailable_scram_account(&mut bad);
     let mut old = startup(addr, "root", 196609);
     let e = message(&mut old);
     assert_eq!(e.0, b'E');
@@ -515,19 +513,19 @@ impl Drop for ScramBudgetFixture {
     }
 }
 
-fn assert_budget_login(socket: &mut (impl Read + Write), signature: &str) {
+fn assert_budget_login(socket: &mut (impl Read + Write), signature: &str) -> Vec<u8> {
     assert!(
         scram_auth_message(socket, 12) == signature.as_bytes(),
         "server signature must match the client's derivation"
     );
     assert!(scram_auth_message(socket, 0).is_empty());
-    loop {
-        let (tag, _) = message(socket);
+    let key = loop {
+        let (tag, body) = message(socket);
         if tag == b'K' {
-            break;
+            break body;
         }
         assert_eq!(tag, b'S');
-    }
+    };
     assert_eq!(message(socket), (b'Z', b"I".to_vec()));
     send(socket, b'Q', b"SELECT 1\0");
     let (tag, columns) = message(socket);
@@ -539,6 +537,7 @@ fn assert_budget_login(socket: &mut (impl Read + Write), signature: &str) {
     assert_eq!(message(socket), (b'Z', b"I".to_vec()));
     send(socket, b'X', b"");
     assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    key
 }
 
 fn scram_shutdown_clients(fixture: &ScramBudgetFixture) -> Vec<ScramShutdownClient> {
@@ -623,6 +622,328 @@ fn assert_scram_workers_reaped(fixture: &ScramBudgetFixture) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn pg15_auth_redaction_request_debug() {
+    let request = AuthRequest {
+        identity: AuthIdentity {
+            username: "pg19-debug-user".into(),
+            hostname: "pg19-debug-host".into(),
+            plugin: "pg19-debug-plugin".into(),
+        },
+        auth_data: b"pg19-debug-password".to_vec(),
+        salt: b"pg19-debug-proof".to_vec(),
+        tls_state: None,
+        attributes: [("pg19-debug-option".into(), "pg19-debug-config".into())].into(),
+    };
+    let debug = format!("{request:?}");
+    assert!(debug.contains("AuthRequest"));
+    for (label, value) in [
+        ("user", request.identity.username.as_bytes()),
+        ("host", request.identity.hostname.as_bytes()),
+        ("plugin", request.identity.plugin.as_bytes()),
+        ("password", request.auth_data.as_slice()),
+        ("proof", request.salt.as_slice()),
+        ("config", b"pg19-debug-config"),
+    ] {
+        assert_auth_material_absent(debug.as_bytes(), label, value);
+        let bytes = format!("{value:?}");
+        assert_auth_material_absent(debug.as_bytes(), label, bytes.as_bytes());
+    }
+    let params = b"user\0pg19-startup-user\0pg19-startup-key\0pg19-startup-value\0\0";
+    let mut packet = ((8 + params.len()) as u32).to_be_bytes().to_vec();
+    packet.extend_from_slice(&crate::pg_protocol::PROTOCOL_VERSION.to_be_bytes());
+    packet.extend_from_slice(params);
+    let startup = crate::pg_protocol::parse_startup(&packet).unwrap();
+    let debug = format!("{startup:?}");
+    assert!(debug.contains("StartupMessage"));
+    for label in [
+        b"pg19-startup-user".as_slice(),
+        b"pg19-startup-key",
+        b"pg19-startup-value",
+    ] {
+        assert_auth_material_absent(debug.as_bytes(), "startup Debug", label);
+    }
+    packet.pop();
+    packet.extend_from_slice(b"pg19-startup-key\0duplicate\0\0");
+    let length = packet.len() as u32;
+    packet[..4].copy_from_slice(&length.to_be_bytes());
+    let duplicate = crate::pg_protocol::parse_startup(&packet).unwrap_err();
+    assert_eq!(
+        duplicate,
+        crate::pg_protocol::StartupError::DuplicateParameter
+    );
+    let diagnostic = format!("{duplicate} {duplicate:?}");
+    assert_auth_material_absent(
+        diagnostic.as_bytes(),
+        "startup parameter name",
+        b"pg19-startup-key",
+    );
+}
+
+#[test]
+fn pg15_auth_redaction_io_error() {
+    let marker = "pg19-bottom-layer-secret";
+    let mut output = Vec::new();
+    let error = io::Error::new(io::ErrorKind::InvalidData, marker);
+    write_connection_failure(&mut output, &error).unwrap();
+    assert_auth_material_absent(&output, "underlying I/O error", marker.as_bytes());
+    assert_terminal_protocol_error(&output, b"MPostgreSQL connection failed");
+}
+
+fn assert_auth_material_absent(output: &[u8], label: &str, value: &[u8]) {
+    assert!(!value.is_empty(), "missing fixture value for {label}");
+    assert!(
+        !output.windows(value.len()).any(|window| window == value),
+        "diagnostics contain the {label} fixture"
+    );
+}
+
+#[test]
+fn pg15_auth_redaction_tls_scram() {
+    use astersql_sessionctx_vardef::ProcessGeneralLog;
+    use astersql_util_logutil::log::{background_logger, general_logger, slow_query_logger};
+    const USER: &str = "pg17_budget";
+    const UNKNOWN: &str = "pg19_unknown";
+    const PASSWORD: &[u8] = b"pg19-private-password";
+    const WRONG_PASSWORD: &[u8] = b"pg19-wrong-password";
+    const CONFIG: &str = "pg19-private-config";
+    const SALT: &str = "W22ZaJ0SNY7soEsUEjb6gQ==";
+
+    struct RestoreGeneralLog(bool);
+    impl Drop for RestoreGeneralLog {
+        fn drop(&mut self) {
+            ProcessGeneralLog.Store(self.0);
+        }
+    }
+    let _restore_general_log = RestoreGeneralLog(ProcessGeneralLog.Load());
+    ProcessGeneralLog.Store(true);
+    let logs = [background_logger(), general_logger(), slow_query_logger()].map(|logger| {
+        let start = logger.entries().len();
+        (logger, start)
+    });
+    let fixture = ScramBudgetFixture::start();
+    let mut salted = [0; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        4096.try_into().unwrap(),
+        &STANDARD.decode(SALT).unwrap(),
+        PASSWORD,
+        &mut salted,
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &salted);
+    let stored = STANDARD.encode(digest::digest(
+        &digest::SHA256,
+        hmac::sign(&key, b"Client Key").as_ref(),
+    ));
+    let server_key = STANDARD.encode(hmac::sign(&key, b"Server Key").as_ref());
+    let verifier = format!("SCRAM-SHA-256$4096:{SALT}${stored}:{server_key}");
+    fixture
+        .admin
+        .execute("DROP USER 'pg17_budget'@'%'")
+        .unwrap();
+    assert!(fixture.admin.execute(&format!(
+        "CREATE USER '{USER}'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}' REQUIRE SSL"
+    )).is_ok(), "import the isolated verifier");
+
+    let mut healthy = fixture.connect(USER);
+    let (_, response, signature) = scram_client_proof(&mut healthy, PASSWORD, "n", "");
+    send(&mut healthy, b'p', response.as_bytes());
+    let cancel_key = assert_budget_login(&mut healthy, &signature);
+    fixture.await_idle();
+
+    let failed = |user, password: &[u8]| {
+        let mut socket = fixture.connect(user);
+        let context = fixture.driver.latest_context();
+        let first = "n=,r=client-nonce";
+        scram_initial(&mut socket, MECHANISM, "n,,n=,r=client-nonce");
+        let challenge = String::from_utf8(scram_auth_message(&mut socket, 11)).unwrap();
+        let (nonce, rest) = challenge.split_once(",s=").unwrap();
+        let (challenge_salt, iterations) = rest.split_once(",i=").unwrap();
+        assert_eq!(STANDARD.decode(challenge_salt).unwrap().len(), 16);
+        assert_eq!(iterations, "4096");
+        let (_, response, _) = scram_proof_for_parameters(
+            password,
+            "n,,",
+            first,
+            &challenge,
+            nonce.strip_prefix("r=").unwrap(),
+            challenge_salt,
+        );
+        send(&mut socket, b'p', response.as_bytes());
+        let (tag, error) = message(&mut socket);
+        assert_eq!(tag, b'E');
+        assert!(
+            error
+                .split(|&byte| byte == 0)
+                .any(|field| field == b"C28P01")
+        );
+        assert_scram_transport_closed(&mut socket, "rejected proof");
+        assert_scram_context_closed(context.as_ref(), "rejected proof");
+        (error, challenge_salt.to_owned(), response)
+    };
+    let (wrong_error, _, wrong_response) = failed(USER, WRONG_PASSWORD);
+    let (unknown_error, unknown_salt, unknown_response) = failed(UNKNOWN, PASSWORD);
+    let (repeated_error, repeated_salt, repeated_response) = failed(UNKNOWN, PASSWORD);
+    assert!(unknown_error == wrong_error && repeated_error == wrong_error);
+    assert!(
+        unknown_salt == repeated_salt,
+        "the salt must be stable across attempts"
+    );
+
+    let address = fixture.server.0.postgres_listener_addr().unwrap();
+    let mut bad_tls = TcpStream::connect(address).unwrap();
+    bad_tls
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    bad_tls.write_all(b"\0\0\0\x08\x04\xd2\x16\x2f").unwrap();
+    let mut answer = [0];
+    bad_tls.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, *b"S");
+    let mut bad_record = vec![23, 3, 3, 0, CONFIG.len() as u8];
+    bad_record.extend_from_slice(CONFIG.as_bytes());
+    bad_tls.write_all(&bad_record).unwrap();
+    let mut alert = [0; 64];
+    loop {
+        match bad_tls.read(&mut alert) {
+            Ok(0) => break,
+            Ok(count) => {
+                assert_auth_material_absent(&alert[..count], "TLS input", CONFIG.as_bytes())
+            }
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break,
+            Err(_) => panic!("TLS handshake failure did not close"),
+        }
+    }
+
+    let mut invalid_startup = tls_connect(address, &fixture.client);
+    let mut startup = 196610u32.to_be_bytes().to_vec();
+    startup.extend_from_slice(format!("user\0{USER}\0{CONFIG}\0value\0\0").as_bytes());
+    invalid_startup
+        .write_all(&((startup.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    invalid_startup.write_all(&startup).unwrap();
+    invalid_startup.flush().unwrap();
+    let (tag, startup_error) = message(&mut invalid_startup);
+    assert_eq!(tag, b'E');
+    assert!(
+        startup_error
+            .split(|&byte| byte == 0)
+            .any(|field| field == b"C0A000")
+    );
+    assert_scram_transport_closed(&mut invalid_startup, "invalid startup option");
+    assert_auth_material_absent(&startup_error, "startup config", CONFIG.as_bytes());
+
+    fixture.await_idle();
+    assert_scram_workers_reaped(&fixture);
+    let pending = || {
+        let mut socket = fixture.connect(USER);
+        let context = fixture.driver.latest_context();
+        let (_, response, signature) = scram_client_proof(&mut socket, PASSWORD, "n", "");
+        let mut partial = Vec::new();
+        send(&mut partial, b'p', response.as_bytes());
+        socket.write_all(&partial[..partial.len() - 1]).unwrap();
+        socket.flush().unwrap();
+        assert_eq!(fixture.service.resource_counts(), (0, 1, 1));
+        assert_eq!(fixture.ids.allocated_count(), 1);
+        (socket, context, response, signature)
+    };
+    let (mut expired, context, expired_response, expired_signature) = pending();
+    expired
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    assert_scram_transport_closed(&mut expired, "authentication deadline");
+    assert_scram_context_closed(context.as_ref(), "authentication deadline");
+    drop(context);
+    fixture.await_idle();
+    assert_scram_workers_reaped(&fixture);
+
+    let (mut stopping, context, stopping_response, stopping_signature) = pending();
+    fixture.server.0.close();
+    assert_scram_transport_closed(&mut stopping, "authentication shutdown");
+    assert_scram_context_closed(context.as_ref(), "authentication shutdown");
+    drop(context);
+    fixture.finish();
+
+    let cert = fixture._certificates.0.join("cert.pem");
+    let key = fixture._certificates.0.join("key.pem");
+    let reopened = start_server_with_runtime(
+        listener_config(&cert, &key),
+        fixture.driver.clone(),
+        fixture.ids.clone(),
+    );
+    let mut healthy = scram_budget_connect(
+        reopened.0.postgres_listener_addr().unwrap(),
+        &fixture.client,
+        USER,
+    );
+    let (_, recovery_response, recovery_signature) =
+        scram_client_proof(&mut healthy, PASSWORD, "n", "");
+    send(&mut healthy, b'p', recovery_response.as_bytes());
+    let recovery_cancel_key = assert_budget_login(&mut healthy, &recovery_signature);
+    let service = reopened.0.postgres_service_for_test();
+    reopened.0.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+    assert_eq!(fixture.ids.allocated_count(), 0);
+
+    let private_pem = std::fs::read_to_string(key).unwrap();
+    let private_key_line = private_pem.lines().nth(1).unwrap();
+    let entries = logs.map(|(logger, start)| format!("{:?}", &logger.entries()[start..]));
+    assert!(
+        entries[1].contains("[SCRAM credential statement redacted]"),
+        "the credential import must exercise the real General Log"
+    );
+    for diagnostics in [wrong_error.as_slice(), startup_error.as_slice()]
+        .into_iter()
+        .chain(entries.iter().map(|entry| entry.as_bytes()))
+    {
+        for (label, secret) in [
+            ("password", PASSWORD),
+            ("wrong password", WRONG_PASSWORD),
+            ("verifier", verifier.as_bytes()),
+            ("stored key", stored.as_bytes()),
+            ("server key", server_key.as_bytes()),
+            ("cancel key", &cancel_key[4..]),
+            ("recovery cancel key", &recovery_cancel_key[4..]),
+            ("private key", private_key_line.as_bytes()),
+            ("startup config", CONFIG.as_bytes()),
+        ] {
+            assert_auth_material_absent(diagnostics, label, secret);
+            let debug = format!("{secret:?}");
+            assert_auth_material_absent(diagnostics, label, debug.as_bytes());
+        }
+        for response in [
+            &response,
+            &wrong_response,
+            &unknown_response,
+            &repeated_response,
+            &expired_response,
+            &stopping_response,
+            &recovery_response,
+        ] {
+            assert_auth_material_absent(
+                diagnostics,
+                "proof",
+                response.rsplit_once(",p=").unwrap().1.as_bytes(),
+            );
+        }
+        for signature in [
+            &signature,
+            &expired_signature,
+            &stopping_signature,
+            &recovery_signature,
+        ] {
+            assert_auth_material_absent(
+                diagnostics,
+                "signature",
+                signature.strip_prefix("v=").unwrap().as_bytes(),
+            );
+        }
+    }
+    let certificate_path = fixture._certificates.0.clone();
+    drop(fixture);
+    assert!(!certificate_path.exists());
 }
 
 #[test]
@@ -1456,6 +1777,17 @@ fn scram_proof_for_challenge(
     let salt = fields[1].strip_prefix("s=").unwrap();
     assert!(salt == "W22ZaJ0SNY7soEsUEjb6gQ==", "use the imported salt");
     assert_eq!(fields[2], "i=4096");
+    scram_proof_for_parameters(password, gs2, first_bare, server_first, nonce, salt)
+}
+
+fn scram_proof_for_parameters(
+    password: &[u8],
+    gs2: &str,
+    first_bare: &str,
+    server_first: &str,
+    nonce: &str,
+    salt: &str,
+) -> (String, String, String) {
     let final_bare = format!("c={},r={nonce}", STANDARD.encode(gs2));
     let transcript = format!("{first_bare},{server_first},{final_bare}");
 
@@ -1501,10 +1833,25 @@ fn assert_scram_rejected(socket: &mut impl Read, sqlstate: &[u8]) {
     );
 }
 
+pub(super) fn assert_unavailable_scram_account(socket: &mut (impl Read + Write)) {
+    assert_eq!(scram_auth_message(socket, 10), b"SCRAM-SHA-256\0\0");
+    scram_initial(socket, MECHANISM, "n,,n=,r=client-nonce");
+    let challenge = String::from_utf8(scram_auth_message(socket, 11)).unwrap();
+    let (nonce, _) = challenge
+        .strip_prefix("r=")
+        .unwrap()
+        .split_once(",s=")
+        .unwrap();
+    let response = format!("c=biws,r={nonce},p={}", STANDARD.encode([0; 32]));
+    send(socket, b'p', response.as_bytes());
+    assert_scram_rejected(socket, b"C28P01");
+}
+
 #[test]
 fn startup_protocol_30_roundtrip() {
-    let (domain, _) =
+    let (domain, native) =
         astersql_session::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+    native.execute("CREATE DATABASE test").unwrap();
     let driver = Arc::new(ConcreteSessionDriver::new_for_test(
         domain.clone(),
         BootstrapAuthMode::InsecureRootOnly,
@@ -1531,9 +1878,7 @@ fn startup_protocol_30_roundtrip() {
     assert_eq!(key.len(), 8);
     assert_eq!(message(&mut s), (b'Z', b"I".to_vec()));
     let mut bad = startup(addr, "intruder", 196608);
-    let e = message(&mut bad);
-    assert_eq!(e.0, b'E');
-    assert!(e.1.windows(5).any(|w| w == b"28P01"));
+    assert_unavailable_scram_account(&mut bad);
     send(&mut s, b'X', b"");
     let mut eof = [0];
     assert_eq!(s.read(&mut eof).unwrap(), 0);
@@ -1542,7 +1887,9 @@ fn startup_protocol_30_roundtrip() {
 
 #[test]
 fn startup_server_version_parameter() {
-    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let (domain, native) =
+        astersql_session::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+    native.execute("CREATE DATABASE test").unwrap();
     let driver = Arc::new(ConcreteSessionDriver::new_for_test(
         domain.clone(),
         BootstrapAuthMode::InsecureRootOnly,
@@ -1563,6 +1910,7 @@ fn startup_server_version_parameter() {
         for body in [
             b"client_encoding\0UTF8\0".as_slice(),
             b"server_encoding\0UTF8\0",
+            b"standard_conforming_strings\0on\0",
             b"DateStyle\0ISO, MDY\0",
             b"TimeZone\0UTC\0",
             b"server_version\018.0 (AsterSQL)\0",
@@ -1575,9 +1923,7 @@ fn startup_server_version_parameter() {
         assert_eq!(message(&mut socket), (b'Z', b"I".to_vec()));
         send(&mut socket, b'X', b"");
         let mut bad = startup(addr, "intruder", version);
-        let error = message(&mut bad);
-        assert_eq!(error.0, b'E');
-        assert!(error.1.windows(5).any(|w| w == b"28P01"));
+        assert_unavailable_scram_account(&mut bad);
     }
     service.close();
 }

@@ -13,12 +13,21 @@ pub const PROTOCOL_VERSION: u32 = (3 << 16) | 2;
 pub const MAX_STARTUP_LENGTH: usize = 10_000;
 const MIN_STARTUP_LENGTH: usize = 9;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StartupMessage {
     pub protocol_version: u32,
     /// Structural parsing preserves unknown parameters for the negotiation layer.
     /// The authentication layer must require a user and validate session options.
     pub parameters: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for StartupMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartupMessage")
+            .field("protocol_version", &self.protocol_version)
+            .field("parameter_count", &self.parameters.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +37,7 @@ pub enum StartupError {
     UnsupportedVersion(u32),
     InvalidParameters,
     InvalidUtf8,
-    DuplicateParameter(String),
+    DuplicateParameter,
     Io(io::ErrorKind),
 }
 
@@ -45,9 +54,7 @@ impl fmt::Display for StartupError {
             ),
             Self::InvalidParameters => f.write_str("invalid PostgreSQL startup parameter framing"),
             Self::InvalidUtf8 => f.write_str("PostgreSQL startup parameters must be UTF-8"),
-            Self::DuplicateParameter(name) => {
-                write!(f, "duplicate PostgreSQL startup parameter {name}")
-            }
+            Self::DuplicateParameter => f.write_str("duplicate PostgreSQL startup parameter"),
             Self::Io(kind) => write!(f, "reading PostgreSQL startup failed: {kind}"),
         }
     }
@@ -92,7 +99,7 @@ pub fn parse_startup(packet: &[u8]) -> Result<StartupMessage, StartupError> {
             .insert(name.to_owned(), value.to_owned())
             .is_some()
         {
-            return Err(StartupError::DuplicateParameter(name.to_owned()));
+            return Err(StartupError::DuplicateParameter);
         }
     }
 }

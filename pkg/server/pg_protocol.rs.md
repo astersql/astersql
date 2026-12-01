@@ -20,7 +20,7 @@
 - `PROTOCOL_VERSION: u32 = (3 << 16) | 2`：AsterSQL 同时接受的 3.2 版本值 `196610`。
 - `MAX_STARTUP_LENGTH: usize = 10_000`：公开给连接层复用的启动帧分配上限；`pg_conn.rs::read_initial` 也使用它。
 - `StartupMessage`：解析结果。`protocol_version` 保留原始版本值；`parameters` 使用 `BTreeMap<String, String>`，提供确定性键顺序并拥有输入字符串。
-- `StartupError`：公开错误枚举。`Display` 给协商层提供可发送给客户端的诊断文本；同时实现 `std::error::Error`。
+- `StartupError`：公开错误枚举。`Display` 给协商层提供可发送给客户端的诊断文本；同时实现 `std::error::Error`。`StartupMessage` 的 `Debug` 只显示协议版本和参数数量。
 - `checked_length(u32) -> Result<usize, StartupError>`：内部统一长度守卫，只接受闭区间 `9..=10_000`。
 - `parse_startup(&[u8]) -> Result<StartupMessage, StartupError>`：核心纯解析入口；要求输入恰好是一整个帧且包含四字节长度字段。
 - `take_string(&mut &[u8]) -> Result<&str, StartupError>`：内部游标式 C 字符串读取器；寻找下一个 NUL、校验 UTF-8，并推进剩余切片。
@@ -72,7 +72,7 @@
 - `UnsupportedVersion(v)`：版本不是 3.0/3.2；显示文本按高低 16 位输出主次版本。
 - `InvalidParameters`：找不到字符串终止 NUL、名称后缺值，或参数列表终止 NUL 后仍有字节。
 - `InvalidUtf8`：名称或值不是 UTF-8。
-- `DuplicateParameter(name)`：同一名称出现两次；不会静默采用首值或末值。
+- `DuplicateParameter`：同一名称出现两次时拒绝启动。诊断只报告参数重复。
 - `Io(kind)`：`read_startup` 的头或正文 `read_exact` 失败，只保留稳定的 `io::ErrorKind`，不保留操作系统错误正文。
 
 本层不验证空 `user`、具体参数白名单或安全策略。生产调用点对解析错误发送 PostgreSQL `FATAL`、SQLSTATE `0A000` 后结束协商；直接使用 `read_startup` 的调用者则必须自行设置读取截止时间，并在 framing/版本错误后关闭连接。

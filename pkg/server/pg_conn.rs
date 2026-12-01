@@ -23,6 +23,7 @@ const CANCEL_REQUEST: u32 = 80877102;
 const MAX_MESSAGE: usize = 1 << 20;
 // Count both frontend SCRAM frames, including the tag and length fields.
 const MAX_SCRAM_WIRE_BYTES: usize = 8 * 1024;
+const AUTHENTICATION_FAILURE: &str = "password authentication failed";
 
 #[derive(Clone, Copy)]
 pub(crate) enum FrontendPhase {
@@ -319,12 +320,7 @@ impl PgService {
                         byte.is_ascii_alphanumeric() || b"/_+-:.".contains(&byte)
                     }));
             if !supported {
-                write_error(
-                    socket,
-                    "FATAL",
-                    "0A000",
-                    &format!("unsupported startup parameter {name}"),
-                )?;
+                write_error(socket, "FATAL", "0A000", "unsupported startup parameter")?;
                 return Ok(());
             }
         }
@@ -333,8 +329,8 @@ impl PgService {
             startup.parameters.get("options").map(String::as_str),
         ) {
             Ok(session) => session,
-            Err((state, message)) => {
-                write_error(socket, "FATAL", state, &message)?;
+            Err((state, _)) => {
+                write_error(socket, "FATAL", state, "invalid PostgreSQL startup options")?;
                 return Ok(());
             }
         };
@@ -354,8 +350,13 @@ impl PgService {
             astersql_parser_ast::SqlDialect::PostgreSQL,
         ) {
             Ok(c) => c,
-            Err(e) => {
-                write_error(socket, "FATAL", "08006", &e.to_string())?;
+            Err(_) => {
+                write_error(
+                    socket,
+                    "FATAL",
+                    "08006",
+                    "could not open PostgreSQL session",
+                )?;
                 return Ok(());
             }
         };
@@ -364,16 +365,12 @@ impl PgService {
             let scram_final = if context.pg_uses_legacy_startup_auth(user) {
                 // The driver explicitly selects the existing bootstrap/native path
                 // before any SASL exchange starts.
-                let plugin = context
-                    .auth_plugin_for_user(user, &peer_host)
-                    .map_err(|e| invalid(&e.to_string()))?;
+                let Ok(plugin) = context.auth_plugin_for_user(user, &peer_host) else {
+                    write_error(socket, "FATAL", "28P01", AUTHENTICATION_FAILURE)?;
+                    return Ok(false);
+                };
                 if plugin != AUTH_NATIVE_PASSWORD {
-                    write_error(
-                        socket,
-                        "FATAL",
-                        "0A000",
-                        "unsupported authentication plugin",
-                    )?;
+                    write_error(socket, "FATAL", "28P01", AUTHENTICATION_FAILURE)?;
                     return Ok(false);
                 }
                 let request = AuthRequest {
@@ -387,8 +384,8 @@ impl PgService {
                     tls_state,
                     attributes: BTreeMap::new(),
                 };
-                if let Err(e) = context.authenticate(&request) {
-                    write_error(socket, "FATAL", "28P01", &e.to_string())?;
+                if context.authenticate(&request).is_err() {
+                    write_error(socket, "FATAL", "28P01", AUTHENTICATION_FAILURE)?;
                     return Ok(false);
                 }
                 None
@@ -418,7 +415,15 @@ impl PgService {
                     } else {
                         "3D000"
                     };
-                    write_error(socket, "FATAL", state, &e.to_string())?;
+                    let message = match state {
+                        "42501" => "permission denied for database",
+                        "55000" => "database is not currently accepting connections",
+                        "0A000" => {
+                            "database connection policy requires explicit administrator migration"
+                        }
+                        _ => "could not select PostgreSQL startup database",
+                    };
+                    write_error(socket, "FATAL", state, message)?;
                     return Ok(false);
                 }
             }
@@ -430,12 +435,15 @@ impl PgService {
                 .map_or("UTC", |(_, value)| value.as_str());
             // Startup values above are restricted to timezone name characters,
             // so this literal cannot introduce SQL or alter session sql_mode.
-            if let Err(error) = context.execute_query(
-                &format!("SET time_zone = '{time_zone}'"),
-                false,
-                &CancellationToken::new(),
-            ) {
-                write_error(socket, "FATAL", "22023", &error.to_string())?;
+            if context
+                .execute_query(
+                    &format!("SET time_zone = '{time_zone}'"),
+                    false,
+                    &CancellationToken::new(),
+                )
+                .is_err()
+            {
+                write_error(socket, "FATAL", "22023", "could not set startup time zone")?;
                 return Ok(false);
             }
             if let Some((_, value)) = startup
@@ -449,11 +457,19 @@ impl PgService {
                             astersql_types::pg_temporal::PgIntervalStyle::parse(value).unwrap(),
                         ),
                     ))
-                    .map_err(io::Error::other)?;
+                    .map_err(|_| invalid("could not set startup interval style"))?;
             }
             // Apply the authenticated connection's initial path before ReadyForQuery.
-            if let Err(error) = pg_session.effective_explicit_path(context.as_ref()) {
-                write_error(socket, "FATAL", "08006", &error.to_string())?;
+            if pg_session
+                .effective_explicit_path(context.as_ref())
+                .is_err()
+            {
+                write_error(
+                    socket,
+                    "FATAL",
+                    "08006",
+                    "could not resolve startup search path",
+                )?;
                 return Ok(false);
             }
             let key_length = cancel_key_length(startup.protocol_version);
@@ -1269,12 +1285,9 @@ pub(crate) fn scram_exchange(
     peer_host: &str,
 ) -> io::Result<Option<(String, VerifiedScramIdentity)>> {
     fn failure(socket: &mut impl Write) -> io::Result<Option<(String, VerifiedScramIdentity)>> {
-        write_error(socket, "FATAL", "28P01", "password authentication failed")?;
+        write_error(socket, "FATAL", "28P01", AUTHENTICATION_FAILURE)?;
         Ok(None)
     }
-    let Ok(credentials) = context.pg_scram_credentials(user, peer_host) else {
-        return failure(socket);
-    };
     let mut mechanisms = MECHANISM.as_bytes().to_vec();
     mechanisms.extend_from_slice(b"\0\0");
     write_authentication(socket, 10, &mechanisms)?;
@@ -1289,7 +1302,12 @@ pub(crate) fn scram_exchange(
         .secure_random
         .fill(&mut suffix)
         .map_err(|_| invalid("secure random unavailable"))?;
-    let pending = first.challenge(credentials, &suffix);
+    let pending = match context.pg_scram_credentials(user, peer_host) {
+        Ok(credentials) => first.challenge(credentials, &suffix),
+        Err(_) => first
+            .challenge_unavailable(user, &suffix)
+            .map_err(|_| invalid("secure random unavailable"))?,
+    };
     write_authentication(socket, 11, pending.server_first().as_bytes())?;
 
     let response = read_sasl_response(socket, &mut remaining)?;
@@ -1315,8 +1333,20 @@ fn write_authentication(socket: &mut impl Write, code: u32, data: &[u8]) -> io::
     write_message(socket, b'R', &body)
 }
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+// Only in-module, static diagnostics may cross the wire as protocol errors.
+#[derive(Debug)]
+struct PgProtocolError(&'static str);
+
+impl std::fmt::Display for PgProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PgProtocolError {}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, PgProtocolError(message))
 }
 fn read_initial(socket: &mut PgTransport) -> io::Result<Vec<u8>> {
     let mut header = [0; 8];
@@ -1405,7 +1435,11 @@ pub(crate) fn write_connection_failure(
     socket: &mut impl Write,
     error: &io::Error,
 ) -> io::Result<()> {
-    write_error(socket, "FATAL", "08P01", &error.to_string())
+    let message = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<PgProtocolError>())
+        .map_or("PostgreSQL connection failed", |error| error.0);
+    write_error(socket, "FATAL", "08P01", message)
 }
 
 /// Relation resolution supplies its original character cursor; syntax errors
