@@ -26,11 +26,16 @@
 // - `TaskIdAllocator`：为回填子任务分配单调递增的任务 ID。
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use astersql_distsql_context::{DistSQLContext, WarnAppenderRef, errctx};
 use astersql_meta_model::group_3::DDLReorgMeta;
 
-use crate::backfilling::{BackfillResult, BackfillerType, ReorgBackfillTask};
+use crate::backfilling::{
+    BackfillResult, Backfiller, BackfillerType, ReorgBackfillTask, handle_backfill_task_with_cancel,
+};
 
 /// Builds the DistSQL context used by transactional reorganization scans.
 ///
@@ -63,6 +68,7 @@ pub fn new_reorg_dist_sql_context_with_reorg_meta(
 
 /// 回填工作者数量的硬上限，避免并发过高导致资源争用。
 pub const MAX_BACKFILL_WORKER_SIZE: usize = 16;
+pub(crate) const BACKFILL_RESULT_CAPACITY: usize = 128;
 
 /// 重组（reorg）任务的元信息，描述本次回填如何执行。
 ///
@@ -158,6 +164,103 @@ pub enum ExecutorError {
     InvalidConcurrency,
 }
 
+#[derive(Debug, Default)]
+struct BackfillQueues {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+    cancelled: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct QueueState {
+    tasks: VecDeque<ReorgBackfillTask>,
+    results: VecDeque<BackfillResult>,
+    running_workers: usize,
+    input_closed: bool,
+    results_closed: bool,
+}
+
+#[derive(Debug, Default)]
+struct RegisteredWorker {
+    retired: Arc<AtomicBool>,
+    claimed: bool,
+}
+
+/// A single worker slot claimed by the caller, which supplies its backfiller.
+pub struct BackfillWorker {
+    pub slot: WorkerSlot,
+    retired: Arc<AtomicBool>,
+    queues: Arc<BackfillQueues>,
+}
+
+impl BackfillWorker {
+    /// Runs on the calling thread until retirement or executor shutdown.
+    pub fn run(self, backfiller: &mut (impl Backfiller + ?Sized)) {
+        let mut state = self.queues.state.lock().unwrap();
+        if state.input_closed || self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        state.running_workers += 1;
+        // Retirement controls intake only. An owned range and its result
+        // continue to use the executor's cancellation signal.
+        let cancelled = || self.queues.cancelled.load(Ordering::Acquire);
+
+        loop {
+            if self.retired.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(task) = state.tasks.pop_front() else {
+                if state.input_closed {
+                    break;
+                }
+                state = self.queues.changed.wait(state).unwrap();
+                continue;
+            };
+            drop(state);
+
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                handle_backfill_task_with_cancel(backfiller, &task, || true, &cancelled)
+            }));
+            let panicked = outcome.is_err();
+            let result = outcome.unwrap_or_else(|_| BackfillResult {
+                task_id: task.id,
+                error: Some(astersql_util_dbterror::ErrReorgPanic.to_string()),
+                ..Default::default()
+            });
+
+            state = self.queues.state.lock().unwrap();
+            while !cancelled() && state.results.len() >= BACKFILL_RESULT_CAPACITY {
+                state = self.queues.changed.wait(state).unwrap();
+            }
+            if !cancelled() {
+                state.results.push_back(result);
+                self.queues.changed.notify_all();
+            }
+            if panicked {
+                break;
+            }
+        }
+        state.running_workers -= 1;
+        self.queues.changed.notify_all();
+    }
+}
+
+/// Receives outcomes while workers are running or the executor is draining.
+pub struct BackfillResults(Arc<BackfillQueues>);
+
+impl BackfillResults {
+    /// Waits for a result or for the closed queue to finish draining.
+    pub fn recv(&self) -> Option<BackfillResult> {
+        let mut state = self.0.state.lock().unwrap();
+        while state.results.is_empty() && !state.results_closed {
+            state = self.0.changed.wait(state).unwrap();
+        }
+        let result = state.results.pop_front();
+        self.0.changed.notify_all();
+        result
+    }
+}
+
 /// 事务（txn）模式的回填执行器。
 ///
 /// 维护一个工作者池、一个待处理任务队列（`ReorgBackfillTask` 描述
@@ -169,13 +272,8 @@ pub struct TxnBackfillExecutor {
     /// 本执行器创建的工作者类型。
     worker_type: BackfillerType,
     /// 当前工作者池。
-    workers: Vec<WorkerSlot>,
-    /// 待执行的回填任务队列（先进先出）。
-    task_queue: VecDeque<ReorgBackfillTask>,
-    /// 已完成任务的结果队列（先进先出）。
-    result_queue: VecDeque<BackfillResult>,
-    /// 是否已关闭。
-    closed: bool,
+    workers: Vec<RegisteredWorker>,
+    queues: Arc<BackfillQueues>,
 }
 
 impl TxnBackfillExecutor {
@@ -184,9 +282,7 @@ impl TxnBackfillExecutor {
         Self {
             worker_type,
             workers: Vec::new(),
-            task_queue: VecDeque::new(),
-            result_queue: VecDeque::new(),
-            closed: false,
+            queues: Arc::new(BackfillQueues::default()),
         }
     }
 
@@ -204,14 +300,39 @@ impl TxnBackfillExecutor {
     /// 支持在回填过程中在线调节并发：多余的工作者被裁掉，
     /// 不足的按顺序补充新的槽位。
     pub fn adjust_worker_size(&mut self, concurrency: usize) {
-        let target = concurrency.min(MAX_BACKFILL_WORKER_SIZE);
-        self.workers.truncate(target);
-        while self.workers.len() < target {
-            self.workers.push(WorkerSlot {
-                id: self.workers.len(),
-                worker_type: self.worker_type,
-            });
+        let state = self.queues.state.lock().unwrap();
+        if state.input_closed {
+            return;
         }
+        let target = concurrency.min(MAX_BACKFILL_WORKER_SIZE);
+        for worker in self.workers.iter().skip(target) {
+            worker.retired.store(true, Ordering::Release);
+        }
+        self.workers.resize_with(target, RegisteredWorker::default);
+        self.queues.changed.notify_all();
+    }
+
+    /// Claims an active slot once. The caller runs it with a backfiller of the
+    /// configured type. A slot recreated after downscale gets a fresh lifetime.
+    pub fn take_worker(&mut self, id: usize) -> Option<BackfillWorker> {
+        let worker = self.workers.get_mut(id)?;
+        if worker.claimed {
+            return None;
+        }
+        worker.claimed = true;
+        Some(BackfillWorker {
+            slot: WorkerSlot {
+                id,
+                worker_type: self.worker_type,
+            },
+            retired: Arc::clone(&worker.retired),
+            queues: Arc::clone(&self.queues),
+        })
+    }
+
+    /// Gets a result consumer that can drain the queue during graceful close.
+    pub fn results(&self) -> BackfillResults {
+        BackfillResults(Arc::clone(&self.queues))
     }
 
     /// 返回当前工作者数量。
@@ -221,48 +342,75 @@ impl TxnBackfillExecutor {
 
     /// 向任务队列投递一个回填任务；执行器已关闭时返回错误。
     pub fn send_task(&mut self, task: ReorgBackfillTask) -> Result<(), ExecutorError> {
-        if self.closed {
+        let mut state = self.queues.state.lock().unwrap();
+        if state.input_closed {
             return Err(ExecutorError::Closed);
         }
-        self.task_queue.push_back(task);
+        state.tasks.push_back(task);
+        self.queues.changed.notify_all();
         Ok(())
     }
 
     /// 从任务队列头部取出下一个待处理任务，队列为空时返回 `None`。
     pub fn take_task(&mut self) -> Option<ReorgBackfillTask> {
-        self.task_queue.pop_front()
+        self.queues.state.lock().unwrap().tasks.pop_front()
     }
 
     /// 向结果队列写入一个回填结果；执行器已关闭时返回错误。
     pub fn push_result(&mut self, result: BackfillResult) -> Result<(), ExecutorError> {
-        if self.closed {
+        let mut state = self.queues.state.lock().unwrap();
+        if state.input_closed {
             return Err(ExecutorError::Closed);
         }
-        self.result_queue.push_back(result);
+        state.results.push_back(result);
+        self.queues.changed.notify_all();
         Ok(())
     }
 
     /// 从结果队列头部取出下一个结果，队列为空时返回 `None`。
     pub fn result(&mut self) -> Option<BackfillResult> {
-        self.result_queue.pop_front()
+        let result = self.queues.state.lock().unwrap().results.pop_front();
+        self.queues.changed.notify_all();
+        result
     }
 
-    /// 关闭执行器并清空工作者池。
+    /// Stops intake and waits for all running workers, including retired ones.
     ///
-    /// `force` 为 true 时同时丢弃尚未处理的任务与尚未消费的结果，
-    /// 用于任务取消等需要立即终止的场景。
+    /// Graceful close may require a consumer to keep draining results. Forced
+    /// close cancels the batches and releases blocked result senders first.
     pub fn close(&mut self, force: bool) {
-        self.closed = true;
-        self.workers.clear();
-        if force {
-            self.task_queue.clear();
-            self.result_queue.clear();
+        let mut state = self.queues.state.lock().unwrap();
+        if state.input_closed {
+            return;
         }
+        state.input_closed = true;
+        if force {
+            self.queues.cancelled.store(true, Ordering::Release);
+            for worker in &self.workers {
+                worker.retired.store(true, Ordering::Release);
+            }
+            state.tasks.clear();
+            state.results.clear();
+        }
+        self.queues.changed.notify_all();
+        while state.running_workers > 0 {
+            state = self.queues.changed.wait(state).unwrap();
+        }
+        self.queues.cancelled.store(true, Ordering::Release);
+        self.workers.clear();
+        state.results_closed = true;
+        self.queues.changed.notify_all();
     }
 
     /// 返回执行器是否已关闭。
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.queues.state.lock().unwrap().input_closed
+    }
+}
+
+impl Drop for TxnBackfillExecutor {
+    fn drop(&mut self) {
+        self.close(true);
     }
 }
 

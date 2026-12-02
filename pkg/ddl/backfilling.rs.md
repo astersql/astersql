@@ -22,9 +22,9 @@
 - `ReorgBackfillTask`：携带 `physical_table_id`、任务 `id`、`job_id`、起止键和事务 `priority`。生产调用者会把它嵌入 `IndexBackfillBatch`。
 - `BackfillTaskContext`：一次批处理返回 `next_key`、`done`、新增/扫描计数、警告及次数、`finish_ts`。
 - `BackfillResult`：整个任务的累计结果，包含 `task_id`、最终 `next_key`、累计计数、累计警告和字符串错误。
-- `Backfiller`：同步 trait，核心方法是 `backfill_data`；`add_metric_info` 默认为空，`name` 用于无进展错误。
+- `Backfiller` 逐批同步执行。可中断的实现通过 `backfill_data_with_cancel` 在批次内部查询执行器取消状态。默认实现调用 `backfill_data`。`add_metric_info` 上报每批写入行数，`name` 用于无进展错误。
 - `merge_warnings_and_counts`：只遍历 `task.warnings` 中出现的错误码；既有警告保留首次文本并累加计数，新警告同时写入文本和计数。仅存在于 `warning_counts` 而不在 `warnings` 的“孤立计数”会被忽略。
-- `handle_backfill_task`：通用批次循环。目前 `rg` 未发现 Rust 生产调用者，不能把它当成实际 `JobWorker` 主链；生产事务式索引回填在 `job_worker.rs::run_transactional_index_backfill` 中另有显式事务循环。
+- `handle_backfill_task` 保留调用方的 runnable 检查。`handle_backfill_task_with_cancel` 复用同一批次循环，并将执行器取消状态传给回填器。
 - `validate_and_fill_ranges`：裁剪首尾无界/越界 Region，拒绝空集合、开头缺口、中间无界边界和不连续范围，错误类型为共享 `ErrInvalidSplitRegionRanges`。
 - `split_ranges_by_keys`：按已排序 split key 线性细分范围；等于边界或落在范围外的键不产生空子范围。
 - `get_batch_tasks`：连续分配任务 ID，复制范围边界，优先级固定为 `0`。它没有 Go 版本 `getActualEndKey`、物理表对象、reorg 元数据和 worker 类型判断。
@@ -35,7 +35,7 @@
 
 ## 执行流程
 
-通用 `handle_backfill_task` 流程如下：先复制任务并把结果的初始进度设为任务起点；当当前起点小于终点时，先调用 `runnable` 检查取消/暂停条件，再调用 `Backfiller::backfill_data`。成功批次会累加 added/scan 计数、合并警告、上报 metric，并把结果进度更新到 `context.next_key`。`context.done` 为真时直接结束；否则要求 `next_key` 严格大于本批起点，再把它作为下一批起点。不可运行、下游错误或无进展都写入 `BackfillResult.error` 后返回已积累的部分结果。
+循环先复制任务并将结果进度设为任务起点。每批在调用回填器前检查执行器取消和调用方的 `runnable` 条件。成功批次累加写入及扫描计数、合并警告、上报指标，并将结果进度更新到 `context.next_key`。`context.done` 为真时结束，否则要求 `next_key` 严格大于本批起点。取消、不可运行、下游错误和无进展均写入 `BackfillResult.error`，并保留此前累计的部分结果。
 
 实际已接线的事务式加索引路径是 `JobWorker::run_transactional_index_backfill`：它验证 owner lease、job/reorg 状态与持久化 job 元数据，构造 `IndexBackfillBatch`，通过 `DurableJobSession::backfill_index_batch` 在事务中处理一批，提交后使用本文件的 `merge_warnings_and_counts` 汇总警告，再由 `PersistentReorgHandler::stage_update` 单独发布 checkpoint。修改列索引路径和分区全局索引路径也构造相同 DTO，但具体执行由各自 context adapter 提供。
 
@@ -60,7 +60,7 @@
 - `pkg/ddl/partition.rs` 为重组分区期间未触及分区的全局索引构造 `IndexBackfillBatch`。
 - `pkg/ddl/job_worker.rs` 中的 `DurableJobSession` 相关接口以 `IndexBackfillBatch` 为 session adapter 边界。
 
-RustCodeGraph 报告本文件被 31 个文件使用，但精确 `callers/callees` 查询在本次分析中未返回；因此调用结论以图的 used-by 集合与上述直接引用搜索交叉核对。`handle_backfill_task`、`validate_and_fill_ranges`、`split_ranges_by_keys`、`get_batch_tasks`、`iterate_snapshot_keys`、`DoneTaskKeeper` 和 `LocalRowCountCollector` 均不应仅因是 `pub` 就推断为生产接线。
+- `backfilling_txn_executor.rs::BackfillWorker::run` 调用带取消检查的批次循环并发布结果。SQL 调度中的 `JobWorker` 事务路径保有自己的事务循环。
 
 ## 错误处理与边界
 
@@ -72,7 +72,7 @@ RustCodeGraph 报告本文件被 31 个文件使用，但精确 `callers/callees
 
 ## 并发与资源生命周期
 
-本文件不创建线程、异步任务、锁、channel、事务或存储快照，所有类型均为调用方持有的普通值。`Backfiller` 接收 `&mut self`，`handle_backfill_task` 因而是单 worker 内同步执行；多 worker 的调度与伸缩不在此文件。
+`Backfiller` 接收 `&mut self`，每个 worker 同步执行自己的批次。事务回填执行器管理 worker 退役和结果发布。退役只停止领取新任务，执行器取消可以中断当前区间。阻塞批次能否及时退出取决于回填器何时检查取消。
 
 并发正确性主要体现在数据约束而非同步原语：`DoneTaskKeeper` 将乱序结果转换为连续 checkpoint，但自身不是线程安全容器，必须由单一协调者串行更新或由外部锁保护。`LocalRowCountCollector` 也是非原子计数器。`IndexBackfillBatch: Clone` 允许事务重试时重建同一请求，但真正的 begin/commit/rollback、lease epoch 检查与 checkpoint 发布位于 `job_worker.rs`。
 
@@ -82,7 +82,7 @@ RustCodeGraph 报告本文件被 31 个文件使用，但精确 `callers/callees
 
 Rust 的 `validate_and_fill_ranges` 和 `split_ranges_by_keys` 与 Go 算法及 `pkg/ddl/backfilling_test.go` 的边界用例基本一致；Rust 独立测试也覆盖同样的裁剪、无界键、缺口和边界 split key 场景。
 
-差异必须保留：Go `backfilling.go` 同时包含真实 `backfillWorker` channel、worker master/伸缩、物理表对象、事务和 snapshot 访问。Rust 本文件没有这些设施。Rust `get_batch_tasks` 是简化映射，缺少 Go `getBatchTasks` 调用 `getActualEndKey` 的限幅策略，也固定优先级为 0。Rust `iterate_snapshot_keys` 接收内存 rows，Go `iterateSnapshotKeys` 则从指定版本存储 snapshot 迭代、设置请求来源/资源组/优先级、解码 row handle 并关闭 iterator。Rust 的 warning key/text 被简化为字符串，Go 使用结构化 `ErrorID` 与 `terror.Error`。Rust `BackfillResult` 保存 warning 和字符串错误，而 Go 同名结构主要保存计数、next key 与 `error`。
+Go 提交 `4fb7a0cda191e6a47721c1fd3ed1ee5e5d88cf95` 将取任务的生命周期和执行、回传结果的生命周期分开。Rust 的 worker 生命周期位于 `backfilling_txn_executor.rs`，批次循环仅观察执行器取消。Rust `get_batch_tasks` 是简化映射，缺少 Go `getBatchTasks` 调用 `getActualEndKey` 的限幅策略，也固定优先级为 0。Rust `iterate_snapshot_keys` 接收内存 rows，Go `iterateSnapshotKeys` 则从指定版本存储 snapshot 迭代、设置请求来源/资源组/优先级、解码 row handle 并关闭 iterator。Rust `BackfillResult` 保存 warning 和字符串错误，Go 使用结构化 warning 和 `error`。
 
 `IndexBackfillBatch` 是 Rust session adapter 的边界结构，在 Go 文件中没有同名类型；它是 Rust 为真实事务接线新增的聚合 DTO，不应声称逐字段复刻 Go。
 

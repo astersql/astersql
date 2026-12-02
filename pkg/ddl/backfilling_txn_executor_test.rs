@@ -22,12 +22,225 @@
 // 分布式导入时先对索引键值全局排序再写入的模式）计算读/写 worker 数量
 // 的策略是否符合预期。
 
-use crate::backfilling::BackfillerType;
-use crate::backfilling_txn_executor::{
-    ExecutorError, MAX_BACKFILL_WORKER_SIZE, ReorgMeta, SessionContext, TaskIdAllocator,
-    TxnBackfillExecutor, expected_ingest_worker_count, new_default_reorg_dist_sql_context,
-    new_reorg_dist_sql_context_with_reorg_meta,
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::backfilling::{
+    BackfillResult, BackfillTaskContext, Backfiller, BackfillerType, ReorgBackfillTask,
 };
+use crate::backfilling_txn_executor::{
+    BACKFILL_RESULT_CAPACITY, ExecutorError, MAX_BACKFILL_WORKER_SIZE, ReorgMeta, SessionContext,
+    TaskIdAllocator, TxnBackfillExecutor, expected_ingest_worker_count,
+    new_default_reorg_dist_sql_context, new_reorg_dist_sql_context_with_reorg_meta,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+const DUPLICATE: &str = "duplicate key found during backfill";
+
+struct TestBackfiller<F> {
+    batch: F,
+    added_rows: i64,
+}
+
+impl<F> TestBackfiller<F> {
+    fn new(batch: F) -> Self {
+        Self {
+            batch,
+            added_rows: 0,
+        }
+    }
+}
+
+impl<F> Backfiller for TestBackfiller<F>
+where
+    F: FnMut(&ReorgBackfillTask, &dyn Fn() -> bool) -> Result<BackfillTaskContext, String>,
+{
+    fn backfill_data(&mut self, task: &ReorgBackfillTask) -> Result<BackfillTaskContext, String> {
+        (self.batch)(task, &|| false)
+    }
+
+    fn backfill_data_with_cancel(
+        &mut self,
+        task: &ReorgBackfillTask,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BackfillTaskContext, String> {
+        (self.batch)(task, cancelled)
+    }
+
+    fn add_metric_info(&mut self, added_count: i64) {
+        self.added_rows += added_count;
+    }
+
+    fn name(&self) -> &'static str {
+        "test"
+    }
+}
+
+fn range(id: usize) -> ReorgBackfillTask {
+    ReorgBackfillTask {
+        id,
+        start_key: b"a".to_vec(),
+        end_key: b"c".to_vec(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn TestBackfillWorkerSendsInFlightResultAfterClose() {
+    for (retire, cancel, error) in [
+        (false, false, None),
+        (true, false, None),
+        (true, false, Some(DUPLICATE)),
+        (false, true, Some("context canceled")),
+    ] {
+        let mut executor = TxnBackfillExecutor::new(BackfillerType::AddIndex);
+        executor.setup_workers(1).unwrap();
+        let worker = executor.take_worker(0).unwrap();
+        let (started, start) = mpsc::sync_channel(0);
+        let (release, released) = mpsc::channel();
+        let (observed, observation) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut calls = 0;
+            let mut backfiller =
+                TestBackfiller::new(|task: &ReorgBackfillTask, cancelled: &dyn Fn() -> bool| {
+                    calls += 1;
+                    if calls == 1 {
+                        started.send(()).unwrap();
+                        released.recv_timeout(TIMEOUT).unwrap();
+                        if cancel {
+                            let deadline = Instant::now() + TIMEOUT;
+                            while !cancelled() && Instant::now() < deadline {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                        observed.send(cancelled()).unwrap();
+                        if cancelled() {
+                            return Err("context canceled".into());
+                        }
+                        if let Some(error) = error {
+                            return Err(error.into());
+                        }
+                    }
+                    assert_eq!(task.start_key, if calls == 1 { b"a" } else { b"b" });
+                    Ok(BackfillTaskContext {
+                        next_key: if calls == 1 { b"b" } else { b"c" }.to_vec(),
+                        added_count: 1,
+                        scan_count: 1,
+                        done: calls == 2,
+                        ..Default::default()
+                    })
+                });
+            worker.run(&mut backfiller);
+            (backfiller.added_rows, calls)
+        });
+        executor.send_task(range(1)).unwrap();
+        start.recv_timeout(TIMEOUT).unwrap();
+        if retire {
+            executor.adjust_worker_size(0);
+        }
+        release.send(()).unwrap();
+        executor.close(cancel);
+
+        assert_eq!(observation.recv_timeout(TIMEOUT), Ok(cancel));
+        assert_eq!(
+            handle.join().unwrap(),
+            if error.is_some() { (0, 1) } else { (2, 2) }
+        );
+        if cancel {
+            assert_eq!(executor.result(), None);
+        } else {
+            let result = executor.result().expect("in-flight result was dropped");
+            assert_eq!(result.task_id, 1);
+            assert_eq!(result.error.as_deref(), error);
+            if error.is_none() {
+                assert_eq!(result.next_key, b"c");
+                assert_eq!(result.total_added_count, 2);
+                assert_eq!(result.total_scan_count, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn TestTxnBackfillExecutorDownscalePreservesInFlightError() {
+    let mut executor = TxnBackfillExecutor::new(BackfillerType::AddIndex);
+    executor.setup_workers(2).unwrap();
+    let worker = executor.take_worker(1).unwrap();
+    let (started, start) = mpsc::sync_channel(0);
+    let (release, released) = mpsc::channel();
+    let (finished, finish) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        worker.run(&mut TestBackfiller::new(
+            |task: &ReorgBackfillTask, cancelled: &dyn Fn() -> bool| {
+                assert_eq!(task.id, 1, "retired worker took queued work");
+                started.send(()).unwrap();
+                released.recv_timeout(TIMEOUT).unwrap();
+                assert!(!cancelled());
+                Err(DUPLICATE.into())
+            },
+        ));
+        finished.send(()).unwrap();
+    });
+    executor.send_task(range(1)).unwrap();
+    start.recv_timeout(TIMEOUT).unwrap();
+    executor.send_task(range(2)).unwrap();
+    executor.adjust_worker_size(1);
+    assert_eq!(executor.worker_count(), 1);
+    release.send(()).unwrap();
+    finish.recv_timeout(TIMEOUT).unwrap();
+    handle.join().unwrap();
+
+    let result = executor.result().expect("downscale dropped the result");
+    assert_eq!(result.task_id, 1);
+    assert_eq!(result.error.as_deref(), Some(DUPLICATE));
+    assert_eq!(executor.take_task().unwrap().id, 2);
+}
+
+#[test]
+fn TestTxnBackfillExecutorForceCloseUnblocksResult() {
+    let mut executor = TxnBackfillExecutor::new(BackfillerType::AddIndex);
+    executor.setup_workers(1).unwrap();
+    let worker = executor.take_worker(0).unwrap();
+    let results = executor.results();
+    for _ in 0..BACKFILL_RESULT_CAPACITY {
+        executor.push_result(BackfillResult::default()).unwrap();
+    }
+
+    let (completed, completion) = mpsc::sync_channel(0);
+    let handle = thread::spawn(move || {
+        worker.run(&mut TestBackfiller::new(
+            |task: &ReorgBackfillTask, _: &dyn Fn() -> bool| {
+                completed.send(()).unwrap();
+                Ok(BackfillTaskContext {
+                    next_key: task.end_key.clone(),
+                    done: true,
+                    ..Default::default()
+                })
+            },
+        ));
+    });
+    executor.send_task(range(1)).unwrap();
+    completion.recv_timeout(TIMEOUT).unwrap();
+    let (closed, closure) = mpsc::channel();
+    let closer = thread::spawn(move || {
+        executor.close(true);
+        closed.send(executor).unwrap();
+    });
+    let mut executor = closure
+        .recv_timeout(TIMEOUT)
+        .expect("forced close waited for result delivery");
+    handle.join().unwrap();
+    closer.join().unwrap();
+    assert_eq!(results.recv(), None);
+    assert_eq!(executor.take_task(), None);
+    assert_eq!(executor.send_task(range(2)), Err(ExecutorError::Closed));
+    assert_eq!(
+        executor.push_result(BackfillResult::default()),
+        Err(ExecutorError::Closed)
+    );
+    executor.close(true);
+}
 
 #[test]
 fn reorg_dist_sql_contexts_do_not_fill_tikv_block_cache() {

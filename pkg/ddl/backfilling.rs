@@ -146,6 +146,16 @@ pub trait Backfiller {
     /// 出错时返回错误描述字符串。
     fn backfill_data(&mut self, task: &ReorgBackfillTask) -> Result<BackfillTaskContext, String>;
 
+    /// Backfillers that can interrupt a batch may check executor cancellation
+    /// while doing storage work. The range loop also checks between batches.
+    fn backfill_data_with_cancel(
+        &mut self,
+        task: &ReorgBackfillTask,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<BackfillTaskContext, String> {
+        self.backfill_data(task)
+    }
+
     /// 上报监控指标（如已回填行数），默认实现为空操作。
     fn add_metric_info(&mut self, _added_count: i64) {}
 
@@ -177,9 +187,18 @@ pub fn merge_warnings_and_counts(
 /// 完毕、`runnable` 返回 false（worker 被要求停止）或发生错误为止。
 /// 若某批未推进任何进度（`next_key` 未前移），视为异常并终止，避免死循环。
 pub fn handle_backfill_task(
-    backfiller: &mut impl Backfiller,
+    backfiller: &mut (impl Backfiller + ?Sized),
     task: &ReorgBackfillTask,
     runnable: impl Fn() -> bool,
+) -> BackfillResult {
+    handle_backfill_task_with_cancel(backfiller, task, runnable, &|| false)
+}
+
+pub(crate) fn handle_backfill_task_with_cancel(
+    backfiller: &mut (impl Backfiller + ?Sized),
+    task: &ReorgBackfillTask,
+    runnable: impl Fn() -> bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> BackfillResult {
     let mut current = task.clone();
     let mut result = BackfillResult {
@@ -190,12 +209,16 @@ pub fn handle_backfill_task(
 
     // 循环分批处理，直到起始键追上结束键（区间处理完毕）。
     while current.start_key < current.end_key {
+        if cancelled() {
+            result.error = Some("context canceled".to_owned());
+            break;
+        }
         // 每批开始前检查 worker 是否仍可运行（如 DDL 被取消或暂停）。
         if !runnable() {
             result.error = Some("backfill worker is no longer runnable".to_owned());
             break;
         }
-        let context = match backfiller.backfill_data(&current) {
+        let context = match backfiller.backfill_data_with_cancel(&current, cancelled) {
             Ok(context) => context,
             Err(error) => {
                 result.error = Some(error);
