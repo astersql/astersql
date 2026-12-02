@@ -2091,6 +2091,35 @@ fn go_merge_48_lock(txn_id: u64) -> Vec<u8> {
     lock.write_to_bytes().unwrap()
 }
 
+/// Commit d880d7f: RegionError text is redacted before it reaches backoff and
+/// time-cop diagnostics, while the protobuf and non-key metadata remain intact.
+#[test]
+fn test_log_time_cop_task_commit_d880d7f() {
+    use kvproto::errorpb;
+
+    static REDACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = REDACTION_LOCK.lock().unwrap();
+    let mut key_error = errorpb::KeyNotInRegion::new();
+    key_error.set_key(b"cop-key-secret".to_vec());
+    key_error.set_start_key(b"cop-start-secret".to_vec());
+    key_error.set_end_key(b"cop-end-secret".to_vec());
+    key_error.set_region_id(88);
+    let mut error = errorpb::Error::new();
+    error.set_message("cop-message-secret".to_owned());
+    error.set_key_not_in_region(key_error);
+    let original = error.clone();
+
+    astersql_util_redact::SetRedactMode("OFF");
+    let plain = crate::network_backend::error_text(&error);
+    assert!(plain.contains("secret"));
+    astersql_util_redact::SetRedactMode("ON");
+    let redacted = crate::network_backend::error_text(&error);
+    assert!(!redacted.contains("secret"));
+    assert!(redacted.contains("88"));
+    assert_eq!(error, original);
+    astersql_util_redact::SetRedactMode("OFF");
+}
+
 #[test]
 fn go_merge_48_lock_hints_back_off_once_and_follow_the_sent_request() {
     let backend = TestBackend::with_locations(Vec::new());

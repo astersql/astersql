@@ -21,8 +21,9 @@
 
 #![allow(non_snake_case)]
 
-use kvproto::brpb as backup;
+use kvproto::{brpb as backup, errorpb, kvrpcpb};
 use path_clean::PathClean;
+use std::fmt::{self, Display, Formatter};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write as IoWrite};
 #[cfg(unix)]
@@ -32,11 +33,11 @@ use std::sync::{OnceLock, RwLock};
 
 /// 关闭日志脱敏（对应 Go errors.RedactLogDisable）。
 // Go 的 errors.RedactLog* 常量来自 pingcap/errors；这里用本地常量保留模式字符串含义。
-const REDACT_LOG_DISABLE: &str = "OFF";
+pub const REDACT_LOG_DISABLE: &str = "OFF";
 /// 开启日志脱敏（对应 Go errors.RedactLogEnable）。
-const REDACT_LOG_ENABLE: &str = "ON";
+pub const REDACT_LOG_ENABLE: &str = "ON";
 /// 标记模式：用 ‹› 包裹敏感内容（对应 Go errors.RedactLogMarker）。
-const REDACT_LOG_MARKER: &str = "MARKER";
+pub const REDACT_LOG_MARKER: &str = "MARKER";
 
 /// 全局脱敏模式存储；Go 用 errors.RedactLogEnabled，此处用 RwLock 近似。
 // Go 代码通过 errors.RedactLogEnabled.Store/Load 保存全局脱敏模式。
@@ -256,10 +257,26 @@ pub fn InitRedact(redactLog: bool) {
     };
 
     // Store 在 Go 里不会返回错误；Rust RwLock 可能因 panic poisoning 失败，这里保留为调试断言语义。
+    SetRedactMode(mode);
+}
+
+/// Set the process-global redaction mode used by lazily formatted diagnostics.
+///
+/// Go stores this value in `errors.RedactLogEnabled`; keeping the full mode is
+/// required because delayed callbacks may observe a later OFF/ON/MARKER value.
+pub fn SetRedactMode(mode: &str) {
     let mut enabled = redact_log_enabled()
         .write()
         .expect("redact log enabled lock poisoned");
     *enabled = mode.to_string();
+}
+
+/// Return the process-global redaction mode at the time of the call.
+pub fn RedactMode() -> String {
+    redact_log_enabled()
+        .read()
+        .expect("redact log enabled lock poisoned")
+        .clone()
 }
 
 /// 当前全局模式是否需要脱敏（非 OFF 且非空）。
@@ -312,6 +329,123 @@ pub fn WriteRedact(build: &mut String, v: &str, redact: &str) {
         return;
     }
     build.push_str(v);
+}
+
+const REDACTED_KEY: &[u8] = b"?";
+
+/// Lazily formats a lock while masking every key when global redaction is on.
+pub fn LockInfo(lock: &kvrpcpb::LockInfo) -> LockInfoRedacted<'_> {
+    LockInfoRedacted {
+        lock,
+        force_redact: false,
+    }
+}
+
+/// Like [`LockInfo`], while also forcing masking for an explicit ON/MARKER mode.
+/// Process-global redaction still wins when the explicit mode is OFF.
+pub fn LockInfoWithMode<'a>(lock: &'a kvrpcpb::LockInfo, mode: &str) -> LockInfoRedacted<'a> {
+    LockInfoRedacted {
+        lock,
+        force_redact: matches!(mode, REDACT_LOG_ENABLE | REDACT_LOG_MARKER),
+    }
+}
+
+/// Borrowing, lazy lock formatter used by diagnostic logging.
+pub struct LockInfoRedacted<'a> {
+    lock: &'a kvrpcpb::LockInfo,
+    force_redact: bool,
+}
+
+impl LockInfoRedacted<'_> {
+    fn rendered(&self) -> String {
+        if !(self.force_redact || NeedRedact()) {
+            return format!("{:?}", self.lock);
+        }
+        let mut lock = self.lock.clone();
+        redact_lock_info_keys(&mut lock);
+        format!("{lock:?}")
+    }
+}
+
+impl FmtStringer for LockInfoRedacted<'_> {
+    fn String(&self) -> String {
+        self.rendered()
+    }
+}
+
+impl Display for LockInfoRedacted<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.rendered())
+    }
+}
+
+fn redact_lock_info_keys(lock: &mut kvrpcpb::LockInfo) {
+    if !lock.get_primary_lock().is_empty() {
+        lock.set_primary_lock(REDACTED_KEY.to_vec());
+    }
+    if !lock.get_key().is_empty() {
+        lock.set_key(REDACTED_KEY.to_vec());
+    }
+    for secondary in lock.mut_secondaries().iter_mut() {
+        *secondary = REDACTED_KEY.to_vec();
+    }
+    for shared in lock.mut_shared_lock_infos().iter_mut() {
+        redact_lock_info_keys(shared);
+    }
+}
+
+/// Format a RegionError without mutating it, masking key-bearing fields and the
+/// top-level message whenever process-global redaction is enabled.
+pub fn RegionError(region_error: &errorpb::Error) -> String {
+    if !NeedRedact() {
+        return format!("{region_error:?}");
+    }
+
+    let mut redacted = region_error.clone();
+    if !redacted.get_message().is_empty() {
+        redacted.set_message("?".to_owned());
+    }
+    if redacted.has_key_not_in_region() {
+        let error = redacted.mut_key_not_in_region();
+        mask_key(error.mut_key());
+        mask_key(error.mut_start_key());
+        mask_key(error.mut_end_key());
+    }
+    if redacted.has_epoch_not_match() {
+        for region in redacted
+            .mut_epoch_not_match()
+            .mut_current_regions()
+            .iter_mut()
+        {
+            mask_key(region.mut_start_key());
+            mask_key(region.mut_end_key());
+            if region.has_encryption_meta() {
+                mask_key(region.mut_encryption_meta().mut_iv());
+            }
+        }
+    }
+    if redacted.has_bucket_version_not_match() {
+        for key in redacted
+            .mut_bucket_version_not_match()
+            .mut_keys()
+            .iter_mut()
+        {
+            mask_key(key);
+        }
+    }
+
+    let rendered = format!("{redacted:?}");
+    if rendered.is_empty() {
+        "?".to_owned()
+    } else {
+        rendered
+    }
+}
+
+fn mask_key(key: &mut Vec<u8>) {
+    if !key.is_empty() {
+        *key = REDACTED_KEY.to_vec();
+    }
 }
 
 /// 包装 BR `StreamBackupTaskInfo`，展示时遮盖存储后端敏感字段且不改原对象。

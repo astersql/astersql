@@ -17,4 +17,4 @@ lane = 1
 astersql-br-pkg-errors = { package = "astersql-br-pkg-errors", path = "../../errors" }
 astersql-br-pkg-restore-utils = { package = "astersql-br-pkg-restore-utils", path = "../utils" }
 astersql-errors = { package = "astersql-errors", path = "../../../../pkg/errors" }
-hex = "0.4"
+astersql-util-redact = { package = "astersql-util-redact", path = "../../../../pkg/util/redact" }

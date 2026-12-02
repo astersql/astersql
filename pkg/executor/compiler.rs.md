@@ -92,3 +92,7 @@ Go 对 `CREATE MATERIALIZED VIEW` 在优化期间临时设置 `InMViewMaintenanc
 - 修改 prepared/PointGet：同时审查 `ReusePointGetPlan`、`preparedCacheForExec`、最终 `TypedPlan` 包装和 `adapter.rs` 的 PointGet 构建路径。普通 EXECUTE 不得错误附带 prepared cache。
 - 增加 trace 字段或 panic 类型：分别同步 `CompilerPlanTrace`/`EmitPlanTrace` 或 `RecoverCompilePanic`/`LogCompilePanic`，并维持脱敏与不可恢复 panic 重新抛出的兼容性。
 - 接通生产实现前，应先证明具体 `CompilerDependencies` 完整映射 Go 行为，尤其是 materialized view maintenance、事务断言、stale read、metrics、计划缓存和 RU owner；现有测试覆盖不足，不能只以编译通过作为完成证据。
+
+## d880d7fabe5 增量对齐
+
+`CompilerSessionState` 同时保留完整 `redactLogMode` 与兼容布尔值。只有 `RecoverCompilePanic` 接受的 panic 才进入日志分支；该分支先用 parser `Normalize` 按 OFF/ON/MARKER 处理最初捕获的 statement text，再调用 `LogCompilePanic`，因此错误日志不再直接写入原 SQL 字面量。空模式保持原文；旧适配器只设置布尔值时，`redactLog=true` 兼容为 ON。

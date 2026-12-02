@@ -17,6 +17,9 @@ tipb = { git = "https://github.com/pingcap/tipb.git", rev = "59b678398b175538bba
 "astersql-config" = { package = "astersql-config", path = "../config" }
 "astersql-kv" = { package = "astersql-kv", path = "../kv" }
 "astersql-util-execdetails" = { package = "astersql-util-execdetails", path = "../util/execdetails" }
+"astersql-util-redact" = { package = "astersql-util-redact", path = "../util/redact" }
+"astersql-parser" = { package = "astersql-parser", path = "../parser" }
+kvproto = { git = "https://github.com/astersql/kvproto.git", tag = "v0.0.2-aster.20261031-s3-kms-context", default-features = false, features = ["protobuf-codec"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 "astersql-ddl-placement" = { package = "astersql-ddl-placement", path = "../ddl/placement" }

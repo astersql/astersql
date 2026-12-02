@@ -26,7 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::REDACT_TEST_LOCK;
 use crate::{
-    DeRedact, DeRedactFile, FmtStringer, InitRedact, Key, String as RedactString, Stringer, Value,
+    DeRedact, DeRedactFile, FmtStringer, InitRedact, Key, LockInfo, LockInfoWithMode, RegionError,
+    SetRedactMode, String as RedactString, Stringer, Value,
 };
 
 #[cfg(unix)]
@@ -103,7 +104,9 @@ fn test_de_redact() {
 /// 验证 InitRedact 后 Value/Key 在开关开闭时的输出差异。
 #[test]
 fn test_redact_init_and_value_and_key() {
-    let _guard = REDACT_TEST_LOCK.lock().unwrap();
+    let _guard = REDACT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let redacted = "?";
     let secret = "secret";
 
@@ -116,6 +119,125 @@ fn test_redact_init_and_value_and_key() {
     assert_eq!(Key(secret.as_bytes()), redacted);
 
     InitRedact(false);
+}
+
+/// Go `TestRedactLockInfo`: all key-bearing fields, including nested shared
+/// locks, are masked lazily without changing the original protobuf.
+#[test]
+#[allow(non_snake_case)]
+fn TestRedactLockInfo() {
+    use kvproto::kvrpcpb;
+
+    let _guard = REDACT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut nested = kvrpcpb::LockInfo::new();
+    nested.set_primary_lock(b"nested-primary-secret".to_vec());
+    nested.set_key(b"nested-key-secret".to_vec());
+    nested.set_secondaries(vec![b"nested-secondary-secret".to_vec()].into());
+    nested.set_lock_version(43);
+
+    let mut lock = kvrpcpb::LockInfo::new();
+    lock.set_primary_lock(b"primary-secret".to_vec());
+    lock.set_key(b"key-secret".to_vec());
+    lock.set_secondaries(vec![b"secondary-secret".to_vec()].into());
+    lock.set_lock_version(42);
+    lock.set_lock_ttl(3000);
+    lock.set_shared_lock_infos(vec![nested].into());
+    let original = lock.clone();
+
+    SetRedactMode("OFF");
+    let plain = format!("{lock:?}");
+    assert_eq!(LockInfo(&lock).String(), plain);
+
+    SetRedactMode("ON");
+    let redacted = LockInfo(&lock).String();
+    assert_ne!(redacted, plain);
+    assert!(redacted.contains("3F"), "{redacted}");
+    assert!(redacted.contains("42"));
+    assert!(redacted.contains("3000"));
+    assert!(redacted.contains("43"));
+    assert_eq!(lock, original);
+
+    for (global, mode, masked) in [
+        ("OFF", "", false),
+        ("OFF", "OFF", false),
+        ("OFF", "ON", true),
+        ("OFF", "MARKER", true),
+        ("ON", "OFF", true),
+        ("MARKER", "OFF", true),
+    ] {
+        SetRedactMode(global);
+        let rendered = LockInfoWithMode(&lock, mode).String();
+        assert_eq!(rendered == redacted, masked, "{global}/{mode}");
+        assert_eq!(lock, original);
+    }
+
+    // The formatter observes process-global state when it is rendered, not when
+    // it is constructed; delayed callbacks therefore use the current mode.
+    SetRedactMode("OFF");
+    let lazy = LockInfoWithMode(&lock, "OFF");
+    assert_eq!(lazy.String(), plain);
+    SetRedactMode("MARKER");
+    assert_eq!(lazy.String(), redacted);
+    SetRedactMode("OFF");
+}
+
+/// Go `TestRedactRegionError`: redact top-level messages and every key-bearing
+/// nested field while retaining non-sensitive region diagnostics.
+#[test]
+#[allow(non_snake_case)]
+fn TestRedactRegionError() {
+    use kvproto::{encryptionpb, errorpb, metapb};
+
+    let _guard = REDACT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut encryption = encryptionpb::EncryptionMeta::new();
+    encryption.set_key_id(31);
+    encryption.set_iv(b"iv-secret".to_vec());
+    let mut region = metapb::Region::new();
+    region.set_id(2);
+    region.set_start_key(b"start-secret".to_vec());
+    region.set_end_key(b"end-secret".to_vec());
+    region.set_encryption_meta(encryption);
+    let mut epoch = errorpb::EpochNotMatch::new();
+    epoch.set_current_regions(vec![region].into());
+
+    let mut key_error = errorpb::KeyNotInRegion::new();
+    key_error.set_key(b"key-secret".to_vec());
+    key_error.set_start_key(b"key-start-secret".to_vec());
+    key_error.set_end_key(b"key-end-secret".to_vec());
+    key_error.set_region_id(4);
+
+    let mut bucket = errorpb::BucketVersionNotMatch::new();
+    bucket.set_version(5);
+    bucket.set_keys(vec![b"bucket-secret".to_vec(), Vec::new()].into());
+
+    let mut region_error = errorpb::Error::new();
+    region_error.set_message("message-secret".to_owned());
+    region_error.set_epoch_not_match(epoch);
+    region_error.set_key_not_in_region(key_error);
+    region_error.set_bucket_version_not_match(bucket);
+    let original = region_error.clone();
+
+    SetRedactMode("OFF");
+    let plain = format!("{region_error:?}");
+    assert_eq!(RegionError(&region_error), plain);
+    SetRedactMode("ON");
+    let rendered = RegionError(&region_error);
+    assert!(!rendered.contains("secret"));
+    assert_ne!(rendered, plain);
+    assert!(rendered.contains('?'), "{rendered}");
+    assert!(rendered.contains("31"));
+    assert!(rendered.contains("4"));
+    assert!(rendered.contains("5"));
+    assert_eq!(region_error, original);
+
+    SetRedactMode("MARKER");
+    assert!(!RegionError(&region_error).contains("secret"));
+    assert_eq!(region_error, original);
+    SetRedactMode("OFF");
 }
 
 /// Go 以 0644 创建输出文件；即使进程 umask 允许更多权限也不能放宽。

@@ -38,7 +38,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 "astersql-util-logutil" = { package = "astersql-util-logutil", path = "../../util/logutil", optional = true }
 "astersql-util-memory" = { package = "astersql-util-memory", path = "../../util/memory", optional = true }
 "astersql-util-paging" = { package = "astersql-util-paging", path = "../../util/paging", optional = true }
-"astersql-util-redact" = { package = "astersql-util-redact", path = "../../util/redact", optional = true }
+"astersql-util-redact" = { package = "astersql-util-redact", path = "../../util/redact" }
 "astersql-util-size" = { package = "astersql-util-size", path = "../../util/size", optional = true }
 "astersql-util-tiflash" = { package = "astersql-util-tiflash", path = "../../util/tiflash", optional = true }
 "astersql-util-tiflashcompute" = { package = "astersql-util-tiflashcompute", path = "../../util/tiflashcompute", optional = true }

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 static ANALYZE_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+static REDACTION_MODE_LOCK: Mutex<()> = Mutex::new(());
 struct CollectConfigGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     prior: bool,
@@ -104,6 +105,122 @@ impl production::KvClient for CapturingClient {
     }
 }
 
+/// Go `TestSelectLockEventSQLRedaction`: the callback captures the request SQL,
+/// but reads global redaction mode only when a delayed lock event is emitted.
+#[test]
+#[allow(non_snake_case)]
+fn TestSelectLockEventSQLRedaction() {
+    use astersql_util_redact::{RedactMode, SetRedactMode};
+    use kvproto::kvrpcpb;
+
+    let _guard = REDACTION_MODE_LOCK.lock().unwrap();
+    let original_mode = RedactMode();
+    let original_sql = "SELECT * FROM t WHERE a = 'lock-event-secret'";
+    let cases = [
+        ("default", "OFF", "OFF", original_sql, false),
+        ("OFF", "OFF", "OFF", original_sql, false),
+        ("ON", "ON", "ON", "select * from `t` where `a` = ?", true),
+        (
+            "MARKER",
+            "MARKER",
+            "MARKER",
+            "select * from `t` where `a` = ‹lock-event-secret›",
+            true,
+        ),
+        (
+            "OFF to ON",
+            "OFF",
+            "ON",
+            "select * from `t` where `a` = ?",
+            true,
+        ),
+        (
+            "OFF to MARKER",
+            "OFF",
+            "MARKER",
+            "select * from `t` where `a` = ‹lock-event-secret›",
+            true,
+        ),
+        ("ON to OFF", "ON", "OFF", original_sql, false),
+        ("MARKER to OFF", "MARKER", "OFF", original_sql, false),
+        (
+            "ON to MARKER",
+            "ON",
+            "MARKER",
+            "select * from `t` where `a` = ‹lock-event-secret›",
+            true,
+        ),
+        (
+            "MARKER to ON",
+            "MARKER",
+            "ON",
+            "select * from `t` where `a` = ?",
+            true,
+        ),
+    ];
+
+    for (name, initial_mode, callback_mode, expected_sql, redact_lock) in cases {
+        // The Go regression proves session mode does not override the global
+        // mode read by this delayed callback. Keep all original sub-scenarios.
+        for session_mode in ["", "OFF", "ON", "MARKER"] {
+            SetRedactMode(initial_mode);
+            let client = Arc::new(CapturingClient {
+                request: Mutex::new(None),
+            });
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let captured_logs = logs.clone();
+            let mut context = test_context(client.clone());
+            context.original_sql = original_sql.to_owned();
+            context.lock_event_logger = Some(Arc::new(move |entry| {
+                captured_logs.lock().unwrap().push(entry);
+            }));
+            let mut request = production_request(RequestType::Dag);
+            request.start_ts = 42;
+            let result = production::Select(&context, &request, &[]).unwrap();
+            drop(result);
+
+            // A later statement must not replace the SQL captured for this request.
+            context.original_sql = "SELECT 2".to_owned();
+            SetRedactMode(callback_mode);
+            let mut nested = kvrpcpb::LockInfo::new();
+            nested.set_primary_lock(b"nested-primary-key-secret".to_vec());
+            nested.set_key(b"nested-lock-key-secret".to_vec());
+            nested.set_secondaries(vec![b"nested-secondary-key-secret".to_vec()].into());
+            nested.set_lock_version(100);
+            let mut lock = kvrpcpb::LockInfo::new();
+            lock.set_primary_lock(b"primary-key-secret".to_vec());
+            lock.set_key(b"lock-key-secret".to_vec());
+            lock.set_secondaries(vec![b"secondary-key-secret".to_vec()].into());
+            lock.set_lock_version(99);
+            lock.set_shared_lock_infos(vec![nested].into());
+            let original_lock = lock.clone();
+            let sent = client.request.lock().unwrap();
+            let callback = sent
+                .as_ref()
+                .and_then(|request| request.lock_event_callback.as_ref())
+                .expect("Select must install lock event callback");
+            callback(&lock);
+            drop(sent);
+
+            let entries = logs.lock().unwrap();
+            assert_eq!(entries.len(), 1, "{name}/session={session_mode}");
+            assert_eq!(entries[0].start_ts, 42);
+            assert_eq!(entries[0].statement, expected_sql);
+            assert_eq!(lock, original_lock);
+            let plain_lock = format!("{lock:?}");
+            assert_eq!(
+                entries[0].lock != plain_lock,
+                redact_lock,
+                "{name}/session={session_mode}"
+            );
+            if redact_lock {
+                assert!(entries[0].lock.contains("3F"));
+            }
+        }
+    }
+    SetRedactMode(&original_mode);
+}
+
 fn production_request(request_type: RequestType) -> request_production::KvRequest {
     let mut builder = request_production::RequestBuilder::new();
     match request_type {
@@ -126,6 +243,8 @@ fn production_request(request_type: RequestType) -> request_production::KvReques
 fn test_context(client: Arc<dyn production::KvClient>) -> production::DistSQLContext {
     production::DistSQLContext {
         client,
+        original_sql: String::new(),
+        lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
         runtime_stats: None,
@@ -152,6 +271,8 @@ fn go_merge_42_select_keeps_explicit_and_query_limiters_independent() {
     let explicit_limiter = astersql_kv::NewCoprRequestLimiter(7).unwrap();
     let context = production::DistSQLContext {
         client: client.clone(),
+        original_sql: String::new(),
+        lock_event_logger: None,
         query_cop_store_limiter: Some(query_limiter.clone()),
         exec_details: None,
         runtime_stats: None,
@@ -498,6 +619,8 @@ fn select_sends_request_and_returns_all_rows() {
     };
     let context = production::DistSQLContext {
         client: Arc::new(client),
+        original_sql: String::new(),
+        lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
         runtime_stats: None,
@@ -542,6 +665,8 @@ fn select_with_runtime_stats_preserves_request_behavior() {
     let client = TestClient { responses: vec![] };
     let context = production::DistSQLContext {
         client: Arc::new(client),
+        original_sql: String::new(),
+        lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
         runtime_stats: None,
@@ -656,6 +781,8 @@ fn mpp_result_uses_the_default_result_iterator() {
 fn tiflash_metadata_matches_go_sentinel_and_quota_rules() {
     let context = production::DistSQLContext {
         client: Arc::new(TestClient { responses: vec![] }),
+        original_sql: String::new(),
+        lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
         runtime_stats: None,
@@ -695,6 +822,8 @@ fn tiflash_metadata_matches_go_sentinel_and_quota_rules() {
 fn encode_type_requires_chunk_flag_and_records_system_endian() {
     let context = production::DistSQLContext {
         client: Arc::new(TestClient { responses: vec![] }),
+        original_sql: String::new(),
+        lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
         runtime_stats: None,

@@ -112,3 +112,7 @@ RustCodeGraph 对 `PaginateScanRegion` 的被调用边确认了 `scanRegionsLimi
 - 修改 `getSplitKeysOfRegions` 时同时检查 `client.rs` 按 Region ID 取 map 的逻辑；保持空键和 Region 起点不产生无效 split，保持 RawKV 与 TxnKV 编码差异，并扩展 `test_get_split_key_per_region`。
 - 如果要强化缺失 `Region` 元数据或非法 `limit` 的处理，应先对齐 Go 版本和 `SplitClient` 契约，再新增回归测试；不要只让一个语言版本静默接受或拒绝输入。
 - Rust 单元测试继续放在独立 [`split_test.rs`](./split_test.rs)，不要嵌回生产文件。涉及 Go/Rust 对齐的行为应同步检查 [`split_test.go`](./split_test.go)，避免只满足一侧测试。
+
+## d880d7fabe5 增量对齐
+
+`PaginateScanRegion` 与 `ScanRegionsWithRetry` 的反向区间错误不再直接十六进制输出 start/end key，而是统一调用 `astersql_util_redact::Key`：OFF 输出大写十六进制，ON/MARKER 输出 `?`。其余一致性与重试错误原已通过同一 Key API，`getSplitKeysOfRegions` 的 Rust 桩不输出原始 key 字段，因而没有额外泄漏面。

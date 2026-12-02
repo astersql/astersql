@@ -106,6 +106,8 @@ pub struct CompilerSessionState {
     pub connectionID: u64,
     /// 是否对日志中的计划做脱敏。
     pub redactLog: bool,
+    /// Full OFF/ON/MARKER mode used for SQL diagnostics.
+    pub redactLogMode: String,
 }
 
 /// 计划追踪信息（归一化计划与 digest）。
@@ -319,6 +321,13 @@ impl Compiler {
             Ok(result) => result,
             Err(panic_value) => {
                 if let Some(error) = self.dependencies.RecoverCompilePanic(panic_value.as_ref()) {
+                    let state = self.dependencies.SessionState(&self.Ctx);
+                    let mode = if state.redactLogMode.is_empty() && state.redactLog {
+                        "ON"
+                    } else {
+                        state.redactLogMode.as_str()
+                    };
+                    let sql = compilePanicSQL(&sql, mode);
                     self.dependencies.LogCompilePanic(&ctx, &sql, &error);
                     Err(error)
                 } else {
@@ -445,6 +454,12 @@ impl Compiler {
         }
         Ok(exec_stmt)
     }
+}
+
+/// Normalize SQL immediately before a recovered compile panic is logged.
+/// OFF/empty preserves the original statement; ON and MARKER use parser rules.
+pub(crate) fn compilePanicSQL(sql: &str, redact_mode: &str) -> String {
+    astersql_parser::Normalize(sql, redact_mode)
 }
 
 /// Go only sets `ExecStmt.PsStmt` when the prepared PointGet executor is safe

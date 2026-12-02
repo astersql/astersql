@@ -1826,8 +1826,8 @@ fn lock_bytes(mut lock: kvrpcpb::LockInfo, codec: &KeyCodec) -> BatchResult<Vec<
         .map_err(|error| BatchError::OtherResponse(format!("encode TiKV lock: {error}")))
 }
 
-fn error_text(error: &errorpb::Error) -> String {
-    format!("{error:?}")
+pub(crate) fn error_text(error: &errorpb::Error) -> String {
+    astersql_util_redact::RegionError(error)
 }
 
 fn response_processed_keys_v2(details: &kvrpcpb::ExecDetailsV2) -> u64 {

@@ -1425,7 +1425,7 @@ dependencies = [
  "astersql-br-pkg-errors",
  "astersql-br-pkg-restore-utils",
  "astersql-errors",
- "hex 0.4.3",
+ "astersql-util-redact",
 ]
 
 [[package]]
@@ -2519,6 +2519,7 @@ dependencies = [
  "astersql-kv",
  "astersql-meta-model",
  "astersql-metrics",
+ "astersql-parser",
  "astersql-parser-charset",
  "astersql-parser-mysql",
  "astersql-parser-terror",
@@ -2546,9 +2547,11 @@ dependencies = [
  "astersql-util-mock",
  "astersql-util-paging",
  "astersql-util-ranger",
+ "astersql-util-redact",
  "astersql-util-topsql-stmtstats",
  "astersql-util-tracing",
  "astersql-util-trxevents",
+ "kvproto",
  "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=de31a47f395c2f46dbfea2545517ea1b27ad0096)",
  "tipb",
 ]

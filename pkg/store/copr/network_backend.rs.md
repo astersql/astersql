@@ -86,3 +86,7 @@ Go `handleCopResponse` 依赖 Region error、lock、other error、bucket version
 - 如要引入真正的 Region 缓存，必须先重新审查“只有上层 `RegionCache`”的不变量；不应直接往 `GrpcRegionMetadataTransport` 添加第二份状态。否则 invalidate、bucket version、leader 更换与并发任务会出现两套真相。
 - 实现 MPP/TiFlash/topology 或 visibility 不是局部删除默认错误即可：需要扩展 `StoreBackend`/`RegionCacheBackend`、网络客户端和生命周期，并与 Go/client-go 实际行为对齐。在未具备完整语义前，应保持现有显式“unavailable”边界，不能用空成功响应伪装支持。
 - 修改关闭、client cache 或 stream 时，要保持 `close_client` 幂等、关闭后禁止新 client、`close_address` 的局部性、stream `Drop` 取消和 attempt permit 的 RPC 粒度。并发风险集中在 mutex poison/panic、持锁时间和 close/send 竞态；性能风险集中在每次任务的 PD 重查、`block_on` 流读取和大 batch 响应聚合。
+
+## d880d7fabe5 增量对齐
+
+父响应和 store-batch child 的 `errorpb::Error` 都在 `pb_response` 转为文本前经过 `astersql_util_redact::RegionError`。OFF 保留原 protobuf 诊断文本；ON/MARKER 遮盖 message 与所有 key-bearing 字段，同时保留 Region/版本等重试依据。转换只操作克隆，不改变 transport 收到的响应；因此后续 backoff、time-cop 诊断和 batch 重建共享同一安全文本。

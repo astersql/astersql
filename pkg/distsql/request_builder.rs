@@ -27,6 +27,9 @@ use std::time::Duration;
 
 use crate::{DistSqlError, DistSqlResult, KeyRange, RequestType, StoreType};
 
+/// Delayed lock-event callback installed by DistSQL before the request is sent.
+pub type LockEventCallback = Arc<dyn Fn(&kvproto::kvrpcpb::LockInfo) + Send + Sync + 'static>;
+
 /// 事务隔离级别（简化枚举，对齐常见 Snapshot / ReadCommitted）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IsolationLevel {
@@ -127,6 +130,9 @@ pub struct KvRequest {
     pub store_batch_size: isize,
     pub allow_batch_task_data_merge: bool,
     pub execute_batch_tasks_serially: bool,
+    /// Called when a coprocessor response reports a lock. The callback is
+    /// thread-safe because storage clients may invoke it after `Select` returns.
+    pub lock_event_callback: Option<LockEventCallback>,
 }
 
 /// 从会话变量拷贝到请求的 DistSQL 相关字段子集。
@@ -258,6 +264,7 @@ impl RequestBuilder {
             store_batch_size: self.store_batch_size,
             allow_batch_task_data_merge: self.allow_batch_task_data_merge,
             execute_batch_tasks_serially: self.execute_batch_tasks_serially,
+            lock_event_callback: None,
         })
     }
     /// Sets the serialized DAG, retaining the conservative scan-limit concurrency rule.

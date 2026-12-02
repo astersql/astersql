@@ -974,6 +974,32 @@ fn test_paginate_scan_region() {
     WaitRegionOnlineAttemptTimes.store(backup, Ordering::SeqCst);
 }
 
+/// Commit d880d7f: invalid scan ranges must not disclose either key when the
+/// process-global redaction mode is enabled.
+#[test]
+fn test_paginate_scan_region_commit_d880d7f() {
+    static REDACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = REDACTION_LOCK.lock().unwrap();
+    let ctx = Context::Background();
+    let client = NewClient(Box::new(NewMockPDClientForSplit()), None, 100, 4, vec![]);
+
+    astersql_util_redact::SetRedactMode("OFF");
+    let plain = PaginateScanRegion(&ctx, &client, b"secret-z", b"secret-a", 1)
+        .unwrap_err()
+        .to_string();
+    assert!(plain.contains("7365637265742D7A"));
+    assert!(plain.contains("7365637265742D61"));
+
+    astersql_util_redact::SetRedactMode("ON");
+    let redacted = ScanRegionsWithRetry(&ctx, &client, b"secret-z", b"secret-a", 1)
+        .unwrap_err()
+        .to_string();
+    assert!(!redacted.contains("736563726574"));
+    assert!(redacted.contains("startKey: ?"));
+    assert!(redacted.contains("endkey: ?"));
+    astersql_util_redact::SetRedactMode("OFF");
+}
+
 /// Scripted ScanRegions backend for limit/retry tests.
 /// `MockPDErrorClient`：承载状态/配置；关注谁填充、谁消费、何时需要回写。
 /// 字段语义与 Go 对照，避免测试桩字段被误读为协议扩展。

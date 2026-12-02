@@ -22,6 +22,8 @@
 // 元数据、chunk RPC 对齐检查和 client-go interceptor 绑定语义；传输由 `KvClient` 抽象承接。
 
 use astersql_util_execdetails::execdetails;
+use astersql_util_redact::{FmtStringer, LockInfoWithMode, RedactMode};
+use kvproto::kvrpcpb;
 use std::sync::{Arc, Mutex};
 
 use crate::request_builder::KvRequest;
@@ -65,6 +67,16 @@ pub trait KvClient: Send + Sync {
 pub struct ClientSendOptions {
     pub enable_collect_execution_info: bool,
 }
+
+/// Structured diagnostic emitted when a delayed coprocessor callback reports a lock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockEventLog {
+    pub start_ts: u64,
+    pub lock: String,
+    pub statement: String,
+}
+
+pub type LockEventLogger = Arc<dyn Fn(LockEventLog) + Send + Sync + 'static>;
 
 /// Go `selectResult` 在发送入口处写入、供后续解码和统计使用的请求元数据。
 pub struct DistSQLSelectResult {
@@ -158,6 +170,10 @@ pub struct DAGRequest {
 pub struct DistSQLContext {
     /// 发送请求的 KV 客户端。
     pub client: Arc<dyn KvClient>,
+    /// SQL captured for this request. It must outlive later statement-context changes.
+    pub original_sql: String,
+    /// Debug logger abstraction; `None` means debug logging is disabled.
+    pub lock_event_logger: Option<LockEventLogger>,
     /// Shared per-store cop request limiter for this query.
     pub query_cop_store_limiter: Option<Arc<astersql_kv::QueryCopStoreLimiter>>,
     pub exec_details: Option<Arc<execdetails::SyncExecDetails>>,
@@ -230,6 +246,20 @@ pub fn Select(
     let mut request = request.clone();
     if let Some(limiter) = &context.query_cop_store_limiter {
         request.query_cop_store_limiter = Some(Arc::clone(limiter));
+    }
+    if let Some(logger) = context.lock_event_logger.clone() {
+        let start_ts = request.start_ts;
+        let original_sql = context.original_sql.clone();
+        request.lock_event_callback = Some(Arc::new(move |lock: &kvrpcpb::LockInfo| {
+            // Read the process-global mode when the delayed callback runs. This
+            // mirrors Go and prevents a stale session mode from leaking SQL/keys.
+            let mode = RedactMode();
+            logger(LockEventLog {
+                start_ts,
+                lock: LockInfoWithMode(lock, &mode).String(),
+                statement: astersql_parser::Normalize(&original_sql, &mode),
+            });
+        }));
     }
     let response = context.client.send(&request)?;
     let mut result = new_select_result(

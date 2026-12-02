@@ -26,12 +26,13 @@ use std::time::Duration;
 
 use astersql_br_pkg_errors::{ErrInvalidRange, ErrPDBatchScanRegion, Is as BrIs};
 use astersql_errors::{Annotatef, Cause, New, SharedError};
+use astersql_util_redact as redact;
 
 use crate::client::SplitClient;
 use crate::region::RegionInfo;
 use crate::stubs::{
     self, BackoffStrategy, Context, HINT_SCAN_REGION_BACKOFF, InitialRetryState, Result,
-    RetryState, WithAllowFollowerHandle, WithRetry, codec, log, logutil, redact,
+    RetryState, WithAllowFollowerHandle, WithRetry, codec, log, logutil,
 };
 
 // Default matching lightning config.DefaultRegionCheckBackoffLimit.
@@ -503,8 +504,8 @@ pub fn PaginateScanRegion(
         // 条件分支：见块内处理与 Go 对齐点。
         let msg = format!(
             "startKey > endKey, startKey: {}, endkey: {}",
-            hex::encode(startKey),
-            hex::encode(endKey)
+            redact::Key(startKey),
+            redact::Key(endKey)
         );
         return Err(Annotatef(Some(br_err(&ErrInvalidRange)), &msg, &[]).expect("annotate"));
         // 错误路径：向上返回，保留上下文。
@@ -691,8 +692,8 @@ pub fn ScanRegionsWithRetry(
         // 条件分支：见块内处理与 Go 对齐点。
         let msg = format!(
             "startKey > endKey, startKey: {}, endkey: {}",
-            hex::encode(startKey),
-            hex::encode(endKey)
+            redact::Key(startKey),
+            redact::Key(endKey)
         );
         return Err(Annotatef(Some(br_err(&ErrInvalidRange)), &msg, &[]).expect("annotate"));
         // 错误路径：向上返回，保留上下文。

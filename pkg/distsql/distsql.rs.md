@@ -86,3 +86,7 @@ Rust 在已移植范围内保留的重要一致性包括：`-1` 是四项 TiFlas
 - 改动 chunk 编码前同时核对 Rust 数据布局、tipb 协议表示与 Go `checkAlignment` 语义；大端/小端和未满足对齐时的回退都需要独立测试。
 - 若要把 `KvExecCounter` 真正接入 RPC，必须在具体 `KvClient` 发送实现中消费 `RequestContext::counter` 并调用 `on_request`，同时补充生产调用边；仅修改绑定函数不会产生计数。
 - 若后续接入 executor 主链，应先用 RustCodeGraph/仓库搜索确认真实调用者，再记录 wiring；不要以 Go 调用关系代替 Rust 证据。
+
+## d880d7fabe5 增量对齐
+
+`Select` 在发送前为请求安装线程安全的锁事件回调，并按值捕获当次 `original_sql` 与 `start_ts`。回调可能晚于当前 statement context 执行，因此每次触发时重新读取进程全局 OFF/ON/MARKER 模式：锁经 `LockInfoWithMode` 递归遮盖，SQL 经 parser `Normalize` 处理，再作为 `LockEventLog` 交给 debug logger。logger 为 `None` 表示该日志级别未启用，不承担额外格式化开销；回调不会修改原 LockInfo。

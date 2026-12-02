@@ -92,3 +92,7 @@ Rust `redact_test.rs` 覆盖同样的模式、反脱敏和全局开关，并增�
 来源 cb395494e6 redact.go：TaskInfoRedacted 克隆 S3 配置，只在 SessionToken 和 SseKmsEncryptionContext 非空时替换为 [REDACTED]，保持空字段未配置语义与原对象不变。真实 kvproto 字段来自已发布 v0.0.2-aster.20261031-s3-kms-context，未使用本地协议覆盖。
 
 独立回归还将包含新增 S3 字段的 StorageBackend 放入真实 kvproto BackupRequest，验证快照请求 protobuf 序列化往返不丢 context。
+
+## d880d7fabe5 增量对齐
+
+`SetRedactMode` / `RedactMode` 保存并读取完整 OFF/ON/MARKER 全局模式，供异步诊断在真正格式化时取最新值。`LockInfo` 与 `LockInfoWithMode` 延迟克隆 `kvrpcpb::LockInfo`，递归遮盖 primary/key/secondaries/shared-lock keys，保留事务版本、TTL 等非敏感字段且不修改原 protobuf。`RegionError` 克隆 `errorpb::Error`，遮盖顶层 message、KeyNotInRegion、EpochNotMatch region 边界及 encryption IV、BucketVersionNotMatch keys，同时保留 Region ID、版本和其他诊断元数据。
