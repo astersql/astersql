@@ -119,6 +119,8 @@ struct ContextInner {
     canceled: AtomicBool,
     signal: Mutex<()>,
     wake: Condvar,
+    #[cfg(test)]
+    wait_started: Option<std::sync::mpsc::Sender<Duration>>,
 }
 
 impl Default for Context {
@@ -135,6 +137,8 @@ impl Context {
                 canceled: AtomicBool::new(false),
                 signal: Mutex::new(()),
                 wake: Condvar::new(),
+                #[cfg(test)]
+                wait_started: None,
             }),
         }
     }
@@ -164,8 +168,37 @@ impl Context {
     pub(crate) fn wait(&self, duration: Duration) -> Result<()> {
         self.check()?;
         let guard = self.inner.signal.lock().unwrap();
-        let (_guard, _) = self.inner.wake.wait_timeout(guard, duration).unwrap();
+        #[cfg(test)]
+        let duration = if let Some(wait_started) = &self.inner.wait_started {
+            wait_started.send(duration).unwrap();
+            Self::WAIT_PROBE_TIMEOUT
+        } else {
+            duration
+        };
+        let (_guard, _timeout) = self.inner.wake.wait_timeout(guard, duration).unwrap();
+        #[cfg(test)]
+        if self.inner.wait_started.is_some() {
+            assert!(!_timeout.timed_out(), "backoff waiter was not woken");
+        }
         self.check()
+    }
+
+    #[cfg(test)]
+    pub(crate) const WAIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[cfg(test)]
+    pub(crate) fn with_wait_probe() -> (Self, std::sync::mpsc::Receiver<Duration>) {
+        let (wait_started, receiver) = std::sync::mpsc::channel();
+        let mut context = Self::background();
+        Arc::get_mut(&mut context.inner).unwrap().wait_started = Some(wait_started);
+        (context, receiver)
+    }
+
+    /// Call after receiving the wait notification, which is sent with the lock held.
+    #[cfg(test)]
+    pub(crate) fn synchronize_with_waiter(&self) {
+        // The condition-variable wait releases the lock as it parks the worker.
+        drop(self.inner.signal.lock().unwrap());
     }
 }
 

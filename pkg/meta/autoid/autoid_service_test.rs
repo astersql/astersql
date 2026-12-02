@@ -368,24 +368,46 @@ fn test_backoff_ctx_aware() {
     bo.backoff(None).unwrap();
     assert!(started.elapsed() >= Duration::from_millis(10));
 
-    bo.reset();
-    let ctx = Context::background();
-    ctx.cancel();
-    let started = Instant::now();
-    assert!(matches!(bo.backoff(Some(&ctx)), Err(AutoIdError::Canceled)));
-    assert!(started.elapsed() < Duration::from_millis(10));
+    // 已取消的上下文直接返回，不进入条件变量等待。
+    {
+        let mut bo = Backoffer::default();
+        bo.reset();
+        let (ctx, wait_started) = Context::with_wait_probe();
+        ctx.cancel();
+        assert!(matches!(bo.backoff(Some(&ctx)), Err(AutoIdError::Canceled)));
+        assert_eq!(wait_started.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
 
-    // 等待中被取消也应尽快返回。
-    bo.reset();
-    let ctx = Context::background();
-    let cancel_ctx = ctx.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(5));
-        cancel_ctx.cancel();
+    // 先确认退避进入上限等待，再由取消唤醒。
+    let (ctx, wait_started) = Context::with_wait_probe();
+    thread::scope(|scope| {
+        let (result, completed) = mpsc::channel();
+        let ctx = &ctx;
+        scope.spawn(move || {
+            let mut bo = Backoffer {
+                duration: Duration::from_millis(50),
+            };
+            result.send(bo.backoff(Some(ctx))).unwrap();
+        });
+
+        assert_eq!(
+            wait_started
+                .recv_timeout(Context::WAIT_PROBE_TIMEOUT)
+                .unwrap(),
+            Duration::from_millis(100)
+        );
+        ctx.synchronize_with_waiter();
+        assert!(matches!(
+            completed.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        ctx.cancel();
+        assert!(matches!(
+            completed.recv().unwrap(),
+            Err(AutoIdError::Canceled)
+        ));
     });
-    let started = Instant::now();
-    let _ = bo.backoff(Some(&ctx));
-    assert!(started.elapsed() < Duration::from_millis(50));
 }
 
 #[test]

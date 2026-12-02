@@ -99,6 +99,8 @@ RustCodeGraph 索引显示本文件包含 94 个符号，并能精确定位 `new
 
 `Arc<dyn IdStore>` 让 store 至少与分配器同寿命；`Allocators` 和返回的 trait object 也使用 `Arc`，可安全克隆到表及执行上下文。`Context` 克隆共享取消状态，`cancel` 设置原子位后持有 signal 锁并 `notify_all`，唤醒所有在 `wait` 中的线程。文件内没有后台线程、异步 task 或显式关闭流程；资源随最后一个 `Arc` 释放。
 
+单元测试可为单个 `Context` 启用等待探针。探针在持有 signal 锁时报告请求的等待时长，测试再次获取同一把锁便可确认等待线程已经释放该锁。探针将实际等待时限替换为测试看门狗时限，便于验证取消唤醒而不依赖生产退避间隔内的线程调度。
+
 ## 与 Go 版本的对应关系
 
 Rust 为解除 TiDB Go 类型耦合，引入了精简 `TableInfo`/`SequenceInfo` 和 `AutoIdKey`，并以 `IdStore`/`IdTransaction` 替代 Go 中直接使用 `kv.RunInNewTxn`、`meta.AutoIDAccessor` 的方式；具体映射下沉到 session 接线层。
