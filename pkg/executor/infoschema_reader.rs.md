@@ -16,7 +16,7 @@
 
 - `BATCH_SIZE = 1024`：通用批大小，影响普通内存表返回、内存追踪刷账、COLUMNS、存储统计、事务/锁/死锁和 TiFlash 分页。
 - `Datum` / `Row`：当前 Rust 移植使用的简化值模型和行别名。`Datum::estimated_size` 只估算载荷字节，不包含容器、枚举或分配器开销。
-- `PredicateExtractor`：携带 `skip_request`、schema/table/column 集合、一般谓词和 TiFlash 实例/库/表过滤文本。
+- `PredicateExtractor`：携带 `skip_request`、schema/table/column 集合、一般谓词和 TiFlash 实例/库/表过滤文本。Region 状态表使用 `predicates["table_id"]` 接收抽取后的表 ID 集合。
 - `InfoSchemaDataSource`：本文件的关键反转接口。`load_rows(DataRequest, snapshot, extractor)` 是绝大多数表的统一下游；其余方法处理快照、权限、统计缓存、DDL reader 生命周期和专用计数/解析。
 - `DataRequest`：后端协议枚举。简单变体表示一次整表读取；带字段的变体携带表 ID、cluster/history 标记、分页游标、权限掩码或 TiFlash 查询范围。
 - `memtableRetriever`：通用检索器。`retrieve` 是主入口，`dispatch_table` 覆盖 SCHEMATA、TABLES、PARTITIONS、CLUSTER_INFO、USER_ATTRIBUTES、CHECK_CONSTRAINTS、索引使用、计划缓存等表；未知表名当前返回成功空集。
@@ -42,6 +42,7 @@
 特殊流程：
 
 - `setDataForUserAttributes` 在加载后读取当前用户/主机和可选的具体权限管理器，通过 `NewUserAttrFilter` 过滤可见账号；形状不是三列或前两列非文本的行会被跳过，空属性文本转为 `Null`。
+- `setDataForTiKVRegionStatus` 将快照和谓词传给数据源。抽取的表 ID 集合非空时，按完整表的 `TABLE_ID` 偏移排除未映射的 `NULL` 行，再记内存并做输出投影。集合为空时保留未映射行。
 - `statsReadRequirements` 只在输出包含 `TABLE_ROWS` 时要求行数；包含 `AVG_ROW_LENGTH`、`DATA_LENGTH` 或 `INDEX_LENGTH` 时同时要求列长度。`updateStatsCacheIfNeed` 按“所有分区 ID 后跟表 ID”的顺序提交。
 - `hugeMemTableRetriever::retrieve` 首次取得 `transaction_info_schema`，每轮调用 `Columns { schema_cursor, table_cursor, batch }`；少于一批即耗尽，否则按返回行数推进 `table_index`。Rust 当前没有在本文件中推进 `database_index` 的逻辑，其实际解释完全依赖数据源契约。
 - `DDLJobsReaderExec` 的令牌只能由 `Open` 获取；`Next` 把 `maximum_chunk_size` 传给数据源并累计 `cursor`；`Close` 用 `take()` 确保同一实例最多关闭一次令牌。
@@ -98,6 +99,7 @@
 
 - Go `memtableRetriever` 直接依赖 `sessionctx`、domain、InfoSchema、统计、PD 和 privilege manager；Rust 把这些操作压缩为 `InfoSchemaDataSource` 和 `DataRequest`。因此 Rust reader 的控制流可测，但真实数据拼装大多位于尚未在本文件定义的数据源实现中。
 - Go 普通 reader 同样在事务中按 `SnapshotTS`/`StartTS` 取快照、非事务用最新 InfoSchema，分发后按 1024 行返回并投影；Rust保留了这一骨架。
+- Go 在生成 Region 行时检查映射为空且没有抽取到表 ID。Rust reader 在接收数据源返回的完整行时应用同一规则。扫描范围、映射和已映射行的筛选属于数据源职责。
 - Go `hugeMemTableRetriever` 自己列举 schema/table、检查列权限、处理 view schema 缓存并在跨库时推进双游标；Rust 仅发送游标请求，没有 Go 的 view 锁、系统会话和逐列拼装逻辑。
 - Go `DDLJobsReaderExec` 获取系统 session、开启事务、初始化 running/history job iterator，并在 `Close` 释放 session；Rust 只保留数据源 token 协议，不应解释为已经移植全部资源语义。
 - Go `tidbTrxTableRetriever` 无 `PROCESS` 时仍允许查看当前用户自己的事务；Rust 当前要求 `PROCESS` 才继续。这是可观察的语义差异，而不是等价移植。

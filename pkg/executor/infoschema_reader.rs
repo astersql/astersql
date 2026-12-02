@@ -746,9 +746,32 @@ impl memtableRetriever {
             Some(&self.extractor),
         )
     }
-    /// 加载 TIKV_REGION_STATUS 行。
+    /// 加载 TIKV_REGION_STATUS 行，并在有表 ID 谓词时排除未映射的 Region。
     pub fn setDataForTiKVRegionStatus(&mut self) -> InfoResult {
-        self.replace_rows(DataRequest::TiKvRegionStatus)
+        let mut rows = self.source.load_rows(
+            DataRequest::TiKvRegionStatus,
+            self.info_schema.as_ref(),
+            Some(&self.extractor),
+        )?;
+        if self
+            .extractor
+            .predicates
+            .get("table_id")
+            .is_some_and(|ids| !ids.is_empty())
+            && let Some(column) = self
+                .table
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case("TABLE_ID"))
+        {
+            // Unmapped regions have NULL TABLE_ID and cannot match an extracted table-ID predicate.
+            rows.retain(|row| !matches!(row.get(column.offset), Some(Datum::Null)));
+        }
+        for row in &rows {
+            self.recordMemoryConsume(row);
+        }
+        self.rows = rows;
+        Ok(())
     }
     /// 获取表相关 Region 信息行。
     pub fn getRegionsInfoForTable(&self, table_id: i64) -> InfoResult<Vec<Row>> {
