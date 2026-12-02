@@ -20225,7 +20225,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.2"
-source = "git+ssh://git@github.com/astersql/client-rust.git?tag=v0.4.2-aster.16#abb1d1c88daa89733f61e44d21b08a26c9b108d4"
+source = "git+ssh://git@github.com/astersql/client-rust.git?tag=v0.4.2-aster.17#d8de8f8f8038e9845eef99ca3f716ae40b08a5a1"
 dependencies = [
  "async-recursion",
  "async-trait",
