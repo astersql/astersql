@@ -23,12 +23,14 @@ use astersql_br_pkg_common::MaxStoreConcurrency;
 
 use crate::backup::BackupConfig;
 use crate::common::{
-    FullBackupType, FullBackupTypeEBS, defaultCloudAPIConcurrency, flagCloudAPIConcurrency,
-    flagFullBackupType, flagOperatorPausedGCAndSchedulers, flagSkipAWS, progressFileWriterRoutine,
+    Config, FullBackupType, FullBackupTypeEBS, GetKeepalive, NewMgr, defaultCloudAPIConcurrency,
+    flagCloudAPIConcurrency, flagFullBackupType, flagOperatorPausedGCAndSchedulers, flagSkipAWS,
+    progressFileWriterRoutine,
 };
 use crate::stubs::metapb::{Region, Store};
 use crate::stubs::{
-    Error, FlagSet, Glue, MemStorage, Progress, Result, SetSuccessStatus, Storage, Summary,
+    Error, FlagSet, Glue, MemStorage, Mgr, NormalVersionChecker, Progress, RestoreSchedulers,
+    Result, SetSuccessStatus, Storage, Summary,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -135,6 +137,41 @@ pub fn saveMetaFile(backupInfo: &EBSBasedBRMeta, storage: &dyn Storage) -> Resul
     storage.WriteFile("backupmeta.json", &data)
 }
 
+/// Owns the EBS task manager and restores PD schedulers before closing it.
+pub(crate) struct EbsSchedulerPause {
+    mgr: Arc<dyn Mgr>,
+    restore: Option<RestoreSchedulers>,
+}
+
+impl EbsSchedulerPause {
+    pub(crate) fn start(g: &dyn Glue, cfg: &Config) -> Result<Self> {
+        let mgr = NewMgr(
+            g,
+            &cfg.KeyspaceName,
+            &cfg.PD,
+            &cfg.TLS,
+            GetKeepalive(cfg),
+            cfg.CheckRequirements,
+            false,
+            NormalVersionChecker,
+        )?;
+        let mut pause = Self { mgr, restore: None };
+        pause.restore = Some(pause.mgr.RemoveAllPDSchedulers()?);
+        Ok(pause)
+    }
+}
+
+impl Drop for EbsSchedulerPause {
+    fn drop(&mut self) {
+        if let Some(restore) = self.restore.take() {
+            if let Err(error) = restore() {
+                eprintln!("failed to restore schedulers: {error}");
+            }
+        }
+        self.mgr.Close();
+    }
+}
+
 /// EBS 备份编排入口：校验类型/并发，写进度与 meta，AWS/PD 边界可注入。
 /// 非 `aws-ebs` 类型直接报错，避免误走卷快照路径。
 pub fn RunBackupEBS(g: &dyn Glue, cfg: &mut BackupConfig, storage: Arc<dyn Storage>) -> Result<()> {
@@ -154,6 +191,11 @@ pub fn RunBackupEBS(g: &dyn Glue, cfg: &mut BackupConfig, storage: Arc<dyn Stora
     if cfg.CloudAPIConcurrency == 0 {
         cfg.CloudAPIConcurrency = defaultCloudAPIConcurrency;
     }
+    let _scheduler_pause = if cfg.SkipPauseGCAndScheduler {
+        None
+    } else {
+        Some(EbsSchedulerPause::start(g, &cfg.Config)?)
+    };
     let _ = MaxStoreConcurrency;
     let progress = g.StartProgress("EBS Backup", 100, !cfg.Config.LogProgress);
     if !cfg.ProgressFile.is_empty() {

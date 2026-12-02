@@ -16,6 +16,7 @@ lane = 2
 [dependencies]
 "astersql-br-pkg-errors" = { package = "astersql-br-pkg-errors", path = "../errors" }
 "astersql-errors" = { package = "astersql-errors", path = "../../../pkg/errors" }
+fail = { version = "0.5.1", features = ["failpoints"] }
 hex = "0.4"
 semver = "1"
 serde = { version = "1", features = ["derive"] }

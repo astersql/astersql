@@ -15,9 +15,17 @@ use std::time::Duration;
 use crate::backup::{
     BackupConfig, CompressionConfig, ParseTSString, RunBackup, parseCompressionType,
 };
-use crate::common::{Config, TLSConfig};
+use crate::backup_ebs::RunBackupEBS;
+use crate::backup_raw::{RawKvConfig, RunBackupRaw};
+use crate::backup_txn::{RunBackupTxn, TxnKvConfig};
+use crate::common::{Config, FullBackupType, FullBackupTypeEBS, TLSConfig};
+use crate::restore::RestoreConfig;
+use crate::restore_data::RunResolveKvData;
 use crate::stubs::backuppb::{CipherInfo, CompressionType};
-use crate::stubs::{MemBackupClient, MemGlue, MemMgr, oracle};
+use crate::stubs::{
+    BackupDataSize, MemBackupClient, MemGlue, MemMgr, MemStorage, SetSuccessStatus, Storage,
+    TakeSuccessStatus, oracle,
+};
 
 /// 对应 Go `TestParseTSString`：空串/数字/日期与时区约束。
 #[test]
@@ -319,6 +327,119 @@ fn test_run_backup_skips_rpc_for_empty_ranges() {
     RunBackup(&glue, "Database Backup", &mut cfg, mgr, &client).unwrap();
 
     assert!(!client.backup_called.load(Ordering::SeqCst));
+}
+
+#[test]
+fn test_run_backup_commit_2944003() {
+    // Isolate the process-wide failpoint from the other backup tests.
+    const CHILD: &str = "ASTERSQL_BR_SCHEDULER_FAILURE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backup_test::test_run_backup_commit_2944003"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let _failpoint = fail::FailGuard::new("removeSchedulersError", "return(true)").unwrap();
+    let config = Config {
+        PD: vec!["127.0.0.1:2379".into()],
+        ..Default::default()
+    };
+    let assert_scheduler_error = |mode: &str, result: crate::stubs::Result<()>| {
+        assert_eq!(
+            result.expect_err(mode).msg,
+            "injected scheduler removal failure",
+            "{mode} returned a different error"
+        );
+        assert!(!TakeSuccessStatus(), "{mode} reported success");
+    };
+
+    for mode in ["full", "raw", "txn"] {
+        SetSuccessStatus(false);
+        let glue = MemGlue::default();
+        let mgr = Arc::new(MemMgr::default());
+        let client = MemBackupClient {
+            current_ts: 100,
+            ranges: Some(Vec::new()),
+            ..Default::default()
+        };
+        let result = match mode {
+            "full" => RunBackup(
+                &glue,
+                "Full Backup",
+                &mut BackupConfig {
+                    RemoveSchedulers: true,
+                    ..Default::default()
+                },
+                mgr.clone(),
+                &client,
+            ),
+            "raw" => RunBackupRaw(
+                &glue,
+                "Raw Backup",
+                &mut RawKvConfig {
+                    RemoveSchedulers: true,
+                    ..Default::default()
+                },
+                mgr.clone(),
+                &client,
+            ),
+            "txn" => RunBackupTxn(
+                &glue,
+                "Txn Backup",
+                &mut TxnKvConfig {
+                    RemoveSchedulers: true,
+                    ..Default::default()
+                },
+                mgr.clone(),
+                &client,
+            ),
+            _ => unreachable!(),
+        };
+        assert_scheduler_error(mode, result);
+        assert!(mgr.remove_called.load(Ordering::SeqCst), "{mode}");
+        assert!(!client.backup_called.load(Ordering::SeqCst), "{mode}");
+        assert!(!client.storage.FileExists("backupmeta").unwrap(), "{mode}");
+        assert!(
+            !glue.records.lock().unwrap().contains_key(BackupDataSize),
+            "{mode}"
+        );
+    }
+
+    let glue = MemGlue::default();
+    let storage = Arc::new(MemStorage::new());
+    let mut ebs = BackupConfig {
+        Config: config.clone(),
+        FullBackupType: FullBackupType(FullBackupTypeEBS.into()),
+        SkipAWS: true,
+        ..Default::default()
+    };
+    assert_scheduler_error("EBS", RunBackupEBS(&glue, &mut ebs, storage.clone()));
+    assert!(!storage.FileExists("backupmeta.json").unwrap());
+
+    ebs.SkipPauseGCAndScheduler = true;
+    RunBackupEBS(&glue, &mut ebs, storage.clone()).unwrap();
+    assert!(storage.FileExists("backupmeta.json").unwrap());
+    assert!(TakeSuccessStatus());
+
+    SetSuccessStatus(false);
+    storage
+        .WriteFile(
+            "backupmeta.json",
+            br#"{"cluster_info":{"full_backup_type":"aws-ebs","resolved_ts":100},"tikv":{"replicas":3}}"#,
+        )
+        .unwrap();
+    let mut restore = RestoreConfig {
+        Config: config,
+        ..Default::default()
+    };
+    assert_scheduler_error(
+        "resolve KV data",
+        RunResolveKvData(&glue, "Resolve KV Data", &mut restore, storage),
+    );
 }
 
 /// A named keyspace must never silently back up without GC protection.

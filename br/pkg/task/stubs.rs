@@ -847,6 +847,9 @@ pub trait Mgr: Send + Sync {
     fn GetClusterVersion(&self) -> Result<String>;
     fn GetRegionCount(&self, start: &[u8], end: &[u8]) -> Result<usize>;
     fn RemoveSchedulers(&self) -> Result<RestoreSchedulers>;
+    fn RemoveAllPDSchedulers(&self) -> Result<RestoreSchedulers> {
+        self.RemoveSchedulers()
+    }
     fn GetTLSConfig(&self) -> Option<TLSConfigInner>;
     fn UpdatePDScheduleConfig(&self) -> Result<()>;
 }
@@ -875,9 +878,11 @@ impl Mgr for MemMgr {
     fn GetRegionCount(&self, _start: &[u8], _end: &[u8]) -> Result<usize> {
         Ok(self.region_count)
     }
-    // 桩：返回 no-op 闭包并置 remove_called；不真正移除 PD scheduler。
+    // Record the attempt and honor the PD failpoint at the in-memory task boundary.
     fn RemoveSchedulers(&self) -> Result<RestoreSchedulers> {
         self.remove_called.store(true, Ordering::SeqCst);
+        astersql_br_pkg_pdutil::pd::check_scheduler_removal_failpoint()
+            .map_err(|error| Error::new(error.to_string()))?;
         Ok(Box::new(|| Ok(())))
     }
     fn GetTLSConfig(&self) -> Option<TLSConfigInner> {

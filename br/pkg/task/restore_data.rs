@@ -19,9 +19,10 @@
 //! `resolved_ts` / 副本数，并驱动「解析 KV 数据」任务的生命周期。
 //! 真实 TiKV resolve 在此路径上仍是桩；重点是元数据校验与进度条/Summary 收尾。
 
-use crate::common::{FullBackupTypeEBS, GetKeepalive, NewMgr};
+use crate::backup_ebs::EbsSchedulerPause;
+use crate::common::FullBackupTypeEBS;
 use crate::restore::RestoreConfig;
-use crate::stubs::{CollectInt, Error, Glue, Mgr, Result, SetSuccessStatus, Storage, Summary};
+use crate::stubs::{CollectInt, Error, Glue, Result, SetSuccessStatus, Storage, Summary};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -74,7 +75,7 @@ pub fn ReadBackupMetaData(storage: &dyn Storage) -> Result<(u64, i32)> {
 }
 
 /// 入口：`br restore` 的 resolve-kv-data 路径；对齐 Go `RunResolveKvData`。
-/// 会 Adjust 配置、写 Summary、建 PD/TiKV Mgr，再推进进度条并标记成功。
+/// 会 Adjust 配置、写 Summary、暂停 PD 调度器，再推进进度条并标记成功。
 pub fn RunResolveKvData(
     g: &dyn Glue,
     cmdName: &str,
@@ -86,23 +87,7 @@ pub fn RunResolveKvData(
     let (resolveTS, numStores) = ReadBackupMetaData(storage.as_ref())?;
     // 指标侧记录 resolve-ts，便于与 Go CollectInt 对照。
     CollectInt("resolve-ts", resolveTS as i64);
-    let mgr = NewMgr(
-        g,
-        &cfg.Config.KeyspaceName,
-        &cfg.Config.PD,
-        &cfg.Config.TLS,
-        GetKeepalive(&cfg.Config),
-        cfg.Config.CheckRequirements,
-        false,
-        crate::stubs::NormalVersionChecker,
-    )?;
-    struct MgrCloseGuard(Arc<dyn Mgr>);
-    impl Drop for MgrCloseGuard {
-        fn drop(&mut self) {
-            self.0.Close();
-        }
-    }
-    let _mgr_close = MgrCloseGuard(mgr);
+    let _scheduler_pause = EbsSchedulerPause::start(g, &cfg.Config)?;
 
     // The local task boundary has no live PD store enumeration. Its injected
     // metadata replica count is therefore the store count used by the mock

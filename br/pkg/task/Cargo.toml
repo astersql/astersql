@@ -28,6 +28,7 @@ astersql-br-pkg-utils = { path = "../utils" }
 astersql-br-pkg-registry = { path = "../registry" }
 astersql-br-pkg-checkpoint = { path = "../checkpoint" }
 astersql-br-pkg-restore-log-client = { path = "../restore/log_client" }
+astersql-br-pkg-pdutil = { path = "../pdutil" }
 hex = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -35,3 +36,6 @@ serde_json = "1"
 sha2 = "0.10"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+fail = { version = "0.5.1", features = ["failpoints"] }

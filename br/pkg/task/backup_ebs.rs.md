@@ -10,20 +10,21 @@
 2. `isRegionsHasHole` 对 region 按 `StartKey` 原地排序，再验证相邻 `EndKey`/`StartKey` 是否首尾相接，为安全快照提供纯算法检查。
 3. `parseGoDuration`、`getMockSleepTimeFromEnv` 与 `getMockSleepTime` 模拟 Go `time.ParseDuration` 的本任务所需语义，支持复合单位、微秒别名、零值与负值立即到期。
 4. `saveMetaFile` 将 `EBSBasedBRMeta` JSON 序列化后写到固定对象名 `backupmeta.json`。
-5. `RunBackupEBS` 完成配置校正、备份类型校验、进度初始化、占位元数据写入、进度结束和成功状态设置。
+5. `RunBackupEBS` 完成配置校正、备份类型校验、按需暂停调度器、进度初始化、占位元数据写入、进度结束和成功状态设置。
 6. `waitAllScheduleStoppedAndNoRegionHole` 保留 Go 同名流程的最小前置契约：拒绝空 store 集合与存在 region 空洞的拓扑。
 
 ## 主要符号
 
 - `flagBackupVolumeFile: &str = "volume-file"`：卷清单 flag 名；`DefineBackupEBSFlags` 给出的默认值是 `./backup.json`。当前 `RunBackupEBS` 本身不读取该文件，字段只会由 [`backup.rs`](backup.rs) 的 `BackupConfig::ParseFromFlags` 保存到 `VolumeFile`。
 - `flagProgressFile: &str = "progress-file"`：进度文件 flag 名，默认 `progress.txt`；非空时 `RunBackupEBS` 调用公共 `progressFileWriterRoutine`。
-- `DefineBackupEBSFlags(&mut FlagSet)`：公开 CLI 注册函数。除上述两个 flag 外，还注册 `full-backup-type=kv`、`skip-aws=false`、公共云 API 并发默认值以及 `operator-paused-gc-and-schedulers=false`，随后逐项 `MarkHidden`；隐藏失败被刻意忽略，与 Go `_ = flags.MarkHidden(...)` 一致。
+- `DefineBackupEBSFlags(&mut FlagSet)`：公开 CLI 注册函数。除上述两个 flag 外，还注册 `full-backup-type=kv`、`skip-aws=false`、公共云 API 并发默认值以及 `operator-paused-gc-and-scheduler=false`，随后逐项 `MarkHidden`；隐藏失败被刻意忽略，与 Go `_ = flags.MarkHidden(...)` 一致。
 - `isRegionsHasHole(&mut [Region]) -> bool`：公开、会修改输入顺序的连续性检查。0 或 1 个 region 因 `saturating_sub(1)` 不进入循环，返回 `false`；重叠、间隙或非末尾空 `EndKey` 都会因边界不相等返回 `true`。
 - `parseGoDuration(&str) -> Option<Duration>`：私有解析器，逐段读取浮点数和 `ns/us/µs/μs/ms/s/m/h` 单位；非法、空字符串、非有限值或溢出返回 `None`。负持续时间先验证绝对值格式，再映射为 `Duration::ZERO`，以模拟 Go `time.After` 的立即到期效果。
 - `getMockSleepTimeFromEnv(Option<&str>) -> Duration`：crate 内可见的可测试入口；缺失或解析失败回退为 800ms。
 - `getMockSleepTime() -> Duration`：读取 `br_ebs_backup_mocking_wait_snapshot_duration` 环境变量并委托上一函数。当前 `RunBackupEBS` 没有调用它，这是与 Go 模拟快照分支的重要差异。
 - `saveMetaFile(&EBSBasedBRMeta, &dyn Storage) -> Result<()>`：公开持久化函数。序列化错误转换成任务层 `Error`，存储写错误原样传播。
 - `RunBackupEBS(&dyn Glue, &mut BackupConfig, Arc<dyn Storage>) -> Result<()>`：公开任务入口；会原地调整 `cfg`，并通过 trait 对象接入进度与存储。
+- `EbsSchedulerPause` 由 EBS 备份和 KV 数据恢复共用。它构造任务管理器、移除 PD 调度器，并在退出时先调用恢复回调再关闭管理器。
 - `waitAllScheduleStoppedAndNoRegionHole(&[Store], &mut [Region]) -> Result<()>`：公开轻量校验入口；名称对应 Go 的轮询函数，但 Rust 当前没有连接 PD、没有重试，也没有并行收集 region。
 
 ## 执行流程
@@ -36,9 +37,10 @@ CLI 主链为：`NewBackupCommand` → `newFullBackupCommand` → `DefineBackupE
 2. 调用 `Summary("EBS Backup")` 建立摘要；该动作发生在类型校验之前。
 3. 若 `FullBackupType` 为空，先回落为 KV；随后用 `Valid` 拒绝未知类型，再显式拒绝任何非 `aws-ebs` 类型。因此空值最终也会以“requires aws-ebs”失败，而不会误入快照路径。
 4. 若 `CloudAPIConcurrency == 0`，设置为 `defaultCloudAPIConcurrency`；`MaxStoreConcurrency` 目前只被触碰以保留符号形状，没有参与并发控制。
-5. 通过 `Glue::StartProgress("EBS Backup", 100, !LogProgress)` 创建总量固定为 100 的进度对象；配置了 `ProgressFile` 时调用公共写入例程。
-6. 构造仅设置 `Region = "us-west-2"` 的默认 `EBSBasedBRMeta`。`SkipAWS` 两个分支目前都调用同一 `saveMetaFile`，所以该开关不改变 Rust 路径的实际 I/O。
-7. 元数据写入成功后一次性 `IncBy(100)`、`Close`，再调用 `SetSuccessStatus(true)`。最后构造未使用的 `MemStorage` 与默认 `Store` 以保留迁移期符号引用，然后返回成功。
+5. 若 operator 尚未暂停调度器，则通过 `EbsSchedulerPause::start` 暂停，失败时直接返回原错误。
+6. 通过 `Glue::StartProgress("EBS Backup", 100, !LogProgress)` 创建总量固定为 100 的进度对象；配置了 `ProgressFile` 时调用公共写入例程。
+7. 构造仅设置 `Region = "us-west-2"` 的默认 `EBSBasedBRMeta`。`SkipAWS` 两个分支目前都调用同一 `saveMetaFile`，所以该开关不改变 Rust 路径的实际 I/O。
+8. 元数据写入成功后一次性 `IncBy(100)`、`Close`，再调用 `SetSuccessStatus(true)`。最后构造未使用的 `MemStorage` 与默认 `Store` 以保留迁移期符号引用，然后返回成功。
 
 独立的 `waitAllScheduleStoppedAndNoRegionHole` 先验证至少存在一个 store，再调用 `isRegionsHasHole`；任一条件失败立即返回错误。它当前不在 `RunBackupEBS` 的调用链内。
 
@@ -69,7 +71,8 @@ RustCodeGraph 给出的主要上游边包括：`newFullBackupCommand → DefineB
 ## 错误处理与边界
 
 - 配置类型有两级检查：`FullBackupType::Valid` 区分未知字面量，随后严格要求 `aws-ebs`；两种失败分别返回 `invalid full backup type` 和 `RunBackupEBS requires aws-ebs full backup type`。
-- JSON 序列化和 `Storage::WriteFile` 是 `RunBackupEBS` 当前主要可失败 I/O；失败会在进度 `IncBy`/`Close` 和成功标记之前通过 `?` 返回。函数没有作用域守卫，因此失败后是否需要关闭进度由后续实现特别处理。
+- 管理器初始化失败或调度器移除失败时，任务在创建进度和写入 `backupmeta.json` 之前返回错误。operator 已暂停时跳过此步骤。
+- JSON 序列化和 `Storage::WriteFile` 是 `RunBackupEBS` 当前主要可失败 I/O；失败会在进度 `IncBy`/`Close` 和成功标记之前通过 `?` 返回。元数据写入失败时会恢复调度器并关闭管理器。
 - `parseGoDuration` 要求每个数值后都有受支持单位，唯独裸 `"0"` 特判为零；负值不会保留符号，而是归一为零。它使用 `f64` 累加，极大值或无法转成 `Duration` 的值会回退 800ms。
 - `isRegionsHasHole` 只验证相邻边界，不单独验证第一个 `StartKey` 为空或最后一个 `EndKey` 为空；这与 Go 算法一致。空 region 集合本身返回“无洞”，需要由 `waitAllScheduleStoppedAndNoRegionHole` 的 store 检查或更高层约束保证上下文有效。
 - `waitAllScheduleStoppedAndNoRegionHole` 的 `no stores` 与 `region hole found` 是本地字符串错误；它不具备 Go 版的上下文取消、约 10 分钟指数退避、pending admin 分类日志或 PD/TiKV 网络错误传播。
@@ -79,15 +82,15 @@ RustCodeGraph 给出的主要上游边包括：`newFullBackupCommand → DefineB
 
 本文件自身不创建线程、异步任务、锁、通道或网络连接。共享对象通过 `&dyn Glue` 和 `Arc<dyn Storage>` 传入，trait 都要求 `Send + Sync`；进度对象也是线程安全 trait 对象，但这里同步使用。
 
-正常路径的生命周期是“创建进度 → 可选写进度文件 → 写 meta → 增加 100 → 关闭 → 标记成功”。元数据写入失败会提前返回，当前代码不会显式关闭进度。`progressFileWriterRoutine` 的具体资源策略属于 [`common.rs`](common.rs)，本文件只传入 progress 引用、总量、路径和 `false` 标志。
+需要暂停时，`EbsSchedulerPause` 在备份操作前建立，离开作用域时先恢复调度器再关闭管理器，恢复失败写入日志。暂停失败时关闭已构造的管理器。正常路径的其余步骤是“创建进度 → 可选写进度文件 → 写 meta → 增加 100 → 关闭 → 标记成功”。元数据写入失败会提前返回，当前代码不会显式关闭进度。`progressFileWriterRoutine` 的具体资源策略属于 [`common.rs`](common.rs)，本文件只传入 progress 引用、总量、路径和 `false` 标志。
 
-与之相比，Go 实现包含 cancellable context、`sync.Once` 清理、scheduler 恢复、GC safepoint keeper、并发 store RPC、AWS 异步快照及失败删除快照；这些生命周期均未移植到本 Rust 文件。扩展时必须以作用域守卫或等价机制保证“暂停/恢复”“创建/失败删除”“进度创建/关闭”成对，不能只把成功路径接上。
+与之相比，Go 实现包含 cancellable context、`sync.Once` 清理、GC safepoint keeper、并发 store RPC、AWS 异步快照及失败删除快照；这些生命周期均未移植到本 Rust 文件。扩展时必须以作用域守卫或等价机制保证“暂停/恢复”“创建/失败删除”“进度创建/关闭”成对，不能只把成功路径接上。
 
 ## 与 Go 版本的对应关系
 
 Rust 独立测试 [`backup_ebs_test.rs`](backup_ebs_test.rs) 复刻 Go `TestIsRegionsHasHole` 的六类用例：单 region、两个连续 region、多段连续、错乱/重叠边界、提前空终点和明显空洞；此外增加了 flag 默认值与 Go duration 解析测试。
 
-未对齐部分是实质性的：Go `RunBackupEBS` 会读取卷清单、拒绝零 store、建立真实外部存储和备份锁、获取 TS、暂停/恢复 scheduler 与 GC、检查所有 TiKV leader region、取得集群版本、创建并等待 AWS snapshots、填充完整 meta，并在失败时清理 snapshots；Rust 当前只写固定 region 的默认 meta。Go `waitAllScheduleStoppedAndNoRegionHole` 也包含 store 获取、RPC 并行收集、pending admin 检测、取消与重试，而 Rust 同名函数只是对已提供切片进行一次检查。
+未对齐部分是实质性的：Go `RunBackupEBS` 会读取卷清单、拒绝零 store、建立真实外部存储和备份锁、获取 TS、用真实 PD 暂停和恢复 scheduler、暂停和恢复 GC、检查所有 TiKV leader region、取得集群版本、创建并等待 AWS snapshots、填充完整 meta，并在失败时清理 snapshots；Rust 入口通过任务管理器传播调度器移除错误，其他快照编排当前写入固定 region 的默认 meta。Go `waitAllScheduleStoppedAndNoRegionHole` 也包含 store 获取、RPC 并行收集、pending admin 检测、取消与重试，而 Rust 同名函数只是对已提供切片进行一次检查。
 
 ## 扩展指南
 

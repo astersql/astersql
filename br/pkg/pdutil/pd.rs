@@ -82,6 +82,15 @@ pub const maxPendingPeerUnlimited: u64 = i32::MAX as u64;
 /// pauseConfigGenerator generate a config value according to store count and current value.
 pub type PauseConfigGenerator = Arc<dyn Fn(i32, &Value) -> Value + Send + Sync>;
 
+/// Share the scheduler-removal failpoint with BR's in-memory task manager.
+#[doc(hidden)]
+pub fn check_scheduler_removal_failpoint() -> Result<(), SharedError> {
+    fail::fail_point!("removeSchedulersError", |_| {
+        Err(astersql_errors::New("injected scheduler removal failure"))
+    });
+    Ok(())
+}
+
 // 将配置压成 0（如 merge-schedule-limit）。
 pub fn zeroPauseConfig(_stores: i32, _raw: &Value) -> Value {
     Value::from(0)
@@ -706,6 +715,9 @@ impl PdController {
     ) -> (ClusterConfig, ClusterConfig, Result<(), SharedError>) {
         // 错误路径返回空配置占位。
         let empty = ClusterConfig::default();
+        if let Err(error) = check_scheduler_removal_failpoint() {
+            return (empty.clone(), empty, Err(error));
+        }
         // 无 client 时 store_count=0，mulStores 仍可工作。
         let stores = match self.pd_client.lock().expect("lock").as_ref() {
             Some(cli) => match cli.GetAllStores(ctx) {

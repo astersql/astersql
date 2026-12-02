@@ -63,6 +63,7 @@
 
 - 首次暂停 scheduler 失败会原样上抛；已经成功设置 delay 的前序 scheduler 不会立即回滚，这与 Go 顺序循环一致。首次配置写入失败会包装为 `ErrPDUpdateFailed`，且不会启动后台刷新。
 - 后台刷新 scheduler/config 的错误均被忽略，让下一次 tick 重试；恢复 scheduler delay、删除 label rule 的错误也被忽略，因为 TTL 是最终恢复兜底。相反，恢复原配置失败会返回带分类的错误。
+- `removeSchedulersError` 故障注入点在任何 PD 请求前返回两个空的 `ClusterConfig` 和 `injected scheduler removal failure`。BR task 的内存管理器复用同名注入点，以便验证入口传播同一个错误。
 - `RemoveSchedulersWithConfigGenerator` 在读取 store、配置或 scheduler 列表失败时返回当时已构造的快照和错误；调用方必须检查第三个返回值，不能仅使用快照。
 - PD 低于 4.0.8 时 `doRemoveSchedulersWith` 明确拒绝 pause config；低于 6.1.0 时 `CanPauseSchedulerByKeyRange` 返回 false，但底层 helper 本身不重复做版本校验，调用方须先门控。
 - `parseVersion` 会去空白、外层引号和 `v` 前缀；非法版本回落到 0.0.0，从而走保守能力路径。`ResetTS` 将错误文本包含 `Forbidden` 视为旧 PD 不支持该 API 并返回成功，其他错误继续上抛。

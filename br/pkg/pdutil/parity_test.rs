@@ -248,6 +248,45 @@ fn empty_schedule_config_is_still_sent_for_pause_and_restore() {
 }
 
 #[test]
+fn test_remove_schedulers_with_config_generator_commit_2944003() {
+    // Run the failpoint in a separate test process so concurrent PD tests cannot hit it.
+    const CHILD: &str = "ASTERSQL_PDUTIL_SCHEDULER_FAILURE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "parity_test::test_remove_schedulers_with_config_generator_commit_2944003",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let _failpoint = fail::FailGuard::new("removeSchedulersError", "return(true)").unwrap();
+    let http = Arc::new(MockPdHttp::default());
+    let ctl = PdController::NewPdControllerWithPDClient(
+        None,
+        Arc::clone(&http) as Arc<dyn PdHttpClient>,
+        parseVersion("v6.5.0"),
+    );
+    let (origin, modified, result) =
+        ctl.RemoveSchedulersWithConfigGenerator(&Context::new(), &DefaultExpectPDCfgGenerators());
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "injected scheduler removal failure"
+    );
+    for config in [origin, modified] {
+        assert!(config.Schedulers.is_empty());
+        assert!(config.ScheduleCfg.is_empty());
+        assert!(config.RuleID.is_empty());
+    }
+    assert!(http.set_config_calls.lock().unwrap().is_empty());
+}
+
+#[test]
 fn restore_config_error_keeps_pd_update_classification() {
     let http = Arc::new(MockPdHttp {
         set_config_err: Mutex::new(Some("restore failed".to_string())),
