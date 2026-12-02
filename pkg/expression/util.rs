@@ -1754,21 +1754,23 @@ impl SQLDigestTextRetriever {
         }
     }
 
-    /// 返回排序后的未解析 digest，避免重复查询已知文本。
+    /// 返回排序后的非空 digest，限于尚未回填文本的项。
     fn unresolvedDigests(&self) -> Vec<String> {
         let mut values = self
             .SQLDigestsMap
             .iter()
-            .filter(|(_, text)| text.is_empty())
+            .filter(|(digest, text)| !digest.is_empty() && text.is_empty())
             .map(|(digest, _)| digest.clone())
             .collect::<Vec<_>>();
         values.sort();
         values
     }
 
-    /// 无分配检查是否仍有未知文本。
+    /// 无分配检查是否有非空 digest 仍缺少文本。
     fn hasUnresolvedDigests(&self) -> bool {
-        self.SQLDigestsMap.values().any(String::is_empty)
+        self.SQLDigestsMap
+            .iter()
+            .any(|(digest, text)| !digest.is_empty() && text.is_empty())
     }
 
     /// 大集合只扫描一次所选表，阈值按当前未解析数量计算。

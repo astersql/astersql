@@ -119,7 +119,7 @@ fn format_helpers_match_go_scientific_notation_and_special_values() {
 struct PortDigestExecutor {
     calls: std::cell::RefCell<Vec<(bool, bool, Vec<String>)>>,
     data: [std::collections::HashMap<String, String>; 4],
-    fail: Option<usize>,
+    fail: &'static [usize],
     ignore_filter: bool,
 }
 impl expropt::SQLExecutor for PortDigestExecutor {
@@ -154,7 +154,7 @@ impl expropt::SQLExecutor for PortDigestExecutor {
         assert!(!sql.contains("union"), "{sql}");
         assert_eq!(sql.matches("%?").count(), values.len());
         let index = usize::from(global) * 2 + usize::from(history);
-        if self.fail == Some(index) {
+        if self.fail.contains(&index) {
             anyhow::bail!("summary failure {index}");
         }
         let mut rows = Vec::new();
@@ -266,25 +266,76 @@ fn port_3f2de015d9_partial_local_global_history_and_fetch_all() {
     }
 }
 #[test]
-fn port_3f2de015d9_global_error_local_history_recovery() {
-    for recovered in [false, true] {
+fn TestSQLDigestTextRetriever_empty_digests_do_not_trigger_lookups() {
+    for global in [false, true] {
+        for unresolved in [false, true] {
+            let mut executor = PortDigestExecutor::default();
+            port_digest_data(&mut executor, 0, &[("digest1", "text1")]);
+            let mut retriever = port_digest_retriever(&[""]);
+            retriever
+                .SQLDigestsMap
+                .insert("known".into(), "known SQL".into());
+            if unresolved {
+                retriever
+                    .SQLDigestsMap
+                    .insert("digest1".into(), String::new());
+            }
+
+            let ctx = kv::Context::default();
+            if global {
+                retriever.RetrieveGlobal(ctx, &executor).unwrap();
+            } else {
+                retriever.RetrieveLocal(ctx, &executor).unwrap();
+            }
+
+            assert_eq!(retriever.SQLDigestsMap[""], "");
+            assert_eq!(retriever.SQLDigestsMap["known"], "known SQL");
+            if unresolved {
+                assert_eq!(
+                    *executor.calls.borrow(),
+                    [(false, false, vec![String::from("digest1")])]
+                );
+                assert_eq!(retriever.SQLDigestsMap["digest1"], "text1");
+            } else {
+                assert_eq!(*executor.calls.borrow(), []);
+            }
+        }
+    }
+}
+
+#[test]
+fn TestSQLDigestTextRetriever_global_lookup_error_precedence() {
+    for (fail, history_text, expected_error) in [
+        (&[2][..], "text1", None),
+        (&[2][..], "", Some("summary failure 2")),
+        (&[1, 2][..], "", Some("summary failure 1")),
+    ] {
         let mut e = PortDigestExecutor {
-            fail: Some(2),
+            fail,
             ..Default::default()
         };
-        if recovered {
-            port_digest_data(&mut e, 1, &[("a", "recovered")]);
+        if !history_text.is_empty() {
+            port_digest_data(&mut e, 1, &[("digest1", history_text)]);
         }
-        let mut r = port_digest_retriever(&["a"]);
-        let result = r.RetrieveGlobal(kv::Context::default(), &e);
-        assert_eq!(result.is_ok(), recovered);
-        assert_eq!(e.calls.borrow().len(), 3);
-        if !recovered {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("summary failure 2")
+
+        for keys in [&["digest1"][..], &["digest1", ""][..]] {
+            e.calls.borrow_mut().clear();
+            let mut r = port_digest_retriever(keys);
+            let result = r.RetrieveGlobal(kv::Context::default(), &e);
+            if let Some(message) = expected_error {
+                assert_eq!(result.unwrap_err().to_string(), message);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(r.SQLDigestsMap["digest1"], history_text);
+            let digest = vec![String::from("digest1")];
+            assert_eq!(
+                *e.calls.borrow(),
+                [
+                    (false, false, digest.clone()),
+                    (true, false, digest.clone()),
+                    (false, true, digest),
+                ]
             );
         }
     }
@@ -292,7 +343,7 @@ fn port_3f2de015d9_global_error_local_history_recovery() {
 #[test]
 fn port_3f2de015d9_empty_text_and_error_precedence() {
     let mut e = PortDigestExecutor {
-        fail: Some(1),
+        fail: &[1],
         ..Default::default()
     };
     port_digest_data(&mut e, 0, &[("a", "")]);
@@ -305,7 +356,7 @@ fn port_3f2de015d9_empty_text_and_error_precedence() {
     );
     assert_eq!(e.calls.borrow().len(), 3);
     let e = PortDigestExecutor {
-        fail: Some(0),
+        fail: &[0],
         ..Default::default()
     };
     let mut r = port_digest_retriever(&["a"]);

@@ -46,7 +46,7 @@ NOT 下推由 `PushDownNot` 调用 `pushNotAcrossExpr`。连续 NOT 翻转状态
 
 DNF 公因子提取时，`extractFiltersFromDNF` 展平 OR 分支，再拆分各分支的 CNF 项；用表达式 `HashCode()` 统计每个哈希出现的分支数，并用每分支 `seen` 防止同一条件重复计数。共有项被移出各分支；某一分支只剩公共项时整个 remainder 消失，否则重新组合 CNF 和 DNF。提取结果按哈希排序，避免 `HashMap` 遍历造成不稳定输出。
 
-digest 回填由 `retrieveDigests` 每阶段重新收集并排序未解析 digest；空集合不发 SQL。未解析数量不超过阈值（默认 512，阈值为 0 时回退 512）时使用 `%?` 占位符的 `IN` 查询，否则只发一条无过滤查询，避免按批次重复扫描历史文件。`runFetchDigestQuery` 每次选择本地/集群的 current/history 单表，使用 `SELECT DISTINCT digest, digest_text` 保留旧 UNION DISTINCT 的成对去重，并把上下文标为 `kv::InternalTxnOthers`。`RetrieveLocal` 顺序查询本地当前、本地历史；`RetrieveGlobal` 顺序查询本地当前、集群当前、本地历史、集群历史。每阶段只回填请求中尚为空的文本，忽略额外结果和空文本；已经补齐则跳过所有后续扫描。
+`retrieveDigests` 在每个阶段重新收集并排序键非空且文本为空的 digest。候选集合为空时直接返回。候选数不超过阈值（默认 512，阈值为 0 时回退 512）时使用 `%?` 占位符的 `IN` 查询，否则只发一条无过滤查询，避免按批次重复扫描历史文件。`runFetchDigestQuery` 每次选择本地或集群的当前或历史表，使用 `SELECT DISTINCT digest, digest_text` 保留旧 UNION DISTINCT 的成对去重，并把上下文标为 `kv::InternalTxnOthers`。`RetrieveLocal` 顺序查询本地当前、本地历史。`RetrieveGlobal` 顺序查询本地当前、集群当前、本地历史、集群历史。每阶段只回填请求中尚为空的文本，忽略额外结果和空文本。候选全部补齐时跳过后续扫描。
 
 二进制参数处理在 `ExecBinaryParam` 中逐项按 MySQL type 分派：整数和浮点按小端解码；日期、时间戳和时长先按允许长度构造文本，再交给 `types` 解析；decimal 接受截断但传播其他错误；字符串/blob 按 null 约定生成 Datum；未知类型产生 `ERR_UNKNOWN_FIELD_TYPE`。最后为每个 Datum 调用 `InferParamTypeFromDatum`，包装为 `Constant`。
 
@@ -58,7 +58,7 @@ digest 回填由 `retrieveDigests` 每阶段重新收集并排序未解析 diges
 
 表达式重建必须维护派生状态：`SetExprColumnInOperand`、`removeMutableConstExpr` 和 GROUPING 重建会调用 `CleanHashCode`；`ColumnSubstituteImpl` 还保留 coercibility 和字段 flag。忽略这些缓存/类型元数据会造成相等判断、DNF 哈希或排序规则推导使用旧值。
 
-`SQLDigestTextRetriever::SQLDigestsMap` 同时表示请求集合与回填结果：key 是 digest，空字符串表示未知。`fetchAllLimit` 默认为 512；独立测试通过 `SQLExecutor` 边界提供四类摘要数据并记录 SQL/参数，不在生产对象内保存 mock 数据。`updateDigestInfo` 只写空值，保证调用方预置结果不被覆盖。
+`SQLDigestTextRetriever::SQLDigestsMap` 同时表示请求集合与回填结果。键是 digest，值是 SQL 文本，空值表示文本未知。`fetchAllLimit` 默认为 512。独立测试使用 `SQLExecutor` 替身提供四类摘要数据并记录 SQL 和参数。`updateDigestInfo` 只写空值，保留调用方预置结果。
 
 静态规则表使用 `LazyLock<HashSet<_>>` / `LazyLock<HashMap<_, _>>`，初始化后只读。容量与时间单位常量均为 `f64`；`formatFloatLikeGo` 专门补齐 Go 对 NaN、正负 Inf 和带符号两位指数的拼写。
 
@@ -77,7 +77,7 @@ RustCodeGraph 的 `ExtractColumns` 节点显示其下游为本文件 `extractCol
 
 ## 错误处理与边界
 
-摘要检索保留 Go `3f2de015d91e4423164ca6e0beb07255869df7d5` 的错误顺序：本地当前失败立即返回；集群当前错误暂存，仍尝试本地历史。本地历史失败优先返回；若本地历史已补齐则忽略集群当前错误，否则传播该错误而不再扫描集群历史。共享上下文若已耗尽期限，本地历史也可能无法恢复，这是来源提交接受的权衡。`sqlDigestRetrieverSkipRetrieveGlobal` failpoint 通过已有 `fail` crate 启用，跳过集群查询但保留本地历史。
+本地当前失败立即返回。集群当前错误暂存，随后尝试本地历史。本地历史失败优先返回。本地历史完成后，若所有非空 digest 均已补齐，则忽略集群当前错误，否则传播该错误并跳过集群历史。`hasUnresolvedDigests` 以无分配遍历执行与候选收集相同的判断，空键不会使集群当前错误继续传播。共享上下文若已耗尽期限，本地历史也可能无法恢复。`sqlDigestRetrieverSkipRetrieveGlobal` failpoint 通过已有 `fail` crate 启用，跳过集群查询但保留本地历史。
 
 函数按用途采用三类失败策略。可恢复构造/求值路径返回 `Result<_, Error>`，例如 `SubstituteCorCol2Constant`、`CheckArgsNotMultiColumnRow`、`PopRowFirstArg`、常量取值、digest SQL 执行和 `ExecBinaryParam`。优化型 best-effort 重写通常返回原表达式并携带 `changed/failed`，避免优化失败改变查询语义；`ColumnSubstituteImpl` 的 collation 推导错误会记录日志或标记失败。
 
@@ -99,7 +99,7 @@ RustCodeGraph 的 `ExtractColumns` 节点显示其下游为本文件 `extractCol
 
 ## 与 Go 版本的对应关系
 
-digest 策略对应 Go `3f2de015d91e4423164ca6e0beb07255869df7d5`。Go 的 mockQuery 钩子以独立测试中的 SQLExecutor 外部边界替身实现；生产 SQL 构造、请求来源和回填使用真实 Rust 入口。运行时入口已挂载于 expression crate，当前可靠的直接调用证据仍为独立测试，不能据此声称新增了 SQL 内建函数接线。
+分层检索及错误顺序对应 Go `3f2de015d91e4423164ca6e0beb07255869df7d5`。Go `ec1402693c6bc3c34fb74d6984e55936d78be974` 为 `unresolvedDigests` 和 `hasUnresolvedDigests` 同步增加非空键条件，分别影响 SQL 查询候选和集群错误后的恢复判断。独立 Rust 测试通过 `SQLExecutor` 替身复现 Go `mockQuery` 的场景，并调用 expression crate 的 `RetrieveLocal` 和 `RetrieveGlobal` 入口观察实际 SQL 阶段、参数和回填结果。
 
 需要注意的实现层差异：
 
@@ -109,7 +109,7 @@ digest 策略对应 Go `3f2de015d91e4423164ca6e0beb07255869df7d5`。Go 的 mockQ
 - Go `strconv.FormatFloat` 的 Inf 和指数拼写由 Rust `formatFloatLikeGo` 显式模拟。
 - Rust `ParamMarkerInPrepareChecker` 的通用 `enter`/`leave` 基本放行，核心状态只在 `enter_param_marker` 更新；扩展 AST visitor 时应继续以 Go 的 prepare/execute 语义为准。
 
-Go 测试 `pkg/expression/util_test.go` 是完整参考；Rust 独立测试 `pkg/expression/util_test.rs` 覆盖列表顺序、数值前缀、二进制时间、格式化、时区和校对边界，`pkg/expression/util_runtime_parity_aster_unit_test.rs` 补充 digest 查询及更多运行时对等场景。`util_test.rs` 中的 9 个 `port_3f2de015d9_` 用例进一步覆盖分层摘要命中、部分命中、fetch-all 单次扫描、未请求结果保护、错误恢复与 failpoint；原有两个 `test_digest_retriever_` 用例继续保留旧输入和结果契约。未被现有 Rust 测试点名的其他分支不能仅凭移植关系宣称已充分验证。
+Go 测试 `pkg/expression/util_test.go` 是完整参考。Rust 独立测试 `pkg/expression/util_test.rs` 覆盖列表顺序、数值前缀、二进制时间、格式化、时区和校对边界，`pkg/expression/util_runtime_parity_aster_unit_test.rs` 补充 digest 查询及更多运行时对等场景。`util_test.rs` 中的 `port_3f2de015d9_` 用例覆盖分层摘要命中、部分命中、fetch-all 单次扫描、未请求结果保护与 failpoint。`TestSQLDigestTextRetriever` 前缀的两个用例覆盖空键跳过、有效参数、既有文本保留和集群查询错误优先级。
 
 ## 扩展指南
 
