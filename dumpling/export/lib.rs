@@ -39,6 +39,13 @@ use astersql_dumpling_log::{self as log, Field, Logger};
 mod stubs;
 pub use stubs::*;
 
+mod dumpservice_client;
+mod kv_source;
+mod kvsource_metadata;
+mod kvsource_mysql_driver_type;
+mod kvsource_rows;
+mod kvsource_schema;
+
 // 下面这组 `include!` 基本按“准备 -> 任务/IR -> 配置 -> 连接/SQL -> writer/dump”顺序组织。
 // 它们共同组成导出主流程，阅读时可以把这里当成模块导航索引。
 include!("prepare.rs");
@@ -161,3 +168,14 @@ mod schema_projection;
 #[cfg(test)]
 #[path = "schema_projection_test.rs"]
 mod schema_projection_test;
+
+#[cfg(test)]
+mod dump_service_parity_test;
+#[cfg(test)]
+mod dump_service_test;
+#[cfg(test)]
+mod dumpservice_support_test;
+#[cfg(test)]
+mod kv_metadata_test;
+#[cfg(test)]
+mod kvsource_metadata_test;

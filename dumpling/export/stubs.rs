@@ -117,8 +117,10 @@ pub enum ServerType {
     ServerTypeMariaDB = 2,
     // 上游为 TiDB（含 TiKV 部署）。
     ServerTypeTiDB = 3,
+    // Service-backed snapshot with no SQL connection.
+    ServerTypeDumpService = 4,
     // 通配类型，filter 解析时使用。
-    ServerTypeAll = 4,
+    ServerTypeAll = 5,
 }
 
 // ServerType 到可读字符串。
@@ -130,6 +132,7 @@ impl ServerType {
             Self::ServerTypeMySQL => "MySQL",
             Self::ServerTypeMariaDB => "MariaDB",
             Self::ServerTypeTiDB => "TiDB",
+            Self::ServerTypeDumpService => "DumpService",
             Self::ServerTypeAll => "",
         }
     }
@@ -469,6 +472,8 @@ pub struct Conn {
     pub fail_queue: Arc<Mutex<VecDeque<Error>>>,
     pub ping_err: Arc<Mutex<Option<Error>>>,
     pub row_responses: Arc<Mutex<HashMap<String, std::collections::VecDeque<Rows>>>>,
+    #[cfg(test)]
+    pub activity: Arc<Mutex<Vec<(u64, String)>>>,
 }
 // 脚本化 Query/Exec/Ping：exact 优先再模糊匹配 SQL。
 impl Conn {
@@ -543,6 +548,8 @@ impl Conn {
     }
     // 执行 Query：先检查失败注入，再 lookup 构造 Rows。
     pub fn QueryContext(&self, query: &str) -> Result<Rows> {
+        #[cfg(test)]
+        self.activity.lock().unwrap().push((self.id, query.into()));
         self.query_log.lock().unwrap().push(query.to_string());
         if let Some(err) = self.take_fail() {
             return Err(err);
@@ -561,6 +568,8 @@ impl Conn {
     }
     // 执行 Exec：记入 exec_log，支持失败注入。
     pub fn ExecContext(&self, query: &str) -> Result<SqlResult> {
+        #[cfg(test)]
+        self.activity.lock().unwrap().push((self.id, query.into()));
         self.exec_log.lock().unwrap().push(query.to_string());
         if let Some(err) = self.take_fail() {
             return Err(err);
@@ -601,6 +610,8 @@ pub struct DB {
     pub fail_queue: Arc<Mutex<VecDeque<Error>>>,
     pub next_id: Arc<AtomicU64>,
     pub query_row: Arc<Mutex<HashMap<String, Option<i64>>>>,
+    #[cfg(test)]
+    pub activity: Arc<Mutex<Vec<(u64, String)>>>,
 }
 // 分配 Conn、共享 seed 数据、Query 快捷路径。
 // 分配 Conn、共享 seed 数据、Query 快捷路径。
@@ -643,6 +654,8 @@ impl DB {
             fail_queue: self.fail_queue.clone(),
             ping_err: Arc::new(Mutex::new(None)),
             row_responses: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            activity: self.activity.clone(),
         })
     }
     pub fn Close(&self) -> Result<()> {
@@ -852,6 +865,81 @@ pub trait Storage: Send + Sync {
         } else {
             format!("file://{p}")
         }
+    }
+}
+
+/// Adapts the production storage factory to Dumpling's synchronous writer traits.
+struct DumpServiceStorage(astersql_objstore::storage::StorageRef);
+
+pub(crate) fn open_dump_service_storage(
+    path: &str,
+    options: &BackendOptions,
+) -> Result<Arc<dyn Storage>> {
+    let backend = astersql_objstore::parse::ParseBackend(path, Some(options))
+        .map_err(|err| errors_new(err.to_string()))?;
+    let store = astersql_objstore::storage::NewWithDefaultOpt(&Default::default(), &backend)
+        .map_err(|err| errors_new(err.to_string()))?;
+    Ok(Arc::new(DumpServiceStorage(store)))
+}
+
+impl Drop for DumpServiceStorage {
+    fn drop(&mut self) {
+        self.0.Close();
+    }
+}
+
+impl Storage for DumpServiceStorage {
+    fn WriteFile(&self, name: &str, data: &[u8]) -> Result<()> {
+        self.0
+            .WriteFile(&Default::default(), name, data)
+            .map_err(|err| errors_new(err.to_string()))
+    }
+
+    fn ReadFile(&self, name: &str) -> Result<Vec<u8>> {
+        self.0
+            .ReadFile(&Default::default(), name)
+            .map_err(|err| errors_new(err.to_string()))
+    }
+
+    fn Create(&self, name: &str) -> Result<Box<dyn ObjectWriter>> {
+        self.CreateWithOptions(name, None)
+    }
+
+    fn CreateWithOptions(
+        &self,
+        name: &str,
+        option: Option<&astersql_objstore_storeapi::WriterOption>,
+    ) -> Result<Box<dyn ObjectWriter>> {
+        let option = option.map(|_| astersql_objstore::storage::WriterOption);
+        let writer = self
+            .0
+            .Create(&Default::default(), name, option.as_ref())
+            .map_err(|err| errors_new(err.to_string()))?;
+        Ok(Box::new(DumpServiceObjectWriter(writer)))
+    }
+
+    fn FilePath(&self) -> String {
+        self.0.URI()
+    }
+
+    fn URI(&self) -> String {
+        self.0.URI()
+    }
+}
+
+struct DumpServiceObjectWriter(Box<dyn astersql_objstore::storage::ObjectWriter>);
+
+impl ObjectWriter for DumpServiceObjectWriter {
+    fn Write(&mut self, data: &[u8]) -> Result<usize> {
+        self.0
+            .write(&Default::default(), data)
+            .map_err(|err| errors_new(err.to_string()))
+    }
+
+    fn Close(&mut self) -> Result<()> {
+        self.0
+            .close(&Default::default())
+            .map_err(|err| errors_new(err.to_string()))
     }
 }
 

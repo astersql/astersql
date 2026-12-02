@@ -13,8 +13,6 @@ legacy-tasks = []
 kind = "library"
 lane = 0
 
-# arm64 darwin: no kv/domain/kvproto/grpcio.
-# Prefer slim dumpling-log/cli/context only; local stubs cover SQL/MySQL/storage/HTTP/metrics.
 [dependencies]
 "astersql-dumpling-cli" = { package = "astersql-dumpling-cli", path = "../cli" }
 "astersql-dumpling-context" = { package = "astersql-dumpling-context", path = "../context" }
@@ -39,3 +37,22 @@ schema-mysql = { package = "astersql-parser-mysql", path = "../../pkg/parser/mys
 serde_json = "1"
 
 openssl = "0.10"
+
+bytes = "1"
+h2 = "0.4"
+hex = "0.4"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+
+astersql-errors = { path = "../../pkg/errors" }
+astersql-expression-exprstatic = { path = "../../pkg/expression/exprstatic" }
+astersql-format-textrow = { path = "../../pkg/format/textrow" }
+astersql-kv = { path = "../../pkg/kv" }
+astersql-meta = { path = "../../pkg/meta" }
+astersql-meta-model = { path = "../../pkg/meta/model" }
+astersql-parser-charset = { path = "../../pkg/parser/charset" }
+astersql-session = { path = "../../pkg/session" }
+astersql-structure = { path = "../../pkg/structure" }
+astersql-table = { path = "../../pkg/table" }
+astersql-tablecodec = { path = "../../pkg/tablecodec" }

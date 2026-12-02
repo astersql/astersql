@@ -16,6 +16,8 @@
 
 ## 主要符号
 
+`showRestoredCreateTable` 接收库名，单表恢复与逐库批量恢复都将实际目标库转交 `render_create_table`。
+
 - `defaultCapOfCreateTable: usize = 512`、`defaultCapOfCreateDatabase: usize = 64`：仅是渲染结果字符串的预分配容量提示，不限制最终 SQL 长度。
 - `BrieDDLContext`：生产边界 trait。关联类型 `Database`、`Table`、`CreateTableOption` 必须可克隆；`Error` 保持调用方的原始错误类型。其方法分为四组：DDL 渲染，query string/外键检查状态访问，单个及批量 DDL 执行，以及“是否为可拆分的大 entry/事务错误”分类。
 - `showRestoredCreateDatabase(context, database, br_comment)`：渲染数据库 DDL并在前面拼接注释；渲染错误直接返回。

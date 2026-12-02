@@ -18,6 +18,8 @@
 
 ## 主要符号
 
+`getSpecialComments` 为 `DumpService` 返回与 TiDB 一致的外键检查及字符集前置语句；分片任务复用同一个 `tableMeta` 的副本。
+
 - `newRowIter(rows, arg_len) -> rowIter`：分配可复用的 `Vec<RawBytes>`，并立即调用一次 `Rows::Next` 预取首行。`HasNext` 只读缓存，不推进游标；`Decode` 委托 `ir.rs::decodeFromRows`。
 - `newMultiQueryChunkIter(tctx, conn, queries, arg_len)` / `multiQueriesChunkIter::nextRows`：依序执行 SQL，关闭并检查上一结果集，跳过空结果集，把第一个非空结果集暴露给上层；查询、关闭或结果集错误缓存在 `err`。
 - `newStringIter(Vec<String>) -> Box<dyn StringIter>`：构造拥有字符串集合的顺序迭代器；越界 `Next` 返回空串，正确调用约定是先检查 `HasNext`。

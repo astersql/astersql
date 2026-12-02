@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+服务来源使用无 SQL 连接的 `TableDataIR` 起点，文件名始终包含分片索引。启用 filesize 时，文件名进一步带同一分片下的文件索引。
+
 - `Writer` 保存一次消费循环所需的上下文、配置、数据库连接、目标存储、输出格式、指标和完成回调。
 - `NewWriter` 将配置中的 `FileType`（大小写不敏感）解析成 `FileFormat`；未知值保留为 `FileFormatUnknown`，真正写数据时由 `FileFormat::WriteInsert` 返回错误。
 - `handleTask` 是任务分派入口：五种元数据任务分别进入 `Write*Meta`，`TableData` 进入 `WriteTableData`，并在最后一个 chunk 成功后触发表完成回调。
@@ -104,7 +106,7 @@
 
 ## 并发与资源生命周期
 
-`Writer` 字段满足跨线程所需的若干约束（`Storage: Send + Sync`、`TableDataIR: Send`、回调为 `Send`），但本文件不创建线程、不持有锁、不操作 channel。当前 [`dump.rs`](dump.rs) 用一个标准 mpsc receiver 和一个 writer 串行消费全部任务；这与 Go 注释所述 writer pool/work goroutine 不同。
+`Writer` 字段满足跨线程所需的若干约束（`Storage: Send + Sync`、`TableDataIR: Send`、回调为 `Send`），但本文件不创建线程、不持有锁、不操作 channel。[`dump.rs`](dump.rs) 通过共享 receiver 驱动多 writer。服务来源以独立 HTTP/2 扫描消费分片。
 
 连接由 `NewWriter` 放入 `Some(conn)`，在每个数据 IR 的 `Start` 中借用；整个消费循环结束后，`Dumper::Dump` 用 `writer.conn.take()` 获取所有权并关闭。Rust writer 不在失败后重建连接，也没有 Go 的 `rebuildConnFn`。
 
@@ -116,7 +118,7 @@
 
 当前 Rust 与 Go 的重要差异/迁移缺口：
 
-- Go `Writer.run` 监听 context 和 task channel，支持多个 writer；Rust 的接收循环在 `Dumper::Dump`，目前是单 writer 串行执行，且没有 context-cancel 分支。
+- Go `Writer.run` 监听 context 和 task channel，支持多个 writer；Rust 的接收循环在 `Dumper::consume_dump_tasks`，在每次任务开始前检查取消。
 - Go `WriteTableData` 包含 `utils.WithRetry`、backoff、失败指标和 `rebuildConnFn`；Rust 只尝试一次，连接失败后不会重建。
 - Go 统一经 `buildInterceptFileWriter`/`buildFileWriter` 接入 `CompressType`、teardown 和“是否真正写入”的检测；Rust 直接使用 `LazyStringWriter`。数据文件仅按 Parquet 压缩类型改变扩展名，`Config::CompressType` 并未在本文件落到压缩 writer；metadata 也未接压缩。
 - Go `tryToWriteTableData` 用 `SomethingIsWritten` 避免空轮次并记录日志；Rust 依赖 `HasNext` 和 lazy create，无相同日志。

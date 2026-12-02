@@ -1018,3 +1018,11 @@ fn test_ensure_support_version() {
         "model table-info version 5 changed; review BR compatibility"
     );
 }
+
+#[test]
+fn test_server_type_string_commit_39a43d9() {
+    assert_eq!(ServerType::DumpService.String(), "DumpService");
+    assert_eq!(ServerType::DumpService as i32, 4);
+    assert_eq!(ServerType::All.String(), "");
+    assert_eq!(ServerType::All as i32, 5);
+}

@@ -1347,22 +1347,14 @@ pub fn getDefaultCollate(charset_name: &str) -> &'static str {
     }
 }
 
-/// 对外入口：构造 SHOW CREATE TABLE 文本。
+/// Render SHOW CREATE TABLE in its owning database.
 pub fn ConstructResultOfShowCreateTable(
     formatter: &dyn ShowCreateFormatter,
-    table: &TableInfo,
-) -> ShowResult<String> {
-    constructResultOfShowCreateTable(formatter, None, table)
-}
-
-/// 内部实现：可选带库名的 CREATE TABLE 格式化。
-pub fn constructResultOfShowCreateTable(
-    formatter: &dyn ShowCreateFormatter,
-    database: Option<&str>,
+    database: &str,
     table: &TableInfo,
 ) -> ShowResult<String> {
     formatter.FormatCreateTable(&CreateTableInput {
-        database: database.map(str::to_owned),
+        database: Some(database.to_owned()),
         table: table.clone(),
         if_not_exists: false,
     })

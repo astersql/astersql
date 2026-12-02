@@ -86,3 +86,42 @@ fn import_job_byte_sizes_match_go_units_format() {
 
     assert_eq!(rows[0][7], ShowValue::String("97.66KiB".into()));
 }
+
+#[test]
+fn test_show_create_table_formatter_receives_owning_database() {
+    use crate::show::{
+        ConstructResultOfShowCreateTable, CreateTableInput, ShowCreateFormatter, ShowResult,
+        TableInfo, TableKind,
+    };
+
+    struct Formatter;
+    impl ShowCreateFormatter for Formatter {
+        fn FormatCreateTable(&self, input: &CreateTableInput) -> ShowResult<String> {
+            assert!(!input.if_not_exists);
+            Ok(format!(
+                "{}.{}",
+                input.database.as_deref().unwrap(),
+                input.table.name
+            ))
+        }
+
+        fn FormatCreateSequence(&self, _: &CreateTableInput) -> ShowResult<String> {
+            unreachable!()
+        }
+
+        fn FormatCreateView(&self, _: &CreateTableInput) -> ShowResult<String> {
+            unreachable!()
+        }
+    }
+
+    let table = TableInfo {
+        id: 1,
+        name: "t".into(),
+        kind: TableKind::BaseTable,
+        temporary: false,
+    };
+    assert_eq!(
+        ConstructResultOfShowCreateTable(&Formatter, "Owner", &table).unwrap(),
+        "Owner.t"
+    );
+}

@@ -95,6 +95,7 @@ const FLAG_TRANSACTIONAL_CONSISTENCY: &str = "transactional-consistency";
 const FLAG_COMPRESS: &str = "compress";
 const FLAG_CSV_OUTPUT_DIALECT: &str = "csv-output-dialect";
 const FLAG_PARTITIONS: &str = "partitions";
+const FLAG_DUMP_SERVICE: &str = "dump-service";
 const FLAG_PD_ADDR: &str = "pd";
 const FLAG_CLUSTER_SSL_CA: &str = "cluster-tls-ca";
 const FLAG_CLUSTER_SSL_CERT: &str = "cluster-tls-cert";
@@ -339,7 +340,7 @@ pub fn DefineFlags(flags: &mut FlagSet) {
     flags.String(
         FLAG_OUTPUT_FILENAME_TEMPLATE,
         "",
-        "The output filename template (without file extension). When used with --rows/-r or --filesize/-F in split mode, include {{.Index}} (for example: '{{.DB}}.{{.Table}}.{{.Index}}') to avoid overwriting chunk files",
+        "The output filename template (without file extension). When split mode is enabled by --rows/-r, --filesize/-F, or --dump-service, include {{.Index}} (for example: '{{.DB}}.{{.Table}}.{{.Index}}') to avoid overwriting chunk files",
     );
     // 模板默认留空，是为了让后续按导出模式推导最合适的文件名。
     flags.Bool(
@@ -424,6 +425,7 @@ pub fn DefineFlags(flags: &mut FlagSet) {
         &human_bytes(DefaultRowGroupMemoryLimitBytes),
         "Parquet row-group memory limit in bytes (flush threshold by accounted in-memory bytes), accepts human-readable units",
     );
+    flags.String(FLAG_DUMP_SERVICE, "", export::DumpServiceFlagHelp);
 }
 
 fn parse_compress_type(s: &str) -> Result<CompressType, String> {
@@ -446,6 +448,10 @@ fn parse_size_flag(flags: &FlagSet, name: &str) -> Result<i64, String> {
 
 /// Go `(*Config).ParseFromFlags`.
 pub fn ParseFromFlags(conf: &mut Config, flags: &FlagSet) -> Result<(), String> {
+    let address = flags.GetString(FLAG_DUMP_SERVICE)?;
+    export::validate_dump_service_flags(&address, |name| flags.Changed(name))
+        .map_err(|err| err.msg)?;
+    conf.DumpService = address;
     // 第一阶段只做“按名字取值并回填 Config”，尽量保持和 flag 表一一对应。
     // 这里不做复杂推导，方便定位到底是“读 flag 失败”还是“组合校验失败”。
     conf.Databases = flags.GetStringSlice(FLAG_DATABASE)?;
@@ -568,7 +574,9 @@ pub fn ParseFromFlags(conf: &mut Config, flags: &FlagSet) -> Result<(), String> 
             "failed to parse output filename template (--output-filename-template '{output_filename_format}')"
         )
     })?;
-    let output_split = conf.Rows != UnspecifiedSize || conf.FileSize != UnspecifiedSize;
+    let output_split = conf.Rows != UnspecifiedSize
+        || conf.FileSize != UnspecifiedSize
+        || !conf.DumpService.is_empty();
     // 只要按行数或文件大小拆分，就意味着单表会输出多个 chunk 文件。
     // split 模式必须保证模板里显式出现索引位，否则多个 chunk 会互相覆盖。
     if flags.Changed(FLAG_OUTPUT_FILENAME_TEMPLATE)
@@ -576,10 +584,7 @@ pub fn ParseFromFlags(conf: &mut Config, flags: &FlagSet) -> Result<(), String> 
         && !outputTemplateUsesIndex(&tmpl, "data")
     {
         // 这里直接在 CLI 层拒绝危险模板，比生成文件时再覆盖更安全。
-        return Err(
-            "--output-filename-template must include a standalone {{.Index}} outside conditional blocks (for example: '{{.DB}}.{{.Table}}.{{.Index}}') when split mode is enabled by --rows/-r or --filesize/-F; otherwise chunk files may overwrite each other"
-                .into(),
-        );
+        return Err(export::SplitOutputTemplateError.into());
     }
     conf.OutputFileTemplate = tmpl;
     // 只有模板通过校验后才回写，避免 Config 中残留一个不可安全使用的模板。

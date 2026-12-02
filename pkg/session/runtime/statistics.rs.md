@@ -14,6 +14,8 @@
 
 ## 主要符号
 
+`render_show_create_table` 从表元数据、库名、引用模式和 allocator 数值渲染 DDL。SQL SHOW 与 Dumpling 快照路径复用该渲染器；外键只在引用其他数据库时加库名前缀。
+
 - `SessionAnalyzeInput`：一次表级输入，保存库表键、表元数据、会话可见行、目标分区、目标列/索引；列与索引顺序保持表定义顺序，以生成兼容的任务描述。
 - `SessionAnalyzeRuntime`：ANALYZE 管线后端，持有 `Domain`、`SQLKiller`、输入、选项、时区、并发计数、内存配额和快照注入基线。它实现 `CanonicalAnalyzeRuntime::{check_killed, preflush_stats_delta, prepare_batch, save_batch, publish_batch, record_failure}`（`statistics.rs:614-1169`）。
 - `SessionShowStatsRuntime`：只读 SHOW 适配器；实现 schema/表枚举、全局和分区物理统计读取、锁表集合、通配匹配、分析任务及列使用读取（`statistics.rs:1178-1567`）。

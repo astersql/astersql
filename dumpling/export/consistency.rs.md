@@ -8,7 +8,7 @@
 
 1. 用 `ConsistencyTypeAuto`、`ConsistencyTypeFlush`、`ConsistencyTypeLock`、`ConsistencyTypeSnapshot`、`ConsistencyTypeNone` 固定 CLI、配置与 Go 版本共享的一致性模式字符串。
 2. 用 `ConsistencyController` 统一三段生命周期：导出前 `Setup`、导出后 `TearDown`、持锁连接健康检查 `PingContext`。
-3. `NewConsistencyController` 为一次一致性会话取得独立数据库连接，并根据 `Config.Consistency` 和服务端类型选择具体控制器或尽早报错。
+3. `NewConsistencyController` 仅在 flush 和 lock 下取得独立数据库连接，并根据 `Config.Consistency` 和服务端类型选择具体控制器或尽早报错。
 4. `ConsistencyFlushTableWithReadLock` 在非 TiDB 服务端执行 `FLUSH TABLES WITH READ LOCK`，结束时执行 `UNLOCK TABLES` 并关闭专用连接。
 5. `ConsistencyLockDumpingTables` 为所有待导出基表生成 `LOCK TABLES ... READ`；遇到 MySQL 1146“表不存在”时把缺失表加入 block list、重建 SQL 并重试，成功后过滤控制器配置副本中的表清单。
 6. `ConsistencyNone` 为 `none` 以及合法 TiDB `snapshot` 提供统一但无副作用的生命周期实现。
@@ -20,7 +20,7 @@
 - `ConsistencyTypeAuto/Flush/Lock/Snapshot/None: &str`：公开模式常量。`NewConsistencyController` 不接受尚未解析的 `auto`；生产主链必须先经过 `resolveAutoConsistency`。
 - `errTiDBDisableTableLock() -> Error`：每次构造一份带明确配置提示的错误；用于 TiDB 关闭 table lock 时拒绝 `lock` 模式。Go 对应项是包级错误变量，Rust 改为函数。
 - `ConsistencyController: Send`：公开 trait，包含 `Setup(&mut self, &tcontext::Context)`、`TearDown(&mut self)` 和 `PingContext(&self)`。`Send` 允许控制器所有权跨线程移动，但 trait 本身不承诺共享引用可并发访问。
-- `NewConsistencyController(&Config, &DB) -> Result<Box<dyn ConsistencyController>>`：公开工厂。它先调用 `DB::Conn()`，再按配置构造 trait object；`flush` 和 `lock` 保存该连接，TiDB `snapshot` 与 `none` 返回 `ConsistencyNone`，非 TiDB `snapshot` 和未知字符串返回错误。
+- `NewConsistencyController(&Config, &DB) -> Result<Box<dyn ConsistencyController>>`：公开工厂。它按配置构造 trait object；`flush` 和 `lock` 取得并保存专用连接，TiDB `snapshot` 与 `none` 返回 `ConsistencyNone`，非 TiDB `snapshot` 和未知字符串返回错误。
 - `ConsistencyNone`：零字段控制器，三个生命周期方法均直接成功。
 - `ConsistencyFlushTableWithReadLock { server_type, conn }`：全局读锁控制器。`conn: Option<Conn>` 同时表达连接所有权和是否已经清理。
 - `ConsistencyLockDumpingTables { conn, empty_lock_sql, specified_tables, server_type, conf }`：逐表读锁控制器。当前真正的 setup 判断从 `conf` 读取 `ServerInfo.ServerType` 与 `SpecifiedTables`；单独保存的 `specified_tables`、`server_type` 主要保持构造形状，当前逻辑没有直接读取它们。
@@ -32,9 +32,9 @@
 生产主流程如下：
 
 1. `Dumper::Dump` 在 `lock` 模式下先用普通连接执行 `prepareTableListToDumpInner`，确保待锁表集合已经准备好。
-2. `Dumper::Dump` 调用 `NewConsistencyController(&self.conf, &db)`。工厂取得一个专用 `Conn`，再按具体模式分派。
+2. `Dumper::Dump` 调用 `NewConsistencyController(&self.conf, &db)`。工厂按具体模式分派。只有需要加锁的分支取得专用 `Conn`。
 3. `Dumper::Dump` 调用 `Setup`。若这里失败，`?` 会立即返回，后续导出闭包与显式 `TearDown` 都不会运行。
-4. setup 成功后，Dumper 才创建导出连接、记录全局元数据、生成任务并由 writer 输出结果；控制器持有的专用连接在整个导出区间保持锁或作为健康检查对象。
+4. setup 成功后，Dumper 才创建导出连接、记录全局元数据、生成任务并由 writer 输出结果；事务一致性模式在所有 writer 建立读事务后释放锁。
 5. 导出闭包无论成功还是返回错误，随后都会尝试 `TearDown`。teardown 错误只写 warning，`Dumper::Dump` 最终返回原导出结果。
 
 各模式的分支是：
@@ -96,7 +96,7 @@ RustCodeGraph 的广义 `explore` 给出了上述关键边，但精确 `callers/
 
 `ConsistencyController: Send` 允许 boxed 控制器被移动到另一个线程，但方法仍要求 `&mut self` 才能 setup/teardown，且没有 `Sync` 约束；当前 `Dumper::Dump` 在同一同步调用栈中顺序使用它。本文件不创建线程、channel、异步任务或互斥锁。表清单和 block list 都是单线程可变值，重试也是串行循环。
 
-flush 与非空 lock 的资源顺序是“取得专用连接 -> 加锁 -> 导出 -> 解锁 -> 关闭”。空 lock 是“取得连接 -> 发现无基表 -> 关闭 -> 以 no-op 健康状态继续”。snapshot/none 不持有控制器连接。`PingContext` 只检查专用连接当前是否可用，不自动重建连接，也不验证锁仍然存在；生产 `Dumper::Dump` 当前没有调用它，现有直接使用集中在测试契约。
+flush 与非空 lock 的资源顺序是“取得专用连接 → 加锁 → 启动 writer → 按配置在写出前或完成后解锁 → 关闭”。空 lock 是“取得连接 -> 发现无基表 -> 关闭 -> 以 no-op 健康状态继续”。snapshot/none 不持有控制器连接。`PingContext` 只检查专用连接当前是否可用，不自动重建连接，也不验证锁仍然存在；生产 `Dumper::Dump` 当前没有调用它，现有直接使用集中在测试契约。
 
 ## 与 Go 版本的对应关系
 

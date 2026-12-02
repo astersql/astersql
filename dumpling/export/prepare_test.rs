@@ -414,3 +414,27 @@ fn generated_columns_dumper_validates_before_opening_resources() {
         assert_eq!(NewDumper(conf).err().unwrap().msg, expected);
     }
 }
+
+#[test]
+fn test_dump_service_config_validation() {
+    let (mut conf, _) = crate::dumpservice_support_test::config("unix:///tmp/socket.sock");
+    assert_eq!(
+        NewDumper(conf.clone_for_mutate()).unwrap().conf.FileType,
+        FileFormatSQLTextString
+    );
+    conf.FileType = FileFormatSQLTextString.into();
+    assert!(NewDumper(conf.clone_for_mutate()).is_ok());
+    for (snapshot, sql, where_, rows, message) in [
+        ("123", "", "", 0, "the service owns the snapshot"),
+        ("", "SELECT 1", "", 0, "--sql, --where, or --rows"),
+        ("", "", "1", 0, "--sql, --where, or --rows"),
+        ("", "", "", 1, "--sql, --where, or --rows"),
+    ] {
+        let mut conf = conf.clone_for_mutate();
+        conf.Snapshot = snapshot.into();
+        conf.SQL = sql.into();
+        conf.Where = where_.into();
+        conf.Rows = rows;
+        assert!(NewDumper(conf).err().unwrap().msg.contains(message));
+    }
+}

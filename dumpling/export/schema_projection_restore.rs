@@ -324,6 +324,11 @@ fn column_option(option: &ast::ColumnOption) -> Result<String> {
         CO::SecondaryEngineAttribute => {
             format!("SECONDARY_ENGINE_ATTRIBUTE = {}", string(&option.StrValue))
         }
+        CO::PostgreSQLIdentity => {
+            return Err(errors_new(
+                "PostgreSQL identity is unsupported in MySQL schema projection",
+            ));
+        }
         CO::MariaDBRowStart => "GENERATED ALWAYS AS ROW START".into(),
         CO::MariaDBRowEnd => "GENERATED ALWAYS AS ROW END".into(),
     })

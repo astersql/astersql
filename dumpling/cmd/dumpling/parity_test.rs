@@ -93,9 +93,10 @@ fn local_flag_parser_matches_pflag_value_contracts() {
     );
     assert_eq!(
         flags.GetStringToString("params").unwrap(),
-        [("a".into(), "1".into()), ("b".into(), "2".into())]
-            .into_iter()
-            .collect()
+        std::collections::HashMap::from([
+            ("a".to_owned(), "1".to_owned()),
+            ("b".to_owned(), "2".to_owned()),
+        ])
     );
     assert_eq!(
         flags.GetDuration("read-timeout").unwrap(),

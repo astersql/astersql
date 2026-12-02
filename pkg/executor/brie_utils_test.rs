@@ -33,6 +33,7 @@ struct SplitContext {
     completed: Vec<String>,
     created_databases: Vec<String>,
     batch_queries: Vec<(String, Vec<String>, String)>,
+    rendered_databases: Vec<String>,
     max_batch_size: usize,
     render_table_error: Option<String>,
     create_table_error: Option<String>,
@@ -47,6 +48,7 @@ impl Default for SplitContext {
             completed: Vec::new(),
             created_databases: Vec::new(),
             batch_queries: Vec::new(),
+            rendered_databases: Vec::new(),
             max_batch_size: 1,
             render_table_error: None,
             create_table_error: None,
@@ -64,10 +66,11 @@ impl BrieDDLContext for SplitContext {
     fn render_create_database(&mut self, database: &String) -> Result<String, String> {
         Ok(format!("CREATE DATABASE `{database}`"))
     }
-    fn render_create_table(&mut self, table: &String) -> Result<String, String> {
+    fn render_create_table(&mut self, database: &str, table: &String) -> Result<String, String> {
         if let Some(error) = self.render_table_error.clone() {
             return Err(error);
         }
+        self.rendered_databases.push(database.into());
         Ok(format!("CREATE TABLE `{table}`"))
     }
     fn ensure_default_charset(&mut self, database: &mut String) {
@@ -158,7 +161,7 @@ fn restored_sql_rendering_and_database_creation_match_go_contract() {
         "/*from(br)*/CREATE DATABASE `db`"
     );
     assert_eq!(
-        showRestoredCreateTable(&mut context, &"t".into(), "").unwrap(),
+        showRestoredCreateTable(&mut context, "D", &"t".into(), "").unwrap(),
         "CREATE TABLE `t`"
     );
 
@@ -266,4 +269,25 @@ fn split_propagates_singleton_size_and_non_size_errors_without_retry() {
         Err("permission denied".into())
     );
     assert_eq!(ordinary_error.batch_queries.len(), 1);
+}
+
+#[test]
+fn test_show_restored_create_table_commit_39a43d9() {
+    let mut context = SplitContext::default();
+    assert_eq!(
+        showRestoredCreateTable(&mut context, "OtherDB", &"t".into(), "/* BR */ ").unwrap(),
+        "/* BR */ CREATE TABLE `t`",
+    );
+    BRIECreateTable(&mut context, "one", &"t".into(), "", &[]).unwrap();
+    BRIECreateTables(
+        &mut context,
+        &BTreeMap::from([
+            ("A".into(), vec!["t".into()]),
+            ("B".into(), vec!["u".into()]),
+        ]),
+        "",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(context.rendered_databases, ["OtherDB", "one", "A", "B"]);
 }

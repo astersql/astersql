@@ -624,7 +624,9 @@ pub enum ServerType {
     MySQL = 1,
     MariaDB = 2,
     TiDB = 3,
-    All = 4,
+    /// Service-backed snapshot with no SQL connection.
+    DumpService = 4,
+    All = 5,
 }
 
 impl ServerType {
@@ -635,6 +637,7 @@ impl ServerType {
             ServerType::MySQL => "MySQL",
             ServerType::MariaDB => "MariaDB",
             ServerType::TiDB => "TiDB",
+            ServerType::DumpService => "DumpService",
             ServerType::All => "",
         }
     }

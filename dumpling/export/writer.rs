@@ -33,7 +33,7 @@ pub fn NewWriter(
     tctx: tcontext::Context,
     id: i64,
     config: Arc<Config>,
-    conn: Conn,
+    conn: impl Into<Option<Conn>>,
     external_store: Arc<dyn Storage>,
     metrics: Option<&metrics>,
 ) -> Writer {
@@ -48,7 +48,7 @@ pub fn NewWriter(
         id,
         tctx,
         conf: config,
-        conn: Some(conn),
+        conn: conn.into(),
         ext_storage: external_store,
         file_fmt,
         metrics: metrics.cloned(),
@@ -164,11 +164,10 @@ impl Writer {
         ir: &mut dyn TableDataIR,
         current_chunk: i32,
     ) -> Result<()> {
-        let conn = self
-            .conn
-            .as_ref()
-            .ok_or_else(|| errors_new("writer conn closed"))?;
-        ir.Start(&self.tctx, conn)?;
+        match self.conn.as_ref() {
+            Some(conn) => ir.Start(&self.tctx, conn)?,
+            None => ir.StartWithoutConn(&self.tctx)?,
+        }
         let dynamic_meta = if self.conf.SQL.is_empty() {
             None
         } else {
@@ -185,7 +184,7 @@ impl Writer {
         let mut namer = newOutputFileNamer(
             meta,
             current_chunk,
-            self.conf.Rows != 0,
+            self.conf.Rows != 0 || !self.conf.DumpService.is_empty(),
             self.conf.FileSize != 0,
         );
         if self.file_fmt == FileFormat::FileFormatCSV {

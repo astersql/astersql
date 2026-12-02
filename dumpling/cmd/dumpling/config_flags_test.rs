@@ -121,3 +121,29 @@ fn session_param_keys_are_normalized() {
         }
     }
 }
+
+#[test]
+fn test_dump_service_flag_through_cli_parser() {
+    let mut flags = FlagSet::new();
+    DefineFlags(&mut flags);
+    flags
+        .Parse(&["--dump-service=unix:///tmp/export.sock".into()])
+        .unwrap();
+    let mut config = export::DefaultConfig();
+    ParseFromFlags(&mut config, &flags).unwrap();
+    assert_eq!(config.DumpService, "unix:///tmp/export.sock");
+
+    let mut flags = FlagSet::new();
+    DefineFlags(&mut flags);
+    flags
+        .Parse(&[
+            "--dump-service=unix:///tmp/export.sock".into(),
+            "-h".into(),
+            "127.0.0.1".into(),
+        ])
+        .unwrap();
+    assert_eq!(
+        ParseFromFlags(&mut config, &flags).unwrap_err(),
+        "--host cannot be combined with --dump-service"
+    );
+}

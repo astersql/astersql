@@ -296,3 +296,22 @@ fn test_consistency_lock_tidb_check() {
     assert_eq!(*conn.query_log.lock().unwrap(), vec![QUERY]);
     assert!(conn.exec_log.lock().unwrap().is_empty());
 }
+
+#[test]
+fn test_noop_consistency_does_not_acquire_a_connection() {
+    let db = DB::new();
+    db.Close().unwrap();
+    let tctx = tcontext::Background();
+    let mut conf = default_config_for_test();
+    conf.ServerInfo.ServerType = ServerType::ServerTypeTiDB;
+    for consistency in [ConsistencyTypeNone, ConsistencyTypeSnapshot] {
+        conf.Consistency = consistency.into();
+        let mut controller = NewConsistencyController(&conf, &db).unwrap();
+        controller.Setup(&tctx).unwrap();
+        controller.TearDown().unwrap();
+    }
+    for consistency in [ConsistencyTypeLock, ConsistencyTypeFlush] {
+        conf.Consistency = consistency.into();
+        assert!(NewConsistencyController(&conf, &db).is_err());
+    }
+}

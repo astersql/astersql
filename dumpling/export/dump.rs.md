@@ -13,7 +13,7 @@
 5. `updateServiceSafePoint`、`updateKeyspaceGCBarrier` 与 `runGCProtectionUpdater` 提供 GC 保护点的续租、重试、取消和清理循环。
 6. `Close` 集中取消会话并回收 HTTP、PD、数据库和 metrics 注册。
 
-当前实现不是 Go 版本全部能力的等价实现。文件头注释和实际控制流都表明 Rust 路径是“单进程、单 writer”的可执行骨架；Go 中的多 writer、并行/分块表导出、连接重建、完整 PD 客户端和 snapshot 初始化并未全部接入本文件。
+SQL 来源负责一致性控制与元数据连接；服务来源使用外部服务管理的快照。两者共用 writer 池、任务取消、进度和全局元数据。
 
 ## 主要符号
 
@@ -35,19 +35,11 @@
 
 ## 执行流程
 
-`tidbResolveKeyspaceMetaForGC` 对 TiDB 查询 `SELECT KEYSPACE_NAME, KEYSPACE_ID FROM information_schema.KEYSPACE_META;`，读取第一行并 Scan、Close，非空 keyspace 名要求 ID 非空且可解析为 u32。非 TiDB 带 `--pd`、classical 空名带 `--pd` 都失败。元数据查询/扫描/关闭失败时，显式 PD 或 `ServerInfo.NextGen` 使错误致命；其他情况下记日志后继续。无 DB 的错误位于该宽容分支之前，始终传播。
-
-`tidbSetPDClientForGC` 先重置 use 标志；非 TiDB 或空 keyspace 名直接跳过。keyspace 集群未传 PD 时清空 client、警告并成功；传入值则按逗号切分、trim、去空，全部为空时报错，否则创建 `PdClient::new_keyspace(endpoints, name)` 并置标志为 true。
-
-1. CLI 调用 `NewDumper`。配置格式和 generated-column 选项在任何外部资源打开前完成校验；随后创建带取消函数的背景 context 和共享统计对象。
-2. `runSteps` 严格按 `initLogger → createExternalStore → startHTTPService → openSQLDB → detectServerInfo → resolveAutoConsistency → validateResolveAutoConsistency → tidbResolveKeyspaceMetaForGC → tidbSetPDClientForGC → setSessionParam` 执行。`auto` 对 TiDB 解析成 `snapshot`，对 MySQL/MariaDB 解析成 `flush`，其他类型解析成 `none`。
-3. `Dump` 先检查 column-filter 与 SQL 等选项组合，注册 metrics，并从 `db` 取得连接池。lock consistency 必须先列出表，以便一致性控制器建立锁定范围；其他模式在 `ConsistencyController::Setup` 后列出表。锁模式 setup 成功后通过 `DumpingTables` 将 1146 收敛后的表集写回新的配置快照，后续表数统计、列投影与任务生成统一读取该集合。
-4. 主闭包创建 metadata 连接，记录开始时间和全局元数据。记录全局元数据失败仅 warning，不终止导出；表清单、列投影或后续写出失败则向上传播。
-5. `prepareTableListToDumpInner` 在非 SQL、非显式表路径枚举数据库与对象，并应用表过滤。`totalTables` 随后以 `SeqCst` 写入。
-6. 有 column filter 且不是 SQL 模式时，`prepareColumnProjection` 预先缓存每张表的源列/选中列。若过滤影响 schema，则先建立所有 base-table 的投影 schema，再做外键父表校验，避免 `HashMap` 遍历顺序导致父表被误判为外部表。
-7. 创建标准库 MPSC channel。`dumpDatabases` 同步生产 policy/database/table/view/sequence/data 任务；自定义 SQL 则由 `dumpSQL` 生产一个匿名 `TableData` 任务。发送失败统一报告 `task channel closed`。
-8. 生产端返回后 sender 被消费并关闭，`rx.recv()` 循环以一个 `Writer` 顺序处理全部任务。回调更新 finished-table 和 completed-chunk metrics；随后停止进度记录、关闭 writer 连接、记录完成时间并写全局元数据。
-9. 无论主闭包成功与否，`ConsistencyController::TearDown` 都会执行；其错误仅 warning，函数最终返回主闭包结果。CLI 再无条件调用 `Close`。
+1. `NewDumper` 校验配置并初始化日志和存储。服务模式跳过 SQL 连接、PD 和一致性初始化。
+2. `Dumper::Dump` 建立进度守卫和子上下文，按配置选择来源。
+3. SQL 来源建立锁与元数据连接，初始化每个 writer 的读取连接，然后按事务一致性配置释放锁并准备列投影。服务来源先校验快照元数据和投影，再建立无 SQL 连接的 writer。
+4. 生产者向任务通道写入导出任务。writer 失败时取消子上下文；生产失败时取消所有 writer。统一回收连接和任务后才返回。
+5. 写入和生产均成功时，记录完成时间并写入全局元数据。
 
 ## 数据与状态
 

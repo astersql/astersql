@@ -790,3 +790,79 @@ fn port_02dffa3bcf_real_handshakes() {
         }
     }
 }
+
+#[test]
+fn TestDumpServiceFlags() {
+    let service = ["--dump-service", "unix:///tmp/dump.sock"];
+    let conf = parse_config_from_args_for_test(&service);
+    assert_eq!(conf.DumpService, service[1]);
+    assert!(outputTemplateUsesIndex(&conf.OutputFileTemplate, "data"));
+
+    for (flag, value) in [
+        ("snapshot", "123"),
+        ("database", "app"),
+        ("host", "127.0.0.1"),
+        ("user", "root"),
+        ("port", "4000"),
+        ("password", "secret"),
+        ("allow-cleartext-passwords", "false"),
+        ("consistency", "auto"),
+        ("no-views", "true"),
+        ("no-sequences", "true"),
+        ("sort-by-pk", "true"),
+        ("rows", "0"),
+        ("where", "1"),
+        ("sql", "SELECT 1"),
+        ("dump-empty-database", "true"),
+        ("tidb-mem-quota-query", "0"),
+        ("ca", "a"),
+        ("cert", "a"),
+        ("key", "a"),
+        ("complete-insert", "true"),
+        ("params", "a=b"),
+        ("read-timeout", "0s"),
+        ("transactional-consistency", "true"),
+        ("pd", "localhost:2379"),
+        ("cluster-tls-ca", "a"),
+        ("cluster-tls-cert", "a"),
+        ("cluster-tls-key", "a"),
+        ("partitions", "p0"),
+    ] {
+        let arg = format!("--{flag}={value}");
+        let error = parse_config_from_args_for_test_with_err(&[service[0], service[1], &arg])
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.msg,
+            format!("--{flag} cannot be combined with --dump-service")
+        );
+    }
+    assert!(parse_config_from_args_for_test_with_err(&["--dump-service="]).is_err());
+    assert!(
+        parse_config_from_args_for_test_with_err(&["--dump-service", "tcp://host/socket"]).is_err()
+    );
+
+    for (template, valid) in [
+        ("{{.DB}}.{{.Table}}", false),
+        ("{{if .Index}}suffix{{end}}", false),
+        ("{{if .Table}}{{.Index}}{{end}}", false),
+        ("{{.DB}}.{{.Table}}.{{.Index}}", true),
+    ] {
+        for extra in ["", "--filesize=10MiB"] {
+            let mut args = vec![
+                service[0],
+                service[1],
+                "--output-filename-template",
+                template,
+            ];
+            if !extra.is_empty() {
+                args.push(extra);
+            }
+            let result = parse_config_from_args_for_test_with_err(&args);
+            assert_eq!(result.is_ok(), valid, "{template} {extra}");
+            if let Err(error) = result {
+                assert_eq!(error.msg, SplitOutputTemplateError);
+            }
+        }
+    }
+}

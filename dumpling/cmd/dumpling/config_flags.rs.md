@@ -28,6 +28,8 @@
 
 ## 执行流程
 
+入口先检查 `--dump-service` 的 Unix URL 和显式设置的不兼容参数，再解析其余选项。启用服务即开启分片命名检查，自定义模板需要独立的 `{{.Index}}`。
+
 完整应用中的顺序由 `main.rs::run_with_factory` 固定：
 
 1. `export::DefaultConfig()` 创建基础配置，`DefineFlags` 则把 CLI 默认值注册进新 `FlagSet`。这两个默认来源并不总相同，例如 parity test 证明 `DefaultConfig` 的端口是 3306，而 flag 默认端口是 4000；最终应以后续解析回填值为准。

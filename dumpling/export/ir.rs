@@ -12,6 +12,9 @@
 // 不同实现可以来自整表查询、分块查询或多 SQL 拼接，但 writer 看见的接口一致。
 pub trait TableDataIR: Send {
     fn Start(&mut self, tctx: &tcontext::Context, conn: &Conn) -> Result<()>;
+    fn StartWithoutConn(&mut self, _: &tcontext::Context) -> Result<()> {
+        Err(errors_new("writer conn closed"))
+    }
     fn Rows(&mut self) -> Box<dyn SQLRowIter>;
     fn Close(&mut self) -> Result<()>;
     fn RawRows(&mut self) -> Option<&mut Rows>;

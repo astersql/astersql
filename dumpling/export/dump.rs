@@ -8,8 +8,7 @@
 // 2. 根据配置与数据库元信息准备待导出的库表列表；
 // 3. 生成元数据任务和表数据任务，并交给 writer 消费；
 // 4. 在需要时维护 GC safepoint / barrier 等外部保护状态。
-// 与 Go 版本相比，当前 Rust 实现保留了初始化顺序和主要数据流，
-// 但导出执行路径更偏向单进程、单 writer 的简化骨架。
+// SQL 和服务快照来源共用 writer 池。
 
 // Dumper 聚合一次导出会话运行期需要共享的核心状态。
 // 这里既有静态配置，也有 DB / storage / metrics / HTTP / PD 这种运行时句柄。
@@ -39,9 +38,16 @@ pub struct Dumper {
 pub fn NewDumper(mut conf: Config) -> Result<Dumper> {
     // Resolve the format before checking generated-column options and opening resources.
     buildTLSConfig(&mut conf)?;
+    validate_dump_service(&conf)?;
     validateSpecifiedSQL(&conf)?;
     adjustFileFormat(&mut conf)?;
     validateIncludeGeneratedColumns(&mut conf)?;
+    if !conf.DumpService.is_empty() {
+        conf.ServerInfo = ServerInfo {
+            ServerType: ServerType::ServerTypeDumpService,
+            ..ServerInfoUnknown()
+        };
+    }
     // Dumper 自己创建一份可取消上下文，确保整个导出会话有统一的停止入口。
     let (tctx, cancel) = tcontext::Background().WithCancel();
     let factory = conf.PromFactory.clone();
@@ -63,6 +69,10 @@ pub fn NewDumper(mut conf: Config) -> Result<Dumper> {
         tidb_keyspace_id: 0,
         tidb_use_keyspace_gc: false,
     };
+    if !d.conf.DumpService.is_empty() {
+        runSteps(&mut d, &[initLogger, createExternalStore, startHTTPService])?;
+        return Ok(d);
+    }
     // 初始化顺序基本对齐 Go：先日志，再外部存储和 HTTP，再 DB，再探测 server info。
     // 这样每一步失败都能尽量用已经就绪的 logger 记录上下文。
     // `runSteps` 把 NewDumper 维持成一个“声明式步骤列表”，方便后续扩展初始化阶段。
@@ -116,6 +126,36 @@ impl Dumper {
             validateColumnFilterOptions(&self.conf, "column-filter-file")?;
         }
         self.metrics.registerTo(self.conf.PromRegistry.as_ref());
+        self.metrics.progressReady.store(false, Ordering::SeqCst);
+        let _progress = self.startLogProgress(&self.tctx);
+        let mut metadata = newGlobalMetadata(
+            self.tctx.clone(),
+            self.ext_storage.clone(),
+            self.conf.Snapshot.clone(),
+        );
+        metadata.recordStartTime(SystemTime::now());
+        let (context, cancel) = self.tctx.WithCancel();
+        let result = if self.conf.DumpService.is_empty() {
+            self.dump_sql_source(&mut metadata, &context, &cancel)
+        } else {
+            let source = kv_source::KvSource::prepare(self)?;
+            let writers = self.start_dump_writers(&context, || Ok(None))?;
+            Self::consume_dump_tasks(&self.metrics, writers, &context, &cancel, |tx| {
+                source.produce(self, &context, tx)
+            })
+        };
+        cancel.call();
+        result?;
+        metadata.recordFinishTime(SystemTime::now());
+        metadata.writeGlobalMetaData()
+    }
+
+    fn dump_sql_source(
+        &mut self,
+        metadata: &mut globalMetadata,
+        context: &tcontext::Context,
+        cancel: &tcontext::CancelFunc,
+    ) -> Result<()> {
         let db = self
             .db
             .as_ref()
@@ -134,7 +174,10 @@ impl Dumper {
         }
 
         let mut consistency = NewConsistencyController(&self.conf, &db)?;
-        consistency.Setup(&self.tctx)?;
+        if let Err(error) = consistency.Setup(context) {
+            let _ = consistency.TearDown();
+            return Err(error);
+        }
         if let Some(tables) = consistency.DumpingTables() {
             // Go shares *Config with the controller; publish its 1146-filtered set
             // before table counts, column projection, and task generation read it.
@@ -144,63 +187,106 @@ impl Dumper {
         }
         let result = (|| {
             let conn = createConnWithConsistency(&db, repeatable_read)?;
-            let mut metadata = newGlobalMetadata(
-                self.tctx.clone(),
-                self.ext_storage.clone(),
-                self.conf.Snapshot.clone(),
-            );
-            metadata.recordStartTime(SystemTime::now());
-            if let Err(err) = metadata.recordGlobalMetaData(&conn, &self.conf.ServerInfo, false) {
-                self.tctx.L().Warn(
-                    "get global metadata failed",
-                    [Field::string("error", err.msg)],
-                );
-            }
-            if self.conf.Consistency != ConsistencyTypeLock {
-                let mut conf = (*self.conf).clone_for_mutate();
-                prepareTableListToDumpInner(&self.tctx, &mut conf, &conn)?;
-                self.conf = Arc::new(conf);
-            }
-            self.totalTables.store(
-                calculateTableCount(&self.conf.Tables) as i64,
-                Ordering::SeqCst,
-            );
-
             let mut meta_conn = newBaseConn(
                 conn,
                 canRebuildConn(&self.conf.Consistency, self.conf.TransactionalConsistency),
                 None,
             );
-            if self.conf.SQL.is_empty() && !self.conf.columnFilter.Filters.is_empty() {
-                let mut conf = self.conf.clone_for_mutate();
-                if let Err(err) = prepareColumnProjection(&self.tctx, &mut conf, &mut meta_conn) {
-                    if let Some(conn) = meta_conn.DBConn.take() {
-                        let _ = conn.Close();
-                    }
-                    return Err(err);
+            let result = (|| {
+                let conn = meta_conn.DBConn.as_ref().unwrap();
+                if let Err(err) = metadata.recordGlobalMetaData(conn, &self.conf.ServerInfo, false)
+                {
+                    self.tctx.L().Warn(
+                        "get global metadata failed",
+                        [Field::string("error", err.msg)],
+                    );
                 }
-                self.conf = Arc::new(conf);
-            }
-            let mut progress = self.startLogProgress(&self.tctx);
-            let (tx, rx) = std::sync::mpsc::channel::<TaskEnum>();
-            let produce_result = self.dumpDatabases(&mut meta_conn, tx);
+                if self.conf.Consistency != ConsistencyTypeLock {
+                    let mut conf = self.conf.clone_for_mutate();
+                    prepareTableListToDumpInner(context, &mut conf, conn)?;
+                    self.conf = Arc::new(conf);
+                }
+                self.totalTables.store(
+                    calculateTableCount(&self.conf.Tables) as i64,
+                    Ordering::SeqCst,
+                );
+
+                let mut writers = self.start_dump_writers(context, || {
+                    createConnWithConsistency(&db, repeatable_read).map(Some)
+                })?;
+                let ready = (|| {
+                    if self.conf.TransactionalConsistency {
+                        consistency.TearDown()?;
+                    }
+                    if self.conf.PosAfterConnect
+                        && let Err(err) = metadata.recordGlobalMetaData(
+                            meta_conn.DBConn.as_ref().unwrap(),
+                            &self.conf.ServerInfo,
+                            true,
+                        )
+                    {
+                        self.tctx.L().Warn(
+                            "get global metadata (after connection pool established) failed",
+                            [Field::string("error", err.msg)],
+                        );
+                    }
+                    if self.conf.SQL.is_empty() && !self.conf.columnFilter.Filters.is_empty() {
+                        let mut conf = self.conf.clone_for_mutate();
+                        prepareColumnProjection(context, &mut conf, &mut meta_conn)?;
+                        self.conf = Arc::new(conf);
+                    }
+                    for writer in &mut writers {
+                        writer.conf = self.conf.clone();
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = ready {
+                    Self::close_dump_writers(&mut writers);
+                    return Err(error);
+                }
+                let metrics = self.metrics.clone();
+                Self::consume_dump_tasks(&metrics, writers, context, cancel, |tx| {
+                    self.dumpDatabases(&mut meta_conn, tx)
+                })
+            })();
             if let Some(conn) = meta_conn.DBConn.take() {
                 let _ = conn.Close();
             }
-            produce_result?;
-            self.metrics.progressReady.store(true, Ordering::SeqCst);
+            result
+        })();
+        if let Err(err) = consistency.TearDown() {
+            self.tctx.L().Warn(
+                "fail to tear down consistency controller",
+                [Field::string("error", err.msg)],
+            );
+        }
+        result
+    }
 
-            let store = self
-                .ext_storage
-                .clone()
-                .ok_or_else(|| errors_new("no storage"))?;
-            let wconn = db.Conn()?;
+    fn start_dump_writers(
+        &self,
+        context: &tcontext::Context,
+        mut new_connection: impl FnMut() -> Result<Option<Conn>>,
+    ) -> Result<Vec<Writer>> {
+        let store = self
+            .ext_storage
+            .clone()
+            .ok_or_else(|| errors_new("no storage"))?;
+        let mut writers = Vec::new();
+        for id in 0..self.conf.Threads.max(1) {
+            let connection = match new_connection() {
+                Ok(connection) => connection,
+                Err(error) => {
+                    Self::close_dump_writers(&mut writers);
+                    return Err(error);
+                }
+            };
             let mut writer = NewWriter(
-                self.tctx.clone(),
-                0,
+                context.clone(),
+                id as i64,
                 self.conf.clone(),
-                wconn,
-                store,
+                connection,
+                store.clone(),
                 Some(&self.metrics),
             );
             let table_metrics = self.metrics.clone();
@@ -215,24 +301,78 @@ impl Dumper {
                     chunk_metrics.completedChunks.fetch_add(1, Ordering::SeqCst);
                 }
             }));
-            while let Ok(mut task) = rx.recv() {
-                writer.handleTask(&mut task)?;
-                (writer.finish_task_callback)(&task);
-            }
-            progress.stop();
+            writers.push(writer);
+        }
+        Ok(writers)
+    }
+
+    fn close_dump_writers(writers: &mut [Writer]) {
+        for writer in writers {
             if let Some(conn) = writer.conn.take() {
                 let _ = conn.Close();
             }
-            metadata.recordFinishTime(SystemTime::now());
-            metadata.writeGlobalMetaData()
-        })();
-        if let Err(err) = consistency.TearDown() {
-            self.tctx.L().Warn(
-                "fail to tear down consistency controller",
-                [Field::string("error", err.msg)],
-            );
         }
-        result
+    }
+
+    fn consume_dump_tasks(
+        metrics: &metrics,
+        mut writers: Vec<Writer>,
+        context: &tcontext::Context,
+        cancel: &tcontext::CancelFunc,
+        produce: impl FnOnce(Sender<TaskEnum>) -> Result<()>,
+    ) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<TaskEnum>();
+        let rx = Mutex::new(rx);
+        let (produced, writer_error) = thread::scope(|scope| {
+            let workers: Vec<_> = writers
+                .iter_mut()
+                .map(|writer| {
+                    let rx = &rx;
+                    scope.spawn(move || {
+                        while !context.Done() {
+                            let next = rx.lock().unwrap().recv();
+                            let Ok(mut task) = next else { break };
+                            if context.Done() {
+                                break;
+                            }
+                            if let Err(error) = writer.handleTask(&mut task) {
+                                cancel.call();
+                                return Err(error);
+                            }
+                            (writer.finish_task_callback)(&task);
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            let produced = produce(tx);
+            if produced.is_ok() {
+                metrics.progressReady.store(true, Ordering::SeqCst);
+            } else {
+                cancel.call();
+            }
+            let mut writer_error = None;
+            for worker in workers {
+                if let Err(error) = worker.join().unwrap() {
+                    writer_error.get_or_insert(error);
+                }
+            }
+            (produced, writer_error)
+        });
+        Self::close_dump_writers(&mut writers);
+        if let Some(error) = writer_error
+            && produced
+                .as_ref()
+                .err()
+                .is_none_or(|err| err.msg.contains("context canceled"))
+        {
+            return Err(error);
+        }
+        produced?;
+        if context.Done() {
+            return Err(errors_new("context canceled"));
+        }
+        Ok(())
     }
 
     pub fn dumpDatabases(
@@ -439,6 +579,10 @@ pub fn createExternalStore(d: &mut Dumper) -> Result<()> {
     // 外部存储创建可能会回写配置中的 ExtStorage，因此这里要走可变副本。
     let mut conf = (*d.conf).clone_for_mutate();
     // createExternalStorage 自己负责缓存/复用已有存储对象。
+    if !d.conf.DumpService.is_empty() {
+        conf.StatusAddr = d.conf.StatusAddr.clone();
+        conf.BackendOptions = d.conf.BackendOptions.clone();
+    }
     let s = conf.createExternalStorage()?;
     d.ext_storage = Some(s);
     d.conf = Arc::new(conf);
@@ -767,8 +911,7 @@ pub fn parseClusterSSLFlags(ca: &str, cert: &str, key: &str) -> Result<(String, 
 }
 
 pub fn tidbResolveKeyspaceMetaForGC(d: &mut Dumper) -> Result<()> {
-    const QUERY: &str =
-        "SELECT KEYSPACE_NAME, KEYSPACE_ID FROM information_schema.KEYSPACE_META;";
+    const QUERY: &str = "SELECT KEYSPACE_NAME, KEYSPACE_ID FROM information_schema.KEYSPACE_META;";
     if d.conf.ServerInfo.ServerType != ServerType::ServerTypeTiDB {
         if !d.conf.PDAddr.is_empty() {
             return Err(errors_new("--pd only supports TiDB keyspace clusters"));
@@ -776,10 +919,9 @@ pub fn tidbResolveKeyspaceMetaForGC(d: &mut Dumper) -> Result<()> {
         return Ok(());
     }
 
-    let db = d
-        .db
-        .as_ref()
-        .ok_or_else(|| errors_new("db not open while resolving KEYSPACE_META"))?;
+    let db =
+        d.db.as_ref()
+            .ok_or_else(|| errors_new("db not open while resolving KEYSPACE_META"))?;
     let metadata = (|| -> Result<(String, String)> {
         let mut rows = db.Query(QUERY)?;
         if !rows.Next() {
@@ -831,8 +973,7 @@ pub fn tidbResolveKeyspaceMetaForGC(d: &mut Dumper) -> Result<()> {
 
 pub fn tidbSetPDClientForGC(d: &mut Dumper) -> Result<()> {
     d.tidb_use_keyspace_gc = false;
-    if d.conf.ServerInfo.ServerType != ServerType::ServerTypeTiDB
-        || d.tidb_keyspace_name.is_empty()
+    if d.conf.ServerInfo.ServerType != ServerType::ServerTypeTiDB || d.tidb_keyspace_name.is_empty()
     {
         return Ok(());
     }
@@ -840,10 +981,7 @@ pub fn tidbSetPDClientForGC(d: &mut Dumper) -> Result<()> {
         d.pd_client = None;
         d.tctx.L().Warn(
             "dumping a keyspace cluster but --pd is not specified; automatic GC pause is disabled",
-            [Field::string(
-                "keyspace-name",
-                d.tidb_keyspace_name.clone(),
-            )],
+            [Field::string("keyspace-name", d.tidb_keyspace_name.clone())],
         );
         return Ok(());
     }

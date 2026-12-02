@@ -152,6 +152,8 @@ pub struct Config {
     // PDAddr 在 premium keyspace 集群中可选；未设置时禁用自动 GC pause。
     // 下面 TLS 项只在已指定 PD 端点的 GC 控制场景使用。
     pub PDAddr: String,
+    /// Unix URL of the externally managed snapshot service.
+    pub DumpService: String,
     pub ClusterSSLCA: String,
     pub ClusterSSLCert: String,
     pub ClusterSSLKey: String,
@@ -242,6 +244,7 @@ pub fn DefaultConfig() -> Config {
         PromRegistry: NewDefaultRegistry(),
         TransactionalConsistency: true,
         PDAddr: String::new(),
+        DumpService: String::new(),
         ClusterSSLCA: String::new(),
         ClusterSSLCert: String::new(),
         ClusterSSLKey: String::new(),
@@ -326,6 +329,11 @@ impl Config {
         // 已有存储对象时直接复用，避免同一配置反复创建底层存储句柄。
         if let Some(s) = &self.ExtStorage {
             return Ok(s.clone());
+        }
+        if !self.DumpService.is_empty() {
+            let store = open_dump_service_storage(&self.OutputDirPath, &self.BackendOptions)?;
+            self.ExtStorage = Some(store.clone());
+            return Ok(store);
         }
         // 当前 arm64-safe 版本默认回落到内存/本地风格存储实现。
         let s = Arc::new(MemStorage::new(self.OutputDirPath.clone()));
@@ -413,6 +421,7 @@ impl Config {
             Net: self.Net.clone(),
             // PD / cluster TLS / parquet 参数都属于真正影响输出行为的配置，必须完整继承。
             PDAddr: self.PDAddr.clone(),
+            DumpService: self.DumpService.clone(),
             ClusterSSLCA: self.ClusterSSLCA.clone(),
             ClusterSSLCert: self.ClusterSSLCert.clone(),
             ClusterSSLKey: self.ClusterSSLKey.clone(),
@@ -579,6 +588,72 @@ pub fn validateSpecifiedSQL(conf: &Config) -> Result<()> {
     }
     Ok(())
 }
+
+pub const DumpServiceFlagHelp: &str = "Export using an external dump service at unix:///absolute/path.sock. Renders schema SQL with time_zone='+00:00', character_set_connection='utf8mb4', and character_set_results='utf8mb4'";
+
+pub fn validate_dump_service_flags(address: &str, changed: impl Fn(&str) -> bool) -> Result<()> {
+    if address.is_empty() && !changed("dump-service") {
+        return Ok(());
+    }
+    dumpservice_client::parse_socket_url(address)?;
+    for name in [
+        "snapshot",
+        "database",
+        "host",
+        "user",
+        "port",
+        "password",
+        "allow-cleartext-passwords",
+        "consistency",
+        "no-views",
+        "no-sequences",
+        "sort-by-pk",
+        "rows",
+        "where",
+        "sql",
+        "dump-empty-database",
+        "tidb-mem-quota-query",
+        "ca",
+        "cert",
+        "key",
+        "complete-insert",
+        "params",
+        "read-timeout",
+        "transactional-consistency",
+        "pd",
+        "cluster-tls-ca",
+        "cluster-tls-cert",
+        "cluster-tls-key",
+        "partitions",
+    ] {
+        if changed(name) {
+            return Err(errors_new(format!(
+                "--{name} cannot be combined with --dump-service"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_dump_service(conf: &Config) -> Result<()> {
+    if conf.DumpService.is_empty() {
+        return Ok(());
+    }
+    dumpservice_client::parse_socket_url(&conf.DumpService)?;
+    if !conf.Snapshot.is_empty() {
+        return Err(errors_new(
+            "--snapshot cannot be combined with --dump-service; the service owns the snapshot",
+        ));
+    }
+    if !conf.SQL.is_empty() || !conf.Where.is_empty() || conf.Rows != UnspecifiedSize {
+        return Err(errors_new(
+            "--dump-service cannot be combined with --sql, --where, or --rows",
+        ));
+    }
+    Ok(())
+}
+
+pub const SplitOutputTemplateError: &str = "--output-filename-template must include a standalone {{.Index}} outside conditional blocks (for example: '{{.DB}}.{{.Table}}.{{.Index}}') when split mode is enabled by --rows/-r, --filesize/-F, or --dump-service; otherwise chunk files may overwrite each other";
 
 pub fn adjustFileFormat(conf: &mut Config) -> Result<()> {
     // 先统一成小写，后面的分支只处理规范化后的值。
@@ -867,9 +942,13 @@ impl Config {
         flags.String("read-timeout", "0s", "");
         // session params 在简化版里暂未真正展开，但仍保留入口。
         flags.String("params", "", "");
+        flags.String("dump-service", "", DumpServiceFlagHelp);
     }
 
     pub fn ParseFromFlags(&mut self, flags: &FlagSet) -> Result<()> {
+        let address = flags.GetString("dump-service");
+        validate_dump_service_flags(&address, |name| flags.Changed(name))?;
+        self.DumpService = address;
         // 第一阶段：把扁平 flag 值逐项拷回 Config。
         self.Databases = flags.GetStringSlice("database");
         self.Host = flags.GetString("host");
@@ -945,7 +1024,9 @@ impl Config {
             output_filename_format = DefaultAnonymousOutputFileTemplateText.to_string();
         }
         let tmpl = ParseOutputFileTemplate(&output_filename_format)?;
-        let output_split = self.Rows != UnspecifiedSize || self.FileSize != UnspecifiedSize;
+        let output_split = self.Rows != UnspecifiedSize
+            || self.FileSize != UnspecifiedSize
+            || !self.DumpService.is_empty();
         // rows 和 filesize 任一生效，都意味着一个逻辑表可能写出多个物理文件。
         // split 模式必须强制检查模板是否含有可落地的 Index 占位符。
         if flags.Changed("output-filename-template")
@@ -953,9 +1034,7 @@ impl Config {
             && !outputTemplateUsesIndex(&tmpl, "data")
         {
             // 这里直接在配置阶段报错，比真正写文件时发现覆盖风险更安全。
-            return Err(errors_new(
-                "--output-filename-template must include a standalone {{.Index}} outside conditional blocks (for example: '{{.DB}}.{{.Table}}.{{.Index}}') when split mode is enabled by --rows/-r or --filesize/-F; otherwise chunk files may overwrite each other",
-            ));
+            return Err(errors_new(SplitOutputTemplateError));
         }
         self.OutputFileTemplate = tmpl;
         self.CompressType = parseCompressType(&flags.GetString("compress"))?;

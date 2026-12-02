@@ -2572,10 +2572,39 @@ impl ConcreteSession {
         &self,
         statement: &ast::ShowStmt,
     ) -> SessionResult<ConcreteRecordSet> {
-        let (_, table_name, table) = self.show_table_info(statement)?;
+        let (database, table_name, table) = self.show_table_info(statement)?;
         let ansi_quotes = astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
             .map_err(|error| session_error("parse sql_mode", error))?
             .HasANSIQuotesMode();
+        let auto_increment = table.GetAutoIncrementColInfo().and_then(|_| {
+            let base = self
+                .domain
+                .stats_auto_id_base(table.ID, 0)
+                .unwrap_or_else(|| u64::try_from(table.AutoIncID).unwrap_or_default());
+            (base > 0).then_some(base)
+        });
+        let auto_random = (table.AutoRandID > 0).then_some(table.AutoRandID);
+        let create = Self::render_show_create_table(
+            &database,
+            &table,
+            ansi_quotes,
+            auto_increment,
+            auto_random,
+        )?;
+        Ok(ConcreteRecordSet::new(
+            vec!["Table".to_owned(), "Create Table".to_owned()],
+            vec![vec![table_name, create]],
+        ))
+    }
+
+    /// Render table metadata using SHOW CREATE settings and the source allocator values.
+    pub fn render_show_create_table(
+        database: &str,
+        table: &astersql_meta_model::TableInfo,
+        ansi_quotes: bool,
+        auto_increment: Option<u64>,
+        auto_random: Option<i64>,
+    ) -> SessionResult<String> {
         let mut definitions = Vec::new();
         for column in table.Columns.iter().filter(|column| !column.Hidden) {
             let mut definition = format!(
@@ -2586,7 +2615,17 @@ impl ConcreteSession {
             if astersql_parser_mysql::r#type::HasNotNullFlag(column.GetFlag()) {
                 definition.push_str(" NOT NULL");
             }
-            if column.DefaultIsExpr {
+            if column.IsGenerated() {
+                definition.push_str(&format!(
+                    " GENERATED ALWAYS AS ({}) {}",
+                    column.GeneratedExprString,
+                    if column.GeneratedStored {
+                        "STORED"
+                    } else {
+                        "VIRTUAL"
+                    },
+                ));
+            } else if column.DefaultIsExpr {
                 if let Some(astersql_meta_model::DefaultValue::String(value)) =
                     column.GetDefaultValue()
                 {
@@ -2668,6 +2707,46 @@ impl ConcreteSession {
             };
             definitions.push(definition);
         }
+        let database = database.to_lowercase();
+        let identifiers = |names: &[ast::CIStr]| {
+            names
+                .iter()
+                .map(|name| quote_show_identifier(&name.O, ansi_quotes))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for fk in &table.ForeignKeys {
+            let ref_table = quote_show_identifier(&fk.RefTable.O, ansi_quotes);
+            let parent = if fk.RefSchema.L.is_empty() || fk.RefSchema.L == database {
+                ref_table
+            } else {
+                format!(
+                    "{}.{ref_table}",
+                    quote_show_identifier(&fk.RefSchema.O, ansi_quotes)
+                )
+            };
+            let mut definition = format!(
+                "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {parent} ({})",
+                quote_show_identifier(&fk.Name.O, ansi_quotes),
+                identifiers(&fk.Cols),
+                identifiers(&fk.RefCols),
+            );
+            for (event, action) in [("DELETE", fk.OnDelete), ("UPDATE", fk.OnUpdate)] {
+                let option = match action {
+                    1 => "RESTRICT",
+                    2 => "CASCADE",
+                    3 => "SET NULL",
+                    4 => "NO ACTION",
+                    5 => "SET DEFAULT",
+                    _ => continue,
+                };
+                definition.push_str(&format!(" ON {event} {option}"));
+            }
+            if fk.Version < astersql_meta_model::group_1::FKVersion1 {
+                definition.push_str(" /* FOREIGN KEY INVALID */");
+            }
+            definitions.push(definition);
+        }
         let charset = if table.Charset.is_empty() {
             "utf8mb4"
         } else {
@@ -2686,7 +2765,7 @@ impl ConcreteSession {
         let storage_option = if table.EngineAttribute.is_empty() {
             String::new()
         } else {
-            match astersql_ddl::storage_class::GetSimpleTableStorageClassForShowCreate(&table)
+            match astersql_ddl::storage_class::GetSimpleTableStorageClassForShowCreate(table)
                 .map_err(SessionError::new)?
             {
                 Some(tier) => format!(" STORAGE_CLASS='{tier}'"),
@@ -2709,20 +2788,11 @@ impl ConcreteSession {
             charset,
             collate
         );
-        if table.GetAutoIncrementColInfo().is_some() {
-            let base = self
-                .domain
-                .stats_auto_id_base(table.ID, 0)
-                .unwrap_or_else(|| u64::try_from(table.AutoIncID).unwrap_or_default());
-            if base > 0 {
-                create.push_str(&format!(" AUTO_INCREMENT={base}"));
-            }
+        if let Some(base) = auto_increment {
+            create.push_str(&format!(" AUTO_INCREMENT={base}"));
         }
-        if table.AutoRandID > 0 {
-            create.push_str(&format!(
-                " /*T![auto_rand_base] AUTO_RANDOM_BASE={} */",
-                table.AutoRandID
-            ));
+        if let Some(base) = auto_random {
+            create.push_str(&format!(" /*T![auto_rand_base] AUTO_RANDOM_BASE={base} */"));
         }
         if table.ShardRowIDBits != 0 {
             create.push_str(&format!(" /*T! SHARD_ROW_ID_BITS={}", table.ShardRowIDBits));
@@ -2855,11 +2925,8 @@ impl ConcreteSession {
         }
         // CREATE TABLE grammar places split policies after PARTITION BY. Keep
         // this append after partition restoration so the output round-trips.
-        append_show_create_region_split_policies(&mut create, &table, ansi_quotes);
-        Ok(ConcreteRecordSet::new(
-            vec!["Table".to_owned(), "Create Table".to_owned()],
-            vec![vec![table_name, create]],
-        ))
+        append_show_create_region_split_policies(&mut create, table, ansi_quotes);
+        Ok(create)
     }
 
     pub(super) fn execute_show_index(

@@ -15,6 +15,8 @@
 
 ## 主要符号
 
+`ServerType::DumpService` 表示外部 KV 快照服务，枚举值为 4，展示名为 `DumpService`。通配项 `All` 顺延为 5。
+
 - `CURRENT_BACKUP_SUPPORT_TABLE_INFO_VERSION: u16 = 5`：BR 当前支持的 TableInfo 版本上限；`version_test.rs::test_ensure_support_version` 还会读取 `pkg/meta/model/table.rs`，交叉核对 `TableInfoVersion5` 和最新别名。
 - `StoreLabel`、`Store`：`metapb.StoreLabel` / `metapb.Store` 的最小替身，只保留引擎识别、地址和版本检查所需字段。`Store::{GetId, GetAddress, GetPeerAddress, GetVersion}` 保持 Go getter 风格。
 - `PdClient: Send + Sync`：只要求 `GetAllStores(exclude_tombstone)`；`CheckClusterVersion` 固定传 `true`。`QueryExecutor: Send + Sync`：只要求按 SQL 返回单行字符串。

@@ -1017,3 +1017,52 @@ fn storage_class_alter_options_rebuild_and_reject_conflicts() {
         "STANDARD"
     );
 }
+
+#[test]
+fn test_check_table_info_commit_39a43d9() {
+    use std::sync::{Arc, Mutex};
+    struct Renderer {
+        table: Option<model::TableInfo>,
+        schemas: Arc<Mutex<Vec<String>>>,
+    }
+    impl DdlExecutor for Renderer {
+        fn Execute(&mut self, command: DdlCommand) -> Result<(), Error> {
+            if let DdlCommand::CreateTable(spec) = command {
+                self.table = Some(spec.table);
+            }
+            Ok(())
+        }
+        fn TableByName(
+            &self,
+            _: &ast::CIStr,
+            _: &ast::CIStr,
+        ) -> Result<Option<model::TableInfo>, Error> {
+            Ok(self.table.clone())
+        }
+        fn ConstructResultOfShowCreateTable(
+            &self,
+            schema: &ast::CIStr,
+            info: &model::TableInfo,
+        ) -> Result<String, Error> {
+            self.schemas.lock().unwrap().push(schema.O.clone());
+            Ok(format!("CREATE TABLE `{}` ()", info.Name.O))
+        }
+    }
+    let schemas = Arc::new(Mutex::new(Vec::new()));
+    let mut checker = NewChecker(
+        Box::new(Renderer {
+            table: None,
+            schemas: schemas.clone(),
+        }),
+        0,
+    );
+    checker.CreateTestDB();
+    checker
+        .CreateTable(CreateTableSpec {
+            schema: name("test"),
+            table: table("child", vec![column("parent_id")]),
+            if_not_exists: false,
+        })
+        .unwrap();
+    assert_eq!(*schemas.lock().unwrap(), ["test", "test"]);
+}

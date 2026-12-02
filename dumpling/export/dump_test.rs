@@ -1678,3 +1678,76 @@ fn lock_retry_filters_dump_tables() {
         dumper.Close().unwrap();
     }
 }
+
+#[test]
+fn TestSQLWriterReadinessOrdering() {
+    let mut conf = default_config_for_test();
+    conf.SQL = "SELECT 7".into();
+    conf.FileType = FileFormatCSVString.into();
+    conf.Consistency = ConsistencyTypeFlush.into();
+    conf.ServerInfo.ServerType = ServerType::ServerTypeMySQL;
+    conf.PosAfterConnect = true;
+    conf.Threads = 2;
+    let mut dumper = make_dumper(conf);
+    let store = Arc::new(MemStorage::new("memory"));
+    dumper.ext_storage = Some(store.clone());
+    let db = dumper.db.as_ref().unwrap().clone();
+    for position in ["100", "200"] {
+        db.seed_query(
+            "SHOW MASTER STATUS",
+            vec![
+                "File".into(),
+                "Position".into(),
+                "Binlog_Do_DB".into(),
+                "Binlog_Ignore_DB".into(),
+            ],
+            vec![vec![
+                Some(b"mysql-bin.000001".to_vec()),
+                Some(position.as_bytes().to_vec()),
+                Some(vec![]),
+                Some(vec![]),
+            ]],
+        );
+    }
+    db.seed_query(
+        "EXPLAIN SELECT 7",
+        vec!["rows".into()],
+        vec![vec![Some(b"1".to_vec())]],
+    );
+    db.seed_query(
+        "SELECT 7",
+        vec!["value".into()],
+        vec![vec![Some(b"7".to_vec())]],
+    );
+    dumper.Dump().unwrap();
+    let activity = db.activity.lock().unwrap();
+    let unlock = activity
+        .iter()
+        .position(|(_, sql)| sql == "UNLOCK TABLES")
+        .unwrap();
+    let transactions = activity[..unlock]
+        .iter()
+        .filter(|(_, sql)| sql.starts_with("START TRANSACTION"))
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    assert_eq!(transactions, [2, 3, 4]);
+    let snapshot_reads = activity
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, sql))| sql == "SHOW MASTER STATUS")
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    assert!(snapshot_reads[0] < unlock && unlock < snapshot_reads[1]);
+    let finish = String::from_utf8(store.ReadFile(metadataFileName).unwrap()).unwrap();
+    assert!(
+        finish.contains("Pos: 100") && finish.contains("Pos: 200"),
+        "{finish}"
+    );
+    assert!(
+        finish.contains("AFTER CONNECTION POOL ESTABLISHED"),
+        "{finish}"
+    );
+    assert_eq!(dumper.metrics.completedChunks.load(Ordering::SeqCst), 1);
+    assert_eq!(dumper.GetStatus().FinishedRows, 1.0);
+    assert_eq!(dumper.GetStatus().ProgressPercent, Some(100.0));
+}

@@ -10,6 +10,8 @@ export crate 的历史 SQL、MySQL、存储、HTTP、指标及 PD 替身集合�
 
 ## 主要符号
 
+`ServerTypeDumpService` 标识服务来源。服务模式的存储适配器接通对象存储工厂和 Dumpling 同步 writer 接口，并在最后一个所有者释放后关闭存储句柄。
+
 MysqlConfig 保存连接参数，TLS 与 AllowFallbackToPlaintext 承载 MySQL TLS 策略；DB、Conn、Rows 与 PDClient 提供现有内存行为。
 
 ## 执行流程

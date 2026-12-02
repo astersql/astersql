@@ -66,6 +66,8 @@ RustCodeGraph 已完整索引目标文件并报告它含 46 个符号；文件�
 
 ## 错误处理与边界
 
+MySQL schema 投影遇到 PostgreSQL 专用 identity 列选项时返回显式错误。
+
 - AST 必需子节点缺失会返回可诊断错误：默认/注释/on-update/generated/check 表达式、inline foreign key reference、索引列、TTL column/value/unit 等均不会被空字符串替代。
 - `column_option(CO::Fulltext)` 明确报 `TiDB Parser ignore the ColumnOptionFulltext type now`；`table_option` 的兜底分支对未支持 variant 返回 `invalid TableOption`。这保证新 AST variant 不会在投影 schema 中静默消失。
 - `RowFormat` 把 `UintValue - 1` 映射到固定列表；0 或超范围值返回错误。相反，`time_unit(Invalid)` 返回空字符串，但要求单位的 TTL 路径先检查 `Option` 存在，partition interval 则有意识地允许 invalid 表示“不输出单位”。

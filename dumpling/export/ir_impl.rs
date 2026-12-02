@@ -314,6 +314,7 @@ impl TableDataIR for tableData {
 }
 
 // tableMeta 汇总 writer 生成表 schema/data 文件所需的全部静态元信息。
+#[derive(Clone)]
 pub struct tableMeta {
     pub database: String,
     pub table: String,
@@ -492,7 +493,9 @@ pub fn getSpecialComments(server_type: ServerType) -> Vec<String> {
     // 未知数据库类型则保持空集合，让 writer 不输出额外方言前置语句。
     // 这些语句通常会写在导出文件最前面，用来降低导入时的兼容性问题。
     match server_type {
-        ServerType::ServerTypeMySQL | ServerType::ServerTypeTiDB => vec![
+        ServerType::ServerTypeMySQL
+        | ServerType::ServerTypeTiDB
+        | ServerType::ServerTypeDumpService => vec![
             // 先关闭外键检查，再强制 names binary，贴近上游默认导出习惯。
             "/*!40014 SET FOREIGN_KEY_CHECKS=0*/;".into(),
             "/*!40101 SET NAMES binary*/;".into(),

@@ -14,6 +14,8 @@
 
 ## 主要符号
 
+`ConstructResultOfShowCreateTable` 接收拥有表的数据库名称，并传给 formatter。库上下文可用于决定外键中的库名前缀。
+
 - `ShowStmtType` 是语句级枚举；`ShowOperation` 是面向运行时 `FetchRows` 的取数操作码。两者不是一一机械映射：例如 `MasterStatus | BinlogStatus` 共用 `MasterStatus`，`Errors` 由 `fetchShowWarnings(true)` 映射（`show.rs:60-121, 169-226, 623-690`）。
 - `ShowValue` 是中间单元格类型，`appendRowToChunk` 把 Null/有符号整数/无符号整数/浮点/字符串/字节映射到 Chunk 列（`show.rs:37-57, 1554-1574`）。
 - `ShowRequest` 是 `ShowExec` 公开参数的快照，交给 runtime 时避免暴露可变结果缓存和游标（`show.rs:145-167, 568-591`）。

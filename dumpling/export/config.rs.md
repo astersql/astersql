@@ -8,6 +8,8 @@
 
 ## 核心职责
 
+`DumpService` 保存外部服务 Unix URL。两套 flag parser 共用冲突校验；程序化配置额外拒绝 snapshot、SQL、where 和 rows。服务模式的本地输出经实际对象存储后端打开。
+
 1. 定义输出兼容模型：`CSVDialect`、`BinaryFormat` 与 `DialectBinaryFormatMap` 决定不同 CSV 目标如何表示二进制列。
 2. 定义总配置状态：`Security` 保存 TLS 路径和证书字节，`Config` 聚合连接、筛选、输出、模板、监控、存储、PD/GC、Parquet 等选项。
 3. 提供默认值与可变副本：`DefaultConfig` 生成基线；`Config::clone_for_mutate` 复制静态/共享状态，同时刻意清空 `StatusAddr`、重置 `Labels`，供 `Arc<Config>` 场景下安全地产生新配置。

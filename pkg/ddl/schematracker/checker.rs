@@ -81,7 +81,11 @@ pub trait DdlExecutor: Send {
         Err(Error::Unsupported("ConstructResultOfShowCreateDatabase"))
     }
     /// 按真实执行器的 SHOW CREATE 规则渲染表元数据。
-    fn ConstructResultOfShowCreateTable(&self, _info: &model::TableInfo) -> Result<String, Error> {
+    fn ConstructResultOfShowCreateTable(
+        &self,
+        _schema: &ast::CIStr,
+        _info: &model::TableInfo,
+    ) -> Result<String, Error> {
         Err(Error::Unsupported("ConstructResultOfShowCreateTable"))
     }
     /// 会话启用 shard/pre-split 选项时忽略对应 SHOW CREATE 注释。
@@ -193,10 +197,12 @@ impl Checker {
             (Some(_), None) => Err(metadata_presence_mismatch("table", &name, true)),
             (None, Some(_)) => Err(metadata_presence_mismatch("table", &name, false)),
             (Some(real), Some(tracked)) => {
-                let real = self.realExecutor.ConstructResultOfShowCreateTable(real)?;
+                let real = self
+                    .realExecutor
+                    .ConstructResultOfShowCreateTable(schema, real)?;
                 let tracked = self
                     .realExecutor
-                    .ConstructResultOfShowCreateTable(tracked)?;
+                    .ConstructResultOfShowCreateTable(schema, tracked)?;
                 let real = normalize_show_create_table(
                     real,
                     self.realExecutor.IgnoreShardRowIdAndPreSplitComments(),

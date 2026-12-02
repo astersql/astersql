@@ -38,7 +38,11 @@ pub trait BrieDDLContext {
     /// 渲染 CREATE DATABASE 语句。
     fn render_create_database(&mut self, database: &Self::Database) -> Result<String, Self::Error>;
     /// 渲染 CREATE TABLE 语句。
-    fn render_create_table(&mut self, table: &Self::Table) -> Result<String, Self::Error>;
+    fn render_create_table(
+        &mut self,
+        database: &str,
+        table: &Self::Table,
+    ) -> Result<String, Self::Error>;
     /// 确保库带有默认字符集。
     fn ensure_default_charset(&mut self, database: &mut Self::Database);
     /// 当前会话 query string。
@@ -105,12 +109,13 @@ pub fn BRIECreateDatabase<C: BrieDDLContext>(
 /// 生成带 BR 注释前缀的 CREATE TABLE 语句文本。
 pub fn showRestoredCreateTable<C: BrieDDLContext>(
     context: &mut C,
+    database: &str,
     table: &C::Table,
     br_comment: &str,
 ) -> Result<String, C::Error> {
     let mut result = String::with_capacity(defaultCapOfCreateTable);
     result.push_str(br_comment);
-    result.push_str(&context.render_create_table(table)?);
+    result.push_str(&context.render_create_table(database, table)?);
     Ok(result)
 }
 
@@ -122,7 +127,7 @@ pub fn BRIECreateTable<C: BrieDDLContext>(
     br_comment: &str,
     options: &[C::CreateTableOption],
 ) -> Result<(), C::Error> {
-    let query = showRestoredCreateTable(context, table, br_comment)?;
+    let query = showRestoredCreateTable(context, schema, table, br_comment)?;
     let previous_query = context.query_string();
     // 建表期间关闭外键检查，结束后恢复
     let previous_foreign_key_checks = context.foreign_key_checks();
@@ -151,7 +156,9 @@ pub fn BRIECreateTables<C: BrieDDLContext>(
         for (database, tables) in cloned_tables {
             let mut queries = Vec::with_capacity(tables.len());
             for table in tables {
-                queries.push(showRestoredCreateTable(context, table, br_comment)?);
+                queries.push(showRestoredCreateTable(
+                    context, database, table, br_comment,
+                )?);
             }
             splitBatchCreateTable(context, database, tables, &queries, options)?;
         }

@@ -16,6 +16,8 @@
 
 ## 主要符号
 
+`TableDataIR::StartWithoutConn` 为服务数据提供无 SQL 连接的起点。默认实现返回连接关闭错误，保留原有 SQL 来源对连接的要求。
+
 - `TableDataIR: Send`：可跨线程转移的表数据源协议。`Start` 用上下文和连接建立运行态；`Rows` 按值交出 `Box<dyn SQLRowIter>`；`Close` 回收仍由数据源持有的资源；`RawRows` 仅在需要直接检查底层结果集时返回可变借用。主要实现是 `ir_impl.rs` 的 `tableData` 和 `multiQueriesChunk`，测试替身见 `util_for_test.rs::mockTableIR`。
 - `TableMeta: Send + Sync`：可在线程间共享的只读表元信息协议。公开 getter 覆盖库表名、列数、列名/类型、SELECT 字段、建表/建视图 SQL、平均行长、隐式 row ID 和 Parquet 所需 `ColumnInfos`。内部兼容方法 `sourceColumnNames`、`sourceColumnTypes` 默认回退到导出列，允许实现覆盖原始列投影；`ir_impl.rs::tableMeta` 会覆盖二者。
 - `SQLRowIter: Send`：结果集游标协议。约定 `HasNext` 只观察状态，`Decode` 解码当前行，`Next` 才推进，`Error` 返回延迟错误，`Close` 释放游标。主要实现是 `ir_impl.rs::rowIter` 和 `multiQueriesChunkIter`。

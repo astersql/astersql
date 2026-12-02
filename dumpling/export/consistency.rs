@@ -38,17 +38,15 @@ pub fn NewConsistencyController(
     conf: &Config,
     session: &DB,
 ) -> Result<Box<dyn ConsistencyController>> {
-    // 控制器统一持有独立连接，避免和普通导出查询共用一个会话。
-    // 这样 teardown 时也能独立解锁/关闭，不会误伤导出主连接。
-    let conn = session.Conn()?;
+    // Only lock-based controllers acquire and close a dedicated connection.
     match conf.Consistency.as_str() {
         // flush 模式依赖全局读锁，只适合非 TiDB 数据库。
         ConsistencyTypeFlush => Ok(Box::new(ConsistencyFlushTableWithReadLock {
             server_type: conf.ServerInfo.ServerType,
-            conn: Some(conn),
+            conn: Some(session.Conn()?),
         })),
         ConsistencyTypeLock => Ok(Box::new(ConsistencyLockDumpingTables {
-            conn: Some(conn),
+            conn: Some(session.Conn()?),
             empty_lock_sql: false,
             specified_tables: conf.SpecifiedTables,
             server_type: conf.ServerInfo.ServerType,
