@@ -59,6 +59,9 @@ pub struct PgService {
     workers: Mutex<Vec<JoinHandle<()>>>,
     sockets: Mutex<HashMap<u64, PgShutdown>>,
     active: Mutex<HashMap<u32, Active>>,
+    #[cfg(test)]
+    pub(crate) scram_signature_probe:
+        Mutex<Option<crate::pg_client_integration_test::ScramSignatureProbe>>,
 }
 impl PgService {
     #[cfg(test)]
@@ -501,6 +504,11 @@ impl PgService {
                 }
             }
             if let Some(message) = scram_final {
+                #[cfg(test)]
+                let message = match self.scram_signature_probe.lock().unwrap().as_mut() {
+                    Some(probe) => probe.final_message(message),
+                    None => message,
+                };
                 write_authentication(socket, 12, message.as_bytes())?;
             }
             write_authentication(socket, 0, b"")?;
@@ -537,6 +545,10 @@ impl PgService {
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
                     Err(e) => return Err(e),
                 };
+                #[cfg(test)]
+                if let Some(probe) = self.scram_signature_probe.lock().unwrap().as_mut() {
+                    probe.frontend_message(tag);
+                }
                 if tag == b'X' && body.is_empty() {
                     return Ok(true);
                 }

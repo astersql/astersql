@@ -219,6 +219,12 @@ AUTH_STEPS = [
     ("F", "SASLResponse"),
 ]
 SSL_START = [("F", "SSLRequest"), ("B", "SSLResponse"), ("F", "StartupMessage")]
+SCRAM_FINAL = SSL_START + AUTH_STEPS + [("B", "AuthenticationSASLFinal")]
+SIGNATURE_ERRORS = {
+    "wrong-value": (b"incorrect server signature", "incorrect signature"),
+    "wrong-length": (b"malformed SCRAM message (invalid server signature)", "invalid signature format"),
+    "invalid-base64": (b"malformed SCRAM message (invalid server signature)", "invalid signature format"),
+}
 QUERY_STEPS = [
     ("F", "Query"), ("B", "RowDescription"), ("B", "DataRow"),
     ("B", "CommandComplete"), ("B", "ReadyForQuery"),
@@ -311,9 +317,18 @@ def query_row(conn, sql, length):
         clear(result)
 
 
-def inspect_scram(side, protocol, case, user, options):
+def inspect_scram(side, protocol, case, user, options, hold_open=False):
     with traced_connection(options) as (conn, snapshot):
-        if case == "wrong-password" or (case == "binding-required" and side == "target"):
+        if case in SIGNATURE_ERRORS:
+            assert status(conn) == 1, "libpq accepted an invalid server signature"
+            assert transaction_status(conn) == 4, "rejected connection became usable"
+            messages = snapshot()
+            order = [(peer, msg) for peer, msg, _ in messages]
+            assert order == SCRAM_FINAL, f"unexpected TLS/SCRAM rejection order: {order}"
+            expected, category = SIGNATURE_ERRORS[case]
+            assert expected in error(conn), "libpq did not report the expected signature error"
+            result = f"verify-full, {category}, SQLSTATE=N/A (client rejection), no ready/query"
+        elif case == "wrong-password" or (case == "binding-required" and side == "target"):
             assert status(conn) == 1, "libpq accepted a rejected login"
             messages = snapshot()
             if case == "wrong-password":
@@ -353,7 +368,7 @@ def inspect_scram(side, protocol, case, user, options):
             order = [(peer, msg) for peer, msg, _ in messages]
             # libpq 18 does not print AuthenticationOk; successful PQconnectPoll
             # requires accepting that message before processing ReadyForQuery.
-            prefix = SSL_START + AUTH_STEPS + [("B", "AuthenticationSASLFinal")]
+            prefix = SCRAM_FINAL
             assert order[:len(prefix)] == prefix, f"unexpected TLS/SCRAM message order: {order}"
             assert order[-12:] == [
                 ("B", "BackendKeyData"), ("B", "ReadyForQuery"),
@@ -373,7 +388,7 @@ def inspect_scram(side, protocol, case, user, options):
         assert messages[1][2].strip() == b"S", "server did not accept SSLRequest"
         sequence = ">".join(msg for _, msg, _ in messages)
         print(f"libpq {version()} {side} protocol {protocol} {case}: {result}; {sequence}", flush=True)
-        if side == "target":
+        if hold_open:
             # Keep each successful PG session alive while Rust reads on the same Server's MySQL connection.
             sys.stdin.readline()
 
@@ -453,19 +468,29 @@ def reference_scram():
     print("reference temporary database and role removed", flush=True)
 
 
+def target_scram_options(protocol, case, port, ca, user, database):
+    password = SCRAM_FIXTURE_PASSWORD + "0" if case == "wrong-password" else SCRAM_FIXTURE_PASSWORD
+    location = [("host", "localhost"), ("hostaddr", "127.0.0.1"), ("port", port), ("sslrootcert", ca)]
+    return location + scram_options(protocol, case, user, database, password)
+
+
 def scram_main(args):
     if args == ["reference"]:
         reference_scram()
         return
     side, protocol, case, port, ca, user, database = args
     assert side == "target"
-    password = SCRAM_FIXTURE_PASSWORD + "0" if case == "wrong-password" else SCRAM_FIXTURE_PASSWORD
-    location = [("host", "localhost"), ("hostaddr", "127.0.0.1"), ("port", port), ("sslrootcert", ca)]
-    inspect_scram(side, protocol, case, user, location + scram_options(
-        protocol, case, user, database, password,
+    inspect_scram(side, protocol, case, user, target_scram_options(
+        protocol, case, port, ca, user, database,
+    ), hold_open=True)
+
+
+def signature_main(args):
+    protocol, case, port, ca, user, database = args
+    assert case in SIGNATURE_ERRORS or case == "recovery"
+    inspect_scram("target", protocol, case, user, target_scram_options(
+        protocol, case, port, ca, user, database,
     ))
-
-
 
 def interrupted(_signum, _frame):
     raise AssertionError("libpq probe interrupted or timed out")
@@ -481,6 +506,16 @@ def main():
             scram_main(sys.argv[2:])
         except AssertionError as failure:
             sys.exit(str(failure) or "libpq SCRAM assertion failed")
+        finally:
+            signal.alarm(0)
+        return
+    if sys.argv[1] == "signature":
+        # The OS must terminate the process even if libpq blocks inside PQexec.
+        signal.alarm(20)
+        try:
+            signature_main(sys.argv[2:])
+        except AssertionError as failure:
+            sys.exit(str(failure) or "libpq signature assertion failed")
         finally:
             signal.alarm(0)
         return

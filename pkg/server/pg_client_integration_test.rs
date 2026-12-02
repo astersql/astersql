@@ -1,6 +1,9 @@
 // Copyright 2026 AsterSQL.
 //! Real external libpq client regression. Install libpq 18 and Python 3;
 //! PG_LIBPQ_LIBRARY selects the system library. No protocol code is reimplemented.
+use crate::pg_tls_test::{
+    CertificateDirectory, ObservedConnectionDomain, ObservedDriver, RunningServer,
+};
 use crate::runtime::{BootstrapAuthMode, CanonicalConnectionDomain, ConcreteSessionDriver};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -23,32 +26,34 @@ fn pg_introspection_clients_mysql_only() {
     run_clients(false);
 }
 
-#[test]
-fn pg15_libpq_scram() {
-    use crate::pg_tls_test::{
-        CertificateDirectory, ObservedConnectionDomain, ObservedDriver, listener_config,
-        start_server_with_runtime,
-    };
+const SCRAM_READER: &str = "scram_reader";
+const SCRAM_DATABASE: &str = "scram_libpq";
+const SECURITY_PROBE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pg_security_libpq.py");
+
+struct ScramFixture {
+    server: RunningServer,
+    driver: Arc<ObservedDriver>,
+    ids: Arc<ObservedConnectionDomain>,
+    certificates: CertificateDirectory,
+}
+
+fn scram_fixture(mysql_probe: bool) -> ScramFixture {
+    use crate::pg_tls_test::{listener_config, start_server_with_runtime};
     use astersql_parser_ast::SqlDialect;
     use astersql_session::runtime::{
         ConcreteSession, CreateAnalyzeSession, PgDatabaseCommand, PgSchemaCommand,
     };
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Stdio};
-    use std::time::Instant;
-
-    const READER: &str = "scram_reader";
-    const DATABASE: &str = "scram_libpq";
-    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pg_security_libpq.py");
 
     let (kernel, native) = CreateAnalyzeSession().unwrap();
-    crate::pg_conn_test::import_scram_user(&native, READER);
-    native
-        .execute("CREATE TABLE test.scram_mysql_probe (id INT)")
-        .unwrap();
-    native
-        .execute("INSERT INTO test.scram_mysql_probe VALUES (31)")
-        .unwrap();
+    crate::pg_conn_test::import_scram_user(&native, SCRAM_READER);
+    if mysql_probe {
+        native
+            .execute("CREATE TABLE test.scram_mysql_probe (id INT)")
+            .unwrap();
+        native
+            .execute("INSERT INTO test.scram_mysql_probe VALUES (31)")
+            .unwrap();
+    }
     let mut owner = ConcreteSession::new_with_dialect(kernel.clone(), SqlDialect::PostgreSQL);
     owner.SetAuthenticatedUser("root".into(), true);
     owner.execute("CREATE DATABASE scram_libpq").unwrap();
@@ -63,10 +68,10 @@ fn pg15_libpq_scram() {
         .execute("CREATE TABLE auth_probe (id integer)")
         .unwrap();
     owner.execute("INSERT INTO auth_probe VALUES (1)").unwrap();
-    for (role, public, grant) in [("PUBLIC", true, false), (READER, false, true)] {
+    for (role, public, grant) in [("PUBLIC", true, false), (SCRAM_READER, false, true)] {
         owner
             .pg_database_facts(Some(&PgDatabaseCommand::Privileges {
-                database: DATABASE.into(),
+                database: SCRAM_DATABASE.into(),
                 role: role.into(),
                 public,
                 privileges: "CONNECT".into(),
@@ -93,7 +98,7 @@ fn pg15_libpq_scram() {
             columns: Vec::new(),
             schema: Some("public".into()),
             table: "auth_probe".into(),
-            grantee: READER.into(),
+            grantee: SCRAM_READER.into(),
             public: false,
             privileges: "SELECT".into(),
             grant: true,
@@ -120,6 +125,32 @@ fn pg15_libpq_scram() {
         CanonicalConnectionDomain::new(kernel),
     )));
     let server = start_server_with_runtime(config, driver.clone(), ids.clone());
+    ScramFixture {
+        server,
+        driver,
+        ids,
+        certificates,
+    }
+}
+
+fn security_probe() -> Command {
+    let mut command = Command::new("python3");
+    command.args(["-E", SECURITY_PROBE]).env("LC_ALL", "C");
+    command
+}
+
+#[test]
+fn pg15_libpq_scram() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Stdio};
+    use std::time::Instant;
+
+    let ScramFixture {
+        server,
+        driver,
+        ids,
+        certificates,
+    } = scram_fixture(true);
     let pg = server.0.postgres_listener_addr().unwrap();
     let mysql_addr = server.0.listener_addr().unwrap();
     let service = server.0.postgres_service_for_test();
@@ -149,20 +180,15 @@ fn pg15_libpq_scram() {
         }
     }
 
-    let command = || {
-        let mut command = Command::new("python3");
-        command.args(["-E", SCRIPT]).env("LC_ALL", "C");
-        command
-    };
     let mut opened = 0;
     for protocol in ["3.0", "3.2"] {
         for case in ["success", "wrong-password", "binding-required", "recovery"] {
             let mut probe = Probe(
-                command()
+                security_probe()
                     .args(["scram", "target", protocol, case])
                     .arg(pg.port().to_string())
                     .arg(certificates.0.join("root.pem"))
-                    .args([READER, DATABASE])
+                    .args([SCRAM_READER, SCRAM_DATABASE])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .spawn()
@@ -218,13 +244,145 @@ fn pg15_libpq_scram() {
     assert!(!certificate_path.exists());
 
     assert!(
-        command()
+        security_probe()
             .args(["scram", "reference"])
             .status()
             .expect("start PostgreSQL 18.6 reference probe")
             .success(),
         "PostgreSQL 18.6 reference probe failed"
     );
+}
+
+#[derive(Clone, Copy)]
+enum SignatureCase {
+    WrongValue,
+    WrongLength,
+    InvalidBase64,
+    Recovery,
+}
+
+pub(crate) struct ScramSignatureProbe {
+    case: SignatureCase,
+    finals: usize,
+    queries: Vec<u8>,
+}
+
+impl ScramSignatureProbe {
+    pub(crate) fn final_message(&mut self, message: String) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        self.finals += 1;
+        match self.case {
+            SignatureCase::WrongValue => {
+                let mut signature = STANDARD
+                    .decode(message.strip_prefix("v=").expect("SCRAM final verifier"))
+                    .expect("generated verifier is Base64");
+                assert_eq!(signature.len(), 32);
+                signature[0] ^= 1;
+                format!("v={}", STANDARD.encode(signature))
+            }
+            SignatureCase::WrongLength => "v=AA==".into(),
+            SignatureCase::InvalidBase64 => "v=!!!!".into(),
+            SignatureCase::Recovery => message,
+        }
+    }
+
+    pub(crate) fn frontend_message(&mut self, tag: u8) {
+        if matches!(tag, b'Q' | b'P' | b'B' | b'E') {
+            self.queries.push(tag);
+        }
+    }
+}
+
+#[test]
+fn pg15_libpq_server_signature() {
+    use SignatureCase::*;
+    use std::time::Instant;
+
+    let ScramFixture {
+        server,
+        driver,
+        ids,
+        certificates,
+    } = scram_fixture(false);
+    let pg = server.0.postgres_listener_addr().unwrap();
+    let service = server.0.postgres_service_for_test();
+    let baseline = (0, 0, 0);
+    assert_eq!(service.resource_counts(), baseline);
+    assert_eq!(ids.allocated_count(), 0);
+    assert_eq!(driver.session_counts(), baseline);
+
+    let mut opened = 0;
+    for protocol in ["3.0", "3.2"] {
+        for (case, name) in [
+            (WrongValue, "wrong-value"),
+            (WrongLength, "wrong-length"),
+            (InvalidBase64, "invalid-base64"),
+            (Recovery, "recovery"),
+        ] {
+            assert!(
+                service
+                    .scram_signature_probe
+                    .lock()
+                    .unwrap()
+                    .replace(ScramSignatureProbe {
+                        case,
+                        finals: 0,
+                        queries: Vec::new(),
+                    })
+                    .is_none()
+            );
+            let output = security_probe()
+                .args(["signature", protocol, name])
+                .arg(pg.port().to_string())
+                .arg(certificates.0.join("root.pem"))
+                .args([SCRAM_READER, SCRAM_DATABASE])
+                .output()
+                .expect("start independent libpq signature probe");
+            assert!(
+                output.status.success(),
+                "protocol {protocol} {name}: {}",
+                String::from_utf8_lossy(&output.stderr).trim(),
+            );
+            let evidence = String::from_utf8(output.stdout).unwrap();
+            assert!(evidence.starts_with("libpq "));
+
+            // Wait for the server to read through client shutdown before checking for SQL.
+            opened += 1;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while service.resource_counts() != baseline || ids.allocated_count() != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "protocol {protocol} {name}: PG resource leak"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(driver.session_counts(), (opened, opened, 0));
+            let observation = service
+                .scram_signature_probe
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap();
+            assert_eq!(observation.finals, 1, "protocol {protocol} {name}");
+            let (expected, received): (&[u8], _) = if matches!(case, Recovery) {
+                (b"QQ", "Query, Query")
+            } else {
+                (b"", "no Query, Parse, Bind or Execute")
+            };
+            assert_eq!(observation.queries, expected, "protocol {protocol} {name}");
+            println!(
+                "{}; server received: {received}; active/socket/worker {baseline:?} -> {:?}",
+                evidence.trim_end(),
+                service.resource_counts(),
+            );
+        }
+    }
+    server.0.close();
+    assert!(TcpStream::connect_timeout(&pg, Duration::from_secs(1)).is_err());
+    let certificate_path = certificates.0.clone();
+    drop(certificates);
+    assert!(!certificate_path.exists());
 }
 
 #[test]
