@@ -22,6 +22,9 @@ path = "lib.rs"
 prometheus = "0.14"
 tracing = "0.1"
 
+[dev-dependencies]
+promql-parser = { git = "https://github.com/GreptimeTeam/promql-parser.git", tag = "v0.11.1" }
+
 [package.metadata.porting]
 go-package = "pkg/infoschema"
 legacy-tasks = ["task-864", "task-865", "task-866", "task-867", "task-868", "task-869", "task-871", "task-1393"]

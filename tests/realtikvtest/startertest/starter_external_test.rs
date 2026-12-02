@@ -22,7 +22,7 @@ use std::process::Command;
 /// Delegating each Rust test to its exact Go counterpart keeps the assertions,
 /// protocol behavior, cleanup, timeouts, and skip conditions identical instead
 /// of replacing the production boundary with an in-process fake.
-fn run_go_scenario(name: &str) {
+fn run_go_scenario(name: &str) -> String {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
@@ -57,6 +57,7 @@ fn run_go_scenario(name: &str) {
             || stdout.contains(&format!("--- SKIP: {name}")),
         "Go parity scenario {name} neither passed nor explicitly skipped\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    stdout.into_owned()
 }
 
 macro_rules! go_scenario_test {
@@ -67,6 +68,9 @@ macro_rules! go_scenario_test {
         }
     };
 }
+
+#[path = "txn_file_metrics_test.rs"]
+mod txn_file_metrics_test;
 
 go_scenario_test!(
     test_external_starter_config_endpoint,

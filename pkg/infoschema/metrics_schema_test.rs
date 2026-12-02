@@ -13,19 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// METRICS_SCHEMA 表定义一致性测试。
-//
 // 对应 `metrics_schema_test.go`。校验 MetricTableMap 中 PromQL 与 Quantile/Labels
-// 的对应关系、表名小写、`instance` 标签位置，并用括号平衡近似替代 Go 的 PromQL 解析。
-// PromQL：Prometheus 查询语言；histogram_quantile：直方图分位数聚合。
-
-// 对应 pkg/infoschema/metrics_schema_test.go。
-//
-// Go 额外用 prometheus/promql/parser 校验替换后的 PromQL 语法。Rust 侧没有同款
-// parser 依赖；这里保留全部结构性断言（quantile / labels / 表名大小写 /
-// instance 首位），并用括号平衡检查近似替代 ParseExpr。
+// 的对应关系、表名小写、`instance` 标签位置，并解析展开后的 PromQL。
 
 use std::collections::{HashMap, HashSet};
+
+use promql_parser::parser::parse;
 
 use crate::metric_table_def::MetricTableMap;
 use crate::metrics_schema::{
@@ -34,7 +27,7 @@ use crate::metrics_schema::{
 };
 use crate::tables::ColumnType;
 
-/// 用固定占位值展开 PromQL 模板，供语法近似检查。
+/// 用固定占位值展开 PromQL 模板，供解析器校验。
 fn mock_gen_promql(prom_ql: &str) -> String {
     prom_ql
         .replace("$QUANTILE", "0.5")
@@ -42,31 +35,14 @@ fn mock_gen_promql(prom_ql: &str) -> String {
         .replace("$RANGE_DURATION", "1s")
 }
 
-/// 检查圆括号/花括号/方括号是否平衡，近似 Go ParseExpr。
-fn balanced_parens(expr: &str) -> bool {
-    let mut paren = 0_i32;
-    let mut brace = 0_i32;
-    let mut bracket = 0_i32;
-    for ch in expr.chars() {
-        match ch {
-            '(' => paren += 1,
-            ')' => paren -= 1,
-            '{' => brace += 1,
-            '}' => brace -= 1,
-            '[' => bracket += 1,
-            ']' => bracket -= 1,
-            _ => {}
-        }
-        if paren < 0 || brace < 0 || bracket < 0 {
-            return false;
-        }
-    }
-    paren == 0 && brace == 0 && bracket == 0
-}
-
 /// 遍历 MetricTableMap，校验分位数、标签、表名与 PromQL 结构约定。
 #[test]
 fn test_metric_schema_def() {
+    assert!(
+        parse("sum()").is_err(),
+        "sum() must be rejected as invalid PromQL"
+    );
+
     for (name, def) in MetricTableMap.iter() {
         // 含 $QUANTILE 或 histogram_quantile 时 Quantile 必须 > 0。
         if def.PromQL.contains("$QUANTILE") || def.PromQL.contains("histogram_quantile") {
@@ -127,11 +103,8 @@ fn test_metric_schema_def() {
         }
 
         let expr = mock_gen_promql(def.PromQL);
-        assert!(
-            balanced_parens(&expr),
-            "fail to parse PromQL (unbalanced delimiters) for {name}: {expr}"
-        );
-        assert!(!expr.is_empty(), "PromQL for {name} should not be empty");
+        parse(&expr)
+            .unwrap_or_else(|error| panic!("fail to parse PromQL for {name}: {expr}: {error}"));
     }
 }
 
