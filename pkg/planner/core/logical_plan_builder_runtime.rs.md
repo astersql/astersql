@@ -10,7 +10,7 @@
 2. **完整 SELECT 降低**：`build_select_runtime_inner` 依次处理 WITH、FROM、相关子查询预构建、WHERE、锁、聚合、HAVING、窗口、投影、DISTINCT、ORDER BY 与 LIMIT，并设置后续逻辑优化所需的 `optFlag`。
 3. **CTE 与集合运算**：构建普通/递归 CTE，决定单消费者内联或物化，校验递归成员的限制；将 UNION、INTERSECT、EXCEPT 降低为 UnionAll、Distinct 与半连接/反半连接组合，并统一分支类型。
 4. **关系源与连接**：把表、派生表、CTE 与 join AST 降低为 `DataSource`、`LogicalJoin` 或 `LogicalApply`；处理 NATURAL/USING 公共列、外连接可空性、lateral 可见性、访问路径、索引及存储 hint。
-5. **表达式分层**：围绕 `expression_rewriter` 解析 WHERE/HAVING、聚合、窗口、投影和排序表达式，维护列 ID、Schema、输出名与辅助列。
+5. **表达式分层**：围绕 `expression_rewriter` 解析 WHERE/HAVING、聚合、窗口、投影和排序表达式，维护列 ID、Schema、输出名、字符集 repertoire 与辅助列。
 6. **边界算子与公共辅助接口**：构建 LIMIT、DISTINCT、Apply/SemiJoin/MaxOneRow，并提供 CTE 子查询状态复位和动态权限访问信息追加。
 
 文件不是门面或桩：它直接创建并连接 `LogicalSelection`、`LogicalAggregation`、`LogicalWindow`、`LogicalProjection`、`LogicalSort`、`LogicalLimit`、`LogicalJoin`、`LogicalApply`、`LogicalCTE`、`LogicalUnionAll`、`DataSource` 等运行时计划节点。
@@ -47,6 +47,8 @@
 7. `build_select_projection` 建立 SELECT 列、别名和 ORDER BY 辅助列；之后按语句属性附加 DISTINCT、Sort/TopN 优化标志与 LIMIT，并清理仅在当前查询定义的 CTE 名称。
 8. `BuildBorrowedResultSetNode` 恢复调用前的 CTE 环境，对完整树执行 `RecheckLogicalCTE` 后返回。
 
+普通投影、窗口选择投影与聚合后投影为计算表达式分配新 `Column` 时，先由返回类型建立列元数据；仅当返回类型的 `EvalType` 为字符串时，再把表达式的 repertoire 写入新列。这样 ASCII 字符串表达式不会在投影边界退化为 Unicode，同时 JSON 等非字符串结果继续使用类型派生的 Unicode repertoire，保持 Go `buildProjectionField` 的条件顺序与边界。
+
 集合运算流程保留 Go 的优先级：先把 INTERSECT 立即折叠成 `SemiJoin`，再把 EXCEPT 前面的 UNION 段收束并生成 `AntiSemiJoin`；INTERSECT ALL 与 EXCEPT ALL 明确报不支持。UNION DISTINCT 用 `LogicalUnionAll + buildDistinct`，尾部 UNION ALL 保持不去重。每个 UnionAll 分支先投影到统一 Schema，必要时插入 cast；ORDER BY 的正整数被解释为一基输出列序号。
 
 CTE 流程先统计主查询及后续 CTE 对当前定义的消费者数，避免跨构建累加旧计数；普通单消费者 CTE可内联，多消费者默认保留 `LogicalCTE`。递归 CTE分离 seed 和 recursive member，共享类、存储 ID 与统计信息，并把 seed/recursive 输出投影成一致类型。递归成员自身禁止 ORDER BY/LIMIT，但 lateral 派生表内部的 ORDER BY/LIMIT 被排除在该禁令之外。
@@ -56,6 +58,7 @@ FROM/JOIN 流程递归构建左右结果集。普通 join 按类型设置 Schema
 ## 数据与状态
 
 - **Schema 与名称必须同步**：几乎每个新算子都成对调用 `SetSchema`/`SetOutputNames`，再 `SetChildren`。Union、CTE、外连接、Apply 会新分配列 ID或清除 NOT NULL；公共列合并和辅助列投影必须保持列数、顺序与名称一致。
+- **投影 repertoire**：直接输入列沿用原列；计算表达式的新列只在字符串返回类型上复制表达式 repertoire。JSON 列必须保留 `Column::Repertoire` 按类型得到的 Unicode 值，不能把表达式 repertoire 无条件写入 Schema。
 - **PlanBuilder 可变状态**：本文件读写 `optFlag`、`curClause`、`runtimeCTEs`、`tableHintInfo`、`subQueryHintFlags`、`inStraightJoin`、`outerSchemas`、`outerNames`、`isForUpdateRead`、`visitInfo`、handle 映射和 CTE 信息。临时覆盖通常保存旧值并在子构建结束后恢复。
 - **优化标志**：谓词产生 predicate pushdown/key info/simplification；Union/Distinct/Limit/Apply 等分别开启列裁剪、聚合下推、TopN 下推、decorrelate、常量传播、投影消除、semi-join rewrite 等规则。新算子若漏设标志，计划虽可构建但后续行为可能偏离 Go。
 - **CTE 共享状态**：`Arc<RwLock<StatsInfo>>` 允许多个 CTE 读者共享 seed 统计；CTE 类本身经引用类型共享。`runtimeCTEs` 是按构建栈隔离的普通 `HashMap`，不是全局注册表。
@@ -117,11 +120,13 @@ Rust 不是逐行同名：它把 Go 文件的大型 `PlanBuilder` 方法群拆�
 
 - Rust `build_select_runtime(_inner)` ↔ Go `buildSelect`（第 4290 行）；FROM/WHERE/聚合/窗口/投影/排序/LIMIT 的相对顺序和临时状态恢复均以 Go 为契约。
 - Rust LIMIT/DISTINCT ↔ Go `buildLimit`（第 2607 行）和 `buildDistinct`（第 2004 行）。Rust 单测明确固定 offset/count 饱和、缺省 count 为零、FirstRow 聚合等 Go 可观察行为。
+- Rust `build_select_projection`/`build_select_projection_with_windows`/`build_post_aggregation_projection` 的新列构造 ↔ Go `buildProjectionField`。来源提交 `787e9e1eba902dab7434b75af8107d280da6ab08` 只允许字符串结果用表达式 repertoire 覆盖类型默认值；JSON 结果仍为 Unicode。
 
 ## 扩展指南
 
 - **新增结果集 AST 类型**：在 `build_query_node_with_ctes` 增加分派，并同时定义 CTE 环境、handle map、Schema/名称和 RecheckCTE 语义；在独立 `*_test.rs` 中通过真实 parser/PlanBuilder 覆盖，禁止把测试嵌入生产文件。
 - **改变 SELECT 阶段**：优先在 `build_select_runtime_inner` 对应阶段接线。必须核对 Go `buildSelect` 的算子顺序、临时 builder 状态恢复、列/计划 ID 分配顺序与 `optFlag`，并更新同目录独立测试。
+- **改变投影列元数据**：同步检查普通 SELECT、窗口选择与聚合后三条计算表达式投影路径；字符串 repertoire、JSON Unicode、直接列复用三类边界都应在独立测试中覆盖。
 - **扩展窗口/聚合**：修改第 2130–3949 行的参数校验、mapper、前后投影和输出类型；同时覆盖别名、HAVING/ORDER BY 辅助列、命名窗口继承、frame 边界与 DISTINCT 聚合，不应只让表达式重写通过。
 - **扩展 Join/LATERAL/USING**：修改 `build_join_runtime`、`build_lateral_join_runtime`、`coalesce_common_columns`；同步检查 FullSchema/FullNames、外连接 NOT NULL、相关列提取、join hint 与 reorder/decorrelate 标志。直接测试面是 `logical_plan_builder_lateral_with_aster_unit_test.rs`，更广 Go 语义面是 `lateral_join_test.go`。
 - **扩展 CTE**：修改 `CteBinding`、`build_with_runtime` 及引用计数/递归限制函数时，必须保证每次构建重算消费者、内外层环境隔离、seed/recur 类型与共享统计一致；同步独立 CTE/LATERAL 测试。

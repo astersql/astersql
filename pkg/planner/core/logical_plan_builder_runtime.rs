@@ -3340,14 +3340,20 @@ fn build_select_projection_with_windows(
                 column.IsHidden = index >= visible_len || column.IsHidden;
                 return column;
             }
+            let return_type = expression
+                .GetType(builder.ctx.GetExprCtx().GetEvalCtx())
+                .clone();
+            let preserves_expression_repertoire =
+                return_type.EvalType() == expression::types::ETString;
             let mut column = expression::Column::new(
-                expression
-                    .GetType(builder.ctx.GetExprCtx().GetEvalCtx())
-                    .clone(),
+                return_type,
                 0,
                 builder.ctx.GetExprCtx().AllocPlanColumnID(),
                 index as isize,
             );
+            if preserves_expression_repertoire {
+                expression::CollationInfo::SetRepertoire(&mut column, expression.Repertoire());
+            }
             column.IsHidden = index >= visible_len;
             column
         })
@@ -3704,14 +3710,20 @@ fn build_post_aggregation_projection(
                 column.IsHidden = index >= visible_len || column.IsHidden;
                 return column;
             }
+            let return_type = expression
+                .GetType(builder.ctx.GetExprCtx().GetEvalCtx())
+                .clone();
+            let preserves_expression_repertoire =
+                return_type.EvalType() == expression::types::ETString;
             let mut column = expression::Column::new(
-                expression
-                    .GetType(builder.ctx.GetExprCtx().GetEvalCtx())
-                    .clone(),
+                return_type,
                 0,
                 builder.ctx.GetExprCtx().AllocPlanColumnID(),
                 index as isize,
             );
+            if preserves_expression_repertoire {
+                expression::CollationInfo::SetRepertoire(&mut column, expression.Repertoire());
+            }
             column.IsHidden = index >= visible_len;
             column
         })
@@ -5654,13 +5666,19 @@ fn build_select_projection(
                 }
                 return column;
             }
+            let return_type = expression.GetType(eval_context).clone();
+            let preserves_expression_repertoire =
+                return_type.EvalType() == expression::types::ETString;
             let mut column = expression::Column::new(
-                expression.GetType(eval_context).clone(),
+                return_type,
                 0,
                 projected_column_ids[index]
                     .unwrap_or_else(|| builder.ctx.GetExprCtx().AllocPlanColumnID()),
                 index as isize,
             );
+            if preserves_expression_repertoire {
+                expression::CollationInfo::SetRepertoire(&mut column, expression.Repertoire());
+            }
             column.IsHidden = index >= visible_len;
             if column.IsHidden {
                 column.OrigName = expression

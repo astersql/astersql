@@ -1,6 +1,7 @@
 // Copyright 2026 AsterSQL.
 
 use crate::main_test::logical_optimize_default_for_test;
+use expression_dependency as expression;
 use logicalop::LogicalPlan as _;
 use logicalop_dependency as logicalop;
 
@@ -45,6 +46,32 @@ fn unsupported_all_variants_keep_go_errors() {
         assert!(
             error.contains(operator),
             "unexpected {operator} error: {error}"
+        );
+    }
+}
+
+#[test]
+fn test_build_projection_field_commit_787e9e1() {
+    use crate::main_test::build_logical_for_test;
+
+    for (sql, expected) in [
+        ("select concat('A', 'B')", expression::ASCII),
+        (
+            "select concat('A', 'B'), count(*) from t",
+            expression::ASCII,
+        ),
+        (
+            "select concat('A', 'B'), row_number() over () from t",
+            expression::ASCII,
+        ),
+        ("select cast('{}' as json)", expression::UNICODE),
+    ] {
+        let (_, logical) = build_logical_for_test(sql)
+            .unwrap_or_else(|error| panic!("{sql} must build successfully: {error}"));
+        assert_eq!(
+            logical.Schema().Columns[0].Repertoire(),
+            expected,
+            "projected result must preserve the Go repertoire rule for {sql}",
         );
     }
 }
