@@ -163,6 +163,84 @@ fn proxy_protocol_v1_v2_and_fallback_preserve_source_address() {
 }
 
 #[test]
+fn TestProxyProtocolWithIpFallbackable() {
+    use crate::mysql_compat_test_support::{
+        MysqlCompatServer, MysqlTestClient, TextValue, WireResponse,
+    };
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    fn own_host(client: &mut MysqlTestClient, other_connection: Option<u32>) -> Vec<u8> {
+        let connection_id =
+            TextValue::Bytes(client.handshake.connection_id.to_string().into_bytes());
+        let response = client
+            .query("SHOW PROCESSLIST")
+            .expect("query live process list");
+        let WireResponse::ResultSet(result) = response else {
+            panic!("expected a process list result set: {response:?}");
+        };
+        if let Some(other_connection) = other_connection {
+            let other_id = TextValue::Bytes(other_connection.to_string().into_bytes());
+            assert!(
+                result.rows.iter().any(|row| row.first() == Some(&other_id)),
+                "the proxied session must still appear in the direct session's process list"
+            );
+        }
+        // Select this client's row by connection ID before inspecting Host.
+        let matching_rows: Vec<_> = result
+            .rows
+            .iter()
+            .filter(|row| row.first() == Some(&connection_id))
+            .collect();
+        let [row] = matching_rows.as_slice() else {
+            panic!(
+                "expected one process row for {connection_id:?}: {:?}",
+                result.rows
+            );
+        };
+        let Some(TextValue::Bytes(host)) = row.get(2) else {
+            panic!("expected a HOST value in the process row: {row:?}");
+        };
+        host.clone()
+    }
+
+    let server = MysqlCompatServer::start_with_config(|config| {
+        config.status.report_status = false;
+        config.proxy_protocol_enabled = true;
+        config.proxy_protocol_networks = "*".into();
+        config.proxy_protocol_fallbackable = true;
+    })
+    .expect("start MySQL listener with PROXY protocol fallback enabled");
+
+    let addr = server.mysql_addr();
+    let mut stream = TcpStream::connect(addr).expect("connect with PROXY header");
+    let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c".to_vec();
+    header.extend_from_slice(&[192, 168, 1, 2, 127, 0, 0, 1]);
+    header.extend_from_slice(&60055_u16.to_be_bytes());
+    header.extend_from_slice(&addr.port().to_be_bytes());
+    stream
+        .write_all(&header)
+        .expect("send PROXY v2 TCP4 header");
+    let mut proxied = MysqlTestClient::connect_stream(stream, "root", 0, None, &[])
+        .expect("authenticate proxied session");
+    assert_eq!(own_host(&mut proxied, None), b"192.168.1.2:60055");
+
+    // Keep the proxied session visible while checking the direct connection.
+    let mut direct = server
+        .connect_root(0, None)
+        .expect("authenticate direct session");
+    assert_ne!(
+        proxied.handshake.connection_id,
+        direct.handshake.connection_id
+    );
+    let host = own_host(&mut direct, Some(proxied.handshake.connection_id));
+    assert!(
+        host.starts_with(b"127.0.0.1:"),
+        "unexpected direct HOST: {host:?}"
+    );
+}
+
+#[test]
 fn invalid_proxy_network_is_rejected_before_listening() {
     use crate::server::{Server, ServerConfig, ServerDriver};
     use std::sync::Arc;

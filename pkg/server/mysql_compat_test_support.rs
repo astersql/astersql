@@ -88,6 +88,12 @@ pub(crate) struct MysqlCompatServer {
 impl MysqlCompatServer {
     /// 创建内存会话域，安装生产连接运行时，并启动 MySQL 与状态监听器。
     pub(crate) fn start() -> Result<Self, String> {
+        Self::start_with_config(|_| {})
+    }
+
+    pub(crate) fn start_with_config(
+        configure: impl FnOnce(&mut ServerConfig),
+    ) -> Result<Self, String> {
         let (domain, _) = astersql_session::runtime::CreateAnalyzeSession()
             .map_err(|error| format!("initialize canonical domain: {error}"))?;
         let session_driver: Arc<dyn SessionDriver> = Arc::new(ConcreteSessionDriver::new_for_test(
@@ -96,20 +102,19 @@ impl MysqlCompatServer {
         ));
         let connection_domain: Arc<dyn ConnectionDomain> =
             Arc::new(CanonicalConnectionDomain::new(domain));
-        let server = Server::new_test(
-            ServerConfig {
+        let mut config = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            status: StatusConfig {
+                report_status: true,
                 host: "127.0.0.1".into(),
                 port: 0,
-                status: StatusConfig {
-                    report_status: true,
-                    host: "127.0.0.1".into(),
-                    port: 0,
-                    ..StatusConfig::default()
-                },
-                ..ServerConfig::default()
+                ..StatusConfig::default()
             },
-            Arc::new(CompatibilityDriver),
-        );
+            ..ServerConfig::default()
+        };
+        configure(&mut config);
+        let server = Server::new_test(config, Arc::new(CompatibilityDriver));
         server
             .set_connection_runtime(session_driver, connection_domain)
             .map_err(|error| format!("install canonical connection runtime: {error}"))?;
@@ -282,8 +287,17 @@ impl MysqlTestClient {
         database: Option<&str>,
         attributes: &[(&str, &str)],
     ) -> Result<Self, String> {
-        let mut stream =
-            TcpStream::connect(address).map_err(|error| format!("connect: {error}"))?;
+        let stream = TcpStream::connect(address).map_err(|error| format!("connect: {error}"))?;
+        Self::connect_stream(stream, username, extra_capabilities, database, attributes)
+    }
+
+    pub(crate) fn connect_stream(
+        mut stream: TcpStream,
+        username: &str,
+        extra_capabilities: u32,
+        database: Option<&str>,
+        attributes: &[(&str, &str)],
+    ) -> Result<Self, String> {
         stream
             .set_read_timeout(Some(IO_TIMEOUT))
             .map_err(|error| format!("set read timeout: {error}"))?;
