@@ -37,7 +37,8 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 
 use crate::stubs::{
-    self, Clock, Flags, Fs, OsFs, ProdRunner, Result, Runner, SystemClock, fatal_exit, log_printf,
+    self, Clock, Error, Flags, Fs, OsFs, ProdRunner, Result, Runner, SystemClock, fatal_exit,
+    log_printf,
 };
 
 /// Go `codeTemplate` — keep byte-for-byte with `pluginpkg.go` (leading newline).
@@ -530,6 +531,66 @@ pub fn build_go_flags(
     (output_file, flags)
 }
 
+fn build_plugin(runner: &dyn Runner, pkg_dir: &str, flags: &[String]) -> Result<()> {
+    let work_dir = tempfile::Builder::new()
+        .prefix("tidb-plugin-work-")
+        .tempdir()?;
+    let env = plugin_build_env(runner, pkg_dir, &work_dir.path().join("go.work"))?;
+    runner.run("go", flags, pkg_dir, &env)
+}
+
+fn plugin_build_env(runner: &dyn Runner, pkg_dir: &str, work_file: &Path) -> Result<Vec<String>> {
+    const TIDB_MODULE: &str = "github.com/pingcap/tidb";
+    const LIST_TIDB: &[&str] = &["list", "-m", "-f", "{{.Dir}}", TIDB_MODULE];
+    const DEV_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+    let mut env = vec!["GO111MODULE=on".to_string()];
+    let run_go = |args: &[&str], env: &[String]| {
+        let argv: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        runner
+            .output("go", &argv, pkg_dir, env)
+            .map(|output| output.trim().to_owned())
+            .map_err(|mut err| {
+                err.msg = format!("go {}: {err}", args.join(" "));
+                err
+            })
+    };
+
+    let work = run_go(&["env", "GOWORK"], &env)?;
+    if !work.is_empty() && work != "off" {
+        return Ok(env);
+    }
+
+    let module_file = run_go(&["env", "GOMOD"], &env)?;
+    if module_file.is_empty() || module_file == DEV_NULL {
+        return Err(Error::new(format!(
+            "plugin package {pkg_dir} must belong to a Go module"
+        )));
+    }
+    let module_dir = Path::new(&module_file)
+        .parent()
+        .and_then(Path::to_str)
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or(".");
+    let mut tidb_dir = run_go(LIST_TIDB, &env)?;
+    if tidb_dir.is_empty() {
+        run_go(&["mod", "download", TIDB_MODULE], &env)?;
+        tidb_dir = run_go(LIST_TIDB, &env)?;
+    }
+
+    // Dependency modules' replacements take effect when they are workspace main modules.
+    let mut args = vec!["work", "init", module_dir];
+    if tidb_dir != module_dir {
+        args.push(&tidb_dir);
+    }
+    let work_file = work_file
+        .to_str()
+        .ok_or_else(|| Error::new("temporary Go workspace path is not valid UTF-8"))?;
+    env.push(format!("GOWORK={work_file}"));
+    run_go(&args, &env)?;
+    Ok(env)
+}
+
 /// Core packaging pipeline (injectable FS / runner / clock / writers).
 ///
 /// Matches Go `main` control flow. Error paths call `fatal_exit` like Go
@@ -693,12 +754,7 @@ pub fn run_with(
         fs,
     );
 
-    //
-    // - Go 命令固定追加 `GO111MODULE=on`，确保插件构建走模块模式。
-    // - 其余环境变量沿用调用方进程环境，避免破坏现有 Go 工具链配置。
-    // Go: append(os.Environ(), "GO111MODULE=on") — runner inherits env; we pass extra.
-    let env_extra = vec!["GO111MODULE=on".to_string()];
-    if let Err(err) = runner.run("go", &go_flags, &flags.pkg_dir, &env_extra) {
+    if let Err(err) = build_plugin(runner, &flags.pkg_dir, &go_flags) {
         log_printf(
             log,
             format_args!("compile plugin source code failure, {err:?}\n"),

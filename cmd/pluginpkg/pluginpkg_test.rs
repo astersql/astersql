@@ -1,4 +1,17 @@
 // Copyright 2026 AsterSQL.
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
@@ -174,4 +187,348 @@ fn non_string_manifest_name_panics_instead_of_using_controlled_exit() {
     let message = panic_message(payload);
     assert!(message.contains("interface conversion"), "panic: {message}");
     assert!(!log.string().contains("plugin package must be same"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod TestBuildPluginWithTiDBReplacements {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{Capture, FixedClock, Flags, MemFs, SAMPLE_MANIFEST, ScriptedRunner, run_with};
+    use crate::stubs::{Error, OsFs, ProdRunner, Result, Runner};
+
+    struct FixtureRunner(Vec<String>);
+
+    impl Runner for FixtureRunner {
+        fn run(&self, program: &str, args: &[String], dir: &str, env: &[String]) -> Result<()> {
+            ProdRunner.run(program, args, dir, &[self.0.as_slice(), env].concat())
+        }
+
+        fn output(
+            &self,
+            program: &str,
+            args: &[String],
+            dir: &str,
+            env: &[String],
+        ) -> Result<String> {
+            ProdRunner.output(program, args, dir, &[self.0.as_slice(), env].concat())
+        }
+    }
+
+    fn go(dir: &Path, env: &[String], args: &[&str]) -> Vec<u8> {
+        let mut command = Command::new("go");
+        command.current_dir(dir).args(args);
+        for entry in env {
+            let (key, value) = entry.split_once('=').unwrap();
+            command.env(key, value);
+        }
+        let output = command.output().expect("Go toolchain is required");
+        assert!(
+            output.status.success(),
+            "go {args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        output.stdout
+    }
+
+    fn write(root: &Path, name: &str, contents: &str) {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn check_build(next_gen: bool, existing_workspace: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        // The Go host and plugin must compile identical canonical source paths.
+        let root = temp.path().canonicalize().unwrap();
+        let plugin = root.join("plugin/audit");
+        let tidb = root.join("tidb");
+        let module = "example.com/plugin-dependency";
+        let version = "v1.0.0";
+        let proxy = root.join("proxy");
+        let module_proxy = proxy.join(module).join("@v");
+        let module_file = format!("module {module}\n\ngo 1.23.0\n");
+        write(&module_proxy, "v1.0.0.mod", &module_file);
+        write(
+            &module_proxy,
+            "v1.0.0.info",
+            r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#,
+        );
+        let archive = fs::File::create(module_proxy.join("v1.0.0.zip")).unwrap();
+        let mut archive = zip::ZipWriter::new(archive);
+        for (name, data) in [
+            ("go.mod", module_file.as_str()),
+            ("dep.go", "package dep\n\nconst Value = \"published\"\n"),
+        ] {
+            archive
+                .start_file(
+                    format!("{module}@{version}/{name}"),
+                    zip::write::FileOptions::default(),
+                )
+                .unwrap();
+            std::io::Write::write_all(&mut archive, data.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap();
+
+        write(&root, "replacement/go.mod", &module_file);
+        write(
+            &root,
+            "replacement/dep.go",
+            "package dep\n\nconst Value = \"replacement\"\n",
+        );
+        write(
+            &tidb,
+            "go.mod",
+            "module github.com/pingcap/tidb\n\ngo 1.23.0\n\nrequire example.com/plugin-dependency v1.0.0\n\nreplace example.com/plugin-dependency => ../replacement\n",
+        );
+        write(
+            &tidb,
+            "tidb.go",
+            r#"package tidb
+
+import dep "example.com/plugin-dependency"
+
+func Value() string { return dep.Value }
+"#,
+        );
+        write(
+            &tidb,
+            "pkg/plugin/plugin.go",
+            r#"package plugin
+
+const Audit = 1
+
+type Manifest struct {
+    Kind, Version                 int
+    Name, Description, License    string
+    BuildTime                     string
+    RequireVersion                map[string]uint16
+}
+
+type AuditManifest struct { Manifest }
+
+func ExportManifest(a *AuditManifest) *Manifest { return &a.Manifest }
+"#,
+        );
+        write(
+            &tidb,
+            "loader/main.go",
+            r#"package main
+
+import (
+    "fmt"
+    "os"
+    "plugin"
+
+    "github.com/pingcap/tidb"
+)
+
+func main() {
+    p, err := plugin.Open(os.Args[1])
+    if err != nil { panic(err) }
+    value, err := p.Lookup("Value")
+    if err != nil { panic(err) }
+    if *value.(*string) != tidb.Value() { panic("plugin and host dependencies differ") }
+    fmt.Print(*value.(*string))
+}
+"#,
+        );
+        write(
+            &plugin,
+            "go.mod",
+            "module example.com/audit\n\ngo 1.23.0\n\nrequire github.com/pingcap/tidb v0.0.0\n\nreplace github.com/pingcap/tidb => ../../tidb\n",
+        );
+        write(
+            &plugin,
+            "audit.go",
+            r#"//go:build codes
+
+package main
+
+import "github.com/pingcap/tidb"
+
+var Value = tidb.Value()
+"#,
+        );
+        write(
+            &plugin,
+            "manifest.toml",
+            &SAMPLE_MANIFEST.replace("conn_ip_example", "audit"),
+        );
+
+        let mut env = vec![
+            "GOTOOLCHAIN=local".into(),
+            "GOENV=off".into(),
+            "GOFLAGS=-modcacherw".into(),
+            "GOSUMDB=off".into(),
+            "GONOPROXY=none".into(),
+            "GOWORK=off".into(),
+            "GO111MODULE=on".into(),
+            format!("GOPROXY=file://{}", proxy.display()),
+            format!("GOMODCACHE={}", root.join("modcache").display()),
+        ];
+        assert_eq!(go(&root, &env, &["env", "CGO_ENABLED"]), b"1\n");
+        go(&plugin, &env, &["mod", "tidy"]);
+        let module_files = [
+            tidb.join("go.mod"),
+            plugin.join("go.mod"),
+            plugin.join("go.sum"),
+        ];
+        let original_modules = module_files.each_ref().map(|path| fs::read(path).unwrap());
+
+        let work_file = root.join("go.work");
+        let original_workspace = existing_workspace.then(|| {
+            env.retain(|entry| !entry.starts_with("GOWORK="));
+            env.push(format!("GOWORK={}", work_file.display()));
+            go(&root, &env, &["work", "init", "tidb", "plugin/audit"]);
+            fs::read(&work_file).unwrap()
+        });
+
+        let runner = FixtureRunner(env.clone());
+        let mut log = Capture::new();
+        let mut stdout = Capture::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with(
+                Flags {
+                    pkg_dir: plugin.to_str().unwrap().into(),
+                    out_dir: root.to_str().unwrap().into(),
+                    next_gen,
+                    ..Flags::default()
+                },
+                &OsFs,
+                &runner,
+                &FixedClock { value: "t".into() },
+                &mut log,
+                &mut stdout,
+                "pluginpkg",
+            );
+        }));
+        assert!(
+            result.is_ok(),
+            "Rust plugin packager failed: {}",
+            log.string()
+        );
+        assert!(stdout.string().contains("success."));
+        assert!(!plugin.join("audit.gen.go").exists());
+
+        let tags = if next_gen {
+            "-tags=codes,nextgen"
+        } else {
+            "-tags=codes"
+        };
+        let output = root.join("audit-1.so");
+        assert_eq!(
+            go(
+                &tidb,
+                &env,
+                &["run", tags, "./loader", output.to_str().unwrap()]
+            ),
+            b"replacement",
+        );
+        for (path, original) in module_files.iter().zip(original_modules) {
+            assert_eq!(fs::read(path).unwrap(), original, "modified {path:?}");
+        }
+        if let Some(original) = original_workspace {
+            assert_eq!(fs::read(&work_file).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn classic() {
+        check_build(false, false);
+    }
+
+    #[test]
+    fn nextgen() {
+        check_build(true, false);
+    }
+
+    #[test]
+    fn existing_workspace() {
+        check_build(false, true);
+    }
+
+    fn check_failed_packaging(runner: &ScriptedRunner) -> String {
+        let fs = MemFs::new();
+        let pkg = "/plugin/audit";
+        fs.put(
+            &format!("{pkg}/manifest.toml"),
+            SAMPLE_MANIFEST.replace("conn_ip_example", "audit"),
+        );
+        let mut log = Capture::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with(
+                Flags {
+                    pkg_dir: pkg.into(),
+                    out_dir: "/out".into(),
+                    ..Flags::default()
+                },
+                &fs,
+                runner,
+                &FixedClock { value: "t".into() },
+                &mut log,
+                &mut Capture::new(),
+                "pluginpkg",
+            );
+        }));
+        assert!(result.is_err());
+        assert!(fs.get(&format!("{pkg}/audit.gen.go")).is_some());
+        log.string()
+    }
+
+    #[test]
+    fn downloads_tidb_and_cleans_workspace_after_failed_build() {
+        let runner = ScriptedRunner::new();
+        runner.outputs.borrow_mut().extend(
+            [
+                "off\n",
+                "/plugin/audit/go.mod\n",
+                "\n",
+                "",
+                "/cache/tidb\n",
+                "",
+            ]
+            .map(|s| Ok(s.into())),
+        );
+        *runner.fail.borrow_mut() = Some(Error::exit("exit status 7"));
+        assert!(check_failed_packaging(&runner).contains("exit status 7"));
+
+        let commands = runner.commands();
+        let args: Vec<_> = commands.iter().map(|cmd| cmd.args.join(" ")).collect();
+        assert_eq!(
+            args,
+            [
+                "env GOWORK",
+                "env GOMOD",
+                "list -m -f {{.Dir}} github.com/pingcap/tidb",
+                "mod download github.com/pingcap/tidb",
+                "list -m -f {{.Dir}} github.com/pingcap/tidb",
+                "work init /plugin/audit /cache/tidb",
+                "build -tags=codes -buildmode=plugin -o /out/audit-1.so /plugin/audit",
+            ],
+        );
+        assert!(
+            commands[..5]
+                .iter()
+                .all(|cmd| cmd.env == ["GO111MODULE=on"])
+        );
+        assert_eq!(commands[5].env, commands[6].env);
+        let work_file = commands[6].env[1].strip_prefix("GOWORK=").unwrap();
+        assert_eq!(Path::new(work_file).file_name().unwrap(), "go.work");
+        assert!(!Path::new(work_file).parent().unwrap().exists());
+    }
+
+    #[test]
+    fn rejects_package_without_go_module() {
+        let runner = ScriptedRunner::new();
+        runner
+            .outputs
+            .borrow_mut()
+            .extend([Ok(String::new()), Ok("/dev/null\n".into())]);
+        let log = check_failed_packaging(&runner);
+        assert!(log.contains("plugin package /plugin/audit must belong to a Go module"));
+        assert_eq!(runner.commands().len(), 2);
+    }
 }

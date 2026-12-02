@@ -94,16 +94,16 @@ fn contract_normal_packaging() {
         "pluginpkg",
     );
 
-    // 断言命令条数为 1，表示成功路径只会发起一次编译。
-    // 如果未来出现重复编译、预检查命令或清理命令混入，这里会第一时间暴露。
-    // go build args match Go flags construction.
+    // An active workspace goes straight from discovery to the build.
     let cmds = runner.commands();
-    assert_eq!(cmds.len(), 1);
-    assert_eq!(cmds[0].program, "go");
-    assert_eq!(cmds[0].dir, pkg);
-    assert_eq!(cmds[0].env, vec!["GO111MODULE=on".to_string()]);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].args, ["env", "GOWORK"]);
+    assert!(
+        cmds.iter()
+            .all(|cmd| { cmd.program == "go" && cmd.dir == pkg && cmd.env == ["GO111MODULE=on"] })
+    );
     assert_eq!(
-        cmds[0].args,
+        cmds[1].args,
         vec![
             "build".to_string(),
             "-tags=codes".to_string(),
@@ -269,9 +269,9 @@ fn contract_boundary_flags_and_template() {
         "pluginpkg",
     );
     let cmds = runner.commands();
-    assert_eq!(cmds[0].dir, "/abs/myplug");
-    assert!(cmds[0].args.iter().any(|a| a == "-pgo=/abs/p.pgo"));
-    assert!(cmds[0].args.iter().any(|a| a == "-tags=codes,nextgen"));
+    assert_eq!(cmds[1].dir, "/abs/myplug");
+    assert!(cmds[1].args.iter().any(|a| a == "-pgo=/abs/p.pgo"));
+    assert!(cmds[1].args.iter().any(|a| a == "-tags=codes,nextgen"));
     // 权限位断言被放到失败路径里完成，
     // 因为成功路径会删除临时文件，无法再读取 mode。
     // Mode 0700 on gen write (before remove).

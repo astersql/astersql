@@ -15,12 +15,13 @@
 //! - 由于该模块被主流程和对照测试同时依赖，任何看似无害的行为变化都可能破坏 Go parity。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -328,12 +329,18 @@ pub trait Clock {
     fn now_string(&self) -> String;
 }
 
-/// Go `exec.CommandContext(...).Run()` surface for `go build`.
+/// Go subprocess boundary for probing workspace state and compiling plugins.
 ///
-/// - 这里不是通用命令执行器，而是专门承接 `go build` 这一条调用链。
 /// - `env_extra` 采用附加变量列表，匹配 Go 代码里 `append(os.Environ(), ...)` 的写法。
 pub trait Runner {
     fn run(&self, program: &str, args: &[String], dir: &str, env_extra: &[String]) -> Result<()>;
+    fn output(
+        &self,
+        program: &str,
+        args: &[String],
+        dir: &str,
+        env_extra: &[String],
+    ) -> Result<String>;
 }
 
 /// In-memory FS for parity tests (no real disk / go toolchain).
@@ -576,6 +583,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
 pub struct ScriptedRunner {
     pub commands: Rc<RefCell<Vec<CommandSpec>>>,
     pub fail: Rc<RefCell<Option<Error>>>,
+    pub outputs: Rc<RefCell<VecDeque<Result<String>>>>,
 }
 
 impl ScriptedRunner {
@@ -590,22 +598,38 @@ impl ScriptedRunner {
     pub fn commands(&self) -> Vec<CommandSpec> {
         self.commands.borrow().clone()
     }
-}
 
-impl Runner for ScriptedRunner {
-    fn run(&self, program: &str, args: &[String], dir: &str, env_extra: &[String]) -> Result<()> {
-        //
-        // - 先记录再决定是否失败，确保即使模拟失败也能检查调用参数。
+    fn record(&self, program: &str, args: &[String], dir: &str, env_extra: &[String]) {
         self.commands.borrow_mut().push(CommandSpec {
             program: program.to_string(),
             args: args.to_vec(),
             dir: dir.to_string(),
             env: env_extra.to_vec(),
         });
+    }
+}
+
+impl Runner for ScriptedRunner {
+    fn run(&self, program: &str, args: &[String], dir: &str, env_extra: &[String]) -> Result<()> {
+        self.record(program, args, dir, env_extra);
         if let Some(err) = self.fail.borrow().clone() {
             return Err(err);
         }
         Ok(())
+    }
+
+    fn output(
+        &self,
+        program: &str,
+        args: &[String],
+        dir: &str,
+        env_extra: &[String],
+    ) -> Result<String> {
+        self.record(program, args, dir, env_extra);
+        self.outputs.borrow_mut().pop_front().unwrap_or_else(|| {
+            assert_eq!(args, ["env", "GOWORK"], "missing response for {args:?}");
+            Ok("/workspace/go.work\n".into())
+        })
     }
 }
 
@@ -616,23 +640,19 @@ impl Runner for ScriptedRunner {
 #[derive(Clone, Debug, Default)]
 pub struct ProdRunner;
 
-impl Runner for ProdRunner {
-    fn run(&self, program: &str, args: &[String], dir: &str, env_extra: &[String]) -> Result<()> {
-        //
-        // - 子进程环境默认继承当前进程，只对传入的附加变量做覆盖/补充。
-        // - 非零退出会被包装成 `Error::exit`，供上层转成统一的 fatal 分支。
-        let mut cmd = std::process::Command::new(program);
-        cmd.args(args);
-        cmd.current_dir(dir);
-        cmd.stdout(std::process::Stdio::inherit());
-        cmd.stderr(std::process::Stdio::inherit());
+impl ProdRunner {
+    fn command(program: &str, args: &[String], dir: &str, env_extra: &[String]) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(dir).stderr(Stdio::inherit());
         for kv in env_extra {
             if let Some((k, v)) = kv.split_once('=') {
                 cmd.env(k, v);
             }
         }
-        // Inherit process env; Go appends GO111MODULE=on.
-        let status = cmd.status().map_err(Error::from)?;
+        cmd
+    }
+
+    fn check_status(status: ExitStatus) -> Result<()> {
         if !status.success() {
             // Rust displays a numeric status as `exit status: N`, while Go's
             // `exec.ExitError` uses `exit status N`.
@@ -642,6 +662,25 @@ impl Runner for ProdRunner {
             return Err(Error::exit(message));
         }
         Ok(())
+    }
+}
+
+impl Runner for ProdRunner {
+    fn run(&self, program: &str, args: &[String], dir: &str, env_extra: &[String]) -> Result<()> {
+        let status = Self::command(program, args, dir, env_extra).status()?;
+        Self::check_status(status)
+    }
+
+    fn output(
+        &self,
+        program: &str,
+        args: &[String],
+        dir: &str,
+        env_extra: &[String],
+    ) -> Result<String> {
+        let output = Self::command(program, args, dir, env_extra).output()?;
+        Self::check_status(output.status)?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 }
 
