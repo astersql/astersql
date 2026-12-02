@@ -9454,6 +9454,7 @@ dependencies = [
  "astersql-util-collate",
  "astersql-util-sqlkiller",
  "chrono-tz",
+ "log",
  "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=de31a47f395c2f46dbfea2545517ea1b27ad0096)",
  "tipb",
 ]
@@ -11538,6 +11539,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
+ "log",
  "rand 0.8.8",
  "rust_decimal",
  "serde_json",
@@ -11688,6 +11690,7 @@ dependencies = [
  "astersql-parser-mysql",
  "chrono",
  "chrono-tz",
+ "log",
  "regex",
  "rust_decimal",
  "serde",

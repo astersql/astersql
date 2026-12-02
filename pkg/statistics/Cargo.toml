@@ -23,5 +23,8 @@ types = { package = "astersql-types-datum", path = "../types/internal/datum" }
 types-field = { package = "astersql-types-field", path = "../types/internal/field" }
 vardef = { package = "astersql-sessionctx-vardef", path = "../sessionctx/vardef" }
 
+[dev-dependencies]
+log = "0.4"
+
 [package.metadata.porting]
 go-package = "pkg/statistics"

@@ -31,6 +31,7 @@ types-json-path = { package = "astersql-types-json-path", path = "internal/json_
 types-decimal = { package = "astersql-types-decimal", path = "internal/decimal" }
 
 [dev-dependencies]
+log = "0.4"
 rand = "0.8"
 rust_decimal = "1.37"
 

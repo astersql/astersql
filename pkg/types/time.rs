@@ -712,7 +712,11 @@ impl Time {
     pub fn Sub<C: TimeContext>(self, ctx: &C, other: Time) -> Duration {
         let micros = if self.Type() == mysql::TypeTimestamp && other.Type() == mysql::TypeTimestamp
         {
-            match (self.GoTime(ctx.location()), other.GoTime(ctx.location())) {
+            let left = self.GoTime(ctx.location());
+            logTimeSubGoTimeErr(ctx, left.as_ref().err());
+            let right = other.GoTime(ctx.location());
+            logTimeSubGoTimeErr(ctx, right.as_ref().err());
+            match (left, right) {
                 (Ok(a), Ok(b)) => a.signed_duration_since(b).num_microseconds().unwrap_or(0),
                 _ => 0,
             }
@@ -849,6 +853,18 @@ impl Time {
             }
         }
     }
+}
+
+/// Logs a TIMESTAMP subtraction conversion error in strict contexts.
+fn logTimeSubGoTimeErr(ctx: &impl TimeContext, error: Option<&TimeError>) {
+    let Some(error) = error else {
+        return;
+    };
+    let flags = ctx.flags();
+    if flags.ignore_invalid_date || flags.ignore_zero_in_date {
+        return;
+    }
+    log::error!("encountered error: {error}");
 }
 
 impl fmt::Display for Time {

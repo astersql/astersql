@@ -16,9 +16,10 @@
 
 - `calcDayNumber(year, month, day) -> i64`：内部日序号近似，供非 timestamp 时间转微秒；`0000-00` 特判为 0。
 - `timeMicros(Time) -> i64`：把年月日时分秒和微秒拼成单调的微秒坐标。它不创建时区对象，也不校验日期合法性。
-- `timeDifferenceNanos(upper, lower) -> i64`：timestamp 走 `Time::Sub`；其他时间类型用两个 `timeMicros` 之差乘 1000。仅由时间枚举分支使用。
+- `timeDifferenceNanos(upper, lower) -> i64`：时间枚举的 TIMESTAMP 分支走 `Time::Sub`；其他类型用两个 `timeMicros` 之差乘 1000，并在 DATE/DATETIME 标量化中复用这一计算。
 - `pub fn calcFraction(lower, upper, value) -> f64`：连续区间插值核心。`upper <= lower` 返回 `0.5`，区间外值钳到 0/1，NaN、无穷或越界计算结果也返回 `0.5`。
 - `pub fn convertDatumToScalar(&Datum, common_prefix_length) -> f64`：公开的 `Datum` 标量化入口。decimal 转换错误被折为 `0.0`；未知种类也返回 `0.0`；`KindMinNotNull`/`KindMaxValue` 分别映射到 `-f64::MAX`/`f64::MAX`。
+- `convertMysqlTimeToScalar(Time) -> f64`：DATE 和 DATETIME 相对最小 DATETIME 计算纳秒差。TIMESTAMP 先比较合法边界，然后在允许非法日期及零日期分量的 UTC 上下文中计算与 `MinTimestamp` 的纳秒差。
 - `Histogram::PreCalculateScalar(&mut self)`：公开的可变方法。空直方图或简单类型直接退出；其余目标类型重建与桶数等长的 `Histogram::Scalars`。
 - `Histogram::calcFraction(&self, index, value)`：crate 内可见的方法。它从 `Scalars[index]` 取得公共前缀（缺项时按 0），再读取桶上下界并调用标量插值；不支持的 `Datum` 种类返回 `0.5`。
 - `pub fn commonPrefixLength(&[Vec<u8>]) -> usize`：求多组字节的最长公共前缀；空输入为 0，比较上限是最短输入长度。
@@ -52,7 +53,7 @@
 
 本文件自身没有全局可变状态。持久状态只有调用方 `Histogram::Scalars: Vec<scalar>`：每个元素对应一个桶，保存 `lower`、`upper` 和 `commonPfxLen`。`PreCalculateScalar` 对受支持类型整体替换该向量，而不是增量更新；所以改变 `Bounds` 后必须由拥有者重新调用预计算，不能假设旧缓存仍有效。
 
-字节标量是有损表示：公共前缀后的第 9 字节及以后不会影响结果，且 `u64` 转 `f64` 可能丢失低位精度。这是用于选择性估计的排序近似，不是可逆编码或严格比较器。时间标量统一使用纳秒量级的 `i64` 再转 `f64`；非 timestamp 的日序号由本文件计算，timestamp 则相对 `types::MinTimestamp()` 计算。
+字节标量是有损表示：公共前缀后的第 9 字节及以后不会影响结果，且 `u64` 转 `f64` 可能丢失低位精度。这是用于选择性估计的排序近似，不是可逆编码或严格比较器。合法时间值从纳秒差转为 `f64`，历史统计中越界的 TIMESTAMP 使用紧邻合法范围的标量。
 
 `EnumRangeValues` 返回新分配的 `Vec<Datum>`，不缓存结果。`None` 同时表示类型不支持、种类不一致、具体时间类型不一致、范围过大、区间为空，或时间舍入/加法失败；调用方把这些情况统一视为“不适合枚举”。
 
@@ -77,6 +78,7 @@ RustCodeGraph 对 `pkg/statistics/scalar.rs` 给出的直接使用文件为：
 需要特别注意以下边界：
 
 - `calcFraction` 对 `upper <= lower` 一律返回中点，而不是报错；NaN 会落入有限性检查并返回 `0.5`。
+- 低于 `MinTimestamp` 的值（含零 TIMESTAMP）统一映射为 `-1.0`，合法下界映射为 `0.0`。超过 `MaxTimestamp` 的值映射为最大合法标量之后的下一个可表示 `f64`，避免上界与越界值在浮点舍入后合并，并让桶内插值和越界行数估计使用同一套边界。
 - string/bytes 的 `common_prefix_length` 超过实际长度时，`get` 失败并返回 `0.0`，不会 panic。
 - `Histogram::calcFraction` 的 `Scalars.get(index)` 对缓存缺项容错为公共前缀 0，但随后 `GetLower(index)`/`GetUpper(index)` 仍要求合法桶下标。
 - 枚举阈值是“少于 10 个输出”，恰好 10 个也拒绝；两个端点都排除且区间无剩余时拒绝。
@@ -95,12 +97,12 @@ RustCodeGraph 对 `pkg/statistics/scalar.rs` 给出的直接使用文件为：
 
 已验证的语义差异/迁移边界如下：
 
-- Go 为非法/零日期定义了 `UTCWithAllowInvalidDateCtx`，timestamp 标量化和枚举使用允许非法日期的上下文；Rust 当前使用 `types::DefaultStmtNoWarningContext`，没有本文件级等价上下文。不能仅凭 Go 注释断言 Rust 对非法日期完全等价。
+- 对齐 Go `8c6cb106410cd4f01944875235e3b34527b85224` 的 TIMESTAMP 标量化。Rust 以 `f64::next_up` 对应 `math.Nextafter(maxScalar, math.Inf(1))`。区间枚举沿用默认无警告语句上下文。
 - Go `TestCalcFraction` 包含 MySQL BIT/BinaryLiteral 案例；Rust 的 `convertDatumToScalar` 与 `Histogram::calcFraction` 当前没有对应 `KindBinaryLiteral` 分支，独立 Rust 类型矩阵也未覆盖 BIT。因此 BIT 的对齐状态是“未支持/未验证”，不是已迁移能力。
 - Go 的 `PreCalculateScalar` 对简单数值类型直接从块行读取值，decimal/time/bytes/string 使用缓存；Rust `Histogram::calcFraction` 统一从 `Datum` 取三点再标量化，对受支持种类结果意图相同，但实现路径不同。
 - Rust 为非 timestamp 时间引入 `calcDayNumber`/`timeMicros`，避免完全依赖 `Time::Sub`；Go 版本统一通过其时间上下文做 `Sub`。现有 Rust 测试验证普通 DATE/DATETIME 的天差和枚举，但非法日期兼容性仍未验证。
 
-Go 测试 `TestCalcFraction` 和 `TestEnumRangeValues` 是移植意图的权威对照；Rust 的 `pkg/statistics/scalar_test.rs` 用六个独立测试覆盖主要类型矩阵、边界、时间精度、空/大区间及回绕行为。
+Rust 的 `pkg/statistics/scalar_test.rs` 覆盖主要类型矩阵、时间精度、空/大区间和回绕行为，并复现上游新增的零 TIMESTAMP 标量、超上界桶内插值及零 TIMESTAMP 桶下界的越界行数估计。
 
 ## 扩展指南
 
@@ -108,6 +110,6 @@ Go 测试 `TestCalcFraction` 和 `TestEnumRangeValues` 是移植意图的权威�
 
 新增可枚举类型时，应在 `EnumRangeValues` 增加同种类校验、精度/步长定义、开闭端点处理、溢出保护和严格的 `< maxNumStep` 数量限制。不要把枚举上限放宽而不评估 `row_count_column.rs`/`row_count_index.rs` 中逐点等值估算的 CPU 成本。
 
-所有 Rust 测试应继续放在独立的 `pkg/statistics/scalar_test.rs`，不要嵌入生产源文件。至少同步覆盖：区间内/外/退化/NaN 比例，新的类型矩阵，转换失败回退，开闭端点，空与超大范围，定宽整数边界，时间类型/FSP/时区或非法日期。Go 语义变化还应对照更新 `pkg/statistics/scalar.go` 与 `scalar_test.go` 的差异，尤其关注 BIT 和非法日期上下文这两个当前缺口。
+所有 Rust 测试应继续放在独立的 `pkg/statistics/scalar_test.rs`，不要嵌入生产源文件。至少同步覆盖：区间内/外/退化/NaN 比例，新的类型矩阵，转换失败回退，开闭端点，空与超大范围，定宽整数边界，时间类型/FSP/时区或非法日期。
 
 涉及 `Histogram::Scalars` 的改动还应复核 `pkg/statistics/histogram.rs` 的桶内估算、越界估算、TopN 抽取和桶合并，以及 `pkg/statistics/table.rs` 的缓存刷新接线；涉及枚举返回契约的改动应复核两个 planner 调用方在 `None` 时是否仍正确回退到范围估算。

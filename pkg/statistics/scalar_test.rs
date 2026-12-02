@@ -31,6 +31,14 @@ fn time_datum(year: i32, month: i32, day: i32, time_type: u8) -> types::Datum {
     ))
 }
 
+fn timestamp_datum(core_time: types::CoreTime) -> types::Datum {
+    types::NewTimeDatum(types::NewTime(
+        core_time,
+        types::mysql::TypeTimestamp,
+        types::DefaultFsp,
+    ))
+}
+
 /// 验证 calcFraction 边界、公共前缀长度与字节标量序。
 #[test]
 fn scalar_conversion_and_fraction_match_boundaries() {
@@ -130,6 +138,99 @@ fn datum_fraction_matches_go_type_matrix() {
             "expected {expected}, got {actual}"
         );
     }
+}
+
+#[test]
+fn TestCalcFraction() {
+    let zero = timestamp_datum(types::CoreTime(0));
+    let near_min = timestamp_datum(types::FromDate(1970, 1, 1, 0, 0, 2, 0));
+    let upper = timestamp_datum(types::FromDate(1970, 1, 1, 0, 0, 3, 0));
+    let max = types::NewTimeDatum(types::MaxTimestamp());
+    let after_max = timestamp_datum(types::FromDate(9999, 12, 31, 23, 59, 59, 0));
+    let field_type = types::NewFieldType(types::mysql::TypeTimestamp);
+
+    for (lower, upper, value, expected) in [
+        (zero, upper, near_min, 0.5),
+        (max, after_max.clone(), after_max, 1.0),
+    ] {
+        let mut histogram = NewHistogram(0, 0, 0, 0, &field_type, 1, 0);
+        histogram.AppendBucket(&lower, &upper, 0, 0);
+        histogram.PreCalculateScalar();
+        let actual = histogram.calcFraction(0, &value);
+        assert!(
+            (actual - expected).abs() <= 1e-9,
+            "expected {expected}, got {actual}"
+        );
+    }
+}
+
+#[test]
+fn TestConvertMysqlTimeToScalarTimestampBounds() {
+    thread_local! {
+        static ERROR_LOGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    struct ErrorObserver;
+
+    impl log::Log for ErrorObserver {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Error
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata())
+                && record.args().to_string().starts_with("encountered error:")
+            {
+                ERROR_LOGS.set(ERROR_LOGS.get() + 1);
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    log::set_logger(&ErrorObserver).unwrap();
+    log::set_max_level(log::LevelFilter::Error);
+
+    let zero = timestamp_datum(types::CoreTime(0));
+    let zero_scalar = convertDatumToScalar(&zero, 0);
+    assert_eq!(ERROR_LOGS.get(), 0);
+    assert_eq!(zero_scalar, -1.0);
+
+    let before_min = timestamp_datum(types::FromDate(1970, 1, 1, 0, 0, 0, 999_999));
+    assert_eq!(convertDatumToScalar(&before_min, 0), -1.0);
+    let min = types::NewTimeDatum(types::MinTimestamp());
+    assert_eq!(convertDatumToScalar(&min, 0), 0.0);
+
+    let max = types::NewTimeDatum(types::MaxTimestamp());
+    let after_max = timestamp_datum(types::FromDate(9999, 12, 31, 23, 59, 59, 0));
+    let max_scalar = convertDatumToScalar(&max, 0);
+    let after_max_scalar = convertDatumToScalar(&after_max, 0);
+    assert!(after_max_scalar.is_finite() && after_max_scalar > max_scalar);
+    assert_eq!(after_max_scalar.to_bits(), max_scalar.to_bits() + 1);
+}
+
+#[test]
+fn TestOutOfRangeRowCountZeroTimestampLowerBound() {
+    let field_type = types::NewFieldType(types::mysql::TypeTimestamp);
+    let zero = timestamp_datum(types::CoreTime(0));
+    let upper = timestamp_datum(types::FromDate(1970, 1, 1, 0, 0, 3, 0));
+    let right = timestamp_datum(types::FromDate(1970, 1, 1, 0, 0, 4, 0));
+    let mut histogram = NewHistogram(0, 0, 0, 0, &field_type, 1, 0);
+    histogram.AppendBucket(&zero, &upper, 2, 1);
+
+    let estimate = histogram.OutOfRangeRowCount(&upper, &right, 100, 100, 2, true, 0.5);
+    assert!(
+        (estimate.Est - 45.937_499_984_687_506).abs() <= 1e-9,
+        "{estimate:?}"
+    );
+    assert!(
+        (estimate.MinEst - 18.374_999_993_875).abs() <= 1e-9,
+        "{estimate:?}"
+    );
+    assert!(
+        (estimate.MaxEst - 73.499_999_975_5).abs() <= 1e-9,
+        "{estimate:?}"
+    );
 }
 
 /// 小整数开区间应枚举中间值；过大区间返回 None。

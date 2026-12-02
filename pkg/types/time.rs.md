@@ -20,6 +20,7 @@
 - `Duration { Duration: i64, Fsp: i32 }`：纳秒时长及显示精度。`MinTime`/`MaxTime` 是 `±3_020_399` 秒的纳秒值，对应 `±838:59:59`；`splitDuration` 将其拆成符号、累计小时、分、秒、微秒。
 - 构造与解析入口：`FromDate` 不做语义范围检查，`FromDateChecked` 只检查位宽；`ParseTime`/`ParseDatetime`/`ParseTimestamp`/`ParseDate` 解析字符串，`ParseTimeFromNum` 及整数/浮点/Decimal 包装器解析数值，`ParseDuration` 解析 TIME。
 - 校验与转换入口：`Time::Check` 应用上下文、日历合法性和 TIMESTAMP UTC 范围；`GoTime`、`AdjustedGoTime`、`ConvertTimeZone` 负责 `chrono`/`chrono_tz` 转换；`Time::{Add,Sub,RoundFrac,Convert}` 与 `Duration` 同名方法负责算术和类型转换。
+- `logTimeSubGoTimeErr`：为 TIMESTAMP 相减的每个操作数判断是否记录 `GoTime` 转换错误。
 - 格式/区间入口：`DateFormat`、`DurationFormat`、`StrToDate`、`TimestampDiff`、`ExtractDatetimeNum`、`ExtractDurationNum`、`ParseDurationValue`、`ExtractDurationValue`、`GetFormatType`。
 - 只读表与懒初始化状态：`MonthNames`、`WeekdayNames` 及内部缩写表支持英文格式化；`TZ_SUFFIX: LazyLock<Regex>` 只初始化一次，用于识别输入末尾时区。文件没有条件编译项。
 
@@ -44,7 +45,7 @@
 
 ## 依赖与调用关系
 
-编译接线为 `pkg/types/internal/time/lib.rs` → 本文件 → `pkg/types/lib.rs` 的 `time` 重导出。直接依赖为 `parser_mysql::type` 的 MySQL 类型码、同一内部 crate 定义的 `CoreTime`、`chrono`/`chrono-tz` 的日历和时区、`regex` 的时区后缀与复合 interval 数字提取、`rust_decimal` 的数值转换，以及 `serde` 的结构派生。`pkg/types/internal/time/Cargo.toml` 没有 feature 开关；根 `pkg/types/Cargo.toml` 只通过路径依赖聚合它。
+编译接线为 `pkg/types/internal/time/lib.rs` → 本文件 → `pkg/types/lib.rs` 的 `time` 重导出。直接依赖为 `parser_mysql::type` 的 MySQL 类型码、同一内部 crate 定义的 `CoreTime`、`chrono`/`chrono-tz` 的日历和时区、`regex` 的时区后缀与复合 interval 数字提取、`rust_decimal` 的数值转换、`serde` 的结构派生，以及 `log` 的错误日志。`pkg/types/internal/time/Cargo.toml` 没有 feature 开关；根 `pkg/types/Cargo.toml` 通过路径依赖聚合它。
 
 核心内部调用边包括：`ParseTime` → `parseTime`；`parseTime` → `CheckFsp`、`GetTimezone`、`ParseDateFormat`、`parse_fraction`、`parse_digit_datetime_string`、`Time::Check`；`ParseDuration` → `matchDuration`，失败时可回退 `ParseTime` → `Time::ConvertToDuration`；`Time::Check` → `AdjustedGoTime` 并对 TIMESTAMP 做 UTC 范围判断；`Time::DateFormat` → day/week/name 辅助；`ExtractDurationValue` → `ParseDurationValue`/单单位解析。
 
@@ -54,6 +55,7 @@ RustCodeGraph 将本文件标为被 77 个文件使用。图查询确认 `ParseT
 
 - `CheckFsp(-1)` 使用默认 0，其他负值报错，超过 6 的值降为 6。`NewTime`/`SetFsp` 则直接 clamp，调用方需要区分“校验入口”和“布局入口”。
 - `GoTime` 对 DST 空洞返回错误，对歧义时间选择较早 instant；`AdjustedGoTime` 专供 TIMESTAMP 检查等兼容路径，在空洞中最多向前搜索 240 分钟。`ConvertTimeZone` 对全零时间直接成功，不尝试构造日历。
+- 两个 TIMESTAMP 相减时，`Time::Sub` 转换两个操作数，严格上下文为每个转换错误记录一条 error 日志。`ignore_invalid_date` 或 `ignore_zero_in_date` 任一启用即可抑制这些日志；转换失败的时长回退和 FSP 计算与上下文的日志选择无关。
 - TIMESTAMP 合法性以 `ctx.location()` 解释输入，再按 UTC 边界判断；显式时区后缀只允许 `Z` 或不超过 `±14:00` 的偏移。无效日期、无效偏移、chrono 无法表达的本地时间都返回 `TimeError`。
 - `ParseDuration` 拒绝分钟/秒大于 59 和超过 `838:59:59` 的值；`Duration::Add` 同时检查 `i64` 溢出和 MySQL 范围。`TruncateOverflowMySQLTime` 是不同契约：返回截断后的边界值和一个可选错误。
 - 小数秒最多保留 6 位并 half-up；进位可跨秒/日。`RoundFrac`、`parse_fraction`、字符串解析和数值解析必须维持同一 FSP 语义，尤其要覆盖负时长和 `9999995` 进位。
@@ -64,6 +66,8 @@ RustCodeGraph 将本文件标为被 77 个文件使用。图查询确认 `ParseT
 
 本文件没有异步任务、线程、锁、通道、事务或 I/O 资源。`Time`、`Duration`、上下文标志和 `CoreTime` 都是可复制值；修改型方法通过 `&mut self` 独占访问，其他运算通常返回新值。`MonthNames`、`WeekdayNames` 和格式表是只读静态数据。
 
+减法诊断交给进程配置的 `log` 实现，本文件不持有日志资源。
+
 唯一带初始化生命周期的全局对象是 `TZ_SUFFIX: LazyLock<Regex>`：首次调用 `GetTimezone` 时线程安全地编译一次，随后共享只读正则。`parse_composite_duration_value` 当前每次调用都会新建一个数字提取 `Regex`，而格式化与解析还会分配 `String`/`Vec`；这些临时值按 Rust 所有权自动释放。若优化热路径，应保持解析顺序、warning 和错误优先级，并以独立测试/基准证明没有改变 Go 兼容行为。
 
 `CurrentTime`、`Duration::ConvertToTime` 和 `Duration::ConvertToYear` 会读取当前系统时间，因此结果依赖调用时刻；可复现逻辑应使用 `ConvertToTimeWithTimestamp` 和 `ConvertToYearFromNow` 注入明确的 `now`。
@@ -71,6 +75,8 @@ RustCodeGraph 将本文件标为被 77 个文件使用。图查询确认 `ParseT
 ## 与 Go 版本的对应关系
 
 Rust 保留了 Go 风格的公开命名、`Time`/`Duration` 字段语义、CoreTime 位布局、FSP 常量、两位年份规则、零日期策略、TIMESTAMP 范围、TIME 上限、packed 编码、DATE_FORMAT/STR_TO_DATE、EXTRACT 和 INTERVAL 入口。
+
+Go `8c6cb106410cd4f01944875235e3b34527b85224` 新增的减法日志条件由同名辅助函数实现，`log::error!` 沿用 `encountered error` 消息前缀。Rust 的 `GoTime` 对转换失败返回 `Err`，减法沿用零时长回退。Go 的 `GoTime` 同时提供归一化时间和错误，减法继续使用该时间。
 
 实现手段存在明确差异。Go 使用 `time.Time`/`*time.Location` 和包内 `Context`，Rust 使用 `chrono::DateTime<Tz>`、`chrono_tz::Tz` 与轻量 `TimeContext` trait；Go 的警告/错误处理接入更完整的语句上下文，Rust 通过 `append_warning` 抽象，默认实现会忽略 warning。Go `Time` 自定义 JSON 文本编解码，Rust 当前在 `Time`/`Duration` 上派生 `Serialize`/`Deserialize`，默认结构形状不等价于 Go 的字符串 JSON，不能把“派生可序列化”描述为已完成跨语言 JSON 兼容。
 

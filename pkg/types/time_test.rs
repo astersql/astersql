@@ -2756,6 +2756,81 @@ pub fn TestTimeSub() {
     }
 }
 
+#[test]
+fn TestTimeSubTimestampGoTimeErrorLogRespectsContextFlags() {
+    thread_local! {
+        static ERROR_LOGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    struct ErrorObserver;
+
+    impl log::Log for ErrorObserver {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Error
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata())
+                && record.args().to_string().starts_with("encountered error:")
+            {
+                ERROR_LOGS.set(ERROR_LOGS.get() + 1);
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    log::set_logger(&ErrorObserver).unwrap();
+    log::set_max_level(log::LevelFilter::Error);
+
+    let zero = types::NewTime(types::CoreTime(0), mysql::TypeTimestamp, types::DefaultFsp);
+    let min = types::MinTimestamp();
+    let default_flags = crate::DefaultStmtFlags;
+    let cases = [
+        (
+            default_flags.WithIgnoreInvalidDateErr(true),
+            "ignore invalid dates",
+        ),
+        (
+            default_flags.WithIgnoreZeroInDate(true),
+            "ignore zero in dates",
+        ),
+        (
+            default_flags
+                .WithIgnoreInvalidDateErr(true)
+                .WithIgnoreZeroInDate(true),
+            "ignore invalid and zero-in-date errors",
+        ),
+    ];
+    for (left, right) in [(zero, min), (min, zero)] {
+        ERROR_LOGS.set(0);
+        let strict_duration = left.Sub(&*crate::StrictContext, right);
+        assert_eq!(
+            ERROR_LOGS.get(),
+            1,
+            "strict context logs the conversion error"
+        );
+
+        ERROR_LOGS.set(0);
+        assert_eq!(
+            left.Sub(&*crate::DefaultStmtNoWarningContext, right),
+            strict_duration
+        );
+        assert_eq!(
+            ERROR_LOGS.get(),
+            1,
+            "ignoring zero dates alone retains the conversion error log"
+        );
+
+        for (flags, name) in cases {
+            ERROR_LOGS.set(0);
+            let context = crate::DefaultStmtNoWarningContext.WithFlags(flags);
+            assert_eq!(left.Sub(&context, right), strict_duration, "{name}");
+            assert_eq!(ERROR_LOGS.get(), 0, "{name}");
+        }
+    }
+}
+
 // TestCheckMonthDay 对应 Go 的同名测试：验证 CheckMonthDay 对月份天数、闰年、零月零日和错误标志的处理。
 #[test]
 pub fn TestCheckMonthDay() {

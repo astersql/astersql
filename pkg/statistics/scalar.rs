@@ -20,6 +20,16 @@
 
 use crate::histogram::{Histogram, scalar};
 
+const UTC_WITH_ALLOW_INVALID_DATE_CTX: types::BasicTimeContext = types::BasicTimeContext {
+    flags: types::TimeFlags {
+        ignore_zero_in_date: true,
+        ignore_invalid_date: true,
+        ignore_zero_date: true,
+        cast_time_to_year_through_concat: false,
+    },
+    location: chrono_tz::UTC,
+};
+
 fn calcDayNumber(mut year: i32, month: i32, day: i32) -> i64 {
     if year == 0 && month == 0 {
         return 0;
@@ -82,23 +92,7 @@ pub fn convertDatumToScalar(value: &types::Datum, common_prefix_length: usize) -
         types::KindUint64 => value.GetUint64() as f64,
         types::KindMysqlDuration => value.GetMysqlDuration().Duration as f64,
         types::KindMysqlDecimal => value.GetMysqlDecimal().ToFloat64().unwrap_or(0.0),
-        types::KindMysqlTime => {
-            let value = value.GetMysqlTime();
-            if value.Type() == types::mysql::TypeTimestamp {
-                value
-                    .Sub(&*types::DefaultStmtNoWarningContext, types::MinTimestamp())
-                    .Duration as f64
-            } else {
-                let minimum = types::NewTime(
-                    types::FromDate(1, 1, 1, 0, 0, 0, 0),
-                    value.Type(),
-                    types::DefaultFsp,
-                );
-                timeMicros(value)
-                    .wrapping_sub(timeMicros(minimum))
-                    .wrapping_mul(1_000) as f64
-            }
-        }
+        types::KindMysqlTime => convertMysqlTimeToScalar(value.GetMysqlTime()),
         types::KindString | types::KindBytes => {
             let bytes = value.GetBytes();
             bytes
@@ -109,6 +103,31 @@ pub fn convertDatumToScalar(value: &types::Datum, common_prefix_length: usize) -
         types::KindMaxValue => f64::MAX,
         _ => 0.0,
     }
+}
+
+/// Maps a time to its histogram scalar, clamping out-of-range TIMESTAMPs
+/// immediately outside the legal scalar range.
+fn convertMysqlTimeToScalar(value: types::Time) -> f64 {
+    if value.Type() != types::mysql::TypeTimestamp {
+        return timeDifferenceNanos(value, types::MinDatetime()) as f64;
+    }
+
+    let minimum = types::MinTimestamp();
+    if value.Compare(minimum) < 0 {
+        // Zero and other before-min values in historical stats share this bound.
+        return -1.0;
+    }
+    let maximum = types::MaxTimestamp();
+    if value.Compare(maximum) > 0 {
+        let max_scalar = maximum
+            .Sub(&UTC_WITH_ALLOW_INVALID_DATE_CTX, minimum)
+            .Duration as f64;
+        // Adding 1 would round back to max_scalar and collapse the bucket.
+        return max_scalar.next_up();
+    }
+    value
+        .Sub(&UTC_WITH_ALLOW_INVALID_DATE_CTX, minimum)
+        .Duration as f64
 }
 
 impl Histogram {
