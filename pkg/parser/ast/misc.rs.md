@@ -36,7 +36,7 @@
 
 敏感输出不直接修改原节点。`TrafficStmt::secure_text` 和 `BRIEStmt::secure_text` 克隆节点，调用 `redact_url` 处理存储地址；Traffic 还把 Password 选项替换成 `xxxxxx`，之后复用正常 `restore`。`UserSpec::security_string` 只暴露身份和双密码选项，将真实认证串写成 `password = ***`；`GrantStmt`/`GrantRoleStmt` 从原始文本中截断首个大小写不敏感的 `identified` 后缀。
 
-`redact_url` 的流程是：用 `url::Url::parse` 解析；无法解析或 scheme 不在 s3/ks3/oss/azure/azblob 白名单时原样返回；把查询参数收集进 `BTreeMap<String, Vec<String>>`，以大小写不敏感且下划线等价连字符的键名匹配敏感项；敏感键的全部值折叠为单个 `xxxxxx`；最后按键排序重新序列化。这解释了输出参数顺序可能变化，以及重复敏感键只保留一个遮罩值。
+`redact_url` 的流程是：用 `url::Url::parse` 解析并移除 userinfo/fragment；scheme 不在 s3/ks3/oss/azure/azblob 白名单时删除整段 query（例如读取 `noop://blackhole?...` 得到 `noop://blackhole`）；已知协议把查询参数收集进 `BTreeMap<String, Vec<String>>`，以大小写不敏感且下划线等价连字符的键名匹配敏感项；敏感键的全部值折叠为单个 `xxxxxx`；最后按键排序重新序列化。这解释了输出参数顺序可能变化，以及重复敏感键只保留一个遮罩值。
 
 `TableOptimizerHint::restore` 先标准化提示名和查询块，再按提示名/`HintData` 组合解释载荷。索引提示要求至少一张表；LEADING 递归还原；内存字节数换算为 MB；布尔、时间范围、SET_VAR、存储引擎和普通表列表分别走专用格式；不支持的数据组合返回错误。
 
@@ -66,7 +66,7 @@
 
 大量 `restore` 返回普通 `String`，意味着它们假设字段已由语法层校验。例如 QUERY WATCH 选项的互斥只由 `check_query_watch_append` 提供，`AddQueryWatchStmt::restore` 本身不会拒绝重复类型；`ImportIntoActionTp` 目前只有 Cancel；空 identity、table 或表达式也可能被原样格式化。
 
-安全边界是 scheme 和字段白名单而非任意字符串扫描：未知 scheme、无效 URL 原样返回；S3 的 `endpoint` 不打码，而 Azure 的 `endpoint` 打码；查询键会做大小写和 `_`/`-` 归一化。新增凭据参数时若不更新 `redact_url` 白名单，会造成日志泄露风险。`GrantStmt` 的文本截断依赖单词 `identified` 的首次出现，若原文本结构发生变化应重新评估。
+安全边界是 scheme 和字段白名单而非任意字符串扫描：未知 scheme 删除 query，无法可靠解析的 URL 返回 `(invalid URL)`；S3 的 `endpoint` 不打码，而 Azure 的 `endpoint` 打码；查询键会做大小写和 `_`/`-` 归一化。新增凭据参数时若不更新 `redact_url` 白名单，参数会随未知协议 query 一并丢弃而不会原样泄露。`GrantStmt` 的文本截断依赖单词 `identified` 的首次出现，若原文本结构发生变化应重新评估。
 
 `quote_string` 是本模块的轻量 SQL 转义逻辑，不携带 charset、collation 或 `NO_BACKSLASH_ESCAPES` 上下文；Go 主 AST 使用 `format.RestoreCtx`，两者在复杂字面量上不可默认视为完全等价。
 

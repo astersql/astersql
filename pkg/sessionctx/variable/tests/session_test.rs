@@ -1100,13 +1100,13 @@ pub fn TestSetTiDBCloudStorageURI(t: &testing::T) {
     t.Cleanup(s.Close);
     let mut ctx, cancel = context.WithCancel(context::Background());
     t.Cleanup(cancel);
-    // Set to noop
+    // Set to noop. Unknown schemes drop the query on read; the stored value keeps it.
     let mut noopURI = "noop://blackhole?access-key=hello&secret-access-key=world";
     let mut err = mock.SetGlobalSysVar(ctx, vardef::TiDBCloudStorageURI, noopURI);
     require::NoError(t, err);
     let mut val, err1 = mock.SessionVars.GetSessionOrGlobalSystemVar(ctx, vardef::TiDBCloudStorageURI);
     require::NoError(t, err1);
-    require::Equal(t, noopURI, val);
+    require::Equal(t, "noop://blackhole", val);
     require::Equal(t, noopURI, vardef::CloudStorageURI.Load());
 
     // Set to s3, should fail
@@ -1157,6 +1157,16 @@ use std::time::{Duration, Instant};
 
 struct RegistryAccessor;
 
+static CLOUD_STORAGE_URI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct CloudStorageUriReset(String);
+
+impl Drop for CloudStorageUriReset {
+    fn drop(&mut self) {
+        vardef::CloudStorageURI.Store(self.0.clone());
+    }
+}
+
 impl GlobalVarAccessor for RegistryAccessor {
     fn get_global_sys_var(&self, name: &str) -> Result<String, VariableError> {
         astersql_sessionctx_variable::GetSysVar(name)
@@ -1189,6 +1199,35 @@ impl GlobalVarAccessor for RegistryAccessor {
     ) -> Result<(), VariableError> {
         Ok(())
     }
+}
+
+/// Reading the global noop URI redacts its query while retaining the original stored value.
+#[test]
+#[allow(non_snake_case)]
+fn TestSetTiDBCloudStorageURI() {
+    let _lock = CLOUD_STORAGE_URI_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reset = CloudStorageUriReset(vardef::CloudStorageURI.Load());
+
+    astersql_sessionctx_variable::register_builtin_sysvars();
+    let cloud_storage_uri = astersql_sessionctx_variable::GetSysVar(vardef::TiDBCloudStorageURI)
+        .expect("tidb_cloud_storage_uri must be registered");
+    let mut vars = astersql_sessionctx_variable::SessionVars::new(Box::new(RegistryAccessor));
+    let ctx = astersql_sessionctx_variable::Context;
+    let noop_uri = "noop://blackhole?access-key=hello&secret-access-key=world";
+    let normalized = cloud_storage_uri
+        .Validate(&mut vars, noop_uri, vardef::ScopeGlobal)
+        .expect("noop URI must be accepted");
+    cloud_storage_uri
+        .SetGlobalFromHook(&ctx, &mut vars, &normalized, false)
+        .expect("noop URI global hook must store the value");
+
+    let read_value = vars
+        .GetSessionOrGlobalSystemVar(&ctx, vardef::TiDBCloudStorageURI)
+        .expect("noop URI must be readable");
+    assert_eq!(read_value, "noop://blackhole");
+    assert_eq!(vardef::CloudStorageURI.Load(), noop_uri);
 }
 
 /// 用户变量克隆与 unset 互不影响。

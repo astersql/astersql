@@ -27,9 +27,10 @@ fn redact_url_matches_go_scheme_and_key_rules() {
         ("", ""),
         ("~/file", "~/file"),
         ("s3://bucket/file", "s3://bucket/file"),
+        ("gs://bucket/file?access-key=123", "gs://bucket/file"),
         (
-            "gs://bucket/file?access-key=123",
-            "gs://bucket/file?access-key=123",
+            "noop://blackhole?access-key=hello&secret-access-key=world",
+            "noop://blackhole",
         ),
         (
             "s3://bucket/file?access-key=123",

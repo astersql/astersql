@@ -383,13 +383,11 @@ fn test_redact_url() {
         (":", ":"),
         ("~/file", "~/file"),
         ("gs://bucket/file", "gs://bucket/file"),
+        ("gs://bucket/file?access-key=123", "gs://bucket/file"),
+        ("gs://bucket/file?secret-access-key=123", "gs://bucket/file"),
         (
-            "gs://bucket/file?access-key=123",
-            "gs://bucket/file?access-key=123",
-        ),
-        (
-            "gs://bucket/file?secret-access-key=123",
-            "gs://bucket/file?secret-access-key=123",
+            "noop://blackhole?access-key=hello&secret-access-key=world",
+            "noop://blackhole",
         ),
         ("s3://bucket/file", "s3://bucket/file"),
         (

@@ -443,7 +443,7 @@ impl SetPwdStmt {
 /// 无法可靠解析 URL 时使用的脱敏占位值。
 pub const InvalidURLPlaceholder: &str = "(invalid URL)";
 
-/// 移除 userinfo；对支持的存储协议遮盖敏感 query 并清除 fragment。
+/// 移除 userinfo/fragment；对支持的存储协议遮盖敏感 query，未知协议清除 query。
 pub fn redact_url(input: &str) -> String {
     if !input.contains("://") && !input.contains('?') {
         return input.to_owned();
@@ -482,6 +482,7 @@ pub fn redact_url(input: &str) -> String {
     };
     let _ = parsed.set_username("");
     let _ = parsed.set_password(None);
+    parsed.set_fragment(None);
     let sensitive_keys: &[&str] = match parsed.scheme().to_ascii_lowercase().as_str() {
         "s3" | "ks3" | "oss" => &[
             "access-key",
@@ -490,9 +491,11 @@ pub fn redact_url(input: &str) -> String {
             "sse-kms-context",
         ],
         "azure" | "azblob" => &["account-key", "encryption-key", "sas-token", "endpoint"],
-        _ => return parsed.to_string(),
+        _ => {
+            parsed.set_query(None);
+            return parsed.to_string();
+        }
     };
-    parsed.set_fragment(None);
     let raw_query = parsed.query().unwrap_or_default();
     if malformed_escape(raw_query) || raw_query.contains(';') {
         parsed.set_query(None);
