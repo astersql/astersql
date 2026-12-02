@@ -765,14 +765,15 @@ impl DdlSchemaBarrier for DomainBarrier {
         Ok(())
     }
 }
-fn install_service(f: &Fixture) -> Arc<super::normal_ddl_service::NormalDdlService> {
+pub(super) fn install_service(f: &Fixture) -> Arc<super::normal_ddl_service::NormalDdlService> {
     use astersql_domain::domain::{DdlService, StartMode};
     let cancellation = astersql_owner::manager::Context::new();
+    let store_uuid = f.domain.storage_handle().with_storage(|store| store.UUID());
     let owner = astersql_owner::mock::NewMockManager(
         cancellation.clone(),
         "masking-worker",
         None,
-        format!("/masking-worker/{}", f.db),
+        format!("/masking-worker/{store_uuid}"),
     );
     let domain = Arc::downgrade(&f.domain);
     let service = Arc::new(super::normal_ddl_service::NormalDdlService::new(

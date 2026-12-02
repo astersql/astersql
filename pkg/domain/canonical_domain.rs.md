@@ -22,6 +22,7 @@
 - `DdlMetadataChange`：一次写操作的结果摘要。`old_tables`/`new_tables` 供 Domain 刷新统计和外部规则，删除的列/索引 ID 供清理，`schema_version` 是提交后的版本，`changed` 决定是否需要发布运行时变化。
 - `DdlMetadataService`：规范写服务，内部只有 `Mutex<()> writer`。公开查询为 `replica_tables`、`database_names`；核心内部入口为 `mutate`、`mutate_with_kv`。
 - `DdlMetadataService` 的公开变更 API：`create_database[_with_id]`、`drop_database[_with_ttl]`、`alter_table_ttl`、`create_table`、`create_materialized_view_log`、`set/update_tiflash_replica*`、`drop_tables`、`set_shard_row_id_bits`、`rename_tables`、`truncate_table`、`replace_partitions`、`set_table_partitioning`、`set_table_placement`、`set_table_mode`、`drop_table_items`、`replace_foreign_keys`、`add_columns`、`add_index`、`rename_index`、`set_index_visibility`、`change_column`、`modify_column`、`exchange_partition`。
+- `modify_column` 在添加 AUTO_RANDOM 属性时检查列旧定义的 AUTO_INCREMENT 标志，并调用 DDL 的水位迁移函数。迁移和发布新列共享 `mutate_with_kv` 事务，校验失败时维持原有目录和分配器。
 - `tidb_string_key`、`tidb_hash_key`、`tidb_hash_prefix`：实现 TiDB `structure.TxStructure` 的 `m` 前缀与 mem-comparable 字段编码；`read_tidb_string`、`scan_tidb_hash` 是相应读取工具。
 - `publish_tidb_schema_metadata`：比较前后目录，只写变化的 DB/Table 条目并删除消失条目。
 - `allocate_id`、`assign_table_physical_ids`：分配表/分区物理 ID；保留系统 ID 不推进普通用户对象的 `next_id`。

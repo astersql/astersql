@@ -4,11 +4,13 @@
 
 use std::sync::Arc;
 
-use astersql_meta_autoid::{AutoIdError, AutoIdKey, AutoIdKeyKind, IdStore, IdTransaction, Result};
+use astersql_meta_autoid::{
+    AutoIdError, AutoIdKey, AutoIdKeyKind, IdStore, IdTransaction,
+    RUNTIME_AUTO_ID_KEY_PREFIX as AUTO_ID_KEY_PREFIX, Result, runtime_auto_id_key,
+};
 
 use crate::canonical_domain::StorageHandle;
 
-const AUTO_ID_KEY_PREFIX: &str = "mAutoID:canonical:v1";
 const SEPARATE_AUTO_INCREMENT_VERSION: u16 = 5;
 
 /// 使用 Domain 唯一 StorageHandle 持久化 AutoID 高水位。
@@ -281,13 +283,10 @@ impl KvAutoIdTransaction<'_> {
             AutoIdKeyKind::SequenceValue => "SID",
             AutoIdKeyKind::SequenceCycle => "SequenceCycle",
         };
-        astersql_kv::Key(
-            format!(
-                "{AUTO_ID_KEY_PREFIX}:DB:{}:{kind}:{}",
-                key.database_id, key.table_id
-            )
-            .into_bytes(),
-        )
+        astersql_kv::Key(runtime_auto_id_key(
+            key.database_id,
+            format!("{kind}:{}", key.table_id).as_bytes(),
+        ))
     }
 
     fn storage_error(error: impl std::fmt::Display) -> AutoIdError {

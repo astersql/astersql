@@ -13,6 +13,7 @@ DML 与统计辅助：为特殊的 session KV 表执行 INSERT/UPDATE/DELETE，�
 - 协议 prepared statement：解析并注册单条 SQL，解析字段元数据和参数标记，安全绑定 typed 参数，维护计划缓存代际和关闭时的全局配额。关键符号为 `describe_result_fields`、`prepare_protocol_statement`、`execute_protocol_statement`、`close_protocol_statement`。
 - DML 与统计辅助：为特殊的 session KV 表执行 INSERT/UPDATE/DELETE，同时把一般关系表操作转交相邻实现；收集谓词列、同步/异步直方图加载需求，处理 `ANALYZE` 列选择和 DML EXPLAIN 结果。关键符号为 `apply_session_kv_mutations`、`execute_insert`、`execute_update`、`execute_delete`、`collect_predicate_columns_point`、`analyze_columns_info`。
 - 时间戳与变量控制：解析 `SET` 表达式、读写用户/系统变量，维护事务隔离、stale read、全局开关、计划缓存失效和相关 Domain 状态。关键符号为 `select_variable`、`evaluate_set_expression`、`evaluate_stale_read_ts`、`execute_set`、`SetSessionSystemVar`。
+- `execute_set` 按布尔系统变量规则处理 `tidb_allow_remove_auto_inc`，将归一化后的值写入当前会话。使用 `SET GLOBAL` 时返回 1228。
 - 管理语句：维护资源组运行时映射及默认资源组持久化；执行当前具体运行时支持的用户、角色和授权变更，并拒绝必须进入完整 planner/executor ABI 的选项。关键符号为 `execute_create_resource_group`、`execute_alter_resource_group`、`execute_alter_user`、`execute_create_user`、`execute_grant_role`、`execute_revoke_role`、`execute_grant`、`execute_revoke`。
 - 内存控制：为长数据、编译期和执行期建立 tracker/仲裁 guard，清理内存敏感计划缓存并保存测试可观测值。关键符号为 `ChargeBoundLongData`、`begin_compile_memory_arbitration`、`init_statement_memory_tracker`、`begin_statement_memory_arbitration`。
 

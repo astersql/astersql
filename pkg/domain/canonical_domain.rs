@@ -2356,7 +2356,7 @@ impl DdlMetadataService {
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         let database = database.to_ascii_lowercase();
         let table = table.to_ascii_lowercase();
-        self.mutate(store, move |catalog| {
+        self.mutate_with_kv(store, move |catalog, txn| {
             let key = (database.clone(), table.clone());
             let old = catalog
                 .tables
@@ -2390,11 +2390,19 @@ impl DdlMetadataService {
                     None
                 };
             column.PostgreSQLHasDefault = Some(column.PostgreSQLDefaultID.is_some());
-            new.Columns[offset] = column;
             if let Some((shard_bits, range_bits)) = auto_random {
+                if old
+                    .GetAutoIncrementColInfo()
+                    .is_some_and(|auto| auto.ID == column.ID)
+                {
+                    astersql_ddl::column::migrate_auto_increment_to_auto_random(
+                        txn, old.DBID, &old, &column, shard_bits, range_bits,
+                    )?;
+                }
                 new.AutoRandomBits = shard_bits;
                 new.AutoRandomRangeBits = range_bits;
             }
+            new.Columns[offset] = column;
             catalog.tables.insert(key, new.clone());
             Ok(DdlMetadataChange {
                 old_tables: vec![(database.clone(), old)],

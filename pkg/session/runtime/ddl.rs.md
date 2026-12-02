@@ -18,6 +18,7 @@
 - `ddl_system_table_id`：仅为 `mysql` 库中的系统表选择 `astersql_meta_metadef` 固定 ID；NextGen 特有的 masking policy 还受 `IsNextGen()` 约束。
 - `validate_ddl_collation`、`validate_create_table_collations`、`ddl_collation_charset`：拒绝新排序规则模式不支持的 `_roman_ci`，并校验 database/table/column charset 与 collation 的对应关系。
 - `auto_random_bits_from_definition`：解析 `AUTO_RANDOM` shard/range bits，要求 BIGINT、合法位数和至少 27 位可分配空间，并拒绝与 `AUTO_INCREMENT`、默认值共存。
+- `MODIFY COLUMN` 将聚簇 BIGINT 自增主键改为 AUTO_RANDOM 时检查当前会话的 `tidb_allow_remove_auto_inc`，并将 shard bits 交给持久化 DDL job 或直接元数据入口。分配器水位由写入新表定义的事务迁移。
 - `execute_create_table`：本文件最大的建表入口；处理 `CREATE TABLE LIKE`、临时表、元数据构造、表选项、索引/外键/向量约束、系统 ID、持久化、预切分和 schema version 更新。
 - `execute_rename_table_pairs`：把有序 rename 链作为原子操作处理；normal DDL 模式分别使用 action 14（单表）或 47（多表），直接路径调用 `ddl_rename_tables`，保留物理 table ID。
 - `validate_unique_index_rows`：发布 UNIQUE/PRIMARY 索引前扫描现有行；普通 UNIQUE 允许包含 NULL，PRIMARY KEY 遇到 NULL 报 1138，重复非 NULL key 报 1062。

@@ -48,6 +48,8 @@ range-count 在 `register_planner_tuning_vars` 和稍后的 `register_getters_an
 
 ## 数据与状态
 
+`tidb_allow_remove_auto_inc` 注册为默认 OFF 的会话布尔变量，供 `MODIFY COLUMN` 的 AUTO_INCREMENT 转换校验读取。
+
 `tidb_analyze_sampled_ndv_threshold` 注册为仅 global 的 TypeUnsigned，定义默认值 0，范围 `0..=i64::MAX`。GetGlobal 读取 `vardef::AnalyzeSampledNDVThreshold.Load()`，SetGlobal 解析 i64 后 Store；值转换失败返回 wrong_type。通用 Validate 负责 scope/范围约束，直接调用 hook 不等同于走完整 Validate 链。新集群 500000000 初值来自 `sysvar.rs` 的初始化函数，不能改称本注册项默认值。
 
 - `REGISTER: Once`：注册生命周期哨兵，不保存变量内容。

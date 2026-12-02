@@ -26,6 +26,12 @@
 
 use std::collections::HashSet;
 
+use astersql_kv as kv;
+use astersql_meta::{self as meta, transaction_meta_hash_key};
+use astersql_meta_autoid::{ShardIdFormat, runtime_auto_id_key};
+use astersql_meta_model as model;
+use astersql_parser_mysql::r#type as mysql;
+
 /// Schema 对象（列、索引等）在在线 DDL 状态机中的可见性状态。
 ///
 /// 每个状态限定了该对象对 DML（增删改查）操作的可见程度：
@@ -499,6 +505,69 @@ pub fn check_new_auto_random_bits(
     } else {
         Ok(())
     }
+}
+
+/// Move the durable high-water mark into AUTO_RANDOM in the same transaction
+/// that publishes the converted column. Both allocator stores can contain a
+/// reservation from CREATE TABLE or DML, including the single-point allocator.
+pub fn migrate_auto_increment_to_auto_random(
+    txn: &mut dyn kv::Transaction,
+    db_id: i64,
+    table: &model::TableInfo,
+    column: &model::ColumnInfo,
+    shard_bits: u64,
+    range_bits: u64,
+) -> Result<(), kv::errors::SharedError> {
+    let source_field = if table.SepAutoInc() {
+        meta::auto_increment_id_key(table.ID)
+    } else {
+        meta::auto_table_id_key(table.ID)
+    };
+    let random_field = meta::auto_random_table_id_key(table.ID);
+    let db_key = meta::db_key(db_id);
+    let keys = |field: &[u8]| {
+        [
+            transaction_meta_hash_key(&db_key, field),
+            kv::Key(runtime_auto_id_key(db_id, field)),
+        ]
+    };
+    let sources = keys(&source_field);
+    let targets = keys(&random_field);
+    let ctx = kv::Context::default();
+    let read = |key: &kv::Key| match txn.Get(&ctx, key.clone(), &[]) {
+        Ok(entry) => std::str::from_utf8(&entry.Value)
+            .map_err(|err| kv::errors::New(err.to_string()))?
+            .parse::<i64>()
+            .map(|base| base as u64)
+            .map_err(|err| kv::errors::New(err.to_string())),
+        Err(err) if kv::IsErrNotFound(&err) => Ok(0),
+        Err(err) => Err(err),
+    };
+    let base = read(&sources[0])?.max(read(&sources[1])?);
+    // Go advances the source by one before the capacity check. Deleting both
+    // source keys in this transaction also makes a concurrent reservation conflict.
+    let next = base.saturating_add(1);
+    let format = ShardIdFormat::new(
+        mysql::HasUnsignedFlag(column.GetFlag()),
+        shard_bits,
+        range_bits,
+    );
+    let used_bits = u64::from(u64::BITS - next.leading_zeros());
+    if used_bits > format.incremental_bits {
+        let max_shard_bits = shard_bits.saturating_sub(used_bits - format.incremental_bits);
+        return Err(kv::errors::New(format!(
+            "[ddl:8216]Invalid auto random: max allowed auto_random shard bits is {max_shard_bits}, but got {shard_bits} on column `{}`",
+            column.Name.O,
+        )));
+    }
+    let base = next.max(read(&targets[0])?).max(read(&targets[1])?);
+    for key in targets {
+        txn.Set(key, (base as i64).to_string().into_bytes())?;
+    }
+    for key in sources {
+        txn.Delete(key)?;
+    }
+    Ok(())
 }
 
 /// 查找引用了指定列的第一个外键约束（删列/改列前需检查外键依赖）。

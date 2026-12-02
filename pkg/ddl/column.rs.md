@@ -2,7 +2,7 @@
 
 ## 文件定位
 
-提供 AUTO_RANDOM 位宽检查、外键查找、表达式索引隐藏列名还原等无 I/O 辅助函数。
+提供列元数据辅助函数，并在调用方的 KV 事务内迁移 AUTO_INCREMENT 分配器水位。
 
 ## 核心职责
 
@@ -29,6 +29,7 @@
 - `build_elements`：生成先列后索引的 `(id, "column"|"index")` 列表。RustCodeGraph/`rg` 未发现当前 Rust 生产调用者，属于已公开但尚未接入生产流程的辅助 API。
 - `check_add_column_too_many_columns`：比较调用者传入的数量与限制；限制值不在本文件读取全局配置。
 - `check_new_auto_random_bits`：以饱和减法计算 `64 - shard_bits - range_bits`，比较当前 ID 实际占用位数；当前 Rust 生产代码中未发现调用者。
+- `migrate_auto_increment_to_auto_random` 按 `SepAutoInc()` 选择 IID 或共享 TID，校验迁移后的水位并更新 TARID。
 - `get_column_foreign_key_info`：返回第一个按精确字符串匹配引用列名的外键；当前 Rust 生产代码中未发现调用者。
 - `expression_index_origin_name`：去掉可选 `_V$_` 前缀，再去掉最后一个下划线后的后缀；当前 Rust 生产代码中未发现调用者。
 
@@ -47,6 +48,8 @@
 
 ## 数据与状态
 
+迁移同时读取 Go 元数据 hash 与 Rust 运行时的扁平键。两种布局中活动源的较大持久化水位加一用于容量检查，以保留缓存预留值与已删除高 ID 的分配历史。目标 TARID 保持单调递增，随后清除活动源对应的两个键，保留另一种源字段。
+
 `TableInfo` 是本文件所有变换的聚合根。关键不变量是：`max_column_id` 至少不小于已分配列 ID；`columns` 的向量顺序就是逻辑列顺序；每个 `ColumnInfo.offset` 应与向量下标一致。`move_column_info` 和删除函数在变换后全量重写 offset，`init_and_add_column_to_table` 则利用追加前的长度设置新列 offset。
 
 `ColumnInfo` 同时保存稳定属性和在线变更中间态：`state` 控制可见阶段；`prevent_null_insert` 支持 NULL 到 NOT NULL 的过渡；`origin_default_value` 保存变更期间旧数据语义；`change_dependency_offset` 记录 changing 列依赖的旧列位置；`generated_*` 与 `dependencies` 描述生成列。该结构是值对象，没有内部同步或惰性加载。
@@ -57,7 +60,7 @@
 
 ## 依赖与调用关系
 
-本文件源码只直接依赖标准库 `std::collections::HashSet`，不直接使用 `pkg/ddl/Cargo.toml` 中列出的外部 crate。它通过本 crate 的公开模块边界被其他 DDL 文件使用。
+列元数据辅助函数使用标准库。水位迁移使用 `astersql-kv` 的事务接口、`astersql-meta` 的键编码、`astersql-meta-model` 的表版本和 `astersql-meta-autoid` 的位宽规则。
 
 已核实的生产调用边包括：
 
@@ -83,11 +86,13 @@ RustCodeGraph `status` 显示索引包含 11,467 个文件、307,296 个节点�
 
 ## 并发与资源生命周期
 
-本文件不创建线程、异步任务、锁、通道、事务、文件句柄或网络连接。所有变更都通过 `&mut TableInfo` 或 `&mut IndexColumn` 在调用者持有的对象上同步完成，生命周期由 Rust 借用规则约束。
+持久化 `MODIFY COLUMN` 与 Domain 直接元数据路径都在发布新列的同一个 KV 事务内迁移。活动源键的删除会与同键的并发分配写入冲突。位宽超限在写入前返回 8216。
 
-这不等于完整 DDL 无并发问题。Go `checkNewAutoRandomBits` 会先对 allocator 执行 `Inc(1)`，以避免 DML 并发更新造成检查过时；Rust `check_new_auto_random_bits` 只接收已给定的 `current_id`，其新鲜性与同步责任完全属于调用者。类似地，schema version、job checkpoint、owner failover 和回填资源都由上层 DDL 框架管理，本文件没有持久化点，进程失败后也没有独立恢复能力。
+列和索引辅助函数同步修改调用者持有的对象。水位迁移借用调用方创建的事务，事务提交、schema version 和 owner 恢复由上层 DDL 负责。
 
 ## 与 Go 版本的对应关系
+
+- `migrate_auto_increment_to_auto_random` 对应 `checkAndApplyAutoRandomBits` 的转换分支与 `95c89143eb1fcda2d2ef1050b906db2c4a71ff25` 的 accessor 选择。Rust 同时更新由现有 DML 和 Go 兼容分配器使用的两种键布局。
 
 - Rust `init_and_add_column_to_table` 对应 Go `InitAndAddColumnToTable`：都分配列 ID、强制 `StateNone`、以表尾 offset 追加；Rust 返回 ID，Go 返回列指针。
 - Rust `check_after_position_exists`、`locate_offset_to_move` 分别对应 Go `CheckAfterPositionExists`、`LocateOffsetToMove`。FIRST/AFTER 和当前列位于目标前后的 offset 算法一致；Rust 不包含 Go 对未知位置枚举的 default 分支，因为 Rust enum 已封闭取值。

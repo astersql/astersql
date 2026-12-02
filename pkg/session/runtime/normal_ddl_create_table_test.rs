@@ -279,6 +279,221 @@ fn counter(f: &Fixture, t: i64, prefix: &str) -> i64 {
     let v = txn.Get(&astersql_kv::Context::default(), key, &[]).unwrap();
     std::str::from_utf8(&v.Value).unwrap().parse().unwrap()
 }
+
+fn migration_counters(f: &Fixture, table: i64) -> ([u64; 3], [u64; 3]) {
+    use astersql_kv::{Context, IsErrNotFound, Key};
+    let mut txn = f
+        .domain
+        .storage_handle()
+        .with_storage(|s| s.Begin(&[]))
+        .unwrap();
+    let database = format!("DB:{}", f.db);
+    let read = |key| match txn.Get(&Context::default(), key, &[]) {
+        Ok(entry) => std::str::from_utf8(&entry.Value).unwrap().parse().unwrap(),
+        Err(error) if IsErrNotFound(&error) => 0,
+        Err(error) => panic!("read AutoID counter: {error}"),
+    };
+    let fields = ["TID", "IID", "TARID"].map(|kind| format!("{kind}:{table}"));
+    let meta = fields.each_ref().map(|field| {
+        read(super::normal_ddl_fixture::hash(
+            database.as_bytes(),
+            field.as_bytes(),
+        ))
+    });
+    let runtime = fields.map(|field| {
+        read(Key(
+            format!("mAutoID:canonical:v1:{database}:{field}").into_bytes()
+        ))
+    });
+    txn.Rollback().unwrap();
+    (meta, runtime)
+}
+
+#[test]
+fn test_auto_increment_force_auto_id_cache_migration() {
+    let f = Fixture::new();
+    let _service = super::normal_ddl_masking_policy_test::install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    session.execute("USE test").unwrap();
+    session
+        .execute("SET @@tidb_allow_remove_auto_inc = true")
+        .unwrap();
+    session.execute("CREATE TABLE t (id BIGINT PRIMARY KEY CLUSTERED AUTO_INCREMENT, payload VARCHAR(10)) AUTO_ID_CACHE=1").unwrap();
+    for _ in 0..64 {
+        session
+            .execute("INSERT INTO t(payload) VALUES ('old')")
+            .unwrap();
+    }
+    let table = f.domain.table_by_name("test", "t").unwrap();
+    let (meta, runtime) = migration_counters(&f, table.ID);
+    assert_eq!((meta[0], runtime[0]), (0, 0));
+    let base = meta[1].max(runtime[1]);
+    assert!(base >= 64);
+    session
+        .execute("ALTER TABLE t MODIFY COLUMN id BIGINT AUTO_RANDOM(1)")
+        .unwrap();
+    let (meta, runtime) = migration_counters(&f, table.ID);
+    assert_eq!((meta[1], runtime[1]), (0, 0));
+    assert_eq!((meta[2], runtime[2]), (base + 1, base + 1));
+    session
+        .execute("INSERT INTO t(payload) VALUES ('new')")
+        .unwrap();
+    let old = &session
+        .execute("SELECT COUNT(*) FROM t WHERE payload='old'")
+        .unwrap()[0]
+        .rows;
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0], ["64"]);
+    let new = &session
+        .execute("SELECT id FROM t WHERE payload='new'")
+        .unwrap()[0]
+        .rows;
+    assert_eq!(new.len(), 1);
+    assert!(new[0][0].parse::<u64>().unwrap() & ((1_u64 << 62) - 1) > base);
+}
+
+#[test]
+fn test_auto_random_allocator_migration() {
+    const HIGH_ID: u64 = 1 << 20;
+    const OVERFLOW_ID: u64 = 1 << 60;
+
+    for durable in [false, true] {
+        let f = Fixture::new();
+        let _service = durable.then(|| super::normal_ddl_masking_policy_test::install_service(&f));
+        let session = super::ConcreteSession::new(f.domain.clone());
+        let other = super::ConcreteSession::new(f.domain.clone());
+        session.execute("USE test").unwrap();
+        other.execute("USE test").unwrap();
+        // This ALTER reaches the migration on both metadata paths.
+        session.execute("CREATE TABLE t (id BIGINT PRIMARY KEY CLUSTERED AUTO_INCREMENT, payload INT) AUTO_ID_CACHE=1").unwrap();
+        let alter_error = session
+            .execute("ALTER TABLE t MODIFY COLUMN id BIGINT AUTO_RANDOM(5)")
+            .err()
+            .expect("converting AUTO_INCREMENT requires a session opt-in");
+        assert!(
+            alter_error
+                .to_string()
+                .contains("tidb_allow_remove_auto_inc"),
+            "{alter_error}"
+        );
+        session.execute("DROP TABLE t").unwrap();
+        session
+            .execute("SET @@tidb_allow_remove_auto_inc = true")
+            .unwrap();
+
+        for cache in [1, 10] {
+            for unsigned in [false, true] {
+                let column_type = if unsigned {
+                    "BIGINT UNSIGNED"
+                } else {
+                    "BIGINT"
+                };
+                let incremental_bits = if unsigned { 59 } else { 58 };
+                let mask = (1_u64 << incremental_bits) - 1;
+                for populated in [false, true] {
+                    let scenario = (durable, cache, unsigned, populated);
+                    session.execute(&format!("CREATE TABLE t (id {column_type} PRIMARY KEY CLUSTERED AUTO_INCREMENT, payload INT) AUTO_ID_CACHE={cache} AUTO_INCREMENT={HIGH_ID}")).unwrap();
+                    if populated {
+                        session
+                            .execute(&format!(
+                                "INSERT INTO t VALUES (1,10),(2,20),({},30)",
+                                HIGH_ID * 2
+                            ))
+                            .unwrap();
+                        session
+                            .execute(&format!("DELETE FROM t WHERE id={}", HIGH_ID * 2))
+                            .unwrap();
+                    }
+                    let table = f.domain.table_by_name("test", "t").unwrap();
+                    let (meta, runtime) = migration_counters(&f, table.ID);
+                    let source = usize::from(cache == 1);
+                    let other_source = 1 - source;
+                    let base = meta[source].max(runtime[source]);
+                    assert!(
+                        base >= if populated { HIGH_ID * 2 } else { HIGH_ID - 1 },
+                        "{scenario:?}"
+                    );
+                    session
+                        .execute(&format!(
+                            "ALTER TABLE t MODIFY COLUMN id {column_type} AUTO_RANDOM(5)"
+                        ))
+                        .unwrap();
+                    let (after_meta, after_runtime) = migration_counters(&f, table.ID);
+                    assert_eq!(after_meta[2], base + 1, "{scenario:?}");
+                    assert_eq!(after_runtime[2], base + 1, "{scenario:?}");
+                    assert_eq!(
+                        (after_meta[source], after_runtime[source]),
+                        (0, 0),
+                        "{scenario:?}"
+                    );
+                    assert_eq!(
+                        (after_meta[other_source], after_runtime[other_source]),
+                        (meta[other_source], runtime[other_source]),
+                        "{scenario:?}"
+                    );
+
+                    other
+                        .execute("INSERT INTO t(payload) VALUES (30),(40)")
+                        .unwrap();
+                    session
+                        .execute("INSERT INTO t(payload) VALUES (50)")
+                        .unwrap();
+                    let rows = &session
+                        .execute("SELECT id,payload FROM t ORDER BY payload")
+                        .unwrap()[0]
+                        .rows;
+                    assert_eq!(rows.len(), if populated { 5 } else { 3 }, "{scenario:?}");
+                    if populated {
+                        assert_eq!(rows[0], ["1", "10"]);
+                        assert_eq!(rows[1], ["2", "20"]);
+                    }
+                    let generated = rows
+                        .iter()
+                        .skip(if populated { 2 } else { 0 })
+                        .map(|row| row[0].parse::<u64>().unwrap())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(generated.len(), 3, "{scenario:?}");
+                    assert!(generated.iter().all(|id| id & mask > base), "{scenario:?}");
+                    session.execute("ADMIN CHECK TABLE t").unwrap();
+                    session.execute("DROP TABLE t").unwrap();
+                }
+
+                if cache == 1 {
+                    session.execute(&format!("CREATE TABLE t (id {column_type} PRIMARY KEY CLUSTERED AUTO_INCREMENT, payload INT) AUTO_ID_CACHE=1")).unwrap();
+                    session
+                        .execute(&format!("INSERT INTO t VALUES ({OVERFLOW_ID},10)"))
+                        .unwrap();
+                    let table = f.domain.table_by_name("test", "t").unwrap();
+                    let (meta, runtime) = migration_counters(&f, table.ID);
+                    let error = session
+                        .execute(&format!(
+                            "ALTER TABLE t MODIFY COLUMN id {column_type} AUTO_RANDOM(5)"
+                        ))
+                        .err()
+                        .expect("AUTO_RANDOM must reject a source beyond its incremental bits");
+                    assert!(error.to_string().contains("[ddl:8216]"), "{error}");
+                    let (after_meta, after_runtime) = migration_counters(&f, table.ID);
+                    assert_eq!((after_meta[2], after_runtime[2]), (0, 0));
+                    assert!(after_meta[1].max(after_runtime[1]) >= meta[1].max(runtime[1]));
+                    let table = f.domain.table_by_name("test", "t").unwrap();
+                    assert_eq!(table.AutoRandomBits, 0);
+                    assert!(table.GetAutoIncrementColInfo().is_some());
+                    session
+                        .execute("INSERT INTO t(payload) VALUES (20)")
+                        .unwrap();
+                    let rows = &session
+                        .execute("SELECT id FROM t ORDER BY payload")
+                        .unwrap()[0]
+                        .rows;
+                    assert_eq!(rows[0][0].parse::<u64>().unwrap(), OVERFLOW_ID);
+                    assert!(rows[1][0].parse::<u64>().unwrap() > OVERFLOW_ID);
+                    session.execute("ADMIN CHECK TABLE t").unwrap();
+                    session.execute("DROP TABLE t").unwrap();
+                }
+            }
+        }
+    }
+}
 #[test]
 fn normal_ddl_plan_create_table_auto_id_independent_notification_retry() {
     for cache in [1, 100] {

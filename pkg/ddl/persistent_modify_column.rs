@@ -1283,6 +1283,12 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         return Err(format!("duplicate column {}", new.Name.O));
     }
     let dest = destination(&table, &old, args.position.as_ref())?;
+    use astersql_parser_mysql::r#type as mysql;
+    let converting_auto_increment =
+        args.new_shard_bits != 0 && mysql::HasAutoIncrementFlag(old.GetFlag());
+    if converting_auto_increment {
+        new.AddFlag(old.GetFlag() & (mysql::PriKeyFlag | mysql::NotNullFlag));
+    }
     new.ID = old.ID;
     new.Offset = old.Offset;
     new.State = SchemaState::Public;
@@ -1316,13 +1322,35 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         return Err(error);
     }
     let mut version = 0;
-    context.with_transaction(&mut |txn| {
+    let mut migration_failed = false;
+    let result = context.with_transaction(&mut |txn| {
+        if converting_auto_increment {
+            let range_bits = astersql_meta_autoid::AUTO_RANDOM_RANGE_BITS_DEFAULT;
+            if let Err(error) = crate::column::migrate_auto_increment_to_auto_random(
+                txn,
+                job.schema_id,
+                &table,
+                &new,
+                args.new_shard_bits,
+                range_bits,
+            ) {
+                let error = error.to_string();
+                migration_failed = error.starts_with("[ddl:8216]");
+                return Err(error);
+            }
+            table.AutoRandomBits = args.new_shard_bits;
+            table.AutoRandomRangeBits = range_bits;
+        }
         let mut meta = TransactionMutator::new(txn);
         version = meta.gen_schema_version()?;
         meta.set_table_schema_diff(job, version)?;
         meta.update_table(job.schema_id, &mut table)?;
         Ok(Vec::new())
-    })?;
+    });
+    if migration_failed {
+        job.state = JobState::Cancelled;
+    }
+    result?;
     args.index_ids.clear();
     args.partition_ids.clear();
     args.new_index_ids.clear();

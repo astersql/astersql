@@ -3282,15 +3282,22 @@ impl ConcreteSession {
                             definition.Name.Name.O
                         )));
                     }
-                    let old_auto_column = info
-                        .ContainsAutoRandomBits()
-                        .then(|| info.GetPkColInfo())
-                        .flatten()
-                        .is_some_and(|column| column.Name.L == definition.Name.Name.L);
-                    let requested_auto_random = Self::auto_random_bits_from_definition(
-                        definition,
-                        info.AutoRandomRangeBits.max(32),
-                    )?;
+                    use astersql_parser_mysql::r#type as mysql;
+                    let primary = info
+                        .GetPkColInfo()
+                        .filter(|column| column.Name.L == definition.Name.Name.L);
+                    let old_auto_column = info.ContainsAutoRandomBits() && primary.is_some();
+                    let converting_auto_increment = info.PKIsHandle
+                        && primary
+                            .is_some_and(|column| mysql::HasAutoIncrementFlag(column.GetFlag()));
+                    let default_range = astersql_meta_autoid::AUTO_RANDOM_RANGE_BITS_DEFAULT;
+                    let range_for_definition = if converting_auto_increment {
+                        default_range
+                    } else {
+                        info.AutoRandomRangeBits.max(32)
+                    };
+                    let requested_auto_random =
+                        Self::auto_random_bits_from_definition(definition, range_for_definition)?;
                     let auto_random_update = match (old_auto_column, requested_auto_random) {
                         (true, None) => {
                             return Err(SessionError::new(
@@ -3313,11 +3320,40 @@ impl ConcreteSession {
                             }
                             Some((shard_bits, range_bits))
                         }
-                        (false, Some(_)) => {
-                            return Err(SessionError::new(
-                                "[ddl:8216]Invalid auto random: auto_random can only be converted \
+                        (false, Some((shard_bits, range_bits))) => {
+                            let Some(column) = primary.filter(|_| converting_auto_increment) else {
+                                return Err(SessionError::new(
+                                    "[ddl:8216]Invalid auto random: auto_random can only be converted \
                                  from auto_increment clustered primary key",
-                            ));
+                                ));
+                            };
+                            if column.GetType() != mysql::TypeLonglong {
+                                return Err(SessionError::new(
+                                    "[ddl:8216]Invalid auto random: altering the type of the auto_random column is not supported",
+                                ));
+                            }
+                            if mysql::HasUnsignedFlag(column.GetFlag())
+                                != mysql::HasUnsignedFlag(definition.Tp.GetFlag())
+                            {
+                                return Err(SessionError::new(
+                                    "[ddl:8200]Unsupported DDL operation: modify column: can't modify column in primary key",
+                                ));
+                            }
+                            if range_bits != default_range {
+                                return Err(SessionError::new(
+                                    "[ddl:8216]Invalid auto random: alter the range bits of auto_random column is not supported",
+                                ));
+                            }
+                            if !self
+                                .session_vars
+                                .GetSystemVar(astersql_sessionctx_vardef::TiDBAllowRemoveAutoInc)
+                                .is_some_and(|value| variable_is_on(&value))
+                            {
+                                return Err(SessionError::new(
+                                    "[ddl:8200]Unsupported DDL operation: modify column: can't remove auto_increment without @@tidb_allow_remove_auto_inc enabled",
+                                ));
+                            }
+                            Some((shard_bits, range_bits))
                         }
                         (false, None) => None,
                     };
@@ -3450,7 +3486,31 @@ impl ConcreteSession {
                         }
                     }
                     if self.persistent_actions_enabled() {
-                        self.submit_normal_action(database,&statement.Table.Name.L,12,serde_json::json!({"column":column,"old_column_name":definition.Name.Name,"modify_column_type":0,"position":{"Tp":match spec.Position.Tp {ast::ColumnPositionType::None=>0,ast::ColumnPositionType::First=>1,ast::ColumnPositionType::After=>2},"RelativeColumn":spec.Position.RelativeColumn.as_ref().map(|column|serde_json::json!({"Name":column.Name}))}}))?;
+                        let new_shard_bits = auto_random_update
+                            .filter(|_| converting_auto_increment)
+                            .map_or(0, |(shard_bits, _)| shard_bits);
+                        let position_type = match spec.Position.Tp {
+                            ast::ColumnPositionType::None => 0,
+                            ast::ColumnPositionType::First => 1,
+                            ast::ColumnPositionType::After => 2,
+                        };
+                        self.submit_normal_action(
+                            database,
+                            &statement.Table.Name.L,
+                            12,
+                            serde_json::json!({
+                                "column": column,
+                                "old_column_name": definition.Name.Name,
+                                "modify_column_type": 0,
+                                "new_shard_bits": new_shard_bits,
+                                "position": {
+                                    "Tp": position_type,
+                                    "RelativeColumn": spec.Position.RelativeColumn.as_ref().map(
+                                        |column| serde_json::json!({"Name": column.Name})
+                                    )
+                                }
+                            }),
+                        )?;
                         handled_additive_spec = true;
                         continue;
                     }

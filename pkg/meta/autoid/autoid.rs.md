@@ -25,6 +25,7 @@
 - `Allocator`：线程安全的对象接口。`alloc`、`alloc_seq_cache`、`rebase`、`force_rebase`、`rebase_seq`、`transfer` 是状态操作，`base`、`end`、`next_global_auto_id`、`get_type` 是查询。
 - `Allocators`：一张表上的分配器集合。`get` 在 `separate_auto_increment == false` 时把 `AutoIncrement` 查询回退到 `RowId`，这是旧表共享水位兼容语义；`filter` 保留该标志并生成筛选后的集合。
 - `AutoIdKeyKind`、`AutoIdKey`：把库 ID、表 ID 与水位类别组合成持久化键。独立自增键还携带 `table_version`。
+- `runtime_auto_id_key` 生成 Domain 运行时分配器的 `mAutoID:canonical:v1:DB:<db>:<field>` 键，供 Domain 的 DML 分配和 DDL 水位迁移共同使用。
 - `IdTransaction`、`IdStore`：事务内 `get/put/inc/copy_to` 与事务执行边界。`DefaultAllocator` 不假定后端实现，但要求 `run_in_transaction` 的成功/失败具有原子提交语义。
 - `SequenceInfo`、`TableInfo`、`AllocatorOption`：从上层表模型提炼的构造输入。`AllocatorOption::CustomStep` 和 `TableInfoVersion` 决定缓存步长、键版本及是否选择单点分配器。
 - `AllocatorState`：受互斥锁保护的本地可变状态，包括 `(base, end]`、当前库表身份、最近一次补充缓存时间和 step。
@@ -58,7 +59,7 @@
 
 ## 数据与状态
 
-持久化状态由 `AutoIdKey` 寻址。`RowId`、`IncrementId(version)`、`RandomId`、`SequenceValue` 彼此隔离；序列循环次数另存于 `SequenceCycle`。本文件不规定物理编码，生产实现位于 `pkg/session/runtime/create_table_resources.rs::Txn`，由它把抽象键映射到真实 meta accessor。
+持久化状态由 `AutoIdKey` 寻址。`RowId`、`IncrementId(version)`、`RandomId`、`SequenceValue` 彼此隔离；序列循环次数另存于 `SequenceCycle`。Go 兼容的 hash 布局由 `pkg/session/runtime/create_table_resources.rs::Txn` 接入，Domain 分配器调用本文件的 `runtime_auto_id_key` 生成运行时扁平键。
 
 本地缓存状态使用 `(base, end]`：`base` 是已消费水位，`end` 是已从全局预留的末端。预留一大段允许后续分配不访问存储，也意味着进程退出后未使用的尾部可以形成合法空洞；算法保证唯一性和单调推进，不承诺连续无缺口。signed 与 unsigned 共用 `i64` 存储表示，但无符号路径在比较、加减和上限判断时显式转换为 `u64`，以覆盖完整 64 位空间。
 

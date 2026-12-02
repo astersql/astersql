@@ -295,6 +295,16 @@ pub struct AutoIdKey {
     pub kind: AutoIdKeyKind,
 }
 
+/// Flat key namespace used by the Domain allocator over the SQL runtime's KV store.
+pub const RUNTIME_AUTO_ID_KEY_PREFIX: &str = "mAutoID:canonical:v1";
+
+/// Encode a runtime allocator key for the same table ID field used by Go metadata.
+pub fn runtime_auto_id_key(db_id: i64, field: &[u8]) -> Vec<u8> {
+    let mut key = format!("{RUNTIME_AUTO_ID_KEY_PREFIX}:DB:{db_id}:").into_bytes();
+    key.extend_from_slice(field);
+    key
+}
+
 /// 单次元数据事务上的读写接口。
 pub trait IdTransaction {
     fn get(&self, key: AutoIdKey) -> Result<i64>;

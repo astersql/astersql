@@ -1044,6 +1044,65 @@ fn test_auto_increment_force_auto_id_cache() {
     assert_eq!((table.auto_id_cache, table.auto_increment_id), (100, 10));
 }
 
+#[test]
+fn test_auto_random_allocator_migration_uses_only_the_active_source() {
+    use astersql_kv::{Context, IsErrNotFound, Key, Storage};
+    use astersql_meta::transaction_meta_hash_key;
+    use astersql_meta_autoid::runtime_auto_id_key;
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+
+    let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+    let ctx = Context::default();
+    let inactive_base = (1_u64 << 60).to_string().into_bytes();
+    for (cache, active, inactive) in [(1, "IID", "TID"), (10, "TID", "IID")] {
+        let mut table = build(&format!(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY CLUSTERED AUTO_INCREMENT) AUTO_ID_CACHE={cache}"
+        ));
+        table.ID = cache;
+        let keys = |kind: &str| {
+            let field = format!("{kind}:{}", table.ID);
+            [
+                transaction_meta_hash_key(b"DB:1", field.as_bytes()),
+                Key(runtime_auto_id_key(1, field.as_bytes())),
+            ]
+        };
+        let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+        let [meta_source, runtime_source] = keys(active);
+        txn.Set(meta_source.clone(), b"100".to_vec()).unwrap();
+        txn.Set(runtime_source.clone(), b"200".to_vec()).unwrap();
+        for key in keys(inactive) {
+            txn.Set(key, inactive_base.clone()).unwrap();
+        }
+        let [meta_random, runtime_random] = keys("TARID");
+        txn.Set(meta_random.clone(), b"300".to_vec()).unwrap();
+        txn.Commit(&ctx).unwrap();
+
+        let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+        crate::column::migrate_auto_increment_to_auto_random(
+            txn.as_mut(),
+            1,
+            &table,
+            table.GetPkColInfo().unwrap(),
+            5,
+            64,
+        )
+        .unwrap();
+        txn.Commit(&ctx).unwrap();
+
+        let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+        for key in [meta_source, runtime_source] {
+            assert!(IsErrNotFound(&txn.Get(&ctx, key, &[]).unwrap_err()));
+        }
+        for key in keys(inactive) {
+            assert_eq!(txn.Get(&ctx, key, &[]).unwrap().Value, inactive_base);
+        }
+        for key in [meta_random, runtime_random] {
+            assert_eq!(txn.Get(&ctx, key, &[]).unwrap().Value, b"300");
+        }
+        txn.Rollback().unwrap();
+    }
+}
+
 /// 回归 issue #20490：先添加 NOT NULL 且有默认值的列，
 /// 再通过 MODIFY COLUMN 状态机将其改为可空并清除默认值。
 #[test]

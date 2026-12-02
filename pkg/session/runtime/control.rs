@@ -7384,6 +7384,17 @@ impl ConcreteSession {
             if self.execute_mem_arbitrator_set(is_global, &name, &value)? {
                 continue;
             }
+            if name == astersql_sessionctx_vardef::TiDBAllowRemoveAutoInc {
+                if is_global {
+                    return Err(SessionError::new(format!(
+                        "[variable:1228]Variable '{name}' is a SESSION variable and can't be used with SET GLOBAL",
+                    )));
+                }
+                self.session_vars
+                    .SetHintSystemVarWithOldState(&name, value.trim_matches(['\'', '"']))
+                    .map_err(|error| session_error("set AUTO_INCREMENT removal", error))?;
+                continue;
+            }
             if is_global && name == astersql_sessionctx_vardef::TiDBTraceEvent {
                 astersql_sessionctx_variable::sysvar_builtins::SetTraceEventConfig(&value)
                     .map_err(|error| SessionError::new(error))?;

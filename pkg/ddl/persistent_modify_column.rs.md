@@ -33,7 +33,7 @@
 2. 策略为 0 或兼容值 6 时重新调用 `choose_type`，并立即 `save_args`；VARCHAR→CHAR 且原选择为 2/3 时先改为预检策略 5。
 3. 若 job 已在 rolling back，清除 `PreventNullInsertFlag` 和 `ChangingFieldType`，删除 changing column/index；为 merge reorg 补充临时索引 GC ID，写表后以 `RollbackDone/None` 完成。
 4. 策略 2/5 首次先设置防 NULL 写标志和可能的 `ChangingFieldType`，下一步执行 `check_data`。发现坏数据时，策略 2 转 rolling back；策略 5 则清理临时标志并升级为完整 reorg（4）。预检通过时重新选择 1/2/3/4。
-5. 策略 1 走无 reorg 完成：检查重名，计算位置，保留旧 ID、设 `Public`，更新普通索引列名、外键列名、TTL 列名和 masking policy；同一事务生成 schema version/schema diff 并更新表，最后 `Done/Public`。
+5. 策略 1 走无 reorg 完成：检查重名，计算位置，保留旧 ID、设 `Public`，更新普通索引列名、外键列名、TTL 列名和 masking policy。AUTO_INCREMENT 改为 AUTO_RANDOM 时还保留主键标志，并按 `new_shard_bits` 在同一个事务中迁移活动水位、生成 schema version 和 schema diff、更新表，最后 `Done/Public`。位宽溢出会取消 job 并保留旧列及分配器。
 6. 策略 3/4 进入 `advance_reorg`。策略 4 首次创建隐藏 changing column 和相关 changing indexes；策略 3 保留同一列 ID，只设置 `ChangingFieldType` 并重建相关索引。二者都持久化生成的 ID。
 7. changing objects 依次经过 `None → DeleteOnly → WriteOnly → WriteReorganization`。进入 DeleteOnly 时初始化索引 reorg，NULL→NOT NULL 给旧列加 `PreventNullInsertFlag`；index-only 在 DeleteOnly 做数据检查。
 8. `WriteReorganization` 由 `job.reorg_meta.Stage` 细分为更新列、重建索引、完成。每批从 `mysql.tidb_ddl_reorg` 读取 `start_key/end_key/physical_id`，按 batch size 调用 `backfill_modified_column`，或调用 prepared/ingest/merge index backfill；更新 row count 与 start key，逐 partition 推进。

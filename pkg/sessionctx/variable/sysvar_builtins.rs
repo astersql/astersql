@@ -1016,6 +1016,11 @@ fn register_basic_clamped_vars() {
         1_024,
         1_048_576,
     ));
+    RegisterSysVar(bool_var(
+        vardef::TiDBAllowRemoveAutoInc,
+        vardef::DefTiDBAllowRemoveAutoInc,
+        vardef::ScopeSession,
+    ));
     let mut workers = unsigned_var(
         vardef::TiDBDDLReorgWorkerCount,
         vardef::DefTiDBDDLReorgWorkerCount as u64,

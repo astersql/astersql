@@ -8,7 +8,7 @@
 
 1. `KvAutoIdStore` 把 Domain 共享的 `StorageHandle` 实现为 `IdStore`，让 `DefaultAllocator` 等上层分配器可以在新 KV 事务中原子地读写高水位。
 2. `KvAutoIdTransaction` 把 `astersql_kv::Transaction` 的 `Get`/`Set` 接口缩窄为 `IdTransaction` 的 `get`、`put`、`inc`、`copy_to`。
-3. `KvAutoIdTransaction::key` 将逻辑键 `(database_id, table_id, AutoIdKeyKind)` 映射为独立的 canonical 扁平键，隔离 RowID、V5 起的 AUTO_INCREMENT、AUTO_RANDOM、SEQUENCE 值与 SEQUENCE cycle 轮次。
+3. `KvAutoIdTransaction::key` 通过 `runtime_auto_id_key` 将逻辑键 `(database_id, table_id, AutoIdKeyKind)` 映射到 canonical 扁平键，隔离 RowID、V5 起的 AUTO_INCREMENT、AUTO_RANDOM、SEQUENCE 值与 SEQUENCE cycle 轮次。DDL 水位迁移也复用同一键编码。
 4. `get`/`put` 在 KV 字节值与十进制 `i64` 之间转换，并把底层错误归一为 `AutoIdError::Storage`。
 5. `run_in_transaction` 保留业务闭包产生的原始 `AutoIdError`，同时把它临时桥接为 KV 错误以触发底层回滚。
 
