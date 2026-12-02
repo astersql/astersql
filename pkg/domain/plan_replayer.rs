@@ -215,34 +215,53 @@ impl DumpFileGcChecker {
 /// 内存中待处理的 capture 任务集合（已过滤掉 handled）。
 #[derive(Default)]
 pub struct PlanReplayerTaskCollector {
+    collection: Mutex<()>,
     /// 读写锁保护的任务 key 集合。
     tasks: RwLock<BTreeSet<PlanReplayerTaskKey>>,
 }
 
-/// SQL boundary used by plan-replayer task collection.
+/// Internal SQL boundary used by plan-replayer capture tasks.
 ///
-/// Implementations must execute both lookups with the supplied internal-request
-/// context so slow logging and statement-summary filtering see the query as
-/// internal, matching Go's `ExecuteInternal` path.
+/// Implementations bind `%?` value arguments and execute with the supplied
+/// internal-request context, including for slow logs and statement summaries.
 pub trait PlanReplayerTaskSource {
-    /// Return every registered capture task.
-    fn registered_tasks(
+    fn execute_internal(
         &self,
         context: &astersql_kv::Context,
         sql: &str,
-    ) -> Result<Vec<PlanReplayerTaskKey>, String>;
-
-    /// Return whether one registered task still needs handling.
-    fn is_unhandled(
-        &self,
-        context: &astersql_kv::Context,
-        key: &PlanReplayerTaskKey,
-    ) -> Result<bool, String>;
+        args: &[&str],
+    ) -> Result<Vec<Vec<String>>, String>;
 }
 
 /// SQL used by Go's `collectAllPlanReplayerTask` implementation.
 pub const COLLECT_PLAN_REPLAYER_TASK_SQL: &str =
     "select sql_digest, plan_digest from mysql.plan_replayer_task";
+
+fn check_un_handled_replayer_task(
+    source: &impl PlanReplayerTaskSource,
+    context: &astersql_kv::Context,
+    key: &PlanReplayerTaskKey,
+) -> Result<bool, String> {
+    let rows = source.execute_internal(
+        context,
+        "select * from mysql.plan_replayer_status where sql_digest = %? and plan_digest = %? and fail_reason is null",
+        &[&key.sql_digest, &key.plan_digest],
+    )?;
+    Ok(rows.is_empty())
+}
+
+pub fn check_plan_replayer_task_exists(
+    source: &impl PlanReplayerTaskSource,
+    context: &astersql_kv::Context,
+    key: &PlanReplayerTaskKey,
+) -> Result<bool, String> {
+    let rows = source.execute_internal(
+        context,
+        "select * from mysql.plan_replayer_task where sql_digest = %? and plan_digest = %?",
+        &[&key.sql_digest, &key.plan_digest],
+    )?;
+    Ok(!rows.is_empty())
+}
 
 impl PlanReplayerTaskCollector {
     /// Collect registered, unhandled tasks through an internal SQL context.
@@ -253,14 +272,25 @@ impl PlanReplayerTaskCollector {
         &self,
         source: &S,
     ) -> Result<(), String> {
+        let _collection = self
+            .collection
+            .lock()
+            .expect("plan replayer collection poisoned");
         let context = astersql_kv::WithInternalSourceType(
             astersql_kv::Context::todo(),
             astersql_kv::InternalTxnStatsForegroundPriority,
         );
-        let registered = source.registered_tasks(&context, COLLECT_PLAN_REPLAYER_TASK_SQL)?;
+        let registered = source.execute_internal(&context, COLLECT_PLAN_REPLAYER_TASK_SQL, &[])?;
         let mut tasks = Vec::new();
-        for key in registered {
-            if source.is_unhandled(&context, &key)? {
+        for row in registered {
+            let [sql_digest, plan_digest] = row.try_into().map_err(|_| {
+                "plan replayer task query must return SQL digest and plan digest".to_owned()
+            })?;
+            let key = PlanReplayerTaskKey {
+                sql_digest,
+                plan_digest,
+            };
+            if check_un_handled_replayer_task(source, &context, &key)? {
                 tasks.push(key);
             }
         }

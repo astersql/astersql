@@ -23,6 +23,11 @@
 
 use std::collections::HashSet;
 
+use astersql_domain::plan_replayer::{
+    PlanReplayerTaskCollector, PlanReplayerTaskKey, PlanReplayerTaskSource,
+    check_plan_replayer_task_exists,
+};
+
 /// 会话变量键：Plan Replayer DUMP 相关状态。
 pub const PLAN_REPLAYER_DUMP_VAR_KEY: &str = "plan_replayer_dump_var";
 /// 会话变量键：Plan Replayer LOAD 相关状态。
@@ -34,6 +39,40 @@ pub struct PlanReplayerCaptureInfo {
     pub sql_digest: String,
     pub plan_digest: String,
     pub remove: bool,
+}
+
+/// Mutate the registered task and refresh the Domain's pending capture tasks.
+pub fn execute_capture_task(
+    source: &impl PlanReplayerTaskSource,
+    collector: &PlanReplayerTaskCollector,
+    capture: &PlanReplayerCaptureInfo,
+) -> Result<(), String> {
+    let context = astersql_kv::WithInternalSourceType(
+        astersql_kv::Context::todo(),
+        astersql_kv::InternalTxnStatsForegroundPriority,
+    );
+    let key = PlanReplayerTaskKey {
+        sql_digest: capture.sql_digest.clone(),
+        plan_digest: capture.plan_digest.clone(),
+    };
+    let sql = if capture.remove {
+        "delete from mysql.plan_replayer_task where sql_digest = %? and plan_digest = %?"
+    } else {
+        if check_plan_replayer_task_exists(source, &context, &key)? {
+            return Err("plan replayer capture task already exists".to_owned());
+        }
+        "insert into mysql.plan_replayer_task (sql_digest, plan_digest) values (%?,%?)"
+    };
+    source.execute_internal(&context, sql, &[&key.sql_digest, &key.plan_digest])?;
+    if let Err(error) = collector.collect_plan_replayer_tasks(source) {
+        use astersql_util_logutil::log::{LogField, LogLevel, background_logger};
+        background_logger().log(
+            LogLevel::Warn,
+            "collect plan replayer task failed",
+            [LogField::String("error".into(), error)],
+        );
+    }
+    Ok(())
 }
 
 /// DUMP 任务状态：语句列表、是否 ANALYZE、时间戳与输出文件信息。

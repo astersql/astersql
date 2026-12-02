@@ -702,3 +702,55 @@ fn port_66d0e9e835_materialized_show_schema_names_and_integer_columns() {
         }
     }
 }
+
+#[test]
+fn test_build_commit_40a24ee() {
+    use crate::ast::PlanReplayerStmt;
+    use crate::planbuilder::validate_plan_replayer_capture;
+
+    let sql_error =
+        "invalid SQL digest: expected a non-empty hexadecimal string of at most 128 characters";
+    let plan_error = "invalid plan digest: expected a non-empty hexadecimal string of at most 128 characters or '*'";
+    let longest = "aF09".repeat(32);
+    let too_long = format!("{longest}a");
+    for (sql, plan, expected) in [
+        ("0", "f", None),
+        (longest.as_str(), longest.as_str(), None),
+        ("aB09", "*", None),
+        ("", "", Some(sql_error)),
+        ("*", "cD", Some(sql_error)),
+        ("ä", "*", Some(sql_error)),
+        (too_long.as_str(), "*", Some(sql_error)),
+        ("CD", "", Some(plan_error)),
+        ("09", "c d", Some(plan_error)),
+        ("09", "**", Some(plan_error)),
+        ("09", too_long.as_str(), Some(plan_error)),
+    ] {
+        for remove in [false, true] {
+            let statement = PlanReplayerStmt {
+                Capture: !remove,
+                Remove: remove,
+                SQLDigest: sql.into(),
+                PlanDigest: plan.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                validate_plan_replayer_capture(&statement)
+                    .err()
+                    .map(|error| error.0)
+                    .as_deref(),
+                expected,
+                "sql_digest={sql:?}, plan_digest={plan:?}, remove={remove}",
+            );
+        }
+    }
+    for load in [false, true] {
+        assert!(
+            validate_plan_replayer_capture(&PlanReplayerStmt {
+                Load: load,
+                ..Default::default()
+            })
+            .is_ok()
+        );
+    }
+}

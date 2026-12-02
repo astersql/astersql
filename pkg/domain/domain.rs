@@ -871,6 +871,7 @@ pub struct Domain {
         RwLock<Option<Arc<tikv_client::resource_group_lookup::ResourceGroupLookupController>>>,
     ru_version: AtomicU64,
     plan_cache: RwLock<Option<Arc<Mutex<PlanCache>>>>,
+    plan_replayer_task_collector: crate::plan_replayer::PlanReplayerTaskCollector,
     ruv2_consumption_reporter:
         RwLock<Option<Arc<dyn crate::ruv2_reporter::RUV2ConsumptionReporter>>>,
     runaway_manager: RwLock<Option<Arc<astersql_resourcegroup_runaway::manager::Manager>>>,
@@ -1565,6 +1566,8 @@ impl Domain {
             connection_id: AtomicU64::new(0),
             stats_updating: AtomicBool::new(false),
             stats_owner: AtomicBool::new(false),
+            plan_replayer_task_collector: crate::plan_replayer::PlanReplayerTaskCollector::default(
+            ),
             resource_group_version: AtomicU64::new(0),
             resource_group_runtime_states: RwLock::new(None),
             resource_group_lookup_controller: RwLock::new(None),
@@ -6633,6 +6636,10 @@ impl Domain {
     /// owns individual session entries, while Domain owns their aggregate.
     pub fn internal_session_stats(&self) -> &astersql_statistics_handle_usage::SessionStatsList {
         &self.internal_session_stats
+    }
+
+    pub fn plan_replayer_task_collector(&self) -> &crate::plan_replayer::PlanReplayerTaskCollector {
+        &self.plan_replayer_task_collector
     }
     pub fn internal_index_usage(&self) -> &astersql_statistics_handle_usage::IndexUsageCollector {
         &self.internal_index_usage

@@ -17,6 +17,38 @@ use super::*;
 
 struct SessionPlanReplaySource<'a>(&'a ConcreteSession);
 
+struct SessionPlanReplayerTaskSource(ConcreteSession);
+
+impl astersql_domain::plan_replayer::PlanReplayerTaskSource for SessionPlanReplayerTaskSource {
+    fn execute_internal(
+        &self,
+        context: &kv::Context,
+        sql: &str,
+        args: &[&str],
+    ) -> Result<Vec<Vec<String>>, String> {
+        use astersql_util_sqlescape::{EscapeSQL, SqlArg};
+
+        self.0.SetInRestrictedSQL(
+            context
+                .RequestSource()
+                .is_some_and(|source| source.RequestSourceInternal),
+        );
+        let args: Vec<_> = args
+            .iter()
+            .map(|value| SqlArg::String((*value).into()))
+            .collect();
+        let sql = EscapeSQL(sql, &args).map_err(|error| error.to_string())?;
+        let mut rows = Vec::new();
+        for mut record_set in self.0.execute(&sql).map_err(|error| error.to_string())? {
+            while let Some(row) = record_set.next_row().map_err(|error| error.to_string())? {
+                rows.push(row);
+            }
+            record_set.close().map_err(|error| error.to_string())?;
+        }
+        Ok(rows)
+    }
+}
+
 impl astersql_domain::plan_replayer_dump::PlanReplaySource for SessionPlanReplaySource<'_> {
     fn current_database(&self) -> String {
         self.0.current_database()
@@ -1697,9 +1729,39 @@ impl ConcreteSession {
                 return self.execute_plan_replayer_load(plan_replayer).map(Some);
             }
             if plan_replayer.Capture || plan_replayer.Remove {
-                return Err(SessionError::new(
-                    "PLAN REPLAYER CAPTURE is not wired to the production backend yet",
-                ));
+                use astersql_executor::plan_replayer::{
+                    PlanReplayerCaptureInfo, execute_capture_task,
+                };
+                use astersql_planner_core::planbuilder::validate_plan_replayer_capture;
+
+                validate_plan_replayer_capture(plan_replayer)
+                    .map_err(|error| SessionError::new(error.0))?;
+                // Go checks for an existing task in the requesting session before
+                // issuing the restricted INSERT. Preserve that SELECT privilege.
+                if !plan_replayer.Remove
+                    && !self.information_schema_table_visible("mysql", "plan_replayer_task")
+                {
+                    let (user, host) = (
+                        self.login_user.as_deref().unwrap_or_default(),
+                        self.authenticated_host.as_deref().unwrap_or_default(),
+                    );
+                    return Err(SessionError::new(format!(
+                        "SELECT command denied to user '{user}'@'{host}' for table 'plan_replayer_task'"
+                    )));
+                }
+                let source =
+                    SessionPlanReplayerTaskSource(ConcreteSession::new(self.domain.clone()));
+                execute_capture_task(
+                    &source,
+                    self.domain.plan_replayer_task_collector(),
+                    &PlanReplayerCaptureInfo {
+                        sql_digest: plan_replayer.SQLDigest.clone(),
+                        plan_digest: plan_replayer.PlanDigest.clone(),
+                        remove: plan_replayer.Remove,
+                    },
+                )
+                .map_err(SessionError::new)?;
+                return Ok(None);
             }
             return self
                 .execute_plan_replayer_dump(plan_replayer, statement_sql.unwrap_or_default())

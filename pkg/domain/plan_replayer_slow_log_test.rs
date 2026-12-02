@@ -45,38 +45,24 @@ impl RecordingSource {
 }
 
 impl PlanReplayerTaskSource for RecordingSource {
-    fn registered_tasks(
+    fn execute_internal(
         &self,
         context: &astersql_kv::Context,
         sql: &str,
-    ) -> Result<Vec<PlanReplayerTaskKey>, String> {
+        args: &[&str],
+    ) -> Result<Vec<Vec<String>>, String> {
         assert_eq!(
             astersql_kv::GetInternalSourceType(context),
             astersql_kv::InternalTxnStatsForegroundPriority
         );
         self.record(context, sql);
-        Ok(vec![PlanReplayerTaskKey {
-            sql_digest: "test_digest".into(),
-            plan_digest: "test_plan".into(),
-        }])
-    }
-
-    fn is_unhandled(
-        &self,
-        context: &astersql_kv::Context,
-        _key: &PlanReplayerTaskKey,
-    ) -> Result<bool, String> {
-        assert!(
-            context
-                .RequestSource()
-                .is_some_and(|source| source.RequestSourceInternal),
-            "handled-status lookup must retain the internal request marker"
-        );
-        assert_eq!(
-            astersql_kv::GetInternalSourceType(context),
-            astersql_kv::InternalTxnStatsForegroundPriority
-        );
-        Ok(true)
+        if sql == COLLECT_PLAN_REPLAYER_TASK_SQL {
+            assert!(args.is_empty());
+            Ok(vec![vec!["test_digest".into(), "test_plan".into()]])
+        } else {
+            assert_eq!(args, ["test_digest", "test_plan"]);
+            Ok(Vec::new())
+        }
     }
 }
 

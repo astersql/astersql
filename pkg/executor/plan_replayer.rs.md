@@ -19,6 +19,8 @@
 
 ## 主要符号
 
+- `execute_capture_task` 通过内部 SQL 注册或注销捕获任务，并刷新 Domain 的待处理任务快照。
+
 - `PLAN_REPLAYER_DUMP_VAR_KEY` / `PLAN_REPLAYER_LOAD_VAR_KEY`：字符串形式的会话状态键，值分别为 `plan_replayer_dump_var` 与 `plan_replayer_load_var`。当前文件只声明，生产 Rust 调用处尚未出现。
 - `PlanReplayerCaptureInfo { sql_digest, plan_digest, remove }`：Capture 操作的不可变输入；`remove` 决定注册还是删除。
 - `PlanReplayerDumpInfo<S, F>`：DUMP 的可变状态，包含待导出语句、`analyze`、历史统计时间戳、语句读取时间戳、外部 SQL 文件路径、打开的文件和文件名。泛型 `S`、`F` 由后端决定具体语句及文件类型。
@@ -34,6 +36,8 @@
 ## 执行流程
 
 ### Capture / DUMP
+
+会话调用 `execute_capture_task` 处理 CAPTURE 和 REMOVE。CAPTURE 先按完整摘要键查重，再 INSERT。REMOVE 按同一个完整键 DELETE。两个摘要通过 `%?` 分别绑定，`*` 作为 plan digest 的字符串值。写入错误原样返回，写入后刷新失败时记录警告。
 
 1. `PlanReplayerExec::Next` 总是先调用 `grow_and_reset` 清空并准备结果容器；若 `end` 已为真则不再执行后端动作。
 2. 若存在 `capture_info`，根据 `remove` 调用 `remove_capture_task` 或 `register_capture_task`。只有后端返回成功时才设置 `end = true`，失败保留可重试状态并直接传播错误。
@@ -63,14 +67,14 @@
 
 上游方面，`pkg/executor/lib.rs` 导出模块；`pkg/executor/builder.rs::buildPlanReplayer` 是已找到的 Rust 构建入口，它在 DUMP 模式先用 `parse_replayer_statement` 解析 `PlanReplayerPlanData::statement_sql()`，然后把计划与语句传给依赖接口 `build_plan_replayer_executor`。仓库当前没有生产实现直接构造本文件的两个执行器，也没有生产 `PlanReplayerBackend` 实现，所以从 builder 到本文件尚不存在完整静态接线。
 
-下游方面，本文件唯一直接标准库依赖是 `std::collections::HashSet`；其余依赖全部倒置到 `PlanReplayerBackend`。重要调用边包括：
+下游方面，生产捕获任务走 Domain 的 `PlanReplayerTaskSource` 和收集器；通用执行器的 DUMP、LOAD 等操作走 `PlanReplayerBackend`。重要调用边包括：
 
 - `PlanReplayerExec::Next` → Capture 的 `register_capture_task` / `remove_capture_task`，或 DUMP 的 `create_dump_file` → `statement_read_timestamp` → `prepare_dump_file_transfer` / `dump` → `appendPlanReplayerDumpResult`。
 - `appendPlanReplayerDumpResult` → `isPlanReplayerDownloadURL`、`presigned_url_expiration`、`append_string`。
 - `handlePlanReplayerLoad` 与 `loadPlanReplayerForExplainExplore` → `updateLoadInfo`。
 - `updateLoadInfo` → 归档及恢复方法，并将 `create_tables` 的数据库集合传给 `load_bindings`。
 
-`pkg/executor/Cargo.toml` 将此模块归于 `astersql-executor`，并以 `package.metadata.porting.go-package = "pkg/executor"` 声明 Go 对照包；本文件本身未直接引用 crate 依赖，也不受唯一显式 feature `nextgen` 的条件编译控制。
+`pkg/executor/Cargo.toml` 将此模块归于 `astersql-executor`，并以 `package.metadata.porting.go-package = "pkg/executor"` 声明 Go 对照包；捕获任务使用已有的 Domain、KV 和日志依赖，无额外 feature 要求。
 
 ## 错误处理与边界
 
@@ -92,6 +96,8 @@ DUMP 文件是最关键资源：创建后由 `PlanReplayerDumpInfo.file` 持有�
 归档生命周期由每次 `open_archive` 返回的局部值限定。EXPLAIN EXPLORE 为目标 SQL 提取和环境恢复分别打开归档，避免复用已被读取/游标推进的归档状态。恢复流程顺序执行，失败不会自动回滚已经完成的变量或 schema 变更；调用方必须把 LOAD 视为可能部分生效的管理操作。自动分析被关闭后，本文件只追加提醒，不自动恢复原值，这与 Go 行为一致但具有持续的集群配置影响。
 
 ## 与 Go 版本的对应关系
+
+`execute_capture_task` 对齐 Go 提交 `40a24ee562fa8dc515a0fe7c0741a0f1fc3ad103` 的 `registerCaptureTask` 与 `removeCaptureTask`，包括使用内部请求标记、按摘要绑定参数、查重和写入后的尽力刷新。
 
 Rust 当前是能力压缩后的抽象，而不是 Go 实现的逐函数完整落地。特别是 Go `PlanReplayerLoadInfo.createTable` 临时关闭外键检查、忽略 placement 并在 defer 中恢复，`loadSetTiFlashReplica` 在无 TiFlash 时建立 hypothetical replica，以及 `loadStats` 对无统计/null JSON 与 warning 的处理，都必须由未来 backend 保留，本文件本身无法证明已经实现。Go 的 typed session keys 和 `FileTransInConnHandlers` 映射在 Rust 这里只剩字符串常量与处理函数，生产连接层注册尚未找到。
 

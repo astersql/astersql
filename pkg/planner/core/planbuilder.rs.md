@@ -74,6 +74,8 @@ ANALYZE 新增 `NDVRate`，同 SampleRate 以 `f64::to_bits` 存入 `u64` map，
 
 ## 错误处理与边界
 
+`validate_plan_replayer_capture` 在会话分派 CAPTURE 或 REMOVE 时校验解析后的 AST。先校验 SQL digest，再校验 plan digest。摘要须为 1 至 128 字节的 ASCII 十六进制文本，plan digest 也允许单独的 `*`。DUMP 和 LOAD 跳过这项校验。
+
 可恢复校验统一返回 `BuilderError(String)`，多数路径使用 `?` 原样传播。重要失败条件包括：空 prepared statement/SET 名称；绑定 SQL 为空或结构不匹配；索引、列、分区不存在；INSERT 列重复、行宽不符、生成列被显式赋非 DEFAULT；无可用访问路径；ANALYZE 选项越界或 sample num/rate 同时给出；IMPORT 重复赋值或 SEM 凭证/external ID 不合规；DDL job 并发、batch size、最大写速率越界。
 
 `convertValue` 只实现有限的 typed 转换：NULL/DEFAULT 透传，同类型透传，字符串可解析为整数，整数可转 float，其他值可格式化为字符串；不应把它描述为完整 SQL 类型转换器。`splitWhere` 按字面量 `" and "` 拆分表达式名称，同样是 typed 辅助而非真正 AST 布尔分解。
@@ -91,6 +93,8 @@ ANALYZE 新增 `NDVRate`，同 SampleRate 以 `f64::to_bits` 存入 `u64` map，
 `planbuilder_test.rs` 在 `nextgen` feature 下用全局 `Mutex` 串行化部署模式修改，并用 `DeployModeGuard::drop` 恢复原模式。这是测试对全局配置生命周期的保护，不是本文件生产路径内部的同步机制。ANALYZE 默认值和部署/keyspace 模式来自全局状态，因此并行调用虽不修改 builder 本身，仍可能观察外部配置变更；测试或新调用方修改这些全局值时必须提供隔离/恢复。
 
 ## 与 Go 版本的对应关系
+
+Go 提交 `40a24ee562fa8dc515a0fe7c0741a0f1fc3ad103` 在 `buildPlanReplayer` 中新增的错误检查由 Rust 会话分派调用，错误在执行任何捕获任务 SQL 前返回。
 
 但两者并非逐类型等价：
 

@@ -18,6 +18,7 @@
 - `DomainError`：区分关闭、重复启动、未初始化、存储/AutoID/DDL/统计错误、keyspace/运行时冲突、server-id 和系统进程错误。`from_auto_id` 保留 RPC 重试耗尽的类型身份，其余 AutoID 错误折叠为存储错误。
 - `DdlService` 与 `StartMode`：把真正的 DDL 生命周期、owner 身份、持久化任务提交和存储类转换状态抽象在 Domain 之外；默认方法明确表示可选能力未启用。
 - `Domain`：核心共享对象。原子字段表达单值状态，`Mutex`/`RwLock` 保护复合状态，`Arc` 共享存储、缓存、统计句柄和外部管理器。
+- `Domain::plan_replayer_task_collector` 提供实例内共享的捕获任务快照。会话注册或注销任务后使用同一收集器重读系统表。
 - `DomainStatsBackend`、`DomainStatsContext`、`DomainHistoricalStatsStore`：分别适配 statistics handle 后端、提供只读/运维视图，并把历史统计 worker 接到 Domain 的统计句柄。
 - `CrossKeyspaceCoordinator`、`CrossKeyspaceRuntimeHandle`、`KeyspaceRuntimeHandle`：记录 keyspace 可见性、DDL 同步摘要和租约；句柄 `Drop` 负责释放 holder/延迟回收空闲运行时。
 - `PendingAddIndexJob`：以 `mDDL:pending-add-index:v1:` 键空间编码可恢复的分区 ADD INDEX 进度；解码会拒绝错误 magic、截断数据、尾随字节和缺失索引。

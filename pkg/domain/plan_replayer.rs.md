@@ -23,7 +23,8 @@
 - `parse_dump_time(&str) -> Result<SystemTime, String>`：公开纯函数，支持 epoch 前的负纳秒时间。
 - `DumpFileStore`：公开 GC 边界 trait，抽象 `list`、`delete` 与 `delete_status`。
 - `DumpFileGcChecker`：公开 GC 协调器；`new` 注册目录，`gc_with_current_retention` 组合当前系统变量与固定七天 capture 保留期，`gc` 执行可注入时间/租约的核心算法。
-- `PlanReplayerTaskSource`：公开收集边界 trait；`registered_tasks` 接收固定收集 SQL，`is_unhandled` 判断单个 key 是否仍需处理。两者都必须使用传入的内部请求上下文。
+- `PlanReplayerTaskSource::execute_internal` 接收内部请求上下文、固定 SQL 模板和独立参数。
+- `check_un_handled_replayer_task` 与 `check_plan_replayer_task_exists` 按两个 digest 绑定查询，分别检查成功处理记录和已注册任务。
 - `COLLECT_PLAN_REPLAYER_TASK_SQL`：公开固定 SQL，查询 `mysql.plan_replayer_task` 的两个 digest 字段。
 - `PlanReplayerTaskCollector`：公开内存集合；`collect_plan_replayer_tasks` 负责查询，`collect` 负责纯内存过滤/替换，`tasks` 返回副本，`remove` 删除已投递 key。
 - `PlanReplayerDumpTaskStatus`：公开运行态集合；`occupy`/`release` 管理 running，`was_finished`/`set_finished`/`clean_finished` 管理持续 capture 的 finished 状态，两个长度方法供观测和测试。
@@ -48,7 +49,7 @@
 ### 任务收集与投递
 
 1. `collect_plan_replayer_tasks` 创建 `astersql_kv::Context::todo()`，再通过 `WithInternalSourceType(..., InternalTxnStatsForegroundPriority)` 标记为内部查询。
-2. `registered_tasks` 接收同一 context 和 `COLLECT_PLAN_REPLAYER_TASK_SQL`；随后每个 key 都用该 context 调用 `is_unhandled`。
+2. 收集器串行读取已注册任务，然后按每组摘要查询 `mysql.plan_replayer_status`。只要匹配行的 `fail_reason IS NULL`，该组任务就已处理。
 3. 任一查询报错时立即返回，旧 `tasks` 快照保持不变。全部成功后调用 `collect`，用新结果原子替换集合；`BTreeSet` 同时完成去重。
 4. `PlanReplayerHandle::new(capacity)` 创建 `sync_channel(capacity.max(1))`，所以传入零容量不会得到 rendezvous channel，而会被提升为容量一。
 5. `send_task` 在 sender 锁内执行 `try_send`。channel 满或已关闭时返回 `false`；成功时，普通任务从 collector 删除，持续 capture 任务保留以便后续匹配。
@@ -77,11 +78,11 @@ GC 没有持久化自身进度。它以文件名纳秒字段作为时间依据�
 - `pkg/domain/lib.rs` → `pub mod plan_replayer`：crate 级公开入口。
 - `DumpFileGcChecker::gc_with_current_retention` → `GetPlanReplayerFileRetentionTime` → `DumpFileGcChecker::gc`。
 - `DumpFileGcChecker::gc` → `DumpFileStore::{list, delete, delete_status}`，并内部调用 `parse_dump_time`。
-- `PlanReplayerTaskCollector::collect_plan_replayer_tasks` → `astersql_kv::{Context::todo, WithInternalSourceType}` → `PlanReplayerTaskSource::{registered_tasks, is_unhandled}` → `collect`。
+- `PlanReplayerTaskCollector::collect_plan_replayer_tasks` → `astersql_kv::{Context::todo, WithInternalSourceType}` → `PlanReplayerTaskSource::execute_internal` → `collect`。
 - `PlanReplayerHandle::send_task` → `mpsc::SyncSender::try_send`；成功的普通任务再调用 `PlanReplayerTaskCollector::remove`。
 - `handle_dump_task` → `PlanReplayerDumpTaskStatus::{was_finished, occupy, release, set_finished}` → `PlanReplayerDumper::dump`。
 
-RustCodeGraph 对 `collect_plan_replayer_tasks`、`handle_dump_task` 等关键入口没有发现生产调用边；仓库 `rg` 也只定位到三个 Rust 测试文件。与之相对，Go 生产链明确为：`pkg/domain/domain.go` 的 `SetupPlanReplayerHandle` 创建 collector、channel、共享 status 与 workers，`StartPlanReplayerHandle` 周期调用 `CollectPlanReplayerTask` 并启动 worker，`DumpFileGcCheckerLoop` 周期调用 `GCDumpFiles`；查询执行路径再通过 Go 的 `SendTask` 投递。不能把这条 Go 调用链描述成当前 Rust 已接线事实。
+会话执行 CAPTURE 或 REMOVE 时，executor 在系统表写入成功后刷新 Domain 持有的收集器。Go 的后台周期收集与转储线程仍是独立的运行时接线。
 
 ## 错误处理与边界
 
@@ -119,6 +120,8 @@ collector/status 以细粒度 `RwLock` 保护集合。`occupy` 的“检查并�
 - Go channel 容量和 worker 数由 Domain 常量/配置决定；Rust `new` 只返回 receiver，不创建 worker，且把容量零提升为一。
 
 因此该 Rust 文件是 Go 行为的局部、可测试移植，而不是完整替代。
+
+Go 提交 `40a24ee562fa8dc515a0fe7c0741a0f1fc3ad103` 的两条 SELECT 在 Rust 中共用执行接口，两组摘要按 SQL digest、plan digest 的顺序绑定。查询无结果时，状态检查保留任务，存在性检查报告缺失。
 
 ## 扩展指南
 

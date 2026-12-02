@@ -16,6 +16,7 @@
 
 ## 主要符号
 
+- `SessionPlanReplayerTaskSource` 在独立的内部会话中绑定捕获任务 SQL 参数，通过现有 `EscapeSQL` 执行模板并收集结果。
 - `SessionPlanReplaySource<'a>(&'a ConcreteSession)`：私有适配器，实现 `astersql_domain::plan_replayer_dump::PlanReplaySource`。它从会话解析表/视图依赖，执行 `SHOW CREATE`/`EXPLAIN`，导出 binding；`stats`、TiFlash 副本、配置等部分目前返回精简占位内容，不能理解为 Go Plan Replayer 的完整等价实现。
 - `strip_optimizer_hint_comments`、`binding_sql_parts`：为 binding SQL 提取原始语句和带 hint 语句；前者只剥离闭合的 `/*+ ... */` 并规范化空白，未闭合 hint 会原样保留剩余文本。
 - `null_safe_duration_parameter_column`：仅识别 `TIME 列 <=> 参数` 及其交换形式，供命名预处理缓存准入在表达式工厂执行前排除需要按当前值精化的比较。
@@ -99,7 +100,8 @@ RustCodeGraph 的文件节点报告 `dispatch.rs` 被 11 个文件使用，并�
 - `EXPLAIN FORMAT=RU` 必须和 ANALYZE 一起使用；非 ANALYZE EXPLAIN 的受支持子句有显式类型限制。
 - `split_statement_sql` 只负责把原 SQL 配给已解析 AST，不代替 parser；`bind_parameters` 是测试/内部适配层字面量替换，不应作为通用 SQL 参数协议。
 - OOM action 为 Cancel 且未启用 rate-limit 时，执行后的估算内存费用可能转换成 `[executor:8175]`；否则 tracker 使用日志或限速 action。
-- `SessionPlanReplaySource::stats` 等返回的是当前 Rust runtime 的简化数据；`PLAN REPLAYER CAPTURE/REMOVE` 明确返回尚未接线错误。
+- `PLAN REPLAYER CAPTURE/REMOVE` 在进入 executor 前校验摘要。注册前检查请求用户对捕获任务表的 SELECT 权限。通过校验后由内部会话执行注册或注销。
+- `SessionPlanReplaySource::stats` 等返回当前 Rust runtime 的简化数据。
 
 ## 并发与资源生命周期
 

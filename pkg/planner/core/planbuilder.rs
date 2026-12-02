@@ -3005,6 +3005,27 @@ pub fn checkForUserVariables(value: &Value) -> Result<()> {
         Ok(())
     }
 }
+/// Validate the capture-specific fields of a parsed PLAN REPLAYER statement.
+pub fn validate_plan_replayer_capture(statement: &crate::ast::PlanReplayerStmt) -> Result<()> {
+    if statement.Capture || statement.Remove {
+        if !valid_plan_replayer_digest(&statement.SQLDigest) {
+            return Err(BuilderError(
+                "invalid SQL digest: expected a non-empty hexadecimal string of at most 128 characters".into(),
+            ));
+        }
+        if statement.PlanDigest != "*" && !valid_plan_replayer_digest(&statement.PlanDigest) {
+            return Err(BuilderError(
+                "invalid plan digest: expected a non-empty hexadecimal string of at most 128 characters or '*'".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_plan_replayer_digest(digest: &str) -> bool {
+    (1..=128).contains(&digest.len()) && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// calcTSForPlanReplayer：计划构建相关符号（对齐 Go 同名定义）。
 pub fn calcTSForPlanReplayer(value: Option<&Value>) -> u64 {
     match value {

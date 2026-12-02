@@ -1,6 +1,85 @@
 // Copyright 2026 AsterSQL.
 
 use crate::plan_replayer::{DumpFileGcChecker, DumpFileStore, parse_dump_time};
+
+#[test]
+fn test_check_un_handled_replayer_task_commit_40a24ee() {
+    use crate::plan_replayer::{
+        PlanReplayerTaskCollector, PlanReplayerTaskKey, PlanReplayerTaskSource,
+        check_plan_replayer_task_exists,
+    };
+
+    struct TaskSource {
+        fail_status_query: bool,
+    }
+
+    impl PlanReplayerTaskSource for TaskSource {
+        fn execute_internal(
+            &self,
+            context: &astersql_kv::Context,
+            sql: &str,
+            args: &[&str],
+        ) -> Result<Vec<Vec<String>>, String> {
+            assert_eq!(
+                astersql_kv::GetInternalSourceType(context),
+                astersql_kv::InternalTxnStatsForegroundPriority,
+            );
+            match sql {
+                "select sql_digest, plan_digest from mysql.plan_replayer_task" => {
+                    assert!(args.is_empty());
+                    Ok(vec![
+                        vec!["a1".into(), "b2".into()],
+                        vec!["c3".into(), "*".into()],
+                    ])
+                }
+                "select * from mysql.plan_replayer_status where sql_digest = %? and plan_digest = %? and fail_reason is null" =>
+                {
+                    if self.fail_status_query {
+                        return Err("status unavailable".into());
+                    }
+                    match args {
+                        ["a1", "b2"] => Ok(vec![vec!["a1".into(), "b2".into()]]),
+                        ["c3", "*"] => Ok(Vec::new()),
+                        _ => panic!("unexpected status args: {args:?}"),
+                    }
+                }
+                "select * from mysql.plan_replayer_task where sql_digest = %? and plan_digest = %?" => {
+                    match args {
+                        ["a1", "b2"] => Ok(vec![vec!["a1".into(), "b2".into()]]),
+                        ["a1", "*"] => Ok(Vec::new()),
+                        _ => panic!("unexpected task args: {args:?}"),
+                    }
+                }
+                _ => panic!("unexpected SQL: {sql}"),
+            }
+        }
+    }
+
+    let source = TaskSource {
+        fail_status_query: false,
+    };
+    let key = |sql: &str, plan: &str| PlanReplayerTaskKey {
+        sql_digest: sql.to_owned(),
+        plan_digest: plan.to_owned(),
+    };
+    let context = astersql_kv::WithInternalSourceType(
+        astersql_kv::Context::todo(),
+        astersql_kv::InternalTxnStatsForegroundPriority,
+    );
+    assert!(check_plan_replayer_task_exists(&source, &context, &key("a1", "b2")).unwrap());
+    assert!(!check_plan_replayer_task_exists(&source, &context, &key("a1", "*")).unwrap());
+
+    let collector = PlanReplayerTaskCollector::default();
+    collector.collect_plan_replayer_tasks(&source).unwrap();
+    assert_eq!(collector.tasks(), [key("c3", "*")]);
+    assert_eq!(
+        collector.collect_plan_replayer_tasks(&TaskSource {
+            fail_status_query: true
+        }),
+        Err("status unavailable".into()),
+    );
+    assert_eq!(collector.tasks(), [key("c3", "*")]);
+}
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
