@@ -702,8 +702,8 @@ pub const PartitionCountLimit: usize = 8192;
 pub const CursorTypeReadOnly: u32 = 1 << 0;
 pub const CursorTypeForUpdate: u32 = 1 << 1;
 pub const CursorTypeScrollable: u32 = 1 << 2;
-/// zlib 默认压缩级别。
-pub const ZlibCompressDefaultLevel: i32 = 6;
+/// MySQL 压缩协议使用的 zlib 级别（BestSpeed）。
+pub const ZlibCompressDefaultLevel: i32 = 1;
 /// 无压缩。
 pub const CompressionNone: i32 = 0;
 /// zlib 压缩。

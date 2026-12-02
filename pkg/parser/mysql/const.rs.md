@@ -18,6 +18,7 @@
 
 - 版本 API：`ServerVersion() -> String` 读取 `TiDBReleaseVersion` 并拼成 `8.0.11-TiDB-<release>`；`NormalizeTiDBReleaseVersionForNextGen` 仅把 classic 默认占位值改为 next-gen 占位值；`BuildTiDBXReleaseVersion` 校验并转换 release；`BuildTiDBXServerVersion` 再加 MySQL 兼容前缀。`VersionSeparator` 是 PD 解析版本所依赖的固定 `"-TiDB-"`。
 - 协议常量：`OKHeader`/`ErrHeader`/`EOFHeader`/`LocalInFileHeader`，`ServerStatus*`，连续的 `ComSleep..ComEnd`，`ClientLongPassword..ClientZstdCompressionAlgorithm`，以及 `CursorType*`、`Compression*`。`HasCursorExistsFlag` 是 server status 的位测试。
+- `ZlibCompressDefaultLevel` 固定为 `1`（BestSpeed），供 MySQL 压缩协议初始化 zlib 编码器。
 - 查表数据：`Command2Str`、`DefaultLengthOfMysqlTypes`、`DefaultLengthOfTimeFraction`、`DefaultAuthPlugins` 都是只读切片。它们保留确定顺序，但不像 Go `map` 那样提供键索引；调用者通常迭代并查找。
 - `SQLMode(pub i64)`：可复制的位集合；私有 `has` 实现“指定 flag 的全部位均存在”，公开 `HasStrictMode` 等查询方法表达解析和执行所需语义。`SetSQLMode` 使用按位或，`DelSQLMode` 使用按位与非。
 - `ModeRealAsFloat..ModeAllowInvalidDates`：按 Go `iota` 顺序固定在 bit 0..32；`Str2SQLMode` 将单项大写名称映射为位，`CombinationSQLMode` 保存 `ANSI`、`TRADITIONAL` 等组合模式的展开序列。
@@ -46,6 +47,7 @@ SQL mode 的标准使用链是：调用方先将外部字符串交给 `FormatSQL
 - 上游会话链：`pkg/session/runtime/control.rs` 对 `sql_mode` 做格式化、合法性检查和状态写回；多个 session 执行分支再用 `GetSQLMode` 读取保存的 mode，决定严格模式、ANSI_QUOTES、DDL 校验等行为。
 - 上游解析/表达式链：`pkg/parser/yy_parser.rs` 用默认 mode 初始化解析器；`pkg/expression/exprstatic/evalctx.rs` 把系统变量转换为求值上下文中的 `SQLMode`；`pkg/parser/lib.rs` 再导出解析器需要的 mode API。
 - 上游版本链：`cmd/tidb-server/main.rs::deriveRuntimeVersionsFromBuildInfo` 和 `pkg/util/printer/printer.rs` 消费 next-gen 版本构造函数。
+- `pkg/server/internal/packetio.rs` 使用 `ZlibCompressDefaultLevel` 构造共享池中的 zlib 编码器。
 - 上游诊断与元数据链：`pkg/server/server.rs`、`pkg/server/runtime.rs` 和 `pkg/session/sessmgr/processinfo.rs` 从 `Command2Str` 取命令显示名；`pkg/session/runtime/ddl_index_validation.rs`、`pkg/testkit/testutil/handle.rs` 查询类型默认长度。
 
 RustCodeGraph 的 `status` 与分段 `node` 确认源码和文件级消费者，但精确 `callers/callees` 对这些同名函数未返回边；以上调用边由限定 `.rs` 文件的直接引用搜索和对应源码片段补证，不把模糊的同名图结果当作精确调用关系。
@@ -67,6 +69,8 @@ RustCodeGraph 的 `status` 与分段 `node` 确认源码和文件级消费者，
 ## 与 Go 版本的对应关系
 
 `pkg/parser/mysql/const_test.rs` 对照 `const_test.go`，逐项锁定 bit 0..31、`VersionSeparator`、CLOUD 版本成功/失败样例和占位版本改写；`ModeAllowInvalidDates` 位于新增的 bit 32，源码与 Go 定义保持同序。
+
+`ZlibCompressDefaultLevel` 对应 Go 提交 `8947a33f18315678c73ce0cd115ceab2634ec27e` 中的同名常量，两侧线协议写端均使用级别 `1`。
 
 两边存在实现形状差异：Go 的 `ServerVersion` 是包初始化时计算的变量，Rust 是每次读取 `TiDBReleaseVersion` 的函数；Go 的 maps 在 Rust 中多为有序切片并通过线性查找；Go `PriorityEnum.Restore` 写入 `format.RestoreCtx`，Rust 为避免把完整 format crate 引入该轻量 crate，直接返回 `&'static str`；Go 用 `errors.Errorf`，Rust 统一构造 `SQLError`。这些差异不改变已覆盖的外部字符串与位值语义，但 `ServerVersion` 的动态读取和 `static mut` 安全责任是 Rust 特有边界。
 

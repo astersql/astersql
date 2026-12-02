@@ -18,7 +18,10 @@
 // 对照 Go `packetio_test.go`，覆盖普通包头、MaxPayloadLen 分包、
 // zlib/zstd 压缩帧以及内层错误序号在压缩模式下的兼容行为。
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::io::{Cursor, Read, Write};
+use std::time::Instant;
 
 use super::*;
 
@@ -179,9 +182,7 @@ fn deterministic_fragmented_and_malformed_packet_corpus_is_bounded() {
 #[test]
 fn zlib_decompression_stops_at_the_advertised_output_boundary() {
     let expanded = vec![b'A'; 64 * 1024];
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&expanded).unwrap();
-    let compressed = encoder.finish().unwrap();
+    let compressed = deflate(&expanded);
 
     let result = decompress(&compressed, COMPRESSION_ZLIB, 8);
     assert!(
@@ -351,28 +352,642 @@ fn test_compressed_writer_short() {
 /// 长字符串分别经 zlib / zstd 写出后可正确解压还原。
 #[test]
 fn test_compressed_writer_long() {
-    let zlib_payload = b"test_zlib test_zlib test_zlib test_zlib test_zlib test_zlib test_zlib";
+    let zlib_payload = b"test_zlib ".repeat(200);
     let mut writer = CompressedWriter::new(COMPRESSION_ZLIB, 0, 3);
-    writer.write_all(zlib_payload).unwrap();
+    writer.write_all(&zlib_payload).unwrap();
     let data = writer.flush().unwrap();
     assert_eq!(header_payload_length(&data[..3]), data.len() - 7);
     assert_eq!(&data[3..4], &[0x00]);
-    assert_eq!(&data[4..7], &[0x45, 0x00, 0x00]);
+    assert_eq!(&data[4..7], &[0xd0, 0x07, 0x00]);
+    assert!(data.len() - 7 < zlib_payload.len());
     let mut decoded = Vec::new();
     flate2::read::ZlibDecoder::new(&data[7..])
         .read_to_end(&mut decoded)
         .unwrap();
     assert_eq!(decoded, zlib_payload);
 
-    let zstd_payload = b"test_zstd test_zstd test_zstd test_zstd test_zstd test_zstd test_zstd";
+    let zstd_payload = b"test_zstd ".repeat(200);
     let mut writer = CompressedWriter::new(COMPRESSION_ZSTD, 0, 3);
-    writer.write_all(zstd_payload).unwrap();
+    writer.write_all(&zstd_payload).unwrap();
     let data = writer.flush().unwrap();
     assert_eq!(header_payload_length(&data[..3]), data.len() - 7);
     assert_eq!(&data[3..4], &[0x00]);
-    assert_eq!(&data[4..7], &[0x45, 0x00, 0x00]);
+    assert_eq!(&data[4..7], &[0xd0, 0x07, 0x00]);
+    assert!(data.len() - 7 < zstd_payload.len());
     let decoded = zstd::bulk::decompress(&data[7..], zstd_payload.len()).unwrap();
     assert_eq!(decoded, zstd_payload);
+}
+
+#[test]
+fn test_compressed_writer_threshold() {
+    for algorithm in [COMPRESSION_ZLIB, COMPRESSION_ZSTD] {
+        let at_limit = [b'a'; 512];
+        let mut writer = CompressedWriter::new(algorithm, 0, 3);
+        writer.write_all(&at_limit).unwrap();
+        let packet = writer.flush().unwrap();
+        assert_eq!(&packet[..7], &[0, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(&packet[7..], &at_limit);
+
+        let mut writer = CompressedWriter::new(algorithm, 1, 3);
+        writer.write_all(&[b'a'; 513]).unwrap();
+        let packet = writer.flush().unwrap();
+        assert_eq!(&packet[3..7], &[1, 1, 2, 0]);
+        assert!(packet.len() < at_limit.len());
+    }
+}
+
+fn compressed_packet(sequence: u8, uncompressed_length: usize, payload: &[u8]) -> Vec<u8> {
+    let mut packet = packet_bytes(sequence, &[]);
+    write_u24(&mut packet[..3], payload.len());
+    packet.extend_from_slice(&[0; 3]);
+    write_u24(&mut packet[4..7], uncompressed_length);
+    packet.extend_from_slice(payload);
+    packet
+}
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn test_compressed_reader_rejects_zlib_trailing_bytes() {
+    let data = b"abc".repeat(1_000);
+    let mut zlib = deflate(&data);
+    zlib.push(b'x');
+    let wire = compressed_packet(0, data.len(), &zlib);
+    let mut reader = CompressedReader::new(wire.as_slice(), COMPRESSION_ZLIB, 0);
+    let error = reader.read(&mut [0; 4]).unwrap_err();
+    assert!(error.to_string().contains("1 bytes after the end"));
+}
+
+#[test]
+fn test_compressed_reader_zstd_rejects_wrong_length() {
+    let data = [b'a'; 2_000];
+    let zstd = zstd::bulk::compress(&data, 3).unwrap();
+    for length in [16, 2_001] {
+        let wire = compressed_packet(0, length, &zstd);
+        let mut reader = CompressedReader::new(wire.as_slice(), COMPRESSION_ZSTD, 0);
+        let error = reader.read(&mut [0; 4]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("the header says {length}"))
+        );
+    }
+}
+
+#[test]
+fn test_packet_io_compression_reuses_buffers_after_command_reset() {
+    for algorithm in [COMPRESSION_ZLIB, COMPRESSION_ZSTD] {
+        let mut packet = new_packet_io_for_test(Vec::new());
+        packet.set_compression_algorithm(algorithm).unwrap();
+        let mut input = vec![b'a'; 2_004];
+        packet.write_packet(&mut input).unwrap();
+        packet.flush().unwrap();
+        let first = packet.take_written_data();
+        let writer = packet.compressed_writer.as_ref().unwrap();
+        let capacities = (writer.pending.capacity(), writer.encoded.capacity());
+
+        packet.reset_sequence();
+        let writer = packet.compressed_writer.as_ref().unwrap();
+        assert_eq!(
+            (writer.pending.capacity(), writer.encoded.capacity()),
+            capacities
+        );
+        assert_eq!((packet.sequence(), packet.compressed_sequence()), (0, 0));
+        packet.write_packet(&mut input).unwrap();
+        packet.flush().unwrap();
+        assert_eq!(packet.written_data(), first);
+    }
+}
+
+fn decode_written_packet(algorithm: i32, packet: &[u8]) -> Vec<u8> {
+    let compressed_length = header_payload_length(&packet[..3]);
+    let expected_length = header_payload_length(&packet[4..7]);
+    assert_eq!(packet.len(), COMPRESSED_HEADER_LEN + compressed_length);
+    let data = &packet[COMPRESSED_HEADER_LEN..];
+    if algorithm == COMPRESSION_ZLIB {
+        let mut decoder = flate2::bufread::ZlibDecoder::new(data);
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert!(decoder.into_inner().is_empty());
+        decoded
+    } else {
+        zstd::bulk::decompress(data, expected_length).unwrap()
+    }
+}
+
+#[test]
+fn test_compressed_zlib_writers_share_the_pool() {
+    let mut first = CompressedWriter::new(COMPRESSION_ZLIB, 0, 3);
+    let mut second = CompressedWriter::new(COMPRESSION_ZLIB, 0, 3);
+    let first_payload = b"first ".repeat(400);
+    let second_payload = b"second ".repeat(400);
+    for seq in 0..3 {
+        first.write_all(&first_payload).unwrap();
+        second.write_all(&second_payload).unwrap();
+        let first_packet = first.flush().unwrap();
+        let second_packet = second.flush().unwrap();
+        assert_eq!(first_packet[3], seq);
+        assert_eq!(second_packet[3], seq);
+        // zlib FLG bits 6..7 describe the fastest compression level.
+        assert_eq!(first_packet[8] >> 6, 0);
+        assert_eq!(second_packet[8] >> 6, 0);
+        assert_eq!(
+            decode_written_packet(COMPRESSION_ZLIB, &first_packet),
+            first_payload
+        );
+        assert_eq!(
+            decode_written_packet(COMPRESSION_ZLIB, &second_packet),
+            second_payload
+        );
+    }
+}
+
+#[test]
+fn test_compressed_zstd_writers_share_the_encoder_pools() {
+    for (first, last, level) in [(0, 2, 1), (3, 5, 3), (6, 9, 7), (10, 255, 19)] {
+        let (first_pool, first_level) = zstd_encoder_pool(first).unwrap();
+        let (last_pool, last_level) = zstd_encoder_pool(last).unwrap();
+        assert_eq!((first_level, last_level), (level, level));
+        assert!(std::ptr::eq(first_pool, last_pool));
+    }
+    let (fastest, _) = zstd_encoder_pool(1).unwrap();
+    let (better, _) = zstd_encoder_pool(7).unwrap();
+    assert!(!std::ptr::eq(fastest, better));
+
+    let mut first = CompressedWriter::new(COMPRESSION_ZSTD, 0, 1);
+    let mut second = CompressedWriter::new(COMPRESSION_ZSTD, 0, 7);
+    let first_payload = b"first ".repeat(400);
+    let second_payload = b"second ".repeat(400);
+    for seq in 0..3 {
+        first.write_all(&first_payload).unwrap();
+        second.write_all(&second_payload).unwrap();
+        let first_packet = first.flush().unwrap();
+        let second_packet = second.flush().unwrap();
+        assert_eq!(first_packet[3], seq);
+        assert_eq!(second_packet[3], seq);
+        assert_eq!(
+            decode_written_packet(COMPRESSION_ZSTD, &first_packet),
+            first_payload
+        );
+        assert_eq!(
+            decode_written_packet(COMPRESSION_ZSTD, &second_packet),
+            second_payload
+        );
+    }
+
+    let mut invalid = CompressedWriter::new(COMPRESSION_ZSTD, 0, 256);
+    invalid.write_all(b"short packet").unwrap();
+    assert_eq!(&invalid.flush().unwrap()[7..], b"short packet");
+    invalid.write_all(&first_payload).unwrap();
+    assert_eq!(
+        invalid.flush().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(invalid.sequence(), 1);
+    assert!(invalid.flush().unwrap().is_empty());
+}
+
+#[test]
+fn test_compressed_zstd_writers_concurrently() {
+    let start = std::sync::Barrier::new(8);
+    let start = &start;
+    std::thread::scope(|scope| {
+        for index in 0..8 {
+            scope.spawn(move || {
+                let payload = format!("writer {index} ").into_bytes().repeat(300);
+                let mut writer = CompressedWriter::new(COMPRESSION_ZSTD, 0, 3);
+                let mut packet = Vec::new();
+                let mut decoded = vec![0; payload.len()];
+                start.wait();
+                for sequence in 0..50 {
+                    packet.clear();
+                    writer.write_all(&payload).unwrap();
+                    writer.flush_to(&mut packet).unwrap();
+                    let mut reader = CompressedReader::new(&packet[..], COMPRESSION_ZSTD, sequence);
+                    reader.read_exact(&mut decoded).unwrap();
+                    assert_eq!(decoded, payload);
+                    assert!(reader.inner.is_empty());
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn test_compressed_reader_zstd_reads_one_payload() {
+    let payload = [vec![0x03], vec![b'a'; 2_000]].concat();
+    let first = packet_bytes(0, &payload);
+    let mut encoder = Compressor::new(3).unwrap();
+    encoder.include_checksum(true).unwrap();
+    let mut wire = compressed_packet(0, first.len(), &encoder.compress(&first).unwrap());
+    wire.extend_from_slice(&compressed_packet(1, 0, &packet_bytes(1, &[0x0e])));
+    let mut packet = new_packet_io(Box::new(Cursor::new(wire)), u64::MAX);
+    packet.set_compression_algorithm(COMPRESSION_ZSTD).unwrap();
+    assert_eq!(packet.read_packet().unwrap(), payload);
+    assert_eq!(packet.compressed_sequence(), 1);
+    assert_eq!(packet.read_packet().unwrap(), [0x0e]);
+    assert_eq!(packet.compressed_sequence(), 2);
+}
+
+#[test]
+fn test_compressed_reader_zstd_stops_at_the_header_length() {
+    let payload = vec![b'a'; 4 << 20];
+    let mut encoder = Compressor::new(3).unwrap();
+    for include_size in [true, false] {
+        encoder.include_contentsize(include_size).unwrap();
+        let compressed = encoder.compress(&payload).unwrap();
+        assert_eq!(
+            zstd_safe::get_frame_content_size(&compressed).unwrap(),
+            include_size.then_some(payload.len() as u64)
+        );
+        let wire = compressed_packet(0, 16, &compressed);
+        let mut reader = CompressedReader::new(wire.as_slice(), COMPRESSION_ZSTD, 0);
+        let (error, allocations) = measure_allocations(|| reader.read(&mut [0; 4]));
+        assert!(
+            error
+                .unwrap_err()
+                .to_string()
+                .contains("the header says 16")
+        );
+        assert!(allocations.bytes < 1 << 20, "{allocations:?}");
+        assert!(reader.decoded.is_empty());
+    }
+}
+
+#[test]
+fn test_compressed_reader_zstd_checks_each_frame_window() {
+    let mut encoder = Compressor::new(3).unwrap();
+    encoder.include_contentsize(false).unwrap();
+    let first = encoder.compress(b"first").unwrap();
+    let mut second = encoder.compress(b"second").unwrap();
+    assert_eq!(second[4] & 0x20, 0, "expected a window descriptor");
+    let frames = [first.as_slice(), &second].concat();
+    assert_eq!(
+        decompress(&frames, COMPRESSION_ZSTD, 11).unwrap(),
+        b"firstsecond"
+    );
+
+    second[5] = 14 << 3; // 16 MiB, above the maximum protocol payload.
+    let frames = [first.as_slice(), &second].concat();
+    let error = decompress(&frames, COMPRESSION_ZSTD, 11).unwrap_err();
+    assert!(error.to_string().contains("window size exceeded"));
+}
+
+#[test]
+fn test_compressed_reader_zlib_reads_one_payload() {
+    let mut state = STRESS_SEED;
+    let first: Vec<_> = (0..256 * 1024)
+        .map(|_| next_random(&mut state) as u8)
+        .collect();
+    let mut wire = compressed_packet(0, first.len(), &deflate(&first));
+    wire.extend_from_slice(&compressed_packet(1, 0, b"z"));
+    let mut reader = CompressedReader::new(wire.as_slice(), COMPRESSION_ZLIB, 0);
+    let mut decoded = vec![0; first.len() + 1];
+    reader.read_exact(&mut decoded).unwrap();
+    assert_eq!(&decoded[..first.len()], &first);
+    assert_eq!(decoded[first.len()], b'z');
+    assert_eq!(reader.sequence(), 2);
+    assert!(reader.inner.is_empty());
+}
+
+#[test]
+fn test_compressed_reader_reads_a_one_byte_payload() {
+    for (algorithm, compressed) in [
+        (COMPRESSION_ZLIB, deflate(b"q")),
+        (COMPRESSION_ZSTD, zstd::bulk::compress(b"q", 3).unwrap()),
+    ] {
+        let wire = compressed_packet(0, 1, &compressed);
+        let mut reader = CompressedReader::new(wire.as_slice(), algorithm, 0);
+        let mut decoded = [0];
+        reader.read_exact(&mut decoded).unwrap();
+        assert_eq!(&decoded, b"q");
+        assert_eq!(reader.sequence(), 1);
+        assert!(reader.inner.is_empty());
+    }
+}
+
+#[test]
+fn test_compressed_reader_rejects_a_broken_packet() {
+    use io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+
+    let payload = b"abc".repeat(1_000);
+    let zlib = deflate(&payload);
+    let zstd = zstd::bulk::compress(&payload, 3).unwrap();
+    let mut bad_checksum = zlib.clone();
+    *bad_checksum.last_mut().unwrap() ^= 0xff;
+    let wire = compressed_packet(0, payload.len(), &zlib);
+    let zstd_wire = compressed_packet(0, payload.len(), &zstd);
+    let mut reader = CompressedReader::new(&[][..], COMPRESSION_ZLIB, 0);
+    assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0, "EOF before a header");
+
+    let cases = [
+        (
+            "short header",
+            COMPRESSION_ZLIB,
+            vec![1, 0, 0],
+            UnexpectedEof,
+            "",
+        ),
+        (
+            "wrong sequence",
+            COMPRESSION_ZLIB,
+            compressed_packet(1, 0, b"a"),
+            InvalidData,
+            "received 1 while expecting 0",
+        ),
+        (
+            "short raw payload",
+            COMPRESSION_ZLIB,
+            compressed_packet(0, 0, b"abcd")[..9].to_vec(),
+            UnexpectedEof,
+            "",
+        ),
+        (
+            "short zlib payload",
+            COMPRESSION_ZLIB,
+            wire[..20].to_vec(),
+            UnexpectedEof,
+            "",
+        ),
+        (
+            "short zstd payload",
+            COMPRESSION_ZSTD,
+            zstd_wire[..20].to_vec(),
+            UnexpectedEof,
+            "",
+        ),
+        (
+            "corrupt zlib payload",
+            COMPRESSION_ZLIB,
+            compressed_packet(0, payload.len(), &[0xff; 40]),
+            InvalidData,
+            "",
+        ),
+        (
+            "corrupt zstd payload",
+            COMPRESSION_ZSTD,
+            compressed_packet(0, payload.len(), &[0xff; 40]),
+            InvalidData,
+            "",
+        ),
+        (
+            "zlib payload longer than its header",
+            COMPRESSION_ZLIB,
+            compressed_packet(0, 16, &zlib),
+            InvalidData,
+            "the header says 16",
+        ),
+        (
+            "zlib bad checksum",
+            COMPRESSION_ZLIB,
+            compressed_packet(0, payload.len(), &bad_checksum),
+            InvalidData,
+            "",
+        ),
+        (
+            "zlib missing checksum byte",
+            COMPRESSION_ZLIB,
+            compressed_packet(0, payload.len(), &zlib[..zlib.len() - 1]),
+            UnexpectedEof,
+            "incomplete zlib payload",
+        ),
+        (
+            "unknown algorithm",
+            COMPRESSION_NONE,
+            wire,
+            InvalidInput,
+            "unknown compression algorithm",
+        ),
+    ];
+    for (name, algorithm, wire, kind, message) in cases {
+        let mut reader = CompressedReader::new(wire.as_slice(), algorithm, 0);
+        let mut decoded = [0; 4];
+        let error = reader.read(&mut decoded).unwrap_err();
+        assert_eq!(error.kind(), kind, "{name}: {error}");
+        assert!(error.to_string().contains(message), "{name}: {error}");
+        assert_eq!(decoded, [0; 4], "{name}");
+        assert!(reader.decoded.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn test_compressed_writer_reader_round_trip() {
+    let mut state = STRESS_SEED;
+    let data: Vec<_> = (0..200 * 1024)
+        .map(|_| next_random(&mut state) as u8)
+        .collect();
+    let sizes = [1, 512, 513, 70 * 1024, data.len()];
+    for (algorithm, level) in [
+        (COMPRESSION_ZLIB, 3),
+        (COMPRESSION_ZSTD, 1),
+        (COMPRESSION_ZSTD, 3),
+        (COMPRESSION_ZSTD, 7),
+        (COMPRESSION_ZSTD, 19),
+    ] {
+        let mut wire = Vec::new();
+        let mut writer = CompressedWriter::new(algorithm, 252, level);
+        for length in sizes {
+            writer.write_all(&data[..length]).unwrap();
+            writer.flush_to(&mut wire).unwrap();
+        }
+        let mut reader = CompressedReader::new(wire.as_slice(), algorithm, 252);
+        for length in sizes {
+            let mut decoded = vec![0; length];
+            reader.read_exact(&mut decoded).unwrap();
+            assert_eq!(decoded, data[..length]);
+        }
+        assert!(reader.inner.is_empty());
+        assert_eq!(writer.sequence(), 1);
+        assert_eq!(writer.sequence(), reader.sequence());
+    }
+}
+
+struct FailingWriter;
+
+impl Write for FailingWriter {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_compressed_writer_reports_a_failed_write() {
+    for algorithm in [COMPRESSION_ZLIB, COMPRESSION_ZSTD] {
+        for length in [10, 2_000] {
+            let mut writer = CompressedWriter::new(algorithm, 0, 3);
+            writer.write_all(&vec![b'a'; length]).unwrap();
+            let error = writer.flush_to(&mut FailingWriter).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(writer.sequence(), 1);
+            assert!(writer.flush().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn test_uint24() {
+    for (value, expected) in [
+        (0, [0, 0, 0]),
+        (1, [1, 0, 0]),
+        (0xfffe, [0xfe, 0xff, 0]),
+        (0x10000, [0, 0, 1]),
+        (0xabcdef, [0xef, 0xcd, 0xab]),
+        (0xffffff, [0xff, 0xff, 0xff]),
+    ] {
+        let mut actual = [0; 3];
+        write_u24(&mut actual, value);
+        assert_eq!(actual, expected);
+        assert_eq!(read_u24(&actual), value);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Allocations {
+    calls: usize,
+    bytes: usize,
+}
+
+thread_local! {
+    static ALLOCATIONS: Cell<Option<Allocations>> = const { Cell::new(None) };
+}
+
+#[global_allocator]
+static TEST_ALLOCATOR: ThreadCountingAllocator = ThreadCountingAllocator;
+
+struct ThreadCountingAllocator;
+
+impl ThreadCountingAllocator {
+    fn count(bytes: usize) {
+        let _ = ALLOCATIONS.try_with(|current| {
+            if let Some(mut allocations) = current.get() {
+                allocations.calls += 1;
+                allocations.bytes += bytes;
+                current.set(Some(allocations));
+            }
+        });
+    }
+}
+
+// SAFETY: Every operation forwards the original pointer and layout to System.
+unsafe impl GlobalAlloc for ThreadCountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::count(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        Self::count(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        Self::count(size);
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn measure_allocations<T>(run: impl FnOnce() -> T) -> (T, Allocations) {
+    ALLOCATIONS.set(Some(Allocations::default()));
+    let value = run();
+    (value, ALLOCATIONS.replace(None).unwrap())
+}
+
+#[test]
+fn test_compressed_writer_flush_does_not_allocate() {
+    let payload = b"\x05\x00\x00\x01\x011\x0e2025-01-01 00:00:00".repeat(300);
+    for algorithm in [COMPRESSION_ZLIB, COMPRESSION_ZSTD] {
+        let mut writer = CompressedWriter::new(algorithm, 0, 3);
+        let mut sink = io::sink();
+        writer.write_all(&payload).unwrap();
+        writer.flush_to(&mut sink).unwrap();
+        let (_, allocations) = measure_allocations(|| {
+            for _ in 0..20 {
+                writer.write_all(&payload).unwrap();
+                writer.flush_to(&mut sink).unwrap();
+            }
+        });
+        assert_eq!(
+            allocations.calls, 0,
+            "algorithm {algorithm}: {allocations:?}"
+        );
+    }
+}
+
+#[test]
+fn test_pooled_zstd_encoder_holds_the_tables_of_one_encoder() {
+    let (_, level) = zstd_encoder_pool(3).unwrap();
+    let mut encoder = Compressor::new(level).unwrap();
+    let data = b"abc".repeat(1_000);
+    let compressed = encoder.compress(&data).unwrap();
+    let workspace_bytes = encoder.context_mut().sizeof();
+    assert!(workspace_bytes < 8 << 20, "{workspace_bytes} bytes");
+    assert_eq!(
+        zstd::bulk::decompress(&compressed, data.len()).unwrap(),
+        data
+    );
+}
+
+fn benchmark_payload(size: usize) -> Vec<u8> {
+    let row = b"\x05\x00\x00\x01\x011\x0e2025-01-01 00:00:00\x03123\x0bsome-string";
+    row.iter().copied().cycle().take(size).collect()
+}
+
+#[test]
+fn benchmark_compressed_reader_zstd() {
+    for size in [256, 4 * 1024, 64 * 1024] {
+        let payload = benchmark_payload(size);
+        let wire = compressed_packet(0, size, &zstd::bulk::compress(&payload, 3).unwrap());
+        let mut decoded = vec![0; size];
+        let start = Instant::now();
+        let (_, allocations) = measure_allocations(|| {
+            for _ in 0..20 {
+                let mut reader = CompressedReader::new(wire.as_slice(), COMPRESSION_ZSTD, 0);
+                reader.read_exact(&mut decoded).unwrap();
+            }
+        });
+        eprintln!(
+            "zstd read {size} bytes × 20: {:?}, {allocations:?}",
+            start.elapsed()
+        );
+        assert_eq!(decoded, payload);
+    }
+}
+
+#[test]
+fn benchmark_compressed_writer_flush() {
+    for algorithm in [COMPRESSION_ZLIB, COMPRESSION_ZSTD] {
+        for size in [256, 4 * 1024, 64 * 1024] {
+            let payload = benchmark_payload(size);
+            let mut writer = CompressedWriter::new(algorithm, 0, 3);
+            let mut sink = io::sink();
+            writer.write_all(&payload).unwrap();
+            writer.flush_to(&mut sink).unwrap();
+            let start = Instant::now();
+            let (_, allocations) = measure_allocations(|| {
+                for _ in 0..20 {
+                    writer.write_all(&payload).unwrap();
+                    writer.flush_to(&mut sink).unwrap();
+                }
+            });
+            eprintln!(
+                "codec {algorithm} write {size} bytes × 20: {:?}, {allocations:?}",
+                start.elapsed()
+            );
+            assert_eq!(writer.sequence(), 21);
+        }
+    }
 }
 
 /// 短压缩帧（未压缩长度 0）经 CompressedReader 应还原普通包头与查询。

@@ -14,6 +14,7 @@ hyper = { version = "1", features = ["http1"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 astersql-domain-serverinfo = { path = "../../domain/serverinfo" }
+astersql-parser-mysql = { path = "../../parser/mysql" }
 astersql-util-logutil = { path = "../../util/logutil" }
 
 [dev-dependencies]

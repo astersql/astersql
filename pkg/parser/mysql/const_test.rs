@@ -19,6 +19,11 @@
 // 校验内存中的 MySQL 协议常量、SQL mode 位值和版本字符串转换。
 use crate::r#const::*;
 
+#[test]
+fn test_zlib_compress_default_level_commit_8947a33() {
+    assert_eq!(ZlibCompressDefaultLevel, 1);
+}
+
 // test_sql_mode 对应 Go 的 TestSQLMode，逐项固定 SQLMode 与 MySQL binlog query-event 文档中的数值。
 #[test]
 fn test_sql_mode() {

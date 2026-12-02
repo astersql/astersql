@@ -21,9 +21,12 @@
 // `MAX_PAYLOAD_LEN`（16MiB-1）时分包。开启压缩后外层另有 7 字节压缩头，
 // 普通包序号与压缩包序号独立维护（与 Go 一致）。
 
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use std::io::{self, Read, Write};
+use astersql_parser_mysql::r#const::ZlibCompressDefaultLevel;
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use std::io::{self, Cursor, Read, Write};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+use zstd::{bulk::Compressor, zstd_safe};
 
 /// 写缓冲默认容量（16 KiB）。
 pub const DEFAULT_WRITER_SIZE: usize = 16 * 1024;
@@ -38,8 +41,9 @@ pub const COMPRESSION_ZSTD: i32 = 2;
 
 /// 单次压缩缓冲上限，满则刷出一个压缩包。
 const MAX_COMPRESSED_SIZE: usize = 1024 * 1024;
-/// 短于该长度的载荷不压缩，直接放入压缩协议帧（未压缩长度为 0）。
-const MIN_COMPRESS_LENGTH: usize = 50;
+/// 不超过该长度的载荷直接放入压缩协议帧（未压缩长度为 0）。
+const MIN_COMPRESS_LENGTH: usize = 512;
+const COMPRESSED_HEADER_LEN: usize = 7;
 
 /// Reads and writes MySQL packets while maintaining the normal and compressed
 /// protocol sequence numbers.
@@ -270,8 +274,9 @@ impl PacketIO {
     /// 刷出压缩侧待写数据到 output，并同步两套序号。
     pub fn flush(&mut self) -> Result<(), String> {
         if let Some(writer) = self.compressed_writer.as_mut() {
-            self.output
-                .extend_from_slice(&writer.flush().map_err(|error| error.to_string())?);
+            writer
+                .flush_to(&mut self.output)
+                .map_err(|error| error.to_string())?;
             self.compressed_sequence = writer.sequence();
             // 对齐 Go：flush 后普通序号跟压缩序号对齐。
             self.sequence = self.compressed_sequence;
@@ -284,12 +289,11 @@ impl PacketIO {
     pub fn reset_sequence(&mut self) {
         self.sequence = 0;
         self.compressed_sequence = 0;
-        if self.compression_algorithm != COMPRESSION_NONE {
-            self.compressed_writer = Some(CompressedWriter::new(
-                self.compression_algorithm,
-                0,
-                self.zstd_level,
-            ));
+        if let Some(writer) = self.compressed_writer.as_mut() {
+            writer.pending.clear();
+            writer.encoded.clear();
+            writer.sequence = 0;
+            writer.zstd_level = self.zstd_level;
             if let Some(reader) = self.compressed_reader.as_mut() {
                 reader.reset_sequence();
             }
@@ -357,34 +361,48 @@ impl CompressedWriter {
         Ok(std::mem::take(&mut self.encoded))
     }
 
+    fn flush_to(&mut self, output: &mut impl Write) -> io::Result<()> {
+        self.flush_packet()?;
+        let result = output.write_all(&self.encoded);
+        self.encoded.clear();
+        result
+    }
+
     /// 将 pending 编码为一个压缩协议包追加到 encoded。
     fn flush_packet(&mut self) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let data = std::mem::take(&mut self.pending);
-        // 短载荷不压缩：payload 原样，uncompressed_length=0。
-        let (payload, uncompressed_length) = if data.len() > MIN_COMPRESS_LENGTH {
-            (
-                compress(&data, self.algorithm, self.zstd_level)?,
-                data.len(),
+        let start = self.encoded.len();
+        let payload_start = start + COMPRESSED_HEADER_LEN;
+        self.encoded.resize(payload_start, 0);
+        let result = if self.pending.len() > MIN_COMPRESS_LENGTH {
+            compress_into(
+                &mut self.encoded,
+                &self.pending,
+                self.algorithm,
+                self.zstd_level,
             )
+            .map(|()| self.pending.len())
         } else {
-            (data, 0)
+            self.encoded.extend_from_slice(&self.pending);
+            Ok(0)
         };
-        if payload.len() > MAX_PAYLOAD_LEN {
+        self.pending.clear();
+        let uncompressed_length = result.inspect_err(|_| self.encoded.truncate(start))?;
+        let compressed_length = self.encoded.len() - payload_start;
+        if compressed_length > MAX_PAYLOAD_LEN {
+            self.encoded.truncate(start);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "compressed packet too large",
             ));
         }
         // 压缩头：3 字节压缩长度 + 1 字节序号 + 3 字节未压缩长度。
-        let mut header = [0_u8; 7];
-        write_u24(&mut header[..3], payload.len());
+        let header = &mut self.encoded[start..payload_start];
+        write_u24(&mut header[..3], compressed_length);
         header[3] = self.sequence;
         write_u24(&mut header[4..7], uncompressed_length);
-        self.encoded.extend_from_slice(&header);
-        self.encoded.extend_from_slice(&payload);
         self.sequence = self.sequence.wrapping_add(1);
         Ok(())
     }
@@ -448,7 +466,7 @@ impl<R: Read> CompressedReader<R> {
 
     /// 从底层读取并解码一帧压缩包到 `decoded`；EOF 返回 false。
     fn load_packet(&mut self) -> io::Result<bool> {
-        let mut header = [0_u8; 7];
+        let mut header = [0_u8; COMPRESSED_HEADER_LEN];
         if self.inner.read(&mut header[..1])? == 0 {
             return Ok(false);
         }
@@ -473,12 +491,6 @@ impl<R: Read> CompressedReader<R> {
         } else {
             decompress(&payload, self.algorithm, uncompressed_length)?
         };
-        if uncompressed_length != 0 && self.decoded.len() != uncompressed_length {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "uncompressed packet length mismatch",
-            ));
-        }
         self.position = 0;
         Ok(true)
     }
@@ -508,15 +520,99 @@ impl<R: Read> Read for CompressedReader<R> {
     }
 }
 
-/// 按算法压缩数据（zlib 或 zstd）。
-fn compress(data: &[u8], algorithm: i32, zstd_level: i32) -> io::Result<Vec<u8>> {
-    match algorithm {
-        COMPRESSION_ZLIB => {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(data)?;
-            encoder.finish()
+struct CodecPool<T>(Mutex<Vec<T>>);
+
+static IDLE_CODECS_PER_POOL: LazyLock<usize> =
+    LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
+
+impl<T> CodecPool<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn with_codec<U>(
+        &self,
+        create: impl FnOnce() -> io::Result<T>,
+        use_codec: impl FnOnce(&mut T) -> io::Result<U>,
+    ) -> io::Result<U> {
+        let idle = self.0.lock().unwrap().pop();
+        let mut codec = match idle {
+            Some(codec) => codec,
+            None => create()?,
+        };
+        let result = use_codec(&mut codec);
+        let mut idle = self.0.lock().unwrap();
+        if idle.len() < *IDLE_CODECS_PER_POOL {
+            idle.push(codec);
         }
-        COMPRESSION_ZSTD => zstd::bulk::compress(data, zstd_level).map_err(io::Error::other),
+        result
+    }
+}
+
+static ZLIB_ENCODERS: CodecPool<Compress> = CodecPool::new();
+static ZSTD_ENCODERS: [CodecPool<Compressor<'static>>; 4] = [const { CodecPool::new() }; 4];
+static ZSTD_DECODERS: CodecPool<zstd_safe::DCtx<'static>> = CodecPool::new();
+
+fn zstd_encoder_pool(level: i32) -> io::Result<(&'static CodecPool<Compressor<'static>>, i32)> {
+    // Match Go's EncoderLevelFromZstd buckets for the byte negotiated at login.
+    let (index, level) = match level {
+        0..=2 => (0, 1),
+        3..=5 => (1, 3),
+        6..=9 => (2, 7),
+        10..=255 => (3, 19),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown zstd encoder level {level}"),
+            ));
+        }
+    };
+    Ok((&ZSTD_ENCODERS[index], level))
+}
+
+fn compress_into(
+    dst: &mut Vec<u8>,
+    data: &[u8],
+    algorithm: i32,
+    zstd_level: i32,
+) -> io::Result<()> {
+    match algorithm {
+        COMPRESSION_ZLIB => ZLIB_ENCODERS.with_codec(
+            || {
+                Ok(Compress::new(
+                    Compression::new(ZlibCompressDefaultLevel as u32),
+                    true,
+                ))
+            },
+            |encoder| {
+                encoder.reset();
+                dst.reserve(1);
+                loop {
+                    let offset = encoder.total_in() as usize;
+                    if encoder.compress_vec(&data[offset..], dst, FlushCompress::Finish)?
+                        == Status::StreamEnd
+                    {
+                        return Ok(());
+                    }
+                    // Grow only when the current allocation cannot hold the compressed packet.
+                    dst.reserve(dst.capacity() - dst.len() + 1);
+                }
+            },
+        ),
+        COMPRESSION_ZSTD => {
+            let (pool, level) = zstd_encoder_pool(zstd_level)?;
+            pool.with_codec(
+                || Compressor::new(level),
+                |encoder| {
+                    let position = dst.len() as u64;
+                    dst.reserve(zstd_safe::compress_bound(data.len()));
+                    let mut output = Cursor::new(dst);
+                    output.set_position(position);
+                    encoder.compress_to_buffer(data, &mut output)?;
+                    Ok(())
+                },
+            )
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "unknown compression algorithm",
@@ -524,31 +620,101 @@ fn compress(data: &[u8], algorithm: i32, zstd_level: i32) -> io::Result<Vec<u8>>
     }
 }
 
-/// 按算法解压；`expected_length` 用于 zstd 输出容量与长度校验。
 fn decompress(data: &[u8], algorithm: i32, expected_length: usize) -> io::Result<Vec<u8>> {
     match algorithm {
-        COMPRESSION_ZLIB => {
-            let decoder = ZlibDecoder::new(data);
-            // Go decodes into a fixed `uncompressedLength` buffer. Read at most
-            // one byte beyond that advertised boundary so a forged zlib stream
-            // cannot grow an unbounded Vec before the length check runs.
-            let mut decoder = decoder.take(expected_length.saturating_add(1) as u64);
-            let mut output = Vec::with_capacity(expected_length);
-            decoder.read_to_end(&mut output)?;
-            if output.len() > expected_length {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "decompressed packet exceeds advertised length",
-                ));
-            }
-            Ok(output)
-        }
-        COMPRESSION_ZSTD => zstd::bulk::decompress(data, expected_length).map_err(io::Error::other),
+        COMPRESSION_ZLIB => decompress_zlib(data, expected_length),
+        COMPRESSION_ZSTD => decompress_zstd(data, expected_length),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "unknown compression algorithm",
         )),
     }
+}
+
+fn decompress_zlib(data: &[u8], expected_length: usize) -> io::Result<Vec<u8>> {
+    let mut decoder = Decompress::new(true);
+    let mut output = Vec::with_capacity(expected_length + 1);
+    let status = decoder
+        .decompress_vec(data, &mut output, FlushDecompress::Finish)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if output.len() > expected_length {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zlib payload is larger than the header says {expected_length}"),
+        ));
+    }
+    // StreamEnd confirms that the checksum was read and verified.
+    if status != Status::StreamEnd || output.len() < expected_length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "incomplete zlib payload",
+        ));
+    }
+    let trailing = data.len() - decoder.total_in() as usize;
+    if trailing != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zlib payload has {trailing} bytes after the end of its stream"),
+        ));
+    }
+    Ok(output)
+}
+
+fn decompress_zstd(data: &[u8], expected_length: usize) -> io::Result<Vec<u8>> {
+    check_zstd_windows(data)?;
+    let mut output = Vec::with_capacity(expected_length);
+    let length = ZSTD_DECODERS.with_codec(
+        || {
+            zstd_safe::DCtx::try_create()
+                .ok_or_else(|| io::Error::other("cannot create a zstd decoder"))
+        },
+        |decoder| {
+            decoder.decompress(&mut output, data).map_err(|code| {
+                use zstd_safe::zstd_sys::{ZSTD_ErrorCode, ZSTD_getErrorCode};
+                // SAFETY: libzstd translates its own numeric error code without reading a buffer.
+                let code_kind = unsafe { ZSTD_getErrorCode(code) };
+                let message = if code_kind == ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall {
+                    format!("zstd payload is larger than the header says {expected_length}")
+                } else {
+                    format!("invalid zstd payload: {}", zstd_safe::get_error_name(code))
+                };
+                io::Error::new(io::ErrorKind::InvalidData, message)
+            })
+        },
+    )?;
+    if length != expected_length {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zstd payload is {length} bytes, the header says {expected_length}"),
+        ));
+    }
+    Ok(output)
+}
+
+fn check_zstd_windows(mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        let frame_length = zstd_safe::find_frame_compressed_size(data).map_err(|code| {
+            io::Error::new(io::ErrorKind::InvalidData, zstd_safe::get_error_name(code))
+        })?;
+        // A non-single-segment Zstandard frame has a window descriptor immediately
+        // after its frame header descriptor. Single-segment frames are bounded by
+        // the output capacity. Skippable frames do not have a window.
+        let frame = &data[..frame_length];
+        if let [0x28, 0xb5, 0x2f, 0xfd, descriptor, window, ..] = frame {
+            if descriptor & 0x20 == 0 {
+                let base = 1024_u64 << (window >> 3);
+                let size = base + (base >> 3) * u64::from(window & 7);
+                if size > MAX_PAYLOAD_LEN as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "zstd window size exceeded",
+                    ));
+                }
+            }
+        }
+        data = &data[frame_length..];
+    }
+    Ok(())
 }
 
 /// 小端读取 3 字节无符号整数。

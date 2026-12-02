@@ -9,22 +9,22 @@
 - 按 MySQL 普通包格式处理 4 字节头：3 字节小端载荷长度和 1 字节序号（`read_u24`、`write_u24`、`read_one_packet`、`write_packet`）。
 - 按 `MAX_PAYLOAD_LEN`（`0x00ff_ffff`）拆分超大写载荷，并在读取时把连续满长物理包重组为一个逻辑包（`write_packet`、`read_packet`）。
 - 用独立的 `sequence` 与 `compressed_sequence` 管理普通协议和压缩协议序号；命令边界可由 `reset_sequence` 同时归零。
-- 实现 MySQL 7 字节压缩头和 zlib/zstd 编解码（`CompressedWriter`、`CompressedReader`、`compress`、`decompress`）。短于或等于 50 字节的待写数据不实际压缩，压缩头中的未压缩长度写为 0。
+- 实现 MySQL 7 字节压缩头和 zlib/zstd 编解码（`CompressedWriter`、`CompressedReader`）。不超过 512 字节的待写数据直传，压缩头中的未压缩长度写为 0。
 - 对读入逻辑包执行累计大小限制，对普通包和压缩外层包执行序号检查，并将 I/O/编码错误转换成 `String` 暴露给上层。
 - 提供内存输出的查看、转移和复用接口（`written_data`、`take_written_data`、`into_written_data`），让传输层在编码完成后安全接管字节。
 
 ## 主要符号
 
-- 常量：`DEFAULT_WRITER_SIZE` 为输出 `Vec` 的初始容量；`MAX_PAYLOAD_LEN` 是普通包单帧载荷上限；`COMPRESSION_NONE`、`COMPRESSION_ZLIB`、`COMPRESSION_ZSTD` 是算法标识。内部常量 `MAX_COMPRESSED_SIZE` 将压缩写缓冲限定为 1 MiB，`MIN_COMPRESS_LENGTH` 为 50。
+- `DEFAULT_WRITER_SIZE` 为输出 `Vec` 的初始容量，`MAX_PAYLOAD_LEN` 是普通包单帧载荷上限，`COMPRESSION_NONE`、`COMPRESSION_ZLIB`、`COMPRESSION_ZSTD` 是算法标识。`MAX_COMPRESSED_SIZE` 将压缩写缓冲限定为 1 MiB，`MIN_COMPRESS_LENGTH` 为 512。
 - `PacketIO`：公开的有状态编解码器。`reader`/`compressed_reader` 管理读侧，`output`/`compressed_writer` 管理写侧；`max_allowed_packet`、`accumulated_length` 管理单次逻辑读包限制；`compression_algorithm`、`zstd_level` 和两套序号保存协议状态。
 - `PacketIO::new_packet_io(reader, max_allowed_packet)`：生产构造器，接收 `Box<dyn Read + Send>`；自由函数 `new_packet_io` 是等价便捷入口。`new_packet_io_for_test` 及其自由函数版本创建无 reader 的内存写实例。
 - `PacketIO::read_packet`：公开读入口；重置累计长度，调用私有 `read_one_packet`，并在物理载荷恰为 `MAX_PAYLOAD_LEN` 时继续读取和拼接。
 - `PacketIO::write_packet`：公开写入口；要求调用者提供至少 4 字节的预留头空间，原地回填长度和序号，再经 `write_protocol` 写入普通或压缩缓冲。
 - `PacketIO::set_compression_algorithm`：只接受 zlib 或 zstd；创建压缩 writer，并在存在普通 reader 时将其移动进 `CompressedReader`。
 - `PacketIO::flush`：把压缩 writer 的待处理数据编码后追加到 `output`，同步压缩序号，并按 Go 行为令普通序号等于压缩序号。未启用压缩时数据已直接位于 `output`，因此该函数无需额外动作。
-- `CompressedWriter`：实现 `std::io::Write`，以 1 MiB 块累积普通包字节；`flush_packet` 生成 7 字节压缩头和载荷，`flush` 返回并清空已编码字节。
+- `CompressedWriter` 实现 `std::io::Write`，以 1 MiB 块累积普通包字节。`flush_packet` 写入压缩头和载荷，公开的 `flush` 交出已编码缓冲，内部 `flush_to` 传输字节并保留编码缓冲容量。
 - `CompressedReader<R: Read>`：实现 `std::io::Read`；`load_packet` 校验外层序号、读取一帧、按头字段决定透传或解压，再由 `read` 分段复制给调用者。
-- `compress`/`decompress`：私有算法分派；zlib 使用 `flate2`，zstd 使用 `zstd::bulk`。`read_u24`/`write_u24` 负责三字节长度字段。
+- `compress_into` 在预留压缩头的缓冲区中直接追加压缩数据。`decompress_zlib` 和 `decompress_zstd` 分别验证完整的压缩流及声明长度。`read_u24` 和 `write_u24` 处理三字节长度字段。
 
 ## 执行流程
 
@@ -34,11 +34,11 @@
 
 写入时，上层传输先在业务载荷前预留 4 字节，调用 `write_packet`。方法对每个满长块回填 `0xFFFFFF` 和当前序号，经 `write_protocol` 写出并推进序号；最后为余量（包括恰好整除时的零长度终止包）写头并推进序号。普通模式直接追加到 `output`；压缩模式写入 `CompressedWriter::pending`。
 
-压缩写端把普通协议字节按最多 1 MiB 聚合。缓冲满或显式 `flush` 时，`flush_packet` 对大于 50 字节的数据压缩，否则透传；随后写入“压缩长度、外层序号、未压缩长度”三部分头字段并推进外层序号。`PacketIO::flush` 将编码结果并入 `output`，生产传输随后 `take_written_data`、写套接字并 flush。`take_written_data` 只转移 `Vec` 内容而保留 `PacketIO` 实例，后续写入仍可继续使用。
+压缩写端把普通协议字节按最多 1 MiB 聚合。缓冲满或显式 `flush` 时，`flush_packet` 先预留七字节头部，再将超过 512 字节的数据交给相应的编码器池。较短的数据直接写入。写端回填压缩长度、外层序号和未压缩长度，再推进外层序号。`PacketIO::flush` 通过 `flush_to` 将编码结果交给 `output`，生产传输随后通过 `take_written_data` 接管输出并写入套接字。
 
 ## 数据与状态
 
-`PacketIO` 的普通序号和压缩序号都是 `u8`，使用 `wrapping_add(1)`，因此按协议自然从 255 回绕到 0。压缩模式下外层序号由 `CompressedReader`/`CompressedWriter` 各自推进并同步回 `PacketIO`；`reset_sequence` 同时清零两套序号、重建压缩 writer，并清空压缩 reader 尚未消费的解码缓存。
+`PacketIO` 的两套序号均为 `u8`，使用 `wrapping_add(1)` 从 255 回绕到 0。压缩模式下外层序号由读写端各自推进并同步回 `PacketIO`。`reset_sequence` 清零序号和编解码缓存，并复用 writer 的缓冲容量。
 
 `accumulated_length` 只覆盖一次 `read_packet` 调用，使用饱和加法，避免长度累计溢出绕回后绕过 `max_allowed_packet`。构造时必须由调用者显式传入上限；测试构造器把它设为 0，但该构造器没有 reader，设计用途是写侧测试。
 
@@ -50,24 +50,25 @@
 
 上游生产调用关系由 RustCodeGraph 和 `pkg/server/runtime.rs` 共同确认：`TcpPacketIo::new_with_options` 与 `UnixPacketIo::new` 构造 `PacketIO`；两者的 `PacketIo::read_packet`、`write_packet`、`flush`、`reset_sequence`、`set_read_timeout` 分别委托给同名/对应方法。TCP 的 `set_compression` 根据协商结果选择 `COMPRESSION_ZLIB` 或 `COMPRESSION_ZSTD`，TLS 升级后通过 `set_buffered_read_conn` 将 reader 切换为 `SharedTlsReader`。连接命令循环通过 `pkg/server/conn.rs` 的 `PacketIo` trait 间接使用这些传输实现。
 
-下游直接依赖只有标准库 `Read`/`Write`、`Duration`，以及 `flate2::{ZlibEncoder, ZlibDecoder}` 和 `zstd::bulk`。crate 配置见 `pkg/server/internal/Cargo.toml`；本文件不依赖 SQL 会话、执行器或存储层。
+本文件使用标准库 I/O 和同步原语、`flate2` 的流状态及 `zstd` 的块编解码上下文，并从 `astersql-parser-mysql` 读取 `ZlibCompressDefaultLevel`（BestSpeed）。
 
-测试调用者主要位于 `pkg/server/internal/packetio_test.rs` 和 `pkg/server/internal/migration_aster_unit_test.rs`。前者覆盖协议样例、分片读取、压缩编解码和畸形输入压力语料；后者明确验证 Go 迁移契约。Go 基准与对应行为测试位于 `pkg/server/internal/packetio_test.go`。
+独立测试分别位于 `pkg/server/internal/packetio_test.rs` 和 `pkg/server/internal/migration_aster_unit_test.rs`。Go 基准与行为测试位于 `pkg/server/internal/packetio/packetio_test.go`。
 
 ## 错误处理与边界
 
 - `write_packet` 在输入少于 4 字节时返回 `"malformed packet"`；调用者必须遵守“前 4 字节可被覆盖”的 API 契约。
 - 未压缩读模式严格校验普通包序号；压缩模式为兼容 MariaDB Connector/J 2.x 而忽略内层普通包序号不匹配，但外层压缩序号始终由 `CompressedReader::load_packet` 严格校验。
 - 一次逻辑读包的累计载荷超过 `max_allowed_packet` 时返回 `"packet too large"`。头或载荷截断、reader 缺失、压缩 reader/writer 缺失都会返回错误，不会把部分包当作成功。
-- `set_compression_algorithm` 只接受两个已知算法，未知值立即返回 `"unknown compression algorithm"`。私有 `compress`/`decompress` 也保留未知算法防御分支。
+- `set_compression_algorithm` 接受 zlib 和 zstd。zstd 编码入口为握手中的级别字节选择四档池，直接调用写端时，越过字节范围的级别在实际压缩时报错。
 - 压缩帧载荷若编码后超过三字节长度上限，`CompressedWriter::flush_packet` 返回 `InvalidData`。当前 1 MiB 聚合上限通常使该边界留有充分余量。
-- 解压后长度必须与头中声明的未压缩长度完全一致。zlib 路径最多读取“声明长度 + 1”字节，避免伪造的高膨胀数据在长度校验前无限扩展 `Vec`；zstd 以声明长度作为输出容量上限。
+- 解压后长度必须与头中声明的未压缩长度一致。zlib 只为声明长度加一个字节预留空间，并要求校验和通过、输入正好耗尽。zstd 以声明长度为输出容量上限，并验证各帧的窗口上限。
+- 写入输出端失败时，`flush_to` 返回原始 I/O 错误。外层序号已在编码时推进，本次输出缓冲随写入结果一并清空。
 - `CompressedReader::load_packet` 首字节读到 EOF 时返回无新帧；一旦已开始读取头或载荷，后续短读通过 `read_exact` 报错。
 - 所有公开 `PacketIO` 编解码错误目前简化为 `String`。`runtime.rs` 再用 `packet_error` 转换为连接层错误，并在读失败或真正套接字写失败时把连接标记为不存活。
 
 ## 并发与资源生命周期
 
-`PacketIO`、`CompressedWriter` 和 `CompressedReader` 都依靠 `&mut self` 串行推进缓冲与序号，内部没有锁、任务或通道；同一实例不应由多个协议操作并发修改。生产 TCP TLS reader 的共享与加锁发生在 `runtime.rs::SharedTlsReader`，不是本文件的职责。
+`PacketIO`、`CompressedWriter` 和 `CompressedReader` 通过 `&mut self` 推进各自的缓冲和序号。各连接共用 zlib 池、四档 zstd 编码器池及 zstd 解码上下文池。取还上下文时短暂锁定池，实际编解码在锁外执行。各池的空闲项数量上限为进程可用并行度。
 
 reader 以 `Box<dyn Read + Send>` 归 `PacketIO` 所有。启用压缩时，普通 reader 被 `take` 并移动进 `CompressedReader`；TLS 升级或替换连接时，`set_buffered_read_conn` 安装新 reader、丢弃旧压缩 reader，并清空/重新预留输出缓冲。注意该方法不会自动重新创建压缩 reader；当前生产调用是在握手 TLS 切换阶段使用，扩展新的“压缩已启用后替换 reader”流程时必须显式处理这一状态组合。
 
@@ -77,14 +78,14 @@ reader 以 `Box<dyn Read + Send>` 归 `PacketIO` 所有。启用压缩时，普�
 
 实现边界存在明确差异：Go `PacketIO` 直接持有 `BufferedReadConn` 和 `bufio.Writer`，并在 `readOnePacket` 内设置 deadline、记录协议 metrics、返回 TiDB/MySQL 类型化错误；Rust 将套接字写入、deadline 和连接存活状态放在 `pkg/server/runtime.rs`，本文件使用内存 `Vec` 与字符串错误，且没有 metrics。Go `NewPacketIO` 从全局配置读取 `maxAllowedPacket`，Rust 构造器要求上层传入。
 
-Rust 对未知压缩算法在 `set_compression_algorithm` 时立即拒绝；Go setter 先安装算法，实际 writer/reader 使用时才可能报告未知算法。Rust 的 zlib 解压增加了声明长度 + 1 的有界读取和精确长度验证，这是对畸形压缩数据的额外内存安全边界。Rust 的 `set_read_timeout` 只是状态记录，Go 则在每次头/载荷读取前直接设置 deadline。
+Go 提交 `8947a33f18315678c73ce0cd115ceab2634ec27e` 对应这里的小包直传、zlib 最快级别、按级别复用 zstd 编码器与逐帧验证。Go 从 `sync.Pool` 租用编码器，Rust 使用限制空闲数量的共享池。Go 的共享 zstd 解码器支持并发调用，Rust 为并发调用分别租用独占解码上下文。两端使用各自的压缩库，线协议测试以头字段、解码结果和校验行为为准。
 
 Go 压缩 reader/writer 通过共享序号指针维护 `compressedSequence`；Rust 让 reader/writer 各自持有序号并在 `PacketIO` 边界同步。
 
 ## 扩展指南
 
 - 新增或改变普通包格式、分片规则时，优先修改 `read_one_packet`、`read_packet`、`write_packet`、`read_u24`/`write_u24`，并同步扩展独立的 `pkg/server/internal/packetio_test.rs`；不要把测试内嵌回生产文件。
-- 新增压缩算法时，需要同时更新算法常量、`set_compression_algorithm` 白名单、`compress`、`decompress`，以及 `CompressedWriter`/`CompressedReader` 的往返测试；还要在 `pkg/server/runtime.rs::set_compression` 的 TCP/Unix 接线和握手协商处增加映射，并核对 Go 兼容性。
+- 新增压缩算法时，同步检查算法常量、`set_compression_algorithm`、`compress_into`、`decompress` 以及压缩读写端的往返测试，并复核 TCP/Unix 传输的握手接线。
 - 修改序号语义时，必须同时检查 `read_one_packet`、`CompressedReader::load_packet`、`CompressedWriter::flush_packet`、`PacketIO::flush` 和 `reset_sequence`。尤其不能取消“压缩模式忽略内层错误序号”的 MariaDB Connector/J 兼容行为，除非协议兼容策略明确变化。
 - 修改输出接管流程时保持不变量：传输层只应在 `PacketIO::flush` 成功后调用 `take_written_data`；否则压缩 writer 中仍可能有未编码数据。相关回归点是 `encoded_output_can_be_safely_taken_between_socket_flushes` 以及 `runtime.rs` 的 TCP/Unix `flush`。
 - 改变包大小或解压限制时，应覆盖截断头/载荷、错误序号、超限累计载荷、伪造未压缩长度、高膨胀 zlib、1 MiB 压缩块和 `MAX_PAYLOAD_LEN` 边界。内存占用与压缩 CPU 是主要性能风险。

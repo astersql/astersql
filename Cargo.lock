@@ -8394,6 +8394,7 @@ name = "astersql-server-internal"
 version = "0.1.0"
 dependencies = [
  "astersql-domain-serverinfo",
+ "astersql-parser-mysql",
  "astersql-util-logutil",
  "flate2",
  "hyper 1.12.0",
