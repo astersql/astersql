@@ -70,6 +70,60 @@ fn constant_group_and_pull_up_empty_aggregation_match_go() {
 }
 
 #[test]
+fn test_push_down_predicates_commit_fbf898e() {
+    let context = exprstatic::NewExprContext(Vec::new());
+    let predicate = expression::NewFunctionBase(
+        &context,
+        expression::ast::Sleep,
+        *expression::types::NewFieldType(expression::mysql::TypeLonglong),
+        vec![Box::new(expression::NewZero())],
+    )
+    .expect("build an unfolded column-free predicate");
+    assert!(predicate.as_scalar_function().is_some());
+    assert!(expression::ExtractColumns(predicate.as_ref()).is_empty());
+
+    for grouped in [false, true] {
+        let mut aggregation = LogicalAggregation::default();
+        if grouped {
+            aggregation.GroupByItems.push(Box::new(column(1)));
+        }
+        let (pushed, retained) = aggregation.splitCondForAggregation(vec![predicate.CloneExpr()]);
+        assert_eq!(
+            (pushed.len(), retained.len()),
+            if grouped { (1, 0) } else { (0, 1) }
+        );
+        let actual = pushed.first().or_else(|| retained.first()).unwrap();
+        assert_eq!(actual.HashCode(), predicate.HashCode());
+    }
+}
+
+#[test]
+fn test_push_down_predicates_commit_fbf898e_keeps_scalar_firstrow_residual() {
+    let input = column(1);
+    let output = column(2);
+    let mut aggregation = LogicalAggregation {
+        AggFuncs: vec![descriptor(
+            aggregation::ast::AggFuncFirstRow,
+            Box::new(input),
+        )],
+        ..LogicalAggregation::default()
+    };
+    aggregation.SetSchema(expression::NewSchema(vec![output.clone()]));
+    let predicate = expression::NewFunctionBase(
+        &exprstatic::NewExprContext(Vec::new()),
+        expression::ast::GT,
+        *expression::types::NewFieldType(expression::mysql::TypeLonglong),
+        vec![Box::new(output), Box::new(expression::NewZero())],
+    )
+    .expect("build a predicate on the firstrow output");
+
+    let (pushed, retained) = aggregation.splitCondForAggregation(vec![predicate.CloneExpr()]);
+    assert!(pushed.is_empty());
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].HashCode(), predicate.HashCode());
+}
+
+#[test]
 fn pull_up_evaluates_aggregate_arguments_with_child_columns_as_null() {
     let input = column(6);
     let mut nullable_argument = LogicalAggregation {

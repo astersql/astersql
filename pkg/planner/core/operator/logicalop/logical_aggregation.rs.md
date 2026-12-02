@@ -7,7 +7,7 @@
 ## 核心职责
 
 - 保存聚合描述符、分组表达式、聚合 hint、可能的有序属性、子输入行数和 coprocessor 下推禁止位（`LogicalAggregation`）。
-- 将只依赖分组键或可回写的 `firstrow` 输出的谓词下推到聚合之下，对 CNF/DNF 保留必要的上层残差（`splitCondForAggregation`、`split_cnf_for_aggregation`、`split_dnf_for_aggregation`）。
+- 有分组项时，可下推无列引用或仅依赖分组键、可回写的 `firstrow` 输出的标量函数谓词。对 CNF/DNF 保留必要的上层残差（`splitCondForAggregation`、`split_cnf_for_aggregation`、`split_dnf_for_aggregation`）。
 - 根据父节点需求裁掉无用聚合输出，同时保留副作用、空输入基数语义和子节点必需列（`PruneColumns`）。
 - 推导唯一键/`MaxOneRow`、函数依赖、分组列组、分组行数与输出 NDV（`BuildKeyInfo`、`ExtractFD`、`ExtractColGroups`、`DeriveStats`）。
 - 为物理化提供流聚合有序属性、分区键、DISTINCT/ORDER BY/模式/hint/coprocessor 能力查询。
@@ -28,7 +28,7 @@
 ## 执行流程
 
 1. 计划构建器把 AST 聚合函数和 `GROUP BY` 转成 `AggFuncDesc`/`Expression`，调用 `Init`，然后安装 schema、输出名、唯一子计划与 hint（`logical_plan_builder_runtime.rs:3923-3946`）。
-2. 谓词下推时，`splitCondForAggregation` 建立 `firstrow` 输出 ID 到原参数的替换表，递归拆 CNF/DNF。一个 DNF 的每个分支都必须至少有可下推部分，才能组成放松后的 DNF；任一分支完全不可下推时保留原条件。如果替换后仍有非冗余残差，聚合上方保留原始谓词，不在聚合边界评估替换后的子表达式。
+2. 谓词下推时，`splitCondForAggregation` 建立 `firstrow` 输出 ID 到原参数的替换表，递归拆 CNF/DNF。没有分组项时，标量函数谓词留在聚合上方，因为全局聚合对空输入仍产生一行。有分组项时，无列引用的标量函数谓词可下推。一个 DNF 的每个分支都必须至少有可下推部分，才能组成放松后的 DNF；任一分支完全不可下推时保留原条件。如果替换后仍有非冗余残差，聚合上方保留原始谓词，不在聚合边界评估替换后的子表达式。
 3. `PredicatePushDown` 将可下推部分交给第一个子计划的 `PredicatePushDownPlan`，将子节点返回的残差与聚合边界残差合并后返回上层。`LogicalSelection::PredicatePushDown` 也在特殊的恒假 Selection/聚合组合中直接调用该拆分器。
 4. 列裁剪时，`PruneColumns` 同步过滤输出 schema 和 `AggFuncs`；含副作用参数的函数不能删除。若全被裁掉，先尝试保留参数与分组项相等的 `firstrow`，否则新建 `count(1)` 或全 firstrow 时的 `firstrow(1)` 占位输出，以保持空输入的行数语义。无列且无副作用的分组项被删除；原本有分组但全部被删除时补常量 `1`。最后汇总仍被聚合参数、聚合 `ORDER BY` 和分组项引用的列，递归裁剪子计划。
 5. 键与统计阶段，非 `Partial1` 聚合先继承 schema 生产者的键信息，再用“全部分组项均为直接列”推导输出唯一键；无分组项则设置 `MaxOneRow`。`DeriveStats` 递归获取子统计，用 `EstimateColsNDVWithMatchedLen` 估算分组行数，将该数值作为每个输出列的保守 NDV，并保存匹配的 `GroupNDVs`。
@@ -58,7 +58,7 @@
 - DNF 组合之前显式检查计划上下文；无上下文时不报错，而是放弃下推并保留原谓词。在已确认分支非空后，`ComposeCNFCondition`/`ComposeDNFCondition` 使用 `expect`；这是内部不变量失败而非可恢复计划错误。
 - `IsPartialModeAgg`/`IsCompleteModeAgg` 对空 `AggFuncs` panic，这是与 Go 直接索引首项一致的 fail-fast 合同；调用前需保证节点状态有效。`BuildKeyInfo` 也会调用该判断，与 Go 对空列表的特判存在差异，扩展或构造异常聚合时必须特别测试。
 - `AggFuncs` 与 schema 长度或顺序不一致会导致输出判定错位；部分路径使用 `get` 安全退化，另一些路径根据构建器不变量直接按索引访问。
-- `predicate_is_group_invariant` 要求谓词至少引用一列，所以纯常量谓词在当前 Rust 实现中不会被这一路径当作可下推；这与 Go 将常量谓词同时下推和保留的逻辑不完全一致。
+- `predicate_is_group_invariant` 区分标量函数和独立常量表达式。无列引用的标量函数按分组项判断，独立常量表达式由当前 Rust 路径保留在聚合上方。
 - `CanPullUp` 对表达式空值评估错误采用保守 `false`；有 `GROUP BY` 也立即返回 `false`。
 
 ## 并发与资源生命周期
@@ -75,10 +75,12 @@
 
 Go `8c92bcda87f46aaa856d6721d923a2d8adbce031` 的二进制字面量保护对应 `aggFuncResultMatchesArgForNonEmptyGroup` 中的 `expression::IsBinaryLiteral` 检查。二进制字面量的 MIN/MAX 返回字符串，不能用原字面量替换后再进行数字强制转换。独立测试覆盖 MIN/MAX、bit/hex 代表值和普通数字/字符串对照。该 helper 通过 `getAggFuncsColsForConstResult` 暴露；当前谓词下推仍未调用该查询，不将本次 helper 修复描述为已新增常量谓词优化接线。原始 SQL 全部分支保留在上层真实 TestKit 测试中。
 
+Go `fbf898eff05225d473af537f55c0532c441b582a` 在 `pushDownPredicates` 中用分组项是否为空控制标量函数谓词的下推。Rust 在 CNF/DNF 的谓词分类中执行同一检查，保留标量聚合的空输入语义，并允许有分组时下推无列引用的标量函数谓词。
+
 已确认的迁移差异/限制包括：
 
 - Rust `ExplainInfo` 仅用分组表达式 hash 和函数名生成摘要，Go 使用完整的 explain 表达式/聚合函数格式化，因而文本精度不同。
-- Go 谓词下推先对分组聚合中的常量 `MIN/MAX` 输出作列替换和常量折叠，且对纯常量谓词同时下推与保留；Rust 虽有 `getAggFuncsColsForConstResult`，但当前 `splitCondForAggregation` 未使用它，并且分组不变判定排除无列谓词。
+- Go 谓词下推先对分组聚合中的常量 `MIN/MAX` 输出作列替换和常量折叠，且对独立常量谓词同时下推与保留；Rust 的 `splitCondForAggregation` 目前保留独立常量谓词，且尚未调用 `getAggFuncsColsForConstResult`。
 - Go `BuildKeyInfo` 对空 `AggFuncs` 有显式保护；Rust 当前在调用 `IsPartialModeAgg` 前没有该保护。Go `DeriveStats` 在复用缓存统计时会刷新 `GroupNDVs`，Rust 早返路径直接复制缓存。
 - Go `PossibleProperties` 同时携带 `HasTiFlash`；Rust 本类型字段仅保存排序列向量。Go 的 `NoCopPushDown` 已标记为由物理属性替代的废弃字段，Rust 仍直接在 `CanPushToCop` 中检查它。
 

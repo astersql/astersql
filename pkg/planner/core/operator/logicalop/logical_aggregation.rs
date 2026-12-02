@@ -123,9 +123,19 @@ impl LogicalAggregation {
             .collect()
     }
 
-    /// 谓词是否仅依赖分组键（及 firstrow 参数列），因而可下推到聚合之下。
-    /// 谓词是否仅依赖分组键（及 firstrow 参数），可安全下推到聚合下方。
+    /// 谓词是否可安全下推到聚合下方。
     fn predicate_is_group_invariant(&self, predicate: &Expression) -> bool {
+        let is_scalar_function = predicate.as_scalar_function().is_some();
+        // Scalar aggregation emits one row even when its child has no rows.
+        if is_scalar_function && self.GroupByItems.is_empty() {
+            return false;
+        }
+
+        let columns = expression::ExtractColumns(predicate.as_ref());
+        if columns.is_empty() {
+            return is_scalar_function;
+        }
+
         let mut group_ids = self.group_by_column_ids();
         group_ids.extend(
             self.AggFuncs
@@ -135,11 +145,9 @@ impl LogicalAggregation {
                 .flat_map(|argument| expression::ExtractColumns(argument.as_ref()))
                 .map(|column| column.UniqueID),
         );
-        let columns = expression::ExtractColumns(predicate.as_ref());
-        !columns.is_empty()
-            && columns
-                .iter()
-                .all(|column| group_ids.contains(&column.UniqueID))
+        columns
+            .iter()
+            .all(|column| group_ids.contains(&column.UniqueID))
     }
 
     /// 将谓词拆成可下推与必须保留在聚合之上两部分；可下推时用 firstrow 输出替换回子列。

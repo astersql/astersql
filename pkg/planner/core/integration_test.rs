@@ -1501,6 +1501,39 @@ fn physical_plan_exact_types(plan: &dyn base::PhysicalPlan, output: &mut Vec<Str
     }
 }
 
+#[test]
+fn TestIssue72090() {
+    let context = integration_plan_context(&[kv_dependency::StoreType::TiKV], "tikv", false, false);
+    let schema = integration_multi_info_schema(&["t"], false, None, &[]);
+    // SLEEP(0) is an unfolded, column-free predicate that always returns zero.
+    for (subquery, before, after) in [
+        ("select max(v) as m from t", "Selection", "Agg"),
+        (
+            "select p, max(v) as m from t group by p",
+            "Agg",
+            "Selection",
+        ),
+    ] {
+        let sql = format!("select * from ({subquery}) d where sleep(0)");
+        let plan = optimize_integration_query_with_schema_and_stats(
+            &sql,
+            &context,
+            schema.clone(),
+            3.0,
+            true,
+        );
+        let mut operators = Vec::new();
+        physical_plan_exact_types(plan.as_ref(), &mut operators);
+        let position = |operator: &str| {
+            operators
+                .iter()
+                .position(|name| name.contains(operator))
+                .unwrap_or_else(|| panic!("missing {operator} for {sql}: {operators:?}"))
+        };
+        assert!(position(before) < position(after), "{sql}: {operators:?}");
+    }
+}
+
 /// 生成含访问条件等详情的诊断字符串列表，便于失败断言。
 fn physical_plan_diagnostics(plan: &dyn base::PhysicalPlan, output: &mut Vec<String>) {
     if let Some(scan) = plan

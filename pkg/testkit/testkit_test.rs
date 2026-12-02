@@ -230,3 +230,24 @@ fn port_8c92bcda87_binary_literal_min_max_having() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn TestIssue72090() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec("create table t (k int, c0 int)", Vec::new());
+    tk.MustExec("insert into t values (1, 10), (1, 20), (2, 30)", Vec::new());
+
+    // SLEEP(0) stays a scalar expression and returns zero without waiting.
+    for subquery in [
+        "select max(c0) as m from t",
+        "select k, max(c0) as m from t group by k",
+    ] {
+        tk.MustQuery(
+            &format!("select count(*) from ({subquery}) d where sleep(0)"),
+            Vec::new(),
+        )
+        .Check(Rows(&["0"]));
+    }
+}
