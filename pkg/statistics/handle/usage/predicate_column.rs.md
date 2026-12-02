@@ -25,8 +25,9 @@
 - `load_column_stats_usage`、`get_predicate_columns`：不做缓存或转换，直接转发到 `UsageStore`。
 - `new_session_stats_item`：转发到 `SessionStatsList::new_item`，返回可克隆的会话句柄。
 - `dump_stats_delta_to_kv`、`dump_column_stats_usage_to_kv`：两个有状态刷盘入口。
+- `dump_stats_delta_with_clock`：表增量刷盘的内部实现。公开入口使用 `SystemTime::now`，单元测试可传入固定时刻。
 
-文件中没有宏、泛型定义、条件编译项或后台任务定义。
+文件中没有宏、条件编译项或后台任务定义。
 
 ## 执行流程
 
@@ -53,7 +54,7 @@
 
 ## 依赖与调用关系
 
-直接内部依赖来自 crate 根再导出的 `ColStatsUsageEntry`、`SessionStatsItem`、`SessionStatsList`、`TableDelta`、`TableItemId`、`IndexUsageCollector` 和 `collect_pending_stats_delta_table_ids`。其中会话聚合类型定义在 `session_stats_collect.rs`，目标 ID 收集辅助函数定义在 `index_usage.rs`。标准库依赖仅为 `HashMap`、`Arc`、`Duration`、`SystemTime`。
+直接内部依赖来自 crate 根再导出的 `ColStatsUsageEntry`、`SessionStatsItem`、`SessionStatsList`、`TableDelta`、`TableItemId`、`IndexUsageCollector` 和 `collect_pending_stats_delta_table_ids`。会话聚合类型与目标 ID 收集辅助函数定义在 `session_stats_collect.rs`。标准库依赖仅为 `HashMap`、`Arc`、`Duration`、`SystemTime`。
 
 上游方面，RustCodeGraph 为 `StatsUsageImpl` 和四个方法建立了符号节点，但精确 caller 查询未返回生产调用者；仓库级文本引用复核也只发现 `predicate_column_test.rs` 对 `new_session_stats_item`、两个 dump 方法的调用。`lib.rs` 会公开再导出这些 API，表示其他 crate 理论上可依赖它们，但“可见”不等于“已接线”。
 
@@ -81,9 +82,13 @@ take/merge 模式使持久层 I/O 期间不占用全局 map 的 mutex，其他�
 
 `SessionStatsItem` 的生命周期由 `SessionStatsList` 管理；会话调用 `delete` 后，要等后续 `sweep` 合并最后数据并从列表移除。`StatsUsageImpl` 不创建线程、定时器、通道或异步任务，也不拥有需要显式关闭的资源。
 
+`TestDumpStatsDeltaMergeKeepsEarliestInitTime` 在测试存储的 `UsageStore::update_delta` 入口用通道暂停锁表写入。此时第一次 dump 已为前一个表的增量补齐时间戳，并将该增量持有在本地 pending map。测试为两次 dump 和最终检查传入固定时刻，验证较晚的单笔增量不会落盘，而合并后的两笔增量会因较早的时间戳过期而一同落盘。
+
 ## 与 Go 版本的对应关系
 
 Rust 当前是明显缩小后的端口化实现，不能等同于 Go 生产能力。Go 版还通过 session pool/事务执行 SQL，过滤内存库和系统库，按十万表分批，处理分区/全局统计与统计锁，记录历史 stats meta、指标和慢操作日志，并对 panic/failpoint 等做专门处理；列 usage 写入也包含节流和批量 SQL 细节。这些在本文件中由抽象 store 接口代替或完全未实现。此外，Go 的查询方法用 `predicatecolumn` 子包执行真实 SQL；Rust 这里只转发给 `UsageStore`。扩展或接线时必须重新评估这些差异，而不能仅凭现有单元测试宣称完整移植。
+
+Go 提交 `72c1e55f5d80ddfb79a920187aa53ce0c3d5c13a` 在批次写入前用 `beforeDumpStatsDeltaToKV` 通知测试。Rust 通过现有存储写入边界提供同样的就绪时机，测试通道和固定时刻仅由测试用例提供。
 
 ## 扩展指南
 

@@ -100,6 +100,15 @@ impl StatsUsageImpl {
     }
     /// 将会话累积的表 delta 按条件刷入 KV；`force` 或超时/比例达标时写入。
     pub fn dump_stats_delta_to_kv(&self, force: bool, targets: &[i64]) -> Result<(), Error> {
+        self.dump_stats_delta_with_clock(force, targets, SystemTime::now)
+    }
+
+    pub(super) fn dump_stats_delta_with_clock(
+        &self,
+        force: bool,
+        targets: &[i64],
+        now: impl Fn() -> SystemTime,
+    ) -> Result<(), Error> {
         self.sessions.sweep();
         let mut pending = self.sessions.table_delta().take();
         let ids = crate::collect_pending_stats_delta_table_ids(&pending, targets);
@@ -115,7 +124,7 @@ impl StatsUsageImpl {
                     continue;
                 }
                 if delta.init_time.is_none() {
-                    delta.init_time = Some(SystemTime::now());
+                    delta.init_time = Some(now());
                 }
                 let count = match self.store.stats_meta_count(id) {
                     Ok(count) => count,
@@ -130,7 +139,7 @@ impl StatsUsageImpl {
                 });
                 let old = delta
                     .init_time
-                    .and_then(|time| SystemTime::now().duration_since(time).ok())
+                    .and_then(|time| now().duration_since(time).ok())
                     .is_some_and(|age| age > self.max_delta_age);
                 if force || old || ratio {
                     if let Err(error) =

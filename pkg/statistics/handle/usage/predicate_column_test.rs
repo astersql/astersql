@@ -19,13 +19,24 @@
 
 use crate::{Error, SchemaState, StatsUsage, StatsUsageImpl, TableDelta, TableItemId, UsageStore};
 use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime};
+
+const DUMP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct PausedDeltaWrite {
+    table_id: i64,
+    ready: Sender<()>,
+    release: Receiver<()>,
+}
 
 #[derive(Default)]
 struct MockStore {
     meta: Mutex<HashMap<i64, Option<i64>>>,
     delta_updates: Mutex<Vec<(i64, TableDelta, bool)>>,
+    paused_delta_write: Mutex<Option<PausedDeltaWrite>>,
     column_saves: Mutex<Vec<Vec<crate::ColStatsUsageEntry>>>,
     save_error: Mutex<Option<Error>>,
 }
@@ -36,6 +47,21 @@ impl UsageStore for MockStore {
     }
 
     fn update_delta(&self, table_id: i64, delta: TableDelta, locked: bool) -> Result<(), Error> {
+        let paused = self
+            .paused_delta_write
+            .lock()
+            .unwrap()
+            .take_if(|paused| paused.table_id == table_id);
+        if let Some(paused) = paused {
+            paused
+                .ready
+                .send(())
+                .map_err(|err| Error(err.to_string()))?;
+            paused
+                .release
+                .recv_timeout(DUMP_WAIT_TIMEOUT)
+                .map_err(|err| Error(err.to_string()))?;
+        }
         self.delta_updates
             .lock()
             .unwrap()
@@ -165,6 +191,99 @@ fn canonical_delta_dump_uses_modify_count_for_ratio() {
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].1.delta, 1);
     assert_eq!(updates[0].1.count, 3);
+}
+
+#[test]
+fn TestDumpStatsDeltaMergeKeepsEarliestInitTime() {
+    let (store, schema, mut usage) = stats_usage_fixture();
+    let (table, lock_table) = (1, 2);
+    store
+        .meta
+        .lock()
+        .unwrap()
+        .extend([(table, Some(10)), (lock_table, Some(1))]);
+    schema
+        .existing
+        .lock()
+        .unwrap()
+        .extend([(table, true), (lock_table, true)]);
+    usage.dump_ratio = 0.5;
+    usage.max_delta_age = Duration::from_secs(1);
+
+    let first_init = SystemTime::UNIX_EPOCH;
+    let second_init = first_init + usage.max_delta_age + Duration::from_millis(100);
+    let final_dump = second_init + Duration::from_millis(100);
+    let one_insert = TableDelta {
+        delta: 1,
+        count: 1,
+        ..TableDelta::default()
+    };
+    let two_inserts = TableDelta {
+        delta: 2,
+        count: 2,
+        ..TableDelta::default()
+    };
+    let pending = usage.sessions.table_delta();
+    pending.merge(HashMap::from([
+        (table, one_insert),
+        (lock_table, two_inserts),
+    ]));
+
+    thread::scope(|scope| {
+        let (ready, wait_for_ready) = mpsc::channel();
+        let (release, wait_for_release) = mpsc::channel();
+        *store.paused_delta_write.lock().unwrap() = Some(PausedDeltaWrite {
+            table_id: lock_table,
+            ready,
+            release: wait_for_release,
+        });
+        let first_dump =
+            scope.spawn(|| usage.dump_stats_delta_with_clock(false, &[], || first_init));
+        // Sorted table IDs ensure the first dump has initialized `table`'s delta
+        // and kept it pending by the time the lock table's write is reached.
+        wait_for_ready
+            .recv_timeout(DUMP_WAIT_TIMEOUT)
+            .expect("first dump did not reach the lock table write");
+
+        pending.merge(HashMap::from([(table, one_insert)]));
+        usage
+            .dump_stats_delta_with_clock(false, &[], || second_init)
+            .unwrap();
+        assert!(store.delta_updates.lock().unwrap().is_empty());
+
+        release.send(()).unwrap();
+        first_dump.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        store.delta_updates.lock().unwrap().as_slice(),
+        &[(
+            lock_table,
+            TableDelta {
+                init_time: Some(first_init),
+                ..two_inserts
+            },
+            false
+        )]
+    );
+
+    // Only the first delta has expired, and 2/10 remains below the ratio threshold.
+    usage
+        .dump_stats_delta_with_clock(false, &[], || final_dump)
+        .unwrap();
+    let updates = store.delta_updates.lock().unwrap();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(
+        updates[1],
+        (
+            table,
+            TableDelta {
+                init_time: Some(first_init),
+                ..two_inserts
+            },
+            false
+        )
+    );
+    assert!(pending.take().is_empty());
 }
 
 #[test]
