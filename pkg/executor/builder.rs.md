@@ -39,7 +39,7 @@
 2. `executorBuilder::build` 接收 `Option<Plan>`：空计划返回空；`PhysicalWrapper` 递归解包；其余变体分派到对应 `buildXxx`。叶节点调用 `dependencies.build_executor(kind, plan, [])`，复合节点先构建必要子节点，再把拥有所有权的 children 交给依赖层。
 3. 递归构建失败时，子函数写入 `self.err` 并返回 `None`；父节点在继续前检查错误或用 `build_required_child` 将“无 executor 且无既有错误”转换为带算子名的 `BuildError`。成功结果由 `finish` 返回，失败结果被保存。
 4. DML/锁语句在递归前设置状态并更新时间戳。`buildInsert` 初始化列和外键检查/级联；`buildUpdate` 计算 assignment flags 并校验更新列表；`buildDelete` 构建选择子树与外键动作；`buildSelectLock` 临时设置 `inSelectLockStmt`，只有满足悲观锁条件才包装锁执行器并设置 `hasLock`。
-5. 读路径先取得稳定 snapshot TS，再创建“无范围”的 draft reader，执行访问/下推/动态分区校验，最后由依赖层 finalize。`buildTableReader` 对 MPP 单独走 `buildMPPGather`；`buildIndexReader`、`buildIndexLookUpReader`、`buildIndexMergeReader` 采用相同的 draft/finalize 两阶段形状。
+5. 读路径先取得稳定 snapshot TS，再创建“无范围”的 draft reader，执行访问/下推/动态分区校验，最后由依赖层 finalize。`buildTableReader` 对 MPP 单独走 `buildMPPGather`：取得 snapshot TS 后调用 `getMPPServerID`，把正常会话的 Domain server ID 或跨 Keyspace 会话的进程 server ID 一并交给 `build_mpp_gather_executor`；任一取值失败都写入 `b.err` 并停止构建。`buildIndexReader`、`buildIndexLookUpReader`、`buildIndexMergeReader` 采用相同的 draft/finalize 两阶段形状。
 6. Index Join 先构建 outer executor，再创建固定 snapshot 的 `DataReaderBuilder`。inner worker 按 `DataReaderPlanKind` 构建 TableReader、IndexReader、IndexLookupReader、UnionScan、Projection 或 HashJoin；范围可按分区分组、编码、排序，并受 `Tracker` 计量。
 7. CTE 通过 `loadOrStoreCTEStorages` 双检共享 storage；`OnceLock` 保证 seed/recursive producer 只初始化一次。递归 child 或 producer 创建失败时清空 storage，防止后续读到半初始化状态。
 8. typed 路径从 `build_typed_physical_plan` 对 concrete physical type 做 downcast。扫描使用 binding 创建 lazy KV executor，一元节点递归包 selection/projection/limit，Hash Join 构建左右子树，HashAgg 构建聚合器；不在明确支持集合中的节点立即返回错误，不以空 executor 或简化语义代替。

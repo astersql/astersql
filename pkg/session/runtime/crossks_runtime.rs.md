@@ -6,6 +6,9 @@
 
 ## 核心职责
 
+- `TargetAutoIdDiscovery` 复用目标 keyspace 已连接、已带 namespace 的 etcd client 查找 AutoID leader；`TargetAutoIdClient` 用生产 connector 包装它，并在 runtime 关闭时先移除 etcd 发现能力再由 `SessionManager` 重置 RPC 缓存。
+- `TargetInfoCache` 向跨 keyspace 的 InfoSchema 边界发布同一个 `ClientDiscover`，保证 schema allocator 与 runtime 生命周期观察的是同一客户端实例。
+
 1. `CrossKSProductionRuntimeFactory` 保存 PD/etcd/TLS 配置，并按目标 Keyspace 延迟创建运行时。
 2. `target_real_etcd` 先通过 PD 解析 Keyspace 数字 ID，再建立带 `/keyspaces/tidb/{id}` 前缀的 etcd 客户端，保证虚拟服务器注册、DDL 通知和选主落在目标 Keyspace 的命名空间。
 3. `create_runtime` 依次创建目标 Store、规范会话工厂与 Domain、跨 Keyspace 会话池、Schema/Server State 同步设施、系统表管理器、最小 Job ID 刷新线程、DDL 提交器和 DDL Owner，最终交给通用 `SessionManager` 管理。

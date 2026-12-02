@@ -2706,6 +2706,7 @@ dependencies = [
  "astersql-infoschema-issyncer",
  "astersql-kv",
  "astersql-meta",
+ "astersql-meta-autoid",
  "astersql-meta-model",
  "astersql-session-sessmgr",
  "astersql-sessionctx-variable",

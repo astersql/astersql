@@ -35,6 +35,43 @@ use astersql_executor_internal_exec::adaptive_limit_controller::{
 };
 use astersql_util_memory::tracker::Tracker;
 
+struct NoDomainSession;
+
+impl crate::builder::SessionContext for NoDomainSession {}
+
+struct DomainSession(u64);
+
+impl crate::builder::SessionContext for DomainSession {
+    fn domain_server_id(&self) -> Option<u64> {
+        Some(self.0)
+    }
+}
+
+/// Corresponds to Go `TestGetMPPServerID`.
+#[test]
+fn TestGetMPPServerID() {
+    astersql_domain_infosync::GlobalInfoSyncerInit(
+        "mpp-server-id-test".into(),
+        Arc::new(|| 7),
+        None,
+        None,
+        None,
+        astersql_domain_infosync::Codec::default(),
+        false,
+        None,
+    )
+    .expect("initialize process server info");
+
+    assert_eq!(
+        crate::mpp_gather::getMPPServerID(&NoDomainSession).unwrap(),
+        7
+    );
+    assert_eq!(
+        crate::mpp_gather::getMPPServerID(&DomainSession(11)).unwrap(),
+        11
+    );
+}
+
 /// 空 db_name 回退到会话库；过长 alias 截断到 256；表名用 original。
 #[test]
 fn executor_result_fields_apply_database_fallback_original_name_and_alias_limit() {

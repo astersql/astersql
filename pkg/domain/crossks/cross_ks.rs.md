@@ -12,14 +12,14 @@
 2. `Manager::acquire` 以 `(keyspace, holder_id)` 追踪使用者，返回 RAII 风格的 `RuntimeHandle`；句柄显式 `release` 或 `Drop` 后，最后一个持有者的释放时间成为空闲回收基准。
 3. `Manager::sweep_idle_runtimes`、`start_idle_gc` 和 `run_system_keyspace_gc_loop` 负责定时驱逐无持有者且超过 30 分钟的运行时；默认扫描周期为 60 秒。
 4. `RegisteredRuntimeFactory` 在真正构造 runtime 前，针对目标 Keyspace 注册一个虚拟 server-info，并把同一个虚拟 server ID 传给 `RuntimeFactory::create_with_server_info`。成功后清理责任转交给 `SessionManager`，失败时回收注册和预备资源。
-5. `SessionManager` 聚合目标 Keyspace 的 Store、InfoSchema cache、系统会话池、schema coordinator、DDL client、后台生命周期对象和 server-info syncer，并提供幂等、按顺序的关闭过程。
+5. `SessionManager` 聚合目标 Keyspace 的 Store、InfoSchema cache、惰性 AutoID 客户端、系统会话池、schema coordinator、DDL client、后台生命周期对象和 server-info syncer，并提供幂等、按顺序的关闭过程。
 6. `RuntimeHandle::alter_table_mode` 与 `SessionManager::alter_table_mode` 只是到 `DdlClient` 的委托层；DDL 的解析、提交和等待逻辑位于同 crate 的 `ddl_submit.rs`，不在本文件重新实现。
 
 ## 主要符号
 
 - 常量：`CROSS_KEYSPACE_SESSION_POOL_SIZE = 5` 与 Go 的 `crossKSSessPoolSize` 对齐；`CROSS_KEYSPACE_RUNTIME_IDLE_TIMEOUT = 30 min`、`CROSS_KEYSPACE_RUNTIME_SWEEP_INTERVAL = 60 s` 控制回收；`SYSTEM_KEYSPACE = "SYSTEM"` 同时影响目标校验和 Store 关闭所有权。
 - `ManagerError(String)`：本模块工厂、校验、线程启动和注册路径的轻量错误载体。
-- 边界 trait：`Store` 暴露 `keyspace/close/close_on_runtime_shutdown`；`SessionPool` 暴露 `close`；`InfoCache` 暴露可选 schema；`Lifecycle` 表示必须随 runtime 逆序停止的组件；`ServerInfoSyncer` 抽象虚拟服务注册清理；`RuntimeFactory` 抽象目标 runtime 的 prepare/create/failure rollback。
+- 边界 trait：`Store` 暴露 `keyspace/close/close_on_runtime_shutdown`；`SessionPool` 暴露 `close`；`InfoCache` 暴露可选 schema 与 AutoID client；`AutoIdClientLifecycle` 绑定惰性 RPC client 与其目标 etcd 发现生命周期；`Lifecycle` 表示必须随 runtime 逆序停止的组件；`ServerInfoSyncer` 抽象虚拟服务注册清理；`RuntimeFactory` 抽象目标 runtime 的 prepare/create/failure rollback。
 - `ServerInfoRegistration`：持有尚未转交的 syncer。`into_runtime` 把它放入 `SessionManager`；若提前 Drop，则执行 `remove_server_info` 和 `revoke_session`，形成失败安全的所有权守卫。
 - `RegisteredServerInfo`：包装真实 `astersql_domain_serverinfo::Syncer`，保存虚拟 server ID，并持有 server-info lease recovery 线程的 stop channel 与 join handle。
 - `RegisteredRuntimeFactory`：装饰用户工厂，实现“prepare → 解析目标 etcd → 注册 server-info → 带 ID 创建 runtime → 启动 sync loop → 转交清理责任”的启动协议。
@@ -36,7 +36,7 @@
 
 回收流程中，`sweep_idle_runtimes` 在 Manager 锁内只筛选并移除“holder 为空、已有 release 时间、elapsed 达到阈值”的条目，然后在锁外逐个调用 `SessionManager::close`。`start_idle_gc` 创建名为 `crossks-idle-gc` 的线程，以 channel 的 `recv_timeout` 作为定时器和停止信号；`run_system_keyspace_gc_loop` 则兼容由外部 `Cancellation` 驱动的 SYSTEM KS 循环。
 
-关闭流程是分层且幂等的。`Manager::close` 原子置 closed、通知并 join 自有 GC 线程、排空映射，最后在锁外关闭每个 runtime。`SessionManager::close` 先关闭 session pool，再逆序关闭 `lifecycles`，随后移除 server-info 并撤销 lease，最后仅在 `Store::close_on_runtime_shutdown` 为真时关闭 Store。默认实现保留共享 SYSTEM Store；独立打开的 SYSTEM client 可覆盖该方法表达自己的所有权。
+关闭流程是分层且幂等的。`Manager::close` 原子置 closed、通知并 join 自有 GC 线程、排空映射，最后在锁外关闭每个 runtime。`SessionManager::close` 先关闭 session pool，再逆序关闭 `lifecycles`，随后移除 server-info 并撤销 lease；若装配了 AutoID client，则先调用 `close_etcd` 使后续 leader 发现失败，再 `reset_conn` 清空缓存 RPC 连接，避免关闭期间重新发现并连接，最后仅在 `Store::close_on_runtime_shutdown` 为真时关闭 Store。默认实现保留共享 SYSTEM Store；独立打开的 SYSTEM client 可覆盖该方法表达自己的所有权。
 
 ## 数据与状态
 

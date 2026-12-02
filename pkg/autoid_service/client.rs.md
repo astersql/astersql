@@ -11,6 +11,7 @@
 - `RpcClient::{alloc_auto_id,rebase}` 在仓库内部请求/响应类型与 `kvproto::autoid` protobuf 类型之间做字段级转换，并给每次 RPC 设置 30 秒超时。
 - `Connection::close` 释放本适配层保留的 channel 引用，供 `ClientDiscover::reset_conn` 的延迟关闭流程使用。
 - `client_discover` 一次性组装单线程 Tokio runtime、etcd client、单线程 grpcio environment、发现器和连接器，形成可由上层缓存、重连和重试的 `ClientDiscover`。
+- `client_discover_with_discovery` 复用调用方已有的 etcd/注册中心发现器，只装配生产 gRPC connector；该入口供跨 Keyspace runtime 共用目标 etcd，并保持到首次 ID 分配才创建 RPC channel。
 
 因此，本文件负责“发现和传输”，而连接缓存、版本化重置、Leader 未产生时的退避、RPC 失败重试及业务错误解释均在 `pkg/meta/autoid/autoid_service.rs::ClientDiscover` 与 `SinglePointAllocator` 中完成。
 
@@ -22,7 +23,8 @@
 - `struct Connector`：持有共享的 grpcio `Environment` 和可选 TLS 材料，实现 `AutoIdClientConnector`。
 - `struct RpcClient`：封装 kvproto 生成的 `AutoIdAllocClient`，实现内部 `AutoIdClient` trait。
 - `struct Connection(Mutex<Option<grpcio::Channel>>)`：channel 生命周期句柄；`Option::take` 让关闭操作幂等。
-- `pub fn client_discover(endpoints, tls, namespace)`：本文件唯一公开构造入口，返回 `Arc<ClientDiscover>`。
+- `pub fn client_discover(endpoints, tls, namespace)`：自行连接 etcd 后返回 `Arc<ClientDiscover>`。
+- `pub fn client_discover_with_discovery(discovery, tls)`：围绕已有 `LeaderDiscovery` 装配生产 connector，返回尚未连接 AutoID RPC 的 `Arc<ClientDiscover>`。
 
 本文件没有条件编译的生产分支；末尾 `#[cfg(test)] #[path = "client_test.rs"] mod tests` 仅把独立测试文件挂入测试构建，生产逻辑与测试逻辑没有写在同一个文件中。
 

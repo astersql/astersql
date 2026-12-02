@@ -161,17 +161,29 @@ pub fn client_discover(
     let client = runtime
         .block_on(Client::connect(endpoints, Some(options)))
         .map_err(err)?;
-    Ok(Arc::new(ClientDiscover::new(
+    Ok(client_discover_with_discovery(
         Arc::new(Discovery {
             runtime,
             client: Mutex::new(client),
             namespace,
         }),
+        tls,
+    ))
+}
+
+/// Build the production AutoID RPC connector around an existing etcd-backed
+/// leader discovery implementation. RPC connection creation remains lazy.
+pub fn client_discover_with_discovery(
+    discovery: Arc<dyn LeaderDiscovery>,
+    tls: Option<ClientTls>,
+) -> Arc<ClientDiscover> {
+    Arc::new(ClientDiscover::new(
+        discovery,
         Arc::new(Connector {
             env: Arc::new(Environment::new(1)),
             tls,
         }),
-    )))
+    ))
 }
 
 #[cfg(test)]

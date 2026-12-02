@@ -1107,7 +1107,13 @@ impl std::error::Error for BuildError {}
 /// 语句上下文抽象接口。
 pub trait StatementContext: Send + Sync {}
 /// 会话上下文抽象接口。
-pub trait SessionContext: Send + Sync {}
+pub trait SessionContext: Send + Sync {
+    /// Normal sessions return their Domain server ID; cross-keyspace sessions
+    /// keep the default None and fall back to process server info.
+    fn domain_server_id(&self) -> Option<u64> {
+        None
+    }
+}
 /// 信息模式/列集合抽象接口。
 pub trait InfoSchema: Send + Sync {}
 /// 遥测抽象接口。
@@ -2487,6 +2493,7 @@ pub trait ExecutorBuilderDependencies: Send + Sync {
         &self,
         plan: &dyn TableReaderPlanData,
         snapshot_ts: u64,
+        server_id: u64,
     ) -> Result<ExecutorBox, BuildError>;
     /// alignemptytablereaderschema。
     fn align_empty_table_reader_schema(
@@ -4823,6 +4830,13 @@ impl executorBuilder {
                 return None;
             }
         };
+        let server_id = match crate::mpp_gather::getMPPServerID(self.sctx.as_ref()) {
+            Ok(server_id) => server_id,
+            Err(error) => {
+                self.err = Some(BuildError::new(error.to_string()));
+                return None;
+            }
+        };
         if plan.table_scan_count() != 1 && (plan.has_virtual_columns() || self.encounterUnionScan) {
             self.err = Some(BuildError::new(format!(
                 "should only have one TableScan in MPP fragment(hasVirtualCol: {}, encounterUnionScan: {})",
@@ -4833,7 +4847,7 @@ impl executorBuilder {
         }
         let result = self
             .dependencies
-            .build_mpp_gather_executor(plan, snapshot_ts);
+            .build_mpp_gather_executor(plan, snapshot_ts, server_id);
         self.finish(result)
     }
 

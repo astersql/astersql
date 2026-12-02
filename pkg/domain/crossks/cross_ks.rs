@@ -55,10 +55,20 @@ pub trait InfoCache: Send + Sync {
     fn schema(&self) -> Option<astersql_infoschema_issyncer::SchemaInfo> {
         None
     }
+    /// AutoID client attached to the target-keyspace InfoSchema loader.
+    fn auto_id_client(&self) -> Option<Arc<astersql_meta_autoid::ClientDiscover>> {
+        None
+    }
 }
 /// 随 SessionManager 关闭的可逆生命周期组件。
 pub trait Lifecycle: Send + Sync {
     fn close(&self) -> Result<(), ManagerError>;
+}
+/// Target-keyspace etcd discovery and the lazily connected AutoID RPC client.
+pub trait AutoIdClientLifecycle: Send + Sync {
+    fn client(&self) -> Arc<astersql_meta_autoid::ClientDiscover>;
+    /// Make future leader discovery fail before the cached RPC connection resets.
+    fn close_etcd(&self) -> Result<(), ManagerError>;
 }
 /// Virtual server registration owned by a cross-keyspace runtime.
 pub trait ServerInfoSyncer: Send + Sync {
@@ -689,6 +699,7 @@ pub struct SessionManager {
     coordinator: Arc<SchemaCoordinator>,
     ddl_client: Arc<DdlClient>,
     lifecycles: Vec<Arc<dyn Lifecycle>>,
+    auto_id_client: Option<Arc<dyn AutoIdClientLifecycle>>,
     server_info_syncer: Mutex<Option<Arc<dyn ServerInfoSyncer>>>,
     closed: AtomicBool,
     global_vars: Mutex<Option<crate::global_vars::GlobalVarCache>>,
@@ -703,6 +714,45 @@ impl SessionManager {
         ddl_client: Arc<DdlClient>,
         lifecycles: Vec<Arc<dyn Lifecycle>>,
     ) -> Self {
+        Self::new_inner(
+            store,
+            info_cache,
+            session_pool,
+            coordinator,
+            ddl_client,
+            lifecycles,
+            None,
+        )
+    }
+    /// Assemble a target-keyspace runtime with its lazily connected AutoID client.
+    pub fn new_with_auto_id_client(
+        store: Arc<dyn Store>,
+        info_cache: Arc<dyn InfoCache>,
+        session_pool: Arc<dyn SessionPool>,
+        coordinator: Arc<SchemaCoordinator>,
+        ddl_client: Arc<DdlClient>,
+        lifecycles: Vec<Arc<dyn Lifecycle>>,
+        auto_id_client: Arc<dyn AutoIdClientLifecycle>,
+    ) -> Self {
+        Self::new_inner(
+            store,
+            info_cache,
+            session_pool,
+            coordinator,
+            ddl_client,
+            lifecycles,
+            Some(auto_id_client),
+        )
+    }
+    fn new_inner(
+        store: Arc<dyn Store>,
+        info_cache: Arc<dyn InfoCache>,
+        session_pool: Arc<dyn SessionPool>,
+        coordinator: Arc<SchemaCoordinator>,
+        ddl_client: Arc<DdlClient>,
+        lifecycles: Vec<Arc<dyn Lifecycle>>,
+        auto_id_client: Option<Arc<dyn AutoIdClientLifecycle>>,
+    ) -> Self {
         Self {
             store,
             info_cache,
@@ -710,6 +760,7 @@ impl SessionManager {
             coordinator,
             ddl_client,
             lifecycles,
+            auto_id_client,
             server_info_syncer: Mutex::new(None),
             global_vars: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -764,6 +815,10 @@ impl SessionManager {
     pub fn info_cache(&self) -> Arc<dyn InfoCache> {
         Arc::clone(&self.info_cache)
     }
+    /// Return the same AutoID client published through the target InfoSchema.
+    pub fn auto_id_client(&self) -> Option<Arc<astersql_meta_autoid::ClientDiscover>> {
+        self.auto_id_client.as_ref().map(|client| client.client())
+    }
     /// 返回系统会话池。
     pub fn system_session_pool(&self) -> Arc<dyn SessionPool> {
         Arc::clone(&self.session_pool)
@@ -801,6 +856,13 @@ impl SessionManager {
         {
             syncer.remove_server_info();
             syncer.revoke_session();
+        }
+        if let Some(auto_id_client) = &self.auto_id_client {
+            // Invalidate etcd discovery first. Resetting the RPC cache before
+            // this point could let a concurrent allocation discover a leader
+            // and reconnect while the runtime is shutting down.
+            let _ = auto_id_client.close_etcd();
+            auto_id_client.client().reset_conn();
         }
         if self.store.close_on_runtime_shutdown() {
             let _ = self.store.close();

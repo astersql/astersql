@@ -14,6 +14,7 @@ legacy-tasks = ["task-928", "task-1310"]
 [dependencies]
 astersql-kv = { path = "../../kv" }
 astersql-meta = { path = "../../meta" }
+astersql-meta-autoid = { path = "../../meta/autoid" }
 astersql-meta-model = { path = "../../meta/model" }
 astersql-ddl-jobsubmit = { path = "../../ddl/jobsubmit" }
 astersql-infoschema-issyncer = { path = "../../infoschema/issyncer" }

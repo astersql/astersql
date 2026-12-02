@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+- `getMPPServerID` 优先读取会话绑定 Domain 的 server ID；跨 Keyspace 会话没有 Domain 时，回退到进程级 `infosync::GetServerInfo().JSONServerID`，避免 MPP 查询 ID 因空 Domain 失效。
+
 1. `useMPPExecution` 同时检查会话是否允许 MPP，以及表侧物理计划根是否为 ExchangeSender；两项都成立才选择 MPP。
 2. `getMPPQueryID`、`getMPPQueryTS` 为语句级 MPP 查询标识做并发安全的惰性初始化，使同一上下文中的后续读取复用首个成功写入的值。
 3. `collectPlanIDs` 深度优先收集整棵物理计划树的节点 ID，供响应解码、运行时统计和重试层识别计划节点。

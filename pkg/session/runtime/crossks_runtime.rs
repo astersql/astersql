@@ -15,6 +15,7 @@ use astersql_domain_crossks::{
     self as crossks, DdlBackend, Lifecycle, ManagerError, RuntimeFactory, SessionPool,
 };
 use astersql_domain_serverinfo::{self as serverinfo, Context, EtcdClient};
+use astersql_meta_autoid as autoid;
 use astersql_store_copr::{NetworkPdKeyspaceClient, NetworkSecurity};
 
 use super::{
@@ -125,8 +126,73 @@ impl CrossKSProductionRuntimeFactory {
     }
 }
 
-struct TargetInfoCache(Arc<Domain>);
-impl crossks::InfoCache for TargetInfoCache {}
+struct TargetInfoCache(Arc<Domain>, Arc<autoid::ClientDiscover>);
+impl crossks::InfoCache for TargetInfoCache {
+    fn auto_id_client(&self) -> Option<Arc<autoid::ClientDiscover>> {
+        Some(Arc::clone(&self.1))
+    }
+}
+
+struct TargetAutoIdDiscovery {
+    etcd: Mutex<Option<Arc<dyn EtcdClient>>>,
+}
+
+impl autoid::LeaderDiscovery for TargetAutoIdDiscovery {
+    fn leader(&self, context: &autoid::Context, path: &str) -> autoid::Result<Option<String>> {
+        context.check()?;
+        let etcd = self
+            .etcd
+            .lock()
+            .expect("AutoID etcd lock poisoned")
+            .clone()
+            .ok_or_else(|| autoid::AutoIdError::Storage("etcd client is closed".into()))?;
+        let values = etcd
+            .Get(&Context::Background(), path, true)
+            .map_err(|error| autoid::AutoIdError::Storage(error.to_string()))?;
+        values
+            .first()
+            .map(|value| {
+                std::str::from_utf8(&value.value)
+                    .map(str::to_owned)
+                    .map_err(|error| autoid::AutoIdError::Storage(error.to_string()))
+            })
+            .transpose()
+    }
+}
+
+struct TargetAutoIdClient {
+    discovery: Arc<TargetAutoIdDiscovery>,
+    client: Arc<autoid::ClientDiscover>,
+}
+
+impl TargetAutoIdClient {
+    fn new(
+        etcd: Arc<dyn EtcdClient>,
+        tls: Option<astersql_autoid_service::client::ClientTls>,
+    ) -> Arc<Self> {
+        let discovery = Arc::new(TargetAutoIdDiscovery {
+            etcd: Mutex::new(Some(etcd)),
+        });
+        let client =
+            astersql_autoid_service::client::client_discover_with_discovery(discovery.clone(), tls);
+        Arc::new(Self { discovery, client })
+    }
+}
+
+impl crossks::AutoIdClientLifecycle for TargetAutoIdClient {
+    fn client(&self) -> Arc<autoid::ClientDiscover> {
+        Arc::clone(&self.client)
+    }
+
+    fn close_etcd(&self) -> Result<(), ManagerError> {
+        self.discovery
+            .etcd
+            .lock()
+            .expect("AutoID etcd lock poisoned")
+            .take();
+        Ok(())
+    }
+}
 
 struct TargetDomainLifecycle(Arc<Domain>);
 impl Lifecycle for TargetDomainLifecycle {
@@ -283,6 +349,26 @@ impl DdlBackend for CrossKSProductionDdlBackend {
 }
 
 impl CrossKSProductionRuntimeFactory {
+    fn auto_id_tls(
+        &self,
+    ) -> Result<Option<astersql_autoid_service::client::ClientTls>, ManagerError> {
+        self.tls_files
+            .as_ref()
+            .map(|(ca, cert, key)| {
+                Ok(astersql_autoid_service::client::ClientTls {
+                    ca: std::fs::read(ca)
+                        .map_err(|error| ManagerError(format!("read AutoID CA: {error}")))?,
+                    cert: std::fs::read(cert).map_err(|error| {
+                        ManagerError(format!("read AutoID certificate: {error}"))
+                    })?,
+                    key: std::fs::read(key).map_err(|error| {
+                        ManagerError(format!("read AutoID private key: {error}"))
+                    })?,
+                })
+            })
+            .transpose()
+    }
+
     fn create_runtime(
         &self,
         keyspace: &str,
@@ -332,6 +418,7 @@ impl CrossKSProductionRuntimeFactory {
                 let etcd: Arc<dyn EtcdClient> = real;
                 (etcd, Some(election))
             };
+            let auto_id_client = TargetAutoIdClient::new(Arc::clone(&etcd), self.auto_id_tls()?);
             let id = server_info_id.to_owned();
             let syncer =
                 CrossKSSchemaSyncer::new(Arc::clone(&domain), Arc::clone(&etcd), id.clone());
@@ -375,9 +462,12 @@ impl CrossKSProductionRuntimeFactory {
                 submitter,
                 Arc::clone(&ddl_owner),
                 state,
-                etcd,
+                Arc::clone(&etcd),
             ));
-            let cache: Arc<dyn crossks::InfoCache> = Arc::new(TargetInfoCache(Arc::clone(&domain)));
+            let cache: Arc<dyn crossks::InfoCache> = Arc::new(TargetInfoCache(
+                Arc::clone(&domain),
+                crossks::AutoIdClientLifecycle::client(auto_id_client.as_ref()),
+            ));
             let target_store: Arc<dyn crossks::Store> = store.clone();
             let session_pool: Arc<dyn crossks::SessionPool> = pool.clone();
             let lifecycles: Vec<Arc<dyn Lifecycle>> = vec![
@@ -386,13 +476,15 @@ impl CrossKSProductionRuntimeFactory {
                 refresh_loop,
                 ddl_owner,
             ];
-            Ok(Arc::new(crossks::SessionManager::new(
+            let auto_id_client: Arc<dyn crossks::AutoIdClientLifecycle> = auto_id_client;
+            Ok(Arc::new(crossks::SessionManager::new_with_auto_id_client(
                 target_store,
                 cache,
                 session_pool,
                 Arc::new(crossks::new_schema_coordinator()),
                 Arc::new(crossks::DdlClient::new(backend)),
                 lifecycles,
+                auto_id_client,
             )))
         })();
         if result.is_err() {

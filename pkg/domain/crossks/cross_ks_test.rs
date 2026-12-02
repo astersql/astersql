@@ -17,16 +17,16 @@
 // 覆盖经典内核拒绝、运行时复用、以及 submit-only 的表模式变更流程。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::{
-    AlterTableModeJob, AlterTableModeTarget, Cancellation, DdlBackend, DdlClient, Error,
-    HistoryJobState, InfoCache, Lifecycle, ManagerError, RuntimeFactory, SYSTEM_KEYSPACE,
-    SchemaCoordinator, ServerInfoRegistration, ServerInfoSyncer, SessionManager, SessionPool,
-    SessionVariables, Store, TableMode, new_manager, new_schema_coordinator,
+    AlterTableModeJob, AlterTableModeTarget, AutoIdClientLifecycle, Cancellation, DdlBackend,
+    DdlClient, Error, HistoryJobState, InfoCache, Lifecycle, ManagerError, RuntimeFactory,
+    SYSTEM_KEYSPACE, SchemaCoordinator, ServerInfoRegistration, ServerInfoSyncer, SessionManager,
+    SessionPool, SessionVariables, Store, TableMode, new_manager, new_schema_coordinator,
 };
 
 #[derive(Default)]
@@ -398,6 +398,95 @@ impl SessionPool for TestSessPool {
 struct DummyInfoCache;
 impl InfoCache for DummyInfoCache {}
 
+struct TestAutoIdDiscovery {
+    closed: Arc<AtomicBool>,
+}
+
+impl astersql_meta_autoid::LeaderDiscovery for TestAutoIdDiscovery {
+    fn leader(
+        &self,
+        _context: &astersql_meta_autoid::Context,
+        _path: &str,
+    ) -> astersql_meta_autoid::Result<Option<String>> {
+        if self.closed.load(Ordering::SeqCst) {
+            Err(astersql_meta_autoid::AutoIdError::Storage(
+                "etcd client is closed".into(),
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+struct UnusedAutoIdConnector;
+
+impl astersql_meta_autoid::AutoIdClientConnector for UnusedAutoIdConnector {
+    fn connect(
+        &self,
+        _address: &str,
+    ) -> astersql_meta_autoid::Result<(
+        Arc<dyn astersql_meta_autoid::AutoIdClient>,
+        Arc<dyn astersql_meta_autoid::ClientConnection>,
+    )> {
+        unreachable!("the seeded client must avoid connecting")
+    }
+}
+
+struct SeededAutoIdClient;
+
+impl astersql_meta_autoid::AutoIdClient for SeededAutoIdClient {
+    fn alloc_auto_id(
+        &self,
+        _context: &astersql_meta_autoid::Context,
+        request: astersql_meta_autoid::AutoIdRequest,
+    ) -> astersql_meta_autoid::Result<astersql_meta_autoid::AutoIdResponse> {
+        Ok(astersql_meta_autoid::AutoIdResponse {
+            min: 0,
+            max: request.n as i64,
+            errmsg: String::new(),
+        })
+    }
+
+    fn rebase(
+        &self,
+        _context: &astersql_meta_autoid::Context,
+        _request: astersql_meta_autoid::RebaseRequest,
+    ) -> astersql_meta_autoid::Result<astersql_meta_autoid::RebaseResponse> {
+        Ok(astersql_meta_autoid::RebaseResponse::default())
+    }
+}
+
+struct TestAutoIdLifecycle {
+    client: Arc<astersql_meta_autoid::ClientDiscover>,
+    closed: Arc<AtomicBool>,
+    observed_client_before_close: Arc<AtomicBool>,
+}
+
+impl AutoIdClientLifecycle for TestAutoIdLifecycle {
+    fn client(&self) -> Arc<astersql_meta_autoid::ClientDiscover> {
+        Arc::clone(&self.client)
+    }
+
+    fn close_etcd(&self) -> Result<(), ManagerError> {
+        self.observed_client_before_close.store(
+            self.client
+                .get_client(&astersql_meta_autoid::Context::background(), 1)
+                .is_ok(),
+            Ordering::SeqCst,
+        );
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct AutoIdInfoCache(Arc<astersql_meta_autoid::ClientDiscover>);
+
+impl InfoCache for AutoIdInfoCache {
+    fn auto_id_client(&self) -> Option<Arc<astersql_meta_autoid::ClientDiscover>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
 /// 可预加载/可注入失败的 RuntimeFactory，并统计 create 次数。
 struct MapFactory {
     create_count: AtomicUsize,
@@ -609,15 +698,30 @@ fn test_domain_acquire_ks_runtime_handle() {
     let factory = MapFactory::new();
     let store = TestStore::new(target_ks);
     let pool = TestSessPool::new();
-    factory.preload(
-        target_ks,
-        new_session_manager(
-            store.clone(),
-            pool.clone(),
-            Arc::new(new_schema_coordinator()),
-            Arc::new(DdlClient::new(Arc::new(RecordingDdlBackend::default()))),
-        ),
-    );
+    let closed = Arc::new(AtomicBool::new(false));
+    let observed_client_before_close = Arc::new(AtomicBool::new(false));
+    let auto_id_client = Arc::new(astersql_meta_autoid::ClientDiscover::new(
+        Arc::new(TestAutoIdDiscovery {
+            closed: Arc::clone(&closed),
+        }),
+        Arc::new(UnusedAutoIdConnector),
+    ));
+    auto_id_client.seed_client_for_test(Arc::new(SeededAutoIdClient));
+    let auto_id_lifecycle: Arc<dyn AutoIdClientLifecycle> = Arc::new(TestAutoIdLifecycle {
+        client: Arc::clone(&auto_id_client),
+        closed: Arc::clone(&closed),
+        observed_client_before_close: Arc::clone(&observed_client_before_close),
+    });
+    let session_manager = Arc::new(SessionManager::new_with_auto_id_client(
+        store.clone(),
+        Arc::new(AutoIdInfoCache(Arc::clone(&auto_id_client))),
+        pool.clone(),
+        Arc::new(new_schema_coordinator()),
+        Arc::new(DdlClient::new(Arc::new(RecordingDdlBackend::default()))),
+        Vec::<Arc<dyn Lifecycle>>::new(),
+        auto_id_lifecycle,
+    ));
+    factory.preload(target_ks, session_manager);
     let mgr = new_manager(false, SYSTEM_KEYSPACE, factory);
 
     let handle = mgr
@@ -633,8 +737,23 @@ fn test_domain_acquire_ks_runtime_handle() {
         &sess_mgr.system_session_pool(),
         &handle.system_session_pool()
     ));
+    let schema_client = sess_mgr
+        .info_cache()
+        .auto_id_client()
+        .expect("cross-keyspace InfoSchema must expose the AutoID client");
+    let runtime_client = sess_mgr
+        .auto_id_client()
+        .expect("cross-keyspace runtime must own the AutoID client");
+    assert!(Arc::ptr_eq(&schema_client, &runtime_client));
     handle.release();
     mgr.close_ks(target_ks);
+    assert!(observed_client_before_close.load(Ordering::SeqCst));
+    assert!(closed.load(Ordering::SeqCst));
+    assert!(
+        auto_id_client
+            .get_client(&astersql_meta_autoid::Context::background(), 1)
+            .is_err()
+    );
 }
 
 /// Corresponds to Go `TestDomainAlterTableModeInKeyspaceSubmitOnly` resolve/submit paths.

@@ -836,6 +836,7 @@ impl ExecutorBuilderDependencies for Deps {
             &self,
             plan: &dyn TableReaderPlanData,
             snapshot_ts: u64,
+            server_id: u64,
         ) -> Result<ExecutorBox, BuildError>;
     fn align_empty_table_reader_schema(
             &self,

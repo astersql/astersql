@@ -67,6 +67,17 @@ pub fn getMPPQueryTS<C: MPPSessionContext>(context: &C) -> u64 {
     query_ts.load(Ordering::SeqCst)
 }
 
+/// Return the hosting Domain's server ID, or the process server ID for a
+/// cross-keyspace session that intentionally has no Domain binding.
+pub fn getMPPServerID(
+    context: &dyn crate::builder::SessionContext,
+) -> Result<u64, astersql_domain_infosync::Error> {
+    if let Some(server_id) = context.domain_server_id() {
+        return Ok(server_id);
+    }
+    Ok(astersql_domain_infosync::GetServerInfo()?.JSONServerID)
+}
+
 /// 物理计划树抽象：用于收集 plan id 与识别 ExchangeSender。
 pub trait PhysicalPlan: Clone {
     type ExchangeSender;
