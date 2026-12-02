@@ -19,9 +19,9 @@
 // Hint 强制选用计划、以及 Hint 不适用时回退并告警。
 
 use crate::find_best_task::{
-    AccessPath, DataSource, Datum, LogicalPlan, PhysicalProperty, Range, SortItem, candidatePath,
-    compareCandidates, compareEqOrIn, convertToPointGet, findBestTask, getTaskPlanCost,
-    mockLogicalPlan4Test,
+    AccessPath, DataSource, Datum, IndexInfo, LogicalPlan, PhysicalProperty, Range, SortItem,
+    candidatePath, compareCandidates, compareEqOrIn, convertToPointGet, findBestTask,
+    getTaskPlanCost, isCandidatesPseudo, mockLogicalPlan4Test,
 };
 use crate::task::{PlanKind, StatsInfo, StoreType, Task, TaskType};
 
@@ -231,7 +231,7 @@ fn index_join_skyline_uses_adjusted_count_after_access() {
     let current = index_join_candidate(10_000_000.0, 101.0, true);
     let best = index_join_candidate(202_000.0, 202_000.0, true);
 
-    assert_eq!(compareCandidates(&ds, &prop, &current, &best, false).0, 1);
+    assert_eq!(compareCandidates(&ds, &prop, &current, &best).0, 1);
 }
 
 /// Unstable join-key statistics must disable the empirical 1000x pruning rule.
@@ -242,7 +242,7 @@ fn index_join_skyline_skips_unstable_adjusted_count() {
     let current = index_join_candidate(101.0, 101.0, false);
     let best = index_join_candidate(1_000_000.0, 1_000_000.0, true);
 
-    assert_eq!(compareCandidates(&ds, &prop, &current, &best, false).0, 0);
+    assert_eq!(compareCandidates(&ds, &prop, &current, &best).0, 0);
 }
 
 fn range_count_candidate(eq_or_in_count: usize, range_count: usize) -> candidatePath {
@@ -319,16 +319,109 @@ fn range_count_threshold_limits_equality_in_preference() {
             ..DataSource::default()
         };
         assert_eq!(
-            compareCandidates(&ds, &PhysicalProperty::default(), &lhs, &rhs, true).0,
+            compareCandidates(&ds, &PhysicalProperty::default(), &lhs, &rhs).0,
             expected,
             "skyline threshold={threshold}"
         );
         assert_eq!(
-            compareCandidates(&ds, &PhysicalProperty::default(), &rhs, &lhs, true).0,
+            compareCandidates(&ds, &PhysicalProperty::default(), &rhs, &lhs).0,
             -expected,
             "reversed skyline threshold={threshold}"
         );
     }
+}
+
+fn skyline_index_candidate(
+    columns: &[usize],
+    eq_or_in_count: usize,
+    count_after_access: f64,
+) -> candidatePath {
+    candidatePath {
+        path: AccessPath {
+            index: Some(IndexInfo {
+                columns: columns.to_vec(),
+                prefix_lengths: vec![None; columns.len()],
+                unique: false,
+                global: false,
+                multi_valued: false,
+                vector: false,
+            }),
+            ranges: vec![Range::default()],
+            count_after_access,
+            is_single_scan: true,
+            ..AccessPath::default()
+        },
+        accessCondsColMap: columns.iter().map(|column| (*column, 1)).collect(),
+        indexCondsColMap: Default::default(),
+        matchPropResult: Default::default(),
+        partialOrderMatchResult: Default::default(),
+        matchWithAdvisorySortItems: false,
+        partialPathMatchResults: Vec::new(),
+        indexJoinCols: 0,
+        countAfterAccess4IndexJoin: 0.0,
+        countAfterAccess4IndexJoinOK: false,
+        isFullRange: false,
+        eqOrInCount: eq_or_in_count,
+    }
+}
+
+/// Go `TestFindBestTaskSuite/MissingStatsIndexVsFullScan` plus the access-map
+/// guard added by issue 71999.
+#[test]
+#[allow(non_snake_case)]
+fn TestFindBestTaskSuite() {
+    let mut ds = DataSource::default();
+    ds.index_pseudo.insert(1);
+    let missing_index = skyline_index_candidate(&[1, 2], 2, 10.0);
+    let table = candidatePath {
+        path: AccessPath {
+            is_int_handle: true,
+            is_single_scan: true,
+            ranges: vec![Range::default()],
+            count_after_access: 1_000.0,
+            ..AccessPath::default()
+        },
+        accessCondsColMap: Default::default(),
+        indexCondsColMap: Default::default(),
+        matchPropResult: Default::default(),
+        partialOrderMatchResult: Default::default(),
+        matchWithAdvisorySortItems: false,
+        partialPathMatchResults: Vec::new(),
+        indexJoinCols: 0,
+        countAfterAccess4IndexJoin: 0.0,
+        countAfterAccess4IndexJoinOK: false,
+        isFullRange: false,
+        eqOrInCount: 0,
+    };
+
+    assert_eq!(
+        compareCandidates(&ds, &PhysicalProperty::default(), &missing_index, &table),
+        (1, true)
+    );
+    assert_eq!(
+        compareCandidates(&ds, &PhysicalProperty::default(), &table, &missing_index),
+        (-1, true)
+    );
+
+    let analyzed_different_index = skyline_index_candidate(&[4], 1, 1.0);
+    assert_eq!(
+        compareCandidates(
+            &ds,
+            &PhysicalProperty::default(),
+            &missing_index,
+            &analyzed_different_index,
+        )
+        .0,
+        0,
+        "incomparable access columns must not prune the analyzed index"
+    );
+
+    ds.column_stats.extend([1, 2]);
+    assert_eq!(
+        isCandidatesPseudo(&missing_index, &analyzed_different_index, &ds),
+        (false, false),
+        "complete access-column statistics make the missing index estimable"
+    );
 }
 
 /// Go e5c382810a only exempts the physical table ID for a single point.

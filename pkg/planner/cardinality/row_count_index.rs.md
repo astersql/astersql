@@ -21,7 +21,8 @@
 - `StatsProvider`：抽象 `Histogram`、可选 `TopN`、统计总行数和实时增长因子；本文件分别为 `statistics::Column` 与 `statistics::Index` 实现。
 - `estimateRowCountWithUniformDistribution(...) -> RowEstimate`：用非 NULL 桶行数除以扣除 TopN 后的 NDV；直方图信息不足时转入 `outOfRangeFullNDV`，并可按会话风险变量计算偏斜上下界。
 - `equalRowCountOnIndex(...) -> RowEstimate`：索引点值估算，优先处理单列 NULL、V1 out-of-range/CM Sketch、V2 TopN、桶末 `Repeat`，最后回退均匀分布。
-- `expBackoffEstimation(...) -> Result<(sel, minSel, maxSel, success), Error>`：逐列估算选择率、从小到大排序，最多取 `MaxExponentialBackoffCols` 个并调用 `ApplyExponentialBackoff`。
+- `expBackoffEstimation(...) -> Result<(sel, minSel, maxSel, success), Error>`：从现有索引统计提取列映射、NDV、列数和统计存在标志，再委托通用入口。
+- `expBackoffEstimationByColIDs(...) -> Result<(sel, minSel, maxSel, success), Error>`：接收显式列 ID 与索引元数据，支持“索引无统计、访问列有统计”的新索引估算；逐列选择率排序后最多取 `MaxExponentialBackoffCols` 个调用 `ApplyExponentialBackoff`。
 - `AdjustRowCountForAppendedHandleColumns(...) -> RowEstimate`：从完整物理范围抽取 handle 各维范围，合并重复范围，按 `sel^(1/2), sel^(1/4), ...` 衰减前缀估算；完整点范围再按范围数封顶。
 - `outOfRangeOnIndex`、`matchPrefix`、`betweenRowCountOnIndex`：分别处理直方图范围外判定、编码前缀例外和 `[l, r)` 的直方图加 TopN 计数。
 - `getOrdinalOfRangeCond`：返回第一个上下界不相等的列序号；比较错误时返回 0，使上层放弃等值前缀优化。
@@ -43,7 +44,7 @@ V1 对每个范围先用 `getOrdinalOfRangeCond` 找等值前缀。可枚举的�
 
 V2 先把上下界编码为索引键。完整点范围上，排除端点直接贡献 0；唯一且非 NULL 的点固定为 1，唯一 NULL 点使用 `NullCount`，非唯一点由 `equalRowCountOnIndex` 估算。一般区间被规范成 `[low, high)`；单列 NULL 下界先加入 NULL 数。若范围具有等值前缀、统计版本至少为 V2 且有 `HistColl`，尝试 exp-backoff，并用多列索引直方图及 TopN 给其估算设置上限；失败则使用索引直方图与 TopN 的区间计数。随后乘实时增长因子，并在尚未接近全表时为直方图边界外部分追加估算；单列范围优先使用原始类型的列直方图，多列仍使用编码索引直方图。所有范围相加后统一 clamp。
 
-`expBackoffEstimation` 为每个索引维构造单列临时范围。有效列统计优先；没有列统计时，多列输入可递归尝试该列关联的索引。递归候选出错会跳过并继续下一个候选。虚拟列既无列统计、又有当前复合索引统计时显式返回 `success=false`，让调用者保留复合索引直方图路径。取得至少两个选择率后，函数用索引 NDV/实时行数建立下界，并对排序后的最强过滤条件应用指数退避。
+`expBackoffEstimation` 只负责从已有索引统计组装参数；`expBackoffEstimationByColIDs` 为每个索引维构造单列临时范围。有效列统计优先；没有列统计时，多列输入可递归尝试该列关联的索引。递归候选出错会跳过并继续下一个候选。虚拟列既无列统计、又有当前复合索引统计时显式返回 `success=false`，让调用者保留复合索引直方图路径；调用者明确声明索引无统计时则继续使用其余列统计。取得至少两个选择率后，函数用传入的索引 NDV/列数与实时行数建立下界，并对排序后的最强过滤条件应用指数退避。
 
 ## 数据与状态
 
@@ -95,7 +96,7 @@ Rust 的类型化适配包括：Go 的可空 `*HistColl` 在 V2 内部表示为 
 
 - 新增统计版本或改变主分派时，从 `GetRowCountByIndexRanges` 接入，并同步核对伪统计、实时缩放、完整范围快速路径和 `RowEstimate` 三个边界值；不要只改变 `Est`。
 - 新增点值数据源（例如新 sketch）时修改 `equalRowCountOnIndex`，保持单列 NULL、版本差异、TopN 和桶末欠表示检查的顺序；同时检查 `row_count_column.rs` 是否需要共享逻辑。
-- 调整多列相关性模型时修改 `expBackoffEstimation`/`ApplyExponentialBackoff`，必须保留缺映射、虚拟列、递归候选失败、MV 缩放、NDV 下界和复合直方图上限。
+- 调整多列相关性模型时修改 `expBackoffEstimationByColIDs`/`ApplyExponentialBackoff`，必须保留缺映射、虚拟列、递归候选失败、MV 缩放、NDV 下界和复合直方图上限，并核对“无索引统计、仅列统计”的调用参数。
 - 扩展追加 handle 支持时修改 `AdjustRowCountForAppendedHandleColumns` 及其调用者。当前“追加维度构成完整单列整型 handle”的契约不能直接外推到复合主键前缀；点范围封顶依赖完整物理键唯一。
 - 改动范围端点语义时同时检查 `PrefixNext`、NULL 计数、`LowExclude/HighExclude` 只作用于最后维度的规则、`UnionRanges` 与 `isFullRangeIncludingNulls`。
 - Rust 测试必须继续放在独立的 `pkg/planner/cardinality/row_count_index_test.rs`，不要内嵌进生产文件。优先扩展现有测试：`exp_backoff_treats_missing_index_column_mapping_as_empty`、`go_merge_46_zero_repeat_index_upper_uses_uniform_estimate`、`appended_handle_selectivity_merges_bounds_damps_and_caps_points`、`virtual_column_recursive_index_estimates_propagate_and_retry`、`appended_handle_missing_stats_keeps_prefix_and_point_cap` 和组合统计回归。用户可见的选择率/fast-path 行为还应同步核对 `selectivity_test.rs` 及 Go 同路径测试。

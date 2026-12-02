@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2024 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -586,7 +587,7 @@ pub fn indexJoinPathCompare(
         (None, Some(_)) => true,
         (Some(best), Some(current)) => {
             let property = PhysicalProperty::default();
-            match compareCandidates(ds, &property, &current.candidate, &best.candidate, false).0 {
+            match compareCandidates(ds, &property, &current.candidate, &best.candidate).0 {
                 1 => true,
                 -1 => false,
                 _ => indexJoinPathCmp4UnComparableOnes(best, current),

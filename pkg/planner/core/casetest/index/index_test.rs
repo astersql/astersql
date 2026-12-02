@@ -826,6 +826,35 @@ fn test_ordered_index_with_is_null() {
 }
 
 #[test]
+#[allow(non_snake_case)]
+fn TestSkylinePruningWithMissingIndexStats() {
+    let mut tk = new_testkit();
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec("set tidb_opt_prefer_range_scan = on", Vec::new());
+    tk.MustExec(
+        "create table t_missing_stats_skyline (id int not null, a int not null, b int not null, c int not null, payload varchar(100), key idx_id(id))",
+        Vec::new(),
+    );
+    let values = (1..=1_000)
+        .map(|id| format!("({id}, 1, 1, 1, 'payload')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    tk.MustExec(
+        &format!("insert into t_missing_stats_skyline values {values}"),
+        Vec::new(),
+    );
+    tk.MustExec("analyze table t_missing_stats_skyline", Vec::new());
+    tk.MustExec(
+        "alter table t_missing_stats_skyline add index idx_abc(a, b, c)",
+        Vec::new(),
+    );
+    let query = "select * from t_missing_stats_skyline where id = 1 and a = 1 and b = 1 and c = 1";
+    assert_explain_uses_index(&tk, query, "idx_id");
+    assert_explain_does_not_use_index(&tk, query, "idx_abc");
+    assert_query_rows(&tk, query, &[&["1", "1", "1", "1", "payload"]]);
+}
+
+#[test]
 fn test_partial_index_with_plan_cache() {
     // Each planner mode owns an isolated store and domain, so their expensive setup can overlap.
     std::thread::scope(|scope| {

@@ -527,17 +527,43 @@ pub fn expBackoffEstimation(
     indexRange: &ranger::Range,
     idxCols: &[&expression::Column],
 ) -> Result<(f64, f64, f64, bool), errors::Error> {
+    let colsIDs = coll
+        .Idx2ColUniqueIDs
+        .get(&idx.Histogram.ID)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let idxHasStats = idx.Histogram.Len() > 0 || idx.TopN.Num() > 0;
+    expBackoffEstimationByColIDs(
+        sctx,
+        coll,
+        colsIDs,
+        idx.NDV,
+        idx.InfoRef().Columns.len(),
+        idxHasStats,
+        indexRange,
+        idxCols,
+    )
+}
+
+/// expBackoffEstimationByColIDs applies exponential backoff using an explicit
+/// column mapping. The explicit index metadata lets callers estimate a newly
+/// created index from column statistics even when that index has no statistics.
+pub fn expBackoffEstimationByColIDs(
+    sctx: &dyn planctx::PlanContext,
+    coll: &statistics::HistColl,
+    colsIDs: &[i64],
+    idxNDV: i64,
+    numIdxCols: usize,
+    idxHasStats: bool,
+    indexRange: &ranger::Range,
+    idxCols: &[&expression::Column],
+) -> Result<(f64, f64, f64, bool), errors::Error> {
     let mut tmpRan = vec![ranger::Range {
         LowVal: vec![types::Datum::default()],
         HighVal: vec![types::Datum::default()],
         Collators: vec![collate::GetBinaryCollator()],
         ..Default::default()
     }];
-    let colsIDs = coll
-        .Idx2ColUniqueIDs
-        .get(&idx.Histogram.ID)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     let mut singleColumnEstResults = Vec::<f64>::with_capacity(indexRange.LowVal.len());
     let mut minSel: f64 = 1.0;
     let mut maxSel: f64 = 1.0;
@@ -596,10 +622,7 @@ pub fn expBackoffEstimation(
         }
         if !foundStats {
             // 虚拟列无列统计时，若索引统计存在，交回索引直方图路径兜底。
-            if i < idxCols.len()
-                && idxCols[i].VirtualExpr.is_some()
-                && (idx.Histogram.Len() > 0 || idx.TopN.Num() > 0)
-            {
+            if i < idxCols.len() && idxCols[i].VirtualExpr.is_some() && idxHasStats {
                 return Ok((0.0, 0.0, 0.0, false));
             }
             continue;
@@ -625,12 +648,12 @@ pub fn expBackoffEstimation(
     }
 
     let mut histNDV = coll.RealtimeCount;
-    if idx.NDV > 0 {
-        histNDV = idx.NDV;
+    if idxNDV > 0 {
+        histNDV = idxNDV;
     }
     let mut idxLowBound = 1.0 / std::cmp::min(histNDV, coll.RealtimeCount) as f64;
     let mut minBound = idxLowBound;
-    if l < idx.InfoRef().Columns.len() {
+    if l < numIdxCols {
         idxLowBound /= 0.9;
     }
     maxSel = idxLowBound.max(maxSel);

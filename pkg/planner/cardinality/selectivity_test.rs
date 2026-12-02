@@ -786,3 +786,143 @@ fn prefixed_common_handle_estimation_uses_full_values_and_cached_scan_ranges() {
         }
     }
 }
+
+fn low_ndv_column_stats(id: i64, rows: i64, ndv: i64) -> statistics::Column {
+    let field_type = types::NewFieldType(mysql::TypeLonglong);
+    let mut histogram = statistics::NewHistogram(id, ndv, 0, 0, &field_type, 1, 0);
+    histogram.AppendBucket(
+        &types::NewIntDatum(1),
+        &types::NewIntDatum(ndv),
+        rows,
+        rows / ndv,
+    );
+    statistics::Column {
+        CMSketch: None,
+        TopN: None,
+        FMSketch: None,
+        Info: None,
+        Histogram: histogram,
+        StatsLoadedStatus: statistics::NewStatsFullLoadStatus(),
+        PhysicalID: 1,
+        StatsVer: statistics::Version2 as i64,
+        IsHandle: false,
+    }
+}
+
+fn missing_index_low_ndv_fixture(
+    columns: usize,
+) -> (
+    RangeTestContext,
+    Box<statistics::HistColl>,
+    Vec<expression::Column>,
+    ranger::Range,
+) {
+    let context = RangeTestContext::default();
+    let mut coll = statistics::NewHistColl(1, 1_000, 0, columns, 0);
+    let idx_columns = (1..=columns)
+        .map(|id| column(id as i64, id as i64))
+        .collect::<Vec<_>>();
+    for id in 1..=columns {
+        coll.SetCol(
+            id as i64,
+            Box::new(low_ndv_column_stats(id as i64, 1_000, 10)),
+        );
+    }
+    let range = ranger::Range {
+        LowVal: vec![types::NewIntDatum(10); columns],
+        HighVal: vec![types::NewIntDatum(10); columns],
+        Collators: collate::GetBinaryCollatorSlice(columns),
+        ..Default::default()
+    };
+    (context, coll, idx_columns, range)
+}
+
+fn estimate_missing_index_from_columns(columns: usize) -> statistics::RowEstimate {
+    let (context, coll, idx_columns, range) = missing_index_low_ndv_fixture(columns);
+    let column_refs = idx_columns.iter().collect::<Vec<_>>();
+    GetRowCountByIndexRanges(&context, &coll, 999, &[&range], &column_refs)
+        .expect("missing index should be estimable from column statistics")
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestNewIndexWithoutStats() {
+    let estimate = estimate_missing_index_from_columns(2);
+    assert!(estimate.Est > 10.0, "estimate={estimate:?}");
+    assert!(estimate.Est < 100.0, "estimate={estimate:?}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestIssue57948() {
+    let context = RangeTestContext::default();
+    let coll = statistics::NewHistColl(1, 1_000, 0, 0, 0);
+    let idx_column = column(1, 1);
+    let range = ranger::Range {
+        LowVal: vec![types::NewIntDatum(5)],
+        HighVal: vec![types::NewIntDatum(5)],
+        Collators: collate::GetBinaryCollatorSlice(1),
+        ..Default::default()
+    };
+    let estimate = GetRowCountByIndexRanges(&context, &coll, 999, &[&range], &[&idx_column])
+        .expect("an entirely missing-statistics index still uses pseudo estimation");
+    assert!(estimate.Est > 0.0 && estimate.Est <= 1_000.0);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMissingStatsIndexUsesColumnStats() {
+    let (_, coll, idx_columns, range) = missing_index_low_ndv_fixture(3);
+    let column_refs = idx_columns.iter().collect::<Vec<_>>();
+    assert!(allColumnsHaveStats(&coll, &column_refs, range.LowVal.len()));
+    let estimate = estimate_missing_index_from_columns(3);
+    assert!(estimate.Est > 10.0, "estimate={estimate:?}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestNewIndexWithLowNDVColumnStats() {
+    let estimate = estimate_missing_index_from_columns(3);
+    let expected = 1_000.0 * 0.1 * 0.1_f64.sqrt() * 0.1_f64.sqrt().sqrt();
+    assert!(
+        (estimate.Est - expected).abs() < 1e-9,
+        "expected={expected}, estimate={estimate:?}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMissingStatsIndexWithVirtualColumn() {
+    let context = RangeTestContext::default();
+    let mut coll = statistics::NewHistColl(1, 1_000, 0, 1, 0);
+    coll.SetCol(2, Box::new(low_ndv_column_stats(2, 1_000, 10)));
+    let mut virtual_column = column(1, 1);
+    virtual_column.VirtualExpr = Some(Box::new(expression::NewInt64Const(1)));
+    let ordinary_column = column(2, 2);
+    let idx_columns = [&virtual_column, &ordinary_column];
+    let range = ranger::Range {
+        LowVal: vec![types::NewIntDatum(1), types::NewIntDatum(10)],
+        HighVal: vec![types::NewIntDatum(1), types::NewIntDatum(10)],
+        Collators: collate::GetBinaryCollatorSlice(2),
+        ..Default::default()
+    };
+    assert!(!allColumnsHaveStats(&coll, &idx_columns, 2));
+    let estimate = GetRowCountByIndexRanges(&context, &coll, 999, &[&range], &idx_columns)
+        .expect("virtual-column gaps must fall back to the per-column pseudo path");
+    let (skipping_virtual, _, _, success) =
+        expBackoffEstimationByColIDs(&context, &coll, &[1, 2], 0, 2, false, &range, &idx_columns)
+            .unwrap();
+    assert!(success);
+    assert!(estimate.Est < skipping_virtual * 1_000.0);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestIssue71999() {
+    let (_, coll, idx_columns, _) = missing_index_low_ndv_fixture(1);
+    let refs = idx_columns.iter().collect::<Vec<_>>();
+    assert!(
+        !allColumnsHaveStats(&coll, &refs, 2),
+        "an access prefix wider than the known index columns must stay missing"
+    );
+}

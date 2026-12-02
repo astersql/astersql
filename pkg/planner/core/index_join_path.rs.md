@@ -24,7 +24,7 @@
 - `indexJoinPathTmp`、`indexJoinTmpRange`：私有中间态。前者保存候选 join key、未用索引列/前缀长度和偏移映射；后者保存临时 ranges、空范围及已纳入的键/谓词计数。
 - `indexJoinPathBuild`：核心公开构建入口，返回 `(Option<indexJoinPathResult>, bool)`；第二项专门表示恒假条件导致的空范围，`None + false` 则表示该路径不适用。
 - `append_point_column`、`append_interval_column`、`build_column_interval`：分别做点值笛卡尔扩展、区间尾列拼接和单列上下界构造；`truncate_datum_to_prefix` 对 UTF-8 字符串按字符截断，对非 UTF-8 字节按字节截断。
-- `indexJoinPathCompare`、`indexJoinPathCmp4UnComparableOnes`、`isNDVClose`：先委托 `compareCandidates` 比较 skyline 候选；不可比较时依次按非接近 NDV、更长使用前缀、更多 join key 覆盖及最终 NDV 决胜。
+- `indexJoinPathCompare`、`indexJoinPathCmp4UnComparableOnes`、`isNDVClose`：先委托不再接收 prefer-range 门控的 `compareCandidates` 比较 skyline 候选；不可比较时依次按非接近 NDV、更长使用前缀、更多 join key 覆盖及最终 NDV 决胜。
 - `indexJoinPathCountAfterAccess4Compare`：仅在一个完整长度运行时 join key、统计有效且形状稳定时用该列 NDV 调整 `count_after_access`；前缀索引、多 join key、缺失统计或非正 NDV 都保守返回原值并标记不可用。
 - `indexJoinPathConstructResult`：组装结果，以已用等值列（排除范围尾列）的最大列 NDV作为轻量 `eqUsedColsNDV`，并调用 `getIndexCandidateForIndexJoin` 产生候选评分对象。
 - `indexJoinIntPKRangeInfo`、`indexJoinPathRangeInfo`、`indexJoinPathGetRangeInfoAndMaxOneRow`：生成范围说明；只有唯一索引被完整覆盖，且最后访问条件不存在或为 `eq:` 时才判定每次 probe 最多一行。

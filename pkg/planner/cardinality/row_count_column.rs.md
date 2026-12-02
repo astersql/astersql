@@ -10,7 +10,7 @@
 - `getColumnRowCount` 遍历范围并区分闭合点、小范围枚举、一般区间三条路径，修正开闭边界、NULL、特殊哨兵、统计增长和超出直方图范围的数据。
 - `equalRowCountOnColumn` 估算单值：统计版本 1 优先 CM Sketch/Histogram，版本 2 依次使用 TopN、桶末值 Repeat 和均匀分布兜底。
 - `betweenRowCountOnColumn` 估算半开区间 `[l, r)`，版本 2 在 Histogram 结果的 `Est` 上补入 TopN 命中数。
-- `getPseudoRowCountWithPartialStats` 在索引统计无效、但索引列仍有统计时，把多列索引范围拆成单列范围估算，并同时形成独立性乘积和相关性上界。
+- `getPseudoRowCountWithPartialStats` 在索引统计无效、但索引列仍有统计时，优先对统计完整的多列访问前缀使用指数退避；存在缺统计列（尤其虚拟列）时才拆成单列范围，形成伪估算乘积和相关性上界。
 - `partialStatsRangeCollator` 固化 Go 移植语义：拆分临时单列范围时始终复用原索引范围的第一个 collator。
 
 该文件不负责生成范围、不维护统计数据，也不决定最终执行计划；其产物是供这些上层决策消费的估算值及上下界。
@@ -22,7 +22,8 @@
 - `pub fn equalRowCountOnColumn(...) -> Result<RowEstimate, Error>`：公开但主要在 crate 内复用的等值估算。`encodedVal` 供 TopN 按编码键查询，原始 `Datum` 供 Histogram、CM Sketch 和越界判定使用。
 - `pub fn getColumnRowCount(...) -> Result<RowEstimate, Error>`：真实列统计范围估算主循环；返回的 `RowEstimate` 同时维护 `Est`、`MinEst`、`MaxEst`。
 - `pub fn betweenRowCountOnColumn(...) -> RowEstimate`：无失败返回的 `[l, r)` 基础估算；仅把 TopN 数加入 `Est`，保留 Histogram 给出的 Min/Max。
-- `pub fn getPseudoRowCountWithPartialStats(...) -> Result<(f64, f64), Error>`：返回 `(totalCount, maxCount)`；前者是各列选择率乘积后的估算总数，后者累计每个索引范围中最不选择性列形成的相关性上界。
+- `pub fn allColumnsHaveStats(coll, idxCols, n) -> bool`：确认访问范围前 `n` 个索引列都有有效列统计；`n` 超过已知索引列时返回 false。
+- `pub fn getPseudoRowCountWithPartialStats(...) -> Result<(f64, f64), Error>`：返回 `(totalCount, maxCount)`；统计完整的多列范围由 `expBackoffEstimationByColIDs` 给出估算和上界，缺统计范围保留逐列伪估算乘积与相关性上界。
 - `pub(crate) fn partialStatsRangeCollator(indexRange) -> Box<dyn Collator>`：crate 内辅助函数，克隆 `Collators[0]`；独立测试 `row_count_column_test.rs` 直接验证其大小写不敏感语义。
 
 文件没有模块级可变状态、常量、自定义类型、trait 或条件编译项；主要数据结构均来自依赖 crate。
@@ -42,7 +43,7 @@
 8. 若缩放后尚未近似覆盖实时全集，且任一非 NULL 边界超出统计范围，则以 Histogram、NDV、modify count 和会话变量 `RiskRangeSkewRatio` 补充 out-of-range 估算。StatsVer 2 的 Histogram NDV 要扣除 TopN 项数，避免重复覆盖。
 9. 所有范围累加后，`totalCount.Clamp(1.0, realtimeRowCount)` 保持 Go 的最小一行启发式；因此“输入范围为空”与入口的 PK 伪统计空范围特判并不完全等价，调用方应理解该下限。
 10. 等值估算中，NULL 直接使用 `NullCount`。StatsVer 1 对越界值使用 `outOfRangeEQSelectivity`，否则优先 CM Sketch，最后用 Histogram；StatsVer 2 则依次查 TopN、正数 Repeat，零 Repeat 或被判定为低估时转入 `estimateRowCountWithUniformDistribution`。
-11. 部分列统计回退中，单列索引直接复用公开入口；多列索引把每个索引范围逐列投影到一个临时单列范围，最后一列才继承原范围开闭属性。每列选择率既相乘形成独立性估算，又取最小值形成相关性上界；总估算最终 clamp 到 `[1, tableRowCount]`。
+11. 部分列统计回退中，单列索引直接复用公开入口。多列范围先用 `allColumnsHaveStats` 检查实际访问宽度；全部有效时把显式列 ID、零索引 NDV 和“无索引统计”标志交给指数退避，避免低 NDV 相关列被独立性乘法严重低估。任一列缺统计时再逐列投影，最后一列继承原范围开闭属性；总估算最终 clamp 到 `[1, tableRowCount]`。
 
 ## 数据与状态
 

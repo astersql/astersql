@@ -326,8 +326,22 @@ pub fn betweenRowCountOnColumn(
     histBetweenCnt
 }
 
+/// allColumnsHaveStats reports whether the first `n` index columns all have
+/// usable column statistics.
+pub fn allColumnsHaveStats(
+    coll: &statistics::HistColl,
+    idxCols: &[&expression::Column],
+    n: usize,
+) -> bool {
+    n <= idxCols.len()
+        && idxCols[..n]
+            .iter()
+            .all(|col| !statistics::ColumnStatsIsInvalid(coll.GetCol(col.UniqueID), coll.Pseudo))
+}
+
 /// getPseudoRowCountWithPartialStats 对应 Go 在索引统计缺失但部分列统计可用时的伪估算。
-/// 单列索引直接复用列估算，多列索引用独立性乘法和相关性上界同时累计。
+/// 单列索引直接复用列估算；多列范围在所有访问列都有统计时使用指数退避，
+/// 否则回退到逐列伪估算并同时累计独立性乘积和相关性上界。
 pub fn getPseudoRowCountWithPartialStats(
     sctx: &dyn planctx::PlanContext,
     coll: &statistics::HistColl,
@@ -351,7 +365,27 @@ pub fn getPseudoRowCountWithPartialStats(
     }];
     let mut totalCount = 0.0;
     let mut maxCount = 0.0;
+    let colsIDs = idxCols.iter().map(|col| col.UniqueID).collect::<Vec<_>>();
     for indexRange in indexRanges {
+        if indexRange.LowVal.len() > 1
+            && allColumnsHaveStats(coll, idxCols, indexRange.LowVal.len())
+        {
+            let (selectivity, _, maxSelectivity, success) = expBackoffEstimationByColIDs(
+                sctx,
+                coll,
+                &colsIDs,
+                0,
+                idxCols.len(),
+                false,
+                indexRange,
+                idxCols,
+            )?;
+            if success {
+                totalCount += selectivity * tableRowCount;
+                maxCount += maxSelectivity * tableRowCount;
+                continue;
+            }
+        }
         let mut selectivity = 1.0;
         let mut corrSelectivity: f64 = 1.0;
         for i in 0..indexRange.LowVal.len() {

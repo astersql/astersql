@@ -24,6 +24,8 @@
 - `getTaskPlanCost` / `compareTaskCost`：按 Root、MPP、Cop Task 形态选择代价计算任务类型；无效 Task 的代价为 `f64::MAX`，有效 Task 即使代价达到最大值也不因此失效。
 - `matchProperty` / `matchPartialOrderProperty`：验证路径列顺序、等值前缀、升降序一致性、前缀索引限制和 grouped ranges，返回不匹配、匹配或需 MergeSort。
 - `compareCandidates` / `skylinePruning`：实现多维支配关系和增量保留集合。多值索引直接视为不可比较；当 Index Join 调整行数不稳定时，不启用经验性的 1000 倍行数剪枝。
+- `hasStatsForEstimation` / `isCandidatesPseudo`：索引统计存在时直接视为可估算；索引统计缺失时，只有访问条件引用的全部索引列都有列统计才取消 pseudo 标记。
+- `comparePseudo`：缺统计索引的等值/IN 优势不再受 prefer-range 开关门控；真正剪枝还要求访问列集合可比较且胜方严格覆盖败方，避免不同列上的缺统计索引误删已分析路径。
 - `findBestTask4LogicalDataSource`：先尝试常量假谓词对应的 TableDual，再剪枝并按路径类型转换，最后以代价选择 Task。
 - `GroupRangesByCols`、`validateTableSamplePlan`：本文件中显式返回 `Result` 的边界校验函数。
 - `mockLogicalPlan4Test`、`mockPhysicalPlan4Test`、`ExhaustPhysicalPlans4MockLogicalPlan`：为 `find_best_task_test.rs` 提供 mock；虽位于生产文件且公开，但用途由注释和调用位置限定为测试支持。
@@ -74,7 +76,7 @@ DataSource 分支的主流程如下：
 
 - `crate::task::{PlanNode, PlanKind, Task, TaskType, StoreType, Expression, FieldType, StatsInfo, attach2Task}` 提供计划节点、Task 容器和挂接操作。
 - `crate::plan_cost_ver2::GetPlanCost` 是 `getTaskPlanCost` 实际调用的统一代价入口；`PlanCostOption` 从 `plan_cost_ver1` 提供默认选项。`model_version` 随调用向下传递并进入缓存键。
-- `HashMap` 用于缓存和谓词列覆盖，`HashSet` 记录伪统计索引列；除标准库外，本文件没有直接使用 `Cargo.toml` 中的第三方依赖。
+- `HashMap` 用于缓存和谓词列覆盖；`HashSet` 分别记录缺索引统计的索引标识与已有列统计的列标识。除标准库外，本文件没有直接使用 `Cargo.toml` 中的第三方依赖。
 
 经 RustCodeGraph，目标文件被报告为由 `find_best_task_test.rs`、`index_join_path.rs`、`index_join_path_test.rs` 和 `planbuilder.rs` 使用；原始 import 搜索补充了上述其他类型复用点。RustCodeGraph 的 `callers`/`callees` 命令对关键函数未输出边，因此这里没有把缺失图边当作“无调用”的唯一证据，而是同时采用了直接调用搜索。
 

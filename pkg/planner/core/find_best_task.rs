@@ -195,7 +195,13 @@ pub struct DataSource {
     pub schema: Vec<FieldType>,
     pub stats: StatsInfo,
     pub table_pseudo: bool,
+    /// Index identities without analyzed index statistics. The lightweight
+    /// model uses the first index column as the identity, matching the existing
+    /// `index_pseudo` convention in this module.
     pub index_pseudo: HashSet<usize>,
+    /// Columns with analyzed statistics, used when a missing-statistics index
+    /// can still be estimated from all of its access columns.
+    pub column_stats: HashSet<usize>,
     pub partitioned: bool,
     pub has_tiflash: bool,
     pub mpp_allowed: bool,
@@ -224,6 +230,7 @@ impl Default for DataSource {
             stats: StatsInfo::default(),
             table_pseudo: false,
             index_pseudo: HashSet::new(),
+            column_stats: HashSet::new(),
             partitioned: false,
             has_tiflash: false,
             mpp_allowed: false,
@@ -782,21 +789,20 @@ pub fn comparePseudo(
     eq_cmp: i32,
     lhs_eq: usize,
     rhs_eq: usize,
-    prefer_range: bool,
 ) -> i32 {
-    if lhs_pseudo != rhs_pseudo {
-        if lhs_pseudo && lhs_full && (!prefer_range || lhs_eq >= rhs_eq) {
-            1
-        } else if rhs_pseudo && rhs_full && (!prefer_range || rhs_eq >= lhs_eq) {
-            -1
-        } else {
-            0
-        }
-    } else if eq_cmp != 0 {
-        eq_cmp
-    } else {
-        compareBool(lhs_full, rhs_full)
+    if !lhs_pseudo && lhs_eq > 0 && eq_cmp >= 0 {
+        return 1;
     }
+    if !rhs_pseudo && rhs_eq > 0 && eq_cmp <= 0 {
+        return -1;
+    }
+    if lhs_pseudo && eq_cmp > 0 && (lhs_eq > 1 || lhs_full) {
+        return 1;
+    }
+    if rhs_pseudo && eq_cmp < 0 && (rhs_eq > 1 || rhs_full) {
+        return -1;
+    }
+    0
 }
 
 /// Skyline：多维比较两候选路径，决定剪枝关系。
@@ -805,23 +811,13 @@ pub fn compareCandidates(
     prop: &PhysicalProperty,
     lhs: &candidatePath,
     rhs: &candidatePath,
-    prefer_range: bool,
 ) -> (i32, bool) {
     if lhs.path.index.as_ref().is_some_and(|i| i.multi_valued)
         || rhs.path.index.as_ref().is_some_and(|i| i.multi_valued)
     {
         return (0, false);
     }
-    let lhs_pseudo = lhs.path.index.as_ref().is_some_and(|i| {
-        i.columns
-            .first()
-            .is_some_and(|id| ds.index_pseudo.contains(id))
-    });
-    let rhs_pseudo = rhs.path.index.as_ref().is_some_and(|i| {
-        i.columns
-            .first()
-            .is_some_and(|id| ds.index_pseudo.contains(id))
-    });
+    let (lhs_pseudo, rhs_pseudo) = isCandidatesPseudo(lhs, rhs, ds);
     let match_result = compareBool(lhs.matchPropResult.matched(), rhs.matchPropResult.matched());
     let global = compareGlobalIndex(lhs, rhs);
     let (access, access_comparable) = compare_maps(&lhs.accessCondsColMap, &rhs.accessCondsColMap);
@@ -841,12 +837,11 @@ pub fn compareCandidates(
             equal,
             lhs.eqOrInCount,
             rhs.eqOrInCount,
-            prefer_range,
         );
-        if result > 0 && total >= 0 {
+        if result > 0 && access_comparable && access > 0 && total >= 0 {
             return (result, lhs_pseudo);
         }
-        if result < 0 && total <= 0 {
+        if result < 0 && access_comparable && access < 0 && total <= 0 {
             return (result, rhs_pseudo);
         }
     }
@@ -1105,14 +1100,45 @@ pub fn isCandidatesPseudo(
     rhs: &candidatePath,
     ds: &DataSource,
 ) -> (bool, bool) {
-    let pseudo = |c: &candidatePath| {
-        c.path
-            .index
-            .as_ref()
-            .and_then(|i| i.columns.first())
-            .is_some_and(|id| ds.index_pseudo.contains(id))
+    let mut lhs_pseudo = ds.table_pseudo;
+    let mut rhs_pseudo = ds.table_pseudo;
+    if !lhs.path.is_index_merge() && !rhs.path.is_index_merge() {
+        if !lhs.path.is_table_path() {
+            lhs_pseudo = !hasStatsForEstimation(lhs, ds);
+        }
+        if !rhs.path.is_table_path() {
+            rhs_pseudo = !hasStatsForEstimation(rhs, ds);
+        }
+    }
+    (lhs_pseudo, rhs_pseudo)
+}
+
+/// An index can be compared on estimates when it has analyzed index
+/// statistics, or when every access column has analyzed column statistics.
+pub fn hasStatsForEstimation(candidate: &candidatePath, ds: &DataSource) -> bool {
+    let Some(index) = candidate.path.index.as_ref() else {
+        return false;
     };
-    (pseudo(lhs), pseudo(rhs))
+    let Some(index_id) = index.columns.first() else {
+        return false;
+    };
+    if !ds.index_pseudo.contains(index_id) {
+        return true;
+    }
+    if candidate.accessCondsColMap.is_empty() {
+        return false;
+    }
+    let mut found = 0;
+    for column in &index.columns {
+        if !candidate.accessCondsColMap.contains_key(column) {
+            continue;
+        }
+        if !ds.column_stats.contains(column) {
+            return false;
+        }
+        found += 1;
+    }
+    found == candidate.accessCondsColMap.len()
 }
 /// 从表路径构造 skyline 候选。
 pub fn getTableCandidate(
@@ -1322,7 +1348,7 @@ pub fn skylinePruning(ds: &DataSource, prop: &PhysicalProperty) -> Vec<candidate
         let mut dominated = false;
         let mut remove = Vec::new();
         for (i, old) in candidates.iter().enumerate() {
-            let (cmp, _) = compareCandidates(ds, prop, &candidate, old, !prop.is_sort_empty());
+            let (cmp, _) = compareCandidates(ds, prop, &candidate, old);
             if cmp < 0 {
                 dominated = true;
                 break;
