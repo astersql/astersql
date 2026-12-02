@@ -265,7 +265,7 @@ const selectDataConflictKeysReplace: &str = "
 // 理解它时要结合后续使用它的方法一起看。
 const deleteNullDataRow: &str = "
 		DELETE FROM %s.conflict_error_v4
-		WHERE kv_type = 2
+		WHERE table_name = ? AND kv_type = 2
 		LIMIT ?;
 	";
 
@@ -657,11 +657,7 @@ impl ErrorManager {
             HideQueryLog: redact::NeedRedact(),
         };
 
-        // 自动补充的`rowLimit` 是当前流程依赖的固定片段。
-        // 它通常被用来组装 SQL、保持对外命名或描述状态语义。
-        // 单独拆出常量能降低不同分支重复拼装字符串的风险。
-        // 单测也可以直接依赖这些名字或片段去校验 Go 对齐结果。
-        // 理解它时要结合后续使用它的方法一起看。
+        // Incremental imports share conflict records for a table across task IDs.
         const rowLimit: i64 = 1000;
         let splitRemaining = |start: i64, end: i64| -> Vec<[i64; 2]> {
             if start >= end {
@@ -703,11 +699,11 @@ impl ErrorManager {
                 ],
             )?;
 
-            let mut lastRowID = start;
+            let mut lastRowID = None;
             while indexKvRows.Next() {
                 let (id, rawKey, indexName, rawValue, rawHandle) =
                     indexKvRows.ScanIndexConflict()?;
-                lastRowID = id;
+                lastRowID = Some(id);
                 self.logger.Debug(
                     "got raw_key, index_name, raw_value, raw_handle from table",
                     &[
@@ -766,8 +762,17 @@ impl ErrorManager {
             }
             indexKvRows.Err()?;
             indexKvRows.Close()?;
-            if handleKeys.is_empty() {
+            let Some(lastRowID) = lastRowID else {
                 return Ok(Vec::new());
+            };
+            let start = lastRowID + 1;
+            if handleKeys.is_empty() {
+                // A page with no deletions can still be followed by conflicting rows.
+                return Ok(if start < end {
+                    vec![[start, end]]
+                } else {
+                    Vec::new()
+                });
             }
             fnDeleteKeys(ctx, &handleKeys)?;
             let schema = self.schema.clone();
@@ -800,7 +805,7 @@ impl ErrorManager {
                     Ok(())
                 },
             )?;
-            Ok(splitRemaining(lastRowID + 1, end))
+            Ok(splitRemaining(start, end))
         })?;
 
         // ---- data KV phase ----
@@ -830,7 +835,7 @@ impl ErrorManager {
                 ],
             )?;
 
-            let mut lastRowID = start;
+            let mut lastRowID = None;
             let mut previousRawKey: Vec<u8> = Vec::new();
             // Keep presence separate from the bytes. Go uses a nil slice for
             // ErrNotFound, while an existing KV may legitimately have an empty
@@ -840,7 +845,7 @@ impl ErrorManager {
 
             while dataKvRows.Next() {
                 let (id, rawKey, rawValue) = dataKvRows.ScanDataConflict()?;
-                lastRowID = id;
+                lastRowID = Some(id);
                 self.logger.Debug(
                     "got group raw_key, raw_value from table",
                     &[
@@ -926,11 +931,19 @@ impl ErrorManager {
             }
             dataKvRows.Err()?;
             dataKvRows.Close()?;
-            if handleKeys.is_empty() {
+            let Some(lastRowID) = lastRowID else {
                 return Ok(Vec::new());
+            };
+            let start = lastRowID + 1;
+            if handleKeys.is_empty() {
+                return Ok(if start < end {
+                    vec![[start, end]]
+                } else {
+                    Vec::new()
+                });
             }
             fnDeleteKeys(ctx, &handleKeys)?;
-            Ok(splitRemaining(lastRowID + 1, end))
+            Ok(splitRemaining(start, end))
         })?;
 
         // delete the additionally inserted rows for nonclustered PK
@@ -942,7 +955,11 @@ impl ErrorManager {
                 |c, txn| {
                     let mut sb = String::new();
                     common::FprintfWithIdentifiers(&mut sb, deleteNullDataRow, &[&self.schema])?;
-                    let result = txn.ExecContext(c, &sb, &[SqlValue::from(rowLimit)])?;
+                    let result = txn.ExecContext(
+                        c,
+                        &sb,
+                        &[SqlValue::from(tableName), SqlValue::from(rowLimit)],
+                    )?;
                     affected.set(result.RowsAffected()?);
                     Ok(())
                 },

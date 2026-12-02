@@ -81,6 +81,111 @@ fn assert_has_query(log: &[(String, Vec<SqlValue>)], needle: &str) {
     );
 }
 
+#[test]
+fn test_replace_conflict_empty_effect_page_index() {
+    check_replace_conflict_empty_effect_page(true);
+}
+
+#[test]
+fn test_replace_conflict_empty_effect_page_data() {
+    check_replace_conflict_empty_effect_page(false);
+}
+
+fn check_replace_conflict_empty_effect_page(index: bool) {
+    let db = sql::DB::new_memory();
+    let mut cfg = base_config();
+    cfg.TaskID = 42;
+    let em = New(Some(db.clone()), &cfg, log::Logger::L());
+    let row_key = record_key(1);
+    let row_value = vec![1];
+    let query = if index { "kv_type = 0" } else { "kv_type <> 0" };
+    let rows = (1..=1000_i64)
+        .map(|id| {
+            let mut row = vec![id.into(), row_key.clone().into()];
+            if index {
+                row.push("PRIMARY".into());
+            }
+            row.push(row_value.clone().into());
+            if index {
+                row.push(row_key.clone().into());
+            }
+            row
+        })
+        .collect();
+    db.push_query_rows(query, rows, 1);
+    let first_page = vec!["t".into(), 0_i64.into(), i64::MAX.into(), 1000_i64.into()];
+    let mut next_page = first_page.clone();
+    next_page[1] = 1001_i64.into();
+    let next_page_error = errors::New("next input page reached");
+    db.set_query_error(query, next_page.clone(), next_page_error.clone());
+
+    let result = em.ReplaceConflictKeys(
+        context::Background(),
+        tidbtbl::Table {
+            meta: tidbtbl::TableMeta { clustered: true },
+            cols: vec![],
+        },
+        "t",
+        &util::WorkerPool::New(1, "test"),
+        |_, key| {
+            assert_eq!(key, row_key);
+            Ok(row_value.clone())
+        },
+        |_, _| panic!("an effect-free page must not delete keys"),
+    );
+
+    let log = db.exec_log();
+    let mut expected = Vec::new();
+    if !index {
+        expected.push(("kv_type = 0", &first_page));
+    }
+    expected.extend([(query, &first_page), (query, &next_page)]);
+    assert_eq!(log.len(), expected.len(), "unexpected SQL calls: {log:?}");
+    for ((sql, args), (filter, expected_args)) in log.iter().zip(expected) {
+        assert!(sql.starts_with("QUERY ") && sql.contains("WHERE table_name = ?"));
+        assert!(sql.contains(filter), "unexpected query: {sql}");
+        assert_eq!(args, expected_args);
+    }
+    assert_eq!(result, Err(next_page_error));
+}
+
+#[test]
+fn test_replace_conflict_empty_effect_page_empty() {
+    let db = sql::DB::new_memory();
+    let mut cfg = base_config();
+    cfg.TaskID = 42;
+    let em = New(Some(db.clone()), &cfg, log::Logger::L());
+
+    em.ReplaceConflictKeys(
+        context::Background(),
+        tidbtbl::Table {
+            meta: tidbtbl::TableMeta { clustered: true },
+            cols: vec![],
+        },
+        "t",
+        &util::WorkerPool::New(1, "test"),
+        |_, _| panic!("an empty page must not read keys"),
+        |_, _| panic!("an empty page must not delete keys"),
+    )
+    .unwrap();
+
+    let log = db.exec_log();
+    assert_eq!(log.len(), 3, "unexpected SQL calls: {log:?}");
+    let first_page = vec!["t".into(), 0_i64.into(), i64::MAX.into(), 1000_i64.into()];
+    for ((query, args), filter) in log.iter().zip(["kv_type = 0", "kv_type <> 0"]) {
+        assert!(query.starts_with("QUERY ") && query.contains("WHERE table_name = ?"));
+        assert!(query.contains(filter), "unexpected query: {query}");
+        assert_eq!(args, &first_page);
+    }
+    let (cleanup, args) = &log[2];
+    assert!(cleanup.trim_start().starts_with("DELETE FROM"));
+    assert!(
+        cleanup.contains("WHERE table_name = ? AND kv_type = 2") && cleanup.contains("LIMIT ?"),
+        "unexpected cleanup: {cleanup}"
+    );
+    assert_eq!(args, &[SqlValue::from("t"), SqlValue::from(1000_i64)]);
+}
+
 // TestInit verifies all three Go initialization modes: disabled, V1 only,
 // and V1+V2 with type-error storage.
 // 自动补充的下面的测试围绕 `test_init` 对应的契约或边界展开。

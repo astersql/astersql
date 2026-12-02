@@ -689,6 +689,7 @@ pub mod sql {
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Debug)]
+    #[cfg_attr(test, derive(PartialEq))]
     pub enum SqlValue {
         Null,
         Int64(i64),
@@ -783,6 +784,8 @@ pub mod sql {
         pub closed: bool,
         pub exec_log: Vec<(String, Vec<SqlValue>)>,
         pub query_handlers: Vec<QueryHandler>,
+        #[cfg(test)]
+        query_error: Option<(String, Vec<SqlValue>, Error)>,
         pub next_affected: i64,
         pub delete_affected_queue: Vec<i64>,
     }
@@ -855,6 +858,11 @@ pub mod sql {
             });
         }
 
+        #[cfg(test)]
+        pub(crate) fn set_query_error(&self, query: &str, args: Vec<SqlValue>, error: Error) {
+            self.inner.lock().unwrap().query_error = Some((query.into(), args, error));
+        }
+
         // 自动补充的`push_delete_affected` 对应一段独立的流程入口或内部步骤。
         // 它通常会先整理上下文，再触发统计、落库或状态变更。
         // 返回值不仅代表成功或失败，也会影响上层是否继续下一步。
@@ -916,6 +924,13 @@ pub mod sql {
         ) -> Result<Rows> {
             let mut g = self.inner.lock().unwrap();
             g.exec_log.push((format!("QUERY {query}"), _args.to_vec()));
+            #[cfg(test)]
+            if let Some((expected_query, expected_args, error)) = &g.query_error
+                && query.contains(expected_query)
+                && _args == expected_args
+            {
+                return Err(error.clone());
+            }
             for h in g.query_handlers.iter_mut() {
                 if query.contains(&h.match_substr) {
                     let rows = h.rows.clone();

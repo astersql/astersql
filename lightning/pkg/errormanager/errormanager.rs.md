@@ -39,10 +39,10 @@
 
 `ReplaceConflictKeys` 的主流程是：
 
-1. DB 不存在时直接成功；否则以 `rowLimit = 1000` 和 `[start,end)` ID 区间驱动 `WorkerPool::RunDynamic`，大区间由 `splitRemaining` 二分后继续调度。
+1. DB 不存在时直接成功；否则以 `rowLimit = 1000` 和 `[start,end)` ID 区间驱动 `WorkerPool::RunDynamic`。两阶段都按表名读取跨任务的增量导入记录。读到空页时结束当前区间，非空页则把游标推进到最后一个 ID 加一。本页没有待删除的键时直接调度剩余区间，跳过删除和补写；有副作用的页处理成功后可由 `splitRemaining` 二分大区间。
 2. 索引 KV 阶段查询 `kv_type = 0` 的冲突。若错误表中的索引值仍等于下游最新值，说明它仍有效，跳过；若已被覆盖，则读取其 `rawHandle` 对应最新行、重新编码整行。只有重编码结果仍包含原冲突 `(rawKey, rawValue)` 时，才删除该输家行 key，并把被删行以 `kv_type = 2` 重新写入冲突表供下一阶段处理。
 3. 数据 KV 阶段查询 `kv_type <> 0`。同一 `rawKey` 只取一次下游最新行并重编码为 `mustKeepKvPairs`；对每个历史行重新编码，逐个检查候选 KV 在下游是否仍是同值，并排除属于最新行的保护集合，余下 key 才交给删除回调。
-4. 最后事务性执行 `DELETE ... WHERE kv_type = 2 LIMIT 1000`，循环到 `RowsAffected == 0`，清除为 replace 中间过程追加的行。
+4. 最后事务性执行 `DELETE ... WHERE table_name = ? AND kv_type = 2 LIMIT ?`，绑定当前表名和 `1000`，循环到 `RowsAffected == 0`，仅清除这个表在 replace 中间过程追加的行。
 
 结束阶段以 `errorCount` 将剩余计数钳制到不小于零后计算累计数，避免越界后的负剩余额度把显示计数放大。`Output` 仅列出实际计数为正的类别；V1/V2 同时启用也只展示一行统一的 `conflict_view`。
 
