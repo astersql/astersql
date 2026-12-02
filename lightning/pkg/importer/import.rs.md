@@ -23,7 +23,7 @@
 - `Controller`：核心状态聚合体。它持有配置、dump/目标表元数据、各类 worker pool、backend/engine、SQL/PD/storage 句柄、checkpoint/error/meta manager、进度状态、原子门闩以及 local backend 所需的 keyspace/API/resource group 信息。
 - `LightningStatus`：对调用者公开完成字节数和总字节数；字段是原子整数。Rust 当前主要在构造和 server bridge 中传递，尚未复刻 Go 版全部更新点。
 - `ControllerParam`：构造输入，包括 dump 元数据、状态、dump/checkpoint storage、pauser、DB、重复键指示器及 keyspace/resource-group/task-type。
-- 构造与生命周期 API：`NewImportController`、`NewImportControllerWithPauser`、`Controller::{Run, Close, Pause, Resume}`。
+- 构造与生命周期 API 包括 `NewImportController`、`NewImportControllerWithPauser` 和 `Controller::{Run, Close, Pause, Resume}`。内部 `LocalBackendWithSortDir` 管理已配置的本地排序目录。
 - 主步骤：`restoreSchema`、`preCheckRequirements`、`DataCheck`、`initCheckpoint`、`importTables`、`fullCompact`、`cleanCheckpoints`。
 - local backend 边界：`newEtcdClientForLocalBackend`、`registerTaskToPD`。
 - 纯辅助函数：`firstErr`、`verifyCheckpoint`、`verifyLocalFile`、`isLocalBackend`、`isTiDBBackend`、`addExtendDataForCheckpoint`、`saveCheckpoint`、`filterColumns`、`initGlobalConfig`，以及私有转换函数 `checkpoints_config_from`、`progress_mydump_db`。
@@ -37,7 +37,8 @@
 1. `NewImportController` 将 `ControllerParam.Pauser` 替换为全局 `DeliverPauser`，转交 `NewImportControllerWithPauser`。
 2. 后者选取调用方 pauser 或新建 pauser，创建检查模板和错误汇总。
 3. local backend 且开启 `ParallelImport` 时使用 `dbMetaMgrBuilder`；local 非并行使用 `singleMgrBuilder`；其他 backend 使用 `noopMetaMgrBuilder`。
-4. 若提供 DB，则构建 errormanager 配置；随后按配置并发度创建 table/index/region/io worker，创建单 worker 的 checksum pool，并填入默认 local backend、空 checkpoint DB、noop encoder/mode switcher 等当前移植边界。
+4. 若提供 DB，则构建 errormanager 配置。local backend 配置了 `SortedKVDir` 时，先准备排序目录，再将已启动的 backend 放入 `Controller`。启用 checkpoint 时可以复用已有目录，其他情况通过单级 `mkdir` 创建。尚未配置排序目录的调用沿用既有 backend 适配器。
+5. 按配置并发度创建 table/index/region/io worker，创建单 worker 的 checksum pool，并填入空 checkpoint DB、noop encoder/mode switcher 等当前移植边界。
 
 运行阶段由 `Controller::Run` 严格短路：任一步返回错误，后续步骤不执行，但结束广播和 `outputErrorSummary` 始终执行。
 
@@ -85,7 +86,7 @@ RustCodeGraph 对 Go/Rust 同名符号会返回两组节点，例如 `NewImportC
 `verifyCheckpoint` 在 requirements 开启且原始 `Mydumper.SourceDir != taskCp.SourceDir` 时，分别调用 `astersql_objstore::parse::RedactURL` 后才构造错误。如果两个脱敏结果相同，在 checkpoint 一侧追加 ` (only the redacted parameters differ)`，保留“仅凭据等被遮盖参数不同”的诊断。比较仍针对原始字符串，脱敏相同不会绕过拒绝；配置/checkpoint 都不被修改。此规则不构成对本文件所有错误字段（如 checkpoint DSN）的统一脱敏声明。
 
 - `Run` 使用 `?` 保留第一个阶段错误，仍将该错误转换为 progress error 并执行结束广播、错误汇总；它不在内部调用 `Close`，资源释放由上层 `LegacyImporter::Run` 保证。
-- `NewImportControllerWithPauser` 中 `param.DB` 缺失时使用内存 DB 创建并行 meta builder；error manager 则只有在 DB 存在时创建。当前构造器没有复刻 Go 版打开/读取/验证 checkpoint、TLS/PD/backend 初始化失败回滚等完整路径。
+- `NewImportControllerWithPauser` 在创建本地排序目录失败时返回 `invalid sorted-kv-dir` 和底层文件系统错误。失败返回 `Err`，控制器及其 backend 字段均未构造。`param.DB` 缺失时，并行 meta builder 使用内存 DB，error manager 仅在有 DB 时构造。
 - `preCheckRequirements` 对大多数错误 fail-fast；`checkClusterRegion` 是例外，其结果被 `.ok()` 丢弃。模板失败以 `FailedMsg()` 合成普通错误。
 - `verifyCheckpoint` 无条件检查 backend；仅在 `CheckRequirements` 开启时检查 Lightning 版本、源目录，以及 local backend 的 sorted-KV 目录。文件 checkpoint 的修复提示包含具体 DSN；其他 driver 提示销毁全部 checkpoint。它不把 TaskID 作为兼容条件，Rust 测试明确覆盖这一点。
 - `verifyLocalFile` 目前只拒绝空目录；Go 版会枚举 checkpoint 中仍在本地保存的 engine 并检查 SST 文件存在性，因此 Rust 的保护范围明显较窄。
@@ -98,6 +99,7 @@ RustCodeGraph 对 Go/Rust 同名符号会返回两组节点，例如 `NewImportC
 - `DeliverPauser` 由 `OnceLock` 保证全局只初始化一次；`Pause`/`Resume` 只转发到 pauser，且返回成功。
 - `errorSummaries` 和 checkpoint 队列分别由独立 mutex 保护；原子整数用于压缩、磁盘配额和进度状态。文件自身没有启动线程，worker pool 的执行由下游模块触发。
 - `fullCompact` 的 CAS 是非阻塞互斥：竞争者直接成功返回，不等待当前压缩完成。这与 Go 版循环等待已有 level-1 compact 完成不同。
+- 禁用 checkpoint 时，backend 在 `Close` 中释放本次创建的空排序目录，使 server 的探测控制器关闭后可以用同一路径启动实际导入。启用 checkpoint 时保留可复用目录。
 - local metadata 资源采用栈上 RAII。若 `newEtcdClientForLocalBackend` 失败，代码显式关闭刚创建的 store；成功后由 `LocalMetadataResources::drop` 关闭。任务注册成功后由 `MetadataCleanup::drop` 恢复注册状态，即使逐表导入中途 `?` 返回也执行。
 - `registerTaskToPD` 把 register 放进 `Mutex<Option<_>>`，清理闭包通过 `take()` 保证注销逻辑最多执行一次；闭包随后关闭共享 client。
 - `Controller::Close` 的 `closed` 标记保证幂等，但类型未实现 `Drop`，调用者若漏掉显式 `Close`，controller 所管理的逻辑关闭动作不会自动全部发生。server bridge 已显式遵守 Run 后 Close 的顺序。
@@ -107,9 +109,11 @@ RustCodeGraph 对 Go/Rust 同名符号会返回两组节点，例如 `NewImportC
 
 本次 source-dir 错误与 Go `verifyCheckpoint` 同样先比较原值、再脱敏展示，并在遮盖后相等时追加提示；Rust `import_test.rs::test_verify_checkpoint_redacts_source_dir` 对凭据不出现和提示保留提供静态回归证据。
 
+Go 提交 `f0e1ad360ffff0eb8988427cc26e42cacc258694` 在 local backend 成功启动后才赋值给通用 backend 接口。Rust 将同样的顺序应用于排序目录启动边界，目录启动失败时用 `Result::Err` 返回错误。
+
 主要差异和迁移缺口如下：
 
-- Go 构造器打开 checkpoint、读取并验证已有任务、初始化 error manager/TLS/PD/backend/pre-info/check builder，并在失败时回滚资源；Rust 构造器大多使用内存或 noop 实现。
+- Go 构造器打开 checkpoint、读取并验证已有任务、初始化 error manager/TLS/PD/backend/pre-info/check builder，并在失败时回滚资源。Rust 构造期已接入本地排序目录，其余对应阶段仍有内存或 noop 实现。
 - Go `restoreSchema` 真正执行 schema importer、读取目标表结构、回填 local backend 数据库 ID 和系统变量；Rust 只创建最小映射。
 - Go `initCheckpoint` 可加载 desired table info、启动 checkpoint goroutine 并估算 chunk；Rust 只初始化 DB 并广播 progress。
 - Go `importTables` 管理 PD scheduler、GC、checksum manager、并发导入和 post-process；Rust 当前逐表串行调用 `TableImporter`，但已接入 local metadata store 和 task registration 的真实生命周期。

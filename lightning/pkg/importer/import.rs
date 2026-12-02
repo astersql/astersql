@@ -52,6 +52,11 @@ use astersql_lightning_pkg_checkpoints as checkpoints;
 use astersql_lightning_pkg_errormanager as errormanager;
 use astersql_lightning_pkg_progress as progress;
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, DirBuilder};
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 // 自动补充的`FullLevelCompact` 是当前流程依赖的固定片段。
@@ -302,6 +307,55 @@ pub struct ControllerParam {
 // 理解它时要结合后续使用它的方法一起看。
 pub static componentName: &str = "lightning-importer";
 
+struct LocalBackendWithSortDir {
+    temporary_sort_dir: Mutex<Option<PathBuf>>,
+}
+
+impl LocalBackendWithSortDir {
+    fn start(dir: &str, checkpoint_enabled: bool) -> Result<Self> {
+        if checkpoint_enabled {
+            match fs::metadata(dir) {
+                Ok(info) if info.is_dir() => {
+                    return Ok(Self {
+                        temporary_sort_dir: Mutex::new(None),
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(errors::New(err.to_string())),
+            }
+        }
+
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(dir).map_err(|err| errors::Error {
+            msg: format!(
+                "invalid sorted-kv-dir '{dir}' for local backend, please change the config or delete the path"
+            ),
+            not_found: false,
+            cause: Some(Box::new(errors::New(err.to_string()))),
+            class: Some("ErrInvalidSortedKVDir"),
+        })?;
+
+        Ok(Self {
+            temporary_sort_dir: Mutex::new((!checkpoint_enabled).then(|| PathBuf::from(dir))),
+        })
+    }
+}
+
+impl Backend for LocalBackendWithSortDir {
+    fn Close(&self) {
+        if let Some(dir) = self.temporary_sort_dir.lock().unwrap().take() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
+    fn Name(&self) -> &str {
+        config::BackendLocal
+    }
+}
+
 pub fn NewImportController(
     ctx: Context,
     cfg: &Config,
@@ -354,6 +408,16 @@ pub fn NewImportControllerWithPauser(
         errormanager::New(Some(em_db), &em_cfg, errormanager::log::Logger::L())
     });
 
+    let dir = &cfg.TikvImporter.SortedKVDir;
+    let backend: Arc<dyn Backend> = if isLocalBackend(cfg) && !dir.is_empty() {
+        let local_backend = LocalBackendWithSortDir::start(dir, cfg.Checkpoint.Enable)?;
+        Arc::new(local_backend)
+    } else {
+        Arc::new(backend::LocalBackend {
+            name: cfg.TikvImporter.Backend.clone(),
+        })
+    };
+
     Ok(Controller {
         taskCtx: ctx,
         cfg: cfg.clone(),
@@ -378,9 +442,7 @@ pub fn NewImportControllerWithPauser(
         checksumWorks: Some(worker::Pool::New(1, "checksum")),
         pauser,
         engineMgr: EngineManager::default(),
-        backend: Some(Arc::new(backend::LocalBackend {
-            name: cfg.TikvImporter.Backend.clone(),
-        })),
+        backend: Some(backend),
         db: param.DB,
         pdCli: pd::Client::default(),
         pdHTTPCli: None,

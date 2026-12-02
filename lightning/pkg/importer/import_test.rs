@@ -23,6 +23,81 @@ use astersql_lightning_pkg_checkpoints as checkpoints;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+fn new_local_import_controller(cfg: &config::Config) -> Result<Controller> {
+    NewImportControllerWithPauser(
+        context::Background(),
+        cfg,
+        ControllerParam {
+            DBMetas: vec![],
+            Status: None,
+            DumpFileStorage: storeapi::Storage::default(),
+            OwnExtStorage: false,
+            Pauser: None,
+            DB: Some(sql::DB::new_memory()),
+            CheckpointStorage: None,
+            CheckpointName: String::new(),
+            DupIndicator: None,
+            KeyspaceName: String::new(),
+            ResourceGroupName: String::new(),
+            TaskType: String::new(),
+        },
+    )
+}
+
+#[test]
+fn TestNewImportControllerLocalBackendStartFailure() {
+    let sorted_dir = std::env::temp_dir().join(format!("lightning-sort-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&sorted_dir).unwrap();
+    let mut cfg = config::Config::NewConfig();
+    cfg.TikvImporter.Backend = config::BackendLocal.into();
+    cfg.TikvImporter.SortedKVDir = sorted_dir.to_str().unwrap().into();
+    cfg.App.TableConcurrency = 1;
+    cfg.Checkpoint.Enable = false;
+
+    let result = new_local_import_controller(&cfg);
+
+    let directory_survived = sorted_dir.is_dir();
+    if directory_survived {
+        std::fs::remove_dir(&sorted_dir).unwrap();
+    }
+    let Err(error) = result else {
+        panic!("startup returned a controller for an existing sorted-kv-dir");
+    };
+    assert!(error.Error().contains("invalid sorted-kv-dir"), "{error}");
+    assert!(error.Error().contains(&cfg.TikvImporter.SortedKVDir));
+    assert_eq!(error.class, Some("ErrInvalidSortedKVDir"));
+    assert!(error.cause.is_some());
+    assert!(directory_survived);
+}
+
+#[test]
+fn TestNewImportControllerLocalBackendStartFailureDirectoryLifecycle() {
+    let sorted_dir = std::env::temp_dir().join(format!("lightning-sort-{}", uuid::Uuid::new_v4()));
+    let mut cfg = config::Config::NewConfig();
+    cfg.TikvImporter.Backend = config::BackendLocal.into();
+    cfg.TikvImporter.SortedKVDir = sorted_dir.to_str().unwrap().into();
+    cfg.Checkpoint.Enable = false;
+
+    // Both the probe and the actual importer must be able to start on this path.
+    for _ in 0..2 {
+        let mut controller = new_local_import_controller(&cfg).unwrap();
+        assert_eq!(
+            controller.backend.as_ref().unwrap().Name(),
+            config::BackendLocal
+        );
+        assert!(sorted_dir.is_dir());
+        controller.Close();
+        assert!(!sorted_dir.exists());
+    }
+
+    cfg.Checkpoint.Enable = true;
+    std::fs::create_dir(&sorted_dir).unwrap();
+    let mut controller = new_local_import_controller(&cfg).unwrap();
+    controller.Close();
+    assert!(sorted_dir.is_dir());
+    std::fs::remove_dir(&sorted_dir).unwrap();
+}
+
 // 自动补充的`named_table` 是测试文件用来搭建场景的辅助部件。
 // 它通常把样例数据、框架对象或重复断言逻辑收敛起来。
 // 这样主测例就能更直接地聚焦契约行为而不是铺垫细节。
