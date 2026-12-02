@@ -22,7 +22,8 @@ use astersql_parser_ast as ast;
 
 /// Returns whether a statement is safe to execute for an ordinary client while
 /// diagnostic mode is enabled. Internal restricted SQL bypasses this predicate
-/// at the session boundary.
+/// at the session boundary. Index advice is limited to RETURN RESULT over
+/// SELECT statements.
 pub(crate) fn is_diagnostic_sql_allowed(
     statement: &dyn ast::Node,
     current_database: &str,
@@ -62,12 +63,50 @@ pub(crate) fn is_diagnostic_sql_allowed(
         statement.accept(&mut checker);
         return !checker.denied;
     }
+    if let Some(recommend) = statement.as_any().downcast_ref::<ast::RecommendIndexStmt>() {
+        return diagnostic_recommend_index_allowed(recommend);
+    }
     false
+}
+
+fn diagnostic_recommend_index_allowed(statement: &ast::RecommendIndexStmt) -> bool {
+    if statement.Action != ast::RecommendIndexActionReturn {
+        return false;
+    }
+    if statement.SQL.is_empty() {
+        return true;
+    }
+    // Reject an invalid batch before the advisor can plan any one statement.
+    let Ok((statements, _)) = astersql_parser::New().ParseSQL(&statement.SQL, &[]) else {
+        return false;
+    };
+    !statements.is_empty()
+        && statements
+            .iter()
+            .all(|statement| diagnostic_recommend_index_query_allowed(statement.as_ref()))
+}
+
+fn diagnostic_recommend_index_query_allowed(statement: &dyn ast::Node) -> bool {
+    if let Some(select) = statement.as_any().downcast_ref::<ast::SelectStmt>() {
+        if select.Kind != ast::SelectStmtKind::Select {
+            return false;
+        }
+    } else if !statement.as_any().is::<ast::SetOprStmt>() {
+        return false;
+    }
+
+    let mut checker = DiagnosticSqlChecker::new(false, "", |_, _| false);
+    // The advisor must plan with fix-control 43817 to prevent optimizer-time
+    // evaluation. Still walk subqueries to check for locks and side effects.
+    checker.allow_subqueries = true;
+    statement.accept(&mut checker);
+    !checker.denied
 }
 
 struct DiagnosticSqlChecker<F> {
     denied: bool,
     only_allow_system_tables: bool,
+    allow_subqueries: bool,
     has_table: bool,
     current_database: String,
     cte_scopes: Vec<HashSet<String>>,
@@ -82,6 +121,7 @@ where
         Self {
             denied: false,
             only_allow_system_tables,
+            allow_subqueries: false,
             has_table: false,
             current_database: current_database.to_ascii_lowercase(),
             cte_scopes: Vec::new(),
@@ -161,7 +201,9 @@ where
                 {
                     self.denied = true;
                 }
-                ast::ExprKind::Subquery { .. } if !self.only_allow_system_tables => {
+                ast::ExprKind::Subquery { .. }
+                    if !self.allow_subqueries && !self.only_allow_system_tables =>
+                {
                     self.denied = true;
                 }
                 _ => {}

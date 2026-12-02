@@ -16,6 +16,93 @@
 use astersql_session::runtime::CreateUnbootstrappedRootSessionForTest;
 use astersql_session::testutil::TestSession;
 
+#[path = "diagnostic_sql.rs"]
+mod diagnostic_sql;
+
+#[test]
+fn TestDiagnosticSQLAllowlist() {
+    let mut parser = astersql_parser::New();
+    for (sql, allowed) in [
+        (
+            "recommend index return result for 'select * from t where a=1'",
+            true,
+        ),
+        (
+            "recommend index return result for 'select * from t where a=1' with max_num_index = 1",
+            true,
+        ),
+        (
+            "recommend index return result for 'select a from t1 union all select a from t2'",
+            true,
+        ),
+        (
+            "recommend index return result for 'select * from t where a=1; select * from t where b=1'",
+            true,
+        ),
+        (
+            "recommend index return result for 'select * from t where a = (select max(a) from t)'",
+            true,
+        ),
+        ("recommend index return result for ''", true),
+        ("recommend index return result for 'not sql'", false),
+        (
+            "recommend index return result for 'select * from t for update'",
+            false,
+        ),
+        (
+            "recommend index return result for 'select get_lock(''x'', 0)'",
+            false,
+        ),
+        (
+            "recommend index return result for 'select 1 into outfile ''/tmp/diagnostic.out'''",
+            false,
+        ),
+        (
+            "recommend index return result for 'insert into t values (1)'",
+            false,
+        ),
+        (
+            "recommend index return result for 'select * from t where a=1; delete from t'",
+            false,
+        ),
+        (
+            "recommend index return result for 'select * from t for update; not sql'",
+            false,
+        ),
+        ("recommend index run for 'select * from t where a=1'", false),
+        ("recommend index run", false),
+        ("recommend index set max_num_index = 1", false),
+        ("recommend index show option", false),
+        ("recommend index apply 1", false),
+        (
+            "recommend index return result for ' ; /* empty batch */ ; '",
+            false,
+        ),
+        (
+            "recommend index return result for 'select * from t where a=1; not sql'",
+            false,
+        ),
+        (
+            "recommend index return result for 'select (select @x := 1)'",
+            false,
+        ),
+        (
+            "recommend index return result for 'select 1 union all values row(2)'",
+            false,
+        ),
+    ] {
+        let (statements, _) = parser
+            .ParseSQL(sql, &[])
+            .unwrap_or_else(|error| panic!("parse {sql}: {error}"));
+        assert_eq!(statements.len(), 1, "{sql}");
+        assert_eq!(
+            diagnostic_sql::is_diagnostic_sql_allowed(statements[0].as_ref(), "test", |_, _| false),
+            allowed,
+            "{sql}",
+        );
+    }
+}
+
 fn assert_allowed(session: &astersql_session::runtime::ConcreteSession, sql: &str) {
     session
         .execute(sql)
@@ -43,7 +130,7 @@ fn assert_admitted(session: &astersql_session::runtime::ConcreteSession, sql: &s
 }
 
 #[test]
-fn diagnostic_sql_execution_guard_rejects_unauthorized_sql() {
+fn TestDiagnosticSQLExecutionGuard() {
     let (_domain, session) =
         CreateUnbootstrappedRootSessionForTest().expect("create diagnostic test session");
 
@@ -53,6 +140,7 @@ fn diagnostic_sql_execution_guard_rejects_unauthorized_sql() {
         "create table test.t (a int)",
         "create table test.t1 (a int)",
         "create table test.t2 (a int)",
+        "create table test.diagnostic_user_table (a int)",
         "create table mysql.user (user varchar(32))",
         "create view mysql.diagnostic_user_view as select * from test.t",
     ] {
@@ -97,6 +185,11 @@ fn diagnostic_sql_execution_guard_rejects_unauthorized_sql() {
 
     for sql in [
         "select 1",
+        "recommend index run for 'select * from diagnostic_user_table where a = 1'",
+        "recommend index set max_num_index = 1",
+        "recommend index show option",
+        "recommend index return result for 'select * from diagnostic_user_table for update'",
+        "recommend index return result for 'insert into diagnostic_user_table values (1)'",
         "select * from test.t",
         "select * from mysql.diagnostic_user_view",
         "select * from mysql.user join test.t",
@@ -155,4 +248,40 @@ fn diagnostic_sql_execution_guard_rejects_unauthorized_sql() {
         .expect("COUNT returns one row");
     assert_eq!(row, vec!["0"], "rejected INSERT must not mutate the table");
     session.SetInRestrictedSQL(false);
+
+    for sql in [
+        "recommend index return result for 'select * from diagnostic_user_table where a = 1'",
+        "recommend index return result for 'select * from diagnostic_user_table where a = 1' with max_num_index = 1",
+    ] {
+        let mut result_sets = session
+            .execute(sql)
+            .unwrap_or_else(|error| panic!("execute {sql}: {error}"));
+        assert_eq!(result_sets.len(), 1, "{sql}");
+        let result_set = &mut result_sets[0];
+        let row = result_set
+            .next_row()
+            .unwrap_or_else(|error| panic!("read recommendation for {sql}: {error}"))
+            .unwrap_or_else(|| panic!("expected a recommendation for {sql}"));
+        assert_eq!(row[0], "test", "{sql}");
+        assert_eq!(row[1], "diagnostic_user_table", "{sql}");
+        assert_eq!(row[3], "a", "{sql}");
+        while result_set
+            .next_row()
+            .unwrap_or_else(|error| panic!("read remaining recommendations for {sql}: {error}"))
+            .is_some()
+        {}
+        result_set.close().expect("close recommendation result set");
+    }
+
+    let mut result_sets = session
+        .execute("recommend index return result for 'select * from diagnostic_user_table where a = (select max(a) from diagnostic_user_table)'")
+        .expect("diagnostic mode must admit the recommendation with a subquery");
+    assert_eq!(result_sets.len(), 1);
+    let error = result_sets[0]
+        .next_row()
+        .expect_err("the advisor must refuse planning-time evaluation of the subquery")
+        .to_string();
+    assert!(!error.contains("Running in read-only mode"), "{error}");
+    assert!(error.contains("43817"), "{error}");
+    result_sets[0].close().expect("close subquery result set");
 }
