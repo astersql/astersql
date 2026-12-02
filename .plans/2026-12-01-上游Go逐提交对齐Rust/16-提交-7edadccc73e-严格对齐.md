@@ -2,7 +2,7 @@
 
 登记空间函数名称和错误码，并核对解析可见行为。
 
-状态：未开始
+状态：待回归
 
 批次：【批次 1】　依赖批次：无
 
@@ -130,14 +130,14 @@ Rust 使用下列实际 Cargo 目标；默认 feature，如目标另有要求则
 
 | Go 项 | Rust 入口或归属 | 执行证据 |
 | --- | --- | --- |
-| Δ1 | `pkg/parser/ast/functions.rs` | 待核验 |
-| Δ2 | `pkg/parser/mysql/BUILD.bazel` 的消费/归属检查 | 待核验 |
-| Δ3 | `pkg/parser/mysql/errcode.rs` | 待核验 |
-| Δ4 | `pkg/parser/mysql/errname.rs` | 待核验 |
-| Δ5 | `pkg/parser/mysql/error_test.rs` | 待核验 |
-| Δ6 | `pkg/parser/mysql/state.rs` | 待核验 |
-| Δ7 | `tests/integrationtest/r/geometry_function_names.result` 的消费/归属检查 | 待核验 |
-| Δ8 | `tests/integrationtest/t/geometry_function_names.test` 的消费/归属检查 | 待核验 |
+| Δ1 | `pkg/parser/ast/functions.rs` | 已修复：逐项加入 116 个 `Geom*`、`St*`、`MBR*`、EWKB 与 `TiDBSpatial*` 小写规范名；与来源树抽取结果 `diff -u` 无差异。`test_functions_commit_7edadcc` 逐项断言，定向命令退出 0，1 passed。 |
+| Δ2 | `pkg/parser/mysql/BUILD.bazel` 的消费/归属检查 | 已核验：Go 仅把 `go_test` 的 `shard_count` 从 11 调到 12；Rust 由 `pkg/parser/mysql/Cargo.toml` 的单一 lib-test 目标装配 `error_test.rs`，无 Bazel 分片参数或必要 Rust 生产接线。 |
+| Δ3 | `pkg/parser/mysql/errcode.rs` | 已修复：按来源值加入 27 个 GIS `u16` 常量（3033–3732 的稀疏编号），并由真实消息/状态构造测试消费。 |
+| Δ4 | `pkg/parser/mysql/errname.rs` | 已修复：加入 27 个来源消息模板；`TestGISErrors` 通过 `NewErr` 核对完整客户端文本。为四个 `%f` 模板补了共享 `pkg/errors/core.rs` 的最小 Go 等价浮点格式接线，独立测试退出 0，1 passed。 |
+| Δ5 | `pkg/parser/mysql/error_test.rs` | 已修复：移植 `TestGISErrors` 的 27 组错误码、参数、SQLSTATE 与消息断言；定向命令退出 0，1 passed。 |
+| Δ6 | `pkg/parser/mysql/state.rs` | 已修复：加入来源的 18 个非默认 GIS SQLSTATE；其余 9 个新增码继续走 `HY000`，均由 `TestGISErrors` 覆盖。 |
+| Δ7 | `tests/integrationtest/r/geometry_function_names.result` 的消费/归属检查 | 已核验现有来源夹具：232 行，含 116 条 `Error 1305 (42000)`；`run-rust-tests.sh -t geometry_function_names` 会按同名结果文件比对。端到端尚待 PD/TiKV 环境回归。 |
+| Δ8 | `tests/integrationtest/t/geometry_function_names.test` 的消费/归属检查 | 已核验现有来源夹具：252 行、116 条语句；抽取的函数名集合与 Δ1 的 116 个常量值排序比对无差异。端到端 runner 启动前 PD 健康检查挂起，随后 `curl --max-time 3 http://127.0.0.1:2379/health` 退出 28，确认本机没有可用 PD/TiKV。 |
 
 ## 范围外建议
 
@@ -145,17 +145,26 @@ Rust 使用下列实际 Cargo 目标；默认 feature，如目标另有要求则
 
 ## Progress（进度）
 
-- [ ] 获取基线与现状证据。
+- [x] 获取基线与现状证据。
 - [ ] 完成本提交逐项对照与适用交付检查。
 
 ## Surprises & Discoveries（发现）
 
-规划阶段未运行行为验证。
+- 共享 `Errorf` 原先虽有 `ErrorArg::Float`，但格式串扫描器不消费 `%f`；GIS 经纬度模板因此会把首个浮点参数错交给后续 `%s`。这是观察 Δ4/Δ5 客户端消息不可缺少的局部接线。
+- SQL 输入/结果夹具已随 Go 来源提交存在于当前树，Rust runner 也按 `-t geometry_function_names` 消费它们；缺失的是本机 PD/TiKV 前置环境，不是夹具或 runner 注册。
 
 ## Decision Log（决策）
 
-按本卡指定的来源父树确定增量；执行期变更落点和原因记于此。
+- 按本卡指定的来源父树确定增量，不扩展空间函数实现；Δ1 只登记 parser/planner 共享名称，未实现的函数继续保留来源夹具期望的 1305 行为。
+- 仅为来源模板使用的 `%f` 扩展共享格式化器，保持默认六位小数和显式精度；不补宽度、索引参数或其他 Go `fmt` 动词。
+- 四份既有 `.rs.md` 已更新，`docs/docs-manifest.md` 中各有唯一现存链接，净计数为 0，因此不修改 manifest。
 
 ## Outcomes & Retrospective（结果）
 
-待执行。
+生产常量、消息表、SQLSTATE、共享 `%f` 接线及独立测试已经完成；AST、MySQL GIS、浮点格式和消息表长度四条聚焦测试均有效绿灯。116 个来源函数名与 SQL 夹具集合完全相同，说明文档和唯一链接检查通过。
+
+唯一待回归项是在已有 PD/TiKV 的环境运行：
+
+    RUST_TIDB_SERVER_BIN="$CARGO_TARGET_DIR/debug/astersql-cmd-tidb-server" bash tests/integrationtest/run-rust-tests.sh -t geometry_function_names
+
+当前环境的 `127.0.0.1:2379` 健康检查超时，未进入 server 构建或 SQL 用例执行，因此保持“待回归”并保留本卡。

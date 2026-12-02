@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-文件的唯一职责是把 MySQL、MariaDB 和 TiDB 兼容错误的符号名固定到线上协议使用的 16 位无符号整数。当前共有 954 个 `pub const ...: u16` 声明，与 `pkg/parser/mysql/errcode.go` 的 954 个常量逐项同名同值。
+文件的唯一职责是把 MySQL、MariaDB 和 TiDB 兼容错误的符号名固定到线上协议使用的 16 位无符号整数。当前共有 981 个 `pub const ...: u16` 声明，与 `pkg/parser/mysql/errcode.go` 的 981 个常量逐项同名同值。
 
 这些值是兼容性契约而不是可自由整理的内部枚举：经典 MySQL 段从 `ErrErrorFirst = 1000` 延伸到 `ErrErrorLast = 1863`，随后保留 MySQL 5.7/8.0 的非连续编号、MariaDB 的 4xxx 扩展以及 TiDB 的 8061–8066 扩展。文件末尾明确要求新错误码转移到 `pkg/errno`，所以本文件是 parser 兼容层的历史目录，不是新增全局错误码的默认落点。
 
@@ -16,6 +16,7 @@
 - `ErrErrorLast: u16 = 1863` 与 `ErrRowInWrongPartition: u16 = 1863`：经典段末尾同样是哨兵与实际错误共享数值。
 - `ErrParse = 1064`、`ErrDupEntry = 1062`、`ErrNoDB = 1046`、`ErrUnknown = 1105`：分别代表解析失败、唯一性冲突、未选择数据库和通用未知错误；它们在解析器、错误消息表、SQLSTATE 表及 terror 转换中有直接使用证据。
 - `ErrInvalidFieldSize = 3013` 至 `ErrFunctionalIndexNotApplicable = 3909`：MySQL 后续版本追加的稀疏编号，源码没有尝试补齐缺口。
+- `ErrGISDifferentSRIDs = 3033` 至 `ErrGeometryParamLatitudeOutOfRange = 3732` 中的 27 个空间错误码：对应 Go 提交 `7edadccc73e`，供消息表与 SQLSTATE 表组合成客户端可见 GIS 错误。
 - `ErrOnlyOneDefaultPartionAllowed = 4030` 至 `ErrSequenceInvalidTableStructure = 4141`：MariaDB 扩展。历史拼写 `Partion` 也属于公开符号兼容面，不应擅自改名。
 - `ErrWarnOptimizerHintUnsupportedHint = 8061` 至 `ErrWarnOptimizerHintWrongPos = 8066`：TiDB 自定义警告/错误；例如 hint 解析路径用 8061 表示不支持的 hint，用 8063 表示无效内存配额。
 
@@ -53,7 +54,7 @@
 - `pkg/parser/terror/terror.rs`：在无法获得更具体的 MySQL 映射时使用 `ErrUnknown`。
 - `pkg/parser/types/etc_test.rs` 及 terror 测试：通过完整模块路径验证类型错误码和 terror 转换。
 
-RustCodeGraph 对目标文件显示 986 行、单一文件节点且 `used by 0 files`；按 `ErrErrorFirst`、`ErrDupEntry` 查询只识别到 `pkg/errno` 的同名后继常量，未为本文件的 954 个声明建立独立常量节点。因此上述消费者关系使用 `rg` 对真实源码引用补证，不能把图上的零使用误解为本模块未接线。
+RustCodeGraph 对目标文件建立文件级使用关系，但未为全部 981 个声明稳定建立独立常量节点。因此上述消费者关系还需用真实源码引用补证，不能把缺失的细粒度图节点误解为本模块未接线。
 
 ## 错误处理与边界
 

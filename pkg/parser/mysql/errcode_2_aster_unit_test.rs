@@ -48,7 +48,7 @@ fn mysql_error_names_are_complete_and_shared() {
     let first: &'static _ = MySQLErrName();
     let second: &'static _ = MySQLErrName();
 
-    assert_eq!(first.len(), 952);
+    assert_eq!(first.len(), 979);
     assert!(
         std::ptr::eq(first, second),
         "the Go package exposes one shared map"

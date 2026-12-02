@@ -121,3 +121,21 @@ fn errorf_parses_go_string_flags_and_precision() {
         "timestamp=%!d(string=not-a-number)"
     );
 }
+
+/// GIS client messages introduced by Go commit 7edadccc73e require Go's default
+/// six-decimal `%f` rendering and explicit floating-point precision.
+#[test]
+fn errorf_formats_float_verb_like_go() {
+    assert_eq!(
+        Errorf(
+            "longitude=%f latitude=%.2f",
+            &[ErrorArg::from(200.0_f64), ErrorArg::from(-90.25_f64)],
+        )
+        .to_string(),
+        "longitude=200.000000 latitude=-90.25"
+    );
+    assert_eq!(
+        Errorf("value=%f", &[ErrorArg::from("not-a-float")]).to_string(),
+        "value=%!f(string=not-a-float)"
+    );
+}

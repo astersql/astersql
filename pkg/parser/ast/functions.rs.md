@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-- `function_names!` 产生与 Go 常量拼写对齐的 `&str` 公开常量，供 parser/planner 分派和还原时共用；包括普通、聚合、窗口、JSON、向量、FTS 和 TiDB 内部函数名。
+- `function_names!` 产生与 Go 常量拼写对齐的 `&str` 公开常量，供 parser/planner 分派和还原时共用；包括普通、聚合、窗口、JSON、向量、FTS、116 个 MySQL/TiDB 空间函数名和 TiDB 内部函数名。
 - `FuncCallExpr` 把关键字函数或带 schema 的通用函数还原成 SQL，并为日期字面量、`JSON_MEMBER_OF`、`CONVERT`、日期加减、`EXTRACT`、`POSITION`、`TRIM` 和 `WEIGHT_STRING` 保留特殊语法。
 - `JSONSumCrc32Expr` 和 `FuncCastExpr` 生成 `JSON_SUM_CRC32(expr AS type)` 及 `CAST`/`CONVERT`/`BINARY` 三种类型转换形态。
 - `AggregateFuncExpr` 和 `WindowFuncExpr` 处理聚合/窗口函数的参数、`DISTINCT`、`GROUP_CONCAT` 的排序与分隔符，以及窗口的 `FROM LAST`、`IGNORE NULLS` 和 `OVER` 规格。
@@ -19,6 +19,7 @@
 - `Expr`、`expr`、`Expr::restore`/`format`：把已有 SQL 片段包装为参数节点；当前还原和格式化都只克隆内部字符串。
 - `Visitor` / `visit_expr`：对单个 `Expr` 先调用 `enter_expr`、再调用 `leave_expr`，用 leave 返回的布尔值决定是否继续。`enter_expr` 返回的布尔值当前未被使用。
 - `FuncCallExprType::{Keyword, Generic}` 与 `FuncCallExpr::{keyword,generic,arg,custom_restore,restore,format,accept}`：核心普通函数模型。`Keyword` 使用大写函数名，`Generic` 用反引号引用 schema/函数标识符。
+- `Geom*`、`St*`、`MBR*` 与 `TiDBSpatial*` 常量：覆盖构造器、读写器、访问器、测量、谓词、处理、GeoHash、EWKB 和空间索引内部函数；值均为 parser/planner 分派使用的小写规范名。
 - `quote_name` / `restore_args`：前者按 MySQL 标识符规则用反引号包围并将内部反引号翻倍；后者顺序还原参数并用 `", "` 连接。
 - `FieldType` / `restore_as_cast_type`：当前只是目标类型文本的包装，`explicit_charset` 参数尚未改变输出。
 - `JSONSumCrc32Expr`、`CastFunctionType`、`FuncCastExpr`：类型转换类节点；两个结构都只访问其单个 `expression` 子节点。
@@ -70,6 +71,8 @@
 ## 与 Go 版本的对应关系
 
 Rust 测试 [`functions_test.rs`](functions_test.rs) 按 Go [`functions_test.go`](functions_test.go) 用例驱动真实 Rust `restore()` API，覆盖特殊函数、CAST、聚合、窗口、generic schema 和错误路径。
+
+Go 提交 `7edadccc73e` 新增的 116 个空间函数名已逐项登记；`test_functions_commit_7edadcc` 对全部符号和值做一一断言。函数名登记本身不实现空间计算，未知函数仍由后续解析/执行链按普通函数处理。
 
 目前不完全对等的地方必须在扩展时考虑：
 

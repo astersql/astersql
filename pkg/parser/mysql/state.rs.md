@@ -9,7 +9,7 @@
 本文件承担两项协议兼容职责：
 
 1. `DefaultMySQLState` 提供未分类错误的通用回退值 `HY000`。
-2. `MySQLState()` 建立 243 个已知错误码到 SQLSTATE 的显式映射，保留 Go 版本选择的具体分类，而不是根据错误名或码段动态推断。
+2. `MySQLState()` 建立 261 个已知错误码到 SQLSTATE 的显式映射，保留 Go 版本选择的具体分类，而不是根据错误名或码段动态推断。
 
 这些状态码让 MySQL 客户端在数字错误码和消息之外判断错误类别。例如 `ErrDupEntry` 映射为完整性约束类 `23000`，`ErrNoSuchTable` 映射为表不存在 `42S02`，`ErrLockDeadlock` 映射为事务回滚类 `40001`，`ErrInvalidJSONText` 映射为 JSON 数据异常 `22032`。分类是协议元数据，修改会改变客户端所观察到的错误语义。
 
@@ -34,12 +34,13 @@
 
 ## 数据与状态
 
-映射键是 `u16`，与 `errcode.rs` 的协议错误码宽度一致；值是 `&'static str`，来源均为编译进二进制的字符串字面量。当前 243 个条目覆盖的常见类别包括：
+映射键是 `u16`，与 `errcode.rs` 的协议错误码宽度一致；值是 `&'static str`，来源均为编译进二进制的字符串字面量。当前 261 个条目覆盖的常见类别包括：
 
 - `01xxx` 警告，如 `WarnDataTruncated -> 01000`；
 - `08xxx` 连接异常，如 `ErrHandshake -> 08S01`；
 - `21xxx` 基数不匹配，如 `ErrWrongValueCount -> 21S01`；
 - `22xxx` 数据异常，如 `ErrDivisionByZero -> 22012`；
+- GIS 数据、选项与坐标边界，如 `ErrGISInvalidData -> 22023`、`ErrUnexpectedGeometryType -> 22S01`、`ErrLongitudeOutOfRange -> 22S02`；
 - `23xxx` 完整性约束，如 `ErrDupEntry -> 23000`；
 - `24xxx` 游标状态，如 `ErrSpCursorNotOpen -> 24000`；
 - `25xxx` 事务状态，如 `ErrReadOnlyTransaction -> 25000`；
@@ -47,7 +48,7 @@
 - `42xxx` 语法或访问规则，如 `ErrParse -> 42000`；
 - MySQL/XA 专用值，如 `ErrQueryInterrupted -> 70100`、`ErrXaerNota -> XAE04`。
 
-每次调用返回独立 `HashMap`；调用者可以修改自己的副本，不会影响后续调用或其他线程。相应代价是每次错误构造都会重新分配并填充 243 个条目，这一点与 Go 的包级 map 生命周期不同。
+每次调用返回独立 `HashMap`；调用者可以修改自己的副本，不会影响后续调用或其他线程。相应代价是每次错误构造都会重新分配并填充 261 个条目，这一点与 Go 的包级 map 生命周期不同。
 
 ## 依赖与调用关系
 
@@ -79,6 +80,8 @@
 主要实现差异是生命周期与类型：Go 使用包级 `var MySQLState = map[uint16]string{...}`，进程初始化后复用同一个 map；Rust 使用 `fn MySQLState() -> HashMap<u16, &'static str>`，每次调用创建新 map，随后 `error.rs` 再把命中的静态字符串转成 `String`。因此协议数据目前一致，但分配行为并非逐字等价。
 
 Rust 的回退逻辑不在 `state.rs` 内，而在 `error.rs::NewErr` 与 `NewErrf` 内显式实现；这与 Go 消费方按缺项回退的职责划分一致。当前证据未显示 Rust 侧自动生成或运行时同步 Go 表，后续新增 Go 错误码时需要人工同步本文件。
+
+Go 提交 `7edadccc73e` 的 18 个非默认 GIS SQLSTATE 已同步；其余新增 GIS 错误显式沿用 `HY000` 回退，`TestGISErrors` 同时锁定专用状态与回退状态。
 
 ## 扩展指南
 

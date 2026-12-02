@@ -146,7 +146,7 @@ impl ErrorArg {
         self.format_verb_with_precision(verb, None)
     }
 
-    /// 按 Go 风格动词（`s`/`d`/`v`）格式化；脱敏参数用 `‹›` 包裹并转义。
+    /// 按 Go 风格动词（`s`/`d`/`f`/`v`）格式化；脱敏参数用 `‹›` 包裹并转义。
     fn format_verb_with_precision(&self, verb: char, precision: Option<usize>) -> String {
         if let Self::Redacted(value) = self {
             let formatted = value.format_verb_with_precision(verb, precision);
@@ -160,6 +160,10 @@ impl ErrorArg {
                 .unwrap_or_else(|| value.clone()),
             ('d', Self::Signed(value)) => value.to_string(),
             ('d', Self::Unsigned(value)) => value.to_string(),
+            ('f', Self::Float(value)) => match precision {
+                Some(limit) => format!("{value:.limit$}"),
+                None => format!("{value:.6}"),
+            },
             ('v', value) => value.display_value(),
             // 类型与动词不匹配时输出 Go 风格的 `%!v(type=value)` 诊断
             _ => format!("%!{verb}({}={})", self.go_type_name(), self.display_value()),
@@ -278,7 +282,7 @@ pub fn Errorf(format: &str, args: &[ErrorArg]) -> SharedError {
     })
 }
 
-/// 解析 `%s`/`%d`/`%v`（可带精度）并消费 [`ErrorArg`]；`%%` 输出字面 `%`。
+/// 解析 `%s`/`%d`/`%f`/`%v`（可带精度）并消费 [`ErrorArg`]；`%%` 输出字面 `%`。
 pub(crate) fn format_message(format: &str, args: &[ErrorArg]) -> String {
     let mut output = String::with_capacity(format.len());
     let mut chars = format.chars().peekable();
@@ -308,7 +312,7 @@ pub(crate) fn format_message(format: &str, args: &[ErrorArg]) -> String {
             }
         }
 
-        let Some(verb @ ('s' | 'd' | 'v')) = verb else {
+        let Some(verb @ ('s' | 'd' | 'f' | 'v')) = verb else {
             // 不支持的动词：原样回写 `%` + 说明符
             output.push('%');
             output.push_str(&specification);

@@ -31,7 +31,7 @@
 - `struct Fundamental`：私有根错误节点，字段为 `message: String` 与 `stack: Stack`。`Display` 只写消息；普通 `Debug` 等同 `Display`，交替 `Debug`（`{:#?}`）在消息后追加扩展栈；它实现 `StdError` 和 `StackTracer`。
 - `pub fn New(message: impl Into<String>) -> SharedError`：按字面消息创建 `Fundamental`，不解析消息中的 `%`；用 `NewStack(1)` 跳过构造函数自身。
 - `pub fn Errorf(format: &str, args: &[ErrorArg]) -> SharedError`：先由 `format_message` 产生消息，再以与 `New` 相同的栈策略创建 `Fundamental`。
-- `pub(crate) fn format_message`：单遍扫描格式串，支持 `%%`、`%s`、`%d`、`%v` 以及形如 `%.6s`、`%-.4s` 的精度提取。
+- `pub(crate) fn format_message`：单遍扫描格式串，支持 `%%`、`%s`、`%d`、`%f`、`%v` 以及形如 `%.6s`、`%-.4s`、`%.2f` 的精度提取。
 - `fundamental_message`、`fundamental_stack_tracer`、`without_fundamental_stack`、`new_no_stack`：仅 crate 内可见的 `Fundamental` 桥接函数，避免其他模块直接依赖私有类型。
 
 文件中没有条件编译项，也没有公开 trait 或模块级常量。两个宏 `impl_signed_error_arg!` 与 `impl_unsigned_error_arg!` 只用于生成数值 `From` 实现，不导出到 crate 外。
@@ -40,12 +40,12 @@
 
 `New` 的主路径是：调用者传入字面消息 → `Into<String>` 获得拥有型消息 → `NewStack(1)` 捕获并跳过内部帧 → 构造 `Fundamental` → `SharedError::new` 将其装入 `Arc<DynError>`。消息中的 `%v` 等字符保持原样；`pkg/errors/tests/core_test.rs::new_and_errorf_match_go_basics` 明确覆盖这一点。
 
-`Errorf` 的主路径是：调用者先将参数转成 `ErrorArg` 切片 → `format_message` 逐字符扫描 → 普通字符直接复制，`%%` 写入单个 `%` → 对其他 `%` 收集字符直到首个 ASCII 字母作为动词 → 仅识别 `s`、`d`、`v` → 从动词前缀最后一个 `.` 后解析十进制精度 → 消费一个参数并调用 `format_verb_with_precision` → 完成消息后捕获栈并创建 `Fundamental`。
+`Errorf` 的主路径是：调用者先将参数转成 `ErrorArg` 切片 → `format_message` 逐字符扫描 → 普通字符直接复制，`%%` 写入单个 `%` → 对其他 `%` 收集字符直到首个 ASCII 字母作为动词 → 识别 `s`、`d`、`f`、`v` → 从动词前缀最后一个 `.` 后解析十进制精度 → 消费一个参数并调用 `format_verb_with_precision` → 完成消息后捕获栈并创建 `Fundamental`。
 
 关键分支如下：
 
 - `%s` 只接受 `String`；有精度时按 Unicode `char` 数截断，而不是按 UTF-8 字节截断。
-- `%d` 接受有符号或无符号整数；`%v` 对所有当前变体使用默认字符串表示。
+- `%d` 接受有符号或无符号整数；`%f` 接受浮点数，未指定精度时按 Go 默认输出六位小数；`%v` 对所有当前变体使用默认字符串表示。
 - 动词与参数类型不匹配时输出 `%!<verb>(<go-type>=<value>)`，例如字符串配 `%d` 得到 `%!d(string=not-a-number)`。
 - 支持的动词缺少参数时输出 `%!<verb>(MISSING)`。
 - 不支持或不完整的说明符原样写回 `%` 加已收集文本，并且不消费参数。
@@ -86,7 +86,7 @@ RustCodeGraph 状态显示索引含 11,467 个文件、307,296 个节点，`pkg/
 
 `SharedError::new` 与 `new_group` 的泛型约束在编译期排除非 `Send`、非 `Sync` 或非 `'static` 错误；没有运行时降级。`downcast_ref`、`error_group` 与所有 `Fundamental` 查询函数用 `Option` 表示类型不匹配，不会 panic。
 
-`format_message` 不返回 `Result`。格式问题被编码进输出：缺参使用 `MISSING` 诊断，已支持动词的类型不匹配使用 Go 风格 `%!…` 诊断；精度数字解析失败时忽略精度。扫描到不支持动词或格式串在 `%` 后结束时，说明符原样保留。当前解析器不是完整 Go `fmt`：只支持 `s`/`d`/`v`，没有宽度、索引参数、动态精度和多数数值动词的完整语义；虽然它能从带标志的字符串说明符提取精度，但不会实现对齐或填充。扩展功能时不能把“对现有迁移调用点足够”误写成“完整兼容 `fmt.Sprintf`”。
+`format_message` 不返回 `Result`。格式问题被编码进输出：缺参使用 `MISSING` 诊断，已支持动词的类型不匹配使用 Go 风格 `%!…` 诊断；精度数字解析失败时忽略精度。扫描到不支持动词或格式串在 `%` 后结束时，说明符原样保留。当前解析器不是完整 Go `fmt`：只支持 `s`/`d`/`f`/`v`，没有宽度、索引参数、动态精度和多数数值动词的完整语义；虽然它能提取精度，但不会实现宽度对齐或填充。扩展功能时不能把“对现有迁移调用点足够”误写成“完整兼容 `fmt.Sprintf`”。
 
 `SharedError` 的 `StdError::source` 总是返回底层节点，这表示第一层标准库 `source` 是句柄所包装的对象；库自己的单因链遍历由 `wrap.rs` 对已知包装类型处理。`Fundamental` 自身没有 cause。多原因组不通过 `StdError::source` 表达全部原因，而通过缓存的 `ErrorGroup` 视图交给 `group.rs`。
 

@@ -8,7 +8,7 @@
 
 1. `ErrMessage` 表示一条尚未格式化的默认错误消息：`Raw` 保存 Go `fmt` 风格模板，`RedactArgPos` 保存格式化前需要脱敏的 0-based 参数下标。
 2. `Message` 把借用的模板和下标切片复制成拥有所有权的 `ErrMessage`；它不解释占位符、不执行脱敏，也不产生最终错误文本。
-3. `MySQLErrName` 在进程内首次访问时构造并缓存 `HashMap<u16, ErrMessage>`，供错误构造路径按数字错误码查询。
+3. `MySQLErrName` 在进程内首次访问时构造并缓存含 979 个条目的 `HashMap<u16, ErrMessage>`，供错误构造路径按数字错误码查询。
 4. 映射内容保持 [`pkg/parser/mysql/errname.go`](errname.go) 的错误码、英文模板和分组语义，包括经典 MySQL 错误、MariaDB 扩展以及文件尾部的 TiDB 优化器/内存配额扩展。
 
 因此，本文件回答“某个已知错误码默认使用什么模板、哪些参数需要脱敏”；SQLSTATE 由 [`pkg/parser/mysql/state.rs`](state.rs) 管理，参数格式化与最终 `SQLError` 构造由 [`pkg/parser/mysql/error.rs`](error.rs) 完成。
@@ -36,7 +36,7 @@
 ## 数据与状态
 
 - 键为 `u16`，与 `errcode.rs` 常量以及 MySQL 协议数字错误码宽度一致；值拥有模板和脱敏下标，不借用源文件字面量。
-- 源码静态计数显示 Rust 与 Go 当前都声明 944 个映射项。最终 `HashMap` 条目数还受数字键是否重复影响，不应仅凭声明数推断运行时长度。
+- Go 提交 `7edadccc73e` 新增的 27 个 GIS 模板已完整登记，运行时 `HashMap` 当前为 979 个条目；最终条目数仍受数字键是否重复影响，不能只凭文本行数推断。
 - 当前 `errname.rs` 的所有映射项都向 `Message` 传入 `&[]`，对应 Go 文件中的 `nil`；也就是说数据结构和下游脱敏链已经存在，但这张默认表目前没有标记任何需要脱敏的参数位置。
 - 表内容只在 `LazyLock` 初始化时写入，API 只返回共享不可变引用。`ErrMessage` 字段虽然公开，但通过 `&HashMap` 取得的值不能被调用者原地修改。
 - 每个 `String`/`Vec` 只在首次初始化时分配，随后存活到进程结束；查表本身不再进行模板拷贝。
@@ -63,7 +63,7 @@ RustCodeGraph 能定位 `MySQLErrName`、`ErrMessage`，并给出 `NewErr`、两
 - `MySQLErrName` 对未知错误码返回查找缺失，由调用者决定策略。`error.rs::NewErr` 使用参数直出作为回退；`terror.rs::NewStd` 则把缺失标准码视为程序不变量被破坏并 panic。
 - 模板使用 Go `fmt` 风格（如 `%s`、`%d`、`%v`、`%-.192s`）。本文件只保存原文；兼容性取决于 `error.rs`/`astersql-errors` 格式化器。改写标点、大小写、精度或占位符类型都可能改变客户端可见文本或类型不匹配诊断。
 - `collect::<HashMap<_, _>>()` 不检测重复键。新增条目时必须同时核对 `errcode.rs` 的实际数值，避免不同常量别名静默覆盖。
-- 当前独立测试 `errcode_2_aster_unit_test.rs::mysql_error_names_are_complete_and_shared` 断言运行时长度为 952，但 Rust 与 Go 源码静态计数均为 944 个声明项。这是现有证据间的不一致；本次纯文档任务未运行 Cargo，不能声称该断言通过，也不在本文件范围内修复它。
+- `errcode_2_aster_unit_test.rs::mysql_error_names_are_complete_and_shared` 锁定运行时长度 979；`error_test.rs::TestGISErrors` 逐项验证 27 个 GIS 模板经真实格式化器生成的最终客户端消息。
 
 ## 并发与资源生命周期
 
@@ -75,7 +75,7 @@ RustCodeGraph 能定位 `MySQLErrName`、`ErrMessage`，并给出 `NewErr`、两
 
 - Go `Message` 返回 `*ErrMessage`；Rust 返回拥有型值，再由静态 `HashMap` 统一持有。
 - Go `MySQLErrName` 是包初始化时创建的可变全局 map；Rust 改为函数形式并用 `LazyLock` 首次访问初始化，只暴露不可变共享引用。
-- 两端当前都声明 944 个键值项，首部经典错误、尾部 MariaDB/TiDB 扩展及抽样模板文本一致；两端当前的映射项都没有非空脱敏位置。
+- 两端当前均包含本提交新增的 27 个 GIS 键值项，首部经典错误、空间错误、尾部 MariaDB/TiDB 扩展及模板文本一致；这些新增映射没有非空脱敏位置。
 
 语义差异主要来自初始化时机和可变性，而不是消息内容：Go map 可被包内/外代码直接改写，Rust API 没有暴露可变引用；Go 在包加载时构造，Rust 在首次使用时构造。
 
