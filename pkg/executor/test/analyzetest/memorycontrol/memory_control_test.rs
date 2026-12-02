@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use astersql_session_sessmgr::memory::{
@@ -57,6 +57,8 @@ const FP_READ_MEM_STATS: &str = "github.com/pingcap/tidb/pkg/util/memory/ReadMem
 const FP_SLOW_CONSUME: &str =
     "github.com/pingcap/tidb/pkg/executor/mockAnalyzeMergeWorkerSlowConsume";
 
+static GLOBAL_ANALYZE_MEMORY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// 创建带真实 SQL 会话的 ANALYZE 测试夹具。
 fn new_testkit() -> TestKit {
     let (store, _domain) = CreateMockStoreAndDomain();
@@ -78,21 +80,44 @@ struct GlobalMemoryStateGuard {
     server_memory_limit: u64,
     server_memory_limit_sess_min_size: u64,
     global_mem_arbitrator_mode: String,
+    fixture_tracker: Arc<Tracker>,
+    analyze_tracker: Arc<Tracker>,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl GlobalMemoryStateGuard {
-    /// 捕获当前全局内存限制与会话最小追踪阈值。
-    fn capture() -> Self {
-        Self {
+    /// 保存全局状态并使用旧式 Top1 追踪器驱动实例内存限制。
+    fn new() -> Self {
+        let serial = GLOBAL_ANALYZE_MEMORY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let guard = Self {
             server_memory_limit: ServerMemoryLimit.Load(),
             server_memory_limit_sess_min_size: ServerMemoryLimitSessMinSize.Load(),
             global_mem_arbitrator_mode: GetGlobalMemArbitratorWorkModeText(),
-        }
+            fixture_tracker: new_session_tracker(2),
+            analyze_tracker: new_session_tracker(1),
+            _serial: serial,
+        };
+        SetGlobalMemArbitratorWorkMode("disable".to_owned());
+        // 64 MiB keeps the test session out of Top1 while the analysis remains eligible.
+        ServerMemoryLimitSessMinSize.Store(64 << 20);
+        guard.fixture_tracker.Consume(4 << 10);
+        assert!(
+            MemUsageTop1Tracker.load(Ordering::SeqCst).is_null(),
+            "the fixture session must stay out of MemUsageTop1Tracker"
+        );
+        guard
     }
 
-    /// 使用旧式 Top1 session tracker 驱动 ServerMemoryLimitHandle。
-    fn use_legacy_top1_tracker(&self) {
-        let _ = SetGlobalMemArbitratorWorkMode("disable".to_owned());
+    fn track_analyze(&self) -> &Arc<Tracker> {
+        self.analyze_tracker.Consume(100 << 20);
+        assert_eq!(
+            MemUsageTop1Tracker.load(Ordering::SeqCst),
+            Arc::as_ptr(&self.analyze_tracker).cast_mut(),
+            "the analyze session must remain eligible for instance cancellation"
+        );
+        &self.analyze_tracker
     }
 }
 
@@ -237,6 +262,7 @@ fn TestLiveSessionManagerTracksLatestProcessInfo() {
 /// 对应 Go `TestGlobalMemoryControlForAnalyze` 的实例内存取消核心链路。
 #[test]
 fn TestGlobalMemoryControlForAnalyze() {
+    let memory = GlobalMemoryStateGuard::new();
     assert_eq!(
         FP_READ_MEM_STATS,
         "github.com/pingcap/tidb/pkg/util/memory/ReadMemStats"
@@ -251,7 +277,6 @@ fn TestGlobalMemoryControlForAnalyze() {
     for sql in [
         "set global tidb_mem_oom_action = 'cancel'",
         "set global tidb_server_memory_limit = 512MB",
-        "set global tidb_server_memory_limit_sess_min_size = 128",
         "use test",
         "create table t(a int)",
         "insert into t select 1",
@@ -269,26 +294,17 @@ fn TestGlobalMemoryControlForAnalyze() {
     tk.MustExec("analyze table t with 1.0 samplerate", Vec::new());
 
     // 将实例限制压到极低，Consume 后应成为 Top1 并被 ServerMemoryLimitHandle 取消。
-    let _guard = GlobalMemoryStateGuard::capture();
-    _guard.use_legacy_top1_tracker();
-    ServerMemoryLimitSessMinSize.Store(128);
     ServerMemoryLimit.Store(1);
 
-    let tracker = new_session_tracker(1);
+    let tracker = memory.track_analyze();
     let manager = Arc::new(TestSessionManager::default());
     manager.insert(ProcessInfo {
         ID: 1,
         Time: SystemTime::now(),
         Info: "analyze table t with 1.0 samplerate".into(),
-        MemTracker: Some(Arc::clone(&tracker)),
+        MemTracker: Some(Arc::clone(tracker)),
         ..ProcessInfo::default()
     });
-    tracker.Consume(300 << 20);
-    assert_eq!(
-        MemUsageTop1Tracker.load(Ordering::SeqCst),
-        Arc::as_ptr(&tracker) as *mut Tracker
-    );
-
     let (exit_tx, exit_rx) = mpsc::channel();
     let handle = NewServerMemoryLimitHandle(exit_rx);
     handle.SetSessionManager(manager);
@@ -331,11 +347,11 @@ fn TestGlobalMemoryControlForAnalyze() {
 /// 覆盖 prepare/execute analyze 在实例内存限制下的 SQL fixture。
 #[test]
 fn TestGlobalMemoryControlForPrepareAnalyze() {
+    let memory = GlobalMemoryStateGuard::new();
     for sql in [
         "set global tidb_mem_oom_action = 'cancel'",
         "set global tidb_mem_quota_query = 209715200 ",
         "set global tidb_server_memory_limit = 5GB",
-        "set global tidb_server_memory_limit_sess_min_size = 128",
         "prepare stmt from 'analyze table t with 1.0 samplerate';",
         "execute stmt;",
         "set global tidb_server_memory_limit = 512MB",
@@ -353,12 +369,14 @@ fn TestGlobalMemoryControlForPrepareAnalyze() {
     tk.MustExec("execute stmt", Vec::new());
     assert!(INSTANCE_MEMORY_CANCEL_MESSAGE.contains("tidb-server instance"));
     assert_eq!(FP_READ_MEM_STATS.contains("ReadMemStats"), true);
+    memory.track_analyze();
 }
 
 /// 对应 Go `TestGlobalMemoryControlForAutoAnalyze`。
 /// AutoAnalyze：后台按修改比例自动触发的统计信息收集。
 #[test]
 fn TestGlobalMemoryControlForAutoAnalyze() {
+    let memory = GlobalMemoryStateGuard::new();
     for sql in [
         "select @@global.tidb_mem_oom_action",
         "set global tidb_auto_analyze_ratio = 0.001",
@@ -394,6 +412,7 @@ fn TestGlobalMemoryControlForAutoAnalyze() {
         0
     );
     assert!(INSTANCE_MEMORY_CANCEL_MESSAGE.contains("most memory"));
+    memory.track_analyze();
 }
 
 /// 对应 Go `TestMemQuotaAnalyze`（分区表 fixture）。
