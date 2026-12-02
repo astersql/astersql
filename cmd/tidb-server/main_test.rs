@@ -1133,28 +1133,34 @@ fn diagnostic_mode_cli_parses_default_and_explicit_values() {
 #[test]
 fn diagnostic_mode_reopens_real_metadata_and_restricts_workers_and_sql() {
     const CHILD: &str = "ASTERSQL_DIAGNOSTIC_STARTUP_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let Some(store_path) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "main_test::diagnostic_mode_reopens_real_metadata_and_restricts_workers_and_sql",
-                "--nocapture",
             ])
-            .env(CHILD, "1")
-            .output()
+            .env(CHILD, dir.path())
+            .spawn()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "diagnostic startup child: {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("timed out waiting for diagnostic startup and shutdown");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
     use astersql_session::runtime::{CanonicalSessionFactory, ConcreteSession};
     use astersql_session::testutil::TestSession;
-    let dir = tempfile::tempdir().unwrap();
-    let normal = CanonicalSessionFactory::from_local_store(dir.path()).unwrap();
+    let store_path = std::path::PathBuf::from(store_path);
+    let normal = CanonicalSessionFactory::from_local_store(&store_path).unwrap();
     let session = ConcreteSession::new(Arc::clone(normal.domain()));
     session
         .execute("create table test.diagnostic_restart (a int)")
@@ -1165,7 +1171,7 @@ fn diagnostic_mode_reopens_real_metadata_and_restricts_workers_and_sql() {
     normal.domain().close();
     drop(session);
     drop(normal);
-    let wal = dir.path().join("canonical-kv.wal");
+    let wal = store_path.join("canonical-kv.wal");
     let before = std::fs::read(&wal).unwrap();
     // The public CLI path must initialize mode before any Domain is created.
     assert_eq!(
@@ -1189,11 +1195,8 @@ fn diagnostic_mode_reopens_real_metadata_and_restricts_workers_and_sql() {
     );
     legacy_domain.Close();
     storage.Close().unwrap();
-    let diagnostic = CanonicalSessionFactory::from_local_store(dir.path()).unwrap();
-    assert_eq!(
-        diagnostic.domain().background_worker_names(),
-        vec!["schema-reload"]
-    );
+    let diagnostic = CanonicalSessionFactory::from_local_store(&store_path).unwrap();
+    assert_diagnostic_stats_before_profiling(diagnostic.domain());
     assert!(
         diagnostic
             .domain()
@@ -1227,6 +1230,76 @@ fn diagnostic_mode_reopens_real_metadata_and_restricts_workers_and_sql() {
         std::fs::read(wal).unwrap(),
         before,
         "diagnostic startup and queries must not write storage"
+    );
+}
+
+fn assert_diagnostic_stats_before_profiling(domain: &Arc<astersql_domain::Domain>) {
+    use astersql_server::runtime::{
+        CanonicalConnectionDomain, CanonicalServerDomain, CanonicalServerDriver,
+    };
+    use astersql_server::server::{Server, ServerConfig, StatusConfig};
+
+    let server = Server::new(
+        ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            status: StatusConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                report_status: true,
+                ..StatusConfig::default()
+            },
+            ..ServerConfig::default()
+        },
+        Arc::new(CanonicalServerDriver),
+    )
+    .unwrap();
+    server
+        .set_connection_runtime(
+            Arc::new(ConcreteSessionDriver::from_initialized_domain(
+                Arc::clone(domain),
+                BootstrapAuthMode::InsecureRootOnly,
+            )),
+            Arc::new(CanonicalConnectionDomain::new(Arc::clone(domain))),
+        )
+        .unwrap();
+    server
+        .run(Arc::new(CanonicalServerDomain::new(Arc::clone(domain))))
+        .unwrap();
+    assert!(server.listener_addr().is_some());
+    // Sample readiness without waiting on the loader's stats handle.
+    assert!(
+        domain
+            .stats_handle()
+            .try_lock()
+            .is_ok_and(|stats| stats.init_stats_done),
+        "initial stats load still running after the listener started"
+    );
+    assert_eq!(domain.background_worker_names(), vec!["schema-reload"]);
+    assert_eq!(server.status_server_addr(), None);
+
+    let mut status = TcpStream::connect_timeout(
+        &server.status_listener_addr().unwrap(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    status
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    status
+        .write_all(
+            b"GET /debug/pprof/goroutine HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let mut response = String::new();
+    status.read_to_string(&mut response).unwrap();
+    server.close();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(
+        response
+            .split_once("\r\n\r\n")
+            .is_some_and(|(_, body)| !body.is_empty()),
+        "{response}"
     );
 }
 
