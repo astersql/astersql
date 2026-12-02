@@ -38,14 +38,14 @@ fn mpp_manager_reports_missing_coordinator_with_request_version() {
 
     // 任意未登记的 query_ts/local_query_id 组合都应走“协调器不存在”分支。
     let response = manager.report_status(&ReportTaskStatusRequest {
-        meta: ReportTaskMeta {
+        meta: Some(ReportTaskMeta {
             query_ts: 42,
             local_query_id: 7,
             server_id: 3,
             gather_id: 11,
             task_id: 9,
             mpp_version: 2,
-        },
+        }),
         data: vec![1, 2, 3],
     });
     let error = response.error.expect("unknown MPP query must be rejected");

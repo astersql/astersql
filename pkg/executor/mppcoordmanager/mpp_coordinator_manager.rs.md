@@ -11,8 +11,8 @@
   查询轮次或恢复轮次互相覆盖。
 - `register`/`unregister` 实施唯一性约束和登记生命周期；重复键会返回包含四段 ID 的
   `CoordinatorError`。
-- `report_status` 从请求元数据重建键，短暂持锁取得 `Arc` 后释放管理器锁，再调用协调器代码；
-  未找到或协调器返回错误时，把请求的 `mpp_version` 原样带入 `MppError`。
+- `report_status` 在查找协调器前拒绝缺少任务元数据的请求。有元数据时从中重建键，短暂持锁取得
+  `Arc` 后调用协调器。未找到或协调器返回错误时，把请求的 `mpp_version` 原样带入 `MppError`。
 - `run` 启动唯一的后台检测线程。线程按 `detect_frequency` 扫描，只删除同时满足“查询时间超过
   最大寿命”和 `MppCoordinator::is_closed()` 的条目，避免仍持续产出数据的长查询被时间条件单独误删。
 - `init_server_address`/`server_address` 保存本节点能否提供 MPP 服务及其地址；
@@ -56,9 +56,9 @@
    且协调器已关闭才加入删除列表；删除完成后释放锁，再累计 `overtime`。
 5. MPP 执行侧预期通过 `register` 放入协调器。该方法在状态锁内拒绝重复键、插入 `Arc`，
    并增加 `total_registered` 与 `active`。当前生产 Rust 执行器尚未适配到这个注册入口。
-6. TiFlash 状态上报预期进入 `report_status`：从 `request.meta` 构造完整键，在锁内克隆
-   `Arc`，随后无锁调用 `MppCoordinator::report_status`。成功返回空响应；查找失败或回调失败
-   返回带协议版本的错误响应。当前 RPC 生产路径通过另一个注入 trait 转发，尚未直接调用此函数。
+6. `report_status` 先检查 `request.meta`，缺失时直接返回错误。有元数据时用其中的查询和 gather ID
+   构造完整键，在锁内克隆 `Arc`，随后无锁调用 `MppCoordinator::report_status`。成功返回空响应。
+   查找失败或回调失败返回带协议版本的错误响应。RPC 模块通过其自身的注入 trait 转发。
 7. 正常查询结束时 `unregister` 删除键；只有确实删除了条目才减少 `active`。`stop` 取出停止端
    和句柄、发送停止信号并 `join`；`Drop` 再调用 `stop`，所以显式停止后析构仍安全。
 
@@ -76,6 +76,9 @@
 指标也是原子值：成功注册同时增加总量和活跃量，显式注销只在键存在时减少活跃量，超时清理只增加
 `overtime`。后一点与 Go 实现相同，但意味着 `active` 并不因超时删除而下降；使用该值做实时表大小
 判断前应意识到它并非始终等于 `coordinator_count()`。
+
+`ReportTaskStatusRequest::meta` 使用 `Option<ReportTaskMeta>` 表示字段是否存在。默认请求的
+元数据为 `None`。`Some(ReportTaskMeta::default())` 表示显式提供元数据，查询和 gather ID 均为 0。
 
 ## 依赖与调用关系
 
@@ -101,6 +104,8 @@ crate 清单中唯一必选业务依赖是 `astersql-store-copr`，本文件用�
 ## 错误处理与边界
 
 - 重复注册返回 `Err(CoordinatorError)`，不会覆盖原 `Arc`，也不会改变任何指标。
+- 缺少任务元数据时，`report_status` 在访问注册表前返回 `"missing task metadata"`，错误协议版本为 0。
+  显式提供全零元数据时，按零值键查找协调器。
 - 找不到协调器是预期竞态：查询可能已先注销。`report_status` 返回
   `"MppCoordinator not exists"`，并保留请求 `mpp_version`，不 panic。
 - 协调器回调失败会把 `CoordinatorError` 文本放入响应；Rust 版当前不记录 Go 版的 warning 日志。
@@ -134,6 +139,8 @@ Acquire/Release 或 AcqRel 排序，适合作为并发快照，但多个指标�
 - Go `kv.MPPQueryID`、`kv.MppCoordinator` 和 kvproto 请求/响应在 Rust 目标文件中被本地
   `MppQueryId`、`MppCoordinator`、`ReportTaskStatusRequest/Response` 复刻，尚未与 Rust
   `astersql-kv`/RPC 类型统一。这是接口迁移差异，不应误认为零成本类型别名。
+- Go `ReportStatus` 在 `Meta == nil` 时提前返回 `"missing task metadata"`。Rust 对 `None` 采用
+  相同的检查顺序和错误响应，并保留显式零值元数据的查找行为。
 - Go 超时清理逐项增加 Prometheus overtime 指标并记录 error 日志；Rust 用原子计数批量增加，
   不记录被删除 ID。Go 上报回调失败记录 warning；Rust 只返回错误响应。
 - Rust 额外把 `run`、`stop` 做成可重复调用，并通过 `Drop` 自动停止；Go 的 `Run` 每次都会建立

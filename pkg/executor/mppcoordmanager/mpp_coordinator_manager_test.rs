@@ -21,8 +21,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use astersql_store_copr::TiFlashReadTimeoutUltraLong;
 
 use crate::{
-    CoordinatorUniqueID, InstanceMPPCoordinatorManager, MppCoordinator, MppQueryId,
-    ReportTaskStatusRequest, detectFrequency,
+    CoordinatorUniqueID, InstanceMPPCoordinatorManager, MppCoordinator, MppCoordinatorManager,
+    MppQueryId, ReportTaskMeta, ReportTaskStatusRequest, detectFrequency,
 };
 
 /// 空闲协调器：`is_closed` 恒为 true，便于测试过期删除路径。
@@ -70,6 +70,62 @@ impl MppCoordinator for IdleCoordinator {
     fn is_closed(&self) -> bool {
         true
     }
+}
+
+#[test]
+fn test_report_status() {
+    let manager = MppCoordinatorManager::default();
+    manager
+        .register(CoordinatorUniqueID::default(), Arc::new(IdleCoordinator))
+        .expect("register coordinator with zero IDs");
+
+    let empty_request = ReportTaskStatusRequest::default();
+    assert!(empty_request.meta.is_none());
+    let error = manager
+        .report_status(&empty_request)
+        .error
+        .expect("missing task metadata must be rejected even when zero IDs are registered");
+    assert_eq!(error.message, "missing task metadata");
+    assert_eq!(error.mpp_version, 0);
+
+    let zero_request = ReportTaskStatusRequest {
+        meta: Some(ReportTaskMeta::default()),
+        ..ReportTaskStatusRequest::default()
+    };
+    assert!(manager.report_status(&zero_request).error.is_none());
+
+    let meta = ReportTaskMeta {
+        query_ts: 1,
+        local_query_id: 2,
+        server_id: 3,
+        gather_id: 4,
+        mpp_version: 3,
+        ..ReportTaskMeta::default()
+    };
+    let coord_id = CoordinatorUniqueID {
+        mpp_query_id: MppQueryId {
+            query_ts: meta.query_ts,
+            local_query_id: meta.local_query_id,
+            server_id: meta.server_id,
+        },
+        gather_id: meta.gather_id,
+    };
+    let mpp_version = meta.mpp_version;
+    let request = ReportTaskStatusRequest {
+        meta: Some(meta),
+        ..ReportTaskStatusRequest::default()
+    };
+    let error = manager
+        .report_status(&request)
+        .error
+        .expect("unregistered coordinator must be rejected");
+    assert_eq!(error.message, "MppCoordinator not exists");
+    assert_eq!(error.mpp_version, mpp_version);
+
+    manager
+        .register(coord_id, Arc::new(IdleCoordinator))
+        .expect("register coordinator with nonzero IDs");
+    assert!(manager.report_status(&request).error.is_none());
 }
 
 /// 注册多个不同 query_ts 的协调器，断言超时检测只删掉过期项。

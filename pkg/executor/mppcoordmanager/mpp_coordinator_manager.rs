@@ -59,7 +59,7 @@ pub struct ReportTaskMeta {
 /// TiFlash → TiDB 的任务状态上报请求。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ReportTaskStatusRequest {
-    pub meta: ReportTaskMeta,
+    pub meta: Option<ReportTaskMeta>,
     pub data: Vec<u8>,
 }
 
@@ -351,15 +351,23 @@ impl MppCoordinatorManager {
             .len()
     }
 
-    /// 按 meta 中的查询/gather 定位协调器并转发状态上报。
+    /// 校验任务元数据，再按查询/gather 定位协调器并转发状态上报。
     pub fn report_status(&self, request: &ReportTaskStatusRequest) -> ReportTaskStatusResponse {
+        let Some(meta) = &request.meta else {
+            return ReportTaskStatusResponse {
+                error: Some(MppError {
+                    mpp_version: 0,
+                    message: "missing task metadata".to_owned(),
+                }),
+            };
+        };
         let id = CoordinatorUniqueId {
             mpp_query_id: MppQueryId {
-                query_ts: request.meta.query_ts,
-                local_query_id: request.meta.local_query_id,
-                server_id: request.meta.server_id,
+                query_ts: meta.query_ts,
+                local_query_id: meta.local_query_id,
+                server_id: meta.server_id,
             },
-            gather_id: request.meta.gather_id,
+            gather_id: meta.gather_id,
         };
         // Clone the Arc under the manager lock, then invoke user coordinator code
         // without the lock exactly as the Go implementation requires.
@@ -373,7 +381,7 @@ impl MppCoordinatorManager {
         let Some(coordinator) = coordinator else {
             return ReportTaskStatusResponse {
                 error: Some(MppError {
-                    mpp_version: request.meta.mpp_version,
+                    mpp_version: meta.mpp_version,
                     message: "MppCoordinator not exists".to_owned(),
                 }),
             };
@@ -382,7 +390,7 @@ impl MppCoordinatorManager {
             Ok(()) => ReportTaskStatusResponse::default(),
             Err(error) => ReportTaskStatusResponse {
                 error: Some(MppError {
-                    mpp_version: request.meta.mpp_version,
+                    mpp_version: meta.mpp_version,
                     message: error.to_string(),
                 }),
             },
