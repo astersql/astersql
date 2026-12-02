@@ -83,7 +83,7 @@
 // pub struct FieldType; pub struct Statement; pub struct Snapshot; pub struct IndexColumn{pub name:String,pub offset:usize,pub length:i32} pub struct IndexInfo{pub name:String,pub columns:Vec<IndexColumn>,pub state:i32,pub index_type:i32} const StatePublic:i32=1; const IndexTypeHypo:i32=2; const UNSPECIFIED_LENGTH:i32=-1;
 // pub enum Error{Message(String)} fn is_mem_db(_: &str)->bool{false} fn is_system_db(_: &str)->bool{false} fn ParseOneSQL(_: &str)->Result<Statement,Error>{Ok(Statement)} fn GetStatsHandle(_: &SessionContext)->Stats{Stats} pub struct Stats; impl Stats{fn physical_table_stats(&self,_:u64)->TableStats{TableStats}} pub struct TableStats{realtime_count:u64} impl TableStats{fn column_by_name(&self,_:&str)->Option<StatColumn>{None}} pub struct StatColumn{total_size:u64}
 // */
-use crate::model::{Column, Index};
+use crate::model::{Column, Index, Query};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -125,6 +125,14 @@ pub trait Optimizer {
     ) -> Result<f64, String>;
     /// 在假设索引集合下计算 SQL 的执行计划代价。
     fn query_plan_cost(&self, sql: &str, hypothetical_indexes: &[Index]) -> Result<f64, String>;
+
+    fn workload_query_plan_cost(
+        &self,
+        query: &Query,
+        hypothetical_indexes: &[Index],
+    ) -> Result<f64, String> {
+        self.query_plan_cost(&query.text, hypothetical_indexes)
+    }
 }
 
 /// 内存中的表元数据：列类型、已有索引、行数与列总大小统计。

@@ -225,6 +225,24 @@ fn callEvalSubqueryFirstRow(
     info_schema: &dyn infoschema::InfoSchema,
     plan_context: &dyn base::PlanContext,
 ) -> Result<Option<Vec<types::Datum>>, errors::Error> {
+    if plan_context
+        .GetSessionVars()
+        .GetSystemVar(vardef_dependency::TiDBOptFixControl)
+        .is_some_and(|controls| {
+            controls
+                .split(',')
+                .filter_map(|control| control.split_once(':'))
+                .filter(|(key, _)| key.trim() == "43817")
+                .next_back()
+                .is_some_and(|(_, value)| {
+                    value.trim() == "1" || value.trim().eq_ignore_ascii_case("on")
+                })
+        })
+    {
+        return Err(expression::errors::New(
+            "evaluate non-correlated sub-queries during optimization phase is not allowed by fix-control 43817",
+        ));
+    }
     eval_subquery_first_row(ctx, plan, info_schema, plan_context)
 }
 

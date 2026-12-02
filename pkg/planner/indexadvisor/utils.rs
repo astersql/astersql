@@ -410,7 +410,7 @@ pub fn filter_invalid_queries(
 ) -> Result<BTreeSet<Query>, String> {
     let mut result = BTreeSet::new();
     for query in queries {
-        match optimizer.query_plan_cost(&query.text, &[]) {
+        match optimizer.workload_query_plan_cost(&query, &[]) {
             Ok(_) => {
                 result.insert(query);
             }
@@ -512,7 +512,7 @@ pub fn evaluate_index_set_cost(
     let index_list = indexes.iter().cloned().collect::<Vec<_>>();
     let total = queries.iter().try_fold(0.0, |sum, query| {
         optimizer
-            .query_plan_cost(&query.text, &index_list)
+            .workload_query_plan_cost(query, &index_list)
             .map(|cost| sum + cost * query.frequency as f64)
     })?;
     let mut keys = index_list.iter().map(Index::key).collect::<Vec<_>>();

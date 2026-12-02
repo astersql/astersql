@@ -737,6 +737,37 @@ fn activeGlobal() -> Option<Arc<StmtSummary>> {
     }
 }
 
+/// Read projected history and the current window from the active persistent summary.
+pub fn ReadGlobalHistoryRows(
+    columns: &[crate::model::ColumnInfo],
+    earliest: i64,
+) -> std::result::Result<Option<Vec<Vec<crate::types::Datum>>>, crate::ReaderError> {
+    let Some(summary) = activeGlobal() else {
+        return Ok(None);
+    };
+    let time_ranges = vec![crate::StmtTimeRange {
+        Begin: earliest,
+        End: 0,
+    }];
+    let mut rows = crate::NewMemReader(
+        Some(summary.as_ref()),
+        columns,
+        "",
+        UTC,
+        None,
+        true,
+        None,
+        time_ranges.clone(),
+    )
+    .Rows();
+    let mut history = crate::NewHistoryReader(columns, "", UTC, None, true, None, time_ranges, 2)?;
+    while let Some(batch) = history.Rows()? {
+        rows.extend(batch);
+    }
+    history.Close()?;
+    Ok(Some(rows))
+}
+
 #[cfg(test)]
 pub(crate) fn installedForTest() -> Option<Arc<StmtSummary>> {
     global().read().unwrap().clone()

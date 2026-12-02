@@ -1624,6 +1624,11 @@ impl ConcreteSession {
                 statement_sql.unwrap_or_default().trim_end_matches(';')
             )));
         }
+        if let Some(recommend) = statement.as_any().downcast_ref::<ast::RecommendIndexStmt>()
+            && recommend.Action == ast::RecommendIndexActionReturn
+        {
+            return Ok(Some(self.recommend_index_result(recommend)));
+        }
         if statement.as_any().is::<ast::ShutdownStmt>() {
             // A direct consumer avoids constructing the unrelated generic SimpleBackend.
             if !astersql_config::get_global_config()

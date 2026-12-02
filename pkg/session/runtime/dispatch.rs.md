@@ -56,6 +56,8 @@
 
 Prepared 路径中，`execute_prepare` 只解析并验证单语句，然后保存 SQL、当前数据库和缓存元数据。`execute_prepared` 读取用户变量、校验 LIMIT 参数、绑定 marker，并依据全局 cache generation、catalog version、事务/脏表上下文、参数形状、partition pruning、NULL/负无符号比较、hint/binding 等因素决定复用或重建计划。满足严格条件的单表列投影/主键等值 SELECT 可进入 typed adapter；不满足或 encoder 不支持时安全回退普通执行。
 
+在诊断白名单和 SEM 检查之后，`RecommendIndexStmt` 的 RETURN RESULT 动作交给 `recommend_index_result`，通过惰性结果集读取推荐行及规划错误。
+
 ## 数据与状态
 
 主要可变数据位于 `ConcreteSession::state: RefCell<SessionState>`，本文件读写以下类别：当前数据库、事务与 stale-read 时间戳、prepared 映射及计划缓存标志、用户变量、binding 观察、warning、DML report、协议状态、最后查询/计划/副本读请求、临时表和事务写集合。`RefCell` 表明这些操作依赖会话线程所有权，不提供跨线程共享的内部可变性。

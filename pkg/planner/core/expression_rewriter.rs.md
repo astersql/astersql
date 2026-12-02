@@ -70,6 +70,8 @@ RustCodeGraph 的直接调用证据显示：`rewriteInsertOnDuplicateUpdate` 由
 
 FTS 明确拒绝非字符串列、非常量/非字符串搜索值、LIKE 回退不支持的 tokenizer 语法和无法安全下推的 modifier；只有替代计划确定会丢弃第一回合时，才暂时容许不可下推 modifier 生成原生节点。列解析与 Hint 冲突会生成 TiDB 兼容错误或 warning，而不是静默降级。
 
+在规划期间需要立即求值非相关子查询时，`callEvalSubqueryFirstRow` 读取当前计划上下文的 `tidb_opt_fix_control`。启用 `43817` 时在调用求值器之前返回 Go 对应错误。
+
 ## 并发与资源生命周期
 
 整个 rewriter 是单次、同步、栈上使用的可变访问器，没有线程、异步任务或通道。`PlanBuilderPtr` 是本文件最敏感的生命周期点：它用 `unsafe` 解引用由调用者 `&mut PlanBuilder` 创建的裸指针；安全性依赖“rewriter 不逃逸本次同步调用且同一时刻只有一个可变访问路径”。任何把 rewriter 保存、跨线程发送或在回调中重入 builder 的修改都会破坏该前提。

@@ -191,6 +191,9 @@ fn graceful_index_name_uses_go_fallback_sequence() {
         &["a".into(), "b".into()],
     )
     .unwrap();
+    let unicode_column = "表".repeat(21);
+    let utf8_name = graceful_index_name(&optimizer, "test", "t", &[unicode_column]).unwrap();
+    assert_eq!(utf8_name, format!("idx_{}", "表".repeat(20)));
     assert_eq!(name, "idx_a");
     let _ = BTreeSet::<Index>::new();
 }

@@ -41,6 +41,26 @@ pub struct RecommendIndexResult {
     pub top_impacted_queries_json: String,
 }
 
+impl RecommendIndexResult {
+    pub fn into_row(self) -> [String; 8] {
+        let columns = self.index_columns.join(",");
+        let statement = format!(
+            "CREATE INDEX {} ON {}({});",
+            self.index_name, self.table, columns
+        );
+        [
+            self.database,
+            self.table,
+            self.index_name,
+            columns,
+            self.index_size,
+            self.reason,
+            self.top_impacted_queries_json,
+            statement,
+        ]
+    }
+}
+
 /// 索引顾问能力边界：选项读写、基于 SQL 列表给出推荐、错误工厂。
 pub trait IndexAdvisor {
     type Context;
@@ -122,22 +142,9 @@ impl<A: IndexAdvisor> RecommendIndexExec<A> {
             self.advisor
                 .advise_indexes(ctx, &mut self.context, sqls, &self.options, persist);
         for recommendation in results {
-            let columns = recommendation.index_columns.join(",");
-            req.AppendString(0, &recommendation.database);
-            req.AppendString(1, &recommendation.table);
-            req.AppendString(2, &recommendation.index_name);
-            req.AppendString(3, &columns);
-            req.AppendString(4, &recommendation.index_size);
-            req.AppendString(5, &recommendation.reason);
-            req.AppendString(6, &recommendation.top_impacted_queries_json);
-            // 第 8 列给出可直接执行的 CREATE INDEX 语句。
-            req.AppendString(
-                7,
-                &format!(
-                    "CREATE INDEX {} ON {}({});",
-                    recommendation.index_name, recommendation.table, columns
-                ),
-            );
+            for (column, value) in recommendation.into_row().iter().enumerate() {
+                req.AppendString(column, value);
+            }
         }
         result
     }

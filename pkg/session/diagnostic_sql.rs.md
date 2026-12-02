@@ -48,7 +48,7 @@ SELECT、集合语句和集合列表进入/离开时 push/pop scope。递归 CTE
 
 ## 与 Go 版本的对应关系
 
-Go 用 ast.Walk、MetaOnlyInfoSchema 与 map。Rust 用 accept/Visitor、embedded hooks 和注入的 is_view 闭包。两端在白名单中完整解析推荐查询，并检查每个 SELECT 子块。Go 通过 fix-control `43817` 禁止优化期间求值非相关子查询，`RETURN RESULT` 通过结果集返回建议且不持久化。Rust 的会话已接入白名单，仍缺少索引顾问执行接线和 `43817` 的规划保护。通过白名单的推荐语句当前会在 SQL 分发阶段报错。
+Go 用 ast.Walk、MetaOnlyInfoSchema 与 map。Rust 用 accept/Visitor、embedded hooks 和注入的 is_view 闭包。两端在白名单中完整解析推荐查询，并检查每个 SELECT 子块。Go 通过 fix-control `43817` 禁止优化期间求值非相关子查询，`RETURN RESULT` 通过结果集返回建议且不持久化。Rust 会话通过白名单后创建推荐结果集。读取结果时，顾问在独立的规划上下文启用 `43817`，并返回推荐或规划错误。
 
 ## 扩展指南
 

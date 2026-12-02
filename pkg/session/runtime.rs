@@ -83,6 +83,7 @@ mod mview_refresh_test;
 mod mview_source;
 pub use import_file::{ImportFileSubtask, ImportFileTask};
 mod canonical_table_reader;
+mod index_advisor;
 mod paging;
 mod planning;
 mod query;

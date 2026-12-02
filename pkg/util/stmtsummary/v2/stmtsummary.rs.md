@@ -42,6 +42,8 @@
 
 轮转线程每秒获得一次 tick，并以最多 100 毫秒的接收等待检查停止标志。`rotateWindow` 仅在 `elapsed > RefreshInterval` 时替换窗口；锁外持久化旧快照。`Close` 以原子交换保证幂等，先阻止新写入并停止、join 后台线程，再替换当前窗口、持久化非空记录并 `sync`。`Drop` 仅停止和 join 线程，不执行当前窗口持久化，因此需要持久保证的调用方应显式 `Close`。
 
+`ReadGlobalHistoryRows` 为索引顾问读取指定时间的当前窗口和持久化历史投影。全局持久化摘要未启用时返回空选项，由调用方选择 v1 读取器。
+
 ## 数据与状态
 
 运行时选项使用原子变量，布尔值和整数读取采用 Acquire、写入采用 Release；`closed` 的首次关闭使用 AcqRel。结构性状态由两层锁保护：`StmtSummaryInner.window` 的 `Mutex<stmtWindow>` 保护当前窗口、LRU 成员和顺序、驱逐聚合；每个 `LockedRecord = Arc<Mutex<StmtRecord>>` 保护单条记录的可变统计字段。代码遵循先窗口锁、再记录锁的顺序，`Add` 在确定记录后释放窗口锁才合并，以缩短全局临界区。

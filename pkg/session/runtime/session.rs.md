@@ -91,6 +91,8 @@ RustCodeGraph 对 `BootstrapCanonicalDomain` 给出的直接上游是 `Canonical
 
 MDL 生命周期以事务为界：首次真实表访问调用 `TransactionMDL::begin_table`，核对最新 schema 后 `finish_table`；表消失、非 public 或身份冲突时移除锁。局部临时表、全局临时表、stale/snapshot read 和 restricted SQL有不同跳过规则，扩展这里时不能把所有表统一处理。
 
+`ConcreteRecordSet::from_deferred_rows` 让一次性读取闭包在首次 `next_row` 时生成行。关闭时释放未运行的闭包，读取错误会关闭结果集。进入可跨线程的测试接口前，先在会话线程上读取惰性结果。
+
 ## 与 Go 版本的对应关系
 
 新增内部 collector 与 MV 扫描计数状态，随 canonical session 创建；嵌套维护 guard 保留已有 collector 身份，计数由固定快照的真实 KV 迭代器更新。

@@ -70,6 +70,8 @@ DDL 状态由单个 `Mutex<RuntimeDdlJobs>` 和 `Condvar` 保护。`runtime_ddl_
 
 主要下游 crate 是 `astersql-domain`（Domain/InfoSchema/SQLKiller）、`astersql-kv`（Request/Key/Storage）、parser/AST/MySQL mode、planner core/cache/rule、executor、statistics、sessionctx variables、memory arbitrator、trace event、meta model、DDL 和 bindinfo。外部依赖 `chrono`/`chrono-tz` 用于时间转换。`Cargo.toml` 的 `nextgen` feature 传递给 deploymode/kerneltype；本文件在运行时以 `is_nextgen` 与 SEM 开关控制导入 URI行为，而不是通过本文件级 `cfg(feature)` 删除代码。
 
+`runtime/index_advisor.rs` 提供 RETURN RESULT 的目录、规划及结果集适配，供 SQL 分发调用。
+
 ## 错误处理与边界
 
 公开和内部可恢复失败统一为 `SessionError`/`SessionResult`。`session_error` 增加操作上下文，`session_kv_error` 保留 shared source；parser 错误固定为 MySQL 1064 风格，read-only 使用 planner 的 `ErrSQLInReadOnlyMode`，duplicate primary key 使用 `[kv:1062]` 风格。调用者再负责语句回滚、warning/statement context 和协议编码。

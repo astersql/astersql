@@ -2083,6 +2083,8 @@ impl ConcreteSession {
 }
 
 /// Concrete result metadata and buffered rows, or an owned session-thread SRF iterator.
+type DeferredRows = Box<dyn FnOnce() -> SessionResult<Vec<Vec<String>>>>;
+
 pub struct ConcreteRecordSet {
     pub(super) columns: Vec<String>,
     pub(super) result_fields: Vec<Option<ConcreteResultField>>,
@@ -2090,6 +2092,7 @@ pub struct ConcreteRecordSet {
     pub(super) closed: bool,
     store_read: Option<Arc<SQLKiller>>,
     pub(super) srf: Option<Box<super::source::PgSrfRows>>,
+    deferred_rows: Option<DeferredRows>,
 }
 impl ConcreteRecordSet {
     /// Compatibility entrypoint for the original record-set column contract.
@@ -2106,6 +2109,14 @@ impl ConcreteRecordSet {
     }
     pub(super) fn new(columns: Vec<String>, rows: Vec<Vec<String>>) -> Self {
         Self::from_buffered(BufferedRecordSet::new(columns, rows))
+    }
+    pub(super) fn from_deferred_rows(
+        columns: Vec<String>,
+        load: impl FnOnce() -> SessionResult<Vec<Vec<String>>> + 'static,
+    ) -> Self {
+        let mut result = Self::new(columns, Vec::new());
+        result.deferred_rows = Some(Box::new(load));
+        result
     }
     pub(super) fn new_with_fields(
         columns: Vec<String>,
@@ -2126,6 +2137,7 @@ impl ConcreteRecordSet {
         self.rows.truncate(count);
         if count == 0 {
             self.srf = None;
+            self.deferred_rows = None;
         }
         if let Some(srf) = self.srf.as_mut() {
             srf.truncate(count);
@@ -2162,12 +2174,22 @@ impl ConcreteRecordSet {
                 return Err(error);
             }
         }
+        if let Some(load) = self.deferred_rows.take() {
+            match load() {
+                Ok(rows) => self.rows = rows.into(),
+                Err(error) => {
+                    self.close()?;
+                    return Err(error);
+                }
+            }
+        }
         Ok(self.rows.pop_front())
     }
     /// Release all owned rows and iterators; subsequent reads fail.
     pub fn close(&mut self) -> SessionResult {
         self.srf = None;
         self.store_read = None;
+        self.deferred_rows = None;
         self.rows.clear();
         self.closed = true;
         Ok(())
@@ -2180,6 +2202,7 @@ impl ConcreteRecordSet {
             closed: buffered.closed,
             store_read: buffered.store_read,
             srf: None,
+            deferred_rows: None,
         }
     }
     /// Read-only text-protocol column names.
@@ -2195,7 +2218,7 @@ impl ConcreteRecordSet {
     pub fn into_test_record_set(mut self) -> SessionResult<Box<dyn TestRecordSet>> {
         // TestSession historically returns evaluated, Send buffers. Preserve that
         // contract without marking session-bound AST/executor state as Send.
-        if self.has_live_srf() {
+        if self.has_live_srf() || self.deferred_rows.is_some() {
             let mut rows = VecDeque::new();
             while let Some(row) = self.next_row()? {
                 rows.push_back(row);

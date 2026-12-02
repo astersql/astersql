@@ -44,6 +44,8 @@ SQL 入口与指纹：`parse_one_sql` 做最低限度的语句检查；`normaliz
 
 独立的 SELECT、ORDER BY、DNF 收集函数没有出现在当前生产主链中，但与 Go 包公开辅助函数对应，并由 `utils_test.rs` 直接验证。
 
+查询验证和频率加权代价都将完整 `Query` 交给优化器，保留 SQL 所属的默认库，供真实计划解析未限定表名。
+
 ## 数据与状态
 
 本文件自身不保存全局或可变共享状态。输入输出主要是 `model.rs` 中的值类型：`Query` 携带 SQL、默认 schema 和频次，`Column` 以 `schema.table.column` 标识实体列，`Index` 保存有序索引列，`IndexSetCost` 保存加权代价、总列数和平局键。
@@ -90,7 +92,7 @@ SQL 入口与指纹：`parse_one_sql` 做最低限度的语句检查；`normaliz
 - `restore_schema_name` ↔ `RestoreSchemaName`，但 Go 使用 `RestoreWithDefaultDB` 对 AST 恢复，Rust 只改写识别到的表 token。
 - 候选列提取对应 `CollectIndexableColumnsForQuerySet`/`CollectIndexableColumnsFromQuery`。Go 通过 AST 精确访问 Group/Order/Between/In/比较表达式，Rust 通过 token 邻接近似；两边都借助 optimizer 消歧，并在元数据查询失败时继续其他候选。
 
-Rust 文件没有移植 Go 文件末尾的 `exec` SQL 执行资源管理逻辑；当前 Rust indexadvisor 通过 `Optimizer` 抽象和内存实现工作。
+Rust 文件没有移植 Go 文件末尾的 `exec` SQL 执行资源管理逻辑；运行时通过会话的 `Optimizer` 实现读取目录和计算计划代价，测试也可使用内存实现。
 
 ## 扩展指南
 

@@ -53,7 +53,7 @@
 
 ## 依赖与调用关系
 
-直接源码依赖很小：本文件只导入 [`model.rs`](model.rs) 的 `Column`、`Index`，以及标准库的 `BTreeMap`、`Arc`。虽然 [`Cargo.toml`](Cargo.toml) 在 Windows 目标下列出了 domain、infoschema、sessionctx、parser、types 等 Go 移植所需 crate，当前可执行实现没有引用它们；这些依赖与文件顶部的注释草案表明生产 session 适配仍是预留方向，而不是当前调用链。
+直接源码依赖很小：本文件只导入 [`model.rs`](model.rs) 的 `Column`、`Index`，以及标准库的 `BTreeMap`、`Arc`。虽然 [`Cargo.toml`](Cargo.toml) 在 Windows 目标下列出了 domain、infoschema、sessionctx、parser、types 等 Go 移植所需 crate，当前可执行实现没有引用它们；会话目录和规划器适配位于 `pkg/session/runtime/index_advisor.rs`。
 
 已核对的上游调用边包括：
 
@@ -63,6 +63,8 @@
 - 独立测试和 SQL/TPC-H 场景测试构造 `InMemoryOptimizer`，将其转为 `&dyn Optimizer` 后驱动完整顾问流程。
 
 RustCodeGraph 能定位 `InMemoryOptimizer`、trait 方法和文件使用者，但当前索引未解析 trait-object 方法的具体 caller/callee 边；因此上述动态调用关系由 RustCodeGraph 的文件/符号结果与调用点搜索共同核验。
+
+会话的 `SessionAdvisorOptimizer` 实现本接口。它通过 `workload_query_plan_cost` 接收 SQL 及默认库，使用会话目录和统计构建真实计划。只接收 SQL 的既有实现沿用默认方法。
 
 ## 错误处理与边界
 

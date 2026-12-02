@@ -127,7 +127,8 @@ use crate::model::{ImpactedQuery, Index, IndexDetail, Query, Recommendation, Wor
 use crate::optimizer::Optimizer;
 use crate::options::AdvisorOptions;
 use crate::utils::{
-    collect_indexable_columns, filter_system_queries, normalize_digest, restore_schema_name,
+    collect_indexable_columns, filter_invalid_queries, filter_system_queries, normalize_digest,
+    restore_schema_name,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -162,6 +163,29 @@ pub fn advise_indexes_for_sql(
     if queries.is_empty() {
         return Ok(Vec::new());
     }
+    advise_query_set(optimizer, queries, options)
+}
+
+/// Run the advisor on executable SQL and preserve each query's default schema.
+pub fn advise_indexes_for_workload(
+    optimizer: &dyn Optimizer,
+    queries: BTreeSet<Query>,
+    options: &AdvisorOptions,
+    from_summary: bool,
+) -> Result<Vec<Recommendation>, String> {
+    let queries = filter_system_queries(queries, from_summary)?;
+    let queries = filter_invalid_queries(optimizer, queries, from_summary)?;
+    if queries.is_empty() {
+        return Err("empty query set after filtering invalid queries".to_owned());
+    }
+    advise_query_set(optimizer, queries, options)
+}
+
+fn advise_query_set(
+    optimizer: &dyn Optimizer,
+    queries: BTreeSet<Query>,
+    options: &AdvisorOptions,
+) -> Result<Vec<Recommendation>, String> {
     let mut columns = BTreeSet::new();
     for query in &queries {
         columns.extend(collect_indexable_columns(query, optimizer)?);
@@ -201,8 +225,8 @@ pub fn prepare_recommendations(
         let mut workload_before = 0.0;
         let mut workload_after = 0.0;
         for query in queries {
-            let mut old = optimizer.query_plan_cost(&query.text, &before_indexes)?;
-            let mut new = optimizer.query_plan_cost(&query.text, &after_indexes)?;
+            let mut old = optimizer.workload_query_plan_cost(query, &before_indexes)?;
+            let mut new = optimizer.workload_query_plan_cost(query, &after_indexes)?;
             if old == 0.0 {
                 old += 0.1;
                 new += 0.1;
@@ -266,7 +290,7 @@ fn workload_cost(
 ) -> Result<f64, String> {
     queries.iter().try_fold(0.0, |total, query| {
         optimizer
-            .query_plan_cost(&query.text, indexes)
+            .workload_query_plan_cost(query, indexes)
             .map(|cost| total + cost * query.frequency as f64)
     })
 }
@@ -315,9 +339,5 @@ fn index_name_exists(optimizer: &dyn Optimizer, schema: &str, table: &str, name:
 }
 
 fn truncate_index_name(name: &str) -> String {
-    let mut result = name.to_string();
-    if result.len() > 64 {
-        result.truncate(64);
-    }
-    result
+    name[..name.floor_char_boundary(64)].to_owned()
 }

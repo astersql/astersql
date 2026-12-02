@@ -27,6 +27,8 @@
 
 文件导入 parser AST 的四个动作常量，没有自定义模块级常量、枚举、条件编译项或本地 trait 实现。
 
+`RecommendIndexResult::into_row` 生成 Go 的八列返回形状。通用执行器和会话的 RETURN RESULT 入口共用该转换。
+
 ## 执行流程
 
 `Next` 的确定顺序如下：
@@ -55,7 +57,7 @@
 - 直接外部依赖：`astersql_util_chunk::Chunk`，来自 Cargo 依赖 `astersql-util-chunk = { path = "../util/chunk" }`。本文件使用其 `Reset` 与 `AppendString` 接口。
 - 标准库依赖：`std::collections::BTreeMap`，用于选项值与说明。
 - 抽象下游：`IndexAdvisor` 的六组方法。由于仓库内尚无 Rust 实现，无法把这些 trait 调用进一步追踪到 `astersql-planner-indexadvisor`；Cargo 虽声明该依赖，但本文件没有直接导入它。
-- Rust 上游：当前只验证到模块公开，没有生产调用者。RustCodeGraph 的调用图为空与 `rg` 的仓库搜索结果一致。
+- 会话的 RETURN RESULT 调用 `RecommendIndexResult::into_row`。通用执行器的动作分发仍通过 `IndexAdvisor` 接口。
 - Go 对照主链：`pkg/executor/builder.go::buildRecommendIndex` 从 `plannercore.RecommendIndexPlan` 构造 Go 执行器；执行框架调用 `pkg/executor/recommend_index.go::Next`；后者调用 `pkg/planner/indexadvisor` 的选项或推荐函数并写入 `chunk.Chunk`。
 
 索引实际推荐算法、SQL 解析、优化器代价计算及选项存储属于 `pkg/planner/indexadvisor`，不在本文件职责内。相关 Rust 算法测试证明顾问子系统的一部分能力，但不证明本执行器已接线。

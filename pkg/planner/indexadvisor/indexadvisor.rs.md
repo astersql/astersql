@@ -44,6 +44,8 @@
 9. workload 总旧代价为零时同样对新旧总值加 `0.1`。总改善率低于 `0.000001`，或没有任何达到单查询阈值的查询时，丢弃该索引。
 10. 用影响最大查询的规范化文本生成原因说明，组装 `Recommendation`。全部结果最后按 `(database, table, index_name)` 排序，保证稳定输出。
 
+`advise_indexes_for_workload` 接收保留原始 SQL 与默认库的工作负载。它过滤系统表和无表查询，再用真实规划代价验证查询。显式输入遇到规划错误直接返回，摘要模式跳过错误条目。随后沿用候选搜索与推荐明细流程。
+
 ## 数据与状态
 
 - 输入 workload 不会就地修改；`sqls`、`options` 和 `optimizer` 都以共享借用传入。
@@ -55,7 +57,7 @@
 
 ## 依赖与调用关系
 
-上游方面，`lib.rs` 公开本模块。RustCodeGraph 对 `indexadvisor.rs::advise_indexes_for_sql` 的调用轨迹只列出 `indexadvisor_sql_test.rs::recommend`、`index_advisor_for_multiple_tables_obeys_go_result_limit`、`indexadvisor_test.rs::specified_sqls_are_not_limited_by_statement_summary_max_query` 和 `indexadvisor_tpch_test.rs::check_tpch_group` 等测试调用；仓库文本搜索同样没有找到生产调用。因此不能把 Cargo 依赖声明解释为已经完成运行时接线。
+上游方面，`lib.rs` 公开本模块。RustCodeGraph 对 `indexadvisor.rs::advise_indexes_for_sql` 的调用轨迹只列出 `indexadvisor_sql_test.rs::recommend`、`index_advisor_for_multiple_tables_obeys_go_result_limit`、`indexadvisor_test.rs::specified_sqls_are_not_limited_by_statement_summary_max_query` 和 `indexadvisor_tpch_test.rs::check_tpch_group` 等测试调用；仓库文本搜索同样没有找到生产调用。会话通过新的 `advise_indexes_for_workload` 入口调用顾问。
 
 下游关系为：
 
@@ -77,7 +79,7 @@
 - 零代价通过给新旧代价同时加 `0.1` 避免 NaN；负代价没有专门拒绝逻辑。浮点 NaN 若从优化器进入，`total_cmp` 虽能排序，但收益比较会使相关项通常无法通过阈值。
 - 推荐保留阈值有两级：单查询至少 `0.0001`，整体 workload 至少 `0.000001`；即使整体受益，只要没有单条查询达到前一阈值也会丢弃。
 - `graceful_index_name` 在 32 个尝试（全列名、首列名、30 个后缀）都冲突后仍返回最后一个冲突名称；空列集合则只尝试 `idx_`。算法正常输出应含列，但公开函数本身未校验。
-- 64 的限制按 UTF-8 字节实现，非 ASCII 名称可能在截断时 panic。当前 Rust 活跃入口没有 Go `recover` 对应的 panic 边界。
+- 索引名限制为 64 字节，截断时保留完整 UTF-8 字符。
 
 ## 并发与资源生命周期
 
@@ -94,7 +96,7 @@
 主要差异如下：
 
 - Go 的公开 `AdviseIndexes` 接受 `context.Context`、`sessionctx.Context` 和 AST 选项；Rust 只接受已构造的 `Optimizer`、显式 SQL 和 `AdvisorOptions`。
-- Go 在未指定 SQL 时从 `information_schema.statements_summary_history` 加载 workload，并使用 `MaxNumQuery`；Rust 活跃实现没有摘要加载路径，显式 SQL 不受 `max_num_query` 限制。
+- Go 在未指定 SQL 时从 `information_schema.statements_summary_history` 加载 workload，并使用 `MaxNumQuery`；Rust 会话对摘要工作负载执行相同的数量限制。显式 SQL 不受 `max_num_query` 限制。
 - Go 入口执行 nil 检查、日志记录和 panic recover；Rust 无这些 session 级错误边界。
 - Go 会保存到 `mysql.index_advisor_results`，并在空结果时向 statement context 追加 warning；Rust 只返回内存结果。
 - Go 的 `prepareRecommendation` 保持算法集合的遍历顺序；Rust 最后按数据库、表、索引名排序，使输出确定但顺序不必与 Go 完全一致。

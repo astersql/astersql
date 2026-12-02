@@ -43,6 +43,8 @@
 
 `parse_duration` 先剥离可选正负号；精确文本 `0` 直接返回零。其余输入按“数字/可选小数 + 单位”循环解析并累计纳秒，支持连续片段，例如 `1h30m`。每段使用检查乘法和加法，累计值超过 `i64::MAX` 纳秒即失败；最终只有非零负值被拒绝。
 
+`fill_options_from_values` 接收已读取的选项映射，补全默认值并校验当前语句覆盖项。会话借助系统会话读取持久化选项，RETURN RESULT 的覆盖项只作用于当前推荐。
+
 ## 数据与状态
 
 - `AdvisorOptions` 是可克隆、可比较的值快照，不持有存储、会话或时钟句柄。零同时承担实际数值和“尚未设置”的哨兵：数量字段补齐后仍可能因持久化脏数据保持零；timeout 的显式零也会被 `fill_options` 当成待补值。
@@ -50,7 +52,7 @@
 - `OptionValue` 在校验时被按值克隆。合法数量值最终保存为十进制字符串；timeout 保留用户原始文本，而不是归一化成纳秒或统一单位。
 - `parse_duration` 以 `u128` 做中间运算，最终限制在 `i64::MAX` 纳秒并构造 `Duration::from_nanos`。小数单位换算使用整数除法，低于 1 纳秒的余数向下截断；测试中的 `0.0000000006s` 因此得到零。
 - `description`、`default_value` 返回静态字符串，不分配；所有默认值也与 `AdvisorOptions::default` 一致。
-- 当前 Rust 推荐算法读取 `max_num_indexes`、`max_index_width` 和 `timeout`；精确仓库检索未发现生产代码读取 `max_num_query`。该字段目前只被构造或补齐，Go 中限制 statement-summary workload 数量的生产语义尚未在本 Rust 调用链体现。
+- 当前 Rust 推荐算法读取 `max_num_indexes`、`max_index_width` 和 `timeout`；会话用 `max_num_query` 限制从语句摘要中选取的查询数。
 
 ## 依赖与调用关系
 
@@ -90,12 +92,12 @@ Rust 保留了以下核心语义：模块名和四个选项名、`5/3/1000/30s` 
 
 当前差异和迁移状态如下：
 
-- Go `SetOption`/`GetOptions` 通过 session context 和 `exec` 直接 UPSERT/查询 `mysql.tidb_kernel_options`；Rust 改为 `OptionStore` 抽象，仓库内尚无生产数据库实现的直接证据。
+- Go `SetOption`/`GetOptions` 通过 session context 和 `exec` 直接 UPSERT/查询 `mysql.tidb_kernel_options`；Rust 的 RETURN RESULT 会话入口通过系统会话读取该表，再将结果交给 `fill_options_from_values`。
 - Go 接收 `ast.RecommendIndexOption`/`ast.ValueExpr`；Rust 使用独立的 `(String, OptionValue)`，尚需 parser/executor 适配层。
 - Go `GetOptions` 同时返回值和描述两个 map；Rust `get_options` 只返回值，描述需由调用方另行调用 `description`。
 - Go `fillOption` 的 `Option` 定义在其他文件并使用 `int`/`time.Duration`；Rust 使用本文件的 `AdvisorOptions`、`usize` 和非负 `Duration`。
 - Rust duration 解析器覆盖测试中所需的 Go 风格常用语法，但不是对 Go `time.ParseDuration` 源码的逐字移植。任何新增单位、极值或舍入兼容要求都应先增加 Go/Rust 对照测试。
-- Go 的 `max_num_query` 会限制从 statement summary 取得的 workload；当前 Rust 生产检索只发现该字段的定义和测试构造，没有发现对应消费点。
+- Go 的 `max_num_query` 会限制从 statement summary 取得的 workload；Rust 的会话适配器将该值用于限制摘要工作负载。
 - Go 端 `options_test.go` 还以真实 SQL 覆盖 SET/SHOW/RUN 与 `tidb_kernel_options`；Rust `options_test.rs` 使用内存 store 验证本文件局部语义，不能替代数据库集成覆盖。
 
 ## 扩展指南

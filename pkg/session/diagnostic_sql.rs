@@ -86,7 +86,7 @@ fn diagnostic_recommend_index_allowed(statement: &ast::RecommendIndexStmt) -> bo
             .all(|statement| diagnostic_recommend_index_query_allowed(statement.as_ref()))
 }
 
-fn diagnostic_recommend_index_query_allowed(statement: &dyn ast::Node) -> bool {
+pub(crate) fn diagnostic_recommend_index_query_allowed(statement: &dyn ast::Node) -> bool {
     if let Some(select) = statement.as_any().downcast_ref::<ast::SelectStmt>() {
         if select.Kind != ast::SelectStmtKind::Select {
             return false;

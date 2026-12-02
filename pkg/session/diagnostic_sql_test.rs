@@ -141,6 +141,9 @@ fn TestDiagnosticSQLExecutionGuard() {
         "create table test.t1 (a int)",
         "create table test.t2 (a int)",
         "create table test.diagnostic_user_table (a int)",
+        astersql_meta_metadef::CreateIndexAdvisorResultsTable,
+        astersql_meta_metadef::CreateTiDBKernelOptionsTable,
+        "insert into mysql.tidb_kernel_options(module, name, value) values ('index_advisor', 'max_num_query', '5')",
         "create table mysql.user (user varchar(32))",
         "create view mysql.diagnostic_user_view as select * from test.t",
     ] {
@@ -265,6 +268,8 @@ fn TestDiagnosticSQLExecutionGuard() {
         assert_eq!(row[0], "test", "{sql}");
         assert_eq!(row[1], "diagnostic_user_table", "{sql}");
         assert_eq!(row[3], "a", "{sql}");
+        assert_eq!(row.len(), 8, "{sql}");
+        assert!(row[7].starts_with("CREATE INDEX "), "{sql}");
         while result_set
             .next_row()
             .unwrap_or_else(|error| panic!("read remaining recommendations for {sql}: {error}"))
@@ -272,6 +277,15 @@ fn TestDiagnosticSQLExecutionGuard() {
         {}
         result_set.close().expect("close recommendation result set");
     }
+
+    let mut invalid = session
+        .execute("recommend index return result for 'select * from diagnostic_user_table where a = 1' with max_num_index = 0")
+        .expect("option validation is done while fetching recommendations");
+    let error = invalid[0]
+        .next_row()
+        .expect_err("reject a zero index limit");
+    assert!(error.to_string().contains("max_num_index"), "{error}");
+    invalid[0].close().expect("close invalid option result set");
 
     let mut result_sets = session
         .execute("recommend index return result for 'select * from diagnostic_user_table where a = (select max(a) from diagnostic_user_table)'")
@@ -284,4 +298,62 @@ fn TestDiagnosticSQLExecutionGuard() {
     assert!(!error.contains("Running in read-only mode"), "{error}");
     assert!(error.contains("43817"), "{error}");
     result_sets[0].close().expect("close subquery result set");
+
+    assert_recommend_from_persisted_summary(&session);
+
+    let mut stored = session
+        .execute("select count(*) from mysql.index_advisor_results")
+        .expect("read persisted recommendations");
+    assert_eq!(
+        stored[0].next_row().expect("read result count"),
+        Some(vec!["0".to_owned()]),
+        "RETURN RESULT must not persist any recommendations",
+    );
+    stored[0].close().expect("close persisted results query");
+}
+
+fn assert_recommend_from_persisted_summary(session: &astersql_session::runtime::ConcreteSession) {
+    use astersql_util_stmtsummary_v2 as summary;
+
+    struct SummaryDirectory(std::path::PathBuf);
+    impl Drop for SummaryDirectory {
+        fn drop(&mut self) {
+            summary::Close();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let directory =
+        std::env::temp_dir().join(format!("diagnostic-advisor-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).expect("create statement summary directory");
+    let directory = SummaryDirectory(directory);
+    summary::Setup(&summary::Config {
+        Filename: directory.0.join("statements.log").display().to_string(),
+        ..Default::default()
+    })
+    .expect("enable persistent statement summaries");
+    let mut info = summary::StmtExecInfo {
+        SchemaName: "test".to_owned(),
+        Digest: "diagnostic-advisor-summary".to_owned(),
+        Succeed: true,
+        ..Default::default()
+    };
+    info.StmtCtx.StmtType = "Select".to_owned();
+    info.StmtCtx.OriginalSQL = "select * from diagnostic_user_table where a = 1".to_owned();
+    summary::Add(&info);
+
+    let mut sets = session
+        .execute("recommend index return result for ''")
+        .expect("admit recommendation from statement summaries");
+    assert_eq!(sets.len(), 1);
+    let row = sets[0]
+        .next_row()
+        .expect("read recommendation from summary")
+        .expect("current summary adds a candidate");
+    assert_eq!(row[0], "test");
+    assert_eq!(row[1], "diagnostic_user_table");
+    assert_eq!(row[3], "a");
+    sets[0]
+        .close()
+        .expect("close summary recommendation result set");
 }

@@ -8731,6 +8731,7 @@ dependencies = [
  "astersql-planner-core-resolve",
  "astersql-planner-core-rule",
  "astersql-planner-extstore",
+ "astersql-planner-indexadvisor",
  "astersql-planner-planctx",
  "astersql-planner-plannersession",
  "astersql-planner-property",

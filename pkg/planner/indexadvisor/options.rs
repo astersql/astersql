@@ -172,7 +172,20 @@ pub fn fill_options(
     current: &mut AdvisorOptions,
     overrides: &[(String, OptionValue)],
 ) -> Result<(), String> {
-    let mut values = get_options(store, &ALL_OPTIONS)?;
+    fill_options_from_values(get_options(store, &ALL_OPTIONS)?, current, overrides)
+}
+
+/// Resolve statement-local overrides against saved settings and built-in defaults.
+pub fn fill_options_from_values(
+    mut values: BTreeMap<String, String>,
+    current: &mut AdvisorOptions,
+    overrides: &[(String, OptionValue)],
+) -> Result<(), String> {
+    for name in ALL_OPTIONS {
+        values
+            .entry(name.to_owned())
+            .or_insert_with(|| default_value(name).to_owned());
+    }
     for (name, value) in overrides {
         values.insert(name.clone(), option_value(name, value.clone())?);
     }
