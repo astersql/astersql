@@ -25,6 +25,7 @@
 - `ArchiveSize`、`ArchiveTablesSize`、`ArchiveTableSize`：只汇总数据文件 `File.size`；`ChecksumStats::ChecksumExists` 与 `Table::CalculateChecksumStatsOnFiles` 分别判断和聚合 CRC64 XOR、KV 数、字节数。
 - `ReadSchemaOption`、`SkipFiles`、`SkipStats`：函数式配置。`SkipFiles` 不构建文件映射；`SkipStats` 在 schema 进入解析队列前清除内嵌 stats 与 stats index。
 - `parseSchemaFile`：解析数据库、可选表和可选统计 JSON，并复制 schema 的统计、TiFlash 和 merge-option 字段到 `Table`。
+- `receiveBatch` 收集文件或表，数据通道关闭时先检查生产者错误，再检查取消，最后决定是否交付尾批。
 - `AppendOp` 与 `MetaItem`：操作类别和类型化载荷。`AppendOp::appendFile` 要求二者变体匹配，否则 panic，属于调用方编程错误。
 - `sizedMetaFile` / `NewSizedMetaFile`：记录当前分片 protobuf 估算大小、数据文件大小和条数；追加后仅当 `size > sizeLimit` 才要求 flush。
 - `MetaWriter` / `NewMetaWriter`：核心写入器。构造时把 DDL 初始化为 `[]` 并设置 schema 版本；公开面包括 `Update`、`Send`、`StartWriteMetasAsync`、`FinishWriteMetas`、`FlushBackupMeta`、大小查询、`Backupmeta` 和 `NewStatsWriter`。
@@ -35,10 +36,10 @@
 读取流程如下。
 
 1. 上层先取得并解密顶层 `BackupMeta`，用 `NewMetaReader` 绑定对象存储和 cipher。
-2. `ReadDDLs` 对 v1 直接返回内嵌 DDL；对 v2 遍历 `ddl_indexes` 叶子并用 `mergeDDLs` 合成 JSON 数组。
-3. `ReadSchemasFiles` 启动 schema 读取线程、8 个 schema 解析 worker 和一个任务分发线程。`readSchemas` 总是先发送顶层内嵌 schema，再遍历 `schema_index`。
-4. 未启用 `SkipFiles` 时，另一个线程通过 `readDataFiles` 收集内嵌文件与 `file_index` 叶子文件。主线程先把全部文件按 `DecodeTableID(start_key)` 得到的物理 ID 放入内存 map，随后才处理表，保证表与分区文件归属完整。
-5. `receiveBatch` 最多收集 `MaxBatchSize` 条；50ms 超时时只要已有数据就提前交付。每张表按表 ID 关联自身及分区定义的文件，库级占位则按数据库 ID 入批，最后逐表调用用户回调。
+2. `ReadDDLs` 对 v1 读取内嵌 DDL，对 v2 遍历 `ddl_indexes` 叶子。读取结束后检查取消，再交付内嵌 DDL 或通过 `mergeDDLs` 合成的 JSON 数组。
+3. `ReadSchemasFiles` 启动 schema 读取线程和解析协调线程，协调线程管理 8 个解析 worker。`readSchemas` 先发送顶层内嵌 schema，再遍历 `schema_index`。
+4. 未启用 `SkipFiles` 时，文件读取线程通过 `readDataFiles` 读取内嵌和索引文件，主线程用 `receiveBatch` 按 `DecodeTableID(start_key)` 得到的物理 ID 建立完整文件映射，再处理表。
+5. `receiveBatch` 每批最多收集 `MaxBatchSize` 条，等待 50 ms 且已有数据时可提前交付。每张表按表 ID 关联自身及分区文件，库级占位按数据库 ID 入批。逐表调用用户回调前检查取消。
 6. [`br/pkg/metautil/load.rs`](load.rs) 的 `LoadBackupTables` 是直接消费者：它调用 `ReadSchemasFiles`，可按需传入 `SkipStats`，再按数据库名聚合结果。
 
 写入流程如下。
@@ -80,7 +81,8 @@ RustCodeGraph 的文件节点报告 `metafile.rs` 被 45 个文件使用，并�
 - `walkLeafMetaFile` 在 storage、解密、校验或反序列化失败时停止并传播错误；子线程 panic 被转换为 `walkLeafMetaFile worker panicked`。`None` 根不回调，空 `MetaFile` 被视为一个叶子。
 - 文件 `start_key` 解码得到 0 时直接 panic，这是数据不变量而非可恢复输入错误。`AppendOp` 与 `MetaItem` 不匹配、v1 收到不支持的操作也 panic。
 - `Send` 在未 Start 时返回 `NotConnected`，发送端关闭时返回 `BrokenPipe`，并在投递前尝试取得消费线程错误。调用者必须遵守 Start → Send → Finish 顺序。
-- `Context` 取消通过各线程中的轮询和接收循环传播，返回 `Interrupted`；它不是抢占式取消，正在执行的存储调用需由 storage/context 自身响应。
+- 文件、schema 读取和解析线程先发布终态错误，再关闭对应的数据通道。`receiveBatch` 收到关闭信号时会再次检查错误，以保留读取或解析失败，即使已经收集部分数据。
+- 接收循环和每次表回调前检查调用方取消，返回 `Interrupted`。正在执行的同步回调需自行返回，存储调用的退出速度取决于后端对读取取消信号的响应。
 - `random_iv` 无法读取 `/dev/urandom` 时会 panic；这是当前 Rust 实现与 Go `crypto/rand.Read` 返回普通错误的差异。
 - `mergeDDLs` 的空输入会在写 `b[0]` 时 panic；正常构造路径以 `[]` 初始化 DDL，并只在存在受支持写入流程时调用。扩展调用者不应直接把空向量传给它，除非先修复并补独立测试。
 - 同长度错误 AES 密钥可能产生无错误的乱码；分片路径依赖 SHA-256 发现错误，顶层载荷需由后续 protobuf 解析/语义校验发现。
@@ -89,7 +91,7 @@ RustCodeGraph 的文件节点报告 `metafile.rs` 被 45 个文件使用，并�
 
 `walkLeafMetaFileDyn` 用 `thread::scope` 为当前节点的每个子索引并行下载和解码；scope 在返回前 join 全部子线程，然后主线程按句柄收集顺序递归并执行可变回调，因此回调本身不并发。Go 版本用容量为 8 的 worker pool 和 errgroup，并允许叶子处理出现在 worker 中；Rust 当前没有并发上限，宽索引节点会创建与子节点数量相同的线程，这是扩展树形或提高 fan-out 时的重要性能风险。
 
-`ReadSchemasFiles` 使用多个无界 `std::sync::mpsc` channel、8 个解析 worker、schema 读取线程、分发线程以及可选文件读取线程。共享 receiver 由 `Mutex` 串行执行 `recv`，解析工作在锁外并行；`parse_err` 只保留首个错误。函数返回后没有显式 join 这些 detached 线程，它们依赖发送端/接收端关闭或 context 取消退出；修改通道拓扑时必须验证错误端和数据端都能关闭，否则可能泄漏线程或永久等待。
+`ReadSchemasFiles` 为本次读取创建独立的生产者取消令牌，并在所有退出路径上先取消生产者，再等待作用域内的线程退出。解析线程共享由 `Mutex` 保护的 schema 接收端，在锁外并行解析。协调线程保存首个解析错误，等待所有 worker 退出后发布该错误并关闭表通道。
 
 `MetaWriter` 的消费线程由 `consumer: JoinHandle` 保存，`WaitGroup::Add(1)` 与 `MetaWriterDoneGuard::drop -> Done()` 配对。`FinishWriteMetas` 按 close sender → Wait → join → 检查异步错误 → 最终 flush 的顺序释放资源。writer 的状态锁覆盖序列化和 `Storage::WriteFile`，因此 `Update`、查询和其他写操作在远端 I/O 期间会被阻塞；不要在 `Update` 闭包内重入 writer。
 
@@ -98,7 +100,7 @@ RustCodeGraph 的文件节点报告 `metafile.rs` 被 45 个文件使用，并�
 需要注意的实现差异：
 
 - Go 使用真实 protobuf 反射构造未知字段信息；Rust 用 `ProtobufMessageKind` 和 `protobuf_field_map` 手工登记字段号与嵌套类型。行为目标一致，但 Rust 在 protobuf 演进时多一个必须人工同步的维护点。
-- Go `ReadSchemasFiles` 通过输出 channel 返回表，Rust 改为同步 `FnMut(Table) -> Result<()>` 回调；Rust 因此可以直接传播回调错误。
+- Go 通过可取消的通道发送交付表，Rust 在执行同步 `FnMut(Table) -> Result<()>` 回调前检查取消，并直接传播回调错误。两端都在读取返回前等待各生产者退出。
 - Go 的元数据 channel 带 `MaxBatchSize` 缓冲，Rust 当前 channel 无界；Rust `receiveBatch` 还增加 50ms 部分批次交付语义，而 Go 主要按满批或 channel 关闭返回。
 - Go 的叶子下载受 8-worker pool 限制，Rust scoped thread 未限并发；Go 回调需线程安全，Rust 回调在收集阶段串行执行。
 - Rust 对加密顶层载荷增加长度检查，对 writer 的未启动/通道关闭增加显式 I/O 错误；另一方面 Rust 随机源读取失败会 panic。

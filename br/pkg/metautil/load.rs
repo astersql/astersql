@@ -17,7 +17,7 @@
 //!
 //! 将 `MetaReader::ReadSchemasFiles` 产出的表流聚合成 `HashMap<库名, Database>`。
 //! 读取在独立线程中进行，主循环通过 channel 收表并按库名归桶；
-//! 取消会像 Go `select` 一样立即返回，后台错误则在回收读取线程后向上传播。
+//! 表流结束后以后台读取线程的返回值为准。发生取消时也等待线程收尾。
 //! `loadStats=false` 时注入 `SkipStats`，避免恢复路径无谓解析统计 JSON。
 //! 库名键使用 `DB.Name.O`（原始大小写），与 Go map key 约定一致。
 //! 本模块不负责文件归属算法本身，那部分在 MetaReader 批处理回调中完成。
@@ -31,7 +31,7 @@ use astersql_errors::{SharedError, Trace};
 use astersql_meta_model as model;
 use astersql_objstore_storeapi::Context;
 
-use crate::metafile::{MetaReader, ReadSchemaOption, SkipStats, Table};
+use crate::metafile::{MetaReader, ReadSchemaOption, SkipStats, Table, check_read_context};
 
 /// 包装 Trace，保持与 Go `errors.Trace` 调用点一致的错误栈形态。
 fn trace_err(err: SharedError) -> SharedError {
@@ -75,8 +75,8 @@ impl Database {
 
 /// LoadBackupTables loads schemas from BackupMeta.
 ///
-/// 启动后台线程调用 `ReadSchemasFiles`；主线程轮询取消、错误通道与表通道。
-/// channel 关闭后若仍有后台错误会优先返回错误，否则交出完整库映射。
+/// 启动后台线程调用 `ReadSchemasFiles`，主线程接收表并检查取消。
+/// 读线程成功后才交出聚合结果。
 pub fn LoadBackupTables(
     ctx: &Context,
     reader: &MetaReader,
@@ -88,14 +88,12 @@ pub fn LoadBackupTables(
         opts.push(SkipStats);
     }
 
-    // 表通道与错误通道分离，避免错误与正常表交错难辨。
     let (tx, rx) = mpsc::channel();
-    let (errTx, errRx) = mpsc::channel();
     let reader_ctx = ctx.clone();
     let reader = reader.clone();
     // 后台读 schema：发送失败视为输出端已关闭，转为 BrokenPipe 风格错误。
     let handle = thread::spawn(move || {
-        let result = reader.ReadSchemasFiles(
+        reader.ReadSchemasFiles(
             &reader_ctx,
             |table| {
                 tx.send(table).map_err(|_| {
@@ -106,24 +104,13 @@ pub fn LoadBackupTables(
                 })
             },
             &opts,
-        );
-        if let Err(err) = result {
-            let _ = errTx.send(err);
-        }
+        )
     });
 
     let mut databases: HashMap<String, Database> = HashMap::new();
-    loop {
-        // 取消优先：像 Go `select` 一样立即返回，不等待可能阻塞的存储调用。
-        if ctx.is_cancelled() {
-            return Err(SharedError::new(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "context canceled",
-            )));
-        }
-        if let Ok(err) = errRx.try_recv() {
-            let _ = handle.join();
-            return Err(trace_err(err));
+    let result = loop {
+        if let Err(err) = check_read_context(ctx) {
+            break Err(err);
         }
         match rx.recv_timeout(Duration::from_millis(10)) {
             Ok(table) => {
@@ -137,14 +124,12 @@ pub fn LoadBackupTables(
                 db.Tables.push(table);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // 读端结束：再冲一次错误通道，防止后台晚到的错误被吞。
-                let _ = handle.join();
-                if let Ok(err) = errRx.try_recv() {
-                    return Err(trace_err(err));
-                }
-                return Ok(databases);
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(databases),
         }
-    }
+    };
+
+    drop(rx);
+    let reader_result = handle.join().expect("backup metadata reader panicked");
+    let databases = result?;
+    reader_result.map(|()| databases).map_err(trace_err)
 }

@@ -52,15 +52,20 @@ use std::collections::HashMap;
 // 测试意图补充 28：确保与 Go metafile_test 场景一一对应，不改断言逻辑。
 // 测试意图补充 29：确保与 Go metafile_test 场景一一对应，不改断言逻辑。
 // 测试意图补充 30：确保与 Go metafile_test 场景一一对应，不改断言逻辑。
-use std::sync::{Arc, Mutex};
+use std::io;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use astersql_br_pkg_utils::encryption::Decrypt;
+use astersql_errors::{Cause, SharedError};
 use astersql_objstore::azblob::MemoryStorage;
 use astersql_objstore_storeapi::{Context, Storage};
 
 use crate::metafile::{
-    AppendOp, BACKUP_SCHEMA_VERSION, CheckBackupMetaCompatibilityFromBytes, Encrypt, MetaFileSize,
-    MetaItem, NewMetaWriter, NewSizedMetaFile, sha256_bytes, walkLeafMetaFile,
+    AppendOp, BACKUP_SCHEMA_VERSION, CheckBackupMetaCompatibilityFromBytes, Encrypt, MaxBatchSize,
+    MetaFileSize, MetaItem, MetaV1, MetaV2, NewMetaReader, NewMetaWriter, NewSizedMetaFile,
+    receiveBatch, sha256_bytes, walkLeafMetaFile,
 };
 use crate::stubs::kvproto::brpb::{BackupMeta, CipherInfo, File, MetaFile, Schema};
 use crate::stubs::kvproto::encryptionpb::EncryptionMethod;
@@ -106,6 +111,84 @@ fn append_varint(mut dst: Vec<u8>, mut v: u64) -> Vec<u8> {
         v >>= 7;
     }
     dst
+}
+
+#[test]
+fn TestReceiveBatchTerminalError() {
+    for _ in 0..128 {
+        let (err_tx, err_rx) = mpsc::sync_channel(1);
+        let (results_tx, results_rx) = mpsc::channel::<()>();
+        let terminal_error =
+            SharedError::new(io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded"));
+        err_tx.send(terminal_error.clone()).expect("publish error");
+        drop(results_tx);
+
+        let error = receiveBatch(
+            &Context::default(),
+            &err_rx,
+            &results_rx,
+            MaxBatchSize,
+            |_| {
+                panic!("unexpected result");
+            },
+        )
+        .expect_err("closed results must preserve the terminal error");
+        assert!(
+            Cause(Some(&error))
+                .expect("terminal cause")
+                .ptr_eq(&terminal_error)
+        );
+    }
+
+    // Also cover publication while the receiver is waiting on the results channel.
+    for _ in 0..8 {
+        let (err_tx, err_rx) = mpsc::sync_channel(1);
+        let (results_tx, results_rx) = mpsc::channel::<()>();
+        let terminal_error =
+            SharedError::new(io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded"));
+        let producer_error = terminal_error.clone();
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            err_tx.send(producer_error).expect("publish error");
+            drop(results_tx);
+        });
+        let result = receiveBatch(
+            &Context::default(),
+            &err_rx,
+            &results_rx,
+            MaxBatchSize,
+            |_| {
+                panic!("unexpected result");
+            },
+        );
+        producer.join().expect("producer thread");
+        let error =
+            result.expect_err("results closed while waiting must preserve the terminal error");
+        assert!(
+            Cause(Some(&error))
+                .expect("terminal cause")
+                .ptr_eq(&terminal_error)
+        );
+    }
+}
+
+#[test]
+fn TestReadDDLsTerminalCancellation() {
+    for version in [MetaV1, MetaV2] {
+        let mut meta = BackupMeta::new();
+        meta.set_version(version);
+        let reader = NewMetaReader(meta, dummy_storage(), Some(plaintext_cipher()));
+        let ctx = Context::default();
+        ctx.cancel();
+        let error = reader
+            .ReadDDLs(&ctx)
+            .expect_err("DDL reader must preserve cancellation at end of stream");
+        let cause = Cause(Some(&error)).expect("cancellation cause");
+        assert_eq!(
+            cause.downcast_ref::<io::Error>().expect("I/O error").kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
 }
 
 /// 明文 CipherInfo，走 Encrypt/Decrypt 短路径。

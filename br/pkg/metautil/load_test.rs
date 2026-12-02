@@ -21,16 +21,20 @@
 //! 分区场景验证跨分区文件仍归入对应 physical id，且过滤掉表 id 区间外的噪声文件。
 //! 基准用例把 Go Benchmark 收敛为单次迭代单元测试，只断言库表数量而非耗时。
 
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
+use astersql_errors::Cause;
 use astersql_meta_model::{DBInfo, PartitionDefinition, PartitionInfo, TableInfo};
 use astersql_objstore::azblob::MemoryStorage;
 use astersql_objstore_storeapi::{Context, Storage};
 use astersql_parser_ast::NewCIStr;
 
 use crate::load::LoadBackupTables;
-use crate::metafile::{MetaFile as META_FILE_CONST, NewMetaReader, Table};
-use crate::stubs::kvproto::brpb::{BackupMeta, CipherInfo, File, Schema};
+use crate::metafile::{MaxBatchSize, MetaFile as META_FILE_CONST, NewMetaReader, Table};
+use crate::stubs::kvproto::brpb::{BackupMeta, CipherInfo, File, MetaFile, Schema};
 use crate::stubs::kvproto::encryptionpb::EncryptionMethod;
 use crate::stubs::protobuf::Message;
 
@@ -120,8 +124,134 @@ fn get_table_panics_for_missing_table_info_like_go() {
 }
 
 #[test]
-fn load_backup_tables_returns_context_cancellation() {
+fn TestReadSchemasFilesCancelDuringOutput() {
+    let ctx = Context::default();
+    let db = DBInfo {
+        ID: 1,
+        Name: NewCIStr("test"),
+        ..Default::default()
+    };
+    let schemas = (1..=2)
+        .map(|id| {
+            let table = TableInfo {
+                ID: id,
+                Name: NewCIStr(&format!("t{id}")),
+                ..Default::default()
+            };
+            let mut schema = Schema::new();
+            schema.set_db(serde_json::to_vec(&db).expect("db json"));
+            schema.set_table(serde_json::to_vec(&table).expect("table json"));
+            schema
+        })
+        .collect();
+    let reader = NewMetaReader(
+        mock_backup_meta(schemas, Vec::new()),
+        Arc::new(MemoryStorage::default()),
+        Some(plaintext_cipher()),
+    );
+
+    let (first_tx, first_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let reader_ctx = ctx.clone();
+    let worker = thread::spawn(move || {
+        let mut calls = 0;
+        let result = reader.ReadSchemasFiles(
+            &reader_ctx,
+            |table| {
+                calls += 1;
+                if calls == 1 {
+                    first_tx.send(table).expect("first table receiver");
+                    // Hold the first callback until the consumer stops requesting tables.
+                    resume_rx.recv().expect("resume first callback");
+                }
+                Ok(())
+            },
+            &[],
+        );
+        done_tx
+            .send((result, calls))
+            .expect("reader result receiver");
+    });
+
+    let first = first_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader did not deliver the first table");
+    assert!(first.Info.is_some());
+    ctx.cancel();
+    resume_tx.send(()).expect("release first callback");
+    let (result, calls) = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader did not stop after cancellation");
+    worker.join().expect("reader thread");
+    let error = result.expect_err("reader accepted cancellation as success");
+    assert_eq!(
+        calls, 1,
+        "reader delivered a second table after cancellation"
+    );
+    let cause = Cause(Some(&error)).expect("cancellation cause");
+    assert_eq!(
+        cause.downcast_ref::<io::Error>().expect("I/O error").kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
+fn TestLoadBackupMetaReadErrors() {
     let storage: Arc<dyn Storage + Send + Sync> = Arc::new(MemoryStorage::default());
+    let mut missing = MetaFile::new();
+    let mut leaf = MetaFile::new();
+    leaf.set_name("missing.meta".to_string());
+    missing.set_meta_files(vec![leaf]);
+
+    let db = DBInfo {
+        ID: 1,
+        Name: NewCIStr("test"),
+        ..Default::default()
+    };
+    let mut schema = Schema::new();
+    schema.set_db(serde_json::to_vec(&db).expect("db json"));
+    let mut file = File::new();
+    file.set_start_key(encode_row_key(123, b"a"));
+
+    let mut missing_schema = BackupMeta::new();
+    missing_schema.set_schema_index(missing.clone());
+    let mut missing_file = BackupMeta::new();
+    missing_file.set_file_index(missing.clone());
+    let mut partial_files =
+        mock_backup_meta(vec![schema; MaxBatchSize + 1], vec![file; MaxBatchSize + 1]);
+    partial_files.set_file_index(missing);
+    let mut invalid_schema = Schema::new();
+    invalid_schema.set_db(b"invalid json".to_vec());
+    let invalid_json = mock_backup_meta(vec![invalid_schema], Vec::new());
+
+    for (name, meta) in [
+        ("schema", missing_schema),
+        ("file", missing_file),
+        ("partial files", partial_files),
+        ("parse", invalid_json),
+    ] {
+        let reader = NewMetaReader(meta, storage.clone(), Some(plaintext_cipher()));
+        for _ in 0..128 {
+            let error = match LoadBackupTables(&Context::default(), &reader, false) {
+                Ok(_) => panic!("{name} failure returned a database map"),
+                Err(error) => error,
+            };
+            if name == "parse" {
+                let cause = Cause(Some(&error)).expect("parse cause");
+                assert!(
+                    cause.downcast_ref::<serde_json::Error>().is_some(),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    error.to_string().contains("missing.meta"),
+                    "{name}: {error}"
+                );
+            }
+        }
+    }
+
     let ctx = Context::default();
     ctx.cancel();
     let reader = NewMetaReader(
@@ -134,7 +264,11 @@ fn load_backup_tables_returns_context_cancellation() {
         Ok(_) => panic!("cancelled load must fail"),
         Err(err) => err,
     };
-    assert!(err.to_string().contains("context canceled"));
+    let cause = Cause(Some(&err)).expect("cancellation cause");
+    assert_eq!(
+        cause.downcast_ref::<io::Error>().expect("I/O error").kind(),
+        io::ErrorKind::Interrupted
+    );
 }
 
 /// TestLoadBackupMeta — Go `TestLoadBackupMeta`.

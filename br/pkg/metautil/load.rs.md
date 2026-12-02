@@ -19,20 +19,20 @@
 - `Database::SetReusedByPITR(&mut self)`：需要独占可变借用，将标记永久置为 `true`；没有对应的清零方法。
 - `Database::IsReusedByPITR(&self) -> bool`：只读返回当前标记。
 - `Database::GetTable(&self, name: &str) -> Option<&Table>`：逐项检查 `Table.Info`，名称相等时返回首个匹配项；没有匹配时返回 `None`。若遍历到 `Info == None` 的库级占位 `Table`，会以 `"table info must not be nil"` panic，这是对 Go nil 解引用行为的显式保持。
-- `LoadBackupTables(ctx, reader, loadStats) -> Result<HashMap<String, Database>, SharedError>`：本文件的主入口。它克隆 `Context` 与 `MetaReader` 给后台线程，使用一个表通道和一个错误通道与前台协调。
+- `LoadBackupTables(ctx, reader, loadStats) -> Result<HashMap<String, Database>, SharedError>` 克隆 `Context` 与 `MetaReader` 给后台线程。表通道传输数据，`JoinHandle` 保存读取结果。
 
 本文件没有模块级常量、trait、泛型公开接口或条件编译项。其并发轮询间隔直接写为 `Duration::from_millis(10)`。
 
 ## 执行流程
 
 1. `LoadBackupTables` 创建 `Vec<ReadSchemaOption>`；仅当 `loadStats == false` 时加入函数指针 `SkipStats`。它不传 `SkipFiles`，所以数据文件仍会被读取并挂到表上。
-2. 函数创建无界的 `std::sync::mpsc` 表通道 `(tx, rx)` 和错误通道 `(errTx, errRx)`，再克隆 `ctx` 与 `reader`。
+2. 函数创建无界的 `std::sync::mpsc` 表通道 `(tx, rx)`，再克隆 `ctx` 与 `reader`。
 3. 后台线程调用 `reader.ReadSchemasFiles(&reader_ctx, callback, &opts)`。每次回调通过 `tx.send(table)` 交付一张表；若接收端已释放，回调构造 `BrokenPipe("schema reader output closed")`。
 4. `ReadSchemasFiles` 自己负责更深层流水线：读取内嵌和索引 schema、用固定 8 个 worker 解析、按需读取文件并按 physical ID 关联，最后分批执行这里提供的回调。`SkipStats` 会先清除 schema 的 `stats` 和 `stats_index`，避免后续解析。
-5. 若后台读取返回错误，线程尝试将错误送入 `errTx`；随后闭包结束，持有的 `tx`/`errTx` 被释放，通道最终断开。
-6. 前台先检查原始 `ctx.is_cancelled()`，再非阻塞检查 `errRx.try_recv()`，之后以 10 ms 超时调用 `rx.recv_timeout()`。超时只用于重新检查取消与错误，不代表读取失败。
+5. 后台线程返回 `ReadSchemasFiles` 的结果并释放表发送端。
+6. 前台检查原始 `ctx.is_cancelled()`，之后以 10 ms 超时调用 `rx.recv_timeout()`。超时后重新检查取消。
 7. 收到 `Table` 时，以 `table.DB.Name.O.clone()` 为键。首次出现该库时克隆 `table.DB` 建立 `Database`、初始化空表向量和 `reusedByPITR = false`，然后追加当前表；后续同名库沿用第一次收到的 `DBInfo`。
-8. 表通道断开表示后台不再生产。前台 join 后台线程，再检查一次错误通道；有错误则 Trace 后返回，否则返回完整映射。
+8. 表通道断开或检测到取消后，前台释放接收端并等待后台线程结束。正常读完时根据线程返回的结果传播读取错误或交付完整映射。取消时返回取消错误。
 
 由于 `ReadSchemasFiles` 内部存在多 worker、批内 `HashMap::into_values()`，本文件收到表的顺序不应被视为稳定协议；因此 `Database.Tables` 的顺序也不适合作为业务语义或持久化顺序。
 
@@ -60,19 +60,18 @@ Go 主链则更完整：`SnapClient.LoadSchemaIfNeededAndInitClient` 调用 `met
 
 ## 错误处理与边界
 
-- 调用开始时若 `ctx` 已取消，前台很快返回 `Interrupted("context canceled")`；独立测试 `load_backup_tables_returns_context_cancellation` 覆盖该分支。
-- 运行中取消通过 10 ms 的 `recv_timeout` 周期被观察，因此不是严格的零延迟唤醒。取消分支立即返回，不 join `handle`；后台线程靠克隆的已取消 Context 和通道关闭自行收敛。
-- `ReadSchemasFiles` 的错误由独立通道传播。前台在每轮收表前检查一次，并在表通道断开、join 后再检查一次，以覆盖“错误稍晚到达”的竞态；错误经 `trace_err` 返回。
-- 后台线程 panic 时，`join()` 的 `Err` 被丢弃。若 panic 导致表通道断开且没有错误消息，正常断开分支会返回当前已聚合的映射；因此扩展时若要把线程 panic 变成业务错误，必须显式处理 join 结果。
+- 调用开始前或运行中取消时，前台等待后台读取结束后返回 `Interrupted("context canceled")`。等待表时每隔至多 10 ms 检查一次取消。`TestLoadBackupMetaReadErrors` 覆盖预先取消。
+- 表通道断开后，`LoadBackupTables` 仍需检查后台读取结果。有读取错误时通过 `trace_err` 保留原始错误，已聚合的表随函数退出丢弃。测试覆盖索引对象缺失、已读取部分文件后遇到缺失，以及 schema JSON 解析失败。
+- 后台线程 panic 会通过 `join().expect(...)` 传播到调用线程。
 - `GetTable` 对正常缺失返回 `None`，但对遍历中的 `Table.Info == None` 明确 panic。`load_test.rs` 的 `get_table_panics_for_missing_table_info_like_go` 固化了该兼容边界，不应擅自改成静默跳过。
 - 聚合不会验证同一名称下各表的 `DBInfo` 是否一致，也不会拒绝空结果；空备份会正常返回空 `HashMap`。
 - 通道是无界通道；如果读取速度远高于聚合速度，队列可能增长。当前聚合操作很轻，但大规模或昂贵回调演进时需要重新评估内存背压。
 
 ## 并发与资源生命周期
 
-外层每次调用创建一个具名 `JoinHandle` 对应的后台读取线程。正常完成和通过错误通道完成时，前台会 join；取消时为了及时响应不会 join，线程成为暂时分离的后台任务。函数没有修改传入 `MetaReader`，而是依赖其 `Clone`：底层 storage 是 `Arc<dyn Storage + Send + Sync>`，备份元数据和 cipher 被克隆后跨线程使用。
+每次调用创建一个后台读取线程，前台在返回前等待它退出。`MetaReader` 克隆后跨线程使用，底层对象存储和备份元数据由 `Arc` 共享。
 
-发送端的析构是完成信号。后台闭包退出会 drop 表发送端，使 `recv_timeout` 得到 `Disconnected`；错误发送端同理。错误发送使用 `let _ = errTx.send(err)`，如果前台已经因取消返回，错误会被有意丢弃。表发送失败则被转换为 `BrokenPipe`，继而尝试经错误通道上报。
+发送端析构后，前台读完已有表即收到 `Disconnected`，随后通过 `JoinHandle` 取得终态。前台取消时先释放表接收端，仍在进行的发送可以返回 `BrokenPipe`，随后读取线程结束。
 
 本文件的 `Database` 本身没有锁、原子变量或内部共享所有权。相比之下，`ReadSchemasFiles` 内部另有 schema 读取线程、固定 8 个解析 worker、文件读取线程和多个通道；这些线程的启动、批处理与错误收束属于 `metafile.rs`，不要在扩展本文件时重复实现那套流水线。
 
@@ -81,10 +80,10 @@ Go 主链则更完整：`SnapClient.LoadSchemaIfNeededAndInitClient` 调用 `met
 - Go `Database.Info *model.DBInfo` / `Tables []*Table` 对应 Rust 拥有值的 `DBInfo` / `Vec<Table>`；Rust 消除了 `Database.Info` 自身为 nil 的状态，但保留 `Table.Info: Option<_>`。
 - Go 的私有 `reusedByPITR bool` 与 Rust 普通 `bool` 对齐；Rust setter 因借用规则要求 `&mut self`。
 - Go `GetTable` 返回 `*Table` 或 nil；Rust 返回 `Option<&Table>`。两者都按原始表名匹配，Rust 通过 `expect` 保持遇到 nil table info 时失败的行为。
-- Go goroutine、`chan *Table`、`chan error` 和 `select` 对应 Rust 后台线程、两个 `mpsc` 通道和 10 ms 轮询循环。Rust 正常/错误路径显式 join，Go 不暴露 join；Rust 取消路径则同样优先返回。
+- Go 使用表通道、容量为一的终态通道以及 `done` 信号。Rust 使用表通道、10 ms 取消轮询与 `JoinHandle`，由 `JoinHandle` 同时确认线程退出并传递读取结果。
 - Go 在 goroutine 内构建 `opts`，Rust 在 spawn 前构建并 move；最终效果相同：`loadStats == false` 时只传 `SkipStats`。
 - Go 用 `table.DB.Name.String()` 作键，Rust使用 `table.DB.Name.O`；现有 Rust 测试也用 `.O` 查找，体现当前移植约定。
-- Go 错误在生产 goroutine和接收点调用 `errors.Trace`；Rust 在 `ReadSchemasFiles` 返回后把原错误送入通道，在接收点调用 `trace_err`。
+- Rust 在取得 `ReadSchemasFiles` 的终态错误后调用 `trace_err`，对应 Go 在读取终态通道时调用 `errors.Trace`。
 
 Rust 测试 `test_load_backup_meta` 和 `test_load_backup_meta_partition_table` 对照 Go 同名测试，验证普通表/分区表的 SST 归属；三个 `benchmark_load_backup_meta_*` 把 Go benchmark 的 64、1024、10240 表规模收敛为单次功能冒烟。
 
@@ -94,6 +93,5 @@ Rust 测试 `test_load_backup_meta` 和 `test_load_backup_meta_partition_table` 
 - 若要改变数据库键的大小写规范、重复库合并或表去重，修改点是 `LoadBackupTables` 的 `databases.entry(...)` 分支。必须先核对 Go `load.go`、所有按 `Name.O` 查找的 Rust 调用方，并增加包含大小写冲突和重复元数据的独立测试。
 - 若要让 `GetTable` 容忍库级占位表，必须把这视为兼容性变化；现有 should-panic 测试明确要求保持 Go 式失败，不能只为便利改成 `filter_map`。
 - 若要加强并发安全或允许共享状态下设置 PITR 标记，需要决定是维持 `&mut self`，还是采用锁/原子内部可变性。相邻 snap-client stub 的 `Arc<AtomicBool>` 只能作为当前迁移差异证据，不能未经主链设计确认直接照搬。
-- 若要严格传播后台 panic，处理 `handle.join()` 的错误并定义新的 `SharedError`；同时覆盖“读线程 panic、已有部分结果、无 errTx 消息”的回归测试。
 - 若要加入背压，可把无界 `mpsc::channel` 改为有界机制，但需验证 `ReadSchemasFiles` 回调、取消和 join 不形成互相等待。性能测试应继续放在独立 `load_test.rs`，不要把测试逻辑嵌入生产源文件。
 - Rust 生产接线时，应从恢复初始化或 debug 命令的真实入口引入 crate 导出的 `LoadBackupTables`，并避免与 `snap_client/stubs.rs` 的同名 `Database` 混用；接线属于调用方任务，不应在本文件文档任务中假定已经完成。

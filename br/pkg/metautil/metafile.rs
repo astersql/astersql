@@ -460,6 +460,7 @@ impl MetaReader {
                 ddl_bytes_array.push(item);
             }
         })?;
+        check_read_context(ctx)?;
         if !ddl_bytes_array.is_empty() {
             ddl_bytes = mergeDDLs(ddl_bytes_array);
         }
@@ -472,7 +473,7 @@ impl MetaReader {
         self.backupMeta.as_ref().clone()
     }
 
-    /// Reads schemas and optionally associated data files, invoking `callback` per table batch.
+    /// Reads schemas and optionally associated data files, invoking `callback` for each table.
     /// 并发读取 schema 并可选附着数据文件，按批回调 Table。
     /// 选项 SkipFiles/SkipStats 控制是否构建 file_map 与清空 stats。
     pub fn ReadSchemasFiles<F>(
@@ -493,194 +494,157 @@ impl MetaReader {
             opt(&mut cfg);
         }
 
-        // schema 原始通道、解析后 Table 通道、错误通道分离。
-        let (schema_tx, schema_rx) = mpsc::channel();
-        let (ch_tx, ch_rx) = mpsc::channel();
-        let (err_tx, err_rx) = mpsc::channel();
+        check_read_context(ctx)?;
+        let producer_ctx = Context::default();
+        let producer_ctx = &producer_ctx;
+        thread::scope(|scope| {
+            // Cancel producers before the scope joins them on every exit path.
+            let _cancel_producers = CancelOnDrop(producer_ctx);
+            let (schema_tx, schema_rx) = mpsc::channel();
+            let (ch_tx, ch_rx) = mpsc::channel();
+            let (err_tx, err_rx) = mpsc::channel();
 
-        let reader_storage = self.storage.clone();
-        let reader_meta = self.backupMeta.clone();
-        let reader_cipher = self.cipher.clone();
-        let ctx_schemas = ctx.clone();
-        let skip_stats = cfg.skipStats;
-        let schema_reader = MetaReader {
-            storage: reader_storage.clone(),
-            backupMeta: reader_meta,
-            cipher: reader_cipher.clone(),
-        };
-        thread::spawn(move || {
-            let result = schema_reader.readSchemas(&ctx_schemas, |mut schema| {
-                // SkipStats：清空内嵌 stats 与索引，避免后续解析开销。
-                if skip_stats {
-                    schema.clear_stats();
-                    schema.clear_stats_index();
-                }
-                if ctx_schemas.is_cancelled() {
-                    return;
-                }
-                let _ = schema_tx.send(schema);
-            });
-            if let Err(err) = result {
-                let _ = err_tx.send(err);
-            }
-        });
-
-        let ctx_parse = ctx.clone();
-        let parse_err = Arc::new(Mutex::new(None::<SharedError>));
-        let (job_tx, job_rx) = mpsc::channel::<Schema>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
-        // 固定 8 个解析 worker，对齐 Go 侧并行度经验值。
-        for _ in 0..8 {
-            let job_rx = Arc::clone(&job_rx);
-            let ch_tx = ch_tx.clone();
-            let ctx_parse = ctx_parse.clone();
-            let parse_err = Arc::clone(&parse_err);
-            thread::spawn(move || {
-                loop {
-                    let schema = {
-                        let rx = job_rx.lock().expect("job rx lock");
-                        match rx.recv() {
-                            Ok(schema) => schema,
-                            Err(mpsc::RecvError) => return,
-                        }
-                    };
-                    if ctx_parse.is_cancelled() {
+            let skip_stats = cfg.skipStats;
+            let schema_err_tx = err_tx.clone();
+            scope.spawn(move || {
+                let result = self.readSchemas(producer_ctx, |mut schema| {
+                    if producer_ctx.is_cancelled() {
                         return;
                     }
-                    match parseSchemaFile(&schema).and_then(|table| {
-                        ch_tx.send(table).map_err(|_| {
-                            SharedError::new(std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "schema channel closed",
-                            ))
-                        })
-                    }) {
-                        Ok(()) => {}
-                        Err(err) => {
-                            let mut guard = parse_err.lock().expect("parse err lock");
-                            if guard.is_none() {
-                                *guard = Some(err);
-                            }
-                            return;
-                        }
+                    if skip_stats {
+                        schema.clear_stats();
+                        schema.clear_stats_index();
                     }
-                }
-            });
-        }
-        // Go parse goroutine `defer close(ch)`; drop the outer sender so workers'
-        // clones alone keep the channel open until they exit.
-        drop(ch_tx);
-        thread::spawn(move || {
-            loop {
-                if ctx_parse.is_cancelled() {
-                    return;
-                }
-                match schema_rx.recv() {
-                    Ok(schema) => {
-                        if job_tx.send(schema).is_err() {
-                            return;
-                        }
-                    }
-                    Err(mpsc::RecvError) => return,
-                }
-            }
-        });
-
-        let mut file_map: Option<HashMap<i64, Vec<File>>> = None;
-        if !cfg.skipFiles {
-            let (file_tx, file_rx) = mpsc::channel();
-            let (file_err_tx, file_err_rx) = mpsc::channel();
-            let reader = MetaReader {
-                storage: reader_storage,
-                backupMeta: self.backupMeta.clone(),
-                cipher: reader_cipher,
-            };
-            let ctx_files = ctx.clone();
-            thread::spawn(move || {
-                let result = reader.readDataFiles(&ctx_files, |file| {
-                    if ctx_files.is_cancelled() {
-                        return;
-                    }
-                    let _ = file_tx.send(file);
+                    let _ = schema_tx.send(schema);
                 });
                 if let Err(err) = result {
-                    let _ = file_err_tx.send(err);
+                    let _ = schema_err_tx.send(err);
                 }
+                drop(schema_tx);
             });
 
-            let mut map: HashMap<i64, Vec<File>> = HashMap::new();
-            loop {
-                if ctx.is_cancelled() {
-                    return Err(SharedError::new(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "context canceled",
-                    )));
-                }
-                if let Ok(err) = file_err_rx.try_recv() {
-                    return Err(trace_err(err));
-                }
-                match file_rx.recv() {
-                    Ok(file) => {
-                        // 用 start_key 解码 physical table id；0 为非法键。
-                        let physical_id = DecodeTableID(Key(file.get_start_key().to_vec()));
-                        if physical_id == 0 {
-                            panic!("tableID must not equal to 0; {}", format!("{file:?}"));
-                        }
-                        map.entry(physical_id).or_default().push(file);
-                    }
-                    Err(mpsc::RecvError) => break,
-                }
-            }
-            file_map = Some(map);
-        }
-
-        loop {
-            let mut table_map: HashMap<i64, Table> = HashMap::with_capacity(MaxBatchSize);
-            let batch_done = receiveBatch(ctx, &err_rx, &ch_rx, MaxBatchSize, |mut table| {
-                if let Some(info) = table.Info.as_ref() {
-                    if let Some(file_map) = file_map.as_mut() {
-                        if let Some(files) = file_map.remove(&info.ID) {
-                            if !files.is_empty() {
-                                table.FilesOfPhysicals.insert(info.ID, files);
+            scope.spawn(move || {
+                let schema_rx = Mutex::new(schema_rx);
+                let parse_err = Mutex::new(None);
+                thread::scope(|workers| {
+                    for _ in 0..8 {
+                        workers.spawn(|| {
+                            loop {
+                                let schema = {
+                                    let rx = schema_rx.lock().expect("schema rx lock");
+                                    if producer_ctx.is_cancelled()
+                                        || parse_err.lock().expect("parse err lock").is_some()
+                                    {
+                                        return;
+                                    }
+                                    match rx.recv_timeout(Duration::from_millis(50)) {
+                                        Ok(schema) => schema,
+                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                                    }
+                                };
+                                match parseSchemaFile(&schema) {
+                                    Ok(table) => {
+                                        if producer_ctx.is_cancelled() || ch_tx.send(table).is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        parse_err
+                                            .lock()
+                                            .expect("parse err lock")
+                                            .get_or_insert(err);
+                                        return;
+                                    }
+                                }
                             }
+                        });
+                    }
+                });
+
+                // Publish the first parse error after all workers have stopped.
+                if let Some(err) = parse_err.into_inner().expect("parse err lock") {
+                    let _ = err_tx.send(err);
+                }
+                drop(ch_tx);
+            });
+
+            let mut file_map: Option<HashMap<i64, Vec<File>>> = None;
+            if !cfg.skipFiles {
+                let (file_tx, file_rx) = mpsc::channel();
+                let (file_err_tx, file_err_rx) = mpsc::channel();
+                scope.spawn(move || {
+                    let result = self.readDataFiles(producer_ctx, |file| {
+                        if !producer_ctx.is_cancelled() {
+                            let _ = file_tx.send(file);
                         }
-                        // 分区表：每个 partition definition.ID 单独挂文件列表。
-                        if let Some(partition) = info.Partition.as_ref() {
-                            for definition in &partition.Definitions {
-                                if let Some(files) = file_map.remove(&definition.ID) {
-                                    if !files.is_empty() {
-                                        table.FilesOfPhysicals.insert(definition.ID, files);
+                    });
+                    if let Err(err) = result {
+                        let _ = file_err_tx.send(err);
+                    }
+                    drop(file_tx);
+                });
+
+                let mut map: HashMap<i64, Vec<File>> = HashMap::new();
+                while receiveBatch(ctx, &file_err_rx, &file_rx, MaxBatchSize, |file| {
+                    // 用 start_key 解码 physical table id；0 为非法键。
+                    let physical_id = DecodeTableID(Key(file.get_start_key().to_vec()));
+                    if physical_id == 0 {
+                        panic!("tableID must not equal to 0; {file:?}");
+                    }
+                    map.entry(physical_id).or_default().push(file);
+                    Ok(())
+                })? {}
+                file_map = Some(map);
+            }
+
+            loop {
+                let mut table_map: HashMap<i64, Table> = HashMap::with_capacity(MaxBatchSize);
+                let batch_done = receiveBatch(ctx, &err_rx, &ch_rx, MaxBatchSize, |mut table| {
+                    if let Some(info) = table.Info.as_ref() {
+                        if let Some(file_map) = file_map.as_mut() {
+                            if let Some(files) = file_map.remove(&info.ID) {
+                                if !files.is_empty() {
+                                    table.FilesOfPhysicals.insert(info.ID, files);
+                                }
+                            }
+                            // 分区表：每个 partition definition.ID 单独挂文件列表。
+                            if let Some(partition) = info.Partition.as_ref() {
+                                for definition in &partition.Definitions {
+                                    if let Some(files) = file_map.remove(&definition.ID) {
+                                        if !files.is_empty() {
+                                            table.FilesOfPhysicals.insert(definition.ID, files);
+                                        }
                                     }
                                 }
                             }
                         }
+                        table_map.insert(info.ID, table);
+                    } else {
+                        // 无表 Info 时按库 ID 作为 map 键（库级占位）。
+                        table_map.insert(table.DB.ID, table);
                     }
-                    table_map.insert(info.ID, table);
-                } else {
-                    // 无表 Info 时按库 ID 作为 map 键（库级占位）。
-                    table_map.insert(table.DB.ID, table);
+                    Ok(())
+                })?;
+                if let Ok(err) = err_rx.try_recv() {
+                    return Err(trace_err(err));
                 }
-                Ok(())
-            })?;
-            if let Ok(err) = err_rx.try_recv() {
-                return Err(trace_err(err));
+                if !batch_done {
+                    // 上游结束且无残余批次。
+                    return Ok(());
+                }
+                if table_map.is_empty() {
+                    // 超时空转：继续等下一批。
+                    continue;
+                }
+                // 批次就绪：逐表回调，错误立即短路。
+                for table in table_map.into_values() {
+                    check_read_context(ctx)?;
+                    callback(table)?;
+                }
             }
-            if let Some(err) = parse_err.lock().expect("parse err lock").take() {
-                return Err(trace_err(err));
-            }
-            if !batch_done {
-                // 上游结束且无残余批次。
-                return Ok(());
-            }
-            if table_map.is_empty() {
-                // 超时空转：继续等下一批。
-                continue;
-            }
-            // 批次就绪：逐表回调，错误立即短路。
-            for table in table_map.into_values() {
-                callback(table)?;
-            }
-        }
+        })
     }
 }
 
@@ -809,9 +773,27 @@ pub fn parseSchemaFile(schema: &Schema) -> Result<Table, SharedError> {
     })
 }
 
+struct CancelOnDrop<'a>(&'a Context);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+pub(super) fn check_read_context(ctx: &Context) -> Result<(), SharedError> {
+    if ctx.is_cancelled() {
+        return Err(SharedError::new(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "context canceled",
+        )));
+    }
+    Ok(())
+}
+
 /// 带超时的批收集：满批、超时已有数据、或断开且非空时返回 true。
 /// 断开且空批返回 false，表示上游结束。
-fn receiveBatch<T, F>(
+pub(super) fn receiveBatch<T, F>(
     ctx: &Context,
     err_rx: &mpsc::Receiver<SharedError>,
     ch: &mpsc::Receiver<T>,
@@ -823,12 +805,7 @@ where
 {
     let mut batch_size = 0usize;
     loop {
-        if ctx.is_cancelled() {
-            return Err(SharedError::new(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "context canceled",
-            )));
-        }
+        check_read_context(ctx)?;
         if let Ok(err) = err_rx.try_recv() {
             return Err(trace_err(err));
         }
@@ -840,9 +817,14 @@ where
                     return Ok(true);
                 }
             }
-            // Go: channel close still returns the partial batch (itemCount may be > 0).
-            // 断开时若已收集到数据仍返回 true，让调用方处理最后一批。
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(batch_size > 0),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // The producer can publish its error after the first poll and before closing.
+                if let Ok(err) = err_rx.try_recv() {
+                    return Err(trace_err(err));
+                }
+                check_read_context(ctx)?;
+                return Ok(batch_size > 0);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // 超时且已有数据：提前交出批次，降低尾延迟。
                 if batch_size > 0 {
