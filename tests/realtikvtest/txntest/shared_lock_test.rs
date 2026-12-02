@@ -122,9 +122,7 @@
 //! Real SQL port of `shared_lock_test.go`.
 //!
 //! The tests intentionally use independent sessions and real worker threads.
-//! In particular, a timeout on a result channel proves that the SQL statement
-//! is waiting in the runtime lock manager; executing statements in a convenient
-//! serial order would not cover the shared/exclusive lock compatibility rules.
+//! The lock-view test observes the exact waiter in SQL before releasing its blocker.
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -805,6 +803,85 @@ fn test_shared_lock_cascade_update_explicit_pessimistic_transaction() {
     }
 }
 
+const LOCK_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCK_VIEW_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+struct LockViewBlocker<'a> {
+    session: &'a mut TestKit,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl<'a> LockViewBlocker<'a> {
+    fn new(session: &'a mut TestKit) -> Self {
+        Self {
+            session,
+            workers: Vec::new(),
+        }
+    }
+
+    fn spawn_waiter<T: Send + 'static>(
+        &mut self,
+        mut waiter: TestKit,
+        operation: impl FnOnce(&mut TestKit) -> Result<T, String> + Send + 'static,
+    ) -> Receiver<(TestKit, Result<T, String>)> {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        self.workers.push(thread::spawn(move || {
+            let result = operation(&mut waiter);
+            let _ = done_tx.send((waiter, result));
+        }));
+        done_rx
+    }
+}
+
+impl Drop for LockViewBlocker<'_> {
+    fn drop(&mut self) {
+        let panicking = thread::panicking();
+        if panicking {
+            let _ = self.session.Exec("rollback", Vec::new());
+        }
+        let deadline = Instant::now() + LOCK_VIEW_TIMEOUT;
+        for worker in self.workers.drain(..) {
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if worker.is_finished() {
+                let result = worker.join();
+                if !panicking {
+                    result.expect("lock-view waiter thread");
+                }
+            } else if panicking {
+                eprintln!("lock-view waiter did not finish after rollback");
+            } else {
+                panic!("lock-view waiter did not finish after its blocker was released");
+            }
+        }
+    }
+}
+
+fn wait_for_lock_view<T: std::fmt::Debug>(
+    observer: &TestKit,
+    sql: &str,
+    completion: &Receiver<(TestKit, Result<T, String>)>,
+    operation: &str,
+) {
+    let deadline = Instant::now() + LOCK_VIEW_TIMEOUT;
+    loop {
+        match completion.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Ok((_, result)) => panic!("{operation} completed before its wait row: {result:?}"),
+            Err(mpsc::TryRecvError::Disconnected) => panic!("{operation} worker disconnected"),
+        }
+        if !observer.MustQuery(sql, Vec::new()).Rows().is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{operation} wait row missing: {sql}"
+        );
+        thread::sleep(LOCK_VIEW_POLL_INTERVAL);
+    }
+}
+
 #[test]
 fn test_shared_lock_lock_view() {
     let _serial = serial_guard();
@@ -822,33 +899,90 @@ fn test_shared_lock_lock_view() {
     tk1.MustExec("set @@tidb_pessimistic_txn_fair_locking = 0", Vec::new());
     prepare_foreign_key_tables(&mut tk1);
     let connection2 = scalar(&tk2, "select connection_id()");
+    let parent_key = scalar(
+        &observer,
+        &format!("select tidb_encode_record_key('{database}', 'parent', 1)"),
+    );
+    // DATA_LOCK_WAITS may also contain background waiters.
+    let lock_waits_source = |txn_id: &str| {
+        format!(
+            "from information_schema.data_lock_waits as l \
+             left join information_schema.tidb_trx as trx on l.trx_id = trx.id \
+             where l.`key` = '{parent_key}' and l.trx_id = {txn_id} \
+             and trx.session_id = {connection2}"
+        )
+    };
+
+    // Two unrelated waiters make the unfiltered view report more than one waiter.
+    let mut noise_session = session(store.clone(), &database);
+    noise_session.MustExec("begin pessimistic", Vec::new());
+    noise_session
+        .MustQuery("select * from parent where id=2 for update", Vec::new())
+        .Check(Rows(&["2"]));
+    let mut noise = LockViewBlocker::new(&mut noise_session);
+    let mut noise_completions = Vec::new();
+    for _ in 0..2 {
+        let mut waiter = session(store.clone(), &database);
+        waiter.MustExec("begin pessimistic", Vec::new());
+        let txn_id = scalar(&waiter, "select @@tidb_current_ts");
+        let completion = noise.spawn_waiter(waiter, |waiter| {
+            waiter
+                .Query("select * from parent where id=2 for update", Vec::new())
+                .and_then(|_| waiter.Exec("rollback", Vec::new()))
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        wait_for_lock_view(
+            &observer,
+            &format!(
+                "select trx_id from information_schema.data_lock_waits where trx_id = {txn_id}"
+            ),
+            &completion,
+            "unrelated exclusive lock",
+        );
+        noise_completions.push(completion);
+    }
 
     // Case 1: an FK shared lock waits for an exclusive parent-row lock.
     tk1.MustExec("begin pessimistic", Vec::new());
     tk1.MustQuery("select * from parent where id=1 for update", Vec::new())
         .Check(Rows(&["1"]));
+    let mut holder = LockViewBlocker::new(&mut tk1);
     tk2.MustExec("begin pessimistic", Vec::new());
-    let (insert_tx, insert_rx) = mpsc::sync_channel(1);
-    let insert_worker = thread::spawn(move || {
-        let result = tk2
-            .Exec("insert into child values (1, 1)", Vec::new())
+    let insert_txn_id = scalar(&tk2, "select @@tidb_current_ts");
+    let source = lock_waits_source(&insert_txn_id);
+    let transaction_sql = format!("select l.trx_id, trx.session_id {source}");
+    let insert_rx = holder.spawn_waiter(tk2, |tk2| {
+        tk2.Exec("insert into child values (1, 1)", Vec::new())
             .and_then(|_| tk2.Exec("commit", Vec::new()))
             .map(|_| ())
-            .map_err(|error| error.to_string());
-        insert_tx.send((tk2, result)).expect("send insert result");
+            .map_err(|error| error.to_string())
     });
-    assert_still_blocked(&insert_rx, "shared lock in lock view");
-    let first_key = assert_wait_view_maps_to_session(&observer, &connection2);
-    tk1.MustExec("commit", Vec::new());
-    let (_tk2, insert_result) = insert_rx.recv().expect("receive insert result");
-    insert_worker.join().expect("join insert worker");
+    wait_for_lock_view(&observer, &transaction_sql, &insert_rx, "child insert");
+    observer
+        .MustQuery(
+            &format!("select l.`key`, count(*) {source} group by l.`key`"),
+            Vec::new(),
+        )
+        .Check(Rows(&[&format!("{parent_key} 1")]));
+    observer
+        .MustQuery(&transaction_sql, Vec::new())
+        .Check(Rows(&[&format!("{insert_txn_id} {connection2}")]));
+    holder.session.MustExec("commit", Vec::new());
+    let (mut tk2, insert_result) = insert_rx
+        .recv_timeout(LOCK_VIEW_TIMEOUT)
+        .expect("receive insert result");
     expect_ok(insert_result, "lock-view child insert");
+    drop(holder);
     tk1.MustQuery("select * from child", Vec::new())
         .Check(Rows(&["1 1"]));
     assert_eq!(
         observer
             .MustQuery(
-                "select `key`, trx_id from information_schema.data_lock_waits",
+                &format!(
+                    "select trx_id from information_schema.data_lock_waits \
+                     where trx_id = {insert_txn_id}"
+                ),
                 Vec::new(),
             )
             .Rows(),
@@ -859,37 +993,56 @@ fn test_shared_lock_lock_view() {
     // Case 2: an exclusive parent-row lock waits for an FK shared lock.
     tk1.MustExec("begin pessimistic", Vec::new());
     tk1.MustExec("insert into child values (2, 1)", Vec::new());
-    let mut tk2 = session(store.clone(), &database);
-    let connection2 = scalar(&tk2, "select connection_id()");
+    let mut holder = LockViewBlocker::new(&mut tk1);
     tk2.MustExec("begin pessimistic", Vec::new());
-    let (exclusive_tx, exclusive_rx) = mpsc::sync_channel(1);
-    let exclusive_worker = thread::spawn(move || {
-        let result = tk2
-            .Query("select * from parent where id=1 for update", Vec::new())
+    let exclusive_txn_id = scalar(&tk2, "select @@tidb_current_ts");
+    let source = lock_waits_source(&exclusive_txn_id);
+    let transaction_sql = format!("select l.trx_id, trx.session_id {source}");
+    let exclusive_rx = holder.spawn_waiter(tk2, |tk2| {
+        tk2.Query("select * from parent where id=1 for update", Vec::new())
             .map(|rows| rows.string_rows())
             .map_err(|error| error.to_string())
             .and_then(|rows| {
                 tk2.Exec("commit", Vec::new())
                     .map(|_| rows)
                     .map_err(|error| error.to_string())
-            });
-        exclusive_tx
-            .send((tk2, result))
-            .expect("send exclusive result");
+            })
     });
-    assert_still_blocked(&exclusive_rx, "exclusive lock in lock view");
-    let second_key = assert_wait_view_maps_to_session(&observer, &connection2);
+    wait_for_lock_view(&observer, &transaction_sql, &exclusive_rx, "exclusive lock");
+    let groups = observer
+        .MustQuery(
+            &format!("select l.`key`, count(*) {source} group by l.`key`"),
+            Vec::new(),
+        )
+        .Rows();
     assert_eq!(
-        first_key, second_key,
-        "both directions must report the same encoded parent-row key"
+        groups.first().map(|group| group[0].as_str()),
+        Some(parent_key.as_str()),
+        "exclusive wait must report the encoded parent-row key"
     );
-    tk1.MustExec("commit", Vec::new());
-    let (_tk2, exclusive_result) = exclusive_rx.recv().expect("receive exclusive result");
-    exclusive_worker.join().expect("join exclusive worker");
+    let waits = observer.MustQuery(&transaction_sql, Vec::new()).Rows();
+    assert_eq!(
+        waits.first(),
+        Some(&vec![exclusive_txn_id, connection2]),
+        "exclusive wait must identify the blocked transaction and session"
+    );
+    holder.session.MustExec("commit", Vec::new());
+    let (_, exclusive_result) = exclusive_rx
+        .recv_timeout(LOCK_VIEW_TIMEOUT)
+        .expect("receive exclusive result");
     assert_eq!(
         exclusive_result.expect("exclusive lock after shared release"),
         Rows(&["1"])
     );
+    drop(holder);
+
+    noise.session.MustExec("rollback", Vec::new());
+    for completion in noise_completions {
+        let (_, result) = completion
+            .recv_timeout(LOCK_VIEW_TIMEOUT)
+            .expect("unrelated waiter resumes after its blocker rolls back");
+        expect_ok(result, "unrelated exclusive lock");
+    }
 }
 
 #[test]
