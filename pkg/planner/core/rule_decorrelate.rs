@@ -194,6 +194,7 @@ impl DecorrelateSolver {
 }
 
 /// 剪掉无相关列且右侧重估 ≤1 行的 Left Outer Apply，直接返回左子树。
+/// 左子 Apply 链中若包含承担过滤语义的连接类型，则保留整棵计划。
 pub fn pruneRedundantApply(plan: JoinPlan, groupByColumn: &HashSet<usize>) -> (JoinPlan, bool) {
     if let JoinNode::Apply {
         join_type: JoinType::LeftOuter,
@@ -207,7 +208,29 @@ pub fn pruneRedundantApply(plan: JoinPlan, groupByColumn: &HashSet<usize>) -> (J
             && right.row_count <= 1.0
             && groupByColumn.iter().all(|c| left.contains_column(*c))
         {
-            return ((**left).clone(), true);
+            let filtering_apply_in_left_chain = {
+                let mut child = left.as_ref();
+                loop {
+                    match &child.node {
+                        JoinNode::Apply {
+                            join_type,
+                            left: next_left,
+                            ..
+                        } => {
+                            // The simplified JoinType model has no LeftOuterSemi variant, so
+                            // LeftOuter is the only non-filtering Apply type represented here.
+                            if *join_type != JoinType::LeftOuter {
+                                break true;
+                            }
+                            child = next_left.as_ref();
+                        }
+                        _ => break false,
+                    }
+                }
+            };
+            if !filtering_apply_in_left_chain {
+                return ((**left).clone(), true);
+            }
         }
     }
     (plan, false)

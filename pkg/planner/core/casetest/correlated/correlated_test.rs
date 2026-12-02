@@ -278,6 +278,42 @@ fn test_wrong_decorrelate() {
     verify_no_decorrelate_hint_contract();
     let mut tk = new_testkit();
     tk.MustExec("use test", Vec::new());
+    tk.MustExec("create table t(c1 int, c2 int)", Vec::new());
+    tk.MustExec("insert into t values(null,null),(-7,null)", Vec::new());
+    let predicate = "(o.c2 in(select i.c1 from t i where o.c1 is not null)) and ((o.c1 in(select 1 from t)) or true)";
+    tk.MustQuery(
+        &format!("select o.c2 from t o where {predicate}"),
+        Vec::new(),
+    )
+    .Check(astersql_testkit::Rows(&[]));
+    tk.MustQuery(
+        &format!("select o.c2 from t o where not({predicate}) or ({predicate}) is null"),
+        Vec::new(),
+    )
+    .Check(astersql_testkit::Rows(&["<nil>", "<nil>"]));
+    tk.MustExec("insert into t values(1,1)", Vec::new());
+    tk.MustQuery(
+        &format!("select o.c2 from t o where {predicate}"),
+        Vec::new(),
+    )
+    .Check(astersql_testkit::Rows(&["1"]));
+    for (condition, count) in [
+        ("exists(select 1 from t i where i.c1=o.c1)", "2"),
+        ("not exists(select 1 from t i where i.c1=o.c1)", "1"),
+        (
+            "o.c2 not in(select i.c1 from t i where o.c1 is not null)",
+            "1",
+        ),
+    ] {
+        tk.MustQuery(
+            &format!(
+                "select count(*) from t o where ({condition}) and ((o.c1 in(select 1 from t)) or true)"
+            ),
+            Vec::new(),
+        )
+        .Check(astersql_testkit::Rows(&[count]));
+    }
+
     tk.MustExec(
         "create table t1 (amount decimal(65,20),segment1 varchar(50))",
         Vec::new(),

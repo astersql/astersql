@@ -9,7 +9,7 @@
 - `ExtractOuterApplyCorrelatedCols` 与 `extractOuterApplyCorrelatedColsHelper` 遍历简化计划树，收集相关列，同时排除可由树内任一 Apply 左侧 schema 解析的列，只留下应由当前子树之外的 Apply 提供的列。
 - `DecorrelateSolver::Optimize`/`optimize` 自顶向下递归处理有限的节点种类；当 Apply 未被 `no_decorrelate` 禁止、相关列都由左子树提供，且右侧能提供相关等值边（或本来没有相关列）时，将 Apply 改写为相同连接类型的 Join。
 - `collect_correlated_edges` 把右侧 `Leaf` 或 `Selection` 中名为 `correlated_eq` 的简化谓词转成 `JoinEdge`；`strip_correlated_conditions` 随后从对应位置删除已提升的谓词，避免重复过滤。
-- `pruneRedundantApply` 在严格的简化条件下直接返回 Left Outer Apply 的左子树。
+- `pruneRedundantApply` 在严格的简化条件下直接返回 Left Outer Apply 的左子树；剪枝前沿左侧 Apply 链检查连接类型，遇到承担过滤语义的 Apply 时保留原计划。
 - `skipDecorrelateProjectionForLeftOuterApply` 识别常量投影或完全引用外侧列的投影，防止投影上提后把外连接未匹配行应有的 NULL 重新计算成常量或外侧值。
 
 ## 主要符号
@@ -21,7 +21,7 @@
 - `DecorrelateSolver::Optimize(JoinPlan) -> Result<(JoinPlan, bool)>`：以空分组列集合启动递归，返回改写后的计划和“是否发生变化”标志。
 - `DecorrelateSolver::optimize(JoinPlan, &HashSet<usize>)`：核心递归函数，只显式下降到 Apply、Aggregation、Projection、Join；其他节点原样保留，随后统一尝试剪枝。
 - `DecorrelateSolver::Name() -> &'static str`：返回规则名 `decorrelate`。
-- `pub fn pruneRedundantApply(...)`：仅匹配 `LeftOuter`、`no_decorrelate == false`、无相关列、右侧估算行数不超过 1，且传入分组列都由左侧提供的直接 Apply。
+- `pub fn pruneRedundantApply(...)`：仅匹配 `LeftOuter`、`no_decorrelate == false`、无相关列、右侧估算行数不超过 1，且传入分组列都由左侧提供的直接 Apply；其左子 Apply 链若含非 `LeftOuter` 类型则拒绝剪枝。
 - `pub fn skipDecorrelateProjectionForLeftOuterApply(...)`：仅对 Left Outer Apply 与 Projection 组合生效；空表达式列表不会被当作“全常量”。
 - `collect_correlated_edges`、`strip_correlated_conditions`：模块私有的谓词提升配对函数。
 - `_expression(Expression)`：未调用的迁移占位函数，仅保留 `Expression` 类型引用，不承载运行时逻辑。
@@ -33,7 +33,7 @@
 3. 扫描只识别谓词名严格等于 `correlated_eq` 的项目。每个命中项使用谓词的 `column` 作为内侧列，并始终使用 `outer.first()` 作为外侧列，生成 `null_equal == false` 的 `JoinEdge`。
 4. 若产生至少一条边，或者 Apply 本来没有相关列，则构造同 `join_type` 的 `JoinNode::Join`，保留左右子树，清除已提升的右侧谓词，并把 `other_conditions` 置空、`preferred_method` 置为 `None`。否则保留 Apply。
 5. 遇到 Aggregation 时，将本节点 `group_by` 与祖先集合并后传给子树；Projection 和 Join 只递归重建子节点。Selection、Window、UnionAll、Leaf 等在此优化递归中不下降。
-6. 每个已处理节点最后调用 `pruneRedundantApply`。匹配条件成立时以左子树替代整个 Apply；最终变化标志为子树改写、当前改写或剪枝结果的逻辑或。
+6. 每个已处理节点最后调用 `pruneRedundantApply`。匹配基本条件后继续沿左子节点遍历 Apply 链：简化模型中只有 `LeftOuter` 属于可裁剪的非过滤 Apply，遇到 `Semi`、`AntiSemi`、`Inner` 或 `RightOuter` 即保留原计划并报告未剪枝；整条链均安全时才以直接左子树替代当前 Apply。最终变化标志为子树改写、当前改写或剪枝结果的逻辑或。
 7. 独立的相关列提取流程不走 `Optimize`：它遍历所有支持的节点，先按遇见顺序去重收集相关列，再删除出现在任一内部 Apply 左侧 schema 中的列。
 
 ## 数据与状态
@@ -66,7 +66,7 @@
 - 多个外侧相关列存在时，所有边都绑定 `outer.first()`；当前代码没有按谓词关联到不同外侧列，也不生成 NULL-safe 等值边。
 - Apply 改写会把 `other_conditions` 初始化为空，无法携带简化模型之外的连接条件；扩展时必须防止条件丢失或重复执行。
 - `strip_correlated_conditions` 与收集器覆盖相同的 Leaf/Selection 形状，且会删除所有同名谓词；如果同名谓词并未成功转成边，错误扩展可能改变语义。
-- `pruneRedundantApply` 依赖浮点 `row_count <= 1.0` 和空相关列，而 Go 版本检查的是 Selection + Apply、谓词恒真、连接类型及 lateral 等更复杂条件；两者不能互换证明。
+- `pruneRedundantApply` 依赖浮点 `row_count <= 1.0` 和空相关列，而 Go 版本检查的是 Selection + Apply、谓词恒真、连接类型及 lateral 等更复杂条件；两者不能互换证明。Rust 已对齐 Go 提交 `e343a53e558` 的过滤链保护意图，但其 `JoinType` 没有 `LeftOuterSemi`，因此只把 `LeftOuter` 视为链内非过滤 Apply。
 - 投影保护函数只判断“全部常量”或“全部为左侧列”。它不实现 Go 版本对相关表达式、混合外侧表达式以及内侧表达式 NULL 保持性的完整检查。
 - 相关列提取没有 Go 版本的 nil 计划分支，也没有 PhysicalCTE 的 seed/recur 专门语义；它只遍历 `JoinNode` 能表示的形状。
 
@@ -83,7 +83,7 @@
 - 相关列提取的核心不变量一致：收集子计划相关列，并排除由内部 Apply 外侧 schema 拥有的列。Go 在 `base.PhysicalPlan` 上递归任意 Children，并特殊遍历 `PhysicalCTE` 的 Seed/Recur；Rust 在封闭的 `JoinNode` 枚举上逐变体遍历并以列编号代表列对象。
 - Go `DecorrelateSolver.optimize` 处理真实 `LogicalPlan`，包含无相关 Apply、Selection、MaxOneRow、Projection、Limit、Aggregation、Sort、CTE、lateral、默认聚合值与多类连接条件。Rust `optimize` 只在简化树上把可识别 `correlated_eq` 的 Apply 变 Join，并递归四类节点；不能视为 Go 算法的完整端口。
 - Go `aggDefaultValueMap` 按聚合函数生成 COUNT/BIT_OR/BIT_XOR 的零值和 BIT_AND 的无符号最大值；Rust 方法只读取已存入 `JoinNode::Aggregation.default_values` 的映射，而且当前未被优化流程调用。
-- Go `pruneRedundantApply` 要求上层 Selection 简化为恒真，并处理 LeftOuter/LeftOuterSemi、lateral Apply 链和分组列保留；Rust 直接检查一个 LeftOuter Apply 的相关列、右侧估算行数和分组列，语义明显更窄且判据不同。
+- Go `pruneRedundantApply` 要求上层 Selection 简化为恒真，并处理 LeftOuter/LeftOuterSemi、lateral Apply 链和分组列保留；Rust 直接检查一个 LeftOuter Apply 的相关列、右侧估算行数和分组列，语义明显更窄且判据不同。两者都在裁剪前遍历左子 Apply 链并拒绝跨越过滤连接；Rust 的封闭枚举中没有 `LeftOuterSemi`，所以安全链仅由 `LeftOuter` 组成。
 - Go 投影保护会拒绝全常量、涉及外侧列的表达式，以及对 NULL 扩展不保持 NULL 的内侧表达式；Rust 只覆盖测试确认的“全常量”和“全部简单外侧列”两类。
 
 这些差异是当前代码事实，不应在文档或新测试中用“等价实现”概括。若要继续移植，应以 Go 分支逐项建立独立 Rust 回归测试，而不是扩大现有简化判据来勉强通过单个用例。
