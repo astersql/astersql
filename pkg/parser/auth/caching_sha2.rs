@@ -28,12 +28,16 @@
 // - https://dev.mysql.com/worklog/task/?id=9591
 // 密文以 `$` 分隔为摘要类型 `A`、缩小后的迭代次数、以及 salt+hash 三段。
 
-/// MIXCHARS 对应 Go 常量：SHA-256/SM3 每轮混合使用的摘要字节数。
-use super::tidb_sm3::Sm3Hash;
+use super::tidb_sm3::{NewSM3, Sm3Hash};
 use crate::parser::mysql::r#const::{AuthCachingSha2Password, AuthTiDBSM3Password};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+#[path = "caching_sha2_test.rs"]
+mod caching_sha2_test;
+
+/// MIXCHARS 对应 Go 常量：SHA-256/SM3 每轮混合使用的摘要字节数。
 pub const MIXCHARS: usize = 32;
 /// SALT_LENGTH 对应 Go 常量：认证字符串中盐的固定长度。
 pub const SALT_LENGTH: usize = 20;
@@ -57,25 +61,42 @@ pub fn Sha256Hash(input: &[u8]) -> Vec<u8> {
     Sha256::digest(input).to_vec()
 }
 
+fn sha256_repeated_password_hash(password: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    for _ in password {
+        hasher.update(password);
+    }
+    hasher.finalize().to_vec()
+}
+
+fn sm3_repeated_password_hash(password: &[u8]) -> Vec<u8> {
+    let mut hasher = NewSM3();
+    for _ in password {
+        let _ = hasher.Write(password);
+    }
+    hasher.Sum(&[])
+}
+
 /// hashCrypt 对应 Go 的 SHA-crypt 主流程。
-/// `hash` 必须像 SHA-256 一样返回 32 字节；调用方负责选择 SHA-256 或 SM3。
+/// 两个摘要回调必须使用同一种算法并返回 32 字节。
 fn hashCrypt(
-    plaintext: &str,
+    plaintext: &[u8],
     salt: &[u8],
     iterations: usize,
     hash: fn(&[u8]) -> Vec<u8>,
+    hash_repeated_password: fn(&[u8]) -> Vec<u8>,
 ) -> String {
     // 以下编号沿用 SHA-crypt 规范，方便逐段核对 Go 源码。
     // 1、2、3：A 缓冲区先拼入口令与盐。
     let mut buf_a = Vec::with_capacity(4096);
-    buf_a.extend_from_slice(plaintext.as_bytes());
+    buf_a.extend_from_slice(plaintext);
     buf_a.extend_from_slice(salt);
 
     // 4～8：B 摘要使用 password+salt+password，随后释放临时缓冲区。
     let mut buf_b = Vec::with_capacity(4096);
-    buf_b.extend_from_slice(plaintext.as_bytes());
+    buf_b.extend_from_slice(plaintext);
     buf_b.extend_from_slice(salt);
-    buf_b.extend_from_slice(plaintext.as_bytes());
+    buf_b.extend_from_slice(plaintext);
     let sum_b = hash(&buf_b);
 
     // 9、10：按口令长度循环混入完整摘要，最后写入不足 32 字节的尾段。
@@ -90,7 +111,7 @@ fn hashCrypt(
     i = plaintext.len();
     while i > 0 {
         if i % 2 == 0 {
-            buf_a.extend_from_slice(plaintext.as_bytes());
+            buf_a.extend_from_slice(plaintext);
         } else {
             buf_a.extend_from_slice(&sum_b);
         }
@@ -100,12 +121,8 @@ fn hashCrypt(
     // 12：得到第一轮 A 摘要。
     let mut sum_a = hash(&buf_a);
 
-    // 13～15：口令每个字节对应一次完整口令写入，形成 DP 摘要。
-    let mut buf_dp = Vec::with_capacity(plaintext.len() * plaintext.len());
-    for _ in plaintext.as_bytes() {
-        buf_dp.extend_from_slice(plaintext.as_bytes());
-    }
-    let sum_dp = hash(&buf_dp);
+    // 13～15：口令每个字节对应一次增量写入，以固定大小的摘要状态生成 DP。
+    let sum_dp = hash_repeated_password(plaintext);
 
     // 16：把 DP 摘要重复/截断到与口令相同的字节长度。
     let mut p = Vec::with_capacity(MIXCHARS);
@@ -188,6 +205,14 @@ pub fn CheckHashingPassword(
     password: &str,
     hash_name: &str,
 ) -> Result<bool, String> {
+    check_hashing_password_bytes(pwhash, password.as_bytes(), hash_name)
+}
+
+fn check_hashing_password_bytes(
+    pwhash: &[u8],
+    password: &[u8],
+    hash_name: &str,
+) -> Result<bool, String> {
     let parts: Vec<&[u8]> = pwhash.split(|b| *b == b'$').collect();
     if parts.len() != 4 {
         return Err("failed to decode hash parts".to_owned());
@@ -208,8 +233,20 @@ pub fn CheckHashingPassword(
     let salt = &parts[3][..SALT_LENGTH];
 
     let new_hash = match hash_name {
-        AuthCachingSha2Password => hashCrypt(password, salt, iterations, Sha256Hash),
-        AuthTiDBSM3Password => hashCrypt(password, salt, iterations, Sm3Hash),
+        AuthCachingSha2Password => hashCrypt(
+            password,
+            salt,
+            iterations,
+            Sha256Hash,
+            sha256_repeated_password_hash,
+        ),
+        AuthTiDBSM3Password => hashCrypt(
+            password,
+            salt,
+            iterations,
+            Sm3Hash,
+            sm3_repeated_password_hash,
+        ),
         _ => String::new(),
     };
     Ok(pwhash == new_hash.as_bytes())
@@ -232,8 +269,20 @@ pub fn NewHashPassword(password: &str, hash_name: &str) -> String {
     }
 
     match hash_name {
-        AuthCachingSha2Password => hashCrypt(password, &salt, 5 * ITERATION_MULTIPLIER, Sha256Hash),
-        AuthTiDBSM3Password => hashCrypt(password, &salt, 5 * ITERATION_MULTIPLIER, Sm3Hash),
+        AuthCachingSha2Password => hashCrypt(
+            password.as_bytes(),
+            &salt,
+            5 * ITERATION_MULTIPLIER,
+            Sha256Hash,
+            sha256_repeated_password_hash,
+        ),
+        AuthTiDBSM3Password => hashCrypt(
+            password.as_bytes(),
+            &salt,
+            5 * ITERATION_MULTIPLIER,
+            Sm3Hash,
+            sm3_repeated_password_hash,
+        ),
         _ => String::new(),
     }
 }

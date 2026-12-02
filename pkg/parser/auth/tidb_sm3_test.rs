@@ -25,7 +25,7 @@ use parser_auth::parser::mysql::r#const::AuthTiDBSM3Password;
 /// foobarPwdSM3Hash 对应 Go 包级变量：保存 foobar 的已知 SM3 密码 hash fixture。
 // foobarPwdSM3Hash 对应 Go 包级变量：保存 foobar 的已知 SM3 密码 hash fixture。
 // hex 解码错误在 Go 中被忽略；沿用“fixture 必须能解码”的测试前提。
-fn foobar_pwd_sm3_hash() -> Vec<u8> {
+pub(super) fn foobar_pwd_sm3_hash() -> Vec<u8> {
     hex::decode("24412430303524031a69251c34295c4b35167c7f1e5a7b63091349536c72627066426a635061762e556e6c63533159414d7762317261324a5a3047756b4244664177434e3043").unwrap()
 }
 
@@ -54,8 +54,17 @@ fn test_sm3() {
 
     for test_case in test_cases {
         let expect = hex::decode(test_case.expect_hex).unwrap();
-        let result = Sm3Hash(test_case.text.as_bytes());
+        let input = test_case.text.as_bytes();
+        let result = Sm3Hash(input);
         assert_eq!(expect, result);
+
+        for chunk_size in [1, 3, 31, 63, 64, 65] {
+            let mut hash = NewSM3();
+            for chunk in input.chunks(chunk_size) {
+                assert_eq!(hash.Write(chunk).unwrap(), chunk.len());
+            }
+            assert_eq!(hash.Sum(&[]), expect, "chunk size {chunk_size}");
+        }
     }
 }
 

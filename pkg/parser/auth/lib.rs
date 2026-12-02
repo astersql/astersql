@@ -41,10 +41,6 @@ pub mod parser {
     }
 }
 
-/// caching_sha2 单元测试。
-#[cfg(test)]
-#[path = "caching_sha2_test.rs"]
-mod caching_sha2_test;
 /// 跨子模块迁移对齐的综合单元测试。
 #[cfg(test)]
 #[path = "migration_aster_unit_test.rs"]

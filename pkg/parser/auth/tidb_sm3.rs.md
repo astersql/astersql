@@ -31,7 +31,7 @@
 
 一次性调用从 `Sm3Hash` 开始：创建并重置状态，将全部输入交给 `Write`，再以空切片调用 `Sum`。流式调用者则可自行 `NewSM3`，多次调用 `Write`，最后调用 `Sum(&[])`；`migration_aster_unit_test.rs::sm3_vectors_and_streaming_match_go` 用 `"a"`、`"bc"` 两次写入证明结果与一次性 `"abc"` 相同。
 
-`Write` 先以回绕算术把 `input.len() * 8` 累加到 `length`，再把旧尾段与新输入拼接。`nblocks = msg.len() / 64` 决定完整分组数；`update` 只处理这些完整块，随后 `Write` 把 `nblocks * 64` 之后的字节保存回 `unhandleMsg`。因此任意拆分方式都落到相同的 64 字节分组边界。
+`Write` 先以回绕算术把 `input.len() * 8` 累加到 `length`。存在旧尾段时，先取新输入的前缀补齐该块。若仍不足一块，保留尾段并返回原输入字节数。补齐后提交该块的摘要状态并清空缓冲区，再直接压缩输入切片中剩余的完整分组。最终余数追加到复用的 `unhandleMsg`。不同写入切分方式因此落到相同的 64 字节分组边界。
 
 每个分组在 `update` 中先按大端序读取 16 个 32 位字，再扩展为 `w[0..68]`，并生成 `w1[i] = w[i] ^ w[i + 4]`。第 0 至 15 轮使用 `ff0`、`gg0` 和常数 `0x79cc4519`；第 16 至 63 轮使用 `ff1`、`gg1` 和常数 `0x7a879d8a`。每轮更新八个工作寄存器，所有模 2^32 加法均显式使用 `wrapping_add`。分组结束时工作寄存器与进入该分组的链接状态逐字异或，成为下一分组的起点。
 
@@ -43,7 +43,7 @@
 
 `pad` 克隆尾段，因此最终填充不会污染 `unhandleMsg`。`Sum(&[])` 在通常用法下不会改变对象；`Sum(non_empty)` 是例外，它先改变 `length`、可能改变 `digest` 和尾段。`Reset` 是复用同一对象的明确生命周期边界。
 
-长度累加采用 `u64::wrapping_add`，字节转位数也采用回绕乘法；极端累计输入超过 `u64` 位长时按模 2^64 编码，与无符号整数回绕意图一致。内部拼接与填充会分配 `Vec<u8>`：每次 `Write` 克隆旧尾段并复制新输入，`pad` 再克隆尾段；核心压缩数组本身位于栈上。
+长度累加采用 `u64::wrapping_add`，字节转位数也采用回绕乘法，累计输入按模 2^64 编码。`Write` 只复制补齐现有分组所需的输入前缀和最后的尾段。`pad` 克隆尾段生成最终填充，核心压缩数组位于栈上。
 
 ## 依赖与调用关系
 
@@ -53,7 +53,7 @@
 
 主要上游调用边为：
 
-- `caching_sha2.rs::{CheckHashingPassword, NewHashPassword} -> hashCrypt(..., Sm3Hash)`，服务 `AuthTiDBSM3Password` 的校验和生成；
+- `caching_sha2.rs` 的校验和生成入口经 `hashCrypt` 调用 `Sm3Hash` 处理一次性摘要，经 `sm3_repeated_password_hash` 使用 `NewSM3`、`Write` 和 `Sum` 计算 DP。
 - `builtin_encryption.rs::sm3_hash -> Sm3Hash -> hex::encode`，形成标量 SQL 可见十六进制值；
 - `builtin_encryption_vec.rs::sm3_vec -> Sm3Hash -> hex::encode`，对非 NULL 行生成向量结果并保留 NULL；
 - `tidb_sm3_test.rs` 与 `migration_aster_unit_test.rs` 直接调用 `Sm3Hash`/`NewSM3` 验证固定向量、流式行为和认证组合。
@@ -64,7 +64,7 @@ RustCodeGraph 的精确 `callees Sm3Hash` 也识别到 Rust 实现调用 `Write`
 
 该摘要核心没有业务错误分支。`Write` 返回 `Result<usize, Infallible>`，并总是返回 `Ok(input.len())`；`Sm3Hash` 和 `Sum` 因此忽略其结果是类型安全的。`update` 中四字节切片转数组使用 `unwrap`，但循环前保证仅在 `msg.len() >= 64` 时读取一个完整块，且索引只覆盖该块的前 64 字节，所以在该不变量下不会因短切片失败。
 
-输入边界包括空消息、恰好跨越 56 字节填充阈值、恰好 64 字节和多块消息。`pad` 的模循环会为尾段长度大于等于 56 的情况自然增加第二个最终块。现有固定向量覆盖 3 字节和 64 字节输入，流式测试覆盖跨多次 `Write` 的合并；空输入及 55/56/63/64/65 字节的系统化边界未在指定测试中直接展示，扩展时应补充。
+输入边界包括空消息、恰好跨越 56 字节填充阈值、恰好 64 字节和多块消息。`pad` 的模循环会为尾段长度大于等于 56 的情况增加第二个最终块。`test_sm3` 对 3 字节和 64 字节的固定向量按 1、3、31、63、64、65 字节切分，核对每次写入返回的字节数及最终摘要。
 
 必须特别保留 `Sum` 的现状：虽然 Go 注释声称把摘要追加到输入且不改变状态，实际 Go 代码会先 `Write(in)`，随后只返回新切出的摘要区域。Rust 测试 `sum_with_input_returns_only_digest_and_updates_state` 明确锁定了“只返回 32 字节且输入进入状态”的行为，不能按通用 `hash.Hash::Sum` 直觉擅自改写。
 
@@ -74,11 +74,13 @@ RustCodeGraph 的精确 `callees Sm3Hash` 也识别到 Rust 实现调用 `Write`
 
 状态方法需要 `&mut self`，Rust 借用规则可阻止无同步的同一实例并发修改；文件本身没有提供跨线程共享包装。并发调用应为每个请求或行创建独立实例（一次性 `Sm3Hash` 天然如此），或由调用者在共享实例外加同步。只读辅助计算没有全局可变状态，因此多个独立摘要实例互不干扰。
 
-性能上，压缩过程没有堆分配，但 `Write` 每次都会克隆尾段并把输入复制进新 `Vec`，向量表达式也会为每行创建摘要和十六进制结果。若优化缓冲复用，必须维持分块、累计位长、尾段不变量和 Go 对齐结果，并用独立基准或大输入测试证明收益。
+`Write` 复用最多容纳一个分组的尾段缓冲区。`update` 从借用的切片读取完整分组，压缩过程使用栈上的工作数组。
 
 ## 与 Go 版本的对应关系
 
 Rust 用 `wrapping_add` 明确表达 Go `uint32` 的自然回绕，避免调试构建的整数溢出检查改变算法。
+
+流式写入对应 Go 提交 `54f06aa59433e00aad65023b824720a2901ec474`，采用相同的补齐尾段、直接处理完整输入块和缓存剩余字节顺序。
 
 API 层存在两处明确差异。Go `NewSM3() hash.Hash` 返回接口对象，Rust `NewSM3() -> sm3` 返回具体类型，源码注释也标明尚未以等价 trait object 抽象。Go `Write` 的错误值恒为 `nil`，Rust 用 `Infallible` 表达不可能失败。Go 的 `Sum(in)` 通过切片容量操作最终只返回摘要区域；Rust 直接新建容量为 32 的向量，保持可观察返回值一致。
 
@@ -90,6 +92,6 @@ Rust 额外的 `sum_with_input_returns_only_digest_and_updates_state` 固化 Go 
 
 若引入统一摘要 trait，应从 `NewSM3` 的返回类型及 `Write`/`Sum` 契约接入，同时检查 `caching_sha2.rs::hashCrypt` 的函数参数类型。尤其不能在没有迁移调用者和测试的情况下把 `Sum(input)` 改成标准“追加但不写入状态”语义；这会破坏已经记录的 Go 兼容行为。
 
-若优化分配，可让 `Write` 先填满现有尾段、直接压缩输入中的完整块、只复制最终余数；验证必须证明 `length` 仍按全部输入累计、`digest` 只提交完整块、`unhandleMsg.len() < 64`。若改变 SQL 可见编码或 NULL 行为，应在 `pkg/expression/builtin_encryption.rs`、`builtin_encryption_vec.rs` 及其独立测试中处理，而不是把十六进制或 SQL 语义塞进本文件。
+修改分配路径时，验证 `length` 按全部输入累计、`digest` 只提交完整块、`unhandleMsg.len() < 64`。若改变 SQL 可见编码或 NULL 行为，应在 `pkg/expression/builtin_encryption.rs`、`builtin_encryption_vec.rs` 及其独立测试中处理。
 
 安全与兼容风险集中在字节序、模 2^32 加法、填充长度和 API 状态语义；性能风险集中在短块多次写入时的复制。任何行为变化都应同时与 `tidb_sm3.go` 逐项比较，并确认认证派生和标量/向量表达式两个上游表面。

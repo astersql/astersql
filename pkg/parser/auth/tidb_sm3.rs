@@ -210,18 +210,29 @@ impl sm3 {
     }
 
     /// Write 对应 Go 的 io.Writer 方法：接收任意长度数据，处理完整分组并缓存尾段。
-    pub fn Write(&mut self, input: &[u8]) -> Result<usize, std::convert::Infallible> {
+    pub fn Write(&mut self, mut input: &[u8]) -> Result<usize, std::convert::Infallible> {
         let to_write = input.len();
         self.length = self
             .length
             .wrapping_add((input.len() as u64).wrapping_mul(8));
 
-        // 先拼接上次不足一块的尾部，确保跨 Write 调用的分组边界与 Go 一致。
-        let mut msg = self.unhandleMsg.clone();
-        msg.extend_from_slice(input);
-        let nblocks = msg.len() / self.BlockSize();
-        self.digest = self.update(&msg);
-        self.unhandleMsg = msg[nblocks * self.BlockSize()..].to_vec();
+        let block_size = self.BlockSize();
+        // 先补齐上次的尾段，再直接压缩输入中的完整分组。
+        if !self.unhandleMsg.is_empty() {
+            let take = (block_size - self.unhandleMsg.len()).min(input.len());
+            self.unhandleMsg.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            if self.unhandleMsg.len() < block_size {
+                return Ok(to_write);
+            }
+            self.digest = self.update(&self.unhandleMsg);
+            self.unhandleMsg.clear();
+        }
+
+        let full_blocks_len = input.len() / block_size * block_size;
+        let (blocks, tail) = input.split_at(full_blocks_len);
+        self.digest = self.update(blocks);
+        self.unhandleMsg.extend_from_slice(tail);
         Ok(to_write)
     }
 
