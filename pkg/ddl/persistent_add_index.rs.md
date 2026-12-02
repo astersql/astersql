@@ -16,7 +16,9 @@ step、write；JobExecutionContext、Job、IndexInfo、TableInfo。
 
 读取真实事务元数据，持久化在线索引schema状态，经既有Backfill DXF导入及临时索引合并后发布；取消进入rollback元数据与既有GC流程。
 
-实际分配的IndexID在首个schema步骤持久化回prepared_index及标准index_args；恢复时按ID和名称共同定位。回滚仅清理本任务已进入schema状态且尚未Public的索引，启动前取消不以SQL预测ID或同名索引证明所有权。
+首个 schema 步骤把实际分配的 IndexID 持久化到 `prepared_index` 及标准 `index_args`。恢复时按 ID 和名称共同定位。
+
+排队作业在 `SchemaState::None` 时直接转为 `Cancelled` 并返回 DDL 错误 8214。分支在参数解码和表元数据读取之前执行，同名同 ID 的既有索引保持原状态，也不分配 schema version 或登记索引清理。适配器已发布 `DeleteOnly` 或 `WriteOnly`、重组仍未启动时，取消会把作业转为 `Rollingback`，并把该作业拥有的未公开索引置为 `DeleteOnly`。只有索引状态变化才发布 schema version。后续回滚步骤删除该索引元数据并持久化 GC 使用的完成参数。
 
 ## 数据与状态
 
@@ -37,6 +39,8 @@ persistent_actions分派，SQL normal_ddl_submit创建任务，SystemSession的i
 ## 与 Go 版本的对应关系
 
 0766a90d525d4e78b2739f170157408e39f1ec87增加NextGen ingest disk-full重试。本文件是用户授权补齐的必要生产链，复用现有组件，不代表完整Go onCreateIndex已复刻。
+
+`8523c574c48b32f719d81c392304db44678a4934` 的 `convertNotReorgAddIdxJob2RollbackJob` 在 `StateNone` 直接取消。Rust 适配器在已发布分支通过预备参数中的实际索引 ID 和名称定位元数据，并用返回的 schema version 让 worker 提交状态变化。取消错误保存在持久化作业。
 
 ## 扩展指南
 

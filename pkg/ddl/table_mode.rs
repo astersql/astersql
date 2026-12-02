@@ -226,7 +226,9 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
                 must_rollback_transaction: false,
             });
         }
-        if job.state == JobState::Cancelling && !partition_rollback {
+        let dispatch_cancellation =
+            partition_rollback || crate::persistent_add_index::can_convert_cancellation(job);
+        if job.state == JobState::Cancelling && !dispatch_cancellation {
             if job.tp == astersql_meta_model::group_3::ACTION_CREATE_MATERIALIZED_VIEW
                 && job.schema_state == astersql_meta_model::SchemaState::WriteReorganization
             {
@@ -274,7 +276,7 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
                 Ok(Vec::new())
             })?;
             let stage = stage.ok_or("DDL transaction did not stage its action")?;
-            if current.state != JobState::Rollingback && !partition_rollback {
+            if current.state != JobState::Rollingback && !dispatch_cancellation {
                 current.state = JobState::Running;
             }
             let action = crate::persistent_actions::step(context, &mut current);

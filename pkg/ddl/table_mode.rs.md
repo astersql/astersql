@@ -32,7 +32,7 @@
 
 1. worker 先通过 `DdlJobPolicy::runnable` 做升级期/暂停策略判断，并通过 `DdlSchemaBarrier::recover` 处理旧 owner 遗留同步；接口约束见 [`job_worker.rs`](./job_worker.rs) 的 `DurableJobExecutor`。
 2. `NormalDdlExecutor::step` 首先要求 `persistent_actions::handler_available(job.tp)`；未知且非终态 action 立即报错，避免没有实现的 action 被当作成功。
-3. `Paused` 保持不动；`Pausing` 转为 `Paused` 并记录 `[ddl:8262]`；`Cancelling` 通常转为 `Cancelled`，但处于 `WriteReorganization` 的 create-materialized-view 会进入 `Rollingback`。已有终态直接进入 `finish`。
+3. `Paused` 保持不动，`Pausing` 转为 `Paused` 并记录 `[ddl:8262]`。排队的 ADD INDEX 直接取消并进入 `finish`。已发布 `DeleteOnly` 或 `WriteOnly`、仍未启动重组的适配器 ADD INDEX 作业保留 `Cancelling`，由持久化索引步骤转换回滚。分区回滚也由各自的持久化步骤处理。处于 `WriteReorganization` 的 create-materialized-view 直接进入 `Rollingback`。已有终态直接进入 `finish`。
 4. 执行器通过 Go wire encode/decode 复制一个内存 job，再补回未进入持久化 JSON 的 `multi_schema_info`、`need_reorg` 和 decoded `args`。`with_execution_context` 打开真实 worker 上下文，先 `StageStatement`，再调用 `persistent_actions::step`。
 5. action 成功时 `ReleaseStatement` 并记录 schema version；action 失败时 `CleanupStatement`，把错误和计数写回 job，超过 `error_limit` 且可回滚时置为 `Cancelling`。action 失败时还读取 execution context 的 `must_rollback_transaction_on_error()`，以共享 `AtomicBool` 的 Release/Acquire 传给 `DurableJobStep.must_rollback_transaction`。普通返回路径传播该标志；Paused、Pausing、取消特例及 finish 返回 false。这类 action 错误通常是可持久化的 job 结果；stage/存储等基础设施错误从 `step` 返回 `Err`。
 6. action 75 在 `persistent_actions::step_metadata` 中进入 `on_persistent_alter_table_mode`：解析 V1 数组首元素或 V2 对象，读取数据库和完整表，验证模式值及 `CanTransitionTo`，no-op 直接完成；真实变更调用 `update_version_and_table` 写表、schema version/diff，再以 Public schema state 完成 job。

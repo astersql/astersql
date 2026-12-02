@@ -94,10 +94,8 @@ pub fn step(
     if matches!(job.tp, 4 | 87 | 88 | 94) {
         return crate::persistent_masking_actions::drop_table(context, job);
     }
-    if job.tp == 7
-        && serde_json::from_slice::<serde_json::Value>(&job.raw_args)
-            .ok()
-            .is_some_and(|args| args.get("prepared_index").is_some())
+    if crate::persistent_add_index::is_queued_cancellation(job)
+        || crate::persistent_add_index::has_prepared_index(job)
     {
         return crate::persistent_add_index::step(context, job);
     }

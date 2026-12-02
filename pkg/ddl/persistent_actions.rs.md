@@ -97,7 +97,7 @@ schema version、diff、DB/Table 元数据和重新编码的 job 行属于一次
 
 ### 0766a90d52 限定前置接线
 
-带prepared_index的ADD INDEX任务分派至限定适配；其他既有初始化入口保留。
+带 `prepared_index` 的 ADD INDEX 作业分派到持久化索引适配器。处于 `None` 的取消作业也进入该适配器，分派发生在读取原始参数之前，覆盖 Go 兼容的 V1 和 V2 参数。
 
 依据：来源Go ingest错误分类/NextGen重试与原自动恢复测试，以及用户明确授权的限定前置执行链。限定生产链已通过持久化 SQL/DXF/MVCC 恢复回归；真实集群部署仍需独立验证。
 
