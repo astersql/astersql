@@ -33,10 +33,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+
+use astersql_br_pkg_stream::stream_metas::{MigrationExtension, NewMigration};
+use astersql_br_pkg_stream::stubs::Storage as StreamStorage;
 
 use crate::stubs::{
     BackupFileSet, BatchBackupFileSet, Context, Copier, Error, ExternalStorage, PdClient, Result,
@@ -126,11 +128,41 @@ pub struct pitrCollector {
     maxCopyConcurrency: i32,
     ingestedSSTMeta: Mutex<ingestedSSTsMeta>,
     persistLock: Mutex<()>,
-    putMigOnce: AtomicBool,
+    migrationPrepared: Mutex<bool>,
     tso: Box<dyn Fn(&Context) -> Result<u64> + Send + Sync>,
     restoreSuccess: Box<dyn Fn() -> bool + Send + Sync>,
-    migration_paths: Mutex<Vec<String>>,
     concControl: CopyConcurrency,
+}
+
+struct MigrationStorage {
+    storage: Arc<dyn Copier>,
+    ctx: Context,
+}
+
+impl StreamStorage for MigrationStorage {
+    fn ReadFile(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+        self.storage
+            .ReadFile(&self.ctx, path)
+            .map_err(|err| err.to_string())
+    }
+
+    fn WriteFile(&self, path: &str, data: &[u8]) -> std::result::Result<(), String> {
+        self.storage
+            .WriteFile(&self.ctx, path, data)
+            .map_err(|err| err.to_string())
+    }
+
+    fn ListFiles(&self, prefix: &str) -> std::result::Result<Vec<(String, i64)>, String> {
+        // Migration loading uses only the object paths.
+        self.storage
+            .WalkDir(&self.ctx, &format!("{prefix}/"))
+            .map(|paths| paths.into_iter().map(|path| (path, 0)).collect())
+            .map_err(|err| err.to_string())
+    }
+
+    fn DeleteFile(&self, path: &str) -> std::result::Result<(), String> {
+        Err(format!("migration publication cannot delete {path}"))
+    }
 }
 
 impl pitrCollector {
@@ -389,26 +421,41 @@ impl pitrCollector {
         self.doPersistExtraBackupMeta(ctx)
     }
 
-    /// `prepareMig`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
-    /// 留意空集合、取消上下文与默认值是否保持一致。
+    /// Persists the initial backup metadata before publishing its migration.
     pub fn prepareMig(&self, ctx: &Context) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        self.migration_paths.lock().unwrap().push(self.metaPath());
         self.resetCommitting();
-        self.persistExtraBackupMeta(ctx)
+        // A restore retry uses a new path and cannot repair a dangling reference.
+        self.persistExtraBackupMeta(ctx)?;
+
+        let task = self
+            .taskStorage
+            .as_ref()
+            .ok_or_else(|| Error::new("task storage missing"))?;
+        let meta_path = self.metaPath();
+        let mut migration = NewMigration();
+        migration.IngestedSstPaths.push(meta_path.clone());
+        let extension = MigrationExtension(Arc::new(MigrationStorage {
+            storage: Arc::clone(task),
+            ctx: ctx.clone(),
+        }));
+        extension.AppendMigration(&migration).map_err(|err| {
+            Error::Annotatef(
+                Error::new(err.to_string()),
+                format!("failed to add the extra backup at path {meta_path}"),
+            )
+        })?;
+        Ok(())
     }
 
-    /// `prepareMigIfNeeded`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
-    /// 留意空集合、取消上下文与默认值是否保持一致。
+    /// Serializes the first successful preparation and lets later batches retry failures.
     pub fn prepareMigIfNeeded(&self, ctx: &Context) -> Result<()> {
-        if self
-            .putMigOnce
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
+        let mut prepared = self.migrationPrepared.lock().unwrap();
+        if !*prepared {
             self.prepareMig(ctx)?;
+            *prepared = true;
         }
         Ok(())
     }
@@ -459,12 +506,6 @@ impl pitrCollector {
                 ..Default::default()
             },
         };
-    }
-
-    /// `migration_paths_for_test`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
-    /// 留意空集合、取消上下文与默认值是否保持一致。
-    pub fn migration_paths_for_test(&self) -> Vec<String> {
-        self.migration_paths.lock().unwrap().clone()
     }
 
     /// `files_for_test`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
@@ -553,10 +594,9 @@ pub fn newPiTRCollForTest(deps: PiTRCollDep) -> Result<pitrCollector> {
             maxCopyConcurrency: 0,
             ingestedSSTMeta: Mutex::new(ingestedSSTsMeta::default()),
             persistLock: Mutex::new(()),
-            putMigOnce: AtomicBool::new(false),
+            migrationPrepared: Mutex::new(false),
             tso: Box::new(|_| Ok(1)),
             restoreSuccess: Box::new(summary::Succeed),
-            migration_paths: Mutex::new(Vec::new()),
             concControl: CopyConcurrency::new(1),
         });
     }
@@ -577,12 +617,11 @@ pub fn newPiTRCollForTest(deps: PiTRCollDep) -> Result<pitrCollector> {
         maxCopyConcurrency: deps.maxCopyConcurrency,
         ingestedSSTMeta: Mutex::new(ingestedSSTsMeta::default()),
         persistLock: Mutex::new(()),
-        putMigOnce: AtomicBool::new(false),
+        migrationPrepared: Mutex::new(false),
         tso: deps.tso.unwrap_or_else(|| Box::new(|_| Ok(1))),
         restoreSuccess: deps
             .restoreSuccess
             .unwrap_or_else(|| Box::new(summary::Succeed)),
-        migration_paths: Mutex::new(Vec::new()),
         concControl: CopyConcurrency::new(1),
     };
     coll.init();

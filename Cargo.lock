@@ -1408,6 +1408,7 @@ version = "0.1.0"
 dependencies = [
  "astersql-br-pkg-errors",
  "astersql-br-pkg-restore",
+ "astersql-br-pkg-stream",
  "astersql-br-pkg-utils",
  "astersql-errors",
  "astersql-parser-mysql",

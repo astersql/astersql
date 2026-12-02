@@ -34,20 +34,65 @@
 //! 补充要点2：PrepareMig 用例锁定 operation metadata 写出。
 //! 补充要点3：单文件与多文件用例覆盖 rewrite rule 聚合。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use astersql_br_pkg_stream::stream_metas::{NewMigration, nameOf};
+use astersql_br_pkg_stream::stubs::backuppb::Migration;
+
 use crate::pitr_collector::{PiTRCollDep, newPiTRCollForTest, pitrCollector};
 use crate::stubs::{
-    BackupFileSet, Context, Copier, ExternalStorage, MemStorage, Result, RewriteRules,
+    BackupFileSet, Context, Copier, Error, ExternalStorage, MemStorage, Result, RewriteRules,
     TableIDRemap, backuppb, import_sstpb,
 };
 
+#[derive(Default)]
+struct WriteFailureStorage {
+    inner: Arc<MemStorage>,
+    fail_write_path: Mutex<Option<String>>,
+}
+
+impl ExternalStorage for WriteFailureStorage {
+    fn WriteFile(&self, ctx: &Context, path: &str, data: &[u8]) -> Result<()> {
+        if self.fail_write_path.lock().unwrap().as_deref() == Some(path) {
+            return Err(Error::new(format!(
+                "injected metadata write failure: {path}"
+            )));
+        }
+        self.inner.WriteFile(ctx, path, data)
+    }
+
+    fn ReadFile(&self, ctx: &Context, path: &str) -> Result<Vec<u8>> {
+        self.inner.ReadFile(ctx, path)
+    }
+
+    fn FileExists(&self, ctx: &Context, path: &str) -> Result<bool> {
+        self.inner.FileExists(ctx, path)
+    }
+
+    fn WalkDir(&self, ctx: &Context, prefix: &str) -> Result<Vec<String>> {
+        self.inner.WalkDir(ctx, prefix)
+    }
+}
+
+impl Copier for WriteFailureStorage {
+    fn CopyFrom(
+        &self,
+        ctx: &Context,
+        from: &dyn ExternalStorage,
+        src: &str,
+        dst: &str,
+    ) -> Result<()> {
+        self.inner.CopyFrom(ctx, from, src, dst)
+    }
+}
+
 /// `PiTRCollT`：承载状态/配置；关注谁填充、谁消费、何时需要回写。
 struct PiTRCollT {
-    coll: pitrCollector,
+    coll: Arc<pitrCollector>,
     tso_cnt: Arc<AtomicU64>,
     success: Arc<AtomicBool>,
     restore: Arc<MemStorage>,
@@ -59,8 +104,12 @@ impl PiTRCollT {
     /// `new`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
     /// 留意空集合、取消上下文与默认值是否保持一致。
     fn new() -> Self {
-        let restore = Arc::new(MemStorage::default());
         let task = Arc::new(MemStorage::default());
+        Self::with_task_storage(task.clone(), task)
+    }
+
+    fn with_task_storage(task: Arc<MemStorage>, task_storage: Arc<dyn Copier>) -> Self {
+        let restore = Arc::new(MemStorage::default());
         let tso_cnt = Arc::new(AtomicU64::new(0));
         let success = Arc::new(AtomicBool::new(false));
         let tso_c = tso_cnt.clone();
@@ -68,7 +117,7 @@ impl PiTRCollT {
         let deps = PiTRCollDep {
             enabled: true,
             Storage: Some(restore.clone()),
-            TaskStorage: Some(task.clone()),
+            TaskStorage: Some(task_storage),
             name: "test-pitr".into(),
             restoreUUID: vec![7; 16],
             maxCopyConcurrency: 4,
@@ -80,7 +129,7 @@ impl PiTRCollT {
         };
         let coll = newPiTRCollForTest(deps).unwrap();
         Self {
-            coll,
+            coll: Arc::new(coll),
             tso_cnt,
             success,
             restore,
@@ -139,7 +188,24 @@ impl PiTRCollT {
             ..Default::default()
         };
         self.success.store(false, Ordering::SeqCst);
-        self.coll = newPiTRCollForTest(deps).unwrap();
+        self.coll = Arc::new(newPiTRCollForTest(deps).unwrap());
+    }
+
+    fn published_migration_paths(&self) -> Vec<String> {
+        self.task
+            .WalkDir(&self.cx, "v1/migrations/")
+            .unwrap()
+            .into_iter()
+            .flat_map(|path| {
+                let data = self.task.ReadFile(&self.cx, &path).unwrap();
+                Migration::Unmarshal(&data).unwrap().IngestedSstPaths
+            })
+            .collect()
+    }
+
+    fn read_persisted_metadata(&self) -> backuppb::IngestedSSTs {
+        let data = self.task.ReadFile(&self.cx, &self.coll.metaPath()).unwrap();
+        serde_json::from_slice(&data).unwrap()
     }
 }
 
@@ -162,21 +228,98 @@ fn batch(name: &str, remap: Option<(i64, i64)>) -> Vec<BackupFileSet> {
     }]
 }
 
-/// TestPiTRCollectorPrepareMigWritesOperationMetadata — Go same (slim: migration path).
+/// The published migration references the persisted initial backup metadata.
 #[test]
-/// 测试 `test_pitr_collector_prepare_mig_writes_operation_metadata`：锁定与 Go 对应场景一致的可观察行为。
-/// 关注前置 fixture、断言边界与失败时不应产生的副作用。
 fn test_pitr_collector_prepare_mig_writes_operation_metadata() {
     let coll = PiTRCollT::new();
     coll.coll.prepareMig(&coll.cx).unwrap();
-    let paths = coll.coll.migration_paths_for_test();
-    assert_eq!(paths.len(), 1);
-    assert!(paths[0].contains("extbackupmeta"));
+    assert_eq!(coll.published_migration_paths(), [coll.coll.metaPath()]);
+    let metadata = coll.read_persisted_metadata();
+    assert!(!metadata.Finished);
+    assert!(metadata.Files.is_empty());
+    assert!(metadata.RewrittenTables.is_empty());
+    coll.done();
+}
+
+#[test]
+fn test_pitr_collector_prepare_mig_writes_operation_metadata_after_storage_recovers() {
+    let storage = Arc::new(WriteFailureStorage::default());
+    let mut coll = PiTRCollT::with_task_storage(storage.inner.clone(), storage.clone());
+    let failed_path = coll.coll.metaPath();
+    *storage.fail_write_path.lock().unwrap() = Some(failed_path.clone());
+    let error = coll.coll.prepareMig(&coll.cx).unwrap_err();
     assert!(
-        coll.task
-            .FileExists(&coll.cx, &coll.coll.metaPath())
-            .unwrap()
+        error
+            .to_string()
+            .contains("injected metadata write failure")
     );
+    assert!(coll.published_migration_paths().is_empty());
+    assert!(!coll.task.FileExists(&coll.cx, &failed_path).unwrap());
+
+    coll.reopen();
+    coll.coll.prepareMig(&coll.cx).unwrap();
+    assert_eq!(coll.published_migration_paths(), [coll.coll.metaPath()]);
+    assert!(!coll.task.FileExists(&coll.cx, &failed_path).unwrap());
+    coll.done();
+}
+
+#[test]
+fn test_pitr_collector_prepare_mig_writes_operation_metadata_on_next_batch() {
+    let storage = Arc::new(WriteFailureStorage::default());
+    let coll = PiTRCollT::with_task_storage(storage.inner.clone(), storage.clone());
+    let meta_path = coll.coll.metaPath();
+    *storage.fail_write_path.lock().unwrap() = Some(meta_path.clone());
+    let first_batch = batch("a.sst", Some((1, 10)));
+    let Err(error) = coll.coll.onBatch(&coll.cx, &first_batch) else {
+        panic!("a batch with failed metadata preparation returned a completion callback");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("injected metadata write failure")
+    );
+    assert!(coll.published_migration_paths().is_empty());
+
+    *storage.fail_write_path.lock().unwrap() = None;
+    let wait = coll.must_start_restore_batch(first_batch);
+    assert!(!coll.read_persisted_metadata().Finished);
+    wait().unwrap();
+    let persisted_rewrites = || {
+        coll.read_persisted_metadata()
+            .RewrittenTables
+            .into_iter()
+            .map(|remap| (remap.AncestorUpstream, remap.Upstream))
+            .collect::<HashMap<_, _>>()
+    };
+    assert_eq!(coll.published_migration_paths(), [meta_path.clone()]);
+    assert_eq!(persisted_rewrites(), HashMap::from([(1, 10)]));
+
+    coll.must_start_restore_batch(batch("b.sst", Some((2, 20))))().unwrap();
+    assert_eq!(coll.published_migration_paths(), [meta_path]);
+    assert_eq!(persisted_rewrites(), HashMap::from([(1, 10), (2, 20)]));
+    coll.done();
+}
+
+#[test]
+fn test_pitr_collector_prepare_mig_writes_operation_metadata_before_migration_retry() {
+    let storage = Arc::new(WriteFailureStorage::default());
+    let coll = PiTRCollT::with_task_storage(storage.inner.clone(), storage.clone());
+    let meta_path = coll.coll.metaPath();
+    let mut migration = NewMigration();
+    migration.IngestedSstPaths.push(meta_path.clone());
+    let migration_path = format!("v1/migrations/{}", nameOf(&migration, 1));
+    *storage.fail_write_path.lock().unwrap() = Some(migration_path.clone());
+    let Err(error) = coll.coll.onBatchOwned(&coll.cx, &[]) else {
+        panic!("a batch with failed migration publication returned a completion callback");
+    };
+    assert!(error.to_string().contains(&meta_path));
+    assert!(error.to_string().contains(&migration_path));
+    assert!(!coll.read_persisted_metadata().Finished);
+    assert!(coll.published_migration_paths().is_empty());
+
+    *storage.fail_write_path.lock().unwrap() = None;
+    coll.coll.onBatchOwned(&coll.cx, &[]).unwrap().unwrap()().unwrap();
+    assert_eq!(coll.published_migration_paths(), [meta_path]);
     coll.done();
 }
 
@@ -359,6 +502,7 @@ fn test_concurrency() {
     }
     assert_eq!(observed_max, 2);
     assert_eq!(coll.files_for_test().len(), 10);
+    assert_eq!(task.WalkDir(&ctx, "v1/migrations/").unwrap().len(), 1);
     coll.close().unwrap();
 }
 
