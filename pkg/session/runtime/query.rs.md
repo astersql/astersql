@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+MySQL `SOUNDEX` 的投影保留正式签名描述，嵌套表达式和筛选复用关系求值入口。元数据暴露参数派生的字符集及排序规则，结果借用已有的字节载体供嵌套 `HEX` 与协议层消费。
+
 1. 识别与求值关系表达式。`relational_query_expression_value` 处理列、变量、聚合、标量/比较/IN/EXISTS 子查询、`CASE`、类型转换、函数、行比较及三值逻辑，并把未特化的表达式交给父模块的 `relational_expression_value`。
 2. 执行聚合和窗口。`relational_aggregate_value` 实现 `count`、`sum`、`avg`、`min/max`、`bit_xor`、`group_concat`、`any_value` 等；`relational_window_query_expression_value` 将窗口节点交给 `relational_window_value`，同时允许 `coalesce`/`ifnull` 和 `CASE` 嵌套窗口结果。
 3. 形成查询结果及元数据。`relational_query_node_result_fields` 从物理表、虚拟系统表、派生表、CTE、通配符和表达式推导 `ConcreteResultField`；`execute_relational_query_record_set` 将内部 `InsertSelectRows` 转换为 `ConcreteRecordSet`，并保留空结果的列元数据。

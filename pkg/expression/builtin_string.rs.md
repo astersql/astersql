@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+`SOUNDEX` 使用原参数字符集选择 UTF-8、Latin-1 或 binary 分类。UTF-8 无效序列逐字节处理，Latin-1 使用 MySQL cp1252 字母表，binary 只接受 ASCII 字母。首字母保留原始字节，ASCII 首字母转大写。零码与分隔符不打断相同编码，结果至少补至四个字符，且保留更长编码。
+
 - 用 `STRING_FUNCTION_SPECS` 保存 44 个字符串函数的名称、参数数量范围、返回值族、包大小敏感性，以及是否有 binary/UTF-8 两套签名；`stringFunctionSpec` 和 `verifyStringFunctionArgs` 提供大小写无关的查找与参数个数校验。
 - 实现两类边界：binary 路径按字节处理，UTF-8 路径按 Unicode 标量值（Rust `char`，对应 Go `rune`）处理。典型成对实现包括 `leftBytes`/`leftUtf8`、`substringBytes`/`substringUtf8`、`lpadBytes`/`lpadUtf8`、`insertBinary`/`insertUtf8`、`translateBinary`/`translateUtf8`。
 - 保留 SQL NULL 与限制条件的核心语义。无法由普通返回值表达的 NULL、非法输入、未知字符集、溢出或 `max_allowed_packet` 超限通常合并为 `None`；真正的 SQL 错误/警告转换仍应由上层表达式包装器完成。

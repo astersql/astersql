@@ -2064,3 +2064,69 @@ pub fn benchmark_vectorized_builtin_string_func2() {
     // Go: benchmarkVectorizedBuiltinFunc(b, vecBuiltinStringCases2)
     // Go: }
 }
+
+#[test]
+fn TestSoundexVectorized() {
+    use crate::{BuildContext, NewFunctionBase, chunk, mysql, types};
+
+    let context = exprstatic::NewExprContext(vec![exprstatic::WithEvalCtx(std::sync::Arc::new(
+        exprstatic::NewEvalContext(vec![exprstatic::WithCurrentDB("test".into())]),
+    ))]);
+    let eval = context.GetEvalCtx();
+    for (charset, collate, rows) in [
+        (
+            "utf8mb4",
+            "utf8mb4_bin",
+            [
+                (&b""[..], &b""[..]),
+                (b"Quadratically", b"Q36324"),
+                ("éabc".as_bytes(), "é120".as_bytes()),
+            ],
+        ),
+        (
+            "binary",
+            "binary",
+            [
+                (&b""[..], &b""[..]),
+                (b"Quadratically", b"Q36324"),
+                (b"\xe9abc", b"A120"),
+            ],
+        ),
+        (
+            "latin1",
+            "latin1_bin",
+            [
+                (&b""[..], &b""[..]),
+                (b"Quadratically", b"Q36324"),
+                (b"\xe9abc", b"\xe9120"),
+            ],
+        ),
+    ] {
+        let mut tp = *types::NewFieldType(mysql::TypeVarString);
+        tp.SetCharset(charset.into());
+        tp.SetCollate(collate.into());
+        let f = NewFunctionBase(
+            &context,
+            "soundex",
+            *types::NewFieldType(mysql::TypeUnspecified),
+            vec![Box::new(crate::Column::new(tp.clone(), 1, 1, 0))],
+        )
+        .unwrap();
+        assert!(f.Vectorized(), "{charset}");
+        let mut input = chunk::NewChunkWithCapacity(vec![tp], rows.len() + 1);
+        for (value, _) in rows {
+            input.AppendBytes(0, value);
+        }
+        input.AppendNull(0);
+        input.SetSel(Some(vec![3, 2, 0, 1]));
+        let mut result = chunk::NewColumn(f.GetType(eval), input.NumRows());
+        f.VecEvalString(eval, &input, &mut result).unwrap();
+        assert!(result.IsNull(0));
+        for (index, expected) in [rows[2].1, rows[0].1, rows[1].1].into_iter().enumerate() {
+            assert!(!result.IsNull(index + 1));
+            assert_eq!(result.GetBytes(index + 1), expected, "{charset}");
+            let scalar = f.Eval(eval, input.GetRow(index + 1)).unwrap();
+            assert_eq!(scalar.GetBytes(), expected, "{charset}");
+        }
+    }
+}

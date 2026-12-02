@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+关系 SELECT 向正式 `SOUNDEX` 投影传递源字段类型，并对字节载体使用原始字节排序。Latin-1 表列经 `SOUNDEX` 投影时，`ORDER BY` 可按底层列的实际字节顺序返回结果。
+
 1. 递归识别并执行表源：物理/临时表、事务 overlay、视图、虚拟系统表、派生表和 CTE 均被规范化为 `InsertSelectRows`。
 2. 执行关系组合：支持 CROSS/INNER、LEFT、RIGHT、NATURAL/USING/ON、LATERAL，以及 UNION/INTERSECT/EXCEPT 的 DISTINCT/ALL 变体。
 3. 编排完整 SELECT 阶段：WITH、FROM、WHERE、GROUP BY、HAVING、Projection、DISTINCT、ORDER BY、LIMIT，并为相关子查询合并外层行。

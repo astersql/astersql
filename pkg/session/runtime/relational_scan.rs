@@ -1147,7 +1147,7 @@ pub(super) fn decode_relational_row_value(
         ) {
             row.insert(
                 relational_string_column_marker(&column.Name.L),
-                Some("1".to_owned()),
+                Some(column.GetCollate().to_owned()),
             );
         }
     }

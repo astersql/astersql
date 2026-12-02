@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+`SHOW BUILTINS` 从正式表达式注册表返回按名称排序的结果，列名为 `Supported_builtin_functions`。
+
 1. `execute_with_logger_and_hook` 将 SQL 解析为一个或多个 AST，逐条初始化 statement context、trace、RU、hint/binding、内存 tracker、告警与慢日志上下文，再调用 `execute_statement`。
 2. `execute_statement` 执行统一前置校验并按 AST 动态类型分发。它处理会话/权限/事务控制、DDL、DML、查询、EXPLAIN、PREPARE/EXECUTE、Plan Replayer、绑定、管理语句等；具体业务操作尽量下沉到相邻 runtime 子模块。
 3. `execute_prepare`、`execute_prepared` 与 `execute_simple_prepared_select_through_adapter` 管理命名预处理语句、参数绑定、schema/事务上下文感知的计划缓存，以及简单主键查询的 typed adapter 快路径。

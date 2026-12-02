@@ -171,6 +171,7 @@ pub static NULL_REJECT_NULL_PRESERVING_FUNCTIONS: &[&str] = &[
     "second", // parser_ast::Second is currently missing from the Rust AST surface.
     parser_ast::Sign,
     parser_ast::Sin,
+    parser_ast::Soundex,
     parser_ast::Space,
     parser_ast::Sqrt,
     parser_ast::StrToDate,

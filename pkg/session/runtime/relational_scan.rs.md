@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+扫描行用现有字符串列标记传递表字段排序规则，供 `SOUNDEX` 选择字符集模式与确定隐式 coercibility。
+
 1. 在事务、历史/陈旧快照、外部时间戳和最新提交快照之间选择正确的读取视图，并为 READ COMMITTED 锁定读叠加当前事务的本地写入（`scan_registered_table_with_limit`、`scan_registered_table_ranges`、`scan_latest_with_transaction_overlay*`）。
 2. 将记录前缀、整数聚簇主键条件和本地二级索引条件转换为 KV 范围，以正序/逆序和分区物理表范围执行扫描（`relational_row_scan_ranges`、`relational_primary_key_scan_ranges`、`secondary_index_predicate_bounds`）。
 3. 解码记录键和值，恢复 PK handle、DDL 新增列默认值、虚拟生成列、隐式 `_tidb_rowid` 及运行时类型标记（`decode_relational_row_value`）。

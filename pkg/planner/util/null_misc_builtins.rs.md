@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+`SOUNDEX` 登记在 NULL 保持表中，内部列为 NULL 时规划器可直接证明相应结果为 NULL。
+
 本文件只描述属性，不执行表达式求值，职责有三项：
 
 1. 用 `NULL_REJECT_NULL_PRESERVING_FUNCTIONS` 声明“任一参数必为 NULL 时，函数结果也必为 NULL”的函数名集合。
@@ -17,9 +19,9 @@
 ## 主要符号
 
 - `pub enum NullRejectTestMode`：测试类 builtin 的 NULL 结果模式。`ReturnsFalse` 表示 NULL 输入得到非 NULL 的 `FALSE`；`KeepsNull` 表示结果仍为 NULL。它派生 `Clone`、`Copy`、`PartialEq`、`Eq`，便于静态表保存并按值返回。
-- `pub static NULL_REJECT_NULL_PRESERVING_FUNCTIONS: &[&str]`：174 个不重复函数名组成的不可变切片。多数元素直接引用 `parser_ast::functions` 常量；`date`、`day`、`hour`、`minute`、`month`、`quarter`、`second`、`time`、`year` 暂以字符串字面量表示，因为注释明确记录 Rust AST 表面尚缺对应常量。
+- `pub static NULL_REJECT_NULL_PRESERVING_FUNCTIONS: &[&str]`：175 个不重复函数名组成的不可变切片。多数元素直接引用 `parser_ast::functions` 常量；`date`、`day`、`hour`、`minute`、`month`、`quarter`、`second`、`time`、`year` 暂以字符串字面量表示，因为注释明确记录 Rust AST 表面尚缺对应常量。
 - `pub static NULL_REJECT_REJECT_NULL_TESTS: &[(&str, NullRejectTestMode)]`：三项测试语义映射。`IsTruthWithoutNull` 和 `IsFalsity` 对应 `ReturnsFalse`，`IsTruthWithNull` 对应 `KeepsNull`。
-- `pub fn is_null_reject_null_preserving(name: &str) -> bool`：对 174 项切片做精确、区分大小写的线性查找。
+- `pub fn is_null_reject_null_preserving(name: &str) -> bool`：对 175 项切片做精确、区分大小写的线性查找。
 - `pub fn null_reject_test_mode(name: &str) -> Option<NullRejectTestMode>`：线性查找三项模式表，命中时复制枚举值，未命中返回 `None`。
 
 这些符号虽声明为 `pub`，但所在模块没有从 `lib.rs` 再导出且模块本身为私有；其实际可见用途是 crate 内部的 `null_misc.rs` 与同 crate 独立测试。
@@ -40,7 +42,7 @@
 
 所有数据都是进程生命周期内的只读静态数据：一个 `&[&str]` 和一个 `&[(&str, NullRejectTestMode)]`。查询函数不缓存、不分配集合、不修改全局状态；`is_null_reject_null_preserving` 返回布尔值，`null_reject_test_mode` 返回可复制的小枚举。
 
-函数身份使用 `expression::ScalarFunction.FuncName.L` 的规范化字符串，与 `parser_ast::functions` 中的名字比较。这一约定要求生产者和登记表使用同一规范化命名；查找本身不做小写化、别名展开或输入校验。174 项表采用线性扫描，时间复杂度为 O(n)，三项模式表同理但规模固定很小；当前实现以静态、无初始化开销为优先，没有哈希表状态。
+函数身份使用 `expression::ScalarFunction.FuncName.L` 的规范化字符串，与 `parser_ast::functions` 中的名字比较。这一约定要求生产者和登记表使用同一规范化命名；查找本身不做小写化、别名展开或输入校验。175 项表采用线性扫描，时间复杂度为 O(n)，三项模式表同理但规模固定很小；当前实现以静态、无初始化开销为优先，没有哈希表状态。
 
 ## 依赖与调用关系
 
@@ -70,13 +72,13 @@ RustCodeGraph 给出的直接调用边为：
 
 本文件没有锁、原子变量、线程、异步任务、通道、事务、I/O 或显式资源释放。两张表在程序装载后保持不可变，所有查询只借用 `&str` 并返回值类型，可被多个规划线程并发读取，不存在本文件内部的数据竞争或生命周期协调。
 
-查询不会持有调用方表达式或上下文，也不会延长任何计划对象生命周期。唯一需要关注的资源维度是热路径 CPU 成本：174 项线性比较可能在大量标量表达式证明中重复发生；若未来确有性能证据再改为更快结构，必须避免引入运行时初始化锁或改变确定性。
+查询不会持有调用方表达式或上下文，也不会延长任何计划对象生命周期。唯一需要关注的资源维度是热路径 CPU 成本：175 项线性比较可能在大量标量表达式证明中重复发生；若未来确有性能证据再改为更快结构，必须避免引入运行时初始化锁或改变确定性。
 
 ## 与 Go 版本的对应关系
 
 当前 Rust AST 缺少九个日期时间名称常量，所以 Rust 用同值字符串占位；这是表示形式差异，不是有意删减 Go 行为。Go 证明代码直接索引 map，Rust `null_misc.rs` 使用两个查询函数封装相同决策。
 
-测试覆盖尚不完全对称：Rust 的 `pkg/planner/util/null_misc_test.rs` 固定断言白名单长度为 174、测试表长度为 3、白名单无重复，并抽查 `GT`、`Cast` 和两个 truth 模式；同文件还通过 `test_is_null_rejected_proof_modes` 覆盖比较、IS NULL、NOT、AND/OR、IN 等消费行为。Go 的 `pkg/planner/util/null_misc_test.go::TestIsNullRejectedProofModes` 覆盖更广的 builtin/边界组合，并校验登记名称与 builtin 清单，因此扩展 Rust 清单时应同步检查两端，而不能只修改长度快照。
+测试覆盖尚不完全对称：Rust 的 `pkg/planner/util/null_misc_test.rs` 固定断言白名单长度为 175、测试表长度为 3、白名单无重复，并抽查 `GT`、`Cast`、`Soundex` 和两个 truth 模式；同文件还通过 `test_is_null_rejected_proof_modes` 覆盖比较、IS NULL、NOT、AND/OR、IN 等消费行为。Go 的 `pkg/planner/util/null_misc_test.go::TestIsNullRejectedProofModes` 覆盖更广的 builtin/边界组合，并校验登记名称与 builtin 清单，因此扩展 Rust 清单时应同步检查两端，而不能只修改长度快照。
 
 ## 扩展指南
 

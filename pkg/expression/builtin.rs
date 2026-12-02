@@ -2129,6 +2129,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "sign",
     "sin",
     "sleep",
+    "soundex",
     "space",
     "sqrt",
     "str_to_date",
@@ -3929,6 +3930,11 @@ pub mod formal_registry {
         /// 函数 `verifyArgsByCount`。
         pub fn verifyArgsByCount(&self, count: usize) -> Result<(), Error> {
             if count < self.minArgs || (self.maxArgs >= 0 && count > self.maxArgs as usize) {
+                if self.funcName == crate::ast::Soundex {
+                    return Err(crate::expression_errors_kernel::ErrIncorrectParameterCount
+                        .GenWithStackByArgs(&[self.funcName.as_str().into()])
+                        .into());
+                }
                 return Err(errors::New(format!(
                     "Incorrect parameter count in the call to native function '{}'",
                     self.funcName
@@ -4557,6 +4563,7 @@ pub mod formal_registry {
         Hex(bool),
         FindInSet,
         Space,
+        Soundex(crate::builtin_string_kernel::SoundexMode),
         Rpad,
         Insert,
         Like,
@@ -4630,6 +4637,32 @@ pub mod formal_registry {
     }
 
     impl CoreBuiltin {
+        /// Read plain chunk strings by byte. The general row string getter
+        /// decodes to UTF-8 and replaces invalid bytes before a byte consumer can use them.
+        fn string_argument_bytes(
+            &self,
+            ctx: &dyn EvalContext,
+            row: chunk::Row,
+        ) -> Result<Option<Vec<u8>>, Error> {
+            let arg = &self.base.args[0];
+            let tp = arg.GetType(ctx);
+            if tp.EvalType() == types::ETString
+                && !tp.Hybrid()
+                && let Some(column) = arg.as_any().downcast_ref::<crate::Column>()
+            {
+                let index = column.Index as usize;
+                return Ok((!row.IsNull(index)).then(|| row.GetBytes(index)));
+            }
+            let datum = arg.Eval(ctx, row)?;
+            if datum.IsNull() {
+                return Ok(None);
+            }
+            if datum.Kind() == types::KindBinaryLiteral {
+                return Ok(Some(datum.GetBytes()));
+            }
+            datum.ToBytes().map(Some)
+        }
+
         /// `set_user_variable`：builtin 内部辅助。
         fn set_user_variable(
             &self,
@@ -6261,7 +6294,7 @@ pub mod formal_registry {
                 CoreBuiltinKind::Uuid => {
                     Ok((crate::builtin_miscellaneous_kernel::uuid_v1(), false))
                 }
-                CoreBuiltinKind::Compression(_) => {
+                CoreBuiltinKind::Compression(_) | CoreBuiltinKind::Soundex(_) => {
                     let value = self.evalBinaryDatum(ctx, row).unwrap()?;
                     Ok((value.GetString(), value.IsNull()))
                 }
@@ -6310,14 +6343,6 @@ pub mod formal_registry {
                     }
                 }
                 CoreBuiltinKind::Hex(integer) => {
-                    if !integer && self.base.args[0].GetType(ctx).GetCharset() == "binary" {
-                        let value = self.base.args[0].Eval(ctx, row)?;
-                        return Ok((
-                            crate::builtin_string_kernel::hexString(&value.GetBytes()),
-                            value.IsNull(),
-                        ));
-                    }
-
                     if integer {
                         let (value, null) = self.base.args[0].EvalInt(ctx, row)?;
                         Ok((
@@ -6329,15 +6354,11 @@ pub mod formal_registry {
                             null,
                         ))
                     } else {
-                        let (value, null) = self.base.args[0].EvalString(ctx, row)?;
-                        Ok((
-                            if null {
-                                String::new()
-                            } else {
-                                crate::builtin_string_kernel::hexString(value.as_bytes())
-                            },
-                            null,
-                        ))
+                        let value = self.string_argument_bytes(ctx, row)?;
+                        Ok(match value {
+                            Some(bytes) => (crate::builtin_string_kernel::hexString(&bytes), false),
+                            None => (String::new(), true),
+                        })
                     }
                 }
                 CoreBuiltinKind::Space => {
@@ -6767,6 +6788,19 @@ pub mod formal_registry {
             ctx: &dyn EvalContext,
             row: chunk::Row,
         ) -> Option<Result<types::Datum, Error>> {
+            if let CoreBuiltinKind::Soundex(mode) = self.kind {
+                return Some(self.string_argument_bytes(ctx, row).map(|value| {
+                    let mut datum = types::Datum::default();
+                    if let Some(bytes) = value {
+                        datum.SetBytesAsString(
+                            crate::builtin_string_kernel::soundex(&bytes, mode),
+                            self.base.return_type.GetCollate().to_owned(),
+                            0,
+                        );
+                    }
+                    datum
+                }));
+            }
             let CoreBuiltinKind::Compression(decode) = self.kind else {
                 return None;
             };
@@ -6814,6 +6848,31 @@ pub mod formal_registry {
             input: &chunk::Chunk,
             result: &mut chunk::Column,
         ) -> Result<(), Error> {
+            if let CoreBuiltinKind::Soundex(mode) = self.kind {
+                let arg = &self.base.args[0];
+                let tp = arg.GetType(ctx);
+                let mut values = chunk::NewColumn(&self.base.return_type, input.NumRows());
+                if tp.EvalType() == types::ETString
+                    && !tp.Hybrid()
+                    && (arg.as_any().is::<crate::Column>()
+                        || arg
+                            .as_any()
+                            .downcast_ref::<crate::ScalarFunction>()
+                            .is_some_and(|f| f.FuncName.L == crate::ast::Soundex))
+                {
+                    arg.VecEvalString(ctx, input, &mut values)?;
+                } else {
+                    values.ReserveString(input.NumRows());
+                    for i in 0..input.NumRows() {
+                        match self.string_argument_bytes(ctx, input.GetRow(i))? {
+                            Some(bytes) => values.AppendBytes(&bytes),
+                            None => values.AppendNull(),
+                        }
+                    }
+                }
+                crate::builtin_string_vec_kernel::vec_soundex(mode, &values, result);
+                return Ok(());
+            }
             if matches!(self.kind, CoreBuiltinKind::Compression(_)) {
                 result.ReserveString(input.NumRows());
                 for i in 0..input.NumRows() {
@@ -6856,7 +6915,9 @@ pub mod formal_registry {
         fn vectorized(&self) -> bool {
             matches!(
                 self.kind,
-                CoreBuiltinKind::DateFormat | CoreBuiltinKind::Compression(_)
+                CoreBuiltinKind::DateFormat
+                    | CoreBuiltinKind::Compression(_)
+                    | CoreBuiltinKind::Soundex(_)
             )
         }
     }
@@ -8637,7 +8698,9 @@ pub mod formal_registry {
                 } else {
                     mysql::TypeVarString
                 });
-                if integer || argument_type.GetCharset() != "binary" {
+                // HEX consumes the original bytes of string inputs, including
+                // folded SOUNDEX results in a non-UTF-8 charset.
+                if argument_type.EvalType() != types::ETString {
                     args[0] = BuildCastFunction(ctx, &args[0], &target_type);
                 }
                 let mut return_type = field_type_for_eval_type(types::ETString);
@@ -9050,6 +9113,63 @@ pub mod formal_registry {
         GeneratedBuiltinFactoryOutput::new(signature, Box::new(CoreBuiltin { base, kind, ilike }))
     }
 
+    fn soundex_factory(
+        ctx: &dyn BuildContext,
+        mut args: Vec<Box<dyn Expression>>,
+        _metadata: &FunctionClassMetadata,
+    ) -> Result<GeneratedBuiltinFactoryOutput, Error> {
+        use crate::builtin_string_kernel::{SOUNDEX_MIN_LEN, SoundexMode};
+
+        let ec = crate::expression_collation::deriveCollation(
+            ctx,
+            crate::ast::Soundex,
+            &args,
+            types::ETString,
+            &[types::ETString],
+        )?;
+        let arg = crate::WrapWithCastAsString(ctx, args.remove(0));
+        let arg_type = arg.GetType(ctx.GetEvalCtx());
+        let mode = SoundexMode::from_type(arg_type);
+        let mut result = *types::NewFieldType(mysql::TypeVarString);
+        result.SetCharset(ec.Charset.clone());
+        result.SetCollate(ec.Collation.clone());
+        if arg_type.GetFlen() != types::UnspecifiedLength as isize {
+            let length = arg_type.GetFlen().max(SOUNDEX_MIN_LEN as isize);
+            result.SetFlen(length);
+            if length >= mysql::MaxBlobWidth as isize {
+                result.SetType(mysql::TypeLongBlob);
+            } else if length >= 65536 {
+                result.SetType(mysql::TypeMediumBlob);
+            }
+        }
+        if mode == SoundexMode::Binary {
+            types_dependency::field::SetBinChsClnFlag(&mut result);
+        } else if mysql::HasBinaryFlag(arg_type.GetFlag())
+            || (!types_dependency::metadata::IsNonBinaryStr(arg_type)
+                && !matches!(arg_type.GetType(), mysql::TypeEnum | mysql::TypeSet))
+        {
+            result.AddFlag(mysql::BinaryFlag);
+        }
+        if result.GetCharset().is_empty() {
+            let (charset, collation) = crate::charset::GetDefaultCharsetAndCollate();
+            result.SetCharset(charset);
+            result.SetCollate(collation);
+        }
+        let mut base = RegistryBuiltinBase::new_never(vec![arg], result);
+        base.SetCoercibility(ec.Coer);
+        base.SetRepertoire(ec.Repe);
+        base.collator = collate::GetCollatorWithCollate(ctx.NewCollationEnabled(), &ec.Collation);
+        base.SetCharsetAndCollation(ec.Charset, ec.Collation);
+        GeneratedBuiltinFactoryOutput::new(
+            "builtinSoundexSig",
+            Box::new(CoreBuiltin {
+                base,
+                kind: CoreBuiltinKind::Soundex(mode),
+                ilike: None,
+            }),
+        )
+    }
+
     macro_rules! core_factory {
         ($factory:ident, $name:literal) => {
             fn $factory(
@@ -9277,6 +9397,7 @@ pub mod formal_registry {
         ("hex", hex_factory),
         ("find_in_set", find_in_set_factory),
         ("space", space_factory),
+        ("soundex", soundex_factory),
         ("rpad", rpad_factory),
         ("insert", insert_factory),
         ("ifnull", ifnull_factory),
@@ -9750,6 +9871,7 @@ pub mod formal_registry {
         ("right", 2, 2),
         ("rtrim", 1, 1),
         ("rpad", 3, 3),
+        ("soundex", 1, 1),
         ("space", 1, 1),
         ("strcmp", 2, 2),
         ("substring", 2, 3),

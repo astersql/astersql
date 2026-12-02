@@ -2602,6 +2602,16 @@ impl ConcreteSession {
                 return Ok(Some(self.execute_show_materialized(show)?));
             }
 
+            if show.Tp == ast::ShowStmtType::Builtins {
+                let rows = astersql_expression::formal_registry::GetBuiltinList()
+                    .into_iter()
+                    .map(|name| vec![name])
+                    .collect();
+                return Ok(Some(ConcreteRecordSet::new(
+                    vec!["Supported_builtin_functions".to_owned()],
+                    rows,
+                )));
+            }
             if show.Tp == ast::ShowStmtType::SessionStates {
                 return Ok(Some(self.show_migration_system_vars()?));
             }

@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+`deriveCollation` 将 `SOUNDEX` 归入从参数推导排序规则的字符串函数。保留显式排序规则及其 coercibility，数值参数按现有聚合规则使用连接字符集。
+
 1. 用 `collationInfo` 与 `CollationInfo` 为列、常量、标量函数等表达式提供统一的 collation 元数据读写契约，并让该状态参与哈希与相等判断。
 2. 定义 MySQL 兼容的七级 `Coercibility`、`ASCII`/`EXTENDED`/`UNICODE` repertoire 位图，以及用于列替换安全判定的 collation 严格性表。
 3. 通过 `inferCollation` 从左到右聚合表达式参数，处理 binary、同/异字符集、Unicode、utf8→utf8mb4、ASCII 和显式 `COLLATE` 的优先级规则。

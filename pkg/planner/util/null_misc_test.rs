@@ -452,7 +452,7 @@ fn column_expr(column: &expression::Column) -> expression::ExprBox {
 /// 校验登记表长度、去重与若干查表结果。
 fn test_null_reject_builtin_registry_snapshot() {
     crate::main_test::setup_for_planner_util_test();
-    assert_eq!(NULL_REJECT_NULL_PRESERVING_FUNCTIONS.len(), 174);
+    assert_eq!(NULL_REJECT_NULL_PRESERVING_FUNCTIONS.len(), 175);
     assert_eq!(NULL_REJECT_REJECT_NULL_TESTS.len(), 3);
 
     let mut names = NULL_REJECT_NULL_PRESERVING_FUNCTIONS.to_vec();
@@ -461,6 +461,29 @@ fn test_null_reject_builtin_registry_snapshot() {
     assert_eq!(names.len(), NULL_REJECT_NULL_PRESERVING_FUNCTIONS.len());
     assert!(is_null_reject_null_preserving(parser_ast::GT));
     assert!(is_null_reject_null_preserving(parser_ast::Cast));
+    assert!(is_null_reject_null_preserving(parser_ast::Soundex));
+    let names = expression::formal_registry::GetBuiltinList();
+    assert!(
+        names
+            .binary_search_by(|name| name.as_str().cmp(parser_ast::Soundex))
+            .is_ok()
+    );
+    let context = TestPlanContext::new();
+    let mut tp = *types::NewFieldType(mysql::TypeVarString);
+    tp.SetCharset("utf8mb4".into());
+    tp.SetCollate("utf8mb4_bin".into());
+    let column = expression::Column::new(tp, 11, 11, 0);
+    let soundex = || function(&context, parser_ast::Soundex, vec![column_expr(&column)]);
+    assert!(IsNullRejected(
+        &context,
+        &expression::NewSchema(vec![column.clone()]),
+        soundex(),
+    ));
+    assert!(!IsNullRejected(
+        &context,
+        &expression::NewSchema(vec![]),
+        soundex()
+    ));
     assert!(matches!(
         null_reject_test_mode(parser_ast::IsTruthWithNull),
         Some(NullRejectTestMode::KeepsNull)

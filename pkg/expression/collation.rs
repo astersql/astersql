@@ -410,7 +410,7 @@ pub(crate) fn deriveCoercibilityForColumn(c: &Column) -> Coercibility {
 }
 
 /// deriveCollation 按内建函数语义选择参与聚合的参数，并为特殊返回值覆盖元数据。
-fn deriveCollation(
+pub(crate) fn deriveCollation(
     ctx: &dyn BuildContext,
     funcName: &str,
     args: &[Box<dyn Expression>],
@@ -429,6 +429,7 @@ fn deriveCollation(
         | ast::Upper
         | ast::Ucase
         | ast::Quote
+        | ast::Soundex
         | ast::Coalesce
         | ast::Greatest
         | ast::Least => return derive(args.iter().map(|a| a.as_ref()).collect(), retType),

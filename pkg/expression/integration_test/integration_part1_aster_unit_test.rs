@@ -62,6 +62,129 @@ fn new_vector_search_testkit(database: &str) -> TestKit {
 }
 
 #[test]
+fn TestSoundex() {
+    let mut tk = new_testkit();
+    let query = |tk: &mut TestKit, sql: &str, rows: &[&str]| {
+        tk.MustQuery(sql, Vec::new()).Check(Rows(rows));
+    };
+    query(
+        &mut tk,
+        "select soundex('Hello'), soundex('Quadratically'), soundex('Tymczak'), soundex('a'), soundex('')",
+        &["H400 Q36324 T520 A000 "],
+    );
+    query(
+        &mut tk,
+        "select soundex(null), soundex(12345), soundex('日本語')",
+        &["<nil>  日000"],
+    );
+    query(
+        &mut tk,
+        "select soundex(_binary 'Hello'), hex(soundex(_binary 0xE9616263))",
+        &["H400 41313230"],
+    );
+    query(
+        &mut tk,
+        "select charset(soundex('a')), charset(soundex(_binary 'a'))",
+        &["utf8mb4 binary"],
+    );
+
+    query(
+        &mut tk,
+        "select hex(soundex(_latin1 0xE9616263)), hex(soundex(_latin1 0xC3A9616263)), hex(soundex(_latin1 0x61E9626364))",
+        &["E9313230 C3313230 41313233"],
+    );
+    query(
+        &mut tk,
+        "select hex(soundex(_latin1 '0xe9616263')), hex(soundex(_utf8mb4 0xE9616263))",
+        &["58303030 E9313230"],
+    );
+    tk.MustExec(
+        "create table l (a varchar(10) character set latin1)",
+        Vec::new(),
+    );
+    tk.MustExec(
+        "insert into l values (0xE9616263), (0xC3A9616263), (0x61E9626364), ('abc')",
+        Vec::new(),
+    );
+    query(
+        &mut tk,
+        "select hex(soundex(a)) from l order by a",
+        &["41313230", "41313233", "C3313230", "E9313230"],
+    );
+
+    query(
+        &mut tk,
+        "select hex(soundex(_latin1 0xD7616263)), hex(soundex(_latin1 0xF7616263)), hex(soundex(_latin1 0x8A616263)), hex(soundex(_latin1 0x9F616263)), hex(soundex(_latin1 0x80616263))",
+        &["41313230 41313230 8A313230 9F313230 41313230"],
+    );
+    tk.MustExec(
+        "create table l2 (id int primary key, a varchar(10) character set latin1)",
+        Vec::new(),
+    );
+    tk.MustExec("insert into l2 values (1, 0xD7616263), (2, 0xF7616263), (3, 0x8A616263), (4, 0x9F616263), (5, 0xD8616263)", Vec::new());
+    query(
+        &mut tk,
+        "select id, hex(soundex(a)) from l2 order by id",
+        &[
+            "1 41313230",
+            "2 41313230",
+            "3 8A313230",
+            "4 9F313230",
+            "5 D8313230",
+        ],
+    );
+
+    query(
+        &mut tk,
+        "select collation(soundex(_utf8mb4'abc' collate utf8mb4_unicode_ci)), coercibility(soundex(_utf8mb4'abc' collate utf8mb4_unicode_ci))",
+        &["utf8mb4_unicode_ci 0"],
+    );
+    query(
+        &mut tk,
+        "select collation(soundex(_latin1'abc')), charset(soundex(_latin1'abc'))",
+        &["latin1_bin latin1"],
+    );
+
+    tk.MustExec("create table t (id int primary key, a varchar(100) character set utf8 collate utf8_unicode_ci)", Vec::new());
+    tk.MustExec(
+        "insert into t values (1, 'Test'), (2, 'Text'), (3, 'Other'), (4, null)",
+        Vec::new(),
+    );
+    query(
+        &mut tk,
+        "select id from t where soundex(a) = soundex('Test') order by id",
+        &["1", "2"],
+    );
+    query(
+        &mut tk,
+        "select id, soundex(a) from t order by id",
+        &["1 T230", "2 T230", "3 O360", "4 <nil>"],
+    );
+    query(
+        &mut tk,
+        "select collation(soundex(a)), coercibility(soundex(a)) from t limit 1",
+        &["utf8_unicode_ci 2"],
+    );
+
+    for sql in ["select soundex()", "select soundex('a', 'b')"] {
+        let error = tk.ExecToErr(sql);
+        assert!(error.message().contains("1582"), "{error}");
+        assert!(
+            error.message().contains("Incorrect parameter count"),
+            "{error}"
+        );
+    }
+    let builtins = tk.MustQuery("show builtins", Vec::new()).Rows();
+    assert_eq!(
+        builtins
+            .iter()
+            .filter(|row| row.as_slice() == ["soundex"])
+            .count(),
+        1
+    );
+}
+
+#[test]
 /// 16383 维 VECTOR 在无索引、建表索引、ALTER 索引三条路径完成 DML/搜索。
 fn TestVectorLong() {
     use std::fmt::Write;

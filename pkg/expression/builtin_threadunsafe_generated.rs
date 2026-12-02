@@ -91,6 +91,7 @@ pub const GENERATED_THREADUNSAFE_SIGNATURES: &[&str] = &[
     "builtinConcatSig",
     "builtinConcatWSSig",
     "builtinRepeatSig",
+    "builtinSoundexSig",
     "builtinSpaceSig",
     "builtinLpadSig",
     "builtinLpadUTF8Sig",

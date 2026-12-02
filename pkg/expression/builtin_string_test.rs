@@ -1933,6 +1933,241 @@ pub fn TestLTrim() {
     // Go: }
 }
 
+#[test]
+fn TestSoundex() {
+    use crate::{BuildContext, CollationInfo, Constant, NewFunctionBase, chunk, mysql, types};
+    use exprstatic::NewExprContext;
+
+    let context = NewExprContext(vec![exprstatic::WithEvalCtx(std::sync::Arc::new(
+        exprstatic::NewEvalContext(vec![exprstatic::WithCurrentDB("test".into())]),
+    ))]);
+    let eval = context.GetEvalCtx();
+    let build = |args| {
+        NewFunctionBase(
+            &context,
+            "soundex",
+            *types::NewFieldType(mysql::TypeUnspecified),
+            args,
+        )
+    };
+    let string_arg = |bytes: &[u8], charset: &str, collation: &str, flen: isize| {
+        let mut datum = types::Datum::default();
+        datum.SetBytesAsString(bytes.to_vec(), collation.into(), 0);
+        let mut tp = *types::NewFieldType(mysql::TypeVarString);
+        tp.SetCharset(charset.into());
+        tp.SetCollate(collation.into());
+        tp.SetFlen(flen);
+        Box::new(Constant::with_type(datum, tp)) as crate::ExprBox
+    };
+
+    for (input, expected) in [
+        ("Hello", "H400"),
+        ("Quadratically", "Q36324"),
+        ("Ashcraft", "A2613"),
+        ("Tymczak", "T520"),
+        ("Pfister", "P236"),
+        ("Robert", "R163"),
+        ("Rupert", "R163"),
+        ("Wright", "W623"),
+        ("Rodgers", "R3262"),
+        ("Jackson", "J500"),
+        ("Supercalifragilisticexpialidocious", "S162416242321432"),
+        ("Bab", "B000"),
+        ("Bbb", "B000"),
+        ("Ahw", "A000"),
+        ("a", "A000"),
+        ("b", "B000"),
+        ("Abcd", "A123"),
+        ("Abcdefg", "A12312"),
+        ("", ""),
+        ("12345", ""),
+        ("-", ""),
+        ("  1-ab", "A100"),
+        ("0abc", "A120"),
+        ("a b c", "A120"),
+        ("a-", "A000"),
+        ("Jack Daniels", "J3542"),
+        ("hëllo wörld", "H4643"),
+        ("Ünïcode", "Ü523"),
+        ("éa", "é000"),
+        ("aé", "A000"),
+        ("ßa", "ß000"),
+        ("日本語", "日000"),
+        ("€abc", "€120"),
+        ("😀abc", "😀120"),
+        ("١abc", "١120"),
+        ("²abc", "A120"),
+        ("×abc", "×120"),
+        ("÷abc", "÷120"),
+        ("ÿabc", "ÿ120"),
+        ("ªabc", "A120"),
+        ("µabc", "A120"),
+        ("ºabc", "A120"),
+    ] {
+        let arg = string_arg(
+            input.as_bytes(),
+            "utf8mb4",
+            "utf8mb4_bin",
+            input.len() as isize,
+        );
+        let f = build(vec![arg]).unwrap();
+        let (text, is_null) = f.EvalString(eval, chunk::Row::default()).unwrap();
+        assert!(!is_null);
+        assert_eq!(text, expected, "{input:?}");
+    }
+
+    for (input, expected) in [
+        (&b"Hello"[..], &b"H400"[..]),
+        (b"\xc3\xa9abc", b"A120"),
+        (b"\xe9abc", b"A120"),
+        (b"\x80", b""),
+    ] {
+        let f = build(vec![Box::new(Constant::with_type(
+            types::NewBytesDatum(input.to_vec()),
+            {
+                let mut tp = *types::NewFieldType(mysql::TypeVarString);
+                tp.SetCharset("binary".into());
+                tp.SetCollate("binary".into());
+                tp
+            },
+        ))])
+        .unwrap();
+        assert_eq!(
+            f.Eval(eval, chunk::Row::default()).unwrap().GetBytes(),
+            expected
+        );
+        assert!(mysql::HasBinaryFlag(f.GetType(eval).GetFlag()));
+        assert_eq!(f.GetType(eval).GetCharset(), "binary");
+    }
+
+    for byte in 0x80..=0xff {
+        let expected = match byte {
+            0x83
+            | 0x8a
+            | 0x8c
+            | 0x8e
+            | 0x9a
+            | 0x9c
+            | 0x9e
+            | 0x9f
+            | 0xc0..=0xd6
+            | 0xd8..=0xf6
+            | 0xf8..=0xff => [byte, b'1', b'2', b'0'],
+            _ => *b"A120",
+        };
+        let f = build(vec![string_arg(
+            &[byte, b'a', b'b', b'c'],
+            "latin1",
+            "latin1_bin",
+            4,
+        )])
+        .unwrap();
+        assert_eq!(
+            f.Eval(eval, chunk::Row::default()).unwrap().GetBytes(),
+            expected,
+            "{byte:#x}"
+        );
+    }
+
+    for (input, expected) in [
+        (&b"\xe9abc"[..], &b"\xe9120"[..]),
+        (b"\xc3abc", b"\xc3120"),
+        (b"\x80abc", b"A120"),
+    ] {
+        let f = build(vec![string_arg(input, "utf8mb4", "utf8mb4_bin", 4)]).unwrap();
+        assert_eq!(
+            f.Eval(eval, chunk::Row::default()).unwrap().GetBytes(),
+            expected
+        );
+    }
+
+    let null = build(vec![Box::new(crate::NewNull())]).unwrap();
+    assert!(null.Eval(eval, chunk::Row::default()).unwrap().IsNull());
+    let number = build(vec![Box::new(crate::NewInt64Const(12345))]).unwrap();
+    assert_eq!(
+        number.Eval(eval, chunk::Row::default()).unwrap().GetBytes(),
+        b""
+    );
+    assert_eq!(number.GetType(eval).GetCharset(), "utf8mb4");
+
+    assert!(build(vec![]).is_err());
+    assert!(
+        build(vec![
+            Box::new(crate::NewStrConst("a")),
+            Box::new(crate::NewStrConst("b"))
+        ])
+        .is_err()
+    );
+
+    let explicit = string_arg(b"a", "utf8mb4", "utf8mb4_unicode_ci", 1);
+    explicit.SetCoercibility(crate::CoercibilityExplicit);
+    let f = build(vec![explicit]).unwrap();
+    let cloned = f.CloneExpr();
+    assert_eq!(f.GetType(eval).GetFlen(), 4);
+    assert_eq!(f.GetType(eval).GetCollate(), "utf8mb4_unicode_ci");
+    assert_eq!(f.Coercibility(), crate::CoercibilityExplicit);
+    assert!(!f.SafeToShareAcrossSession());
+    assert!(!cloned.SafeToShareAcrossSession());
+    assert_eq!(
+        cloned.Eval(eval, chunk::Row::default()).unwrap().GetBytes(),
+        b"A000"
+    );
+
+    let latin1 = build(vec![string_arg(b"\xe9abc", "latin1", "latin1_bin", 4)]).unwrap();
+    let hex = NewFunctionBase(
+        &context,
+        "hex",
+        *types::NewFieldType(mysql::TypeUnspecified),
+        vec![latin1],
+    )
+    .unwrap();
+    assert_eq!(
+        hex.EvalString(eval, chunk::Row::default()).unwrap(),
+        ("E9313230".into(), false)
+    );
+
+    let folded = crate::NewFunction(
+        &context,
+        "soundex",
+        *types::NewFieldType(mysql::TypeUnspecified),
+        vec![string_arg(b"\x8aabc", "latin1", "latin1_bin", 4)],
+    )
+    .unwrap();
+    assert!(folded.as_any().is::<Constant>());
+    let hex = NewFunctionBase(
+        &context,
+        "hex",
+        *types::NewFieldType(mysql::TypeUnspecified),
+        vec![folded],
+    )
+    .unwrap();
+    assert_eq!(
+        hex.EvalString(eval, chunk::Row::default()).unwrap(),
+        ("8A313230".into(), false)
+    );
+
+    for (length, result_type) in [
+        (65536, mysql::TypeMediumBlob),
+        (mysql::MaxBlobWidth as isize, mysql::TypeLongBlob),
+    ] {
+        let expression = build(vec![string_arg(b"a", "utf8mb4", "utf8mb4_bin", length)]).unwrap();
+        assert_eq!(expression.GetType(eval).GetFlen(), length);
+        assert_eq!(expression.GetType(eval).GetType(), result_type);
+    }
+
+    let unknown = build(vec![string_arg(
+        b"a",
+        "utf8mb4",
+        "utf8mb4_bin",
+        types::UnspecifiedLength as isize,
+    )])
+    .unwrap();
+    assert_eq!(
+        unknown.GetType(eval).GetFlen(),
+        types::UnspecifiedLength as isize
+    );
+}
+
 // TestRTrim 对应 Go 测试函数；保留测试流程、case 表、断言和外部依赖调用点。
 #[test]
 pub fn TestRTrim() {

@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+向 Latin-1 列写入十六进制字面量时，按字节校验字段宽度并保留原始内容。关系行通过既有的十六进制载体传递无法表示为 UTF-8 的值，写入 Datum 时恢复列排序规则。
+
 1. 在 AST 字面量、运行时可选字符串和 `astersql_types::datum::Datum` 之间转换，并把 statement flags 传入有 SQL mode 含义的类型转换（`typed_literal_to_runtime_value_with_warning`、`datum_to_runtime_value`、`runtime_value_to_datum`）。
 2. 为 binary 字符串和 BIT 提供可逆的文本桥接，避免非 UTF-8 字节在 session 的字符串行模型中丢失（`BINARY_RUNTIME_PREFIX`、`binary_runtime_bytes`）。
 3. 按普通整数句柄、无符号整数句柄或 common handle 生成记录句柄，再编码记录 key/value（`relational_row_handle`、`encode_relational_row_with_format`）。

@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+`vec_soundex` 按输入列顺序保留 NULL，并对非空单元的原始字节调用同一标量内核。结果使用字节追加，以保留 Latin-1 或无效 UTF-8 首字节。表达式签名先求出参数列，再填充结果列。
+
 - 用 `StringBuiltin` 枚举统一表示大小写、截取、定位、填充、编码转换、进制转换、Base64、格式化、翻译等字符串内建变体，并在 `eval_row` 中集中分派。
 - 用 `eval_rows` 保持“一输入行对应一输出值”的批处理约束，同时跨行汇总 `EvalWarning`；遇到致命 `EvalError` 时立即终止整批。
 - 显式区分二进制和 UTF-8 路径。二进制函数以字节位置和字节长度工作；UTF-8 函数通常经 `String::from_utf8_lossy` 转为字符序列，以字符位置工作（见 `map_utf8`、`left_utf8`、`substring*_utf8`）。

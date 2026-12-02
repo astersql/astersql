@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+类型化十六进制和位字面量携带显式字符集标志时，恢复 SQL 同时输出字符集前缀与字面量，不把字节转换成普通字符串。
+
 - `restore_expr` 对 `ExprKind` 做穷举匹配，恢复字面量、列名、运算、谓词、函数、窗口、子查询、类型转换和全文检索等表达式。递归子节点的错误通过 `?` 向上传播。
 - `restore_node` 是动态 `Node` 分派入口：为少数规范语句提供结构化路径，为物化视图、`AnalyzeTableStmt` 等类型委托其专用 `restore()`，为普通节点使用已保存的 `Text()`。
 - `restore_select_stmt` 和 `restore_setopr_stmt` 在没有原始文本时重建受支持的 `SELECT`、CTE、连接树和集合运算。

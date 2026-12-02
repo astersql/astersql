@@ -86,6 +86,7 @@ string_specs!(
     ("repeat", 2, 2, String, true, false),
     ("lower", 1, 1, String, false, true),
     ("reverse", 1, 1, String, false, true),
+    ("soundex", 1, 1, String, false, false),
     ("space", 1, 1, String, true, false),
     ("upper", 1, 1, String, false, true),
     ("strcmp", 2, 2, Integer, false, false),
@@ -133,6 +134,98 @@ pub fn stringFunctionSpec(name: &str) -> Option<&'static StringFunctionSpec> {
 /// 校验实参个数是否落在该函数规格的 [min, max] 区间。
 pub fn verifyStringFunctionArgs(name: &str, count: usize) -> bool {
     stringFunctionSpec(name).is_some_and(|spec| (spec.min_args..=spec.max_args).contains(&count))
+}
+
+pub(crate) const SOUNDEX_MIN_LEN: usize = 4;
+const SOUNDEX_CODES: &[u8; 26] = b"01230120022455012623010202";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// SOUNDEX input classification is determined by the original argument type.
+pub(crate) enum SoundexMode {
+    Runes,
+    Latin1,
+    Binary,
+}
+
+impl SoundexMode {
+    pub(crate) fn from_type(tp: &crate::types::FieldType) -> Self {
+        if crate::types::IsBinaryStr(tp) {
+            Self::Binary
+        } else if tp.GetCharset() == crate::charset::CharsetLatin1 {
+            Self::Latin1
+        } else {
+            Self::Runes
+        }
+    }
+
+    fn is_letter(self, codepoint: u32) -> bool {
+        match codepoint {
+            0x41..=0x5a | 0x61..=0x7a => true,
+            _ => match self {
+                Self::Binary => false,
+                Self::Latin1 => matches!(
+                    codepoint,
+                    0x83 | 0x8a | 0x8c | 0x8e | 0x9a | 0x9c | 0x9e | 0x9f
+                    | 0xc0..=0xd6 | 0xd8..=0xf6 | 0xf8..=0xff
+                ),
+                Self::Runes => codepoint >= 0xc0,
+            },
+        }
+    }
+}
+
+/// MySQL SOUNDEX preserves the first letter's bytes, folds ASCII to uppercase and
+/// pads only results shorter than four characters. Separators and zero codes
+/// leave the last emitted code unchanged.
+pub(crate) fn soundex(input: &[u8], mode: SoundexMode) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut count = 0;
+    let mut last = b'0';
+    let mut add = |codepoint: u32, original: &[u8]| {
+        if !mode.is_letter(codepoint) {
+            return;
+        }
+        let ascii = (codepoint <= 0x7f).then(|| (codepoint as u8).to_ascii_uppercase());
+        let code = ascii.map_or(b'0', |letter| SOUNDEX_CODES[(letter - b'A') as usize]);
+        if count == 0 {
+            if let Some(letter) = ascii {
+                output.push(letter);
+            } else {
+                output.extend_from_slice(original);
+            }
+        } else if code != b'0' && code != last {
+            output.push(code);
+        } else {
+            return;
+        }
+        last = code;
+        count += 1;
+    };
+
+    if mode == SoundexMode::Runes {
+        for chunk in input.utf8_chunks() {
+            let valid = chunk.valid();
+            for (offset, ch) in valid.char_indices() {
+                add(ch as u32, &valid.as_bytes()[offset..offset + ch.len_utf8()]);
+            }
+            // Go's UTF-8 decoder consumes one byte on every decoding error.
+            for byte in chunk.invalid() {
+                add(u32::from(*byte), std::slice::from_ref(byte));
+            }
+        }
+    } else {
+        for byte in input {
+            add(u32::from(*byte), std::slice::from_ref(byte));
+        }
+    }
+
+    if count > 0 {
+        output.extend(std::iter::repeat_n(
+            b'0',
+            SOUNDEX_MIN_LEN.saturating_sub(count),
+        ));
+    }
+    output
 }
 
 /// Reverse a byte string in place, returning the same owned buffer as Go does.

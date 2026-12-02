@@ -353,9 +353,8 @@ pub(super) fn relational_expression_is_string(
         ast::ExprKind::Function { FnName, Args, .. } => match FnName.L.as_str() {
             // Keep the result kinds in sync with the Go builtin signatures.
             "database" | "concat" | "elt" | "hex" | "json_type" | "lcase" | "lower" | "lpad"
-            | "mid" | "repeat" | "space" | "substr" | "substring" | "ucase" | "unhex" | "upper" => {
-                true
-            }
+            | "mid" | "repeat" | "soundex" | "space" | "substr" | "substring" | "ucase"
+            | "unhex" | "upper" => true,
             "coalesce" | "greatest" | "ifnull" | "least" => Args
                 .iter()
                 .any(|arg| relational_expression_is_string(arg, row)),
@@ -1706,6 +1705,14 @@ impl ConcreteSession {
         }
         if let Some(value) = pg_numeric_literal_value(expression) {
             return value.map(Some);
+        }
+        if self.sql_dialect() == ast::SqlDialect::MySQL
+            && let Some(result) =
+                super::relational_value::mysql_soundex_value(expression, row, |arg| {
+                    self.relational_query_expression_value(arg, row, group_rows)
+                })
+        {
+            return result;
         }
         if self.sql_dialect() == ast::SqlDialect::MySQL
             && let ast::ExprKind::Function {
@@ -3674,10 +3681,10 @@ impl ConcreteSession {
                 .collect::<Vec<_>>();
             row.extend(qualified);
             for column in &result.columns {
-                if row.contains_key(&relational_string_column_marker(column)) {
+                if let Some(collation) = row.get(&relational_string_column_marker(column)) {
                     row.insert(
                         relational_string_column_marker(&format!("{qualifier}.{column}")),
-                        Some("1".to_owned()),
+                        collation.clone(),
                     );
                 }
             }
@@ -3813,7 +3820,9 @@ impl ConcreteSession {
                     .any(|expr| self.is_mysql_signed_integer_division(expr, &self.relational_select_source_fields(select).unwrap_or_default()) || self.is_mysql_function_projection(expr, &[]) || self.is_mysql_signed_abs(expr, &[]) || self.is_mysql_signed_nullif(expr, &[]) || self.is_mysql_conditional_projection(expr, &[]) || (select.Where.is_some() && ["concat", "greatest", "least"].iter().any(|name| expression_contains_function(expr, name))) || expression_contains_function(expr, "ifnull") || expression_contains_function(expr, "date_format") || expression_contains_function(expr, "json_extract") || expression_contains_function(expr, "tidb_version")))
             || (self.sql_dialect() == ast::SqlDialect::MySQL
                 && select.Fields.Fields.iter().filter_map(|field| field.Expr.as_ref())
-                    .chain(select.Where.iter()).any(Self::is_compression_expression))
+                    .chain(select.Where.iter()).any(|expr| {
+                        Self::is_compression_expression(expr) || expression_contains_function(expr, "soundex")
+                    }))
             || has_derived_source
             || select
                 .From
@@ -6073,7 +6082,7 @@ impl ConcreteSession {
         !self.is_mysql_signed_abs(expression, sources)
             && Schema.L.is_empty()
             && match FnName.L.as_str() {
-                "abs" | "lower" | "upper" => Args.len() == 1,
+                "abs" | "lower" | "upper" | "soundex" => Args.len() == 1,
                 "concat" => !Args.is_empty(),
                 "ifnull" | "date_format" | "extract" => Args.len() == 2,
                 "json_extract" => Args.len() >= 2,
@@ -6333,6 +6342,9 @@ impl ConcreteSession {
             };
             if value.IsNull() {
                 Ok(None)
+            } else if matches!(&expression.Kind, ast::ExprKind::Function { FnName, .. } if FnName.L == "soundex")
+            {
+                Ok(Some(bytes_to_runtime_string(value.GetBytes())))
             } else {
                 value.ToString().map(Some).map_err(|error| {
                     SessionError::with_source(
@@ -6659,7 +6671,7 @@ impl ConcreteSession {
         // Native descriptors retain the formal signature even when the current
         // constant input folds to a non-NULL value with a shorter display width.
         let preserve_native_descriptor = self.sql_dialect() == ast::SqlDialect::MySQL
-            && matches!(&expression.Kind, ast::ExprKind::Function { FnName, .. } if matches!(FnName.L.as_str(), "extract" | "date_format" | "format" | "lower" | "upper" | "concat"));
+            && matches!(&expression.Kind, ast::ExprKind::Function { FnName, .. } if matches!(FnName.L.as_str(), "extract" | "date_format" | "format" | "lower" | "upper" | "concat" | "soundex"));
         let preserve_native_descriptor = preserve_native_descriptor
             || self.is_mysql_signed_integer_division(expression, source_fields);
         astersql_planner_core::PlannerBuildSimpleExpr(

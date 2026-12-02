@@ -2138,26 +2138,39 @@ fn apply_rule(rule: ExpressionRule, mut rhs: Rhs<'_>, context: Context<'_>) -> R
                 ));
                 return Err(1);
             };
-            let value = if rule == ExpressionRule::LiteralAlt08 {
-                rhs[rhs_len - (0)].ident.clone()
-            } else {
-                rhs[rhs_len - (0)]
-                    .item
-                    .as_deref()
-                    .map(semantic_value_text)
-                    .unwrap_or_default()
-            };
-            out.expr = Some(parser_ast::ExprNode {
-                node_text: Default::default(),
-                Kind: parser_ast::ExprKind::IntroducedValue {
-                    Value: value,
-                    Charset: charset_name,
-                    Binary: collation == "binary",
-                    Collation: collation,
-                },
-                OriginTextPosition: 0,
-                Flag: Default::default(),
-            });
+            if rule == ExpressionRule::LiteralAlt08 {
+                out.expr = Some(parser_ast::ExprNode {
+                    node_text: Default::default(),
+                    Kind: parser_ast::ExprKind::IntroducedValue {
+                        Value: rhs[rhs_len].ident.clone(),
+                        Charset: charset_name,
+                        Binary: collation == "binary",
+                        Collation: collation,
+                    },
+                    OriginTextPosition: 0,
+                    Flag: Default::default(),
+                });
+            } else if let Some(literal) = rhs[rhs_len].item.as_deref() {
+                // Retain hex/bit bytes and their introducer independently. A
+                // quoted string beginning with "0x" remains ordinary text.
+                let mut expression = semantic_value_expr(literal, &charset_name, &collation);
+                if let parser_ast::ExprKind::Value(value) = &mut expression.Kind
+                    && let parser_ast::ValueDatum::HexLiteral(bytes)
+                        | parser_ast::ValueDatum::BitLiteral(bytes) = &value.Datum
+                {
+                    use parser_mysql::r#type::{BinaryFlag, UnderScoreCharsetFlag, UnsignedFlag};
+                    value.Type.SetCharset(charset_name);
+                    value.Type.SetCollate(collation.clone());
+                    value.Type.SetFlen(bytes.len() as isize);
+                    value.Type.SetDecimal(-1);
+                    value.Type.DelFlag(BinaryFlag | UnsignedFlag);
+                    value.Type.AddFlag(UnderScoreCharsetFlag);
+                    if collation == "binary" {
+                        value.Type.AddFlag(BinaryFlag);
+                    }
+                }
+                out.expr = Some(expression);
+            }
         }
         ExpressionRule::BitExprAlt01
         | ExpressionRule::BitExprAlt02

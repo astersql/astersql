@@ -117,11 +117,19 @@ pub(super) fn typed_literal_to_runtime_value_with_warning(
             false,
         ));
     }
+    let mut field_type = column.FieldType.clone();
+    if column.GetCharset() == "latin1" && datum.Kind() == astersql_types::datum::KindBytes {
+        // A hex literal has already supplied the Latin-1 bytes. Reuse the
+        // binary cast's byte-length check while retaining the column collation
+        // when the runtime value is encoded as a row datum.
+        field_type.SetCharset("binary".into());
+        field_type.SetCollate("binary".into());
+        if field_type.GetType() == astersql_parser_mysql::r#type::TypeString {
+            field_type.SetType(astersql_parser_mysql::r#type::TypeVarString);
+        }
+    }
     let converted = datum
-        .ConvertTo(
-            statement_context.TypeCtx().WithFlags(flags),
-            &column.FieldType,
-        )
+        .ConvertTo(statement_context.TypeCtx().WithFlags(flags), &field_type)
         .map_err(|error| {
             if column.GetType() == astersql_parser_mysql::r#type::TypeTiDBVectorFloat32 {
                 SessionError::new(error.to_string())
@@ -174,6 +182,26 @@ pub(super) fn binary_runtime_bytes(value: &str) -> Option<Vec<u8>> {
         bytes.push(((high << 4) | low) as u8);
     }
     Some(bytes)
+}
+
+/// Keep raw bytes reversible in the relational evaluator's String carrier.
+pub(super) fn bytes_to_runtime_string(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.starts_with(BINARY_RUNTIME_PREFIX) => text,
+        value => {
+            let bytes = match value {
+                Ok(text) => text.into_bytes(),
+                Err(error) => error.into_bytes(),
+            };
+            format!(
+                "{BINARY_RUNTIME_PREFIX}{}",
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect::<String>(),
+            )
+        }
+    }
 }
 
 pub(super) fn display_runtime_value(value: String) -> String {
@@ -231,6 +259,11 @@ pub(super) fn datum_to_runtime_value(
                     .map(|byte| format!("{byte:02X}"))
                     .collect::<String>()
             ))
+        }
+        astersql_types::datum::KindString | astersql_types::datum::KindBytes
+            if column.is_some_and(|column| column.GetCharset() == "latin1") =>
+        {
+            Some(bytes_to_runtime_string(datum.GetBytes()))
         }
         astersql_types::datum::KindString | astersql_types::datum::KindBytes => {
             Some(datum.GetString())
@@ -443,6 +476,13 @@ pub(super) fn runtime_value_to_datum(
                     .unwrap_or_default()
             },
         );
+    }
+    if column.GetCharset() == "latin1"
+        && let Some(bytes) = binary_runtime_bytes(value)
+    {
+        let mut datum = astersql_types::datum::Datum::default();
+        datum.SetBytesAsString(bytes, column.GetCollate().to_owned(), 0);
+        return Ok(datum);
     }
     if is_binary_string_column(column) && binary_runtime_bytes(value).is_some() {
         // Store the reversible ASCII marker in rowcodec. Raw non-UTF8 bytes are

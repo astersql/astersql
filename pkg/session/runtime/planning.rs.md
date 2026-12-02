@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+MySQL `SOUNDEX` 的参数个数在语句检查阶段按正式表达式注册规则验证，使用原生错误码 1582，包括查询结果为空的场景。
+
 1. 通过 `SessionPlanContext` 实现 planner 所需的 `PlanContext`，把参数、列 ID、计划 ID、表达式构建上下文、下推能力探测和统计同步加载连接到当前会话（`SessionPlanContext`、`plan_context_with_params_and_explain`）。
 2. 把 `Domain` 的统计缓存适配为同步加载器所需的 `StatsStorage`/`StatsHandle`，并按 Domain 共享有界任务队列及 worker（`DomainStatsSyncLoadHandle`、`DomainStatsLoadWorkers`、`SessionStatsSyncLoadAdapter`）。
 3. 为逻辑 `DataSource` 注入真实或伪统计、列 NDV、直方图集合和可访问路径，同时遵守强制索引、隔离读引擎及过期统计策略（`populate_session_data_source`、两个 `DataSourceProvider::Populate` 实现）。

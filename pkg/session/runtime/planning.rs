@@ -3362,7 +3362,12 @@ pub(super) fn validate_function_visibility(
                 if self.dialect == ast::SqlDialect::MySQL
                     && matches!(
                         FnName.L.as_str(),
-                        "abs" | "ifnull" | "date_format" | "json_extract" | "tidb_version"
+                        "abs"
+                            | "ifnull"
+                            | "date_format"
+                            | "json_extract"
+                            | "soundex"
+                            | "tidb_version"
                     )
                     && astersql_expression::formal_registry::funcs
                         .get(&FnName.L)

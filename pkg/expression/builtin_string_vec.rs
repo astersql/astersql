@@ -29,7 +29,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::{collate, mysql};
+use crate::builtin_string_kernel::{SoundexMode, soundex};
+use crate::{chunk, collate, mysql};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
@@ -236,6 +237,18 @@ pub fn eval_rows(
         values.push(eval_row(builtin, row, config, &mut warnings)?);
     }
     Ok(EvalOutput { values, warnings })
+}
+
+/// Map the argument column without converting raw Latin-1 or binary bytes to UTF-8.
+pub(crate) fn vec_soundex(mode: SoundexMode, input: &chunk::Column, result: &mut chunk::Column) {
+    result.ReserveString(input.length);
+    for i in 0..input.length {
+        if input.IsNull(i) {
+            result.AppendNull();
+        } else {
+            result.AppendBytes(&soundex(input.GetBytes(i), mode));
+        }
+    }
 }
 
 /// 单行分派：按 `StringBuiltin` 变体选择具体实现。

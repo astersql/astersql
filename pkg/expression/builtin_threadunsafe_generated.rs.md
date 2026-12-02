@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+`builtinSoundexSig` 属于恒返回 false 的会话共享策略，签名克隆保留原字符集模式与共享策略。
+
 本文件维护 88 个会话敏感或带可变上下文的 Go concrete signature 名称，并提供精确名称查询。命中清单的签名会在 [`builtin_threadsafe_generated.rs`](builtin_threadsafe_generated.rs) 中被映射为 `GeneratedThreadSafetyPolicy::Never`，继而由 `generatedSignatureSafeToShareAcrossSession` 恒定判为不可跨会话共享，避免实例级 Plan Cache 等复用路径把会话相关状态带到另一会话。
 
 它只负责分类，不实现签名对应的 SQL 求值，也不保存会话对象。清单覆盖当前 Rust 正式运行时所采用的 88 个 unsafe 名称；它与当前同路径 Go 生成文件并非逐项完全一致，差异见“与 Go 版本的对应关系”。

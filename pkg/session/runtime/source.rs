@@ -1698,6 +1698,17 @@ impl ConcreteSession {
                         (None, None) => std::cmp::Ordering::Equal,
                         (None, Some(_)) => std::cmp::Ordering::Less,
                         (Some(_), None) => std::cmp::Ordering::Greater,
+                        (Some(left), Some(right))
+                            if left.starts_with(BINARY_RUNTIME_PREFIX)
+                                || right.starts_with(BINARY_RUNTIME_PREFIX) =>
+                        {
+                            super::relational_value::relational_order_compare(
+                                Some(left),
+                                Some(right),
+                                false,
+                                None,
+                            )
+                        }
                         (Some(left), Some(right)) => match (
                             left.parse::<rust_decimal::Decimal>(),
                             right.parse::<rust_decimal::Decimal>(),
@@ -2152,7 +2163,7 @@ impl ConcreteSession {
                 .filter_map(|field| field.Expr.as_ref())
                 .any(|expr| {
                     matches!(&expr.Kind, ast::ExprKind::Function { FnName, Schema, .. }
-                    if Schema.L.is_empty() && matches!(FnName.L.as_str(), "coalesce" | "nullif" | "ifnull" | "date_format" | "json_extract" | "tidb_version")) || matches!(&expr.Kind, ast::ExprKind::Binary { Op, .. } if matches!(Op.as_str(), "/" | "div" | "DIV"))
+                    if Schema.L.is_empty() && matches!(FnName.L.as_str(), "coalesce" | "nullif" | "ifnull" | "date_format" | "json_extract" | "soundex" | "tidb_version")) || matches!(&expr.Kind, ast::ExprKind::Binary { Op, .. } if matches!(Op.as_str(), "/" | "div" | "DIV"))
                 }) {
             self.relational_select_source_fields(select)?
         } else {

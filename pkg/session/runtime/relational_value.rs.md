@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+关系表达式适配器将 `SOUNDEX` 的实参字节、字符集和 coercibility 传给正式签名。查询结果元数据的 `CHARSET`、`COLLATION`、`COERCIBILITY` 只构造签名；排序时用原始字节比较字节载体。
+
 1. 对 parser AST 的标量表达式递归求值：字面量、列、逻辑/比较/算术运算、行比较、`IN`、`BETWEEN`、`LIKE`、`CASE`、`CAST` 和一组标量函数，入口是 `relational_expression_value`。
 2. 保留 MySQL/TiDB 的关键值语义：三值逻辑、`NULL` 传播、字符串与数字混合比较、BIT/二进制显示、排序规则、时间、JSON、VECTOR FLOAT32 和除法精度。
 3. 完成关系结果后处理：解析 `ORDER BY`/`GROUP BY` 的别名与位置引用、排序关系行、推导投影字段类型、计算窗口值并输出最终投影。

@@ -72,6 +72,18 @@ fn time_unit_keyword(unit: parser_ast::TimeUnitType) -> &'static str {
 pub fn restore_expr(expr: &parser_ast::ExprNode) -> Result<String, String> {
     match &expr.Kind {
         ExprKind::Value(value) => {
+            if value.Type.GetFlag() & parser_mysql::r#type::UnderScoreCharsetFlag != 0
+                && matches!(
+                    value.Datum,
+                    ValueDatum::HexLiteral(_) | ValueDatum::BitLiteral(_)
+                )
+            {
+                return Ok(format!(
+                    "_{} {}",
+                    value.Type.GetCharset().to_ascii_uppercase(),
+                    value.text()
+                ));
+            }
             if matches!(&value.Datum, ValueDatum::String(text) if text.is_empty()) {
                 let source = expr.Text();
                 if !source.is_empty() {

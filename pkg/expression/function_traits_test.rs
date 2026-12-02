@@ -129,9 +129,9 @@ fn generated_columns_allow_explicit_deterministic_function_set() {
 /// 的生成列合法集合做显式快照，避免新函数绕过安全决策。
 /// Rust 注册表尚未覆盖全部 Go builtin，因此只对已注册交集做精确比较。
 #[test]
-fn every_registered_generated_column_builtin_has_an_explicit_go_decision() {
+fn TestIllegalFunctions4GeneratedColumns() {
     let builtins = crate::expression_builtin::GetBuiltinList();
-    assert!(!builtins.is_empty());
+    assert!(builtins.iter().any(|name| name == "soundex"));
     assert!(builtins.windows(2).all(|pair| pair[0] < pair[1]));
 
     let registered: HashSet<&str> = builtins.iter().map(String::as_str).collect();
@@ -162,7 +162,7 @@ fn every_registered_generated_column_builtin_has_an_explicit_go_decision() {
         not nulleq oct octet_length or ord password period_add period_diff pi plus position pow
         power quarter quote radians regexp regexp_instr regexp_like regexp_replace regexp_substr
         repeat replace reverse right rightshift round rpad rtrim sec_to_time second setval sha sha1
-        sha2 sign sin sm3 space sqrt str_to_date strcmp subdate substr substring substring_index
+        sha2 sign sin sm3 soundex space sqrt str_to_date strcmp subdate substr substring substring_index
         subtime tan tidb_decode_binary_plan tidb_decode_key tidb_decode_plan tidb_decode_sql_digests
         tidb_encode_index_key tidb_encode_record_key tidb_encode_sql_digest tidb_mvcc_info
         tidb_parse_tso tidb_parse_tso_logical tidb_shard time time_format time_to_sec timediff

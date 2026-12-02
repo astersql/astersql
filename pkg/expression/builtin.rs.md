@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+正式函数表注册单参数 `soundex`。工厂先按原参数推导排序规则，再完成字符串转换。返回宽度至少为四，未指定宽度沿用默认字段类型。标量 Datum 和向量列保存原始字节；签名不跨会话共享，也未分配下推编号。
+
 1. 定义精简的字段类型、行列容器、求值上下文和表达式 trait，使基础构造、类型推导、逐行/批量求值及缓存语义能够独立验证（`types`、`chunk`、`EvalContext`、`Expression`）。
 2. 为具体内置签名提供共享基类：保存参数、返回类型、 protobuf 签名码、collation、线程共享判定缓存和子表达式向量化判定（`baseBuiltinFunc`）。
 3. 在构建期完成返回类型、字符集/排序规则、布尔标志、NULL 可达性和参数 CAST 推导（`newBaseBuiltinFunc*`、`newReturnFieldTypeForBaseBuiltinFunc`、`adjustNullFlagForReturnType`）。

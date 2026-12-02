@@ -1367,6 +1367,182 @@ pub(super) fn pg_bound_column_value(
     }
 }
 
+/// Invoke the formal SOUNDEX signature with the bytes and collation retained by
+/// the relational row adapter. The metadata functions only build the signature.
+pub(super) fn mysql_soundex_value(
+    expression: &ast::ExprNode,
+    row: &HashMap<String, Option<String>>,
+    mut evaluate: impl FnMut(&ast::ExprNode) -> SessionResult<Option<String>>,
+) -> Option<SessionResult<Option<String>>> {
+    use astersql_expression::{BuildContext, CollationInfo, ExprBox, mysql, types};
+
+    fn soundex_args(expression: &ast::ExprNode) -> Option<&[ast::ExprNode]> {
+        match &expression.Kind {
+            ast::ExprKind::Function {
+                FnName,
+                Args,
+                Schema,
+            } if Schema.L.is_empty() && FnName.L == "soundex" => Some(Args),
+            ast::ExprKind::Parentheses(inner) => soundex_args(inner),
+            _ => None,
+        }
+    }
+
+    let metadata = match &expression.Kind {
+        ast::ExprKind::Function {
+            FnName,
+            Args,
+            Schema,
+        } if Schema.L.is_empty()
+            && matches!(FnName.L.as_str(), "charset" | "collation" | "coercibility")
+            && Args.len() == 1 =>
+        {
+            Some((FnName.L.as_str(), &Args[0]))
+        }
+        _ => None,
+    };
+    let args = soundex_args(metadata.map_or(expression, |(_, arg)| arg))?;
+
+    fn build_signature(
+        ctx: &dyn BuildContext,
+        args: &[ast::ExprNode],
+        row: &HashMap<String, Option<String>>,
+        evaluate: &mut impl FnMut(&ast::ExprNode) -> SessionResult<Option<String>>,
+        need_value: bool,
+    ) -> SessionResult<ExprBox> {
+        let args = args
+            .iter()
+            .map(|arg| argument(ctx, arg, row, evaluate, need_value))
+            .collect::<SessionResult<Vec<_>>>()?;
+        astersql_expression::NewFunctionBase(
+            ctx,
+            "soundex",
+            *types::NewFieldType(mysql::TypeUnspecified),
+            args,
+        )
+        .map_err(|e| session_error("build SOUNDEX", e))
+    }
+
+    fn argument(
+        ctx: &dyn BuildContext,
+        expression: &ast::ExprNode,
+        row: &HashMap<String, Option<String>>,
+        evaluate: &mut impl FnMut(&ast::ExprNode) -> SessionResult<Option<String>>,
+        need_value: bool,
+    ) -> SessionResult<ExprBox> {
+        use astersql_expression::{CoercibilityImplicit, Constant, SetCollationToExpression};
+
+        if let Some(args) = soundex_args(expression) {
+            return build_signature(ctx, args, row, evaluate, need_value);
+        }
+
+        let string_type = |charset: &str, collate: &str| {
+            let mut field_type = *types::NewFieldType(mysql::TypeVarString);
+            field_type.SetCharset(charset.to_owned());
+            field_type.SetCollate(collate.to_owned());
+            field_type
+        };
+        let bytes = |text: String| binary_runtime_bytes(&text).unwrap_or_else(|| text.into_bytes());
+        let (value, field, implicit) = match &expression.Kind {
+            ast::ExprKind::Parentheses(inner) => {
+                return argument(ctx, inner, row, evaluate, need_value);
+            }
+            ast::ExprKind::Collate { Expr, Collation } => {
+                let arg = argument(ctx, Expr, row, evaluate, need_value)?;
+                return SetCollationToExpression(ctx, arg, Collation, ctx.NewCollationEnabled())
+                    .map_err(|e| session_error("derive SOUNDEX argument collation", e));
+            }
+            ast::ExprKind::IntroducedValue {
+                Value,
+                Charset,
+                Collation,
+                ..
+            } => (
+                Some(Value.as_bytes().to_vec()),
+                string_type(Charset, Collation),
+                false,
+            ),
+            ast::ExprKind::Value(literal) => {
+                let bytes = match &literal.Datum {
+                    ast::ValueDatum::Null => None,
+                    ast::ValueDatum::Bool(value) => Some(vec![if *value { b'1' } else { b'0' }]),
+                    ast::ValueDatum::Bytes(value)
+                    | ast::ValueDatum::HexLiteral(value)
+                    | ast::ValueDatum::BitLiteral(value) => Some(value.clone()),
+                    _ => Some(literal.text().into_bytes()),
+                };
+                (bytes, literal.Type.clone(), false)
+            }
+            ast::ExprKind::Column(column) => {
+                let name = if column.Table.L.is_empty() {
+                    column.Name.L.clone()
+                } else {
+                    format!("{}.{}", column.Table.L, column.Name.L)
+                };
+                let collation = row
+                    .get(&relational_string_column_marker(&name))
+                    .or_else(|| row.get(&relational_string_column_marker(&column.Name.L)));
+                let field = if let Some(collation) = collation {
+                    collation
+                        .as_deref()
+                        .and_then(|name| {
+                            astersql_parser_charset::charset::GetCollationByName(name).ok()
+                        })
+                        .map_or_else(
+                            || string_type("utf8mb4", "utf8mb4_bin"),
+                            |info| string_type(&info.CharsetName, &info.Name),
+                        )
+                } else {
+                    *types::NewFieldType(mysql::TypeLonglong)
+                };
+                let value = if need_value {
+                    evaluate(expression)?.map(bytes)
+                } else {
+                    Some(vec![])
+                };
+                (value, field, collation.is_some())
+            }
+            _ => {
+                let field = relational_expression_type(expression, &Default::default());
+                let value = if need_value {
+                    evaluate(expression)?.map(bytes)
+                } else {
+                    Some(vec![])
+                };
+                (value, field, false)
+            }
+        };
+        let mut datum = types::Datum::default();
+        if let Some(value) = value {
+            datum.SetBytesAsString(value, field.GetCollate().to_owned(), 0);
+        }
+        let constant = Constant::with_type(datum, field);
+        if implicit {
+            constant.SetCoercibility(CoercibilityImplicit);
+        }
+        Ok(Box::new(constant))
+    }
+
+    Some((|| {
+        let context = astersql_expression_exprstatic::NewExprContext(vec![]);
+        let signature = build_signature(&context, args, row, &mut evaluate, metadata.is_none())?;
+        let eval = context.GetEvalCtx();
+        if let Some((name, _)) = metadata {
+            let tp = signature.GetType(eval);
+            let value = match name {
+                "charset" => tp.GetCharset().to_owned(),
+                "collation" => tp.GetCollate().to_owned(),
+                _ => signature.Coercibility().to_string(),
+            };
+            return Ok(Some(value));
+        }
+        let result = signature
+            .Eval(eval, astersql_expression::chunk::Row::default())
+            .map_err(|e| session_error("evaluate SOUNDEX", e))?;
+        Ok((!result.IsNull()).then(|| bytes_to_runtime_string(result.GetBytes())))
+    })())
+}
+
 /// Evaluate one scalar expression against a decoded relational row.
 pub(super) fn relational_expression_value(
     expression: &ast::ExprNode,
@@ -1379,6 +1555,12 @@ pub(super) fn relational_expression_value(
     }
     if let Some(value) = pg_numeric_literal_value(expression) {
         return value.map(Some);
+    }
+    if !PG_CAST_TABLE.with(|slot| slot.borrow().is_some())
+        && let Some(result) =
+            mysql_soundex_value(expression, row, |arg| relational_expression_value(arg, row))
+    {
+        return result;
     }
     match &expression.Kind {
         ast::ExprKind::ExplicitRow { .. } | ast::ExprKind::ImplicitRow { .. } => {
@@ -3321,7 +3503,15 @@ pub(super) fn relational_order_compare(
             }
         }
         (Some(a), Some(b)) => {
-            let order = relational_compare(a, b);
+            let (a_bytes, b_bytes) = (binary_runtime_bytes(a), binary_runtime_bytes(b));
+            let order = if a_bytes.is_some() || b_bytes.is_some() {
+                a_bytes
+                    .as_deref()
+                    .unwrap_or(a.as_bytes())
+                    .cmp(b_bytes.as_deref().unwrap_or(b.as_bytes()))
+            } else {
+                relational_compare(a, b)
+            };
             if desc { order.reverse() } else { order }
         }
     }
