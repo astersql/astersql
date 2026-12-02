@@ -128,6 +128,12 @@ fn test_service_tracks_successful_checkpoint() {
     let run_svc = Arc::clone(&svc);
     let done = thread::spawn(move || run_svc.Run(&run_ctx));
 
+    // Finish the initial empty round before flushing. Otherwise it can consume
+    // the files and the next checkpoint round can overwrite their statistics.
+    eventually(Duration::from_secs(5), Duration::from_millis(20), || {
+        svc.Status().SafeCheckpoint == initial_checkpoint
+    });
+
     let upstream_checkpoint = h.flush_rounds_and_get_checkpoint(&[1], 1);
     h.require_checkpoint_advanced(initial_checkpoint, upstream_checkpoint);
     h.require_replicate_all_pending();
