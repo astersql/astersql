@@ -194,13 +194,21 @@ impl ManageConnection for LdapConnectionManager {
     /// 用 root DN 做 simple_bind 校验连接可用性。
     fn is_valid(&self, conn: &mut Self::Connection) -> std::result::Result<(), Self::Error> {
         let result: Result<()> = (|| {
-            conn.simple_bind(&self.config.bind_root_dn, &self.config.bind_root_pwd)
-                .context("bind root dn to validate LDAP connection")?
-                .success()
-                .context("bind root dn to validate LDAP connection")?;
+            anyhow::ensure!(
+                self.config.bind_root_dn.is_empty() || !self.config.bind_root_pwd.is_empty(),
+                "empty password for LDAP root bind"
+            );
+            conn.simple_bind(&self.config.bind_root_dn, &self.config.bind_root_pwd)?
+                .success()?;
             Ok(())
         })();
-        result.map_err(LdapPoolError)
+        if result.is_err() {
+            // Close the failed connection before r2d2 releases the pool slot.
+            let _ = conn.with_timeout(self.config.timeout).unbind();
+        }
+        result
+            .context("bind root dn to validate LDAP connection")
+            .map_err(LdapPoolError)
     }
 
     /// 不主动判定连接损坏（交由校验逻辑）。

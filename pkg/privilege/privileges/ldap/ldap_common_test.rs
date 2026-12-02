@@ -24,13 +24,14 @@ use astersql_privilege_ldap::ldap_common::{
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::{Mutex, OnceLock, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{LdapAuthImpl, LdapConfig, LdapConnectionManager, search_filter};
     use astersql_privilege_ldap::native_tls::{Identity, Protocol, TlsAcceptor};
+    use r2d2::ManageConnection;
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
         KeyUsagePurpose, SanType,
@@ -133,6 +134,131 @@ mod tests {
             impl_.canonicalize_dn("yka", "+dc=ping,dc=cap"),
             "cn=yka,dc=ping,dc=cap"
         );
+    }
+
+    const ROOT_DN: &str = "cn=root";
+    const WRONG_ROOT_PASSWORD: &str = "wrong-password";
+
+    fn answer_root_bind(stream: &mut TcpStream, result_code: u8) {
+        // LDAP message 1: BindRequest, LDAPv3, cn=root, simple password.
+        const EXPECTED: &[u8] =
+            b"\x30\x21\x02\x01\x01\x60\x1c\x02\x01\x03\x04\x07cn=root\x80\x0ewrong-password";
+        let mut request = [0; EXPECTED.len()];
+        stream.read_exact(&mut request).expect("read root bind");
+        assert_eq!(&request, EXPECTED);
+
+        // LDAP message 1: BindResponse with the requested result code.
+        let response = [
+            0x30,
+            0x0c,
+            0x02,
+            0x01,
+            0x01,
+            0x61,
+            0x07,
+            0x0a,
+            0x01,
+            result_code,
+            0x04,
+            0x00,
+            0x04,
+            0x00,
+        ];
+        stream
+            .write_all(&response)
+            .expect("send root bind response");
+    }
+
+    fn read_through_eof(stream: &mut TcpStream) -> Vec<u8> {
+        let mut remaining = Vec::new();
+        stream
+            .read_to_end(&mut remaining)
+            .expect("LDAP peer did not observe EOF after failed root bind");
+        remaining
+    }
+
+    fn assert_failed_root_bind_closes_connection(password: &str, expected_error: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen for LDAP checkout");
+        let port = listener.local_addr().expect("read listener address").port();
+        let sends_bind = !password.is_empty();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept LDAP connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("set LDAP peer read timeout");
+            if sends_bind {
+                answer_root_bind(&mut stream, 49);
+            }
+            read_through_eof(&mut stream)
+        });
+
+        let manager = LdapConnectionManager {
+            config: LdapConfig {
+                bind_root_dn: ROOT_DN.to_owned(),
+                bind_root_pwd: password.to_owned(),
+                ldap_server_host: "127.0.0.1".to_owned(),
+                ldap_server_port: port,
+                timeout: Duration::from_secs(2),
+                ..LdapConfig::default()
+            },
+        };
+        let mut conn = manager.connect_ldap().expect("connect to local LDAP peer");
+        let error = manager
+            .is_valid(&mut conn)
+            .expect_err("failed root bind must reject checkout");
+        // Keep the client alive until the peer observes EOF. Dropping it here
+        // would hide a failure to close the socket before r2d2 releases the slot.
+        let remaining = server.join().expect("join failed root bind peer");
+        drop(conn);
+        assert!(format!("{error:#}").contains(expected_error), "{error:#}");
+        if !sends_bind {
+            // The peer can receive Unbind, but must see no BindRequest.
+            assert!(remaining.is_empty() || remaining == b"\x30\x05\x02\x01\x01\x42\x00");
+        }
+    }
+
+    #[test]
+    fn TestGetConnectionClosesFailedRootBindWrongPassword() {
+        assert_failed_root_bind_closes_connection(WRONG_ROOT_PASSWORD, "invalidCredentials");
+    }
+
+    #[test]
+    fn TestGetConnectionClosesFailedRootBindEmptyPassword() {
+        assert_failed_root_bind_closes_connection("", "empty password");
+    }
+
+    #[test]
+    fn TestGetConnectionClosesFailedRootBindReusesPoolSlot() {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("listen for pooled LDAP connections");
+        let port = listener.local_addr().expect("read listener address").port();
+        let server = thread::spawn(move || {
+            let (mut failed, _) = listener.accept().expect("accept rejected LDAP connection");
+            failed
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("set LDAP peer read timeout");
+            answer_root_bind(&mut failed, 49);
+            read_through_eof(&mut failed);
+
+            let (mut replacement, _) = listener.accept().expect("accept replacement connection");
+            replacement
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("set replacement read timeout");
+            answer_root_bind(&mut replacement, 0);
+        });
+
+        let auth = LdapAuthImpl::default();
+        auth.SetBindRootDN(ROOT_DN);
+        auth.SetBindRootPW(WRONG_ROOT_PASSWORD);
+        auth.SetLDAPServerHost("127.0.0.1");
+        auth.SetLDAPServerPort(port);
+        auth.SetInitCapacity(1);
+        auth.SetMaxCapacity(1);
+        let connection = auth
+            .get_connection()
+            .expect("replace rejected LDAP connection");
+        server.join().expect("join pooled LDAP peer");
+        drop(connection);
     }
 
     #[test]

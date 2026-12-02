@@ -8,7 +8,7 @@
 
 - 用 `LdapConfig` 表达搜索账户、LDAP 端点、TLS/CA 与连接池容量配置，并由 `LdapAuthImpl::state: RwLock<LdapState>` 将配置和对应连接池放在同一同步边界中。
 - 由 `LdapConnectionManager` 为 r2d2 创建、校验 LDAP 连接；未启用 TLS 时使用 `ldap://`，启用时先尝试 StartTLS，失败再回退到 `ldaps://`。
-- 从池中取出连接时经 root DN bind 检验，失败最多尝试 10 次，每次之间等待 500 ms。
+- 从池中取出连接时经 root DN bind 检验。校验失败先关闭连接，再交给 r2d2 淘汰并释放池槽位；外层 `pool.get()` 失败最多尝试 10 次，重试间隔为 500 ms。
 - 支持将 `+suffix` 形式的数据库 DN 扩展为 `search_attr=user_name,suffix`；当没有提供 DN 时，以 root 账户在 Base DN 子树中搜索首个用户条目。
 - 向上层提供 Go 命名风格的 `Set*`/`Get*` 配置 API，并在主机、端口、TLS 开关或容量变更时按条件重建池。
 
@@ -26,7 +26,7 @@
 
 1. 配置接线时，调用方通过 `Set*` 更新 `LdapState::config`。当初始容量大于 0 且最大容量不小于初始容量时，`rebuild_pool` 用当前配置快照构造 `LdapConnectionManager`，设置 `max_size`、`min_idle`、10 秒取连接超时和 `test_on_check_out(true)`，然后替换池并递增世代号。
 2. r2d2 需要创建连接时进入 `LdapConnectionManager::connect_ldap`。`address` 为含冒号的主机添加 IPv6 方括号。明文模式直接连接 `ldap://`；TLS 模式先以 `ldap://` + StartTLS 连接，失败后以 `ldaps://` 直连，两者皆使用最低 TLS 1.2 和可选自定义 CA。
-3. checkout 时 `ManageConnection::is_valid` 先用 root DN/密码 bind，用于验证可用性并把可能留在用户身份上的复用连接重置回 root 身份。`get_connection_from_pool` 对 `pool.get()` 失败执行最多 10 次的定长重试。
+3. checkout 时 `ManageConnection::is_valid` 用 root DN 和密码 bind，用于验证可用性并把复用连接重置回 root 身份。配置了非空 root DN 时，空密码在本地拒绝。校验失败执行有超时限制的 LDAP `unbind`，再将原始校验错误交给 r2d2。`get_connection_from_pool` 对 `pool.get()` 失败执行最多 10 次的定长重试。
 4. Simple Bind 上游 `LdapSimpleAuthImpl::AuthLDAPSimple` 先去掉 MySQL 密码末尾 NUL，然后调用 `auth_simple`。该方法持有一次 `state` 读锁：DN 为空时取连接、root bind，在 `bind_base_dn` 子树内以 `search_attr` 搜索首个 DN；DN 以 `+` 开头时就地拼接；否则原样使用。最后再取一条连接，以密码原始字节执行 `simple_bind_bytes`。
 5. SASL 上游 `LdapSaslAuthImpl::AuthLDAPSASL` 在 DN 为空时调用 `search_user`，否则调用 `canonicalize_dn`，再把得到的 DN 交给 SASL 多轮挑战循环。`search_user` 在短读锁内克隆搜索配置，释锁后连接、root bind 并搜索；因此它不保证“配置快照与当前池”像 `auth_simple` 那样在整个认证期间不变。
 
@@ -48,14 +48,14 @@ LDAP 搜索只取结果中的第一个 DN，没有唯一性检查。用户密码
 
 - `connect_url` 分别标注 TLS connector 构建和目标 URL 建连失败；TLS 模式两条路径都失败时，`connect_ldap` 把最终 LDAPS 错误与首先发生的 StartTLS 错误一并保留。
 - `get_connection`/`auth_simple` 在池尚未初始化时明确返回 `LDAP connection pool is not initialized`。取池重试用尽后返回带最后一个 r2d2 错误的 `fail to bind to anonymous user`；该文字沿用 Go，实际校验用的是配置的 root DN，不应将其解读为空 DN bind。
-- root bind、搜索请求、搜索响应与最终用户 bind 都通过 `success()` 检查 LDAP result code；搜索零结果返回 `LDAP user not found`。
+- root bind、搜索请求、搜索响应与最终用户 bind 都通过 `success()` 检查 LDAP result code；搜索零结果返回 `LDAP user not found`。checkout 关闭连接时保留原始 root bind 错误，`unbind` 失败时由 r2d2 销毁连接并回收底层套接字。
 - `canonicalize_dn` 对空 DN 是安全的（`strip_prefix` 返回 `None`），但正常调用约定是上层仅对非空 DN 使用它。`search_filter` 不转义 `user_name` 中的 LDAP filter 元字符；`search_filter_matches_go_literal_formatting` 明确把这一 Go 对齐行为当作现状测试，扩展时不能在无兼容性评估下单方改变。
 - `SetCAPath` 先更新路径再执行可失败 I/O，不具备事务回滚；相同路径会立即成功返回，不会重读已被外部替换的文件。
 - 所有 `RwLock` 获取都对 poison 使用 `expect`，因此持锁代码 panic 后的后续调用会再次 panic，而不是返回 `Result`。`ManageConnection::has_broken` 始终返回 `false`，连接有效性依赖 checkout 时的 root bind，而非主动 broken-state 探测。
 
 ## 并发与资源生命周期
 
-`LdapAuthImpl` 的配置与池替换由一把 `std::sync::RwLock` 保护。getter 持短读锁并克隆字符串，setter 持写锁；`rebuild_pool` 在 setter 已持有写锁时建立新池。废弃的旧 `Pool` 在最后一个克隆引用/借出连接释放后由 RAII 回收，代码没有手动 close 路径。`PooledConnection` 在 `search_user` 或 `auth_simple` 返回/报错时自动归还池。
+`LdapAuthImpl` 的配置与池替换由一把 `std::sync::RwLock` 保护。getter 持短读锁并克隆字符串，setter 持写锁；`rebuild_pool` 在 setter 已持有写锁时建立新池。废弃的旧 `Pool` 在最后一个克隆引用或借出连接释放后由 RAII 回收。checkout 校验失败的连接在池对调用方发放连接之前关闭和淘汰；已成功借出的 `PooledConnection` 在 `search_user` 或 `auth_simple` 返回时自动归还池。
 
 `auth_simple` 故意在搜索、DN 生成、取第二条连接和用户 bind 期间一直持有配置读锁，对齐 Go 上层使用 `RLock` 包住整个 Simple Bind 流程的语义。代价是 pool checkout 失败时的最长约 4.5 秒定长 sleep（不含每次 pool 自身等待和 LDAP 网络超时）会阻止所有 setter 获取写锁。`search_user` 则先复制所需配置再释放读锁，网络 I/O 期间不持锁。
 
@@ -65,7 +65,7 @@ r2d2 可在创建 `min_idle` 连接时异步执行 manager 逻辑；本文件本
 
 已确认的差异与实现选择如下：
 
-- Go `getConnection` 自己从池中取出对象后 root bind，失败则丢弃对象再重试；Rust 把 root bind 放到 r2d2 `test_on_check_out`/`is_valid` 中，外层对 `pool.get()` 重试。
+- Go `getConnection` 自己从池中取出对象后 root bind，失败时先 `Close`，再用 `Put(nil)` 释放池槽位。Rust 在 r2d2 的 `is_valid` 中用 `unbind` 关闭连接，随后由 r2d2 淘汰并释放槽位，外层对 `pool.get()` 重试。
 - Go 重建池时显式 `Close` 旧池；Rust 通过 `Pool` 替换和引用计数回收。
 - Go `initializeCAPool` 保存 `x509.CertPool`；Rust `SetCAPath` 保存已验证的 PEM 字节，由每个 manager 构造 `native_tls::Certificate`。两者的 CA setter 都不自动重建已有连接池。
 - Go 有 `skipTLSForTest` 可在测试中禁用 LDAPS 回退，且测试可临时缩短可变 `ldapTimeout`；Rust 常量不可变且没有该测试开关，所以 Rust 超时测试等待真实 10 秒，TLS 测试分开验证 LDAPS 目标与 StartTLS 失败。
