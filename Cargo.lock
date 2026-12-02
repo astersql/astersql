@@ -8165,6 +8165,8 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
+ "grpcio",
+ "kvproto",
  "rustls 0.23.45",
  "serde_json",
  "toml",

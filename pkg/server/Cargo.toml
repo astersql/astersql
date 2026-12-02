@@ -106,6 +106,8 @@ base64 = "0.22"
 "astersql-util-timeutil" = { package = "astersql-util-timeutil", path = "../util/timeutil" }
 "astersql-util-stmtsummary" = { package = "astersql-util-stmtsummary", path = "../util/stmtsummary" }
 chrono = "0.4"
+grpcio = { version = "0.13", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
+kvproto = { git = "https://github.com/astersql/kvproto.git", tag = "v0.0.2-aster.20261031-s3-kms-context", default-features = false, features = ["protobuf-codec"] }
 toml = "0.8"
 "astersql-util-tls" = { package = "astersql-util-tls", path = "../util/tls" }
 "astersql-util-topsql" = { package = "astersql-util-topsql", path = "../util/topsql" }

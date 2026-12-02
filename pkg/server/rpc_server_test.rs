@@ -2,6 +2,14 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use grpcio::{
+    CallOption, ChannelBuilder, Environment, Error, GrpcSlice, RpcStatusCode, ServerBuilder,
+    ServerCredentials, pb_ser,
+};
+use kvproto::kvrpcpb::{CommitRequest, PrewriteRequest, RawGetRequest};
+use kvproto::tikvpb::TikvClient;
 
 use crate::rpc_server::{
     BatchCommandStream, BatchRequest, BatchResponse, CoprocessorExecutor, CoprocessorRequest,
@@ -97,6 +105,76 @@ fn server(factory: TestSessionFactory) -> Arc<RpcServer> {
         Arc::new(TestExecutor),
         Arc::new(TestMpp),
     )
+}
+
+#[test]
+fn TestUnsupportedTiKVRPC() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let rpc_server = server(TestSessionFactory {
+        events: Arc::clone(&events),
+        error: None,
+    });
+    let environment = Arc::new(Environment::new(1));
+    let mut server = ServerBuilder::new(Arc::clone(&environment))
+        .register_service(rpc_server.tikv_grpc_service())
+        .build()
+        .unwrap();
+    let port = server
+        .add_listening_port("127.0.0.1:0", ServerCredentials::insecure())
+        .unwrap();
+    server.start();
+
+    let channel = ChannelBuilder::new(environment).connect(&format!("127.0.0.1:{port}"));
+    let client = TikvClient::new(channel);
+    let options = CallOption::default().timeout(Duration::from_secs(5));
+
+    let cases = [
+        (
+            "prewrite",
+            client
+                .kv_prewrite_opt(&PrewriteRequest::default(), options.clone())
+                .unwrap_err(),
+        ),
+        (
+            "commit",
+            client
+                .kv_commit_opt(&CommitRequest::default(), options.clone())
+                .unwrap_err(),
+        ),
+        (
+            "raw get",
+            client
+                .raw_get_opt(&RawGetRequest::default(), options.clone())
+                .unwrap_err(),
+        ),
+    ];
+    for (method, error) in cases {
+        assert!(
+            matches!(&error, Error::RpcFailure(status) if status.code() == RpcStatusCode::UNIMPLEMENTED),
+            "{method}: expected Unimplemented, got {error:?}"
+        );
+    }
+    assert!(events.lock().unwrap().is_empty());
+
+    let request = kvproto::coprocessor::Request {
+        data: b"coprocessor payload".to_vec(),
+        start_ts: 42,
+        ..Default::default()
+    };
+    let response = client.coprocessor_opt(&request, options).unwrap();
+    let mut expected_payload = GrpcSlice::default();
+    pb_ser(&request, &mut expected_payload).unwrap();
+    assert_eq!(response.data, expected_payload.as_slice());
+    assert!(response.other_error.is_empty());
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [
+            SessionEvent::InitializeMemory,
+            SessionEvent::Peer(Some(_)),
+            SessionEvent::DetachMemory,
+            SessionEvent::Close,
+        ]
+    ));
 }
 
 #[derive(Default)]

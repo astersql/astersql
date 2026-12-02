@@ -2,12 +2,12 @@
 
 ## 文件定位
 
-`RpcServer` 保存共享的 `Domain`、`RpcSessionFactory`、`CoprocessorExecutor` 和 `MppCoordinator`，为各处理入口提供依赖注入，而不直接构造数据库会话或绑定网络协议。
+`RpcServer` 保存共享的 `Domain`、`RpcSessionFactory`、`CoprocessorExecutor` 和 `MppCoordinator`，为各处理入口提供依赖注入。`RpcServer::tikv_grpc_service` 为调用方提供可注册的 TiKV gRPC 服务。
 
 ## 核心职责
 
 - `RpcServerConfig::from(&StatusConfig)` 把 `pkg/server/server.rs::StatusConfig` 中与 gRPC 传输相关的保活时间、并发流数、窗口和最大发送消息大小投影为本模块配置；最小 ping 间隔固定为 5 秒。
-- `RpcServer` 保存共享的 `Domain`、`RpcSessionFactory`、`CoprocessorExecutor` 和 `MppCoordinator`，为各处理入口提供依赖注入，而不直接构造数据库会话或绑定网络协议。
+- TiKV gRPC 服务使用 `kvproto` 生成的接口处理单次 Coprocessor。其余方法沿用生成接口的默认实现并返回 `UNIMPLEMENTED`。
 - `coprocessor`/`coprocessor_stream` 将执行错误或 panic 转成 `CoprocessorResponse::other_error`，使单个请求故障不会直接展开穿过 RPC 边界。
 - `batch_commands` 按批次顺序处理 `Coprocessor` 和 `Empty` 两类命令，保留输入的 `request_ids`，并为每批发送一个响应。
 - `SessionGuard` 以 RAII 保证已创建会话最终执行 `close`；单次 Coprocessor 路径还会在关闭前分离内存跟踪器。
@@ -22,7 +22,7 @@
 - MPP 抽象：`MppCoordinator::report_status` 接收只读请求并返回结果。
 - 配置：`RpcServerConfig` 及其 `From<&StatusConfig>` 实现。`RpcServer::config` 和 `diagnostic_log_file` 对外可读，但本文件未消费它们来配置真实服务器或诊断服务。
 - 生命周期实现：私有 `SessionGuard::{session, detach_memory_tracker_on_drop}` 与 `Drop::drop`。
-- 服务入口：`RpcServer::{new, coprocessor, coprocessor_stream, batch_commands, report_mpp_task_status}`；私有辅助为 `create_session`、`handle_coprocessor` 和模块函数 `panic_text`。
+- 服务入口包括 `RpcServer::{new, tikv_grpc_service, coprocessor, coprocessor_stream, batch_commands, report_mpp_task_status}`。私有 `TikvGrpcService` 实现生成的 `kvproto::tikvpb::Tikv` 接口，并持有共享的 `RpcServer`。
 - 本文件没有模块级常量、条件编译项或本地测试模块；测试由 `pkg/server/lib.rs` 通过 `#[path = "rpc_server_test.rs"]` 独立挂载。
 
 ## 执行流程
@@ -32,6 +32,7 @@
 3. 流式 Coprocessor：`coprocessor_stream` 在 panic 边界内创建会话。创建失败会立即向流发送一个错误响应；成功后调用 `CoprocessorExecutor::execute_stream`。离开闭包时守卫关闭会话，但该路径没有设置 peer address，也没有启用 detach 标志。panic 则在边界外尝试向流发送错误响应。
 4. 批量命令：`batch_commands` 反复 `receive`，直至得到 `None`。每批按 `requests` 顺序映射：`Coprocessor` 复用上述单次入口，`Empty` 回显 `test_id`；然后把原 `request_ids` 与结果列表交给 `send`。receive/send 的普通错误通过 `?` 返回，panic 被捕获后返回 `Ok(())`。
 5. MPP：`report_mpp_task_status` 直接调用注入的 `MppCoordinator::report_status`，没有 panic 转换或额外校验。
+6. TiKV gRPC 服务注册后，单次 Coprocessor 将完整的序列化 protobuf 请求和 gRPC 对端地址交给进程内处理器，并将结果映射回 protobuf 的 `data` 和 `other_error`。未覆盖的 RPC 直接由生成的方法返回 gRPC 状态 `UNIMPLEMENTED`，无需创建会话。
 
 ## 数据与状态
 
@@ -46,7 +47,8 @@
 上游边界如下：
 
 - `pkg/server/lib.rs` 公开模块，并在测试配置下挂载 `pkg/server/rpc_server_test.rs`。
-- 当前生产 Rust 源码没有调用 `RpcServer::new`、`coprocessor`、`coprocessor_stream`、`batch_commands` 或 `report_mpp_task_status`；RustCodeGraph 的符号调用查询未给出这些方法的生产调用边，`rg` 复核只找到独立测试中的直接调用。
+- `RpcServer::tikv_grpc_service` 返回可交给 `grpcio::ServerBuilder::register_service` 的服务定义。独立回归测试 `TestUnsupportedTiKVRPC` 在本地端口注册该定义，并用生成的 `TikvClient` 验证。
+- Rust 状态端口当前只启动 HTTP 服务。gRPC 监听、生产会话工厂，以及流式 Coprocessor、批命令和 MPP 的网络适配仍属于启动和传输层的独立工作。
 - Go 生产上游是 `pkg/server/http_status.go::startStatusServerAndRPCServer -> NewRPCServer -> grpcServer.Serve`，这是 Go 实现的接线证据，不能视为 Rust 调用边。
 
 下游关系如下：
@@ -57,12 +59,15 @@
 - `CoprocessorExecutor::execute_stream` 默认实现为 `execute -> CoprocessorStream::send`；`coprocessor_stream` 通过该虚调用允许实现者替换流式语义。
 - `batch_commands -> BatchCommandStream::{receive,send}`，其中 Coprocessor 分支回调 `RpcServer::coprocessor`。
 - `report_mpp_task_status -> MppCoordinator::report_status`。
+- `tikv_grpc_service -> kvproto::tikvpb::create_tikv`。生成服务分派单次 Coprocessor 到 `TikvGrpcService::coprocessor`，并为未覆盖的方法调用 `grpcio::unimplemented_call!`。
 
-`pkg/server/Cargo.toml` 将本模块编入 `astersql-server`，但本文件只使用标准库和 crate 内抽象，没有直接引用清单中的 gRPC/kvproto 依赖。这也说明当前 Rust 层没有完成 Go `grpc.NewServer`、protobuf service 注册或网络 Serve 的等价接线。
+`pkg/server/Cargo.toml` 将本模块编入 `astersql-server`，并复用仓库锁定的 `grpcio` 版本与 `kvproto` tag。
 
 ## 错误处理与边界
 
 - trait 边界统一使用 `String` 作为可恢复错误，缺少结构化错误分类和错误源链。单次入口把会话创建/执行错误写入 `other_error`；流式入口把创建错误写入流，并保留流发送失败作为返回错误。
+- 未接入的 TiKV 方法以 gRPC 状态 `UNIMPLEMENTED` 结束。空 Prewrite、Commit 和 RawGet 请求都由该默认路径处理。
+- 单次 Coprocessor 在调用进程内处理器前序列化请求，编码失败时返回 gRPC 状态 `INTERNAL`。
 - `coprocessor` 与 `coprocessor_stream` 用 `AssertUnwindSafe` 强制跨越可变 trait object 的 unwind-safety 检查。panic 文本由 `panic_text` 提取：支持 `&str` 和 `String`，其他载荷统一为 `unknown panic payload`。
 - 单次与流式 panic 都会尝试形成 `other_error`；流式 panic 后的 `stream.send` 仍可能失败并返回 `Err`。批流 panic 则被静默转为 `Ok(())`，没有响应或日志，这是与 Go 版“记录日志并返回零错误值”只部分等价的地方。
 - `batch_commands` 把 `receive` 返回的 `None` 视为正常 EOF；普通 receive/send 错误直接返回。它没有 Go 版的 unknown-command 分支，因为 Rust 的封闭枚举只允许两种命令。
@@ -71,16 +76,16 @@
 
 ## 并发与资源生命周期
 
-`RpcServer` 通过 `Arc` 共享，并要求 `Domain`（定义于 `pkg/server/server.rs`）、`RpcSessionFactory`、`CoprocessorExecutor` 和 `MppCoordinator` 满足相应的 `Send`/`Sync` 约束；这允许服务依赖被并发请求共享，但具体同步安全由实现者保证。本文件没有创建线程、异步任务或通道，所有入口都是同步调用；`batch_commands` 会独占传入的可变 stream，并串行处理每批及批内命令，没有并行度或背压队列。
+`RpcServer` 通过 `Arc` 共享，并要求 `Domain`（定义于 `pkg/server/server.rs`）、`RpcSessionFactory`、`CoprocessorExecutor` 和 `MppCoordinator` 满足相应的 `Send`/`Sync` 约束。这允许服务依赖被并发请求共享，具体同步安全由实现者保证。gRPC 服务的副本共享同一 `Arc<RpcServer>`，响应发送由 gRPC 上下文调度。进程内入口是同步调用。`batch_commands` 独占传入的可变 stream，并串行处理每批及批内命令。
 
 会话是每个 Coprocessor 调用新建：单次路径的预期释放顺序为 `initialize -> 可选 peer -> execute -> detach -> close`，由 `pkg/server/rpc_server_test.rs::unary_detaches_memory_tracker_before_closing_session` 验证。流式路径为 `initialize -> execute_stream -> close`，测试 `stream_closes_session_without_unary_peer_or_detach_side_effects` 明确证明当前不设置 peer、也不 detach；这可能是有意保留 Go 行为差异，也可能是待补齐的迁移缺口，扩展时不能擅自假定二者一致。
 
-panic 展开期间，已构造的 `SessionGuard` 仍按 Rust RAII 析构。`Arc` 只管理依赖对象生存期，不终止流或协调关闭；实际 RPC transport、取消信号、deadline 和客户端断连均不在本文件建模。
+panic 展开期间，已构造的 `SessionGuard` 仍按 Rust RAII 析构。`Arc` 管理依赖对象生存期，监听与关闭由注册该服务的调用方管理。
 
 ## 与 Go 版本的对应关系
 
-- `NewRPCServer` 对应 `RpcServer::new` 加 `RpcServerConfig::from` 的部分配置语义。两者都使用 keepalive time/timeout、5 秒最小 ping 间隔、最大并发流、初始窗口和最大发送消息；但 Go 同时创建 `grpc.Server`、注册 Diagnostics/TiKV/TopSQL service，Rust 只保存配置与诊断日志路径。
-- Go `rpcServer` 内嵌生成的 `tikvpb.TikvServer` 并保存真实 `domain.Domain`、session manager；Rust 改为小型 trait 和 `Arc<dyn ...>` 注入，便于独立测试，但其 DTO 并非 protobuf 类型。
+- `NewRPCServer` 对应 `RpcServer::new` 加 `RpcServerConfig::from` 的部分配置语义。两者都使用 keepalive time/timeout、5 秒最小 ping 间隔、最大并发流、初始窗口和最大发送消息。Go 的函数负责创建服务器和注册 Diagnostics、TiKV、TopSQL 服务，Rust 的 TiKV 服务定义由 `tikv_grpc_service` 提供。
+- Go 提交 `1d27d913a4eb98d23a3d2a2d2f97636249f9d504` 内嵌 `tikvpb.UnimplementedTikvServer`。Rust 使用生成的 `Tikv` trait 默认方法得到同样的 gRPC 状态。进程内的处理器仍通过 `Arc<dyn ...>` 注入，并使用 Rust 自有请求和响应类型。
 - Go `Coprocessor -> handleCopRequest` 对应 Rust `coprocessor -> handle_coprocessor`：都创建会话、写入 peer、执行 DAG handler，并把 panic/创建错误放入 `OtherError`。Go `createSession` 还完成 InfoSchema、权限、扩展、聚合并发、内存动作、max_allowed_packet 和 session manager 等大量初始化；Rust 只调用工厂和 `initialize_memory_tracker`，这些语义是否存在取决于工厂实现，而仓库当前没有生产实现证据。
 - Go `BatchCommands` 支持 protobuf 的未知命令回退为空响应并持续循环；Rust 通过封闭 `BatchCommand` 枚举消除了未知变体。两者都串行调用单次 Coprocessor并回传 request IDs；Go receive 遇 EOF 也作为错误记录/返回，而 Rust `None` 是显式正常结束。
 - Go `ReportMPPTaskStatus` 调用全局 `InstanceMPPCoordinatorManager`；Rust通过注入 `MppCoordinator` 转发，避免硬编码全局实例。
@@ -89,7 +94,7 @@ panic 展开期间，已构造的 `SessionGuard` 仍按 Rust RAII 析构。`Arc`
 
 ## 扩展指南
 
-- 接入真实 Rust RPC transport 时，应在独立适配层把 protobuf 请求/响应和 stream 映射到本模块 trait，并将 `RpcServerConfig` 真正应用到服务器 builder；不要在这里混入监听 socket 或生成代码。需要新增独立测试文件或扩展现有 `pkg/server/rpc_server_test.rs`，同时在 `pkg/server/lib.rs` 保持测试模块接线。
+- 扩展 TiKV gRPC 服务时，在传输适配层覆盖对应的生成方法，将 protobuf 请求、响应和流映射到本模块的处理接口。在监听入口使用 `RpcServerConfig` 配置服务器。网络行为测试沿用由 `pkg/server/lib.rs` 注册的独立 `pkg/server/rpc_server_test.rs`。
 - 扩展会话初始化时优先实现 `RpcSessionFactory`/`RpcSession`，并逐项核对 Go `createSession` 的 InfoSchema、权限、扩展、内存限制、系统变量与 session manager 语义；不能把当前两方法的简化接口宣称为已完整移植。
 - 修改单次资源清理时，应保持 `detach` 先于 `close`，补充执行器返回错误和 panic 两条回归测试。若让流式路径也 detach 或设置 peer，这是可观察行为变化，应先核对 Go 版本并更新 `stream_closes_session_without_unary_peer_or_detach_side_effects`。
 - 新增批命令变体时，同时扩展 `BatchCommand`、`BatchResponseItem` 和 `batch_commands` 映射，明确 request ID 对齐规则，并测试 receive 错误、send 错误、正常 EOF、panic 和多批顺序。若引入未知命令表示，还应对齐 Go 的空响应回退。

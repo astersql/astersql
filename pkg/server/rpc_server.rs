@@ -22,6 +22,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
+use grpcio::{GrpcSlice, RpcContext, RpcStatus, RpcStatusCode, Service, UnarySink, pb_ser};
+use kvproto::coprocessor;
+use kvproto::tikvpb::{self, Tikv};
+
 use crate::server::{Domain, StatusConfig};
 
 #[derive(Clone, Debug, Default)]
@@ -216,6 +220,11 @@ impl RpcServer {
         })
     }
 
+    /// 生成可注册的 TiKV 服务，复用单次 Coprocessor 处理器与生成的 RPC 默认实现。
+    pub fn tikv_grpc_service(self: &Arc<Self>) -> Service {
+        tikvpb::create_tikv(TikvGrpcService(Arc::clone(self)))
+    }
+
     /// 创建会话并初始化内存跟踪器。
     fn create_session(&self) -> Result<SessionGuard, String> {
         let mut session = self.sessions.create(Arc::clone(&self.domain))?;
@@ -322,6 +331,44 @@ impl RpcServer {
     /// 将 MPP 任务状态转交协调器。
     pub fn report_mpp_task_status(&self, request: &MppTaskStatusRequest) -> MppTaskStatusResponse {
         self.mpp.report_status(request)
+    }
+}
+
+#[derive(Clone)]
+struct TikvGrpcService(Arc<RpcServer>);
+
+impl Tikv for TikvGrpcService {
+    fn coprocessor(
+        &mut self,
+        context: RpcContext,
+        request: coprocessor::Request,
+        sink: UnarySink<coprocessor::Response>,
+    ) {
+        let mut payload = GrpcSlice::default();
+        let result = pb_ser(&request, &mut payload).map(|()| {
+            let response = self.0.coprocessor(&CoprocessorRequest {
+                payload: payload.as_slice().to_vec(),
+                peer_address: Some(context.peer()),
+                ..CoprocessorRequest::default()
+            });
+            coprocessor::Response {
+                data: response.payload,
+                other_error: response.other_error.unwrap_or_default(),
+                ..coprocessor::Response::default()
+            }
+        });
+        context.spawn(async move {
+            let _ = match result {
+                Ok(response) => sink.success(response).await,
+                Err(error) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::INTERNAL,
+                        error.to_string(),
+                    ))
+                    .await
+                }
+            };
+        });
     }
 }
 
