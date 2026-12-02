@@ -26,6 +26,7 @@ legacy-tasks = ["task-1596", "task-1597", "task-1598"]
 "astersql-parser-terror" = { package = "astersql-parser-terror", path = "../../../parser/terror" }
 "astersql-session" = { package = "astersql-session", path = "../../../session" }
 "astersql-session-sessionapi" = { package = "astersql-session-sessionapi", path = "../../../session/sessionapi" }
+"astersql-session-sessmgr" = { package = "astersql-session-sessmgr", path = "../../../session/sessmgr" }
 "astersql-sessionctx" = { package = "astersql-sessionctx", path = "../../../sessionctx" }
 "astersql-sessionctx-variable" = { package = "astersql-sessionctx-variable", path = "../../../sessionctx/variable" }
 "astersql-statistics" = { package = "astersql-statistics", path = "../../../statistics" }
@@ -35,3 +36,4 @@ legacy-tasks = ["task-1596", "task-1597", "task-1598"]
 "astersql-testkit-testfailpoint" = { package = "astersql-testkit-testfailpoint", path = "../../../testkit/testfailpoint" }
 "astersql-util-dbterror-exeerrors" = { package = "astersql-util-dbterror-exeerrors", path = "../../../util/dbterror/exeerrors" }
 "astersql-util-sqlkiller" = { package = "astersql-util-sqlkiller", path = "../../../util/sqlkiller" }
+rustls = "0.23"

@@ -1856,13 +1856,30 @@ impl ConcreteSession {
                 .collect::<String>();
             let targets_self = normalized.eq_ignore_ascii_case("killconnection_id()")
                 || (kill.Expr.is_none() && kill.ConnectionID == self.connection_id());
-            if !targets_self {
-                return Err(SessionError::new(format!(
-                    "Unknown thread id: {}",
-                    kill.ConnectionID
-                )));
+            if targets_self {
+                return Ok(None);
             }
-            return Ok(None);
+            if kill.TiDBExtension
+                && kill.Query
+                && kill.Expr.is_none()
+                && astersql_config::get_global_config().enable_global_kill
+                && let Some(user) = self.login_user.as_deref().filter(|user| !user.is_empty())
+                && let Some(manager) = self.session_manager.as_ref().and_then(Weak::upgrade)
+                && let Ok((connection, false)) =
+                    astersql_util_globalconn::ParseConnID(kill.ConnectionID)
+                && connection.ServerID == manager.ServerID()
+                && manager
+                    .ShowProcessList()
+                    .get(&kill.ConnectionID)
+                    .is_some_and(|process| process.User == user)
+            {
+                manager.Kill(kill.ConnectionID, true, false, false);
+                return Ok(None);
+            }
+            return Err(SessionError::new(format!(
+                "Unknown thread id: {}",
+                kill.ConnectionID
+            )));
         }
         // Go `session.executeStmt` runs MySQL's implicit-commit boundary before
         // DDL. This applies even when autocommit is disabled and also when the

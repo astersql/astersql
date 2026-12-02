@@ -4193,6 +4193,7 @@ dependencies = [
  "astersql-parser-terror",
  "astersql-session",
  "astersql-session-sessionapi",
+ "astersql-session-sessmgr",
  "astersql-sessionctx",
  "astersql-sessionctx-variable",
  "astersql-statistics",
@@ -4202,6 +4203,7 @@ dependencies = [
  "astersql-testkit-testfailpoint",
  "astersql-util-dbterror-exeerrors",
  "astersql-util-sqlkiller",
+ "rustls 0.23.45",
 ]
 
 [[package]]
@@ -8778,6 +8780,7 @@ dependencies = [
  "astersql-util-dbterror-exeerrors",
  "astersql-util-dbterror-plannererrors",
  "astersql-util-execdetails",
+ "astersql-util-globalconn",
  "astersql-util-hint",
  "astersql-util-intest",
  "astersql-util-logutil",

@@ -20,12 +20,19 @@
 // - `IsAnalyzed`：根据统计版本号判断列/索引是否已收集过统计；
 // - `CalculateSkewRatioCounts`：按倾斜比例估算计数上下界，供优化器选计划。
 
+use std::collections::HashMap;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use astersql_session::runtime::{ConcreteSession, EnableAnalyzePauseForTest};
 use astersql_session::testutil::TestSession;
+use astersql_session_sessmgr::{InfoSchemaCoordinator, InternalSession, Manager, ProcessInfo};
 use astersql_testkit::TestKit;
 use astersql_testkit::mockstore::{
     CreateAnalyzeStatsStoreWithAnalyzeJobsForTest,
     CreateAnalyzeStatsStoreWithAnalyzeOptionsForTest, CreateMockStoreAndDomain,
 };
+use astersql_util_sqlkiller::sqlkiller::{QueryInterrupted, SQLKiller};
 
 fn analyze_testkit() -> TestKit {
     let (store, _domain) = CreateMockStoreAndDomain();
@@ -286,50 +293,175 @@ fn analyze_restrict_cancel_does_not_write_partial_stats() {
     );
 }
 
-/// Go `TestAnalyzeRestrict/kill_query`：运行中的受限 ANALYZE 收到 Kill 后必须
-/// 返回 query interrupted，保留原统计快照，并记录失败作业。
+/// Exposes the registered ANALYZE connection to the killer's SQL session.
+struct KillQuerySessionManager {
+    server_id: u64,
+    process: Arc<ProcessInfo>,
+    killer: Arc<SQLKiller>,
+}
+
+impl InfoSchemaCoordinator for KillQuerySessionManager {
+    fn StoreInternalSession(&self, _: InternalSession) {}
+    fn DeleteInternalSession(&self, _: &InternalSession) {}
+    fn ContainsInternalSession(&self, _: &InternalSession) -> bool {
+        false
+    }
+    fn InternalSessionCount(&self) -> isize {
+        0
+    }
+    fn CheckOldRunningTxn(
+        &self,
+        _: &mut HashMap<i64, Arc<astersql_session_sessmgr::mdldef::JobMDL>>,
+    ) {
+    }
+    fn KillNonFlashbackClusterConn(&self) {}
+}
+
+impl Manager for KillQuerySessionManager {
+    fn ShowProcessList(&self) -> HashMap<u64, Arc<ProcessInfo>> {
+        HashMap::from([(self.process.ID, Arc::clone(&self.process))])
+    }
+    fn ShowTxnList(&self) -> Vec<Arc<astersql_session_sessmgr::txninfo::TxnInfo>> {
+        Vec::new()
+    }
+    fn GetProcessInfo(&self, id: u64) -> Option<Arc<ProcessInfo>> {
+        (id == self.process.ID).then(|| Arc::clone(&self.process))
+    }
+    fn Kill(&self, connection_id: u64, query: bool, max_execution_time: bool, runaway: bool) {
+        assert_eq!(connection_id, self.process.ID);
+        assert!(query && !max_execution_time && !runaway);
+        self.killer.SendKillSignal(QueryInterrupted);
+    }
+    fn KillAllConnections(&self) {}
+    fn UpdateTLSConfig(&self, _: Option<Arc<rustls::ServerConfig>>) {}
+    fn ServerID(&self) -> u64 {
+        self.server_id
+    }
+    fn GetInternalSessionStartTSList(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    fn GetConAttrs(
+        &self,
+        _: &astersql_session_sessmgr::auth::UserIdentity,
+    ) -> HashMap<u64, HashMap<String, String>> {
+        HashMap::new()
+    }
+    fn GetStatusVars(&self) -> HashMap<u64, HashMap<String, String>> {
+        HashMap::new()
+    }
+}
+
+/// Go `TestAnalyzeRestrict/kill_query` exercises SQL KILL against a running
+/// restricted ANALYZE on the mock server and checks its failed job.
 #[test]
-fn analyze_restrict_kill_query_preserves_stats_and_records_failure() {
-    let (store, _domain) = CreateMockStoreAndDomain();
+fn TestAnalyzeRestrict_kill_query_preserves_stats_and_records_failure() {
+    if astersql_config_kerneltype::IsNextGen() {
+        return; // NextGen protects mysql.analyze_jobs from fixture mutations.
+    }
+    const SERVER_ID: u64 = 1;
+    const ANALYZE_CONNECTION_ID: u64 = (SERVER_ID << 41) | (1 << 1) | 1;
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const INTERRUPTED: &str = "Query execution was interrupted";
+
+    let store = CreateAnalyzeStatsStoreWithAnalyzeJobsForTest();
+    let domain = store.domain();
     let mut tk = TestKit::new(store.clone());
     tk.MustExec("use test", Vec::new());
     tk.MustExec("create table t(a int)", Vec::new());
     tk.MustExec("insert into t values (1)", Vec::new());
+    tk.MustExec("set @@tidb_analyze_version = 2", Vec::new());
     tk.MustExec("analyze table t", Vec::new());
     tk.MustExec("insert into t values (2)", Vec::new());
+    tk.MustExec("delete from mysql.analyze_jobs", Vec::new());
 
     let context = tk.AnalyzeStatsContext().expect("ANALYZE stats context");
     let table_id = context.table("test", "t").expect("table metadata").table_id;
     let before = context.physical_stats(table_id).expect("initial stats");
-    let jobs_before = context.analyze_jobs().len();
-    let killer = store.sql_killer();
-    let pause = astersql_session::runtime::EnableAnalyzePauseForTest(&killer);
-    let worker = std::thread::spawn(move || tk.Exec("analyze table t", Vec::new()));
-    pause.wait_until_reached();
-    killer.SendKillSignal(astersql_util_sqlkiller::sqlkiller::QueryInterrupted);
+    assert!(context.analyze_jobs().is_empty());
+    let mut killer_session = ConcreteSession::new(Arc::clone(&domain));
+
+    let (ready, setup) = mpsc::sync_channel(1);
+    let (finished, result) = mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let session = ConcreteSession::new(domain);
+        session.SetConnectionID(ANALYZE_CONNECTION_ID);
+        session.execute("set @@tidb_analyze_version = 2").unwrap();
+        session.SetInRestrictedSQL(true);
+        let killer = session.cancellation_handle();
+        let pause = EnableAnalyzePauseForTest(&killer);
+        ready
+            .send((session.connection_id(), killer, pause))
+            .unwrap();
+        let _ = finished.send(
+            session
+                .execute("analyze table test.t")
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+        );
+    });
+    let (connection_id, killer, pause) = setup.recv_timeout(TIMEOUT).expect("ANALYZE worker setup");
+    assert_eq!(connection_id, ANALYZE_CONNECTION_ID);
+    let manager: Arc<dyn Manager> = Arc::new(KillQuerySessionManager {
+        server_id: SERVER_ID,
+        process: Arc::new(ProcessInfo {
+            ID: connection_id,
+            User: "root".to_owned(),
+            ..Default::default()
+        }),
+        killer,
+    });
+    killer_session.SetSessionManager(Arc::downgrade(&manager));
+
+    let deadline = Instant::now() + TIMEOUT;
+    while !context
+        .analyze_jobs()
+        .iter()
+        .any(|job| job.table == "t" && job.state == "running")
+    {
+        assert!(
+            matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "ANALYZE finished before KILL QUERY"
+        );
+        assert!(Instant::now() < deadline, "ANALYZE did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    let kill_sql = format!("kill tidb query {connection_id}");
+    killer_session.SetAuthenticatedUser("other_user".to_owned(), false);
+    let error = killer_session
+        .execute(&kill_sql)
+        .err()
+        .expect("KILL QUERY by another user should fail");
+    assert!(error.to_string().contains("Unknown thread id"));
+    killer_session.SetAuthenticatedUser("root".to_owned(), false);
+    killer_session
+        .execute(&kill_sql)
+        .expect("execute KILL TIDB QUERY");
+    let mut warnings = killer_session.execute("show warnings").unwrap().remove(0);
+    assert_eq!(warnings.Next().unwrap(), None);
     drop(pause);
 
-    let error = worker
-        .join()
-        .expect("ANALYZE worker panicked")
+    let error = result
+        .recv_timeout(TIMEOUT)
+        .expect("ANALYZE did not stop after KILL QUERY")
         .expect_err("killed ANALYZE unexpectedly succeeded");
-    assert!(error.message().contains("Query execution was interrupted"));
+    worker.join().expect("ANALYZE worker panicked");
+    assert!(error.contains(INTERRUPTED), "{error}");
     assert_eq!(
         context
             .physical_stats(table_id)
             .expect("stats after query kill"),
         before
     );
-    let jobs_after = context.analyze_jobs();
-    assert_eq!(jobs_after.len(), jobs_before + 1);
-    let failed = jobs_after.last().expect("failed ANALYZE job");
-    assert_eq!(failed.state, "failed");
-    assert!(
-        failed
-            .fail_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("Query execution was interrupted"))
-    );
+    let jobs = tk
+        .MustQuery(
+            "select state, fail_reason from mysql.analyze_jobs where table_name = 't'",
+            Vec::new(),
+        )
+        .Rows();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0][0], "failed");
+    assert!(jobs[0][1].contains(INTERRUPTED), "{jobs:?}");
 }
 
 /// Go `TestAnalyzeFullSamplingOnIndexWithVirtualColumnOrPrefixColumn`：虚拟列

@@ -190,6 +190,7 @@ astersql-util-metricsutil = { path = "../util/metricsutil" }
 "astersql-util-dbterror-exeerrors" = { package = "astersql-util-dbterror-exeerrors", path = "../util/dbterror/exeerrors" }
 "astersql-util-dbterror-plannererrors" = { package = "astersql-util-dbterror-plannererrors", path = "../util/dbterror/plannererrors" }
 "astersql-util-execdetails" = { package = "astersql-util-execdetails", path = "../util/execdetails" }
+"astersql-util-globalconn" = { package = "astersql-util-globalconn", path = "../util/globalconn" }
 "astersql-util-hint" = { package = "astersql-util-hint", path = "../util/hint" }
 "astersql-util-intest" = { package = "astersql-util-intest", path = "../util/intest" }
 "astersql-util-logutil" = { package = "astersql-util-logutil", path = "../util/logutil" }

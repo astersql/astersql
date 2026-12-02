@@ -31,6 +31,8 @@
 
 ## 执行流程
 
+`KILL TIDB QUERY <id>` 在 Global Kill 开启时解码数值连接 ID。连接 ID 必须完整且属于当前会话管理器的实例，目标必须出现在管理器的进程快照中并与发起会话的登录用户名一致。满足条件后通过管理器只中断目标查询，语句成功且不产生告警。原有自连接分支仍按原路径处理。
+
 63ec01b244：语句执行入口调用 MV 模块的 shadow 访问校验。仅 MySQL 的非 restricted SQL 受此检查；维护会话继续通过既有路径加载影子表，用户不能直接写入/ALTER/DROP shadow，也不能以 JOIN 读取 shadow 绕过私有对象边界。PostgreSQL 的既有派发不进入该检查。
 
 05fd982b2d：PURGE 的内部调用标志从当前会话 in_restricted_sql 读取（先复制再调用，避免跨执行持有 RefCell 借用），自动 NEXT 调度/日志通过真实 SQL 生效。RefreshMaterializedViewStmt 在已有 purge/cancel 邻近分支调用 execute_refresh_sql，返回普通刷新无结果集或 DRY RUN/PROFILE 单列结果集。预处理语句执行重入该分支，复用同一事务拒绝规则；PostgreSQL 方言由刷新入口拒绝，不改共享协议/类型逻辑。
@@ -110,6 +112,8 @@ RustCodeGraph 的文件节点报告 `dispatch.rs` 被 11 个文件使用，并�
 会话析构时 `ConcreteSessionInner::drop` 清理 MDL，按两套 prepared 容器计数释放全局配额，回滚仍存活事务，释放该 row-lock owner 的所有锁，并从 `RUNTIME_TXN_INFOS` 删除记录。析构中的事务回滚错误被忽略，因为此时已经无法向调用者报告。
 
 ## 与 Go 版本的对应关系
+
+来源 `a4ac9ef7680564e0150c1f9b8c6b62a551bf6c7b` 的 ANALYZE 测试使用带实例 ID 的连接，从独立会话发出 SQL KILL 并检查告警。Rust 的局部接线复用全局连接 ID 解码器和会话管理器的进程快照及 `Kill`。当前接线覆盖同实例、同登录用户名的显式 `KILL TIDB QUERY`，未接入 Go 的跨实例转发与管理员跨用户路径。
 
 这是 `b173173724615ea630d54a253dd160f05052c2a4` 的必要局部生产接线：使 SQL SHUTDOWN 消费同一 drain 配置，而不是只构造未执行 Operation。原有 statement/SEM/权限设施复用，未补建整个 SimpleBackend。
 
