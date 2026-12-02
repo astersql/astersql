@@ -18,6 +18,7 @@
 
 - `SessionPlanReplaySource<'a>(&'a ConcreteSession)`：私有适配器，实现 `astersql_domain::plan_replayer_dump::PlanReplaySource`。它从会话解析表/视图依赖，执行 `SHOW CREATE`/`EXPLAIN`，导出 binding；`stats`、TiFlash 副本、配置等部分目前返回精简占位内容，不能理解为 Go Plan Replayer 的完整等价实现。
 - `strip_optimizer_hint_comments`、`binding_sql_parts`：为 binding SQL 提取原始语句和带 hint 语句；前者只剥离闭合的 `/*+ ... */` 并规范化空白，未闭合 hint 会原样保留剩余文本。
+- `null_safe_duration_parameter_column`：仅识别 `TIME 列 <=> 参数` 及其交换形式，供命名预处理缓存准入在表达式工厂执行前排除需要按当前值精化的比较。
 - `dp_join_reorder_ignores_leading_hint`：当高级 join reorder 启用、表源数在阈值内且存在 `LEADING` hint 时识别不适用组合，外层据此产生 warning。
 - `validate_alter_column_charset`、`format_placement_policy_options`、`sql_option_u64`：分别处理 ALTER 列字符集/排序规则一致性、placement 选项序列化及 SQL 选项中的无符号整数提取。
 - `ConcreteSession::execute_statement(&dyn ast::Node, Option<&str>)`：核心 AST 分发器，返回 `Option<ConcreteRecordSet>`；`None` 表示无结果集的语句。
@@ -126,6 +127,8 @@ RustCodeGraph 的文件节点报告 `dispatch.rs` 被 11 个文件使用，并�
 修改查询路径时需同步检查：`record_replica_read_request`、MDL、stale read/read TS、`ONLY_FULL_GROUP_BY`/GROUPING 校验、SELECT INTO、结果限制及事务观察。新增写语句还需加入 `writes`、stale-read 禁止列表、内存费用和隐式事务/提交判断，避免只有执行分支而遗漏会话契约。
 
 扩展 prepared cache 时必须同时考虑全局 generation、catalog version、当前数据库、事务/脏表上下文、参数 shape、partition 模式、binding hint 与 typed plan ID 的失效；释放路径至少覆盖替换、DEALLOCATE 和 Drop。参数语义变化应修改独立测试，不要在 `dispatch.rs` 内嵌测试。
+
+来源 `239252b4e9771f9661c82dc3912bd8f82d2c72b2` 的必要局部接线：Go 在比较表达式构建期间对 `TIME <=> 非 TIME 参数` 按本次值精化并跳过计划缓存；Rust 会话层先于表达式工厂决定缓存复用，因此 `execute_prepared` 依据原始 AST 和表元数据，在准入阶段排除同一形状。该判断不影响普通 `TIME = ?`、非 TIME 列或非参数比较，实际值转换与无效值恒假仍由 expression 比较工厂负责。
 
 修改 SQL 文本拆分或引用规则时，在 `pkg/session/runtime/dispatch_test.rs` 扩展独立单元测试，至少覆盖引号、转义、块/行注释和 MySQL `--` 空白规则。日志、慢日志和 statement 生命周期场景主要在 `pkg/session/runtime_test/session.rs`；failpoint 的真实 TiKV 入口在 `tests/realtikvtest/sessiontest/session_fail_test.rs`。本文件的其他行为还由大量 session compatibility/runtime 测试间接覆盖。
 

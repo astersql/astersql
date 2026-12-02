@@ -407,6 +407,22 @@ fn simple_typed_predicate_column(predicate: &ast::ExprNode) -> Option<&str> {
     }
 }
 
+fn null_safe_duration_parameter_column(predicate: &ast::ExprNode) -> Option<&str> {
+    let ast::ExprKind::Binary { Op, L, R } = &predicate.Kind else {
+        return None;
+    };
+    if Op != "<=>" {
+        return None;
+    }
+    match (&L.Kind, &R.Kind) {
+        (ast::ExprKind::Column(column), ast::ExprKind::ParamMarker { .. })
+        | (ast::ExprKind::ParamMarker { .. }, ast::ExprKind::Column(column)) => {
+            Some(column.Name.L.as_str())
+        }
+        _ => None,
+    }
+}
+
 fn prepared_argument_datum(argument: &str) -> SessionResult<Option<astersql_types::datum::Datum>> {
     let argument = argument.trim();
     if argument.eq_ignore_ascii_case("null") {
@@ -4007,6 +4023,37 @@ impl ConcreteSession {
         let prepared_select = parsed.as_any().downcast_ref::<ast::SelectStmt>();
         let partial_index_cacheable =
             super::planning::named_prepared_partial_index_cacheable(self, prepared_select)?;
+        // Go refines TIME <=> parameter comparisons from the current value while
+        // building the expression. This runtime decides cache reuse before that
+        // factory runs, so exclude exactly that shape from admission here.
+        let null_safe_duration_refinement = prepared_select.is_some_and(|select| {
+            let Some(column_name) = select
+                .Where
+                .as_ref()
+                .and_then(null_safe_duration_parameter_column)
+            else {
+                return false;
+            };
+            let Some(ast::ResultSetNode::TableSource(source)) = select
+                .From
+                .as_ref()
+                .and_then(|from| from.TableRefs.Left.as_deref())
+            else {
+                return false;
+            };
+            let schema = if source.Source.Schema.L.is_empty() {
+                database.as_str()
+            } else {
+                source.Source.Schema.L.as_str()
+            };
+            self.mdl_stats_table(schema, relation_name(&source.Source))
+                .is_some_and(|(_, table)| {
+                    table.Columns.iter().any(|column| {
+                        column.Name.L.eq_ignore_ascii_case(column_name)
+                            && column.GetType() == astersql_parser_mysql::r#type::TypeDuration
+                    })
+                })
+        });
         let sql = bind_parameter_markers(&sql, &arguments)?;
         let parameter_shape = parameter_shape_class(&parameter_template, &arguments);
         let negative_equality_parameter = super::planning::negative_unsigned_equality_parameter(
@@ -4051,6 +4098,8 @@ impl ConcreteSession {
         };
         let skip_reason = if binding_ignores_plan_cache {
             Some("ignore_plan_cache hint used in SQL binding".to_owned())
+        } else if null_safe_duration_refinement {
+            Some("NULL-safe duration comparison requires value-dependent refinement".to_owned())
         } else {
             skip_reason
         };

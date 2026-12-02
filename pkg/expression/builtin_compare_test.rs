@@ -24,7 +24,7 @@ mod go_parity;
 
 use crate::builtin_compare::{
     Collation, Datum, EvalType, ExpressionMeta, FieldType, MysqlType, TemporalMode,
-    get_accurate_cmp_type, greatest, least,
+    get_accurate_cmp_type, greatest, least, requires_null_safe_duration_refinement,
 };
 
 #[test]
@@ -89,4 +89,26 @@ fn correlated_duration_is_not_treated_as_go_temporal_column() {
         get_accurate_cmp_type(&correlated, &constant),
         EvalType::String
     );
+}
+
+#[test]
+fn test_allow_cmp_args_refining4_plan_cache_commit_239252b() {
+    assert!(requires_null_safe_duration_refinement(
+        true, false, true, false
+    ));
+
+    // Ordinary equality, two constants, a non-TIME expression, and an already
+    // TIME-typed constant must stay outside this value-dependent branch.
+    assert!(!requires_null_safe_duration_refinement(
+        false, false, true, false
+    ));
+    assert!(!requires_null_safe_duration_refinement(
+        true, true, true, false
+    ));
+    assert!(!requires_null_safe_duration_refinement(
+        true, false, false, false
+    ));
+    assert!(!requires_null_safe_duration_refinement(
+        true, false, true, true
+    ));
 }

@@ -20,6 +20,68 @@
 // `SetParameterValuesIntoSCtx` 把 EXECUTE 参数写入语句标记；
 // `containUsePlanCacheHintInPreparedSQLOrBinding` 判断 SQL/binding 是否带强制用缓存 hint。
 
+/// 对齐 Go `TestNullSafeDurationPlanCache`：TIME 列与非 TIME 参数做 `<=>`
+/// 时，非法参数、NULL 参数与合法参数都必须按本次 EXECUTE 的值重新精化。
+#[test]
+#[allow(non_snake_case)]
+fn TestNullSafeDurationPlanCache() {
+    use astersql_testkit::mockstore::CreateMockStoreAndDomain;
+    use astersql_testkit::{Rows, TestKit};
+
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut setup = TestKit::new(store.clone());
+    setup.MustExec("use test", Vec::new());
+    setup.MustExec("create table t(tm time null)", Vec::new());
+    setup.MustExec("insert into t values (null),('12:00:00')", Vec::new());
+
+    for enabled in ["1", "0"] {
+        let mut testkit = TestKit::new(store.clone());
+        testkit.MustExec("use test", Vec::new());
+        testkit.MustExec(
+            &format!("set tidb_enable_prepared_plan_cache={enabled}"),
+            Vec::new(),
+        );
+        for predicate in ["tm <=> ?", "? <=> tm"] {
+            testkit.MustExec(
+                &format!("prepare s from 'select count(*) from t where {predicate}'"),
+                Vec::new(),
+            );
+            for (value, count) in [
+                ("'12:00:00'", "1"),
+                ("'not-a-time'", "0"),
+                ("NULL", "1"),
+                ("'00:00:00'", "0"),
+                ("'12:00:00'", "1"),
+            ] {
+                testkit.MustExec(&format!("set @p={value}"), Vec::new());
+                testkit
+                    .MustQuery("execute s using @p", Vec::new())
+                    .Check(Rows(&[count]));
+            }
+            testkit
+                .MustQuery("select @@last_plan_from_cache", Vec::new())
+                .Check(Rows(&["0"]));
+        }
+
+        // 普通 TIME 等值不依赖值相关的 NULL-safe 精化，仍应可缓存。
+        testkit.MustExec(
+            "prepare s from 'select count(*) from t where tm = ?'",
+            Vec::new(),
+        );
+        testkit.MustExec("set @p='12:00:00'", Vec::new());
+        testkit
+            .MustQuery("execute s using @p", Vec::new())
+            .Check(Rows(&["1"]));
+        testkit.MustExec("set @p='13:00:00'", Vec::new());
+        testkit
+            .MustQuery("execute s using @p", Vec::new())
+            .Check(Rows(&["0"]));
+        testkit
+            .MustQuery("select @@last_plan_from_cache", Vec::new())
+            .Check(Rows(&[enabled]));
+    }
+}
+
 /// 对齐 Go `TestDropPrepare`：释放后复用同一 statement name 时，
 /// 新 SQL 不得命中旧 SQL 的缓存计划，且后续可建立自己的缓存。
 #[test]

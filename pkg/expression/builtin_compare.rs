@@ -1051,6 +1051,103 @@ pub enum UnsignedRefinement {
     Always(bool),
 }
 
+/// Whether a NULL-safe comparison needs the value-dependent TIME refinement
+/// added by Go commit 239252b4e97.
+///
+/// The comparison factory normally casts a non-TIME constant to TIME so an
+/// index on the TIME expression remains usable.  For `<=>`, an invalid
+/// non-NULL constant must be refined for the current value; otherwise a cached
+/// plan can retain the result produced for an earlier parameter value.
+pub fn requires_null_safe_duration_refinement(
+    is_null_eq: bool,
+    expression_is_constant: bool,
+    expression_is_duration: bool,
+    constant_is_duration: bool,
+) -> bool {
+    is_null_eq && !expression_is_constant && expression_is_duration && !constant_is_duration
+}
+
+/// Applies the value-dependent part of Go `refineArgs` for
+/// `duration-expr <=> non-duration constant` in the formal expression factory.
+///
+/// Mutable parameters are detached after their current value has been copied
+/// into `Constant::Value`.  An invalid conversion is observable as SQL NULL,
+/// a truncation warning, or a cast error in the Rust layer; every form rewrites
+/// the comparison to `0 <=> 1`, preserving MySQL's always-false result.
+pub(crate) fn refine_null_safe_duration_comparison(
+    ctx: &dyn crate::BuildContext,
+    args: &mut Vec<Box<dyn crate::Expression>>,
+    is_null_eq: bool,
+) -> Result<(), crate::errors::Error> {
+    let constant_index = (0..2).find(|&index| {
+        args[index].as_constant().is_some()
+            && requires_null_safe_duration_refinement(
+                is_null_eq,
+                args[1 - index].as_constant().is_some(),
+                args[1 - index].GetType(ctx.GetEvalCtx()).GetType() == crate::mysql::TypeDuration,
+                args[index].GetType(ctx.GetEvalCtx()).EvalType() == crate::types::ETDuration,
+            )
+    });
+    let Some(constant_index) = constant_index else {
+        return Ok(());
+    };
+
+    let mutable_for_plan_cache = args
+        .iter()
+        .any(|arg| crate::MaybeOverOptimized4PlanCache(ctx, arg.as_ref()));
+    if mutable_for_plan_cache {
+        ctx.SetSkipPlanCache("NULL-safe duration comparison requires value-dependent refinement");
+    }
+
+    // Rust parameter markers read the current EXECUTE value lazily; unlike the
+    // Go object, `Constant::Value` is not guaranteed to have been refreshed
+    // before `RemoveMutableConst` clears the marker.  Snapshot both value and
+    // inferred type first so the refinement below uses this execution's input.
+    let current_type = args[constant_index].GetType(ctx.GetEvalCtx()).clone();
+    let current_value = {
+        let constant = args[constant_index]
+            .as_constant()
+            .expect("the selected argument is a constant");
+        if let Some(marker) = &constant.ParamMarker {
+            marker.GetUserVar(ctx.GetEvalCtx())?
+        } else if let Some(deferred) = &constant.DeferredExpr {
+            deferred.Eval(ctx.GetEvalCtx(), crate::chunk::Row::default())?
+        } else {
+            constant.Value.clone()
+        }
+    };
+    crate::RemoveMutableConst(ctx, args.as_mut_slice())?;
+    let mut constant = args[constant_index]
+        .as_constant()
+        .expect("removing mutable state preserves constant type")
+        .Clone();
+    constant.Value = current_value;
+    constant.RetType = Some(current_type);
+    constant.ParamMarker = None;
+    constant.DeferredExpr = None;
+    args[constant_index] = Box::new(constant);
+
+    let constant = args[constant_index]
+        .as_constant()
+        .expect("removing mutable state preserves constant type");
+    if constant.Value.IsNull() {
+        return Ok(());
+    }
+
+    let warnings_before = ctx.GetEvalCtx().WarningCount();
+    let mut duration_type = *crate::types::NewFieldType(crate::mysql::TypeDuration);
+    duration_type.SetDecimal(crate::types::MaxFsp as isize);
+    let cast = crate::BuildCastFunction(ctx, &args[constant_index], &duration_type);
+    let invalid_duration = match cast.EvalDuration(ctx.GetEvalCtx(), crate::chunk::Row::default()) {
+        Ok((_, is_null)) => is_null || ctx.GetEvalCtx().WarningCount() > warnings_before,
+        Err(_) => true,
+    };
+    if invalid_duration {
+        *args = vec![Box::new(crate::NewZero()), Box::new(crate::NewOne())];
+    }
+    Ok(())
+}
+
 /// Result-level form of Go's `refineArgsByUnsignedFlag` for an unsigned column
 /// on the left and a signed constant on the right. Nullable columns are never
 /// folded because SQL NULL must remain observable.

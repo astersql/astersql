@@ -10,13 +10,15 @@
 2. `compare_datums` 把运行时 `Datum` 转为指定 `CompareType`，统一执行 `<`、`<=`、`>`、`>=`、`=`、`!=`、`<=>`，同时保持 SQL NULL 三值逻辑和有符号/无符号整数语义。
 3. `coalesce`、`greatest`、`least` 与 `interval_int`/`interval_real` 实现多参数比较函数的短路、类型聚合、NULL 处理和线性/二分搜索选择。
 4. `refine_compared_constant` 与 `refine_unsigned_comparison` 为范围构建准备更精确的整型常量或恒真/恒假结果，复刻 Go 版常量精化的关键局部规则。
+5. `requires_null_safe_duration_refinement` 与 `refine_null_safe_duration_comparison` 识别 `TIME <=> 非 TIME 常量`，按当前参数值完成精化，并在计划缓存场景记录跳过缓存，避免命中旧参数产生的精化结果。
 
 ## 主要符号
 
 - 类型元数据：`EvalType` 表示比较阶段的求值类型；`MysqlType` 是参与决议的 MySQL 类型子集；`FieldType` 保存类型、unsigned、NOT NULL、hybrid、flen/decimal；`ExpressionMeta` 以 `ExpressionKind` 和 `binary_literal` 补足决议所需的表达式形态。
 - 运行时值：`Datum` 覆盖 NULL、整数、实数、Decimal、字符串、日期时间、Duration、JSON、Float32 向量和用于验证求值顺序的 `Error`；`CompareError` 是本内核的错误载体。
 - 比较配置：`CompareType` 决定统一转换目标，`Op` 表示七种算子，`Collation` 提供 binary、`utf8mb4_bin`、`utf8mb4_general_ci` 三条字符串路径，`TemporalMode` 控制极值函数是否按日期或日期时间归一。
-- 公开行为入口：`get_base_cmp_type`、`get_accurate_cmp_type`、`resolve_type_for_between`、`fix_flen_and_decimal_for_greatest_and_least`、`compare_int_values`、`compare_datums`、`coalesce`、`greatest`、`least`、`interval_int`、`interval_real`、`refine_compared_constant`、`refine_unsigned_comparison`。
+- 公开行为入口：`get_base_cmp_type`、`get_accurate_cmp_type`、`resolve_type_for_between`、`fix_flen_and_decimal_for_greatest_and_least`、`compare_int_values`、`compare_datums`、`coalesce`、`greatest`、`least`、`interval_int`、`interval_real`、`refine_compared_constant`、`refine_unsigned_comparison`、`requires_null_safe_duration_refinement`。
+- 工厂局部接线：`refine_null_safe_duration_comparison` 由正式比较工厂调用；它只处理 NullEQ、非常量 TIME 表达式和非 TIME 常量的组合。
 - 辅助实现：`aggregate_compare_type`、`cast_datum`、`parse_datetime`、`normalize_temporal`、`extremum`、`compare_json`、`compare_vector` 和 `compare_non_null` 负责聚合、转换及各类型的具体次序。
 
 ## 执行流程
@@ -31,9 +33,11 @@
 
 常量精化从 `refine_compared_constant` 开始：把常量解释为 Decimal；整数目标对 `<`/`>=` 使用 ceiling，对 `<=`/`>` 使用 floor，分数相等比较标记 exceptional，YEAR 额外执行两位年份扩展。`refine_unsigned_comparison` 仅在左侧为 unsigned 且 NOT NULL、右侧为非正有符号常量时按算子折叠结果，否则返回 `Keep`。
 
+NULL-safe TIME 精化先用 `requires_null_safe_duration_refinement` 排除普通等值、两侧常量、非 TIME 表达式和已经是 TIME 的常量。命中后，`refine_null_safe_duration_comparison` 在存在可变参数时调用 `SetSkipPlanCache`；由于 Rust 参数标记惰性读取 EXECUTE 参数，helper 会在 `RemoveMutableConst` 清除标记前读取并保存当前值与推断类型，再固化为普通常量。非 NULL 常量按 TIME 转换，转换得到 NULL、截断告警或转换错误时把参数改写成 `0 <=> 1`，确保非法非 NULL 值不会与 NULL TIME 行匹配。常量位于任一侧都走同一路径。
+
 ## 数据与状态
 
-所有状态都由参数和值对象显式传递；本文件没有全局可变变量、缓存或会话对象。`FieldType` 和 `ExpressionMeta` 是类型推断快照，`Datum` 是拥有所有权的运行时值，`RefinedConstant` 是优化阶段的常量表示。`cast_datum` 对字符串、JSON、向量等拥有型数据进行克隆；Decimal 和日期时间等可复制值直接复制。
+多数状态由参数和值对象显式传递；本文件没有全局可变变量或自有缓存。`FieldType` 和 `ExpressionMeta` 是类型推断快照，`Datum` 是拥有所有权的运行时值，`RefinedConstant` 是优化阶段的常量表示。`cast_datum` 对字符串、JSON、向量等拥有型数据进行克隆；Decimal 和日期时间等可复制值直接复制。NULL-safe TIME 的工厂接线会通过传入的 `BuildContext` 更新本语句的 plan-cache tracker 和 warning 状态，但不保存跨调用状态。
 
 关键不变量包括：`compare_non_null` 只接收已转换且非 NULL 的同类值；`compare_null` 至少一侧必须是 NULL；二分 `INTERVAL` 路径要求边界全部非 NULL 且有序；`extremum` 的直接模式在访问 `args[0]` 前已拒绝空参数；`fix_flen_and_decimal_for_greatest_and_least` 分别取所有参数的最大 flen 和最大 decimal。
 
@@ -41,7 +45,7 @@
 
 上游装配证据是 `pkg/expression/lib.rs` 的 `#[path = "builtin_compare.rs"] mod builtin_compare_kernel` 与 crate 内再导出。RustCodeGraph 的符号查询能定位 `compare_datums` 到本文件第 913 行；调用边命令未返回可用边，因而又用仓库精确引用搜索核验，直接调用者局限于 `builtin_compare_7_aster_unit_test.rs` 和 `builtin_compare_test.rs`。向量版本 `builtin_compare_vec.rs` 拥有独立的 `interval_int`/`interval_real` 等实现，不调用本标量入口。
 
-内部主要调用链为：`get_accurate_cmp_type -> get_base_cmp_type`；`coalesce -> aggregate_compare_type -> cast_datum`；`greatest/least -> extremum -> normalize_temporal` 或 `cast_datum -> compare_non_null`；`compare_datums -> cast_datum -> compare_non_null`；`compare_non_null -> compare_int_values/compare_strings/compare_json/compare_vector`；`refine_compared_constant -> constant_decimal -> convert_integral -> adjust_year`。
+内部主要调用链为：`get_accurate_cmp_type -> get_base_cmp_type`；`coalesce -> aggregate_compare_type -> cast_datum`；`greatest/least -> extremum -> normalize_temporal` 或 `cast_datum -> compare_non_null`；`compare_datums -> cast_datum -> compare_non_null`；`compare_non_null -> compare_int_values/compare_strings/compare_json/compare_vector`；`refine_compared_constant -> constant_decimal -> convert_integral -> adjust_year`；`formal_registry::core_builtin_factory -> refine_null_safe_duration_comparison -> RemoveMutableConst/BuildCastFunction`。
 
 外部库边界很窄：`chrono` 解析、格式化和比较日期时间，`rust_decimal` 保持十进制精度并完成取整/数值转换，`serde_json::Value` 提供 JSON 值树。文件没有网络、存储、事务或执行器依赖。
 
@@ -61,7 +65,7 @@ JSON 比较先按 Null、Bool、Number、String、Array、Object 排序；数组
 
 ## 与 Go 版本的对应关系
 
-Go 版还包含 BuildContext、计划缓存防护、可变常量移除、Duration 的 NullEQ 特殊改写、数值常量到 datetime 的精化、表达式替换、protobuf signature 选择及 JSON cast 标志；这些上下文和接线不在本 Rust 文件中，不能把 `refine_*` 当作 Go 优化流程的完整替代。
+Go 版的 BuildContext 计划缓存防护、可变常量移除和 Duration NullEQ 特殊改写已由本文件的 helper 接到 `builtin.rs` 正式工厂。数值常量到 datetime 的精化、完整表达式替换矩阵、protobuf signature 选择及 JSON cast 标志仍由其他 Rust 模块承担或尚未完整覆盖，不能把本文件的 `refine_*` 当作 Go 优化流程的完整替代。
 
 ## 扩展指南
 

@@ -13,6 +13,7 @@
 5. 将函数类映射到具体工厂。`invoke_factory` 优先把 `grouping`/全文检索交给 planner bridge，其余从内建或运行时注册的工厂中构造签名，并用 `GeneratedPolicyBuiltin` 套用生成的线程安全策略。
 6. 提供正式动态表达式构造器：`BuildCastFunction`、`BuildGetVarFunction`、`BuildToBinaryFunction`、`BuildFromBinaryFunction`，负责类型标志、collation、常量折叠及会话变量读取边界。
 7. 提供基础过滤与按上下文缓存工具（`EvalBool`、`VecEvalBool`、`builtinFuncCache<T>`），并承载真值、`VALUES()`、比较/算术/JSON 等核心签名的正式实现和工厂选择。
+8. 比较工厂在构造 `NullEQ` 时调用 `builtin_compare::refine_null_safe_duration_comparison`，使 TIME 列与非 TIME 参数的值相关精化不会被计划缓存复用。
 
 ## 主要符号
 
@@ -39,7 +40,7 @@
 2. `functionClass::getFunction` 先调用 `baseFunctionClass::verifyArgs`。固定参数函数检查精确范围，可变参数函数使用负上界表示只校验最小值。
 3. `registeredFunctionClass` 调用 `invoke_factory`。内置静态工厂在 `FunctionClassRegistry::from_specs` 初始化时加入工厂表；运行时工厂可由 `registerBuiltinFactory` 补充。
 4. `invoke_factory` 对 planner bridge 专属函数走 `planner_bridge_kernel::build_builtin`；其余名称若存在函数规格但没有连接完整工厂，会返回“registered but ... not linked”，不会制造一个成功但无行为的桩。
-5. 工厂根据参数求值类型、函数名和 `FunctionClassMetadata` 选择具体 `CoreBuiltinKind`/专用签名，必要时用 `BuildCastFunction` 调整参数类型，设置返回 `FieldType` 和 PB code，再产出 `GeneratedBuiltinFactoryOutput`。
+5. 工厂根据参数求值类型、函数名和 `FunctionClassMetadata` 选择具体 `CoreBuiltinKind`/专用签名。比较函数先处理 NULL-safe TIME 的当前参数精化；随后必要时用 `BuildCastFunction` 调整参数类型，设置返回 `FieldType` 和 PB code，再产出 `GeneratedBuiltinFactoryOutput`。
 6. `GeneratedPolicyBuiltin` 包裹具体 `builtinFunc`：所有标量/向量化求值、collation、相等比较和内存统计继续委托给内部函数，但跨会话共享判定按生成签名的策略执行。
 7. 上层正式 `ScalarFunction` 持有返回类型和 `builtinFunc`；执行时由对应 `evalInt`/`evalString`/`vecEval*` 等入口得到 `(值, is_null)` 或错误。
 
@@ -65,6 +66,7 @@
 - 装配入口：`pkg/expression/lib.rs` 装入 `builtin.rs`，再导出 `formal_registry::{funcs, extensionFuncs, functionClass, registerBuiltinFactory, BuildCastFunction, ...}`；这是正式应用链的直接证据。
 - 同包下游：各 `builtin_*.rs`、`core_support.rs`、`distsql_builtin.rs` 和表达式测试使用这些基类或正式注册 API。RustCodeGraph 将 `pkg/expression/builtin.rs` 标记为被 54 个文件使用，并能定位 `newBaseBuiltinFunc`、`builtinFuncCache`、`EvalBool`、`registerBuiltinFactory`、`FunctionClassRegistry`、`BuildCastFunction` 等定义。
 - 工厂下游：生成线程安全策略来自 `builtin_threadsafe_generated_kernel`；特殊 planner 内置函数通过 `planner_bridge_kernel`；JSON 路径解析使用 `types_dependency::json_path` 与 `json_binary`。
+- 比较精化：`core_builtin_factory` 把参数交给 `builtin_compare_kernel::refine_null_safe_duration_comparison`；该 helper 负责识别双向 `TIME <=> 非 TIME 常量`、固化当前参数、必要时将非法转换改写为恒假，并通过 `BuildContext` 禁止复用值相关计划。
 - 类型/上下文下游：正式注册层使用 crate 的 `BuildContext`、`EvalContext`、`Expression`、`builtinFunc`、collator 和可选求值属性集合。动态变量函数读取 `EvalContext::GetUserVarsReader()`。
 - Go 对照：`pkg/expression/builtin.go` 给出 `baseBuiltinFunc`、构造器、`functionClass`、`funcs`、展示名和缓存契约；`builtin.rs` 的 `formal_registry::BUILTIN_SPECS` 注释声明其参数规格逐项来自 Go `funcs` 表。
 - Cargo 边界：`pkg/expression/Cargo.toml` 声明 expression crate 的内部 path 依赖及 parser/types/session variable 等依赖；本文件没有独立 feature gate，测试由 `lib.rs` 的显式模块和文件末尾 `#[cfg(test)]` 模块装入。
@@ -97,6 +99,8 @@ RustCodeGraph 对重名符号的调用边分辨有限：例如 `BuildCastFunctio
 Go 来源 `7fa5afdeb8412ec26fd848054a9bc1f703a2eb90` 的压缩向量通过最小局部接线进入现有 factory：`compress`/`uncompress` 使用二进制返回类型，`CoreBuiltinKind::Compression` 在 `evalBinaryDatum` 返回保留原字节的 Datum，NULL 直接传播，损坏流追加标准 ZlibData/ZlibBuffer 告警；向量入口逐行写入字节列。HEX/MD5 对二进制参数读取 Datum 的原字节，避免无效 UTF-8 经 String 转换损坏。其他签名与 PostgreSQL 方言可见性仍由既有注册规则处理。
 
 NOW 在通用 FixedTimeZone 存在时以真实当前时钟加固定偏移构造本地日期，保留声明 FSP 的截断；未设置时保持命名时区路径。
+
+Go 提交 `239252b4e9771f9661c82dc3912bd8f82d2c72b2` 在 `allowCmpArgsRefining4PlanCache` 中新增 NullEQ Duration 分支。Rust 正式工厂在类型选择和 CAST 之前调用同等 helper：含参数标记且启用缓存时设置 `NULL-safe duration comparison requires value-dependent refinement`，然后用本次参数值继续精化；普通 `TIME = ?` 不进入该分支，仍可缓存。
 
 - Rust `baseBuiltinFunc` 对应 Go `builtin.go` 的同名结构：参数、返回类型、PB code、collator、子节点向量化、clone、相等比较、内存估算和基础 `eval*` 保护路径均保留相同职责。
 - `newBaseBuiltinFunc*` 对应 Go 第 127、186、247、305 行附近的构造器；共同顺序是推导 collation、为参数构造 CAST、建立返回类型、再调整 NULL 标志。Rust 精简实现只实现了足够验证框架的转换子集，正式实现通过 crate 类型补足生产接线。

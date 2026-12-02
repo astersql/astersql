@@ -7562,6 +7562,11 @@ pub mod formal_registry {
                     "nulleq" => opcode::Op::NullEQ,
                     _ => unreachable!("comparison operator matched above"),
                 };
+                crate::builtin_compare_kernel::refine_null_safe_duration_comparison(
+                    ctx,
+                    &mut args,
+                    operation == opcode::Op::NullEQ,
+                )?;
                 let left_type = args[0].GetType(ctx.GetEvalCtx()).clone();
                 let right_type = args[1].GetType(ctx.GetEvalCtx()).clone();
                 if args
