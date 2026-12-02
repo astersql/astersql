@@ -19,7 +19,7 @@
 - `Client { svc, presign_svc, bucket_prefix, options }`：`svc` 执行对象数据操作，`presign_svc` 生成可供外部消费的 URL。两个字段都是 `Arc<dyn API>`，可被客户端克隆并共享。`bucket_prefix` 决定物理桶与键前缀，`options` 为分片上传保留 SSE、KMS Key 和 StorageClass。
 - `Client::new` / `Client::from_dyn`：分别接收具体 `API` 类型和 trait object；两者默认让数据与预签名请求共用同一 API。`Client::with_presign_api` 允许生产构造器为预签名 URL 使用独立的公网 endpoint。
 - `non_empty`：将空配置字符串转成 `None`，非空字符串复制成 `Some(String)`，用于创建 multipart 会话时避免发送空的 SSE/存储类字段。
-- 私有 `MultipartWriter`：持有 API、创建会话响应及按写入顺序积累的 `CompletedPart`。它实现 `objectio::Writer::write/close`。
+- 私有 `MultipartWriter`：持有 API、创建请求的 Bucket/Key、创建响应的 upload ID，以及按写入顺序积累的 `CompletedPart`。它实现 `objectio::Writer::write/close`。
 - 私有 `MultipartUploader`：持有 API、完整 Bucket/Key、S3 配置以及 part size/concurrency。它实现 `s3like::Uploader::Upload`。
 
 公开对象方法的关键语义如下：`GetObject` 用 `storeapi::GetHTTPRange` 生成可选 Range，并返回 body、长度与 Content-Range；`ListObjects` 同时传递 continuation token 与可选 `start_after`，但不剥离返回对象 Key 的仓库前缀；`CopyObject` 分别使用源位置和当前客户端位置拼接源/目标 Key；`HeadObject` 当前仅验证请求成功并返回空的 `HeadObjectResp::default()`，没有暴露底层对象元数据。
@@ -30,7 +30,7 @@
 
 权限检查由 `store.rs::NewOSSStorage` 在暴露 Storage 前触发。Bucket 检查把 API 返回的 `false` 转成 `s3like::ErrNoSuchBucket`。List 检查只请求一个 Key。Get 检查使用随机探测 Key：成功时关闭响应 body，`NoSuchKey` 也表示调用方具备发起 Get 的能力。Put/Delete 检查无论 Put 成败都会尝试删除同一探测 Key；若两者都失败，返回 Put 错误，若仅 Delete 失败则返回 Delete 错误，并对删除失败记录 warning。
 
-同步分片流程是：`Client::MultipartWriter` 先调用 `initiate_multipart_upload`，写入 SSE/KMS/StorageClass 配置；每次 `write` 以当前成功分片数加一作为序号，上传整段传入切片，成功后保存 ETag；`close` 按保存顺序调用 `complete_multipart_upload`。此对象没有 closed 状态，因此当前实现允许 Close 后继续 Write、再次 Close；`migration_aster_unit_test.rs::multipart_writer_allows_write_and_complete_after_close_like_go` 明确固定了这一 Go 对齐行为。
+同步分片流程是：`Client::MultipartWriter` 先用调用方配置的 Bucket/Key 调用 `initiate_multipart_upload`，写入 SSE/KMS/StorageClass 配置；Writer 保留该请求身份，只从响应中取得 upload ID。即使兼容服务返回 canonical Bucket/Key 或省略这两个字段，后续 `write` 与 `close` 仍沿用原请求的 Bucket/Key。每次 `write` 以当前成功分片数加一作为序号，上传整段传入切片，成功后保存 ETag；`close` 按保存顺序调用 `complete_multipart_upload`。此对象没有 closed 状态，因此当前实现允许 Close 后继续 Write、再次 Close；`migration_aster_unit_test.rs::multipart_writer_allows_write_and_complete_after_close_like_go` 明确固定了这一 Go 对齐行为。
 
 并发上传流程是：`MultipartUploader::Upload` 先检查 context，规范化 part size/concurrency，再创建 multipart 会话；生产者循环从 `Read` 填满一个 part（末片可较短），通过容量等于 worker 数的 `sync_channel` 施加背压；作用域线程消费 `(part_number, body)` 并调用 `upload_part`。所有 worker 退出后，成功分片按序号排序再 Complete。读取或上传失败时，或者 Complete 返回错误时，会尽力 Abort；Abort 的错误被忽略，主错误保持不变。空输入仍会创建会话并以空 parts 执行 Complete。
 
@@ -38,7 +38,7 @@
 
 `Client` 本身只含 `Arc` 和可克隆值，派生 `Clone` 后共享 API 实例而复制 Bucket/Prefix 与 options。对象内容在普通 `PutObject` 中复制为 `Vec<u8>`；Get body 则以 `prefetch::reader::ReadCloser` 所有权交给上层，只有权限探测路径在本文件主动关闭它。
 
-`MultipartWriter.complete_parts` 是单 writer 独占的有序向量，只有上传成功才追加；分片序号由其长度计算。失败的 `write` 不追加状态，`close` 也不会自动 Abort。`MultipartUploader` 的每个 part 都是独立 `Vec<u8>`；内存上界主要由正在填充的一个 part、有界队列和各 worker 持有的 part 构成，因此随 `part_size × concurrency` 增长，而不是缓存整个对象。
+`MultipartWriter.bucket`/`key` 是创建请求身份，`upload_id` 来自创建响应；响应中的 Bucket/Key 不会进入 Writer 状态。`complete_parts` 是单 writer 独占的有序向量，只有上传成功才追加；分片序号由其长度计算。失败的 `write` 不追加状态，`close` 也不会自动 Abort。`MultipartUploader` 的每个 part 都是独立 `Vec<u8>`；内存上界主要由正在填充的一个 part、有界队列和各 worker 持有的 part 构成，因此随 `part_size × concurrency` 增长，而不是缓存整个对象。
 
 并发 uploader 用 `Mutex<Vec<CompletedPart>>` 汇总结果、`Mutex<Option<anyhow::Error>>` 保存首个可见失败，以及 `Mutex<Receiver<_>>` 在多个 worker 间共享标准库单消费者接收端。完成列表的插入顺序不确定，因此 Complete 前必须 `sort_by_key(part_number)`。`options` 只在创建 multipart 会话时读取；运行中不会修改客户端配置。
 
@@ -68,7 +68,7 @@ Get 返回的 body 生命周期属于调用方。权限 Get 是例外：本层�
 
 ## 与 Go 版本的对应关系
 
-Rust 保留了 Go `client` 的字段角色、公开方法名、BucketPrefix 拼接、权限探测、Range/List/Copy 映射、同步 multipart writer 的分片顺序及 Close 后可继续使用等语义。`client_test.rs` 与 `migration_aster_unit_test.rs` 分别覆盖错误映射和迁移边界，并没有把测试嵌入生产源文件。
+Rust 保留了 Go `client` 的字段角色、公开方法名、BucketPrefix 拼接、权限探测、Range/List/Copy 映射、同步 multipart writer 的请求身份、分片顺序及 Close 后可继续使用等语义。同步 Writer 与 Go 提交 `62d3fe657f92bc84bc1cf4ea114f3b623204d966` 一致：后续 UploadPart/Complete 使用 Create 请求的 Bucket/Key，不采用响应中的 canonical 或空身份；`client_test.rs` 的同名身份/alias 用例覆盖该增量。`client_test.rs` 与 `migration_aster_unit_test.rs` 分别覆盖错误映射和迁移边界，并没有把测试嵌入生产源文件。
 
 主要实现差异来自 SDK：Go `multipartUploader.Upload` 委托阿里云 SDK `Uploader.UploadFrom`；Rust 为保持默认分片大小、并发度、流式背压、错误 Abort 与顺序 Complete，在本文件自行实现工作线程流水线。Go 的请求/响应使用 OSS SDK 类型，Rust 用 `interface.rs` 定义的 SDK 无关输入输出，再由 `AliyunOssApi` 转换。Go `client.options` 是指针，Rust 保存 `S3` 值副本；因此客户端构造后的外部配置变更不会影响 Rust 实例。
 

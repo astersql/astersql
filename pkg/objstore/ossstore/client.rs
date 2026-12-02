@@ -341,19 +341,19 @@ impl Client {
         ctx: &storeapi::Context,
         name: &str,
     ) -> Result<Box<dyn objectio::Writer>> {
-        let output = self.svc.initiate_multipart_upload(
-            ctx,
-            &CreateMultipartUploadInput {
-                bucket: self.bucket_prefix.Bucket.clone(),
-                key: self.bucket_prefix.ObjectKey(name),
-                server_side_encryption: non_empty(&self.options.Sse),
-                sse_kms_key_id: non_empty(&self.options.SseKmsKeyId),
-                storage_class: non_empty(&self.options.StorageClass),
-            },
-        )?;
+        let input = CreateMultipartUploadInput {
+            bucket: self.bucket_prefix.Bucket.clone(),
+            key: self.bucket_prefix.ObjectKey(name),
+            server_side_encryption: non_empty(&self.options.Sse),
+            sse_kms_key_id: non_empty(&self.options.SseKmsKeyId),
+            storage_class: non_empty(&self.options.StorageClass),
+        };
+        let output = self.svc.initiate_multipart_upload(ctx, &input)?;
         Ok(Box::new(MultipartWriter {
             svc: self.svc.clone(),
-            create_output: output,
+            bucket: input.bucket,
+            key: input.key,
+            upload_id: output.upload_id,
             complete_parts: Vec::with_capacity(128),
         }))
     }
@@ -476,7 +476,9 @@ impl s3like::PrefixClient for Client {
 /// 流式分片写入：每次 `write` 上传一片，`close` 时 CompleteMultipartUpload。
 struct MultipartWriter {
     svc: Arc<dyn API>,
-    create_output: CreateMultipartUploadOutput,
+    bucket: String,
+    key: String,
+    upload_id: String,
     complete_parts: Vec<CompletedPart>,
 }
 
@@ -488,9 +490,9 @@ impl objectio::Writer for MultipartWriter {
             .upload_part(
                 ctx,
                 &UploadPartInput {
-                    bucket: self.create_output.bucket.clone(),
-                    key: self.create_output.key.clone(),
-                    upload_id: self.create_output.upload_id.clone(),
+                    bucket: self.bucket.clone(),
+                    key: self.key.clone(),
+                    upload_id: self.upload_id.clone(),
                     part_number,
                     body: data.to_vec(),
                 },
@@ -508,9 +510,9 @@ impl objectio::Writer for MultipartWriter {
             .complete_multipart_upload(
                 ctx,
                 &CompleteMultipartUploadInput {
-                    bucket: self.create_output.bucket.clone(),
-                    key: self.create_output.key.clone(),
-                    upload_id: self.create_output.upload_id.clone(),
+                    bucket: self.bucket.clone(),
+                    key: self.key.clone(),
+                    upload_id: self.upload_id.clone(),
                     parts: self.complete_parts.clone(),
                 },
             )

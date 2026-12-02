@@ -23,7 +23,7 @@
 - `GetObject`、`PutObject`、`DeleteObject(s)`、`HeadObject`、`IsObjectExists`、`ListObjects`、`CopyObject`、`PresignObject`：对象操作入口。`GetObject` 将半开区间转换为 HTTP Range；`ListObjects` 保留 Go 的 `isize as i32` 强制转换语义；`CopyObject` 用 `join_copy_source` 清理源路径的空段和点段。
 - `buildPutObjectInput`：集中装配 Put 的 bucket、key、body、ACL、SSE、KMS key 与 storage class。注意 bucket 取自传入的 `options.Bucket`，而 key 仍取当前 `bucket_prefix`。
 - `withContentMD5`：把传入请求选项强制改为 Content-MD5；当前主要是与 Go 命名/能力对齐的公开辅助函数，客户端内部通常直接使用 `request_options` 或构造 `RequestOptions`。
-- `MultipartWriter` 及 `objectio::Writer` 实现：保存 create 响应和已成功 part 列表；`write` 上传下一编号 part，`close` 提交当前列表。
+- `MultipartWriter` 及 `objectio::Writer` 实现：保存 create 请求的 Bucket/Key、响应的 upload ID 和已成功 part 列表；`write` 上传下一编号 part，`close` 提交当前列表。
 - `MultipartUploader` 及 `s3like::Uploader` 实现：`Upload` 调用内部 `upload`，并由 `normalize_upload_error` 将包含 `MaxUploadParts` 的 SDK 错误统一成 `storeapi::ErrExceedMaxUploadParts`。
 - `impl s3like::PrefixClient for S3Client`：薄转发适配层；把本文件的确定存在响应包装成 trait 需要的 `Option`，使 `s3like::Storage` 能以 trait object 使用客户端。
 
@@ -32,7 +32,7 @@
 1. `store.rs::NewS3Storage` 构造 `S3Client`，随后 `s3like::CheckPermissions` 根据请求的 `storeapi::Permission` 逐项调用四个检查方法；任一步失败即带权限名返回。
 2. 普通对象操作先用 `bucket_prefix.ObjectKey(name)` 生成 key，再构造本 crate `interface.rs` 定义的输入结构并调用 `S3API`。Get 额外通过 `storeapi::GetHTTPRange` 生成 Range；Head/List/Put 在调用前记录对应指标。
 3. `CheckPutAndDeleteObject` 先保存 Put 结果，无论 Put 成败都执行 Delete。若 Put 失败，最终保留 Put 错误；只有 Put 成功时 Delete 结果才决定返回值。这对应 Go 的 `defer` 清理优先级。
-4. `MultipartWriter` 构造时立即执行 CreateMultipartUpload。每次 `write` 先检查最大 part 数和 context，再以从 1 开始的序号上传；只有成功响应才加入 `complete_parts`。`close` 检查 context 后提交当前 part 列表。
+4. `MultipartWriter` 构造时立即执行 CreateMultipartUpload，并保留请求中的 Bucket/Key，只从响应中取得 upload ID；兼容服务返回 canonical Bucket/Key 或省略身份字段时，不会改变后续请求的 alias。每次 `write` 先检查最大 part 数和 context，再以从 1 开始的序号上传；只有成功响应才加入 `complete_parts`。`close` 检查 context 后使用同一请求身份提交当前 part 列表。
 5. `MultipartUploader::upload` 校验 `part_size` 与 `concurrency`，`part_size == 0` 时读取 `s3like::HardcodedChunkSize`。它先将 reader 全部切块并保存在内存，超过 `storeapi::MaxUploadParts` 时在发起 multipart 前失败。
 6. uploader 对零块或一块数据直接 Put；两块以上先 CreateMultipartUpload，再按 `concurrency` 大小分批。每批用 `std::thread::scope` 并行 UploadPart，批次之间顺序推进。任一 worker 失败或 panic 时尝试 Abort 并返回原上传错误；全部成功后按 part number 排序并 Complete。
 7. 上层 `pkg/objstore/s3like/store.rs::Storage` 将这些原语组成用户操作：`WriteFile` 用 Put，`ReadFile/Open` 用 Get，`WalkDir` 用 List，`Create` 在并发度不大于 1 时选 `MultipartWriter`，否则用 `MultipartUploader` 包装成 `AsyncWriter`。
@@ -41,7 +41,7 @@
 
 `S3Client` 本身除共享 `Arc<dyn S3API>` 外都是不可变配置，克隆客户端只增加底层 API 的引用计数并复制前缀与配置。所有逻辑名称都应先经过同一个 `BucketPrefix`，这是避免跨前缀访问的主要不变量；复制操作的源 key 使用 `params.FromLoc`，目标 key 使用当前客户端前缀。
 
-`MultipartWriter.complete_parts` 是可变上传状态。part number 恒等于“成功 part 数 + 1”，所以失败 part 不入表，下一次写会复用该序号；`close` 克隆列表交给 Complete。它没有 `closed` 标志，因而与 Go 版本一致，close 后仍可继续写并再次 close；测试 `multipart_writer_preserves_go_post_close_behavior` 明确固定了这一行为。
+`MultipartWriter.bucket`/`key` 保存创建请求身份，`upload_id` 保存创建响应的会话标识，响应中的 Bucket/Key 不参与后续路由。`complete_parts` 是可变上传状态。part number 恒等于“成功 part 数 + 1”，所以失败 part 不入表，下一次写会复用该序号；`close` 克隆列表交给 Complete。它没有 `closed` 标志，因而与 Go 版本一致，close 后仍可继续写并再次 close；测试 `multipart_writer_preserves_go_post_close_behavior` 明确固定了这一行为。
 
 `MultipartUploader` 自身只保存目标 bucket/key、part size、并发度和兼容标志；一次 `Upload` 的 chunks、create 响应和 completed parts 都是调用栈内状态。当前实现会先物化整个输入为 `Vec<Vec<u8>>`，所以峰值内存至少与对象大小同阶，另有 worker 输入克隆的瞬时开销；这与 Go `manager.Uploader` 的流式缓冲池实现并不相同。
 
@@ -87,6 +87,7 @@
 - Go `PresignObject` 要求 `svc` 能下转为具体 `*s3.Client`；Rust 将 `presign_get_object` 纳入 `S3API`，因而保持 mockable，具体限制由底层实现决定。
 - Go 权限清理会对部分 Delete 错误记录警告；Rust 本层没有对应日志，但返回值优先级与测试固定的 Go 行为一致。
 - Go `multipartWriter` 同样没有 close 后禁止写入或失败自动 abort 的状态；Rust 测试特意保留这一点，而不是引入更严格但不兼容的状态机。
+- Go 提交 `62d3fe657f92bc84bc1cf4ea114f3b623204d966` 要求 multipart 后续请求继承 Create 请求身份；Rust 同样忽略响应中的 canonical/空 Bucket 与 Key，只保留响应 upload ID。`client_test.rs` 的 `TestMultipartWriterPreservesRequestIdentity` 与 `TestMultipartWriterAliasRouting` 覆盖五种响应身份和 alias 路由，并同时验证官方/兼容模式的 Content-MD5 选项不受影响。
 
 ## 扩展指南
 

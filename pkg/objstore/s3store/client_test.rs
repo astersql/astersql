@@ -434,6 +434,94 @@ fn test_client_copy_object() {
     suite.MockS3.assert_drained();
 }
 
+#[allow(non_snake_case)]
+#[test]
+fn TestMultipartWriterPreservesRequestIdentity() {
+    for (name, response_bucket, response_key) in [
+        ("matching", "bucket", "prefix/object"),
+        ("canonical_bucket", "canonical-bucket", "prefix/object"),
+        ("canonical_key", "bucket", "canonical/key"),
+        (
+            "canonical_bucket_and_key",
+            "canonical-bucket",
+            "canonical/key",
+        ),
+        ("omitted_identity", "", ""),
+    ] {
+        for compatible in [false, true] {
+            let mock = Arc::new(MockS3::default());
+            mock.push_create(Ok(CreateMultipartUploadOutput {
+                bucket: response_bucket.to_owned(),
+                key: response_key.to_owned(),
+                upload_id: "upload-id".to_owned(),
+            }));
+            let client = client_with_compat(mock.clone(), compatible);
+            let ctx = storeapi::Context::default();
+
+            let mut writer = client.MultipartWriter(&ctx, "object").unwrap();
+            for _ in 0..2 {
+                assert_eq!(writer.write(&ctx, b"payload").unwrap(), 7, "{name}");
+            }
+            writer.close(&ctx).unwrap();
+
+            let calls = mock.calls.lock().unwrap();
+            assert_eq!(calls.creates.len(), 1, "{name}");
+            assert_eq!(calls.creates[0].0.bucket, "bucket", "{name}");
+            assert_eq!(calls.creates[0].0.key, "prefix/object", "{name}");
+            assert_eq!(calls.uploads.len(), 2, "{name}");
+            for (index, (upload, options)) in calls.uploads.iter().enumerate() {
+                assert_eq!(upload.bucket, "bucket", "{name}");
+                assert_eq!(upload.key, "prefix/object", "{name}");
+                assert_eq!(upload.upload_id, "upload-id", "{name}");
+                assert_eq!(upload.part_number, index as i32 + 1, "{name}");
+                assert_eq!(upload.body, b"payload", "{name}");
+                assert_eq!(options.content_md5, compatible, "{name}");
+            }
+            assert_eq!(calls.completes.len(), 1, "{name}");
+            assert_eq!(calls.completes[0].0.bucket, "bucket", "{name}");
+            assert_eq!(calls.completes[0].0.key, "prefix/object", "{name}");
+            assert_eq!(calls.completes[0].0.upload_id, "upload-id", "{name}");
+            assert_eq!(calls.completes[0].0.parts.len(), 2, "{name}");
+            drop(calls);
+            mock.assert_drained();
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+#[test]
+fn TestMultipartWriterAliasRouting() {
+    let mock = Arc::new(MockS3::default());
+    mock.push_create(Ok(CreateMultipartUploadOutput {
+        bucket: "canonical-bucket".to_owned(),
+        key: "canonical/key".to_owned(),
+        upload_id: "upload-id".to_owned(),
+    }));
+    let client = S3Client::new(
+        mock.clone(),
+        storeapi::NewBucketPrefix("configured-alias", "prefix/"),
+        backuppb::S3::default(),
+        true,
+    );
+    let ctx = storeapi::Context::default();
+
+    let mut writer = client.MultipartWriter(&ctx, "object").unwrap();
+    writer.write(&ctx, b"first part").unwrap();
+    writer.write(&ctx, b"second part").unwrap();
+    writer.close(&ctx).unwrap();
+
+    let calls = mock.calls.lock().unwrap();
+    assert_eq!(calls.creates[0].0.bucket, "configured-alias");
+    for (upload, _) in &calls.uploads {
+        assert_eq!(upload.bucket, "configured-alias");
+        assert_eq!(upload.key, "prefix/object");
+    }
+    assert_eq!(calls.completes[0].0.bucket, "configured-alias");
+    assert_eq!(calls.completes[0].0.key, "prefix/object");
+    drop(calls);
+    mock.assert_drained();
+}
+
 #[test]
 fn multipart_writer_rejects_part_10001_before_network() {
     let mock = Arc::new(MockS3::default());

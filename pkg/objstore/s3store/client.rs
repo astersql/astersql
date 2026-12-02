@@ -388,7 +388,9 @@ impl S3Client {
             .create_multipart_upload(ctx, &input, RequestOptions::default())?;
         Ok(Box::new(MultipartWriter {
             svc: self.svc.clone(),
-            create_output: output,
+            bucket: input.bucket,
+            key: input.key,
+            upload_id: output.upload_id,
             complete_parts: Vec::with_capacity(128),
             s3_compatible: self.s3_compatible,
         }))
@@ -444,7 +446,9 @@ pub fn withContentMD5(options: &mut RequestOptions) {
 /// 同步分片 Writer：Create → 多次 UploadPart → Complete。
 struct MultipartWriter {
     svc: Arc<dyn S3API>,
-    create_output: crate::CreateMultipartUploadOutput,
+    bucket: String,
+    key: String,
+    upload_id: String,
     complete_parts: Vec<CompletedPart>,
     s3_compatible: bool,
 }
@@ -464,9 +468,9 @@ impl objectio::Writer for MultipartWriter {
             .upload_part(
                 ctx,
                 &UploadPartInput {
-                    bucket: self.create_output.bucket.clone(),
-                    key: self.create_output.key.clone(),
-                    upload_id: self.create_output.upload_id.clone(),
+                    bucket: self.bucket.clone(),
+                    key: self.key.clone(),
+                    upload_id: self.upload_id.clone(),
                     part_number,
                     body: data.to_vec(),
                 },
@@ -488,9 +492,9 @@ impl objectio::Writer for MultipartWriter {
             .complete_multipart_upload(
                 ctx,
                 &CompleteMultipartUploadInput {
-                    bucket: self.create_output.bucket.clone(),
-                    key: self.create_output.key.clone(),
-                    upload_id: self.create_output.upload_id.clone(),
+                    bucket: self.bucket.clone(),
+                    key: self.key.clone(),
+                    upload_id: self.upload_id.clone(),
                     parts: self.complete_parts.clone(),
                 },
                 RequestOptions::default(),

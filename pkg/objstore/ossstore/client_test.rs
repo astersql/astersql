@@ -44,6 +44,8 @@ struct MockApi {
     copy_requests: Mutex<Vec<CopyObjectInput>>,
     presign_mode: AtomicUsize,
     presign_requests: Mutex<Vec<(GetObjectInput, Duration)>>,
+    create_requests: Mutex<Vec<CreateMultipartUploadInput>>,
+    create_output: Mutex<Option<CreateMultipartUploadOutput>>,
     upload_mode: AtomicUsize,
     complete_mode: AtomicUsize,
     upload_requests: Mutex<Vec<UploadPartInput>>,
@@ -204,11 +206,17 @@ impl API for MockApi {
         _: &storeapi::Context,
         input: &CreateMultipartUploadInput,
     ) -> Result<CreateMultipartUploadOutput> {
-        Ok(CreateMultipartUploadOutput {
-            bucket: input.bucket.clone(),
-            key: input.key.clone(),
-            upload_id: "upload-1".to_owned(),
-        })
+        self.create_requests.lock().unwrap().push(input.clone());
+        Ok(self
+            .create_output
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| CreateMultipartUploadOutput {
+                bucket: input.bucket.clone(),
+                key: input.key.clone(),
+                upload_id: "upload-1".to_owned(),
+            }))
     }
 
     fn upload_part(
@@ -510,6 +518,104 @@ fn test_client_copy_object() {
 
     api.copy_mode.store(1, Ordering::SeqCst);
     assert_error_contains(client.CopyObject(&ctx, &input), "mock copy error");
+}
+
+#[allow(non_snake_case)]
+#[test]
+fn TestMultipartWriterPreservesRequestIdentity() {
+    for (name, response_bucket, response_key) in [
+        ("matching", "bucket", "prefix/object"),
+        ("canonical_bucket", "canonical-bucket", "prefix/object"),
+        ("canonical_key", "bucket", "canonical/key"),
+        (
+            "canonical_bucket_and_key",
+            "canonical-bucket",
+            "canonical/key",
+        ),
+        ("omitted_identity", "", ""),
+    ] {
+        let ctx = storeapi::Context::default();
+        let api = Arc::new(MockApi::default());
+        *api.create_output.lock().unwrap() = Some(CreateMultipartUploadOutput {
+            bucket: response_bucket.to_owned(),
+            key: response_key.to_owned(),
+            upload_id: "upload-id".to_owned(),
+        });
+        let client = Client::new(
+            api.clone(),
+            storeapi::NewBucketPrefix("bucket", "prefix/"),
+            s3like::backuppb::S3 {
+                Sse: "KMS".to_owned(),
+                SseKmsKeyId: "test-kms-key".to_owned(),
+                StorageClass: "IA".to_owned(),
+                ..Default::default()
+            },
+        );
+
+        let mut writer = client.MultipartWriter(&ctx, "object").unwrap();
+        for _ in 0..2 {
+            assert_eq!(writer.write(&ctx, b"payload").unwrap(), 7, "{name}");
+        }
+        writer.close(&ctx).unwrap();
+
+        let creates = api.create_requests.lock().unwrap();
+        assert_eq!(creates.len(), 1, "{name}");
+        assert_eq!(creates[0].bucket, "bucket", "{name}");
+        assert_eq!(creates[0].key, "prefix/object", "{name}");
+        assert_eq!(creates[0].server_side_encryption.as_deref(), Some("KMS"));
+        assert_eq!(creates[0].sse_kms_key_id.as_deref(), Some("test-kms-key"));
+        assert_eq!(creates[0].storage_class.as_deref(), Some("IA"));
+        drop(creates);
+
+        let uploads = api.upload_requests.lock().unwrap();
+        assert_eq!(uploads.len(), 2, "{name}");
+        for (index, upload) in uploads.iter().enumerate() {
+            assert_eq!(upload.bucket, "bucket", "{name}");
+            assert_eq!(upload.key, "prefix/object", "{name}");
+            assert_eq!(upload.upload_id, "upload-id", "{name}");
+            assert_eq!(upload.part_number, index as i32 + 1, "{name}");
+            assert_eq!(upload.body, b"payload", "{name}");
+        }
+        drop(uploads);
+
+        let completes = api.complete_requests.lock().unwrap();
+        assert_eq!(completes.len(), 1, "{name}");
+        assert_eq!(completes[0].bucket, "bucket", "{name}");
+        assert_eq!(completes[0].key, "prefix/object", "{name}");
+        assert_eq!(completes[0].upload_id, "upload-id", "{name}");
+        assert_eq!(completes[0].parts.len(), 2, "{name}");
+    }
+}
+
+#[allow(non_snake_case)]
+#[test]
+fn TestMultipartWriterAliasRouting() {
+    let ctx = storeapi::Context::default();
+    let api = Arc::new(MockApi::default());
+    *api.create_output.lock().unwrap() = Some(CreateMultipartUploadOutput {
+        bucket: "canonical-bucket".to_owned(),
+        key: "canonical/key".to_owned(),
+        upload_id: "upload-id".to_owned(),
+    });
+    let client = Client::new(
+        api.clone(),
+        storeapi::NewBucketPrefix("configured-alias", "prefix/"),
+        s3like::backuppb::S3::default(),
+    );
+
+    let mut writer = client.MultipartWriter(&ctx, "object").unwrap();
+    writer.write(&ctx, b"first part").unwrap();
+    writer.write(&ctx, b"second part").unwrap();
+    writer.close(&ctx).unwrap();
+
+    assert_eq!(api.create_requests.lock().unwrap()[0].bucket, "configured-alias");
+    for upload in api.upload_requests.lock().unwrap().iter() {
+        assert_eq!(upload.bucket, "configured-alias");
+        assert_eq!(upload.key, "prefix/object");
+    }
+    let completes = api.complete_requests.lock().unwrap();
+    assert_eq!(completes[0].bucket, "configured-alias");
+    assert_eq!(completes[0].key, "prefix/object");
 }
 
 /// Go SDK 对非正上传参数使用默认值，并在 Complete 失败后清理分片会话。
