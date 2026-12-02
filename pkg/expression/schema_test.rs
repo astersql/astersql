@@ -18,6 +18,8 @@
 // 覆盖列/键的克隆与字符串化、前缀列索引、唯一性判定、列组抽取与 MergeSchema。
 
 use crate::*;
+use std::hint::black_box;
+use std::time::{Duration, Instant};
 
 /// 构造仅含 UniqueID 的测试列。
 fn column(unique_id: i64) -> Column {
@@ -144,6 +146,125 @@ fn get_used_list_matches_go_for_external_and_duplicate_columns() {
         ),
         vec![false, true, false, true, false]
     );
+}
+
+#[test]
+fn get_used_list_matches_contains_on_both_sides_of_threshold() {
+    let ctx = exprstatic::NewEvalContext(Vec::new());
+    for (base, stride) in [
+        (0, 1),
+        (1_000_000, 1),
+        (1_000_000, 1024),
+        (-1_000_000, 1024),
+        (1 << 40, 1024),
+        (0, 1 << 32),
+    ] {
+        let mut wide = schema(1, 300);
+        let mut foreign = schema(301, 10);
+        for col in wide.Columns.iter_mut().chain(&mut foreign.Columns) {
+            col.UniqueID = base + col.UniqueID * stride;
+        }
+
+        for used_count in [0, 1, 31, 32, 150] {
+            let mut used_cols: Vec<_> = (0..used_count)
+                .map(|i| wide.Columns[(i * 7) % wide.Len()].clone())
+                .collect();
+            if used_count >= 4 {
+                let mut prefix = wide.Columns[299].clone();
+                prefix.IsPrefix = true;
+                used_cols[used_count - 3] = used_cols[0].clone();
+                used_cols[used_count - 2] = foreign.Columns[used_count % foreign.Len()].clone();
+                used_cols[used_count - 1] = prefix;
+            }
+
+            assert_eq!(used_cols.len(), used_count);
+            let used_schema = NewSchema(used_cols.clone());
+            let used = GetUsedList(&ctx, used_cols, &wide);
+            assert_eq!(used.len(), wide.Len());
+            for (i, col) in wide.Columns.iter().enumerate() {
+                assert_eq!(
+                    used[i],
+                    used_schema.Contains(col),
+                    "base={base} stride={stride} used_count={used_count} column={i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn get_used_list_marks_generated_columns_with_equal_expression_and_type() {
+    let ctx = exprstatic::NewExprContext(Vec::new());
+    let ret_type = *types::NewFieldType(mysql::TypeLonglong);
+    let virtual_expr = NewFunctionBase(
+        &ctx,
+        ast::Plus,
+        ret_type.clone(),
+        vec![
+            Box::new(column(100)),
+            Box::new(Constant::with_type(types::NewDatum(&1_i64), ret_type)),
+        ],
+    )
+    .unwrap();
+    let mut schema = schema(1, 4);
+    for col in &mut schema.Columns[..3] {
+        col.VirtualExpr = Some(virtual_expr.CloneExpr());
+    }
+    schema.Columns[2].RetType = Some(*types::NewFieldType(mysql::TypeDouble));
+
+    for used_count in [31, 32] {
+        let mut used_cols: Vec<_> = (0..used_count - 1).map(|i| column(1000 + i)).collect();
+        used_cols.push(schema.Columns[1].clone());
+        assert_eq!(
+            GetUsedList(ctx.GetEvalCtx(), used_cols, &schema),
+            vec![true, true, false, false],
+            "used_count={used_count}"
+        );
+    }
+}
+
+#[test]
+fn benchmark_get_used_list() {
+    const ITERATIONS: u32 = 8;
+    let ctx = exprstatic::NewEvalContext(Vec::new());
+    for (layout, base, stride) in [
+        ("dense", 0, 1),
+        ("offset", 1_000_000, 1),
+        ("sparse", 1_000_000, 1024),
+    ] {
+        for (schema_len, used_len) in [
+            (8, 4),
+            (64, 16),
+            (64, 31),
+            (64, 32),
+            (64, 64),
+            (4000, 10),
+            (4000, 32),
+            (4000, 4000),
+        ] {
+            let mut schema = schema(1, schema_len);
+            for col in &mut schema.Columns {
+                col.UniqueID = base + col.UniqueID * stride;
+            }
+            let used_cols: Vec<_> = (0..used_len)
+                .map(|i| schema.Columns[(i * 7) % schema.Len()].clone())
+                .collect();
+
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..ITERATIONS {
+                let input = used_cols.clone();
+                let start = Instant::now();
+                let used = black_box(GetUsedList(&ctx, input, &schema));
+                elapsed += start.elapsed();
+                assert_eq!(used.len(), schema.Len());
+                assert_eq!(used.iter().filter(|&&hit| hit).count(), used_len);
+            }
+            println!(
+                "ids={layout}/schema={schema_len}/used={used_len}: {:?}/iteration",
+                elapsed / ITERATIONS
+            );
+        }
+    }
 }
 
 #[test]

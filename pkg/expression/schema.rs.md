@@ -34,7 +34,7 @@
 
 典型规划流程先用 `NewSchema` 为算子建立输出列，再由算子或 key-info 阶段填充键。上层需要列位置时，`ColumnIndex` 逐项比较 `UniqueID`：每次命中都记为回退位置；前缀列继续扫描，完整列立即返回；如果最终只有前缀列，则返回最后一次前缀命中。这一规则覆盖聚簇索引场景中同一逻辑列同时作为索引键和句柄出现的布局。
 
-列裁剪时，`GetUsedList` 先把 `used_columns` 包装成临时 schema，再按目标 schema 顺序调用 `Contains`。普通命中直接将对应位设为 `true`。若命中列的 `VirtualExpr` 是 `ScalarFunction`，函数还会扫描其余列：只有虚拟表达式在给定 `EvalContext` 下 `Equal`，且 `RetType` 完全相等，才同步标记为使用，避免把表达式相似但类型不同的生成列误认为等价。
+列裁剪时，`GetUsedList` 按目标 schema 的列顺序生成使用位图。候选列少于 32 个时逐个比较 `UniqueID`，达到 32 个时先构建 `HashSet<i64>`，再对目标列做集合查询。两条路径都只按 `UniqueID` 匹配，重复候选列和前缀列标记均不影响结果。若命中列的 `VirtualExpr` 是 `ScalarFunction`，函数还会扫描其余列。虚拟表达式在给定 `EvalContext` 下 `Equal` 且 `RetType` 完全相等时，函数同步标记对应列为使用。
 
 连接或子查询组合输出时，`MergeSchema` 先处理 `None`：两侧均空返回 `None`，只有一侧则克隆该侧（包括键）。两侧均存在时分别克隆列、保持“左列在前、右列在后”的顺序，再经 `NewSchema` 创建结果；此分支有意丢弃两侧键，避免在连接语义尚未重新推导前携带错误唯一性。物理 hash/merge/index/apply join 和表达式改写器均有直接调用证据。
 
@@ -42,7 +42,7 @@
 
 ## 数据与状态
 
-`Schema` 的状态完全由三个拥有型 `Vec` 构成，没有全局变量或内部缓存。`Columns`、键中的列以及虚拟表达式可能包含进一步拥有的数据；`Clone` 通过 Rust 的 `Clone` 递归复制它们。公开字段允许规划器直接读取或替换这些集合，因此调用方必须自行维护“键列确实来自当前输出”和“键分类正确”的语义不变量。
+`Schema` 的状态完全由三个拥有型 `Vec` 构成，没有全局变量或内部缓存。`Columns`、键中的列以及虚拟表达式可能包含进一步拥有的数据；`Clone` 通过 Rust 的 `Clone` 递归复制它们。公开字段允许规划器直接读取或替换这些集合，因此调用方必须自行维护“键列确实来自当前输出”和“键分类正确”的语义不变量。`GetUsedList` 的集合只在单次调用中存在，使用完整的有符号 64 位 ID。
 
 列身份主要由 `UniqueID` 决定，而额外句柄识别使用物理列 `ID`。`Equal` 不比较键，`IsUnique` 也只判断候选列是否覆盖某个键，不要求两者完全相等。这些差异是调用者选择 API 时的重要边界。
 
@@ -79,7 +79,7 @@
 
 ## 与 Go 版本的对应关系
 
-Rust 保留了 Go 的三字段模型、键分类、按 `UniqueID` 定位、前缀列回退、表达式递归、组筛选、内存估算、extra handle 两个候选位置、合并时不传播双侧键，以及 `GetUsedList` 的生成列表达式扩散规则。
+Rust 保留了 Go 的三字段模型、键分类、按 `UniqueID` 定位、前缀列回退、表达式递归、组筛选、内存估算、extra handle 两个候选位置、合并时不传播双侧键，以及 `GetUsedList` 的生成列表达式扩散规则。`GetUsedList` 沿用 Go 提交 `93855ad9651dc136164ed6436c07a38e2cbeb7de` 的 32 列阈值和按 ID 匹配规则。Go 使用 `intset.FastIntSet`，Rust 通过标准库集合保存完整的 `i64` ID。
 
 表示层差异是 Go 使用 `*Column`、`*Schema` 和 `nil`，Rust 使用拥有型 `Column`/`Schema`，只在可空 schema 边界使用 `Option<&Schema>`/`Option<Schema>`。因此 Rust 的 `Schema::Clone` 无需处理空接收者，`NullableUK` 也不能区分 Go 的 `nil slice` 与空 slice；`ExtractColGroups` 对空输入返回两个空 `Vec`，而 Go 返回两个 `nil`，对长度和迭代语义等价但空值形状不同。
 

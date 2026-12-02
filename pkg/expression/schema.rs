@@ -19,6 +19,7 @@
 // 与可空唯一键（NullableUK）。用于判断列归属、唯一性、模式合并与列裁剪。
 
 use crate::*;
+use std::collections::HashSet;
 
 /// KeyInfo 对应一组主键或唯一键列；顺序与 Go 切片一致。
 pub type KeyInfo = Vec<Column>;
@@ -259,15 +260,28 @@ pub fn MergeSchema(left: Option<&Schema>, right: Option<&Schema>) -> Option<Sche
     }
 }
 
+/// 候选列达到此数量时，预先收集 UniqueID 以避免重复扫描。
+const USED_LIST_SET_THRESHOLD: usize = 32;
+
 /// 标记 schema 中哪些列被 usedCols 使用；生成列命中后，还会按虚拟表达式和返回类型扩散到等价列。
 pub fn GetUsedList(ctx: &dyn EvalContext, used_columns: Vec<Column>, schema: &Schema) -> Vec<bool> {
-    let used_schema = NewSchema(used_columns);
     let mut used = vec![false; schema.Len()];
+    let used_ids = (used_columns.len() >= USED_LIST_SET_THRESHOLD).then(|| {
+        used_columns
+            .iter()
+            .map(|column| column.UniqueID)
+            .collect::<HashSet<_>>()
+    });
     for (index, column) in schema.Columns.iter().enumerate() {
         if used[index] {
             continue;
         }
-        used[index] = used_schema.Contains(column);
+        used[index] = match &used_ids {
+            Some(ids) => ids.contains(&column.UniqueID),
+            None => used_columns
+                .iter()
+                .any(|used| used.UniqueID == column.UniqueID),
+        };
         if !used[index] {
             continue;
         }
