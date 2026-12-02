@@ -368,6 +368,14 @@ pub struct IndexWriteResultSink<W> {
 impl<W: IndexWriter> IndexWriteResultSink<W> {
     /// 汇总所有写入结果：逐批检查磁盘配额，最后 flush 并更新总行数。
     pub fn collect_results(&mut self, results: &[IndexWriteResult]) -> Result<(), OperatorError> {
+        self.collect_results_with_context(results, None)
+    }
+
+    fn collect_results_with_context(
+        &mut self,
+        results: &[IndexWriteResult],
+        context: Option<&BackfillOperatorContext>,
+    ) -> Result<(), OperatorError> {
         for result in results {
             self.processed_rows += result.row_count;
             if let Some(writer) = self.writer.as_mut() {
@@ -375,6 +383,10 @@ impl<W: IndexWriter> IndexWriteResultSink<W> {
                     .ingest_if_quota_exceeded(result.task_id, result.row_count)
                     .map_err(OperatorError::Write)?;
             }
+        }
+        // Cancellation can arrive while processing results from the closed queue.
+        if context.is_some_and(BackfillOperatorContext::IsCancelled) {
+            return Err(OperatorError::Cancelled);
         }
         self.flush()?;
         // flush 后从写入器读取权威的键总数，覆盖本地累计值。
@@ -1060,8 +1072,10 @@ where
         context.on_error(error.clone());
         return Err(error);
     }
-    if let Err(error) = sink.collect_results(&results) {
-        context.on_error(error.clone());
+    if let Err(error) = sink.collect_results_with_context(&results, Some(&context)) {
+        if error != OperatorError::Cancelled {
+            context.on_error(error.clone());
+        }
         return Err(error);
     }
     *summary.lock().expect("pipeline summary mutex") = AddIndexPipelineSummary {

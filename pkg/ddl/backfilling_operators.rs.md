@@ -9,7 +9,7 @@
 - `TableScanTaskSource` 根据 checkpoint 和外部提供的 `KeyRange` 生成左闭右开扫描任务，使用 `TaskIdAllocator` 分配任务号。
 - `TableScanWorker` 从调用者提供的 `IndexRecord` 切片中筛选任务范围内的行、按动态或静态 batch size 分块，并可在单索引条件下模拟 partial-index 条件下推。
 - `IndexIngestWorker<W: IndexWriter>` 把 chunk 中的索引键值写入抽象 writer，保留扫描行数与实际索引写入数之间的区别。
-- `IndexWriteResultSink` 累计扫描行数、逐结果执行 quota 检查、最终 flush，并读取 writer 的权威键数。
+- `IndexWriteResultSink` 累计扫描行数并逐结果检查配额。异步流水线只有在汇总结束时上下文仍有效，才执行最终 flush 并读取 writer 的键总数。
 - `AddIndexIngestPipeline` 用线程、可关闭队列和共享取消/首错状态并发执行扫描与写入阶段；`run_add_index_pipeline` 是较简单的同步组合版本。
 - `MergeTemporaryIndexWorker<S: TemporaryIndexStore>` 在原子 batch 中把临时索引变更应用到正式索引并删除临时键，对可重试错误缩小 batch 后重试。
 
@@ -50,8 +50,8 @@
 1. `Execute` 拒绝重复启动，依次打开 scan/ingest stage；ingest 打开失败时回滚关闭 scan。
 2. 后台协调线程调用 `execute_add_index_pipeline`，预先生成全部任务并关闭 task queue；随后先启动 ingest workers，再启动 scan workers。
 3. scan workers 从 task queue 取任务并向 chunk queue 发送；ingest workers 从 chunk queue 取块、共享同一个受锁保护的 writer，并向 result queue 发送统计。首个错误写入 `BackfillOperatorContext` 并广播取消。
-4. 协调线程依次 join 全部 scan workers、关闭 chunk queue、join ingest workers、关闭并清空 result queue。任何取消都会在 flush 前返回 `Cancelled`。
-5. 正常路径构造 `IndexWriteResultSink`，逐结果做 quota 检查并 flush，最后发布 `AddIndexPipelineSummary`。
+4. 协调线程依次 join 全部 scan workers、关闭 chunk queue、join ingest workers、关闭并清空 result queue。此前已取消时返回 `Cancelled`。
+5. `IndexWriteResultSink` 逐结果检查配额，紧接着在最终 flush 前再次检查共享的取消状态。已取消时返回 `Cancelled`，跳过 flush 和键数读取。成功后流水线发布 `AddIndexPipelineSummary`。
 6. 外层 `Close` join 协调线程，再关闭两个 stage；线程 panic 会记录写错误并对外返回 `Cancelled`。
 
 临时索引合并路径：`MergeTemporaryIndexExecutor::run_subtask` 构造逐步前移的 `TemporaryIndexScanTask`，反复调用 `handle_one_range`。worker 每次最多选择 `batch_count.max(1)` 条记录；非 `skip` 记录先对正式索引 Set/Delete，再删除临时键，整个 mutation 列表由 `TemporaryIndexStore::apply_batch` 原子提交并返回已提交字节。只有成功尝试的返回值进入 `TemporaryIndexResult.written_bytes`，上层执行器再累计到 `summary.processed_bytes`；失败重试不重复计费。成功后从最后扫描键的 `prefix_next` 继续；空批次直接把 `next_key` 设为任务终点。
@@ -73,7 +73,7 @@ crate 边界由 `pkg/ddl/Cargo.toml` 确认：包名为 `astersql-ddl`，库入�
 已核验的 Rust 调用边：
 
 - `pkg/ddl/lib.rs` 公开模块，并在 `cfg(test)` 下装配 `backfilling_operators_test.rs` 与 `backfilling_operators_async_test.rs`。
-- `pkg/ddl/backfilling_operators_async_test.rs::pipeline` 调用 `NewAddIndexIngestPipeline`；两个测试再调用调优、执行、关闭、summary 与 failpoint API。
+- `pkg/ddl/backfilling_operators_async_test.rs::pipeline` 调用 `NewAddIndexIngestPipeline`。测试覆盖并发调优、故障传播、取消后的关闭以及正常关闭时的刷新次数。
 - `pkg/ddl/backfilling_merge_temp.rs::MergeTemporaryIndexExecutor::new` 构造 `MergeTemporaryIndexWorker`，`run_subtask` 调用 `handle_one_range` 并校验 `next_key` 必须前进。
 - `pkg/ddl/backfilling_test.rs` 复用 `IndexRecord`、`TableScanTask` 和 `TableScanWorker`；`backfilling_merge_temp_test.rs` 从更高层覆盖临时索引执行器。
 
@@ -86,6 +86,7 @@ Go 侧真实上游包括 `backfilling.go::ddlCtx.addIndexWithLocalIngest` 和 `b
 - `generate_tasks` 和 `scan_records` 拒绝 `start >= end`；后者还拒绝有效 batch size 为 0。越界 checkpoint 不报错，而是回退到原始起点；等于 end 表示完成。
 - `IndexIngestWorker::write_chunk` 优先传播 chunk 内错误，并把 writer 字符串错误映射为 `OperatorError::Write`；sink 分别映射 quota/write 和 flush 错误。
 - 异步 pipeline 只保存首个 operator 错误，但外层结果可能统一为 `Cancelled`。例如扫描或写入 stage 触发错误后，context 保留具体 `Write`，协调线程看到取消后返回 `Cancelled`；flush 错误则直接返回具体 `Flush`。
+- 汇总期间单独发生的上下文取消通过 `Close` 返回 `Cancelled`，保留 context 中已有的首错状态。
 - `Execute` 拒绝重复启动，`EnableFailpoint` 拒绝启动后修改；`Close` 在已启动但 handle 缺失时返回写错误。未启动直接 `Close` 是成功空操作。
 - `StageQueue::send` 在 close 后返回 `false`；`recv` 会先清空已排队数据，再在“空且关闭”时返回 `None`。队列不设容量，因此缺少背压，输入很大时存在内存峰值风险。
 - 多处锁使用 `expect`，poison 会 panic；worker panic 会在 join 处转换为 context 错误，但协调线程自身 panic 最终只映射为 `Cancelled`。
@@ -109,6 +110,7 @@ Rust 并非 Go 生产实现的等量替代：
 - Go scan worker 从 session pool 获取 session、构建 DistSQL context、在事务中扫描 chunk、更新 checkpoint/metrics；Rust 只过滤调用者传入的 `Vec<IndexRecord>`。
 - Go ingest worker 管理 Lightning writers、session context、表达式 checker、错误转换和 chunk pool；Rust 依赖简化的 `IndexWriter` trait，多个 worker 共享且串行锁住同一个 writer。
 - Go pipeline 使用通用 `operator.AsyncPipeline` 与 worker pool，并由真实 local-ingest / dist-task 入口构建；Rust 自建 OS thread 和无界队列，ADD INDEX pipeline 当前只有测试直接调用。
+- Go `indexWriteResultSink.collectResult` 收到关闭事件后复查上下文，再决定是否执行 `Ingest`。Rust 对应的是结果 sink 在处理完配额检查后、启动最终 `IndexWriter::flush` 前复查取消状态。
 - Go merge worker 在 `kv.RunInNewTxn` 内读取临时键、校验唯一键、退避重试并记录指标；Rust 要求调用者预先提供记录，只把 mutation 的原子应用交给 `TemporaryIndexStore`，没有退避计时和唯一键检查。Go 成功事务用 `txn.Size()` 填充 `writtenBytes`，Rust 由 store 成功返回值提供相同统计边界，不能用扫描条数代替事务字节。
 - Go failpoint 是进程级注入点；Rust 用每 pipeline 配置的同路径常量模拟一次性触发，便于并发测试但不是 Go failpoint 框架接线。
 
