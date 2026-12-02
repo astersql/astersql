@@ -416,15 +416,18 @@ fn test_tls_verify() {
         },
         ..ServerConfig::default()
     });
-    let server_tls = server.0.sql_tls_config().unwrap();
+    let initial_tls = server.0.sql_tls_config().unwrap();
     SetRequireSecureTransport(true);
     let connection_config = astersql_server::conn::ConnectionServer::config(server.0.as_ref());
     assert!(connection_config.require_secure_transport);
+    server.0.reload_tls(false).expect("reload SQL TLS config");
+    let server_tls = server.0.sql_tls_config().unwrap();
+    assert!(!Arc::ptr_eq(&initial_tls, &server_tls));
     tls_handshake(
         Arc::clone(&server_tls),
         tls_client_config(&ca.certificate_path, None),
     )
-    .expect("TLS without a client certificate remains allowed");
+    .expect("TLS without a client certificate remains allowed after reload");
     tls_handshake(
         Arc::clone(&server_tls),
         tls_client_config(&ca.certificate_path, Some(&client)),

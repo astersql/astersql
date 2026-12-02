@@ -31,10 +31,59 @@ use task_sessmgr::{
 };
 
 use crate::misc::{
-    ColumnMetadata, ColumnToProto, ColumnsToProto, CommonName, ComposeURL, Country, Email,
-    Locality, MockPkixAttribute, Organization, OrganizationalUnit, PkixName, Province,
-    RunWithRetry, SqlSyntaxError, SyntaxError, SyntaxWarn, WithRecovery, X509NameOnline,
+    ClientAuthPolicy, ColumnMetadata, ColumnToProto, ColumnsToProto, CommonName, ComposeURL,
+    Country, Email, LoadTLSCertificates, Locality, MockPkixAttribute, Organization,
+    OrganizationalUnit, PkixName, Province, RequireSecureTransportEnabled, RunWithRetry,
+    SetRequireSecureTransport, SqlSyntaxError, SyntaxError, SyntaxWarn, WithRecovery,
+    X509NameOnline,
 };
+
+#[test]
+fn test_loadtls_certificates_commit_baa826d() {
+    let directory = tempfile::tempdir().unwrap();
+    let certificate = directory.path().join("certificate.pem");
+    let key = directory.path().join("key.pem");
+    let ca = directory.path().join("ca.pem");
+    let invalid_ca = directory.path().join("invalid-ca.pem");
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut ca_parameters = rcgen::CertificateParams::default();
+    ca_parameters.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let authority = ca_parameters
+        .self_signed(&rcgen::KeyPair::generate().unwrap())
+        .unwrap();
+    std::fs::write(&certificate, identity.cert.pem()).unwrap();
+    std::fs::write(&key, identity.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&ca, authority.pem()).unwrap();
+    std::fs::write(&invalid_ca, "invalid CA PEM").unwrap();
+    let certificate = certificate.to_str().unwrap();
+    let key = key.to_str().unwrap();
+    let cases = [
+        (
+            ca.to_str().unwrap(),
+            ClientAuthPolicy::VerifyClientCertIfGiven,
+            1,
+        ),
+        ("", ClientAuthPolicy::NoClientCert, 0),
+        (
+            invalid_ca.to_str().unwrap(),
+            ClientAuthPolicy::NoClientCert,
+            0,
+        ),
+    ];
+
+    let previous = RequireSecureTransportEnabled();
+    SetRequireSecureTransport(true);
+    let results = cases.map(|(ca, _, _)| LoadTLSCertificates(ca, key, certificate, false, 2048));
+    SetRequireSecureTransport(previous);
+
+    for ((ca, expected_policy, expected_cas), result) in cases.into_iter().zip(results) {
+        let (loaded, auto_reload) = result.unwrap();
+        assert!(!auto_reload);
+        let config = loaded.unwrap();
+        assert_eq!(config.ClientAuth, expected_policy, "CA path {ca:?}");
+        assert_eq!(config.ClientCAs.len(), expected_cas, "CA path {ca:?}");
+    }
+}
 
 #[test]
 /// 验证 `RunWithRetry`：成功重试、耗尽次数失败、以及不可重试立即返回。

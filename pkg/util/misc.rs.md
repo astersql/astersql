@@ -32,7 +32,7 @@
 3. `SyntaxError`/`SyntaxWarn` 都进入 `syntax_issue`。输入 `None` 保持 `None`；已有 `SqlSyntaxError` 保持对象身份和原始字段；其余错误被格式化为 `SyntaxErrorPrefix: 原错误`，并设置对应的 warning 位（`misc.rs:145-164`）。
 4. `ParseAndCheckSAN` 先按逗号拆条目，再以第一个冒号拆键值；键会 trim 并转大写，只接受 URI/DNS/IP，相同键的值按输入顺序追加。`CheckSupportX509NameOneline` 按 `/` 和 `=` 检查格式及字段短名；`X509NameOnline` 只输出映射表认识的 OID，未知 OID 被忽略（`misc.rs:235-304`）。
 5. `ColumnsToProto` 对每列调用 `ColumnToProto`，之后在“表以主键为 handle 且列为主键”或列 ID 为 `-1` 时设置 `PkHandle`。单列转换在 TiFlash 虚拟生成列上置 `1 << 23`；索引路径将类型替换为数组元素类型，并在原列是数组时强制 collation 为 `63`（`misc.rs:334-377`）。
-6. `LoadTLSCertificates` 在证书或私钥路径为空时检查 `autoTLS`：禁用则返回 `(None, false)`，启用则在全局临时目录创建 `cert.pem`/`key.pem`。随后加载并核对密钥对，根据原子开关和 CA 解析结果选择客户端认证策略，根据最低版本原子值选择 TLS 1.2/1.3，最后构造可热加载的 `TlsConfig`（`misc.rs:488-568`）。
+6. `LoadTLSCertificates` 在证书或私钥路径为空时检查 `autoTLS`：禁用则返回 `(None, false)`，启用则在全局临时目录创建 `cert.pem`/`key.pem`。随后加载并核对密钥对。CA 文件包含可解析的证书时选择 `VerifyClientCertIfGiven`，客户端可以省略证书，提交证书时必须通过 CA 校验。未配置 CA 或未解析出 CA 证书时选择 `NoClientCert`。最后根据最低版本原子值选择 TLS 1.2/1.3，并构造可热加载的 `TlsConfig`。
 7. `TlsConfig::reload_certificate` 尝试从原路径加载新密钥对；成功时在写锁内替换，失败时警告并返回旧证书。调用者因而不会因单次轮换文件错误失去当前可用证书（`misc.rs:437-458`）。
 8. 首次调用 `InternalHTTPClient` 或 `InternalHTTPSchema` 时，`initInternalClient` 读取全局 cluster SSL 配置，构造五分钟超时的阻塞式 `reqwest` client；存在任一 TLS 配置即选择 `https`，并按可用路径附加 CA 和客户端身份。随后两个值在进程期固定（`misc.rs:587-645`）。
 9. `CreateCertificates` 生成所选私钥、建立 CN 固定且含本机 hostname SAN 的 90 天自签证书，用所选摘要签名并写 PEM；私钥使用 PKCS#8，Unix 上权限为 `0600`（`misc.rs:698-765`）。
@@ -44,7 +44,7 @@
 
 - `pkixTypeNameAttributes: OnceLock<HashMap<...>>` 在第一次反向查询或显式 `init()` 时建立，之后只读。
 - `GetSequenceByName: OnceLock<GetSequenceByNameFn>` 是一次性函数指针注册位；重复设置会由调用注册者面对 `OnceLock::set` 的失败结果。
-- `RequireSecureTransport: AtomicBool` 和 `MinimumTlsVersion: AtomicU8` 使用 Release 写、Acquire 读，影响后续 `LoadTLSCertificates`，但不会自动改写已经构造的 `TlsConfig`。
+- `RequireSecureTransport: AtomicBool` 和 `MinimumTlsVersion: AtomicU8` 使用 Release 写、Acquire 读。服务端连接检查读取前者以决定是否要求安全传输，`LoadTLSCertificates` 读取后者以设置新配置的最低 TLS 版本。
 - `internalClientInit`、`internalHTTPClient`、`internalHTTPSchema` 构成一次性快照。全局安全配置在首次访问后发生变化，不会重建客户端或 schema。
 
 `TlsConfig` 自身可克隆证书内容，但类型没有实现 `Clone`；其 `certificate` 字段通过 `Arc<RwLock<LoadedCertificate>>` 允许共享读取与原子式替换，路径、CA、认证策略、版本和套件则在构造后不变。
@@ -54,7 +54,7 @@
 上游直接证据如下：
 
 - `pkg/executor/grant.rs` 调用 `CheckSupportX509NameOneline` 和 `ParseAndCheckSAN` 校验授权语句中的 X.509/SAN 条件；`pkg/privilege/privileges/cache.rs` 再次解析已存 SAN 权限值。
-- `pkg/server/server.rs` 调用 `CreateCertificates` 和 `LoadTLSCertificates` 组装服务端 TLS；`pkg/server/tests/tls/tls_test.rs` 覆盖多种认证策略、热加载和错误路径。
+- `pkg/server/server.rs` 调用 `CreateCertificates` 签发自动 TLS 证书，调用 `LoadTLSCertificates` 读取 SQL TLS 元数据。SQL 握手配置由 `pkg/util/security.rs` 构造。启用安全传输并重载配置后，`pkg/server/tests/tls/tls_test.rs` 用新配置验证无客户端证书、受信任证书和不受信任证书三种握手。
 - `cmd/tidb-server/main.rs` 调用 `GetLocalIP` 补全广播地址，并调用 `InternalHTTPClient` 触发集群客户端初始化。
 - `tests/globalkilltest/util.rs` 同时使用 `ComposeURL` 和 `InternalHTTPClient` 访问组件健康/状态端点；这说明 URL schema 与 client TLS 配置必须来自同一安全配置快照。
 - `pkg/planner/core/plan_to_pb_test.rs` 直接导入 `ColumnMetadata`、`ColumnToProto`、`ColumnsToProto`，验证真实 planner 需要的 flag、collation、enum 元素、数组和 TiFlash 分支。
@@ -67,7 +67,7 @@
 - `WithRecovery` 通过 `AssertUnwindSafe` 接受并不保证 unwind-safe 的闭包，且刻意吞掉 panic；只应包裹有明确清理/降级语义的任务。`Recover(quit=true)` 会不可恢复地退出进程，普通库路径不应随意启用。
 - `MockPkixAttribute` 遇到未知短名会 panic；它由注释明确定位为测试帮助函数。`ParseAndCheckSAN` 接受空值（例如 `DNS:`）但拒绝无冒号条目和未知键；`CheckSupportX509NameOneline` 使用完整 `split('=')`，因此值中额外的 `=` 会被判为非法。
 - `ColumnMetadata` 的 ID/flag/type/collation 都由实现者提供；本文件不验证数值合法性。`-1` 被硬编码为额外 handle ID，`1 << 23` 和 collation `63` 也属于跨语言协议常量，修改时必须和 Go/MySQL/tipb 语义同步。
-- `LoadTLSCertificates` 对 CA PEM 使用 `X509::stack_from_pem(...).unwrap_or_default()`；无法解析的 CA 会退化为空 CA 集合和较弱的客户端认证策略，而不是返回解析错误。证书/私钥读取、解析或公钥不匹配则返回错误。
+- `LoadTLSCertificates` 在读取 CA 文件失败时返回错误，在 CA 文件中未解析出证书时使用空 CA 集合和 `NoClientCert`。服务端证书或私钥读取、解析或公钥不匹配也会返回错误。
 - `TlsConfig` 的锁若 poisoned 会 panic。热加载失败返回旧证书而非错误，调用者要通过日志监控轮换失败。
 - `initInternalClient` 对 CA、身份文件和 client 构造错误使用 `expect`，首次访问可能 panic；只配置 cert 或只配置 key 时不会装入 client identity，但仍会选择 HTTPS。
 - `ComposeURL` 仅做字符串拼接，不规范化斜杠或验证 URL。`GetLocalIP` 依赖系统枚举顺序，无法保证在多网卡环境选中期望接口，错误或无合适地址时返回空串。
@@ -89,7 +89,7 @@
 - Go `WithRecovery` 使用 `defer/recover` 并记录栈，Rust 使用 `catch_unwind`，当前日志只有格式化后的载荷；两者都会在正常返回时以空值调用回调。Go `Recover` 在测试中的特定 assert panic 会重新抛出并增加 PanicCounter，Rust 版本没有这两项行为，而且要求调用者显式传入捕获载荷。
 - Go 语法错误识别 `terror.Error`/stack 并生成 parser 错误码；Rust 只识别本地 `SqlSyntaxError`，可保留消息和 warning 标记，但不是 Go parser error 的完整类型替代。
 - Go 列转换直接接收 `model.ColumnInfo` 并返回 tipb 类型；Rust 以 trait/DTO 解耦。Rust 的 `-1`、`1 << 23`、`63` 对应 Go 的 `model.ExtraHandleID`、`mysql.GeneratedColumnFlag` 和 binary collation，但缺少命名常量和 Go 的新 collation ID 重写调用，具体数值正确性由实现 `ColumnMetadata` 的上游负责。
-- Go 的最低 TLS 版本来自全局字符串配置并拒绝早于 1.2；Rust 由 `SetMinimumTLSVersion` 写入仅含 1.2/1.3 的原子枚举。Go 使用标准库 `tls.Config.GetCertificate` 每次握手重读证书；Rust 暴露显式 `reload_certificate`。Go 对非法 CA PEM 保留非空 pool 但不升级认证策略，Rust 得到空 CA 列表，效果近似但表示不同。
+- Go 提交 `baa826dceda18d6a4dcba18265a9e6a2242dc614` 与 Rust 的证书加载策略一致：客户端证书策略由 CA 的解析结果决定，安全传输开关由连接层执行。无效 CA PEM 在 Go 中得到空证书池，在 Rust 中得到空 CA 列表，两个加载器均选择 `NoClientCert`。Go 的最低版本来自全局字符串配置并拒绝早于 TLS 1.2，Rust 通过 `SetMinimumTLSVersion` 选择 TLS 1.2/1.3。Go 通过 `tls.Config.GetCertificate` 在握手时读取证书，Rust 提供显式 `reload_certificate`。
 - Go 自动证书路径用 `filepath.Join(tempStoragePath, "/cert.pem")`；Rust 在空配置时显式回退系统临时目录。Rust 证书签名基于 OpenSSL，Ed25519 强制 null digest，其他算法将 unspecified 映射 SHA-256。
 - Go 内部 HTTP 通过完整 `ClusterSecurity().ToTLSConfig()` 构造 transport；Rust 手工加载 CA/PEM identity。两者均一次初始化，后续配置变化不生效。
 

@@ -458,7 +458,7 @@ impl TlsConfig {
     }
 }
 
-/// 是否要求安全传输（影响客户端认证策略）。
+/// 服务端连接是否必须使用安全传输。
 static RequireSecureTransport: AtomicBool = AtomicBool::new(false);
 /// 最低 TLS 版本（12 或 13）。
 static MinimumTlsVersion: AtomicU8 = AtomicU8::new(12);
@@ -520,25 +520,16 @@ pub fn LoadTLSCertificates(
     }
 
     let certificate = load_key_pair(&cert_path, &key_path)?;
-    let require_tls = RequireSecureTransport.load(Ordering::Acquire);
-    let mut client_auth = if require_tls {
-        ClientAuthPolicy::RequestClientCert
-    } else {
-        ClientAuthPolicy::NoClientCert
-    };
     let client_cas = if ca.is_empty() {
         Vec::new()
     } else {
         let bytes = fs::read(ca).with_context(|| format!("read CA file {ca}"))?;
-        let certificates = X509::stack_from_pem(&bytes).unwrap_or_default();
-        if !certificates.is_empty() {
-            client_auth = if require_tls {
-                ClientAuthPolicy::RequireAndVerifyClientCert
-            } else {
-                ClientAuthPolicy::VerifyClientCertIfGiven
-            };
-        }
-        certificates
+        X509::stack_from_pem(&bytes).unwrap_or_default()
+    };
+    let client_auth = if client_cas.is_empty() {
+        ClientAuthPolicy::NoClientCert
+    } else {
+        ClientAuthPolicy::VerifyClientCertIfGiven
     };
     let min_version = if MinimumTlsVersion.load(Ordering::Acquire) >= 13 {
         TlsVersion::Tls13
