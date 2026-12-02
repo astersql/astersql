@@ -2333,8 +2333,12 @@ pub fn handleInSubquery(
         );
         let mut no_decorrelate =
             isNoDecorrelate(plan_context, &correlated, hint_flags, handlingInSubquery);
-        // When EnableCorrelateSubquery is ON (set by the correlate alternative round),
-        // prevent decorrelation of correlated IN subqueries so they stay as Apply with index lookups.
+        let correlate_enabled = plan_context
+            .builder
+            .ctx
+            .GetSessionVars()
+            .AlternativeCorrelateEnabled();
+        // Keep correlated IN subqueries as Apply with index lookups in this round.
         if !no_decorrelate && !correlated.is_empty() && !*Not {
             let session_variables = plan_context.builder.ctx.GetSessionVars();
             session_variables.RecordRelevantOptVar(vardef::TiDBOptEnableAlternativeLogicalPlans);
@@ -2343,7 +2347,7 @@ pub fn handleInSubquery(
                     .StmtCtx
                     .MarkAlternativeLogicalPlanPreferCorrelate();
             }
-            if session_variables.EnableCorrelateSubquery {
+            if correlate_enabled {
                 no_decorrelate = true;
             }
         }
@@ -2387,13 +2391,7 @@ pub fn handleInSubquery(
                     .MarkAlternativeLogicalPlanPreferCorrelate();
             }
         }
-        if can_rewrite_to_join_aggregate
-            && !plan_context
-                .builder
-                .ctx
-                .GetSessionVars()
-                .EnableCorrelateSubquery
-        {
+        if can_rewrite_to_join_aggregate && !correlate_enabled {
             // The IN-to-inner-join path must retain all optimizer flags used by Go.
             plan_context.builder.optFlag |= rule::FLAG_ELIMINATE_AGG;
             plan_context.builder.optFlag |= rule::FLAG_ELIMINATE_PROJECTION;
@@ -2573,7 +2571,7 @@ pub fn handleInSubquery(
                 let session_variables = plan_context.builder.ctx.GetSessionVars();
                 session_variables
                     .RecordRelevantOptVar(vardef::TiDBOptEnableAlternativeLogicalPlans);
-                if session_variables.EnableCorrelateSubquery {
+                if correlate_enabled {
                     if let Some(apply) = plan_context
                         .plan
                         .as_any_mut()

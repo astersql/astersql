@@ -13,15 +13,45 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Executable parity tests for Go `rule_correlate_test.go` and the correlate
-//! rule support routines. SQL-level cases stay tied to the Go golden inventory;
-//! the compact Rust planner model is exercised directly below.
+//! Executable parity tests for Go `rule_correlate_test.go` and the correlate rule
+//! support routines.
 
 use astersql_planner_core::rule_correlate::{
     CorrelateSolver, liftDataSourceConds, resetStatsForCorrelatedDS,
 };
 use astersql_planner_core::rule_join_reorder::{JoinNode, JoinPlan};
 use astersql_planner_core::task::JoinType;
+use astersql_testkit::mockstore::CreatePlannerTestStoreAndDomain;
+use astersql_testkit::{Rows, TestKit};
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCorrelateLimitedSubqueryKeepsRows() {
+    let (store, _domain) = CreatePlannerTestStoreAndDomain();
+    let mut test_kit = TestKit::new(store);
+    for statement in [
+        "use test",
+        "drop table if exists t1, t2",
+        "create table t1 (a int not null, b int, key(a))",
+        "create table t2 (a int not null, b int, key(a))",
+        "insert into t1 values (1,1),(2,2),(3,3)",
+        "insert into t2 values (1,10),(2,20)",
+        "set tidb_opt_enable_alternative_logical_plans = ON",
+        "set tidb_opt_hash_join_cost_factor = 1000",
+        "set tidb_opt_merge_join_cost_factor = 1000",
+        "set tidb_opt_index_join_cost_factor = 1000",
+    ] {
+        test_kit.MustExec(statement, Vec::new());
+    }
+
+    let sql = "select * from t1 where a in (select a from t2 limit 5)";
+    let plan = test_kit.MustQuery(&format!("explain format = 'brief' {sql}"), Vec::new());
+    plan.CheckNotContain("TableDual");
+    test_kit
+        .MustQuery(sql, Vec::new())
+        .Sort()
+        .Check(Rows(&["1 1", "2 2"]));
+}
 
 fn apply(
     left: JoinPlan,

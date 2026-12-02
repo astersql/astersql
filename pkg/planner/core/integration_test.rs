@@ -4462,6 +4462,52 @@ pub fn test_correlated_scalar_subquery() {
 }
 
 #[test]
+fn test_correlate_data_source_access_paths_commit_e2f85cd() {
+    let context = integration_plan_context(&[kv_dependency::StoreType::TiKV], "tikv", false, false);
+    context
+        .GetSessionVars()
+        .SetAlternativeCorrelateOverride(Some(true));
+    let sql = "select * from t1 where a in (select a from t2 limit 5)";
+    let statement = crate::ast::NodeRef::new(
+        parser_dependency::New()
+            .ParseOneStmt(sql, "", "")
+            .expect("parse the limited IN subquery"),
+    );
+    let (mut builder, _) = crate::NewPlanBuilder()
+        .withDataSourceProvider(Arc::new(IntegrationStatsProvider {
+            row_count: 1_000.0,
+            pseudo: true,
+            apply_isolation_filter: false,
+        }))
+        .Init(
+            context.clone(),
+            integration_multi_info_schema(&["t1", "t2"], false, Some(("a", &["a"])), &[]),
+            hint_dependency::NewQBHintHandler(None),
+        );
+    let crate::BuiltRuntimePlan::Logical(mut logical) = builder
+        .BuildNodeRef(crate::context::TODO(), &statement)
+        .expect("build the correlate round's logical plan")
+    else {
+        panic!("expected a logical SELECT plan");
+    };
+    let (plan, _) = crate::DoOptimize(
+        crate::context::TODO(),
+        &context,
+        builder.GetOptFlag() | rule_dependency::FLAG_CORRELATE,
+        &mut logical,
+    )
+    .expect("optimize the correlate round");
+
+    assert!(
+        physical_plan_contains::<physicalop_dependency::PhysicalApply>(plan.as_ref()),
+        "the correlate round must produce an Apply plan"
+    );
+    assert!(!physical_plan_contains::<
+        physicalop_dependency::PhysicalTableDual,
+    >(plan.as_ref()));
+}
+
+#[test]
 pub fn test_issue66619() {
     let sqls = [
         "select a, (select count(1) as cnt from t2 where t2.a = t1.a having cnt > 0) from t1 order by a",

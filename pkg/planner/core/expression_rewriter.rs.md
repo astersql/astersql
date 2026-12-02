@@ -38,6 +38,8 @@
 
 子查询流程是：`buildSubquery` 暂存并恢复 outer schema/names、window specs、subquery context 与 hint flags；具体 handler 检查左右列数和 collation，提取相关列，解释 `NO_DECORRELATE`/`SEMI_JOIN_REWRITE`。相关子查询或含 CTE consumer 的子计划通常进入 Apply/SemiApply；无相关标量子查询可调用 `DoOptimize` 后通过 `eval_subquery_first_row` 规划期求值，EXPLAIN 非 ANALYZE 且启用不求值选项时则注册 `ScalarSubQueryExpr`。`IN` 在满足会话开关、非 NOT、非标量、无相关列且 collation 兼容时可改写为 InnerJoin + 比较域上的 Distinct，否则构造 SemiApply。
 
+`handleInSubquery` 通过 `AlternativeCorrelateEnabled()` 读取当前轮次的会话覆盖。启用时，满足条件的相关 `IN` 保留 Apply，无相关的正向 `IN` 使用带 `PreferCorrelate` 的 SemiApply，供后续关联规则处理。Rust 在每个优化轮重新构建逻辑树，并在该轮的数据源上直接推导物理枚举使用的访问路径。
+
 普通表达式在 `Leave` 中分派。常量会深拷贝类型并修正 NULL/NotNull、字符 repertoire 和 utf8mb4 collation；参数用遍历顺序 `nextParamOrder`；函数经 `newFunctionWithInit` 依据折叠计数器选择初始化/折叠策略；`IN`、行比较、BETWEEN 会先做列数、比较类型与 collation 处理。列解析依次检查输入 schema、单表 source、NATURAL/USING 完整 schema、外层 schema，失败时按当前 clause 产生兼容诊断。
 
 FTS 流程先用 `inDirectMatchBooleanContext` 判定是否处在 WHERE/HAVING/ON 下仅由括号、AND/OR/NOT 包围的直接布尔位置。原生路径要求默认 modifier、TiFlash replica 可用且每列存在 public FULLTEXT index；替代计划回合可在直接布尔位置改走 ILIKE。回退只接受常量字符串及受支持的搜索子集，遇到可变常量会 `SetSkipPlanCache`，NULL 保持三值逻辑，标量评分位置仍保留原生浮点评分语义。
