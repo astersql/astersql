@@ -1,7 +1,10 @@
 // Copyright 2026 AsterSQL.
 
 use astersql_ddl_jobsubmit::Session as JobSession;
-use astersql_session::runtime::{CreateAnalyzeSession, system_session::SystemSessionPool};
+use astersql_session::runtime::{
+    CreateAnalyzeSession, CreateUnbootstrappedAnalyzeSessionForTest,
+    system_session::SystemSessionPool,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -115,11 +118,23 @@ fn crossks_align_system_session_transaction_sql_and_go_meta() {
 
 #[test]
 fn crossks_align_system_session_register_cancel_and_close() {
-    let (domain, _) = CreateAnalyzeSession().unwrap();
+    // Keep TTL scheduling out of this fixture so only the test borrows from the pool.
+    let (domain, _) = CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
     let pool = SystemSessionPool::new(Arc::clone(&domain));
     let cancelled = astersql_session_syssession::CancellationToken::default();
     cancelled.cancel();
     assert!(pool.acquire_with_cancellation(&cancelled).is_err());
+
+    let mut first_id = None;
+    for _ in 0..2 {
+        let session = pool.acquire().unwrap();
+        let id = session.session_id();
+        assert_eq!(id, *first_id.get_or_insert(id));
+        assert!(astersql_ddl_session::internal_session_ids().contains(&id));
+        drop(session);
+        assert!(!astersql_ddl_session::internal_session_ids().contains(&id));
+    }
+
     // Go's capacity is an idle cache: a sixth borrower must not wait for a slot.
     let sessions = (0..6).map(|_| pool.acquire().unwrap()).collect::<Vec<_>>();
     let ids = sessions
