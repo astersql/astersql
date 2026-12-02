@@ -21,6 +21,73 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use astersql_meta_model::{FKInfo, ast::CIStr};
+
+/// Maps each renamed table's pre-statement name to its final location by table ID.
+#[derive(Default)]
+pub struct RenameForeignKeyBindings {
+    original_by_id: BTreeMap<i64, (String, String)>,
+    final_by_original: BTreeMap<String, BTreeMap<String, (CIStr, CIStr)>>,
+}
+
+impl RenameForeignKeyBindings {
+    pub fn record(
+        &mut self,
+        table_id: i64,
+        old_schema: &str,
+        old_name: &str,
+        new_schema: &CIStr,
+        new_name: &CIStr,
+    ) {
+        let (schema, name) = self
+            .original_by_id
+            .entry(table_id)
+            .or_insert_with(|| (old_schema.to_owned(), old_name.to_owned()));
+        self.final_by_original
+            .entry(schema.clone())
+            .or_default()
+            .insert(name.clone(), (new_schema.clone(), new_name.clone()));
+    }
+
+    pub fn original_schema(&self, table_id: i64) -> Option<&str> {
+        self.original_by_id
+            .get(&table_id)
+            .map(|(schema, _)| schema.as_str())
+    }
+
+    /// Resolve each foreign key once against the names before the statement.
+    pub fn rewrite(
+        &self,
+        foreign_key: &mut FKInfo,
+        default_schema: &str,
+        exact_table_names: bool,
+    ) -> bool {
+        let referenced_schema = if foreign_key.RefSchema.L.is_empty() {
+            default_schema
+        } else {
+            &foreign_key.RefSchema.L
+        };
+        let referenced_table = if exact_table_names {
+            &foreign_key.RefTable.O
+        } else {
+            &foreign_key.RefTable.L
+        };
+        let Some((schema, table)) = self
+            .final_by_original
+            .get(referenced_schema)
+            .and_then(|names| names.get(referenced_table))
+        else {
+            return false;
+        };
+        if foreign_key.RefSchema == *schema && foreign_key.RefTable == *table {
+            return false;
+        }
+        foreign_key.RefSchema = schema.clone();
+        foreign_key.RefTable = table.clone();
+        true
+    }
+}
+
 /// 表在在线 DDL 中的 schema 可见性状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableState {

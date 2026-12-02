@@ -2,6 +2,8 @@
 
 ## 文件定位
 
+本文件提供内存表目录、表属性操作，以及真实 DDL 路径共用的重命名外键绑定映射。
+
 以 `TableError` 提供有限、可比较的错误分类，便于独立测试断言；它没有承载 Go 版本的错误码、堆栈包装、Job 状态或事务错误上下文。
 
 ## 核心职责
@@ -21,6 +23,7 @@
 - `TableCatalog`：`schemas` 是 `schema_id → lowercase(table name) → TableInfo`；`dropped` 是 `table_id → DroppedTable`。两字段均为私有，外部必须通过方法维护不变量。
 - 目录方法：`create_schema`、`drop_schema`、`schema_exists`、`table_names`、`insert`、`get`、`get_mut`、`drop_table_step`、`recover_table`、`truncate_table`。
 - 重命名方法：公开的 `rename_table`/`rename_table_checked`/`rename_tables`/`rename_tables_checked`，以及私有执行核心 `rename_table_inner`/`rename_tables_inner`。`RenameMode` 区分 `RENAME TABLE` 与 `ALTER TABLE ... RENAME` 的校验和错误优先级。
+- `RenameForeignKeyBindings` 按物理表 ID 保留原始库表名和最终位置。`rewrite` 对每条 `FKInfo` 按原引用名查找一次。
 - 独立属性函数：`rebase_auto_increment`、`rebase_auto_random`、`alter_auto_id_cache`、`alter_shard_row_id_bits`、`alter_comment`、`alter_charset_and_collation`、`set_tiflash_replica`、`update_tiflash_replica_status`、`update_table_version`、`alter_placement`、`alter_attributes`、`alter_cache`、`alter_affinity`、`alter_region_split_policy`、`table_physical_ids`。
 
 ## 执行流程
@@ -32,6 +35,8 @@
 5. 单表重命名：checked 入口先执行模式相关校验，再进入 `rename_table_inner`。执行核心从旧目录取出表，维护跨 schema 的 `auto_id_schema_id`，更新 schema/name/version，插入新目录，并扫描全部表修正匹配旧表名的外键引用。
 6. 批量重命名：`rename_tables` 先克隆整个目录，在克隆上校验并执行，全部成功后才以 `*self = staged` 提交，因此错误不会留下部分结果。内部先检查目标二元组不重复以及非源目标未被占用，再一次性取出所有源表，从而支持循环换名，最后逐表写回并修正外键。
 7. 属性更新：文件末尾函数均在传入的 `&mut TableInfo` 上同步执行。返回 `bool` 的函数用它表示值是否变化；返回 `Result<bool, TableError>` 的函数同时表达校验失败；`set_tiflash_replica` 用 `count == 0` 表示清除配置。
+
+真实执行路径在每次移动后记录对象 ID 与最终库表名，在整条语句的移动完成后重写外键。重写从语句前的父表名称出发，直接写入其最终库表名，覆盖子表一起移动、临时名复用和自引用。
 
 ## 数据与状态
 
@@ -45,11 +50,11 @@
 
 ## 依赖与调用关系
 
-- 直接依赖只有 `std::collections::{BTreeMap, BTreeSet}`；`pkg/ddl/Cargo.toml` 的大量 workspace 依赖没有被本文件直接导入。
+- 直接依赖包括 `std::collections::{BTreeMap, BTreeSet}` 和 `astersql_meta_model` 的 `FKInfo`、`CIStr`。
 - crate 装配边是 `pkg/ddl/lib.rs → pub mod table`，外部测试可通过 `astersql_ddl::table::*` 使用公开 API，例如 `pkg/ddl/tests/serial/serial_test.rs`。
 - 已核实的 Rust 调用者主要是测试：`pkg/ddl/table_test.rs`、`pkg/ddl/db_integration_test.rs`、`pkg/ddl/db_change_test.rs`、`pkg/ddl/db_rename_test.rs`、`pkg/ddl/attributes_sql_test.rs`、`pkg/ddl/table_rename_aster_unit_test.rs`、`pkg/ddl/table_split_test.rs`，以及 `pkg/ddl/tests/tiflash/ddl_tiflash_test.rs`。
 - 代表性内部调用边包括：`rename_table → rename_table_inner`、`rename_table_checked → get_mut/rename_table_inner`、`rename_tables → clone + rename_tables_inner`、`rename_tables_checked → schema_exists + rename_tables`、`truncate_table → get_mut`、`recover_table → GcController::disable_for_recovery/restore`。
-- RustCodeGraph 的文件节点确认 `pkg/ddl/table.rs` 有 65 个符号，但对关键符号执行 `callers`/`callees` 没有返回调用边；因此上述跨文件调用关系以定向 Rust 源码引用搜索核实，并明确不宣称存在未找到的生产调用。
+- `persistent_masking_actions::rename_tables` 和 `DdlMetadataService::rename_tables_with_sequence_xid` 均在自己的元数据事务中调用 `RenameForeignKeyBindings`。
 - Go 生产链的直接证据是 `pkg/ddl/job_worker.go:runOneJobStep`：它把 Drop/Truncate/Rename/Recover/Rebase/Shard/TiFlash/Placement/Cache/Affinity 等 Action 分派到 `pkg/ddl/table.go` 相应 handler。Rust 本文件没有 Job、owner、事务 meta mutator、schema diff 或 schema sync 接口。
 
 ## 错误处理与边界
@@ -77,6 +82,7 @@
 - `drop_table_step` 对应 `pkg/ddl/table.go:(*worker).onDropTableOrView` 的状态迁移意图，但 Rust 只保留 `Public → WriteOnly → DeleteOnly → None` 和 dropped 快照；Go 还通过 meta 事务、schema version、Job 状态、依赖约束和后续 GC 机制推进流程。
 - `recover_table` 对应 `(*worker).onRecoverTable` 的“GC safe point 允许后恢复元信息”核心约束；Go 使用恢复参数、meta mutator、placement/TTL 等外围协调，Rust 只处理一个内存 GC 开关和名称冲突。
 - 重命名方法对应 `(*worker).onRenameTable`、`(*worker).onRenameTables`、`checkAndRenameTables` 及 `adjustForeignKeyChildTableInfoAfterRenameTable`。Rust 保留循环批量换名、外键名称修正和 auto-ID schema 归属，但没有两次 schema version 更新、持久化事务和完整的 involving-schema 信息。
+- `RenameForeignKeyBindings` 对应 Go `adjustForeignKeyChildTableInfoAfterRenameTables` 中按表 ID 使用首个源名称和最终目标的规则。开启外键功能的生产调用方在发布 schema 版本前重写引用。
 - `rebase_auto_increment`/`rebase_auto_random` 对应 `onRebaseAutoIncrementIDType`、`onRebaseAutoRandomType`、`onRebaseAutoID`。Go 会操作真实 allocator；Rust 只更新字段。非 force 行为也不同：Go 可调整到下一全局 ID 并记录 warning，Rust 对不增长直接返回 `false`。
 - TiFlash 函数对应 `(*worker).onSetTableFlashReplica` 和 `onUpdateTiFlashReplicaStatus`。`pkg/ddl/table_test.rs` 的两个真实 Rust 单元测试专门确认历史最大 shard bits 不回退，以及非零副本数变更保留 availability；其余大量同文件测试函数是从 Go 迁移的占位说明，不能作为行为已实现的证据。
 - placement/attributes/cache/affinity 的 Rust 函数只修改 `TableInfo`。Go 的 `onAlterTablePlacement`、`onAlterTableAttributes`、`onAlterCacheTable`/`onAlterNoCacheTable`、`onAlterTableAffinity` 还会验证元数据并与 PD/label/affinity 资源交互。

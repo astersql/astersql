@@ -408,8 +408,32 @@ fn update_policy_names(
     Ok(())
 }
 
+fn rewrite_foreign_keys_after_rename(
+    meta: &mut TransactionMutator<'_>,
+    bindings: &crate::table::RenameForeignKeyBindings,
+) -> Result<Vec<(i64, i64)>, String> {
+    let mut affected = Vec::new();
+    for db in meta.list_databases()? {
+        for mut child in meta.list_tables(db.ID)? {
+            let mut changed = false;
+            for foreign_key in &mut child.ForeignKeys {
+                if foreign_key.Version >= astersql_meta_model::FKVersion1 {
+                    changed |= bindings.rewrite(foreign_key, "", false);
+                }
+            }
+            if changed {
+                meta.update_table(db.ID, &mut child)?;
+                affected.push((db.ID, child.ID));
+            }
+        }
+    }
+    Ok(affected)
+}
+
 pub fn rename_tables(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64, String> {
     use astersql_meta_model::group_2::{GetRenameTableArgs, GetRenameTablesArgs};
+    use std::collections::{BTreeMap, BTreeSet};
+
     let infos = if job.tp == 14 {
         let mut info = GetRenameTableArgs(job).map_err(|e| {
             job.state = JobState::Cancelled;
@@ -426,6 +450,12 @@ pub fn rename_tables(context: &mut dyn JobExecutionContext, job: &mut Job) -> Re
             .RenameTableInfos
     };
     let finishing = job.schema_state == SchemaState::Public;
+    let final_schema_by_id: BTreeMap<_, _> = infos
+        .iter()
+        .map(|info| (info.TableID, info.NewSchemaID))
+        .collect();
+    let mut bindings = crate::table::RenameForeignKeyBindings::default();
+    let foreign_keys_enabled = !finishing && astersql_sessionctx_vardef::EnableForeignKey.Load();
     let mut finished = Vec::new();
     let mut affected = Vec::new();
     for info in &infos {
@@ -438,12 +468,14 @@ pub fn rename_tables(context: &mut dyn JobExecutionContext, job: &mut Job) -> Re
         let mut old_table_name = String::new();
         context.with_transaction(&mut |txn| {
             let mut meta = TransactionMutator::new(txn);
-            let new_db = meta.get_database(info.NewSchemaID)?.ok_or_else(|| {
+            let new_schema_id = if finishing {
+                final_schema_by_id[&info.TableID]
+            } else {
+                info.NewSchemaID
+            };
+            let new_db = meta.get_database(new_schema_id)?.ok_or_else(|| {
                 job.state = JobState::Cancelled;
-                format!(
-                    "[schema:1049]Unknown database 'schema-ID: {}'",
-                    info.NewSchemaID
-                )
+                format!("[schema:1049]Unknown database 'schema-ID: {new_schema_id}'")
             })?;
             if !finishing
                 && meta
@@ -458,7 +490,7 @@ pub fn rename_tables(context: &mut dyn JobExecutionContext, job: &mut Job) -> Re
                 ));
             }
             let old_db = if finishing {
-                info.NewSchemaID
+                new_schema_id
             } else {
                 info.OldSchemaID
             };
@@ -501,28 +533,15 @@ pub fn rename_tables(context: &mut dyn JobExecutionContext, job: &mut Job) -> Re
                         .to_owned();
                 }
                 meta.create_table(info.NewSchemaID, &t)?;
-                if astersql_sessionctx_vardef::EnableForeignKey.Load()
-                    && old_table_name != info.NewTableName.L
-                {
-                    for db in meta.list_databases()? {
-                        for mut child in meta.list_tables(db.ID)? {
-                            let mut changed = false;
-                            for fk in &mut child.ForeignKeys {
-                                if fk.Version >= 1
-                                    && fk.RefSchema.L == info.OldSchemaName.L
-                                    && fk.RefTable.L == old_table_name
-                                {
-                                    fk.RefSchema = new_db.Name.clone();
-                                    fk.RefTable = t.Name.clone();
-                                    changed = true;
-                                }
-                            }
-                            if changed {
-                                meta.update_table(db.ID, &mut child)?;
-                                affected.push((db.ID, child.ID));
-                            }
-                        }
-                    }
+                bindings.record(
+                    t.ID,
+                    &info.OldSchemaName.L,
+                    &old_table_name,
+                    &new_db.Name,
+                    &t.Name,
+                );
+                if job.tp == 14 && foreign_keys_enabled {
+                    affected = rewrite_foreign_keys_after_rename(&mut meta, &bindings)?;
                 }
             }
             table = Some(t);
@@ -550,11 +569,57 @@ pub fn rename_tables(context: &mut dyn JobExecutionContext, job: &mut Job) -> Re
     }
     let mut version = 0;
     context.with_transaction(&mut |txn| {
-        version=TransactionMutator::new(txn).gen_schema_version()?;
-        let mut options:Vec<serde_json::Value>=infos.iter().skip(1).map(|i|serde_json::json!({"schema_id":i.NewSchemaID,"old_schema_id":if finishing{i.NewSchemaID}else{i.OldSchemaID},"table_id":i.TableID,"old_table_id":i.TableID})).collect();
-        options.extend(affected.iter().map(|(db,id)|serde_json::json!({"schema_id":db,"old_schema_id":db,"table_id":id,"old_table_id":id})));
-        let diff=serde_json::json!({"version":version,"type":job.tp,"schema_id":infos[0].NewSchemaID,"table_id":infos[0].TableID,"old_table_id":0,"old_schema_id":if finishing{infos[0].NewSchemaID}else{infos[0].OldSchemaID},"regenerate_schema_map":false,"affected_options":if job.tp==47 || !affected.is_empty(){serde_json::json!(options)}else{serde_json::Value::Null}});
-        txn.Set(astersql_meta::transaction_meta_string_key(format!("Diff:{version}").as_bytes()),serde_json::to_vec(&diff).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+        let mut meta = TransactionMutator::new(txn);
+        let first = &infos[0];
+        let mut published = BTreeSet::from([first.TableID]);
+        let schema_diff_entry = |info: &astersql_meta_model::group_2::RenameTableArgs| {
+            let final_schema = final_schema_by_id[&info.TableID];
+            let old_schema = if finishing {
+                final_schema
+            } else {
+                info.OldSchemaID
+            };
+            (old_schema, final_schema)
+        };
+        let mut options = Vec::new();
+        for info in &infos[1..] {
+            if published.insert(info.TableID) {
+                let (old_schema, final_schema) = schema_diff_entry(info);
+                options.push(serde_json::json!({
+                    "schema_id": final_schema, "old_schema_id": old_schema,
+                    "table_id": info.TableID, "old_table_id": info.TableID,
+                }));
+            }
+        }
+        if job.tp == 47 && foreign_keys_enabled {
+            affected = rewrite_foreign_keys_after_rename(&mut meta, &bindings)?;
+        }
+        for (database_id, table_id) in &affected {
+            if published.insert(*table_id) {
+                options.push(serde_json::json!({
+                    "schema_id": database_id, "old_schema_id": database_id,
+                    "table_id": table_id, "old_table_id": table_id,
+                }));
+            }
+        }
+        version = meta.gen_schema_version()?;
+        let (old_schema, final_schema) = schema_diff_entry(first);
+        let diff = serde_json::json!({
+            "version": version, "type": job.tp,
+            "schema_id": final_schema, "old_schema_id": old_schema,
+            "table_id": first.TableID, "old_table_id": 0,
+            "regenerate_schema_map": false,
+            "affected_options": if job.tp == 47 || !options.is_empty() {
+                serde_json::json!(options)
+            } else {
+                serde_json::Value::Null
+            },
+        });
+        txn.Set(
+            astersql_meta::transaction_meta_string_key(format!("Diff:{version}").as_bytes()),
+            serde_json::to_vec(&diff).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Vec::new())
     })?;
     job.schema_state = SchemaState::Public;

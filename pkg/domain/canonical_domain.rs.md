@@ -49,7 +49,9 @@
 
 读取主流程为 `Domain::load_info_schema/load_snapshot_info_schema` → trait 方法 → `KvInfoSchemaLoader::load_at`。当前加载先取 `CurrentVersion("global")`，快照加载使用调用方时间戳；两者都在对应 `GetSnapshot` 上执行 `read_catalog`。v1 路径由 `build_info_schema` 把数据库和表转换为 `infoSchema`，v2 路径先构造相同完整视图，再把 DB/Table 注入共享 `Data` 并以 catalog version 和 start TS 创建 `InfoSchemaV2`。`LoadedInfoSchema.timestamp` 保存的正是该 KV 版本号。
 
-典型操作还包含各自不变量：重命名先整体检查重复源/目标并沿 rename 链修正子表外键；截断重置表与分区物理 ID 和 auto-ID；删列重排 column offset、删除依赖索引并重算 index column offset；分区更新调用 `astersql-ddl::storage_class` 的规范化、校验和重建；物化视图日志在同一事务里同时写 purge-info 记录、基表反向链接和日志表。
+`rename_tables_with_sequence_xid` 在同一个目录事务内按 SQL 列表顺序验证并执行每次移动。`RenameForeignKeyBindings` 将各物理表 ID 的首个源库表名关联到最终目标。全部移动完成后，外键开启时按原始引用改写一次，再统一发布目录和 schema 版本。`DdlMetadataChange` 中每个改名对象保留起始和最终位置。
+
+其他操作也维护各自的不变量：截断重置表与分区物理 ID 和 auto-ID；删列重排 column offset、删除依赖索引并重算 index column offset；分区更新调用 `astersql-ddl::storage_class` 的规范化、校验和重建；物化视图日志在同一事务里同时写 purge-info 记录、基表反向链接和日志表。
 
 `exchange_partition` 在现有元数据写事务中交换分区/普通表物理 ID，随后调用 `astersql_ddl::partition::exchange_partition_max_ids`，再发布两张候选表。分区表 MaxColumnID/MaxIndexID 取两表最大值；普通表继承分区表原值；MaxForeignKeyID、MaxConstraintID 与保留的约束元数据不变。这是 Go `fef9c4a64ea969314dc3df03afde487489e3c2cd` 的必要局部接线，错误/提交/回滚边界沿用原事务，不新增分布式状态机。
 

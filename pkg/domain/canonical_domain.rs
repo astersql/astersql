@@ -1110,74 +1110,27 @@ impl DdlMetadataService {
         sequence_writer: Option<(i64, u32)>,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         self.mutate(store, move |catalog| {
-            let renames = renames
-                .into_iter()
-                .map(|(old_db, old_name, new_db, new_name)| {
-                    let db = old_db.to_ascii_lowercase();
-                    let key = if catalog.tables.contains_key(&(db.clone(), old_name.clone())) {
-                        old_name
-                    } else {
-                        old_name.to_ascii_lowercase()
-                    };
-                    (
-                        (db, key),
-                        (new_db.to_ascii_lowercase(), ast::NewCIStr(&new_name)),
-                    )
-                })
-                .collect::<Vec<_>>();
             if renames.is_empty() {
                 return Err(kv::errors::New("RENAME TABLE requires at least one table"));
             }
-            let mut sources = std::collections::BTreeSet::new();
-            let mut targets = std::collections::BTreeSet::new();
-            for (source, (database, table)) in &renames {
-                if !sources.insert(source.clone()) {
-                    return Err(kv::errors::New(format!(
-                        "table {}.{} is renamed more than once",
-                        source.0, source.1
-                    )));
-                }
-                let exact = catalog.tables.get(source).is_some_and(|t| t.ExactName);
-                let target = (
-                    database.clone(),
-                    if exact {
-                        table.O.clone()
-                    } else {
-                        table.L.clone()
-                    },
-                );
-                if !targets.insert(target.clone()) {
-                    return Err(kv::errors::New(format!(
-                        "duplicate RENAME TABLE target {}.{}",
-                        target.0, target.1
-                    )));
-                }
-                if !catalog.databases.contains_key(database) {
-                    return Err(kv::errors::New(format!("unknown database {database}")));
-                }
-            }
-            for target in &targets {
-                if catalog.tables.contains_key(target) && !sources.contains(target) {
-                    return Err(kv::errors::New(format!(
-                        "table {}.{} already exists",
-                        target.0, target.1
-                    )));
-                }
-            }
-            let reference_renames = renames
-                .iter()
-                .map(|(source, (database, table))| {
-                    (source.clone(), (database.clone(), table.clone()))
-                })
-                .collect::<BTreeMap<_, _>>();
+            let mut bindings = astersql_ddl::table::RenameForeignKeyBindings::default();
+            let mut final_locations = BTreeMap::new();
             let mut change = DdlMetadataChange::default();
-            for ((old_database, old_table), (new_database, new_name)) in renames {
-                let mut table = catalog
-                    .tables
-                    .remove(&(old_database.clone(), old_table.clone()))
-                    .ok_or_else(|| {
-                        kv::errors::New(format!("unknown table {old_database}.{old_table}"))
-                    })?;
+            for (old_database, old_table, new_database, new_name) in renames {
+                let old_database = old_database.to_ascii_lowercase();
+                let new_database = new_database.to_ascii_lowercase();
+                let new_name = ast::NewCIStr(&new_name);
+                let destination = catalog
+                    .databases
+                    .get(&new_database)
+                    .ok_or_else(|| kv::errors::New(format!("unknown database {new_database}")))?;
+                let mut source = (old_database, old_table);
+                if !catalog.tables.contains_key(&source) {
+                    source.1.make_ascii_lowercase();
+                }
+                let mut table = catalog.tables.remove(&source).ok_or_else(|| {
+                    kv::errors::New(format!("unknown table {}.{}", source.0, source.1))
+                })?;
                 let target = (
                     new_database.clone(),
                     if table.ExactName {
@@ -1186,13 +1139,22 @@ impl DdlMetadataService {
                         new_name.L.clone()
                     },
                 );
-                if catalog.tables.contains_key(&target) {
+                if let Some(occupant) = catalog.tables.get(&target) {
+                    if bindings.original_schema(occupant.ID).is_some() {
+                        return Err(kv::errors::New(format!(
+                            "duplicate RENAME TABLE target {}.{}",
+                            target.0, target.1
+                        )));
+                    }
                     return Err(kv::errors::New(format!(
                         "table {}.{} already exists",
                         target.0, target.1
                     )));
                 }
-                change.old_tables.push((old_database, table.clone()));
+                if bindings.original_schema(table.ID).is_none() {
+                    change.old_tables.push((source.0.clone(), table.clone()));
+                }
+                bindings.record(table.ID, &source.0, &source.1, &destination.Name, &new_name);
                 if let Some((sequence_id, xid)) = sequence_writer {
                     if table.ID != sequence_id || table.Sequence.is_none() {
                         return Err(kv::errors::New("sequence identity changed before RENAME"));
@@ -1202,11 +1164,7 @@ impl DdlMetadataService {
                     }
                 }
                 let old_database_id = table.DBID;
-                let new_database_id = catalog
-                    .databases
-                    .get(&new_database)
-                    .expect("destination database checked above")
-                    .ID;
+                let new_database_id = destination.ID;
                 if table.AutoIDSchemaID == 0 && new_database_id != old_database_id {
                     table.AutoIDSchemaID = old_database_id;
                 }
@@ -1229,35 +1187,26 @@ impl DdlMetadataService {
                 for constraint in &mut table.Constraints {
                     constraint.Table = table.Name.clone();
                 }
-                catalog.tables.insert(target, table.clone());
-                change.new_tables.push((new_database, table));
+                final_locations.insert(table.ID, target.clone());
+                catalog.tables.insert(target, table);
             }
-            // Go updates every child foreign key that refers to a renamed
-            // parent in the same metadata transaction.
-            for ((child_database, _), child) in &mut catalog.tables {
-                for foreign_key in &mut child.ForeignKeys {
-                    let mut reference = if foreign_key.RefSchema.L.is_empty() {
-                        (child_database.clone(), foreign_key.RefTable.L.clone())
-                    } else {
-                        (
-                            foreign_key.RefSchema.L.clone(),
-                            foreign_key.RefTable.L.clone(),
-                        )
-                    };
-                    let original = reference.clone();
-                    for _ in 0..reference_renames.len() {
-                        let Some((new_database, new_table)) = reference_renames.get(&reference)
-                        else {
-                            break;
-                        };
-                        reference = (new_database.clone(), new_table.L.clone());
-                    }
-                    if reference != original {
-                        foreign_key.RefSchema = ast::NewCIStr(&reference.0);
-                        foreign_key.RefTable = ast::NewCIStr(&reference.1);
+            if astersql_sessionctx_vardef::EnableForeignKey.Load() {
+                for ((child_database, _), child) in &mut catalog.tables {
+                    let default_schema =
+                        bindings.original_schema(child.ID).unwrap_or(child_database);
+                    for foreign_key in &mut child.ForeignKeys {
+                        bindings.rewrite(foreign_key, default_schema, child.ExactName);
                     }
                 }
             }
+            change.new_tables = change
+                .old_tables
+                .iter()
+                .map(|(_, table)| {
+                    let key = &final_locations[&table.ID];
+                    (key.0.clone(), catalog.tables[key].clone())
+                })
+                .collect();
             change.changed = true;
             Ok(change)
         })

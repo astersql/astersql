@@ -39,9 +39,9 @@
 `rename_tables` 的主流程如下：
 
 1. action 14 用 `GetRenameTableArgs` 形成单元素列表，其他路径用 `GetRenameTablesArgs`；`job.schema_state == Public` 表示元数据移动已完成，本次仅收尾。
-2. 对每个条目，在事务中检查目标库和名称冲突，从旧库 `drop_table_only`，按跨库情况维护 `AutoIDSchemaID`，改名后在新库创建表，并在启用外键时扫描和更新引用该表的 child table。
-3. 非收尾阶段在事务外更新 PD 标签和脱敏策略名称；全部条目处理后生成 schema version，直接写 `Diff:{version}`，将额外重命名条目和受影响外键表放入 `affected_options`。
-4. 把 job schema state 置为 `Public`；下一次进入收尾分支时调用单表或多表 `finish_*_job`。
+2. 对每个条目，在事务中检查目标库和名称冲突，从旧库 `drop_table_only`，按跨库情况维护 `AutoIDSchemaID`，改名后在新库创建表。按表 ID 记住原始名称和最终位置，每步继续更新 PD 标签和脱敏策略中的名称。
+3. 启用外键时扫描当前事务中的最终表元数据，将有效外键从原始父表名称一次更新到其最终库表名。单表在更新标签和策略前执行扫描，多表在完成全部移动后执行扫描。生成 schema version 并写 `Diff:{version}`，记录各改名对象的最终位置，以及独立更新的外键子表。
+4. 把 job schema state 置为 `Public`。下一步按表 ID 从最终 schema 读取完成元数据，并调用单表或多表 `finish_*_job`。
 
 `truncate_table` 的主流程如下：
 
@@ -94,8 +94,9 @@ DROP 的状态机把可见性变更分散到多个 worker step，最终 `None` �
 - Rust `read_policies` 对应 Go `queryMaskingPoliciesFromSysTable` 及其固定 SELECT；Rust显式验证字符串行，Go 交给 `maskingPolicyFromSysTableRow` 构造强类型 `MaskingPolicyInfo`。
 - Rust `update_policy_names` 对应 Go `updateMaskingPolicyNamesAfterRename`；两者按大小写不敏感名称判断跳过，并只更新库名、表名和更新时间。
 - Rust DROP/RENAME/TRUNCATE 的大流程分别对应 `table.go` 的 drop 收尾、`onRenameTable`/`onRenameTables`、truncate 流程。Rust还在同一文件中包含物化视图依赖、TTL、placement、TiFlash、affinity 等必要接线，不应把它误解为只维护 masking policy 的小工具。
+- `test_on_rename_tables_commit_3a02502` 从持久化分派入口验证多步改名、同名跨库移动、自引用以及 `Public` 后的作业收尾。
 
-Rust 仓库搜索未发现直接引用本模块或这些公开函数的同名独立测试；`pkg/ddl/masking_policy_test.rs` 测试的是内存 `MaskingPolicyStore`/表达式逻辑，不覆盖本文件的 durable worker 接线。
+`pkg/ddl/masking_policy_test.rs` 覆盖内存 `MaskingPolicyStore` 及表达式逻辑。持久化重命名的外键回归在 `pkg/ddl/table_test.rs`。
 
 ## 扩展指南
 

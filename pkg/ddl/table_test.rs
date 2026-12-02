@@ -78,6 +78,159 @@ fn changing_tiflash_replica_count_preserves_availability_like_go() {
     assert!(replica.available_partition_ids.contains(&11));
 }
 
+#[test]
+fn test_on_rename_tables_commit_3a02502() {
+    use astersql_kv::{Context, GetValue, Storage, Transaction};
+    use astersql_meta::{TransactionMutator, transaction_meta_string_key};
+    use astersql_meta_model::ast::NewCIStr;
+    use astersql_meta_model::group_2::ast::NewCIStr as JobName;
+    use astersql_meta_model::group_2::{RenameTableArgs, RenameTablesArgs};
+    use astersql_meta_model::group_3::{ACTION_RENAME_TABLES, Job, JobState, JobVersion};
+    use astersql_meta_model::{DBInfo, FKInfo, FKVersion1, SchemaState, TableInfo};
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+
+    struct RenameContext<'a>(&'a mut dyn Transaction);
+
+    impl crate::job_worker::JobExecutionContext for RenameContext<'_> {
+        fn query(&mut self, sql: &str, _: &str) -> Result<Vec<Vec<String>>, String> {
+            assert!(sql.starts_with("SELECT ") && sql.contains("mysql.tidb_masking_policy"));
+            Ok(Vec::new())
+        }
+
+        fn with_transaction(
+            &mut self,
+            operation: &mut dyn FnMut(&mut dyn Transaction) -> Result<Vec<u8>, String>,
+        ) -> Result<Vec<u8>, String> {
+            operation(self.0)
+        }
+
+        fn update_table_labels(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &TableInfo,
+            _: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+    let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+    let mut meta = TransactionMutator::new(txn.as_mut());
+    for (id, schema) in [(1, "test"), (2, "other")] {
+        meta.create_database(&DBInfo {
+            ID: id,
+            Name: NewCIStr(schema),
+            State: SchemaState::Public,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    for (id, name, parent) in [
+        (11, "p1", Some("p1")),
+        (12, "p2", None),
+        (13, "p3", None),
+        (14, "c1", Some("p1")),
+        (15, "c2", Some("p2")),
+    ] {
+        let foreign_keys = parent
+            .map(|parent| FKInfo {
+                Name: NewCIStr("fk"),
+                RefSchema: NewCIStr("test"),
+                RefTable: NewCIStr(parent),
+                State: SchemaState::Public,
+                Version: FKVersion1,
+                ..Default::default()
+            })
+            .into_iter()
+            .collect();
+        meta.create_table(
+            1,
+            &TableInfo {
+                ID: id,
+                Name: NewCIStr(name),
+                State: SchemaState::Public,
+                ForeignKeys: foreign_keys,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let infos = [
+        (11, 1, "p1", 1, "tmp"),
+        (12, 1, "p2", 1, "p1"),
+        (11, 1, "tmp", 2, "tmp"),
+        (11, 2, "tmp", 2, "p2_final"),
+        (13, 1, "p3", 1, "tmp"),
+        (14, 1, "c1", 1, "tmp_child"),
+        (14, 1, "tmp_child", 2, "c1_final"),
+    ];
+    let args = RenameTablesArgs {
+        RenameTableInfos: infos
+            .into_iter()
+            .map(
+                |(id, old_schema, old_name, new_schema, new_name)| RenameTableArgs {
+                    TableID: id,
+                    OldSchemaID: old_schema,
+                    OldSchemaName: JobName(if old_schema == 1 { "test" } else { "other" }),
+                    OldTableName: JobName(old_name),
+                    NewSchemaID: new_schema,
+                    NewTableName: JobName(new_name),
+                    ..Default::default()
+                },
+            )
+            .collect(),
+    };
+    let mut job = Job {
+        tp: ACTION_RENAME_TABLES,
+        version: JobVersion::V2,
+        state: JobState::Running,
+        raw_args: serde_json::to_vec(&args).unwrap(),
+        ..Default::default()
+    };
+    let version =
+        crate::persistent_actions::step(&mut RenameContext(txn.as_mut()), &mut job).unwrap();
+    assert_eq!(job.schema_state, SchemaState::Public);
+    assert!(version > 0);
+    txn.Commit(&Context::default()).unwrap();
+
+    let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+    let meta = TransactionMutator::new(txn.as_mut());
+    for (db, id, name, parent_db, parent_name) in [
+        (2, 11, "p2_final", "other", "p2_final"),
+        (2, 14, "c1_final", "other", "p2_final"),
+        (1, 15, "c2", "test", "p1"),
+    ] {
+        let table = meta.get_table(db, id).unwrap().unwrap();
+        assert_eq!(table.Name.L, name);
+        assert_eq!(table.ForeignKeys[0].RefSchema.L, parent_db, "{name}");
+        assert_eq!(table.ForeignKeys[0].RefTable.L, parent_name, "{name}");
+    }
+    let diff_key = transaction_meta_string_key(format!("Diff:{version}").as_bytes());
+    let bytes = GetValue(&Context::default(), txn.as_ref(), diff_key).unwrap();
+    let diff: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(diff["table_id"], 11);
+    assert_eq!(diff["old_schema_id"], 1);
+    assert_eq!(diff["schema_id"], 2);
+    let options = diff["affected_options"].as_array().unwrap();
+    let affected: Vec<_> = options
+        .iter()
+        .map(|entry| {
+            (
+                entry["table_id"].as_i64().unwrap(),
+                entry["schema_id"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(affected, vec![(12, 1), (13, 1), (14, 2), (15, 1)]);
+
+    crate::persistent_actions::step(&mut RenameContext(txn.as_mut()), &mut job).unwrap();
+    assert_eq!(job.state, JobState::Done);
+}
+
 // 表级 DDL 测试 helper 与用例占位（源自 Go `table_test.go`）。
 //
 // 本文件保留 create/drop/truncate/rename/lock/cache、视图、TTL、

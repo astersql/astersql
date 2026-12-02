@@ -173,6 +173,69 @@ fn create_table_foreign_key_parent_validation_honors_go_exceptions() {
     );
 }
 
+#[test]
+fn TestRenameTablesWithForeignKey() {
+    let (store, domain) = CreateMockStoreAndDomain();
+    let mut testkit = TestKit::new(store);
+    for sql in [
+        "set @@foreign_key_checks=1",
+        "use test",
+        "create table p1 (id int primary key)",
+        "create table p2 (id int primary key)",
+        "create table p3 (id int primary key)",
+        "create table c1 (id int primary key, pid int, index(pid), constraint fk_c1 foreign key(pid) references p1(id))",
+        "insert into p1 values (1)",
+        "insert into p3 values (3)",
+        "insert into c1 values (1, 1)",
+        "rename table p1 to tmp, p2 to p1, tmp to p2, p3 to tmp",
+    ] {
+        testkit.MustExec(sql, Vec::new());
+    }
+    testkit
+        .MustQuery(
+            "select referenced_table_name from information_schema.referential_constraints \
+             where constraint_schema = 'test' and constraint_name = 'fk_c1'",
+            Vec::new(),
+        )
+        .Check(vec![vec!["p2"]]);
+    testkit.MustContainErrMsg("insert into c1 values (3, 3)", ":1452]");
+    testkit.MustContainErrMsg("delete from p2 where id = 1", ":1451]");
+    testkit
+        .MustQuery("select * from c1", Vec::new())
+        .Check(vec![vec!["1", "1"]]);
+
+    testkit.MustExec(
+        "rename table p2 to tmp_parent, c1 to tmp_child, tmp_parent to p2_final, tmp_child to c1_final",
+        Vec::new(),
+    );
+    let child = domain.table_by_name("test", "c1_final").unwrap();
+    assert_eq!(child.ForeignKeys[0].RefSchema.L, "test");
+    assert_eq!(child.ForeignKeys[0].RefTable.L, "p2_final");
+    testkit.MustContainErrMsg("insert into c1_final values (3, 3)", ":1452]");
+    testkit.MustContainErrMsg("delete from p2_final where id = 1", ":1451]");
+
+    for sql in [
+        "create table self_ref (id int primary key, pid int, foreign key(pid) references self_ref(id))",
+        "insert into self_ref values (1, null), (2, 1)",
+        "rename table self_ref to self_tmp, self_tmp to self_final",
+    ] {
+        testkit.MustExec(sql, Vec::new());
+    }
+    let table = domain.table_by_name("test", "self_final").unwrap();
+    assert_eq!(table.ForeignKeys[0].RefSchema.L, "test");
+    assert_eq!(table.ForeignKeys[0].RefTable.L, "self_final");
+    testkit.MustContainErrMsg("delete from self_final where id = 1", ":1451]");
+
+    testkit.MustContainErrMsg(
+        "rename table p2_final to occupied, c1_final to occupied",
+        "duplicate RENAME TABLE target",
+    );
+    assert!(domain.table_by_name("test", "occupied").is_err());
+    assert!(domain.table_by_name("test", "p2_final").is_ok());
+    let child = domain.table_by_name("test", "c1_final").unwrap();
+    assert_eq!(child.ForeignKeys[0].RefTable.L, "p2_final");
+}
+
 /// 创建外键沿 SchemaState 推进，并校验最终元数据与重复名报错。
 #[test]
 fn foreign_key_metadata_actions_and_schema_states_are_preserved() {
