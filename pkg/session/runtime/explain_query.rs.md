@@ -30,6 +30,8 @@
 
 ## 执行流程
 
+关系查询 EXPLAIN 用完整 EXPLAIN SQL 查找绑定，由 bindinfo 的规范化入口提取子语句。命中并成功解析后，优化器使用绑定提示及其查询块编号，并记录本语句使用了绑定。
+
 ### 普通复杂关系 EXPLAIN
 
 1. `explain_optimized_relational_select` 清空本语句的标量子查询注册表，解析输入并要求恰好一个语句；若外层是 `ExplainStmt`，取出其子语句并要求为 `SelectStmt`。

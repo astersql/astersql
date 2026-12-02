@@ -551,6 +551,19 @@ pub fn indexIsAvailableByHints(
         .any(|n| index.name.eq_ignore_ascii_case(n))
         && (use_hints.is_empty() || use_hints.iter().any(|n| index.name.eq_ignore_ascii_case(n)))
 }
+
+/// Match a single-table point-plan hint against the resolved database and alias.
+pub fn index_hint_targets_point_table(
+    hint_table: &crate::ast::HintTable,
+    database: &str,
+    table_alias: &str,
+) -> bool {
+    hint_table.TableName.L.eq_ignore_ascii_case(table_alias)
+        && (hint_table.DBName.L.is_empty()
+            || hint_table.DBName.L == "*"
+            || hint_table.DBName.L.eq_ignore_ascii_case(database))
+}
+
 /// 校验快路径计划所需的表级权限。
 pub fn checkFastPlanPrivilege(
     privileges: &HashSet<(String, String, String)>,

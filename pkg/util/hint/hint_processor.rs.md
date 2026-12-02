@@ -46,7 +46,7 @@
 2. 强制结果恰好一条语句，否则返回 `bind_sql must be a single statement`。
 3. 对原 AST 执行 `CollectHint`，记录顶层 `NodeType`，再用 `NewQBHintHandler(None).Process` 生成和登记查询块信息。
 4. 逐块规范化 table hint。SELECT 块当前 offset 为 `index + 1`；UPDATE/DELETE 顶层减一。裸 `qb_name`（没有 tables）只参与命名而不进入结果，视图 hint 保留原状。
-5. 通过 `GetHintOffset` 和 `checkTableQBName` 校验引用；失败时返回包含恢复后 hint 文本的 unknown-query-block 错误。成功时用 `GenerateQBName` 写成规范名称，并给没有 DBName 的表补入参数 `db`。
+5. 通过 `GetHintOffset` 和 `checkTableQBName` 校验引用；失败时返回包含恢复后 hint 文本的 unknown-query-block 错误。成功时用 `GenerateQBName` 写成规范名称。未写库名的表通过 `resolveHintDBName` 在表级或 hint 级查询块中解析，使用参数 `db` 处理当前库和歧义。
 6. 返回规范化 `HintsSet`、查询块处理后的 AST，以及 `extractHintWarns` 筛出的至多一个相关警告。
 
 历史 binding 完整性检查先对 `hintStr` 做大小写敏感的 `"tiflash"` 子串检查；未命中时，`bindableChecker` 遍历支持的语句和 result-set 节点。发现子查询表达式或表集合达到三个元素后，保存固定原因并停止继续深入。

@@ -53,6 +53,210 @@ use astersql_util_hint::{
 
 use crate::main_test::HINT_INTEGRATION_TESTS;
 
+fn cross_database_hint_testkit() -> TestKit {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    for sql in [
+        "create database hintdb1",
+        "create table hintdb1.j (ns bigint, id bigint, primary key (ns, id) clustered)",
+        "create table hintdb1.c (oid bigint, hlc bigint, ns bigint, sjid bigint, primary key (oid, hlc) clustered, key ns_sjid (ns, sjid))",
+        "create table hintdb1.u (a int, b int, unique key ub (b))",
+        "create database hintdb2",
+        "create table hintdb1.t (a int, key ia1 (a))",
+        "create table hintdb2.t (a int, key ia2 (a))",
+    ] {
+        tk.MustExec(sql, vec![]);
+    }
+    tk
+}
+
+fn explain_hint_query(tk: &TestKit, sql: &str) -> Vec<String> {
+    tk.MustQuery(&format!("explain format = 'brief' {sql}"), vec![])
+        .Rows()
+        .into_iter()
+        .map(|row| row.join(" "))
+        .collect()
+}
+
+fn assert_hint_plan_operator(tk: &TestKit, sql: &str, operator: &str, expected: bool) {
+    let rows = explain_hint_query(tk, sql);
+    assert_eq!(
+        rows.iter().any(|row| row.contains(operator)),
+        expected,
+        "{sql}, expected {operator} presence {expected}: {rows:#?}"
+    );
+}
+
+fn assert_no_hint_warnings(tk: &TestKit) {
+    tk.MustQuery("show warnings", vec![])
+        .Check::<String>(vec![]);
+}
+
+fn set_hint_test_database(tk: &mut TestKit, database: &str) {
+    if database.is_empty() {
+        // Dropping the selected scratch database clears the current database.
+        tk.MustExec("create database hint_empty_db", vec![]);
+        tk.MustExec("use hint_empty_db", vec![]);
+        tk.MustExec("drop database hint_empty_db", vec![]);
+        tk.MustQuery("select database()", vec![])
+            .Check(vec![vec!["<nil>"]]);
+    } else {
+        tk.MustExec(&format!("use {database}"), vec![]);
+    }
+}
+
+#[test]
+fn TestHintTableNameWithoutDBName() {
+    let mut tk = cross_database_hint_testkit();
+    let join_sql = |hint: &str, alias: &str| {
+        let source_alias = if alias == "c" { "" } else { alias };
+        format!(
+            "select /*+ {hint} */ j.id, {alias}.oid from hintdb1.j left join hintdb1.c {source_alias} \
+             on {alias}.ns = j.ns and {alias}.sjid = j.id where j.ns = 1 and j.id in (1, 2)"
+        )
+    };
+    for current_db in ["test", ""] {
+        set_hint_test_database(&mut tk, current_db);
+        for (hint, alias, operator) in [
+            ("hash_join(c)", "c", "HashJoin"),
+            ("hash_join(x)", "x", "HashJoin"),
+            ("hash_join_build(c)", "c", "HashJoin"),
+            ("inl_join(c)", "c", "IndexJoin"),
+            ("merge_join(c)", "c", "MergeJoin"),
+            ("hash_join(hintdb1.c)", "c", "HashJoin"),
+        ] {
+            assert_hint_plan_operator(&tk, &join_sql(hint, alias), operator, true);
+            assert_no_hint_warnings(&tk);
+        }
+        let wrong_database = join_sql("merge_join(c) hash_join(test.c)", "c");
+        let rows = explain_hint_query(&tk, &wrong_database);
+        assert!(
+            rows.iter().any(|row| row.contains("MergeJoin")),
+            "{rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("HashJoin")),
+            "{rows:#?}"
+        );
+        tk.MustQuery("show warnings", vec![])
+            .CheckContain("There are no matching table names for (c)");
+    }
+}
+
+#[test]
+fn TestHintTableNameWithoutDBNameIndex() {
+    let mut tk = cross_database_hint_testkit();
+    for current_db in ["test", ""] {
+        set_hint_test_database(&mut tk, current_db);
+        for (sql, operator, expected) in [
+            (
+                "select /*+ use_index(c, ns_sjid) */ oid from hintdb1.c where ns = 1",
+                "ns_sjid",
+                true,
+            ),
+            (
+                "select /*+ use_index(x, primary) */ oid from hintdb1.c x where ns = 1",
+                "TableFullScan",
+                true,
+            ),
+            ("select * from hintdb1.u where b = 1", "Point_Get", true),
+            (
+                "select /*+ ignore_index(u, ub) */ * from hintdb1.u where b = 1",
+                "Point_Get",
+                false,
+            ),
+        ] {
+            assert_hint_plan_operator(&tk, sql, operator, expected);
+            assert_no_hint_warnings(&tk);
+        }
+        assert_hint_plan_operator(
+            &tk,
+            "select /*+ ignore_index(test.u, ub) */ * from hintdb1.u where b = 1",
+            "Point_Get",
+            true,
+        );
+    }
+}
+
+#[test]
+fn TestHintTableNameWithoutDBNameDuplicateTables() {
+    let mut tk = cross_database_hint_testkit();
+    let two_schemas = |hint: &str| {
+        format!("select /*+ {hint} */ * from hintdb1.t join hintdb2.t on hintdb1.t.a = hintdb2.t.a")
+    };
+    let assert_build_index = |tk: &TestKit, hint: &str, index: &str| {
+        let rows = explain_hint_query(tk, &two_schemas(hint));
+        let hash = rows
+            .iter()
+            .position(|row| row.contains("HashJoin"))
+            .unwrap_or_else(|| panic!("{hint}: {rows:#?}"));
+        let build = rows[hash + 1..]
+            .split(|row| row.contains("(Probe)"))
+            .next()
+            .unwrap();
+        assert!(build[0].contains("(Build)"), "{hint}: {rows:#?}");
+        assert!(
+            build.iter().any(|row| row.contains(index)),
+            "{hint}: {rows:#?}"
+        );
+    };
+    tk.MustExec("use hintdb1", vec![]);
+    assert_build_index(&tk, "hash_join_build(t)", "index:ia1(a)");
+    assert_no_hint_warnings(&tk);
+    assert_build_index(&tk, "hash_join_probe(t)", "index:ia2(a)");
+    assert_no_hint_warnings(&tk);
+    tk.MustExec("use test", vec![]);
+    explain_hint_query(&tk, &two_schemas("hash_join_build(t)"));
+    tk.MustQuery("show warnings", vec![])
+        .CheckContain("There are no matching table names for (t)");
+    assert_build_index(&tk, "hash_join_build(hintdb2.t)", "index:ia2(a)");
+    assert_no_hint_warnings(&tk);
+
+    for (current_db, index) in [("hintdb1", "ia1"), ("hintdb2", "ia2")] {
+        set_hint_test_database(&mut tk, current_db);
+        let rows = explain_hint_query(&tk, &two_schemas(&format!("use_index(t, {index})")));
+        for expected in ["index:ia1(a)", "index:ia2(a)"] {
+            assert!(rows.iter().any(|row| row.contains(expected)), "{rows:#?}");
+        }
+        assert_no_hint_warnings(&tk);
+    }
+    for current_db in ["test", ""] {
+        set_hint_test_database(&mut tk, current_db);
+        explain_hint_query(&tk, &two_schemas("use_index(t, ia1)"));
+        tk.MustQuery("show warnings", vec![])
+            .CheckContain("is inapplicable");
+        let aliased = "select /*+ use_index(x, ia1) use_index(y, ia2) */ * from hintdb1.t x join hintdb2.t y on x.a = y.a";
+        let rows = explain_hint_query(&tk, aliased);
+        for expected in ["index:ia1(a)", "index:ia2(a)"] {
+            assert!(rows.iter().any(|row| row.contains(expected)), "{rows:#?}");
+        }
+        assert_no_hint_warnings(&tk);
+    }
+}
+
+#[test]
+fn TestHintTableNameWithoutDBNameBinding() {
+    let mut tk = cross_database_hint_testkit();
+    tk.MustExec("use test", vec![]);
+    tk.MustExec(
+        "create table test.j (ns bigint, id bigint, primary key (ns, id) clustered)",
+        vec![],
+    );
+    let original = "select j.id, c.oid from j left join hintdb1.c on c.ns = j.ns and c.sjid = j.id where j.ns = 1 and j.id in (1, 2)";
+    let binding = original.replacen("select ", "select /*+ hash_join(c) */ ", 1);
+    tk.MustExec(
+        &format!("create global binding for {original} using {binding}"),
+        vec![],
+    );
+    assert_hint_plan_operator(&tk, original, "HashJoin", true);
+    assert_no_hint_warnings(&tk);
+    explain_hint_query(&tk, original);
+    tk.MustQuery("select @@last_plan_from_binding", vec![])
+        .Check(vec![vec!["ON"]]);
+    assert_no_hint_warnings(&tk);
+    tk.MustExec(&format!("drop global binding for {original}"), vec![]);
+}
+
 /// 记录 hint 处理过程中产生的 warning，供断言无歧义绑定。
 #[derive(Default)]
 struct RecordingWarnHandler {

@@ -867,98 +867,160 @@ impl PlanBuilder {
         )
     }
 
-    /// Resolve method hints against this join's visible table aliases.
+    /// Resolve join hints against each side's query-block table identities.
     pub(crate) fn joinHintPreferenceFor(
         &mut self,
         left: &dyn logicalop::LogicalPlan,
         right: &dyn logicalop::LogicalPlan,
-    ) -> (u64, bool) {
-        let (left_index, right_index) = self.joinHintSidePreference(left, right);
-        let Some(hints) = self.TableHints() else {
-            return (0, false);
-        };
-        fn matches_visible_table(plan: &dyn logicalop::LogicalPlan, table: &str) -> bool {
-            if let Some(source) = plan.as_any().downcast_ref::<logicalop::DataSource>() {
-                let visible = source
-                    .TableAsName
-                    .as_ref()
-                    .unwrap_or(&source.TableInfo.Name);
-                return visible.L == table;
-            }
-            plan.Children()
-                .iter()
-                .any(|child| matches_visible_table(child.as_ref(), table))
-        }
-        let both_match = |tables: &[hint::HintedTable]| {
-            tables
-                .iter()
-                .any(|table| matches_visible_table(left, &table.TblName.L))
-                && tables
-                    .iter()
-                    .any(|table| matches_visible_table(right, &table.TblName.L))
-        };
-        let mut prefer = 0;
-        if both_match(&hints.HashJoin) {
-            prefer |= 1;
-        }
-        if both_match(&hints.SortMergeJoin) {
-            prefer |= 1 << 1;
-        }
-        if left_index != 0 || right_index != 0 {
-            prefer |= 1 << 2;
-        }
-        if both_match(&hints.NoIndexJoin.INLJTables) {
-            prefer |= u64::from(hint::PreferNoIndexJoin);
-        }
-        if both_match(&hints.NoIndexJoin.INLHJTables) {
-            prefer |= u64::from(hint::PreferNoIndexHashJoin);
-        }
-        if both_match(&hints.NoIndexJoin.INLMJTables) {
-            prefer |= u64::from(hint::PreferNoIndexMergeJoin);
-        }
-        (
-            prefer,
-            hints.StraightJoinOrder || !hints.LeadingJoinOrder.is_empty(),
-        )
-    }
-
-    /// joinHintSidePreference：计划构建相关符号（对齐 Go 同名定义）。
-    pub(crate) fn joinHintSidePreference(
-        &mut self,
-        left: &dyn logicalop::LogicalPlan,
-        right: &dyn logicalop::LogicalPlan,
-    ) -> (u64, u64) {
+        query_block: i32,
+    ) -> (u64, bool, u64, u64) {
         let Some(hints) = self.tableHintInfo.last_mut() else {
-            return (0, 0);
+            return (0, false, 0, 0);
         };
-        fn matches_visible_table(plan: &dyn logicalop::LogicalPlan, table: &str) -> bool {
-            if let Some(source) = plan.as_any().downcast_ref::<logicalop::DataSource>() {
-                let visible = source
-                    .TableAsName
-                    .as_ref()
-                    .unwrap_or(&source.TableInfo.Name);
-                return visible.L == table;
-            }
-            plan.Children()
-                .iter()
-                .any(|child| matches_visible_table(child.as_ref(), table))
-        }
-        let mut left_match = false;
-        let mut right_match = false;
-        for hinted in hints
-            .IndexJoin
-            .INLJTables
-            .iter_mut()
-            .chain(&mut hints.IndexJoin.INLHJTables)
-            .chain(&mut hints.IndexJoin.INLMJTables)
+        let order = hints.StraightJoinOrder || !hints.LeadingJoinOrder.is_empty();
+        if [
+            &hints.HashJoin,
+            &hints.SortMergeJoin,
+            &hints.NoIndexJoin.INLJTables,
+            &hints.NoIndexJoin.INLHJTables,
+            &hints.NoIndexJoin.INLMJTables,
+            &hints.HJBuild,
+            &hints.HJProbe,
+            &hints.IndexJoin.INLJTables,
+            &hints.IndexJoin.INLHJTables,
+            &hints.IndexJoin.INLMJTables,
+        ]
+        .into_iter()
+        .all(Vec::is_empty)
         {
-            let matches_left = matches_visible_table(left, &hinted.TblName.L);
-            let matches_right = matches_visible_table(right, &hinted.TblName.L);
-            hinted.Matched |= matches_left || matches_right;
-            left_match |= matches_left;
-            right_match |= matches_right;
+            return (0, order, 0, 0);
         }
-        (u64::from(left_match) << 2, u64::from(right_match) << 2)
+        fn visible_tables(
+            plan: &dyn logicalop::LogicalPlan,
+            current_db: &crate::ast::CIStr,
+            query_block: i32,
+            tables: &mut Vec<hint::HintedTable>,
+        ) {
+            let names = &plan.OutputNames().0;
+            // Derived tables and CTE consumers expose their alias with no
+            // schema in OutputNames. Their inner sources are outside this scope.
+            if let Some(name) = names
+                .iter()
+                .flatten()
+                .find(|name| !name.TblName.L.is_empty())
+                && name.DBName.L.is_empty()
+                && names.iter().flatten().all(|other| {
+                    other.DBName.L.is_empty()
+                        && (other.TblName.L.is_empty() || other.TblName.L == name.TblName.L)
+                })
+            {
+                tables.push(hint::HintedTable {
+                    DBName: current_db.clone(),
+                    TblName: name.TblName.clone(),
+                    SelectOffset: query_block,
+                    ..Default::default()
+                });
+                return;
+            }
+            if let Some(source) = plan.as_any().downcast_ref::<logicalop::DataSource>() {
+                tables.push(hint::HintedTable {
+                    DBName: source.DBName.clone(),
+                    TblName: source
+                        .TableAsName
+                        .as_ref()
+                        .unwrap_or(&source.TableInfo.Name)
+                        .clone(),
+                    SelectOffset: source.QueryBlockOffset(),
+                    ..Default::default()
+                });
+                return;
+            }
+            for child in plan.Children() {
+                visible_tables(child.as_ref(), current_db, query_block, tables);
+            }
+        }
+        fn match_side(tables: &[hint::HintedTable], hints: &mut [hint::HintedTable]) -> bool {
+            let mut matched = false;
+            for target in hints {
+                let applies = tables.iter().any(|table| target.Match(table));
+                target.Matched |= applies;
+                matched |= applies;
+            }
+            matched
+        }
+        let mut left_tables = Vec::new();
+        let mut right_tables = Vec::new();
+        let current_db = crate::ast::NewCIStr(self.ctx.GetSessionVars().CurrentDB());
+        visible_tables(left, &current_db, query_block, &mut left_tables);
+        visible_tables(right, &current_db, query_block, &mut right_tables);
+
+        let mut prefer = 0;
+        for (tables, bit) in [
+            (&mut hints.HashJoin, 1),
+            (&mut hints.SortMergeJoin, 1 << 1),
+            (&mut hints.NoIndexJoin.INLJTables, hint::PreferNoIndexJoin),
+            (
+                &mut hints.NoIndexJoin.INLHJTables,
+                hint::PreferNoIndexHashJoin,
+            ),
+            (
+                &mut hints.NoIndexJoin.INLMJTables,
+                hint::PreferNoIndexMergeJoin,
+            ),
+        ] {
+            if match_side(&left_tables, tables) | match_side(&right_tables, tables) {
+                prefer |= u64::from(bit);
+            }
+        }
+        for (tables, left_bit, right_bit) in [
+            (
+                &mut hints.HJBuild,
+                hint::PreferLeftAsHJBuild,
+                hint::PreferRightAsHJBuild,
+            ),
+            (
+                &mut hints.HJProbe,
+                hint::PreferLeftAsHJProbe,
+                hint::PreferRightAsHJProbe,
+            ),
+        ] {
+            if match_side(&left_tables, tables) {
+                prefer |= u64::from(left_bit);
+            }
+            if match_side(&right_tables, tables) {
+                prefer |= u64::from(right_bit);
+            }
+        }
+        let mut left_index = 0;
+        let mut right_index = 0;
+        for (tables, left_bit, right_bit) in [
+            (
+                &mut hints.IndexJoin.INLJTables,
+                hint::PreferLeftAsINLJInner,
+                hint::PreferRightAsINLJInner,
+            ),
+            (
+                &mut hints.IndexJoin.INLHJTables,
+                hint::PreferLeftAsINLHJInner,
+                hint::PreferRightAsINLHJInner,
+            ),
+            (
+                &mut hints.IndexJoin.INLMJTables,
+                hint::PreferLeftAsINLMJInner,
+                hint::PreferRightAsINLMJInner,
+            ),
+        ] {
+            if match_side(&left_tables, tables) {
+                left_index = 1 << 2;
+                prefer |= u64::from(left_bit);
+            }
+            if match_side(&right_tables, tables) {
+                right_index = 1 << 2;
+                prefer |= u64::from(right_bit);
+            }
+        }
+        prefer |= left_index | right_index;
+        (prefer, order, left_index, right_index)
     }
 
     /// 为子查询准备 CTE 检查快照。

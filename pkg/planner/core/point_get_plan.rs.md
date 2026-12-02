@@ -71,6 +71,8 @@ Go 实现的 `subQueryChecker` 使用 `sync.Pool` 复用 visitor 并在归还前
 
 ## 与 Go 版本的对应关系
 
+单表点查按解析后的库名和有效表别名匹配注释式索引提示。省略库名或显式写 `*` 时，匹配该表所在的库；写出库名时按库名验证。SQL 的精简 EXPLAIN 使用同一匹配入口过滤候选索引，`FastQuery` 继续接收已按目标表筛选的索引列表。对应 Go 提交 `ae5be6915c7bfc1896cb0f02b9094b0a669e93a3`。
+
 但 Rust 文件是显著简化的移植层，差异至少包括：
 
 - Go `TryFastPlan` 接收 `PlanContext` 与解析/解析后 AST，负责 fix-control、稳定结果模式、PlanID 重置、`sql_select_limit`、MemDB、权限和语句类型分派；Rust 接收预构造 `FastQuery`、布尔权限结果和等待值。

@@ -35,6 +35,8 @@
 
 ## 执行流程
 
+根任务枚举 HashJoin 时使用逻辑连接已解析的 build/probe 偏好。内连接选指定的内侧，左和右外连接保留内外侧语义并按需要交换实际构建侧。两侧同时要求构建时沿用冲突告警和默认候选。匹配的 INL_JOIN 提示保留普通 IndexJoin，匹配的 MERGE_JOIN 提示使用现有 MergeJoin 候选并允许给子项补排序。
+
 完整应用中的主流程如下：
 
 1. `optimizer_runtime.rs::physical_optimize_without_post` 调用 `InstallFindBestTaskRouter(CanonicalFindBestTaskRouter)`。`OnceLock` 使安装幂等；随后 `ResetCanonicalTaskCache` 隔离本次优化。

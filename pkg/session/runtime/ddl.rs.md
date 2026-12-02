@@ -42,6 +42,8 @@
 
 ## 数据与状态
 
+删除当前库时同步清空运行时和规划器会话变量中的当前库。随后，查询块提示以当前库为空解析已限定库名的表。
+
 - 输入数据以 `astersql_parser_ast` 的 `CreateTableStmt`、`AlterTableStmt`、`DropTableStmt` 等 AST 为主；持久化形态是 `astersql_meta_model::TableInfo`、`ColumnInfo`、`IndexInfo`、`FKInfo`、`TTLInfo` 和 `PolicyRefInfo`。
 - `ConcreteSession.state` 使用 `RefCell` 管理会话状态：`current_warnings`、`databases`、`local_temporary_tables`、`local_temporary_auto_ids`、`foreign_key_checks`、`sql_require_primary_key`、`scatter_region`、snapshot database 可见性等。借用均限定在局部作用域，构造 metabuild context 后会显式 `drop(state)`，避免后续可变借用冲突。
 - `domain` 是共享 `Arc`，提供 catalog 查询、DDL 元数据写入、auto ID、region splitter、cross-keyspace 记录和 privilege handle。`runtime_domain_id` 或 `Arc::as_ptr` 被用作进程内兼容 map 的隔离键。

@@ -456,3 +456,73 @@ fn port_e2f259adf7_table_qb_overrides_hint_qb_and_database_defaults() {
     assert_eq!(plan.TiFlashLMFilters[0].DBName.O, "Sales");
     assert_eq!(plan.TiFlashLMFilters[0].TblName.O, "T");
 }
+
+#[test]
+fn test_parse_plan_hints_commit_ae5be69() {
+    let mut parser = parser::Parser::default();
+    let sql = "select /*+ hash_join(t) use_index(t, ia) no_index_lookup_pushdown(t) \
+               use_index_merge(t, ia) tiflash_lm_filter(t, a) */ * from db1.t join db2.t on db1.t.a = db2.t.a";
+    for (sql, current_db, expected_db) in [
+        (sql, "Db2", "Db2"),
+        (sql, "test", "test"),
+        (sql, "", ""),
+        (
+            "select /*+ hash_join(x) use_index(x, ia) no_index_lookup_pushdown(x) \
+             use_index_merge(x, ia) tiflash_lm_filter(x, a) */ * from Db1.t x, db2.t",
+            "",
+            "Db1",
+        ),
+        (
+            "select /*+ hash_join(x) use_index(x, ia) no_index_lookup_pushdown(x) \
+             use_index_merge(x, ia) tiflash_lm_filter(x, a) */ * from Db1.t x, Db1.s x",
+            "test",
+            "Db1",
+        ),
+        (
+            "select /*+ hash_join(x) use_index(x, ia) no_index_lookup_pushdown(x) \
+             use_index_merge(x, ia) tiflash_lm_filter(x, a) */ * from Db1.t x, (select 1) x",
+            "test",
+            "test",
+        ),
+    ] {
+        let statement = parser.ParseOneStmt(sql, "", "").unwrap();
+        let mut processor = NewQBHintHandler(None);
+        let statement = processor.Process(statement);
+        let select = statement
+            .as_any()
+            .downcast_ref::<ast::SelectStmt>()
+            .unwrap();
+        let mut warnings = Warnings::default();
+        let (plan, _) = ParsePlanHints(
+            select.TableHints.clone(),
+            select.QueryBlockOffset as i32,
+            current_db.into(),
+            &mut processor,
+            false,
+            false,
+            false,
+            true,
+            &mut warnings,
+        )
+        .unwrap();
+        for db in [
+            &plan.HashJoin[0].DBName,
+            &plan.IndexHintList[0].DBName,
+            &plan.NoIndexLookUpPushDown[0].DBName,
+            &plan.IndexMergeHintList[0].DBName,
+            &plan.TiFlashLMFilters[0].DBName,
+        ] {
+            assert_eq!(db.O, expected_db, "{sql}, current database {current_db:?}");
+        }
+        assert!(warnings.text.is_empty(), "{sql}: {:?}", warnings.text);
+    }
+
+    let sql = "select /*+ qb_name(q_outer) use_index(@q_outer x@q_inner, ia) \
+               hash_join(db3.x) */ * from db1.t x, \
+               (select /*+ qb_name(q_inner) */ * from db2.t x) q";
+    let (binding, _, warnings) = ParseHintsSet(&mut parser, sql, "", "", "test").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let normalized = binding.Restore().unwrap();
+    assert!(normalized.contains("`db2`.`x`"), "{normalized}");
+    assert!(normalized.contains("`db3`.`x`"), "{normalized}");
+}

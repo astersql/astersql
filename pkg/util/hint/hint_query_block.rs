@@ -47,6 +47,43 @@ pub struct QBHintHandler {
     pub warnHandler: Option<Box<dyn hintWarnHandler>>,
     /// 已遍历到的 SELECT 语句计数（即最大 offset）。
     pub selectStmtOffset: i32,
+    blockTables: HashMap<i32, Vec<BlockTable>>,
+}
+
+/// An AST table reference, named by its alias when present.
+struct BlockTable {
+    database: ast::CIStr,
+    name: ast::CIStr,
+}
+
+fn collectBlockTables(join: &ast::Join, tables: &mut Vec<BlockTable>) {
+    for source in [join.Left.as_deref(), join.Right.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        match source {
+            ast::ResultSetNode::Join(join) => collectBlockTables(join, tables),
+            ast::ResultSetNode::TableSource(source) => {
+                let (database, table) =
+                    if source.QuerySource.is_some() || source.FunctionSource.is_some() {
+                        (ast::CIStr::default(), &source.AsName)
+                    } else {
+                        (source.Source.Schema.clone(), &source.Source.Name)
+                    };
+                let name = if source.AsName.L.is_empty() {
+                    table
+                } else {
+                    &source.AsName
+                };
+                if !name.L.is_empty() {
+                    tables.push(BlockTable {
+                        database,
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 struct processExprQueries<'a> {
@@ -137,9 +174,7 @@ impl QBHintHandler {
             if let Some(with) = stmt.With.as_mut() {
                 self.processWith(&mut with.borrow_mut());
             }
-            if let Some(tables) = stmt.TableRefs.as_mut() {
-                self.processJoin(&mut tables.TableRefs);
-            }
+            self.processQueryBlockTables(0, stmt.TableRefs.as_mut());
             for assignment in &mut stmt.List {
                 self.processExpr(&mut assignment.Expr);
             }
@@ -159,9 +194,7 @@ impl QBHintHandler {
             if let Some(with) = stmt.With.as_mut() {
                 self.processWith(&mut with.borrow_mut());
             }
-            if let Some(tables) = stmt.TableRefs.as_mut() {
-                self.processJoin(&mut tables.TableRefs);
-            }
+            self.processQueryBlockTables(0, stmt.TableRefs.as_mut());
             if let Some(where_expr) = stmt.Where.as_mut() {
                 self.processExpr(where_expr);
             }
@@ -184,9 +217,7 @@ impl QBHintHandler {
                 self.processWith(&mut with.borrow_mut());
             }
             self.processFieldList(&mut stmt.Fields);
-            if let Some(tables) = stmt.From.as_mut() {
-                self.processJoin(&mut tables.TableRefs);
-            }
+            self.processQueryBlockTables(stmt.QueryBlockOffset as i32, stmt.From.as_mut());
             if let Some(where_expr) = stmt.Where.as_mut() {
                 self.processExpr(where_expr);
             }
@@ -217,9 +248,7 @@ impl QBHintHandler {
             let mut stmt = node.into_any().downcast::<ast::InsertStmt>().unwrap();
             // INSERT ... SELECT 先处理 SELECT，随后按 Go Accept 顺序处理其余表达式。
             stmt.Select = stmt.Select.take().map(|select| self.Process(select));
-            if let Some(table) = stmt.Table.as_mut() {
-                self.processJoin(&mut table.TableRefs);
-            }
+            self.processQueryBlockTables(0, stmt.Table.as_mut());
             for row in &mut stmt.Lists {
                 for value in row {
                     self.processExpr(value);
@@ -257,6 +286,73 @@ impl QBHintHandler {
             return stmt;
         }
         node
+    }
+
+    fn processQueryBlockTables(&mut self, offset: i32, tables: Option<&mut ast::TableRefsClause>) {
+        if let Some(tables) = tables {
+            let mut block_tables = Vec::new();
+            collectBlockTables(&tables.TableRefs, &mut block_tables);
+            self.blockTables.insert(offset, block_tables);
+            self.processJoin(&mut tables.TableRefs);
+        } else {
+            self.blockTables.remove(&offset);
+        }
+    }
+
+    /// Supply the current block for planner entry points using a borrowed AST.
+    /// The temporary entry is scoped because unnumbered SELECTs share offset 0.
+    pub fn WithSelectTableScope<R>(
+        &mut self,
+        select: &ast::SelectStmt,
+        parse: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if !select
+            .TableHints
+            .iter()
+            .flat_map(|hint| &hint.Tables)
+            .any(|table| table.DBName.L.is_empty())
+        {
+            return parse(self);
+        }
+        let mut tables = Vec::new();
+        if let Some(from) = &select.From {
+            collectBlockTables(&from.TableRefs, &mut tables);
+        }
+        let offset = select.QueryBlockOffset as i32;
+        let previous = self.blockTables.insert(offset, tables);
+        let result = parse(self);
+        if let Some(previous) = previous {
+            self.blockTables.insert(offset, previous);
+        } else {
+            self.blockTables.remove(&offset);
+        }
+        result
+    }
+
+    /// Resolve an unqualified hint to the current database or a unique foreign
+    /// database. Multiple foreign databases leave the name ambiguous.
+    pub(crate) fn resolveHintDBName(
+        &self,
+        offset: i32,
+        table_name: &ast::CIStr,
+        current_db: &str,
+    ) -> ast::CIStr {
+        let current = ast::NewCIStr(current_db);
+        let mut resolved: Option<&ast::CIStr> = None;
+        for table in self.blockTables.get(&offset).into_iter().flatten() {
+            if table.name.L != table_name.L {
+                continue;
+            }
+            let database = &table.database;
+            if database.L.is_empty()
+                || database.L == current.L
+                || resolved.is_some_and(|other| other.L != database.L)
+            {
+                return current;
+            }
+            resolved = Some(database);
+        }
+        resolved.cloned().unwrap_or(current)
     }
 
     fn processExpr(&mut self, expr: &mut ast::ExprNode) {

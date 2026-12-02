@@ -1223,21 +1223,26 @@ fn build_select_runtime(
     let query_block = select.QueryBlockOffset as i32;
     let mut warnings = RuntimeHintWarnings::default();
     let subquery_context = builder.subQueryCtx;
-    let (plan_hints, hint_flags) = hint::ParsePlanHints(
-        select.TableHints.clone(),
-        query_block,
-        builder.ctx.GetSessionVars().CurrentDB(),
-        builder.plan_hint_processor(),
-        select
-            .From
-            .as_ref()
-            .is_some_and(|from| from.TableRefs.StraightJoin),
-        subquery_context != crate::expression_rewriter::notHandlingSubquery,
-        subquery_context == crate::expression_rewriter::handlingExistsSubquery,
-        subquery_context == crate::expression_rewriter::notHandlingSubquery,
-        &mut warnings,
-    )
-    .map_err(|error| expression::errors::New(error.to_string()))?;
+    let current_db = builder.ctx.GetSessionVars().CurrentDB();
+    let (plan_hints, hint_flags) = builder
+        .plan_hint_processor()
+        .WithSelectTableScope(select, |hint_processor| {
+            hint::ParsePlanHints(
+                select.TableHints.clone(),
+                query_block,
+                current_db,
+                hint_processor,
+                select
+                    .From
+                    .as_ref()
+                    .is_some_and(|from| from.TableRefs.StraightJoin),
+                subquery_context != crate::expression_rewriter::notHandlingSubquery,
+                subquery_context == crate::expression_rewriter::handlingExistsSubquery,
+                subquery_context == crate::expression_rewriter::notHandlingSubquery,
+                &mut warnings,
+            )
+        })
+        .map_err(|error| expression::errors::New(error.to_string()))?;
     for warning in warnings.0 {
         set_hint_warning_once(builder, warning);
     }
@@ -4241,43 +4246,12 @@ fn build_join_runtime(
     logical_join.SetSchema(schema);
     logical_join.SetOutputNames(names);
     logical_join.SetChildren(vec![left, right]);
-    let (mut prefer, order) = builder.joinHintPreferenceFor(
+    let (prefer, order, left_prefer, right_prefer) = builder.joinHintPreferenceFor(
         logical_join.Children()[0].as_ref(),
         logical_join.Children()[1].as_ref(),
+        query_block,
     );
     if join_type == base::JoinType::FullOuterJoin {
-        fn hinted_tables(plan: &dyn logicalop::LogicalPlan) -> Vec<hint::HintedTable> {
-            if let Some(source) = plan.as_any().downcast_ref::<logicalop::DataSource>() {
-                return vec![hint::HintedTable {
-                    DBName: source.DBName.clone(),
-                    TblName: source
-                        .TableAsName
-                        .as_ref()
-                        .unwrap_or(&source.TableInfo.Name)
-                        .clone(),
-                    SelectOffset: source.QueryBlockOffset(),
-                    ..Default::default()
-                }];
-            }
-            plan.Children()
-                .iter()
-                .flat_map(|child| hinted_tables(child.as_ref()))
-                .collect()
-        }
-        if let Some(hints) = builder.tableHintInfo.last_mut() {
-            for (side, build_bit, probe_bit) in [
-                (0, hint::PreferLeftAsHJBuild, hint::PreferLeftAsHJProbe),
-                (1, hint::PreferRightAsHJBuild, hint::PreferRightAsHJProbe),
-            ] {
-                let tables = hinted_tables(logical_join.Children()[side].as_ref());
-                if hints.IfPreferHJBuild(tables.clone()) {
-                    prefer |= u64::from(build_bit);
-                }
-                if hints.IfPreferHJProbe(tables) {
-                    prefer |= u64::from(probe_bit);
-                }
-            }
-        }
         for (bit, name) in [(1 << 1, "MERGE_JOIN"), (1 << 2, "INL_JOIN")] {
             if prefer & bit != 0 {
                 builder.ctx.GetSessionVars().StmtCtx.AppendWarning(
@@ -4296,21 +4270,26 @@ fn build_join_runtime(
         },
         order,
     );
-    if join_type == base::JoinType::FullOuterJoin {
-        // The shared algorithm-hint setter accepts only method bits. Preserve
-        // full-join build/probe preferences for the canonical hash enumerator.
+    // The shared setter keeps method bits only. Pass build/probe preferences
+    // separately so they can select the physical candidate by join side.
+    logical_join.PreferJoinType |= prefer
+        & u64::from(
+            hint::PreferLeftAsHJBuild
+                | hint::PreferRightAsHJBuild
+                | hint::PreferLeftAsHJProbe
+                | hint::PreferRightAsHJProbe,
+        );
+    if join_type != base::JoinType::FullOuterJoin {
         logical_join.PreferJoinType |= prefer
             & u64::from(
-                hint::PreferLeftAsHJBuild
-                    | hint::PreferRightAsHJBuild
-                    | hint::PreferLeftAsHJProbe
-                    | hint::PreferRightAsHJProbe,
+                hint::PreferLeftAsINLJInner
+                    | hint::PreferRightAsINLJInner
+                    | hint::PreferLeftAsINLHJInner
+                    | hint::PreferRightAsINLHJInner
+                    | hint::PreferLeftAsINLMJInner
+                    | hint::PreferRightAsINLMJInner,
             );
     }
-    let (left_prefer, right_prefer) = builder.joinHintSidePreference(
-        logical_join.Children()[0].as_ref(),
-        logical_join.Children()[1].as_ref(),
-    );
     logical_join.LeftPreferJoinType = left_prefer;
     logical_join.RightPreferJoinType = right_prefer;
 
@@ -5058,7 +5037,7 @@ fn build_table_source_runtime(
 
 /// 安装已声明索引路径。
 fn install_declared_index_paths(
-    builder: &PlanBuilder,
+    builder: &mut PlanBuilder,
     table_source: &crate::ast::TableSource,
     source: &mut logicalop::DataSource,
 ) {
@@ -5070,11 +5049,13 @@ fn install_declared_index_paths(
     // Pruning runs after building: preserve explicit merge indexes even when
     // they provide no marginal coverage beyond the clustered-key prefix.
     source.IndexMergeHints = builder
-        .TableHints()
+        .tableHintInfo
+        .last_mut()
         .into_iter()
-        .flat_map(|hints| hints.IndexMergeHintList.iter())
+        .flat_map(|hints| hints.IndexMergeHintList.iter_mut())
         .filter(|hint| hint.Match(source.DBName.clone(), effective_name.clone()))
         .map(|hint| {
+            hint.Matched = true;
             hint.IndexHint
                 .as_ref()
                 .map(|index| index.IndexNames.iter().map(|name| name.O.clone()).collect())
@@ -5082,11 +5063,15 @@ fn install_declared_index_paths(
         })
         .collect();
     let matching_hints = builder
-        .TableHints()
+        .tableHintInfo
+        .last_mut()
         .into_iter()
-        .flat_map(|hints| hints.IndexHintList.iter())
+        .flat_map(|hints| hints.IndexHintList.iter_mut())
         .filter(|hint| hint.Match(source.DBName.clone(), effective_name.clone()))
-        .filter_map(|hint| hint.IndexHint.as_ref())
+        .filter_map(|hint| {
+            hint.Matched = true;
+            hint.IndexHint.as_ref()
+        })
         .chain(table_source.Source.IndexHints.iter())
         .collect::<Vec<_>>();
     let force_names = matching_hints

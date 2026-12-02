@@ -2068,6 +2068,7 @@ impl ConcreteSession {
         state.databases.remove(&name);
         if state.current_database.eq_ignore_ascii_case(&name) {
             state.current_database.clear();
+            self.session_vars.SetCurrentDB("");
         }
         drop(state);
         let result = Ok(());

@@ -1122,7 +1122,7 @@ pub fn BindHint(statement: Box<dyn ast::Node>, hintsSet: HintsSet) -> Box<dyn as
     bindNode(statement, &mut processor)
 }
 
-/// 解析 SQL 并收集 hint：规范化 QB 名、补全缺省库名，返回 hint 集、处理后 AST 与警告。
+/// 解析 SQL 并收集 hint：规范化 QB 名、按查询块解析缺省库名，返回 hint 集、处理后 AST 与警告。
 pub fn ParseHintsSet(
     parserState: &mut parser::Parser,
     sql: &str,
@@ -1145,7 +1145,7 @@ pub fn ParseHintsSet(
     let mut handler = NewQBHintHandler(None);
     let statement = handler.Process(statement);
 
-    // 按查询块规范化：解析 qb_name、校验 offset、为表补默认数据库名。
+    // 按查询块规范化：解析 qb_name、校验 offset、解析未限定库名的表。
     for (index, blockHints) in hintsSet.tableHints.iter_mut().enumerate() {
         let mut currentOffset = index as i32 + 1;
         // DELETE/UPDATE 顶层 offset 从 0 起，相对 SELECT 需减一。
@@ -1174,7 +1174,8 @@ pub fn ParseHintsSet(
             hint.QBName = GenerateQBName(topNodeType, offset)?;
             for table in &mut hint.Tables {
                 if table.DBName.O.is_empty() {
-                    table.DBName = ast::NewCIStr(db);
+                    let table_offset = handler.GetHintOffset(&table.QBName, offset);
+                    table.DBName = handler.resolveHintDBName(table_offset, &table.TableName, db);
                 }
             }
             normalized.push(hint);

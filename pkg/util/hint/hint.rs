@@ -1087,6 +1087,21 @@ pub fn ParsePlanHints(
             _ => {}
         }
 
+        let first_table_scope = || {
+            let table = &hint.Tables[0];
+            let qb = if table.QBName.L.is_empty() {
+                &hint.QBName
+            } else {
+                &table.QBName
+            };
+            let offset = hintProcessor.GetHintOffset(qb, currentLevel);
+            let database = if table.DBName.L.is_empty() {
+                hintProcessor.resolveHintDBName(offset, &table.TableName, &currentDB)
+            } else {
+                table.DBName.clone()
+            };
+            (database, offset)
+        };
         match hint.HintName.L.as_str() {
             TiDBMergeJoin | HintSMJ => {
                 p.SortMergeJoin.extend(tableNames2HintTableInfo(
@@ -1239,10 +1254,7 @@ pub fn ParsePlanHints(
                     );
                     continue;
                 }
-                let mut dbName = hint.Tables[0].DBName.clone();
-                if dbName.L.is_empty() {
-                    dbName = ast::NewCIStr(&currentDB);
-                }
+                let (dbName, _) = first_table_scope();
                 p.NoIndexLookUpPushDown.push(HintedTable {
                     DBName: dbName,
                     TblName: hint.Tables[0].TableName.clone(),
@@ -1255,10 +1267,7 @@ pub fn ParsePlanHints(
             | HintOrderIndex
             | HintNoOrderIndex
             | HintIndexLookUpPushDown => {
-                let mut dbName = hint.Tables[0].DBName.clone();
-                if dbName.L.is_empty() {
-                    dbName = ast::NewCIStr(&currentDB);
-                }
+                let (dbName, _) = first_table_scope();
                 let mut hintType = ast::HintUse;
                 let mut pushDownLookUp = false;
                 match hint.HintName.L.as_str() {
@@ -1297,11 +1306,10 @@ pub fn ParsePlanHints(
                     continue;
                 }
                 let table = &hint.Tables[0];
-                let db = if table.DBName.L.is_empty() { ast::NewCIStr(&currentDB) } else { table.DBName.clone() };
-                let qb = if table.QBName.L.is_empty() { &hint.QBName } else { &table.QBName };
+                let (db, offset) = first_table_scope();
                 p.TiFlashLMFilters.push(HintedColumn {
                     DBName: db, TblName: table.TableName.clone(),
-                    SelectOffset: hintProcessor.GetHintOffset(qb, currentLevel),
+                    SelectOffset: offset,
                     Columns: hint.Indexes.clone(), Matched: false,
                 });
             }
@@ -1325,10 +1333,7 @@ pub fn ParsePlanHints(
                 _ => {}
             },
             HintIndexMerge => {
-                let mut dbName = hint.Tables[0].DBName.clone();
-                if dbName.L.is_empty() {
-                    dbName = ast::NewCIStr(&currentDB);
-                }
+                let (dbName, _) = first_table_scope();
                 p.IndexMergeHintList.push(HintedIndex {
                     DBName: dbName,
                     TblName: hint.Tables[0].TableName.clone(),
@@ -1425,8 +1430,7 @@ pub fn RemoveDuplicatedHints(hints: Vec<ast::TableOptimizerHint>) -> Vec<ast::Ta
 }
 
 // tableNames2HintTableInfo converts table names to HintedTable.
-// tableNames2HintTableInfo 补默认库名、计算 query block offset，并拒绝不支持分区的 join hint。
-/// 表名转 HintedTable：补默认库、算 offset，拒绝不支持分区的 join hint。
+/// Convert names in their query blocks and reject partitions on unsupported join hints.
 pub fn tableNames2HintTableInfo(
     currentDB: &str,
     hintName: &str,
@@ -1439,7 +1443,6 @@ pub fn tableNames2HintTableInfo(
         return Vec::new();
     }
     let mut hintTableInfos = Vec::with_capacity(hintTables.len());
-    let defaultDBName = ast::NewCIStr(currentDB);
     let mut isInapplicable = false;
     for hintTable in hintTables {
         let mut tableInfo = HintedTable {
@@ -1450,7 +1453,8 @@ pub fn tableNames2HintTableInfo(
             ..Default::default()
         };
         if tableInfo.DBName.L.is_empty() {
-            tableInfo.DBName = defaultDBName.clone();
+            tableInfo.DBName =
+                p.resolveHintDBName(tableInfo.SelectOffset, &tableInfo.TblName, currentDB);
         }
         match hintName {
             TiDBMergeJoin

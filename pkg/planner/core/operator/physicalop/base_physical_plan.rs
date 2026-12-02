@@ -10230,6 +10230,7 @@ pub fn ExhaustPhysicalPlans(
         let join_data_sources = data_source_count(join);
         // 偏好 IndexJoin 或两侧皆假设索引时构造 PhysicalIndexJoin。
         let prefer_index_join = join.PreferJoinType & (1 << 2) != 0;
+        let prefer_plain_index_join = join.PreferJoinType & ((1 << 15) | (1 << 16)) != 0;
         let mut deferred_index_join: Option<Box<dyn PhysicalPlan>> = None;
         if property.TaskTp == property::RootTaskType
             && property.IndexJoinProp.is_none()
@@ -10643,16 +10644,17 @@ pub fn ExhaustPhysicalPlans(
                             .iter()
                             .any(|child| contains_recursive_cte_table(child.as_ref()))
                 }
-                if both_hypothetical
-                    || (hash_join_disabled
-                        && children
-                            .iter()
-                            .any(|child| contains_recursive_cte_table(child.as_ref())))
-                    || small_outer_index_join
-                    || selective_scan_index_join
-                    || (mpp_outer_index_join
-                        && (physical.EqualConditions.len() > 1 || mpp_outer_rows <= 512.0))
-                    || physical.EqualConditions.len() > 1
+                if !prefer_plain_index_join
+                    && (both_hypothetical
+                        || (hash_join_disabled
+                            && children
+                                .iter()
+                                .any(|child| contains_recursive_cte_table(child.as_ref())))
+                        || small_outer_index_join
+                        || selective_scan_index_join
+                        || (mpp_outer_index_join
+                            && (physical.EqualConditions.len() > 1 || mpp_outer_rows <= 512.0))
+                        || physical.EqualConditions.len() > 1)
                 {
                     physical
                         .BasePhysicalJoin
@@ -10946,28 +10948,68 @@ pub fn ExhaustPhysicalPlans(
             let children = plan.Children();
             children.len() == 1 && ordered_primary_source(children[0].as_ref())
         }
-        let ordered_primary_merge = property.TaskTp == property::RootTaskType
-            && join.StraightJoin
+        let ordered_primary_merge = join.StraightJoin
             && join.JoinType == base::JoinType::InnerJoin
-            && base.LeftJoinKeys.len() == base.RightJoinKeys.len()
-            && !base.LeftJoinKeys.is_empty()
             && children.len() == 2
             && children
                 .iter()
                 .all(|child| ordered_primary_source(child.as_ref()));
-        if ordered_primary_merge {
+        let hinted_merge = property.TaskTp == property::RootTaskType
+            && join.PreferJoinType & (1 << 1) != 0
+            && matches!(
+                join.JoinType,
+                base::JoinType::InnerJoin
+                    | base::JoinType::LeftOuterJoin
+                    | base::JoinType::RightOuterJoin
+            )
+            && !base.IsNullEQ.iter().any(|is_null_eq| *is_null_eq);
+        let merge_comparators = if hinted_merge {
+            base.LeftJoinKeys
+                .iter()
+                .map(|key| {
+                    key.RetType
+                        .as_ref()
+                        .and_then(ranger::chunk::GetCompareFunc)
+                        .map(Arc::from)
+                })
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        let enforce_sort = merge_comparators.is_some();
+        if property.TaskTp == property::RootTaskType
+            && (enforce_sort || ordered_primary_merge)
+            && base.LeftJoinKeys.len() == base.RightJoinKeys.len()
+            && !base.LeftJoinKeys.is_empty()
+        {
             let mut producer = crate::PhysicalSchemaProducer::New(crate::NewBasePhysicalPlan(
                 context.clone(),
                 "MergeJoin",
                 join.QueryBlockOffset(),
             ));
             producer.SetSchema(join.Schema().Clone());
-            let mut merge = crate::GetMergeJoin(join, producer).Init(
+            let merge = if let Some(compare_funcs) = merge_comparators {
+                // The conditions may spell the right key first. Reuse the
+                // join keys already assigned to their physical input schemas.
+                base.PhysicalSchemaProducer = producer;
+                crate::PhysicalMergeJoin {
+                    BasePhysicalJoin: base,
+                    CompareFuncs: compare_funcs,
+                    Desc: false,
+                }
+            } else {
+                crate::GetMergeJoin(join, producer)
+            };
+            let mut merge = merge.Init(
                 context,
                 join.StatsInfo().cloned().unwrap_or_default(),
                 join.QueryBlockOffset(),
             );
+            if join.JoinType == base::JoinType::RightOuterJoin {
+                merge.BasePhysicalJoin.InnerChildIdx = 0;
+            }
             let mut left_property = PhysicalProperty::default();
+            left_property.CanAddEnforcer = enforce_sort;
             left_property.SortItems = merge
                 .BasePhysicalJoin
                 .LeftJoinKeys
@@ -10979,6 +11021,7 @@ pub fn ExhaustPhysicalPlans(
                 .collect();
             left_property.ExpectedCnt = f64::MAX;
             let mut right_property = PhysicalProperty::default();
+            right_property.CanAddEnforcer = enforce_sort;
             right_property.SortItems = merge
                 .BasePhysicalJoin
                 .RightJoinKeys
@@ -11182,16 +11225,17 @@ pub fn ExhaustPhysicalPlans(
             };
             let root_candidates =
                 |mut physical: crate::PhysicalHashJoin| -> Result<_, expression::Error> {
+                    let mut force_left = join.PreferJoinType & ((1 << 21) | (1 << 24)) != 0;
+                    let mut force_right = join.PreferJoinType & ((1 << 22) | (1 << 23)) != 0;
+                    if force_left && force_right {
+                        context.GetSessionVars().StmtCtx.SetHintWarning(
+                            "Conflicting HASH_JOIN_BUILD and HASH_JOIN_PROBE hints detected. Both sides cannot be specified to use the same table. Please review the hints",
+                        );
+                        force_left = false;
+                        force_right = false;
+                    }
+                    let build_index = force_left.then_some(0).or_else(|| force_right.then_some(1));
                     if join.JoinType == base::JoinType::FullOuterJoin {
-                        let mut force_left = join.PreferJoinType & ((1 << 21) | (1 << 24)) != 0;
-                        let mut force_right = join.PreferJoinType & ((1 << 22) | (1 << 23)) != 0;
-                        if force_left && force_right {
-                            context.GetSessionVars().StmtCtx.SetHintWarning(
-                                "Conflicting HASH_JOIN_BUILD and HASH_JOIN_PROBE hints detected. Both sides cannot be specified to use the same table. Please review the hints",
-                            );
-                            force_left = false;
-                            force_right = false;
-                        }
                         let forced = physical.FromHashJoinHint || force_left || force_right;
                         if hash_join_disabled && !forced {
                             return Ok(Vec::new());
@@ -11207,6 +11251,21 @@ pub fn ExhaustPhysicalPlans(
                             Box::new(physical) as Box<dyn PhysicalPlan>,
                             Box::new(left_build),
                         ])
+                    } else if let Some(build_index) = build_index.filter(|_| {
+                        matches!(
+                            join.JoinType,
+                            base::JoinType::InnerJoin
+                                | base::JoinType::LeftOuterJoin
+                                | base::JoinType::RightOuterJoin
+                        )
+                    }) {
+                        if join.JoinType == base::JoinType::InnerJoin {
+                            physical.BasePhysicalJoin.InnerChildIdx = build_index;
+                        } else {
+                            physical.UseOuterToBuild =
+                                build_index != physical.BasePhysicalJoin.InnerChildIdx;
+                        }
+                        Ok(vec![Box::new(physical) as Box<dyn PhysicalPlan>])
                     } else if join.JoinType == base::JoinType::RightOuterJoin {
                         // Go enumerates both the inner-build and outer-build
                         // variants for a right outer hash join. The derived

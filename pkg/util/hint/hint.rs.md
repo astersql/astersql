@@ -23,7 +23,7 @@
 - `HintedTable`：由大小写不敏感的库表名、分区、`SelectOffset` 和 `Matched` 组成。`Match` 要求表名与 offset 一致，并允许任一侧数据库名为 `*`。
 - `HintedIndex`：保存目标库表/分区、parser `IndexHint`、lookup pushdown 标志和 `Matched`。`Match` 允许 Hint 侧数据库 `*`；`HintTypeString`/`IndexString` 为 warning 还原类型及对象文本。
 - `ParsePlanHints`：返回 `Result<(PlanHints, u64), errors::Error>`；`u64` 使用 `HintFlagSemiJoinRewrite` 与 `HintFlagNoDecorrelate` 表达子查询局部选择。
-- `tableNames2HintTableInfo`：补默认库名，调用 `QBHintHandler::GetHintOffset` 解析 query block，并拒绝在不支持的 join/leading Hint 上指定分区。
+- `tableNames2HintTableInfo`：解析查询块偏移，按该块的表名或别名补全未限定库名，并拒绝在不支持的 join/leading Hint 上指定分区。
 - `Restore2JoinHint`、`Restore2IndexHint`、`Restore2StorageHint`：生成告警与去重使用的规范 Hint 文本；内部共享 `restore2TableHint`。
 - `CollectUnmatchedHintWarnings`：按固定次序聚合 index、index merge、各 join 家族及 storage 的未命中警告；其三个 `collectUnmatched*` 辅助函数只报告 `Matched == false` 的对象。
 
@@ -39,7 +39,7 @@
 计划级路径如下：
 
 1. `ParsePlanHints` 先过滤受限 Hint；statement 路径负责的名称不在此重复告警，其余受限名称通过 `hintWarnHandler` 报告。
-2. 对必须携带表名的 Hint 做统一前置检查。随后按名称分派：join 表经 `tableNames2HintTableInfo` 进入相应集合；index Hint 构造 parser `IndexHint`；storage Hint 按载荷分到 TiKV/TiFlash；聚合、limit、CTE 和 straight-join 设置位或布尔值。
+2. 对必须携带表名的 Hint 做统一前置检查。连接和存储提示逐表解析查询块。普通索引、索引合并、索引回表下推和 TiFlash 列过滤提示先取表级查询块名，再回退到 hint 级查询块名。未限定库名时，按该块表引用解析。聚合、limit、CTE 和 straight-join 设置位或布尔值。
 3. `SEMI_JOIN_REWRITE` 与 `NO_DECORRELATE` 先验证当前子查询上下文，再设置返回位图；上下文不适用时只告警、不生效。
 4. `LEADING` 只接受一条，并与外部传入的 straight-join 状态互斥。多条 leading 或二者并存时清空 `LeadingJoinOrder` 并告警。
 5. 计划构建过程中，`IfPrefer*`/`Match` 将成功消费的条目标为 `Matched`。构建结束后 `CollectUnmatchedHintWarnings` 根据残留的 false 标志输出 index、join 和 storage 告警。

@@ -33,6 +33,8 @@
 
 ## 执行流程
 
+跨库连接的精简 EXPLAIN 交给真实优化器，以便按查询块解析表提示并应用绑定。单表路径按实际库名和有效别名匹配注释索引提示，再筛选候选索引。完整唯一键等值可用于点查，包括读取索引未覆盖的列。
+
 1. `ConcreteSession::execute` 在 `runtime/dispatch.rs` 解析到非 `ANALYZE` `ast::ExplainStmt`后，确保表查询的隐式事务/read-ts 条件，处理 DML、SHOW 和集合运算特例；对 `SelectStmt` 注册 MDL、校验 grouping，然后调用 `explain_relational_select`。
 2. 主入口将原 SQL 小写化，从 AST 识别窗口/子查询，并调用 `collect_statement_predicate_stats` 触发与实际优化一致的谓词列统计收集。
 3. 最先处理对输出格式有强约束的路径：`plan_tree` 的 outer-to-inner/脱敏模板，`verbose` MPP 用例，以及多 join key INL hint。`cost_trace` 和通用 `verbose` 必须调用 `explain_optimized_relational_select`，因为文本兼容渲染器没有递归 CostVer2 节点、代价和公式。

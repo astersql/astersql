@@ -36,6 +36,8 @@
 
 ## 执行流程
 
+构建 SELECT 前，从当前 AST 的 FROM 表源和别名补充查询块表信息，再解析计划提示。应用已匹配的索引和索引合并提示时登记匹配结果，语句结束后仍按既有路径报告未匹配的提示。
+
 主入口流程如下：
 
 1. `BuildResultSetNode` 通过 `NodeRef::with_node` 取得只读 AST；`BuildBorrowedResultSetNode` 调用 `handleHelper.pushMap()`，复制外层 `runtimeCTEs`，以 `mem::replace` 暂存旧环境。

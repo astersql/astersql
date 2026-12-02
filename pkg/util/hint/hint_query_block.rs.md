@@ -34,6 +34,8 @@
 
 ## 数据与状态
 
+`Process` 按查询块登记 FROM 和 DML 目标表，优先登记别名。未限定库名的表和派生表别名按当前库处理。规划器借用 AST 时通过 `WithSelectTableScope` 临时补充当前块的表源，解析完成后恢复原先记录。
+
 `QBHintHandler` 的三张映射和 `selectStmtOffset` 是对一棵已遍历 AST 提取的元数据。其中显式名与视图名都使用 `CIStr.L` 小写字段作键，因此匹配继承 parser 的不区分大小写语义。重名不覆盖旧值，“首次出现生效”是 `checkQueryBlockHints` 和 `handleViewHints` 共同维持的不变量。
 
 `QBHintBuildState` 必须按每次计划构建隔离。`QBOffsetToHints` 在一次调用中也会收集属于其他 offset 的 hint，以便后续块复用同一 state；去重依赖 `TableOptimizerHint` 的值相等。当上游向 `GetCurrentStmtHints` 传 `None` 时，函数使用局部临时 state，因而跨调用不保留分发结果。
@@ -54,6 +56,8 @@ offset 约定为：SELECT 从 1 开始，Update/Delete 顶层为 0，解析失�
 RustCodeGraph 将本文件标记为被 16 个文件使用，并确认 Rust `GenerateQBName` 的调用者包括 `pkg/util/hint/hint_processor.rs::ParseHintsSet` 和相关独立测试。但索引对 impl 方法的精确 `callers/callees` 消歧失败；上述方法边因此用限定在 `*.rs` 的精确名称搜索补齐。
 
 ## 错误处理与边界
+
+`resolveHintDBName` 优先匹配当前库。无当前库候选时，匹配单一其他库；没有同名表或有多个其他库候选时回退当前库。显式库名由调用者直接保留。
 
 - `Process` 中的 `downcast::<...>().unwrap()` 依赖紧邻 `as_any().is::<...>()` 检查，在 AST `Node` 的 RTTI 契约成立时不会失败。未匹配的节点原样返回；`ExplainStmt` 和 `CreateBindingStmt` 明确不深入处理。
 - 重复 `qb_name`、视图名冲突、视图 hint 混用多个块名和未知块名都是可恢复诊断：有 `warnHandler` 时记录警告，然后保留首值或忽略无效 hint，不返回错误。没有 handler 时这些告警被静默抑制。

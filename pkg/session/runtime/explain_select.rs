@@ -5461,6 +5461,16 @@ impl ConcreteSession {
         let mpp_join_sources_node = ast::ResultSetNode::Join(Box::new(from.TableRefs.clone()));
         let mut mpp_join_sources = Vec::new();
         collect_physical_table_sources(&mpp_join_sources_node, &mut mpp_join_sources);
+        // The compact join renderer cannot resolve a hint by both alias and
+        // schema, or apply a binding to a cross-database join.
+        if (format.eq_ignore_ascii_case("brief") || format.eq_ignore_ascii_case("row"))
+            && mpp_join_sources.len() > 1
+            && mpp_join_sources.iter().any(|source| {
+                !source.Source.Schema.L.is_empty() && source.Source.Schema.L != current_database
+            })
+        {
+            return self.explain_optimized_relational_select(statement_sql);
+        }
         let mpp_join_has_tiflash_replicas = mpp_join_sources.len() >= 2
             && mpp_join_sources.iter().all(|source| {
                 let database = if source.Source.Schema.L.is_empty() {
@@ -6915,16 +6925,26 @@ impl ConcreteSession {
         {
             return self.explain_optimized_relational_select(statement_sql);
         }
-        let ignored_index_names = statement
-            .TableHints
-            .iter()
+        let alias = if source.AsName.L.is_empty() {
+            table.Name.L.as_str()
+        } else {
+            source.AsName.L.as_str()
+        };
+        let matching_index_hints = statement.TableHints.iter().filter(|hint| {
+            let [target] = hint.Tables.as_slice() else {
+                return false;
+            };
+            astersql_planner_core::point_get_plan::index_hint_targets_point_table(
+                target, database, alias,
+            )
+        });
+        let ignored_index_names = matching_index_hints
+            .clone()
             .filter(|hint| hint.HintName.L == "ignore_index")
             .flat_map(|hint| hint.Indexes.iter())
             .map(|name| name.L.as_str())
             .collect::<HashSet<_>>();
-        let statement_forced_index = statement
-            .TableHints
-            .iter()
+        let statement_forced_index = matching_index_hints
             .filter(|hint| hint.HintName.L == "use_index" || hint.HintName.L == "force_index")
             .flat_map(|hint| hint.Indexes.iter())
             .filter(|name| !ignored_index_names.contains(name.L.as_str()))
@@ -6968,6 +6988,9 @@ impl ConcreteSession {
                 && statement.Limit.is_some())
         });
         if let Some(index) = forced_index {
+            if index.Primary && table.IsCommonHandle && database != current_database {
+                return self.explain_optimized_relational_select(statement_sql);
+            }
             let covering_projection = statement.Fields.Fields.iter().all(|field| {
                 field.WildCard.is_none()
                     && field
@@ -8945,10 +8968,11 @@ impl ConcreteSession {
             ));
         }
         let Some(index) = table.Indices.iter().find(|index| {
-            index
-                .Columns
-                .first()
-                .is_some_and(|index_column| index_column.Name.L == column_name)
+            !ignored_index_names.contains(index.Name.L.as_str())
+                && index
+                    .Columns
+                    .first()
+                    .is_some_and(|index_column| index_column.Name.L == column_name)
         }) else {
             let row_count = estimated_table_records(self.domain.as_ref(), table.ID);
             let stats_snapshot = self
@@ -9022,6 +9046,25 @@ impl ConcreteSession {
                 ),
             ]));
         };
+        // A complete unique key identifies one row regardless of the projection.
+        let mut equality_terms = Vec::new();
+        flatten_and(predicate, &mut equality_terms);
+        let complete_unique_key = index.Unique
+            && equality_terms.len() == index.Columns.len()
+            && index.Columns.iter().all(|index_column| {
+                equality_terms.iter().any(|term| {
+                    equality_column_value(term).is_some_and(|(name, _)| name == index_column.Name.L)
+                })
+            });
+        if operator == "eq" && complete_unique_key {
+            let partition = equality_partition_name(&table, predicate)
+                .map(|name| format!(", partition:{name}"))
+                .unwrap_or_default();
+            return Ok(Self::explain_plan_tree_rows(vec![format!(
+                "Point_Get root table:{}{partition}, index:{}",
+                table.Name.L, index.Name.L
+            )]));
+        }
         let index_covers_all_table_columns = table.Columns.iter().all(|table_column| {
             index.Columns.iter().any(|index_column| {
                 index_column.Name.L == table_column.Name.L
@@ -9097,26 +9140,6 @@ impl ConcreteSession {
             "task".to_owned(),
             "access object".to_owned(),
         ];
-        // A unique composite index identifies one row only when every key
-        // column has an equality predicate.  Equality on its leading column
-        // is an index range, as in Go's point-get eligibility check.
-        let mut equality_terms = Vec::new();
-        flatten_and(predicate, &mut equality_terms);
-        let complete_unique_key = index.Unique
-            && index.Columns.iter().all(|index_column| {
-                equality_terms.iter().any(|term| {
-                    equality_column_value(term).is_some_and(|(name, _)| name == index_column.Name.L)
-                })
-            });
-        if operator == "eq" && complete_unique_key {
-            let partition = equality_partition_name(&table, predicate)
-                .map(|name| format!(", partition:{name}"))
-                .unwrap_or_default();
-            return Ok(Self::explain_plan_tree_rows(vec![format!(
-                "Point_Get root table:{}{partition}, index:{}",
-                table.Name.L, index.Name.L
-            )]));
-        }
         // 静态裁剪模式下，Go 分区处理器会在 `PartitionUnion` 下为每个保留分区生成一个
         // 读取器；动态模式则把整张表作为一个整体读取。
         if !self.state.borrow().dynamic_partition_prune

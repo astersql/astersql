@@ -30,6 +30,8 @@
 
 ## 执行流程
 
+连接方法和 build/probe 提示以数据源库名、有效别名和查询块偏移匹配。左右两侧的匹配分别记录，已匹配的提示参与物理候选选择，未匹配提示由语句层报告。
+
 冻结增量：填充 `physicalop::Update` 时，`IsMultiTable` 取 `statement.TableRefs.as_ref().is_some_and(|tables| tables.TableRefs.Right.is_some())`，随后设置 output names 并 `ResolveIndices`。判断依据是 AST 顶层表引用是否有右侧，避免把多表语法误作单表更新；与轻量 builder 的 `is_multi_table` label 属于不同计划表示。
 
 1. 调用者以 `NewPlanBuilder` 获得 `PendingPlanBuilder`，可覆盖结果集 builder 或注入 DataSource provider，然后调用 `Init(ctx, info_schema, hint_processor)`。`Init` 暂存原 `PlannerSelectBlockAsName`，按 hint 处理器的最大 SELECT offset 建立新数组，并从 session variables 读取 semi-join rewrite 与 no-decorrelate 开关。

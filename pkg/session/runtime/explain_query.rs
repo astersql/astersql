@@ -1713,14 +1713,8 @@ impl ConcreteSession {
         // ordinary statement lifecycle. Match the same binding here and copy
         // the binding query's table hints onto the child AST before planning.
         // This keeps EXPLAIN's plan/index assertions consistent with SELECT.
-        let explain_query_sql = statement_sql
-            .trim_start()
-            .get("explain".len()..)
-            .filter(|rest| rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace())
-            .map(str::trim_start)
-            .unwrap_or(statement_sql);
         let binding_statement =
-            crate::hint_runtime::BindingStatementFromAST(explain_query_sql, select.as_ref());
+            crate::hint_runtime::BindingStatementFromAST(statement_sql, select.as_ref());
         let matched_binding = {
             let mut bindings = self.bindings.borrow_mut();
             astersql_bindinfo::MatchSQLBinding(&mut *bindings, &binding_statement).0
@@ -1732,14 +1726,15 @@ impl ConcreteSession {
             } else {
                 &binding.Db
             };
-            if let Ok((_hints, binding_statement, _warnings)) = astersql_util_hint::ParseHintsSet(
+            if let Ok((hints, binding_statement, _warnings)) = astersql_util_hint::ParseHintsSet(
                 &mut parser,
                 &binding.BindSQL,
                 &binding.Charset,
                 &binding.Collation,
                 binding_db,
-            ) && let Ok(binding_select) =
-                binding_statement.into_any().downcast::<ast::SelectStmt>()
+            ) && let Ok(binding_select) = astersql_util_hint::BindHint(binding_statement, hints)
+                .into_any()
+                .downcast::<ast::SelectStmt>()
             {
                 select.TableHints = binding_select.TableHints.clone();
                 // ParseHintsSet assigns the canonical `sel_1` query block
@@ -1747,6 +1742,7 @@ impl ConcreteSession {
                 // EXPLAIN child came from the outer parser and still has the
                 // default offset, so carry the normalized offset over too.
                 select.QueryBlockOffset = binding_select.QueryBlockOffset;
+                self.session_vars.MarkHintStatementFromBinding();
             }
         }
         Self::qualify_explain_select_tables(&mut select, &database, self.domain.as_ref())?;
