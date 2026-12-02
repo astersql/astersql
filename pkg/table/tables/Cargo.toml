@@ -19,6 +19,7 @@ table-dependency = { package = "astersql-table", path = ".." }
 crc32fast = "1"
 model-dependency = { package = "astersql-meta-model", path = "../../meta/model" }
 collate-dependency = { package = "astersql-util-collate", path = "../../util/collate" }
+types-dependency = { package = "astersql-types", path = "../../types" }
 expression = { package = "astersql-expression", path = "../../expression", optional = true }
 exprstatic-dependency = { package = "astersql-expression-exprstatic", path = "../../expression/exprstatic", optional = true }
 stmtctx-dependency = { package = "astersql-sessionctx-stmtctx", path = "../../sessionctx/stmtctx", optional = true }

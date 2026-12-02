@@ -10592,6 +10592,7 @@ dependencies = [
  "astersql-meta-model",
  "astersql-sessionctx-stmtctx",
  "astersql-table",
+ "astersql-types",
  "astersql-util-collate",
  "astersql-util-generatedexpr",
  "crc32fast",
