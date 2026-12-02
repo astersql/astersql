@@ -180,6 +180,7 @@ fn mysql_error_code_and_state(error: &ConnError) -> (u16, &'static [u8; 5]) {
         ConnError::ServerShutdown => (1053, b"08S01"),
         ConnError::UnsupportedCommand(_) => (1047, b"08S01"),
         ConnError::MalformedPacket(_) => (1835, b"HY000"),
+        ConnError::Session(message) if message.starts_with("[expression:1305]") => (1305, b"42000"),
         ConnError::Session(message) => {
             let lower = message.to_ascii_lowercase();
             if lower.ends_with("running in read-only mode") {
@@ -2636,6 +2637,11 @@ impl ClientConn {
         if code == 1836 {
             // TiDB sends the standard MySQL message without its internal class prefix.
             packet.extend_from_slice(b"Running in read-only mode");
+        } else if code == 1305
+            && let ConnError::Session(message) = error
+        {
+            let message = message.strip_prefix("[expression:1305]").unwrap_or(message);
+            packet.extend_from_slice(message.as_bytes());
         } else {
             packet.extend_from_slice(error.to_string().as_bytes());
         }

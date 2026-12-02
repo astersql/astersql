@@ -67,6 +67,8 @@ RustCodeGraph 索引显示该文件直接被 `pkg/server/runtime.rs`、`pkg/serv
 
 `mysql_error_code_and_state` 将常见执行错误文本映射到 MySQL 错误码和 SQLSTATE，例如重复键 1062/23000、外键 1451/1452、语法错误 1064、取消 1317、包过大 1153/08S01、IMPORT INTO 预检查 8173；未知会话错误回落到 1105/HY000。这里依赖规范化错误文本，是扩展错误类型时容易遗漏的兼容边界。
 
+`writeError` 将内部 `[expression:1305]` 映射为 `1305 (42000)` 后，从客户端消息中去掉错误类别前缀，以匹配 Go `terror.ToSQLError` 使用原消息的行为。空间函数夹具逐条校验该 ERR 包的消息。
+
 `run_loop` 区分可回复错误和必须断连错误：一般命令错误写 ERR 后继续；客户端退出和结果不确定不再回复。锁中毒统一转为 `ConnError::Poisoned`。`handleChangeUser` 在新身份认证完成前保留旧会话，任何解析、插件交换或认证失败都会关闭临时新会话并恢复用户、数据库、插件和旧上下文；只有成功后才关闭旧会话、迁移资源组计数并清空预处理缓存。
 
 值得注意的当前边界是：`writeStats` 只返回简化统计；`dispatch` 对 CreateDb、DropDb、ProcessInfo、Connect、ProcessKill、Debug 等枚举值仍返回不支持；默认 `TiDBContext::execute_local_infile` 也明确返回未支持。文档不能把 Go 文件已具备的更完整能力视为 Rust 已支持。

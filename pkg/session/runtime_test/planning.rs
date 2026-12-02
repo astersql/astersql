@@ -109,6 +109,26 @@ fn concrete_runtime_rejects_unbound_or_full_executor_sql() {
     );
 }
 
+#[test]
+fn unimplemented_geometry_function_keeps_go_1305_identity() {
+    let session = concrete_session();
+    session
+        .execute("CREATE DATABASE geometry_function_names")
+        .expect("create geometry fixture database");
+    session
+        .execute("USE geometry_function_names")
+        .expect("select geometry fixture database");
+
+    let error = session
+        .execute("SELECT Point(NULL, NULL)")
+        .err()
+        .expect("parser-visible but unimplemented geometry function must fail");
+    assert_eq!(
+        error.to_string(),
+        "[expression:1305]FUNCTION geometry_function_names.point does not exist"
+    );
+}
+
 /// 启动 domain 后构造 ConcreteSession。
 fn strict_t_multi_info_schema() -> Arc<dyn infoschema::infoschema::InfoSchema> {
     strict_t_multi_info_schema_with_index(true)

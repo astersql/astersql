@@ -428,7 +428,12 @@ fn canonical_long_data_limit_is_deferred_to_execute_and_encoded_as_1153() {
     connection.Close().unwrap();
 }
 
-fn assert_session_error_packet(message: &str, expected_code: u16, fragment: &str) {
+fn assert_session_error_packet(
+    message: &str,
+    expected_code: u16,
+    expected_state: &[u8; 5],
+    expected_message: &str,
+) {
     use std::io::{Read, Write};
     use std::sync::Arc;
 
@@ -523,20 +528,30 @@ fn assert_session_error_packet(message: &str, expected_code: u16, fragment: &str
         u16::from_le_bytes(packet[1..3].try_into().unwrap()),
         expected_code
     );
-    assert_eq!(&packet[4..9], b"HY000");
-    assert!(String::from_utf8_lossy(&packet[9..]).contains(fragment));
-    if expected_code == 1836 {
-        assert_eq!(&packet[9..], fragment.as_bytes());
-    }
+    assert_eq!(&packet[4..9], expected_state);
+    assert_eq!(&packet[9..], expected_message.as_bytes());
     connection.Close().unwrap();
 }
 
 #[test]
 fn ttl_import_precheck_error_is_encoded_as_8173() {
+    let message = "[executor:8173]PreCheck failed: target table has TTL enabled, please disable TTL before IMPORT INTO";
+    assert_session_error_packet(message, 8173, b"HY000", message);
+}
+
+#[test]
+fn missing_geometry_function_packet_matches_go_message() {
     assert_session_error_packet(
-        "[executor:8173]PreCheck failed: target table has TTL enabled, please disable TTL before IMPORT INTO",
-        8173,
-        "target table has TTL enabled, please disable TTL before IMPORT INTO",
+        "[expression:1305]FUNCTION geometry_function_names.point does not exist",
+        1305,
+        b"42000",
+        "FUNCTION geometry_function_names.point does not exist",
+    );
+    assert_session_error_packet(
+        "[expression:1305]FUNCTION unknown column.point does not exist",
+        1305,
+        b"42000",
+        "FUNCTION unknown column.point does not exist",
     );
 }
 
@@ -545,6 +560,7 @@ fn diagnostic_mode_error_is_encoded_as_1836() {
     assert_session_error_packet(
         "[planner:1836]Running in read-only mode",
         1836,
+        b"HY000",
         "Running in read-only mode",
     );
 }

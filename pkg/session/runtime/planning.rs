@@ -3381,6 +3381,21 @@ pub(super) fn validate_function_visibility(
                     });
                     return true;
                 }
+                // Commit 7edadccc73e only registers the parser-visible spatial
+                // names. Until a concrete expression class is present, Go's
+                // newFunctionImpl returns ErrFunctionNotExists with the current
+                // database qualified name; reject at this session-owned boundary
+                // so execution does not collapse it into the generic 1105 path.
+                let unavailable_geometry = self.dialect == ast::SqlDialect::MySQL
+                    && astersql_parser_ast::functions::IsGeometryFunctionName(&FnName.L)
+                    && !self.registered.contains(&FnName.O)
+                    && !astersql_expression::formal_registry::funcs.contains_key(&FnName.L)
+                    && !astersql_expression::formal_registry::extensionFuncs
+                        .contains_key(&FnName.L);
+                if unavailable_geometry {
+                    self.hidden.get_or_insert_with(|| FnName.L.clone());
+                    return true;
+                }
                 // Zero-argument calls have no input-type resolution to defer.
                 // Session-owned PostgreSQL kernels remain outside the MySQL table.
                 let unknown_zero_argument = self.dialect == ast::SqlDialect::PostgreSQL

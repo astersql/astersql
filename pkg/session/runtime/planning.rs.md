@@ -97,6 +97,7 @@ RustCodeGraph 的文件节点列出 `runtime/scan_adapter_runtime_test.rs`、`ru
 ## 错误处理与边界
 
 - 所有面向会话的失败使用 `SessionResult`/`SessionError`，下游 planner/expression/syncload 错误通过 `session_error("阶段", error)` 或字符串转换保留阶段信息。
+- `validate_function_visibility` 在 MySQL 规划前检查 [`AST 空间函数名集合`](../../parser/ast/functions.rs)。如果内建函数、扩展函数和当前会话均未登记该名称，则沿已有不可见函数错误路径返回 `1305 (42000)`，消息使用当前数据库和函数的小写规范名。
 - 入口严格限制 SELECT：一次性、prepared、直接 AST 和 statement reset 各自拒绝多语句或非 SELECT；缺失 InfoSchema 表也不会退化成无元数据计划。
 - 参数 marker 数量必须与 arguments 相等；prepared statement ID 不存在、缓存 key 不可建立、缓存计划无法恢复、LIMIT/OFFSET 参数不是 `u64` 均直接报错。
 - `parameter_markers` 跳过单/双引号、反引号、转义、`#`/`--` 行注释和 `/* */` 块注释，防止把文本中的问号当参数；它是轻量扫描器，扩展 SQL lexical 规则时必须同步验证。
@@ -121,6 +122,7 @@ RustCodeGraph 的文件节点列出 `runtime/scan_adapter_runtime_test.rs`、`ru
 MV 专用 mview_plan_context 向共享构造函数传入定义 SQL mode 与 location；其他调用保持原空 options 与方言参数，不能覆盖 PostgreSQL 的规划规则。此接线及固定偏移时区仍待行为验证。
 
 - `pkg/planner/optimize.go` 的 `Optimize`/`buildLogicalPlan` 与 `pkg/planner/core/optimizer.go` 的 `DoOptimize`、`adjustOptimizationFlags` 对应 Rust 的 builder + `DoOptimize` 流程。Rust `OptimizeParsedSelect` 显式补入 `FLAG_COLLECT_PREDICATE_COLUMNS_POINT` 和 `FLAG_SYNC_WAIT_STATS_LOAD_POINT`，注释说明这是对齐 Go 正常 SELECT 的 flags 调整。
+- Go 提交 `7edadccc73e` 的 `geometry_function_names` 夹具沿 `newFunctionImpl` 验证缺少实现的名称返回 `ErrFunctionNotExists`。Rust 复用会话错误路径，在进入标量求值前保留该错误码和消息。
 - Go prepared plan cache 会把 schema、session variables、参数类型、range 配额和运行反馈纳入可复用性判断；Rust 的 `PlanCacheKeyContext`、`CachedPlan::restore`、`physical_plan_cache_ranges_fit_quota` 与延迟 `FinishPreparedKVPhysicalPlan` 复刻这组行为，而不是仅按 SQL 文本缓存最终 plan 对象。
 - Go 使用 Domain statistics handle、pseudo estimate 与 isolation read 选择访问路径；Rust 的 `SessionDomainDataSourceProvider` 和 `populate_session_data_source` 提供相应接线。当前 Rust 适配对 CMSketch、主键 handle 等统计元数据仍是受限映射，文档不将其描述为 Go 全量统计结构的完全等价实现。
 - Go 正常 session 的 statement reset 涉及更广泛事务/执行状态；本文件只实现 executor direct-SELECT 所需子集。该边界由 `runtime.rs` 顶部说明确认：`ConcreteSession` 是窄运行时，不冒充完整 `sessionapi::Session` ABI。

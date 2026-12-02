@@ -1469,7 +1469,9 @@ fn test_functions_commit_7edadcc() {
         (functions::TiDBSpatialBBox, "tidb_spatial_bbox"),
     ] {
         assert_eq!(actual, expected);
+        assert!(functions::IsGeometryFunctionName(actual));
     }
+    assert_eq!(functions::GEOMETRY_FUNCTION_NAMES.len(), 116);
 }
 
 /// Go's `FuncCallExpr.Restore` deliberately emits an empty TRIM argument list

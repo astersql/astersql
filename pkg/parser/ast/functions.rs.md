@@ -20,6 +20,7 @@
 - `Visitor` / `visit_expr`：对单个 `Expr` 先调用 `enter_expr`、再调用 `leave_expr`，用 leave 返回的布尔值决定是否继续。`enter_expr` 返回的布尔值当前未被使用。
 - `FuncCallExprType::{Keyword, Generic}` 与 `FuncCallExpr::{keyword,generic,arg,custom_restore,restore,format,accept}`：核心普通函数模型。`Keyword` 使用大写函数名，`Generic` 用反引号引用 schema/函数标识符。
 - `Geom*`、`St*`、`MBR*` 与 `TiDBSpatial*` 常量：覆盖构造器、读写器、访问器、测量、谓词、处理、GeoHash、EWKB 和空间索引内部函数；值均为 parser/planner 分派使用的小写规范名。
+- `GEOMETRY_FUNCTION_NAMES` 和 `IsGeometryFunctionName`：以这 116 个常量组成静态名称集合，供会话按 AST 的小写规范名查找。
 - `quote_name` / `restore_args`：前者按 MySQL 标识符规则用反引号包围并将内部反引号翻倍；后者顺序还原参数并用 `", "` 连接。
 - `FieldType` / `restore_as_cast_type`：当前只是目标类型文本的包装，`explicit_charset` 参数尚未改变输出。
 - `JSONSumCrc32Expr`、`CastFunctionType`、`FuncCastExpr`：类型转换类节点；两个结构都只访问其单个 `expression` 子节点。
@@ -51,6 +52,7 @@
 - 标准库依赖只有 `std::fmt` 和 `std::time::Duration`；文件内通过 `#[path = "flag.rs"] pub mod flag` 另挂载表达式标志传播子模块。目标文件本身不直接使用 `Cargo.toml` 中的 serde、URL 或其他 parser crates。
 - crate 根 [`lib.rs`](lib.rs) 公开 `functions` 模块，并重导出规划器/表达式边界常用的部分常量；其余类型和常量可通过 `crate::functions::*` 访问。
 - 直接生产调用证据是 [`sql_restore.rs`](sql_restore.rs) 的 `restore_expr` 时间间隔函数分支：主 AST `ExprKind::Function` → 递归还原参数 → `functions::expr` → `FuncCallExpr::keyword` → `restore`。
+- MySQL 会话的 [`validate_function_visibility`](../../session/runtime/planning.rs) 使用 `IsGeometryFunctionName` 识别引用了已登记名称却缺少实现的调用。
 - [`functions_test.rs`](functions_test.rs) 是主要独立 Rust 测试，构造本文件的真实类型并调用生产 `restore()`；[`flag_5_aster_unit_test.rs`](flag_5_aster_unit_test.rs) 另覆盖特殊函数、聚合、窗口、CAST 和时间单位。
 - RustCodeGraph `files --filter pkg/parser/ast` 将本文件识别为 103 个符号，`node --file` 报告它被 39 个已索引文件使用；然而精确 `callers`/`callees` 命令本次出现超时/符号 ID 误解析，因此上述具体边由直接源码搜索确认，不使用未验证的图推断。
 
@@ -72,7 +74,7 @@
 
 Rust 测试 [`functions_test.rs`](functions_test.rs) 按 Go [`functions_test.go`](functions_test.go) 用例驱动真实 Rust `restore()` API，覆盖特殊函数、CAST、聚合、窗口、generic schema 和错误路径。
 
-Go 提交 `7edadccc73e` 新增的 116 个空间函数名已逐项登记；`test_functions_commit_7edadcc` 对全部符号和值做一一断言。函数名登记本身不实现空间计算，未知函数仍由后续解析/执行链按普通函数处理。
+Go 提交 `7edadccc73e` 新增的 116 个空间函数名已逐项登记。`test_functions_commit_7edadcc` 逐一验证规范值和集合成员身份。会话通过函数可见性校验返回来源 SQL 夹具期望的 `1305 (42000)`。
 
 目前不完全对等的地方必须在扩展时考虑：
 
@@ -86,6 +88,7 @@ Go 提交 `7edadccc73e` 新增的 116 个空间函数名已逐项登记；`test_
 ## 扩展指南
 
 - 新增或修改函数名时，先核对 `functions.go` 的实际常量和大小写，更新 `function_names!` 列表；若 crate 根消费者需要无模块前缀访问，还要评估 [`lib.rs`](lib.rs) 的选择性 `pub use`。
+- 修改本次来源提交涉及的空间名称时，同步核对 `GEOMETRY_FUNCTION_NAMES`、独立 AST 测试和 `geometry_function_names` 集成夹具。
 - 新增非 `name(args)` 语法时，在 `FuncCallExpr::custom_restore` 或 `restore` 的分派中处理，并同步评估 `format`、参数数量验证、优先级括号和 `sql_restore.rs` 的主 AST 桥接。
 - 扩展 CAST/JSON CRC32 类型文本时，应先补足 `FieldType::restore_as_cast_type` 与 Go field type 还原规则，特别是 charset/collation 和 `explicit_charset`，不要只增加字符串特例。
 - 扩展聚合或窗口节点时，要明确 `order_by`/`spec` 是否仍然可以作为不透明文本；如需 visitor 重写它们，应与 crate 根主 AST 统一结构，而不是在文本上做二次解析。
