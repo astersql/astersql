@@ -4189,10 +4189,14 @@ name = "astersql-executor-test-aggregate"
 version = "0.1.0"
 dependencies = [
  "astersql-config",
+ "astersql-executor-aggfuncs",
  "astersql-executor-aggregate",
+ "astersql-executor-sortexec",
+ "astersql-parser-mysql",
  "astersql-session",
  "astersql-testkit",
  "astersql-testkit-testsetup",
+ "astersql-util-serialization",
  "astersql-util-sqlexec",
 ]
 

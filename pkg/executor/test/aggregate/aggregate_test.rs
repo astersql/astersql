@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use astersql_executor_aggfuncs::{
+    aggfuncs::SpillValue, func_json_arrayagg::JsonArrayAgg, func_json_objectagg::JsonObjectAgg,
+};
 use astersql_executor_aggregate::agg_hash_executor::{HashAggExec, HashAggInput};
 use astersql_executor_aggregate::agg_spill::{
     ParallelHashAggSpillHelper, SpillStatus, has_enough_data_to_spill,
@@ -28,6 +31,135 @@ use astersql_executor_aggregate::agg_stream_executor::StreamAggExec;
 use astersql_executor_aggregate::agg_util::{
     AggKind, AggState, AggWorkerStat, Aggregation, Chunk, HashAggRuntimeStats, Row, Value,
 };
+use astersql_executor_sortexec::{
+    DataChunk as SortChunk, Row as SortRow, SortExec, SortKey, SortValue, sort::VecRowSource,
+};
+use astersql_parser_mysql::r#type as mysql;
+use astersql_util_serialization::{
+    chunk::NewChunkWithCapacity,
+    types::{NewFieldType, Opaque},
+};
+
+#[test]
+fn test_sorted_json_agg_input_buffer_reuse() {
+    const CHUNK_SIZE: usize = 32;
+    for (type_code, width) in [
+        (mysql::TypeBlob, 2),
+        (mysql::TypeVarchar, 2),
+        (mysql::TypeBit, 2),
+        (mysql::TypeString, 8),
+    ] {
+        let payload = |index| {
+            let mut bytes = vec![0; width];
+            bytes[1] = index + 1;
+            bytes
+        };
+        let source = (0_u8..96)
+            .map(|index| {
+                SortRow(vec![
+                    SortValue::Int(i64::from(index % 2)),
+                    SortValue::Bytes(format!("{index:03}").into_bytes()),
+                    SortValue::Bytes(payload(index)),
+                ])
+            })
+            .collect();
+        let mut sort = SortExec::new(
+            Box::new(VecRowSource::new(vec![SortChunk::new(source)])),
+            vec![SortKey::asc(0)],
+            1,
+            CHUNK_SIZE,
+            -1,
+        );
+        let mut input = NewChunkWithCapacity(
+            vec![
+                NewFieldType(mysql::TypeLonglong),
+                NewFieldType(mysql::TypeVarString),
+                NewFieldType(type_code),
+            ],
+            CHUNK_SIZE,
+        );
+        let mut objects = [JsonObjectAgg::default(), JsonObjectAgg::default()];
+        let mut arrays = [JsonArrayAgg::default(), JsonArrayAgg::default()];
+        let mut batches_per_group = [0; 2];
+        for _ in 0..3 {
+            let sorted = sort.Next(CHUNK_SIZE).unwrap();
+            assert_eq!(sorted.rows.len(), CHUNK_SIZE);
+            input.Reset();
+            for row in sorted.rows {
+                let [
+                    SortValue::Int(group),
+                    SortValue::Bytes(key),
+                    SortValue::Bytes(bytes),
+                ] = row.0.as_slice()
+                else {
+                    panic!("unexpected sort row: {row:?}");
+                };
+                input.AppendInt64(0, *group);
+                input.AppendBytes(1, key);
+                input.AppendBytes(2, bytes);
+            }
+            let mut groups_in_batch = [false; 2];
+            for index in 0..input.NumRows() {
+                let row = input.GetRow(index);
+                let group = usize::try_from(row.GetInt64(0)).unwrap();
+                let value = SpillValue::Opaque(Opaque {
+                    TypeCode: type_code,
+                    Buf: row.GetBytes(2),
+                });
+                objects[group]
+                    .update([(Some(row.GetString(1)), value.clone())])
+                    .unwrap();
+                arrays[group].update([value]);
+                groups_in_batch[group] = true;
+            }
+            for (batches, present) in batches_per_group.iter_mut().zip(groups_in_batch) {
+                *batches += usize::from(present);
+            }
+        }
+        assert!(sort.Next(CHUNK_SIZE).unwrap().is_empty());
+        assert_eq!(batches_per_group, [2, 2]);
+        input.Reset();
+        for _ in 0..CHUNK_SIZE {
+            input.AppendInt64(0, 0);
+            input.AppendString(1, "xxx");
+            input.AppendBytes(2, &vec![255; width]);
+        }
+
+        for group in 0..2 {
+            let object = objects[group].result().unwrap();
+            let array = arrays[group].result().unwrap();
+            assert_eq!(object.len(), 48, "MySQL type {type_code}, group {group}");
+            let mut actual_array = array
+                .iter()
+                .map(|value| match value {
+                    SpillValue::Opaque(value) => {
+                        assert_eq!(value.TypeCode, type_code);
+                        value.Buf.as_slice()
+                    }
+                    _ => panic!("expected opaque JSON, got {value:?}"),
+                })
+                .collect::<Vec<_>>();
+            actual_array.sort_unstable();
+
+            let mut expected_array = Vec::new();
+            for index in (group as u8..96).step_by(2) {
+                let bytes = payload(index);
+                assert_eq!(
+                    object.get(&format!("{index:03}")),
+                    Some(&SpillValue::Opaque(Opaque {
+                        TypeCode: type_code,
+                        Buf: bytes.clone()
+                    })),
+                );
+                expected_array.push(bytes);
+            }
+            assert_eq!(
+                actual_array, expected_array,
+                "MySQL type {type_code}, group {group}"
+            );
+        }
+    }
+}
 
 /// 驱动哈希聚合执行器直至耗尽，并汇总各输出批次。
 fn hash_rows(input: HashAggInput) -> Result<Vec<Row>, String> {

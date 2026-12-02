@@ -35,6 +35,7 @@ legacy-tasks = ["task-788", "task-789", "task-790", "task-791", "task-792", "tas
 "astersql-expression-exprstatic" = { package = "astersql-expression-exprstatic", path = "../../expression/exprstatic" }
 "astersql-executor-internal-util" = { package = "astersql-executor-internal-util", path = "../internal/util" }
 "astersql-kv" = { package = "astersql-kv", path = "../../kv" }
+"astersql-parser-mysql" = { package = "astersql-parser-mysql", path = "../../parser/mysql" }
 "astersql-sessionctx" = { package = "astersql-sessionctx", path = "../../sessionctx" }
 "astersql-sessionctx-vardef" = { package = "astersql-sessionctx-vardef", path = "../../sessionctx/vardef" }
 "astersql-testkit" = { package = "astersql-testkit", path = "../../testkit" }

@@ -14,7 +14,11 @@ legacy-tasks = ["task-1328"]
 [dev-dependencies]
 "astersql-config" = { package = "astersql-config", path = "../../../config" }
 "astersql-executor-aggregate" = { package = "astersql-executor-aggregate", path = "../../aggregate" }
+"astersql-executor-aggfuncs" = { package = "astersql-executor-aggfuncs", path = "../../aggfuncs" }
+"astersql-executor-sortexec" = { package = "astersql-executor-sortexec", path = "../../sortexec" }
+"astersql-parser-mysql" = { package = "astersql-parser-mysql", path = "../../../parser/mysql" }
 "astersql-session" = { package = "astersql-session", path = "../../../session" }
 "astersql-testkit" = { package = "astersql-testkit", path = "../../../testkit" }
 "astersql-testkit-testsetup" = { package = "astersql-testkit-testsetup", path = "../../../testkit/testsetup" }
+"astersql-util-serialization" = { package = "astersql-util-serialization", path = "../../../util/serialization" }
 "astersql-util-sqlexec" = { package = "astersql-util-sqlexec", path = "../../../util/sqlexec" }
