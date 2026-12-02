@@ -27,7 +27,7 @@
 2. 任务构建时，上层 `Store`/`RegionCache` 通过 `RegionCacheBackend` 调用 metadata transport。单键、结束键、Region ID 和批量 range 分别转为 PD RPC；`GrpcRegionMetadataTransport::location` 验证 leader，补查 Store，解码 Region/bucket 边界，返回 `KeyLocation`。
 3. unary 发送时，`StoreBackend::send_coprocessor` 先由 `located_request` 按 task Region ID 定位。如 task 的 epoch 与 PD 结果不同，它先通知旧 Region 失效；缺少 Store 地址则返回 `MissingRegion`。每次真实尝试都按 store ID 获取 `attempt_limiter` permit，记录 `ReadStats`，并在调用结束时释放 permit。
 4. 无显式 `client_read_timeout` 时使用 60 秒默认超时。有显式超时时，`read_replicas` 使 leader 优先排序，按副本逐一尝试；只有识别为 `deadline exceeded` 的错误会继续下一副本，全部超时后回到初始 leader 使用 60 秒。串行 store-batch 请求的 wire timeout 为基础值乘以 `tasks.len() + 1`，使整个串行批次有足够时间。
-5. `GrpcStandardCoprocessorTransport::protobuf_request` 写入 Region/epoch/peer、优先级、隔离级别、replica/stale/retry 标志、执行上限、bucket version、resource group、lock hints、keyspace 上下文、DAG/Analyze/Checksum 类型、paging 和 store-batch child。它在地址缓存中取 `TikvClient` 后发送 `coprocessor`、`coprocessor_stream` 或 `batch_coprocessor`。
+5. `GrpcStandardCoprocessorTransport::protobuf_request` 写入 Region/epoch/peer、优先级、隔离级别、replica/stale/retry 标志、执行上限、bucket version、resource group、lock hints、keyspace 上下文、DAG/Analyze/Checksum 类型、paging 和 store-batch child。它在地址缓存中取 `TikvClient` 后发送 `coprocessor`、`coprocessor_stream` 或 `batch_coprocessor`。三条路径的 `call_options` 统一设置超时，并为 API V2 codec 添加十进制 `tikv-keyspace-id` gRPC 请求头。默认 keyspace 的值是 `0`，API V1 省略请求头。清理连接缓存后，重连仍使用同一个 codec。
 6. `pb_response` 同时处理父响应与 `StoreBatchTaskResponse`，通过 task ID 建立 child map 和 Region-error/locked 集合，解码锁与 range，并从新旧 exec details 提取扫描、读字节、response bytes、CPU 和 read-pool 统计。上层 `coprocessor.rs` 再依据这些字段执行 Region 重建、锁解析、paging 和 runaway 判定。
 7. 流式路径返回 `GrpcCoprocessorResponseStream`，`next` 同步等待下一个 gRPC packet，流结束后返回 `None`；`close` 取消 receiver，`Drop` 保证遗漏的流也会关闭。
 8. 收到锁时，`resolve_lock` 解码 protobuf。普通 `LockInfo` 转为一个 `TransactionLock`；shared-lock wrapper 本身不代表事务，因此展开其 `shared_lock_infos` 并以同一 caller start TS 一次交给注入的 resolver。
@@ -71,6 +71,8 @@ grpcio server stream 在同步 API 上用 `block_on(StreamExt::next)` 拉取；�
 
 
 本文件没有同名 Go 文件；它把 Go `pkg/store/copr/coprocessor.go` 依赖的 client-go 能力拆成 Rust 可注入边界。Go 的 request context 由 client-go 组装，Rust 在 `protobuf_request` 中显式镜像 priority、isolation、replica/stale read、resource group、lock hints、paging 和 store-batch 字段。
+
+TiDB 提交 `644e2d5521a10cd8a1715d7d4c49dd0fa3bfd0b4` 引入的 client-go gRPC keyspace 元数据由本 transport 的 `call_options` 应用于现有协处理器 RPC。TiKV 可在解码 protobuf 请求之前读取租户 ID。
 
 Go `copIteratorWorker.handleLockErr` 对 `shared_lock_infos` 展开为多个 `txnlock.Lock`，然后用 `ResolveLocksWithOpts` 一次解析；Rust `NetworkBackend::resolve_lock` 保持这一语义，且 `TransactionLock` 保留 Go resolver 需要的完整字段。
 

@@ -27,7 +27,9 @@ use std::time::Duration;
 
 use futures_executor::block_on;
 use futures_util::StreamExt;
-use grpcio::{CallOption, Channel, ChannelBuilder, ChannelCredentialsBuilder, Environment};
+use grpcio::{
+    CallOption, Channel, ChannelBuilder, ChannelCredentialsBuilder, Environment, MetadataBuilder,
+};
 use kvproto::{
     coprocessor as coprocessorpb, errorpb, keyspacepb, keyspacepb_grpc, kvrpcpb, metapb, pdpb,
     pdpb_grpc, tikvpb_grpc,
@@ -1548,6 +1550,18 @@ impl GrpcStandardCoprocessorTransport {
             .clone())
     }
 
+    fn call_options(&self, timeout: Duration) -> CallOption {
+        let options = CallOption::default().timeout(timeout);
+        if let Some(keyspace_id) = self.codec.keyspace_id {
+            let mut metadata = MetadataBuilder::with_capacity(1);
+            metadata
+                .add_str("tikv-keyspace-id", &keyspace_id.to_string())
+                .expect("decimal keyspace ID is valid gRPC metadata");
+            return options.headers(metadata.build());
+        }
+        options
+    }
+
     fn protobuf_request(
         &self,
         request: &StandardCoprocessorRequest,
@@ -1680,7 +1694,7 @@ impl StandardCoprocessorTransport for GrpcStandardCoprocessorTransport {
         }
         let mut receiver = self
             .client(address)?
-            .batch_coprocessor_opt(&request, CallOption::default().timeout(timeout))
+            .batch_coprocessor_opt(&request, self.call_options(timeout))
             .map_err(transport_error)?;
         let mut responses = Vec::new();
         while let Some(response) = block_on(receiver.next())
@@ -1702,9 +1716,10 @@ impl StandardCoprocessorTransport for GrpcStandardCoprocessorTransport {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_default();
         let client = self.client(&request.address)?;
+        let options = self.call_options(timeout);
         let response = if delay == 0 {
             client
-                .coprocessor_opt(&protobuf_request, CallOption::default().timeout(timeout))
+                .coprocessor_opt(&protobuf_request, options)
                 .map_err(transport_error)?
         } else {
             static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
@@ -1720,10 +1735,7 @@ impl StandardCoprocessorTransport for GrpcStandardCoprocessorTransport {
                 tokio::time::timeout(timeout, async {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     client
-                        .coprocessor_async_opt(
-                            &protobuf_request,
-                            CallOption::default().timeout(timeout),
-                        )
+                        .coprocessor_async_opt(&protobuf_request, options)
                         .map_err(transport_error)?
                         .await
                         .map_err(transport_error)
@@ -1745,7 +1757,7 @@ impl StandardCoprocessorTransport for GrpcStandardCoprocessorTransport {
         let protobuf_request = self.protobuf_request(request)?;
         let receiver = self
             .client(&request.address)?
-            .coprocessor_stream_opt(&protobuf_request, CallOption::default().timeout(timeout))
+            .coprocessor_stream_opt(&protobuf_request, self.call_options(timeout))
             .map_err(transport_error)?;
         Ok(Box::new(GrpcCoprocessorResponseStream {
             receiver,
@@ -2024,3 +2036,7 @@ fn pb_response(
 #[cfg(test)]
 #[path = "network_backend_runaway_test.rs"]
 mod network_backend_runaway_test;
+
+#[cfg(test)]
+#[path = "network_backend_keyspace_test.rs"]
+mod network_backend_keyspace_test;
