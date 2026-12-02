@@ -19,7 +19,7 @@
 
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use astersql_br_pkg_streamhelper_spans::{Full, NewFullWith, Sorted, Span, Valued};
 
@@ -28,7 +28,7 @@ use crate::basic_lib_for_test::{
     many_regions, one_store_failure,
 };
 use crate::collector::NewClusterCollector;
-use crate::flush_subscriber::{NewSubscriber, WithSubscriptionIdleTimeout};
+use crate::flush_subscriber::{NewSubscriber, SubscriptionTestHooks, WithSubscriptionIdleTimeout};
 use crate::regioniter::IterateRegion;
 use crate::stubs::KeyRange;
 
@@ -352,6 +352,10 @@ fn test_subscription_idle_timeout_clears_cache_before_retry() {
 /// 大拓扑发送事件后，在截止时间内轮询并报告订阅空闲超时。
 #[test]
 fn test_subscription_idle_timeout_while_sending_events() {
+    const OUTPUT_CAPACITY: usize = 1024;
+    const IDLE_TIMEOUT: Duration = Duration::from_millis(200);
+    const TEST_DEADLINE: Duration = Duration::from_secs(3);
+
     let c = create_fake_cluster(4, true);
     // 大量 region 切分，确保订阅拓扑非平凡。
     // many_regions 生成密集键前缀，逼近 Go 压力用例规模。
@@ -359,30 +363,53 @@ fn test_subscription_idle_timeout_while_sending_events() {
     let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
     c.cluster.split_and_scatter(&key_refs);
     install_subscribe_support(&c);
-    let mut sub = NewSubscriber(
-        c.clone(),
-        vec![WithSubscriptionIdleTimeout(Duration::from_millis(200))],
-    );
-    sub.UpdateStoreTopology().unwrap();
-    c.cluster.advance_checkpoints();
-    c.cluster.flush_all();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let last_error = sub.PendingErrors().err();
-        if last_error
-            .as_ref()
-            .is_some_and(|error| error.contains("has no activity"))
-        {
-            break;
+    let mut sub = NewSubscriber(c.clone(), vec![WithSubscriptionIdleTimeout(IDLE_TIMEOUT)]);
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    let worker_clock = clock.clone();
+    let (events_tx, events_rx) = mpsc::sync_channel(OUTPUT_CAPACITY);
+    let (full_tx, full_rx) = mpsc::sync_channel(1);
+    sub.test_hooks = Some(Arc::new(SubscriptionTestHooks {
+        now: Box::new(move || *worker_clock.lock().unwrap()),
+        try_send: Box::new(move |store_id, event| {
+            let result = events_tx.try_send(event);
+            if matches!(result, Err(mpsc::TrySendError::Full(_))) {
+                let _ = full_tx.try_send(store_id);
+            }
+            result
+        }),
+    }));
+
+    let result = (|| {
+        sub.UpdateStoreTopology()?;
+        c.cluster.advance_checkpoints();
+        c.cluster.flush_all();
+
+        // Leave the output untouched and advance time only after an actual send hits capacity.
+        let blocked_store = full_rx
+            .recv_timeout(TEST_DEADLINE)
+            .map_err(|error| format!("waiting for the output to fill: {error}"))?;
+        sub.PendingErrors()?;
+        *clock.lock().unwrap() += IDLE_TIMEOUT;
+
+        let expected = format!("flush subscription from store id {blocked_store} has no activity");
+        let deadline = Instant::now() + TEST_DEADLINE;
+        loop {
+            let pending = sub.PendingErrors();
+            if pending
+                .as_ref()
+                .is_err_and(|error| error.contains(&expected))
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "waiting for {expected:?}. Observed pending errors {pending:?}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            std::time::Instant::now() <= deadline,
-            "pending errors did not contain {:?} within {:?}; last error: {:?}",
-            "has no activity",
-            Duration::from_secs(3),
-            last_error
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    })();
     sub.Drop();
+    result.unwrap();
+    assert_eq!(events_rx.try_iter().count(), OUTPUT_CAPACITY);
 }

@@ -28,6 +28,7 @@
 - `SubscriptionCount`：返回当前登记数，主要供拓扑测试断言。
 - `EventFromFlush`：把原始起止 key 和 checkpoint 复制为 `Span`/`Valued`；`connect` 的后台线程调用它完成事件映射。
 - `Subscription::close`：发送停止信号并同步 `join` 后台线程；重复调用安全，因为两个句柄都用 `Option::take` 消耗。
+- `SubscriptionTestHooks`：仅在单元测试中编译，让发送循环使用可手动推进的时钟和能报告队列满的输出。
 
 ## 执行流程
 
@@ -35,8 +36,8 @@
 2. `CheckpointAdvancer::subscribeTick` 持有 subscriber 锁调用 `UpdateStoreTopology`。后者先执行 `env.Stores()`；失败时立即返回错误且不修改已有订阅。
 3. 对每个 Store：若 ID 尚未登记，则 `addSubscription` 创建状态并调用 `connect`；若同 ID 的 `BootAt` 改变，则先 `removeSubscription` 等待旧线程退出，再新建；否则复用现有订阅。完成扫描后，再删除不在最新 Store 集合中的旧订阅。
 4. `connect` 先关闭旧线程并清空旧错误，然后取得 client、订阅 flush 流。前台任一步失败都会把错误写入 `pendingError` 并且不启动线程。
-5. 成功连接后，`connect` 克隆共享事件发送端，建立停止通道并启动线程。线程每次最多阻塞 50ms，以便响应停止信号；收到一批事件时刷新 `last_activity`，逐个调用 `EventFromFlush` 并向共享通道发送。
-6. 流断开时线程记录包含 Store ID 的错误；持续空闲超过配置值时记录 `no activity` 错误；共享输出接收端断开时线程直接退出，不额外写入订阅错误。
+5. 成功连接后，`connect` 克隆共享事件发送端，建立停止通道并启动线程。线程每次最多等待 50ms，以便响应停止信号。收到一批事件时刷新 `last_activity`，逐个调用 `EventFromFlush` 并向共享通道发送。单测输出报告队列满时，线程保留待发送事件，在未空闲超时的情况下等待停止信号或重试。
+6. 流断开时线程记录包含 Store ID 的错误。等待新批次或遇到输出背压时，达到空闲时限会结束线程并记录 `no activity` 错误。共享输出接收端断开时线程直接退出。
 7. 同一维护 tick 随后调用 `HandleErrors`。可重试错误触发 `ClearCache` 和 `connect`；包含 `unimplemented` 的错误保留原状态，让调用方知道该 Store 不支持 flush 订阅。最后 `PendingErrors` 汇总仍存在的错误。
 8. 停止时，`Clear` drain 整个映射并逐项 `close`；`Drop` 在此基础上取走 `eventsTunnel` 的发送端，使已取出的接收端在所有线程发送端消失后观察到断开。
 
@@ -76,7 +77,7 @@ RustCodeGraph 的文件节点显示本文件被 `advancer.rs` 及测试等多处
 - `HandleErrors` 用不区分大小写的字符串包含判断识别 `unimplemented`。它不像 Go 的 gRPC status code / `multierr` 判定那样结构化，因此包含该单词的非 gRPC 错误也会被视为不可重试，反之改写后的错误文本可能误判。
 - `PendingErrors` 的 HashMap 遍历顺序不稳定，聚合错误字符串的 Store 顺序不应作为 API 或测试不变量。
 - `Mutex::lock().unwrap()` 会在锁中毒时 panic；后台线程 panic 不会被转换为 `pendingError`，而 `close` 又忽略 `join` 返回的 panic 结果。这不同于 Go `listenOver` 的 recover 与错误上报。
-- 事件发送失败只表示共享接收端已关闭；后台线程安静退出。直接 `PushEvent` 则把发送错误返回给调用者。
+- 生产事件发送失败表示共享接收端已关闭，后台线程直接退出。单测有界输出会返回队列满，后台线程用距上次接收批次的时长判断空闲超时。直接 `PushEvent` 会把发送错误返回给调用者。
 - `clearSubscriberTimeOut` 当前未参与清理；若 RPC 接收线程不能在最多 50ms 的轮询周期内观察到 stop，`close` 的同步等待仍没有单独超时保护。
 
 ## 并发与资源生命周期
@@ -90,7 +91,7 @@ RustCodeGraph 的文件节点显示本文件被 `advancer.rs` 及测试等多处
 ## 与 Go 版本的对应关系
 
 - Rust 将 Go 的 `LogBackupService + TiKVClusterMeta` 两个构造参数合并成 `Arc<dyn Env>`；`WithMasterContext` 在 Rust 中是 `()` 参数的空操作，没有取消传播或父上下文语义。
-- Go 的输出通道容量为 1024；Rust 使用无界 MPSC，因此不会因消费者慢而阻塞生产者，但可能在消费滞后时无界增长内存。
+- Go 的输出通道容量为 1024。Rust 生产入口使用无界 MPSC，在消费滞后时可能积压。单测使用 1024 槽的有界输出，保持所有事件待消费，确认队列满且无错误后推进到空闲时限，再验证遇到发送背压的 Store 报告超时。
 - Go 在发送前通过 `codec.DecodeBytes` 解码 TiKV 编码的起止 key，坏 key 会记录并跳过；Rust `EventFromFlush` 直接复制 `StartKey`/`EndKey`。因此两端 key 表示是否等价取决于 Rust `SubscribeFlushEvents` 边界是否已解码，本文件本身没有验证或转换。
 - Go 为每次订阅生成 client UUID，并向 gRPC 请求传入；Rust 的抽象 `SubscribeFlushEvents()` 不接收 client ID。Go 还有指标、结构化日志和 panic recover，Rust 当前均未实现。
 - Go `Clear` 通过 60 秒 context 限制等待，Rust 的同名常量未接入；Go 的取消能打断阻塞发送/RPC，Rust 通过每 50ms 轮询 stop 通道协作退出。

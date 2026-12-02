@@ -7,7 +7,7 @@
 //! Store 拓扑、连接错误、重试和事件隧道生命周期。
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -45,6 +45,12 @@ struct Subscription {
     background: Option<JoinHandle<()>>,
 }
 
+#[cfg(test)]
+pub(crate) struct SubscriptionTestHooks {
+    pub(crate) now: Box<dyn Fn() -> Instant + Send + Sync>,
+    pub(crate) try_send: Box<dyn Fn(u64, Valued) -> Result<(), TrySendError<Valued>> + Send + Sync>,
+}
+
 /// 维护 store→订阅 映射，并把 flush 事件送入单消费者通道。
 pub struct FlushSubscriber {
     env: Arc<dyn Env>,
@@ -54,6 +60,8 @@ pub struct FlushSubscriber {
     /// 消费者端；`TakeEventsRx` 一次性取出，避免双消费者。
     eventsRx: Mutex<Option<Receiver<Valued>>>,
     subscriptionIdleTimeout: Duration,
+    #[cfg(test)]
+    pub(crate) test_hooks: Option<Arc<SubscriptionTestHooks>>,
 }
 
 /// 创建订阅器并应用配置；通道在此时建立。
@@ -65,6 +73,8 @@ pub fn NewSubscriber(env: Arc<dyn Env>, mut config: Vec<SubscriberConfig>) -> Fl
         eventsTunnel: Mutex::new(Some(tx)),
         eventsRx: Mutex::new(Some(rx)),
         subscriptionIdleTimeout,
+        #[cfg(test)]
+        test_hooks: None,
     };
     for c in &mut config {
         c(&mut subs);
@@ -231,43 +241,66 @@ impl FlushSubscriber {
         let (stop_tx, stop_rx) = mpsc::channel();
         let pending = subscription.pendingError.clone();
         let idle_timeout = self.subscriptionIdleTimeout;
+        #[cfg(test)]
+        let test_hooks = self.test_hooks.clone();
         subscription.stop = Some(stop_tx);
         subscription.background = Some(thread::spawn(move || {
-            let mut last_activity = Instant::now();
-            loop {
+            let now = || {
+                #[cfg(test)]
+                if let Some(hooks) = &test_hooks {
+                    return (hooks.now)();
+                }
+                Instant::now()
+            };
+            let try_send = |event| {
+                #[cfg(test)]
+                if let Some(hooks) = &test_hooks {
+                    return (hooks.try_send)(store_id, event);
+                }
+                output
+                    .send(event)
+                    .map_err(|error| TrySendError::Disconnected(error.0))
+            };
+            let poll = if idle_timeout.is_zero() {
+                Duration::from_millis(50)
+            } else {
+                idle_timeout.min(Duration::from_millis(50))
+            };
+            let idle_expired =
+                |last_activity| !idle_timeout.is_zero() && now() - last_activity >= idle_timeout;
+            let mut last_activity = now();
+            'subscription: loop {
                 if stop_rx.try_recv().is_ok() {
                     return;
                 }
-                let poll = if idle_timeout.is_zero() {
-                    Duration::from_millis(50)
-                } else {
-                    idle_timeout.min(Duration::from_millis(50))
-                };
-                let received = rx.recv_timeout(poll);
-                match received {
+                match rx.recv_timeout(poll) {
                     Ok(events) => {
-                        last_activity = Instant::now();
+                        last_activity = now();
                         for event in events {
-                            if output
-                                .send(Self::EventFromFlush(
-                                    &event.StartKey,
-                                    &event.EndKey,
-                                    event.Checkpoint,
-                                ))
-                                .is_err()
-                            {
-                                return;
+                            let mut event = Self::EventFromFlush(
+                                &event.StartKey,
+                                &event.EndKey,
+                                event.Checkpoint,
+                            );
+                            loop {
+                                event = match try_send(event) {
+                                    Ok(()) => break,
+                                    Err(TrySendError::Disconnected(_)) => return,
+                                    Err(TrySendError::Full(event)) => event,
+                                };
+                                if idle_expired(last_activity) {
+                                    break 'subscription;
+                                }
+                                if stop_rx.recv_timeout(poll) != Err(RecvTimeoutError::Timeout) {
+                                    return;
+                                }
                             }
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        if idle_timeout.is_zero() || last_activity.elapsed() < idle_timeout {
-                            continue;
+                        if idle_expired(last_activity) {
+                            break 'subscription;
                         }
-                        *pending.lock().unwrap() = Some(format!(
-                            "flush subscription from store id {store_id} has no activity for {idle_timeout:?}"
-                        ));
-                        return;
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         *pending.lock().unwrap() = Some(format!(
@@ -277,6 +310,9 @@ impl FlushSubscriber {
                     }
                 }
             }
+            *pending.lock().unwrap() = Some(format!(
+                "flush subscription from store id {store_id} has no activity for {idle_timeout:?}"
+            ));
         }));
     }
 }
