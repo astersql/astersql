@@ -400,6 +400,8 @@ impl LazyTxn {
         if !self.Valid() {
             return Err(SessionError::new("invalid transaction"));
         }
+        // MemDB notifications during commit and cleanup can reach a killed tracker.
+        self.SetMemoryFootprintChangeHook(noopMemoryFootprintChangeHook);
         self.updateState(TxnRunningState::Committing);
         self.flushStmtBuf();
         let result = self

@@ -622,6 +622,35 @@ fn mem_buffer_duplicate_cleanup_leaves_transaction_usable() {
         .Check(vec![vec!["1".to_owned()]]);
 }
 
+// 对应 Go TestPanicOnRollbackKilledTxn 的 commit cleanup 子场景。
+#[test]
+fn commit_cleanup_persists_rows_with_a_killed_session() {
+    let _serial = transaction_test_lock();
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store.clone());
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec("create table commit_cleanup (id int)", Vec::new());
+    tk.MustExec("begin pessimistic", Vec::new());
+    tk.MustExec("insert into commit_cleanup values (1)", Vec::new());
+    for _ in 0..6 {
+        tk.MustExec(
+            "insert into commit_cleanup select * from commit_cleanup",
+            Vec::new(),
+        );
+    }
+
+    let killer = store.sql_killer();
+    killer.SendKillSignal(astersql_util_sqlkiller::sqlkiller::QueryInterrupted);
+    tk.Exec("commit", Vec::new()).expect("commit succeeds");
+    assert_eq!(
+        killer.GetKillSignal(),
+        astersql_util_sqlkiller::sqlkiller::QueryInterrupted
+    );
+    killer.Reset();
+    tk.MustQuery("select count(*) from commit_cleanup", Vec::new())
+        .Check(vec![vec!["64".to_owned()]]);
+}
+
 // 对应 Go TestPanicOnRollbackKilledTxn：关闭带有未决悲观事务的会话必须完成
 // rollback；另一个会话随后可写入同一行，证明没有遗留锁或 panic。
 #[test]

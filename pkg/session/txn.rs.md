@@ -51,7 +51,7 @@
 
 ### 事务结束和加锁
 
-1. `Commit` 要求 `Valid`，把状态置为 `Committing`，flush 当前语句缓冲，调用后端 `Commit`；仅成功时复制 `CommitTS` 到 `lastCommitTS`，之后无论成功失败都 `reset` 为 invalid。
+1. `Commit` 要求 `Valid`，先把内存占用变化钩子替换为空回调，再把状态置为 `Committing`、flush 当前语句缓冲并调用后端 `Commit`。仅成功时复制 `CommitTS` 到 `lastCommitTS`，后端返回后无论成功失败都 `reset` 为 invalid。
 2. `Rollback` 要求 `Valid`，把状态置为 `RollingBack`，先把内存变化钩子替换为 no-op，再调用后端 `Rollback`；之后无论结果如何都 `reset`。
 3. `LockKeysFunc` 保存原状态，进入 `LockAcquiring`，同步调用后端 `LockKeys`，然后恢复原状态并刷新条目数；即使后端返回错误，状态恢复仍会执行。
 4. `RollbackMemDBToCheckpoint` 先 flush stage，再委托后端回滚到检查点，随后 `cleanup` 以重新建立语句缓冲。
@@ -96,13 +96,14 @@
 
 future 的所有权在 `changePendingToValid` 中通过 `take()` 一次性消费；等待失败不会恢复 future。后端的所有权从 future 移入 `Transaction`，在 `reset`/`changeToInvalid` 时释放。stage 句柄从 `Stage` 产生，经 `ReleaseStage` 或 `CleanupStage` 终结；事务失效前 `changeToInvalid` 会先清理现有缓冲，防止遗留 stage。
 
-`Rollback` 在释放后端前安装 no-op 内存钩子，避免后续回滚通知触及已失效的会话内存跟踪对象。锁状态恢复是同步的：`LockKeysFunc` 等待后端调用返回后恢复，而 Go 版本通过传给 `LockKeysFunc` 的回调在实际锁动作完成时恢复；若后端的 Rust `LockKeys` 语义未来变为异步，这个生命周期差异必须重新处理。
+`Commit` 和 `Rollback` 在终结后端事务前安装空内存回调，屏蔽提交、回滚与后续清理期间的 MemDB 占用通知。挂起的会话取消信号保持原值。锁状态恢复是同步的：`LockKeysFunc` 等待后端调用返回后恢复，而 Go 版本通过传给 `LockKeysFunc` 的回调在实际锁动作完成时恢复；若后端的 Rust `LockKeys` 语义未来变为异步，这个生命周期差异必须重新处理。
 
 ## 与 Go 版本的对应关系
 
 冻结增量对应 Go `txn.go::cleanupStmtBuf` 的保存旧标记、置 true、defer 恢复；Rust 用 catch/resume unwind 表达恢复。
 
 - Go 的 `LazyTxn` 直接嵌入 `kv.Transaction`；Rust 用本地 `TransactionBackend` trait 解耦，且当前没有看到生产 KV adapter。
+- Go 提交 `b127b9ab2b99cce1e020c299eeec175d7131f087` 在 `LazyTxn.Commit` 开始时安装空内存回调。Rust 在 `LazyTxn::Commit` 中保留这一顺序，SQL 运行时的对应入口由 `runtime/control.rs` 接入。
 - Go 的 `txnFuture.wait` 等待 TSO、按 scope/pipelined 参数调用 storage `Begin`，并在 TSO 失败时区分 UniStore；Rust `txnFuture::Wait` 只转发内部 future，保存的 scope/pipelined 参数尚未生效。
 - Go 在 pending→valid 后设置 resource group 和事务 entry-size limit，并记录等待 TSO 耗时、trace region与日志；Rust没有这些上下文参数和副作用。
 - Go `TxnInfo` 有锁保护、阻塞开始时间、状态指标和事务结束 recorder；Rust使用 `pkg/session/session.rs` 的精简摘要，只有独立的 `lastStateChangeTime`，没有指标、block time 或跨会话同步。

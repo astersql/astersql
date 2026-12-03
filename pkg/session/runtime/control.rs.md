@@ -46,7 +46,7 @@ DML/统计方法包括：`read_session_kv`、`apply_session_kv_mutations`、`exe
 3. `begin_transaction` 处理只读与 AS OF 约束，必要时结束旧事务，创建带 StartTS/async commit/1PC/pessimistic/txn scope 选项的 KV transaction，固定起始 `InfoSchema`，并重置保存点、写集、冲突上下文、TTL 计数和 MDL 状态。
 4. 悲观 DML/锁定读通过 `acquire_row_lock_mode` 获取锁。真实 TiKV 使用 `LockKeys`；本地存储使用 `RUNTIME_ROW_LOCKS` 的 holder、FIFO waiter 和 wait-for 图，实现共享/独占兼容、NOWAIT、超时、kill 中断和死锁牺牲者回滚。
 5. DML 把变更写入当前事务；无活动事务的 session KV 路径自行 begin/commit。`collect_predicate_columns_point` 在规划点记录列使用，并依据同步加载等待值决定同步需求或异步队列。
-6. `finish_transaction_with_retry` 先分离事务和会话事务状态，再执行只读复查、schema 校验、延迟唯一/FK 校验、快照/epoch 冲突检测和 KV commit/rollback。受限内部 SQL在非 TiKV 冲突时可重放本次写集；DDL 专用 `commit_ddl_transaction` 明确关闭这种重放。
+6. `finish_transaction_with_retry` 先复查只读限制，再分离 KV 事务和会话事务状态。提交时在分离事务后立即把内存占用变化钩子替换为空回调，随后执行 schema 校验、延迟唯一/FK 校验、快照/epoch 冲突检测和 KV 终结。受限内部 SQL 在非 TiKV 冲突时可重放本次写集。DDL 专用 `commit_ddl_transaction` 关闭这种重放。
 7. 无论成功失败都释放行锁和 MDL。成功提交后清理 `OnCommitDeleteRows` 临时表、推进进程内提交 epoch/`last_commit_ts`、刷新统计 delta 并上报 TTL 行计数。`finish_txn_statement_observation` 把事务恢复为 Idle 或从运行时信息表移除。
 
 二进制协议路径单独从 `pkg/server/runtime.rs` 进入：`prepare_protocol_statement` 限制为单条语句、解析结果字段与参数数、占用全局 prepared 配额；`execute_protocol_statement` 按 token 位置绑定经过验证的 SQL literal，调用统一 `execute`，并维护计划缓存命中标记；`close_protocol_statement` 删除注册并归还配额。`BeginProtocolResponse`/`FinishProtocolResponse` 把慢日志最终写入延迟到网络响应完成之后，以补入真实 `WriteSQLRespTotal`。
@@ -96,6 +96,8 @@ DML/统计方法包括：`read_session_kv`、`apply_session_kv_mutations`、`exe
 行锁生命周期从悲观事务/锁定语句获取开始，记录在会话 `held_row_locks` 和全局 holder map；commit、rollback、死锁牺牲、TTL 过期都会走 `release_all_row_locks` 并通知所有 waiter。真实 TiKV 分支仍把已获取键记入会话集合，以便事务边界统一清理，但等待与死锁事实由 TiKV lock manager 决定。
 
 `finish_transaction_with_retry` 先把 transaction 从 `state` 中 `take` 出来，避免提交过程中会话仍表现为活动事务；局部 `ReleaseMDL` 的 `Drop` 保证函数任意退出路径清理 MDL。最小 commit TS failpoint 前会提前释放进程内行锁，注释明确用于 panic unwind 不泄漏 ownership。prepared statement 在注册时 reserve、close 时 release；若后续新增错误路径，必须保证已 reserve 的计数能被归还。
+
+提交阶段的空回调覆盖 KV 提交和后端清理期间的 MemDB 占用变化。会话已有的取消信号保持原值，对应 Go 提交 `b127b9ab2b99cce1e020c299eeec175d7131f087` 在 `LazyTxn.Commit` 起始阶段做的保护。
 
 statement memory tracker 作为 session root tracker 的子节点存在，由初始化/仲裁 guard 在语句结束时 detach、释放配额并保留峰值供测试读取；`ChargeBoundLongData` 在 Consume 前检查限额，避免无响应的 `COM_STMT_SEND_LONG_DATA` 触发 OOM action。协议慢日志可暂存到 `pending_protocol_slow_logs`，直到 `FinishProtocolResponse` 得到网络写耗时后才最终写出。
 

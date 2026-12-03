@@ -1056,7 +1056,7 @@ impl ConcreteSession {
         let _ddl_commit_guard = (pending_schema.is_some() || namespace_dirty)
             .then(|| self.domain.lock_transactional_ddl());
         let (
-            transaction,
+            mut transaction,
             had_transaction,
             was_pessimistic,
             injected_commit_error,
@@ -1141,6 +1141,10 @@ impl ConcreteSession {
                 transaction_locking_table_ids,
             )
         };
+        if commit && let Some(transaction) = transaction.as_mut() {
+            // MemDB can report footprint changes during commit and cleanup after a kill.
+            transaction.SetMemoryFootprintChangeHook(Box::new(|_| {}));
+        }
         if need_min_commit_ts {
             // The transaction has already been detached from session state.
             // Releasing row locks here also makes a failpoint panic unwind

@@ -8,6 +8,69 @@ use std::sync::{
 };
 
 #[test]
+fn commit_cleanup_retires_the_killed_memory_hook_before_storage_commit() {
+    use astersql_util_memory::tracker::{LabelForMemDB, LabelForSession, NewTracker};
+    use astersql_util_sqlkiller::sqlkiller::{QueryInterrupted, SQLKiller};
+
+    let (_, session) = super::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+    for sql in [
+        "create database if not exists test",
+        "use test",
+        "create table commit_cleanup (id int)",
+        "begin pessimistic",
+        "insert into commit_cleanup values (1)",
+    ] {
+        session.execute(sql).unwrap();
+    }
+    for _ in 0..6 {
+        session
+            .execute("insert into commit_cleanup select * from commit_cleanup")
+            .unwrap();
+    }
+
+    let mut root = NewTracker(LabelForSession, -1);
+    root.IsRootTrackerOfSess = true;
+    root.Killer = Some(Box::new(SQLKiller::default()));
+    let mut footprint = NewTracker(LabelForMemDB, -1);
+    footprint.AttachTo(&mut *root);
+    root.Killer
+        .as_ref()
+        .unwrap()
+        .SendKillSignal(QueryInterrupted);
+    let report = Arc::new(move |bytes| {
+        // Keep the attached tracker's parent alive for each report.
+        let _root = &root;
+        footprint.ReplaceBytesUsed(bytes);
+    });
+    let active_report = Arc::downgrade(&report);
+    let cleanup_observed = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&cleanup_observed);
+    let cleanup_probe = astersql_kv::TransactionSchemaChecker(Arc::new(move |_| {
+        observed.store(true, Ordering::Relaxed);
+        // Mock KV reports memory on mutation. Emulate a last footprint report at
+        // the storage commit boundary if the original callback is still installed.
+        if let Some(report) = active_report.upgrade() {
+            report(4096);
+        }
+        Ok(())
+    }));
+    {
+        let mut state = session.state.borrow_mut();
+        let transaction = state.transaction.as_mut().unwrap();
+        transaction.SetMemoryFootprintChangeHook(Box::new(move |bytes| report(bytes as i64)));
+        transaction.SetOption(astersql_kv::SchemaChecker, Some(Box::new(cleanup_probe)));
+    }
+
+    session.finish_transaction(true).expect("commit succeeds");
+    assert!(cleanup_observed.load(Ordering::Relaxed));
+    let mut result = session
+        .execute("select count(*) from commit_cleanup")
+        .unwrap()
+        .remove(0);
+    assert_eq!(result.next_row().unwrap(), Some(vec!["64".to_owned()]));
+}
+
+#[test]
 fn crossks_align_lifecycle_opens_store_before_virtual_registration() {
     let (domain, _) = super::CreateAnalyzeSession().unwrap();
     let etcd = Arc::new(MemoryEtcdClient::default());
