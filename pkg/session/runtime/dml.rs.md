@@ -44,6 +44,8 @@ INSERT 的主流程位于 `execute_relational_insert_with_load_counts`：
 4. 对最终行集验证语句内唯一性和外键，生成 record、index 与可选 MLog mutation；必要时执行外键 cascade。整批 mutation 只在检查成功后进入 `apply_relational_mutations`，因此前一 tuple 不会提前发布。
 5. 更新 `DmlExecutionReport` 的 INSERT 阶段耗时、自增 alloc/rebase、首个实际分配的 `LastInsertID`、affected rows 和 message；最后比较写前/写后行集记录统计 delta，并为 TTL 表记录插入行数。
 
+非聚簇且启用 `SHARD_ROW_ID_BITS` 的表仍通过既有分配器取得隐式行号的低位。普通 INSERT 每隔 `tidb_shard_allocate_step` 行向会话生成器申请分片，最后一批按剩余行数计。每批共享同一高位分片，跨越事务步长余量的批次也保持完整。`IGNORE`、`REPLACE` 和 `ON DUPLICATE KEY UPDATE` 每次按一行消耗步长。事务标识来自实际 KV 事务的 StartTS。
+
 单表 UPDATE 在 `execute_relational_update` 中先扫描候选行，应用 AST predicate、排序和 `relational_dml_limit_window`；悲观/autocommit 删除或更新在取锁后会用最新快照与事务 overlay 再确认，避免等待锁期间并发写入造成陈旧 mutation。每个匹配行求值 assignment、重算生成列、重新编码主键/索引/MLog；未改变行不计 changed rows。之后依次验证唯一键、外键、RESTRICT/CASCADE，提交 mutation，并根据 `CLIENT_FOUND_ROWS` 在 matched 与 changed 间选择协议 affected rows。
 
 单表 DELETE 在 `execute_relational_delete` 中同样先筛选、排序和截取目标键；拿到删除锁后重新扫描最新视图并重验谓词，随后删除 record 与索引、追加 MLog、递归处理 FK delete cascade，再统一提交和记统计。join UPDATE/DELETE 由 `source.rs` 的 join 执行结果构造目标行，使用 record key 集合避免同一目标行被 join 多次修改。

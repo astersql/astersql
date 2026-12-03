@@ -16,6 +16,7 @@
 
 ## 主要符号
 
+- `RowIdShardGenerator` 为一次隐式行号分配返回同一个分片值。只在调用前余量为零时取样，计入整批后将余量饱和减至零。`set_step` 清空余量并继续原取样序列。与 Go `GetCurrentShard` 的余量行为一致，取样沿用 Rust INSERT 的混合函数。
 - `RetryInfo` / 私有 `RetryInfoAutoIDs`：保存 `Retrying`、待删除 prepared statement ID、RC 读时间戳，以及两组带读取游标的 ID。`Clean` 清空内容，`ResetOffset` 只把游标归零，`Add*ID` 与 `GetCurr*ID` 实现记录和顺序复用。
 - `TransactionContext`：组合 `TxnCtxNeedToRestore` 与 `TxnCtxNoNeedToRestore`，另有公平锁原子标志。前者包含 `TableDeltaMap`、缓存表、TTL 插入计数和悲观锁缓存；后者包含时间戳、隔离级别、savepoint、未改动锁 key、MDL 与当前语句锁缓存。
 - `RewritePhaseInfo`、`DurationOptimizer`、`TableDelta`、`SavepointRecord`：分别描述改写耗时、优化器阶段耗时、表统计增量和 savepoint 快照。`RewritePhaseInfo::Reset` 恢复默认值。

@@ -3499,6 +3499,26 @@ impl ConcreteSession {
                     _ => None,
                 }))
             }
+            ast::ExprKind::Binary { Op, L, R }
+                if Op == ">>" && self.sql_dialect() == ast::SqlDialect::MySQL =>
+            {
+                let to_integer = |value: &str| {
+                    // Row IDs may exceed the exact integer range of a double.
+                    relational_integer_value(value).map_or_else(
+                        || relational_numeric_prefix(value).unwrap_or_default().round() as i64,
+                        |integer| integer as i64,
+                    )
+                };
+                let Some(left) = self.relational_query_expression_value(L, row, group_rows)? else {
+                    return Ok(None);
+                };
+                let right = self.relational_query_expression_value(R, row, group_rows)?;
+                astersql_expression::right_shift(Ok(Some(to_integer(&left))), || {
+                    Ok(right.as_deref().map(to_integer))
+                })
+                .map(|value| value.map(|value| (value as u64).to_string()))
+                .map_err(|error| session_error("evaluate MySQL right shift", error))
+            }
             ast::ExprKind::Binary { Op, L, R } => {
                 let left = self.relational_query_expression_value(L, row, group_rows)?;
                 let right = self.relational_query_expression_value(R, row, group_rows)?;

@@ -26,6 +26,50 @@ use std::time::Duration;
 use std::time::Instant;
 use stmtctx_dependency::StatementContext;
 
+/// Supplies one shard per row-ID allocation and reuses it until the step is consumed.
+pub struct RowIdShardGenerator {
+    next_seed: u64,
+    step: u64,
+    remaining: u64,
+    current_shard: u64,
+}
+
+impl RowIdShardGenerator {
+    pub fn new(seed: u64, step: u64) -> Self {
+        Self {
+            next_seed: seed,
+            step,
+            remaining: 0,
+            current_shard: 0,
+        }
+    }
+
+    pub fn step(&self) -> u64 {
+        self.step
+    }
+
+    pub fn set_step(&mut self, step: u64) {
+        self.step = step;
+        self.remaining = 0;
+    }
+
+    pub fn shard_for(&mut self, count: u64) -> u64 {
+        if self.remaining == 0 {
+            // Retain the Rust INSERT mixer and draw once per allocation group.
+            self.current_shard = self
+                .next_seed
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(17);
+            self.next_seed = self.next_seed.wrapping_add(1);
+            self.remaining = self.step;
+        }
+        // An allocation can consume more than the remainder. The next call
+        // draws a shard, even when this call crosses the step boundary.
+        self.remaining = self.remaining.saturating_sub(count);
+        self.current_shard
+    }
+}
+
 // RetryInfo 保存一次事务重试所需的自增/自随机 ID 游标。
 /// 事务重试时复用自增（AUTO_INCREMENT）与自随机（AUTO_RANDOM）ID 的游标状态。
 #[derive(Default)]

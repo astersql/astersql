@@ -503,7 +503,7 @@ pub(super) fn relational_table_expression_value(
 /// In particular, `BIT` values are represented as `0x…` so their bytes can
 /// round-trip losslessly. MySQL comparisons still treat that representation as
 /// an unsigned integer, including `BIT(64)` values above `i64::MAX`.
-fn relational_integer_value(value: &str) -> Option<i128> {
+pub(super) fn relational_integer_value(value: &str) -> Option<i128> {
     let value = value.trim();
     if let Some(hex) = value
         .strip_prefix("0x")

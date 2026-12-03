@@ -632,6 +632,13 @@ fn error(message: impl Into<String>) -> VariableError {
 
 /// 注册带上下限钳制的基础系统变量（TiFlash/执行时限等）。
 fn register_basic_clamped_vars() {
+    RegisterSysVar(int_var(
+        vardef::TiDBShardAllocateStep,
+        vardef::DefTiDBShardAllocateStep,
+        scope_both(),
+        1,
+        i64::MAX as u64,
+    ));
     let mut maintain_memory = int_var(
         "tidb_mview_maintain_mem_quota",
         2 << 30,

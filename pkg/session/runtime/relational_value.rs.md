@@ -23,7 +23,7 @@
 - `relational_truth` / `relational_boolean_value`：在 `Option<String>` 表示法与 SQL 三值布尔之间转换；`NULL` 保持 `None`，真/假输出为 `"1"`/`"0"`。
 - `relational_compare`：公共比较内核。优先比较两个向量，再比较整数（含 `0x...` BIT 和控制字符字节表示），再走浮点/数字前缀，最后退化为字符串顺序。
 - `relational_expression_compare`：结合 AST 类型线索，在字符串/非字符串混合时选择 DOUBLE 数值上下文；向量仍优先使用向量比较。
-- `relational_numeric_prefix`、`relational_integer_value`、`relational_float_string`：实现宽松数值前缀、无损 BIT 整数解释以及 NaN/无穷输出约定。
+- `relational_numeric_prefix`、`relational_integer_value`、`relational_float_string`：实现宽松数值前缀、无损 BIT 整数解释以及 NaN/无穷输出约定。`query.rs` 复用整数解析来读取聚合实参中参与右移的行号。
 - `parse_runtime_datetime`、`runtime_time_components`、`format_mysql_json`、`relational_hex_value`：集中处理时间、JSON 与二进制/十六进制的运行时文本格式。
 
 ### 表达式求值

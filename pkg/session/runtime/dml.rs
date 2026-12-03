@@ -2775,6 +2775,27 @@ impl ConcreteSession {
         let mut foreign_key_check_time = std::time::Duration::ZERO;
         let mut stats_before = working_rows.values().cloned().collect::<Vec<_>>();
         let exchange_target = self.insert_exchange_partition_target(&table)?;
+        let sharded_row_ids =
+            (table.ShardRowIDBits != 0 && !table.PKIsHandle && !table.IsCommonHandle).then(|| {
+                let start_ts = statement_transaction.as_ref().map_or_else(
+                    || {
+                        self.state
+                            .borrow()
+                            .transaction
+                            .as_ref()
+                            .map_or(0, |transaction| transaction.StartTS())
+                    },
+                    |transaction| transaction.StartTS(),
+                );
+                let step = self.row_id_shard_step();
+                let batch_size = if plan.Replace || plan.Ignore || !plan.OnDuplicate.is_empty() {
+                    1
+                } else {
+                    usize::try_from(step).unwrap_or(usize::MAX)
+                };
+                (start_ts, step, batch_size)
+            });
+        let mut row_id_shard = 0;
         let mut prepared_rows = Vec::with_capacity(statement.Lists.len());
         for (row_index, expressions) in statement.Lists.iter().enumerate() {
             let row_columns = if statement.Columns.is_empty() && expressions.is_empty() {
@@ -3570,7 +3591,7 @@ impl ConcreteSession {
             }
             if !table.PKIsHandle && !table.IsCommonHandle {
                 let (mut handle, _) = self.allocate_runtime_auto_id(table.ID, None, 2, 1, 1)?;
-                if table.ShardRowIDBits != 0 {
+                if let Some((start_ts, step, batch_size)) = sharded_row_ids {
                     let shard_bits = table.ShardRowIDBits.min(15) as u32;
                     let incremental_bits = 63_u32.saturating_sub(shard_bits);
                     let incremental_mask = (1_u64 << incremental_bits) - 1;
@@ -3579,8 +3600,11 @@ impl ConcreteSession {
                             "[autoid:1467]Failed to read auto-increment value from storage engine",
                         ));
                     }
-                    let shard = handle.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
-                        >> (64 - shard_bits);
+                    if row_index % batch_size == 0 {
+                        let count = batch_size.min(statement.Lists.len() - row_index);
+                        row_id_shard = self.allocate_row_id_shard(start_ts, step, count as u64);
+                    }
+                    let shard = row_id_shard >> (64 - shard_bits);
                     handle = (shard << incremental_bits) | handle;
                 }
                 row.insert("_tidb_rowid".to_owned(), Some(handle.to_string()));

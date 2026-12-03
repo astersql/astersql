@@ -183,6 +183,8 @@ mod scan_adapter_runtime_test;
 mod select_into;
 mod session;
 pub mod session_factory;
+#[cfg(test)]
+mod shard_row_id_test;
 pub mod system_session;
 use session::RuntimeForeignKeyDeleteCascade;
 #[cfg(test)]

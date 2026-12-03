@@ -1541,7 +1541,9 @@ impl ConcreteSession {
         let transaction_store_labels = astersql_config::get_global_config().labels.clone();
         let transaction_scope = runtime_txn_scope(&transaction_store_labels);
         let transaction_info_schema = self.domain.info_schema();
+        let shard_step = self.row_id_shard_step();
         let mut state = self.state.borrow_mut();
+        state.row_id_shard_generator(transaction.StartTS(), shard_step);
         transaction.SetOption(
             kv::EnableAsyncCommit,
             Some(Box::new(state.enable_async_commit)),
@@ -7466,6 +7468,28 @@ impl ConcreteSession {
                     self.set_warning(warning.to_string());
                 }
                 self.domain.set_global_system_variable(&name, &normalized);
+                continue;
+            }
+            if name == astersql_sessionctx_vardef::TiDBShardAllocateStep {
+                let value = value.trim_matches(['\'', '"']);
+                if is_global {
+                    let (normalized, warnings) = self
+                        .session_vars
+                        .ValidateAndSetGlobalSystemVar(
+                            &name,
+                            value,
+                            astersql_sessionctx_vardef::ScopeGlobal,
+                        )
+                        .map_err(|error| SessionError::new(error.to_string()))?;
+                    for warning in warnings {
+                        self.set_warning(warning.to_string());
+                    }
+                    self.domain.set_global_system_variable(&name, &normalized);
+                } else {
+                    self.session_vars
+                        .SetHintSystemVarWithOldState(&name, value)
+                        .map_err(|error| SessionError::new(error.to_string()))?;
+                }
                 continue;
             }
             if self.execute_mem_arbitrator_set(is_global, &name, &value)? {

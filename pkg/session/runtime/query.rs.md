@@ -15,6 +15,8 @@ MySQL `SOUNDEX` 的投影保留正式签名描述，嵌套表达式和筛选复�
 5. 为复杂查询提供通用入口。`relational_select_requires_full_query` 判断 CTE、派生表、多源、视图、分组、HAVING、聚合、子查询、校验和与 JSON/时间表达式是否必须进入 `source.rs` 的完整查询路径；`execute_full_relational_select` 临时安装语句快照并恢复会话状态。
 6. 连接查询与写入。`execute_insert_select` 先执行查询子树，再构造 values 形式的 `ast::InsertStmt`，最终复用 `execute_relational_insert` 的默认值、冲突处理、约束与原子写入逻辑。
 
+MySQL 完整关系查询中的 `>>` 支持作为聚合实参。关系求值保留隐式行号的整数精度，交给表达式层执行无符号右移，结果再进入 `COUNT(DISTINCT ...)` 等已有聚合逻辑。
+
 ## 主要符号
 
 - `RelationalRow = (i64, HashMap<String, Option<String>>)`（第 58 行）：内部行携带 handle 和“列名到可空字符串值”的映射。SQL `NULL` 用 `None` 表示，传给客户端时由 `execute_relational_query_record_set` 转为 `SHOW_NULL_CELL`。

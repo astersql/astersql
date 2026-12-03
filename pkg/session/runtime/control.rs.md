@@ -15,6 +15,7 @@ DML 与统计辅助：为特殊的 session KV 表执行 INSERT/UPDATE/DELETE，�
 - 时间戳与变量控制：解析 `SET` 表达式、读写用户/系统变量，维护事务隔离、stale read、全局开关、计划缓存失效和相关 Domain 状态。关键符号为 `select_variable`、`evaluate_set_expression`、`evaluate_stale_read_ts`、`execute_set`、`SetSessionSystemVar`。
 - `execute_set` 通过既有变量写入路径设置 `tidb_enable_new_only_full_group_by_check`，值由布尔变量定义归一化。
 - `execute_set` 按布尔系统变量规则处理 `tidb_allow_remove_auto_inc`，将归一化后的值写入当前会话。使用 `SET GLOBAL` 时返回 1228。
+- `execute_set` 通过变量注册表校验 `tidb_shard_allocate_step`（含 `DEFAULT`）。会话写入供后续 INSERT 批次读取，全局写入发布到 Domain。`begin_transaction` 以开始时的会话步长重置分片剩余额度。
 - 管理语句：维护资源组运行时映射及默认资源组持久化；执行当前具体运行时支持的用户、角色和授权变更，并拒绝必须进入完整 planner/executor ABI 的选项。关键符号为 `execute_create_resource_group`、`execute_alter_resource_group`、`execute_alter_user`、`execute_create_user`、`execute_grant_role`、`execute_revoke_role`、`execute_grant`、`execute_revoke`。
 - 内存控制：为长数据、编译期和执行期建立 tracker/仲裁 guard，清理内存敏感计划缓存并保存测试可观测值。关键符号为 `ChargeBoundLongData`、`begin_compile_memory_arbitration`、`init_statement_memory_tracker`、`begin_statement_memory_arbitration`。
 

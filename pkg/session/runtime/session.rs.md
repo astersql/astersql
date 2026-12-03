@@ -14,6 +14,8 @@
 
 ## 主要符号
 
+- `SessionState::row_id_shard_generator` 按 KV 事务 StartTS 识别分片步长重置边界。生成器由会话持有，跨事务保留取样序列，会话结束时释放。显式和隐式事务在 `begin_transaction` 确定步长，autocommit `INSERT` 在首次分片分配时确定步长。
+- `ConcreteSession::row_id_shard_step` 从规范变量缓存读取步长。`allocate_row_id_shard` 为一批隐式行号从当前事务消耗一个共享分片。
 - `ValidateDiagnosticBootstrap`：只读检查 KV bootstrap version 为正、SQL bootstrapped 标志为 True，且 `mysql.tidb` 版本存在并与 KV 一致；返回实际版本，不要求升级到当前版本。
 - `load_diagnostic_metadata_readers`：扫描既有权限表与 `mysql.bind_info`，向共享权限/绑定缓存装载查询所需状态。
 - `CanonicalBootstrapVariableRuntime::add_analyze_options_ndv_rate`：执行 `ALTER TABLE mysql.analyze_options ADD COLUMN IF NOT EXISTS ndv_rate DOUBLE NOT NULL DEFAULT -1`，由正常升级链调用。

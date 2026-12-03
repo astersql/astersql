@@ -271,6 +271,7 @@ mod builtin_miscellaneous_kernel;
 mod builtin_miscellaneous_vec_kernel;
 #[path = "builtin_op.rs"]
 mod builtin_op_kernel;
+pub use builtin_op_kernel::right_shift;
 #[path = "builtin_op_vec.rs"]
 mod builtin_op_vec_kernel;
 #[path = "builtin_other.rs"]

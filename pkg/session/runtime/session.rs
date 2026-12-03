@@ -17,6 +17,7 @@
 
 use super::transaction::RuntimeSavepoint;
 use super::*;
+use astersql_sessionctx_variable::session::RowIdShardGenerator;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -187,6 +188,8 @@ pub(super) struct SessionState {
     pub(super) enable_shared_lock_promotion: bool,
     pub(super) foreign_key_checks: bool,
     pub(super) allow_auto_random_explicit_insert: bool,
+    /// Transaction start timestamp and session-owned shard generator.
+    pub(super) row_id_shard_generator: Option<(u64, RowIdShardGenerator)>,
     /// Session-local row encoder switch, matching Go SessionVars.RowEncoder.Enable.
     pub(super) row_encoder_enabled: bool,
     pub(super) foreign_key_check_in_shared_lock: bool,
@@ -438,6 +441,23 @@ pub(super) struct NamedPreparedStatement {
     pub(super) typed_plan_catalog_version: Option<u64>,
 }
 
+impl SessionState {
+    pub(super) fn row_id_shard_generator(
+        &mut self,
+        start_ts: u64,
+        step: u64,
+    ) -> &mut RowIdShardGenerator {
+        let (transaction_ts, generator) = self
+            .row_id_shard_generator
+            .get_or_insert_with(|| (start_ts, RowIdShardGenerator::new(start_ts, step)));
+        if *transaction_ts != start_ts {
+            *transaction_ts = start_ts;
+            generator.set_step(step);
+        }
+        generator
+    }
+}
+
 impl Default for SessionState {
     fn default() -> Self {
         let databases = [
@@ -499,6 +519,7 @@ impl Default for SessionState {
             enable_shared_lock_promotion: false,
             foreign_key_checks: true,
             allow_auto_random_explicit_insert: false,
+            row_id_shard_generator: None,
             row_encoder_enabled: true,
             foreign_key_check_in_shared_lock: false,
             constraint_check_in_place: astersql_sessionctx_vardef::DefTiDBConstraintCheckInPlace,
@@ -1366,6 +1387,22 @@ impl ConcreteSession {
         })?;
         cached_row.insert(column.to_ascii_lowercase(), Some(value));
         Ok(())
+    }
+
+    pub(super) fn row_id_shard_step(&self) -> u64 {
+        use astersql_sessionctx_vardef::{DefTiDBShardAllocateStep, TiDBShardAllocateStep};
+        self.session_vars
+            .GetSystemVar(TiDBShardAllocateStep)
+            .and_then(|step| step.parse::<i64>().ok())
+            .filter(|&step| step > 0)
+            .unwrap_or(DefTiDBShardAllocateStep) as u64
+    }
+
+    pub(super) fn allocate_row_id_shard(&self, start_ts: u64, step: u64, count: u64) -> u64 {
+        self.state
+            .borrow_mut()
+            .row_id_shard_generator(start_ts, step)
+            .shard_for(count)
     }
 
     pub(super) fn allocate_runtime_auto_id(

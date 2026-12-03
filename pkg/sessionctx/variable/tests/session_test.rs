@@ -1,5 +1,5 @@
-// Copyright 2015 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2015 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -768,33 +768,6 @@ pub fn TestSetStatus(t: &testing::T) {
     require::Equal(t, mysql::ServerStatusAutocommit|mysql::ServerStatusCursorExists, sv.Status());
 }
 
-// TestRowIDShardGenerator 对应 Go 的同名测试，保留原测试步骤、断言和外部依赖调用顺序。
-/// RowID 分片生成器取值范围。
-#[test]
-pub fn TestRowIDShardGenerator(t: &testing::T) {
-    let mut g = variable::NewRowIDShardGenerator(rand.New(rand.NewSource(12345)), 128) // #nosec G404);
-    // default settings
-    require::Equal(t, 128, g.GetShardStep());
-    let mut shard = g.GetCurrentShard(127);
-    require::Equal(t, int64(3535546008), shard);
-    require::Equal(t, shard, g.GetCurrentShard(1));
-    // reset alloc step
-    g.SetShardStep(5);
-    require::Equal(t, 5, g.GetShardStep());
-    // generate shard in step
-    shard = g.GetCurrentShard(1);
-    require::Equal(t, int64(1371624976), shard);
-    require::Equal(t, shard, g.GetCurrentShard(1));
-    require::Equal(t, shard, g.GetCurrentShard(1));
-    require::Equal(t, shard, g.GetCurrentShard(2));
-    // generate shard in next step
-    shard = g.GetCurrentShard(1);
-    require::Equal(t, int64(895725277), shard);
-    // set step will reset clear remain
-    g.SetShardStep(5);
-    require::NotEqual(t, shard, g.GetCurrentShard(1));
-}
-
 // TestUserVars 对应 Go 的同名测试，保留原测试步骤、断言和外部依赖调用顺序。
 /// 用户变量 set/get/unset。
 #[test]
@@ -1510,4 +1483,37 @@ fn go_test_plan_cache_and_prepared_statement_state() {
     assert_eq!(vars.PlanCacheValue.as_deref(), Some("cached"));
     vars.PlanCacheParams.Reset();
     assert!(vars.PlanCacheParams.AllParamValues().is_empty());
+}
+
+#[test]
+fn test_row_id_shard_generator() {
+    use astersql_sessionctx_variable::session::RowIdShardGenerator;
+
+    // Use the same seed and consumption sequence as TestRowIDShardGenerator.
+    // These full-width shard values come from the existing Rust mixer.
+    let mut generator = RowIdShardGenerator::new(12345, 128);
+    assert_eq!(generator.step(), 128);
+    let shard = generator.shard_for(127);
+    assert_eq!(shard, 14_147_668_672_115_327_577);
+    assert_eq!(generator.shard_for(1), shard);
+
+    generator.set_step(5);
+    assert_eq!(generator.step(), 5);
+    let shard = generator.shard_for(1);
+    assert_eq!(shard, 13_243_288_012_739_346_120);
+    assert_eq!(generator.shard_for(1), shard);
+    assert_eq!(generator.shard_for(1), shard);
+    assert_eq!(generator.shard_for(2), shard);
+
+    let shard = generator.shard_for(1);
+    assert_eq!(shard, 12_338_907_353_363_495_735);
+    generator.set_step(5);
+    assert_ne!(generator.shard_for(1), shard);
+
+    generator.set_step(5);
+    let shard = generator.shard_for(3);
+    assert_eq!(generator.shard_for(3), shard);
+    let next = generator.shard_for(3);
+    assert_ne!(next, shard);
+    assert_eq!(generator.shard_for(1), next);
 }
