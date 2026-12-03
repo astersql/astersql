@@ -731,6 +731,9 @@ fn formatDatum(d: types::Datum, isLeftSide: bool) -> String {
         types::KindMysqlEnum => format!("\"{}\"", d.GetMysqlEnum().String()),
         types::KindMysqlSet => format!("\"{}\"", d.GetMysqlSet().String()),
         types::KindMysqlJSON => format!("\"{}\"", d.GetMysqlJSON().String()),
+        types::KindMysqlTime => d.GetMysqlTime().String(),
+        types::KindMysqlDuration => d.GetMysqlDuration().String(),
+        types::KindMysqlDecimal => d.GetMysqlDecimal().String(),
         types::KindBinaryLiteral | types::KindMysqlBit => {
             format!("\"{}\"", d.GetBinaryLiteral().String())
         }

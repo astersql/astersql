@@ -646,8 +646,47 @@ impl DataSource {
             .unwrap_or_default();
 
         let integer_handle = self.GetPKIsHandleCol();
+        let common_handle_index = self.TableInfo.Indices.iter().find(|index| index.Primary);
         let mut appended_handles = Vec::new();
         for path in &mut self.PossibleAccessPaths {
+            if path.IsCommonHandlePath
+                && let Some(index) = common_handle_index
+                && !self.CommonHandleCols.is_empty()
+            {
+                // A common handle is encoded as an index tuple. Integer
+                // handle range construction can discard part of a disjoint
+                // range and cannot use later key columns.
+                let detached = Self::detachCommonHandleRanges(
+                    &context,
+                    range_conditions.clone(),
+                    &self.CommonHandleCols,
+                    &self.CommonHandleLens,
+                )?;
+                path.Ranges = detached.Ranges.0;
+                path.AccessConds = detached.AccessConds;
+                path.TableFilters = detached.RemainedConds;
+                path.EqCondCount = detached.EqCondCount;
+                path.EqOrInCondCount = detached.EqOrInCount;
+                path.IsDNFCond = detached.IsDNFCond;
+                path.MinAccessCondsForDNFCond =
+                    usize::try_from(detached.MinAccessCondsForDNFCond).unwrap_or_default();
+                let mut estimate = statistics::DefaultRowEst(base_row_count);
+                if let Some(histogram) = histogram {
+                    estimate = cardinality::GetRowCountByIndexRanges(
+                        &cardinality_context,
+                        histogram,
+                        index.ID,
+                        &path.Ranges.iter().collect::<Vec<_>>(),
+                        &self.CommonHandleCols.iter().collect::<Vec<_>>(),
+                    )
+                    .map_err(|error| PlannerError(error.to_string()))?;
+                }
+                path.CountAfterAccess = estimate.Est;
+                path.MinCountAfterAccess = estimate.MinEst;
+                path.MaxCountAfterAccess = estimate.MaxEst;
+                path.CountAfterIndex = estimate.Est;
+                continue;
+            }
             if path.IsTablePath() {
                 let Some(handle) = handle_column.as_ref() else {
                     path.TableFilters = conditions.clone();
@@ -1539,7 +1578,20 @@ impl DataSource {
     pub fn PreparePossibleProperties(&self) -> PossiblePropertiesInfo {
         let mut orders = Vec::new();
         for path in &self.AllPossibleAccessPaths {
-            if path.IsIntHandlePath {
+            if path.IsCommonHandlePath {
+                let order = self
+                    .CommonHandleCols
+                    .iter()
+                    .zip(&self.CommonHandleLens)
+                    .take_while(|(_, length)| {
+                        **length == expression::types::UnspecifiedLength as isize
+                    })
+                    .map(|(column, _)| column.Clone())
+                    .collect::<Vec<_>>();
+                if !order.is_empty() {
+                    orders.push(order);
+                }
+            } else if path.IsIntHandlePath {
                 if let Some(column) = self.GetPKIsHandleCol() {
                     orders.push(vec![column]);
                 }
@@ -1615,6 +1667,29 @@ impl DataSource {
             self.base_mut().SetFDs(dependencies);
         }
         self.base().FDs().expect("initialized above")
+    }
+
+    /// 拆分公共句柄主键的访问范围和残余过滤条件。
+    pub(crate) fn detachCommonHandleRanges(
+        context: &base::ContextRef,
+        conditions: Vec<Expression>,
+        columns: &[Column],
+        lengths: &[isize],
+    ) -> Result<ranger::DetachRangeResult> {
+        if conditions.is_empty() {
+            return Ok(ranger::DetachRangeResult {
+                Ranges: ranger::FullNotNullRange(),
+                ..Default::default()
+            });
+        }
+        ranger::DetachCondAndBuildRangeForIndex(
+            context.GetRangerCtx(),
+            conditions,
+            columns.to_vec(),
+            lengths.iter().map(|length| *length as i32).collect(),
+            context.GetSessionVars().RangeMaxSize,
+        )
+        .map_err(|error| PlannerError(error.to_string()))
     }
 
     /// 由表路径构造 LogicalTableScan + TiKVSingleGather。

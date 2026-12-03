@@ -105,7 +105,7 @@ fn TestClusteredIndexPlansWithStats() {
 
     let record = Record();
     let mut mismatches = Vec::new();
-    for (sql, expected) in input.iter().zip(expected) {
+    for (sql, expected) in input.iter().zip(expected.iter_mut()) {
         let rows = match tk.Query(sql, Vec::new()) {
             Ok(rows) => rows.string_rows(),
             Err(error) => {
@@ -133,6 +133,13 @@ fn TestClusteredIndexPlansWithStats() {
         input.len(),
         mismatches.join("\n\n"),
     );
+    let quoted_format_sql = input[0].replacen("'plan_tree'", "\"PLAN_TREE\"", 1);
+    let quoted_format_plan =
+        ConvertRowsToStrings(&tk.MustQuery(&quoted_format_sql, Vec::new()).Rows());
+    let expected_plan: Vec<String> =
+        serde_json::from_value(expected[0]["Plan"].clone()).expect("expected plan rows");
+    assert_eq!(quoted_format_plan, expected_plan, "{quoted_format_sql}");
+
     if record {
         suite
             .RecordTestCasesByName(name, output, false)

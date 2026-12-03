@@ -45,7 +45,7 @@ Rust 的 `GetMergeJoin` 从 `LogicalJoin` 构造单个节点。`GetMergeJoinCand
 
 典型的计划构造链如下：
 
-1. 规范寻优在通用枚举后调用 `GetMergeJoinCandidates`。该入口优先使用子计划已准备的列序列。对于有排序要求且没有已准备序列的一侧，可以从直接 DataSource 的访问路径读取有序属性。旧 cascades 和独立节点构造路径仍可直接调用 `GetMergeJoin`。
+1. 规范寻优在通用枚举后调用 `GetMergeJoinCandidates`。该入口优先使用子计划已准备的列序列。有排序要求或连接涉及公共句柄表时，缺少已准备序列的一侧可以从直接 DataSource 的访问路径读取有序属性。旧 cascades 和独立节点构造路径仍可直接调用 `GetMergeJoin`。
 2. `GetMergeJoin` 用逻辑连接类型创建 `BasePhysicalJoin`，深克隆左右单侧条件和其他条件，再逐个检查等值条件。只有可识别为“列与列运算”的标量函数才生成左右键；未识别条件不会在此自动转入 `OtherConditions`。
 3. 对每个左连接键，从 `RetType` 通过 `ranger::chunk::GetCompareFunc` 取得比较器并包装为 `Arc`。随后节点以升序默认值返回。
 4. `Init` 安装带上下文、类型名、查询块偏移及统计信息的 `BasePhysicalPlan`。上游再设置孩子、孩子所需属性或 `Desc`。

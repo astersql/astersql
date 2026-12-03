@@ -1644,17 +1644,18 @@ impl ConcreteSession {
             ));
         }
         let node = statements.remove(0);
-        let statement = if node.as_any().is::<ast::ExplainStmt>() {
+        let (statement, explain_format) = if node.as_any().is::<ast::ExplainStmt>() {
             let mut explain = node
                 .into_any()
                 .downcast::<ast::ExplainStmt>()
                 .map_err(|_| SessionError::new("invalid EXPLAIN statement"))?;
-            explain
+            let statement = explain
                 .stmt
                 .take()
-                .ok_or_else(|| SessionError::new("EXPLAIN has no child statement"))?
+                .ok_or_else(|| SessionError::new("EXPLAIN has no child statement"))?;
+            (statement, explain.Format)
         } else {
-            node
+            (node, String::new())
         };
         let database = self.current_database();
         let explain_cte_display_id = statement
@@ -2279,19 +2280,9 @@ impl ConcreteSession {
                 optimized
             })?;
         let mut lines = Vec::new();
-        let plan_tree_format = statement_sql
-            .to_ascii_lowercase()
-            .replace([' ', '\t', '\r', '\n'], "")
-            .contains("format='plan_tree'");
-        let cost_trace_format = statement_sql
-            .to_ascii_lowercase()
-            .replace([' ', '\t', '\r', '\n'], "")
-            .contains("format='cost_trace'");
-        let compact_explain = statement_sql
-            .to_ascii_lowercase()
-            .replace([' ', '\t', '\r', '\n'], "");
-        let verbose_format = compact_explain.contains("format='verbose'")
-            || compact_explain.contains("format=verbose");
+        let plan_tree_format = explain_format.eq_ignore_ascii_case("plan_tree");
+        let cost_trace_format = explain_format.eq_ignore_ascii_case("cost_trace");
+        let verbose_format = explain_format.eq_ignore_ascii_case("verbose");
         if plan_tree_format {
             self.explain_scalar_physical_tree(
                 physical.as_ref(),

@@ -799,6 +799,67 @@ fn get_canonical_plan_cost_ver2_inner<'a>(
             return Ok(costusage_dependency::mul_cost_ver2(&cost, 1.0));
         }
     }
+    if let Some(join) = any.downcast_ref::<physicalop::PhysicalMergeJoin>() {
+        let children = plan.children();
+        if let [left, right] = children.as_slice() {
+            let left = *left;
+            let right = *right;
+            let left_rows = left.stats_count().max(1.0);
+            let right_rows = right.stats_count().max(1.0);
+            let base = &join.BasePhysicalJoin;
+            let (cpu_name, cpu) = if task == property_dependency::MppTaskType {
+                ("tiflash_cpu_factor", 2.4)
+            } else {
+                ("tidb_cpu_factor", 49.9)
+            };
+            let mut parts = vec![
+                cost_of_child(left, task, option, inl, context)?,
+                cost_of_child(right, task, option, inl, context)?,
+            ];
+            for (rows, conditions) in [
+                (left_rows, &base.LeftConditions),
+                (right_rows, &base.RightConditions),
+                (left_rows + right_rows, &base.OtherConditions),
+            ] {
+                let filters = canonical_num_functions(conditions);
+                parts.push(canonical_term(
+                    option,
+                    "cpu",
+                    cpu_name,
+                    cpu,
+                    rows * filters,
+                    format!("{}*filters({filters})", canonical_number(rows)),
+                ));
+            }
+            for (rows, keys) in [
+                (left_rows, &base.LeftJoinKeys),
+                (right_rows, &base.RightJoinKeys),
+            ] {
+                // The keys are materialized columns, each with Go's 0.01
+                // expression weight in the grouping cost.
+                let columns: f64 = keys.iter().map(|_| 0.01).sum();
+                parts.push(canonical_term(
+                    option,
+                    "group",
+                    cpu_name,
+                    cpu,
+                    rows * columns,
+                    format!("{}*cols({columns})", canonical_number(rows)),
+                ));
+            }
+            let variables = plan.s_ctx().GetSessionVars();
+            let factor_name = vardef_dependency::TiDBOptMergeJoinCostFactor;
+            let factor = variables
+                .GetSystemVar(factor_name)
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(vardef_dependency::DefOptMergeJoinCostFactor);
+            variables.RecordRelevantOptVar(factor_name);
+            return Ok(costusage_dependency::mul_cost_ver2(
+                &costusage_dependency::sum_cost_ver2(&parts),
+                factor,
+            ));
+        }
+    }
     if let Some(join) = any.downcast_ref::<physicalop::PhysicalHashJoin>() {
         let children = plan.children();
         if children.len() == 2 {

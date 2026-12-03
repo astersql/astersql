@@ -100,10 +100,7 @@ pub fn GetMergeJoinCandidates(
 ) -> Vec<PhysicalMergeJoin> {
     use logicalop::LogicalPlan;
 
-    if prop.TaskTp != property::RootTaskType
-        || (prop.IsSortItemEmpty()
-            && (logical.LeftProperties.is_empty() || logical.RightProperties.is_empty()))
-    {
+    if prop.TaskTp != property::RootTaskType {
         return Vec::new();
     }
     let Some(ctx) = logical.SCtx().cloned() else {
@@ -112,24 +109,34 @@ pub fn GetMergeJoinCandidates(
     let [left, right] = logical.Children() else {
         return Vec::new();
     };
-    // The canonical planner can ask its existing access-path enumerator for
-    // orders when a required order reaches a join without prepared properties.
+    // A clustered table can preserve primary key order at no sort cost,
+    // even when the join's parent has no required order.
+    let can_derive_orders = !prop.IsSortItemEmpty()
+        || [left, right].iter().any(|child| {
+            child
+                .as_any()
+                .downcast_ref::<logicalop::DataSource>()
+                .is_some_and(|source| source.TableInfo.IsCommonHandle)
+        });
     let source_orders = |child: &dyn LogicalPlan| {
         child
             .as_any()
             .downcast_ref::<logicalop::DataSource>()
             .map_or_else(Vec::new, |source| source.PreparePossibleProperties().Orders)
     };
-    let left_orders = if logical.LeftProperties.is_empty() && !prop.IsSortItemEmpty() {
+    let left_orders = if logical.LeftProperties.is_empty() && can_derive_orders {
         source_orders(left.as_ref())
     } else {
         logical.LeftProperties.clone()
     };
-    let right_orders = if logical.RightProperties.is_empty() && !prop.IsSortItemEmpty() {
+    let right_orders = if logical.RightProperties.is_empty() && can_derive_orders {
         source_orders(right.as_ref())
     } else {
         logical.RightProperties.clone()
     };
+    if left_orders.is_empty() || right_orders.is_empty() {
+        return Vec::new();
+    }
     let (left_keys, right_keys) = logical.GetJoinKeys();
     if left_keys.is_empty()
         || left_keys.len() != logical.EqualConditions.len()

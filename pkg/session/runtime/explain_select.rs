@@ -3831,6 +3831,74 @@ impl ConcreteSession {
         if let Some(source_node) = source_node.as_ref() {
             collect_physical_table_sources(source_node, &mut physical_sources);
         }
+        // A statistics-backed range or outer join needs the same candidate
+        // selection as execution. The compact renderer cannot account for
+        // the cost of a covering index, cluster order, or partial aggregation.
+        if format.eq_ignore_ascii_case("plan_tree")
+            && self.sql_dialect() == ast::SqlDialect::MySQL
+            && !statement.Distinct
+            && statement.With.is_none()
+            && statement.GroupBy.is_empty()
+            && statement.Having.is_none()
+            && statement.OrderBy.is_empty()
+            && statement.Limit.is_none()
+            && statement.lock_info.is_none()
+            && statement.TableHints.is_empty()
+            && statement.SelectStmtOpts.TableHints.is_empty()
+            && statement.Fields.Fields.iter().all(|field| {
+                field.Expr.as_ref().is_some_and(|expr| {
+                    matches!(expr.Kind, ast::ExprKind::Column(_))
+                        || matches!(&expr.Kind, ast::ExprKind::AggregateFunction { Name, .. }
+                            if Name.eq_ignore_ascii_case("count") || Name.eq_ignore_ascii_case("sum"))
+                })
+            })
+            && match physical_sources.as_slice() {
+                [_] => matches!(
+                    statement.Where.as_ref().map(|predicate| &predicate.Kind),
+                    Some(ast::ExprKind::Binary { Op, L, R })
+                        if matches!(Op.as_str(), "<" | "<=" | ">" | ">=" | "<>" | "!=")
+                            && matches!(
+                                (&L.Kind, &R.Kind),
+                                (ast::ExprKind::Column(_), ast::ExprKind::Value(_))
+                                    | (ast::ExprKind::Value(_), ast::ExprKind::Column(_))
+                            )
+                ) && statement.From.as_ref().is_some_and(|from| from.TableRefs.Right.is_none()),
+                [_, _] => statement.Where.is_none()
+                    && statement.From.as_ref().is_some_and(|from| {
+                        let join = &from.TableRefs;
+                        join.Tp == ast::JoinType::RightJoin
+                            && matches!(
+                                join.On.as_ref().map(|on| &on.Kind),
+                                Some(ast::ExprKind::Binary { Op, L, R })
+                                    if Op == "="
+                                        && matches!((&L.Kind, &R.Kind),
+                                            (ast::ExprKind::Column(_), ast::ExprKind::Column(_)))
+                            )
+                    }),
+                _ => false,
+            }
+            && physical_sources.iter().all(|source| {
+                if source.AsOf.is_some() || source.TableSample.is_some() {
+                    return false;
+                }
+                let database = if source.Source.Schema.L.is_empty() {
+                    self.current_database()
+                } else {
+                    source.Source.Schema.L.clone()
+                };
+                self.domain
+                    .stats_table(&database, &source.Source.Name.L)
+                    .filter(|(_, table)| table.Partition.is_none())
+                    .is_some_and(|(_, table)| {
+                        self.domain
+                            .stats_context()
+                            .physical_stats(table.ID)
+                            .is_some_and(|stats| !stats.pseudo && stats.initialized)
+                    })
+            })
+        {
+            return self.explain_optimized_relational_select(statement_sql);
+        }
         // A selection on the first column of a composite index can be pushed
         // through join reorder while the following index column satisfies
         // ORDER BY. Preserve that ordered access path instead of collapsing a

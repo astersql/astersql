@@ -122,6 +122,33 @@ impl LogicalTableScan {
         for ndv in stats.ColNDVs.values_mut() {
             *ndv = ndv.min(stats.RowCount);
         }
+        let source = self.Source.clone();
+        let common_handle_source = source
+            .as_ref()
+            .map(|source| source.borrow())
+            .filter(|source| {
+                source.TableInfo.IsCommonHandle && !source.CommonHandleCols.is_empty()
+            });
+        if let Some(source) = common_handle_source {
+            // Cascades can append predicates after building this scan.
+            // Rebuild composite ranges for the current access conditions.
+            if !self.AccessConds.is_empty() {
+                let context = self.SCtx().ok_or_else(|| {
+                    PlannerError("LogicalTableScan has no plan context".to_owned())
+                })?;
+                let detached = DataSource::detachCommonHandleRanges(
+                    context,
+                    self.AccessConds.clone(),
+                    &source.CommonHandleCols,
+                    &source.CommonHandleLens,
+                )?;
+                self.Ranges = detached.Ranges.0;
+                self.AccessConds = detached.AccessConds;
+                self.TableFilters.extend(detached.RemainedConds);
+            }
+            self.SetStats(stats.clone());
+            return Ok((stats, true));
+        }
         if let Some(handle) = &self.HandleCols {
             let context = self
                 .SCtx()

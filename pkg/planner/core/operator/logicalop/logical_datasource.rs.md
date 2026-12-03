@@ -42,7 +42,7 @@
 
 `AllConds` 是 Range、统计、部分索引判断的事实源；`PushedDownConds` 是可交给数据源/存储侧的子集。两者不能随意合并：上层仍需执行的表达式必须由 `PredicatePushDown` 返回，而关联条件虽含外层操作数，仍可借助本地列形成执行期 Range。
 
-`AllPossibleAccessPaths` 与 `PossibleAccessPaths` 也有不同生命周期。强制存储类型、谓词派生和部分索引检查会过滤或扩展当前路径；`PreparePossibleProperties` 使用完整路径集合枚举排序，`Convert2Gathers` 使用当前路径集合生成候选。访问路径中的 `CountAfterAccess`、`MinCountAfterAccess`、`MaxCountAfterAccess`、`CountAfterIndex` 必须同步维护，测试 `correlated_column_selectivity_*` 专门防止只修改点估计。
+`AllPossibleAccessPaths` 与 `PossibleAccessPaths` 也有不同生命周期。强制存储类型、谓词派生和部分索引检查会过滤或扩展当前路径；`PreparePossibleProperties` 使用完整路径集合枚举排序，`Convert2Gathers` 使用当前路径集合生成候选。公共句柄以主键列和每列的索引长度拆分访问条件，通过主键索引统计估算键范围。其原生顺序只覆盖主键中连续的全长列。访问路径中的 `CountAfterAccess`、`MinCountAfterAccess`、`MaxCountAfterAccess`、`CountAfterIndex` 必须同步维护，测试 `correlated_column_selectivity_*` 专门防止只修改点估计。
 
 `TableStats.HistColl` 以 `Arc<dyn Any + ...>` 形态共享。追加 common handle 到索引列映射时，代码先 `Copy` 直方图再发布新的 `Arc`，不原地修改其他计划可能共享的统计快照。`getGroupNDVs` 只读取索引声明列数量对应的映射前缀，避免物理追加句柄污染组合 NDV。
 

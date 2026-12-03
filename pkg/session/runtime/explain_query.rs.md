@@ -39,7 +39,7 @@
 3. `qualify_explain_select_tables` 为目录表补库名、展开视图，并递归处理 WITH/集合操作。
 4. `plan_context_with_params_and_explain` 创建 EXPLAIN 规划上下文；重置 `PlanID`/`PlanColumnID`，再由 `NewPlanBuilder`、`buildResultSetNode`、`DoOptimize` 得到逻辑计划和物理计划。构建期间新增的 planner warning 被映射为会话 warning 1815。
 5. 对 CTE 生产者单独优化：递归 CTE分别优化 seed/recursive part；非递归 MPP CTE走 `LogicalOptimizeForMpp`、`PhysicalOptimizeForMpp`，并用 `preserve_mpp_cte_seed_output_projection` 保持 schema。暂时从 `LogicalCTE` 取走的计划在所有正常结果路径上写回。
-6. 根据 `plan_tree`、`cost_trace`、`verbose` 或默认格式选择渲染器；随后追加 CTE producer 和已注册的 `ScalarSubqueryEvalCtx` 子树。
+6. 从解析后的 `ExplainStmt.Format` 选择 `plan_tree`、`cost_trace`、`verbose` 或默认渲染器。同一种格式支持 SQL 解析器认可的引号与大小写。随后追加 CTE producer 和已注册的 `ScalarSubqueryEvalCtx` 子树。
 7. 最后统一 CTE/列 ID、源表大小写、NULL-safe equality 顺序及少量浮点/动态范围文本，再返回 `ConcreteRecordSet`。
 
 ### 标量子查询 EXPLAIN

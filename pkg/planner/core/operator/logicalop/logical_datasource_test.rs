@@ -86,8 +86,7 @@ impl base::PlanContext for RangeTestContext {
     }
 }
 
-#[test]
-fn index_range_fallback_preserves_non_index_residuals() {
+fn range_test_context() -> base::ContextRef {
     let expr = exprstatic::NewExprContext(Vec::new());
     let ranger = base::RangerContext {
         TypeCtx: expression::types::DefaultStmtNoWarningContext.clone(),
@@ -100,13 +99,86 @@ fn index_range_fallback_preserves_non_index_residuals() {
         RegardNULLAsPoint: true,
         OptPrefixIndexSingleScan: false,
     };
-    let context: base::ContextRef = Arc::new(RangeTestContext {
+    Arc::new(RangeTestContext {
         next_id: AtomicI32::new(0),
         vars: planctx::variable::SessionVars::default(),
         expr,
         ranger,
         usage: base::BuiltinFunctionUsageCounter::default(),
-    });
+    })
+}
+
+#[test]
+fn common_handle_range_keeps_both_sides_of_a_datetime_inequality() {
+    let context = range_test_context();
+    let time_type = expression::types::NewFieldType(mysql::r#type::TypeDatetime);
+    let time_column = Column::new(*time_type.clone(), 1, 101, 0);
+    let time = expression::types::ParseDatetime(
+        &*expression::types::DefaultStmtNoWarningContext,
+        "2013-11-01",
+    )
+    .unwrap();
+    let value = expression::Constant::with_type(expression::types::NewTimeDatum(time), *time_type);
+    let comparison = expression::NewFunction(
+        context.GetExprCtx(),
+        parser_ast::NE,
+        *expression::types::NewFieldType(mysql::r#type::TypeTiny),
+        vec![Box::new(time_column.Clone()), Box::new(value)],
+    )
+    .unwrap();
+    let source = DataSource {
+        CommonHandleCols: vec![time_column, planner_column(2, 102)],
+        CommonHandleLens: vec![expression::types::UnspecifiedLength as isize; 2],
+        ..Default::default()
+    };
+    let detached = DataSource::detachCommonHandleRanges(
+        &context,
+        vec![comparison],
+        &source.CommonHandleCols,
+        &source.CommonHandleLens,
+    )
+    .unwrap();
+
+    assert_eq!(detached.AccessConds.len(), 1);
+    assert!(detached.RemainedConds.is_empty());
+    assert_eq!(
+        detached
+            .Ranges
+            .iter()
+            .map(|range| range.String())
+            .collect::<Vec<_>>(),
+        ["[-inf,2013-11-01 00:00:00)", "(2013-11-01 00:00:00,+inf]",],
+    );
+}
+
+#[test]
+fn common_handle_order_stops_at_a_prefix_key() {
+    let source = DataSource {
+        CommonHandleCols: vec![
+            planner_column(1, 101),
+            planner_column(2, 102),
+            planner_column(3, 103),
+        ],
+        CommonHandleLens: vec![
+            expression::types::UnspecifiedLength as isize,
+            2,
+            expression::types::UnspecifiedLength as isize,
+        ],
+        AllPossibleAccessPaths: vec![planner_util::AccessPath {
+            IsCommonHandlePath: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let orders = source.PreparePossibleProperties().Orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].len(), 1);
+    assert_eq!(orders[0][0].UniqueID, 101);
+}
+
+#[test]
+fn index_range_fallback_preserves_non_index_residuals() {
+    let context = range_test_context();
     let mut a = planner_column(1, 101);
     a.OrigName = "a".to_owned();
     let mut b = planner_column(2, 102);

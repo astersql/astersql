@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+规范物理归并连接的代价由两侧子计划、三类残余条件和两侧已物化连接键组成。连接键分组使用 Go 的列复杂度权重，会话代价因子在总和上应用。
+
 1. 为真实物理算子计算 Go 对齐的 v2 成本。`get_canonical_plan_cost_ver2_inner`按运行时类型覆盖 reader/exchange、Index Join/Hash Join、scan、projection/selection、聚合、sort/top-N 等算子，并在未命中特化分支时用通用的“子成本之和 + 本地成本”回退。
 2. 生成可复核的成本公式。`canonical_term`、`canonical_net_cost` 和 `costusage_dependency::new_cost_ver2` 同时构造数值与 trace 表达式；部分分支特意保留 Go trace 的括号或组合形状，例如 ExchangeSender 与 root HashAgg。
 3. 避免深物理计划递归耗尽 Rust 线程栈。`GetCanonicalPlanCostVer2` 使用显式 `Vec<CostRequest>` 工作栈和 `HashMap<CostRequestKey, CostVer2>` 缓存，按需先计算未完成子节点。

@@ -91,7 +91,7 @@ RustCodeGraph `status` 显示索引包含本文件并识别 56 个符号，文�
 - Go 方法错误通常是 `error` 或 `(*Range,error)`；Rust 为贴近调用形态使用 `Option<GoError>` 及元组，而不是统一的 `Result`。
 - Go collator 接口值可直接比较；Rust `checkCollators` 比较动态对象的 `TypeId`，`Range::Clone` 通过 `Collator::Clone` 克隆 trait object。
 - Go `unsafe.Sizeof(Range{})` 对应 Rust `size_of::<Range>()`；两者的数值均与各自 ABI 有关，测试只验证本实现内部公式，不要求跨语言字节数相等。
-- Rust `formatDatum` 为避免打印 Rust 枚举调试包装，显式提取浮点、bytes、string、ENUM、SET、JSON、binary literal/bit 的用户可见值；`types_test.rs::test_range_string_formats_mysql_named_values` 是 Rust 额外的格式兼容回归。
+- Rust `formatDatum` 显式提取浮点、十进制、日期时间、时长、bytes、string、ENUM、SET、JSON、binary literal/bit 的用户可见值。`types_test.rs` 校验命名数据类型以及十进制和日期时间边界的显示。
 
 Rust 测试复现 Go 的点范围、全范围、内存公式和大量交集案例，并额外检查多列交集保留粒度/Collator 数量。当前 Rust 独立测试未直接覆盖 `Encode`、`Subset`、`PrefixEqualLen`、`Redact`、`Equal`、`MutableRanges` 的全部分支；这些不能仅凭已有测试声称完全验证。
 

@@ -21,6 +21,28 @@
 use crate::test_support_aster_unit_test::int_range;
 use crate::{EmptyRangeSize, Range, Ranges, collate, types};
 
+#[test]
+fn decimal_and_datetime_bounds_use_sql_range_text() {
+    let decimal = types::NewDecimalDatum(
+        types_dependency::decimal::mydecimal::NewDecFromStringForTest("5429.125"),
+    );
+    let datetime = types::NewTimeDatum(
+        types::ParseDatetime(&*types::DefaultStmtNoWarningContext, "2013-11-01")
+            .expect("datetime bound"),
+    );
+    for (bound, text) in [(decimal, "5429.125"), (datetime, "2013-11-01 00:00:00")] {
+        let mut range = int_range(0, 0, false, true);
+        range.LowVal = vec![types::MinNotNullDatum()];
+        range.HighVal = vec![bound.clone()];
+        assert_eq!(range.String(), format!("[-inf,{text})"));
+        range.LowVal = vec![bound];
+        range.HighVal = vec![types::MaxValueDatum()];
+        range.LowExclude = true;
+        range.HighExclude = false;
+        assert_eq!(range.String(), format!("({text},+inf]"));
+    }
+}
+
 /// 由整型上下界构造 Range；`i64::MIN`/`MAX` 映射为 ±inf 哨兵 Datum。
 fn build_range(
     low_vals: &[i64],

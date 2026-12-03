@@ -40,7 +40,7 @@
 2. 构造入口创建 `LogicalTableScan::default()`，在存在上下文时调用 `Init`，随后从 `AccessPath` 复制 `AccessConds`、`TableFilters`、`Ranges` 和 `StoreType`，并设置 schema/输出名。
 3. 构造入口再建立 `TiKVSingleGather`，把扫描作为唯一孩子；gather 同时保留存储类型和表过滤条件。由此，本节点是 gather 下方的逻辑叶子。
 4. 通用优化过程通过 `LogicalPlan` trait 调用 `BuildKeyInfo` 和 `DeriveStats`。`BuildKeyInfo` 同步来源键；`DeriveStats` 可复用缓存，或重新计算统计和 Range。
-5. 有句柄列时，`DeriveStats` 取第 0 个句柄列的返回类型，将克隆的 `AccessConds`、ranger 上下文和类型交给 `ranger::BuildTableRange`。无句柄列时，它根据整数主键是否无符号选择 `ranger::FullIntRange`。
+5. 复合句柄使用主键索引的元组范围，保留开闭边界和不相交区间。整数句柄由 `DeriveStats` 取第 0 个句柄列的返回类型，使用 `ranger::BuildTableRange`。无句柄列时，根据整数主键是否无符号选择 `ranger::FullIntRange`。
 6. 属性准备阶段调用 `PreparePossibleProperties`，将句柄顺序和 TiFlash/MPP 能力交给优化器。Cascades pattern 将具体类型识别为 `OperandTableScan`。
 7. 旧 Cascades 的 `ImplTableScan::Match` 只接受无排序要求，或仅要求第一个句柄列顺序的属性；`OnImplement` 校验来源，构造物理扫描并复制表、列、Range，以及 `KeepOrder`/`Desc`。
 
