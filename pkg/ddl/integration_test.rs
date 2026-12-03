@@ -220,6 +220,27 @@ fn test_ddl_statements_back_fill() {
 /// 部分索引（partial index，带 WHERE 谓词）的建表/改表类型校验与限制。
 #[test]
 fn test_partial_index() {
+    let mut parser = astersql_parser::New();
+    for (sql, partial_primary) in [
+        ("alter table t3 add primary key(a) where a > 0", true),
+        ("alter table t3 add primary key(a)", false),
+        ("alter table t3 add unique index uk(a) where a > 0", false),
+    ] {
+        let statement = parser.ParseOneStmt(sql, "", "").unwrap();
+        let statement = statement
+            .as_any()
+            .downcast_ref::<astersql_parser_ast::AlterTableStmt>()
+            .unwrap();
+        let constraint = statement.Specs[0].Constraint.as_ref().unwrap();
+        let validation = crate::executor::validate_added_primary_key(constraint);
+        if partial_primary {
+            let error = validation.unwrap_err();
+            assert!(error.contains("[ddl:8200]"), "{error}");
+            assert!(error.contains("add partial index"), "{error}");
+        } else {
+            validation.unwrap();
+        }
+    }
     // TestPartialIndex 对应 Go 的 `func TestPartialIndex(t *testing.T) {`。
     let _case = record_case(RecordedCase {
         go_name: r#"TestPartialIndex"#,

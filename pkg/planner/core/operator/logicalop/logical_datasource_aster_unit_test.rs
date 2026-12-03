@@ -60,6 +60,46 @@ fn data_source_builds_primary_and_unique_keys() {
 }
 
 #[test]
+fn test_extractfd_commit_3045c5a() {
+    let mut source = DataSource::default();
+    for (offset, name) in ["partial_col", "regular_col", "payload"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = offset as i64 + 1;
+        let mut column = model::ColumnInfo::New(id, parser_ast::NewCIStr(name));
+        column.AddFlag(mysql::r#type::NotNullFlag);
+        column.Offset = offset as isize;
+        column.State = model::StatePublic;
+        source.Columns.push(column);
+        source.AppendTableCol(planner_column(id, 100 + id));
+    }
+    source.TableInfo.Columns = source.Columns.clone();
+    source.SetSchema(expression::NewSchema(source.TblCols.clone()));
+    for (offset, predicate) in [(0, "`partial_col` > 0"), (1, "")] {
+        source.TableInfo.Indices.push(model::IndexInfo {
+            Unique: true,
+            State: model::StatePublic,
+            ConditionExprString: predicate.to_owned(),
+            Columns: vec![model::IndexColumn {
+                Name: source.Columns[offset].Name.clone(),
+                Offset: offset as isize,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let mut parent = LogicalSelection::default();
+    parent.SetChildren(vec![Box::new(source)]);
+    let dependencies = parent.base_mut().ExtractFD();
+    let partial = fd::intset::NewFastIntSet(vec![101]);
+    let regular = fd::intset::NewFastIntSet(vec![102]);
+    let payload = fd::intset::NewFastIntSet(vec![103]);
+    assert!(!dependencies.InClosure(partial, payload.clone()));
+    assert!(dependencies.InClosure(regular, payload));
+}
+
+#[test]
 /// 验证父侧无用列时 PruneColumns 仍保留至少一列物理列。
 fn data_source_pruning_keeps_one_physical_column() {
     let mut source = DataSource::default();

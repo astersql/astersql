@@ -7,7 +7,7 @@
 ## 核心职责
 
 - 以 `TableInfo` 聚合一张基表、视图或序列的稳定 ID、列/索引/约束/外键、allocator 水位、分区、锁、放置策略、TiFlash、TTL、软删除、存储层级和表模式等元数据；`TableInfoVersion0..5` 与 `CurrLatestTableInfoVersion` 固化格式演进，`SepAutoInc` 只在版本至少为 V5 且 `AutoIDCache == 1` 时启用分离 allocator。
-- 维护表结构局部不变量。`Cols` 按 public 列的 `Offset` 建槽并保留空洞；`MoveColumnInfo` 在移动列后重建所有列偏移，同时修正普通索引列、`AffectColumn` 和 `ChangeStateInfo::DependencyColumnOffset`；`GetPrimaryKey` 优先显式主键，否则选第一个由完整、非隐藏、全 NOT NULL 列组成的 UNIQUE 索引。
+- 维护表结构局部不变量。`Cols` 按 public 列的 `Offset` 建槽并保留空洞；`MoveColumnInfo` 在移动列后重建所有列偏移，同时修正普通索引列、`AffectColumn` 和 `ChangeStateInfo::DependencyColumnOffset`；`GetPrimaryKey` 优先显式主键，否则选第一个由完整、非隐藏、全 NOT NULL 列组成的非部分 UNIQUE 索引。
 - 表达分区 DDL 的当前态和中间态。`PartitionInfo` 同时保存正式、添加中、删除中的定义以及 action/state；它负责状态清理、重叠分区读回退和不同 DDL 阶段应忽略的物理 ID，但不提交 DDL。
 - 保存并格式化附属对象：`FKInfo::String` 生成 SHOW CREATE 风格外键片段；`MaterializedViewLogTableName` 生成受最大表名长度约束的日志表名；`TTLInfo::GetJobInterval` 解析调度间隔；`StatsOptions` 自定义扁平 JSON；各枚举包装类型把持久化数值转换为稳定字符串。
 - 提供兼容性常量，包括隐藏列 ID/名、序列默认值、外键版本、TTL 新旧默认间隔和物化视图日志列名。

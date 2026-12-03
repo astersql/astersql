@@ -53,6 +53,8 @@
 
 ## 错误处理与边界
 
+`ungrouped_table_column` 为运行时规划和会话 SQL 路径共享单表直接列的 GROUP BY 检查。整数句柄主键或由分组覆盖的全非空普通唯一索引可决定投影列；带谓词的唯一索引没有整表决定关系。开启新式检查时，索引决定关系来自公开索引，公开主键直接形成严格依赖。该局部检查处理无 WHERE/HAVING 的直接列分组，并在分组覆盖部分唯一索引时检查其表键资格。复杂表达式及跨表依赖保留现有入口。
+
 可失败入口统一返回 `planbuilder::Result<T>`，错误是字符串包装 `BuilderError`，并用 `?` 向上传播。主要边界包括：USING 缺列、投影/赋值/handle 下标越界；UNION、集合运算、视图或递归 CTE 列数不一致；空集合输入；DISTINCT 键过长；ORDER BY 不在 DISTINCT 可见列中；负数或非整数 LIMIT；GROUP BY 位置越界及 ONLY_FULL_GROUP_BY 违规；窗口参数数目、frame 偏移、继承、重名、未知引用和循环引用错误；递归 CTE 的非法子查询引用。
 
 常量过滤有专门退化：WHERE 为 `true` 原样返回，`false` 返回同 schema 的零行 `TableDual`；LIMIT 的 offset/count 用饱和逻辑避免 `u64` 溢出，结果总量为零时也退化为 Dual。存储提示同时偏好 TiFlash 与 TiKV 时不失败，而是向 `warnings` 追加冲突信息并按 `buildDataSource` 当前分支选择 TiFlash；调用方若需要严格提示语义必须读取警告。

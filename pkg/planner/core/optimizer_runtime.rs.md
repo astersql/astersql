@@ -71,6 +71,8 @@ MPP CTE 路径先由 `LogicalOptimizeForMpp` 复用同一逻辑规则流水线�
 
 ## 错误处理与边界
 
+外连接内侧唯一性可从 schema 键或 DataSource 的索引元数据推导。索引元数据分支排除带谓词的唯一索引，避免 TopN 下推时移除仍用于限制连接结果的外层 LIMIT。
+
 多数变换统一返回 `expression::Error` 并用 `?` 向 `DoOptimize` 传播；来自 logical operator 的错误会在边界映射为 planner expression error。显式失败包括找不到普通物理计划、找不到 MPP CTE seed 计划、树形不满足必须的 child/schema/column 条件、clone 或 `resolve_indices` 失败。可选模式匹配通常返回原计划，只有语义必需的不变量才报错。
 
 保守边界包括：统计为 pseudo、实时行数/列数为零、reader 类型不受支持、总内存未知/不足时，不放宽超长列 chunk 复用；全文索引 dirty transaction 或残留未解析表达式会拒绝；MPP 入口不会悄悄退回 RootTask。物理树中的多处 `expect` 只用于前面已用类型/长度检查建立的不变量，但未来改变树形时必须同步这些守卫。

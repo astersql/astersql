@@ -81,6 +81,8 @@ RustCodeGraph 对目标符号的精确查询确认：`load_info_schema` 与 `loa
 
 ## 错误处理与边界
 
+`set_index_visibility` 在同一目录变更内检查主键。没有整数句柄主键时也保护元数据推导出的隐式主键。部分唯一索引仍可设为不可见。
+
 本文件统一返回 `kv::errors::SharedError`，Domain 再将其映射为 `DomainError::Ddl` 或 `DomainError::Store`。已存在/不存在库表、重复 rename 源或目标、无效 table-mode 转换、缺列/索引、表 ID 不匹配、无 TiFlash 配置、无效分区/交换条件等都会在操作闭包中返回错误；事务未提交，因此目录保持不变。
 
 外部回调也在持久化前运行。`drop_database_with_ttl` 的 `before_drop` 或 `alter_table_ttl` 的 `apply` 失败会中止元数据修改；Domain 层负责 TTL 外部注册的补偿。`create_materialized_view_log` 还要求 `mysql.tidb_mlog_purge_info` 存在且使用整数主键，否则不写任何部分结果。

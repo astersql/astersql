@@ -927,7 +927,7 @@ pub fn TableInfo2SchemaAndNames(
         ColumnInfos2ColumnsAndNames(ctx, db, table.Name.clone(), &table.Columns, table)?;
     let mut keys = Vec::new();
     for index in &table.Indices {
-        if !index.Unique || index.State != model::StatePublic {
+        if !index.Unique || index.State != model::StatePublic || index.HasCondition() {
             continue;
         }
         let mut key = Vec::new();

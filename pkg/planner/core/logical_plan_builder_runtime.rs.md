@@ -91,6 +91,8 @@ crate 边界由 `pkg/planner/core/Cargo.toml` 复核：上述依赖均是显式�
 
 ## 错误处理与边界
 
+聚合重写前，`validate_only_full_group_by` 对单表直接列查询应用共享表键检查。部分唯一索引不能让未分组的投影列通过，违规时返回 1055。
+
 所有主构建函数以 `Result<LogicalPlanRef, expression::Error>` 传播错误；表达式、聚合和元数据错误通常用 `?` 保留上游语义，局部结构错误用 `expression::errors::New`，GROUPING/ONLY_FULL_GROUP_BY 等兼容错误使用 `plannererrors` 的既有错误模板。
 
 已确认的重要边界包括：

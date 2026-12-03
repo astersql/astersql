@@ -946,7 +946,7 @@ impl ConcreteSession {
         Ok(())
     }
 
-    /// Validate the legacy `ONLY_FULL_GROUP_BY` error contract on the direct
+    /// Validate `ONLY_FULL_GROUP_BY` on the direct
     /// session execution path. Relational SELECT execution can bypass the
     /// planner-core runtime builder, so the boundary must reject the same
     /// invalid projection before evaluating groups.
@@ -975,6 +975,33 @@ impl ConcreteSession {
                     index + 1,
                     name
                 )));
+            }
+        }
+        if let Some(source) =
+            astersql_planner_core::logical_plan_builder::group_by_table_source(select)
+        {
+            let database = if source.Source.Schema.L.is_empty() {
+                self.current_database()
+            } else {
+                source.Source.Schema.L.clone()
+            };
+            let use_new_fd = self
+                .session_vars
+                .GetSystemVar(
+                    astersql_sessionctx_vardef::TiDBOptimizerEnableNewOnlyFullGroupByCheck,
+                )
+                .is_some_and(|value| astersql_sessionctx_variable::TiDBOptOn(&value));
+            if let Some((_, table)) = self.mdl_stats_table(&database, relation_name(&source.Source))
+                && let Some((position, name)) =
+                    astersql_planner_core::logical_plan_builder::ungrouped_table_column(
+                        select, &table, use_new_fd,
+                    )
+            {
+                return Err(SessionError::new(
+                    astersql_util_dbterror_plannererrors::ErrFieldNotInGroupBy
+                        .GenWithStackByArgs(&[position.into(), "SELECT list".into(), name.into()])
+                        .to_string(),
+                ));
             }
         }
         Ok(())

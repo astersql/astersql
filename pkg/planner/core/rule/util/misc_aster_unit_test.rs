@@ -152,6 +152,14 @@ fn index_key_classification_distinguishes_nullable_and_missing_columns() {
     assert!(key.is_none());
     assert_eq!(nullable.unwrap().len(), 2);
 
+    let mut partial = unique_index(&["a", "b"]);
+    partial.ConditionExprString = "`b` > 0".to_owned();
+    for table_columns in [&columns, &nullable_columns] {
+        let (nullable, key) = CheckIndexCanBeKey(&partial, table_columns, &schema);
+        assert!(nullable.is_none());
+        assert!(key.is_none());
+    }
+
     let (nullable, key) = CheckIndexCanBeKey(&unique_index(&["missing"]), &columns, &schema);
     assert!(nullable.is_none());
     assert!(key.is_none());

@@ -23,7 +23,7 @@
 - `IsColsAllFromOuterTable`：非空列集且所有 `UniqueID` 都在外表集合中才返回 `true`。空集返回 `false` 是有意契约。
 - `IsColFromInnerTable`：任一列的 `UniqueID` 位于内表集合即返回 `true`；空集自然为 `false`。
 - `CheckMaxOneRowCond`：检查等值条件列 ID 是否完整覆盖 `Schema.PKOrUK` 或 `Schema.NullableUK` 中的任意一组键；额外条件不影响结果。
-- `CheckIndexCanBeKey`：仅处理 `IndexInfo.Unique == true` 的索引，返回 `(nullable_unique_key, non_null_key)`。全部索引列存在且均为 `NOT NULL` 时仅第二项为 `Some`；列均存在但至少一列可空时仅第一项为 `Some`；非唯一或缺列时两项均为 `None`。
+- `CheckIndexCanBeKey`：仅处理 `IndexInfo.Unique == true` 的索引，返回 `(nullable_unique_key, non_null_key)`。全部索引列存在且均为 `NOT NULL` 时仅第二项为 `Some`；列均存在但至少一列可空时仅第一项为 `Some`；非唯一索引、部分索引或缺列时两项均为 `None`。
 - `SetPredicatePushDownFlagHook`、`PredicateSimplificationHook`、`PredicateSimplificationForJoinHook`：三种函数指针 ABI；后两者传递计划上下文、谓词所有权、常量传播开关和可选过滤器，Join 版本还传两侧 schema。
 - 三个 `Register*`：将函数指针写入相应 `OnceLock`，只有首次注册返回 `true`；重复初始化安全地返回 `false` 且不会替换既有实现。
 - `RuleInitHooksRegistered`：只检查三个槽是否全部安装，供初始化回归测试使用。

@@ -31,7 +31,7 @@
 4. **按类型求值**：`EvalExpr` 仅在表达式声明 `Vectorized()` 且调用方开启向量化时分派到 `VecEval*`；否则循环 `Chunk` 中每行，调用对应 `Eval*` 并把值或 NULL 追加到结果列。
 5. **谓词树处理**：`composeConditionWithBinaryOp` 以中点二分递归构建平衡 AND/OR 树，避免线性深度；`extractBinaryOpItems` 和 `splitNormalFormItems` 反向展开同名标量函数子树。
 6. **空拒绝推导**：`EvaluateExprWithNull` 先根据参数表达式决定是否禁用计划缓存，再递归将 Schema 内列换成 NULL、折叠 deferred constant 并重建函数。空拒绝上下文会额外跟踪 NULL 是否来自被替换列，避免在 AND/OR 含未知非常量项时过早折叠。
-7. **表元数据转换**：先为所有 `ColumnInfo` 创建列与名称，再用 mock Schema 解析虚拟生成列。最后 `TableInfo2SchemaAndNames` 仅把处于 public 状态、且所有索引列均 NOT NULL 的 unique index 记为 key；`PKIsHandle` 时还加入主键列。
+7. **表元数据转换**：先为所有 `ColumnInfo` 创建列与名称，再用 mock Schema 解析虚拟生成列。最后 `TableInfo2SchemaAndNames` 仅把处于 public 状态、无 WHERE 谓词且所有索引列均 NOT NULL 的 unique index 记为 key；`PKIsHandle` 时还加入主键列。
 
 ## 数据与状态
 

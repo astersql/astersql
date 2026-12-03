@@ -207,7 +207,8 @@ pub fn CheckIndexCanBeKey(
     columns: &[model::ColumnInfo],
     schema: &Schema,
 ) -> (Option<KeyInfo>, Option<KeyInfo>) {
-    if !index.Unique {
+    // Uniqueness restricted to the predicate does not establish a relation key.
+    if !index.Unique || index.HasCondition() {
         return (None, None);
     }
 

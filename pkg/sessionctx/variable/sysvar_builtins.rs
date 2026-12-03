@@ -950,6 +950,11 @@ fn register_basic_clamped_vars() {
         false,
         vardef::ScopeSession,
     ));
+    RegisterSysVar(bool_var(
+        vardef::TiDBOptimizerEnableNewOnlyFullGroupByCheck,
+        vardef::DefTiDBOptimizerEnableNewOFGB,
+        scope_both(),
+    ));
     let mut full_outer_join = bool_var(
         vardef::TiDBEnableFullOuterJoin,
         vardef::DefTiDBEnableFullOuterJoin,

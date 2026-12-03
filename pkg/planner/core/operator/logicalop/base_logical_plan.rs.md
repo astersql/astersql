@@ -47,7 +47,7 @@
 
 统计流程分两层：`RecursiveDeriveStats` 先递归要求所有子节点派生统计，再调用当前基座的 `DeriveStats`。缓存存在且 `reload == false` 时直接返回 `(缓存克隆, false)`；否则叶子构造一行统计、单子节点继承，多子节点明确报错。具体多输入或改变基数的算子必须覆盖 trait 方法，否则会触及这一错误边界。
 
-关键性质流程为：`BuildKeyInfo` 先递归子节点，再用 `HasMaxOneRow(tp, children)` 写入本节点缓存；`ExtractFD` 首次访问时递归合并子节点集合；`PreparePossibleProperties` 接收调用方已计算的子节点 TiFlash 布尔值并缓存合取结果。
+关键性质流程为：`BuildKeyInfo` 先递归子节点，再用 `HasMaxOneRow(tp, children)` 写入本节点缓存；`ExtractFD` 首次访问时通过 `LogicalPlan::ExtractFD` 合并子节点集合，允许 DataSource 提取自身的表键依赖；`PreparePossibleProperties` 接收调用方已计算的子节点 TiFlash 布尔值并缓存合取结果。
 
 任务缓存流程为：调用方取得逻辑时间戳作为回滚点；每次 `StoreTask` 都保存该键的旧值并推进本节点时间戳；`RollBackTaskMap(timestamp)` 从日志尾部弹出所有 `ts > timestamp` 的修改并恢复旧状态。这是单节点、后进先出的回滚，不会在本函数中递归子树。
 

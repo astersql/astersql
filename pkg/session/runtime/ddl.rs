@@ -2398,6 +2398,12 @@ impl ConcreteSession {
         astersql_planner_core::InstallPlannerExpressionFactory()
             .map_err(|error| SessionError::new(error.to_string()))?;
         for spec in &statement.Specs {
+            if spec.Tp == ast::AlterTableType::AddConstraint
+                && let Some(constraint) = &spec.Constraint
+            {
+                astersql_ddl::executor::validate_added_primary_key(constraint)
+                    .map_err(SessionError::new)?;
+            }
             for option in &spec.Options {
                 if option.Tp == ast::TableOptionType::Collate {
                     Self::validate_ddl_collation(&option.StrValue)?;

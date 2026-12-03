@@ -8243,6 +8243,7 @@ fn outer_join_inner_is_unique(join: &logicalop::LogicalJoin, inner_index: usize)
         .is_some_and(|source| {
             source.TableInfo.Indices.iter().any(|index| {
                 index.Unique
+                    && !index.HasCondition()
                     && !index.Columns.is_empty()
                     && index.Columns.iter().all(|index_column| {
                         usize::try_from(index_column.Offset)

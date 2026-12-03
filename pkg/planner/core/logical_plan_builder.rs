@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2015 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -10,7 +11,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Copyright 2026 AsterSQL.
 
 // 逻辑计划构建器（简化骨架实现）。
 //
@@ -22,6 +22,7 @@ use crate::planbuilder::{
     BuilderError, PlanBuilder, Privilege, Result, TableInfo, Value, clauseCode, cteInfo, visitInfo,
 };
 use crate::task::{Expression, FieldType, JoinType, PlanKind, PlanNode, StatsInfo, TypeCode};
+use expression_dependency as expression;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1935,6 +1936,107 @@ pub fn checkColFuncDepend(
         || dependencies
             .iter()
             .any(|(determinant, dependent)| groups.contains(determinant) && *dependent == column)
+}
+
+/// Table source for the base-column GROUP BY dependency check shared by both SQL paths.
+pub fn group_by_table_source(select: &crate::ast::SelectStmt) -> Option<&crate::ast::TableSource> {
+    let join = &select.From.as_ref()?.TableRefs;
+    if select.GroupBy.is_empty() || select.With.is_some() || join.Right.is_some() {
+        return None;
+    }
+    match join.Left.as_deref()? {
+        crate::ast::ResultSetNode::TableSource(source)
+            if source.QuerySource.is_none() && source.FunctionSource.is_none() =>
+        {
+            Some(source)
+        }
+        _ => None,
+    }
+}
+
+/// Finds an ungrouped base column when a partial index would otherwise supply a key.
+pub fn ungrouped_table_column(
+    select: &crate::ast::SelectStmt,
+    table: &expression::model::TableInfo,
+    use_new_fd: bool,
+) -> Option<(usize, String)> {
+    let source = group_by_table_source(select)?;
+    // Other predicates can establish single-value dependencies in Go. This
+    // check handles the table-key dependency path for unfiltered groups.
+    if select.Where.is_some() || select.Having.is_some() || table.IsView() {
+        return None;
+    }
+    let relation = if source.AsName.L.is_empty() {
+        &source.Source.Name
+    } else {
+        &source.AsName
+    };
+    let resolve = |expr: &crate::ast::ExprNode| {
+        let mut expr = expr;
+        while let crate::ast::ExprKind::Parentheses(inner) = &expr.Kind {
+            expr = inner;
+        }
+        let crate::ast::ExprKind::Column(name) = &expr.Kind else {
+            return None;
+        };
+        if (!name.Table.L.is_empty() && name.Table.L != relation.L)
+            || (!name.Schema.L.is_empty() && name.Schema.L != source.Source.Schema.L)
+        {
+            return None;
+        }
+        table
+            .Columns
+            .iter()
+            .find(|column| column.Name.L == name.Name.L && !column.Hidden)
+    };
+    let grouped = select
+        .GroupBy
+        .iter()
+        .map(|item| resolve(&item.Expr).map(|column| column.ID))
+        .collect::<Option<HashSet<_>>>()?;
+    let is_grouped = |column: &expression::model::ColumnInfo| grouped.contains(&column.ID);
+    if table.PKIsHandle && table.GetPkColInfo().is_some_and(is_grouped) {
+        return None;
+    }
+    let covers_index = |index: &expression::model::IndexInfo, require_not_null: bool| {
+        !index.Columns.is_empty()
+            && index.Columns.iter().all(|part| {
+                table
+                    .Columns
+                    .get(part.Offset as usize)
+                    .is_some_and(|column| {
+                        is_grouped(column)
+                            && (!require_not_null
+                                || expression::mysql::HasNotNullFlag(column.GetFlag()))
+                    })
+            })
+    };
+    let has_partial_key = table
+        .Indices
+        .iter()
+        .any(|index| index.Unique && index.HasCondition() && covers_index(index, true));
+    let has_global_key = table.Indices.iter().any(|index| {
+        let public_primary = use_new_fd && index.IsPublic() && index.Primary;
+        !index.HasCondition()
+            && (public_primary || (index.Unique && (!use_new_fd || index.IsPublic())))
+            && covers_index(index, !public_primary)
+    });
+    if !has_partial_key || has_global_key {
+        return None;
+    }
+    select
+        .Fields
+        .Fields
+        .iter()
+        .enumerate()
+        .find_map(|(index, field)| {
+            let column = field
+                .Expr
+                .as_ref()
+                .filter(|_| !field.Auxiliary)
+                .and_then(resolve)?;
+            (!is_grouped(column)).then(|| (index + 1, format!("{}.{}", relation.O, column.Name.O)))
+        })
 }
 /// 从字面量解析无符号整数。
 pub fn getUintFromNode(value: &Value, require_integer: bool) -> (u64, bool, bool) {

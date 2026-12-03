@@ -192,6 +192,10 @@ pub trait LogicalPlan: Any {
     fn BuildKeyInfo(&mut self) {
         self.base_mut().BuildKeyInfo();
     }
+    /// 提取当前算子的函数依赖。
+    fn ExtractFD(&mut self) -> &fd::FDSet {
+        self.base_mut().ExtractFD()
+    }
     /// 谓词化简，默认递归子节点。
     fn PredicateSimplification(&mut self) {
         for child in self.Children_mut() {
@@ -448,7 +452,7 @@ impl BaseLogicalPlan {
         if self.fd_set.is_none() {
             let mut result = fd::FDSet::default();
             for child in &mut self.children {
-                result.AddFrom(child.base_mut().ExtractFD());
+                result.AddFrom(child.ExtractFD());
             }
             self.fd_set = Some(result);
         }

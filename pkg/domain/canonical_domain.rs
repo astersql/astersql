@@ -2098,6 +2098,11 @@ impl DdlMetadataService {
                 .cloned()
                 .ok_or_else(|| kv::errors::New(format!("unknown table {}.{}", key.0, key.1)))?;
             let mut new = old.clone();
+            let implicit_primary = invisible
+                && !new.PKIsHandle
+                && new
+                    .GetPrimaryKey()
+                    .is_some_and(|index| index.Name.L == index_name);
             let index = new
                 .Indices
                 .iter_mut()
@@ -2111,6 +2116,11 @@ impl DdlMetadataService {
                     new_tables: vec![(database, new)],
                     ..DdlMetadataChange::default()
                 });
+            }
+            if implicit_primary {
+                return Err(kv::errors::New(
+                    astersql_util_dbterror::ErrPKIndexCantBeInvisible.to_string(),
+                ));
             }
             // A suffix alone does not identify a modify-column temporary index.
             // Keep its visibility in sync only while it references changing columns.

@@ -642,7 +642,7 @@ impl TableInfo {
         }
     }
 
-    /// 返回显式主键；否则选择首个所有列均 NOT NULL、非隐藏且完整存在的 UNIQUE 索引。
+    /// 返回显式主键；否则选择首个所有列均 NOT NULL、非隐藏且完整存在的非部分 UNIQUE 索引。
     pub fn GetPrimaryKey(&self) -> Option<&IndexInfo> {
         let columns = self.Cols();
         let mut implicit = None;
@@ -650,7 +650,7 @@ impl TableInfo {
             if key.Primary {
                 return Some(key);
             }
-            if implicit.is_none() && key.Unique && !key.Columns.is_empty() {
+            if implicit.is_none() && key.Unique && !key.HasCondition() && !key.Columns.is_empty() {
                 let valid = key.Columns.iter().all(|index_column| {
                     columns
                         .iter()

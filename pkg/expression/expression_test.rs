@@ -18,6 +18,41 @@
 use crate::expression_core::*;
 use crate::*;
 
+#[test]
+fn TestTableInfo2SchemaAndNamesKeys() {
+    let context = exprstatic::NewExprContext(Vec::new());
+    let mut table = model::TableInfo::default();
+    table.Name = ast::NewCIStr("t");
+    for (offset, name) in ["partial_col", "regular_col"].into_iter().enumerate() {
+        let mut column = model::ColumnInfo::New(offset as i64 + 1, ast::NewCIStr(name));
+        column.SetType(mysql::TypeLonglong);
+        column.AddFlag(mysql::NotNullFlag);
+        column.Offset = offset as isize;
+        column.State = model::StatePublic;
+        table.Columns.push(column);
+    }
+    for (offset, name, predicate) in [
+        (0, "partial_unique", "`partial_col` > 0"),
+        (1, "regular_unique", ""),
+    ] {
+        table.Indices.push(model::IndexInfo {
+            Name: ast::NewCIStr(name),
+            Unique: true,
+            State: model::StatePublic,
+            ConditionExprString: predicate.to_owned(),
+            Columns: vec![model::IndexColumn {
+                Name: table.Columns[offset].Name.clone(),
+                Offset: offset as isize,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let (schema, _) = TableInfo2SchemaAndNames(&context, ast::NewCIStr("test"), &table).unwrap();
+    assert_eq!(schema.PKOrUK.len(), 1);
+    assert_eq!(schema.PKOrUK[0][0].ID, table.Columns[1].ID);
+}
+
 /// With* 选项应独立生效，且 TargetFieldType 保持指向同一目标类型。
 #[test]
 fn build_options_apply_independently_and_keep_target_reference() {

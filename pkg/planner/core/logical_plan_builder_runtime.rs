@@ -1332,7 +1332,7 @@ fn validate_grouping_function_arguments(
     Ok(())
 }
 
-/// Enforce the legacy `ONLY_FULL_GROUP_BY` contract before GROUP BY
+/// Enforce `ONLY_FULL_GROUP_BY` before GROUP BY
 /// expressions are rewritten. Go performs this check after expanding `*` and
 /// before building the aggregation; the runtime builder must do the same or a
 /// non-grouped projection is silently accepted.
@@ -1340,6 +1340,7 @@ fn validate_only_full_group_by(
     builder: &PlanBuilder,
     select: &crate::ast::SelectStmt,
     source: &dyn logicalop::LogicalPlan,
+    table: Option<&expression::model::TableInfo>,
 ) -> Result<(), expression::Error> {
     let only_full_group_by = builder
         .ctx
@@ -1376,6 +1377,18 @@ fn validate_only_full_group_by(
                 .GenWithStackByArgs(&[(field_index + 1).into(), "SELECT list".into(), name.into()])
                 .into());
         }
+    }
+    let use_new_fd = builder
+        .ctx
+        .GetSessionVars()
+        .GetSystemVar(vardef_dependency::TiDBOptimizerEnableNewOnlyFullGroupByCheck)
+        .is_some_and(|value| variable_dependency::TiDBOptOn(&value));
+    if let Some((position, name)) = table.and_then(|table| {
+        crate::logical_plan_builder::ungrouped_table_column(select, table, use_new_fd)
+    }) {
+        return Err(plannererrors::ErrFieldNotInGroupBy
+            .GenWithStackByArgs(&[position.into(), "SELECT list".into(), name.into()])
+            .into());
     }
     Ok(())
 }
@@ -1558,7 +1571,7 @@ fn build_select_runtime_inner(
         return Ok(plan);
     }
 
-    validate_only_full_group_by(builder, select, plan.as_ref())?;
+    validate_only_full_group_by(builder, select, plan.as_ref(), table_info.as_ref())?;
 
     let aggregate_nodes = select_aggregate_nodes(select);
     let has_aggregate = !aggregate_nodes.is_empty();

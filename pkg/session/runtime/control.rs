@@ -8448,6 +8448,7 @@ impl ConcreteSession {
                 | astersql_sessionctx_vardef::TiDBExecutorConcurrency
                 | astersql_sessionctx_vardef::TiDBIndexLookupJoinConcurrency
                 | astersql_sessionctx_vardef::TiDBEnableCascadesPlanner
+                | astersql_sessionctx_vardef::TiDBOptimizerEnableNewOnlyFullGroupByCheck
                 | astersql_sessionctx_vardef::TiDBOptEnableFuzzyBinding
                 | astersql_sessionctx_vardef::TiDBOptEnableHashJoin
                 | astersql_sessionctx_vardef::TiDBOptEnableSemiJoinRewrite

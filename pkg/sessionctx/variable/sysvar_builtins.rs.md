@@ -21,6 +21,7 @@
 - `noop_sys_var()` / `register_noop_compatibility_vars()`：把静态 noop 元数据转换成完整 `SysVar`；显式处理 Go 风格最大值常量，标记 `IsNoop`，并仅在 `GetSysVar` 未命中时注册。
 - `register_compatibility_vars()`：补充 MLog、端口、编译平台、GC、异步提交、统计并发等基础兼容定义；其中若干变量有额外验证或直接写入 `vardef` 状态。
 - `validate_float_not_nan()` / `validate_auto_analyze_ratio()`：前者在通用浮点范围归一化后拒绝 NaN；后者保持 Go 的 `0.00001` 最小值与 `1e-9` 容差，用于 MLog 自动分析比例。
+- `tidb_enable_new_only_full_group_by_check` 按 Go 的默认值注册为全局及会话布尔变量，允许 SQL 回归切换 GROUP BY 检查设置。
 - `register_basic_clamped_vars()`：注册 TiFlash/MPP、执行时限、事务文件、DML、DDL 并发和数值钳制变量；`ddl_write_speed()` 使用 `ParseGoSize` 复现 Go 的二进制单位语法，并限制到 `0..=1 PiB`。
 - `register_planner_tuning_vars()`：注册执行器并发、join、选择性、range、隔离读引擎等优化器参数；可用于 `SET_VAR` 的定义会设置 `IsHintUpdatableVerified`，需要强类型状态的定义附带 `SetSession`。
 - `register_sql_and_session_vars()`：注册 MySQL/TiDB 建连所需变量及 `sql_mode`、时区、事务隔离、只读/noop 约束、replica read 和 TiFlash 策略。

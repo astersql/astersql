@@ -66,6 +66,8 @@ Go 对应调用关系不同：`pkg/ddl/executor.go` 的 `Executor` 接口主要�
 
 ## 错误处理与边界
 
+`validate_added_primary_key` 在 ALTER TABLE 提交作业前拒绝带 WHERE 谓词的 ADD PRIMARY KEY，并返回与 Go `CreatePrimaryKey` 一致的部分索引错误。普通 ADD PRIMARY KEY 和部分二级索引继续进入各自的校验逻辑。
+
 - `ExecutorError` 区分对象存在性、标识符/字符集/表定义/分区/ID/分片位错误，依赖与锁冲突，unsupported，以及 job 提交、失败、自动暂停、取消、查询中断和超时（`executor.rs:715-768`）。`Display` 当前只输出 `Debug` 表示，不携带 TiDB/MySQL 错误码映射。
 - `check_identifier` 只检查非空和不超过 64 个 Unicode scalar values；保留字、字符合法性等解析器职责不在此处（`executor.rs:2330-2337`）。
 - 字符集支持集合仅为 `utf8mb4/utf8/latin1/ascii/binary`，排序规则匹配使用前缀规则；这比 Go 的完整 charset registry 简化（`executor.rs:2339-2410`）。

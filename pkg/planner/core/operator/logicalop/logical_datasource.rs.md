@@ -75,7 +75,7 @@ RustCodeGraph 的文件节点还显示 `memtable_infoschema_extractor.rs`、`phy
 
 部分索引的计划缓存判定刻意保守：`partial_index_always_meets_constraints` 只证明单个 `IS NOT NULL` 约束，且要求已下推过滤对同列 null-reject。更复杂的蕴含不能据此扩展，否则可能让带参数的计划错误复用。
 
-当前 Rust 与 Go 的能力边界也属于错误风险：Rust `UsedHypoTiFlashReplicas` 只检查 `TableInfo.TiFlashReplica.Available`，没有 Go 侧 `SessionVars.InExplainStmt/HypoTiFlashReplicas` 上下文；`BuildKeyInfo` 没有 Go 侧 for-update/RC 下查询最新索引状态的分支；`ExtractFD` 没有在本文件复刻 Go 对主键、唯一索引、条件和生成列的完整 FD 构建。调用方不应假定这些部分已完全对齐。
+当前 Rust 与 Go 的能力边界也属于错误风险：Rust `UsedHypoTiFlashReplicas` 只检查 `TableInfo.TiFlashReplica.Available`，没有 Go 侧 `SessionVars.InExplainStmt/HypoTiFlashReplicas` 上下文；`BuildKeyInfo` 没有 Go 侧 for-update/RC 下查询最新索引状态的分支；`ExtractFD` 通过原表列的 UniqueID 建立键的函数依赖。整数句柄和非部分的公开主键或非空唯一键贡献严格依赖，可空唯一键贡献弱依赖。Go 对锁定读索引版本、谓词和生成列的其他 FD 分支仍有待对齐。调用方不应假定这些部分已完全对齐。
 
 ## 并发与资源生命周期
 

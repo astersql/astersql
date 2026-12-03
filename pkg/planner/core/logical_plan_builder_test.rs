@@ -5,6 +5,68 @@ use crate::logical_plan_builder::{
     mergeWindowSpec, specEqual, windowFuncs,
 };
 use crate::task::Expression;
+use expression_dependency as expression;
+
+#[test]
+fn test_check_col_func_depend_commit_3045c5a() {
+    use crate::ast::{NewCIStr, SelectStmt};
+    use crate::logical_plan_builder::ungrouped_table_column;
+    use expression::model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+
+    let table = TableInfo {
+        Columns: ["domain", "payload"]
+            .into_iter()
+            .enumerate()
+            .map(|(offset, name)| {
+                let mut column = ColumnInfo::New(offset as i64 + 1, NewCIStr(name));
+                column.Offset = offset as isize;
+                column.State = StatePublic;
+                column.AddFlag(expression::mysql::NotNullFlag);
+                column
+            })
+            .collect(),
+        Indices: vec![IndexInfo {
+            Unique: true,
+            State: StatePublic,
+            ConditionExprString: "payload = 1".to_owned(),
+            Columns: vec![IndexColumn {
+                Name: NewCIStr("domain"),
+                Offset: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let stmt = parser_dependency::Parser::default()
+        .ParseOneStmt(
+            "select p.domain, p.payload from t as p group by p.domain",
+            "",
+            "",
+        )
+        .unwrap();
+    let select = stmt.as_any().downcast_ref::<SelectStmt>().unwrap();
+    for use_new_fd in [false, true] {
+        assert_eq!(
+            ungrouped_table_column(select, &table, use_new_fd),
+            Some((2, "p.payload".to_owned()))
+        );
+    }
+
+    let mut table = table;
+    let mut regular = table.Indices[0].clone();
+    regular.ConditionExprString.clear();
+    table.Indices.push(regular);
+    for use_new_fd in [false, true] {
+        assert_eq!(ungrouped_table_column(select, &table, use_new_fd), None);
+    }
+    table.Indices[1].State = expression::model::StateWriteOnly;
+    assert_eq!(ungrouped_table_column(select, &table, false), None);
+    assert_eq!(
+        ungrouped_table_column(select, &table, true),
+        Some((2, "p.payload".to_owned()))
+    );
+}
 
 fn window(name: &str) -> WindowSpec {
     WindowSpec {

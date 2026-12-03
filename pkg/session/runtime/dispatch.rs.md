@@ -92,6 +92,8 @@ RustCodeGraph 的文件节点报告 `dispatch.rs` 被 11 个文件使用，并�
 
 ## 错误处理与边界
 
+直接执行单表 GROUP BY 时，`validate_only_full_group_by` 读取语句可见的表元数据，并复用规划器的普通唯一键依赖检查。部分唯一键无法使未分组的投影列通过检查。
+
 `TestSession::PrepareStmt` 在诊断模式且非 restricted SQL 时于解析前拒绝，即使 SQL 本身是可读语句也不能走二进制 prepare；restricted SQL 保留内部执行入口。允许列表判定属于 `diagnostic_sql.rs`，不能把所有 SELECT 都视为允许。`sync_global_bindings` 改为 `pub(super)`，供诊断元数据加载后刷新会话绑定。
 
 本文件统一返回 `SessionResult<T>`，底层错误通常通过 `session_error(context, error)` 或 `SessionError::new` 增加语境。解析错误、权限拒绝、非法 stale-read 写入、缺失表、未知 prepared 名称、参数数量不匹配、计划缓存校验失败、存储错误和 hint 恢复错误均向上返回；多语句执行在首个错误处停止。

@@ -48,6 +48,25 @@ pub const TIFLASH_PENDING_TABLE_RETRY: u32 = 7;
 
 const COLUMNAR_STORE_TYPE_OVERRIDE: &str = "cse.columnar-store-type";
 
+/// Validate an ALTER TABLE ADD CONSTRAINT before looking up the table or submitting a job.
+pub fn validate_added_primary_key(
+    constraint: &astersql_parser_ast::Constraint,
+) -> Result<(), String> {
+    if constraint.Tp == astersql_parser_ast::ConstraintType::PrimaryKey
+        && constraint
+            .Option
+            .as_ref()
+            .is_some_and(|option| option.Condition.is_some())
+    {
+        return Err(astersql_util_dbterror::ErrUnsupportedAddPartialIndex
+            .GenWithStackByArgs(&[
+                "create an primary key with partial index is not supported".into()
+            ])
+            .to_string());
+    }
+    Ok(())
+}
+
 fn columnar_store_type(session: &SessionContext) -> String {
     session
         .system_vars

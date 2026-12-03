@@ -213,7 +213,7 @@ fn table_4_move_column_updates_all_offset_references() {
 }
 
 #[test]
-/// 显式 Primary 优先；否则选首个全 NOT NULL 非隐藏 UNIQUE 为隐式主键。
+/// 显式 Primary 优先；否则选首个全 NOT NULL 非隐藏普通 UNIQUE 为隐式主键。
 fn table_4_primary_key_matches_explicit_and_implicit_go_rules() {
     let mut table = TableInfo::default();
     table.Columns = vec![
@@ -222,7 +222,12 @@ fn table_4_primary_key_matches_explicit_and_implicit_go_rules() {
         column(3, "hidden", 2, StatePublic, mysql::NotNullFlag),
     ];
     table.Columns[2].Hidden = true;
+    let mut partial = index(9, "partial_unique", &[("required", 1)], false, true);
+    partial.ConditionExprString = "`required` > 0".to_owned();
+    table.Indices.push(partial.clone());
+    assert!(table.GetPrimaryKey().is_none());
     table.Indices = vec![
+        partial,
         index(10, "nullable_unique", &[("nullable", 0)], false, true),
         index(11, "hidden_unique", &[("hidden", 2)], false, true),
         index(12, "implicit", &[("required", 1)], false, true),

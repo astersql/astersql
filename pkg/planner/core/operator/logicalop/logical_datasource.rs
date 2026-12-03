@@ -1564,10 +1564,57 @@ impl DataSource {
             .collect()
     }
 
-    /// 先 BuildKeyInfo，再提取函数依赖集。
+    /// 从整表的主键与公开、非部分唯一索引提取函数依赖。
     pub fn ExtractFD(&mut self) -> &fd::FDSet {
         self.BuildKeyInfo();
-        self.LogicalSchemaProducer.BaseLogicalPlan.ExtractFD()
+        if self.base().FDs().is_none() {
+            let mut dependencies = fd::FDSet::default();
+            let table_columns = fd::intset::NewFastIntSet(
+                self.TblCols
+                    .iter()
+                    .map(|column| column.UniqueID as i32)
+                    .collect(),
+            );
+            if self.TableInfo.PKIsHandle
+                && let Some(column) = self.TableInfo.GetPkColInfo()
+                && let Some(handle) = self.TblColsByID.get(&column.ID)
+            {
+                let key = fd::intset::NewFastIntSet(vec![handle.UniqueID as i32]);
+                dependencies.AddStrictFunctionalDependency(key.clone(), table_columns.clone());
+                dependencies.MakeNotNull(key);
+            }
+            for index in &self.TableInfo.Indices {
+                if !index.IsPublic() || index.HasCondition() || !(index.Unique || index.Primary) {
+                    continue;
+                }
+                let mut key = fd::intset::FastIntSet::default();
+                let mut not_null = true;
+                for index_column in &index.Columns {
+                    let Some(column) = self.TableInfo.Columns.get(index_column.Offset as usize)
+                    else {
+                        key = Default::default();
+                        break;
+                    };
+                    let Some(expression) = self.TblColsByID.get(&column.ID) else {
+                        key = Default::default();
+                        break;
+                    };
+                    key.Insert(expression.UniqueID as i32);
+                    not_null &= mysql::r#type::HasNotNullFlag(column.GetFlag());
+                }
+                if key.IsEmpty() {
+                    continue;
+                }
+                if index.Primary || not_null {
+                    dependencies.AddStrictFunctionalDependency(key.clone(), table_columns.clone());
+                    dependencies.MakeNotNull(key);
+                } else {
+                    dependencies.AddLaxFunctionalDependency(key, table_columns.clone());
+                }
+            }
+            self.base_mut().SetFDs(dependencies);
+        }
+        self.base().FDs().expect("initialized above")
     }
 
     /// 由表路径构造 LogicalTableScan + TiKVSingleGather。
@@ -2115,6 +2162,9 @@ impl LogicalPlan for DataSource {
     }
     fn BuildKeyInfo(&mut self) {
         DataSource::BuildKeyInfo(self)
+    }
+    fn ExtractFD(&mut self) -> &fd::FDSet {
+        DataSource::ExtractFD(self)
     }
     fn PredicateSimplification(&mut self) {
         DataSource::PredicateSimplification(self)

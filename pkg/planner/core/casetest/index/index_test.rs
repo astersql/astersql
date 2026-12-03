@@ -903,6 +903,171 @@ fn run_partial_index_with_plan_cache_round(cascades: bool) {
 }
 
 #[test]
+fn TestPartialUniqueIndexDoesNotImplyGlobalUniqueness() {
+    run_under_cascades(|_, tk| {
+        tk.MustExec("use test", Vec::new());
+        tk.MustExec(
+            "create table partial_unique (id bigint primary key, domain varchar(253) not null, \
+             deleted_at datetime null, unique index uk_domain_active(domain) where deleted_at is null)",
+            Vec::new(),
+        );
+        tk.MustExec(
+            "insert into partial_unique values (1, 'example.com', null), \
+             (2, 'example.com', '2026-01-01'), (3, 'example.com', '2026-01-02'), \
+             (4, 'example.com', '2026-01-03')",
+            Vec::new(),
+        );
+        for (query, row) in [
+            (
+                "select count(distinct domain) from partial_unique",
+                &["1"][..],
+            ),
+            (
+                "select distinct domain from partial_unique",
+                &["example.com"][..],
+            ),
+            (
+                "select domain, count(*) from partial_unique group by domain",
+                &["example.com", "4"][..],
+            ),
+        ] {
+            assert_query_rows(tk, query, &[row]);
+            tk.MustQuery(&format!("explain format = 'plan_tree' {query}"), Vec::new())
+                .CheckContain("Agg");
+        }
+
+        tk.MustExec(
+            "create table partial_outer (id bigint primary key, domain varchar(253) not null)",
+            Vec::new(),
+        );
+        tk.MustExec(
+            "insert into partial_outer values (1, 'example.com')",
+            Vec::new(),
+        );
+        assert_query_rows(
+            tk,
+            "select o.id from partial_outer o left join partial_unique i \
+             on o.domain = i.domain and i.deleted_at is not null",
+            &[&["1"], &["1"], &["1"]],
+        );
+        let error = tk.QueryToErr(
+            "select (select i.id from partial_unique i where i.domain = o.domain \
+             and i.deleted_at is not null) from partial_outer o",
+        );
+        assert_eq!(
+            error.message().trim_start_matches("[executor:1242]"),
+            "Subquery returns more than 1 row"
+        );
+        assert_query_rows(
+            tk,
+            "select o.id from partial_outer o left join partial_unique i on o.domain = i.domain \
+             order by o.id limit 2 offset 1",
+            &[&["1"], &["1"]],
+        );
+
+        tk.MustExec("set @@session.sql_mode = 'ONLY_FULL_GROUP_BY'", Vec::new());
+        for enabled in ["off", "on"] {
+            tk.MustExec(
+                &format!("set @@session.tidb_enable_new_only_full_group_by_check = {enabled}"),
+                Vec::new(),
+            );
+            let error = tk.QueryToErr("select domain, id from partial_unique group by domain");
+            assert!(error.to_string().contains("[planner:1055]"), "{error}");
+        }
+
+        let active = "from partial_unique use index(uk_domain_active) \
+                      where domain = 'example.com' and deleted_at is null";
+        assert_explain_uses_index(tk, &format!("select * {active}"), "uk_domain_active");
+        assert_query_rows(tk, &format!("select id {active}"), &[&["1"]]);
+        let all = "from partial_unique use index(uk_domain_active) where domain = 'example.com'";
+        assert_explain_does_not_use_index(tk, &format!("select * {all}"), "uk_domain_active");
+        assert_query_rows(
+            tk,
+            &format!("select id {all} order by id"),
+            &[&["1"], &["2"], &["3"], &["4"]],
+        );
+
+        tk.MustExec(
+            "create table partial_composite (a int null, b int not null, c int, \
+                     unique index uk_ab_active(a, b) where c = 1)",
+            Vec::new(),
+        );
+        tk.MustExec(
+            "insert into partial_composite values (1, 1, 1), (1, 1, 2), \
+                     (1, 1, 3), (null, 1, 1), (null, 1, 2)",
+            Vec::new(),
+        );
+        assert_query_rows(
+            tk,
+            "select a, b, count(*) from partial_composite group by a, b order by a",
+            &[&["<nil>", "1", "2"], &["1", "1", "3"]],
+        );
+        assert_query_rows(
+            tk,
+            "select a, b, count(*) from partial_composite where a is not null group by a, b",
+            &[&["1", "1", "3"]],
+        );
+
+        tk.MustExec(
+            "create table regular_keys (id int primary key, a int not null unique, payload int)",
+            Vec::new(),
+        );
+        tk.MustExec(
+            "insert into regular_keys values (1, 10, 100), (2, 20, 200)",
+            Vec::new(),
+        );
+        for enabled in ["off", "on"] {
+            tk.MustExec(
+                &format!("set @@session.tidb_enable_new_only_full_group_by_check = {enabled}"),
+                Vec::new(),
+            );
+            assert_query_rows(
+                tk,
+                "select a, payload from regular_keys group by a order by a",
+                &[&["10", "100"], &["20", "200"]],
+            );
+            assert_query_rows(
+                tk,
+                "select id, payload from regular_keys group by id order by id",
+                &[&["1", "100"], &["2", "200"]],
+            );
+        }
+    });
+}
+
+#[test]
+fn test_partial_index_primary_key_ddl() {
+    let (domain, mut tk) = new_testkit_with_domain();
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec("create table t3 (a int not null)", Vec::new());
+    let error = tk.ExecToErr("alter table t3 add primary key(a) where a > 0");
+    assert!(error.to_string().contains("[ddl:8200]"), "{error}");
+    assert!(error.to_string().contains("add partial index"), "{error}");
+    tk.MustExec("alter table t3 add primary key(a)", Vec::new());
+
+    tk.MustExec(
+        "create table t4 (a int not null, unique index uk(a) where a > 0)",
+        Vec::new(),
+    );
+    tk.MustExec("alter table t4 alter index uk invisible", Vec::new());
+    let (_, table) = domain
+        .stats_table("test", "t4")
+        .expect("partial index table");
+    let index = table
+        .Indices
+        .iter()
+        .find(|index| index.Name.L == "uk")
+        .expect("partial index");
+    assert!(index.HasCondition() && index.Invisible);
+    tk.MustExec(
+        "create table t5 (a int not null, unique index uk(a))",
+        Vec::new(),
+    );
+    let error = tk.ExecToErr("alter table t5 alter index uk invisible");
+    assert!(error.message().contains("[ddl:3522]"), "{error}");
+}
+
+#[test]
 fn test_partial_index_with_index_prune() {
     run_under_cascades_in_parallel(|_, tk| {
         tk.MustExec("use test", Vec::new());

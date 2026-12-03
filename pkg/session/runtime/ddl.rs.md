@@ -65,6 +65,8 @@ RustCodeGraph 的精确 `callees` 为 `execute_alter_table` 找到 `stats_table`
 
 ## 错误处理与边界
 
+`ALTER TABLE ... ADD PRIMARY KEY ... WHERE` 在查找表或提交 DDL job 前返回 `ErrUnsupportedAddPartialIndex`，保留语句的部分索引条件来执行拒绝判断。
+
 - 所有入口返回 `SessionResult<()>`，下游错误通常经 `session_error("操作上下文", error)` 包装；兼容错误直接构造带 TiDB/MySQL error code 的 `SessionError`，例如 unknown database、重复表、非法 AUTO_RANDOM、外键 1452、主键要求 3750 和不支持 DDL 8200。
 - `IF EXISTS`/`IF NOT EXISTS` 并非一律静默：建表已存在和删表不存在会按语义写入 Note/Warning；无保护条件时返回错误。空当前数据库且引用未限定名称时返回 1046。
 - `CREATE TABLE LIKE` 不复制 allocator 水位、foreign keys 或物理 ID；temporary table 还拒绝 partition、placement、auto_random 和预切分等不兼容属性。
