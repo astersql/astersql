@@ -59,7 +59,7 @@
 //! BackupFileSetWithKeyRange 是批分组中间结构，不对外稳定导出。
 //! 日志字段尽量复用 Go 原文字符串，便于跨语言 grep 对照。
 //! 黑名单文件名形如 `R{commit:016X}_S{start:016X}.meta`，缺段或非十六进制则解析失败。
-//! protobuf 字段含 RestoreCommitTs/TableIds/Checksum/DbIds/RewriteTs/RestoreStartTs。
+//! protobuf 字段 2 读取历史 SnapshotBackupTs，现行写入使用字段 7 RestoreStartTs。
 //! Checksum 为内容 SHA256，Unmarshal 时与重算值比对防篡改。
 //! AssertUserDBsEmpty 跳过系统库与名为 test 的空库。
 //! GetTableSchema 走 infoschema，找不到表返回错误而非空壳。
@@ -84,6 +84,7 @@ use std::cmp::Ordering;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use astersql_br_pkg_logutil::{Field, log as br_log};
 use astersql_br_pkg_restore_utils::stubs::backuppb;
 use astersql_br_pkg_restore_utils::{GetRewriteRawKeys, RewriteRules};
 use base64::Engine;
@@ -117,6 +118,8 @@ const maxUserTablesNum: usize = 10;
 pub struct LogRestoreTableIDsBlocklistFile {
     /// 日志恢复提交 TS（文件名 R 段）。
     pub RestoreCommitTs: u64,
+    /// 仅用于读取历史文件的快照备份 TS（protobuf 字段 2）。
+    pub SnapshotBackupTs: u64,
     /// 日志恢复起始/目标 TS（文件名 S 段）。
     pub RestoreStartTs: u64,
     /// rewrite 相关 TS，截断清理时回调使用。
@@ -127,6 +130,33 @@ pub struct LogRestoreTableIDsBlocklistFile {
     pub DbIds: Vec<i64>,
     /// 完整性校验摘要；Unmarshal 时必须匹配重算值。
     pub Checksum: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogRestoreTableIDsBlocklistFileFormat {
+    Current,
+    Legacy,
+}
+
+struct DecodedLogRestoreTableIDsBlocklistFile {
+    file: LogRestoreTableIDsBlocklistFile,
+    format: LogRestoreTableIDsBlocklistFileFormat,
+}
+
+impl DecodedLogRestoreTableIDsBlocklistFile {
+    fn filterOutForRepeatPITR(&self, start_ts: u64, restored_ts: u64) -> bool {
+        if start_ts >= self.file.RestoreCommitTs {
+            return true;
+        }
+        match self.format {
+            LogRestoreTableIDsBlocklistFileFormat::Legacy => {
+                restored_ts <= self.file.SnapshotBackupTs
+            }
+            LogRestoreTableIDsBlocklistFileFormat::Current => {
+                restored_ts < self.file.RestoreStartTs
+            }
+        }
+    }
 }
 
 impl LogRestoreTableIDsBlocklistFile {
@@ -152,10 +182,10 @@ impl LogRestoreTableIDsBlocklistFile {
     }
 
     /// 按小端序拼接 TS 与 ID 列表后做 SHA256；顺序必须与 Go 一致。
-    fn checksumLogRestoreTableIDsBlocklistFile(&self) -> Vec<u8> {
+    fn checksumWithRangeTs(&self, range_ts: u64) -> Vec<u8> {
         let mut hasher = Sha256::new();
         hasher.update(self.RestoreCommitTs.to_le_bytes());
-        hasher.update(self.RestoreStartTs.to_le_bytes());
+        hasher.update(range_ts.to_le_bytes());
         hasher.update(self.RewriteTs.to_le_bytes());
         for table_id in &self.TableIds {
             hasher.update((*table_id as u64).to_le_bytes());
@@ -168,7 +198,7 @@ impl LogRestoreTableIDsBlocklistFile {
 
     /// Marshal 前写入 Checksum 字段。
     fn setChecksumLogRestoreTableIDsBlocklistFile(&mut self) {
-        self.Checksum = self.checksumLogRestoreTableIDsBlocklistFile();
+        self.Checksum = self.checksumWithRangeTs(self.RestoreStartTs);
     }
 }
 
@@ -221,6 +251,7 @@ pub fn MarshalLogRestoreTableIDsBlocklistFile(
 ) -> Result<(String, Vec<u8>)> {
     let mut blocklist_file = LogRestoreTableIDsBlocklistFile {
         RestoreCommitTs: restore_commit_ts,
+        SnapshotBackupTs: 0,
         RestoreStartTs: restore_start_ts,
         RewriteTs: rewrite_ts,
         TableIds: table_ids,
@@ -233,21 +264,44 @@ pub fn MarshalLogRestoreTableIDsBlocklistFile(
     Ok((filename, data))
 }
 
+fn checksumMismatchError(calculated: &[u8], recorded: &[u8]) -> Error {
+    Error::new(format!(
+        "checksum mismatch (calculated checksum is {} but the recorded checksum is {}), the log restore table IDs blocklist file may be corrupted",
+        base64::engine::general_purpose::STANDARD.encode(calculated),
+        base64::engine::general_purpose::STANDARD.encode(recorded),
+    ))
+}
+
+fn decodeLogRestoreTableIDsBlocklistFile(
+    data: &[u8],
+) -> Result<DecodedLogRestoreTableIDsBlocklistFile> {
+    use LogRestoreTableIDsBlocklistFileFormat::{Current, Legacy};
+
+    let file = proto_unmarshal(data)?;
+    let (format, range_ts) = match (file.SnapshotBackupTs, file.RestoreStartTs) {
+        (0, restore_start_ts) => {
+            // A zero legacy snapshot TS is indistinguishable from a zero current start TS.
+            (Current, restore_start_ts)
+        }
+        (snapshot_backup_ts, 0) => (Legacy, snapshot_backup_ts),
+        _ => {
+            return Err(Error::new(
+                "ambiguous log restore table IDs blocklist file format: snapshot backup ts and restore start ts are both set",
+            ));
+        }
+    };
+    let calculated = file.checksumWithRangeTs(range_ts);
+    if calculated != file.Checksum {
+        return Err(checksumMismatchError(&calculated, &file.Checksum));
+    }
+    Ok(DecodedLogRestoreTableIDsBlocklistFile { file, format })
+}
+
 /// 反序列化并校验 checksum；不匹配视为文件损坏。
 pub fn unmarshalLogRestoreTableIDsBlocklistFile(
     data: &[u8],
 ) -> Result<LogRestoreTableIDsBlocklistFile> {
-    let blocklist_file = proto_unmarshal(data)?;
-    let calculated = blocklist_file.checksumLogRestoreTableIDsBlocklistFile();
-    if calculated != blocklist_file.Checksum {
-        // 错误文案含 base64，便于与 Go 侧日志对照。
-        return Err(Error::new(format!(
-            "checksum mismatch (calculated checksum is {} but the recorded checksum is {}), the log restore table IDs blocklist file may be corrupted",
-            base64::engine::general_purpose::STANDARD.encode(&calculated),
-            base64::engine::general_purpose::STANDARD.encode(&blocklist_file.Checksum),
-        )));
-    }
-    Ok(blocklist_file)
+    Ok(decodeLogRestoreTableIDsBlocklistFile(data)?.file)
 }
 
 /// Exported alias matching Go `export_test.go`.
@@ -260,13 +314,17 @@ pub fn UnmarshalLogRestoreTableIDsBlocklistFile(
 
 /// 遍历黑名单目录：WalkDir 收集路径 → 主线程 ReadFile → 8 协程 unmarshal 并回调。
 ///
-/// `filter_out_fn` 在 Walk 与 unmarshal 后各过滤一次；Go 在 worker 内 ReadFile，
+/// 文件名预过滤与按解码格式过滤分别发生在读取前和解码后；Go 在 worker 内 ReadFile，
 /// Rust 主线程预读以便 job 持有字节且 `Storage` 仍可在 Delete 阶段复用。
 fn fastWalkLogRestoreTableIDsBlocklistFile(
     ctx: &Context,
     s: &dyn Storage,
-    filter_out_fn: impl Fn(u64, u64) -> bool + Send + Sync + 'static,
-    execution_fn: impl Fn(&Context, &str, u64, u64, u64, Vec<i64>, Vec<i64>) -> Result<()>
+    filename_filter_out_fn: impl Fn(u64, u64) -> bool,
+    decoded_filter_out_fn: impl Fn(&DecodedLogRestoreTableIDsBlocklistFile) -> bool
+    + Send
+    + Sync
+    + 'static,
+    execution_fn: impl Fn(&Context, &str, DecodedLogRestoreTableIDsBlocklistFile) -> Result<()>
     + Send
     + Sync
     + 'static,
@@ -278,10 +336,10 @@ fn fastWalkLogRestoreTableIDsBlocklistFile(
             SubDir: logRestoreTableIDBlocklistFilePrefix.to_string(),
         },
         &mut |path, _size| {
-            let (restore_commit_ts, restore_start_ts, parsed) =
+            let (restore_commit_ts, range_ts, parsed) =
                 parseLogRestoreTableIDsBlocklistFileName(path);
             // Walk 阶段按 TS 预过滤，减少后续 ReadFile 次数。
-            if parsed && filter_out_fn(restore_commit_ts, restore_start_ts) {
+            if parsed && filename_filter_out_fn(restore_commit_ts, range_ts) {
                 return Ok(());
             }
             filenames.push(path.to_string());
@@ -299,35 +357,32 @@ fn fastWalkLogRestoreTableIDsBlocklistFile(
 
     let worker_pool = NewWorkerPool(8, "walk dir log restore table IDs blocklist files");
     let (eg, ectx) = ErrorGroup::with_context(ctx);
-    let filter_out_fn = Arc::new(filter_out_fn);
+    let decoded_filter_out_fn = Arc::new(decoded_filter_out_fn);
     let execution_fn = Arc::new(execution_fn);
     for (filename, data) in file_data {
         if ectx.Err().is_some() {
             // 与 Go errgroup 一致：首个错误后停止调度新 job。
             break;
         }
-        let filter_out_fn = filter_out_fn.clone();
+        let decoded_filter_out_fn = decoded_filter_out_fn.clone();
         let execution_fn = execution_fn.clone();
         let ectx = ectx.clone();
         worker_pool.ApplyOnErrorGroup(&eg, move || {
-            let blocklist_file =
-                unmarshalLogRestoreTableIDsBlocklistFile(&data).map_err(Error::Trace)?;
-            if filter_out_fn(
-                blocklist_file.RestoreCommitTs,
-                blocklist_file.RestoreStartTs,
-            ) {
+            let decoded = decodeLogRestoreTableIDsBlocklistFile(&data).map_err(Error::Trace)?;
+            if decoded.format == LogRestoreTableIDsBlocklistFileFormat::Legacy {
+                br_log::L().Info(
+                    "read legacy log restore table IDs blocklist file",
+                    [
+                        Field::string("filename", filename.as_str()),
+                        Field::uint64("restore commit ts", decoded.file.RestoreCommitTs),
+                        Field::uint64("snapshot backup ts", decoded.file.SnapshotBackupTs),
+                    ],
+                );
+            }
+            if decoded_filter_out_fn(&decoded) {
                 return Ok(());
             }
-            execution_fn(
-                &ectx,
-                &filename,
-                blocklist_file.RestoreCommitTs,
-                blocklist_file.RestoreStartTs,
-                blocklist_file.RewriteTs,
-                blocklist_file.TableIds,
-                blocklist_file.DbIds,
-            )
-            .map_err(Error::Trace)
+            execution_fn(&ectx, &filename, decoded).map_err(Error::Trace)
         });
     }
     eg.Wait().map_err(Error::Trace)
@@ -335,7 +390,7 @@ fn fastWalkLogRestoreTableIDsBlocklistFile(
 
 /// 校验 PiTR tracker 是否与历史 log restore 黑名单冲突（Go 同名函数）。
 ///
-/// 跳过 commit 晚于 snapshot `start_ts` 或 restore 目标早于黑名单 `restore_start_ts` 的文件；
+/// 跳过已被 snapshot `start_ts` 覆盖的提交，以及在对应格式的恢复窗口之前的目标。
 /// 表/分区 ID 已在 tracker 中则报错；库 ID 冲突同理；`clean_error` 在通过时用 rewrite_ts 清错。
 pub fn CheckTableTrackerContainsTableIDsFromBlocklistFiles(
     ctx: &Context,
@@ -353,13 +408,29 @@ pub fn CheckTableTrackerContainsTableIDsFromBlocklistFiles(
     fastWalkLogRestoreTableIDsBlocklistFile(
         ctx,
         s,
-        move |restore_commit_ts, restore_start_ts| {
-            // 本次 snapshot 起点已覆盖该 log restore，或 restore 目标早于黑名单起点 → 忽略。
-            start_ts >= restore_commit_ts || restored_ts < restore_start_ts
+        move |restore_commit_ts, range_ts| {
+            // 相等时必须解码以区分现行格式和历史格式。
+            start_ts >= restore_commit_ts || restored_ts < range_ts
         },
-        move |_ctx, _filename, restore_commit_ts, restore_start_ts, rewrite_ts, table_ids, db_ids| {
-            for table_id in table_ids {
+        move |decoded| decoded.filterOutForRepeatPITR(start_ts, restored_ts),
+        move |_ctx, _filename, decoded| {
+            let file = decoded.file;
+            for table_id in file.TableIds {
                 if tracker.ContainsTableId(table_id) || tracker.ContainsPartitionId(table_id) {
+                    if decoded.format == LogRestoreTableIDsBlocklistFileFormat::Legacy {
+                        return Err(Error::new(format!(
+                            "cannot restore the table(Id={}, name={} at {}) because it is included in a legacy log restore blocklist \
+(restore committed at {} from snapshot backup at {}). Please respecify the filter that does not contain \
+the table, use a newer snapshot backup(BackupTS >= {}), or use an older restored ts(RestoreTS <= {}).",
+                            table_id,
+                            table_name_by_table_id(table_id),
+                            restored_ts,
+                            file.RestoreCommitTs,
+                            file.SnapshotBackupTs,
+                            file.RestoreCommitTs,
+                            file.SnapshotBackupTs,
+                        )));
+                    }
                     // 表在 snapshot 备份后又做过 log restore，与当前还原窗口互斥。
                     return Err(Error::new(format!(
                         "cannot restore the table(Id={}, name={} at {}) because it is log restored(at {}) after snapshot backup(at {}). \
@@ -368,10 +439,10 @@ or older restored ts(RestoreTS < {}).",
                         table_id,
                         table_name_by_table_id(table_id),
                         restored_ts,
-                        restore_commit_ts,
+                        file.RestoreCommitTs,
                         start_ts,
-                        restore_commit_ts,
-                        restore_start_ts
+                        file.RestoreCommitTs,
+                        file.RestoreStartTs
                     )));
                 }
                 if check_table_id_lost(table_id) {
@@ -379,8 +450,22 @@ or older restored ts(RestoreTS < {}).",
                     log::Warn("the table is lost in the log backup storage, so that it can not be restored.");
                 }
             }
-            for db_id in db_ids {
+            for db_id in file.DbIds {
                 if tracker.ContainsDB(db_id) {
+                    if decoded.format == LogRestoreTableIDsBlocklistFileFormat::Legacy {
+                        return Err(Error::new(format!(
+                            "cannot restore the database(Id={}, name {} at {}) because it is included in a legacy log restore blocklist \
+(restore committed at {} from snapshot backup at {}). Please respecify the filter that does not contain \
+the database, use a newer snapshot backup(BackupTS >= {}), or use an older restored ts(RestoreTS <= {}).",
+                            db_id,
+                            db_name_by_db_id(db_id),
+                            restored_ts,
+                            file.RestoreCommitTs,
+                            file.SnapshotBackupTs,
+                            file.RestoreCommitTs,
+                            file.SnapshotBackupTs,
+                        )));
+                    }
                     // 库在 snapshot 前已被 log restore 创建/占用。
                     return Err(Error::new(format!(
                         "cannot restore the database(Id={}, name {} at {}) because it is log restored(at {}) before snapshot backup(at {}). \
@@ -388,7 +473,7 @@ Please respecify the filter that does not contain the database or replace with a
                         db_id,
                         db_name_by_db_id(db_id),
                         restored_ts,
-                        restore_commit_ts,
+                        file.RestoreCommitTs,
                         start_ts
                     )));
                 }
@@ -399,7 +484,7 @@ Please respecify the filter that does not contain the database or replace with a
                 }
             }
             // 该黑名单对应的 rewrite 错误可被上层清除。
-            clean_error(rewrite_ts);
+            clean_error(file.RewriteTs);
             Ok(())
         },
     )
@@ -424,8 +509,9 @@ pub fn TruncateLogRestoreTableIDsBlocklistFiles(
     fastWalkLogRestoreTableIDsBlocklistFile(
         ctx,
         s,
-        move |restore_commit_ts, _restore_target_ts| until_ts < restore_commit_ts,
-        move |_ctx, filename, _, _, _, _, _| {
+        move |restore_commit_ts, _| until_ts < restore_commit_ts,
+        move |decoded| until_ts < decoded.file.RestoreCommitTs,
+        move |_ctx, filename, _| {
             to_delete_job.lock().unwrap().push(filename.to_string());
             Ok(())
         },
@@ -812,12 +898,13 @@ fn encode_packed_i64(field: u32, values: &[i64], out: &mut Vec<u8>) {
     out.extend_from_slice(&packed);
 }
 
-/// 序列化黑名单消息；字段 1/3/4/5/6/7 对应 Go struct tag。
-/// 注意字段 2 历史未使用，刻意跳号以保持与 Go gogo 编号一致。
+/// 按 gogo/protobuf 的字段编号序列化黑名单；现行写入时字段 2 为零。
 fn proto_marshal(m: &LogRestoreTableIDsBlocklistFile) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     // field 1: RestoreCommitTs（varint）
     encode_varint_field(1, m.RestoreCommitTs, &mut out);
+    // field 2: historical SnapshotBackupTs（varint）
+    encode_varint_field(2, m.SnapshotBackupTs, &mut out);
     // field 3: TableIds（packed repeated int64）
     encode_packed_i64(3, &m.TableIds, &mut out);
     // field 4: Checksum（bytes）
@@ -872,6 +959,7 @@ fn proto_unmarshal(data: &[u8]) -> Result<LogRestoreTableIDsBlocklistFile> {
         let wire = (tag & 0x7) as u8;
         match (field, wire) {
             (1, 0) => m.RestoreCommitTs = decode_varint(data, &mut idx)?,
+            (2, 0) => m.SnapshotBackupTs = decode_varint(data, &mut idx)?,
             (6, 0) => m.RewriteTs = decode_varint(data, &mut idx)?,
             (7, 0) => m.RestoreStartTs = decode_varint(data, &mut idx)?,
             (3, 2) => {

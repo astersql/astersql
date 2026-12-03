@@ -1344,6 +1344,7 @@ dependencies = [
 name = "astersql-br-pkg-restore"
 version = "0.1.0"
 dependencies = [
+ "astersql-br-pkg-logutil",
  "astersql-br-pkg-restore-utils",
  "astersql-br-pkg-utils-iter",
  "base64 0.22.1",

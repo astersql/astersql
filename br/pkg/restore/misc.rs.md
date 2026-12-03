@@ -18,7 +18,7 @@
 
 - `Granularity = String`、`FineGrained`、`CoarseGrained`：与 Go 已弃用粒度参数对齐的字符串接口。
 - `logRestoreTableIDBlocklistFilePrefix` 与公开别名 `LogRestoreTableIDBlocklistFilePrefix`：黑名单对象目录 `v1/log_restore_tables_blocklists`；公开别名主要供跨 crate/测试使用。
-- `LogRestoreTableIDsBlocklistFile`：包含 `RestoreCommitTs`、`RestoreStartTs`、`RewriteTs`、`TableIds`、`DbIds`、`Checksum`。`filename` 生成 `R{commit:016X}_S{start:016X}.meta`；checksum 按三个 TS、表 ID、库 ID 的顺序，以小端 64 位字节计算 SHA-256。
+- `LogRestoreTableIDsBlocklistFile` 包含 `RestoreCommitTs`、`SnapshotBackupTs`、`RestoreStartTs`、`RewriteTs`、`TableIds`、`DbIds`、`Checksum`。`filename` 使用 `R{commit:016X}_S{range:016X}.meta`，历史文件的 range 是 snapshot backup TS，现行文件的 range 是 restore start TS。checksum 按 commit、range、rewrite、表 ID 和库 ID 的顺序，以小端 64 位字节计算 SHA-256。
 - `parseLogRestoreTableIDsBlocklistFileName` 及公开包装 `ParseLogRestoreTableIDsBlocklistFileName`：只解析 basename，验证 `.meta`、`R`、固定宽度十六进制段和 `_S` 分隔符，失败统一返回 `(0, 0, false)`。
 - `MarshalLogRestoreTableIDsBlocklistFile` / `UnmarshalLogRestoreTableIDsBlocklistFile`：黑名单构造、checksum 写入、protobuf 编解码及完整性检查入口。
 - `fastWalkLogRestoreTableIDsBlocklistFile`：私有并发遍历骨架；接受文件名/内容双阶段过滤闭包和业务执行闭包。
@@ -28,19 +28,19 @@
 - `regionScanner` / `ArcSplitClient` / `NewRegionScanner`：拥有 `Arc<dyn SplitClient>`、Region 缓存和扫描上限；`locateRegionFromRemote`、`locateRegionFromCache`、`IsKeyRangeInOneRegion` 组成定位 API。`regionScanner` 类型本身未公开，但构造函数和方法允许调用者通过推断类型使用。
 - `BackupFileSetWithKeyRange`：持有文件集及 rewrite 后的最小/最大键，是排序和合并的中间状态。
 - `GroupOverlappedBackupFileSetsIter` 与 `getKeyRangeForBackupFileSet`：生产主链使用的分组入口及键范围计算器。
-- `encode_*`、`decode_*`、`proto_marshal`、`proto_unmarshal`：仅服务黑名单消息的私有 protobuf codec；字段 2 故意空缺，1/3/4/5/6/7 必须保持 Go struct tag 兼容。
+- `encode_*`、`decode_*`、`proto_marshal` 和 `proto_unmarshal` 实现黑名单私有 protobuf codec。字段 2 读取历史 snapshot backup TS，字段 7 读取现行 restore start TS。
 
 ## 执行流程
 
 黑名单写入与读取流程：
 
-1. `MarshalLogRestoreTableIDsBlocklistFile` 填充消息，按固定字段顺序计算 checksum，生成包含 commit/start TS 的路径，再调用 `proto_marshal`。
+1. `MarshalLogRestoreTableIDsBlocklistFile` 以 restore start TS 参与 checksum 计算、生成路径并使用字段 7 写入消息。历史专用字段 2 保持零值，由 codec 省略。
 2. codec 对 proto3 零值字段不编码；表/库 ID 使用 packed repeated int64，checksum 使用 length-delimited 字段。
-3. `unmarshalLogRestoreTableIDsBlocklistFile` 先解析 wire 格式，再从除 `Checksum` 外的字段重算摘要；不一致则以 base64 展示计算值和记录值并报损坏错误。
-4. `fastWalkLogRestoreTableIDsBlocklistFile` 先 `WalkDir` 收集路径。文件名能解析且被 TS 谓词过滤时不读取；不能解析的路径仍会进入读取并最终由内容解码决定成败。
-5. Rust 在调用线程依次 `ReadFile`，随后把拥有所有权的 `(filename, data)` 投递给大小为 8 的 worker pool。worker 再按内容中的 TS 过滤并执行回调；首个 `ErrorGroup` 错误出现后停止投递新任务，最后由 `Wait` 汇总错误。
+3. `decodeLogRestoreTableIDsBlocklistFile` 先解析 wire 格式。两个范围字段同时非零时报格式歧义；否则用非零的 snapshot backup TS 判定历史格式并计算摘要，其余情况按现行格式用 restore start TS 计算摘要，包括零值。摘要不一致的错误以 base64 展示计算值和记录值。公开 unmarshal 入口返回校验后的消息。
+4. `fastWalkLogRestoreTableIDsBlocklistFile` 先 `WalkDir` 收集路径。文件名能解析且被 TS 谓词过滤时不读取；不能解析的路径仍由内容解码决定成败。冲突检查预过滤保留范围时间戳相等的候选。
+5. Rust 在调用线程依次 `ReadFile`，随后把拥有所有权的 `(filename, data)` 投递给大小为 8 的 worker pool。worker 校验内容后记录历史文件的路径、提交和快照时间戳，再按解码格式过滤并执行回调。首个 `ErrorGroup` 错误出现后停止投递新任务，最后由 `Wait` 汇总错误。
 
-冲突检查使用条件 `start_ts >= restore_commit_ts || restored_ts < restore_start_ts` 跳过无关文件。对剩余文件，表 ID 同时检查 `ContainsTableId` 与 `ContainsPartitionId`，库 ID 检查 `ContainsDB`；lost 回调只产生警告，不阻止恢复。只有文件内全部 ID 检查通过后才调用 `clean_error(rewrite_ts)`。截断流程复用遍历器收集路径，再在 worker 阶段结束后串行 `DeleteFile`。
+两种格式都在 `start_ts >= restore_commit_ts` 时跳过。解码后，历史格式在 `restored_ts <= snapshot_backup_ts` 时跳过，现行格式在 `restored_ts < restore_start_ts` 时跳过。对剩余文件，表 ID 同时检查 `ContainsTableId` 与 `ContainsPartitionId`，库 ID 检查 `ContainsDB`。冲突错误按格式给出恢复建议，lost 回调只产生警告。文件内全部 ID 检查通过后调用 `clean_error(rewrite_ts)`。截断按提交时间戳筛选两种格式，解码成功后收集路径并在 worker 阶段结束后串行 `DeleteFile`。
 
 元数据与 TS 流程：`GetTableSchema` 委托 `Domain::InfoSchema().TableByName`；`AssertUserDBsEmpty` 遍历所有 schema，跳过系统/内存库和空 `test` 库，经 `MetaReader::ListSimpleTables` 收集最多十个名称，超限追加 `...` 并返回 `ErrRestoreNotFreshCluster`。`GetTS` 调用 PD 后以 `ComposeTS(physical, logical)` 合成 TSO；`GetTSWithRetry` 交给 `WithRetryAggressive` 重试，成功返回最终 TS，失败优先传播最后一次 `GetTS` 错误。`HasRestoreIDColumn` 在目标表不存在或查询失败时返回 `false`，否则大小写规范化后查找 `restore_id`。
 
@@ -54,7 +54,7 @@ SST 分组流程：
 
 ## 数据与状态
 
-黑名单文件的兼容性由三个互相绑定的不变量构成：路径中的 commit/start TS、消息中的同名字段以及 checksum 覆盖的字段值。checksum 输入顺序和小端编码不能调整；`TableIds`/`DbIds` 的顺序也参与摘要。codec 允许同一 repeated 字段拆成多个 packed 段，也接受非 packed 单值编码；这与 Go/gogo 追加元素的行为一致。
+两种格式共用文件名结构和摘要算法，protobuf 范围字段编号决定解码后的比较边界。同一 commit/range 组合的文件名相同，格式由消息内容判定。checksum 输入顺序和小端编码不能调整，`TableIds`/`DbIds` 的顺序也参与摘要。codec 允许同一 repeated 字段拆成多个 packed 段，也接受非 packed 单值编码，与 Go/gogo 的追加行为一致。
 
 `AssertUserDBsEmpty` 的 `user_tables` 只用于错误摘要，容量为 11：十个真实条目加 `...`。空的非 `test` 用户库以 `db.` 形式计入；系统库不计入。`GetTSWithRetry` 的 `start_ts` 和 `get_ts_err` 是调用内状态，不跨调用缓存。
 
@@ -75,14 +75,14 @@ SST 分组流程：
 
 - `crate::stubs` 提供 `Storage`、`Context`、`ErrorGroup`、`NewWorkerPool`、`PiTRIdTracker`、`Domain`、`PdClient`、`SplitClient`、`RegionInfo`、重试策略和错误类型。这些是移植期本地抽象，不能等同于已接入所有 Go 真实实现。
 - [`restorer.rs`](./restorer.rs) 提供 `BackupFileSet` 与 `BatchBackupFileSet`；restore-utils 提供 `GetRewriteRawKeys` 和 `RewriteRules`。
-- `base64` 只用于 checksum 错误展示，`sha2` 用于完整性摘要；它们不提供备份数据加密。
+- `base64` 用于 checksum 错误展示，`sha2` 用于完整性摘要，`astersql-br-pkg-logutil` 记录成功解码的历史文件。
 - `kvproto`/`grpcio` 是 crate 依赖，但本文件通过 restore-utils 的 `backuppb` 和本地 traits 间接使用相关类型。
 
 ## 错误处理与边界
 
 - 文件名解析对短名、错误扩展名、错误前缀/分隔符和非十六进制段返回 `false`，不会像 Go 固定切片那样因短字符串 panic；但长度大于等于 35 且前 35 字节合法时不会要求 `.meta` 紧邻第二个 TS 的第 35 字节，解析规则应与测试共同维护。
 - `proto_unmarshal` 对截断 varint、varint 溢出、截断已知 packed 字段、截断 checksum 和不支持的 wire type 返回错误。对未知 wire 0/1/2/5 会跳过；当前 fixed32/fixed64/length 跳过路径直接增加索引，缺少统一的“跳过长度不得超过输入”校验，因而可能静默接受截断的未知字段，扩展 codec 时应先补防御性验证。
-- checksum 缺失等价于空值，通常会与重算摘要不符并报错；错误不会返回部分消息。
+- checksum 缺失或与按相应格式重算的摘要不符时返回错误。时间窗内的损坏历史文件使截断失败，并保留该文件。
 - `fastWalkLogRestoreTableIDsBlocklistFile` 在启动 worker 前先完成所有文件读取，因此任一读取失败会阻止执行阶段开始；worker 已产生错误后只保证停止投递后续任务，已经投递的任务仍可能运行。
 - 截断条件包含等号：提交 TS 恰等于 `until_ts` 的文件会被删除。删除按已收集顺序串行进行，遇错立即返回，可能留下“部分已删除”状态，不具备事务原子性。
 - `AssertUserDBsEmpty` 的表枚举错误带 database ID 上下文；任何用户库/表导致分类错误 `ErrRestoreNotFreshCluster`。`HasRestoreIDColumn` 刻意吞掉表查询错误并降级为 `false`。
@@ -115,9 +115,9 @@ Rust 已对齐：粒度常量；黑名单字段与 protobuf 编号；文件名�
 
 ## 扩展指南
 
-- 修改黑名单字段或 protobuf 编号时，必须同步 [`misc.go`](./misc.go) 的 struct tag/生成协议、`checksumLogRestoreTableIDsBlocklistFile` 的字段顺序和 [`misc_test.rs`](./misc_test.rs) 的跨段 packed、空数组、损坏 checksum、未知字段测试。旧文件可读性比新增字段本身更重要。
+- 修改黑名单字段或 protobuf 编号时，必须核对 [`misc.go`](./misc.go) 的 struct tag、`checksumWithRangeTs` 的字段顺序以及 [`misc_test.rs`](./misc_test.rs) 的两代 Go 夹具、跨段 packed、空数组和损坏 checksum 用例。
 - 扩展文件名格式时，集中修改 `filename` 与 `parseLogRestoreTableIDsBlocklistFileName`，同时覆盖短名、额外后缀、大小写、错误分隔符、最大 `u64` 和带目录路径；不要让 parser 重新引入字符串切片 panic。
-- 调整黑名单时间窗时，同步检查 `CheckTableTrackerContainsTableIDsFromBlocklistFiles` 和 `TruncateLogRestoreTableIDsBlocklistFiles` 的相等边界。前者的 `>=`/`<` 与后者的 `<=` 承担不同语义，不应机械统一。
+- 调整黑名单时间窗时，同步检查现行格式的 `<` 边界、历史格式的 `<=` 边界，以及截断按提交时间戳使用的 `<=` 边界。
 - 若把读取恢复成真正流式并发，需保持 worker 拥有缓冲、首错取消、过滤两阶段一致，并评估 storage trait 的线程安全；新增独立测试覆盖读取失败、解码失败、回调失败、取消和大量文件的内存上限。
 - 修改 fresh-cluster 判定时应在 `AssertUserDBsEmpty` 集中处理，并同步测试系统库、空 `test`、空普通库、超过十张表和 `ListSimpleTables` 错误；不要把测试逻辑放回源文件。
 - 修改 SST 分组时，保持 rewrite 后键排序、半开区间 Region 边界、同 Table ID/规则约束与稳定回调顺序。新增场景应写入 [`misc_test.rs`](./misc_test.rs)，至少覆盖空输入、嵌套范围、相等端点、跨 Region 间隙、不同规则错误和 scanner 空返回。

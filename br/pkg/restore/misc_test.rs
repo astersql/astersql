@@ -365,6 +365,29 @@ fn test_parse_log_restore_table_ids_blocklist_file_name() {
     }
 }
 
+const BLOCKLIST_FIXTURE_NAME: &str =
+    "v1/log_restore_tables_blocklists/R0000000000000064_S0000000000000032.meta";
+// Go/gogo protobuf bytes for commit=100, range=50, rewrite=30, tables=[1,2,3], databases=[10].
+// The two schemas use field 2 (before #64465) or field 7 for the same range value.
+const LEGACY_BLOCKLIST_FIXTURE: &[u8] = b"\x08\x64\x10\x32\x1a\x03\x01\x02\x03\x22\x20\
+    \x80\xd2\x67\x11\xa0\xf6\x07\xcb\x96\xce\x4e\x78\xec\xeb\x8d\x89\
+    \xf4\xf3\x29\x8d\xb3\x89\x4d\xd9\x8f\x79\x8f\x1b\x45\x93\x56\xc9\
+    \x2a\x01\x0a\x30\x1e";
+const CURRENT_BLOCKLIST_FIXTURE: &[u8] = b"\x08\x64\x1a\x03\x01\x02\x03\x22\x20\
+    \x80\xd2\x67\x11\xa0\xf6\x07\xcb\x96\xce\x4e\x78\xec\xeb\x8d\x89\
+    \xf4\xf3\x29\x8d\xb3\x89\x4d\xd9\x8f\x79\x8f\x1b\x45\x93\x56\xc9\
+    \x2a\x01\x0a\x30\x1e\x38\x32";
+
+fn blocklist_with_corrupted_rewrite_ts(fixture: &[u8]) -> Vec<u8> {
+    let mut data = fixture.to_vec();
+    let rewrite_ts = data
+        .windows(2)
+        .position(|field| field == [0x30, 30])
+        .expect("fixture rewrite timestamp");
+    data[rewrite_ts + 1] = 31;
+    data
+}
+
 /// `test_log_restore_table_ids_blocklist_file` ↔ Go marshal/write/read/unmarshal round-trip.
 #[test]
 /// 测试 `test_log_restore_table_ids_blocklist_file`：锁定与 Go 对应场景一致的可观察行为。
@@ -393,6 +416,49 @@ fn test_log_restore_table_ids_blocklist_file() {
     assert_eq!(blocklist.RewriteTs, 0xFFFFFCCCFFFFF);
     assert_eq!(blocklist.TableIds, vec![1, 2, 3]);
     assert_eq!(blocklist.DbIds, vec![4]);
+
+    let (name, data) =
+        MarshalLogRestoreTableIDsBlocklistFile(100, 50, 30, vec![1, 2, 3], vec![10]).unwrap();
+    assert_eq!(name, BLOCKLIST_FIXTURE_NAME);
+    assert_eq!(data, CURRENT_BLOCKLIST_FIXTURE);
+    let current = UnmarshalLogRestoreTableIDsBlocklistFile(CURRENT_BLOCKLIST_FIXTURE).unwrap();
+    assert_eq!(current.SnapshotBackupTs, 0);
+    assert_eq!(current.RestoreStartTs, 50);
+
+    let legacy = UnmarshalLogRestoreTableIDsBlocklistFile(LEGACY_BLOCKLIST_FIXTURE)
+        .expect("legacy blocklist fixture must decode");
+    assert_eq!(legacy.RestoreCommitTs, 100);
+    assert_eq!(legacy.SnapshotBackupTs, 50);
+    assert_eq!(legacy.RestoreStartTs, 0);
+    assert_eq!(legacy.RewriteTs, 30);
+    assert_eq!(legacy.TableIds, vec![1, 2, 3]);
+    assert_eq!(legacy.DbIds, vec![10]);
+
+    // Change one protobuf value at a time without changing the wire structure.
+    for fixture in [LEGACY_BLOCKLIST_FIXTURE, CURRENT_BLOCKLIST_FIXTURE] {
+        let corrupted = blocklist_with_corrupted_rewrite_ts(fixture);
+        let err = UnmarshalLogRestoreTableIDsBlocklistFile(&corrupted).unwrap_err();
+        assert!(err.msg.contains("checksum mismatch"), "{}", err.msg);
+    }
+    let mut corrupted = LEGACY_BLOCKLIST_FIXTURE.to_vec();
+    let checksum = corrupted
+        .windows(2)
+        .position(|field| field == [0x22, 32])
+        .expect("fixture checksum");
+    corrupted[checksum + 2] ^= 0xff;
+    let err = UnmarshalLogRestoreTableIDsBlocklistFile(&corrupted).unwrap_err();
+    assert!(err.msg.contains("checksum mismatch"), "{}", err.msg);
+
+    // Both formats are ambiguous even when the checksum matches one of the timestamps.
+    for (fixture, second_range) in [
+        (LEGACY_BLOCKLIST_FIXTURE, [0x38, 51]),
+        (CURRENT_BLOCKLIST_FIXTURE, [0x10, 51]),
+    ] {
+        let mut ambiguous = fixture.to_vec();
+        ambiguous.extend(second_range);
+        let err = UnmarshalLogRestoreTableIDsBlocklistFile(&ambiguous).unwrap_err();
+        assert!(err.msg.contains("ambiguous"), "{}", err.msg);
+    }
 }
 
 /// Protobuf permits a packed repeated field to be split across multiple wire entries.
@@ -598,26 +664,51 @@ fn test_check_table_tracker_contains_table_ids_from_blocklist_files() {
     )
     .unwrap_err();
     assert!(err.msg.contains("table_100"), "err={}", err.msg);
+
+    let mixed = MemStorage::new();
+    mixed
+        .WriteFile(&ctx, BLOCKLIST_FIXTURE_NAME, LEGACY_BLOCKLIST_FIXTURE)
+        .unwrap();
+    let (current_name, data) =
+        MarshalLogRestoreTableIDsBlocklistFile(200, 50, 60, vec![4], vec![]).unwrap();
+    mixed.WriteFile(&ctx, &current_name, &data).unwrap();
+    assert_eq!(
+        blocklist_file_names(&ctx, &mixed),
+        [BLOCKLIST_FIXTURE_NAME, current_name.as_str()]
+    );
+    let err = CheckTableTrackerContainsTableIDsFromBlocklistFiles(
+        &ctx,
+        &mixed,
+        &fake_tracker_id(vec![1, 4]),
+        0,
+        50,
+        table_name,
+        db_name,
+        lost_false,
+        lost_false,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err.msg.contains("table_4"), "{}", err.msg);
+    assert!(!err.msg.contains("table_1"), "{}", err.msg);
 }
 
-/// `files_count`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
-/// 留意空集合、取消上下文与默认值是否保持一致。
-/// `files_count` 数据流：调用方准备输入，本函数产出可断言结果或错误。
-fn files_count(ctx: &Context, storage: &dyn Storage) -> i32 {
-    let mut count = 0;
+fn blocklist_file_names(ctx: &Context, storage: &dyn Storage) -> Vec<String> {
+    let mut names = Vec::new();
     storage
         .WalkDir(
             ctx,
             &WalkOption {
                 SubDir: LogRestoreTableIDBlocklistFilePrefix.to_string(),
             },
-            &mut |_path, _size| {
-                count += 1;
+            &mut |path, _size| {
+                names.push(path.to_string());
                 Ok(())
             },
         )
         .unwrap();
-    count
+    names.sort();
+    names
 }
 
 /// `test_truncate_log_restore_table_ids_blocklist_files` ↔ Go truncate test.
@@ -628,18 +719,45 @@ fn files_count(ctx: &Context, storage: &dyn Storage) -> i32 {
 fn test_truncate_log_restore_table_ids_blocklist_files() {
     let ctx = Context::Background();
     let stg = MemStorage::new();
-    write_blocklist_file(&ctx, &stg, 100, 10, 50, vec![100, 101, 102], vec![103]);
-    write_blocklist_file(&ctx, &stg, 200, 20, 60, vec![200, 201, 202], vec![203]);
-    write_blocklist_file(&ctx, &stg, 300, 30, 70, vec![300, 301, 302], vec![303]);
+    stg.WriteFile(&ctx, BLOCKLIST_FIXTURE_NAME, LEGACY_BLOCKLIST_FIXTURE)
+        .unwrap();
+    let (current_200, data) =
+        MarshalLogRestoreTableIDsBlocklistFile(200, 20, 60, vec![200, 201, 202], vec![203])
+            .unwrap();
+    stg.WriteFile(&ctx, &current_200, &data).unwrap();
+    let (current_300, data) =
+        MarshalLogRestoreTableIDsBlocklistFile(300, 30, 70, vec![300, 301, 302], vec![303])
+            .unwrap();
+    stg.WriteFile(&ctx, &current_300, &data).unwrap();
 
     TruncateLogRestoreTableIDsBlocklistFiles(&ctx, &stg, 50).unwrap();
-    assert_eq!(files_count(&ctx, &stg), 3);
+    assert_eq!(
+        blocklist_file_names(&ctx, &stg),
+        [
+            BLOCKLIST_FIXTURE_NAME,
+            current_200.as_str(),
+            current_300.as_str()
+        ]
+    );
+
+    TruncateLogRestoreTableIDsBlocklistFiles(&ctx, &stg, 100).unwrap();
+    assert_eq!(
+        blocklist_file_names(&ctx, &stg),
+        [current_200.as_str(), current_300.as_str()]
+    );
 
     TruncateLogRestoreTableIDsBlocklistFiles(&ctx, &stg, 250).unwrap();
-    assert_eq!(files_count(&ctx, &stg), 1);
+    assert_eq!(blocklist_file_names(&ctx, &stg), [current_300.as_str()]);
 
     TruncateLogRestoreTableIDsBlocklistFiles(&ctx, &stg, 350).unwrap();
-    assert_eq!(files_count(&ctx, &stg), 0);
+    assert!(blocklist_file_names(&ctx, &stg).is_empty());
+
+    let corrupted = blocklist_with_corrupted_rewrite_ts(LEGACY_BLOCKLIST_FIXTURE);
+    stg.WriteFile(&ctx, BLOCKLIST_FIXTURE_NAME, &corrupted)
+        .unwrap();
+    let err = TruncateLogRestoreTableIDsBlocklistFiles(&ctx, &stg, 100).unwrap_err();
+    assert!(err.msg.contains("checksum mismatch"), "{}", err.msg);
+    assert_eq!(blocklist_file_names(&ctx, &stg), [BLOCKLIST_FIXTURE_NAME]);
 }
 
 /// Go `fakeMetaClient` — binary-search ScanRegions over in-memory regions.
@@ -1050,6 +1168,79 @@ fn test_filtering_boundary_conditions() {
         clean_err,
     )
     .expect("should filter when restoredTs < restoreStartTs");
+
+    let legacy = MemStorage::new();
+    legacy
+        .WriteFile(&ctx, BLOCKLIST_FIXTURE_NAME, LEGACY_BLOCKLIST_FIXTURE)
+        .unwrap();
+    let check_legacy = |tracker: &PiTRIdTracker, start_ts, restored_ts| {
+        CheckTableTrackerContainsTableIDsFromBlocklistFiles(
+            &ctx,
+            &legacy,
+            tracker,
+            start_ts,
+            restored_ts,
+            table_name,
+            db_name,
+            check_id_lost,
+            check_id_lost,
+            clean_err,
+        )
+    };
+    let tracker = fake_tracker_id(vec![1]);
+    check_legacy(&tracker, 100, 51).unwrap();
+    check_legacy(&tracker, 80, 49).unwrap();
+    check_legacy(&tracker, 80, 50).unwrap();
+    let err = check_legacy(&tracker, 80, 51).unwrap_err();
+    for expected in [
+        "table_1",
+        "legacy log restore blocklist",
+        "snapshot backup at 50",
+        "BackupTS >= 100",
+        "RestoreTS <= 50",
+    ] {
+        assert!(err.msg.contains(expected), "{}", err.msg);
+    }
+
+    let mut tracker = PiTRIdTracker::new();
+    tracker.partition_ids.insert(2);
+    let err = check_legacy(&tracker, 80, 51).unwrap_err();
+    assert!(err.msg.contains("table_2"), "{}", err.msg);
+    assert!(
+        err.msg.contains("legacy log restore blocklist"),
+        "{}",
+        err.msg
+    );
+    tracker.partition_ids.clear();
+    tracker.db_ids.insert(10);
+    let err = check_legacy(&tracker, 80, 51).unwrap_err();
+    for expected in [
+        "db_10",
+        "legacy log restore blocklist",
+        "snapshot backup at 50",
+        "BackupTS >= 100",
+        "RestoreTS <= 50",
+    ] {
+        assert!(err.msg.contains(expected), "{}", err.msg);
+    }
+
+    let current = MemStorage::new();
+    write_blocklist_file(&ctx, &current, 100, 0, 30, vec![1], vec![]);
+    let err = CheckTableTrackerContainsTableIDsFromBlocklistFiles(
+        &ctx,
+        &current,
+        &fake_tracker_id(vec![1]),
+        80,
+        0,
+        table_name,
+        db_name,
+        check_id_lost,
+        check_id_lost,
+        clean_err,
+    )
+    .unwrap_err();
+    assert!(err.msg.contains("table_1"), "{}", err.msg);
+    assert!(!err.msg.contains("legacy"), "{}", err.msg);
 }
 
 /// `test_blocklist_with_empty_arrays` ↔ Go empty/nil array protobuf round-trip.
