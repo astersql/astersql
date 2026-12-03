@@ -932,6 +932,11 @@ pub mod sql {
                 return Err(error.clone());
             }
             for h in g.query_handlers.iter_mut() {
+                // Multiple fixture responses for the same query can represent successive pages.
+                #[cfg(test)]
+                if h.times == 0 {
+                    continue;
+                }
                 if query.contains(&h.match_substr) {
                     let rows = h.rows.clone();
                     if h.times > 0 {

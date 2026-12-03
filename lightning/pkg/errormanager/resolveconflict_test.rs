@@ -50,6 +50,7 @@ struct ReplaceCase {
     // 读取时可把它理解成一份“本次 replace 需要准备多少输家、多少二级索引和多少期望查询”。
     primary_key: PrimaryKey,
     index_name: &'static str,
+    index_groups_per_page: Option<usize>,
     secondary_keys_per_loser: &'static [usize],
     missing_keys_per_loser: &'static [usize],
     expected_get_latest: usize,
@@ -86,6 +87,7 @@ fn run_replace_case(case: ReplaceCase) {
     let mut latest = HashMap::<Vec<u8>, Vec<u8>>::new();
     let mut encodings = Vec::<(Vec<u8>, Vec<kv::KvPair>)>::new();
     let mut expected_deleted_keys = Vec::new();
+    let mut expected_insert_rows = Vec::new();
     let mut one_shot_row_values = HashSet::new();
 
     for (offset, secondary_count) in case.secondary_keys_per_loser.iter().enumerate() {
@@ -125,6 +127,15 @@ fn run_replace_case(case: ReplaceCase) {
             bytes(loser_handle.clone()),
             bytes(loser_row_value.clone()),
         ]);
+        expected_insert_rows.push([
+            sql::SqlValue::Int64(0),
+            sql::SqlValue::from("a"),
+            sql::SqlValue::Null,
+            sql::SqlValue::Null,
+            bytes(loser_handle.clone()),
+            bytes(loser_row_value.clone()),
+            sql::SqlValue::Int64(2),
+        ]);
 
         let mut pairs = vec![kv::KvPair {
             Key: conflict_key,
@@ -154,7 +165,13 @@ fn run_replace_case(case: ReplaceCase) {
         expected_deleted_keys.push(loser_handle);
     }
 
-    db.push_query_rows("raw_handle", index_rows, 1);
+    let groups_per_page = case
+        .index_groups_per_page
+        .unwrap_or(case.secondary_keys_per_loser.len());
+    // Each conflict group contributes a winning and a losing index row.
+    for page in index_rows.chunks(2 * groups_per_page) {
+        db.push_query_rows("raw_handle", page.to_vec(), 1);
+    }
     db.push_query_rows("kv_type <> 0", data_rows, 1);
     db.push_delete_affected(case.secondary_keys_per_loser.len() as i64);
     db.push_delete_affected(0);
@@ -175,7 +192,13 @@ fn run_replace_case(case: ReplaceCase) {
     let one_shot_for_callback = one_shot_row_values.clone();
     let get_count_for_callback = get_latest_count.clone();
     let deleted_for_callback = deleted.clone();
-    let pool = util::WorkerPool::New(16, "resolve duplicate rows by replace");
+    // The paginated case must process both pages on the same worker.
+    let workers = if case.index_groups_per_page.is_some() {
+        1
+    } else {
+        16
+    };
+    let pool = util::WorkerPool::New(workers, "resolve duplicate rows by replace");
 
     manager
         .ReplaceConflictKeys(
@@ -217,15 +240,25 @@ fn run_replace_case(case: ReplaceCase) {
     );
 
     let exec_log = db.exec_log();
+    let mut index_queries = 0;
+    let mut inserts = Vec::new();
+    for (query, args) in &exec_log {
+        if query.starts_with("QUERY ") && query.contains("raw_handle") {
+            index_queries += 1;
+        } else if query.trim_start().starts_with("INSERT INTO")
+            && query.contains("conflict_error_v4")
+        {
+            inserts.push((index_queries, args.as_slice()));
+        }
+    }
+    let expected_inserts: Vec<_> = expected_insert_rows
+        .chunks(groups_per_page)
+        .enumerate()
+        .map(|(page, rows)| (page + 1, rows.as_flattened()))
+        .collect();
     assert_eq!(
-        1,
-        exec_log
-            .iter()
-            .filter(
-                |(query, _)| query.contains("INSERT INTO") && query.contains("conflict_error_v4")
-            )
-            .count(),
-        "loser rows must be inserted for the data-conflict phase"
+        expected_inserts, inserts,
+        "each page inserts only its own loser rows"
     );
     assert_eq!(
         2,
@@ -236,7 +269,7 @@ fn run_replace_case(case: ReplaceCase) {
             .count(),
         "cleanup must continue until RowsAffected reaches zero"
     );
-    // 最后这组 SQL 日志断言对应的是“冲突数据插入一次、清理循环跑到 0 为止”。
+    // SQL 日志同时验证逐页补写和清理循环的终止条件。
     // 它保护的是过程副作用，而不只是最终删除 key 集合。
     // 对 replace 清理来说，副作用顺序与最终结果同样属于公共契约。
 }
@@ -248,6 +281,7 @@ fn test_replace_conflict_multiple_keys_nonclustered_pk() {
     run_replace_case(ReplaceCase {
         primary_key: PrimaryKey::Int,
         index_name: "PRIMARY",
+        index_groups_per_page: Some(1),
         secondary_keys_per_loser: &[2, 2],
         missing_keys_per_loser: &[1, 1],
         expected_get_latest: 16,
@@ -262,6 +296,7 @@ fn test_replace_conflict_one_key_nonclustered_pk() {
     run_replace_case(ReplaceCase {
         primary_key: PrimaryKey::Int,
         index_name: "PRIMARY",
+        index_groups_per_page: None,
         secondary_keys_per_loser: &[1],
         missing_keys_per_loser: &[1],
         expected_get_latest: 7,
@@ -276,6 +311,7 @@ fn test_replace_conflict_one_unique_key_nonclustered_pk() {
     run_replace_case(ReplaceCase {
         primary_key: PrimaryKey::Int,
         index_name: "uni_b",
+        index_groups_per_page: None,
         secondary_keys_per_loser: &[1, 1, 0],
         missing_keys_per_loser: &[1, 0, 0],
         expected_get_latest: 18,
@@ -290,6 +326,7 @@ fn test_replace_conflict_one_unique_key_nonclustered_varchar_pk() {
     run_replace_case(ReplaceCase {
         primary_key: PrimaryKey::Varchar,
         index_name: "uni_b",
+        index_groups_per_page: None,
         secondary_keys_per_loser: &[1, 1, 0],
         // A varchar nonclustered PK contributes a string-PK index in addition to
         // the hidden integer row handle, yielding four extra missing-key probes.
