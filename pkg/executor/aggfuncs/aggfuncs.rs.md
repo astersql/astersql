@@ -25,7 +25,7 @@
 - `SlidingWindowAggFunc` / `MaxMinSlidingWindowAggFunc`：前者用旧窗口边界和位移量增量更新状态，后者让 MAX/MIN 实现接收当前窗口起点。
 - `deserialize_partial_result_common`：创建 `DeserializeHelper`，反复调用类型专用闭包，累加状态与内存费，并断言恢复数等于 `Chunk::NumRows()`。
 - 通用状态：`MaxMinPartialResult<T>`（空标志和值）、`Avg*PartialResult`（sum/count）、`SumPartialResult<T>`（值/非空计数）、`GroupConcatPartialResult`（两个可复用字节游标）、`FirstRowState` 与 `FirstRowPartialResult<T>`。
-- `SpillValue`：JSON 聚合 spill 使用的受限值集合；`memory_usage` 只计算 `String`、`BinaryJSON`、`Opaque` 的堆容量，固定大小变体返回 0。
+- `SpillValue`：JSON 聚合使用的受限值集合。`SqlNull` 对应 Go 聚合值的 `nil`，载荷为零。`memory_usage` 只计算 `String`、`BinaryJSON`、`Opaque` 的堆容量，固定大小变体返回 0。
 - `JsonArrayPartialResult` / `JsonObjectPartialResult`：分别保存有序元素向量与键值 map。
 - `SpillState`：具体 typed 状态的 spill 协议；`has_spill_state` 默认真，`fixed_spill_memory` 默认计入 `size_of::<Self>()`。
 - `StateSerializer<T>`：保存列序号和配置模板。模板既用于复制空状态，也保留 `GroupConcat` 分隔符/长度或 `Percentile` 百分比等函数配置，而写盘只保存变化的 partial data。
@@ -108,6 +108,6 @@ Rust 文件 396 行之后的通用 `SpillState`、`StateSerializer`、`BuiltAggF
 4. 在 `spill_helper_test.rs` 扩充 serializer round-trip 矩阵，在 `aggregate/agg_spill_test.rs` 增加重复分组恢复/合并与 no-spill 结果对照；具体 SQL 语义仍在对应 `func_*_test.rs` 测试。
 5. 与 Go 的具体 serializer、`restoreFromOneSpillFile` 合并规则和 NULL/空组行为逐项核对，不因 Rust 类型更方便而删减阶段或边界逻辑。
 
-如果新增 `SpillValue` 变体，必须同时更新其 `memory_usage`、`SerializeHelper` 的值分派和 `DeserializeHelper` 的对应解码；遗漏任一处都会形成无法往返或少计内存的协议不一致。修改 `PartialResult` 或 mapper 值所有权则会影响并行 worker 和内存追踪，应先搜索所有构造与传递点。
+新增 `SpillValue` 变体时，核对其 `memory_usage`、各聚合的值增量，以及 `SerializeHelper` 与 `DeserializeHelper` 的协议边界。`SqlNull` 用于内存中的聚合值，现行 Go 和 Rust spill 协议均无对应标签。修改 `PartialResult` 或 mapper 值所有权则会影响并行 worker 和内存追踪，应先搜索所有构造与传递点。
 
 兼容风险主要是 spill 格式和 Go/Rust 状态语义漂移；正确性风险主要是 downcast 类型矩阵不一致、NULL 状态丢失和 partial merge 非结合；性能风险主要是无意克隆大状态、按长度而非 capacity 记账以及 mapper/状态堆分配增加。

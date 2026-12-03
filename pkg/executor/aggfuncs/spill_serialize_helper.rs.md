@@ -56,6 +56,7 @@
 本文件的公开序列化方法不返回 `Result`；它们假定输入是已构造的合法 partial state。格式或类型不变式被破坏时采用 panic，不尝试在这一层恢复：
 
 - `read_elements` 对负的集合长度 `assert!`；`Vec<u8>` 和向量读取根据声明长度切片，截断字节会越界 panic。
+- `SpillValue::SqlNull` 触发与 Go `SerializeInterface(nil)` 相同的错误。二进制 JSON 的 null 可随 `BinaryJson` 的类型码和载荷编码。
 - decimal 内部转换使用 `expect`，依赖系数、scale 和 Go `MyDecimal` 的可表示范围；原生向量零拷贝解码也在格式错误时 panic。
 - `ApproxCountDistinct::read_and_merge` 的错误被转为 panic。partial worker 的上层路径使用 `catch_unwind`做清理边界，但本帮助器本身不包含 I/O 错误处理。
 - 序列化值借用帮助器内存；调用者不能在再次使用同一 helper 后继续依赖旧切片。chunk 的 `AppendBytes` 是实际持久化边界。

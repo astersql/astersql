@@ -57,6 +57,8 @@ impl SerializeHelper {
         // 取出当前缓冲交给序列化函数，避免额外拷贝；返回值写回 self.buffer。
         let buffer = std::mem::take(&mut self.buffer);
         self.buffer = match value {
+            // 与 Go SerializeInterface 一致，现有 spill 格式没有 SQL NULL 标签。
+            SpillValue::SqlNull => panic!("Agg spill encounters an unexpected interface type!"),
             SpillValue::Bool(value) => {
                 serialization::SerializeInterface(value as &dyn std::any::Any, buffer)
             }

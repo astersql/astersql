@@ -15,7 +15,7 @@
 
 // JSON_OBJECTAGG 聚合的单元测试。
 //
-// 可执行用例覆盖重复 key 覆盖写，以及 NULL key 被拒绝。
+// 覆盖重复键、NULL 键错误以及更新和合并的内存增量。
 
 use crate::aggfuncs::{DEF_INT64_SIZE, DEF_INTERFACE_SIZE, SpillValue};
 use crate::func_json_arrayagg::JsonArrayAgg;
@@ -131,33 +131,151 @@ fn json_objectagg_overwrites_duplicate_keys_and_rejects_null_keys() {
     assert!(error.0.contains("NULL member names"));
 }
 
-/// Go 仅为首次插入的 key/value 计入 update 增量；merge 则逐条计入源 partial。
 #[test]
-fn json_objectagg_reports_go_compatible_memory_deltas() {
-    let mut destination = JsonObjectAgg::default();
-    let inserted = destination
-        .update([(Some("key".into()), SpillValue::Int64(1))])
-        .unwrap();
-    assert_eq!(
-        inserted,
-        "key".len() as i64 + DEF_INTERFACE_SIZE + DEF_INT64_SIZE
+fn test_mem_json_objectagg_replacement_string() {
+    assert_replacement_deltas(
+        &[
+            (SpillValue::SqlNull, 0),
+            (SpillValue::String("a".into()), 1),
+            (SpillValue::String("x".repeat(4096)), 4096),
+            (SpillValue::String("b".into()), 1),
+            (SpillValue::String("c".into()), 1),
+            (SpillValue::SqlNull, 0),
+            (SpillValue::SqlNull, 0),
+            (SpillValue::String("d".into()), 1),
+        ],
+        JsonValue::from("d"),
     );
+}
 
-    let replaced = destination
-        .update([(Some("key".into()), SpillValue::Int64(2))])
-        .unwrap();
-    assert_eq!(replaced, 0);
+#[test]
+fn test_mem_json_objectagg_replacement_json() {
+    let small = CreateBinaryJSON("a");
+    let large = CreateBinaryJSON("x".repeat(4096));
+    let small_size = small.Value.len() as i64 + 1;
+    let large_size = large.Value.len() as i64 + 1;
+    assert_replacement_deltas(
+        &[
+            (SpillValue::SqlNull, 0),
+            (SpillValue::BinaryJson(small.clone()), small_size),
+            (SpillValue::BinaryJson(large), large_size),
+            (SpillValue::BinaryJson(small.clone()), small_size),
+            (SpillValue::BinaryJson(small.clone()), small_size),
+            (SpillValue::SqlNull, 0),
+            (SpillValue::SqlNull, 0),
+            (SpillValue::BinaryJson(small.clone()), small_size),
+        ],
+        JsonValue::from(small),
+    );
+}
 
-    let mut source = JsonObjectAgg::default();
-    source
-        .update([(Some("key".into()), SpillValue::Int64(3))])
-        .unwrap();
-    assert_eq!(
-        destination.merge(&source),
-        "key".len() as i64 + DEF_INTERFACE_SIZE + DEF_INT64_SIZE
+#[test]
+fn test_mem_json_objectagg_replacement_opaque() {
+    let opaque = |bytes: Vec<u8>| Opaque {
+        TypeCode: mysql::TypeBlob,
+        Buf: bytes,
+    };
+    assert_replacement_deltas(
+        &[
+            (SpillValue::SqlNull, 0),
+            (SpillValue::Opaque(opaque(b"a".to_vec())), 2),
+            (SpillValue::Opaque(opaque(vec![b'x'; 4096])), 4097),
+            (SpillValue::Opaque(opaque(b"b".to_vec())), 2),
+            (SpillValue::Opaque(opaque(b"c".to_vec())), 2),
+            (SpillValue::SqlNull, 0),
+            (SpillValue::SqlNull, 0),
+            (SpillValue::Opaque(opaque(b"d".to_vec())), 2),
+        ],
+        JsonValue::Opaque(opaque(b"d".to_vec())),
     );
-    assert_eq!(
-        destination.result().unwrap().get("key"),
-        Some(&SpillValue::Int64(3))
+}
+
+#[test]
+fn test_mem_json_objectagg_replacement_integer() {
+    assert_replacement_deltas(
+        &[
+            (SpillValue::SqlNull, 0),
+            (SpillValue::Int64(1), DEF_INT64_SIZE),
+            (SpillValue::Int64(2), DEF_INT64_SIZE),
+            (SpillValue::SqlNull, 0),
+            (SpillValue::SqlNull, 0),
+            (SpillValue::Int64(3), DEF_INT64_SIZE),
+        ],
+        JsonValue::I64(3),
     );
+}
+
+fn assert_replacement_deltas(values: &[(SpillValue, i64)], final_value: JsonValue) {
+    #[derive(Debug, Clone, Copy)]
+    enum Mode {
+        Update,
+        Merge,
+        Batch,
+    }
+
+    const KEY: &str = "duplicate";
+    let initial_cost = KEY.len() as i64 + DEF_INTERFACE_SIZE;
+    let expected = CreateBinaryJSON(BTreeMap::from([(KEY.to_owned(), final_value)]));
+    let row = |value: &SpillValue| (Some(KEY.to_owned()), value.clone());
+
+    for mode in [Mode::Update, Mode::Merge, Mode::Batch] {
+        let mut object = JsonObjectAgg::default();
+        for pass in 0..2 {
+            match mode {
+                Mode::Batch => {
+                    let delta = object
+                        .update(values.iter().map(|(value, _)| row(value)))
+                        .unwrap();
+                    assert_eq!(
+                        delta,
+                        initial_cost + values.last().unwrap().1,
+                        "{mode:?}, pass {pass}"
+                    );
+                }
+                Mode::Update | Mode::Merge => {
+                    let mut previous_size = 0;
+                    for (index, (value, size)) in values.iter().enumerate() {
+                        let delta = match mode {
+                            Mode::Merge => {
+                                let mut source = JsonObjectAgg::default();
+                                source.update([row(value)]).unwrap();
+                                object.merge(&source)
+                            }
+                            _ => object.update([row(value)]).unwrap(),
+                        };
+                        let expected_delta = if index == 0 {
+                            initial_cost + size
+                        } else {
+                            size - previous_size
+                        };
+                        assert_eq!(
+                            delta, expected_delta,
+                            "{mode:?}, pass {pass}, value {index}"
+                        );
+                        assert_eq!(object.result().unwrap().get(KEY), Some(value));
+                        previous_size = *size;
+                    }
+                }
+            }
+
+            let members = object.result().unwrap().iter().map(|(key, value)| {
+                let value = match value {
+                    SpillValue::SqlNull => JsonValue::Null,
+                    SpillValue::String(value) => JsonValue::from(value.as_str()),
+                    SpillValue::BinaryJson(value) => JsonValue::from(value.clone()),
+                    SpillValue::Opaque(value) => JsonValue::Opaque(value.clone()),
+                    SpillValue::Int64(value) => JsonValue::I64(*value),
+                    other => panic!("unexpected member {other:?}"),
+                };
+                (key.clone(), value)
+            });
+            assert_eq!(
+                CreateBinaryJSON(members.collect::<BTreeMap<_, _>>()),
+                expected,
+                "{mode:?}, pass {pass}"
+            );
+            object.reset();
+            assert!(object.result().is_none());
+        }
+    }
 }

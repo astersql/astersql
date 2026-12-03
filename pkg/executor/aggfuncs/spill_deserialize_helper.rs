@@ -524,6 +524,7 @@ fn deserialize_spill_value(position_and_buffer: &mut serialization::PosAndBuf) -
 fn value_memory_delta(value: &SpillValue) -> i64 {
     DEF_INTERFACE_SIZE
         + match value {
+            SpillValue::SqlNull => 0,
             SpillValue::Bool(_) => DEF_BOOL_SIZE,
             SpillValue::Int64(_) => DEF_INT64_SIZE,
             SpillValue::Uint64(_) => DEF_UINT64_SIZE,

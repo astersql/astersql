@@ -314,9 +314,11 @@ pub struct GroupConcatPartialResult {
     pub buffer: Option<Cursor<Vec<u8>>>,
 }
 
-/// spill 时序列化的标量/复合值枚举。
+/// JSON 聚合中保存的标量和复合值。
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpillValue {
+    /// SQL NULL 对应的零载荷，与二进制 JSON 的 null 具有不同的内存成本。
+    SqlNull,
     Bool(bool),
     Int64(i64),
     Uint64(u64),

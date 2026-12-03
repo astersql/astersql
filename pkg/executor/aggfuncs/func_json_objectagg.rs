@@ -32,11 +32,7 @@ impl JsonObjectAgg {
             let k = k.ok_or_else(|| {
                 AggError("JSON documents may not contain NULL member names".into())
             })?;
-            let is_insert = !self.entries.contains_key(&k);
-            if is_insert {
-                memory_delta += k.len() as i64 + value_memory_delta(&v);
-            }
-            self.entries.insert(k, v);
+            memory_delta += self.set(k, v);
         }
         Ok(memory_delta)
     }
@@ -44,12 +40,21 @@ impl JsonObjectAgg {
     pub fn merge(&mut self, s: &Self) -> i64 {
         let mut memory_delta = 0;
         for (k, v) in &s.entries {
-            // Go MergePartialResult 会为源 partial 的每个条目报告键值内存。
-            memory_delta += k.len() as i64 + value_memory_delta(v);
-            self.entries.insert(k.clone(), v.clone());
+            memory_delta += self.set(k.clone(), v.clone());
         }
         memory_delta
     }
+
+    /// 覆盖时保留原键，只报告新旧值的内存差额。
+    fn set(&mut self, key: String, value: SpillValue) -> i64 {
+        let key_size = key.len() as i64;
+        let value_size = value_memory_delta(&value);
+        match self.entries.insert(key, value) {
+            Some(old_value) => value_size - value_memory_delta(&old_value),
+            None => key_size + value_size,
+        }
+    }
+
     /// 清空全部成员。
     pub fn reset(&mut self) {
         // Go 重新初始化 map；替换而非 clear，释放旧表持有的容量。
@@ -65,6 +70,7 @@ impl JsonObjectAgg {
 fn value_memory_delta(value: &SpillValue) -> i64 {
     DEF_INTERFACE_SIZE
         + match value {
+            SpillValue::SqlNull => 0,
             SpillValue::Bool(_) => DEF_BOOL_SIZE,
             SpillValue::Int64(_) => DEF_INT64_SIZE,
             SpillValue::Uint64(_) => DEF_UINT64_SIZE,

@@ -20,7 +20,7 @@
 - `pub fn merge(&mut self, s: &Self)`：克隆 `s.entries` 后追加。来源保持不变，但目标为每个变长值分配/复制拥有的数据。
 - `pub fn reset(&mut self)`：调用 `Vec::clear`；长度归零，但通常保留已分配容量。
 - `pub fn result(&self) -> Option<&[SpillValue]>`：空向量返回 `None`，否则返回只读切片。
-- `fn value_memory_delta(value: &SpillValue) -> i64`：私有内存计量函数。每个值固定加 `DEF_INTERFACE_SIZE`，定长类型加对应常量，字符串按 `len()`，`BinaryJson.Value` 和 `Opaque.Buf` 按有效长度再加一个类型码字节。
+- `fn value_memory_delta(value: &SpillValue) -> i64`：私有内存计量函数。每个值固定加 `DEF_INTERFACE_SIZE`，`SqlNull` 的载荷为零，定长类型加对应常量，字符串按 `len()`，`BinaryJson.Value` 和 `Opaque.Buf` 按有效长度再加一个类型码字节。
 
 文件没有模块级常量、trait、条件编译项或错误类型。
 
@@ -36,7 +36,7 @@
 
 ## 数据与状态
 
-`entries` 是状态的唯一可变数据，元素类型定义在 `pkg/executor/aggfuncs/aggfuncs.rs::SpillValue`，覆盖 `Bool`、有符号/无符号整数、浮点、字符串、`BinaryJSON`、`Opaque`、`Time` 和 `Duration`。该枚举没有 `Null` 变体；因此与 Go 会把 `nil` 直接放入 `[]any` 不同，本 API 本身不能表示 JSON `null` 输入。
+`entries` 是状态的唯一可变数据，元素类型定义在 `pkg/executor/aggfuncs/aggfuncs.rs::SpillValue`，覆盖 `SqlNull`、`Bool`、有符号/无符号整数、浮点、字符串、`BinaryJSON`、`Opaque`、`Time` 和 `Duration`。`SqlNull` 对应 Go 放入 `[]any` 的 `nil`，仍占用一个值槽。
 
 内存返回值只描述本次 `update` 的值口径，不含 `Vec` 结构、容量增长或 allocator 开销。字符串和字节缓冲按当前有效长度 `len()` 计，而 `SpillValue::memory_usage` 的通用辅助方法使用 `capacity()`；调用方不能把两者当成同一统计口径。`merge` 不返回内存增量，即使其克隆会产生实际分配。
 
@@ -52,7 +52,7 @@ spill 路径也要避免混淆：`spill_serialize_helper.rs::serialize_json_arra
 
 ## 错误处理与边界
 
-本文件的方法均不返回 `Result`，也没有显式 panic 分支。类型约束把输入限制在 `SpillValue` 已支持的九种变体，故 `value_memory_delta` 是穷尽匹配。
+本文件的方法均不返回 `Result`，也没有显式 panic 分支。`value_memory_delta` 穷尽匹配 `SpillValue` 的所有变体。
 
 主要边界如下：空输入使 `update` 返回 `0` 且不改变状态；空状态的 `result` 为 `None`；重复调用 `reset` 安全；合并空来源不改变目标；将状态与自身合并在借用规则下不能直接写成 `state.merge(&state)`。极端情况下，累计 `i64`、长度到 `i64` 的转换或内存分配可能溢出/失败，本文件没有额外保护。
 
@@ -68,7 +68,7 @@ Go 实现会传播表达式求值、JSON 值转换、最终 JSON 构造及不支
 
 Rust 当前只覆盖上述状态核心，未等价覆盖以下 Go 行为：
 
-- `UpdatePartialResult` 逐 row 求值、调用 `getRealJSONValue`、接受 `nil` 并传播转换/类型错误；Rust `update` 只接受已转换且非 null 的 `SpillValue`。
+- `UpdatePartialResult` 逐 row 求值、调用 `getRealJSONValue` 并传播转换/类型错误。Rust `update` 接受已转换的 `SpillValue`，由调用方将 SQL NULL 表示为 `SqlNull`。
 - `AppendFinalResult2Chunk` 调用 `CreateBinaryJSONWithCheck` 并写 chunk；Rust `result` 只返回切片。
 - `SerializePartialResult`、`DeserializePartialResult` 和 `deserializeForSpill` 由 Go 类型直接实现；Rust spill helper 当前接到另一个 `JsonArrayPartialResult`。
 - Go merge 返回零内存增量且通常只复制 interface 槽位；Rust merge 深克隆拥有型 `String`/字节缓冲，实际成本不同但同样不报告增量。

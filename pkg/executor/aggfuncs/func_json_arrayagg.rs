@@ -15,7 +15,7 @@ use crate::aggfuncs::{
 /// JSON_ARRAYAGG 的 partial 状态：有序元素列表。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JsonArrayAgg {
-    /// 已收集的数组元素（SpillValue 可跨类型表示可溢写值）。
+    /// 已收集的数组元素。
     entries: Vec<SpillValue>,
 }
 
@@ -48,6 +48,7 @@ impl JsonArrayAgg {
 fn value_memory_delta(value: &SpillValue) -> i64 {
     DEF_INTERFACE_SIZE
         + match value {
+            SpillValue::SqlNull => 0,
             SpillValue::Bool(_) => DEF_BOOL_SIZE,
             SpillValue::Int64(_) => DEF_INT64_SIZE,
             SpillValue::Uint64(_) => DEF_UINT64_SIZE,

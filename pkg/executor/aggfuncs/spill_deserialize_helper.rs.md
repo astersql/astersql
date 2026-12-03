@@ -23,7 +23,7 @@
 - `deserialize_json_object`：先完整解析当前行的 `(String, SpillValue)` 对，再清空目标 map 并重建；返回 `(是否读到行, 内存增量)`。若没有下一行，也会清空目标 map。
 - `deserialize_first_row<T>` 与十个 `deserialize_first_row_*` 包装器：共同读取 `is_null`、`got_first_row` 和类型值，覆盖 int、float、decimal、string、time、duration、JSON、enum、set。
 - `deserialize_spill_value`：把 `serialization::DeserializedInterface` 的九个允许变体一一映射为 crate 内的 `SpillValue`。
-- `value_memory_delta`：按 `SpillValue` 变体计算 JSON object 条目值的记账量，包含 `DEF_INTERFACE_SIZE`；字符串和二进制载荷按实际长度计，固定宽度值使用对应常量。
+- `value_memory_delta`：按 `SpillValue` 变体计算 JSON object 条目值的记账量，包含 `DEF_INTERFACE_SIZE`；字符串和二进制载荷按实际长度计，固定宽度值使用对应常量。`SqlNull` 的载荷为零，现行协议无对应标签。
 - `deserialize_count_extrema<T: CountValue>`：按 `is_null, count, value` 恢复 `CountPartial<T>`，值的协议由 `T::read` 决定。
 - `deserialize_state<T: SpillState>`：调用 `destination.read_spill` 原地恢复通用状态，并把其返回值解释为堆内存增量。
 
