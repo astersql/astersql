@@ -35,9 +35,9 @@
 单条解码流程如下：
 
 1. `DecodeKVEntry` 先要求输入至少有 8 字节，以容纳两个长度头。
-2. 读取前 4 字节得到 `kLen`，检查输入是否至少包含 `4 + kLen + 4` 字节。
-3. 复制 key 字节，随后读取 value 的 4 字节长度头。
-4. 检查 value 体没有越过输入结尾，复制 value，并返回 `(key, value, consumed)`。输入中 `consumed` 之后的尾部字节留给下一次解码。
+2. 读取前 4 字节得到 `kLen`，以 `u64` 计算 `4 + kLen + 4` 并检查输入是否包含到 value 长度头为止的完整字节。
+3. 读取 value 的 4 字节长度头，以 `u64` 计算整条记录占用的字节数。
+4. 确认总长在输入范围内且可由 `u32` 表示，复制 key 和 value 并返回 `(key, value, consumed)`。输入中 `consumed` 之后的尾部字节留给下一次解码。
 
 迭代流程如下：
 
@@ -76,9 +76,9 @@ RustCodeGraph 的文件反向引用还列出 `br/pkg/stream/crr/internal/checkpo
 
 `DecodeKVEntry` 对三类截断输入返回 `Err("invalid buff")`：总长度少于两个长度头、key 声明长度连同 value 长度头越界、value 声明长度越界。它不会验证尾部是否恰好结束，因为尾部可以是后续记录。`EventIterator::Next` 把该字符串存入 `err`；`searchFromDataFile` 再转成包级 `Error` 返回。
 
-`EventIterator::Valid` 对超过 `u32::MAX` 的总缓冲写入包含实际长度和上限的错误字符串并返回 false。这项检查只存在于迭代器入口；公开的 `DecodeKVEntry` 自身会把 `buff.len()` 转为 `u32`，因此不应直接向它传入超过 `u32::MAX` 的切片。类似地，`EncodeKVEntry` 将 `k.len()`/`v.len()` 直接转换为 `u32`，调用契约要求单段长度可由 `u32` 表示，否则长度前缀会截断。
+`EventIterator::Valid` 对超过 `u32::MAX` 的总缓冲写入包含实际长度和上限的错误字符串并返回 false。单条解码接受更长的输入缓冲，但仅在当前记录总长可由 `u32` 表示时成功。`EncodeKVEntry` 将 `k.len()` 和 `v.len()` 转换为 `u32`，调用方须保证单段长度可以表示。
 
-长度表达式 `8 + kLen` 与 `8 + kLen + vLen` 使用 `u32` 算术。当前代码没有显式的 checked arithmetic；面对恶意构造、接近 `u32::MAX` 的声明长度时，debug/release 下的溢出表现可能不同。扩展解析器时必须把这一点视为输入校验边界，而不能仅依赖切片索引最终失败。
+长度表达式 `8 + kLen` 与 `8 + kLen + vLen` 使用 `u64`，可以精确表示两个 `u32` 长度与长度头之和。声明超出缓冲区或单条记录占用超过 `u32::MAX` 时返回 `invalid buff`。`decode_kv_test.rs::TestDecodeKVEntryInvalidLengths` 覆盖两个长度头的溢出与截断情形。
 
 空缓冲使 `Valid` 正常返回 false；仅含完整记录后再附加 1 至 7 个字节时，已完成的记录仍可读取，下一次 `Next` 将记录 `invalid buff`。`decode_kv_test.rs::test_decode_kv_entry_error` 明确覆盖了“合法记录 + 单个脏字节”的行为。
 
@@ -91,6 +91,8 @@ RustCodeGraph 的文件反向引用还列出 `br/pkg/stream/crr/internal/checkpo
 性能上，整文件缓冲、每条记录两次复制和 `Vec` 分配是主要资源成本。修改为零拷贝视图会改变 `Iterator` 的生命周期设计及调用方持有语义，属于需要同时调整 trait、实现和测试的接口变更。
 
 ## 与 Go 版本的对应关系
+
+两端都使用 `u64` 中间长度并拒绝无法用 `u32` 表示消费长度的记录。
 
 已验证的实现差异如下：
 

@@ -15,10 +15,10 @@
 - `pub fn Decrypt(content: Vec<u8>, cipher: Option<&brpb::CipherInfo>, iv: &[u8]) -> Result<Vec<u8>, SharedError>`：消费输入缓冲区，并返回明文缓冲区或共享错误。`content.is_empty()` 与 `cipher.is_none()` 是最早的短路条件。
 - `EncryptionMethod::{Plaintext, Aes128Ctr, Aes192Ctr, Aes256Ctr}`：`Decrypt` 明确接受的协议枚举。其余枚举统一进入错误分支。
 - `AESDecryptWithCTR(&content, cipher.get_cipher_key(), iv)`：实际密码运算入口。底层 [`pkg/util/encrypt/aes.rs`](../../../pkg/util/encrypt/aes.rs) 要求密钥长度为 16、24 或 32 字节且 IV 恰为 16 字节，并采用大端 128 位 CTR；CTR 加解密共用同一密钥流变换。
-- `ErrInvalidArgument`、`Annotate`、`SharedError`：不支持 cipher 类型时，以 BR 参数错误为根因并追加 `cipher type invalid {method:?}`；底层 AES 错误则直接包装为 `SharedError`。
+- `ErrInvalidArgument`、`Annotate`、`SharedError`：IV 长度或 cipher 类型非法时附加上下文并保留 BR 参数错误根因；底层 AES 错误直接包装为 `SharedError`。
 - `pub fn IsEffectiveEncryptionMethod(method: EncryptionMethod) -> bool`：纯枚举谓词；除了 `Unknown` 和 `Plaintext` 外均返回 `true`，因此“有效”不等于“本文件的 `Decrypt` 一定支持”。
 
-文件内没有常量、结构体、trait、`impl` 或条件编译项，两个函数都是公开 API。
+私有常量 `AES_BLOCK_SIZE` 指定 CTR 所需的 16 字节 IV 长度。两个函数都是公开 API。
 
 ## 执行流程
 
@@ -27,7 +27,7 @@
 1. 若 `content` 为空，立即返回原 `Vec<u8>`；此时即使 cipher、密钥或 IV 非法也不会被检查。
 2. 若 `cipher` 为 `None`，立即返回原内容，表示未配置内容加密。
 3. 读取 `cipher.get_cipher_type()`。`Plaintext` 返回原内容，不读取密钥或 IV。
-4. `Aes128Ctr`、`Aes192Ctr`、`Aes256Ctr` 进入共同分支，把内容、`cipher.get_cipher_key()` 和调用方 IV 交给 `AESDecryptWithCTR`。成功时返回新明文缓冲区；密钥或 IV 长度非法时传播底层错误。
+4. `Aes128Ctr`、`Aes192Ctr`、`Aes256Ctr` 进入共同分支，先检查 IV 是否恰为 16 字节，再调用 `AESDecryptWithCTR`。成功时返回新明文缓冲区，非法密钥长度由底层报告。
 5. 其他方法以 `ErrInvalidArgument` 为根因构造带方法名上下文的错误。
 
 在典型的 meta 恢复链上，`metafile::DecryptFullBackupMetaIfNeeded` 先用 `IsEffectiveEncryptionMethod` 跳过未加密载荷，再从载荷前 `CrypterIvLen` 字节拆出 IV，调用 `Decrypt`，随后由更上层执行哈希校验和 protobuf 解析。索引 meta、stats 和 debug 路径则从各自 protobuf 节点读取 IV，调用 `Decrypt` 后再校验明文 SHA-256；因此本模块返回成功只代表分派/密码运算成功，不代表明文可信或格式有效。
@@ -54,7 +54,7 @@ RustCodeGraph 的文件节点报告 `br/pkg/utils/encryption.rs` 被 `br/pkg/uti
 
 - 空内容优先成功返回；它会掩盖无效 cipher、密钥或 IV，符合 Go 文件的短路顺序。
 - `None` cipher 和 `Plaintext` 都透传内容；后者即使携带错误长度密钥/IV也不会报错。
-- AES-CTR 分支由底层拒绝非 16/24/32 字节密钥和非 16 字节 IV，错误分别类似 `crypto/aes: invalid key size N` 与 `invalid IV length`，本层包装为 `SharedError` 而不追加额外上下文。
+- AES-CTR 分支与 Go 一样，先以 `ErrInvalidArgument` 拒绝非法 IV 长度，并报告期望和实际字节数。IV 合法时，非 16/24/32 字节密钥由底层拒绝，错误类似 `crypto/aes: invalid key size N`。
 - `Unknown` 以及所有非 Plaintext、非 AES-CTR 方法都返回以 `ErrInvalidArgument` 为根因的错误。注意 `IsEffectiveEncryptionMethod` 对这些“其他方法”可能返回 `true`，调用方不能把该谓词当作 `Decrypt` 支持列表。
 - CTR 没有填充或认证标签，错误密钥通常会产生错误明文而不是密码学错误。完整性由上层保存的 SHA-256 校验承担；单独调用 `Decrypt` 的代码必须自行验证结果。
 - Go 的 `Decrypt` 在无效 cipher 类型时语义上返回原 `content` 与非空错误；Rust 的 `Result` 错误分支不携带内容。正常调用方只在 `Ok` 时消费明文，因此控制流一致，但需要保留这项签名差异。
@@ -65,10 +65,14 @@ RustCodeGraph 的文件节点报告 `br/pkg/utils/encryption.rs` 被 `br/pkg/uti
 
 在 `metafile.rs` 的索引遍历中，上游会在 scoped worker 线程内并行调用 `Decrypt`，随后汇总结果；本文件既不创建线程，也不处理取消。CPU 和内存开销主要为 AES-CTR 对内容的线性扫描以及加密分支的一次内容复制，峰值内存随单次输入大小线性增长。密钥字节由 `CipherInfo` 所有，本文件不主动清零；如需敏感内存擦除，应在协议/密钥所有权层统一设计，不能只改此借用函数。
 
+## 与 Go 版本的对应关系
+
+两端都只在 AES-CTR 解密分支检查 16 字节 IV，且校验早于密钥检查。空内容、未配置 cipher 和明文分支直接返回内容。对非法 IV，Go 返回 nil 数据和错误，Rust 返回 `Err`。
+
 ## 扩展指南
 
 - 新增一种内容加密方法时，应先明确它是否属于本工具的对称内容解密范围，再同步修改 `Decrypt` 的 match 支持集和 `IsEffectiveEncryptionMethod` 的策略；不要只改谓词，否则会出现“判定有效但无法解密”。
 - 若增加认证加密模式，应在成功返回前完成标签验证，并明确 IV/nonce 和认证数据的载荷布局；不能沿用 CTR 依赖上层 SHA-256 的假设。
 - 若收紧 AES 枚举与密钥长度的一致性，必须先对照 Go 行为和历史备份兼容性，因为当前两端都由实际密钥长度选择 AES 变体。
-- 回归测试应继续放在独立测试文件中。优先扩展 `br/pkg/utils/parity_test.rs`，至少覆盖空内容、None、Plaintext、三种 CTR、非法 key/IV、Unknown 和其他未支持枚举；底层算法向量应同步放在 `pkg/util/encrypt/aes_test.rs`。涉及完整 backup meta 布局或摘要校验时，应扩展 `br/pkg/metautil/metafile_test.rs`，而不是把测试内嵌进本源文件。
+- CTR 的有效与无效 IV 和明文透传用例位于独立的 `encryption_test.rs`。底层算法向量位于 `pkg/util/encrypt/aes_test.rs`，完整 backup meta 布局和摘要校验位于 `br/pkg/metautil/metafile_test.rs`。
 - 修改错误包装时需保留 `ErrInvalidArgument` 根因和足以诊断 cipher 类型的上下文，避免破坏上层错误分类；修改所有权签名时需评估大文件额外复制和 `br/pkg/metautil` 三个调用方。

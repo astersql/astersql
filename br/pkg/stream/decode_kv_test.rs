@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use crate::{EncodeKVEntry, Iterator, NewEventIterator};
+use crate::{DecodeKVEntry, EncodeKVEntry, Iterator, NewEventIterator};
 
 /// `TestDecodeKVEntry` → `test_decode_kv_entry`：多对 KV 串联编码后应完整还原。
 #[test]
@@ -68,4 +68,21 @@ fn test_decode_kv_entry_error() {
     // 第二次推进应失败；错误挂在迭代器上，与 Go 行为一致。
     ei.Next();
     assert!(ei.GetError().is_some());
+}
+
+#[test]
+fn TestDecodeKVEntryInvalidLengths() {
+    for (name, key_len, value_len) in [
+        ("key overflow", u32::MAX, 0),
+        ("key header overflow", u32::MAX - 7, 0),
+        ("value overflow", 0, u32::MAX),
+        ("value header overflow", 0, u32::MAX - 7),
+        ("truncated key", 1, 0),
+        ("truncated value", 0, 1),
+    ] {
+        let mut buff = [0; 8];
+        buff[..4].copy_from_slice(&key_len.to_le_bytes());
+        buff[4..].copy_from_slice(&value_len.to_le_bytes());
+        assert_eq!(DecodeKVEntry(&buff), Err("invalid buff".into()), "{name}");
+    }
 }

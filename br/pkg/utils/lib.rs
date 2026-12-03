@@ -67,6 +67,10 @@ mod dyn_pprof_unix_test;
 #[path = "encryption.rs"]
 pub mod encryption;
 
+#[cfg(test)]
+#[path = "encryption_test.rs"]
+mod encryption_test;
+
 /// 备份错误分类与重试决策。
 // 备份错误分类与重试/放弃策略。
 #[path = "error_handling.rs"]

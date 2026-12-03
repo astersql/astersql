@@ -36,7 +36,7 @@
 
 观察范围流程从 `BuildObserveDataRanges` 开始。通配符恰为单项 `*.*` 时，不查询 catalog，直接返回整个 `t` 前缀；否则使用同一 `backup_ts` 调用 `ObserveDataSource::ListDatabases` 与 `ListTables`，先按原始 schema 名应用过滤器、按小写名排除三个内存库，再把普通表或每个分区的 record prefix 加入结果。meta 观察范围独立由 `BuildObserveMetaRange` 构造，不受表过滤器影响。
 
-组合文件读取流程先由调用方按未来切片次数调用 `InitCacheEntry(path, ref_count)`。`read_file_content` 短暂锁住全局 map 取得条目 `Arc`，随后释放 map 锁；单路径 mutex 内递减 `Ref`、首次读取整文件、检查 `offset + length` 溢出和边界并复制切片。引用耗尽时释放大块 `data`，并把 `Ref` 恢复为 `init_ref`，使同一路径可进入下一轮缓存周期。未登记的路径被视为 V1 整文件：仅 `(offset, length) == (0, 0)` 合法，否则返回未初始化错误。
+组合文件读取流程先由调用方按未来切片次数调用 `InitCacheEntry(path, ref_count)`。`read_file_content` 短暂锁住全局 map 取得条目 `Arc`，随后释放 map 锁。单路径 mutex 内首次读取整文件，检查偏移和长度，复制有效切片后递减 `Ref`。存储或范围校验出错时释放锁并保留引用次数。引用耗尽时释放大块 `data`，并把 `Ref` 恢复为 `init_ref`，使同一路径可进入下一轮缓存周期。未登记的路径被视为 V1 整文件，仅 `(offset, length) == (0, 0)` 合法。
 
 `ReadFileWithEncryption` 对取得的字节先计算 SHA-256 并与 `Checksum` 比较；checksum 合格后才要求已注入的 encryption manager 并调用 `Decrypt`，最后与普通读取一样由 `decode_compressed` 处理 `UNKNOWN` 或 `ZSTD`。这一顺序保证损坏密文不会进入解密器。
 
@@ -63,7 +63,7 @@ RustCodeGraph 的 `explore "br/pkg/stream/stream_mgr.rs StreamMgr"` 同时找到
 ## 错误处理与边界
 
 - catalog 的数据库或表枚举错误通过 `?` 原样传播；通配符快路径不会触碰数据源。
-- `InitCacheEntry` 对 `ref_count <= 0` 静默忽略。未缓存路径只允许整文件读取；缓存切片对加法溢出、`u64 -> usize` 失败及越界统一返回 `read out of range`，避免 Go slice 越界 panic。
+- `InitCacheEntry` 对 `ref_count <= 0` 静默忽略。未缓存路径只允许整文件读取。缓存路径先判断 `offset <= file_size`，再用 `file_size - offset` 校验 `length`，越界时返回含偏移、长度和文件大小的 `invalid log file range`。
 - `Mutex::lock().unwrap()` 假设锁未 poisoned；线程 panic 会使后续访问 panic，这是当前实现边界。
 - 解压仅接受 stubs 中的 `UNKNOWN`、`ZSTD` 两个枚举值；ZSTD 错误附带 `failed to decode compressed data`。
 - 有 checksum 时先报告 checksum mismatch；无 checksum 且缺少 manager 时报告 `need to decrypt data but encryption manager not set`；manager 解密错误转为本地 `Error`。
@@ -80,6 +80,8 @@ options 扫描用 `std::thread::scope`，worker 借用 storage、paths 和 callb
 `MetadataHelper::Close` 是显式资源终点：清空缓存并调用 encryption manager 的 `Close`。类型没有 `Drop` 自动调用，因此拥有者应在生命周期末尾显式关闭；`StreamManager` 也未实现额外关闭协议。扫描函数取得的 `Arc<dyn Storage>` 在所有 scoped worker 退出后释放本次引用。
 
 ## 与 Go 版本的对应关系
+
+两端都在有效切片取出后消费缓存引用。范围校验使用减法，确保超大偏移或长度仍可返回错误，下一次有效读取可以复用已缓存的文件。
 
 结构上 Rust 对齐了 Go 的路径常量、表/分区范围算法、meta 前缀范围、引用计数缓存、checksum-before-decrypt、V1 软/硬转换、时间窗过滤和并发元数据读取意图。Rust 独立 trait `ObserveDataSource`/`ObserveTableFilter` 替代 Go snapshot reader 与 filter 接口；Rust options 扫描使用 scoped threads 和原子索引，对应 Go worker pool + `errgroup` 的有界并发及首错取消。
 

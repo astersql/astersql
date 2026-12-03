@@ -243,6 +243,42 @@ fn test_metadata_helper_read_file() {
 }
 
 #[test]
+fn TestMetadataHelperReadFileInvalidRange() {
+    let storage = MemStorage::new();
+    for (name, offset, length) in [
+        ("truncated object", 0, 5),
+        ("offset past end", 5, 0),
+        ("offset overflow", u64::MAX, 2),
+        ("length overflow", 2, u64::MAX),
+    ] {
+        storage.WriteFile("log", b"data").unwrap();
+        let helper = NewMetadataHelper();
+        helper.InitCacheEntry("log", 2);
+
+        let err = helper
+            .ReadFile("log", offset, length, 0, CompressionType::UNKNOWN, &storage)
+            .unwrap_err();
+
+        // The failed range leaves both references available and releases the lock.
+        storage.WriteFile("log", b"next").unwrap();
+        let read = || {
+            helper
+                .ReadFile("log", 0, 4, 4, CompressionType::UNKNOWN, &storage)
+                .unwrap()
+        };
+        assert_eq!(read(), b"data", "{name}");
+        assert_eq!(read(), b"data", "{name}");
+        assert_eq!(read(), b"next", "{name}");
+        assert!(
+            err.to_string().contains(&format!(
+                "invalid log file range: offset {offset}, length {length}, file size 4"
+            )),
+            "{name}: {err}"
+        );
+    }
+}
+
+#[test]
 fn test_metadata_helper_parse_to_metadata_preserves_existing_file_groups_for_v1() {
     // V1 已带 FileGroups 时，软/硬解析都不得重建或覆盖 Path。
     let original = Metadata {

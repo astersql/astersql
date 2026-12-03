@@ -238,7 +238,7 @@ impl MetadataHelper {
     }
 
     /// 读取并可选解压；未 Init 时仅允许整文件（offset/length 均为 0）。
-    /// 已缓存：IO 在锁外完成，避免跨 ReadFile 持锁（对齐 Go 并发语义）。
+    /// 已缓存：单路径锁保护读取和引用计数，校验失败时保留引用。
     fn read_file_content(
         &self,
         path: &str,
@@ -262,7 +262,6 @@ impl MetadataHelper {
         // paths retain independent locks and can perform storage IO concurrently.
         let slice = {
             let mut cref = cached.lock().unwrap();
-            cref.Ref -= 1;
             if cref.data.is_none() {
                 cref.data = Some(storage.ReadFile(path).map_err(Error::new)?);
             }
@@ -270,15 +269,15 @@ impl MetadataHelper {
                 .data
                 .as_ref()
                 .ok_or_else(|| Error::new(format!("cache entry missing data for {path}")))?;
-            let end = offset
-                .checked_add(length)
-                .and_then(|end| usize::try_from(end).ok())
-                .ok_or_else(|| Error::new("read out of range"))?;
-            let start = usize::try_from(offset).map_err(|_| Error::new("read out of range"))?;
-            if start > end || end > data.len() {
-                return Err(Error::new("read out of range"));
+            // Validate without adding offset and length until both are in range.
+            let data_len = data.len() as u64;
+            if offset > data_len || length > data_len - offset {
+                return Err(Error::new(format!(
+                    "invalid log file range: offset {offset}, length {length}, file size {data_len}"
+                )));
             }
-            let out = data[start..end].to_vec();
+            let out = data[offset as usize..(offset + length) as usize].to_vec();
+            cref.Ref -= 1;
             if cref.Ref <= 0 {
                 cref.data = None;
                 cref.Ref = cref.init_ref;

@@ -115,22 +115,23 @@ pub fn DecodeKVEntry(buff: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
     if buff.len() < 8 {
         return Err("invalid buff".into());
     }
-    let mut pos: u32 = 0;
-    let kLen = u32::from_le_bytes(buff[0..4].try_into().unwrap());
-    pos += 4;
-    // key 体 + value 长度头共需 8+kLen 字节。
-    if (buff.len() as u32) < 8 + kLen {
+    let key_len = u64::from(u32::from_le_bytes(buff[..4].try_into().unwrap()));
+    let key_end = 4 + key_len;
+    let value_start = key_end + 4;
+    let buff_len = buff.len() as u64;
+    if value_start > buff_len {
         return Err("invalid buff".into());
     }
-    let k = buff[pos as usize..(pos + kLen) as usize].to_vec();
-    pos += kLen;
-    let vLen = u32::from_le_bytes(buff[pos as usize..pos as usize + 4].try_into().unwrap());
-    pos += 4;
-    // value 体不得越过缓冲末尾。
-    if (buff.len() as u32) < 8 + kLen + vLen {
+
+    let key_end = key_end as usize;
+    let value_header = &buff[key_end..value_start as usize];
+    let value_len = u64::from(u32::from_le_bytes(value_header.try_into().unwrap()));
+    let entry_len = value_start + value_len;
+    if entry_len > buff_len || entry_len > u64::from(u32::MAX) {
         return Err("invalid buff".into());
     }
-    let v = buff[pos as usize..(pos + vLen) as usize].to_vec();
-    pos += vLen;
-    Ok((k, v, pos))
+
+    let key = buff[4..key_end].to_vec();
+    let value = buff[value_start as usize..entry_len as usize].to_vec();
+    Ok((key, value, entry_len as u32))
 }

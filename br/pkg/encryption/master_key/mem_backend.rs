@@ -1,6 +1,7 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2024 PingCAP, Inc. Licensed under Apache-2.0.
 //! 中文注释索引开始
-//! 本文件负责`br/pkg/encryption/master_key/mem_backend.rs`对应的内存 AES-GCM 后端，本次仅补充注释，不改变执行语义。
+//! 内存 AES-GCM 后端负责备份密文的认证和解密，在构造 nonce 前检查解密 IV 类型。
 //! 阅读时应把它视为 Go 同名实现的语义镜像，重点核对职责边界而不是表面写法。
 //! 注释优先解释状态推进、错误传播、资源释放、默认值来源以及与相邻 Go 文件的对齐点。
 //! 若这里使用内存 DB、临时目录、本地 HTTP 桩或脚本化 mock，被保护的仍是可观察行为而非环境搭建本身。
@@ -23,7 +24,8 @@
 //! 中文注释索引结束
 
 use crate::common::{
-    IV, MetadataKeyAesGcmTag, MetadataKeyIv, MetadataKeyMethod, MetadataMethodAes256Gcm,
+    GcmIv12, IV, IvType, MetadataKeyAesGcmTag, MetadataKeyIv, MetadataKeyMethod,
+    MetadataMethodAes256Gcm, NewIVFromSlice,
 };
 use crate::pb::EncryptedContent;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -82,7 +84,13 @@ impl MemAesGcmBackend {
             .Metadata
             .get(MetadataKeyIv)
             .ok_or_else(|| format!("metadata {MetadataKeyIv} not found"))?;
-        let iv = crate::common::NewIVFromSlice(ivValue)?;
+        let iv = NewIVFromSlice(ivValue)?;
+        if iv.Type != IvType::IvTypeGcm {
+            return Err(format!(
+                "invalid IV length for AES-GCM: expected {GcmIv12}, got {}",
+                ivValue.len()
+            ));
+        }
         let tag = content
             .Metadata
             .get(MetadataKeyAesGcmTag)

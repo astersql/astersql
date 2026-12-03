@@ -23,9 +23,11 @@ use astersql_br_pkg_errors::ErrInvalidArgument;
 use astersql_errors::{Annotate, SharedError};
 use astersql_util_encrypt::AESDecryptWithCTR;
 
+const AES_BLOCK_SIZE: usize = 16;
+
 /// Decrypts backup content according to the cipher info.
 /// 空内容或无 cipher 时原样返回；Plaintext 不解密。
-/// AES-*-CTR 走 AESDecryptWithCTR；其它类型报 ErrInvalidArgument。
+/// AES-*-CTR 在校验 IV 长度后调用 AESDecryptWithCTR。
 pub fn Decrypt(
     content: Vec<u8>,
     cipher: Option<&brpb::CipherInfo>,
@@ -39,6 +41,16 @@ pub fn Decrypt(
     match cipher.get_cipher_type() {
         EncryptionMethod::Plaintext => Ok(content),
         EncryptionMethod::Aes128Ctr | EncryptionMethod::Aes192Ctr | EncryptionMethod::Aes256Ctr => {
+            if iv.len() != AES_BLOCK_SIZE {
+                return Err(Annotate(
+                    Some(SharedError::new((*ErrInvalidArgument).clone())),
+                    format!(
+                        "invalid IV length: expected {AES_BLOCK_SIZE}, got {}",
+                        iv.len()
+                    ),
+                )
+                .expect("annotate invalid IV length"));
+            }
             AESDecryptWithCTR(&content, cipher.get_cipher_key(), iv).map_err(SharedError::new)
         }
         // 未知/未支持类型：Annotate 保留 Go 风格错误链。

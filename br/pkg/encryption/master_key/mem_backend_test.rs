@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2024 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,7 +47,23 @@
 //! 阅读失败日志时可以把函数名直接当作场景标签，再回到实现里检查哪条承诺被破坏。
 //! 中文注释索引结束
 
-use crate::{MetadataKeyMethod, NewIVGcm, NewMemAesGcmBackend};
+use crate::{CtrIv16, MetadataKeyIv, MetadataKeyMethod, NewIVGcm, NewMemAesGcmBackend};
+
+#[test]
+fn TestDecryptWithInvalidIV() {
+    let backend = NewMemAesGcmBackend(&[0; 32]).unwrap();
+    let mut encrypted = backend
+        .EncryptContent(b"data", &NewIVGcm().unwrap())
+        .unwrap();
+
+    for size in [0, 11, 13, CtrIv16, 17] {
+        encrypted
+            .Metadata
+            .insert(MetadataKeyIv.into(), vec![0; size]);
+        let err = backend.DecryptContent(&encrypted).unwrap_err();
+        assert!(err.contains("IV"), "IV size {size}: {err}");
+    }
+}
 
 #[test]
 fn test_new_mem_aes_gcm_backend() {

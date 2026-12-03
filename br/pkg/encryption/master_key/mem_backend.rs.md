@@ -37,7 +37,7 @@
 解密流程如下：
 
 1. 必须存在 `method`，且字节值精确等于 `aes256-gcm`；本函数不做算法协商。
-2. 必须存在 `iv`，并交给 `NewIVFromSlice` 做 12/16 字节长度解析和复制。
+2. 必须存在 `iv`，并交给 `NewIVFromSlice` 解析。解密仅接受 12 字节的 `IvTypeGcm`，在读取 tag 或构造 nonce 前拒绝 CTR IV。
 3. 必须存在 `aes_gcm_tag`。函数克隆 `Content`，把 tag 追加到尾部，恢复 `aes-gcm` crate 所需的组合输入。
 4. 以相同 key 和 nonce 调用 `Aead::decrypt`；GCM 会同时验证密文与 tag，验证成功才返回明文。
 
@@ -65,7 +65,7 @@ RustCodeGraph 的目标文件节点给出 `file_backend.rs` 与 `kms_backend.rs`
 
 公开函数统一返回 `Result<_, String>`。构造器拒绝任何非 32 字节 key。加密可能返回 cipher 初始化或 AEAD 加密错误；在构造器保证 key 长度、调用方提供合法 12 字节 GCM nonce 的正常路径上，初始化应成功。解密为缺失的 `method`、`iv`、tag 分别返回错误；算法不匹配时同时报告期望值和实际字节的有损 UTF-8 展示；认证失败统一包装为 `wrong master key :decrypt in GCM mode failed`，它也覆盖错误 key、被篡改的密文、被篡改/长度错误的 tag 等不可区分情形。
 
-当前实现存在需要调用者遵守的非 `Result` 边界：`IV` 的字段是公开的，而 `NewIVFromSlice` 同时接受 12 字节 GCM IV 和 16 字节 CTR IV；但 `aes_gcm::Nonce` 固定要求 12 字节。`EncryptContent` 直接调用 `Nonce::from_slice(iv.AsSlice())`，`DecryptContent` 也会在解析出 16 字节 IV 后执行同一步骤，因此传入非 12 字节数据会触发依赖库的长度断言（panic），而不是返回错误。安全调用必须使用 `NewIVGcm` 或确认 `iv.Data.len() == 12`；若未来修复，应在 nonce 构造前显式校验 `IvTypeGcm` 和长度，并在独立测试文件中添加回归用例。
+`DecryptContent` 传播 `NewIVFromSlice` 对无法解析长度的错误。若解析得到 16 字节的 CTR IV，则返回 `invalid IV length for AES-GCM: expected 12, got 16`。`EncryptContent` 的调用方仍须提供 12 字节 GCM IV，可通过 `NewIVGcm` 生成。
 
 另一个格式边界是加密端假定 `Aead::encrypt` 的结果至少有 16 字节并执行 `sealed.len() - 16`；对当前 AES-GCM 实现即使空明文也会产生 16 字节 tag，因此正常算法配置下成立。解密端不预先要求 tag 恰好 16 字节，而让 AEAD 验证返回认证错误。空明文可由算法处理，但现有专门测试未单独覆盖。
 
@@ -77,13 +77,15 @@ RustCodeGraph 的目标文件节点给出 `file_backend.rs` 与 `kms_backend.rs`
 
 ## 与 Go 版本的对应关系
 
+两端的 `DecryptContent` 都在读取认证标签前校验 IV 类型，避免把 CTR IV 传给 GCM nonce 构造函数。
+
 实现形式存在几项差异：Go 构造器返回指针，Rust 按值返回并由所有权管理；Go 方法保留但忽略 `context.Context` 参数，Rust 方法完全省略 context，因此本地 CPU 加解密都不支持中途取消；Go 使用生成的 `encryptionpb.EncryptedContent`，Rust 使用 [`pb.rs`](pb.rs) 的轻量镜像；Go 从 `aesgcm.Overhead()` 动态取得 tag 长度，Rust 固定写死 16。对 AES-GCM 而言结果一致，但若更换 AEAD 实现，Rust 的固定值必须重新审查。
 
 ## 扩展指南
 
 - 新增算法时，不要只在这里替换 cipher。应同步扩展 `common.rs` 的 method/IV 协议、KMS `CryptographyType` 长度规则、持久化元数据兼容策略、Go 同路径实现，以及独立的 `mem_backend_test.rs`/Go 测试。旧密文的 method 必须仍能明确路由或得到可诊断错误。
 - 修改元数据布局或 tag 表示时，应同步检查文件与 KMS 两条调用链，以及真正的 protobuf 读写边界；`method`、`iv`、`aes_gcm_tag` 是跨语言持久化契约，不能当作私有字段随意改名。
-- 增强输入防御时，最合适的接入点是 `EncryptContent` 和 `DecryptContent` 在 `Nonce::from_slice` 之前。应把 16 字节 IV、手工构造的错误 `IV`、错误 tag 长度、空明文和缺失各项元数据放进独立 [`mem_backend_test.rs`](mem_backend_test.rs)，不要把测试嵌入生产源文件。
+- 解密的非法 IV 长度覆盖位于独立 [`mem_backend_test.rs`](mem_backend_test.rs) 的 `TestDecryptWithInvalidIV`。新增 nonce 或 tag 校验时，在该文件覆盖相应错误和正常往返。
 - 优化大对象时，注意当前 API 和 `EncryptedContent` 都以完整 `Vec<u8>` 表示内容，解密还额外克隆一次密文。要改成流式或原地模式会改变调用契约和认证失败时的数据可见性，需同时审查文件/KMS 后端与 Go 兼容性。
 - 加强密钥生命周期时，可评估为 `PlainKey` 引入可靠的内存清零；这应在其所属 `astersql-br-pkg-kms` crate 中实现并配套测试，而不是仅在本文件复制另一套 key 类型。
 - 修改 tag 长度处理时，优先从 AEAD 类型能力取得长度或将固定 16 明确绑定到 AES-GCM；必须保留标准向量与篡改检测测试，避免只验证“能往返”而破坏跨语言格式。
