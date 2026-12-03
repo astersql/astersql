@@ -195,6 +195,9 @@ macro_rules! register_options {
 
 /// 将包内关键指标注册到默认 Prometheus 注册表，并尝试安装 channelz 采集器。
 pub unsafe fn RegisterMetrics() -> Result<(), prometheus::Error> {
+    register_clone(&*crate::MVServiceTaskStatusGaugeVec)?;
+    register_clone(&*crate::MVServiceOperationDurationHistogramVec)?;
+    register_clone(&*crate::MVServiceRunEventCounterVec)?;
     register_clone(crate::MVServiceRefreshScheduleDurationHistogram())?;
     register_clone(&*PanicCounter)?;
     register_clone(&*MemoryUsage)?;

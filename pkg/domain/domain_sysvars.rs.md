@@ -16,6 +16,8 @@
 
 ## 主要符号
 
+`apply_mv_service_sysvar` 将四个已归一化的 MV 任务设置分派给当前 Domain 的服务。服务注册前保存的覆盖值在注册后重放。CPU 和内存阈值更新各自的字段。
+
 - `TIDB_TSO_CLIENT_BATCH_MAX_WAIT_TIME`：批处理最大等待时间变量名；值按 `f64` 毫秒解析。
 - `TIDB_ENABLE_TSO_FOLLOWER_PROXY`：TSO follower proxy 布尔开关变量名。
 - `PD_ENABLE_FOLLOWER_HANDLE_REGION`：允许 PD follower 处理 Region 请求的布尔开关变量名。

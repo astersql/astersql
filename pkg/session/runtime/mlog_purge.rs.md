@@ -90,6 +90,8 @@ crate 依赖由 `pkg/session/Cargo.toml` 明确声明：KV/表 key 来自 `aster
 
 ## 并发与资源生命周期
 
+自动清理在批次边界和节流等待中检查 Domain 是否关闭，维护事务和历史仍走共同的错误收尾路径。
+
 同一 Domain 的 worker 由 `Domain::start_mlog_purge_worker` 中的原子 `mlog_purge_worker_started.swap` 去重。Domain 持有 stop flag 和 join handle；线程每轮执行 tick 后 `park_timeout(10s)`，Domain 关闭/stop flag 被设置后退出。闭包只持有 `Weak<Domain>`，不会因 worker 自身延长 Domain 生命周期。
 
 同一 MLog 的业务并发由 purge-info 行的悲观 NOWAIT 锁串行化；不同 MLog 可以由其他调用会话各自运行。主 maintenance 事务从加锁持续到 checkpoint/next schedule 提交，但数据删除使用一批一个短 KV 事务，降低单事务体积。history 会话独立，使 running、heartbeat、cancel 和终态对其他会话可见。

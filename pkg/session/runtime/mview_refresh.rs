@@ -24,7 +24,7 @@ use astersql_planner_core::mview_refresh_builder::MViewBuildOptions;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant, SystemTime};
 
-fn ident(name: &str) -> String {
+pub(super) fn ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 fn quoted(value: &str) -> String {
@@ -93,7 +93,7 @@ fn step_with_write_plan(
         sql_with_runtime_stats(session, statement, stats.as_ref())
     })
 }
-fn rows(session: &ConcreteSession, statement: &str) -> SessionResult<Vec<Vec<String>>> {
+pub(super) fn rows(session: &ConcreteSession, statement: &str) -> SessionResult<Vec<Vec<String>>> {
     let mut sets = session.execute(statement)?;
     let mut set = sets
         .pop()
@@ -1759,6 +1759,10 @@ impl TaskMonitor {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                 {
+                    break;
+                }
+                if history.domain.is_closed() {
+                    killer.SendKillSignal(astersql_util_sqlkiller::sqlkiller::QueryInterrupted);
                     break;
                 }
                 if Instant::now() >= next_heartbeat {

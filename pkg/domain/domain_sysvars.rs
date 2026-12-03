@@ -161,3 +161,54 @@ impl Domain {
         DomainSysVars::global()
     }
 }
+
+impl Domain {
+    // Canonical SQL keeps global values scoped to its Domain. Dispatch after
+    // validation, using the same store path as other instance-local callbacks.
+    pub(crate) fn apply_mv_service_sysvar(&self, name: &str) {
+        use astersql_sessionctx_vardef::{
+            TiDBMViewTaskMax, TiDBMViewTaskRefreshRatio, TiDBMViewTaskThresholdCPU,
+            TiDBMViewTaskThresholdMemory,
+        };
+        if !matches!(
+            name,
+            TiDBMViewTaskMax
+                | TiDBMViewTaskRefreshRatio
+                | TiDBMViewTaskThresholdCPU
+                | TiDBMViewTaskThresholdMemory
+        ) {
+            return;
+        }
+        let maintenance = self.mv_service.lock().unwrap();
+        let Some(maintenance) = maintenance.as_ref() else {
+            return;
+        };
+        let Some(value) = self.global_system_variable(name) else {
+            return;
+        };
+        let service = &maintenance.service;
+        match name {
+            TiDBMViewTaskMax => {
+                if let Ok(max) = value.parse() {
+                    service.set_task_max_concurrency(max);
+                }
+            }
+            TiDBMViewTaskRefreshRatio => {
+                if let Ok(ratio) = value.parse() {
+                    service.set_refresh_task_concurrency_ratio(ratio);
+                }
+            }
+            _ => {
+                if let Ok(threshold) = value.parse() {
+                    let mut config = service.task_backpressure_config();
+                    if name == TiDBMViewTaskThresholdCPU {
+                        config.cpu_threshold = threshold;
+                    } else {
+                        config.mem_threshold = threshold;
+                    }
+                    let _ = service.set_task_backpressure_config(config);
+                }
+            }
+        }
+    }
+}

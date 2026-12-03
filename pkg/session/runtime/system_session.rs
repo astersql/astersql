@@ -529,6 +529,16 @@ impl SystemSessionPool {
     ) -> &astersql_ddl::storage_class_transition::StorageClassTransitionManager {
         &self.storage_class_transitions
     }
+    pub(super) fn acquire_notifier_session(
+        &self,
+    ) -> Result<astersql_ddl_notifier::Session, String> {
+        let lease = self.acquire()?;
+        let session = Arc::new(ddl::Session::new(Arc::clone(&lease.context)));
+        Ok(astersql_ddl_notifier::Session::FromLeasedDDLSession(
+            session, lease,
+        ))
+    }
+
     pub fn acquire(&self) -> Result<SystemSessionLease, String> {
         self.acquire_with_cancellation(&sys::CancellationToken::default())
     }

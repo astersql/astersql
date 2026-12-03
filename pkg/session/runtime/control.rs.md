@@ -19,6 +19,8 @@ DML 与统计辅助：为特殊的 session KV 表执行 INSERT/UPDATE/DELETE，�
 
 ## 主要符号
 
+四个 `tidb_mview_task_*` 在规范 SET 路径校验作用域和取值，写入 `mysql.global_variables` 后更新 Domain 和当前实例的调度器。
+
 模块级资源组函数：
 
 - `default_resource_group_background(options)`：把 AST 中的后台任务名称和利用率限制规范化为 `ResourceGroupBackgroundSettings`；没有有效选项时返回 `None`。

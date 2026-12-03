@@ -10,6 +10,8 @@
 
 ## 主要符号
 
+按 Go #72540 增加 `tidb_mv_service_task_status`、`tidb_mv_service_operation_duration_seconds` 和 `tidb_mv_service_run_event_total`。状态与事件标签为 `component,type`，操作耗时标签为 `type,result`，操作桶从 1 ms 开始翻倍。
+
 `InitMVMetrics`、`MVServiceRefreshScheduleDurationHistogram`、`SCHEDULE_DURATION`。
 
 ## 执行流程

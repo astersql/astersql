@@ -636,6 +636,11 @@ impl ConcreteSession {
                 for (range_index, range) in scan_ranges.iter().enumerate() {
                     let mut cursor = None;
                     loop {
+                        if automatic && self.domain.is_closed() {
+                            return Err(SessionError::new(
+                                "automatic MLog purge stopped by Domain shutdown",
+                            ));
+                        }
                         let cancel = purge_sql_row(&history, &format!(
                         "select CANCEL_REQUEST_TIME from mysql.tidb_mlog_purge_hist where PURGE_JOB_ID={job_id} and MLOG_ID={}", log.ID
                     ))?
@@ -692,6 +697,11 @@ impl ConcreteSession {
                         {
                             let mut sleep = plan.sleep_duration(delete_started, purged);
                             while !sleep.is_zero() {
+                                if automatic && self.domain.is_closed() {
+                                    return Err(SessionError::new(
+                                        "automatic MLog purge stopped by Domain shutdown",
+                                    ));
+                                }
                                 let chunk = sleep.min(std::time::Duration::from_millis(200));
                                 std::thread::sleep(chunk);
                                 sleep = sleep.saturating_sub(chunk);

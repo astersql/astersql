@@ -848,6 +848,7 @@ pub struct Domain {
     ttl_job_manager_started: AtomicBool,
     ttl_running_jobs: Mutex<BTreeMap<String, (u64, bool)>>,
     mlog_purge_worker_started: AtomicBool,
+    pub(crate) mv_service: Mutex<Option<crate::mv_service::Maintenance>>,
     info_cache: Arc<InfoCache>,
     keyspace_runtimes: Mutex<BTreeMap<String, KeyspaceRuntime>>,
     initialized: AtomicBool,
@@ -1551,6 +1552,7 @@ impl Domain {
             ttl_job_manager_started: AtomicBool::new(false),
             ttl_running_jobs: Mutex::new(BTreeMap::new()),
             mlog_purge_worker_started: AtomicBool::new(false),
+            mv_service: Mutex::new(None),
             info_cache: cache,
             keyspace_runtimes: Mutex::new(BTreeMap::new()),
             initialized: AtomicBool::new(false),
@@ -2610,6 +2612,7 @@ impl Domain {
         } else {
             previous != value
         };
+        self.apply_mv_service_sysvar(&name);
         if changed
             && matches!(
                 name.as_str(),
@@ -3652,6 +3655,23 @@ impl Domain {
         };
         if publication.is_err() {
             self.reconcile_from_committed_metadata()?;
+        }
+        // The direct canonical DDL path has no elected notifier.
+        let mv_related = |table: &(String, astersql_meta_model::TableInfo)| {
+            table.1.MaterializedView.is_some() || table.1.MaterializedViewLog.is_some()
+        };
+        let membership_changed =
+            |before: &[(String, astersql_meta_model::TableInfo)],
+             after: &[(String, astersql_meta_model::TableInfo)]| {
+                after
+                    .iter()
+                    .filter(|table| mv_related(table))
+                    .any(|(_, table)| !before.iter().any(|(_, previous)| previous.ID == table.ID))
+            };
+        if membership_changed(&change.old_tables, &change.new_tables)
+            || membership_changed(&change.new_tables, &change.old_tables)
+        {
+            self.notify_mv_service_ddl();
         }
         Ok(change)
     }
@@ -7079,6 +7099,7 @@ impl Domain {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.stop_mv_service();
         let workers = std::mem::take(&mut *self.workers.lock().expect("worker lock poisoned"));
         // Broadcast shutdown before joining. A worker may be finishing storage
         // I/O when close starts; stopping and joining one-by-one serializes
@@ -7155,6 +7176,7 @@ impl Domain {
 
 impl Drop for Domain {
     fn drop(&mut self) {
+        self.cancel_mv_service_on_drop();
         self.close();
         let _ = self.store.close();
     }

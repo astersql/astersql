@@ -47,12 +47,15 @@ pub const TestHandlerID: HandlerID = 0;
 pub const StatsMetaHandlerID: HandlerID = 1;
 /// 优先级队列相关 handler ID。
 pub const PriorityQueueHandlerID: HandlerID = 2;
+/// Materialized view maintenance metadata subscriber.
+pub const MVServiceHandlerID: HandlerID = 3;
 
 /// 将 HandlerID 转为可读名称，便于日志与错误信息。
 pub fn HandlerIDString(id: HandlerID) -> String {
     match id {
         TestHandlerID => "TestHandler".to_owned(),
         StatsMetaHandlerID => "StatsMetaHandler".to_owned(),
+        MVServiceHandlerID => "MVServiceHandler".to_owned(),
         _ => format!("HandlerID({id})"),
     }
 }
@@ -198,9 +201,9 @@ impl Drop for DDLNotifier {
 
 /// 分页列出存储中的变更，逐条投递给各 handler；全部处理完后删除记录。
 fn process_events(inner: &NotifierInner) -> Result<(), Error> {
-    let list_session = inner.session_pool.Get();
+    let list_session = inner.session_pool.TryGet()?;
+    let process_session = inner.session_pool.TryGet()?;
     let (mut result, close) = inner.store.List(list_session.clone());
-    let process_session = inner.session_pool.Get();
     let outcome = (|| {
         // 本轮已失败的 handler 跳过后续变更，避免同一 handler 反复阻塞整批处理。
         let mut skip_handlers = HashSet::new();
@@ -245,7 +248,7 @@ fn process_events(inner: &NotifierInner) -> Result<(), Error> {
                 // Go 测试模式下无 handler 时保留事件，生产模式则删除。
                 let bitmap = inner.handlers_bitmap.load(Ordering::Acquire);
                 if change.processedByFlag == bitmap && !(cfg!(test) && bitmap == 0) {
-                    let delete_session = inner.session_pool.Get();
+                    let delete_session = inner.session_pool.TryGet()?;
                     if let Err(error) = inner.store.DeleteAndCommit(
                         &delete_session,
                         change.ddlJobID,

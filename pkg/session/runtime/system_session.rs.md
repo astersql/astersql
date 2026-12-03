@@ -101,6 +101,8 @@ RustCodeGraph 对 `acquire_with_cancellation` 确认其构造 `SystemSessionLeas
 
 ## 并发与资源生命周期
 
+DDL notifier 借用同一系统会话池，通过租约保留内部 SQL 会话直到游标和事务关闭。
+
 `ConcreteSession` 不是任意线程可直接共享的对象。本文件用 `ThreadBoundSession` 将其固定到 worker 线程，所有跨线程调用以 `Send + 'static` 闭包排队执行；这也是 `ConcreteDdlContext::call` 的核心不变量。
 
 底层 advanced pool 的容量 5 是空闲资源缓存上限：空池时会创建新 session，因此 6 个并发 borrower 不会等待。归还时底层负责 owner 转移、pending transaction 检查、reset 和 avoid-reuse；本层又在 lease drop 前 rollback，形成双重清理。池 close 可与活跃 lease 共存：`SystemResources::close` 关闭底池并主动关闭弱引用仍可升级的 context，后续 lease drop 仍执行 returned/put 路径而不会复活池。

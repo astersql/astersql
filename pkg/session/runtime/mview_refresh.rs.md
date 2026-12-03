@@ -34,6 +34,8 @@ done 标记保证重复 Next 无副作用；history 与 maintenance 使用不同
 
 ## 依赖与调用关系
 
+自动 MV 维护 helper 使用同一 SQL 入口执行 FAST 刷新，并复用本模块的 record-set 读取与关闭函数查询刷新计划。
+
 调用 mview_source、既有 merge/apply sink、SystemSessionPool 和持久 DDL action 92/93/94；Domain collector 持有全局聚合，会话 guard 管理局部条目。
 
 ## 错误处理与边界

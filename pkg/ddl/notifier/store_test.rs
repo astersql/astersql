@@ -148,7 +148,7 @@ impl ddl_session::SessionContext for MockSqlContext {
                 .unwrap()
                 .get(&key)
                 .map(|(_, flag)| SqlRow {
-                    values: vec![SqlValue::Unsigned(*flag)],
+                    values: vec![SqlValue::String(flag.to_string())],
                 })
                 .into_iter()
                 .collect();
@@ -180,10 +180,10 @@ impl ddl_session::SessionContext for MockSqlContext {
                 .take(limit)
                 .map(|(key, (event, flag))| SqlRow {
                     values: vec![
-                        SqlValue::Integer(key.0),
-                        SqlValue::Integer(key.1),
-                        SqlValue::Bytes(event.clone()),
-                        SqlValue::Unsigned(*flag),
+                        SqlValue::String(key.0.to_string()),
+                        SqlValue::String(key.1.to_string()),
+                        SqlValue::String(String::from_utf8(event.clone()).unwrap()),
+                        SqlValue::String(flag.to_string()),
                     ],
                 })
                 .collect();
@@ -396,6 +396,7 @@ fn table_store_uses_real_ddl_session_sql_transactions() {
     assert!(context.rows.lock().unwrap().is_empty());
     let statements = context.statements.lock().unwrap();
     assert!(statements.iter().any(|sql| sql.starts_with("INSERT INTO")));
+    assert!(statements.iter().all(|sql| !sql.contains("%?")));
     assert!(
         statements
             .iter()

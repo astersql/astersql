@@ -8,7 +8,7 @@
 
 - 定义会话拥有的可变状态：`SessionState` 汇集事务、临时表、MDL、预编译语句、计划缓存观测、告警、慢日志、统计增量、stale read、优化器开关及协议结果等状态；`ConcreteSessionInner` 汇集共享 `Domain`、`SessionVars`、内存 tracker、`SQLKiller`、会话 binding、连接身份和语句级 RU/CTE 状态。
 - 定义生产会话和协议边界：`ConcreteSession`、`ConcreteProtocolState`、`ConcretePreparedArgument`、`ConcreteResultField` 与 `ConcreteRecordSet` 为服务器适配层提供连接状态、参数字面量化、列元数据和逐行消费接口。
-- 建立并启动规范 `Domain`：`CanonicalSessionFactory` 从 TiKV store 初始化 Domain、跨 keyspace 工厂、server-info、DDL owner、TTL/MLog 后台任务和外部 workload manager，再为连接创建相互隔离的会话。
+- 建立并启动规范 `Domain`：`CanonicalSessionFactory` 从 TiKV store 初始化 Domain、跨 keyspace 工厂、server-info、DDL owner、TTL/MV 后台任务和外部 workload manager，再为连接创建相互隔离的会话。
 - 执行 bootstrap/upgrade：`BootstrapCanonicalDomain` 创建系统库表、回填系统变量和 root 权限、执行版本升级，并写入完成版本；NextGen 还通过 KV metadata 直接创建保留 schema/table。
 - 提供真实 KV 支撑的测试入口：`CreateAnalyzeSession` 和 `ConcreteTestRuntime` 使用事务型 mock store，避免把测试退化为固定 SQL 响应桩。
 
@@ -41,8 +41,8 @@ reader 在未配置 `skip_grant_table` 时逐表解码 user/global_priv/global_g
 
 1. `cmd/tidb-server/main.rs` 从注册 store 取得 `TikvStore`，调用 `CanonicalSessionFactory::from_tikv_store`；本地 mock 模式则调用 `CreateAnalyzeSession`。
 2. `from_tikv_store_with_server_info_options` 读取 keyspace、PD/etcd/TLS 信息并调用 `from_storage` 完成 `Domain::new` 与 `Domain::init`。若有真实 etcd，它注册 server-info、准备 DDL owner/运行时并获取需要的 bootstrap upgrade 分布式锁；NextGen 同时安装跨 keyspace session factory。
-3. 非诊断启动的工厂调用 `BootstrapCanonicalDomain`。该函数判断 bootstrap 状态和版本，创建 `mysql`/`sys`/`test` 及系统表，运行版本升级、写入 `mysql.global_variables` 与 `mysql.tidb`，创建 sys view，刷新关键 ANALYZE 全局变量，最后发布 store bootstrap version。
-4. bootstrap 锁释放后，工厂安装 serving DDL runtime，启动 Domain，协调 Starter bootstrap，初始化 stats、TTL manager、MLog purge worker，并返回可服务的工厂。
+3. 非诊断启动的工厂调用 `BootstrapCanonicalDomain`。该函数判断 bootstrap 状态和版本，创建 `mysql`/`sys`/`test` 及系统表，运行版本升级、写入 `mysql.global_variables` 与 `mysql.tidb`，创建 sys view，刷新关键 ANALYZE 与 MV 调度全局变量，最后发布 store bootstrap version。
+4. bootstrap 锁释放后，工厂安装 serving DDL runtime，启动 Domain，协调 Starter bootstrap，初始化 stats、TTL manager、MV maintenance service，并返回可服务的工厂。
 5. `pkg/server/runtime.rs::ConcreteSessionDriver` 共享工厂的 `Arc<Domain>`；每条连接的 worker 在该 Domain 上创建 `ConcreteSession`。`ConcreteSession::new` 为连接建立独立 `SessionState`，并从系统表及 Domain 缓存加载持久化全局变量。
 6. SQL 执行由同模块其他文件对 `ConcreteSession` 的 impl 扩展完成，结果以 `ConcreteRecordSet` 返回；协议层读取列元数据与行，结束时显式 `close`。
 
@@ -79,11 +79,13 @@ RustCodeGraph 对 `BootstrapCanonicalDomain` 给出的直接上游是 `Canonical
 
 本文件统一返回 `SessionResult<T>`。外部错误通常经 `session_error(context, error)` 或 `SessionError::with_source` 增加动作上下文并保留 source 链；这使 `SessionWarning::from_error` 和 AutoID 回归测试可以识别底层错误类型。
 
-`CanonicalSessionFactory` 的关键失败路径会在返回前调用 `domain.close()`，包括 server-info 注册、跨 keyspace 工厂安装、bootstrap、serving DDL、Domain start、TTL/MLog 启动及 Starter 协调失败。stats 初始化与非 GCV2-worker 的 external workload manager 初始化被设计为记录日志并继续；GCV2 worker 配置错误则是致命错误。bootstrap SQL 大多用 `?` 立即传播，变量迁移事务在错误时尽力 `ROLLBACK`。
+`CanonicalSessionFactory` 的关键失败路径会在返回前调用 `domain.close()`，包括 server-info 注册、跨 keyspace 工厂安装、bootstrap、serving DDL、Domain start、TTL/MV 启动及 Starter 协调失败。stats 初始化与非 GCV2-worker 的 external workload manager 初始化被设计为记录日志并继续；GCV2 worker 配置错误则是致命错误。bootstrap SQL 大多用 `?` 立即传播，变量迁移事务在错误时尽力 `ROLLBACK`。
 
 明确的输入边界包括：非法时区返回 `None`；非有限浮点 prepared 参数、非法 decimal、auto-ID 溢出、缺少/重复 bootstrap 元数据、非单条或非 DML Starter SQL均返回错误；`ConcreteRecordSet` 关闭后读取报错，store-read 错误会先关闭结果集。`mdl_stats_table` 遇到事务中 public column 身份变化时记录 metadata error，调用方 `register_statement_mdl` 再把它提升为语句错误。
 
 ## 并发与资源生命周期
+
+服务工厂在正常 bootstrap 时注册 MV 维护服务，待系统表就绪后启动。TiKV 服务服从 namespaced etcd；本地存储仅启动本地调度。诊断模式和轻量测试 bootstrap 跳过自动启动。
 
 `ConcreteSession` 使用 `Rc`、`RefCell` 和 `Cell`，说明一个具体会话设计为归属于单个连接 worker，而不是跨线程共享；生产服务器正是在每连接线程内驱动它。跨会话/跨线程资源通过 `Arc` 或锁保护：Domain、实例计划缓存、MDL、killer、etcd client 及后台运行时可共享，连接 ID 和 trace count 使用原子类型。
 

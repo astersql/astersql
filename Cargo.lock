@@ -2597,6 +2597,7 @@ dependencies = [
  "astersql-ddl-notifier",
  "astersql-ddl-placement",
  "astersql-ddl-schematracker",
+ "astersql-ddl-schemaver",
  "astersql-ddl-systable",
  "astersql-ddl-util",
  "astersql-domain-crossks",
@@ -2628,6 +2629,7 @@ dependencies = [
  "astersql-meta-metadef",
  "astersql-meta-model",
  "astersql-metrics",
+ "astersql-mvservice",
  "astersql-objstore-storeapi",
  "astersql-owner",
  "astersql-parser",
@@ -6047,6 +6049,7 @@ dependencies = [
 name = "astersql-mvservice"
 version = "0.1.0"
 dependencies = [
+ "astersql-metrics",
  "astersql-util-cpu",
  "astersql-util-memory",
  "crossbeam-channel",
@@ -8676,6 +8679,7 @@ dependencies = [
  "astersql-ddl",
  "astersql-ddl-bdr",
  "astersql-ddl-jobsubmit",
+ "astersql-ddl-notifier",
  "astersql-ddl-placement",
  "astersql-ddl-schematracker",
  "astersql-ddl-schemaver",
@@ -8738,6 +8742,7 @@ dependencies = [
  "astersql-meta-model",
  "astersql-metaservice",
  "astersql-metrics",
+ "astersql-mvservice",
  "astersql-objstore",
  "astersql-objstore-compressedio",
  "astersql-objstore-s3like",

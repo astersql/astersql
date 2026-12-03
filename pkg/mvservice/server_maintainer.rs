@@ -31,6 +31,25 @@ pub struct ServerInfo {
     pub port: u32,
     pub start_timestamp: i64,
 }
+/// A restarted server can leave its former DDL ID registered at the same SQL address.
+pub fn latest_server_infos_by_instance(
+    servers: impl IntoIterator<Item = ServerInfo>,
+) -> BTreeMap<String, ServerInfo> {
+    let mut instances = BTreeMap::new();
+    for server in servers {
+        let entry = instances
+            .entry((server.ip.clone(), server.port))
+            .or_insert_with(|| server.clone());
+        if server.start_timestamp > entry.start_timestamp {
+            *entry = server;
+        }
+    }
+    instances
+        .into_values()
+        .map(|server| (server.id.clone(), server))
+        .collect()
+}
+
 /// Cancellation is broadcast by disconnecting the sender; every subscriber wakes.
 #[derive(Clone)]
 pub struct Cancellation {

@@ -88,6 +88,8 @@ pub struct MVServiceMetricsSnapshot {
     pub running_mv_refresh_count: i64,
     pub running_mvlog_purge_count: i64,
     pub executor: TaskExecutorMetricsSnapshot,
+    pub refresh_executor: TaskExecutorMetricsSnapshot,
+    pub purge_executor: TaskExecutorMetricsSnapshot,
 }
 
 pub trait MVMetricsReporter: Send + Sync {
@@ -445,6 +447,8 @@ impl MVService {
     }
 
     pub fn metrics_snapshot(&self) -> MVServiceMetricsSnapshot {
+        let refresh_executor = Self::snapshot_executor(&self.refresh_executor);
+        let purge_executor = Self::snapshot_executor(&self.purge_executor);
         MVServiceMetricsSnapshot {
             mv_count: self.metrics.mv_count.load(Ordering::SeqCst),
             mvlog_count: self.metrics.mvlog_count.load(Ordering::SeqCst),
@@ -453,7 +457,9 @@ impl MVService {
                 .metrics
                 .running_mvlog_purge_count
                 .load(Ordering::SeqCst),
-            executor: self.combined_task_executor_metrics(),
+            executor: refresh_executor.add(purge_executor),
+            refresh_executor,
+            purge_executor,
         }
     }
 
@@ -781,6 +787,13 @@ impl MVService {
             self.helper.observe_run_event(MV_RUN_EVENT_INIT_FAILED);
             return;
         }
+        struct ExecutorGuard<'a>(&'a MVService);
+        impl Drop for ExecutorGuard<'_> {
+            fn drop(&mut self) {
+                self.0.close_task_executors();
+            }
+        }
+        let executors = ExecutorGuard(self);
         self.run_task_executors();
         let mut last_server_refresh: Option<Timestamp> = None;
         let mut saw_initial_server_refresh = false;
@@ -856,7 +869,7 @@ impl MVService {
             self.refresh_mviews(refresh);
         }
 
-        self.close_task_executors();
+        drop(executors);
         self.helper.report_metrics(self.metrics_snapshot());
     }
 

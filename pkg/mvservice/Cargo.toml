@@ -6,6 +6,7 @@ publish.workspace = true
 [lib]
 path = "lib.rs"
 [dependencies]
+astersql-metrics = { path = "../metrics" }
 crossbeam-channel = "0.5"
 cpu_crate = { package = "astersql-util-cpu", path = "../util/cpu" }
 memory_crate = { package = "astersql-util-memory", path = "../util/memory" }

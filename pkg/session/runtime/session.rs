@@ -904,11 +904,16 @@ impl CanonicalSessionFactory {
         let result = if diagnostic {
             crate::diagnostic::bootstrap_session_impl_diagnostic(Arc::clone(&factory.domain))
         } else {
-            BootstrapCanonicalDomain(Arc::clone(&factory.domain))
+            super::mv_service::register(&factory.domain)
+                .and_then(|()| BootstrapCanonicalDomain(Arc::clone(&factory.domain)))
         };
         if let Err(error) = result {
             factory.domain.close();
             return Err(error);
+        }
+        if !diagnostic && let Err(error) = factory.domain.start_mv_service(None) {
+            factory.domain.close();
+            return Err(session_error("start MV service", error));
         }
         Ok(factory)
     }
@@ -1149,11 +1154,16 @@ impl CanonicalSessionFactory {
                 session_error("install cross-keyspace session factory", error.0)
             })?;
         }
-        if let Err(error) = BootstrapCanonicalDomain(Arc::clone(&factory.domain)) {
+        if let Err(error) = super::mv_service::register(&factory.domain)
+            .and_then(|()| BootstrapCanonicalDomain(Arc::clone(&factory.domain)))
+        {
             factory.domain.close();
             return Err(error);
         }
         drop(bootstrap_owner_lock);
+        let mv_etcd = serving_ddl_runtime.as_ref().map(|(_, _, _, client, _)| {
+            Arc::clone(client) as Arc<dyn astersql_ddl_schemaver::EtcdClient>
+        });
         if let Some((owner, owner_runtime, cancellation, schema_client, id)) = serving_ddl_runtime {
             if let Err(error) = super::session_factory::install_serving_ddl_runtime(
                 &factory.domain,
@@ -1217,11 +1227,9 @@ impl CanonicalSessionFactory {
             factory.domain.close();
             return Err(SessionError::new(format!("start TTL job manager: {error}")));
         }
-        if let Err(error) = super::mlog_purge::start_domain_mlog_purge_worker(&factory.domain) {
+        if let Err(error) = factory.domain.start_mv_service(mv_etcd) {
             factory.domain.close();
-            return Err(SessionError::new(format!(
-                "start MLog purge worker: {error}"
-            )));
+            return Err(session_error("start MV service", error));
         }
         Ok(factory)
     }
@@ -3300,6 +3308,10 @@ pub fn BootstrapCanonicalDomain(domain: Arc<Domain>) -> SessionResult<ConcreteSe
         astersql_sessionctx_vardef::TiDBAnalyzeDefaultNumBuckets,
         astersql_sessionctx_vardef::TiDBAnalyzeDefaultNumTopN,
         astersql_sessionctx_vardef::TiDBPersistAnalyzeOptions,
+        astersql_sessionctx_vardef::TiDBMViewTaskMax,
+        astersql_sessionctx_vardef::TiDBMViewTaskRefreshRatio,
+        astersql_sessionctx_vardef::TiDBMViewTaskThresholdCPU,
+        astersql_sessionctx_vardef::TiDBMViewTaskThresholdMemory,
     ] {
         let mut sets = session.execute(&format!(
             "SELECT variable_value FROM mysql.global_variables WHERE variable_name='{name}'"
@@ -3311,7 +3323,7 @@ pub fn BootstrapCanonicalDomain(domain: Arc<Domain>) -> SessionResult<ConcreteSe
             session
                 .session_vars
                 .ValidateAndSetGlobalSystemVar(name, value, astersql_sessionctx_vardef::ScopeGlobal)
-                .map_err(|error| session_error("load bootstrap ANALYZE variable", error))?;
+                .map_err(|error| session_error("load bootstrap global variable", error))?;
             domain.set_global_system_variable(name, value);
         }
     }

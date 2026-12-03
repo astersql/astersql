@@ -10,6 +10,8 @@
 
 ## 主要符号
 
+`latest_server_infos_by_instance` 按 IP 和 SQL 端口归并节点，保留启动时间较新的 DDL ID，再按该 ID 建立任务归属映射。
+
 ServerInfo、ServerDiscovery、ServerConsistentHash、Cancellation。
 
 ## 执行流程

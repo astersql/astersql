@@ -19,6 +19,8 @@ go-package = "pkg/session"
 legacy-tasks = ["task-1257", "task-1258", "task-1261", "task-1267", "task-1268"]
 
 [dependencies]
+astersql-mvservice = { path = "../mvservice" }
+astersql-ddl-notifier = { path = "../ddl/notifier" }
 astersql-planner-indexadvisor = { path = "../planner/indexadvisor" }
 astersql-util-context = { path = "../util/context" }
 "astersql-distsql" = { path = "../distsql" }

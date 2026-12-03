@@ -1,0 +1,41 @@
+# `pkg/mvservice/metrics_reporter.rs` 逻辑说明
+
+## 文件定位
+
+MV 调度器的 Prometheus 报告器。
+
+## 核心职责
+
+周期上报各执行器状态和累计事件，记录调度器事件及单次操作耗时。
+
+## 主要符号
+
+`PrometheusReporter`、`report_executor`、`set_status`。
+
+## 执行流程
+
+每轮读取刷新和清理快照，按分量发布即时状态和累计值的正增量。
+
+## 数据与状态
+
+互斥锁保存两份上一轮快照，Prometheus 向量存储各标签样本。
+
+## 依赖与调用关系
+
+实现 `MVMetricsReporter`，复用 `astersql-metrics` 收集器。
+
+## 错误处理与边界
+
+空事件名跳过；内部计数回落时从新基线累计。Rust `Duration` 不接受负耗时。
+
+## 并发与资源生命周期
+
+报告快照串行更新。操作计时和事件可由执行器直接写入线程安全的收集器。
+
+## 与 Go 版本的对应关系
+
+对应 Go #72540 的 `metrics_reporter.go`，指标名称、标签和值与 Grafana 契约相同。
+
+## 扩展指南
+
+新增状态时使用调度器中的现有分量和指标标签。

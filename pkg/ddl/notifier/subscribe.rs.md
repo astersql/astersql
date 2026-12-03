@@ -18,6 +18,8 @@
 
 ## 主要符号
 
+`MVServiceHandlerID` 使用与 Go 相同的位号 3，日志名称为 `MVServiceHandler`。处理循环使用可失败的池借用，获取失败由轮询重试。
+
 - `SchemaChangeHandler = Box<dyn FnMut(Session, &SchemaChangeEvent) -> Result<(), Error> + Send + 'static>`：可变、可跨线程移动的回调。传入克隆的事务会话和事件引用；回调实例由 notifier 串行、互斥地调用。
 - `ErrNotReadyRetryLater()`：构造 `Error::NotReadyRetryLater`。该错误不会写入详细 handler 错误日志，但 handler 会在本轮被跳过、后续轮询再试。
 - `HandlerID = i32` 及 `TestHandlerID`、`StatsMetaHandlerID`、`PriorityQueueHandlerID`：ID 是 `u64` 位图的位号，所以 `RegisterHandler` 强制范围为 `0..64`。`HandlerIDString` 仅为测试和 stats ID 提供专名，其余输出数值形式。

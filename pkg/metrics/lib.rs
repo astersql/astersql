@@ -148,4 +148,8 @@ mod gc_worker_test;
 mod telemetry_test;
 
 pub mod materialized_view;
-pub use materialized_view::{InitMVMetrics, MVServiceRefreshScheduleDurationHistogram};
+pub use materialized_view::{
+    InitMVMetrics, MVServiceOperationDurationHistogramVec,
+    MVServiceRefreshScheduleDurationHistogram, MVServiceRunEventCounterVec,
+    MVServiceTaskStatusGaugeVec,
+};

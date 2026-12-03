@@ -24,6 +24,7 @@ pub mod domainctx;
 pub mod extract;
 /// 历史统计信息异步 dump worker。
 pub mod historical_stats;
+mod mv_service;
 /// Optimizer Trace 目录命名。
 pub mod optimize_trace;
 /// Plan Replayer（执行计划回放）相关。

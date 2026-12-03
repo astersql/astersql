@@ -217,3 +217,48 @@ fn port_a87bf8db64_refresh_metric_registration() {
             .any(|label| label.value() == "RefreshMV")
     }));
 }
+
+#[test]
+fn test_mv_service_refresh_schedule_duration_histogram_commit_94c5102() {
+    if crate::main_test::run_in_isolated_process(
+        "metrics_test::test_mv_service_refresh_schedule_duration_histogram_commit_94c5102",
+    ) {
+        return;
+    }
+    unsafe {
+        metrics::InitMetrics().unwrap();
+        metrics::RegisterMetrics().unwrap();
+    }
+    crate::MVServiceOperationDurationHistogramVec
+        .with_label_values(&["mv_refresh", "success"])
+        .observe(0.005);
+    crate::MVServiceRunEventCounterVec
+        .with_label_values(&["service", "fetch_meta_by_ddl"])
+        .inc();
+    let families = prometheus::gather();
+    let family = |name: &str| {
+        families
+            .iter()
+            .find(|family| family.name() == name)
+            .unwrap()
+    };
+    assert_eq!(family("tidb_mv_service_task_status").get_metric().len(), 3);
+    let operation =
+        family("tidb_mv_service_operation_duration_seconds").get_metric()[0].get_histogram();
+    assert_eq!(operation.get_bucket().len(), 20);
+    assert_eq!(operation.sample_count(), 1);
+    assert_eq!(operation.sample_sum(), 0.005);
+    assert_eq!(
+        family("tidb_mv_service_run_event_total").get_metric()[0]
+            .get_counter()
+            .value(),
+        1.0
+    );
+    assert_eq!(
+        family("tidb_mv_service_refresh_schedule_duration_seconds").get_metric()[0]
+            .get_histogram()
+            .get_bucket()
+            .len(),
+        25
+    );
+}

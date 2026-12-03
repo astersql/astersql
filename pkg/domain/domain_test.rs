@@ -301,3 +301,119 @@ fn sequence_set_value_uses_canonical_store() {
     table.Sequence = None;
     assert!(domain.sequence_set_value(&table, -20).is_err());
 }
+
+#[test]
+fn test_domain_commit_94c5102() {
+    use astersql_ddl_notifier as notifier;
+    use astersql_ddl_schemaver::{Context, EtcdClient, MemoryEtcdClient};
+    use astersql_mvservice::{
+        server_maintainer::{Cancellation, ServerDiscovery, ServerInfo},
+        service::MVMetricsReporter,
+        task_handler::{MVTaskHandler, SessionPool},
+    };
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+
+    struct Observer(mpsc::Sender<()>);
+    impl SessionPool for Observer {}
+    impl MVTaskHandler for Observer {}
+    impl ServerDiscovery for Observer {
+        fn get_server_info(&self) -> Result<ServerInfo, String> {
+            Ok(ServerInfo {
+                id: "local".into(),
+                ..Default::default()
+            })
+        }
+        fn get_all_server_info(
+            &self,
+            _: &Cancellation,
+        ) -> Result<BTreeMap<String, ServerInfo>, String> {
+            Ok(BTreeMap::from([("local".into(), self.get_server_info()?)]))
+        }
+    }
+    impl MVMetricsReporter for Observer {
+        fn observe_run_event(&self, event: &str) {
+            if event == "fetch_meta_by_ddl" {
+                let _ = self.0.send(());
+            }
+        }
+    }
+
+    let make_domain = || {
+        let storage = Arc::try_unwrap(
+            astersql_store_mockstore_mockstorage::NewMockStorage(
+                astersql_store_mockstore_mockstorage::KVStore::NewMemoryWithWallClockTSO(),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap_or_else(|_| panic!("mock storage retained"));
+        crate::Domain::new_mock(storage, Arc::new(crate::KvInfoSchemaLoader::default()))
+    };
+    let etcd = Arc::new(MemoryEtcdClient::default());
+    let owner = make_domain();
+    let peer = make_domain();
+    assert!(owner.start_mv_service(None).is_err());
+    let (owner_tx, owner_rx) = mpsc::channel();
+    let (peer_tx, peer_rx) = mpsc::channel();
+    for (domain, tx) in [(&owner, owner_tx), (&peer, peer_tx)] {
+        domain.init().unwrap();
+        let helper = Arc::new(Observer(tx));
+        domain.register_mv_service(helper.clone(), helper).unwrap();
+        domain.start_mv_service(Some(etcd.clone())).unwrap();
+    }
+    let timeout = Duration::from_secs(3);
+    owner_rx.recv_timeout(timeout).unwrap();
+    peer_rx.recv_timeout(timeout).unwrap();
+
+    let store = notifier::OpenTableStore("mysql", "task_94c5102_notifier");
+    let notifier = notifier::NewDDLNotifier(
+        notifier::SessionPool::default(),
+        store.clone(),
+        Duration::from_millis(20),
+    );
+    owner.register_mv_service_ddl_handler(&notifier);
+    notifier.OnBecomeOwner();
+    let publish = |id, table| {
+        notifier::PubSchemeChangeToStore(
+            &notifier::Session::default(),
+            id,
+            -1,
+            notifier::NewCreateTableEvent(Some(Box::new(table))),
+            store.as_ref(),
+        )
+        .unwrap();
+    };
+    publish(1, astersql_meta_model::TableInfo::default());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        etcd.Get(&Context::Background(), "/tidb/mvservice/ddl", false)
+            .unwrap()
+            .Kvs
+            .is_empty()
+    );
+    while peer_rx.try_recv().is_ok() {}
+    publish(
+        2,
+        astersql_meta_model::TableInfo {
+            MaterializedView: Some(Default::default()),
+            ..Default::default()
+        },
+    );
+    peer_rx.recv_timeout(timeout).unwrap();
+    assert_eq!(
+        etcd.Get(&Context::Background(), "/tidb/mvservice/ddl", false)
+            .unwrap()
+            .Kvs
+            .len(),
+        1
+    );
+    notifier.OnRetireOwner();
+    owner.close();
+    peer.close();
+    assert!(owner.get_mv_service().is_none());
+    assert!(peer.get_mv_service().is_none());
+}

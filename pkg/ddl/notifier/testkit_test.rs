@@ -639,3 +639,10 @@ fn port_63ec01b244_cutover_event_delivers_new_and_old_ids_once() {
         vec![(22, 11, "mv".into(), "mv".into())]
     );
 }
+
+#[test]
+fn test_string_commit_94c5102() {
+    assert_eq!(MVServiceHandlerID, 3);
+    assert_eq!(HandlerIDString(MVServiceHandlerID), "MVServiceHandler");
+    assert_eq!(HandlerIDString(PriorityQueueHandlerID), "HandlerID(2)");
+}

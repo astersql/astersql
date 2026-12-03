@@ -18,6 +18,7 @@ pub mod backpressure;
 mod commit_7e84fb645a_test;
 pub mod consistenthash;
 pub mod executor;
+pub mod metrics_reporter;
 pub mod server_maintainer;
 pub mod service;
 pub mod service_settings;
@@ -29,3 +30,6 @@ pub mod utils;
 mod mvservice_test;
 #[cfg(test)]
 mod task_handler_test;
+
+#[cfg(test)]
+mod service_helper_test;

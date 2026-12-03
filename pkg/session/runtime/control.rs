@@ -8394,6 +8394,36 @@ impl ConcreteSession {
                     self.state.borrow_mut().allow_auto_random_explicit_insert =
                         variable_is_on(&value);
                 }
+                astersql_sessionctx_vardef::TiDBMViewTaskMax
+                | astersql_sessionctx_vardef::TiDBMViewTaskRefreshRatio
+                | astersql_sessionctx_vardef::TiDBMViewTaskThresholdCPU
+                | astersql_sessionctx_vardef::TiDBMViewTaskThresholdMemory => {
+                    let (normalized, warnings) = self
+                        .session_vars
+                        .ValidateAndSetGlobalSystemVar(
+                            &name,
+                            value.trim_matches(['\'', '"']),
+                            if is_global {
+                                astersql_sessionctx_vardef::ScopeGlobal
+                            } else {
+                                astersql_sessionctx_vardef::ScopeSession
+                            },
+                        )
+                        .map_err(|error| {
+                            session_error("set MV maintenance system variable", error)
+                        })?;
+                    for warning in warnings {
+                        self.set_warning(warning.to_string());
+                    }
+                    let metadata = ConcreteSession::new(self.domain.clone());
+                    metadata.SetInRestrictedSQL(true);
+                    metadata.execute(&format!(
+                        "INSERT INTO mysql.global_variables (variable_name,variable_value) \
+                         VALUES ('{name}','{normalized}') ON DUPLICATE KEY UPDATE variable_value='{normalized}'"
+                    ))?;
+                    self.domain.set_global_system_variable(&name, &normalized);
+                    continue;
+                }
                 "tidb_mem_quota_query"
                 | "tidb_mview_enable"
                 | "tidb_mview_maintain_mem_quota"

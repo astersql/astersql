@@ -70,6 +70,8 @@ DDL/统计复合变更包含补偿与故障注入点，扩展时必须维持“�
 
 ## 并发与资源生命周期
 
+Domain 保存已注册的 MV 维护服务，并在关闭时取消和等待调度、etcd 广播及观察线程。直接 DDL 在提交后的 metadata publication 中识别新建或删除的 MV/MLog。集群的持久 DDL 由 owner notifier 分发。
+
 共享只读所有权采用 `Arc`，可替换协作者采用 `RwLock<Option<Arc<_>>>`，需要批量修改的集合采用 `Mutex`；计数器和布尔状态使用明确的 Acquire/Release 或 AcqRel 顺序。统计 flush、pending ADD INDEX owner、跨 keyspace coordinator 各自有独立锁，避免把无关慢路径串在一个全局互斥量上。
 
 `start_periodic_worker` 为每个任务创建命名线程，循环检查停止原子量并用 `park_timeout` 等待；`WorkerHandle::stop` 设置标志、unpark 并 join，保证 `close` 返回前线程退出。DDL 引用在 stop 后被取出，源码注释明确这是为了拆除“DDL session pool → session → Domain”的 `Arc` 环。

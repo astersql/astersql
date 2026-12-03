@@ -46,6 +46,8 @@
 
 ## 依赖与调用关系
 
+持久 DDL 主路径保留发布模板的 Go 参数标记，真实 Rust 会话借用通过规范 DDL SQL binder 绑定普通占位符。读取时接受会话结果集中的文本 ID 和处理位图，并校验对应整数范围。
+
 上游写入边包括 `publish.rs::PubSchemeChangeToStore -> Store::Insert`，以及 `PubSchemaChangeInTransaction -> InsertSchemaChangeSQL`。上游消费链为 `subscribe.rs::process_events -> Store::List/ListResult::Read`；其内部 `process_event_for_handler -> Store::UpdateProcessed`，完成全部 handler 后再走 `Store::DeleteAndCommit`。`DDLNotifier` 的 owner 生命周期控制消费线程启停，但本文件自身不创建后台线程。
 
 下游依赖中，事件编码调用 `SchemaChangeEvent::MarshalJSON` / `UnmarshalJSON` / `overwrite_from`；真实事务和 SQL 调用落到 `ddl_session::Session`、`ExecutionContext`、`RecordSet`、`SqlValue` / `SqlRow`；内存路径依赖标准库的 `Arc`、`Mutex`、`LazyLock`、`HashMap` 和 `BTreeMap`。`TableStore` 只拼接构造时传入的库表名，表结构的建立与标识符合法性由外部装配负责。
@@ -63,6 +65,8 @@ JSON 编解码、session 操作和 SQL record set 读取错误均向调用者返
 互斥锁中毒目前通过 `expect(...)` 触发 panic，而不是可恢复错误。库表名直接格式化进 SQL，只应来自可信内部配置，不能把未校验的用户输入传给 `OpenTableStore`。`Read` 的空缓冲区会生成 LIMIT 0 并返回 0，调用方会把它视作结束；生产调用方必须保证批大小大于 0。
 
 ## 并发与资源生命周期
+
+`FromLeasedDDLSession` 将 SQL 会话与池租约一起交给 notifier。查询游标与处理事务共享各自的租约，最后一个会话引用释放后归还资源。真实池可通过 `TryNew` 返回获取错误。
 
 所有可跨线程使用的公开抽象都满足 `Send` / `Sync` 约束；`Session`、`TableStore` 和共享表数据以 `Arc<Mutex<_>>` 协调。内存提交先校验全部操作再应用，可防止已知校验失败造成部分应用；但校验与逐个应用之间没有持有覆盖整张表的单一事务锁，多 session 真正并发提交时不等价于数据库事务的完全隔离。生产并发正确性应依赖真实 SQL 悲观事务，而内存协议主要服务行为测试。
 

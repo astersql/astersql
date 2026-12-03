@@ -13,23 +13,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::OnceLock;
+use prometheus::{CounterVec, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts};
+use std::sync::LazyLock;
 
-/// Interval between successful scheduled refreshes, excluding the current refresh.
-static SCHEDULE_DURATION: OnceLock<prometheus::Histogram> = OnceLock::new();
+pub static MVServiceTaskStatusGaugeVec: LazyLock<GaugeVec> = LazyLock::new(|| {
+    GaugeVec::new(
+        Opts::new(
+            "tidb_mv_service_task_status",
+            "Number of MV service and task executor tasks by component and status type.",
+        ),
+        &["component", "type"],
+    )
+    .expect("fixed MV task status definition")
+});
+
+pub static MVServiceOperationDurationHistogramVec: LazyLock<HistogramVec> = LazyLock::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "tidb_mv_service_operation_duration_seconds",
+            "Bucketed histogram of MV service operation duration.",
+        )
+        .buckets(
+            prometheus::exponential_buckets(0.001, 2.0, 20).expect("fixed MV operation buckets"),
+        ),
+        &["type", "result"],
+    )
+    .expect("fixed MV operation duration definition")
+});
+
+static SCHEDULE_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::with_opts(HistogramOpts::new(
+        "tidb_mv_service_refresh_schedule_duration_seconds",
+        "Bucketed histogram of the interval between two successful MV service refreshes, excluding the current refresh duration.",
+    ).buckets(prometheus::exponential_buckets(1.0, 2.0, 25).expect("fixed MV histogram buckets")))
+    .expect("fixed MV histogram definition")
+});
+
+pub static MVServiceRunEventCounterVec: LazyLock<CounterVec> = LazyLock::new(|| {
+    CounterVec::new(
+        Opts::new(
+            "tidb_mv_service_run_event_total",
+            "Counter of MV service scheduler and task executor events by component and event type.",
+        ),
+        &["component", "type"],
+    )
+    .expect("fixed MV run event definition")
+});
 
 pub fn InitMVMetrics() {
-    SCHEDULE_DURATION.get_or_init(|| {
-        prometheus::Histogram::with_opts(prometheus::HistogramOpts::new(
-            "tidb_mv_service_refresh_schedule_duration_seconds",
-            "Bucketed histogram of the interval between two successful MV service refreshes, excluding the current refresh duration.",
-        ).buckets(prometheus::exponential_buckets(1.0, 2.0, 25).expect("fixed MV histogram buckets")))
-        .expect("fixed MV histogram definition")
-    });
+    for status in ["mv_total", "mvlog_total", "panic"] {
+        MVServiceTaskStatusGaugeVec.with_label_values(&["service", status]);
+    }
+    LazyLock::force(&MVServiceOperationDurationHistogramVec);
+    LazyLock::force(&MVServiceRunEventCounterVec);
+    LazyLock::force(&SCHEDULE_DURATION);
 }
 
-/// One process-wide collector is shared by the runtime and package registration.
-pub fn MVServiceRefreshScheduleDurationHistogram() -> &'static prometheus::Histogram {
-    InitMVMetrics();
-    SCHEDULE_DURATION.get().expect("MV metrics initialized")
+pub fn MVServiceRefreshScheduleDurationHistogram() -> &'static Histogram {
+    &SCHEDULE_DURATION
 }

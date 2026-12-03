@@ -12,6 +12,9 @@ go-package = "pkg/domain"
 legacy-tasks = ["task-1046", "task-1047", "task-1048", "task-1049", "task-1051", "task-1309"]
 
 [dependencies]
+"astersql-ddl-notifier" = { package = "astersql-ddl-notifier", path = "../ddl/notifier" }
+astersql-mvservice = { path = "../mvservice" }
+astersql-ddl-schemaver = { path = "../ddl/schemaver" }
 "astersql-util-logutil" = { package = "astersql-util-logutil", path = "../util/logutil" }
 tikv-client = { version = "=0.4.2", git = "ssh://git@github.com/astersql/client-rust.git", tag = "v0.4.2-aster.17", default-features = false }
 "astersql-ddl" = { package = "astersql-ddl", path = "../ddl" }
@@ -58,7 +61,6 @@ tonic = { version = "0.12", default-features = false }
 "astersql-bindinfo" = { package = "astersql-bindinfo", path = "../bindinfo" }
 "astersql-config" = { package = "astersql-config", path = "../config" }
 "astersql-config-deploymode" = { package = "astersql-config-deploymode", path = "../config/deploymode" }
-"astersql-ddl-notifier" = { package = "astersql-ddl-notifier", path = "../ddl/notifier" }
 "astersql-ddl-placement" = { package = "astersql-ddl-placement", path = "../ddl/placement" }
 "astersql-ddl-schematracker" = { package = "astersql-ddl-schematracker", path = "../ddl/schematracker" }
 "astersql-ddl-systable" = { package = "astersql-ddl-systable", path = "../ddl/systable" }

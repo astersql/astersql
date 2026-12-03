@@ -15,6 +15,8 @@
 
 ## 主要符号
 
+`RegisterMetrics` 注册 MV 状态、操作耗时和运行事件向量以及已有的调度间隔直方图，供 Grafana 采集。
+
 - `PACKAGE_INIT_LOCK: Mutex<()>`：供同 crate 各子系统的初始化函数串行化对 `static mut Option<Collector>` 的赋值；本文件声明锁，具体加锁发生在子模块。
 - `INIT_METRICS_ONCE`、`INIT_METRICS_DONE`、`INIT_METRICS_ERROR`：分别控制一次执行、发布成功状态、缓存首次失败字符串。组合后使并发调用者复用首次结果。
 - `PanicCounter: LazyLock<CounterVec>`：`tidb_server_panic_total{type=...}`；`MemoryUsage: LazyLock<GaugeVec>`：`tidb_server_memory_usage{module=...,type=...}`。

@@ -610,6 +610,18 @@ pub fn prepare_normal_schema_runtime(
     Ok(runtime)
 }
 
+struct MVNotifierOwnerListener(astersql_ddl_notifier::DDLNotifier);
+
+impl astersql_owner::Listener for MVNotifierOwnerListener {
+    fn OnBecomeOwner(&self) {
+        self.0.OnBecomeOwner();
+    }
+
+    fn OnRetireOwner(&self) {
+        self.0.OnRetireOwner();
+    }
+}
+
 /// Assemble the serving Domain's elected DDL worker and public schema protocol.
 /// Target-keyspace factories remain submit-only and share this serving owner.
 pub(crate) fn install_serving_ddl_runtime(
@@ -627,6 +639,20 @@ pub(crate) fn install_serving_ddl_runtime(
         version::NewEtcdSyncer(schema_client.clone(), id),
         lease,
     )?;
+    if domain.get_mv_service().is_some() {
+        use astersql_ddl_notifier::{NewDDLNotifier, OpenTableStore, SessionPool};
+        let pool = schema.pool.clone();
+        let notifier = NewDDLNotifier(
+            SessionPool::TryNew(move || {
+                pool.acquire_notifier_session()
+                    .map_err(astersql_ddl_notifier::Error::Message)
+            }),
+            OpenTableStore("mysql", "tidb_ddl_notifier"),
+            Duration::from_secs(1),
+        );
+        domain.register_mv_service_ddl_handler(&notifier);
+        owner_runtime.block_on(owner.SetListener(Arc::new(MVNotifierOwnerListener(notifier))));
+    }
     let state: Arc<dyn astersql_ddl_serverstate::Syncer> =
         Arc::new(astersql_ddl_serverstate::EtcdSyncer::with_client(
             schema_client.clone(),

@@ -58,6 +58,7 @@ trait SqlSessionBackend: Send + Sync {
 
 struct DdlSessionBackend {
     session: Arc<ddl_session::Session>,
+    _lease: Option<Box<dyn Send + Sync>>,
 }
 
 impl SqlSessionBackend for DdlSessionBackend {
@@ -158,7 +159,24 @@ impl Session {
     /// 用真实 DDL 内部会话构造 notifier 会话。
     pub fn FromDDLSession(session: Arc<ddl_session::Session>) -> Self {
         Self {
-            sql: Some(Arc::new(DdlSessionBackend { session })),
+            sql: Some(Arc::new(DdlSessionBackend {
+                session,
+                _lease: None,
+            })),
+            ..Self::default()
+        }
+    }
+
+    /// Keep a pooled SQL session borrowed until the last notifier clone is dropped.
+    pub fn FromLeasedDDLSession(
+        session: Arc<ddl_session::Session>,
+        lease: impl Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            sql: Some(Arc::new(DdlSessionBackend {
+                session,
+                _lease: Some(Box::new(lease)),
+            })),
             ..Self::default()
         }
     }
@@ -317,7 +335,7 @@ impl TransactionOperation for EffectOperation {
 #[derive(Clone)]
 /// Session 工厂池：Get 创建、Put 时 Rollback 归还语义。
 pub struct SessionPool {
-    factory: Arc<dyn Fn() -> Session + Send + Sync>,
+    factory: Arc<dyn Fn() -> Result<Session, Error> + Send + Sync>,
 }
 impl Default for SessionPool {
     fn default() -> Self {
@@ -327,12 +345,18 @@ impl Default for SessionPool {
 impl SessionPool {
     /// 使用自定义工厂创建 Session 池。
     pub fn New(factory: impl Fn() -> Session + Send + Sync + 'static) -> Self {
+        Self::TryNew(move || Ok(factory()))
+    }
+    pub fn TryNew(factory: impl Fn() -> Result<Session, Error> + Send + Sync + 'static) -> Self {
         Self {
             factory: Arc::new(factory),
         }
     }
     /// 从池中取出（新建）一个 Session。
     pub fn Get(&self) -> Session {
+        self.TryGet().expect("infallible notifier session pool")
+    }
+    pub fn TryGet(&self) -> Result<Session, Error> {
         (self.factory)()
     }
     /// 归还 Session：先 Rollback 清理未提交状态。
@@ -508,7 +532,11 @@ impl Store for TableStore {
         // serialization failure behavior and persist the exact JSON representation.
         if session.sql.is_some() {
             return InsertSchemaChangeSQL(&self.db, &self.table, change, |query, args| {
-                session.ExecuteSQL(query, args).map(|_| ())
+                // The durable DDL publisher consumes Go-style markers. The
+                // borrowed Rust DDL session binds ordinary SQL placeholders.
+                session
+                    .ExecuteSQL(&query.replace("%?", "?"), args)
+                    .map(|_| ())
             });
         }
         let event = change.event.MarshalJSON()?;
@@ -532,7 +560,7 @@ impl Store for TableStore {
     ) -> Result<(), Error> {
         if session.sql.is_some() {
             let select = format!(
-                "SELECT processed_by_flag FROM {}.{} WHERE ddl_job_id = %? AND sub_job_id = %? FOR UPDATE",
+                "SELECT processed_by_flag FROM {}.{} WHERE ddl_job_id = ? AND sub_job_id = ? FOR UPDATE",
                 self.db, self.table
             );
             let rows = session.ExecuteSQL(
@@ -545,7 +573,7 @@ impl Store for TableStore {
                 return Err(update_conflict(ddl_job_id, sub_job_id));
             }
             let update = format!(
-                "UPDATE {}.{} SET processed_by_flag = %? WHERE ddl_job_id = %? AND sub_job_id = %?",
+                "UPDATE {}.{} SET processed_by_flag = ? WHERE ddl_job_id = ? AND sub_job_id = ?",
                 self.db, self.table
             );
             session.ExecuteSQL(
@@ -575,7 +603,7 @@ impl Store for TableStore {
         if session.sql.is_some() {
             session.Begin()?;
             let query = format!(
-                "DELETE FROM {}.{} WHERE ddl_job_id = %? AND sub_job_id = %?",
+                "DELETE FROM {}.{} WHERE ddl_job_id = ? AND sub_job_id = ?",
                 self.db, self.table
             );
             if let Err(error) = session.ExecuteSQL(
@@ -644,6 +672,9 @@ fn sql_i64(row: &SqlRow, index: usize) -> Result<i64, Error> {
         SqlValue::Integer(value) => Ok(*value),
         SqlValue::Unsigned(value) => i64::try_from(*value)
             .map_err(|_| Error::Message(format!("column {index} does not fit i64"))),
+        SqlValue::String(value) => value
+            .parse()
+            .map_err(|error| Error::Message(format!("column {index} is not an integer: {error}"))),
         value => Err(Error::Message(format!(
             "column {index} is not an integer: {value:?}"
         ))),
@@ -656,6 +687,11 @@ fn sql_u64(row: &SqlRow, index: usize) -> Result<u64, Error> {
         SqlValue::Integer(value) => {
             u64::try_from(*value).map_err(|_| Error::Message(format!("column {index} is negative")))
         }
+        SqlValue::String(value) => value.parse().map_err(|error| {
+            Error::Message(format!(
+                "column {index} is not an unsigned integer: {error}"
+            ))
+        }),
         value => Err(Error::Message(format!(
             "column {index} is not an unsigned integer: {value:?}"
         ))),
@@ -698,7 +734,7 @@ impl ListResult for SqlListResult {
             self.started = true;
         }
         let query = format!(
-            "SELECT ddl_job_id, sub_job_id, schema_change, processed_by_flag FROM {}.{} WHERE (ddl_job_id, sub_job_id) > (%?, %?) ORDER BY ddl_job_id, sub_job_id LIMIT %?",
+            "SELECT ddl_job_id, sub_job_id, schema_change, processed_by_flag FROM {}.{} WHERE (ddl_job_id, sub_job_id) > (?, ?) ORDER BY ddl_job_id, sub_job_id LIMIT ?",
             self.db, self.table
         );
         let rows = self.session.ExecuteSQL(

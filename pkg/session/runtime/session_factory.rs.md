@@ -32,6 +32,8 @@
 
 ## 执行流程
 
+已注册 MV 服务时，serving DDL 工厂在竞选 owner 前安装 durable notifier。owner 回调启动或停止轮询，成批读取本 keyspace 的持久化 DDL 事件。
+
 跨 keyspace 路径按以下顺序执行：
 
 1. `session.rs` 创建 `Arc<KeyspaceSessionFactory>` 并调用 `install_on_domain`。工厂传给 `new_manager_with_server_info_provider`；manager 的虚拟 server provider 打开目标 transport，把它暂存在 `transports[keyspace]`，返回 server-info client 完成注册。
