@@ -28,10 +28,10 @@ use astersql_executor::distsql::CalculateBatchSize;
 use astersql_executor::partition_runtime::{
     Row, Value, grouped_count_sum, split_region_keys, union_rows,
 };
-use astersql_testkit::DbValue;
 use astersql_testkit::db_driver::QueryRows;
-use astersql_testkit::mockstore::{MockStore, MockStoreConfig};
+use astersql_testkit::mockstore::{CreateMockStoreAndDomain, MockStore, MockStoreConfig};
 use astersql_testkit::testkit::TestKit;
+use astersql_testkit::{DbValue, NewTestKit, Rows};
 use astersql_testkit_testfailpoint::{disable, enable, eval_bool};
 
 /// 创建共享同一 mock store 的测试工具，便于同时登记预期并核对执行历史。
@@ -1286,6 +1286,74 @@ fn test_issue60926() {
     assert!(child_closed.load(Ordering::SeqCst));
     drop(guard);
     assert!(!eval_bool("issuetest/issue60926"));
+}
+
+#[test]
+fn test_issue66753() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = NewTestKit(store);
+    exec_all(
+        &mut tk,
+        &[
+            "USE test",
+            r#"CREATE TABLE t_tz_idx (
+                id INT PRIMARY KEY,
+                v INT NOT NULL,
+                updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+                updated_hour TIMESTAMP GENERATED ALWAYS AS (
+                    TIMESTAMP(DATE_FORMAT(updated_at, '%Y-%m-%d %H:00:00'))
+                ) VIRTUAL NOT NULL,
+                KEY idx_v1 (updated_hour, id)
+            )"#,
+            "SET time_zone = '+00:00'",
+            "INSERT INTO t_tz_idx(id, v, updated_at) VALUES (1, 1, '2026-03-05 20:20:57.000')",
+            "ALTER TABLE t_tz_idx DROP INDEX idx_v1",
+            "ALTER TABLE t_tz_idx ADD INDEX idx_v2 (updated_hour, id)",
+            "SET tidb_txn_assertion_level = 'STRICT'",
+        ],
+    );
+    let indexed_hour = "SELECT updated_hour FROM t_tz_idx USE INDEX(idx_v2) WHERE id = 1";
+    let base_row =
+        "SELECT v, updated_at, updated_hour FROM t_tz_idx IGNORE INDEX(idx_v2) WHERE id = 1";
+
+    exec_all(
+        &mut tk,
+        &[
+            "SET timestamp = UNIX_TIMESTAMP('2026-03-05 21:20:57.250')",
+            "UPDATE t_tz_idx SET v = v + 1 WHERE id = 1",
+        ],
+    );
+    tk.MustQuery(indexed_hour, Vec::new())
+        .Check(Rows(&["2026-03-05 21:00:00"]));
+    tk.MustQuery(base_row, Vec::new())
+        .Check(Rows(&["2 2026-03-05 21:20:57.250 2026-03-05 21:00:00"]));
+
+    // Advance to 22:35:40.500 UTC so UTC-8 changes the generated index key.
+    exec_all(
+        &mut tk,
+        &[
+            "SET time_zone = '-08:00'",
+            "SET timestamp = UNIX_TIMESTAMP('2026-03-05 14:35:40.500')",
+            "UPDATE t_tz_idx SET v = v + 1 WHERE id = 1",
+        ],
+    );
+    tk.MustQuery(indexed_hour, Vec::new())
+        .Check(Rows(&["2026-03-05 14:00:00"]));
+
+    exec_all(
+        &mut tk,
+        &[
+            "SET time_zone = '+00:00'",
+            "SET tidb_enable_fast_table_check = 0",
+            "ADMIN CHECK TABLE t_tz_idx",
+            "ADMIN CHECK INDEX t_tz_idx idx_v2",
+        ],
+    );
+    tk.MustQuery(indexed_hour, Vec::new())
+        .Check(Rows(&["2026-03-05 22:00:00"]));
+    tk.MustQuery(base_row, Vec::new())
+        .Check(Rows(&["3 2026-03-05 22:35:40.500 2026-03-05 22:00:00"]));
+    tk.MustExec("SET timestamp = DEFAULT", Vec::new());
 }
 
 #[test]
