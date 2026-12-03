@@ -30,10 +30,11 @@ fn TestClusteredIndexPlansWithStats() {
     let mut tk = TestKit::new(store);
     tk.MustExec("set @@tidb_enable_outer_join_reorder = true", Vec::new());
 
-    for (schema, primary_key) in [
+    let schemas = [
         ("with_cluster_index", "clustered"),
         ("wout_cluster_index", "nonclustered"),
-    ] {
+    ];
+    for (schema, primary_key) in schemas {
         tk.MustExec(&format!("create database {schema}"), Vec::new());
         tk.MustExec(&format!("use {schema}"), Vec::new());
         tk.MustExec(
@@ -68,16 +69,25 @@ fn TestClusteredIndexPlansWithStats() {
             ),
             Vec::new(),
         );
-        for (table, row_count) in [("tbl_0", 2244), ("tbl_2", 4673)] {
+    }
+
+    // Building the second schema can replace cache entries populated for the
+    // first schema. Load all fixtures after both schemas have finished DDL.
+    let tables = [("tbl_0", 2244), ("tbl_2", 4673)];
+    for (schema, _) in schemas {
+        for (table, _) in tables {
             load_fixture_stats(&domain, &format!("{schema}_{table}.json"));
-            let table_id = domain
+        }
+    }
+
+    let stats_context = domain.stats_context();
+    for (schema, _) in schemas {
+        for (table, row_count) in tables {
+            let table_info = domain
                 .table_by_name(schema, table)
-                .unwrap_or_else(|error| panic!("metadata for {schema}.{table}: {error}"))
-                .ID;
-            let handle = domain.stats_handle();
-            let handle = handle.lock().expect("statistics handle");
-            let stats = handle
-                .stats_meta(table_id)
+                .unwrap_or_else(|error| panic!("metadata for {schema}.{table}: {error}"));
+            let stats = stats_context
+                .physical_stats(table_info.ID)
                 .unwrap_or_else(|| panic!("missing statistics for {schema}.{table}"));
             assert!(!stats.pseudo && stats.initialized, "{schema}.{table}");
             assert_eq!(stats.realtime_count, row_count, "{schema}.{table}");
