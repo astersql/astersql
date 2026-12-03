@@ -24,6 +24,7 @@ serde_json = "1"
 "astersql-domain" = { package = "astersql-domain", path = "../../../domain" }
 "astersql-domain-infosync" = { package = "astersql-domain-infosync", path = "../../../domain/infosync" }
 "astersql-errno" = { package = "astersql-errno", path = "../../../errno" }
+"astersql-executor" = { package = "astersql-executor", path = "../../../executor" }
 "astersql-expression" = { package = "astersql-expression", path = "../../../expression" }
 "astersql-kv" = { package = "astersql-kv", path = "../../../kv" }
 "astersql-meta-model" = { package = "astersql-meta-model", path = "../../../meta/model" }
@@ -45,6 +46,7 @@ serde_json = "1"
 "astersql-testkit-testfailpoint" = { package = "astersql-testkit-testfailpoint", path = "../../../testkit/testfailpoint" }
 "astersql-testkit-testsetup" = { package = "astersql-testkit-testsetup", path = "../../../testkit/testsetup" }
 "astersql-types" = { package = "astersql-types", path = "../../../types" }
+"astersql-util-chunk" = { package = "astersql-util-chunk", path = "../../../util/chunk" }
 "astersql-util-codec" = { package = "astersql-util-codec", path = "../../../util/codec" }
 "astersql-util-dbterror" = { package = "astersql-util-dbterror", path = "../../../util/dbterror" }
 "astersql-util-logutil" = { package = "astersql-util-logutil", path = "../../../util/logutil" }

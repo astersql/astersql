@@ -18,17 +18,17 @@
 
 ## 主要符号
 
-- `PointGetKey`、`PointGetValue`（`batch_point_get.rs:30-32`）：分别是键和值的字节向量别名。
-- `batch_point_get_repeatable_read_failpoint`（`:35`）：触发两个与 Go 同名的 failpoint；只在唯一索引句柄收集完成后调用。
-- `BatchPointGetTableInfo`（`:48`）：执行所需的表摘要，包含表 ID、分区标志、主键句柄形式、无符号主键、common handle 和读锁表标志。
-- `BatchPointGetIndexInfo`（`:59`）：唯一索引摘要，记录索引 ID、是否全局索引、是否主索引。
-- `BatchPointGetRuntime`（`:66`）：本文件最重要的依赖倒置边界。关联类型定义上下文、句柄、索引值、列/字段、解码器与错误；方法覆盖批读、锁、键编解码、分区、错误报告、统计和 `Chunk` 输出。
-- `BatchPointGetExec<R>`（`:184`）：核心状态机。公开方法包括 `buildVirtualColumnInfo`（`:208`）、`Open`（`:215`）、`Close`（`:224`）、`Next`（`:233`）和 `initialize`（`:269`）。这些命名保留 Go 风格，模块级 `#![allow(...)]`（`:22`）允许相应命名。
-- `PointGetOptions`（`:444`）与 `PointGetSnapshot`（`:449`）：描述单点读取选项及底层快照接口。
-- `cacheTableSnapshot<S>`（`:465`）：缓存表快照包装；`BatchGet` 跳过不存在和空值，`Get` 转发单点读取，两者都拒绝 `return_commit_ts`。
-- `MockNewCacheTableSnapShot`（`:507`）：供测试构造缓存表快照的公开辅助函数。
-- `PessimisticLockRuntime`（`:512`）与 `LockKeys`（`:528`）：封装超时检查、底层锁调用，以及悲观事务成功加锁后的返回值缓存。
-- `PessimisticLockCacheGetter`（`:545`）：悲观锁值的只读 getter；查不到返回 `None`，请求提交时间戳则报错。
+- `PointGetKey`、`PointGetValue` 分别是键和值的字节向量别名。
+- `batch_point_get_repeatable_read_failpoint` 在唯一索引句柄收集完成后触发两个与 Go 同名的 failpoint。
+- `BatchPointGetTableInfo`：执行所需的表摘要，包含表 ID、分区标志、DDL 不可见分区 ID、主键句柄形式、无符号主键、common handle 和读锁表标志。构建执行器时使用当前表元数据的 `PartitionInfo::IDsInDDLToIgnore` 填充不可见分区 ID。
+- `BatchPointGetIndexInfo` 记录唯一索引 ID、全局索引标志和主索引标志。
+- `BatchPointGetRuntime` 定义上下文、句柄、索引值、列、字段类型、解码器与错误。方法覆盖批读、锁、键编解码、分区、错误报告、统计和 `Chunk` 输出。
+- `BatchPointGetExec<R>` 的公开方法包括 `buildVirtualColumnInfo`、`Open`、`Close`、`Next` 和 `initialize`。
+- `PointGetOptions` 与 `PointGetSnapshot` 描述单点读取选项及底层快照接口。
+- `cacheTableSnapshot<S>` 包装缓存表快照。`BatchGet` 跳过不存在和空值，`Get` 转发单点读取，两者都拒绝 `return_commit_ts`。
+- `MockNewCacheTableSnapShot` 供测试构造缓存表快照。
+- `PessimisticLockRuntime` 与 `LockKeys` 封装超时检查、底层锁调用和悲观事务成功加锁后的返回值缓存。
+- `PessimisticLockCacheGetter` 读取悲观锁缓存。查不到时返回 `None`，请求提交时间戳时返回错误。
 
 本文件没有条件编译项、宏定义或模块级常量；唯一属性是名称风格豁免。除 `batch_point_get_repeatable_read_failpoint` 为 `pub(crate)` 外，上述业务类型和函数均为 `pub`，但泛型执行器的真实能力仍受 runtime 实现约束。
 
@@ -39,7 +39,7 @@
 1. 构造阶段由外部准备 `table_info`、可选 `index_info`、句柄或索引值、物理表 ID、锁选项、输出顺序、列定义和行解码器。`buildVirtualColumnInfo` 调用 runtime 预计算虚拟列索引与字段类型。
 2. `Open` 只调用 `open_batch_getter(lock, read_locked_table, table_id)`；具体快照、事务内存缓冲或锁缓存如何组合由 runtime 决定。
 3. 首次 `Next` 先清空输出 `Chunk`，把 `initialized` 置为 `true`，再调用 `initialize`。初始化成功且 `lock` 为真时，更新逻辑表 ID 的 delta。后续 `Next` 不再访问存储，只消费已缓存的 `values`。
-4. `initialize` 先取得最大执行时间和读一致性开关。若存在非 common-handle-primary 的索引，则逐组索引值选择物理 ID、编码键、用 `BTreeSet` 去重；`keep_order` 时按键字节序排序并按需反转。随后第一次 `batch_get` 取得索引值，解码句柄；分区表为全局索引时从 value 解出分区 ID并应用单分区/分区名过滤，本地索引则从 key 解表 ID且不应用全局索引的分区名过滤。最后触发可重复读 failpoint。
+4. `initialize` 先取得最大执行时间和读一致性开关。若存在非 common-handle-primary 的索引，则逐组索引值选择物理 ID、编码键、用 `BTreeSet` 去重；`keep_order` 时按键字节序排序并按需反转。第一次 `batch_get` 取得索引值并解码句柄。分区表的全局索引从值中解出物理分区 ID，依次检查单分区限制、DDL 可见性和指定分区名。过滤发生在收集句柄和物理 ID、记录分区 delta 和生成行键之前。本地索引从键中解出表 ID。最后触发可重复读 failpoint。
 5. 若不是二级索引路径而要求保序，则直接对句柄排序；整型主键是否按无符号顺序比较由 `primary_key_is_handle && primary_key_is_unsigned` 决定。
 6. 对保留下来的句柄选定物理 ID，仅为正 ID 编码行键，并同步过滤句柄。非读一致性的锁读把全部行键和索引键一次性交给 `lock_keys`，之后第二次 `batch_get` 读取行值。
 7. 遍历行键时，缺失行若来自非 common-handle-primary 索引且不是弱一致性读取，则调用 `report_lookup_inconsistent`；存在的值与句柄按相同顺序写入 `values` 和新句柄数组。读一致性锁读只收集实际存在的行键及对应索引键，读完后再加锁。
@@ -60,7 +60,7 @@
 
 已验证的内部调用边包括：`Next -> initialize`，`Next -> BatchPointGetRuntime::{reset_output_chunk, decode_row, fill_row_checksum, fill_virtual_columns}`，`initialize -> BatchPointGetRuntime::{encode_unique_index_key, batch_get, decode_index_handle, global_index_partition_id, table_id_from_index_key, partition_matches, compare_handles, encode_row_key, lock_keys, report_lookup_inconsistent}`，以及 `LockKeys -> PessimisticLockRuntime::{check_max_execution_time, lock_keys, pessimistic_transaction, cache_locked_value}`。
 
-上游方面，`pkg/executor/lib.rs:60` 公开模块，`pkg/executor/batch_point_get_test.rs:20-23` 导入并直接使用本文件类型。生产构建主链是 `builder.rs:2381 build -> builder.rs:5090 buildBatchPointGet -> ExecutorBuilderDependencies::build_batch_point_get_executor`；该抽象构建边与本文件具体 `BatchPointGetExec<R>` 的实例化关系在当前 RustCodeGraph 索引中未验证。不要把 RustCodeGraph 对同名 `Open`、`Next`、`Close` 的仓库级宽泛结果当作本文件调用者。
+`pkg/executor/lib.rs` 公开模块。构建器的 `buildBatchPointGet` 委托给 `ExecutorBuilderDependencies::build_batch_point_get_executor`。当前独立执行器和分区测试直接构造 `BatchPointGetExec<R>`。
 
 ## 错误处理与边界
 
@@ -87,7 +87,7 @@ Rust 的 `initialized: bool` 是普通状态位，而 Go 对照使用 `uint32` �
 - Go failpoint 使用上下文通道协调并发步骤，Rust函数仅顺序执行两个 `fail::eval`，没有在本文件中实现相同的通道协调。
 - Go 在多分区保序处有断言/TODO；Rust 没有对应断言，调用者仍需保证句柄或索引键排序后物理 ID 的位置关系正确。
 
-测试证据也不等量：`pkg/executor/batch_point_get_test.rs` 当前只覆盖锁缓存 getter 的正常/拒绝 commit-ts 行为，以及本地索引不应用全局分区名过滤；Go 的 `pkg/executor/batch_point_get_test.go` 还覆盖 RR/RC 下主键与唯一键的并发锁行为、缓存快照和临时表点查。
+Go 提交 `377c9e608b82dac76fd02c407968fb6136ab4c83` 的全局索引分区过滤对应 `initialize`。独立执行器测试验证过滤发生在行键批读之前，分区 DDL 测试向执行器提供发布后的表元数据和真实 KV 快照，覆盖截断三个状态、重新插入与删除分区。当前会话 SQL 的二级索引选择路径与泛型批量点查执行器独立，分区测试通过 `Open`、`Next` 和 `Close` 验证批量点查入口。
 
 ## 扩展指南
 

@@ -48,6 +48,8 @@ pub(crate) fn batch_point_get_repeatable_read_failpoint() {
 pub struct BatchPointGetTableInfo {
     pub id: i64,
     pub partitioned: bool,
+    /// IDs from `PartitionInfo::IDsInDDLToIgnore` for the executor's schema version.
+    pub ignored_partition_ids: Vec<i64>,
     pub primary_key_is_handle: bool,
     pub primary_key_is_unsigned: bool,
     pub common_handle: bool,
@@ -336,6 +338,9 @@ impl<R: BatchPointGetRuntime> BatchPointGetExec<R> {
                     if index_info.global {
                         if self.single_partition_id != 0 && self.single_partition_id != physical_id
                         {
+                            continue;
+                        }
+                        if self.table_info.ignored_partition_ids.contains(&physical_id) {
                             continue;
                         }
                         if !self

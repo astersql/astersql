@@ -26,11 +26,12 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-struct LocalIndexRuntime {
-    batch_get_calls: usize,
+struct IndexRuntime {
+    kv: BTreeMap<PointGetKey, PointGetValue>,
+    batch_get_keys: Vec<Vec<PointGetKey>>,
 }
 
-impl BatchPointGetRuntime for LocalIndexRuntime {
+impl BatchPointGetRuntime for IndexRuntime {
     type Context = ();
     type Handle = i64;
     type IndexValue = i64;
@@ -62,41 +63,44 @@ impl BatchPointGetRuntime for LocalIndexRuntime {
         &self,
         _: &BatchPointGetTableInfo,
         _: &BatchPointGetIndexInfo,
-        _: &[i64],
+        values: &[i64],
         _: i64,
     ) -> Result<Option<PointGetKey>, String> {
-        Ok(Some(b"index".to_vec()))
+        Ok(Some(vec![values[0] as u8]))
     }
     fn batch_get(
         &mut self,
         _: &mut (),
-        _: &[PointGetKey],
+        keys: &[PointGetKey],
         _: u64,
     ) -> Result<BTreeMap<PointGetKey, PointGetValue>, String> {
-        self.batch_get_calls += 1;
-        Ok(if self.batch_get_calls == 1 {
-            BTreeMap::from([(b"index".to_vec(), b"handle".to_vec())])
-        } else {
-            BTreeMap::from([(b"row".to_vec(), b"value".to_vec())])
-        })
+        self.batch_get_keys.push(keys.to_vec());
+        Ok(keys
+            .iter()
+            .filter_map(|key| self.kv.get(key).map(|value| (key.clone(), value.clone())))
+            .collect())
     }
-    fn decode_index_handle(&self, _: &[u8]) -> Result<i64, String> {
-        Ok(7)
+    fn decode_index_handle(&self, value: &[u8]) -> Result<i64, String> {
+        Ok(i64::from(value[0]))
     }
-    fn global_index_partition_id(&self, _: &[u8]) -> Result<i64, String> {
-        unreachable!("local indexes decode their partition from the key")
+    fn global_index_partition_id(&self, value: &[u8]) -> Result<i64, String> {
+        value
+            .get(1)
+            .copied()
+            .map(i64::from)
+            .ok_or_else(|| "missing global index partition ID".to_owned())
     }
     fn table_id_from_index_key(&self, _: &[u8]) -> i64 {
         42
     }
-    fn partition_matches(&self, _: i64, _: &[String]) -> bool {
-        false
+    fn partition_matches(&self, _: i64, names: &[String]) -> bool {
+        names.is_empty()
     }
     fn compare_handles(&self, left: &i64, right: &i64, _: bool) -> Ordering {
         left.cmp(right)
     }
-    fn encode_row_key(&self, _: i64, _: &i64) -> PointGetKey {
-        b"row".to_vec()
+    fn encode_row_key(&self, id: i64, handle: &i64) -> PointGetKey {
+        vec![id as u8, *handle as u8]
     }
     fn lock_keys(&mut self, _: &mut (), _: i64, _: &[PointGetKey]) -> Result<(), String> {
         Ok(())
@@ -113,7 +117,7 @@ impl BatchPointGetRuntime for LocalIndexRuntime {
         _: &[u8],
         _: &i64,
     ) -> Result<(), String> {
-        Ok(())
+        Err("missing row for visible index entry".to_owned())
     }
     fn update_delta_for_table_id(&mut self, _: i64) {}
     fn reset_output_chunk(&self, _: &mut Chunk) {}
@@ -173,25 +177,25 @@ fn batch_point_get_lock_cache_returns_values_and_rejects_commit_ts_option() {
     );
 }
 
-#[test]
-fn batch_point_get_local_index_does_not_apply_global_partition_name_filter() {
-    let mut executor = BatchPointGetExec {
-        runtime: LocalIndexRuntime::default(),
+fn index_executor(global: bool) -> BatchPointGetExec<IndexRuntime> {
+    BatchPointGetExec {
+        runtime: IndexRuntime::default(),
         table_info: BatchPointGetTableInfo {
             id: 1,
             partitioned: true,
+            ignored_partition_ids: vec![42],
             ..Default::default()
         },
         index_info: Some(BatchPointGetIndexInfo {
             id: 2,
-            global: false,
+            global,
             primary: false,
         }),
         handles: Vec::new(),
-        plan_physical_ids: vec![42],
+        plan_physical_ids: Vec::new(),
         single_partition_id: 0,
-        partition_names: vec!["other_partition".to_owned()],
-        index_values: vec![vec![1]],
+        partition_names: Vec::new(),
+        index_values: Vec::new(),
         lock: false,
         wait_time_ms: 0,
         initialized: false,
@@ -203,10 +207,40 @@ fn batch_point_get_local_index_does_not_apply_global_partition_name_filter() {
         columns: Vec::new(),
         virtual_column_indices: Vec::new(),
         virtual_column_field_types: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn batch_point_get_local_index_does_not_apply_global_partition_name_filter() {
+    let mut executor = index_executor(false);
+    executor.plan_physical_ids = vec![42];
+    executor.partition_names = vec!["other_partition".to_owned()];
+    executor.index_values = vec![vec![1]];
+    executor.runtime.kv = BTreeMap::from([(vec![1], vec![7]), (vec![42, 7], b"value".to_vec())]);
 
     executor.initialize(&mut ()).unwrap();
 
     assert_eq!(executor.handles, vec![7]);
     assert_eq!(executor.values, vec![b"value".to_vec()]);
+}
+
+#[test]
+fn test_initialize_commit_377c9e6() {
+    let mut executor = index_executor(true);
+    executor.index_values = vec![vec![1], vec![2]];
+    executor.runtime.kv = BTreeMap::from([
+        (vec![1], vec![7, 42]),
+        (vec![2], vec![8, 43]),
+        (vec![43, 8], b"visible row".to_vec()),
+    ]);
+
+    executor.initialize(&mut ()).unwrap();
+
+    assert_eq!(
+        executor.runtime.batch_get_keys,
+        vec![vec![vec![1], vec![2]], vec![vec![43, 8]]]
+    );
+    assert_eq!(executor.plan_physical_ids, vec![43]);
+    assert_eq!(executor.handles, vec![8]);
+    assert_eq!(executor.values, vec![b"visible row".to_vec()]);
 }

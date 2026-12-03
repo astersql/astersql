@@ -18,6 +18,11 @@
 // 术语：Partition（分区）将表按键范围或哈希拆成多个物理表；Global Index
 // （全局索引）跨所有分区维护一份索引；Reorg（重组）后台迁移分区数据。
 
+use astersql_executor::batch_point_get::{
+    BatchPointGetExec, BatchPointGetIndexInfo, BatchPointGetRuntime, BatchPointGetTableInfo,
+    PointGetKey, PointGetValue,
+};
+use astersql_kv as kv;
 use astersql_meta_model::ast::PartitionType;
 use astersql_meta_model::{
     ACTION_REMOVE_PARTITIONING, ACTION_REORGANIZE_PARTITION, ActionAddTablePartition,
@@ -26,8 +31,12 @@ use astersql_meta_model::{
     StateDeleteOnly, StateDeleteReorganization, StatePublic, StateWriteOnly, TableInfo,
 };
 use astersql_parser_ast::NewCIStr;
+use astersql_tablecodec as tablecodec;
 use astersql_testkit::TestKit;
 use astersql_testkit::mockstore::CreateAnalyzeStatsStore;
+use astersql_types::datum::{Datum, NewIntDatum};
+use astersql_util_chunk::{Chunk, NewChunkWithCapacity};
+use std::collections::BTreeMap;
 
 /// 构造 Range 分区定义：物理 ID、名称与 `LESS THAN` 上界。
 fn definition(id: i64, name: &str, less_than: &str) -> PartitionDefinition {
@@ -263,6 +272,385 @@ fn global_index_metadata_survives_drop_truncate_and_reorganize_states() {
         assert_eq!(table.Indices[0].Columns.len(), 2);
         assert_eq!(table.Indices[0].GlobalIndexVersion, GlobalIndexVersionV1);
     }
+}
+
+struct GlobalIndexBatch<'a> {
+    table: &'a TableInfo,
+    index: &'a IndexInfo,
+    snapshot: &'a dyn kv::Snapshot,
+}
+
+impl GlobalIndexBatch<'_> {
+    fn index_key(&self, values: Vec<Datum>) -> Result<PointGetKey, String> {
+        let (key, distinct) = tablecodec::GenIndexKeyBorrowed(
+            tablecodec::codec::NewEncoder(tablecodec::collate::NewCollationEnabled()),
+            Some(tablecodec::time::UTC),
+            self.table,
+            self.index,
+            self.table.ID,
+            values,
+            None,
+            None,
+        )
+        .map_err(|error| error.to_string())?;
+        assert!(distinct);
+        Ok(key)
+    }
+}
+
+impl BatchPointGetRuntime for GlobalIndexBatch<'_> {
+    type Context = kv::Context;
+    type Handle = i64;
+    type IndexValue = Datum;
+    type FieldType = ();
+    type ColumnInfo = ();
+    type RowDecoder = ();
+    type Error = String;
+
+    fn build_virtual_column_info(&self, _: &[()]) -> (Vec<usize>, Vec<()>) {
+        (Vec::new(), Vec::new())
+    }
+    fn open_batch_getter(&mut self, _: bool, _: bool, _: i64) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_runtime_stats(
+        &mut self,
+        _: &BatchPointGetTableInfo,
+        _: Option<&BatchPointGetIndexInfo>,
+    ) {
+    }
+    fn reset_snapshot_runtime_stats(&mut self) {}
+    fn maximum_execution_time_ms(&self) -> u64 {
+        0
+    }
+    fn pessimistic_read_consistency(&self) -> bool {
+        false
+    }
+    fn encode_unique_index_key(
+        &self,
+        _: &BatchPointGetTableInfo,
+        _: &BatchPointGetIndexInfo,
+        values: &[Datum],
+        _: i64,
+    ) -> Result<Option<PointGetKey>, String> {
+        self.index_key(values.to_vec()).map(Some)
+    }
+    fn batch_get(
+        &mut self,
+        ctx: &mut kv::Context,
+        keys: &[PointGetKey],
+        _: u64,
+    ) -> Result<BTreeMap<PointGetKey, PointGetValue>, String> {
+        let keys = keys.iter().cloned().map(kv::Key).collect::<Vec<_>>();
+        let values = self
+            .snapshot
+            .BatchGet(ctx, &keys, &[])
+            .map_err(|error| error.to_string())?;
+        Ok(keys
+            .into_iter()
+            .filter_map(|key| {
+                values
+                    .get(&kv::KeyMapName(key.as_ref()))
+                    .map(|value| (key.0, value.Value.clone()))
+            })
+            .collect())
+    }
+    fn decode_index_handle(&self, value: &[u8]) -> Result<i64, String> {
+        let segments = tablecodec::SplitIndexValue(value.to_vec());
+        if segments.IntHandle.len() != 8 {
+            return Err("unique index value lacks its integer handle".to_owned());
+        }
+        Ok(tablecodec::DecodeIntHandleInIndexValue(segments.IntHandle).IntValue())
+    }
+    fn global_index_partition_id(&self, value: &[u8]) -> Result<i64, String> {
+        let segments = tablecodec::SplitIndexValue(value.to_vec());
+        tablecodec::codec::DecodeInt(&segments.PartitionID)
+            .map(|(_, id)| id)
+            .map_err(|error| error.to_string())
+    }
+    fn table_id_from_index_key(&self, _: &[u8]) -> i64 {
+        unreachable!("the test requires a global index")
+    }
+    fn partition_matches(&self, _: i64, names: &[String]) -> bool {
+        assert!(names.is_empty());
+        true
+    }
+    fn compare_handles(&self, left: &i64, right: &i64, _: bool) -> std::cmp::Ordering {
+        left.cmp(right)
+    }
+    fn encode_row_key(&self, id: i64, handle: &i64) -> PointGetKey {
+        tablecodec::EncodeRowKeyWithHandle(id, Box::new(kv::IntHandle(*handle))).0
+    }
+    fn lock_keys(&mut self, _: &mut kv::Context, _: i64, _: &[PointGetKey]) -> Result<(), String> {
+        unreachable!("the test uses a snapshot read")
+    }
+    fn weak_consistency(&self) -> bool {
+        false
+    }
+    fn report_lookup_inconsistent(
+        &mut self,
+        _: &mut kv::Context,
+        _: &BatchPointGetTableInfo,
+        _: &BatchPointGetIndexInfo,
+        _: &[u8],
+        _: &[u8],
+        _: &i64,
+    ) -> Result<(), String> {
+        Err("visible index points to a missing row".to_owned())
+    }
+    fn update_delta_for_table_id(&mut self, _: i64) {}
+    fn reset_output_chunk(&self, output: &mut Chunk) {
+        output.Reset();
+    }
+    fn output_chunk_is_full(&self, output: &Chunk) -> bool {
+        output.IsFull()
+    }
+    fn decode_row(
+        &mut self,
+        _: &i64,
+        value: &[u8],
+        output: &mut Chunk,
+        _: &mut (),
+    ) -> Result<(), String> {
+        let fields = self
+            .table
+            .Columns
+            .iter()
+            .map(|column| (column.ID, Box::new(column.FieldType.clone())))
+            .collect();
+        let row = tablecodec::DecodeRowToDatumMap(
+            Some(value.to_vec()),
+            fields,
+            Some(tablecodec::time::UTC),
+        )
+        .map_err(|error| error.to_string())?;
+        for (offset, column) in self.table.Columns.iter().enumerate() {
+            output.AppendDatum(offset, &row[&column.ID]);
+        }
+        Ok(())
+    }
+    fn fill_row_checksum(
+        &mut self,
+        _: usize,
+        _: usize,
+        _: &[PointGetValue],
+        _: &[i64],
+        _: &mut Chunk,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn fill_virtual_columns(
+        &mut self,
+        _: &[()],
+        _: &[usize],
+        _: &[()],
+        _: &mut Chunk,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn global_index_batch_rows(
+    domain: &astersql_domain::Domain,
+    table: &TableInfo,
+    values: &[i64],
+) -> Vec<[i64; 3]> {
+    let index = table.FindIndexByName("idx_b").unwrap();
+    assert!(index.Global && index.Unique);
+    domain.storage().with_storage(|store| {
+        let snapshot = store.GetSnapshot(store.CurrentVersion("global").unwrap());
+        let mut executor = BatchPointGetExec {
+            runtime: GlobalIndexBatch {
+                table,
+                index,
+                snapshot: snapshot.as_ref(),
+            },
+            table_info: BatchPointGetTableInfo {
+                id: table.ID,
+                partitioned: true,
+                ignored_partition_ids: table.GetPartitionInfo().unwrap().IDsInDDLToIgnore(),
+                ..Default::default()
+            },
+            index_info: Some(BatchPointGetIndexInfo {
+                id: index.ID,
+                global: index.Global,
+                primary: index.Primary,
+            }),
+            handles: Vec::new(),
+            plan_physical_ids: Vec::new(),
+            single_partition_id: 0,
+            partition_names: Vec::new(),
+            index_values: values
+                .iter()
+                .map(|&value| vec![NewIntDatum(value)])
+                .collect(),
+            lock: false,
+            wait_time_ms: 0,
+            initialized: false,
+            values: Vec::new(),
+            cursor: 0,
+            row_decoder: (),
+            keep_order: true,
+            descending: false,
+            columns: Vec::new(),
+            virtual_column_indices: Vec::new(),
+            virtual_column_field_types: Vec::new(),
+        };
+        let fields = table
+            .Columns
+            .iter()
+            .map(|column| column.FieldType.clone())
+            .collect();
+        let mut chunk = NewChunkWithCapacity(fields, values.len());
+        executor.Open(()).unwrap();
+        executor.Next(&mut kv::Context::todo(), &mut chunk).unwrap();
+        executor.Close();
+        (0..chunk.NumRows())
+            .map(|offset| {
+                let row = chunk.GetRow(offset);
+                [row.GetInt64(0), row.GetInt64(1), row.GetInt64(2)]
+            })
+            .collect()
+    })
+}
+
+#[allow(non_snake_case)]
+#[test]
+fn TestTruncatePartitionWithGlobalIndex() {
+    let store = CreateAnalyzeStatsStore();
+    let domain = store.domain();
+    let mut ddl = TestKit::new(store.clone());
+    let mut reader = TestKit::new(store);
+    ddl.MustExec(
+        "create table test_global (a int, b int, c int, \
+         unique index idx_b(b) global, unique index idx_c(c) global) partition by range(a) \
+         (partition p1 values less than (10), partition p2 values less than (20))",
+        vec![],
+    );
+    ddl.MustExec(
+        "insert into test_global values (1,1,1),(2,2,2),(11,3,3),(12,4,4),(15,15,15)",
+        vec![],
+    );
+    let original = real_table(&reader, "test_global");
+    let old_partition = original.GetPartitionInfo().unwrap().Definitions[1].clone();
+    let install_state = |state, new_partition_id| {
+        domain
+            .ddl_update_postgresql_relation("test", original.ID, |table| {
+                let partition = table.Partition.as_mut().unwrap();
+                partition.DDLAction = ActionTruncateTablePartition;
+                partition.DDLState = state;
+                partition.NewPartitionIDs = vec![new_partition_id];
+                partition.DroppingDefinitions = vec![old_partition.clone()];
+                Ok(())
+            })
+            .unwrap();
+    };
+    // Supply the published schema versions explicitly around Rust's synchronous DDL.
+    install_state(StateWriteOnly, old_partition.ID + 1);
+    let table = real_table(&reader, "test_global");
+    assert_eq!(
+        global_index_batch_rows(&domain, &table, &[1, 15]),
+        vec![[1, 1, 1], [15, 15, 15]]
+    );
+    reader
+        .MustQuery("select * from test_global where b = 15", vec![])
+        .Check(astersql_testkit::Rows(&["15 15 15"]));
+    assert_eq!(
+        global_index_batch_rows(&domain, &table, &[15]),
+        vec![[15, 15, 15]]
+    );
+    reader
+        .MustQuery("select count(*) from test_global", vec![])
+        .Check(astersql_testkit::Rows(&["5"]));
+    reader.MustExec("insert into test_global values (5,5,5)", vec![]);
+
+    ddl.MustExec("alter table test_global truncate partition p2", vec![]);
+    let new_partition_id = real_table(&reader, "test_global")
+        .GetPartitionInfo()
+        .unwrap()
+        .GetPartitionIDByName("p2");
+    assert_ne!(old_partition.ID, new_partition_id);
+    for state in [StateDeleteOnly, StateDeleteReorganization] {
+        install_state(state, new_partition_id);
+        let table = real_table(&reader, "test_global");
+        assert_eq!(
+            global_index_batch_rows(&domain, &table, &[1, 15]),
+            vec![[1, 1, 1]]
+        );
+        assert!(global_index_batch_rows(&domain, &table, &[15]).is_empty());
+        reader
+            .MustQuery("select * from test_global where b = 15", vec![])
+            .Check(astersql_testkit::Rows(&[]));
+    }
+
+    // Model deletion of the obsolete unique entries before a replacement insert.
+    let table = real_table(&reader, "test_global");
+    domain.storage().with_storage(|store| {
+        let mut txn = store.Begin(&[]).unwrap();
+        let snapshot = store.GetSnapshot(store.CurrentVersion("global").unwrap());
+        for name in ["idx_b", "idx_c"] {
+            let index = table.FindIndexByName(name).unwrap();
+            let runtime = GlobalIndexBatch {
+                table: &table,
+                index,
+                snapshot: snapshot.as_ref(),
+            };
+            let key = runtime.index_key(vec![NewIntDatum(15)]).unwrap();
+            let old = snapshot
+                .Get(&kv::Context::todo(), kv::Key(key.clone()), &[])
+                .unwrap();
+            assert_eq!(
+                runtime.global_index_partition_id(&old.Value).unwrap(),
+                old_partition.ID
+            );
+            txn.Delete(kv::Key(key)).unwrap();
+        }
+        txn.Commit(&kv::Context::todo()).unwrap();
+    });
+    reader.MustExec("insert into test_global values (15,15,15)", vec![]);
+    assert_eq!(
+        global_index_batch_rows(&domain, &table, &[15]),
+        vec![[15, 15, 15]]
+    );
+}
+
+#[allow(non_snake_case)]
+#[test]
+fn TestGlobalIndexReaderInDropPartition() {
+    let store = CreateAnalyzeStatsStore();
+    let domain = store.domain();
+    let mut ddl = TestKit::new(store.clone());
+    let reader = TestKit::new(store);
+    for sql in [
+        "create table test_global(a int, b int, c int, unique index idx_b(b) global) \
+         partition by range(a) \
+         (partition p1 values less than (10), partition p2 values less than (20), \
+          partition p3 values less than (30))",
+        "insert into test_global values (1,1,1),(8,8,8),(11,11,11),(12,12,12)",
+    ] {
+        ddl.MustExec(sql, vec![]);
+    }
+    let original = real_table(&reader, "test_global");
+    let dropping = original.GetPartitionInfo().unwrap().Definitions[0].clone();
+    assert_eq!(
+        global_index_batch_rows(&domain, &original, &[1, 11]),
+        vec![[1, 1, 1], [11, 11, 11]]
+    );
+    ddl.MustExec("alter table test_global drop partition p1", vec![]);
+    domain
+        .ddl_update_postgresql_relation("test", original.ID, |table| {
+            let partition = table.Partition.as_mut().unwrap();
+            partition.DDLAction = ActionDropTablePartition;
+            partition.DDLState = StateDeleteOnly;
+            partition.DroppingDefinitions = vec![dropping];
+            Ok(())
+        })
+        .unwrap();
+    let table = real_table(&reader, "test_global");
+    assert_eq!(
+        global_index_batch_rows(&domain, &table, &[1, 11]),
+        vec![[11, 11, 11]]
+    );
 }
 
 /// Exchange Partition（交换分区与普通表）保留双方物理身份与自增/分片位。
