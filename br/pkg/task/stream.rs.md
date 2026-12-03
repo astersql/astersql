@@ -19,6 +19,7 @@
 - `StreamConfig` 组合公共 `Config` 与任务名、起止 TSO、safepoint TTL、truncate/status/advancer 参数。`DefaultStreamConfig` 会注册旗标后尝试解析默认值，但公共解析要求非空 `task-name`，该辅助函数忽略解析错误，因此返回值主要是默认结构而不是一个可直接执行的任务。
 - `StreamMgr` 目前只持有 `StreamConfig`、`Arc<dyn Storage>` 和 `closed` 标记。`checkLock` 恒为 `Ok(true)`，`setLock` 为空操作，`buildObserveRanges` 返回一个默认 range；只有 `adjustAndCheckStartTS` 的非零校验是真实约束。
 - `RunStreamCommand` 是普通 stream 子命令总入口；`RunStreamStart/Stop/Pause/Resume/Status/Truncate/Metadata/Advancer` 是叶子入口。`RunStreamRestore` 不经过该 match，而是由恢复命令链单独调用。
+- `check_restore_changefeeds` 在启用 `CheckRequirements` 时连接目标元数据服务，`check_incompatible_changefeed` 调用 CDC 兼容性查询并生成 BR 恢复错误。
 - `BackupLogInfo` 保存 `logMinTS`、`logMaxTS` 与源集群 `clusterID`。`getLogInfoFromStorage`、`getGlobalCheckpointFromStorage`、`getCheckpointFromResumeState` 和 `getMaxRecoverableCheckpointFromStorage` 共同解释存储状态。
 - `LogRestoreConfig`、`PiTRTaskInfo`、`RestoreTiKVConfigControl` 是恢复期状态。后者注入 SQL session factory、registry、连接管理器、HTTP client、log client 工厂、checkpoint metadata manager 和 TiFlash 项，避免在任务层凭空构造这些跨 crate 资源。
 - `RestoreSQLSessionFactory` 是 SQL/domain 传输边界；`DisableGC` 与 `KeepRocksDBMaxBackgroundJobsLow` 返回可恢复旧值的闭包。`RestoreLogClientGuard` 的 `Drop` 调用 `LogClient::Close`。
@@ -40,7 +41,7 @@
 
 日志范围计算流程是：解析 `MetaFile` 为 `BackupMeta`；若 `EndVersion > 0` 则拒绝全量备份目录；以 `max(StartVersion, truncateTS)` 为下界；若当前或兼容路径存在 resume state，则其 `LastCheckpoint` 优先，否则遍历 global checkpoint 前缀下所有 `.ts` 文件取最大值；最后令上界至少等于下界。
 
-PiTR 主链从 `RunStreamRestore` 开始：调整 stream restore 配置并创建公共 manager，然后进入 `restoreStream`。`prepareStreamRestore` 当前使用空 `MemStorage`，读取失败时回退到虚拟范围 `1..=100`，并在未指定 `RestoreTS` 时取 100；随后 `restoreStreamWithTiKVConfigControl` 处理真实控制面。该函数先通过 `ProcessTiKVConfigs` 调整并发，再创建受 `RestoreLogClientGuard` 管理的 client；在 registry 的 ID 屏障后关闭 GC、降低 background jobs；启用 checkpoint 时加载或创建元数据并回填旧配置及快照大小；执行恢复闭包后，根据 `RestorePhase` 与 checkpoint 是否已持久化决定保留低配置供重试，还是通过 `GlobalOperationAfterSetResettingStatus` 恢复旧值。
+PiTR 主链从 `RunStreamRestore` 开始：调整 stream restore 配置并创建公共 manager，然后进入 `restoreStream`。`prepareStreamRestore` 当前使用空 `MemStorage`，读取失败时回退到虚拟范围 `1..=100`，并在未指定 `RestoreTS` 时取 100。目标时间戳确定后，先检查 TiCDC 兼容性，再由 `restoreStreamWithTiKVConfigControl` 处理真实控制面。该函数先通过 `ProcessTiKVConfigs` 调整并发，再创建受 `RestoreLogClientGuard` 管理的 client；在 registry 的 ID 屏障后关闭 GC、降低 background jobs；启用 checkpoint 时加载或创建元数据并回填旧配置及快照大小；执行恢复闭包后，根据 `RestorePhase` 与 checkpoint 是否已持久化决定保留低配置供重试，还是通过 `GlobalOperationAfterSetResettingStatus` 恢复旧值。
 
 ## 数据与状态
 
@@ -62,10 +63,13 @@ PiTR 主链从 `RunStreamRestore` 开始：调整 stream restore 配置并创建
 
 外部存储通过 `Arc<dyn Storage>` 共享；SQL session、registry、manager、HTTP client、metadata manager 和 client 工厂通过 `RestoreTiKVConfigControl` 注入。这个依赖方向让测试可以替换控制面，但也意味着 `restoreStream` 在没有 `TiKVConfigControl` 时会明确失败。
 
+`restore::RunRestore` 将 point 命令交给 `RunStreamRestore`，快照分支也调用同一个 CDC 检查。检查通过 `common::dialEtcdWithCfg` 解析 PD 地址、TLS 和 keyspace，再用 `RestoreCdcKv` 将元数据读取接到 `astersql-util-cdcutil`。
+
 ## 错误处理与边界
 
 - 旗标读取、存储构造、文件读写、JSON 解析、SQL 配置与 registry 操作普遍使用 `Result` 和 `?` 向上传播；无任务名、无 start TS、无 PD、无 until TS、恢复范围越界分别返回带 `ErrInvalidArgument` 的错误。
 - `checkLogRange` 接受边界相等和单点区间，拒绝 `restoreFrom < logMin`、`restoreFrom > restoreTo` 或 `restoreTo > logMax`。
+- CDC 查询失败直接结束恢复。存在冲突时，错误逐个列出 changefeed 路径、有效 checkpointTS 和 restoreTS，说明可以推进 checkpoint 或移除冲突 changefeed，以及仅暂停无法解除冲突。
 - `getLogInfoFromStorage` 的 `checkRequirements` 当前未使用，不执行 Go 的 backup meta 兼容性检查；`getFullBackupTS` 同样只解析 JSON，未实现解密与版本兼容校验。这是兼容性缺口，不应被文档描述为已支持。
 - `prepareStreamRestore` 使用 `unwrap_or` 吞掉空内存存储的所有元数据错误并代入 `1..=100`，会掩盖真实存储错误；这是当前桩行为，不是生产级错误策略。
 - `cleanUpWithRetErr` 只保留首个错误，而 Go 用 `multierr.Combine` 合并清理错误；`restoreStreamWithTiKVConfigControl` 则特意复现 Go 命名返回值 defer 的效果：最终全局配置恢复结果可能覆盖先前 operation/metadata 错误。
@@ -80,6 +84,8 @@ jobs 恢复闭包现在是可选值。checkpoint 的 persisted/restorable 决策
 
 真实恢复控制面使用多层生命周期保护：`Arc` 共享存储与注入对象；`RestoreLogClientGuard::Drop` 保证在正常、恢复失败和配置建立失败路径上关闭已创建的 log client；进度对象在 `restoreStreamBody` 调用恢复后显式 `Close`。`Registry::OperationAfterWaitIDs` 先等待注册 ID 屏障再修改集群配置，`GlobalOperationAfterSetResettingStatus` 在恢复配置时建立全局 resetting 状态，避免多个恢复任务无协调地改写全局参数。
 
+CDC 检查同步等待元数据读取，检查结束后释放临时 etcd client。PiTR 从 `restoreStream` 返回后关闭 manager，成功时设置任务成功状态。
+
 checkpoint 模式下，失败或 `RestorePhase == 1` 时保留 GC/background-jobs 调整是刻意的重试语义；其余路径恢复旧值。测试中的 mutex/原子计数验证了 SQL 状态变化与 client 恰好关闭一次，但本文件本身不创建线程、异步任务或 channel。`AdvancerCommandConfig` 虽描述周期，`runOwnershipCycle` 当前不启动循环。
 
 ## 与 Go 版本的对应关系
@@ -88,6 +94,7 @@ checkpoint 模式下，失败或 `RestorePhase == 1` 时保留 GC/background-job
 
 - Go `streamMgr` 创建 etcd、PD、streamhelper 客户端并管理锁、safepoint、schema 与 observe range；Rust `StreamMgr` 是存储加状态位的桩。
 - Go 的 start/stop/pause/resume/status/truncate/advancer 会修改真实任务、PD 与对象存储；Rust 除元数据读取、truncate safepoint 写入和基础校验外，大部分只设置成功状态。
+- CDC 冲突检查沿用 Go 提交 `cfd43662b0f94ca6f5c59e093686e19ad4291701` 的错误文本和阈值。Snapshot 使用备份结束 TS，PiTR 使用目标 TS。
 - Go `restoreStream` 包含完整的日志迭代、ID map、schema reload、scheduler pause、导入与统计；Rust 的 `restoreStreamBody` 目前只委托 `RestoreLifecycle::RestoreCompactedSST`，而准备阶段还使用虚拟 `MemStorage` 范围。
 - Go 从 protobuf 解析并检查/解密 backup meta；Rust 当前使用 JSON stubs。Go 只读取当前 resume state 路径；Rust额外兼容早期端口的 legacy 路径。
 - Go `isCurrentIdMapSaved` 判断精确阶段相等，Rust使用 `>=`；Go 的清理合并错误，Rust只保留首错。后续对齐时应先确认这些差异是否有意，不能机械复制。
@@ -99,4 +106,4 @@ checkpoint 模式下，失败或 `RestorePhase == 1` 时保留 GC/background-job
 - 扩展 PiTR 恢复时，应沿 `RunStreamRestore -> restoreStream -> restoreStreamWithTiKVConfigControl -> restoreStreamBody` 接入；配置调整必须在 checkpoint 元数据持久化、重试保留和最终恢复之间保持现有顺序，并继续用 guard 保证 client 关闭。
 - 修改 scheduler pause 范围时，应同时审查 `buildKeyRangesFromSchemasReplace`、`isValidSnapshotRange`、`verifyContiguousIDs` 与 Go 的 `LogRestoreConfig.tableMappingManager/metadata` 取值逻辑。`maxID + 1` 还需防止 `i64::MAX` 溢出，当前代码未处理。
 - 新增跨 crate 依赖前先确认 `br/pkg/task/Cargo.toml` 的 arm64 限制注释；外部 Rust 依赖必须按仓库规则在上游发布 tag，不得本地 patch/vendor。
-- 所有 Rust 行为修复都应保留文件顶部两段版权，并在同目录独立测试文件增加回归；完成后按仓库要求先 `cargo fmt --all`，但本次纯文档任务不运行 Cargo。
+- Rust 行为修复应保留文件顶部两段版权，在同目录独立测试文件增加回归，并按仓库要求执行 `cargo fmt --all`。

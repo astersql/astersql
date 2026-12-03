@@ -16,6 +16,7 @@ lane = 1
 # arm64 darwin: no kv/domain/kvproto/grpcio. Local traits/stubs + slim BR crates only.
 [dependencies]
 astersql-metaservice = { path = "../../../pkg/metaservice" }
+astersql-util-cdcutil = { path = "../../../pkg/util/cdcutil" }
 astersql-br-pkg-restore = { path = "../restore" }
 astersql-br-pkg-restore-snap-client = { path = "../restore/snap_client" }
 astersql-br-pkg-gc = { path = "../gc" }
@@ -29,6 +30,8 @@ astersql-br-pkg-registry = { path = "../registry" }
 astersql-br-pkg-checkpoint = { path = "../checkpoint" }
 astersql-br-pkg-restore-log-client = { path = "../restore/log_client" }
 astersql-br-pkg-pdutil = { path = "../pdutil" }
+async-trait = "0.1"
+futures = "0.3"
 hex = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

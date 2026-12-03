@@ -26,9 +26,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use astersql_metaservice::NamespacedEtcdClient;
+use astersql_util_cdcutil::{
+    CdcError, GetIncompatibleChangefeedsWithSafeTS, GetOptions, KvClient, KvPair,
+};
+
 use crate::common::{
     Config, DefineCommonFlags, FlagPiTRAddIndexSQLStorage, FlagStreamFullBackupStorage,
-    GetKeepalive, GetStorage, HiddenFlagsForStream, NewMgr,
+    GetKeepalive, GetStorage, HiddenFlagsForStream, NewMgr, dialEtcdWithCfg,
 };
 use crate::restore::{DefineStreamRestoreFlags, IsStreamRestore, RestoreConfig};
 use crate::stubs::backuppb::StreamBackupTaskSecurityConfig;
@@ -446,6 +451,58 @@ pub fn RunStreamTruncate(g: &dyn Glue, cmdName: &str, cfg: &mut StreamConfig) ->
     Ok(())
 }
 
+struct RestoreCdcKv<'a>(&'a NamespacedEtcdClient);
+
+#[async_trait::async_trait]
+impl KvClient for RestoreCdcKv<'_> {
+    async fn get(
+        &self,
+        key: &str,
+        options: GetOptions,
+    ) -> std::result::Result<Vec<KvPair>, CdcError> {
+        let entries = self
+            .0
+            .get(key, options.prefix)
+            .map_err(|error| CdcError::KvRequest(error.to_string()))?;
+        Ok(entries
+            .into_iter()
+            .map(|(key, mut value)| {
+                if options.keys_only {
+                    value.clear();
+                }
+                KvPair { key, value }
+            })
+            .collect())
+    }
+}
+
+pub(crate) fn check_restore_changefeeds(cfg: &Config, restore_ts: u64) -> Result<()> {
+    if !cfg.CheckRequirements {
+        return Ok(());
+    }
+    let client = dialEtcdWithCfg(&astersql_metaservice::Context::default(), cfg)?;
+    check_incompatible_changefeed(restore_ts, &RestoreCdcKv(&client))
+}
+
+pub(crate) fn check_incompatible_changefeed(restore_ts: u64, client: &impl KvClient) -> Result<()> {
+    let names =
+        futures::executor::block_on(GetIncompatibleChangefeedsWithSafeTS(client, restore_ts))
+            .map_err(|error| Error::new(error.to_string()))?;
+    if names.Empty() {
+        return Ok(());
+    }
+    Err(Error::new(format!(
+        concat!(
+            "cannot restore: {}",
+            "restoreTS is BackupTS for snapshot restore or the target timestamp for PITR. ",
+            "The effective checkpointTS is the maximum of the changefeed checkpoint-ts and start-ts. ",
+            "Please advance the changefeed checkpoint to at least restoreTS, or remove the incompatible changefeed(s) before retrying restore; ",
+            "pausing a changefeed alone does not resolve the timestamp conflict"
+        ),
+        names.MessageToUser()
+    )))
+}
+
 /// PiTR 流式恢复入口：调整 restore 配置、建 Mgr、执行 restoreStream。
 /// 对应 Go `RunStreamRestore`；支持 "Point Restore" 显式点名。
 pub fn RunStreamRestore(g: &dyn Glue, cmdName: &str, cfg: &mut RestoreConfig) -> Result<()> {
@@ -465,10 +522,12 @@ pub fn RunStreamRestore(g: &dyn Glue, cmdName: &str, cfg: &mut RestoreConfig) ->
         true,
         crate::stubs::NormalVersionChecker,
     )?;
-    restoreStream(g, cfg)?;
-    SetSuccessStatus(true);
+    let result = restoreStream(g, cfg);
+    if result.is_ok() {
+        SetSuccessStatus(true);
+    }
     mgr.Close();
-    Ok(())
+    result
 }
 
 /// 日志恢复专用配置包装，含预分配表 ID 区间。
@@ -927,6 +986,7 @@ pub fn KeepRocksDBMaxBackgroundJobsLow(
 
 pub fn restoreStream(g: &dyn Glue, cfg: &mut RestoreConfig) -> Result<()> {
     prepareStreamRestore(cfg)?;
+    check_restore_changefeeds(&cfg.Config, cfg.RestoreTS)?;
     let control = cfg
         .TiKVConfigControl
         .clone()

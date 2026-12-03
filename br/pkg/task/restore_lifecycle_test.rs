@@ -119,6 +119,7 @@ fn verify_entry(kind: RestoreKind) {
                 RestoreKind::Snapshot => {
                     let mut cfg = crate::restore::RestoreConfig::default();
                     cfg.Config = config;
+                    cfg.Config.CheckRequirements = false;
                     cfg.RestoreCommonConfig.Online = online;
                     cfg.RestoreStorage = Some(storage);
                     crate::restore::RunRestore(&glue, crate::restore::FullRestoreCmd, &mut cfg)

@@ -10,7 +10,7 @@
 2. 用 `EtcdHttpClient` 提供一个具体的 etcd v3 JSON gateway 适配器，处理 range 请求、前缀上界和 base64 编解码。
 3. 从 `/tidb/cdc/` 前缀扫描中识别 TiCDC ≤ v6.1 的旧路径和 ≥ v6.2 的 cluster/namespace 路径，并忽略元数据、迁移备份键及不合法 cluster 名称。
 4. 读取 changefeed info/status，计算 `max(checkpoint-ts, start-ts)` 作为有效进度；finished、已删除或未知状态使用哨兵值排除。
-5. 将命中的 changefeed 按 `cluster/namespace` 聚合为 `CDCNameSet`，供上层判空及生成用户提示。
+5. 将命中的 changefeed 按 `cluster/namespace` 聚合为 `CDCNameSet`，恢复查询同时保存每个冲突的时间戳比较。
 
 这些职责分别落在 `CheckCDCClient::load_changefeeds`、`checkpoint_ts_for`、`get_incompatible`、`CDCNameSet` 及两个公开查询函数中。
 
@@ -38,7 +38,7 @@
 3. 切分前缀为空时识别为旧版键；否则必须以 `/` 开头、包含 `cluster/namespace` 两段，且 cluster 满足 `CLUSTER_NAME_RE`。缺 namespace 的 `__backup__`/cluster-only 键以及其他噪声被跳过。
 4. 对每个候选调用 `checkpoint_ts_for`。info 键已在扫描后删除时返回 `INVALID_TS`；JSON 中 state 为 `finished` 也返回该哨兵。`failed`、`running`、`warning`、`normal`、`stopped`、`error` 会继续读取 status，并取 status checkpoint 与 info start-ts 的较大值。未知状态记录 warning 后忽略。
 5. 有效 checkpoint 仅在 `checkpoint < safe_ts` 时加入 `CDCNameSet`，等于 safe-ts 不算不兼容。
-6. `GetRunningChangefeeds` 传入最大 `u64`，因此所有普通有效时间戳都会入选，而哨兵值本身不会入选；`GetIncompatibleChangefeedsWithSafeTS` 则执行实际安全时间边界筛选。
+6. `GetRunningChangefeeds` 传入最大 `u64`，普通有效时间戳入选，哨兵值排除，消息使用通用 changefeed 列表。使用实际恢复阈值时，`MessageToUser` 用分号拼接各项比较，包含 changefeed 路径、有效 checkpointTS 和 restoreTS。
 
 真实 HTTP 适配器的 `get` 另有一条下游流程：将 key 和可选 `range_end` 做 base64 编码，POST 到 `/v3/kv/range`，检查 HTTP 状态并解析 JSON；keys-only 请求无论响应 value 内容如何都输出空 value，否则再做 base64 解码。
 
@@ -46,7 +46,7 @@
 
 文件自身不保存跨调用的可变业务状态。`CheckCDCClient` 只借用一个 `KvClient`；每次查询新建 `Vec<Changefeed>` 与 `CDCNameSet`。`CDCNameSet` 内部是 `HashMap<String, Vec<String>>`：新版键以规范化的 `cluster/namespace` 为桶名，旧版统一使用 `<nil>`。
 
-`MessageToUser` 直接迭代 `HashMap`，因此多个 namespace 的展示顺序不保证稳定；每个桶内的 changefeed 顺序来自 KV 客户端返回顺序。用于断言/工具消费的 `changefeed_names` 会展平后排序，结果稳定。解析键和 JSON 时使用拥有所有权的 `String`/`Vec<u8>`；非 UTF-8 路径片段通过 `String::from_utf8_lossy` 替换非法字节，而不是报错。
+恢复冲突详情按 KV 扫描顺序存入 `CDCNameSet`，旧版路径显示为 `<nil>/<id>`。通用消息迭代 `HashMap`，因此多个 namespace 的展示顺序不保证稳定；每个桶内的 changefeed 顺序来自 KV 客户端返回顺序。`changefeed_names` 会展平后排序。解析键和 JSON 时使用拥有所有权的 `String`/`Vec<u8>`，非 UTF-8 路径片段通过 `String::from_utf8_lossy` 替换非法字节。
 
 状态判断的重要不变量是：有效进度不得早于 `start-ts`，所以必须取 `max(status checkpoint, info start)`；status 缺失或 value 为空视为 checkpoint 0，但仍可能由 start-ts 抬高。info 缺失则认为 changefeed 已删除，不再阻塞上层操作。
 
@@ -54,9 +54,9 @@
 
 下游依赖由 `pkg/util/cdcutil/Cargo.toml` 直接声明：`async-trait` 支持异步 trait，`reqwest`（rustls + JSON）访问 etcd gateway，`base64` 编解码 gateway 字段，`serde`/`serde_json` 处理请求响应和 TiCDC JSON，`regex` 校验 cluster 名，`path-clean` 对齐 Go `path.Join` 的路径清理，`thiserror` 建立错误链，`log` 输出忽略与命中信息。`tokio` 只在 dev-dependencies 中供独立异步测试使用。
 
-RustCodeGraph 对目标文件列出 54 个符号，并把 `lightning/pkg/importer/stubs.rs` 标为使用者。该文件中 `etcd::Client` 将 `astersql_metaservice::NamespacedEtcdClient::get` 适配成 `KvClient::get`，把底层错误转成 `CdcError::KvRequest`；`streamhelper::GetCDCPiTRStatus` 再同步等待 `GetRunningChangefeeds`，以 `!names.Empty()` 汇报是否存在 CDC 任务。`lightning/pkg/importer/Cargo.toml` 通过路径依赖接入本 crate。
+`lightning/pkg/importer/stubs.rs` 的 `etcd::Client` 将 `astersql_metaservice::NamespacedEtcdClient::get` 适配成 `KvClient::get`，把底层错误转成 `CdcError::KvRequest`；`streamhelper::GetCDCPiTRStatus` 同步等待 `GetRunningChangefeeds`，以 `!names.Empty()` 汇报是否存在 CDC 任务。`lightning/pkg/importer/Cargo.toml` 通过路径依赖接入本 crate。
 
-Go 上游调用显示两类用途：`pkg/executor/importer/precheck.go` 和 `lightning/pkg/importer/precheck_impl.go` 使用 `GetRunningChangefeeds` 阻止与 CDC/PiTR 冲突的导入；`br/pkg/task/stream.go::checkIncompatibleChangefeed` 使用 `GetIncompatibleChangefeedsWithSafeTS`，在流恢复前要求移除 checkpoint 落后于 backup TS 的 changefeed。后者是 Rust API 的语义依据，但不是当前已发现的 Rust 生产调用边。
+Go 的导入预检查使用 `GetRunningChangefeeds`。Go 和 Rust 的 BR 恢复入口都使用 `GetIncompatibleChangefeedsWithSafeTS` 检查落后于恢复阈值的 changefeed。Rust 的 `br/pkg/task/stream.rs` 通过 keyspace 对应的元数据客户端执行读取，快照使用备份结束 TS，PiTR 使用目标 TS。
 
 ## 错误处理与边界
 
@@ -81,9 +81,9 @@ Go 上游调用显示两类用途：`pkg/executor/importer/precheck.go` 和 `lig
 - Go 直接依赖 `clientv3.Client` 和 `context.Context`；Rust 抽出通用 `KvClient`，并额外提供 `EtcdHttpClient` JSON-gateway 实现。Rust API 没有显式 context 参数。
 - Go 遇到非法 `keyVersion` 会 panic；Rust 的 `KeyVersion` 是私有封闭 enum，`info_key`/`status_key` 的 match 穷尽，无非法变体分支。
 - Go 的原始字节转字符串直接保留字节语义；Rust 对路径片段使用 lossy UTF-8 转换。
-- Go 测试以 `ElementsMatch` 忽略输出顺序；Rust 的 `changefeed_names` 显式排序。面向用户的 `MessageToUser` 两侧都受 map 迭代顺序影响，格式保持 `found CDC changefeed(s): ...` 约定。
+- Go 测试以 `ElementsMatch` 忽略输出顺序；Rust 的 `changefeed_names` 显式排序。两侧的通用 changefeed 列表受 map 迭代顺序影响，恢复冲突详情保持扫描顺序。
 - Rust 增加 `migration_aster_unit_test.rs`，覆盖混合键版本、未知状态、JSON 上下文错误和真实 KV 错误文本；这些是迁移回归证据，不改变 Go 语义。
-- Go 的 `GetIncompatibleChangefeedsWithSafeTS` 已接入 BR `checkIncompatibleChangefeed`；当前 Rust 仓库没有找到等价生产调用，应视为尚未完成的上层接线，而非本文件缺少过滤实现。
+- Go 提交 `cfd43662b0f94ca6f5c59e093686e19ad4291701` 增加的恢复冲突比较文本由 `MessageToUser` 生成，BR 在上层补充阈值含义和恢复建议。
 
 ## 扩展指南
 

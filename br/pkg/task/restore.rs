@@ -1281,6 +1281,11 @@ pub fn tweakLocalConfForRestore() -> impl FnOnce() {
 /// 函数：解释见实现内注释；行为对齐同名 Go 逻辑。
 pub fn RunRestore(g: &dyn Glue, cmdName: &str, cfg: &mut RestoreConfig) -> Result<()> {
     cfg.Adjust();
+    if IsStreamRestore(cmdName) {
+        let result = crate::stream::RunStreamRestore(g, cmdName, cfg);
+        cfg.CloseCheckpointMetaManager();
+        return result;
+    }
     Summary(cmdName);
     let _ = restoreOperationCommandName(cmdName);
     let mgr = NewMgr(
@@ -1305,6 +1310,7 @@ pub fn RunRestore(g: &dyn Glue, cmdName: &str, cfg: &mut RestoreConfig) -> Resul
                 "cannot do transactional restore from raw/txn kv data",
             ));
         }
+        crate::stream::check_restore_changefeeds(&cfg.Config, backupMeta.EndVersion)?;
         let archive = crate::stubs::ArchiveSize(&backupMeta.Files);
         cfg.snapshotRestoreDataSize = archive;
         g.Record(crate::stubs::RestoreDataSize, archive);

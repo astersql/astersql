@@ -594,6 +594,7 @@ fn go_rust_public_contract_matches() {
     let mut rcfg = RestoreConfig::default();
     rcfg.Config.PD = vec!["127.0.0.1:2379".into()];
     rcfg.Config.Storage = "local:///tmp".into();
+    rcfg.Config.CheckRequirements = false;
     let restore_storage = MemStorage::new();
     restore_storage.put(
         MetaFile,

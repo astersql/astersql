@@ -834,6 +834,7 @@ fn test_restore_records_snapshot_archive_size_for_compacted_ssts() {
     };
     cfg.Config.PD = vec!["127.0.0.1:2379".into()];
     cfg.Config.Storage = "local:///task40-snapshot".into();
+    cfg.Config.CheckRequirements = false;
     let glue = crate::stubs::MemGlue::default();
     RunRestore(
         &crate::restore_lifecycle_test::fixture_glue(&glue),

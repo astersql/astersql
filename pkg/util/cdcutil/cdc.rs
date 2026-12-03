@@ -378,7 +378,7 @@ impl<C: KvClient> CheckCDCClient<'_, C> {
                     checkpoint,
                     safe_ts
                 );
-                names.save(cf);
+                names.save(cf, checkpoint, safe_ts);
             }
         }
         Ok(names)
@@ -405,15 +405,22 @@ struct ChangefeedStatusView {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct CDCNameSet {
     changefeeds: HashMap<String, Vec<String>>,
+    incompatibilities: Vec<String>,
 }
 
 impl CDCNameSet {
     /// 将单个 changefeed 归入对应命名空间桶；旧版命名空间记为 `<nil>`。
-    fn save(&mut self, cf: Changefeed) {
+    fn save(&mut self, cf: Changefeed, checkpoint: u64, safe_ts: u64) {
         let namespace = match cf.key_version {
             KeyVersion::Legacy => "<nil>".to_owned(),
             KeyVersion::Namespaced => join_path(&[&cf.cluster, &cf.namespace]),
         };
+        if safe_ts != INVALID_TS {
+            let name = join_path(&[&namespace, &cf.id]);
+            self.incompatibilities.push(format!(
+                "{name}: effective checkpointTS={checkpoint} < restoreTS={safe_ts}"
+            ));
+        }
         self.changefeeds.entry(namespace).or_default().push(cf.id);
     }
 
@@ -426,6 +433,12 @@ impl CDCNameSet {
     /// Converts the set to the user-facing form used by the Go implementation.
     /// 转为与 Go 一致的面向用户提示文案。
     pub fn MessageToUser(&self) -> String {
+        if !self.incompatibilities.is_empty() {
+            return format!(
+                "found incompatible TiCDC changefeed(s) with effective checkpointTS < restoreTS: {}. ",
+                self.incompatibilities.join("; ")
+            );
+        }
         let mut message = String::from("found CDC changefeed(s): ");
         for (cluster_id, changefeed_ids) in &self.changefeeds {
             let _ = write!(

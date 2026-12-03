@@ -130,6 +130,9 @@ async fn testGetConflictChangefeeds(cli: &TestEtcdClient) {
     put_changefeed(cli, "not-skipped", "failed", 1, 41).await;
     put_lame_changefeed(cli, "nost-ok", "normal", 43).await;
     put_lame_changefeed(cli, "nost-fail", "normal", 41).await;
+    put_changefeed(cli, "equal", "normal", 1, 42).await;
+    put_changefeed(cli, "start-ahead", "normal", 43, 1).await;
+    put_changefeed(cli, "paused", "stopped", 1, 41).await;
 
     let names = GetIncompatibleChangefeedsWithSafeTS(cli, 42).await.unwrap();
     assert_eq!(
@@ -137,9 +140,36 @@ async fn testGetConflictChangefeeds(cli: &TestEtcdClient) {
         vec![
             "default/default/nost-fail",
             "default/default/not-skipped",
+            "default/default/paused",
             "default/default/st-fail",
         ]
     );
+    let message = names.MessageToUser();
+    assert!(
+        message.contains("effective checkpointTS < restoreTS"),
+        "{message}"
+    );
+    for name in ["not-skipped", "nost-fail", "st-fail", "paused"] {
+        assert!(
+            message.contains(&format!(
+                "default/default/{name}: effective checkpointTS=41 < restoreTS=42"
+            )),
+            "{message}"
+        );
+    }
+    for name in ["equal", "start-ahead", "skipped", "st-ok", "nost-ok"] {
+        assert!(
+            !message.contains(&format!("default/default/{name}:")),
+            "{message}"
+        );
+    }
+
+    let running = GetRunningChangefeeds(cli).await.unwrap().MessageToUser();
+    assert!(
+        running.starts_with("found CDC changefeed(s): "),
+        "{running}"
+    );
+    assert!(!running.contains("restoreTS"), "{running}");
 
     let names = GetIncompatibleChangefeedsWithSafeTS(cli, 40).await.unwrap();
     assert!(names.TESTGetChangefeedNames().is_empty());
@@ -148,12 +178,20 @@ async fn testGetConflictChangefeeds(cli: &TestEtcdClient) {
     assert_eq!(
         names.TESTGetChangefeedNames(),
         vec![
+            "default/default/equal",
             "default/default/nost-fail",
             "default/default/nost-ok",
             "default/default/not-skipped",
+            "default/default/paused",
             "default/default/st-fail",
             "default/default/st-ok",
+            "default/default/start-ahead",
         ]
+    );
+    assert!(
+        names
+            .MessageToUser()
+            .contains("default/default/start-ahead: effective checkpointTS=43 < restoreTS=48")
     );
 }
 
@@ -221,6 +259,12 @@ async fn testGetCDCChangefeedNameSet(cli: &TestEtcdClient) {
     let names = GetRunningChangefeeds(cli).await.unwrap();
     assert!(!names.Empty());
     assert_eq!(names.TESTGetChangefeedNames(), vec!["<nil>/test"]);
+    let incompatible = GetIncompatibleChangefeedsWithSafeTS(cli, 42).await.unwrap();
+    assert!(
+        incompatible
+            .MessageToUser()
+            .contains("<nil>/test: effective checkpointTS=0 < restoreTS=42")
+    );
 
     cli.delete_prefix("/tidb/cdc/").await;
 
@@ -243,7 +287,7 @@ async fn testGetCDCChangefeedNameSet(cli: &TestEtcdClient) {
 
 /// 总入口：依次跑名称集合与冲突筛选场景。
 #[tokio::test]
-async fn TestCDCCheckWithEmbedEtcd() {
+async fn test_get_incompatible_commit_cfd4366() {
     let cli = TestEtcdClient::default();
 
     testGetCDCChangefeedNameSet(&cli).await;

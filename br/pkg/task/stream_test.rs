@@ -41,6 +41,55 @@ use crate::stubs::{
 };
 use astersql_br_pkg_utils_consts::{DefaultCF, WriteCF};
 
+#[test]
+fn test_check_incompatible_changefeed_commit_cfd4366() {
+    use astersql_util_cdcutil::{CdcError, GetOptions, KvClient, KvPair};
+
+    struct ChangefeedKv(bool);
+
+    #[async_trait::async_trait]
+    impl KvClient for ChangefeedKv {
+        async fn get(
+            &self,
+            key: &str,
+            options: GetOptions,
+        ) -> std::result::Result<Vec<KvPair>, CdcError> {
+            const INFO: &str = "/tidb/cdc/default/default/changefeed/info/paused";
+            const STATUS: &str = "/tidb/cdc/default/default/changefeed/status/paused";
+            if self.0 {
+                return Err(CdcError::KvRequest("metadata unavailable".into()));
+            }
+            let (key, value) = match key {
+                "/tidb/cdc/" if options.prefix && options.keys_only => (INFO, ""),
+                INFO => (INFO, r#"{"state":"stopped","start-ts":41}"#),
+                STATUS => (STATUS, r#"{"checkpoint-ts":1}"#),
+                _ => panic!("unexpected CDC metadata request: {key}"),
+            };
+            Ok(vec![KvPair {
+                key: key.as_bytes().to_vec(),
+                value: value.as_bytes().to_vec(),
+            }])
+        }
+    }
+
+    assert_eq!(
+        check_incompatible_changefeed(42, &ChangefeedKv(false))
+            .unwrap_err()
+            .to_string(),
+        concat!(
+            "cannot restore: found incompatible TiCDC changefeed(s) with effective checkpointTS < restoreTS: ",
+            "default/default/paused: effective checkpointTS=41 < restoreTS=42. ",
+            "restoreTS is BackupTS for snapshot restore or the target timestamp for PITR. ",
+            "The effective checkpointTS is the maximum of the changefeed checkpoint-ts and start-ts. ",
+            "Please advance the changefeed checkpoint to at least restoreTS, or remove the incompatible changefeed(s) before retrying restore; ",
+            "pausing a changefeed alone does not resolve the timestamp conflict"
+        )
+    );
+    assert!(check_incompatible_changefeed(41, &ChangefeedKv(false)).is_ok());
+    let err = check_incompatible_changefeed(42, &ChangefeedKv(true)).unwrap_err();
+    assert!(err.to_string().contains("metadata unavailable"));
+}
+
 // —— 以下测试均不依赖真实 PD/TiKV，仅在 MemStorage 与内存结构上断言 ——
 
 #[test]
@@ -1041,7 +1090,9 @@ fn stream_restore_initializes_target_ts_before_checkpoint_metadata() {
         TiKVConfigControl: Some(Arc::new(control)),
         ..Default::default()
     };
-    restoreStream(&glue, &mut cfg).unwrap();
+    cfg.Config.PD = vec!["pd".into()];
+    cfg.Config.CheckRequirements = false;
+    crate::restore::RunRestore(&glue, crate::restore::PointRestoreCmd, &mut cfg).unwrap();
     let stored = metadata
         .LoadCheckpointMetadata(&astersql_br_pkg_checkpoint::Context::Background())
         .unwrap();

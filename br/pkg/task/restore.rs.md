@@ -11,7 +11,7 @@
 3. 用 `Hash` 对影响恢复兼容性的不可变配置生成 SHA-256 checkpoint 身份；存储 URL 先经 `redact_storage_url` 脱敏，凭据轮换不会改变哈希。
 4. 提供恢复前校验与变换：备份库表存在性、collation 一致性、TiFlash 副本、聚簇索引、磁盘空间、DDL blocklist、预分配 key range。
 5. 根据日志备份表历史调整 PiTR 的恢复表集合，建立 `PiTRIdTracker`，并拒绝只恢复 partition exchange 一侧的歧义操作。
-6. `RunRestore` 执行当前 Rust 已接线的快照恢复主链：调整配置、创建 manager、读取 backup meta、拒绝 raw/txn 元数据、记录归档大小、校验 lifecycle、恢复文件、关闭资源并设置成功状态。
+6. `RunRestore` 执行快照恢复主链，包括读取 backup meta、检查 TiCDC 兼容性、校验 lifecycle 和恢复文件。point 命令进入流恢复。
 
 ## 主要符号
 
@@ -30,7 +30,7 @@
 - `PiTRIdTracker`：分别追踪 DB ID、表 ID 到 DB ID 的多值关系、partition ID、库表名；`AdjustTablesToRestoreAndCreateTableTracker` 是其主要构建者。
 - `PreCheckTableTiFlashReplica`：NextGen 场景无条件移除 TiFlash 副本；普通场景清空 available 状态，存在 recorder 时记录后移除，副本数超过 TiFlash store 数时也移除。
 - `PreCheckTableClusterIndex`：对快照表和 create-table DDL 中的表检查 `IsCommonHandle`，与已存在表不一致时报 restore mode mismatch。
-- `RunRestore` / `RunRestoreAbort`：当前 Rust 的执行入口。前者包含最小快照文件恢复链，后者目前只做配置调整、summary、checkpoint manager 关闭和成功标记，远小于 Go abort 的任务定位与清理流程。
+- `RunRestore` / `RunRestoreAbort`：当前 Rust 的执行入口。前者执行快照文件恢复或分流至 point 恢复，后者做配置调整、summary、checkpoint manager 关闭和成功标记。Go abort 另有任务定位与清理流程。
 
 ## 执行流程
 
@@ -43,8 +43,8 @@
 1. `br/cmd/br/restore.rs::runRestoreCommand` 创建默认 `RestoreConfig`，调用 `ParseFromFlags`；point restore 由 `IsStreamRestore` 判定后追加 `ParseStreamRestoreFlags`。
 2. `ParseFromFlags` 先读恢复专用值和 `RestoreCommonConfig`，按 `skipCommonConfig` 决定是否解析嵌入的通用 `Config`，再验证 split step、phase 与 checkpoint 组合。
 3. CLI 完成 EBS 分流、全局配置和 schema filter 准备后调用 `RunRestore`。
-4. `RunRestore` 调用 `Adjust` 回填未配置默认值，登记 `Summary(cmdName)`，并通过 `NewMgr` 建立管理连接。存储优先使用测试/注入的 `RestoreStorage`，否则调用 `common::GetStorage`。
-5. `ReadBackupMeta` 读取元数据；`IsRawKv` 或 `IsTxnKv` 会立即返回 restore mode mismatch。随后用 `ArchiveSize` 计算并记录 `snapshotRestoreDataSize` 与 glue 指标。
+4. `RunRestore` 回填通用默认值。point 命令进入 `stream::RunStreamRestore`；快照命令登记 summary、创建 manager，并优先使用注入的 `RestoreStorage`，否则调用 `common::GetStorage`。
+5. `ReadBackupMeta` 读取元数据；`IsRawKv` 或 `IsTxnKv` 会立即返回 restore mode mismatch。启用 `CheckRequirements` 时调用 `stream::check_restore_changefeeds`，以 `backupMeta.EndVersion` 为 restoreTS。随后用 `ArchiveSize` 计算并记录 `snapshotRestoreDataSize` 与 glue 指标。
 6. 当前空间检查使用 `EstimateTikvUsage(archive, 3, 3)` 和合成的“需要量 + 1”可用空间，它验证 helper 调用链，但并未像 Go 版本那样查询真实 PD store 与副本配置。
 7. 元数据含文件时，从 glue 获取 snapshot `RestoreLifecycle`，先 `ValidateFiles`。全量且无显式 filter，或增量备份时清空预分配 key ranges；部分快照若没有 key ranges 则报错。
 8. 创建进度对象，把 progress callback 交给 `RestoreFiles`；无论恢复结果如何先 `progress.Close()`，再传播恢复错误。
@@ -83,7 +83,7 @@ RustCodeGraph 对该文件给出的文件级 used-by 是 `br/pkg/task/restore_te
 - `EstimateTikvUsage` 与 `EstimateTiflashUsage` 在 store 数为零时返回零，以避免除零；乘法未做溢出保护，输入来自不可信或极大元数据时应评估 `u64` 溢出风险。
 - `CheckStoreSpace` 把零或负可用量视为 PD invalid response，把不足视为 KV disk full。Rust 参数已是解析后的 `i64` 字节数，不覆盖 Go 版本对 PD 字符串容量的解析错误。
 - `AdjustTablesToRestoreAndCreateTableTracker` 直接索引 `locations[0]`、`locations[1]`，隐含历史记录必须恰有可用 start/end 项；上游构造器必须维护该不变量，否则会 panic。
-- `RunRestore` 在 raw/txn meta、文件验证、缺少 partial key ranges 或恢复文件失败时返回错误；成功状态仅在闭包末尾设置。manager 与 checkpoint manager 的关闭发生在返回前，但 `Close` 接口不返回错误，关闭失败无法向上传播。
+- `RunRestore` 在 raw/txn meta、TiCDC 冲突或查询失败、文件验证、缺少 partial key ranges 或恢复文件失败时返回错误；快照成功状态在闭包末尾设置。manager 与 checkpoint manager 的关闭发生在返回前，但 `Close` 接口不返回错误，关闭失败无法向上传播。
 - `RunRestoreAbort` 当前没有读取 registry、解析 restored TS 或删除暂停任务；不能把“返回成功”解释为已完成 Go 版本的远端 abort 语义。
 
 ## 并发与资源生命周期
@@ -102,7 +102,7 @@ RustCodeGraph 对该文件给出的文件级 used-by 是 `br/pkg/task/restore_te
 - Go `configureRestoreClient` 设置更多 client 行为（no-schema、事务大小、placement、系统表、rewrite mode、collation 等）；Rust trait 目前只有四个 setter。
 - Go `CheckNewCollationEnable` 创建 session、读取下游全局变量并更新 collate 全局状态；Rust 接收两个字符串，只保留比较/兼容决策。
 - Go 空间预检从 PD 获取 store 与副本数据；Rust `RunRestore` 使用合成参数，只有独立估算函数保持公式语义。
-- Go `RunRestore` 包含 etcd 连接、任务冲突/注册、全局配置、snapshot/PiTR 分支、blocklist、checkpoint、真实 client 和后处理；Rust 当前只接线最小 snapshot lifecycle。
+- Go 和 Rust 的 `RunRestore` 都将 point 命令分流至 stream restore，并以备份结束 TS 检查快照恢复的 TiCDC 冲突。Go 的日志备份冲突检查、任务注册、blocklist 等完整编排仍有独立的移植缺口。
 - Go `RunRestoreAbort` 会定位并清理 registry 中的暂停任务；Rust 当前实现是占位式收尾。
 - Rust `tweakLocalConfForRestore` 是 no-op；Go 会临时放宽最大索引长度、索引数和列数，并返回恢复函数。
 
