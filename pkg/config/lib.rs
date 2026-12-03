@@ -77,6 +77,9 @@ mod config_util_test;
 #[path = "const_3_aster_unit_test.rs"]
 mod const_3_aster_unit_test;
 #[cfg(test)]
+#[path = "diagnosticmode/mode_server_test.rs"]
+mod diagnostic_mode_server_test;
+#[cfg(test)]
 #[path = "diagnosticmode_test.rs"]
 mod diagnosticmode_test;
 #[cfg(test)]
