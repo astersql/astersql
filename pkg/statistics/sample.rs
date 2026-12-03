@@ -38,9 +38,9 @@ pub struct SampleItem {
 /// 空 `SampleItem` 结构体本身占用的字节数（不含 Datum 载荷）。
 pub const EmptySampleItemSize: i64 = size_of::<SampleItem>() as i64;
 
-/// 按 Datum 二进制序排序采样项；比较出错时记录并返回错误。
+/// 按 Datum 二进制序稳定排序采样项，并返回首个比较错误。
 pub fn sortSampleItems(items: &mut [SampleItem]) -> Result<(), astersql_errors::SharedError> {
-    let mut error = None;
+    let mut first_error = None;
     items.sort_by(|left, right| {
         match left.Value.Compare(
             (*types::DefaultStmtNoWarningContext).clone(),
@@ -51,12 +51,12 @@ pub fn sortSampleItems(items: &mut [SampleItem]) -> Result<(), astersql_errors::
             Ok(value) if value > 0 => std::cmp::Ordering::Greater,
             Ok(_) => std::cmp::Ordering::Equal,
             Err(cause) => {
-                error = Some(astersql_errors::New(cause.to_string()));
+                first_error.get_or_insert_with(|| astersql_errors::New(cause.to_string()));
                 std::cmp::Ordering::Equal
             }
         }
     });
-    error.map_or(Ok(()), Err)
+    first_error.map_or(Ok(()), Err)
 }
 
 #[derive(Clone)]

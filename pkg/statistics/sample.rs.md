@@ -17,7 +17,7 @@
 
 - `SampleItem { Value, Handle, Ordinal }`：`Value` 是真实样本；`Handle` 在本文件创建样本时恒为 `0`；`Ordinal` 由 `Collect` 设为从零开始的非空输入序号，运行时列统计路径还会在 `runtime_stats_builder.rs` 中改写成原始行位置。
 - `EmptySampleItemSize`：`size_of::<SampleItem>()` 的结构体静态大小，不包含 `Datum` 指向或拥有的动态载荷。`runtime_stats_builder.rs::collector_memory` 在此基础上另计 `Datum`、sketch 和 TopN 内存。
-- `sortSampleItems(&mut [SampleItem]) -> Result<(), SharedError>`：用 `Datum::Compare` 和二进制 collator 排序。比较错误被保存，比较器当次返回相等；排序结束后再返回该错误，因此错误发生时切片可能已经被部分重排。
+- `sortSampleItems(&mut [SampleItem]) -> Result<(), SharedError>`：用 `Datum::Compare` 和二进制 collator 做稳定排序。排序结束后返回此次排序中的首个比较错误，成功时返回 `Ok(())`。
 - `SampleCollector`：公开持有 `FMSketch`、可选 `CMSketch`/`TopN`、样本与各项计数；`seenValues` 和 `randomState` 是内部蓄水池状态，`IsMerger` 控制是否跳过计数/sketch 更新；新增 `Unique: bool` 表示 schema 保证非 NULL 值互异，`New` 与 `Destroy` 都置为 `false`。
 - `SampleCollector::New`：预分配非负样本容量，创建 FM Sketch，并用固定非零常量初始化 xorshift 状态；CM Sketch 和 TopN 初始为空。
 - `Destroy`：清空样本和可选结构，把 FM Sketch 换成容量为零的新实例，并归零公开计数。它不会重置私有 `randomState`，所以对象虽可析构式释放状态，却不等价于重新 `New`。
@@ -70,7 +70,7 @@
 
 ## 错误处理与边界
 
-- `sortSampleItems` 不会在比较器内部直接返回 `Result`，而是记住最后一次比较错误并临时把失败比较视为相等；最终返回错误。调用方必须在错误时放弃依赖排序结果，不能把切片视为仍保持原顺序。
+- `sortSampleItems` 把失败的比较视为相等以继续排序。后续比较无论成功还是失败，都保留已记录的首个错误。出错时样本切片可能已经部分重排，`BuildHistAndTopN` 会直接返回该错误并停止构建直方图和 TopN。
 - `Collect` 会传播 `FMSketch::InsertValue` 错误；错误发生在 `Count += 1` 之后，因此失败不具备事务性回滚。CM Sketch 插入及蓄水池逻辑没有可返回错误。
 - `MergeSampleCollector` 会传播 CM Sketch 合并或重新收集失败。它在循环前设置 `IsMerger = true`，但使用普通 `?` 提前返回时不会恢复旧值；因此出错后目标收集器可能残留 merger 模式，这是扩展或修复时应重点覆盖的状态一致性风险。
 - 合并 CM Sketch 仅在双方均为 `Some` 时发生；一方缺失不会创建、替换或报错。计数和 FM Sketch 已在 CM Sketch 合并之前修改，所以合并错误同样可能留下部分更新。
@@ -92,7 +92,7 @@
 Rust 文件逐项对应 `pkg/statistics/sample.go` 的 `SampleItem`、`SampleCollector`、序列化、收集、合并、`SampleBuilder`、`RowToDatums` 与 `ExtractTopN`，但当前并非完全等价移植：
 
 - Go `SampleItem.Handle` 是 `kv.Handle`，Rust 暂为 `i64` 且本文件创建时固定为零；Go 的快速 ANALYZE 句柄语义在这里没有完整表达。
-- Go `sortSampleItems` 接收调用方 statement context，Rust 使用克隆的默认无警告 context；两者都用二进制 collator，但警告/类型上下文来源不同。
+- Rust 与 Go `sortSampleItems` 都用二进制 collator 做稳定排序，并按 Go 提交 `d15feb77940a2c8bf43fea88578a56fcc506f4bb` 保留首个比较错误。Go 使用调用方的 statement context，失败的比较返回 `-1`。Rust 克隆默认无警告 context，失败的比较返回 `Ordering::Equal`。
 - Rust `MergeSampleCollector` 自行临时进入 merger 模式并返回错误；Go 方法依赖收集器既有 `IsMerger` 状态，且只记录 CM/collect 错误而不返回。Rust 的错误传播更显式，但存在错误路径不恢复 `IsMerger` 的风险。
 - Go `SampleBuilder` 驱动 `sqlexec.RecordSet`，处理 PK builder、collation 解码/重编码、字段为空错误和 chunk 分批读取；Rust 版本只接受已物化且假定行宽一致的二维 `Datum`，没有这些生产语义。文档把它标为简化入口，不将 Go 能力归于当前 Rust 实现。
 - Go `ExtractTopN` 根据字段类型和时区把旧样本编码解码后重编码，并返回转换错误；Rust 直接沿用样本 bytes，按样本出现次数选候选，且无字段类型、时区或错误返回。因此复杂类型/编码兼容仍有差距。

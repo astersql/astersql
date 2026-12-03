@@ -154,6 +154,60 @@ fn sample_serial_preserves_null_count_size_and_values() {
     assert_eq!(decoded.Samples[0].Value.GetBytes(), vec![1, 2]);
 }
 
+fn sample_items(values: impl IntoIterator<Item = types::Datum>) -> Vec<SampleItem> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, value)| SampleItem {
+            Value: value,
+            Handle: 0,
+            Ordinal: ordinal as i32,
+        })
+        .collect()
+}
+
+#[test]
+fn TestSampleSerial_sort_sample_items_keeps_error_after_successful_comparisons() {
+    let decimal = |value| {
+        let mut decimal = types::MyDecimal::default();
+        decimal.FromInt(value);
+        types::NewDecimalDatum(decimal)
+    };
+    let mut items = sample_items([
+        types::NewStringDatum("abc".to_owned()),
+        decimal(1),
+        decimal(2),
+        decimal(3),
+    ]);
+
+    assert!(sortSampleItems(&mut items).is_err());
+}
+
+#[test]
+fn TestSampleSerial_sort_sample_items_keeps_first_of_distinct_errors() {
+    let mut items = sample_items([
+        types::NewDecimalDatum(types::MyDecimal::default()),
+        types::NewStringDatum("abc".to_owned()),
+        types::NewStringDatum("1x".to_owned()),
+    ]);
+    let comparison_error = |index: usize| {
+        items[index]
+            .Value
+            .Compare(
+                (*types::DefaultStmtNoWarningContext).clone(),
+                &items[0].Value,
+                collate::GetBinaryCollator().as_ref(),
+            )
+            .unwrap_err()
+            .to_string()
+    };
+    let first = comparison_error(1);
+    assert_ne!(first, comparison_error(2));
+
+    // "1x" sorts before "abc", so insertion also compares it with the decimal.
+    assert_eq!(sortSampleItems(&mut items).unwrap_err().to_string(), first);
+}
+
 // Go SampleCollector.ExtractTopN.
 /// ExtractTopN must move selected frequencies out of the CMSketch, while a zero limit is a no-op.
 #[test]
