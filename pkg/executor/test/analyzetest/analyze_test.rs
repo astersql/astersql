@@ -464,6 +464,80 @@ fn TestAnalyzeRestrict_kill_query_preserves_stats_and_records_failure() {
     assert!(jobs[0][1].contains(INTERRUPTED), "{jobs:?}");
 }
 
+#[test]
+fn TestKillAnalyzeBeforeResultIsConsumed() {
+    use astersql_session::runtime::EnableAnalyzeSaveErrorForTest;
+    use astersql_testkit_testfailpoint::{enable_call, enable_pause};
+    use astersql_util_dbterror_exeerrors::exeerrors::ErrQueryInterrupted;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let store = CreateAnalyzeStatsStoreWithAnalyzeJobsForTest();
+    let domain = store.domain();
+    let mut tk = TestKit::new(store);
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec("create table t_kill_unconsumed (a int, b int)", Vec::new());
+    tk.MustExec(
+        "insert into t_kill_unconsumed values (1,2), (3,4)",
+        Vec::new(),
+    );
+
+    let pause =
+        enable_pause("github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic");
+    let (ready, setup) = mpsc::sync_channel(1);
+    let (sent, buffered) = mpsc::sync_channel(1);
+    let (done, result) = mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let session = ConcreteSession::new(domain);
+        session.execute("use test").unwrap();
+        let killer = session.cancellation_handle();
+        // Reaching save after the kill would report this error instead.
+        let _save_error = EnableAnalyzeSaveErrorForTest(&killer);
+        let analyze_thread = std::thread::current().id();
+        let _result_sent = enable_call(
+            "github.com/pingcap/tidb/pkg/executor/analyzeResultSent",
+            move || {
+                if std::thread::current().id() == analyze_thread {
+                    let _ = sent.try_send(());
+                }
+            },
+        );
+        ready.send(killer).unwrap();
+        done.send(
+            session
+                .execute("analyze table t_kill_unconsumed")
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+        )
+        .unwrap();
+    });
+
+    let setup = setup.recv_timeout(TIMEOUT);
+    let buffered = buffered.recv_timeout(TIMEOUT);
+    let handler_paused = buffered.is_ok() && pause.wait_until_reached_timeout(TIMEOUT);
+    if let Ok(killer) = &setup {
+        killer.SendKillSignal(QueryInterrupted);
+    }
+    pause.resume();
+    setup.expect("ANALYZE session setup");
+    buffered.expect("ANALYZE did not hand off its result");
+    assert!(handler_paused, "result handler did not reach the pause");
+    let error = result
+        .recv_timeout(TIMEOUT)
+        .expect("ANALYZE did not stop after kill")
+        .expect_err("killed ANALYZE unexpectedly succeeded");
+    worker.join().unwrap();
+    let interrupted = ErrQueryInterrupted.to_string();
+    assert!(error.contains(&interrupted), "{error}");
+    let jobs = tk
+        .MustQuery(
+            "select state, fail_reason from mysql.analyze_jobs \
+             where table_name = 't_kill_unconsumed'",
+            Vec::new(),
+        )
+        .Rows();
+    assert_eq!(jobs, [vec!["failed".to_owned(), interrupted]]);
+}
+
 /// Go `TestAnalyzeFullSamplingOnIndexWithVirtualColumnOrPrefixColumn`：虚拟列
 /// 与前缀索引都必须经过真实的索引统计构建路径。
 #[test]

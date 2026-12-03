@@ -171,6 +171,7 @@ struct RuntimeState {
     active: AtomicUsize,
     max_active: AtomicUsize,
     analyzed: AtomicUsize,
+    analyze_thread: Mutex<Option<thread::ThreadId>>,
     saved: AtomicUsize,
     broadcasts: AtomicUsize,
     finished: Mutex<Vec<Option<String>>>,
@@ -292,6 +293,7 @@ impl analyzeRuntime for TestRuntime {
         }
         self.state.active.fetch_sub(1, Ordering::AcqRel);
         self.state.analyzed.fetch_add(1, Ordering::AcqRel);
+        *self.state.analyze_thread.lock().unwrap() = Some(thread::current().id());
         analyzeResults {
             error: context.error(),
             tableID: executor.tableID,
@@ -377,6 +379,48 @@ fn executor(runtime: Arc<dyn analyzeRuntime>, tasks: Vec<Arc<analyzeTask>>) -> A
         errExitCh: Arc::new(AtomicBool::new(false)),
         runtime,
     }
+}
+
+#[test]
+fn test_next_commit_532a0b6() {
+    use astersql_testkit_testfailpoint::{enable_call, enable_pause};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let runtime = Arc::new(TestRuntime::new(1));
+    let state = Arc::clone(&runtime.state);
+    let pause =
+        enable_pause("github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic");
+    let (sent, buffered) = mpsc::sync_channel(1);
+    let _result_sent = enable_call(
+        "github.com/pingcap/tidb/pkg/executor/analyzeResultSent",
+        move || {
+            if *state.analyze_thread.lock().unwrap() == Some(thread::current().id()) {
+                let _ = sent.try_send(());
+            }
+        },
+    );
+    let mut exec = executor(runtime.clone(), vec![column_task(1, None)]);
+    let (done, result) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
+        done.send(exec.Next(analyzeContext::default())).unwrap();
+    });
+
+    let buffered = buffered.recv_timeout(TIMEOUT);
+    let handler_paused = buffered.is_ok() && pause.wait_until_reached_timeout(TIMEOUT);
+    runtime.kill.kill();
+    pause.resume();
+    buffered.expect("analyze worker did not buffer its result");
+    assert!(handler_paused, "result handler did not reach the pause");
+    let error = result
+        .recv_timeout(TIMEOUT)
+        .expect("ANALYZE did not stop after kill");
+    worker.join().unwrap();
+    assert_eq!(error, Err(AnalyzeError("query interrupted".into())));
+    assert_eq!(runtime.state.saved.load(Ordering::Acquire), 0);
+    assert_eq!(
+        *runtime.state.finished.lock().unwrap(),
+        [Some("query interrupted".into())]
+    );
 }
 
 #[test]

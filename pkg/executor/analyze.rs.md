@@ -25,16 +25,16 @@ ANALYZE 统计收集的编排与边界层：它不实现列采样、索引扫描
 
 ## 执行流程
 
-规范会话路径由 `RunCanonicalWithContext` 执行：先检查 `analyzeContext`，再依次调用 `check_killed`、`preflush_stats_delta`、再次检查上下文和 kill；随后在 `catch_unwind` 内调用 `prepare_batch`，用 scoped thread 执行 `save_batch`，成功后 `publish_batch`。保存线程或外层流程 panic 都经 `getAnalyzePanicErr` 转换；最终错误先 `record_failure` 再返回。`RunCanonical` 只是使用默认上下文的便利入口。
+规范会话路径由 `RunCanonicalWithContext` 执行：先检查 `analyzeContext`，再依次调用 `check_killed`、`preflush_stats_delta`、再次检查上下文和 kill；随后在 `catch_unwind` 内调用 `prepare_batch`，发出 `analyzeResultSent` 测试通知，再由 scoped thread 消费批次。该线程进入保存阶段前复查 kill；`save_batch` 成功后，主线程复查 kill 再执行 `publish_batch`。保存线程或外层流程 panic 都经 `getAnalyzePanicErr` 转换；最终错误先 `record_failure` 再返回。`RunCanonical` 只是使用默认上下文的便利入口。
 
 Go 对齐路径从 `Next` 进入。`Next` 记录是否为 restricted SQL，调用 `next_inner`，无论成功失败都遍历列任务并 `memoryTracker::detach`，手工 ANALYZE 还上报 `succ`/`failed` 指标。`next_inner` 的主要阶段是：
 
 1. `buildAnalyzeKillCtx` 创建子上下文和 kill watcher；`filterAndCollectTasks` 一次查询涉及的表/分区锁，跳过锁定对象并追加警告。随后 `warnUnusedNDVRate` 只检查过滤后任务：阈值为 0 时不提示；列任务 raw `opts[NDVRate]` 解码后在 `(0,1)` 内算 requested，任一列任务 `ndvRate.is_some()` 算 used；仅 requested 且没有 used 时追加提示，再处理空任务返回。索引任务和已锁定对象不参与判断。
 2. 构造待更新表 ID，取 `min(build_stats_concurrency, tasks.len())`；零并发是错误。采样并发在主线程解析一次并写入所有列任务的原子字段。
 3. 准备并插入作业，清空 `errExitCh`，创建有界 task/result channel；启动 build workers 和一个结果处理线程。
-4. `analyzeWorker` 取任务、检查退出条件、启动作业并按 `taskType` 调用 `analyze_columns` 或 `analyze_index`；结果经 `trySendAnalyzeResult` 非阻塞重试发送。worker panic 被转换成带当前作业的错误结果。
+4. `analyzeWorker` 取任务、检查退出条件、启动作业并按 `taskType` 调用 `analyze_columns` 或 `analyze_index`；结果经 `trySendAnalyzeResult` 非阻塞重试发送，入队成功后触发 `analyzeResultSent` 测试通知。worker panic 被转换成带当前作业的错误结果。
 5. `handleResultsError` 决定保存并发并捕获 panic；`handleResultsErrorWithConcurrency` 启动 save workers，消费分析结果、构建全局统计键、保存结果并收集错误，随后尝试登记历史统计。
-6. `waitFinish` 优先返回 handler 错误并置 `errExitCh`，否则检查每个 worker。失败时补齐队列内和尚未发送任务的作业收尾；成功时按需 `merge_global_stats`，将 `saveAnalyzeOptions` 失败降为 warning，最后 `update_stats`。
+6. `waitFinish` 优先返回 handler 错误并置 `errExitCh`，否则检查每个 worker。失败时补齐队列内和尚未发送任务的作业收尾，再排空已经关闭的结果通道，将未读取结果所属的作业以同一错误标记失败。成功时按需 `merge_global_stats`，将 `saveAnalyzeOptions` 失败降为 warning，最后 `update_stats`。
 
 ## 数据与状态
 
@@ -54,11 +54,11 @@ RustCodeGraph 核实 `AnalyzeExec::next_inner` 仅由同文件 `AnalyzeExec::Nex
 
 ## 错误处理与边界
 
-canonical 路径在每个有副作用的主要阶段前检查 kill，并在预刷后复查 context；保存成功而发布失败仍会记录失败。panic payload 通过 `crate::analyze_utils::getAnalyzePanicErr` 规范化，两个 failpoint 常量覆盖 analyze worker 与单线程结果处理位置。
+canonical 路径在每个有副作用的主要阶段前检查 kill，并在预刷后复查 context；保存成功而发布失败仍会记录失败。panic payload 通过 `crate::analyze_utils::getAnalyzePanicErr` 规范化，两个 panic failpoint 覆盖 analyze worker 与单线程结果处理位置。
 
 旧式路径中，广播遇到包含 `exec type` 与 `doesn't support yet` 的滚动升级兼容错误会降级继续，其他广播错误传播。锁表不是错误：任务被跳过并产生 warning。插入作业失败和历史统计登记失败只写日志；保存 analyze options 失败只追加 warning；统计结果保存错误、kill、worker/handler panic、零构建并发、全局合并失败和最终 update 失败则终止执行。
 
-通道断开或退出时，`trySendAnalyzeResult` 优先使用 context cause，其次使用 kill signal 当前错误，最后回退为 `query interrupted` 并结束作业。代码中若任务类型和可选 executor 不一致会 `expect` panic，这是构造 `analyzeTask` 必须保持的内部不变量。`Mutex` poisoned 也通过 `expect` 视为不可恢复的内部错误，而非业务错误。
+通道断开或退出时，`trySendAnalyzeResult` 优先使用 context cause，其次使用 kill signal 当前错误，最后回退为 `query interrupted` 并结束作业。代码中若任务类型和可选 executor 不一致会 `expect` panic，这是构造 `analyzeTask` 必须保持的内部不变量。主线程在结束作业前取回结果接收端，即使锁因处理线程 panic 而中毒，仍会处理其中保留的结果。
 
 测试环境的 stats-delta 回退只在 `cfg!(test)` 下启用：注册节点为空、地址为空/非法、上下文已取消或任一 50ms TCP 探测失败都会认为不能广播，继而按计划中的表和全部分区物理 ID 去重后调用 `dump_stats_delta`。
 
@@ -68,11 +68,13 @@ canonical 路径在每个有副作用的主要阶段前检查 kill，并在预�
 
 `buildAnalyzeKillCtx` 另起 watcher 线程等待 `killSignal`；`analyzeStop` 随 `next_inner` 退出而取消上下文，使 watcher 可结束。worker 和 handler 使用 `thread::scope`，局部借用不会越过主调用；结果处理 scope 结束前会 drop `save_sender`，促使 save workers 排空后退出。`Next` 在所有路径上 detach 每个列执行器的内存 tracker，这是列采样内存归还边界。
 
-结果 handler 检测到 kill、保存通道退出或 worker 错误时保留最后的分析错误；保存错误按文本放入 `BTreeSet` 去重并优先返回。`panic_count` 允许在所有 build workers 都以 panic 错误退出后停止等待，避免结果通道生命周期造成死锁。动态全局统计映射只由 handler 更新，但通过 `Arc<Mutex<_>>` 在 handler 与主线程合并阶段安全移交。
+结果 handler 检测到 kill、保存通道退出或 worker 错误时保留最后的分析错误；保存错误按文本放入 `BTreeSet` 去重并优先返回。`panic_count` 允许在所有 build workers 都以 panic 错误退出后停止等待。主线程保留结果接收端，等构建线程退出且发送端关闭后补收尾。worker panic 的发送也检查退出信号，避免 handler 提前结束、队列已满时阻塞。未读结果在作业收尾后由 Rust 所有权自动释放。动态全局统计映射只由 handler 更新，但通过 `Arc<Mutex<_>>` 在 handler 与主线程合并阶段安全移交。
 
 ## 与 Go 版本的对应关系
 
 Rust 的 `flushStatsDeltaForAnalyze`、广播兼容降级、测试环境 RPC 探测和目标 ID 收集与 Go 同名函数保持阶段和边界一致；差异是 Go 用 AST restore SQL、`context.Context` 和真实 infosync/domain，Rust 通过轻量数据结构与 `analyzeRuntime` 注入这些能力。
+
+Go `532a0b6991b703af964a2b8f9c4306619f48a2dc` 的 `Next` 在 handler 提前退出后排空结果通道，以最终执行错误结束对应作业并回收结果。Rust `next_inner` 对应此清理顺序。SQL 会话的 canonical 批次只有一次保存交接，批次就绪后、保存线程读取前的 kill 通过现有 `record_failure` 写入相同的中断原因。
 
 Rust 通过 `ndvRate: Option<f64>` 表达 Go protobuf 的可选 `NdvRate`；本增量位于 `Next` 管线，不能据此宣称 canonical 入口已经执行这段提示或选项保存。
 

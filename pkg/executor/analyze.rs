@@ -55,6 +55,7 @@ const HANDLE_RESULTS_ERROR_SINGLE_THREAD_PANIC: &str =
     "github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic";
 const HANDLE_ANALYZE_WORKER_PANIC: &str =
     "github.com/pingcap/tidb/pkg/executor/handleAnalyzeWorkerPanic";
+const ANALYZE_RESULT_SENT: &str = "github.com/pingcap/tidb/pkg/executor/analyzeResultSent";
 
 /// 将生产执行链捕获的 panic payload 转换为本模块的 ANALYZE 错误。
 fn getAnalyzePanicErr(value: &(dyn Any + Send)) -> AnalyzeError {
@@ -589,10 +590,13 @@ impl AnalyzeExec {
             handleAnalyzeWorkerPanic();
             let batch = runtime.prepare_batch()?;
             runtime.check_killed()?;
+            let _ = fail::eval(ANALYZE_RESULT_SENT, |_| ());
             thread::scope(|scope| {
                 scope
                     .spawn(|| {
                         handleResultsErrorSingleThreadPanic();
+                        // A kill can arrive after the batch is ready, before the saver reads it.
+                        runtime.check_killed()?;
                         runtime.save_batch(&batch)
                     })
                     .join()
@@ -677,6 +681,7 @@ impl AnalyzeExec {
         let (task_sender, task_receiver) = mpsc::sync_channel(build_concurrency);
         let task_receiver = Arc::new(Mutex::new(task_receiver));
         let (result_sender, result_receiver) = mpsc::sync_channel(1);
+        let result_receiver = Mutex::new(result_receiver);
         let mut sent_tasks = 0;
         let task_num = tasks.len();
         let exec: &AnalyzeExec = self;
@@ -691,12 +696,15 @@ impl AnalyzeExec {
             }
             drop(result_sender);
             let handler_map = global_stats.clone();
+            let handler_receiver = &result_receiver;
             let handler = scope.spawn(move || {
                 exec.handleResultsError(
                     build_concurrency,
                     need_global_stats,
                     handler_map,
-                    result_receiver,
+                    &handler_receiver
+                        .lock()
+                        .expect("analyze result receiver mutex poisoned"),
                     task_num,
                 )
             });
@@ -747,6 +755,13 @@ impl AnalyzeExec {
             }
             for task in tasks.iter().skip(sent_tasks) {
                 finishJobWithLog(self.runtime.as_ref(), task.job.as_ref(), Some(&error));
+            }
+            // All senders have exited. Finish the jobs whose results the handler left unread.
+            let receiver = result_receiver
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for result in receiver {
+                finishJobWithLog(self.runtime.as_ref(), result.job.as_ref(), Some(&error));
             }
             return Err(error);
         }
@@ -873,11 +888,11 @@ impl AnalyzeExec {
         buildStatsConcurrency: usize,
         needGlobalStats: bool,
         globalStatsMap: Arc<Mutex<globalStatsMap>>,
-        resultsCh: mpsc::Receiver<Arc<analyzeResults>>,
+        resultsCh: &mpsc::Receiver<Arc<analyzeResults>>,
         taskNum: usize,
     ) -> AnalyzeResultValue {
-        let save_concurrency = self.runtime.save_stats_concurrency().min(taskNum).max(1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let save_concurrency = self.runtime.save_stats_concurrency().min(taskNum).max(1);
             if save_concurrency == 1 {
                 handleResultsErrorSingleThreadPanic();
             }
@@ -903,7 +918,7 @@ impl AnalyzeExec {
         saveStatsConcurrency: usize,
         needGlobalStats: bool,
         globalStatsMap: Arc<Mutex<globalStatsMap>>,
-        resultsCh: mpsc::Receiver<Arc<analyzeResults>>,
+        resultsCh: &mpsc::Receiver<Arc<analyzeResults>>,
     ) -> AnalyzeResultValue {
         let (save_sender, save_receiver) =
             mpsc::sync_channel::<Arc<analyzeResults>>(saveStatsConcurrency);
@@ -1025,26 +1040,37 @@ impl AnalyzeExec {
         resultsCh: &mpsc::SyncSender<Arc<analyzeResults>>,
         result: analyzeResults,
     ) {
-        let job = result.job.clone();
-        let mut pending = Arc::new(result);
-        loop {
-            if analyzeWorkerExitErr(context, &self.errExitCh).is_err() {
-                break;
-            }
-            match resultsCh.try_send(pending) {
-                Ok(()) => return,
-                Err(mpsc::TrySendError::Full(result)) => {
-                    pending = result;
-                    thread::yield_now();
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => break,
-            }
-        }
+        let Err(result) = self.enqueueAnalyzeResult(context, resultsCh, result) else {
+            let _ = fail::eval(ANALYZE_RESULT_SENT, |_| ());
+            return;
+        };
         let error = context
             .error()
             .or_else(|| self.runtime.kill_signal().current_error())
             .unwrap_or_else(|| AnalyzeError("query interrupted".into()));
-        finishJobWithLog(self.runtime.as_ref(), job.as_ref(), Some(&error));
+        finishJobWithLog(self.runtime.as_ref(), result.job.as_ref(), Some(&error));
+    }
+
+    fn enqueueAnalyzeResult(
+        &self,
+        context: &analyzeContext,
+        resultsCh: &mpsc::SyncSender<Arc<analyzeResults>>,
+        result: analyzeResults,
+    ) -> Result<(), Arc<analyzeResults>> {
+        let mut pending = Arc::new(result);
+        loop {
+            if analyzeWorkerExitErr(context, &self.errExitCh).is_err() {
+                return Err(pending);
+            }
+            match resultsCh.try_send(pending) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Full(result)) => {
+                    pending = result;
+                    thread::yield_now();
+                }
+                Err(mpsc::TrySendError::Disconnected(result)) => return Err(result),
+            }
+        }
     }
 
     /// 从任务通道取任务，执行列/索引分析并发送结果；panic 时上报。
@@ -1097,14 +1123,18 @@ impl AnalyzeExec {
             Ok(()) => Ok(()),
             Err(payload) => {
                 let error = getAnalyzePanicErr(payload.as_ref());
-                let _ = resultsCh.send(Arc::new(analyzeResults {
+                let result = analyzeResults {
                     error: Some(error.clone()),
                     job: current_job
                         .lock()
                         .expect("current analyze job mutex poisoned")
                         .clone(),
                     ..Default::default()
-                }));
+                };
+                // The receiver stays alive for cleanup even if the handler has exited.
+                if let Err(result) = self.enqueueAnalyzeResult(context, &resultsCh, result) {
+                    finishJobWithLog(self.runtime.as_ref(), result.job.as_ref(), Some(&error));
+                }
                 Err(error)
             }
         }
