@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2022 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -11,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Copyright 2026 AsterSQL.
 
 // IndexMerge（索引合并）访问路径的生成与清理。
 //
@@ -35,6 +35,8 @@ pub const MULTI_VALUES_OR_MV_TP: i32 = 2;
 pub const MULTI_VALUES_AND_MV_TP: i32 = 3;
 /// 过滤类型：MV 索引单值成员（如 MEMBER OF）。
 pub const SINGLE_VALUE_MV_TP: i32 = 4;
+/// 非数组列与常量的开闭区间比较。
+pub const RANGE_ON_NON_MV_TP: i32 = 5;
 
 /// IndexMerge Hint：可指定参与合并的索引下标列表。
 #[derive(Clone, Debug, Default)]
@@ -229,15 +231,22 @@ pub fn generateMVIndexMergePartialPaths4And(
         else {
             continue;
         };
-        let (access, _, kind) = collectFilters4MVIndex(filters, &columns);
-        if access.is_empty() || !matches!(kind, MULTI_VALUES_AND_MV_TP | SINGLE_VALUE_MV_TP) {
+        let (mut access, _, Some(mv_offset), mutations) =
+            CollectFilters4MVIndexMutations(filters, &columns, index)
+        else {
             continue;
-        }
-        if let Some(parts) = buildPartialPaths4MVIndexWithPath(ds, path, &access, kind)? {
-            for c in access {
-                used.insert(expr_hash(&c), c);
+        };
+        for mutation in mutations {
+            let (_, kind) = checkAccessFilter4IdxCol(&mutation, mutation.column);
+            access[mv_offset] = mutation;
+            if let Some(parts) = buildPartialPaths4MVIndexWithPath(ds, path, &access, kind)?
+                && (parts.len() == 1 || kind == MULTI_VALUES_AND_MV_TP)
+            {
+                for condition in &access {
+                    used.insert(expr_hash(condition), condition.clone());
+                }
+                records.extend(parts);
             }
-            records.extend(parts);
         }
     }
     Ok((records, used))
@@ -295,7 +304,7 @@ pub fn generateANDIndexMerge4MVIndex(
         else {
             continue;
         };
-        let (access, remaining, kind) = collectFilters4MVIndex(filters, &columns);
+        let (access, remaining, kind) = collectFilters4MVIndex(filters, &columns, index);
         if access.is_empty() {
             continue;
         }
@@ -337,33 +346,108 @@ pub fn buildPartialPaths4MVIndexWithPath(
     };
     buildPartialPaths4MVIndex(path, access, &columns, kind)
 }
-/// 按访问过滤中的值展开多条 MV 局部路径（单值类型只取首条过滤）。
+/// 按数组值展开局部路径，并为每条路径构造标量点前缀和末端范围。
 pub fn buildPartialPaths4MVIndex(
     path: &AccessPath,
     access: &[Expression],
     columns: &[usize],
     kind: i32,
 ) -> Result<Option<Vec<AccessPath>>> {
-    let mut result = Vec::new();
-    for condition in access {
-        let values = filter_values(condition);
-        if values.is_empty() {
-            continue;
-        }
-        for value in values {
-            let expr = Expression {
-                name: format!("eq:{value}"),
-                column: columns.first().copied(),
-                ..Expression::default()
-            };
-            if let Some(part) = buildPartialPath4MVIndex(path, &expr, access) {
-                result.push(part);
+    let Some(array_offset) = array_col_offset(access, columns) else {
+        return Ok(None);
+    };
+    let mut scans = vec![vec![Vec::new()]];
+    let mut trailing = None;
+    for (offset, &column) in columns.iter().enumerate() {
+        let mut conditions = access
+            .iter()
+            .filter(|condition| condition.column == Some(column));
+        let Some(condition) = conditions.next() else {
+            if offset <= array_offset {
+                return Ok(None);
             }
-        }
-        if kind == SINGLE_VALUE_MV_TP {
+            break;
+        };
+        if range_comparison(condition).is_some() {
+            if offset <= array_offset {
+                return Ok(None);
+            }
+            let Some(bounds) = trailing_range_bounds(std::iter::once(condition).chain(conditions))
+            else {
+                return Ok(None);
+            };
+            trailing = Some(bounds);
             break;
         }
+        let mut values: Vec<_> = filter_values(condition)
+            .into_iter()
+            .map(point_value)
+            .collect();
+        let mut seen = HashSet::new();
+        values.retain(|value| seen.insert(value.clone()));
+        if offset == array_offset {
+            if kind == SINGLE_VALUE_MV_TP {
+                values.truncate(1);
+            }
+            // Each array value is a separate scan, even when preceding IN
+            // predicates generate several point prefixes for that scan.
+            scans = values
+                .into_iter()
+                .map(|value| extend_points(&scans[0], std::slice::from_ref(&value)))
+                .collect();
+        } else {
+            let additional = conditions.collect::<Vec<_>>();
+            let Some(bounds) = trailing_range_bounds(additional.iter().copied()) else {
+                return Ok(None);
+            };
+            values.retain(|value| satisfies_range(value, &bounds));
+            for point in additional
+                .into_iter()
+                .filter(|condition| range_comparison(condition).is_none())
+            {
+                let allowed: HashSet<_> =
+                    filter_values(point).into_iter().map(point_value).collect();
+                values.retain(|value| allowed.contains(value));
+            }
+            for points in &mut scans {
+                *points = extend_points(points, &values);
+            }
+        }
     }
+    let result = scans
+        .into_iter()
+        .filter(|points| !points.is_empty())
+        .map(|points| {
+            let mut part = path.clone();
+            part.access_conditions = access.to_vec();
+            part.ranges = points
+                .into_iter()
+                .map(|point| {
+                    let mut range = Range {
+                        low: point.clone(),
+                        high: point,
+                        ..Range::default()
+                    };
+                    if let Some((lower, upper)) = &trailing {
+                        if let Some((value, exclusive)) = lower {
+                            range.low.push(value.clone());
+                            range.low_exclusive = *exclusive;
+                        } else {
+                            range.low.push(Datum::Null);
+                            range.low_exclusive = true;
+                        }
+                        if let Some((value, exclusive)) = upper {
+                            range.high.push(value.clone());
+                            range.high_exclusive = *exclusive;
+                        }
+                    }
+                    range
+                })
+                .collect();
+            part.count_after_access = (path.count_after_access / 2.0).max(1.0);
+            part
+        })
+        .collect::<Vec<_>>();
     Ok((!result.is_empty()).then_some(result))
 }
 /// 判断值类型到索引类型的转换对 MV 范围是否安全。
@@ -395,8 +479,12 @@ pub fn PrepareIdxColsAndUnwrapArrayType(
     tableColumns: &[usize],
     require_mv: bool,
 ) -> Option<Vec<usize>> {
-    if require_mv && !index.multi_valued {
-        return None;
+    if require_mv {
+        return (index.multi_valued
+            && !index.columns.is_empty()
+            && (tableColumns.is_empty()
+                || index.columns.iter().all(|c| tableColumns.contains(c))))
+        .then(|| index.columns.clone());
     }
     let columns: Vec<_> = index
         .columns
@@ -411,38 +499,129 @@ pub fn PrepareIdxColsAndUnwrapArrayType(
 pub fn collectFilters4MVIndex(
     filters: &[Expression],
     indexColumns: &[usize],
+    index: &IndexInfo,
 ) -> (Vec<Expression>, Vec<Expression>, i32) {
-    let mut access = Vec::new();
-    let mut remained = Vec::new();
-    let mut kind = UNSPECIFIED_FILTER_TP;
-    for filter in filters {
-        let (ok, current) = checkAccessFilter4IdxCol(filter, indexColumns.first().copied());
-        if ok {
-            if kind == UNSPECIFIED_FILTER_TP {
-                kind = current;
-            }
-            if current == kind || current == SINGLE_VALUE_MV_TP {
-                access.push(filter.clone());
-            } else {
-                remained.push(filter.clone());
-            }
-        } else {
-            remained.push(filter.clone());
-        }
-    }
-    (access, remained, kind)
+    let selection = collect_mv_filters(filters, indexColumns, index, false);
+    (selection.access, selection.remaining, selection.kind)
 }
-/// 可变版本：把 `collectFilters4MVIndex` 结果追加到输出向量。
+
+/// 收集所有数组谓词，只在访问条件中保留一个供替换的位置。
 pub fn CollectFilters4MVIndexMutations(
     filters: &[Expression],
     indexColumns: &[usize],
-    access: &mut Vec<Expression>,
-    remaining: &mut Vec<Expression>,
-) -> i32 {
-    let (a, r, kind) = collectFilters4MVIndex(filters, indexColumns);
-    access.extend(a);
-    remaining.extend(r);
-    kind
+    index: &IndexInfo,
+) -> (
+    Vec<Expression>,
+    Vec<Expression>,
+    Option<usize>,
+    Vec<Expression>,
+) {
+    let selection = collect_mv_filters(filters, indexColumns, index, true);
+    (
+        selection.access,
+        selection.remaining,
+        selection.mv_offset,
+        selection.mutations,
+    )
+}
+
+#[derive(Default)]
+struct MvFilterSelection {
+    access: Vec<Expression>,
+    remaining: Vec<Expression>,
+    kind: i32,
+    mv_offset: Option<usize>,
+    mutations: Vec<Expression>,
+}
+
+fn collect_mv_filters(
+    filters: &[Expression],
+    columns: &[usize],
+    index: &IndexInfo,
+    collect_mutations: bool,
+) -> MvFilterSelection {
+    let mut selection = MvFilterSelection::default();
+    let mut used = vec![false; filters.len()];
+    let array_offset = array_col_offset(filters, columns);
+    for (offset, &column) in columns.iter().enumerate() {
+        let array_column = array_offset == Some(offset);
+        let mut found = false;
+        let mut stop = false;
+        for (filter_offset, filter) in filters.iter().enumerate() {
+            if used[filter_offset] {
+                continue;
+            }
+            let (ok, kind) = checkAccessFilter4IdxCol(filter, Some(column));
+            if !ok || is_mv_filter(kind) != array_column {
+                continue;
+            }
+            if kind == RANGE_ON_NON_MV_TP {
+                if !array_offset.is_some_and(|array| offset > array)
+                    || is_prefix_index_column(index, column, filter)
+                {
+                    continue;
+                }
+                stop = true;
+            } else if stop {
+                continue;
+            }
+            found = true;
+            used[filter_offset] = true;
+            if array_column && collect_mutations {
+                selection.mutations.push(filter.clone());
+                if selection.mv_offset.is_some() {
+                    continue;
+                }
+                selection.mv_offset = Some(selection.access.len());
+            }
+            selection.access.push(filter.clone());
+            if !is_mv_filter(selection.kind) {
+                selection.kind = kind;
+            }
+            if !collect_mutations && !stop {
+                break;
+            }
+        }
+        if !found || stop {
+            break;
+        }
+    }
+    selection.remaining = filters
+        .iter()
+        .zip(used)
+        .filter(|(_, used)| !used)
+        .map(|(filter, _)| filter.clone())
+        .collect();
+    selection
+}
+
+fn array_col_offset(filters: &[Expression], columns: &[usize]) -> Option<usize> {
+    columns.iter().position(|column| {
+        filters.iter().any(|filter| {
+            filter.column == Some(*column)
+                && is_mv_filter(checkAccessFilter4IdxCol(filter, Some(*column)).1)
+        })
+    })
+}
+
+fn is_mv_filter(kind: i32) -> bool {
+    matches!(
+        kind,
+        SINGLE_VALUE_MV_TP | MULTI_VALUES_AND_MV_TP | MULTI_VALUES_OR_MV_TP
+    )
+}
+
+fn is_prefix_index_column(index: &IndexInfo, column: usize, filter: &Expression) -> bool {
+    let Some(offset) = index.columns.iter().position(|&item| item == column) else {
+        return false;
+    };
+    let Some(&Some(length)) = index.prefix_lengths.get(offset) else {
+        return false;
+    };
+    !filter
+        .return_type
+        .as_ref()
+        .is_some_and(|field| usize::try_from(field.flen) == Ok(length))
 }
 /// 按 IndexMerge Hint 指定索引裁剪已生成的 IndexMerge 路径。
 pub fn cleanAccessPathForMVIndexHint(ds: &mut IndexMergeDataSource) {
@@ -509,6 +688,8 @@ pub fn checkAccessFilter4IdxCol(filter: &Expression, column: Option<usize>) -> (
         classify_mv_values(filter, MULTI_VALUES_OR_MV_TP)
     } else if name.starts_with("eq:") || name.starts_with("in:") {
         (true, EQ_OR_IN_NON_MV_TP)
+    } else if filter.column.is_some() && range_comparison(filter).is_some() {
+        (true, RANGE_ON_NON_MV_TP)
     } else {
         (false, UNSPECIFIED_FILTER_TP)
     }
@@ -595,6 +776,15 @@ fn uncovered(filters: &[Expression], used: &HashMap<String, Expression>) -> Vec<
 }
 /// 过滤表达式的简易哈希键（名字+列）。
 fn expr_hash(expression: &Expression) -> String {
+    if range_comparison(expression).is_some()
+        && let Some((operator, literal)) = expression.name.split_once(':')
+    {
+        return format!(
+            "{}:{literal}:{:?}",
+            operator.to_ascii_lowercase(),
+            expression.column
+        );
+    }
     format!(
         "{}:{:?}",
         expression.name.to_ascii_lowercase(),
@@ -652,6 +842,109 @@ fn filter_values(expression: &Expression) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+
+fn extend_points(points: &[Vec<Datum>], values: &[Datum]) -> Vec<Vec<Datum>> {
+    points
+        .iter()
+        .flat_map(|point| {
+            values.iter().map(move |value| {
+                let mut full_point = point.clone();
+                full_point.push(value.clone());
+                full_point
+            })
+        })
+        .collect()
+}
+
+fn point_value(value: String) -> Datum {
+    literal_value(&value).unwrap_or_else(|| Datum::Bytes(value.into_bytes()))
+}
+
+fn literal_value(value: &str) -> Option<Datum> {
+    use types_dependency::json_binary::{JSONTypeCodeString, ParseBinaryJSONFromString};
+
+    if let Ok(number) = value.parse::<i64>() {
+        return Some(Datum::Int(number));
+    }
+    if let Ok(number) = value.parse::<u64>() {
+        return Some(Datum::UInt(number));
+    }
+    if !value.starts_with('"') {
+        return None;
+    }
+    let json = ParseBinaryJSONFromString(value).ok()?;
+    (json.TypeCode == JSONTypeCodeString).then(|| Datum::Bytes(json.GetString()))
+}
+
+fn range_comparison(filter: &Expression) -> Option<(bool, bool, Datum)> {
+    let (operator, value) = filter.name.split_once(':')?;
+    let (lower, exclusive) = match operator.to_ascii_lowercase().as_str() {
+        "gt" => (true, true),
+        "ge" => (true, false),
+        "lt" => (false, true),
+        "le" => (false, false),
+        _ => return None,
+    };
+    // The compact representation normalizes the column to the left. Only
+    // literal payloads can become range bounds.
+    Some((lower, exclusive, literal_value(value.trim())?))
+}
+
+type RangeBound = Option<(Datum, bool)>;
+
+fn compare_bounds(left: &Datum, right: &Datum) -> Option<std::cmp::Ordering> {
+    match (left, right) {
+        (Datum::Int(a), Datum::Int(b)) => Some(a.cmp(b)),
+        (Datum::UInt(a), Datum::UInt(b)) => Some(a.cmp(b)),
+        (Datum::Int(a), Datum::UInt(b)) => Some(i128::from(*a).cmp(&i128::from(*b))),
+        (Datum::UInt(a), Datum::Int(b)) => Some(i128::from(*a).cmp(&i128::from(*b))),
+        (Datum::Bytes(a), Datum::Bytes(b)) => Some(a.cmp(b)),
+        _ => None,
+    }
+}
+
+fn satisfies_range(value: &Datum, (lower, upper): &(RangeBound, RangeBound)) -> bool {
+    lower.as_ref().is_none_or(|(bound, exclusive)| {
+        compare_bounds(value, bound)
+            .is_some_and(|order| order.is_gt() || (order.is_eq() && !exclusive))
+    }) && upper.as_ref().is_none_or(|(bound, exclusive)| {
+        compare_bounds(value, bound)
+            .is_some_and(|order| order.is_lt() || (order.is_eq() && !exclusive))
+    })
+}
+
+fn trailing_range_bounds<'a>(
+    conditions: impl Iterator<Item = &'a Expression>,
+) -> Option<(RangeBound, RangeBound)> {
+    let mut lower: RangeBound = None;
+    let mut upper: RangeBound = None;
+    for filter in conditions {
+        let Some((is_lower, exclusive, value)) = range_comparison(filter) else {
+            continue;
+        };
+        let bound = if is_lower { &mut lower } else { &mut upper };
+        if let Some((current, current_exclusive)) = bound {
+            let order = compare_bounds(&value, current)?;
+            let stronger = if is_lower {
+                order.is_gt()
+            } else {
+                order.is_lt()
+            };
+            if !stronger && !(order.is_eq() && exclusive && !*current_exclusive) {
+                continue;
+            }
+        }
+        *bound = Some((value, exclusive));
+    }
+    if let (Some((low, low_exclusive)), Some((high, high_exclusive))) = (&lower, &upper) {
+        let order = compare_bounds(low, high)?;
+        if order.is_gt() || (order.is_eq() && (*low_exclusive || *high_exclusive)) {
+            return None;
+        }
+    }
+    Some((lower, upper))
+}
+
 /// 用过滤首个值构造点查 Range。
 fn range_from_filter(expression: &Expression) -> Option<Range> {
     let value = filter_values(expression).into_iter().next()?;

@@ -28,7 +28,7 @@
 | `getEqualCondSelectivity` / `crossValidationSelectivity` | 唯一索引全列点查直接按一行估算；其它点查结合索引计数、逐列点范围和范围外启发式。 |
 | `outOfRangeEQSelectivity` / `outOfRangeFullNDV` | 对 ANALYZE 后新增/删除导致的范围外值平滑估算；`outOfRangeBetweenRate`（100）作为 NDV 下限。 |
 | `IsLastBucketEndValueUnderrepresented` | 当修改量、新增行规模和最后桶上界同时满足阈值时，识别最后值 Repeat 可能被陈旧统计低估。 |
-| `CollectFilters4MVIndex` / `BuildPartialPaths4MVIndex` | 可变全局可选回调，保持 Go 为规避 import cycle 的注入形状；当前 Rust 仓库中初值为 `None`，未找到生产赋值。 |
+| `CollectFilters4MVIndex` / `BuildPartialPaths4MVIndex` | 两个回调接收同一个 `IndexInfo`，其中包含各索引列的前缀长度。当前 Rust 仓库尚无生产赋值。 |
 | `BuildPartialPaths4MVIndexResult` | 承载 Go 多返回值的临时结构；partial path 使用 `'static` 引用，是未来接线必须审查的生命周期边界。 |
 
 辅助常量 `unknownColumnID`、`staleLastBucketThreshold`（0.3）和 `valueAwareRowAddedThreshold`（0.5）分别服务于列/常量识别和最后桶启发式；`compareType`、`getConstantColumnID`、`isColEqCorCol` 保留 Go 的判定顺序。
@@ -47,6 +47,8 @@
 8. 仍有未覆盖位时，从普通默认因子、字符串匹配默认值、否定字符串匹配默认值中取适用的最小值乘入。最终结果下限为 `1 / RealtimeCount`，即正常非空表至少估算一行。
 
 `GetSelectivityByFilter` 先拒绝可变副作用、相关列、多列、缺失类型、新排序规则下的非二进制字符串、非 stats v2 或无完整统计；随后分别对 TopN 值、每个直方图桶的上下界及 NULL 构造单列 chunk，调用 `VectorizedFilter`，按各部分在总计数中的权重求和。`CalcTotalSelectivityForMVIdxPath` 则根据 access conditions 是否触及 MV Index 虚拟列选择表实时行数或缩放后的索引行数作为分母。
+
+`getMaskAndSelectivityForMVIndex` 按统计中的索引列序匹配谓词列，遇到缺列就停止扩展前缀。收集与构造回调复用同一份索引元数据。构造成功后，被接纳的末端范围谓词与其他访问条件一同映射回输入掩码。
 
 ## 数据与状态
 
@@ -81,7 +83,7 @@
 - ranger 构造、行数估算、TopN datum 解码和向量过滤通过 `Result` 向上返回。`Selectivity` 构建列/索引范围的错误会终止主入口；字符串辅助估算错误则降级为 warning。
 - DNF 子项递归失败不会使整个主估算失败，而是打印 debug 并使用 `SelectivityFactor`；这是有意的可用性回退，但会降低精度。
 - `GetSelectivityByFilter` 用 `(false, 0.0)` 表示“不适用”，区别于错误。它只支持安全的单列表达式和 stats v2；新排序规则的非二进制字符串明确不做样本恢复。
-- `getMaskAndRanges` 在列类型缺失时返回空覆盖/空范围；未知 range type 会 panic。索引遍历中的 `expect`/`unwrap` 依赖 `HistColl` 内部映射一致，MV Index 路径也假定可取得索引元数据。
+- `getMaskAndRanges` 在列类型缺失时返回空覆盖/空范围。未知 range type 会 panic。MV Index 收集入口在索引元数据或可用列前缀缺失时返回不适用。
 - 最终至少一行的下限只在主入口非空表路径生效；常量 false/NULL 先把结果乘为零，随后仍被提升到 `1 / RealtimeCount`，与 Go 当前行为一致。
 - `outOfRangeEQSelectivity` 在没有新增行时返回 0；否则以 NDV 下限平滑并受新增行比例约束。`outOfRangeFullNDV` 的返回值是“估计行数”而非选择率，最小为 1（`modifyCount == 0` 例外）。
 - `GetSelectivityByFilter` 中 `totalCnt` 来自 TopN、Histogram 非 NULL 数及 NULL 数；代码未单独防御三者总和为零，调用方应维持有效 stats v2 不变量。

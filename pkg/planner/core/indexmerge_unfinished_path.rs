@@ -113,7 +113,7 @@ pub fn initUnfinishedPathsFromExpr(
         let filters = split_cnf(expression);
         unfinished.needKeepFilter = filters.iter().any(|f| f.name.starts_with("root-only:"));
         if isMVIndexPath(candidate) {
-            let (access, remaining, kind) = collectFilters4MVIndex(&filters, columns);
+            let (access, remaining, kind) = collectFilters4MVIndex(&filters, columns, index);
             if !access.is_empty() && matches!(kind, MULTI_VALUES_OR_MV_TP | SINGLE_VALUE_MV_TP) {
                 unfinished.initedWithValidRange = true;
                 unfinished.usableFilters = access;
@@ -211,10 +211,9 @@ pub fn buildIntoAccessPath(
         for item in branch.into_iter().flatten() {
             let original = item.path?;
             if isMVIndexPath(&original) {
-                let (access, remaining, kind) = collectFilters4MVIndex(
-                    &item.usableFilters,
-                    original.index.as_ref()?.columns.as_slice(),
-                );
+                let index = original.index.as_ref()?;
+                let (access, remaining, kind) =
+                    collectFilters4MVIndex(&item.usableFilters, &index.columns, index);
                 if access.is_empty() {
                     continue;
                 }

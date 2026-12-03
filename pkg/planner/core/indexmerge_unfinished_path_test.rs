@@ -87,6 +87,42 @@ fn non_mv_or_requires_more_than_one_physical_index() {
 }
 
 #[test]
+fn test_generatemv_index_merge_partial_paths4_and_commit_50f33bc_or_materialization() {
+    let full = index_path(vec![0, 1], false, true, 100.0);
+    let mut prefix = full.clone();
+    prefix.index.as_mut().unwrap().prefix_lengths = vec![None, Some(10)];
+    let ds = IndexMergeDataSource::default();
+    let mut unfinished = genUnfinishedPathFromORList(
+        &ds,
+        &[expression("member-of:1", 0), expression("member-of:2", 0)],
+        &[full, prefix],
+    )
+    .unwrap();
+    // Supply the range alongside the collected array condition in each OR branch.
+    let first_branch = &mut unfinished.orBranches[0];
+    first_branch[1] = None;
+    first_branch[0]
+        .as_mut()
+        .unwrap()
+        .usableFilters
+        .push(expression("gt:100", 1));
+    let second_branch = &mut unfinished.orBranches[1];
+    second_branch[0] = None;
+    second_branch[1]
+        .as_mut()
+        .unwrap()
+        .usableFilters
+        .push(expression("gt:\"abc\"", 1));
+    let conditions = [expression("or:member-of:1|member-of:2", 0)];
+    let candidate = buildIntoAccessPath(&ds, unfinished, &conditions, 0).unwrap();
+    let scans = &candidate.partial_index_paths;
+    assert_eq!(scans[0].ranges[0].low, [Datum::Int(1), Datum::Int(100)]);
+    assert!(scans[0].ranges[0].low_exclusive);
+    assert_eq!(scans[1].ranges[0].low, [Datum::Int(2)]);
+    assert_eq!(candidate.table_filters[0].name, conditions[0].name);
+}
+
+#[test]
 fn unique_point_ranges_beat_lower_row_count_scans() {
     let point = AccessPath {
         index: index_path(vec![0], true, false, 0.0).index,

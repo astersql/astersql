@@ -851,29 +851,54 @@ pub fn getMaskAndSelectivityForMVIndex(
     id: i64,
     exprs: &[expression::ExprBox],
 ) -> (f64, i64, bool) {
-    let col_ids = &coll.MVIdx2Columns[&id];
-    let cols = expression::ExtractColumnsMapFromExpressions(|_| true, exprs)
-        .into_values()
-        .filter(|column| col_ids.contains(&column.UniqueID))
-        .collect::<Vec<_>>();
-    if cols.is_empty() {
-        return (1.0, 0, false);
-    }
     let Some(collect_filters) = (unsafe { CollectFilters4MVIndex }) else {
         return (1.0, 0, false);
     };
     let Some(build_partial_paths) = (unsafe { BuildPartialPaths4MVIndex }) else {
         return (1.0, 0, false);
     };
-    let (accessConds, _, _) = collect_filters(ctx, exprs, &cols);
-    let stats_info = coll.GetIdx(id).unwrap().InfoRef();
+    estimate_mv_index_selectivity(ctx, coll, id, exprs, collect_filters, build_partial_paths)
+}
+
+pub(super) fn estimate_mv_index_selectivity(
+    ctx: &dyn planctx::PlanContext,
+    coll: &statistics::HistColl,
+    id: i64,
+    exprs: &[expression::ExprBox],
+    collect_filters: CollectMvFilters,
+    build_partial_paths: BuildMvPaths,
+) -> (f64, i64, bool) {
+    let (Some(col_ids), Some(stats_info)) = (
+        coll.MVIdx2Columns.get(&id),
+        coll.GetIdx(id).and_then(|stats| stats.Info.as_ref()),
+    ) else {
+        return (1.0, 0, false);
+    };
+    let mut expr_columns = expression::ExtractColumnsMapFromExpressions(|_| true, exprs);
+    let cols = col_ids
+        .iter()
+        .map_while(|id| expr_columns.remove(id))
+        .collect::<Vec<_>>();
+    if cols.is_empty() {
+        return (1.0, 0, false);
+    }
     let model_info = model::IndexInfo {
         ID: stats_info.ID,
         Unique: stats_info.Unique,
         MVIndex: stats_info.MVIndex,
         ConditionExprString: stats_info.ConditionExprString.clone(),
+        Columns: stats_info
+            .Columns
+            .iter()
+            .map(|column| model::IndexColumn {
+                Name: parser_ast_dependency::NewCIStr(&column.Name),
+                Length: column.Length as isize,
+                ..Default::default()
+            })
+            .collect(),
         ..Default::default()
     };
+    let (accessConds, _, _) = collect_filters(ctx, exprs, &cols, &model_info);
     let res = build_partial_paths(ctx, &accessConds, &cols, &model_info, coll);
     if res.err.is_some() || !res.ok {
         return (1.0, 0, false);
@@ -1216,24 +1241,23 @@ pub fn crossValidationSelectivity(
 
 /// CollectFilters4MVIndex 和 BuildPartialPaths4MVIndex 在 Go 中由 planner/core 注入，用于避免 import cycle。
 // / Rust 保留函数变量形状，后续跨模块迁移时再接入真实实现。
-pub static mut CollectFilters4MVIndex: Option<
-    fn(
-        &dyn planctx::PlanContext,
-        &[expression::ExprBox],
-        &[expression::Column],
-    ) -> (Vec<expression::ExprBox>, Vec<expression::ExprBox>, i32),
-> = None;
+type CollectMvFilters = fn(
+    &dyn planctx::PlanContext,
+    &[expression::ExprBox],
+    &[expression::Column],
+    &model::IndexInfo,
+) -> (Vec<expression::ExprBox>, Vec<expression::ExprBox>, i32);
+pub static mut CollectFilters4MVIndex: Option<CollectMvFilters> = None;
 
 /// 由 planner/core 注入的 MV Index partial path 构建回调，形状与 Go 注入函数一致。
-pub static mut BuildPartialPaths4MVIndex: Option<
-    fn(
-        &dyn planctx::PlanContext,
-        &[expression::ExprBox],
-        &[expression::Column],
-        &model::IndexInfo,
-        &statistics::HistColl,
-    ) -> BuildPartialPaths4MVIndexResult,
-> = None;
+type BuildMvPaths = fn(
+    &dyn planctx::PlanContext,
+    &[expression::ExprBox],
+    &[expression::Column],
+    &model::IndexInfo,
+    &statistics::HistColl,
+) -> BuildPartialPaths4MVIndexResult;
+pub static mut BuildPartialPaths4MVIndex: Option<BuildMvPaths> = None;
 
 /// BuildPartialPaths4MVIndexResult 是 Go 多返回值的临时承载结构。
 pub struct BuildPartialPaths4MVIndexResult {

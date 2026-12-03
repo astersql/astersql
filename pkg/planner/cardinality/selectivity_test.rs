@@ -580,6 +580,130 @@ fn selectivity_builds_ranges_for_each_appended_common_handle_column() {
 }
 
 #[test]
+fn test_get_mask_and_selectivity_formv_index_commit_50f33bc() {
+    use crate::selectivity::estimate_mv_index_selectivity;
+
+    crate::main_test::setup_for_cardinality_test();
+    let context = RangeTestContext::default();
+    let mut coll = statistics::NewHistColl(1, 100, 0, 0, 1);
+    let mut index = statistics::Index {
+        CMSketch: None,
+        TopN: None,
+        FMSketch: None,
+        Info: Some(statistics::IndexInfo {
+            ID: 1,
+            MVIndex: true,
+            Columns: ["array_value", "id"]
+                .into_iter()
+                .map(|name| statistics::IndexColumnInfo {
+                    Name: name.into(),
+                    Length: types::UnspecifiedLength,
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        Histogram: statistics::NewHistogram(
+            1,
+            0,
+            0,
+            0,
+            &types::NewFieldType(mysql::TypeBlob),
+            0,
+            0,
+        ),
+        StatsLoadedStatus: statistics::NewStatsFullLoadStatus(),
+        PhysicalID: 1,
+        StatsVer: statistics::Version2 as i64,
+    };
+    coll.MVIdx2Columns.insert(1, vec![2, 1]);
+    let compare = |operator: &str, id: i64, value: i64| {
+        expression::NewFunction(
+            context.expr.as_ref(),
+            operator,
+            *types::NewFieldType(mysql::TypeTiny),
+            vec![column_expression(id), constant_expression(value)],
+        )
+        .unwrap()
+    };
+    // The array member is represented by its equality after array expansion.
+    let filters = [
+        compare(ast::GE, 1, 100),
+        compare(ast::EQ, 2, 1),
+        compare(ast::LT, 1, 200),
+    ];
+    for (length, expected_mask) in [(types::UnspecifiedLength, 0b111), (10, 0b010)] {
+        index.Info.as_mut().unwrap().Columns[1].Length = length;
+        coll.SetIdx(1, Box::new(index.clone()));
+        let (selectivity, mask, ok) = estimate_mv_index_selectivity(
+            &context,
+            &coll,
+            1,
+            &filters,
+            |_, filters, columns, index| {
+                assert_eq!(
+                    columns
+                        .iter()
+                        .map(|column| column.UniqueID)
+                        .collect::<Vec<_>>(),
+                    [2, 1]
+                );
+                assert_eq!(index.Columns[0].Name.L, "array_value");
+                assert_eq!(index.Columns[1].Name.L, "id");
+                if index.Columns[1].Length == types::UnspecifiedLength as isize {
+                    (filters.to_vec(), Vec::new(), 4)
+                } else {
+                    (
+                        vec![filters[1].CloneExpr()],
+                        vec![filters[0].CloneExpr(), filters[2].CloneExpr()],
+                        4,
+                    )
+                }
+            },
+            |context, access, columns, index, coll| {
+                assert_eq!(
+                    index.Columns[1].Length,
+                    coll.GetIdx(1).unwrap().InfoRef().Columns[1].Length as isize
+                );
+                let lengths = [types::UnspecifiedLength, types::UnspecifiedLength];
+                let (_, ranges, _, _, _) = getMaskAndRanges(
+                    context,
+                    access,
+                    ranger::IndexRangeType,
+                    &lengths,
+                    None,
+                    columns,
+                )
+                .unwrap();
+                assert_eq!(ranges.len(), 1);
+                assert_eq!(
+                    ranges[0].LowVal.len(),
+                    if access.len() == 3 { 2 } else { 1 }
+                );
+                if access.len() == 3 {
+                    assert_eq!(ranges[0].LowVal[1].GetInt64(), 100);
+                    assert_eq!(ranges[0].HighVal[1].GetInt64(), 200);
+                    assert!(!ranges[0].LowExclude);
+                    assert!(ranges[0].HighExclude);
+                }
+                let path = Box::leak(Box::new(planutil::AccessPath {
+                    CountAfterAccess: 25.0,
+                    ..Default::default()
+                }));
+                BuildPartialPaths4MVIndexResult {
+                    partialPaths: vec![path],
+                    isIntersection: false,
+                    ok: true,
+                    err: None,
+                }
+            },
+        );
+        assert!(ok);
+        assert_eq!(mask, expected_mask);
+        assert_close(0.25, selectivity);
+    }
+}
+
+#[test]
 fn prefixed_common_handle_estimation_uses_full_values_and_cached_scan_ranges() {
     crate::main_test::setup_for_cardinality_test();
     let context = RangeTestContext::default();

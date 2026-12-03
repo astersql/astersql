@@ -8,7 +8,7 @@
 
 - `generateIndexMergePath` 统一编排 OR、单 MV 索引 AND、MV/普通索引组合 AND 三类候选生成，并在 Hint 生效时裁掉普通候选。
 - `generateNormalIndexPartialPath` 与 `accessPathsForConds` 把可下推条件变成普通索引局部路径；向量索引、空条件或无法形成范围的条件不会产生候选。
-- `generateMVIndexMergePartialPaths4And`、`generateANDIndexMerge4MVIndex` 和 `generateANDIndexMerge4ComposedIndex` 从 MV 过滤提取值，构造一个或多个局部点范围，再组装 union/intersection 路径。
+- `generateMVIndexMergePartialPaths4And`、`generateANDIndexMerge4MVIndex` 和 `generateANDIndexMerge4ComposedIndex` 从 MV 过滤提取值，为每个数组值构造复合范围，再组装 union/intersection 路径。
 - `collectFilters4MVIndex`、`checkAccessFilter4IdxCol`、`jsonArrayExpr2Exprs` 等函数负责识别和转换简化表达式协议。
 - `cleanAccessPathForMVIndexHint` 与 `cleanAccessPathForFTS` 在生成后执行约束裁剪；前者只在至少找到一个匹配的合并路径时替换候选集合，后者要求 FTS 最终有 TiFlash 路径。
 - `indexmerge_unfinished_path.rs` 通过本文件的普通/MV 局部路径辅助函数物化 OR 分支，本文件则通过 `generateOtherIndexMerge` 回调其 `generateORIndexMerge`，两者共同组成 OR 路径流程。
@@ -16,7 +16,7 @@
 ## 主要符号
 
 - `pub type Result<T> = std::result::Result<T, String>`：本模块的简化错误边界；目前只有字符串错误，没有结构化错误类型。
-- `UNSPECIFIED_FILTER_TP`、`EQ_OR_IN_NON_MV_TP`、`MULTI_VALUES_OR_MV_TP`、`MULTI_VALUES_AND_MV_TP`、`SINGLE_VALUE_MV_TP`：过滤分类协议。`checkAccessFilter4IdxCol`、`collectFilters4MVIndex`、MV 路径构造及 OR 未完成路径模块共享这些值。
+- `UNSPECIFIED_FILTER_TP`、`EQ_OR_IN_NON_MV_TP`、`MULTI_VALUES_OR_MV_TP`、`MULTI_VALUES_AND_MV_TP`、`SINGLE_VALUE_MV_TP`、`RANGE_ON_NON_MV_TP`：过滤分类协议。`checkAccessFilter4IdxCol`、`collectFilters4MVIndex`、MV 路径构造及 OR 未完成路径模块共享这些值。
 - `IndexMergeHint { indexes: Vec<usize> }`：以数字下标表达允许参与合并的索引；空列表表示不限定索引。
 - `IndexMergeDataSource`：在 `DataSource` 外增加 IndexMerge 开关、Hint、临时表标志、告警列表与 FTS 索引集合。它拥有 `source`，所有生成和清理都原地修改 `source.paths`、统计信息或告警状态。
 - `generateIndexMergePath(&mut IndexMergeDataSource) -> Result<()>`：模块总入口。
@@ -33,12 +33,12 @@
 1. `generateIndexMergePath` 先检查总开关：既未启用又无 Hint、存在 `no_index_merge_hint`，或数据源是临时表时，不生成路径。若存在 Hint，退出前会清空无效 Hint 并把原因加入 `warnings`。
 2. 入口把调用前 `source.paths.len()` 记为 `regular`，并克隆 `source.conditions`，确保后续追加候选时只遍历原始普通路径。
 3. `generateOtherIndexMerge` 调用 [`indexmerge_unfinished_path.rs`](indexmerge_unfinished_path.rs) 的 `generateORIndexMerge`。后者拆分 `or:` 表达式，逐分支寻找普通/MV 局部路径，合并顶层其余 AND 条件，再为各分支选择候选并追加 union IndexMerge。
-4. `generateANDIndexMerge4MVIndex` 遍历原始 MV 路径。它用 `PrepareIdxColsAndUnwrapArrayType` 验证索引列，用 `collectFilters4MVIndex` 分类可访问与剩余过滤，再由 `buildPartialPaths4MVIndexWithPath` 为过滤值生成点查 `Range`；`JSON_CONTAINS` 类使用 intersection，其他类别按 union 组装。
-5. `generateANDIndexMerge4ComposedIndex` 先收集 MV 局部路径和已用过滤，再从显式 Hint 指定的普通索引收集非全范围路径。总局部路径超过一条时，使用 `uncovered` 保存未覆盖表过滤，并追加组合 IndexMerge。
+4. `generateANDIndexMerge4MVIndex` 以索引列顺序收集访问条件。数组列之前需要完整的 EQ/IN 点前缀。数组后第一个非点列可以合并同列多条范围比较，后续列保留过滤。字符串前缀索引列上的比较也保留过滤。
+5. `generateANDIndexMerge4ComposedIndex` 收集数组谓词和各自的局部路径，将可并入交集的局部路径与 Hint 指定的普通路径组合。总局部路径超过一条时，使用 `uncovered` 保存未覆盖表过滤。
 6. 如果 IndexMerge 使用了比 `pushed_down_conditions` 更多的条件，入口取新增候选中最大的 `count_after_access`，仅在原 `stats.row_count` 更大时把它下调，避免上层估算比合并路径还大。
 7. 有 Hint 且生成成功时，入口优先保留新生成的组合路径，否则保留所有本轮新增 IndexMerge 路径；随后依次执行 MV Hint 与 FTS 清理。
 
-局部 MV 构造的内部顺序是：`filter_values` 从 `name:values` 文本取值，`buildPartialPaths4MVIndex` 为每个值创建 `eq:<value>` 表达式，`range_from_filter` 把可解析整数写成 `Datum::Int`、其他值写成 `Datum::Bytes`，最后克隆基路径并替换访问条件、范围及行数估算。`SINGLE_VALUE_MV_TP` 在处理第一条访问过滤后停止。
+`buildPartialPaths4MVIndex` 为每个数组值单独构造扫描。普通 IN 谓词在该次扫描内展开为多个点前缀，尾部比较在每个前缀上应用相同的开闭边界。无上界时，上界只保存点前缀。仅有上界时，下界排除该前缀下的 NULL。互斥的区间不会生成候选。
 
 ## 数据与状态
 
@@ -76,8 +76,8 @@
 - 禁用、`NO_INDEX_MERGE` 或临时表不是硬错误；有 Hint 时转换为 warning 并清空 Hint，无 Hint 时只返回 `Ok(())`。
 - OR 生成的错误、MV 局部路径构造错误和 FTS 清理错误使用 `?` 向上传播。当前 MV 构造大多用 `Ok(None)` 表示不适用，真正明确的硬错误主要来自 `cleanAccessPathForFTS`：FTS 激活却没有 TiFlash 路径。
 - `accessPathsForConds` 对空条件、Hint 排除、无法解析出任何范围返回 `None`；候选索引为 vector 时 `generateNormalIndexPartialPath` 直接拒绝。
-- `PrepareIdxColsAndUnwrapArrayType` 在要求 MV 但索引不是 MV、或索引列与表列无交集时返回 `None`。与函数名相比，它并未操作真实数组类型，只过滤数字列下标。
-- `checkAccessFilter4IdxCol` 要求列匹配，并只识别 `member-of:`、`json-contains:`、`json-overlaps:`、`eq:`、`in:`。空 JSON 值列表不可访问；单元素 contains/overlaps 会降为 `SINGLE_VALUE_MV_TP`。
+- 要求 MV 时，`PrepareIdxColsAndUnwrapArrayType` 需要已解析的全部索引列，保留索引列顺序。
+- `checkAccessFilter4IdxCol` 识别 `member-of:`、`json-contains:`、`json-overlaps:`、`eq:`、`in:` 和 `gt:`、`ge:`、`lt:`、`le:`。范围操作符使用已归一化的列和字面量，保留列间比较。单元素 contains/overlaps 使用单值类型，空值列表不能构造访问范围。
 - `isSafeTypeConversion4MVIndexRange` 只比较本地 `eval_type` 家族：Int/UInt、String/Bytes 分别兼容，而 Float 与 Decimal 属于不同家族；长度、小数位和 unsigned 标志不参与判断。
 - `jsonValue2Expr` 不接受 `Null`、`Vector`，数值解析失败返回 `None`；`jsonArrayExpr2Exprs` 把任一元素转换失败提升为带原值的字符串错误。
 - MV Hint 清理有意保守：若没有任何匹配指定索引的合并路径，则保留原路径集合，避免 Hint 清理把全部候选删除；该不变量由独立单元测试覆盖。
@@ -98,7 +98,7 @@ Rust 保留了主要函数族和大体顺序：总入口生成其他/单 MV/组�
 - Go 使用真实 `logicalop.DataSource`、表达式树、表/索引元数据、ranger、直方图选择率和 session/statement context；Rust 本文件使用 `IndexMergeDataSource` 与字符串编码表达式，范围和行数估算是简化算法。
 - Go Hint 按索引名且不区分大小写；Rust Hint 按 `source.paths` 数字下标，`indexMergeContainSpecificIndex` 又用局部路径首列下标和 Hint 数字集合匹配。这是本地模型约定，不应描述为完整索引名语义。
 - Go `accessPathsForConds` 同时支持 table path、common/int handle、真实统计派生与 full-range 判断；Rust 通过候选克隆和简易点范围完成。
-- Go `collectFilters4MVIndex` 按复合索引列序逐列选择访问条件，导出的 mutation API 会枚举同一 MV 列的多条件组合；Rust `collectFilters4MVIndex` 只围绕第一列及首个确定分类分组，`CollectFilters4MVIndexMutations` 仅把该结果追加到输出，并未返回 Go 的 MV 列偏移和 mutation 集合。
+- 两端的收集器均按复合索引列序选择访问条件，并将范围留在最后一个可用的非数组列。Rust 的 mutation 收集器返回数组谓词在访问条件中的替换位置，以及该位置的全部候选谓词。
 - Go MV 构造检查虚拟数组列、JSON path 对应关系、空数组正确性、类型转换、索引过滤与直方图选择率；Rust 以表达式名称拆值并用固定除法/求和/最小值估算。
 - Go 总入口不调用 FTS 清理，而是由 `stats.go` 紧接着调用；Rust 总入口内部调用 `cleanAccessPathForFTS`。
 - Go 规划主链已调用入口；Rust 总入口尚无生产调用点，且 `logical_datasource.rs` 的现有 DNF union 逻辑只覆盖部分能力。

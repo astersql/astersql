@@ -36,10 +36,10 @@
 2. 它只克隆调用前已有的 `source.paths[..candidate_count]`，调用 `genUnfinishedPathFromORList`。任一 OR 分支完全找不到可用索引时，`?` 使该 OR 候选变为 `None`。
 3. `initUnfinishedPathsFromExpr` 对普通索引先调用 `generateNormalIndexPartialPath`。成功时直接标记 `initedWithValidRange`，保存是否需要残余过滤，并停止处理该候选。
 4. 若候选没有 `index` 元数据，该槽位立即为 `None`。否则表达式经 `split_cnf` 拆分；名称以 `root-only:` 开头的条件会设置 `needKeepFilter`。
-5. 对 MV 索引，先用 `collectFilters4MVIndex` 识别多值 OR 或单值 MV 条件；有访问条件时记录有效范围，剩余条件会要求保留过滤。
+5. 对 MV 索引，将该候选的索引元数据交给 `collectFilters4MVIndex`。若多值 OR 或单值 MV 条件形成点前缀，收集符合索引顺序的末端标量范围。剩余条件会要求保留原过滤。
 6. 若直接路径仍未成功，则逐索引列调用 `checkAccessFilter4IdxCol`。每列最多取一个尚未收集的合格条件；存在未收集 CNF 项时保留源过滤。所有候选均无可用信息时，函数返回 `None`。
 7. `handleTopLevelANDList` 对 OR 之外的每个条件重复上述初始化，并由 `mergeANDItemIntoUnfinishedIndexMergePath` 把可用过滤追加到所有位置对应的 OR 分支槽位。
-8. `buildIntoAccessPath` 为每个 OR 分支构造候选方案。MV 条件可能展开成多条局部路径；普通索引方案是一条局部路径。某个分支没有任何可构建方案时，整个 IndexMerge 候选失败。
+8. `buildIntoAccessPath` 为每个 OR 分支构造候选方案。MV 分支用原索引元数据重新核对末端范围，再按数组值展开局部路径。普通索引方案是一条局部路径。某个分支没有可构建方案时，整个 IndexMerge 候选失败。
 9. 每个分支用 `cmpAlternatives` 排序并取第一组，再扁平化为最终 `decided`。少于两条局部路径时失败；若完全不含 MV 路径且只涉及一个物理索引身份，也失败。
 10. 最终 `AccessPath.partial_index_paths` 保存已决定路径，`table_filters` 默认保存 OR 外的顶层条件；若任何局部路径要求重检当前 OR，则把原 OR 条件也加入。`count_after_access` 使用各分支行数之和并受表行数上限约束。
 

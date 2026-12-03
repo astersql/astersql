@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::find_best_task::{AccessPath, IndexInfo};
+use crate::find_best_task::{AccessPath, Datum, IndexInfo};
 use crate::indexmerge_path::{
     IndexMergeDataSource, IndexMergeHint, SINGLE_VALUE_MV_TP, checkAccessFilter4IdxCol,
-    cleanAccessPathForFTS, cleanAccessPathForMVIndexHint, indexMergeContainSpecificIndex,
+    cleanAccessPathForFTS, cleanAccessPathForMVIndexHint, generateANDIndexMerge4MVIndex,
+    generateIndexMergePath, generateMVIndexMergePartialPaths4And, indexMergeContainSpecificIndex,
     isSafeTypeConversion4MVIndexRange,
 };
 use crate::task::{Expression, FieldType, StoreType, TypeCode};
@@ -154,4 +155,185 @@ fn fts_cleanup_keeps_only_tiflash_and_errors_when_unavailable() {
         ..AccessPath::default()
     }];
     assert!(cleanAccessPathForFTS(&mut ds).is_err());
+}
+
+#[test]
+fn test_generatemv_index_merge_partial_paths4_and_commit_50f33bc() {
+    let mut path = index_path(1, true);
+    path.index.as_mut().unwrap().columns.push(2);
+    let mut ds = IndexMergeDataSource::default();
+    ds.source.paths.push(path);
+    let filters = [
+        Expression {
+            name: "member-of:1".into(),
+            column: Some(1),
+            ..Default::default()
+        },
+        Expression {
+            name: "ge:100".into(),
+            column: Some(2),
+            ..Default::default()
+        },
+        Expression {
+            name: "lt:200".into(),
+            column: Some(2),
+            ..Default::default()
+        },
+    ];
+    let (parts, used) = generateMVIndexMergePartialPaths4And(&ds, 1, &filters).unwrap();
+    assert_eq!(used.len(), 3);
+    assert_eq!(parts.len(), 1);
+    let range = &parts[0].ranges[0];
+    assert_eq!(range.low, [Datum::Int(1), Datum::Int(100)]);
+    assert_eq!(range.high, [Datum::Int(1), Datum::Int(200)]);
+    assert!(!range.low_exclusive);
+    assert!(range.high_exclusive);
+
+    ds.enable_index_merge = true;
+    ds.source.conditions = filters.to_vec();
+    generateIndexMergePath(&mut ds).unwrap();
+    let candidate = &ds.source.paths[1];
+    assert!(candidate.table_filters.is_empty());
+    let scan = &candidate.partial_index_paths[0].ranges[0];
+    assert_eq!(scan.low, range.low);
+    assert_eq!(scan.high, range.high);
+    assert_eq!(scan.low_exclusive, range.low_exclusive);
+    assert_eq!(scan.high_exclusive, range.high_exclusive);
+}
+
+fn mv_predicate(column: usize, name: &str) -> Expression {
+    Expression {
+        column: Some(column),
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_generatemv_index_merge_partial_paths4_and_commit_50f33bc_leading_points_and_residuals() {
+    let mut path = index_path(1, true);
+    path.index.as_mut().unwrap().columns.extend([2, 3, 4]);
+    let mut ds = IndexMergeDataSource::default();
+    ds.source.paths.push(path);
+    for leading in [["gt:1", "in:[2,3]"], ["in:[2,3]", "gt:1"]] {
+        let filters = [
+            mv_predicate(1, leading[0]),
+            mv_predicate(1, leading[1]),
+            mv_predicate(2, "member-of:1"),
+            mv_predicate(2, "member-of:2"),
+            mv_predicate(3, "le:5"),
+            mv_predicate(4, "eq:1"),
+        ];
+        let (parts, used) = generateMVIndexMergePartialPaths4And(&ds, 1, &filters).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(used.len(), 4);
+        assert!(
+            !used
+                .values()
+                .any(|filter| filter.name == "gt:1" || filter.column == Some(4))
+        );
+        for (part, array_value) in parts.iter().zip([1, 2]) {
+            assert_eq!(part.ranges.len(), 2);
+            for (range, leading_value) in part.ranges.iter().zip([2, 3]) {
+                assert_eq!(
+                    range.low,
+                    [
+                        Datum::Int(leading_value),
+                        Datum::Int(array_value),
+                        Datum::Null
+                    ]
+                );
+                assert_eq!(
+                    range.high,
+                    [
+                        Datum::Int(leading_value),
+                        Datum::Int(array_value),
+                        Datum::Int(5)
+                    ]
+                );
+                assert!(range.low_exclusive);
+                assert!(!range.high_exclusive);
+            }
+        }
+    }
+    let (parts, _) = generateMVIndexMergePartialPaths4And(
+        &ds,
+        1,
+        &[mv_predicate(1, "gt:1"), mv_predicate(2, "member-of:1")],
+    )
+    .unwrap();
+    assert!(
+        parts.is_empty(),
+        "a range cannot reach a following array column"
+    );
+}
+
+#[test]
+fn test_generatemv_index_merge_partial_paths4_and_commit_50f33bc_single_index_modes() {
+    for (predicate, values) in [
+        ("member-of:1", &[1][..]),
+        ("json-contains:[1,2]", &[1, 2][..]),
+        ("json-overlaps:[1,2]", &[1, 2][..]),
+    ] {
+        let mut path = index_path(1, true);
+        path.index.as_mut().unwrap().columns.extend([2, 3]);
+        let mut ds = IndexMergeDataSource::default();
+        ds.source.paths.push(path);
+        let filters = [
+            mv_predicate(1, predicate),
+            mv_predicate(2, "eq:5"),
+            mv_predicate(3, "gt:100"),
+        ];
+        generateANDIndexMerge4MVIndex(&mut ds, 1, &filters).unwrap();
+        let candidate = &ds.source.paths[1];
+        assert_eq!(candidate.partial_index_paths.len(), values.len());
+        assert!(candidate.table_filters.is_empty());
+        for (part, &value) in candidate.partial_index_paths.iter().zip(values) {
+            let range = &part.ranges[0];
+            assert_eq!(
+                range.low,
+                [Datum::Int(value), Datum::Int(5), Datum::Int(100)]
+            );
+            assert_eq!(range.high, [Datum::Int(value), Datum::Int(5)]);
+            assert!(range.low_exclusive);
+            assert!(!range.high_exclusive);
+        }
+    }
+}
+
+#[test]
+fn test_generatemv_index_merge_partial_paths4_and_commit_50f33bc_ineligible_ranges() {
+    for (bound, prefix) in [("gt:\"abc\"", Some(10)), ("gt:column:a", None)] {
+        let mut path = index_path(1, true);
+        let index = path.index.as_mut().unwrap();
+        index.columns.push(2);
+        index.prefix_lengths = vec![None, prefix];
+        let mut ds = IndexMergeDataSource::default();
+        ds.source.paths.push(path);
+        let filters = [mv_predicate(1, "member-of:1"), mv_predicate(2, bound)];
+        generateANDIndexMerge4MVIndex(&mut ds, 1, &filters).unwrap();
+        let candidate = &ds.source.paths[1];
+        assert_eq!(candidate.table_filters[0].name, bound);
+        let part = &candidate.partial_index_paths[0];
+        assert_eq!(part.access_conditions.len(), 1);
+        assert!(part.ranges[0].is_point_non_nullable());
+    }
+
+    let mut path = index_path(1, true);
+    let index = path.index.as_mut().unwrap();
+    index.columns.push(2);
+    index.prefix_lengths = vec![None, Some(10)];
+    let mut ds = IndexMergeDataSource::default();
+    ds.source.paths.push(path);
+    let mut bound = mv_predicate(2, "gt:\"abc\"");
+    bound.return_type = Some(FieldType {
+        flen: 10,
+        ..field_type(TypeCode::String, false)
+    });
+    generateANDIndexMerge4MVIndex(&mut ds, 1, &[mv_predicate(1, "member-of:1"), bound]).unwrap();
+    let candidate = &ds.source.paths[1];
+    assert!(candidate.table_filters.is_empty());
+    let range = &candidate.partial_index_paths[0].ranges[0];
+    assert_eq!(range.low, [Datum::Int(1), Datum::Bytes(b"abc".to_vec())]);
+    assert!(range.low_exclusive);
 }

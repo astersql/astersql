@@ -13,9 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use astersql_planner_core::find_best_task::{AccessPath, Datum, IndexInfo};
 use astersql_planner_core::indexmerge_path::{
-    CollectFilters4MVIndexMutations, EQ_OR_IN_NON_MV_TP, MULTI_VALUES_AND_MV_TP,
-    MULTI_VALUES_OR_MV_TP, SINGLE_VALUE_MV_TP, checkAccessFilter4IdxCol,
+    CollectFilters4MVIndexMutations, IndexMergeDataSource, MULTI_VALUES_AND_MV_TP,
+    checkAccessFilter4IdxCol, generateMVIndexMergePartialPaths4And,
 };
 use astersql_planner_core::task::Expression;
 use astersql_testkit::mockstore::CreatePlannerTestStoreAndDomain;
@@ -178,64 +179,103 @@ fn new_testkit() -> TestKit {
 /// JSON_OVERLAPS 必须按过滤种类分组，普通等值条件不能被误归入 MV 条件。
 #[test]
 fn test_collect_filters4_mv_index_mutations() {
-    let mut tk = new_testkit();
+    let (store, domain) = CreatePlannerTestStoreAndDomain();
+    let mut tk = TestKit::new(store);
     tk.MustExec("use test", Vec::new());
     tk.MustExec("drop table if exists t", Vec::new());
     tk.MustExec("create table t(a int, b int, domains json null, images json null, KEY `a_domains_b` (a, (cast(`domains` as char(253) array)), b))", Vec::new());
-    tk.MustQuery("explain select * from t where '15975127' member of (domains) and '15975128' member of (domains) and a = 1 and b = 2", Vec::new());
-    let filters = vec![
-        Expression {
-            name: "eq:1".into(),
-            column: Some(1),
-            ..Default::default()
-        },
-        Expression {
-            name: "member-of:15975127".into(),
-            column: Some(1),
-            ..Default::default()
-        },
-        Expression {
-            name: "member-of:15975128".into(),
-            column: Some(1),
-            ..Default::default()
-        },
-        Expression {
-            name: "json-overlaps:[1,2]".into(),
-            column: Some(1),
-            ..Default::default()
-        },
-    ];
-    assert_eq!(
-        checkAccessFilter4IdxCol(&filters[0], Some(1)),
-        (true, EQ_OR_IN_NON_MV_TP)
-    );
-    assert_eq!(
-        checkAccessFilter4IdxCol(&filters[1], Some(1)),
-        (true, SINGLE_VALUE_MV_TP)
-    );
-    assert_eq!(
-        checkAccessFilter4IdxCol(&filters[3], Some(1)),
-        (true, MULTI_VALUES_OR_MV_TP)
-    );
-
-    let mut access = Vec::new();
-    let mut remaining = Vec::new();
-    let kind = CollectFilters4MVIndexMutations(&filters, &[1], &mut access, &mut remaining);
-    assert_eq!(kind, EQ_OR_IN_NON_MV_TP);
-    assert_eq!(access.len(), 3);
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].name, "json-overlaps:[1,2]");
-    assert_eq!(
-        checkAccessFilter4IdxCol(
-            &Expression {
-                name: "json-contains:[1,2]".into(),
-                column: Some(1),
-                ..Default::default()
-            },
-            Some(1),
+    domain.reload().unwrap();
+    let table = domain.table_by_name("test", "t").unwrap();
+    let meta = table.FindIndexByName("a_domains_b").unwrap();
+    assert!(meta.MVIndex);
+    let index = IndexInfo {
+        columns: meta
+            .Columns
+            .iter()
+            .map(|column| column.Offset as usize)
+            .collect(),
+        prefix_lengths: meta
+            .Columns
+            .iter()
+            .map(|column| usize::try_from(column.Length).ok())
+            .collect(),
+        unique: meta.Unique,
+        global: meta.Global,
+        multi_valued: meta.MVIndex,
+        vector: false,
+    };
+    let [a, domains, b] = index.columns.as_slice() else {
+        panic!("expected (a, CAST(domains AS ARRAY), b)");
+    };
+    let filter = |name: &str, column: usize| Expression {
+        name: name.into(),
+        column: Some(column),
+        ..Default::default()
+    };
+    for (suffix, expected_suffix) in [
+        (vec![filter("eq:2", *b)], vec!["eq:2"]),
+        (
+            vec![filter("ge:2", *b), filter("lt:5", *b)],
+            vec!["ge:2", "lt:5"],
         ),
+    ] {
+        let mut filters = vec![
+            filter("member-of:15975127", *domains),
+            filter("member-of:15975128", *domains),
+            filter("eq:1", *a),
+        ];
+        filters.extend(suffix);
+        let (access, remaining, mv_offset, mutations) =
+            CollectFilters4MVIndexMutations(&filters, &index.columns, &index);
+        let expected = ["eq:1", "member-of:15975127"]
+            .into_iter()
+            .chain(expected_suffix)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            access
+                .iter()
+                .map(|term| term.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(remaining.is_empty());
+        assert_eq!(mv_offset, Some(1));
+        assert_eq!(
+            mutations
+                .iter()
+                .map(|term| term.name.as_str())
+                .collect::<Vec<_>>(),
+            ["member-of:15975127", "member-of:15975128"]
+        );
+    }
+    assert_eq!(
+        checkAccessFilter4IdxCol(&filter("json-contains:[1,2]", *domains), Some(*domains)),
         (true, MULTI_VALUES_AND_MV_TP)
     );
+
+    let predicates = [
+        filter("eq:1", *a),
+        filter(r#"member-of:"15975127""#, *domains),
+        filter(r#"member-of:"15975128""#, *domains),
+        filter("ge:2", *b),
+        filter("lt:5", *b),
+    ];
+    let mut ds = IndexMergeDataSource::default();
+    ds.source.paths.push(AccessPath {
+        index: Some(index),
+        ..Default::default()
+    });
+    let (scans, used) = generateMVIndexMergePartialPaths4And(&ds, 1, &predicates).unwrap();
+    assert_eq!(scans.len(), 2);
+    assert_eq!(used.len(), predicates.len());
+    for (scan, member) in scans.iter().zip(["15975127", "15975128"]) {
+        let range = &scan.ranges[0];
+        let member = Datum::Bytes(member.as_bytes().to_vec());
+        assert_eq!(range.low, [Datum::Int(1), member.clone(), Datum::Int(2)]);
+        assert_eq!(range.high, [Datum::Int(1), member, Datum::Int(5)]);
+        assert!(!range.low_exclusive);
+        assert!(range.high_exclusive);
+    }
 }
 
 /// 对应 Go TestMultiMVIndexRandom 的稳定核心：多个 JSON 值展开为多个
