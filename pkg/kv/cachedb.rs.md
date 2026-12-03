@@ -2,12 +2,11 @@
 
 ## 文件定位
 
-`MemManager::UnionGet` 实现“缓存优先、快照回源、成功后回填”的读取流程；`MemManager::Delete` 以 table ID 为粒度使整张表的缓存失效。
+`MemManager::UnionGet` 优先读缓存，未命中时读取快照并尝试回填，最终返回快照读取结果。`MemManager::Delete` 按 table ID 使整张表的缓存失效。
 
 ## 核心职责
 
 - `cacheDB` 用 `RwLock<HashMap<i64, TableCache>>` 保存 table ID 到独立缓存的映射。每个首次出现的 table ID 都分配 `TABLE_CACHE_CAPACITY = 100 MiB`，不是所有表共享一个 100 MiB 配额。
-- `MemManager::UnionGet` 实现“缓存优先、快照回源、成功后回填”的读取流程；`MemManager::Delete` 以 table ID 为粒度使整张表的缓存失效。
 - `TableCache` 和 `CacheSegment` 在本文件内部移植 `coocood/freecache v1.2.1` 被此 API 使用的固定容量、256 分段、xxHash64 定位、环形写入、近似按访问时间淘汰及覆盖写行为，从而避免 Rust 版本只是一个无容量约束的 `HashMap`。
 - 写入前保持 Go/freecache 的两项输入限制：key 不超过 `u16::MAX` 字节，且 key 与 value 总长不超过 `100 MiB / 1024 - 24 = 102376` 字节。
 - 缓存只保存成功读取到的值，不缓存快照错误；零长度 value 虽会写入后端，但 `cacheDB::get` 将其折叠为未命中，因此后续 `UnionGet` 仍会回源。
@@ -29,10 +28,11 @@
 2. `cacheDB::get` 获取表映射读锁，按 `tid` 找到 `TableCache`；后者计算 xxHash64，锁定一个 segment，并用 slot 内的 `hash16`、key 长度和实际 key 字节确认命中。命中会更新时间统计并复制 value 返回。
 3. 非空 value 命中时直接返回，不访问 `snapshot`。表不存在、key 不存在、entry 已被淘汰或 value 长度为零都视为未命中。
 4. 未命中时，`UnionGet` 调用 `pkg/kv/kv.rs::GetValue(ctx, snapshot, key.clone())`。它通过 `Snapshot` 继承的 `Getter` 接口读取单键；错误使用 `?` 原样向上传播，且不回填。
-5. 回源成功后，`cacheDB::set` 取得表映射写锁并先用 `entry(tableID).or_insert_with(TableCache::new)` 建立单表 100 MiB 缓存。这个建表动作发生在大小校验之前，所以被拒绝的首个写入仍会留下空表缓存。
+5. 回源成功后，`UnionGet` 尝试调用 `cacheDB::set` 回填。`set` 取得表映射写锁，并在大小校验前按需建立单表 100 MiB 缓存，所以被拒绝的首个写入仍会留下空表缓存。
 6. 输入通过长度限制后，`TableCache::insert` 锁定目标 segment。`CacheSegment::set` 若找到旧 entry 且原 `value_cap` 足够，就原位改写；否则标记旧 entry 删除，按倍增规则计算新容量，并为新 entry 腾出环形空间。
 7. `evacuate` 从最旧环形位置前进：已删除 entry 直接回收；活 entry 若访问时间不高于平均水平，或连续搬迁超过 5 次，则淘汰，否则复制到环尾并更新 slot 指针。之后插入排序指针、头、key、value并更新 `end`、`vacuum`、`total_time`、`total_count`。
-8. `Delete(tableID)` 取得表映射写锁并移除整个 `TableCache`。不存在的 table ID 是幂等空操作；移除后由 Rust drop 释放所有 segment、索引和环形缓冲。
+8. 回填完成或返回错误后，`UnionGet` 都返回快照读取到的值。
+9. `Delete(tableID)` 取得表映射写锁并移除整个 `TableCache`。不存在的 table ID 是幂等空操作；移除后由 Rust drop 释放所有 segment、索引和环形缓冲。
 
 ## 数据与状态
 
@@ -46,7 +46,7 @@ entry 的 value 容量和当前 value 长度分开记录。缩小覆盖可复用
 
 ## 依赖与调用关系
 
-上游公开关系如下：`pkg/kv/lib.rs` 装入并重导出本模块；`pkg/kv/kv.rs::Storage::GetMemCache` 返回 `&dyn MemManager`，因此上层通过 trait 使用缓存而不依赖 `cacheDB`。RustCodeGraph 报告 `cachedb.rs` 被 24 个文件使用，但对 `NewCacheDB` 返回的 trait object 以及 `UnionGet` 动态分派没有建立 callers/callees 边；精确搜索确认 `NewCacheDB` 当前直接调用位于 `pkg/kv/cachedb_test.rs` 和 `pkg/kv/assertion_1_aster_unit_test.rs`。
+`pkg/kv/lib.rs` 装入并重导出本模块。`pkg/kv/kv.rs::Storage::GetMemCache` 返回 `&dyn MemManager`，上层通过 trait 使用缓存。当前 `NewCacheDB` 的直接调用位于 `pkg/kv/cachedb_test.rs` 和 `pkg/kv/assertion_1_aster_unit_test.rs`。
 
 直接下游包括：
 
@@ -55,7 +55,7 @@ entry 的 value 容量和当前 value 长度分开记录。缩小覆盖可复用
 - `xxhash-rust` 的 `xxh64` feature；`pkg/kv/Cargo.toml` 明确声明 `xxhash-rust = { version = "0.8", features = ["xxh64"] }`。
 - `errors::New`，用于把表锁中毒和 freecache 兼容校验错误转换为 crate 的共享错误类型。
 
-当前生产适配证据也很重要：`pkg/store/driver/kv_adapter.rs::AdapterMemManager` 与 `pkg/store/mockstore/mockstorage/canonical_storage.rs` 各自实现相同 trait。修改 trait 签名会同时影响这些实现；修改本文件私有环形后端则只影响实际构造 `NewCacheDB` 的路径。
+TiKV adapter 和 mock storage 各自实现 `MemManager`，通过各自的 `GetMemCache` 返回。两处实现都在成功回源后向各自的缓存写入并返回读取结果。
 
 ## 错误处理与边界
 
@@ -64,7 +64,7 @@ entry 的 value 容量和当前 value 长度分开记录。缩小覆盖可复用
 - 每个 `CacheSegment` 的 `Mutex` 使用 `lock().unwrap()`：segment 锁中毒会 panic，而不是转成 `Error`。内部 `try_into().unwrap()` 和“live ring entry must have a slot pointer”的 `expect` 依赖数据结构不变量，损坏时也会 panic。
 - `SystemTime` 早于 Unix epoch 时 `unwrap_or_default()` 使用零时间；秒数转 `u32` 会截断。测试明确覆盖时钟倒退时的 wrapping 语义，但不提供外部可注入时钟。
 - 空 value 不构成可复用命中。它会占用缓存 entry，下一次仍回源并覆盖；这与 Go 中 `nil`/零长度切片在该路径的行为保持一致，但不适合作为“负缓存”。
-- 快照读取成功、缓存写入失败时，整个 `UnionGet` 返回写缓存错误而不是已取得的 value。调用者必须把缓存容量错误视为读取失败。
+- 超过大小限制的键值不会写入缓存。`UnionGet` 忽略回填返回的错误并返回快照值，同一键的下一次未命中仍会读取快照。快照读取的错误原样返回。
 - `Delete` 与不存在的 table ID、重复删除均安全；淘汰只代表缓存丢失，后续读取会回源，不改变底层快照。
 
 ## 并发与资源生命周期
@@ -81,11 +81,11 @@ Go 在首次 set 时调用 `freecache.NewCache(100 * 1024 * 1024)`，然后 `Set
 
 可观察差异主要来自语言错误模型。Go `sync.RWMutex` 不会返回中毒状态，Rust 外层锁可能被映射为错误、未命中或静默删除失败；Rust segment `Mutex` 中毒则 panic。Go `Delete` 先 `Clear()` 再从 map 删除，Rust 因没有逸出的 `TableCache` 引用而直接 `remove` 并 drop，最终资源效果等价。Go 依赖外部 `github.com/coocood/freecache`，Rust Cargo 只声明 `xxhash-rust`，缓存算法代码在本文件内并保留其 MIT 许可说明。
 
-仓库没有 `pkg/kv/cachedb_test.go`；Go 对照行为来自生产 `cachedb.go` 与 Rust 测试内可重放的 freecache v1.2.1 oracle。
+Go 提交 `9848e96bb72828205ebbd5160c6e4fef7e92c52d` 将 `UnionGet` 的缓存回填改为尽力写入。`pkg/kv/cachedb_test.rs` 对应 Go 的 `TestCacheDBUnionGet`，验证缓存命中跳过快照、超大值在每次未命中时均可读取，以及快照的未找到和取消错误原样返回且不会建表。
 
 ## 扩展指南
 
-- 若改变缓存命中/回源/错误传播语义，首先修改 `MemManager::UnionGet` 或 `cacheDB::{get,set}`，并同步扩展独立文件 `pkg/kv/cachedb_test.rs`；不要把 Rust 测试嵌回生产源文件。还应检查 `pkg/kv/assertion_1_aster_unit_test.rs::cache_db_preserves_freecache_entry_limits`。
+- 修改缓存命中、回源或错误传播语义时，同步更新独立测试文件 `pkg/kv/cachedb_test.rs`，并检查 `pkg/kv/assertion_1_aster_unit_test.rs::TestCacheDBUnionGet_freecache_entry_limits`。
 - 若改变 trait 方法或返回类型，必须同时检查 `pkg/store/driver/kv_adapter.rs::AdapterMemManager`、`pkg/store/mockstore/mockstorage/canonical_storage.rs` 的实现以及 `pkg/kv/kv.rs::Storage::GetMemCache`，否则 crate 级接口会断裂。
 - 若要让生产 TiKV 路径实际采用本实现，应在存储适配器的 `GetMemCache` 构造/持有点接线并补集成级证据；仅修改 `NewCacheDB` 不会自动替换当前静态 `AdapterMemManager`。
 - 若调整容量、segment 数、hash 切分、entry 头布局、淘汰、覆盖增长或时间统计，必须把它当作 Go/freecache 兼容变更：更新边界测试、segment 压力测试、覆盖 tombstone 测试和差分 digest，并确认错误文本是否仍需兼容。

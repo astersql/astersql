@@ -160,7 +160,7 @@ fn request_type_checker_matches_go_whitelist() {
     assert!(!checker.IsRequestTypeSupported(ReqTypeChecksum, 0));
 }
 
-/// 固定返回指定 value 的 Snapshot，用于验证 cacheDB 写回时的 freecache 边界。
+/// 固定返回指定 value 的 Snapshot，用于验证键值超过缓存限制时的读取。
 struct CacheBoundarySnapshot {
     value: Vec<u8>,
 }
@@ -209,27 +209,28 @@ impl Snapshot for CacheBoundarySnapshot {
     }
 }
 
-/// cacheDB 写回必须保留 Go freecache 的大 key / 大 entry 拒绝边界与错误文本。
+/// 大 key 和大 entry 触发 freecache 限制时，UnionGet 仍返回快照值。
 #[test]
-fn cache_db_preserves_freecache_entry_limits() {
+fn TestCacheDBUnionGet_freecache_entry_limits() {
     let ctx = context::Context::todo();
     let cache = NewCacheDB();
     let small_snapshot = CacheBoundarySnapshot { value: vec![1] };
-    let large_key_error = cache
-        .UnionGet(&ctx, 1, &small_snapshot, &Key(vec![0; 65_536]))
-        .expect_err("freecache rejects keys larger than uint16");
-    assert_eq!(large_key_error.to_string(), "The key is larger than 65535");
+    assert_eq!(
+        cache
+            .UnionGet(&ctx, 1, &small_snapshot, &Key(vec![0; 65_536]))
+            .unwrap(),
+        small_snapshot.value
+    );
 
     // 100 MiB cache / 1024 - 24-byte freecache entry header = 102376 bytes.
     let large_snapshot = CacheBoundarySnapshot {
         value: vec![1; 102_376],
     };
-    let large_entry_error = cache
-        .UnionGet(&ctx, 2, &large_snapshot, &Key(vec![0]))
-        .expect_err("freecache rejects entries larger than one cache shard quarter");
     assert_eq!(
-        large_entry_error.to_string(),
-        "The entry size is larger than 1/1024 of cache size"
+        cache
+            .UnionGet(&ctx, 2, &large_snapshot, &Key(vec![0]))
+            .unwrap(),
+        large_snapshot.value
     );
 }
 

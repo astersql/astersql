@@ -97,6 +97,74 @@ impl Snapshot for CountingSnapshot {
         panic!("unexpected SetOption")
     }
 }
+
+#[test]
+fn TestCacheDBUnionGet_cache_hit() {
+    let cache = NewCacheDB();
+    let ctx = Context::todo();
+    let key = Key(b"key".to_vec());
+    let value = b"value".to_vec();
+    let snapshot = CountingSnapshot {
+        calls: Default::default(),
+        value: Some(value.clone()),
+    };
+
+    for _ in 0..2 {
+        assert_eq!(cache.UnionGet(&ctx, 1, &snapshot, &key).unwrap(), value);
+    }
+    assert_eq!(snapshot.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn TestCacheDBUnionGet_oversized_value() {
+    let cache = cache();
+    let ctx = Context::todo();
+    let key = Key(b"key".to_vec());
+    let value = vec![b'v'; 200 * 1024];
+    let snapshot = CountingSnapshot {
+        calls: Default::default(),
+        value: Some(value.clone()),
+    };
+
+    assert_eq!(
+        cache.set(1, &key, &value).unwrap_err().to_string(),
+        "The entry size is larger than 1/1024 of cache size"
+    );
+    for reads in 1..=2 {
+        assert_eq!(cache.UnionGet(&ctx, 1, &snapshot, &key).unwrap(), value);
+        assert_eq!(cache.get(1, &key), None);
+        assert_eq!(
+            snapshot.calls.load(std::sync::atomic::Ordering::SeqCst),
+            reads
+        );
+    }
+}
+
+#[test]
+fn TestCacheDBUnionGet_snapshot_errors() {
+    use crate::test_fixtures::MockStorage;
+    use std::sync::Arc;
+
+    let cache = cache();
+    let ctx = Context::todo();
+    let key = Key(b"key".to_vec());
+    let cfg = Arc::new(InjectionConfig::default());
+    let store = NewInjectedStore(Box::new(MockStorage::default()), Arc::clone(&cfg));
+    let snapshot = store.GetSnapshot(NewVersion(1));
+
+    for expected in [
+        ErrNotExist.FastGenByArgs(&[]),
+        errors::New("context canceled"),
+    ] {
+        cfg.SetGetError(Some(expected.clone()));
+        let got = cache
+            .UnionGet(&ctx, 1, snapshot.as_ref(), &key)
+            .unwrap_err();
+        assert!(got.ptr_eq(&expected));
+        assert!(cache.memTables.read().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn union_get_empty_values_and_errors_are_not_hits() {
     for value in [Some(vec![]), Some(vec![7]), None] {

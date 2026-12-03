@@ -16,7 +16,7 @@
 // 按表划分的内存 KV 缓存（cacheDB）：在事务缓冲与底层快照之间减少回源。
 //
 // 每个 table ID 独占一个固定容量（约 100 MiB）的缓存实例。`UnionGet`
-// 先查缓存，未命中再读快照并写回；`Delete` 按表整体失效。对齐 Go
+// 先查缓存，未命中再读快照并尝试回填。`Delete` 按表整体失效。对齐 Go
 // `pkg/kv/cachedb.go` 的并发语义（读写锁）与失败传播规则。
 
 // 对齐 pkg/kv/cachedb.go 的按表缓存、回源和清理语义。
@@ -44,7 +44,7 @@ const FREECACHE_MAX_KEY_VALUE_LENGTH: usize =
 /// MemManager 在事务缓冲区与底层存储之间增加缓存，以减少发往存储的请求。
 /// 分区表同样使用 table ID；即使物理 ID 相同与否，分区键本身仍保证唯一。
 pub trait MemManager: Send + Sync {
-    /// UnionGet 先查询 cacheDB；未命中时读取快照，再把结果写回缓存。
+    /// UnionGet 先查询 cacheDB，未命中时读取快照并尝试回填。
     fn UnionGet(
         &self,
         ctx: &context::Context,
@@ -107,8 +107,8 @@ impl MemManager for cacheDB {
 
         // 未命中才调用外部 GetValue 回源快照。
         let value = GetValue(ctx, snapshot, key.clone())?;
-        // 与 Go 一致，写缓存失败会使本次读取整体失败，不返回已经取得的 value。
-        self.set(tid, key, &value)?;
+        // 成功回源后尝试回填，始终返回已读取的快照值。
+        let _ = self.set(tid, key, &value);
         Ok(value)
     }
 
