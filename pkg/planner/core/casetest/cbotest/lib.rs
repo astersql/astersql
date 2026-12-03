@@ -11,4 +11,6 @@
 #[cfg(test)]
 mod cbo_test;
 #[cfg(test)]
+mod clustered_index_test;
+#[cfg(test)]
 mod main_test;

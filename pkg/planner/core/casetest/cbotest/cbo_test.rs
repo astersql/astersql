@@ -397,7 +397,7 @@ fn fixture_table_stats(domain: &Domain, table: &JSONTable) -> TableStats {
     stats
 }
 
-fn load_fixture_stats(domain: &Domain, file_name: &str) {
+pub(super) fn load_fixture_stats(domain: &Domain, file_name: &str) {
     let table = fixture_json_table(file_name);
     let stats = fixture_table_stats(domain, &table);
     domain
