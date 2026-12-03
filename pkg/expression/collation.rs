@@ -462,12 +462,9 @@ pub(crate) fn deriveCollation(
                 retType,
             );
         }
-        ast::Locate
-        | ast::Instr
-        | ast::Position
-        | ast::RegexpLike
-        | ast::RegexpSubstr
-        | ast::RegexpInStr => return derive(vec![args[0].as_ref(), args[1].as_ref()], retType),
+        ast::Locate | ast::Instr | ast::Position | ast::RegexpSubstr => {
+            return derive(vec![args[0].as_ref(), args[1].as_ref()], retType);
+        }
         ast::GE | ast::LE | ast::GT | ast::LT | ast::EQ | ast::NE | ast::NullEQ | ast::Strcmp
             if argTps[0] == types::ETString =>
         {
@@ -478,7 +475,7 @@ pub(crate) fn deriveCollation(
         }
         ast::If => return derive(vec![args[1].as_ref(), args[2].as_ref()], retType),
         ast::Ifnull => return derive(vec![args[0].as_ref(), args[1].as_ref()], retType),
-        ast::Like | ast::Ilike => {
+        ast::Like | ast::Ilike | ast::RegexpLike | ast::RegexpInStr => {
             let mut ec = derive(vec![args[0].as_ref(), args[1].as_ref()], types::ETInt)?;
             ec.Coer = CoercibilityNumeric;
             ec.Repe = ASCII;

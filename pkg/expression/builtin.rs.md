@@ -48,6 +48,8 @@
 
 动态 CAST 的流程略有不同：`BuildCastFunction` 复制目标类型，继承源表达式的 NOT NULL 约束（源可空时删除目标 NOT NULL），修正 BIT 到字符串的长度、字符串到 JSON 的 `ParseToJSONFlag`，继承 coercibility/repertoire，设置连接或源字符集，再选择 PB code。JSON CAST 原样返回，其余 CAST 经过常量折叠。`BuildGetVarFunction` 对只读且常量命名的用户变量可在构建期求值，否则保留动态节点；to/from-binary 构造器仅处理字符串，非字符串直接克隆原表达式。
 
+`REGEXP_LIKE`、`REGEXP_INSTR`、`REGEXP_REPLACE` 的正式工厂先以原表达式推导排序规则，再为文本参数加隐式字符串转换。两个数值正则把输入排序规则和 numeric/ASCII 结果元数据存入签名。`REGEXP_REPLACE` 把推导出的字符集和排序规则写入字符串字段类型，并能把嵌套正则的整数结果转换为待替换文本。新增的 `REGEXP_LIKE` 标量入口复用 `RegexpEngine`，按输入排序规则选择默认大小写规则，传播 NULL 与正则错误。
+
 精简过滤流程中，`EvalBool` 逐个求值过滤器，错误立即返回；NULL 或零会短路为 false。`VecEvalBool` 先按输入行数初始化 selection/null 位图，再逐行逐过滤器更新；它当前忽略 `_vec_enabled`，实际仍调用逐行 `EvalInt`。
 
 ## 数据与状态

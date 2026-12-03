@@ -25,7 +25,7 @@
 - `CollationStrictnessGroup` / `CollationStrictness`：进程级只读 `LazyLock<HashMap>`。`pkg/expression/util.rs::checkCollationStrictness` 用它判断替换后的 collation 是否与原规则相同或更严格。
 - `CollationInput` / `InferCollationMetadata`：不依赖可执行 `Expression` 的公开值对象入口，便于直接验证聚合规则。它覆盖聚合核心，但不会做 `safeConvert` 的常量实际字节校验、JSON/BIT 类型规范化或 `fixStringTypeForMaxLength`。
 - `deriveCoercibilityForScalarFunc`：保护性 panic；标量函数必须在构造时已完成推导。`deriveCoercibilityForConstant` 按 NULL、非字符串、字符串字面量返回 ignorable/numeric/coercible；`deriveCoercibilityForColumn` 对 NULL、BIT、JSON/字符串、其他类型分别返回 ignorable/implicit/implicit/numeric。
-- `deriveCollation`：私有的函数名分派器；决定哪些实参参与聚合，并为比较、`LIKE`、系统常量、哈希/编码函数、JSON 函数、`CAST` 等覆盖返回元数据。当前没有确认到本文件外 Rust 调用边。
+- `deriveCollation`：crate 内的函数名分派器。它选择参与聚合的实参，并为比较、`LIKE`、数值正则、系统常量、哈希/编码函数、JSON 函数和 `CAST` 等设置返回元数据。
 - `CheckAndDeriveCollationFromExprs`：主要公开入口，串联 `inferCollation`、非法混用检查、numeric→string 规范化、`safeConvert` 和 `fixStringTypeForMaxLength`。
 - `inferCollation`：表达式版本的核心折叠器；`isUnicodeCollation`、`isBinCollation`、`getBinCollation` 是其规则辅助函数。
 - `illegalMixCollationErr`：按参数个数生成两参、三参或通用错误文本，并用 `GetDisplayName` 显示 SQL 操作名。
@@ -44,6 +44,8 @@
 7. `fixStringTypeForMaxLength` 对可能传播 JSON 大长度的字符串函数检查指定实参；命中时通过 `collate::ConvertAndGetBinCollation` 将结果调整到 binary collation。
 
 私有 `deriveCollation` 在上述通用流程之前按函数语义选参：例如 `LEFT`/`RIGHT` 只看首参，`INSERT` 看第 1、4 个参数，`LPAD`/`RPAD` 看第 1、3 个参数，`IF` 忽略条件只看两个结果分支，`CASE` 只收集 THEN/ELSE；字符串比较和 `LIKE` 聚合完再把结果标成 numeric/ASCII；系统常量使用默认字符集，编码/摘要类返回 connection charset + coercible/ASCII，JSON pretty/quote 固定为 utf8mb4。未命中特例时，非字符串默认 numeric/ASCII/binary，字符串默认 connection charset + coercible。
+
+`REGEXP_LIKE` 和 `REGEXP_INSTR` 以整数结果类型检查原始 subject 与 pattern。聚合成功后保留对输入推导出的字符集和排序规则，并将输出标为 `CoercibilityNumeric` 与 `ASCII`。`REGEXP_REPLACE` 用原始 subject、pattern 和 replacement 聚合字符串结果的元数据，因此嵌套的数值正则结果以数值优先级参与聚合。
 
 ## 数据与状态
 
@@ -89,7 +91,7 @@
 - Rust 额外提供 `CollationInput`/`InferCollationMetadata`，把核心规则暴露为纯元数据 API，Go 文件没有该入口。它与表达式版算法高度相似，但输入不会自动规范化 JSON/BIT，也不执行常量字节安全验证。
 - Go `Equals` 接受 `*collationInfo` 和值形式；Rust `Any::downcast_ref` 只匹配具体 `collationInfo` 值的动态类型，文档注释所称“值或引用”不应理解为任意引用层级都可 downcast。
 - Go illegal-mix 使用 collate 包的专用错误模板；Rust目前构造普通 expression `Error` 文本。消息内容对齐，但错误身份未证明等价。
-- Rust 的 `deriveCollation` 保留 Go 函数分派，但当前目标文件中未确认生产调用；实际 Rust builtin 构造还存在其他文件内的同名推导函数。因此它是已实现但尚不能据此证明接入主链的对照逻辑。
+- 正式内建工厂 `builtin.rs::formal_registry::core_builtin_factory` 在隐式转换前调用本文件的 `deriveCollation`，接入 `REGEXP_LIKE`、`REGEXP_INSTR` 和 `REGEXP_REPLACE` 的 Go 分派规则。`REGEXP_SUBSTR` 在本文件沿用按前两个参数推导字符串结果的规则。
 
 `collation_33_aster_unit_test.rs` 进一步覆盖聚合矩阵；测试证据应区分“实际 Rust 断言”和“仅保留的 Go 注释”。
 

@@ -1330,6 +1330,49 @@ pub fn TestRegexpInStrVec() {
 #[test]
 /// 标量 REGEXP_REPLACE：捕获组替换与 occurrence=0 全量替换。
 pub fn TestRegexpReplace() {
+    use crate::{Column, ExprBox, NewFunctionBase, NewStrConst, ast, chunk, mysql, types};
+
+    let context = exprstatic::NewExprContext(vec![]);
+    let row = chunk::mutrow::MutRowFromDatums(vec![types::NewStringDatum("1".into())]);
+    let column_type = NewStrConst("1").RetType.unwrap();
+    let string_constant = |value| Box::new(NewStrConst(value)) as ExprBox;
+    for name in [ast::RegexpInStr, ast::RegexpLike] {
+        let column = Column {
+            RetType: Some(column_type.clone()),
+            Index: 0,
+            ..Default::default()
+        };
+        let inner = NewFunctionBase(
+            &context,
+            name,
+            *types::NewFieldType(mysql::TypeLonglong),
+            vec![Box::new(column), string_constant("[0-9]")],
+        )
+        .unwrap_or_else(|error| panic!("build {name}: {error}"));
+        assert_eq!(inner.Coercibility(), crate::CoercibilityNumeric, "{name}");
+        assert_eq!(inner.Repertoire(), crate::ASCII, "{name}");
+        assert_eq!(
+            inner.CharsetAndCollation(),
+            (
+                column_type.GetCharset().to_owned(),
+                column_type.GetCollate().to_owned()
+            ),
+            "{name} must retain the collation derived from its operands"
+        );
+
+        let outer = NewFunctionBase(
+            &context,
+            ast::RegexpReplace,
+            *types::NewFieldType(mysql::TypeVarString),
+            vec![inner, string_constant("[0-9]"), string_constant("aaaaa")],
+        )
+        .unwrap_or_else(|error| panic!("build regexp_replace with {name}: {error}"));
+        let value = outer
+            .Eval(context.GetEvalCtx(), row.ToRow())
+            .unwrap_or_else(|error| panic!("evaluate regexp_replace with {name}: {error}"));
+        assert_eq!(value.GetString(), "aaaaa", "{name}");
+    }
+
     crate::builtin_regexp_util_aster_unit_test::run_regexp_parity_suite();
     // Go: func TestRegexpReplace(t *testing.T) {
     // Go: ctx := createContext(t)

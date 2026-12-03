@@ -4572,6 +4572,7 @@ pub mod formal_registry {
         PgLike(bool),
         IsIPv4,
         IsIPv6,
+        RegexpLike,
         RegexpInstr,
         RegexpSubstr,
         RegexpReplace,
@@ -5411,6 +5412,36 @@ pub mod formal_registry {
                         _ => unreachable!(),
                     };
                     Ok(result.map_or((0, true), |value| (i64::from(value), false)))
+                }
+                CoreBuiltinKind::RegexpLike => {
+                    let (expression, expression_null) =
+                        self.base.args[0].EvalString(ctx, row.clone())?;
+                    if expression_null {
+                        return Ok((0, true));
+                    }
+                    let (pattern, pattern_null) = self.base.args[1].EvalString(ctx, row.clone())?;
+                    if pattern_null {
+                        return Ok((0, true));
+                    }
+                    if pattern.is_empty() {
+                        return Err(errors::New(
+                            crate::builtin_regexp_kernel::RegexpError::EmptyPattern.to_string(),
+                        ));
+                    }
+                    let (match_type, match_type_null) = self.base.args.get(2).map_or_else(
+                        || Ok((String::new(), false)),
+                        |argument| argument.EvalString(ctx, row),
+                    )?;
+                    if match_type_null {
+                        return Ok((0, true));
+                    }
+                    let (_, collation) = self.base.CharsetAndCollation();
+                    crate::builtin_regexp_kernel::RegexpEngine::new(collate::IsCICollation(
+                        &collation,
+                    ))
+                    .regexp_like(&expression, &pattern, &match_type)
+                    .map(|value| (value, false))
+                    .map_err(|error| errors::New(error.to_string()))
                 }
                 CoreBuiltinKind::RegexpInstr => {
                     let mut strings = Vec::with_capacity(2);
@@ -8864,6 +8895,16 @@ pub mod formal_registry {
                 boolean_field_type(),
                 "builtinIsIPv6Sig",
             ),
+            "regexp_like" => {
+                let mut return_type = field_type_for_eval_type(types::ETInt);
+                return_type.SetFlen(1);
+                types_dependency::field::SetBinChsClnFlag(&mut return_type);
+                (
+                    CoreBuiltinKind::RegexpLike,
+                    return_type,
+                    "builtinRegexpLikeFuncSig",
+                )
+            }
             "regexp_instr" => (
                 CoreBuiltinKind::RegexpInstr,
                 field_type_for_eval_type(types::ETInt),
@@ -8892,6 +8933,36 @@ pub mod formal_registry {
                     "unsupported core builtin factory '{name}'"
                 )));
             }
+        };
+        let regexp_string_arguments = match kind {
+            CoreBuiltinKind::RegexpLike => args.len(),
+            CoreBuiltinKind::RegexpInstr => 2,
+            CoreBuiltinKind::RegexpReplace => 3,
+            _ => 0,
+        };
+        let regexp_collation = if regexp_string_arguments > 0 {
+            // Derive from the original operands before implicit string casts.
+            let collation = crate::expression_collation::deriveCollation(
+                ctx,
+                name,
+                &args,
+                return_type.EvalType(),
+                &[],
+            )?;
+            args = args
+                .into_iter()
+                .enumerate()
+                .map(|(index, argument)| {
+                    if index < regexp_string_arguments {
+                        crate::WrapWithCastAsString(ctx, argument)
+                    } else {
+                        argument
+                    }
+                })
+                .collect();
+            Some(collation)
+        } else {
+            None
         };
         let mut base = if matches!(
             kind,
@@ -9167,6 +9238,17 @@ pub mod formal_registry {
                 base.SetRepertoire(collation.Repe);
             }
         }
+        if let Some(collation) = regexp_collation {
+            if matches!(kind, CoreBuiltinKind::RegexpReplace) {
+                base.return_type.SetCharset(collation.Charset.clone());
+                base.return_type.SetCollate(collation.Collation.clone());
+            }
+            base.collator =
+                collate::GetCollatorWithCollate(ctx.NewCollationEnabled(), &collation.Collation);
+            base.SetCharsetAndCollation(collation.Charset, collation.Collation);
+            base.SetCoercibility(collation.Coer);
+            base.SetRepertoire(collation.Repe);
+        }
         let ilike = matches!(kind, CoreBuiltinKind::Ilike).then(|| {
             crate::builtin_ilike_kernel::IlikeSig::new_with_collation_mode(
                 base.CharsetAndCollation().1,
@@ -9355,6 +9437,7 @@ pub mod formal_registry {
     core_factory!(ilike_factory, "ilike");
     core_factory!(is_ipv4_factory, "is_ipv4");
     core_factory!(is_ipv6_factory, "is_ipv6");
+    core_factory!(regexp_like_factory, "regexp_like");
     core_factory!(regexp_instr_factory, "regexp_instr");
     core_factory!(regexp_substr_factory, "regexp_substr");
     core_factory!(regexp_replace_factory, "regexp_replace");
@@ -9476,6 +9559,7 @@ pub mod formal_registry {
         ("ilike", ilike_factory),
         ("is_ipv4", is_ipv4_factory),
         ("is_ipv6", is_ipv6_factory),
+        ("regexp_like", regexp_like_factory),
         ("regexp_instr", regexp_instr_factory),
         ("regexp_substr", regexp_substr_factory),
         ("regexp_replace", regexp_replace_factory),
