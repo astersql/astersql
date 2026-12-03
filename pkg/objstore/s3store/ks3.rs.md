@@ -88,3 +88,7 @@ RustCodeGraph 的精确 `callers/callees` 命令对本文件符号未输出静�
 ## cb395494e6 增量对齐
 
 cb395494e6 S3 公共输入结构增加可选 context 后的必要编译接线：既有 KS3 buildPutObjectInputKS3 显式初始化新增字段为 None，保持此来源未修改的 KS3 行为；不把 AWS context 支持扩展为其他提供商能力。
+
+## 3c21da08aa8 增量对齐
+
+NewKS3Storage 先校验 endpoint，再判断区域和 Role ARN 并复用 S3 构造路径。畸形配置保留 BR 存储配置错误类型，消息固定为 invalid KS3 endpoint URL，凭据回写只发生在构造成功后。

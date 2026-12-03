@@ -1,5 +1,5 @@
-// Copyright 2026 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2026 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -93,6 +93,7 @@ pub fn NewS3Storage(
     backend: &mut backuppb::S3,
     options: &storeapi::Options,
 ) -> Result<s3like::Storage> {
+    s3like::validate_endpoint(&backend.Endpoint, "S3")?;
     ctx.check()?;
     let mut query = backend.clone();
     // 配置为空时回退到默认区域，避免 SDK 无法解析。

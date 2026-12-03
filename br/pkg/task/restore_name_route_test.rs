@@ -95,6 +95,20 @@ fn name_route_rejects_invalid_and_conflicting_rules() {
 
 #[test]
 fn name_route_restore_config_validation_and_hash() {
+    let mut legacy = RestoreConfig {
+        UpstreamClusterID: 42,
+        FastLoadSysTables: true,
+        LoadStats: true,
+        ..Default::default()
+    };
+    legacy.Config.Storage = "s3://bucket/prefix?access-key=secret".into();
+    legacy.Config.FilterStr = vec!["source.*".into()];
+    legacy.RestoreCommonConfig.WithSysTable = true;
+    assert_eq!(
+        hex::encode(legacy.Hash(crate::restore::FullRestoreCmd).unwrap()),
+        "8e7fef16c96469adb3d8a2e4de1e22cb6ea902f111b1b599956e5be3b6c92c3d"
+    );
+
     let mut flags = FlagSet::new();
     crate::restore::DefineRestoreFlags(&mut flags);
     flags.Set(

@@ -284,6 +284,7 @@ impl GCSStorage {
 
 /// 按配置与 [`StorageOptions`] 创建真实 GCS 客户端与预签名器。
 pub fn new_gcs_storage(mut config: GCSConfig, opts: &StorageOptions) -> Result<GCSStorage> {
+    s3like::validate_endpoint(&config.endpoint, "GCS")?;
     if config.bucket.is_empty() {
         bail!("bucket cannot be empty to access GCS storage");
     }

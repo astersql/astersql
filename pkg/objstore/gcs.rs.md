@@ -117,3 +117,7 @@ multipart 资源的真正生命周期在 [`gcs_extra.rs`](./gcs_extra.rs)：正�
 - 与 Go 对齐的新行为应先从 [`gcs.go`](./gcs.go) 和 [`gcs_test.go`](./gcs_test.go) 提取原测试意图，再在独立 Rust 测试中覆盖；真实 GCS 专属行为不能只靠 `InMemory` 证明。
 
 主要兼容风险是 ACL、凭据发现、HTTP/权限选项、prefetch 和客户端生命周期仍与 Go 不完全等价；主要性能风险是 `WalkDir` 全量收集排序、跨 store copy 与 rename 整对象入内存；主要正确性风险是 rename 部分完成、字符串式 retry 分类以及范围参数未在本层完整校验。
+
+## 3c21da08aa8 增量对齐
+
+在构建客户端及选择凭据前校验 GCS endpoint 的 URL 语法。畸形输入返回带固定上下文的 BR 存储配置错误。后续 SDK 校验及认证流程沿用原路径。

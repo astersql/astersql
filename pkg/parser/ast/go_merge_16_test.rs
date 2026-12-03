@@ -46,7 +46,7 @@ fn go_merge_16_redacts_embedding_keys_and_azure_endpoints() {
     );
     assert_eq!(
         redact_url("s3://bucket/file?endpoint=visible"),
-        "s3://bucket/file?endpoint=visible"
+        "s3://bucket/file?endpoint=xxxxxx"
     );
 }
 

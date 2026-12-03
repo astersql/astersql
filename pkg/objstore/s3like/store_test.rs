@@ -148,3 +148,24 @@ fn port_cb395494e6_aws_context_requires_explicit_kms() {
         }
     }
 }
+
+#[test]
+fn test_apply_commit_3c21da0() {
+    use crate::{S3BackendOptions, backuppb};
+    for endpoint in [
+        "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIGNATURE",
+        "https://FAKE_USER:FAKE_PASS@host:badport/path?sig=FAKE_SIGNATURE",
+        "https://FAKE_USER:FAKE_PASS@host/path\n?sig=FAKE_SIGNATURE",
+    ] {
+        let options = S3BackendOptions {
+            Endpoint: endpoint.into(),
+            ..Default::default()
+        };
+        let mut backend = backuppb::S3::default();
+        let error = options.Apply(&mut backend).unwrap_err();
+        assert_eq!(error.to_string(), "invalid S3 endpoint URL");
+        assert!(format!("{error:#}").contains("BR:ExternalStorage:ErrStorageInvalidConfig"));
+        assert!(!format!("{error:?}").contains("FAKE_"));
+        assert_eq!(backend, backuppb::S3::default());
+    }
+}

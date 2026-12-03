@@ -31,7 +31,6 @@ use astersql_br_pkg_restore_snap_client::stubs::metautil as snap_metautil;
 use astersql_br_pkg_stream::table_history::{LogBackupTableHistoryManager, TableLocationInfo};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use url::Url;
 
 use crate::common::{
     Config, FlagPiTRAddIndexSQLStorage, FlagStreamFullBackupStorage, FullBackupType, GetKeepalive,
@@ -295,8 +294,10 @@ impl RestoreConfig {
             upstream_cluster_id: u64,
             #[serde(rename = "Storage")]
             storage: String,
+            #[serde(rename = "ExplictFilter")]
+            explicit_filter: bool,
             #[serde(rename = "FilterStr")]
-            filter: &'a [String],
+            filter: Option<&'a [String]>,
             #[serde(rename = "RenameRules", skip_serializing_if = "string_slice_is_empty")]
             rename_rules: &'a [String],
             #[serde(rename = "WithSysTable")]
@@ -307,18 +308,36 @@ impl RestoreConfig {
             load_stats: bool,
         }
         let router = self.get_name_router()?;
-        let data = serde_json::to_vec(&Imm {
+        let mut config = Imm {
             cmd: cmdName,
             upstream_cluster_id: self.UpstreamClusterID,
-            storage: redact_storage_url(&self.Config.Storage),
-            filter: &self.Config.FilterStr,
+            storage: crate::restore_storage_identity::storage_url_for_restore_hash(
+                &self.Config.Storage,
+            ),
+            // Go's historical struct includes this misspelling and leaves it false.
+            explicit_filter: false,
+            filter: (!self.Config.FilterStr.is_empty()).then_some(self.Config.FilterStr.as_slice()),
             rename_rules: router.canonical_rules(),
             with_sys_table: self.RestoreCommonConfig.WithSysTable,
             fast_load_sys_tables: self.FastLoadSysTables,
             load_stats: self.LoadStats,
-        })
-        .map_err(|e| Error::new(e.to_string()))?;
-        Ok(Sha256::digest(data).to_vec())
+        };
+        let to_go_json = |config: &Imm<'_>| {
+            serde_json::to_string(config)
+                .map(|json| {
+                    json.replace('&', r"\u0026")
+                        .replace('<', r"\u003c")
+                        .replace('>', r"\u003e")
+                        .replace('\u{2028}', r"\u2028")
+                        .replace('\u{2029}', r"\u2029")
+                })
+                .map_err(|error| Error::new(error.to_string()))
+        };
+        let hash = Sha256::digest(to_go_json(&config)?);
+        config.storage = parser_ast::misc::redact_url(&self.Config.Storage);
+        let diagnostic = to_go_json(&config)?;
+        tracing::info!(hash = %hex::encode(hash), config = %diagnostic, "hash of restore config");
+        Ok(hash.to_vec())
     }
 
     /// 按默认值回填零值字段。
@@ -536,39 +555,6 @@ pub fn DefineRestoreFlags(flags: &mut FlagSet) {
     let _ = flags.MarkHidden(FlagSplitRegionIndexStep);
     flags.DefineBool(FlagCoarseScatter, false);
     DefineRestoreCommonFlags(flags);
-}
-
-fn redact_storage_url(storage: &str) -> String {
-    match Url::parse(storage) {
-        Ok(mut url) => {
-            let sensitive: &[&str] = match url.scheme().to_ascii_lowercase().as_str() {
-                "s3" | "ks3" | "oss" => &["access-key", "secret-access-key", "session-token"],
-                "azure" | "azblob" => &["account-key", "encryption-key", "sas-token"],
-                _ => return url.to_string(),
-            };
-            let mut pairs = std::collections::BTreeMap::<String, Vec<String>>::new();
-            for (key, value) in url.query_pairs() {
-                let normalized = key.to_ascii_lowercase().replace('_', "-");
-                let value = if sensitive.contains(&normalized.as_str()) {
-                    "xxxxxx".to_string()
-                } else {
-                    value.into_owned()
-                };
-                pairs.entry(key.into_owned()).or_default().push(value);
-            }
-            url.set_query(None);
-            if !pairs.is_empty() {
-                let mut query = url.query_pairs_mut();
-                for (key, values) in pairs {
-                    for value in values {
-                        query.append_pair(&key, &value);
-                    }
-                }
-            }
-            url.to_string()
-        }
-        Err(_) => storage.to_string(),
-    }
 }
 
 /// 注册流式恢复 flag。

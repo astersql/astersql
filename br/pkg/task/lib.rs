@@ -52,6 +52,7 @@ pub mod backup_txn;
 // 恢复总控。
 #[path = "restore.rs"]
 pub mod restore;
+mod restore_storage_identity;
 
 #[path = "restore_name_route.rs"]
 pub mod restore_name_route;

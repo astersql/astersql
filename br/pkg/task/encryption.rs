@@ -68,7 +68,10 @@ static GCP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 
 /// 入口：按 URL scheme 分发到各云解析器；未知 scheme 报 unsupported。
 pub fn validateAndParseMasterKeyString(keyString: &str) -> Result<MasterKey> {
-    let u = Url::parse(keyString).map_err(|e| Error::Trace(Error::new(e.to_string())))?;
+    if parser_ast::misc::StorageUrl::parse(keyString).is_none() {
+        return Err(Error::new("invalid master key URL"));
+    }
+    let u = Url::parse(keyString).map_err(|_| Error::new("invalid master key URL"))?;
     match u.scheme() {
         SchemeLocal => parseLocalDiskConfig(&u),
         SchemeAWS => parseAwsKmsConfig(&u),

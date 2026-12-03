@@ -44,47 +44,7 @@ pub const InvalidURLPlaceholder: &str = parser_ast::misc::InvalidURLPlaceholder;
 
 /// Masks credentials in a storage URL without exposing malformed input.
 pub fn RedactURL(raw_url: &str) -> String {
-    if !raw_url.contains("://") && !raw_url.contains('?') {
-        return raw_url.to_owned();
-    }
-    if has_invalid_authority_escape(raw_url)
-        || parser_ast::misc::redact_url(raw_url) == InvalidURLPlaceholder
-    {
-        return InvalidURLPlaceholder.to_owned();
-    }
-    let Ok(mut parsed) = Url::parse(raw_url) else {
-        return InvalidURLPlaceholder.to_owned();
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-    }
-    parsed.set_fragment(None);
-    match parsed.scheme().to_ascii_lowercase().as_str() {
-        "" | "file" | "local" | "hdfs" | "noop" | "gs" | "gcs" | "s3" | "ks3" | "oss" | "azure"
-        | "azblob" => parser_ast::misc::redact_url(parsed.as_str()),
-        _ => {
-            parsed.set_query(None);
-            parsed.to_string()
-        }
-    }
-}
-
-fn has_invalid_authority_escape(raw_url: &str) -> bool {
-    let Some((_, after_scheme)) = raw_url.split_once("://") else {
-        return false;
-    };
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .as_bytes();
-    authority.iter().enumerate().any(|(index, byte)| {
-        *byte == b'%'
-            && (index + 2 >= authority.len()
-                || !authority[index + 1].is_ascii_hexdigit()
-                || !authority[index + 2].is_ascii_hexdigit())
-    })
+    parser_ast::misc::redact_url(raw_url)
 }
 
 impl BackendOptions {
@@ -251,6 +211,9 @@ impl ParsedURL {
 ///
 /// 解析原始 URL；先把 `+` 编成 `%2B`，避免密钥中的加号在 query 解码时变成空格。
 pub fn ParseRawURL(raw_url: &str) -> Result<ParsedURL> {
+    parser_ast::misc::StorageUrl::parse(raw_url).ok_or_else(|| {
+        s3like::invalid_storage_config("parse storage URL failed: invalid format")
+    })?;
     let escaped = raw_url.replace('+', "%2B");
     // 无冒号时视为纯本地路径，不走 URL 解析器。
     if !escaped.contains(':') {
@@ -259,9 +222,6 @@ pub fn ParseRawURL(raw_url: &str) -> Result<ParsedURL> {
             original: raw_url.to_owned(),
             ..ParsedURL::default()
         });
-    }
-    if has_invalid_authority_escape(&escaped) {
-        return Err(anyhow!("parse storage URL failed: invalid format"));
     }
     // Go accepts userinfo followed by an empty host and reports the missing
     // bucket later. The url crate rejects it, so preserve that error boundary.
@@ -286,8 +246,8 @@ pub fn ParseRawURL(raw_url: &str) -> Result<ParsedURL> {
             });
         }
     }
-    let parsed =
-        Url::parse(&escaped).map_err(|_| anyhow!("parse storage URL failed: invalid format"))?;
+    let parsed = Url::parse(&escaped)
+        .map_err(|_| s3like::invalid_storage_config("parse storage URL failed: invalid format"))?;
     Ok(ParsedURL {
         scheme: parsed.scheme().to_owned(),
         host: if parsed.host().is_some() {
@@ -530,19 +490,7 @@ pub struct S3BackendOptions {
 impl S3BackendOptions {
     /// 校验 endpoint/凭证配对后，把选项拷贝到 `S3` 结构。
     pub fn Apply(&self, s3: &mut S3) -> Result<()> {
-        if !self.endpoint.is_empty() {
-            if !self.endpoint.contains(':') {
-                return Err(anyhow!("scheme not found in endpoint"));
-            }
-            let endpoint = Url::parse(&self.endpoint)?;
-            // Go's net/url keeps `http:12345` as an opaque URL with no host,
-            // while url::Url normalizes it as an HTTP URL. Require the `//`
-            // authority marker so both implementations reject it alike.
-            // 要求 `://` 权威部分，使 Rust 与 Go 同样拒绝无 host 的 endpoint。
-            if !self.endpoint.contains("://") || endpoint.host_str().is_none() {
-                return Err(anyhow!("host not found in endpoint"));
-            }
-        }
+        s3like::validate_s3_endpoint_option(&self.endpoint)?;
         if self.profile.is_empty() {
             if self.access_key.is_empty() && !self.secret_access_key.is_empty() {
                 return Err(anyhow!("access_key not found"));
@@ -764,7 +712,9 @@ fn format_backend_url(scheme: &str, host: &str, path: &str) -> String {
 
 /// 判断路径字符串是否指向本地存储。
 pub fn IsLocalPath(path: &str) -> Result<bool> {
-    Ok(IsLocal(&ParseRawURL(path)?))
+    let parsed = parser_ast::misc::StorageUrl::parse(path)
+        .ok_or_else(|| s3like::invalid_storage_config("invalid storage URL"))?;
+    Ok(matches!(parsed.scheme(), "" | "local" | "file"))
 }
 
 /// 判断已解析 URL 是否为 local/file/无 scheme。

@@ -126,3 +126,7 @@
 对 JSON 转义中的孤立 UTF-16 surrogate，先按 Go encoding/json 规则替换为 U+FFFD，再做唯一键与字符串值检查；有效 surrogate pair 和普通反斜线转义不变。
 
 配置错误通过已有 BR ErrStorageInvalidConfig 哨兵构造 anyhow 因果链，保持 RFC 错误身份；附加上下文不含用户值。objstore query 错误复用这一局部函数。
+
+## 3c21da08aa8 增量对齐
+
+S3BackendOptions::Apply 和 objstore 的后端解析共用 validate_s3_endpoint_option，先校验 URL 语法，再检查 scheme 和 host。语法错误经 invalid_storage_config 保留 BR 错误类型。公开的 validate_endpoint 给各真实后端构造器复用，只检查语法，后续由 SDK 检查自身配置。

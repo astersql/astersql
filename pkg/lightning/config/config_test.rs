@@ -1426,15 +1426,14 @@ fn test_redact_config() {
         (":", ":"),
         ("~/file", "~/file"),
         ("gs://bucket/file", "gs://bucket/file"),
+        ("gs://bucket/file?access-key=123", "gs://bucket/file"),
+        ("gs://bucket/file?secret-access-key=123", "gs://bucket/file"),
         (
-            "gs://bucket/file?access-key=123",
-            "gs://bucket/file?access-key=123",
+            "s3://bucket:port/file?access-key=AKID",
+            astersql_objstore::parse::InvalidURLPlaceholder,
         ),
         ("s3://bucket/file", "s3://bucket/file"),
-        (
-            "s3://bucket/file?other-key=123",
-            "s3://bucket/file?other-key=123",
-        ),
+        ("s3://bucket/file?other-key=123", "s3://bucket/file"),
         (
             "s3://bucket/file?access-key=123",
             "s3://bucket/file?access-key=xxxxxx",
@@ -1454,7 +1453,11 @@ fn test_redact_config() {
     ] {
         let mut cfg = new_config();
         cfg.mydumper.source_dir = origin.into();
-        assert!(cfg.redact().contains(redact), "origin={origin}");
-        assert!(cfg.string().contains(origin), "origin={origin}");
+        let record: serde_json::Value = serde_json::from_str(&cfg.redact()).unwrap();
+        assert_eq!(
+            record["mydumper"]["data-source-dir"], redact,
+            "origin={origin}"
+        );
+        assert_eq!(cfg.mydumper.source_dir, origin);
     }
 }

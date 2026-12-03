@@ -56,5 +56,6 @@ path = "util_test.rs"
 [dependencies]
 "astersql-tests-realtikvtest" = { package = "astersql-tests-realtikvtest", path = ".." }
 
+astersql-parser-ast = { path = "../../../pkg/parser/ast" }
 regex = "1"
 url = "2"

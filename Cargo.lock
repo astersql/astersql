@@ -1566,6 +1566,7 @@ dependencies = [
  "astersql-br-pkg-utils",
  "astersql-br-pkg-utils-consts",
  "astersql-metaservice",
+ "astersql-parser-ast",
  "astersql-util-cdcutil",
  "async-trait",
  "fail 0.5.1",
@@ -1575,6 +1576,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]
@@ -6184,6 +6187,7 @@ dependencies = [
  "astersql-objstore-objectio",
  "astersql-objstore-s3like-mock",
  "astersql-objstore-storeapi",
+ "astersql-parser-ast",
  "astersql-util-prefetch",
  "base64 0.22.1",
  "fail 0.5.1",
@@ -11102,6 +11106,7 @@ dependencies = [
 name = "astersql-tests-realtikvtest-importintotest"
 version = "0.1.0"
 dependencies = [
+ "astersql-parser-ast",
  "astersql-tests-realtikvtest",
  "regex",
  "url",
@@ -12716,6 +12721,7 @@ dependencies = [
 name = "astersql-util-redact"
 version = "0.1.0"
 dependencies = [
+ "astersql-parser-ast",
  "kvproto",
  "path-clean",
  "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=de31a47f395c2f46dbfea2545517ea1b27ad0096)",

@@ -103,3 +103,7 @@ RustCodeGraph `status` 显示索引覆盖本文件，并报告它被 10 个文�
 ## cb395494e6 增量对齐
 
 来源 cb395494e6 common.go 的 flagToZapField：upstream-storage/downstream-storage 与其他 storage flags 一样清除 query 和 fragment；s3.sse-kms-context 整串输出 <redacted>。原 flag 名和值不修改。
+
+## 3c21da08aa8 增量对齐
+
+存储、上下游、checkpoint 与三个云端点参数共用 URL 语法解析。日志字段移除用户信息、查询和片段，畸形值显示为“<invalid URI>”。Azure 账户密钥、SAS、加密密钥和 master-key 参数整值遮盖。master-key 列表解析的错误上下文只记录参数名。CLI 通过 LogArguments 记录经脱敏的显式参数。

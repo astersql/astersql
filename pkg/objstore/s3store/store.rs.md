@@ -90,3 +90,7 @@ Rust 额外保留 `credential_source`、`parse_aliyun_ram_credential`、`createO
 - 修改 region 或凭证回写时，要明确 `backend` 与 `query` 两份状态的可见性，复核 `SendCredentials=false` 不泄漏 secret，并同步 `test_send_creds`、`test_s3_storage_bucket_region`、AssumeRole 缓存测试及 KS3 回写行为。
 - 修改阿里云/腾讯元数据时，要评估网络超时、锁持有时间、旧凭证是否仍有效和日志中是否泄漏秘密；同步 `s3_test.rs` 的 fallback/expiration 测试与 `tencent_cos_test.rs` 的刷新、不完整凭证测试。
 - 修改构造顺序或权限检查时，应同步 `s3like/permission_test.rs` 和 S3/GCS 工厂测试，防止在权限探测前错误地进行 AWS region 请求，或把 STS endpoint 改写成 S3 endpoint。
+
+## 3c21da08aa8 增量对齐
+
+NewS3Storage 在启动 SDK、探测 region 或回写凭据之前校验端点 URL 语法。畸形端点使用 BR 存储配置错误和固定的 invalid S3 endpoint URL 上下文。SDK 自身的额外校验仍由它负责。

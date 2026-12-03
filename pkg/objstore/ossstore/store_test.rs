@@ -511,3 +511,29 @@ fn test_set_backend_credentials() {
     assert_eq!(backend.SecretAccessKey, "existing-secret-key");
     assert_eq!(backend.SessionToken, "existing-session-token");
 }
+
+#[test]
+fn test_newoss_storage_commit_3c21da0() {
+    for endpoint in [
+        "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIGNATURE",
+        "https://FAKE_USER:FAKE_PASS@host:badport/path?sig=FAKE_SIGNATURE",
+        "https://FAKE_USER:FAKE_PASS@host/path\n?sig=FAKE_SIGNATURE",
+    ] {
+        let mut backend = s3like::backuppb::S3 {
+            Bucket: "bucket".into(),
+            Region: "cn-hangzhou".into(),
+            Provider: s3like::OSSProvider.into(),
+            Endpoint: endpoint.into(),
+            AccessKey: "FAKE_ACCESS_KEY".into(),
+            SecretAccessKey: "FAKE_SECRET_KEY".into(),
+            ..Default::default()
+        };
+        let original = backend.clone();
+        let error = NewOSSStorage(&storeapi::Context::default(), &mut backend, &storeapi::Options::default())
+            .err().expect("OSS constructor must reject malformed endpoint");
+        assert_eq!(error.to_string(), "invalid OSS endpoint URL");
+        assert!(format!("{error:#}").contains("BR:ExternalStorage:ErrStorageInvalidConfig"));
+        assert!(!format!("{error:?}").contains("FAKE_"));
+        assert_eq!(backend, original);
+    }
+}

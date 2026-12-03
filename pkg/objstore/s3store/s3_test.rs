@@ -660,7 +660,14 @@ fn test_apply() {
                 endpoint: "!http:12345".to_owned(),
                 ..Default::default()
             },
-            "relative URL without a base",
+            "invalid S3 endpoint URL",
+        ),
+        (
+            ParseS3BackendOptions {
+                endpoint: "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_TOKEN".into(),
+                ..Default::default()
+            },
+            "invalid S3 endpoint URL",
         ),
     ];
     for (s3, expected) in cases {
@@ -673,6 +680,7 @@ fn test_apply() {
         )
         .unwrap_err();
         assert!(error.to_string().contains(expected), "{error:#}");
+        assert!(!format!("{error:?}").contains("FAKE_"));
     }
 }
 
@@ -2022,4 +2030,39 @@ fn test_s3_storage_caches_assumed_role_credentials() {
         transport.assumed_credential_uses.load(Ordering::SeqCst)
     );
     assert_eq!(transport.assume_role_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_apply_malformed_s3_backend_does_not_leak_credentials() {
+    let ctx = storeapi::Context::default();
+    let opts = storeapi::Options::default();
+    for provider in ["", "aws", "minio", s3like::KS3SDKProvider] {
+        for endpoint in [
+            "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIGNATURE",
+            "https://FAKE_USER:FAKE_PASS@host:badport/path?sig=FAKE_SIGNATURE",
+            "https://FAKE_USER:FAKE_PASS@host/path\n?sig=FAKE_SIGNATURE",
+        ] {
+            let mut backend = s3like::backuppb::S3 {
+                Bucket: "bucket".into(),
+                Region: "us-east-1".into(),
+                Provider: provider.into(),
+                Endpoint: endpoint.into(),
+                AccessKey: "FAKE_ACCESS_KEY".into(),
+                SecretAccessKey: "FAKE_SECRET_KEY".into(),
+                ForcePathStyle: true,
+                ..Default::default()
+            };
+            let original = backend.clone();
+            let (error, service) = if provider == s3like::KS3SDKProvider {
+                (NewKS3Storage(&ctx, &mut backend, &opts).err(), "KS3")
+            } else {
+                (NewS3Storage(&ctx, &mut backend, &opts).err(), "S3")
+            };
+            let error = error.expect("constructor must reject malformed endpoint");
+            assert_eq!(error.to_string(), format!("invalid {service} endpoint URL"));
+            assert!(format!("{error:#}").contains("BR:ExternalStorage:ErrStorageInvalidConfig"));
+            assert!(!format!("{error:?}").contains("FAKE_"));
+            assert_eq!(backend, original);
+        }
+    }
 }

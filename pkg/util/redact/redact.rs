@@ -466,6 +466,7 @@ impl FmtStringer for TaskInfoRedacted<'_> {
         };
 
         let mut infoCopy = info.clone();
+        infoCopy.clear_security_config();
 
         if let Some(storage) = info.storage.as_ref() {
             // Create a copy of StorageBackend to modify
@@ -475,6 +476,7 @@ impl FmtStringer for TaskInfoRedacted<'_> {
             // Handle different backend types
             match storageCopy.backend.as_mut() {
                 Some(backup::StorageBackend_oneof_backend::S3(s3)) => {
+                    s3.endpoint = parser_ast::misc::redact_url(&s3.endpoint);
                     s3.access_key = "[REDACTED]".to_string();
                     s3.secret_access_key = "[REDACTED]".to_string();
                     s3.sse_kms_key_id = "[REDACTED]".to_string();
@@ -486,9 +488,11 @@ impl FmtStringer for TaskInfoRedacted<'_> {
                     }
                 }
                 Some(backup::StorageBackend_oneof_backend::Gcs(gcs)) => {
+                    gcs.endpoint = parser_ast::misc::redact_url(&gcs.endpoint);
                     gcs.credentials_blob = "[REDACTED]".to_string();
                 }
                 Some(backup::StorageBackend_oneof_backend::AzureBlobStorage(azure)) => {
+                    azure.endpoint = parser_ast::misc::redact_url(&azure.endpoint);
                     azure.shared_key = "[REDACTED]".to_string();
                     azure.access_sig = "[REDACTED]".to_string();
                     let mut encryption_key = backup::AzureCustomerKey::default();

@@ -103,3 +103,7 @@ Go `misc.go` 还包含 materialized view 等节点，主 Rust `lib.rs` 也存在
 对应 Go misc.go 的 RedactURL：统一无效 URL 占位为 (invalid URL)，移除 userinfo；对支持的存储协议清除 fragment、拒绝 query 的非法 percent escape/裸分号并删除整个 query。SSE-KMS context 为敏感键，若原始 JSON 因裸 & 等被拆开或无法解析，则删除整个 query，避免泄漏拆分值。保留普通本地路径，不修改任何方言或 SQL/类型/会话语义。
 
 context 的 JSON 语法检查使用 serde_json RawValue，不把 Go json.Valid 可接受的孤立 UTF16 surrogate 错判为非法；在 query_pairs 有损 UTF-8 解码前验证原始 percent 解码字节，非法 UTF-8 context 直接删除整段 query。显式 percent-encoding 与 raw_value 特性是 Go ParseQuery/json.Valid 的局部接线。
+
+## 3c21da08aa8 增量对齐
+
+redact_url 对 S3、KS3、OSS、GCS 和 Azure 使用各自的查询允许列表，遮盖已知凭据和端点，移除未知选项、用户信息与片段。其他协议丢弃整个查询。StorageUrl 与 redact_storage_query 提供独立的诊断 URL 解析及字节级查询排序、转义和遮盖策略，BR 检查点可用相同解析保持旧身份。非法转义、未转义的分号和拆开的 KMS JSON 继续触发安全降级。

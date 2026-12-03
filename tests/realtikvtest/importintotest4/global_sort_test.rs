@@ -201,8 +201,11 @@ fn url_equal_matches_go_query_semantics() {
 }
 
 fn redact_uri(uri: &str) -> String {
-    uri.replace("access-key=aaaaaa", "access-key=xxxxxx")
-        .replace("secret-access-key=bbbbbb", "secret-access-key=xxxxxx")
+    // These GCS fixtures use the Go forceRedactURL policy for S3-style keys.
+    uri.strip_prefix("gs:").map_or_else(
+        || astersql_objstore::parse::RedactURL(uri),
+        |rest| astersql_objstore::parse::RedactURL(&format!("s3:{rest}")).replacen("s3:", "gs:", 1),
+    )
 }
 
 fn subtask(task_id: i64, step: Step, name: &str, summary: Summary, conflict_count: u64) -> Subtask {
@@ -217,9 +220,24 @@ fn subtask(task_id: i64, step: Step, name: &str, summary: Summary, conflict_coun
     }
 }
 
-fn check_external_fields(suite: &MockGcsSuite, task_id: i64, cleaned: bool) {
+fn check_external_fields(suite: &MockGcsSuite, task_id: i64, sort_uri: &str, cleaned: bool) {
+    let astersql_objstore::parse::StorageBackend::Gcs(location) =
+        astersql_objstore::parse::ParseBackend(sort_uri, None).unwrap()
+    else {
+        panic!("global-sort fixture requires GCS");
+    };
+    assert_eq!(location.endpoint, GCS_ENDPOINT);
+    let bucket = &location.bucket;
     let task = suite.task(task_id);
     assert_eq!(task.external_meta_cleaned, cleaned);
+    if cleaned {
+        assert!(
+            suite
+                .server
+                .list_prefix(bucket, &format!("import/{task_id}/"))
+                .is_empty()
+        );
+    }
     for step in [
         Step::EncodeAndSort,
         Step::MergeSort,
@@ -351,7 +369,10 @@ fn test_global_sort_basic() {
     assert!(process_sql.contains("secret-access-key=xxxxxx"));
     assert!(!process_sql.contains("aaaaaa"));
     assert!(!process_sql.contains("bbbbbb"));
-    url_equal(&redact_uri(&sort_uri), &suite.task(job_id).cloud_uri);
+    url_equal(
+        "gs://sorted/import?endpoint=xxxxxx&access-key=xxxxxx&secret-access-key=xxxxxx",
+        &suite.task(job_id).cloud_uri,
+    );
     assert_eq!(suite.task(job_id).result_rows, 6);
     let disable_tikv_import_mode = true;
     assert!(disable_tikv_import_mode);
@@ -387,7 +408,7 @@ fn test_global_sort_basic() {
     suite.complete_cleanup(failed);
     assert_eq!(suite.task(failed).state, TaskState::Reverted);
     assert!(suite.server.list_prefix("sorted", "import").is_empty());
-    check_external_fields(&suite, failed, true);
+    check_external_fields(&suite, failed, &sort_uri, true);
 }
 
 #[test]

@@ -108,3 +108,7 @@ Rust 保留了 Go 的配置键、64 MiB 默认分块、认证优先级大框架�
 - 将 Azure 接入统一 Rust 工厂：在负责 `external_factory` 的集成层把 `parse.rs` 的 Azure 配置转换为本文件 `AzureBlobStorageConfig`，并明确映射 `send_credentials`/匿名选项；不要在两个同名配置类型之间依赖隐式等价。
 - 修改 `ObjectStorageCore`、`ObjectStoreReader`、路径或属性辅助函数前，检查 `pkg/objstore/gcs.rs`、`pkg/objstore/local.rs` 及其测试，因为这些是跨后端共享实现。
 - 性能风险集中在每个 core 独立 runtime、大范围读取整段缓冲、跨 store copy 整对象缓冲、`WalkDir` 全量收集后排序，以及批量删除串行执行。优化时需保留确定顺序和错误/取消契约。
+
+## 3c21da08aa8 增量对齐
+
+在选择认证和服务 URL 后、构建客户端及处理加密选项前校验该服务 URL 的语法。畸形输入以 BR 存储配置错误返回固定 Azure 端点上下文，错误链不携带解析器或 SDK 的原始输入。

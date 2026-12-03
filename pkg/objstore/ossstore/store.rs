@@ -174,6 +174,7 @@ pub fn NewOSSStorage(
     backend: &mut s3like::backuppb::S3,
     opts: &storeapi::Options,
 ) -> Result<OSSStore> {
+    s3like::validate_endpoint(&backend.Endpoint, "OSS")?;
     let mut qs = prepare_backend(backend, opts.SendCredentials)?;
     if qs.ForcePathStyle {
         log::warn!("force-path-style is not supported on OSS");

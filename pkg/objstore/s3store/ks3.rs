@@ -1,5 +1,5 @@
-// Copyright 2023 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2023 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -46,6 +46,7 @@ pub fn NewKS3Storage(
     backend: &mut backuppb::S3,
     options: &storeapi::Options,
 ) -> Result<KS3Storage> {
+    s3like::validate_endpoint(&backend.Endpoint, "KS3")?;
     if backend.Region.is_empty() {
         return Err(anyhow!("ks3 region is empty"));
     }

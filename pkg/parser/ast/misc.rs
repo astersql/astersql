@@ -443,104 +443,321 @@ impl SetPwdStmt {
 /// 无法可靠解析 URL 时使用的脱敏占位值。
 pub const InvalidURLPlaceholder: &str = "(invalid URL)";
 
-/// 移除 userinfo/fragment；对支持的存储协议遮盖敏感 query，未知协议清除 query。
+/// A storage URL split without WHATWG normalization. Paths and query bytes can
+/// be part of a persisted BR checkpoint identity.
+pub struct StorageUrl<'a> {
+    scheme: String,
+    host: Option<&'a str>,
+    path: &'a str,
+    opaque: bool,
+    query: Option<&'a str>,
+    fragment: Option<&'a str>,
+}
+
+impl<'a> StorageUrl<'a> {
+    /// Parse URL syntax, including relative references, independently of SDK rules.
+    pub fn parse(input: &'a str) -> Option<Self> {
+        let (input, fragment) = split_url_part(input, '#');
+        if input.bytes().any(|byte| byte.is_ascii_control())
+            || fragment.is_some_and(has_invalid_url_escape)
+        {
+            return None;
+        }
+        let (input, query) = split_url_part(input, '?');
+        let (scheme, mut path) = match input.split_once(':') {
+            Some((prefix, rest))
+                if prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && prefix.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+                    }) =>
+            {
+                (prefix.to_ascii_lowercase(), rest)
+            }
+            _ if input.split('/').next()?.contains(':') => return None,
+            _ => (String::new(), input),
+        };
+        let opaque = !scheme.is_empty() && !path.starts_with('/');
+        let host = if let Some(authority) = path.strip_prefix("//")
+            && (!scheme.is_empty() || !path.starts_with("///"))
+        {
+            let authority_end = authority.find('/').unwrap_or(authority.len());
+            path = &authority[authority_end..];
+            let authority = &authority[..authority_end];
+            let (user, host) = authority
+                .rsplit_once('@')
+                .map_or((None, authority), |(user, host)| (Some(user), host));
+            if user.is_some_and(|user| {
+                has_invalid_url_escape(user)
+                    || !user.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&byte)
+                    })
+            }) || !valid_storage_url_host(host)
+            {
+                return None;
+            }
+            Some(host)
+        } else {
+            None
+        };
+        if !opaque && has_invalid_url_escape(path) {
+            return None;
+        }
+        Some(Self {
+            scheme,
+            host,
+            path,
+            opaque,
+            query,
+            fragment,
+        })
+    }
+
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        self.host
+    }
+
+    pub fn query(&self) -> Option<&'a str> {
+        self.query
+    }
+
+    /// Remove userinfo and render with the caller's selected query and fragment policy.
+    pub fn without_userinfo(&self, query: Option<&str>, keep_fragment: bool) -> String {
+        let mut result = String::new();
+        if !self.scheme.is_empty() {
+            result.push_str(&self.scheme);
+            result.push(':');
+        }
+        if let Some(host) = self.host
+            && (!host.is_empty() || (!self.scheme.is_empty() && !self.path.is_empty()))
+        {
+            result.push_str("//");
+            append_url_component(
+                &mut result,
+                percent_encoding::percent_decode_str(host),
+                URL_HOST,
+            );
+        }
+        if self.opaque {
+            result.push_str(self.path);
+        } else {
+            append_url_path_or_fragment(&mut result, self.path, b"-._~$&+,/:;=@");
+        }
+        if let Some(query) = query {
+            result.push('?');
+            result.push_str(query);
+        }
+        if keep_fragment && let Some(fragment) = self.fragment.filter(|value| !value.is_empty()) {
+            result.push('#');
+            append_url_path_or_fragment(&mut result, fragment, b"-._~!$&()*+,/:;=?@");
+        }
+        result
+    }
+}
+
+fn split_url_part(input: &str, delimiter: char) -> (&str, Option<&str>) {
+    input
+        .split_once(delimiter)
+        .map_or((input, None), |(base, part)| (base, Some(part)))
+}
+
+fn has_invalid_url_escape(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.iter().enumerate().any(|(i, byte)| {
+        *byte == b'%'
+            && !bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+const URL_HOST: &[u8] = b"-._~!$&'()*+,;=:[]<>\"";
+
+fn valid_storage_url_host(host: &str) -> bool {
+    if has_invalid_url_escape(host)
+        || host.bytes().any(|byte| {
+            byte.is_ascii()
+                && !byte.is_ascii_alphanumeric()
+                && byte != b'%'
+                && !URL_HOST.contains(&byte)
+        })
+    {
+        return false;
+    }
+    let (name, port) = if let Some(literal) = host.strip_prefix('[') {
+        let Some((address, port)) = literal.rsplit_once(']') else {
+            return false;
+        };
+        let address = address.split_once("%25").map_or(address, |(ip, _)| ip);
+        return address.parse::<std::net::Ipv6Addr>().is_ok()
+            && (port.is_empty() || port.strip_prefix(':').is_some_and(valid_port));
+    } else {
+        host.rsplit_once(':').unwrap_or((host, ""))
+    };
+    !name.contains(['[', ']'])
+        && valid_port(port)
+        && name.as_bytes().windows(3).all(|bytes| {
+            bytes[0] != b'%' || bytes == b"%25" || bytes[1].to_ascii_uppercase() >= b'8'
+        })
+}
+
+fn valid_port(port: &str) -> bool {
+    port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn append_url_path_or_fragment(out: &mut String, raw: &str, allowed: &[u8]) {
+    // Go preserves an original valid encoding, including escapes for unreserved
+    // bytes. An unescaped byte outside that form triggers canonical encoding.
+    const RAW_SUBDELIMS: &[u8] = b"!$&'()*+,:;=@[]%";
+    if raw.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || allowed.contains(&byte) || RAW_SUBDELIMS.contains(&byte)
+    }) {
+        out.push_str(raw);
+    } else {
+        append_url_component(out, percent_encoding::percent_decode_str(raw), allowed);
+    }
+}
+
+fn append_url_component(out: &mut String, bytes: impl Iterator<Item = u8>, allowed: &[u8]) {
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || allowed.contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            append_url_escape(out, byte);
+        }
+    }
+}
+
+fn append_url_escape(out: &mut String, byte: u8) {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(char::from(HEX[(byte >> 4) as usize]));
+    out.push(char::from(HEX[(byte & 15) as usize]));
+}
+
+/// Decode, filter, and encode a storage query using Go url.Values ordering.
+/// The policy returns None for removed keys, true for masked values, and
+/// false for values kept as supplied.
+pub fn redact_storage_query(
+    raw_query: &str,
+    policy: impl Fn(&str) -> Option<bool>,
+) -> Option<String> {
+    if has_invalid_url_escape(raw_query) || raw_query.contains(';') {
+        return None;
+    }
+    let decode = |value: &str| {
+        percent_encoding::percent_decode_str(&value.replace('+', " ")).collect::<Vec<_>>()
+    };
+    let mut values = BTreeMap::<Vec<u8>, Vec<Vec<u8>>>::new();
+    for pair in raw_query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode(key);
+        let normalized = String::from_utf8_lossy(&key)
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        let Some(mask) = policy(&normalized) else {
+            continue;
+        };
+        let value = decode(value);
+        if mask
+            && normalized == "sse-kms-context"
+            && std::str::from_utf8(&value).map_or(true, |value| {
+                serde_json::from_str::<&serde_json::value::RawValue>(value).is_err()
+            })
+        {
+            return None;
+        }
+        let entries = values.entry(key).or_default();
+        if mask {
+            if entries.is_empty() {
+                entries.push(b"xxxxxx".to_vec());
+            }
+        } else {
+            entries.push(value);
+        }
+    }
+    let mut query = String::new();
+    for (key, values) in values {
+        for value in values {
+            if !query.is_empty() {
+                query.push('&');
+            }
+            append_query_component(&mut query, &key);
+            query.push('=');
+            append_query_component(&mut query, &value);
+        }
+    }
+    (!query.is_empty()).then_some(query)
+}
+
+fn append_query_component(out: &mut String, bytes: &[u8]) {
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else if byte == b' ' {
+            out.push('+');
+        } else {
+            append_url_escape(out, byte);
+        }
+    }
+}
+
+/// 移除 userinfo 和 fragment，只保留各云存储协议允许公开的选项与脱敏占位值。
 pub fn redact_url(input: &str) -> String {
     if !input.contains("://") && !input.contains('?') {
         return input.to_owned();
     }
-    let malformed_escape = |raw: &str| {
-        let bytes = raw.as_bytes();
-        bytes.iter().enumerate().any(|(i, byte)| {
-            *byte == b'%'
-                && (i + 2 >= bytes.len()
-                    || !bytes[i + 1].is_ascii_hexdigit()
-                    || !bytes[i + 2].is_ascii_hexdigit())
-        })
-    };
-    // net/url validates escapes in the path and fragment while ParseQuery is
-    // responsible for the query. Never return malformed input with secrets.
-    let path = input
-        .split('?')
-        .next()
-        .unwrap_or(input)
-        .split('#')
-        .next()
-        .unwrap_or(input);
-    if malformed_escape(path)
-        || input
-            .split_once('#')
-            .is_some_and(|(_, fragment)| malformed_escape(fragment))
-    {
+    let Some(parsed) = StorageUrl::parse(input) else {
         return InvalidURLPlaceholder.to_owned();
-    }
-    let Ok(mut parsed) = url::Url::parse(input) else {
-        return if !input.contains("://") {
-            input.to_owned()
-        } else {
-            InvalidURLPlaceholder.to_owned()
-        };
     };
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
-    parsed.set_fragment(None);
-    let sensitive_keys: &[&str] = match parsed.scheme().to_ascii_lowercase().as_str() {
-        "s3" | "ks3" | "oss" => &[
-            "access-key",
-            "secret-access-key",
-            "session-token",
-            "sse-kms-context",
-        ],
-        "azure" | "azblob" => &["account-key", "encryption-key", "sas-token", "endpoint"],
-        _ => {
-            parsed.set_query(None);
-            return parsed.to_string();
-        }
+    let (secret, allowed): (&[&str], &[&str]) = match parsed.scheme() {
+        "s3" | "ks3" | "oss" => (
+            &[
+                "endpoint",
+                "access-key",
+                "secret-access-key",
+                "session-token",
+                "sse-kms-context",
+            ],
+            &[
+                "region",
+                "storage-class",
+                "sse",
+                "sse-kms-key-id",
+                "acl",
+                "provider",
+                "force-path-style",
+                "use-accelerate-endpoint",
+                "role-arn",
+                "external-id",
+                "profile",
+                "object-lock-enabled",
+            ],
+        ),
+        "gs" | "gcs" => (
+            &["endpoint", "credentials-file"],
+            &["storage-class", "predefined-acl"],
+        ),
+        "azure" | "azblob" => (
+            &["endpoint", "account-key", "encryption-key", "sas-token"],
+            &["account-name", "access-tier", "encryption-scope"],
+        ),
+        _ => return parsed.without_userinfo(None, false),
     };
-    let raw_query = parsed.query().unwrap_or_default();
-    if malformed_escape(raw_query) || raw_query.contains(';') {
-        parsed.set_query(None);
-        return parsed.to_string();
-    }
-    // Go json.Valid checks syntax without decoding UTF-16 escapes into Rust
-    // strings. RawValue preserves that boundary, including lone surrogates.
-    for pair in raw_query.split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = percent_encoding::percent_decode_str(key).decode_utf8_lossy();
-        let key = key.to_ascii_lowercase().replace('_', "-");
-        if key == "sse-kms-context" && sensitive_keys.contains(&key.as_str()) {
-            let value = value.replace('+', " ");
-            let value = percent_encoding::percent_decode_str(&value).decode_utf8();
-            if value.as_ref().map_or(true, |value| {
-                serde_json::from_str::<&serde_json::value::RawValue>(value).is_err()
-            }) {
-                parsed.set_query(None);
-                return parsed.to_string();
+    let query = parsed.query().and_then(|raw| {
+        redact_storage_query(raw, |key| {
+            if secret.contains(&key) {
+                Some(true)
+            } else {
+                allowed.contains(&key).then_some(false)
             }
-        }
-    }
-    let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (key, value) in parsed.query_pairs() {
-        values
-            .entry(key.into_owned())
-            .or_default()
-            .push(value.into_owned());
-    }
-    for (key, entries) in &mut values {
-        let normalized = key.to_ascii_lowercase().replace('_', "-");
-        if sensitive_keys.contains(&normalized.as_str()) {
-            entries.clear();
-            entries.push("xxxxxx".to_owned());
-        }
-    }
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (key, entries) in values {
-        for value in entries {
-            serializer.append_pair(&key, &value);
-        }
-    }
-    let query = serializer.finish();
-    parsed.set_query((!query.is_empty()).then_some(query.as_str()));
-    parsed.to_string()
+        })
+    });
+    let bare_query = !matches!(parsed.scheme(), "gs" | "gcs") && parsed.query() == Some("");
+    parsed.without_userinfo(query.as_deref().or(bare_query.then_some("")), false)
 }
 
 /// 按 MySQL 标识符规则用反引号引用并转义。

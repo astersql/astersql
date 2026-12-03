@@ -79,7 +79,7 @@ fn job(
             .MustGetTableID(&s.t, db, table),
         CreatedBy: user.into(),
         Parameters: importer::ImportParameters {
-            FileLocation: source(bucket, file),
+            FileLocation: format!("gs://{bucket}/{file}?endpoint=xxxxxx"),
             Format: importer::DataFormatCSV.into(),
             ..Default::default()
         },
@@ -257,10 +257,9 @@ fn test_show_job() {
         "t.csv",
         "test_show_job1@localhost",
     );
-    expected.Parameters.FileLocation = format!(
-        "gs://test-show-job/t.csv?access-key=xxxxxx&secret-access-key=xxxxxx&endpoint={}",
-        gcs_endpoint()
-    );
+    expected.Parameters.FileLocation =
+        "gs://test-show-job/t.csv?access-key=xxxxxx&secret-access-key=xxxxxx&endpoint=xxxxxx"
+            .into();
     expected.Status = "finished".into();
     expected.Summary = Some(importer::Summary { ImportedRows: 2 });
     compare_job_info_without_time(&s, &expected, &result1[0]);
@@ -325,10 +324,9 @@ fn test_show_job() {
     running.SourceFileSize = 6;
     running.Status = "running".into();
     running.Step = "importing".into();
-    running.Parameters.FileLocation = format!(
-        "gs://test-show-job/t*.csv?access-key=xxxxxx&secret-access-key=xxxxxx&endpoint={}",
-        gcs_endpoint()
-    );
+    running.Parameters.FileLocation =
+        "gs://test-show-job/t*.csv?access-key=xxxxxx&secret-access-key=xxxxxx&endpoint=xxxxxx"
+            .into();
     let observed = Arc::new(Mutex::new(Vec::new()));
     let snapshots = observed.clone();
     testfailpoint::EnableCall(
@@ -938,10 +936,8 @@ fn test_job_comparison_rejects_wrong_source_and_error() {
     // Query order is irrelevant; duplicate values retain their ordering as in url.Values.
     expected.Parameters.FileLocation.push_str("&x=one&x=two");
     let mut reordered = rows[0].clone();
-    reordered[fmap()["DataSource"]] = format!(
-        "gs://job-comparison/t.csv?x=one&x=two&endpoint={}",
-        gcs_endpoint()
-    );
+    reordered[fmap()["DataSource"]] =
+        "gs://job-comparison/t.csv?x=one&x=two&endpoint=xxxxxx".into();
     compare_job_info_without_time(&s, &expected, &reordered);
     s.tear_down();
 }

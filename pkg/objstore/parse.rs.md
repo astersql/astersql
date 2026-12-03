@@ -132,3 +132,7 @@ Rust 额外校验 authority 转义、映射固定解析错误，并保留 userin
 URL query 的 context 值在 query_pairs 的有损 UTF-8 解码前验证；拒绝 `%ff` 等非法 UTF-8，避免替换字符被当成有效 JSON 编码发送。该错误仍不包含用户值。
 
 RedactURL 在删除 fragment 前复用 AST 的合法性判定，非法 fragment 转义与 Go url.Parse 一样返回统一占位，不能因先清 fragment 而漏掉这个错误边界。
+
+## 3c21da08aa8 增量对齐
+
+RedactURL 委托 parser/ast 的共享 URL 脱敏实现。ParseRawURL 和 IsLocalPath 在 URL 语法失败时使用固定上下文及 BR 存储配置错误类型。局部语法校验共用 StorageUrl，ParseBackend 的独立 Rust S3 选项与 s3like::S3BackendOptions 共用端点检查，保留现有后端装配路径。

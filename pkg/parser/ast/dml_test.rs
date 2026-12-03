@@ -2561,52 +2561,19 @@ fn restore_import_into(sql: &str) -> Result<String, String> {
     restore_import_ast(&stmt)
 }
 
-/// 对连接串/URL 中的口令等敏感字段打码。
-// 对 user:password@ 或查询参数中的密钥打码
-fn redact_url(raw: &str) -> String {
-    let Some(scheme_end) = raw.find("://") else {
-        return raw.to_string();
-    };
-    let scheme = raw[..scheme_end].to_ascii_lowercase();
-    let redact_keys: &[&str] = match scheme.as_str() {
-        "s3" | "ks3" | "oss" => &["access-key", "secret-access-key", "session-token"],
-        "azure" | "azblob" => &["account-key", "encryption-key", "sas-token"],
-        _ => &[],
-    };
-    if redact_keys.is_empty() {
-        return raw.to_string();
-    }
-    let Some(query_start) = raw.find('?') else {
-        return raw.to_string();
-    };
-    let (base, query) = raw.split_at(query_start);
-    let mut parts = Vec::new();
-    for pair in query[1..].split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let normalized = key.to_ascii_lowercase().replace('_', "-");
-        if redact_keys.contains(&normalized.as_str()) {
-            parts.push(format!("{key}=xxxxxx"));
-        } else {
-            parts.push(format!("{key}={value}"));
-        }
-    }
-    format!("{base}?{}", parts.join("&"))
-}
-
 /// 还原 IMPORT INTO 时对 URL 中敏感信息脱敏。
 fn secure_import_into(sql: &str) -> Result<String, String> {
     let mut p = P::new(sql)?;
     let mut stmt = parse_import_into_stmt(&mut p)?;
-    stmt.Path = redact_url(&stmt.Path);
+    stmt.Path = crate::misc::redact_url(&stmt.Path);
     for opt in stmt.Options.iter_mut() {
         if opt.Name.eq_ignore_ascii_case("cloud_storage_uri") {
             if let Some(value) = &opt.Value {
                 let text = value.Kind.clone();
                 if let ExprKind::Value(value_expr) = text {
-                    opt.Value = Some(parser_ast::ExprNode::Value(redact_url(&value_expr.text())));
+                    opt.Value = Some(parser_ast::ExprNode::Value(crate::misc::redact_url(
+                        &value_expr.text(),
+                    )));
                 }
             }
         }
@@ -4030,7 +3997,7 @@ fn TestImportIntoSecureText() {
             "import into t from 'gcs://bucket/prefix?access-key=aaaaa&secret-access-key=bbbbb'"
         )
         .unwrap(),
-        "IMPORT INTO `t` FROM 'gcs://bucket/prefix?access-key=aaaaa&secret-access-key=bbbbb'"
+        "IMPORT INTO `t` FROM 'gcs://bucket/prefix'"
     );
     let secured = secure_import_into("import into t from 's3://bucket/prefix?access-key=aaaaa&secret-access-key=bbbbb' with CLOUD_STORAGE_uri='s3://bucket/prefix?access-key=cccccc&secret-access-key=dddddd'").unwrap();
     assert!(

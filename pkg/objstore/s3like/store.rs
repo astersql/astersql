@@ -1,5 +1,5 @@
-// Copyright 2020 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2020 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -540,24 +540,7 @@ pub struct S3BackendOptions {
 impl S3BackendOptions {
     /// 校验 endpoint/凭证完整性后写入 protobuf 配置。
     pub fn Apply(&self, s3: &mut backuppb::S3) -> Result<()> {
-        if !self.Endpoint.is_empty() {
-            let (scheme, remainder) = self.Endpoint.split_once(':').unwrap_or(("", ""));
-            if scheme.is_empty()
-                || !scheme.as_bytes()[0].is_ascii_alphabetic()
-                || !scheme
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-            {
-                return Err(anyhow!("scheme not found in endpoint"));
-            }
-            if !remainder.starts_with("//") {
-                return Err(anyhow!("host not found in endpoint"));
-            }
-            let parsed = url::Url::parse(&self.Endpoint)?;
-            if parsed.host_str().is_none() {
-                return Err(anyhow!("host not found in endpoint"));
-            }
-        }
+        validate_s3_endpoint_option(&self.Endpoint)?;
         if self.Profile.is_empty() {
             if self.AccessKey.is_empty() && !self.SecretAccessKey.is_empty() {
                 return Err(anyhow!("access_key not found"));
@@ -832,4 +815,30 @@ fn go_json_surrogates(raw: &str) -> String {
 /// configuration-error context. Shared by S3 options and storage URL extraction.
 pub fn invalid_storage_config(message: &str) -> anyhow::Error {
     anyhow::Error::new(berrors::ErrStorageInvalidConfig.clone()).context(message.to_owned())
+}
+
+/// Validate the endpoint supplied by S3 options before applying any credentials.
+pub fn validate_s3_endpoint_option(endpoint: &str) -> Result<()> {
+    if endpoint.is_empty() {
+        return Ok(());
+    }
+    let parsed = parser_ast::misc::StorageUrl::parse(endpoint)
+        .ok_or_else(|| invalid_storage_config("invalid S3 endpoint URL"))?;
+    if parsed.scheme().is_empty() {
+        return Err(anyhow!("scheme not found in endpoint"));
+    }
+    if parsed.host().is_none_or(str::is_empty) {
+        return Err(anyhow!("host not found in endpoint"));
+    }
+    Ok(())
+}
+
+/// Check endpoint syntax before calling an SDK or mutating its backend options.
+pub fn validate_endpoint(endpoint: &str, provider: &str) -> Result<()> {
+    if parser_ast::misc::StorageUrl::parse(endpoint).is_none() {
+        return Err(invalid_storage_config(&format!(
+            "invalid {provider} endpoint URL"
+        )));
+    }
+    Ok(())
 }

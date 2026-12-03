@@ -29,6 +29,68 @@ use crate::stubs::{
 /// 对应 Go `TestUrlNoQuery`：存储剥 query、密钥类输出 `<redacted>`。
 #[test]
 fn test_url_no_query() {
+    for (name, input, expected) in [
+        (
+            flagStorage,
+            "s3://FAKE_FLAG_USER:FAKE_FLAG_PASS@bucket/path?token=FAKE_FLAG_QUERY#FAKE_FLAG_FRAGMENT",
+            "s3://bucket/path",
+        ),
+        (
+            FlagStreamFullBackupStorage,
+            "s3://FAKE_FLAG_USER:FAKE_FLAG_PASS@bucket/path?token=FAKE_FLAG_QUERY",
+            "s3://bucket/path",
+        ),
+        (
+            FlagPiTRAddIndexSQLStorage,
+            "s3://FAKE_FLAG_USER:FAKE_FLAG_PASS@bucket/path?token=FAKE_FLAG_QUERY",
+            "s3://bucket/path",
+        ),
+        (
+            flagCheckpointStorage,
+            "local://FAKE_FLAG_USER:FAKE_FLAG_PASS@/tmp/checkpoint?token=FAKE_FLAG_QUERY",
+            "local:///tmp/checkpoint",
+        ),
+        ("azblob.account-key", "FAKE_FLAG_AZURE_KEY", "<redacted>"),
+        ("azblob.sas-token", "FAKE_FLAG_SAS", "<redacted>"),
+        (
+            "azblob.endpoint",
+            "https://FAKE_FLAG_USER:FAKE_FLAG_PASS@account.blob.core.windows.net/container?sig=FAKE_FLAG_SIGNATURE",
+            "https://account.blob.core.windows.net/container",
+        ),
+        (
+            "s3.endpoint",
+            "https://FAKE_FLAG_USER:FAKE_FLAG_PASS@host/path?sig=FAKE_FLAG_SIGNATURE#FAKE_FLAG_FRAGMENT",
+            "https://host/path",
+        ),
+        (
+            "gcs.endpoint",
+            "https://FAKE_FLAG_USER:FAKE_FLAG_PASS@host/path?sig=FAKE_FLAG_SIGNATURE#FAKE_FLAG_FRAGMENT",
+            "https://host/path",
+        ),
+        (
+            "s3.endpoint",
+            "https://FAKE_FLAG_USER:FAKE_FLAG_PASS@host/path%zz?sig=FAKE_FLAG_SIGNATURE",
+            "<invalid URI>",
+        ),
+        (
+            "gcs.endpoint",
+            "https://FAKE_FLAG_USER:FAKE_FLAG_PASS@host/path%zz?sig=FAKE_FLAG_SIGNATURE",
+            "<invalid URI>",
+        ),
+        (
+            "azblob.endpoint",
+            "https://FAKE_FLAG_USER:FAKE_FLAG_PASS@host/path%zz?sig=FAKE_FLAG_SIGNATURE",
+            "<invalid URI>",
+        ),
+    ] {
+        let field = flagToZapField(&Flag {
+            Name: name.into(),
+            Value: input.into(),
+        });
+        assert_eq!(field.Key, name);
+        assert_eq!(field.String, expected);
+    }
+
     struct Case {
         input_name: &'static str,
         expected_name: &'static str,
@@ -563,6 +625,33 @@ fn test_restore_sys_check_collation_flags() {
 /// 对应 Go `TestParseAndValidateMasterKeyInfo`：单/多云 URL 与非法 scheme。
 #[test]
 fn test_parse_and_validate_master_key_info() {
+    for (input, expected) in [
+        (
+            "aws-kms:///key-id?AWS_ACCESS_KEY_ID=FAKE_KMS_AK&AWS_SECRET_ACCESS_KEY=FAKE_KMS_SK",
+            "missing AWS KMS region info",
+        ),
+        (
+            "aws-kms://FAKE_KMS_USER:FAKE_KMS_PASS@/key%zz?AWS_SECRET_ACCESS_KEY=FAKE_KMS_PARSE_SK",
+            "invalid master key URL",
+        ),
+    ] {
+        let mut config = Config::default();
+        let mut flags = FlagSet::new();
+        flags.DefineString(flagMasterKeyConfig, input);
+        flags.DefineString(flagMasterKeyCipherType, "aes256-ctr");
+        let error = config
+            .parseAndValidateMasterKeyInfo(false, &flags)
+            .unwrap_err();
+        for output in [error.to_string(), format!("{error:#?}")] {
+            assert!(
+                output.contains("invalid master key configuration for --master-key"),
+                "{output}"
+            );
+            assert!(output.contains(expected), "{output}");
+            assert!(!output.contains("FAKE_KMS"), "{output}");
+        }
+    }
+
     struct Case {
         name: &'static str,
         input: &'static str,
@@ -717,4 +806,51 @@ fn port_cb395494e6_storage_flags_strip_fragments_and_context() {
         Value: r#"{"key":"secret"}"#.into(),
     });
     assert_eq!(field.String, "<redacted>");
+}
+
+pub(super) fn capture_info<T>(run: impl FnOnce() -> T) -> (T, String) {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let output = Capture::default();
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, run);
+    let output = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    (result, output)
+}
+
+#[test]
+fn test_url_no_query_in_checkpoint_arguments_log() {
+    let mut flags = FlagSet::new();
+    flags.DefineString(flagCheckpointStorage, "");
+    flags.DefineString("azblob.sas-token", "");
+    flags.DefineString("not-passed", "not-passed");
+    let storage = "local://FAKE_USER:FAKE_PASS@/tmp/checkpoint?sig=FAKE_SIGNATURE";
+    flags.Set(flagCheckpointStorage, FlagValue::String(storage.into()));
+    flags.Set("azblob.sas-token", FlagValue::String("FAKE_SAS".into()));
+    let ((), output) = capture_info(|| LogArguments("br restore point", &flags));
+    assert_eq!(output.lines().count(), 1);
+    assert!(output.contains("br restore point"), "{output}");
+    assert!(output.contains("checkpoint-storage"), "{output}");
+    assert!(output.contains("local:///tmp/checkpoint"), "{output}");
+    assert!(output.contains("<redacted>"), "{output}");
+    assert!(!output.contains("FAKE_"), "{output}");
+    assert!(!output.contains("not-passed"), "{output}");
+    assert_eq!(flags.GetString(flagCheckpointStorage).unwrap(), storage);
 }

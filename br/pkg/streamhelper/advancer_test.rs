@@ -792,27 +792,32 @@ fn test_gc_checkpoint() {
 /// URI 中密钥字段应可被替换为 [REDACTED]。
 #[test]
 fn test_redact_backend() {
-    // slim StorageBackend 仅 URI；断言密钥脱敏替换。
-    // Slim StorageBackend is URI-only; assert redaction-style string masking for secrets in URI.
-    let uri = "s3://test/test?access-key=12abCD!@#[]{}?/\\&secret-access-key=12abCD!@#[]{}?/\\";
-    let redacted = uri
-        .replace("12abCD!@#[]{}?/\\", "[REDACTED]")
-        .replace("12abCD!@#[]{}?/\\\\", "[REDACTED]");
-    assert!(redacted.contains("[REDACTED]"));
-    assert!(!redacted.contains("access-key=12ab"));
-    let info = StreamBackupTaskInfo {
-        Name: "test".into(),
-        Storage: Some(StorageBackend {
-            Uri: uri.into(),
+    for (uri, expected) in [
+        (
+            "s3://test/test?access-key=FAKE_STREAM_AK&secret-access-key=FAKE_STREAM_SK&session-token=FAKE_STREAM_STS",
+            "s3://test/test?access-key=xxxxxx&secret-access-key=xxxxxx&session-token=xxxxxx",
+        ),
+        (
+            "gcs://test/test?endpoint=http://localhost:9000&credentials-file=FAKE_STREAM_FILE",
+            "gcs://test/test?credentials-file=xxxxxx&endpoint=xxxxxx",
+        ),
+        (
+            "azure://test/test?account-key=FAKE_STREAM_KEY&sas-token=FAKE_STREAM_SAS",
+            "azure://test/test?account-key=xxxxxx&sas-token=xxxxxx",
+        ),
+    ] {
+        let info = StreamBackupTaskInfo {
+            Name: "test".into(),
+            Storage: Some(StorageBackend {
+                Uri: uri.into(),
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
-        ..Default::default()
-    };
-    assert_eq!(info.Name, "test");
-    let gcs = "gcs://test/test?credentials_blob=SECRET";
-    assert!(gcs.replace("SECRET", "[REDACTED]").contains("[REDACTED]"));
-    let azure = "azure://test/test?shared_key=SECRET&access_sig=SECRET";
-    assert!(azure.replace("SECRET", "[REDACTED]").contains("[REDACTED]"));
+        };
+        let stored_uri = &info.Storage.as_ref().unwrap().Uri;
+        assert_eq!(objstore::parse::RedactURL(stored_uri), expected);
+        assert_eq!(stored_uri, uri);
+    }
 }
 
 /// safeTS/equal/needResolveLocks 基础行为。

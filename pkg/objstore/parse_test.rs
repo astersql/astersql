@@ -362,11 +362,14 @@ fn test_relative_local_path_is_lexically_cleaned() {
 #[test]
 fn test_is_local() {
     let invalid = IsLocalPath(":").unwrap_err();
-    assert!(
-        invalid
-            .to_string()
-            .contains("parse storage URL failed: invalid format")
-    );
+    assert!(invalid.to_string().contains("invalid storage URL"));
+
+    let error = IsLocalPath(
+        "s3://FAKE_USER:FAKE_PASS@bucket/path%zz?access-key=FAKE_AK&secret-access-key=FAKE_SK",
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("invalid storage URL"));
+    assert!(!format!("{error:?}").contains("FAKE_"));
 
     for (path, expected) in [
         ("~/tmp/file", true),
@@ -703,7 +706,7 @@ fn test_backend_options_redacted() {
         redacted.azblob.endpoint,
         "https://account.blob.core.windows.net/"
     );
-    assert_eq!(redacted.s3.endpoint, "https://s3.example.com/");
+    assert_eq!(redacted.s3.endpoint, "https://s3.example.com");
     assert_eq!(options.s3.access_key, "AKID");
     assert_eq!(
         BackendOptions::default().Redacted(),
@@ -715,15 +718,93 @@ fn test_backend_options_redacted() {
 fn test_redact_url() {
     for (raw, expected) in [
         ("/local/path", "/local/path"),
+        ("/local/path#name", "/local/path#name"),
         ("/data/my files/100%off", "/data/my files/100%off"),
+        ("/local/path?token=SECRET#FRAGMENT", "/local/path"),
+        (
+            "file:///local/path?token=SECRET#FRAGMENT",
+            "file:///local/path",
+        ),
+        (
+            "local://USER:PASS@/local/path?token=SECRET#FRAGMENT",
+            "local:///local/path",
+        ),
+        (
+            "hdfs://USER:PASS@host/path?token=SECRET#FRAGMENT",
+            "hdfs://host/path",
+        ),
+        ("noop:///?token=SECRET#FRAGMENT", "noop:///"),
+        (
+            "gs://bucket/path?credentials=SECRET#FRAGMENT",
+            "gs://bucket/path",
+        ),
+        (
+            "gcs://USER:PASS@bucket/path?credentials=SECRET#FRAGMENT",
+            "gcs://bucket/path",
+        ),
+        ("GCS://bucket/path?credentials=SECRET", "gcs://bucket/path"),
+        (
+            "gcs://bucket/path?credentials=SECRET%zz",
+            "gcs://bucket/path",
+        ),
+        ("local:///local/path?", "local:///local/path"),
+        ("https://host/path?", "https://host/path"),
         ("s3://bucket/prefix", "s3://bucket/prefix"),
+        (
+            "s3://bucket/prefix?sse-kms-context=%7B%22tenant%22%3A%22context-value%22%7D",
+            "s3://bucket/prefix?sse-kms-context=xxxxxx",
+        ),
+        (
+            r##"s3://bucket/prefix?sse-kms-context={"tenant":"#context-value"}"##,
+            "s3://bucket/prefix",
+        ),
+        (
+            r##"s3://bucket/prefix?sse=aws:kms&sse-kms-context={"tenant":"a&private-context-value"}"##,
+            "s3://bucket/prefix",
+        ),
+        (
+            r##"s3://bucket/prefix?sse-kms-context={"tenant":"a&region=private-context-value"}"##,
+            "s3://bucket/prefix",
+        ),
+        (
+            r##"s3://bucket/prefix?sse-kms-context=%7B%7D&sse-kms-context={"tenant":"a&region=private-context-value"}"##,
+            "s3://bucket/prefix",
+        ),
+        (
+            r##"s3://bucket/prefix?sse=aws:kms&sse-kms-context={"tenant":"a;x&private-context-value"}"##,
+            "s3://bucket/prefix",
+        ),
+        (
+            r##"s3://bucket/prefix?sse=aws:kms&sse-kms-context={"tenant":"a%zz&private-context-value"}"##,
+            "s3://bucket/prefix",
+        ),
         (
             "s3://bucket/prefix?access-key=AKID&secret-access-key=SKEY&region=us",
             "s3://bucket/prefix?access-key=xxxxxx&region=us&secret-access-key=xxxxxx",
         ),
         (
+            "s3://bucket/prefix?endpoint=https%3A%2F%2FUSER%3APASS%40host%2F%3Fsig%3DSECRET",
+            "s3://bucket/prefix?endpoint=xxxxxx",
+        ),
+        (
+            "ks3://bucket/prefix?access-key=AKID&region=us",
+            "ks3://bucket/prefix?access-key=xxxxxx&region=us",
+        ),
+        (
+            "oss://bucket/prefix?access-key=AKID&region=us",
+            "oss://bucket/prefix?access-key=xxxxxx&region=us",
+        ),
+        (
             "azure://bucket/prefix?sas-token=SAS",
             "azure://bucket/prefix?sas-token=xxxxxx",
+        ),
+        (
+            "azblob://bucket/prefix?account-name=a&sas-token=SAS",
+            "azblob://bucket/prefix?account-name=a&sas-token=xxxxxx",
+        ),
+        (
+            "azure://c/p?account-name=a&sas-token=sv=2020-08-04&ss=b&sig=SECRETSIG",
+            "azure://c/p?account-name=a&sas-token=xxxxxx",
         ),
         (
             "s3://bucket:port/prefix?access-key=AKID&secret-access-key=SKEY",
@@ -754,6 +835,7 @@ fn test_redact_url() {
 #[test]
 fn test_parse_raw_url_error_does_not_leak_url() {
     for raw in [
+        "s3://FAKE_USER:FAKE_PASS@bucket/path%zz?access-key=FAKE_AK&secret-access-key=FAKE_SK",
         "s3://bucket:port/prefix?access-key=AKID&secret-access-key=SKEY",
         "s3://bucket%zz/prefix?access-key=AKID&secret-access-key=SKEY",
         "s3://AKID:SKEY/bucket/prefix",
@@ -765,6 +847,7 @@ fn test_parse_raw_url_error_does_not_leak_url() {
             let message = error.to_string();
             assert!(!message.contains("AKID"), "{message}");
             assert!(!message.contains("SKEY"), "{message}");
+            assert!(!format!("{error:?}").contains("FAKE_"));
         }
     }
 }
@@ -775,11 +858,16 @@ fn test_parse_backend_missing_bucket_does_not_leak_userinfo() {
         "s3://AKID:SKEY@/prefix",
         "gcs://AKID:SKEY@/prefix",
         "azblob://AKID:SKEY@/prefix",
+        "s3:///path?access-key=FAKE_AK&secret-access-key=FAKE_SK&unknown-token=FAKE_TOKEN",
+        "gcs:///path?credentials=FAKE_GCS",
+        "azure:///path?sig=FAKE_SAS",
     ] {
-        let message = ParseBackend(raw, None).unwrap_err().to_string();
+        let error = ParseBackend(raw, None).unwrap_err();
+        let message = error.to_string();
         assert!(message.contains("please specify the bucket"), "{message}");
         assert!(!message.contains("AKID"), "{message}");
         assert!(!message.contains("SKEY"), "{message}");
+        assert!(!format!("{error:?}").contains("FAKE_"));
     }
 }
 
@@ -816,8 +904,8 @@ fn missing_bucket_errors_redact_cloud_credentials() {
             "account-key=secret-key&encryption-key=secret-id&sas-token=secret-token",
             "account-key=xxxxxx&encryption-key=xxxxxx&sas-token=xxxxxx",
         ),
-        ("gs", "gcs", "endpoint=public", "endpoint=public"),
-        ("gcs", "gcs", "endpoint=public", "endpoint=public"),
+        ("gs", "gcs", "endpoint=public", "endpoint=xxxxxx"),
+        ("gcs", "gcs", "endpoint=public", "endpoint=xxxxxx"),
     ] {
         let raw = format!("{scheme}:///bucket/more/prefix/?{query}");
         let expected = format!(

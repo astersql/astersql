@@ -121,3 +121,7 @@ Rust 保留了 Go 的四个 scheme、厂商与 query 常量、三条正则、分
 - 性能：静态格式校验宜继续使用一次编译的 `LazyLock<Regex>`；不要在每次解析中重复编译正则，也不要在此层引入网络探测。
 
 最可能的修改点是 `validateAndParseMasterKeyString`、对应 `parse*Config`、常量/正则定义及 `stubs.rs` 数据结构。若变更多 key 聚合、明文 key 互斥或包装算法，应改 `Config::parseAndValidateMasterKeyInfo` 及其独立测试，而不是把这些职责塞入本文件。
+
+## 3c21da08aa8 增量对齐
+
+在解析 KMS 或本地 master-key URL 前校验语法，畸形输入以固定的 invalid master key URL 错误返回。后续 provider 和密钥配置校验继续使用现有路径，错误链不保存原始 URL。

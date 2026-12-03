@@ -304,3 +304,124 @@ fn port_cb395494e6_task_info_context_and_token_redacted_without_mutation() {
         }
     }
 }
+
+#[test]
+fn test_task_info_s3_credentials_redacted() {
+    use kvproto::brpb as backup;
+    for (endpoint, expected) in [
+        (
+            "https://FAKE_USER:FAKE_PASS@host/path?sig=FAKE_SIGNATURE#FAKE_FRAGMENT",
+            "https://host/path",
+        ),
+        (
+            "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIGNATURE",
+            "(invalid URL)",
+        ),
+    ] {
+        let mut s3 = backup::S3::default();
+        s3.endpoint = endpoint.into();
+        s3.access_key = "FAKE_AK".into();
+        s3.secret_access_key = "FAKE_SK".into();
+        s3.session_token = "FAKE_STS".into();
+        let mut gcs = backup::Gcs::default();
+        gcs.endpoint = endpoint.into();
+        gcs.credentials_blob = "FAKE_BLOB".into();
+        let mut azure = backup::AzureBlobStorage::default();
+        azure.endpoint = endpoint.into();
+        azure.shared_key = "FAKE_SHARED_KEY".into();
+        azure.access_sig = "FAKE_SAS".into();
+        for backend in [
+            backup::StorageBackend_oneof_backend::S3(s3),
+            backup::StorageBackend_oneof_backend::Gcs(gcs),
+            backup::StorageBackend_oneof_backend::AzureBlobStorage(azure),
+        ] {
+            let mut storage = backup::StorageBackend::default();
+            let is_s3 = matches!(&backend, backup::StorageBackend_oneof_backend::S3(_));
+            storage.backend = Some(backend);
+            let mut info = backup::StreamBackupTaskInfo::default();
+            info.set_storage(storage);
+            let original = info.clone();
+            let output = crate::TaskInfoRedacted { Info: Some(&info) }.String();
+            assert!(
+                output.contains(&format!("endpoint: \"{expected}\"")),
+                "{output}"
+            );
+            assert!(!output.contains("FAKE_"), "{output}");
+            if is_s3 {
+                assert!(output.contains("session_token: \"[REDACTED]\""), "{output}");
+            }
+            assert_eq!(info, original);
+        }
+    }
+}
+
+#[test]
+fn test_task_info_encryption_credentials_redacted() {
+    use kvproto::{brpb as backup, encryptionpb};
+    use protobuf::Message;
+
+    let mut plaintext = backup::CipherInfo::default();
+    plaintext.cipher_key = b"FAKE_DATA_KEY_01234567890123456789".to_vec();
+    let mut plaintext_config = backup::StreamBackupTaskSecurityConfig::default();
+    plaintext_config.set_plaintext_data_key(plaintext);
+
+    let mut aws = encryptionpb::AwsKms::default();
+    aws.access_key = "FAKE_KMS_ACCESS".into();
+    aws.secret_access_key = "FAKE_KMS_SECRET".into();
+    let mut azure = encryptionpb::AzureKms::default();
+    azure.client_secret = "FAKE_AZURE_SECRET".into();
+    azure.client_certificate = "FAKE_CERTIFICATE".into();
+    azure.client_certificate_password = "FAKE_CERT_PASSWORD".into();
+    let mut gcp = encryptionpb::GcpKms::default();
+    gcp.credential = "FAKE_GCP_CREDENTIAL".into();
+
+    let mut aws_kms = encryptionpb::MasterKeyKms::default();
+    aws_kms.vendor = "aws".into();
+    aws_kms.set_aws_kms(aws);
+    let mut azure_kms = encryptionpb::MasterKeyKms::default();
+    azure_kms.vendor = "azure".into();
+    azure_kms.set_azure_kms(azure);
+    let mut gcp_kms = encryptionpb::MasterKeyKms::default();
+    gcp_kms.vendor = "gcp".into();
+    gcp_kms.set_gcp_kms(gcp);
+    let mut master_keys = backup::MasterKeyConfig::default();
+    for kms in [aws_kms, azure_kms, gcp_kms] {
+        let mut key = encryptionpb::MasterKey::default();
+        key.set_kms(kms);
+        master_keys.mut_master_keys().push(key);
+    }
+    let mut kms_config = backup::StreamBackupTaskSecurityConfig::default();
+    kms_config.set_master_key_config(master_keys);
+
+    struct RestoreMode(String);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            SetRedactMode(&self.0);
+        }
+    }
+    let _guard = REDACT_TEST_LOCK.lock().unwrap();
+    let _restore_mode = RestoreMode(crate::RedactMode());
+    for enabled in [false, true] {
+        InitRedact(enabled);
+        for config in [None, Some(&plaintext_config), Some(&kms_config)] {
+            let mut info = backup::StreamBackupTaskInfo::default();
+            info.set_name("backup-task".into());
+            let mut storage = backup::StorageBackend::default();
+            let mut s3 = backup::S3::default();
+            s3.bucket = "backup-bucket".into();
+            s3.session_token = "FAKE_SESSION_TOKEN".into();
+            storage.set_s3(s3);
+            info.set_storage(storage);
+            if let Some(config) = config {
+                info.set_security_config(config.clone());
+            }
+            let original = info.write_to_bytes().unwrap();
+            let output = crate::TaskInfoRedacted { Info: Some(&info) }.String();
+            assert!(!output.contains("FAKE_"), "{output}");
+            assert!(!output.contains("security_config"), "{output}");
+            assert!(output.contains("backup-task"), "{output}");
+            assert!(output.contains("backup-bucket"), "{output}");
+            assert_eq!(info.write_to_bytes().unwrap(), original);
+        }
+    }
+}

@@ -119,24 +119,15 @@ pub(super) fn hook(path: &str, ctx: FailCtx) {
     }
 }
 pub(super) fn redact(uri: &str) -> String {
-    let Ok(mut parsed) = url::Url::parse(uri) else {
-        return uri.into();
-    };
-    let pairs: Vec<_> = parsed
-        .query_pairs()
-        .map(|(k, v)| {
-            let value = if matches!(k.as_ref(), "access-key" | "secret-access-key") {
-                "xxxxxx".into()
-            } else {
-                v.into_owned()
-            };
-            (k.into_owned(), value)
-        })
-        .collect();
-    if !pairs.is_empty() {
-        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    // The Go fixture uses a failpoint to exercise S3-style credential masking
+    // against its fake GCS transport.
+    let redact = astersql_parser_ast::misc::redact_url;
+    if failpoint::is_enabled("github.com/pingcap/tidb/pkg/parser/ast/forceRedactURL")
+        && let Some(rest) = uri.strip_prefix("gs:")
+    {
+        return redact(&format!("s3:{rest}")).replacen("s3:", "gs:", 1);
     }
-    parsed.into()
+    redact(uri)
 }
 
 struct Expression;

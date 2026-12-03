@@ -257,7 +257,13 @@ fn result_strings(result_rows: &[Vec<String>]) -> Vec<String> {
     result
 }
 
-fn check_external_fields(suite: &MockGcsSuite, task_id: i64, cleaned: bool) {
+fn check_external_fields(suite: &MockGcsSuite, task_id: i64, sort_uri: &str, cleaned: bool) {
+    let astersql_objstore::parse::StorageBackend::Gcs(sort) =
+        astersql_objstore::parse::ParseBackend(sort_uri, None).unwrap()
+    else {
+        panic!("global-sort fixture requires GCS");
+    };
+    assert_eq!(sort.endpoint, harness::GCS_ENDPOINT);
     let task = suite.task(task_id);
     assert_eq!(task.external_meta_cleaned, cleaned);
     for step in [
@@ -324,18 +330,10 @@ fn test_conflict_resolution(
     suite.create_table("t");
     suite.table_mut("t").rows = survivors;
 
-    let cloud_uri = format!(
-        "gs://sorted?endpoint={}&on_duplicate_key=capture{}",
-        harness::GCS_ENDPOINT,
-        if options.is_empty() {
-            String::new()
-        } else {
-            format!("&options={options}")
-        }
-    );
+    let sort_uri = format!("gs://sorted?endpoint={}", harness::GCS_ENDPOINT);
     let job_id = suite.create_task(
         TaskState::Succeed,
-        cloud_uri,
+        astersql_objstore::parse::RedactURL(&sort_uri),
         source_rows,
         expected_rows.len(),
     );
@@ -429,7 +427,21 @@ fn test_conflict_resolution(
             kv_group: "post-process".to_owned(),
         },
     ]);
-    check_external_fields(suite, job_id, false);
+    let merge_objects: Vec<_> = task
+        .subtasks
+        .iter()
+        .filter(|subtask| subtask.step == Step::MergeSort)
+        .map(|subtask| {
+            (
+                subtask.external_path.clone().unwrap(),
+                subtask.recorded_conflict_count.to_string().into_bytes(),
+            )
+        })
+        .collect();
+    for (path, bytes) in merge_objects {
+        suite.server.create_object("sorted", &path, bytes);
+    }
+    check_external_fields(suite, job_id, &sort_uri, false);
 
     let recorded_rows: usize = conflict_files
         .iter()
@@ -736,15 +748,29 @@ fn test_global_sort_conflict_found_in_merge_sort() {
                 usize::MAX,
                 false,
             );
-            let merge: Vec<_> = suite
-                .task(outcome.job_id)
+            let raw_uri = format!("gs://sorted?endpoint={}", harness::GCS_ENDPOINT);
+            let astersql_objstore::parse::StorageBackend::Gcs(sort) =
+                astersql_objstore::parse::ParseBackend(&raw_uri, None).unwrap()
+            else {
+                panic!("merge fixture requires GCS");
+            };
+            assert_eq!(sort.endpoint, harness::GCS_ENDPOINT);
+            let task = suite.task(outcome.job_id);
+            assert_eq!(task.cloud_uri, "gs://sorted?endpoint=xxxxxx");
+            let merge: Vec<_> = task
                 .subtasks
                 .iter()
                 .filter(|subtask| subtask.step == Step::MergeSort)
+                .cloned()
                 .collect();
             assert_eq!(merge.len(), 4);
             for subtask in merge {
-                assert_eq!(subtask.conflict_count, subtask.recorded_conflict_count);
+                let bytes = suite
+                    .server
+                    .get_object(&sort.bucket, subtask.external_path.as_deref().unwrap())
+                    .unwrap();
+                let recorded: u64 = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+                assert_eq!(subtask.conflict_count, recorded);
                 if subtask.kv_group == "3" {
                     assert_eq!(subtask.conflict_count, 0);
                 } else {

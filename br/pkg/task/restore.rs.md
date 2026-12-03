@@ -117,3 +117,7 @@ RustCodeGraph 对该文件给出的文件级 used-by 是 `br/pkg/task/restore_te
 - 完善 `RunRestore` 时优先在已有 `restore_lifecycle`、`common` 和专用 restore crate 上接线。资源获取后立即明确关闭顺序，并为每个错误分支验证 manager、progress、checkpoint manager 的回收。
 - 补齐 abort 时不能复用当前成功桩作为完成标准；至少要对照 Go 的 operation context、storage/log info、registry 查询和暂停任务删除，并新增独立测试证明远端状态发生预期变化。
 - 所有 Rust 行为变更应保持文件顶部 AsterSQL/PingCAP 版权注释；完成后运行 `cargo fmt --all`。本说明任务本身不修改 Rust，也按计划不运行 Cargo。
+
+## 3c21da08aa8 增量对齐
+
+Hash 以 restore_storage_identity 模块的旧版 URL 视图及历史 Go JSON 字段顺序计算 SHA-256，保留固定拼写的 ExplictFilter 字段和 Go JSON 的 HTML 转义。诊断事件独立序列化仅含允许公开选项的 URL，保留哈希字段和非敏感配置。固定摘要验收覆盖传统布局。Rust RestoreConfig 尚缺少 Go 仓库布局的 Layout 与 BackupID 字段，以及 PiTR checkpoint 存储管理器创建入口。

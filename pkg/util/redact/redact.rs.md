@@ -96,3 +96,7 @@ Rust `redact_test.rs` 覆盖同样的模式、反脱敏和全局开关，并增�
 ## d880d7fabe5 增量对齐
 
 `SetRedactMode` / `RedactMode` 保存并读取完整 OFF/ON/MARKER 全局模式，供异步诊断在真正格式化时取最新值。`LockInfo` 与 `LockInfoWithMode` 延迟克隆 `kvrpcpb::LockInfo`，递归遮盖 primary/key/secondaries/shared-lock keys，保留事务版本、TTL 等非敏感字段且不修改原 protobuf。`RegionError` 克隆 `errorpb::Error`，遮盖顶层 message、KeyNotInRegion、EpochNotMatch region 边界及 encryption IV、BucketVersionNotMatch keys，同时保留 Region ID、版本和其他诊断元数据。
+
+## 3c21da08aa8 增量对齐
+
+TaskInfoRedacted 在生成 protobuf 诊断文本时移除副本中的整块加密配置，并通过 parser/ast 脱敏 S3、GCS 和 Azure 的端点。固定遮盖行为覆盖全局脱敏的开、关两种状态，任务名称和桶等诊断元数据继续可见。

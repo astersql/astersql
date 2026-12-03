@@ -122,3 +122,7 @@ Go `TestStore` 和 `TestInternalEndpoint` 依赖真实 OSS 凭证且正常 CI �
 - 改变关闭或后台刷新时必须同步 `OSSStore::Close` 与 `CredentialRefresher::{start_refresh,close,Drop}`，验证重复关闭、启动失败、刷新失败保留旧快照和线程 join。
 - 若要把该 crate 接入 Rust 统一对象存储入口，应在集成层提供 `pkg/objstore/storage.rs::Options::external_factory`，并新增覆盖 backend 分发的独立测试；不能只因 crate 已在 workspace 注册就认为接线完成。
 - 性能风险主要来自构造期串行网络调用、阻塞元数据请求和权限预检；兼容风险集中在 endpoint 优先级、签名地域、Prefix/URI 格式及 Go/Rust 凭证链差异。
+
+## 3c21da08aa8 增量对齐
+
+NewOSSStorage 首先校验 OSS 端点的 URL 语法。畸形输入返回带固定上下文的 BR 存储配置错误，发生在解析凭据、修改传入后端及向 SDK 发请求之前。

@@ -15,6 +15,7 @@ lane = 1
 
 # arm64 darwin: no kv/domain/kvproto/grpcio. Local traits/stubs + slim BR crates only.
 [dependencies]
+parser-ast = { package = "astersql-parser-ast", path = "../../../pkg/parser/ast" }
 astersql-metaservice = { path = "../../../pkg/metaservice" }
 astersql-util-cdcutil = { path = "../../../pkg/util/cdcutil" }
 astersql-br-pkg-restore = { path = "../restore" }
@@ -37,8 +38,10 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+tracing-subscriber = "0.3"
 fail = { version = "0.5.1", features = ["failpoints"] }

@@ -28,7 +28,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use url::Url;
+use parser_ast::misc::StorageUrl;
 
 use crate::encryption::validateAndParseMasterKeyString;
 use crate::stubs::backuppb::{CipherInfo, MasterKeyConfig, StorageBackend};
@@ -427,7 +427,10 @@ impl Config {
         for keyString in masterKeyStrings {
             let trimmed = keyString.trim();
             let masterKey = validateAndParseMasterKeyString(trimmed).map_err(|err| {
-                Error::Wrapf(err, format!("invalid master key configuration: {trimmed}"))
+                Error::Wrapf(
+                    err,
+                    format!("invalid master key configuration for --{flagMasterKeyConfig}"),
+                )
             })?;
             self.MasterKeyConfig.MasterKeys.push(masterKey);
         }
@@ -826,6 +829,13 @@ pub fn ReadBackupMeta(
     Ok((u, backupMeta))
 }
 
+fn format_storage_url_for_log(raw_url: &str) -> String {
+    StorageUrl::parse(raw_url).map_or_else(
+        || "<invalid URI>".to_owned(),
+        |parsed| parsed.without_userinfo(None, false),
+    )
+}
+
 /// 日志字段：剥存储 query、打码密钥与 master-key。
 pub fn flagToZapField(f: &Flag) -> ZapField {
     match f.Name.as_str() {
@@ -834,19 +844,16 @@ pub fn flagToZapField(f: &Flag) -> ZapField {
         | FlagPiTRAddIndexSQLStorage
         | flagCheckpointStorage
         | "upstream-storage"
-        | "downstream-storage" => match Url::parse(&f.Value) {
-            // 存储 URL 打日志时剥掉 query，避免泄露 AK/SK。
-            Ok(mut hiddenQuery) => {
-                hiddenQuery.set_query(None);
-                hiddenQuery.set_fragment(None);
-                ZapStringer(f.Name.clone(), hiddenQuery.to_string())
-            }
-            Err(_) => ZapString(f.Name.clone(), "<invalid URI>"),
-        },
+        | "downstream-storage"
+        | "s3.endpoint"
+        | "gcs.endpoint"
+        | "azblob.endpoint" => ZapString(f.Name.clone(), format_storage_url_for_log(&f.Value)),
         // 密钥类 flag 一律输出 <redacted>。
         flagFullBackupCipherKey
         | flagLogBackupCipherKey
         | "azblob.encryption-key"
+        | "azblob.account-key"
+        | "azblob.sas-token"
         | "s3.sse-kms-context" => ZapString(f.Name.clone(), "<redacted>"),
         // master-key 整串脱敏，避免 query 凭据进日志。
         flagMasterKeyConfig => ZapString(f.Name.clone(), "<redacted>"),
@@ -854,9 +861,20 @@ pub fn flagToZapField(f: &Flag) -> ZapField {
     }
 }
 
-/// 打印命令参数占位（与 Go 签名对齐）。
+/// 只收集显式传入的参数，并在提交日志之前脱敏。
 pub fn LogArguments(cmd_path: &str, flags: &FlagSet) {
-    let _ = (cmd_path, flags);
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
+    let mut arguments = std::collections::BTreeMap::new();
+    flags.Visit(|name, value| {
+        let field = flagToZapField(&Flag {
+            Name: name.to_owned(),
+            Value: value.as_string(),
+        });
+        arguments.insert(field.Key, field.String);
+    });
+    tracing::info!(__command = cmd_path, ?arguments, "arguments");
 }
 
 /// 从 Config 提取 gRPC keepalive 参数。

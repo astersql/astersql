@@ -273,6 +273,7 @@ pub(crate) fn new_azure_blob_storage_with_retry(
     mut retry: RetryConfig,
 ) -> Result<AzureBlobStorage> {
     let selected = select_azure_client(&mut options, opts)?;
+    s3like::validate_endpoint(&selected.service_url, "Azure")?;
     validate_encryption_options(&options)?;
     retry.max_retries = AZBLOB_RETRY_TIMES as usize;
 

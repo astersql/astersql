@@ -91,6 +91,8 @@ mod batch_test;
 #[path = "compress_test.rs"]
 mod compress_test;
 #[cfg(test)]
+mod endpoint_test;
+#[cfg(test)]
 #[path = "flags_test.rs"]
 mod flags_test;
 #[cfg(test)]
