@@ -655,12 +655,14 @@ pub fn ExhaustPhysicalPlans4LogicalProjection(
         && !child_is_table_dual
         && !child_has_json_aggregation
         && projection_can_push_to_tiflash;
-    // 强制 MPP 且投影可下推时，非 MPP 属性不产生候选。
+    // Keep a root projection when the semi-join boundary precludes an MPP
+    // projection candidate. The join's inputs can still use TiFlash readers.
     let mut children = if ctx.GetSessionVars().IsMPPEnforced()
         && can_use_mpp
         && property.TaskTp != property::MppTaskType
         && !property.NoCopPushDown
         && !child_contains_cte
+        && !child_contains_semi_join
         && !child_is_scalar_aggregation
     {
         Vec::new()

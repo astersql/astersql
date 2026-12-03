@@ -500,6 +500,29 @@ impl LogicalJoin {
                 expression::exprctx::CtxWithTruncateResult::Original(context.GetExprCtx());
             predicates = expression::ExtractFiltersFromDNFs(&mut build_context, predicates);
         }
+        let derived_join_conditions = if matches!(
+            self.JoinType,
+            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin | JoinType::AntiSemiJoin
+        ) && let Some(context) = self.SCtx()
+        {
+            let join_conditions = self
+                .EqualConditions
+                .iter()
+                .chain(&self.LeftConditions)
+                .chain(&self.RightConditions)
+                .chain(&self.OtherConditions)
+                .cloned()
+                .collect();
+            expression::DeriveNullSensitiveJoinConditionsRef(
+                context.GetExprCtx(),
+                join_conditions,
+                predicates.clone(),
+                left_schema.Clone(),
+                right_schema.Clone(),
+            )
+        } else {
+            Vec::new()
+        };
         let mut left_push = Vec::new();
         let mut right_push = Vec::new();
         let mut retained = Vec::new();
@@ -620,6 +643,28 @@ impl LogicalJoin {
         let (left_not_null, right_not_null) = self.derive_inner_join_not_null_conditions()?;
         left_push.extend(left_not_null);
         right_push.extend(right_not_null);
+        // Cross-child equalities are still ON conditions. Right-only derived
+        // predicates can restrict the inner input without filtering outer rows.
+        let derived_join_conditions = derived_join_conditions
+            .into_iter()
+            .filter(|condition| {
+                !expression::IsEQCondFromIn(condition.as_ref())
+                    && !expression::IsMutableEffectsExpr(condition.as_ref())
+            })
+            .collect();
+        let (derived_equal, _, derived_right, derived_other) =
+            self.ExtractOnCondition(derived_join_conditions);
+        if !derived_equal.is_empty() {
+            self.EqualConditions.extend(derived_equal);
+            self.EqualConditions =
+                expression::RemoveDupExprs(std::mem::take(&mut self.EqualConditions));
+        }
+        right_push.extend(derived_right);
+        right_push.extend(
+            derived_other
+                .into_iter()
+                .filter(|expr| expr.as_constant().is_some()),
+        );
         left_push = expression::RemoveDupExprs(left_push);
         right_push = expression::RemoveDupExprs(right_push);
         let (left_retained, right_retained) = if let [left, right] = self.Children_mut() {
@@ -777,11 +822,18 @@ impl LogicalJoin {
             _ => full,
         };
         let mut schema = schema;
-        if self.JoinType == JoinType::FullOuterJoin {
-            // Column pruning rebuilds from non-null child schemas; both full
-            // join sides must remain nullable after that rebuild.
-            let len = schema.Len();
-            planner_util::ResetNotNullFlag(&mut schema, 0, len);
+        // Column pruning rebuilds this schema from both inputs. Keep the
+        // null-extended side nullable for joins that consume this output.
+        let len = schema.Len();
+        match self.JoinType {
+            JoinType::LeftOuterJoin => {
+                planner_util::ResetNotNullFlag(&mut schema, left.Schema().Len(), len);
+            }
+            JoinType::RightOuterJoin => {
+                planner_util::ResetNotNullFlag(&mut schema, 0, left.Schema().Len());
+            }
+            JoinType::FullOuterJoin => planner_util::ResetNotNullFlag(&mut schema, 0, len),
+            _ => {}
         }
         self.SetSchema(schema);
     }

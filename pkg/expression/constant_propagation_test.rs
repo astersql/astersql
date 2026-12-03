@@ -147,3 +147,144 @@ fn outer_join_constant_evaluation_error_preserves_the_original_conditions() {
             .is_some()
     );
 }
+
+#[test]
+fn test_prop_outer_join_const_solver_commit_a1d6054() {
+    let ctx = exprstatic::NewExprContext(Vec::new());
+    let outer = not_null_column(1);
+    let inner = not_null_column(2);
+    let outer_secondary = int_column(3);
+    let inner_secondary = int_column(4);
+    let bound = |column: &Column| {
+        binary(
+            &ctx,
+            ast::LT,
+            Box::new(column.clone()),
+            Box::new(Constant::with_type(
+                types::NewIntDatum(8),
+                *types::NewFieldType(mysql::TypeLonglong),
+            )),
+        )
+    };
+    let render = |items: &[Box<dyn Expression>]| {
+        items
+            .iter()
+            .map(|item| item.StringWithCtx(None, errors::RedactLogDisable))
+            .collect::<Vec<_>>()
+    };
+    for (name, operator, outer_key, inner_key, from_in, propagates) in [
+        ("non-null keys", ast::EQ, &outer, &inner, false, true),
+        (
+            "nullable outer input",
+            ast::EQ,
+            &int_column(1),
+            &inner,
+            false,
+            false,
+        ),
+        (
+            "nullable inner input",
+            ast::EQ,
+            &outer,
+            &int_column(2),
+            false,
+            false,
+        ),
+        ("IN operand", ast::EQ, &outer, &inner, true, false),
+        (
+            "NULL-safe equality",
+            ast::NullEQ,
+            &outer,
+            &inner,
+            false,
+            false,
+        ),
+    ] {
+        // The join expression retains NOT NULL even when the child schema is
+        // null-extended. The secondary key is nullable in both representations.
+        let mut inner_operand = inner.clone();
+        inner_operand.InOperand = from_in;
+        let equality = binary(
+            &ctx,
+            operator,
+            Box::new(inner_operand),
+            Box::new(outer.clone()),
+        );
+        let nullable_equality = binary(
+            &ctx,
+            ast::EQ,
+            Box::new(outer_secondary.clone()),
+            Box::new(inner_secondary.clone()),
+        );
+        let filters = vec![bound(&outer), bound(&outer_secondary)];
+        let (join, filter) = crate::constant_propagation_kernel::PropConstForOuterJoin(
+            Box::new(exprstatic::NewExprContext(Vec::new())),
+            vec![equality.clone(), nullable_equality.clone()],
+            filters.clone(),
+            NewSchema(vec![outer_key.clone(), outer_secondary.clone()]),
+            NewSchema(vec![inner_key.clone(), inner_secondary.clone()]),
+            false,
+            true,
+            None,
+        );
+        let mut expected = vec![equality, nullable_equality];
+        if propagates {
+            expected.push(bound(&inner));
+        }
+        assert_eq!(render(&join), render(&expected), "{name}");
+        assert_eq!(render(&filter), render(&filters), "{name}");
+    }
+}
+
+fn not_null_column(id: i64) -> Column {
+    let mut column = int_column(id);
+    column.RetType.as_mut().unwrap().AddFlag(mysql::NotNullFlag);
+    column
+}
+
+#[test]
+fn test_prop_outer_join_const_solver_commit_a1d6054_anti_semi() {
+    let ctx = exprstatic::NewExprContext(Vec::new());
+    let outer = not_null_column(1);
+    let inner = not_null_column(2);
+    let other_outer = not_null_column(3);
+    let bound = |key: &Column| {
+        binary(
+            &ctx,
+            ast::LT,
+            Box::new(key.clone()),
+            Box::new(Constant::with_type(
+                types::NewIntDatum(1),
+                *types::NewFieldType(mysql::TypeLonglong),
+            )),
+        )
+    };
+    let equality = |left: &Column, right: &Column| {
+        binary(
+            &ctx,
+            ast::EQ,
+            Box::new(left.clone()),
+            Box::new(right.clone()),
+        )
+    };
+    // The MPP fixture needs a range on the inner key from an outer-only ON
+    // condition. TPC-H Q21 also gets a second equality from the outer filter.
+    let (join, filter) = crate::constant_propagation_kernel::PropConstForOuterJoin(
+        Box::new(exprstatic::NewExprContext(Vec::new())),
+        vec![equality(&outer, &inner), bound(&outer)],
+        vec![equality(&other_outer, &outer)],
+        NewSchema(vec![outer.clone(), other_outer.clone()]),
+        NewSchema(vec![inner.clone()]),
+        false,
+        true,
+        None,
+    );
+    for expected in [bound(&outer), bound(&inner), equality(&other_outer, &inner)] {
+        assert!(
+            join.iter()
+                .any(|condition| condition.Equal(ctx.GetEvalCtx(), expected.as_ref()))
+        );
+    }
+    assert_eq!(filter.len(), 1);
+    assert!(filter[0].Equal(ctx.GetEvalCtx(), equality(&other_outer, &outer).as_ref()));
+}

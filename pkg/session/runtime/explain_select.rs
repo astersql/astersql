@@ -24,6 +24,21 @@ use super::*;
 #[path = "explain_select_test.rs"]
 mod tests;
 
+fn in_subquery_uses_null_sensitive_join(predicate: &ast::ExprNode, under_or: bool) -> bool {
+    match &predicate.Kind {
+        ast::ExprKind::InSubquery { Not, .. } => under_or || *Not,
+        ast::ExprKind::Parentheses(inner) => in_subquery_uses_null_sensitive_join(inner, under_or),
+        ast::ExprKind::Binary { Op, L, R }
+            if Op.eq_ignore_ascii_case("and") || Op.eq_ignore_ascii_case("or") =>
+        {
+            let under_or = under_or || Op.eq_ignore_ascii_case("or");
+            in_subquery_uses_null_sensitive_join(L, under_or)
+                || in_subquery_uses_null_sensitive_join(R, under_or)
+        }
+        _ => false,
+    }
+}
+
 fn extract_partition_value(unit: &str, value: &str, fsp: usize) -> Option<i64> {
     let value = value.trim_matches('\'');
     let (date, time) = value.split_once(' ').map_or_else(
@@ -6472,6 +6487,17 @@ impl ConcreteSession {
         if let Some(lines) = Self::explain_index_hash_join_in_subquery(statement, database, &table)
         {
             return Ok(Self::explain_plan_tree_rows(lines));
+        }
+        // NOT IN and IN under OR can produce NULL-sensitive semi joins. Use
+        // the optimizer so EXPLAIN reflects the predicates on each input.
+        if self.sql_dialect() == ast::SqlDialect::MySQL
+            && !window_over_subquery
+            && statement
+                .Where
+                .as_ref()
+                .is_some_and(|predicate| in_subquery_uses_null_sensitive_join(predicate, false))
+        {
+            return self.explain_optimized_relational_select(statement_sql);
         }
         // 通用非关联 IN 渲染必须排在元数据感知的特化分支之后，例如保留排序规则的
         // IndexHashJoin 形状；过早返回会使完整的 Go 兼容计划无法到达。

@@ -20,7 +20,7 @@
 - `effective_join_column_ndv`：把零或缺失 NDV 视为 pseudo statistics 的“未知”，退化为 `min(RowCount * 0.8, 8000)`，避免等值连接被错误估成笛卡尔积。
 - `ExtractOnCondition`、`extract_on_condition`、`ConditionSide`：按左右 Schema 对条件定向；IN 子查询来源的等式留在 `OtherConditions`，普通跨侧 `eq`/`nulleq` 才进入等值条件。
 - `PredicatePushDown`、`PredicatePushDownRoot`、`derive_inner_join_not_null_conditions`、`derive_relaxed_dnf`：谓词优化核心。它们分别处理节点级分流、根级简化、由列比较派生非空条件及跨侧 DNF 的单侧安全放宽。
-- `ExtractUsedCols`、`PruneColumns`、`MergeSchema`、`BuildKeyInfo`：列与 Schema 生命周期。半/反半连接只输出左侧，outer-semi 额外保留 marker，full outer join 清除两侧 NOT NULL 标记。
+- `ExtractUsedCols`、`PruneColumns`、`MergeSchema`、`BuildKeyInfo`：列与 Schema 生命周期。半/反半连接只输出左侧，outer-semi 额外保留 marker，外连接重建输出时会清除空值供给侧的 NOT NULL 标记。
 - `DeriveStats`、`getGroupNDVs`、`GetJoinKeys`、`GetNAJoinKeys`：统计与连接键入口。普通等值和 null-aware 等值键分开保存、提取和传给基数估计器。
 - `ExtractFD` 及 `ExtractFDFor*`：通过 `LogicalPlan::ExtractFD` 调用各孩子的算子实现并合并函数依赖，从而读取 DataSource 的索引依赖。inner join 增加连接键等价类，最后投影到实际输出列。原生 Merge Join 候选按需调用这一入口。
 - `SetPreferredJoinType*`、`PreferAny`、`containDifferentJoinTypes`：保存 Hash/Merge/Index 及禁止 Index 变体的 bit flag，并检测冲突偏好。
@@ -34,7 +34,7 @@
 1. `PredicatePushDownRoot` 先用表达式上下文执行 `PushDownNot` 和通用谓词简化。若 `Conds2TableDual` 判断条件恒假，则复制当前 Schema/输出名并返回零行 `LogicalTableDual`。
 2. `PredicatePushDown` 读取左右 Schema。outer-semi 的正 marker 过滤会把节点改成 `SemiJoin` 并重建 Schema；随后以 `IsNullRejected` 检测两侧，调用 `ConvertOuterToInnerJoin` 将可安全简化的 outer join 降级。
 3. inner/semi join 把已有 ON 条件与新 WHERE 谓词合并后做 DNF 提取及 join 专用简化；outer join 只简化传入谓词，避免改变空值补齐语义。
-4. 每个谓词由 `side_of` 分成左、右、双侧或常量。单侧谓词仅在连接类型允许时下推；双侧谓词留在 join，同时 `derive_relaxed_dnf` 可产生左右单侧的必要条件；不能安全下推的谓词进入返回给父节点的 `retained`。
+4. 每个谓词由 `side_of` 分成左、右、双侧或常量。单侧谓词仅在连接类型允许时下推；双侧谓词留在 join，同时 `derive_relaxed_dnf` 可产生左右单侧的必要条件；不能安全下推的谓词进入返回给父节点的 `retained`。 NULL 敏感的半连接和反半连接还调用表达式求解器，从两侧均为 NOT NULL 的普通等式派生 ON 谓词。右侧条件下推到 inner 子节点，跨侧等式用于连接键提取。
 5. `derive_inner_join_not_null_conditions` 扫描等值/比较列对，为允许的一侧构造 `NOT(IS NULL(col))`。IN 来源等式、非最外层 CTE、semi rewrite 后的计算键会被明确排除。
 6. 去重后通过 `PredicatePushDownPlan` 递归下推到两个 child；child 返回的残留条件由 `AttachSelectionToPlan` 就地包成 Selection。最后 `updateEQCond` 重新识别等值谓词，并依次重建 child 与 join 的键元数据。
 7. 列裁剪时 `ExtractUsedCols` 汇总父引用和全部连接条件引用并按子树拆分；`PruneColumns` 递归裁剪、重建可见 Schema，同时保留既有 `FullSchema`，再让 `InlineProjection` 收紧输出。

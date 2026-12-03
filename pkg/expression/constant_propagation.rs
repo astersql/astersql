@@ -911,6 +911,7 @@ struct PropOuterJoinConstSolver<'a> {
     outer_schema: Schema,
     inner_schema: Schema,
     vaild_expr_func: Option<VaildConstantPropagationExpressionFuncType>,
+    // These joins distinguish an empty inner side from an UNKNOWN comparison.
     null_sensitive: bool,
 }
 
@@ -1124,28 +1125,38 @@ impl PropOuterJoinConstSolver<'_> {
         }
     }
     fn propagateColumnEQ(&mut self) {
-        if self.null_sensitive {
-            return;
-        }
         self.base.union_set.GrowNewIntSet(self.base.columns.len());
         let mut visited = vec![false; self.join_conds.len() * 2 + self.filter_conds.len()];
         for index in 0..self.join_conds.len() {
-            if let Some((outer, inner)) = self.validColEqualCond(self.join_conds[index].as_ref()) {
-                self.base
-                    .union_set
-                    .Union(self.base.getColID(&outer), self.base.getColID(&inner));
-                visited[index] = true;
-                let Some(child) = self.inner_schema.RetrieveColumn(&inner).cloned() else {
+            let condition = self.join_conds[index].as_ref();
+            let Some((outer, inner)) = self.validColEqualCond(condition) else {
+                continue;
+            };
+            let Some(inner_input) = self.inner_schema.RetrieveColumn(&inner) else {
+                continue;
+            };
+            let inner_not_null = mysql::HasNotNullFlag(inner_input.GetStaticType().GetFlag());
+            if self.null_sensitive {
+                // A lower outer join can null-extend the child schema while
+                // the column reference in the equality still has NOT NULL.
+                let outer_not_null = self
+                    .outer_schema
+                    .RetrieveColumn(&outer)
+                    .is_some_and(|column| mysql::HasNotNullFlag(column.GetStaticType().GetFlag()));
+                if IsEQCondFromIn(condition) || !outer_not_null || !inner_not_null {
                     continue;
-                };
-                if !mysql::HasNotNullFlag(child.GetStaticType().GetFlag()) {
-                    // 普通 outer join 可由 outer=inner 推导 inner IS NOT NULL；null-sensitive join 已在入口整体禁用。
-                    let mut proxy = BuildContextProxy {
-                        inner: self.base.ctx.as_ref().unwrap().as_ref(),
-                    };
-                    self.join_conds
-                        .push(BuildNotNullExpr(&mut proxy, Box::new(child)));
                 }
+            }
+            self.base
+                .union_set
+                .Union(self.base.getColID(&outer), self.base.getColID(&inner));
+            visited[index] = true;
+            if !inner_not_null {
+                let mut proxy = BuildContextProxy {
+                    inner: self.base.ctx.as_ref().unwrap().as_ref(),
+                };
+                self.join_conds
+                    .push(BuildNotNullExpr(&mut proxy, Box::new(inner_input.clone())));
             }
         }
         let join_len = self.join_conds.len();
@@ -1233,6 +1244,29 @@ fn propagateConstantDNF<'a>(
         }
     }
     conditions
+}
+
+/// Derives the additional ON conditions for a NULL-sensitive join during
+/// predicate pushdown. The caller keeps its original ON and WHERE conditions.
+pub fn DeriveNullSensitiveJoinConditionsRef(
+    ctx: &dyn exprctx::ExprContext,
+    join: Vec<Box<dyn Expression>>,
+    filter: Vec<Box<dyn Expression>>,
+    outer_schema: Schema,
+    inner_schema: Schema,
+) -> Vec<Box<dyn Expression>> {
+    let mut solver = newPropOuterJoinConstSolver();
+    solver.outer_schema = outer_schema;
+    solver.inner_schema = inner_schema;
+    solver.null_sensitive = true;
+    solver.base.ctx = Some(Rc::new(BorrowedExprContext { inner: ctx }));
+    solver.extractColumns(join, filter);
+    if solver.base.columns.len() > unsafe { MaxPropagateColsCnt } {
+        return Vec::new();
+    }
+    let original_len = solver.join_conds.len();
+    solver.propagateColumnEQ();
+    solver.join_conds.split_off(original_len)
 }
 
 /// 外连接公共入口：配置 outer/inner schema 与 null_sensitive 后求解。

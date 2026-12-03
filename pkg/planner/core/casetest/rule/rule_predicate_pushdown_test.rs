@@ -210,3 +210,156 @@ fn TestPredicatePushdownSuite() {
         tk.MustQuery(&sql, Vec::new()).Check(Rows(&["1 1"]));
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPredicatePushdownSuite_nested_in_non_null_keys() {
+    let mut tk = new_testkit(false);
+    for sql in [
+        "create table t (id bigint primary key)",
+        "create table a (id bigint primary key auto_increment, t_id bigint, key(t_id))",
+        "create table b (id bigint primary key auto_increment, t_id bigint, key(t_id))",
+        "insert into t values (1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15),(16),(17),(18),(19),(20)",
+        "insert into a(t_id) values (1),(3),(3),(5),(7),(null)",
+        "insert into b(t_id) values (2),(3),(8),(11),(15),(null)",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+    let nested = "(o.id in (select i.id from t i where i.id in (select t_id from a)) \
+        or o.id in (select i.id from t i where i.id in (select t_id from b)))";
+    for rewrite in ["ON", "OFF"] {
+        let mut tk = TestKit::new(tk.Store());
+        tk.MustExec("use test", Vec::new());
+        tk.MustExec("set @@tidb_enable_cascades_planner=off", Vec::new());
+        tk.MustExec(
+            &format!("set tidb_opt_insubq_to_join_and_agg = {rewrite}"),
+            Vec::new(),
+        );
+        for (filter, expected) in [
+            ("o.id in (3)", &["3"][..]),
+            ("o.id in (3,7,11,17)", &["3", "7", "11"]),
+            ("o.id between 3 and 8", &["3", "5", "7", "8"]),
+        ] {
+            let sql = format!("select o.id from t o where {filter} and {nested} order by o.id");
+            tk.MustQuery(&sql, Vec::new()).Check(Rows(expected));
+            tk.MustQuery(&format!("explain format = 'plan_tree' {sql}"), Vec::new())
+                .CheckNotContain("FullScan");
+        }
+    }
+    let sql = format!("select count(*) from t o where o.id between 3 and 8 and {nested}");
+    tk.MustQuery(&sql, Vec::new()).Check(Rows(&["4"]));
+    tk.MustQuery(&format!("explain format = 'plan_tree' {sql}"), Vec::new())
+        .CheckNotContain("FullScan");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPredicatePushdownSuite_scalar_in_null_semantics() {
+    let mut tk = new_testkit(false);
+    for sql in [
+        "create table t (id bigint primary key)",
+        "create table n (id bigint, key(id))",
+        "create table p (id bigint)",
+        "create table pairs_outer (id bigint not null, k bigint)",
+        "create table pairs_inner (id bigint not null, k bigint, key(id))",
+        "insert into t values (1),(2),(3),(7),(9)",
+        "insert into n values (null),(3)",
+        "insert into p values (null),(3),(7),(8)",
+        "insert into pairs_outer values (3,1),(7,1)",
+        "insert into pairs_inner values (3,null),(99,null)",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+    for (name, sql, expected) in [
+        (
+            "nullable_inner_key",
+            "select o.id, o.id in (select id from n), o.id not in (select id from n) from t o where o.id in (3,7) order by o.id",
+            &["3 1 0", "7 <nil> <nil>"][..],
+        ),
+        (
+            "nullable_outer_key",
+            "select o.id, o.id in (select id from t), o.id not in (select id from t) from p o where o.id is null or o.id in (3,8) order by o.id",
+            &["<nil> <nil> <nil>", "3 1 0", "8 0 1"],
+        ),
+        (
+            "null_extended_primary_key",
+            "select o.id, i.id in (select id from t), i.id not in (select id from t) from t o left join t i on i.id = o.id + 100 where o.id in (3,7) order by o.id",
+            &["3 <nil> <nil>", "7 <nil> <nil>"],
+        ),
+        (
+            "empty_inner",
+            "select o.id, o.id in (select id from n where id < 0), o.id not in (select id from n where id < 0) from p o where o.id is null or o.id in (3,7) order by o.id",
+            &["<nil> 0 1", "3 0 1", "7 0 1"],
+        ),
+        (
+            "mixed_nullable_row_keys",
+            "select o.id, (o.id,o.k) in (select id,k from pairs_inner), (o.id,o.k) not in (select id,k from pairs_inner) from pairs_outer o where o.id in (3,7) and o.k in (1,2) order by o.id",
+            &["3 <nil> <nil>", "7 0 1"],
+        ),
+        (
+            "non_null_scalar_in",
+            "select o.id, o.id in (select id from t where id < 5), o.id not in (select id from t where id < 5) from t o where o.id in (3,7) order by o.id",
+            &["3 1 0", "7 0 1"],
+        ),
+        (
+            "keep_limit_boundary",
+            "select o.id, o.id in (select id from t order by id limit 2), o.id not in (select id from t order by id limit 2) from t o where o.id in (3,7) order by o.id",
+            &["3 0 1", "7 0 1"],
+        ),
+        (
+            "null_safe_equality",
+            "select o.id, exists (select 1 from n where n.id <=> o.id) from p o where o.id is null or o.id in (3,7) order by o.id",
+            &["<nil> 1", "3 1", "7 0"],
+        ),
+    ] {
+        assert_eq!(
+            tk.MustQuery(sql, Vec::new()).Rows(),
+            Rows(expected),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPredicatePushdownSuite_correlated_not_in_inner_range() {
+    let (store, domain) = CreatePlannerTestStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    for sql in [
+        "use test",
+        "set tidb_hash_join_version=optimized",
+        "set tidb_allow_mpp=1",
+        "set tidb_enforce_mpp=1",
+        "create table t(a int primary key)",
+        "create table s(a int primary key)",
+        "insert into t values (-3),(-1),(1),(3)",
+        "insert into s values (-1),(1),(3)",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+    for table in ["t", "s"] {
+        domain
+            .set_tiflash_replica_for_test("test", table, 1, true)
+            .unwrap();
+    }
+
+    // TestEnforceMPPWarning4, case 9: t.a < 1 restricts the inner key while
+    // the outer rows above the bound still match the NOT IN over an empty input.
+    let sql = "select a from t where t.a not in (select a from s where t.a<1)";
+    let plan = tk.MustQuery(&format!("explain format = 'plan_tree' {sql}"), Vec::new());
+    plan.CheckContain("anti semi join");
+    plan.CheckContain("lt(test.t.a, 1)");
+    assert!(
+        plan.Rows().iter().any(|row| {
+            let row = row.join(" ");
+            row.contains("TableRangeScan")
+                && row.contains("mpp[tiflash]")
+                && row.contains("table:s")
+                && row.contains("range:[-inf,1)")
+        }),
+        "TiFlash inner scan should use the correlated bound:\n{}",
+        plan.String()
+    );
+    tk.MustQuery(&format!("{sql} order by a"), Vec::new())
+        .Check(Rows(&["-3", "1", "3"]));
+}

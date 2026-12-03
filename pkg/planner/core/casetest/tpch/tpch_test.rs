@@ -749,6 +749,30 @@ fn test_q21() {
 }
 
 #[test]
+fn test_q21_antijoin_propagates_order_key() {
+    let spec = case_spec("TestQ21");
+    let suite = super::main_test::load_tpch_suite();
+    let (domain, mut tk) = setup_tpch_schema(spec.tables);
+    load_stats(domain.as_ref(), spec.stats);
+    configure_planner_session(spec, false, &mut tk);
+    let case = cases(&suite, spec.name, false).remove(0);
+    let rows = tk.MustQuery(
+        &format!("explain format='cost_trace' {}", case.sql),
+        Vec::new(),
+    );
+    let rows = rows.Rows();
+    let anti_join = rows
+        .iter()
+        .filter_map(|row| row.last())
+        .find(|info| info.contains("anti semi join"))
+        .expect("Q21 anti-semi join");
+    assert!(
+        anti_join.contains("eq(test.orders.o_orderkey, test.lineitem.l_orderkey)"),
+        "Q21 anti-semi join did not receive the extra order-key equality: {anti_join}"
+    );
+}
+
+#[test]
 fn test_q22() {
     run_go_case("TestQ22");
 }

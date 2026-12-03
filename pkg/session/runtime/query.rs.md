@@ -96,6 +96,7 @@ RustCodeGraph 的节点证据显示，`execute_relational_select` 定义于本�
 - 所有公开执行入口返回 `SessionResult`，底层错误用 `session_error("上下文", error)` 增加操作语义；SQL 规则错误直接构造 `SessionError`。
 - 列解析区分未知列、字段列表中的歧义列及带限定符列；`JOIN ... USING` 的同名列通过 `collect_join_using_column_names` 避免误报歧义。
 - 标量子查询超过一行报 `Subquery returns more than 1 row`；空行或空列返回 NULL。比较、IN、BETWEEN 等在任一必要操作数为 NULL 时保留三值逻辑，而 WHERE 只接受真。
+- 元组 IN 按子查询列顺序逐项比较。某一项不相等时该候选为假。各项均等值时匹配。只要存在 NULL 且其余项均等值，也可能得到未知结果。
 - 聚合忽略 NULL；无非空输入的 SUM/AVG/MIN/MAX 返回 NULL。VECTOR 禁止 SUM/AVG；不支持的聚合或复合 aggregate/subquery 表达式显式报错。
 - LIMIT/OFFSET 必须是可转为 `usize` 的字面量；执行错误标注为 `execute relational LIMIT`。OFFSET+COUNT 使用饱和加法，ANN TopK 还检查 `u32` 范围。
 - AS OF 不能与当前读混合、不能为同一查询指定不同时间、不能在事务内使用，也不能和待处理的 transaction-as-of 状态叠加。

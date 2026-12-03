@@ -40,7 +40,7 @@
 2. 继承 `NoCopPushDown`；若禁止 cop 下推则强制 Root。带排序项的孩子允许补 enforcer，之后通过 `AdmitIndexJoinProp` 做 IndexJoin 属性准入。
 3. 按父 `ExpectedCnt` 缩放统计信息。函数临时构造 `policy_probe` 计算 TiFlash/TiKV 下推资格，并用计划 ID checkpoint 恢复这次探测产生的 ID 副作用。
 4. 递归识别孩子中的 CTE、半连接/半 Apply 和偏好 Root IndexJoin 的结构，并识别直接孩子是否为 TableDual、JSON 聚合、标量聚合或 Root 排序边界。
-5. 如果请求 MPP 但孩子包含半连接，直接拒绝；否则结合会话 MPP 许可、TiFlash 可用性、表达式资格及上述边界计算 `can_use_mpp`。强制 MPP 时，符合条件的非 MPP 候选会被移除。
+5. 请求 MPP 且孩子包含半连接时，返回空候选。强制 MPP 时保留半连接上方的 Root 投影，使连接仍能选择 TiFlash 读取器作为输入。其他投影结合 MPP 许可、TiFlash 可用性、表达式资格及查询边界决定候选。
 6. 在允许时追加由已变换孩子属性克隆出的 MPP 候选；Root TopN/Sort 边界、偏好 Root IndexJoin 和半连接会阻止这条额外候选。
 7. 在投影下推开关启用、TiKV 表达式可执行且下推能减少/改变有效投影工作时，追加 `CopSingleReadTaskType` 候选。
 8. 每个孩子属性生成一个 `PhysicalProjection`，克隆逻辑表达式、复制 `CalculateNoDelay`、设置逻辑 schema，并通过 `Init` 安装统计和属性。

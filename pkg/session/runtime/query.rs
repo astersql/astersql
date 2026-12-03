@@ -2749,6 +2749,40 @@ impl ConcreteSession {
                     Ok(relational_boolean_value(Some(*All)))
                 }
             }
+            ast::ExprKind::InSubquery { Expr, Sel, Not }
+                if let Some(items) = relational_row_items(Expr) =>
+            {
+                let values = items
+                    .iter()
+                    .map(|item| self.relational_query_expression_value(item, row, group_rows))
+                    .collect::<SessionResult<Vec<_>>>()?;
+                let result = self.execute_relational_subquery(Sel, row)?;
+                if result.columns.len() != values.len() {
+                    return Err(SessionError::new(format!(
+                        "Operand should contain {} column(s)",
+                        values.len()
+                    )));
+                }
+                let mut saw_unknown = false;
+                for candidate in &result.rows {
+                    let mut saw_null = false;
+                    let equal = values.iter().zip(&result.columns).all(|(left, column)| {
+                        let right = candidate.get(column).and_then(Option::as_deref);
+                        match (left.as_deref(), right) {
+                            (Some(left), Some(right)) => relational_compare(left, right).is_eq(),
+                            _ => {
+                                saw_null = true;
+                                true
+                            }
+                        }
+                    });
+                    if equal && !saw_null {
+                        return Ok(relational_boolean_value(Some(!*Not)));
+                    }
+                    saw_unknown |= equal && saw_null;
+                }
+                Ok(relational_boolean_value((!saw_unknown).then_some(*Not)))
+            }
             ast::ExprKind::InSubquery { Expr, Sel, Not } => {
                 let value = self.relational_query_expression_value(Expr, row, group_rows)?;
                 let result = self.execute_relational_subquery(Sel, row)?;

@@ -39,7 +39,7 @@
 2. 主入口将原 SQL 小写化，从 AST 识别窗口/子查询，并调用 `collect_statement_predicate_stats` 触发与实际优化一致的谓词列统计收集。
 3. 最先处理对输出格式有强约束的路径：`plan_tree` 的 outer-to-inner/脱敏模板，`verbose` MPP 用例，以及多 join key INL hint。`cost_trace` 和通用 `verbose` 必须调用 `explain_optimized_relational_select`，因为文本兼容渲染器没有递归 CostVer2 节点、代价和公式。
 4. 其次依次匹配精确 Go golden 形状（join、IndexMerge、MPP、redaction、partition）。这些分支使用完整或紧凑 SQL 指纹，或同时校验 AST/元数据，命中后直接返回稳定计划树。
-5. 通用路由从 `FROM` 收集的物理表、TiFlash replica 可用性、MPP/isolated-read 开关、聚合/派生表/视图/CTE/窗口、hint 和 format 决定。需要真实逻辑/物理规则的查询回退到 planner；只有简单单表、点/范围/索引/分区可靠推导时才继续 compact 渲染。
+5. 通用路由从 `FROM` 收集的物理表、TiFlash replica 可用性、MPP/isolated-read 开关、聚合/派生表/视图/CTE/窗口、hint 和 format 决定。需要真实逻辑/物理规则的查询回退到 planner；只有简单单表、点/范围/索引/分区可靠推导时才继续 compact 渲染。 WHERE 中的 NOT IN 和 OR 下的 IN 走真实优化器，以便 EXPLAIN 显示 NULL 敏感半连接两侧的访问条件。
 6. 尾部通过 `domain.stats_table`、`stats_context().physical_stats`、索引列和谓词选择 Point Get、IndexReader/Lookup 或 TableReader，将行数、task、access object、范围和分区写入 `ConcreteRecordSet`。静态裁剪会将每个分区展开到 `PartitionUnion`，动态裁剪则保留单个读取器。
 
 ## 数据与状态
