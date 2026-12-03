@@ -780,7 +780,9 @@ pub fn run_recorded_step_summary() {
         transport.writes.load(Ordering::SeqCst) > 4,
         "physical data region was actually rewritten"
     );
-    manager.SucceedTask((), id).unwrap();
+    manager
+        .SucceedTask((), manager.GetTaskByID((), id).unwrap())
+        .unwrap();
     manager
         .TransferTasks2History((), vec![manager.GetTaskByID((), id).unwrap()])
         .unwrap();
