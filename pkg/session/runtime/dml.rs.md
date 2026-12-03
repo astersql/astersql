@@ -27,6 +27,7 @@
 - `apply_relational_mutations` / `apply_relational_mutations_with_autocommit`：所有关系型写入的提交汇聚点，负责 entry-size 检查、加锁、显式事务缓冲或 autocommit transaction、schema/read-only fence、回滚/提交、报告和资源清理。
 - `row_physical_id`、`record_relational_stats`、`record_stats_delta`、`flush_pending_stats_deltas`：计算分区物理 ID，并以写前/写后行差异生成 row/modified delta；事务内暂存，适当时统一刷新。
 - `evaluate_generated_columns` / `evaluate_ordinary_generated_columns` / `fill_embedding_generated_rows`：求值普通和 `embed_text` 生成列；向量结果经目标列类型转换，并保留隐藏向量距离列的特殊处理。
+- `insert_exchange_partition_target` 读取非分区目标表的交换标记，从最新 InfoSchema 获取配对分区表。`check_insert_row_for_exchange_partition` 使用现有分区路由检查完整的 INSERT 行。
 - `validate_unique_indexes`、`relational_unique_conflict`、`relational_unique_kv_conflict`、`defer_optimistic_insert_constraint`：覆盖语句内重复、现存 record/index 冲突、部分索引条件、NULL 唯一值以及乐观事务延迟约束检查。
 - `cascade_foreign_key_updates_at_depth`、`validate_restrict_foreign_key_updates`、`cascade_foreign_key_deletes_at_depth`、`execute_pending_fk_delete_cascade`：实现更新/删除的 RESTRICT、CASCADE、SET NULL/SET DEFAULT 及递归深度保护。
 - `execute_relational_insert_with_load_counts`：INSERT 主入口；返回实际 copied/deleted 行数以供 LOAD DATA 路径复用。`execute_relational_insert` 是丢弃计数的薄包装。
@@ -38,7 +39,7 @@
 INSERT 的主流程位于 `execute_relational_insert_with_load_counts`：
 
 1. 从会话 SQL mode、client capability 和 AST/plan 得到类型转换标志、严格模式、`NO_AUTO_VALUE_ON_ZERO`、目标 schema/table 及 public 输入列；`IGNORE` 会把截断转换成 warning。
-2. 将 `VALUES` 或 INSERT SELECT 的输入映射到表列，补默认值和自增 ID；普通生成列先求值，embedding 生成列可批量补齐。每一行都经过类型转换、NOT NULL/overflow 处理和 record 编码。
+2. 将 `VALUES` 或 INSERT SELECT 的输入映射到表列，补默认值和自增 ID，处理类型转换及 NOT NULL/overflow，随后求值普通生成列并补齐 embedding 生成列。对带交换标记的非分区表，SELECT 每行在普通生成列就绪后检查，VALUES 在批量补齐生成列后检查所有候选行，均发生在行编码和提交前。
 3. 读取语句开始时的表快照并逐行探测主键/唯一索引冲突。普通 INSERT 报错；`IGNORE` 记录 warning 并跳过；`REPLACE` 删除冲突旧行；upsert 在旧行上求值 `ON DUPLICATE` 赋值并重新验证。自引用多行语句会看到同一语句已暂存的行。
 4. 对最终行集验证语句内唯一性和外键，生成 record、index 与可选 MLog mutation；必要时执行外键 cascade。整批 mutation 只在检查成功后进入 `apply_relational_mutations`，因此前一 tuple 不会提前发布。
 5. 更新 `DmlExecutionReport` 的 INSERT 阶段耗时、自增 alloc/rebase、首个实际分配的 `LastInsertID`、affected rows 和 message；最后比较写前/写后行集记录统计 delta，并为 TTL 表记录插入行数。
@@ -82,6 +83,7 @@ MySQL autocommit 的普通 `ON DUPLICATE KEY UPDATE` 若有 public 二级唯一�
 - 所有运行时失败统一返回 `SessionResult`；外部 crate 错误用 `session_error` 或 `session_kv_error` 添加“解析 LIMIT”“编码唯一索引”“应用/提交事务”等阶段上下文。
 - 目标表不存在、注册元数据缺 ID/名称/列、LIMIT/OFFSET 不是 `usize`、表达式或类型转换失败都会立即返回；文档不应把本文件描述成支持任意 planner 表达式，实际能力受 `dml_runtime` 和关系查询求值器覆盖范围限制。
 - 写入前拒绝超过 `txn_entry_size_limit` 的单项 mutation，错误码形态为 `[kv:8025]`。唯一键错误使用 `[kv:1062]Duplicate entry ...`；`IGNORE` 可将特定错误变成 warning/钳制值，但不会吞掉任意基础设施错误。
+- 交换校验允许目标分区原 ID 或交换普通表 ID。行落在其他分区时返回 `1748`，无匹配分区时返回 `1526`。开启 CHECK 约束时，同时检查目标分区表可写状态中的约束。
 - autocommit 写入任一 `Set/Delete` 失败、注入 commit 错误、schema 在执行期间改变、只读模式在 commit 前开启或 `Commit` 失败时，都回滚（可执行处）、释放行锁并返回错误。成功提交前不会发布整批行，独立测试验证了多行语句原子性。
 - 外键检查受会话 `foreign_key_checks` 等状态影响；级联递归存在深度上限。测试证明超过 15 层会以 `cascade depth exceeded` 原子失败，而 15 层可成功。
 - 唯一索引检查跳过含 NULL 的索引值，并尊重 public 状态和部分索引条件；不能把 `unique_lock_keys_for_predicate` 当成通用谓词分析器，它只识别单列 `=`/`==`、非 NOT 的 `IN` 和 `AND` 组合。
@@ -104,6 +106,8 @@ commit 刷出 pending_stats_deltas 时，已附着内部 collector 的会话先�
 
 - Rust 显式事务缓冲和 autocommit commit 边界对应 Go [`pkg/session/txn.go`](../txn.go) 的 statement/transaction 生命周期以及 `txnmanager.go` 的 `OnStmtCommit`。当前 Rust 是面向 `ConcreteSession` 的窄运行时实现，不等价于完整 Go planner/executor 的全部优化和算子框架。
 - Rust 独立测试 `dml_runtime_test.rs` 与 `mysql_dml_compat_test.rs` 用真实 SQL/KV 验证这些可观察语义；因此扩展时应优先复刻对应 Go 行为，而不是为了通过局部用例简化错误、锁或计数规则。
+
+Go `d3a10d865e6c7a969641dcb5ca0b60c3353b4b18` 的生成列与自增值检查顺序接入本文件的 SQL INSERT/INSERT SELECT 路径。当前 Rust 交换 DDL 同步切换物理 ID。分区 crate 的回归通过现有元数据发布入口提供 `ExchangePartitionInfo`，由第二个 SQL 会话写入，再通过 SQL 执行交换并查询分区结果。
 
 来源 `0073665a657ecc5b31f88b410504647395772ebb` 的生产变化位于 client-go 依赖，新增 TiKV 回归要求 INSERT 本身遇到重复 BatchGet 锁并物理解析。Rust 复用已发布 client-rust `v0.4.2-aster.13` 的事务状态缓存与按事务/region 清理去重，本文件只补齐进入该真实客户端路径的最小读取次序接线；不移植 client-go 源码、不改 PostgreSQL 方言。独立 `tests/realtikvtest/txntest/txn_test.rs` 的 `port_0073665a65_` 用例观察真实请求/响应，覆盖已提交二级锁和过期事务回滚，最终检查 SQL 数据及索引。
 

@@ -17,6 +17,30 @@ fn get_row_cast_error_follows_go_error_context_result() {
 }
 
 #[test]
+fn test_insert_rows_commit_d3a10d8() {
+    use super::insert_common::validate_exchange_partition_rows;
+
+    let mut checked = Vec::new();
+    let mut check = |id| {
+        checked.push(id);
+        if id < 5 { Ok(()) } else { Err(id) }
+    };
+    assert_eq!(
+        validate_exchange_partition_rows(false, [10], &mut check),
+        Ok(())
+    );
+    assert_eq!(
+        validate_exchange_partition_rows(true, [1, 4], &mut check),
+        Ok(())
+    );
+    assert_eq!(
+        validate_exchange_partition_rows(true, [2, 10, 3], &mut check),
+        Err(10)
+    );
+    assert_eq!(checked, [1, 4, 2, 10]);
+}
+
+#[test]
 fn terminal_auto_id_marker_survives_error_wrapping() {
     use super::insert_common::is_terminal_auto_id_error;
     use astersql_meta_autoid::AutoIdError;

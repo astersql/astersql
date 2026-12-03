@@ -1054,54 +1054,60 @@ impl<B: InsertBackend> InsertValues<B> {
                     .handle_bad_null(column, &mut row[index], load_row_count)?;
             }
         }
-        if self
-            .backend
-            .table_has_exchange_without_partition(&self.Table)
-        {
-            self.backend
-                .check_exchange_partition_row(&self.Table, &row)?;
+        if !generated_columns.is_empty() {
+            let mut mutable_row = self.backend.new_mut_row(&self.evalBufferTypes);
+            self.backend.mut_row_set_datums(&mut mutable_row, &row);
+            let mut warning_count = self.backend.warning_count();
+            for (index, column) in generated_columns.iter().enumerate() {
+                let value = match self
+                    .backend
+                    .eval_expression(&self.GenExprs[index], &mutable_row)
+                {
+                    Ok(value) => value,
+                    Err(error) if self.backend.column_is_array(column) => {
+                        return Err(completeError(
+                            self.backend.as_ref(),
+                            &self.Table,
+                            self.backend.column_offset(column),
+                            row_index,
+                            error,
+                        ));
+                    }
+                    Err(error) => {
+                        self.backend.handle_truncate(error)?;
+                        self.backend.null_datum()
+                    }
+                };
+                let offset = self.backend.column_offset(column);
+                row[offset] = match self.backend.cast_value(&value, column) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.handleErr(Some(column), &value, row_index, Some(error))?;
+                        self.backend.null_datum()
+                    }
+                };
+                warning_count =
+                    self.rewrite_warnings(warning_count, column, &value, row_index, false);
+                self.backend
+                    .handle_bad_null(column, &mut row[offset], load_row_count)?;
+                self.backend
+                    .mut_row_set_datum(&mut mutable_row, offset, &row[offset]);
+            }
         }
-        if generated_columns.is_empty() {
-            return Ok(row);
-        }
-        let mut mutable_row = self.backend.new_mut_row(&self.evalBufferTypes);
-        self.backend.mut_row_set_datums(&mut mutable_row, &row);
-        let mut warning_count = self.backend.warning_count();
-        for (index, column) in generated_columns.iter().enumerate() {
-            let value = match self
-                .backend
-                .eval_expression(&self.GenExprs[index], &mutable_row)
-            {
-                Ok(value) => value,
-                Err(error) if self.backend.column_is_array(column) => {
-                    return Err(completeError(
-                        self.backend.as_ref(),
-                        &self.Table,
-                        self.backend.column_offset(column),
-                        row_index,
-                        error,
-                    ));
-                }
-                Err(error) => {
-                    self.backend.handle_truncate(error)?;
-                    self.backend.null_datum()
-                }
-            };
-            let offset = self.backend.column_offset(column);
-            row[offset] = match self.backend.cast_value(&value, column) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.handleErr(Some(column), &value, row_index, Some(error))?;
-                    self.backend.null_datum()
-                }
-            };
-            warning_count = self.rewrite_warnings(warning_count, column, &value, row_index, false);
-            self.backend
-                .handle_bad_null(column, &mut row[offset], load_row_count)?;
-            self.backend
-                .mut_row_set_datum(&mut mutable_row, offset, &row[offset]);
+        // VALUES batches allocate deferred auto-IDs before validating the exchange.
+        if !self.lazyFillAutoID {
+            self.check_rows_for_exchange_partition(std::slice::from_ref(&row))?;
         }
         Ok(row)
+    }
+
+    fn check_rows_for_exchange_partition(&self, rows: &[Vec<B::Datum>]) -> Result<(), B::Error> {
+        validate_exchange_partition_rows(
+            self.backend
+                .table_has_exchange_without_partition(&self.Table),
+            rows,
+            |row| self.backend.check_exchange_partition_row(&self.Table, row),
+        )
     }
 
     /// 判断自增列当前值是否视为“空”（需分配新 ID）。
@@ -1726,6 +1732,17 @@ impl<B: InsertBackend> InsertValues<B> {
     }
 }
 
+pub(super) fn validate_exchange_partition_rows<Row, Error>(
+    exchange_active: bool,
+    rows: impl IntoIterator<Item = Row>,
+    check_row: impl FnMut(Row) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if exchange_active {
+        rows.into_iter().try_for_each(check_row)?;
+    }
+    Ok(())
+}
+
 /// VALUES 插入主路径：求值填行、可选批事务、逐行/批量写入。
 pub fn insertRows<B: InsertBackend, C: insertCommon<B>>(
     context: &B::Context,
@@ -1769,6 +1786,8 @@ pub fn insertRows<B: InsertBackend, C: insertCommon<B>>(
             rows = base
                 .insertCommon()
                 .lazyAdjustAutoIncrementDatum(context, rows)?;
+            base.insertCommon()
+                .check_rows_for_exchange_partition(&rows)?;
             base.exec(context, &rows)?;
             {
                 let insert = base.insertCommon();
@@ -1787,6 +1806,8 @@ pub fn insertRows<B: InsertBackend, C: insertCommon<B>>(
     rows = base
         .insertCommon()
         .lazyAdjustAutoIncrementDatum(context, rows)?;
+    base.insertCommon()
+        .check_rows_for_exchange_partition(&rows)?;
     base.exec(context, &rows)?;
     let insert = base.insertCommon();
     insert.backend.memory_consume(&tracker, -memory_usage);

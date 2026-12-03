@@ -1111,6 +1111,76 @@ impl ConcreteSession {
         .locate(row, partition_expression_value)
     }
 
+    fn insert_exchange_partition_target(
+        &self,
+        table: &astersql_meta_model::TableInfo,
+    ) -> SessionResult<Option<(Arc<astersql_meta_model::TableInfo>, i64)>> {
+        let Some(exchange) = table
+            .ExchangePartitionInfo
+            .as_ref()
+            .filter(|_| table.GetPartitionInfo().is_none())
+        else {
+            return Ok(None);
+        };
+        let partitioned = self
+            .domain
+            .info_schema()
+            .TableByID(exchange.ExchangePartitionTableID)
+            .ok_or_else(|| SessionError::new("exchange partition process table by id failed"))?
+            .ModelMeta()
+            .map_err(|error| session_error("resolve exchange partition table", error))?;
+        if partitioned.GetPartitionInfo().is_none() {
+            return Err(SessionError::new(
+                "exchange partition process assert table partition failed",
+            ));
+        }
+        Ok(Some((partitioned, exchange.ExchangePartitionDefID)))
+    }
+
+    fn check_insert_row_for_exchange_partition(
+        partitioned: &astersql_meta_model::TableInfo,
+        exchange_partition_id: i64,
+        standalone_id: i64,
+        row: &HashMap<String, Option<String>>,
+    ) -> SessionResult<()> {
+        let partition_id = Self::row_physical_id(partitioned, row);
+        if partition_id == partitioned.ID {
+            let value = Self::unmatched_range_partition_value(partitioned, row)
+                .map_or_else(|| "from column_list".to_owned(), |value| value.to_string());
+            return Err(session_kv_error(
+                "exchange partition",
+                astersql_table::ErrNoPartitionForGivenValue.GenWithStackByArgs(&[value.into()]),
+            ));
+        }
+        if partition_id != exchange_partition_id && partition_id != standalone_id {
+            return Err(session_kv_error(
+                "exchange partition",
+                astersql_table::ErrRowDoesNotMatchGivenPartitionSet.GenWithStackByArgs(&[]),
+            ));
+        }
+        if astersql_sessionctx_vardef::EnableCheckConstraint.Load() {
+            for constraint in partitioned.Constraints.iter().filter(|constraint| {
+                constraint.Enforced
+                    && !matches!(
+                        constraint.State,
+                        astersql_meta_model::StateDeleteOnly
+                            | astersql_meta_model::StateDeleteReorganization
+                    )
+            }) {
+                let expression = crate::dml_runtime::ParseGeneratedExpr(&constraint.ExprString)?;
+                let value = crate::dml_runtime::EvalExpr(&expression, row, None)?;
+                if relational_truth(value.as_deref()) == Some(false) {
+                    return Err(session_kv_error(
+                        "exchange partition",
+                        astersql_table::ErrCheckConstraintViolated
+                            .GenWithStackByArgs(&[constraint.Name.O.clone().into()]),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn unmatched_range_partition_value(
         table: &astersql_meta_model::TableInfo,
         row: &HashMap<String, Option<String>>,
@@ -2704,6 +2774,7 @@ impl ConcreteSession {
         let mut prefetch_time = prefetch_started.elapsed();
         let mut foreign_key_check_time = std::time::Duration::ZERO;
         let mut stats_before = working_rows.values().cloned().collect::<Vec<_>>();
+        let exchange_target = self.insert_exchange_partition_target(&table)?;
         let mut prepared_rows = Vec::with_capacity(statement.Lists.len());
         for (row_index, expressions) in statement.Lists.iter().enumerate() {
             let row_columns = if statement.Columns.is_empty() && expressions.is_empty() {
@@ -3515,6 +3586,14 @@ impl ConcreteSession {
                 row.insert("_tidb_rowid".to_owned(), Some(handle.to_string()));
             }
             self.evaluate_ordinary_generated_columns(&table, &mut row)?;
+            if from_select && let Some((partitioned, partition_id)) = &exchange_target {
+                Self::check_insert_row_for_exchange_partition(
+                    partitioned,
+                    *partition_id,
+                    table.ID,
+                    &row,
+                )?;
+            }
             // PG CHECK validates each candidate before conflict arbitration and
             // before any statement writes. UNKNOWN satisfies CHECK; FALSE does not.
             // Reuse the same expression evaluator as generated columns.
@@ -3533,6 +3612,16 @@ impl ConcreteSession {
             plan.Ignore,
             embedding_load_row_count,
         )?;
+        if !from_select && let Some((partitioned, partition_id)) = &exchange_target {
+            for row in rows.iter().flatten() {
+                Self::check_insert_row_for_exchange_partition(
+                    partitioned,
+                    *partition_id,
+                    table.ID,
+                    row,
+                )?;
+            }
+        }
         if prefetch_secondary_upsert {
             let started = std::time::Instant::now();
             let mut keys = Vec::new();

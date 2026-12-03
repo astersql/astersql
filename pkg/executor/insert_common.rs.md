@@ -33,11 +33,11 @@
 
 ## 执行流程
 
-VALUES/SET 的设计流程从 `insertRows` 开始：先把 `lazyFillAutoID` 置为 true，根据 `allAssignmentsAreConstant` 选择 `fastEvalRow` 或 `evalRow`；每行经过表达式求值、cast、警告改写和 `fillRow`。达到允许的非事务批大小时，先估算并登记内存，再由 `lazyAdjustAutoIncrementDatum` 对连续空自增值批量分配 ID，调用派生执行器的 `exec`，释放内存记账，最后 `doBatchInsert` 提交语句并在当前语句中开启新事务。循环后对尾批重复分配、写入与释放。
+VALUES/SET 的设计流程从 `insertRows` 开始：先把 `lazyFillAutoID` 置为 true，根据 `allAssignmentsAreConstant` 选择 `fastEvalRow` 或 `evalRow`。每行经过表达式求值、cast、警告改写和 `fillRow`。满批和尾批都先由 `lazyAdjustAutoIncrementDatum` 对连续空自增值批量分配 ID，再调用 `check_rows_for_exchange_partition` 检查完整行，随后才进入派生执行器的 `exec`。写入后释放内存记账，满批还由 `doBatchInsert` 提交语句并开启新事务。
 
 INSERT…SELECT 的设计流程由 `insertRowsFromSelect` 驱动：创建子执行器 chunk，先使事务写吞吐 SLI 失效；逐 chunk 拉取 Datum 行，以 `getRow` cast 和补齐目标行，同时保存 SELECT 多出的列。达到批边界时把额外列发布给后端、调用 `exec` 并切换事务；每个 chunk 尾部也刷新剩余行，并对 chunk、目标行和额外列做对称的内存记账。
 
-单行构造集中在 `fillRow`。它补入显式 `_tidb_rowid` 列，跳过生成列，依次调用 `fillColValue` 处理自增、auto-random、显式 row-id 或默认值，再做 bad-null 与 exchange-partition 检查；最后在可变行缓冲上按 `GenExprs` 顺序求值生成列、cast、改写警告并再次检查 null。数组生成列求值失败走 `completeError` 的函数索引错误边界，其他生成列表达式错误交给截断策略。
+单行构造集中在 `fillRow`。它补入显式 `_tidb_rowid` 列，调用 `fillColValue` 填充普通列，再在共享可变行缓冲上依次求值生成列、cast、改写警告和检查 null。数组生成列求值失败走 `completeError` 的函数索引错误边界，其他生成列表达式错误交给截断策略。即时分配自增 ID 的路径（例如 INSERT…SELECT）在普通生成列完成后检查交换约束。检查只作用于带交换标记的非分区表，首个行错误直接返回。
 
 重复键路径由 `batchCheckAndInsert` 先生成待检键并取得事务，再做外键批检和非临时表唯一索引预取。它先检查 handle key，再检查每个 unique key；临时索引键未命中时转换为正式索引键重查。INSERT IGNORE 追加警告并可登记悲观事务锁键；REPLACE 取冲突 handle 后由 `removeRow` 比较新旧行，完全相同时只维护计数和锁键，否则删除旧记录、触发外键 remove 动作并更新 deleted/affected 计数。无冲突行以 `DupKeyCheckMode::Skip` 写入，因为预检已完成。
 
@@ -63,7 +63,7 @@ RustCodeGraph 对该文件报告 8 个文件级引用，但精确 `callers` 查�
 - [`pkg/executor/benchmark_test.rs`](benchmark_test.rs) 使用 `CompleteInsertErrorForColumn`、`CompleteLoadErrorForColumn`、`DmlErrorCause` 和 `InsertErrorKind` 验证窄错误格式化边界。
 - [`pkg/executor/insert_common_test.rs`](insert_common_test.rs) 直接覆盖 cast 错误选择、终止性 auto-id cause 链和 embedding 并发行为。
 
-算法内部的主要下游边为：`insertRows -> evalRow|fastEvalRow -> fillRow -> fillColValue`，随后 `lazyAdjustAutoIncrementDatum -> setDatumAutoIDAndCast`，最后 `insertCommon::exec`；SELECT 路径为 `insertRowsFromSelect -> executor_next_rows -> getRow -> fillRow -> exec`；冲突路径为 `batchCheckAndInsert -> foreign_key_check_rows/prefetch_unique_indices/transaction_get -> handleDuplicateKey -> removeRow` 或传入的 `add_record` 回调。
+算法内部的主要下游边为 `insertRows -> evalRow|fastEvalRow -> fillRow -> fillColValue`，随后 `lazyAdjustAutoIncrementDatum -> check_rows_for_exchange_partition -> insertCommon::exec`。SELECT 路径为 `insertRowsFromSelect -> executor_next_rows -> getRow -> fillRow -> exec`，由 `fillRow` 执行即时检查。冲突路径为 `batchCheckAndInsert -> foreign_key_check_rows/prefetch_unique_indices/transaction_get -> handleDuplicateKey -> removeRow` 或传入的 `add_record` 回调。
 
 `Cargo.toml` 的直接相关依赖是 `astersql-meta-autoid`（`is_terminal_auto_id_error` 识别 `AutoIdError::RpcRetryLimit`）和 `astersql-expression`（`EmbedTextArgs`）。表、事务、Datum、执行器 chunk 等没有固定为具体 crate 类型，而由 `InsertBackend` 关联类型隔离。
 
@@ -92,6 +92,8 @@ RustCodeGraph 对该文件报告 8 个文件级引用，但精确 `callers` 查�
 ## 与 Go 版本的对应关系
 
 `resolve_get_row_cast_error` 对齐 Go `getRow` 在 LOAD 与普通 INSERT 中选择补全错误或原始错误的差异；`is_terminal_auto_id_error` 对齐 Go `autoid.IsRPCRetryLimitError` 的不可忽略行为。
+
+Go `d3a10d865e6c7a969641dcb5ca0b60c3353b4b18` 将交换校验后移到生成列与自增 ID 填充之后。泛型路径保留即时行校验与惰性批校验的区分，实际 SQL 入口在 [`runtime/dml.rs`](../session/runtime/dml.rs) 使用同一顺序。
 
 Rust 通过 `InsertBackend` 将 Go 中 `sessionctx.Context`、`table.Table`、`kv.Transaction`、`types.Datum`、chunk 和统计类型抽象为关联类型。这是移植结构差异，不应被理解为已有完整适配：当前没有发现 trait 实现，所以大部分算法还没有连接 Rust 生产执行器。
 

@@ -21,9 +21,9 @@
 use astersql_meta_model::ast::PartitionType;
 use astersql_meta_model::{
     ACTION_REMOVE_PARTITIONING, ACTION_REORGANIZE_PARTITION, ActionAddTablePartition,
-    ActionDropTablePartition, ActionTruncateTablePartition, GlobalIndexVersionV1, IndexColumn,
-    IndexInfo, PartitionDefinition, PartitionInfo, StateDeleteOnly, StateDeleteReorganization,
-    StatePublic, StateWriteOnly, TableInfo,
+    ActionDropTablePartition, ActionTruncateTablePartition, ExchangePartitionInfo,
+    GlobalIndexVersionV1, IndexColumn, IndexInfo, PartitionDefinition, PartitionInfo,
+    StateDeleteOnly, StateDeleteReorganization, StatePublic, StateWriteOnly, TableInfo,
 };
 use astersql_parser_ast::NewCIStr;
 use astersql_testkit::TestKit;
@@ -316,6 +316,99 @@ fn exchange_partition_preserves_both_physical_identities_and_auto_ids() {
         partitioned_after.MaxShardRowIDBits,
         partitioned_before.MaxShardRowIDBits
     );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestExchangePartitionHookGeneratedAndAutoInc() {
+    let store = CreateAnalyzeStatsStore();
+    let mut ddl = TestKit::new(store.clone());
+    let mut insert = TestKit::new(store.clone());
+    ddl.MustExec("use test", vec![]);
+    insert.MustExec("use test", vec![]);
+    ddl.MustExec("set @@tidb_enable_exchange_partition=1", vec![]);
+
+    ddl.MustExec(
+        "create table pt_gen (a int, b int as (a + 10) stored) partition by range (b) \
+         (partition p0 values less than (15), partition p1 values less than (100))",
+        vec![],
+    );
+    ddl.MustExec(
+        "create table nt_gen (a int, b int as (a + 10) stored)",
+        vec![],
+    );
+    ddl.MustExec("insert into nt_gen (a) values (1)", vec![]);
+
+    ddl.MustExec(
+        "create table pt_ai (id int primary key auto_increment) partition by range (id) \
+         (partition p0 values less than (5), partition p1 values less than MAXVALUE)",
+        vec![],
+    );
+    ddl.MustExec(
+        "create table nt_ai (id int primary key auto_increment)",
+        vec![],
+    );
+    ddl.MustExec("insert into nt_ai values (9)", vec![]);
+    ddl.MustExec("delete from nt_ai where id = 9", vec![]);
+
+    let domain = store.domain();
+    for (partitioned, standalone, rejected) in [
+        (
+            "pt_gen",
+            "nt_gen",
+            &[
+                "insert into nt_gen (a) values (10)",
+                "insert into nt_gen (a) select 10",
+                "insert into nt_gen (a) values (2), (10)",
+            ][..],
+        ),
+        ("pt_ai", "nt_ai", &["insert into nt_ai () values ()"][..]),
+    ] {
+        let target = real_table(&ddl, partitioned);
+        let table_id = real_table(&ddl, standalone).ID;
+        let partition_id = target
+            .GetPartitionInfo()
+            .unwrap()
+            .GetPartitionIDByName("p0");
+        // Publish the WriteOnly metadata consumed by INSERT. Rust's synchronous
+        // exchange path does not publish this intermediate version itself.
+        domain
+            .ddl_update_postgresql_relation("test", table_id, |table| {
+                table.ExchangePartitionInfo = Some(ExchangePartitionInfo {
+                    ExchangePartitionTableID: target.ID,
+                    ExchangePartitionDefID: partition_id,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            real_table(&insert, standalone)
+                .ExchangePartitionInfo
+                .is_some()
+        );
+
+        let code = astersql_errno::errcode::ErrRowDoesNotMatchGivenPartitionSet;
+        for sql in rejected {
+            insert.MustContainErrMsg(sql, &format!(":{code}]"));
+        }
+
+        domain
+            .ddl_update_postgresql_relation("test", table_id, |table| {
+                table.ExchangePartitionInfo = None;
+                Ok(())
+            })
+            .unwrap();
+        ddl.MustExec(
+            &format!("alter table {partitioned} exchange partition p0 with table {standalone}"),
+            vec![],
+        );
+    }
+
+    ddl.MustQuery("select a, b from pt_gen partition(p0)", vec![])
+        .Check(astersql_testkit::Rows(&["1 11"]));
+    ddl.MustQuery("select id from pt_ai partition(p0)", vec![])
+        .Check(astersql_testkit::Rows(&[]));
 }
 
 /// Remove Partitioning 清理 reorg 中间态后表 ID/自增仍保留，分区元数据清空。
