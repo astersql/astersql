@@ -17,7 +17,7 @@
 
 ## 主要符号
 
-- `Datum::{Null, Int, UInt, Bytes, Text}`：本文件自有的简化值类型，不等同于完整的 `types.Datum`。它派生 `Clone/Eq/PartialEq`，供复制式抽取和测试断言使用。
+- `Datum::{Null, Int, UInt, Bytes, Text, MysqlTime}` 表示列值，派生 `Clone/Eq/PartialEq` 供复制式抽取和断言使用。`MysqlTime` 保存 `astersql_types::time::Time`，供 AUTO 预切分传递 `TIMESTAMP` 上界及其精度。
 - `ScanRow { key, columns }`：一条内存扫描记录；`key` 使用 `crate::backfilling::Key`，`columns` 保持表列顺序。
 - `Handle::{Int, Common}`：整数句柄或编码后的 common handle 字节。
 - `CopError`：封闭错误集合，包括 `InvalidRange`、`ColumnOffset`、`InvalidHandle`、`Transaction` 和 `DuplicateKey`。
@@ -57,7 +57,7 @@ Go 的真实生产流程位于 `pkg/ddl/backfilling_operators.go`：它通过 `w
 
 ## 依赖与调用关系
 
-直接 Rust 依赖只有 `crate::backfilling::Key`；其余实现依赖标准库的切片、闭包、`Vec`、`String`、格式化和派生 trait。`pkg/ddl/Cargo.toml` 确认模块位于 `astersql-ddl` crate；本文件自身没有直接使用该 manifest 中的 DistSQL、expression、tablecodec 等依赖，这也说明当前实现尚未承载 Go 版本的真实 Coprocessor 请求。
+直接 Rust 依赖为 `crate::backfilling::Key` 和 `astersql_types::time::Time`。扫描和句柄辅助逻辑使用标准库，真实 Coprocessor 请求由 Go 对应路径承载。
 
 RustCodeGraph 与源码引用给出的上游关系是：
 

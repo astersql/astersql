@@ -2,9 +2,15 @@
 
 use crate::index_auto_presplit::{
     AutoPreSplitConfig, AutoPreSplitEligibility, AutoPreSplitPlanState, DistributionStats,
-    HistogramPoint, plan_auto_pre_split,
+    HistogramPoint, plan_auto_pre_split, plan_auto_pre_split_in_time_zone,
 };
 use crate::index_cop::Datum;
+use astersql_parser_mysql::r#type::{TypeDatetime, TypeTimestamp};
+use astersql_tablecodec::EncodeIndexSeekKey;
+use astersql_types::datum::NewTimeDatum;
+use astersql_types::time::{CoreTime, FromDate, NewTime, Time};
+use astersql_util_codec::{DecodeAsDateTime, EncodeKey};
+use astersql_util_timeutil::time_zone::Location;
 
 fn config() -> AutoPreSplitConfig {
     AutoPreSplitConfig {
@@ -60,6 +66,100 @@ fn topn_and_histogram_are_merged_and_sampled_like_go() {
         4,
         "NULL plus three non-NULL distribution boundaries"
     );
+}
+
+fn stat_time(day: i32, hour: i32, column_type: u8) -> Time {
+    NewTime(FromDate(2026, 1, day, hour, 0, 0, 0), column_type, 0)
+}
+
+#[test]
+fn TestPlanAutoPreSplitIndexRegionsTopN_timestamp() {
+    let location = Location::fixed("+05", 5 * 60 * 60).unwrap();
+    let codec_location = "Etc/GMT-5".parse().unwrap();
+    let eligibility = eligible();
+    let local = stat_time(1, 15, TypeTimestamp);
+    let encoded = EncodeKey(codec_location, Vec::new(), vec![NewTimeDatum(local)]).unwrap();
+    let (remaining, top_n) = DecodeAsDateTime(&encoded, TypeTimestamp, codec_location).unwrap();
+    assert!(remaining.is_empty());
+
+    let utc = stat_time(1, 10, TypeTimestamp);
+    let mut stats = DistributionStats {
+        stats_version: 2,
+        histogram: vec![HistogramPoint::new(Datum::MysqlTime(utc), 20)],
+        ..Default::default()
+    };
+    let expected_key =
+        EncodeIndexSeekKey(eligibility.table_id, eligibility.index_id, Some(encoded)).0;
+    let plan = |stats: &DistributionStats, config| {
+        plan_auto_pre_split_in_time_zone(
+            &eligibility,
+            stats,
+            config,
+            Some(TypeTimestamp),
+            &location,
+        )
+        .unwrap()
+    };
+    let histogram_only = plan(&stats, config());
+    assert_eq!(histogram_only.split_keys, vec![expected_key.clone()]);
+    assert_eq!(
+        histogram_only.boundary_rows,
+        vec![vec![Datum::MysqlTime(local)]]
+    );
+
+    stats
+        .top_n
+        .push((Datum::MysqlTime(top_n.GetMysqlTime()), 15));
+    let merged = plan(&stats, config());
+    assert_eq!(merged.split_keys, vec![expected_key]);
+    assert_eq!(merged.boundary_rows, histogram_only.boundary_rows);
+
+    // With a later bound, the first bound reaches the median exactly at 15 + 20.
+    let median = AutoPreSplitConfig {
+        boundary_ratio_step: 0.5,
+        ..config()
+    };
+    stats.histogram.push(HistogramPoint::new(
+        Datum::MysqlTime(stat_time(2, 10, TypeTimestamp)),
+        20 + 35,
+    ));
+    assert_eq!(plan(&stats, median).boundary_rows, merged.boundary_rows);
+    stats.histogram[1].cumulative_count += 1;
+    assert_eq!(
+        plan(&stats, median).boundary_rows,
+        vec![vec![Datum::MysqlTime(stat_time(2, 15, TypeTimestamp))]]
+    );
+}
+
+#[test]
+fn TestPlanAutoPreSplitIndexRegionsTopN_timestamp_edges() {
+    let location = Location::fixed("+05", 5 * 60 * 60).unwrap();
+    let zero = NewTime(CoreTime(0), TypeTimestamp, 0);
+    let datetime = stat_time(1, 10, TypeDatetime);
+    let plan = |upper, column_type| {
+        let stats = DistributionStats {
+            stats_version: 2,
+            histogram: vec![HistogramPoint::new(Datum::MysqlTime(upper), 20)],
+            ..Default::default()
+        };
+        plan_auto_pre_split_in_time_zone(
+            &eligible(),
+            &stats,
+            config(),
+            Some(column_type),
+            &location,
+        )
+    };
+    assert_eq!(
+        plan(zero, TypeTimestamp).unwrap().boundary_rows,
+        vec![vec![Datum::MysqlTime(zero)]]
+    );
+    assert_eq!(
+        plan(datetime, TypeDatetime).unwrap().boundary_rows,
+        vec![vec![Datum::MysqlTime(datetime)]]
+    );
+    let invalid = stat_time(0, 10, TypeTimestamp);
+    assert!(plan(invalid, TypeTimestamp).is_err());
 }
 
 #[test]

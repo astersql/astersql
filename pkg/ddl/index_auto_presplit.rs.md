@@ -9,9 +9,9 @@
 ## 核心职责
 
 1. `plan_auto_pre_split` 先执行适用性门禁：分区表、部分索引、无首列、字符串前缀索引、统计健康度不可用或不足、表行数不足、非 Analyze V2 统计均返回带原因的 `Skipped`，而不是错误。
-2. 将 `NullCount`、TopN 和 histogram bucket 的质量统一为 `WeightedValue`；直方图累计计数先转换成相邻 bucket 增量，再按比较编码排序并合并同值。
+2. 将 `NullCount`、TopN 和 histogram bucket 的质量统一为 `WeightedValue`。直方图累计计数先转换成相邻 bucket 增量。`TIMESTAMP` 直方图上界由 UTC 转成会话时间，与已按该时区解码的 TopN 一起编码、排序并合并。
 3. 按 `boundary_ratio_step` 采样内部累计分布分位点；一个热点值即使跨过多个阈值也只产生一个边界，100% 终点不产生边界（`sample_boundaries`）。
-4. 调用 `index_presplit::get_split_keys_from_value_list` 把单列边界转成 index key，随后删除空 key、排序和去重，形成 `Planned` 结果。
+4. `TIMESTAMP` 边界用已合并的比较编码构造索引 seek key。常规边界由 `index_presplit::get_split_keys_from_value_list` 构键，随后统一删除空 key、排序和去重，形成 `Planned` 结果。
 5. `select_pre_split_mode` 保证同时出现手工配置和 AUTO 标记时手工配置优先；`run_pre_split` 保证手工路径严格返回规划/切分错误，而 AUTO 作为可选优化吞掉规划和切分失败。
 
 ## 主要符号
@@ -22,8 +22,9 @@
 - `AutoPreSplitPlanState::{Invalid, Planned, Skipped}`：计划状态；默认值为 `Invalid`。正常返回只显式构造 `Planned` 或 `Skipped`，错误通过 `Result::Err(String)` 表达。
 - `AutoPreSplitPlan`：输出 split keys、用于追溯的原始 `boundary_rows` 和可选跳过原因。`Planned` 要有非空 key；`Skipped` 由私有 `skipped` 辅助函数构造。
 - `WeightedValue`：内部值、比较编码和质量三元组。它不暴露到模块外。
-- `plan_auto_pre_split(...) -> Result<AutoPreSplitPlan, String>`：主要公开规划入口。
-- `weighted` / `encode_comparison_value`：创建内部加权值；当前编码按 `Null < Int < UInt < Bytes/Text` 的 tag 和字节序构造，带符号整数通过翻转符号位保持数值顺序，`Bytes` 与 `Text` 使用同一 tag。
+- `plan_auto_pre_split(...) -> Result<AutoPreSplitPlan, String>` 是原有规划入口，接收现有的无列元数据输入并使用 UTC。
+- `plan_auto_pre_split_in_time_zone(...)` 接收首列类型和会话时区。TopN 的时间值须在该时区解码，直方图 `TIMESTAMP` 上界须使用 UTC。
+- `weighted` 和 `encode_comparison_value` 创建内部加权值。整数、字节串和文本沿用本地比较编码。MySQL 时间值使用与索引相同的打包编码，其中非零 `TIMESTAMP` 在编码前由会话时区转回 UTC。
 - `sample_boundaries`：私有累计质量采样器。
 - `PreSplitMode::{None, Manual, Auto}`、`select_pre_split_mode`、`run_pre_split`：执行模式与严格/尽力而为策略边界。`run_pre_split` 用闭包注入 AUTO 规划器和实际 split 操作，因此自身不持有存储客户端。
 
@@ -33,10 +34,10 @@
 
 1. 按固定顺序检查 eligibility。最先命中的不适用条件以 `Ok(Skipped)` 返回，使上层能区分“无需优化”与“统计损坏/构键失败”。
 2. 校验 `stats_version == 2`；负 `null_count` 返回错误；`boundary_ratio_step` 必须严格位于 `(0, 1)`。注意默认 `1.0` 不被 Rust 接口接受，而 Go 私有采样函数的单元测试可直接以 `1` 验证零边界，这是接口层级差异。
-3. 若 NULL 质量大于零，加入 `Datum::Null`；过滤计数为零的 TopN；逐项检查 histogram 累计计数单调不减并计算增量，零增量不加入分布。
+3. 若 NULL 质量大于零，加入 `Datum::Null`。过滤计数为零的 TopN，检查 histogram 累计计数单调不减并跳过零增量。首列类型为 `TIMESTAMP` 时，非零 MySQL 时间上界按会话时区的实际偏移转换，保留小数秒。
 4. 每个 datum 经 `encode_comparison_value` 转成排序/等值合并依据；排序后把相同编码的 TopN 和 histogram 质量合并。总质量使用 `saturating_add`，避免 `u64` 溢出回绕。
 5. 总质量为零时跳过。否则 `sample_boundaries` 逐值累加质量，在每个内部阈值首次被越过时输出该值，并把下一个阈值推进到已跨越阈值之后，避免热点值被重复输出。
-6. 没有内部边界时跳过；否则按 `table_id`、`index_id` 和边界行构造 key，转换底层 `SplitError` 为带上下文的字符串，清理空 key、排序、去重；清理后无 key 被视为错误。
+6. 没有内部边界时跳过。`TIMESTAMP` 路径把每个采样值的比较编码拼入 `table_id`、`index_id` 对应的 seek key，常规路径则使用既有边界行构键。最后清理空 key、排序和去重，清理后无 key 返回错误。
 7. 返回同时含 `split_keys` 和 `boundary_rows` 的 `Planned`，便于测试和上层观测。
 
 执行策略入口先由 `select_pre_split_mode` 选择模式：`manual_rows: Some(_)` 永远优先于 AUTO。`run_pre_split` 对 `None` 返回 `Ok(None)`；对 `Manual` 先以 `(table_id, index_id) = (0, 0)` 调用通用构键函数，再严格传播 `SplitError`；对 `Auto`，规划错误、非 `Planned` 结果和 split 错误均降级为 `Ok(None)`，成功时返回 `Ok(Some(split_count))`。
@@ -51,15 +52,14 @@
 
 ## 依赖与调用关系
 
-直接 Rust 依赖都位于同一 `astersql-ddl` crate：
-
-- `crate::index_cop::Datum` 提供 `Null`、`Int`、`UInt`、`Bytes`、`Text` 五类边界值。
+- `crate::index_cop::Datum` 提供 `Null`、`Int`、`UInt`、`Bytes`、`Text` 及 `MysqlTime` 边界值。
 - `crate::backfilling::Key` 是 split key 类型。
 - `crate::index_presplit::{get_split_keys_from_value_list, SplitError}` 提供边界行到 key 的转换与 split 错误类型。
+- `astersql_types::time` 提供 MySQL 时间字段，`astersql_util_timeutil::time_zone::Location` 提供命名时区和固定偏移转换。`astersql_util_codec::EncodeKey` 与 `astersql_tablecodec::EncodeIndexSeekKey` 分别复用时间值编码和索引 seek key 前缀。
 
 关键内部调用边为 `plan_auto_pre_split -> weighted -> encode_comparison_value`、`plan_auto_pre_split -> sample_boundaries`、`plan_auto_pre_split -> get_split_keys_from_value_list`，以及 `run_pre_split -> get_split_keys_from_value_list / 调用方注入的 plan_auto 与 split 闭包`。
 
-RustCodeGraph 对公开入口的调用者结果为：`plan_auto_pre_split` 被四个 Rust 测试调用，`select_pre_split_mode` 和 `run_pre_split` 被策略测试调用；目标生产文件除测试外没有静态上游调用。Go 的真实生产链则是 `index.go` 调用 `preSplitIndexRegions`，后者在 AUTO 分支调用 `autoPreSplitIndexRegion -> planAutoPreSplitWithCache`，最终调用存储的 Region split/scatter API（`pkg/ddl/index_presplit.go` 与 `pkg/ddl/index_auto_presplit.go`）。该 Go 链只能说明移植目标，不能当作 Rust 已接线证据。
+Rust 的规划与执行策略入口目前由独立单元测试调用。Go 生产链从 `index.go` 进入 `preSplitIndexRegions`，AUTO 分支通过 `autoPreSplitIndexRegion -> planAutoPreSplitWithCache` 规划，最终调用存储的 Region split/scatter API（`pkg/ddl/index_presplit.go` 与 `pkg/ddl/index_auto_presplit.go`）。Rust add-index 尚待接入统计加载与 Region split/scatter。
 
 ## 错误处理与边界
 
@@ -67,9 +67,11 @@ RustCodeGraph 对公开入口的调用者结果为：`plan_auto_pre_split` 被�
 
 零计数 TopN 与零增量 histogram 被忽略；相同编码值合并；空 key 被删除；输出 key 排序并去重。这些操作使规划结果不依赖 TopN/histogram 输入顺序，并避免重复 Region 边界。
 
+全零 `TIMESTAMP` 跳过时区转换，`DATETIME` 不受会话时区偏移影响。非法日历时间和失败的时区转换作为规划错误返回。
+
 `run_pre_split` 有意形成不对称语义：手工模式的构键和 split 错误必须返回，AUTO 模式的规划/执行错误被视为非致命优化失败。可是当前 Rust 函数没有 cancellation cause、DDL pause、超时或 unsupported-storage 的单独表示；这些是 Go 上层 `preSplitIndexRegions` / `autoPreSplitIndexRegion` 的职责。若未来接线，暂停和取消不应被普通 AUTO best-effort 分支吞掉。
 
-当前比较编码是受限 `Datum` 集合上的本地规则，并不等同于 Go `codec.EncodeKey` 加字段类型/排序规则规范化。特别是字符串 collation、时间/小数等更多 datum 类型、真实 index key 前后缀，以及 `Manual` 路径使用零 ID，都需要由实际接线层补齐或替换，不能把现实现直接视为 Go 全类型兼容。
+常规标量沿用有限的本地比较编码。完整构键仍需上层提供字符串 collation、更多 datum 类型、索引后缀和手工路径的真实 ID。
 
 ## 并发与资源生命周期
 
@@ -80,6 +82,8 @@ RustCodeGraph 对公开入口的调用者结果为：`plan_auto_pre_split` 被�
 Go 版本在外层拥有更复杂的生命周期：统计加载使用带超时 context，同一批索引共享 AUTO deadline，并按首列 ID 缓存边界结果；split 后等待 scatter，并优先传播 DDL pause/cancel cause。Rust 当前没有这些资源与并发语义，未来接线必须在上层明确实现，而不应把它们隐含进这个纯函数模块。
 
 ## 与 Go 版本的对应关系
+
+`fc55f47495e9cd5dde92801240502246a8dcee73` 的 `buildAutoPreSplitHistogramValues` 变更对应 `plan_auto_pre_split_in_time_zone` 的上界转换。UTC+05 测试验证 UTC 10:00 的 histogram 与本地 15:00 的 TopN 生成相同编码，并用采样阈值验证合并计数为 35。
 
 Rust 把 Go 多层流程压平成调用方提供的 `AutoPreSplitEligibility` 与 `DistributionStats`，因此没有移植以下职责：`autoPreSplitStatsProvider`、统计缺失/淘汰后的存储加载、30 秒加载超时、按 leading-column 缓存边界、字段类型转换与 collation key 处理、真实 `TableInfo/IndexInfo` 构键、临时索引 key 转换、共享 AUTO deadline、Region split/scatter、日志及 pause/cancel cause 优先传播。Go 还验证最多 49 个默认内部边界、共享首列缓存、unsupported storage、真实 collation 字符串与 reorg keyspace；Rust 独立测试目前只覆盖确定性子集。
 

@@ -38,6 +38,8 @@ pub enum Datum {
     Bytes(Vec<u8>),
     /// UTF-8 文本字符串。
     Text(String),
+    /// MySQL 时间值，保留列类型和小数秒精度。
+    MysqlTime(astersql_types::time::Time),
 }
 /// 表扫描返回的一行数据：行键加上各列的取值。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

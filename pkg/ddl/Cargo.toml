@@ -16,6 +16,7 @@ astersql-ingestor-globalsort = { path = "../ingestor/globalsort" }
 astersql-expression = { path = "../expression" }
 astersql-expression-exprstatic = { path = "../expression/exprstatic" }
 astersql-util-chunk = { path = "../util/chunk" }
+astersql-util-codec = { path = "../util/codec" }
 astersql-util-collate = { path = "../util/collate" }
 chrono = "0.4"
 astersql-table = { path = "../table" }
@@ -47,6 +48,7 @@ astersql-ddl-schemaver = { path = "schemaver" }
 "astersql-sessionctx-vardef" = { package = "astersql-sessionctx-vardef", path = "../sessionctx/vardef" }
 "astersql-sessionctx-variable" = { package = "astersql-sessionctx-variable", path = "../sessionctx/variable" }
 "astersql-util-dbterror" = { package = "astersql-util-dbterror", path = "../util/dbterror" }
+astersql-util-timeutil = { path = "../util/timeutil" }
 
 [features]
 default = []
@@ -156,7 +158,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-util" = { package = "astersql-util", path = "../util" }
 "astersql-util-backoff" = { package = "astersql-util-backoff", path = "../util/backoff" }
 "astersql-util-chunk" = { package = "astersql-util-chunk", path = "../util/chunk" }
-"astersql-util-codec" = { package = "astersql-util-codec", path = "../util/codec" }
 "astersql-util-collate" = { package = "astersql-util-collate", path = "../util/collate" }
 "astersql-util-context" = { package = "astersql-util-context", path = "../util/context" }
 "astersql-util-dbterror" = { package = "astersql-util-dbterror", path = "../util/dbterror" }
@@ -186,7 +187,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-util-sqlkiller" = { package = "astersql-util-sqlkiller", path = "../util/sqlkiller" }
 "astersql-util-stringutil" = { package = "astersql-util-stringutil", path = "../util/stringutil" }
 "astersql-util-tiflash" = { package = "astersql-util-tiflash", path = "../util/tiflash" }
-"astersql-util-timeutil" = { package = "astersql-util-timeutil", path = "../util/timeutil" }
 "astersql-util-topsql" = { package = "astersql-util-topsql", path = "../util/topsql" }
 "astersql-util-topsql-state" = { package = "astersql-util-topsql-state", path = "../util/topsql/state" }
 "astersql-util-traceevent" = { package = "astersql-util-traceevent", path = "../util/traceevent" }

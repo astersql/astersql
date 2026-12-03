@@ -23,6 +23,12 @@
 use crate::backfilling::Key;
 use crate::index_cop::Datum;
 use crate::index_presplit::{SplitError, get_split_keys_from_value_list};
+use astersql_parser_mysql::r#type::TypeTimestamp;
+use astersql_tablecodec::EncodeIndexSeekKey;
+use astersql_types::datum::NewTimeDatum;
+use astersql_types::time::FromGoTime;
+use astersql_util_codec::{EncodeKey, time};
+use astersql_util_timeutil::time_zone::Location;
 
 /// Production defaults from Go `getAutoPreSplitConfig`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -117,6 +123,17 @@ pub fn plan_auto_pre_split(
     stats: &DistributionStats,
     config: AutoPreSplitConfig,
 ) -> Result<AutoPreSplitPlan, String> {
+    plan_auto_pre_split_in_time_zone(eligibility, stats, config, None, &Location::utc())
+}
+
+/// TopN times have been decoded in `location`; histogram timestamps are stored in UTC.
+pub fn plan_auto_pre_split_in_time_zone(
+    eligibility: &AutoPreSplitEligibility,
+    stats: &DistributionStats,
+    config: AutoPreSplitConfig,
+    leading_column_type: Option<u8>,
+    location: &Location,
+) -> Result<AutoPreSplitPlan, String> {
     if eligibility.partitioned {
         return Ok(skipped("partitioned table"));
     }
@@ -162,16 +179,13 @@ pub fn plan_auto_pre_split(
 
     let mut values = Vec::with_capacity(stats.top_n.len() + stats.histogram.len() + 1);
     if stats.null_count > 0 {
-        values.push(weighted(Datum::Null, stats.null_count as u64));
+        values.push(weighted(Datum::Null, stats.null_count as u64, location)?);
     }
-    values.extend(
-        stats
-            .top_n
-            .iter()
-            .filter(|(_, count)| *count > 0)
-            .map(|(value, count)| weighted(value.clone(), *count)),
-    );
+    for (value, count) in stats.top_n.iter().filter(|(_, count)| *count > 0) {
+        values.push(weighted(value.clone(), *count, location)?);
+    }
 
+    let timestamp_column = leading_column_type == Some(TypeTimestamp);
     let mut previous = 0_i64;
     for (index, bucket) in stats.histogram.iter().enumerate() {
         if bucket.cumulative_count < previous {
@@ -183,7 +197,21 @@ pub fn plan_auto_pre_split(
         let delta = bucket.cumulative_count - previous;
         previous = bucket.cumulative_count;
         if delta > 0 {
-            values.push(weighted(bucket.upper.clone(), delta as u64));
+            let mut upper = bucket.upper.clone();
+            if timestamp_column && let Datum::MysqlTime(timestamp) = &mut upper {
+                // Histogram bounds use UTC wall time. Encode them from the same
+                // session wall time as the decoded TopN values.
+                if !timestamp.IsZero() {
+                    let utc = timestamp
+                        .GoTime(time::UTC)
+                        .map_err(|error| error.to_string())?;
+                    let offset = location.offset_at_utc(utc.to_utc());
+                    timestamp
+                        .SetCoreTime(FromGoTime(utc + chrono::TimeDelta::seconds(offset.into())));
+                }
+                timestamp.SetType(TypeTimestamp);
+            }
+            values.push(weighted(upper, delta as u64, location)?);
         }
     }
 
@@ -205,13 +233,30 @@ pub fn plan_auto_pre_split(
         return Ok(skipped("no usable leading column distribution"));
     }
 
-    let boundary_rows = sample_boundaries(&merged, total_count, config.boundary_ratio_step);
-    if boundary_rows.is_empty() {
+    let boundaries = sample_boundaries(&merged, total_count, config.boundary_ratio_step);
+    if boundaries.is_empty() {
         return Ok(skipped("no internal distribution boundary"));
     }
-    let mut split_keys =
+    let boundary_rows: Vec<_> = boundaries
+        .iter()
+        .map(|value| vec![value.value.clone()])
+        .collect();
+    let mut split_keys = if timestamp_column {
+        boundaries
+            .into_iter()
+            .map(|value| {
+                EncodeIndexSeekKey(
+                    eligibility.table_id,
+                    eligibility.index_id,
+                    Some(value.encoded.clone()),
+                )
+                .0
+            })
+            .collect()
+    } else {
         get_split_keys_from_value_list(eligibility.table_id, eligibility.index_id, &boundary_rows)
-            .map_err(|error| format!("failed to build auto presplit keys: {error:?}"))?;
+            .map_err(|error| format!("failed to build auto presplit keys: {error:?}"))?
+    };
     split_keys.retain(|key| !key.is_empty());
     split_keys.sort();
     split_keys.dedup();
@@ -226,17 +271,17 @@ pub fn plan_auto_pre_split(
     })
 }
 
-fn weighted(value: Datum, count: u64) -> WeightedValue {
-    let encoded = encode_comparison_value(&value);
-    WeightedValue {
+fn weighted(value: Datum, count: u64, location: &Location) -> Result<WeightedValue, String> {
+    let encoded = encode_comparison_value(&value, location)?;
+    Ok(WeightedValue {
         value,
         encoded,
         count,
-    }
+    })
 }
 
-fn encode_comparison_value(value: &Datum) -> Vec<u8> {
-    match value {
+fn encode_comparison_value(value: &Datum, location: &Location) -> Result<Vec<u8>, String> {
+    Ok(match value {
         Datum::Null => vec![0],
         Datum::Int(value) => {
             let mut encoded = vec![1];
@@ -258,17 +303,29 @@ fn encode_comparison_value(value: &Datum) -> Vec<u8> {
             encoded.extend_from_slice(value.as_bytes());
             encoded
         }
-    }
+        Datum::MysqlTime(value) => {
+            let mut value = *value;
+            if value.Type() == TypeTimestamp && !value.IsZero() {
+                let wall_time = value.GoTime(time::UTC).map_err(|error| error.to_string())?;
+                let utc = location
+                    .local_datetime_to_utc(wall_time.naive_utc())
+                    .map_err(|error| error.to_string())?;
+                value.SetCoreTime(FromGoTime(utc.with_timezone(&time::UTC)));
+            }
+            EncodeKey(time::UTC, Vec::new(), vec![NewTimeDatum(value)])
+                .map_err(|error| error.to_string())?
+        }
+    })
 }
 
 fn sample_boundaries(
     values: &[WeightedValue],
     total_count: u64,
     boundary_ratio_step: f64,
-) -> Vec<Vec<Datum>> {
+) -> Vec<&WeightedValue> {
     let mut next_threshold_index = 1_usize;
     let mut cumulative = 0_u64;
-    let mut rows = Vec::new();
+    let mut boundaries = Vec::new();
     for value in values {
         cumulative = cumulative.saturating_add(value.count);
         let next_threshold = next_threshold_index as f64 * boundary_ratio_step;
@@ -279,11 +336,11 @@ fn sample_boundaries(
         if cumulative_ratio < next_threshold {
             continue;
         }
-        rows.push(vec![value.value.clone()]);
+        boundaries.push(value);
         let crossed = (cumulative_ratio / boundary_ratio_step).floor() as usize;
         next_threshold_index = (next_threshold_index + 1).max(crossed + 1);
     }
-    rows
+    boundaries
 }
 
 /// Manual options always take precedence when both fields appear in decoded
