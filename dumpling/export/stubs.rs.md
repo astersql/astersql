@@ -18,6 +18,8 @@ MysqlConfig 保存连接参数，TLS 与 AllowFallbackToPlaintext 承载 MySQL T
 
 Config::GetDriverConfig 创建 MysqlConfig；现有 openDB 忽略配置返回 DB::new。真实 TLS 升级入口在 config.rs 的 MysqlTLSConfig::connect。
 
+`Conn::exec_before` 为自动一致性探测接收父取消状态和独立期限。独立测试通过 SQL 文本登记一次响应延迟，并从同一连接的执行日志核对探测和清理顺序。
+
 ## 数据与状态
 
 MysqlConfig 持有可克隆策略和连接字段；其他替身通过共享锁、原子计数和内存集合保存状态。

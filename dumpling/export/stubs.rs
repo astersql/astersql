@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 // 统一错误类型，兼容 Go errors + MySQL driver 错误包装。
@@ -474,6 +474,8 @@ pub struct Conn {
     pub row_responses: Arc<Mutex<HashMap<String, std::collections::VecDeque<Rows>>>>,
     #[cfg(test)]
     pub activity: Arc<Mutex<Vec<(u64, String)>>>,
+    #[cfg(test)]
+    exec_delays: Arc<Mutex<HashMap<String, Duration>>>,
 }
 // 脚本化 Query/Exec/Ping：exact 优先再模糊匹配 SQL。
 impl Conn {
@@ -568,13 +570,67 @@ impl Conn {
     }
     // 执行 Exec：记入 exec_log，支持失败注入。
     pub fn ExecContext(&self, query: &str) -> Result<SqlResult> {
+        self.exec(query, |delay| {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn exec_before(
+        &self,
+        tctx: &astersql_dumpling_context::Context,
+        query: &str,
+        deadline: Instant,
+    ) -> Result<SqlResult> {
+        let check = |now| {
+            if tctx.Done() {
+                Err(errors_new("context canceled"))
+            } else if now >= deadline {
+                Err(errors_new("context deadline exceeded"))
+            } else {
+                Ok(())
+            }
+        };
+        check(Instant::now())?;
+        self.exec(query, |delay| {
+            let now = Instant::now();
+            let wake_at = now.checked_add(delay).unwrap_or(deadline).min(deadline);
+            loop {
+                let now = Instant::now();
+                check(now)?;
+                if now >= wake_at {
+                    return Ok(());
+                }
+                // This context exposes a cancellation flag, so recheck it while waiting.
+                std::thread::sleep((wake_at - now).min(Duration::from_millis(10)));
+            }
+        })
+    }
+
+    fn exec(
+        &self,
+        query: &str,
+        wait_for_response: impl FnOnce(Duration) -> Result<()>,
+    ) -> Result<SqlResult> {
         #[cfg(test)]
         self.activity.lock().unwrap().push((self.id, query.into()));
         self.exec_log.lock().unwrap().push(query.to_string());
-        if let Some(err) = self.take_fail() {
-            return Err(err);
-        }
-        Ok(SqlResult::default())
+        let result = self
+            .take_fail()
+            .map_or_else(|| Ok(SqlResult::default()), Err);
+        #[cfg(test)]
+        let delay = self
+            .exec_delays
+            .lock()
+            .unwrap()
+            .remove(query)
+            .unwrap_or_default();
+        #[cfg(not(test))]
+        let delay = Duration::ZERO;
+        wait_for_response(delay)?;
+        result
     }
     // Ping：检查 ping_err 与 closed 状态。
     pub fn PingContext(&self) -> Result<()> {
@@ -612,6 +668,8 @@ pub struct DB {
     pub query_row: Arc<Mutex<HashMap<String, Option<i64>>>>,
     #[cfg(test)]
     pub activity: Arc<Mutex<Vec<(u64, String)>>>,
+    #[cfg(test)]
+    exec_delays: Arc<Mutex<HashMap<String, Duration>>>,
 }
 // 分配 Conn、共享 seed 数据、Query 快捷路径。
 // 分配 Conn、共享 seed 数据、Query 快捷路径。
@@ -638,6 +696,10 @@ impl DB {
             .unwrap()
             .insert(query.to_string(), val);
     }
+    #[cfg(test)]
+    pub(crate) fn delay_next_exec(&self, query: &str, delay: Duration) {
+        self.exec_delays.lock().unwrap().insert(query.into(), delay);
+    }
     // 派生新 Conn：共享脚本数据，独立 exec_log/ping_err。
     pub fn Conn(&self) -> Result<Conn> {
         if self.closed.load(Ordering::SeqCst) {
@@ -656,6 +718,8 @@ impl DB {
             row_responses: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             activity: self.activity.clone(),
+            #[cfg(test)]
+            exec_delays: self.exec_delays.clone(),
         })
     }
     pub fn Close(&self) -> Result<()> {

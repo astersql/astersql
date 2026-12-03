@@ -35,7 +35,7 @@ SQL 来源负责一致性控制与元数据连接；服务来源使用外部服�
 
 ## 执行流程
 
-1. `NewDumper` 校验配置并初始化日志和存储。服务模式跳过 SQL 连接、PD 和一致性初始化。
+1. `NewDumper` 校验配置并初始化日志和存储。SQL 来源在探测服务端类型后解析 `auto`。MySQL 和 MariaDB 取得独立连接，并为 `FLUSH TABLES WITH READ LOCK` 启动单独的 5 秒期限。探测成功选择 `flush`，超时或执行错误选择 `lock`，由后续一致性控制器执行 `LOCK TABLES`。服务模式跳过 SQL 连接、PD 和一致性初始化。
 2. `Dumper::Dump` 建立进度守卫和子上下文，按配置选择来源。
 3. SQL 来源建立锁与元数据连接，初始化每个 writer 的读取连接，然后按事务一致性配置释放锁并准备列投影。服务来源先校验快照元数据和投影，再建立无 SQL 连接的 writer。
 4. 生产者向任务通道写入导出任务。writer 失败时取消子上下文；生产失败时取消所有 writer。统一回收连接和任务后才返回。
@@ -79,6 +79,7 @@ SQL 来源负责一致性控制与元数据连接；服务来源使用外部服�
 元数据成功路径显式调用 `rows.Close()?`；Next/Scan 提前失败不会执行这条显式 Close，不能将其描述为所有路径都显式释放。初始化 `runSteps` 失败通过 `?` 返回，未在此处增加统一的 `Dumper::Close` 回滚；正常会话仍由 Close 依次取消、停 HTTP、关 PD、关 DB、注销指标。
 
 - 构造前配置校验、初始化步骤、表清单、column projection、任务生产和 writer 处理使用 `Result` 与 `?` 快速失败。
+- 自动一致性探测取连接失败时返回初始化错误。只有取连接成功后的 FTWRL 执行错误会记录 warning 并降级。
 - `Dump` 在 `db` 或 `ext_storage` 未初始化时分别返回 `db not open`、`no storage`，而不是 panic；但 `detectServerInfo` 对 `d.db` 使用 `unwrap`，其安全性依赖 `runSteps` 中 `openSQLDB` 固定先执行这一不变量。
 - 全局元数据读取失败、HTTP 非非法地址的启动失败、TiDB 隐式 row ID 探测失败和 consistency teardown 失败属于降级/最佳努力路径；其中前两者与 teardown 会记录 warning，row ID 探测失败只退化成 `false`。
 - `dumpSQL` 忽略 channel send 的错误，而普通任务发送会返回 `task channel closed`。若未来让消费者并发启动或提前退出，应统一该错误语义。
@@ -92,6 +93,8 @@ SQL 来源负责一致性控制与元数据连接；服务来源使用外部服�
 
 `Dumper` 创建一个统一取消域。`Close` 先调用 cancel，再停止 HTTP、关闭 PD client、关闭 DB，最后注销 metrics；各 `Option::take` 让重复 `Close` 不会重复操作已取走的句柄。CLI 即使 `Dump` 失败也会调用 `Close`。
 
+自动一致性探测的期限只覆盖 FTWRL。探测结束后仍在同一连接尝试 `UNLOCK TABLES`，然后关闭该连接。
+
 GC 保护函数本身是阻塞循环，预期由调用方放入后台线程/任务；`dump_test.rs` 用 `thread::spawn` 验证这一用法。循环在更新重试和等待周期中都频繁检查 `tctx.Done()`，取消后先执行删除 safepoint/barrier 的 cleanup，再退出。唯一 ID 由前缀和当前纳秒时间组成，避免多个导出会话覆盖同一保护记录。
 
 任务通道虽然是 MPSC，但当前 `Dump` 先同步调用 `dumpDatabases`，待 producer 返回后才进入 `rx.recv()` 消费。标准库 channel 是无界的，因此不会在生产阶段阻塞；代价是大量任务可全部驻留内存。writer 也只有一个，和 Go 的 `conf.Threads` 个 writer + errgroup 并发模型不同。
@@ -103,7 +106,7 @@ GC 保护函数本身是阻塞循环，预期由调用方放入后台线程/任�
 已确认的主要差异如下：
 
 - Rust `NewDumper` 已串联 keyspace 元数据解析与 `tidbSetPDClientForGC`，但尚未接入 Go 的 `tidbGetSnapshot`、`tidbStartGCSavepointUpdateService`。Rust PD 选择没有 Go 的最低版本守卫和 classical 集群 PD 发现，`stubs.rs::PdClient::new_keyspace` 仅保存 endpoints/API context，不建立真实 PD 连接。
-- Go 的 `resolveAutoConsistency` 会实际探测 MySQL `FLUSH TABLE WITH READ LOCK` 权限并回退为 lock；Rust 仅按 server type 改字符串。
+- 自动一致性探测和回退顺序对应 Go `fb788661ec1935b5417f8e7e03f4343740fb7e27`。Rust 的行为测试通过脚本化 SQL 连接验证期限、解锁和后续锁表。当前 `openDB` 返回内存 DB，真实 MySQL 和 MariaDB 的连接、执行及取消有待接入驱动。
 - Go `validateResolveAutoConsistency` 只检查 snapshot 参数与 consistency 的组合；Rust还直接拒绝非 TiDB 的 snapshot consistency。
 - Go `prepareTableListToDump` 针对 TiDB、sequence 能力和显式表分别选择/更新元数据；Rust 使用较简单的 consistency 选择，并在 `SpecifiedTables` 分支只过滤既有表。
 - Go `Dump` 初始化列类型集合、严格 collation 映射、连接重建、位置重记、多 writer、并发/分块表扫描和 summary；Rust 当前走一个无界 channel、一个 writer、整表单 chunk。Rust 的 `adjustDatabaseCollation`/`adjustTableCollation` 仍是 no-op。

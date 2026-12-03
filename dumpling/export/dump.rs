@@ -647,8 +647,42 @@ pub fn resolveAutoConsistency(d: &mut Dumper) -> Result<()> {
         }
         _ => ConsistencyTypeNone.to_string(),
     };
+    let result = if conf.Consistency == ConsistencyTypeFlush {
+        probe_flush_consistency(d).map(|mode| conf.Consistency = mode.to_string())
+    } else {
+        Ok(())
+    };
     d.conf = Arc::new(conf);
-    Ok(())
+    result
+}
+
+fn probe_flush_consistency(d: &Dumper) -> Result<&'static str> {
+    let conn = d
+        .db
+        .as_ref()
+        .filter(|_| !d.tctx.Done())
+        .and_then(|db| db.Conn().ok())
+        .ok_or_else(|| errors_new("failed to get connection from db pool after 5 seconds"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mode = match conn.exec_before(&d.tctx, FLUSH_TABLES_WITH_READ_LOCK_SQL, deadline) {
+        Ok(_) => ConsistencyTypeFlush,
+        Err(err) => {
+            d.L().Warn(
+                "error when use FLUSH TABLE WITH READ LOCK, fallback to LOCK TABLES",
+                [Field::string(
+                    "error",
+                    format!("sql: {FLUSH_TABLES_WITH_READ_LOCK_SQL}: {err}"),
+                )],
+            );
+            ConsistencyTypeLock
+        }
+    };
+    if !d.tctx.Done() {
+        let _ = UnlockTables(&conn);
+    }
+    let _ = conn.Close();
+    Ok(mode)
 }
 
 pub fn validateResolveAutoConsistency(d: &mut Dumper) -> Result<()> {

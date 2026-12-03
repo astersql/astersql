@@ -709,10 +709,12 @@ pub fn buildLockTablesSQL(
     }
 }
 
+const FLUSH_TABLES_WITH_READ_LOCK_SQL: &str = "FLUSH TABLES WITH READ LOCK";
+
 /// 全局读锁 FLUSH TABLES WITH READ LOCK。
 pub fn FlushTableWithReadLock(_tctx: &tcontext::Context, db: &Conn) -> Result<()> {
     // 带 context 的执行。
-    db.ExecContext("FLUSH TABLES WITH READ LOCK")?;
+    db.ExecContext(FLUSH_TABLES_WITH_READ_LOCK_SQL)?;
     Ok(())
 }
 

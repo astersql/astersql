@@ -499,6 +499,85 @@ fn test_resolve_auto_consistency_unknown_server_uses_none() {
 }
 
 #[test]
+fn TestResolveAutoConsistencyFallback() {
+    const FTWRL: &str = "FLUSH TABLES WITH READ LOCK";
+    let mut conf = default_config_for_test();
+    conf.Consistency = ConsistencyTypeAuto.into();
+    conf.ServerInfo.ServerType = ServerType::ServerTypeMySQL;
+    conf.Tables.AppendTables("db", &["t".into()], &[1]);
+    let mut d = make_dumper(conf);
+    let db = d.db.as_ref().unwrap().clone();
+    let response_delay = Duration::from_secs(6);
+    db.delay_next_exec(FTWRL, response_delay);
+
+    let start = std::time::Instant::now();
+    resolveAutoConsistency(&mut d).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(d.conf.Consistency, ConsistencyTypeLock);
+    assert!(
+        elapsed >= Duration::from_secs(5) && elapsed < response_delay,
+        "{elapsed:?}"
+    );
+    assert!(!d.tctx.Done());
+    assert_eq!(
+        *db.activity.lock().unwrap(),
+        [(1, FTWRL.to_string()), (1, "UNLOCK TABLES".to_string())]
+    );
+
+    let mut controller = NewConsistencyController(&d.conf, &db).unwrap();
+    controller.Setup(&d.tctx).unwrap();
+    controller.TearDown().unwrap();
+    assert_eq!(
+        &db.activity.lock().unwrap()[2..],
+        [
+            (2, "LOCK TABLES `db`.`t` READ".to_string()),
+            (2, "UNLOCK TABLES".to_string())
+        ]
+    );
+}
+
+#[test]
+fn test_resolve_auto_consistency_probe_error_uses_lock() {
+    let mut conf = default_config_for_test();
+    conf.Consistency = ConsistencyTypeAuto.into();
+    conf.ServerInfo.ServerType = ServerType::ServerTypeMariaDB;
+    let mut d = make_dumper(conf);
+    let db = d.db.as_ref().unwrap().clone();
+    db.fail_queue
+        .lock()
+        .unwrap()
+        .push_back(errors_new("FTWRL denied"));
+
+    resolveAutoConsistency(&mut d).unwrap();
+    assert_eq!(d.conf.Consistency, ConsistencyTypeLock);
+    assert_eq!(
+        *db.activity.lock().unwrap(),
+        [
+            (1, "FLUSH TABLES WITH READ LOCK".to_string()),
+            (1, "UNLOCK TABLES".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn test_resolve_auto_consistency_connection_error_is_fatal() {
+    let mut conf = default_config_for_test();
+    conf.Consistency = ConsistencyTypeAuto.into();
+    conf.ServerInfo.ServerType = ServerType::ServerTypeMySQL;
+    let mut d = make_dumper(conf);
+    let db = d.db.as_ref().unwrap().clone();
+    db.Close().unwrap();
+
+    let err = resolveAutoConsistency(&mut d).unwrap_err();
+    assert_eq!(
+        err.msg,
+        "failed to get connection from db pool after 5 seconds"
+    );
+    assert_eq!(d.conf.Consistency, ConsistencyTypeFlush);
+    assert!(db.activity.lock().unwrap().is_empty());
+}
+
+#[test]
 fn test_adjust_database_collation() {
     // 当前最小实现下，宽松模式不改写数据库级 CREATE SQL。
     let tctx = tcontext::Background().WithLogger(app_logger());

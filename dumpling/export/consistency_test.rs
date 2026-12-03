@@ -185,14 +185,22 @@ fn test_resolve_auto_consistency() {
     assert_eq!(d.conf.Consistency, ConsistencyTypeSnapshot);
     // TiDB 优先选择 snapshot，是因为它能提供更自然的一致性视图。
 
-    // 同一个 dumper 换成 MySQL 后，应回落到 flush。
+    // 同一个 dumper 换成 MySQL 后，在探测成功时使用 flush。
     let mut conf = (*d.conf).clone_for_mutate();
     conf.Consistency = ConsistencyTypeAuto.to_string();
     conf.ServerInfo.ServerType = ServerType::ServerTypeMySQL;
     d.conf = std::sync::Arc::new(conf);
+    let db = DB::new();
+    d.db = Some(db.clone());
     resolveAutoConsistency(&mut d).unwrap();
-    // MySQL 没有 TiDB 的快照读能力，因此 auto 最终落到 flush。
     assert_eq!(d.conf.Consistency, ConsistencyTypeFlush);
+    assert_eq!(
+        *db.activity.lock().unwrap(),
+        [
+            (1, "FLUSH TABLES WITH READ LOCK".to_string()),
+            (1, "UNLOCK TABLES".to_string()),
+        ]
+    );
 }
 
 #[test]

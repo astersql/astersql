@@ -45,7 +45,7 @@
 - `CheckTiDBEnableTableLock`：与 Go `getTiDBConfig` 一样查询 `SELECT @@tidb_config;`，解析当前连接的 JSON 配置 `enable-table-lock` 布尔值；字段缺失或 null 时为 false，查询失败、无行和非法配置返回错误。`SHOW CONFIG` 读取集群配置，不能用其首行代替当前服务器配置。独立控制器回归同时断言查询日志和锁 SQL。
 
 - `SetCharset`/`RestoreCharset`：向字符串写入保存、切换和恢复会话 charset/collation 的 SQL。
-- `buildLockTablesSQL`、`FlushTableWithReadLock`、`UnlockTables`：只锁未被 block-list 排除的基表；空集合返回空字符串，执行函数把驱动错误原样向上传播。
+- `buildLockTablesSQL` 只选择未被 block-list 排除的基表，空集合返回空字符串。`FlushTableWithReadLock` 与 `UnlockTables` 把执行错误向上传播。显式 `flush` 和构造阶段的限时探测共用 `FLUSH_TABLES_WITH_READ_LOCK_SQL`。
 - `ShowMasterStatus`：MySQL 8.4 及以后改用 `SHOW BINARY LOG STATUS`，其他情况使用 `SHOW MASTER STATUS`。
 - `createConnWithConsistency`：取得连接；要求 repeatable-read 时尝试设置隔离级别并启动一致性快照，但当前实现刻意忽略这两个 `ExecContext` 的错误。
 - `parseSnapshotToTSO`：数字快照直接返回；时间字符串经 `unix_timestamp` 转换为 `(seconds << 18) * 1000`。
