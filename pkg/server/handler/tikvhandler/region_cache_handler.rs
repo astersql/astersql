@@ -154,16 +154,21 @@ pub(crate) fn serve_region_cache(
     let mut result = CacheResult::default();
     result.state.ready = true;
     for store in stores {
-        let item = match reset.then(|| store.refresh.reset_cache_refresh(store_id)) {
-            Some(Err(error)) => CacheState {
+        let status = if reset {
+            store.refresh.reset_cache_refresh(store_id)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| match action {
+            RegionCacheAction::Status => store.refresh.cache_status(store_id),
+            RegionCacheAction::Refresh => store.refresh.start_cache_refresh(store_id),
+        });
+        let item = match status {
+            Err(error) => CacheState {
                 errors: vec![error],
                 ..CacheState::default()
             },
-            _ => {
-                let status = match action {
-                    RegionCacheAction::Status => store.refresh.cache_status(store_id),
-                    RegionCacheAction::Refresh => store.refresh.start_cache_refresh(store_id),
-                };
+            Ok(status) => {
                 let ready = match action {
                     RegionCacheAction::Status => {
                         status.matched == 0 && status.failed == 0 && !status.in_progress

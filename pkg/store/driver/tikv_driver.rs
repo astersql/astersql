@@ -288,9 +288,9 @@ pub struct StoreCacheStatus {
 
 /// Optional capability of a Store's routing cache, scoped to the Store's lifetime.
 pub trait StoreCacheRefresh: Send + Sync {
-    fn cache_status(&self, store_id: u64) -> StoreCacheStatus;
+    fn cache_status(&self, store_id: u64) -> Result<StoreCacheStatus, String>;
     /// Start or reuse a background refresh and return its startup snapshot.
-    fn start_cache_refresh(&self, store_id: u64) -> StoreCacheStatus;
+    fn start_cache_refresh(&self, store_id: u64) -> Result<StoreCacheStatus, String>;
     /// Drop an idle refresh and its unresolved failures, or report a busy job.
     fn reset_cache_refresh(&self, store_id: u64) -> Result<(), String>;
 }
@@ -339,6 +339,44 @@ struct OfficialBackend {
     pd_addrs: Vec<String>,
 }
 
+impl From<tikv_client::StoreCacheStatus> for StoreCacheStatus {
+    fn from(status: tikv_client::StoreCacheStatus) -> Self {
+        Self {
+            matched: status.matched,
+            failed: status.failed,
+            ready: status.ready,
+            in_progress: status.in_progress,
+            observed_at: status.observed_at,
+        }
+    }
+}
+
+impl StoreCacheRefresh for RwLock<ClientRuntime> {
+    fn cache_status(&self, store_id: u64) -> Result<StoreCacheStatus, String> {
+        self.read()
+            .map_err(|error| error.to_string())?
+            .call_client(|client| async move { client.store_cache_status(store_id).await })
+            .map(StoreCacheStatus::from)
+            .map_err(|error| error.to_string())
+    }
+
+    fn start_cache_refresh(&self, store_id: u64) -> Result<StoreCacheStatus, String> {
+        self.read()
+            .map_err(|error| error.to_string())?
+            .call_client(|client| async move { client.start_store_cache_refresh(store_id).await })
+            .map(StoreCacheStatus::from)
+            .map_err(|error| error.to_string())
+    }
+
+    fn reset_cache_refresh(&self, store_id: u64) -> Result<(), String> {
+        self.read()
+            .map_err(|error| error.to_string())?
+            .call_client(|client| async move { client.reset_store_cache_refresh(store_id).await })
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// 把标准 Coprocessor 的 protobuf-neutral 锁交回同一个官方事务客户端。
 struct OfficialTransactionLockResolver {
     runtime: Arc<RwLock<ClientRuntime>>,
@@ -368,6 +406,10 @@ impl fmt::Debug for OfficialBackend {
 }
 
 impl DriverBackend for OfficialBackend {
+    fn region_cache_refresh(&self) -> Option<Arc<dyn StoreCacheRefresh>> {
+        Some(self.runtime.clone())
+    }
+
     fn lock_waits(&self) -> Vec<Result<Vec<WaitForEntry>, DriverError>> {
         vec![
             self.runtime
@@ -383,12 +425,16 @@ impl DriverBackend for OfficialBackend {
 
     fn open_pd(
         &self,
-        addrs: &[String],
+        _addrs: &[String],
         _keyspace: &str,
         _security: &Security,
         _options: &PdClientOptions,
     ) -> Result<u64, DriverError> {
-        Ok(stable_cluster_identity(addrs))
+        self.runtime
+            .read()
+            .map_err(|error| DriverError::Backend(error.to_string()))?
+            .call_client(|client| async move { client.cluster_id().await })
+            .map_err(|error| DriverError::Backend(error.to_string()))
     }
 
     fn new_safe_point_kv(

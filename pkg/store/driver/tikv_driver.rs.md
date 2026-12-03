@@ -21,9 +21,9 @@
 - `ParsedPath` / `parse_path`：保留逗号分隔的多个 PD authority；识别 `disableGC`、`keyspaceName` 及兼容别名 `keyspace`，忽略未知 query 参数。
 - `PdClientOptions` / `TiKVDriver::pdClientOptions`：汇总最大接收消息、keepalive、PD 超时、全局 forwarding 和指标标签。
 - `DriverBackend`：打开/关闭 PD、创建/关闭 safe-point、关闭 Store、取时间戳、查询锁等待的同步抽象。三个关闭方法有默认空实现或成功结果。
-- `OfficialBackend`：生产默认后端，持有共享 `Arc<RwLock<ClientRuntime>>`；时间戳、锁等待和关闭转给 `ClientRuntime`。其 `open_pd` 当前以 PD 地址的稳定 FNV-1a 哈希作为 cluster ID，`new_safe_point_kv` 当前构造合成的 safe-point ID，并未在这里创建真实 safe-point KV 客户端。
+- `OfficialBackend`：生产默认后端，持有共享 `Arc<RwLock<ClientRuntime>>`；时间戳、锁等待、RegionCache 操作和关闭转给 `ClientRuntime`。其 `open_pd` 复用真实 PD cluster ID，`new_safe_point_kv` 当前构造合成的 safe-point ID。
 - `OfficialTransactionLockResolver`：把 Coprocessor 遇到的锁交回同一个 `ClientRuntime::resolve_locks`，错误映射成 `BatchError::OtherResponse`。
-- `InMemoryBackend`：用于测试/显式注入的内存后端；cluster ID 同样来自稳定哈希，时间戳由 `Mutex<u64>` 单调递增。
+- `InMemoryBackend`：用于测试/显式注入的内存后端；cluster ID 来自地址列表的稳定哈希，时间戳由 `Mutex<u64>` 单调递增。
 - `DriverOption` 及 `WithSecurity`、`WithTiKVClientConfig`、`WithTxnLocalLatches`、`WithPDClientConfig`：消费一次的配置闭包。
 - `TiKVDriver`：打开 Store 的有状态驱动；`backend == None` 表示走生产 client-rust 路径，`with_backend` 用于替换资源边界。
 - `TikvStore` / `TikvStoreInner`：可克隆的共享句柄和受 `Mutex` 保护的实际状态。内部保存 uuid、TLS、GC/闩锁状态、cluster/keyspace、类型擦除选项、后端、可选 `ClientRuntime`、可选 Coprocessor Store 和惰性元数据快照。
@@ -55,9 +55,9 @@
 ## 数据与状态
 
 - `ListCachedStores` 在进程缓存锁内升级存活的弱引用，释放缓存锁后排除已关闭的 Store，并返回共享句柄的快照。现有 cluster/keyspace 缓存键同时避免重复枚举。
-- `TikvStore::region_cache_refresh` 将可选的 `StoreCacheRefresh` 能力交给 HTTP handler。它在 Store 锁内读取关闭状态和后端引用，释放锁后查询能力。能力负责提供状态计数、后台启动快照以及重置结果。当前锁定的 client-rust 没有对应 API，生产后端不提供该能力。
+- `TikvStore::region_cache_refresh` 将可选的 `StoreCacheRefresh` 能力交给 HTTP handler。它在 Store 锁内读取关闭状态和后端引用，释放锁后查询能力。生产后端通过共享事务客户端提供状态计数、后台启动快照和重置结果。
 - 全局配置、指标标签、ldflag 和 Store 缓存分别由独立的 `OnceLock` 初始化；前三者使用 `RwLock`，缓存使用 `Mutex<HashMap<String, Weak<_>>>`。
-- 缓存键是 cluster ID 与 keyspace 的组合，不直接包含 TLS 或 PD 地址文本。默认后端的 cluster ID 当前由地址列表稳定哈希产生，因此地址顺序变化会形成不同缓存键；相同地址和 keyspace 的配置差异不会形成不同键。
+- 缓存键是 cluster ID 与 keyspace 的组合，不直接包含 TLS 或 PD 地址文本。生产后端使用真实 cluster ID，同一集群的不同 PD 地址顺序复用同一个 keyspace Store。
 - 缓存只持有 `Weak<Mutex<TikvStoreInner>>`，不会独自延长 Store 生命周期；但本文件没有 `Drop` 自动关闭，调用者仍需显式 `Close` 来释放外部资源。
 - `TikvStore` 的克隆共享同一 `TikvStoreInner`，因此关闭、GC 标志、动态选项和元数据快照对所有克隆可见。
 - 动态选项以 `HashMap<String, Arc<dyn Any + Send + Sync>>` 保存；`GetOption<T>` 类型不匹配时返回 `None`，`SetOption(..., None)` 删除键。

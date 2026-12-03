@@ -170,16 +170,22 @@ impl Default for TestRegionCache {
 }
 
 impl astersql_store_driver::StoreCacheRefresh for TestRegionCache {
-    fn cache_status(&self, store_id: u64) -> astersql_store_driver::StoreCacheStatus {
+    fn cache_status(
+        &self,
+        store_id: u64,
+    ) -> Result<astersql_store_driver::StoreCacheStatus, String> {
         self.calls.lock().unwrap().push(("status", store_id));
-        *self.status.lock().unwrap()
+        Ok(*self.status.lock().unwrap())
     }
 
-    fn start_cache_refresh(&self, store_id: u64) -> astersql_store_driver::StoreCacheStatus {
+    fn start_cache_refresh(
+        &self,
+        store_id: u64,
+    ) -> Result<astersql_store_driver::StoreCacheStatus, String> {
         self.calls.lock().unwrap().push(("start", store_id));
         let mut status = self.status.lock().unwrap();
         status.in_progress = true;
-        *status
+        Ok(*status)
     }
 
     fn reset_cache_refresh(&self, store_id: u64) -> Result<(), String> {

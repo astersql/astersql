@@ -5,6 +5,7 @@
 //! `ClientRuntime` 在构造时建立唯一的 Tokio runtime 和 `TransactionClient`，
 //! 后续同步调用复用这两个对象；关闭后会释放客户端、停止 runtime，并拒绝新请求。
 
+use std::future::Future;
 use std::io;
 use std::time::Duration;
 
@@ -159,6 +160,17 @@ pub struct ClientRuntime {
 }
 
 impl ClientRuntime {
+    pub(crate) fn call_client<T, Fut>(
+        &self,
+        call: impl FnOnce(TransactionClient) -> Fut,
+    ) -> Result<T, ClientRuntimeError>
+    where
+        Fut: Future<Output = T>,
+    {
+        let client = self.transaction_client()?;
+        Ok(self.runtime()?.block_on(call(client)))
+    }
+
     /// Returns the keyspace ID resolved by the already initialized client.
     pub fn keyspace_id(&self) -> Option<u32> {
         self.client
@@ -259,6 +271,9 @@ impl ClientRuntime {
 
     /// 释放客户端并停止 Tokio runtime。重复关闭是幂等的。
     pub fn close(&mut self) -> Result<(), ClientRuntimeError> {
+        if let (Some(runtime), Some(client)) = (&self.runtime, &self.client) {
+            runtime.block_on(client.stop_store_cache_refreshes());
+        }
         self.timestamp_source.take();
         self.client.take();
         if let Some(runtime) = self.runtime.take() {

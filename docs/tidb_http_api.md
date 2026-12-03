@@ -1302,7 +1302,7 @@ Example response:
 
 ### Region cache status and refresh
 
-The Rust status server registers both routes on its regular status listener. With the currently pinned Rust TiKV client, the production store lacks the refresh capability. A valid request returns HTTP 501 until a compatible client provides it. The diagnostic-only listener does not register these routes.
+The Rust status server registers both routes on its regular status listener. The production TiKV driver uses the transaction client's local routing cache. HTTP 501 indicates that no in-process store provides this capability. The diagnostic-only listener omits both routes. The TTL fallback described below applies to clients with time-based region expiry.
 
 These APIs let an operator inspect and refresh TiDB's local region cache for one TiKV store after leader eviction, while the old TiKV is still online. They are registered on the status port for both classic and TiDB-X. `GET` reads local cache state and may drop unresolved failures whose original key range is fully covered by cached regions that have already left the store. `POST` starts a background refresh for every in-process store/keyspace and returns a snapshot taken when each task starts or is reused; it does not wait for probes to finish. Concurrent `POST`s for the same store share one in-flight job. Each background job uses its own store lifecycle context and independent 2-minute deadline. Callers should issue one `POST`, then poll `GET` until every relevant store reports `ready=true`.
 

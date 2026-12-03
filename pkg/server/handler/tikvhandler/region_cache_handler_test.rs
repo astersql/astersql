@@ -44,13 +44,13 @@ struct FakeRefreshResult {
 }
 
 impl StoreCacheRefresh for FakeCache {
-    fn cache_status(&self, store_id: u64) -> StoreCacheStatus {
+    fn cache_status(&self, store_id: u64) -> Result<StoreCacheStatus, String> {
         let mut state = self.state.lock().unwrap();
         state.calls.push(("status", store_id));
-        state.current
+        Ok(state.current)
     }
 
-    fn start_cache_refresh(&self, store_id: u64) -> StoreCacheStatus {
+    fn start_cache_refresh(&self, store_id: u64) -> Result<StoreCacheStatus, String> {
         if let Some(on_start) = &self.on_start {
             on_start();
         }
@@ -58,7 +58,7 @@ impl StoreCacheRefresh for FakeCache {
         state.calls.push(("start", store_id));
         let startup = state.startup.status;
         state.current = startup;
-        startup
+        Ok(startup)
     }
 
     fn reset_cache_refresh(&self, store_id: u64) -> Result<(), String> {

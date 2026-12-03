@@ -37,6 +37,90 @@ fn open_real_store(pd: &str) -> TikvStore {
         .expect("real PD/TiKV store must open")
 }
 
+#[test]
+#[ignore = "requires a dedicated three-store loopback PD/TiKV cluster"]
+fn real_tikv_region_cache_refresh_after_leader_transfer() {
+    use serde_json::{Value, json};
+
+    let pd =
+        std::env::var("ASTERSQL_REGION_CACHE_TEST_PD").expect("dedicated loopback PD required");
+    let address: std::net::SocketAddr = pd.parse().expect("numeric PD address");
+    assert!(address.ip().is_loopback(), "local test cluster required");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("PD HTTP client");
+    let key = b"region-cache-refresh".to_vec();
+    let encoded = astersql_util_codec::EncodeBytes(Vec::new(), &key);
+    let encoded_hex: String = encoded.iter().map(|byte| format!("{byte:02x}")).collect();
+    let region_url = format!("http://{pd}/pd/api/v1/region/key/{encoded_hex}?format=hex");
+    let region = || {
+        client
+            .get(&region_url)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let region_info = region();
+    let region_id = region_info["id"].as_u64().unwrap();
+    let old_store = region_info["leader"]["store_id"].as_u64().unwrap();
+    let new_store = region_info["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|peer| peer["store_id"].as_u64())
+        .find(|&store| store != old_store)
+        .expect("fixture needs a follower before transferring");
+
+    let store = open_real_store(&pd);
+    let snapshot = kv::Storage::GetSnapshot(
+        &store,
+        kv::Storage::CurrentVersion(&store, kv::GlobalTxnScope).unwrap(),
+    );
+    let missing = kv::Getter::Get(snapshot.as_ref(), &kv::Context::todo(), kv::Key(key), &[])
+        .expect_err("fixture key is unused");
+    assert!(kv::ErrNotExist.Equal(Some(&missing)));
+
+    let refresh = store
+        .region_cache_refresh()
+        .expect("production refresh capability");
+    assert_eq!(refresh.cache_status(old_store).unwrap().matched, 1);
+    client
+        .post(format!("http://{pd}/pd/api/v1/operators"))
+        .json(&json!({"name": "transfer-leader", "region_id": region_id, "to_store_id": new_store}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while region()["leader"]["store_id"].as_u64() != Some(new_store) {
+        assert!(
+            Instant::now() < deadline,
+            "PD did not report the transferred leader"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(refresh.cache_status(old_store).unwrap().matched, 1);
+    let start = refresh.start_cache_refresh(old_store).unwrap();
+    assert!(start.in_progress && !start.ready);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = refresh.cache_status(old_store).unwrap();
+        if !status.in_progress {
+            assert!(status.ready, "{status:?}");
+            assert_eq!((status.matched, status.failed), (0, 0));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(refresh.cache_status(new_store).unwrap().matched, 1);
+    store.Close().unwrap();
+}
+
 fn begin_pessimistic(store: &TikvStore) -> Box<dyn kv::Transaction> {
     let mut transaction = kv::Storage::Begin(store, &[]).expect("transaction must begin");
     transaction.SetOption(kv::Pessimistic, Some(Box::new(true)));

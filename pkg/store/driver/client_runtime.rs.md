@@ -41,6 +41,7 @@
 - `lock_waits` 在同一 runtime 上调用 `TransactionClient::get_lock_waits`，并逐字段转换为 crate 公开的 `WaitForEntry`。`OfficialBackend::lock_waits` 是其直接生产调用者（`tikv_driver.rs:346-357`）。
 - `resolve_locks` 把 `astersql_store_copr::TransactionLock` 逐字段转换为 `ProtoLockInfo`，其中当前输入模型没有承载的 `shared_lock_infos` 明确置空。随后以调用者 start TS 和无抖动退避策略调用官方客户端。退避参数为初始 2 ms、单次上限 3000 ms、17 次，源码说明总预算约 22 秒，用来对齐 Go `CopNextMaxBackoff` 的 20 秒量级。若返回的活锁列表非空，则返回数量化的 `LocksStillLive`，不把“仍有活锁”误报为成功。
 - `runtime` 与 `transaction_client` 先检查关闭状态。`kv_adapter.rs` 使用它们执行事务开始、快照读写和分页扫描；例如 `begin_transaction` 在共享 runtime 上 `block_on(client.begin_with_options(...))`，`ClientSnapshot::new` 则由同一客户端创建快照。
+- `call_client` 在同一 runtime 上执行 RegionCache 快照、刷新启动或重置，也用于读取连接时获得的 PD cluster ID。关闭顺序先取消并等待后台刷新，再释放客户端引用与 runtime。
 
 ### 关闭
 
