@@ -50,6 +50,7 @@ impl StubRuntime {
                 batch_insert: false,
                 weak_read_consistency: false,
                 snapshot_ts: 0,
+                txn_read_ts: 0,
                 select_limit: 0,
                 max_execution_time: 0,
                 memory_quota_query: 0,
@@ -311,4 +312,32 @@ fn batch_style_update_and_delete_cover_sharded_dml_visibility() {
     }
     tk.MustExec("analyze table t", Vec::new());
     assert_eq!(table_row_count(&domain, "test", "t"), 0);
+}
+
+#[test]
+fn TestNonTransactionalWithCheckConstraint() {
+    use astersql_testkit::mockstore::CreateMockStoreAndDomain;
+    use astersql_testkit::{Rows, TestKit};
+
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    tk.MustExec("use test", vec![]);
+    tk.MustExec("create table t(a int, b int, key(a))", vec![]);
+    tk.MustExec("set @@tidb_max_chunk_size=35", vec![]);
+    tk.MustExec("begin", vec![]);
+    tk.MustExec("set @a=@@tidb_current_ts", vec![]);
+    tk.MustExec("commit", vec![]);
+    for i in 0..100 {
+        tk.MustExec(&format!("insert into t values ({i}, {})", i * 2), vec![]);
+    }
+
+    tk.MustExec("set transaction read only as of timestamp @a", vec![]);
+    let pending_read_ts = tk.StaleReadStateForTest().pending_read_ts;
+    assert!(pending_read_ts.is_some_and(|ts| ts != 0));
+    tk.MustContainErrMsg("batch on a limit 10 update t set b = b + 100", "tx_read_ts");
+    assert_eq!(tk.StaleReadStateForTest().pending_read_ts, pending_read_ts);
+    tk.MustQuery("select count(*) from t", vec![])
+        .Check(Rows(&["0"]));
+    tk.MustQuery("select sum(b) from t", vec![])
+        .Check(Rows(&["9900"]));
 }

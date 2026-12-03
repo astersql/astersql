@@ -7,7 +7,7 @@
 ## 核心职责
 
 - 在 `HandleNonTransactionalDML` 中临时调整会话状态，执行预处理和约束校验，选择分片列，生成扫描 SQL，构建作业并执行或生成 dry-run 结果。
-- 用 `checkConstraint`、`checkConstraintWithShardColumn` 等函数拒绝事务内执行、传统 batch DML、弱一致读、快照读、带 `LIMIT`/`ORDER BY` 的语句、非 `INSERT ... SELECT` 的 insert，以及修改分片列的赋值。
+- 用 `checkConstraint`、`checkConstraintWithShardColumn` 等函数拒绝事务内执行、传统 batch DML、弱一致读、`tidb_snapshot`、待用的 `tx_read_ts`、带 `LIMIT`/`ORDER BY` 的语句、非 `INSERT ... SELECT` 的 insert，以及修改分片列的赋值。
 - 用 `selectShardColumn*` 从整数主键、单列聚簇主键、显式指定的公开可见索引首列或隐式 `_tidb_rowid` 中确定分片列；多表场景要求显式列具有完整的 schema/table/column 限定。
 - 用 `buildSelectSQL` 生成按“NULL 在前、随后按分片值排序”的扫描 SQL，再由 `buildShardJobs` 按批大小切分连续闭区间。相等的边界值不会跨作业拆开，所以 `jobSize` 可超过 `limit`。
 - 用 `runJobs` 串行处理作业；`doOneJob` 构造分片范围条件，与原始条件合取，恢复 DML SQL，并通过运行时执行。
@@ -27,7 +27,7 @@
 - `job`：一个 `[start, end]` 闭区间，包含 1-based `jobID`、估计行数、最终 SQL 和可选错误。名称与字段保留 Go 风格，因此模块启用了命名 lint 允许项。
 - `statementBuildInfo`：向单作业 SQL 构造传递语句、副本化的分片列元数据和原始条件。
 - `HandleNonTransactionalDML`：顶层编排入口。
-- `checkConstraint*`、`checkTableRef`、`checkReadClauses`：静态及会话约束层。
+- `checkConstraint*`、`check_pending_txn_read_ts`、`checkTableRef`、`checkReadClauses`：静态及会话约束层，待用时间戳检查也由 SQL 分发入口调用。
 - `buildSelectSQL`、`selectShardColumn*`、`collectTableSourcesInJoin`：表源收集、分片列选择及扫描语句生成层。
 - `buildShardJobs`、`appendNewJob`：有序值到作业区间的切分层。
 - `runJobs`、`doOneJob`、私有 `build_job_condition`：串行执行与 SQL 恢复层。
@@ -36,7 +36,7 @@
 ## 执行流程
 
 1. `HandleNonTransactionalDML` 保存 `read_staleness`、`bulk_dml_enabled`、`in_non_transactional_dml`，随后分别设置为 `0`、`false`、`true`。无论内部闭包如何返回，函数末尾都会恢复三项原值。
-2. 入口先调用运行时 `preprocess`，再由 `checkConstraint` 检查必须处于 autocommit 且不在显式事务中，并排除 batch DML、弱读、snapshot 以及不支持的 DML 形状；成功的 delete/update/insert-select 分别递增指标。
+2. 入口先调用运行时 `preprocess`，再由 `checkConstraint` 检查必须处于 autocommit 且不在显式事务中，并依次拒绝传统 batch DML、弱一致读、`tidb_snapshot` 和待用的 `tx_read_ts`。通过会话约束后才校验 DML 类型和形状并递增对应指标。
 3. `buildSelectSQL` 深度优先、先左后右地收集 join 树中的 `TableSource`，用最左表或显式全限定列确定目标表和分片列。它将无原始条件视为 `TRUE`，生成 `SELECT <shard> FROM <schema>.<table> WHERE <condition> ORDER BY IF(ISNULL(<shard>),0,1),<shard>`。
 4. `checkConstraintWithShardColumn` 检查 update 或 insert-select 的 on-duplicate 赋值。schema 比较允许省略当前数据库，单表 update 允许省略表名；命中分片列即拒绝。
 5. `DRY_RUN_QUERY` 在这一点直接返回扫描 SELECT，不挂内存跟踪器、不扫描数据，也不生成作业。
@@ -57,13 +57,15 @@
 
 会话状态有三层临时变更：入口级的 read staleness/bulk-DML/in-NT-DML 标志，扫描级的 select limit/max execution time，以及运行时拥有的内存跟踪器。恢复逻辑均在错误传播之前执行。指标在约束校验通过具体 DML 形状时递增，发生在表解析、分片列选择或实际执行之前，因此它表示通过基础语句约束的尝试，不等于成功执行次数。
 
+`SessionVars::txn_read_ts` 保存供下一条合适语句消费的一次性读时间戳，零表示未设置。拒绝批语句时只检查该值。SQL 分发从会话的 `pending_stale_read_ts` 读取同一状态，后续查询仍能使用它。
+
 ## 依赖与调用关系
 
 Rust 上游边界：
 
 - `pkg/session/lib.rs` 公开 `nontransactional` 模块，并在测试构建中挂载 `pkg/session/nontransactional_test.rs`。
-- RustCodeGraph 将 `pkg/session/nontransactional.rs` 标记为被测试和若干会话文件引用，但对 `nontransactional.rs::HandleNonTransactionalDML` 的 callers 查询没有给出可用生产调用边；仓库级精确搜索也只找到函数定义。
-- `NonTransactionalRuntime` 的仓库级实现只有两个测试桩，因此当前没有可证实的 Rust session adapter 把真实 parser AST、存储扫描和 DML executor 接到入口。
+- `runtime/dispatch.rs` 在接到 `NonTransactionalDMLStmt` 时调用 `check_pending_txn_read_ts`，直接校验会话中的一次性读时间戳。
+- `NonTransactionalRuntime` 的仓库级实现用于测试。完整批作业需要把真实 parser AST、存储扫描和 DML executor 接入 `HandleNonTransactionalDML`。
 
 模块内部主调用链为：
 
@@ -99,6 +101,8 @@ Go 生产调用链更完整：`pkg/server/driver_tidb.go:TiDBContext.ExecuteStmt
 
 Rust 用显式数据模型和 trait 取代 Go 的真实对象：Go 输入是 parser AST，借助 resolve context、InfoSchema 和 `table.Table` 获取表信息，通过 `sessionapi.Session.Execute/ExecuteStmt` 执行，并使用 session metrics、memory tracker、logutil、context 和 failpoint；Rust 输入是已经转换的 `DmlStatement`/`TableInfo`，副作用全部由 `NonTransactionalRuntime` 提供。这使算法可独立测试，但生产 adapter 尚未找到。
 
+Go 提交 `1fdec7a1737d692e610a051e8efdecd6a594fc25` 使用 `PeakTxnReadTS` 保留待用时间戳。Rust 对应检查只读取时间戳，在有待用时间戳时返回 `can't do non-transactional DML when tx_read_ts is set`。SQL 回归验证拒绝批更新后，第一次查询使用历史视图，第二次查询读取未被修改的当前行。
+
 可见差异与迁移限制包括：
 
 - Go 给 context 增加 `NTDML-<label>` statement label；Rust 模型没有 context/label。
@@ -109,7 +113,7 @@ Rust 用显式数据模型和 trait 取代 Go 的真实对象：Go 输入是 par
 - Go 通过 failpoint 覆盖 batch DML 错误和 max-execution-time 恢复；Rust 源码不含 failpoint，独立测试用 stub 验证局部契约。
 - Go 的错误预览按字节截取；Rust 按 Unicode 字符截取。Rust 在 detach tracker 失败时可返回错误，而 Go 的 `Detach` 没有返回值。
 
-对应 Rust 文件开头把大部分 Go 测试保存在 `_GO_DRAFT_ARCHIVE` 字符串中；真正可执行的 Rust 用例从文件后半开始，主要验证纯函数/桩逻辑，并用逐点 update/delete 模拟可见性，不能等同于完整 batch SQL 端到端覆盖。
+Rust 测试覆盖上述时间戳拒绝语义、分片辅助函数和逐点 update/delete 的可见性。完整批作业的 SQL 测试依赖生产执行适配器。
 
 ## 扩展指南
 

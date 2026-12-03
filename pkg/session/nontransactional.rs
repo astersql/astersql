@@ -402,6 +402,8 @@ pub struct SessionVars {
     pub batch_insert: bool,
     pub weak_read_consistency: bool,
     pub snapshot_ts: u64,
+    /// Pending timestamp for the next read, or zero when unset.
+    pub txn_read_ts: u64,
     pub select_limit: u64,
     pub max_execution_time: u64,
     pub memory_quota_query: i64,
@@ -611,7 +613,16 @@ pub fn checkUpdateShardColumn(
     Ok(())
 }
 
-/// 检查 auto-commit、batch-dml、弱一致读、快照等前置约束，并累计指标。
+pub(crate) fn check_pending_txn_read_ts(txn_read_ts: u64) -> Result<()> {
+    if txn_read_ts != 0 {
+        return Err(NonTransactionalError::new(
+            "can't do non-transactional DML when tx_read_ts is set",
+        ));
+    }
+    Ok(())
+}
+
+/// 检查 auto-commit、batch-dml、弱一致读、快照和待用读时间戳，并累计指标。
 pub fn checkConstraint(
     stmt: &NonTransactionalDMLStmt,
     runtime: &mut dyn NonTransactionalRuntime,
@@ -641,6 +652,7 @@ pub fn checkConstraint(
             "can't do non-transactional DML when tidb_snapshot is set",
         ));
     }
+    check_pending_txn_read_ts(vars.txn_read_ts)?;
 
     match &stmt.dml_stmt.kind {
         DmlKind::Delete => {

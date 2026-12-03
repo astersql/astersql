@@ -1658,6 +1658,16 @@ impl ConcreteSession {
                 .map_err(|error| session_error("schedule SQL shutdown", error))?;
             return Ok(None);
         }
+        if statement.as_any().is::<ast::NonTransactionalDMLStmt>() {
+            // Keep the pending read timestamp available for the next statement.
+            crate::nontransactional::check_pending_txn_read_ts(
+                self.state
+                    .borrow()
+                    .pending_stale_read_ts
+                    .unwrap_or_default(),
+            )
+            .map_err(|error| SessionError::new(error.message))?;
+        }
         if let Some(sql) = statement_sql {
             self.refresh_session_stale_read_ts(sql)?;
             self.record_replica_read_request(statement, sql);

@@ -100,6 +100,7 @@ RustCodeGraph 的文件节点报告 `dispatch.rs` 被 11 个文件使用，并�
 
 - SEM 下 restricted SQL 要求 `RESTRICTED_SQL_ADMIN`；NextGen 下特定系统库/表 DDL被拒绝。
 - stale transaction 和 pending snapshot 都禁止写入与 locking SELECT；EXPLAIN/EXPLAIN ANALYZE 对 DML 也有对应限制。
+- `BATCH` AST 通过 `nontransactional::check_pending_txn_read_ts` 校验待用的一次性读时间戳。拒绝时保留时间戳供后续查询使用，完整批作业执行仍需接入 `HandleNonTransactionalDML`。
 - 非临时表 DDL、资源组 DDL及用户/权限变更遵循相应隐式提交边界；本地临时表创建被排除在普通 DDL 隐式提交之外。
 - `EXPLAIN FORMAT=RU` 必须和 ANALYZE 一起使用；非 ANALYZE EXPLAIN 的受支持子句有显式类型限制。
 - `split_statement_sql` 只负责把原 SQL 配给已解析 AST，不代替 parser；`bind_parameters` 是测试/内部适配层字面量替换，不应作为通用 SQL 参数协议。

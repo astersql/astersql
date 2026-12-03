@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use crate::nontransactional::{
     ColumnInfo, Datum, DmlKind, DmlStatement, LogLevel, MetricKind, NonTransactionalDMLStmt,
     NonTransactionalError, NonTransactionalRuntime, Result, RuntimeRecordSet, SessionVars,
-    buildShardJobs,
+    buildShardJobs, checkConstraint,
 };
 
 struct ScanRuntime {
@@ -28,6 +28,7 @@ impl ScanRuntime {
                 batch_insert: false,
                 weak_read_consistency: false,
                 snapshot_ts: 0,
+                txn_read_ts: 0,
                 select_limit: 7,
                 max_execution_time: 11,
                 memory_quota_query: 0,
@@ -133,4 +134,33 @@ fn invalid_batch_size_is_checked_after_the_go_equivalent_scan() {
         error.message,
         "Non-transactional DML, batch size should be positive"
     );
+}
+
+#[test]
+fn test_check_constraint_commit_1fdec7a() {
+    let mut runtime = ScanRuntime::new();
+    let mut statement = statement_with_limit(10);
+    statement.dml_stmt.kind = DmlKind::Update {
+        assignments: Vec::new(),
+    };
+    runtime.vars.txn_read_ts = 42;
+    runtime.vars.snapshot_ts = 23;
+
+    let error = checkConstraint(&statement, &mut runtime).unwrap_err();
+    assert_eq!(
+        error.message,
+        "can't do non-transactional DML when tidb_snapshot is set"
+    );
+
+    runtime.vars.snapshot_ts = 0;
+    let error = checkConstraint(&statement, &mut runtime).unwrap_err();
+    assert_eq!(
+        error.message,
+        "can't do non-transactional DML when tx_read_ts is set"
+    );
+    assert_eq!(runtime.vars.txn_read_ts, 42);
+
+    runtime.vars.txn_read_ts = 0;
+    let error = checkConstraint(&statement, &mut runtime).unwrap_err();
+    assert_eq!(error.message, "table reference is nil");
 }
