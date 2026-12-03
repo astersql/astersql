@@ -1562,6 +1562,47 @@ impl ConcreteSession {
         if name == "count" && args.is_empty() {
             return Ok(Some(rows.len().to_string()));
         }
+        if self.sql_dialect() == ast::SqlDialect::MySQL
+            && matches!(name.as_str(), "sum" | "avg" | "min" | "max")
+            && let [argument] = args
+        {
+            let mut literal = argument;
+            while let ast::ExprKind::Parentheses(inner) = &literal.Kind {
+                literal = inner;
+            }
+            if let ast::ExprKind::Value(value) = &literal.Kind
+                && let ast::ValueDatum::BitLiteral(bytes) | ast::ValueDatum::HexLiteral(bytes) =
+                    &value.Datum
+            {
+                if rows.is_empty() {
+                    return Ok(None);
+                }
+                // The relational evaluator otherwise renders these literals as 0b/0x text.
+                if matches!(name.as_str(), "min" | "max") {
+                    let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+                    return Ok(Some(format!("{BINARY_RUNTIME_PREFIX}{hex}")));
+                }
+                let plan_context = self.AdapterPlanContext();
+                let context = plan_context.GetExprCtx();
+                let expr = astersql_planner_core::PlannerBuildSimpleExpr(context, literal, vec![])
+                    .map_err(|error| session_error("build binary aggregate literal", error))?;
+                let expr = astersql_expression::WrapWithCastAsReal(context, expr);
+                let (value, is_null) = expr
+                    .EvalReal(
+                        context.GetEvalCtx(),
+                        astersql_expression::chunk::Row::default(),
+                    )
+                    .map_err(|error| session_error("evaluate binary aggregate literal", error))?;
+                let count = if distinct { 1 } else { rows.len() };
+                let sum: f64 = std::iter::repeat_n(value, count).sum();
+                let result = if name == "avg" {
+                    sum / count as f64
+                } else {
+                    sum
+                };
+                return Ok((!is_null).then(|| result.to_string()));
+            }
+        }
         let mut values = Vec::new();
         for row in rows {
             let value = if let Some(argument) = args.first() {

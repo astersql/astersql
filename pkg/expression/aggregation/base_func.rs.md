@@ -32,6 +32,8 @@
 
 典型聚合规划链为：`NewAggFuncDesc`（`descriptor.rs`）调用 `newBaseFuncDesc` → 名称小写化 → `TypeInfer` 选择函数族分支 → 写入 `RetTp`，部分分支同时改写 `Args` → `AggFuncDesc` 再附加执行 Mode、DISTINCT、ORDER BY 与 GroupingID。窗口链由 `NewWindowFuncDesc`（`window_func.rs`）先校验偏移/桶数参数，再走相同基础构造，随后按窗口语义调整返回类型的可空 flag。
 
+`TypeInfer` 先根据原参数推断 `SUM` 和 `AVG` 的返回类型，再用 `WrapWithCastAsReal` 将二进制字面量折叠为数值常量。因此 TiKV 下推将 `b'101010'` 编码为 `Float64(42)`，将 `x'31'` 编码为 `Float64(49)`。`MIN`、`MAX` 和 `COUNT` 继续接收原字节，普通字符串继续走字符串输入路径。
+
 后续有三类消费路径：
 
 1. planner 构造窗口表达式后调用 `WrapCastForAggArgs`（`pkg/planner/core/logical_plan_builder_runtime.rs`），使参数类型符合描述符返回求值类型。
@@ -74,6 +76,8 @@ RustCodeGraph 的文件节点显示 `base_func.rs` 被 14 个文件引用；精�
 ## 与 Go 版本的对应关系
 
 Rust 保留了 Go 的结构字段、函数分派、类型宽度/精度规则、默认值表、cast 跳过规则和 planner-only 定位，并以 `Option<FieldType>` 对应 Go 的可空 `*FieldType`、以 `ExprBox` 对应接口表达式、以 `AggCastKind` 对应 Go 的局部 cast 函数变量。
+
+`SUM` 和 `AVG` 的字面量转换对应 Go 提交 `32a66e481bd4ca3bb101e6721e861f876eb3d76d` 中 `TypeInfer` 的末尾分支。Rust 复用表达式层的字面量判定和实数 cast。
 
 需要注意的现状差异：
 

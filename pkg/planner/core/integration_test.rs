@@ -5169,6 +5169,38 @@ fn port_1c0793ea57_in_list_pruning_and_seek_cost_cover_scan_variants() {
 }
 
 #[test]
+fn TestBinaryLiteralNumericAggregation() {
+    let sql = "select a,sum(b'101010'),avg(x'31') from t group by a order by a";
+    let (_, plan) = crate::main_test::build_logical_for_test(sql).unwrap();
+    let aggregate = std::iter::successors(Some(plan.as_ref()), |node| {
+        node.Children().first().map(Box::as_ref)
+    })
+    .find_map(|node| {
+        node.as_any()
+            .downcast_ref::<logicalop::LogicalAggregation>()
+    })
+    .expect("logical grouping aggregate");
+
+    for (name, expected) in [("sum", 42.0), ("avg", 49.0)] {
+        let descriptor = aggregate
+            .AggFuncs
+            .iter()
+            .find(|agg| agg.Name == name)
+            .unwrap();
+        let argument = descriptor.Args[0]
+            .as_any()
+            .downcast_ref::<expression::Constant>()
+            .unwrap();
+        assert_eq!(
+            argument.Value.Kind(),
+            expression::types::KindFloat64,
+            "{name}"
+        );
+        assert_eq!(argument.Value.GetFloat64(), expected, "{name}");
+    }
+}
+
+#[test]
 fn port_87ffb1fda6_nullable_join_reverse_sort_keeps_sort() {
     let context = integration_plan_context(&[kv_dependency::StoreType::TiKV], "tikv", false, false);
     let schema = integration_multi_info_schema(&["t"], false, Some(("idx_a", &["a"])), &[]);

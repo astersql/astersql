@@ -59,6 +59,8 @@ RustCodeGraph 的节点证据显示，`execute_relational_select` 定义于本�
 
 复杂查询在 `source.rs:2065` 递归执行，但表达式和结果封装仍回调本文件。标量子查询由 `execute_relational_subquery` 执行，超过一行报错；比较子查询、IN 和 EXISTS 明确传播空集与 NULL 的三值语义。相关子查询可由 `execute_insert_select_node_with_outer(..., Some(outer))` 取得外层行。
 
+MySQL 关系求值器从 AST 读取聚合参数中的 BIT/HEX 字面量。`SUM` 和 `AVG` 复用规划器的表达式构造和实数转换，在非空组内累计数值。`MIN` 和 `MAX` 以现有二进制载体返回字面量原始字节，供 `HEX` 等消费者读取。四种聚合遇到空组时均返回 NULL。
+
 `execute_insert_select` 验证目标和 SELECT 子树，核对显式目标列数，将每行按输出列顺序转成值表达式；二进制运行时编码转换成 hex literal，其余值使用 `utf8mb4_bin`。随后 `PlanInsert` 重新规划为普通 values INSERT，并调用 `execute_relational_insert(..., true, Some(&select_columns))`，因此不会在查询模块重复实现冲突与约束逻辑。
 
 ## 数据与状态

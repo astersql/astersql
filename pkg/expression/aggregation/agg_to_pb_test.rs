@@ -107,6 +107,52 @@ fn TestAggFunc2Pb() {
     }
 }
 
+#[test]
+fn TestNumericBinaryLiteralToPB() {
+    let context = exprstatic::NewExprContext(Vec::new());
+    let pushdown_context = pushdown_context();
+    let mut field_type = *types::NewFieldType(mysql::TypeVarString);
+    types::SetBinChsClnFlag(&mut field_type);
+    let bit_literal = types::NewBinaryLiteralFromUint(0b101010, 1);
+    assert_eq!(bit_literal, types::BinaryLiteral(vec![0x2a]));
+
+    for (value, numeric) in [
+        (types::BinaryLiteral(vec![b'1']), 49.0),
+        (bit_literal, 42.0),
+    ] {
+        let literal = expression::Constant::with_type(
+            types::NewBinaryLiteralDatum(value.clone()),
+            field_type.clone(),
+        );
+        for name in [
+            ast::AggFuncSum,
+            ast::AggFuncAvg,
+            ast::AggFuncMin,
+            ast::AggFuncCount,
+        ] {
+            let descriptor =
+                NewAggFuncDesc(&context, name, vec![Box::new(literal.clone())], false).unwrap();
+            let protobuf =
+                AggFuncToPBExpr(&pushdown_context, &descriptor, kv::StoreType::TiKV).unwrap();
+            let child = &protobuf.get_children()[0];
+            if matches!(name, ast::AggFuncSum | ast::AggFuncAvg) {
+                assert_eq!(child.get_tp(), tipb::ExprType::Float64, "{name}");
+                assert_eq!(child.get_val(), codec::EncodeFloat(Vec::new(), numeric));
+                let arg = descriptor.Args[0]
+                    .as_any()
+                    .downcast_ref::<expression::Constant>()
+                    .unwrap();
+                assert_eq!(arg.Value.GetFloat64(), numeric);
+            } else {
+                assert_eq!(child.get_tp(), tipb::ExprType::String, "{name}");
+                assert_eq!(child.get_val(), value.as_ref());
+            }
+            assert!(expression::IsBinaryLiteral(&literal));
+            assert_eq!(literal.Value.GetBinaryLiteral(), value);
+        }
+    }
+}
+
 /// 校验 SumInt 在 TiFlash 与 TiKV 上均可编码为 tipb::SumInt。
 #[test]
 fn TestAggFuncSumIntToPb() {

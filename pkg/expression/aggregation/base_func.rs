@@ -219,6 +219,12 @@ impl baseFuncDesc {
                 )));
             }
         }
+        if matches!(self.Name.as_str(), ast::AggFuncSum | ast::AggFuncAvg)
+            && expression::IsBinaryLiteral(self.Args[0].as_ref())
+        {
+            // Preserve the numeric value before pushdown encodes binary literals as strings.
+            self.Args[0] = expression::WrapWithCastAsReal(ctx, self.Args[0].clone());
+        }
         Ok(())
     }
 

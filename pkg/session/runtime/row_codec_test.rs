@@ -654,6 +654,50 @@ fn port_4150cef7a2_binary_expression_defaults_sql() {
 }
 
 #[test]
+fn TestBinaryLiteralNumericAggregation() {
+    use super::mview_refresh_test::query;
+    let fixture = super::normal_ddl_fixture::Fixture::new();
+    super::BootstrapCanonicalDomain(fixture.domain.clone()).unwrap();
+    super::EnableMockDDLForTest(&fixture.domain).unwrap();
+    let session = super::ConcreteSession::new(fixture.domain.clone());
+
+    query(&session, "use test");
+    query(&session, "create table bit_agg(a int)");
+    query(&session, "insert into bit_agg values(1),(1),(2)");
+    for (literal, expected) in [
+        ("b'101010'", [["1", "84", "42"], ["2", "42", "42"]]),
+        ("x'31'", [["1", "98", "49"], ["2", "49", "49"]]),
+    ] {
+        let sql =
+            format!("select a,sum({literal}),avg({literal}) from bit_agg group by a order by a");
+        assert_eq!(query(&session, &sql), expected.map(Vec::from), "{sql}");
+    }
+    let plain = query(
+        &session,
+        "select a,sum('1'),avg('1') from bit_agg group by a order by a",
+    );
+    let numeric_rows: Vec<Vec<f64>> = plain
+        .iter()
+        .map(|row| row.iter().map(|value| value.parse().unwrap()).collect())
+        .collect();
+    assert_eq!(numeric_rows, vec![vec![1.0, 2.0, 1.0], vec![2.0, 1.0, 1.0]]);
+    assert_eq!(
+        query(
+            &session,
+            "select hex(min(b'101010')),hex(max(b'101010')),count(b'101010') from bit_agg"
+        ),
+        vec![vec!["2A", "2A", "3"]]
+    );
+    assert_eq!(
+        query(
+            &session,
+            "select sum(b'101010'),avg(b'101010') from bit_agg where a=3"
+        ),
+        vec![vec!["<nil>", "<nil>"]]
+    );
+}
+
+#[test]
 fn port_87ffb1fda6_reverse_expression_sort_nullable_column() {
     use super::mview_refresh_test::query;
     let f = super::normal_ddl_fixture::Fixture::new();
