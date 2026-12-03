@@ -251,6 +251,7 @@ impl PessimisticRCTxnContextProvider {
     fn HandleAfterPessimisticLockError(&mut self, error: TxnError) -> StmtErrorAction {
         let retryable = match error.kind {
             TxnErrorKind::Deadlock { retryable: true } => {
+                self.base.LogRetryableDeadlock(&error);
                 if let Err(cancel_error) = self.base.CancelFairLockingIfNeeded() {
                     return StmtErrorAction::Error(cancel_error);
                 }

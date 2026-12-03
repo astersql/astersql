@@ -43,6 +43,7 @@
 // 记录回调、暴露 `SessionState`）驱动兄弟 `*_test.rs`，对齐 Go `txnAssert` 不变量。
 
 use crate::*;
+use astersql_util_logutil::log::{LogLevel, Logger};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -113,6 +114,7 @@ impl OracleClock {
 /// 伪造的 IsolationRuntime：内存版 Oracle+会话；时间戳严格按入队顺序发放。
 pub(crate) struct MockRuntime {
     pub(crate) session: SessionState,
+    pub(crate) logger: Logger,
     clock: OracleClock,
     pub(crate) captured: Rc<RefCell<Captured>>,
     fair_locking: bool,
@@ -128,6 +130,7 @@ impl MockRuntime {
         (
             Self {
                 session,
+                logger: Logger::memory(LogLevel::Info),
                 clock,
                 captured: captured.clone(),
                 fair_locking: false,
@@ -173,6 +176,10 @@ impl IsolationRuntime for MockRuntime {
 
     fn session_mut(&mut self) -> &mut SessionState {
         &mut self.session
+    }
+
+    fn logger(&self, _context: &RuntimeContext) -> Logger {
+        self.logger.clone()
     }
 
     fn latest_info_schema(&self) -> TxnInfoSchemaRef {

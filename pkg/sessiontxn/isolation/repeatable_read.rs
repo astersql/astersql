@@ -180,6 +180,7 @@ impl PessimisticRRTxnContextProvider {
                 return StmtErrorAction::Error(error);
             }
             TxnErrorKind::Deadlock { retryable: true } => {
+                self.base.LogRetryableDeadlock(&error);
                 // 可重试死锁：先取消公平加锁（fair locking）状态
                 if let Err(cancel_error) = self.base.CancelFairLockingIfNeeded() {
                     return StmtErrorAction::Error(cancel_error);

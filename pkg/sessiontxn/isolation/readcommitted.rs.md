@@ -65,7 +65,7 @@
 所有运行时/时间戳错误使用 `TxnError` 返回：基类初始化、激活、Prepare、Oracle Future 等错误以 `?` 原样传播；只有错误决策接口把错误编码为 `StmtErrorAction`。
 
 - `AfterQuery`：仅 `TxnErrorKind::WriteConflict` 且本语句 `stmt_rc_check_ts` 为真时返回 `RetryReady`；其他错误返回 `NoIdea`，留给上层决定。
-- `AfterPessimisticLock`：可重试死锁先取消公平锁；写冲突先比较已等待时间和超时阈值。达到阈值时转换为 `LockWaitTimeout`。可重试分支还必须成功执行 `RetryFairLockingIfNeeded`，否则返回该准备错误；非重试错误原样包装为 `Error`。
+- `AfterPessimisticLock`：可重试死锁先记录 `single statement deadlock, retry statement`，再取消公平锁。`lockKey` 按当前会话的 `tidb_redact_log` 输出为十六进制键、空字符串或带 `‹›` 标记的十六进制键。日志同时记录 `txn`、`lockTS` 和 `deadlockKeyHash`。写冲突先比较已等待时间和超时阈值，达到阈值时转换为 `LockWaitTimeout`。可重试分支还必须成功执行 `RetryFairLockingIfNeeded`，否则返回该准备错误。非重试错误原样包装为 `Error`。
 - 其他错误切入点交给基类。不过当前 Rust `StmtErrorHandlePoint` 的生产枚举只有查询后和悲观加锁后两类，因此源码中的 `_` 是面向未来扩展的回退。
 - `PlanSkipGetTSOFromPD` 对未知计划、空物理子树、BatchPointGet、Projection、Index/TableReader 和 `Other` 保守返回 false；Update/Delete 缺少子计划、Execute 缺少内层计划也返回 false。
 - snapshot 模式、stale read、首语句、无有效缓存和重试中都禁止计划复用优化，以免使用不符合语义的旧 ts。
@@ -80,7 +80,7 @@ Provider 的方法通过 `&mut self` 串行修改状态，本文件不创建线�
 
 表示层存在差异：Go 用 `oracle.Future`/`funcFuture` 统一表示 start-ts、常量和 Oracle；Rust 用 `StmtTimestampSource` 显式区分三种来源。Go 的 session、AST 和具体物理计划类型被 Rust 的 `IsolationRuntime`、`StatementInspection`、`PlanInspection` 抽象替代。Go 通过回调 `onTxnActiveFunc` 写缓存，Rust 由 `OnInitialize`/`ActivateTxn` 显式同步。Go 的错误返回是 `(action, error)`，Rust 将携带错误的情况表示为 `StmtErrorAction::Error(TxnError)`。
 
-当前 Rust 不是 Go 文件所有观测副作用的逐项复刻：Go 路径还记录 TSO 等待时长、递增 metrics/failpoint 计数并输出冲突日志；这些副作用在本 Rust 文件中没有对应调用。Go 的计划辅助直接匹配具体 planner 类型，Rust `PlanKind` 还显式支持 `Execute` 解包，同时对若干不可优化种类保守拒绝。行为边界由 `readcommitted_test.rs` 覆盖 Provider 状态机；Go `readcommitted_test.go` 中依赖真实 SQL 执行、failpoint、双会话并发和 testfork scope 注入的集成情形没有在该 Rust 单元文件中复刻，测试文件顶部已明确列为其 harness 范围外。
+单语句死锁重试日志对应 Go `handleAfterPessimisticLockError`，由共享的悲观事务基类格式化。`repeatable_read_test.rs` 中的 `TestPessimisticDeadlockLogRedaction` 同时覆盖 RC 和 RR 路径，检查三种会话模式、日志字段和重试动作。Go 特有的观测行为包括 TSO 等待时长、metrics/failpoint 计数和其它冲突日志。Go 的计划辅助直接匹配具体 planner 类型，Rust `PlanKind` 还显式支持 `Execute` 解包，同时对若干不可优化种类保守拒绝。`readcommitted_test.rs` 覆盖 RC Provider 状态机，文件顶部列出 Go 集成测试中的 SQL 执行、failpoint、双会话并发和 testfork scope 场景。
 
 ## 扩展指南
 

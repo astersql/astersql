@@ -20,6 +20,7 @@
 - `RuntimeContext`：随操作传递请求 ID 与取消标记；`OnInitialize`、`OnStmtStart`、重试和公平锁回调保存或转发它。
 - `TxnContextState`：事务级可变状态，包含 `start_ts`、`for_update_ts`、作用域、InfoSchema 版本、隔离级别、重试/历史/过期读及语句锁缓存标记。
 - `SessionState`：状态机所需的会话投影，涵盖 snapshot、自动提交、重试、RC check-ts、公平锁、pipelined DML、临时表、CDC、拦截器、提交协议和线性一致性配置；它不是完整的 Rust session 对象。
+- `TxnError::deadlock` 保存锁时间戳、原始锁键和死锁键哈希。`LogRetryableDeadlock` 将这些信息与事务起始时间戳交给当前语句的日志记录器。
 - `PlanInspection` / `StatementInspection`：计划和 AST 的最小只读适配 trait；本文件只声明接口，具体隔离 Provider 消费 `PlanKind` 或 `is_read_only`。
 - `TimestampFuture` / `ConstantFuture`：抽象异步 Oracle TS；常量实现用于 snapshot TS、已有事务 TS 或强制常量 TS。
 - `TxnInfoSchema` / `TxnInfoSchemaRef`：只暴露 schema 版本和是否已会话扩展。引用类型为单线程 `Rc<dyn TxnInfoSchema>`。
@@ -58,13 +59,15 @@
 
 上游入口是 [lib.rs](./lib.rs) 的 `TxnContextProvider for RegisteredTxnContextProvider`：公共 InfoSchema、作用域、提交选项直接转发给 `Base()`，初始化、TS、快照和激活则按 Provider 变体分发。具体调用边包括 `optimistic.rs::OnInitialize/ActivateTxn`、`readcommitted.rs::OnInitialize/ActivateTxn`、`repeatable_read.rs::OnInitialize` 和 `serializable.rs::OnInitialize` 调用本文件基类；RC/RR 通过 `BasePessimisticTxnContextProvider` 复用公平锁逻辑。RustCodeGraph 对 `lib.rs` 的文件节点还显示其生产上游包括 `pkg/session/txnmanager.rs`，即会话事务管理器通过注册 Provider 进入此状态机。
 
-下游全部经 `IsolationRuntime`：Oracle 路径为 `oracle_future`/`TimestampFuture::wait`，激活路径为 `activate_transaction`，读取路径为 `snapshot`，提交路径为 `set_commit_options`，schema 路径为 `latest_info_schema`/扩展/临时表挂接，悲观路径为四个 fair-lock 回调。这样 `base.rs` 不直接依赖具体 KV 客户端类型。
+运行时副作用经 `IsolationRuntime`：Oracle 路径为 `oracle_future`/`TimestampFuture::wait`，激活路径为 `activate_transaction`，读取路径为 `snapshot`，提交路径为 `set_commit_options`，schema 路径为 `latest_info_schema`/扩展/临时表挂接，悲观路径为四个 fair-lock 回调。死锁日志通过 `IsolationRuntime::logger` 取得记录器，默认使用后台记录器。锁键由 `kv::Key::String` 转换为小写十六进制，`util::redact::String` 使用当前会话的 `enable_redact_log` 格式化该字段。
 
 [Cargo.toml](./Cargo.toml) 把本 crate 声明为 `astersql-sessiontxn-isolation`，`lib.rs` 为库入口；其生产依赖列出 config/domain/infoschema/kv/parser/planner/sessionctx/sessiontxn/store-driver/table 等相邻 crate，开发依赖补充 executor/session/testkit。需要注意，`base.rs` 本身只直接使用标准库；这些跨 crate 依赖主要服务模块入口、具体 Provider 或未来真实运行时接线，不能据 Cargo 列表推断本文件已直接调用对应实现。
 
 ## 错误处理与边界
 
 所有可失败的运行时操作统一返回 `TxnError`，并用 `TxnErrorKind` 区分运行时错误、无效事务、写冲突、死锁、锁等待、锁错误和不支持的提交选项。`TxnError` 的 `Display` 只输出消息，错误种类需由结构字段读取。Oracle Future、旧事务提交、激活、快照、提交选项及公平锁错误均用 `?` 原样向上返回。
+
+可重试死锁的结构化日志使用会话模式。`OFF` 输出十六进制锁键，`ON` 输出空字符串，`MARKER` 用 `‹›` 包裹十六进制锁键。旧调用方可以继续用 `TxnError::new` 构造仅含错误种类和消息的死锁，日志以空键和零值记录缺失的元数据。格式化借用原始键，`TxnError` 的 `Debug` 和 `Display` 均省略新增的锁元数据。
 
 显式本地校验有三类：激活后再强制常量 TS 返回 `InvalidTransaction`；普通 Oracle start TS 早于 `last_commit_ts` 返回 `Runtime`；pipelined DML 的四种不兼容提交配置返回 `UnsupportedCommitOption`。`prepared_future.expect(...)` 和 `info_schema.expect(...)` 是内部状态不变量断言：调用方必须先完成准备或初始化；违反时会 panic，而不是返回业务错误。
 

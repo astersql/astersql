@@ -36,6 +36,9 @@
 // 执行器/DML 集成场景不在本包范围内。
 use crate::main_test::*;
 use crate::*;
+use astersql_kv::Key;
+use astersql_util_logutil::log::{LogField, LogLevel};
+use astersql_util_redact::{RedactMode, SetRedactMode};
 
 /// 以 `WithBeginStmt` 初始化 RR Provider。
 fn init_rr_provider(runtime: MockRuntime) -> PessimisticRRTxnContextProvider {
@@ -157,6 +160,74 @@ fn rr_error_handle_refreshes_for_update_ts_and_retries_only_for_lock_conflicts()
         TxnError::new(TxnErrorKind::WriteConflict, "write conflict"),
     );
     assert_eq!(action, StmtErrorAction::NoIdea);
+}
+
+#[test]
+fn TestPessimisticDeadlockLogRedaction() {
+    struct RestoreRedactMode(String);
+    impl Drop for RestoreRedactMode {
+        fn drop(&mut self) {
+            SetRedactMode(&self.0);
+        }
+    }
+    let _restore = RestoreRedactMode(RedactMode());
+
+    for isolation in [
+        ProviderKind::PessimisticRepeatableRead,
+        ProviderKind::PessimisticReadCommitted,
+    ] {
+        let (runtime, _) = MockRuntime::new(SessionState::default(), &[50, 100, 150, 200]);
+        let logger = runtime.logger.clone();
+        let mut provider = NewRegisteredTxnContextProvider(isolation, Box::new(runtime), false);
+        provider
+            .OnInitialize(RuntimeContext::default(), EnterNewTxnType::WithBeginStmt)
+            .unwrap();
+
+        for (index, (mode, global_mode, expected)) in [
+            ("OFF", "ON", "646561646c6f636b2d6b6579"),
+            ("ON", "OFF", ""),
+            ("MARKER", "OFF", "‹646561646c6f636b2d6b6579›"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            provider.Base().runtime.session_mut().enable_redact_log = mode.to_owned();
+            SetRedactMode(global_mode);
+            let context = RuntimeContext::default();
+            provider
+                .OnStmtStart(context.clone(), &TestStatement(false))
+                .unwrap();
+            let deadlock = TxnError::deadlock(true, 123, Key(b"deadlock-key".to_vec()), 456);
+            let action = provider.OnStmtErrorForNextAction(
+                context,
+                StmtErrorHandlePoint::AfterPessimisticLock,
+                deadlock.clone(),
+            );
+            assert_eq!(action, StmtErrorAction::RetryReady, "{isolation:?}, {mode}");
+            let entries = logger.entries();
+            assert_eq!(entries.len(), index + 1, "{isolation:?}, {mode}");
+            let entry = &entries[index];
+            assert_eq!(entry.level, LogLevel::Info);
+            assert_eq!(entry.message, "single statement deadlock, retry statement");
+            assert_eq!(
+                entry.fields,
+                [
+                    LogField::U64(
+                        "txn".into(),
+                        provider.BaseRef().runtime.session().txn.start_ts
+                    ),
+                    LogField::U64("lockTS".into(), 123),
+                    LogField::String("lockKey".into(), expected.into()),
+                    LogField::U64("deadlockKeyHash".into(), 456),
+                ],
+                "{isolation:?}, {mode}"
+            );
+            assert_eq!(
+                deadlock.deadlock.unwrap().lock_key.as_ref(),
+                b"deadlock-key"
+            );
+        }
+    }
 }
 
 /// 锁等待超时后写冲突升级为 `LockWaitTimeout`，不再刷新 for_update_ts 或重试。

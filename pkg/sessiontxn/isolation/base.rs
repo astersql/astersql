@@ -20,6 +20,9 @@
 // 时间戳（TS）由 Oracle（如 PD）分配，用于 MVCC（多版本并发控制）读可见性。
 // 基类负责“准备时间戳 -> 激活事务 -> 语句生命周期回调”的主骨架，子类只覆盖差异。
 
+use astersql_kv::Key;
+use astersql_util_logutil::log::{LogField, LogLevel, Logger, background_logger};
+use astersql_util_redact::{self as redact, REDACT_LOG_DISABLE};
 use std::fmt;
 use std::rc::Rc;
 
@@ -100,11 +103,19 @@ pub enum TxnErrorKind {
     UnsupportedCommitOption,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 /// 带种类与消息的事务错误。
 pub struct TxnError {
     pub kind: TxnErrorKind,
     pub message: String,
+    pub(crate) deadlock: Option<DeadlockInfo>,
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(crate) struct DeadlockInfo {
+    pub(crate) lock_ts: u64,
+    pub(crate) lock_key: Key,
+    pub(crate) deadlock_key_hash: u64,
 }
 
 impl TxnError {
@@ -113,7 +124,30 @@ impl TxnError {
         Self {
             kind,
             message: message.into(),
+            deadlock: None,
         }
+    }
+
+    /// 构造带原始锁信息的死锁错误，以便隔离层按会话设置记录重试日志。
+    pub fn deadlock(retryable: bool, lock_ts: u64, lock_key: Key, deadlock_key_hash: u64) -> Self {
+        Self {
+            deadlock: Some(DeadlockInfo {
+                lock_ts,
+                lock_key,
+                deadlock_key_hash,
+            }),
+            ..Self::new(TxnErrorKind::Deadlock { retryable }, "deadlock")
+        }
+    }
+}
+
+impl fmt::Debug for TxnError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TxnError")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .finish()
     }
 }
 
@@ -170,6 +204,7 @@ pub struct SessionState {
     pub stmt_rc_check_ts: bool,
     pub lock_wait_timeout_ms: u64,
     pub lock_wait_elapsed_ms: u64,
+    pub enable_redact_log: String,
     pub pessimistic_fair_locking: bool,
     pub pipelined: bool,
     pub enable_mdl: bool,
@@ -216,6 +251,7 @@ impl Default for SessionState {
             stmt_rc_check_ts: false,
             lock_wait_timeout_ms: 50_000,
             lock_wait_elapsed_ms: 0,
+            enable_redact_log: REDACT_LOG_DISABLE.to_owned(),
             pessimistic_fair_locking: false,
             pipelined: false,
             enable_mdl: true,
@@ -367,6 +403,10 @@ pub struct Snapshot {
 pub trait IsolationRuntime {
     fn session(&self) -> &SessionState;
     fn session_mut(&mut self) -> &mut SessionState;
+    /// 返回语句日志记录器。未绑定语句日志时使用后台日志记录器。
+    fn logger(&self, _context: &RuntimeContext) -> Logger {
+        background_logger()
+    }
     fn latest_info_schema(&self) -> TxnInfoSchemaRef;
     fn ensure_session_extended_info_schema(
         &mut self,
@@ -847,6 +887,24 @@ pub struct BasePessimisticTxnContextProvider {
 }
 
 impl BasePessimisticTxnContextProvider {
+    /// 记录可重试死锁。仅按当前会话的模式格式化锁键。
+    pub(crate) fn LogRetryableDeadlock(&self, error: &TxnError) {
+        let empty_details = DeadlockInfo::default();
+        let deadlock = error.deadlock.as_ref().unwrap_or(&empty_details);
+        let session = self.base.runtime.session();
+        let lock_key = redact::String(&session.enable_redact_log, &deadlock.lock_key.String());
+        self.base.runtime.logger(&self.base.context).log(
+            LogLevel::Info,
+            "single statement deadlock, retry statement",
+            [
+                LogField::U64("txn".into(), session.txn.start_ts),
+                LogField::U64("lockTS".into(), deadlock.lock_ts),
+                LogField::String("lockKey".into(), lock_key),
+                LogField::U64("deadlockKeyHash".into(), deadlock.deadlock_key_hash),
+            ],
+        );
+    }
+
     /// 悲观语句开始：满足条件时启动公平锁。
     pub fn OnPessimisticStmtStart(&mut self, context: RuntimeContext) -> Result<(), TxnError> {
         self.base.context = context;

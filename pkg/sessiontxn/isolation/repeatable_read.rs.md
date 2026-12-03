@@ -41,7 +41,7 @@
    - `Projection`、reader 节点和未知 `Other` 单独出现时均返回假。
 4. 普通读调用 `GetStmtReadTS`，由基类返回 snapshot ts（若配置）或 RR start ts。加锁读调用 `GetStmtForUpdateTS`：snapshot ts 优先；否则 `GetForUpdateTS` 先用语句缓存。缓存为空时激活事务，若计划优化为真便复用会话事务已有的 `for_update_ts`，否则等待 Oracle future，随后同步三个存储位置。
 5. 需要快照时，两个快照方法以相应 ts 调用基类 `GetSnapshotByTS`，隔离级别显式标为 `RepeatableRead`。
-6. 悲观锁之后发生错误时：不可重试死锁直接返回原错误；可重试死锁先取消 fair locking；写冲突若累计等待已达到超时阈值则转换为 `LockWaitTimeout`。可重试死锁和未超时写冲突都刷新 ts、恢复 fair locking，并返回 `RetryReady`。其它错误尽力刷新 ts，但无论刷新是否成功都返回原错误。
+6. 悲观锁之后发生错误时，不可重试死锁直接返回原错误。可重试死锁先记录 `single statement deadlock, retry statement`，再取消 fair locking。日志的 `lockKey` 根据当前会话的 `tidb_redact_log` 输出为十六进制键、空字符串或带 `‹›` 标记的十六进制键，并记录 `txn`、`lockTS` 和 `deadlockKeyHash`。写冲突若累计等待已达到超时阈值则转换为 `LockWaitTimeout`。可重试死锁和未超时写冲突都刷新 ts、恢复 fair locking，并返回 `RetryReady`。其它错误尽力刷新 ts，但无论刷新是否成功都返回原错误。
 7. 框架触发内部语句重试时，`OnStmtRetry` 把错误处理得到的更大 `latest_for_update_ts` 带入当前缓存；因此下一次加锁读无需再次取 ts。普通 `OnStmtStart` 不继承它，下一条语句按正常路径重新决策。
 
 ## 数据与状态
@@ -84,7 +84,9 @@ Provider 状态跨语句存在，但语句缓存和优化位由生命周期钩�
 
 Rust 用 `IsolationRuntime`、`SessionState`、`PlanInspection`/`PlanKind` 和结构化 `TxnErrorKind` 替代 Go 的 `sessionctx.Context`、真实 `base.Plan` 类型断言及 `error` cause 判断。
 
-可见差异包括：Go 的构造函数通过函数指针把普通读/加锁读 ts 接入基类，Rust 注册枚举直接分发具体方法；Go `AdviseOptimizeWithPlan(any)` 先判断类型并解包 `*Execute`，Rust 接受已经适配成 `&dyn PlanInspection` 的计划并把 `Execute` 表示为带首个 child 的 `PlanKind`；Go 记录取 TSO 耗时、failpoint 计数和日志，Rust 当前抽象未在本文件暴露这些观测副作用。Rust 的其它错误分支以 `let _ = UpdateForUpdateTS()` 明确忽略刷新错误，保留 Go “记录失败但返回原业务错误”的控制流结果，但没有本地日志。
+可见差异包括：Go 的构造函数通过函数指针把普通读/加锁读 ts 接入基类，Rust 注册枚举直接分发具体方法；Go `AdviseOptimizeWithPlan(any)` 先判断类型并解包 `*Execute`，Rust 接受已经适配成 `&dyn PlanInspection` 的计划并把 `Execute` 表示为带首个 child 的 `PlanKind`。Go 特有的观测行为包括 TSO 等待时长、failpoint 计数和其它错误分支的刷新失败日志。Rust 的其它错误分支以 `let _ = UpdateForUpdateTS()` 忽略刷新错误并返回原业务错误。
+
+单语句死锁重试日志对应 Go `handleAfterPessimisticLockError`，由共享的悲观事务基类格式化。`repeatable_read_test.rs` 中的 `TestPessimisticDeadlockLogRedaction` 覆盖会话模式与进程全局模式相反时的日志字段、原始锁键及 `RetryReady` 结果。
 
 Rust 额外显式建模 `Execute`，而 Go 在调用谓词前解包 Execute；最终效果相当。
 
