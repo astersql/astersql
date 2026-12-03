@@ -760,6 +760,13 @@ impl MergePropIter {
     pub(crate) fn close_signal(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.groups[0].shutdown.clone()
     }
+    #[cfg(test)]
+    pub(crate) fn preopen_worker_finished(&self) -> bool {
+        self.groups[0]
+            .worker
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+    }
     /// Go 风格别名：`next`。
     pub fn Next(&mut self) -> bool {
         self.next()

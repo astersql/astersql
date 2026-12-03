@@ -83,7 +83,7 @@ RustCodeGraph 的文件级结果列出 `pkg/dxf/importinto/task_executor.rs`、`
 - 参数错误：KV 路径为空、offset 数量不匹配，以及属性统计为空/组内无文件，均返回 `Error::InvalidData`。`LimitSizeMergeIter` 还验证源、权重和 limit。
 - EOF：构造首读或推进时的 `Error::Eof` 表示正常空文件/耗尽；reader 被关闭，错误不会暴露给调用者。
 - 损坏或 I/O 错误：KV 推进中的非 EOF 错误保存在 `MergeKVIter::error`；属性推进或补窗错误保存在 `MergePropIter::error`。触发错误的那次 `next` 仍可能已经把刚弹出的 current 返回为 true，调用者必须循环结束后检查错误。
-- 构造失败：KV 构造路径尽力关闭先前 reader；属性构造中 `fill_window` 失败会通过局部对象析构触发 `PropertyGroup::drop`，停止已启动任务。
+- 构造失败：KV 构造路径尽力关闭先前 reader。属性构造中，首批打开失败或空文件触发补位后打开失败时，局部 `MergePropIter` 析构调用 `close`，等待读取任务退出并关闭已打开的 reader，然后向调用者返回原始打开错误。
 - 关闭错误：两个公开迭代器都收集并返回第一个关闭错误，同时继续清理其余资源；重复 `close` 返回成功。`PropertyGroup::stop` 还把 worker panic 映射为 `InvalidData`。
 - 访问边界：尚未定位 current 时，KV 的 `key`/`value` 返回空切片；属性的 `current_property`/`reader_index` 返回 `None`。这意味着空 key 不能单凭切片值区分“合法空 key”和“尚未定位”，调用顺序必须以 `next` 为准。
 - 排序边界：重复 key 不在这里去重，堆会按 reader 下标依次返回；重复键策略属于更上层 writer/merge 逻辑。
@@ -92,7 +92,7 @@ RustCodeGraph 的文件级结果列出 `pkg/dxf/importinto/task_executor.rs`、`
 
 `MergeKVIter` 本身是同步可变状态机，不提供并发调用保证。热点 reader 内部可以并发预取，但模式切换由 `next` 的单线程流程串行驱动。`close` 先关闭并发模式再关闭 reader，避免预取资源晚于 reader 生命周期；`MergeKVIter` 没有实现 `Drop`，调用者必须显式关闭，否则不能依赖本类型完成全部底层清理。
 
-每个 `MergePropIter` 属性组拥有一个调度 worker，worker 再为待预开路径启动打开线程。队列容量为 `limit.min(count - limit)`；当没有剩余路径时容量为 0，但 worker 不发送任务。关闭时必须先设置所有组的原子 shutdown，随后排空接收队列，再 join worker；排空发生在 join 之前是为了释放可能阻塞在有界队列发送上的生产者。未能发送的成功 reader、关闭信号后的成功 reader以及排队但未消费的 reader都会被显式关闭。
+每个 `MergePropIter` 属性组拥有一个调度 worker，worker 再为待预开路径启动打开线程。队列容量为 `limit.min(count - limit)`；当没有剩余路径时容量为 0，但 worker 不发送任务。队列由属性组持有，生产者提前退出后，`PropertyGroup::stop` 仍会收取所有未领取的结果并关闭其中成功打开的 reader。关闭先设置所有组的原子 shutdown，随后排空接收队列，再 join worker。排空会释放可能阻塞在有界队列发送上的生产者。打开线程会显式关闭在 shutdown 后完成或无法交付的成功 reader。
 
 `MergePropIter::Drop` 与 `PropertyGroup::Drop` 都提供兜底关闭。显式 `close` 仍是首选，因为它能把线程 panic 或 reader 关闭错误返回给调用者；析构路径会忽略这些错误。Go 对照还明确规定 `mergePropBaseIter.close` 不应与 `next` 并发，本 Rust 状态机通过 `&mut self` 在安全 Rust 调用层面表达相同排他性。
 
@@ -102,7 +102,7 @@ RustCodeGraph 的文件级结果列出 `pkg/dxf/importinto/task_executor.rs`、`
 - Go `MergeKVIter` 还持有 `membuf.Pool`、设置 merge-sort 读取指标并接受 context/通用对象存储；Rust 当前使用 `MemoryStorage`，没有 context、指标或显式内存池。这些是当前移植边界，不能视为生产等价接线。
 - Rust `LimitSizeMergeIter<T>` 使用预装入内存的 `Vec<Result<T>>`，主要用于验证带权窗口算法；Go 版本持有 reader opener 和真正的 reader 生命周期，泛化程度更高。
 - Go 外层属性归并还用各组 `MaxOverlappingNum` 作为权重，并用 `maxMergeSortOverlapThreshold * 2` 限制同时打开的组；Rust 当前为每个统计组立即建立一个组内窗口，没有实现该外层总权重阈值。因此大规模多组场景的连接/内存上界并不完全等价。
-- Rust 独立测试覆盖了 Go 的 `TestCorruptContent`、`TestOneUpstream`、`TestAllEmpty`、热点切换、带权归并、空属性文件和半途关闭意图，并额外验证属性预开关闭时的阻塞/错误清理。
+- Rust 独立测试覆盖了 Go 的 `TestCorruptContent`、`TestOneUpstream`、`TestAllEmpty`、热点切换、带权归并、空属性文件和半途关闭意图。源提交 `112b03441bd9db87f58e2e9300fc8ff614bb157d` 的清理用例直接统计实际打开和显式关闭的 reader，覆盖生产者先退出、队列满时首批打开失败及补位打开失败。Rust 的属性组队列在活跃窗口为 2 时容纳 2 项，测试用构造仍受阻时已经打开的下一任务确认队列填满。
 
 ## 扩展指南
 

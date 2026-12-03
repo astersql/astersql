@@ -14,17 +14,27 @@ use crate::{Error, MemoryStorage, Result};
 #[derive(Debug)]
 pub struct StatsReader {
     byte_reader: ByteReader,
+    #[cfg(test)]
+    tracker: Option<std::sync::Arc<crate::iter_test::StatsReaderTracker>>,
 }
 impl StatsReader {
     /// 用已加载的统计字节流构造读取器；`buffer_size` 至少为 1。
     pub fn new(data: Vec<u8>, buffer_size: usize) -> Result<Self> {
         Ok(Self {
             byte_reader: ByteReader::new(data, 0, buffer_size.max(1))?,
+            #[cfg(test)]
+            tracker: None,
         })
     }
     /// 从内存对象存储按文件名打开并构造读取器。
     pub fn from_storage(store: &MemoryStorage, name: &str, buffer_size: usize) -> Result<Self> {
-        Self::new(store.read(name)?, buffer_size)
+        let mut reader = Self::new(store.read(name)?, buffer_size)?;
+        #[cfg(test)]
+        if let Some(tracker) = &store.stats_reader_tracker {
+            tracker.open(name);
+            reader.tracker = Some(tracker.clone());
+        }
+        Ok(reader)
     }
     /// 读取下一条 `RangeProperty`：先读 4 字节长度头，再解码正文。
     pub fn next_prop(&mut self) -> Result<RangeProperty> {
@@ -42,7 +52,12 @@ impl StatsReader {
     }
     /// 关闭底层 `ByteReader` 并释放资源。
     pub fn close(&mut self) -> Result<()> {
-        self.byte_reader.close()
+        self.byte_reader.close()?;
+        #[cfg(test)]
+        if let Some(tracker) = self.tracker.take() {
+            tracker.close();
+        }
+        Ok(())
     }
     /// Go 风格别名：等同 `next_prop`。
     pub fn NextProp(&mut self) -> Result<RangeProperty> {

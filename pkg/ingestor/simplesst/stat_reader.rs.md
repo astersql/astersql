@@ -15,7 +15,7 @@
 
 ## 主要符号
 
-- `pub struct StatsReader { byte_reader: ByteReader }`：唯一状态是底层字节读取器；字段私有，调用方不能绕过记录协议移动游标。
+- `StatsReader` 封装私有的底层字节读取器，测试构建可附带由内存存储提供的生命周期计数器。
 - `pub fn new(data: Vec<u8>, buffer_size: usize) -> Result<Self>`：拥有输入缓冲；调用 `ByteReader::new(data, 0, buffer_size.max(1))`。空数据在底层因初始偏移已到末尾而返回 `Error::Eof`。
 - `pub fn from_storage(store: &MemoryStorage, name: &str, buffer_size: usize) -> Result<Self>`：先执行 `store.read(name)`，再进入 `new`；缺失对象等存储错误原样传播。
 - `pub fn next_prop(&mut self) -> Result<RangeProperty>`：核心解析入口。先精确读取 4 字节长度头并按大端转为 `usize`，再精确读取指定长度的正文，最后调用 `decode_prop`。
@@ -23,7 +23,7 @@
 - `pub fn NextProp`、`pub fn Close`：分别直接转发到 snake_case 方法，不增加新语义。
 - `pub fn NewStatsReader(...) -> Result<StatsReader>`：直接转发到 `StatsReader::from_storage`；Rust 返回拥有型值，而 Go 返回指针。
 
-本文件没有模块级常量、trait、条件编译项或内嵌测试。线格式常量和 `RangeProperty` 定义位于 `codec.rs`，测试按仓库约定放在独立 `*_test.rs` 文件中。
+线格式常量和 `RangeProperty` 定义位于 `codec.rs`，测试按仓库约定放在独立 `*_test.rs` 文件中。
 
 ## 执行流程
 
@@ -79,7 +79,7 @@
 
 单个 `StatsReader` 的 API 需要 `&mut self` 才能读取或关闭，因而同一实例按顺序推进；本文件没有锁、异步任务或内部线程。它不自行实现 `Drop`，所以需要上层显式调用 `close` 才表达资源结束。当前内存后端只持有 `Arc<Vec<u8>>` 且 `close` 清理可选并发 reader，但未来替换为真实外部存储句柄时，显式关闭路径仍是重要契约。
 
-并发发生在调用方而非本文件：`get_read_range_from_props_with_limit` 按 `concurrency.max(1)` 分批启动 scoped threads，每个线程独占一个 `StatsReader`；`MergePropIter` 用后台线程预开 reader，并通过有界 channel 把结果交给主迭代器。`PropertyGroup::stop` 会先设置 shutdown、排空并关闭尚未领取的 reader，再 join worker，防止有界队列导致关闭死锁。相关行为由 `iter_test.rs::{merge_prop_close_with_async_open_error, merge_prop_close_with_async_open_success, merge_prop_close_drains_full_preopen_queue}` 验证。
+并发发生在调用方：`get_read_range_from_props_with_limit` 按 `concurrency.max(1)` 分批启动 scoped threads，每个线程独占一个 `StatsReader`；`MergePropIter` 用后台线程预开 reader，并通过有界 channel 把结果交给主迭代器。`PropertyGroup::stop` 会先设置 shutdown、排空并关闭尚未领取的 reader，再 join worker，防止有界队列导致关闭死锁。`iter_test.rs` 的预开测试通过测试专用计数器观察成功打开和首次显式关闭，覆盖关闭期间返回的异步错误、生产者先退出、首批打开失败和补位打开失败。
 
 扩展时不能让一个 reader 被多个线程交错调用 `next_prop`，也不能在错误分支遗漏关闭。若为 `StatsReader` 增加预取或后台任务，必须同时定义取消、join、未消费 reader 和析构路径，并同步独立测试。
 

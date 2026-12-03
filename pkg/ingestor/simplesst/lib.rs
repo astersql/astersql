@@ -133,6 +133,8 @@ pub struct MemoryStorage {
     #[cfg(test)]
     read_gate: Arc<Mutex<Option<Arc<crate::iter_test::ReadGate>>>>,
     #[cfg(test)]
+    stats_reader_tracker: Option<Arc<crate::iter_test::StatsReaderTracker>>,
+    #[cfg(test)]
     write_failures: Arc<Mutex<Vec<WriteFailure>>>,
     #[cfg(test)]
     write_attempts: Arc<Mutex<Vec<String>>>,
@@ -157,6 +159,8 @@ impl Default for MemoryStorage {
             files: Arc::default(),
             #[cfg(test)]
             read_gate: Arc::default(),
+            #[cfg(test)]
+            stats_reader_tracker: None,
             #[cfg(test)]
             write_failures: Arc::default(),
             #[cfg(test)]

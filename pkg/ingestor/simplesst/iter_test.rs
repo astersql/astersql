@@ -5,6 +5,17 @@
 // 从多个有序 SST 数据文件归并键值，空文件在首读 EOF 时关闭并不参与输出。
 // 归并用最小堆按 key 选路，保证全局有序。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use crate::codec::{RangeProperty, encode_multi_props};
+use crate::iter::MergePropIter;
+use crate::writer::MultipleFilesStat;
+use crate::{Error, MemoryStorage};
+
+const PROPERTY_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn reader_memory_for_concurrency(concurrency: usize) -> i64 {
     let per_reader = crate::byte_reader::ConcurrentReaderBufferSizePerConc
         .load(std::sync::atomic::Ordering::Acquire);
@@ -464,7 +475,7 @@ fn merge_kv_iter_tracks_unread_input_and_bounds_reader_concurrency() {
 }
 
 #[test]
-fn merge_prop_close_with_async_open_error() {
+fn TestMergePropBaseIterCloseWithAsyncOpenError() {
     close_with_pending_property_opens(true, 64);
 }
 
@@ -479,14 +490,7 @@ fn merge_prop_close_drains_full_preopen_queue() {
 }
 
 fn close_with_pending_property_opens(fail: bool, count: usize) {
-    use crate::{
-        MemoryStorage,
-        codec::{RangeProperty, encode_multi_props},
-        iter::MergePropIter,
-        writer::MultipleFilesStat,
-    };
-    use std::{sync::mpsc, time::Duration};
-    let storage = MemoryStorage::default();
+    let (storage, tracker, _opened) = tracked_stats_storage();
     let paths = (0..count)
         .map(|i| format!("/test{i:06}"))
         .collect::<Vec<_>>();
@@ -543,6 +547,149 @@ fn close_with_pending_property_opens(fail: bool, count: usize) {
     assert!(waited, "close returned before blocked opens finished");
     closer.join().unwrap().unwrap();
     constructor.join().unwrap();
+    assert_eq!(tracker.active(), 0, "close left statistics readers open");
+}
+
+#[test]
+fn TestMergePropBaseIterReaderCleanupAfterProducerExit() {
+    let (storage, tracker, _opened) = tracked_stats_storage();
+    let stat = write_property_stats(&storage, 4, false);
+    let mut iter = MergePropIter::new(vec![stat], &storage).unwrap();
+    let deadline = Instant::now() + PROPERTY_OPEN_TIMEOUT;
+    while !iter.preopen_worker_finished() {
+        assert!(Instant::now() < deadline, "pre-open worker did not finish");
+        std::thread::yield_now();
+    }
+    assert_eq!(tracker.active(), 4);
+
+    iter.close().unwrap();
+    assert_eq!(tracker.active(), 0, "close left pre-opened readers open");
+}
+
+#[test]
+fn TestMergePropBaseIterReaderCleanupOnInitialOpenFailure() {
+    // The two queued tasks (/test2 and /test3) keep the producer from queuing /test4.
+    assert_full_preopen_queue_cleanup("/test0", "/test4", false);
+}
+
+#[test]
+fn TestMergePropBaseIterReaderCleanupOnReplacementOpenFailure() {
+    // Empty /test0 makes the constructor dequeue /test2 as the first replacement.
+    // /test3 and /test4 then fill the queue, leaving /test5 with the producer.
+    assert_full_preopen_queue_cleanup("/test2", "/test5", true);
+}
+
+fn assert_full_preopen_queue_cleanup(fail_path: &str, producer_path: &str, empty_first: bool) {
+    let (storage, tracker, opened) = tracked_stats_storage();
+    let stat = write_property_stats(&storage, 7, empty_first);
+    let (gate, started) = storage.gate_reads(vec![fail_path.into()], true);
+    let (send, receive) = mpsc::channel();
+    let constructor = std::thread::spawn(move || {
+        let _ = send.send(MergePropIter::new(vec![stat], &storage));
+    });
+
+    let failed_open = started.recv_timeout(PROPERTY_OPEN_TIMEOUT);
+    let mut full = false;
+    if failed_open.is_ok() {
+        let deadline = Instant::now() + PROPERTY_OPEN_TIMEOUT;
+        while let Ok(path) = opened.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if path == producer_path {
+                full = true;
+                break;
+            }
+        }
+    }
+    gate.release();
+    let result = receive
+        .recv_timeout(PROPERTY_OPEN_TIMEOUT)
+        .expect("iterator construction did not return after the open failed");
+    constructor.join().unwrap();
+
+    assert_eq!(failed_open.unwrap(), fail_path);
+    assert!(
+        full,
+        "pre-open queue did not fill before {fail_path} failed"
+    );
+    let Err(error) = result else {
+        panic!("constructor succeeded after {fail_path} failed to open");
+    };
+    assert_eq!(
+        error,
+        Error::Io(
+            std::io::ErrorKind::Other,
+            format!("injected open failure for {fail_path}"),
+        )
+    );
+    assert_eq!(
+        tracker.active(),
+        0,
+        "constructor left statistics readers open"
+    );
+}
+
+fn write_property_stats(
+    storage: &MemoryStorage,
+    count: u8,
+    empty_first: bool,
+) -> MultipleFilesStat {
+    let mut stat = MultipleFilesStat {
+        MaxOverlappingNum: 1,
+        ..Default::default()
+    };
+    for i in 0..count {
+        let path = format!("/test{i}");
+        let data = if empty_first && i == 0 {
+            Vec::new()
+        } else {
+            encode_multi_props(&[RangeProperty {
+                FirstKey: vec![i],
+                ..Default::default()
+            }])
+            .unwrap()
+        };
+        storage.write(&path, data).unwrap();
+        stat.Filenames.push([String::new(), path]);
+    }
+    stat
+}
+
+#[derive(Debug)]
+pub(crate) struct StatsReaderTracker {
+    active: AtomicUsize,
+    opened: mpsc::Sender<String>,
+}
+
+impl StatsReaderTracker {
+    pub(crate) fn open(&self, path: &str) {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        let _ = self.opened.send(path.to_owned());
+    }
+
+    pub(crate) fn close(&self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+fn tracked_stats_storage() -> (
+    MemoryStorage,
+    Arc<StatsReaderTracker>,
+    mpsc::Receiver<String>,
+) {
+    let (opened, receive) = mpsc::channel();
+    let tracker = Arc::new(StatsReaderTracker {
+        active: AtomicUsize::new(0),
+        opened,
+    });
+    let storage = MemoryStorage {
+        stats_reader_tracker: Some(tracker.clone()),
+        ..Default::default()
+    };
+    (storage, tracker, receive)
 }
 
 #[test]
@@ -624,7 +771,7 @@ impl ReadGate {
         if self.fail {
             return Err(crate::Error::Io(
                 std::io::ErrorKind::Other,
-                "async open failed".into(),
+                format!("injected open failure for {path}"),
             ));
         }
         Ok(())
