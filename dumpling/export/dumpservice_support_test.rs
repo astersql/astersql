@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use astersql_kv::{IntHandle, Key};
 use astersql_meta::transaction_meta_hash_key;
@@ -226,4 +227,44 @@ pub(super) fn config(address: &str) -> (Config, Arc<MemStorage>) {
     let store = Arc::new(MemStorage::new("memory"));
     config.ExtStorage = Some(store.clone());
     (config, store)
+}
+
+#[test]
+fn test_start_commit_41efd86_without_client() {
+    let (service, _) = service(Vec::new(), None, Failure::None);
+    let socket = crate::dumpservice_client::parse_socket_url(&service.address).unwrap();
+    assert!(socket.exists());
+
+    drop(service);
+
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn test_start_commit_41efd86_closes_active_connection() {
+    let (service, requests) = service(Vec::new(), None, Failure::None);
+    let socket = crate::dumpservice_client::parse_socket_url(&service.address).unwrap();
+    let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (client, connection) = h2::client::handshake(stream).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let mut client = client.ready().await.unwrap();
+    let request = http::Request::get("http://dump-service/shards?end_key_hex=7a&start_key_hex=61")
+        .body(())
+        .unwrap();
+    let (response, _) = client.send_request(request, true).unwrap();
+    assert_eq!(response.await.unwrap().status(), http::StatusCode::OK);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [(String::from("/shards"), b"a".to_vec(), b"z".to_vec())]
+    );
+    assert!(!connection.is_finished());
+
+    drop(service);
+
+    assert!(!socket.exists());
+    let _ = tokio::time::timeout(Duration::from_secs(1), connection)
+        .await
+        .expect("client still connected after test service cleanup")
+        .expect("HTTP/2 client task panicked");
+    assert!(client.ready().await.is_err());
 }
