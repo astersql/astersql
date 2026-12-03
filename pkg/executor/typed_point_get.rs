@@ -368,7 +368,7 @@ impl TypedPointGet {
             return Ok(());
         };
         check_kill()?;
-        self.decoder.append_decoded_row_for_table(
+        self.decoder.append_point_row_for_table(
             kv::Key(key.0.clone()),
             record,
             table_id,

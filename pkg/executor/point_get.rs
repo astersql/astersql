@@ -26,6 +26,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use astersql_meta_model::{ExtraCommitTSID, NewExtraCommitTSColInfo};
+
 /// 全局事务作用域名：表示可读任意 placement 的表/分区。
 pub const GLOBAL_TXN_SCOPE: &str = "global";
 /// 额外 handle 列的虚拟列 ID（非用户表列）。
@@ -1419,9 +1421,29 @@ pub fn decodeOldRowValToChunk(
             .ok_or_else(|| PointGetError::new("old row column position is missing"))?;
         let encoded = &cut_values[cut_position];
         if encoded.is_empty() {
-            let column_info = getColInfoByID(table_info, column.id).ok_or_else(|| {
-                PointGetError::new(format!("column metadata is missing for {}", column.id))
-            })?;
+            let synthetic_column;
+            let column_info = match getColInfoByID(table_info, column.id) {
+                Some(column_info) => column_info,
+                None if column.id == ExtraCommitTSID => {
+                    let metadata = NewExtraCommitTSColInfo();
+                    synthetic_column = ColumnInfo {
+                        id: metadata.ID,
+                        name: metadata.Name.O,
+                        field_type: FieldType {
+                            primary_key: false,
+                            needs_restored_data: false,
+                        },
+                        origin_default: Datum::Null,
+                    };
+                    &synthetic_column
+                }
+                None => {
+                    return Err(PointGetError::new(format!(
+                        "column metadata is missing for {}",
+                        column.id
+                    )));
+                }
+            };
             chunk.append(
                 schema_index,
                 dependencies.origin_default_value(column_info)?,

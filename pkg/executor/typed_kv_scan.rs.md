@@ -18,7 +18,7 @@
 - `pub struct TypedKVScan`：扫描状态机。配置字段包括 retriever、`table_id`、`pk_is_handle`、方向、列元数据、schema、ranges 和 chunk 容量；运行字段包括 `range_index`、`cursor`、`page_keys`、`scanned_rows`、`opened`、`closed`。
 - `TypedKVScan::new(...) -> Self`：构造并按方向排序 ranges；由 `ColumnInfo.FieldType` 生成 `SchemaColumn`。它不打开快照迭代器。
 - `RebindRetriever`：crate 内部替换 retriever，当前由 `typed_point_get.rs::TypedPointGet::RebindRetriever` 用于缓存 PointGet 在新语句上绑定当前快照；调用者负责只在可复用状态调用。
-- `append_decoded_row` / `append_decoded_row_for_table`：前者使用扫描自身 `table_id`，后者接受显式物理表 ID，供分区/二次读取场景复用。`typed_index_lookup.rs` 和 `typed_point_get.rs` 直接调用后者。
+- `append_decoded_row` 使用扫描自身的 `table_id`。`append_decoded_row_for_table` 接受索引回表使用的物理表 ID。`append_point_row_for_table` 接受显式物理表 ID，并为点查启用旧行的提交时间戳回退。
 - `ColumnIDs`：返回当前输出列 ID 顺序，供缓存 PointGet 的计划形状校验。
 - `clone_detached`：复制配置和当前位置，共享 retriever，但清空 `page_keys`；由 trait 方法 `Detach` 装箱返回。
 - `next_inner`：`Next` 与 `NextWithContext` 的共同状态机；后者额外检查 `ExecutionContext.sql_killer`。
@@ -40,13 +40,15 @@
 
 `columns` 同时定义解码类型、输出顺序和 chunk 列布局；`schema` 是从这些字段类型派生的 adapter 视图。value 中缺失的普通列用 `Datum::default()` 补位，而 `pk_is_handle` 且列带 `HasPriKeyFlag` 时优先从记录 handle 合成整数 Datum。当前实现因此明确面向整数 handle；它没有在本文件中实现 common handle 的主键重建。
 
+`_tidb_commit_ts` 优先使用 KV 返回的非零提交时间戳。旧行点查缺少该元数据时使用行内的投影值，行内也未编码该列时追加 `NULL`。点查新格式行、表扫描和索引回表从 KV 获取提交时间戳。
+
 `ranges` 在构造后只读。`range_index + cursor` 是可分页状态：`range_index` 指向当前区间，`cursor` 是该区间下次扫描边界。`page_keys` 只记录当前一次成功 `Next` 返回的行键，`TakeLockKeys` 通过 `mem::take` 消费后立即为空。`scanned_rows` 从最近一次 `Open` 起累计，不因 `TakeLockKeys` 或普通 `Next` 清零。
 
 `initial_capacity` 与 `maximum_chunk_size` 原样进入 `ChunkConfig` 和 `chunk::New`，实际停止条件由 `Chunk::IsFull` 决定。空列输出不追加 Datum，而增加 virtual row 数，仍保留正确行数语义。
 
 ## 依赖与调用关系
 
-上游生产调用以 `pkg/executor/builder.rs` 为主：`BuildTypedTableScan` 直接创建本扫描；typed physical-plan 构建也创建一个空 ranges 的 `TypedKVScan` 作为 `TypedIndexLookUp` 的记录解码器。`pkg/executor/typed_point_get.rs` 同样内嵌扫描作为共享记录解码器，并使用 `RebindRetriever`、`ColumnIDs` 和 `append_decoded_row_for_table`。`pkg/executor/typed_index_lookup.rs` 在索引键解析出记录键后复用显式表 ID 解码入口。
+`pkg/executor/builder.rs` 的 `BuildTypedTableScan` 直接创建本扫描。构建 `TypedIndexLookUp` 时，executor 使用空 ranges 的 `TypedKVScan` 作为记录解码器。`pkg/executor/typed_point_get.rs` 同样内嵌扫描作为共享记录解码器，并使用 `RebindRetriever`、`ColumnIDs` 和 `append_point_row_for_table`。`pkg/executor/typed_index_lookup.rs` 在索引键解析出记录键后复用显式表 ID 解码入口。
 
 下游依赖来自 `pkg/executor/Cargo.toml` 中的 workspace path crate：`astersql-kv` 提供 Retriever/Iterator/Key，`astersql-tablecodec` 提供记录键和行解码，`astersql-meta-model` 提供列元数据，`astersql-parser-mysql` 提供主键标志判断，`astersql-types` 提供 Datum，`astersql-util-chunk` 提供列式输出，`astersql-errors` 统一错误。文件没有条件编译项，也不依赖 `nextgen` feature。
 
@@ -72,9 +74,9 @@
 
 ## 与 Go 版本的对应关系
 
-来源 e5c382810a 的必要局部接线：现役 TypedPointGet 复用 append_decoded_row_for_table；输出 ExtraPhysTblID 时从已经解码并校验的 record key table_id 生成整数，兼容旧/新行格式，避免从行值读取不存在的合成列。共享扫描路径也获得同一物理 ID 语义；未新增锁或事务策略。
+Go 提交 `e5c382810a` 的物理表 ID 语义由共享行解码器实现。解码器从已经校验的记录键取出 table ID，为旧格式和新格式生成 `ExtraPhysTblID`。
 
-隐藏 ExtraHandleID 从真实 record key 解码；ExtraCommitTSID 从同一版本 retriever 的实际 ValueEntry.CommitTs 读取，零 timestamp 返回错误，支持有界 FAST 的真实窗口条件。
+隐藏 `ExtraHandleID` 从记录键解码。`ExtraCommitTSID` 从同一版本 retriever 的 `ValueEntry.CommitTs` 读取，为有界 FAST 提供真实窗口条件。点查旧行缺少提交时间戳时按 Go 提交 `b423d888b5f79ee45b0b9cbb3cc834dc5fdb386d` 回退，行内也缺少该列时输出 `NULL`。
 
 两者不能视为行为完全等价。Go TableReader 把逻辑 ranger ranges 转成请求，构造 DAG，处理 TiKV/TiFlash、分区、signed/unsigned range 分段、correlated column、虚拟列、内存跟踪和 `SelectResult` 生命周期；Rust `TypedKVScan` 接受已编码 range，直接遍历调用者提供的 Retriever，并在本地用 tablecodec 解码。Rust 的 kill、锁键移交、detach 和分页行为由 typed adapter 协议显式实现；Go 对应能力分散在 executor、DistSQL result 和会话执行链中。
 
@@ -83,7 +85,7 @@
 ## 扩展指南
 
 - 新增扫描模式或 range 语义时，优先修改 `builder.rs` 的编码/绑定边界，并在 `TypedKVScan::new` 与 `next_inner` 明确排序、半开边界和分页不重复不变量；不要在扫描器内悄悄修正规划层错误。
-- 修改行解码时，以 `append_decoded_row_for_table` 为单一入口，同时评估 TypedKVScan、TypedIndexLookUp 和 TypedPointGet。增加 common handle、生成列或特殊默认值前，应先核对 tablecodec 与 Go 行解码规则，而不是继续使用当前整数 handle 补列假设。
+- 修改共享的 `append_record` 行解码时，评估 `TypedKVScan`、`TypedIndexLookUp` 和 `TypedPointGet` 的调用条件。增加 common handle、生成列或特殊默认值前，核对 tablecodec 与 Go 行解码规则。
 - 修改 cursor 算法必须同时覆盖升序、降序、chunk 恰好满、跨多个 range、相邻/重叠 range 和 EOF；正向的 `key + 0x00` 与反向的“当前 key 作为上界”依赖 KV Iterator 的边界契约。
 - 修改错误或取消路径必须保持“关闭 iterator、清空当前 chunk、清空 page_keys”三项原子观察效果，否则悲观锁路径可能暴露半页或错锁键。
 - 修改 Detach/Rebind 时要明确 Retriever 快照所有权和 page_keys 是否可转移；当前约定是共享快照、复制游标、丢弃未消费锁键。缓存 PointGet 的形状检查还依赖 `ColumnIDs`。

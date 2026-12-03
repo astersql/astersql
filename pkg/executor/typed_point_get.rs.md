@@ -7,7 +7,7 @@
 ## 核心职责
 
 - `TypedPointGet` 用已固定的快照 `kv::Retriever` 做至多一次点查，不创建范围迭代器。主键/句柄计划直接编码 record key；唯一索引计划先编码并读取 index key、解出行句柄，再读取 record key（`TypedPointGet::next_inner`）。
-- 它把 record value 交给 `TypedKVScan::append_decoded_row_for_table` 解码到调用者提供的 `chunk::Chunk`，并记录本页实际返回的 record key 与扫描行数。
+- 它把 record value 交给 `TypedKVScan::append_point_row_for_table` 解码到调用者提供的 `chunk::Chunk`，并记录本页实际返回的 record key 与扫描行数。
 - `PointLockRuntime` 将 session/事务相关的本地写缓冲读取和悲观锁操作留在 session crate；本文件只实施 RC/RR 的点查锁顺序。
 - 对“唯一索引存在、对应行不存在”的强一致性读，使用结构化 consistency reporter 或兼容错误 8133 报告索引/记录不一致；弱一致性读返回空结果。
 - `RecreatedFromPlan`、`RebindRetriever` 和 `SharedTypedPointGet` 支撑形状不变的 prepared MaxTS 点查 actor 复用，同时确保每条语句改绑自己的快照与统计源。
@@ -34,7 +34,7 @@
 5. 索引计划优先用完整 `TableInfo`/`IndexInfo` 调 `GenIndexKey`；global index 用逻辑表 ID，local index 用物理表 ID。若缺少元数据则使用兼容编码路径。非 distinct 编码或缺失 index KV 都视为空结果。
 6. 索引值由 `DecodeIndexHandle` 解成 handle；若为 `PartitionHandle`，record key 使用其中的 partition ID，否则使用计划物理表 ID。句柄计划则要求 `handle: Some(i64)` 并直接创建 `kv::IntHandle`。
 7. 对 index key 和 record key 都通过 `get_and_lock_optional` 读取。record 缺失时：无索引则返回空；有索引且弱一致则返回空；强一致则报告 8133 数据不一致。
-8. record 存在时，decoder 按实际 table ID 解码一行到 chunk，只把 record key 放入 `page_keys`，并将 `scanned_rows` 加一。`TakeLockKeys` 以 `mem::take` 转移这些 key。
+8. record 存在时，decoder 按实际 table ID 解码一行到 chunk。旧行缺少提交时间戳元数据时进入回退分支。解码成功后将 record key 放入 `page_keys`，并将 `scanned_rows` 加一。`TakeLockKeys` 以 `mem::take` 转移这些 key。
 9. `Close` 只将 actor 标为 closed；缓存 actor 此后可复用。`Detach` 对非锁读克隆快照读取所需状态与 detached decoder，但锁读返回 `None`，避免把 session 绑定的锁运行时跨边界复制。
 
 ## 数据与状态
@@ -79,6 +79,8 @@
 一次 open 周期最多执行一次点查；`Close` 不释放 retriever，而是把 actor转为可复用状态。悲观行锁的实际持有、等待和释放属于 session/transaction 生命周期，不由本文件释放；本文件只传递 `lock_wait_ms` 并收集成功返回行的 key。
 
 ## 与 Go 版本的对应关系
+
+`append_point_row_for_table` 将 Go 提交 `b423d888b5f79ee45b0b9cbb3cc834dc5fdb386d` 的旧行提交时间戳回退接入现役点查。
 
 `RecreatedFromPlan` 对应 Go 的 `Init/Recreated` 复用意图，但 Rust 只接受严格相同且非锁、非显式分区的形状（调用侧还限制 MaxTS、无事务等条件）。
 

@@ -44,6 +44,8 @@
 
 `Chunk` 按列保存 `Datum`。旧行格式先用 schema 列 ID 建立位置表；虚拟列表面先填 `Null`，整型 PK、额外 handle 列和可完整恢复的 common-handle 主键列优先由 handle 填充，其余从行值或列的原始默认值取得。前缀主键与 `needs_restored_data` 列不能只凭 handle 恢复。
 
+旧行字节和表元数据都缺少 `_tidb_commit_ts` 时，按 `NewExtraCommitTSColInfo` 合成列元数据，并通过原始默认值解析将 `Null` 追加到结果。行值优先于表列元数据的原始默认值。
+
 `SnapshotRuntimeStats` 记录 Get RPC 数、处理时间、说明、read-pool 细节与 scan detail。`runtimeStatsWithSnapshot` 用 `Arc<Mutex<_>>` 共享统计；`Clone` 是锁内数据的深拷贝，`Merge` 使用各统计类型自身的累加语义。锁中毒时字符串/克隆路径降级为空或缺失，而 `Close` 的关键上报路径返回明确错误。
 
 ## 依赖与调用关系
@@ -58,7 +60,7 @@
 
 - “键不存在”使用 `PointGetErrorKind::NotFound` 表示，多数查找点将它转成正常的零行结果；编码、解码、锁、元数据或快照错误则通过 `?` 向上传播。
 - 分区索引越界在 `GetPhysID` 中使用 `expect`，意味着调用方必须保证计划索引与当前分区定义一致；但表已不再分区时会回退逻辑表 ID，这一点由 Rust 测试覆盖。
-- 全局索引没有分区元数据、旧行缺少列元数据、common handle/整型 handle 形态不符、校验和范围越界、解码器未初始化等都返回带上下文的 `PointGetError`。
+- 全局索引没有分区元数据、旧行缺少普通列元数据、common handle/整型 handle 形态不符、校验和范围越界、解码器未初始化等都返回带上下文的 `PointGetError`。
 - `verifyTxnScope` 对空作用域和 `global` 快速放行；其他作用域按物理 ID 校验，并分别生成表或表分区的 `InvalidPlacementPolicy` 错误。
 - 索引命中但行缺失是潜在一致性故障。仅在普通唯一索引且非弱一致读时报告，公共 handle 读或弱一致读不触发该报告。
 - 旧行格式不计算行校验和而写入 `Null`；校验和输入按列 ID 排序，避免表列存储顺序造成结果不稳定。
@@ -75,6 +77,8 @@
 可重复读 failpoint 位于唯一索引已解析 handle、第二次行 Get 之前，用来复现并发更新窗口；真实语义屏障由 `repeatable_read_point_get_barrier` 注入。Rust failpoint 测试只确认注入点可启用，完整并发场景来自 Go 测试/Go 实现语义。
 
 ## 与 Go 版本的对应关系
+
+Go 提交 `b423d888b5f79ee45b0b9cbb3cc834dc5fdb386d` 在 `decodeOldRowValToChunk` 解析原始默认值时补建缺失的提交时间戳列元数据。现役点查通过 `TypedPointGet` 使用共享行解码器的旧行回退。
 
 来源 e5c382810a：`Next` 在 DecodeRowValToChunk 成功后、校验和及虚拟列计算前，将每个 ExtraPhysTblID 输出列整列替换为实际行键 table_id；旧行解码先追加 NULL，避免为无公开元数据的合成列查默认值。全局索引返回的分区 ID 与普通分区 ID 使用同一补值位置。该 Go 形状仍是依赖注入模型，现役 typed 链路另见 typed_kv_scan.rs。
 

@@ -117,6 +117,27 @@ impl TypedKVScan {
         expected_table_id: i64,
         output: &mut chunk::Chunk,
     ) -> AdapterResult {
+        self.append_record(key, value, expected_table_id, output, false)
+    }
+
+    pub(crate) fn append_point_row_for_table(
+        &self,
+        key: kv::Key,
+        value: Vec<u8>,
+        expected_table_id: i64,
+        output: &mut chunk::Chunk,
+    ) -> AdapterResult {
+        self.append_record(key, value, expected_table_id, output, true)
+    }
+
+    fn append_record(
+        &self,
+        key: kv::Key,
+        value: Vec<u8>,
+        expected_table_id: i64,
+        output: &mut chunk::Chunk,
+        allow_legacy_commit_ts_fallback: bool,
+    ) -> AdapterResult {
         let (table_id, handle) =
             astersql_tablecodec::DecodeRecordKey(astersql_tablecodec::kv::Key(key.0.clone()))?;
         if table_id != expected_table_id {
@@ -130,6 +151,8 @@ impl TypedKVScan {
             .iter()
             .map(|column| (column.ID, Box::new(column.FieldType.clone())))
             .collect::<HashMap<_, _>>();
+        let legacy_point_row =
+            allow_legacy_commit_ts_fallback && !astersql_tablecodec::rowcodec::IsNewFormat(&value);
         let mut decoded = astersql_tablecodec::DecodeRowToDatumMap(
             Some(value),
             column_types,
@@ -154,12 +177,15 @@ impl TypedKVScan {
                 let entry = self
                     .retriever
                     .Get(&kv::Context::default(), key.clone(), &[])?;
-                if entry.CommitTs == 0 {
+                if entry.CommitTs != 0 {
+                    astersql_types::datum::NewUintDatum(entry.CommitTs)
+                } else if legacy_point_row {
+                    decoded.remove(&column.ID).unwrap_or_default()
+                } else {
                     return Err(errors::New(
                         "MV source record commit timestamp is unavailable",
                     ));
                 }
-                astersql_types::datum::NewUintDatum(entry.CommitTs)
             } else {
                 decoded.remove(&column.ID).unwrap_or_default()
             };

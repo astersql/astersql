@@ -35,6 +35,63 @@ use astersql_executor_internal_exec::adaptive_limit_controller::{
 };
 use astersql_util_memory::tracker::Tracker;
 
+#[test]
+fn TestDecodeOldRowValToChunkWithExtraCommitTS() {
+    use crate::adapter::ExecExecutor;
+    use crate::builder::BuildTypedPointGet;
+    use crate::physical_plan_runtime_test::{MemoryRetriever, context};
+    use astersql_meta_model::{ColumnInfo, NewExtraCommitTSColInfo, TableInfo};
+    use astersql_parser_mysql::r#type::TypeLonglong;
+    use astersql_planner_core_operator_physicalop::PointGetPlan;
+    use astersql_types::datum::NewIntDatum;
+
+    let column = ColumnInfo {
+        ID: 1,
+        FieldType: astersql_parser_types::NewFieldType(TypeLonglong),
+        ..Default::default()
+    };
+    let table_id = 1;
+    let handle = 1;
+    let mut plan = PointGetPlan::New(context());
+    plan.TblInfo = Some(TableInfo {
+        ID: table_id,
+        Columns: vec![column.clone()],
+        ..Default::default()
+    });
+    plan.Columns = vec![column.clone(), NewExtraCommitTSColInfo()];
+    plan.Handle = Some(handle);
+
+    for empty_row in [false, true] {
+        let (values, column_ids) = if empty_row {
+            (Vec::new(), Vec::new())
+        } else {
+            (vec![NewIntDatum(42)], vec![column.ID])
+        };
+        let row =
+            astersql_tablecodec::EncodeOldRow(None, values, column_ids, Vec::new(), None).unwrap();
+        let key = astersql_tablecodec::EncodeRowKeyWithHandle(
+            table_id,
+            Box::new(astersql_kv::IntHandle(handle)),
+        );
+        let retriever = Arc::new(MemoryRetriever::default());
+        retriever.Put(key, row);
+        let mut point = BuildTypedPointGet(&plan, retriever, 1, 1).unwrap();
+        point.Open().unwrap();
+        let mut chunk = point.NewChunk();
+        point
+            .Next(&mut chunk)
+            .unwrap_or_else(|err| panic!("empty_row={empty_row}: {err}"));
+        assert_eq!(chunk.NumRows(), 1, "empty_row={empty_row}");
+        let row = chunk.GetRow(0);
+        assert_eq!(row.IsNull(0), empty_row);
+        if !empty_row {
+            assert_eq!(row.GetInt64(0), 42);
+        }
+        assert!(row.IsNull(1), "empty_row={empty_row}");
+        point.Close().unwrap();
+    }
+}
+
 struct NoDomainSession;
 
 impl crate::builder::SessionContext for NoDomainSession {}
