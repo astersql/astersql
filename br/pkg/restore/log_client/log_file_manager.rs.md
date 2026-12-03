@@ -55,7 +55,7 @@ MetaKV 内容路径：
 5. DDL job history 只在非 Write CF 中直接保留。auto-ID 类键（`IID:`、`TID:`、`SID:`、`TARID`）以 `TruncateTS` 后的逻辑键去重，保留最大 TS，并用首次出现顺序保证稳定输出；其他 mDB 键不去重。
 6. `append_entry` 以 `ts < filter_ts` 放入第一个向量，否则放入第二个向量。去重在拆分前完成。
 
-SST 路径：`GetCompactionIter` 将迁移 compaction 包装为 `CompactedSSTs`；`GetIngestedSSTs` 展平 ingested group 并保留 rewrite 信息；`CountExtraSSTTotalKVs` 串接二者，对每个 `SSTs::GetSSTs()` 的 `TotalKvs` 做饱和累加。
+迁移产生的 compaction 由 `GetCompactionIter` 包装为 `CompactedSSTs`。`GetIngestedSSTs` 从 `WithMigrations` 取得通过时间窗过滤的 SST 元数据，按各文件的原表 ID 查找重写目标，每个文件生成一项 `CopiedSST`。`CountExtraSSTTotalKVs` 串接两种迭代器，对各文件的 `TotalKvs` 做饱和累加。
 
 ## 数据与状态
 

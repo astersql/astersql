@@ -478,38 +478,16 @@ impl WithMigrations {
         self.compactionDirs.clone()
     }
 
-    /// Storage-aware IngestedSSTs filter matching Go `WithMigrations.IngestedSSTs`
-    /// (production `stream::LoadIngestedSSTs` stub ignores file contents).
-    /// `IngestedSSTsFiltered`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
-    /// 留意空集合、取消上下文与默认值是否保持一致。
-    /// `IngestedSSTsFiltered` 数据流：调用方准备输入，本函数产出可断言结果或错误。
+    /// Collect the production iterator for fixtures ported from the Go tests.
     pub fn IngestedSSTsFiltered(
         &self,
         ctx: &Context,
         s: &dyn Storage,
-    ) -> Result<Vec<IngestedSSTRec>> {
-        let mut groups: HashMap<Vec<u8>, Vec<IngestedSSTRec>> = HashMap::new();
-        for path in &self.fullBackups {
-            let raw = s.ReadFile(ctx, path)?;
-            let rec: IngestedSSTRec =
-                serde_json::from_slice(&raw).map_err(|e| Error::new(e.to_string()))?;
-            groups.entry(rec.BackupUuid.clone()).or_default().push(rec);
-        }
-        // Go stream.IngestedSSTsGroup: Finished if ANY member finished; TS from first finished.
-        let mut out = Vec::new();
-        for (_uuid, mut items) in groups {
-            let finished = items.iter().any(|i| i.Finished);
-            let gts = items
-                .iter()
-                .find(|i| i.Finished)
-                .map(|i| i.AsIfTs)
-                .unwrap_or(u64::MAX);
-            if !finished || gts < self.startTS || gts > self.restoredTS {
-                continue;
-            }
-            out.append(&mut items);
-        }
-        Ok(out)
+    ) -> Result<Vec<IngestedSSTs>> {
+        let iter_ctx = astersql_br_pkg_utils_iter::Context::background();
+        astersql_br_pkg_utils_iter::AsSeq(&iter_ctx, self.IngestedSSTs(ctx, s))
+            .map(|item| item.map_err(Error::new))
+            .collect()
     }
 }
 

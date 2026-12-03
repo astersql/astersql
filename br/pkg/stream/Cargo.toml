@@ -19,6 +19,8 @@ astersql-br-pkg-stream-backupmetas = { package = "astersql-br-pkg-stream-backupm
 astersql-br-pkg-streamhelper = { package = "astersql-br-pkg-streamhelper", path = "../streamhelper" }
 astersql-br-pkg-utils-consts = { package = "astersql-br-pkg-utils-consts", path = "../utils/consts" }
 astersql-br-pkg-utils-iter = { package = "astersql-br-pkg-utils-iter", path = "../utils/iter" }
+kvproto = { git = "https://github.com/astersql/kvproto.git", tag = "v0.0.2-aster.20261031-s3-kms-context", default-features = false, features = ["protobuf-codec"] }
+protobuf = "=2.8.0"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

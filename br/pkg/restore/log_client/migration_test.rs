@@ -44,8 +44,8 @@ use crate::log_file_manager::{FileIndex, FileIndexIter, MetaNameIter};
 use crate::migration::{MetaWithMigrations, PhysicalWithMigrations, WithMigrations};
 use crate::stubs::Context;
 use crate::stubs::backuppb::{
-    DataFileGroup, DataFileInfo, DeleteFilesInPhysical, LogFileCompaction, MetaEdit, Metadata,
-    Migration, Span,
+    DataFileGroup, DataFileInfo, DeleteFilesInPhysical, IngestedSSTs, LogFileCompaction, MetaEdit,
+    Metadata, Migration, Span,
 };
 use crate::stubs::storeapi::{MemStorage, Storage};
 
@@ -782,7 +782,7 @@ fn pef(s: &dyn Storage, fb: &IngestedSSTRec, sn: i32) -> String {
 }
 
 // 按 FilesPrefixHint 排序后比对，忽略返回顺序。
-fn assert_full_backup_pfxs(got: &[IngestedSSTRec], expect: &[&str]) {
+fn assert_full_backup_pfxs(got: &[IngestedSSTs], expect: &[&str]) {
     // 只比对 prefix hint，不比对 UUID/TS，聚焦过滤集合正确性。
     let mut act: Vec<_> = got.iter().map(|i| i.FilesPrefixHint.clone()).collect();
     let mut exp: Vec<_> = expect.iter().map(|s| (*s).to_string()).collect();
@@ -860,9 +860,14 @@ fn test_restore_segmented() {
     wm.AddIngestedSSTs(pef(&strg, &ebk2, 1));
     // GroupFinished 由末段 Finished=true 决定；GroupTS 取末段 AsIfTs。
     wm.SetRestoredTS(91);
+    wm.SetStartTS(90);
     let got = wm.IngestedSSTsFiltered(&ctx, &strg).unwrap();
     // 前半虽 Finished=false，但同组完成后两段 prefix 都应出现。
-    assert_full_backup_pfxs(&got, &["001", "002"]);
+    assert!(
+        got.iter()
+            .map(|entry| entry.FilesPrefixHint.as_str())
+            .eq(["001", "002"])
+    );
 }
 
 /// Go `TestFilteredOut`.
@@ -1037,12 +1042,15 @@ fn test_error() {
     let strg = MemStorage::new();
     let path = "extbackupmeta_00000000";
     // 非法 JSON：触发解析/加载错误。
-    strg.WriteFile(&ctx, path, b"not-json").unwrap();
+    strg.WriteFile(&ctx, path, b"{not-json").unwrap();
     let mut wm = new_wm();
     // 路径加入 fullBackups，过滤时强制读取该坏文件。
     wm.AddIngestedSSTs(path.into());
     wm.SetRestoredTS(91);
     // 与 Go failpoint 类似：错误必须向上返回，不能静默跳过。
     let err = wm.IngestedSSTsFiltered(&ctx, &strg).unwrap_err();
-    assert!(!err.to_string().is_empty());
+    assert!(
+        err.to_string()
+            .contains("failed to read backup at extbackupmeta_00000000")
+    );
 }

@@ -449,9 +449,19 @@ impl LogFileManager {
         FlatMap(
             self.withMigrations.IngestedSSTs(ctx, self.storage.as_ref()),
             |group: IngestedSSTs| {
-                let rewritten = group.Rewritten.unwrap_or_default();
+                let default_rewrite = group.Rewritten.unwrap_or_default();
+                let rewrites = group.RewrittenTables;
                 Map(FromSlice(group.Files), move |file: File| {
-                    Box::new(CopiedSST::new(Some(file), rewritten.clone())) as Box<dyn SSTs + Send>
+                    let mut sst = CopiedSST::new(Some(file), default_rewrite.clone());
+                    if !rewrites.is_empty() {
+                        let table_id = sst.TableID();
+                        if let Some(&upstream) = rewrites.get(&table_id)
+                            && upstream != table_id
+                        {
+                            sst.Rewritten.Upstream = upstream;
+                        }
+                    }
+                    Box::new(sst) as Box<dyn SSTs + Send>
                 })
             },
         )

@@ -45,7 +45,7 @@
 3. 对保留项，`updateSkipMap` 先应用 meta/physical/logical 删除，随后 `Build` 追加每个 compaction 的 `Artifacts` 和所有 `IngestedSstPaths`。结果保留 builder 的三个时间戳供消费阶段继续过滤。
 4. `LogFileManager::FilterDataFiles` 先调用 `WithMigrations::Metas` 剔除整 meta 删除项，再对每个幸存项调用 `MetaWithMigrations::Physicals` 剔除整物理文件删除项，最后调用 `PhysicalWithMigrations::Logicals` 按 `DataFileInfo.RangeOffset` 剔除逻辑 span。其后 `log_file_manager.rs` 还会叠加 `IsMeta` 与 TS 过滤，并把结果转换为 `LogDataFileInfo`。
 5. `LogFileManager::GetCompactionIter` 调用 `WithMigrations::Compactions`。后者为每个 `compactionDirs` 元素创建 `Subcompactions(ctx, dir, storage, shiftStartTS, restoredTS)`，再用 `ConcatAll` 串接；实际目录扫描、解码和 input TS 过滤由 `Subcompactions` 承担。
-6. `LogFileManager::GetIngestedSSTs` 调用 `WithMigrations::IngestedSSTs`。后者通过 `stream::LoadIngestedSSTs` 按 `fullBackups` 加载并按 backup UUID 聚合，丢弃未完成组和 `GroupTS` 不在闭区间 `[startTS, restoredTS]` 内的组，再把组内 `PathedIngestedSSTs` 展平成 `IngestedSSTs`。
+6. `LogFileManager::GetIngestedSSTs` 调用 `WithMigrations::IngestedSSTs`。后者通过存储适配层调用 stream crate 的并行读取器，按 backup UUID 聚合 `fullBackups` 中的记录，组内保留路径顺序。完成标记提供 `GroupTS`。未完成组和时间戳超出闭区间 `[startTS, restoredTS]` 的组被过滤，其余分组展平为 `IngestedSSTs`。
 
 retain-latest-MVCC 验证是独立入口：`LogFileManager::ValidateRetainLatestMVCCCompactionCoverage` 委托 builder 遍历全部 compaction。单项解析仅接纳显式 `cal-shift-ts=true` 且 `minimal-compaction-size=0` 的注释；缺少 `from-ts`/`until-ts` 时回退到 protobuf 字段；缺少 shard 时视为 `1/1`。聚合器收集有效 interval，按恢复窗口、interval 起止点排序去重形成连续子段，并要求每个子段至少存在一套完整分片。
 
@@ -74,7 +74,7 @@ skip map 的关键不变量是“整删覆盖细删”。`skipMeta` 会用 `skip
 - `log_file_manager.rs` 提供 `MetaName`、`GroupIndex`、`FileIndex` 及三种迭代器别名，并提供 `Subcompactions` 读取 compaction 产物。
 - `stubs::backuppb` 提供本地迁移协议模型；当前 Rust `Migration` 仅有 `EditMeta`、`Compactions`、`IngestedSstPaths` 三组字段。
 - `stubs::storeapi::Storage` 是外部存储边界；`Context`、`Error`、`Result` 与 `berrors::ErrInvalidArgument` 承担错误表示。
-- `stubs::stream::{LoadIngestedSSTs, IngestedSSTsGroupExt}` 负责 ingested 元数据读取、分组及 `GroupFinished`/`GroupTS` 解释。
+- `stubs::stream::LoadIngestedSSTs` 将对象存储读取和取消信号接到 `stream_metas::LoadIngestedSSTs`，并把分组投影成恢复迭代器使用的模型。`IngestedSSTsGroupExt` 读取完成标记和对应的时间戳。
 - `serde_json` 仅用于 compact-log-backup `Comments` 的 JSON 反序列化。
 
 RustCodeGraph 的文件级索引把 `client.rs`、`log_file_manager.rs`、`migration_test.rs`、`export_test.rs`、`log_file_manager_test.rs` 等列为使用方；精确符号检索确认上述生产调用位置。图的 `callers/explore` 查询在本地超时，因此调用链结论以已索引源码和精确引用为准。
@@ -87,7 +87,7 @@ RustCodeGraph 的文件级索引把 `client.rs`、`log_file_manager.rs`、`migra
 - compact 注释为空、缺 `config`、未启用 `cal-shift-ts` 或 `minimal-compaction-size != 0` 时返回 `ok=false`，不是解析错误；它们不参与覆盖，最终可能由整体校验报“coverage incomplete”。
 - 非法 JSON、`fromTS > untilTS`、分片 index/total 为零或 index 大于 total 会立即返回带 `ErrInvalidArgument` 根因的注解错误。整体覆盖不足同样返回 `ErrInvalidArgument`，消息包含要求和目标窗口。
 - 注释省略 `from-ts`/`until-ts` 时会回退到 `LogFileCompaction` 字段；两处都为零时形成 `[0,0]` 的合法 interval，是否有用由目标窗口决定。
-- `Compactions` 和 `IngestedSSTs` 返回惰性 `TryNextor`，存储遍历、读取或解码错误在消费 `TryNext` 时传播，而不是在构造迭代器时发生。Rust 测试验证损坏的 compaction JSON 和 ingested 元数据错误不会被静默吞掉。
+- `IngestedSSTs` 在构造迭代器时完成并行读取和 UUID 分组，读取、解码和校验错误通过返回的 `TryNextor` 传播。成功时继续惰性过滤和展平。
 - `NeedSkip` 对缺失键返回 `false`。同路径 Go `migration.go` 当前把 `exists` 条件写反，随后可能解引用 nil；Rust 有意采用 `LogFilesSkipMapExt` 的正常语义并由 `parity_test.rs` 验证，不应为了逐字翻译恢复该缺陷。
 - Go `Build` 留有 `TruncatedTo`、`DestructPrefix` 的 TODO；当前 Rust stub `Migration` 也没有这些字段。因此文档只能确认三类已接线数据，不能声称支持前缀销毁或截断语义。
 
@@ -95,7 +95,7 @@ RustCodeGraph 的文件级索引把 `client.rs`、`log_file_manager.rs`、`migra
 
 本文件不创建线程、任务、通道、锁或事务，全部 API 为同步调用。builder 与 `WithMigrations` 都拥有自己的时间戳和集合；迭代器通过克隆捕获过滤状态，因此创建后不依赖调用者继续持有原对象，也不会回写原对象。
 
-`Storage` 以共享 trait 引用 `&dyn Storage` 传入，所有权和连接关闭由 `LogFileManager`/具体 storage 实现管理。`Compactions` 先为每个目录构造子迭代器并由 `ConcatAll` 顺序消费；`IngestedSSTs` 同样是串行组合管道。本文件没有并发读取保证以外的同步机制，若未来并行化，必须保持输出错误传播、同 backup UUID 的完成态聚合和确定的过滤边界。
+`Storage` 以共享 trait 引用 `&dyn Storage` 传入，所有权和连接关闭由 `LogFileManager` 或存储实现管理。`Compactions` 的子迭代器由 `ConcatAll` 顺序消费。`IngestedSSTs` 先委托 stream crate 并行读取至多 128 个对象，worker 退出后才返回迭代器，后续过滤和展平依次执行。
 
 资源消耗主要来自 map/path 克隆、覆盖验证的边界排序，以及按每个子段扫描全部 interval。现有覆盖算法大致为排序加 `O(B×I)` 检查（`B` 为去重边界数，`I` 为 interval 数）；一般 compaction 数量较小。若优化算法，需保持“同一子段必须由同一个 shardTotal 的完整分片组覆盖”，不能把不同 total 的分片混合计数。
 

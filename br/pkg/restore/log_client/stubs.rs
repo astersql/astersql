@@ -1159,6 +1159,8 @@ pub mod backuppb {
     pub struct IngestedSSTs {
         pub Files: Vec<File>,
         pub Rewritten: Option<RewrittenTableID>,
+        pub RewrittenTables: std::collections::HashMap<i64, i64>,
+        pub FilesPrefixHint: String,
         pub Finished: bool,
         pub BackupTs: u64,
     }
@@ -1648,7 +1650,7 @@ pub mod checkpoint {
 // stream 元数据：ingested SST 加载、SchemasReplace、表映射。
 pub mod stream {
     use super::backuppb::{DataFileInfo, PitrDBMap};
-    use super::{Context, Result};
+    use super::{Context, Error, Result};
     use std::collections::HashMap;
 
     #[derive(Clone, Debug, Default)]
@@ -1867,38 +1869,92 @@ pub mod stream {
         /// 留意空集合、取消上下文与默认值是否保持一致。
         /// `GroupTS` 数据流：调用方准备输入，本函数产出可断言结果或错误。
         fn GroupTS(&self) -> u64 {
-            self.first().map(|p| p.IngestedSSTs.BackupTs).unwrap_or(0)
+            self.iter()
+                .find(|p| p.IngestedSSTs.Finished)
+                .map(|p| p.IngestedSSTs.BackupTs)
+                .unwrap_or(u64::MAX)
         }
         /// `GroupFinished`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
         /// 留意空集合、取消上下文与默认值是否保持一致。
         /// `GroupFinished` 数据流：调用方准备输入，本函数产出可断言结果或错误。
         fn GroupFinished(&self) -> bool {
-            self.iter().all(|p| p.IngestedSSTs.Finished)
+            self.iter().any(|p| p.IngestedSSTs.Finished)
         }
     }
 
-    /// `LoadIngestedSSTs`：承担本模块局部职责，输入输出与错误语义需与 Go 对齐。
-    /// 留意空集合、取消上下文与默认值是否保持一致。
-    /// `LoadIngestedSSTs` 数据流：调用方准备输入，本函数产出可断言结果或错误。
+    /// Bridge log-client storage and cancellation to the stream metadata loader.
     pub fn LoadIngestedSSTs(
-        _ctx: &Context,
-        _s: &dyn super::storeapi::Storage,
+        ctx: &Context,
+        s: &dyn super::storeapi::Storage,
         paths: &[String],
     ) -> Box<dyn astersql_br_pkg_utils_iter::TryNextor<IngestedSSTsGroup>> {
-        let groups: Vec<IngestedSSTsGroup> = paths
-            .iter()
-            .map(|p| {
-                vec![PathedIngestedSSTs {
-                    Path: p.clone(),
-                    IngestedSSTs: super::backuppb::IngestedSSTs {
-                        Finished: true,
-                        BackupTs: 1,
-                        ..Default::default()
-                    },
-                }]
-            })
-            .collect();
-        astersql_br_pkg_utils_iter::FromSlice(groups)
+        use astersql_br_pkg_stream::stream_metas;
+        use astersql_br_pkg_utils_iter::{Context as IterContext, Fail, FromSlice, Map};
+
+        if let Some(err) = ctx.Err() {
+            return Fail(err.to_string());
+        }
+        let groups =
+            stream_metas::LoadIngestedSSTs(&IterContext::background(), paths, |read_ctx, path| {
+                let parent = ctx.clone();
+                let read_ctx = read_ctx.clone();
+                let storage_ctx = Context::WithCancellationSource(move || {
+                    parent
+                        .Err()
+                        .or_else(|| read_ctx.Done().then(|| Error::new(read_ctx.Err())))
+                });
+                if let Some(err) = storage_ctx.Err() {
+                    return Err(err.to_string());
+                }
+                s.ReadFile(&storage_ctx, path)
+                    .map_err(|err| err.to_string())
+            });
+        if let Some(err) = ctx.Err() {
+            return Fail(err.to_string());
+        }
+        match groups {
+            Ok(groups) => Map(
+                FromSlice(groups),
+                |group: stream_metas::IngestedSSTsGroup| {
+                    group
+                        .into_iter()
+                        .map(|backup| {
+                            let metadata = backup.IngestedSSTs;
+                            PathedIngestedSSTs {
+                                Path: backup.Path,
+                                IngestedSSTs: super::backuppb::IngestedSSTs {
+                                    Files: metadata
+                                        .files
+                                        .into_iter()
+                                        .map(|file| super::backuppb::File {
+                                            Name: file.name,
+                                            StartKey: file.start_key,
+                                            EndKey: file.end_key,
+                                            TotalBytes: file.total_bytes,
+                                            TotalKvs: file.total_kvs,
+                                            Size_: file.size,
+                                            Cf: file.cf,
+                                            Sha256: file.sha256,
+                                            ..Default::default()
+                                        })
+                                        .collect(),
+                                    RewrittenTables: metadata
+                                        .rewritten_tables
+                                        .into_iter()
+                                        .map(|entry| (entry.ancestor_upstream, entry.upstream))
+                                        .collect(),
+                                    FilesPrefixHint: metadata.files_prefix_hint,
+                                    Finished: metadata.finished,
+                                    BackupTs: metadata.as_if_ts,
+                                    ..Default::default()
+                                },
+                            }
+                        })
+                        .collect()
+                },
+            ),
+            Err(err) => Fail(err),
+        }
     }
 }
 

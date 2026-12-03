@@ -98,10 +98,70 @@ use crate::log_file_manager::{
 };
 use crate::migration::WithMigrations;
 use crate::stubs::Context;
-use crate::stubs::backuppb::{DataFileGroup, DataFileInfo, Metadata};
+use crate::stubs::backuppb::{DataFileGroup, DataFileInfo, Metadata, Migration};
 use crate::stubs::consts;
 use crate::stubs::kv_entry::Entry;
 use crate::stubs::storeapi::{MemStorage, Storage};
+use crate::stubs::tablecodec;
+
+#[test]
+fn test_ingested_sst_metadata_reaches_file_manager() {
+    let ctx = Context::Background();
+    let storage = Arc::new(MemStorage::new());
+    let path = "v1/ext_backups/finished/extbackupmeta";
+    let mut files = Vec::new();
+    for (id, total_kvs) in [(41, 2), (42, 3), (43, 5)] {
+        let key = tablecodec::EncodeTablePrefix(id);
+        files.push(serde_json::json!({
+            "Name": format!("table-{id}.sst"),
+            "StartKey": key,
+            "EndKey": key,
+            "TotalKvs": total_kvs,
+        }));
+    }
+    let metadata = serde_json::json!({
+        "BackupUuid": vec![7; 16],
+        "Finished": true,
+        "AsIfTs": 90,
+        "Files": files,
+        "RewrittenTables": [
+            {"AncestorUpstream": 41, "Upstream": 81},
+            {"AncestorUpstream": 42, "Upstream": 82}
+        ],
+    });
+    storage
+        .WriteFile(&ctx, path, &serde_json::to_vec(&metadata).unwrap())
+        .unwrap();
+    let builder = NewMigrationBuilder(0, 90, 100);
+    let mut manager = CreateLogFileManager(
+        &ctx,
+        LogFileManagerInit {
+            StartTS: 90,
+            RestoreTS: 100,
+            Storage: storage,
+            Migrations: builder.Build(&[]),
+            MigrationsBuilder: builder,
+            MetadataDownloadBatchSize: 8,
+            EncryptionManager: None,
+        },
+    )
+    .unwrap();
+    manager.BuildMigrations(&[Migration {
+        IngestedSstPaths: vec![path.to_owned()],
+        ..Default::default()
+    }]);
+
+    let iter_ctx = astersql_br_pkg_utils_iter::Context::background();
+    let result = CollectAll(&iter_ctx, manager.GetIngestedSSTs(&ctx).as_mut());
+    assert_eq!(result.Err, None);
+    let ssts = result.Item.unwrap();
+    let rewrites: Vec<_> = ssts
+        .iter()
+        .map(|sst| (sst.TableID(), sst.as_rewritten().unwrap().RewrittenTo()))
+        .collect();
+    assert_eq!(rewrites, [(41, 81), (42, 82), (43, 43)]);
+    assert_eq!(manager.CountExtraSSTTotalKVs(&ctx).unwrap(), 10);
+}
 
 // WriteCF 夹具：指定 Min/MaxTs，Path 固定为 w。
 fn wm(start: u64, end: u64, _min_begin: u64) -> DataFileInfo {

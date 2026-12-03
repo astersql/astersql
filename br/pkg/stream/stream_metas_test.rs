@@ -56,13 +56,19 @@
 //! Length 字段在 fake_data_files_v2 中固定为 4。
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use astersql_br_pkg_utils_iter::Context;
+use kvproto::brpb::IngestedSsTs;
+use protobuf::Message;
 
 use crate::stream_metas::{
-    FileGroupInfo, GetTSFromFile, MMOptAlwaysRunTruncate, MMOptAppendPhantomMigration,
-    MMOptInteractiveCheck, MMOptSkipLockingInTest, MergeMigrations, MigrationExtension,
-    NewMigration, ReplaceMetadata, SetTSToFile, StreamMetadataSet, TruncateSafePointFileName,
-    UpdateShiftTS, hashMigration, nameOf,
+    FileGroupInfo, GetTSFromFile, LoadIngestedSSTs, MMOptAlwaysRunTruncate,
+    MMOptAppendPhantomMigration, MMOptInteractiveCheck, MMOptSkipLockingInTest, MergeMigrations,
+    MigrationExtension, NewMigration, ReplaceMetadata, SetTSToFile, StreamMetadataSet,
+    TruncateSafePointFileName, UpdateShiftTS, hashMigration, nameOf,
 };
 use crate::stream_mgr::{GetStreamBackupMetaPrefix, NewMetadataHelper};
 use crate::stubs::MemStorage;
@@ -72,6 +78,115 @@ use crate::stubs::backuppb::{
     MigrationVersion,
 };
 use crate::stubs::errors::berrors;
+
+#[test]
+fn test_process_truncated_to_commit_adfdb35() {
+    let paths: Vec<_> = (0..=128).map(|index| index.to_string()).collect();
+    let started = (Mutex::new(0), Condvar::new());
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let groups = LoadIngestedSSTs(&Context::background(), &paths, |_, path| {
+        let index = path.parse::<usize>().unwrap();
+        peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        let (count, ready) = &started;
+        let mut count = count.lock().unwrap();
+        *count += 1;
+        ready.notify_all();
+        // Keep the first path blocked until a worker has advanced past the
+        // first 128 paths. At least one later path must complete before it.
+        let required = if index == 0 { 129 } else { 128 };
+        let (count, _) = ready
+            .wait_timeout_while(count, Duration::from_secs(5), |count| *count < required)
+            .unwrap();
+        let started = *count;
+        drop(count);
+        active.fetch_sub(1, Ordering::SeqCst);
+        if started < required {
+            return Err(format!(
+                "only {started} paths started while waiting for {required}"
+            ));
+        }
+        let metadata = IngestedSsTs {
+            backup_uuid: vec![7; 16],
+            files_prefix_hint: format!("prefix-{path}"),
+            as_if_ts: if index == 128 { 90 } else { 0 },
+            finished: index == 128,
+            ..Default::default()
+        };
+        Ok(metadata.write_to_bytes().unwrap())
+    })
+    .unwrap();
+
+    assert_eq!(peak.load(Ordering::SeqCst), 128);
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    assert!(group.iter().map(|entry| &entry.Path).eq(&paths));
+    assert!(
+        group[..128]
+            .iter()
+            .all(|entry| !entry.IngestedSSTs.finished)
+    );
+    assert!(group[128].IngestedSSTs.finished);
+    assert_eq!(group[128].IngestedSSTs.as_if_ts, 90);
+}
+
+#[test]
+fn test_process_truncated_to_commit_adfdb35_validates_groups() {
+    let paths = ["marker".to_owned(), "late".to_owned()];
+    let err = LoadIngestedSSTs(&Context::background(), &paths, |_, path| {
+        Ok(IngestedSsTs {
+            backup_uuid: vec![7; 16],
+            finished: path == "marker",
+            files_prefix_hint: path.to_owned(),
+            ..Default::default()
+        }
+        .write_to_bytes()
+        .unwrap())
+    })
+    .unwrap_err();
+    assert!(err.contains("07070707-0707-0707-0707-070707070707 at late"));
+    assert!(err.contains("after a finished one"));
+
+    let err = LoadIngestedSSTs(&Context::background(), &paths[..1], |_, _| {
+        Ok(IngestedSsTs {
+            backup_uuid: vec![7; 15],
+            ..Default::default()
+        }
+        .write_to_bytes()
+        .unwrap())
+    })
+    .unwrap_err();
+    assert!(err.contains("UUID has bad length(15)"));
+}
+
+#[test]
+fn test_process_truncated_to_commit_adfdb35_cancels_on_read_failure() {
+    let paths = ["missing".to_owned(), "in-flight".to_owned()];
+    let (started, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let cancelled = AtomicBool::new(false);
+    let parent = Context::background();
+    let err = LoadIngestedSSTs(&parent, &paths, |ctx, path| {
+        if path == "missing" {
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            return Err("file not found".to_owned());
+        }
+        started.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ctx.Done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        cancelled.store(ctx.Done(), Ordering::Relaxed);
+        Err(ctx.Err())
+    })
+    .unwrap_err();
+    assert_eq!(err, "failed to read backup at missing: file not found");
+    assert!(cancelled.load(Ordering::Relaxed));
+    assert!(!parent.Done());
+}
 
 // 用 hashMigration 比较，避免字段顺序导致 Debug 不等。
 fn require_migrations_equal(a: &Migration, b: &Migration) {

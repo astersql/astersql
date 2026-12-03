@@ -23,10 +23,13 @@
 //! MergeAndMigrateTo 在写 BASE 后清理 id<=seq 的追加文件。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use astersql_br_pkg_stream_backupmetas::ShiftTSStatus;
 use astersql_br_pkg_utils_consts::DefaultCF;
+use astersql_br_pkg_utils_iter::Context;
+use kvproto::brpb::{File, IngestedSsTs, RewrittenTableId};
 
 use crate::stubs::Storage;
 use crate::stubs::backuppb::{
@@ -39,6 +42,7 @@ use crate::stubs::errors::berrors;
 const baseMigrationSN: i32 = 0;
 const baseMigrationName: &str = "BASE";
 const metaSuffix: &str = ".meta";
+const MIGRATION_METADATA_DOWNLOAD_BATCH_SIZE: u32 = 128;
 /// 当前支持的 migration 协议版本（M2）。
 pub const SupportedMigVersion: MigrationVersion = MigrationVersion::M2;
 
@@ -73,7 +77,7 @@ impl Default for StreamMetadataSet {
         Self {
             DryRun: false,
             metadataInfos: HashMap::new(),
-            MetadataDownloadBatchSize: 128,
+            MetadataDownloadBatchSize: MIGRATION_METADATA_DOWNLOAD_BATCH_SIZE,
             Helper: crate::stream_mgr::NewMetadataHelper(),
             BeforeDoWriteBack: None,
         }
@@ -558,6 +562,180 @@ pub fn migIdOf(s: &str) -> Result<i32, Error> {
             "migration name {s} is not a valid number, perhaps `migrations` dir corrupted: {err}"
         ))
         .Annotate(berrors::ErrUnknown)
+    })
+}
+
+#[derive(Debug)]
+pub struct PathedIngestedSSTs {
+    pub Path: String,
+    pub IngestedSSTs: IngestedSsTs,
+}
+
+pub type IngestedSSTsGroup = Vec<PathedIngestedSSTs>;
+
+/// Load and decode metadata concurrently, then validate groups in path order.
+pub fn LoadIngestedSSTs(
+    ctx: &Context,
+    paths: &[String],
+    read: impl Fn(&Context, &str) -> Result<Vec<u8>, String> + Sync,
+) -> Result<Vec<IngestedSSTsGroup>, String> {
+    let (read_ctx, cancel) = Context::WithCancel(ctx);
+    let next = AtomicUsize::new(0);
+    let backups = Mutex::new(Ok((0..paths.len()).map(|_| None).collect::<Vec<_>>()));
+    let workers = paths
+        .len()
+        .min(MIGRATION_METADATA_DOWNLOAD_BATCH_SIZE as usize);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while !read_ctx.Done() {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = paths.get(index) else {
+                        break;
+                    };
+                    let result = read(&read_ctx, path)
+                        .and_then(|raw| decodeIngestedSSTs(&raw))
+                        .map_err(|err| format!("failed to read backup at {path}: {err}"));
+                    let mut outcomes = backups.lock().unwrap();
+                    let Ok(ordered) = &mut *outcomes else {
+                        break;
+                    };
+                    match result {
+                        Ok(metadata) => {
+                            ordered[index] = Some(PathedIngestedSSTs {
+                                Path: path.clone(),
+                                IngestedSSTs: metadata,
+                            });
+                        }
+                        Err(err) => {
+                            *outcomes = Err(err);
+                            cancel.Cancel();
+                        }
+                    }
+                }
+            });
+        }
+    });
+    cancel.Cancel();
+
+    let ordered = backups.into_inner().unwrap()?;
+    if ctx.Done() {
+        return Err(ctx.Err());
+    }
+    groupExtraBackups(ordered.into_iter().map(Option::unwrap))
+}
+
+fn groupExtraBackups(
+    backups: impl IntoIterator<Item = PathedIngestedSSTs>,
+) -> Result<Vec<IngestedSSTsGroup>, String> {
+    let mut groups = HashMap::<[u8; 16], IngestedSSTsGroup>::new();
+    for backup in backups {
+        let metadata = &backup.IngestedSSTs;
+        let uuid = metadata.backup_uuid.as_slice().try_into().map_err(|_| {
+            format!(
+                "the full backup UUID has bad length({}): {}",
+                metadata.backup_uuid.len(),
+                berrors::ErrInvalidArgument
+            )
+        })?;
+        let group = groups.entry(uuid).or_default();
+        if group
+            .last()
+            .is_some_and(|entry| entry.IngestedSSTs.finished)
+        {
+            let id = hex::encode(uuid);
+            let id = format!(
+                "{}-{}-{}-{}-{}",
+                &id[..8],
+                &id[8..12],
+                &id[12..16],
+                &id[16..20],
+                &id[20..]
+            );
+            return Err(format!(
+                "the extra full backup group {id} at {} encounters an extra full backup meta after a finished one: {}",
+                metadata.files_prefix_hint,
+                berrors::ErrInvalidArgument
+            ));
+        }
+        group.push(backup);
+    }
+    Ok(groups.into_values().collect())
+}
+
+// The Rust snapshot collector persists this JSON shape. Go writes brpb bytes.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct JsonIngestedSSTs {
+    rewritten_tables: Vec<JsonRewrittenTableId>,
+    files: Vec<JsonIngestedSSTFile>,
+    as_if_ts: u64,
+    files_prefix_hint: String,
+    finished: bool,
+    backup_uuid: Vec<u8>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct JsonRewrittenTableId {
+    ancestor_upstream: i64,
+    upstream: i64,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct JsonIngestedSSTFile {
+    name: String,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    total_bytes: u64,
+    total_kvs: u64,
+    cf: String,
+    size: u64,
+    cipher_iv: Vec<u8>,
+    crc64_xor: u64,
+}
+
+fn decodeIngestedSSTs(raw: &[u8]) -> Result<IngestedSsTs, String> {
+    match protobuf::parse_from_bytes(raw) {
+        Ok(metadata) => return Ok(metadata),
+        Err(err) if raw.trim_ascii_start().first() != Some(&b'{') => {
+            return Err(err.to_string());
+        }
+        Err(_) => {}
+    }
+    let metadata: JsonIngestedSSTs = serde_json::from_slice(raw).map_err(|err| err.to_string())?;
+    Ok(IngestedSsTs {
+        rewritten_tables: metadata
+            .rewritten_tables
+            .into_iter()
+            .map(|entry| RewrittenTableId {
+                ancestor_upstream: entry.ancestor_upstream,
+                upstream: entry.upstream,
+                ..Default::default()
+            })
+            .collect(),
+        files: metadata
+            .files
+            .into_iter()
+            .map(|file| File {
+                name: file.name,
+                start_key: file.start_key,
+                end_key: file.end_key,
+                total_bytes: file.total_bytes,
+                total_kvs: file.total_kvs,
+                cf: file.cf,
+                size: file.size,
+                cipher_iv: file.cipher_iv,
+                crc64xor: file.crc64_xor,
+                ..Default::default()
+            })
+            .collect(),
+        as_if_ts: metadata.as_if_ts,
+        files_prefix_hint: metadata.files_prefix_hint,
+        finished: metadata.finished,
+        backup_uuid: metadata.backup_uuid,
+        ..Default::default()
     })
 }
 
