@@ -1087,15 +1087,13 @@ fn get_canonical_plan_cost_ver2_inner<'a>(
                 width.max(2.0)
             ),
         );
-        let seek = if index_scan.Ranges.0.len() > 1 && index_scan.RangeInfo.is_empty() {
-            canonical_range_seek_cost(option, index_scan.Ranges.0.len() as f64, 40.7)
+        let scan = if index_scan.Ranges.0.len() > 1 && index_scan.RangeInfo.is_empty() {
+            let seek = canonical_range_seek_cost(option, index_scan.Ranges.0.len() as f64, 40.7);
+            costusage_dependency::sum_cost_ver2(&[scan, seek])
         } else {
-            costusage_dependency::new_zero_cost_ver2(costusage_dependency::trace_cost(Some(option)))
+            scan
         };
-        return Ok(costusage_dependency::mul_cost_ver2(
-            &costusage_dependency::sum_cost_ver2(&[scan, seek]),
-            1.0,
-        ));
+        return Ok(costusage_dependency::mul_cost_ver2(&scan, 1.0));
     }
     if let Some(scan) = any.downcast_ref::<physicalop::PhysicalTableScan>() {
         let width = canonical_row_size(plan)
@@ -1217,18 +1215,16 @@ fn get_canonical_plan_cost_ver2_inner<'a>(
                 1.0,
             ));
         }
-        let seek = if scan.Ranges.0.len() > 1
+        let scan_cost = if scan.Ranges.0.len() > 1
             && scan.RangeInfo.is_empty()
             && !inl.first().copied().unwrap_or(false)
         {
-            canonical_range_seek_cost(option, scan.Ranges.0.len() as f64, factor)
+            let seek = canonical_range_seek_cost(option, scan.Ranges.0.len() as f64, factor);
+            costusage_dependency::sum_cost_ver2(&[scan_cost, seek])
         } else {
-            costusage_dependency::new_zero_cost_ver2(costusage_dependency::trace_cost(Some(option)))
+            scan_cost
         };
-        return Ok(costusage_dependency::mul_cost_ver2(
-            &costusage_dependency::sum_cost_ver2(&[scan_cost, seek]),
-            1.0,
-        ));
+        return Ok(costusage_dependency::mul_cost_ver2(&scan_cost, 1.0));
     }
     if let Some(projection) = any.downcast_ref::<physicalop::PhysicalProjection>() {
         let child = plan.children().into_iter().next();

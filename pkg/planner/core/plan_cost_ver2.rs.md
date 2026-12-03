@@ -40,6 +40,7 @@
 1. `optimizer_runtime.rs` 初始化时安装 `GetCanonicalPlanCostVer2`；具体物理算子的 `get_plan_cost_ver2` 经 `routed_plan_cost_ver2` 进入本文件。
 2. `GetCanonicalPlanCostVer2` 把根计划、任务类型和 INL 标志组成根请求，压入显式工作栈。
 3. 对栈顶调用 `get_canonical_plan_cost_ver2_inner`。算子先取得非负基数与行宽，再按实际运行时类型进入特化公式。
+   TiKV 扫描只有在算子需要计入多区间寻址成本时才合并扫描和寻址两项。单项成本直接乘以系数，使追踪公式与 Go 一致。
 4. 若公式需要尚未计算的子计划，`cost_of_child` 将该请求写入 `CostWorklist.pending` 并返回内部“pending”错误；外层捕获后把子请求压栈。若同一键已在栈上，则报告物理计划环。
 5. 子请求成功后写入 `values`，再次处理父请求；根请求完成后移出缓存并返回。
 6. `base_physical_plan.rs` 对返回的 `costusage::CostVer2` 调用 `get_cost()`，将标量用于候选比较。
