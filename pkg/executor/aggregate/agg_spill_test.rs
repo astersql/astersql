@@ -27,6 +27,46 @@ use super::agg_stream_executor::StreamAggExec;
 use super::agg_util::{AggKind, AggMap, AggState, Aggregation, Chunk, Value};
 
 #[test]
+fn TestHashAggFinalizationErrorPropagation() {
+    for spill in [false, true] {
+        let input = HashAggInput {
+            chunks: vec![vec![vec![Value::Text("key".into()), Value::Integer(1)]]; 2],
+            group_columns: vec![0],
+            aggregations: vec![
+                Aggregation::new(AggKind::Count, None),
+                Aggregation::new(AggKind::Sum, Some(1)),
+                Aggregation::new(AggKind::Max, Some(1)),
+            ],
+        };
+        let mut exec = HashAggExec::new(input, 2, 2, 32, spill.then_some(1));
+        exec.open();
+
+        let mut finalized = Vec::new();
+        let result = exec.next_with_finalizer(|state, aggregate| {
+            finalized.push(aggregate.kind);
+            match aggregate.kind {
+                AggKind::Count => {
+                    let value = state.result(aggregate.kind);
+                    assert_eq!(value, Value::Integer(2));
+                    Ok(value)
+                }
+                AggKind::Sum => Err("finalization failed".to_owned()),
+                _ => Ok(state.result(aggregate.kind)),
+            }
+        });
+        assert_eq!(
+            result,
+            Err("finalization failed".to_owned()),
+            "spill={spill}"
+        );
+        assert_eq!(finalized, [AggKind::Count, AggKind::Sum]);
+        assert_eq!(exec.is_spill_triggered(), spill);
+        assert_eq!(exec.next().unwrap(), None, "spill={spill}");
+        exec.close();
+    }
+}
+
+#[test]
 /// 构造 SUM 聚合态 → 触发 spill → 逐分区 restore，断言条数与空盘状态。
 fn aggregate_spill_partitions_and_restores_real_states() {
     let aggregation = Aggregation::new(AggKind::Sum, Some(0));

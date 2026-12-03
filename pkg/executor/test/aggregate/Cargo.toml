@@ -20,5 +20,6 @@ legacy-tasks = ["task-1328"]
 "astersql-session" = { package = "astersql-session", path = "../../../session" }
 "astersql-testkit" = { package = "astersql-testkit", path = "../../../testkit" }
 "astersql-testkit-testsetup" = { package = "astersql-testkit-testsetup", path = "../../../testkit/testsetup" }
+"astersql-types" = { package = "astersql-types", path = "../../../types" }
 "astersql-util-serialization" = { package = "astersql-util-serialization", path = "../../../util/serialization" }
 "astersql-util-sqlexec" = { package = "astersql-util-sqlexec", path = "../../../util/sqlexec" }

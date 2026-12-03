@@ -41,6 +41,89 @@ use astersql_util_serialization::{
 };
 
 #[test]
+fn TestHashAggFinalizationError() {
+    use astersql_types::json_binary::{
+        CreateBinaryJSONWithCheck, ErrJSONObjectKeyTooLong, JsonErrorKind, JsonValue,
+        ParseBinaryJSONFromString,
+    };
+
+    let expected_error = ErrJSONObjectKeyTooLong.GetMsg();
+    assert_eq!(ErrJSONObjectKeyTooLong.Code(), 8129);
+    for (partial, final_workers) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+        for (key_len, v, grouped, with_count) in [
+            (65_535, 1, false, false),
+            (65_536, 2, false, false),
+            (65_536, 2, true, false),
+            (65_536, 2, true, true),
+        ] {
+            let key = if v == 1 { "a" } else { "b" }.repeat(key_len);
+            // The WHERE predicate admits one row. An empty input chunk lets the
+            // partial worker count still vary across the concurrency matrix.
+            let mut aggregations = Vec::new();
+            if with_count {
+                aggregations.push(Aggregation::new(AggKind::Count, None));
+            }
+            aggregations.push(Aggregation::new(AggKind::First, Some(0)));
+            let input = HashAggInput {
+                chunks: vec![vec![vec![Value::Text(key), Value::Integer(v)]], vec![]],
+                group_columns: if grouped { vec![1] } else { vec![] },
+                aggregations,
+            };
+            let mut exec = HashAggExec::new(input, partial, final_workers, 32, None);
+            exec.open();
+            let next = exec.next_with_finalizer(|state, aggregate| {
+                let value = state.result(aggregate.kind);
+                if aggregate.kind == AggKind::Count {
+                    assert_eq!(value, Value::Integer(1));
+                    return Ok(value);
+                }
+                let Value::Text(key) = value else {
+                    panic!("expected the JSON object key, got {value:?}");
+                };
+                let mut object = JsonObjectAgg::default();
+                object.update([(Some(key), SpillValue::Int64(v))]).unwrap();
+                let members = object
+                    .result()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| {
+                        let SpillValue::Int64(value) = value else {
+                            panic!("expected an integer JSON member, got {value:?}");
+                        };
+                        (key.clone(), JsonValue::I64(*value))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                CreateBinaryJSONWithCheck(members)
+                    .map(|json| Value::Text(json.String()))
+                    .map_err(|error| {
+                        assert_eq!(error.kind(), JsonErrorKind::ObjectKeyTooLong);
+                        error.to_string()
+                    })
+            });
+            let case = format!(
+                "partial={partial}/final={final_workers}, grouped={grouped}, count={with_count}"
+            );
+            if v == 1 {
+                let rows = next.unwrap().unwrap();
+                let [Value::Text(json)] = rows[0].as_slice() else {
+                    panic!("expected one JSON column, got {rows:?}");
+                };
+                assert_eq!(rows.len(), 1, "{case}");
+                assert_eq!(
+                    ParseBinaryJSONFromString(json).unwrap().GetElemCount(),
+                    1,
+                    "{case}"
+                );
+            } else {
+                assert_eq!(next.unwrap_err(), expected_error, "{case}");
+            }
+            assert_eq!(exec.next().unwrap(), None, "{case}");
+            exec.close();
+        }
+    }
+}
+
+#[test]
 fn test_sorted_json_agg_input_buffer_reuse() {
     const CHUNK_SIZE: usize = 32;
     for (type_code, width) in [

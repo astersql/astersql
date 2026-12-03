@@ -233,7 +233,7 @@
 use crate::agg_hash_final_worker::{FinalResult, HashAggFinalWorker};
 use crate::agg_hash_partial_worker::HashAggPartialWorker;
 use crate::agg_spill::ParallelHashAggSpillHelper;
-use crate::agg_util::{AggMap, AggState, Aggregation, Chunk, HashAggRuntimeStats};
+use crate::agg_util::{AggMap, AggState, Aggregation, Chunk, HashAggRuntimeStats, Value};
 use astersql_util_execdetails::execdetails::{HashStateRuntimeStats, RuntimeStatsColl};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -323,11 +323,20 @@ impl HashAggExec {
     }
     /// Next：首次调用时执行完整聚合，之后从结果队列弹出 chunk。
     pub fn next(&mut self) -> Result<Option<Chunk>, String> {
+        self.next_with_finalizer(|state, aggregation| Ok(state.result(aggregation.kind)))
+    }
+
+    /// Uses the same memory/spill pipeline with a fallible final aggregate evaluator.
+    /// The evaluator is used when the first call materializes the result queue.
+    pub fn next_with_finalizer(
+        &mut self,
+        mut finalize: impl FnMut(&AggState, &Aggregation) -> Result<Value, String>,
+    ) -> Result<Option<Chunk>, String> {
         if !self.opened {
             return Err("hash aggregate is not open".to_string());
         }
         if !self.executed {
-            if let Err(error) = self.execute() {
+            if let Err(error) = self.execute(&mut finalize) {
                 return Err(error);
             }
             self.executed = true;
@@ -342,7 +351,10 @@ impl HashAggExec {
     }
 
     /// 并行 Partial → Final 合并 → 可选 restore spill → 生成结果 chunk。
-    fn execute(&mut self) -> Result<(), String> {
+    fn execute(
+        &mut self,
+        finalize: &mut impl FnMut(&AggState, &Aggregation) -> Result<Value, String>,
+    ) -> Result<(), String> {
         let aggregations = Arc::new(self.input.aggregations.clone());
         let spill = self.spill_limit.map(|limit| {
             Arc::new(ParallelHashAggSpillHelper::new(
@@ -443,7 +455,7 @@ impl HashAggExec {
                 stats.AddRows(final_worker.hash_state_rows() as u64);
             }
             self.results
-                .extend(final_worker.generate_result(self.max_chunk_size));
+                .extend(final_worker.generate_result_with(self.max_chunk_size, &mut *finalize));
         }
         Ok(())
     }

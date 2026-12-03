@@ -129,16 +129,15 @@
 // }
 // generateResultAndSend 对应 Go 方法：接收者为 `w *HashAggFinalWorker`，保留控制流、错误返回和资源处理顺序。
 // impl HashAggFinalWorker {
-//     pub fn generateResultAndSend(&mut self, /* Go args: sctx sessionctx.Context, result *chunk.Chunk */) {
+//     pub fn generateResultAndSend(&mut self, /* Go args: sctx sessionctx.Context, result *chunk.Chunk */) /* Go returns: error */ {
 //     var finished bool
 //     exprCtx := sctx.GetExprCtx()
 // 循环说明：保留 Go 的迭代边界和提前退出条件，slice/chunk 的所有权语义暂不展开。
 //     for _, results := range w.partialResultMap.M {
 // 循环说明：保留 Go 的迭代边界和提前退出条件，slice/chunk 的所有权语义暂不展开。
 //         for j, af := range w.aggFuncs {
-// 错误处理说明：保留 Go err 变量的传播路径，错误类型后续统一接线。
 //             if err := af.AppendFinalResult2Chunk(exprCtx.GetEvalCtx(), results[j], result); err != nil {
-//                 logutil.BgLogger().Error("HashAggFinalWorker failed to append final result to Chunk", zap.Error(err))
+//                 return err
 //             }
 //         }
 // 分支说明：保留 Go 的条件判断顺序，涉及 nil/channel/state 的语义后续再接线。
@@ -152,10 +151,11 @@
 //             result, finished = w.receiveFinalResultHolder()
 // 分支说明：保留 Go 的条件判断顺序，涉及 nil/channel/state 的语义后续再接线。
 //             if finished {
-//                 return
+//                 return nil
 //             }
 //         }
 //     }
+//     return nil
 // }
 // }
 // sendFinalResult 对应 Go 方法：接收者为 `w *HashAggFinalWorker`，保留控制流、错误返回和资源处理顺序。
@@ -174,7 +174,10 @@
 //     updateExecTime(w.stats, execStart)
 // 分支说明：保留 Go 的条件判断顺序，涉及 nil/channel/state 的语义后续再接线。
 //     if w.spillHelper.isSpilledChunksIOEmpty() {
-//         w.generateResultAndSend(sctx, result)
+//         if err := w.generateResultAndSend(sctx, result); err != nil {
+//             w.outputCh <- &AfFinalResult{err: err}
+//             return
+//         }
 //     } else {
 // 循环说明：保留 Go 的迭代边界和提前退出条件，slice/chunk 的所有权语义暂不展开。
 //         for {
@@ -191,7 +194,10 @@
 //             if eof {
 //                 break
 //             }
-//             w.generateResultAndSend(sctx, result)
+//             if err := w.generateResultAndSend(sctx, result); err != nil {
+//                 w.outputCh <- &AfFinalResult{err: err}
+//                 return
+//             }
 //         }
 //     }
 // channel 说明：这里对应 Go channel 发送/接收或 select，不建立真实异步运行时。
@@ -319,7 +325,7 @@
 // }
 // */
 use crate::agg_spill::ParallelHashAggSpillHelper;
-use crate::agg_util::{AggMap, Aggregation, Chunk};
+use crate::agg_util::{AggMap, AggState, Aggregation, Chunk, Value};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -392,15 +398,33 @@ impl HashAggFinalWorker {
     }
     /// 取出全部 group，附加各聚合最终值，按 max_chunk_size 切成多个 FinalResult。
     pub fn generate_result(&mut self, max_chunk_size: usize) -> Vec<FinalResult> {
+        self.generate_result_with(max_chunk_size, |state, aggregation| {
+            Ok(state.result(aggregation.kind))
+        })
+    }
+
+    pub(crate) fn generate_result_with(
+        &mut self,
+        max_chunk_size: usize,
+        mut finalize: impl FnMut(&AggState, &Aggregation) -> Result<Value, String>,
+    ) -> Vec<FinalResult> {
         let mut chunks = Vec::new();
         let mut chunk = Chunk::new();
         for (_, (mut group, states)) in std::mem::take(&mut self.result) {
-            group.extend(
-                states
-                    .iter()
-                    .zip(self.aggregations.iter())
-                    .map(|(state, aggregation)| state.result(aggregation.kind)),
-            );
+            group.reserve(self.aggregations.len());
+            for (state, aggregation) in states.iter().zip(self.aggregations.iter()) {
+                match finalize(state, aggregation) {
+                    Ok(value) => group.push(value),
+                    Err(error) => {
+                        // Preserve batches already emitted and discard the pending chunk.
+                        chunks.push(FinalResult {
+                            chunk: Chunk::new(),
+                            error: Some(error),
+                        });
+                        return chunks;
+                    }
+                }
+            }
             chunk.push(group);
             // chunk 写满后切分，避免单次向主线程回传过大结果。
             if chunk.len() >= max_chunk_size.max(1) {

@@ -4213,6 +4213,7 @@ dependencies = [
  "astersql-session",
  "astersql-testkit",
  "astersql-testkit-testsetup",
+ "astersql-types",
  "astersql-util-serialization",
  "astersql-util-sqlexec",
 ]

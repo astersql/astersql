@@ -21,7 +21,8 @@
 - `pub fn with_runtime_stats(...) -> Self`：builder 风格地绑定 plan ID 与共享 `RuntimeStatsColl`，使下一次 `open` 创建 typed hash-state 统计。
 - `pub fn open(&mut self)`：清空旧结果、复位 `executed` 和运行时统计、设置 `opened = true`；只有已绑定统计集合时才创建 `HashStateRuntimeStats`。
 - `pub fn next(&mut self) -> Result<Option<Chunk>, String>`：未打开时报错；第一次调用执行 `execute`，成功后设置 `executed`，再从队首返回 chunk、传播 `FinalResult.error`，队列耗尽返回 `Ok(None)`。
-- `fn execute(&mut self) -> Result<(), String>`：文件的核心私有入口，负责 worker 编排、spill 收敛、空输入语义、统计和结果生成。
+- `pub fn next_with_finalizer`：与 `next` 共用执行和取队列流程，允许调用方为首次读取提供可失败的完成函数。
+- `fn execute`：文件的核心私有入口，负责 worker 编排、spill 收敛、空输入语义、统计和结果生成。
 - `pub fn close(&mut self)`：注册并取走 hash-state 统计，清空队列，复位打开/执行状态。互斥锁中毒会在此处通过 `expect` panic。
 - `pub fn is_spill_triggered(&self) -> bool`：测试/诊断接口，以 `runtime_stats.spill_count > 0` 判断本轮是否发生过 spill。
 
@@ -35,7 +36,7 @@
 6. 主线程构造 `final_concurrency` 个 `HashAggFinalWorker`。如果共享 helper 状态已不再是 `NoSpill`，每份非空 Partial 输出都继续调用 `spill`；否则按 worker 位置 `zip` 后调用 `merge_input`。这个“全量走同一路径”的分支保证同一 group 不会横跨内存 Final map 和磁盘恢复流。
 7. 只有第一个 Final worker 调用 `restore_from_disk`。这是有意设计：helper 的 `next_partition` 是单消费游标；聚合最终值与落在哪个 Final worker 无关，恢复到一个 worker 可避免多个消费者争抢分区。
 8. helper 曾触发 spill 或仍有磁盘数据时，`runtime_stats.spill_count` 加一。无分组且全部输入为空时，向第一个 Final worker注入一个 key 为空、每个聚合都为初始 `AggState` 的 map。
-9. 对每个 Final worker，先把 `hash_state_rows()` 累加到 typed 统计，再调用 `generate_result(max_chunk_size)`；生成的 `FinalResult` 依次进入 `results`。
+9. 对每个 Final worker，先把 `hash_state_rows()` 累加到 typed 统计，再把完成函数传给 `generate_result_with`；成功批次和错误结果依次进入 `results`。
 10. `next` 从 `results` 队首取结果；完成一次 `execute` 后不会重复计算。`close` 后再次 `next` 会因 `opened == false` 失败；重新 `open` 会允许同一份不可变输入再次执行。
 
 ## 数据与状态
@@ -57,7 +58,7 @@ spill helper 内部以 `Mutex<PartialResultSpill>` 保护磁盘存储，以原�
 - `HashAggPartialWorker::new → update_partial_result → shuffle_intermediate_data`：编码分组键、更新 `AggState`，必要时调用 `ParallelHashAggSpillHelper::set_need_spill/spill`，最后按 Murmur3 key 哈希分发。
 - `HashAggFinalWorker::new → merge_input`：校验 partial 状态宽度，并逐聚合调用 `AggState::merge`。
 - `HashAggFinalWorker::restore_from_disk`：循环调用 helper 的 `next_partition/restore_partition`，恢复并合并落盘 map。
-- `HashAggFinalWorker::generate_result`：对各状态调用最终值生成逻辑，并按最大行数切 chunk。
+- `HashAggFinalWorker::generate_result_with`：对内存或恢复后的状态调用完成函数，按最大行数生成批次，并把首个完成错误放入结果序列。
 - `HashStateRuntimeStats::AddRows` 与 `RuntimeStatsColl::RegisterStats`：分别发生在结果构建和关闭阶段。
 
 `Cargo.toml` 将 crate 根设为同目录 `lib.rs`。本文件实际使用的 crate 级外部依赖是 `astersql-util-execdetails`；其余核心类型来自同 crate 模块，而这些模块再使用 `astersql-executor-aggfuncs`、`astersql-util-chunk` 和 `astersql-util-serialization`。Cargo 还列出一组仅 Windows 目标启用的迁移依赖，但本文件当前可编译实现没有相应条件编译分支。
@@ -67,6 +68,7 @@ spill helper 内部以 `Mutex<PartialResultSpill>` 保护磁盘存储，以原�
 - `next` 在未 `open` 或已 `close` 状态下返回明确字符串错误；`open` 本身不返回 `Result`，也不验证列下标或聚合描述。
 - 非法分组列下标由 Partial worker 的 `get_group_key`/分组行提取路径返回，例如 `"group column 1 out of range"`；`aggregate_test.rs::test_random_panic_consume` 覆盖了错误上抛和关闭后拒绝读取。
 - Partial 线程返回的业务错误通过 join 结果汇总；线程 panic 被统一转换为字符串错误。Final 阶段当前不启动线程，因此不存在 Final thread panic 的转换路径。
+- Final worker 完成错误进入 `FinalResult.error`，按队列顺序由读取调用返回，错误批次没有输出行。
 - Final merge 会拒绝中间态数量与目标/聚合描述数量不一致，返回 `"partial result width mismatch"`。spill 的锁中毒、序列化、磁盘读写和恢复错误以 `String` 传播；不过若恢复值类型不符，`expect("restored aggregate state type")` 会 panic。
 - `close` 注册统计时使用 `Mutex::lock().expect(...)`，锁中毒会 panic，而不是返回错误；没有绑定统计集合时该分支被跳过。`close` 可重复调用，第二次没有待注册统计，测试 `aggregate_test.rs::test_issue50849` 验证了幂等关闭。
 - `spill_limit` 的触发比较来自 helper：聚合估算内存达到限额五分之一即可置 `NeedSpill`。限额极小会很早触发；`None` 完全禁用执行器级 spill。
