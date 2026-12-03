@@ -1156,8 +1156,7 @@ pub(super) fn decode_relational_row_value(
         .iter()
         .filter(|column| column.IsGenerated() && !column.GeneratedStored)
     {
-        let expression = crate::dml_runtime::ParseGeneratedExpr(&column.GeneratedExprString)?;
-        let value = crate::dml_runtime::EvalExpr(&expression, &row, None)?;
+        let value = decode_virtual_generated_value(column, &row, datums.get(&column.ID))?;
         row.insert(column.Name.L.clone(), value);
     }
     if !table.PKIsHandle && !table.IsCommonHandle && table.GetAutoIncrementColInfo().is_none() {
@@ -1167,6 +1166,25 @@ pub(super) fn decode_relational_row_value(
         );
     }
     Ok((handle.IsInt().then(|| handle.IntValue()).unwrap_or(0), row))
+}
+
+pub(super) fn decode_virtual_generated_value(
+    column: &astersql_meta_model::ColumnInfo,
+    row: &HashMap<String, Option<String>>,
+    stored: Option<&astersql_types::datum::Datum>,
+) -> SessionResult<Option<String>> {
+    let expression = crate::dml_runtime::ParseGeneratedExpr(&column.GeneratedExprString)?;
+    if column.GetType() == astersql_parser_mysql::r#type::TypeTimestamp
+        && super::mysql_timestamp::timestamp_generation(&expression)
+    {
+        // Use the writer's evaluated UTC instant. Old rows without the field
+        // still have the source data needed for a UTC evaluation.
+        return match stored {
+            Some(datum) => datum_to_runtime_value(datum, Some(column)),
+            None => relational_expression_value(&expression, row),
+        };
+    }
+    crate::dml_runtime::EvalExpr(&expression, row, None)
 }
 
 /// Necessary integer-primary-key conditions evaluated on the physical handle.
@@ -1933,6 +1951,19 @@ pub(super) fn scan_relational_secondary_index_window(
                         let (_, datum) = astersql_tablecodec::codec::DecodeOne(&bytes)
                             .map_err(|error| session_error("decode covering index datum", error))?;
                         let column = &table.Columns[indexed.Offset as usize];
+                        let datum =
+                            if column.GetType() == astersql_parser_mysql::r#type::TypeTimestamp {
+                                astersql_tablecodec::Unflatten(
+                                    datum,
+                                    Box::new(column.FieldType.clone()),
+                                    Some(astersql_tablecodec::time::UTC),
+                                )
+                                .map_err(|error| {
+                                    session_error("decode covering index TIMESTAMP", error)
+                                })?
+                            } else {
+                                datum
+                            };
                         row.insert(
                             column.Name.L.clone(),
                             datum_to_runtime_value(&datum, Some(column))?,

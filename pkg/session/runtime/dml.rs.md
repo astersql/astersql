@@ -280,3 +280,7 @@ Ready采用上述聚焦测试、格式化、lint及差异检查；`make lint`退
 ## PostgreSQL CHECK / NOT NULL metadata
 
 PG CHECK validation consumes PostgreSQLChecks when present and renders column references against current metadata, preserving enforcement across rename. Native constraints keep their original expression path.
+
+## MySQL 时区生成列索引
+
+显式 TIMESTAMP 写入规范为 UTC。普通 UPDATE 固定语句时钟，在生成列和索引变更前应用自动更新时间。其 STRICT 分支核对非唯一虚拟时间戳索引换键前的存在性。

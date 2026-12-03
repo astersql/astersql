@@ -196,3 +196,7 @@ PG10-10：保留解析器 PostgreSQLCapabilityError 的来源及能力诊断，�
 ## 2026-11-07 任务29外部对象空关系
 
 pg_table导出pg_empty_catalog_select（替代原pg_tablespace_catalog_select），由既有PgNamespaceFact/PgRoleFact为四类已注册空目录计算SELECT；不增加worker请求或授权引擎。调用侧与任务28保持同一权限算法。
+
+## MySQL 时区生成列索引
+
+注册私有 `mysql_timestamp` 模块，由关系表达式、SET、DML 和索引扫描共享会话时间转换。

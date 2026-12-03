@@ -66,12 +66,19 @@ impl ConcreteSession {
                     "[executor:8273]Validation of partial indexes requires tidb_enable_fast_table_check=ON",
                 ));
             }
+            let slow = !self.state.borrow().fast_table_check;
             for index in info.Indices.iter().filter(|index| {
-                (index.MVIndex || (index.Global && index.State == astersql_meta_model::StatePublic))
+                (index.MVIndex
+                    || (index.State == astersql_meta_model::StatePublic
+                        && (index.Global
+                            || (slow
+                                && !index.IsColumnarIndex()
+                                && !index.HasCondition()
+                                && (!index.Primary || !info.HasClusteredIndex())))))
                     && (statement.statement_type == ast::AdminStmtType::CheckTable
                         || index.Name.L.eq_ignore_ascii_case(&statement.index))
             }) {
-                self.check_multi_valued_index(&info, index)?;
+                self.check_physical_index(&info, index)?;
             }
         }
         Ok(())
@@ -80,7 +87,7 @@ impl ConcreteSession {
     /// Check each physical index entry against the row at the same snapshot.
     /// The offsets refer to the original index scan, before deduplicating the
     /// record keys used for table reads.
-    fn check_multi_valued_index(
+    fn check_physical_index(
         &self,
         table: &astersql_meta_model::TableInfo,
         index: &astersql_meta_model::IndexInfo,

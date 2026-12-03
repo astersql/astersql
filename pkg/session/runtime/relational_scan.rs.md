@@ -110,3 +110,7 @@ Index merge 是本文件唯一显式多线程区域：`std::thread::scope` 让 w
 ### 来源 e48ac5fef19ea30a3cae73606ca8ad27c538e7f3 对齐
 
 来源 e48ac5fef1 的必要局部接线：复用既有索引与顺序选择，只对非 PostgreSQL、无事务或锁、无分区、无 JOIN/聚合/DISTINCT/窗口、零 OFFSET 的有序 LIMIT 且完整整数索引覆盖投影的扫描，补 IN/NULL 点前缀、编码键去重和直接索引 KV 解码。行读取继续使用既有快照索引游标。configure_covering_index_request 在既有请求构造边界生成对应的 tipb Scan→Limit DAG 和键范围，调用 Ranger 证明及 DistSQL 构造器确定并发；NULL 仍不能证明唯一。本增量没有新增完整 coprocessor transport 或优化器。
+
+## MySQL 时区生成列索引
+
+覆盖索引中的 TIMESTAMP 先按列元数据解码为 UTC 时刻。表值与回填路径共用虚拟列解码，对持久化的生成 TIMESTAMP 使用写入时的 UTC 结果，缺字段时按 UTC 计算。

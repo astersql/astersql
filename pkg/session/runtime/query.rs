@@ -8910,10 +8910,16 @@ impl ConcreteSession {
         })
         .flatten();
         let handle_ranges = relational_row_scan_ranges(&table, None);
-        let secondary_index_access = primary_key_access_ranges
-            .is_none()
-            .then(|| self.relational_secondary_index_access(&table, statement))
-            .flatten()
+        let hinted_timestamp_index =
+            self.relational_hinted_timestamp_index(&table, statement, source, read_committed);
+        let uses_hinted_timestamp_index = hinted_timestamp_index.is_some();
+        let secondary_index_access = hinted_timestamp_index
+            .or_else(|| {
+                primary_key_access_ranges
+                    .is_none()
+                    .then(|| self.relational_secondary_index_access(&table, statement))
+                    .flatten()
+            })
             .map(|mut access| {
                 if has_lock {
                     access.covering = false;
@@ -8964,6 +8970,7 @@ impl ConcreteSession {
                 .is_some_and(relational_expression_has_window)
         });
         let limit_pushdown_safe = !has_window
+            && !uses_hinted_timestamp_index
             && table.GetPartitionInfo().is_none()
             && !read_committed
             && right_table.is_none()
@@ -9131,7 +9138,7 @@ impl ConcreteSession {
             )?
         } else if let Some(access) = secondary_index_access
             .as_ref()
-            .filter(|access| access.ranges.len() > 1)
+            .filter(|access| uses_hinted_timestamp_index || access.ranges.len() > 1)
         {
             self.scan_registered_table_at_with_index_window(
                 &table,
@@ -9707,7 +9714,20 @@ impl ConcreteSession {
             projected
         };
         let mut projected = projected;
-        if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
+        if self.sql_dialect() == ast::SqlDialect::MySQL {
+            let zone = *self.time_zone.borrow();
+            for row in &mut projected {
+                for (value, field) in row.iter_mut().zip(&result_fields) {
+                    if value != SHOW_NULL_CELL
+                        && field.as_ref().is_some_and(|field| {
+                            field.column.GetType() == astersql_parser_mysql::r#type::TypeTimestamp
+                        })
+                    {
+                        *value = super::mysql_timestamp::timestamp_from_storage(value, zone)?;
+                    }
+                }
+            }
+        } else if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
             // Storage carries UTC instants; format declared timestamptz columns
             // using this reader's session TimeZone, including SELECT *.
             for row in &mut projected {

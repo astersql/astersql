@@ -2680,6 +2680,9 @@ pub(super) fn relational_expression_value(
                     .map_err(|error| session_error("validate TIDB_VERSION arguments", error))?;
                     Ok(Some(astersql_expression::tidb_version()))
                 }
+                "timestamp" if Args.len() == 1 => relational_expression_value(&Args[0], row)?
+                    .map(|value| super::mysql_timestamp::timestamp_function(&value))
+                    .transpose(),
                 "date_format" if Args.len() == 2 => {
                     let Some(value) = relational_expression_value(&Args[0], row)? else {
                         return Ok(None);

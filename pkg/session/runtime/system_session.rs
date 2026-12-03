@@ -2158,10 +2158,12 @@ pub(super) fn generate_index_backfill_records(
                 .iter()
                 .filter(|col| col.IsGenerated() && !col.GeneratedStored)
             {
-                let expr = crate::dml_runtime::ParseGeneratedExpr(&col.GeneratedExprString)
-                    .map_err(|e| e.to_string())?;
-                let value =
-                    crate::dml_runtime::EvalExpr(&expr, &row, None).map_err(|e| e.to_string())?;
+                let value = super::relational_scan::decode_virtual_generated_value(
+                    col,
+                    &row,
+                    datums.get(&col.ID),
+                )
+                .map_err(|e| e.to_string())?;
                 let datum = runtime_value_to_datum(value.as_ref(), col, flags)
                     .map_err(|e| e.to_string())?;
                 row.insert(col.Name.L.clone(), value);

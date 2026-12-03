@@ -1290,8 +1290,8 @@ fn test_issue60926() {
 
 #[test]
 fn test_issue66753() {
-    let (store, _domain) = CreateMockStoreAndDomain();
-    let mut tk = NewTestKit(store);
+    let (store, domain) = CreateMockStoreAndDomain();
+    let mut tk = NewTestKit(store.clone());
     exec_all(
         &mut tk,
         &[
@@ -1351,9 +1351,93 @@ fn test_issue66753() {
     );
     tk.MustQuery(indexed_hour, Vec::new())
         .Check(Rows(&["2026-03-05 22:00:00"]));
+    let request = store.last_select_request_for_test().unwrap().unwrap();
+    assert_eq!(request.access_path, "IndexReader");
+    let [range] = request
+        .request
+        .KeyRanges
+        .as_ref()
+        .unwrap()
+        .FirstPartitionRange()
+    else {
+        panic!("expected a single rebuilt index range");
+    };
+    tk.MustQuery(base_row, Vec::new())
+        .Check(Rows(&["3 2026-03-05 22:35:40.500 2026-03-05 22:00:00"]));
+
+    // Corrupt only the index to verify that the covering read, slow check and
+    // strict update observe KV state independently from the base-row result.
+    domain.storage_handle().with_storage(|storage| {
+        let snapshot = storage.GetSnapshot(storage.CurrentVersion("global").unwrap());
+        let mut it = snapshot
+            .Iter(range.StartKey.clone(), Some(range.EndKey.clone()))
+            .unwrap();
+        assert!(it.Valid());
+        let key = it.Key();
+        it.Next().unwrap();
+        assert!(!it.Valid(), "the old keys must have been removed");
+        it.Close();
+        let mut txn = storage.Begin(&[]).unwrap();
+        txn.Delete(key).unwrap();
+        txn.Commit(&astersql_kv::Context::default()).unwrap();
+    });
+    assert!(tk.MustQuery(indexed_hour, Vec::new()).Rows().is_empty());
+    for sql in [
+        "ADMIN CHECK TABLE t_tz_idx",
+        "ADMIN CHECK INDEX t_tz_idx idx_v2",
+    ] {
+        let error = tk.Exec(sql, Vec::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("index entry is missing"),
+            "{error}"
+        );
+    }
+    tk.MustExec(
+        "SET timestamp = UNIX_TIMESTAMP('2026-03-05 23:35:40.500')",
+        Vec::new(),
+    );
+    let error = tk
+        .Exec("UPDATE t_tz_idx SET v = v + 1 WHERE id = 1", Vec::new())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("old generated TIMESTAMP index entry is missing"),
+        "{error}"
+    );
     tk.MustQuery(base_row, Vec::new())
         .Check(Rows(&["3 2026-03-05 22:35:40.500 2026-03-05 22:00:00"]));
     tk.MustExec("SET timestamp = DEFAULT", Vec::new());
+}
+
+#[test]
+fn test_issue66753_timestamp_clock_respects_fractional_time_zone_and_noop() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = NewTestKit(store);
+    exec_all(
+        &mut tk,
+        &[
+            "USE test",
+            "SET time_zone = '+05:30'",
+            "CREATE TABLE t_tz_clock (id INT PRIMARY KEY, v INT, updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3))",
+            "INSERT INTO t_tz_clock VALUES (1, 1, '2026-03-06 01:50:57.000')",
+            "SET time_zone = '+00:00'",
+            "SET timestamp = UNIX_TIMESTAMP('2026-03-05 21:20:57.250')",
+            "UPDATE t_tz_clock SET v = 1 WHERE id = 1",
+        ],
+    );
+    let updated_at = "SELECT updated_at FROM t_tz_clock WHERE id = 1";
+    tk.MustQuery(updated_at, Vec::new())
+        .Check(Rows(&["2026-03-05 20:20:57.000"]));
+    tk.MustExec(
+        "UPDATE t_tz_clock SET v = 2, updated_at = updated_at WHERE id = 1",
+        Vec::new(),
+    );
+    tk.MustQuery(updated_at, Vec::new())
+        .Check(Rows(&["2026-03-05 20:20:57.000"]));
+    tk.MustExec("UPDATE t_tz_clock SET v = 3 WHERE id = 1", Vec::new());
+    tk.MustQuery(updated_at, Vec::new())
+        .Check(Rows(&["2026-03-05 21:20:57.250"]));
 }
 
 #[test]

@@ -440,3 +440,7 @@ PG普通SELECT及描述通过现有relational递归处理已登记函数，输�
 ## PostgreSQL 持久标量函数查询绑定
 
 投影描述和执行共同解析持久 SQL 函数与已注册回调的 namespace 和输入签名。含持久函数调用的 SELECT 进入完整查询路径，函数结果列采用声明类型，行值由当前绑定的函数对象求值。
+
+## MySQL 时区生成列索引
+
+虚拟 TIMESTAMP 本地索引可在单表覆盖查询中承接显式 USE/FORCE INDEX。筛选后再处理 LIMIT，输出时按会话时区显示 UTC TIMESTAMP。

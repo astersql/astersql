@@ -1431,6 +1431,21 @@ impl ConcreteSession {
                     crate::dml_runtime::EvalExpr(&Args[0], row, None)?
                         .map(|value| value.to_lowercase())
                 }
+                _ if self.sql_dialect() == ast::SqlDialect::MySQL
+                    && column.GetType() == astersql_parser_mysql::r#type::TypeTimestamp
+                    && super::mysql_timestamp::timestamp_generation(&expression) =>
+                {
+                    let local = self.mysql_timestamp_expression_row(table, row)?;
+                    relational_expression_value(&expression, &local)?
+                        .map(|value| {
+                            super::mysql_timestamp::timestamp_for_storage(
+                                &value,
+                                column.GetDecimal(),
+                                *self.time_zone.borrow(),
+                            )
+                        })
+                        .transpose()?
+                }
                 _ => crate::dml_runtime::EvalExpr(&expression, row, None)?,
             };
             if self.sql_dialect() == ast::SqlDialect::PostgreSQL
@@ -3406,6 +3421,19 @@ impl ConcreteSession {
                         )
                     })?;
                 }
+                if self.sql_dialect() == ast::SqlDialect::MySQL
+                    && let Some(column) = column_info
+                    && column.GetType() == astersql_parser_mysql::r#type::TypeTimestamp
+                    && !from_select
+                    && is_typed_literal(expression)
+                    && let Some(text) = value.as_deref()
+                {
+                    value = Some(super::mysql_timestamp::timestamp_for_storage(
+                        text,
+                        column.GetDecimal(),
+                        *self.time_zone.borrow(),
+                    )?);
+                }
                 row.insert(column.clone(), value);
             }
             for column in table
@@ -4473,6 +4501,7 @@ impl ConcreteSession {
         };
         let mlog = RuntimeMLog::for_table(self, database, &table, flags)?;
         self.record_transaction_table_write(&table);
+        let statement_timestamp = self.mysql_statement_timestamp();
         let matches_plan = |row: &HashMap<String, Option<String>>| -> SessionResult<bool> {
             if let Some(predicate) = plan.Predicate.as_ref() {
                 Ok(relational_truth(
@@ -5032,6 +5061,18 @@ impl ConcreteSession {
                         )
                     })?;
                 }
+                if self.sql_dialect() == ast::SqlDialect::MySQL
+                    && let Some(column_info) = column_info
+                    && column_info.GetType() == astersql_parser_mysql::r#type::TypeTimestamp
+                    && is_typed_literal(expression)
+                    && let Some(text) = value.as_deref()
+                {
+                    value = Some(super::mysql_timestamp::timestamp_for_storage(
+                        text,
+                        column_info.GetDecimal(),
+                        *self.time_zone.borrow(),
+                    )?);
+                }
                 row.insert(column.clone(), value);
             }
             let auto_id_column = table
@@ -5057,6 +5098,13 @@ impl ConcreteSession {
                 self.allocate_runtime_auto_id(table.ID, Some(value), allocator_kind, 1, 1)?;
                 rebase_count += 1;
             }
+            self.apply_mysql_on_update_timestamp(
+                &table,
+                &original,
+                &mut row,
+                plan.Assignments.iter().map(|(name, _)| name.as_str()),
+                statement_timestamp,
+            )?;
             self.evaluate_generated_columns(&table, &mut row)?;
             if returning.is_some() {
                 returning_rows.push((0, row.clone()));
@@ -5098,12 +5146,10 @@ impl ConcreteSession {
                 }
                 mutations.push((old_key, None));
             }
-            mutations.extend(relational_index_mutations(
-                &table,
-                Some(&original),
-                Some(&row),
-                flags,
-            )?);
+            let index_writes =
+                relational_index_mutations(&table, Some(&original), Some(&row), flags)?;
+            self.check_strict_timestamp_index_update(&table, &index_writes)?;
+            mutations.extend(index_writes);
             mutations.push((new_key, Some(new_value)));
             if let Some(mlog) = &mlog
                 && mlog.tracked_changed(&table, &original, &row)

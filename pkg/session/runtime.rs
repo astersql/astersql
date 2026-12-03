@@ -136,6 +136,7 @@ pub use pg_table::{
 };
 mod pg_sequence;
 pub use pg_sequence::PgSequenceCommand;
+mod mysql_timestamp;
 #[cfg(test)]
 mod pg_schema_test;
 mod pg_temporal;

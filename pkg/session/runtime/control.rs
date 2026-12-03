@@ -4465,6 +4465,17 @@ impl ConcreteSession {
             .or_else(|| name.strip_prefix("global."))
             .unwrap_or(&name)
             .to_owned();
+        if !global_scope {
+            match name.as_str() {
+                astersql_sessionctx_vardef::TiDBFastCheckTable => {
+                    return Ok(u8::from(self.state.borrow().fast_table_check).to_string());
+                }
+                astersql_sessionctx_vardef::TiDBTxnAssertionLevel => {
+                    return Ok(self.state.borrow().txn_assertion_level.clone());
+                }
+                _ => {}
+            }
+        }
         if name == astersql_sessionctx_vardef::TiDBPagingSizeBytes {
             return Ok(astersql_sessionctx_vardef::PagingSizeBytes
                 .Load()
@@ -4953,6 +4964,14 @@ impl ConcreteSession {
             }
             ast::ExprKind::Function { FnName, .. } if FnName.L.eq_ignore_ascii_case("now") => {
                 Ok(format_system_time(SystemTime::now()))
+            }
+            ast::ExprKind::Function { FnName, Args, .. }
+                if self.sql_dialect() == ast::SqlDialect::MySQL
+                    && FnName.L == "unix_timestamp"
+                    && Args.len() == 1 =>
+            {
+                let value = self.evaluate_set_expression(&Args[0])?;
+                Ok(self.mysql_unix_timestamp(&value))
             }
             ast::ExprKind::Function { .. } => {
                 relational_expression_value(expression, &HashMap::new())?
@@ -7942,6 +7961,31 @@ impl ConcreteSession {
                     } else {
                         self.state.borrow_mut().auto_increment_offset = parsed;
                     }
+                }
+                astersql_sessionctx_vardef::TiDBFastCheckTable if !is_global => {
+                    let enabled = match value
+                        .trim_matches(['\'', '"'])
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "1" | "on" | "true" => true,
+                        "0" | "off" | "false" => false,
+                        _ => {
+                            return Err(SessionError::new(format!(
+                                "Variable '{name}' can't be set to the value of '{value}'"
+                            )));
+                        }
+                    };
+                    self.state.borrow_mut().fast_table_check = enabled;
+                }
+                astersql_sessionctx_vardef::TiDBTxnAssertionLevel if !is_global => {
+                    let level = value.trim_matches(['\'', '"']).to_ascii_uppercase();
+                    if !matches!(level.as_str(), "OFF" | "FAST" | "STRICT") {
+                        return Err(SessionError::new(format!(
+                            "Variable '{name}' can't be set to the value of '{value}'"
+                        )));
+                    }
+                    self.state.borrow_mut().txn_assertion_level = level;
                 }
                 "timestamp" => {
                     let value = value

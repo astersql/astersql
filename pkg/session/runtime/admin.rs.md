@@ -103,3 +103,7 @@
 - 扩展统计锁时，核对 Go executor 对多表+分区组合的约束；保持 warning code/`StmtCtx` 可见性，并同步 statistics handle 的独立测试。
 - 扩展特殊系统表路由时，必须让 `bool` 的“已消费”语义保持明确，并测试事务内、事务外、回滚、重复键、谓词错误及非目标表回退。
 - Rust 测试应继续放在独立文件，不嵌入 `admin.rs`。最直接的同步位置是 [`admin_test.rs`](admin_test.rs)；跨会话事务与区域拓扑可沿用 [`runtime_pessimistic_test.rs`](../runtime_pessimistic_test.rs)，索引/DDL 组合行为可在现有同目录独立测试中扩展。Go 对照变化时同步检查上述 executor 文件及其测试。
+
+## MySQL 时区生成列索引
+
+关闭 `tidb_enable_fast_table_check` 后，使用同一快照双向核对普通公开本地索引和记录。已有多值及公开全局索引检查沿用原入口。
