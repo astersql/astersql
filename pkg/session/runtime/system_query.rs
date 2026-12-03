@@ -4235,7 +4235,11 @@ impl ConcreteSession {
             } else if let ast::ExprKind::Variable { Name, IsSystem, .. } = &expr.Kind {
                 format!("{}{Name}", if *IsSystem { "@@" } else { "@" })
             } else if let ast::ExprKind::Function { FnName, .. } = &expr.Kind {
-                format!("{}()", FnName.O.to_uppercase())
+                if FnName.L == "interval" && !field.OriginalText.is_empty() {
+                    field.OriginalText.clone()
+                } else {
+                    format!("{}()", FnName.O.to_uppercase())
+                }
             } else {
                 (index + 1).to_string()
             };

@@ -49,6 +49,8 @@ SHOW 流程较短：`execute_show_collation` 从会话变量读取 utf8mb4 默�
 
 ## 数据与状态
 
+无表 SELECT 的 `INTERVAL` 投影在没有别名时使用解析器保存的 SQL 文本作为列标题。
+
 - 虚拟行采用 `HashMap<String, Option<String>>`：键统一使用小写便于 AST 列名匹配，`None` 表示 SQL NULL，最终用 `CONCRETE_NULL_VALUE` 编码到记录集。
 - `SessionMetadataCatalog` 使用 `BTreeMap`，使目录遍历顺序可预测；持久目录与虚拟目录合并时持久表获胜。快照读取优先使用 `snapshot_read_ts`，否则按 `snapshot_catalog_version` 或当前 catalog 取值。
 - `VIRTUAL_SYSTEM_CATALOG` 是进程生命周期内只初始化一次的 `OnceLock<Result<...>>`。注册表变化不会在同一进程内自动刷新。

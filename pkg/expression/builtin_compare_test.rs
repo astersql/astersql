@@ -28,6 +28,52 @@ use crate::builtin_compare::{
 };
 
 #[test]
+fn TestIntervalFuncCloneKeepsHasNullable() {
+    use crate::{Column, Constant, ExprBox, ast, chunk, funcs, mysql, types};
+
+    let context = exprstatic::NewExprContext(vec![]);
+    let class = funcs.get(ast::Interval).unwrap();
+    let int_type = *types::NewFieldType(mysql::TypeLonglong);
+    let mut not_null_int = int_type.clone();
+    not_null_int.AddFlag(mysql::NotNullFlag);
+    let mut not_null_real = *types::NewFieldType(mysql::TypeDouble);
+    not_null_real.AddFlag(mysql::NotNullFlag);
+    // The unsorted boundaries distinguish a linear scan from a binary search.
+    let row = chunk::mutrow::MutRowFromDatums(vec![
+        types::NewIntDatum(10),
+        types::Datum::default(),
+        types::NewIntDatum(1),
+    ]);
+    for target in [
+        Constant::with_type(types::NewIntDatum(5), not_null_int.clone()),
+        Constant::with_type(types::NewFloat64Datum(5.5), not_null_real),
+    ] {
+        let mut args: Vec<ExprBox> = vec![Box::new(target)];
+        args.extend(
+            [not_null_int.clone(), int_type.clone(), not_null_int.clone()]
+                .into_iter()
+                .enumerate()
+                .map(|(index, field_type)| {
+                    Box::new(Column {
+                        RetType: Some(field_type),
+                        Index: index as isize,
+                        ..Default::default()
+                    }) as ExprBox
+                }),
+        );
+        let signature = class.getFunction(&context, args).unwrap();
+        for signature in [&*signature, &*signature.Clone()] {
+            assert_eq!(
+                signature
+                    .evalInt(context.GetEvalCtx(), row.ToRow())
+                    .unwrap(),
+                (0, false)
+            );
+        }
+    }
+}
+
+#[test]
 fn string_comparison_uses_build_context_collation_snapshot() {
     let context = exprstatic::NewExprContext(vec![exprstatic::WithNewCollationEnabled(false)]);
     let string_constant = |value: &str| {

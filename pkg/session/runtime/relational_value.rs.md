@@ -62,6 +62,8 @@
 4. `project_relational_rows` 先建立输出列名和 `ConcreteResultField`，再按投影种类调用直接列读取、`relational_expression_value_with_embed` 或 `relational_window_value`。
 5. 表达式求值递归下降：子表达式先返回 `Option<String>`，当前节点按 SQL `NULL` 和错误规则组合；最终 `None` 转为 `SHOW_NULL_CELL`，二进制/ BIT 值按显示契约转换。
 
+没有别名的 `INTERVAL` 投影使用解析器保存的 SQL 文本作为列标题。该标题同时写入结果字段元数据。
+
 ### 标量求值分派
 
 `relational_expression_value` 的主要分支顺序具有语义意义：

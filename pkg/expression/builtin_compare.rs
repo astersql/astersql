@@ -801,6 +801,76 @@ pub fn interval_real(target: Option<f64>, boundaries: &[Option<f64>]) -> i64 {
     boundaries.partition_point(|boundary| boundary.is_none_or(|value| target >= value)) as i64
 }
 
+// Evaluate only the boundaries that the selected search visits, in search order.
+pub(crate) fn eval_interval(
+    ctx: &dyn crate::EvalContext,
+    row: crate::chunk::Row,
+    args: &[crate::ExprBox],
+    integer: bool,
+    has_nullable: bool,
+) -> Result<(i64, bool), crate::Error> {
+    let (target, boundaries) = args.split_first().expect("INTERVAL has a target");
+    let index = if integer {
+        let (value, is_null) = target.EvalInt(ctx, row.clone())?;
+        if is_null {
+            return Ok((-1, false));
+        }
+        let int_value = |bits, arg: &dyn crate::Expression| {
+            if crate::mysql::HasUnsignedFlag(arg.GetType(ctx).GetFlag()) {
+                IntValue::Unsigned(bits as u64)
+            } else {
+                IntValue::Signed(bits)
+            }
+        };
+        let left = int_value(value, target.as_ref());
+        interval_search(boundaries.len(), has_nullable, |index| {
+            let right = boundaries[index].as_ref();
+            let (bits, is_null) = right.EvalInt(ctx, row.clone())?;
+            if is_null && has_nullable {
+                return Ok(false);
+            }
+            let right = int_value(if is_null { value } else { bits }, right);
+            Ok(compare_int_values(left, right).is_lt())
+        })?
+    } else {
+        let (value, is_null) = target.EvalReal(ctx, row.clone())?;
+        if is_null {
+            return Ok((-1, false));
+        }
+        interval_search(boundaries.len(), has_nullable, |index| {
+            let (boundary, is_null) = boundaries[index].EvalReal(ctx, row.clone())?;
+            Ok(!is_null && value < boundary)
+        })?
+    };
+    Ok((index as i64, false))
+}
+
+fn interval_search(
+    len: usize,
+    has_nullable: bool,
+    mut target_is_less: impl FnMut(usize) -> Result<bool, crate::Error>,
+) -> Result<usize, crate::Error> {
+    if has_nullable {
+        for index in 0..len {
+            if target_is_less(index)? {
+                return Ok(index);
+            }
+        }
+        return Ok(len);
+    }
+
+    let (mut lo, mut hi) = (0, len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if target_is_less(mid)? {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo)
+}
+
 /// JSON 值比较（对齐 Go JSON 比较次序）。
 fn compare_json(lhs: &JsonValue, rhs: &JsonValue) -> Ordering {
     fn rank(value: &JsonValue) -> u8 {

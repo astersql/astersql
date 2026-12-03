@@ -29,7 +29,7 @@
 
 `coalesce` 先计算所有参数的聚合类型，再从左到右跳过 NULL，首个非 NULL 值转换后立即返回；首个有效值之后的错误不会求值。`extremum` 是 `greatest`/`least` 的共享实现：空参数报错，按参数顺序在首个 NULL 或错误处结束；时态模式将值归一为字符串，否则先统一类型再顺序选择极值。
 
-`interval_int`/`interval_real` 在目标为 NULL 时返回 `-1`。只要任一边界可空就线性寻找首个严格大于目标的非 NULL 边界；全部边界非 NULL 时使用 `partition_point` 二分，前提是调用者提供已排序边界。
+`interval_int`/`interval_real` 根据传入切片中的实际 NULL 选择线性或二分查找。正式签名调用 `eval_interval`，按构建时保存的参数可空性选择算法。任一参数声明可空时，从左向右寻找首个严格大于目标的非 NULL 边界。所有参数声明为 NOT NULL 时，对有序边界二分。正式签名按查找顺序惰性求值，传播访问到的参数错误。两条路径都在目标为 NULL 时返回非 NULL 的 `-1`。
 
 常量精化从 `refine_compared_constant` 开始：把常量解释为 Decimal；整数目标对 `<`/`>=` 使用 ceiling，对 `<=`/`>` 使用 floor，分数相等比较标记 exceptional，YEAR 额外执行两位年份扩展。`refine_unsigned_comparison` 仅在左侧为 unsigned 且 NOT NULL、右侧为非正有符号常量时按算子折叠结果，否则返回 `Keep`。
 
@@ -43,7 +43,9 @@ NULL-safe TIME 精化先用 `requires_null_safe_duration_refinement` 排除普�
 
 ## 依赖与调用关系
 
-上游装配证据是 `pkg/expression/lib.rs` 的 `#[path = "builtin_compare.rs"] mod builtin_compare_kernel` 与 crate 内再导出。RustCodeGraph 的符号查询能定位 `compare_datums` 到本文件第 913 行；调用边命令未返回可用边，因而又用仓库精确引用搜索核验，直接调用者局限于 `builtin_compare_7_aster_unit_test.rs` 和 `builtin_compare_test.rs`。向量版本 `builtin_compare_vec.rs` 拥有独立的 `interval_int`/`interval_real` 等实现，不调用本标量入口。
+正式 `INTERVAL` 工厂在 `builtin.rs` 接线，`CoreBuiltin::evalInt` 将参数和签名状态传给 `eval_interval`，再由 `interval_search` 选择访问顺序。整数路径复用 `compare_int_values`。
+
+上游装配证据是 `pkg/expression/lib.rs` 的 `#[path = "builtin_compare.rs"] mod builtin_compare_kernel` 与 crate 内再导出。RustCodeGraph 的符号查询能定位本文件的 `compare_datums`；调用边命令未返回可用边，因而又用仓库精确引用搜索核验，直接调用者局限于 `builtin_compare_7_aster_unit_test.rs` 和 `builtin_compare_test.rs`。向量版本 `builtin_compare_vec.rs` 拥有独立的 `interval_int`/`interval_real` 等实现，不调用本标量入口。
 
 内部主要调用链为：`get_accurate_cmp_type -> get_base_cmp_type`；`coalesce -> aggregate_compare_type -> cast_datum`；`greatest/least -> extremum -> normalize_temporal` 或 `cast_datum -> compare_non_null`；`compare_datums -> cast_datum -> compare_non_null`；`compare_non_null -> compare_int_values/compare_strings/compare_json/compare_vector`；`refine_compared_constant -> constant_decimal -> convert_integral -> adjust_year`；`formal_registry::core_builtin_factory -> refine_null_safe_duration_comparison -> RemoveMutableConst/BuildCastFunction`。
 
@@ -64,6 +66,8 @@ JSON 比较先按 Null、Bool、Number、String、Array、Object 排序；数组
 资源生命周期局限于函数栈和临时分配：类型聚合会创建类型向量，大小写不敏感字符串比较会分配小写副本，JSON 对象比较会创建并排序键值引用数组，字符串/JSON/向量转换可能克隆数据。对大参数列表、深层 JSON 或大向量扩展功能时，应关注这些 O(n) 分配、递归深度和逐元素比较成本。
 
 ## 与 Go 版本的对应关系
+
+`eval_interval` 对应 Go 的 `builtinIntervalIntSig` 和 `builtinIntervalRealSig` 标量路径。整数比较保留各参数的有无符号属性，实数参数由正式工厂完成类型转换。工厂将 `has_nullable` 保存在签名状态中，克隆随签名保留该值，对应 Go 提交 `fac45566f7a8c343f10517fcac813167b5e06e62`。
 
 Go 版的 BuildContext 计划缓存防护、可变常量移除和 Duration NullEQ 特殊改写已由本文件的 helper 接到 `builtin.rs` 正式工厂。数值常量到 datetime 的精化、完整表达式替换矩阵、protobuf signature 选择及 JSON cast 标志仍由其他 Rust 模块承担或尚未完整覆盖，不能把本文件的 `refine_*` 当作 Go 优化流程的完整替代。
 

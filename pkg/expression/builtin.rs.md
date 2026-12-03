@@ -16,6 +16,7 @@
 6. 提供正式动态表达式构造器：`BuildCastFunction`、`BuildGetVarFunction`、`BuildToBinaryFunction`、`BuildFromBinaryFunction`，负责类型标志、collation、常量折叠及会话变量读取边界。
 7. 提供基础过滤与按上下文缓存工具（`EvalBool`、`VecEvalBool`、`builtinFuncCache<T>`），并承载真值、`VALUES()`、比较/算术/JSON 等核心签名的正式实现和工厂选择。
 8. 比较工厂在构造 `NullEQ` 时调用 `builtin_compare::refine_null_safe_duration_comparison`，使 TIME 列与非 TIME 参数的值相关精化不会被计划缓存复用。
+9. `INTERVAL` 工厂按原始参数的求值类型和 NOT NULL 标记选择整数或实数签名，并把可空性存入 `CoreBuiltinKind::Interval`。克隆时复制整份签名状态，标量求值通过 `builtin_compare::eval_interval` 继续使用同一查找方式。
 
 ## 主要符号
 

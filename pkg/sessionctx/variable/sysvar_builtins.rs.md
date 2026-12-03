@@ -34,6 +34,8 @@
 
 ## 执行流程
 
+`tidb_enable_vectorized_expression` 注册为会话和全局布尔变量，默认开启。会话设置经过布尔值归一化后写入通用会话系统变量表。SQL 可用 `SET ... = DEFAULT` 恢复默认值。
+
 range-count 在 `register_planner_tuning_vars` 和稍后的 `register_getters_and_defaults` 中各注册一次，均为 global/session 的 TypeInt、默认 1000、范围 `0..=i64::MAX`、Hint 可更新；后一次覆盖同名注册项但保留这些属性。两处均无专用 SetSession hook，`SessionVars.RangeMaxCount` 的同步由 `session.rs::SetSystemVar` 完成。
 
 注册阶段如下：

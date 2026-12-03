@@ -64,6 +64,7 @@ DML/统计方法包括：`read_session_kv`、`apply_session_kv_mutations`、`exe
 - `RUNTIME_DEADLOCK_HISTORY` 定义在 `runtime/system_query.rs`，为 `information_schema` 兼容路径保留有限死锁边；`RUNTIME_TOPOLOGIES` 位于 `runtime.rs`；资源组、提交 epoch、prepared 计数等其他运行时 map/atomic 也由 `runtime.rs` 或相邻模块装配后通过 `super::*` 引入。
 - 保存点不是底层 KV 原生 savepoint：`create_savepoint` 扫描 transaction 可见键值形成 `BTreeMap` 快照，并保存当时持有锁、延迟约束错误和 TTL 计数；`rollback_to_savepoint` 通过 Set/Delete 恢复差异并释放保存点之后新增的进程内锁。
 - prepared state 同时保存 SQL 文本、是否已规划、具名 prepared 缓存和缓存 generation；改变影响语义/计划的系统变量时，`execute_set` 会清空或标脏相应缓存。
+- `execute_set` 根据布尔系统变量定义校验并保存会话的 `tidb_enable_vectorized_expression`。恢复默认值时使用注册表中的 ON，`SHOW SESSION VARIABLES` 可读出当前设置。
 - 资源组背景设置中的任务名会 trim、转小写、过滤空项；普通运行时资源组按 `runtime_domain_id` 隔离，避免多个 Domain 共享错误状态。
 
 ## 依赖与调用关系

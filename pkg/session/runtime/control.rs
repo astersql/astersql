@@ -8491,6 +8491,13 @@ impl ConcreteSession {
                             session_error("set executor memory system variable", error)
                         })?;
                 }
+                astersql_sessionctx_vardef::TiDBEnableVectorizedExpression if !is_global => {
+                    self.session_vars
+                        .SetHintSystemVarWithOldState(&name, &value)
+                        .map_err(|error| {
+                            session_error("set vectorized expression variable", error)
+                        })?;
+                }
                 astersql_sessionctx_vardef::TiDBOptAdvancedJoinHint
                 | astersql_sessionctx_vardef::TiDBEnableINLJoinInnerMultiPattern => {
                     if !is_global {

@@ -5257,6 +5257,11 @@ pub(super) fn project_relational_rows(
                         }
                         ast::ExprKind::Array { .. } => "array".to_owned(),
                         ast::ExprKind::Value(value) => value.text(),
+                        ast::ExprKind::Function { FnName, .. }
+                            if FnName.L == "interval" && !field.OriginalText.is_empty() =>
+                        {
+                            field.OriginalText.clone()
+                        }
                         ast::ExprKind::Function { FnName, .. } => {
                             format!("{}(...)", FnName.O)
                         }

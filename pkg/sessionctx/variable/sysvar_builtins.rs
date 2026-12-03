@@ -1148,6 +1148,12 @@ fn register_planner_tuning_vars() {
     parallel_apply.IsHintUpdatableVerified = true;
     RegisterSysVar(parallel_apply);
 
+    RegisterSysVar(bool_var(
+        vardef::TiDBEnableVectorizedExpression,
+        vardef::DefEnableVectorizedExpression,
+        scope_both(),
+    ));
+
     let mut tikv_short_circuit_expression = bool_var(
         vardef::TiDBEnableTiKVShortCircuitExpression,
         vardef::DefTiDBEnableTiKVShortCircuitExpression,

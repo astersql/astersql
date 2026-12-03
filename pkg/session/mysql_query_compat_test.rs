@@ -86,6 +86,54 @@ fn assert_query(session: &ConcreteSession, case: QueryCase) {
 }
 
 #[test]
+fn mysql_interval_with_nullable_boundaries_returns_the_first_match() {
+    let (_domain, session) = CreateAnalyzeSession().expect("canonical query session");
+    execute(&session, "create database interval_compat");
+    execute(&session, "use interval_compat");
+    execute(&session, "create table t (a int, b int, x int)");
+    execute(&session, "insert into t values (10, NULL, 1)");
+    execute(&session, "set tidb_enable_vectorized_expression = default");
+
+    let assert_row = |sql, columns: &[&str], expected: &[&str]| {
+        let mut result = session.execute(sql).unwrap().remove(0);
+        assert_eq!(result.Columns(), columns, "{sql}");
+        assert_eq!(
+            result.Next().unwrap(),
+            Some(expected.iter().map(|value| (*value).to_owned()).collect()),
+            "{sql}"
+        );
+        assert_eq!(result.Next().unwrap(), None, "{sql}");
+    };
+    let show_vectorized = "show session variables like 'tidb_enable_vectorized_expression'";
+    let select_from_table = "select interval(5, a, b, x) from t";
+    let interval_column = ["interval(5, a, b, x)"];
+    assert_row(select_from_table, &interval_column, &["0"]);
+    execute(&session, "set tidb_enable_vectorized_expression = 0");
+    assert_row(
+        show_vectorized,
+        &["Variable_name", "Value"],
+        &["tidb_enable_vectorized_expression", "OFF"],
+    );
+    assert_row(select_from_table, &interval_column, &["0"]);
+    execute(&session, "set tidb_enable_vectorized_expression = default");
+    assert_row(
+        show_vectorized,
+        &["Variable_name", "Value"],
+        &["tidb_enable_vectorized_expression", "ON"],
+    );
+    assert_row(
+        "select interval(5, 10, NULL, 1)",
+        &["interval(5, 10, NULL, 1)"],
+        &["0"],
+    );
+    assert_row(
+        "select interval(5.5, a, b, x) from t",
+        &["interval(5.5, a, b, x)"],
+        &["0"],
+    );
+}
+
+#[test]
 fn common_mysql_single_table_queries_and_expressions_match_expected_rows() {
     use astersql_parser_mysql::r#type::{TypeLong, TypeLonglong, TypeVarString, TypeVarchar};
 

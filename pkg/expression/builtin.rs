@@ -4499,6 +4499,7 @@ pub mod formal_registry {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum CoreBuiltinKind {
         Compare(&'static str, types::EvalType),
+        Interval { integer: bool, has_nullable: bool },
         PgDistinct(bool),
         In(types::EvalType),
         IsNull,
@@ -4941,6 +4942,16 @@ pub mod formal_registry {
         }
         fn evalInt(&self, ctx: &dyn EvalContext, row: chunk::Row) -> Result<(i64, bool), Error> {
             match self.kind {
+                CoreBuiltinKind::Interval {
+                    integer,
+                    has_nullable,
+                } => crate::builtin_compare_kernel::eval_interval(
+                    ctx,
+                    row,
+                    &self.base.args,
+                    integer,
+                    has_nullable,
+                ),
                 CoreBuiltinKind::PgDatabasePrivilege => {
                     let mut values = Vec::new();
                     let mut oids = Vec::new();
@@ -7829,6 +7840,46 @@ pub mod formal_registry {
                     in_signature(eval_type),
                 )
             }
+            "interval" => {
+                let mut integer = true;
+                let mut has_nullable = false;
+                let eval_ctx = ctx.GetEvalCtx();
+                for arg in &args {
+                    let field_type = arg.GetType(eval_ctx);
+                    integer &= field_type.EvalType() == types::ETInt;
+                    has_nullable |= !mysql::HasNotNullFlag(field_type.GetFlag());
+                }
+                let signature = if integer {
+                    "builtinIntervalIntSig"
+                } else {
+                    let mut real_type = field_type_for_eval_type(types::ETReal);
+                    real_type.SetFlen(mysql::MaxRealWidth as isize);
+                    real_type.SetDecimal(types::UnspecifiedLength as isize);
+                    types_dependency::field::SetBinChsClnFlag(&mut real_type);
+                    for arg in &mut args {
+                        let arg_type = arg.GetType(eval_ctx);
+                        if arg_type.EvalType() != types::ETReal {
+                            let mut target = real_type.clone();
+                            target.AddFlag(
+                                arg_type.GetFlag() & (mysql::UnsignedFlag | mysql::NotNullFlag),
+                            );
+                            *arg = BuildCastFunction(ctx, arg, &target);
+                        }
+                    }
+                    "builtinIntervalRealSig"
+                };
+                let mut return_type = field_type_for_eval_type(types::ETInt);
+                return_type.SetFlen(mysql::MaxIntWidth as isize);
+                types_dependency::field::SetBinChsClnFlag(&mut return_type);
+                (
+                    CoreBuiltinKind::Interval {
+                        integer,
+                        has_nullable,
+                    },
+                    return_type,
+                    signature,
+                )
+            }
             "isnull" => {
                 let signature = match args[0].GetType(ctx.GetEvalCtx()).EvalType() {
                     types::ETInt => "builtinIntIsNullSig",
@@ -9430,6 +9481,7 @@ pub mod formal_registry {
     core_factory!(insert_factory, "insert");
     core_factory!(ifnull_factory, "ifnull");
     core_factory!(coalesce_factory, "coalesce");
+    core_factory!(interval_factory, "interval");
     core_factory!(concat_factory, "concat");
     core_factory!(greatest_factory, "greatest");
     core_factory!(least_factory, "least");
@@ -9552,6 +9604,7 @@ pub mod formal_registry {
         ("insert", insert_factory),
         ("ifnull", ifnull_factory),
         ("coalesce", coalesce_factory),
+        ("interval", interval_factory),
         ("concat", concat_factory),
         ("greatest", greatest_factory),
         ("least", least_factory),
