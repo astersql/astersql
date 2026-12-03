@@ -33,7 +33,8 @@ use crate::{
     Binding, BindingStore, BindingTime, Result, TableName, crossDBMatchBindings,
     noDBDigestFromBinding, pickCachedBinding, updateBindingUsageInfoToStorage,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::io::Write;
 use std::sync::{Arc, Mutex, RwLock};
 
 /// 测试专用的上下文键，用于在测试中注入或识别绑定缓存相关行为。
@@ -61,6 +62,7 @@ pub struct bindingCacheUpdater {
     pub lastUpdateTime: Mutex<BindingTime>,
     /// 缓存的内存配额（字节数），超过配额时缓存会淘汰旧条目。
     pub memQuota: Mutex<i64>,
+    reload_lock: Mutex<()>,
 }
 
 // bindingCacheUpdater 对 BindingCache 接口的实现：
@@ -92,6 +94,10 @@ impl BindingCache for bindingCacheUpdater {
         self.BindingCache.RemoveBinding(sqlDigest)
     }
 
+    fn RemoveBindings(&self, sql_digests: &[&str]) {
+        self.BindingCache.RemoveBindings(sql_digests)
+    }
+
     fn SetMemCapacity(&self, capacity: i64) {
         self.BindingCache.SetMemCapacity(capacity)
     }
@@ -115,6 +121,10 @@ impl BindingCache for bindingCacheUpdater {
 
 impl BindingCacheUpdater for bindingCacheUpdater {
     fn LoadFromStorageToCache(&self, fullLoad: bool, _fromRemote: bool) -> Result<()> {
+        let _reload = self
+            .reload_lock
+            .lock()
+            .expect("binding reload lock poisoned");
         // 确定加载起点：全量加载时从时间零点开始，
         // 增量加载时只读取上次同步水位之后更新过的绑定。
         let boundary = if fullLoad {
@@ -125,20 +135,12 @@ impl BindingCacheUpdater for bindingCacheUpdater {
                 .lock()
                 .expect("update-time lock poisoned")
         };
-        let mut latest = boundary;
-        let bindings = self.store.read_bindings_since(boundary)?;
-        for binding in bindings {
-            // 记录本批数据中最大的更新时间，循环结束后推进水位线。
-            latest = latest.max(binding.UpdateTime);
-            let old = self.GetBinding(&binding.SQLDigest);
-            let digest = binding.SQLDigest.clone();
-            // 合并新旧绑定：pickCachedBinding 会根据状态挑选应缓存的版本，
-            // 返回 None 表示该绑定已被删除/失效，需要从缓存中移除。
-            match pickCachedBinding(old, [binding]) {
-                Some(binding) => self.SetBinding(digest, binding)?,
-                None => self.RemoveBinding(&digest),
-            }
-        }
+        let mut bindings = self.store.read_bindings_since(boundary)?;
+        bindings.sort_by_key(|binding| (binding.UpdateTime, binding.CreateTime));
+        let latest = bindings
+            .last()
+            .map_or(boundary, |binding| boundary.max(binding.UpdateTime));
+        apply_bindings(self, &bindings);
         *self
             .lastUpdateTime
             .lock()
@@ -158,6 +160,66 @@ impl BindingCacheUpdater for bindingCacheUpdater {
     }
 }
 
+/// Resolve each digest's ordered history before publishing cache changes.
+pub(super) fn apply_bindings(cache: &dyn BindingCache, bindings: &[Arc<Binding>]) {
+    #[derive(Default)]
+    struct Update {
+        binding: Option<Arc<Binding>>,
+        insertion: usize,
+        needs_removal: bool,
+    }
+
+    let mut selected = HashMap::<&str, Update>::with_capacity(bindings.len());
+    let mut insertions = Vec::with_capacity(bindings.len());
+    let mut removals = Vec::new();
+    for binding in bindings {
+        let digest = binding.SQLDigest.as_str();
+        let (current, first) = match selected.entry(digest) {
+            Entry::Occupied(entry) => (entry.into_mut(), false),
+            Entry::Vacant(entry) => (
+                entry.insert(Update {
+                    binding: cache.GetBinding(digest),
+                    ..Update::default()
+                }),
+                true,
+            ),
+        };
+        let previous = current.binding.take();
+        let was_present = previous.is_some();
+        current.binding = pickCachedBinding(previous, [Arc::clone(binding)]);
+        if current.binding.is_none() {
+            if !current.needs_removal {
+                removals.push(digest);
+                current.needs_removal = true;
+            }
+        } else if first || !was_present {
+            // Recreation places the digest after intervening candidates.
+            current.insertion = insertions.len();
+            insertions.push(digest);
+        }
+    }
+
+    // Free obsolete entries before admitting the final live set.
+    cache.RemoveBindings(&removals);
+    for (index, digest) in insertions.into_iter().enumerate() {
+        let current = &selected[digest];
+        let Some(binding) = current
+            .binding
+            .as_ref()
+            .filter(|_| current.insertion == index)
+        else {
+            continue;
+        };
+        if let Err(error) = cache.SetBinding(digest.to_owned(), Arc::clone(binding)) {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{}: failed to cache binding: {error}",
+                crate::bindingLogger()
+            );
+        }
+    }
+}
+
 /// 构造一个绑定缓存更新器，`max_cost` 为缓存的内存配额（字节数）。
 pub fn NewBindingCacheUpdater(
     store: Arc<dyn BindingStore>,
@@ -168,6 +230,7 @@ pub fn NewBindingCacheUpdater(
         store,
         lastUpdateTime: Mutex::new(BindingTime::default()),
         memQuota: Mutex::new(max_cost),
+        reload_lock: Mutex::new(()),
     })
 }
 
@@ -180,12 +243,16 @@ pub fn NewBindingCacheUpdater(
 pub trait digestBiMap: Send + Sync {
     /// 建立 noDBDigest 与 sqlDigest 的映射（幂等，重复添加不产生重复项）。
     fn Add(&self, noDBDigest: String, sqlDigest: String);
-    /// 按 sqlDigest 删除映射，并在必要时清理空的反向桶。
-    fn Del(&self, sqlDigest: &str);
+    /// 按 sqlDigest 删除映射。
+    fn Del(&self, sqlDigest: &str) {
+        self.DelBatch(&[sqlDigest]);
+    }
+    /// 批量删除映射，每个受影响的桶最多重新发布一次。
+    fn DelBatch(&self, sql_digests: &[&str]);
     /// 返回所有已登记的 sqlDigest（排序后），主要用于遍历清理。
     fn All(&self) -> Vec<String>;
-    /// 由 noDBDigest 查出对应的所有 sqlDigest。
-    fn NoDBDigest2SQLDigest(&self, noDBDigest: &str) -> Vec<String>;
+    /// 返回该 noDBDigest 的只读候选快照。
+    fn NoDBDigest2SQLDigest(&self, noDBDigest: &str) -> Option<Arc<Vec<String>>>;
     /// 由 sqlDigest 反查其 noDBDigest。
     fn SQLDigest2NoDBDigest(&self, sqlDigest: &str) -> Option<String>;
 }
@@ -194,7 +261,7 @@ pub trait digestBiMap: Send + Sync {
 #[derive(Default)]
 struct DigestMaps {
     /// noDBDigest -> 该摘要下所有 sqlDigest 的列表（一对多）。
-    no_db_to_sql: HashMap<String, Vec<String>>,
+    no_db_to_sql: HashMap<String, Arc<Vec<String>>>,
     /// sqlDigest -> noDBDigest（一对一）。
     sql_to_no_db: HashMap<String, String>,
 }
@@ -214,37 +281,47 @@ pub fn newDigestBiMap() -> Arc<dyn digestBiMap> {
 impl digestBiMap for digestBiMapImpl {
     fn Add(&self, noDBDigest: String, sqlDigest: String) {
         let mut maps = self.maps.write().expect("digest map poisoned");
-        // 若该 sqlDigest 原先映射到不同的 noDBDigest，
-        // 需要先把它从旧的反向桶中移除，保持双向一致。
-        if let Some(old_no_db) = maps
-            .sql_to_no_db
-            .insert(sqlDigest.clone(), noDBDigest.clone())
-        {
-            if old_no_db != noDBDigest {
-                if let Some(values) = maps.no_db_to_sql.get_mut(&old_no_db) {
-                    values.retain(|value| value != &sqlDigest);
-                }
-            }
+        if maps.sql_to_no_db.contains_key(&sqlDigest) {
+            return;
         }
-        let values = maps.no_db_to_sql.entry(noDBDigest).or_default();
-        if !values.contains(&sqlDigest) {
-            values.push(sqlDigest);
-        }
+        let values = maps.no_db_to_sql.entry(noDBDigest.clone()).or_default();
+        Arc::make_mut(values).push(sqlDigest.clone());
+        maps.sql_to_no_db.insert(sqlDigest, noDBDigest);
     }
 
-    fn Del(&self, sqlDigest: &str) {
+    fn DelBatch(&self, sql_digests: &[&str]) {
+        if sql_digests.is_empty() {
+            return;
+        }
+
         let mut maps = self.maps.write().expect("digest map poisoned");
-        if let Some(no_db_digest) = maps.sql_to_no_db.remove(sqlDigest) {
-            // 从反向桶中剔除该 sqlDigest；若桶因此变空则整个删除，避免残留空桶。
-            let remove_bucket = if let Some(values) = maps.no_db_to_sql.get_mut(&no_db_digest) {
-                values.retain(|value| value != sqlDigest);
-                values.is_empty()
-            } else {
-                false
-            };
-            if remove_bucket {
-                maps.no_db_to_sql.remove(&no_db_digest);
+        let DigestMaps {
+            no_db_to_sql,
+            sql_to_no_db,
+        } = &mut *maps;
+        let mut removed_counts = HashMap::<String, usize>::new();
+        for digest in sql_digests {
+            if let Some(no_db_digest) = sql_to_no_db.remove(*digest) {
+                *removed_counts.entry(no_db_digest).or_default() += 1;
             }
+        }
+        for (no_db_digest, count) in removed_counts {
+            let Entry::Occupied(mut bucket) = no_db_to_sql.entry(no_db_digest) else {
+                unreachable!("indexed SQL digest must have a candidate bucket");
+            };
+            if bucket.get().len() == count {
+                bucket.remove();
+                continue;
+            }
+            let mut remaining = Vec::with_capacity(bucket.get().len() - count);
+            remaining.extend(
+                bucket
+                    .get()
+                    .iter()
+                    .filter(|digest| sql_to_no_db.contains_key(*digest))
+                    .cloned(),
+            );
+            bucket.insert(Arc::new(remaining));
         }
     }
 
@@ -255,14 +332,13 @@ impl digestBiMap for digestBiMapImpl {
         values
     }
 
-    fn NoDBDigest2SQLDigest(&self, noDBDigest: &str) -> Vec<String> {
+    fn NoDBDigest2SQLDigest(&self, noDBDigest: &str) -> Option<Arc<Vec<String>>> {
         self.maps
             .read()
             .expect("digest map poisoned")
             .no_db_to_sql
             .get(noDBDigest)
             .cloned()
-            .unwrap_or_default()
     }
 
     fn SQLDigest2NoDBDigest(&self, sqlDigest: &str) -> Option<String> {
@@ -294,6 +370,12 @@ pub trait BindingCache: Send + Sync {
     fn SetBinding(&self, sqlDigest: String, binding: Arc<Binding>) -> Result<()>;
     /// 按 SQL 摘要删除绑定。
     fn RemoveBinding(&self, sqlDigest: &str);
+    /// 批量按 SQL 摘要删除绑定。
+    fn RemoveBindings(&self, sql_digests: &[&str]) {
+        for digest in sql_digests {
+            self.RemoveBinding(digest);
+        }
+    }
     /// 调整内存配额（字节数），缩小配额会立即淘汰超额条目。
     fn SetMemCapacity(&self, capacity: i64);
     /// 返回当前缓存的内存占用估算值（字节数）。
@@ -363,8 +445,10 @@ impl BindingCache for bindingCache {
     ) -> (Option<Arc<Binding>>, bool) {
         // 先用去库名摘要在索引中找到所有候选 sqlDigest，
         // 再取出对应绑定，交给 crossDBMatchBindings 做库名/表名层面的匹配。
-        let digests = self.digestMap.NoDBDigest2SQLDigest(noDBDigest);
         let state = self.state.read().expect("binding cache poisoned");
+        let Some(digests) = self.digestMap.NoDBDigest2SQLDigest(noDBDigest) else {
+            return (None, false);
+        };
         let bindings: Vec<_> = digests
             .iter()
             .filter_map(|digest| state.bindings.get(digest).cloned())
@@ -409,12 +493,27 @@ impl BindingCache for bindingCache {
     }
 
     fn RemoveBinding(&self, sqlDigest: &str) {
-        let mut state = self.state.write().expect("binding cache poisoned");
-        if let Some(binding) = state.bindings.remove(sqlDigest) {
-            state.usage -= binding.size().ceil() as i64;
+        self.RemoveBindings(&[sqlDigest]);
+    }
+
+    fn RemoveBindings(&self, sql_digests: &[&str]) {
+        if sql_digests.is_empty() {
+            return;
         }
-        state.insertion_order.retain(|value| value != sqlDigest);
-        self.digestMap.Del(sqlDigest);
+        let mut state = self.state.write().expect("binding cache poisoned");
+        self.digestMap.DelBatch(sql_digests);
+        let CacheState {
+            bindings,
+            insertion_order,
+            usage,
+            ..
+        } = &mut *state;
+        for digest in sql_digests {
+            if let Some(binding) = bindings.remove(*digest) {
+                *usage -= binding.size().ceil() as i64;
+            }
+        }
+        insertion_order.retain(|digest| bindings.contains_key(digest));
     }
 
     fn SetMemCapacity(&self, capacity: i64) {
@@ -444,8 +543,8 @@ impl BindingCache for bindingCache {
         state.bindings.clear();
         state.insertion_order.clear();
         state.usage = 0;
-        for digest in self.digestMap.All() {
-            self.digestMap.Del(&digest);
-        }
+        let digests = self.digestMap.All();
+        let digests: Vec<_> = digests.iter().map(String::as_str).collect();
+        self.digestMap.DelBatch(&digests);
     }
 }

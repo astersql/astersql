@@ -62,16 +62,23 @@ fn canonical_cached_binding_prefers_newer_and_honors_delete_tombstone() {
 }
 
 mod operator_parity {
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
 
     use crate::{
         Binding, BindingCache, BindingCacheUpdater, BindingOperator, BindingRow, BindingSqlContext,
-        BindingStore, BindingTime, BindingValidator, Result, SqlValue, StatusDisabled,
-        StatusEnabled, TableName, bindingOperator,
+        BindingStore, BindingTime, BindingValidator, Result, SqlValue, StatusDeleted,
+        StatusDisabled, StatusEnabled, TableName, bindingOperator,
     };
+
+    type ReadObserver = Arc<dyn Fn(BindingTime) + Send + Sync>;
 
     #[derive(Default)]
     struct StoreState {
+        history: Vec<Arc<Binding>>,
+        read_observer: Option<ReadObserver>,
         replaced: Vec<Arc<Binding>>,
         deleted: Vec<(Vec<String>, BindingTime)>,
         statuses: Vec<(String, String, BindingTime)>,
@@ -82,8 +89,20 @@ mod operator_parity {
     struct RecordingStore(Mutex<StoreState>);
 
     impl BindingStore for RecordingStore {
-        fn read_bindings_since(&self, _since: BindingTime) -> Result<Vec<Arc<Binding>>> {
-            Ok(Vec::new())
+        fn read_bindings_since(&self, since: BindingTime) -> Result<Vec<Arc<Binding>>> {
+            let state = self.0.lock().unwrap();
+            let observer = state.read_observer.clone();
+            let bindings = state
+                .history
+                .iter()
+                .filter(|binding| since == BindingTime::default() || binding.UpdateTime > since)
+                .cloned()
+                .collect();
+            drop(state);
+            if let Some(observer) = observer {
+                observer(since);
+            }
+            Ok(bindings)
         }
 
         fn replace_bindings(&self, bindings: &[Arc<Binding>]) -> Result<()> {
@@ -122,6 +141,272 @@ mod operator_parity {
         ) -> Result<()> {
             Ok(())
         }
+    }
+
+    fn stored_binding(digest: &str, sql: &str, time: i64, status: &str) -> Arc<Binding> {
+        Arc::new(Binding {
+            SQLDigest: digest.into(),
+            BindSQL: sql.into(),
+            UpdateTime: BindingTime(time),
+            Status: status.into(),
+            TableNames: vec![TableName {
+                Schema: "*".into(),
+                Name: "t".into(),
+                ..TableName::default()
+            }],
+            ..Binding::default()
+        })
+    }
+
+    #[test]
+    fn TestBindingCache() {
+        let store = Arc::new(RecordingStore::default());
+        let sql = "SELECT * FROM test.t";
+        let unchanged = stored_binding("unchanged", sql, 1, StatusEnabled);
+        let obsolete = stored_binding("obsolete!", sql, 1, StatusEnabled);
+        let replacement = stored_binding("admitted!", sql, 2, StatusEnabled);
+        let tombstone = stored_binding("obsolete!", sql, 3, crate::StatusDeleted);
+        let quota = unchanged.size().ceil() as i64 + obsolete.size().ceil() as i64;
+        let cache = crate::NewBindingCacheUpdater(store.clone(), quota);
+        cache.SetBinding("unchanged".into(), unchanged).unwrap();
+        cache.SetBinding("obsolete!".into(), obsolete).unwrap();
+        store.0.lock().unwrap().history = vec![replacement, tombstone];
+
+        cache.LoadFromStorageToCache(true, false).unwrap();
+        assert!(cache.GetBinding("obsolete!").is_none());
+        assert!(cache.GetBinding("admitted!").is_some());
+        assert!(cache.GetBinding("unchanged").is_some());
+        cache.LoadFromStorageToCache(false, false).unwrap();
+        assert_eq!(cache.Size(), 2);
+        assert_eq!(cache.LastUpdateTime(), BindingTime(3));
+
+        let cases = [
+            (
+                "equal-time recreation",
+                vec![(StatusDeleted, 2), (StatusEnabled, 2)],
+                false,
+            ),
+            (
+                "equal deletion after live",
+                vec![(StatusEnabled, 2), (StatusDeleted, 2)],
+                false,
+            ),
+            (
+                "latest deletion",
+                vec![(StatusEnabled, 2), (StatusDeleted, 3)],
+                true,
+            ),
+            (
+                "latest recreation",
+                vec![(StatusDeleted, 2), (StatusEnabled, 3)],
+                false,
+            ),
+            ("stale deletion", vec![(StatusDeleted, 0)], false),
+        ];
+        for (name, versions, deleted) in cases {
+            let store = Arc::new(RecordingStore::default());
+            let cache = crate::NewBindingCacheUpdater(store.clone(), i64::MAX);
+            cache
+                .SetBinding(
+                    "digest".into(),
+                    stored_binding("digest", sql, 1, StatusEnabled),
+                )
+                .unwrap();
+            store.0.lock().unwrap().history = versions
+                .into_iter()
+                .enumerate()
+                .rev()
+                .map(|(sequence, (status, time))| {
+                    let mut row = stored_binding("digest", sql, time, status);
+                    Arc::get_mut(&mut row).unwrap().CreateTime = BindingTime(sequence as i64);
+                    row
+                })
+                .collect();
+            cache.LoadFromStorageToCache(true, false).unwrap();
+            assert_eq!(cache.GetBinding("digest").is_none(), deleted, "{name}");
+        }
+
+        const COUNT: usize = 10_000;
+        let store = Arc::new(RecordingStore::default());
+        let cache = crate::NewBindingCacheUpdater(store.clone(), i64::MAX);
+        let mut records = vec![stored_binding("survivor", sql, 2, StatusEnabled)];
+        let digests: Vec<_> = (0..COUNT).map(|id| format!("bulk-binding-{id}")).collect();
+        for digest in &digests {
+            cache
+                .SetBinding(
+                    digest.clone(),
+                    stored_binding(digest, "SELECT * FROM tenant.t", 1, StatusEnabled),
+                )
+                .unwrap();
+            records.push(stored_binding(digest, sql, 3, StatusDeleted));
+        }
+        store.0.lock().unwrap().history = records;
+        let bytes = crate::binding_cache_test::allocated_bytes(|| {
+            cache.LoadFromStorageToCache(true, false).unwrap();
+        });
+        assert!(
+            bytes < COUNT * 32_768,
+            "bulk reload allocated {bytes} bytes"
+        );
+        assert!(
+            digests
+                .iter()
+                .all(|digest| cache.GetBinding(digest).is_none())
+        );
+        assert_eq!(cache.Size(), 1);
+        assert!(cache.GetBinding("survivor").is_some());
+    }
+
+    fn qualified(binding: Arc<Binding>, db: &str) -> Arc<Binding> {
+        let mut binding = binding;
+        Arc::get_mut(&mut binding).unwrap().TableNames[0].Schema = db.into();
+        binding
+    }
+
+    #[test]
+    fn TestBindingCacheBatchReload() {
+        for full_load in [true, false] {
+            let store = Arc::new(RecordingStore::default());
+            let cache = crate::NewBindingCacheUpdater(store.clone(), i64::MAX);
+            let a = qualified(
+                stored_binding(
+                    "a",
+                    "select /*+ use_index(t, idx_a) */ * from a.t",
+                    1,
+                    StatusEnabled,
+                ),
+                "a",
+            );
+            let b = qualified(
+                stored_binding("b", "select * from b.t", 1, StatusEnabled),
+                "b",
+            );
+            let c = qualified(
+                stored_binding("c", "select * from c.t", 1, StatusEnabled),
+                "c",
+            );
+            let recreated = qualified(
+                stored_binding(
+                    "a",
+                    "select /*+ use_index(t, idx_b) */ * from a.t",
+                    3,
+                    StatusEnabled,
+                ),
+                "a",
+            );
+            store.0.lock().unwrap().history = vec![a.clone(), b.clone(), c.clone()];
+            cache.LoadFromStorageToCache(true, false).unwrap();
+            cache.RemoveBinding("a");
+            store.0.lock().unwrap().history.extend([
+                stored_binding("a", &a.BindSQL, 2, StatusDeleted),
+                recreated.clone(),
+                stored_binding("b", &b.BindSQL, 4, StatusDeleted),
+                stored_binding("c", &c.BindSQL, 4, StatusDeleted),
+            ]);
+            cache.LoadFromStorageToCache(full_load, false).unwrap();
+            let digest = crate::noDBDigestFromBinding(&recreated).unwrap();
+            for (db, index) in [("a", Some("idx_b")), ("b", None), ("c", None)] {
+                let table = TableName {
+                    Schema: db.into(),
+                    Name: "t".into(),
+                    ..TableName::default()
+                };
+                let (matched, found) = cache.MatchingBinding(db, &digest, &[table]);
+                assert_eq!(found, index.is_some(), "{db}");
+                if let Some(index) = index {
+                    let matched = matched.unwrap();
+                    assert!(Arc::ptr_eq(&matched, &recreated));
+                    assert!(matched.BindSQL.contains(index));
+                } else {
+                    assert!(cache.GetBinding(db).is_none());
+                }
+            }
+            assert_eq!(cache.Size(), 1);
+            assert_eq!(cache.LastUpdateTime(), BindingTime(4));
+        }
+
+        let store = Arc::new(RecordingStore::default());
+        let cache = crate::NewBindingCacheUpdater(store.clone(), i64::MAX);
+        store.0.lock().unwrap().history = vec![
+            stored_binding("invalid-early", "select * from", 1, StatusEnabled),
+            stored_binding("valid", "select * from t", 2, StatusEnabled),
+            stored_binding("invalid-latest", "select * from", 3, StatusEnabled),
+        ];
+        cache.LoadFromStorageToCache(true, false).unwrap();
+        assert_eq!(cache.Size(), 1);
+        assert!(cache.GetBinding("valid").is_some());
+        assert_eq!(cache.LastUpdateTime(), BindingTime(3));
+    }
+
+    #[test]
+    fn TestConcurrentBindingCacheReloadAndMatch() {
+        let store = Arc::new(RecordingStore::default());
+        let cache = crate::NewBindingCacheUpdater(store.clone(), i64::MAX);
+        let survivor = qualified(
+            stored_binding("stable", "select * from keeper.t", 1, StatusEnabled),
+            "keeper",
+        );
+        let old = stored_binding("changing", "select * from other.t", 1, StatusEnabled);
+        let recreated = stored_binding("changing", "select * from other.t", 3, StatusEnabled);
+        store.0.lock().unwrap().history = vec![survivor.clone(), old.clone()];
+        cache.LoadFromStorageToCache(true, false).unwrap();
+
+        let (entered, reads) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        let first = AtomicBool::new(true);
+        let mut state = store.0.lock().unwrap();
+        state.history.extend([
+            stored_binding("changing", &old.BindSQL, 2, StatusDeleted),
+            recreated.clone(),
+        ]);
+        state.read_observer = Some(Arc::new(move |since| {
+            entered.send(since).unwrap();
+            if first.swap(false, Ordering::AcqRel) {
+                waiting.lock().unwrap().recv().unwrap();
+            }
+        }));
+        drop(state);
+
+        let digest = crate::noDBDigestFromBinding(&survivor).unwrap();
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let release = release;
+            scope.spawn(|| cache.LoadFromStorageToCache(false, false).unwrap());
+            assert_eq!(
+                reads.recv_timeout(Duration::from_secs(5)).unwrap(),
+                BindingTime(1)
+            );
+            scope.spawn(|| {
+                start.wait();
+                cache.LoadFromStorageToCache(false, false).unwrap();
+            });
+            scope.spawn(|| {
+                let table = [TableName {
+                    Schema: "keeper".into(),
+                    Name: "t".into(),
+                    ..TableName::default()
+                }];
+                for _ in 0..1000 {
+                    let (binding, found) = cache.MatchingBinding("keeper", &digest, &table);
+                    assert!(found);
+                    assert!(Arc::ptr_eq(&binding.unwrap(), &survivor));
+                }
+            });
+            start.wait();
+            let overlapping_read = reads.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+            assert_eq!(overlapping_read, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(
+                reads.recv_timeout(Duration::from_secs(5)).unwrap(),
+                BindingTime(3)
+            );
+        });
+        assert_eq!(cache.LastUpdateTime(), BindingTime(3));
+        assert!(Arc::ptr_eq(
+            &cache.GetBinding("changing").unwrap(),
+            &recreated
+        ));
     }
 
     #[derive(Default)]

@@ -8,8 +8,8 @@
 
 1. 定义 `BindingCache`，提供按完整 SQL digest 精确访问、按 no-DB digest 跨库匹配、容量调整、占用统计和关闭清理。
 2. 用 `bindingCache` 实现一个由 `HashMap`、插入顺序队列和双向摘要索引组成的内存缓存；容量超限时按插入顺序淘汰，而不是按读取热度更新的严格 LRU。
-3. 用 `digestBiMap`/`digestBiMapImpl` 维护 `noDBDigest -> 多个 sqlDigest` 与 `sqlDigest -> 一个 noDBDigest` 的一致映射，为跨库候选检索服务。
-4. 定义 `BindingCacheUpdater`，并由 `bindingCacheUpdater` 把持久化存储的全量或增量记录合并进缓存、推进更新时间水位线、回写绑定使用信息。
+3. 用 `digestBiMap`/`digestBiMapImpl` 维护双向摘要索引，为跨库匹配提供只读候选快照。
+4. 定义 `BindingCacheUpdater`，按摘要归并全量或增量记录，先批量删除再写入最终版本，推进同步水位线并回写绑定使用信息。
 
 该文件不负责创建、删除或校验业务绑定，也不直接执行优化器匹配主链；这些职责分别位于 `binding_operator.rs`、`binding.rs` 和调用缓存的会话/运行时模块。
 
@@ -17,10 +17,11 @@
 
 - `bindingCacheTestKey: &str`：测试上下文键的 Rust 对照符号；当前 Rust 缓存实现没有读取它，因而不具备 Go 的淘汰回调注入语义。
 - `BindingCacheUpdater: BindingCache`：全局缓存的扩展接口。`LoadFromStorageToCache(fullLoad, fromRemote)` 负责加载，`UpdateBindingUsageInfoToStorage` 负责回写，`LastUpdateTime` 暴露增量水位线。
-- `bindingCacheUpdater`：组合 `Arc<dyn BindingCache>`、`Arc<dyn BindingStore>` 与 `Mutex<BindingTime>`。字段 `memQuota: Mutex<i64>` 在当前文件中仅初始化、没有被读取或更新。
+- `bindingCacheUpdater`：组合缓存与持久化存储。`reload_lock` 串行化同一更新器的重载，`lastUpdateTime` 保存水位线。
 - `NewBindingCacheUpdater(store, max_cost)`：全局缓存构造入口；由 `binding_handle.rs::NewBindingHandle` 调用。
-- `digestBiMap`、`DigestMaps`、`digestBiMapImpl`、`newDigestBiMap`：双向摘要索引接口、锁内状态、实现和构造器。`Add` 幂等并能迁移已经属于另一 no-DB digest 的 SQL digest；`Del` 同步删除正反两个方向。
-- `BindingCache`：缓存公共抽象；要求实现 `Send + Sync`，所有读取返回共享的 `Arc<Binding>`。
+- `apply_bindings`：折叠每个 SQL digest 的时间线，记录需要删除的条目和最终写入顺序。
+- `digestBiMap`、`DigestMaps`、`digestBiMapImpl`、`newDigestBiMap`：双向摘要索引接口、锁内状态、实现和构造器。`Add` 保留已经登记的映射。`DelBatch` 批量清理两个方向，为每个受影响的桶最多发布一次新版本。
+- `BindingCache`：要求实现 `Send + Sync`。绑定读取共享 `Arc<Binding>`，`RemoveBindings` 接受一批 SQL digest。
 - `CacheState`：一把 `RwLock` 下的主表 `bindings`、FIFO 队列 `insertion_order`、估算占用 `usage` 与容量 `capacity`。
 - `bindingCache`、`newBindingCache(maxCost)`：默认缓存及构造器；负容量被钳制为 0。
 - `bindingCache::evict_to_capacity`：循环弹出最早插入的 digest，扣减 `Binding::size().ceil()` 后清理双向索引，直到 `usage <= capacity`。
@@ -34,18 +35,20 @@
 加载流程如下：
 
 1. `fullLoad == true` 时以 `BindingTime::default()` 为边界，否则读取 `lastUpdateTime`。
-2. 调用 `BindingStore::read_bindings_since(boundary)`；读取失败立即返回，缓存和水位线保持现状。
-3. 对每条记录先用其 `UpdateTime` 推进本批局部最大值，再按 `SQLDigest` 读取旧缓存。
-4. `binding.rs::pickCachedBinding` 在旧值和新值中选择最大更新时间的非 `deleted` 记录；得到记录则 `SetBinding`，否则 `RemoveBinding`。
-5. 全批成功后才把 `lastUpdateTime` 设为本批最大值。任一 `SetBinding` 解析失败会提前返回，因此此前条目的缓存修改可能已经生效，但水位线不会推进。
+2. 调用 `BindingStore::read_bindings_since(boundary)`。读取失败立即返回，缓存和水位线保持现状。
+3. 按 `(UpdateTime, CreateTime)` 稳定排序。首次看到某个摘要时读取其缓存值，随后对这个摘要的每条记录调用 `pickCachedBinding`。同更新时间优先保留已有的有效版本。生效的墓碑记为删除，重建记录获得新的候选顺序。
+4. 集中清理墓碑，再把每个摘要的最终有效版本写入一次。删除先释放容量，重建项排在期间新加入的同桶候选后面。
+5. 尝试写完各摘要后发布水位线。水位线涵盖本批最新的墓碑和无效记录。写入单条记录失败会输出诊断，随后继续处理本批其他记录。
 
 写入流程 `SetBinding` 先调用 `noDBDigestFromBinding` 解析 `BindSQL` 并计算去库名摘要。只有解析成功才取得写锁并修改状态：覆盖时先扣旧值占用、移除旧队列位置，再加新值占用并把 digest 放到队尾；随后更新摘要索引并同步淘汰。重复设置同一 digest 因而不增加条数或累计占用，同时会把该项视为最新插入项。
 
-匹配流程 `MatchingBinding` 先从双向索引取得某 no-DB digest 的所有完整 digest，在同一个缓存读锁下收集仍存在的绑定，然后交给 `binding.rs::crossDBMatchBindings`。后者只考虑启用绑定，并按表名、库名/通配符规则选择候选。精确读取、全量枚举、删除、容量调整和关闭分别由其同名 trait 方法完成；`GetAllBindings` 为确定性输出按 `SQLDigest` 排序。
+匹配流程 `MatchingBinding` 在缓存读锁下取得某 no-DB digest 的候选快照并收集现存绑定，然后交给 `binding.rs::crossDBMatchBindings`，按表名、库名和通配符规则挑选已启用的候选。候选同样精确时保留靠前的匹配。精确读取、全量枚举、删除、容量调整和关闭由相应的 trait 方法完成。`GetAllBindings` 按 `SQLDigest` 排序。
 
 ## 数据与状态
 
-缓存有两个必须同步维护的状态面：`CacheState.bindings` 是权威条目集合，`digestMap` 是跨库检索索引。`SetBinding`、`RemoveBinding`、容量淘汰和 `Close` 都会同步更新两者。`insertion_order` 不允许同一 digest 重复；覆盖会先 `retain` 清除旧位置。`usage` 是各当前绑定 `size().ceil() as i64` 的和，并不包含哈希表、队列、`Arc` 或索引自身的内存开销。
+权威条目保存在 `CacheState.bindings`，跨库摘要保存在 `digestMap`。写入、批量删除、淘汰和关闭均同步更新两者。批量删除按成功移除的条目扣减占用，并一次扫描 FIFO 队列清理队列位置。重复删除和未知摘要对占用无影响。`usage` 仅统计当前绑定的 `size().ceil() as i64` 之和。
+
+候选桶以 `Arc<Vec<String>>` 共享。读取克隆句柄即可取得快照，缺失桶返回 `None`。追加对独占桶直接扩展，仍有读者时先复制。批量删除保留存活项的顺序，清空的桶直接移除，已发布的旧快照由持有者继续使用。
 
 容量始终非负。单个绑定大于容量时，它在写入后会立即被 FIFO 淘汰；容量缩小时 `SetMemCapacity` 同步淘汰到限额内。读取不会改变顺序，因此这里的“新旧”是最近写入顺序，不是最近访问顺序。
 
@@ -64,20 +67,18 @@
 
 ## 错误处理与边界
 
-- 可恢复错误使用 crate 的 `Result<T, BindError>` 传播。存储读取错误、绑定 SQL 解析错误、使用信息回写错误都会返回给调用者。
+- 存储读取错误、直接调用 `SetBinding` 的 SQL 解析错误和使用信息回写错误均通过 `Result<T, BindError>` 返回。重载中的单条写入错误沿用 Go 的继续加载规则。
 - `SetBinding` 在任何状态修改前计算 no-DB digest，所以无效 `BindSQL` 不会污染主表、队列、占用或摘要索引；`binding_cache_test.rs::invalid_binding_sql_is_rejected_without_mutating_cache` 明确覆盖此边界。
 - 锁中毒采用 `expect(...)`，会 panic，而不是转换为 `BindError`。摘要索引与缓存状态分别加锁；代码固定先持有缓存写锁再调用摘要索引写操作，当前文件中没有相反的嵌套顺序。
 - `fromRemote` 在 Rust 实现中以 `_fromRemote` 接收但完全忽略；`memQuota` 也未参与动态配额同步。不得据此宣称已经具备 Go 的远端日志或运行时配额刷新行为。
-- `pickCachedBinding` 当前仅取最大 `UpdateTime` 后遇到的首个非删除记录；虽然 Go 查询按 `update_time, create_time` 排序，Rust 函数没有用 `CreateTime` 显式打破同更新时间并列。
-- 加载不是整体事务式缓存替换：中途失败可能留下部分已应用条目；水位线只在全批成功后推进，因此重试会重新读取并幂等合并这些记录。
+- `CreateTime` 用于确定读取记录的处理顺序。`pickCachedBinding` 根据 `UpdateTime` 选出同时刻首个有效候选。
+- 批量删除期间缓存主表和索引保持一致。匹配请求可以在删除和后续写入之间看到新的候选集合。
 
 ## 并发与资源生命周期
 
-`BindingCache`、`digestBiMap`、`BindingStore` 均要求 `Send + Sync`。主缓存状态由一个 `RwLock<CacheState>` 保护，使条目、顺序、占用和容量的单次更新保持一致；摘要双向表由另一把 `RwLock<DigestMaps>` 保护，使两个方向的映射在一次 `Add`/`Del` 内一致。更新水位线由独立 `Mutex` 保护，存储读取期间不持有该锁。
+`BindingCache`、`digestBiMap`、`BindingStore` 均要求 `Send + Sync`。缓存与摘要索引各持有一把 `RwLock`，组合访问按缓存、索引的顺序加锁。更新器的重载锁覆盖水位线读取、存储读取、批量删除、写入和水位线发布。独立的水位线互斥锁允许 `LastUpdateTime` 在存储读取期间读取已发布的值。
 
-这意味着多个加载调用可以同时读取同一水位线、分别应用结果，最后各自写回水位线；本文件没有把完整加载流程串行化。缓存级操作本身是线程安全的，但跨多条记录的加载不提供快照原子性。会话级调用者另在 `session_handle.rs` 用 `operation_lock` 保证批量会话操作的原子性。
-
-`Close` 同步清空主表、队列和占用，并遍历摘要索引逐项删除；它没有“已关闭”标志，关闭后仍可再次写入和使用。`bindingCacheUpdater`、`bindingCache` 以及返回条目均由 `Arc` 管理，不创建后台线程、通道或异步任务，离开最后一个引用时由 Rust 自动释放。锁中毒是唯一显式的异常生命周期边界。
+`Close` 同步清空主表、队列、占用和摘要索引，随后仍可写入新绑定。快照和绑定在最后一个 `Arc` 引用释放时回收。会话级批量操作另由 `session_handle.rs` 的 `operation_lock` 同步。
 
 ## 与 Go 版本的对应关系
 
@@ -88,7 +89,7 @@
 - Go 底层使用 Ristretto，带异步缓冲、准 LRU/准入策略、淘汰/拒绝回调、指标和关闭标志；Rust 使用同步 `HashMap + VecDeque` FIFO，写入操作完成时结果已可见，无淘汰日志或指标副作用，`Close` 后可复用。
 - Go 增量加载会读取全局动态配额、应用 10 秒时钟偏差容忍、记录日志与 Prometheus 指标；Rust直接以精确水位线调用抽象存储，`fromRemote` 与 `memQuota` 未发挥作用。
 - Go 的使用信息回写检查全局开关并捕获 panic；Rust直接调用 `utils.rs::updateBindingUsageInfoToStorage`，没有本文件级开关或 panic 恢复。
-- Rust `digestBiMapImpl::Add` 在已有 SQL digest 改映射时会从旧 bucket 移除它，比 Go 当前只覆盖反向映射更严格地维护双向一致性；`All` 和 `GetAllBindings` 还额外排序以提供确定性结果。
+- 两边保持已有 SQL digest 的第一条映射，并按插入顺序发布候选快照。Rust 通过 `Arc` 共享候选桶，持有旧快照时追加会复制该桶。`All` 和 `GetAllBindings` 仍提供排序结果。
 - 构造参数也不同：Go 更新器接受会话池并从全局变量取配额，Rust接受 `BindingStore` 与显式容量；这是 Rust 持久化适配边界的设计，不应与 Go 的会话池实现混用。
 
 因此该 Rust 文件保留了核心绑定缓存语义，但不是 Go 运行时、观测性和淘汰算法的逐项等价实现。
@@ -96,7 +97,7 @@
 ## 扩展指南
 
 - 修改淘汰策略时应集中调整 `CacheState`、`SetBinding` 与 `evict_to_capacity`，并在独立的 `binding_cache_test.rs` 增加访问顺序、覆盖、超大单项、容量为零和缩容用例；若要声称 LRU，必须让读取更新热度并验证并发下顺序。
-- 修改摘要索引时必须保持两个方向、主缓存和淘汰路径一致；重点扩展 `cross_db_digest_map_tracks_add_remove_and_deduplicates`，加入 digest 从一个 no-DB bucket 迁移到另一个 bucket 的断言。
+- 修改摘要索引时保持两个方向、主缓存和淘汰路径一致，复核 `TestBindingCacheDigestSnapshot` 和 `TestBindingCacheBatchDelete` 的快照、去重和批量分配量断言。
 - 修改加载水位线或多节点时间语义时，应同步审查 `BindingStore::read_bindings_since`、`pickCachedBinding` 和 `binding_operator.rs` 的刷新调用；补充更新器专用测试，覆盖墓碑、同时间戳、读失败、批次中途解析失败、并发加载与水位线不回退。
 - 若补齐 Go 的动态配额、时钟容忍、指标、日志、使用信息开关或关闭语义，应明确新增适配接口，而不是复用当前未使用的 `memQuota` 字段制造隐式行为；同时核对 Go 测试 `TestBindCache`、`TestBindingCacheEvictLog` 的原始意图。
 - 调整返回类型或可变性时要审查所有 `Arc<Binding>` 持有者。现有 API 返回共享对象，不能假设淘汰或关闭会使调用者手中的绑定立即失效。
