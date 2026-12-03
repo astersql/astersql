@@ -15,12 +15,14 @@ legacy-tasks = ["task-1423", "task-1424"]
 "astersql-planner-core" = { package = "astersql-planner-core", path = "../.." }
 "astersql-config" = { package = "astersql-config", path = "../../../../config" }
 "astersql-domain" = { package = "astersql-domain", path = "../../../../domain" }
+"astersql-executor-sortexec" = { package = "astersql-executor-sortexec", path = "../../../../executor/sortexec" }
 "astersql-expression" = { package = "astersql-expression", path = "../../../../expression" }
 "astersql-expression-aggregation" = { package = "astersql-expression-aggregation", path = "../../../../expression/aggregation" }
 "astersql-expression-exprstatic" = { package = "astersql-expression-exprstatic", path = "../../../../expression/exprstatic" }
 "astersql-parser-ast" = { package = "astersql-parser-ast", path = "../../../../parser/ast" }
 "astersql-parser-mysql" = { package = "astersql-parser-mysql", path = "../../../../parser/mysql" }
 "astersql-planner-util-coreusage" = { package = "astersql-planner-util-coreusage", path = "../../../util/coreusage" }
+"astersql-session" = { package = "astersql-session", path = "../../../../session" }
 "astersql-testkit" = { package = "astersql-testkit", path = "../../../../testkit" }
 "astersql-testkit-testfailpoint" = { package = "astersql-testkit-testfailpoint", path = "../../../../testkit/testfailpoint" }
 "astersql-testkit-testmain" = { package = "astersql-testkit-testmain", path = "../../../../testkit/testmain" }

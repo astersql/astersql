@@ -60,6 +60,8 @@ executor 先通过 `StatementContextRuntime::reset_statement_context` 完成 sta
 6. 可缓存的首次计划由 `CachedPlan::try_capture` 生成 `PendingCache`，但此时不立即写缓存；执行成功/结果关闭后 `FinishPreparedKVPhysicalPlan` 才准入。缓存命中则在 finish 时写回 runtime rows。
 7. `ExecutePreparedPlannedKVSelect` 是“plan -> 构建快照数据源 -> 执行 -> finish”的同步封装；typed adapter 路径把相同 finalize 动作放在结果关闭处（直接调用见 `runtime/scan_adapter_runtime.rs`）。
 
+Prepared 规划先复制 AST 和准备时的 InfoSchema，再登记 MDL 并取得事务可见的 schema。缓存和过程快照更新使用之后取得的会话状态可变借用，避免 schema 解析重复借用同一会话状态。
+
 ### 统计与数据源注入
 
 `SyncWaitStatsLoad` 从 `StmtCtx.StatsLoad.NeededItems` 下转为 syncload item，严格沿用 statement timeout（零表示立即超时），发送批量请求后：直接 handle 模式在当前线程消费恰好所需任务；Domain 模式由共享 worker 消费；最后等待所有结果。`new_with_domain` 用 `OnceLock<Mutex<HashMap<domain_ptr, Weak<...>>>>` 复用每个 Domain 的 loader，并清除已失效 weak entry。

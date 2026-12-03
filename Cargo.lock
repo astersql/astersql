@@ -7126,6 +7126,7 @@ version = "0.1.0"
 dependencies = [
  "astersql-config",
  "astersql-domain",
+ "astersql-executor-sortexec",
  "astersql-expression",
  "astersql-expression-aggregation",
  "astersql-expression-exprstatic",
@@ -7133,6 +7134,7 @@ dependencies = [
  "astersql-parser-mysql",
  "astersql-planner-core",
  "astersql-planner-util-coreusage",
+ "astersql-session",
  "astersql-testkit",
  "astersql-testkit-testfailpoint",
  "astersql-testkit-testmain",

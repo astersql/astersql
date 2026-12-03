@@ -2367,18 +2367,19 @@ impl ConcreteSession {
             .SetCacheType(astersql_sessionctx_stmtctx::PlanCacheType::SessionPrepared);
         self.session_vars.StmtCtx.PlanCacheTracker.EnablePlanCache();
         let warning_start = self.session_vars.StmtCtx.GetWarnings().len();
-        let prepared_ast = self
+        let (prepared_ast, prepared_schema) = self
             .state
             .borrow()
             .prepared_planned
             .get(&statement_id)
-            .map(|prepared| prepared.Ast.clone())
+            .map(|prepared| (prepared.Ast.clone(), Arc::clone(&prepared.InfoSchema)))
             .ok_or_else(|| {
                 SessionError::new(format!("unknown prepared statement {statement_id}"))
             })?;
         prepared_ast
             .with_node(|node| self.register_statement_mdl(node))
             .ok_or_else(|| SessionError::new("prepared SELECT AST is unavailable"))??;
+        let planning_schema = self.transaction_mdl_schema(prepared_schema);
         let mut state = self.state.borrow_mut();
         let prepared = state
             .prepared_planned
@@ -2394,7 +2395,6 @@ impl ConcreteSession {
             )));
         }
 
-        let planning_schema = self.transaction_mdl_schema(Arc::clone(&prepared.InfoSchema));
         let table_id = prepared
             .Ast
             .with_node(|statement| {

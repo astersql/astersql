@@ -128,3 +128,98 @@ fn dp_reorder_builds_bushy_tree_for_four_cartesian_nodes() {
     assert!(matches!(left.node, JoinNode::Join { .. }));
     assert!(matches!(right.node, JoinNode::Join { .. }));
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestInjectedJoinExprMaterializationSafety() {
+    use crate::main_test::build_logical_for_test;
+    use expression_dependency as expression;
+    use expression_dependency::{ast, mysql, types};
+    use logicalop_dependency as logicalop;
+    use logicalop_dependency::LogicalPlan as _;
+
+    let (context, _) = build_logical_for_test("select 1").expect("planner context");
+    let build_ctx = context.GetExprCtx();
+    let double = *types::NewFieldType(mysql::TypeDouble);
+    let source_column = expression::Column::new(double.clone(), 0, 100, 0);
+    let rand_column = expression::Column::new(double.clone(), 0, 101, 1);
+    let plus = |left, right| {
+        expression::NewFunctionInternal(build_ctx, ast::Plus, double.clone(), vec![left, right])
+            .expect("build plus expression")
+    };
+    let rand = expression::NewFunctionInternal(build_ctx, ast::Rand, double.clone(), Vec::new())
+        .expect("build RAND expression");
+    let mut source = logicalop::LogicalTableDual {
+        RowCount: 1,
+        ..Default::default()
+    }
+    .Init(context.clone(), 0);
+    source.SetSchema(expression::NewSchema(vec![source_column.clone()]));
+    let mut projection = logicalop::LogicalProjection {
+        Exprs: vec![
+            Box::new(source_column.clone()),
+            plus(rand, Box::new(source_column.clone())),
+        ],
+        ..Default::default()
+    }
+    .Init(context.clone(), 0);
+    projection.SetSchema(expression::NewSchema(vec![
+        source_column.clone(),
+        rand_column.clone(),
+    ]));
+    projection.SetChildren(vec![Box::new(source)]);
+    let inner_id = projection.ID();
+    let mut plan: logicalop::LogicalPlanRef = Box::new(projection);
+    let key = plus(
+        Box::new(rand_column.clone()),
+        Box::new(expression::NewOne()),
+    );
+
+    let injected = crate::optimizer_runtime::inject_join_reorder_expression(
+        &context,
+        0,
+        &mut plan,
+        key.clone(),
+    );
+    let outer = plan
+        .as_any()
+        .downcast_ref::<logicalop::LogicalProjection>()
+        .unwrap();
+    let inner = outer.Children()[0]
+        .as_any()
+        .downcast_ref::<logicalop::LogicalProjection>()
+        .expect("original projection must remain a child");
+    assert_ne!(outer.ID(), inner_id);
+    assert_eq!(inner.ID(), inner_id);
+    assert_eq!(inner.Exprs.len(), 2);
+    assert_eq!(outer.Exprs[2].CanonicalHashCode(), key.CanonicalHashCode());
+    let columns = expression::ExtractColumns(outer.Exprs[2].as_ref());
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].UniqueID, rand_column.UniqueID);
+
+    let outer_id = outer.ID();
+    let reused =
+        crate::optimizer_runtime::inject_join_reorder_expression(&context, 0, &mut plan, key);
+    assert_eq!(plan.ID(), outer_id);
+    assert_eq!(reused.UniqueID, injected.UniqueID);
+    assert_eq!(plan.Schema().Len(), 3);
+
+    let inner = &mut plan.Children_mut()[0];
+    let deterministic_key = plus(Box::new(source_column), Box::new(expression::NewOne()));
+    let appended = crate::optimizer_runtime::inject_join_reorder_expression(
+        &context,
+        0,
+        inner,
+        deterministic_key.clone(),
+    );
+    assert_eq!(inner.ID(), inner_id);
+    let inner = inner
+        .as_any()
+        .downcast_ref::<logicalop::LogicalProjection>()
+        .unwrap();
+    assert_eq!(inner.Schema().Columns[2].UniqueID, appended.UniqueID);
+    assert_eq!(
+        inner.Exprs[2].CanonicalHashCode(),
+        deterministic_key.CanonicalHashCode()
+    );
+}

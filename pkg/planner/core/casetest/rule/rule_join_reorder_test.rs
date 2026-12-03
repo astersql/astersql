@@ -15,7 +15,9 @@
 
 //! Executable parity tests for Go's join-reorder casetest suite.
 
-use astersql_testkit::mockstore::CreatePlannerTestStoreAndDomain;
+use astersql_testkit::mockstore::{
+    CreateMockStoreAndDomainWithStatsSystemTablesForTest, CreatePlannerTestStoreAndDomain,
+};
 use astersql_testkit::testdata::TestData;
 use astersql_testkit::{Rows, TestKit};
 use std::path::Path;
@@ -32,6 +34,90 @@ fn new_testkit(cascades: bool) -> TestKit {
         Vec::new(),
     );
     tk
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestJoinReorderProjectionRand() {
+    use astersql_executor_sortexec::SortValue;
+    use astersql_session::{runtime::ConcreteSession, testutil::TestSession as _};
+
+    fn number(value: &SortValue) -> f64 {
+        match value {
+            SortValue::Float(value) => *value,
+            SortValue::Int(value) => *value as f64,
+            SortValue::UInt(value) => *value as f64,
+            _ => panic!("expected a numeric projection value, got {value:?}"),
+        }
+    }
+
+    let (store, domain) = CreateMockStoreAndDomainWithStatsSystemTablesForTest();
+    let mut tk = TestKit::new(store);
+    for sql in [
+        "use test",
+        "create table a(k double not null)",
+        "create table b(id int not null)",
+        "create table c(id int not null)",
+        "insert into a values (1),(2)",
+        "insert into b values (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)",
+        "insert into c select * from b",
+        "analyze table a,b,c",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+
+    // Each optimizer configuration gets its own session and plan cache.
+    for advanced in ["off", "on"] {
+        for threshold in [0, 10] {
+            let session = ConcreteSession::new(domain.clone());
+            session.Execute("use test").expect("select test database");
+            session
+                .Execute(&format!(
+                    "set tidb_opt_enable_advanced_join_reorder={advanced}"
+                ))
+                .expect("set advanced join reorder");
+            session
+                .Execute(&format!("set tidb_opt_join_reorder_threshold={threshold}"))
+                .expect("set join reorder threshold");
+            // RAND returns [0, 1), so this IF computes the same value as FLOOR(RAND(1) * 2).
+            for (query, sql) in [
+                (
+                    "derived key",
+                    "select a.k, dt.r, dt.k from a join (
+                        select r.id, r.r, r.r + 1e0 as k
+                        from (select id, if(rand(1) < 0.5e0, 0e0, 1e0) as r from b) r
+                        join c on r.id = c.id
+                    ) dt on a.k = dt.k",
+                ),
+                (
+                    "expression key",
+                    "select a.k, dt.r, dt.r + 1e0 from a join (
+                        select r.id, r.r
+                        from (select id, if(rand(1) < 0.5e0, 0e0, 1e0) as r from b) r
+                        join c on r.id = c.id
+                    ) dt on a.k = dt.r + 1e0",
+                ),
+            ] {
+                let case = format!("{query}/advanced={advanced}/threshold={threshold}");
+                let statement = session
+                    .PreparePlannedKVSelect(sql, domain.info_schema())
+                    .expect("prepare join query");
+                let rows = session
+                    .ExecutePreparedPlannedKVSelectThroughAdapter(statement, &[])
+                    .unwrap_or_else(|error| panic!("{case}: execute join query: {error}"))
+                    .Rows;
+                assert_eq!(rows.len(), 10, "{case}: {rows:?}");
+                for row in rows {
+                    let [left, random, key] = row.0.as_slice() else {
+                        panic!("{case}: expected three columns: {row:?}");
+                    };
+                    let (left, random, key) = (number(left), number(random), number(key));
+                    assert_eq!(left, key, "{case}: join equality violated: {row:?}");
+                    assert_eq!(random + 1.0, key, "{case}: random value changed: {row:?}");
+                }
+            }
+        }
+    }
 }
 
 fn load_suite() -> TestData {

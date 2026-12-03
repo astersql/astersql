@@ -18,6 +18,7 @@
 - `OptimizeAstNodeFn`：AST、planner context、解析节点和 `InfoSchema` 到 `(Plan, NameSlice)` 的函数指针类型。`InstallOptimizeAstNode` 将带缓存和无缓存实现各安装一次；两个 `OnceLock` 不允许后续替换。
 - `LogicalRule`、`LOGICAL_RULES`、`LOGICAL_RULE_FLAGS`：规则身份、固定执行顺序和稳定 flag 位的一一映射。新增或移动规则必须同步三者及 Go 顺序测试，不能只修改 `match`。
 - `logical_optimize_in_place(flag, plan)`：私有逻辑调度器。它先安装 CTE seed 优化回调、初始化规则及 NDV 缩放函数，然后逐项执行开启的规则；末尾递归刷新 Join 顺序相关统计。
+- `inject_join_reorder_expression` 在 Join 重排的叶子侧物化非列等值键。只在引用的投影输出可安全内联时替换其列引用，并按规范哈希复用已有的确定性键。
 - `DoOptimize(ctx, sctx, flag, plan)`：公开根入口。当前 `_ctx` 未被主流程读取，真正状态来自 `sctx` 和逻辑计划；返回 `Result<(PhysicalPlan, f64), expression::Error>`。
 - `do_optimize_with_update_projection_policy`：`DoOptimize` 与 `DoOptimizeForUpdate` 的共同实现。更新语句或 `StmtCtx` 已登记逻辑列引用时，保留必要投影/列布局。
 - `physical_optimize_without_post`：安装 canonical task/cost routers，清空 canonical task cache，传播 TiFlash 可用性，以空根属性调用 `FindBestTask`，克隆候选、保留 plan ID、解析索引并计算代价。
@@ -40,6 +41,8 @@
 7. 运行 fine-grained shuffle，校准多种 Join/MPP/标量子查询 plan ID，填充 index join inner plan，调用 `resolve_indices`，最后按默认根属性重新计算 cost model v1 代价并返回。
 
 MPP CTE 路径先由 `LogicalOptimizeForMpp` 复用同一逻辑规则流水线，再由 `PhysicalOptimizeForMpp` 递归优化尚未处理的嵌套 CTE seed，要求 MPP task，最后处理 producer 专属的聚合、投影与根 TopN 形状。若找不到有效任务，它返回明确错误而不是退回一个占位计划。
+
+内连接重排收集叶子和等值条件后，在选择贪心、高级贪心或动态规划求解器之前物化连接键。键引用 `RAND()` 等非确定性输出或有可变副作用的输出时，用外层透传投影计算键，保留原投影分配的列 ID 和已经物化的值。某个后续等值边可以复用外层投影中基于该列计算的确定性键。
 
 ## 数据与状态
 
@@ -87,6 +90,8 @@ MPP CTE 路径先由 `LogicalOptimizeForMpp` 复用同一逻辑规则流水线�
 Rust `DoOptimize` 将 Volcano 主链和多项 `postOptimize` 行为集中在本文件；Go 还包含 Cascades 分支和 `adjustOptimizationFlags` 等外围逻辑，因此不能假定两个单文件逐行同构。规则数组的次序与 flag 映射明确要求对齐 Go `optRuleList`/`optRuleFlags`，Rust 测试会观测实际执行次序。
 
 Rust 额外提供只接收 `FieldType` 的 point-get 桥接入口；真实物理计划入口则与 Go 一样利用 reader、行数和直方图信息。
+
+`inject_join_reorder_expression` 对应 Go `baseSingleGroupJoinOrderSolver.injectExpr`。Rust 在共享连接组进入求解器前执行注入，并用运行时 schema、输出名和派生统计构造新投影。Go 的投影穿透开关 `tidb_opt_join_reorder_through_proj` 在当前 Rust SQL 优化器中尚无对应入口。
 
 Rust 的 `OnceLock`/原子/RwLock 是对 Go 包级变量并发语义的显式实现；`Result`/`?` 对应 Go error 返回。Rust MPP/投影/plan-ID 处理中存在为当前移植树形补齐的局部规范化，不应仅因 Go 函数名不同就删除。
 

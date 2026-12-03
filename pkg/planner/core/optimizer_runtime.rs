@@ -933,12 +933,9 @@ fn semi_join_rewrite_descendants(
     let query_block = join.QueryBlockOffset();
     if !join.OtherConditions.is_empty() {
         let mut children = join.TakeChildren();
-        materialize_expression_join_keys(
-            &context,
-            query_block,
-            &mut children,
-            &mut join.OtherConditions,
-        );
+        materialize_expression_join_keys(&mut children, &mut join.OtherConditions, |leaf, key| {
+            wrap_expression_join_key(&context, query_block, leaf, key)
+        });
         join.SetChildren(children);
         join.updateEQCond();
     }
@@ -5497,7 +5494,9 @@ fn reorder_inner_join_tree(
     let mut conditions = Vec::new();
     collect_inner_join_group(plan, &mut leaves, &mut conditions)?;
     deduplicate_equivalent_expression_join_keys(&context, &mut conditions);
-    materialize_expression_join_keys(&context, query_block, &mut leaves, &mut conditions);
+    materialize_expression_join_keys(&mut leaves, &mut conditions, |leaf, key| {
+        inject_join_reorder_expression(&context, query_block, leaf, key)
+    });
     if leaves.len() == 4 {
         let mut remapped = HashMap::new();
         for leaf in &mut leaves {
@@ -5650,10 +5649,9 @@ fn deduplicate_equivalent_expression_join_keys(
 /// 条件提升为普通等值边。这样既能用输入列 NDV 估算基数，也能枚举真正的
 /// HashJoin；否则该条件会退化成高基数笛卡尔积残余谓词。
 fn materialize_expression_join_keys(
-    context: &base::ContextRef,
-    query_block: i32,
     leaves: &mut [logicalop::LogicalPlanRef],
     conditions: &mut [expression::ExprBox],
+    mut inject: impl FnMut(&mut logicalop::LogicalPlanRef, expression::ExprBox) -> expression::Column,
 ) {
     fn expression_leaf(
         expression: &dyn expression::Expression,
@@ -5671,46 +5669,6 @@ fn materialize_expression_join_keys(
         });
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
-    }
-
-    fn inject_expression(
-        context: &base::ContextRef,
-        query_block: i32,
-        leaf: &mut logicalop::LogicalPlanRef,
-        expression: expression::ExprBox,
-    ) -> expression::Column {
-        let return_type = expression
-            .GetType(context.GetExprCtx().GetEvalCtx())
-            .clone();
-        let child = std::mem::replace(
-            leaf,
-            Box::new(logicalop::LogicalTableDual::default()) as logicalop::LogicalPlanRef,
-        );
-        let mut schema = child.Schema().Clone();
-        let mut column = expression::Column::new(
-            return_type,
-            0,
-            context.GetExprCtx().AllocPlanColumnID(),
-            schema.Len() as isize,
-        );
-        column.OrigName = format!("Column#{}", column.UniqueID);
-        schema.Append([column.clone()]);
-        let mut expressions = expression::Column2Exprs(&child.Schema().Columns);
-        expressions.push(expression);
-        let mut names = child.OutputNames().Shallow();
-        names.0.push(None);
-        let mut projection = logicalop::LogicalProjection {
-            Exprs: expressions,
-            ..Default::default()
-        }
-        .Init(context.clone(), query_block);
-        projection.SetSchema(schema);
-        projection.SetOutputNames(names);
-        projection.SetChildren(vec![child]);
-        let mut projection: logicalop::LogicalPlanRef = Box::new(projection);
-        let _ = projection.DeriveStats(true);
-        *leaf = projection;
-        column
     }
 
     for condition in conditions {
@@ -5736,21 +5694,11 @@ fn materialize_expression_join_keys(
         let right_is_column = function.GetArgs()[1].as_column().is_some();
         let mut rewritten = function.clone_scalar();
         if !left_is_column {
-            let column = inject_expression(
-                context,
-                query_block,
-                &mut leaves[left_leaf],
-                left_expression,
-            );
+            let column = inject(&mut leaves[left_leaf], left_expression);
             rewritten.GetArgsMut()[0] = Box::new(column);
         }
         if !right_is_column {
-            let column = inject_expression(
-                context,
-                query_block,
-                &mut leaves[right_leaf],
-                right_expression,
-            );
+            let column = inject(&mut leaves[right_leaf], right_expression);
             rewritten.GetArgsMut()[1] = Box::new(column);
         }
         if !left_is_column || !right_is_column {
@@ -5758,6 +5706,94 @@ fn materialize_expression_join_keys(
             *condition = Box::new(rewritten);
         }
     }
+}
+
+fn can_reuse_join_key(expression: &dyn expression::Expression) -> bool {
+    !expression::IsMutableEffectsExpr(expression) && !expression::CheckNonDeterministic(expression)
+}
+
+/// Materialize a join key against a leaf while preserving materialized volatile inputs.
+pub(crate) fn inject_join_reorder_expression(
+    context: &base::ContextRef,
+    query_block: i32,
+    leaf: &mut logicalop::LogicalPlanRef,
+    expression: expression::ExprBox,
+) -> expression::Column {
+    if let Some(projection) = leaf
+        .as_any_mut()
+        .downcast_mut::<logicalop::LogicalProjection>()
+        && expression::ExtractColumns(expression.as_ref())
+            .into_iter()
+            .filter_map(|column| projection.Schema().ColumnIndex(column))
+            .all(|index| {
+                projection
+                    .Exprs
+                    .get(index)
+                    .is_some_and(|input| can_reuse_join_key(input.as_ref()))
+            })
+    {
+        let key =
+            logicalop::SubstituteProjectionExpr(expression, projection.Schema(), &projection.Exprs);
+        if can_reuse_join_key(key.as_ref()) {
+            let key_hash = key.CanonicalHashCode();
+            if let Some((_, column)) = projection
+                .Exprs
+                .iter()
+                .zip(&projection.Schema().Columns)
+                .find(|(existing, _)| existing.CanonicalHashCode() == key_hash)
+            {
+                return column.clone();
+            }
+        }
+        let column = append_materialized_join_key(context, projection, key);
+        let _ = leaf.DeriveStats(true);
+        return column;
+    }
+    wrap_expression_join_key(context, query_block, leaf, expression)
+}
+
+fn wrap_expression_join_key(
+    context: &base::ContextRef,
+    query_block: i32,
+    leaf: &mut logicalop::LogicalPlanRef,
+    expression: expression::ExprBox,
+) -> expression::Column {
+    let child = std::mem::replace(leaf, Box::new(logicalop::LogicalTableDual::default()));
+    let mut projection = logicalop::LogicalProjection {
+        Exprs: expression::Column2Exprs(&child.Schema().Columns),
+        ..Default::default()
+    }
+    .Init(context.clone(), query_block);
+    projection.SetSchema(child.Schema().Clone());
+    projection.SetOutputNames(child.OutputNames().Shallow());
+    projection.SetChildren(vec![child]);
+    let column = append_materialized_join_key(context, &mut projection, expression);
+    *leaf = Box::new(projection);
+    let _ = leaf.DeriveStats(true);
+    column
+}
+
+fn append_materialized_join_key(
+    context: &base::ContextRef,
+    projection: &mut logicalop::LogicalProjection,
+    expression: expression::ExprBox,
+) -> expression::Column {
+    let return_type = expression
+        .GetType(context.GetExprCtx().GetEvalCtx())
+        .clone();
+    let mut column = expression::Column::new(
+        return_type,
+        0,
+        context.GetExprCtx().AllocPlanColumnID(),
+        projection.Schema().Len() as isize,
+    );
+    column.OrigName = format!("Column#{}", column.UniqueID);
+    projection.Schema_mut().Append([column.clone()]);
+    let mut names = projection.OutputNames().Shallow();
+    names.0.push(None);
+    projection.SetOutputNames(names);
+    projection.Exprs.push(expression);
+    column
 }
 
 /// 将高级贪心试跑形成的 Reordered Join 拆回初始叶子。试跑只改变计划
