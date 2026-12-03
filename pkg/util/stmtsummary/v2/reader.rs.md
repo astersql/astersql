@@ -27,6 +27,8 @@
 
 ## 执行流程
 
+调度器在时间重叠检查通过且文件成功交给扫描线程后触发 `stmtSummaryHistoryScanFile`，回调参数为文件路径。解析线程在 digest 快筛之后、投影或完整解码之前触发 `stmtSummaryHistoryParseRecord`。测试可据此区分日志头探测、实际文件扫描和记录解码。
+
 内存路径从 `NewMemReader` 开始：构造函数用请求列创建 `column_factories`，用实例地址和时区创建 `ColumnContext`，并冻结查询过滤条件。`MemReader::Rows` 请求窗口快照；数据源为空、摘要已关闭或窗口不与查询时间相交时直接返回空列表。随后它以调用时的 `unixNow()` 作为窗口 end，依次检查每条记录的 digest 和用户权限，覆盖记录的 `Begin`/`End` 后调用 `buildRow`。最后，仅当没有指定 digest 集合时，才对 `ExecCount > 0` 且有权限的 `evicted` 记录做相同投影。
 
 历史路径从 `NewHistoryReader` 开始：`StmtFiles::new` 先打开活动文件以钉住 inode，再枚举同目录中扩展名相同且 stem 等于配置 stem 或以 `stem-` 开头的文件，去重相同 inode 并按路径排序。构造器把并发度提升到至少 2，创建容量为并发度的 rows/error 通道，并生成共享 `StmtChecker`、列工厂、文本投影、取消标志和调度线程。投影在启动后台线程前冻结，之后以可复制值传给每个 parse worker。
@@ -62,6 +64,8 @@ crate 内部依赖中，`StmtRecord` 来自 [`record.rs`](record.rs)，`StmtReco
 需要注意两类静默边界：全局日志路径锁中毒会由 `expect` panic；`Drop` 忽略 `Close` 返回的调度线程 panic 错误。另一个兼容约束是文件级裁剪依赖日志按 begin 递增，`needStop` 一旦成立会放弃该文件剩余记录；改变日志排序必须同步改变提前停止策略。
 
 ## 并发与资源生命周期
+
+观察回调通过现有 `astersql-testkit-testfailpoint` 注册和移除，可共享跨线程计数器。测试在启动读取器前注册解析回调，在等待调度线程退出后读取计数。
 
 `HistoryReader` 的取消令牌是共享 `Arc<AtomicBool>`：前台 `Close` 以 `Release` 写入，调度器和 worker 以 `Acquire` 轮询。rows、errors、lines 均为有界通道；files 通道容量为 0，保证管理器不能预先积累大量已打开文件。`sendCancelable` 每 10 ms 重试一次 `send_timeout`，因此下游停止消费后取消仍能打断背压，而不会永久阻塞在发送操作。
 

@@ -7,7 +7,7 @@
 ## 核心职责
 
 - 用八个表名常量和 `isClusterTable`、`isCumulativeTable`、`isCurrentTable`、`isHistoryTable`、`isEvictedTable` 对请求表分类；比较是精确、区分大小写的字符串匹配。
-- `buildStmtSummaryRetriever` 规范化 planner 提取条件：空 digest 集合被视为无过滤，粗时间范围经 `buildTimeRanges` 变成一段精确 Unix 秒范围，并根据 `skip_request` 与 `StatementSummaryRuntime::persistent_enabled` 选择模式。
+- `buildStmtSummaryRetriever` 规范化 planner 提取条件：空 digest 集合被视为无过滤，粗时间范围经 `buildTimeRanges` 变成一段向外取整的 Unix 秒范围，并根据 `skip_request` 与 `StatementSummaryRuntime::persistent_enabled` 选择模式。
 - `StmtSummaryRetriever::ensureRowsReader` 惰性建立读取状态；驱逐表走 `initEvictedRowsReader`，其余表走 `initSummaryRowsReader`。
 - `RowsReader` 统一“预装内存行”和“后续批量 puller”，由 `read` 每次最多返回指定数量；检索器固定以 `DEFAULT_RETRIEVE_COUNT`（1024）为页大小。
 - 用 `StatementSummaryRuntime` 隔离真实上下文、行、列、digest、错误、权限检查、实例地址、Legacy 数据和 Persistent v2 数据源。本文件只编排流程，不持有全局摘要存储。
@@ -16,7 +16,7 @@
 
 - `DEFAULT_RETRIEVE_COUNT: usize = 1024`：`StmtSummaryRetriever::retrieve` 的固定单批上限。
 - `StmtTimeRange { begin, end }` 与 `CoarseTimeRange { start_unix, end_unix }`：分别表示数据源消费的精确范围和 planner 侧输入。本文件不重排、不裁剪，也不校验 `begin <= end`。
-- `StatementsSummaryExtractor<D>`：携带可选 digest、可选时间范围及 `skip_request`；与 Go 的 `plannercore.StatementsSummaryExtractor` 对应，但通过泛型避免直接绑定 planner 类型。
+- `StatementsSummaryExtractor<D>`：携带可选 digest、可选时间范围及 `skip_request`；与 Go 的 `plannercore.StatementsSummaryExtractor` 对应，但其 digest 集合为泛型，`From` 实现接收 planner 抽取结果并保留原时间精度。
 - `RowsPuller<Row, E>`：历史数据源的最小接口，只有 `rows` 与 `close`。`RowsReader<Row, E>` 持有可选 boxed puller 和尚未消费的行缓冲。
 - `newSimpleRowsReader`：只包装已有行；`newRowsReader`：包装首批内存行并连接历史 puller。
 - `RetrieverMode::{Dummy, Legacy, Persistent}`：Dummy 跳过请求，Legacy 使用旧内存摘要接口，Persistent 使用内存窗口加可选历史 puller。
@@ -38,11 +38,13 @@
 
 ## 数据与状态
 
+`CoarseTimeRange` 直接使用 planner 的 `StatementsSummaryTimeRange`。构建检索器时下界向下取整，上界有分数时向上取整，确保整秒日志包含所有可能命中的记录。SQL 谓词继续精确过滤。
+
 检索器的稳定配置是 `mode`、`table_name`、`columns`、`digests` 与 `time_ranges`；可变运行状态是 `runtime` 和 `rows_reader`。`rows_reader == None` 同时表示“尚未初始化”或“最近一次初始化失败”，而成功初始化后的空结果由 `Some(RowsReader { rows: [], puller: None })` 表示。
 
 `RowsReader.rows` 是待返回队列。分页时前缀被交给调用方、后缀留存；历史模式的顺序不变量是先耗尽构造时的内存行，再逐批消费持久化行。它不会跨 puller 批次凑满 `maximum_count`：每次 `pull` 最多取一批，然后 `read` 从当前批次截页。因此返回行数不超过上限，但可能少于上限且不代表 EOF；只有返回空批次且 puller 已耗尽才表示结束。
 
-`StatementSummaryRuntime` 的关联类型让本模块不依赖具体 `Datum`、session context 或 digest set。`pkg/executor/Cargo.toml` 同时声明了 `astersql-util-stmtsummary`、`astersql-util-stmtsummary-v2`，但本文件没有直接调用它们；预期真实适配器才把 trait 方法接到这两个数据源。文件直接依赖的 workspace crate 是 `astersql-errors` 和 `astersql-util-dbterror-plannererrors`，用于 Persistent 累计表的标准错误构造与适配。
+`StatementSummaryRuntime` 的关联类型让本模块不依赖具体 `Datum`、session context 或 digest set。`pkg/executor/Cargo.toml` 同时声明了 `astersql-util-stmtsummary`、`astersql-util-stmtsummary-v2`，但本文件没有直接调用它们；预期真实适配器才把 trait 方法接到这两个数据源。文件从 `astersql-planner-core` 接收裁剪范围，并使用 `astersql-errors` 和 `astersql-util-dbterror-plannererrors` 构造 Persistent 累计表错误。
 
 ## 依赖与调用关系
 

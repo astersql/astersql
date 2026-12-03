@@ -28,7 +28,7 @@
 - `HotRegionsHistoryTableExtractor`：抽取更新时间、Region/Store/Peer ID、leader/learner 和读写类型；缺少角色或类型条件时补齐全部合法默认集合。`HotRegionTypeRead`、`HotRegionTypeWrite` 是默认类型常量。
 - `TimeRange`、`SlowQueryExtractor`：保存闭区间时间提示，以及只取最小非零行数上限的 `SetRowLimitHint` 和降序提示 `SetDesc`。
 - `TableStorageStatsExtractor`、`TiFlashSystemTableExtractor`：分别抽取 schema/table，以及 TiFlash 实例、TiDB database/table。
-- `StatementsSummaryExtractor`：抽取 digest，并从 `summary_end_time` 下界与 `summary_begin_time` 上界形成粗粒度重叠区间。两个 DATETIME 边界常量及 `formatStatementsSummaryTime` 负责开放区间的展示。
+- `StatementsSummaryExtractor`：抽取 digest，并从 `summary_end_time` 下界与 `summary_begin_time` 上界形成粗粒度重叠区间。`StatementsSummaryTimeRange` 保留微秒精度，缺少一侧约束时使用 MySQL DATETIME 的对应端点。
 - `TikvRegionPeersExtractor`、`TiKVRegionStatusExtractor`：抽取 Region/Store ID 或 table ID；后者通过 `GetTablesID` 输出排序后的表 ID。
 
 所有结构体和方法沿用 Go 版公开命名风格（例如 `SkipRequest`、`ExtractPredicates`、`ExplainInfo`），crate 根通过 `#![allow(non_snake_case)]` 接受这一风格。
@@ -51,7 +51,7 @@
 
 抽取结果全部保存在调用方拥有的普通结构体中。字符串和数值集合使用 `BTreeSet`，标签映射使用 `BTreeMap<String, BTreeSet<String>>`，所以重复值被消除，Explain 和 PromQL 输出顺序稳定。同一字段的多个 AND 条件不是累加而是取交集；“从未出现该字段”和“出现但交集为空”由局部 `initialized` 标志区分，后者才触发跳过。
 
-时间统一使用 `i64` 毫秒及闭区间。通用 helper 以 `0` 表示无界；`SlowQueryExtractor` 将无界端转为 `i64::MIN/MAX`，`StatementsSummaryExtractor` 则使用 MySQL DATETIME 的毫秒上下界 `STATEMENTS_SUMMARY_MIN_DATETIME_MS` 与 `STATEMENTS_SUMMARY_MAX_DATETIME_MS`。严格边界使用饱和运算，避免极值溢出。
+通用抽取器使用毫秒闭区间，以 `0` 表示无界。语句摘要使用 UTC 时间和可选端点，保留微秒与 Unix epoch。摘要预过滤使用闭区间，SQL 谓词继续执行严格比较。
 
 大小写策略按字段语义不同：节点类型、日志级别、巡检维度、schema/table 和指标名通常转小写；实例地址、digest、TiFlash 实例和一般指标标签保留原大小写。PromQL 由 `GetMetricTablePromQL` 直接拼接已抽取的标签名和值；该函数不负责额外转义，调用方扩展值语法时必须同步处理安全性。
 
@@ -59,9 +59,11 @@
 
 ## 依赖与调用关系
 
+表达式入口读取 `expression` 的列、常量和执行上下文，使用 chrono 判断本地时间是否唯一。执行器的 `StatementsSummaryExtractor::from` 消费范围提示。仓库目前通过绑定表达式和读取器集成测试验证该链路。完整会话侧历史系统表分派仍有独立缺口。
+
 - 标准库依赖只有 `BTreeMap`、`BTreeSet` 和基础转换/格式化能力。
-- 唯一直接外部算法依赖是 `stringutil_dependency::string_util::CompileLike2Regexp`，由 `pkg/planner/core/Cargo.toml` 和 `pkg/planner/core/memtable_extractors/Cargo.toml` 分别映射到 `pkg/util/stringutil`。
-- `pkg/planner/core/lib.rs` 声明并再导出该模块；`pkg/planner/core/memtable_extractors/lib.rs` 以 path 模块复用同一源码。后者的 crate manifest 仅声明 `stringutil`、`model`、`parser-ast`，但本文件当前实际只直接使用 `stringutil`。
+- LIKE 模式转换依赖 `stringutil_dependency::string_util::CompileLike2Regexp`，由 `pkg/planner/core/Cargo.toml` 和 `pkg/planner/core/memtable_extractors/Cargo.toml` 分别映射到 `pkg/util/stringutil`。
+- `pkg/planner/core/lib.rs` 声明并再导出该模块；`pkg/planner/core/memtable_extractors/lib.rs` 以 path 模块复用同一源码。两个 Cargo 入口都为共用源码声明 `expression`、`chrono` 和 `chrono-tz`。
 - `pkg/planner/core/memtable_infoschema_extractor.rs` 复用本文件的 `Predicate`、`PredicateValue`、`LikeEscape` 与 LIKE 编译语义。
 - RustCodeGraph 显示完整逻辑计划入口是 `LogicalMemTable::PredicatePushDown`，其下游为 trait 对象的 `Extract`；本文件没有该 trait impl，因而当前不存在可由静态图确认的 `PredicatePushDown -> 本文件具体 ExtractPredicates` 调用边。
 - 非测试 Rust 搜索没有找到这些 planner 抽取器结构在其他生产文件中的直接实例化。`pkg/executor/metrics_reader.rs` 和 `pkg/executor/stmtsummary.rs` 存在同名但不同定义的执行器侧结构，不能视为本文件类型的调用者。
@@ -71,7 +73,7 @@
 
 API 不返回 `Result`，所有“不支持/无法安全转换”都走保守退化路径：谓词不被消费，留给 SQL 层执行。例子包括非字符串集合、超出 `i64` 的 `u64`、非数值时间、动态/参数化 ESCAPE、字段名不匹配，以及无法完整合并的 OR LIKE。这样会损失下推收益，但不应损失过滤正确性。
 
-确定无结果的条件通过跳过标志表达，而不是错误：同一列等值/IN 交集为空、显式空 IN、时间下界大于上界都会触发。多数抽取器在跳过时返回空列表；这依赖下游尊重跳过标志，扩展调用链时必须同时验证该契约。
+确定无结果的条件通过跳过标志表达，而不是错误：同一列等值/IN 交集为空、显式空 IN，以及部分抽取器的时间下界大于上界会触发。摘要的端点来自两列，交叉时退回全扫并保留原谓词。多数抽取器在跳过时返回空列表；这依赖下游尊重跳过标志，扩展调用链时必须同时验证该契约。
 
 `extract_like_pattern` 的 `prefilter` 是重要边界：大小写折叠的普通 LIKE、在未折叠输入上处理 ILIKE 等情况可能产生比 SQL 谓词更宽的正则，必须保留原谓词复核。等值转正则时会转义正则元字符并加 `^...$` 锚点。`need_regexp=false` 返回原始展示模式而非编译正则。
 
@@ -89,8 +91,8 @@ Rust 保留了 Go 版的类型分组、字段命名、同列集合求交、大�
 
 但两者并非一比一完整移植：
 
-- Go `extractHelper` 从完整 `expression.Expression`、schema 和字段名定位列，能求值常量、处理准备语句并记录被下推的表达式；Rust 从调用方提供的简化 `Predicate` 开始，尚缺该桥接层。
-- Go 时间抽取使用 session/statement 时区和纳秒时间值并转为 `time.Time`；Rust 使用调用方给出的毫秒 `i64`，不持有时区。
+- Rust 的摘要时间入口从完整表达式、schema 和字段名定位列，其他抽取分支继续消费调用方给出的简化 `Predicate`。
+- `ExtractTimePredicates` 在调用方的绑定上下文中求值，只接受运行期常量且无可变副作用的延迟表达式。成功求值后调用 `SetSkipPlanCache`，即使最终没有可用时间范围也会标记。按固定偏移或命名时区将 DATETIME 转成唯一 UTC 时间，跳过 DST 空洞、重叠和超出 Unix 纳秒范围的边界。
 - Go `SlowQueryExtractor` 还能从 coprocessor key range 解码时间；Rust 只有显式 time 谓词路径。
 - Go 的 Region/Store/Peer ID 主要是无符号整数；Rust 状态采用 `i64`，只接受能安全落入 `i64` 的 `u64`。
 - Go `TiKVRegionStatusExtractor` 遇到 table_id 解析失败会记录错误并放弃抽取；Rust 的类型化输入在更早阶段过滤非整数，没有日志分支。

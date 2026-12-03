@@ -10,6 +10,8 @@ path = "lib.rs"
 doctest = false
 
 [dependencies]
+chrono = "0.4"
+chrono-tz = "0.10"
 aggregation = { package = "astersql-expression-aggregation", path = "../../../../../expression/aggregation" }
 expression = { package = "astersql-expression", path = "../../../../../expression" }
 exprstatic = { package = "astersql-expression-exprstatic", path = "../../../../../expression/exprstatic" }
@@ -20,6 +22,9 @@ mysql = { package = "astersql-parser-mysql", path = "../../../../../parser/mysql
 parser_ast = { package = "astersql-parser-ast", path = "../../../../../parser/ast" }
 planner_util = { package = "astersql-planner-util", path = "../../../../util" }
 serde_json = "1"
+
+[dev-dependencies]
+astersql-planner-core = { path = "../../.." }
 
 [package.metadata.porting]
 go-package = "pkg/planner/core/operator/logicalop/logicalop_test"

@@ -11,6 +11,8 @@
 // 热点 Region（Region 为 TiKV 数据分片）等过滤条件，缩小内存表扫描范围；
 // `SkipRequest` 表示条件无解、可跳过请求。
 
+use chrono::{DateTime, TimeZone, Utc};
+use expression_dependency::{Column, Constant, ExprBox, Schema, ast, chunk, exprctx, mysql, types};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1028,19 +1030,54 @@ impl TiFlashSystemTableExtractor {
 pub struct StatementsSummaryExtractor {
     pub SkipRequest: bool,
     pub Digests: BTreeSet<String>,
-    pub CoarseTimeRange: Option<TimeRange>,
+    pub CoarseTimeRange: Option<StatementsSummaryTimeRange>,
 }
 
-/// MySQL DATETIME 下界（0001-01-01 00:00:00 UTC）的 Unix 毫秒值。
-pub const STATEMENTS_SUMMARY_MIN_DATETIME_MS: i64 = -62_135_596_800_000;
-/// MySQL DATETIME 上界（9999-12-31 23:59:59.999999 UTC）截断到毫秒的值。
-pub const STATEMENTS_SUMMARY_MAX_DATETIME_MS: i64 = 253_402_300_799_999;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 摘要持久层的闭区间预过滤提示，保留 SQL DATETIME 的分数秒。
+pub struct StatementsSummaryTimeRange {
+    pub StartTime: DateTime<Utc>,
+    pub EndTime: DateTime<Utc>,
+}
 
-fn formatStatementsSummaryTime(time_ms: i64) -> String {
-    match time_ms {
-        STATEMENTS_SUMMARY_MIN_DATETIME_MS => "0001-01-01 00:00:00.000000".to_owned(),
-        STATEMENTS_SUMMARY_MAX_DATETIME_MS => "9999-12-31 23:59:59.999999".to_owned(),
-        _ => time_ms.to_string(),
+#[derive(Default)]
+struct StatementsSummaryBounds {
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+}
+
+impl StatementsSummaryBounds {
+    fn include(&mut self, column: &str, op: &str, time: DateTime<Utc>) {
+        if time.timestamp_nanos_opt().is_none() {
+            return;
+        }
+        // Exact evaluation retains strictness. An inclusive prefilter can only widen it.
+        match (column, op) {
+            ("summary_end_time", ast::EQ | ast::GE | ast::GT) => {
+                self.start = Some(self.start.map_or(time, |start| start.max(time)));
+            }
+            ("summary_begin_time", ast::EQ | ast::LE | ast::LT) => {
+                self.end = Some(self.end.map_or(time, |end| end.min(time)));
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Option<StatementsSummaryTimeRange> {
+        if self.start.is_none() && self.end.is_none() {
+            return None;
+        }
+        let start = self
+            .start
+            .unwrap_or_else(|| DateTime::from_timestamp(-62_135_596_800, 0).unwrap());
+        let end = self
+            .end
+            .unwrap_or_else(|| DateTime::from_timestamp(253_402_300_799, 999_999_000).unwrap());
+        // Different columns supply the two bounds. A record can span both even when they cross.
+        (start <= end).then_some(StatementsSummaryTimeRange {
+            StartTime: start,
+            EndTime: end,
+        })
     }
 }
 
@@ -1055,27 +1092,114 @@ impl StatementsSummaryExtractor {
             return Vec::new();
         }
 
-        let (_, _, end_time) = extract_time_range(&remaining, "summary_begin_time");
-        let (_, start_time, _) = extract_time_range(&remaining, "summary_end_time");
-        if start_time != 0 || end_time != 0 {
-            let start_time = if start_time == 0 {
-                STATEMENTS_SUMMARY_MIN_DATETIME_MS
-            } else {
-                start_time
+        let mut bounds = StatementsSummaryBounds::default();
+        for predicate in &remaining {
+            let (field, op, value) = match predicate {
+                Predicate::Eq(field, value) => (field, ast::EQ, value),
+                Predicate::Ge(field, value) => (field, ast::GE, value),
+                Predicate::Gt(field, value) => (field, ast::GT, value),
+                Predicate::Le(field, value) => (field, ast::LE, value),
+                Predicate::Lt(field, value) => (field, ast::LT, value),
+                _ => continue,
             };
-            let end_time = if end_time == 0 {
-                STATEMENTS_SUMMARY_MAX_DATETIME_MS
-            } else {
-                end_time
-            };
-            self.CoarseTimeRange = Some(TimeRange::new(start_time, end_time));
-            self.SkipRequest = start_time > end_time;
+            if let Some(time) = time_value(value).and_then(DateTime::from_timestamp_millis) {
+                bounds.include(&field.to_ascii_lowercase(), op, time);
+            }
         }
+        self.CoarseTimeRange = bounds.finish();
+        remaining
+    }
+
+    /// Extract a scan hint from statement-time comparisons after prepared parameters are bound.
+    /// Borrow all expressions so SQL evaluation and the legacy reader keep the exact predicates.
+    pub fn ExtractTimePredicates(
+        &mut self,
+        context: &dyn exprctx::BuildContext,
+        schema: &Schema,
+        names: &types::NameSlice,
+        predicates: &[ExprBox],
+    ) {
+        self.CoarseTimeRange = None;
         if self.SkipRequest {
-            Vec::new()
-        } else {
-            remaining
+            return;
         }
+        let mut bounds = StatementsSummaryBounds::default();
+        let eval = context.GetEvalCtx();
+        let mut datetime = types::NewFieldType(mysql::TypeDatetime);
+        datetime.SetDecimal(6);
+        for predicate in predicates {
+            let Some(function) = predicate
+                .as_any()
+                .downcast_ref::<expression_dependency::ScalarFunction>()
+            else {
+                continue;
+            };
+            let [left, right] = function.GetArgs() else {
+                continue;
+            };
+            let op = function.FuncName.L.as_str();
+            if !matches!(op, ast::EQ | ast::GE | ast::GT | ast::LE | ast::LT) {
+                continue;
+            }
+            let (column, constant, op) =
+                if let Some(column) = left.as_any().downcast_ref::<Column>() {
+                    (column, right, op)
+                } else if let Some(column) = right.as_any().downcast_ref::<Column>() {
+                    let reversed = match op {
+                        ast::GE => ast::LE,
+                        ast::GT => ast::LT,
+                        ast::LE => ast::GE,
+                        ast::LT => ast::GT,
+                        _ => op,
+                    };
+                    (column, left, reversed)
+                } else {
+                    continue;
+                };
+            let Some(name) = schema
+                .ColumnIndex(column)
+                .and_then(|index| names.0.get(index))
+                .and_then(Option::as_deref)
+            else {
+                continue;
+            };
+            let column = name.ColName.L.as_str();
+            if !matches!(column, "summary_begin_time" | "summary_end_time") {
+                continue;
+            }
+            let Some(constant) = constant.as_any().downcast_ref::<Constant>() else {
+                continue;
+            };
+            let Some(datum) = evaluate_summary_time_bound(context, constant) else {
+                continue;
+            };
+            let Ok(datum) = datum.ConvertTo(eval.TypeCtx(), &datetime) else {
+                continue;
+            };
+            if datum.IsNull() {
+                continue;
+            }
+            let Ok(civil) = datum.GetMysqlTime().GoTime(chrono_tz::UTC) else {
+                continue;
+            };
+            // Single handles DST gaps and repeated wall-clock times, including half-hour folds.
+            let civil = civil.naive_local();
+            let time = if let Some(offset) = eval.FixedTimeZone() {
+                offset
+                    .from_local_datetime(&civil)
+                    .single()
+                    .map(|time| time.to_utc())
+            } else {
+                eval.Location()
+                    .from_local_datetime(&civil)
+                    .single()
+                    .map(|time| time.to_utc())
+            };
+            if let Some(time) = time {
+                bounds.include(column, op, time);
+            }
+        }
+        self.CoarseTimeRange = bounds.finish();
     }
 
     pub fn ExplainInfo(&self) -> String {
@@ -1089,12 +1213,33 @@ impl StatementsSummaryExtractor {
         if let Some(range) = self.CoarseTimeRange {
             parts.push(format!(
                 "start_time: {}, end_time: {}",
-                formatStatementsSummaryTime(range.StartTime),
-                formatStatementsSummaryTime(range.EndTime)
+                range.StartTime.format("%Y-%m-%d %H:%M:%S%.6f"),
+                range.EndTime.format("%Y-%m-%d %H:%M:%S%.6f")
             ));
         }
         parts.join(", ")
     }
+}
+
+fn evaluate_summary_time_bound(
+    context: &dyn exprctx::BuildContext,
+    constant: &Constant,
+) -> Option<types::Datum> {
+    let eval = context.GetEvalCtx();
+    let mut value = constant.Value.clone();
+    if let Some(deferred) = &constant.DeferredExpr {
+        if !expression_dependency::IsRuntimeConstExpr(deferred.as_ref())
+            || expression_dependency::IsMutableEffectsExpr(deferred.as_ref())
+        {
+            return None;
+        }
+        value = constant.Eval(eval, chunk::Row::default()).ok()?;
+        context.SetSkipPlanCache("statement summary time range depends on deferred constants");
+    }
+    if let Some(marker) = &constant.ParamMarker {
+        value = marker.GetUserVar(eval).ok()?;
+    }
+    Some(value)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

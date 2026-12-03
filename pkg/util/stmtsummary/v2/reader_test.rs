@@ -30,6 +30,59 @@ use task_stmtsummary_v2::*;
 use crate::testkit::STMT_SUMMARY_FILE_TEST_LOCK as FILE_TEST_LOCK;
 
 #[test]
+fn test_schedule_tasks_commit_63cd22c() {
+    use crate::reader::{HISTORY_PARSE_RECORD, HISTORY_SCAN_FILE};
+    use astersql_testkit_testfailpoint::{enable_concurrent_call, enable_value_call};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let _guard = FILE_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    setStmtSummaryFilename(dir.path().join("tidb-statements.log"));
+    let mut paths = Vec::new();
+    for (index, begin) in [1_672_106_400, 1_672_110_000, 1_672_113_600]
+        .into_iter()
+        .enumerate()
+    {
+        let end = begin + 600;
+        let suffix = chrono::Local
+            .timestamp_opt(end, 0)
+            .unwrap()
+            .format(logFileTimeFormat);
+        let path = dir.path().join(format!("tidb-statements-{suffix}.log"));
+        fs::write(&path, format!(
+            "{{\"begin\":{begin},\"end\":{end},\"digest\":\"window{index}\"}}\n{{\"begin\":{begin},\"end\":{end},\"digest\":\"reject\"}}\n"
+        )).unwrap();
+        paths.push(path);
+    }
+
+    let scanned = Arc::new(Mutex::new(Vec::new()));
+    let scanned_callback = Arc::clone(&scanned);
+    let _scan = enable_value_call(HISTORY_SCAN_FILE, move |path| {
+        scanned_callback.lock().unwrap().push(path.to_owned())
+    });
+    let parsed = Arc::new(AtomicUsize::new(0));
+    let parsed_callback = Arc::clone(&parsed);
+    let _parse = enable_concurrent_call(HISTORY_PARSE_RECORD, move || {
+        parsed_callback.fetch_add(1, Ordering::Relaxed);
+    });
+
+    let rows = history_digests(
+        &[column(DigestStr)],
+        Some(HashSet::from(["window1".into()])),
+        vec![StmtTimeRange {
+            Begin: 1_672_110_600,
+            End: 1_672_110_600,
+        }],
+    );
+    assert_eq!(rows, ["window1"]);
+    assert_eq!(*scanned.lock().unwrap(), [paths[1].to_str().unwrap()]);
+    assert_eq!(parsed.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn go_merge_38_history_reader_open_ended_ranges() {
     let _guard = FILE_TEST_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();

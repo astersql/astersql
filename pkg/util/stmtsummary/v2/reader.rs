@@ -39,6 +39,11 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) const HISTORY_SCAN_FILE: &str =
+    "github.com/pingcap/tidb/pkg/util/stmtsummary/v2/stmtSummaryHistoryScanFile";
+pub(crate) const HISTORY_PARSE_RECORD: &str =
+    "github.com/pingcap/tidb/pkg/util/stmtsummary/v2/stmtSummaryHistoryParseRecord";
+
 /// 轮转日志文件名中的时间格式（毫秒精度）。
 pub const logFileTimeFormat: &str = "%Y-%m-%dT%H-%M-%S%.3f";
 /// 单行最大字节数，超限视为损坏。
@@ -612,6 +617,10 @@ fn scheduleTasks(
         if !sendCancelable(&files_tx, &cancelled, file) {
             break;
         }
+        astersql_testkit_testfailpoint::inject_value(
+            HISTORY_SCAN_FILE,
+            &candidate.path.to_string_lossy(),
+        );
     }
     drop(files_tx);
     for _ in 0..scan_count {
@@ -865,6 +874,7 @@ fn parseWorker(
     rows_tx: Sender<Vec<Vec<ColumnValue>>>,
     _error_tx: Sender<ReaderError>,
 ) {
+    let observe_parse = astersql_testkit_testfailpoint::is_active(HISTORY_PARSE_RECORD);
     while !cancelled.load(Ordering::Acquire) {
         let Ok(lines) = lines_rx.recv() else {
             return;
@@ -876,6 +886,9 @@ fn parseWorker(
                 && digest.is_some_and(|digest| !checker.isDigestValid(digest))
             {
                 continue;
+            }
+            if observe_parse {
+                astersql_testkit_testfailpoint::inject(HISTORY_PARSE_RECORD);
             }
             let projected;
             let decode_line = if let Some(projection) = projection {

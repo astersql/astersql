@@ -6683,6 +6683,8 @@ dependencies = [
  "astersql-util-memory",
  "astersql-util-sem-compat",
  "astersql-util-stringutil",
+ "chrono",
+ "chrono-tz",
  "fail 0.5.1",
  "sha2 0.10.9",
  "tipb",
@@ -7293,9 +7295,12 @@ dependencies = [
 name = "astersql-planner-core-memtable-extractors"
 version = "0.1.0"
 dependencies = [
+ "astersql-expression",
  "astersql-meta-model",
  "astersql-parser-ast",
  "astersql-util-stringutil",
+ "chrono",
+ "chrono-tz",
 ]
 
 [[package]]
@@ -7354,9 +7359,12 @@ dependencies = [
  "astersql-meta-model",
  "astersql-parser-ast",
  "astersql-parser-mysql",
+ "astersql-planner-core",
  "astersql-planner-core-memtable-extractors",
  "astersql-planner-core-operator-logicalop",
  "astersql-planner-util",
+ "chrono",
+ "chrono-tz",
  "serde_json",
 ]
 
@@ -12987,6 +12995,7 @@ version = "0.1.0"
 dependencies = [
  "astersql-errors",
  "astersql-sessionctx-stmtctx",
+ "astersql-testkit-testfailpoint",
  "astersql-testkit-testsetup",
  "astersql-util-chunk",
  "astersql-util-execdetails",
@@ -13010,9 +13019,16 @@ name = "astersql-util-stmtsummary-v2-tests"
 version = "0.1.0"
 dependencies = [
  "astersql-errors",
+ "astersql-executor",
+ "astersql-expression",
+ "astersql-expression-exprstatic",
  "astersql-parser",
+ "astersql-planner-core",
+ "astersql-testkit-testfailpoint",
  "astersql-testkit-testsetup",
  "astersql-util-stmtsummary-v2",
+ "chrono",
+ "chrono-tz",
  "serde_json",
  "tempfile",
 ]

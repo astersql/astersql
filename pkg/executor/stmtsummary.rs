@@ -26,6 +26,10 @@
 
 #![allow(non_snake_case)]
 
+use std::collections::BTreeSet;
+
+pub use astersql_planner_core::StatementsSummaryTimeRange as CoarseTimeRange;
+
 /// 单次 retrieve 默认最多返回的行数。
 pub const DEFAULT_RETRIEVE_COUNT: usize = 1024;
 
@@ -53,18 +57,23 @@ pub struct StmtTimeRange {
     pub end: i64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// 优化器下推的粗粒度时间范围，随后转为 [`StmtTimeRange`]。
-pub struct CoarseTimeRange {
-    pub start_unix: i64,
-    pub end_unix: i64,
-}
-
 /// 从计划侧提取的摘要过滤条件：digest 集合、时间范围、是否跳过请求。
 pub struct StatementsSummaryExtractor<D> {
     pub digests: Option<D>,
     pub coarse_time_range: Option<CoarseTimeRange>,
     pub skip_request: bool,
+}
+
+impl From<astersql_planner_core::StatementsSummaryExtractor>
+    for StatementsSummaryExtractor<BTreeSet<String>>
+{
+    fn from(extractor: astersql_planner_core::StatementsSummaryExtractor) -> Self {
+        Self {
+            digests: Some(extractor.Digests),
+            coarse_time_range: extractor.CoarseTimeRange,
+            skip_request: extractor.SkipRequest,
+        }
+    }
 }
 
 /// 可关闭的行拉取器（用于历史表流式读取）。
@@ -427,12 +436,12 @@ pub fn clusterTableInstanceAddr<R: StatementSummaryRuntime>(
     }
 }
 
-/// 将粗粒度时间范围转为单段 [`StmtTimeRange`] 列表。
+/// 日志只存整秒，向下取整下界并向上取整上界以保留所有精确 SQL 匹配。
 pub fn buildTimeRanges(range: Option<CoarseTimeRange>) -> Option<Vec<StmtTimeRange>> {
     range.map(|range| {
         vec![StmtTimeRange {
-            begin: range.start_unix,
-            end: range.end_unix,
+            begin: range.StartTime.timestamp(),
+            end: range.EndTime.timestamp() + i64::from(range.EndTime.timestamp_subsec_nanos() != 0),
         }]
     })
 }

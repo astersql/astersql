@@ -5,11 +5,11 @@
 use std::sync::{Arc, Mutex};
 
 use crate::stmtsummary::{
-    CLUSTER_TABLE_STATEMENTS_SUMMARY, CoarseTimeRange, RetrieverMode, RowsPuller,
-    StatementSummaryRuntime, StatementsSummaryExtractor, StmtSummaryRetriever,
-    TABLE_STATEMENTS_SUMMARY, TABLE_STATEMENTS_SUMMARY_EVICTED, TABLE_STATEMENTS_SUMMARY_HISTORY,
-    buildStmtSummaryRetriever, buildTimeRanges, isClusterTable, isCurrentTable, isEvictedTable,
-    isHistoryTable, newRowsReader, newSimpleRowsReader,
+    CLUSTER_TABLE_STATEMENTS_SUMMARY, RetrieverMode, RowsPuller, StatementSummaryRuntime,
+    StatementsSummaryExtractor, StmtSummaryRetriever, TABLE_STATEMENTS_SUMMARY,
+    TABLE_STATEMENTS_SUMMARY_EVICTED, TABLE_STATEMENTS_SUMMARY_HISTORY, buildStmtSummaryRetriever,
+    buildTimeRanges, isClusterTable, isCurrentTable, isEvictedTable, isHistoryTable, newRowsReader,
+    newSimpleRowsReader,
 };
 
 #[derive(Default)]
@@ -158,14 +158,35 @@ fn statement_summary_reader_pages_rows_and_classifies_tables() {
     assert!(isHistoryTable(TABLE_STATEMENTS_SUMMARY_HISTORY));
     assert!(isEvictedTable(TABLE_STATEMENTS_SUMMARY_EVICTED));
     assert!(isClusterTable(CLUSTER_TABLE_STATEMENTS_SUMMARY));
-    assert_eq!(
-        buildTimeRanges(Some(CoarseTimeRange {
-            start_unix: 10,
-            end_unix: 20
-        }))
-        .unwrap()[0],
-        crate::stmtsummary::StmtTimeRange { begin: 10, end: 20 }
-    );
+}
+
+#[test]
+fn test_build_time_ranges_commit_63cd22c() {
+    use crate::stmtsummary::StmtTimeRange;
+    use astersql_planner_core::{
+        Predicate, PredicateValue, StatementsSummaryExtractor as PlannerExtractor,
+    };
+
+    assert_eq!(buildTimeRanges(None), None);
+    for (start, end, begin, rounded_end) in [
+        (10_000, 20_000, 10, 20),
+        (10_500, 20_001, 10, 21),
+        (-20_999, -10_001, -21, -10),
+    ] {
+        let mut planner = PlannerExtractor::default();
+        planner.ExtractPredicates(&[
+            Predicate::Ge("summary_end_time".into(), PredicateValue::I64(start)),
+            Predicate::Le("summary_begin_time".into(), PredicateValue::I64(end)),
+        ]);
+        let extractor = StatementsSummaryExtractor::from(planner);
+        assert_eq!(
+            buildTimeRanges(extractor.coarse_time_range),
+            Some(vec![StmtTimeRange {
+                begin,
+                end: rounded_end
+            }])
+        );
+    }
 }
 
 #[test]

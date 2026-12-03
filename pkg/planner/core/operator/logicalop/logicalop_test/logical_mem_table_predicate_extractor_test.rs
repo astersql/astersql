@@ -509,3 +509,247 @@ fn port_bb23c55235_dependency_extractor_maps_mlog_and_mview_to_base() {
     );
     assert!(extractor.Filter("mview_name", "other"));
 }
+
+fn summary_input() -> (expression::Schema, expression::types::NameSlice) {
+    use expression::{Column, NewSchema, mysql, types};
+
+    let columns = [0, 1].map(|index| {
+        let mut column = Column::default();
+        column.UniqueID = index + 1;
+        column.Index = index as isize;
+        column.RetType = Some(*types::NewFieldType(mysql::TypeDatetime));
+        column
+    });
+    let names = ["summary_begin_time", "summary_end_time"].map(|name| {
+        Some(std::sync::Arc::new(types::FieldName {
+            ColName: NewCIStr(name),
+            ..Default::default()
+        }))
+    });
+    (NewSchema(columns.into()), types::NameSlice(names.into()))
+}
+
+fn summary_context(
+    zone: chrono_tz::Tz,
+    params: Vec<expression::types::Datum>,
+) -> exprstatic::ExprContext {
+    let eval = exprstatic::NewEvalContext(vec![
+        exprstatic::WithLocation(zone),
+        exprstatic::WithParamList(params),
+    ]);
+    exprstatic::NewExprContext(vec![exprstatic::WithEvalCtx(std::sync::Arc::new(eval))])
+}
+
+fn summary_prepared_comparisons(
+    ctx: &exprstatic::ExprContext,
+    schema: &expression::Schema,
+    params: &[expression::types::Datum],
+    cast: bool,
+) -> Vec<expression::ExprBox> {
+    use expression::{BuildCastFunction, Constant, NewFunction, ParamMarker, ast, mysql, types};
+
+    let datetime = types::NewFieldType(mysql::TypeDatetime);
+    schema
+        .Columns
+        .iter()
+        .zip(params)
+        .enumerate()
+        .map(|(index, (column, value))| {
+            let kind = if cast {
+                mysql::TypeVarString
+            } else {
+                mysql::TypeLonglong
+            };
+            let mut marker = Constant::with_type(value.clone(), *types::NewFieldType(kind));
+            marker.ParamMarker = Some(ParamMarker::new(index));
+            let marker: expression::ExprBox = Box::new(marker);
+            let bound = if cast {
+                BuildCastFunction(ctx, &marker, &datetime)
+            } else {
+                NewFunction(
+                    ctx,
+                    ast::FromUnixTime,
+                    datetime.as_ref().clone(),
+                    vec![marker],
+                )
+                .unwrap()
+            };
+            assert!(
+                bound
+                    .as_any()
+                    .downcast_ref::<Constant>()
+                    .unwrap()
+                    .DeferredExpr
+                    .is_some()
+            );
+            let op = if index == 0 { ast::LE } else { ast::GE };
+            NewFunction(
+                ctx,
+                op,
+                *types::NewFieldType(mysql::TypeTiny),
+                vec![Box::new(column.clone()), bound],
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn TestStatementsSummaryExtractorPreparedTimeRange() {
+    use expression::{Constant, NewFunction, NewFunctionBase, ast, mysql, types};
+    use types::NewIntDatum;
+
+    let (schema, names) = summary_input();
+    let cases = [
+        [1_577_923_200, 1_577_836_800],
+        [1_577_836_800, 1_577_836_800],
+    ];
+    let params = cases[0].map(NewIntDatum);
+    let ctx = summary_context(chrono_tz::UTC, params.to_vec());
+    let predicates = summary_prepared_comparisons(&ctx, &schema, &params, false);
+    let mut extractor = StatementsSummaryExtractor::default();
+    for [end, start] in cases {
+        let ctx = summary_context(chrono_tz::UTC, vec![NewIntDatum(end), NewIntDatum(start)]);
+        assert!(ctx.IsUseCache());
+        extractor.ExtractTimePredicates(&ctx, &schema, &names, &predicates);
+        assert!(!ctx.IsUseCache());
+        let range = extractor.CoarseTimeRange.unwrap();
+        assert_eq!(range.StartTime.timestamp(), start);
+        assert_eq!(range.EndTime.timestamp(), end);
+    }
+    let ctx = summary_context(chrono_tz::UTC, vec![NewIntDatum(1), NewIntDatum(2)]);
+    extractor.ExtractTimePredicates(&ctx, &schema, &names, &predicates);
+    assert!(!ctx.IsUseCache());
+    assert!(!extractor.SkipRequest);
+    assert!(extractor.CoarseTimeRange.is_none());
+
+    let [end, start] = cases[0];
+    let fixed_offset = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+    let eval = exprstatic::NewEvalContext(vec![
+        exprstatic::WithFixedTimeZone(Some(fixed_offset)),
+        exprstatic::WithParamList(vec![NewIntDatum(end), NewIntDatum(start)]),
+    ]);
+    let ctx = exprstatic::NewExprContext(vec![exprstatic::WithEvalCtx(std::sync::Arc::new(eval))]);
+    extractor.ExtractTimePredicates(&ctx, &schema, &names, &predicates);
+    let range = extractor.CoarseTimeRange.unwrap();
+    assert_eq!(
+        (range.StartTime.timestamp(), range.EndTime.timestamp()),
+        (start, end)
+    );
+
+    let ctx = summary_context(chrono_tz::UTC, vec![]);
+    let mut bound = Constant::with_type(
+        types::Datum::default(),
+        *types::NewFieldType(mysql::TypeDatetime),
+    );
+    bound.DeferredExpr = Some(
+        NewFunctionBase(
+            &ctx,
+            ast::Rand,
+            *types::NewFieldType(mysql::TypeDouble),
+            vec![],
+        )
+        .unwrap(),
+    );
+    let volatile = NewFunction(
+        &ctx,
+        ast::LE,
+        *types::NewFieldType(mysql::TypeTiny),
+        vec![Box::new(schema.Columns[0].clone()), Box::new(bound)],
+    )
+    .unwrap();
+    extractor.ExtractTimePredicates(&ctx, &schema, &names, &[volatile]);
+    assert!(extractor.CoarseTimeRange.is_none());
+    assert!(ctx.IsUseCache());
+}
+
+#[test]
+fn TestStatementsSummaryExtractorPreparedTimeRangeDST() {
+    use expression::types::NewStringDatum;
+
+    let (schema, names) = summary_input();
+    for (zone, wall_time, unique) in [
+        (chrono_tz::America::New_York, "2024-11-03 01:30:00", false),
+        (chrono_tz::America::New_York, "2024-03-10 02:30:00", false),
+        (
+            chrono_tz::Australia::Lord_Howe,
+            "2024-04-07 01:45:00",
+            false,
+        ),
+        (chrono_tz::America::New_York, "2024-11-03 03:30:00", true),
+        (chrono_tz::UTC, "2024-11-03 01:30:00", true),
+    ] {
+        let params = vec![NewStringDatum(wall_time.into()); 2];
+        let ctx = summary_context(zone, params.clone());
+        let predicates = summary_prepared_comparisons(&ctx, &schema, &params, true);
+        let mut extractor = StatementsSummaryExtractor::default();
+        extractor.ExtractTimePredicates(&ctx, &schema, &names, &predicates);
+        assert!(!extractor.SkipRequest, "{zone} {wall_time}");
+        assert_eq!(
+            extractor.CoarseTimeRange.is_some(),
+            unique,
+            "{zone} {wall_time}"
+        );
+    }
+}
+
+#[test]
+fn TestStatementsSummaryExtractorConservativeTimeRange() {
+    use expression::{ParseSimpleExpr, SplitCNFItems, WithInputSchemaAndNames};
+
+    astersql_planner_core::InstallPlannerExpressionFactory().unwrap();
+    let (schema, names) = summary_input();
+    let ctx = summary_context(chrono_tz::UTC, vec![]);
+    for (predicate, expected) in [
+        (
+            "summary_begin_time <= '2022-12-27 02:01:00' AND summary_end_time >= '2022-12-27 02:02:00'",
+            None,
+        ),
+        (
+            "summary_begin_time < '2022-12-27 02:05:00' AND summary_end_time > '2022-12-27 02:05:00'",
+            Some(("2022-12-27T02:05:00Z", "2022-12-27T02:05:00Z")),
+        ),
+        (
+            "'2022-12-27 02:00:00.000500' > summary_begin_time AND '2022-12-27 02:00:00' <= summary_end_time",
+            Some(("2022-12-27T02:00:00Z", "2022-12-27T02:00:00.000500Z")),
+        ),
+        ("summary_begin_time <= '3001-01-18 23:59:59'", None),
+        ("summary_end_time >= '1000-01-01 00:00:00'", None),
+        (
+            "summary_begin_time <= '3001-01-18 23:59:59' AND summary_end_time >= '2022-12-27 02:00:00'",
+            Some(("2022-12-27T02:00:00Z", "9999-12-31T23:59:59.999999Z")),
+        ),
+        (
+            "summary_end_time > '2262-04-11 23:47:16.854775'",
+            Some(("2262-04-11T23:47:16.854775Z", "9999-12-31T23:59:59.999999Z")),
+        ),
+        ("summary_begin_time <= '2262-04-11 23:47:16.854776'", None),
+        (
+            "summary_begin_time < '1677-09-21 00:12:43.145225'",
+            Some(("0001-01-01T00:00:00Z", "1677-09-21T00:12:43.145225Z")),
+        ),
+        ("summary_end_time >= '1677-09-21 00:12:43.145224'", None),
+    ] {
+        let condition = ParseSimpleExpr(
+            &ctx,
+            predicate,
+            vec![WithInputSchemaAndNames(&schema, names.Shallow(), None)],
+        )
+        .unwrap();
+        let predicates = SplitCNFItems(condition.as_ref());
+        assert!(!predicates.is_empty(), "{predicate}");
+        let mut extractor = StatementsSummaryExtractor::default();
+        extractor.ExtractTimePredicates(&ctx, &schema, &names, &predicates);
+        assert!(!extractor.SkipRequest, "{predicate}");
+        assert_eq!(
+            extractor
+                .CoarseTimeRange
+                .map(|range| (range.StartTime, range.EndTime)),
+            expected.map(|(start, end)| (
+                start.parse::<chrono::DateTime<chrono::Utc>>().unwrap(),
+                end.parse().unwrap()
+            )),
+            "{predicate}",
+        );
+    }
+}

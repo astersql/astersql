@@ -217,7 +217,9 @@ fn statements_summary_keeps_time_predicates_for_v1() {
     let remaining = extractor.ExtractPredicates(&predicates);
 
     assert_eq!(extractor.Digests, ["ABC".into()].into_iter().collect());
-    assert_eq!(extractor.CoarseTimeRange, Some(TimeRange::new(100, 200)));
+    let range = extractor.CoarseTimeRange.unwrap();
+    assert_eq!(range.StartTime.timestamp_millis(), 100);
+    assert_eq!(range.EndTime.timestamp_millis(), 200);
     assert_eq!(remaining, predicates[1..]);
 }
 
@@ -233,10 +235,9 @@ fn statements_summary_preserves_open_ended_time_ranges() {
         lower_bounded.ExtractPredicates(std::slice::from_ref(&lower_predicate)),
         [lower_predicate]
     );
-    assert_eq!(
-        lower_bounded.CoarseTimeRange,
-        Some(TimeRange::new(100, MAX_DATETIME_MS))
-    );
+    let range = lower_bounded.CoarseTimeRange.unwrap();
+    assert_eq!(range.StartTime.timestamp_millis(), 100);
+    assert_eq!(range.EndTime.timestamp_millis(), MAX_DATETIME_MS);
     assert!(
         lower_bounded
             .ExplainInfo()
@@ -249,10 +250,9 @@ fn statements_summary_preserves_open_ended_time_ranges() {
         upper_bounded.ExtractPredicates(std::slice::from_ref(&upper_predicate)),
         [upper_predicate]
     );
-    assert_eq!(
-        upper_bounded.CoarseTimeRange,
-        Some(TimeRange::new(MIN_DATETIME_MS, 200))
-    );
+    let range = upper_bounded.CoarseTimeRange.unwrap();
+    assert_eq!(range.StartTime.timestamp_millis(), MIN_DATETIME_MS);
+    assert_eq!(range.EndTime.timestamp_millis(), 200);
     assert!(
         upper_bounded
             .ExplainInfo()

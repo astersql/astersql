@@ -15,6 +15,7 @@ path = "column_formal_aster_unit_test.rs"
 
 [dependencies]
 astersql-errors = { path = "../../../errors" }
+astersql-testkit-testfailpoint = { path = "../../../testkit/testfailpoint" }
 astersql-util-redact = { path = "../../redact" }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }

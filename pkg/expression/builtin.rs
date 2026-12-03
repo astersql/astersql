@@ -4549,6 +4549,7 @@ pub mod formal_registry {
         Extract(ExtractMode),
         Weekday,
         DateFormat,
+        FromUnixTime,
         MysqlFormat,
         Atan,
         Pow,
@@ -6547,6 +6548,48 @@ pub mod formal_registry {
                         Ok(first)
                     }
                 }
+                CoreBuiltinKind::FromUnixTime => {
+                    use chrono::{Datelike, Timelike};
+                    use types_decimal::mydecimal::{DecimalSub, MyDecimal};
+                    use types_dependency::time::{FromDate, NewTime, RoundFrac};
+
+                    let arg = self.base.args[0].Eval(ctx, row)?;
+                    if arg.IsNull() {
+                        return Ok((types::ZeroTime, true));
+                    }
+                    let decimal = arg.ToDecimal(ctx.TypeCtx())?;
+                    let (seconds, _) = decimal.ToInt();
+                    if decimal.IsNegative() || seconds > 32_536_771_199 {
+                        return Ok((types::ZeroTime, true));
+                    }
+                    let mut integral = MyDecimal::default();
+                    let mut fraction = MyDecimal::default();
+                    DecimalSub(&decimal, integral.FromInt(seconds), &mut fraction)
+                        .and_then(|()| fraction.Shift(9))
+                        .map_err(|err| errors::New(err.to_string()))?;
+                    let (nanos, _) = fraction.ToInt();
+                    let instant = chrono::DateTime::from_timestamp(seconds, nanos as u32)
+                        .expect("FROM_UNIXTIME input is bounded");
+                    let fsp = self.base.return_type.GetDecimal() as i32;
+                    let rounded = RoundFrac(instant.naive_utc(), fsp)
+                        .map_err(|err| errors::New(err.to_string()))?
+                        .and_utc();
+                    let civil = if let Some(offset) = ctx.FixedTimeZone() {
+                        rounded.with_timezone(&offset).naive_local()
+                    } else {
+                        rounded.with_timezone(&ctx.Location()).naive_local()
+                    };
+                    let core = FromDate(
+                        civil.year(),
+                        civil.month() as i32,
+                        civil.day() as i32,
+                        civil.hour() as i32,
+                        civil.minute() as i32,
+                        civil.second() as i32,
+                        civil.and_utc().timestamp_subsec_micros() as i32,
+                    );
+                    Ok((NewTime(core, mysql::TypeDatetime, fsp), false))
+                }
                 CoreBuiltinKind::Now => {
                     let fsp = if let Some(argument) = self.base.args.first() {
                         let (fsp, null) = argument.EvalInt(ctx, row)?;
@@ -8530,6 +8573,27 @@ pub mod formal_registry {
                     },
                 )
             }
+            "from_unixtime" if args.len() == 1 => {
+                let source = args[0].GetType(ctx.GetEvalCtx());
+                let parameter = args[0]
+                    .as_constant()
+                    .is_some_and(|value| value.ParamMarker.is_some());
+                let fsp =
+                    if parameter || source.EvalType() == types::ETString || source.GetDecimal() < 0
+                    {
+                        6
+                    } else {
+                        source.GetDecimal().min(6)
+                    };
+                let mut return_type = field_type_for_eval_type(types::ETDatetime);
+                return_type.SetDecimal(fsp);
+                return_type.SetFlen(if fsp == 0 { 19 } else { 20 + fsp });
+                (
+                    CoreBuiltinKind::FromUnixTime,
+                    return_type,
+                    "builtinFromUnixTime1ArgSig",
+                )
+            }
             "date_format" => {
                 args[0] = crate::WrapWithCastAsTime(
                     ctx,
@@ -8964,6 +9028,7 @@ pub mod formal_registry {
             }
             CoreBuiltinKind::Weekday => tipb::ScalarFuncSig::WeekDay as i32,
             CoreBuiltinKind::DateFormat => tipb::ScalarFuncSig::DateFormatSig as i32,
+            CoreBuiltinKind::FromUnixTime => tipb::ScalarFuncSig::FromUnixTime1Arg as i32,
             CoreBuiltinKind::Atan if base.args.len() == 1 => tipb::ScalarFuncSig::Atan1Arg as i32,
             CoreBuiltinKind::Atan => tipb::ScalarFuncSig::Atan2Args as i32,
             CoreBuiltinKind::Pow => tipb::ScalarFuncSig::Pow as i32,
@@ -9260,6 +9325,7 @@ pub mod formal_registry {
     core_factory!(ascii_factory, "ascii");
     core_factory!(weekday_factory, "weekday");
     core_factory!(date_format_factory, "date_format");
+    core_factory!(from_unix_time_factory, "from_unixtime");
     core_factory!(format_factory, "format");
     core_factory!(atan_factory, "atan");
     core_factory!(atan2_factory, "atan2");
@@ -9379,6 +9445,7 @@ pub mod formal_registry {
         ("ascii", ascii_factory),
         ("weekday", weekday_factory),
         ("date_format", date_format_factory),
+        ("from_unixtime", from_unix_time_factory),
         ("format", format_factory),
         ("atan", atan_factory),
         ("atan2", atan2_factory),

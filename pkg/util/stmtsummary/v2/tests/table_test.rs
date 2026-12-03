@@ -805,3 +805,391 @@ fn port_70970592ab_memory_sample_and_persisted_log() {
     );
     assert_eq!(rows[0][1].GetString(), sql);
 }
+
+mod prepared_history {
+    use astersql_executor::stmtsummary::{
+        StatementsSummaryExtractor as ExecutorExtractor, buildTimeRanges,
+    };
+    use astersql_expression::{
+        CNFExprs, Column, Constant, EvalBool, NewFunction, NewSchema, ParamMarker, Schema, ast,
+        chunk, exprctx::BuildContext, mysql, types,
+    };
+    use astersql_expression_exprstatic as exprstatic;
+    use astersql_planner_core::StatementsSummaryExtractor;
+    use astersql_testkit_testfailpoint::{enable_concurrent_call, enable_value_call};
+    use astersql_util_stmtsummary_v2::{
+        DigestStr, ExecCountStr, HistoryReader, NewHistoryReader, StmtTimeRange,
+        SummaryBeginTimeStr, SummaryEndTimeStr, logFileTimeFormat, model, setStmtSummaryFilename,
+    };
+    use chrono::{DateTime, Local, Utc};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    const BEGIN: i64 = 1_672_106_400;
+    const SCAN_FILE: &str =
+        "github.com/pingcap/tidb/pkg/util/stmtsummary/v2/stmtSummaryHistoryScanFile";
+    const PARSE_RECORD: &str =
+        "github.com/pingcap/tidb/pkg/util/stmtsummary/v2/stmtSummaryHistoryParseRecord";
+
+    struct HistoryFixture {
+        _scan_hook: astersql_testkit_testfailpoint::ValueCallGuard,
+        _parse_hook: astersql_testkit_testfailpoint::ConcurrentCallGuard,
+        scans: Arc<AtomicUsize>,
+        parses: Arc<AtomicUsize>,
+        _directory: tempfile::TempDir,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl HistoryFixture {
+        fn new(windows: &[(i64, i64, &str)]) -> Self {
+            let guard = crate::harness::test_guard();
+            let directory = tempfile::tempdir().unwrap();
+            setStmtSummaryFilename(directory.path().join("tidb-statements.log"));
+            for (i, &(start, end, digest)) in windows.iter().enumerate() {
+                let time = DateTime::from_timestamp(end, i as u32 * 1_000_000).unwrap();
+                let suffix = time.with_timezone(&Local).format(logFileTimeFormat);
+                let path = directory
+                    .path()
+                    .join(format!("tidb-statements-{suffix}.log"));
+                let content = serde_json::json!({"begin": start, "end": end, "digest": digest, "exec_count": 1});
+                std::fs::write(path, format!("{content}\n")).unwrap();
+            }
+            let scans = Arc::new(AtomicUsize::new(0));
+            let scan_count = Arc::clone(&scans);
+            let scan_hook = enable_value_call(SCAN_FILE, move |_| {
+                scan_count.fetch_add(1, Relaxed);
+            });
+            let parses = Arc::new(AtomicUsize::new(0));
+            let parse_count = Arc::clone(&parses);
+            let parse_hook = enable_concurrent_call(PARSE_RECORD, move || {
+                parse_count.fetch_add(1, Relaxed);
+            });
+            Self {
+                _scan_hook: scan_hook,
+                _parse_hook: parse_hook,
+                scans,
+                parses,
+                _directory: directory,
+                _guard: guard,
+            }
+        }
+
+        fn read(
+            &self,
+            query: &PreparedHistory,
+            ctx: &exprstatic::ExprContext,
+            prune: bool,
+        ) -> (Vec<(String, i64)>, usize, usize) {
+            let mut plan = StatementsSummaryExtractor::default();
+            if prune {
+                plan.ExtractTimePredicates(ctx, &query.schema, &query.names, &query.predicates.0);
+            }
+            assert!(!plan.SkipRequest);
+            let executor = ExecutorExtractor::from(plan);
+            let time_ranges = buildTimeRanges(executor.coarse_time_range)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|range| StmtTimeRange {
+                    Begin: range.begin,
+                    End: range.end,
+                })
+                .collect();
+            let columns = [
+                SummaryBeginTimeStr,
+                SummaryEndTimeStr,
+                DigestStr,
+                ExecCountStr,
+            ]
+            .map(|name| {
+                let mut column = model::ColumnInfo::default();
+                column.Name.O = name.into();
+                column
+            });
+            self.scans.store(0, Relaxed);
+            self.parses.store(0, Relaxed);
+            let mut reader = NewHistoryReader(
+                &columns,
+                "",
+                ctx.GetEvalCtx().Location(),
+                None,
+                true,
+                None,
+                time_ranges,
+                2,
+            )
+            .unwrap();
+            let rows = query.exact_rows(ctx, &mut reader);
+            reader.Close().unwrap();
+            (rows, self.scans.load(Relaxed), self.parses.load(Relaxed))
+        }
+
+        fn compare(
+            &self,
+            query: &PreparedHistory,
+            ctx: &exprstatic::ExprContext,
+            expected: &[&str],
+        ) -> (usize, usize) {
+            let (baseline, _, _) = self.read(query, ctx, false);
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|digest| (digest.to_string(), 1))
+                .collect();
+            assert_eq!(baseline, expected);
+            let (actual, scans, parses) = self.read(query, ctx, true);
+            assert_eq!(actual, baseline);
+            (scans, parses)
+        }
+    }
+
+    fn execution(
+        zone: chrono_tz::Tz,
+        cache: bool,
+        args: &[types::Datum],
+    ) -> exprstatic::ExprContext {
+        let eval = Arc::new(exprstatic::NewEvalContext(vec![
+            exprstatic::WithLocation(zone),
+            exprstatic::WithParamList(args.to_vec()),
+        ]));
+        let ctx = exprstatic::NewExprContext(vec![exprstatic::WithEvalCtx(eval)]);
+        if !cache {
+            ctx.SetSkipPlanCache("prepared plan cache disabled for this test");
+        }
+        ctx
+    }
+
+    struct PreparedHistory {
+        schema: Schema,
+        names: types::NameSlice,
+        predicates: CNFExprs,
+    }
+
+    impl PreparedHistory {
+        fn new(
+            ctx: &exprstatic::ExprContext,
+            filters: &[(usize, &str)],
+            args: &[types::Datum],
+        ) -> Self {
+            let datetime = types::NewFieldType(mysql::TypeDatetime);
+            let columns = [0, 1].map(|index| {
+                let mut column = Column::default();
+                column.UniqueID = index + 1;
+                column.Index = index as isize;
+                column.RetType = Some(datetime.as_ref().clone());
+                column
+            });
+            let names = types::NameSlice(
+                [SummaryBeginTimeStr, SummaryEndTimeStr]
+                    .map(|name| {
+                        Some(Arc::new(types::FieldName {
+                            ColName: ast::NewCIStr(name),
+                            ..Default::default()
+                        }))
+                    })
+                    .into(),
+            );
+            let predicates = filters
+                .iter()
+                .zip(args)
+                .enumerate()
+                .map(|(parameter, ((column, op), value))| {
+                    let mut marker = Constant::with_type(
+                        value.clone(),
+                        *types::NewFieldType(mysql::TypeUnspecified),
+                    );
+                    marker.ParamMarker = Some(ParamMarker::new(parameter));
+                    let bound = NewFunction(
+                        ctx,
+                        ast::FromUnixTime,
+                        datetime.as_ref().clone(),
+                        vec![Box::new(marker)],
+                    )
+                    .unwrap();
+                    NewFunction(
+                        ctx,
+                        op,
+                        *types::NewFieldType(mysql::TypeTiny),
+                        vec![Box::new(columns[*column].clone()), bound],
+                    )
+                    .unwrap()
+                })
+                .collect();
+            Self {
+                schema: NewSchema(columns.into()),
+                names,
+                predicates: CNFExprs(predicates),
+            }
+        }
+
+        fn exact_rows(
+            &self,
+            ctx: &exprstatic::ExprContext,
+            reader: &mut HistoryReader,
+        ) -> Vec<(String, i64)> {
+            let mut counts = std::collections::BTreeMap::new();
+            let eval = BuildContext::GetEvalCtx(ctx);
+            let mut times =
+                chunk::NewChunkWithCapacity(vec![*types::NewFieldType(mysql::TypeDatetime); 2], 1);
+            while let Some(batch) = reader.Rows().unwrap() {
+                for row in batch {
+                    times.Reset();
+                    times.AppendDatum(0, &row[0]);
+                    times.AppendDatum(1, &row[1]);
+                    if EvalBool(eval, &self.predicates, times.GetRow(0)).unwrap().0 {
+                        *counts.entry(row[2].GetString()).or_default() += row[3].GetInt64();
+                    }
+                }
+            }
+            counts.into_iter().collect()
+        }
+    }
+
+    fn ints(first: i64, second: i64) -> [types::Datum; 2] {
+        [types::NewIntDatum(first), types::NewIntDatum(second)]
+    }
+
+    #[test]
+    fn TestStmtSummaryHistoryPreparedTimeRange() {
+        let digests = ["window0", "window1", "window2"];
+        let windows = std::array::from_fn::<_, 3, _>(|index| {
+            let start = BEGIN + index as i64 * 3600;
+            (start, start + 600, digests[index])
+        });
+        let history = HistoryFixture::new(&windows);
+        let overlap = [(0, ast::LE), (1, ast::GE)];
+        for cache in [true, false] {
+            for zone in [chrono_tz::UTC, chrono_tz::Asia::Tokyo] {
+                let seed = ints(BEGIN + 600, BEGIN);
+                let prepared =
+                    PreparedHistory::new(&execution(zone, cache, &seed), &overlap, &seed);
+                for i in [1, 0, 2, 1] {
+                    let (start, end, digest) = windows[i];
+                    for args in [ints(end, start), ints(end, end)] {
+                        let context = execution(zone, cache, &args);
+                        let (_, scans, parses) = history.read(&prepared, &context, false);
+                        assert_eq!((scans, parses), (3, 3));
+                        assert_eq!(history.compare(&prepared, &context, &[digest]), (1, 1));
+                    }
+                }
+                let no_overlap = execution(zone, cache, &ints(BEGIN - 1, BEGIN - 600));
+                assert_eq!(history.compare(&prepared, &no_overlap, &[]), (0, 0));
+                let crossed = execution(zone, cache, &ints(BEGIN, BEGIN + 7200));
+                history.compare(&prepared, &crossed, &[]);
+                let nulls = execution(
+                    zone,
+                    cache,
+                    &[types::Datum::default(), types::Datum::default()],
+                );
+                history.compare(&prepared, &nulls, &[]);
+                let rebound = execution(zone, cache, &seed);
+                assert_eq!(history.compare(&prepared, &rebound, &["window0"]), (1, 1));
+                let text_args =
+                    seed.map(|value| types::NewStringDatum(value.GetInt64().to_string()));
+                history.compare(&prepared, &execution(zone, cache, &text_args), &["window0"]);
+                let unbounded = PreparedHistory::new(&rebound, &[], &[]);
+                assert_eq!(history.compare(&unbounded, &rebound, &digests), (3, 3));
+            }
+            let start = types::NewStringDatum(format!("{BEGIN}.000500"));
+            let strict = [(0, ast::LT), (1, ast::GT)];
+            for (filters, args, expected, counts) in [
+                (
+                    &overlap[..],
+                    ints(BEGIN + 100, BEGIN + 500).to_vec(),
+                    &digests[..1],
+                    (3, 3),
+                ),
+                (
+                    &strict[..],
+                    ints(BEGIN + 300, BEGIN + 300).to_vec(),
+                    &digests[..1],
+                    (1, 1),
+                ),
+                (
+                    &[(0, ast::LT), (1, ast::GE)],
+                    vec![start.clone(), types::NewIntDatum(BEGIN)],
+                    &digests[..1],
+                    (1, 1),
+                ),
+                (
+                    &[(0, ast::LT), (1, ast::GE)],
+                    vec![start.clone(), types::NewIntDatum(BEGIN - 1)],
+                    &digests[..1],
+                    (1, 1),
+                ),
+                (
+                    &[(0, ast::LE), (1, ast::GT)],
+                    vec![start, types::NewIntDatum(BEGIN - 600)],
+                    &digests[..1],
+                    (1, 1),
+                ),
+                (
+                    &overlap[..1],
+                    vec![types::NewIntDatum(32_536_771_199)],
+                    &digests[..],
+                    (3, 3),
+                ),
+                (
+                    &overlap[..],
+                    ints(32_536_771_199, BEGIN + 3600).to_vec(),
+                    &digests[1..],
+                    (2, 2),
+                ),
+            ] {
+                let context = execution(chrono_tz::UTC, cache, &args);
+                let query = PreparedHistory::new(&context, filters, &args);
+                assert_eq!(
+                    history.compare(&query, &context, expected),
+                    counts,
+                    "{filters:?} {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn TestStmtSummaryHistoryPreparedTimeRangeDST() {
+        for (zone, first, second) in [
+            (
+                chrono_tz::America::New_York,
+                "2024-11-03T05:30:00Z",
+                "2024-11-03T06:30:00Z",
+            ),
+            (
+                chrono_tz::Australia::Lord_Howe,
+                "2024-04-06T14:45:00Z",
+                "2024-04-06T15:15:00Z",
+            ),
+        ] {
+            let first = first.parse::<DateTime<Utc>>().unwrap().timestamp();
+            let second = second.parse::<DateTime<Utc>>().unwrap().timestamp();
+            let history = HistoryFixture::new(&[
+                (first - 60, first + 60, "fold0"),
+                (second - 60, second + 60, "fold1"),
+            ]);
+            let filters = [(0, ast::LE), (1, ast::GE)];
+            for cache in [true, false] {
+                for selected in [&filters[..], &filters[..1], &filters[1..]] {
+                    let seed = vec![types::NewIntDatum(first); selected.len()];
+                    let query =
+                        PreparedHistory::new(&execution(zone, cache, &seed), selected, &seed);
+                    for (end, start) in [
+                        (first, first),
+                        (second, second),
+                        (first + 300, second - 300),
+                    ] {
+                        let params: Vec<_> = selected
+                            .iter()
+                            .map(|(index, _)| types::NewIntDatum([end, start][*index]))
+                            .collect();
+                        let context = execution(zone, cache, &params);
+                        assert_eq!(
+                            history.compare(&query, &context, &["fold0", "fold1"]),
+                            (2, 2)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -10,6 +10,9 @@ path = "lib.rs"
 doctest = false
 
 [dependencies]
+chrono = "0.4"
+chrono-tz = "0.10"
+expression-dependency = { package = "astersql-expression", path = "../../../expression" }
 stringutil-dependency = { package = "astersql-util-stringutil", path = "../../../util/stringutil" }
 model-dependency = { package = "astersql-meta-model", path = "../../../meta/model" }
 parser-ast-dependency = { package = "astersql-parser-ast", path = "../../../parser/ast" }

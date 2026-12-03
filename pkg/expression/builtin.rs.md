@@ -98,6 +98,8 @@ RustCodeGraph 对重名符号的调用边分辨有限：例如 `BuildCastFunctio
 
 ## 与 Go 版本的对应关系
 
+单参数 `FROM_UNIXTIME` 由正式函数注册表构建为 DATETIME 表达式。执行时从当前上下文读取参数，以十进制拆分整秒和分数，按 FSP 在 UTC 上舍入后转换为会话墙钟时间。NULL、负值和超过 MySQL 可表示范围的秒数返回 NULL。该入口供语句摘要历史时间谓词使用，见 `builtin_time.go::evalFromUnixTime`。
+
 Go 来源 `7fa5afdeb8412ec26fd848054a9bc1f703a2eb90` 的压缩向量通过最小局部接线进入现有 factory：`compress`/`uncompress` 使用二进制返回类型，`CoreBuiltinKind::Compression` 在 `evalBinaryDatum` 返回保留原字节的 Datum，NULL 直接传播，损坏流追加标准 ZlibData/ZlibBuffer 告警；向量入口逐行写入字节列。HEX/MD5 对二进制参数读取 Datum 的原字节，避免无效 UTF-8 经 String 转换损坏。其他签名与 PostgreSQL 方言可见性仍由既有注册规则处理。
 
 NOW 在通用 FixedTimeZone 存在时以真实当前时钟加固定偏移构造本地日期，保留声明 FSP 的截断；未设置时保持命名时区路径。

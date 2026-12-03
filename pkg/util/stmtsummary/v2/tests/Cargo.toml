@@ -17,6 +17,13 @@ astersql-util-stmtsummary-v2 = { package = "astersql-util-stmtsummary-v2", path 
 
 [dev-dependencies]
 astersql-errors = { path = "../../../../errors" }
+astersql-executor = { path = "../../../../executor" }
+astersql-expression = { path = "../../../../expression" }
+astersql-expression-exprstatic = { path = "../../../../expression/exprstatic" }
+astersql-planner-core = { path = "../../../../planner/core" }
+astersql-testkit-testfailpoint = { path = "../../../../testkit/testfailpoint" }
+chrono = "0.4"
+chrono-tz = "0.10"
 serde_json = "1"
 tempfile = "3"
 astersql-testkit-testsetup = { package = "astersql-testkit-testsetup", path = "../../../../testkit/testsetup" }

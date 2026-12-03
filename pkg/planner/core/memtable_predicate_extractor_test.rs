@@ -7,6 +7,20 @@ fn string(value: &str) -> PredicateValue {
 }
 
 #[test]
+fn test_extract_helper_commit_63cd22c() {
+    use super::StatementsSummaryExtractor;
+
+    let predicates = [
+        Predicate::Le("summary_begin_time".into(), PredicateValue::I64(100)),
+        Predicate::Ge("summary_end_time".into(), PredicateValue::I64(200)),
+    ];
+    let mut extractor = StatementsSummaryExtractor::default();
+    assert_eq!(extractor.ExtractPredicates(&predicates), predicates);
+    assert!(!extractor.SkipRequest);
+    assert!(extractor.CoarseTimeRange.is_none());
+}
+
+#[test]
 fn metric_extractor_excludes_value_from_labels() {
     let predicates = vec![Predicate::Eq("value".into(), string("42"))];
     let mut extractor = MetricTableExtractor::default();
