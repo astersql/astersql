@@ -27,6 +27,8 @@ pub mod config_flags;
 #[path = "main.rs"]
 pub mod entry;
 
+mod password;
+
 #[cfg(test)]
 #[path = "parity_test.rs"]
 mod parity_test;
@@ -34,6 +36,13 @@ mod parity_test;
 #[cfg(test)]
 #[path = "config_flags_test.rs"]
 mod config_flags_test;
+
+#[cfg(unix)]
+#[cfg(test)]
+mod main_test;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod password_terminal_test;
 
 /// Binary / library process entry matching Go `main`.
 pub fn main() {

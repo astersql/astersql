@@ -5,6 +5,57 @@ use astersql_dumpling_export::{self as export, CompressType};
 use crate::config_flags::{DefineFlags, ParseFromFlags};
 use crate::stubs::FlagSet;
 
+#[test]
+fn test_ask_password_flags_cli() {
+    for (args, ask, password, error) in [
+        (&["-a"][..], true, "", None),
+        (&["--ask-password"][..], true, "", None),
+        (
+            &["--ask-password=false", "-p", "secret"][..],
+            false,
+            "secret",
+            None,
+        ),
+        (&["-p", "secret"][..], false, "secret", None),
+        (&["--password="][..], false, "", None),
+        (
+            &["-a", "-p", "secret"][..],
+            true,
+            "",
+            Some("--ask-password cannot be combined with --password"),
+        ),
+        (
+            &["--password=", "--ask-password"][..],
+            true,
+            "",
+            Some("--ask-password cannot be combined with --password"),
+        ),
+        (
+            &["--dump-service=unix:///tmp/dumper.sock", "-a"][..],
+            true,
+            "",
+            Some("--ask-password cannot be combined with --dump-service"),
+        ),
+    ] {
+        let mut flags = FlagSet::new();
+        DefineFlags(&mut flags);
+        flags
+            .Parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+            .unwrap();
+        let mut conf = export::DefaultConfig();
+        let result = ParseFromFlags(&mut conf, &flags);
+        if let Some(expected) = error {
+            let err = result.unwrap_err();
+            assert_eq!(err, expected);
+            assert!(!err.contains("secret"));
+        } else {
+            result.unwrap();
+            assert_eq!(flags.GetBool("ask-password").unwrap(), ask);
+            assert_eq!(conf.Password, password);
+        }
+    }
+}
+
 fn parse_compress(value: &str) -> Result<CompressType, String> {
     let mut flags = FlagSet::new();
     DefineFlags(&mut flags);

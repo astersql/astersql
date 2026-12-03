@@ -47,7 +47,7 @@
 
 1. 调用方用 `DefaultConfig` 建立初始配置，再由 `Config::DefineFlags` 用这些默认值注册 flag。
 2. `FlagSet::Parse` 记录用户值和 `Changed` 状态；数组参数可重复追加，普通参数覆盖旧值。无 `--` 前缀、非布尔参数缺值会立即报错。
-3. `Config::ParseFromFlags` 先复制标量字段并解析整数/无符号整数；接着验证线程数大于 0、CSV 分隔符非空。
+3. `Config::ParseFromFlags` 先校验 dump service 和密码选项，再复制标量字段并解析整数/无符号整数。接着验证线程数大于 0、CSV 分隔符非空。
 4. 它读取 tables-list、filter 与列过滤选项：`parseColumnFilterOptions` 处理 inline/file 冲突，`GetConfTables` 生成 `DatabaseTables`，`ParseTableFilter` 生成实际过滤器。
 5. `ParseFileSize` 解析 split 阈值；若自定义 SQL 没有显式模板，则选择匿名模板。`ParseOutputFileTemplate` 生成模板对象。
 6. 当 `Rows != 0` 或 `FileSize != 0` 且用户显式改变模板时，`outputTemplateUsesIndex` 必须证明 data 模板在条件块外包含独立索引，否则在写文件之前拒绝，避免 chunk 覆盖。
@@ -77,7 +77,7 @@
 
 ## 错误处理与边界
 
-摘要脱敏不修改原配置；`Config::String` 的格式化字符串与 BackendOptions 的 Debug 输出不能视为可往返的严格 JSON。脱敏保证针对输出目录和 backend options，不代表可直接打印整个配置对象。
+`Config::String` 省略 SQL 密码并脱敏输出目录与 backend options，保留原配置中的凭据供连接使用。配置摘要面向诊断输出。
 
 所有可能失败的解析/校验使用 crate 的 `Result`/`Error`，一般在发现首个错误时返回：
 
@@ -88,6 +88,7 @@
 - `parseCompressType` 与 `parseParquetCompressType` 只接受 no-compression、gzip、snappy、zstd（及空值）；Parquet 文件类型禁止同时使用通用 `--compress`。
 - `validateSpecifiedSQL` 禁止 SQL 与 where、partitions 并用；`adjustFileFormat` 禁止 SQL + sql filetype，并拒绝未知文件类型。
 - `ParseFromFlags` 拒绝非正线程数、空 CSV separator、非法数字/容量、错误列过滤、冲突表过滤、不安全分片模板、非 CSV 下的 CSV dialect 等。当前 `FlagSet::GetInt/GetUint64` 会静默回落 0，但 `ParseFromFlags` 对关键数字使用 `GetIntResult/GetUint64Result`，保留可见错误。
+- `validate_ask_password_flags` 由导出配置和实际 CLI 共用。启用 `--ask-password` 时，显式传入 `--password` 或 `--password=` 会报错。dump service 按参数是否显式传入检查冲突，因此也拒绝 `--ask-password=false`。使用交互密码的调用方在构造 Dumper 前填充 `Config.Password`。
 - `parseGeneratedColumnsMode` 只支持 `none`/`stored`；`validateIncludeGeneratedColumns` 对 stored 模式按 SQL、where、column filter、no-data、SQL text 的固定优先级返回冲突错误。none/空模式会先规范化为 none 然后跳过其他冲突。
 - `outputTemplateUsesIndex` 只剥离简单 `if...end` 块；嵌套或更复杂模板结构不应假定已被完整语法分析。任何扩展都应同步增加覆盖覆盖风险的独立测试。
 - `timestampDirName` 使用 `SystemTime::duration_since(UNIX_EPOCH).unwrap_or_default()`；系统时间早于 epoch 时回落为 `0`，并且仅有秒级粒度，不能保证同秒并发调用唯一。

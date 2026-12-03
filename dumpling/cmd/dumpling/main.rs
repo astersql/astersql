@@ -20,11 +20,14 @@
 //! Rust 版把“创建 dumper”抽象成可注入工厂，便于契约测试覆盖成功与失败路径，
 //! 但返回码、错误文案和 close 时机仍尽量与 Go 侧保持一致。
 
+use std::io::{self, Write};
+
 use astersql_dumpling_cli as cli;
 use astersql_dumpling_export::{self as export, Config, Dumper, Result as ExportResult};
 use astersql_dumpling_log::{Field, Logger};
 
 use crate::config_flags::{DefineFlags, ParseFromFlags};
+use crate::password::prompt_for_password;
 use crate::stubs::{
     FlagHelp, FlagSet, clear_default_gatherer, register_runtime_collectors, set_default_gatherer,
 };
@@ -109,10 +112,8 @@ where
         _ => {}
     }
 
-    // Go uses the built-in println, which writes to stderr and appends another newline.
-    // 无论是否带 `--version`，Go 都会先打印版本信息，Rust 保持相同输出顺序。
-    eprint!("{}", long_version_output());
     if flags.GetBool("version").unwrap_or(false) {
+        eprint!("{}", long_version_output());
         return 0;
     }
 
@@ -129,6 +130,18 @@ where
         );
         return 1;
     }
+
+    if flags.GetBool(export::ASK_PASSWORD_FLAG).unwrap_or(false) {
+        match prompt_for_password() {
+            Ok(password) => conf.Password = password,
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                return 1;
+            }
+        }
+    }
+    // Go's built-in println writes to stderr and appends another newline.
+    eprint!("{}", long_version_output());
 
     let registry = conf.PromRegistry.clone();
     // 运行时 collector 注册顺序与 Go 对齐，便于外部指标抓取行为一致。

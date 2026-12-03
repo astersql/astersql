@@ -22,3 +22,7 @@ path = "bin_main.rs"
 "astersql-dumpling-cli" = { package = "astersql-dumpling-cli", path = "../../cli" }
 "astersql-dumpling-export" = { package = "astersql-dumpling-export", path = "../../export" }
 "astersql-dumpling-log" = { package = "astersql-dumpling-log", path = "../../log" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+zeroize = "1"

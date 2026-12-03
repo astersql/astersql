@@ -590,6 +590,9 @@ pub fn validateSpecifiedSQL(conf: &Config) -> Result<()> {
 }
 
 pub const DumpServiceFlagHelp: &str = "Export using an external dump service at unix:///absolute/path.sock. Renders schema SQL with time_zone='+00:00', character_set_connection='utf8mb4', and character_set_results='utf8mb4'";
+pub const ASK_PASSWORD_FLAG: &str = "ask-password";
+pub const ASK_PASSWORD_HELP: &str =
+    "Prompt for the user password without echoing it (requires a terminal)";
 
 pub fn validate_dump_service_flags(address: &str, changed: impl Fn(&str) -> bool) -> Result<()> {
     if address.is_empty() && !changed("dump-service") {
@@ -603,6 +606,7 @@ pub fn validate_dump_service_flags(address: &str, changed: impl Fn(&str) -> bool
         "user",
         "port",
         "password",
+        ASK_PASSWORD_FLAG,
         "allow-cleartext-passwords",
         "consistency",
         "no-views",
@@ -631,6 +635,15 @@ pub fn validate_dump_service_flags(address: &str, changed: impl Fn(&str) -> bool
                 "--{name} cannot be combined with --dump-service"
             )));
         }
+    }
+    Ok(())
+}
+
+pub fn validate_ask_password_flags(ask_password: bool, password_changed: bool) -> Result<()> {
+    if ask_password && password_changed {
+        return Err(errors_new(
+            "--ask-password cannot be combined with --password",
+        ));
     }
     Ok(())
 }
@@ -877,6 +890,7 @@ impl Config {
         flags.String("user", &self.User, "");
         flags.Int("port", self.Port, "");
         flags.String("password", "", "");
+        flags.Bool(ASK_PASSWORD_FLAG, false, ASK_PASSWORD_HELP);
         flags.Bool("allow-cleartext-passwords", false, "");
         // 并发与文件切分相关参数。
         flags.Int("threads", self.Threads, "");
@@ -945,9 +959,12 @@ impl Config {
         flags.String("dump-service", "", DumpServiceFlagHelp);
     }
 
+    /// Parse flags without prompting. When the prompt is enabled, the caller
+    /// fills in Password before constructing a dumper.
     pub fn ParseFromFlags(&mut self, flags: &FlagSet) -> Result<()> {
         let address = flags.GetString("dump-service");
         validate_dump_service_flags(&address, |name| flags.Changed(name))?;
+        validate_ask_password_flags(flags.GetBool(ASK_PASSWORD_FLAG), flags.Changed("password"))?;
         self.DumpService = address;
         // 第一阶段：把扁平 flag 值逐项拷回 Config。
         self.Databases = flags.GetStringSlice("database");

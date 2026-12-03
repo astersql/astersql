@@ -11,7 +11,7 @@
 1. 建立本地 `FlagSet`，安装 usage，并注册 `--version/-V` 与 Dumpling 参数。
 2. 解析参数，处理帮助、版本、非法参数和剩余位置参数。
 3. 将 flag 值写回 `astersql_dumpling_export::Config`。
-4. 注册进程/Go runtime collector，并将配置中的 registry 安装为默认 gatherer。
+4. 如果启用 `--ask-password/-a`，从控制终端读取密码并写入 `Config.Password`。随后打印版本横幅，注册进程/Go runtime collector，并将配置中的 registry 安装为默认 gatherer。
 5. 构造 `Dumper`，执行 `Dump`，无论导出成功与否都调用一次 `Close`。
 6. 将各分支归一为退出码，由最外层 `main` 只在非零时调用 `std::process::exit`。
 
@@ -36,9 +36,9 @@
 1. `FlagSet::new` 后通过 `set_usage` 固定帮助头，再先注册 `version`，随后调用 `config_flags::DefineFlags` 注册完整参数集合。
 2. `flags.Parse(&args)` 失败时向标准错误打印解析错误并返回 `2`，对应 Go `pflag.CommandLine` 的 `ExitOnError` 语义；不会进入配置回填或导出。
 3. 读取 `FlagHelp`。值为 `true` 时打印 usage 并成功返回；读取 help 本身失败时打印错误和 usage，仍返回 `0`，与 Go 的提前返回分支一致。
-4. 在检查 `--version` 前总是通过 `long_version_output` 向标准错误写版本文本；`--version/-V` 为真时返回 `0`。
+4. `--version/-V` 为真时通过 `long_version_output` 向标准错误写版本文本，随后返回 `0`。
 5. `ParseFromFlags(&mut conf, &flags)` 负责把已解析值覆盖到 `DefaultConfig` 并执行参数约束；失败返回 `1`。之后若 `NArg() > 0`，报告未消费的位置参数并返回 `1`。
-6. 克隆 `conf.PromRegistry`，按进程 collector、Go collector 的顺序注册，再通过 `set_default_gatherer` 保存该 `Arc<dyn Registry>`。
+6. 参数通过校验后，`--ask-password/-a` 触发 `prompt_for_password`，成功时写入 `conf.Password`，失败时向标准错误报告并返回 `1`。打印版本横幅后克隆 `conf.PromRegistry`，按进程 collector、Go collector 的顺序注册，再通过 `set_default_gatherer` 保存该 `Arc<dyn Registry>`。
 7. 调用一次 `new_dumper(conf)`。构造失败时报告 `create dumper failed` 并返回 `1`，不执行 `Dump` 或 `Close`。
 8. 构造成功后调用一次 `Dump`，立即调用一次 `Close` 并丢弃其结果。若先前 `Dump` 失败，则通过会话 logger 写错误、向标准输出报告并返回 `1`；否则记录成功日志并返回 `0`。
 
@@ -64,11 +64,12 @@
 
 - `astersql-dumpling-cli::LongVersion` 生成版本信息。
 - `config_flags::{DefineFlags, ParseFromFlags}` 分别负责参数注册和 `Config` 回填/校验。
+- [`password.rs`](password.rs.md) 负责控制终端、输入回显和信号退出时的终端恢复。
 - `stubs::{FlagSet, FlagHelp}` 提供本地 pflag 兼容面；`register_runtime_collectors`、`set_default_gatherer`、`clear_default_gatherer` 提供指标副作用。
 - `astersql-dumpling-export::{DefaultConfig, NewDumper, Config, Dumper}` 提供配置和真实导出会话。`NewDumper` 继续完成 TLS/格式校验、logger、外部存储、HTTP、数据库和服务端信息初始化；实际 `Dump`/`Close` 位于 [`dumpling/export/dump.rs`](../../export/dump.rs)。
 - `astersql-dumpling-log::{Logger, Field}` 用于失败和成功日志。
 
-[`Cargo.toml`](Cargo.toml) 只声明上述三个工作区路径依赖，没有 feature 开关。其注释说明该 crate 为 arm64 Darwin 避开 kv/domain/kvproto/grpcio，并以本地 pflag/prometheus stub 保持较瘦依赖边界。
+[`Cargo.toml`](Cargo.toml) 声明上述三个工作区路径依赖及密码模块使用的 Unix 依赖 `libc`、`zeroize`。
 
 ## 错误处理与边界
 
@@ -78,7 +79,7 @@
 
 重要边界与限制：
 
-- help/version 在配置回填、collector 注册和 Dumper 创建前提前返回。
+- help/version 在配置回填、密码提示、collector 注册和 Dumper 创建前提前返回。密码提示失败和配置错误均在普通版本横幅输出之前退出。
 - 未消费的位置参数不允许静默通过。
 - Dumper 构造失败不会调用 `Close`；只有已成功构造的会话进入资源清理阶段。
 - `Close` 错误被有意忽略，最终状态只由 `Dump` 结果决定。这与当前 Go 代码一致，但意味着关闭失败不会改变退出码或产生本文件中的诊断。
@@ -95,7 +96,7 @@
 
 ## 与 Go 版本的对应关系
 
-Rust 与 Go 保持的主序列为：安装 usage → 注册版本参数 → 默认配置/定义参数 → 解析 → help → 打印版本 → version 提前返回 → 配置回填 → 拒绝位置参数 → 注册 collector/default gatherer → `NewDumper` → `Dump` → 无条件 `Close` → 失败/成功日志。
+Rust 与 Go 都先处理帮助与独立版本请求，再回填配置、拒绝剩余位置参数。交互密码在普通版本横幅之前读取。随后注册 collector/default gatherer，创建 Dumper，执行导出并关闭会话。
 
 主要实现差异如下：
 
@@ -105,7 +106,7 @@ Rust 与 Go 保持的主序列为：安装 usage → 注册版本参数 → 默�
 - Go 使用具体 `*export.Dumper`；Rust 增加 `DumpSession` 与 `FnOnce` 工厂，仅改变可注入性，不改变主流程的 Dump/Close 顺序。
 - Go 的全局 gatherer 不在主流程清空；Rust 同样保留它，但额外公开 `reset_cli_globals` 给测试隔离使用。
 
-当前 Go 目录没有 `main_test.go`；Rust 对照测试集中在 [`parity_test.rs`](parity_test.rs)，参数细节测试另在 [`config_flags_test.rs`](config_flags_test.rs)。因此对本文件行为的直接回归证据主要来自 Rust parity 测试和 Go 生产入口，而不是同名 Go 测试。
+Rust 主流程测试集中在 [`parity_test.rs`](parity_test.rs)，参数细节由 [`config_flags_test.rs`](config_flags_test.rs) 覆盖。非终端与伪终端测试分别位于 [`main_test.rs`](main_test.rs) 和 [`password_terminal_test.rs`](password_terminal_test.rs)，对应 Go 的普通文件和 Linux/macOS 伪终端场景。
 
 ## 扩展指南
 

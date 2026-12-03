@@ -34,7 +34,7 @@
 
 1. `export::DefaultConfig()` 创建基础配置，`DefineFlags` 则把 CLI 默认值注册进新 `FlagSet`。这两个默认来源并不总相同，例如 parity test 证明 `DefaultConfig` 的端口是 3306，而 flag 默认端口是 4000；最终应以后续解析回填值为准。
 2. `FlagSet::Parse` 先处理 argv。语法错误在 `main.rs` 中映射为退出码 2；帮助和版本路径会在调用 `ParseFromFlags` 前提前返回。
-3. `ParseFromFlags` 第一阶段逐项读取连接、日志、一致性、输出、TLS、CSV 等简单字段，并对 partitions 调用 `normalizePartitions`。
+3. `ParseFromFlags` 先调用 export 的共享校验检查 dump service 和密码选项。随后读取连接、日志、一致性、输出、TLS、CSV 等字段，并对 partitions 调用 `normalizePartitions`。
 4. 它立即拒绝 `Threads <= 0` 和空 CSV separator，然后读取 tables-list、filesize、filter、case-sensitive、column-filter、输出模板与 params 等需要联合推导的原始值。
 5. `Config::parseColumnFilterOptions` 处理 inline/file 二选一、与 `--sql` 冲突、TOML 解析和匹配大小写；错误被转换为字符串返回。
 6. `GetConfTables` 构造显式表集合；`ParseTableFilter` 构造表过滤器。默认大小写不敏感时，Rust 会规范化相关输入并以 `CaseInsensitive` 包装过滤器；当 tables-list 非空时保留原始 filters，以维持注册默认值和用户显式 `--filter` 的区分。
@@ -51,6 +51,8 @@
 重要派生状态包括：`SpecifiedTables` 由 tables-list 是否为空决定；`Tables` 来自 `GetConfTables`；`TableFilter` 来自 tables-list/filter/case-sensitive 的组合；`FileSize`、`OutputFileTemplate`、压缩枚举、CSV dialect 和 Parquet 尺寸都存储解析后的规范形式；`SessionParams` 使用小写键，重复键遵循 map 的后写覆盖语义。
 
 模块自身没有可变全局变量。唯一外部可观察的非确定状态是 `SystemTime::now()` 产生的默认目录时间戳。
+
+`DefineFlags` 注册默认关闭的 `--ask-password/-a`。显式传入的 `--password/-p` 即使为空也会与启用的提示冲突。解析只查看开关和值，交互输入由 CLI 入口完成。
 
 ## 依赖与调用关系
 

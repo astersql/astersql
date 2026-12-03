@@ -21,8 +21,97 @@ fn test_create_external_storage() {
 }
 
 #[test]
+fn test_ask_password_flags() {
+    for (name, args, password, ask, error) in [
+        ("default", &[][..], "", false, None),
+        ("long flag", &["--ask-password"][..], "", true, None),
+        (
+            "disabled",
+            &["--ask-password=false", "--password=secret"][..],
+            "secret",
+            false,
+            None,
+        ),
+        (
+            "existing password",
+            &["--password=secret"][..],
+            "secret",
+            false,
+            None,
+        ),
+        (
+            "explicit empty password",
+            &["--password="][..],
+            "",
+            false,
+            None,
+        ),
+        (
+            "conflicting password",
+            &["--ask-password", "--password=secret"][..],
+            "",
+            true,
+            Some("--ask-password cannot be combined with --password"),
+        ),
+        (
+            "conflicting empty password",
+            &["--password=", "--ask-password"][..],
+            "",
+            true,
+            Some("--ask-password cannot be combined with --password"),
+        ),
+        (
+            "dump service",
+            &["--dump-service=unix:///tmp/dumper.sock", "--ask-password"][..],
+            "",
+            true,
+            Some("--ask-password cannot be combined with --dump-service"),
+        ),
+        (
+            "dump service with explicitly disabled prompt",
+            &[
+                "--dump-service=unix:///tmp/dumper.sock",
+                "--ask-password=false",
+            ][..],
+            "",
+            false,
+            Some("--ask-password cannot be combined with --dump-service"),
+        ),
+        (
+            "dump service conflict before password prompt conflict",
+            &[
+                "--dump-service=unix:///tmp/dumper.sock",
+                "--password=",
+                "--ask-password",
+            ][..],
+            "",
+            true,
+            Some("--password cannot be combined with --dump-service"),
+        ),
+    ] {
+        let mut conf = DefaultConfig();
+        let mut flags = FlagSet::new();
+        conf.DefineFlags(&mut flags);
+        flags
+            .Parse(args)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        let result = conf.ParseFromFlags(&flags);
+        if let Some(message) = error {
+            let err = result.expect_err(name);
+            assert_eq!(err.msg, message, "{name}");
+            assert!(!err.msg.contains("secret"), "{name}");
+        } else {
+            result.unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(flags.GetBool("ask-password"), ask, "{name}");
+            assert_eq!(conf.Password, password, "{name}");
+        }
+    }
+}
+
+#[test]
 fn test_config_string_redacts_credentials() {
     let mut conf = default_config_for_test();
+    conf.Password = "SQL_PASSWORD_SECRET".into();
     conf.OutputDirPath = "s3://bucket/path?access-key=AKID&secret_access_key=SKEY&session-token=TOKEN&region=us-east-1".into();
     conf.BackendOptions.s3.access_key = "AKID".into();
     conf.BackendOptions.s3.secret_access_key = "SKEY".into();
@@ -34,7 +123,16 @@ fn test_config_string_redacts_credentials() {
         "https://account.blob.core.windows.net/?sig=SASQUERY".into();
 
     let summary = conf.String();
-    for secret in ["AKID", "SKEY", "TOKEN", "AZKEY", "SAS", "ENC", "SASQUERY"] {
+    for secret in [
+        "SQL_PASSWORD_SECRET",
+        "AKID",
+        "SKEY",
+        "TOKEN",
+        "AZKEY",
+        "SAS",
+        "ENC",
+        "SASQUERY",
+    ] {
         assert!(!summary.contains(secret), "{summary}");
     }
     assert!(summary.contains("region=us-east-1"), "{summary}");

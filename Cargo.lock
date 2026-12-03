@@ -2876,6 +2876,8 @@ dependencies = [
  "astersql-dumpling-cli",
  "astersql-dumpling-export",
  "astersql-dumpling-log",
+ "libc",
+ "zeroize",
 ]
 
 [[package]]

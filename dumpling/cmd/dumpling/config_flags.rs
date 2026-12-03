@@ -164,6 +164,12 @@ pub fn DefineFlags(flags: &mut FlagSet) {
     );
     flags.IntP(FLAG_PORT, 'P', 4000, "TCP/IP port to connect to");
     flags.StringP(FLAG_PASSWORD, 'p', "", "User password");
+    flags.BoolP(
+        export::ASK_PASSWORD_FLAG,
+        'a',
+        false,
+        export::ASK_PASSWORD_HELP,
+    );
     flags.Bool(
         FLAG_ALLOW_CLEARTEXT_PASSWORDS,
         false,
@@ -446,11 +452,16 @@ fn parse_size_flag(flags: &FlagSet, name: &str) -> Result<i64, String> {
     RAMInBytes(&s).map_err(|e| e.msg)
 }
 
-/// Go `(*Config).ParseFromFlags`.
+/// Go `(*Config).ParseFromFlags`. The CLI prompts after validation.
 pub fn ParseFromFlags(conf: &mut Config, flags: &FlagSet) -> Result<(), String> {
     let address = flags.GetString(FLAG_DUMP_SERVICE)?;
     export::validate_dump_service_flags(&address, |name| flags.Changed(name))
         .map_err(|err| err.msg)?;
+    export::validate_ask_password_flags(
+        flags.GetBool(export::ASK_PASSWORD_FLAG)?,
+        flags.Changed(FLAG_PASSWORD),
+    )
+    .map_err(|err| err.msg)?;
     conf.DumpService = address;
     // 第一阶段只做“按名字取值并回填 Config”，尽量保持和 flag 表一一对应。
     // 这里不做复杂推导，方便定位到底是“读 flag 失败”还是“组合校验失败”。
