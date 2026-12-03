@@ -470,8 +470,9 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use astersql_kv::oracle::GlobalTxnScope;
 use astersql_testkit::mockstore::{
     CreateMockStoreAndDomain, CreateMockStoreAndDomainWithSchemaLease,
 };
@@ -1032,15 +1033,19 @@ fn wait_ts_after_ts(tk: &mut TestKit, after_ts: u64) -> u64 {
 }
 
 fn history_timestamp_literal(ts: u64) -> String {
+    let offset_seconds = astersql_util_timeutil::time_zone::Zone(
+        &astersql_util_timeutil::time_zone::SystemLocation(),
+    )
+    .1;
+    format_history_timestamp(ts, offset_seconds)
+}
+
+fn format_history_timestamp(ts: u64, offset_seconds: i64) -> String {
     let context = astersql_types::time::BasicTimeContext::default();
     let epoch = astersql_types::time::ParseDatetime(&context, "1970-01-01 00:00:00")
         .expect("valid epoch")
         .GoTime(context.location)
         .expect("epoch in UTC");
-    let offset_seconds = astersql_util_timeutil::time_zone::Zone(
-        &astersql_util_timeutil::time_zone::SystemLocation(),
-    )
-    .1;
     let local_millis = i128::from(physical_ts(ts)) + i128::from(offset_seconds) * 1_000;
     (epoch + Duration::from_millis(u64::try_from(local_millis).expect("history time after epoch")))
         .format("%Y-%m-%d %H:%M:%S%.3f")
@@ -1449,12 +1454,49 @@ fn TestSetTransactionReadOnlyAsOf() {
 #[test]
 fn TestValidateReadOnlyInStalenessTransaction() {
     let _serial = serial_guard();
-    let (store, _domain) = CreateMockStoreAndDomainWithSchemaLease(Duration::ZERO);
+    let (store, domain) = CreateMockStoreAndDomainWithSchemaLease(Duration::ZERO);
     let mut tk = NewTestKit(store);
     tk.MustExec("create database `stale_readonly`", Vec::new());
     tk.MustExec("use `stale_readonly`", Vec::new());
-    let ts = history(&mut tk);
+    tk.MustExec("create table t (id int primary key, v int)", Vec::new());
+    tk.MustExec("insert into t values (1,10)", Vec::new());
     tk.MustExec("create table t1 (id int primary key, v int)", Vec::new());
+
+    // DATETIME drops the TSO's logical bits. Wait for a later physical
+    // millisecond so the converted snapshot is newer than both tables.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let storage = domain.storage();
+    let next_tso = || {
+        storage
+            .with_storage(|store| store.CurrentVersion(GlobalTxnScope))
+            .map(|version| version.Ver)
+    };
+    let ddl_tso = next_tso().expect("get a TSO after creating both tables");
+    let physical_after_ddl = physical_ts(ddl_tso);
+    let read_ts = loop {
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the oracle's physical timestamp to advance"
+        );
+        let ts = next_tso().expect("waiting for the oracle's physical timestamp to advance");
+        if physical_ts(ts) > physical_after_ddl {
+            break ts;
+        }
+    };
+    let snapshot_ts = physical_ts(read_ts) << 18;
+    assert!(
+        snapshot_ts > ddl_tso,
+        "the historical DATETIME must be newer than the TSO observed after both CREATE TABLE statements"
+    );
+    // The session's SET evaluator preserves the TSO for TIDB_PARSE_TSO.
+    // Bind its millisecond DATETIME representation in UTC.
+    tk.MustExec("set time_zone = '+00:00'", Vec::new());
+    tk.MustExec(
+        "set @read_ts = ?",
+        vec![DbValue::String(format_history_timestamp(read_ts, 0))],
+    );
+    tk.MustExec("insert into t values (2,20)", Vec::new());
     tk.MustExec(
         "prepare stmt1 from 'insert into t(id,v) values (5,50)'",
         Vec::new(),
@@ -1471,6 +1513,12 @@ fn TestValidateReadOnlyInStalenessTransaction() {
     }
     let cases = [
         ("select statement", "select * from t", Outcome::Read, false),
+        (
+            "select from second table",
+            "select * from t1",
+            Outcome::Read,
+            false,
+        ),
         (
             "explain statement",
             "explain insert into t(id,v) values(1,10)",
@@ -1615,9 +1663,10 @@ fn TestValidateReadOnlyInStalenessTransaction() {
 
     for (name, sql, outcome, valid_without_start) in cases {
         tk.MustExec(
-            &format!("start transaction read only as of timestamp {ts}"),
+            "start transaction read only as of timestamp @read_ts",
             Vec::new(),
         );
+        assert_eq!(tk.StaleReadStateForTest().start_ts, snapshot_ts, "{name}");
         if matches!(outcome, Outcome::Read) {
             tk.MustQuery(sql, Vec::new());
         } else {
@@ -1627,8 +1676,13 @@ fn TestValidateReadOnlyInStalenessTransaction() {
         tk.MustExec("commit", Vec::new());
 
         tk.MustExec(
-            &format!("set transaction read only as of timestamp {ts}"),
+            "set transaction read only as of timestamp @read_ts",
             Vec::new(),
+        );
+        assert_eq!(
+            tk.StaleReadStateForTest().pending_read_ts,
+            Some(snapshot_ts),
+            "{name}"
         );
         if matches!(outcome, Outcome::Read) || valid_without_start {
             tk.MustQuery(sql, Vec::new());
