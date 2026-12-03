@@ -46,6 +46,8 @@
 
 ## 依赖与调用关系
 
+同包的 `region_cache_handler` 复用 `unescape_query_bytes` 处理 URL 查询字符。RegionCache 查询保留首个合法转义的值，由业务参数校验判定其内容。原 TiKV handler 的 `parseQuery` 仍要求解码结果是 UTF-8。
+
 上游直接调用者是 `pkg/server/http_status.rs` 中的 `schema_response`、`table_response`、`region_*_response`、`mvcc_*_response`、`ddl_*_response`、`ingest_response`、`test_gc_response` 等适配函数。该文件把真实请求转换为本文件的 `Request`，也承担 `ResponseWriter` 的 JSON/错误转换。`pkg/server/server.rs` 暴露 `tikv_runtime()`，为这些适配函数提供 `Arc<dyn TikvRuntime>`。
 
 下游主要通过 `TikvRuntime` 调用：schema/表解析、PD stats/address/region scan、MVCC 查询和解码、DDL owner/history/admin check、TiFlash 状态、profile、锁解析、标签、ingest 与 GC 状态均在 trait 中声明。唯一明确的跨 crate 直接调用是 `astersql_server_handler::util::ExtractTableAndPartitionName`；`Cargo.toml` 同时声明 config、DDL、domain、infoschema、kv、meta、session、store helper、tablecodec 等迁移依赖，反映 Go 包的目标子系统边界，但本文件当前并未直接导入其中大多数真实类型。

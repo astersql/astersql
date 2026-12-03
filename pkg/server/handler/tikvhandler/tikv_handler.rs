@@ -2248,6 +2248,10 @@ fn maybe_unescape(value: &str, should_unescape: bool) -> Result<String, Error> {
     if !should_unescape {
         return Ok(value.to_owned());
     }
+    String::from_utf8(unescape_query_bytes(value)?).map_err(|error| Error::new(error.to_string()))
+}
+
+pub(crate) fn unescape_query_bytes(value: &str) -> Result<Vec<u8>, Error> {
     let bytes = value.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -2265,7 +2269,7 @@ fn maybe_unescape(value: &str, should_unescape: bool) -> Result<String, Error> {
         }
         index += 1;
     }
-    String::from_utf8(output).map_err(|error| Error::new(error.to_string()))
+    Ok(output)
 }
 /// 解析单个 hex 字符为半字节。
 fn hex_digit(byte: u8) -> Result<u8, Error> {

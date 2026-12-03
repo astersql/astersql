@@ -645,6 +645,11 @@ pub trait Domain: Send + Sync {
         (String::new(), 0)
     }
 
+    /// Identity of this server's primary store in the driver's cache.
+    fn region_cache_store_identity(&self) -> Option<(String, u64)> {
+        None
+    }
+
     /// Publish a TiFlash status report for a physical table ID.
     fn publish_tiflash_replica_report(
         &self,

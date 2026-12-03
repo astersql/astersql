@@ -13,6 +13,8 @@ pub mod dxf;
 pub mod flash_replica;
 /// Redacted global-variable snapshot used by the NextGen status API.
 pub mod global_variables;
+/// Status and background refresh for a TiKV store's cached leader routes.
+pub mod region_cache_handler;
 /// 通用 TiKV status handler：schema、Region、MVCC、DDL 等运维接口。
 pub mod tikv_handler;
 
@@ -26,6 +28,9 @@ mod flash_replica_test;
 
 #[cfg(test)]
 mod global_variables_test;
+
+#[cfg(test)]
+mod region_cache_handler_test;
 
 #[cfg(test)]
 /// DXF 解析与 TTL 相关单元测试。

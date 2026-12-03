@@ -276,6 +276,25 @@ pub struct SafePointKvSetup {
 /// Go 风格别名。
 pub type safePointKVSetup = SafePointKvSetup;
 
+/// Local route-cache counters for one TiKV store ID.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StoreCacheStatus {
+    pub matched: usize,
+    pub failed: usize,
+    pub ready: bool,
+    pub in_progress: bool,
+    pub observed_at: i64,
+}
+
+/// Optional capability of a Store's routing cache, scoped to the Store's lifetime.
+pub trait StoreCacheRefresh: Send + Sync {
+    fn cache_status(&self, store_id: u64) -> StoreCacheStatus;
+    /// Start or reuse a background refresh and return its startup snapshot.
+    fn start_cache_refresh(&self, store_id: u64) -> StoreCacheStatus;
+    /// Drop an idle refresh and its unresolved failures, or report a busy job.
+    fn reset_cache_refresh(&self, store_id: u64) -> Result<(), String>;
+}
+
 /// 可替换的存储后端：打开/关闭 PD、Safe Point、取时间戳与锁等待信息。
 pub trait DriverBackend: Send + Sync + fmt::Debug {
     /// 打开 PD 连接，返回 cluster_id。
@@ -306,6 +325,11 @@ pub trait DriverBackend: Send + Sync + fmt::Debug {
     /// 收集锁等待条目（默认空）。
     fn lock_waits(&self) -> Vec<Result<Vec<WaitForEntry>, DriverError>> {
         Vec::new()
+    }
+
+    /// Return the route-cache capability for this Store, when supported.
+    fn region_cache_refresh(&self) -> Option<Arc<dyn StoreCacheRefresh>> {
+        None
     }
 }
 
@@ -692,6 +716,21 @@ fn store_cache() -> &'static Mutex<HashMap<String, Weak<Mutex<TikvStoreInner>>>>
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Snapshot the live TiKV stores opened in this process, one per cluster/keyspace.
+pub fn ListCachedStores() -> Vec<TikvStore> {
+    let stores: Vec<_> = store_cache()
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(Weak::upgrade)
+        .map(|inner| TikvStore { inner })
+        .collect();
+    stores
+        .into_iter()
+        .filter(|store| !store.is_closed())
+        .collect()
+}
+
 /// 对外可见的 TiKV Store 句柄（内部共享可变状态）。
 #[derive(Clone)]
 pub struct TikvStore {
@@ -784,6 +823,18 @@ pub struct WaitForEntry {
 }
 
 impl TikvStore {
+    /// Access the refresh capability without holding the Store mutex during backend calls.
+    pub fn region_cache_refresh(&self) -> Option<Arc<dyn StoreCacheRefresh>> {
+        let backend = {
+            let inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return None;
+            }
+            Arc::clone(&inner.backend)
+        };
+        backend.region_cache_refresh()
+    }
+
     /// Whether this store owns a connected production client-rust runtime.
     pub fn has_real_client_runtime(&self) -> bool {
         self.inner.lock().unwrap().client_runtime.is_some()

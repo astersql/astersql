@@ -57,6 +57,8 @@
 
 ## 依赖与调用关系
 
+`register_region_cache_routes` 在普通 status router 安装 `GET /regions/cache/status` 和 `POST /regions/cache/refresh`，并在各路由之后匹配同一路径的其他方法返回 405。它将原始查询串以及 Domain 的主 Store 身份交给 `region_cache_handler`，将聚合快照写成 JSON。没有支持的 Store 时，合法请求返回 501，诊断模式的白名单不开放这两个路由。
+
 上游关系：
 
 - `pkg/server/server.rs::Server::run` 是 `start_status_http` 的生产调用者。

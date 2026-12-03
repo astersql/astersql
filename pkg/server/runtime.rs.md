@@ -47,6 +47,8 @@ transport 的 `alive` 表示最近 I/O/压缩配置是否仍可用，`closed` �
 
 ## 依赖与调用关系
 
+`CanonicalServerDomain::region_cache_store_identity` 从 canonical Storage 读取 keyspace 名称和 cluster ID，供 RegionCache 状态路由优先处理当前实例的主 Store。
+
 下游关键依赖是 `astersql_session::runtime::{CanonicalSessionFactory, ConcreteSession, SplitSQLStatements}`、`astersql_domain::Domain`、`astersql_server_internal::PacketIO`、`protocol_result::WorkerResults`、`astersql_util_sqlkiller::SQLKiller` 与 `rustls`。`pkg/server/Cargo.toml` 明确声明这些 workspace crate、`rustls = "0.23"`、`chrono` 和 `serde_json`；后两者用于 Domain 状态接口的时间/JSON输出。
 
 重要调用边为：`ConcreteSessionDriver::open_ctx -> thread::Builder::spawn -> run_session_worker -> ConcreteSession::{new, configure_connection, execute/...}`；`ConcreteTiDBContext::execute_query[_streaming] -> SessionRequest::Execute[Streaming] -> execute_on_session`；`execute_prepared_statement/streaming -> SessionRequest::ExecutePrepared[Streaming] -> execute_prepared_on_session`；`TcpPacketIo::read_packet -> proxy_source_addr -> internal::PacketIO::read_packet`。

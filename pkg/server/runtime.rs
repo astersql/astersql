@@ -542,6 +542,12 @@ impl ServerDomain for CanonicalServerDomain {
         })
     }
 
+    fn region_cache_store_identity(&self) -> Option<(String, u64)> {
+        self.domain
+            .storage()
+            .with_storage(|storage| Some((storage.GetKeyspace(), storage.GetClusterID())))
+    }
+
     fn publish_tiflash_replica_report(
         &self,
         table_id: i64,

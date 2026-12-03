@@ -59,6 +59,166 @@ impl Domain for TestDomain {
 }
 
 #[test]
+fn test_starthttp_server_commit_f0a0a80() {
+    use astersql_store_driver::{StoreCacheStatus, TiKVDriver};
+
+    let server = Server::new_test(ServerConfig::default(), Arc::new(Driver));
+    let router = crate::http_status::build_status_router(server.clone());
+
+    for (path, allowed, disallowed) in [
+        ("/regions/cache/status", Method::Get, Method::Post),
+        ("/regions/cache/refresh", Method::Post, Method::Get),
+    ] {
+        let mut request = Request {
+            method: disallowed,
+            path: path.into(),
+            query: HashMap::new(),
+            raw_query: "store_id=7".into(),
+            headers: HashMap::new(),
+            body: vec![],
+        };
+        assert_eq!(router.handle(&request).status, 405, "{path}");
+        request.method = allowed;
+        let response = router.handle(&request);
+        assert_eq!(response.status, 501, "{path}");
+        assert_eq!(
+            response.body,
+            b"store does not support region cache refresh\n"
+        );
+        request.raw_query.clear();
+        let response = router.handle(&request);
+        assert_eq!(response.status, 400, "{path}");
+        assert_eq!(response.body, b"store_id is required\n");
+    }
+
+    let backend = Arc::new(TestRegionCacheBackend::default());
+    let mut driver = TiKVDriver::with_backend(backend.clone());
+    let store = driver
+        .Open("tikv://pd:2379?keyspaceName=region-cache")
+        .unwrap();
+    let request = |method, path: &str, query: &str| Request {
+        method,
+        path: path.into(),
+        query: HashMap::new(),
+        raw_query: query.into(),
+        headers: HashMap::new(),
+        body: vec![],
+    };
+    let status = router.handle(&request(Method::Get, "/regions/cache/status", "store_id=7"));
+    assert_eq!(status.status, 200);
+    assert_eq!(status.headers["Content-Type"], "application/json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&status.body).unwrap(),
+        serde_json::json!({"ready": false, "failed": 0, "remaining": 2})
+    );
+    let refresh = request(
+        Method::Post,
+        "/regions/cache/refresh",
+        "store_id=7&reset=1&detail=1",
+    );
+    let response = router
+        .handle_with_disconnect(&refresh, &mut || true)
+        .expect("the closed peer must not suppress refresh dispatch");
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+        serde_json::json!({
+            "ready": false, "failed": 0, "remaining": 2, "in_progress": true,
+            "stores": [{"keyspace": "region-cache", "cluster_id": store.GetClusterID(),
+                        "ready": false, "failed": 0, "remaining": 2, "in_progress": true}]
+        })
+    );
+    assert_eq!(
+        *backend.cache.calls.lock().unwrap(),
+        [("status", 7), ("reset", 7), ("start", 7)]
+    );
+    *backend.cache.status.lock().unwrap() = StoreCacheStatus {
+        ready: true,
+        ..Default::default()
+    };
+    let status = router.handle(&request(Method::Get, "/regions/cache/status", "store_id=7"));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&status.body).unwrap(),
+        serde_json::json!({"ready": true, "failed": 0, "remaining": 0})
+    );
+    store.Close().unwrap();
+    server.close();
+}
+
+#[derive(Debug, Default)]
+struct TestRegionCacheBackend {
+    inner: astersql_store_driver::InMemoryBackend,
+    cache: Arc<TestRegionCache>,
+}
+
+#[derive(Debug)]
+struct TestRegionCache {
+    status: std::sync::Mutex<astersql_store_driver::StoreCacheStatus>,
+    calls: std::sync::Mutex<Vec<(&'static str, u64)>>,
+}
+
+impl Default for TestRegionCache {
+    fn default() -> Self {
+        Self {
+            status: std::sync::Mutex::new(astersql_store_driver::StoreCacheStatus {
+                matched: 2,
+                ..Default::default()
+            }),
+            calls: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl astersql_store_driver::StoreCacheRefresh for TestRegionCache {
+    fn cache_status(&self, store_id: u64) -> astersql_store_driver::StoreCacheStatus {
+        self.calls.lock().unwrap().push(("status", store_id));
+        *self.status.lock().unwrap()
+    }
+
+    fn start_cache_refresh(&self, store_id: u64) -> astersql_store_driver::StoreCacheStatus {
+        self.calls.lock().unwrap().push(("start", store_id));
+        let mut status = self.status.lock().unwrap();
+        status.in_progress = true;
+        *status
+    }
+
+    fn reset_cache_refresh(&self, store_id: u64) -> Result<(), String> {
+        self.calls.lock().unwrap().push(("reset", store_id));
+        self.status.lock().unwrap().failed = 0;
+        Ok(())
+    }
+}
+
+impl astersql_store_driver::DriverBackend for TestRegionCacheBackend {
+    fn open_pd(
+        &self,
+        addrs: &[String],
+        keyspace: &str,
+        security: &astersql_store_driver::Security,
+        options: &astersql_store_driver::PdClientOptions,
+    ) -> Result<u64, astersql_store_driver::DriverError> {
+        self.inner.open_pd(addrs, keyspace, security, options)
+    }
+
+    fn new_safe_point_kv(
+        &self,
+        cluster_id: u64,
+        keyspace: &str,
+        tls: Option<&astersql_store_driver::TlsConfig>,
+    ) -> Result<astersql_store_driver::SafePointKvSetup, astersql_store_driver::DriverError> {
+        self.inner.new_safe_point_kv(cluster_id, keyspace, tls)
+    }
+
+    fn current_timestamp(&self, scope: &str) -> Result<u64, astersql_store_driver::DriverError> {
+        self.inner.current_timestamp(scope)
+    }
+
+    fn region_cache_refresh(&self) -> Option<Arc<dyn astersql_store_driver::StoreCacheRefresh>> {
+        Some(self.cache.clone())
+    }
+}
+
+#[test]
 fn nextgen_global_variables_route_masks_diagnostic_secrets() {
     astersql_sessionctx_variable::register_builtin_sysvars();
     let server = Server::new_test(ServerConfig::default(), Arc::new(Driver));

@@ -8379,6 +8379,7 @@ dependencies = [
  "astersql-sessionctx-stmtctx",
  "astersql-sessionctx-vardef",
  "astersql-sessionctx-variable",
+ "astersql-store-driver",
  "astersql-store-gcworker",
  "astersql-store-helper",
  "astersql-table",
@@ -8393,6 +8394,7 @@ dependencies = [
  "astersql-util-logutil",
  "astersql-util-naming",
  "astersql-util-sqlexec",
+ "serde",
  "serde_json",
 ]
 

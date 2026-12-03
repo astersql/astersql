@@ -54,6 +54,8 @@
 
 ## 数据与状态
 
+- `ListCachedStores` 在进程缓存锁内升级存活的弱引用，释放缓存锁后排除已关闭的 Store，并返回共享句柄的快照。现有 cluster/keyspace 缓存键同时避免重复枚举。
+- `TikvStore::region_cache_refresh` 将可选的 `StoreCacheRefresh` 能力交给 HTTP handler。它在 Store 锁内读取关闭状态和后端引用，释放锁后查询能力。能力负责提供状态计数、后台启动快照以及重置结果。当前锁定的 client-rust 没有对应 API，生产后端不提供该能力。
 - 全局配置、指标标签、ldflag 和 Store 缓存分别由独立的 `OnceLock` 初始化；前三者使用 `RwLock`，缓存使用 `Mutex<HashMap<String, Weak<_>>>`。
 - 缓存键是 cluster ID 与 keyspace 的组合，不直接包含 TLS 或 PD 地址文本。默认后端的 cluster ID 当前由地址列表稳定哈希产生，因此地址顺序变化会形成不同缓存键；相同地址和 keyspace 的配置差异不会形成不同键。
 - 缓存只持有 `Weak<Mutex<TikvStoreInner>>`，不会独自延长 Store 生命周期；但本文件没有 `Drop` 自动关闭，调用者仍需显式 `Close` 来释放外部资源。

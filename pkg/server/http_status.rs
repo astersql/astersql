@@ -2035,6 +2035,49 @@ fn all_server_info_response(server: &Server, request: &Request) -> Response {
     )
 }
 
+fn register_region_cache_routes(router: &Router, server: &Arc<Server>) {
+    use astersql_server_handler_tikvhandler::region_cache_handler::{
+        RegionCacheAction, region_cache_response,
+    };
+
+    for (path, method, action) in [
+        (
+            "/regions/cache/status",
+            Method::Get,
+            RegionCacheAction::Status,
+        ),
+        (
+            "/regions/cache/refresh",
+            Method::Post,
+            RegionCacheAction::Refresh,
+        ),
+    ] {
+        let server = Arc::clone(server);
+        router.add_method(
+            method,
+            path,
+            Arc::new(move |request| {
+                match region_cache_response(action, &request.raw_query, || {
+                    server
+                        .domain()
+                        .and_then(|domain| domain.region_cache_store_identity())
+                }) {
+                    Ok(result) => Response::json(200, format!("{result}\n")),
+                    Err(error) => {
+                        let mut response =
+                            Response::text(error.status_code(), format!("{}\n", error.message()));
+                        response
+                            .headers
+                            .insert("X-Content-Type-Options".into(), "nosniff".into());
+                        response
+                    }
+                }
+            }),
+        );
+        router.add(path, Arc::new(|_| Response::new(405, Vec::new())));
+    }
+}
+
 /// Register the complete route surface from the Go status server. Handlers
 /// whose backing service is supplied by another crate use a typed 503 response
 /// until the service is installed, rather than silently returning success.
@@ -2065,6 +2108,7 @@ pub fn build_status_router(server: Arc<Server>) -> Router {
         "/settings",
         Arc::new(move |request| settings_response(&settings_server, request)),
     );
+    register_region_cache_routes(&router, &server);
     let info_server = Arc::clone(&server);
     router.add(
         "/info",
@@ -2576,6 +2620,7 @@ fn serve_stream<S: Read + Write>(
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Response",
     };

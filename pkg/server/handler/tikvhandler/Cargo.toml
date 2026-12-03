@@ -12,6 +12,7 @@ go-package = "pkg/server/handler/tikvhandler"
 legacy-tasks = ["task-1281", "task-1285"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 "astersql-config" = { package = "astersql-config", path = "../../../config" }
 "astersql-ddl" = { package = "astersql-ddl", path = "../../../ddl" }
@@ -42,6 +43,7 @@ serde_json = "1"
 "astersql-sessionctx-stmtctx" = { package = "astersql-sessionctx-stmtctx", path = "../../../sessionctx/stmtctx" }
 "astersql-sessionctx-vardef" = { package = "astersql-sessionctx-vardef", path = "../../../sessionctx/vardef" }
 "astersql-sessionctx-variable" = { package = "astersql-sessionctx-variable", path = "../../../sessionctx/variable" }
+"astersql-store-driver" = { package = "astersql-store-driver", path = "../../../store/driver" }
 "astersql-store-gcworker" = { package = "astersql-store-gcworker", path = "../../../store/gcworker" }
 "astersql-store-helper" = { package = "astersql-store-helper", path = "../../../store/helper" }
 "astersql-table" = { package = "astersql-table", path = "../../../table" }

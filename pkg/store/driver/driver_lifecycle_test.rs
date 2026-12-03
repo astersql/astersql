@@ -83,6 +83,37 @@ impl DriverBackend for RecordingBackend {
     }
 }
 
+#[test]
+fn test_list_cached_stores_commit_f0a0a80() {
+    let _guard = global_state_guard();
+    let mut driver = TiKVDriver::with_backend(Arc::new(RecordingBackend::default()));
+    let open = |driver: &mut TiKVDriver, keyspace| {
+        driver
+            .Open(&format!("tikv://pd:2379?keyspaceName={keyspace}"))
+            .unwrap()
+    };
+    let system = open(&mut driver, "region-cache-system");
+    let business = open(&mut driver, "region-cache-business");
+    let business_alias = open(&mut driver, "region-cache-business");
+    drop(open(&mut driver, "region-cache-expired"));
+
+    let names = || {
+        let mut names: Vec<_> = ListCachedStores()
+            .into_iter()
+            .map(|store| store.GetKeyspace())
+            .filter(|name| name.starts_with("region-cache-"))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(), ["region-cache-business", "region-cache-system"]);
+    business_alias.Close().unwrap();
+    assert!(business.is_closed());
+    assert_eq!(names(), ["region-cache-system"]);
+    system.Close().unwrap();
+    assert!(names().is_empty());
+}
+
 /// 打开、缓存复用、GC、锁等待与幂等 Close 与 Go 生命周期一致。
 #[test]
 fn open_cache_gc_lock_wait_and_idempotent_close_match_go_lifecycle() {

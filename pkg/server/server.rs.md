@@ -52,6 +52,8 @@
 
 ## 依赖与调用关系
 
+`Domain::region_cache_store_identity` 向 RegionCache 状态路由提供可选的主 Store 身份。缺少主 Store 身份时，路由仍会检查进程缓存中的 TiKV Store。
+
 生产上游调用链为 `cmd/tidb-server/main.rs::assembleCanonicalServer -> Server::new -> set_connection_runtime`，随后 `cmd/tidb-server/stubs.rs::Server::Run -> canonical Server::run`；退出链为其 `DrainClients -> Server::{drain_clients, close}`。测试工具 `pkg/server/tests/servertestkit/testkit.rs` 也以同一方式启动真实 server。
 
 主要下游边为 `run -> init_tidb_listener/init_postgres_listener -> standby::{wait_for_activate, prepare_for_activation} -> start_status_http/start_mysql_accept/start_postgres_accept`；`serve_mysql_connection -> newClientConn -> ClientConn::{handshake, Run}`；`ConnectionServer::config/driver/domain` 为 `conn.rs` 提供协议配置与 session 依赖；`SessionManager` 实现把进程、KILL、TLS 和内部会话能力交给 `astersql-session-sessmgr`。
