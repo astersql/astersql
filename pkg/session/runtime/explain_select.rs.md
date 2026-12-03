@@ -41,7 +41,7 @@
 4. 其次依次匹配精确 Go golden 形状（join、IndexMerge、MPP、redaction、partition）。这些分支使用完整或紧凑 SQL 指纹，或同时校验 AST/元数据，命中后直接返回稳定计划树。
 5. 通用路由从 `FROM` 收集的物理表、TiFlash replica 可用性、MPP/isolated-read 开关、聚合/派生表/视图/CTE/窗口、hint 和 format 决定。需要真实逻辑/物理规则的查询回退到 planner；只有简单单表、点/范围/索引/分区可靠推导时才继续 compact 渲染。 WHERE 中的 NOT IN 和 OR 下的 IN 走真实优化器，以便 EXPLAIN 显示 NULL 敏感半连接两侧的访问条件。
    有真实统计的非分区表执行简单范围投影、标量 COUNT/SUM 或等值右外连接时，`plan_tree` 使用真实优化器选择扫描、下推聚合及连接。范围条件和统计支持的有序路径由物理计划提供。
-6. 尾部通过 `domain.stats_table`、`stats_context().physical_stats`、索引列和谓词选择 Point Get、IndexReader/Lookup 或 TableReader，将行数、task、access object、范围和分区写入 `ConcreteRecordSet`。静态裁剪会将每个分区展开到 `PartitionUnion`，动态裁剪则保留单个读取器。
+6. 含公开部分唯一索引的单表查询遇到 `DISTINCT`、分组或聚合时，`plan_tree` 使用真实优化器展示聚合及其输入。 兼容路径命中部分唯一索引时，也交由优化器核对索引谓词和访问路径。其余尾部分支通过 `domain.stats_table`、`stats_context().physical_stats`、索引列和谓词选择 Point Get、IndexReader/Lookup 或 TableReader，将行数、task、access object、范围和分区写入 `ConcreteRecordSet`。静态裁剪会将每个分区展开到 `PartitionUnion`，动态裁剪则保留单个读取器。
 
 ## 数据与状态
 

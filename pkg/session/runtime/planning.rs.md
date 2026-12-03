@@ -66,7 +66,7 @@ Prepared 规划先复制 AST 和准备时的 InfoSchema，再登记 MDL 并取�
 
 `SyncWaitStatsLoad` 从 `StmtCtx.StatsLoad.NeededItems` 下转为 syncload item，严格沿用 statement timeout（零表示立即超时），发送批量请求后：直接 handle 模式在当前线程消费恰好所需任务；Domain 模式由共享 worker 消费；最后等待所有结果。`new_with_domain` 用 `OnceLock<Mutex<HashMap<domain_ptr, Weak<...>>>>` 复用每个 Domain 的 loader，并清除已失效 weak entry。
 
-`SessionDomainDataSourceProvider::Populate` 将缓存统计转成 planner `HistColl`，按 analyzed rows 对 NDV 缩放；空的已分析统计或被判定过期的统计使用 pseudo row count/version 0。`populate_session_data_source` 再生成 table/index/TiFlash access path，并通过 `FilterPathByIsolationRead` 应用会话隔离读限制；显式 `USE/FORCE INDEX` 没有匹配路径时返回错误。
+`SessionDomainDataSourceProvider::Populate` 将缓存统计转成 planner `HistColl`，按 analyzed rows 对 NDV 缩放；空的已分析统计或被判定过期的统计使用 pseudo row count/version 0。`populate_session_data_source` 再生成 table/index/TiFlash access path，并通过 `FilterPathByIsolationRead` 应用会话隔离读限制。显式 `USE/FORCE INDEX` 没有匹配路径时返回错误。提示只指定部分唯一索引时，保留表扫描候选供下推谓词无法证明索引条件时回退。
 
 ## 数据与状态
 

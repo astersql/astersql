@@ -1977,9 +1977,18 @@ impl DataSource {
 
     /// 丢弃无访问条件的部分索引路径（条件表达式非空却未匹配）。
     pub fn CheckPartialIndexes(&mut self) {
+        fn is_null_column(predicate: &dyn expression::Expression) -> Option<&Column> {
+            predicate
+                .as_scalar_function()
+                .filter(|function| function.FuncName.L == parser_ast::IsNull)?
+                .GetArgs()
+                .first()?
+                .as_column()
+        }
         let schema = self.Schema().Clone();
         let names = self.OutputNames().Shallow();
         let context = self.SCtx().cloned();
+        let mut valid_partial_hint = false;
         let mut partial_index_is_usable = |path: &planner_util::AccessPath| {
             let Some(index) = path.Index.as_ref().filter(|index| {
                 !index.ConditionExprString.is_empty()
@@ -1992,6 +2001,28 @@ impl DataSource {
             }) else {
                 return true;
             };
+            if index.Unique {
+                let Ok(predicate) = index.ConditionExpr() else {
+                    return false;
+                };
+                if let parser_ast::ExprKind::IsNull { Expr, Not: false } = predicate.Kind
+                    && let parser_ast::ExprKind::Column(name) = Expr.Kind
+                {
+                    let Some(column) = model::FindColumnInfo(&self.TableInfo.Columns, &name.Name.L)
+                    else {
+                        return false;
+                    };
+                    // Equality on the unique key says nothing about a
+                    // separate column's IS NULL condition.
+                    let usable = self
+                        .PushedDownConds
+                        .iter()
+                        .filter_map(|filter| is_null_column(filter.as_ref()))
+                        .any(|filter_column| filter_column.ID == column.ID);
+                    valid_partial_hint |= usable && path.Forced;
+                    return usable;
+                }
+            }
             if path.AccessConds.is_empty() {
                 return false;
             }
@@ -2039,6 +2070,10 @@ impl DataSource {
         self.AllPossibleAccessPaths
             .retain(&mut partial_index_is_usable);
         self.PossibleAccessPaths.retain(partial_index_is_usable);
+        if valid_partial_hint {
+            self.AllPossibleAccessPaths.retain(|path| path.Forced);
+            self.PossibleAccessPaths.retain(|path| path.Forced);
+        }
     }
 }
 

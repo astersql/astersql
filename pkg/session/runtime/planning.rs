@@ -594,7 +594,16 @@ fn populate_session_data_source(
             ..Default::default()
         })
         .collect::<Vec<_>>();
-    if forced_indexes.is_empty() {
+    // A partial unique index remains conditional even when named by a hint.
+    // Let predicate pushdown choose it or fall back to the table scan.
+    let allow_table_path = forced_indexes.iter().all(|name| {
+        source
+            .TableInfo
+            .Indices
+            .iter()
+            .any(|index| index.Name.L == *name && index.Unique && index.HasCondition())
+    });
+    if allow_table_path {
         let mut table_path = source.PossibleAccessPaths[0].clone();
         table_path.CountAfterAccess = row_count;
         table_path.MinCountAfterAccess = row_count;

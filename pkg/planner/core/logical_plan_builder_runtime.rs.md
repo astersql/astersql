@@ -28,7 +28,7 @@
 - 窗口组（第 2130–3363 行）包括窗口输入辅助列、参数校验、frame 边界、命名窗口继承、窗口分组与前后投影；`collect_window_expressions`（第 3364 行）是 `pub(crate)` 收集器。
 - 聚合组（第 3394–3949 行）收集聚合 AST、找出 HAVING 中聚合外列、构造聚合前后投影和 `LogicalAggregation`。
 - `build_select_source`、`build_result_set_runtime`、`build_join_runtime`、`build_lateral_join_runtime`、`build_table_source_runtime`（第 3950、4032、4070、4365、4569 行）负责 FROM、Join/Lateral 和表源。
-- `install_declared_index_paths`/`install_hypothetical_indexes`（第 5006、5111 行）把 INDEX/MERGE/HYPO_INDEX 及 TiKV/TiFlash hint 落入 `DataSource`。
+- `install_declared_index_paths`/`install_hypothetical_indexes`（第 5006、5111 行）把 INDEX/MERGE/HYPO_INDEX 及 TiKV/TiFlash hint 落入 `DataSource`。 FORCE INDEX 只指定部分唯一索引时保留表扫描候选，供下推谓词无法证明索引条件时使用。
 - `build_select_projection`（第 5415 行）生成最终选择列表、辅助排序列和输出名；别名解析/相关聚合子查询预构建位于第 5639–5858 行。
 - `build_limit_runtime`、`read_limit_value`、`build_distinct_runtime`（第 5888、5958、5988 行）是可独立测试的运行时边界构造器。
 - `impl PlanBuilder`（第 6033 行）提供 `buildLimit`、`buildDistinct`、`buildApplyWithJoinType`、`buildSemiApply`、私有 `buildSemiJoin` 与 `buildMaxOneRow`。

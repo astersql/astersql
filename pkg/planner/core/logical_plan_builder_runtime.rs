@@ -5102,9 +5102,18 @@ fn install_declared_index_paths(
         .filter(|hint| hint.HintType == crate::ast::HintUse)
         .flat_map(|hint| hint.IndexNames.iter().map(|name| name.L.as_str()))
         .collect::<Vec<_>>();
+    // A hint naming only partial unique indexes may have no usable index
+    // after predicate pushdown. Keep the table path available for that case.
+    let partial_only_force = force_names.iter().all(|name| {
+        source
+            .TableInfo
+            .Indices
+            .iter()
+            .any(|index| index.Name.L == *name && index.Unique && index.HasCondition())
+    });
     let path_is_allowed = |path: &planner_util_dependency::AccessPath| {
         let Some(index) = path.Index.as_ref() else {
-            return force_names.is_empty();
+            return partial_only_force;
         };
         !ignore_names.contains(&index.Name.L.as_str())
             && (force_names.is_empty() || force_names.contains(&index.Name.L.as_str()))

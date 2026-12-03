@@ -73,6 +73,8 @@ RustCodeGraph 的文件节点还显示 `memtable_infoschema_extractor.rs`、`phy
 
 空/异常边界包括：零 `count_before_split` 时将风险上下界直接设为当前点估计；无真实直方图时走伪统计；无句柄的表路径只能保留全部条件为表过滤；无法解析完整声明索引列时禁止句柄追加；空访问条件的部分索引不可用；部分索引表达式解析失败或无法证明约束时也会被移除。
 
+对以 IS NULL 为条件的部分唯一索引，普通查询还须在下推谓词中匹配该条件才能保留索引路径。 提示命中可用路径时采用提示候选。
+
 部分索引的计划缓存判定刻意保守：`partial_index_always_meets_constraints` 只证明单个 `IS NOT NULL` 约束，且要求已下推过滤对同列 null-reject。更复杂的蕴含不能据此扩展，否则可能让带参数的计划错误复用。
 
 当前 Rust 与 Go 的能力边界也属于错误风险：Rust `UsedHypoTiFlashReplicas` 只检查 `TableInfo.TiFlashReplica.Available`，没有 Go 侧 `SessionVars.InExplainStmt/HypoTiFlashReplicas` 上下文；`BuildKeyInfo` 没有 Go 侧 for-update/RC 下查询最新索引状态的分支；`ExtractFD` 通过原表列的 UniqueID 建立键的函数依赖。整数句柄和非部分的公开主键或非空唯一键贡献严格依赖，可空唯一键贡献弱依赖。Go 对锁定读索引版本、谓词和生成列的其他 FD 分支仍有待对齐。调用方不应假定这些部分已完全对齐。

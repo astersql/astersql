@@ -5819,6 +5819,24 @@ impl ConcreteSession {
                     source.Source.Name.L
                 ))
             })?;
+        // Show the optimizer's aggregation decision when uniqueness depends
+        // on a predicate. The single-table renderer only shows the scan input.
+        if format.eq_ignore_ascii_case("plan_tree")
+            && (statement.Distinct
+                || !statement.GroupBy.is_empty()
+                || statement
+                    .Fields
+                    .Fields
+                    .iter()
+                    .filter_map(|field| field.Expr.as_ref())
+                    .any(relational_expression_has_aggregate))
+            && table
+                .Indices
+                .iter()
+                .any(|index| index.Unique && index.IsPublic() && index.HasCondition())
+        {
+            return self.explain_optimized_relational_select(statement_sql);
+        }
         if let Some(access) = self
             .relational_secondary_index_access(&table, statement)
             .filter(|access| access.covering)
@@ -7082,7 +7100,9 @@ impl ConcreteSession {
                 && statement.Limit.is_some())
         });
         if let Some(index) = forced_index {
-            if index.Primary && table.IsCommonHandle && database != current_database {
+            if (index.Unique && index.HasCondition())
+                || (index.Primary && table.IsCommonHandle && database != current_database)
+            {
                 return self.explain_optimized_relational_select(statement_sql);
             }
             let covering_projection = statement.Fields.Fields.iter().all(|field| {
@@ -9140,6 +9160,9 @@ impl ConcreteSession {
                 ),
             ]));
         };
+        if index.Unique && index.HasCondition() {
+            return self.explain_optimized_relational_select(statement_sql);
+        }
         // A complete unique key identifies one row regardless of the projection.
         let mut equality_terms = Vec::new();
         flatten_and(predicate, &mut equality_terms);
