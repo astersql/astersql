@@ -20,6 +20,8 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -27,11 +29,14 @@ use std::time::{Duration, Instant};
 
 use astersql_config_deploymode as deploymode;
 use astersql_config_kerneltype as kerneltype;
-use astersql_server::http_status::{Method, Request};
+use astersql_server::http_status::{Method, Request, Router};
+use astersql_server::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 use astersql_server::standby::{StandbyController, StandbyReadyServer, StandbyShutdownServer};
 use serde_json::json;
 
-use crate::{ActivateRequest, LoadKeyspaceController, ManagerClient, State};
+use crate::{
+    ActivateRequest, ExitSignal, ExitSignaler, LoadKeyspaceController, ManagerClient, State,
+};
 
 #[derive(Default)]
 /// Manager 替身：可注入前若干次失败并记录 free 原因。
@@ -233,6 +238,205 @@ fn test_activate_waits_until_server_ready() {
         .expect("response");
     assert_eq!(resp.status, 200);
     assert_json_eq(&resp.body, r#"{"state":"activated","keyspace_name":"ks"}"#);
+}
+
+#[derive(Default)]
+struct ActivationExitSignals(Mutex<Vec<ExitSignal>>);
+
+impl ExitSignaler for ActivationExitSignals {
+    fn request_exit(&self, signal: ExitSignal) {
+        self.0.lock().unwrap().push(signal);
+    }
+}
+
+fn activation_http_request() -> Request {
+    http_request(
+        Method::Post,
+        "/tidb-pool/activate",
+        r#"{"keyspace_name":"ks"}"#,
+    )
+}
+
+#[test]
+fn test_activate_abort_during_activation() {
+    let signals = Arc::new(ActivationExitSignals::default());
+    let controller = LoadKeyspaceController::with_exit_signaler(None, signals.clone());
+    let mux = controller.handler(None);
+    let request = activation_http_request();
+    let mut checks = 0;
+    let response = mux.handle_with_disconnect(&request, &mut || {
+        assert_eq!(controller.state(), State::Activated);
+        checks += 1;
+        checks == 2
+    });
+    assert!(response.is_none());
+    assert_eq!(*signals.0.lock().unwrap(), [ExitSignal::Terminate]);
+
+    controller.end_standby(Ok(()));
+    for _ in 0..64 {
+        assert!(mux.handle_with_disconnect(&request, &mut || true).is_none());
+    }
+    let retry = mux.handle(&request);
+    assert_eq!(retry.status, 500);
+    assert_eq!(retry.body, b"client closed connection");
+    assert_eq!(*signals.0.lock().unwrap(), [ExitSignal::Terminate]);
+}
+
+fn assert_abort_after_activation(listener_error: Option<&str>) {
+    let signals = Arc::new(ActivationExitSignals::default());
+    let controller = LoadKeyspaceController::with_exit_signaler(None, signals.clone());
+    let mux = controller.handler(None);
+    let request = activation_http_request();
+    let server = MockReadyServer {
+        err: listener_error.map(str::to_owned),
+        ..Default::default()
+    };
+    let first = mux
+        .handle_with_disconnect(&request, &mut || {
+            assert_eq!(controller.state(), State::Activated);
+            let result = controller.prepare_for_activation(&server);
+            assert_eq!(result.as_ref().err().map(String::as_str), listener_error);
+            false
+        })
+        .expect("activation response");
+    assert!(server.called.load(Ordering::Acquire));
+    match listener_error {
+        None => {
+            assert_eq!(first.status, 200);
+            assert_json_eq(&first.body, r#"{"state":"activated","keyspace_name":"ks"}"#);
+        }
+        Some(error) => {
+            assert_eq!(first.status, 500);
+            assert_eq!(first.body, error.as_bytes());
+        }
+    }
+    for _ in 0..64 {
+        assert!(mux.handle_with_disconnect(&request, &mut || true).is_none());
+    }
+    let retry = mux.handle(&request);
+    assert_eq!(retry.status, first.status);
+    assert_eq!(retry.body, first.body);
+    assert!(signals.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_activate_abort_after_successful_activation() {
+    assert_abort_after_activation(None);
+}
+
+#[test]
+fn test_activate_abort_after_failed_activation() {
+    assert_abort_after_activation(Some("listener failed"));
+}
+
+#[test]
+fn test_activate_abort_timeout_during_activation() {
+    let signals = Arc::new(ActivationExitSignals::default());
+    let controller = LoadKeyspaceController::with_exit_signaler(None, signals.clone());
+    controller.set_activation_timeout(Duration::from_millis(5));
+    let mux = controller.handler(None);
+    let request = activation_http_request();
+
+    let first = mux.handle(&request);
+    assert_eq!(first.status, 408);
+    assert_eq!(first.body, b"timeout waiting for activation");
+    assert_eq!(*signals.0.lock().unwrap(), [ExitSignal::Terminate]);
+
+    controller.end_standby(Err("late listener failure".into()));
+    for _ in 0..64 {
+        let retry = mux.handle(&request);
+        assert_eq!(retry.status, 500);
+        assert_eq!(retry.body, b"timeout waiting for activation");
+    }
+    assert_eq!(*signals.0.lock().unwrap(), [ExitSignal::Terminate]);
+}
+
+#[test]
+fn test_activate_abort_over_status_socket() {
+    // Start the existing status listener while explicitly keeping this controller's
+    // activation result pending, so a real client disconnect can win completion.
+    struct PendingActivation(LoadKeyspaceController);
+
+    impl StandbyController for PendingActivation {
+        fn wait_for_activate(&self) {}
+        fn end_standby(&self, _result: Result<(), String>) {}
+        fn handler(&self, server: Arc<dyn StandbyShutdownServer>) -> Option<(String, Router)> {
+            StandbyController::handler(&self.0, server)
+        }
+        fn on_connection_active(&self) {}
+        fn prepare_for_activation(&self, server: &dyn StandbyReadyServer) -> Result<(), String> {
+            server.init_tidb_listener()
+        }
+        fn on_server_created(&self, _server: &dyn StandbyReadyServer) {}
+        fn on_server_shutdown(&self, _server: &dyn StandbyShutdownServer) {}
+    }
+
+    struct TestRuntime;
+    impl ServerDriver for TestRuntime {
+        fn name(&self) -> &str {
+            "standby-status-test"
+        }
+    }
+    impl Domain for TestRuntime {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    let signals = Arc::new(ActivationExitSignals::default());
+    let controller = LoadKeyspaceController::with_exit_signaler(None, signals.clone());
+    controller.set_activation_timeout(Duration::from_secs(5));
+    let server = Server::with_standby(
+        ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            status: StatusConfig {
+                port: 0,
+                ..StatusConfig::default()
+            },
+            ..ServerConfig::default()
+        },
+        Arc::new(TestRuntime),
+        Arc::new(PendingActivation(controller.clone())),
+    )
+    .expect("create server");
+    server
+        .run(Arc::new(TestRuntime))
+        .expect("start status server");
+    let address = server.status_listener_addr().expect("status address");
+    let start_request = || {
+        let mut stream = TcpStream::connect(address).expect("connect status port");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set status read timeout");
+        stream
+            .write_all(b"POST /tidb-pool/activate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 22\r\n\r\n{\"keyspace_name\":\"ks\"}")
+            .expect("write activation request");
+        stream
+    };
+    let mut first = start_request();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while controller.state() == State::Standby && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(controller.state(), State::Activated);
+    let canceled_retry = start_request();
+    drop(canceled_retry);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while signals.0.lock().unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut response = String::new();
+    let result = first.read_to_string(&mut response);
+    server.close();
+    result.expect("read the waiting activation after the retry disconnects");
+    assert!(response.starts_with("HTTP/1.1 500 Internal Server Error\r\n"));
+    assert!(response.ends_with("\r\n\r\nclient closed connection"));
+    assert_eq!(*signals.0.lock().unwrap(), [ExitSignal::Terminate]);
 }
 
 #[test]

@@ -19,7 +19,7 @@
 // 未接入的 handler 以类别化 503 占位，避免静默成功。
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -28,7 +28,7 @@ use std::time::Duration;
 use crate::extract::ExtractTaskServeHandler;
 use crate::http_handler::{HandlerKind, TikvHandlerTool};
 use crate::server::Server;
-use crate::status_listener::StatusListener;
+use crate::status_listener::{StatusConnection, StatusListener};
 use astersql_config::diagnosticmode;
 
 /// 默认 status HTTP 端口。
@@ -195,6 +195,16 @@ impl Response {
 /// 路由处理闭包类型。
 pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
+/// A handler that may observe a closed peer and skip writing a response.
+pub type DisconnectHandler =
+    Arc<dyn Fn(&Request, Option<&mut dyn FnMut() -> bool>) -> Option<Response> + Send + Sync>;
+
+#[derive(Clone)]
+enum RouteHandler {
+    Regular(Handler),
+    WithDisconnect(DisconnectHandler),
+}
+
 #[derive(Clone)]
 /// 单条路由：路径模式、可选方法约束与处理函数。
 struct Route {
@@ -203,7 +213,7 @@ struct Route {
     /// 若设置则仅匹配该方法。
     method: Option<Method>,
     /// 处理函数。
-    handler: Handler,
+    handler: RouteHandler,
     profiling: bool,
 }
 
@@ -223,7 +233,20 @@ impl Router {
             .push(Route {
                 pattern: pattern.into(),
                 method: None,
-                handler,
+                handler: RouteHandler::Regular(handler),
+                profiling: false,
+            });
+    }
+
+    /// Register a route that can check for disconnection while waiting.
+    pub fn add_with_disconnect(&self, pattern: impl Into<String>, handler: DisconnectHandler) {
+        self.routes
+            .lock()
+            .expect("router lock poisoned")
+            .push(Route {
+                pattern: pattern.into(),
+                method: None,
+                handler: RouteHandler::WithDisconnect(handler),
                 profiling: false,
             });
     }
@@ -236,7 +259,7 @@ impl Router {
             .push(Route {
                 pattern: pattern.into(),
                 method: None,
-                handler,
+                handler: RouteHandler::Regular(handler),
                 profiling: true,
             });
     }
@@ -249,7 +272,7 @@ impl Router {
             .push(Route {
                 pattern: pattern.into(),
                 method: Some(method),
-                handler,
+                handler: RouteHandler::Regular(handler),
                 profiling: true,
             });
     }
@@ -262,7 +285,7 @@ impl Router {
             .push(Route {
                 pattern: pattern.into(),
                 method: Some(method),
-                handler,
+                handler: RouteHandler::Regular(handler),
                 profiling: false,
             });
     }
@@ -280,21 +303,36 @@ impl Router {
             };
             Route {
                 pattern,
-                method: route.method.clone(),
-                handler: Arc::clone(&route.handler),
-                profiling: route.profiling,
+                ..route.clone()
             }
         }));
     }
 
     /// 按注册顺序匹配首条路由；未命中返回 404。
     pub fn handle(&self, request: &Request) -> Response {
-        self.handle_from(request, "")
+        self.handle_from(request, "", None)
+            .expect("route suppressed the response without a peer to disconnect")
     }
 
-    fn handle_from(&self, request: &Request, remote_addr: &str) -> Response {
-        let routes = self.routes.lock().expect("router lock poisoned");
-        routes
+    /// Dispatch a request with a nonblocking probe for peer closure.
+    pub fn handle_with_disconnect(
+        &self,
+        request: &Request,
+        peer_closed: &mut dyn FnMut() -> bool,
+    ) -> Option<Response> {
+        self.handle_from(request, "", Some(peer_closed))
+    }
+
+    fn handle_from(
+        &self,
+        request: &Request,
+        remote_addr: &str,
+        peer_closed: Option<&mut dyn FnMut() -> bool>,
+    ) -> Option<Response> {
+        let route = self
+            .routes
+            .lock()
+            .expect("router lock poisoned")
             .iter()
             .find(|route| {
                 route
@@ -303,15 +341,17 @@ impl Router {
                     .is_none_or(|method| method == &request.method)
                     && route_matches(&route.pattern, &request.path)
             })
-            .map_or_else(
-                || Response::text(404, "Not Found"),
-                |route| {
-                    if route.profiling {
-                        log_profiling_request(request, remote_addr);
-                    }
-                    (route.handler)(request)
-                },
-            )
+            .map(|route| (route.handler.clone(), route.profiling));
+        let Some((handler, profiling)) = route else {
+            return Some(Response::text(404, "Not Found"));
+        };
+        if profiling {
+            log_profiling_request(request, remote_addr);
+        }
+        match handler {
+            RouteHandler::Regular(handler) => Some(handler(request)),
+            RouteHandler::WithDisconnect(handler) => handler(request, peer_closed),
+        }
     }
 }
 
@@ -2460,10 +2500,13 @@ fn serve_status_loop(
                                     rustls::StreamOwned::new(connection, stream),
                                     &router,
                                     &remote_addr.to_string(),
+                                    |stream| &stream.sock,
                                 );
                             }
                         } else {
-                            serve_stream(stream, &router, &remote_addr.to_string());
+                            serve_stream(stream, &router, &remote_addr.to_string(), |stream| {
+                                stream
+                            });
                         }
                     });
             }
@@ -2478,7 +2521,12 @@ fn serve_status_loop(
 }
 
 /// 读取单个请求、路由处理并写回简易 HTTP/1.1 响应。
-fn serve_stream<S: Read + Write>(mut stream: S, router: &Router, remote_addr: &str) {
+fn serve_stream<S: Read + Write>(
+    mut stream: S,
+    router: &Router,
+    remote_addr: &str,
+    transport: fn(&S) -> &StatusConnection,
+) {
     let mut buffer = vec![0; 64 << 10];
     let Ok(read) = stream.read(&mut buffer) else {
         return;
@@ -2500,12 +2548,33 @@ fn serve_stream<S: Read + Write>(mut stream: S, router: &Router, remote_addr: &s
             .split_once("\r\n\r\n")
             .map_or_else(Vec::new, |(_, body)| body.as_bytes().to_vec()),
     };
-    let response = router.handle_from(&request, remote_addr);
+    let Some(response) = router.handle_from(
+        &request,
+        remote_addr,
+        Some(&mut || {
+            if transport(&stream).set_nonblocking(true).is_err() {
+                return false;
+            }
+            // The status listener serves one request per connection. Read through
+            // the request stream so TLS close notifications are visible as EOF.
+            let read = stream.read(&mut [0]);
+            let _ = transport(&stream).set_nonblocking(false);
+            match read {
+                Ok(bytes) => bytes == 0,
+                Err(error) => {
+                    !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                }
+            }
+        }),
+    ) else {
+        return;
+    };
     let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Response",

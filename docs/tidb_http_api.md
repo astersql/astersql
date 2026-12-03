@@ -814,6 +814,8 @@ curl -X POST "http://{TiDBIP}:10080/tidb-pool/activate" \
 
 `keyspace_name` is required. Starter obtains the metric `keyspace_id` from the initialized storage codec, so the activation request does not need to supply it. Activation fields such as `metadata`, `export_id`, `max_idle_seconds`, `run_auto_analyze`, and `tidb_enable_ddl` are also supported.
 
+If the configured activation deadline expires, the request returns HTTP 408 with the body `timeout waiting for activation`. A client disconnect or timeout requests shutdown only when it is the first event to complete activation. Once activation has finished, a canceled retry preserves the recorded success or startup error.
+
 ## Test-only APIs (enableTestAPI failpoint)
 
 These APIs are only registered when the `enableTestAPI` failpoint is enabled.

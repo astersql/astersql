@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use astersql_config_deploymode as deploymode;
 use astersql_server::http_status::{Request, Response, Router, serve_error};
@@ -52,6 +52,9 @@ pub const MAX_CLOSE_CONNECTION_WAIT: Duration = Duration::from_secs(24 * 60 * 60
 pub const MANAGER_FREE_MAX_ATTEMPTS: usize = 3;
 /// Manager free 重试间隔。
 const MANAGER_FREE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const ACTIVATION_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const ACTIVATION_TIMEOUT_ERROR: &str = "timeout waiting for activation";
+const ACTIVATION_DISCONNECT_ERROR: &str = "client closed connection";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
 /// 激活请求体：keyspace、导出 ID、空闲上限与 DDL/自动分析开关等。
@@ -199,6 +202,12 @@ struct ControllerState {
     activation_timeout: Duration,
 }
 
+enum ActivationWait {
+    Completed(Result<(), String>),
+    TimedOut,
+    Disconnected,
+}
+
 /// 控制器共享内部状态与同步原语。
 struct ControllerInner {
     /// 状态与激活信息。
@@ -207,8 +216,6 @@ struct ControllerInner {
     activated: Condvar,
     /// Server 启动结果写入时唤醒 activate HTTP。
     server_started: Condvar,
-    /// 保证 end_standby 只生效一次。
-    end_once: AtomicBool,
     /// 可选 Manager 客户端。
     manager: Option<Arc<dyn ManagerClient>>,
     /// 退出信号投递器。
@@ -255,7 +262,6 @@ impl LoadKeyspaceController {
                 }),
                 activated: Condvar::new(),
                 server_started: Condvar::new(),
-                end_once: AtomicBool::new(false),
                 manager,
                 exit,
                 close_connection_wait_millis: AtomicU64::new(0),
@@ -364,35 +370,79 @@ impl LoadKeyspaceController {
         }
     }
 
-    /// 阻塞直到 end_standby 写入启动结果，或超时。
-    fn wait_server_started(&self) -> Result<(), String> {
+    /// 等待启动结果、请求断开或激活超时。
+    fn wait_server_started(
+        &self,
+        mut peer_closed: Option<&mut dyn FnMut() -> bool>,
+    ) -> ActivationWait {
+        let started = Instant::now();
         let mut state = self
             .inner
             .state
             .lock()
             .expect("standby state lock poisoned");
         let timeout = state.activation_timeout;
-        // 超时为 0：无限等待条件变量。
-        if timeout.is_zero() {
-            while state.server_start_result.is_none() {
+        loop {
+            if let Some(check_peer) = peer_closed.as_mut() {
+                drop(state);
+                if check_peer() {
+                    return ActivationWait::Disconnected;
+                }
                 state = self
+                    .inner
+                    .state
+                    .lock()
+                    .expect("standby state lock poisoned");
+            }
+            if let Some(result) = &state.server_start_result {
+                return ActivationWait::Completed(result.clone());
+            }
+            let remaining = (!timeout.is_zero()).then(|| timeout.saturating_sub(started.elapsed()));
+            if remaining == Some(Duration::ZERO) {
+                return ActivationWait::TimedOut;
+            }
+            let wait = if peer_closed.is_some() {
+                let poll = ACTIVATION_DISCONNECT_POLL_INTERVAL;
+                Some(remaining.map_or(poll, |remaining| remaining.min(poll)))
+            } else {
+                remaining
+            };
+            state = match wait {
+                Some(wait) => {
+                    self.inner
+                        .server_started
+                        .wait_timeout(state, wait)
+                        .expect("standby state lock poisoned")
+                        .0
+                }
+                None => self
                     .inner
                     .server_started
                     .wait(state)
-                    .expect("standby state lock poisoned");
-            }
-        } else {
-            let (next, wait) = self
-                .inner
-                .server_started
-                .wait_timeout_while(state, timeout, |state| state.server_start_result.is_none())
-                .expect("standby state lock poisoned");
-            state = next;
-            if wait.timed_out() && state.server_start_result.is_none() {
-                return Err("timeout waiting for activation".into());
-            }
+                    .expect("standby state lock poisoned"),
+            };
         }
-        state.server_start_result.clone().unwrap_or(Ok(()))
+    }
+
+    /// 发布首个启动结果。返回本次调用是否完成了激活。
+    fn complete_activation(&self, result: Result<(), String>) -> bool {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("standby state lock poisoned");
+        if state.server_start_result.is_some() {
+            return false;
+        }
+        state.server_start_result = Some(result);
+        self.inner.server_started.notify_all();
+        true
+    }
+
+    fn abort_activation(&self, error: &str) {
+        if self.complete_activation(Err(error.into())) {
+            self.request_exit(ExitSignal::Terminate);
+        }
     }
 
     /// 设置优雅关闭等待连接清零的时长。
@@ -507,35 +557,43 @@ impl LoadKeyspaceController {
     /// 构建 standby HTTP 多路复用；`server` 对齐 Go Handler(svr)。
 
     pub fn handler(&self, server: Option<Arc<dyn StandbyShutdownServer>>) -> Router {
+        self.build_handler(server, HTTP_PATH_PREFIX)
+    }
+
+    fn build_handler(
+        &self,
+        server: Option<Arc<dyn StandbyShutdownServer>>,
+        prefix: &str,
+    ) -> Router {
         let router = Router::default();
 
         // 注册 status / activate / exit / checkconn。
         let status_controller = self.clone();
         router.add(
-            "/tidb-pool/status",
+            format!("{prefix}status"),
             Arc::new(move |_| status_controller.status_http_response()),
         );
 
         let activate_controller = self.clone();
         let activate_server = server.clone();
-        router.add(
-            "/tidb-pool/activate",
-            Arc::new(move |request| {
-                activate_controller.activate_http(request, activate_server.as_ref())
+        router.add_with_disconnect(
+            format!("{prefix}activate"),
+            Arc::new(move |request, peer_closed| {
+                activate_controller.activate_http(request, activate_server.as_ref(), peer_closed)
             }),
         );
 
         let exit_controller = self.clone();
         let exit_server = server.clone();
         router.add(
-            "/tidb-pool/exit",
+            format!("{prefix}exit"),
             Arc::new(move |request| exit_controller.exit_http(request, exit_server.as_ref())),
         );
 
         let check_controller = self.clone();
         let check_server = server.clone();
         router.add(
-            "/tidb-pool/checkconn",
+            format!("{prefix}checkconn"),
             Arc::new(move |request| {
                 check_controller.check_connection_http(request, check_server.as_ref())
             }),
@@ -572,22 +630,31 @@ impl LoadKeyspaceController {
         &self,
         request: &Request,
         server: Option<&Arc<dyn StandbyShutdownServer>>,
-    ) -> Response {
+        peer_closed: Option<&mut dyn FnMut() -> bool>,
+    ) -> Option<Response> {
         let activation = match parse_activation_request(&request.body) {
             Ok(request) => request,
-            Err(_) => return Response::new(400, Vec::new()),
+            Err(_) => return Some(Response::new(400, Vec::new())),
         };
         if self.state() != State::Standby && server.is_some_and(|server| !server.health()) {
-            return Response::text(503, "server is going to shutdown");
+            return Some(Response::text(503, "server is going to shutdown"));
         }
-        match self.activate(activation) {
-            Ok(()) => match self.wait_server_started() {
-                Ok(()) => self.status_http_response(),
-                Err(error) if error.contains("timeout") => Response::text(408, error),
-                Err(error) => Response::text(500, error),
-            },
-            Err(error) if error.contains("shutdown") => Response::text(503, error),
-            Err(error) => Response::text(412, error),
+        if let Err(error) = self.activate(activation) {
+            let status = if error.contains("shutdown") { 503 } else { 412 };
+            return Some(Response::text(status, error));
+        }
+        match self.wait_server_started(peer_closed) {
+            ActivationWait::Completed(Ok(())) => Some(self.status_http_response()),
+            ActivationWait::Completed(Err(error)) => Some(Response::text(500, error)),
+            ActivationWait::TimedOut => {
+                let response = Response::text(408, ACTIVATION_TIMEOUT_ERROR);
+                self.abort_activation(ACTIVATION_TIMEOUT_ERROR);
+                Some(response)
+            }
+            ActivationWait::Disconnected => {
+                self.abort_activation(ACTIVATION_DISCONNECT_ERROR);
+                None
+            }
         }
     }
 
@@ -731,21 +798,15 @@ impl StandbyController for LoadKeyspaceController {
 
     /// 写入 Server 启动结果并唤醒等待激活的 HTTP 请求（仅一次）。
     fn end_standby(&self, result: Result<(), String>) {
-        // 已结束过则忽略后续调用。
-        if self.inner.end_once.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.inner
-            .state
-            .lock()
-            .expect("standby state lock poisoned")
-            .server_start_result = Some(result);
-        self.inner.server_started.notify_all();
+        self.complete_activation(result);
     }
 
     /// 返回路径前缀与路由表。
     fn handler(&self, server: Arc<dyn StandbyShutdownServer>) -> Option<(String, Router)> {
-        Some((HTTP_PATH_PREFIX.into(), self.handler(Some(server))))
+        Some((
+            HTTP_PATH_PREFIX.into(),
+            self.build_handler(Some(server), "/"),
+        ))
     }
 
     /// 连接活跃回调：刷新 last_active。
