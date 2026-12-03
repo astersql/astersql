@@ -252,6 +252,10 @@ pub trait RegionMetadataTransport: Send + Sync + 'static {
             .map(|location| vec![location])
     }
 
+    fn compute_stores(&self) -> BatchResult<Vec<RegionStore>> {
+        Ok(Vec::new())
+    }
+
     fn invalidate_region(&self, region: RegionVerId);
     fn is_store_alive(&self, address: &str, ttl: Duration) -> bool;
 }
@@ -526,7 +530,7 @@ impl RegionCacheBackend for NetworkBackend {
     }
 
     fn compute_stores(&self) -> BatchResult<Vec<RegionStore>> {
-        Ok(Vec::new())
+        self.metadata.compute_stores()
     }
 
     fn fetch_topology(&self) -> BatchResult<Vec<String>> {
@@ -829,7 +833,7 @@ impl RegionCacheBackend for NetworkRegionBackend {
     }
 
     fn compute_stores(&self) -> BatchResult<Vec<RegionStore>> {
-        Ok(Vec::new())
+        self.metadata.compute_stores()
     }
 
     fn fetch_topology(&self) -> BatchResult<Vec<String>> {
@@ -1195,7 +1199,7 @@ impl GrpcRegionMetadataTransport {
                             let mut request = keyspacepb::LoadKeyspaceRequest::new();
                             request.set_header(pd_header(cluster_id));
                             request.set_name(keyspace_name.to_owned());
-                            let mut keyspace_id = None;
+                            let mut keyspace_meta = None;
                             let mut keyspace_error = None;
                             for keyspace_client in keyspace_clients {
                                 match keyspace_client.load_keyspace_opt(
@@ -1205,7 +1209,7 @@ impl GrpcRegionMetadataTransport {
                                     Ok(mut response) => {
                                         check_pd_header(response.get_header())?;
                                         if response.has_keyspace() {
-                                            keyspace_id = Some(response.take_keyspace().get_id());
+                                            keyspace_meta = Some(response.take_keyspace());
                                             break;
                                         }
                                         keyspace_error =
@@ -1214,14 +1218,20 @@ impl GrpcRegionMetadataTransport {
                                     Err(error) => keyspace_error = Some(error.to_string()),
                                 }
                             }
-                            Arc::new(KeyCodec::v2(
-                                keyspace_name.to_owned(),
-                                keyspace_id.ok_or_else(|| {
-                                    BatchError::Transport(keyspace_error.unwrap_or_else(|| {
-                                        format!("keyspace {keyspace_name} was not found")
-                                    }))
-                                })?,
-                            )?)
+                            let meta = keyspace_meta.ok_or_else(|| {
+                                BatchError::Transport(keyspace_error.unwrap_or_else(|| {
+                                    format!("keyspace {keyspace_name} was not found")
+                                }))
+                            })?;
+                            let state = meta.get_state();
+                            if state != keyspacepb::KeyspaceState::Enabled {
+                                let state = format!("{state:?}").to_ascii_uppercase();
+                                return Err(BatchError::Transport(format!(
+                                    "keyspace {:?} is not enabled (state={state})",
+                                    meta.get_name()
+                                )));
+                            }
+                            Arc::new(KeyCodec::v2(meta.get_name().to_owned(), meta.get_id())?)
                         };
                         return Ok(Self {
                             clients,
@@ -1334,6 +1344,35 @@ impl GrpcRegionMetadataTransport {
 }
 
 impl RegionMetadataTransport for GrpcRegionMetadataTransport {
+    fn compute_stores(&self) -> BatchResult<Vec<RegionStore>> {
+        let mut request = pdpb::GetAllStoresRequest::new();
+        request.set_header(pd_header(self.cluster_id));
+        let mut last_error = None;
+        for client in &self.clients {
+            match client.get_all_stores_opt(&request, CallOption::default().timeout(self.timeout)) {
+                Ok(mut response) => {
+                    check_pd_header(response.get_header())?;
+                    return Ok(response
+                        .take_stores()
+                        .into_iter()
+                        .filter(|store| {
+                            store.get_state() == metapb::StoreState::Up
+                                && store.get_labels().iter().any(|label| {
+                                    label.get_key() == "engine"
+                                        && label.get_value() == "tiflash_compute"
+                                })
+                                && store_serves_keyspace(store, &self.codec.keyspace_name)
+                        })
+                        .map(pb_store)
+                        .collect());
+                }
+                Err(error) => last_error = Some(transport_error(error)),
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| BatchError::Transport("PD GetAllStores failed".to_owned())))
+    }
+
     fn batch_locate_key_ranges(
         &self,
         ranges: &[KeyRange],
@@ -1502,6 +1541,15 @@ fn pb_peer(peer: &metapb::Peer) -> Peer {
         id: peer.get_id(),
         store_id: peer.get_store_id(),
     }
+}
+
+fn store_serves_keyspace(store: &metapb::Store, keyspace: &str) -> bool {
+    keyspace.is_empty()
+        || store
+            .get_labels()
+            .iter()
+            .find(|label| label.get_key() == "keyspace")
+            .is_none_or(|label| label.get_value().is_empty() || label.get_value() == keyspace)
 }
 
 fn pb_store(store: metapb::Store) -> RegionStore {

@@ -8,7 +8,7 @@
 
 - `NetworkPdKeyspaceClient` 提供一个可独立复用的 PD keyspace 查询客户端：先通过 `GetMembers` 探测非零 cluster ID，再向所有给定端点尝试 `LoadKeyspace`，并将 PD header 错误分类为 `NotBootstrapped`、`KeyspaceNotExist` 或 `Unexpected`。
 - `NetworkBackend` 组合可注入的 `RegionMetadataTransport`、`StandardCoprocessorTransport` 和 `TransactionLockResolver`，同时实现 `RegionCacheBackend` 与 `StoreBackend`。它在每次 Coprocessor 发送前按 Region ID 重新定位真实地址和 peer，维护关闭状态，并在 Region 错误或 transport 错误后通知元数据边界失效路由。
-- `GrpcRegionMetadataTransport` 把内部 key range 转为 PD 的 memcomparable Region key，实现 `ScanRegions`、`GetRegion`、`GetPrevRegion`、`GetRegionById` 和 `GetStore`，并把 leader、epoch、bucket 和 Store label 组装成 `KeyLocation`。
+- `GrpcRegionMetadataTransport` 把内部 key range 转为 PD 的 memcomparable Region key，实现 `ScanRegions`、`GetRegion`、`GetPrevRegion`、`GetRegionById` 和 `GetStore`，并把 leader、epoch、bucket 和 Store label 组装成 `KeyLocation`。存算分离任务通过同一 transport 的 `GetAllStores` 查询 TiFlash 计算节点。
 - `KeyCodec` 处理 API V1 的原始逻辑键和 API V2 的 `x + 24-bit keyspace id` 前缀；Region 查询再外层使用 8 字节分组的 memcomparable 编码。它也对响应 range、bucket 边界和锁中的 key/primary/secondaries 做逆向解码。
 - `GrpcStandardCoprocessorTransport` 按 TiKV 地址缓存 `TikvClient`，构建完整 `kvrpcpb::Context` 和 `coprocessorpb::Request`，发送 RPC，并由 `pb_response` 提取数据、Region/lock/other error、paging range、batch child 结果、扫描量、读字节、CPU 和 read-pool 统计。
 
@@ -23,8 +23,8 @@
 
 ## 执行流程
 
-1. 连接时，`NetworkBackend::connect` 创建两线程 grpcio `Environment`，`ChannelFactory::new` 可选读取 TLS 文件，`GrpcRegionMetadataTransport::connect` 遍历 PD 端点执行 `GetMembers`。如指定 keyspace，它继续 `LoadKeyspace` 并构建 V2 `KeyCodec`；否则使用 V1 codec。然后共享 channel factory 和 codec 创建 gRPC Coprocessor transport。
-2. 任务构建时，上层 `Store`/`RegionCache` 通过 `RegionCacheBackend` 调用 metadata transport。单键、结束键、Region ID 和批量 range 分别转为 PD RPC；`GrpcRegionMetadataTransport::location` 验证 leader，补查 Store，解码 Region/bucket 边界，返回 `KeyLocation`。
+1. 连接时，`NetworkBackend::connect` 创建两线程 grpcio `Environment`，`ChannelFactory::new` 可选读取 TLS 文件，`GrpcRegionMetadataTransport::connect` 遍历 PD 端点执行 `GetMembers`。如指定 keyspace，它继续 `LoadKeyspace`，校验状态为 Enabled，并用 PD 返回的名称和 ID 构建 V2 `KeyCodec`。API V1 使用空 keyspace 名称。然后共享 channel factory 和 codec 创建 gRPC Coprocessor transport。
+2. 任务构建时，上层 `Store`/`RegionCache` 通过 `RegionCacheBackend` 调用 metadata transport。单键、结束键、Region ID 和批量 range 分别转为 PD RPC；`GrpcRegionMetadataTransport::location` 验证 leader，补查 Store，解码 Region/bucket 边界，返回 `KeyLocation`。计算节点查询只选取状态为 Up 的 `engine=tiflash_compute` 节点。API V2 使用连接时记录的 PD 名称匹配 `keyspace` 标签，空标签值或缺少标签的节点供所有 keyspace 共享。API V1 接受所有 Up 的计算节点。
 3. unary 发送时，`StoreBackend::send_coprocessor` 先由 `located_request` 按 task Region ID 定位。如 task 的 epoch 与 PD 结果不同，它先通知旧 Region 失效；缺少 Store 地址则返回 `MissingRegion`。每次真实尝试都按 store ID 获取 `attempt_limiter` permit，记录 `ReadStats`，并在调用结束时释放 permit。
 4. 无显式 `client_read_timeout` 时使用 60 秒默认超时。有显式超时时，`read_replicas` 使 leader 优先排序，按副本逐一尝试；只有识别为 `deadline exceeded` 的错误会继续下一副本，全部超时后回到初始 leader 使用 60 秒。串行 store-batch 请求的 wire timeout 为基础值乘以 `tasks.len() + 1`，使整个串行批次有足够时间。
 5. `GrpcStandardCoprocessorTransport::protobuf_request` 写入 Region/epoch/peer、优先级、隔离级别、replica/stale/retry 标志、执行上限、bucket version、resource group、lock hints、keyspace 上下文、DAG/Analyze/Checksum 类型、paging 和 store-batch child。它在地址缓存中取 `TikvClient` 后发送 `coprocessor`、`coprocessor_stream` 或 `batch_coprocessor`。三条路径的 `call_options` 统一设置超时，并为 API V2 codec 添加十进制 `tikv-keyspace-id` gRPC 请求头。默认 keyspace 的值是 `0`，API V1 省略请求头。清理连接缓存后，重连仍使用同一个 codec。
@@ -55,7 +55,8 @@
 - `KeyCodec::v2` 拒绝超过 24 bit 的 keyspace ID。解码会拒绝 keyspace 之外的 Region/range/lock key；`mem_decode` 检查不完整分组、非零 padding 和结束组后多余字节。错误的锁 protobuf 被标记为 `OtherResponse`。
 - `send_coprocessor` 对 Region error 保留协议响应供上层决定重试，同时失效旧 Region；transport 错误也失效 Region。只有 deadline-exceeded 类错误触发显式 read-timeout 副本轮询，其他结果立即停止。
 - `send_request` 在发送前和每个 batch response 后检查 `CancellationToken`；它把 payload 解析为 protobuf `BatchRequest`。`StandardCoprocessorTransport::send_batch` 的默认实现是明确的“unavailable”错误，而非伪成功。
-- 当前标准 DAG backend 明确不提供 MPP：`dispatch_mpp`、`cancel_mpp`、`establish_mpp` 都返回 `OtherResponse`。`NetworkBackend` 自身的 TiFlash/compute/topology/TiDB address 查询返回空；`NetworkRegionBackend::tiflash_rpc_context` 仅能从 PD peers 中挑选 `engine=tiflash` 的 Store，其他 TiFlash 列表功能仍为空。`check_visibility` 目前也是 `Ok(())` 门面，不能解读为真正的 GC SafePoint 验证。
+- PD 返回未启用的 keyspace 时，连接初始化返回包含 PD 名称和状态的错误。计算节点查询沿用相同的 PD header 校验和端点回退机制。
+- `dispatch_mpp`、`cancel_mpp`、`establish_mpp` 返回 `OtherResponse`。`NetworkRegionBackend::tiflash_rpc_context` 从 PD peers 中挑选 `engine=tiflash` 的 Store。`check_visibility` 目前返回 `Ok(())`。
 
 ## 并发与资源生命周期
 
@@ -73,6 +74,8 @@ grpcio server stream 在同步 API 上用 `block_on(StreamExt::next)` 拉取；�
 本文件没有同名 Go 文件；它把 Go `pkg/store/copr/coprocessor.go` 依赖的 client-go 能力拆成 Rust 可注入边界。Go 的 request context 由 client-go 组装，Rust 在 `protobuf_request` 中显式镜像 priority、isolation、replica/stale read、resource group、lock hints、paging 和 store-batch 字段。
 
 TiDB 提交 `644e2d5521a10cd8a1715d7d4c49dd0fa3bfd0b4` 引入的 client-go gRPC keyspace 元数据由本 transport 的 `call_options` 应用于现有协处理器 RPC。TiKV 可在解码 protobuf 请求之前读取租户 ID。
+
+TiDB 提交 `39d969211969c5e3f239512cd2ce3e6db2f840d2` 引入的 client-go 升级在构造时校验 keyspace 状态，并按 PD 返回的名称限制 TiFlash 计算节点发现。Rust 每次枚举重新读取 PD，复用上层 `RegionCache` 到网络 backend 的入口。
 
 Go `copIteratorWorker.handleLockErr` 对 `shared_lock_infos` 展开为多个 `txnlock.Lock`，然后用 `ResolveLocksWithOpts` 一次解析；Rust `NetworkBackend::resolve_lock` 保持这一语义，且 `TransactionLock` 保留 Go resolver 需要的完整字段。
 
