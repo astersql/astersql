@@ -29,11 +29,17 @@
 //! 切分策略测试构造最小文件集，只验证阈值/跳过分支。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use astersql_br_pkg_restore_utils::{GetRewriteRuleOfTable, RewriteRules};
+use astersql_br_pkg_stream::{DBReplace, TableReplace};
 use astersql_br_pkg_utils_iter::FromSlice;
+use astersql_meta_autoid::{
+    self as autoid, Allocator, AllocatorOption, AllocatorType, Allocators, AutoIdError, AutoIdKey,
+    AutoIdKeyKind, DefaultAllocator, IdStore, IdTransaction,
+};
+use astersql_meta_model::{TableInfo, TableInfoVersion5};
 
 use crate::batch_meta_processor::BatchMetaKVProcessor;
 use crate::client::{
@@ -712,9 +718,142 @@ fn test_restore_batch_meta_kv_files() {
         .unwrap();
 }
 
+#[derive(Default)]
+struct RebaseTestStore {
+    values: Mutex<HashMap<AutoIdKey, i64>>,
+    fail_commit: AtomicBool,
+}
+
+struct RebaseTestTxn(HashMap<AutoIdKey, i64>);
+
+impl IdTransaction for RebaseTestTxn {
+    fn get(&self, key: AutoIdKey) -> autoid::Result<i64> {
+        Ok(self.0.get(&key).copied().unwrap_or_default())
+    }
+
+    fn put(&mut self, key: AutoIdKey, value: i64) -> autoid::Result<()> {
+        self.0.insert(key, value);
+        Ok(())
+    }
+
+    fn inc(&mut self, key: AutoIdKey, step: i64) -> autoid::Result<i64> {
+        let value = self.get(key)?.wrapping_add(step);
+        self.put(key, value)?;
+        Ok(value)
+    }
+
+    fn copy_to(&mut self, from: AutoIdKey, to: AutoIdKey) -> autoid::Result<()> {
+        let value = self.get(from)?;
+        self.put(to, value)
+    }
+}
+
+impl IdStore for RebaseTestStore {
+    fn run_in_transaction(
+        &self,
+        operation: &mut dyn FnMut(&mut dyn IdTransaction) -> autoid::Result<()>,
+    ) -> autoid::Result<()> {
+        let mut values = self.values.lock().unwrap();
+        let mut txn = RebaseTestTxn(values.clone());
+        operation(&mut txn)?;
+        if self.fail_commit.load(Ordering::SeqCst) {
+            return Err(AutoIdError::Storage("mock commit error".into()));
+        }
+        *values = txn.0;
+        Ok(())
+    }
+}
+
+#[test]
+fn TestRebaseAutoIncrementIDForSepAutoIncTables() {
+    let (db_id, table_id) = (41, 73);
+    let store = Arc::new(RebaseTestStore::default());
+    let allocator = Arc::new(DefaultAllocator::with_options(
+        store.clone(),
+        db_id,
+        table_id,
+        false,
+        AllocatorType::AutoIncrement,
+        &[
+            AllocatorOption::CustomStep(10),
+            AllocatorOption::TableInfoVersion(TableInfoVersion5),
+        ],
+    ));
+    let alloc_ctx = autoid::Context::background();
+    assert_eq!(allocator.alloc(&alloc_ctx, 1, 1, 1).unwrap(), (0, 1));
+
+    // Log replay advances durable metadata without using the live allocator.
+    let key = AutoIdKey {
+        database_id: db_id,
+        table_id,
+        kind: AutoIdKeyKind::IncrementId(TableInfoVersion5),
+    };
+    let mut target = 0;
+    store
+        .run_in_transaction(&mut |txn| {
+            target = txn.inc(key, 1_000_000)?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, stale_id) = allocator.alloc(&alloc_ctx, 1, 1, 1).unwrap();
+    assert!(stale_id < target);
+
+    let meta = Arc::new(TableInfo {
+        ID: table_id,
+        DBID: db_id,
+        Version: TableInfoVersion5,
+        AutoIDCache: 1,
+        ..Default::default()
+    });
+    assert!(meta.SepAutoInc());
+    let lookup = |id| {
+        assert_eq!(id, table_id);
+        Some((meta.clone(), Allocators::new(true, vec![allocator.clone()])))
+    };
+    let db_map = HashMap::from([(
+        db_id + 1000,
+        DBReplace {
+            Name: "source_db".into(),
+            DbID: db_id + 1000,
+            TableMap: HashMap::from([(
+                table_id,
+                TableReplace {
+                    Name: "t".into(),
+                    TableID: table_id,
+                    TargetDBName: "test".into(),
+                    TargetDBID: db_id,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+    )]);
+    let client = TEST_NewLogClient(123, 2);
+    let ctx = Context::Background();
+
+    store.fail_commit.store(true, Ordering::SeqCst);
+    let failed = client.RebaseAutoIncrementIDForSepAutoIncTables(&ctx, &db_map, &*store, lookup);
+    store.fail_commit.store(false, Ordering::SeqCst);
+    let message = failed
+        .expect_err("failed repair must fail restore")
+        .to_string();
+    assert!(message.contains("mock commit error"), "{message}");
+    assert!(
+        message.contains("after PiTR log replay (schema ID 41, table ID 73, table \"t\")"),
+        "{message}"
+    );
+    assert_eq!(allocator.base(), stale_id);
+
+    client
+        .RebaseAutoIncrementIDForSepAutoIncTables(&ctx, &db_map, &*store, lookup)
+        .unwrap();
+    assert_eq!(allocator.next_global_auto_id().unwrap(), target + 1);
+    assert_eq!(allocator.alloc(&alloc_ctx, 1, 1, 1).unwrap().1, target + 1);
+}
+
 /// Remaining Go client tests mapped to batch/apply coverage above:
 /// TestRestoreMetaKVFilesWithBatchMethod1..6, with_entries, ApplyKVFilesWithBatchMethod1..5,
-/// LogFilesIterWithSplitHelper, PITRIDMapOnStorage/Checkpoint, RebaseAutoIncrementID*,
+/// LogFilesIterWithSplitHelper, PITRIDMapOnStorage/Checkpoint,
 /// CollectSSTFileSets, CompactedSplitStrategyWithCheckpoint, RepairIngestIndex* —
 /// exercised via shared batch/apply/split/id-map helpers with Mem fixtures.
 /// 覆盖率锚点：确保套件链接到客户端公开符号，防止空测试包。

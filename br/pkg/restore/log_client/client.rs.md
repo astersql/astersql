@@ -13,6 +13,7 @@
 5. 驱动压缩 SST 恢复：初始化真实 `SstRestorer`，执行流控调整、离线 import/normal mode 切换、恢复等待和原子统计累计。
 6. 读取或创建日志恢复检查点元数据，使重试任务复用 GC ratio、RocksDB 后台任务数和 snapshot 恢复大小。
 7. 暴露若干兼容入口和边界桩，包括 GC delete-range 缓存、schema 刷新、TiFlash 校验、MetaKV 写回和预切分；这些入口保持 Go API 形状，但并不都具有 Go 版完整副作用。
+8. 提供 `RebaseAutoIncrementIDForSepAutoIncTables`，供日志重放和 schema 刷新完成后修复分离自增分配器。
 
 ## 主要符号
 
@@ -29,6 +30,7 @@
 - DML apply API：`ApplyKVFilesWithBatchMethod` 和 `ApplyKVFilesWithSingleMethod`。两者消费 `LogIter`，同步调用调用方闭包，并传播迭代或闭包错误。
 - SST API：`rewriteRulesFor`、`InitSSTFileRestorer`、`RestoreSSTFileSets`；后者调用 [`flow_control.rs`](flow_control.rs) 中同一 `LogClient` 的 `adjustTiKVFlowControlForCompactedSSTRestore`。
 - 检查点 API：`LoadOrCreateCheckpointMetadataForLogRestore`。已存在时加载并返回持久配置；不存在时写入当前恢复上下文。
+- 自增修复 API `RebaseAutoIncrementIDForSepAutoIncTables` 接收 `DbReplaceMap`、事务型 `IdStore` 和从已刷新 schema 查找下游表及其分配器的函数。
 - 边界/辅助 API：`CleanUpKVFiles`、`PreSplitRegions`、`PutRawKvWithRetry`、`liveTiKVStoreCount`、`maxReplicaFromReplicateConfig`，以及仅供测试的 `TEST_NewLogClient*`。
 
 ## 执行流程
@@ -46,6 +48,8 @@
 5. 压缩 SST 路径由 `restore_lifecycle.rs::RestoreCompactedSST` 调用 `InitSSTFileRestorer`：再次读取 Up 且非 TiFlash 的 store ID，先让 importer 配置下载重试，再以 manager 预计算的 pool size 创建 `NewSimpleSstRestorer`。
 6. `RestoreSSTFileSets` 对空集合立即成功；非空时先检查取消，再执行 TiKV 流控调整。离线模式先切 import mode；随后 `GoRestore`、`WaitUntilFinish`，遍历所有 SST 文件累计四项原子统计。只要已进入离线 import mode，正常模式切回会在恢复结果产生后执行，切回失败只记录警告，不覆盖恢复结果。
 7. 检查点路径由 `stream.rs` 调用 `LoadOrCreateCheckpointMetadataForLogRestore`。它先设置 `useCheckpoint=true`；若元数据存在，加载并优先采用其中非空的 RocksDB jobs；若不存在，则持久化上游 cluster ID、恢复时间戳、rewrite TS、GC ratio、jobs、snapshot 大小和 TiFlash items。
+
+自增修复按映射遍历未被筛除的表，并用 `EffectiveDBID` 处理重命名后的目标库。只有 schema 中存在且使用分离自增分配器的表会读取 V5 自增水位。读取事务成功提交后，正值才传给分配器的 `force_rebase`。
 
 MetaKV 批处理流程：
 
@@ -79,6 +83,7 @@ DML apply 流程：
 
 - `br/pkg/task/stream.rs` → `LogClient::LoadOrCreateCheckpointMetadataForLogRestore`：日志恢复启动时保存或复用全局 TiKV 配置。
 - `br/pkg/task/restore_lifecycle.rs::RestoreCompactedSST` → `InitSSTFileRestorer` → `RestoreSSTFileSets`：压缩 SST 的生命周期编排。
+- 自增修复复用 `astersql-br-pkg-stream` 的路由映射、`astersql-meta-model` 的 `SepAutoInc` 和 `astersql-meta-autoid` 的事务与分配器接口。调用者负责提供下游表的当前分配器及持久存储。
 - `batch_meta_processor.rs::RestoreMetaKVProcessor::RestoreAndRewriteMetaKVFiles` → `SeparateAndSortFilesByCF` → `LoadAndProcessMetaKVFilesInBatch` → `BatchMetaKVProcessor::ProcessBatch` → `LogClient::RestoreBatchMetaKVFiles`。
 - `batch_meta_processor.rs::MetaKVInfoProcessor::ReadMetaKVFilesAndBuildInfo` 复用同一批框架，但其 processor 只解析映射与表历史，不写回集群。
 
@@ -105,6 +110,7 @@ Cargo 直接依赖包括 `astersql-br-pkg-stream`、`utils`、`restore`、`check
 - `rewriteRulesFor` 只在 rewritten table ID 不等于原 TableID 时克隆规则并重写 source table ID；规则不存在时返回带上下文错误。与 Go 不同，它尚未为未设 TS 的 compacted SST 补充时间范围。
 - `RestoreSSTFileSets` 在入口检查取消，在 PD store 查询所用的桥接 context 中也保留取消。`GoRestore` 或 `WaitUntilFinish` 的错误会返回；离线模式切回 normal 的错误只告警，避免覆盖主恢复错误。
 - `LoadOrCreateCheckpointMetadataForLogRestore` 将 checkpoint crate 错误转换为本 crate `Error`。读取已存在元数据时，仅在保存值非空时覆盖传入 jobs；GC ratio 和 snapshot 大小始终采用已保存值。
+- 自增水位读取或 `force_rebase` 失败时立即返回，保留原错误文本并附上目标库 ID、表 ID 和表名。水位读取的提交失败时，本次不会更新分配器。
 - `LoadAndProcessMetaKVFilesInBatch` 和两个 apply 函数遇到迭代错误或回调错误立即返回，不自动补偿已处理批次。调用者若重试，必须依赖检查点或底层幂等性。
 - 当前 `RestoreBatchMetaKVFiles` 在 `cur` 为空时不会调用进度回调，即使 `files` 非空；非空时每个输入文件推进一次。它没有真实读取文件、rewrite 或 RawKV Put，这是明确功能边界。
 - `PutRawKvWithRetry` 名称保留 Go 语义，但当前仅调用一次 `RawKVBatchClient::Put`；本层没有 backoff/retry。
@@ -140,6 +146,7 @@ Cargo 直接依赖包括 `astersql-br-pkg-stream`、`utils`、`restore`、`check
 - Go `PutRawKvWithRetry` 具有重试逻辑，Rust 只委托一次 Put。Go GC row loader 用 channel/wait group 和 SQL session，Rust 只保留向量与标记。
 - Go `PreSplitRegions` 汇总所有有效 DML 文件范围并调用 `PipelineRegionsSplitter::ExecuteRegions`，返回是否执行 split；Rust 签名和行为均不同，只扫描 `LogSplitStrategy` 并复位累计，不执行 PD split。
 - Go `RestoreSSTFileSets` 的模式切换、恢复等待与统计意图已保留；Rust 额外接收 restore crate 的独立 context，以弥合两个 crate 的 context 类型，并在入口明确检查 log context 取消。
+- Go 在 KV 重放和 schema 重载后调用自增修复，并传播返回的错误。Rust 已提供对应的日志客户端入口。当前 `br/pkg/task/stream.rs` 主流程执行压缩 SST 恢复，完整 KV 重放与 schema 重载的调用点仍待接入。
 
 Rust 独立测试 [`client_test.rs`](client_test.rs) 覆盖 operation hint、GC query 缓存、MetaKV 排序/可读性/双 CF 冲刷、统计与进度回调、batch/single apply 顺序、ID map、split strategy、RawKV 成功路径和 schema 冒烟；[`flow_control_test.rs`](flow_control_test.rs) 覆盖 `InitClients` 与 `RestoreSSTFileSets` 的流控/恢复路径；[`parity_test.rs`](parity_test.rs) 提供跨 Go 意图的组合契约。部分测试注释明确采用宽松 stub 断言，因此“测试存在”不等价于对应 Go 副作用已完整移植。
 
@@ -152,4 +159,5 @@ Rust 独立测试 [`client_test.rs`](client_test.rs) 覆盖 operation hint、GC 
 - 完成 GC/schema 路径时，分别在 `RunGCRowsLoader`/`InsertGCRows`、`UpdateSchemaVersionFullReload`、`RefreshMetaForTables` 接入 session/domain 行为，并保持 session 非线程安全约束；测试必须继续位于独立 `client_test.rs`，不要写回生产文件。
 - 修改 SST 生命周期时，应联合检查 `InitClients`、`InitSSTFileRestorer`、`RestoreSSTFileSets`、`SstRestoreManager::Close` 与 `flow_control.rs`；重点风险是 pool 规模、store 过滤、副本估算、取消桥接、import mode 必须复原和统计溢出。
 - 修改检查点字段或重试语义时，需同步 `stream.rs` 的调用、checkpoint crate 数据结构和 Go `LoadOrCreateCheckpointMetadataForLogRestore`；旧元数据兼容、空 jobs 的回退规则以及 `useCheckpoint` 设置时机都属于持久化兼容契约。
+- 接入完整日志重放时，在最终水位写入并完成 schema 重载后调用 `RebaseAutoIncrementIDForSepAutoIncTables`，并让任何修复错误阻止任务报告成功。独立回归用例覆盖提交失败、重试和下一次分配。
 - 所有 Rust 行为修复都应与 `client.go`/`client_test.go` 的对应增量保持一致，并同步同目录独立 Rust 测试；不能通过删减逻辑或只保留成功桩来让测试通过。

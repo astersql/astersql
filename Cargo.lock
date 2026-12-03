@@ -1398,6 +1398,8 @@ dependencies = [
  "astersql-br-pkg-utils",
  "astersql-br-pkg-utils-iter",
  "astersql-errors",
+ "astersql-meta-autoid",
+ "astersql-meta-model",
  "hex 0.4.3",
  "serde",
  "serde_json",

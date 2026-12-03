@@ -23,6 +23,8 @@ astersql-br-pkg-restore-split = { package = "astersql-br-pkg-restore-split", pat
 astersql-br-pkg-restore-utils = { package = "astersql-br-pkg-restore-utils", path = "../utils" }
 astersql-br-pkg-utils-iter = { package = "astersql-br-pkg-utils-iter", path = "../../utils/iter" }
 astersql-errors = { package = "astersql-errors", path = "../../../../pkg/errors" }
+astersql-meta-autoid = { path = "../../../../pkg/meta/autoid" }
+astersql-meta-model = { path = "../../../../pkg/meta/model" }
 hex = "0.4"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

@@ -36,7 +36,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use astersql_br_pkg_restore_utils::RewriteRules;
+use astersql_br_pkg_stream::DBReplace;
 use astersql_br_pkg_utils_iter::{CollectAll, TryNextor};
+use astersql_meta_autoid::{AllocatorType, Allocators, AutoIdKey, AutoIdKeyKind, IdStore};
+use astersql_meta_model::{TableInfo, TableInfoVersion5};
 
 use crate::batch_meta_processor::BatchMetaKVProcessor;
 use crate::compacted_file_strategy::NewCompactedFileSplitStrategy;
@@ -499,6 +502,76 @@ impl LogClient {
         _schemasReplace: &SchemasReplace,
     ) -> Result<()> {
         log::Info("RefreshMetaForTables");
+        Ok(())
+    }
+
+    /// Refresh separated auto-increment allocators after log replay and schema reload.
+    /// `table_by_id` resolves downstream tables and their live allocators in the reloaded schema.
+    pub fn RebaseAutoIncrementIDForSepAutoIncTables(
+        &self,
+        ctx: &Context,
+        db_replace_map: &HashMap<i64, DBReplace>,
+        store: &dyn IdStore,
+        table_by_id: impl Fn(i64) -> Option<(Arc<TableInfo>, Allocators)>,
+    ) -> Result<()> {
+        for db in db_replace_map.values().filter(|db| !db.FilteredOut) {
+            for table in db.TableMap.values().filter(|table| !table.FilteredOut) {
+                let db_id = table.EffectiveDBID(db);
+                let table_id = table.TableID;
+                Self::rebase_auto_increment_id_for_table(ctx, store, &table_by_id, db_id, table_id)
+                    .map_err(|error| {
+                        Error::Annotate(
+                            error,
+                            format!(
+                                "failed to rebase auto-increment allocator after PiTR log replay (schema ID {db_id}, table ID {table_id}, table {:?})",
+                                table.Name,
+                            ),
+                        )
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rebase_auto_increment_id_for_table(
+        ctx: &Context,
+        store: &dyn IdStore,
+        table_by_id: &impl Fn(i64) -> Option<(Arc<TableInfo>, Allocators)>,
+        db_id: i64,
+        table_id: i64,
+    ) -> Result<()> {
+        let Some((_, allocators)) = table_by_id(table_id).filter(|(meta, _)| meta.SepAutoInc())
+        else {
+            return Ok(());
+        };
+        let Some(allocator) = allocators.get(AllocatorType::AutoIncrement) else {
+            return Ok(());
+        };
+        if let Some(error) = ctx.Err() {
+            return Err(error);
+        }
+        let key = AutoIdKey {
+            database_id: db_id,
+            table_id,
+            kind: AutoIdKeyKind::IncrementId(TableInfoVersion5),
+        };
+        // Read the durable counter without consulting the allocator's stale cache.
+        let mut persisted = 0;
+        store
+            .run_in_transaction(&mut |txn| {
+                persisted = txn.get(key)?;
+                Ok(())
+            })
+            .map_err(|error| Error::new(error.to_string()))?;
+        if persisted <= 0 {
+            return Ok(());
+        }
+        allocator
+            .force_rebase(persisted)
+            .map_err(|error| Error::new(error.to_string()))?;
+        log::Info(&format!(
+            "rebased auto-increment allocator after PiTR log replay (schema ID {db_id}, table ID {table_id}, persisted base {persisted})"
+        ));
         Ok(())
     }
 
