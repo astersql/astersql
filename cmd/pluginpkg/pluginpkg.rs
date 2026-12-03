@@ -30,7 +30,7 @@
 //! - 输出 JSON 时会显式重写缩进前缀，目的是复现 Go `SetIndent(" ", "\t")` 的文本形式。
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde::Serialize;
@@ -531,12 +531,33 @@ pub fn build_go_flags(
     (output_file, flags)
 }
 
-fn build_plugin(runner: &dyn Runner, pkg_dir: &str, flags: &[String]) -> Result<()> {
+fn build_plugin(
+    runner: &dyn Runner,
+    pkg_dir: &str,
+    flags: &[String],
+    log: &mut dyn Write,
+) -> Result<()> {
     let work_dir = tempfile::Builder::new()
         .prefix("tidb-plugin-work-")
         .tempdir()?;
-    let env = plugin_build_env(runner, pkg_dir, &work_dir.path().join("go.work"))?;
-    runner.run("go", flags, pkg_dir, &env)
+    let result = plugin_build_env(runner, pkg_dir, &work_dir.path().join("go.work"))
+        .and_then(|env| runner.run("go", flags, pkg_dir, &env));
+
+    // Go's RemoveAll also accepts a workspace path that disappeared or became a file.
+    let work_path = work_dir.path().to_path_buf();
+    let cleanup = work_dir.close().or_else(|err| match err.kind() {
+        io::ErrorKind::NotADirectory => std::fs::remove_file(work_path),
+        _ => Err(err),
+    });
+    if let Err(err) = cleanup
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        log_printf(
+            log,
+            format_args!("remove temporary plugin workspace failure: {err}\n"),
+        );
+    }
+    result
 }
 
 fn plugin_build_env(runner: &dyn Runner, pkg_dir: &str, work_file: &Path) -> Result<Vec<String>> {
@@ -754,7 +775,7 @@ pub fn run_with(
         fs,
     );
 
-    if let Err(err) = build_plugin(runner, &flags.pkg_dir, &go_flags) {
+    if let Err(err) = build_plugin(runner, &flags.pkg_dir, &go_flags, log) {
         log_printf(
             log,
             format_args!("compile plugin source code failure, {err:?}\n"),

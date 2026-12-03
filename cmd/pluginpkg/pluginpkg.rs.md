@@ -23,7 +23,7 @@
 - `assert_manifest_string`：从动态 manifest 中取字符串；缺失或类型不对时以仿 Go interface type assertion 的消息 panic。
 - `write_generated_source` 与 `persist_partial_source`：分别写入完整生成物，以及模板失败前尽力保留部分生成物。
 - `pub fn build_go_flags(...) -> (String, Vec<String>)`：纯参数组装边界，返回 `.so` 路径与完整 `go build` argv。
-- `build_plugin` 创建独立临时目录，将 `plugin_build_env` 返回的环境传给 `go build`，并在返回时清理临时目录。
+- `build_plugin` 创建独立临时目录，将 `plugin_build_env` 返回的环境传给 `go build`，并在返回前检查目录清理结果。
 - `plugin_build_env` 探测 `GOWORK`、`GOMOD` 和 TiDB 模块目录，按需初始化临时 workspace。
 - `pub fn run_with(...)`：打包管线的核心编排器，所有外部副作经 `Fs`/`Runner`/`Clock`/`Write` 注入。
 - `pub fn encode_manifest_json(...) -> io::Result<()>`：以稳定键序编码 manifest，处理 Go 默认 HTML 转义、`SetIndent(" ", "\t")` 形式和 `Encode` 尾换行。
@@ -41,8 +41,9 @@
 8. 未启用 workspace 时读取 `go env GOMOD`，并通过 `go list -m -f '{{.Dir}}' github.com/pingcap/tidb` 定位 TiDB。若查询成功但目录为空，先下载 TiDB 模块，再查询一次。
 9. `go work init` 将插件模块和 TiDB 模块都加入临时 workspace。同一模块目录只传一次。TiDB 作为 workspace 主模块时，其 `go.mod` 中的 `replace` 会参与插件构建。
 10. `Runner::run` 使用相同环境执行 `go build [-pgo=...] -tags=codes[,nextgen] -buildmode=plugin -o <out>/<name>-<version>.so <pkg_dir>`。
-11. 编译成功后，标准输出先打印成功提示，后由 `encode_manifest_json` 打印 manifest。JSON 编码失败只记录日志，不把已成功的插件构建改判为失败。
-12. 最后尝试删除 `.gen.go`；删除失败只记录人工清理提示。
+11. workspace 初始化或编译结束后，`build_plugin` 清理临时工作区。清理失败时写入命令日志，随后返回原始的初始化或编译结果。
+12. 编译成功后，标准输出先打印成功提示，后由 `encode_manifest_json` 打印 manifest。JSON 编码失败只记录日志，不把已成功的插件构建改判为失败。
+13. 最后尝试删除 `.gen.go`；删除失败只记录人工清理提示。
 
 ## 数据与状态
 
@@ -64,7 +65,7 @@
 - `Fs::{abs,join,base,read_to_string,write,remove}`：路径、manifest 读取、临时文件写入与清理。生产实现是 `stubs.rs::OsFs`。
 - `Clock::now_string`：产生 `buildTime`；生产实现是 `SystemClock`，测试用 `FixedClock`。
 - `Runner::output` 捕获 Go 探测命令的 stdout 并继承 stderr。`Runner::run` 将编译器的 stdout 和 stderr 传到调用进程。两个入口都通过 `ProdRunner` 继承并覆盖子进程环境，测试使用 `ScriptedRunner` 记录调用。
-- `tempfile::Builder` 分配唯一临时目录并负责清理。
+- `tempfile::Builder` 分配唯一临时目录，`TempDir::close` 返回显式清理结果。工作区已被移除时视为清理成功，替代工作区目录的普通文件也会被删除。
 - `serde_json::Serializer`：生成最终 manifest JSON；`BTreeMap` 先稳定键序，再重写缩进和 HTML 字符。
 - Go 工具链在运行时提供 workspace 探测、模块下载、workspace 初始化及插件编译。
 
@@ -76,7 +77,7 @@
 
 第二类是故意对齐 Go 非受控 panic 的动态类型错误：`name` 或 `version` 不是字符串时，`assert_manifest_string` 模拟 `manifest[...].(string)` 的 interface conversion panic，不会改写为名称不匹配等受控日志。
 
-第三类是非致命收尾错误：manifest JSON 编码失败和成功路径的临时文件删除失败只记录日志。此时插件构建已经成功，不再回滚 `.so`。
+第三类是非致命收尾错误。临时工作区清理失败时记录 `remove temporary plugin workspace failure` 和底层错误信息，保留构建的返回状态。manifest JSON 编码失败和成功路径的 `.gen.go` 删除失败也只记录日志，保留已成功生成的 `.so`。
 
 模板边界必须特别注意：它不是完整 Go `text/template` 实现。未支持的 action、未闭合 action/控制块、对字符串等不可迭代值执行 `range`、以及 range 项不能提供字段都会返回错误。range 内的 `.` 只绑定当前项，缺失字段产生 `<no value>` 而不回退到根 manifest。
 
@@ -98,7 +99,7 @@ Rust 版与 Go 版的实现形式差异主要是：
 - Go 的 `defer os.Remove` 是语言机制；Rust 显式在成功末尾删除，故意不用无条件 RAII 清理。
 - Go map 的 JSON 键序不是本文件依赖的合同；Rust `encode_manifest_json` 为测试可重复性先用 `BTreeMap` 排序，同时仿真 Go HTML 转义、缩进和尾换行。
 
-workspace 构建流程对应 Go 的 `buildPlugin` 和 `pluginBuildEnv`。独立的 `pluginpkg_test.rs` 使用 Go 编译并加载插件，复现了 Go `TestBuildPluginWithTiDBReplacements` 的 classic、nextgen 和已有 workspace 场景。`parity_test.rs` 继续检查打包入口、构建参数和生成文件生命周期。
+workspace 构建流程对应 Go 的 `buildPlugin` 和 `pluginBuildEnv`。提交 `ca7913d61159ca2f74c1762e0175dfecfdb15569` 为 `os.RemoveAll` 增加失败日志，Rust 由 `build_plugin` 在返回原始结果前记录。独立的 `pluginpkg_test.rs` 验证工作区清理和日志，并使用 Go 编译、加载插件，复现了 Go `TestBuildPluginWithTiDBReplacements` 的 classic、nextgen 和已有 workspace 场景。`parity_test.rs` 继续检查打包入口、构建参数和生成文件生命周期。
 
 ## 扩展指南
 

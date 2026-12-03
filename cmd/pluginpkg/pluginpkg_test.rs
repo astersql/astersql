@@ -190,6 +190,180 @@ fn non_string_manifest_name_panics_instead_of_using_controlled_exit() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod workspace_cleanup {
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::stubs::{Error, Result, Runner};
+
+    #[derive(Clone, Copy)]
+    enum Workspace {
+        Normal,
+        Missing,
+        ReplacedWithFile,
+        ReadOnly,
+    }
+
+    struct CleanupRunner {
+        workspace: Workspace,
+        failed_command: Option<&'static str>,
+        path: RefCell<Option<PathBuf>>,
+        permission_denied: Cell<bool>,
+        build_called: Cell<bool>,
+    }
+
+    impl Runner for CleanupRunner {
+        fn output(&self, _: &str, args: &[String], _: &str, env: &[String]) -> Result<String> {
+            match (args[0].as_str(), args[1].as_str()) {
+                ("env", "GOWORK") => Ok("off".into()),
+                ("env", "GOMOD") => Ok("/plugins/conn_ip_example/go.mod".into()),
+                ("list", "-m") => Ok("/modules/tidb".into()),
+                ("work", "init") => {
+                    let work_file = Path::new(env[1].strip_prefix("GOWORK=").unwrap());
+                    let path = work_file.parent().unwrap();
+                    *self.path.borrow_mut() = Some(path.to_path_buf());
+                    fs::write(work_file, "go 1.23\n").unwrap();
+                    match self.workspace {
+                        Workspace::Normal => {}
+                        Workspace::Missing => fs::remove_dir_all(path).unwrap(),
+                        Workspace::ReplacedWithFile => {
+                            fs::remove_dir_all(path).unwrap();
+                            fs::write(path, "").unwrap();
+                        }
+                        Workspace::ReadOnly => {
+                            let probe = path.join("permission-probe");
+                            fs::write(&probe, "").unwrap();
+                            fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+                            // Privileged test processes can delete entries in mode-0500 directories.
+                            if let Err(err) = fs::remove_file(probe) {
+                                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                                self.permission_denied.set(true);
+                            }
+                        }
+                    }
+                    if self.failed_command == Some("go work init") {
+                        return Err(Error::exit("workspace init failed"));
+                    }
+                    Ok(String::new())
+                }
+                _ => panic!("unexpected Go command: {args:?}"),
+            }
+        }
+
+        fn run(&self, _: &str, args: &[String], _: &str, _: &[String]) -> Result<()> {
+            assert_eq!(args[0], "build");
+            self.build_called.set(true);
+            if self.failed_command == Some("go build") {
+                return Err(Error::exit("plugin build failed"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for CleanupRunner {
+        fn drop(&mut self) {
+            if let Some(path) = self.path.get_mut().as_ref().filter(|path| path.exists()) {
+                if path.is_dir() {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+                    fs::remove_dir_all(path).unwrap();
+                } else {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+        }
+    }
+
+    fn check_cleanup(workspace: Workspace, failed_command: Option<&'static str>) {
+        let pkg = "/plugins/conn_ip_example";
+        let fs = MemFs::new();
+        fs.put(&format!("{pkg}/manifest.toml"), SAMPLE_MANIFEST);
+        let runner = CleanupRunner {
+            workspace,
+            failed_command,
+            path: RefCell::default(),
+            permission_denied: Cell::default(),
+            build_called: Cell::default(),
+        };
+        let mut log = Capture::new();
+        let mut stdout = Capture::new();
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_with(
+                Flags {
+                    pkg_dir: pkg.into(),
+                    out_dir: "/out".into(),
+                    ..Flags::default()
+                },
+                &fs,
+                &runner,
+                &FixedClock { value: "t".into() },
+                &mut log,
+                &mut stdout,
+                "pluginpkg",
+            );
+        }));
+
+        let log = log.string();
+        let cleanup_log = "remove temporary plugin workspace failure: ";
+        let workspace_exists = runner.path.borrow().as_ref().unwrap().exists();
+        assert_eq!(
+            log.matches(cleanup_log).count(),
+            usize::from(runner.permission_denied.get()),
+            "{log}"
+        );
+        assert_eq!(workspace_exists, runner.permission_denied.get());
+        if runner.permission_denied.get() {
+            assert!(log.starts_with(cleanup_log), "{log}");
+            assert!(
+                log.lines().next().unwrap().contains("Permission denied"),
+                "{log}"
+            );
+        }
+        assert_eq!(
+            runner.build_called.get(),
+            failed_command != Some("go work init")
+        );
+        let generated_path = format!("{pkg}/conn_ip_example.gen.go");
+        if let Some(command) = failed_command {
+            assert_eq!(
+                panic_message(result.unwrap_err()),
+                "pluginpkg-exit: go build"
+            );
+            let error = if command == "go work init" {
+                "workspace init failed"
+            } else {
+                "plugin build failed"
+            };
+            assert!(log.contains("compile plugin source code failure"), "{log}");
+            assert!(log.contains(error), "{log}");
+            assert!(stdout.string().is_empty());
+            assert!(fs.get(&generated_path).is_some());
+        } else {
+            result.unwrap();
+            assert!(stdout.string().contains("success."));
+            assert!(fs.get(&generated_path).is_none());
+        }
+    }
+
+    #[test]
+    fn test_build_plugin_commit_ca7913d_reports_cleanup_failure_and_preserves_result() {
+        check_cleanup(Workspace::ReadOnly, None);
+        check_cleanup(Workspace::ReadOnly, Some("go build"));
+        check_cleanup(Workspace::ReadOnly, Some("go work init"));
+    }
+
+    #[test]
+    fn test_build_plugin_commit_ca7913d_cleans_workspace_on_success_and_init_error() {
+        check_cleanup(Workspace::Normal, None);
+        check_cleanup(Workspace::Normal, Some("go work init"));
+        check_cleanup(Workspace::Missing, None);
+        check_cleanup(Workspace::ReplacedWithFile, None);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod TestBuildPluginWithTiDBReplacements {
     use std::fs;
     use std::path::Path;
