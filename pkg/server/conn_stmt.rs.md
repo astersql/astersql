@@ -68,7 +68,7 @@
 
 ### 执行、重试与结果写出
 
-精简路径的 `executePlanCacheStmt` 首次调用 runtime `execute`，把结果交给 `executePreparedStmtAndWriteResult`。失败后先问 `retry_after_statement_error`；若可重试则再执行一次。否则若 `should_fallback_tiflash`，临时 `set_tiflash_enabled(false)` 重试，随后恢复为 `true`，并把首次错误追加为 statement warning。两种策略都由 runtime 决定，本文件不识别具体事务或 TiFlash 错误类型。
+精简路径的 `executePlanCacheStmt` 用 `run_stmt_with_retry` 统一执行顺序。首次执行报错时交给 `StatementRuntime` 分类；有效的事务重试优先，普通结果在发表事件前可重放，游标路径禁止重放。回退时临时关闭 TiFlash，结果处理完成后记录首次超时，作用域结束时恢复进入前的状态。
 
 `executePreparedStmtAndWriteResult` 对无结果集追加 `Ok`；普通结果逐行收集后关闭并追加完整 `Result`；游标请求转入 `executeWithCursor`。普通读取出错时会先尝试 `close` 再传播原错误。
 
@@ -123,7 +123,7 @@ RustCodeGraph 对目标文件报告 88 个符号并显示被 `conn.rs`、`conn_s
 - long-data 超包与配额错误故意在 SEND 阶段延迟，避免立即打断协议；EXECUTE 即使解码失败也执行 reset，防止旧游标、绑定字节或内存记账泄漏。
 - 普通结果和 eager 游标在 `next` 失败时尽力关闭源结果集，返回原迭代错误；FETCH 已进入活动游标后任一错误都会 reset。相反，FETCH 在发现游标未激活前不会 reset，避免误清仍需保留的绑定参数。
 - `PreparedStatement::reset` 在 long-data 释放错误时会提前返回，后续游标可能尚未关闭；调用端对 reset 错误的处理并不完全一致：CLOSE 传播，精简 RESET/EXECUTE 清理点忽略，生产 RESET 传播为 `ConnError::Session`。
-- TiFlash 回退恢复开关不是 RAII guard：第二次 `runtime.execute` 返回普通 `Err` 时仍会走到恢复；若 runtime 实现发生 panic，则本函数无法保证恢复。trait 的实现应避免 panic。
+- 事务重试标志和 TiFlash 开关由恢复守卫管理，返回成功、失败或 panic 展开都会恢复。
 - `render_param` 仅用于诊断：UTF-8 值加引号并转义反斜杠/单引号，非 UTF-8 输出无 `0x` 前缀的十六进制；它不是完整 SQL literal 编码器，也没有 Go 版本的日志脱敏能力。
 
 ## 并发与资源生命周期
@@ -139,7 +139,7 @@ RustCodeGraph 对目标文件报告 88 个符号并显示被 `conn.rs`、`conn_s
 ## 与 Go 版本的对应关系
 
 - Rust `ParseExecuteParams` 抽取了 Go `handleStmtExecute` 前半段的二进制参数解析和无条件 `stmt.Reset` 语义；生产 Rust `conn.rs` 再负责 Session 状态、执行和真实写包。
-- Rust `executePlanCacheStmt` 保留 Go 的“事务管理器允许时重试”和“TiFlash timeout 时临时回退 TiKV、恢复并追加 warning”的控制结构，但具体判定下沉到 `StatementRuntime`，精简层没有 Go 的 parse duration、RetryInfo、execdetails 等会话细节。
+- Rust `executePlanCacheStmt` 保留 Go 的“事务管理器允许时重试”和“TiFlash timeout 时临时回退 TiKV、恢复并追加 warning”的控制结构，但具体判定下沉到 `StatementRuntime`，精简层通过 `swap_retrying` 交由适配器维护重试标志；线上参数与写包由 `conn.rs` 处理。
 - Rust eager/lazy 游标保留 Go 的两种策略和资源清理意图；精简 eager 实现只用内存 `Vec`，未复刻 Go `RowContainer` 的磁盘 spill、内存/磁盘 tracker 和 fetch notifier。生产 Rust 则通过 `QueryResult` 的流式 cursor 走 [`conn.rs`](conn.rs)。
 - Rust FETCH 保留活动游标校验、错误 reset、耗尽关闭和 1024 上限；Go 还重置告警/统计、接入 TopSQL、process info 和完整写包计时。
 - Rust long-data 对齐 Go 的最大包限制、延迟 EXECUTE 报错和 Session 内存配额记账；Rust 独立测试进一步固定空分片替换、精确配额边界、共享消耗和释放行为。

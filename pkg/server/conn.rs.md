@@ -36,10 +36,12 @@
 4. 成功后发送 OK，启用协商出的 zlib/zstd 压缩，复位包序号，再注册到服务端连接表。注册失败会撤销 `registered` 标志并返回错误。
 5. `Run` 进入 `run_loop`。每轮先检查服务端停机状态：非事务连接直接退出，事务连接可继续；然后用 CAS 将状态从 `connStatusDispatching` 切到 `connStatusReading`，设置会话 `wait_timeout` 并读包，读完再 CAS 回分发态。
 6. `dispatch` 解析第一个字节为 `Command`，保存最近包，建立本轮取消令牌和进程信息，然后路由。`Query` 进入 `handleQuery`；`StmtPrepare/Execute/SendLongData/Close/Reset/Fetch` 进入 `handleStmt`；`Quit` 产生内部 `ClientQuit` 终止信号。
-7. `handleQuery` 对需要 SQLKiller 存活检查的语句临时安装无阻塞探针；LOCAL INFILE 先发 `0xfb + path` 并收集数据，否则调用 `execute_query_streaming`。多结果集为前序结果加 `SERVER_MORE_RESULTS_EXISTS`，逐个编码、刷新并结束响应生命周期。
-8. `handleStmt` 缓存预处理元数据与参数状态。执行时解析绑定参数；游标模式先写元数据并保存 `QueryResult`，`StmtFetch` 每次最多取 1024 行，耗尽时写 `LAST_ROW_SENT`、关闭源并清除游标。长参数通过 `LongDataState` 计费，在执行或关闭时释放。
-9. `write_result_chunks` 保证流式源的 `next_chunk` 在写计时区间之外调用；首次写元数据，随后编码行，最终调用 `finish`、写 EOF 并调用 `close`。无列结果直接写 OK。
+7. `handleQuery` 对需要 SQLKiller 存活检查的语句临时安装无阻塞探针；LOCAL INFILE 先发 `0xfb + path` 并收集数据，否则按语句拆分、执行和写回。每条语句单独进入共享重试流程；多结果集为前序结果加 `SERVER_MORE_RESULTS_EXISTS`，逐个编码、刷新并结束响应生命周期。
+8. `handleStmt` 缓存预处理元数据与参数状态。执行时解析绑定参数并进入共享重试流程；游标模式先写元数据并保存 `QueryResult`，`StmtFetch` 每次最多取 1024 行，耗尽时写 `LAST_ROW_SENT`、关闭源并清除游标。长参数通过 `LongDataState` 计费，在执行或关闭时释放。
+9. `write_result_chunks` 保证流式源的 `next_chunk` 在写计时区间之外调用；首批取数完成后在写元数据前禁止重放，随后编码行，最终调用 `finish`、写 EOF 并调用 `close`。无列结果直接写 OK。
 10. 普通分发错误由 `run_loop` 写 ERR 包后继续；`ClientQuit` 与 `ResultUndetermined` 直接终止。`Run` 最终总会调用 `Close`，把客户端正常退出转换为成功返回。
+
+文本协议在最后一条语句的回退执行成功后、写结果前附加原始超时。预处理协议在回退结果写完或失败后附加超时。游标安装、LOCAL INFILE 传输和开始输出的结果不会被再次执行。
 
 ## 数据与状态
 

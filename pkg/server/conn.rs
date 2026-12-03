@@ -31,6 +31,9 @@
 // compilation unit.  The traits below make every network, authentication and
 // SQL side effect explicit, while keeping the ordering of `conn.go` intact.
 
+use crate::conn_stmt_retry::{
+    Restore, StmtAttempt, StmtRetry, StmtRetrySafety, run_stmt_with_retry,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -119,6 +122,7 @@ pub enum ConnError {
     ResultUndetermined(String),
     ClientQuit,
     Session(String),
+    TiFlashServerTimeout(String),
     PgInt4(astersql_expression::PgInt4Error),
     PgBool(astersql_expression::PgBoolError),
     PgNumeric(astersql_types::pg_numeric::PgNumericError),
@@ -136,9 +140,10 @@ pub enum ConnError {
 impl fmt::Display for ConnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(message) | Self::ResultUndetermined(message) | Self::Session(message) => {
-                f.write_str(message)
-            }
+            Self::Io(message)
+            | Self::ResultUndetermined(message)
+            | Self::Session(message)
+            | Self::TiFlashServerTimeout(message) => f.write_str(message),
             Self::PgInt4(error) => error.fmt(f),
             Self::PgBool(error) => error.fmt(f),
             Self::PgNumeric(error) => error.fmt(f),
@@ -173,13 +178,16 @@ impl std::error::Error for ConnError {}
 /// 连接操作统一 Result 别名。
 pub type ConnResult<T> = Result<T, ConnError>;
 
-fn mysql_error_code_and_state(error: &ConnError) -> (u16, &'static [u8; 5]) {
+pub(crate) fn mysql_error_code_and_state(error: &ConnError) -> (u16, &'static [u8; 5]) {
     match error {
         ConnError::AccessDenied { .. } => (1045, b"28000"),
         ConnError::NetPacketTooLarge => (1153, b"08S01"),
         ConnError::ServerShutdown => (1053, b"08S01"),
         ConnError::UnsupportedCommand(_) => (1047, b"08S01"),
         ConnError::MalformedPacket(_) => (1835, b"HY000"),
+        ConnError::TiFlashServerTimeout(_) => {
+            (astersql_errno::errcode::ErrTiFlashServerTimeout, b"HY000")
+        }
         ConnError::Session(message) if message.starts_with("[expression:1305]") => (1305, b"42000"),
         ConnError::Session(message) => {
             let lower = message.to_ascii_lowercase();
@@ -1201,6 +1209,48 @@ pub trait TiDBContext: Send + Sync {
     ) -> ConnResult<QueryResult> {
         self.execute_prepared_statement(id, args, cancel)
     }
+    /// Split at statement boundaries before output. Legacy contexts that only
+    /// provide batch execution can keep it opaque to the connection.
+    fn split_mysql_query(
+        &self,
+        _sql: &str,
+        _multi: bool,
+        _cancel: &CancellationToken,
+    ) -> ConnResult<Option<Vec<String>>> {
+        Ok(None)
+    }
+    fn execute_mysql_text_statement(
+        &self,
+        sql: &str,
+        cancel: &CancellationToken,
+    ) -> ConnResult<Vec<QueryResult>> {
+        self.execute_query_streaming(sql, false, cancel)
+    }
+    fn classify_statement_error(
+        &self,
+        _cancel: &CancellationToken,
+        _point: astersql_sessiontxn::StmtErrorHandlePoint,
+        _error: &ConnError,
+    ) -> ConnResult<bool> {
+        Ok(false)
+    }
+    fn swap_statement_retrying(&self, _retrying: bool) -> ConnResult<bool> {
+        Ok(false)
+    }
+    fn allows_tiflash_fallback(&self) -> ConnResult<bool> {
+        Ok(false)
+    }
+    fn set_tiflash_fallback_active(&self, _active: bool) -> ConnResult<()> {
+        Ok(())
+    }
+    fn append_mysql_retry_warnings(
+        &self,
+        _include_batch_warnings: bool,
+        _execution_error: Option<&ConnError>,
+        _timeout: Option<&ConnError>,
+    ) -> ConnResult<Option<u16>> {
+        Ok(None)
+    }
     fn field_list(&self, table: &str, wildcard: &str) -> ConnResult<Vec<ColumnInfo>>;
     fn prepare_statement_with_parameter_types(
         &self,
@@ -1234,6 +1284,19 @@ pub trait TiDBContext: Send + Sync {
     fn record_command_duration(&self, _command: Command, _duration: Duration) {}
     /// Install the transport liveness probe used by SQLKiller checkpoints.
     fn set_connection_alive_probe(&self, _probe: Option<ConnectionAliveProbe>) {}
+    #[cfg(test)]
+    fn stmt_retry_fault_for_test(
+        &self,
+        _operation: &'static str,
+        _timeouts: Vec<usize>,
+        _errors: Vec<usize>,
+    ) {
+        unreachable!()
+    }
+    #[cfg(test)]
+    fn tiflash_enabled_for_test(&self) -> bool {
+        unreachable!()
+    }
     #[cfg(test)]
     fn result_fault_for_test(
         &self,
@@ -1980,44 +2043,157 @@ impl ClientConn {
             context.set_connection_alive_probe(self.connectionAliveProbe());
         }
         let result = (|| {
-            let results = if let Some(path) = context.local_infile_path(sql)? {
+            if let Some(path) = context.local_infile_path(sql)? {
                 if self.capability.load(Ordering::Acquire) & (1 << 7) == 0 {
                     return Err(ConnError::Session(
                         "client does not support LOCAL INFILE".into(),
                     ));
                 }
                 let data = self.getDataFromPath(&path)?;
-                context.execute_local_infile(sql, data, cancel)?
-            } else {
-                context.execute_query_streaming(
-                    sql,
-                    self.capability.load(Ordering::Acquire) & CLIENT_MULTI_STATEMENTS != 0,
-                    cancel,
-                )?
+                let mut data = Some(data);
+                return Self::run_mysql_stmt(&context, cancel, |context, _| {
+                    let mut safety = StmtRetrySafety::Unsafe;
+                    let results = context
+                        .execute_local_infile(sql, data.take().expect("one-shot file data"), cancel)
+                        .map_err(|error| (safety, error))?;
+                    self.write_statement_results(results, false, &mut safety)
+                        .map_err(|error| (safety, error))
+                });
+            }
+            let multi = self.capability.load(Ordering::Acquire) & CLIENT_MULTI_STATEMENTS != 0;
+            let statements = context.split_mysql_query(sql, multi, cancel)?;
+            let Some(statements) = statements else {
+                // An opaque batch may have executed earlier statements by the time it errors.
+                return Self::run_mysql_stmt(&context, cancel, |context, _| {
+                    let mut safety = if multi {
+                        StmtRetrySafety::Unsafe
+                    } else {
+                        StmtRetrySafety::Safe
+                    };
+                    let results = context
+                        .execute_query_streaming(sql, multi, cancel)
+                        .map_err(|error| (safety, error))?;
+                    self.write_statement_results(results, false, &mut safety)
+                        .map_err(|error| (safety, error))
+                });
             };
-            if results.is_empty() {
+            let Some((last, preceding)) = statements.split_last() else {
                 return self.writeOK();
+            };
+            for statement in preceding {
+                self.run_text_statement(&context, statement, true, false, cancel)?;
             }
-            let result_count = results.len();
-            for (index, mut result) in results.into_iter().enumerate() {
-                if index + 1 < result_count {
-                    result.state.status |= SERVER_MORE_RESULTS_EXISTS;
-                }
-                let lifecycle = result.response_lifecycle.clone();
-                let write_result = self
-                    .handleStmtResult(result)
-                    .and_then(|_| self.flush_response(&lifecycle));
-                if let Some(lifecycle) = lifecycle {
-                    lifecycle.finish();
-                }
-                write_result?;
-            }
-            Ok(())
+            self.run_text_statement(&context, last, false, !preceding.is_empty(), cancel)
         })();
         if install_probe {
             context.set_connection_alive_probe(None);
         }
         result
+    }
+
+    fn run_mysql_stmt(
+        context: &Arc<dyn TiDBContext>,
+        cancel: &CancellationToken,
+        attempt: impl FnMut(&Arc<dyn TiDBContext>, Option<&ConnError>) -> StmtAttempt<(), ConnError>,
+    ) -> ConnResult<()> {
+        run_stmt_with_retry(
+            context,
+            |context, point, error| context.classify_statement_error(cancel, point, error),
+            |context, error| {
+                if matches!(error, ConnError::TiFlashServerTimeout(_)) {
+                    context.allows_tiflash_fallback()
+                } else {
+                    Ok(false)
+                }
+            },
+            |context, retry| {
+                let old_retrying = match retry {
+                    StmtRetry::Transaction => Some(context.swap_statement_retrying(true)?),
+                    StmtRetry::TiFlashFallback => {
+                        context.set_tiflash_fallback_active(true)?;
+                        None
+                    }
+                };
+                Ok(Restore::new(move || {
+                    if let Some(old_retrying) = old_retrying {
+                        let _ = context.swap_statement_retrying(old_retrying);
+                    } else {
+                        let _ = context.set_tiflash_fallback_active(false);
+                    }
+                }))
+            },
+            attempt,
+        )
+    }
+
+    fn run_text_statement(
+        &self,
+        context: &Arc<dyn TiDBContext>,
+        sql: &str,
+        more_results: bool,
+        include_batch_warnings: bool,
+        cancel: &CancellationToken,
+    ) -> ConnResult<()> {
+        Self::run_mysql_stmt(context, cancel, |context, timeout| {
+            let mut safety = StmtRetrySafety::Safe;
+            let mut results = match context.execute_mysql_text_statement(sql, cancel) {
+                Ok(results) => results,
+                Err(error) => {
+                    if include_batch_warnings {
+                        let _ =
+                            context.append_mysql_retry_warnings(include_batch_warnings, None, None);
+                    }
+                    return Err((safety, error));
+                }
+            };
+            if !more_results && (timeout.is_some() || include_batch_warnings) {
+                let count = context
+                    .append_mysql_retry_warnings(include_batch_warnings, None, timeout)
+                    .map_err(|error| (StmtRetrySafety::Unsafe, error))?;
+                if let (Some(result), Some(count)) = (results.last_mut(), count) {
+                    result.state.warning_count = count;
+                }
+            }
+            self.write_statement_results(results, more_results, &mut safety)
+                .map_err(|error| (safety, error))
+        })
+    }
+
+    fn write_statement_results(
+        &self,
+        results: Vec<QueryResult>,
+        more_results: bool,
+        safety: &mut StmtRetrySafety,
+    ) -> ConnResult<()> {
+        if results.is_empty() {
+            *safety = StmtRetrySafety::Unsafe;
+            return self.writeOK();
+        }
+        let result_count = results.len();
+        for (index, mut result) in results.into_iter().enumerate() {
+            if more_results || index + 1 < result_count {
+                result.state.status |= SERVER_MORE_RESULTS_EXISTS;
+            }
+            self.write_statement_result(result, false, safety)?;
+        }
+        Ok(())
+    }
+
+    fn write_statement_result(
+        &self,
+        result: QueryResult,
+        binary: bool,
+        safety: &mut StmtRetrySafety,
+    ) -> ConnResult<()> {
+        let lifecycle = result.response_lifecycle.clone();
+        let write_result = self
+            .write_result_chunks_with_safety(&result, binary, safety)
+            .and_then(|_| self.flush_response(&lifecycle));
+        drop(result);
+        if let Some(lifecycle) = lifecycle {
+            lifecycle.finish();
+        }
+        write_result
     }
 
     /// 将预处理相关 COM_STMT_* / COM_SET_OPTION 交给 Session 执行并写结果。
@@ -2095,52 +2271,32 @@ impl ClientConn {
                 if install_probe {
                     context.set_connection_alive_probe(self.connectionAliveProbe());
                 }
-                let execution = (|| {
-                    let mut result =
-                        context.execute_prepared_streaming(statement_id, &arguments, cancel)?;
-                    if use_cursor && !result.columns.is_empty() {
-                        result.state.status |= SERVER_STATUS_CURSOR_EXISTS;
-                        let lifecycle = result.response_lifecycle.clone();
-                        // Metadata errors occur before cursor installation; release the local
-                        // owner explicitly, just as RESET/CLOSE release installed cursors.
-                        let metadata_result = (|| {
-                            {
-                                let _timer = WriteSQLResponseTimer::begin(&lifecycle);
-                                self.write_binary_result_metadata(&result)?;
+                let execution = Self::run_mysql_stmt(&context, cancel, |context, timeout| {
+                    let mut safety = StmtRetrySafety::Safe;
+                    let execution =
+                        context.execute_prepared_streaming(statement_id, &arguments, cancel);
+                    if let (Err(error), Some(timeout)) = (&execution, timeout) {
+                        let _ =
+                            context.append_mysql_retry_warnings(false, Some(error), Some(timeout));
+                    }
+                    let result = execution.and_then(|result| {
+                        let result = self.write_prepared_attempt(
+                            statement_id,
+                            result,
+                            use_cursor,
+                            &mut safety,
+                        );
+                        if let Some(timeout) = timeout {
+                            let warning =
+                                context.append_mysql_retry_warnings(false, None, Some(timeout));
+                            if result.is_ok() {
+                                warning?;
                             }
-                            self.flush_response(&lifecycle)
-                        })();
-                        if let Err(error) = metadata_result {
-                            if let Some(source) = &result.result_set {
-                                let _ = source.close();
-                            }
-                            if let Some(lifecycle) = &lifecycle {
-                                lifecycle.finish();
-                            }
-                            return Err(error);
                         }
-                        let mut statements = self
-                            .prepared_statements
-                            .lock()
-                            .map_err(|_| ConnError::Poisoned("prepared statements"))?;
-                        let statement = statements.get_mut(&statement_id).ok_or_else(|| {
-                            ConnError::Session(format!(
-                                "prepared statement {statement_id} not found"
-                            ))
-                        })?;
-                        statement.cursor_active = true;
-                        statement.protocol_cursor = Some(result);
-                        return Ok(());
-                    }
-                    let lifecycle = result.response_lifecycle.clone();
-                    let write_result = self
-                        .write_binary_result(result)
-                        .and_then(|_| self.flush_response(&lifecycle));
-                    if let Some(lifecycle) = lifecycle {
-                        lifecycle.finish();
-                    }
-                    write_result
-                })();
+                        result
+                    });
+                    result.map_err(|error| (safety, error))
+                });
                 if install_probe {
                     context.set_connection_alive_probe(None);
                 }
@@ -2215,6 +2371,49 @@ impl ClientConn {
         }
     }
 
+    fn write_prepared_attempt(
+        &self,
+        statement_id: u32,
+        mut result: QueryResult,
+        use_cursor: bool,
+        safety: &mut StmtRetrySafety,
+    ) -> ConnResult<()> {
+        if use_cursor && !result.columns.is_empty() {
+            *safety = StmtRetrySafety::Unsafe;
+            result.state.status |= SERVER_STATUS_CURSOR_EXISTS;
+            let lifecycle = result.response_lifecycle.clone();
+            // Metadata errors occur before cursor installation; release the local
+            // owner explicitly, just as RESET/CLOSE release installed cursors.
+            let metadata_result = (|| {
+                {
+                    let _timer = WriteSQLResponseTimer::begin(&lifecycle);
+                    self.write_binary_result_metadata(&result)?;
+                }
+                self.flush_response(&lifecycle)
+            })();
+            if let Err(error) = metadata_result {
+                if let Some(source) = &result.result_set {
+                    let _ = source.close();
+                }
+                if let Some(lifecycle) = &lifecycle {
+                    lifecycle.finish();
+                }
+                return Err(error);
+            }
+            let mut statements = self
+                .prepared_statements
+                .lock()
+                .map_err(|_| ConnError::Poisoned("prepared statements"))?;
+            let statement = statements.get_mut(&statement_id).ok_or_else(|| {
+                ConnError::Session(format!("prepared statement {statement_id} not found"))
+            })?;
+            statement.cursor_active = true;
+            statement.protocol_cursor = Some(result);
+            return Ok(());
+        }
+        self.write_statement_result(result, true, safety)
+    }
+
     fn write_prepare_response(&self, metadata: &PreparedMetadata) -> ConnResult<()> {
         let column_count = u16::try_from(metadata.columns.len())
             .map_err(|_| ConnError::Session("too many prepared result columns".to_owned()))?;
@@ -2255,10 +2454,6 @@ impl ClientConn {
             }
         }
         Ok(())
-    }
-
-    fn write_binary_result(&self, result: QueryResult) -> ConnResult<()> {
-        self.write_result_chunks(&result, true)
     }
 
     fn write_binary_result_metadata(&self, result: &QueryResult) -> ConnResult<()> {
@@ -2400,11 +2595,6 @@ impl ClientConn {
         let status = self.openSession()?.state().status;
         self.writeEOF(status)?;
         self.flush()
-    }
-
-    /// 无列则写 OK，否则写完整结果集。
-    fn handleStmtResult(&self, result: QueryResult) -> ConnResult<()> {
-        self.writeResultSet(&result)
     }
 
     /// Keep the old session alive until replacement authentication succeeds.
@@ -2691,7 +2881,17 @@ impl ClientConn {
     }
 
     fn write_result_chunks(&self, result: &QueryResult, binary: bool) -> ConnResult<()> {
+        self.write_result_chunks_with_safety(result, binary, &mut StmtRetrySafety::Safe)
+    }
+
+    fn write_result_chunks_with_safety(
+        &self,
+        result: &QueryResult,
+        binary: bool,
+        safety: &mut StmtRetrySafety,
+    ) -> ConnResult<()> {
         if result.columns.is_empty() {
+            *safety = StmtRetrySafety::Unsafe;
             let _timer = WriteSQLResponseTimer::begin(&result.response_lifecycle);
             return self.writeOkWith(OK_HEADER, false, &result.state);
         }
@@ -2706,6 +2906,7 @@ impl ClientConn {
                 Vec::new()
             };
             if first {
+                *safety = StmtRetrySafety::Unsafe;
                 let _timer = WriteSQLResponseTimer::begin(&result.response_lifecycle);
                 self.write_binary_result_metadata(result)?;
                 first = false;

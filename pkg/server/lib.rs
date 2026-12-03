@@ -13,6 +13,9 @@ pub mod conn;
 pub mod conn_stmt;
 /// 预处理语句参数绑定与类型转换。
 pub mod conn_stmt_params;
+mod conn_stmt_retry;
+#[cfg(test)]
+mod conn_stmt_retry_test;
 /// 存储引擎/会话驱动抽象。
 pub mod driver;
 /// TiDB 兼容驱动实现。

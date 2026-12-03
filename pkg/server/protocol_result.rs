@@ -309,7 +309,9 @@ impl WorkerResults {
             Operation::Chunk => {
                 let source = result.source();
                 let mut chunk = source.NewChunk(None);
-                source.Next(&ctx, &mut chunk).map_err(session_error)?;
+                source
+                    .Next(&ctx, &mut chunk)
+                    .map_err(|error| session_error(error.as_ref()))?;
                 Ok(OperationResult::Rows(chunk.with_chunk(|chunk| {
                     (0..chunk.NumRows())
                         .map(|index| owned_row(chunk.GetRow(index)))
@@ -324,7 +326,10 @@ impl WorkerResults {
                     iter.Next(&ctx)
                 };
                 if let Some(error) = iter.Error() {
-                    return Err(ConnError::Session(error.to_string()));
+                    return Err(match session_error(error.as_ref()) {
+                        timeout @ ConnError::TiFlashServerTimeout(_) => timeout,
+                        _ => ConnError::Session(error.to_string()),
+                    });
                 }
                 if operation == Operation::Advance {
                     return Ok(OperationResult::Done);
@@ -336,7 +341,10 @@ impl WorkerResults {
                 }))
             }
             Operation::Finish => {
-                result.source().Finish().map_err(session_error)?;
+                result
+                    .source()
+                    .Finish()
+                    .map_err(|error| session_error(error.as_ref()))?;
                 Ok(OperationResult::Done)
             }
             Operation::FetchReturned => {
@@ -347,11 +355,13 @@ impl WorkerResults {
         }
     }
 }
-fn session_error(error: sqlexec::GoError) -> ConnError {
-    match error.downcast::<astersql_session::SessionError>() {
-        Ok(error) => crate::runtime::session_protocol_error(*error),
-        Err(error) => ConnError::Session(error.to_string()),
-    }
+fn session_error(error: &(dyn std::error::Error + 'static)) -> ConnError {
+    error
+        .downcast_ref::<astersql_session::SessionError>()
+        .map_or_else(
+            || ConnError::Session(error.to_string()),
+            |error| crate::runtime::session_protocol_error(error.clone()),
+        )
 }
 fn owned_row(row: chunk::Row) -> Vec<Value> {
     (0..row.Len())

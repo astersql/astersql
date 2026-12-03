@@ -132,3 +132,7 @@ Rust 的独立测试没有嵌入生产文件，而位于 [`sysvar_builtins_test.
 来源 f137844d4ff6fb8dc5cfa6963c23778ab15681db：register_migration_sysvars 在通用默认值之后安装 tidb_snapshot/tx_read_ts 的生产 setter 与 GetStateValue hook；time_zone、三个字符集和 tidb_skip_isolation_level_check 标为 Depended。字符集 setter 使用既有元数据重置配对 collation，恢复顺序必须先字符集后 collation。time_zone 接受 chrono-tz 既有命名时区集合，实际时间戳解析读取命名区域以处理 DST；外部时钟/存储逻辑没有替换。
 
 时区从显式偏移切回 SYSTEM 时，规范变量对象按现有 RuntimeTimeZone::parse 的 UTC 系统解释重置固定偏移，避免旧偏移污染后续时间戳导出/恢复。本增量没有引入另一套宿主机时区探测。
+
+## 服务端 TiFlash 回退开关
+
+注册 `tidb_allow_fallback_to_tikv`，默认值为空，接受为空或经过去重、大小写归一化的 `tiflash`，拒绝其他引擎。实际语句回退由 MySQL 连接处理。

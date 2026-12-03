@@ -564,3 +564,170 @@ fn diagnostic_mode_error_is_encoded_as_1836() {
         "Running in read-only mode",
     );
 }
+
+fn prepare_retry_statement(
+    cc: &ClientConn,
+    packets: &std::sync::Mutex<crate::conn_stmt_test::ResponseWriteFault>,
+) -> Vec<u8> {
+    packets.lock().unwrap().packets.clear();
+    cc.dispatch(b"\x16select a from response_t order by a")
+        .unwrap();
+    let mut execute = vec![Command::StmtExecute as u8];
+    execute.extend_from_slice(&packets.lock().unwrap().packets[0][1..5]);
+    execute.extend_from_slice(&[0, 1, 0, 0, 0]);
+    execute
+}
+
+fn retry_warnings(context: &dyn TiDBContext) -> Vec<Vec<Value>> {
+    let mut results = context
+        .execute_query("show warnings", false, &CancellationToken::new())
+        .unwrap();
+    results.pop().unwrap().rows
+}
+
+fn timeout_warning() -> Vec<Value> {
+    vec![
+        Value::Text("Error".into()),
+        Value::Text("9012".into()),
+        Value::Text("TiFlash server timeout".into()),
+    ]
+}
+
+#[test]
+fn TestStmtRetryWarningHandling() {
+    use crate::conn_stmt_test::sql_response_connection_with_capability;
+
+    let cases = [
+        (
+            "text success retains parser warning",
+            false,
+            false,
+            false,
+            2,
+        ),
+        ("prepared success", true, false, false, 1),
+        ("text failed fallback omits timeout", false, true, false, 1),
+        (
+            "prepared failed fallback retains timeout",
+            true,
+            true,
+            false,
+            2,
+        ),
+        (
+            "text nonfinal fallback omits timeout",
+            false,
+            false,
+            true,
+            1,
+        ),
+    ];
+    for (name, prepared, fail, multi, wanted) in cases {
+        let (cc, _peer, packets) = sql_response_connection_with_capability(1 << 16);
+        cc.dispatch(b"\x03set @@tidb_allow_fallback_to_tikv='tiflash'")
+            .unwrap();
+        let ctx = cc.getCtx().unwrap().unwrap();
+        let command = if prepared {
+            prepare_retry_statement(&cc, &packets)
+        } else if multi {
+            b"\x03select /*+ unknown_hint() */ 1; select 2".to_vec()
+        } else {
+            b"\x03select /*+ unknown_hint() */ 1".to_vec()
+        };
+        ctx.stmt_retry_fault_for_test("Execute", vec![1], if fail { vec![2] } else { vec![] });
+        let execution = cc.dispatch(&command);
+        if fail {
+            assert_eq!(
+                execution,
+                Err(ConnError::Session(
+                    "injected fallback execution failure".into()
+                )),
+                "{name}"
+            );
+        } else {
+            execution.unwrap();
+        }
+        let events = ctx.result_events_for_test();
+        let engines: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.strip_prefix("TiFlash "))
+            .collect();
+        if multi {
+            assert_eq!(engines, ["enabled", "disabled", "enabled"], "{name}");
+        } else {
+            assert_eq!(engines, ["enabled", "disabled"], "{name}");
+        }
+        let warnings = retry_warnings(ctx.as_ref());
+        assert_eq!(warnings.len(), wanted, "{name}: {warnings:?}");
+        let has_timeout = prepared || (!fail && !multi);
+        assert_eq!(
+            warnings.last() == Some(&timeout_warning()),
+            has_timeout,
+            "{name}"
+        );
+        if !prepared {
+            assert!(
+                matches!(&warnings[0][2], Value::Text(message) if message.to_lowercase().contains("hint")),
+                "{name}: {warnings:?}"
+            );
+        }
+        assert!(ctx.tiflash_enabled_for_test(), "{name}");
+        cc.Close().unwrap();
+    }
+}
+
+#[test]
+fn TestTiFlashFallback() {
+    use crate::conn_stmt_test::sql_response_connection_with_capability;
+
+    let (cc, _peer, packets) = sql_response_connection_with_capability(0);
+    let ctx = cc.getCtx().unwrap().unwrap();
+    let execute = prepare_retry_statement(&cc, &packets);
+    let text = b"\x03select a from response_t order by a";
+    let timeout = Err(ConnError::TiFlashServerTimeout(
+        "TiFlash server timeout".into(),
+    ));
+
+    ctx.stmt_retry_fault_for_test("Next", vec![1], vec![]);
+    assert_eq!(cc.dispatch(&execute), timeout);
+    assert!(ctx.tiflash_enabled_for_test());
+
+    cc.dispatch(b"\x03set @@tidb_allow_fallback_to_tikv='tiflash'")
+        .unwrap();
+    for command in [&execute[..], text.as_slice()] {
+        ctx.stmt_retry_fault_for_test("Next", vec![1], vec![]);
+        cc.dispatch(command).unwrap();
+        assert_eq!(
+            &ctx.result_events_for_test()[..3],
+            ["Next", "Close", "Next"]
+        );
+        assert_eq!(retry_warnings(ctx.as_ref()), [timeout_warning()]);
+        assert!(ctx.tiflash_enabled_for_test());
+
+        // A replay would succeed after this one-shot failure, masking the error.
+        ctx.stmt_retry_fault_for_test("Next", vec![2], vec![]);
+        packets.lock().unwrap().packets.clear();
+        assert_eq!(cc.dispatch(command), timeout);
+        assert!(!packets.lock().unwrap().packets.is_empty());
+        assert_eq!(ctx.result_events_for_test(), ["Next", "Next", "Close"]);
+        assert!(ctx.tiflash_enabled_for_test());
+    }
+
+    let mut cursor = execute.clone();
+    cursor[5] = 1;
+    ctx.stmt_retry_fault_for_test("Next", vec![1], vec![]);
+    cc.dispatch(&cursor).unwrap();
+    let mut fetch = vec![Command::StmtFetch as u8];
+    fetch.extend_from_slice(&execute[1..5]);
+    fetch.extend_from_slice(&1_u32.to_le_bytes());
+    assert_eq!(cc.dispatch(&fetch), timeout);
+    assert_eq!(ctx.result_events_for_test(), ["Next"]);
+    assert!(ctx.tiflash_enabled_for_test());
+
+    cc.dispatch(b"\x03set @@tidb_isolation_read_engines='tikv'")
+        .unwrap();
+    ctx.stmt_retry_fault_for_test("Next", vec![1], vec![]);
+    cc.dispatch(&execute).unwrap();
+    assert!(!ctx.tiflash_enabled_for_test());
+    cc.Close().unwrap();
+}

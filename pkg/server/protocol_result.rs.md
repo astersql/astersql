@@ -97,3 +97,7 @@
 ## SRF暂停恢复与释放（任务29）
 
 工作线程结果读取/Finish若返回SessionError，复用runtime::session_protocol_error保留SQLSTATE；ResultHandle/WorkerResults的真实所有权和Close机制继续复用，不新增句柄系统。
+
+## MySQL 语句重试的取数错误
+
+普通取数和游标迭代将会话错误交给同一个协议错误转换器，识别包装后的 TiFlash 超时。连接判断首批错误能否回退，游标 FETCH 直接返回错误。

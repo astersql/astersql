@@ -1297,6 +1297,24 @@ fn register_planner_tuning_vars() {
     RegisterSysVar(maintain_engines);
     RegisterSysVar(isolation_read_engines);
 
+    let mut fallback = string_var(vardef::TiDBAllowFallbackToTiKV, "", scope_both());
+    fallback.Validation = Some(Arc::new(|_, normalized, original, _| {
+        if normalized.is_empty() {
+            return Ok(String::new());
+        }
+        if normalized
+            .split(',')
+            .all(|engine| engine.trim().eq_ignore_ascii_case("tiflash"))
+        {
+            return Ok("tiflash".to_owned());
+        }
+        Err(VariableError::wrong_value(
+            vardef::TiDBAllowFallbackToTiKV,
+            original,
+        ))
+    }));
+    RegisterSysVar(fallback);
+
     let mut tiflash_preagg = string_var(
         vardef::TiFlashHashAggPreAggMode,
         vardef::DefTiFlashPreAggMode,

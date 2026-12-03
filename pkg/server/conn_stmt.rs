@@ -18,6 +18,7 @@
 // 覆盖 COM_STMT_PREPARE/EXECUTE/FETCH/CLOSE/SEND_LONG_DATA/RESET 与 COM_SET_OPTION，
 // 并通过 `StatementRuntime` 注入实际执行、计划缓存重试与 TiFlash 回退逻辑。
 
+use crate::conn_stmt_retry::{Restore, StmtRetry, StmtRetrySafety, run_stmt_with_retry};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -280,6 +281,12 @@ pub trait StatementRuntime: Send + Sync {
     fn retry_after_statement_error(&self, error: &Error) -> Result<bool, Error>;
     fn should_fallback_tiflash(&self, error: &Error) -> bool;
     fn set_tiflash_enabled(&self, enabled: bool);
+    fn tiflash_enabled(&self) -> bool {
+        true
+    }
+    fn swap_retrying(&self, _retrying: bool) -> bool {
+        false
+    }
     fn append_statement_warning(&self, error: Error);
 }
 
@@ -411,35 +418,47 @@ pub fn executePlanCacheStmt(
     args: Vec<BinaryParam>,
     use_cursor: bool,
 ) -> Result<(), Error> {
-    let first = cc
-        .runtime
-        .execute(statement_id, &args)
-        .and_then(|result_set| {
-            executePreparedStmtAndWriteResult(cc, statement_id, result_set, use_cursor).map(|_| ())
-        });
-    let error = match first {
-        Ok(()) => return Ok(()),
-        Err(error) => error,
-    };
-    if cc.runtime.retry_after_statement_error(&error)? {
-        let result_set = cc.runtime.execute(statement_id, &args)?;
-        return executePreparedStmtAndWriteResult(cc, statement_id, result_set, use_cursor)
-            .map(|_| ());
-    }
-    if cc.runtime.should_fallback_tiflash(&error) {
-        cc.runtime.set_tiflash_enabled(false);
-        let retry = cc
-            .runtime
-            .execute(statement_id, &args)
-            .and_then(|result_set| {
-                executePreparedStmtAndWriteResult(cc, statement_id, result_set, use_cursor)
-                    .map(|_| ())
-            });
-        cc.runtime.set_tiflash_enabled(true);
-        cc.runtime.append_statement_warning(error);
-        return retry;
-    }
-    Err(error)
+    let runtime = cc.runtime.clone();
+    run_stmt_with_retry(
+        &runtime,
+        |runtime, _, error| runtime.retry_after_statement_error(error),
+        |runtime, error| Ok(runtime.should_fallback_tiflash(error)),
+        |runtime, retry| {
+            let previously_set = match retry {
+                StmtRetry::Transaction => runtime.swap_retrying(true),
+                StmtRetry::TiFlashFallback => {
+                    let enabled = runtime.tiflash_enabled();
+                    runtime.set_tiflash_enabled(false);
+                    enabled
+                }
+            };
+            Ok(Restore::new(move || match retry {
+                StmtRetry::Transaction => {
+                    runtime.swap_retrying(previously_set);
+                }
+                StmtRetry::TiFlashFallback => runtime.set_tiflash_enabled(previously_set),
+            }))
+        },
+        |runtime, fallback| {
+            let attempt = runtime
+                .execute(statement_id, &args)
+                .map_err(|error| (StmtRetrySafety::Safe, error))
+                .and_then(|result_set| {
+                    let safety = if use_cursor {
+                        StmtRetrySafety::Unsafe
+                    } else {
+                        StmtRetrySafety::Safe
+                    };
+                    executePreparedStmtAndWriteResult(cc, statement_id, result_set, use_cursor)
+                        .map(|_| ())
+                        .map_err(|error| (safety, error))
+                });
+            if let Some(error) = fallback {
+                runtime.append_statement_warning(error.clone());
+            }
+            attempt
+        },
+    )
 }
 
 /// 将执行结果写为 Ok 或完整 Result 事件；若请求游标则转入游标路径。

@@ -192,3 +192,7 @@ SQL worker 转发 PgActiveXids/PgAgeReference/PgReleaseXid 请求到当前真实
 ## 持久 SQL 函数 DDL
 
 `SessionRequest::PgSqlFunctionDdl` 在已认证的连接 worker 上调用会话的持久创建和删除 API。未限定的 CREATE 使用有效 search path 的首个 schema，未限定的 DROP 按函数查找顺序定位精确签名，包含隐式 `pg_catalog` 并跳过临时 schema。持久 API 在提交时验证权限、冲突及定义合法性，并原子更新定义和 ACL。
+
+## MySQL 语句重试的会话线程接线
+
+文本连接在开始多语句执行前保存前序语句的 parser warnings，每次通过 worker 执行一条语句。worker 读取 TiFlash 回退变量并在第二次执行和结果读取期间挂起 TiFlash，随后恢复。会话错误按标准化根因保留 TiFlash 超时类型，告警修改返回最新的 MySQL warning count。

@@ -342,10 +342,10 @@ fn fetch_on_inactive_cursor_does_not_reset_bound_parameters() {
 // These regressions use the canonical SQL session and the actual TCP PacketIO.
 // Only the network write boundary is replaced to reproduce a delayed bad connection.
 #[derive(Default)]
-struct ResponseWriteFault {
+pub(super) struct ResponseWriteFault {
     fail_on: usize,
     writes: usize,
-    packets: Vec<Vec<u8>>,
+    pub(super) packets: Vec<Vec<u8>>,
     flush_delay: std::time::Duration,
     fail_flush: bool,
 }
@@ -409,7 +409,7 @@ fn sql_response_connection() -> (
 ) {
     sql_response_connection_with_capability(0)
 }
-fn sql_response_connection_with_capability(
+pub(super) fn sql_response_connection_with_capability(
     additional_capability: u32,
 ) -> (
     Arc<crate::conn::ClientConn>,

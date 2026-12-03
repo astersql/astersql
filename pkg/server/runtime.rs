@@ -835,6 +835,34 @@ struct ConcreteTiDBContext {
 }
 
 pub(crate) enum SessionRequest {
+    AllowsTiFlashFallback {
+        response: mpsc::SyncSender<bool>,
+    },
+    SetTiFlashFallbackActive {
+        active: bool,
+        response: mpsc::SyncSender<()>,
+    },
+    CaptureMysqlBatchWarnings {
+        preceding_sql: String,
+        response: mpsc::SyncSender<ConnResult<()>>,
+    },
+    AppendMysqlRetryWarnings {
+        include_batch_warnings: bool,
+        execution_error: Option<(u16, String)>,
+        timeout: Option<String>,
+        response: mpsc::SyncSender<u16>,
+    },
+    #[cfg(test)]
+    SetStmtRetryFault {
+        operation: &'static str,
+        timeouts: Vec<usize>,
+        errors: Vec<usize>,
+        response: mpsc::SyncSender<()>,
+    },
+    #[cfg(test)]
+    TiFlashEnabled {
+        response: mpsc::SyncSender<bool>,
+    },
     SplitRegisteredSQL {
         sql: String,
         response: mpsc::SyncSender<ConnResult<Vec<String>>>,
@@ -1119,8 +1147,70 @@ fn run_session_worker(
         return;
     }
     let mut results = super::protocol_result::WorkerResults::new(result_sender);
+    let mut fallback_read_engines = None;
+    let mut mysql_batch_warnings = Vec::new();
     while let Ok(request) = requests.recv() {
         match request {
+            SessionRequest::AllowsTiFlashFallback { response } => {
+                let allowed = session.WithSessionVars(|vars| {
+                    vars.GetSystemVar(astersql_sessionctx_vardef::TiDBAllowFallbackToTiKV)
+                        .is_some_and(|value| value == "tiflash")
+                });
+                let _ = response.send(allowed);
+            }
+            SessionRequest::SetTiFlashFallbackActive { active, response } => {
+                if active {
+                    fallback_read_engines = Some(session.begin_protocol_tiflash_fallback());
+                } else if let Some(previous) = fallback_read_engines.take() {
+                    session.end_protocol_tiflash_fallback(previous);
+                }
+                let _ = response.send(());
+            }
+            SessionRequest::CaptureMysqlBatchWarnings {
+                preceding_sql,
+                response,
+            } => {
+                let capture = session
+                    .mysql_batch_parser_warnings(&preceding_sql)
+                    .map(|warnings| mysql_batch_warnings = warnings)
+                    .map_err(session_protocol_error);
+                let _ = response.send(capture);
+            }
+            SessionRequest::AppendMysqlRetryWarnings {
+                include_batch_warnings,
+                execution_error,
+                timeout,
+                response,
+            } => {
+                let warnings = if include_batch_warnings {
+                    mysql_batch_warnings.as_slice()
+                } else {
+                    &[]
+                };
+                let _ = response.send(session.append_mysql_retry_warnings(
+                    warnings,
+                    execution_error,
+                    timeout,
+                ));
+            }
+            #[cfg(test)]
+            SessionRequest::SetStmtRetryFault {
+                operation,
+                timeouts,
+                errors,
+                response,
+            } => {
+                results.set_retry_fault(operation, timeouts, errors);
+                let _ = response.send(());
+            }
+            #[cfg(test)]
+            SessionRequest::TiFlashEnabled { response } => {
+                let enabled = session.WithSessionVars(|vars| {
+                    vars.GetIsolationReadEngines()
+                        .contains(&astersql_kv::StoreType::TiFlash)
+                });
+                let _ = response.send(enabled);
+            }
             SessionRequest::PgSessionIdentity { response } => {
                 let _ = response.send(
                     session
@@ -1770,7 +1860,13 @@ fn pg_sql_function_ddl(
 }
 
 pub(crate) fn session_protocol_error(error: astersql_session::SessionError) -> ConnError {
-    if let Some(cause) = astersql_parser_terror::errors::Cause(Some(&error.clone().into_shared()))
+    let shared = error.clone().into_shared();
+    if astersql_store_driver_error::ErrTiFlashServerTimeout.Equal(Some(&shared)) {
+        return ConnError::TiFlashServerTimeout(
+            astersql_store_driver_error::ErrTiFlashServerTimeout.GetMsg(),
+        );
+    }
+    if let Some(cause) = astersql_parser_terror::errors::Cause(Some(&shared))
         && let Some(normalized) = cause.downcast_ref::<astersql_parser_terror::errors::Error>()
         && matches!(normalized.Code(), 3140 | 3143)
     {
@@ -1834,6 +1930,19 @@ fn execute_on_session(
         let execution = session.execute(&statement).map_err(session_protocol_error);
         cancellation.Reset();
         let record_sets = execution?;
+        #[cfg(test)]
+        if let Some(streaming) = streaming.as_deref()
+            && let Err(error) = streaming.check_retry_execution(|| {
+                session.WithSessionVars(|vars| {
+                    vars.GetIsolationReadEngines()
+                        .contains(&astersql_kv::StoreType::TiFlash)
+                })
+            })
+        {
+            drop(record_sets);
+            session.FinishProtocolResponse(Duration::ZERO);
+            return Err(error);
+        }
         let state = map_protocol_state(session.protocol_state());
         if record_sets.is_empty() {
             results.push(QueryResult {
@@ -2046,6 +2155,19 @@ fn execute_prepared_on_session(
         .map_err(session_protocol_error);
     cancellation.Reset();
     let mut record_sets = execution?;
+    #[cfg(test)]
+    if let Some(streaming) = streaming.as_deref()
+        && let Err(error) = streaming.check_retry_execution(|| {
+            session.WithSessionVars(|vars| {
+                vars.GetIsolationReadEngines()
+                    .contains(&astersql_kv::StoreType::TiFlash)
+            })
+        })
+    {
+        drop(record_sets);
+        session.FinishProtocolResponse(Duration::ZERO);
+        return Err(error);
+    }
     if record_sets.len() > 1 {
         return Err(ConnError::Session(
             "prepared SQL returned multiple result sets".to_owned(),
@@ -2206,6 +2328,35 @@ pub(crate) fn protocol_value(value: String) -> Value {
 }
 
 impl ConcreteTiDBContext {
+    fn execute_streaming_statements(
+        &self,
+        statements: Vec<String>,
+    ) -> ConnResult<Vec<QueryResult>> {
+        if let Some(statement) = statements.last() {
+            *self
+                .last_statement
+                .lock()
+                .map_err(|_| ConnError::Poisoned("last statement"))? =
+                astersql_privilege_privileges::pg_scram_sql_for_observation(statement).to_owned();
+        }
+        let (response_tx, response_rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::ExecuteStreaming {
+            statements,
+            response: response_tx,
+        })?;
+        let mut results = response_rx.recv().map_err(packet_error)??;
+        for result in &mut results {
+            result.response_lifecycle = Some(self.response_lifecycle()?);
+        }
+        if let Some(result) = results.last() {
+            *self
+                .state
+                .lock()
+                .map_err(|_| ConnError::Poisoned("session state"))? = result.state.clone();
+        }
+        Ok(results)
+    }
+
     fn split_registered_sql(&self, sql: &str) -> ConnResult<Vec<String>> {
         match SplitSQLStatementsWithDialect(sql, self.dialect) {
             Ok(statements) => Ok(statements),
@@ -2907,29 +3058,95 @@ impl TiDBContext for ConcreteTiDBContext {
                 "multi-statement execution is disabled".to_owned(),
             ));
         }
-        if let Some(statement) = statements.last() {
-            *self
-                .last_statement
-                .lock()
-                .map_err(|_| ConnError::Poisoned("last statement"))? =
-                astersql_privilege_privileges::pg_scram_sql_for_observation(statement).to_owned();
+        self.execute_streaming_statements(statements)
+    }
+
+    fn split_mysql_query(
+        &self,
+        sql: &str,
+        multi: bool,
+        cancel: &CancellationToken,
+    ) -> ConnResult<Option<Vec<String>>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ConnError::Session("session is closed".to_owned()));
         }
-        let (response_tx, response_rx) = mpsc::sync_channel(1);
-        self.send_request(SessionRequest::ExecuteStreaming {
-            statements,
-            response: response_tx,
+        self.ensure_not_cancelled(cancel)?;
+        let statements = self.split_registered_sql(sql)?;
+        self.in_multi_statements
+            .store(statements.len() > 1, Ordering::Release);
+        if !multi && statements.len() > 1 {
+            return Err(ConnError::Session(
+                "multi-statement execution is disabled".to_owned(),
+            ));
+        }
+        if let Some((_, preceding)) = statements.split_last()
+            && !preceding.is_empty()
+        {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.send_request(SessionRequest::CaptureMysqlBatchWarnings {
+                preceding_sql: preceding.join("\n; "),
+                response: tx,
+            })?;
+            rx.recv().map_err(packet_error)??;
+        }
+        Ok(Some(statements))
+    }
+
+    fn execute_mysql_text_statement(
+        &self,
+        sql: &str,
+        cancel: &CancellationToken,
+    ) -> ConnResult<Vec<QueryResult>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ConnError::Session("session is closed".to_owned()));
+        }
+        self.ensure_not_cancelled(cancel)?;
+        self.execute_streaming_statements(vec![sql.to_owned()])
+    }
+
+    fn allows_tiflash_fallback(&self) -> ConnResult<bool> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::AllowsTiFlashFallback { response: tx })?;
+        rx.recv().map_err(packet_error)
+    }
+
+    fn set_tiflash_fallback_active(&self, active: bool) -> ConnResult<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::SetTiFlashFallbackActive {
+            active,
+            response: tx,
         })?;
-        let mut results = response_rx.recv().map_err(packet_error)??;
-        for result in &mut results {
-            result.response_lifecycle = Some(self.response_lifecycle()?);
-        }
-        if let Some(result) = results.last() {
-            *self
-                .state
-                .lock()
-                .map_err(|_| ConnError::Poisoned("session state"))? = result.state.clone();
-        }
-        Ok(results)
+        rx.recv().map_err(packet_error)
+    }
+
+    fn append_mysql_retry_warnings(
+        &self,
+        include_batch_warnings: bool,
+        execution_error: Option<&ConnError>,
+        timeout: Option<&ConnError>,
+    ) -> ConnResult<Option<u16>> {
+        let timeout = match timeout {
+            Some(ConnError::TiFlashServerTimeout(message)) => Some(message.clone()),
+            _ => None,
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::AppendMysqlRetryWarnings {
+            include_batch_warnings,
+            execution_error: execution_error.map(|error| {
+                (
+                    crate::conn::mysql_error_code_and_state(error).0,
+                    error.to_string(),
+                )
+            }),
+            timeout,
+            response: tx,
+        })?;
+        let count = rx.recv().map_err(packet_error)?;
+        self.state
+            .lock()
+            .map_err(|_| ConnError::Poisoned("session state"))?
+            .warning_count = count;
+        Ok(Some(count))
     }
 
     fn field_list(&self, table: &str, wildcard: &str) -> ConnResult<Vec<ColumnInfo>> {
@@ -3033,6 +3250,32 @@ impl TiDBContext for ConcreteTiDBContext {
         _cancel: &CancellationToken,
     ) -> ConnResult<Option<QueryResult>> {
         Err(ConnError::UnsupportedCommand(command as u8))
+    }
+
+    #[cfg(test)]
+    fn stmt_retry_fault_for_test(
+        &self,
+        operation: &'static str,
+        timeouts: Vec<usize>,
+        errors: Vec<usize>,
+    ) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::SetStmtRetryFault {
+            operation,
+            timeouts,
+            errors,
+            response: tx,
+        })
+        .unwrap();
+        rx.recv().unwrap();
+    }
+
+    #[cfg(test)]
+    fn tiflash_enabled_for_test(&self) -> bool {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::TiFlashEnabled { response: tx })
+            .unwrap();
+        rx.recv().unwrap()
     }
 
     #[cfg(test)]

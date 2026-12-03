@@ -1799,6 +1799,89 @@ impl ConcreteSession {
         self.parse_registered_with_warnings(sql, mode)
     }
 
+    /// Temporarily remove TiFlash from the planner's effective engines and
+    /// the compatibility setting read by older plan paths.
+    pub fn begin_protocol_tiflash_fallback(
+        &self,
+    ) -> (
+        Option<std::collections::HashSet<astersql_kv::StoreType>>,
+        String,
+    ) {
+        let mut engines = self.session_vars.GetIsolationReadEngines();
+        engines.remove(&astersql_kv::StoreType::TiFlash);
+        let previous = self
+            .session_vars
+            .SetAlternativeIsolationReadEnginesOverride(Some(engines));
+        let mut state = self.state.borrow_mut();
+        let without_tiflash = state
+            .isolation_read_engines
+            .split(',')
+            .filter(|engine| engine.trim() != "tiflash")
+            .collect::<Vec<_>>()
+            .join(",");
+        let previous_sql = std::mem::replace(&mut state.isolation_read_engines, without_tiflash);
+        (previous, previous_sql)
+    }
+
+    pub fn end_protocol_tiflash_fallback(
+        &self,
+        (engines, legacy_engines): (
+            Option<std::collections::HashSet<astersql_kv::StoreType>>,
+            String,
+        ),
+    ) {
+        self.session_vars
+            .SetAlternativeIsolationReadEnginesOverride(engines);
+        self.state.borrow_mut().isolation_read_engines = legacy_engines;
+    }
+
+    /// Own the parser warnings before any statement in the batch changes its context.
+    pub fn mysql_batch_parser_warnings(&self, sql: &str) -> SessionResult<Vec<(u16, String)>> {
+        Ok(self
+            .parse_protocol_sql(sql)?
+            .1
+            .into_iter()
+            .map(|warning| (warning.code, warning.message))
+            .collect())
+    }
+
+    /// Add the original timeout to the diagnostics already built by this attempt.
+    pub fn append_mysql_retry_warnings(
+        &self,
+        batch_warnings: &[(u16, String)],
+        execution_error: Option<(u16, String)>,
+        timeout: Option<String>,
+    ) -> u16 {
+        let mut state = self.state.borrow_mut();
+        state.current_warnings.splice(
+            0..0,
+            batch_warnings
+                .iter()
+                .map(|(code, message)| SessionWarning::warning_with_code(*code, message.clone())),
+        );
+        if let Some((code, message)) = execution_error {
+            let warning = SessionWarning::error_with_code(code, message);
+            if !state.current_warnings.iter().any(|existing| {
+                existing.level == warning.level
+                    && existing.code == warning.code
+                    && existing.message == warning.message
+            }) {
+                state.current_warnings.push(warning);
+            }
+        }
+        if let Some(message) = timeout {
+            let code = astersql_errno::errcode::ErrTiFlashServerTimeout;
+            state
+                .current_warnings
+                .push(SessionWarning::error_with_code(code, message));
+            self.session_vars.StmtCtx.AppendError(
+                astersql_store_driver_error::ErrTiFlashServerTimeout.GenWithStackByArgs(&[]),
+            );
+        }
+        state.last_warnings = state.current_warnings.clone();
+        state.current_warnings.len().min(u16::MAX as usize) as u16
+    }
+
     /// Resolve original engine result types without executing or registering a
     /// statement. This uses the same AST/catalog resolver as prepared metadata.
     pub fn describe_result_fields(&self, sql: &str) -> SessionResult<Vec<ConcreteResultField>> {
@@ -7934,6 +8017,11 @@ impl ConcreteSession {
                     self.session_vars
                         .SetHintSystemVarWithOldState(&name, &value)
                         .map_err(|error| session_error("set planner isolation engines", error))?;
+                }
+                astersql_sessionctx_vardef::TiDBAllowFallbackToTiKV => {
+                    self.session_vars
+                        .SetHintSystemVarWithOldState(&name, value.trim_matches(['\'', '"']))
+                        .map_err(|error| session_error("set fallback engine", error))?;
                 }
                 "tiflash_fastscan" => {
                     self.state.borrow_mut().tiflash_fastscan = variable_is_on(&value);
