@@ -72,6 +72,111 @@ fn query(
 }
 
 #[test]
+fn mysql_mv_index_merge_uses_trailing_ranges_and_rechecks_before_limit() {
+    use astersql_parser_mysql::r#type::TypeLonglong;
+
+    let (_domain, session) = CreateAnalyzeSession().expect("relational query session");
+    execute(&session, "create database mv_ranges");
+    execute(&session, "use mv_ranges");
+    execute(
+        &session,
+        "create table t(id bigint primary key, a bigint, j json,
+         index items((cast(j as signed array)), id))",
+    );
+    execute(
+        &session,
+        r#"insert into t values (101,999,'["1"]'), (102,1,'[1]'),
+            (103,1,'[1,2]'), (104,1,'[2]'), (105,200,'[1]')"#,
+    );
+
+    let keyset = "select /*+ use_index_merge(t, items) */ id from t
+                  where 1 member of(j) and 100 < id order by id limit 2 offset 1";
+    let mut plan = session
+        .execute(&format!("explain format='plan_tree' {keyset}"))
+        .expect("explain multi-valued keyset path")
+        .remove(0);
+    let mut explain = Vec::new();
+    while let Some(row) = plan.Next().expect("read plan row") {
+        explain.push(row);
+    }
+    assert!(explain.iter().any(|row| row[0].ends_with("IndexMerge")
+        && row[3].contains("limit embedded(offset:1, count:2)")));
+    assert!(explain.iter().any(|row| row[0].ends_with("IndexRangeScan")
+        && row[3].contains("range:(1 100,1 +inf], keep order:true")));
+    query(
+        &session,
+        keyset,
+        &["id"],
+        &[TypeLonglong],
+        &[&["103"], &["105"]],
+    );
+    query(
+        &session,
+        "select /*+ use_index_merge(t, items) */ id from t
+         where json_contains(j, '[1,2]') and id > 100 order by id",
+        &["id"],
+        &[TypeLonglong],
+        &[&["103"]],
+    );
+    query(
+        &session,
+        "select /*+ use_index_merge(t, items) */ id from t
+         where 1 member of(j) and id > a order by id",
+        &["id"],
+        &[TypeLonglong],
+        &[&["102"], &["103"]],
+    );
+}
+
+#[test]
+fn mysql_mv_index_merge_intersects_distinct_arrays_with_a_string_range() {
+    let (_domain, session) = CreateAnalyzeSession().expect("relational query session");
+    execute(&session, "create database mv_intersection");
+    execute(&session, "use mv_intersection");
+    execute(
+        &session,
+        "create table t(a int, b varchar(30), c float, j json, id int primary key,
+         index a_path(c, (cast(j->'$.a' as unsigned array)), b),
+         index c_path(a, (cast(j->'$.c' as unsigned array))))",
+    );
+    execute(
+        &session,
+        r#"insert into t values (1,'bcd',10,'{"a":[3],"c":[3]}',4),
+            (1,'bcd',10,'{"a":[3],"c":[2]}',5), (1,'aaa',10,'{"a":[3],"c":[3]}',6)"#,
+    );
+    let sql = "select /*+ use_index_merge(t, a_path, c_path) */ id from t
+               where a = 1 and b > 'abc' and b not like '%test%' and c = 10
+               and 3 member of(j->'$.a') and 3 member of(j->'$.c')";
+    let mut plan = session
+        .execute(&format!("explain format='plan_tree' {sql}"))
+        .expect("explain multi-valued intersection")
+        .remove(0);
+    let mut rows = Vec::new();
+    while let Some(row) = plan.Next().expect("read plan row") {
+        rows.push(row);
+    }
+    assert!(rows.iter().any(|row| row[3] == "type: intersection"));
+    assert!(rows.iter().any(|row| row[2].contains("index:a_path(")
+        && row[3].contains(r#"range:(10 3 "abc",10 3 +inf]"#)));
+    assert!(
+        rows.iter()
+            .any(|row| row[2].contains("index:c_path(") && row[3].contains("range:[1 3,1 3]"))
+    );
+    query(&session, sql, &["id"], &[TypeLong], &[&["4"]]);
+    execute(
+        &session,
+        r#"insert into t values (1,'bcd',10,'{"a":[3],"c":[3]}',7)"#,
+    );
+    query(
+        &session,
+        &format!("{sql} order by id desc limit 1"),
+        &["id"],
+        &[TypeLong],
+        &[&["7"]],
+    );
+}
+
+#[test]
 fn common_mysql_aggregate_join_subquery_and_union_queries_match_expected_rows() {
     use astersql_parser_mysql::r#type::{TypeLong, TypeLonglong, TypeNewDecimal, TypeVarchar};
 

@@ -1,6 +1,6 @@
 # Rust 文件说明文档新增清单
 
-清单登记 2647 个含实际业务逻辑的非测试 Rust 文件，每个文件对应一个同目录的 `<文件名>.rs.md`。此清单是计划范围清单；真正的阅读勾选清单将在执行阶段生成到 `docs/rust-architecture/README.md`。
+清单登记 2648 个含实际业务逻辑的非测试 Rust 文件，每个文件对应一个同目录的 `<文件名>.rs.md`。此清单是计划范围清单；真正的阅读勾选清单将在执行阶段生成到 `docs/rust-architecture/README.md`。
 
 维护规则：修改含实际业务逻辑的合格生产 `.rs` 文件时，必须同步更新同目录的同名 `.rs.md`；新增合格生产 `.rs` 文件时，必须新建同目录说明并加入本清单。
 
@@ -1989,6 +1989,7 @@
 ## pkg/session
 
 - [ ] [`pkg/session/runtime/migration.rs.md`](../pkg/session/runtime/migration.rs.md)
+- [ ] [`pkg/session/runtime/mv_index_merge.rs.md`](../pkg/session/runtime/mv_index_merge.rs.md)
 - [ ] [`pkg/session/runtime/mv_service.rs.md`](../pkg/session/runtime/mv_service.rs.md)
 - [ ] [`pkg/session/runtime/mview_compare.rs.md`](../pkg/session/runtime/mview_compare.rs.md)
 - [ ] [`pkg/session/runtime/mview_refresh.rs.md`](../pkg/session/runtime/mview_refresh.rs.md)

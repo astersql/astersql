@@ -1418,6 +1418,7 @@ pub(crate) struct RelationalSecondaryIndexAccess {
 pub(crate) struct RelationalIndexMergeAccess {
     pub(crate) branches: Vec<RelationalSecondaryIndexAccess>,
     pub(crate) intersection: bool,
+    pub(crate) ordered_keyset: bool,
 }
 
 fn local_secondary_index_table_ids(table: &astersql_meta_model::TableInfo) -> Vec<i64> {
@@ -2606,6 +2607,7 @@ impl ConcreteSession {
         Ok(Some(RelationalIndexMergeAccess {
             branches,
             intersection,
+            ordered_keyset: false,
         }))
     }
 
@@ -2884,6 +2886,13 @@ impl ConcreteSession {
                 |read_ts| Ok(kv::NewVersion(read_ts)),
             )
         })?;
+        if access.ordered_keyset
+            && let Some(window) = embedded_limit
+            && let Some(predicate) = predicate
+            && let [branch] = access.branches.as_slice()
+        {
+            return self.scan_ordered_mv_index_window(table, branch, version, predicate, window);
+        }
         let branch_requests = self
             .state
             .borrow()
@@ -2961,6 +2970,85 @@ impl ConcreteSession {
             return execute_relational_limit(rows, Some(window));
         }
         Ok(rows)
+    }
+
+    fn scan_ordered_mv_index_window(
+        &self,
+        table: &astersql_meta_model::TableInfo,
+        access: &RelationalSecondaryIndexAccess,
+        version: kv::Version,
+        predicate: &ast::ExprNode,
+        window: RelationalLimitWindow,
+    ) -> SessionResult<Vec<RelationalRow>> {
+        let [(lower, upper, false)] = access.ranges.as_slice() else {
+            return Ok(Vec::new());
+        };
+        if window.count == 0 {
+            return Ok(Vec::new());
+        }
+        let fields = table
+            .Columns
+            .iter()
+            .map(|column| (column.ID, Box::new(column.FieldType.clone())))
+            .collect();
+        self.domain.storage().with_storage(|store| {
+            let mut snapshot = store.GetSnapshot(version);
+            snapshot.SetOption(
+                kv::ScanBatchSize,
+                Some(Box::new(
+                    window
+                        .offset
+                        .saturating_add(window.count)
+                        .clamp(1, RELATIONAL_OFFSET_SCAN_BATCH_SIZE),
+                )),
+            );
+            let mut iterator = snapshot
+                .Iter(lower.clone(), Some(upper.clone()))
+                .map_err(|error| session_error("scan ordered multi-valued index", error))?;
+            let result = (|| {
+                let mut rows = Vec::new();
+                let mut offset = window.offset;
+                while iterator.Valid() {
+                    let handle = astersql_tablecodec::DecodeIndexHandle(
+                        iterator.Key().0,
+                        iterator.Value().to_vec(),
+                        access.index.Columns.len(),
+                    )
+                    .map_err(|error| {
+                        session_error("decode ordered multi-valued index handle", error)
+                    })?
+                    .ok_or_else(|| SessionError::new("multi-valued index entry has no handle"))?;
+                    let key = kv::Key(
+                        astersql_tablecodec::EncodeRowKeyWithHandle(table.ID, handle.Copy()).0,
+                    );
+                    let value = snapshot
+                        .Get(&kv::Context::todo(), key, &[])
+                        .map_err(|error| {
+                            session_error("probe ordered multi-valued index", error)
+                        })?;
+                    let row =
+                        decode_relational_row_value(table, &fields, handle.as_ref(), &value.Value)?;
+                    let mut matching =
+                        self.filter_relational_query_rows(vec![row], predicate, table)?;
+                    if let Some(row) = matching.pop() {
+                        if offset > 0 {
+                            offset -= 1;
+                        } else {
+                            rows.push(row);
+                            if rows.len() == window.count {
+                                break;
+                            }
+                        }
+                    }
+                    iterator.Next().map_err(|error| {
+                        session_error("advance ordered multi-valued index", error)
+                    })?;
+                }
+                Ok(rows)
+            })();
+            iterator.Close();
+            result
+        })
     }
 
     /// 使用与 Go 相同的 PlanBuilder→DoOptimize→TableReader 展平链生成 COUNT DAG。

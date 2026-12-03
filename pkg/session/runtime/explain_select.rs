@@ -5819,6 +5819,20 @@ impl ConcreteSession {
                     source.Source.Name.L
                 ))
             })?;
+        let alias = if source.AsName.L.is_empty() {
+            source.Source.Name.L.as_str()
+        } else {
+            source.AsName.L.as_str()
+        };
+        if format.eq_ignore_ascii_case("plan_tree")
+            && let Some(choice) =
+                super::mv_index_merge::choose_mv_index_merge(&table, statement, alias)
+            && let Some(rows) = super::mv_index_merge::explain_mv_index_merge(
+                choice, &table, statement, database, alias,
+            )?
+        {
+            return Ok(rows);
+        }
         // Show the optimizer's aggregation decision when uniqueness depends
         // on a predicate. The single-table renderer only shows the scan input.
         if format.eq_ignore_ascii_case("plan_tree")

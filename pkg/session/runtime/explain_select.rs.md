@@ -28,6 +28,7 @@
 - `explain_partition_integration_plan` 为分区集成和若干 DML/SELECT golden 形状返回 `Option<ConcreteRecordSet>`；`dispatch.rs:3016,3094` 与主入口内部都会调用它。
 - `explain_redact_corpus_plan`/`redact_plan_literals` 以带 `‹...›` 标记的基准树为模板，在 `redact_log=ON` 时仅用 `?` 替换字面量，不改变计划形状。
 - `explain_index_merge_order_plan`、`explain_intersection_index_merge_plan`、`ordered_index_merge_union_plan`、`index_merge_intersection_lines`、`static_partition_intersection_lines` 补足 compact optimizer 尚未统一暴露的 IndexMerge 物理候选和分区树形。
+- 单表四列计划树先尝试会话的多值 IndexMerge 候选，再处理普通索引和表路径。范围与执行共享候选，不依赖查询文本或固定表名。
 - `explain_join_casetest_plan`、`explain_enforce_mpp_casetest_plan`、`outer2inner_compat_plan`、`list_columns_compat_plan` 覆盖需精确保留 Go casetest 树形的局部形状；`outer2inner_compat_plan` 刻意用完整规范化 SQL 匹配，避免影响无关查询。
 - `list_partition_selection_lines`、`partition_index_range_lines`、`wrap_partition_sort`、`composite_partition_point_lines`、`handle_partition_point_lines` 组装分区 selection/index range/point-get 子树。
 

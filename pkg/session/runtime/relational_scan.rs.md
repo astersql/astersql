@@ -19,7 +19,7 @@
 
 - `RelationalRowScanRange = (kv::Key, kv::Key, bool)`：半开区间的起止键与逆序标记。调用者必须维持 `start < end`，第三项决定 `Iter` 或 `IterReverse`。
 - `RelationalSecondaryIndexAccess`：选中的 `IndexInfo` 与按物理表展开的索引键范围；仅接受 public、可见、非 primary/MV/global/partial 的本地索引。
-- `RelationalIndexMergeAccess`：多个二级索引分支以及 union（OR）或 intersection（AND）模式。
+- `RelationalIndexMergeAccess`：二级索引分支以及 union 或 intersection 模式。多值索引可以使用单分支，并在安全的聚簇主键顺序下执行带复查的有序窗口。
 - `scan_relational_rows*` / `scan_relational_row_ranges*`：记录前缀或范围扫描的基础层，负责迭代器关闭、OFFSET 消费和有限行解码。
 - `decode_relational_row_value`：从 tablecodec datum map 生成 `RelationalRow`；这是处理 schema evolution、handle 恢复和虚拟生成列的集中入口。
 - `relational_scan_column`、`planned_table_reader_{dag,select_dag}`、`relational_count_dag`：把元数据/物理计划编码为 tipb executor 链；前者保留字段类型、排序规则、flags、数组与 PK-handle 信息。

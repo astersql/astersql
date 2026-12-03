@@ -60,6 +60,7 @@
 - crate 根 [`lib.rs`](lib.rs) 公开模块，并在 `#[cfg(test)]` 下以独立文件挂载 [`indexmerge_path_test.rs`](indexmerge_path_test.rs)。
 - RustCodeGraph 的文件节点显示本文件被 `indexmerge_unfinished_path.rs` 及相关测试引用；源码核对确认 OR 模块调用 `generateNormalIndexPartialPath`、`accessPathsForConds`、`collectFilters4MVIndex`、`buildPartialPaths4MVIndexWithPath`、`checkAccessFilter4IdxCol`、`isMVIndexPath` 和 `split_dnf`。
 - 当前没有 Rust 生产调用者调用总入口 `generateIndexMergePath`。Rust 规划数据源中的现有 DNF union 接线位于 [`operator/logicalop/logical_datasource.rs`](operator/logicalop/logical_datasource.rs)，没有使用 `IndexMergeDataSource`。
+- MySQL 会话的显式多值 IndexMerge 适配器直接使用数组谓词收集器和局部范围构造器。它从表元数据和 SQL AST 组装输入，并将同一候选用于计划树和 KV 范围。
 - Go 主链则由 [`stats.go`](stats.go) 约第 152 行调用 Go `generateIndexMergePath`，随后约第 155 行单独调用 Go `cleanAccessPathForFTS`。
 
 下游依赖：

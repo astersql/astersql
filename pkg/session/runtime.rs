@@ -73,6 +73,7 @@ mod mlog_purge;
 pub(crate) use mlog_purge::purge_mlog_snapshot_batch;
 pub(crate) use mlog_purge::run_mlog_purge_tick;
 mod migration;
+mod mv_index_merge;
 mod mv_service;
 mod mview_compare;
 #[cfg(test)]

@@ -51,7 +51,7 @@ RustCodeGraph 的节点证据显示，`execute_relational_select` 定义于本�
 1. 收集物理表源并拒绝同一语句混用当前读与 AS OF 读；检查每个表的 `SelectPriv`。
 2. 消费 `pending_stale_read_ts` 或计算 AS OF 时间戳，按历史 catalog version/当前 MDL snapshot 解析表；本地临时表优先。
 3. 对 point equality 更新 chunk allocator 策略，验证显式向量索引与 ORDER BY 距离度量匹配；解析右表和 LIMIT。
-4. 收集谓词列并判定 READ COMMITTED、锁类型、主键范围、二级索引和 index merge；用 `record_select_request` 记录选择的 `TableReader`、`IndexLookup` 或 `IndexMerge` 路径。
+4. 收集谓词列并判定 READ COMMITTED、锁类型、主键范围、二级索引和 index merge。MySQL 单表快照读优先尝试显式提示的多值索引候选，再尝试普通范围。用 `record_select_request` 记录最终选择。
 5. 仅在无窗口、无分区/连接/锁/分组/HAVING/DISTINCT 等条件下推 LIMIT；标量非空常量 `COUNT` 可直接走计数；满足 TiFlash、向量索引、L2 升序和 LIMIT 等条件时可走 ANN TopK。
 6. 按隔离级别和访问路径扫描；再应用显式分区过滤、最多一个右表的行连接及 WHERE。普通过滤通过 `filter_relational_query_rows` 保持 SQL 三值逻辑。
 7. 对锁定读重新读取最新值并叠加事务本地变更，构造行键与唯一键，执行 NOWAIT/WAIT 锁；加锁后再次扫描。乐观事务则把读取行写入事务缓冲，并记录冲突键和内存统计。

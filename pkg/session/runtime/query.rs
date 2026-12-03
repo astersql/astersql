@@ -8876,9 +8876,35 @@ impl ConcreteSession {
                 )
             }))
         .then(|| statement.OrderBy[0].Desc);
-        let primary_key_access_ranges = statement.Where.as_ref().and_then(|predicate| {
-            relational_primary_key_scan_ranges(&table, predicate, primary_key_order)
-        });
+        let mv_index_merge = if self.sql_dialect() == ast::SqlDialect::MySQL
+            && right_table.is_none()
+            && !read_committed
+            && !has_lock
+            && self.state.borrow().transaction.is_none()
+            && source.Source.PartitionNames.is_empty()
+        {
+            let alias = if source.AsName.L.is_empty() {
+                source.Source.Name.L.as_str()
+            } else {
+                source.AsName.L.as_str()
+            };
+            match super::mv_index_merge::choose_mv_index_merge(&table, statement, alias) {
+                Some(super::mv_index_merge::MvIndexMergeChoice::Merge(plan)) => {
+                    Some(plan.execution_access(&table, self.dml_type_flags())?)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let uses_mv_index_merge = mv_index_merge.is_some();
+        let primary_key_access_ranges = (!uses_mv_index_merge)
+            .then(|| {
+                statement.Where.as_ref().and_then(|predicate| {
+                    relational_primary_key_scan_ranges(&table, predicate, primary_key_order)
+                })
+            })
+            .flatten();
         // The same complete-key candidates must bound SELECT even without a
         // pushed LIMIT. Keep them separate from LIMIT safety: a common handle
         // can still have residual predicates to evaluate after reading the row.
@@ -8915,8 +8941,7 @@ impl ConcreteSession {
         let uses_hinted_timestamp_index = hinted_timestamp_index.is_some();
         let secondary_index_access = hinted_timestamp_index
             .or_else(|| {
-                primary_key_access_ranges
-                    .is_none()
+                (primary_key_access_ranges.is_none() && !uses_mv_index_merge)
                     .then(|| self.relational_secondary_index_access(&table, statement))
                     .flatten()
             })
@@ -8926,12 +8951,13 @@ impl ConcreteSession {
                 }
                 access
             });
-        let index_merge_access =
-            if primary_key_access_ranges.is_none() && secondary_index_access.is_none() {
-                self.relational_index_merge_access(&table, statement)?
-            } else {
-                None
-            };
+        let index_merge_access = if uses_mv_index_merge {
+            mv_index_merge
+        } else if primary_key_access_ranges.is_none() && secondary_index_access.is_none() {
+            self.relational_index_merge_access(&table, statement)?
+        } else {
+            None
+        };
         let (request_access_path, request_count) = if index_merge_access.is_some() {
             ("IndexMerge", 3)
         } else if secondary_index_access
@@ -8997,9 +9023,11 @@ impl ConcreteSession {
         });
         let index_merge_embedded_window = limit_window.filter(|_| {
             limit_pushdown_safe
-                && index_merge_access
-                    .as_ref()
-                    .is_some_and(|access| access.intersection)
+                && index_merge_access.as_ref().is_some_and(|access| {
+                    access.ordered_keyset
+                        || (access.intersection
+                            && (!uses_mv_index_merge || statement.OrderBy.is_empty()))
+                })
                 && self.state.borrow().transaction.is_none()
         });
         let scan_limit = limit_window
