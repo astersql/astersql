@@ -1087,7 +1087,7 @@ impl LogicalJoin {
         let child_sets = self
             .Children_mut()
             .iter_mut()
-            .map(|child| child.base_mut().ExtractFD().clone())
+            .map(|child| child.ExtractFD().clone())
             .collect::<Vec<_>>();
         let mut result = match self.JoinType {
             JoinType::LeftOuterJoin

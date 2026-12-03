@@ -7,7 +7,7 @@ use property::SortItem;
 
 use crate::{
     find_max_prefix_len, is_sort_prop_compatible_with_join_keys, move_equal_to_other_conditions,
-    reorder_by_offsets,
+    reorder_by_offsets, try_to_get_child_req_prop,
 };
 
 fn column(id: i64) -> Column {
@@ -80,4 +80,48 @@ fn sort_property_may_skip_only_leading_constant_join_keys() {
         &keys,
         &HashSet::from([1, 2]),
     ));
+}
+
+#[test]
+fn test_get_merge_join_commit_4cf8049() {
+    use base::JoinType;
+    use property::{NewPhysicalProperty, PhysicalProperty, RootTaskType};
+
+    let left = [column(1), column(2)];
+    let right = [column(3), column(4)];
+    assert!(
+        try_to_get_child_req_prop(
+            JoinType::InnerJoin,
+            &left,
+            &right,
+            &PhysicalProperty::default(),
+            || panic!("a candidate with no required order must skip FD extraction"),
+        )
+        .is_some()
+    );
+    let mut prop = NewPhysicalProperty(RootTaskType, &[left[1].clone()], true, f64::MAX, false);
+    prop.NoCopPushDown = true;
+    let empty_constants = HashSet::new();
+    assert!(
+        try_to_get_child_req_prop(JoinType::InnerJoin, &left, &right, &prop, || {
+            &empty_constants
+        })
+        .is_none()
+    );
+    let constants = HashSet::from([left[0].UniqueID]);
+    let (desc, [left_prop, right_prop]) =
+        try_to_get_child_req_prop(JoinType::InnerJoin, &left, &right, &prop, || &constants)
+            .expect("the leading constant can be skipped for order matching");
+    assert!(desc);
+    for (child, keys) in [(left_prop, left), (right_prop, right)] {
+        assert!(child.NoCopPushDown);
+        assert_eq!(child.SortItems.len(), keys.len());
+        assert!(
+            child
+                .SortItems
+                .iter()
+                .zip(keys)
+                .all(|(item, key)| { item.Desc && item.Col.EqualColumn(&key) })
+        );
+    }
 }

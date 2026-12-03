@@ -2,12 +2,13 @@
 
 ## 文件定位
 
-Go 的 `GetMergeJoin` 同时负责候选枚举、排序属性匹配、提示冲突和强制 Merge Join；Rust 的同名函数只从 `LogicalJoin` 抽取基类字段并构造单个节点，候选属性处理由上游规划代码承担。
+Rust 的 `GetMergeJoin` 从 `LogicalJoin` 构造单个节点。`GetMergeJoinCandidates` 负责规范规划路径中利用孩子现有顺序的候选枚举及属性匹配，强制归并仍由规划器的 hint 路径处理。
 
 ## 核心职责
 
 - `PhysicalMergeJoin` 表示需要两侧输入按连接键有序的二元物理连接节点；`Desc` 记录归并方向，`CompareFuncs` 为每个已物化左连接键保存一个比较函数槽位。
 - `GetMergeJoin` 将 `LogicalJoin` 的左右单侧条件、其他条件和可识别的“列 op 列”等值条件克隆到 `BasePhysicalJoin`，并依据左键类型建立比较函数。
+- `GetMergeJoinCandidates` 使用左右孩子的可用顺序枚举候选。候选通过连接键检查且要求统一方向的非空排序时，才提取连接函数依赖，用于跳过前导常量键。
 - `BuildMergeJoinPlan` 提供以显式左右键和连接类型创建最小计划骨架的入口；它填入两个整数 `1` 作为默认值，并建立比较器。
 - `Init`、`Clone`、`Attach2Task`、`GetPlanCostVer1/2` 把该具体节点接入公共物理计划基础设施。
 - `ExplainInfo`/`ExplainNormalizedInfo` 生成稳定的计划说明；`MemoryUsage` 估算节点自身内存；`ResolveIndices` 把连接键、条件和输出列绑定到孩子 schema 的实际下标。
@@ -22,6 +23,7 @@ Go 的 `GetMergeJoin` 同时负责候选枚举、排序属性匹配、提示冲�
   - `Desc: bool` 表示按连接键降序归并；构造函数默认 `false`，上游属性枚举可再设置。
   - `CompareFuncs: Vec<crate::JoinCompareFunc>` 与物化连接键一一对应，并在克隆及计划缓存快照中保留。
 - `pub fn GetMergeJoin(&LogicalJoin, PhysicalSchemaProducer) -> PhysicalMergeJoin`：公开构造入口。它克隆表达式；只接受能下转为 `ScalarFunction` 且 `ExtractColumnsFromColOpCol` 能提取出左右列的等值条件。
+- `GetMergeJoinCandidates` 接受可变逻辑连接及父物理属性，返回可以复用孩子顺序的候选。`try_to_get_child_req_prop` 延迟调用常量列提供者，并构造两个孩子的根任务排序属性。
 - `pub fn ShouldSkipHashJoin(bool, bool) -> bool`：两个开关做逻辑或；分别代表“偏好不使用 Hash Join”和“会话禁用 Hash Join”。
 - `pub fn BuildMergeJoinPlan(ContextRef, JoinType, Vec<Column>, Vec<Column>) -> PhysicalMergeJoin`：显式键构造入口；Go 注释说明其当前主要供测试使用，Rust 本身未限制调用可见性。
 - `PhysicalMergeJoin::Init`：用 `NewBasePhysicalPlan(ctx, "MergeJoin", offset)` 替换节点基计划并写入统计信息。
@@ -43,7 +45,7 @@ Go 的 `GetMergeJoin` 同时负责候选枚举、排序属性匹配、提示冲�
 
 典型的计划构造链如下：
 
-1. 上游从逻辑连接和所需物理属性枚举 Merge Join。`base_physical_plan.rs` 在 Merge Join 分支创建 `PhysicalSchemaProducer`、复制逻辑输出 schema，然后调用 `GetMergeJoin(...).Init(...)`；旧 cascades 实现规则也直接调用 `GetMergeJoin`。
+1. 规范寻优在通用枚举后调用 `GetMergeJoinCandidates`。该入口优先使用子计划已准备的列序列。对于有排序要求且没有已准备序列的一侧，可以从直接 DataSource 的访问路径读取有序属性。旧 cascades 和独立节点构造路径仍可直接调用 `GetMergeJoin`。
 2. `GetMergeJoin` 用逻辑连接类型创建 `BasePhysicalJoin`，深克隆左右单侧条件和其他条件，再逐个检查等值条件。只有可识别为“列与列运算”的标量函数才生成左右键；未识别条件不会在此自动转入 `OtherConditions`。
 3. 对每个左连接键，从 `RetType` 通过 `ranger::chunk::GetCompareFunc` 取得比较器并包装为 `Arc`。随后节点以升序默认值返回。
 4. `Init` 安装带上下文、类型名、查询块偏移及统计信息的 `BasePhysicalPlan`。上游再设置孩子、孩子所需属性或 `Desc`。
@@ -59,9 +61,13 @@ Go 的 `GetMergeJoin` 同时负责候选枚举、排序属性匹配、提示冲�
 
 辅助属性流程中，`find_max_prefix_len` 用于选择最完整的有序键前缀；`reorder_by_offsets` 保证优先键与剩余键均保持确定顺序；`move_equal_to_other_conditions` 防止未被归并键吸收的等值条件丢失；`is_sort_prop_compatible_with_join_keys` 只允许跳过已证明常量的前导键，不能跨越普通键满足后续排序项。
 
+候选枚举要求两侧顺序覆盖全部等值连接键。空排序直接生成孩子属性，混合方向直接拒绝，其余候选共享本次枚举的常量列集合。匹配成功后仍将完整归并键及统一方向传给孩子，同时带上 CTE 状态和下推限制。
+
 ## 数据与状态
 
 节点的持久状态主要位于 `BasePhysicalJoin`、`Desc` 和 `CompareFuncs`。条件表达式在 `GetMergeJoin` 中通过 `CloneExpr` 建立所有权隔离；连接键从提取结果克隆。`Clone` 继续通过基类专用克隆路径隔离计划上下文和表达式状态，同时 `CompareFuncs` 的 `Arc` 可安全共享不可变比较逻辑。
+
+常量列缓存的生命周期为一次 `GetMergeJoinCandidates` 调用。空集合也会缓存，后续候选复用同一集合。
 
 `CompareFuncs` 的长度由构造当时的左键数量决定。两个公开构造入口都要求每个左键有 `RetType` 且 `ranger::chunk::GetCompareFunc` 支持该类型，否则使用 `expect` 触发 panic。该不变量意味着后续若直接修改连接键，必须同步重建比较函数；本文件没有公开的 `initCompareFuncs` 修复入口。
 
@@ -82,9 +88,9 @@ Go 的 `GetMergeJoin` 同时负责候选枚举、排序属性匹配、提示冲�
 
 已核实的上游引用包括：
 
-- `base_physical_plan.rs` 调用 `GetMergeJoin(...).Init(...)` 枚举物理 Merge Join。
+- `base_physical_plan.rs` 的规范寻优调用 `GetMergeJoinCandidates`，既有单节点路径使用 `GetMergeJoin(...).Init(...)`。
 - `pkg/planner/cascades/old/implementation_rules.rs` 在 Hash Join/Apply 构造时复用 `GetMergeJoin` 抽出的 `BasePhysicalJoin`，并在 Merge Join 实现规则中构造真正的 `PhysicalMergeJoin`；其中 `BinaryJoinCostPlan for PlanAdapter<PhysicalMergeJoin>` 调用 `GetCost`。
-- `physical_merge_join_test.rs` 直接覆盖四个 crate 内辅助函数；`joins_agg_aster_unit_test.rs` 覆盖 `ShouldSkipHashJoin` 的四种布尔组合。
+- `physical_merge_join_test.rs` 覆盖辅助函数和常量前缀排序，`find_best_task_test.rs` 记录两侧孩子的实际 FD 提取次数。`joins_agg_aster_unit_test.rs` 覆盖 `ShouldSkipHashJoin` 的四种布尔组合。
 
 已核实的下游消费者还包括：
 
@@ -103,8 +109,8 @@ RustCodeGraph 的 `node --file` 报告该文件被六个文件使用，并明确
 - `ResolveIndices` 使用 `children[0]`、`children[1]` 前先检查数量，但不验证恰好为二；调用者仍应维持二元算子不变量。
 - `ExplainInfo` 对非内连接读取第一个孩子时使用 `first()`，缺少孩子不会 panic，只是不输出 `left side`；归一化版本输出孩子类型，普通版本输出 explain id。
 - `reorder_by_offsets` 对越界偏移没有防御，调用前必须验证偏移来自对应 `values`；这是扩展候选属性逻辑时的显式前置条件。
-- 排序兼容函数只比较列身份和常量集合，不检查 `SortItem.Desc`。升降序一致性应由上游对整个物理属性的检查和 `Desc` 设置保证。
-- 当前 Rust 文件未实现 Go `GetMergeJoin` 中的 Enum/Set 排除、NULL-safe 等值键拒绝、字符集/排序规则冲突检查、hint 冲突告警、outer join 输出排序限制和强制 Merge Join 枚举。除非上游另有等价检查，否则不能宣称这些 Go 边界在本文件内已覆盖。
+- 排序兼容函数比较列身份和常量集合。`try_to_get_child_req_prop` 检查升降序一致性，并拒绝依赖外连接补 NULL 一侧的输出顺序。
+- 利用孩子现有顺序的候选拒绝 Enum/Set 键、NULL-safe 等值和不兼容的字符串字符集或排序规则。hint 冲突告警和强制 Merge Join 属于单独的规划路径。
 
 ## 并发与资源生命周期
 
@@ -120,12 +126,12 @@ Rust 比较器槽位使用 `Arc` 封装的 `JoinCompareFunc`，Go 使用 `expres
 
 明确差异如下：
 
-- Go `GetMergeJoin` 返回多个候选 `[]base.PhysicalPlan`，处理属性、hint、NULL-safe 键、Enum/Set、collation、期望行数与强制排序；Rust `GetMergeJoin` 只返回一个尚待上游完善的节点。
+- Go `GetMergeJoin` 同时处理原生和强制候选。Rust 由 `GetMergeJoinCandidates` 处理利用孩子现有顺序的路径，单节点构造和既有强制路径使用独立入口。
 - Go `ShouldSkipHashJoin` 自行读取逻辑计划 hint 和 session 变量；Rust 接受两个已计算布尔值，因此调用者承担取值职责。
 - Go `BuildMergeJoinPlan` 在 `Init` 后返回指针且当时未初始化比较器；Rust 返回值对象并立即按左键初始化比较器。
 - Go `GetCost`/`Attach2Task`/两版计划代价委托 `utilfuncp` 中的专用回调；Rust 本文件分别使用简化和基类路径，另有 `PlanKind` 级专用函数存在于 core 文件中。
 - Go `initCompareFuncs` 同时根据成对的左右键和表达式上下文选择比较器；Rust 只依据左键 `RetType` 选择 chunk 比较器。左右键类型/排序规则兼容必须由上游维持。
-- Go 另有 `tryToGetChildReqProp`、`checkJoinKeyCollation`、`getNewJoinKeysByOffsets` 和 `getNewNullEQByOffsets`；Rust 本文件只有通用 `reorder_by_offsets`，未保留 NULL-equality 数组处理或完整属性传递方法。
+- 对应 Go `4cf8049d13c107666e29dfe172994c2de98bcebd`，Rust 在 `try_to_get_child_req_prop` 通过方向检查后才请求常量列，并对同次枚举中的所有候选最多调用一次逻辑连接的 `ExtractFD`。
 
 ## 扩展指南
 

@@ -18,12 +18,147 @@
 // 覆盖：代价溢出不使 Task 失效、仅在允许时插入 Sort enforcer、
 // Hint 强制选用计划、以及 Hint 不适用时回退并告警。
 
+use std::{any::Any, cell::Cell, rc::Rc};
+
+use logicalop_dependency::{
+    BaseLogicalPlan, LogicalJoin, LogicalPlan as CanonicalLogicalPlan, LogicalTableDual,
+};
+
 use crate::find_best_task::{
     AccessPath, DataSource, Datum, IndexInfo, LogicalPlan, PhysicalProperty, Range, SortItem,
     candidatePath, compareCandidates, compareEqOrIn, convertToPointGet, findBestTask,
     getTaskPlanCost, isCandidatesPseudo, mockLogicalPlan4Test,
 };
 use crate::task::{PlanKind, StatsInfo, StoreType, Task, TaskType};
+
+struct FdCountingChild {
+    dual: LogicalTableDual,
+    calls: Rc<Cell<usize>>,
+    dependencies: funcdep_dependency::FDSet,
+}
+
+impl CanonicalLogicalPlan for FdCountingChild {
+    fn as_any(&self) -> &dyn Any {
+        &self.dual
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        &mut self.dual
+    }
+
+    fn base(&self) -> &BaseLogicalPlan {
+        self.dual.base()
+    }
+
+    fn base_mut(&mut self) -> &mut BaseLogicalPlan {
+        self.dual.base_mut()
+    }
+
+    fn ExtractFD(&mut self) -> &funcdep_dependency::FDSet {
+        self.calls.set(self.calls.get() + 1);
+        &self.dependencies
+    }
+}
+
+/// Go TestFindBestTaskSuite/MergeJoinLazyFD, plus mixed order and cache reuse.
+#[test]
+fn TestFindBestTaskSuiteMergeJoinLazyFD() {
+    use expression_dependency::{Column, NewFunction, NewSchema, mysql, types};
+    use property_dependency::{NewPhysicalProperty, RootTaskType, SortItem};
+
+    let context = crate::cbo_test::cbo_plan_context();
+    for (case, ordered_candidates, sorted, mixed, want_merges, want_extractions) in [
+        ("no merge join candidate", 0, true, false, 0, 0),
+        ("candidate without required order", 1, false, false, 1, 0),
+        ("candidate with required order", 1, true, false, 1, 1),
+        ("candidate with mixed directions", 1, true, true, 0, 0),
+        (
+            "ordered candidates share an extraction",
+            2,
+            true,
+            false,
+            2,
+            1,
+        ),
+    ] {
+        let [left_key, right_key] =
+            [1, 2].map(|id| Column::new(*types::NewFieldType(mysql::TypeLonglong), id, id, 0));
+        let [left_calls, right_calls] = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+        let make_child = |key: &Column, calls: &Rc<Cell<usize>>| {
+            let mut dual = LogicalTableDual {
+                RowCount: 1,
+                ..Default::default()
+            }
+            .Init(context.clone(), 0);
+            dual.SetSchema(NewSchema(vec![key.clone()]));
+            Box::new(FdCountingChild {
+                dual,
+                calls: calls.clone(),
+                dependencies: Default::default(),
+            }) as Box<dyn CanonicalLogicalPlan>
+        };
+        let mut join = LogicalJoin::default().Init(context.clone(), 0);
+        join.SetChildren(vec![
+            make_child(&left_key, &left_calls),
+            make_child(&right_key, &right_calls),
+        ]);
+        join.SetSchema(NewSchema(vec![left_key.clone(), right_key.clone()]));
+        join.SetStats(property_dependency::StatsInfo {
+            RowCount: 100.0,
+            ..Default::default()
+        });
+        join.EqualConditions.push(
+            NewFunction(
+                context.GetExprCtx(),
+                parser_ast_dependency::EQ,
+                *types::NewFieldType(mysql::TypeTiny),
+                vec![Box::new(left_key.clone()), Box::new(right_key.clone())],
+            )
+            .expect("the join keys form a valid equality"),
+        );
+        if ordered_candidates > 0 {
+            join.LeftProperties = vec![vec![left_key.clone()]; ordered_candidates];
+            join.RightProperties = vec![vec![right_key.clone()]];
+        }
+        let mut prop = if sorted {
+            NewPhysicalProperty(RootTaskType, &[left_key], false, f64::MAX, false)
+        } else {
+            NewPhysicalProperty(RootTaskType, &[], false, f64::MAX, false)
+        };
+        if mixed {
+            prop.SortItems.push(SortItem {
+                Col: right_key,
+                Desc: true,
+            });
+        }
+
+        let candidates = physicalop_dependency::GetMergeJoinCandidates(&mut join, &prop);
+
+        assert_eq!(candidates.len(), want_merges, "{case}");
+        assert_eq!(left_calls.get(), want_extractions, "{case}: left child");
+        assert_eq!(right_calls.get(), want_extractions, "{case}: right child");
+        if sorted && want_merges == 1 {
+            physicalop_dependency::ResetCanonicalTaskCache();
+            let task = physicalop_dependency::CanonicalFindBestTaskRouter(&mut join, &prop)
+                .expect("ordered MergeJoin is available through the canonical router");
+            assert!(
+                task.plan()
+                    .as_any()
+                    .is::<physicalop_dependency::PhysicalMergeJoin>()
+            );
+            assert_eq!(
+                left_calls.get(),
+                2,
+                "canonical routing extracts left FDs once"
+            );
+            assert_eq!(
+                right_calls.get(),
+                2,
+                "canonical routing extracts right FDs once"
+            );
+        }
+    }
+}
 
 /// 构造带排序项与 enforcer 开关的物理属性。
 fn property(items: &[(usize, bool)], can_add_enforcer: bool) -> PhysicalProperty {

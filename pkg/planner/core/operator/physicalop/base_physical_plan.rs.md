@@ -42,7 +42,7 @@
 1. `optimizer_runtime.rs::physical_optimize_without_post` 调用 `InstallFindBestTaskRouter(CanonicalFindBestTaskRouter)`。`OnceLock` 使安装幂等；随后 `ResetCanonicalTaskCache` 隔离本次优化。
 2. 优化器构造根 `PhysicalProperty`，调用 `FindBestTask`。入口先检查路由是否安装，再把逻辑节点和属性交给规范路由。
 3. `CanonicalFindBestTaskRouter` 调用内部递归；若根任务实际包含 grouped two-phase MPP 聚合，则把 MPP task 转为带 reader/exchange 边界的 Root task。
-4. `canonical_find_best_task_router_inner` 先处理强制 Root 的 Lock，再查线程缓存。DataSource 进入 `find_best_data_source_task`；CTE/CTETable、空 Selection 走专用短路。一般逻辑节点调用 `ExhaustPhysicalPlans` 得到候选。
+4. `canonical_find_best_task_router_inner` 先处理强制 Root 的 Lock，再查线程缓存。DataSource 进入 `find_best_data_source_task`；CTE/CTETable、空 Selection 走专用短路。一般逻辑节点调用 `ExhaustPhysicalPlans` 得到候选。逻辑连接随后调用 `GetMergeJoinCandidates` 补充利用孩子现有顺序的候选，有排序需求的候选可通过可变逻辑连接按需提取函数依赖。
 5. 每个候选依据其 `GetChildReqProps` 递归调用孩子的最优任务路由。代码在候选间保存/恢复 PlanID 与 PlanColumnID 前沿，避免失败或落选候选污染最终编号。
 6. 候选通过 `attach_canonical_*` 专用路径或 `PhysicalPlan::attach_to_task` 组装。必要时插入 Sort、Exchange、reader、Projection、TopN/Limit 或聚合阶段，并修正分区、Schema、统计和访问条件。
 7. 对有效任务计算代价，保留最低成本者；失败候选的错误被暂存，只有没有可用方案时才上抛。胜出任务再做嵌入 Limit 统计提升、列 ID 前沿提交，并写入线程缓存。

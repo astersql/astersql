@@ -38,17 +38,7 @@ pub fn GetMergeJoin(
     logical: &logicalop::LogicalJoin,
     producer: PhysicalSchemaProducer,
 ) -> PhysicalMergeJoin {
-    let mut base = BasePhysicalJoin::New(producer, logical.JoinType);
-    base.LeftConditions = logical
-        .LeftConditions
-        .iter()
-        .map(|e| e.CloneExpr())
-        .collect();
-    base.RightConditions = logical
-        .RightConditions
-        .iter()
-        .map(|e| e.CloneExpr())
-        .collect();
+    let mut base = merge_join_base(logical, producer);
     base.OtherConditions = logical
         .OtherConditions
         .iter()
@@ -82,6 +72,206 @@ pub fn GetMergeJoin(
         BasePhysicalJoin: base,
         Desc: false,
     }
+}
+
+fn merge_join_base(
+    logical: &logicalop::LogicalJoin,
+    producer: PhysicalSchemaProducer,
+) -> BasePhysicalJoin {
+    let mut base = BasePhysicalJoin::New(producer, logical.JoinType);
+    base.LeftConditions = logical
+        .LeftConditions
+        .iter()
+        .map(|e| e.CloneExpr())
+        .collect();
+    base.RightConditions = logical
+        .RightConditions
+        .iter()
+        .map(|e| e.CloneExpr())
+        .collect();
+    base
+}
+
+/// Enumerate native ordered MergeJoin candidates. Forced sorts are handled by
+/// the existing hint path.
+pub fn GetMergeJoinCandidates(
+    logical: &mut logicalop::LogicalJoin,
+    prop: &property::PhysicalProperty,
+) -> Vec<PhysicalMergeJoin> {
+    use logicalop::LogicalPlan;
+
+    if prop.TaskTp != property::RootTaskType
+        || (prop.IsSortItemEmpty()
+            && (logical.LeftProperties.is_empty() || logical.RightProperties.is_empty()))
+    {
+        return Vec::new();
+    }
+    let Some(ctx) = logical.SCtx().cloned() else {
+        return Vec::new();
+    };
+    let [left, right] = logical.Children() else {
+        return Vec::new();
+    };
+    // The canonical planner can ask its existing access-path enumerator for
+    // orders when a required order reaches a join without prepared properties.
+    let source_orders = |child: &dyn LogicalPlan| {
+        child
+            .as_any()
+            .downcast_ref::<logicalop::DataSource>()
+            .map_or_else(Vec::new, |source| source.PreparePossibleProperties().Orders)
+    };
+    let left_orders = if logical.LeftProperties.is_empty() && !prop.IsSortItemEmpty() {
+        source_orders(left.as_ref())
+    } else {
+        logical.LeftProperties.clone()
+    };
+    let right_orders = if logical.RightProperties.is_empty() && !prop.IsSortItemEmpty() {
+        source_orders(right.as_ref())
+    } else {
+        logical.RightProperties.clone()
+    };
+    let (left_keys, right_keys) = logical.GetJoinKeys();
+    if left_keys.is_empty()
+        || left_keys.len() != logical.EqualConditions.len()
+        || !logical.NAEQConditions.is_empty()
+        || logical.EqualConditions.iter().any(|condition| {
+            condition
+                .as_scalar_function()
+                .is_some_and(|function| function.FuncName.L == parser_ast::NullEQ)
+        })
+    {
+        return Vec::new();
+    }
+    let types_compatible = left_keys.iter().zip(&right_keys).all(|(left, right)| {
+        left.RetType
+            .as_ref()
+            .zip(right.RetType.as_ref())
+            .is_some_and(|(left, right)| {
+                !matches!(
+                    left.GetType(),
+                    mysql::r#type::TypeEnum | mysql::r#type::TypeSet
+                ) && !matches!(
+                    right.GetType(),
+                    mysql::r#type::TypeEnum | mysql::r#type::TypeSet
+                ) && (left.EvalType() != expression::types::ETString
+                    || right.EvalType() != expression::types::ETString
+                    || (left.GetCharset() == right.GetCharset()
+                        && left.GetCollate() == right.GetCollate()))
+            })
+    });
+    if !types_compatible {
+        return Vec::new();
+    }
+    let stats = logical.StatsInfo().cloned().unwrap_or_default();
+    let child_rows =
+        [left, right].map(|child| child.StatsInfo().map_or(0.0, |stats| stats.RowCount));
+    let mut candidates = Vec::new();
+    // Candidates that reach ordered property matching share the result,
+    // including an empty set, for this enumeration.
+    let constant_columns = std::cell::OnceCell::new();
+    for order in &left_orders {
+        let offsets = planner_util::GetMaxSortPrefix(order, &left_keys);
+        if offsets.len() != left_keys.len() {
+            continue;
+        }
+        let right_keys = offsets
+            .iter()
+            .map(|&offset| right_keys[offset].clone())
+            .collect::<Vec<_>>();
+        if find_max_prefix_len(&right_orders, &right_keys) < offsets.len() {
+            continue;
+        }
+        let left_keys = &order[..offsets.len()];
+        let Some(compare_funcs) = left_keys
+            .iter()
+            .map(|key| {
+                key.RetType
+                    .as_ref()
+                    .and_then(ranger::chunk::GetCompareFunc)
+                    .map(std::sync::Arc::from)
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let Some((desc, mut children)) =
+            try_to_get_child_req_prop(logical.JoinType, left_keys, &right_keys, prop, || {
+                constant_columns.get_or_init(|| extract_constant_columns(logical))
+            })
+        else {
+            continue;
+        };
+        if prop.ExpectedCnt < stats.RowCount {
+            for (child, row_count) in children.iter_mut().zip(child_rows) {
+                child.ExpectedCnt =
+                    crate::CalcChildExpectedCnt(ctx.as_ref(), prop, row_count, stats.RowCount);
+            }
+        }
+        let mut plan =
+            crate::NewBasePhysicalPlan(ctx.clone(), "MergeJoin", logical.QueryBlockOffset());
+        plan.set_stats(stats.ScaleByExpectCnt(ctx.GetSessionVars(), prop.ExpectedCnt));
+        plan.SetChildrenReqProps(Vec::from(children));
+        let mut producer = PhysicalSchemaProducer::New(plan);
+        producer.SetSchema(logical.Schema().Clone());
+        let mut base = merge_join_base(logical, producer);
+        base.LeftJoinKeys = left_keys.to_vec();
+        base.RightJoinKeys = right_keys;
+        base.IsNullEQ = vec![false; left_keys.len()];
+        base.InnerChildIdx = usize::from(logical.JoinType != JoinType::RightOuterJoin);
+        base.OtherConditions = move_equal_to_other_conditions(
+            &logical.OtherConditions,
+            &logical.EqualConditions,
+            &offsets,
+        );
+        candidates.push(PhysicalMergeJoin {
+            BasePhysicalJoin: base,
+            Desc: desc,
+            CompareFuncs: compare_funcs,
+        });
+    }
+    candidates
+}
+
+fn extract_constant_columns(logical: &mut logicalop::LogicalJoin) -> HashSet<i64> {
+    let mut columns = HashSet::new();
+    logical.ExtractFD().ConstantCols().ForEach(|id| {
+        columns.insert(i64::from(id));
+    });
+    columns
+}
+
+pub(crate) fn try_to_get_child_req_prop<'a>(
+    join_type: JoinType,
+    left_keys: &[Column],
+    right_keys: &[Column],
+    prop: &property::PhysicalProperty,
+    get_constant_columns: impl FnOnce() -> &'a HashSet<i64>,
+) -> Option<(bool, [Box<property::PhysicalProperty>; 2])> {
+    let (same_order, desc) = prop.AllSameOrder();
+    if !prop.IsSortItemEmpty() {
+        if !same_order {
+            return None;
+        }
+        let constants = get_constant_columns();
+        let matches_left =
+            is_sort_prop_compatible_with_join_keys(&prop.SortItems, left_keys, constants);
+        let matches_right =
+            is_sort_prop_compatible_with_join_keys(&prop.SortItems, right_keys, constants);
+        if !(matches_left || matches_right)
+            || (matches_right && join_type == JoinType::LeftOuterJoin)
+            || (matches_left && join_type == JoinType::RightOuterJoin)
+        {
+            return None;
+        }
+    }
+    let children = [left_keys, right_keys].map(|keys| {
+        let mut child =
+            property::NewPhysicalProperty(property::RootTaskType, keys, desc, f64::MAX, false);
+        child.CTEProducerStatus = prop.CTEProducerStatus;
+        child.NoCopPushDown = prop.NoCopPushDown;
+        child
+    });
+    Some((desc, children))
 }
 
 /// 会话偏好禁用 HashJoin 或功能关闭时，应跳过 HashJoin 枚举。

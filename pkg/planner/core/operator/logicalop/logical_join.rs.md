@@ -22,7 +22,7 @@
 - `PredicatePushDown`、`PredicatePushDownRoot`、`derive_inner_join_not_null_conditions`、`derive_relaxed_dnf`：谓词优化核心。它们分别处理节点级分流、根级简化、由列比较派生非空条件及跨侧 DNF 的单侧安全放宽。
 - `ExtractUsedCols`、`PruneColumns`、`MergeSchema`、`BuildKeyInfo`：列与 Schema 生命周期。半/反半连接只输出左侧，outer-semi 额外保留 marker，full outer join 清除两侧 NOT NULL 标记。
 - `DeriveStats`、`getGroupNDVs`、`GetJoinKeys`、`GetNAJoinKeys`：统计与连接键入口。普通等值和 null-aware 等值键分开保存、提取和传给基数估计器。
-- `ExtractFD` 及 `ExtractFDFor*`：合并子节点函数依赖；inner join 增加连接键等价类，最后投影到实际输出列。
+- `ExtractFD` 及 `ExtractFDFor*`：通过 `LogicalPlan::ExtractFD` 调用各孩子的算子实现并合并函数依赖，从而读取 DataSource 的索引依赖。inner join 增加连接键等价类，最后投影到实际输出列。原生 Merge Join 候选按需调用这一入口。
 - `SetPreferredJoinType*`、`PreferAny`、`containDifferentJoinTypes`：保存 Hash/Merge/Index 及禁止 Index 变体的 bit flag，并检测冲突偏好。
 - `RegisterRedundantColumnMapping`、`ResolveRedundantColumn`：只允许 inner join 在输出下标有效、输出名存在且类型兼容时将冗余列解析到可见列。
 - `impl LogicalPlan for LogicalJoin`：将同名 trait 方法委托到上述固有方法，是统一优化器遍历该节点的真实入口。

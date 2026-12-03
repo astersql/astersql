@@ -1893,7 +1893,14 @@ fn canonical_find_best_task_router_inner(
         .cloned()
         .ok_or_else(|| expression::errors::New("logical plan has no plan context"))?;
     // 枚举物理候选，递归为孩子寻优，再按专用挂接或通用 Attach 组装并比代价。
-    let candidates = ExhaustPhysicalPlans(plan, property)?;
+    let mut candidates = ExhaustPhysicalPlans(plan, property)?;
+    if let Some(join) = plan.as_any_mut().downcast_mut::<logicalop::LogicalJoin>() {
+        candidates.extend(
+            crate::GetMergeJoinCandidates(join, property)
+                .into_iter()
+                .map(|candidate| Box::new(candidate) as Box<dyn PhysicalPlan>),
+        );
+    }
     // Physical candidate construction allocates the same intermediate schema
     // columns as Go's exhaust phase. Those allocations precede per-candidate
     // task isolation and must remain visible to every attached candidate.
