@@ -10,7 +10,7 @@
 2. `Buffer` 从一个 `Pool` 渐进借块，并以 bump-pointer（`curBlockIdx`、`curIdx`）从块内顺序切出小对象；`Reset` 重用已经持有的块，`Destroy` 才将块归还池。
 3. `WithBufferMemoryLimit` 用块数近似限制单个 `Buffer` 可持有的容量；`WithPoolMemoryLimiter` 则通过 `limiter.rs::Limiter` 限制所有已借出固定块及小对象元数据预算。
 4. `AllocBytes`/`AddBytes` 提供阻塞分配，`TryAllocBytes`/`TryAddBytes` 提供配额不足时立即失败且不改变状态的分配。
-5. `SliceLocation` 用三个 `i32` 记录块号、偏移和长度，替代长期保存带指针的切片；`GetSlice` 在需要时重建切片，从而对齐 Go 版本降低大量小对象 GC 扫描成本的用途。
+5. `SliceLocation` 用三个 `i32` 记录块号、偏移和长度，替代长期保存带指针的切片；`GetSlice` 根据记录长度恢复切片，`GetUnboundedSlice` 从块号和偏移借用到同一块末尾，让调用方根据编码头自行确定记录边界。
 
 该实现不负责 KV 编码、迭代或落盘，也不在 `Drop` 中自动归还资源；调用者必须按生命周期显式调用 `Buffer::Destroy`，最终需要释放池缓存时再调用 `Pool::Destroy`。
 
@@ -23,8 +23,8 @@
 - `Buffer`：持有所属 `Arc<Pool>`、全部借出块、可选块数上限、当前块下标与偏移，以及小对象元数据的累计配额和本地余额。
 - `WithBufferMemoryLimit`、`GetAlignedSize`、`getBlockCnt`：通过 `ceil(size / blockSize)` 把字节数转换为块数；计算沿用 Go 对 `blockSize != 0` 的调用前提。
 - `AllocatedBytes::{Owned,Borrowed}`：统一表达独立大对象和固定块内借用切片。该类型的生命周期使 Rust 调用者不能在可变再次借用 `Buffer` 时继续使用旧的 `Borrowed` 值。
-- `SliceLocation { bufIdx, offset, Length }`：紧凑位置句柄，仅 `Length` 公开；位置只能交回产生它且尚未失效的同一 `Buffer`。
-- `Buffer::{AllocBytes,TryAllocBytes,AllocBytesWithSliceLocation,AddBytes,TryAddBytes,GetSlice}`：公开分配、复制与位置恢复 API。
+- `SliceLocation { BufIdx, Offset, Length }`：紧凑位置句柄，三个字段对调用方公开；位置只能交回产生它且尚未失效的同一 `Buffer`。
+- `Buffer::{AllocBytes,TryAllocBytes,AllocBytesWithSliceLocation,AddBytes,TryAddBytes,GetSlice,GetUnboundedSlice}`：公开分配、复制与位置恢复 API。
 - `Buffer::{allocateLocation,tryAllocLocation,addBlock,addBlockWithReservedLimiterQuota,switchToNextBlock,appendBlock}`：块内占位、非阻塞预留配额和块切换的内部主链。
 - `smallObjOverheadBatch = 256 KiB`、`sizeOfSlice`、`sizeOfSliceLocation`：用于批量登记返回切片或位置句柄所需的元数据开销。
 
@@ -38,7 +38,7 @@
 
 非阻塞路径由 `TryAllocBytes` 进入 `tryAllocLocation`。函数先只计算 `need_block`、块数上限以及本次需要的新块配额和 256 KiB 元数据批次；只有 `Limiter::TryAcquire` 成功后才修改块列表、当前指针和元数据账本。已预留新块配额时使用 `addBlockWithReservedLimiterQuota -> takeBlock`，避免第二次 Acquire。配额不能立即取得时返回 `ErrCannotAcquireMemory`，块数上限则返回 `Ok(None)`。
 
-当 `n > blockSize` 时，`AllocBytes` 和 `TryAllocBytes` 都直接创建 `AllocatedBytes::Owned(vec![0; n])`，不经过 Pool、单 Buffer 块数上限或 Limiter；相反，`AllocBytesWithSliceLocation` 必须位于池块内，所以超大请求返回 `(None, SliceLocation::default())`。`AddBytes` 和 `TryAddBytes` 只是在相应分配结果上复制输入。
+当 `n > blockSize` 时，`AllocBytes` 和 `TryAllocBytes` 都直接创建 `AllocatedBytes::Owned(vec![0; n])`，不经过 Pool、单 Buffer 块数上限或 Limiter；相反，`AllocBytesWithSliceLocation` 必须位于池块内，所以超大请求返回 `(None, SliceLocation::default())`。`AddBytes` 和 `TryAddBytes` 只是在相应分配结果上复制输入。`GetUnboundedSlice` 的返回范围可以覆盖同一块中后续分配或尚未写入的区域，调用方按自身格式截取。
 
 `Reset` 将写指针移回首块但保留全部固定块，后续跨块时逐个复用；它只释放小对象元数据预算，不释放固定块的 Limiter 配额。`Buffer::Destroy` 释放元数据预算，将全部块逐个交给 `Pool::release`，并恢复未分配状态。`Pool::Destroy` 则一次移出缓存，在未持有缓存锁时调用外部分配器释放各块。
 
@@ -64,7 +64,7 @@
 - `Buffer::Destroy -> releaseSmallObjOverhead` 和 `Pool::release -> Allocator::Free`（仅缓存溢出）；`Pool::Destroy -> Allocator::Free`。
 - `AddBytes -> AllocBytes`，`TryAddBytes -> TryAllocBytes`，两者再通过 `AllocatedBytes::as_mut_slice` 复制数据。
 
-下游直接依赖为标准库的 `Arc`、`Mutex`、`VecDeque`，以及 `super::limiter::{Limiter, ErrCannotAcquireMemory}`。上游公开入口由 `lib.rs` 重导出。生产接线的明确路径是 `pkg/session/runtime/import_sst.rs -> membuf::NewPool -> IngestData::NewIter`；接口定义在 `pkg/ingestor/engineapi/ingest_data.rs`。当前仓库检索未发现非测试 Rust 代码直接调用本文件的 `Buffer` 分配方法，且已检查的 globalsort/ingestctrl `NewIter` 实现忽略 `Pool` 参数；因此不能把 Go 中的实际 KV 缓冲使用推断为当前 Rust 已完成接线。
+下游直接依赖为标准库的 `Arc`、`Mutex`、`VecDeque`，以及 `super::limiter::{Limiter, ErrCannotAcquireMemory}`。上游公开入口由 `lib.rs` 重导出。生产接线的明确路径是 `pkg/session/runtime/import_sst.rs -> membuf::NewPool -> IngestData::NewIter`；接口定义在 `pkg/ingestor/engineapi/ingest_data.rs`。`pkg/ingestor/simplesst/writer.rs` 的 `RowBuffer` 通过 `AllocBytesWithSliceLocation` 分配编码 KV，并使用 `GetUnboundedSlice` 从压缩位置恢复记录。
 
 ## 错误处理与边界
 
@@ -74,7 +74,7 @@
 - 零长度请求在尚无块时会因 `currentBlockLen() == 0` 且无需新块而形成默认负位置，公开 API 返回 `None`；已有当前块后可返回长度为零的切片。`migration_aster_unit_test.rs` 明确锁定了这一 Go 对齐边界。
 - `getBlockCnt`/`GetAlignedSize` 使用 wrapping 加乘法以贴近无检查整数运算，但 `blockSize == 0` 仍会除零；调用者必须保证块大小非零。极大尺寸还可能发生回绕，不能把结果当作安全的输入验证。
 - `Mutex::lock().unwrap()`、位置越界、负位置转换、`curIdx + n` 溢出或分配失败均可能 panic；本文件不把这些编程错误或资源耗尽转换成业务错误。
-- `GetSlice` 不验证 location 的来源和世代。跨 Buffer、Reset 后语义已改变、Destroy 后或伪造位置都不安全（Rust 内存安全仍由边界检查保护为 panic，但数据语义可能错误）。
+- 两个切片读取入口均依赖调用方维护位置的来源和世代。跨 Buffer、Reset 后语义已改变、Destroy 后或伪造位置都不安全（Rust 内存安全仍由边界检查保护为 panic，但数据语义可能错误）。
 - `Pool::Destroy` 不设置“已销毁”标志，与 Go 关闭 channel 后不能继续安全使用的细节不同；Rust 版本排空当前缓存后对象仍可被调用。正确生命周期仍应是先销毁所有 Buffer，再销毁 Pool，且不再使用 Pool。
 - `Allocator::Free` 是外部实现；代码特意在释放溢出块和批量销毁时避免持有缓存锁调用它，以降低死锁和长临界区风险。
 
@@ -94,7 +94,7 @@ Limiter 统计的是“借给 Buffer 的固定块”，不是 Pool 缓存：`acq
 
 Rust 的 `TryAllocBytes` 将 Go `tryAllocBytes` 的状态机拆为 `tryAllocLocation` 后再借用切片，关键不变量仍是 TryAcquire 失败前不修改块、指针或元数据账本。
 
-需要注意的差异：Go Pool::Destroy 关闭 channel，Rust 只排空 VecDeque；Go 切片可在 Buffer 后续方法调用期间被保存，Rust `Borrowed` 受可变借用约束；Go `GetSlice` 返回普通切片，Rust 返回绑定到本次 `&mut self` 借用的切片；Go 的运行时 GC 是 SliceLocation 优化的主要背景，而 Rust 没有扫描式 GC，但紧凑句柄仍减少元数据大小并保留跨语言布局意图。Rust `buffer_test.rs` 还显式验证 FIFO 块复用，而 Go channel 的 FIFO 行为是实现机制本身。
+需要注意的差异：Go Pool::Destroy 关闭 channel，Rust 只排空 VecDeque；Go 切片可在 Buffer 后续方法调用期间被保存，Rust `Borrowed` 受可变借用约束；Go `GetSlice` 返回普通切片，Rust 返回绑定到本次 `&mut self` 借用的切片；`GetUnboundedSlice` 在 Rust 使用共享借用，支持在排序比较中同时读取两条记录；Go 的运行时 GC 是 SliceLocation 优化的主要背景，而 Rust 没有扫描式 GC，但紧凑句柄仍减少元数据大小并保留跨语言布局意图。Rust `buffer_test.rs` 还显式验证 FIFO 块复用，而 Go channel 的 FIFO 行为是实现机制本身。
 
 ## 扩展指南
 

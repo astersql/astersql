@@ -45,8 +45,6 @@ mod iter_test;
 mod onefile_writer_test;
 #[cfg(test)]
 mod util_test;
-#[cfg(test)]
-mod writer_test;
 
 /// simplesst 管线共用错误类型。
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -6,11 +6,15 @@
 // Remove/Error 重复键策略，并收集 `MultipleFilesStat` 供后续 merge-sort 决策。
 // SST：Sorted String Table；ingest：跳过常规写路径直接导入存储引擎。
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+use astersql_lightning_membuf::{Buffer, NewPool, WithBlockNum, WithBlockSize};
+
 use crate::codec::{RangeProperty, encode_multi_props};
-use crate::file::{DUP_SUFFIX, KeyValueStore, STAT_SUFFIX, encode_kv};
+use crate::file::{DUP_SUFFIX, KeyValueStore, LengthBytes, STAT_SUFFIX, encode_kv, encode_to_buf};
 use crate::util::{Endpoint, EndpointTp, get_max_overlapping};
 use crate::{Error, MemoryStorage, Result};
 
@@ -444,6 +448,83 @@ pub fn NewWriterBuilder() -> WriterBuilder {
     WriterBuilder::new()
 }
 
+const KEY_HINT_BYTES: usize = 8;
+const KV_HEADER_BYTES: usize = 2 * LengthBytes;
+
+#[derive(Clone, Copy)]
+#[repr(C, align(8))]
+struct CondensedLocation {
+    key_hint: u64,
+    buf_index: i32,
+    offset: i32,
+}
+
+struct RowBuffer {
+    blocks: Buffer,
+    // Negative block indices address records larger than the configured block size.
+    oversized: Vec<Vec<u8>>,
+}
+
+impl RowBuffer {
+    fn push(&mut self, size: usize, key: &[u8], value: &[u8]) -> Result<CondensedLocation> {
+        let (bytes, location) = self.blocks.AllocBytesWithSliceLocation(size);
+        let (buf_index, offset) = if let Some(bytes) = bytes {
+            encode_to_buf(bytes, key, value)?;
+            (location.BufIdx, location.Offset)
+        } else {
+            let index = i32::try_from(self.oversized.len())
+                .map_err(|_| Error::InvalidData("too many oversized buffered records".into()))?;
+            self.oversized.push(encode_kv(key, value)?);
+            (!index, 0)
+        };
+        Ok(CondensedLocation {
+            key_hint: 0,
+            buf_index,
+            offset,
+        })
+    }
+
+    fn block_tail(&self, location: &CondensedLocation) -> &[u8] {
+        if location.buf_index < 0 {
+            &self.oversized[(!location.buf_index) as usize]
+        } else {
+            self.blocks
+                .GetUnboundedSlice(location.buf_index, location.offset)
+        }
+    }
+
+    fn key(&self, location: &CondensedLocation) -> &[u8] {
+        let bytes = self.block_tail(location);
+        &bytes[KV_HEADER_BYTES..key_end(bytes)]
+    }
+
+    fn encoded(&self, location: &CondensedLocation) -> &[u8] {
+        let bytes = self.block_tail(location);
+        let value_len = u64::from_be_bytes(bytes[LengthBytes..KV_HEADER_BYTES].try_into().unwrap());
+        &bytes[..key_end(bytes) + value_len as usize]
+    }
+
+    fn reset(&mut self) {
+        self.blocks.Reset();
+        self.oversized.clear();
+    }
+}
+
+fn key_end(bytes: &[u8]) -> usize {
+    KV_HEADER_BYTES + u64::from_be_bytes(bytes[..LengthBytes].try_into().unwrap()) as usize
+}
+
+fn compare_key_suffixes(
+    buffer: &RowBuffer,
+    prefix_len: usize,
+    left: &CondensedLocation,
+    right: &CondensedLocation,
+) -> Ordering {
+    left.key_hint
+        .cmp(&right.key_hint)
+        .then_with(|| buffer.key(left)[prefix_len..].cmp(&buffer.key(right)[prefix_len..]))
+}
+
 /// 多文件排序写入器：内存缓冲，超限或关闭时排序写出。
 pub struct Writer {
     storage: WriterStorage,
@@ -453,7 +534,10 @@ pub struct Writer {
     random_state: u64,
     current_sequence: usize,
     memory_limit: u64,
-    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    kv_buffer: RowBuffer,
+    locations: Vec<CondensedLocation>,
+    // The anchor points into the buffer and stays valid even when locations are sorted.
+    common_prefix: Option<(CondensedLocation, usize)>,
     buffered_size: u64,
     property_size: u64,
     property_keys: u64,
@@ -468,9 +552,20 @@ pub struct Writer {
 impl Writer {
     /// 从 builder 配置与存储路径前缀构造 Writer。
     fn new(storage: WriterStorage, prefix: &str, writer_id: &str, builder: &WriterBuilder) -> Self {
-        let (memory_limit, _, property_size, property_keys, on_duplicate, on_close, group_offset) =
-            builder.configuration();
+        let (
+            memory_limit,
+            block_size,
+            property_size,
+            property_keys,
+            on_duplicate,
+            on_close,
+            group_offset,
+        ) = builder.configuration();
         let filename_prefix = join_path(prefix, writer_id);
+        let block_size = block_size
+            .min(usize::try_from(memory_limit).unwrap_or(usize::MAX))
+            .min(i32::MAX as usize);
+        let pool = NewPool(vec![WithBlockSize(block_size), WithBlockNum(0)]);
         Self {
             storage,
             writer_id: writer_id.into(),
@@ -479,7 +574,12 @@ impl Writer {
             filename_prefix,
             current_sequence: 0,
             memory_limit,
-            rows: Vec::new(),
+            kv_buffer: RowBuffer {
+                blocks: pool.NewBuffer(Vec::new()),
+                oversized: Vec::new(),
+            },
+            locations: Vec::new(),
+            common_prefix: None,
             buffered_size: 0,
             property_size,
             property_keys,
@@ -498,87 +598,182 @@ impl Writer {
             return Err(Error::Closed);
         }
         let key = if self.key_prefix.is_empty() {
-            key.to_vec()
+            Cow::Borrowed(key)
         } else {
             let mut encoded = Vec::with_capacity(self.key_prefix.len() + key.len());
             encoded.extend_from_slice(&self.key_prefix);
             encoded.extend_from_slice(key);
-            encoded
+            Cow::Owned(encoded)
         };
-        let encoded = 16usize
+        let encoded = KV_HEADER_BYTES
             .checked_add(key.len())
             .and_then(|n| n.checked_add(value.len()))
-            .ok_or_else(|| Error::InvalidData("key/value length overflow".into()))?
-            as u64;
-        if !self.rows.is_empty() && self.buffered_size.saturating_add(encoded) > self.memory_limit {
+            .ok_or_else(|| Error::InvalidData("key/value length overflow".into()))?;
+        if !self.locations.is_empty()
+            && self.buffered_size.saturating_add(encoded as u64) > self.memory_limit
+        {
             self.flush(false)?;
         }
-        if encoded > self.memory_limit {
+        if encoded as u64 > self.memory_limit {
             return Err(Error::InvalidData(format!(
                 "key/value pair exceeds writer memory limit: {encoded}"
             )));
         }
-        self.rows.push((key, value.to_vec()));
-        self.buffered_size += encoded;
+        let location = self.kv_buffer.push(encoded, &key, value)?;
+        self.common_prefix = Some(match self.common_prefix {
+            None => (location, key.len()),
+            Some((anchor, _)) => {
+                let len = self
+                    .common_prefix()
+                    .iter()
+                    .zip(key.iter())
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                (anchor, len)
+            }
+        });
+        self.locations.push(location);
+        self.buffered_size += encoded as u64;
         Ok(())
     }
+
+    fn common_prefix(&self) -> &[u8] {
+        self.common_prefix.map_or(&[], |(anchor, len)| {
+            if len == 0 {
+                &[]
+            } else {
+                &self.kv_buffer.key(&anchor)[..len]
+            }
+        })
+    }
+
+    fn prefix_len(&self) -> usize {
+        self.common_prefix.map_or(0, |(_, len)| len)
+    }
+
+    /// Equal-width suffixes that fit entirely in a hint can be compared in registers.
+    fn update_key_hints(&mut self) -> bool {
+        let prefix_len = self.prefix_len();
+        let mut first_suffix_len = None;
+        let mut exact = true;
+        for location in &mut self.locations {
+            let suffix = &self.kv_buffer.key(location)[prefix_len..];
+            let first_len = *first_suffix_len.get_or_insert(suffix.len());
+            exact &= suffix.len() == first_len && first_len <= KEY_HINT_BYTES;
+            location.key_hint = if let Some(hint) = suffix.first_chunk::<KEY_HINT_BYTES>() {
+                u64::from_be_bytes(*hint)
+            } else {
+                let mut hint = [0; KEY_HINT_BYTES];
+                hint[..suffix.len()].copy_from_slice(suffix);
+                u64::from_be_bytes(hint)
+            };
+        }
+        exact
+    }
+
+    fn sort_kvs(&mut self) -> (bool, bool) {
+        let exact = self.update_key_hints();
+        let mut duplicate_found = false;
+        let mut detect_duplicate = |order: Ordering| {
+            duplicate_found |= order.is_eq();
+            order
+        };
+        // Stable sorting preserves the existing Rust writer's order within duplicate groups.
+        if exact {
+            self.locations
+                .sort_by(|left, right| detect_duplicate(left.key_hint.cmp(&right.key_hint)));
+        } else {
+            let prefix_len = self.prefix_len();
+            let buffer = &self.kv_buffer;
+            self.locations.sort_by(|left, right| {
+                detect_duplicate(compare_key_suffixes(buffer, prefix_len, left, right))
+            });
+        }
+        (exact, duplicate_found)
+    }
+
     /// 排序当前批次、按策略处理重复键，并写出数据/统计/冲突文件。
     fn flush(&mut self, closing: bool) -> Result<()> {
-        if self.rows.is_empty() {
+        if self.locations.is_empty() {
             return Ok(());
         }
-        // 按 key 排序后扫描相邻重复组。
-        self.rows.sort_by(|left, right| left.0.cmp(&right.0));
-        let original = std::mem::take(&mut self.rows);
-        let mut kept = Vec::new();
+        let (exact, duplicate_found) = self.sort_kvs();
+        let buffer = &self.kv_buffer;
+        let prefix_len = self.prefix_len();
+        let mut kept = Cow::Borrowed(self.locations.as_slice());
         let mut conflicts = Vec::new();
-        let mut cursor = 0;
-        while cursor < original.len() {
-            let mut end = cursor + 1;
-            while end < original.len() && original[end].0 == original[cursor].0 {
-                end += 1;
-            }
-            let group = &original[cursor..end];
-            // 单键或 Ignore：整组保留。
-            if group.len() == 1 || self.on_duplicate == DuplicateMode::Ignore {
-                kept.extend(group.iter().cloned());
-            } else {
-                match self.on_duplicate {
-                    // Record：保留前两条，其余进冲突文件。
-                    DuplicateMode::Record => {
-                        kept.extend(group.iter().take(2).cloned());
-                        conflicts.extend(group.iter().skip(2).cloned());
+        if duplicate_found && self.on_duplicate != DuplicateMode::Ignore {
+            let mut filtered = Vec::new();
+            for group in self.locations.chunk_by(|left, right| {
+                if exact {
+                    left.key_hint == right.key_hint
+                } else {
+                    compare_key_suffixes(buffer, prefix_len, left, right).is_eq()
+                }
+            }) {
+                if group.len() == 1 {
+                    filtered.push(group[0]);
+                } else {
+                    match self.on_duplicate {
+                        DuplicateMode::Record => {
+                            filtered.extend_from_slice(&group[..2]);
+                            conflicts.extend_from_slice(&group[2..]);
+                        }
+                        DuplicateMode::Remove => {}
+                        DuplicateMode::Error => {
+                            let bytes = buffer.encoded(&group[0]);
+                            let key_end = key_end(bytes);
+                            return Err(Error::DuplicateKey {
+                                key: bytes[KV_HEADER_BYTES..key_end].to_vec(),
+                                value: bytes[key_end..].to_vec(),
+                            });
+                        }
+                        DuplicateMode::Ignore => unreachable!(),
                     }
-                    DuplicateMode::Remove => {}
-                    DuplicateMode::Error => {
-                        return Err(Error::DuplicateKey {
-                            key: group[0].0.clone(),
-                            value: group[0].1.clone(),
-                        });
-                    }
-                    DuplicateMode::Ignore => unreachable!(),
                 }
             }
-            cursor = end;
+            kept = Cow::Owned(filtered);
         }
-        if !kept.is_empty() {
-            let prefix = rand_partitioned_prefix(&self.filename_prefix, &mut self.random_state);
+
+        // Keep the original batch and paths available if any object write fails.
+        let mut random_state = self.random_state;
+        let sequence = self.current_sequence.to_string();
+        let mut kv_files = None;
+        if let (Some(first), Some(last)) = (kept.first(), kept.last()) {
+            let prefix = rand_partitioned_prefix(&self.filename_prefix, &mut random_state);
             // 随机分区前缀分散对象 key，降低云存储限流。
-            let data_path = join_path(&prefix, &self.current_sequence.to_string());
-            let stat_path = join_path(&(prefix + STAT_SUFFIX), &self.current_sequence.to_string());
+            let data_path = join_path(&prefix, &sequence);
+            let stat_path = join_path(&(prefix + STAT_SUFFIX), &sequence);
             let mut store = KeyValueStore::new(Some(RangePropertiesCollector::new(
                 self.property_size,
                 self.property_keys,
             )));
-            for (key, value) in &kept {
-                store.add_raw_kv(key, value)?;
+            for location in kept.iter() {
+                store.add_encoded_data(buffer.encoded(location))?;
             }
             let (data, collector) = store.into_parts();
             write_object_with_retry(&self.storage, &data_path, &data)?;
             let stat_data = collector.unwrap().encode()?;
             write_object_with_retry(&self.storage, &stat_path, &stat_data)?;
-            let min = kept.first().unwrap().0.clone();
-            let max = kept.last().unwrap().0.clone();
+            let min = buffer.key(first).to_vec();
+            let max = buffer.key(last).to_vec();
+            let raw_size = (data.len() - kept.len() * KV_HEADER_BYTES) as u64;
+            kv_files = Some(([data_path, stat_path], min, max, raw_size));
+        }
+        let mut conflict_path = None;
+        if !conflicts.is_empty() {
+            let prefix =
+                rand_partitioned_prefix(&self.filename_prefix, &mut random_state) + DUP_SUFFIX;
+            let path = join_path(&prefix, &sequence);
+            let mut data = Vec::new();
+            for location in &conflicts {
+                data.extend_from_slice(buffer.encoded(location));
+            }
+            write_object_with_retry(&self.storage, &path, &data)?;
+            conflict_path = Some(path);
+        }
+
+        if let Some((files, min, max, raw_size)) = kv_files {
             self.summary.Min = if self.summary.Min.is_empty() || min < self.summary.Min {
                 min.clone()
             } else {
@@ -590,10 +785,7 @@ impl Writer {
                 self.summary.Max.clone()
             };
             self.summary.TotalCnt += kept.len() as u64;
-            self.summary.TotalSize += kept
-                .iter()
-                .map(|(k, v)| (k.len() + v.len()) as u64)
-                .sum::<u64>();
+            self.summary.TotalSize += raw_size;
             self.summary.KVFileCount += 1;
             if self
                 .summary
@@ -615,23 +807,19 @@ impl Writer {
                 .last_mut()
                 .unwrap()
                 .Filenames
-                .push([data_path, stat_path]);
+                .push(files);
             self.pending_min.push(min);
             self.pending_max.push(max);
         }
-        // 冲突文件使用 DUP_SUFFIX 路径后缀。
-        if !conflicts.is_empty() {
-            let prefix =
-                rand_partitioned_prefix(&self.filename_prefix, &mut self.random_state) + DUP_SUFFIX;
-            let path = join_path(&prefix, &self.current_sequence.to_string());
-            let mut data = Vec::new();
-            for (k, v) in &conflicts {
-                data.extend_from_slice(&encode_kv(k, v)?);
-            }
-            write_object_with_retry(&self.storage, &path, &data)?;
+        if let Some(path) = conflict_path {
             self.summary.ConflictInfo.Count += conflicts.len() as u64;
             self.summary.ConflictInfo.Files.push(path);
         }
+        drop(kept);
+        self.random_state = random_state;
+        self.locations.clear();
+        self.common_prefix = None;
+        self.kv_buffer.reset();
         self.buffered_size = 0;
         self.current_sequence += 1;
         // 关闭路径封存最后一组 MultipleFilesStat。
@@ -653,7 +841,13 @@ impl Writer {
         // Go sets this before the final flush, so a failed Close still consumes
         // the writer and every later Close reports the closed error.
         self.closed = true;
-        self.flush(true)?;
+        let result = self.flush(true);
+        self.common_prefix = None;
+        self.locations = Vec::new();
+        self.kv_buffer.oversized = Vec::new();
+        self.kv_buffer.blocks.Destroy();
+        self.buffered_size = 0;
+        result?;
         self.summary.WriterID = self.writer_id.clone();
         self.summary.GroupOffset = self.group_offset;
         self.summary.Seq = self.current_sequence;
@@ -677,6 +871,10 @@ impl Writer {
         self.close()
     }
 }
+
+#[cfg(test)]
+#[path = "writer_test.rs"]
+mod writer_test;
 
 /// 对单个对象写入执行与 Go `flushKVs` 相同的三次尝试；最终错误原样返回。
 fn write_object_with_retry(storage: &WriterStorage, path: &str, data: &[u8]) -> Result<()> {

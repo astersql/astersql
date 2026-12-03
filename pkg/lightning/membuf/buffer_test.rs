@@ -28,6 +28,45 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
+#[test]
+fn test_slice_location_commit_4239a9d() {
+    let pool = NewPool(vec![WithBlockSize(8)]);
+    let mut buffer = pool.NewBuffer(Vec::new());
+    let (bytes, first) = buffer.AllocBytesWithSliceLocation(3);
+    bytes.unwrap().copy_from_slice(b"abc");
+    let (bytes, second) = buffer.AllocBytesWithSliceLocation(5);
+    bytes.unwrap().copy_from_slice(b"defgh");
+    let (bytes, next_block) = buffer.AllocBytesWithSliceLocation(4);
+    bytes.unwrap().copy_from_slice(b"ijkl");
+
+    assert_eq!((first.BufIdx, first.Offset, first.Length), (0, 0, 3));
+    assert_eq!((second.BufIdx, second.Offset, second.Length), (0, 3, 5));
+    assert_eq!(
+        (next_block.BufIdx, next_block.Offset, next_block.Length),
+        (1, 0, 4)
+    );
+    assert_eq!(buffer.GetSlice(&first), b"abc");
+    let first_tail = buffer.GetUnboundedSlice(first.BufIdx, first.Offset);
+    let second_tail = buffer.GetUnboundedSlice(second.BufIdx, second.Offset);
+    assert_eq!(first_tail, b"abcdefgh");
+    assert_eq!(second_tail, b"defgh");
+    assert_eq!(
+        buffer.GetUnboundedSlice(next_block.BufIdx, next_block.Offset),
+        b"ijkl\0\0\0\0"
+    );
+    assert!(buffer.GetUnboundedSlice(0, 8).is_empty());
+
+    buffer.Reset();
+    let (bytes, reused) = buffer.AllocBytesWithSliceLocation(2);
+    bytes.unwrap().copy_from_slice(b"mn");
+    assert_eq!((reused.BufIdx, reused.Offset, reused.Length), (0, 0, 2));
+    assert_eq!(
+        &buffer.GetUnboundedSlice(reused.BufIdx, reused.Offset)[..2],
+        b"mn"
+    );
+    buffer.Destroy();
+}
+
 /// 统计 Alloc/Free 次数的测试分配器，用于断言池是否真正触达底层分配。
 #[derive(Default)]
 struct TestAllocator {

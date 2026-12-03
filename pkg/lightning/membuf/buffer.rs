@@ -249,9 +249,9 @@ impl<'a> AllocatedBytes<'a> {
 #[derive(Clone, Copy, Default)]
 pub struct SliceLocation {
     /// 所属块在 Buffer.blocks 中的下标。
-    bufIdx: i32,
+    pub BufIdx: i32,
     /// 块内起始偏移。
-    offset: i32,
+    pub Offset: i32,
     /// 切片字节长度。
     pub Length: i32,
 }
@@ -331,7 +331,7 @@ impl Buffer {
         }
 
         let location = self.allocateLocation(n)?;
-        if location.bufIdx < 0 {
+        if location.BufIdx < 0 {
             return None;
         }
         if self.pool.limiter.is_some() {
@@ -351,7 +351,7 @@ impl Buffer {
         let Some(location) = self.tryAllocLocation(n)? else {
             return Ok(None);
         };
-        if location.bufIdx < 0 {
+        if location.BufIdx < 0 {
             return Ok(None);
         }
         Ok(Some(AllocatedBytes::Borrowed(self.GetSlice(&location))))
@@ -375,8 +375,8 @@ impl Buffer {
         let start = self.curIdx;
         self.curIdx += n;
         let location = SliceLocation {
-            bufIdx: block_idx as i32,
-            offset: start as i32,
+            BufIdx: block_idx as i32,
+            Offset: start as i32,
             Length: n as i32,
         };
         Some(location)
@@ -418,8 +418,8 @@ impl Buffer {
         let start = self.curIdx;
         self.curIdx += n;
         Ok(Some(SliceLocation {
-            bufIdx: self.curBlockIdx as i32,
-            offset: start as i32,
+            BufIdx: self.curBlockIdx as i32,
+            Offset: start as i32,
             Length: n as i32,
         }))
     }
@@ -432,7 +432,7 @@ impl Buffer {
         let Some(location) = self.allocateLocation(n) else {
             return (None, SliceLocation::default());
         };
-        if location.bufIdx < 0 {
+        if location.BufIdx < 0 {
             return (None, location);
         }
         if self.pool.limiter.is_some() {
@@ -476,10 +476,16 @@ impl Buffer {
 
     /// GetSlice 根据紧凑位置重新取得可变切片；调用者必须保证位置来自当前 Buffer 且尚未失效。
     pub fn GetSlice(&mut self, location: &SliceLocation) -> &mut [u8] {
-        let block = &mut self.blocks[location.bufIdx as usize];
-        let start = location.offset as usize;
+        let block = &mut self.blocks[location.BufIdx as usize];
+        let start = location.Offset as usize;
         let end = start + location.Length as usize;
         &mut block[start..end]
+    }
+
+    /// GetUnboundedSlice borrows the bytes from offset to the end of the specified block.
+    /// The coordinates must refer to a live location in this Buffer.
+    pub fn GetUnboundedSlice(&self, buf_idx: i32, offset: i32) -> &[u8] {
+        &self.blocks[buf_idx as usize][offset as usize..]
     }
 
     /// AddBytes 在 Buffer 中分配同长度区域并复制输入。

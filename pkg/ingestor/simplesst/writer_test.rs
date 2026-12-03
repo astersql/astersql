@@ -6,6 +6,414 @@
 // 以及 `DuplicateMode::Error` 在关闭时返回重复键错误。
 // Writer：内存缓冲 KV，超限或关闭时排序并写入数据文件与统计文件。
 
+const AUTO_RANDOM_PREFIX: &[u8] = b"x\0\0\x01t\x80\0\0\0\0\0\0\x17_r";
+
+fn auto_random_keys(handles: &[u64]) -> Vec<Vec<u8>> {
+    handles
+        .iter()
+        .map(|handle| [AUTO_RANDOM_PREFIX, &handle.to_be_bytes()].concat())
+        .collect()
+}
+
+fn key_hint_builder() -> super::WriterBuilder {
+    let mut builder = super::WriterBuilder::new();
+    builder.set_block_size(4096).set_memory_size_limit(4096);
+    builder
+}
+
+#[test]
+fn TestWriterKeyHints() {
+    use super::{CondensedLocation, DuplicateMode, MemoryStorage};
+
+    assert_eq!(std::mem::size_of::<CondensedLocation>(), 16);
+    assert_eq!(std::mem::align_of::<CondensedLocation>(), 8);
+
+    struct Case {
+        name: &'static str,
+        keys: Vec<Vec<u8>>,
+        prefix: &'static [u8],
+        exact: bool,
+        mode: DuplicateMode,
+    }
+    let bytes = |keys: &[&[u8]]| keys.iter().map(|key| key.to_vec()).collect();
+    let cases = [
+        Case {
+            name: "no-common-prefix",
+            keys: bytes(&[b"z", b"a", b"m"]),
+            prefix: b"",
+            exact: true,
+            mode: DuplicateMode::Error,
+        },
+        Case {
+            name: "empty-key",
+            keys: bytes(&[b"b", b"", b"a"]),
+            prefix: b"",
+            exact: false,
+            mode: DuplicateMode::Error,
+        },
+        Case {
+            name: "short-suffixes-trailing-zero",
+            keys: bytes(&[
+                b"prefix/x\0",
+                b"prefix/x",
+                b"prefix/x\0\0",
+                b"prefix/x\0\0\0\0\0\0\0\0a",
+            ]),
+            prefix: b"prefix/x",
+            exact: false,
+            mode: DuplicateMode::Error,
+        },
+        Case {
+            name: "eight-byte-hint-collisions",
+            keys: bytes(&[
+                b"prefix/01234567z",
+                b"prefix/01234567a",
+                b"prefix/z",
+                b"prefix/01234567m",
+            ]),
+            prefix: b"prefix/",
+            exact: false,
+            mode: DuplicateMode::Error,
+        },
+        Case {
+            name: "auto-random-int-handles",
+            keys: auto_random_keys(&[
+                0x80400000_05f5e0e4,
+                0xffc00000_00000001,
+                0x80400000_00000002,
+                0xc0000000_00000010,
+                0x80400000_000001d5,
+            ]),
+            prefix: AUTO_RANDOM_PREFIX,
+            exact: true,
+            mode: DuplicateMode::Error,
+        },
+        Case {
+            name: "exact-hint-duplicates-ignore",
+            keys: auto_random_keys(&[
+                0x80400000_00000003,
+                0x80400000_00000001,
+                0x80400000_00000001,
+                0xffc00000_00000002,
+            ]),
+            prefix: AUTO_RANDOM_PREFIX,
+            exact: true,
+            mode: DuplicateMode::Ignore,
+        },
+    ];
+
+    for Case {
+        name,
+        keys,
+        prefix,
+        exact,
+        mode,
+    } in cases
+    {
+        let storage = MemoryStorage::default();
+        let mut writer =
+            key_hint_builder()
+                .set_on_duplicate(mode)
+                .build(storage.clone(), "key-hints", name);
+        let mut rows: Vec<_> = keys
+            .into_iter()
+            .map(|key| {
+                let value = [b"value:", key.as_slice()].concat();
+                (key, value)
+            })
+            .collect();
+        for _ in 0..2 {
+            for (key, value) in &rows {
+                writer.write_row(key, value).unwrap();
+            }
+            assert_eq!(writer.common_prefix(), prefix, "{name}");
+            assert_eq!(writer.update_key_hints(), exact, "{name}");
+            writer.flush(false).unwrap();
+            assert!(writer.common_prefix.is_none(), "{name}");
+        }
+        let expected_size = 2 * rows
+            .iter()
+            .map(|(k, v)| (k.len() + v.len()) as u64)
+            .sum::<u64>();
+        let summary = writer.close().unwrap();
+        assert_eq!(summary.TotalSize, expected_size, "{name}");
+        assert_eq!(writer.written_bytes(), expected_size as i64, "{name}");
+        assert_eq!(summary.KVFileCount, 2, "{name}");
+        rows.sort();
+        let expected: Vec<_> = rows.iter().chain(&rows).cloned().collect();
+        assert_eq!(read_writer_rows(&storage, &summary), expected, "{name}");
+    }
+}
+
+#[test]
+fn TestWriterKeyHints_duplicate_modes() {
+    use super::{DuplicateMode, Error, MemoryStorage};
+
+    let exact_keys = auto_random_keys(&[0xffc00000_00000009, 0x80400000_00000005]);
+    let fallback_keys = [
+        b"prefix/01234567z".to_vec(),
+        b"prefix/01234567a".to_vec(),
+        b"prefix/z".to_vec(),
+    ];
+    for (name, keys, exact) in [
+        ("exact-hint-duplicate-modes", exact_keys.as_slice(), true),
+        (
+            "fallback-hint-collision-duplicate-modes",
+            fallback_keys.as_slice(),
+            false,
+        ),
+    ] {
+        let rows: Vec<_> = keys
+            .iter()
+            .map(|key| (key.clone(), [b"v:", key.as_slice()].concat()))
+            .collect();
+        let dup = &rows[1];
+        for mode in [
+            DuplicateMode::Ignore,
+            DuplicateMode::Remove,
+            DuplicateMode::Record,
+            DuplicateMode::Error,
+        ] {
+            let storage = MemoryStorage::default();
+            let mut writer =
+                key_hint_builder()
+                    .set_on_duplicate(mode)
+                    .build(storage.clone(), "dup-hints", name);
+            for (key, value) in rows.iter().chain([dup]) {
+                writer.write_row(key, value).unwrap();
+            }
+            let extra_dup = (dup.0.clone(), b"third duplicate".to_vec());
+            if mode == DuplicateMode::Record {
+                writer.write_row(&extra_dup.0, &extra_dup.1).unwrap();
+            }
+            assert_eq!(writer.update_key_hints(), exact, "{name} {mode:?}");
+
+            if mode == DuplicateMode::Error {
+                let expected = Error::DuplicateKey {
+                    key: dup.0.clone(),
+                    value: dup.1.clone(),
+                };
+                assert_eq!(writer.flush(false), Err(expected.clone()));
+                assert_eq!(writer.close().unwrap_err(), expected);
+                assert!(storage.list().unwrap().is_empty());
+                continue;
+            }
+
+            let summary = writer.close().unwrap();
+            let mut expected = rows.clone();
+            if mode == DuplicateMode::Remove {
+                expected.retain(|row| row.0 != dup.0);
+            } else {
+                expected.push(dup.clone());
+            }
+            expected.sort_by(|left, right| left.0.cmp(&right.0));
+            assert_eq!(summary.TotalCnt as usize, expected.len());
+            assert_eq!(summary.Min, expected.first().unwrap().0);
+            assert_eq!(summary.Max, expected.last().unwrap().0);
+            assert_eq!(
+                read_writer_rows(&storage, &summary),
+                expected,
+                "{name} {mode:?}"
+            );
+            if mode == DuplicateMode::Record {
+                assert_eq!(summary.ConflictInfo.Count, 1);
+                assert_eq!(summary.ConflictInfo.Files.len(), 1);
+                let mut reader = crate::kv_reader::KVReader::from_storage(
+                    &storage,
+                    &summary.ConflictInfo.Files[0],
+                    0,
+                    7,
+                )
+                .unwrap();
+                assert_eq!(reader.next_kv().unwrap(), extra_dup);
+                assert!(reader.next_kv().unwrap_err().is_eof());
+            } else {
+                assert_eq!(summary.ConflictInfo, super::ConflictInfo::default());
+            }
+        }
+    }
+}
+
+#[test]
+fn TestWriterKeyHints_retry_conflict_file_and_oversized_record() {
+    use super::{DuplicateMode, MemoryStorage};
+
+    let storage = MemoryStorage::default();
+    storage.fail_next_writes_containing("_dup", 3).unwrap();
+    let mut builder = key_hint_builder();
+    builder
+        .set_block_size(32)
+        .set_on_duplicate(DuplicateMode::Record);
+    let mut writer = builder.build(storage.clone(), "retry-conflicts", "0");
+    let long = vec![13; 64];
+    writer.write_row(b"prefix/01234567z", &long).unwrap();
+    for value in [b"first".as_slice(), b"second", b"third"] {
+        writer.write_row(b"prefix/01234567a", value).unwrap();
+    }
+    writer.write_row(b"prefix/z", b"v").unwrap();
+    assert!(writer.flush(false).is_err());
+    assert_eq!(writer.written_bytes(), 0);
+    assert_eq!(writer.current_sequence, 0);
+    assert_eq!(writer.locations.len(), 5);
+    assert_eq!(writer.common_prefix(), b"prefix/");
+
+    let summary = writer.close().unwrap();
+    assert_eq!(
+        (summary.KVFileCount, summary.TotalCnt, summary.Seq),
+        (1, 4, 1)
+    );
+    assert_eq!(summary.ConflictInfo.Count, 1);
+    assert_eq!(storage.list().unwrap().len(), 3);
+    assert_eq!(
+        read_writer_rows(&storage, &summary),
+        [
+            (b"prefix/01234567a".to_vec(), b"first".to_vec()),
+            (b"prefix/01234567a".to_vec(), b"second".to_vec()),
+            (b"prefix/01234567z".to_vec(), long),
+            (b"prefix/z".to_vec(), b"v".to_vec()),
+        ]
+    );
+}
+
+/// Go BenchmarkWriterSort workloads and comparison paths. Timings are diagnostic.
+#[test]
+fn BenchmarkWriterSort() {
+    use astersql_lightning_membuf::SliceLocation;
+    use std::time::Instant;
+
+    use super::{
+        DefaultBlockSize, KV_HEADER_BYTES, MemoryStorage, WriterBuilder, compare_key_suffixes,
+        key_end,
+    };
+
+    const ROW_COUNT: usize = 2_000_000;
+    const ENCODED_SIZE: usize = 128;
+    const INDEX_PREFIX: &[u8] = b"x\0\0\x01t\x80\0\0\0\0\0\0\x17_i";
+    let statuses = [
+        b"STATUS_PENDING_0",
+        b"STATUS_PENDING_1",
+        b"STATUS_RUNNING_0",
+        b"STATUS_RUNNING_1",
+        b"STATUS_SUCCESS_0",
+        b"STATUS_SUCCESS_1",
+        b"STATUS_ABORTED_0",
+        b"STATUS_ABORTED_1",
+        b"ORDER_CREATED__0",
+        b"ORDER_CREATED__1",
+        b"ORDER_SHIPPED__0",
+        b"ORDER_SHIPPED__1",
+        b"ORDER_SETTLED__0",
+        b"ORDER_SETTLED__1",
+        b"ORDER_CLOSED___0",
+        b"ORDER_CLOSED___1",
+    ];
+    for (workload, name) in [
+        "AutoRandomPK_2M",
+        "SecondaryIndexHighCard_2M",
+        "SecondaryIndexLowCard_2M",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut writer = WriterBuilder::new()
+            .set_block_size(DefaultBlockSize)
+            .set_memory_size_limit(280 * 1024 * 1024)
+            .build(MemoryStorage::default(), "bench", name);
+        let mut state = 42_u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut key = [0; 64];
+        let value = [b'v'; ENCODED_SIZE];
+        let prefix = if workload == 0 {
+            AUTO_RANDOM_PREFIX
+        } else {
+            INDEX_PREFIX
+        };
+        let prefix_len = prefix.len();
+        key[..prefix_len].copy_from_slice(prefix);
+        for index in 0..ROW_COUNT {
+            let mut handle = 0x80000000_00000000 | (index as u64 + 1);
+            if workload != 1 {
+                handle |= (random() % 32) << 58;
+            }
+            let handle_offset = prefix_len + if workload == 0 { 0 } else { 16 };
+            if workload == 1 {
+                key[prefix_len..prefix_len + 8].copy_from_slice(&random().to_be_bytes());
+                key[prefix_len + 8..handle_offset].copy_from_slice(&random().to_be_bytes());
+            } else if workload == 2 {
+                key[prefix_len..handle_offset]
+                    .copy_from_slice(statuses[random() as usize % statuses.len()]);
+            }
+            let key_len = handle_offset + 8;
+            key[handle_offset..key_len].copy_from_slice(&handle.to_be_bytes());
+            writer
+                .write_row(
+                    &key[..key_len],
+                    &value[..ENCODED_SIZE - KV_HEADER_BYTES - key_len],
+                )
+                .unwrap();
+        }
+        assert_eq!(writer.current_sequence, 0);
+        assert_eq!(writer.locations.len(), ROW_COUNT);
+        assert_eq!(writer.buffered_size, (ROW_COUNT * ENCODED_SIZE) as u64);
+        assert_eq!(writer.common_prefix(), prefix);
+
+        let mut baseline: Vec<_> = writer
+            .locations
+            .iter()
+            .map(|location| SliceLocation {
+                BufIdx: location.buf_index,
+                Offset: location.offset,
+                Length: ENCODED_SIZE as i32,
+            })
+            .collect();
+        let read_baseline_key = |location: &SliceLocation| {
+            let block = writer
+                .kv_buffer
+                .blocks
+                .GetUnboundedSlice(location.BufIdx, location.Offset);
+            let record = &block[..location.Length as usize];
+            &record[KV_HEADER_BYTES..key_end(record)]
+        };
+        let start = Instant::now();
+        baseline.sort_by(|left, right| read_baseline_key(left).cmp(read_baseline_key(right)));
+        let bytes_time = start.elapsed();
+        assert!(
+            baseline
+                .windows(2)
+                .all(|pair| read_baseline_key(&pair[0]) < read_baseline_key(&pair[1]))
+        );
+        let matches_baseline = |locations: &[super::CondensedLocation]| {
+            baseline.iter().zip(locations).all(|(expected, actual)| {
+                (expected.BufIdx, expected.Offset) == (actual.buf_index, actual.offset)
+            })
+        };
+
+        let buffer = &writer.kv_buffer;
+        let mut four_byte_hints = writer.locations.clone();
+        let start = Instant::now();
+        for location in &mut four_byte_hints {
+            let head = &buffer.key(location)[prefix_len..prefix_len + 4];
+            location.key_hint = u32::from_be_bytes(head.try_into().unwrap()) as u64;
+        }
+        four_byte_hints
+            .sort_by(|left, right| compare_key_suffixes(buffer, prefix_len, left, right));
+        let hint32_time = start.elapsed();
+        assert!(matches_baseline(&four_byte_hints), "{name} uint32");
+        drop(four_byte_hints);
+
+        let start = Instant::now();
+        assert_eq!(writer.sort_kvs(), (workload == 0, false), "{name}");
+        let hint64_time = start.elapsed();
+        assert!(matches_baseline(&writer.locations), "{name} uint64");
+        eprintln!("{name} bytes={bytes_time:?} uint32={hint32_time:?} uint64={hint64_time:?}");
+    }
+}
+
 #[test]
 fn canonical_writer_flushes_sorted_files_and_enforces_duplicate_policy() {
     use crate::kv_reader::KVReader;
@@ -180,6 +588,47 @@ fn close_failure_still_closes_writer() {
 
     assert!(writer.close().is_err());
     assert_eq!(writer.close().unwrap_err(), Error::Closed);
+}
+
+#[test]
+fn TestWriterKeyHints_reenter_flush_after_flush_error() {
+    use crate::MemoryStorage;
+    use crate::writer::{DuplicateMode, WriterBuilder};
+
+    let storage = MemoryStorage::default();
+    storage.fail_next_writes_containing("_stat", 3).unwrap();
+    let mut builder = WriterBuilder::new();
+    builder
+        .set_block_size(64)
+        .set_memory_size_limit(190)
+        .set_on_duplicate(DuplicateMode::Error);
+    let mut writer = builder.build(storage.clone(), "reenter-flush", "0");
+    let keys = [
+        "prefix/01234567z",
+        "prefix/01234567a",
+        "prefix/z",
+        "prefix/01234567m",
+    ];
+    for key in keys {
+        writer
+            .write_row(key.as_bytes(), format!("v:{key}").as_bytes())
+            .unwrap();
+    }
+
+    let error = writer.write_row(b"next", &[0; 64]).unwrap_err();
+    assert!(matches!(error, crate::Error::Io(..)));
+    assert_eq!(storage.write_attempts_containing("_stat").unwrap(), 3);
+    assert_eq!(writer.written_bytes(), 0);
+
+    let summary = writer.close().unwrap();
+    assert_eq!(storage.write_attempts_containing("_stat").unwrap(), 4);
+    assert_eq!(
+        (summary.TotalCnt, summary.KVFileCount, summary.Seq),
+        (4, 1, 1)
+    );
+    let mut expected = keys.map(|key| (key.as_bytes().to_vec(), format!("v:{key}").into_bytes()));
+    expected.sort();
+    assert_eq!(read_writer_rows(&storage, &summary), expected);
 }
 
 /// 对照 Go `TestWriterDuplicateDetect`。

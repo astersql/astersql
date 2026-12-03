@@ -11,6 +11,9 @@ path = "lib.rs"
 go-package = "pkg/ingestor/simplesst"
 legacy-tasks = ["task-940", "task-941", "task-945", "task-947", "task-948"]
 
+[dependencies]
+"astersql-lightning-membuf" = { path = "../../lightning/membuf" }
+
 [target.'cfg(windows)'.dependencies]
 "astersql-ingestor-engineapi" = { package = "astersql-ingestor-engineapi", path = "../engineapi" }
 "astersql-kv" = { package = "astersql-kv", path = "../../kv" }
@@ -18,7 +21,6 @@ legacy-tasks = ["task-940", "task-941", "task-945", "task-947", "task-948"]
 "astersql-lightning-backend-kv" = { package = "astersql-lightning-backend-kv", path = "../../lightning/backend/kv" }
 "astersql-lightning-common" = { package = "astersql-lightning-common", path = "../../lightning/common" }
 "astersql-lightning-log" = { package = "astersql-lightning-log", path = "../../lightning/log" }
-"astersql-lightning-membuf" = { package = "astersql-lightning-membuf", path = "../../lightning/membuf" }
 "astersql-metrics" = { package = "astersql-metrics", path = "../../metrics" }
 "astersql-objstore" = { package = "astersql-objstore", path = "../../objstore" }
 "astersql-objstore-objectio" = { package = "astersql-objstore-objectio", path = "../../objstore/objectio" }
