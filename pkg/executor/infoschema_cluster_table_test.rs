@@ -421,7 +421,7 @@ fn TestTikvRegionStatus() {
             .into(),
             ..PredicateExtractor::default()
         };
-        (planner.ExplainInfo(), extractor)
+        (planner, extractor)
     };
     let (_, equality) = extract(Predicate::Eq(
         "table_id".into(),
@@ -492,13 +492,14 @@ fn TestTikvRegionStatus() {
             ..PredicateExtractor::default()
         },
     );
-    let (explain, in_list) = extract(Predicate::In(
+    let (planner, in_list) = extract(Predicate::In(
         "table_id".into(),
         vec![
             PredicateValue::I64(partitioned_id),
             PredicateValue::I64(ordinary_id),
         ],
     ));
+    let explain = planner.ExplainInfo();
     assert_eq!(explain, "table_id in {101,102}");
     assert_eq!(name_filtered.len(), 7);
     assert_eq!(retrieve(after_index, in_list), name_filtered);
