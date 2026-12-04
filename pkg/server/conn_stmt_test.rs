@@ -346,6 +346,7 @@ pub(super) struct ResponseWriteFault {
     fail_on: usize,
     writes: usize,
     pub(super) packets: Vec<Vec<u8>>,
+    pub(super) reset_sequence_on_next_write: bool,
     flush_delay: std::time::Duration,
     fail_flush: bool,
 }
@@ -359,6 +360,9 @@ impl crate::conn::PacketIo for FaultPacket {
     }
     fn write_packet(&mut self, data: &[u8]) -> crate::conn::ConnResult<()> {
         let mut fault = self.fault.lock().unwrap();
+        if std::mem::take(&mut fault.reset_sequence_on_next_write) {
+            self.inner.reset_sequence();
+        }
         fault.writes += 1;
         fault.packets.push(data.to_vec());
         if fault.fail_on != 0 && fault.writes == fault.fail_on {

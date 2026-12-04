@@ -195,4 +195,4 @@ SQL worker 转发 PgActiveXids/PgAgeReference/PgReleaseXid 请求到当前真实
 
 ## MySQL 语句重试的会话线程接线
 
-文本连接在开始多语句执行前保存前序语句的 parser warnings，每次通过 worker 执行一条语句。worker 读取 TiFlash 回退变量并在第二次执行和结果读取期间挂起 TiFlash，随后恢复。会话错误按标准化根因保留 TiFlash 超时类型，告警修改返回最新的 MySQL warning count。
+文本连接在开始多语句执行前保存前序语句的解析警告，每次通过 worker 执行一条语句。最后一条语句回退时，worker 把这些警告交给 `execute_mysql_text_fallback`，该入口在执行警告后合并解析警告。连接再附加原始超时，并使用返回的 MySQL warning count 写入响应。worker 读取 TiFlash 回退变量，在第二次执行和结果读取期间挂起 TiFlash，随后恢复。会话错误按标准化根因保留 TiFlash 超时类型。

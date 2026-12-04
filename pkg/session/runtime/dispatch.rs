@@ -4470,7 +4470,7 @@ impl ConcreteSession {
         sql: &str,
         logger: Option<&astersql_util_logutil::log::Logger>,
     ) -> SessionResult<Vec<ConcreteRecordSet>> {
-        self.execute_with_logger_and_hook(sql, logger, None)
+        self.execute_with_logger_and_hook(sql, logger, None, None)
     }
 
     /// Request-local equivalent of Go failpoint.WithHook. The hook is borrowed
@@ -4480,7 +4480,32 @@ impl ConcreteSession {
         sql: &str,
         hook: &dyn Fn(&str) -> bool,
     ) -> SessionResult<Vec<ConcreteRecordSet>> {
-        self.execute_with_logger_and_hook(sql, None, Some(hook))
+        self.execute_with_logger_and_hook(sql, None, Some(hook), None)
+    }
+
+    /// Run the final COM_QUERY fallback attempt with owned parser diagnostics.
+    pub fn execute_mysql_text_fallback(
+        &self,
+        sql: &str,
+        batch_warnings: &[(u16, String)],
+    ) -> SessionResult<Vec<ConcreteRecordSet>> {
+        let mut parser_warnings = Vec::new();
+        let execution =
+            self.execute_with_logger_and_hook(sql, None, None, Some(&mut parser_warnings));
+        if !batch_warnings.is_empty() || !parser_warnings.is_empty() {
+            let warnings = batch_warnings
+                .iter()
+                .map(|(code, message)| SessionWarning::warning_with_code(*code, message.clone()))
+                .chain(parser_warnings);
+            let mut state = self.state.borrow_mut();
+            if execution.is_ok() {
+                state.current_warnings.extend(warnings);
+            } else {
+                state.current_warnings.splice(..0, warnings);
+            }
+            state.last_warnings = state.current_warnings.clone();
+        }
+        execution
     }
 
     fn execute_with_logger_and_hook(
@@ -4488,6 +4513,7 @@ impl ConcreteSession {
         sql: &str,
         logger: Option<&astersql_util_logutil::log::Logger>,
         hook: Option<&dyn Fn(&str) -> bool>,
+        mut fallback_parser_warnings: Option<&mut Vec<SessionWarning>>,
     ) -> SessionResult<Vec<ConcreteRecordSet>> {
         self.resume_pending_add_index_jobs()?;
         if hook.is_some_and(|hook| hook("github.com/pingcap/tidb/pkg/session/mockGetTSFail"))
@@ -4621,7 +4647,11 @@ impl ConcreteSession {
                         parse_with_dialect_and_warnings(current_sql, sql_mode, self.sql_dialect())?
                             .1
                     };
-                    self.state.borrow_mut().current_warnings.extend(warnings);
+                    if let Some(parser_warnings) = fallback_parser_warnings.as_deref_mut() {
+                        parser_warnings.extend(warnings);
+                    } else {
+                        self.state.borrow_mut().current_warnings.extend(warnings);
+                    }
                 }
             }
             // Reset per-statement sync-load results before planning the next SQL.

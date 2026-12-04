@@ -1078,6 +1078,7 @@ pub(crate) enum SessionRequest {
     },
     ExecuteStreaming {
         statements: Vec<String>,
+        fallback_batch_warnings: Option<bool>,
         response: mpsc::SyncSender<ConnResult<Vec<QueryResult>>>,
     },
     ExecutePreparedStreaming {
@@ -1512,14 +1513,23 @@ fn run_session_worker(
             }
             SessionRequest::ExecuteStreaming {
                 statements,
+                fallback_batch_warnings,
                 response,
             } => {
+                let fallback_warnings = fallback_batch_warnings.map(|include_batch| {
+                    if include_batch {
+                        mysql_batch_warnings.as_slice()
+                    } else {
+                        &[]
+                    }
+                });
                 let _ = response.send(execute_on_session(
                     &session,
                     &cancellation,
                     u16::from(collation),
                     statements,
                     Some(&mut results),
+                    fallback_warnings,
                 ));
             }
             SessionRequest::ExecutePreparedStreaming {
@@ -1582,6 +1592,7 @@ fn run_session_worker(
                     &cancellation,
                     u16::from(collation),
                     statements,
+                    None,
                     None,
                 );
                 let _ = response.send((result, session.protocol_state()));
@@ -1915,6 +1926,7 @@ fn execute_on_session(
     collation: u16,
     statements: Vec<String>,
     mut streaming: Option<&mut super::protocol_result::WorkerResults>,
+    fallback_warnings: Option<&[(u16, String)]>,
 ) -> ConnResult<Vec<QueryResult>> {
     let mut results = Vec::with_capacity(statements.len());
     for statement in statements {
@@ -1927,7 +1939,11 @@ fn execute_on_session(
                 .push((statement.clone(), session.sql_dialect()));
         }
         session.BeginProtocolResponse();
-        let execution = session.execute(&statement).map_err(session_protocol_error);
+        let execution = match fallback_warnings {
+            Some(warnings) => session.execute_mysql_text_fallback(&statement, warnings),
+            None => session.execute(&statement),
+        }
+        .map_err(session_protocol_error);
         cancellation.Reset();
         let record_sets = execution?;
         #[cfg(test)]
@@ -2331,6 +2347,7 @@ impl ConcreteTiDBContext {
     fn execute_streaming_statements(
         &self,
         statements: Vec<String>,
+        fallback_batch_warnings: Option<bool>,
     ) -> ConnResult<Vec<QueryResult>> {
         if let Some(statement) = statements.last() {
             *self
@@ -2342,6 +2359,7 @@ impl ConcreteTiDBContext {
         let (response_tx, response_rx) = mpsc::sync_channel(1);
         self.send_request(SessionRequest::ExecuteStreaming {
             statements,
+            fallback_batch_warnings,
             response: response_tx,
         })?;
         let mut results = response_rx.recv().map_err(packet_error)??;
@@ -3058,7 +3076,7 @@ impl TiDBContext for ConcreteTiDBContext {
                 "multi-statement execution is disabled".to_owned(),
             ));
         }
-        self.execute_streaming_statements(statements)
+        self.execute_streaming_statements(statements, None)
     }
 
     fn split_mysql_query(
@@ -3095,13 +3113,14 @@ impl TiDBContext for ConcreteTiDBContext {
     fn execute_mysql_text_statement(
         &self,
         sql: &str,
+        fallback_batch_warnings: Option<bool>,
         cancel: &CancellationToken,
     ) -> ConnResult<Vec<QueryResult>> {
         if self.closed.load(Ordering::Acquire) {
             return Err(ConnError::Session("session is closed".to_owned()));
         }
         self.ensure_not_cancelled(cancel)?;
-        self.execute_streaming_statements(vec![sql.to_owned()])
+        self.execute_streaming_statements(vec![sql.to_owned()], fallback_batch_warnings)
     }
 
     fn allows_tiflash_fallback(&self) -> ConnResult<bool> {

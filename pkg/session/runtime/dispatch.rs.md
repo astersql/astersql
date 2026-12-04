@@ -26,6 +26,7 @@
 - `validate_alter_column_charset`、`format_placement_policy_options`、`sql_option_u64`：分别处理 ALTER 列字符集/排序规则一致性、placement 选项序列化及 SQL 选项中的无符号整数提取。
 - `ConcreteSession::execute_statement(&dyn ast::Node, Option<&str>)`：核心 AST 分发器，返回 `Option<ConcreteRecordSet>`；`None` 表示无结果集的语句。
 - `ConcreteSession::execute_with_logger_and_hook`：完整语句生命周期协调器。`execute_with_logger`、公开 `execute`、强制慢日志入口和请求局部 failpoint hook 最终汇入此处。
+- `ConcreteSession::execute_mysql_text_fallback`：供 MySQL 会话线程重做 COM_QUERY 的最后一条语句。该入口独立持有本次解析警告，成功后在执行警告之后写入前序语句和当前语句的解析警告，并同步 `SHOW WARNINGS` 使用的诊断状态。原始 TiFlash 超时随后由连接层附加。
 - `ConcreteSession::execute_prepare` / `execute_prepared`：SQL `PREPARE`/`EXECUTE` 路径；区别于文件末尾 `TestSession::PrepareStmt`/`ExecutePreparedStmt` 的数值 ID 测试接口。
 - `ConcreteSession::record_select_request`：构造一个主请求和若干辅助请求，用 scoped threads、`Barrier` 与原子计数记录并行分支和 store 选择；结果写入 `SessionState::last_select_request` 供确定性检查。
 - `split_statement_sql`：识别单/双引号、反引号、反斜杠、块注释、`#` 注释及符合 MySQL 空白规则的 `--` 注释，只在这些结构之外按分号切分。

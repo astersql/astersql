@@ -1219,9 +1219,12 @@ pub trait TiDBContext: Send + Sync {
     ) -> ConnResult<Option<Vec<String>>> {
         Ok(None)
     }
+    /// On a final fallback attempt, publish parser diagnostics with execution
+    /// diagnostics. The flag selects whether to include preceding statements.
     fn execute_mysql_text_statement(
         &self,
         sql: &str,
+        _fallback_batch_warnings: Option<bool>,
         cancel: &CancellationToken,
     ) -> ConnResult<Vec<QueryResult>> {
         self.execute_query_streaming(sql, false, cancel)
@@ -2136,19 +2139,26 @@ impl ClientConn {
     ) -> ConnResult<()> {
         Self::run_mysql_stmt(context, cancel, |context, timeout| {
             let mut safety = StmtRetrySafety::Safe;
-            let mut results = match context.execute_mysql_text_statement(sql, cancel) {
+            // The final fallback attempt publishes its parser warnings after
+            // execution warnings, including any saved from earlier statements.
+            let fallback_batch_warnings =
+                (!more_results && timeout.is_some()).then_some(include_batch_warnings);
+            let append_batch_warnings = include_batch_warnings && fallback_batch_warnings.is_none();
+            let execution =
+                context.execute_mysql_text_statement(sql, fallback_batch_warnings, cancel);
+            let mut results = match execution {
                 Ok(results) => results,
                 Err(error) => {
                     if include_batch_warnings {
                         let _ =
-                            context.append_mysql_retry_warnings(include_batch_warnings, None, None);
+                            context.append_mysql_retry_warnings(append_batch_warnings, None, None);
                     }
                     return Err((safety, error));
                 }
             };
-            if !more_results && (timeout.is_some() || include_batch_warnings) {
+            if !more_results && (timeout.is_some() || append_batch_warnings) {
                 let count = context
-                    .append_mysql_retry_warnings(include_batch_warnings, None, timeout)
+                    .append_mysql_retry_warnings(append_batch_warnings, None, timeout)
                     .map_err(|error| (StmtRetrySafety::Unsafe, error))?;
                 if let (Some(result), Some(count)) = (results.last_mut(), count) {
                     result.state.warning_count = count;
