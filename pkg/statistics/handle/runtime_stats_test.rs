@@ -223,3 +223,119 @@ fn global_combined_merge_rebuilds_typed_persisted_bounds() {
         assert_eq!(column_histogram_rows(&global, 1) + top, 3, "type {tp}");
     }
 }
+
+#[test]
+fn test_global_stats_merge_combined_integer_handle() {
+    use astersql_meta_model::{ColumnInfo, IndexColumn, StatePublic, mysql};
+    use astersql_statistics::RuntimeStatsBuilder;
+
+    let mut table = indexed_table();
+    table.PKIsHandle = true;
+    table.Columns[0].SetFlag(mysql::PriKeyFlag | mysql::NotNullFlag);
+    let mut other = ColumnInfo {
+        ID: 3,
+        Offset: 1,
+        ..ColumnInfo::default()
+    };
+    other.Name.O = "b".into();
+    other.Name.L = "b".into();
+    other.FieldType.SetType(mysql::TypeLong);
+    other.SetFlag(mysql::NotNullFlag);
+    table.Indices[0].State = StatePublic;
+    table.Indices[0].Columns.push(IndexColumn {
+        Name: other.Name.clone(),
+        Offset: 1,
+        Length: -1,
+        ..IndexColumn::default()
+    });
+    table.Columns.push(other);
+
+    let builder = RuntimeStatsBuilder::default();
+    let build = |id, rows: &[HashMap<String, Option<String>>]| {
+        crate::BuildRuntimeTableStatsSelectionWithBuilder(
+            &builder, id, &table, rows, 1, 1, 3, None, None,
+        )
+        .unwrap()
+    };
+    let partitions = (0..7)
+        .map(|partition| {
+            let rows = (1..=100_010)
+                .filter(|a| a % 7 == partition)
+                .map(|a| {
+                    HashMap::from([
+                        ("a".into(), Some(a.to_string())),
+                        ("b".into(), Some("1".into())),
+                    ])
+                })
+                .collect::<Vec<_>>();
+            build(11 + partition, &rows)
+        })
+        .collect::<Vec<_>>();
+    for partition in &partitions {
+        let handle = &partition.columns[&1];
+        assert_eq!(handle.ndv, partition.realtime_count);
+        assert!(handle.top_n.is_empty());
+        assert_eq!(handle.buckets.len(), 3);
+        assert_eq!(
+            handle.buckets.last().unwrap().count,
+            partition.realtime_count
+        );
+        assert_eq!(partition.indexes[&2].top_n[0].1, 1);
+        assert_eq!(
+            partition.indexes[&2].buckets.last().unwrap().count,
+            partition.realtime_count - 1
+        );
+    }
+    let mut global = partitions[0].clone();
+    crate::MergeRuntimePartitionStats(
+        &builder,
+        &table,
+        &mut global,
+        &partitions,
+        1,
+        3,
+        &sqlkiller::sqlkiller::SQLKiller::default(),
+    )
+    .unwrap();
+
+    let handle = &global.columns[&1];
+    assert_eq!(handle.ndv, 100_010);
+    let [(key, 1)] = handle.top_n.as_slice() else {
+        panic!("expected a single global handle value with count 1");
+    };
+    let decode = |key: &[u8]| {
+        builder
+            .decode_histogram_bound(key, false)
+            .unwrap()
+            .GetInt64()
+    };
+    assert_eq!(decode(key), 33_335);
+    assert!(partitions.iter().any(|partition| {
+        partition.columns[&1]
+            .buckets
+            .iter()
+            .any(|bucket| &bucket.upper == key && bucket.repeats == 1)
+    }));
+    assert_eq!(handle.buckets.len(), 3);
+    let bucket_bounds = |stats: &TableStats| {
+        stats.columns[&1]
+            .buckets
+            .iter()
+            .map(|bucket| (bucket.count, decode(&bucket.lower), decode(&bucket.upper)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bucket_bounds(&global),
+        [(1, 1, 2), (33_346, 2, 33_348), (100_009, 33_348, 100_010)]
+    );
+    assert_eq!(
+        bucket_bounds(&partitions[0]),
+        [
+            (4_763, 7, 33_341),
+            (9_526, 33_348, 66_682),
+            (14_287, 66_689, 100_009)
+        ]
+    );
+    assert_eq!(global.indexes[&2].top_n[0].1, 1);
+    assert_eq!(global.indexes[&2].buckets.last().unwrap().count, 100_009);
+}

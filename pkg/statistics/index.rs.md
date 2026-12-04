@@ -29,6 +29,8 @@
 - `IsAllEvicted`、`IsEvicted`、`IsStatsInitialized`、`IsEssentialStatsLoaded`、`IsFullLoad`：委托 `StatsLoadedStatus`。其定义位于 `pkg/statistics/histogram.rs`：只有已初始化状态才会被认为需要加载/已驱逐；`AllLoaded = 0`、`AllEvicted = 1`。
 - `IndexStatsIsInvalid`：索引不存在、集合处于 pseudo 模式或索引总行数为零时返回 `true`；它不要求统计已经全量加载。
 
+- `UniqueBySchema` 判断表元数据能否为指定列或索引保证非 NULL 值的唯一性。`UniqueByLocalIndex` 提供跨分区快照的判断，并排除全局索引。
+
 ## 执行流程
 
 典型索引范围估算从 `pkg/planner/cardinality/row_count_index.rs::GetRowCountByIndexRanges` 开始：
@@ -42,6 +44,8 @@
 `QueryBytes(data)` 自身的决策顺序是：先调用 `TopN::QueryTopN`，命中即返回精确重频值；否则若有 `CMSketch`，调用 `CMSketch::QueryBytes` 返回近似频次；两者都不存在时，把字节包装为 `types::NewBytesDatum` 并调用 `Histogram::EqualRowCount`。`pkg/statistics/histogram_test.rs::index_query_bytes_prefers_topn_then_cms` 直接验证 TopN 优先于 CMSketch，Go 的 `pkg/statistics/histogram_test.go::TestIndexQueryBytes` 还验证了无 sketch 时的直方图回退。
 
 缓存降级流程由 `pkg/statistics/handle/cache/internal/lfu/lfu_cache.rs::retainEvictedShell` 驱动：复制表统计，筛选“已初始化且尚未全部驱逐”的索引，调用 `DropUnnecessaryData`，再按 `Table::MemoryUsage` 核算降级后的缓存成本。同步加载侧的 `TableStats::IndexIsLoadNeeded` 以 `!index.IsFullLoad()` 判断已有统计是否需要补载。
+
+ANALYZE 的唯一性判断先识别无独立索引记录的整数句柄列，再匹配公开的完整唯一键或主键。单列键可以同时证明索引项与其列项的唯一性，复合键仅证明索引项且要求所有组成列均为 NOT NULL。前缀索引和带条件的索引仍按数据估算。
 
 ## 数据与状态
 
@@ -59,7 +63,7 @@
 
 ## 依赖与调用关系
 
-直接 Rust 依赖均由 crate 内重导出提供：`Histogram` 与 `StatsLoadedStatus` 来自 `histogram.rs`，`CMSketch` 来自 `cmsketch.rs`，`TopN` 来自 `cmsketch.rs` 中的 TopN 实现，`FMSketch` 来自 `fmsketch.rs`，版本和驱逐常量来自 `histogram.rs`。唯一直接引用的外部 crate 是 `types`，用于在直方图回退时构造 bytes datum；`pkg/statistics/Cargo.toml` 将它绑定为本地包 `astersql-types-datum`。
+直接 Rust 依赖均由 crate 内重导出提供：`Histogram` 与 `StatsLoadedStatus` 来自 `histogram.rs`，`CMSketch` 来自 `cmsketch.rs`，`TopN` 来自 `cmsketch.rs` 中的 TopN 实现，`FMSketch` 来自 `fmsketch.rs`，版本和驱逐常量来自 `histogram.rs`。`types` 用于在直方图回退时构造 bytes datum。两种唯一性判断借用 `astersql_meta_model::TableInfo`，供采样构建和分区合并共用。
 
 主要调用边经 RustCodeGraph 文件引用和 `rg` 交叉核验如下：
 
@@ -104,6 +108,8 @@ Rust 保留了 Go `Index` 的主要字段与方法命名，并以 `Deref` 模拟
 - Go `IsAllEvicted` 对 nil receiver 返回 true；Rust 必须先有 `Index` 值。Go 的 `IsEvicted` 是 `evictedStatus != AllLoaded`；Rust 委托 `IsLoadNeeded`，额外要求状态已初始化。
 
 因此本文件属于功能可用但并非 Go 全签名/全副作用等价的移植。
+
+Go `statistics.UniqueBySchema` 与 `statistics.UniqueByLocalIndex` 的判定由同名 Rust 入口承担。跨分区合并时，全局唯一索引的同一个值可能出现在新旧分区快照中，因此继续使用估算。
 
 ## 扩展指南
 

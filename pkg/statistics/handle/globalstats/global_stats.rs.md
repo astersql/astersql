@@ -21,7 +21,7 @@
 - `PartitionItemStats`：一个列或索引项的 `Histogram`、`CmSketch`、`TopN`、`FmSketch` 以及 `analyzed` 标记。
 - `GlobalStats`：结果容器。四类组件都按调用方提供的 `item_count` 对齐；缺失项保留为 `None`，诊断放入 `missing_partition_stats`。
 - `MergeOptions`：控制 TopN 容量、直方图桶数、统计版本、并发度和缺失统计策略。另含 `schema: Option<GlobalStatsSchema>` 和按项对齐的 `items: Vec<GlobalStatsItem>`；只保存已解析值，不读取会话变量。因包含向量，已由 `Clone + Copy` 改为仅 `Clone`。
-- `GlobalStatsSchema`、`GlobalStatsIndex`、`GlobalStatsItem`：分别携带列 ID/索引元数据、唯一性判定条件和当前项身份。`is_local_unique` 仅接受 public、非 global、单列、无前缀和条件的 unique/primary 索引；列项按 column offset 找列 ID，索引项按索引 ID 匹配。
+- `MergeOptions::schema` 保存表的 `TableInfo`，`GlobalStatsItem` 指定列或索引 ID。`UniqueByLocalIndex` 识别整数句柄、符合条件的本地单列键和本地复合唯一键。
 - `PartitionStatsProvider::partitions(table_id)`：上游数据源边界，返回完整分区快照或字符串错误。
 - `GlobalStatsWriter::save(table_id, item_index, stats)`：逐项写回边界；实现者负责真实事务、KV 和日志语义。
 - `check_cancelled`、`missing_item_error`：内部辅助函数，分别生成稳定的 `query interrupted` 错误和带分区名、项下标的缺失诊断。
@@ -78,7 +78,7 @@ Cargo 边界由 `pkg/statistics/handle/globalstats/Cargo.toml` 定义，库入�
 - 默认 `skip_missing == false` 时，遇到第一条缺失统计即停止；开启时累积诊断并继续处理其他分区和项。
 - 对有数据分区，空直方图加空 TopN 被视为列统计缺失；零行分区不会仅因二者为空触发该类错误，但仍可能因未分析触发普通缺失。
 - `items.is_empty()` 的统计项跳过合并，避免读取 `items[0]`；结果对应位置保持 `None`。
-- `schema` 或项身份缺失时不启用本地唯一性分支；列 offset 直接索引 `schema.columns`，无效 offset 会 panic，调用方必须保证元数据一致。NDV 求和及行数相加没有额外溢出保护。
+- `schema` 或项身份缺失时不启用本地唯一性分支；统计包使用表的列偏移核验索引元数据，无法匹配的列偏移不参与唯一性推导。NDV 求和及行数相加没有额外溢出保护。
 - NDV 被限制在全局行数以内；直方图 bucket NDV 统一清零。
 - `bucket_count == 0` 表示不执行截断，而不是产生零个桶。
 - `write_global_stats` 的“继续写、返回最后错误”与 Go `WriteGlobalStatsToStorage` 的循环行为一致；它不提供原子提交或回滚，调用方必须接受部分成功。
@@ -105,6 +105,8 @@ Rust provider 直接返回已解析的扁平快照，诊断只有分区名与项
 Rust 使用显式元数据和合并前分区观测值；有行但空 TopN/桶的项仍可能在缺失检查时被拒绝或跳过，因此 `NotNullRows()` 回退不能证明所有 Go 空样本路径已贯通。
 
 测试语义来源包括 Go `global_stats_test.go`/`global_stats_internal_test.go` 中的同步与异步展示、错误注入、健康度、NDV、DDL、问题 #24349、空直方图及路径一致性场景；Rust 独立测试把其中可由当前模型表达的计数、缺失、取消、串并行一致性、TopN/精确计数和最后写错误行为固化下来，但不能证明上述未接线的生产能力已经迁移。
+
+Go 后继提交 `4c4709406657e7c0022d20568aa5125658dc79b4` 移除同步入口并将合并逻辑迁到 `global_stats_merger.go`，保留以 `UniqueByLocalIndex` 决定是否汇总分区 NDV 的行为。
 
 ## 扩展指南
 

@@ -137,6 +137,7 @@ MV 专用 mview_plan_context 向共享构造函数传入定义 SQL mode 与 loca
 
 - 新增 planner 会话能力时，优先扩展 `SessionPlanContext` 的 trait 实现及 `plan_context_with_params_and_explain` 的统一构造，避免在一次性、prepared、EXPLAIN 和 direct SELECT 路径分别拼装不一致上下文。
 - 新增统计字段时同时检查 `histogram_from_column/index`、`StatsHandle::Get`、`UpdateStatsCache` 与 `planner_histogram_collection` 的双向转换；特别关注 loaded status、版本、TopN、bucket count、主键/handle 和 CMSketch 语义。
+- `planner_histogram_collection` 对符合唯一性条件的复合聚簇主键列，复用统计包的类型化解码恢复 ANALYZE 生成的桶界。公共句柄范围通过列直方图做指数退避估算，读取这些桶界时使用会话时区，并兼容已有文本桶界。
 - 修改访问路径选择时在 `populate_session_data_source` 保持 `USE/FORCE INDEX`、TiFlash replica 与 `FilterPathByIsolationRead` 的顺序；变更 pseudo 策略时同步核对空统计与 outdated 两条分支。
 - 扩展 prepared 可缓存范围时，至少同步修改 `physical_plan_noncacheable_reason`、range 配额递归、`CachedPlan::try_capture/restore` 支持和 cache key 上下文；不要在 `PlanPreparedPlannedKVSelect` 中提前写缓存。
 - 扩展参数表达式识别时同步维护 `collect_parameterized_columns`、`expression_contains_parameter` 和 `collect_expression_columns`，覆盖新的 AST kind；若修改 marker lexer，增加引号、注释、转义和 LIMIT/OFFSET 的独立用例。

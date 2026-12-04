@@ -165,7 +165,7 @@ fn canonical_histogram(
     Ok(histogram)
 }
 
-/// Merge partition TopN and histograms while retaining the caller's FM NDV.
+/// Merge partition TopN and histograms, using partition NDVs for local unique keys.
 /// Kept for callers that already express the TopN budget in the global profile.
 pub fn MergeRuntimePartitionHistograms(
     builder: &astersql_statistics::RuntimeStatsBuilder,
@@ -208,6 +208,10 @@ pub fn MergeRuntimePartitionStats(
         u32::try_from(top_n_count).map_err(|_| "TopN budget exceeds uint32".to_owned())?;
     let bucket_count =
         i64::try_from(bucket_count).map_err(|_| "bucket budget exceeds int64".to_owned())?;
+    let partition_count = partitions
+        .iter()
+        .map(|stats| stats.realtime_count)
+        .sum::<i64>();
     for column in table
         .Columns
         .iter()
@@ -259,6 +263,14 @@ pub fn MergeRuntimePartitionStats(
         global_column.null_count = merged.NullCount;
         global_column.total_column_size = merged.TotColSize;
         global_column.correlation = merged.Correlation;
+        if astersql_statistics::UniqueByLocalIndex(table, false, column.ID) {
+            global_column.ndv = hists
+                .iter()
+                .flatten()
+                .map(|hist| hist.NDV)
+                .sum::<i64>()
+                .min(partition_count);
+        }
     }
     let index_type = types::NewFieldType(mysql::TypeBlob);
     for index in &table.Indices {
@@ -308,6 +320,14 @@ pub fn MergeRuntimePartitionStats(
         global_index.null_count = merged.NullCount;
         global_index.total_column_size = 0;
         global_index.correlation = merged.Correlation;
+        if astersql_statistics::UniqueByLocalIndex(table, true, index.ID) {
+            global_index.ndv = hists
+                .iter()
+                .flatten()
+                .map(|hist| hist.NDV)
+                .sum::<i64>()
+                .min(partition_count);
+        }
     }
     Ok(())
 }
@@ -396,29 +416,19 @@ pub fn BuildRuntimeTableStatsSelectionWithBuilder(
                 .as_ref()
                 .is_none_or(|names| names.contains(&column.Name.L))
     }) {
-        // Go disables TopN for a column covered by a single-column unique
-        // index; otherwise a one-row unique table would incorrectly expose
-        // its only value as a frequent value.
-        let unique_column = table.Indices.iter().any(|index| {
-            index.Unique
-                && !index.MVIndex
-                && index.Columns.len() == 1
-                && index.Columns[0].Length == -1
-                && index.Columns[0].Name.L == column.Name.L
-        });
-        let column_topn = if unique_column { 0 } else { topn };
         let input = rows
             .iter()
             .map(|row| vec![row.get(&column.Name.L).cloned().unwrap_or(None)])
             .collect::<Vec<_>>();
         let (mut histogram, top_n) = builder
-            .build_histogram_with_buckets(
+            .build_histogram_with_schema_uniqueness(
                 column.ID,
                 std::slice::from_ref(&column.FieldType),
                 &input,
                 false,
-                column_topn,
+                topn,
                 buckets,
+                astersql_statistics::UniqueBySchema(table, false, column.ID),
             )
             .map_err(|error| error.to_string())?;
         histogram.LastUpdateVersion = version;
@@ -518,17 +528,16 @@ pub fn BuildRuntimeTableStatsSelectionWithBuilder(
             .iter()
             .map(|column| column.FieldType.clone())
             .collect::<Vec<_>>();
-        let index_topn = if index.Unique
-            && !index.MVIndex
-            && index.Columns.len() == 1
-            && index.Columns[0].Length == -1
-        {
-            0
-        } else {
-            topn
-        };
         let (mut histogram, top_n) = builder
-            .build_histogram_with_buckets(index.ID, &field_types, &input, true, index_topn, buckets)
+            .build_histogram_with_schema_uniqueness(
+                index.ID,
+                &field_types,
+                &input,
+                true,
+                topn,
+                buckets,
+                astersql_statistics::UniqueBySchema(table, true, index.ID),
+            )
             .map_err(|error| error.to_string())?;
         histogram.NullCount = single_column_nulls;
         histogram.LastUpdateVersion = version;

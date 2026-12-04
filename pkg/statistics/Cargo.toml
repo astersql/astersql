@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 astersql-errors = { path = "../errors" }
+astersql-meta-model = { path = "../meta/model" }
 chrono-tz = "0.10"
 chunk = { package = "astersql-util-chunk", path = "../util/chunk" }
 codec = { package = "astersql-util-codec", path = "../util/codec" }

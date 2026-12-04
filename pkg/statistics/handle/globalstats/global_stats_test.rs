@@ -19,9 +19,9 @@
 // 串并行合并一致性、取消传播、NDV 计算及缺失统计跳过等关键行为。
 
 use crate::{
-    AsyncMergePartitionStats, CmSketch, FmSketch, GlobalStatsIndex, GlobalStatsItem,
-    GlobalStatsSchema, Histogram, MergeOptions, PartitionItemStats, PartitionStats,
-    PartitionStatsProvider, TopN, TopNMeta, merge_partition_stats_to_global,
+    AsyncMergePartitionStats, CmSketch, FmSketch, GlobalStatsItem, Histogram, MergeOptions,
+    PartitionItemStats, PartitionStats, PartitionStatsProvider, TopN, TopNMeta,
+    merge_partition_stats_to_global,
 };
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -297,86 +297,90 @@ fn global_stats_sampled_ndv() {
 }
 
 #[test]
-fn schema_unique_ndv_sums_local_partition_ndvs_but_not_global_unique_ndvs() {
-    let input = TestProvider(vec![
-        PartitionStats {
-            name: "p0".into(),
-            count: 4,
-            items: vec![
-                Some(item(&[(b"a", 1)], 4, &[])),
-                Some(item(&[(b"a", 1)], 4, &[])),
-            ],
-            ..PartitionStats::default()
-        },
-        PartitionStats {
-            name: "p1".into(),
-            count: 4,
-            items: vec![
-                Some(item(&[(b"b", 1)], 4, &[])),
-                Some(item(&[(b"b", 1)], 4, &[])),
-            ],
-            ..PartitionStats::default()
-        },
-    ]);
+fn test_global_stats_ndv_sums_local_keys_and_preserves_sketch_estimates() {
+    use astersql_meta_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo, mysql};
+
+    let column = |ID, flag| {
+        let mut column = ColumnInfo {
+            ID,
+            ..Default::default()
+        };
+        column.SetFlag(flag);
+        column
+    };
+    let index = |ID, offsets: &[isize], Global| IndexInfo {
+        ID,
+        Columns: offsets
+            .iter()
+            .map(|&Offset| IndexColumn {
+                Offset,
+                Length: -1,
+                ..Default::default()
+            })
+            .collect(),
+        State: StatePublic,
+        Unique: true,
+        Global,
+        ..Default::default()
+    };
     let mut opts = options(1);
-    opts.schema = Some(GlobalStatsSchema {
-        columns: vec![1],
-        indexes: vec![
-            GlobalStatsIndex {
-                id: 10,
-                column_offsets: vec![0],
-                public: true,
-                unique: true,
-                primary: false,
-                has_prefix: false,
-                has_condition: false,
-                global: false,
-            },
-            GlobalStatsIndex {
-                id: 11,
-                column_offsets: vec![0],
-                public: true,
-                unique: true,
-                primary: false,
-                has_prefix: false,
-                has_condition: false,
-                global: true,
-            },
+    opts.schema = Some(TableInfo {
+        PKIsHandle: true,
+        Columns: vec![
+            column(1, mysql::PriKeyFlag | mysql::NotNullFlag),
+            column(2, mysql::NotNullFlag),
+            column(3, 0),
         ],
+        Indices: vec![
+            index(10, &[1], false),
+            index(11, &[0, 1], false),
+            index(12, &[1, 2], false),
+            index(13, &[0, 1], true),
+        ],
+        ..Default::default()
     });
-    opts.items = vec![
-        GlobalStatsItem {
-            id: 10,
-            is_index: true,
-        },
-        GlobalStatsItem {
-            id: 11,
-            is_index: true,
-        },
-    ];
+    opts.items = [(1, false), (10, true), (11, true), (12, true), (13, true)]
+        .map(|(id, is_index)| GlobalStatsItem { id, is_index })
+        .to_vec();
 
+    let input = TestProvider(
+        [b"a", b"b"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let items = (0..opts.items.len())
+                    .map(|_| {
+                        let mut stats = item(&[(key, 1)], 16_384, &[]);
+                        // The partition's snapshot predates deletes; an exact sum is capped
+                        // by realtime count. The sketched items remain on their estimate.
+                        stats.fm_sketch.ndv = 16_128;
+                        Some(stats)
+                    })
+                    .collect();
+                PartitionStats {
+                    name: format!("p{i}"),
+                    count: 16_383,
+                    items,
+                    ..PartitionStats::default()
+                }
+            })
+            .collect(),
+    );
+
+    let cancelled = AtomicBool::new(false);
+    let item_count = opts.items.len();
     let sync =
-        merge_partition_stats_to_global(&input, 42, 2, opts.clone(), &AtomicBool::new(false))
-            .unwrap();
-    assert_eq!(sync.histograms[0].as_ref().unwrap().ndv, 8);
-    assert_eq!(sync.histograms[1].as_ref().unwrap().ndv, 4);
-
-    let mut asynchronous = AsyncMergePartitionStats::new(&input, 42, 2);
-    asynchronous.merge(opts, &AtomicBool::new(false)).unwrap();
-    assert_eq!(
-        asynchronous.result().unwrap().histograms[0]
-            .as_ref()
-            .unwrap()
-            .ndv,
-        8
-    );
-    assert_eq!(
-        asynchronous.result().unwrap().histograms[1]
-            .as_ref()
-            .unwrap()
-            .ndv,
-        4
-    );
+        merge_partition_stats_to_global(&input, 42, item_count, opts.clone(), &cancelled).unwrap();
+    let mut asynchronous = AsyncMergePartitionStats::new(&input, 42, item_count);
+    asynchronous.merge(opts, &cancelled).unwrap();
+    for result in [&sync, asynchronous.result().unwrap()] {
+        let ndvs = result
+            .histograms
+            .iter()
+            .map(|hist| hist.as_ref().unwrap().ndv)
+            .collect::<Vec<_>>();
+        assert_eq!(ndvs, [32_766, 32_766, 32_766, 16_128, 16_128]);
+    }
 }
 
 #[test]

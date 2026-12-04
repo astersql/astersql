@@ -12,11 +12,11 @@ go-package = "pkg/statistics/handle/globalstats"
 legacy-tasks = ["task-951", "task-1486"]
 
 [dependencies]
+"astersql-meta-model" = { package = "astersql-meta-model", path = "../../../meta/model" }
 "astersql-statistics" = { package = "astersql-statistics", path = "../.." }
 
 [target.'cfg(any())'.dependencies]
 "astersql-infoschema" = { package = "astersql-infoschema", path = "../../../infoschema" }
-"astersql-meta-model" = { package = "astersql-meta-model", path = "../../../meta/model" }
 "astersql-parser-ast" = { package = "astersql-parser-ast", path = "../../../parser/ast" }
 "astersql-sessionctx" = { package = "astersql-sessionctx", path = "../../../sessionctx" }
 "astersql-sessionctx-stmtctx" = { package = "astersql-sessionctx-stmtctx", path = "../../../sessionctx/stmtctx" }

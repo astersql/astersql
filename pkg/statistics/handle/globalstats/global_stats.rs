@@ -22,7 +22,8 @@
 use crate::{
     CmSketch, FmSketch, Histogram, TopN, merge_global_top_n_by_concurrency, merge_partition_top_n,
 };
-use astersql_statistics::PartitionNDVMerger;
+use astersql_meta_model::TableInfo;
+use astersql_statistics::{PartitionNDVMerger, UniqueByLocalIndex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 并发合并 TopN 时每个 worker 批次大小上限。
@@ -78,54 +79,14 @@ pub struct MergeOptions {
     pub concurrency: usize,
     pub skip_missing: bool,
     /// Schema metadata and item identities used to recognize local uniqueness.
-    pub schema: Option<GlobalStatsSchema>,
+    pub schema: Option<TableInfo>,
     pub items: Vec<GlobalStatsItem>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct GlobalStatsSchema {
-    pub columns: Vec<i64>,
-    pub indexes: Vec<GlobalStatsIndex>,
-}
-
-#[derive(Clone, Debug)]
-pub struct GlobalStatsIndex {
-    pub id: i64,
-    pub column_offsets: Vec<usize>,
-    pub public: bool,
-    pub unique: bool,
-    pub primary: bool,
-    pub has_prefix: bool,
-    pub has_condition: bool,
-    pub global: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalStatsItem {
     pub id: i64,
     pub is_index: bool,
-}
-
-fn is_local_unique(options: &MergeOptions, item_offset: usize) -> bool {
-    let Some(schema) = options.schema.as_ref() else {
-        return false;
-    };
-    let Some(item) = options.items.get(item_offset) else {
-        return false;
-    };
-    schema.indexes.iter().any(|index| {
-        !index.global
-            && index.public
-            && (index.unique || index.primary)
-            && index.column_offsets.len() == 1
-            && !index.has_prefix
-            && !index.has_condition
-            && if item.is_index {
-                index.id == item.id
-            } else {
-                schema.columns[index.column_offsets[0]] == item.id
-            }
-    })
 }
 
 fn unique_global_ndv(items: &[PartitionItemStats], count: i64) -> i64 {
@@ -267,14 +228,19 @@ pub fn merge_partition_stats_to_global(
                 cancelled,
             )?
         };
-        let mut ndv = if is_local_unique(&options, index) {
+        let local_unique = options
+            .schema
+            .as_ref()
+            .zip(options.items.get(index))
+            .is_some_and(|(schema, item)| UniqueByLocalIndex(schema, item.is_index, item.id));
+        let mut ndv = if local_unique {
             unique_global_ndv(&items, output.count)
         } else if has_complete_sketches {
             ndv_merger.NDV().min(output.count)
         } else {
             fms.ndv.min(output.count)
         };
-        if has_complete_sketches && ndv_merger.Sampled() && !is_local_unique(&options, index) {
+        if has_complete_sketches && ndv_merger.Sampled() && !local_unique {
             let observed_not_null = items
                 .iter()
                 .map(|item| {

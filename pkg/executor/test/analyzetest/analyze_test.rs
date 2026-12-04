@@ -922,34 +922,62 @@ fn analyze_partition_dynamic_mode_builds_global_and_partition_stats() {
 /// dynamic 模式，表级 ANALYZE 仍能重建全局统计。
 #[test]
 fn analyze_partition_static_to_dynamic_rebuilds_global_stats() {
-    let mut tk = analyze_testkit();
+    let mut tk = TestKit::new(CreateAnalyzeStatsStoreWithAnalyzeOptionsForTest());
     tk.MustExec("use test", Vec::new());
     tk.MustExec(
         "set @@session.tidb_partition_prune_mode = 'static'",
         Vec::new(),
     );
     tk.MustExec(
-        "create table t(a int,b int,c int,primary key(a)) partition by range(a)\
+        "create table t(a int,b int,c varchar(10),primary key(a)) partition by range(a)\
          (partition p0 values less than(10),partition p1 values less than(20))",
         Vec::new(),
     );
     tk.MustExec(
-        "insert into t values (1,1,1),(2,2,2),(11,11,11)",
+        "insert into t values (1,1,'1'),(2,2,'2'),(3,3,'3'),(4,4,'4'),(5,5,'5'),\
+         (6,6,'6'),(7,7,'7'),(8,8,'8'),(9,9,'9'),(10,10,'10'),(11,11,'11'),\
+         (12,12,'12'),(13,13,'13'),(14,14,'14')",
         Vec::new(),
     );
     tk.MustExec(
         "analyze table t partition p0 columns a,c with 1 topn, 3 buckets",
         Vec::new(),
     );
+    let context = tk.AnalyzeStatsContext().expect("ANALYZE stats context");
+    let catalog = context.catalog();
+    let (_, info) = &catalog[&("test".to_owned(), "t".to_owned())];
+    let primary = info.Columns[0].ID;
+    let column = info.Columns[2].ID;
+    let partitions = &info.GetPartitionInfo().unwrap().Definitions;
+    let p0 = context.physical_stats(partitions[0].ID).unwrap();
+    assert_eq!(p0.columns[&primary].buckets.len(), 3);
+    assert_eq!(p0.columns[&column].buckets.len(), 3);
+    let options_query = format!(
+        "select buckets,topn from mysql.analyze_options where table_id={}",
+        partitions[0].ID
+    );
+    tk.MustQuery(&options_query, Vec::new())
+        .Check(astersql_testkit::Rows(&["3 1"]));
     tk.MustExec(
         "set @@session.tidb_partition_prune_mode = 'dynamic'",
         Vec::new(),
     );
     tk.MustExec("analyze table t", Vec::new());
-    let context = tk.AnalyzeStatsContext().expect("ANALYZE stats context");
-    let stats = context.table("test", "t").expect("global stats");
+    let stats = context.physical_stats(info.ID).expect("global stats");
     assert!(stats.version > 0);
-    assert_eq!(stats.row_count, 3);
+    assert_eq!(stats.realtime_count, 14);
+    assert_eq!(stats.columns[&column].buckets.len(), 0);
+    for partition in partitions {
+        let local = context.physical_stats(partition.ID).unwrap();
+        assert_eq!(
+            local.columns[&column].buckets.len(),
+            stats.columns[&column].buckets.len()
+        );
+        assert!(local.columns[&primary].top_n.is_empty());
+        assert!(!local.columns[&primary].buckets.is_empty());
+    }
+    tk.MustQuery(&options_query, Vec::new())
+        .Check(astersql_testkit::Rows(&["3 1"]));
 }
 
 /// Go `TestAnalyzePartitionUnderDynamic`：在 dynamic 模式指定分区时，目标

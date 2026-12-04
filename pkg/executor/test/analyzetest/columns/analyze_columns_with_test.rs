@@ -264,12 +264,7 @@ fn TestAnalyzeColumnsWithPrimaryKey() {
                 Vec::new(),
             )
             .Sort()
-            .Check(Rows(&[
-                "test t  a 0 1 2",
-                "test t  a 0 2 2",
-                "test t  c 0 1 1",
-                "test t  c 0 2 1",
-            ]));
+            .Check(Rows(&["test t  a 0 1 2", "test t  a 0 2 2"]));
         testkit
             .MustQuery(
                 "show stats_buckets where db_name = 'test' and table_name = 't'",
@@ -279,8 +274,8 @@ fn TestAnalyzeColumnsWithPrimaryKey() {
             .Check(Rows(&[
                 "test t  a 0 0 3 1 3 5 0",
                 "test t  a 0 1 4 1 6 6 0",
-                "test t  c 0 0 4 1 3 6 0",
-                "test t  c 0 1 7 1 7 9 0",
+                "test t  c 0 0 5 1 1 5 0",
+                "test t  c 0 1 9 1 6 9 0",
             ]));
         assert_no_analyze_leaks(&testkit, &store);
     }
@@ -420,8 +415,6 @@ fn TestAnalyzeColumnsWithClusteredIndex() {
             .Check(RowsWithSep(
                 "|",
                 &[
-                    "test|t||PRIMARY|1|(1, 1)|1",
-                    "test|t||PRIMARY|1|(2, 2)|1",
                     "test|t||b|0|1|1",
                     "test|t||b|0|2|1",
                     "test|t||c|0|6|4",
@@ -439,8 +432,8 @@ fn TestAnalyzeColumnsWithClusteredIndex() {
             .Check(RowsWithSep(
                 "|",
                 &[
-                    "test|t||PRIMARY|1|0|4|1|(3, 3)|(6, 6)|0",
-                    "test|t||PRIMARY|1|1|7|1|(7, 7)|(9, 9)|0",
+                    "test|t||PRIMARY|1|0|5|1|(1, 1)|(5, 5)|0",
+                    "test|t||PRIMARY|1|1|9|1|(6, 6)|(9, 9)|0",
                     "test|t||b|0|0|4|1|3|6|0",
                     "test|t||b|0|1|7|1|7|9|0",
                     "test|t||c|0|0|2|1|8|9|0",
@@ -450,6 +443,72 @@ fn TestAnalyzeColumnsWithClusteredIndex() {
             ));
         assert_no_analyze_leaks(&testkit, &store);
     }
+}
+
+#[test]
+fn TestClusteredCompositePrimaryKeySelectivity() {
+    let (mut tk, _) = setup(
+        "create table t(a int, b int, c int, primary key(a, b) clustered)",
+        "insert into t values (1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5),(6,6,6),(7,7,7),(8,8,8)",
+        None,
+    );
+    tk.MustExec(
+        "analyze table t all columns with 2 topn, 3 buckets",
+        Vec::new(),
+    );
+    tk.MustQuery(
+        "show stats_topn where table_name = 't' and column_name = 'PRIMARY'",
+        Vec::new(),
+    )
+    .Check(Rows(&[]));
+    tk.MustQuery(
+        "show stats_buckets where table_name = 't' and column_name = 'PRIMARY'",
+        Vec::new(),
+    )
+    .Sort()
+    .Check(RowsWithSep(
+        "|",
+        &[
+            "test|t||PRIMARY|1|0|3|1|(1, 1)|(3, 3)|0",
+            "test|t||PRIMARY|1|1|6|1|(4, 4)|(6, 6)|0",
+            "test|t||PRIMARY|1|2|8|1|(7, 7)|(8, 8)|0",
+        ],
+    ));
+    // The verbose renderer includes the physical row estimate before the cost trace.
+    let plan = tk.MustQuery(
+        "explain format = 'verbose' select * from t where a=1 and b>=1 and b<=8",
+        Vec::new(),
+    );
+    let rows = plan.Rows();
+    let estimated_rows = rows[0][0].split_whitespace().nth(1);
+    assert_eq!(estimated_rows, Some("1.00"), "{rows:?}");
+}
+
+#[test]
+fn TestAnalyzePartialUniqueIndexUsesMeasuredNdv() {
+    let (mut tk, _) = setup(
+        "create table t(b int, c int, unique key ub(b) where c > 0)",
+        "insert into t values (1,0),(1,0),(2,1)",
+        None,
+    );
+    tk.MustExec("analyze table t all columns with 2 topn", Vec::new());
+    let histograms = tk
+        .MustQuery("show stats_histograms where table_name = 't'", Vec::new())
+        .Sort()
+        .Rows();
+    assert_eq!(
+        histograms
+            .iter()
+            .map(|row| (row[3].as_str(), row[6].as_str()))
+            .collect::<Vec<_>>(),
+        [("b", "2"), ("c", "2"), ("ub", "2")]
+    );
+    tk.MustQuery(
+        "show stats_topn where table_name = 't' and column_name = 'ub'",
+        Vec::new(),
+    )
+    .Sort()
+    .Check(Rows(&["test t  ub 1 1 2", "test t  ub 1 2 1"]));
 }
 
 const PARTITION_INSERT: &str = "insert into t values \

@@ -31,6 +31,8 @@
 - `DecodeRuntimeStatsValue`：无字段类型提示的展示解码门面。
 - `DecodeRuntimeStatsValueWithTypes`：有类型时调用 UTC 下的 `codec::DecodeRange`，无类型时调用 `codec::Decode`；最后将 NULL 格式化为 `NULL`，多值格式化为 `(a, b, …)`。
 
+- `build_histogram_with_schema_uniqueness` 接受调用方从表元数据得到的唯一性。唯一项设置 `SampleCollector::Unique` 并将 TopN 配额置零，构建器使用非 NULL 行数作为 NDV。
+
 ## 执行流程
 
 直方图与 TopN 构建流程如下：

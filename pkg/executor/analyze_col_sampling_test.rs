@@ -93,6 +93,7 @@ fn executor(
     AnalyzeColumnsExec {
         backend: Arc::new(backend),
         table_id: 1,
+        table_info: Arc::new(astersql_meta_model::TableInfo::default()),
         columns,
         indexes: vec![IndexInfo {
             id: 9,
@@ -133,29 +134,53 @@ fn column(id: i64, string_type: bool) -> ColumnInfo {
 }
 
 #[test]
-fn schema_unique_ndv_uses_row_count_for_the_column_and_local_index() {
-    let columns = vec![column(1, false)];
-    let mut backend = SamplingBackend::with_row(vec![Datum::Signed(1)], 32, false);
+fn schema_unique_ndv_uses_row_count_for_the_handle_and_composite_index() {
+    use astersql_meta_model::{StatePublic, mysql};
+
+    let columns = vec![column(1, false), column(2, false)];
+    let mut backend =
+        SamplingBackend::with_row(vec![Datum::Signed(1), Datum::Signed(2)], 32, false);
     backend.collector.count = 32_768;
-    backend.collector.fm_sketches[0].hashes.insert(1);
+    for sketch in &mut backend.collector.fm_sketches {
+        sketch.hashes.insert(1);
+    }
     let mut exec = executor(backend, columns);
     exec.topn_count = 20;
-    exec.indexes = vec![IndexInfo {
-        id: 9,
-        columns: vec![IndexColumn {
-            offset: 0,
-            prefix_length: None,
+    exec.indexes[0].unique = true;
+    let mut handle = astersql_meta_model::ColumnInfo {
+        ID: 1,
+        ..Default::default()
+    };
+    handle.SetFlag(mysql::PriKeyFlag | mysql::NotNullFlag);
+    let mut other = astersql_meta_model::ColumnInfo {
+        ID: 2,
+        ..Default::default()
+    };
+    other.SetFlag(mysql::NotNullFlag);
+    exec.table_info = Arc::new(astersql_meta_model::TableInfo {
+        PKIsHandle: true,
+        Columns: vec![handle, other],
+        Indices: vec![astersql_meta_model::IndexInfo {
+            ID: 9,
+            State: StatePublic,
+            Unique: true,
+            Columns: [0, 1]
+                .map(|Offset| astersql_meta_model::IndexColumn {
+                    Offset,
+                    Length: -1,
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
         }],
-        unique: true,
-        primary: false,
-        public: true,
-        condition: None,
-    }];
+        ..Default::default()
+    });
 
     let result = exec.analyzeColumnsPushDown();
 
     assert_eq!(result.error, None);
     assert_eq!(result.results[0].histograms[0].ndv, 32_768);
+    assert_eq!(result.results[0].histograms[1].ndv, 1);
     assert_eq!(result.results[1].histograms[0].ndv, 32_768);
     assert!(result.results[0].topns[0].values.is_empty());
     assert!(result.results[1].topns[0].values.is_empty());

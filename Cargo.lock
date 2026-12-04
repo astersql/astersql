@@ -9520,6 +9520,7 @@ name = "astersql-statistics"
 version = "0.1.0"
 dependencies = [
  "astersql-errors",
+ "astersql-meta-model",
  "astersql-sessionctx-stmtctx",
  "astersql-sessionctx-vardef",
  "astersql-tablecodec",

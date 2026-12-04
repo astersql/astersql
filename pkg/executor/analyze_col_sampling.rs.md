@@ -17,7 +17,7 @@
 ## 主要符号
 
 - `Datum`：本文件的统计值表示，覆盖 NULL、有/无符号整数、字节串和文本；私有 `bytes` 是长度计算、哈希与编码辅助入口。
-- `ColumnInfo`、`IndexColumn`、`IndexInfo`：采样所需的精简列/索引元信息。关键标志包括虚拟/存储生成列、字符串类型和索引前缀长度；唯一性不再保存在 ColumnInfo 的独立标志中，而由 IndexInfo 的 public、unique/primary、columns 和 condition 推导。
+- `ColumnInfo`、`IndexColumn`、`IndexInfo`：采样所需的精简列/索引元信息。关键标志包括虚拟/存储生成列、字符串类型和索引前缀长度。执行器通过 `table_info` 单独借用完整表元数据来判断唯一性。
 - `AnalyzeSamplingBackend`：`Send + Sync + 'static` 的后端契约。它把 I/O 和 TiDB 领域操作隔离在实现之外，共有 `open_sampling`、`next_raw`、`close_sampling`、`decode_collector`、`decode_column`、`evaluate_virtual_columns`、`build_handle`、`analyze_index_ndv`、`collate_key`、`encode_index_value`、`killed` 十一个方法。
 - `RowSampleCollector` 与 `ReservoirRowSampleItem`：保存累计行数、样本、逐列/索引 NULL 数、总尺寸、FM Sketch 和估算内存；`merge` 是其主要状态转换。
 - `FMSketch`：用有序哈希集合提供简化 NDV 估计，合并时裁剪到 `MAX_SKETCH_SIZE`（10,000）。它不是 Go `statistics.FMSketch` 算法完整性的等价证明。
@@ -35,7 +35,7 @@
 5. scoped threads 全部 join 后，流程把残留原始包排空并释放计费。无错误时关闭采样后端，解码普通列、计算虚拟列、构造每行 handle，并按 handle 排序以保留后续相关性计算所需顺序。
 6. 对每条样本逐索引调用 `encode_index_value`，更新索引 NULL 数、总字节数与稳定哈希；特殊索引的位置随后由单独下推得到的 NDV/NULL 结果覆盖。
 7. 第二阶段为每一列和索引发送一个 `samplingBuildTask`。`subBuildWorker` 调用 `build_one_stat`，结果按 `slicePos` 写回固定位置。普通虚拟非存储列返回空统计；列值过滤 NULL 和超过 1,024 字节的值，字符串先变成 collation key；索引按每个源列分别做超长过滤后才编码复合键。
-8. `unique_by_schema` 在索引集合中寻找 Public、unique 或 primary、恰一列、无前缀且无条件的索引：列任务按索引列 offset 对应的列 ID 匹配，索引任务按索引 ID 匹配。满足时 TopN 数量强制为零，直方图 NDV 使用 `root.count.saturating_sub(root.null_count[slicePos]) as u64`；不满足则保留配置 TopN 并用 FM sketch NDV。其他对象由 `build_hist_topn` 先按频率和值排序截取 TopN，再把剩余不同值近似等分到最多配置桶数所表达的分组中。
+8. `UniqueBySchema` 依据完整表元数据识别整数句柄列、单列唯一项及所有列均为 NOT NULL 的复合唯一索引。满足时 TopN 数量强制为零，直方图 NDV 使用 `root.count.saturating_sub(root.null_count[slicePos]) as u64`；不满足则保留配置 TopN 并用 FM sketch NDV。其他对象由 `build_hist_topn` 先按频率和值排序截取 TopN，再把剩余不同值近似等分到最多配置桶数所表达的分组中。
 9. 成功时释放根 collector 的 `mem_size`，返回行数、直方图、TopN 与 sketches；入口再按 `columns.len()` 切成列结果和索引结果。失败时入口释放追踪器当前的全部字节并把错误放入 `AnalyzeResults.error`。
 
 ## 数据与状态
@@ -77,7 +77,7 @@ RustCodeGraph 确认的文件内主调用边为：`analyzeColumnsPushDown -> han
 
 Rust 版本目前是明显收敛的领域模型：后端 trait 代替 Go 的 distsql/session/statistics/job/protobuf 依赖；直方图与 FM Sketch 算法为本地简化实现；没有 Go 版的 context cause、全局 worker pool、failpoint、panic 指标、AnalyzeJob 进度、对象池、内存超限动作、prefix datum 截断、statement error context、结果内存计费等完整行为。
 
-测试方面，Rust 独立测试包含三个聚焦回归：`schema_unique_ndv_uses_row_count_for_the_column_and_local_index` 用一条样本和仅一个 sketch 哈希、总行数 32,768，断言列/索引 NDV 都为 32,768 且 TopN 为空；`composite_index_keeps_value_when_each_component_is_within_limit` 对应 Go `subBuildWorker` 的逐索引列长度过滤意图；`build_error_releases_root_collector_memory` 对应 Go 的 collector 错误清理约束。本次唯一性分支对应 Go `statistics.UniqueBySchema` 和设置 `collector.Unique=true` 后的统计构建意图；Rust 在本地直接选择 NDV，仍没有因此补全 Go 统计库算法。Go 的更广泛并发、panic、取消、内存与虚拟列覆盖散布在 executor 的 analyze 测试中，Rust 当前没有同等覆盖。
+测试方面，Rust 独立测试包含三个聚焦回归：`schema_unique_ndv_uses_row_count_for_the_handle_and_composite_index` 用一条样本和仅一个 sketch 哈希、总行数 32,768，断言列/索引 NDV 都为 32,768 且 TopN 为空；`composite_index_keeps_value_when_each_component_is_within_limit` 对应 Go `subBuildWorker` 的逐索引列长度过滤意图；`build_error_releases_root_collector_memory` 对应 Go 的 collector 错误清理约束。本次唯一性分支对应 Go `statistics.UniqueBySchema` 和设置 `collector.Unique=true` 后的统计构建意图；Rust 在本地直接选择 NDV，仍没有因此补全 Go 统计库算法。Go 的更广泛并发、panic、取消、内存与虚拟列覆盖散布在 executor 的 analyze 测试中，Rust 当前没有同等覆盖。
 
 ## 扩展指南
 

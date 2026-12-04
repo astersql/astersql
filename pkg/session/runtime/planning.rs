@@ -676,6 +676,7 @@ pub(crate) fn should_use_pseudo_for_outdated_stats(
 fn planner_histogram_collection(
     source: &astersql_planner_core_operator_logicalop::DataSource,
     stats: &astersql_statistics_handle::TableStats,
+    time_zone: chrono_tz::Tz,
 ) -> Option<astersql_statistics::HistColl> {
     fn decode_json_bound(
         encoded: &[u8],
@@ -700,6 +701,12 @@ fn planner_histogram_collection(
         0,
     );
     collection.StatsVer = stats.stats_version as i32;
+    let table = &source.TableInfo;
+    let distinct_common_handle = table.GetPrimaryKey().filter(|index| {
+        table.IsCommonHandle
+            && index.Columns.len() > 1
+            && astersql_statistics::UniqueBySchema(table, true, index.ID)
+    });
     for (id, column) in &stats.columns {
         let Some(info) = source
             .TableInfo
@@ -708,6 +715,19 @@ fn planner_histogram_collection(
             .find(|candidate| candidate.ID == *id)
         else {
             continue;
+        };
+        let common_handle_column =
+            distinct_common_handle.is_some_and(|index| index.HasColumnInIndexColumns(table, *id));
+        // Common-handle range estimation uses these component histograms for
+        // exponential backoff. Restore the encoded column bounds from ANALYZE.
+        let decode_bound = |encoded: &[u8]| {
+            if common_handle_column
+                && let Ok(value) =
+                    astersql_statistics::DecodeColumnTopNValue(encoded, &info.FieldType, time_zone)
+            {
+                return Some(value);
+            }
+            decode_json_bound(encoded, &info.FieldType)
         };
         let mut histogram = astersql_statistics::NewHistogram(
             *id,
@@ -720,10 +740,9 @@ fn planner_histogram_collection(
         );
         histogram.Correlation = column.correlation;
         for bucket in &column.buckets {
-            let (Some(lower), Some(upper)) = (
-                decode_json_bound(&bucket.lower, &info.FieldType),
-                decode_json_bound(&bucket.upper, &info.FieldType),
-            ) else {
+            let (Some(lower), Some(upper)) =
+                (decode_bound(&bucket.lower), decode_bound(&bucket.upper))
+            else {
                 continue;
             };
             histogram.AppendBucketWithNDV(&lower, &upper, bucket.count, bucket.repeats, bucket.ndv);
@@ -987,7 +1006,11 @@ impl astersql_planner_core::DataSourceProvider for SessionDomainDataSourceProvid
         }
         if !pseudo_for_outdated
             && let Some(stats) = stats.as_ref()
-            && let Some(histogram) = planner_histogram_collection(source, stats)
+            && let Some(histogram) = planner_histogram_collection(
+                source,
+                stats,
+                plan_ctx.GetSessionVars().StmtCtx.TimeZone(),
+            )
         {
             source.TableStats.HistColl = Some(Arc::new(histogram));
             let table_stats = source.TableStats.clone();

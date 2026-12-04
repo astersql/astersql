@@ -26,6 +26,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
+use astersql_meta_model::TableInfo;
+use astersql_statistics::UniqueBySchema;
+
 /// 参与直方图/TopN 构建的样本值最大字节长度。
 const MAX_SAMPLE_VALUE_LENGTH: usize = 1024;
 /// FM Sketch 哈希集合容量上限。
@@ -270,6 +273,7 @@ impl MemoryTracker {
 pub struct AnalyzeColumnsExec<B: AnalyzeSamplingBackend> {
     pub backend: Arc<B>,
     pub table_id: i64,
+    pub table_info: Arc<TableInfo>,
     pub columns: Vec<ColumnInfo>,
     pub indexes: Vec<IndexInfo>,
     pub sample_size: usize,
@@ -283,25 +287,6 @@ pub struct AnalyzeColumnsExec<B: AnalyzeSamplingBackend> {
 }
 
 impl<B: AnalyzeSamplingBackend> AnalyzeColumnsExec<B> {
-    fn is_single_column_non_prefix_unique_index(index: &IndexInfo) -> bool {
-        index.public
-            && (index.unique || index.primary)
-            && index.columns.len() == 1
-            && index.columns[0].prefix_length.is_none()
-            && index.condition.is_none()
-    }
-
-    fn unique_by_schema(&self, task: &samplingBuildTask) -> bool {
-        self.indexes.iter().any(|index| {
-            Self::is_single_column_non_prefix_unique_index(index)
-                && if task.isColumn {
-                    self.columns[index.columns[0].offset].id == task.id
-                } else {
-                    index.id == task.id
-                }
-        })
-    }
-
     /// 入口：处理特殊索引 NDV，再构建采样统计并拆成列/索引结果。
     pub fn analyzeColumnsPushDown(&self) -> AnalyzeResults {
         if self.samplingStatsConcurrency == 0 {
@@ -716,7 +701,7 @@ impl<B: AnalyzeSamplingBackend> AnalyzeColumnsExec<B> {
                 }
             }
         }
-        let unique = self.unique_by_schema(task);
+        let unique = UniqueBySchema(&self.table_info, !task.isColumn, task.id);
         let num_topn = if unique { 0 } else { self.topn_count };
         let ndv = if unique {
             root.count.saturating_sub(root.null_count[task.slicePos]) as u64

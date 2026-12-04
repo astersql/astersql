@@ -15,6 +15,94 @@
 
 use crate::*;
 
+#[test]
+fn test_unique_by_schema_commit_7778eaf() {
+    use astersql_meta_model::{
+        ColumnInfo, IndexColumn, IndexInfo, StatePublic, StateWriteOnly, TableInfo, mysql,
+    };
+
+    let column = |ID, flag| {
+        let mut column = ColumnInfo {
+            ID,
+            ..Default::default()
+        };
+        column.SetFlag(flag);
+        column
+    };
+    let index = |ID, offsets: &[isize]| IndexInfo {
+        ID,
+        Unique: true,
+        State: StatePublic,
+        Columns: offsets
+            .iter()
+            .map(|&Offset| IndexColumn {
+                Offset,
+                Length: -1,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut table = TableInfo {
+        PKIsHandle: true,
+        Columns: vec![
+            column(1, mysql::NotNullFlag | mysql::PriKeyFlag),
+            column(2, mysql::NotNullFlag),
+            column(3, 0),
+        ],
+        Indices: vec![
+            index(11, &[0, 1]),
+            index(12, &[1, 2]),
+            index(13, &[2]),
+            IndexInfo {
+                Global: true,
+                ..index(14, &[1])
+            },
+            IndexInfo {
+                ConditionExprString: "a > 0".into(),
+                ..index(15, &[1])
+            },
+            IndexInfo {
+                State: StateWriteOnly,
+                ..index(16, &[1])
+            },
+            index(17, &[1]),
+            IndexInfo {
+                Unique: false,
+                Primary: true,
+                ..index(18, &[0, 1])
+            },
+        ],
+        ..Default::default()
+    };
+    table.Indices[6].Columns[0].Length = 2;
+    for (is_index, id, in_snapshot, across_partitions) in [
+        (false, 1, true, true),
+        (true, 1, false, false),
+        (false, 2, true, false),
+        (false, 3, true, true),
+        (true, 11, true, true),
+        (true, 12, false, false),
+        (true, 13, true, true),
+        (true, 14, true, false),
+        (true, 15, false, false),
+        (true, 16, false, false),
+        (true, 17, false, false),
+        (true, 18, true, true),
+    ] {
+        assert_eq!(
+            UniqueBySchema(&table, is_index, id),
+            in_snapshot,
+            "item {id}"
+        );
+        assert_eq!(
+            UniqueByLocalIndex(&table, is_index, id),
+            across_partitions,
+            "item {id}"
+        );
+    }
+}
+
 fn index_with_payload() -> Index {
     let field_type = types::NewFieldType(types::mysql::TypeBlob);
     let mut histogram = NewHistogram(7, 2, 0, 1, &field_type, 1, 0);

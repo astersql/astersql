@@ -24,6 +24,7 @@
 use crate::{
     AllEvicted, CMSketch, FMSketch, Histogram, IsAnalyzed, StatsLoadedStatus, TopN, Version2,
 };
+use astersql_meta_model::{IndexInfo as SchemaIndex, StatePublic, TableInfo, mysql};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 /// 索引列元信息：名称与前缀长度。
@@ -226,4 +227,54 @@ pub fn IndexStatsIsInvalid(index: Option<&Index>, pseudo: bool) -> bool {
         return true;
     };
     pseudo || index.TotalRowCount() == 0.0
+}
+
+/// Whether the schema guarantees distinct non-NULL values for this statistics item.
+pub fn UniqueBySchema(table: &TableInfo, is_index: bool, id: i64) -> bool {
+    unique_by_schema(table, is_index, id, false)
+}
+
+/// Whether distinct values are confined to one partition, even across ANALYZE snapshots.
+pub fn UniqueByLocalIndex(table: &TableInfo, is_index: bool, id: i64) -> bool {
+    unique_by_schema(table, is_index, id, true)
+}
+
+fn unique_by_schema(table: &TableInfo, is_index: bool, id: i64, local_only: bool) -> bool {
+    // An integer handle has no index entry in the catalog.
+    if !is_index && table.PKIsHandle && table.GetPkColInfo().is_some_and(|pk| pk.ID == id) {
+        return true;
+    }
+    table.Indices.iter().any(|index| {
+        if (local_only && index.Global) || !is_unique_key(table, index) {
+            return false;
+        }
+        if is_index {
+            return index.ID == id;
+        }
+        index.Columns.len() == 1
+            && table
+                .Columns
+                .get(index.Columns[0].Offset as usize)
+                .is_some_and(|column| column.ID == id)
+    })
+}
+
+fn is_unique_key(table: &TableInfo, index: &SchemaIndex) -> bool {
+    if index.State != StatePublic
+        || !(index.Unique || index.Primary)
+        || index.Columns.is_empty()
+        || index.HasPrefixIndex()
+        || index.HasCondition()
+    {
+        return false;
+    }
+    // NULL is excluded from a single-column NDV. Composite tuples containing
+    // NULL are included in NDV, and a UNIQUE index allows them to repeat.
+    index.Columns.len() == 1
+        || index.Columns.iter().all(|column| {
+            table
+                .Columns
+                .get(column.Offset as usize)
+                .is_some_and(|info| mysql::HasNotNullFlag(info.GetFlag()))
+        })
 }

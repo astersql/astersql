@@ -28,6 +28,7 @@
 3. 用 `cancelled.load(Ordering::Acquire)` 做入口取消检查；已取消则立即返回字符串错误 `query interrupted`，且不调用 provider。
 4. 调用 `prepare`。当前实现无副作用；保留该阶段是为了对应 Go 的准备阶段和未来扩展。
 5. 调用 `global_stats.rs::merge_partition_stats_to_global(provider, table_id, item_count, options, cancelled)`。该函数拉取所有分区，累加行数与修改数，逐项处理缺失统计，合并 FM/CM Sketch，并根据统计版本与并发度选择普通或分批 TopN 合并助手，最后构建 Histogram。
+   合并使用 `MergeOptions` 中的表元数据识别本地唯一统计项，按分区加总整数句柄和符合条件的本地复合唯一索引 NDV。
 6. 仅在核心函数成功后，克隆 `result.missing_partition_stats` 到任务的 `missing`，再将完整 `GlobalStats` 放入 `result`，返回 `Ok(())`。
 7. 调用方通过 `result` 和 `missing_partitions` 借用读取输出。两者不转移所有权，也不修改状态。
 

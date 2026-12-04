@@ -187,6 +187,28 @@ impl RuntimeStatsBuilder {
         topn: usize,
         buckets: usize,
     ) -> Result<(Histogram, TopN), astersql_errors::SharedError> {
+        self.build_histogram_with_schema_uniqueness(
+            id,
+            field_types,
+            rows,
+            is_index,
+            topn,
+            buckets,
+            false,
+        )
+    }
+
+    /// Use the non-NULL count as NDV and omit TopN when the schema proves uniqueness.
+    pub fn build_histogram_with_schema_uniqueness(
+        &self,
+        id: i64,
+        field_types: &[types::FieldType],
+        rows: &[Vec<Option<String>>],
+        is_index: bool,
+        topn: usize,
+        buckets: usize,
+        unique: bool,
+    ) -> Result<(Histogram, TopN), astersql_errors::SharedError> {
         let accounted = Cell::new(0_i64);
         let tracker = self.statement_context.MemTracker.as_deref();
         // 向内存跟踪器登记增量：正数 Consume，负数 Release。
@@ -216,6 +238,7 @@ impl RuntimeStatsBuilder {
                 .first()
                 .ok_or_else(|| astersql_errors::New("runtime statistics requires a field type"))?;
             let mut collector = SampleCollector::New(rows.len() as i64, crate::MaxSketchSize);
+            collector.Unique = unique;
             collector.MemSize = collector_memory(&collector);
             account(collector.MemSize);
             let mut total_size = 0_i64;
@@ -327,7 +350,7 @@ impl RuntimeStatsBuilder {
             let (histogram, topn) = BuildHistAndTopN(
                 &self.statement_context,
                 buckets.max(1),
-                topn,
+                if unique { 0 } else { topn },
                 id,
                 &mut collector,
                 histogram_field_type,

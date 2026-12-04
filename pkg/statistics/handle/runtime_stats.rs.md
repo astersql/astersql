@@ -2,7 +2,7 @@
 
 ## 文件定位
 
-们本身不访问存储；`pkg/statistics/handle/handle.rs` 负责保存、查询和发布这些值，`pkg/domain/domain.rs` 与 `pkg/session/runtime/statistics.rs` 负责进一步暴露或填充它们。
+该模块负责 SQL ANALYZE 统计的构建和分区合并。`pkg/statistics/handle/handle.rs` 负责保存、查询和发布这些值，`pkg/domain/domain.rs` 与 `pkg/session/runtime/statistics.rs` 负责进一步暴露或填充它们。
 
 ## 核心职责
 
@@ -29,13 +29,13 @@
 构建流程从 `BuildRuntimeTableStatsSelectionWithBuilder` 开始：
 
 1. 若给出 `analyzed_indexes`，先从匹配索引的列名推导 `analyzed_columns`；空索引集合表示选择所有索引。未给索引选择时才沿用 `selected_columns`。
-2. 遍历非隐藏且被选中的列。若列被单列、非前缀、非 MV 的唯一索引覆盖，则把该列 TopN 配额降为 0，与 Go 的唯一值处理一致。每行按小写列名取值，缺失键按 `NULL` 处理，然后调用 `build_histogram_with_buckets(..., is_index=false)`。
+2. 遍历非隐藏且被选中的列。表元数据证明该列唯一时，构建器使用非 NULL 行数作为 NDV，TopN 配额为 0。每行按小写列名取值，缺失键按 `NULL` 处理，然后调用 `build_histogram_with_buckets(..., is_index=false)`。
 3. 把列直方图转换为 `ColumnStats`：写入 NDV、NULL 数、总大小、相关性、平均大小、TopN、桶和 FM Sketch。之后为每个未隐藏但未分析的 schema 列补一个默认 `ColumnStats`，保留字段类型，使未选择列/虚拟生成列仍对应一个 `stats_histograms` 零值行。
-4. 遍历被选择的索引。空索引直接报错；每个索引列的 `Offset` 必须非负、在 `table.Columns` 范围内，且偏移位置的列名必须匹配。单列索引先剔除 NULL 输入并单独保存 NULL 数；唯一单列非前缀、非 MV 索引同样禁用 TopN。
+4. 遍历被选择的索引。空索引直接报错；每个索引列的 `Offset` 必须非负、在 `table.Columns` 范围内，且偏移位置的列名必须匹配。单列索引先剔除 NULL 输入并单独保存 NULL 数；符合条件的单列唯一索引和所有列均为 NOT NULL 的复合唯一索引使用非 NULL 行数作为 NDV，TopN 配额为 0。
 5. 调用 `build_histogram_with_buckets(..., is_index=true)`，组装 `IndexStats` 并编码 FM Sketch。再为未分析的 schema 索引补默认项。
 6. 以输入行数设置 `realtime_count` 和 `analyze_count`，以传入版本填充各版本字段，返回 `pseudo=false`、`initialized=true`、`stats_version=2`、`pre_scalar_ready=true` 的 `TableStats`。
 
-分区合并流程由 `MergeRuntimePartitionStats` 执行：它先建立与 builder 时区一致的 statement context，并检查 `usize -> u32`、`usize -> i64` 预算转换。对每个可合并列/索引，按同一个 partition stats 对象成对收集 histogram 与 TopN，跳过不存在或未分析的分区项；无输入时保持 global 原值。存在输入时调用 `MergePartTopNAndHistToGlobal`，以分区快照而不是旧 global TopN 决定新 TopN，随后回写桶、NULL 数、大小和相关性。列保留 global 原有 NDV（它来自 FM Sketch 等上游结果）；索引回写时把 `total_column_size` 设为 0。
+分区合并流程由 `MergeRuntimePartitionStats` 执行：它先建立与 builder 时区一致的 statement context，并检查 `usize -> u32`、`usize -> i64` 预算转换。对每个可合并列/索引，按同一个 partition stats 对象成对收集 histogram 与 TopN，跳过不存在或未分析的分区项；无输入时保持 global 原值。存在输入时调用 `MergePartTopNAndHistToGlobal`，以分区快照而不是旧 global TopN 决定新 TopN，随后回写桶、NULL 数、大小和相关性。整数句柄和符合本地唯一性条件的列与索引使用分区 NDV 之和，以上述分区的实时总行数为上限。其他统计项沿用已有的全局 NDV。索引回写时把 `total_column_size` 设为 0。
 
 ## 数据与状态
 
@@ -87,6 +87,8 @@ Rust 并非逐函数复制一个同路径 `runtime_stats.go`；仓库中不存�
 - `RuntimeAnalyzeJob` 承接 Go `pkg/statistics/analyze_jobs.go::AnalyzeJob` 及 `mysql.analyze_jobs` 可见字段，但 Rust 结构还显式记录并发度、active worker、实例、进程 ID和剩余时间。因此它是 runtime 展示/发布 DTO，不应被误认为 Go `AnalyzeProgress` 原子计数器的逐字段翻译。
 
 当前 Rust 实现固定产出 stats version 2 的 cache 形态，但 `analyzed_indexes` 保留 Go statistics version 1 的 `ANALYZE TABLE ... INDEX` 选择语义。
+
+`UniqueBySchema` 和 `UniqueByLocalIndex` 复用 Go 的单次分析与跨分区快照规则。没有分区 TopN 的句柄仍可从分区直方图的上界进入全局 TopN，合并后桶计数扣除对应的频次。
 
 ## 扩展指南
 
