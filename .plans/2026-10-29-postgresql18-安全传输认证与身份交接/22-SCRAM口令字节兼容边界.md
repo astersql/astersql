@@ -13,7 +13,7 @@
 ## 文件
 
 - 候选测试修改：`pkg/server/pg_client_integration_test.rs` `pkg/server/testdata/pg_security_libpq.py` 。仅在断言证明需要时修改。
-- 独立测试：`pkg/server/pg_client_integration_test.rs`；待新增测试函数或同前缀测试组 `pg15_scram_password_bytes`，当前不存在，不宣称已运行。
+- 独立测试：`pkg/server/pg_client_integration_test.rs` 的 `pg15_scram_password_bytes`；执行结果按客户端版本记录在下方。
 
 ## 上下文
 
@@ -79,17 +79,22 @@ crate为 `astersql-server`，manifest在 `pkg/server/Cargo.toml`，workspace在�
 ## Progress
 
 - [x] 核对依赖、生产入口与本任务范围，确认生产 verifier 生成方的口令字节策略缺失。
-- [ ] 记录失败验证或已有正确行为的当前证据。
-- [ ] 完成最小实现及聚焦通过验证。
+- [x] 新增 libpq 派生和共享账户端到端回归，独立派生检查已覆盖四类输入。
+- [x] 记录 libpq 18.4 和 18.6 下已有正确行为的端到端证据。
+- [x] 完成限定范围内的测试实现及聚焦通过验证。
 - [ ] 完成Ready适用检查、自审、提交和交接。
 
 ## Surprises & Discoveries
+
+2026-12-02：`PQencryptPasswordConn` 指定 SCRAM 算法时不要求已连接的服务端，允许将不含 NUL 的非法 UTF-8 序列作为原始 C 字符串字节传入。libpq 18.0、18.4、18.6 各四类派生检查退出 0；使用独立 PBKDF2/HMAC 核对两个派生键，不输出凭证。该验证不覆盖嵌入 NUL，也不证明任何部署已采用 libpq 生成凭证。
 
 2026-12-01 核对批次 1、9、10、11、20。批次 1 调查见 `fbbde0c9f5a60859475d3fbdb3471c56da86379b`。批次 9、10 的 verifier 解析及 proof 校验分别见 `eabafb558ab079035399ffd21d36d817438ae15b` 和 `3f69c15d6af68fddc4dfeed23edd8b2b98803cb3`。批次 11 的共享账户导入及读取见 `d3449e3cc46f62a2f77fd3f292f34ba19fbecd14`。批次 20 的真实 libpq/TLS 夹具见 `cf5b8db44d76ffc84c640929402f386830351db4`，使用 PostgreSQL 18.6 参考端，覆盖普通口令、错口令、通道绑定及恢复。
 
 最小接口核对：`pkg/session/runtime/control.rs` 的 `execute_create_user` 从 `AS` 读取并校验预计算 verifier，明确不接受该插件的 `BY` 口令输入。`pkg/privilege/privileges/privileges.rs` 的 `pg_scram_credentials` 从匹配账户读取该 verifier 并交给认证消费者。现有批次 20 夹具在目标端导入固定测试 verifier，在参考端通过临时角色生成凭证。源码、计划与仓库文档检索未找到 AsterSQL 生产导入所配套的 verifier 生成方，或该生成方针对 PostgreSQL SASLprep、禁止序列和非法 UTF-8 原字节回退的字节契约。
 
 ## Decision Log
+
+2026-12-02：先补可独立验证的兼容边界：通过 libpq 公开 API 派生测试 verifier，经现有共享账户 `AS` 导入，由真实 TLS 连接登录。独立计算校验派生用字节，不修改生产逻辑，也不把该可选生成路径当作部署已采用的证据。
 
 2026-10-29：沿来源大计划15限定的单一行为拆分；复用共享内核，缺生产依赖则阻塞；不把开发认证升级为生产证据。实现选择和有依据的预算数值在此续记。
 
@@ -98,6 +103,16 @@ crate为 `astersql-server`，manifest在 `pkg/server/Cargo.toml`，workspace在�
 2026-12-01 续查：当前 HEAD 仍为 `cf5b8db44d76ffc84c640929402f386830351db4`。`git log cf5b8db44d..HEAD` 和共享凭证及 libpq 夹具路径的工作区核对均无后续变更。用 `rg` 检索 SCRAM 插件、SASLprep 和 verifier 生成接口，并以 `git log --all` 交叉检查口令字节策略相关提交，仍只找到共享账户导入、读取和 proof 校验。重新核对 `control.rs:5806`、`privileges.rs:511`、`pg_client_integration_test.rs:45`、`pg_security_libpq.py:381`，现有夹具的目标端导入与参考端生成仍各自独立。续查 `git diff --check` 退出 0，阻塞条件维持。
 
 ## Outcomes & Retrospective
+
+2026-12-02 突破验证：槽位 2，`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-2`。`cargo test -p astersql-server --lib pg15_scram_password_bytes -- --list` 退出 0，注册 1 个。系统 LibreSSL 构造的夹具在 SQL TLS 初始化报 `KeyMismatch`（退出 101，未到认证）；改用 PATH 优先 `/opt/homebrew/opt/openssl@3/bin` 后，libpq 18.4 执行 `cargo test -p astersql-server --lib pg15_scram_password_bytes -- --test-threads=1` 退出 0，1 个有效测试、24 个登录场景（四类字节 × 两种协议 × 成功、拒绝、恢复）。本机原有的无 TLS libpq 18.6 构建在第一次 verify-full 登录失败（退出 101），仅计入派生检查。`cargo test -p astersql-server --lib startup_auth_roundtrip -- --list` 退出 0，注册 1 个；`cargo test -p astersql-server --lib startup_auth_roundtrip -- --test-threads=1` 退出 0，1 个有效测试。`cargo fmt --all`、`cargo fmt --all -- --check`、`git diff --check` 均退出 0；`make lint` 在槽位 1（`CARGO_TARGET_DIR=/Users/Shared/work/dir/data/codes/astersql-tidb/target/rust-slot-1`）退出 0。
+
+18.4 观察：TLS 后完成 SCRAM、服务端签名验证和启动就绪；错误口令只走到 proof 后的 `28P01`，无 ReadyForQuery 或客户端查询。恢复后共享账户授权查询返回 1（int4/OID 23）及 NULL（int4/OID 23），当前用户 OID 19。每轮活动会话、socket、worker 及连接 ID 回到零；隔离监听关闭，临时证书移除。仅修改测试，未引入生产性能变化；真实部署生成方仍未确认。
+
+18.6 补验：使用本机 PostgreSQL 18.6 源码归档，在隔离临时目录以 `./configure --with-ssl=openssl --without-icu --without-readline --without-zlib` 和 `make -C "$src/src/interfaces/libpq" -j 8` 构建并通过 `otool -L` 确认 TLS 链接。仍在槽位 2，以 OpenSSL 3 生成证书、`PG_LIBPQ_LIBRARY` 选中临时 libpq，执行 `cargo test -p astersql-server --lib pg15_scram_password_bytes -- --test-threads=1` 退出 0，1 个有效测试、24 个登录场景（8 次成功、8 次 `28P01` 且未就绪或发查询、8 次恢复）。协议 3.0/3.2 均实际执行；授权结果、资源回收和证书目录清理断言均通过。这里的 18.4/18.6 指客户端 libpq，目标服务端是 AsterSQL，不是 PostgreSQL 参考服务端。
+
+剩余门槛：现在已有经过两版客户端验证的生成方案，即显式指定 `scram-sha-256` 的 `PQencryptPasswordConn`，并用现有共享账户 `AS` 导入。生产凭证所有者仍需确认实际部署使用此方案，或给出其他生成入口供同一组字节断言复用。任务状态保留已阻塞，不把隔离夹具覆盖当作部署证据。
+
+2026-12-02 复查：HEAD `7ed27c75345db3cf476a12b43674ad44c939873d` 已包含批次 21 的客户端签名拒绝测试。自批次 20 起，限定到共享凭证导入、读取及 SCRAM 认证夹具的提交只新增了该签名验证，未补齐生产 verifier 生成入口。`pkg/session/runtime/control.rs:5806` 仍仅接收预计算 verifier，`pkg/privilege/privileges/privileges.rs:511` 仅按账户策略读取并解析它；`pkg/server/testdata/pg_security_libpq.py:396` 的 PostgreSQL 临时角色生成路径不能替代生产来源。维持已阻塞，仅更新本卡；未运行 Cargo 测试、格式化或 `make lint`，未占用槽位，新增有效测试数为 0。恢复执行仍需生产生成入口、其字节处理契约及隔离角色调用方式。
 
 已完成 WIP 静态核对，Ready 验收待依赖解除。`rustcodegraph status`、`rustcodegraph explore 'pg15_libpq_production_auth pg_security_libpq saslprep scram_verifier'`、前序 Git 提交与生产源码检查完成。`rg -n 'pg15_scram_password_bytes|password-bytes' pkg/server/pg_client_integration_test.rs pkg/server/testdata/pg_security_libpq.py` 退出 1，现有入口无该测试或模式。`git diff --check` 退出 0。
 
