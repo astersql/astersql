@@ -26,6 +26,7 @@
 - `ForeignKeyOutcome`、`advance_create_foreign_key`、`drop_foreign_key`：分别表示单步结果、创建状态机和删除状态机。
 - `is_acceptable_foreign_key_column_change`、`check_modify_column_with_foreign_key`：检查列修改是否继续满足子表方向和父表方向的外键约束。
 - `check_table_has_foreign_key_referred`、`check_index_needed_in_foreign_key`、`check_drop_column_with_foreign_key`：表、索引和列删除前的依赖保护。
+- `enforced_foreign_key_parent` 从持久化 `FKInfo` 读取有效父表键，过滤语法型旧版本，并把未指定的父库解析成子表所在库。
 - `build_foreign_key_check_sql`：按复合列顺序构造 `IS NOT NULL` 与元组 `NOT IN` 探测语句。
 
 ## 执行流程
@@ -65,7 +66,7 @@
 - `check_index_needed_in_foreign_key -> referred_foreign_keys/index_covers_columns/find_column`。
 - 表删除和列删除保护都通过 `referred_foreign_keys` 查找反向关系。
 
-上游方面，`lib.rs` 公开模块，两个 Rust 外键测试文件直接调用这些 API；RustCodeGraph `callers` 对九个主要公开函数均未报告生产调用边，`rg` 也只发现测试侧调用。因此扩展本文件不会自动改变当前 `executor.rs` 或持久化 job 的生产行为，若目标是用户可见 SQL 行为，必须先确认并修改实际执行链，而不能只修改本模型。
+上游方面，`lib.rs` 公开模块，两个 Rust 外键测试文件直接调用内存模型 API。生产删表的准入和排序由 `executor::prepare_drop_table_objects` 调用 `enforced_foreign_key_parent`，持久化 owner 也用同一规则扫描当前事务中的子表元数据。这两处分别对应 Go `dropTableObject` 和 `checkDropTableHasForeignKeyReferredInOwner`。
 
 ## 错误处理与边界
 

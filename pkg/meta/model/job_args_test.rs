@@ -302,6 +302,22 @@ fn test_drop_table_args() {
 }
 
 #[test]
+fn test_drop_table_args_commit_4fdca3d() {
+    let args = DropTableArgs {
+        Identifiers: vec![ast::Ident {
+            Schema: ast::NewCIStr("test"),
+            Name: ast::NewCIStr("child"),
+        }],
+        FKCheck: true,
+        ..Default::default()
+    };
+    for version in [JobVersion1, JobVersion2] {
+        let mut job = decode_job(get_job_bytes(&args, version, ActionDropTable));
+        assert_eq!(GetDropTableArgs(&mut job).unwrap(), args);
+    }
+}
+
+#[test]
 fn test_finished_drop_table_args() {
     let in_args = DropTableArgs {
         StartKey: b"xxx".to_vec(),

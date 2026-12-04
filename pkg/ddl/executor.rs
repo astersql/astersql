@@ -35,6 +35,101 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
+/// Prepare independent DROP TABLE jobs using one admission snapshot.
+pub fn prepare_drop_table_objects(
+    schema: &dyn astersql_infoschema::InfoSchema,
+    objects: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    use crate::foreign_key::enforced_foreign_key_parent;
+    use astersql_infoschema::CiString;
+
+    let object_index: BTreeMap<_, _> = objects
+        .iter()
+        .enumerate()
+        .map(|(index, (database, table))| ((database.as_str(), table.as_str()), index))
+        .collect();
+
+    // Only external children block admission. The owner rechecks each job
+    // against live metadata and may exempt only the table that job drops.
+    let mut blocked = BTreeMap::new();
+    for database in schema.AllSchemas() {
+        let tables = schema
+            .SchemaTableInfos(&database.name)
+            .map_err(|error| error.to_string())?;
+        for table in tables {
+            if object_index.contains_key(&(database.name.lower.as_str(), table.name.lower.as_str()))
+            {
+                continue;
+            }
+            let Some(child) = table.model_meta.as_ref() else {
+                continue;
+            };
+            for fk in &child.ForeignKeys {
+                let Some(parent) = enforced_foreign_key_parent(&database.name.lower, fk) else {
+                    continue;
+                };
+                if let Some(&index) = object_index.get(&parent) {
+                    blocked.entry(index).or_insert_with(|| {
+                        format!(
+                            "[ddl:3730]Cannot drop table '{}' referenced by a foreign key constraint '{}' on table '{}'.",
+                            objects[index].1, fk.Name.O, child.Name.O
+                        )
+                    });
+                }
+            }
+        }
+    }
+    if let Some((_, error)) = blocked.pop_first() {
+        return Err(error);
+    }
+
+    let mut parents = vec![BTreeSet::new(); objects.len()];
+    let mut indegree = vec![0; objects.len()];
+    for (index, (database, table)) in objects.iter().enumerate() {
+        let Ok(child) =
+            schema.ModelTableInfoByName(&CiString::new(database), &CiString::new(table))
+        else {
+            continue;
+        };
+        for fk in &child.ForeignKeys {
+            let Some(parent) = enforced_foreign_key_parent(database, fk) else {
+                continue;
+            };
+            let Some(&parent_index) = object_index.get(&parent) else {
+                continue;
+            };
+            if index != parent_index && parents[index].insert(parent_index) {
+                indegree[parent_index] += 1;
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<_> = (0..objects.len()).filter(|&i| indegree[i] == 0).collect();
+    let mut ordered = Vec::with_capacity(objects.len());
+    let mut processed = vec![false; objects.len()];
+    while let Some(index) = ready.pop_first() {
+        ordered.push(objects[index].clone());
+        processed[index] = true;
+        for &parent in &parents[index] {
+            indegree[parent] -= 1;
+            if indegree[parent] == 0 {
+                ready.insert(parent);
+            }
+        }
+    }
+
+    // A cycle leaves unresolved objects in input order. The owner rejects
+    // the first unresolved job while its referencing child still exists.
+    ordered.extend(
+        objects
+            .iter()
+            .zip(processed)
+            .filter(|(_, processed)| !processed)
+            .map(|(object, _)| object.clone()),
+    );
+    Ok(ordered)
+}
+
 /// 表达式索引（对表达式建立的索引）隐藏列名的前缀。
 pub const EXPRESSION_INDEX_PREFIX: &str = "_V$";
 /// 表示"表不存在"的特殊表 ID。

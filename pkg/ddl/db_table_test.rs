@@ -34,8 +34,71 @@ use std::time::Duration;
 
 use crate::executor::{
     ColumnInfo, ColumnKind, Executor, ExecutorError, Ident, MemoryJobBackend, OnExist,
-    SessionContext, TableInfo, TableLockType,
+    SessionContext, TableInfo, TableLockType, prepare_drop_table_objects,
 };
+
+#[test]
+fn TestDropTables_orders_only_enforced_foreign_key_edges() {
+    use astersql_infoschema::{CiString, DBInfo, Table, infoSchema};
+    use astersql_meta_model::{FKInfo, FKVersion1, TableInfo, ast::NewCIStr};
+
+    let foreign_key = |name, schema, table, version| FKInfo {
+        Name: NewCIStr(name),
+        RefSchema: NewCIStr(schema),
+        RefTable: NewCIStr(table),
+        Version: version,
+        ..Default::default()
+    };
+    let table = |id, name, foreign_keys| {
+        Table::from_model(TableInfo {
+            ID: id,
+            Name: NewCIStr(name),
+            ForeignKeys: foreign_keys,
+            ..Default::default()
+        })
+    };
+    let mut schema = infoSchema::new(1);
+    schema.add_schema(
+        DBInfo {
+            id: 1,
+            name: CiString::new("parent_db"),
+            ..Default::default()
+        },
+        vec![table(
+            1,
+            "parent",
+            vec![foreign_key("legacy", "child_db", "child", 0)],
+        )],
+    );
+    schema.add_schema(
+        DBInfo {
+            id: 2,
+            name: CiString::new("child_db"),
+            ..Default::default()
+        },
+        vec![
+            table(
+                2,
+                "child",
+                vec![
+                    foreign_key("fk1", "parent_db", "parent", FKVersion1),
+                    foreign_key("fk2", "parent_db", "parent", FKVersion1),
+                    foreign_key("self", "", "child", FKVersion1),
+                ],
+            ),
+            table(3, "leaf", vec![foreign_key("fk3", "", "child", FKVersion1)]),
+        ],
+    );
+    let objects = [
+        ("parent_db", "parent"),
+        ("child_db", "child"),
+        ("child_db", "missing"),
+        ("child_db", "leaf"),
+    ]
+    .map(|(db, name)| (db.to_owned(), name.to_owned()));
+    let ordered = prepare_drop_table_objects(&schema, &objects).unwrap();
+    assert_eq!(ordered, [2, 3, 1, 0].map(|index| objects[index].clone()));
+}
 
 /// 构造一个整数类型的测试列定义。
 ///

@@ -30,6 +30,7 @@ astersql-table-tables = { path = "../table/tables" }
 astersql-tablecodec = { path = "../tablecodec" }
 "astersql-ddl-notifier" = { package = "astersql-ddl-notifier", path = "notifier" }
 "astersql-ddl-serverstate" = { package = "astersql-ddl-serverstate", path = "serverstate" }
+"astersql-infoschema" = { package = "astersql-infoschema", path = "../infoschema" }
 "astersql-meta-metadef" = { package = "astersql-meta-metadef", path = "../meta/metadef" }
 astersql-meta = { path = "../meta" }
 serde_json = "1"
@@ -105,7 +106,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-expression" = { package = "astersql-expression", path = "../expression" }
 "astersql-expression-exprctx" = { package = "astersql-expression-exprctx", path = "../expression/exprctx" }
 "astersql-expression-exprstatic" = { package = "astersql-expression-exprstatic", path = "../expression/exprstatic" }
-"astersql-infoschema" = { package = "astersql-infoschema", path = "../infoschema" }
 "astersql-infoschema-context" = { package = "astersql-infoschema-context", path = "../infoschema/context" }
 "astersql-ingestor-engineapi" = { package = "astersql-ingestor-engineapi", path = "../ingestor/engineapi" }
 "astersql-ingestor-errdef" = { package = "astersql-ingestor-errdef", path = "../ingestor/errdef" }

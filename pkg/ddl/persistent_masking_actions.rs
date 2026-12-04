@@ -176,11 +176,20 @@ pub fn drop_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> Resul
                 if astersql_sessionctx_vardef::EnableForeignKey.Load() && args.FKCheck {
                     for db in meta.list_databases()? {
                         for child in meta.list_tables(db.ID)? {
-                            if args.Identifiers.iter().any(|i| i.Schema.L==db.Name.L && i.Name.L==child.Name.L) {continue;}
+                            // Older jobs may still list the whole statement. Exempt
+                            // only the relation this job is actually dropping.
+                            if db.ID == job.schema_id && child.ID == job.table_id {
+                                continue;
+                            }
                             for fk in &child.ForeignKeys {
-                                if fk.Version>=1 && fk.RefSchema.L==job.schema_name && fk.RefTable.L==t.Name.L {
-                                    job.state=JobState::Cancelled;
-                                    return Err(format!("[ddl:1701]Cannot truncate a table referenced in a foreign key constraint (`{}`.`{}` CONSTRAINT `{}`)",db.Name.O,child.Name.O,fk.Name.O));
+                                if crate::foreign_key::enforced_foreign_key_parent(&db.Name.L, fk)
+                                    == Some((job.schema_name.as_str(), t.Name.L.as_str()))
+                                {
+                                    job.state = JobState::Cancelled;
+                                    return Err(format!(
+                                        "[ddl:1701]Cannot truncate a table referenced in a foreign key constraint (`{}`.`{}` CONSTRAINT `{}`)",
+                                        db.Name.O, child.Name.O, fk.Name.O
+                                    ));
                                 }
                             }
                         }

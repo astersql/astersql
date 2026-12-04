@@ -38,6 +38,7 @@
 
 特定分支还包括：
 
+- `prepare_drop_table_objects` 对应 Go 提交 `4fdca3d058fa5397fecec52c1364a147ed7cc34d` 的删表准入与排序。它用同一 InfoSchema 快照检查语句外的引用，经有向边把子表排在父表前。仅收录 `FKVersion1` 及以上的外键，空父库取子表库名，自引用与重复边不增加入度。可提交对象按原输入位置选择，环上或受环阻塞的剩余对象按原输入顺序交给 owner。
 - `set_schema_tiflash_replica` 遍历普通表，kill 返回 `QueryInterrupted`，测试 failpoint 风格的 `batch_tiflash_abort` 则成功提前退出；达到 pending 阈值时当前内存实现只能再次检查退出信号，不能等待异步 schema cache（`executor.rs:1988-2042`）。
 - `create_index` 在 job 成功后把新索引从 `None` 推进到 `Public`；真实多阶段 backfill 不在本文件执行（`executor.rs:1511-1538`）。
 - `repair_table_definition` 通过名称、列类型、索引列序/类型、分区名称/边界匹配旧对象并复用物理 ID，最后重新运行表定义校验（`executor.rs:2878-2967`）。
@@ -60,7 +61,7 @@ Rust 内部调用主干为：
 
 `Executor::{create_schema,create_table,...}` → `submit_simple_job` → `submit_simple_job_with_schema_state` → `check_columnar_storage_for_job` / `do_ddl_job_wrapper` → `JobBackend::{submit,history_job,current_job,cancel}`。
 
-`pkg/ddl/lib.rs` 公开模块后，同 crate 多个独立测试直接使用其 API：`db_test.rs`、`db_table_test.rs`、`index_change_test.rs`、`index_modify_test.rs`、`foreign_key_test.rs`、`partition_test.rs`、`tiflash_replica_test.rs`、`repair_table_test.rs`、`table_modify_test.rs`、`table_split_test.rs`、`placement_sql_test.rs`、`masking_policy_test.rs`、`fail_test.rs` 等。代码搜索没有找到非测试 Rust 模块实例化本文件的 `Executor<...>`；因此其主要可观测上游目前是这些测试，而非 Rust SQL session 主链。
+`pkg/ddl/lib.rs` 公开模块后，同 crate 多个独立测试直接使用其 API，包括 `db_test.rs`、`db_table_test.rs`、`index_change_test.rs`、`index_modify_test.rs`、`foreign_key_test.rs`、`partition_test.rs`、`tiflash_replica_test.rs`、`repair_table_test.rs`、`table_modify_test.rs`、`table_split_test.rs`、`placement_sql_test.rs`、`masking_policy_test.rs` 和 `fail_test.rs`。生产 SQL 的 `ConcreteSession::execute_drop_table` 调用 `prepare_drop_table_objects`，进程内的 `Executor<B>` 由独立测试直接构造。
 
 Go 对应调用关系不同：`pkg/ddl/executor.go` 的 `Executor` 接口主要由 SQL executor 调用，内部 `executor.DoDDLJobWrapper` 将 `JobWrapper` 送入 `limitJobCh`，由 job submitter 持久化，再由 owner scheduler/worker 执行；完成通知通道、ticker、session pool 查询 history/current job 构成真实异步等待路径。Rust 的 `JobBackend` 把这些设施压缩成可替换接口，未直接依赖 `job_submitter.rs`、`job_scheduler.rs` 或 `job_worker.rs`。
 

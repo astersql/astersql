@@ -379,6 +379,9 @@ pub fn GetBatchCreateTableArgs(job: &mut Job) -> JobArgResult<BatchCreateTableAr
 #[serde(default, rename_all = "snake_case")]
 /// 删除表/视图/序列参数。
 pub struct DropTableArgs {
+    /// New DROP TABLE jobs carry only the current object. The SQL executor
+    /// uses the full statement list for admission before submitting each job.
+    /// The wire format still accepts historical lists with multiple objects.
     #[serde(rename = "identifiers", skip_serializing_if = "is_default")]
     pub Identifiers: Vec<ast::Ident>,
     #[serde(rename = "fk_check", skip_serializing_if = "is_default")]

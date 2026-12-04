@@ -30,6 +30,22 @@ use std::collections::BTreeMap;
 
 use crate::column::{ColumnInfo, ColumnKind, IndexInfo, SchemaState, TableInfo};
 
+/// Resolve the parent name of an enforced FK in the durable table metadata.
+pub(crate) fn enforced_foreign_key_parent<'a>(
+    child_schema: &'a str,
+    foreign_key: &'a astersql_meta_model::FKInfo,
+) -> Option<(&'a str, &'a str)> {
+    if foreign_key.Version < astersql_meta_model::FKVersion1 {
+        return None;
+    }
+    let parent_schema = if foreign_key.RefSchema.L.is_empty() {
+        child_schema
+    } else {
+        &foreign_key.RefSchema.L
+    };
+    Some((parent_schema, &foreign_key.RefTable.L))
+}
+
 /// 引用动作：父表行被删除/更新时对子表引用行采取的策略。
 ///
 /// 对应 SQL 中 `ON DELETE`/`ON UPDATE` 子句的取值。

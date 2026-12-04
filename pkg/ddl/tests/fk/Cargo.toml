@@ -23,8 +23,10 @@ legacy-tasks = ["task-1306"]
 "astersql-meta-model" = { package = "astersql-meta-model", path = "../../../meta/model" }
 "astersql-parser-ast" = { package = "astersql-parser-ast", path = "../../../parser/ast" }
 "astersql-parser-auth" = { package = "astersql-parser-auth", path = "../../../parser/auth" }
+"astersql-session" = { package = "astersql-session", path = "../../../session" }
 "astersql-sessiontxn" = { package = "astersql-sessiontxn", path = "../../../sessiontxn" }
 "astersql-testkit" = { package = "astersql-testkit", path = "../../../testkit" }
+"astersql-testkit-testfailpoint" = { package = "astersql-testkit-testfailpoint", path = "../../../testkit/testfailpoint" }
 "astersql-testkit-testsetup" = { package = "astersql-testkit-testsetup", path = "../../../testkit/testsetup" }
 "astersql-util-dbterror" = { package = "astersql-util-dbterror", path = "../../../util/dbterror" }
 "astersql-util-dbterror-plannererrors" = { package = "astersql-util-dbterror-plannererrors", path = "../../../util/dbterror/plannererrors" }

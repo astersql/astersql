@@ -36,6 +36,8 @@
 3. 若刚进入 `WriteOnly` 且表有 TTL，删除 TTL 注册；随后在新事务中生成 schema version、更新表元数据，并在 `None` 阶段删除表及 auto ID。同一最终事务按列的 PostgreSQLIdentity.SequenceID 校验并删除真实拥有序列，加入 affected schema diff；中间状态保留序列。物化视图依赖或 identity 序列变化复用包含 affected options 的 diff。
 4. 仅在 `None` 阶段清理物化视图系统行、TiFlash/affinity 等资源，发送 drop 事件，删除表上的所有脱敏策略，收集分区和 rule ID，调用 `finish_table_job` 并序列化 V1 或当前版本完成参数。
 
+启用全局外键功能且 job 带 `FKCheck` 时，owner 在 `Public` 阶段按 job 的 schema ID 和 table ID 豁免自身。即使历史参数列出整条语句的表，仍逐一检查当前事务中存活的外部子表。遇到有效引用时取消该 job 并返回 1701，目标表停在 `Public`。
+
 `rename_tables` 的主流程如下：
 
 1. action 14 用 `GetRenameTableArgs` 形成单元素列表，其他路径用 `GetRenameTablesArgs`；`job.schema_state == Public` 表示元数据移动已完成，本次仅收尾。

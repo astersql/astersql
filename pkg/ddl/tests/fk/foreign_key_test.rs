@@ -37,6 +37,7 @@ use astersql_ddl::foreign_key::{
     is_acceptable_foreign_key_column_change,
 };
 use astersql_testkit::{TestKit, mockstore::CreateMockStoreAndDomain};
+use std::sync::{Arc, Mutex};
 
 /// 构造测试用列：整型默认，VARCHAR/STRING 附加 utf8mb4 字符集与长度。
 fn column(id: i64, name: &str, kind: ColumnKind) -> ColumnInfo {
@@ -234,6 +235,143 @@ fn TestRenameTablesWithForeignKey() {
     assert!(domain.table_by_name("test", "p2_final").is_ok());
     let child = domain.table_by_name("test", "c1_final").unwrap();
     assert_eq!(child.ForeignKeys[0].RefTable.L, "p2_final");
+}
+
+#[test]
+fn TestTruncateOrDropTableWithForeignKeyReferred_child_first() {
+    let (store, domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store.clone());
+    for sql in [
+        "use test",
+        "set @@foreign_key_checks=1",
+        "create table drop_fk_p (id int primary key)",
+        "create table drop_fk_c (id int primary key, pid int)",
+        "alter table drop_fk_c add constraint fk_drop_child foreign key(pid) references drop_fk_p(id)",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+    astersql_session::runtime::EnableMockDDLForTest(&domain).unwrap();
+
+    tk.MustContainErrMsg("drop table drop_fk_p", ":3730]");
+    let rename_failed = Arc::new(Mutex::new(None));
+    let guard = astersql_testkit_testfailpoint::enable_value_call(
+        "github.com/pingcap/tidb/pkg/ddl/afterDropTableObject",
+        {
+            let rename_failed = Arc::clone(&rename_failed);
+            move |table| {
+                if table == "drop_fk_p" {
+                    let mut second_session = TestKit::new(store.clone());
+                    second_session.MustExec("use test", Vec::new());
+                    *rename_failed.lock().unwrap() = Some(
+                        second_session
+                            .Exec("rename table drop_fk_c to drop_fk_survivor", Vec::new())
+                            .is_err(),
+                    );
+                }
+            }
+        },
+    );
+    tk.MustExec("drop table if exists drop_fk_p, drop_fk_c", Vec::new());
+    drop(guard);
+    assert_eq!(*rename_failed.lock().unwrap(), Some(true));
+    for table in ["drop_fk_p", "drop_fk_c", "drop_fk_survivor"] {
+        tk.MustContainErrMsg(
+            &format!("show create table {table}"),
+            &format!("unknown table test.{table}"),
+        );
+    }
+}
+
+#[test]
+fn TestTruncateOrDropTableWithForeignKeyReferred_cycle() {
+    use astersql_meta_model::group_3::{ACTION_DROP_TABLE, Job, JobState};
+
+    let (store, domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    for sql in [
+        "use test",
+        "set @@foreign_key_checks=1",
+        "create table cycle_a (id int primary key, pid int)",
+        "create table cycle_b (id int primary key, pid int)",
+        "alter table cycle_b add constraint fk_cycle_b foreign key(pid) references cycle_a(id)",
+        "alter table cycle_a add constraint fk_cycle_a foreign key(pid) references cycle_b(id)",
+        "create table self_ref (id int primary key, pid int)",
+        "alter table self_ref add constraint fk_self_ref foreign key(pid) references self_ref(id)",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+    astersql_session::runtime::EnableMockDDLForTest(&domain).unwrap();
+
+    // A job queued by an older executor still carries the full statement.
+    let parent = domain.table_by_name("test", "cycle_a").unwrap();
+    let schema_id = domain
+        .info_schema()
+        .AllSchemas()
+        .into_iter()
+        .find(|db| db.name.lower == "test")
+        .unwrap()
+        .id;
+    let mut old_job = Job {
+        tp: ACTION_DROP_TABLE,
+        schema_id,
+        table_id: parent.ID,
+        schema_name: "test".into(),
+        table_name: "cycle_a".into(),
+        raw_args: br#"{"fk_check":true,"identifiers":[{"Schema":{"O":"test","L":"test"},"Name":{"O":"cycle_a","L":"cycle_a"}},{"Schema":{"O":"test","L":"test"},"Name":{"O":"cycle_b","L":"cycle_b"}}]}"#.to_vec(),
+        ..Default::default()
+    };
+    let error = domain
+        .ddl()
+        .unwrap()
+        .submit_persistent_job(&mut old_job)
+        .unwrap_err();
+    assert!(error.contains(":1701]"), "{error}");
+    assert_eq!(old_job.state, JobState::Cancelled);
+    tk.MustContainErrMsg("drop table cycle_a, cycle_b", ":1701]");
+    for table in ["cycle_a", "cycle_b"] {
+        tk.MustQuery(&format!("select count(*) from {table}"), Vec::new())
+            .Check(vec![vec!["0"]]);
+    }
+    tk.MustExec("drop table self_ref", Vec::new());
+    assert!(domain.table_by_name("test", "self_ref").is_err());
+    tk.MustExec("set @@foreign_key_checks=0", Vec::new());
+    tk.MustExec("drop table cycle_a, cycle_b", Vec::new());
+    for table in ["cycle_a", "cycle_b"] {
+        assert!(domain.table_by_name("test", table).is_err());
+    }
+}
+
+#[test]
+fn TestDropTables_ignore_legacy_foreign_keys() {
+    let (store, domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    for sql in [
+        "use test",
+        "set @@foreign_key_checks=0",
+        "create table legacy_parent (id int primary key, child_id int, foreign key(child_id) references legacy_child(id))",
+        "set @@foreign_key_checks=1",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+    let parent = domain.table_by_name("test", "legacy_parent").unwrap();
+    assert_eq!(parent.ForeignKeys.len(), 1);
+    assert!(parent.ForeignKeys[0].Version < astersql_meta_model::FKVersion1);
+    tk.MustExec(
+        "create table legacy_child (id int primary key, parent_id int)",
+        Vec::new(),
+    );
+    tk.MustExec(
+        "alter table legacy_child add constraint fk_legacy_child foreign key(parent_id) references legacy_parent(id)",
+        Vec::new(),
+    );
+    astersql_session::runtime::EnableMockDDLForTest(&domain).unwrap();
+    tk.MustExec("drop table legacy_parent, legacy_child", Vec::new());
+    for table in ["legacy_parent", "legacy_child"] {
+        tk.MustContainErrMsg(
+            &format!("show create table {table}"),
+            &format!("unknown table test.{table}"),
+        );
+    }
 }
 
 /// 创建外键沿 SchemaState 推进，并校验最终元数据与重复名报错。

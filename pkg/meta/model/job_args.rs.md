@@ -54,6 +54,8 @@ DTO 普遍派生 `Clone + Debug + Default + PartialEq + Serialize + Deserialize`
 
 V1 的字段顺序、数量和动作条件本身就是磁盘/集群兼容协议。例外占位也必须保留：add-primary-key 第六项固定为 `null`；resource-group create 的第二项固定写无用的 `false`；truncate-table 会附加只供提交端计算的第四项，而执行端只解前三项。
 
+`DropTableArgs.Identifiers` 在新 DROP TABLE job 中只携带当前对象。执行器保留完整语句列表做预检。V1/V2 保持原有编码和解码行为，接受旧 job 的多对象列表，owner 按当前 job 的对象身份判断自引用豁免。
+
 本文件不拥有数据库事务、schema state machine 或物理数据；它只转换值并在传入的 `&mut Job` 上更新 `args`/`raw_args`。业务元数据类型来自 group2 周边声明，其中 `Job`、版本、状态与动作编号复用 group3 的正式生产身份。
 
 ## 依赖与调用关系

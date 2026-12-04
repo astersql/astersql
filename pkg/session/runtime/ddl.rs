@@ -1435,12 +1435,42 @@ impl ConcreteSession {
             return Ok(());
         }
         if self.persistent_actions_enabled() {
-            let identifiers:Vec<_>=shared_tables.iter().map(|(db,name)|serde_json::json!({"Schema":ast::NewCIStr(db),"Name":ast::NewCIStr(name)})).collect();
+            use astersql_meta_model::group_2::{
+                DropTableArgs,
+                ast::{Ident, NewCIStr},
+            };
+
+            let fk_check = self.state.borrow().foreign_key_checks;
+            if fk_check {
+                shared_tables = astersql_ddl::executor::prepare_drop_table_objects(
+                    self.domain.info_schema().as_ref(),
+                    &shared_tables,
+                )
+                .map_err(SessionError::new)?;
+            }
             for (database, table) in shared_tables {
                 if statement.IfExists && self.domain.table_by_name(&database, &table).is_err() {
                     continue;
                 }
-                self.submit_normal_action(&database,&table,4,serde_json::json!({"fk_check":self.state.borrow().foreign_key_checks,"identifiers":identifiers}))?;
+                let args = DropTableArgs {
+                    Identifiers: vec![Ident {
+                        Schema: NewCIStr(&database),
+                        Name: NewCIStr(&table),
+                    }],
+                    FKCheck: fk_check,
+                    ..Default::default()
+                };
+                self.submit_normal_action(
+                    &database,
+                    &table,
+                    astersql_meta_model::group_3::ACTION_DROP_TABLE,
+                    serde_json::to_value(args)
+                        .map_err(|error| SessionError::new(error.to_string()))?,
+                )?;
+                astersql_testkit_testfailpoint::inject_value(
+                    "github.com/pingcap/tidb/pkg/ddl/afterDropTableObject",
+                    &table,
+                );
             }
             return Ok(());
         }

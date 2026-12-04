@@ -37,7 +37,7 @@
 2. 各入口解析未限定 schema，通常以 `current_database()` 补齐，并先验证 database/table 是否存在、对象是否为 base table，以及权限、会话变量和语句选项。
 3. `execute_create_table` 安装 planner expression factory，构造或复制 `TableInfo`，清零 LIKE 来源的 ID/allocator/foreign key 状态，处理本地临时表的进程内高位 ID；共享表则建立 runtime job，调用 `Domain::ddl_create_table`，执行预切分，更新 schema version，并记录 AUTO_RANDOM 可用空间提示。
 4. `execute_alter_table` 先对 RENAME/EXCHANGE 执行源表和目标表的有序权限检查，验证 collation 和大行限制，然后建立 runtime job。`execute_alter_table_inner` 逐个匹配 `AlterTableType`：覆盖分区方式切换与增删/截断/重组/交换分区、列增改名删、索引增改名/可见性/删除、外键、TiFlash 副本、TTL、placement、storage class、auto ID 和 shard bits；不支持的分支明确返回“requires the full DDL session ABI”。成功且 `ddl_should_analyze` 为真时，外层再运行 `ANALYZE TABLE` 并更新 job detail。
-5. `execute_drop_table` 先在会话内清除 local temporary table 及其数据/allocator；共享表在直接路径保存旧 `TableInfo` snapshot 后调用 `ddl_drop_tables`。`execute_truncate_table` 同样保存旧表 snapshot，替换表元数据后重新预切分。
+5. `execute_drop_table` 先处理会话内 local temporary table 及其数据和 allocator。持久化路径在开启 `foreign_key_checks` 时用语句完整表名单预检并把子表排在父表前。每次等待当前 job 完成后触发 `afterDropTableObject`，再处理下一项。直接路径保存旧 `TableInfo` snapshot 后使用已有的批量元数据事务。`execute_truncate_table` 同样保存旧表 snapshot，替换表元数据后重新预切分。
 6. `RuntimeDdlJobGuard::finish` 根据 `SessionResult` 收束作业；失败路径可借助已附加 snapshot 恢复或向管理语句暴露失败状态。直接元数据路径在需要时调用 `update_self_version_with_retry`，持久化 action 路径则由 DDL owner 接管。
 
 ## 数据与状态
