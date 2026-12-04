@@ -12,9 +12,13 @@
 /// 跨组件集成回归：verbose explain、TiFlash isolation、fix-control 等。
 #[cfg(test)]
 mod integration_test;
+
 /// 对应 Go TestMain 的初始化生命周期断言。
 #[cfg(test)]
 pub(crate) mod main_test;
+#[cfg(test)]
+#[path = "mview/mv_select_lock_test.rs"]
+mod mv_select_lock_test;
 /// 通用计划树 / explain 形状用例。
 #[cfg(test)]
 mod plan_test;

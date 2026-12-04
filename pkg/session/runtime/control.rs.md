@@ -110,6 +110,8 @@ statement memory tracker 作为 session root tracker 的子节点存在，由初
 
 ## 与 Go 版本的对应关系
 
+MySQL 二进制协议在登记预处理语句前校验锁定读目标。`SetInMViewMaintenance` 供内部维护调用方标记会话，只有结合受限 SQL 模式才允许锁定读 MV 相关表。
+
 SET 的既有 HintSystemVar 分支接收 MV 开关、精度与四个维护会话参数，使初始化复制取得实际会话覆盖值。
 
 Go 路径使用完整 preprocess/plan builder/executor 和 `PlanCacheStmt`；Rust 路径解析规范 AST、推导字段、进行 token-aware literal 绑定后回到 `ConcreteSession::execute`。因此 Rust 行为覆盖当前具体 runtime 所需的协议语义，但不能据此宣称实现了 Go prepared pipeline 的全部 optimizer/executor 能力。

@@ -109,6 +109,8 @@ JOIN/集合/排序/分组与结果向量由当前函数拥有，无共享锁。G
 
 ## 与 Go 版本的对应关系
 
+MySQL 悲观事务在完整查询路径中使用 WHERE 过滤后的源行和当前查询块的 `OF` 范围构造物理记录锁。仅收集直连基础表的匹配行，排除 CTE 结果、外连接补空行及临时表；批量加锁成功后登记实际锁表。
+
 仓库没有 `pkg/session/runtime/source.go`，因此只能按可验证行为对照，不能声称结构一一对应。
 
 - Rust `execute_recursive_cte` 的 `accumulated`/`delta` 对应 `pkg/executor/cte.go` 注释和 `cteProducer` 中的 `resTbl`/`iterInTbl`/`iterOutTbl`：每轮递归只读取上一轮输入，输出并入完整结果，再成为下一轮输入。

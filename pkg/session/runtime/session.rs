@@ -358,6 +358,7 @@ pub(super) struct SessionState {
     pub(super) last_warnings: Vec<SessionWarning>,
     /// Go `SessionVars.InRestrictedSQL`, set for internal system sessions.
     pub(super) in_restricted_sql: bool,
+    pub(super) in_mview_maintenance: bool,
     /// Text-protocol `PREPARE name FROM '...'` statements, keyed by name.
     pub(super) prepared_by_name: HashMap<String, NamedPreparedStatement>,
     /// Go `SessionVars.UserVars`, assigned by `SET @name = value`.
@@ -640,6 +641,7 @@ impl Default for SessionState {
             current_warnings: Vec::new(),
             last_warnings: Vec::new(),
             in_restricted_sql: false,
+            in_mview_maintenance: false,
             prepared_by_name: HashMap::new(),
             user_variables: HashMap::new(),
             string_user_variables: HashSet::new(),

@@ -20,7 +20,241 @@
 
 use crate::planbuilder::{BuilderError, Statement, TableInfo};
 use crate::task::{PlanKind, PlanNode};
+use parser_ast_dependency as ast;
+use plannererrors_dependency::{self as plannererrors, errors::SharedError};
 use std::collections::{HashMap, HashSet};
+
+/// Validate each locking SELECT and return the root SELECT's resolved OF table IDs.
+/// An empty set preserves the executor's lock-all fallback.
+pub fn CheckSelectLockTargets(
+    statement: &dyn ast::Node,
+    current_db: &str,
+    lookup_table: impl Fn(&str, &str) -> Option<model_dependency::TableInfo>,
+    in_restricted_sql: bool,
+    in_mview_maintenance: bool,
+) -> std::result::Result<HashSet<i64>, SharedError> {
+    let mut visitor = SelectLockVisitor {
+        root: statement.as_any().downcast_ref(),
+        current_db,
+        lookup_table,
+        in_restricted_sql,
+        in_mview_maintenance,
+        cte_scopes: Vec::new(),
+        result: Ok(HashSet::new()),
+    };
+    statement.accept(&mut visitor);
+    visitor.result
+}
+
+struct SelectLockVisitor<'a, F> {
+    root: Option<&'a ast::SelectStmt>,
+    current_db: &'a str,
+    lookup_table: F,
+    in_restricted_sql: bool,
+    in_mview_maintenance: bool,
+    cte_scopes: Vec<LockCteScope>,
+    result: std::result::Result<HashSet<i64>, SharedError>,
+}
+
+#[derive(Default)]
+struct LockCteScope {
+    recursive: bool,
+    names: HashSet<String>,
+}
+
+impl<F: Fn(&str, &str) -> Option<model_dependency::TableInfo>> ast::Visitor
+    for SelectLockVisitor<'_, F>
+{
+    fn enter(&mut self, node: &dyn ast::Node) -> bool {
+        if node.as_any().is::<ast::SelectStmt>()
+            || node.as_any().is::<ast::SetOprStmt>()
+            || node.as_any().is::<ast::SetOprSelectList>()
+        {
+            self.cte_scopes.push(LockCteScope::default());
+        }
+        false
+    }
+
+    fn leave(&mut self, node: &dyn ast::Node) -> bool {
+        if let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>() {
+            match self.check_select(select) {
+                Ok(ids) if self.root.is_some_and(|root| std::ptr::eq(root, select)) => {
+                    self.result = Ok(ids);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.result = Err(error);
+                    return false;
+                }
+            }
+            self.cte_scopes.pop();
+        } else if node.as_any().is::<ast::SetOprStmt>()
+            || node.as_any().is::<ast::SetOprSelectList>()
+        {
+            self.cte_scopes.pop();
+        }
+        true
+    }
+
+    fn enter_embedded(&mut self, node: &dyn std::any::Any) -> bool {
+        if let Some(scope) = self.cte_scopes.last_mut() {
+            if let Some(with) = node.downcast_ref::<ast::WithClause>() {
+                scope.recursive = with.IsRecursive;
+            } else if let Some(cte) = node.downcast_ref::<ast::CommonTableExpression>()
+                && (scope.recursive || cte.IsRecursive)
+            {
+                scope.names.insert(cte.Name.L.clone());
+            }
+        }
+        false
+    }
+
+    fn leave_embedded(&mut self, node: &dyn std::any::Any) -> bool {
+        if let Some(cte) = node.downcast_ref::<ast::CommonTableExpression>()
+            && let Some(scope) = self.cte_scopes.last_mut()
+        {
+            scope.names.insert(cte.Name.L.clone());
+        }
+        true
+    }
+}
+
+impl<F: Fn(&str, &str) -> Option<model_dependency::TableInfo>> SelectLockVisitor<'_, F> {
+    fn check_select(
+        &self,
+        select: &ast::SelectStmt,
+    ) -> std::result::Result<HashSet<i64>, SharedError> {
+        let Some(lock) = select.lock_info.as_ref().filter(|lock| {
+            lock.LockType != ast::SelectLockType::None
+                || lock.lock_type != ast::SelectLockType::None
+        }) else {
+            return Ok(HashSet::new());
+        };
+        let mut tables = Vec::new();
+        if let Some(from) = &select.From {
+            collect_direct_lock_sources(&from.TableRefs, &mut tables);
+        }
+        // Resolve every OF name before checking MV kinds so an unknown name takes precedence.
+        let targets = lock
+            .Tables
+            .iter()
+            .map(|target| {
+                let schema_matches = |table: &&ast::TableSource| {
+                    target.Schema.L.is_empty()
+                        || target
+                            .Schema
+                            .L
+                            .eq_ignore_ascii_case(self.source_schema(table))
+                };
+                let matched = tables
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(schema_matches)
+                    .find(|table| table.AsName.L == target.Name.L)
+                    .or_else(|| {
+                        tables.iter().copied().filter(schema_matches).find(|table| {
+                            table.AsName.L.is_empty() && table.Source.Name.L == target.Name.L
+                        })
+                    })
+                    .or_else(|| {
+                        tables
+                            .iter()
+                            .copied()
+                            .filter(schema_matches)
+                            .find(|table| table.Source.Name.L == target.Name.L)
+                    });
+                matched
+                    .map(|table| (table, target.Name.O.as_str()))
+                    .ok_or_else(|| {
+                        let name = if target.Schema.O.is_empty() {
+                            target.Name.O.clone()
+                        } else {
+                            format!("{}.{}", target.Schema.O, target.Name.O)
+                        };
+                        plannererrors::ErrUnknownTable
+                            .GenWithStackByArgs(&[name.into(), "locking clause".into()])
+                    })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut ids = HashSet::new();
+        for (table, name) in targets {
+            if let Some(info) = self.table_info(table) {
+                self.check_mview_lock_target(&info, name)?;
+                ids.insert(info.ID);
+            }
+        }
+        if ids.is_empty() {
+            for table in tables {
+                if let Some(info) = self.table_info(table) {
+                    self.check_mview_lock_target(&info, &table.Source.Name.O)?;
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    fn source_schema<'a>(&'a self, table: &'a ast::TableSource) -> &'a str {
+        if table.Source.Schema.L.is_empty() {
+            self.current_db
+        } else {
+            &table.Source.Schema.L
+        }
+    }
+
+    fn table_info(&self, table: &ast::TableSource) -> Option<model_dependency::TableInfo> {
+        if table.Source.Schema.L.is_empty()
+            && self
+                .cte_scopes
+                .iter()
+                .any(|scope| scope.names.contains(&table.Source.Name.L))
+        {
+            return None;
+        }
+        (self.lookup_table)(self.source_schema(table), &table.Source.Name.L)
+    }
+
+    fn check_mview_lock_target(
+        &self,
+        table: &model_dependency::TableInfo,
+        name: &str,
+    ) -> std::result::Result<(), SharedError> {
+        if table.MaterializedView.is_none()
+            && table.MaterializedViewLog.is_none()
+            && table.MaterializedViewShadow.is_none()
+        {
+            return Ok(());
+        }
+        if self.in_mview_maintenance {
+            if self.in_restricted_sql {
+                return Ok(());
+            }
+            return Err(plannererrors::ErrInternal.GenWithStack(
+                "materialized view maintenance should only run in restricted SQL mode",
+                &[],
+            ));
+        }
+        Err(plannererrors::ErrNonUpdatableTable.GenWithStackByArgs(&[name.into(), "SELECT".into()]))
+    }
+}
+
+fn collect_direct_lock_sources<'a>(join: &'a ast::Join, tables: &mut Vec<&'a ast::TableSource>) {
+    for child in [join.Left.as_deref(), join.Right.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        match child {
+            ast::ResultSetNode::Join(join) => collect_direct_lock_sources(join, tables),
+            ast::ResultSetNode::TableSource(table)
+                if table.QuerySource.is_none() && table.FunctionSource.is_none() =>
+            {
+                tables.push(table)
+            }
+            ast::ResultSetNode::TableSource(_) => {}
+        }
+    }
+}
 
 /// 预处理与计划构建共用的 Result 别名。
 pub type Result<T> = std::result::Result<T, BuilderError>;

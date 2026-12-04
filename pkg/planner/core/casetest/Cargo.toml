@@ -17,6 +17,7 @@ legacy-tasks = ["task-1400"]
 "astersql-domain" = { package = "astersql-domain", path = "../../../domain" }
 "astersql-domain-infosync" = { package = "astersql-domain-infosync", path = "../../../domain/infosync" }
 "astersql-errno" = { package = "astersql-errno", path = "../../../errno" }
+"astersql-meta" = { package = "astersql-meta", path = "../../../meta" }
 "astersql-meta-model" = { package = "astersql-meta-model", path = "../../../meta/model" }
 "astersql-parser" = { package = "astersql-parser", path = "../../../parser" }
 "astersql-parser-ast" = { package = "astersql-parser-ast", path = "../../../parser/ast" }
@@ -26,11 +27,13 @@ legacy-tasks = ["task-1400"]
 "astersql-planner-core-resolve" = { package = "astersql-planner-core-resolve", path = "../resolve" }
 "astersql-planner-core-rule" = { package = "astersql-planner-core-rule", path = "../rule" }
 "astersql-planner-property" = { package = "astersql-planner-property", path = "../../property" }
+"astersql-session" = { package = "astersql-session", path = "../../../session" }
 "astersql-statistics-handle-ddl-testutil" = { package = "astersql-statistics-handle-ddl-testutil", path = "../../../statistics/handle/ddl/testutil" }
 "astersql-store-mockstore" = { package = "astersql-store-mockstore", path = "../../../store/mockstore" }
 "astersql-testkit" = { package = "astersql-testkit", path = "../../../testkit" }
 "astersql-testkit-testfailpoint" = { package = "astersql-testkit-testfailpoint", path = "../../../testkit/testfailpoint" }
 "astersql-testkit-testmain" = { package = "astersql-testkit-testmain", path = "../../../testkit/testmain" }
 "astersql-testkit-testsetup" = { package = "astersql-testkit-testsetup", path = "../../../testkit/testsetup" }
+"astersql-types" = { package = "astersql-types", path = "../../../types" }
 "astersql-util-hint" = { package = "astersql-util-hint", path = "../../../util/hint" }
 "astersql-util-plancodec" = { package = "astersql-util-plancodec", path = "../../../util/plancodec" }

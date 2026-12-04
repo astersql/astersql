@@ -68,6 +68,8 @@ FTS 检查目前只递归覆盖 WHERE、投影字段和 ORDER BY 中的 function
 
 ## 与 Go 版本的对应关系
 
+`NewPlanCacheValue` 随物理计划保存已解析的 `OF` 表 ID 集合。缓存值接管独立的集合，复用会话或实例条目时保持只读，并将集合容量计入内存预算。
+
 Rust 用显式输入偏移向量替代 Go visitor 内部收集，且越界 index 返回 false；Go 直接索引切片。
 
 Rust 的边界适配并非行为简化：Go 从 session/domain 动态读取状态，Rust 通过 `PlanCacheKeyContext` 显式传入不可变快照；Go 的 `any` Point Get 槽位改为三个泛型参数；Go 的 session/infoschema/build 操作改由 `PlanCachePrepareRuntime` trait 注入；Go 的 `base.Plan` 改为拥有型 `CachedPlan`，使实例缓存跨线程共享更明确。Go 通过 AST visitor 收集 LIMIT/表信息，Rust 当前由调用者填充 `PlanCachePrepareInput`，因此调用方必须保持同等收集完整性。

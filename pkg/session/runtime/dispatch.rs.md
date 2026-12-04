@@ -123,6 +123,8 @@ RustCodeGraph 的文件节点报告 `dispatch.rs` 被 11 个文件使用，并�
 
 ## 与 Go 版本的对应关系
 
+MySQL SQL 执行在访问数据前校验当前 AST 的锁定读目标，并将根 SELECT 的显式 `OF` 表 ID 写入语句上下文。文本 `PREPARE` 先用同一校验检查原始 AST，再登记语句。
+
 来源 `a4ac9ef7680564e0150c1f9b8c6b62a551bf6c7b` 的 ANALYZE 测试使用带实例 ID 的连接，从独立会话发出 SQL KILL 并检查告警。Rust 的局部接线复用全局连接 ID 解码器和会话管理器的进程快照及 `Kill`。当前接线覆盖同实例、同登录用户名的显式 `KILL TIDB QUERY`，未接入 Go 的跨实例转发与管理员跨用户路径。
 
 这是 `b173173724615ea630d54a253dd160f05052c2a4` 的必要局部生产接线：使 SQL SHUTDOWN 消费同一 drain 配置，而不是只构造未执行 Operation。原有 statement/SEM/权限设施复用，未补建整个 SimpleBackend。

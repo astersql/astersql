@@ -102,6 +102,8 @@ MySQL autocommit 的普通 `ON DUPLICATE KEY UPDATE` 若有 public 二级唯一�
 
 ## 与 Go 版本的对应关系
 
+完整查询路径复用连接 DML 的 `relational_join_target_row`，按表别名从连接结果恢复目标表字段和隐藏行 ID。
+
 内部 MV 会话绑定真实 stats collector 时，事务和 autocommit 变更进入 Domain 既有 pending stats 队列；普通会话保留原记录路径。
 
 commit 刷出 pending_stats_deltas 时，已附着内部 collector 的会话先累积到真实 SessionStatsItem，再由 Domain sweep 转交原统计增量队列；rollback 仍丢弃 pending delta，避免重复记账。

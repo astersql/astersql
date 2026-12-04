@@ -966,6 +966,13 @@ impl StatementContext {
             .lock_table_ids
             .clone()
     }
+    /// Replace the lock targets for this execution, including an empty lock-all scope.
+    pub fn SetLogicalPlanLockTableIDs(&self, ids: HashSet<i64>) {
+        self.logicalPlanBuild
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_table_ids = ids;
+    }
     /// 设置是否使用动态分区裁剪（Dynamic Prune）。
     pub fn SetUseDynamicPruneMode(&self, enabled: bool) {
         self.logicalPlanBuild

@@ -85,6 +85,8 @@ RustCodeGraph 的文件关系列出 `pkg/planner/core/lib.rs`、`pkg/planner/cor
 
 ## 与 Go 版本的对应关系
 
+真实 SQL 路径通过 `CheckSelectLockTargets` 遍历查询块。无 `OF` 或仅命中 CTE 时，检查该查询块 FROM 中直接引用的表。有可解析的 `OF` 时只检查显式目标，并优先报未解析的目标。派生表和 CTE 的查询体独立检查。MV、MLog 和 MV 影子表的锁定读返回 1288。只有同时标记为受限 SQL 和 MV 维护的会话可通过此校验。
+
 Rust 使用自定义 `PreprocessNode`，没有 session/权限/真实 resolve context，也不递归遍历；`PreprocessorReturn` 用数字版本代替 InfoSchema 对象；`TryAddExtraLimit` 仅覆盖 SELECT/EXPLAIN；`bindableStmtType` 未覆盖 Go 的 set operation、delete、update；错误身份也未移植。
 
 当前 Rust 同名函数没有这些生产调用边，所以新增行为时不能只修改本文件并假定整条 Rust SQL 主链已经获得该行为。

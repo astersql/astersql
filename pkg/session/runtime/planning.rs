@@ -2037,6 +2037,13 @@ impl ConcreteSession {
                 "planned KV execution only supports SELECT",
             ));
         }
+        let lock_table_ids = self.check_select_lock_targets(statement.as_ref(), |db, table| {
+            self.snapshot_table(&info_schema, db, table)
+                .map(|info| (*info).clone())
+        })?;
+        self.session_vars
+            .StmtCtx
+            .SetLogicalPlanLockTableIDs(lock_table_ids);
         let guard = crate::hint_runtime::StartStatementHintsWithBindings(
             &self.session_vars,
             statement.as_ref(),
@@ -2161,6 +2168,28 @@ impl ConcreteSession {
         }
     }
 
+    pub(super) fn check_select_lock_targets(
+        &self,
+        statement: &dyn ast::Node,
+        lookup: impl Fn(&str, &str) -> Option<astersql_meta_model::TableInfo>,
+    ) -> SessionResult<HashSet<i64>> {
+        if self.sql_dialect() != ast::SqlDialect::MySQL {
+            return Ok(HashSet::new());
+        }
+        let (restricted, maintenance) = {
+            let state = self.state.borrow();
+            (state.in_restricted_sql, state.in_mview_maintenance)
+        };
+        astersql_planner_core::preprocess::CheckSelectLockTargets(
+            statement,
+            &self.current_database(),
+            lookup,
+            restricted,
+            maintenance,
+        )
+        .map_err(|error| SessionError::with_source(error.to_string(), error))
+    }
+
     /// 预编译计划型 SELECT。
     pub fn PreparePlannedKVSelect(
         &self,
@@ -2173,6 +2202,10 @@ impl ConcreteSession {
                 "prepared planned KV execution requires exactly one SELECT",
             ));
         }
+        self.check_select_lock_targets(statements[0].as_ref(), |db, table| {
+            self.snapshot_table(&info_schema, db, table)
+                .map(|info| (*info).clone())
+        })?;
         let ast = ast::NodeRef::new(statements.remove(0));
         let markers = parameter_markers(sql);
         let parameter_count = markers.len();
@@ -2389,6 +2422,14 @@ impl ConcreteSession {
             .with_node(|node| self.register_statement_mdl(node))
             .ok_or_else(|| SessionError::new("prepared SELECT AST is unavailable"))??;
         let planning_schema = self.transaction_mdl_schema(prepared_schema);
+        let lock_table_ids = prepared_ast
+            .with_node(|node| {
+                self.check_select_lock_targets(node, |db, table| {
+                    self.snapshot_table(&planning_schema, db, table)
+                        .map(|info| (*info).clone())
+                })
+            })
+            .ok_or_else(|| SessionError::new("prepared SELECT AST is unavailable"))??;
         let mut state = self.state.borrow_mut();
         let prepared = state
             .prepared_planned
@@ -2584,6 +2625,13 @@ impl ConcreteSession {
             .map_err(|error| session_error("optimize prepared SELECT", error))?
         };
 
+        if let Some(value) = &cached_value {
+            astersql_planner_core::RestoreCachedLockTargets(&self.session_vars.StmtCtx, value);
+        } else {
+            self.session_vars
+                .StmtCtx
+                .SetLogicalPlanLockTableIDs(lock_table_ids);
+        }
         let mut snapshot = ProcessPlanSnapshot::default();
         collect_process_plan_snapshot(physical.as_ref(), &mut snapshot)?;
         let ranges_fit_quota = physical_plan_cache_ranges_fit_quota(
@@ -2623,6 +2671,7 @@ impl ConcreteSession {
                         &astersql_util_hint::StmtHints::default(),
                         astersql_planner_core::PlanCacheValueBuildInfo {
                             plan_memory_usage: physical.memory_usage(),
+                            lock_table_ids: self.session_vars.StmtCtx.LogicalPlanLockTableIDs(),
                             ..Default::default()
                         },
                     );

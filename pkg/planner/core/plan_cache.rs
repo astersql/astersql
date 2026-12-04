@@ -8,7 +8,15 @@
 // 执行器是否可安全复用的条件检查（需自动提交、非事务内、非过期读，
 // 且语句 schema 版本与当前 schema 版本一致）。
 
-use crate::{Datum, PlanCacheStmt};
+use crate::{Datum, PlanCacheStmt, PlanCacheValue};
+
+/// Restore lock scope after a cached physical plan has been restored successfully.
+pub fn RestoreCachedLockTargets(
+    stmt_ctx: &stmtctx_dependency::StatementContext,
+    value: &PlanCacheValue,
+) {
+    stmt_ctx.SetLogicalPlanLockTableIDs(value.lock_table_ids.clone());
+}
 
 /// 将执行参数写入已缓存语句的参数标记，并校验参数个数。
 pub fn SetParameterValuesIntoSCtx(

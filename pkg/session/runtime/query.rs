@@ -5691,7 +5691,10 @@ impl ConcreteSession {
                     };
                     lock_type != ast::SelectLockType::None
                 });
-        if locking_read_returned_rows && self.state.borrow().transaction.is_some() {
+        if locking_read_returned_rows
+            && self.state.borrow().transaction.is_some()
+            && !(self.sql_dialect() == ast::SqlDialect::MySQL && self.TransactionIsPessimistic())
+        {
             let mut sources = Vec::new();
             if let Some(from) = select.From.as_ref() {
                 if let Some(left) = from.TableRefs.Left.as_deref() {

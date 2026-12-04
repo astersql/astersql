@@ -121,6 +121,8 @@ MySQL 关系求值器从 AST 读取聚合参数中的 BIT/HEX 字面量。`SUM` 
 
 ## 与 Go 版本的对应关系
 
+MySQL 悲观事务的完整查询路径由行源执行器登记实际加锁表。外层按语句类型跟踪锁表的既有逻辑用于其余事务路径。
+
 Go 来源 `7fa5afdeb8412ec26fd848054a9bc1f703a2eb90` 的压缩 SQL 结果需要当前关系查询入口局部接线：常量 SELECT 包含 COMPRESS/UNCOMPRESS/MD5 时也路由到既有完整查询路径；MySQL 的 COMPRESS/UNCOMPRESS/MD5 递归读取参数，通过正式 builtin factory 求值，并将标准告警复制到当前语句；压缩结果复用 row_codec 的二进制 carrier，HEX 读取原始字节，最终压缩查询结果复用 display_runtime_value 呈现可解码文本。PostgreSQL 不进入该分支。该入口不重实现压缩算法。
 
 Go 同路径实现不存在；本文件顶部模块说明和 `pkg/session/Cargo.toml` 仅声明它属于 Go `pkg/session` 的迁移范围。

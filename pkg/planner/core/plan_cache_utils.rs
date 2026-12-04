@@ -21,7 +21,7 @@
 // Prepared 语句元数据、Point Get 执行器槽位、缓存值运行时统计，以及
 // 参数类型兼容性与安全 Point Get 路径判定。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -906,6 +906,8 @@ pub struct PlanCacheValue {
     pub OutputColumns: base_dependency::types::NameSlice,
     pub ParamTypes: Vec<types_dependency::metadata::FieldType>,
     pub StmtHints: hint_dependency::StmtHints,
+    /// Resolved OF targets must outlive the statement context.
+    pub(crate) lock_table_ids: HashSet<i64>,
     exact_decimal_param_offsets: Vec<usize>,
     plan_memory_usage: i64,
     memory: AtomicI64,
@@ -923,6 +925,7 @@ pub struct PlanCacheValueBuildInfo {
     pub parse_values: String,
     pub binary_plan: String,
     pub plan_memory_usage: i64,
+    pub lock_table_ids: HashSet<i64>,
 }
 
 /// 将字节序列编码为小写十六进制字符串。
@@ -1025,6 +1028,7 @@ impl PlanCacheValue {
             .sum::<i64>();
         memory +=
             (self.exact_decimal_param_offsets.capacity() * std::mem::size_of::<usize>()) as i64;
+        memory += (self.lock_table_ids.capacity() * std::mem::size_of::<i64>()) as i64;
         memory += self
             .ParamTypes
             .iter()
@@ -1074,6 +1078,7 @@ pub fn NewPlanCacheValue<ColumnInfo, Executor, FastPlan>(
         OutputColumns: output_columns,
         ParamTypes: parameter_types.to_vec(),
         StmtHints: statement_hints.clone(),
+        lock_table_ids: build_info.lock_table_ids,
         exact_decimal_param_offsets: statement.exact_decimal_param_offsets.clone(),
         plan_memory_usage: build_info.plan_memory_usage,
         memory: AtomicI64::new(0),
@@ -1105,6 +1110,7 @@ pub fn NewPlanCacheValueForTest(plan_memory_usage: i64) -> PlanCacheValue {
         OutputColumns: base_dependency::types::NameSlice(Vec::new()),
         ParamTypes: Vec::new(),
         StmtHints: hint_dependency::StmtHints::default(),
+        lock_table_ids: HashSet::new(),
         exact_decimal_param_offsets: Vec::new(),
         plan_memory_usage,
         memory: AtomicI64::new(0),

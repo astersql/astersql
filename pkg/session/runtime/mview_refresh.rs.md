@@ -52,6 +52,8 @@ TaskMonitor 使用后台独立会话记录 heartbeat/取消，Drop 唤醒并 joi
 
 ## 与 Go 版本的对应关系
 
+刷新执行器创建专用的受限维护会话并标记 MV 维护身份，使内部锁定读通过预处理校验。历史记录会话使用各自的受限 SQL 状态。
+
 对应 63ec01b2440281b0debbfb05c5dfd378e94474d1 的 planner→executor MLogEmpty 传递在实际 Rust 会话所有者中的最小接线；公开 CREATE MATERIALIZED VIEW 既有 SQL 入口缺口不在本来源修复。
 
 FAST 成功历史的 REFRESH_ROWS 使用实际 MLog iterator 计数；关闭执行信息采集时保持 NULL。派生源的数据执行通过既有 SessionBoundAdapterOwner 的 SlowQuery 路径记录恢复后的内部实现语句文本。计划行在数据阶段开始与结束回调之间发出，先捕获实际派生源计划，避免 MIN/MAX 回查覆盖该计划。观察模式下 INSERT/DELETE/shadow load 通过同一维护会话编译真实 SELECT 物理输入，显示运行时实际使用的写入 sink 与物理源计划，避免通用 legacy EXPLAIN 的占位输出；merge/apply 收集实际编译源与对应 sink 算子。不生成虚假 runtime 计数。刷新提交之后重新建立 DML report，将真实 affected rows 送入协议层，避免 COMMIT 的语句重置丢失报告。

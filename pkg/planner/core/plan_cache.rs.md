@@ -64,6 +64,8 @@ Point Get 辅助使用严格 schema 版本相等，保守拒绝任何版本变�
 
 ## 与 Go 版本的对应关系
 
+物理计划缓存命中并成功恢复计划后，`RestoreCachedLockTargets` 将缓存持有的 `OF` 表 ID 集合复制到当前语句上下文，替换上次执行留下的集合。空集合表示沿用默认锁范围。
+
 Go 对照文件为 `pkg/planner/core/plan_cache.go`，三个同名/同用途函数的核心意图一致，但 Rust 当前是聚焦后的边界实现：
 
 - Go `SetParameterValuesIntoSCtx` 接收 plan context、non-prepared 标记、marker 和待求值表达式；它逐个求值、处理 `getvar` binary literal、更新 session `PlanCacheParams` 并记录缓存种类。Rust 接收已经求值的 `Datum`，只更新 `PlanCacheStmt.Params`，且额外在自身入口做长度检查。Go 的数量检查位于调用它的 `planCachePreprocess`，不是该函数内部。

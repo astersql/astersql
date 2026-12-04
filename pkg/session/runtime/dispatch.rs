@@ -1601,7 +1601,6 @@ impl ConcreteSession {
         }
         // Keep the completed statement's marker observable until the next SQL
         // statement starts, as Go's ResetContextOfStmt does.
-        self.check_materialized_shadow_access(statement)?;
         self.session_vars.BeginTableCacheStatement();
         struct StatementMDL<'a>(&'a ConcreteSession, bool);
         impl Drop for StatementMDL<'_> {
@@ -1627,6 +1626,15 @@ impl ConcreteSession {
             self.mdl_autocommit_write
                 .replace(writes || self.mdl_autocommit_write.get()),
         );
+        let lock_table_ids = self.check_select_lock_targets(statement, |db, table| {
+            self.resolve_runtime_table(db, table)
+        })?;
+        self.check_materialized_shadow_access(statement)?;
+        if statement.as_any().is::<ast::SelectStmt>() {
+            self.session_vars
+                .StmtCtx
+                .SetLogicalPlanLockTableIDs(lock_table_ids);
+        }
         // Keep the request flag on the session statement context in sync with
         // the SELECT hint before the relational path records its KV request.
         // The compact runtime does not pass through executor/select.go's
@@ -3769,8 +3777,7 @@ impl ConcreteSession {
         ))
     }
 
-    /// Go `Session.ExecutePreparedStmt` preparation step: `PREPARE` only parses
-    /// the statement text, it does not plan or optimize it.
+    /// Parse PREPARE and validate locking targets before registering the statement.
     /// 执行 PREPARE。
     pub(super) fn execute_prepare(&self, statement: &ast::PrepareStmt) -> SessionResult<()> {
         let sql = if let Some(variable) = statement.SQLVar.as_ref() {
@@ -3786,12 +3793,13 @@ impl ConcreteSession {
         } else {
             statement.SQLText.clone()
         };
-        // Parsing is the whole of PREPARE; syntax and multi-statement errors
-        // must surface here instead of being deferred to EXECUTE.
         let statements = self.parse_with_pg_extensions(&sql)?;
         if statements.len() != 1 {
             return Err(SessionError::new("prepared SQL must contain one statement"));
         }
+        self.check_select_lock_targets(statements[0].as_ref(), |db, table| {
+            self.resolve_runtime_table(db, table)
+        })?;
         let parsed = statements.into_iter().next().map(std::rc::Rc::from);
         let name = statement.Name.to_lowercase();
         let already_present = self.state.borrow().prepared_by_name.contains_key(&name);

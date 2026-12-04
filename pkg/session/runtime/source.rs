@@ -2386,6 +2386,7 @@ impl ConcreteSession {
         });
         if let Some(from) = select.From.as_ref()
             && from.TableRefs.Right.is_some()
+            && select.lock_info.is_none()
             && from.TableRefs.Tp == ast::JoinType::CrossJoin
             && from.TableRefs.Using.is_empty()
             && !from.TableRefs.NaturalJoin
@@ -2551,6 +2552,7 @@ impl ConcreteSession {
                 .filter_map(|(row, keep)| keep.then_some(row))
                 .collect();
         }
+        self.lock_full_query_rows(select, &source.rows)?;
         if !projection_sources.is_empty() {
             // LIMIT 0 binds the fixed description without opening any SRF.
             if relational_limit_window(select)?.is_some_and(|window| window.count == 0) {
@@ -3000,6 +3002,119 @@ impl ConcreteSession {
                 self.apply_insert_select_order_limit(projected, &[], select.Limit.as_ref())?;
         }
         Ok(projected)
+    }
+
+    fn lock_full_query_rows(
+        &self,
+        select: &ast::SelectStmt,
+        rows: &[HashMap<String, Option<String>>],
+    ) -> SessionResult<()> {
+        let (Some(lock), Some(from)) = (&select.lock_info, &select.From) else {
+            return Ok(());
+        };
+        let lock_type = if lock.LockType == ast::SelectLockType::None {
+            lock.lock_type
+        } else {
+            lock.LockType
+        };
+        let promoted_share = self.state.borrow().enable_shared_lock_promotion
+            && matches!(
+                lock_type,
+                ast::SelectLockType::ForShare | ast::SelectLockType::ForShareNoWait
+            );
+        if self.sql_dialect() != ast::SqlDialect::MySQL
+            || !self.TransactionIsPessimistic()
+            || !(promoted_share
+                || matches!(
+                    lock_type,
+                    ast::SelectLockType::ForUpdate
+                        | ast::SelectLockType::ForUpdateNoWait
+                        | ast::SelectLockType::ForUpdateWaitN
+                ))
+            || rows.is_empty()
+        {
+            return Ok(());
+        }
+        let lookup = |db: &str, table: &str| self.resolve_runtime_table(db, table);
+        let lock_ids = self.check_select_lock_targets(select, lookup)?;
+        let mut tables = Vec::new();
+        for child in [
+            from.TableRefs.Left.as_deref(),
+            from.TableRefs.Right.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_physical_table_sources(child, &mut tables);
+        }
+        let current_db = self.current_database();
+        let domain_id = Arc::as_ptr(&self.domain) as usize;
+        let mut keys = Vec::new();
+        let mut locked_tables = Vec::new();
+        for source in tables {
+            let db = if source.Source.Schema.L.is_empty() {
+                if self
+                    .cte_scopes
+                    .borrow()
+                    .iter()
+                    .any(|scope| scope.contains_key(&source.Source.Name.L))
+                {
+                    continue;
+                }
+                current_db.as_str()
+            } else {
+                source.Source.Schema.L.as_str()
+            };
+            let Some(table) = lookup(db, &source.Source.Name.L).filter(|table| {
+                table.View.is_none()
+                    && table.TempTableType == astersql_meta_model::TempTableNone
+                    && (lock_ids.is_empty() || lock_ids.contains(&table.ID))
+            }) else {
+                continue;
+            };
+            let qualifier = if source.AsName.L.is_empty() {
+                &source.Source.Name.L
+            } else {
+                &source.AsName.L
+            };
+            let first_handle_column = if table.IsCommonHandle || table.PKIsHandle {
+                table.GetPkColInfo().or_else(|| {
+                    table.Columns.iter().find(|column| {
+                        astersql_parser_mysql::r#type::HasPriKeyFlag(column.GetFlag())
+                    })
+                })
+            } else {
+                table.GetAutoIncrementColInfo()
+            }
+            .map_or("_tidb_rowid", |column| column.Name.L.as_str());
+            let handle_key = format!("{qualifier}.{first_handle_column}");
+            let key_start = keys.len();
+            for joined in rows
+                .iter()
+                .filter(|row| row.get(&handle_key).is_some_and(Option::is_some))
+            {
+                let row = Self::relational_join_target_row(&table, qualifier, joined);
+                let handle = relational_row_handle(&table, &row, self.dml_type_flags())?;
+                let physical_id = Self::row_physical_id(&table, &row);
+                keys.push(RuntimeRowLockKey {
+                    domain_id,
+                    key: astersql_tablecodec::EncodeRowKeyWithHandle(physical_id, handle).0,
+                });
+            }
+            if keys.len() > key_start {
+                locked_tables.push(table);
+            }
+        }
+        let no_wait = matches!(
+            lock_type,
+            ast::SelectLockType::ForUpdateNoWait | ast::SelectLockType::ForShareNoWait
+        );
+        let wait = (lock_type == ast::SelectLockType::ForUpdateWaitN).then_some(lock.WaitSec);
+        self.acquire_row_locks(keys, no_wait, wait, true)?;
+        for table in &locked_tables {
+            self.record_transaction_locking_table(table);
+        }
+        Ok(())
     }
 
     pub(super) fn execute_insert_select_query(

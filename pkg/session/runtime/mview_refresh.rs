@@ -436,6 +436,7 @@ impl RefreshMaterializedViewExec {
         let history = ConcreteSession::new(self.session.domain.clone());
         let _collectors = InternalCollectorGuard::attach(&maintenance);
         maintenance.state.borrow_mut().in_restricted_sql = true;
+        maintenance.SetInMViewMaintenance(true);
         history.state.borrow_mut().in_restricted_sql = true;
         sql(&maintenance, &format!("USE {}", ident(&database)))?;
         let target_ts = statement

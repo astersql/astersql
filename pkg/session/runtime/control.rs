@@ -2002,6 +2002,9 @@ impl ConcreteSession {
         if statements.len() != 1 {
             return Err(SessionError::new("prepared SQL must contain one statement"));
         }
+        self.check_select_lock_targets(statements[0].as_ref(), |db, table| {
+            self.resolve_runtime_table(db, table)
+        })?;
         let (array_types, array_oids) = if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
             super::pg_array::analyze(sql, &statements, Some(supplied))?
         } else {
@@ -3079,6 +3082,11 @@ impl ConcreteSession {
     pub fn SetInRestrictedSQL(&self, restricted: bool) {
         self.state.borrow_mut().in_restricted_sql = restricted;
         self.transaction_mdl.set_restricted(restricted);
+    }
+
+    /// Enable the materialized-view locking bypass for a restricted maintenance session.
+    pub fn SetInMViewMaintenance(&self, maintenance: bool) {
+        self.state.borrow_mut().in_mview_maintenance = maintenance;
     }
 
     /// COM_STMT_SEND_LONG_DATA uses the existing session root tracker, including

@@ -123,6 +123,8 @@ RustCodeGraph 的文件节点列出 `runtime/scan_adapter_runtime_test.rs`、`ru
 
 ## 与 Go 版本的对应关系
 
+计划型 SELECT 在准备和执行时通过规划快照解析锁定目标。新计划随缓存值保存显式 `OF` 表 ID，物理计划成功恢复后随缓存命中复制到当前语句上下文。
+
 MV 专用 mview_plan_context 向共享构造函数传入定义 SQL mode 与 location；其他调用保持原空 options 与方言参数，不能覆盖 PostgreSQL 的规划规则。此接线及固定偏移时区仍待行为验证。
 
 - `pkg/planner/optimize.go` 的 `Optimize`/`buildLogicalPlan` 与 `pkg/planner/core/optimizer.go` 的 `DoOptimize`、`adjustOptimizationFlags` 对应 Rust 的 builder + `DoOptimize` 流程。Rust `OptimizeParsedSelect` 显式补入 `FLAG_COLLECT_PREDICATE_COLUMNS_POINT` 和 `FLAG_SYNC_WAIT_STATS_LOAD_POINT`，注释说明这是对齐 Go 正常 SELECT 的 flags 调整。

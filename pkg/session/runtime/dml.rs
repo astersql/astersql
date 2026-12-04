@@ -5244,7 +5244,7 @@ impl ConcreteSession {
         Ok(output)
     }
 
-    fn relational_join_target_row(
+    pub(super) fn relational_join_target_row(
         table: &astersql_meta_model::TableInfo,
         qualifier: &str,
         joined: &HashMap<String, Option<String>>,

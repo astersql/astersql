@@ -117,6 +117,8 @@
 
 ## 与 Go 版本的对应关系
 
+`SetLogicalPlanLockTableIDs` 在语句上下文的锁内替换整个集合。新执行和缓存命中均拥有自己的锁表 ID 集合。
+
 - Rust 用 `Arc<dyn Any + Send + Sync>` 代替 Go `any`，用 `Mutex`/`RwLock`/原子量表达 Go mutex/atomic；`chrono_tz::Tz` 对应 `*time.Location`。
 - Go `GetResourceGroupTagger` 返回 `kv.ResourceGroupTagBuilder`，Rust 当前返回本地 `ResourceGroupTagger` 数据结构；Go 统计加载结果使用 channel，Rust `StatsLoadState::ResultCh` 当前为向量占位。这些是可见的迁移边界，不应声称完全等型。
 - Go 测试包含更广的包集成和 failpoint 场景；Rust 独立测试集中在本 crate 可执行的真实 API。`stmtctx_test.rs` 覆盖 flags、快照、构造/时区、Reset、RowID 和统计输出；`stmtctx_1_aster_unit_test.rs` 进一步覆盖并发 TaskID/CAS、重试、缓存、stale TSO、digest 和完整 Reset；`planner_state_aster_unit_test.rs` 覆盖 hint 与规划共享状态。
