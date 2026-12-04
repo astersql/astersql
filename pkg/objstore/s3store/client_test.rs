@@ -33,6 +33,182 @@ pub(crate) static HEAD_OBJECT_METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// 串行化依赖 LIST 指标计数器的测试，避免并行干扰。
 pub(crate) static LIST_OBJECTS_METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn TestDynamicRequestResponseLogging() {
+    use std::io::{self, Write};
+
+    use aws_sdk_s3::primitives::SdkBody;
+    use storeapi::aws_smithy_runtime_api::client::{
+        http::{
+            HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
+            SharedHttpClient, SharedHttpConnector,
+        },
+        orchestrator::{HttpRequest, HttpResponse},
+        runtime_components::RuntimeComponents,
+    };
+    use tracing_subscriber::{
+        filter::{LevelFilter, filter_fn},
+        prelude::*,
+        reload,
+    };
+
+    const PAYLOAD: &[u8] = b"part-payload";
+
+    #[derive(Clone, Debug)]
+    struct MultipartTransport;
+
+    impl HttpConnector for MultipartTransport {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let (_, query) = request.uri().split_once('?').expect("multipart query");
+            let response_body = match (request.method(), query) {
+                ("POST", "uploads") => {
+                    "<InitiateMultipartUploadResult><UploadId>upload-id</UploadId></InitiateMultipartUploadResult>"
+                }
+                ("PUT", query) => {
+                    assert!(query.split('&').any(|field| field == "partNumber=1"));
+                    assert!(query.split('&').any(|field| field == "uploadId=upload-id"));
+                    assert!(request.uri().contains("/bucket/prefix/object?"));
+                    assert_eq!(request.body().bytes(), Some(PAYLOAD));
+                    ""
+                }
+                ("POST", "uploadId=upload-id") => {
+                    "<CompleteMultipartUploadResult><ETag>\"etag\"</ETag></CompleteMultipartUploadResult>"
+                }
+                _ => panic!("unexpected multipart request: {} {query}", request.method()),
+            };
+            let mut response =
+                HttpResponse::new(200.try_into().unwrap(), SdkBody::from(response_body));
+            response.headers_mut().insert("etag", "\"etag\"");
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    impl HttpClient for MultipartTransport {
+        fn http_connector(
+            &self,
+            _: &HttpConnectorSettings,
+            _: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let sdk_log_filter = |level: LevelFilter| {
+        filter_fn(move |metadata| metadata.target() == "aws_smithy" && *metadata.level() <= level)
+    };
+    for (scenario, levels) in [
+        (
+            "InfoToDebugToInfo",
+            &[LevelFilter::INFO, LevelFilter::DEBUG, LevelFilter::INFO][..],
+        ),
+        ("DebugToInfo", &[LevelFilter::DEBUG, LevelFilter::INFO][..]),
+    ] {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let (filter, reload_filter) = reload::Layer::new(sdk_log_filter(levels[0]));
+        let subscriber = tracing_subscriber::registry().with(filter).with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer({
+                    let logs = logs.clone();
+                    move || LogWriter(logs.clone())
+                }),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let ctx = storeapi::Context::default();
+        let storage = NewS3Storage(
+            &ctx,
+            &mut backuppb::S3 {
+                Bucket: "bucket".into(),
+                Prefix: "prefix".into(),
+                Region: "us-east-1".into(),
+                Provider: "minio".into(),
+                Endpoint: "http://s3.test".into(),
+                ForcePathStyle: true,
+                AccessKey: "test-access-key".into(),
+                SecretAccessKey: "test-secret-key".into(),
+                SessionToken: "test-session-token".into(),
+                ..Default::default()
+            },
+            &storeapi::Options {
+                HTTPClient: Some(SharedHttpClient::new(MultipartTransport)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for &level in levels {
+            reload_filter.reload(sdk_log_filter(level)).unwrap();
+            let mut writer = storage
+                .Create(
+                    ctx.clone(),
+                    "object",
+                    Some(&storeapi::WriterOption {
+                        PartSize: PAYLOAD.len() as i64,
+                        Concurrency: 1,
+                    }),
+                )
+                .unwrap();
+            assert_eq!(writer.write(&ctx, PAYLOAD).unwrap(), PAYLOAD.len());
+            writer.close(&ctx).unwrap();
+
+            let observed = String::from_utf8(std::mem::take(&mut *logs.lock().unwrap())).unwrap();
+            let upload_part = observed
+                .lines()
+                .filter(|line| line.contains("operation=UploadPart"));
+            let requests: Vec<_> = upload_part
+                .clone()
+                .filter(|line| line.contains("Request"))
+                .collect();
+            let responses: Vec<_> = upload_part
+                .filter(|line| line.contains("Response"))
+                .collect();
+            let expected_count = usize::from(level == LevelFilter::DEBUG);
+            assert_eq!(
+                requests.len(),
+                expected_count,
+                "{scenario} at {level}: {observed}"
+            );
+            assert_eq!(
+                responses.len(),
+                expected_count,
+                "{scenario} at {level}: {observed}"
+            );
+            if level == LevelFilter::DEBUG {
+                assert!(
+                    requests[0].contains("DEBUG") && requests[0].contains("/bucket/prefix/object")
+                );
+                assert!(responses[0].contains("DEBUG") && responses[0].contains("status=200"));
+                assert!(!observed.contains("part-payload"));
+                assert!(!observed.contains("test-access-key"));
+                assert!(!observed.contains("test-secret-key"));
+                assert!(!observed.contains("test-session-token"));
+            }
+        }
+
+        reload_filter
+            .reload(sdk_log_filter(LevelFilter::DEBUG))
+            .unwrap();
+        let url = storage
+            .PresignFile(&ctx, "object", std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(url.contains("X-Amz-Signature="));
+        assert!(logs.lock().unwrap().is_empty());
+    }
+}
+
 /// 构造空 Body 的 GetObject 成功响应。
 fn empty_get() -> GetObjectOutput {
     GetObjectOutput {

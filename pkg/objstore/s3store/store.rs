@@ -28,10 +28,17 @@ use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
+use aws_sdk_s3::config::interceptors::{
+    BeforeDeserializationInterceptorContextRef, BeforeSerializationInterceptorContextRef,
+    BeforeTransmitInterceptorContextRef,
+};
+use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_smithy_types::DateTime;
+use aws_smithy_types::config_bag::{Storable, StoreReplace};
 use aws_smithy_types::date_time::Format;
 use aws_types::region::Region;
 use serde::Deserialize;
+use storeapi::aws_smithy_runtime_api::{box_error::BoxError, client::orchestrator::Metadata};
 use tokio::runtime::Runtime;
 
 use crate::backuppb;
@@ -69,6 +76,89 @@ pub enum CredentialSource {
 enum ClientPurpose {
     Storage,
     RegionProbe,
+}
+
+#[derive(Debug)]
+struct S3RequestResponseLogging;
+
+#[derive(Debug)]
+struct RequestResponseLoggingEnabled;
+
+impl Storable for RequestResponseLoggingEnabled {
+    type Storer = StoreReplace<Self>;
+}
+
+impl Intercept for S3RequestResponseLogging {
+    fn name(&self) -> &'static str {
+        "S3RequestResponseLogging"
+    }
+
+    fn read_before_execution(
+        &self,
+        _: &BeforeSerializationInterceptorContextRef<'_>,
+        cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        // Snapshot the current level for this operation, including any retries.
+        if tracing::enabled!(target: "aws_smithy", tracing::Level::DEBUG) {
+            cfg.interceptor_state()
+                .store_put(RequestResponseLoggingEnabled);
+        }
+        Ok(())
+    }
+
+    fn read_before_transmit(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        if cfg.load::<RequestResponseLoggingEnabled>().is_some()
+            && let Some(operation) = cfg.load::<Metadata>()
+        {
+            let request = context.request();
+            let Ok(uri) = request.uri().parse::<http::Uri>() else {
+                return Ok(());
+            };
+            // The SDK reaches this hook for presigning even though it never sends the request.
+            if uri.query().is_some_and(|query| {
+                query
+                    .split('&')
+                    .any(|field| field.starts_with("X-Amz-Signature="))
+            }) {
+                return Ok(());
+            }
+            tracing::debug!(
+                target: "aws_smithy",
+                operation = %operation.name(),
+                method = %request.method(),
+                path = %uri.path(),
+                headers = ?request.headers(),
+                "Request"
+            );
+        }
+        Ok(())
+    }
+
+    fn read_after_transmit(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        if cfg.load::<RequestResponseLoggingEnabled>().is_some()
+            && let Some(operation) = cfg.load::<Metadata>()
+        {
+            let response = context.response();
+            tracing::debug!(
+                target: "aws_smithy",
+                operation = %operation.name(),
+                status = %response.status(),
+                headers = ?response.headers(),
+                "Response"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// 按配置字段判断应使用的凭证来源。
@@ -203,8 +293,9 @@ fn build_api(
     store_options: &storeapi::Options,
     purpose: ClientPurpose,
 ) -> Arc<AwsS3Api> {
-    let mut builder =
-        aws_sdk_s3::config::Builder::from(config).force_path_style(options.ForcePathStyle);
+    let mut builder = aws_sdk_s3::config::Builder::from(config)
+        .force_path_style(options.ForcePathStyle)
+        .interceptor(S3RequestResponseLogging);
     if let Some(http_client) = http_client_for_options(store_options) {
         builder.set_http_client(Some(http_client));
     }
