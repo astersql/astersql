@@ -185,6 +185,7 @@ impl Dumper {
             conf.Tables = tables.clone();
             self.conf = Arc::new(conf);
         }
+        let consistency = Arc::new(Mutex::new(consistency));
         let result = (|| {
             let conn = createConnWithConsistency(&db, repeatable_read)?;
             let mut meta_conn = newBaseConn(
@@ -216,7 +217,7 @@ impl Dumper {
                 })?;
                 let ready = (|| {
                     if self.conf.TransactionalConsistency {
-                        consistency.TearDown()?;
+                        consistency.lock().unwrap().TearDown()?;
                     }
                     if self.conf.PosAfterConnect
                         && let Err(err) = metadata.recordGlobalMetaData(
@@ -237,6 +238,12 @@ impl Dumper {
                     }
                     for writer in &mut writers {
                         writer.conf = self.conf.clone();
+                        let db = db.clone();
+                        let consistency = consistency.clone();
+                        writer.rebuild_conn = Some(Box::new(move || {
+                            consistency.lock().unwrap().PingContext()?;
+                            createConnWithConsistency(&db, repeatable_read)
+                        }));
                     }
                     Ok(())
                 })();
@@ -254,7 +261,7 @@ impl Dumper {
             }
             result
         })();
-        if let Err(err) = consistency.TearDown() {
+        if let Err(err) = consistency.lock().unwrap().TearDown() {
             self.tctx.L().Warn(
                 "fail to tear down consistency controller",
                 [Field::string("error", err.msg)],

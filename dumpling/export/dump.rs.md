@@ -91,6 +91,8 @@ SQL 来源负责一致性控制与元数据连接；服务来源使用外部服�
 
 ## 并发与资源生命周期
 
+SQL Writer 的尝试间重连由 `dump_sql_source` 接线。各实例共享一致性控制器，重建连接前检查锁连接状态，并按初始策略建立导出连接。旧连接由 Writer 在获得替代连接后关闭。
+
 `Dumper` 创建一个统一取消域。`Close` 先调用 cancel，再停止 HTTP、关闭 PD client、关闭 DB，最后注销 metrics；各 `Option::take` 让重复 `Close` 不会重复操作已取走的句柄。CLI 即使 `Dump` 失败也会调用 `Close`。
 
 自动一致性探测的期限只覆盖 FTWRL。探测结束后仍在同一连接尝试 `UNLOCK TABLES`，然后关闭该连接。
@@ -109,7 +111,7 @@ GC 保护函数本身是阻塞循环，预期由调用方放入后台线程/任�
 - 自动一致性探测和回退顺序对应 Go `fb788661ec1935b5417f8e7e03f4343740fb7e27`。Rust 的行为测试通过脚本化 SQL 连接验证期限、解锁和后续锁表。当前 `openDB` 返回内存 DB，真实 MySQL 和 MariaDB 的连接、执行及取消有待接入驱动。
 - Go `validateResolveAutoConsistency` 只检查 snapshot 参数与 consistency 的组合；Rust还直接拒绝非 TiDB 的 snapshot consistency。
 - Go `prepareTableListToDump` 针对 TiDB、sequence 能力和显式表分别选择/更新元数据；Rust 使用较简单的 consistency 选择，并在 `SpecifiedTables` 分支只过滤既有表。
-- Go `Dump` 初始化列类型集合、严格 collation 映射、连接重建、位置重记、多 writer、并发/分块表扫描和 summary；Rust 当前走一个无界 channel、一个 writer、整表单 chunk。Rust 的 `adjustDatabaseCollation`/`adjustTableCollation` 仍是 no-op。
+- Rust 使用无界任务通道、多 Writer 和整表单 chunk 的 SQL 扫描。Go 重连后的全局位点刷新仍是独立的行为差异。Rust 的 `adjustDatabaseCollation` 和 `adjustTableCollation` 仍是空操作。
 - Go 的 GC 重试等待为 1 秒并使用带超时的 cleanup context；Rust重试仅 sleep 10ms，cleanup 同步最佳努力执行。
 - Rust 已额外接入独立的 `schema_projection` Rust 模块来完成投影 schema 的解析与恢复，其外部行为由 Rust 测试对照 Go 语义，而不是简单字符串删列。
 

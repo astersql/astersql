@@ -15,6 +15,7 @@ pub struct Writer {
     pub conf: Arc<Config>,
     // conn 写表数据时传给 TableDataIR::Start，关闭后为 None。
     pub conn: Option<Conn>,
+    pub(crate) rebuild_conn: Option<Box<dyn Fn() -> Result<Conn> + Send>>,
     // ext_storage 实际落盘目标（本地/S3 等），经 LazyStringWriter 延迟 Create。
     pub ext_storage: Arc<dyn Storage>,
     // file_fmt 由 NewWriter 从 conf.FileType 解析得到。
@@ -49,6 +50,7 @@ pub fn NewWriter(
         tctx,
         conf: config,
         conn: conn.into(),
+        rebuild_conn: None,
         ext_storage: external_store,
         file_fmt,
         metrics: metrics.cloned(),
@@ -164,139 +166,146 @@ impl Writer {
         ir: &mut dyn TableDataIR,
         current_chunk: i32,
     ) -> Result<()> {
-        match self.conn.as_ref() {
-            Some(conn) => ir.Start(&self.tctx, conn)?,
-            None => ir.StartWithoutConn(&self.tctx)?,
-        }
-        let dynamic_meta = if self.conf.SQL.is_empty() {
-            None
-        } else {
-            let rows = ir
-                .RawRows()
-                .ok_or_else(|| errors_new("raw rows unavailable for SQL query metadata"))?;
-            let inferred = setTableMetaFromRows(self.conf.ServerInfo.ServerType, rows)?;
-            if let Some(err) = rows.Err() {
-                return Err(err);
-            }
-            Some(inferred)
-        };
-        let meta = dynamic_meta.as_deref().unwrap_or(meta);
-        let mut namer = newOutputFileNamer(
-            meta,
-            current_chunk,
-            self.conf.Rows != 0 || !self.conf.DumpService.is_empty(),
-            self.conf.FileSize != 0,
+        let parent = self.tctx.clone();
+        let can_restart = self.rebuild_conn.is_some()
+            || (self.conn.is_none() && !self.conf.DumpService.is_empty());
+        let mut backoff = newRebuildConnBackOffer(
+            can_restart
+                && canRebuildConn(&self.conf.Consistency, self.conf.TransactionalConsistency),
         );
-        if self.file_fmt == FileFormat::FileFormatCSV {
-            let mut iter = ir.Rows();
-            let result = (|| -> Result<()> {
-                while iter.HasNext() {
-                    let (name, _) =
-                        namer.NextName(&self.conf.OutputFileTemplate, FileFormatCSVString)?;
-                    let mut lazy = LazyStringWriter::new(self.ext_storage.clone(), name);
-                    lazy.option = Some(astersql_objstore_storeapi::WriterOption {
-                        Concurrency: uploadConcurrency,
-                        PartSize: uploadPartSize,
-                    });
-                    let result = writeCSVFile(
-                        &self.conf,
-                        meta,
-                        iter.as_mut(),
-                        &mut lazy,
-                        self.metrics.as_ref(),
-                    );
-                    let closed = lazy.Close();
-                    result?;
-                    closed?;
-                    if self.conf.FileSize == UnspecifiedSize {
-                        break;
-                    }
+        let mut first_attempt = true;
+        WithRetry(
+            parent.Done(),
+            || {
+                if parent.Done() {
+                    return Err(errors_new("context canceled"));
                 }
-                iter.Error().map_or(Ok(()), Err)
-            })();
-            let closed_iter = iter.Close();
-            let closed_ir = ir.Close();
-            result?;
-            closed_iter?;
-            return closed_ir;
-        }
-        if self.file_fmt == FileFormat::FileFormatSQLText
-            && (self.conf.FileSize != UnspecifiedSize || self.conf.StatementSize != UnspecifiedSize)
-        {
-            let result = self.writeSplitSql(meta, ir, &mut namer);
-            let close_ir_result = ir.Close();
-            result?;
-            return close_ir_result;
-        }
-        let extension = if self.file_fmt == FileFormat::FileFormatParquet {
-            match self.conf.ParquetCompressType {
-                CompressType::Gzip => "gz.parquet",
-                CompressType::Snappy => "snappy.parquet",
-                CompressType::Zstd => "zstd.parquet",
-                CompressType::Lzo => "lzo.parquet",
-                CompressType::NoCompression => FileFormatParquetString,
-            }
-        } else {
-            self.file_fmt.Extension()
-        };
-        let (file_name, _) = namer.NextName(&self.conf.OutputFileTemplate, extension)?;
-        let mut lazy = LazyStringWriter::new(self.ext_storage.clone(), file_name);
-        if self.file_fmt == FileFormat::FileFormatSQLText {
-            lazy.option = Some(astersql_objstore_storeapi::WriterOption {
-                Concurrency: uploadConcurrency,
-                PartSize: uploadPartSize,
-            });
-        }
-        let write_result = self.file_fmt.WriteInsert(
-            &self.tctx,
-            &self.conf,
-            meta,
-            ir,
-            &mut lazy,
-            self.metrics.as_ref(),
-        );
-        let close_writer_result = lazy.Close();
-        let close_ir_result = ir.Close();
-        write_result?;
-        close_writer_result?;
-        close_ir_result
+                let rebuild = !first_attempt;
+                first_attempt = false;
+                let result = (|| {
+                    if rebuild && let Some(new_conn) = &self.rebuild_conn {
+                        // Keep the old connection owned by the worker until a replacement exists.
+                        let replacement = new_conn()?;
+                        if let Some(old) = self.conn.replace(replacement) {
+                            let _ = old.Close();
+                        }
+                    }
+                    self.write_table_data_attempt(meta, ir, current_chunk)
+                })();
+                if result.is_err()
+                    && let Some(stats) = &self.metrics
+                {
+                    IncCounter(Some(&stats.errorCount));
+                }
+                result
+            },
+            backoff.as_mut(),
+        )
     }
 
-    fn writeSplitSql(
+    fn write_table_data_attempt(
         &self,
         meta: &dyn TableMeta,
         ir: &mut dyn TableDataIR,
-        namer: &mut outputFileNamer,
+        current_chunk: i32,
     ) -> Result<()> {
-        let mut iter = ir.Rows();
-        let result = (|| -> Result<()> {
-            while iter.HasNext() {
-                let (name, _) =
-                    namer.NextName(&self.conf.OutputFileTemplate, FileFormatSQLTextString)?;
-                let mut lazy = LazyStringWriter::new(self.ext_storage.clone(), name);
+        let (read_ctx, cancel) = self.tctx.WithCancel();
+        let started = match self.conn.as_ref() {
+            Some(conn) => ir.Start(&read_ctx, conn),
+            None => ir.StartWithoutConn(&read_ctx),
+        };
+        if let Err(error) = started {
+            cancel.call();
+            return Err(error);
+        }
+        let written = (|| {
+            let dynamic_meta = if self.conf.SQL.is_empty() {
+                None
+            } else {
+                let rows = ir
+                    .RawRows()
+                    .ok_or_else(|| errors_new("raw rows unavailable for SQL query metadata"))?;
+                let inferred = setTableMetaFromRows(self.conf.ServerInfo.ServerType, rows)?;
+                if let Some(err) = rows.Err() {
+                    return Err(err);
+                }
+                Some(inferred)
+            };
+            let meta = dynamic_meta.as_deref().unwrap_or(meta);
+            let mut namer = newOutputFileNamer(
+                meta,
+                current_chunk,
+                self.conf.Rows != 0 || !self.conf.DumpService.is_empty(),
+                self.conf.FileSize != 0,
+            );
+            let extension = match self.file_fmt {
+                FileFormat::FileFormatParquet => match self.conf.ParquetCompressType {
+                    CompressType::Gzip => "gz.parquet",
+                    CompressType::Snappy => "snappy.parquet",
+                    CompressType::Zstd => "zstd.parquet",
+                    CompressType::Lzo => "lzo.parquet",
+                    CompressType::NoCompression => FileFormatParquetString,
+                },
+                FileFormat::FileFormatUnknown => return Err(errors_new("unknown file format")),
+                format => format.Extension(),
+            };
+            let (file_name, _) = namer.NextName(&self.conf.OutputFileTemplate, extension)?;
+            thread::scope(|scope| {
+                let mut reader = TableDataReader::new(scope, read_ctx, cancel.clone(), meta, ir);
+                reader.load_next();
+                let result =
+                    self.write_buffered_files(meta, &mut reader, namer, file_name, extension);
+                let closed = reader.Close();
+                result.and(closed)
+            })
+        })();
+        cancel.call();
+        let closed = ir.Close();
+        written.and(closed)
+    }
+
+    fn write_buffered_files(
+        &self,
+        meta: &dyn TableMeta,
+        iter: &mut dyn SQLRowIter,
+        mut namer: outputFileNamer,
+        mut file_name: String,
+        extension: &str,
+    ) -> Result<()> {
+        while iter.HasNext() {
+            let mut lazy = LazyStringWriter::new(self.ext_storage.clone(), file_name);
+            if matches!(
+                self.file_fmt,
+                FileFormat::FileFormatSQLText | FileFormat::FileFormatCSV
+            ) {
                 lazy.option = Some(astersql_objstore_storeapi::WriterOption {
                     Concurrency: uploadConcurrency,
                     PartSize: uploadPartSize,
                 });
-                let result = writeSQLFile(
-                    &self.conf,
-                    meta,
-                    iter.as_mut(),
-                    &mut lazy,
-                    self.metrics.as_ref(),
-                );
-                let closed = lazy.Close();
-                result?;
-                closed?;
-                if self.conf.FileSize == UnspecifiedSize {
-                    break;
-                }
             }
-            iter.Error().map_or(Ok(()), Err)
-        })();
-        let closed = iter.Close();
-        result?;
-        closed
+            let stats = self.metrics.as_ref();
+            let result = match self.file_fmt {
+                FileFormat::FileFormatSQLText => {
+                    writeSQLFile(&self.conf, meta, iter, &mut lazy, stats).map(|_| ())
+                }
+                FileFormat::FileFormatCSV => {
+                    writeCSVFile(&self.conf, meta, iter, &mut lazy, stats).map(|_| ())
+                }
+                FileFormat::FileFormatParquet => {
+                    writeParquetFile(&self.tctx, &self.conf, meta, iter, &mut lazy, stats)
+                }
+                FileFormat::FileFormatUnknown => {
+                    unreachable!("file format checked before reading table data")
+                }
+            };
+            let closed = lazy.Close();
+            result.and(closed)?;
+            if self.conf.FileSize == UnspecifiedSize || !iter.HasNext() {
+                break;
+            }
+            (file_name, _) = namer.NextName(&self.conf.OutputFileTemplate, extension)?;
+        }
+        iter.Error().map_or(Ok(()), Err)
     }
 
     // 元数据写入：special comments 逐行 + MetaSQL 正文，经 LazyStringWriter 落盘。

@@ -55,6 +55,7 @@ include!("metrics.rs");
 include!("sql_type.rs");
 // writer_util / config / retry / util 提供公共辅助逻辑，位于主流程模块之前方便共享。
 include!("writer_util.rs");
+include!("reader.rs");
 include!("config.rs");
 include!("column_filter.rs");
 include!("block_allow_list.rs");
@@ -162,6 +163,11 @@ mod writer_util_test;
 #[cfg(test)]
 #[path = "writer_test.rs"]
 mod writer_test;
+
+#[cfg(test)]
+mod reader_iterator_test;
+#[cfg(test)]
+mod reader_test;
 
 #[path = "schema_projection.rs"]
 mod schema_projection;

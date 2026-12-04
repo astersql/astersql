@@ -24,7 +24,8 @@
 - `writeSQLFile`：单个 SQL 输出文件的真实循环。它先写 `TableMeta::SpecialComments`，构造 SQL prefix 和列种类，再逐行 `Decode`、`SQLWriter::write`、更新指标并检查文件大小。
 - `WriteInsertInCsv` / `writeCSVFile`：结构与 SQL 路径相同；私有函数允许 `writer.rs` 跨文件分片时复用已有 iterator。
 - `parquet_columns`、`parquet_schema`、`write_parquet_group`：依次完成列元数据转换、Parquet schema 构建和列式 row-group 写入。`write_parquet_group` 校验行列数量、NULL 可选性、逻辑值与物理 writer 类型是否一致。
-- `WriteInsertInParquet`：建立 `SerializedFileWriter`，缓冲原始行，达到 `ParquetRowGroupSize`、`FileSize` 或迭代结束时写 row group，最后关闭 Parquet writer 并记录指标。
+- `WriteInsertInParquet`：取得源游标，调用 `writeParquetFile`，并在退出前关闭游标。
+- `writeParquetFile`：建立 `SerializedFileWriter`，缓冲原始行，达到 `ParquetRowGroupSize`、`FileSize` 或迭代结束时写 row group，最后关闭 Parquet writer 并记录指标。
 - `CSVObjectWriter<'a>`：借用 `&mut dyn ObjectWriter` 的轻量适配器，`flush` 为 no-op；SQL 与 CSV dumpformat writer 均通过它写入。
 - `ParquetObjectWriter<'a>`：除委托写入外，用 `Arc<AtomicU64>` 记录实际已写字节，供文件大小判断和指标使用。
 - `annotatePartLimit`：仅当 `Error.exceed_upload_parts` 哨兵为真时添加约 48.83 GiB 单对象限制及 `--filesize (-F)` 建议，不靠错误字符串猜测类型。
@@ -34,10 +35,10 @@
 ## 执行流程
 
 1. `Writer::NewWriter` 将 `Config.FileType` 解析为 `FileFormat`；`Writer::WriteTableData` 启动 IR、确定动态或静态 `TableMeta`、生成输出名并建立 `LazyStringWriter`。
-2. 非专用分片路径调用 `FileFormat::WriteInsert`。未知格式立即报错；已知格式各自取得一份 `SQLRowIter`。SQL/CSV 公共包装在格式化结束后关闭 iterator，外层 `Writer::WriteTableData` 再关闭 lazy writer 和整个 IR。
+2. Writer 将同一个批量读取游标交给各格式的单文件函数，逐个关闭对象。接收 `TableDataIR` 的公开格式化入口独立取得并关闭自己的游标。
 3. SQL 路径先根据 `SelectedField` 生成带列清单或不带列清单的 `INSERT` prefix，并将 special comments 直接写入 sink。每行通过 `RowReceiver` 解码后交给 SQL writer；空 `SelectedField` 时仍消费源行，但写出空 tuple `()`。每 1000 行增量更新 rows/bytes 指标，推进 iterator 后检查 `FileSize`。
 4. CSV 路径把分隔符、包围符、反斜杠转义、行终止符、NULL 字面量和 binary dialect 转成 csvfile 配置。只有存在选中字段且未设置 `NoHeader` 时写表头；空选中字段时每个源行写一个空 CSV record，所以仍保留行终止符和行数。
-5. SQL 或 CSV 分片由 `writer.rs` 在同一 iterator 上循环调用私有单文件函数。单文件函数在超过软大小阈值后停止，已经消费的行不回退；下一次调用从下一行开始。
+5. 文件分片由 `writer.rs` 在同一 iterator 上循环调用私有单文件函数。单文件函数在超过软大小阈值后停止，已经消费的行不回退；下一次调用从下一行开始。
 6. Parquet 路径从 `ColumnInfos` 构造 dumpformat 列模型和 parquet-rs schema，配置压缩与 data page size。每行原始值先缓存在 `rows`，累计原始 payload 字节达到 `ParquetRowGroupSize`，或估算达到 `FileSize`，或到达末行时，按列解析并写一个 row group；最后 `SerializedFileWriter::close` 写 footer。
 7. 所有格式最终经 `ObjectWriter::Write` 落到 `LazyStringWriter`。首次非空或空 slice 的 `Write` 调用都会触发 `ensure` 创建对象；完全没有写入则 `Close` 成功且不创建文件。
 
@@ -53,7 +54,7 @@ Parquet 的 `rows: Vec<Vec<Option<Vec<u8>>>>` 保存一个 row group 的原始�
 
 ## 依赖与调用关系
 
-上游生产调用者以 `writer.rs` 为核心：`Writer::WriteTableData` 调用 `FileFormat::WriteInsert`；SQL/CSV 分片分支分别直接调用 `writeSQLFile`、`writeCSVFile`；三个分支都创建并关闭 `LazyStringWriter`。RustCodeGraph 对目标符号的查询还显示 `WriteInsertSQL` 与 `WriteInsertInCsv` 被 `writer_serial_test.rs` 调用，CSV 入口被 `dump_test.rs` 的列投影测试调用，`WriteInsertInParquet` 当前除分派器外主要由本文件测试覆盖。
+生产路径由 `Writer::write_buffered_files` 调用 `writeSQLFile`、`writeCSVFile` 或 `writeParquetFile`，并负责关闭 `LazyStringWriter`。RustCodeGraph 对目标符号的查询还显示 `WriteInsertSQL` 与 `WriteInsertInCsv` 被 `writer_serial_test.rs` 调用，CSV 入口被 `dump_test.rs` 的列投影测试调用，`WriteInsertInParquet` 当前除分派器外主要由本文件测试覆盖。
 
 下游 crate 依赖由 `dumpling/export/Cargo.toml` 明确声明：SQL 编码使用 `astersql-dumpformat-sqlfile`，CSV 使用 `astersql-dumpformat-csvfile`，Parquet 的数据库类型解析使用 `astersql-dumpformat-parquetfile`，实际标准文件编码使用带固定 tag `astersql-parquet-v60.0.0-streaming-pages.1` 的 `parquet` Git 依赖，对象写入选项类型来自 `astersql-objstore-storeapi`。本文件的 `Config`、IR traits、metrics、错误和 storage traits 因 `lib.rs::include!` 单包布局从 crate 作用域直接可见。
 
@@ -61,12 +62,12 @@ Parquet 的 `rows: Vec<Vec<Option<Vec<u8>>>>` 保存一个 row group 的原始�
 
 ## 错误处理与边界
 
-- 空 iterator：SQL/CSV 的单文件函数返回 iterator 现有错误或成功写零行；公开包装随后关闭 iterator。Parquet 会在发现现有 iterator 错误时尽力关闭并返回原错误，无错误时直接返回关闭结果。
+- 空游标返回已有错误，或成功写零行。公开格式化入口负责关闭自有游标。
 - SQL/CSV：decode、格式 writer、底层写入、writer close 和 iterator error 均向上传播。公开包装先保存写入结果，再调用 iterator `Close`，所以写入失败也会尝试释放 iterator；若写入与关闭都失败，写入错误优先。
 - CSV/SQL 的标准 I/O 适配先用 `annotatePartLimit` 保留 multipart 哨兵，再由 `csv_io_error` 从 `std::io::Error` 的 inner error 恢复 crate `Error`。普通同文本错误不会误获 `--filesize` 注解；这一点由 `writer_util_test.rs` 覆盖。
 - SQL 文件大小包含 special-comment preamble；CSV 使用 encoder 估算大小。二者均在完整写出一行后判断阈值，因此允许单行使文件超过限制。
 - Parquet 对 precision/scale 的 `i64 → i32` 越界、schema 构造、原始值解析、必填列收到 NULL、行列数不匹配、物理 writer 类型不匹配和 parquet-rs I/O 错误都显式失败。`PhysicalType::Int96` 可进入 schema 构造，但 `write_parquet_group` 没有 Int96 写入分支，会落入物理 writer 类型不匹配错误。
-- Parquet 在取得 iterator 后，`parquet_columns`、schema/writer 创建或 row-group 写入若经 `?` 提前返回，并非所有路径都会显式调用 `iter.Close()`；当前只有空 iterator、迭代期 `iter.Error()` 和正常末尾明确关闭。这是扩展错误路径时必须保留关注的现状，而不是已验证的完整清理保证。
+- Parquet 在建 schema、编码或写入失败时，将错误传给调用方，由调用方关闭游标。经过公开 Parquet 入口时，关闭错误只在格式化成功时返回。
 - `WriteMeta` 在第一条失败写入处停止，不主动关闭传入 writer；资源所有权属于调用者。`LazyStringWriter::Close` 先 `take` 后关闭，若底层关闭失败，实例中也不会保留 writer 供重试。
 
 ## 并发与资源生命周期
@@ -75,7 +76,7 @@ Parquet 的 `rows: Vec<Vec<Option<Vec<u8>>>>` 保存一个 row group 的原始�
 
 `uploadConcurrency = 4` 与 `uploadPartSize = 5 MiB` 由 `writer.rs` 写入 `WriterOption`，交给对象存储实现决定 multipart 并发；这不是本文件启动四个线程。Parquet 的 `Arc<AtomicU64>` 是为了让实现 `Send` 的输出适配器与调用方共享写入计数，采用 `Relaxed` 足以支持这里只关心数值、不建立跨线程内存顺序的用途。
 
-SQL/CSV 的 iterator 生命周期是“Rows → 单文件函数一次或多次 → Close”；`TableDataIR::Close` 由外层 `Writer::WriteTableData` 负责。对象生命周期是“构造 lazy writer → 首次 Write 时 CreateWithOptions → 格式 writer close/flush footer → LazyStringWriter::Close 提交底层对象”。格式 writer 的 `flush` 适配为 no-op，真正的提交点是格式 close 与外层对象 close，调用者不能省略后者。
+单文件函数借用游标。生产 Writer 为每次尝试持有一份 [批量读取游标](reader.rs)，关闭读取线程后关闭源 IR。对象生命周期是“构造 lazy writer → 首次 Write 时 CreateWithOptions → 格式 writer close/flush footer → LazyStringWriter::Close 提交底层对象”。格式 writer 的 `flush` 适配为 no-op，真正的提交点是格式 close 与外层对象 close，调用者不能省略后者。
 
 ## 与 Go 版本的对应关系
 

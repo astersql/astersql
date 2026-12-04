@@ -619,12 +619,21 @@ pub fn WriteInsertInParquet(
     metrics: Option<&metrics>,
 ) -> Result<()> {
     let mut iter = ir.Rows();
+    let result = writeParquetFile(tctx, conf, meta, iter.as_mut(), writer, metrics);
+    let closed = iter.Close();
+    result.and(closed)
+}
+
+fn writeParquetFile(
+    tctx: &tcontext::Context,
+    conf: &Config,
+    meta: &dyn TableMeta,
+    iter: &mut dyn SQLRowIter,
+    writer: &mut dyn ObjectWriter,
+    metrics: Option<&metrics>,
+) -> Result<()> {
     if !iter.HasNext() {
-        if let Some(err) = iter.Error() {
-            let _ = iter.Close();
-            return Err(err);
-        }
-        return iter.Close();
+        return iter.Error().map_or(Ok(()), Err);
     }
     let columns = parquet_columns(meta)?;
     let schema = parquet_schema(&columns)?;
@@ -670,7 +679,6 @@ pub fn WriteInsertInParquet(
         count += 1;
         iter.Next();
         if let Some(err) = iter.Error() {
-            let _ = iter.Close();
             return Err(err);
         }
         let reached_group = buffered_bytes >= group_limit;
@@ -697,7 +705,7 @@ pub fn WriteInsertInParquet(
         "finish dumping parquet data",
         [Field::string("rows", count.to_string())],
     );
-    iter.Close()
+    Ok(())
 }
 
 // 延迟打开 Storage 文件的 ObjectWriter：首次 Write 时才 Create 路径。
