@@ -27,12 +27,12 @@
 
 ## 执行流程
 
-1. `BuildTypedPointGet` 要求计划含 `TableInfo`，解析显式分区得到 physical table ID；索引点查必须是完整唯一键，然后调用 `TypedPointGet::new`，附加索引元数据和锁计划。
+1. `BuildTypedPointGet` 要求计划含 `TableInfo`，解析显式分区得到物理表 ID。索引点查必须是完整唯一键。构建时传入显式分区名、当前 DDL 忽略集合、索引元数据和锁计划。
 2. session runtime 为当前 statement 创建 `OwnedKVSnapshotSource`，设置弱一致性/脱敏模式；存在事务时还注入 `SessionPointLockRuntime`。缓存路径先执行 `RecreatedFromPlan`，成功后用 `RebindRetriever` 改绑当前语句快照，再返回 `SharedTypedPointGet`。
 3. `Open` 校验锁读必须有 lock runtime，随后清空 `done`、page keys 和扫描计数，并进入 opened 状态。`Next`/`NextWithContext` 进入 `next_inner`；后者会在开始、索引读取后和 record 读取后检查 SQL killer。
 4. `next_inner` 先重置输出和本页 key。第二次及后续调用因 `done` 直接返回空；`table_dual` 也返回空，因此一次 open 周期最多产生一行。
 5. 索引计划优先用完整 `TableInfo`/`IndexInfo` 调 `GenIndexKey`；global index 用逻辑表 ID，local index 用物理表 ID。若缺少元数据则使用兼容编码路径。非 distinct 编码或缺失 index KV 都视为空结果。
-6. 索引值由 `DecodeIndexHandle` 解成 handle；若为 `PartitionHandle`，record key 使用其中的 partition ID，否则使用计划物理表 ID。句柄计划则要求 `handle: Some(i64)` 并直接创建 `kv::IntHandle`。
+6. RR 的全局索引锁读先检查事务本地值或快照值。命中 DDL 忽略分区时直接返回，避免获取索引锁。RC 保留锁定当前读。索引值由 `DecodeIndexHandle` 解出句柄。全局索引以 `PartitionHandle` 的分区 ID 确认 DDL 可见性与显式分区名，再读记录。直接按 handle 点查在读取或锁定行键前检查物理分区是否被 DDL 忽略。
 7. 对 index key 和 record key 都通过 `get_and_lock_optional` 读取。record 缺失时：无索引则返回空；有索引且弱一致则返回空；强一致则报告 8133 数据不一致。
 8. record 存在时，decoder 按实际 table ID 解码一行到 chunk。旧行缺少提交时间戳元数据时进入回退分支。解码成功后将 record key 放入 `page_keys`，并将 `scanned_rows` 加一。`TakeLockKeys` 以 `mem::take` 转移这些 key。
 9. `Close` 只将 actor 标为 closed；缓存 actor 此后可复用。`Detach` 对非锁读克隆快照读取所需状态与 detached decoder，但锁读返回 `None`，避免把 session 绑定的锁运行时跨边界复制。
@@ -84,7 +84,7 @@
 
 `RecreatedFromPlan` 对应 Go 的 `Init/Recreated` 复用意图，但 Rust 只接受严格相同且非锁、非显式分区的形状（调用侧还限制 MaxTS、无事务等条件）。
 
-Go 实现还直接处理临时/缓存表、txn/read-replica scope、runtime stats/index usage、common-handle 特例、分区名过滤与 DDL ignore、row checksum 和虚拟列填充等；这些逻辑在本 Rust 文件中没有对应分支，不能从 Go 行为推断为已支持。
+全局索引与直接按 handle 点查的 DDL 忽略规则对应 Go `PointGetExecutor.Next`。临时/缓存表、事务与副本作用域、行校验和等能力由其他执行路径处理。
 
 ## 扩展指南
 

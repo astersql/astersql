@@ -44,6 +44,8 @@ DML 使用平行流程：顶层调用 `try_capture_plan`，其 select child 仍�
 
 ## 数据与状态
 
+`CachedPointGet` 保存预先选定的分区下标与显式分区名，恢复计划后仍可在构建执行器时应用分区 DDL 裁剪和全局索引分区名过滤。
+
 `CachedUpdate` 新增私有 `is_multi_table: bool`，capture 从 `Update.IsMultiTable` 取值，restore 原样写回；它保存 UPDATE 的单表/多表语义身份，不是缓存 key 或 session 身份。该字段与 assignments、SelectPlan 一起往返，不改变外键拒绝条件或上下文重绑定。冻结测试 `cache_snapshot_test.rs` 的 DML 往返显式设置并断言 `IsMultiTable = true`。
 
 快照以拥有数据为主：字符串、向量、range、表/索引/列元数据和 datum 被 clone；表达式相关对象变成独立的 cached 表示；递归节点用 `Box<CachedPlan>` 或 `Vec<CachedPlan>` 表示。不可变且设计为跨线程共享的对象继续使用引用计数句柄，例如向量检索的 `Arc<VectorFloat32>`、字段名的 `Arc<FieldName>` 与统计直方图句柄。

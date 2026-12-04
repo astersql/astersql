@@ -991,6 +991,21 @@ impl PointGetExecutor {
                 // 非悲观读一致时：即使索引键不存在也可能需要加锁。
                 let lock_nonexistent_index_key =
                     !self.dependencies.pessimistic_read_consistency()?;
+                if index.global && self.lock && lock_nonexistent_index_key {
+                    // RR can skip an ignored snapshot partition before taking any lock.
+                    // RC must lock and read the current value in case the partition moved.
+                    match self.get(&self.index_key) {
+                        Ok(value) if !value.is_empty() => {
+                            let (_, ignored, _) = self.check_global_index_partition(&value)?;
+                            if ignored {
+                                return Ok(());
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.is_not_found() => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 if lock_nonexistent_index_key {
                     self.lockKeyIfNeeded(&self.index_key.clone())?;
                     self.handle_value = match self.get(&self.index_key) {
@@ -1019,21 +1034,21 @@ impl PointGetExecutor {
                 self.dependencies.repeatable_read_point_get_barrier()?;
                 // 全局索引：从索引值解码分区 ID，并做分区名/DDL 忽略过滤。
                 if index.global {
-                    let partition_id = self
-                        .dependencies
-                        .decode_global_index_partition_id(&self.handle_value)?;
+                    let (partition_id, ignored, matches_name) =
+                        self.check_global_index_partition(&self.handle_value)?;
+                    if ignored || !matches_name {
+                        return Ok(());
+                    }
                     table_id = partition_id;
-                    let partition = self.table_info.partition.as_ref().ok_or_else(|| {
-                        PointGetError::new("global index requires partition metadata")
-                    })?;
-                    if !matchPartitionNames(table_id, &self.partition_names, partition) {
-                        return Ok(());
-                    }
-                    if partition.ids_in_ddl_to_ignore.contains(&partition_id) {
-                        return Ok(());
-                    }
                 }
             }
+        } else if self
+            .table_info
+            .partition
+            .as_ref()
+            .is_some_and(|partition| partition.ids_in_ddl_to_ignore.contains(&table_id))
+        {
+            return Ok(());
         }
 
         // 编码行键并 getAndLock；若索引命中但行缺失且非弱一致，则上报不一致。
@@ -1092,6 +1107,20 @@ impl PointGetExecutor {
             &self.columns,
             request,
         )
+    }
+
+    fn check_global_index_partition(&self, value: &[u8]) -> PointGetResult<(i64, bool, bool)> {
+        let id = self.dependencies.decode_global_index_partition_id(value)?;
+        let partition = self
+            .table_info
+            .partition
+            .as_ref()
+            .ok_or_else(|| PointGetError::new("global index requires partition metadata"))?;
+        Ok((
+            id,
+            partition.ids_in_ddl_to_ignore.contains(&id),
+            matchPartitionNames(id, &self.partition_names, partition),
+        ))
     }
 
     /// 按悲观读一致策略选择：存在才锁 / 先锁再读 / 仅读。

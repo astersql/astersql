@@ -38,6 +38,8 @@ pub struct PointGetPlan {
     pub IndexInfo: Option<IndexInfo>,
     /// 命中的分区下标；非分区表为 None。
     pub PartitionIdx: Option<usize>,
+    /// SQL 中显式指定的分区名。
+    pub PartitionNames: Vec<parser_ast::CIStr>,
     /// 行句柄（handle），主键点查时使用。
     pub Handle: Option<i64>,
     /// 索引等值条件对应的 Datum 值列表。
@@ -78,6 +80,7 @@ impl PointGetPlan {
             TblInfo: None,
             IndexInfo: None,
             PartitionIdx: None,
+            PartitionNames: Vec::new(),
             Handle: None,
             IndexValues: Vec::new(),
             IdxCols: Vec::new(),
@@ -120,6 +123,7 @@ impl PointGetPlan {
             TblInfo: self.TblInfo.as_ref().map(TableInfo::Clone),
             IndexInfo: self.IndexInfo.as_ref().map(IndexInfo::Clone),
             PartitionIdx: self.PartitionIdx,
+            PartitionNames: self.PartitionNames.clone(),
             Handle: self.Handle,
             IndexValues: self.IndexValues.clone(),
             IdxCols: self.IdxCols.iter().map(Column::Clone).collect(),
@@ -137,6 +141,27 @@ impl PointGetPlan {
             AccessColumns: self.AccessColumns.iter().map(Column::Clone).collect(),
             CostValue: self.CostValue,
         })
+    }
+
+    /// Resolve an explicit single partition for an implicit row ID lookup.
+    /// The second result means the matching partition is hidden by DDL.
+    pub fn PrunePartitions(&self) -> (Option<usize>, bool) {
+        if let (None, Some(table), [name]) =
+            (&self.IndexInfo, &self.TblInfo, &self.PartitionNames[..])
+            && !table.HasClusteredIndex()
+            && let Some(partition) = table.GetPartitionInfo()
+            && let Some((index, definition)) = partition
+                .Definitions
+                .iter()
+                .enumerate()
+                .find(|(_, definition)| definition.Name.L == name.L)
+        {
+            if partition.IDsInDDLToIgnore().contains(&definition.ID) {
+                return (None, true);
+            }
+            return (Some(index), false);
+        }
+        (self.PartitionIdx, false)
     }
 
     /// 输出 Schema。

@@ -1511,7 +1511,7 @@ impl PartitionInfo {
             .collect();
     }
 
-    /// 返回当前 schema 版本应隐藏的物理 ID，保持 truncate/drop/add 三类 DDL 的状态机分支。
+    /// 返回当前 schema 版本应隐藏的分区物理 ID。
     pub fn IDsInDDLToIgnore(&self) -> Vec<i64> {
         match self.DDLAction {
             ActionTruncateTablePartition if self.DDLState == StateWriteOnly => {
@@ -1531,6 +1531,15 @@ impl PartitionInfo {
                 .iter()
                 .map(|definition| definition.ID)
                 .collect(),
+            ACTION_REORGANIZE_PARTITION | ACTION_REMOVE_PARTITIONING | ACTION_ALTER_TABLE_PARTITIONING
+                if matches!(self.DDLState, StateDeleteReorganization | StatePublic) =>
+            {
+                // The old definitions still serve reads until backfill switches visibility.
+                self.DroppingDefinitions
+                    .iter()
+                    .map(|definition| definition.ID)
+                    .collect()
+            }
             ActionAddTablePartition => self
                 .AddingDefinitions
                 .iter()

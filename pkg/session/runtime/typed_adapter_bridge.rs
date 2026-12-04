@@ -822,7 +822,7 @@ impl SessionBoundAdapterOwner {
                 .TblInfo
                 .as_ref()
                 .ok_or_else(|| BuildError::new("PointGet has no TableInfo"))?;
-            let table_id = if let Some(index) = point.PartitionIdx {
+            let table_id = if let Some(index) = point.PrunePartitions().0 {
                 table
                     .Partition
                     .as_ref()

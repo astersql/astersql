@@ -42,6 +42,8 @@ pub struct TypedPointGet {
     index_id: Option<i64>,
     index_table: Option<astersql_meta_model::TableInfo>,
     index_info: Option<astersql_meta_model::IndexInfo>,
+    ignored_partitions: Vec<i64>,
+    partition_names: Vec<astersql_parser_ast::CIStr>,
     index_values: Vec<Datum>,
     index_columns: usize,
     consistency_logger: Arc<dyn consistency::LogSink>,
@@ -80,6 +82,18 @@ impl TypedPointGet {
     ) -> Self {
         self.index_table = Some(table);
         self.index_info = Some(index);
+        self
+    }
+    pub fn WithPartitionVisibility(
+        mut self,
+        table: &astersql_meta_model::TableInfo,
+        partition_names: Vec<astersql_parser_ast::CIStr>,
+    ) -> Self {
+        self.ignored_partitions = table.GetPartitionInfo().map_or_else(
+            Vec::new,
+            astersql_meta_model::PartitionInfo::IDsInDDLToIgnore,
+        );
+        self.partition_names = partition_names;
         self
     }
     pub fn WithConsistencyDiagnostics(
@@ -122,6 +136,8 @@ impl TypedPointGet {
             .ok_or_else(|| errors::New("PointGet has no TableInfo"))?;
         if table.ID != self.logical_table_id
             || plan.PartitionIdx.is_some()
+            || !plan.PartitionNames.is_empty()
+            || !self.partition_names.is_empty()
             || plan.Lock
             || plan.IndexInfo.as_ref().map(|index| index.ID) != self.index_id
             || plan
@@ -136,6 +152,10 @@ impl TypedPointGet {
         }
         self.handle = plan.Handle;
         self.index_values = plan.IndexValues.clone();
+        self.ignored_partitions = table.GetPartitionInfo().map_or_else(
+            Vec::new,
+            astersql_meta_model::PartitionInfo::IDsInDDLToIgnore,
+        );
         self.table_dual = plan.IsTableDual;
         self.done = false;
         self.opened = false;
@@ -178,6 +198,8 @@ impl TypedPointGet {
             index_id,
             index_table: None,
             index_info: None,
+            ignored_partitions: Vec::new(),
+            partition_names: Vec::new(),
             index_values,
             index_columns,
             consistency_logger: Arc::new(consistency::StandardLogSink),
@@ -204,14 +226,18 @@ impl TypedPointGet {
         }
     }
 
+    fn get_snapshot_or_local(&self, key: kv::Key) -> AdapterResult<Option<Vec<u8>>> {
+        if let Some(runtime) = &self.lock_runtime
+            && let Some(value) = runtime.LocalValue(key.clone())?
+        {
+            return Ok(value);
+        }
+        self.get_optional(key)
+    }
+
     fn get_and_lock_optional(&self, key: kv::Key) -> AdapterResult<Option<Vec<u8>>> {
         if !self.lock {
-            if let Some(runtime) = &self.lock_runtime {
-                if let Some(value) = runtime.LocalValue(key.clone())? {
-                    return Ok(value);
-                }
-            }
-            return self.get_optional(key);
+            return self.get_snapshot_or_local(key);
         }
         let runtime = self
             .lock_runtime
@@ -221,10 +247,7 @@ impl TypedPointGet {
             runtime.LockKey(key, true, self.lock_wait_ms)
         } else {
             runtime.LockKey(key.clone(), false, self.lock_wait_ms)?;
-            if let Some(value) = runtime.LocalValue(key.clone())? {
-                return Ok(value);
-            }
-            self.get_optional(key)
+            self.get_snapshot_or_local(key)
         }
     }
 
@@ -254,6 +277,7 @@ impl TypedPointGet {
         }
         let mut fetched_index_key = None;
         let (table_id, handle) = if let Some(index_id) = self.index_id {
+            let global_index = self.index_info.as_ref().is_some_and(|index| index.Global);
             let index_key = if let (Some(table), Some(index)) =
                 (self.index_table.as_ref(), self.index_info.as_ref())
             {
@@ -293,7 +317,24 @@ impl TypedPointGet {
                     .0,
                 )
             };
-            let Some(value) = self.get_and_lock_optional(kv::Key(index_key.0.clone()))? else {
+            // RR may skip a DDL-ignored snapshot entry before locking the index key.
+            // RC must keep the locking current read so a moved row can become visible.
+            if global_index
+                && self.lock
+                && self
+                    .lock_runtime
+                    .as_ref()
+                    .is_some_and(|runtime| !runtime.IsReadCommitted())
+                && let Some(value) = self.get_snapshot_or_local(index_key.clone())?
+                && !value.is_empty()
+            {
+                let segments = astersql_tablecodec::SplitIndexValue(value);
+                let (_, partition_id) = astersql_util_codec::DecodeInt(&segments.PartitionID)?;
+                if self.ignored_partitions.contains(&partition_id) {
+                    return Ok(());
+                }
+            }
+            let Some(value) = self.get_and_lock_optional(index_key.clone())? else {
                 return Ok(());
             };
             fetched_index_key = Some(index_key.clone());
@@ -302,11 +343,24 @@ impl TypedPointGet {
                 astersql_tablecodec::DecodeIndexHandle(index_key.0, value, self.index_columns)?
                     .ok_or_else(|| errors::New("point get index KV has no row handle"))?;
             if let Some(partition) = decoded.as_any().downcast_ref::<kv::PartitionHandle>() {
+                if global_index
+                    && (self.ignored_partitions.contains(&partition.PartitionID)
+                        || !self.matches_partition_name(partition.PartitionID))
+                {
+                    return Ok(());
+                }
                 (partition.PartitionID, partition.Handle.Copy())
+            } else if global_index {
+                return Err(errors::New(
+                    "point get global index value has no partition ID",
+                ));
             } else {
                 (self.physical_table_id, decoded)
             }
         } else {
+            if self.ignored_partitions.contains(&self.physical_table_id) {
+                return Ok(());
+            }
             let handle = self
                 .handle
                 .ok_or_else(|| errors::New("point get plan has no row handle"))?;
@@ -377,6 +431,23 @@ impl TypedPointGet {
         self.page_keys.push(key.0);
         self.scanned_rows += 1;
         Ok(())
+    }
+
+    fn matches_partition_name(&self, partition_id: i64) -> bool {
+        self.partition_names.is_empty()
+            || self
+                .index_table
+                .as_ref()
+                .and_then(astersql_meta_model::TableInfo::GetPartitionInfo)
+                .is_some_and(|partition| {
+                    partition.Definitions.iter().any(|definition| {
+                        definition.ID == partition_id
+                            && self
+                                .partition_names
+                                .iter()
+                                .any(|name| name.L == definition.Name.L)
+                    })
+                })
     }
 }
 
@@ -554,6 +625,8 @@ impl ExecExecutor for TypedPointGet {
             index_id: self.index_id,
             index_table: self.index_table.clone(),
             index_info: self.index_info.clone(),
+            ignored_partitions: self.ignored_partitions.clone(),
+            partition_names: self.partition_names.clone(),
             index_values: self.index_values.clone(),
             index_columns: self.index_columns,
             consistency_logger: self.consistency_logger.clone(),

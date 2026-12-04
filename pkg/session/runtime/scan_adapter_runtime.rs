@@ -487,6 +487,7 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
             && !point.Lock
             && self.session.state.borrow().transaction.is_none()
             && point.PartitionIdx.is_none()
+            && point.PartitionNames.is_empty()
             && !point.IsTableDual
         {
             if let Some(key) = prepared_key {

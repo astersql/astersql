@@ -616,6 +616,7 @@ fn leaf_point_get_round_trip_matches_fast_clone() {
     plan.TblInfo = Some(table_fixture());
     plan.IndexInfo = Some(index_fixture());
     plan.PartitionIdx = Some(0);
+    plan.PartitionNames = vec![parser_ast::NewCIStr("p0")];
     plan.Handle = Some(88);
     plan.IndexValues = vec![ranger::types::NewIntDatum(5)];
     plan.IdxCols = vec![column(61)];
@@ -638,6 +639,8 @@ fn leaf_point_get_round_trip_matches_fast_clone() {
     assert_eq!(restored.OutputNames().0.len(), 1);
     assert_eq!(restored.ExplainInfo(), fast.ExplainInfo());
     assert_eq!(restored.PartitionIdx, fast.PartitionIdx);
+    assert_eq!(fast.PartitionNames, plan.PartitionNames);
+    assert_eq!(restored.PartitionNames, plan.PartitionNames);
     assert_eq!(restored.Handle, fast.Handle);
     assert_eq!(
         restored.IndexValues[0].GetInt64(),

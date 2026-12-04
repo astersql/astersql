@@ -31,7 +31,7 @@
 3. `Init` 创建行解码器、复制计划字段、重置 `done`。临时表强制关闭悲观锁；普通表继承计划锁参数。随后构建并排序虚拟列索引，配置自适应副本读、读副本作用域、运行时统计和索引名。缓存表再由 builder 包装快照。
 4. `Open` 获取事务，调用 `verifyTxnScope` 校验逻辑表或物理分区是否允许被当前事务作用域读取，然后向快照设置 TopSQL 选项。
 5. `Next` 先清空结果并将 `done` 置真，因此同一次打开周期最多产出一行。若计划带唯一索引：公共 handle 读直接由索引值编码构造 handle；普通唯一索引先编码索引键，再按 `pessimistic_read_consistency` 和 `lock` 选择“先锁再读”“存在才锁”或普通读取。
-6. 普通唯一索引命中后解码 handle，执行可重复读 failpoint/屏障。若为全局索引，还从索引值取得物理分区 ID，并应用显式分区名过滤及 `ids_in_ddl_to_ignore` 过滤。
+6. RR 的全局唯一索引锁读先读取快照。如果索引值指向 DDL 忽略的分区，直接返回空结果，避免取得索引锁。RC 保留锁定当前读，以便看见并发迁入目标分区的行。唯一索引命中后解码 handle，并执行可重复读 failpoint/屏障。全局索引再按物理分区 ID 应用显式分区名与 DDL 忽略集合。直接按 handle 点查也在读取或锁定行键前跳过 DDL 忽略的物理分区。
 7. 执行器编码行键并通过 `getAndLock` 取行。索引已命中但行缺失时，非公共-handle 且非弱一致读会调用 `report_lookup_inconsistent`；此后无结果返回，而不是输出空行。
 8. 有行时，`DecodeRowValToChunk` 选择新格式 `RowDecoder` 或旧格式解码路径；随后 `fillRowChecksum` 填充校验和列，最后按定义顺序计算虚拟列。
 9. `Close` 停止快照统计收集，按索引或 handle 上报请求数和实际行数，重置 `done`，注册运行时统计，并合并 scan detail 与 TiKV CPU 时间。

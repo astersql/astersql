@@ -42,6 +42,8 @@
 
 ## 执行流程
 
+`PointGetPlan::PrunePartitions` 为非聚簇表的 `_tidb_rowid` 等值计划按规范化名称匹配单个显式分区。匹配到 DDL 忽略的物理 ID 时返回空结果标志，其他匹配返回分区下标。全局索引继续由执行器根据索引值判断物理分区。计划克隆和缓存快照保留显式分区名。
+
 单点计划的典型流程是：调用 `PointGetPlan::New` 建立基础类型，构造方填写表、索引、键、schema、列和锁配置；需要统计信息时再调用 `Init`。EXPLAIN 先由 `AccessObject` 输出表、可选分区和可选索引，再由 `OperatorInfo` 附加 handle/锁信息。规范化形式隐藏具体 handle。进入物理计划统一接口后，`lib.rs` 的 `ConcretePhysicalOperator` 实现把解析、代价、PB 和内存操作转回本文件的方法。
 
 批量计划以 `BatchPointGetPlan::New` 内嵌一个空 `PointGetPlan`，`Init` 先执行单点初始化再把 plan type 改成 `TypeBatchPointGet`。批量键的关键处理发生在 `PrunePartitionsAndValues`：

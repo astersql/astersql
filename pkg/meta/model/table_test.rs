@@ -25,6 +25,46 @@ use crate::group_2::serde_json;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[test]
+fn TestPartitionIDsInDDLToIgnore() {
+    let dropping_definitions = [101, 102]
+        .into_iter()
+        .map(|ID| PartitionDefinition {
+            ID,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let mut partition = PartitionInfo {
+        DDLAction: ActionDropTablePartition,
+        DroppingDefinitions: dropping_definitions,
+        ..Default::default()
+    };
+    assert_eq!(partition.IDsInDDLToIgnore(), [101, 102]);
+
+    for action in [
+        ACTION_REORGANIZE_PARTITION,
+        ACTION_REMOVE_PARTITIONING,
+        ACTION_ALTER_TABLE_PARTITIONING,
+    ] {
+        partition.DDLAction = action;
+        for state in [StateDeleteOnly, StateWriteOnly, StateWriteReorganization] {
+            partition.DDLState = state;
+            assert!(
+                partition.IDsInDDLToIgnore().is_empty(),
+                "{action:?} {state:?}"
+            );
+        }
+        for state in [StateDeleteReorganization, StatePublic] {
+            partition.DDLState = state;
+            assert_eq!(
+                partition.IDsInDDLToIgnore(),
+                [101, 102],
+                "{action:?} {state:?}"
+            );
+        }
+    }
+}
+
 fn new_column_for_test(id: i64, offset: isize) -> ColumnInfo {
     ColumnInfo {
         ID: id,

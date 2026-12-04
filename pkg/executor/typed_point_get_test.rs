@@ -19,6 +19,215 @@ fn columns() -> Vec<astersql_meta_model::ColumnInfo> {
 }
 
 #[test]
+fn test_next_commit_ec579a7() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use astersql_kv::Key;
+    use astersql_meta_model::{
+        IndexColumn, IndexInfo, PartitionDefinition, PartitionInfo, TableInfo,
+    };
+    use astersql_types::datum::NewIntDatum;
+
+    use crate::adapter::AdapterResult;
+    use crate::builder::BuildTypedPointGet;
+    use crate::typed_point_get::PointLockRuntime;
+
+    struct Locks {
+        read_committed: bool,
+        current: Arc<MemoryRetriever>,
+        issued: RefCell<Vec<(Key, bool)>>,
+    }
+
+    impl PointLockRuntime for Locks {
+        fn IsReadCommitted(&self) -> bool {
+            self.read_committed
+        }
+
+        fn LockKey(
+            &self,
+            key: Key,
+            only_if_exists: bool,
+            _: i64,
+        ) -> AdapterResult<Option<Vec<u8>>> {
+            use astersql_kv::Getter;
+
+            self.issued.borrow_mut().push((key.clone(), only_if_exists));
+            match self.current.Get(&astersql_kv::Context::default(), key, &[]) {
+                Ok(value) => Ok(Some(value.Value)),
+                Err(error) if astersql_kv::ErrNotExist.Equal(Some(&error)) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    let dropping = PartitionDefinition {
+        ID: 121,
+        Name: NewCIStr("pold"),
+        ..Default::default()
+    };
+    let table = TableInfo {
+        ID: 120,
+        Columns: columns(),
+        Partition: Some(PartitionInfo {
+            Enable: true,
+            Definitions: vec![
+                dropping.clone(),
+                PartitionDefinition {
+                    ID: 122,
+                    Name: NewCIStr("pnew"),
+                    ..Default::default()
+                },
+            ],
+            DroppingDefinitions: vec![dropping],
+            DDLAction: astersql_meta_model::ACTION_DROP_TABLE_PARTITION,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let index = IndexInfo {
+        ID: 6,
+        Name: NewCIStr("idx_a"),
+        Global: true,
+        Unique: true,
+        Columns: vec![IndexColumn {
+            Name: NewCIStr("a"),
+            Offset: 0,
+            Length: astersql_parser_types::UnspecifiedLength,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (index_key, distinct) = astersql_tablecodec::GenIndexKey(
+        astersql_tablecodec::codec::NewEncoder(astersql_tablecodec::collate::NewCollationEnabled()),
+        Some(astersql_tablecodec::time::UTC),
+        Box::new(table.clone()),
+        Box::new(index.clone()),
+        table.ID,
+        vec![NewIntDatum(7)],
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(distinct);
+    let index_key = Key(index_key);
+    let index_value = |partition| {
+        let mut value = astersql_util_codec::EncodeInt(
+            vec![8, astersql_tablecodec::PartitionIDFlag],
+            partition,
+        );
+        value.extend_from_slice(&9_i64.to_be_bytes());
+        value
+    };
+    let snapshot = Arc::new(MemoryRetriever::default());
+    let current = Arc::new(MemoryRetriever::default());
+    let (old_row_key, old_row) = encode_row(121, 9, 44, "old partition");
+    let (new_row_key, new_row) = encode_row(122, 9, 45, "new partition");
+    snapshot.Put(old_row_key, old_row);
+    snapshot.Put(index_key.clone(), index_value(121));
+    current.Put(index_key.clone(), index_value(122));
+    current.Put(new_row_key.clone(), new_row);
+
+    let mut plan = astersql_planner_core_operator_physicalop::PointGetPlan::New(
+        crate::physical_plan_runtime_test::context(),
+    );
+    plan.TblInfo = Some(table);
+    plan.IndexInfo = Some(index);
+    plan.IndexValues = vec![NewIntDatum(7)];
+    plan.Columns = columns();
+    plan.PartitionNames = vec![NewCIStr("PNew")];
+    plan.Lock = true;
+
+    for read_committed in [false, true] {
+        let runtime = Rc::new(Locks {
+            read_committed,
+            current: current.clone(),
+            issued: RefCell::new(Vec::new()),
+        });
+        let mut point = BuildTypedPointGet(&plan, snapshot.clone(), 1, 1).unwrap();
+        point.SetLockRuntime(runtime.clone());
+        point.Open().unwrap();
+        let mut output = point.NewChunk();
+        point.Next(&mut output).unwrap();
+        if read_committed {
+            assert_eq!(output.NumRows(), 1);
+            assert_eq!(output.GetRow(0).GetInt64(0), 45);
+            assert_eq!(
+                *runtime.issued.borrow(),
+                [(index_key.clone(), true), (new_row_key.clone(), true)]
+            );
+        } else {
+            assert_eq!(output.NumRows(), 0);
+            assert!(runtime.issued.borrow().is_empty());
+        }
+    }
+
+    // A current read still filters an index entry that remains in the ignored partition.
+    plan.PartitionNames = vec![NewCIStr("pold")];
+    let runtime = Rc::new(Locks {
+        read_committed: true,
+        current: snapshot.clone(),
+        issued: RefCell::new(Vec::new()),
+    });
+    let mut point = BuildTypedPointGet(&plan, snapshot.clone(), 1, 1).unwrap();
+    point.SetLockRuntime(runtime.clone());
+    point.Open().unwrap();
+    let mut output = point.NewChunk();
+    point.Next(&mut output).unwrap();
+    assert_eq!(output.NumRows(), 0);
+    assert_eq!(*runtime.issued.borrow(), [(index_key.clone(), true)]);
+
+    // A current read in an unrequested partition still locks the index, but only that key.
+    let runtime = Rc::new(Locks {
+        read_committed: true,
+        current: current.clone(),
+        issued: RefCell::new(Vec::new()),
+    });
+    let mut point = BuildTypedPointGet(&plan, snapshot.clone(), 1, 1).unwrap();
+    point.SetLockRuntime(runtime.clone());
+    point.Open().unwrap();
+    let mut output = point.NewChunk();
+    point.Next(&mut output).unwrap();
+    assert_eq!(output.NumRows(), 0);
+    assert_eq!(*runtime.issued.borrow(), [(index_key, true)]);
+
+    plan.IndexInfo = None;
+    plan.Handle = Some(9);
+    plan.PartitionNames = vec![NewCIStr("PNew")];
+    plan.Lock = false;
+    let mut point = BuildTypedPointGet(&plan, current.clone(), 1, 1).unwrap();
+    point.Open().unwrap();
+    let mut output = point.NewChunk();
+    point.Next(&mut output).unwrap();
+    assert_eq!(output.NumRows(), 1);
+    assert_eq!(output.GetRow(0).GetInt64(0), 45);
+
+    plan.PartitionNames = vec![NewCIStr("pold")];
+    plan.Lock = true;
+    let runtime = Rc::new(Locks {
+        read_committed: false,
+        current,
+        issued: RefCell::new(Vec::new()),
+    });
+    // Cover both planner pruning by name and the executor guard for a pre-bound handle.
+    for partition_index in [None, Some(0)] {
+        plan.PartitionIdx = partition_index;
+        if partition_index.is_some() {
+            plan.PartitionNames.clear();
+        }
+        let mut point = BuildTypedPointGet(&plan, snapshot.clone(), 1, 1).unwrap();
+        if partition_index.is_some() {
+            point.SetLockRuntime(runtime.clone());
+        }
+        point.Open().unwrap();
+        let mut output = point.NewChunk();
+        point.Next(&mut output).unwrap();
+        assert_eq!(output.NumRows(), 0);
+        assert!(runtime.issued.borrow().is_empty());
+    }
+}
+
+#[test]
 fn point_get_fetches_one_record_by_handle_without_a_range_iterator() {
     let retriever = Arc::new(MemoryRetriever::default());
     let (key, value) = encode_row(96, 4, 27, "one");

@@ -101,7 +101,8 @@ pub fn BuildTypedPointGet(
         .TblInfo
         .as_ref()
         .ok_or_else(|| BuildError::new("PointGet has no TableInfo"))?;
-    let physical_table_id = if let Some(index) = point.PartitionIdx {
+    let (partition_index, pruned) = point.PrunePartitions();
+    let physical_table_id = if let Some(index) = partition_index {
         table
             .Partition
             .as_ref()
@@ -131,7 +132,7 @@ pub fn BuildTypedPointGet(
         index_id,
         point.IndexValues.clone(),
         index_columns,
-        point.IsTableDual,
+        point.IsTableDual || pruned,
         initial_capacity,
         maximum_chunk_size,
     );
@@ -140,7 +141,8 @@ pub fn BuildTypedPointGet(
     } else {
         point_reader
     }
-    .WithLockPlan(point.Lock, point.LockWaitTime))
+    .WithPartitionVisibility(table, point.PartitionNames.clone())
+    .WithLockPlan(point.Lock && !pruned, point.LockWaitTime))
 }
 
 /// Compile the supported canonical physical tree into a typed, lazy executor.

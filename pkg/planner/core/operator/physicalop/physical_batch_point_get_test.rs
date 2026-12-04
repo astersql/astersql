@@ -78,6 +78,47 @@ fn point_get_operator_info_only_reports_handle_or_lock() {
 }
 
 #[test]
+fn test_prune_partitions_commit_ec579a7() {
+    let mut plan = PointGetPlan::New(context());
+    plan.Handle = Some(9);
+    plan.PartitionNames = vec![parser_ast::NewCIStr("PoLd")];
+    let old = model::PartitionDefinition {
+        ID: 101,
+        Name: parser_ast::NewCIStr("pold"),
+        ..Default::default()
+    };
+    plan.TblInfo = Some(model::TableInfo {
+        Partition: Some(model::PartitionInfo {
+            Enable: true,
+            Definitions: vec![old.clone()],
+            DroppingDefinitions: vec![old],
+            DDLAction: model::ACTION_REORGANIZE_PARTITION,
+            DDLState: model::StateWriteReorganization,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    assert_eq!(plan.PrunePartitions(), (Some(0), false));
+    let table = plan.TblInfo.as_mut().unwrap();
+    let partition = table.Partition.as_mut().unwrap();
+    partition.DDLState = model::StateDeleteReorganization;
+    assert_eq!(plan.PrunePartitions(), (None, true));
+
+    plan.IndexInfo = Some(model::IndexInfo {
+        Global: true,
+        ..Default::default()
+    });
+    assert_eq!(plan.PrunePartitions(), (None, false));
+    plan.IndexInfo = None;
+    plan.TblInfo.as_mut().unwrap().PKIsHandle = true;
+    assert_eq!(plan.PrunePartitions(), (None, false));
+    plan.TblInfo.as_mut().unwrap().PKIsHandle = false;
+    plan.PartitionNames = vec![parser_ast::NewCIStr("missing")];
+    assert_eq!(plan.PrunePartitions(), (None, false));
+}
+
+#[test]
 fn batch_point_get_operator_info_reports_order_and_lock_flags() {
     let mut plan = BatchPointGetPlan::New(context());
 

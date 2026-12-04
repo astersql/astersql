@@ -30,7 +30,7 @@
 1. 元数据由 DDL/元数据读取路径构造或通过 `serde` 从与 Go 兼容的 JSON 恢复为 `TableInfo`。`#[serde(default)]` 使缺失的新字段按零值补齐，`Option` 区分未配置对象。
 2. 上层按用途读取局部视图：`GetPartitionInfo` 屏蔽 `Enable == false` 的分区配置；`Cols` 仅暴露 public 列并按 Offset 定位；`Find*` 方法按 ID 或规范化小写名定位列、索引和约束。
 3. 修改列顺序时，`MoveColumnInfo(from, to)` 先移动 `Columns` 元素，再建立“旧 Offset -> 新 Offset”映射，最后用同一映射更新 `IndexInfo::Columns`、可选 `AffectColumn` 和列变更依赖。这保证 DDL 后所有引用仍指向同一逻辑列。生产调用点位于 `pkg/ddl/persistent_drop_column.rs` 与 `pkg/ddl/persistent_modify_column.rs`。
-4. 分区 DDL 期间，`PartitionInfo` 把正在添加/删除的定义与 `DDLAction`、`DDLState` 一起保存。读路径可调用 `ReplaceWithOverlappingPartitionIdx`：仅在已有错误且下标有效时尝试回退；RANGE 向后寻找首个未删除分区，LIST 回退到不同的 DEFAULT 分区。`IDsInDDLToIgnore` 则按 truncate/drop/add 和 schema state 返回当前版本不可见的物理 ID。
+4. 分区 DDL 期间，`PartitionInfo` 把正在添加/删除的定义与 `DDLAction`、`DDLState` 一起保存。读路径可调用 `ReplaceWithOverlappingPartitionIdx`：仅在已有错误且下标有效时尝试回退；RANGE 向后寻找首个未删除分区，LIST 回退到不同的 DEFAULT 分区。`IDsInDDLToIgnore` 按 DDL 类型和 schema state 返回当前版本不可见的物理 ID。重组、移除分区与变更分区方式共用可见性切换规则，在 `StateDeleteReorganization` 和 `StatePublic` 隐藏旧分区。此前旧分区仍可读。
 5. DDL 完成后，`ClearReorgIntermediateInfo` 清空 action/state、目标类型/表达式/列、新表 ID 与 changed-index 映射；`GCPartitionStates` 丢弃已不在正式定义中的状态条目。
 6. 附属配置按需转换：`TTLInfo::GetJobInterval` 将空字符串解释为升级兼容值 `1h`，否则解析配置；`NewTableAffinityInfoWithLevel` 规范化 `none`/`table`/`partition`；`MaterializedViewLogTableName` 加 `$mlog$` 前缀并按字符截断基表名。后者由 `pkg/session/runtime/mview_ddl.rs` 和 `pkg/session/runtime/mlog_purge.rs` 使用。
 

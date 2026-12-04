@@ -41,7 +41,7 @@ executor 的 `ExecStmt.Ctx` 持有其 `Arc`，从而通过同一会话状态实�
 ### 普通或 prepared SELECT
 
 1. 上游构造 `SessionBoundAdapterOwner`。普通计划调用 `BindTypedPhysicalPlan`；prepared 路径由 `planning.rs` 或 `explain_analyze.rs` 调用 `BindPreparedPlannedKVSelect`。
-2. `bind_physical_plan` 识别 `PointGetPlan`、常量终结计划、TableReader/IndexReader/IndexLookup 等形态。PointGet 建立空 range 的 `TypedScanSpec`；常量计划不要求扫描；其余计划至少需要表扫描或 IndexReader。
+2. `bind_physical_plan` 识别 `PointGetPlan`、常量终结计划、TableReader/IndexReader/IndexLookup 等形态。PointGet 使用计划裁剪得到的物理分区建立空 range 的 `TypedScanSpec`。常量计划无需扫描，其余计划至少需要表扫描或 IndexReader。
 3. 单扫描绑定调用者给出的编码范围；多扫描只接受无 `AccessCondition` 的规范全表 record scan，并为每个物理表生成完整 record prefix 范围。这个限制避免把一个范围错误复用于多个叶节点。
 4. prepared 绑定先用当前参数重新规划。PointGet 不预编码范围；索引读取用 `encode_index_ranges`；单表全扫生成 table record prefix；单表条件扫描用整数 handle 编码；多表扫描把具体叶范围留给 `bind_physical_plan`。
 5. `BuildExecStmt` 克隆绑定树；`StatementKind::Execute` 额外包成 `RuntimeExecute`，然后安装 RU owner。`scan_adapter_runtime.rs::AdapterRuntime::BuildExecutor` 再选择 canonical table reader、multi-binding builder、point-get 或普通 typed builder。

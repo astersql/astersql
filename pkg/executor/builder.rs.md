@@ -33,6 +33,8 @@
 
 ## 执行流程
 
+`BuildTypedPointGet` 以 `PointGetPlan::PrunePartitions` 解析单分区 `_tidb_rowid` 点查。命中 DDL 忽略分区时，构造直接返回空结果的执行器。构造时也传入分区可见性，供全局索引与直接按句柄读取使用。
+
 05fd982b2d 的 PROFILE 局部接线增加 BuildTypedPhysicalPlanWithRuntimeStats：在既有递归物理树与 index pushdown 装配边界可选装饰每个实际算子，复用 RuntimeStatsColl/BasicRuntimeStats。Open/Close 记录真实耗时；Next/NextWithContext 记录实际输出 Chunk 行数、循环与耗时，错误保持原样传播且不计失败页中的残留行。旧入口传 None，不分配 collector 或改变运行路径。装饰器透传 schema、chunk config、写入/外键/锁键/扫描能力；仅内部观察路径使用，未提供 detach。collector 由调用者拥有，互斥锁只保护登记/记录，不跨子算子调用持有，避免嵌套采样死锁。此变更对应 Go mv_refresh_observability.go 的 Analyze=true/RuntimeStatsColl 契约及必要的本地 typed 接线，没有扩展新的统计子系统。
 
 1. 常规路径由调用方以 `newExecutorBuilder` 创建 builder。构造函数从依赖对象读取 stale-read、事务 scope 与副本读取 scope，并把错误、锁、DML、UnionScan 和并发锁状态初始化为空。

@@ -27,7 +27,7 @@
 
 构建阶段中，`BuildExecutor` 先重置 point/table-reader RU 证据。ANALYZE 和 DML 必须已有对应 SQL 绑定，否则返回明确错误；常量终结物理计划直接打开；普通查询必须已有 `TypedScanSpec`。存在物理绑定时，代码优先在存储支持 coprocessor、计划 prepared 且叶范围至多一个的条件下选择 `CanonicalTableReaderExecutor`，否则根据 leaf range 数量选择带 bindings 的物理计划或单表扫描；没有物理绑定才退回 `OpenTypedKVSnapshotScan`。
 
-PointGet 路径先验证 `PlanKind`、实际 `PointGetPlan` 类型以及 binding version 与 `start_ts` 一致。满足“最新时间戳、非锁读、无事务、非分区、非 TableDual”时，可按 prepared key 重用缓存 actor；重用前必须 `RecreatedFromPlan`、重新绑定新的 snapshot source、重置 RPC read stats 和诊断模式。事务中则安装 `SessionPointLockRuntime`。RR 在锁前后均拒绝 `CommitTs > read_ts` 的值，并对当前不存在但历史存在的删除场景报写冲突；RC 返回锁后最新值。只存在本地写时直接采用事务 overlay。
+PointGet 路径先验证 `PlanKind`、实际 `PointGetPlan` 类型以及 binding version 与 `start_ts` 一致。读取最新时间戳且查询没有事务、读锁、指定分区或 TableDual 时，可按 prepared key 重用缓存 actor。重用前必须 `RecreatedFromPlan`、重新绑定新的 snapshot source、重置 RPC read stats 和诊断模式。事务中则安装 `SessionPointLockRuntime`。RR 在锁前后均拒绝 `CommitTs > read_ts` 的值，并对当前不存在但历史存在的删除场景报写冲突。RC 返回锁后最新值。只存在本地写时直接采用事务 overlay。
 
 悲观 DML 在 `OnPessimisticStmtStart` 验证活动事务、终止过期事务、可选启动 fair locking、记录既有锁并创建 statement stage。执行器通过 `PessimisticTransaction`、`CollectUnchangedKeysForXLock/SLock` 和 `LockKeys` 收集并锁定实际 key；`LockKeys` 会排除临时表 key 和不在逻辑 LockTableIDs 中的表 key，并把 exclusive/shared lock details 合并进 statement context。成功结束释放 stage；失败则 cleanup、恢复语句前状态并释放本语句新增锁。可重试冲突通过 error 分类决定重试、返回原错或替换错误，随后回滚语句并重新开始 fair-locking/staging。
 
