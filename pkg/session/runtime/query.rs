@@ -315,6 +315,20 @@ pub(super) fn relational_string_column_marker(column: &str) -> String {
     format!("{RELATIONAL_STRING_COLUMN_PREFIX}{column}")
 }
 
+pub(super) fn relational_column_collation<'a>(
+    column: &ast::ColumnName,
+    row: &'a HashMap<String, Option<String>>,
+) -> Option<&'a str> {
+    let name = if column.Table.L.is_empty() {
+        column.Name.L.clone()
+    } else {
+        format!("{}.{}", column.Table.L, column.Name.L)
+    };
+    row.get(&relational_string_column_marker(&name))?
+        .as_deref()
+        .filter(|collation| !collation.is_empty() && *collation != "1")
+}
+
 pub(super) fn relational_ambiguous_column_marker(column: &str) -> String {
     format!("{RELATIONAL_AMBIGUOUS_COLUMN_PREFIX}{column}")
 }
@@ -1842,6 +1856,15 @@ impl ConcreteSession {
             return super::relational_value::pg_pattern_value(expression, |expr| {
                 self.relational_query_expression_value(expr, row, group_rows)
             });
+        }
+        if self.sql_dialect() == ast::SqlDialect::MySQL
+            && matches!(expression.Kind, ast::ExprKind::Like { .. })
+        {
+            return super::relational_value::mysql_relational_pattern_value(
+                expression,
+                row,
+                |operand| self.relational_query_expression_value(operand, row, group_rows),
+            );
         }
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL
             && let ast::ExprKind::Binary { Op, L, R } = &expression.Kind
@@ -3444,7 +3467,22 @@ impl ConcreteSession {
                 let left = self.relational_query_expression_value(L, row, group_rows)?;
                 let right = self.relational_query_expression_value(R, row, group_rows)?;
                 let compared = left.as_deref().zip(right.as_deref()).map(|(left, right)| {
-                    let ordering = if relational_expression_is_string(L, row)
+                    let ordering = if self.sql_dialect() == ast::SqlDialect::MySQL
+                        && matches!(Op.as_str(), "=" | "==")
+                        && let (ast::ExprKind::Column(l), ast::ExprKind::Column(r)) =
+                            (&L.Kind, &R.Kind)
+                        && let Some(collation) = relational_column_collation(l, row)
+                        && relational_column_collation(r, row) == Some(collation)
+                    {
+                        let left_bytes = binary_runtime_bytes(left);
+                        let right_bytes = binary_runtime_bytes(right);
+                        astersql_util_collate::GetCollator(collation)
+                            .CompareBytes(
+                                left_bytes.as_deref().unwrap_or_else(|| left.as_bytes()),
+                                right_bytes.as_deref().unwrap_or_else(|| right.as_bytes()),
+                            )
+                            .cmp(&0)
+                    } else if relational_expression_is_string(L, row)
                         && relational_expression_is_string(R, row)
                     {
                         left.cmp(right)

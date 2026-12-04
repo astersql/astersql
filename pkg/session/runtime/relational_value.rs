@@ -1543,6 +1543,59 @@ pub(super) fn mysql_soundex_value(
     })())
 }
 
+pub(super) fn mysql_relational_pattern_value(
+    expression: &ast::ExprNode,
+    row: &HashMap<String, Option<String>>,
+    mut evaluate: impl FnMut(&ast::ExprNode) -> SessionResult<Option<String>>,
+) -> SessionResult<Option<String>> {
+    let ast::ExprKind::Like {
+        Expr,
+        Pattern,
+        Not,
+        Escape,
+        IsLike,
+        ..
+    } = &expression.Kind
+    else {
+        unreachable!("pattern expression checked by caller");
+    };
+    let Some((mut value, mut pattern)) = evaluate(Expr)?.zip(evaluate(Pattern)?) else {
+        return Ok(None);
+    };
+    for value in [&mut value, &mut pattern] {
+        if let Some(bytes) = binary_runtime_bytes(value)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            *value = text;
+        }
+    }
+    let collation = [Expr, Pattern].into_iter().find_map(|operand| {
+        let ast::ExprKind::Column(column) = &operand.Kind else {
+            return None;
+        };
+        super::query::relational_column_collation(column, row)
+    });
+    let matched = if let Some(collation) = collation {
+        if !IsLike {
+            value.make_ascii_lowercase();
+            pattern.make_ascii_lowercase();
+        }
+        let mut wildcard = astersql_util_collate::GetCollator(collation).Pattern();
+        wildcard.Compile(
+            &pattern,
+            Escape.as_bytes().first().copied().unwrap_or(b'\\'),
+        );
+        wildcard.DoMatch(&value)
+    } else {
+        relational_like_with_escape(&pattern, &value, Escape.chars().next().unwrap_or('\\'))
+    };
+    Ok(relational_boolean_value(Some(if *Not {
+        !matched
+    } else {
+        matched
+    })))
+}
+
 /// Evaluate one scalar expression against a decoded relational row.
 pub(super) fn relational_expression_value(
     expression: &ast::ExprNode,
@@ -2047,26 +2100,9 @@ pub(super) fn relational_expression_value(
                 matched
             })))
         }
-        ast::ExprKind::Like {
-            Expr,
-            Pattern,
-            Not,
-            Escape,
-            ..
-        } => {
-            let value = relational_expression_value(Expr, row)?;
-            let pattern = relational_expression_value(Pattern, row)?;
-            let Some((value, pattern)) = value.as_deref().zip(pattern.as_deref()) else {
-                return Ok(None);
-            };
-            let matched =
-                relational_like_with_escape(pattern, value, Escape.chars().next().unwrap_or('\\'));
-            Ok(relational_boolean_value(Some(if *Not {
-                !matched
-            } else {
-                matched
-            })))
-        }
+        ast::ExprKind::Like { .. } => mysql_relational_pattern_value(expression, row, |operand| {
+            relational_expression_value(operand, row)
+        }),
         ast::ExprKind::Case {
             Value,
             WhenClauses,

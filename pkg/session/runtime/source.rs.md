@@ -43,7 +43,9 @@
 
 JOIN 先执行左源。派生子查询的 LATERAL 仍只允许作为 CROSS/INNER 的右源；PG 函数右源可省略 LATERAL，并支持 CROSS/INNER 与 LEFT，逐左行把该行传作 `outer`。无关联函数可作为 RIGHT 的右源；其他普通 JOIN 先执行右源。`insert_select_join_columns` 从 NATURAL 公共列或 USING 列得到合并键，`merge_insert_select_rows` 对重复非限定列放置歧义 marker，随后移除 USING/NATURAL 合并列的歧义。
 
-简单且左右键类型一致的等值 ON 可构造右侧 `HashMap<String, Vec<usize>>`；否则对左右行做嵌套循环。ON 与 USING/NATURAL 条件全部通过 `insert_select_join_matches` 复核。LEFT/RIGHT 未匹配行由 `null_insert_select_row` 补 NULL；RIGHT JOIN 按右侧顺序缓存匹配结果。无 ORDER/LIMIT/DISTINCT/聚合/相关外层行等条件的 CROSS JOIN 可由 `visit_insert_select_source` 边访问边投影，以缩小峰值中间结果。
+简单且左右键类型一致的等值 ON 可构造右侧哈希表。MySQL 同排序规则的字符串键用排序权重作键，小数格式的数值通过 `MyDecimal::ToHashKey` 归并尾零位数不同的候选。ON 与 USING/NATURAL 条件全部通过 `insert_select_join_matches` 复核。LEFT/RIGHT 未匹配行由 `null_insert_select_row` 补 NULL；RIGHT JOIN 按右侧顺序缓存匹配结果。无 ORDER/LIMIT/DISTINCT/聚合/相关外层行等条件的 CROSS JOIN 可由 `visit_insert_select_source` 边访问边投影，以缩小峰值中间结果。
+
+LIKE 与 ILIKE 投影收集实际来源字段，单源投影可使用正式表达式构建器，多源投影可按限定列名从连接行取值。
 
 集合运算先取得第一分支列布局，后续分支必须同列数。UNION DISTINCT 用 `HashSet` 保留首个出现值；INTERSECT/EXCEPT ALL 用右侧行计数逐次消费；DISTINCT 变体另用集合去重。集合自身和外层 `SetOprStmt` 的 ORDER/LIMIT 在相应 AST 层分别执行。
 

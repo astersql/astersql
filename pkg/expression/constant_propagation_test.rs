@@ -120,6 +120,69 @@ fn non_equality_column_comparison_does_not_create_an_equivalence_class() {
 }
 
 #[test]
+fn test_try_to_replace_cond_commit_30bbec0() {
+    let ctx = exprstatic::NewExprContext(Vec::new());
+    for (charset, collation, propagates) in [
+        (charset::CharsetUTF8MB4, "utf8mb4_general_ci", false),
+        (charset::CharsetUTF8MB4, charset::CollationUTF8MB4, false),
+        (charset::CharsetBin, charset::CollationBin, true),
+        (
+            charset::CharsetUTF8MB4,
+            charset::CollationUTF8MB40900Bin,
+            true,
+        ),
+    ] {
+        let mut field_type = *types::NewFieldType(mysql::TypeVarchar);
+        field_type.SetCharset(charset.to_owned());
+        field_type.SetCollate(collation.to_owned());
+        let left = Column::new(field_type.clone(), 1, 1, 0);
+        let right = Column::new(field_type.clone(), 2, 2, 1);
+        let equality = binary(
+            &ctx,
+            ast::EQ,
+            Box::new(left.clone()),
+            Box::new(right.clone()),
+        );
+        for operator in [ast::Like, ast::Ilike] {
+            let pattern = |column: &Column| {
+                NewFunctionInternal(
+                    &ctx,
+                    operator,
+                    *types::NewFieldType(mysql::TypeLonglong),
+                    vec![
+                        Box::new(column.clone()),
+                        Box::new(Constant::with_type(
+                            types::NewStringDatum("a_".to_owned()),
+                            field_type.clone(),
+                        )),
+                        Box::new(Constant::with_type(
+                            types::NewIntDatum(i64::from(b'\\')),
+                            *types::NewFieldType(mysql::TypeLonglong),
+                        )),
+                    ],
+                )
+                .expect("LIKE predicate must be constructible")
+            };
+            let source = pattern(&left);
+            let derived = pattern(&right);
+            let result = PropagateConstantRef(&ctx, None, vec![equality.clone(), source.clone()]);
+            assert!(
+                result
+                    .iter()
+                    .any(|item| item.Equal(ctx.GetEvalCtx(), source.as_ref()))
+            );
+            assert_eq!(
+                result
+                    .iter()
+                    .any(|item| item.Equal(ctx.GetEvalCtx(), derived.as_ref())),
+                propagates,
+                "{operator} under {collation}",
+            );
+        }
+    }
+}
+
+#[test]
 fn outer_join_constant_evaluation_error_preserves_the_original_conditions() {
     let mut parameter = Constant::with_type(
         types::NewIntDatum(0),

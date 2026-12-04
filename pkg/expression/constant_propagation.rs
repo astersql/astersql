@@ -510,6 +510,23 @@ fn tryToReplaceCond(
     {
         return (false, true, condition);
     }
+    if matches!(function.FuncName.L.as_str(), ast::Like | ast::Ilike) {
+        // PAD SPACE equality ignores trailing spaces that pattern matching preserves.
+        // Equal numbers can also have different textual forms under binary collation.
+        let source_type = src.GetStaticType();
+        let target_type = target.GetStaticType();
+        let collation = source_type.GetCollate();
+        if source_type.EvalType() != types::ETString
+            || target_type.EvalType() != types::ETString
+            || collation != target_type.GetCollate()
+            || !matches!(
+                collation,
+                charset::CollationBin | charset::CollationUTF8MB40900Bin
+            )
+        {
+            return (false, true, condition);
+        }
+    }
     if null_aware
         && matches!(
             function.FuncName.L.as_str(),
@@ -1255,10 +1272,59 @@ pub fn DeriveNullSensitiveJoinConditionsRef(
     outer_schema: Schema,
     inner_schema: Schema,
 ) -> Vec<Box<dyn Expression>> {
+    derive_outer_join_conditions_ref(ctx, join, filter, outer_schema, inner_schema, true)
+}
+
+/// Derive LIKE and ILIKE join predicates for the inner side of ordinary outer joins.
+pub fn DeriveOuterJoinPatternConditionsRef(
+    ctx: &dyn exprctx::ExprContext,
+    mut join: Vec<Box<dyn Expression>>,
+    mut filter: Vec<Box<dyn Expression>>,
+    outer_schema: Schema,
+    inner_schema: Schema,
+) -> Vec<Box<dyn Expression>> {
+    fn contains_pattern(condition: &dyn Expression) -> bool {
+        condition.as_scalar_function().is_some_and(|function| {
+            matches!(function.FuncName.L.as_str(), ast::Like | ast::Ilike)
+                || function
+                    .GetArgs()
+                    .iter()
+                    .any(|arg| contains_pattern(arg.as_ref()))
+        })
+    }
+
+    filter.retain(|condition| contains_pattern(condition.as_ref()));
+    let mut has_pattern = !filter.is_empty();
+    join.retain(|condition| {
+        if contains_pattern(condition.as_ref()) {
+            has_pattern = true;
+            return true;
+        }
+        condition
+            .as_scalar_function()
+            .is_some_and(|function| function.FuncName.L == ast::EQ && IsColOpCol(function).2)
+    });
+    if !has_pattern {
+        return Vec::new();
+    }
+    derive_outer_join_conditions_ref(ctx, join, filter, outer_schema, inner_schema, false)
+        .into_iter()
+        .filter(|condition| contains_pattern(condition.as_ref()))
+        .collect()
+}
+
+fn derive_outer_join_conditions_ref(
+    ctx: &dyn exprctx::ExprContext,
+    join: Vec<Box<dyn Expression>>,
+    filter: Vec<Box<dyn Expression>>,
+    outer_schema: Schema,
+    inner_schema: Schema,
+    null_sensitive: bool,
+) -> Vec<Box<dyn Expression>> {
     let mut solver = newPropOuterJoinConstSolver();
     solver.outer_schema = outer_schema;
     solver.inner_schema = inner_schema;
-    solver.null_sensitive = true;
+    solver.null_sensitive = null_sensitive;
     solver.base.ctx = Some(Rc::new(BorrowedExprContext { inner: ctx }));
     solver.extractColumns(join, filter);
     if solver.base.columns.len() > unsafe { MaxPropagateColsCnt } {

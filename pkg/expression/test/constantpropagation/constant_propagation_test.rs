@@ -17,6 +17,93 @@ use crate::main_test::ensure_test_env;
 use astersql_testkit::mockstore::CreateMockStoreAndDomainWithoutSystemSchemasForTest;
 use astersql_testkit::{NewTestKit, Rows};
 
+#[test]
+fn TestLikeColumnPropagation() {
+    ensure_test_env();
+    let (store, _domain) = CreateMockStoreAndDomainWithoutSystemSchemasForTest();
+    let mut testkit = NewTestKit(store);
+    testkit.MustExec("use test", Vec::new());
+    let joins = ["o left join i", "i right join o", "o join i"];
+
+    for collation in [
+        "utf8mb4_general_ci",
+        "utf8mb4_bin",
+        "binary",
+        "utf8mb4_0900_bin",
+    ] {
+        let byte_exact = matches!(collation, "binary" | "utf8mb4_0900_bin");
+        let charset = if collation == "binary" {
+            "binary"
+        } else {
+            "utf8mb4"
+        };
+        testkit.MustExec("drop table if exists o, i", Vec::new());
+        for table in ["o", "i"] {
+            testkit.MustExec(
+                &format!("create table {table} (k varchar(10) not null) charset {charset} collate {collation}"),
+                Vec::new(),
+            );
+        }
+        testkit.MustExec("insert into o values ('a ')", Vec::new());
+        testkit.MustExec("insert into i values ('a')", Vec::new());
+        if byte_exact {
+            testkit.MustExec("insert into i values ('a ')", Vec::new());
+        }
+
+        for op in ["like", "ilike"] {
+            if !byte_exact {
+                testkit.MustQuery(
+                    &format!("select hex(o.k), hex(i.k), o.k {op} 'a_' from o left join i on o.k = i.k"),
+                    Vec::new(),
+                ).Check(Rows(&["6120 61 1"]));
+            }
+            for join in joins {
+                let select = format!("select hex(o.k), hex(i.k) from {join} on o.k = i.k");
+                let query = format!("{select} where o.k {op} 'a_'");
+                let expected_row = if byte_exact { "6120 6120" } else { "6120 61" };
+                let mut rows = testkit.MustQuery(&query, Vec::new());
+                rows.AddComment(&format!("{collation}: {query}"));
+                rows.Check(Rows(&[expected_row]));
+                let mut explain =
+                    testkit.MustQuery(&format!("explain format='brief' {query}"), Vec::new());
+                explain.AddComment(&format!("{collation}: {query}"));
+                let derived_predicate = format!("{op}(test.i.k");
+                if byte_exact {
+                    explain.CheckContain(&derived_predicate);
+                } else {
+                    explain.CheckNotContain(&derived_predicate);
+                    for predicate in [format!("o.k not {op} 'a'"), format!("'a ' {op} o.k")] {
+                        testkit
+                            .MustQuery(&format!("{select} where {predicate}"), Vec::new())
+                            .Check(Rows(&[expected_row]));
+                    }
+                }
+            }
+            if !byte_exact {
+                testkit.MustQuery(
+                    &format!("select hex(o.k), hex(i.k) from o left join i on o.k = i.k and o.k {op} 'a_'"),
+                    Vec::new(),
+                ).Check(Rows(&["6120 61"]));
+            }
+        }
+    }
+
+    // Equal numeric keys can have different string representations under binary collation.
+    testkit.MustExec("drop table o, i", Vec::new());
+    testkit.MustExec("create table o (k decimal(4,2) not null)", Vec::new());
+    testkit.MustExec("create table i (k decimal(4,1) not null)", Vec::new());
+    testkit.MustExec("insert into o values (1)", Vec::new());
+    testkit.MustExec("insert into i values (1)", Vec::new());
+    for op in ["like", "ilike"] {
+        testkit
+            .MustQuery(
+                &format!("select o.k, i.k from o left join i on o.k = i.k where o.k {op} '1.__'"),
+                Vec::new(),
+            )
+            .Check(Rows(&["1.00 1.0"]));
+    }
+}
+
 /// Go `TestConstantPropagation` 的真实 SQL/计划回归。
 #[test]
 fn test_constant_propagation() {

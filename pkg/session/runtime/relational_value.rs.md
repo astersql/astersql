@@ -54,6 +54,8 @@
 
 ## 执行流程
 
+MySQL 关系行的 LIKE 与 ILIKE 从限定列的标记取得排序规则，并调用对应通配符匹配器。ILIKE 匹配前折叠 ASCII 大小写。模式匹配保留输入的尾随空格。
+
 ### 普通关系 SELECT
 
 1. `pkg/session/runtime/query.rs` 扫描并解码出 `Vec<RelationalRow>`；其中每个元素包含行标识与字符串化列映射。

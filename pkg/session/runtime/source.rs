@@ -1242,13 +1242,58 @@ impl ConcreteSession {
                 #[derive(Hash, PartialEq, Eq)]
                 enum JoinKey {
                     Text(String),
+                    Collated(Vec<u8>),
                     Numeric(u64),
+                    Decimal(Vec<u8>),
                 }
+                let shared_collator = left.rows.first().and_then(|left| {
+                    let collation = super::query::relational_column_collation(left_key, left)?;
+                    let right = right.rows.first()?;
+                    (self.sql_dialect() == ast::SqlDialect::MySQL
+                        && super::query::relational_column_collation(right_key, right)
+                            == Some(collation))
+                    .then(|| astersql_util_collate::GetCollator(collation))
+                });
+                let decimal_key = |value: &str| {
+                    let mut decimal = astersql_expression::types::MyDecimal::default();
+                    decimal.FromString(value.as_bytes()).ok()?;
+                    decimal.ToHashKey().ok()
+                };
+                let mut has_fractional_spelling = false;
+                let decimal_keys = !mixed_numeric_keys
+                    && self.sql_dialect() == ast::SqlDialect::MySQL
+                    && shared_collator.is_none()
+                    && [(left_key, &left.rows), (right_key, &right.rows)]
+                        .into_iter()
+                        .all(|(column, rows)| {
+                            let name = if column.Table.L.is_empty() {
+                                column.Name.L.clone()
+                            } else {
+                                format!("{}.{}", column.Table.L, column.Name.L)
+                            };
+                            rows.iter().all(|row| {
+                                !row.contains_key(&relational_string_column_marker(&name))
+                                    && row.get(&name).and_then(Option::as_deref).is_none_or(
+                                        |value| {
+                                            has_fractional_spelling |= value.contains('.');
+                                            decimal_key(value).is_some()
+                                        },
+                                    )
+                            })
+                        })
+                    && has_fractional_spelling;
                 let key = |value: String| {
-                    if mixed_numeric_keys {
+                    if let Some(collator) = shared_collator.as_ref() {
+                        let bytes = binary_runtime_bytes(&value);
+                        JoinKey::Collated(
+                            collator.KeyBytes(bytes.as_deref().unwrap_or_else(|| value.as_bytes())),
+                        )
+                    } else if mixed_numeric_keys {
                         let number = relational_numeric_prefix(&value).unwrap_or(0.0);
                         // SQL equality identifies positive and negative zero.
                         JoinKey::Numeric(if number == 0.0 { 0 } else { number.to_bits() })
+                    } else if decimal_keys {
+                        decimal_key(&value).map_or(JoinKey::Text(value), JoinKey::Decimal)
                     } else {
                         JoinKey::Text(value)
                     }
@@ -2162,7 +2207,8 @@ impl ConcreteSession {
                 .iter()
                 .filter_map(|field| field.Expr.as_ref())
                 .any(|expr| {
-                    matches!(&expr.Kind, ast::ExprKind::Function { FnName, Schema, .. }
+                    matches!(expr.Kind, ast::ExprKind::Like { .. })
+                    || matches!(&expr.Kind, ast::ExprKind::Function { FnName, Schema, .. }
                     if Schema.L.is_empty() && matches!(FnName.L.as_str(), "coalesce" | "nullif" | "ifnull" | "date_format" | "json_extract" | "soundex" | "tidb_version")) || matches!(&expr.Kind, ast::ExprKind::Binary { Op, .. } if matches!(Op.as_str(), "/" | "div" | "DIV"))
                 }) {
             self.relational_select_source_fields(select)?

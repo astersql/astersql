@@ -27,6 +27,7 @@
 - `PropagateConstantForJoin` / `PropagateConstantForJoinRef`：带两侧 schema 和 `keep_join_key` 的 inner-join 入口。
 - `PropConstForOuterJoin`：outer join/anti semi join 的入口，返回分别处理后的 join 与 filter 条件。
 - `DeriveNullSensitiveJoinConditionsRef`：供谓词下推借用会话上下文，执行同一列等价阶段，返回新增的 ON 条件。
+- `DeriveOuterJoinPatternConditionsRef`：为普通左、右外连接复用列等价阶段，返回新增的 LIKE 或 ILIKE 条件。
 - `PropagateConstantSolver`：与 Go 接口对齐的 trait；当前本文件的实际调用直接使用 `PropConstSolver` 的同名固有方法。
 - `cloneJoinKeys` / `isJoinKey`：识别并克隆两侧 schema 各取一列的 EQ 条件。
 
@@ -59,6 +60,7 @@ outer-join 路径由 `PropConstForOuterJoin` 配置两侧 schema 后进入 `Prop
 
 - `pkg/expression/lib.rs` 装载本文件并再导出借用型入口。
 - `pkg/planner/core/operator/logicalop/logical_join.rs::PredicatePushDown` 为三个 NULL 敏感半连接调用 `DeriveNullSensitiveJoinConditionsRef`。跨侧等式留作 ON 条件，只引用 inner 的派生谓词交给右子节点处理。
+- 同一入口为普通左、右外连接调用 `DeriveOuterJoinPatternConditionsRef`，把仅引用非保留侧的派生模式谓词下推到该侧子节点。
 - `pkg/planner/core/operator/logicalop/logical_datasource.rs::InstallPredicateSimplificationPassthrough` 在普通谓词简化时调用 `PropagateConstantRef`，在 join 谓词简化时读取 `TiDBOptAlwaysKeepJoinKey` 后调用 `PropagateConstantForJoinRef`。
 - `pkg/planner/cascades/old/transformation_rules.rs::PropagateConstant` 同样委托给 `astersql_expression::PropagateConstantRef`。
 
@@ -73,6 +75,7 @@ RustCodeGraph 将目标文件标为被 `pkg/expression/constant_propagation_test
 - 同一列对应冲突常量、常量比较失败，或 plan-cache 相关 NULL 常量会触发矛盾处理；若可能覆盖可变参数，`SetSkipPlanCache` 记录原因。
 - hybrid 类型在普通传播中被跳过；outer join 只专门转换 ENUM 的整数、字符串、ENUM/SET Datum，其余种类或解析失败均不传播。
 - 列替换要求静态类型相同，并逐层检查目标列与所在表达式的 collation。字符串 IN 不执行“等价列命中即 true”的改写。
+- LIKE 和 ILIKE 的等价列替换要求两列均为字符串求值类型，且共享 `binary` 或 `utf8mb4_0900_bin` 排序规则。PAD SPACE 排序规则可将尾随空格不同的字符串判为相等，数值等式也可能对应不同的小数文本。两种情况均保留原模式谓词，嵌套在 NOT 中或列处于模式参数时同样适用。
 - `unFoldableFunctions`、`IsNull`，以及 null-aware 模式下的 IFNULL、IF、CASE、NullEQ 会使整棵候选子树放弃替换，防止不确定性、副作用或 NULL 语义改变。
 - outer join 只从 preserved 侧提取常量；filter 中混合 outer/inner 列的谓词不会派生。NULL 敏感连接的等价传播仅使用已确定非空的普通等式，因此不会为可空的 inner 键生成 `IS NOT NULL`。
 - `NewFunctionInternal`、CNF/DNF 组合失败时保留原条件或回退为 false 常量；这些路径是保守回退，不对外返回 `Result`。
@@ -90,6 +93,8 @@ RustCodeGraph 将目标文件标为被 `pkg/expression/constant_propagation_test
 Rust 保留了 Go 的 `basePropConstSolver`、普通与 outer-join solver、两阶段传播、DNF 分支处理、join-key 保留、100 列上限、过滤回调、plan-cache 标记和 outer-join NULL 安全限制；主要函数可以按同名符号逐一映射。
 
 Go `a1d6054838ad27f1a1c8d3b69969f82c2f79d170` 将 NULL 敏感连接的限制应用到每个等式。Rust 使用同样的普通等式、IN operand 和输入 schema 非空判断，并通过借用入口将列等价阶段接入半连接谓词下推。
+
+Go `30bbec0df7eae36ce1e97984d3685528ad054dbb` 对 LIKE 和 ILIKE 增加字节精确的排序规则限制。Rust 在共享的 `tryToReplaceCond` 中检查该限制，并将普通外连接的模式谓词接入同一个列等价阶段。
 
 实现层差异包括：Go 使用 `disjointset.SimpleIntSet`，Rust 在文件内实现 `SimpleIntSet`；Go 的两个 solver 由 `sync.Pool` 复用，Rust 每次构造局部值并用 `Clear` 收尾；Go 超限时写背景 warning 日志，Rust 当前只原样返回；Rust 增加拥有型与借用型上下文适配器，以满足 trait object 生命周期并保持 `WithConstantPropagateCheck` 语义。Go 接口通过动态接口值使用，Rust 虽声明 `PropagateConstantSolver` trait，当前核心路径使用具体类型的固有方法。
 

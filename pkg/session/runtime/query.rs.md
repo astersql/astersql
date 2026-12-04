@@ -23,6 +23,7 @@ MySQL 完整关系查询中的 `>>` 支持作为聚合实参。关系求值保�
 - `InsertSelectRows`（第 62 行）：保存有序输出列和按名取值的行，供派生表、集合操作、子查询和 `INSERT ... SELECT` 共享。
 - `RelationalLimitWindow { offset, count }`、`relational_limit_window`、`execute_relational_limit`（第 655、661、694 行）：解析字面量 LIMIT/OFFSET，并通过 `astersql_executor::select::ExecuteLimitValues` 使用规范 Limit 执行逻辑。
 - 四类隐藏 marker（第 67、140-142 行）：以 NUL 前缀在行映射中标记字符串、歧义列、FLOAT32 和 VECTOR 类型。对应构造器及 `relational_expression_is_string` 让字符串比较、聚合和类型兼容不依赖额外行结构。
+- `relational_column_collation` 读取限定列名对应的排序规则。MySQL 同排序规则的字符串列等式按该规则比较字节，与等值连接哈希候选使用的权重一致。
 - AST 检测/收集器（第 265-653 行）：`relational_expression_has_aggregate`、`*_has_subquery`、`*_has_window`、`*_has_tidb_row_checksum`、`*_has_json_temporal` 递归识别表达式能力；`collect_join_using_column_names` 和 `collect_expression_column_names` 为元数据消歧、索引使用统计收集列名。
 - `relational_query_expression_value`（第 910 行）：普通表达式的核心递归解释器；会读取或写入会话变量，并在子查询、聚合和警告场景访问 `ConcreteSession.state`。
 - `filter_relational_query_rows`（第 1540 行）：无聚合/子查询时走表感知的快速表达式求值，否则走上述通用解释器；只有 SQL 真值严格为 `Some(true)` 的行被保留。

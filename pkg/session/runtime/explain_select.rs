@@ -39,6 +39,25 @@ fn in_subquery_uses_null_sensitive_join(predicate: &ast::ExprNode, under_or: boo
     }
 }
 
+fn has_join_pattern(predicate: &ast::ExprNode) -> bool {
+    struct PatternVisitor(bool);
+
+    impl ast::ExprNodeVisitor for PatternVisitor {
+        fn Enter(&mut self, node: &ast::ExprNode) -> (ast::ExprNode, bool) {
+            self.0 |= matches!(node.Kind, ast::ExprKind::Like { .. });
+            (node.clone(), self.0)
+        }
+
+        fn Leave(&mut self, node: &ast::ExprNode) -> (ast::ExprNode, bool) {
+            (node.clone(), true)
+        }
+    }
+
+    let mut visitor = PatternVisitor(false);
+    let _ = predicate.Accept(&mut visitor);
+    visitor.0
+}
+
 fn extract_partition_value(unit: &str, value: &str, fsp: usize) -> Option<i64> {
     let value = value.trim_matches('\'');
     let (date, time) = value.split_once(' ').map_or_else(
@@ -5710,6 +5729,16 @@ impl ConcreteSession {
         let refs_node = ast::ResultSetNode::Join(Box::new(from.TableRefs.clone()));
         let mut sources = Vec::new();
         collect_physical_table_sources(&refs_node, &mut sources);
+        // The compact join renderer cannot see pattern predicates derived by
+        // the optimizer on the other side of an equality join.
+        if format.eq_ignore_ascii_case("brief")
+            && self.sql_dialect() == ast::SqlDialect::MySQL
+            && sources.len() == 2
+            && (statement.Where.as_ref().is_some_and(has_join_pattern)
+                || from.TableRefs.On.as_ref().is_some_and(has_join_pattern))
+        {
+            return self.explain_optimized_relational_select(statement_sql);
+        }
         // Outer-join elimination and outer-to-semi/anti-semi conversion are
         // logical optimizer rules.  The compatibility renderer below only
         // reconstructs a binary join from its syntax and therefore cannot

@@ -500,10 +500,16 @@ impl LogicalJoin {
                 expression::exprctx::CtxWithTruncateResult::Original(context.GetExprCtx());
             predicates = expression::ExtractFiltersFromDNFs(&mut build_context, predicates);
         }
-        let derived_join_conditions = if matches!(
+        let null_sensitive = matches!(
             self.JoinType,
             JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin | JoinType::AntiSemiJoin
-        ) && let Some(context) = self.SCtx()
+        );
+        let derived_join_conditions = if (null_sensitive
+            || matches!(
+                self.JoinType,
+                JoinType::LeftOuterJoin | JoinType::RightOuterJoin
+            ))
+            && let Some(context) = self.SCtx()
         {
             let join_conditions = self
                 .EqualConditions
@@ -513,13 +519,28 @@ impl LogicalJoin {
                 .chain(&self.OtherConditions)
                 .cloned()
                 .collect();
-            expression::DeriveNullSensitiveJoinConditionsRef(
-                context.GetExprCtx(),
-                join_conditions,
-                predicates.clone(),
-                left_schema.Clone(),
-                right_schema.Clone(),
-            )
+            if null_sensitive {
+                expression::DeriveNullSensitiveJoinConditionsRef(
+                    context.GetExprCtx(),
+                    join_conditions,
+                    predicates.clone(),
+                    left_schema.Clone(),
+                    right_schema.Clone(),
+                )
+            } else {
+                let (outer, inner) = if self.JoinType == JoinType::RightOuterJoin {
+                    (&right_schema, &left_schema)
+                } else {
+                    (&left_schema, &right_schema)
+                };
+                expression::DeriveOuterJoinPatternConditionsRef(
+                    context.GetExprCtx(),
+                    join_conditions,
+                    predicates.clone(),
+                    outer.Clone(),
+                    inner.Clone(),
+                )
+            }
         } else {
             Vec::new()
         };
@@ -643,8 +664,8 @@ impl LogicalJoin {
         let (left_not_null, right_not_null) = self.derive_inner_join_not_null_conditions()?;
         left_push.extend(left_not_null);
         right_push.extend(right_not_null);
-        // Cross-child equalities are still ON conditions. Right-only derived
-        // predicates can restrict the inner input without filtering outer rows.
+        // Cross-child equalities stay in ON. Only predicates on the inner side
+        // can restrict its input without filtering preserved rows.
         let derived_join_conditions = derived_join_conditions
             .into_iter()
             .filter(|condition| {
@@ -652,14 +673,18 @@ impl LogicalJoin {
                     && !expression::IsMutableEffectsExpr(condition.as_ref())
             })
             .collect();
-        let (derived_equal, _, derived_right, derived_other) =
+        let (derived_equal, derived_left, derived_right, derived_other) =
             self.ExtractOnCondition(derived_join_conditions);
         if !derived_equal.is_empty() {
             self.EqualConditions.extend(derived_equal);
             self.EqualConditions =
                 expression::RemoveDupExprs(std::mem::take(&mut self.EqualConditions));
         }
-        right_push.extend(derived_right);
+        if self.JoinType == JoinType::RightOuterJoin {
+            left_push.extend(derived_left);
+        } else {
+            right_push.extend(derived_right);
+        }
         right_push.extend(
             derived_other
                 .into_iter()

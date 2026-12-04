@@ -767,7 +767,8 @@ mod expression_builtin_cast_vec {
 /// 向量化过滤器与规划器桥接 API。
 pub use chunk_executor_kernel::VectorizedFilter;
 pub use constant_propagation_kernel::{
-    DeriveNullSensitiveJoinConditionsRef, PropagateConstantForJoinRef, PropagateConstantRef,
+    DeriveNullSensitiveJoinConditionsRef, DeriveOuterJoinPatternConditionsRef,
+    PropagateConstantForJoinRef, PropagateConstantRef,
 };
 pub use planner_bridge_kernel::{
     BuildFTSToILikeExpression, BuildFTSToILikeExpressionFromBuiltin,
