@@ -26,9 +26,10 @@
 - `GCSBackendOptions::apply`、`AzblobBackendOptions::apply`：分别处理凭证文件，以及 Azure 客户密钥的环境变量回退、Base64 和 SHA-256 派生。
 - `FormatBackendURL`/`format_backend_url`：按后端反向构造 URL，并通过 `url::Url::set_path` 编码空格等 path 字符。
 
-- `InvalidURLPlaceholder`：无法安全解析时固定返回 `(invalid storage URL)`。
+- `InvalidURLPlaceholder`：无法安全解析时固定返回 `(invalid URL)`。
 - `RedactURL(&str) -> String`：无 `://` 且无 `?` 的字符串原样保留；authority 百分号转义非法或 URL 解析失败时返回占位符；移除 userinfo，已知存储 scheme 委托 AST query 脱敏，未知 scheme 丢弃全部 query。
-- `BackendOptions::Redacted()`：克隆后将非空 S3 AK/SK/token、Azure account key/SAS/encryption key 替换为 `xxxxxx`，并对 S3/GCS/Azure endpoint 调用 `RedactURL`；空字段仍为空且不修改原对象。
+- `BackendOptions::Redacted()` 从原选项生成日志副本，将非空 S3 AK/SK/token/SSE-KMS context 和 Azure account key/SAS/encryption key 替换为 `xxxxxx`，并通过 `redact_endpoint` 处理 S3、GCS 和 Azure 的 endpoint。
+- `redact_endpoint` 保留空值，要求非空端点可解析且同时有 scheme 和 host。符合条件的端点交给 `RedactURL` 移除 userinfo 和 fragment，并按 scheme 处理 query。其余端点返回 `InvalidURLPlaceholder`。
 
 ## 执行流程
 
@@ -91,6 +92,8 @@ RustCodeGraph 对 `pkg/objstore/parse.rs` 报告 53 个符号，并指出 6 个�
 - `IsS3Like` 当前只认可 `s3` 和 `oss`，不包含虽走同一解析分支的 `ks3`；调用方若需要“所有 S3 兼容 scheme”，必须先确认是否应改变该兼容契约。
 
 脱敏是明确的输出边界，不会清空真实后端配置；已知 scheme 的 query 掩码集合由 AST 决定，未知 scheme 才丢弃全部 query。`Redacted` 只处理源码列出的字段和 endpoint，不递归过滤任意字符串或外部凭据文件内容，也不保证错误链中原始 provider 消息安全。纯路径原样返回，因此不要把它当成任意文本秘密扫描器。
+
+端点日志的 scheme 和 host 要求对应 Go 提交 `1d19049f6e3`。本地路径、缺少 scheme 或 host 的引用、非法端口和格式错误的转义都会在端点日志副本中显示为固定占位符。作为存储地址传入 `RedactURL` 的本地路径仍按存储地址规则处理。
 
 ## 并发与资源生命周期
 

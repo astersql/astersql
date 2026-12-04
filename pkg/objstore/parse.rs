@@ -58,10 +58,24 @@ impl BackendOptions {
         options.azblob.account_key = mask_if_set(&options.azblob.account_key);
         options.azblob.sas_token = mask_if_set(&options.azblob.sas_token);
         options.azblob.encryption_key = mask_if_set(&options.azblob.encryption_key);
-        options.s3.endpoint = RedactURL(&options.s3.endpoint);
-        options.gcs.endpoint = RedactURL(&options.gcs.endpoint);
-        options.azblob.endpoint = RedactURL(&options.azblob.endpoint);
+        options.s3.endpoint = redact_endpoint(&options.s3.endpoint);
+        options.gcs.endpoint = redact_endpoint(&options.gcs.endpoint);
+        options.azblob.endpoint = redact_endpoint(&options.azblob.endpoint);
         options
+    }
+}
+
+fn redact_endpoint(endpoint: &str) -> String {
+    if endpoint.is_empty() {
+        return String::new();
+    }
+    // RedactURL can return local paths verbatim. Endpoints require a scheme and host.
+    if parser_ast::misc::StorageUrl::parse(endpoint).is_some_and(|url| {
+        !url.scheme().is_empty() && url.host().is_some_and(|host| !host.is_empty())
+    }) {
+        RedactURL(endpoint)
+    } else {
+        InvalidURLPlaceholder.to_owned()
     }
 }
 

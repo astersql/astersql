@@ -21,11 +21,12 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use astersql_objstore::parse::{self, BackendOptions};
+
 use crate::config::flagStorage;
 use crate::stubs::{
-    BackendOptions, Error, ExternalStorage, FlagSet, NewStorage, ParseBackend, ReaderOption,
-    Result, StorageOptions, WalkOption, color_cyan, color_green, color_hi_red, color_red,
-    color_yellow,
+    Error, ExternalStorage, FlagSet, NewStorage, ParseBackend, ReaderOption, Result,
+    StorageOptions, WalkOption, color_cyan, color_green, color_hi_red, color_red, color_yellow,
 };
 
 /// 主测试对象文件名。
@@ -321,8 +322,13 @@ impl TestContext {
 
 /// 注册 test-storage 子命令 flag。
 pub fn DefineFlagsForTestStorageConfig(flags: &mut FlagSet) {
-    // 执行语句，推进流程。
-    crate::stubs::DefineBackendFlags(flags);
+    flags.String("s3.endpoint", "", "Endpoint URL for S3-compatible storage.");
+    flags.String("gcs.endpoint", "", "Endpoint URL for Google Cloud Storage.");
+    flags.String(
+        "azblob.endpoint",
+        "",
+        "Endpoint URL for Azure Blob Storage.",
+    );
     // 必填 storage URI flag。
     flags.StringP(flagStorage, "s", "", "The external storage URI to test.");
     // 成功清理开关，默认 true。
@@ -342,8 +348,15 @@ pub fn DefineFlagsForTestStorageConfig(flags: &mut FlagSet) {
 impl TestStorageConfig {
     /// 从 FlagSet 解析 URI/cleanup/pause/size；空 URI 报错。
     pub fn ParseFromFlags(&mut self, flags: &FlagSet) -> Result<()> {
-        // 执行语句，推进流程。
-        self.BackendOptions.ParseFromFlags(flags)?;
+        for (name, endpoint) in [
+            ("s3.endpoint", &mut self.BackendOptions.s3.endpoint),
+            ("gcs.endpoint", &mut self.BackendOptions.gcs.endpoint),
+            ("azblob.endpoint", &mut self.BackendOptions.azblob.endpoint),
+        ] {
+            if flags.Lookup(name).is_some() {
+                *endpoint = flags.GetString(name)?;
+            }
+        }
         // 赋值更新状态。
         self.StorageURI = flags.GetString(flagStorage)?;
         // 赋值更新状态。
@@ -373,8 +386,9 @@ impl TestStorageConfig {
 pub fn RunTestStorage(cfg: TestStorageConfig) -> Result<()> {
     // 输出：供人工观察步骤或报告。
     eprintln!(
-        "Starting external storage test storage={}",
-        astersql_objstore::parse::RedactURL(&cfg.StorageURI)
+        "Starting external storage test storage={} options={:?}",
+        parse::RedactURL(&cfg.StorageURI),
+        cfg.BackendOptions.Redacted(),
     );
 
     // 绑定 `report`，供后续步骤使用。
@@ -387,10 +401,19 @@ pub fn RunTestStorage(cfg: TestStorageConfig) -> Result<()> {
         ..Default::default()
     };
 
-    // 解析 URI；与 Go objstore.ParseBackend 对齐。
-    let backend = ParseBackend(&cfg.StorageURI, &cfg.BackendOptions)
-        // 执行语句，推进流程。
+    // The probe's storage adapter parses only the URI. Check configured S3 endpoints
+    // with the object-store parser before opening storage.
+    let backend = ParseBackend(&cfg.StorageURI, &Default::default())
         .map_err(|err| Error::Annotate(err.msg, "failed to parse storage backend"))?;
+    if !cfg.BackendOptions.s3.endpoint.is_empty()
+        && matches!(
+            backend.Scheme.to_ascii_lowercase().as_str(),
+            "s3" | "ks3" | "oss"
+        )
+    {
+        parse::ParseBackend(&cfg.StorageURI, Some(&cfg.BackendOptions))
+            .map_err(|err| Error::Annotate(err.to_string(), "failed to parse storage backend"))?;
+    }
     // 绑定 `store`，供后续步骤使用。
     let store = NewStorage(
         &backend,

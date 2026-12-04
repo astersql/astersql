@@ -712,6 +712,44 @@ fn test_backend_options_redacted() {
         BackendOptions::default().Redacted(),
         BackendOptions::default()
     );
+
+    for (endpoint, expected) in [
+        ("", ""),
+        ("https://host:9000/path", "https://host:9000/path"),
+        (
+            "http://FAKE_USER:FAKE_PASS@host:9000/path?sig=FAKE_TOKEN#FAKE_FRAGMENT",
+            "http://host:9000/path",
+        ),
+        ("FAKE_USER:FAKE_PASS@host:9000", InvalidURLPlaceholder),
+        ("//FAKE_USER:FAKE_PASS@host:9000", InvalidURLPlaceholder),
+        ("https:FAKE_USER:FAKE_PASS@host:9000", InvalidURLPlaceholder),
+        (
+            "https:///FAKE_USER:FAKE_PASS@host:9000",
+            InvalidURLPlaceholder,
+        ),
+        (
+            "https://FAKE_USER:FAKE_PASS@host:port",
+            InvalidURLPlaceholder,
+        ),
+        ("https://FAKE_USER:FAKE_PASS@host%zz", InvalidURLPlaceholder),
+        ("/local/path#FAKE_FRAGMENT", InvalidURLPlaceholder),
+    ] {
+        let mut options = BackendOptions::default();
+        options.s3.endpoint = endpoint.into();
+        options.gcs.endpoint = endpoint.into();
+        options.azblob.endpoint = endpoint.into();
+        let original = options.clone();
+
+        let redacted = options.Redacted();
+
+        assert_eq!(redacted.s3.endpoint, expected, "S3 endpoint {endpoint:?}");
+        assert_eq!(redacted.gcs.endpoint, expected, "GCS endpoint {endpoint:?}");
+        assert_eq!(
+            redacted.azblob.endpoint, expected,
+            "Azure endpoint {endpoint:?}"
+        );
+        assert_eq!(options, original);
+    }
 }
 
 #[test]

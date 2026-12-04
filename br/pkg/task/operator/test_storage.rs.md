@@ -27,8 +27,8 @@
 
 ## 执行流程
 
-1. `newTestStorageCommand` 创建无位置参数的 `test-storage` 命令，`DefineFlagsForTestStorageConfig` 注册参数；执行时先由 `ParseFromFlags` 校验配置。
-2. `RunTestStorage` 建立带开始时间的 `TestReport`，用 `ParseBackend` 解析 URI，再以 `StorageOptions { SendCredentials: true, .. }` 调用 `NewStorage`。后端创建成功后，以 `store.URI()` 覆盖报告中的 URI。
+1. `newTestStorageCommand` 创建无位置参数的 `test-storage` 命令。`DefineFlagsForTestStorageConfig` 注册 URI、探测控制参数和 `s3.endpoint`、`gcs.endpoint`、`azblob.endpoint`，`ParseFromFlags` 将端点读入对象存储选项。
+2. `RunTestStorage` 先向 stderr 输出脱敏后的 URI 和选项。配置了 S3 兼容端点时，对应的存储 URI 先经对象存储解析校验，再进入现有存储适配层。`NewStorage` 收到 `StorageOptions { SendCredentials: true, .. }`，后端创建成功后，以 `store.URI()` 覆盖报告中的 URI。
 3. 按 `TestDataSize` 分配缓冲区，`fill_random` 用系统随机源执行 `read_exact`；随机源打开或读取失败会在任何存储步骤前直接返回。
 4. 固定步骤链为：`WriteFile(file1)` → 验证存在 → `ReadFile` 校验长度与逐字节内容 → `Open` 校验文件大小并流式读完 → `[100, 200)` 范围读并逐字节校验 → `Create(file2)` 以 64 KiB 分块写入并关闭 writer → 重命名为 `renamed` 并核对旧/新键 → 根目录 Walk → 写入两个子目录对象并 Walk → 创建十个对象、以 `ListCount=3` Walk 并检查数量与唯一性 → 删除 `file1` → 批删 `renamed` → 再确认 `file1` 不存在。
 5. 每一步自行计时、构造一个 `TestResult`，最终调用 `TestContext::AddResult`；某一步失败通常不会阻止后续步骤，因此后续失败可能是前序失败的连锁结果。
@@ -46,7 +46,7 @@
 
 上游调用链为 `br/cmd/br/operator.rs::newTestStorageCommand` → `TestStorageConfig::ParseFromFlags` → `RunTestStorage`。模块入口 [`lib.rs`](./lib.rs) 将这些公开符号再导出到 operator crate 根。RustCodeGraph 的文件关系显示本文件还被 [`parity_test.rs`](./parity_test.rs) 和 [`test_storage_test.rs`](./test_storage_test.rs) 使用。
 
-下游主要来自 [`stubs.rs`](./stubs.rs)：`BackendOptions`/`FlagSet` 承担配置，`ParseBackend`/`NewStorage` 创建存储，`ExternalStorage` 及其 reader/writer 抽象提供 I/O，`ReaderOption` 与 `WalkOption` 描述范围读取和遍历参数，`Error`/`Result` 统一错误传递。Cargo 清单声明本 crate 直接依赖 `astersql-objstore`，但该文件通过本 crate 的 `stubs` 适配层使用存储能力；同时依赖标准库的 `Arc`、`Read`/`Write`、`Path` 与时间类型。
+`astersql-objstore` 提供类型化的 `BackendOptions`、日志脱敏和 S3 兼容端点的解析校验。[`stubs.rs`](./stubs.rs) 提供 `FlagSet`、`ParseBackend`/`NewStorage` 存储适配、`ExternalStorage` I/O 抽象和 `Error`/`Result` 错误传递。文件还依赖标准库的 `Arc`、`Read`/`Write`、`Path` 和时间类型。
 
 RustCodeGraph 对 `RunTestStorage` 的被调边确认了全部私有测试步骤、`fill_random`、`TestReport::Print` 和打印辅助函数；对 `testWriteFile` 等步骤的被调边确认它们统一实例化 `TestResult` 并汇入 `TestContext::AddResult`。由于 Go/Rust 同名符号并存，按名称查询 callers 会产生歧义，CLI 上游关系以模块导入和 `operator.rs` 源码交叉核验。
 
@@ -88,4 +88,4 @@ reader 在 `testOpen`/`testOpenWithRange` 的正常和大部分错误分支显�
 
 ## cb395494e6 增量对齐
 
-来源 cb395494e6 test_storage.go 的启动日志：RunTestStorage 在写 stderr 前调用 astersql_objstore::parse::RedactURL。当前 Rust 启动日志不输出 BackendOptions，因此无需增加选项日志；后端解析、探测顺序与报告语义保持。
+来源 `cb395494e6` 的启动日志通过 `RedactURL` 脱敏存储 URI。`1d19049f6e3` 的 `malformed endpoints` 场景由 `BackendOptions::Redacted` 生成并记录选项副本，S3、GCS 和 Azure 的无效端点各显示一次固定占位符。配置中的原始值供解析校验使用，遇到无效 S3 端点时在打开存储前返回 `failed to parse storage backend`。
