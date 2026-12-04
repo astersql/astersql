@@ -855,6 +855,86 @@ fn TestSkylinePruningWithMissingIndexStats() {
 }
 
 #[test]
+#[allow(non_snake_case)]
+fn TestIssue72561() {
+    let mut tk = new_testkit();
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec("set @@tidb_analyze_version=2", Vec::new());
+    tk.MustExec("set @@global.tidb_enable_auto_analyze='OFF'", Vec::new());
+    let payload = "x".repeat(200);
+    let in_values = (0..900).map(|value| value.to_string()).collect::<Vec<_>>();
+
+    for compound in [false, true] {
+        tk.MustExec("drop table if exists t", Vec::new());
+        let extra = if compound {
+            ", b int, index idx_b(b)"
+        } else {
+            ""
+        };
+        tk.MustExec(
+            &format!("create table t(id bigint primary key, a int, payload varchar(200){extra})"),
+            Vec::new(),
+        );
+        for start in [1, 901] {
+            let values = (start..start + 900)
+                .map(|id| {
+                    let b = if compound { ",1" } else { "" };
+                    format!("({id},{},'{payload}'{b})", id % 900)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            tk.MustExec(&format!("insert into t values {values}"), Vec::new());
+        }
+        let (columns, index, index_columns, predicate) = if compound {
+            ("id, b", "idx_ab", "a, b", "b = 1 and ")
+        } else {
+            ("id", "idx_a", "a", "")
+        };
+        tk.MustExec(&format!("analyze table t columns {columns}"), Vec::new());
+        tk.MustExec(
+            &format!("create index {index} on t({index_columns})"),
+            Vec::new(),
+        );
+
+        let query = |condition: &str| {
+            format!("select sum(length(payload)) from t where {predicate}{condition}")
+        };
+        let broad = query(&format!("a in ({})", in_values.join(",")));
+        let assert_plan_contains = |tk: &TestKit, sql: &str, expected: &str| {
+            // VERBOSE sends aggregates through the physical optimizer and exposes the scan.
+            let rows = tk
+                .MustQuery(&format!("explain format='verbose' {sql}"), Vec::new())
+                .Rows();
+            assert!(
+                rows.iter().flatten().any(|cell| cell.contains(expected)),
+                "expected {expected}: {rows:?}"
+            );
+        };
+        let index_name = format!("index:{index}(");
+        for prefer_range in [0, 1] {
+            tk.MustExec(
+                &format!("set @@tidb_opt_prefer_range_scan={prefer_range}"),
+                Vec::new(),
+            );
+            assert_plan_contains(&tk, &broad, "TableFullScan");
+            assert_plan_contains(&tk, &query("a = 5"), &index_name);
+        }
+        if !compound {
+            let narrower = query(&format!("a in ({})", in_values[..300].join(",")));
+            assert_plan_contains(&tk, &narrower, &index_name);
+            tk.MustExec("set @@tidb_opt_range_max_count=100", Vec::new());
+            assert_eq!(
+                tk.MustQuery("select @@tidb_opt_range_max_count", Vec::new())
+                    .Rows(),
+                vec![vec!["100".to_owned()]],
+            );
+            assert_plan_contains(&tk, &narrower, "TableFullScan");
+            tk.MustExec("set @@tidb_opt_range_max_count=default", Vec::new());
+        }
+    }
+}
+
+#[test]
 fn test_partial_index_with_plan_cache() {
     // Each planner mode owns an isolated store and domain, so their expensive setup can overlap.
     std::thread::scope(|scope| {

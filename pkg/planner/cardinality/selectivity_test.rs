@@ -995,6 +995,32 @@ fn TestIssue57948() {
 
 #[test]
 #[allow(non_snake_case)]
+fn TestIssue72561() {
+    let context = RangeTestContext::default();
+    let mut coll = statistics::NewHistColl(1, 1_800, 0, 1, 0);
+    coll.SetCol(1, Box::new(low_ndv_column_stats(1, 1_800, 1_800)));
+    let index_column = column(2, 2);
+    let ranges = (0..900)
+        .map(|value| ranger::Range {
+            LowVal: vec![types::NewIntDatum(value)],
+            HighVal: vec![types::NewIntDatum(value)],
+            Collators: collate::GetBinaryCollatorSlice(1),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    for (points, expected) in [(900, 1_620.0), (300, 540.0), (1, 1.8)] {
+        let ranges = ranges[..points].iter().collect::<Vec<_>>();
+        let estimate =
+            GetRowCountByIndexRanges(&context, &coll, 999, &ranges, &[&index_column]).unwrap();
+        assert!(
+            (estimate.Est - expected).abs() < 1e-8,
+            "points={points}, estimate={estimate:?}"
+        );
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn TestMissingStatsIndexUsesColumnStats() {
     let (_, coll, idx_columns, range) = missing_index_low_ndv_fixture(3);
     let column_refs = idx_columns.iter().collect::<Vec<_>>();

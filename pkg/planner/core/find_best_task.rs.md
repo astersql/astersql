@@ -26,6 +26,7 @@
 - `compareCandidates` / `skylinePruning`：实现多维支配关系和增量保留集合。多值索引直接视为不可比较；当 Index Join 调整行数不稳定时，不启用经验性的 1000 倍行数剪枝。
 - `hasStatsForEstimation` / `isCandidatesPseudo`：索引统计存在时直接视为可估算；索引统计缺失时，只有访问条件引用的全部索引列都有列统计才取消 pseudo 标记。
 - `comparePseudo`：缺统计索引的等值/IN 优势不再受 prefer-range 开关门控；真正剪枝还要求访问列集合可比较且胜方严格覆盖败方，避免不同列上的缺统计索引误删已分析路径。
+- `isBroadIndexLookup` 和 `canPseudoWinnerPrune` 判断非覆盖索引的估算行数是否达到表行数的 80%，或 range 数是否超过启用的会话阈值。缺统计索引达到任一条件时，索引间比较照常进行，等值/IN 优势不足以淘汰表路径。
 - `findBestTask4LogicalDataSource`：先尝试常量假谓词对应的 TableDual，再剪枝并按路径类型转换，最后以代价选择 Task。
 - `GroupRangesByCols`、`validateTableSamplePlan`：本文件中显式返回 `Result` 的边界校验函数。
 - `mockLogicalPlan4Test`、`mockPhysicalPlan4Test`、`ExhaustPhysicalPlans4MockLogicalPlan`：为 `find_best_task_test.rs` 提供 mock；虽位于生产文件且公开，但用途由注释和调用位置限定为测试支持。
@@ -34,7 +35,7 @@
 
 冻结增量为 `DataSource` 增加 `range_max_count: i64`，手写 `Default` 从 `vardef_dependency::DefTiDBOptRangeMaxCount` 取默认值。`compareCandidates` 将它传入三参数 `compareEqOrIn`：任一候选是 IndexMerge 时返回 0；等值/IN 数较多的一方，仅当阈值大于 0 且自身 `ranges.len()` 严格大于阈值时取消该比较优势。恰好等于阈值仍可比较，较弱方超限不抹去较强方优势，阈值为 0（实现上也包括负值）不限制比较。
 
-该参数只影响 skyline 等值/IN 偏好，既不截断 range 构造，也不直接改写代价；仍需结合其他候选比较维度选路。与 Go `compareEqOrIn`/`RangeMaxCount` 对应，不能描述成扫描范围硬上限。
+该参数影响 skyline 等值/IN 偏好和大范围回表的判断。它不截断 range 构造，保留的计划继续比较代价。
 
 普通逻辑计划的主流程如下：
 
@@ -49,7 +50,7 @@
 DataSource 分支的主流程如下：
 
 1. `tryToGetDualTask` 发现无列引用且名字为 `false` 的已下推条件时，直接返回零行 `TableDual` Root Task。
-2. `skylinePruning` 将每条 `AccessPath` 包装成 table、index 或 IndexMerge candidate；对每个新候选与已保留候选逐一执行 `compareCandidates`，丢弃被支配者并移除它支配的旧候选。
+2. `skylinePruning` 将每条 `AccessPath` 包装成 table、index 或 IndexMerge candidate，对每个新候选与已保留候选逐一执行 `compareCandidates`。缺统计的大范围回表仍可淘汰另一个索引，已保留的表路径继续参与代价比较。
 3. `appendPrunedRangeCandidates` 对有分析统计、多个 IN 列且非唯一全键点查的索引候选，构造更短等值/IN 前缀并去重 ranges；被移除的访问条件回到表过滤，候选还要通过每个节省 seek 最多扫描 100 行的上界保护。随后 `findBestTask4LogicalDataSource` 按优先判定顺序选择转换函数：TABLESAMPLE、IndexMerge、单 range PointGet、多 range BatchPointGet、TableScan、IndexScan。
 4. 各转换函数先验证 Task 类型、排序匹配、保序强制、存储能力或 PointGet 唯一性；不满足时返回 Invalid Task。满足时创建 `PlanNode`，设置统计、schema、range、条件、store 与 flags，并以 `selection` 包裹剩余过滤。
 5. 每个有效转换结果由 `compareTaskCost` 与当前最优项比较。函数最终调用 `validateTableSamplePlan`，但当前代码丢弃其 `Result`，随后返回 best Task。
@@ -99,6 +100,8 @@ DataSource 分支的主流程如下：
 `Task::into_root` 和 `attach2Task` 消费或拥有 Task/计划值；转换函数不会保留指向调用栈局部值的引用。MPP/Cop 在这里只是计划形态，不会启动远程执行或持有存储连接。
 
 ## 与 Go 版本的对应关系
+
+Go 提交 `79b6212296870c749a4c345dd22db232ccc6518e` 让 `compareCandidates` 保留非覆盖、缺统计的大范围索引和表路径供代价择优。Go 的 `skylinePruning` 还会按缺统计赢家触发范围偏好清理，本地 `skylinePruning` 应用逐对比较的胜负。SQL 使用规范路由。[规范路由说明](operator/physicalop/base_physical_plan.rs.md)
 
 来源 `1c0793ea5765e203868fbed4c0840541cabb46d2`：`AccessPath` 保存 `eq_cond_count`、`eq_or_in_cond_count` 与 `const_cols`；`buildPrunedRangeAccessPath`、`rangesCoverAllIndexColumns` 和 `appendPrunedRangeCandidates` 对齐 Go 的短前缀 IN-list 备选、唯一索引排除、分析统计门槛和 saved-seek 行数保护。Rust 精简模型没有 Go 的完整 histogram/ranger，因此短前缀的 range 由现有 ranges 投影去重，保留既有行数上下界，而不是声称重做完整基数估算。
 

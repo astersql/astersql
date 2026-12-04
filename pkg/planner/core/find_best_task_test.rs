@@ -27,9 +27,9 @@ use logicalop_dependency::{
 use crate::find_best_task::{
     AccessPath, DataSource, Datum, IndexInfo, LogicalPlan, PhysicalProperty, Range, SortItem,
     candidatePath, compareCandidates, compareEqOrIn, convertToPointGet, findBestTask,
-    getTaskPlanCost, isCandidatesPseudo, mockLogicalPlan4Test,
+    getTaskPlanCost, isCandidatesPseudo, mockLogicalPlan4Test, skylinePruning,
 };
-use crate::task::{PlanKind, StatsInfo, StoreType, Task, TaskType};
+use crate::task::{Expression, PlanKind, StatsInfo, StoreType, Task, TaskType};
 
 struct FdCountingChild {
     dual: LogicalTableDual,
@@ -557,6 +557,105 @@ fn TestFindBestTaskSuite() {
         (false, false),
         "complete access-column statistics make the missing index estimable"
     );
+}
+
+#[test]
+fn test_compare_candidates_commit_79b6212() {
+    let mut ds = DataSource::default();
+    ds.index_pseudo.insert(1);
+    let prop = PhysicalProperty::default();
+    let mut broad = skyline_index_candidate(&[1, 2], 2, 900.0);
+    broad.path.is_single_scan = false;
+    broad.path.ranges = vec![Range::default(); 900];
+    let table = crate::find_best_task::getTableCandidate(
+        &ds,
+        &AccessPath {
+            is_int_handle: true,
+            is_single_scan: true,
+            count_after_access: 1_000.0,
+            ..Default::default()
+        },
+        &prop,
+    );
+    for (rows, covering, limit, expected) in [
+        (900.0, false, 1_000, (0, false)),
+        (800.0, false, 1_000, (0, false)),
+        (799.0, false, 1_000, (1, true)),
+        (900.0, true, 1_000, (1, true)),
+        (10.0, false, 900, (1, true)),
+        (10.0, false, 899, (0, false)),
+        (10.0, false, 0, (1, true)),
+    ] {
+        ds.range_max_count = limit;
+        broad.path.is_single_scan = covering;
+        broad.path.count_after_access = rows;
+        assert_eq!(
+            compareCandidates(&ds, &prop, &broad, &table),
+            expected,
+            "rows={rows}, covering={covering}, limit={limit}"
+        );
+        assert_eq!(
+            compareCandidates(&ds, &prop, &table, &broad),
+            (-expected.0, expected.1),
+            "reversed: rows={rows}, covering={covering}, limit={limit}"
+        );
+    }
+}
+
+#[test]
+fn test_compare_candidates_commit_79b6212_skyline() {
+    let prop = PhysicalProperty::default();
+    let table = AccessPath {
+        is_int_handle: true,
+        is_single_scan: true,
+        count_after_access: 1_000.0,
+        ..Default::default()
+    };
+    let eq = |column| Expression {
+        name: "eq".into(),
+        column: Some(column),
+        ..Default::default()
+    };
+    let mut analyzed = skyline_index_candidate(&[2], 1, 1_000.0).path;
+    analyzed.access_conditions = vec![Expression {
+        name: "gt".into(),
+        ..eq(2)
+    }];
+    analyzed.is_single_scan = false;
+    // Keep the table and idx_b incomparable before idx_ab arrives.
+    analyzed.min_count_after_access = 1.0;
+    analyzed.max_count_after_access = 2_000.0;
+    let mut broad = skyline_index_candidate(&[1, 2], 2, 900.0).path;
+    broad.access_conditions = vec![eq(1), eq(2)];
+    broad.is_single_scan = false;
+    broad.ranges = vec![Range::default(); 900];
+
+    let mut ds = DataSource {
+        paths: vec![table, analyzed, broad],
+        stats: StatsInfo {
+            row_count: 1_000.0,
+            ..Default::default()
+        },
+        index_pseudo: [1].into(),
+        ..Default::default()
+    };
+    for reversed in [false, true] {
+        let candidates = skylinePruning(&ds, &prop);
+        assert_eq!(candidates.len(), 2, "reversed={reversed}");
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.path.is_table_path())
+        );
+        assert!(candidates.iter().any(|candidate| {
+            candidate
+                .path
+                .index
+                .as_ref()
+                .is_some_and(|index| index.columns == [1, 2])
+        }));
+        ds.paths.swap(1, 2);
+    }
 }
 
 /// Go e5c382810a only exempts the physical table ID for a single point.

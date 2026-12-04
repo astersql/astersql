@@ -8099,6 +8099,11 @@ impl ConcreteSession {
                         .SetHintSystemVarWithOldState(&name, value.trim_matches(['\'', '"']))
                         .map_err(|error| session_error("set fallback engine", error))?;
                 }
+                astersql_sessionctx_vardef::TiDBOptRangeMaxCount if !is_global => {
+                    self.session_vars
+                        .SetHintSystemVarWithOldState(&name, value.trim_matches(['\'', '"']))
+                        .map_err(|error| session_error("set optimizer range count", error))?;
+                }
                 "tiflash_fastscan" => {
                     self.state.borrow_mut().tiflash_fastscan = variable_is_on(&value);
                     self.session_vars

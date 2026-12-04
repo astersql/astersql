@@ -805,6 +805,24 @@ pub fn comparePseudo(
     0
 }
 
+fn isBroadIndexLookup(candidate: &candidatePath, table_rows: f64, range_max_count: i64) -> bool {
+    let path = &candidate.path;
+    !path.is_table_path()
+        && !path.is_single_scan
+        && ((range_max_count > 0 && path.ranges.len() as u64 > range_max_count as u64)
+            || (path.count_after_access > 0.0
+                && path.count_after_access >= table_rows * cardinality_dependency::SelectionFactor))
+}
+
+fn canPseudoWinnerPrune(
+    winner: &candidatePath,
+    loser: &candidatePath,
+    range_max_count: i64,
+) -> bool {
+    !loser.path.is_table_path()
+        || !isBroadIndexLookup(winner, loser.path.count_after_access, range_max_count)
+}
+
 /// Skyline：多维比较两候选路径，决定剪枝关系。
 pub fn compareCandidates(
     ds: &DataSource,
@@ -825,6 +843,11 @@ pub fn compareCandidates(
     let (risk, _) = compareRiskRatio(lhs, rhs);
     let equal = compareEqOrIn(lhs, rhs, ds.range_max_count);
     let total = access + scan + match_result + global;
+    let lhs_can_prune =
+        !lhs_pseudo || ds.table_pseudo || canPseudoWinnerPrune(lhs, rhs, ds.range_max_count);
+    let rhs_can_prune =
+        !rhs_pseudo || ds.table_pseudo || canPseudoWinnerPrune(rhs, lhs, ds.range_max_count);
+
     if (lhs_pseudo || rhs_pseudo)
         && !ds.table_pseudo
         && (lhs.eqOrInCount > 0 || rhs.eqOrInCount > 0)
@@ -838,10 +861,10 @@ pub fn compareCandidates(
             lhs.eqOrInCount,
             rhs.eqOrInCount,
         );
-        if result > 0 && access_comparable && access > 0 && total >= 0 {
+        if result > 0 && lhs_can_prune && access_comparable && access > 0 && total >= 0 {
             return (result, lhs_pseudo);
         }
-        if result < 0 && access_comparable && access < 0 && total <= 0 {
+        if result < 0 && rhs_can_prune && access_comparable && access < 0 && total <= 0 {
             return (result, rhs_pseudo);
         }
     }
@@ -863,14 +886,18 @@ pub fn compareCandidates(
         }
     }
     let predicate = access + risk + equal;
-    if access_comparable
+    // The aggregate score can still favor a broad lookup on its predicates
+    // even when the separate pseudo comparison has no winner.
+    if lhs_can_prune
+        && access_comparable
         && scan_comparable
         && predicate >= 0
         && total >= 0
         && (predicate > 0 || total > 0)
     {
         (1, lhs_pseudo)
-    } else if access_comparable
+    } else if rhs_can_prune
+        && access_comparable
         && scan_comparable
         && predicate <= 0
         && total <= 0

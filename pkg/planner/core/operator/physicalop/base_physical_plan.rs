@@ -2677,7 +2677,19 @@ fn canonical_find_best_task_router_inner(
                     || reader.IndexPlan.is_none();
             }
             if let Some(scan) = plan.as_any().downcast_ref::<crate::PhysicalIndexScan>() {
-                return !scan.IsFullScan();
+                return !scan.IsFullScan()
+                    && !(scan.DoubleRead
+                        && scan.Index.as_ref().is_some_and(|index| {
+                            let context = scan.s_ctx();
+                            is_broad_missing_stats_lookup(
+                                scan.TblColHists.as_ref(),
+                                index.ID,
+                                &scan.AccessCondition,
+                                scan.stats_count(),
+                                scan.Ranges.len(),
+                                effective_range_max_count(context.as_ref()),
+                            )
+                        }));
             }
             plan.children().into_iter().any(uses_selective_index_access)
         }
@@ -8896,6 +8908,43 @@ fn attach_canonical_aggregation(
     Ok(Some(pushed))
 }
 
+fn effective_range_max_count(context: &dyn base::PlanContext) -> i64 {
+    let variables = context.GetSessionVars();
+    variables
+        .GetSystemVar(vardef::TiDBOptRangeMaxCount)
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(variables.RangeMaxCount)
+}
+
+fn is_broad_missing_stats_lookup(
+    histograms: Option<&property::HistCollRef>,
+    index_id: i64,
+    access_conditions: &[expression::ExprBox],
+    access_rows: f64,
+    range_count: usize,
+    range_max_count: i64,
+) -> bool {
+    let Some(hist) = histograms.and_then(|hist| hist.downcast_ref::<statistics::HistColl>()) else {
+        return false;
+    };
+    let broad = (range_max_count > 0 && range_count as u64 > range_max_count as u64)
+        || (access_rows > 0.0
+            && access_rows >= hist.RealtimeCount as f64 * cardinality::SelectionFactor);
+    broad
+        && !hist.Pseudo
+        && !hist
+            .GetIdx(index_id)
+            .is_some_and(statistics::Index::IsAnalyzed)
+        && access_conditions
+            .iter()
+            .flat_map(|condition| expression::ExtractColumns(condition.as_ref()))
+            .any(|column| {
+                !hist
+                    .GetCol(column.UniqueID)
+                    .is_some_and(statistics::Column::IsAnalyzed)
+            })
+}
+
 /// 为 DataSource 剪枝访问路径、转为 Gather 并择优物理任务。
 fn find_best_data_source_task(
     source: &mut logicalop::DataSource,
@@ -9037,6 +9086,33 @@ fn find_best_data_source_task(
         .SCtx()
         .expect("data source retains its plan context")
         .clone();
+    let range_max_count = effective_range_max_count(gather_context.as_ref());
+    let broad_lookup_indices = source
+        .PossibleAccessPaths
+        .iter()
+        .filter(|path| !path.IsTablePath() && !path.IsSingleScan)
+        .filter_map(|path| {
+            let index = path.Index.as_ref()?;
+            is_broad_missing_stats_lookup(
+                source.TableStats.HistColl.as_ref(),
+                index.ID,
+                &path.AccessConds,
+                path.CountAfterAccess,
+                path.Ranges.len(),
+                range_max_count,
+            )
+            .then_some(index.ID)
+        })
+        .collect::<std::collections::HashSet<_>>();
+    // Compare these lookups and their alternatives using the configured cost
+    // model, including the seek and table fetch costs of a double read.
+    let use_cost_v2 = !broad_lookup_indices.is_empty()
+        && gather_context
+            .GetSessionVars()
+            .GetSystemVar(vardef::TiDBCostModelVersion)
+            .and_then(|version| version.parse::<i64>().ok())
+            .unwrap_or(vardef::DefTiDBCostModelVer)
+            == 2;
     let gather_plan_id_base = gather_context
         .GetSessionVars()
         .PlanID
@@ -9099,6 +9175,9 @@ fn find_best_data_source_task(
             .filter(|gather| gather.IsIndexGather)
             .and_then(|gather| {
                 let index_id = gather.Index.as_ref()?.ID;
+                if broad_lookup_indices.contains(&index_id) {
+                    return Some(false);
+                }
                 let source = gather.Source.as_ref()?.borrow();
                 source
                     .PossibleAccessPaths
@@ -9187,10 +9266,13 @@ fn find_best_data_source_task(
                     .plan()
                     .clone_physical(task.plan().s_ctx().clone())
                     .and_then(|mut plan| {
-                        plan.get_plan_cost_ver1(
-                            property.TaskTp,
-                            &costusage::new_default_plan_cost_option(),
-                        )
+                        let option = costusage::new_default_plan_cost_option();
+                        if use_cost_v2 {
+                            plan.get_plan_cost_ver2(property.TaskTp, &option, &[])
+                                .map(|cost| cost.get_cost())
+                        } else {
+                            plan.get_plan_cost_ver1(property.TaskTp, &option)
+                        }
                     });
                 match cost {
                     Ok(cost) => {

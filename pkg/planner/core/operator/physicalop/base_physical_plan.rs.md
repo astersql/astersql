@@ -50,6 +50,8 @@
 
 DataSource 子流程会在 possible access paths 中选择 table/index/lookup 路径，验证排序方向、handle/index 列前缀、MPP 许可和 TiFlash 限制；ordered LIMIT 场景借助 `ScanCardinalityContext` 调整扫描行数。`ExhaustPhysicalPlans` 对非 DataSource 节点按具体逻辑类型调用相邻算子模块的 `ExhaustPhysicalPlans4*` 实现。
 
+SQL 路由沿用已有代价模型。表已有统计时，非覆盖索引若缺少可用的索引和访问列统计，并且预计读取至少 80% 表行数或 range 数超过会话的正数 `RangeMaxCount`，数据源和上层算子的候选比较都按原始代价处理该路径。候选数据源存在此类回表时，会话选择的代价模型也用于比较表扫描和其余访问路径。范围数等于上限仍可获得折扣，设为零时停用数量门槛。
+
 ## 数据与状态
 
 `BasePhysicalPlan` 同时保存树结构和派生缓存，维护时必须遵守以下不变量：
@@ -107,6 +109,8 @@ crate 边界由 `pkg/planner/core/operator/physicalop/Cargo.toml` 定义。直�
 ## 与 Go 版本的对应关系
 
 Rust 独立测试 `base_physical_plan_test.rs` 已锁定两项关键对应：v2 成本只有显式 Recalculate 才重算；IndexLookup 统计版本只采用 index side。
+
+Go `79b6212296870c749a4c345dd22db232ccc6518e` 在 skyline 阶段保护全表扫描。Rust SQL 路由将全表扫描送入代价比较，在数据源选路和上层算子择优的选择性折扣入口接入相同的大范围回表条件。规划器 SQL 用例 `TestIssue72561` 使用物理优化器的 EXPLAIN VERBOSE 覆盖单列和复合索引，以及会话中的 range 数上限。
 
 重要实现差异如下：
 
