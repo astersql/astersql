@@ -205,6 +205,7 @@ pub struct SnapFileImporter {
     pub mergeSst: bool,
     pub retainLatestMVCCVersion: bool,
     peerDownloadRetry: bool,
+    close_result: Option<Result<()>>,
     downloadBackoffFactory:
         Arc<dyn Fn(bool) -> Box<dyn astersql_br_pkg_utils::backoff::BackoffStrategy> + Send + Sync>,
 }
@@ -302,6 +303,7 @@ pub fn NewSnapFileImporter(
         mergeSst: false,
         retainLatestMVCCVersion: options.retainLatestMVCCVersion,
         peerDownloadRetry: false,
+        close_result: None,
         downloadBackoffFactory: Arc::new(|peer_retry| {
             if peer_retry {
                 astersql_br_pkg_utils::backoff::NewPeerDownloadSSTBackoffStrategy()
@@ -363,16 +365,17 @@ impl SnapFileImporter {
     }
 
     pub fn Close(&mut self) -> Result<()> {
-        // Go keeps the callbacks registered and treats their failures as best-effort cleanup:
-        // every callback still runs and the gRPC close result remains the returned error.
-        let callbacks = std::mem::take(&mut self.closeCallbacks);
-        for cb in &callbacks {
-            if cb(self).is_err() {
-                log::Warn("failed on close snap importer");
+        if let Some(result) = &self.close_result {
+            return result.clone();
+        }
+        for cb in std::mem::take(&mut self.closeCallbacks) {
+            if let Err(error) = cb(self) {
+                log::Warn(&format!("failed on close snap importer: {error}"));
             }
         }
-        self.closeCallbacks = callbacks;
-        self.importClient.CloseGrpcClient()
+        let result = self.importClient.CloseGrpcClient();
+        self.close_result = Some(result.clone());
+        result
     }
 
     // PD 扫描令牌与 store 下载令牌分离，避免互相饿死。

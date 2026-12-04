@@ -170,9 +170,10 @@ use crate::checkpoint::{
 };
 use crate::external_storage::CheckpointLock;
 use crate::log_restore::{
-    AppendRangeForLogRestore, CheckpointIngestIndexRepairSQL, CheckpointIngestIndexRepairSQLs,
-    CheckpointMetadataForLogRestore, CheckpointProgress, GetCheckpointTaskInfo,
-    LogRestoreValueMarshaled, RestoreProgress, StartCheckpointLogRestoreRunnerForTest,
+    AppendRangeForLogRestore, CheckpointForeignKeyUpdateSQL, CheckpointIngestIndexRepairSQL,
+    CheckpointIngestIndexRepairSQLs, CheckpointMetadataForLogRestore, CheckpointProgress,
+    GetCheckpointTaskInfo, LogRestoreValueMarshaled, RestoreProgress,
+    StartCheckpointLogRestoreRunnerForTest,
 };
 use crate::manager::{
     LogMetaManager, NewLogStorageMetaManager, NewLogTableMetaManager,
@@ -672,6 +673,11 @@ fn test_checkpoint_meta_for_restore(snapshot: &dyn SnapshotMetaManager, log: &dy
     assert_eq!(snap_meta.SchedulersConfig, snap_meta2.SchedulersConfig);
     assert_eq!(snap_meta.UpstreamClusterID, snap_meta2.UpstreamClusterID);
     assert_eq!(snap_meta.RestoredTS, snap_meta2.RestoredTS);
+    assert!(
+        !snapshot
+            .ExistsCheckpointIngestIndexRepairSQLs(&ctx)
+            .unwrap()
+    );
 
     let log_meta = CheckpointMetadataForLogRestore {
         UpstreamClusterID: 123,
@@ -731,27 +737,54 @@ fn test_checkpoint_meta_for_restore(snapshot: &dyn SnapshotMetaManager, log: &dy
 
     // repair SQL 先不存在。
     assert!(!log.ExistsCheckpointIngestIndexRepairSQLs(&ctx).unwrap());
-    log.SaveCheckpointIngestIndexRepairSQLs(
-        &ctx,
-        &CheckpointIngestIndexRepairSQLs {
-            SQLs: vec![CheckpointIngestIndexRepairSQL {
-                IndexID: 1,
-                SchemaName: CIStr::new("2"),
-                TableName: CIStr::new("3"),
-                IndexName: "4".into(),
-                AddSQL: "5".into(),
-                AddArgs: vec![
-                    serde_json::json!("6"),
-                    serde_json::json!("7"),
-                    serde_json::json!("8"),
-                ],
-                ..Default::default()
-            }],
+    let repair_sqls = CheckpointIngestIndexRepairSQLs {
+        SQLs: vec![CheckpointIngestIndexRepairSQL {
+            IndexID: 1,
+            SchemaName: CIStr::new("2"),
+            TableName: CIStr::new("3"),
+            IndexName: "4".into(),
+            AddSQL: "5".into(),
+            AddArgs: vec![
+                serde_json::json!("6"),
+                serde_json::json!("7"),
+                serde_json::json!("8"),
+            ],
             ..Default::default()
-        },
-    )
-    .unwrap();
+        }],
+        ..Default::default()
+    };
+    log.SaveCheckpointIngestIndexRepairSQLs(&ctx, &repair_sqls)
+        .unwrap();
+    assert!(
+        !snapshot
+            .ExistsCheckpointIngestIndexRepairSQLs(&ctx)
+            .unwrap()
+    );
+    let mut snapshot_sqls = repair_sqls;
+    snapshot_sqls.SQLs[0].IndexID = 42;
+    snapshot_sqls.FKSQLs.push(CheckpointForeignKeyUpdateSQL {
+        FKID: 71,
+        FKName: "fk".into(),
+        ..Default::default()
+    });
+    snapshot
+        .SaveCheckpointIngestIndexRepairSQLs(&ctx, &snapshot_sqls)
+        .unwrap();
+    assert!(
+        snapshot
+            .ExistsCheckpointIngestIndexRepairSQLs(&ctx)
+            .unwrap()
+    );
+    let snapshot_repair = snapshot.LoadCheckpointIngestIndexRepairSQLs(&ctx).unwrap();
+    assert_eq!(snapshot_repair.SQLs[0].IndexID, 42);
+    assert_eq!(snapshot_repair.FKSQLs[0].FKID, 71);
+    assert_eq!(snapshot_repair.FKSQLs[0].FKName, "fk");
+    assert_eq!(
+        snapshot_repair.SQLs[0].AddArgs,
+        snapshot_sqls.SQLs[0].AddArgs
+    );
     let repair = log.LoadCheckpointIngestIndexRepairSQLs(&ctx).unwrap();
+    assert!(repair.FKSQLs.is_empty());
     assert_eq!(repair.SQLs[0].IndexID, 1);
     assert_eq!(repair.SQLs[0].SchemaName, CIStr::new("2"));
     assert_eq!(repair.SQLs[0].TableName, CIStr::new("3"));
@@ -765,6 +798,13 @@ fn test_checkpoint_meta_for_restore(snapshot: &dyn SnapshotMetaManager, log: &dy
             serde_json::json!("8"),
         ]
     );
+    snapshot.RemoveCheckpointData(&ctx).unwrap();
+    assert!(
+        !snapshot
+            .ExistsCheckpointIngestIndexRepairSQLs(&ctx)
+            .unwrap()
+    );
+    assert!(log.ExistsCheckpointIngestIndexRepairSQLs(&ctx).unwrap());
 }
 
 // TestCheckpointBackupRunner

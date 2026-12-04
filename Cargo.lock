@@ -1362,6 +1362,7 @@ name = "astersql-br-pkg-restore-ingestrec"
 version = "0.1.0"
 dependencies = [
  "astersql-errors",
+ "astersql-meta-model",
 ]
 
 [[package]]

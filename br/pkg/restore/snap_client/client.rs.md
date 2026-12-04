@@ -33,7 +33,7 @@
 
 批量路径仅对 fallBack2CreateTable 识别的错误回退；其他错误直接传播。setMergeOptionForTables 仍从 OldTable 读取源名和 merge 配置，不能声称所有下游辅助功能已经全面改用目标名称。
 
-典型初始化流程如下：调用者先以 `NewRestoreClient` 保存 PD 能力，再通过 `InitConnections` 注入 Domain 和主 SQL session；外部初始化 split/import client 后，`LoadSchemaIfNeededAndInitClient` 保存 `BackupMeta`，按 `needLoadSchemas` 决定是否接收 database/DDL 元数据，拉取 store 列表并进入 `initClients`。`initClients` 选择 `KvMode::{Raw, Txn, TiDBFull}`，注册 Raw range、multi-ingest、peer-download-retry 和可选限速回调，最后构造 `SnapFileImporter` 并计算全量集群恢复标志。
+典型初始化流程如下：调用者先以 `NewRestoreClient` 保存 PD 能力，再通过 `InitConnections` 注入 Domain 和主 SQL session；外部初始化 split/import client 后，`LoadSchemaIfNeededAndInitClient` 保存 `BackupMeta`，按 `needLoadSchemas` 决定是否接收 database/DDL 元数据，拉取 store 列表并进入 `initClients`。`initClients` 选择 `KvMode::{Raw, Txn, TiDBFull}`，注册 Raw range、multi-ingest、peer-download-retry 和可选限速回调，最后构造 `SnapFileImporter` 并计算全量集群恢复标志。构造失败时先尝试关闭 gRPC transport，再返回初始化错误。
 
 schema 恢复时，`AllocTableIDs` 先完整获得或复用 `PreallocIDs`，再注册到主 session 与池中 session。`CreateDatabases` 可使用单 session 或按轮转分配给 scoped threads；`CreateTables` 先为增量恢复生成 rebase 集合，再按 `batchDdlSize` 和 session pool 决定批量或逐表创建。每张表创建后，`buildCreatedTables` 从 Domain 读取实际下游 `TableInfo`，检查 clustered-index (`IsCommonHandle`) 一致性，并以实际新表 ID 生成带 `new_ts` 的 rewrite rule。批量路径还调用 `setMergeOptionForTables` 更新表和分区的 merge option。
 
@@ -73,9 +73,9 @@ Go 生产上游由 `br/pkg/task/restore.go::runSnapshotRestore` 创建并配置 
 
 建库、批量建表和逐表建表使用 `std::thread::scope`，session 按 worker 独占分配，不跨线程共享可变 `DbSession`；主线程 join 全部 worker，并将 panic 转为 `Error`。批量任务先按 schema ID/table ID 排序，再分批轮转给 worker；返回集合的拼接顺序取决于 worker assignment，不应被调用者当作原输入顺序。
 
-限速下发使用原子索引在最多 `min(concurrency, stores.len())` 个 scoped worker 间分配 store，并用 `AtomicBool` 首错停止。importer create callback 首次执行时启动一个刷新线程，每 180 秒重发带 TTL 的限速；close callback 通过 `Condvar` 唤醒线程、join 后将限速清零，并以共享标志保证成功关闭幂等。若清零三次均失败，标志不会置位，后续 close 仍可重试。
+限速下发使用原子索引在最多 `min(concurrency, stores.len())` 个 scoped worker 间分配 store，并用 `AtomicBool` 首错停止。importer create callback 首次执行时启动一个刷新线程，每 180 秒重发带 TTL 的限速；close callback 通过 `Condvar` 唤醒线程、join 后将限速清零，并以共享标志保证成功关闭幂等。限速清零在该回调内重试，导入器每次生命周期只运行一次关闭回调。
 
-`InstallPiTRSupport` 将 before-ingest 和 close callback 注册进 importer，使 collector 生命周期附着于导入器；增量恢复遇到已启用的 log backup 时先关闭 collector 再报错。`Close` 依次 take 并关闭 importer/restorer，关闭主 session 和池中 session 后清空所有权；checkpoint runner 不由 `Close` 隐式等待，调用者应显式调用 `WaitForFinishCheckpoint`。
+`InstallPiTRSupport` 将 before-ingest 和 close callback 注册进 importer，使 collector 生命周期附着于导入器；增量恢复遇到已启用的 log backup 时先关闭 collector 再报错。`Close` 先关闭主 session 和池中 session，再关闭已建立的 restorer 及 importer。跳过创建 restorer 的路径仍会清理 importer；checkpoint runner 不由 `Close` 隐式等待，调用者应显式调用 `WaitForFinishCheckpoint`。
 
 ## 与 Go 版本的对应关系
 

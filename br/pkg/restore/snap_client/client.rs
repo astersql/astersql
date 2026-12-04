@@ -264,22 +264,23 @@ impl SnapClient {
             .and_then(PreallocIDs::CreateCheckpoint)
     }
 
-    // Close 幂等：重复调用不应因限速回调二次失败而 panic。
     pub fn Close(&mut self) {
-        if let Some(mut importer) = self.importer.take() {
-            let _ = importer.Close();
-        }
-        if let Some(mut restorer) = self.restorer.take() {
-            let _ = restorer.Close();
-        }
-        if let Some(db) = self.db.as_mut() {
+        if let Some(mut db) = self.db.take() {
             db.Close();
         }
-        for db in &mut self.dbPool {
+        for mut db in self.dbPool.drain(..) {
             db.Close();
         }
-        self.db = None;
-        self.dbPool.clear();
+        if let Some(mut restorer) = self.restorer.take()
+            && let Err(error) = restorer.Close()
+        {
+            log::Warn(&format!("failed to close file restorer: {error}"));
+        }
+        if let Some(mut importer) = self.importer.take()
+            && let Err(error) = importer.Close()
+        {
+            log::Warn(&format!("failed to close file importer: {error}"));
+        }
     }
 
     // 限速通过 importer SetDownloadSpeedLimit 下发；Close 必须成对清零。
@@ -659,7 +660,7 @@ impl SnapClient {
         let options = NewSnapFileImporterOptions(
             self.cipher.clone(),
             meta_client,
-            import_client,
+            import_client.clone(),
             backend,
             self.rewriteMode,
             stores,
@@ -680,8 +681,21 @@ impl SnapClient {
                 .map(|domain| domain.GetAPIVersion())
                 .unwrap_or(0)
         };
-        self.importer = Some(NewSnapFileImporter(ctx, api_version, kv_mode, options)?);
-        Ok(())
+        match NewSnapFileImporter(ctx, api_version, kv_mode, options) {
+            Ok(importer) => {
+                self.importer = Some(importer);
+                Ok(())
+            }
+            Err(error) => {
+                self.import_client = None;
+                if let Err(close_error) = import_client.CloseGrpcClient() {
+                    log::Warn(&format!(
+                        "failed to close import client on snap importer init error: {close_error}"
+                    ));
+                }
+                Err(error)
+            }
+        }
     }
 
     // noSchema 时跳过元数据加载，但仍需能驱动 Raw/Txn 文件导入。

@@ -60,7 +60,7 @@ use crate::stubs::{
     CIStr, CipherInfo, Context, Domain, Glue, Result, Session, Storage, TableInfoName,
 };
 /// Go 泛型别名占位：指向 `SnapshotMetaManager` trait 对象。
-/// 对应 Go `SnapshotMetaManagerT = MetaManager[...]`。
+/// 对应 Go `SnapshotMetaManagerT`，包括快照的一般元数据及索引修复检查点。
 pub type SnapshotMetaManagerT = dyn SnapshotMetaManager;
 /// 日志恢复侧 MetaManager trait 对象别名；对应 Go `LogMetaManagerT`。
 pub type LogMetaManagerT = dyn LogMetaManager;
@@ -91,7 +91,7 @@ pub fn DefaultTickDurationConfig() -> tickDurationConfig {
 /// 对应 Go `MetaManager` 在 snapshot 类型参数下的方法集。
 /// 键值类型固定为 `RestoreKeyType`/`RestoreValueType`，元数据为
 /// `CheckpointMetadataForSnapshotRestore`。实现须线程安全（`Send+Sync`）。
-pub trait SnapshotMetaManager: Send + Sync {
+pub trait SnapshotMetaManager: IndexRepairMetaManager {
     /// 人类可读位置描述（库名或外部路径），用于日志。
     fn String(&self) -> String;
     /// 遍历全部已落盘 range，经回调吐出键值；返回历史耗时总和。
@@ -131,9 +131,9 @@ pub trait SnapshotMetaManager: Send + Sync {
 
 /// 日志恢复检查点管理接口。
 ///
-/// 在 snapshot 能力之上增加进度文件、摄入索引修复 SQL，以及可选的底层 Storage。
+/// 除共享的索引修复检查点外，还提供日志恢复进度与可选的底层 Storage。
 /// 对应 Go `LogMetaManager`；加载 data 时回调值类型为压缩后的 `LogRestoreValueMarshaled`。
-pub trait LogMetaManager: Send + Sync {
+pub trait LogMetaManager: IndexRepairMetaManager {
     /// 人类可读位置描述。
     fn String(&self) -> String;
     /// 加载已压缩的日志 range（`LogRestoreValueMarshaled`）并回调。
@@ -169,7 +169,7 @@ pub trait LogMetaManager: Send + Sync {
     /// 关闭 session（表）或空操作（存储）。
     fn Close(&self);
 
-    // —— 以下为日志恢复独有：进度相位与摄入索引修复 SQL ——
+    // —— 以下为日志恢复独有 ——
     /// 读取 snapshot+log 联合进度（`RestoreProgress`）。
     fn LoadCheckpointProgress(&self, ctx: &Context) -> Result<CheckpointProgress>;
     /// 持久化进度；进入 `InLogRestoreAndIdMapPersisted` 后不可再回退跑快照。
@@ -177,6 +177,13 @@ pub trait LogMetaManager: Send + Sync {
     /// 进度文件/表是否存在。
     fn ExistsCheckpointProgress(&self, ctx: &Context) -> Result<bool>;
 
+    /// 表实现恒返回 `None`；外部存储实现返回底层 `Storage`，供直接访问对象路径。
+    fn TryGetStorage(&self) -> Option<Arc<dyn Storage>>;
+}
+
+/// Persists index repair SQL before any index is dropped. A snapshot restore
+/// can use the presence of these SQL statements to resume after ingestion and checksum.
+pub trait IndexRepairMetaManager: Send + Sync {
     /// 加载待重放的 ADD INDEX / 外键更新 SQL 包。
     fn LoadCheckpointIngestIndexRepairSQLs(
         &self,
@@ -190,9 +197,6 @@ pub trait LogMetaManager: Send + Sync {
     ) -> Result<()>;
     /// 探测摄入索引修复记录是否存在。
     fn ExistsCheckpointIngestIndexRepairSQLs(&self, ctx: &Context) -> Result<bool>;
-
-    /// 表实现恒返回 `None`；外部存储实现返回底层 `Storage`，供直接访问对象路径。
-    fn TryGetStorage(&self) -> Option<Arc<dyn Storage>>;
 }
 
 /// 基于 TiDB 会话与系统表的检查点管理器。
@@ -558,6 +562,13 @@ impl LogMetaManager for TableMetaManager {
         ))
     }
 
+    /// 表后端无外部 Storage，恒返回 None。
+    fn TryGetStorage(&self) -> Option<Arc<dyn Storage>> {
+        None
+    }
+}
+
+impl IndexRepairMetaManager for TableMetaManager {
     /// 从 ingest 表加载索引/外键修复 SQL。
     fn LoadCheckpointIngestIndexRepairSQLs(
         &self,
@@ -594,11 +605,6 @@ impl LogMetaManager for TableMetaManager {
             &CIStr::new(&self.dbName),
             &CIStr::new(checkpointIngestTableName),
         ))
-    }
-
-    /// 表后端无外部 Storage，恒返回 None。
-    fn TryGetStorage(&self) -> Option<Arc<dyn Storage>> {
-        None
     }
 }
 
@@ -772,7 +778,7 @@ impl SnapshotMetaManager for StorageMetaManager {
 }
 
 // —— StorageMetaManager：日志恢复路径（外部对象存储） ——
-// progress / ingest 使用独立路径辅助函数；`TryGetStorage` 返回底层句柄。
+// progress 使用独立路径辅助函数；`TryGetStorage` 返回底层句柄。
 impl LogMetaManager for StorageMetaManager {
     /// 同快照侧路径描述。
     fn String(&self) -> String {
@@ -902,6 +908,13 @@ impl LogMetaManager for StorageMetaManager {
             .FileExists(ctx, &getCheckpointProgressPathByName(&self.taskName))
     }
 
+    /// 返回底层外部存储，供调用方直接访问对象路径。
+    fn TryGetStorage(&self) -> Option<Arc<dyn Storage>> {
+        Some(self.storage.clone())
+    }
+}
+
+impl IndexRepairMetaManager for StorageMetaManager {
     /// 从 ingest-index 路径加载修复 SQL。
     fn LoadCheckpointIngestIndexRepairSQLs(
         &self,
@@ -935,11 +948,6 @@ impl LogMetaManager for StorageMetaManager {
     fn ExistsCheckpointIngestIndexRepairSQLs(&self, ctx: &Context) -> Result<bool> {
         self.storage
             .FileExists(ctx, &getCheckpointIngestIndexPathByName(&self.taskName))
-    }
-
-    /// 返回底层外部存储，供调用方直接访问对象路径。
-    fn TryGetStorage(&self) -> Option<Arc<dyn Storage>> {
-        Some(self.storage.clone())
     }
 }
 

@@ -6,15 +6,16 @@
 
 ## 核心职责
 
-`IngestRecorder` 承担两个阶段之间的状态桥接：元数据日志回放阶段只从完成的 DDL job 记录 `(table_id, index_id)` 与主键标志；恢复接近完成、最新 InfoSchema 可用时，再补齐生成修复 SQL 所需的库名、表名、列表示、索引快照和相关外键。分阶段是必要的，因为 `TryAddJob` 看到的 job 信息可能已经被后续 DDL 改写，源码明确选择在 `UpdateIndexInfo` 中使用最新 schema。
+`IngestRecorder` 承担两个阶段之间的状态桥接：元数据日志回放阶段从完成的 DDL job 记录 `(table_id, index_id)` 与主键标志；恢复接近完成、最新 InfoSchema 可用时，再补齐生成修复 SQL 所需的库名、表名、列表示、索引快照和相关外键。分阶段是必要的，因为 `TryAddJob` 看到的 job 信息可能已经被后续 DDL 改写，源码明确选择在 `UpdateIndexInfo` 中使用最新 schema。
 
 它还负责三类约束：只接收 ingest 重组且会生成新索引 KV 的完成 job；通过 `RewriteTableID` 将备份侧表 ID 映射到恢复侧 ID；在重建索引前收集可能依赖这些索引的外键。`Iterate` 与 `IterateForeignKeys` 是只读消费边界，具体 DROP/ADD SQL 不在本文件生成。
 
 ## 主要符号
 
-- `IngestIndexInfo`：单个待修复索引的快照。`SchemaName`、`TableName`、`ColumnList`、`ColumnArgs`、`IndexInfo` 在更新阶段填充；`IsPrimary` 在录制 job 时确定；`Updated` 是能否被 `Iterate` 暴露的门闩。普通列在 `ColumnList` 中用 `%n`，名称依序进入 `ColumnArgs`；隐藏生成列直接以内嵌 `(expression)` 表示。
+- `IngestIndexInfo`：单个待修复索引的快照。`SchemaName`、`TableName`、`ColumnList`、`ColumnArgs`、`IndexInfo` 在更新阶段填充；`IsPrimary` 在录制 job 或目标表索引时确定；`Updated` 是能否被 `Iterate` 暴露的门闩。普通列在 `ColumnList` 中用 `%n`，名称依序进入 `ColumnArgs`；隐藏生成列直接以内嵌 `(expression)` 表示。
 - `IngestRecorder`：核心容器。私有 `items` 的形状为 `HashMap<table_id, HashMap<index_id, IngestIndexInfo>>`；`foreignKeyRecordManager` 在首次成功完成 `UpdateIndexInfo` 后变为 `Some`，其 `pub(crate)` 可见性仅服务同 crate 测试辅助。
 - 包级 `New()` 与 `IngestRecorder::New()`：都创建空 `items`，并保持外键管理器为 `None`。包级函数用于对齐 Go 的 `ingestrec.New()` 调用形状。
+- `AddGlobalIndexes` 接受共享模型中的目标表，记录分区表的 public 全局索引，沿用表 ID、索引 ID 和主键标志。调用方决定是否发生了 ID 映射。
 - `notIngestJob`、`notReorgTypeJob`、`notSynced`：三个内部过滤器。分别排除无 `ReorgMeta`/非 `ReorgType::Ingest`、非 `AddIndex`/`AddPrimaryKey`/`ModifyColumn`、以及未到终态的 job；子 job 的合法终态是 `Done`，主 job 要求 `Synced`。
 - `TryAddJob(job, isSubJob)`：公开录制入口。AddIndex/AddPrimaryKey 解析 `GetFinishedModifyIndexArgs` 的 `IndexArgs`；ModifyColumn 解析 `GetFinishedModifyColumnArgs` 的 `NewIndexIDs`。新记录均为 `Updated=false`，AddPrimaryKey 才设置 `IsPrimary=true`。
 - `RewriteTableID(rewriteFunc)`：逐表调用映射函数，接收 `(new_id, skip)`；`skip=true` 丢弃整表记录。它先构造新 map，全部成功后才替换原 map。
@@ -46,7 +47,7 @@
 
 RustCodeGraph 对 `TryAddJob` 的 callee 边明确指向三个过滤器；对目标文件未检出 Rust 生产 caller。Rust 测试接线由 `lib.rs` 的 `#[cfg(test)]` 模块完成：`ingest_recorder_test.rs` 做细粒度行为测试，`parity_test.rs` 串联公开契约，`export_test.rs` 暴露仅测试使用的 FK map 观察口。
 
-已验证的 Go 上游为 `br/pkg/stream/rewrite_meta_rawkv.go::tryRecordIngestIndex`：普通 job 以 `isSubJob=false` 录制，多 schema job 转换为 proxy job 后以 `true` 录制。Go 中游 `br/pkg/task/stream.go::rangeFilterFromIngestRecorder` 调用表 ID 重写；Go 下游 `br/pkg/restore/log_client/client.go::generateRepairIngestIndexSQLs` 调用更新及两类迭代，`RepairIngestIndex` 在 schema reload 之后进入实际修复阶段。这些 Go 边说明设计位置，不等价于 Rust 已接入同一生产链。
+已验证的 Go 上游为 `br/pkg/stream/rewrite_meta_rawkv.go::tryRecordIngestIndex`：普通 job 以 `isSubJob=false` 录制，多 schema job 转换为 proxy job 后以 `true` 录制。Go 中游 `br/pkg/task/stream.go::rangeFilterFromIngestRecorder` 调用表 ID 重写；Go 的快照恢复和 PiTR 在各自阶段完成后调用 `AddGlobalIndexes`，由 `br/pkg/restore/indexrepair/index_repair.go` 统一生成和执行修复 SQL。Rust 的该入口当前由独立测试覆盖，业务接线仍依赖恢复任务提供分区映射和目标 schema。
 
 ## 错误处理与边界
 
@@ -67,7 +68,7 @@ RustCodeGraph 对 `TryAddJob` 的 callee 边明确指向三个过滤器；对目
 
 ## 与 Go 版本的对应关系
 
-`ingest_recorder_test.rs` 对应 Go `ingest_recorder_test.go`，覆盖 Txn/DropIndex/RollbackDone 跳过、主索引和子 job 录制、列表示、表 ID 重写及 FK 组合；`parity_test.rs::go_rust_public_contract_matches` 额外把公开路径串成端到端契约。
+`ingest_recorder_test.rs` 对应 Go `ingest_recorder_test.go`，覆盖全局索引的分区、公有状态和主键筛选，以及 Txn/DropIndex/RollbackDone 跳过、主索引和子 job 录制、列表示、表 ID 重写及 FK 组合；`parity_test.rs::go_rust_public_contract_matches` 额外把公开路径串成端到端契约。
 
 可见差异有三点。第一，Go `New()` 返回指针，Rust 返回拥有所有权的值。第二，Go 直接使用 TiDB 的 `model`、`infoschema`、`context.Context` 和丰富的 `IndexInfo`；Rust 通过 `model_stub.rs` 的本地类型与 trait 隔离这些依赖，所以不能仅凭 API 同名推断已经和 Go 生产对象互通。第三，Go `UpdateIndexInfo` 写开始/结束日志并记录耗时，Rust 只保留未使用的 `Instant`；Go `IterateForeignKeys` 假定 manager 已初始化并会在 nil 时 panic，Rust 生产方法把未初始化视为空集合。
 

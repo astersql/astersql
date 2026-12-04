@@ -64,7 +64,7 @@ RustCodeGraph 显示生产源文件本身目前只被 `import_test.rs` 直接作
 - 下载前检查 context；下载重试循环和退避等待也检查取消。`snapshot_context` 让公共 restorer 的取消可中断具体 importer。测试 `test_parent_cancellation_interrupts_peer_backoff_without_another_rpc` 与 `test_probe_error_falls_back_and_real_context_cancel_stops` 覆盖此行为。
 - 下载 RPC transport 错误按已知 BR code、context canceled、带 code 的未知 RPC 状态或普通错误分类；尝试耗尽时把历次消息用分号聚合。响应中的 `Error`、ingest 响应中的 `Error`、缺失 leader 都转换为本地 `Error`。
 - `CheckPeerDownloadRetrySupport` 的探测错误是可降级条件；`CheckBatchDownloadLatestMVCCSupport` 的错误则保持严格并阻止启用对应路径。离线 Store 不参与能力探测。
-- `Close` 会运行全部关闭回调，忽略并记录回调错误，仍以 `CloseGrpcClient` 的结果作为返回值；回调临时取出后又放回，因此重复 Close 会重复执行它们，`test_close_ignores_callback_errors_and_repeats_callbacks` 对此有断言。
+- `Close` 会运行全部关闭回调，忽略并记录回调错误，仍以 `CloseGrpcClient` 的结果作为返回值；关闭回调和 gRPC client 每个实例各执行一次。重复调用返回首次 gRPC 关闭结果。
 - `Mutex::lock().unwrap()`、`Condvar::wait(...).unwrap()` 会在锁中毒时 panic；`SnapshotFileImporter` 也串行化所有 Import/Close/背压调用。这些是当前实现边界，不是可恢复错误路径。
 
 ## 并发与资源生命周期
@@ -75,7 +75,7 @@ PD 扫描使用 `pdReqTokens`，其容量来自 `scanConcurrency`；值为零时
 
 当前 Rust `SnapFileImporter::Import` 在持有适配器互斥锁时按 Region、文件组、文件和 peer 顺序执行，没有像 Go 版本那样创建 Region worker pool，也没有在单个 Region 内按文件组/peer 并行发起 batch 请求。因此令牌池与背压接口已存在并可保护来自多个上层任务的资源，但 `SnapshotFileImporter` 的外层互斥锁会使通过该适配器进入的导入串行。`import_test.rs` 中以“parallelizes”命名的用例当前主要验证请求数量和汇总后的 ingest metas，不足以证明真实并行度或性能。
 
-构造回调属于初始化阶段；before-ingest 回调返回的延迟清理仅在所有 Region 成功后执行，当前没有 scope guard 保证中途错误时执行。关闭回调会在每次 `Close` 被调用时重复运行，最后关闭 gRPC client。调用者应在所有 restorer worker `WaitUntilFinish` 后再 Close，避免关闭仍在使用的客户端。
+构造回调属于初始化阶段；before-ingest 回调返回的延迟清理仅在所有 Region 成功后执行，当前没有 scope guard 保证中途错误时执行。首次 `Close` 按注册顺序执行关闭回调，然后关闭 gRPC client。调用者应在所有 restorer worker `WaitUntilFinish` 后再 Close，避免关闭仍在使用的客户端。
 
 ## 与 Go 版本的对应关系
 

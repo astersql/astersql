@@ -21,7 +21,7 @@
 //! 过滤三条件与 Go 一致：必须是 Ingest 重组、AddIndex/AddPrimaryKey/ModifyColumn、
 //! 主 job 为 Synced（子 job 允许 Done）。`RewriteTableID` 用于表 ID 重映射。
 //! 数据流：TryAddJob 写入粗粒度 IndexID → UpdateIndexInfo 补全可执行 SQL 片段 →
-//! 修复阶段先 IterateForeignKeys 再 Iterate 产出索引。本文件仅注释，不改行为。
+//! 修复阶段先 IterateForeignKeys 再 Iterate 产出索引。
 //! 与 Go 对齐点包括：子 job Done、缺库硬错误、隐藏列表达式内嵌、前缀长度括号。
 //! Instant 计时字段保留以对齐 Go 埋点形状，当前未向外暴露耗时。
 //! foreignKeyRecordManager 在首次 UpdateIndexInfo 前为 None，IterateForeignKeys 空成功。
@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use astersql_errors::SharedError;
+use astersql_meta_model::{SchemaState, TableInfo};
 
 use crate::foreign_key::{
     ForeignKeyRecord, ForeignKeyRecordManager, NewForeignKeyRecordManagerForTables,
@@ -72,6 +73,25 @@ pub fn New() -> IngestRecorder {
 }
 
 impl IngestRecorder {
+    /// Record global indexes after restore remaps a partitioned table's IDs.
+    /// The caller decides whether the source and target IDs differ.
+    pub fn AddGlobalIndexes(&mut self, table: Option<&TableInfo>) {
+        let Some(table) = table.filter(|table| table.Partition.is_some()) else {
+            return;
+        };
+        for index in &table.Indices {
+            if index.Global && index.State == SchemaState::Public {
+                self.items.entry(table.ID).or_default().insert(
+                    index.ID,
+                    IngestIndexInfo {
+                        IsPrimary: index.Primary,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
     // 与 Go New 相同：仅分配空 map，不预填外键管理器。
     pub fn New() -> Self {
         Self {

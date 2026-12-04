@@ -647,12 +647,15 @@ fn test_init_full_cluster_restore() {
 }
 
 // 捕获限速与 Close 调用顺序，替代真实 TiKV importer。
+#[derive(Default)]
 struct RecordingImporter {
     inner: MemImporterClient,
     error_store: u64,
     delay_ms: u64,
     recorded: Mutex<Vec<u64>>,
     reset_failures: Mutex<usize>,
+    closes: AtomicUsize,
+    close_error: Option<Error>,
 }
 
 impl ImporterClient for RecordingImporter {
@@ -704,6 +707,10 @@ impl ImporterClient for RecordingImporter {
         self.inner.RemoveForcePartitionRange(c, id, r)
     }
     fn CloseGrpcClient(&self) -> Result<()> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = &self.close_error {
+            return Err(error.clone());
+        }
         self.inner.CloseGrpcClient()
     }
 }
@@ -727,11 +734,8 @@ fn test_set_speed_limit() {
     client.meta_client = Some(Arc::new(MemSplitClient::default()));
     let ctx = Context::Background();
     let importer = Arc::new(RecordingImporter {
-        inner: MemImporterClient::default(),
-        error_store: 0,
         delay_ms: 100,
-        recorded: Mutex::new(Vec::new()),
-        reset_failures: Mutex::new(0),
+        ..Default::default()
     });
     let start = Instant::now();
     MockCallSetSpeedLimit(&ctx, importer.clone(), &mut client, 10).unwrap();
@@ -758,11 +762,8 @@ fn test_set_speed_limit() {
     let mut client2 = NewRestoreClient(pd2.clone(), pd2);
     client2.meta_client = Some(Arc::new(MemSplitClient::default()));
     let importer2 = Arc::new(RecordingImporter {
-        inner: MemImporterClient::default(),
         error_store: 999999,
-        delay_ms: 0,
-        recorded: Mutex::new(Vec::new()),
-        reset_failures: Mutex::new(0),
+        ..Default::default()
     });
     let err = MockCallSetSpeedLimit(&ctx, importer2.clone(), &mut client2, 2).unwrap_err();
     assert!(err.msg.contains("999999") || err.msg.contains("ERROR"));
@@ -786,11 +787,8 @@ fn test_set_speed_limit_close_callback_idempotent() {
         stores: stores.clone(),
     });
     let recording = Arc::new(RecordingImporter {
-        inner: MemImporterClient::default(),
-        error_store: 0,
-        delay_ms: 0,
-        recorded: Mutex::new(Vec::new()),
         reset_failures: Mutex::new(2),
+        ..Default::default()
     });
     let import_client: Arc<dyn ImporterClient> = recording.clone();
     let closed = Arc::new(Mutex::new(false));
@@ -1070,6 +1068,78 @@ fn test_set_rewrite_mode_uses_cluster_capability_probe() {
     let mut client = NewRestoreClient(pd.clone(), pd);
     client.SetRewriteMode(&Context::Background());
     assert_eq!(client.GetRewriteMode(), RewriteMode::RewriteModeKeyspace);
+}
+
+#[test]
+fn TestSnapClientCloseClosesImporterWithoutRestorer() {
+    let stores = vec![metapb::Store {
+        Id: 1,
+        State: metapb::StoreState::Up,
+        ..Default::default()
+    }];
+    let pd = Arc::new(MemPdClient {
+        cluster_id: 1,
+        stores: stores.clone(),
+    });
+    let mut client = NewRestoreClient(pd.clone(), pd);
+    client.SetConcurrencyPerStore(1);
+    client.SetRateLimit(128);
+    let transport = Arc::new(RecordingImporter {
+        close_error: Some(Error::new("close transport failed")),
+        ..Default::default()
+    });
+    client
+        .initClients(
+            &Context::Background(),
+            None,
+            false,
+            false,
+            Arc::new(MemSplitClient::default()),
+            transport.clone(),
+            stores,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(client.restorer.is_none());
+    assert_eq!(
+        transport.inner.speed_limits.lock().unwrap()[&1].SpeedLimit,
+        128
+    );
+    client.Close();
+    client.Close();
+    assert_eq!(transport.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        transport.inner.speed_limits.lock().unwrap()[&1].SpeedLimit,
+        0
+    );
+}
+
+#[test]
+fn test_snap_client_closes_transport_if_importer_initialization_fails() {
+    let mut client = NewRestoreClientForTest();
+    client.SetConcurrencyPerStore(0);
+    let transport = Arc::new(RecordingImporter {
+        close_error: Some(Error::new("close transport failed")),
+        ..Default::default()
+    });
+    let err = client
+        .initClients(
+            &Context::Background(),
+            None,
+            false,
+            false,
+            Arc::new(MemSplitClient::default()),
+            transport.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap_err();
+    assert!(err.msg.contains("concurrencyPerStore"));
+    assert!(client.importer.is_none());
+    client.Close();
+    assert_eq!(transport.closes.load(Ordering::SeqCst), 1);
 }
 
 struct CloseRecordingRestorer(Arc<AtomicUsize>);

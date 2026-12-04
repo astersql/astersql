@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-1. 定义恢复检查点的稳定接口：通用的元数据、range 数据、checksum、存在性、清理、Runner 启动和关闭；日志恢复额外包括进度、摄入索引修复 SQL 与底层 Storage 暴露。
+1. 定义恢复检查点的稳定接口：通用的元数据、range 数据、checksum、存在性、清理、Runner 启动和关闭；快照和日志恢复共用索引修复 SQL 检查点，日志恢复额外包括进度和底层 Storage 暴露。
 2. 选择持久化后端：`TableMetaManager` 把状态放在按 restore ID 隔离的 TiDB 数据库表中，`StorageMetaManager` 把状态放在按 cluster/task 隔离的对象路径中。
 3. 组装 Runner：把后端转换为 `CheckpointStorage`，注入 value marshaler、可选 cipher 和 tick/retry 配置，然后启动恢复专用主循环。恢复路径不需要 checkpoint lock，因此 lock tick 固定为 `Duration::ZERO`。
 4. 管理资源所有权：表后端为普通元数据操作和 Runner 各持有一个 session；启动 Runner 时转移 runner session，关闭 manager 时释放尚未转移的 session。对象存储后端持有 `Arc<dyn Storage>`，无需显式关闭。
@@ -21,8 +21,9 @@
 - `SnapshotMetaManagerT = dyn SnapshotMetaManager`、`LogMetaManagerT = dyn LogMetaManager`：与 Go 的公开别名对应的 trait-object 别名。实际传递时通常还需 `&dyn ...`、`Box<dyn ...>` 或 `Arc<dyn ...>`。
 - `tickDurationConfig`：包含 `tickDurationForFlush`、`tickDurationForChecksum`、`retryDuration`。字段公开但类型名不是公开命名风格；场景测试会覆盖字段以缩短等待。
 - `DefaultTickDurationConfig()`：从 `checkpoint.rs` 的 `defaultTickDurationForFlush`、`defaultTickDurationForChecksum`、`defaultRetryDuration` 构造正式默认配置。
-- `SnapshotMetaManager: Send + Sync`：固定使用 `RestoreKeyType`、`RestoreValueType` 和 `CheckpointMetadataForSnapshotRestore`，提供 data/checksum/meta 的加载保存、存在性、清理、Runner 启动与关闭。
-- `LogMetaManager: Send + Sync`：固定使用 `LogRestoreKeyType`、稀疏写入值 `LogRestoreValueType`、落盘读取值 `LogRestoreValueMarshaled` 和 `CheckpointMetadataForLogRestore`；额外提供 progress、ingest-index repair SQL 与 `TryGetStorage()`。
+- `SnapshotMetaManager: IndexRepairMetaManager`：固定使用 `RestoreKeyType`、`RestoreValueType` 和 `CheckpointMetadataForSnapshotRestore`，提供 data/checksum/meta 的加载保存、存在性、清理、Runner 启动与关闭。
+- `IndexRepairMetaManager: Send + Sync` 提供索引和外键修复 SQL 的加载、保存和存在性探测。快照和日志 manager 均通过该接口沿用各自任务命名空间。
+- `LogMetaManager: IndexRepairMetaManager`：固定使用 `LogRestoreKeyType`、稀疏写入值 `LogRestoreValueType`、落盘读取值 `LogRestoreValueMarshaled` 和 `CheckpointMetadataForLogRestore`；额外提供 progress 与 `TryGetStorage()`。
 
 ### 表后端
 
@@ -30,7 +31,7 @@
 - `TableManagerKind::{Snapshot, Log}`：构造时写入的角色标记，目前仅保留角色信息，没有运行时行为。
 - `NewSnapshotTableMetaManager()`、`NewLogTableMetaManager()`：各创建两个 session，并把数据库名变为 `{base}_{restoreID}`，分别返回 `Box<dyn SnapshotMetaManager>` 与 `Box<dyn LogMetaManager>`。
 - `TableMetaManager::with_session()`：在 `se` 的 mutex 锁内执行闭包；`Close()` 已取走 session 时返回 `Error("session closed")`。
-- 两个 trait impl：通用 data/checksum/meta 操作委托给 `selectCheckpointData`、`selectCheckpointChecksum`、`selectCheckpointMeta`、`insertCheckpointMeta`；日志 impl 还用 progress/ingest 表名复用同一套单行元数据读写函数。
+- 两个 trait impl：通用 data/checksum/meta 操作委托给 `selectCheckpointData`、`selectCheckpointChecksum`、`selectCheckpointMeta`、`insertCheckpointMeta`；日志进度和共享的索引修复接口分别用 progress 和 ingest 表名复用同一套元数据读写函数。
 
 ### 外部存储后端
 
@@ -48,9 +49,9 @@
 
 ### 保存和恢复元数据
 
-对表后端，`SaveCheckpointMetadata` 先通过 `initCheckpointTable` 确保 data/checksum 表存在，再通过 `insertCheckpointMeta` 写 meta 表；加载时由 restricted SQL executor 调用 `selectCheckpointMeta` 并填充默认构造的元数据对象。progress 与 ingest repair SQL 使用各自表名复用这套机制。存在性检查只查询 InfoSchema 中对应 meta/progress/ingest 表。
+对表后端，`SaveCheckpointMetadata` 先通过 `initCheckpointTable` 确保 data/checksum 表存在，再通过 `insertCheckpointMeta` 写 meta 表；加载时由 restricted SQL executor 调用 `selectCheckpointMeta` 并填充默认构造的元数据对象。日志进度与快照/日志索引修复 SQL 使用各自表名复用这套机制。存在性检查只查询 InfoSchema 中对应 meta/progress/ingest 表。
 
-对对象存储后端，保存/加载直接根据 `taskName` 计算 meta、progress 或 ingest-index 路径并调用通用 JSON 元数据辅助函数。存在性调用 `FileExists`，不会读取并反序列化对象；因此“存在”不等于内容可解析。
+对对象存储后端，保存/加载直接根据 `taskName` 计算 meta、progress 或 ingest-index 路径并调用通用 JSON 元数据辅助函数。存在性调用 `FileExists`，不会读取并反序列化对象；加载时仍需解析检查点内容。修复 SQL 在删除原索引前持久化，可供快照恢复跳过已完成的导入及校验阶段。当前 Rust 快照任务尚未接入这条续跑路径。
 
 ### 加载已完成范围与 checksum
 
@@ -131,7 +132,8 @@ manager 本身没有 Drop 实现，因此调用方应显式 `Close()` 表后端�
 | Go | Rust | 说明 |
 | --- | --- | --- |
 | 泛型 `MetaManager[K,SV,LV,M]` | `SnapshotMetaManager` | Rust 固定快照类型，避免公开泛型组合。|
-| 泛型 `LogMetaManager[...]` | `LogMetaManager` | Rust 固定日志类型，并保留额外 progress/ingest/storage 方法。
+| 泛型 `LogMetaManager[...]` | `LogMetaManager` | Rust 固定日志类型，并保留额外 progress 和 storage 方法。 |
+| `IndexRepairMetaManager` | `IndexRepairMetaManager` | 快照和日志 manager 共用索引修复 SQL 接口。 |
 
 明确差异包括：Rust trait 要求 `Send + Sync`；table session 有 mutex 和关闭后错误；Rust meta 保存不接受 nil；Rust 构造器返回 trait object；当前 `kind` 字段是 Rust 侧角色记录而非 Go 字段。
 

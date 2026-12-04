@@ -15,3 +15,4 @@ lane = 1
 
 [dependencies]
 "astersql-errors" = { package = "astersql-errors", path = "../../../../pkg/errors" }
+astersql-meta-model = { path = "../../../../pkg/meta/model" }

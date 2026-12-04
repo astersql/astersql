@@ -285,7 +285,7 @@ fn test_unproper_config_snap_importer() {
 
 /// Go `Close` logs callback failures, continues closing, and keeps callbacks registered.
 #[test]
-fn test_close_ignores_callback_errors_and_repeats_callbacks() {
+fn test_close_ignores_callback_errors_and_only_runs_callbacks_once() {
     let ctx = Context::Background();
     let first_calls = Arc::new(AtomicI32::new(0));
     let second_calls = Arc::new(AtomicI32::new(0));
@@ -317,8 +317,8 @@ fn test_close_ignores_callback_errors_and_repeats_callbacks() {
 
     assert!(importer.Close().is_ok());
     assert!(importer.Close().is_ok());
-    assert_eq!(first_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(second_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(second_calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

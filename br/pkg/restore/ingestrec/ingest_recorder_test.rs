@@ -152,6 +152,76 @@ struct MockIS {
     tables_by_name: HashMap<(String, String), TableInfo>,
 }
 
+#[test]
+fn test_add_global_indexes_commit_3305e79() {
+    use astersql_meta_model::{
+        IndexInfo as RestoredIndex, PartitionInfo, SchemaState, TableInfo as RestoredTable,
+    };
+
+    let mut schema = base_xy_schema();
+    let table = schema.tables_by_id.get_mut(&TableID).unwrap();
+    for id in 2..=4 {
+        let mut index = table.Indices[0].clone();
+        index.ID = id;
+        index.Name = CIStr::new(format!("idx_{id}"));
+        table.Indices.push(index);
+    }
+    let mut restored = RestoredTable {
+        ID: TableID,
+        Indices: vec![
+            RestoredIndex {
+                ID: 1,
+                Global: true,
+                State: SchemaState::Public,
+                ..Default::default()
+            },
+            RestoredIndex {
+                ID: 2,
+                Global: true,
+                Primary: true,
+                State: SchemaState::Public,
+                ..Default::default()
+            },
+            RestoredIndex {
+                ID: 3,
+                State: SchemaState::Public,
+                ..Default::default()
+            },
+            RestoredIndex {
+                ID: 4,
+                Global: true,
+                State: SchemaState::WriteReorganization,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let mut recorder = New();
+    recorder.AddGlobalIndexes(None);
+    recorder.AddGlobalIndexes(Some(&restored));
+    recorder.UpdateIndexInfo(&Context, &schema).unwrap();
+    recorder
+        .Iterate(|_, _, _| panic!("index recorded for a non-partitioned table"))
+        .unwrap();
+
+    restored.Partition = Some(PartitionInfo::default());
+    recorder.AddGlobalIndexes(Some(&restored));
+    recorder.AddGlobalIndexes(Some(&restored));
+    recorder.UpdateIndexInfo(&Context, &schema).unwrap();
+    let mut recorded = Vec::new();
+    recorder
+        .Iterate(|table_id, index_id, index| {
+            assert_eq!(table_id, TableID);
+            assert_eq!(index.ColumnList, "%n,%n");
+            recorded.push((index_id, index.IsPrimary));
+            Ok(())
+        })
+        .unwrap();
+    recorded.sort_unstable();
+    assert_eq!(recorded, [(1, false), (2, true)]);
+}
+
 impl InfoSchema for MockIS {
     fn GetTableReferredForeignKeys(&self, schema_l: &str, table_l: &str) -> Vec<ReferredFKInfo> {
         self.referred
