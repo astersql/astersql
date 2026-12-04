@@ -10,12 +10,165 @@ use astersql_mvservice::{
     server_maintainer::{
         Cancellation, ServerDiscovery, ServerInfo, latest_server_infos_by_instance,
     },
-    service::{MLogPurgeTask, MVMetricsReporter, MVServiceMetricsSnapshot, MViewTask},
-    task_handler::{ERR_MV_TASK_CANCELED_MANUALLY, MVTaskHandler, SessionPool},
-    time_proxy::{Timestamp, unix},
+    service::{
+        MLogPurgeTask, MVMetricsReporter, MVServiceMetricsSnapshot, MViewTask,
+        RefreshAlertIdentity, RefreshAlertState,
+    },
+    service_settings::DEFAULT_MV_HISTORY_GC_MAX_RECORDS,
+    task_handler::{
+        ERR_MV_TASK_CANCELED_MANUALLY, MLogAccumulationTask, MVTaskHandler, SessionPool,
+    },
+    time_proxy::{Timestamp, unix, unix_milli},
 };
 
-use super::{ConcreteSession, SessionError, SessionResult, ast, mview_refresh};
+use astersql_sessiontxn_staleread::{TSO_LOGICAL_BITS, extract_physical};
+
+use super::{
+    ConcreteSession, SessionError, SessionResult, ast, dispatch::quote_argument, mview_refresh,
+};
+
+const HISTORY_BATCH_SIZE: u64 = 10_000;
+const REFRESH_ALERT_BATCH_SIZE: usize = 128;
+const HISTORY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+
+struct HistoryTable {
+    table: &'static str,
+    prefix: &'static str,
+    status_index: &'static str,
+    orphaned_reason: &'static str,
+}
+
+const REFRESH_HISTORY: HistoryTable = HistoryTable {
+    table: "mysql.tidb_mview_refresh_hist",
+    prefix: "REFRESH",
+    status_index: "idx_refresh_status_start_time",
+    orphaned_reason: "task heartbeat expired before refresh history finalize",
+};
+
+const PURGE_HISTORY: HistoryTable = HistoryTable {
+    table: "mysql.tidb_mlog_purge_hist",
+    prefix: "PURGE",
+    status_index: "idx_purge_status_start_time",
+    orphaned_reason: "task heartbeat expired before purge history finalize",
+};
+
+fn timestamp_literal(timestamp: Timestamp) -> SessionResult<String> {
+    let micros = i64::try_from(timestamp.div_euclid(1000))
+        .map_err(|error| SessionError::new(error.to_string()))?;
+    let time = chrono::DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| SessionError::new("invalid MV maintenance timestamp"))?;
+    Ok(quote_argument(
+        &time.format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
+    ))
+}
+
+fn cutoff_millis(current_tso: u64, age: Duration) -> i64 {
+    let physical = extract_physical(current_tso);
+    physical
+        .saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX))
+        .max(0)
+}
+
+fn optional_number<T: std::str::FromStr>(value: &str) -> SessionResult<Option<T>>
+where
+    T::Err: std::fmt::Display,
+{
+    if value == "<nil>" || value.eq_ignore_ascii_case("null") {
+        Ok(None)
+    } else {
+        value
+            .parse()
+            .map(Some)
+            .map_err(|error: T::Err| SessionError::new(error.to_string()))
+    }
+}
+
+fn execute_history_batch(
+    cancel: &Cancellation,
+    session: &ConcreteSession,
+    statement: &str,
+) -> SessionResult<u64> {
+    if cancel.is_canceled() {
+        return Err(SessionError::new(
+            "materialized view maintenance has stopped",
+        ));
+    }
+    mview_refresh::sql(session, statement)?;
+    Ok(session.session_vars.StmtCtx.AffectedRows())
+}
+
+fn execute_history_batches(
+    cancel: &Cancellation,
+    session: &ConcreteSession,
+    statement: &str,
+) -> SessionResult<()> {
+    while execute_history_batch(cancel, session, statement)? >= HISTORY_BATCH_SIZE {}
+    Ok(())
+}
+
+impl HistoryTable {
+    fn reconcile_statement(&self, heartbeat_cutoff: &str) -> String {
+        let Self {
+            table,
+            prefix,
+            status_index,
+            orphaned_reason,
+        } = self;
+        format!(
+            "UPDATE {table} FORCE INDEX ({status_index})
+             SET {prefix}_STATUS='orphaned',
+                 {prefix}_END_TIME=IFNULL({prefix}_END_TIME,NOW(6)),
+                 {prefix}_DURATION_SEC=IFNULL({prefix}_DURATION_SEC,CASE WHEN {prefix}_START_TIME IS NULL THEN NULL ELSE TIMESTAMPDIFF(MICROSECOND,{prefix}_START_TIME,NOW(6))/1000000.0 END),
+                 {prefix}_FAILED_REASON=IFNULL({prefix}_FAILED_REASON,'{orphaned_reason}')
+             WHERE {prefix}_STATUS='running' AND COALESCE(LAST_HEARTBEAT_TIME,{prefix}_START_TIME)<{heartbeat_cutoff}
+             ORDER BY {prefix}_JOB_ID LIMIT {HISTORY_BATCH_SIZE}"
+        )
+    }
+
+    fn delete_statement(&self, comparison: &str, limit: u64) -> String {
+        let Self { table, prefix, .. } = self;
+        format!(
+            "DELETE FROM {table} WHERE ({prefix}_STATUS IS NULL OR {prefix}_STATUS<>'running')
+             AND {prefix}_JOB_ID {comparison} ORDER BY {prefix}_JOB_ID LIMIT {limit}"
+        )
+    }
+
+    fn purge_by_count(
+        &self,
+        cancel: &Cancellation,
+        session: &ConcreteSession,
+        max_records: u64,
+    ) -> SessionResult<()> {
+        if max_records == 0 || cancel.is_canceled() {
+            return Ok(());
+        }
+        let count_sql = format!(
+            "SELECT COUNT(*), MIN({}_JOB_ID) FROM {}",
+            self.prefix, self.table
+        );
+        let rows = mview_refresh::rows(session, &count_sql)?;
+        let Some([count, min_job_id]) = rows.first().map(Vec::as_slice) else {
+            return Ok(());
+        };
+        let mut remaining = optional_number::<u64>(count)?
+            .unwrap_or(0)
+            .saturating_sub(max_records);
+        let Some(min_job_id) = optional_number::<u64>(min_job_id)? else {
+            return Ok(());
+        };
+        let comparison = format!(">= {min_job_id}");
+        while remaining > 0 {
+            let batch = remaining.min(HISTORY_BATCH_SIZE);
+            let affected =
+                execute_history_batch(cancel, session, &self.delete_statement(&comparison, batch))?;
+            if affected < batch {
+                break;
+            }
+            remaining = remaining.saturating_sub(affected);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Task {
@@ -396,10 +549,281 @@ impl MVTaskHandler for SqlMaintenance {
         ctx: &Cancellation,
         _: &dyn SessionPool,
     ) -> Result<BTreeMap<i64, MViewTask>, String> {
-        Ok(self
-            .load(ctx, Task::Refresh)?
-            .map(|(id, next)| (id, MViewTask::new(id, next)))
-            .collect())
+        self.with_session(ctx, |session| {
+            let rows = mview_refresh::rows(
+                session,
+                "SELECT MVIEW_ID, NEXT_REFRESH_UNIX_SECONDS, LAST_SUCCESS_READ_TSO
+                FROM mysql.tidb_mview_refresh_info WHERE NEXT_REFRESH_UNIX_SECONDS IS NOT NULL",
+            )?;
+            let schema = session.domain().info_schema();
+            let mut tasks = BTreeMap::new();
+            for row in rows {
+                let [id, next, tso] = row.as_slice() else {
+                    return Err(SessionError::new("invalid MV refresh metadata row"));
+                };
+                let (Some(id), Some(next)) =
+                    (optional_number::<i64>(id)?, optional_number::<i64>(next)?)
+                else {
+                    continue;
+                };
+                if id <= 0 {
+                    continue;
+                }
+                let tso = optional_number::<u64>(tso)?.unwrap_or_default();
+                let identity = schema.TableByID(id).and_then(|table| {
+                    let meta = table.ModelMeta().ok()?;
+                    let db = astersql_infoschema::SchemaByTable(schema.as_ref(), table.Meta())?;
+                    if db.name.lower.is_empty() || table.Meta().name.lower.is_empty() {
+                        return None;
+                    }
+                    let (warning_seconds, overdue_seconds) = meta
+                        .MaterializedView
+                        .as_ref()
+                        .map(|mv| (mv.AlertWarningSec.max(0), mv.AlertOverdueSec.max(0)))
+                        .unwrap_or_default();
+                    Some(RefreshAlertIdentity {
+                        schema_name: db.name.lower.clone(),
+                        view_name: table.Meta().name.lower.clone(),
+                        warning_seconds,
+                        overdue_seconds,
+                    })
+                });
+                tasks.insert(
+                    id,
+                    MViewTask::new(id, unix(next, 0)).with_refresh_alert_metadata(
+                        identity,
+                        tso,
+                        (tso > 0).then(|| unix_milli(extract_physical(tso))),
+                    ),
+                );
+            }
+            Ok(tasks)
+        })
+    }
+
+    fn sync_mv_refresh_alert_states(
+        &self,
+        ctx: &Cancellation,
+        _: &dyn SessionPool,
+        updated_at: Timestamp,
+        states: &[RefreshAlertState],
+    ) -> Result<(), String> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        self.with_session(ctx, |session| {
+            let updated_at = timestamp_literal(updated_at)?;
+            let (alerted, resolved): (Vec<_>, Vec<_>) = states.iter().filter(|state| state.view_id > 0)
+                .partition(|state| state.level.is_some());
+            for batch in resolved.chunks(REFRESH_ALERT_BATCH_SIZE) {
+                let ids = batch.iter().map(|state| state.view_id.to_string()).collect::<Vec<_>>().join(",");
+                mview_refresh::sql(session, &format!(
+                    "DELETE FROM mysql.tidb_mview_refresh_alert WHERE MVIEW_ID IN ({ids}) AND REFRESH_FAILED IS NULL"
+                ))?;
+                mview_refresh::sql(session, &format!(
+                    "UPDATE mysql.tidb_mview_refresh_alert SET ALERT_LEVEL=NULL, UPDATE_TIME={updated_at}
+                     WHERE MVIEW_ID IN ({ids}) AND REFRESH_FAILED IS NOT NULL AND ALERT_LEVEL IS NOT NULL"
+                ))?;
+            }
+            for batch in alerted.chunks(REFRESH_ALERT_BATCH_SIZE) {
+                let values = batch.iter().map(|state| {
+                    let last_success = state.last_success_time.map(timestamp_literal).transpose()?
+                        .unwrap_or_else(|| "NULL".to_owned());
+                    Ok(format!("({},{},{},'{}',{last_success},{updated_at})",
+                        state.view_id, quote_argument(&state.identity.schema_name),
+                        quote_argument(&state.identity.view_name), state.level.unwrap().as_str()))
+                }).collect::<SessionResult<Vec<_>>>()?.join(",");
+                mview_refresh::sql(session, &format!(
+                    "INSERT INTO mysql.tidb_mview_refresh_alert
+                     (MVIEW_ID,MVIEW_SCHEMA,MVIEW_NAME,ALERT_LEVEL,LAST_SUCCESS_SNAPSHOT_TIME,UPDATE_TIME)
+                     VALUES {values} ON DUPLICATE KEY UPDATE MVIEW_SCHEMA=VALUES(MVIEW_SCHEMA),
+                     MVIEW_NAME=VALUES(MVIEW_NAME), ALERT_LEVEL=VALUES(ALERT_LEVEL),
+                     LAST_SUCCESS_SNAPSHOT_TIME=VALUES(LAST_SUCCESS_SNAPSHOT_TIME), UPDATE_TIME=VALUES(UPDATE_TIME)"
+                ))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn cleanup_stale_mv_refresh_alerts(
+        &self,
+        ctx: &Cancellation,
+        _: &dyn SessionPool,
+    ) -> Result<(), String> {
+        self.with_session(ctx, |session| {
+            mview_refresh::sql(session,
+                "UPDATE mysql.tidb_mview_refresh_alert AS a JOIN mysql.tidb_mview_refresh_info AS i ON a.MVIEW_ID=i.MVIEW_ID
+                 SET a.ALERT_LEVEL=NULL, a.UPDATE_TIME=NOW(6)
+                 WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NULL AND a.ALERT_LEVEL IS NOT NULL")?;
+            mview_refresh::sql(session,
+                "DELETE a FROM mysql.tidb_mview_refresh_alert AS a LEFT JOIN mysql.tidb_mview_refresh_info AS i ON a.MVIEW_ID=i.MVIEW_ID
+                 WHERE i.MVIEW_ID IS NULL OR (a.ALERT_LEVEL IS NULL AND a.REFRESH_FAILED IS NULL)")
+        })
+    }
+
+    fn load_all_tidb_mv_log_accumulation_tasks(
+        &self,
+        ctx: &Cancellation,
+        _: &dyn SessionPool,
+    ) -> Result<BTreeMap<i64, MLogAccumulationTask>, String> {
+        self.with_session(ctx, |session| {
+            let schema = session.domain().info_schema();
+            let mut tasks = BTreeMap::new();
+            for row in
+                mview_refresh::rows(session, "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info")?
+            {
+                let [id] = row.as_slice() else {
+                    return Err(SessionError::new("invalid MV log metadata row"));
+                };
+                let Some(id) = optional_number::<i64>(id)?.filter(|id| *id > 0) else {
+                    continue;
+                };
+                let Some(table) = schema.TableByID(id) else {
+                    continue;
+                };
+                let model = table
+                    .ModelMeta()
+                    .map_err(|error| SessionError::new(error.to_string()))?;
+                let Some(log) = &model.MaterializedViewLog else {
+                    continue;
+                };
+                let (alert_rows, enabled) = log.EffectiveLogAccumulationAlertRows();
+                if !enabled {
+                    continue;
+                }
+                let Some(db) = astersql_infoschema::SchemaByTable(schema.as_ref(), table.Meta())
+                else {
+                    continue;
+                };
+                if db.name.lower.is_empty() || table.Meta().name.lower.is_empty() {
+                    continue;
+                }
+                tasks.insert(
+                    id,
+                    MLogAccumulationTask {
+                        schema_name: db.name.lower.clone(),
+                        log_name: table.Meta().name.lower.clone(),
+                        alert_rows,
+                    },
+                );
+            }
+            Ok(tasks)
+        })
+    }
+
+    fn load_tidb_mv_log_accumulation_row_counts(
+        &self,
+        ctx: &Cancellation,
+        _: &dyn SessionPool,
+        tasks: &BTreeMap<i64, MLogAccumulationTask>,
+    ) -> Result<BTreeMap<i64, u64>, String> {
+        if tasks.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.with_session(ctx, |session| {
+            // The restricted session belongs to this scan and is discarded afterwards.
+            mview_refresh::sql(session, "SET tidb_distsql_scan_concurrency=1")?;
+            let mut counts = BTreeMap::new();
+            for (&id, task) in tasks {
+                if ctx.is_canceled() {
+                    return Err(SessionError::new(
+                        "materialized view maintenance has stopped",
+                    ));
+                }
+                let target = format!(
+                    "{}.{}",
+                    mview_refresh::ident(&task.schema_name),
+                    mview_refresh::ident(&task.log_name)
+                );
+                let rows = match mview_refresh::rows(
+                    session,
+                    &format!(
+                        "SELECT /*+ read_from_storage(tiflash[{target}]) */ COUNT(*) FROM {target}"
+                    ),
+                ) {
+                    Ok(rows) => rows,
+                    Err(_) if session.domain().info_schema().TableByID(id).is_none() => continue,
+                    Err(error) => return Err(error),
+                };
+                let Some([count]) = rows.first().filter(|_| rows.len() == 1).map(Vec::as_slice)
+                else {
+                    return Err(SessionError::new(
+                        "unexpected COUNT(*) result shape for MV log accumulation",
+                    ));
+                };
+                let count = optional_number::<u64>(count)?.ok_or_else(|| {
+                    SessionError::new("unexpected NULL COUNT(*) for MV log accumulation")
+                })?;
+                counts.insert(id, count);
+            }
+            Ok(counts)
+        })
+    }
+
+    fn current_tso(&self, ctx: &Cancellation, _: &dyn SessionPool) -> Result<u64, String> {
+        if ctx.is_canceled() {
+            return Err("materialized view maintenance has stopped".to_owned());
+        }
+        let tso = self
+            .domain()?
+            .storage()
+            .with_storage(|store| store.CurrentVersion("global"))
+            .map_err(|error| error.to_string())?
+            .Ver;
+        if tso == 0 {
+            return Err("get current tso failed: invalid version".to_owned());
+        }
+        Ok(tso)
+    }
+
+    fn purge_mv_history_before_tso(
+        &self,
+        ctx: &Cancellation,
+        _: &dyn SessionPool,
+        current_tso: u64,
+        refresh_retention: Duration,
+        purge_retention: Duration,
+    ) -> Result<(), String> {
+        self.with_session(ctx, |session| {
+            let heartbeat = timestamp_literal(unix_milli(cutoff_millis(
+                current_tso,
+                HISTORY_HEARTBEAT_TIMEOUT,
+            )))?;
+            let mut failures = Vec::new();
+            for (history, retention) in [
+                (&REFRESH_HISTORY, refresh_retention),
+                (&PURGE_HISTORY, purge_retention),
+            ] {
+                let cutoff = if retention.is_zero() {
+                    current_tso
+                } else {
+                    (cutoff_millis(current_tso, retention) as u64) << TSO_LOGICAL_BITS
+                };
+                let reconciled =
+                    execute_history_batches(ctx, session, &history.reconcile_statement(&heartbeat));
+                let expired = execute_history_batches(
+                    ctx,
+                    session,
+                    &history.delete_statement(&format!("< {cutoff}"), HISTORY_BATCH_SIZE),
+                );
+                let capped =
+                    history.purge_by_count(ctx, session, DEFAULT_MV_HISTORY_GC_MAX_RECORDS);
+                for (operation, result) in [
+                    ("reconcile stale running rows", reconciled),
+                    ("purge expired rows", expired),
+                    ("cap history rows", capped),
+                ] {
+                    if let Err(error) = result {
+                        failures.push(format!("{} {operation}: {error}", history.table));
+                    }
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(SessionError::new(failures.join("; ")))
+            }
+        })
     }
 }
 

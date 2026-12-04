@@ -32,6 +32,9 @@ pub(crate) const DEFAULT_MV_BASIC_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_SERVER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_MV_TASK_RETRY_BASE: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_MV_TASK_RETRY_MAX: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_MV_HISTORY_GC_INTERVAL: Duration = Duration::from_secs(20 * 60);
+pub const DEFAULT_MV_HISTORY_GC_RETENTION: Duration = Duration::from_secs(365 * 24 * 3600);
+pub const DEFAULT_MV_HISTORY_GC_MAX_RECORDS: u64 = 1_000_000;
 pub(crate) const DEFAULT_CH_REPLICAS: isize = 100;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -52,6 +55,8 @@ pub struct Config {
     pub server_refresh_interval: Duration,
     pub retry_base_delay: Duration,
     pub retry_max_delay: Duration,
+    pub mview_refresh_hist_retention: Duration,
+    pub mlog_purge_hist_retention: Duration,
     pub server_consistent_hash_replicas: isize,
     pub task_backpressure: TaskBackpressureConfig,
 }
@@ -68,6 +73,8 @@ impl Default for Config {
             server_refresh_interval: DEFAULT_SERVER_REFRESH_INTERVAL,
             retry_base_delay: DEFAULT_MV_TASK_RETRY_BASE,
             retry_max_delay: DEFAULT_MV_TASK_RETRY_MAX,
+            mview_refresh_hist_retention: DEFAULT_MV_HISTORY_GC_RETENTION,
+            mlog_purge_hist_retention: DEFAULT_MV_HISTORY_GC_RETENTION,
             server_consistent_hash_replicas: DEFAULT_CH_REPLICAS,
             task_backpressure: TaskBackpressureConfig::default(),
         }
@@ -109,6 +116,12 @@ pub(crate) fn normalize_mv_service_config(mut config: Config) -> Config {
     }
     if config.retry_max_delay.is_zero() {
         config.retry_max_delay = defaults.retry_max_delay;
+    }
+    if config.mview_refresh_hist_retention.is_zero() {
+        config.mview_refresh_hist_retention = defaults.mview_refresh_hist_retention;
+    }
+    if config.mlog_purge_hist_retention.is_zero() {
+        config.mlog_purge_hist_retention = defaults.mlog_purge_hist_retention;
     }
     if config.server_consistent_hash_replicas <= 0 {
         config.server_consistent_hash_replicas = defaults.server_consistent_hash_replicas;
@@ -285,6 +298,44 @@ impl MVService {
         self.refresh_executor
             .set_backpressure_controller(controller.clone());
         self.purge_executor.set_backpressure_controller(controller);
+    }
+
+    pub fn set_mview_refresh_hist_retention(&self, retention: Duration) -> Result<(), String> {
+        self.set_history_retention(&self.refresh_hist_retention_millis, retention)
+    }
+
+    pub fn set_mlog_purge_hist_retention(&self, retention: Duration) -> Result<(), String> {
+        self.set_history_retention(&self.purge_hist_retention_millis, retention)
+    }
+
+    fn set_history_retention(
+        &self,
+        target: &std::sync::atomic::AtomicU64,
+        retention: Duration,
+    ) -> Result<(), String> {
+        if retention.is_zero() {
+            return Err("history gc retention must be positive".to_owned());
+        }
+        if retention < Duration::from_millis(1) {
+            return Err("history gc retention must be at least 1ms".to_owned());
+        }
+        let millis = u64::try_from(retention.as_millis())
+            .map_err(|_| "history gc retention exceeds the supported range".to_owned())?;
+        target.store(millis, Ordering::SeqCst);
+        self.reschedule_history_gc_earlier(self.history_gc_interval());
+        Ok(())
+    }
+
+    pub fn history_gc_retentions(&self) -> (Duration, Duration) {
+        (
+            Duration::from_millis(self.refresh_hist_retention_millis.load(Ordering::SeqCst)),
+            Duration::from_millis(self.purge_hist_retention_millis.load(Ordering::SeqCst)),
+        )
+    }
+
+    pub(crate) fn history_gc_interval(&self) -> Duration {
+        let (refresh, purge) = self.history_gc_retentions();
+        (refresh.min(purge) / 100).clamp(Duration::from_secs(1), DEFAULT_MV_HISTORY_GC_INTERVAL)
     }
 
     pub(crate) fn retry_delay(&self, retry_count: i64) -> Duration {

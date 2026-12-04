@@ -167,8 +167,8 @@ impl Domain {
     // validation, using the same store path as other instance-local callbacks.
     pub(crate) fn apply_mv_service_sysvar(&self, name: &str) {
         use astersql_sessionctx_vardef::{
-            TiDBMViewTaskMax, TiDBMViewTaskRefreshRatio, TiDBMViewTaskThresholdCPU,
-            TiDBMViewTaskThresholdMemory,
+            TiDBMLogPurgeHistTime, TiDBMViewRefreshHistTime, TiDBMViewTaskMax,
+            TiDBMViewTaskRefreshRatio, TiDBMViewTaskThresholdCPU, TiDBMViewTaskThresholdMemory,
         };
         if !matches!(
             name,
@@ -176,6 +176,8 @@ impl Domain {
                 | TiDBMViewTaskRefreshRatio
                 | TiDBMViewTaskThresholdCPU
                 | TiDBMViewTaskThresholdMemory
+                | TiDBMViewRefreshHistTime
+                | TiDBMLogPurgeHistTime
         ) {
             return;
         }
@@ -196,6 +198,16 @@ impl Domain {
             TiDBMViewTaskRefreshRatio => {
                 if let Ok(ratio) = value.parse() {
                     service.set_refresh_task_concurrency_ratio(ratio);
+                }
+            }
+            TiDBMViewRefreshHistTime | TiDBMLogPurgeHistTime => {
+                if let Ok(hours) = value.parse::<u64>() {
+                    let retention = std::time::Duration::from_secs(hours.saturating_mul(3600));
+                    if name == TiDBMViewRefreshHistTime {
+                        let _ = service.set_mview_refresh_hist_retention(retention);
+                    } else {
+                        let _ = service.set_mlog_purge_hist_retention(retention);
+                    }
                 }
             }
             _ => {

@@ -8465,7 +8465,9 @@ impl ConcreteSession {
                 astersql_sessionctx_vardef::TiDBMViewTaskMax
                 | astersql_sessionctx_vardef::TiDBMViewTaskRefreshRatio
                 | astersql_sessionctx_vardef::TiDBMViewTaskThresholdCPU
-                | astersql_sessionctx_vardef::TiDBMViewTaskThresholdMemory => {
+                | astersql_sessionctx_vardef::TiDBMViewTaskThresholdMemory
+                | astersql_sessionctx_vardef::TiDBMViewRefreshHistTime
+                | astersql_sessionctx_vardef::TiDBMLogPurgeHistTime => {
                     let (normalized, warnings) = self
                         .session_vars
                         .ValidateAndSetGlobalSystemVar(

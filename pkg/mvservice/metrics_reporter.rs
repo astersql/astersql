@@ -34,6 +34,21 @@ impl MVMetricsReporter for PrometheusReporter {
         report_executor("mvlog_purge", snapshot.purge_executor, &mut previous.1);
         set_status("service", "mv_total", snapshot.mv_count);
         set_status("service", "mvlog_total", snapshot.mvlog_count);
+        set_status(
+            "service",
+            "mv_refresh_warning",
+            snapshot.refresh_warning_count,
+        );
+        set_status(
+            "service",
+            "mv_refresh_overdue",
+            snapshot.refresh_overdue_count,
+        );
+        set_status(
+            "service",
+            "mvlog_accumulation",
+            snapshot.log_accumulation_count,
+        );
     }
 
     fn observe_task_duration(&self, task_type: &str, result: &str, duration: Duration) {

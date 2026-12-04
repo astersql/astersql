@@ -62,3 +62,45 @@ fn scalar_callbacks_do_not_add_clamping_absent_from_go() {
     vars.set_circuit_breaker_error_rate_ratio(101);
     assert_eq!(vars.circuit_breaker_error_rate_ratio(), 101);
 }
+
+#[test]
+fn test_init_domain_sys_vars_commit_cf72743() {
+    use astersql_mvservice::{
+        server_maintainer::{Cancellation, ServerDiscovery, ServerInfo},
+        service::MVMetricsReporter,
+        task_handler::{MVTaskHandler, SessionPool},
+    };
+    use astersql_sessionctx_vardef::{TiDBMLogPurgeHistTime, TiDBMViewRefreshHistTime};
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+    struct Helper;
+    impl SessionPool for Helper {}
+    impl MVTaskHandler for Helper {}
+    impl MVMetricsReporter for Helper {}
+    impl ServerDiscovery for Helper {
+        fn get_server_info(&self) -> Result<ServerInfo, String> {
+            Ok(ServerInfo::default())
+        }
+        fn get_all_server_info(
+            &self,
+            _: &Cancellation,
+        ) -> Result<BTreeMap<String, ServerInfo>, String> {
+            Ok(BTreeMap::new())
+        }
+    }
+    let storage =
+        Arc::try_unwrap(NewMockStorage(KVStore::NewMemoryWithWallClockTSO(), None).unwrap())
+            .unwrap_or_else(|_| panic!("mock storage retained"));
+    let domain = crate::Domain::new_mock(storage, Arc::new(crate::KvInfoSchemaLoader::default()));
+    domain.set_global_system_variable(TiDBMViewRefreshHistTime, "48");
+    domain.set_global_system_variable(TiDBMLogPurgeHistTime, "72");
+    let helper = Arc::new(Helper);
+    domain.register_mv_service(helper.clone(), helper).unwrap();
+    let service = domain.get_mv_service().unwrap();
+    let hours = |value| Duration::from_secs(value * 3600);
+    assert_eq!(service.history_gc_retentions(), (hours(48), hours(72)));
+    domain.set_global_system_variable(TiDBMLogPurgeHistTime, "1");
+    assert_eq!(service.history_gc_retentions(), (hours(48), hours(1)));
+    domain.close();
+}

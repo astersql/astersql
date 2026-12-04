@@ -276,3 +276,394 @@ fn test_94c5102_durable_owner_notifier_uses_pooled_sql_sessions() {
     assert!(query(&session, &sql).is_empty());
     notifier.OnRetireOwner();
 }
+
+const FRESHNESS_ALERTS: &str = "mysql.tidb_mview_refresh_alert";
+
+fn tso_at(millis: i64) -> u64 {
+    (millis as u64) << TSO_LOGICAL_BITS
+}
+
+fn insert_history(
+    session: &ConcreteSession,
+    history: &HistoryTable,
+    object_column: &str,
+    tso: u64,
+    object_id: u64,
+    status: &str,
+    start: i64,
+    heartbeat: Option<i64>,
+) {
+    let HistoryTable { table, prefix, .. } = history;
+    let start = timestamp_literal(unix_milli(start)).unwrap();
+    let heartbeat = heartbeat
+        .map(|millis| timestamp_literal(unix_milli(millis)).unwrap())
+        .unwrap_or_else(|| "NULL".into());
+    query(
+        session,
+        &format!(
+            "INSERT INTO {table} ({prefix}_JOB_ID,{object_column},{prefix}_METHOD,{prefix}_STATUS,
+        {prefix}_START_TIME,LAST_HEARTBEAT_TIME,{prefix}_ROWS)
+        VALUES ({tso},{object_id},'manual',{status},{start},{heartbeat},0)"
+        ),
+    );
+}
+
+#[test]
+fn test_commit_cf72743_materialized_view_service_history_maintenance() {
+    let (fixture, session) = create_fixture();
+    let domain = &fixture.domain;
+    let service = domain.get_mv_service().unwrap();
+    service
+        .set_mview_refresh_hist_retention(Duration::from_millis(1))
+        .unwrap();
+    service
+        .set_mlog_purge_hist_retention(Duration::from_millis(1))
+        .unwrap();
+    query(&session, "SET GLOBAL tidb_mview_refresh_hist_time=48");
+    query(&session, "SET GLOBAL tidb_mlog_purge_hist_time=48");
+    assert_eq!(
+        service.history_gc_retentions(),
+        (
+            Duration::from_secs(48 * 3600),
+            Duration::from_secs(48 * 3600)
+        )
+    );
+    let helper = SqlMaintenance::new(domain);
+    let now = extract_physical(
+        helper
+            .current_tso(&Cancellation::default(), helper.as_ref())
+            .unwrap(),
+    );
+    let (old, stale, recent) = (
+        now - 49 * 3_600_000,
+        now - 36 * 3_600_000,
+        now - 2 * 3_600_000,
+    );
+    for (history, object) in [(&REFRESH_HISTORY, "MVIEW_ID"), (&PURGE_HISTORY, "MLOG_ID")] {
+        for (id, tso, status, start, heartbeat) in [
+            (101, tso_at(old), "'success'", old, None),
+            (102, tso_at(old) + 1, "NULL", old, None),
+            (103, tso_at(recent), "'success'", recent, None),
+            (104, tso_at(old) + 2, "'running'", old, Some(now)),
+            (105, tso_at(stale), "'running'", stale, None),
+        ] {
+            insert_history(&session, history, object, tso, id, status, start, heartbeat);
+        }
+    }
+    domain.start_mv_service(None).unwrap();
+    for (history, object) in [(&REFRESH_HISTORY, "MVIEW_ID"), (&PURGE_HISTORY, "MLOG_ID")] {
+        let HistoryTable { table, prefix, .. } = history;
+        eventually(
+            || {
+                query(
+                    &session,
+                    &format!(
+                        "SELECT {object},{prefix}_STATUS FROM {table} WHERE {object} BETWEEN 101 AND 105 ORDER BY {object}"
+                    ),
+                )
+            },
+            vec![
+                vec!["103".to_owned(), "success".to_owned()],
+                vec!["104".to_owned(), "running".to_owned()],
+                vec!["105".to_owned(), "orphaned".to_owned()],
+            ],
+        );
+        assert_eq!(query(&session, &format!(
+            "SELECT {prefix}_END_TIME IS NOT NULL,{prefix}_DURATION_SEC IS NOT NULL,{prefix}_FAILED_REASON IS NOT NULL
+             FROM {table} WHERE {object}=105"
+        )), vec![vec!["1", "1", "1"]]);
+    }
+    domain.close();
+}
+
+#[test]
+fn test_commit_cf72743_materialized_view_service_freshness_and_accumulation() {
+    let (fixture, session) = create_fixture();
+    let domain = &fixture.domain;
+    let helper = SqlMaintenance::new(domain);
+    let cancel = Cancellation::default();
+    assert!(
+        helper
+            .load_all_tidb_mv_log_accumulation_tasks(&cancel, helper.as_ref())
+            .unwrap()
+            .is_empty()
+    );
+    let mut log = (*domain.table_by_name("test", "$mlog$src_runtime").unwrap()).clone();
+    let log_id = log.ID;
+    log.MaterializedViewLog
+        .as_mut()
+        .unwrap()
+        .LogAccumulationAlertRows = Some(1);
+    save_meta(&fixture, log);
+    query(
+        &session,
+        "INSERT INTO src_runtime VALUES (3,3,30), (4,4,40)",
+    );
+    let tasks = helper
+        .load_all_tidb_mv_log_accumulation_tasks(&cancel, helper.as_ref())
+        .unwrap();
+    assert_eq!(tasks[&log_id].alert_rows, 1);
+    assert!(
+        helper
+            .load_tidb_mv_log_accumulation_row_counts(&cancel, helper.as_ref(), &tasks)
+            .unwrap()[&log_id]
+            > 1
+    );
+
+    let now = extract_physical(helper.current_tso(&cancel, helper.as_ref()).unwrap());
+    let mut view = (*domain.table_by_name("test", "mv_runtime").unwrap()).clone();
+    let metadata = view.MaterializedView.as_mut().unwrap();
+    metadata.AlertWarningSec = 3600;
+    metadata.AlertOverdueSec = 7200;
+    let view_id = view.ID;
+    let metadata = metadata.clone();
+    save_meta(&fixture, view);
+    let next = now.div_euclid(1000) + 3600;
+    query(
+        &session,
+        &format!(
+            "UPDATE {REFRESH_INFO} SET NEXT_REFRESH_UNIX_SECONDS={next},LAST_SUCCESS_READ_TSO={} WHERE MVIEW_ID={view_id}",
+            tso_at(now - 5_400_000)
+        ),
+    );
+    for (name, age, enabled) in [
+        ("mv_overdue", 10_800_000, true),
+        ("mv_recovered", 0, true),
+        ("mv_disabled", 0, false),
+    ] {
+        query(
+            &session,
+            &format!("CREATE TABLE {name} (g int,s decimal(65,0),cnt bigint)"),
+        );
+        let mut view = (*domain.table_by_name("test", name).unwrap()).clone();
+        let id = view.ID;
+        view.MaterializedView = Some(metadata.clone());
+        save_meta(&fixture, view);
+        let due = if enabled {
+            next.to_string()
+        } else {
+            "NULL".to_owned()
+        };
+        query(
+            &session,
+            &format!(
+            "INSERT INTO {REFRESH_INFO} (MVIEW_ID,NEXT_REFRESH_UNIX_SECONDS,LAST_SUCCESS_READ_TSO)
+             VALUES ({id},{due},{})", tso_at(now - age)
+        ),
+        );
+        if age == 0 {
+            query(
+                &session,
+                &format!(
+                "INSERT INTO {FRESHNESS_ALERTS} (MVIEW_ID,MVIEW_NAME,ALERT_LEVEL,REFRESH_FAILED)
+                 VALUES ({id},'{name}','overdue','YES')"
+            ),
+            );
+        }
+    }
+    query(
+        &session,
+        &format!(
+            "INSERT INTO {FRESHNESS_ALERTS} (MVIEW_ID,MVIEW_NAME,ALERT_LEVEL)
+         VALUES (-1,'deleted','warning')"
+        ),
+    );
+    let expected = [
+        ["mv_disabled", "", "YES"],
+        ["mv_overdue", "overdue", ""],
+        ["mv_recovered", "", "YES"],
+        ["mv_runtime", "warning", ""],
+    ]
+    .map(|row| row.map(str::to_owned).to_vec())
+    .to_vec();
+    let service = domain.get_mv_service().unwrap();
+    domain.start_mv_service(None).unwrap();
+    eventually(
+        || {
+            query(
+                &session,
+                &format!(
+                    "SELECT MVIEW_NAME,IFNULL(ALERT_LEVEL,''),IFNULL(REFRESH_FAILED,'')
+         FROM {FRESHNESS_ALERTS} ORDER BY 1"
+                ),
+            )
+        },
+        expected,
+    );
+    eventually(
+        || {
+            let snapshot = service.metrics_snapshot();
+            (
+                snapshot.refresh_warning_count,
+                snapshot.refresh_overdue_count,
+                snapshot.log_accumulation_count,
+            )
+        },
+        (1, 1, 1),
+    );
+    for kind in [
+        "mv_refresh_warning",
+        "mv_refresh_overdue",
+        "mvlog_accumulation",
+    ] {
+        eventually(
+            || {
+                astersql_metrics::MVServiceTaskStatusGaugeVec
+                    .with_label_values(&["service", kind])
+                    .get()
+            },
+            1.0,
+        );
+    }
+    domain.close();
+}
+
+#[test]
+fn test_commit_cf72743_history_helper_count_budget_and_separate_retentions() {
+    let (fixture, session) = create_fixture();
+    let helper = SqlMaintenance::new(&fixture.domain);
+    let cancel = Cancellation::default();
+    let current = helper.current_tso(&cancel, helper.as_ref()).unwrap();
+    let now = extract_physical(current);
+    let day = Duration::from_secs(24 * 3600);
+    for (history, object) in [(&REFRESH_HISTORY, "MVIEW_ID"), (&PURGE_HISTORY, "MLOG_ID")] {
+        for (id, hours, status) in [
+            (101, 36, "NULL"),
+            (102, 12, "'success'"),
+            (103, 6, "'success'"),
+            (104, 4, "'running'"),
+        ] {
+            let start = now - hours * 3_600_000;
+            insert_history(
+                &session,
+                history,
+                object,
+                tso_at(start),
+                id,
+                status,
+                start,
+                None,
+            );
+        }
+        assert!(
+            history
+                .reconcile_statement("'2026-01-01'")
+                .contains(&format!("FORCE INDEX ({})", history.status_index))
+        );
+    }
+    helper
+        .purge_mv_history_before_tso(&cancel, helper.as_ref(), current, day, day * 2)
+        .unwrap();
+    assert_eq!(
+        query(
+            &session,
+            "SELECT MVIEW_ID FROM mysql.tidb_mview_refresh_hist WHERE MVIEW_ID >= 101 ORDER BY MVIEW_ID"
+        ),
+        vec![vec!["102"], vec!["103"], vec!["104"]]
+    );
+    assert_eq!(
+        query(
+            &session,
+            "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_hist WHERE MLOG_ID >= 101 ORDER BY MLOG_ID"
+        ),
+        vec![vec!["101"], vec!["102"], vec!["103"], vec!["104"]]
+    );
+    helper
+        .with_session(&cancel, |session| {
+            PURGE_HISTORY.purge_by_count(&cancel, session, 2)
+        })
+        .unwrap();
+    assert_eq!(
+        query(
+            &session,
+            "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_hist WHERE MLOG_ID >= 101 ORDER BY MLOG_ID"
+        ),
+        vec![vec!["103"], vec!["104"]]
+    );
+    helper
+        .purge_mv_history_before_tso(
+            &cancel,
+            helper.as_ref(),
+            current,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(
+        query(
+            &session,
+            "SELECT MVIEW_ID FROM mysql.tidb_mview_refresh_hist WHERE MVIEW_ID >= 101"
+        ),
+        vec![vec!["104"]]
+    );
+    assert_eq!(
+        query(
+            &session,
+            "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_hist WHERE MLOG_ID >= 101"
+        ),
+        vec![vec!["104"]]
+    );
+    fixture.domain.close();
+}
+
+#[test]
+fn test_commit_cf72743_refresh_alert_sql_preserves_failure_during_upsert_and_recovery() {
+    use astersql_mvservice::service::RefreshAlertLevel;
+
+    let (fixture, session) = create_fixture();
+    let helper = SqlMaintenance::new(&fixture.domain);
+    let cancel = Cancellation::default();
+    let now = unix_milli(extract_physical(
+        helper.current_tso(&cancel, helper.as_ref()).unwrap(),
+    ));
+    let view_id = fixture
+        .domain
+        .table_by_name("test", "mv_runtime")
+        .unwrap()
+        .ID;
+    query(
+        &session,
+        &format!(
+            "INSERT INTO {FRESHNESS_ALERTS} (MVIEW_ID,REFRESH_FAILED) VALUES ({view_id},'YES')"
+        ),
+    );
+    let mut state = RefreshAlertState {
+        view_id,
+        identity: RefreshAlertIdentity {
+            schema_name: "test".into(),
+            view_name: "a view's name".into(),
+            warning_seconds: 1,
+            overdue_seconds: 2,
+        },
+        last_success_time: Some(now - 1_000_000_000),
+        level: Some(RefreshAlertLevel::Warning),
+    };
+    helper
+        .sync_mv_refresh_alert_states(&cancel, helper.as_ref(), now, std::slice::from_ref(&state))
+        .unwrap();
+    let snapshot = timestamp_literal(state.last_success_time.unwrap()).unwrap();
+    assert_eq!(
+        query(
+            &session,
+            &format!(
+                "SELECT MVIEW_NAME,ALERT_LEVEL,REFRESH_FAILED,LAST_SUCCESS_SNAPSHOT_TIME={snapshot}
+         FROM {FRESHNESS_ALERTS} WHERE MVIEW_ID={view_id}"
+            )
+        ),
+        vec![vec!["a view's name", "warning", "YES", "1"]]
+    );
+    state.level = None;
+    helper
+        .sync_mv_refresh_alert_states(&cancel, helper.as_ref(), now, &[state])
+        .unwrap();
+    assert_eq!(
+        query(
+            &session,
+            &format!(
+                "SELECT ALERT_LEVEL IS NULL,REFRESH_FAILED FROM {FRESHNESS_ALERTS} WHERE MVIEW_ID={view_id}"
+            )
+        ),
+        vec![vec!["1", "YES"]]
+    );
+    fixture.domain.close();
+}

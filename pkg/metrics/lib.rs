@@ -153,3 +153,6 @@ pub use materialized_view::{
     MVServiceRefreshScheduleDurationHistogram, MVServiceRunEventCounterVec,
     MVServiceTaskStatusGaugeVec,
 };
+
+#[cfg(test)]
+mod materialized_view_test;

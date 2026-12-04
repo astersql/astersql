@@ -56,3 +56,28 @@ fn test_94c5102_reporter_preserves_cumulative_counter_on_reset() {
     assert_eq!(finished.get() - start.0, 4.0);
     assert_eq!(purge.get() - start.1, 2.0);
 }
+
+#[test]
+fn test_commit_cf72743_prometheus_reporter_publishes_all_alert_counts() {
+    use crate::metrics_reporter::PrometheusReporter;
+    use crate::service::{MVMetricsReporter, MVServiceMetricsSnapshot};
+    let reporter = PrometheusReporter::default();
+    reporter.report_metrics(MVServiceMetricsSnapshot {
+        refresh_warning_count: 2,
+        refresh_overdue_count: 3,
+        log_accumulation_count: 4,
+        ..Default::default()
+    });
+    for (kind, value) in [
+        ("mv_refresh_warning", 2.0),
+        ("mv_refresh_overdue", 3.0),
+        ("mvlog_accumulation", 4.0),
+    ] {
+        assert_eq!(
+            astersql_metrics::MVServiceTaskStatusGaugeVec
+                .with_label_values(&["service", kind])
+                .get(),
+            value
+        );
+    }
+}

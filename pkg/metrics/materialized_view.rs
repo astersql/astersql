@@ -61,7 +61,14 @@ pub static MVServiceRunEventCounterVec: LazyLock<CounterVec> = LazyLock::new(|| 
 });
 
 pub fn InitMVMetrics() {
-    for status in ["mv_total", "mvlog_total", "panic"] {
+    for status in [
+        "mv_total",
+        "mvlog_total",
+        "mv_refresh_warning",
+        "mv_refresh_overdue",
+        "mvlog_accumulation",
+        "panic",
+    ] {
         MVServiceTaskStatusGaugeVec.with_label_values(&["service", status]);
     }
     LazyLock::force(&MVServiceOperationDurationHistogramVec);

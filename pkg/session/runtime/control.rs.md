@@ -55,6 +55,8 @@ DML/统计方法包括：`read_session_kv`、`apply_session_kv_mutations`、`exe
 
 二进制协议路径单独从 `pkg/server/runtime.rs` 进入：`prepare_protocol_statement` 限制为单条语句、解析结果字段与参数数、占用全局 prepared 配额；`execute_protocol_statement` 按 token 位置绑定经过验证的 SQL literal，调用统一 `execute`，并维护计划缓存命中标记；`close_protocol_statement` 删除注册并归还配额。`BeginProtocolResponse`/`FinishProtocolResponse` 把慢日志最终写入延迟到网络响应完成之后，以补入真实 `WriteSQLRespTotal`。
 
+`SET GLOBAL tidb_mview_refresh_hist_time` 与 `tidb_mlog_purge_hist_time` 通过物化视图全局变量写入路径校验并持久化，随后调用 Domain 的运行期设置。
+
 ## 数据与状态
 
 本文件自身不拥有结构体定义，主要修改 `ConcreteSession` 的 `Rc`/`RefCell` 会话状态与相邻模块的全局注册表：

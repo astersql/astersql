@@ -50,6 +50,8 @@ reader 在未配置 `skip_grant_table` 时逐表解码 user/global_priv/global_g
 
 测试路径 `CreateAnalyzeSession` 使用 wall-clock TSO 的内存 KV，关闭 schema/stats lease，初始化 Domain 后调用同一个 `BootstrapCanonicalDomain`，再尽力初始化统计模块，因此测试覆盖真实事务和系统表，而非伪造结果映射。
 
+会话引导从 `mysql.global_variables` 读取刷新历史与日志清理历史保留时间，服务注册时从 Domain 取值。
+
 ## 数据与状态
 
 `SessionState` 按生命周期可分为以下几组：

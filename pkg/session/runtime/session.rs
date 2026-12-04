@@ -3353,6 +3353,8 @@ pub fn BootstrapCanonicalDomain(domain: Arc<Domain>) -> SessionResult<ConcreteSe
         astersql_sessionctx_vardef::TiDBMViewTaskRefreshRatio,
         astersql_sessionctx_vardef::TiDBMViewTaskThresholdCPU,
         astersql_sessionctx_vardef::TiDBMViewTaskThresholdMemory,
+        astersql_sessionctx_vardef::TiDBMViewRefreshHistTime,
+        astersql_sessionctx_vardef::TiDBMLogPurgeHistTime,
     ] {
         let mut sets = session.execute(&format!(
             "SELECT variable_value FROM mysql.global_variables WHERE variable_name='{name}'"

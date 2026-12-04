@@ -12,6 +12,8 @@
 
 `MVTaskHandler`、`SessionPool`、`is_mv_task_canceled_manually`、`ERR_MV_REFRESH_HANDLER_NOT_REGISTERED`、`ERR_MV_LOG_PURGE_HANDLER_NOT_REGISTERED`、`ERR_MV_TASK_CANCELED_MANUALLY`。
 
+`MLogAccumulationTask` 包含日志的 schema、表名和告警行数阈值。新增的 `MVTaskHandler` 方法负责刷新告警写入与清理、日志计数、集群 TSO 及历史回收。
+
 ## 执行流程
 
 调度器把取消上下文、会话池和对象 ID 交给处理器。刷新和清理返回可选的下一次时间；`None` 表示任务已无后续计划。手动取消分支可把退避时间持久化并返回实际采用的时间；元数据加载返回按 ID 索引的完整快照。
@@ -24,6 +26,8 @@
 
 `service::MVService` 是主要调用方；具体 domain/SQL 实现由后续提交接入。任务结构来自 `service`，取消信号来自 `server_maintainer`，会话池由上层注入。
 
+正式实现为会话层 `SqlMaintenance`。任务处理接口用于在调度层集中执行 owner 校验、重试和指标记录。
+
 ## 错误处理与边界
 
 手动取消识别采用包含匹配，保留 Go 对包装错误的兼容语义。未注入业务处理器时不会静默成功；默认刷新和清理分别返回稳定错误文本，供调用方和测试判定。
@@ -35,6 +39,8 @@
 ## 与 Go 版本的对应关系
 
 覆盖该提交 `MVTaskHandler` 的六组操作和手动取消错误识别。Rust 用 `Option<Timestamp>` 表达 Go 的零时间，避免把 Unix 纪元与“无下一次计划”混淆。
+
+告警和历史维护接口对应 `cf7274314825133a6e2411f4b13d76f10d482663` 的 `MVTaskHandler`。
 
 ## 扩展指南
 

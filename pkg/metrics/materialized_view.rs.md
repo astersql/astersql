@@ -22,6 +22,8 @@
 
 指标句柄保存在进程级 OnceLock；样本和桶计数由 Prometheus collector 管理。
 
+服务状态初始化包含 `mv_refresh_warning`、`mv_refresh_overdue` 和 `mvlog_accumulation`，首次维护上报前可读取初始样本。
+
 ## 依赖与调用关系
 
 生产 InitMetrics 初始化、RegisterMetrics 注册；尚无刷新 runtime 生产观测点。测试验证注册、观测计数、和及全部桶边界。
@@ -37,6 +39,8 @@ OnceLock 保证初始化线程安全，collector 内部同步；注册仍由包�
 ## 与 Go 版本的对应关系
 
 `pkg/metrics/materialized_view.go`，来源 a87bf8db6499ac38075781cef7357709f07ea002 新文件。Rust 用 OnceLock 和 getter 替代 Go 可变全局 histogram，保持名称、帮助文本和桶配置。
+
+三项状态标签对应 `cf7274314825133a6e2411f4b13d76f10d482663` 新增的刷新预警、超期和日志积压指标。
 
 ## 扩展指南
 

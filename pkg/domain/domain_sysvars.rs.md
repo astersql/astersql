@@ -48,6 +48,8 @@
 
 其他 setter 都是单锁、单字段赋值；getter 获取读锁并复制或克隆当前值。`DomainSysVars::global` 第一次调用时用 `Default` 构造全零/false/空 map 的实例，后续调用返回同一静态引用。`Domain::init_domain_sys_vars` 只是这个单例入口的薄封装。
 
+物化视图历史保留依赖 Domain 级系统变量。全局值完成校验后按小时换算为持续时间，并分别调用刷新历史和日志清理历史的服务设置。
+
 ## 数据与状态
 
 `DomainSysVars` 的默认状态由派生的 `Default` 决定：动态选项 map 为空，三个整数标量为 0，资源控制为 `false`。状态没有磁盘持久化、网络同步或租户隔离；全局实例的值会持续到进程退出。直接构造 `DomainSysVars::default()` 则得到彼此隔离的实例，测试正采用这种方式避免污染全局状态。
@@ -101,6 +103,8 @@
 - Go schema cache、external-workload TTL job 和 circuit-breaker 更新均有真实组件接线；Rust只对 circuit-breaker ratio 保存标量，另两项未实现。
 
 文件前半的注释草稿覆盖了较早的 Go 形状，但当前 Go 文件还包含 `UpdateExternalWorkloadTTLJobEnable` 接线；故扩展时应重新读取 Go 源码，不能把注释草稿当作最新实现。
+
+对应 `cf7274314825133a6e2411f4b13d76f10d482663` 的两个历史保留回调，复用 Rust 按 Domain 派发的全局变量路径。
 
 ## 扩展指南
 

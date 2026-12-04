@@ -13,8 +13,9 @@ use astersql_mvservice::{
     task_handler::SessionPool,
 };
 use astersql_sessionctx_vardef::{
-    DefTiDBMViewTaskThresholdCPU, DefTiDBMViewTaskThresholdMemory, TiDBMViewTaskMax,
-    TiDBMViewTaskRefreshRatio, TiDBMViewTaskThresholdCPU, TiDBMViewTaskThresholdMemory,
+    DefTiDBMViewTaskThresholdCPU, DefTiDBMViewTaskThresholdMemory, TiDBMLogPurgeHistTime,
+    TiDBMViewRefreshHistTime, TiDBMViewTaskMax, TiDBMViewTaskRefreshRatio,
+    TiDBMViewTaskThresholdCPU, TiDBMViewTaskThresholdMemory,
 };
 
 use crate::domain::{Domain, DomainError};
@@ -73,6 +74,8 @@ impl Domain {
             TiDBMViewTaskRefreshRatio,
             TiDBMViewTaskThresholdCPU,
             TiDBMViewTaskThresholdMemory,
+            TiDBMViewRefreshHistTime,
+            TiDBMLogPurgeHistTime,
         ] {
             self.apply_mv_service_sysvar(name);
         }
