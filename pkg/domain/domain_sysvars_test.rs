@@ -98,7 +98,7 @@ fn test_init_domain_sys_vars_commit_cf72743() {
     let helper = Arc::new(Helper);
     domain.register_mv_service(helper.clone(), helper).unwrap();
     let service = domain.get_mv_service().unwrap();
-    let hours = |value| Duration::from_secs(value * 3600);
+    let hours = |value: u64| Duration::from_secs(value * 3600);
     assert_eq!(service.history_gc_retentions(), (hours(48), hours(72)));
     domain.set_global_system_variable(TiDBMLogPurgeHistTime, "1");
     assert_eq!(service.history_gc_retentions(), (hours(48), hours(1)));

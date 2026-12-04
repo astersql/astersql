@@ -114,13 +114,15 @@ impl HistoryTable {
             status_index,
             orphaned_reason,
         } = self;
+        // Compare the datetime values as a signed microsecond difference.
         format!(
             "UPDATE {table} FORCE INDEX ({status_index})
              SET {prefix}_STATUS='orphaned',
                  {prefix}_END_TIME=IFNULL({prefix}_END_TIME,NOW(6)),
                  {prefix}_DURATION_SEC=IFNULL({prefix}_DURATION_SEC,CASE WHEN {prefix}_START_TIME IS NULL THEN NULL ELSE TIMESTAMPDIFF(MICROSECOND,{prefix}_START_TIME,NOW(6))/1000000.0 END),
                  {prefix}_FAILED_REASON=IFNULL({prefix}_FAILED_REASON,'{orphaned_reason}')
-             WHERE {prefix}_STATUS='running' AND COALESCE(LAST_HEARTBEAT_TIME,{prefix}_START_TIME)<{heartbeat_cutoff}
+             WHERE {prefix}_STATUS='running'
+               AND TIMESTAMPDIFF(MICROSECOND, COALESCE(LAST_HEARTBEAT_TIME,{prefix}_START_TIME), {heartbeat_cutoff})>0
              ORDER BY {prefix}_JOB_ID LIMIT {HISTORY_BATCH_SIZE}"
         )
     }

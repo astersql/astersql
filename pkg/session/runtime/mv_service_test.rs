@@ -667,3 +667,50 @@ fn test_commit_cf72743_refresh_alert_sql_preserves_failure_during_upsert_and_rec
     );
     fixture.domain.close();
 }
+
+#[test]
+fn test_commit_cf72743_reconcile_stale_history_rows() {
+    let (fixture, session) = create_fixture();
+    let helper = SqlMaintenance::new(&fixture.domain);
+    let cancel = Cancellation::default();
+    let current = helper.current_tso(&cancel, helper.as_ref()).unwrap();
+    let now = extract_physical(current);
+    let stale = now - 36 * 3_600_000;
+    for (history, object) in [(&REFRESH_HISTORY, "MVIEW_ID"), (&PURGE_HISTORY, "MLOG_ID")] {
+        for (id, started) in [(105, stale), (106, now - 24 * 3_600_000)] {
+            insert_history(
+                &session,
+                history,
+                object,
+                tso_at(started),
+                id,
+                "'running'",
+                started,
+                None,
+            );
+        }
+    }
+    helper
+        .purge_mv_history_before_tso(
+            &cancel,
+            helper.as_ref(),
+            current,
+            Duration::from_secs(48 * 3600),
+            Duration::from_secs(48 * 3600),
+        )
+        .unwrap();
+    for (history, object) in [(&REFRESH_HISTORY, "MVIEW_ID"), (&PURGE_HISTORY, "MLOG_ID")] {
+        let HistoryTable { table, prefix, .. } = history;
+        assert_eq!(
+            query(
+                &session,
+                &format!(
+            "SELECT {prefix}_STATUS,{prefix}_END_TIME IS NOT NULL,{prefix}_DURATION_SEC IS NOT NULL,
+             {prefix}_FAILED_REASON IS NOT NULL FROM {table} WHERE {object} IN (105,106) ORDER BY {object}"
+        )
+            ),
+            vec![vec!["orphaned", "1", "1", "1"], vec!["running", "0", "0", "0"]]
+        );
+    }
+    fixture.domain.close();
+}
