@@ -12,19 +12,110 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use astersql_br_pkg_utils::encryption::Decrypt;
+use astersql_br_pkg_utils::kvproto::brpb::CipherInfo as UtilsCipherInfo;
+use astersql_br_pkg_utils::kvproto::encryptionpb::EncryptionMethod as UtilsEncryptionMethod;
+
 use crate::backup::{BackupConfig, DefaultBackupConfig, DefineBackupFlags};
 use crate::backup_raw::RawKvConfig;
 use crate::common::*;
 use crate::restore::{DefaultRestoreConfig, RestoreConfig};
-use crate::stubs::backuppb::CipherInfo;
+use crate::stubs::backuppb::{BackupMeta, CipherInfo};
 use crate::stubs::encryptionpb::{
     AwsKms, AzureKms, EncryptionMethod, GcpKms, MasterKey, MasterKeyBackend, MasterKeyFile,
     MasterKeyKms,
 };
 use crate::stubs::{
-    DefaultBRGCSafePointTTL, EncloseDBAndTable, EncloseName, Flag, FlagKeyspaceName, FlagSet,
-    FlagValue,
+    CrypterIvLen, DefaultBRGCSafePointTTL, EncloseDBAndTable, EncloseName, Flag, FlagKeyspaceName,
+    FlagSet, FlagValue, MemStorage, MetaFile, Storage,
 };
+
+/// Corresponds to Go's TestReadBackupMetaFromStorage through the task storage reader.
+#[test]
+fn TestReadBackupMetaFromStorage() {
+    let storage = MemStorage::new();
+    let mut cfg = Config {
+        Storage: "local:///backup".into(),
+        ..Default::default()
+    };
+    let methods = [
+        (
+            EncryptionMethod::AES128_CTR,
+            UtilsEncryptionMethod::Aes128Ctr,
+            16,
+        ),
+        (
+            EncryptionMethod::AES192_CTR,
+            UtilsEncryptionMethod::Aes192Ctr,
+            24,
+        ),
+        (
+            EncryptionMethod::AES256_CTR,
+            UtilsEncryptionMethod::Aes256Ctr,
+            32,
+        ),
+    ];
+    for (method, _, _) in methods {
+        cfg.CipherInfo.CipherType = method;
+        for size in [0, 1, 15, 16] {
+            storage.WriteFile(MetaFile, &vec![0; size]).unwrap();
+            let result = ReadBackupMeta(MetaFile, &cfg, &storage);
+            if size < CrypterIvLen {
+                let error = result.unwrap_err().to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "encrypted backupmeta is too short: got {size} bytes, need at least {CrypterIvLen} bytes for IV"
+                    ),
+                    "{method:?}/{size}"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap().1,
+                    BackupMeta::default(),
+                    "{method:?}/{size}"
+                );
+            }
+        }
+    }
+
+    let expected = BackupMeta {
+        StartVersion: 42,
+        EndVersion: 84,
+        ..Default::default()
+    };
+    let data = serde_json::to_vec(&expected).unwrap();
+    storage.WriteFile(MetaFile, &data).unwrap();
+    cfg.CipherInfo = CipherInfo::default();
+    assert_eq!(
+        ReadBackupMeta(MetaFile, &cfg, &storage).unwrap().1,
+        expected
+    );
+    cfg.CipherInfo.CipherType = EncryptionMethod::PLAINTEXT;
+    assert_eq!(
+        ReadBackupMeta(MetaFile, &cfg, &storage).unwrap().1,
+        expected
+    );
+
+    for (method, utils_method, key_len) in methods {
+        cfg.CipherInfo.CipherType = method;
+        cfg.CipherInfo.CipherKey = vec![0; key_len];
+        let mut cipher = UtilsCipherInfo::new();
+        cipher.set_cipher_type(utils_method);
+        cipher.set_cipher_key(cfg.CipherInfo.CipherKey.clone());
+        let mut iv_and_payload = vec![0; CrypterIvLen];
+        // CTR encryption and decryption use the same keystream operation.
+        let encrypted = Decrypt(data.clone(), Some(&cipher), &iv_and_payload).unwrap();
+        assert_ne!(encrypted, data);
+        iv_and_payload.extend(encrypted);
+        storage.WriteFile(MetaFile, &iv_and_payload).unwrap();
+        assert_eq!(
+            ReadBackupMeta(MetaFile, &cfg, &storage).unwrap().1,
+            expected,
+            "{method:?}"
+        );
+    }
+}
 
 /// 对应 Go `TestUrlNoQuery`：存储剥 query、密钥类输出 `<redacted>`。
 #[test]

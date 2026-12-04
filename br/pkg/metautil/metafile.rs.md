@@ -18,7 +18,7 @@
 
 - `CheckBackupMetaCompatibilityFromBytes(&[u8], &BackupMeta) -> Result<()>`：先拒绝高于 `BACKUP_SCHEMA_VERSION` 的元数据，再调用 `checkBackupMetaUnknownFieldsFromBytes` 扫描原始 wire bytes。扫描必须使用原始字节，因为普通反序列化可能丢失未知字段。
 - `Encrypt(Vec<u8>, Option<&CipherInfo>) -> Result<(Vec<u8>, Vec<u8>)>`：`None`、空内容和 `Plaintext` 原样返回；AES-128/192/256-CTR 从 `/dev/urandom` 取得 16 字节 IV；未知算法返回 `ErrInvalidArgument`。
-- `DecryptFullBackupMetaIfNeeded`：仅对有效加密方法拆出前 16 字节 IV；Rust 额外检查载荷长度，过短时返回参数错误，避免 Go 当前切片路径可能发生的越界。
+- `DecryptFullBackupMetaIfNeeded` 对无 cipher、Unknown 和 Plaintext 的输入原样返回。AES-CTR 先验证至少有 16 字节，再拆出 IV 并解密剩余载荷。
 - `walkLeafMetaFile` / `walkLeafMetaFileDyn`：`None` 成功返回，无子节点的对象直接回调；有子节点时并行 `ReadFile`，随后解密、对明文计算 SHA-256、解析 `MetaFile` 并递归。
 - `Table`：聚合 `DBInfo`、可选 `TableInfo`、schema 校验统计、按物理表/分区 ID 分组的 `FilesOfPhysicals`、TiFlash 副本、JSON 统计和 `StatsFileIndex` 等恢复所需状态。
 - `MetaReader` / `NewMetaReader`：持有共享 `Storage`、`BackupMeta` 和可选 cipher。公开读取面是 `ReadDDLs`、`ReadSchemasFiles`、`GetBasic`。
@@ -78,6 +78,7 @@ RustCodeGraph 的文件节点报告 `metafile.rs` 被 45 个文件使用，并�
 ## 错误处理与边界
 
 - 兼容性检查的输入字节不能为空；更高 schema 版本、任意层级未知字段或 wire 解析失败都会返回错误。字段表必须与 protobuf 定义同步，否则漏登记会误报不兼容，错误登记嵌套类型则可能漏检。
+- 加密的顶层载荷短于 16 字节时，错误包含实际大小和 IV 所需大小。恰好 16 字节时解密结果为空，沿用空载荷的处理语义。
 - `walkLeafMetaFile` 在 storage、解密、校验或反序列化失败时停止并传播错误；子线程 panic 被转换为 `walkLeafMetaFile worker panicked`。`None` 根不回调，空 `MetaFile` 被视为一个叶子。
 - 文件 `start_key` 解码得到 0 时直接 panic，这是数据不变量而非可恢复输入错误。`AppendOp` 与 `MetaItem` 不匹配、v1 收到不支持的操作也 panic。
 - `Send` 在未 Start 时返回 `NotConnected`，发送端关闭时返回 `BrokenPipe`，并在投递前尝试取得消费线程错误。调用者必须遵守 Start → Send → Finish 顺序。
@@ -103,7 +104,7 @@ RustCodeGraph 的文件节点报告 `metafile.rs` 被 45 个文件使用，并�
 - Go 通过可取消的通道发送交付表，Rust 在执行同步 `FnMut(Table) -> Result<()>` 回调前检查取消，并直接传播回调错误。两端都在读取返回前等待各生产者退出。
 - Go 的元数据 channel 带 `MaxBatchSize` 缓冲，Rust 当前 channel 无界；Rust `receiveBatch` 还增加 50ms 部分批次交付语义，而 Go 主要按满批或 channel 关闭返回。
 - Go 的叶子下载受 8-worker pool 限制，Rust scoped thread 未限并发；Go 回调需线程安全，Rust 回调在收集阶段串行执行。
-- Rust 对加密顶层载荷增加长度检查，对 writer 的未启动/通道关闭增加显式 I/O 错误；另一方面 Rust 随机源读取失败会 panic。
+- 加密顶层载荷的长度检查与 Go 提交 `9c2f875416c` 一致。Rust 对 writer 的未启动或通道关闭返回显式 I/O 错误，随机源读取失败会 panic。
 - Cargo 明确说明当前 `brpb`/JSON/table-ID 能力使用本地 stubs 精简。文档中的行为是当前 Rust crate 的真实行为，不应推断为完整 kvproto/grpcio 依赖已经接线。
 
 ## 扩展指南

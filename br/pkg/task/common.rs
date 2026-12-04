@@ -28,6 +28,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use astersql_br_pkg_utils::encryption::Decrypt;
+use astersql_br_pkg_utils::kvproto::brpb::CipherInfo as UtilsCipherInfo;
+use astersql_br_pkg_utils::kvproto::encryptionpb::EncryptionMethod as UtilsEncryptionMethod;
 use parser_ast::misc::StorageUrl;
 
 use crate::encryption::validateAndParseMasterKeyString;
@@ -793,7 +796,7 @@ pub fn storageOpts(cfg: &Config) -> StorageOptions {
     }
 }
 
-/// 读 backupmeta：GCS 缺失注解、密文跳过 IV。
+/// 读取 backupmeta，验证 IV 前缀并解密非明文载荷。
 pub fn ReadBackupMeta(
     fileName: &str,
     cfg: &Config,
@@ -808,18 +811,33 @@ pub fn ReadBackupMeta(
         }
         Err(err) => return Err(Error::Annotate(err.msg, "load backupmeta failed")),
     };
-    // 非明文时文件头携带 IV，解析前跳过 CrypterIvLen。
-    let iv = if cfg.CipherInfo.CipherType != EncryptionMethod::PLAINTEXT {
-        metaData.get(..CrypterIvLen).unwrap_or(&[]).to_vec()
-    } else {
-        Vec::new()
+    let cipher_type = match cfg.CipherInfo.CipherType {
+        EncryptionMethod::UNKNOWN => UtilsEncryptionMethod::Unknown,
+        EncryptionMethod::PLAINTEXT => UtilsEncryptionMethod::Plaintext,
+        EncryptionMethod::AES128_CTR => UtilsEncryptionMethod::Aes128Ctr,
+        EncryptionMethod::AES192_CTR => UtilsEncryptionMethod::Aes192Ctr,
+        EncryptionMethod::AES256_CTR => UtilsEncryptionMethod::Aes256Ctr,
     };
-    let body = &metaData[iv.len()..];
+    let body = if cipher_type == UtilsEncryptionMethod::Plaintext {
+        metaData
+    } else {
+        let (iv, payload) = metaData.split_at_checked(CrypterIvLen).ok_or_else(|| {
+            Error::Errorf(format!(
+                "encrypted backupmeta is too short: got {} bytes, need at least {CrypterIvLen} bytes for IV",
+                metaData.len()
+            ))
+        })?;
+        let mut cipher = UtilsCipherInfo::new();
+        cipher.set_cipher_type(cipher_type);
+        cipher.set_cipher_key(cfg.CipherInfo.CipherKey.clone());
+        Decrypt(payload.to_vec(), Some(&cipher), iv)
+            .map_err(|err| Error::Annotate(err.to_string(), "decrypt failed with wrong key"))?
+    };
     // 空 body 给默认 meta，避免 JSON 解析失败。
     let backupMeta: crate::stubs::backuppb::BackupMeta = if body.is_empty() {
         crate::stubs::backuppb::BackupMeta::default()
     } else {
-        serde_json::from_slice(body).map_err(|err| {
+        serde_json::from_slice(&body).map_err(|err| {
             Error::Annotate(
                 err.to_string(),
                 "parse backupmeta failed because of wrong aes cipher",

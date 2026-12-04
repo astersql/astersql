@@ -11,7 +11,7 @@
 - 用 `TLSConfig` 将 CA/证书/私钥路径转换为 PD、KV 和元服务所需的安全配置。
 - 解析数据密钥与 master key，执行二选一、算法和密钥长度校验；敏感 flag 通过 `flagToZapField` 脱敏。
 - 为任务编排提供管理器、存储、backupmeta、keepalive、控制台输出、进度文件和 namespaced etcd 客户端等公共边界。
-- 保留 Go `br/pkg/task/common.go` 的命名与多数配置语义，同时明确当前 Rust 移植尚未覆盖的真实 IO、解密/兼容性检查和持续进度循环。
+- 保留 Go `br/pkg/task/common.go` 的命名与多数配置语义。本模块还负责从任务存储读取并解密 backupmeta。
 
 ## 主要符号
 
@@ -23,7 +23,7 @@
 - `Config::parseCipherInfo`、`parseLogBackupCipherInfo`、`parseAndValidateMasterKeyInfo`：分别解析全量数据密钥、日志数据密钥和逗号分隔的 master-key URL。后者禁止日志明文数据密钥与 master-key 同时配置。
 - `GetCipherKeyContent`、`checkCipherKeyMatch`：执行 key/key-file 二选一、hex 解码以及 AES-128/192/256 的 16/24/32 字节精确长度检查。
 - `NewMgr`、`GetStorage`：保持任务层工厂签名，但当前构造 `MemMgr`/`MemStorage`；空 PD 和 TLS 文件错误仍会传播。
-- `ReadBackupMeta`：从调用者提供的 `Storage` 读取元数据；非明文配置按 `CrypterIvLen` 跳过前缀，然后把剩余内容按 JSON 解码为 Rust 桩 `BackupMeta`。
+- `ReadBackupMeta` 从调用者提供的 `Storage` 读取元数据。非明文路径先验证并拆出 `CrypterIvLen` 字节的 IV，复用 `br/pkg/utils` 的解密函数，再将明文按任务层既有 JSON 格式解码为 `BackupMeta`。
 - `dialEtcdWithCfg`、`dialEtcdWithCfgAndFactory`：把 TLS、keepalive、keyspace 与 PD 地址转换给 `astersql_metaservice::DialEtcdClient`；后者暴露可注入 `PdClientFactory` 供元服务分组测试。
 - `flagToZapField`：存储 URL 删除 query，明文密钥、Azure encryption key 和 master-key 输出 `<redacted>`。
 - `progressFileWriterRoutine`：按单次调用的当前进度写两位小数百分比；取消、总量无效或完成时删除文件。
@@ -67,7 +67,7 @@ RustCodeGraph `status` 显示索引覆盖本文件，并报告它被 10 个文�
 - `TLSConfig::ToTLSConfig` 只检查配置中非空路径是否存在，并返回一个启用标记；它没有在本文件内加载或解析证书内容。
 - `GetCipherKeyContent` 只删除文件末尾一个 LF，保留 CR 和其他空白以对齐 Go `hex.DecodeString` 行为；读取失败加注 `failed to read cipher file`，非 hex 统一使用 `cipherKeyNonHexErrorMsg`。
 - `parseLogBackupCipherInfo` 在有效日志加密时调用 `checkCipherKeyMatch(&self.CipherInfo)`，即校验全量密钥而非日志密钥；源码注释明确这是保留 Go 的异常行为，修改前必须先更新对照测试和兼容性判断。
-- `ReadBackupMeta` 对读取错误统一加注 `load backupmeta failed`。短于 IV 长度的密文不会 panic，而是取得空/短前缀后继续；当前实现不执行实际解密，仅跳过 IV 并解析 JSON，解析失败提示 wrong AES cipher。
+- `ReadBackupMeta` 对读取错误加注 `load backupmeta failed`。非明文数据短于 16 字节时直接报告实际与所需字节数，恰好 16 字节时得到默认 `BackupMeta`。解密失败和 JSON 解析失败分别保留 `decrypt failed with wrong key` 和 `parse backupmeta failed because of wrong aes cipher` 上下文。
 - `progressFileWriterRoutine` 忽略删除和写文件错误；这是探针辅助输出，不会让主任务失败。`DefaultConfig` 则把默认 flag 解析视为不变量，失败时会 panic。
 
 ## 并发与资源生命周期
@@ -84,7 +84,7 @@ RustCodeGraph `status` 显示索引覆盖本文件，并报告它被 10 个文�
 
 - Go `NewMgr` 调用 `conn.NewMgr` 建立真实管理器；Rust 返回 `MemMgr`。
 - Go `GetStorage` 经 `objstore.New` 创建真实对象存储；Rust 总是创建空 `MemStorage`。
-- Go `ReadBackupMeta` 自行创建存储，支持历史 GCS prefix 回退、真实解密、protobuf 反序列化和 backupmeta 兼容性检查；Rust 要求调用者传入存储，只识别/注解缺失错误、跳过 IV，并用 JSON 解码，未实现 GCS 回退与兼容性检查。
+- Rust `ReadBackupMeta` 复用现有存储入口承接 Go `task/common.DecodeBackupMeta` 的非明文 IV 边界与 AES-CTR 解密。存储由调用者传入，反序列化沿用任务层 JSON。Go 的 GCS prefix 回退、protobuf 解码和兼容性检查属于独立迁移工作。
 - Go `LogArguments` 遍历已设置 flag 并写日志；Rust 当前为空操作，只有 `flagToZapField` 有真实脱敏逻辑。
 - Go `progressFileWriterRoutine` 每 500ms 循环直到完成/取消，并在退出时删除文件；Rust 是单次快照写入函数，以显式 `cancelled` 参数代替 context。
 - Go `TLSConfig::ToTLSConfig` 生成真实 `tls.Config`；Rust 仅验证路径存在并返回 `TLSConfigInner { enabled }`。元服务拨号则由 Rust 的 `astersql-metaservice` 路径提供实际 TLS 转换。
@@ -96,7 +96,7 @@ RustCodeGraph `status` 显示索引覆盖本文件，并报告它被 10 个文�
 - 新增公共 CLI 选项时，应同时更新 flag 常量、`DefineCommonFlags`、`Config` 字段/默认值、`ParseFromFlags`、敏感值脱敏规则，并在独立的 `br/pkg/task/common_test.rs` 增加边界测试；若 Go 仍是行为基准，也同步核对 `common.go`/`common_test.go`。
 - 修改过滤行为时优先集中在 `Config::ParseFromFlags`，保持显式 filter、db/table 和默认全匹配的优先级，并检查 `Schemas`、`Tables`、`FilterStr`、`TableFilter`、`ExplicitFilter` 的一致性。
 - 添加 cipher 或 master-key 算法时需同步 `parseCipherType`、`checkCipherKeyMatch`、有效算法判定、密钥长度、日志脱敏与多云 URL 测试，避免密钥进入错误或日志文本。
-- 将迁移桩升级为生产实现时，最可能修改 `NewMgr`、`GetStorage`、`ReadBackupMeta`、`LogArguments` 与 `progressFileWriterRoutine`；必须逐项恢复 Go 中的连接/关闭、GCS 回退、解密、protobuf/兼容性校验、日志和取消语义，而不是仅替换返回类型。
+- 将迁移桩接入生产环境时，逐项核对 Go 中的连接和关闭、GCS 回退、protobuf 和兼容性校验、日志及取消语义。
 - 修改元服务连接时通过 `dialEtcdWithCfgAndFactory` 保留工厂注入点，并同步 `br/pkg/task/meta_service_group_test.rs`；修改 EBS 进度语义时同步 `backup_ebs.rs`、`restore_ebs_meta.rs` 及其独立测试。
 - Rust 单元测试继续放在 `common_test.rs`、`parity_test.rs` 或对应调用模块测试中，不要内嵌回 `common.rs`；本文件底部现有 `meta_service_group_test.rs` 条件模块只是独立测试文件的挂载点。
 

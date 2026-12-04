@@ -229,7 +229,7 @@ pub fn Encrypt(
 
 /// Decrypts full backup meta payload when encryption is effective.
 /// 全量 backupmeta 密文布局：前 CrypterIvLen 为 IV，其后为密文。
-/// 非有效加密方法时原样返回；过短载荷视为参数错误。
+/// 非有效加密方法时原样返回；IV 不完整时报告实际长度。
 pub fn DecryptFullBackupMetaIfNeeded(
     meta_data: Vec<u8>,
     cipher_info: Option<&CipherInfo>,
@@ -240,16 +240,13 @@ pub fn DecryptFullBackupMetaIfNeeded(
     if !IsEffectiveEncryptionMethod(cipher_info.get_cipher_type()) {
         return Ok(meta_data);
     }
-    if meta_data.len() < CrypterIvLen {
-        return Err(Annotate(
-            Some(br_err(&ErrInvalidArgument)),
-            "backupmeta is too short for encrypted payload",
+    let (iv, payload) = meta_data.split_at_checked(CrypterIvLen).ok_or_else(|| {
+        Errorf(
+            "encrypted backupmeta is too short: got %d bytes, need at least %d bytes for IV",
+            &[meta_data.len().into(), CrypterIvLen.into()],
         )
-        .expect("annotate"));
-    }
-    // 拆分 IV 前缀与密文主体，密钥错误时 Annotate 提示。
-    let iv = &meta_data[..CrypterIvLen];
-    Decrypt(meta_data[CrypterIvLen..].to_vec(), Some(cipher_info), iv)
+    })?;
+    Decrypt(payload.to_vec(), Some(cipher_info), iv)
         .map_err(|err| Annotate(Some(err), "decrypt failed with wrong key").expect("annotate"))
 }
 

@@ -57,15 +57,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use astersql_br_pkg_utils::encryption::Decrypt;
+use astersql_br_pkg_utils::encryption::{Decrypt, IsEffectiveEncryptionMethod};
 use astersql_errors::{Cause, SharedError};
 use astersql_objstore::azblob::MemoryStorage;
 use astersql_objstore_storeapi::{Context, Storage};
 
 use crate::metafile::{
-    AppendOp, BACKUP_SCHEMA_VERSION, CheckBackupMetaCompatibilityFromBytes, Encrypt, MaxBatchSize,
-    MetaFileSize, MetaItem, MetaV1, MetaV2, NewMetaReader, NewMetaWriter, NewSizedMetaFile,
-    receiveBatch, sha256_bytes, walkLeafMetaFile,
+    AppendOp, BACKUP_SCHEMA_VERSION, CheckBackupMetaCompatibilityFromBytes, CrypterIvLen,
+    DecryptFullBackupMetaIfNeeded, Encrypt, MaxBatchSize, MetaFileSize, MetaItem, MetaV1, MetaV2,
+    NewMetaReader, NewMetaWriter, NewSizedMetaFile, receiveBatch, sha256_bytes, walkLeafMetaFile,
 };
 use crate::stubs::kvproto::brpb::{BackupMeta, CipherInfo, File, MetaFile, Schema};
 use crate::stubs::kvproto::encryptionpb::EncryptionMethod;
@@ -380,6 +380,64 @@ fn test_walk_meta_file() {
     for file in files.iter() {
         let key = String::from_utf8_lossy(file.get_schemas()[0].get_db()).into_owned();
         assert_eq!(expect.get(&key), Some(file));
+    }
+}
+
+/// Corresponds to Go's TestDecryptFullBackupMetaIfNeeded.
+#[test]
+fn TestDecryptFullBackupMetaIfNeeded() {
+    let methods = [
+        (EncryptionMethod::Aes128Ctr, 16),
+        (EncryptionMethod::Aes192Ctr, 24),
+        (EncryptionMethod::Aes256Ctr, 32),
+    ];
+    for (method, _) in methods {
+        let mut cipher = CipherInfo::new();
+        cipher.set_cipher_type(method);
+        for size in [0, 1, 15, 16] {
+            let result = DecryptFullBackupMetaIfNeeded(vec![0; size], Some(&cipher));
+            if size < CrypterIvLen {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!(
+                        "encrypted backupmeta is too short: got {size} bytes, need at least {CrypterIvLen} bytes for IV"
+                    )),
+                    "{method:?}/{size}: {error}"
+                );
+            } else {
+                assert!(result.unwrap().is_empty(), "{method:?}/{size}");
+            }
+        }
+    }
+
+    let original = b"backupmeta".to_vec();
+    let ciphers = [
+        (EncryptionMethod::Unknown, 0),
+        (EncryptionMethod::Plaintext, 0),
+    ]
+    .into_iter()
+    .chain(methods)
+    .map(|(method, key_len)| {
+        let mut cipher = CipherInfo::new();
+        cipher.set_cipher_type(method);
+        cipher.set_cipher_key(vec![0; key_len]);
+        Some(cipher)
+    });
+    for cipher in std::iter::once(None).chain(ciphers) {
+        let data = if let Some(cipher) = cipher
+            .as_ref()
+            .filter(|cipher| IsEffectiveEncryptionMethod(cipher.get_cipher_type()))
+        {
+            let (encrypted, mut iv) = Encrypt(original.clone(), Some(cipher)).unwrap();
+            iv.extend(encrypted);
+            iv
+        } else {
+            original.clone()
+        };
+        assert_eq!(
+            DecryptFullBackupMetaIfNeeded(data, cipher.as_ref()).unwrap(),
+            original
+        );
     }
 }
 
