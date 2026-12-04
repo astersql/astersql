@@ -21,6 +21,51 @@ fn test_extract_helper_commit_63cd22c() {
 }
 
 #[test]
+fn test_extract_time_range_commit_8d826c0() {
+    use expression_dependency::{
+        Column, NewSchema, ParseSimpleExpr, SplitCNFItems, WithInputSchemaAndNames, mysql, types,
+    };
+    use std::sync::Arc;
+
+    crate::InstallPlannerExpressionFactory().unwrap();
+    let columns = [0, 1].map(|index| {
+        let mut column = Column::default();
+        column.UniqueID = index + 1;
+        column.Index = index as isize;
+        column.RetType = Some(*types::NewFieldType(mysql::TypeDatetime));
+        column
+    });
+    let schema = NewSchema(columns.into());
+    let names = ["summary_begin_time", "summary_end_time"].map(|name| {
+        Some(Arc::new(types::FieldName {
+            ColName: parser_ast_dependency::NewCIStr(name),
+            ..Default::default()
+        }))
+    });
+    let names = types::NameSlice(names.into());
+    let eval = exprstatic_dependency::NewEvalContext(vec![exprstatic_dependency::WithLocation(
+        chrono_tz::Australia::Lord_Howe,
+    )]);
+    let context = exprstatic_dependency::NewExprContext(vec![exprstatic_dependency::WithEvalCtx(
+        Arc::new(eval),
+    )]);
+    let condition = ParseSimpleExpr(
+        &context,
+        "summary_begin_time <= '2024-10-06 03:00:00' AND summary_end_time >= '2024-10-06 02:15:00'",
+        vec![WithInputSchemaAndNames(&schema, names.Shallow(), None)],
+    )
+    .unwrap();
+    let mut extractor = super::StatementsSummaryExtractor::default();
+    let predicates = SplitCNFItems(condition.as_ref());
+    assert_eq!(predicates.len(), 2);
+    extractor.ExtractTimePredicates(&context, &schema, &names, &predicates);
+    assert!(!extractor.SkipRequest);
+    let range = extractor.CoarseTimeRange.unwrap();
+    assert_eq!(range.StartTime.to_rfc3339(), "0001-01-01T00:00:00+00:00");
+    assert_eq!(range.EndTime.to_rfc3339(), "2024-10-05T16:00:00+00:00");
+}
+
+#[test]
 fn metric_extractor_excludes_value_from_labels() {
     let predicates = vec![Predicate::Eq("value".into(), string("42"))];
     let mut extractor = MetricTableExtractor::default();

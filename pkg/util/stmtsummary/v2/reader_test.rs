@@ -29,6 +29,146 @@ use task_stmtsummary_v2::*;
 /// 串行化依赖全局日志路径的文件测试，避免互相覆盖。
 use crate::testkit::STMT_SUMMARY_FILE_TEST_LOCK as FILE_TEST_LOCK;
 
+// Run with a fixed process-local timezone, including in history reader workers.
+#[cfg(unix)]
+fn run_rotation_test_in_timezone(zone: &str, test: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("TZ", zone)
+        .env("ASTERSQL_STMT_ROTATION_TEST_ZONE", zone)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "TZ={zone}, {test}:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn TestStmtFileRotationTimeZone() {
+    let Ok(zone) = std::env::var("ASTERSQL_STMT_ROTATION_TEST_ZONE") else {
+        for zone in ["America/New_York", "Australia/Lord_Howe", "UTC"] {
+            run_rotation_test_in_timezone(zone, "reader_test::TestStmtFileRotationTimeZone");
+        }
+        return;
+    };
+    let cases: &[(&str, Option<&str>)] = match zone.as_str() {
+        "America/New_York" => &[
+            ("2024-11-03T01-45-00.000", None),
+            ("2024-03-10T02-30-00.000", None),
+            ("2024-03-10T02-00-00.000", None),
+            ("2024-11-03T02-00-00.000", Some("2024-11-03T07:00:00Z")),
+            ("2024-11-03T03-45-00.000", Some("2024-11-03T08:45:00Z")),
+            ("2024-11-03T03-45-00,000", None),
+        ],
+        "Australia/Lord_Howe" => &[
+            ("2024-04-07T01-45-00.000", None),
+            ("2024-10-06T02-15-00.000", None),
+        ],
+        "UTC" => &[("2024-11-03T01-45-00.000", Some("2024-11-03T01:45:00Z"))],
+        _ => panic!("unexpected test timezone {zone}"),
+    };
+    let _guard = FILE_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    setStmtSummaryFilename(dir.path().join("tidb-statements.log"));
+    for (stamp, expected) in cases {
+        let path = dir.path().join(format!("tidb-statements-{stamp}.log"));
+        fs::write(&path, "{\"begin\":1,\"end\":2}\n").unwrap();
+        let file = openStmtFile(&path).unwrap_or_else(|err| panic!("{zone} {stamp}: {err}"));
+        assert_eq!(file.begin, 1);
+        let expected = expected.map_or(0, |time| {
+            chrono::DateTime::parse_from_rfc3339(time)
+                .unwrap()
+                .timestamp()
+        });
+        assert_eq!(file.end, expected, "{zone} {stamp}");
+    }
+
+    for stamp in ["invalid", "2024-11-03T03-45-00", "2024-11-03T03-45-00.0000"] {
+        let malformed = dir.path().join(format!("tidb-statements-{stamp}.log"));
+        fs::write(&malformed, "{\"begin\":1,\"end\":2}\n").unwrap();
+        assert!(openStmtFile(&malformed).is_err(), "{zone} {stamp}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn TestHistoryReaderRotationTimeFold() {
+    let Ok(zone) = std::env::var("ASTERSQL_STMT_ROTATION_TEST_ZONE") else {
+        for zone in ["America/New_York", "Australia/Lord_Howe"] {
+            run_rotation_test_in_timezone(zone, "reader_test::TestHistoryReaderRotationTimeFold");
+        }
+        return;
+    };
+    let (stamp, first, matching) = match zone.as_str() {
+        "America/New_York" => (
+            "2024-11-03T01-45-00.000",
+            "2024-11-03T04:00:00Z",
+            "2024-11-03T06:25:00Z",
+        ),
+        "Australia/Lord_Howe" => (
+            "2024-04-07T01-45-00.000",
+            "2024-04-06T13:00:00Z",
+            "2024-04-06T15:05:00Z",
+        ),
+        _ => panic!("unexpected test timezone {zone}"),
+    };
+    let _guard = FILE_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    setStmtSummaryFilename(dir.path().join("tidb-statements.log"));
+    let path = dir.path().join(format!("tidb-statements-{stamp}.log"));
+    let first = chrono::DateTime::parse_from_rfc3339(first)
+        .unwrap()
+        .timestamp();
+    let matching = chrono::DateTime::parse_from_rfc3339(matching)
+        .unwrap()
+        .timestamp();
+    fs::write(
+        &path,
+        format!(
+            "{{\"begin\":{first},\"end\":{},\"digest\":\"early\"}}\n\
+             {{\"begin\":{matching},\"end\":{},\"digest\":\"matching\"}}\n",
+            first + 600,
+            matching + 300,
+        ),
+    )
+    .unwrap();
+    let window = StmtTimeRange {
+        Begin: matching - 300,
+        End: matching + 900,
+    };
+    let reference: Vec<_> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| {
+            row["begin"].as_i64().unwrap() <= window.End
+                && row["end"].as_i64().unwrap() >= window.Begin
+        })
+        .map(|row| row["digest"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(reference, ["matching"]);
+    let mut reader = NewHistoryReader(
+        &[column(DigestStr)],
+        "",
+        chrono_tz::UTC,
+        None,
+        true,
+        None,
+        vec![window],
+        2,
+    )
+    .unwrap();
+    let actual: Vec<_> = read_all_rows(&mut reader)
+        .into_iter()
+        .map(|row| row[0].GetString())
+        .collect();
+    assert_eq!(actual, reference, "{zone}");
+}
+
 #[test]
 fn test_schedule_tasks_commit_63cd22c() {
     use crate::reader::{HISTORY_PARSE_RECORD, HISTORY_SCAN_FILE};

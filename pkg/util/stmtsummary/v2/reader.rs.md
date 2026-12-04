@@ -43,9 +43,11 @@
 
 内存读取不持有 `StmtSummary` 内部锁遍历记录。实际实现 [`stmtsummary.rs`](stmtsummary.rs) 的 `currentWindowSnapshot` 在检查 `closed` 后锁住窗口，克隆 LRU 中每个受锁保护的 `StmtRecord` 和可选淘汰聚合，再把值快照交给读取器；`MemReader` 修改 `Begin`/`End` 只影响克隆值。
 
-历史文件状态分为路径候选和打开句柄。活动文件在目录枚举前打开，其 metadata 用于识别轮转期间出现的同一 inode；非活动文件只在即将派发时打开，使打开描述符数量受 scan worker 和零容量 handoff 限制。文件 `begin` 来自首条合法 JSON 的 `begin`；活动文件或不匹配轮转命名的文件 `end=0`，匹配 `{configured_stem}-{timestamp}` 的文件以本地时区解析 end。
+历史文件状态分为路径候选和打开句柄。活动文件在目录枚举前打开，其 metadata 用于识别轮转期间出现的同一 inode；非活动文件只在即将派发时打开，使打开描述符数量受 scan worker 和零容量 handoff 限制。文件 `begin` 来自首条合法 JSON 的 `begin`。活动文件、未匹配轮转名称的文件及无法安全确定轮转时刻的文件使用 `end=0`，表示开放右端，记录级时间过滤仍照常执行。
 
 ## 依赖与调用关系
+
+`parseEndTs` 将轮转文件名中的本地日期时间交给 `astersql_util_timeutil::time::UniqueLocalTime`。该解析使用系统本地时区，读取器传入的会话时区用于结果列。
 
 RustCodeGraph 核对出的核心边为：`NewHistoryReader → scheduleTasks`，`scheduleTasks → openStmtFile/sameFile/StmtChecker::isTimeValid/scanWorker/parseWorker/sendCancelable`，`scanWorker → readBatch/sendCancelable`，`parseWorker → StmtChecker::{needStop,isTimeValid,isDigestValid,hasPrivilege}/buildValues/sendCancelable`，以及 `MemReader::Rows → MemorySummarySource::currentWindowSnapshot/unixNow/StmtChecker::{isTimeValid,isDigestValid,hasPrivilege}/buildRow`。
 
@@ -57,7 +59,7 @@ crate 内部依赖中，`StmtRecord` 来自 [`record.rs`](record.rs)，`StmtReco
 
 构造历史读取器时，目录枚举失败、活动文件 metadata 失败等会立即返回 `ReaderError`。单个候选文件在调度阶段无法打开或无法解析文件名时间戳时会被跳过；候选 metadata 读取失败、扫描 I/O/超长行和 worker panic 会尝试写 error 通道并设置取消标志。`HistoryReader::Rows` 优先监听 error 通道，在 rows 通道关闭后还会再 `try_recv` 一次错误，以减少尾部错误被正常结束覆盖的机会。
 
-输入容错有意分层：`parseBeginTsAndReseek`、`readBatch` 和 `parseWorker` 都跳过非法 JSON；空文件在 `openStmtFile` 中得到 `begin=0`；历史 `evicted` 行明确不参与查询。`readLine` 在无字节时返回 `UnexpectedEof`，超过 `maxLineSize` 返回 `InvalidData`，并依次剥离 `\n`、`\r`。时间戳解析要求本地时间唯一；DST 模糊时间返回 `ReaderError("ambiguous statement log timestamp")`。
+输入容错有意分层：`parseBeginTsAndReseek`、`readBatch` 和 `parseWorker` 都跳过非法 JSON；空文件在 `openStmtFile` 中得到 `begin=0`；历史 `evicted` 行明确不参与查询。`readLine` 在无字节时返回 `UnexpectedEof`，超过 `maxLineSize` 返回 `InvalidData`，并依次剥离 `\n`、`\r`。轮转时间戳格式非法时返回 `ReaderError`，成功解析但格式往返不一致、本地读数重复或不存在时返回开放右端。
 
 投影不吞掉字段错误：未请求字段仅在原始值为合法 JSON 字符串时替换为空串；`null`、数字、数组、对象等仍原样进入 `StmtRecord` 解码，因此窄列查询不会接受完整解码会拒绝的记录。投影扫描也要求完整顶层对象和无尾随内容；非法 UTF-8 继续使用历史边界既有的 replacement-character 行为。
 
@@ -74,6 +76,8 @@ crate 内部依赖中，`StmtRecord` 来自 [`record.rs`](record.rs)，`StmtReco
 内存路径本身不创建线程，也不跨调用保留窗口锁；并发一致性边界由 `MemorySummarySource` 负责。当前 `StmtSummary` 实现在一个窗口锁作用域中复制窗口 begin、LRU 记录和淘汰聚合，因此一次 `Rows` 使用自洽的值快照，但它的 end 是快照之后读取的当前 Unix 秒。
 
 ## 与 Go 版本的对应关系
+
+来源 `8d826c0273a99562e6af2dd060a88c8b8fa41d1b` 对应 `parseEndTs` 的本地时间判定。独立读取器测试在纽约和豪勋爵岛的本地时区下创建跨回拨的轮转文件，并将按查询窗口读取的 digest 与逐行 JSON 全扫比较。
 
 来源 `44538075bdf9de826fedb403cb640a708d4c4b1f` 的预过滤对应 `extractDigest`、`skipJSONSpace`、`scanJSONString`、`skipJSONValue` 和 `parseWorker` 中完整解码之前的白名单判断。扫描借用字节、不分配无关字段，取最后一个大小写折叠的 digest（含 Unicode 长 s）；转义键、转义 digest、缺失/非字符串 digest、截断或非法 UTF-8 返回未知，交完整解码判断。扫描不是 JSON 验证器，命中行始终完整解码。
 

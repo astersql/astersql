@@ -59,11 +59,11 @@
 
 ## 依赖与调用关系
 
-表达式入口读取 `expression` 的列、常量和执行上下文，使用 chrono 判断本地时间是否唯一。执行器的 `StatementsSummaryExtractor::from` 消费范围提示。仓库目前通过绑定表达式和读取器集成测试验证该链路。完整会话侧历史系统表分派仍有独立缺口。
+表达式入口读取 `expression` 的列、常量和执行上下文，并通过 `astersql_util_timeutil::time::UniqueLocalTime` 解析唯一的本地时间。执行器的 `StatementsSummaryExtractor::from` 消费范围提示。仓库目前通过绑定表达式和读取器集成测试验证该链路。完整会话侧历史系统表分派仍有独立缺口。
 
 - 标准库依赖只有 `BTreeMap`、`BTreeSet` 和基础转换/格式化能力。
 - LIKE 模式转换依赖 `stringutil_dependency::string_util::CompileLike2Regexp`，由 `pkg/planner/core/Cargo.toml` 和 `pkg/planner/core/memtable_extractors/Cargo.toml` 分别映射到 `pkg/util/stringutil`。
-- `pkg/planner/core/lib.rs` 声明并再导出该模块；`pkg/planner/core/memtable_extractors/lib.rs` 以 path 模块复用同一源码。两个 Cargo 入口都为共用源码声明 `expression`、`chrono` 和 `chrono-tz`。
+- `pkg/planner/core/lib.rs` 声明并再导出该模块；`pkg/planner/core/memtable_extractors/lib.rs` 以 path 模块复用同一源码。两个 Cargo 入口都声明了 `expression`、`chrono`、`chrono-tz` 和 `astersql-util-timeutil`。
 - `pkg/planner/core/memtable_infoschema_extractor.rs` 复用本文件的 `Predicate`、`PredicateValue`、`LikeEscape` 与 LIKE 编译语义。
 - RustCodeGraph 显示完整逻辑计划入口是 `LogicalMemTable::PredicatePushDown`，其下游为 trait 对象的 `Extract`；本文件没有该 trait impl，因而当前不存在可由静态图确认的 `PredicatePushDown -> 本文件具体 ExtractPredicates` 调用边。
 - 非测试 Rust 搜索没有找到这些 planner 抽取器结构在其他生产文件中的直接实例化。`pkg/executor/metrics_reader.rs` 和 `pkg/executor/stmtsummary.rs` 存在同名但不同定义的执行器侧结构，不能视为本文件类型的调用者。
@@ -93,6 +93,7 @@ Rust 保留了 Go 版的类型分组、字段命名、同列集合求交、大�
 
 - Rust 的摘要时间入口从完整表达式、schema 和字段名定位列，其他抽取分支继续消费调用方给出的简化 `Predicate`。
 - `ExtractTimePredicates` 在调用方的绑定上下文中求值，只接受运行期常量且无可变副作用的延迟表达式。成功求值后调用 `SetSkipPlanCache`，即使最终没有可用时间范围也会标记。按固定偏移或命名时区将 DATETIME 转成唯一 UTC 时间，跳过 DST 空洞、重叠和超出 Unix 纳秒范围的边界。
+- 上游 `8d826c0273a99562e6af2dd060a88c8b8fa41d1b` 将时间唯一性判断移至 `timeutil`。Rust 同样复用共享解析器，保留安全端点用于裁剪，并继续由完整 SQL 谓词处理精确比较。
 - Go `SlowQueryExtractor` 还能从 coprocessor key range 解码时间；Rust 只有显式 time 谓词路径。
 - Go 的 Region/Store/Peer ID 主要是无符号整数；Rust 状态采用 `i64`，只接受能安全落入 `i64` 的 `u64`。
 - Go `TiKVRegionStatusExtractor` 遇到 table_id 解析失败会记录错误并放弃抽取；Rust 的类型化输入在更早阶段过滤非整数，没有日志分支。

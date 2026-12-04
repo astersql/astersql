@@ -6698,6 +6698,7 @@ dependencies = [
  "astersql-util-memory",
  "astersql-util-sem-compat",
  "astersql-util-stringutil",
+ "astersql-util-timeutil",
  "chrono",
  "chrono-tz",
  "fail 0.5.1",
@@ -7314,6 +7315,7 @@ dependencies = [
  "astersql-meta-model",
  "astersql-parser-ast",
  "astersql-util-stringutil",
+ "astersql-util-timeutil",
  "chrono",
  "chrono-tz",
 ]
@@ -13021,6 +13023,7 @@ dependencies = [
  "astersql-util-plancodec",
  "astersql-util-redact",
  "astersql-util-stmtsummary",
+ "astersql-util-timeutil",
  "base64 0.22.1",
  "chrono",
  "chrono-tz",

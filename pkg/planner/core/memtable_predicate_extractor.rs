@@ -11,7 +11,8 @@
 // 热点 Region（Region 为 TiKV 数据分片）等过滤条件，缩小内存表扫描范围；
 // `SkipRequest` 表示条件无解、可跳过请求。
 
-use chrono::{DateTime, TimeZone, Utc};
+use astersql_util_timeutil::time::UniqueLocalTime;
+use chrono::{DateTime, Utc};
 use expression_dependency::{Column, Constant, ExprBox, Schema, ast, chunk, exprctx, mysql, types};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1182,18 +1183,11 @@ impl StatementsSummaryExtractor {
             let Ok(civil) = datum.GetMysqlTime().GoTime(chrono_tz::UTC) else {
                 continue;
             };
-            // Single handles DST gaps and repeated wall-clock times, including half-hour folds.
             let civil = civil.naive_local();
             let time = if let Some(offset) = eval.FixedTimeZone() {
-                offset
-                    .from_local_datetime(&civil)
-                    .single()
-                    .map(|time| time.to_utc())
+                UniqueLocalTime(&offset, &civil).map(|time| time.to_utc())
             } else {
-                eval.Location()
-                    .from_local_datetime(&civil)
-                    .single()
-                    .map(|time| time.to_utc())
+                UniqueLocalTime(&eval.Location(), &civil).map(|time| time.to_utc())
             };
             if let Some(time) = time {
                 bounds.include(column, op, time);

@@ -20,6 +20,7 @@ nextgen = [
 chrono = "0.4"
 chrono-tz = "0.10"
 astersql-bindinfo = { path = "../../bindinfo" }
+astersql-util-timeutil = { path = "../../util/timeutil" }
 sha2 = "0.10"
 aggregation-dependency = { package = "astersql-expression-aggregation", path = "../../expression/aggregation" }
 asyncload-dependency = { package = "astersql-statistics-asyncload", path = "../../statistics/asyncload" }

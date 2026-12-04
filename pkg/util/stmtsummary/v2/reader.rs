@@ -17,7 +17,7 @@
 //
 // `MemReader` 从内存快照按权限（PROCESS 或所属用户）、digest 过滤与时间范围产出行；
 // `HistoryReader` 扫描 `tidb-statements*.log`，以 scan/parse worker 流水线并发解析 JSON，
-// 跳过非法行与 `evicted` 淘汰汇总行。文件名中的时间戳给出轮转文件的 end 边界。
+// 跳过非法行与 `evicted` 淘汰汇总行。轮转时间能唯一确定时才用于文件级裁剪。
 
 #![allow(dead_code, non_camel_case_types, non_snake_case)]
 
@@ -25,7 +25,8 @@ use crate::reader_projection::{StmtRecordProjection, makeStmtRecordProjection};
 use crate::{
     ColumnContext, ColumnFactory, ColumnValue, StmtRecord, makeColumnFactories, model, types,
 };
-use chrono::{Local, NaiveDateTime, TimeZone};
+use astersql_util_timeutil::time::UniqueLocalTime;
+use chrono::{Local, NaiveDateTime};
 use chrono_tz::Tz;
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded, select};
 use serde::Deserialize;
@@ -297,7 +298,7 @@ pub fn parseBeginTsAndReseek(file: &mut File) -> io::Result<i64> {
     Ok(begin)
 }
 
-/// 从轮转文件名 `{prefix}-{timestamp}` 解析结束时间；当前活动文件返回 0。
+/// 从轮转文件名解析可用于裁剪的结束时间。无法确定时返回开放右端 0。
 pub fn parseEndTs(path: impl AsRef<Path>) -> Result<i64, ReaderError> {
     let configured = stmtSummaryFilename();
     let prefix = configured
@@ -312,13 +313,20 @@ pub fn parseEndTs(path: impl AsRef<Path>) -> Result<i64, ReaderError> {
     let Some(timestamp) = stem.strip_prefix(&format!("{prefix}-")) else {
         return Ok(0);
     };
-    let naive = NaiveDateTime::parse_from_str(timestamp, logFileTimeFormat)
+    // Require exactly three fractional digits, as Go's rotation layout does.
+    // The Go parser also accepts a comma before the fractional part.
+    let parse_format = if timestamp.contains(',') {
+        "%Y-%m-%dT%H-%M-%S,%3f"
+    } else {
+        "%Y-%m-%dT%H-%M-%S.%3f"
+    };
+    let naive = NaiveDateTime::parse_from_str(timestamp, parse_format)
         .map_err(|error| ReaderError(error.to_string()))?;
-    let local = Local
-        .from_local_datetime(&naive)
-        .single()
-        .ok_or_else(|| ReaderError("ambiguous statement log timestamp".to_owned()))?;
-    Ok(local.timestamp())
+    if naive.format(logFileTimeFormat).to_string() != timestamp {
+        return Ok(0);
+    }
+    // A repeated or nonexistent wall time cannot bound the file's last record.
+    Ok(UniqueLocalTime(&Local, &naive).map_or(0, |time| time.timestamp()))
 }
 
 /// 目录项只保存路径；活动文件额外钉住打开的 inode，避免轮转竞态。

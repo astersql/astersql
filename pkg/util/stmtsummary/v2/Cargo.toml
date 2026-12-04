@@ -17,6 +17,7 @@ path = "column_formal_aster_unit_test.rs"
 astersql-errors = { path = "../../../errors" }
 astersql-testkit-testfailpoint = { path = "../../../testkit/testfailpoint" }
 astersql-util-redact = { path = "../../redact" }
+astersql-util-timeutil = { path = "../../timeutil" }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"

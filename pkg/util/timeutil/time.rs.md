@@ -2,13 +2,14 @@
 
 ## 文件定位
 
-不创建 Tokio runtime、不派生后台任务、不管理全局时钟，也不实现截止时间；取消发生的时机由调用者持有的 `CancellationToken` 决定。
+`time.rs` 提供可取消等待和本地时间解析。语句摘要的规划器与历史读取器使用同一时间解析入口。
 
 ## 核心职责
 
 - 通过 `pub use tokio_util::sync::CancellationToken` 为调用方提供统一的取消令牌类型。
 - 用 `SleepError::Cancelled` 表示等待尚未自然结束就收到取消信号。
 - 由异步函数 `Sleep` 同时等待计时器和取消通知，并返回先完成分支的结果。
+- 由 `UniqueLocalTime` 将时区中的本地日期时间映射到唯一的时间点。
 - 保持 Go `Sleep(context.Context, time.Duration) error` 的核心语义：计时器先到期返回成功，context 先结束则提前返回错误，并清理未胜出的计时等待。
 
 本文件不创建 Tokio runtime、不派生后台任务、不管理全局时钟，也不实现截止时间；取消发生的时机由调用者持有的 `CancellationToken` 决定。
@@ -20,10 +21,13 @@
 - `impl fmt::Display for SleepError`：把唯一错误格式化为 `context canceled`，与 Go `context.Canceled` 的文本保持一致。
 - `impl std::error::Error for SleepError`：允许该错误进入标准 Rust 错误传播链；本实现没有额外 `source`。
 - `pub async fn Sleep(context: &CancellationToken, duration: Duration) -> Result<(), SleepError>`：公开异步入口。参数只借用令牌，等待期间无需取得所有权；`Duration` 是非负值，因此不存在 Go 风格负时长的输入表示。
+- `UniqueLocalTime<Tz: TimeZone>` 接收时区与 `NaiveDateTime`，返回唯一有效的 `DateTime<Tz>` 或 `None`。
 
 文件没有模块级常量、可变静态状态、trait、自定义结构体或条件编译分支。
 
 ## 执行流程
+
+`UniqueLocalTime` 读取时区提供的本地时间候选，再按每个候选的 UTC 时间回查时区偏移。候选的偏移与回查结果一致时，该时间点才对应原始的本地读数。函数只在恰有一个不同的有效时间点时返回该值。
 
 1. 调用 `Sleep` 只构造 future；调用方 `.await` 后才开始执行选择逻辑。
 2. `tokio::select!` 同时轮询 `tokio::time::sleep(duration)` 和 `context.cancelled()`。
@@ -34,6 +38,8 @@
 `tokio::select!` 未使用 `biased;`。如果两个分支在同一次轮询中均已就绪（例如令牌已经取消，同时零时长计时器也就绪），代码没有声明“取消必定优先”或“计时必定优先”的不变量，调用者不应依赖竞态时的固定结果。
 
 ## 数据与状态
+
+本地时间解析只持有本次转换的时区引用和候选值。
 
 `Sleep` 的本地状态只有一个 Tokio 计时 future 和一个由传入令牌产生的取消等待 future。`duration` 按值传入；`context` 只读借用，函数不会取消、重置或替换令牌。
 
@@ -48,17 +54,21 @@
 - `tokio::time::sleep` 提供运行时驱动的异步计时器；调用环境必须有启用 time driver 的 Tokio runtime。
 - `tokio::select!` 负责竞争两个 future。
 - `tokio_util::sync::CancellationToken` 提供可克隆、可广播的取消信号。
+- `chrono::TimeZone` 提供本地时间映射和 UTC 偏移查询。调用方传入会话固定偏移、IANA 命名时区或操作系统本地时区。
 
 上游证据如下：
 
 - `pkg/util/timeutil/lib.rs` 通过 `pub mod time` 公开本文件，并通过 `#[path = "time_test.rs"]` 保持测试逻辑在独立文件中。
 - `pkg/util/timeutil/time_test.rs::test_sleep` 直接导入并调用 `Sleep`，验证取消分支。
+- 规划器的 `StatementsSummaryExtractor::ExtractTimePredicates` 和 v2 历史读取器的 `parseEndTs` 调用 `UniqueLocalTime`。独立时间测试以 UTC 枚举验证半小时及一小时重叠和相邻边界。
 - `pkg/util/timeutil/migration_aster_unit_test.rs::{sleep_returns_context_error_before_the_timer_like_go, sleep_completes_normally_when_the_timer_wins}` 分别验证取消和自然完成分支。
 - RustCodeGraph 还把 `pkg/executor/test/jointest/join_test.rs::test_join_leak` 列为调用者，但该文件第 2194 行只是把 Go 源码文本 `time.Sleep(time.Millisecond)` 记录为字符串，未导入或调用本函数，不能视为真实 Rust 调用边。
 
 仓库中的 `pkg/session`、`pkg/executor`、`pkg/timer` 等 Cargo manifest 虽声明了对 `astersql-util-timeutil` 的依赖，已检索到的 Rust 生产引用当前都指向 `time_zone` API；这只能证明 crate 边界已接线，不能证明 `Sleep` 已进入应用主链。
 
 ## 错误处理与边界
+
+夏令时空洞与重叠返回 `None`。回查可排除本地时区后端在切换边界产生的无效候选。
 
 正常计时完成返回 `Ok(())`；取消返回唯一的 `SleepError::Cancelled`。错误可用 `==` 精确比较，也可格式化为 `context canceled`。函数没有 panic、重试或日志分支，但若在没有 Tokio time driver 的执行环境中轮询 `tokio::time::sleep`，底层 Tokio 的运行时前置条件不成立；调用方应从正确配置的 runtime 中调用。
 
@@ -76,6 +86,8 @@
 
 ## 与 Go 版本的对应关系
 
+上游 `8d826c0273a99562e6af2dd060a88c8b8fa41d1b` 在 Go 中通过 `IsUniqueLocalTime` 查询相邻偏移，调用方另行检查本地日期时间的往返结果。Rust 的 `UniqueLocalTime` 通过 chrono 候选与 UTC 偏移回查完成这两项检查。
+
 Rust `Sleep` 用 `tokio::time::sleep`、`context.cancelled()` 和 `tokio::select!` 形成同样的两分支结构，靠丢弃未胜出 future 完成清理。
 
 两版的自然完成结果一致：Go 返回 `nil`，Rust 返回 `Ok(())`。取消路径的主要差异是 Go 原样返回 `ctx.Err()`，因此可保留 canceled/deadline exceeded；Rust 总是返回 `SleepError::Cancelled`，只用显示文本 `context canceled` 对齐常见取消错误。Go 接受任意 `context.Context`，Rust 固定接受 `CancellationToken`，没有 context value、deadline 查询或父 context 的完整接口。
@@ -83,6 +95,8 @@ Rust `Sleep` 用 `tokio::time::sleep`、`context.cancelled()` 和 `tokio::select
 当前独立 Rust 测试未固定同时就绪竞态、预先取消令牌、零时长或错误显示文本。
 
 ## 扩展指南
+
+需要从本地日期时间推导读取范围时，复用 `UniqueLocalTime`，并把返回的 `None` 视为无法安全建立边界。
 
 若只需新增可取消等待的生产调用，应复用 `Sleep`，并在调用侧明确谁持有令牌、谁触发取消、是否需要保留取消原因；同时在调用方自己的独立测试文件中验证资源收尾。不要把测试内嵌回 `time.rs`。
 

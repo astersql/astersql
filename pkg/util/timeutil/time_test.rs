@@ -43,3 +43,39 @@ async fn test_sleep() {
     assert!(elapsed > context_timeout, "elapsed {elapsed:?}");
     assert!(elapsed < sleep_time, "elapsed {elapsed:?}");
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestIsUniqueLocalTime() {
+    use astersql_util_timeutil::time::UniqueLocalTime;
+    use chrono::{DateTime, Utc};
+    use chrono_tz::{America::New_York, Asia::Shanghai, Australia::Lord_Howe};
+
+    for (zone, instant, unique) in [
+        (New_York, "2024-11-03T01:30:00.123456789-04:00", false),
+        (New_York, "2024-11-03T01:30:00.123456789-05:00", false),
+        (New_York, "2024-11-03T00:59:59.999999999-04:00", true),
+        (New_York, "2024-11-03T02:00:00-05:00", true),
+        (New_York, "2024-03-10T01:59:59-05:00", true),
+        (New_York, "2024-03-10T03:00:00-04:00", true),
+        (Lord_Howe, "2024-04-07T01:45:00+11:00", false),
+        (Lord_Howe, "2024-04-07T01:45:00+10:30", false),
+        (Lord_Howe, "2024-04-07T01:29:59+11:00", true),
+        (Lord_Howe, "2024-04-07T02:00:00+10:30", true),
+        (chrono_tz::UTC, "2024-11-03T01:30:00Z", true),
+        (Shanghai, "2024-11-03T01:30:00+08:00", true),
+    ] {
+        let utc = DateTime::parse_from_rfc3339(instant)
+            .unwrap()
+            .with_timezone(&Utc);
+        let civil = utc.with_timezone(&zone).naive_local();
+        // Enumerate UTC instants independently of chrono's local-time mapping.
+        let matches: Vec<_> = (-240..=240)
+            .map(|minute| utc + chrono::Duration::minutes(minute))
+            .filter(|candidate| candidate.with_timezone(&zone).naive_local() == civil)
+            .collect();
+        assert_eq!(matches.len() == 1, unique, "{zone} {instant}");
+        let resolved = UniqueLocalTime(&zone, &civil).map(|time| time.with_timezone(&Utc));
+        assert_eq!(resolved, unique.then_some(utc), "{zone} {instant}");
+    }
+}
