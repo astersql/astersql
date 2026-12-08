@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-- 用 `StmtUnits` 表达一次语句计算涉及的 11 类原始工作量，包括 CPU、扫描/网络字节、跨可用区网络子集、编译字节、哈希状态行数、Join 输出行数和写入相关单位。
+- 用 `StmtUnits` 表达一次语句计算涉及的 11 类原始工作量，包括 CPU、扫描/网络字节、跨可用区网络子集、编译字节、哈希状态行数、Join candidate-pair 行数和写入相关单位。
 - 用 `StmtWeights` 表达上述单位的逐项系数，并为配置反序列化提供 kebab-case 字段名；`cross_az_net_byte` 被 `#[serde(skip)]` 排除，当前不能由该结构的序列化配置赋值。
 - 用 `StmtUnits::valid`、`StmtWeights::validate` 和 `DDLWeights::validate` 拒绝负数、NaN 与正负无穷；原始单位还必须满足 `cross_az_net_bytes <= net_bytes`。
 - 用 `StmtUnits::add`/`sub` 做不带校验的逐字段值运算，供执行层聚合或计算增量；最终合法性由调用者或 `calculate` 检查。
@@ -79,6 +79,8 @@ EXPLAIN 路径在 `pkg/executor/statement_ru_plan_walk.rs` 中分别对算子自
 ## 与 Go 版本的对应关系
 
 两端都规定：默认语句与 DDL 权重是未经校准的占位值；跨 AZ 默认系数为零；单位和权重必须有限且非负；跨 AZ 字节不得超过总网络字节；算术方法不就地修改接收者；结果溢出必须拒绝。
+
+来源 `d85afde3fd9c9edfa9adb7d2578c2f508dbadd05` 明确 `join_output_rows` 对 root 和 MPP 都表示 residual 条件之前处理的 candidate pairs：root 来自 executor runtime stats，MPP 来自 TiFlash `joined_rows`，缺失证据为零。字段和权重未新增，本次只收紧既有单位的生产语义。
 
 可见差异包括：Go 通过 TOML/JSON `"-"` 标签隐藏跨 AZ 权重，Rust 通过 serde skip 实现；Go 的 `validValues` 同时显式检查 NaN/Inf，Rust 的 `is_finite` 等价覆盖；Rust 为无穷错误文本显式生成 `+Inf`/`-Inf`。更重要的是，Go 的 DDL 权重处于 Go 配置和 DDL 使用链中，而 Rust 配置当前使用 `pkg/config/config.rs` 的独立同名结构，尚未复用这里的 DDL 类型。
 

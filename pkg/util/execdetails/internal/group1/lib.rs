@@ -699,6 +699,11 @@ pub mod tipb {
     }
 
     #[derive(Clone, Debug, Default)]
+    pub struct TiFlashJoinStats {
+        pub JoinedRows: Option<u64>,
+    }
+
+    #[derive(Clone, Debug, Default)]
     /// 单个执行器的执行摘要字段。
     pub struct ExecutorExecutionSummary {
         pub NumIterations: Option<u64>,
@@ -711,6 +716,7 @@ pub mod tipb {
         pub TiflashWaitSummary: Option<TiFlashWaitSummary>,
         pub TiflashNetworkSummary: Option<TiFlashNetworkSummary>,
         pub TiflashHashTableStats: Option<TiFlashHashTableStats>,
+        pub TiflashJoinStats: Option<TiFlashJoinStats>,
     }
 
     impl ExecutorExecutionSummary {
@@ -734,6 +740,9 @@ pub mod tipb {
         }
         pub fn GetTiflashHashTableStats(&self) -> Option<&TiFlashHashTableStats> {
             self.TiflashHashTableStats.as_ref()
+        }
+        pub fn GetTiflashJoinStats(&self) -> Option<&TiFlashJoinStats> {
+            self.TiflashJoinStats.as_ref()
         }
     }
 }

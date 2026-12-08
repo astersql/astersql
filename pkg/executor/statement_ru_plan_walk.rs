@@ -371,7 +371,6 @@ fn collect_statement_ru_hash_state_rows(
 pub(crate) fn collect_statement_ru_join_units(
     operator: &astersql_planner_core::TypedFlatOperator<'_>,
     children: &[StatementRUOperatorResult],
-    output_rows: i64,
     stats: Option<&StatementRUPlanEvidence>,
     mpp: bool,
     calculator: &mut StatementRUCalculator,
@@ -396,22 +395,21 @@ pub(crate) fn collect_statement_ru_join_units(
     };
     let mut delta = StmtUnits::default();
     let input = children[0].output_rows as f64 + children[1].output_rows as f64;
-    // Root evidence counts pairs actually processed before residual evaluation.
-    // TiFlash still reports output only, so MPP retains input-based residual work.
+    // Both root and TiFlash evidence count pairs processed before residual evaluation.
+    // Missing evidence contributes zero without discarding other reported work.
     let joined_rows = if operator.IsRoot {
-        stats.and_then(|stats| stats.joined_rows).unwrap_or(0)
+        stats.and_then(|stats| stats.joined_rows).unwrap_or(0) as f64
     } else {
-        output_rows
-    };
-    let other_rows = if operator.IsRoot {
-        joined_rows as f64
-    } else {
-        input
+        match stats.and_then(|stats| stats.tiflash) {
+            Some(stats) if stats.Invalid => return Invalid,
+            Some(stats) => stats.JoinedRows as f64,
+            None => 0.0,
+        }
     };
     if !add_statement_ru_cpu_work(
         &mut delta,
-        input * input_count as f64 + other_rows * other_count as f64,
-    ) || !add_statement_ru_join_output_rows(&mut delta, joined_rows as f64)
+        input * input_count as f64 + joined_rows * other_count as f64,
+    ) || !add_statement_ru_join_output_rows(&mut delta, joined_rows)
     {
         return Invalid;
     }
@@ -1057,7 +1055,7 @@ fn calculate_statement_ru_plan_child_first(
         } else {
             StatementRUOperator::LookupJoin
         };
-        collect_statement_ru_join_units(operator, &children, rows, stats, mpp, calculator)
+        collect_statement_ru_join_units(operator, &children, stats, mpp, calculator)
     } else if origin.is::<op::PhysicalHashAgg>() || origin.is::<op::PhysicalStreamAgg>() {
         category = if origin.is::<op::PhysicalHashAgg>() {
             StatementRUOperator::HashAgg

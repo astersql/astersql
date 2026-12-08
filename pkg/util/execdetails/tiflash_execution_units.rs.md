@@ -8,7 +8,7 @@
 
 文件承担三件事：
 
-1. 用 `TiFlashExecutionUnits` 保存行数、哈希表规模、扫描字节和跨区域网络发送字节，并用 `Observed`、`Missing` 区分“明确观测到零”和“没有证据”。
+1. 用 `TiFlashExecutionUnits` 保存输出行数、Join candidate-pair 行数、哈希表规模、扫描字节和跨区域网络发送字节，并用 `Observed`、`Missing` 区分“明确观测到零”和“没有证据”。
 2. 从单个 `tipb::ExecutorExecutionSummary` 提取上述证据，再按 plan ID 将多次报告安全累加到 `RuntimeStatsColl::tiFlashExecutionUnits`。
 3. 对不可信汇总打上粘性的 `Invalid` 标记，包括同一批次出现重复 plan ID、任意 `u64` 累加溢出，以及总行数无法安全转换为下游使用的 `i64`。
 
@@ -17,8 +17,8 @@
 ## 主要符号
 
 - `TiFlashUnitFields = u8`：presence 位图类型。
-- `TiFlashUnitRows`、`TiFlashUnitHash`、`TiFlashUnitScan`、`TiFlashUnitNetwork`：值分别为 `1`、`2`、`4`、`8`；私有常量 `ALL_FIELDS` 是四位之或。
-- `TiFlashExecutionUnits`：可复制的值快照。六个 `u64` 数值字段分别是 `Rows`、`HashDistinctEntries`、`HashBuildRows`、`UserReadBytes`、`InnerZoneSendBytes`、`InterZoneSendBytes`；`Observed` 与 `Missing` 保存证据状态；`Invalid` 保存不可安全使用状态。
+- `TiFlashUnitRows`、`TiFlashUnitHash`、`TiFlashUnitScan`、`TiFlashUnitNetwork`、`TiFlashUnitJoin`：值分别为 `1`、`2`、`4`、`8`、`16`；私有常量 `ALL_FIELDS` 是五位之或。
+- `TiFlashExecutionUnits`：可复制的值快照。七个 `u64` 数值字段分别是 `Rows`、`JoinedRows`、`HashDistinctEntries`、`HashBuildRows`、`UserReadBytes`、`InnerZoneSendBytes`、`InterZoneSendBytes`；`Observed` 与 `Missing` 保存证据状态；`Invalid` 保存不可安全使用状态。
 - `tiFlashExecutionUnits(&ExecutorExecutionSummary) -> TiFlashExecutionUnits`：私有的单摘要解析器，依据字段是否存在设置数值和 presence 位。
 - `TiFlashExecutionUnits::merge(&mut self, other)`：私有累加器。presence 与 invalid 状态取或；每个数值用 `checked_add`，溢出时保持原值并置 `Invalid`；最终还校验 `Rows <= i64::MAX`。
 - `RuntimeStatsColl::RecordTiFlashExecutionSummaries(&self, planIDs, summaries)`：公开写入口，过滤摘要并在互斥锁保护下按 plan ID 聚合。
@@ -28,7 +28,7 @@
 
 ## 执行流程
 
-单条摘要先经 `tiFlashExecutionUnits` 转换：存在 `NumProducedRows` 时记录行数并置 `TiFlashUnitRows`；哈希统计只有同时存在 `Size_` 且 `SizeKind` 为 `DistinctKeyCount` 或 `BuildRowCount` 时才分别写入对应字段并置同一个 `TiFlashUnitHash`，未知 kind 不作为错误，也不建立 hash 证据。扫描字节优先取 `TiflashScanContext.UserReadBytes`，只有前者缺失时才回退到 `ColumnarScanContext.UserReadBytes`；不会把 `MvccInputBytes` 加入用户读取字节。网络摘要的两个数值各自以缺失即零读取，但只有两者都存在才置 `TiFlashUnitNetwork`。最后以 `ALL_FIELDS & !Observed` 计算该条摘要的 `Missing`。
+单条摘要先经 `tiFlashExecutionUnits` 转换：存在 `NumProducedRows` 时记录输出行数并置 `TiFlashUnitRows`；存在 `TiflashJoinStats.JoinedRows` 时记录 residual 过滤之前的 candidate pairs 并置 `TiFlashUnitJoin`；哈希统计只有同时存在 `Size_` 且 `SizeKind` 为 `DistinctKeyCount` 或 `BuildRowCount` 时才分别写入对应字段并置同一个 `TiFlashUnitHash`，未知 kind 不作为错误，也不建立 hash 证据。扫描字节优先取 `TiflashScanContext.UserReadBytes`，只有前者缺失时才回退到 `ColumnarScanContext.UserReadBytes`；不会把 `MvccInputBytes` 加入用户读取字节。网络摘要的两个数值各自以缺失即零读取，但只有两者都存在才置 `TiFlashUnitNetwork`。最后以 `ALL_FIELDS & !Observed` 计算该条摘要的 `Missing`。
 
 `RecordTiFlashExecutionSummaries` 的流程如下：
 
@@ -46,7 +46,7 @@
 
 `Observed` 与 `Missing` 不是互补的全局最终状态。单摘要内二者互补，但多摘要合并时均采用按位或：某一批曾缺少行数、另一批又明确提供行数后，行数位会同时出现在 `Observed` 和 `Missing`。这保留了“至少一次观察到”和“至少一次缺失”的历史，测试 `go_merge_22_tiflash_units_preserve_presence_and_overflow` 明确覆盖该语义。
 
-明确的零值与字段缺失不同：`Some(0)` 会置相应 `Observed` 位，而 `None` 只通过 `Missing` 表达。不存在 plan ID 的 map 项又与“存在一个全部字段缺失的摘要”不同，前者 found 为 false，后者 found 为 true 且 `Missing == 15`。
+明确的零值与字段缺失不同：`Some(0)` 会置相应 `Observed` 位，而 `None` 只通过 `Missing` 表达。不存在 plan ID 的 map 项又与“存在一个全部字段缺失的摘要”不同，前者 found 为 false，后者 found 为 true 且 `Missing == 31`。
 
 `Invalid` 是粘性状态，正常的后续证据不会清除它。数值溢出时该字段保持溢出前的值；例如两次累加 `u64::MAX` 扫描字节后仍保存 `u64::MAX` 并标记 invalid。`NewRuntimeStatsColl(Some(reuse))` 会清空整个 TiFlash map，因此 collector 复用不会把上一 statement 的相同 plan ID 证据带到下一 statement。
 
@@ -54,7 +54,7 @@
 
 下游依赖均来自包含点的同一模块作用域：
 
-- `tipb::ExecutorExecutionSummary` 及其 scan、network、hash 子结构来自 `internal/group1/lib.rs` 的简化 `tipb` 模块。
+- `tipb::ExecutorExecutionSummary` 及其 scan、network、hash、join 子结构来自 `internal/group1/lib.rs` 的简化 `tipb` 模块。
 - `getPlanIDFromExecutionSummary` 来自 `runtime_stats.rs`，按 `ExecutorId` 最后一个 `_` 后缀解析 plan ID，例如 `TableScan_1 -> 1`。
 - `RuntimeStatsColl::tiFlashExecutionUnits` 在 `runtime_stats.rs` 中定义为 `Mutex<HashMap<i32, TiFlashExecutionUnits>>`，构造和复用路径分别初始化、清空它。
 - `HashSet`、`HashMap` 和 `Mutex` 由 `internal/group1/lib.rs` 的外围作用域导入。
@@ -79,13 +79,15 @@ TiFlash map 有独立 `Mutex`，记录与读取都持锁；`GetTiFlashExecutionU
 
 Rust 用 `Option` 表示 protobuf presence，用 `checked_add` 对应 Go 的 `n > MaxUint64-*dst`，用 `Mutex<HashMap<...>>` 对应 Go 在 `RuntimeStatsColl.mu` 下维护的 map。
 
+来源 `d85afde3fd9c9edfa9adb7d2578c2f508dbadd05` 新增 `joined_rows` 采集与跨摘要累加。Rust 保持同样的 presence 语义：缺少 join message 或计数字段只置 `Missing`，显式零置 `Observed`，旧摘要不能清除已累计的 candidate pairs；任何 `u64` 累加溢出都会粘性置 `Invalid`。
+
 需要注意两点当前实现差异。第一，Go 使用 `github.com/pingcap/tipb/go-tipb` 生成类型，Rust 当前使用 `internal/group1/lib.rs` 中标注为“简化版”的兼容结构；因此本文只能确认已声明字段的语义对齐，不能推断真实 protobuf oneof、编码或未知字段行为已经端到端对齐。第二，Go 生产代码同时有响应采集与 MPP coordinator 直接报告入口；当前 Rust 生产搜索仅确认响应采集入口，直接报告路线仍未验证。
 
 独立测试形成互证：Rust 的 `pkg/util/execdetails/tiflash_execution_units_test.rs` 覆盖 presence、跨批累加、本批重复、columnar 回退、TiFlash scan 优先、无关 ID、未知 hash kind、网络字段不完整、`u64`/`i64` 边界及 collector 复用清空；Go 的 `tiflash_execution_units_test.go` 覆盖同类契约，并额外体现生成 protobuf 类型的实际字段形态。
 
 ## 扩展指南
 
-新增一种执行单位时，应同时修改 `TiFlashUnitFields` 位、`ALL_FIELDS`、`TiFlashExecutionUnits` 字段、`tiFlashExecutionUnits` 提取逻辑和 `merge` 的溢出安全累加；还要同步 Go 文件及两侧独立测试。位图当前是 `u8` 且已使用四位，扩展前需确认序列化/调用方是否依赖具体位值，不能重排现有常量。
+新增一种执行单位时，应同时修改 `TiFlashUnitFields` 位、`ALL_FIELDS`、`TiFlashExecutionUnits` 字段、`tiFlashExecutionUnits` 提取逻辑和 `merge` 的溢出安全累加；还要同步 Go 文件及两侧独立测试。位图当前是 `u8` 且已使用五位，扩展前需确认序列化/调用方是否依赖具体位值，不能重排现有常量。
 
 若新增摘要来源或 direct-report 路线，应接入 `RecordTiFlashExecutionSummaries`，并确保一次调用准确代表一个去重边界；路线之间的互斥/去重仍应留在上游，而不是在此处用数值猜测。应扩展 `pkg/distsql/distsql_test.rs` 或对应新入口的独立测试，证明同一报告不会从两条路线重复进入。
 

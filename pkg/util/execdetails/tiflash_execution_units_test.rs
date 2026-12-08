@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::execdetails::{NewRuntimeStatsColl, tipb};
+use crate::execdetails::{NewRuntimeStatsColl, TiFlashUnitJoin, tipb};
 
 #[test]
 fn go_merge_22_tiflash_units_preserve_presence_and_overflow() {
@@ -21,6 +21,9 @@ fn go_merge_22_tiflash_units_preserve_presence_and_overflow() {
     let summary = tipb::ExecutorExecutionSummary {
         ExecutorId: "HashJoin_1".into(),
         NumProducedRows: Some(8),
+        TiflashJoinStats: Some(tipb::TiFlashJoinStats {
+            JoinedRows: Some(12),
+        }),
         TiflashHashTableStats: Some(tipb::TiFlashHashTableStats {
             Size_: Some(1),
             SizeKind: tipb::TiFlashHashTableSizeKind::DistinctKeyCount,
@@ -44,8 +47,13 @@ fn go_merge_22_tiflash_units_preserve_presence_and_overflow() {
     assert!(found);
     assert!(!units.Invalid);
     assert_eq!(
-        (units.Rows, units.HashDistinctEntries, units.HashBuildRows),
-        (16, 1, 8)
+        (
+            units.Rows,
+            units.JoinedRows,
+            units.HashDistinctEntries,
+            units.HashBuildRows
+        ),
+        (16, 24, 1, 8)
     );
     assert_eq!(
         (
@@ -124,7 +132,7 @@ fn go_merge_22_tiflash_units_missing_zero_unknown_and_overflow() {
     stats.RecordTiFlashExecutionSummaries(&[1], &[Some(empty)]);
     let (units, found) = stats.GetTiFlashExecutionUnits(1);
     assert!(found);
-    assert_eq!(units.Missing, 15);
+    assert_eq!(units.Missing, 31);
     assert_eq!(units.Observed, 0);
 
     let zero = tipb::ExecutorExecutionSummary {
@@ -210,4 +218,107 @@ fn go_merge_22_tiflash_units_reject_unrelated_ids_and_prefer_tiflash_scan() {
     assert_eq!(units.InterZoneSendBytes, 0);
     assert_eq!(units.Observed & (1 << 3), 0);
     assert_ne!(units.Missing & (1 << 3), 0);
+}
+
+#[test]
+fn TestTiFlashExecutionUnits() {
+    let stats = NewRuntimeStatsColl(None);
+    let mut summary = tipb::ExecutorExecutionSummary {
+        ExecutorId: "HashJoin_1".into(),
+        NumProducedRows: Some(8),
+        TiflashJoinStats: Some(tipb::TiFlashJoinStats {
+            JoinedRows: Some(12),
+        }),
+        TiflashHashTableStats: Some(tipb::TiFlashHashTableStats {
+            Size_: Some(1),
+            SizeKind: tipb::TiFlashHashTableSizeKind::DistinctKeyCount,
+        }),
+        TiflashScanContext: Some(tipb::TiFlashScanContext {
+            UserReadBytes: Some(20),
+        }),
+        TiflashNetworkSummary: Some(tipb::TiFlashNetworkSummary {
+            InnerZoneSendBytes: Some(20),
+            InterZoneSendBytes: Some(1),
+        }),
+        ..Default::default()
+    };
+    stats.RecordTiFlashExecutionSummaries(&[1], &[Some(summary.clone())]);
+    summary.TiflashHashTableStats.as_mut().unwrap().Size_ = Some(8);
+    summary.TiflashHashTableStats.as_mut().unwrap().SizeKind =
+        tipb::TiFlashHashTableSizeKind::BuildRowCount;
+    stats.RecordTiFlashExecutionSummaries(&[1], &[Some(summary)]);
+
+    let (units, found) = stats.GetTiFlashExecutionUnits(1);
+    assert!(found);
+    assert!(!units.Invalid);
+    assert_eq!(units.Rows, 16);
+    assert_eq!(units.JoinedRows, 24);
+    assert_eq!(units.HashDistinctEntries, 1);
+    assert_eq!(units.HashBuildRows, 8);
+    assert_eq!(units.UserReadBytes, 40);
+    assert_eq!(units.InnerZoneSendBytes, 40);
+    assert_eq!(units.InterZoneSendBytes, 2);
+    assert_eq!(units.Missing, 0);
+}
+
+#[test]
+fn TestTiFlashExecutionUnitsJoin() {
+    let cases = [
+        ("missing message", None, 0, false),
+        (
+            "missing count",
+            Some(tipb::TiFlashJoinStats { JoinedRows: None }),
+            0,
+            false,
+        ),
+        (
+            "zero",
+            Some(tipb::TiFlashJoinStats {
+                JoinedRows: Some(0),
+            }),
+            0,
+            true,
+        ),
+        (
+            "pairs",
+            Some(tipb::TiFlashJoinStats {
+                JoinedRows: Some(12),
+            }),
+            24,
+            true,
+        ),
+    ];
+    for (name, join, want, observed) in cases {
+        let stats = NewRuntimeStatsColl(None);
+        let summary = tipb::ExecutorExecutionSummary {
+            ExecutorId: "HashJoin_1".into(),
+            TiflashJoinStats: join,
+            ..Default::default()
+        };
+        stats.RecordTiFlashExecutionSummaries(&[1], &[Some(summary.clone())]);
+        stats.RecordTiFlashExecutionSummaries(&[1], &[Some(summary)]);
+        let (units, found) = stats.GetTiFlashExecutionUnits(1);
+        assert!(found, "{name}");
+        assert!(!units.Invalid, "{name}");
+        assert_eq!(units.JoinedRows, want, "{name}");
+        assert_eq!(units.Observed & TiFlashUnitJoin != 0, observed, "{name}");
+        assert_eq!(units.Missing & TiFlashUnitJoin != 0, !observed, "{name}");
+
+        stats.RecordTiFlashExecutionSummaries(
+            &[1],
+            &[Some(tipb::ExecutorExecutionSummary {
+                ExecutorId: "HashJoin_1".into(),
+                ..Default::default()
+            })],
+        );
+        let (units, _) = stats.GetTiFlashExecutionUnits(1);
+        assert_eq!(units.JoinedRows, want, "{name}");
+        assert_eq!(units.Observed & TiFlashUnitJoin != 0, observed, "{name}");
+        assert_ne!(units.Missing & TiFlashUnitJoin, 0, "{name}");
+        assert!(
+            !NewRuntimeStatsColl(Some(stats))
+                .GetTiFlashExecutionUnits(1)
+                .1
+        );
+    }
 }

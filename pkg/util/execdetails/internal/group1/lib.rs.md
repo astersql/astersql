@@ -10,7 +10,7 @@
 
 ## 主要符号
 
-`util::ScanDetail` 保存 ProcessedKeys、ProcessedKeysSize、TotalKeys 和 TotalKeysSize，以及 RocksDB/IaCache 统计；`Merge` 合并各字段。`TimeDetail`、`PoolTaskDetails`、`CommitDetails`、`LockKeysDetails`、`RUDetails` 保存各类执行证据。`tipb::ExecutorExecutionSummary` 和 TiFlash 摘要类型支持运行时摘要消费；`Percentile` 累积样本并计算分位值。
+`util::ScanDetail` 保存 ProcessedKeys、ProcessedKeysSize、TotalKeys 和 TotalKeysSize，以及 RocksDB/IaCache 统计；`Merge` 合并各字段。`TimeDetail`、`PoolTaskDetails`、`CommitDetails`、`LockKeysDetails`、`RUDetails` 保存各类执行证据。`tipb::ExecutorExecutionSummary` 和 TiFlash scan/network/hash/join 摘要兼容类型支持运行时摘要消费，其中 `TiFlashJoinStats.JoinedRows` 保留 residual 过滤之前的 candidate-pair 计数；`Percentile` 累积样本并计算分位值。
 
 ## 执行流程
 
@@ -35,6 +35,8 @@ ScanDetail 通过独占可变引用合并，无内部锁；调用者负责同步
 ## 与 Go 版本的对应关系
 
 对应 Go execdetails 使用的 client-go util 明细和本地 runtime stats 核心类型。来源 `74dc8d6e8722608c8067d975a9dea84662c60a5d` 在消费路径新增 TotalKeysSize；本文件新增同名字段与合并是不可缺少的本地接线。真实 point RPC 统计由已发布的 client-rust v0.4.2-aster.16 提供，不在本文件复制上游代码。
+
+来源 `d85afde3fd9c9edfa9adb7d2578c2f508dbadd05` 的 Go 实现依赖新 tipb `joined_rows` 字段；当前 Rust 尚未使用真实 tipb protobuf crate，因此在既有简化兼容模块中增加 `TiFlashJoinStats`、摘要字段和 getter，是让本提交行为可被执行摘要采集链观察到的最小局部接线，不代表 protobuf 编解码已迁入本仓库。
 
 ## 扩展指南
 

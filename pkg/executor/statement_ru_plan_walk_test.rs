@@ -1744,7 +1744,7 @@ fn go_merge_187_join_aggregation_variants_and_contracts() {
         let fresh = || StatementRUCalculator::new(StatementRUCalculationSetup::default());
         let mut calc = fresh();
         assert_eq!(
-            collect_statement_ru_join_units(&tree[0], &children, 3, None, false, &mut calc),
+            collect_statement_ru_join_units(&tree[0], &children, None, false, &mut calc),
             Complete
         );
         assert_eq!(calc.units.hash_state_rows, 0.0);
@@ -1754,7 +1754,7 @@ fn go_merge_187_join_aggregation_variants_and_contracts() {
         bad.hash_state_rows.as_mut().unwrap().Rows = -1;
         let mut calc = fresh();
         assert_eq!(
-            collect_statement_ru_join_units(&tree[0], &children, 3, Some(&bad), false, &mut calc,),
+            collect_statement_ru_join_units(&tree[0], &children, Some(&bad), false, &mut calc,),
             if hash { Invalid } else { Complete }
         );
         if hash {
@@ -1768,7 +1768,7 @@ fn go_merge_187_join_aggregation_variants_and_contracts() {
         // Integer-backed work cannot overflow f64, but adding to an infinite aggregate must fail atomically.
         calc.units.cpu_work = f64::INFINITY;
         assert_eq!(
-            collect_statement_ru_join_units(&tree[0], &huge, 3, None, false, &mut calc),
+            collect_statement_ru_join_units(&tree[0], &huge, None, false, &mut calc),
             Invalid
         );
         let mut overflow = evidence.plans[0].clone();
@@ -1778,7 +1778,6 @@ fn go_merge_187_join_aggregation_variants_and_contracts() {
             collect_statement_ru_join_units(
                 &tree[0],
                 &children,
-                3,
                 Some(&overflow),
                 false,
                 &mut invalid
@@ -1790,7 +1789,7 @@ fn go_merge_187_join_aggregation_variants_and_contracts() {
         tree[0].StoreType = astersql_kv::StoreType::TiKV;
         tree[0].ReqType = physicalop::ReadReqType::Cop;
         assert_eq!(
-            collect_statement_ru_join_units(&tree[0], &children, 3, None, false, &mut fresh(),),
+            collect_statement_ru_join_units(&tree[0], &children, None, false, &mut fresh(),),
             Unsupported
         );
         tree[0].StoreType = astersql_kv::StoreType::TiFlash;
@@ -1798,6 +1797,7 @@ fn go_merge_187_join_aggregation_variants_and_contracts() {
         let mut mpp = evidence.plans[0].clone();
         mpp.tiflash = Some(
             astersql_util_execdetails::execdetails::TiFlashExecutionUnits {
+                JoinedRows: 3,
                 HashDistinctEntries: 11,
                 HashBuildRows: 17,
                 ..Default::default()
@@ -1805,19 +1805,26 @@ fn go_merge_187_join_aggregation_variants_and_contracts() {
         );
         let mut calc = fresh();
         assert_eq!(
-            collect_statement_ru_join_units(&tree[0], &children, 3, Some(&mpp), true, &mut calc,),
+            collect_statement_ru_join_units(&tree[0], &children, Some(&mpp), true, &mut calc,),
             if hash { Complete } else { Unsupported }
         );
         assert_eq!(calc.units.hash_state_rows, if hash { 28.0 } else { 0.0 });
         assert_eq!(calc.units.join_output_rows, if hash { 3.0 } else { 0.0 });
-        assert_eq!(calc.units.cpu_work, if hash { 13.0 * slots } else { 0.0 });
+        assert_eq!(
+            calc.units.cpu_work,
+            if hash {
+                13.0 * (slots - 3.0) + 3.0 * 3.0
+            } else {
+                0.0
+            }
+        );
         mpp.tiflash.as_mut().unwrap().Invalid = true;
         assert_eq!(
-            collect_statement_ru_join_units(&tree[0], &children, 3, Some(&mpp), true, &mut fresh(),),
+            collect_statement_ru_join_units(&tree[0], &children, Some(&mpp), true, &mut fresh(),),
             if hash { Invalid } else { Unsupported }
         );
         assert_eq!(
-            collect_statement_ru_join_units(&tree[0], &children[..1], 3, None, true, &mut fresh(),),
+            collect_statement_ru_join_units(&tree[0], &children[..1], None, true, &mut fresh(),),
             if hash { Invalid } else { Unsupported }
         );
         drop(tree);
@@ -1900,7 +1907,7 @@ fn go_merge_187_join_aggregation_variants_and_contracts() {
         ];
         let mut calc = StatementRUCalculator::new(Default::default());
         assert_eq!(
-            collect_statement_ru_join_units(&tree[0], &children, 3, None, false, &mut calc),
+            collect_statement_ru_join_units(&tree[0], &children, None, false, &mut calc),
             if name == "IndexHashJoin" {
                 Complete
             } else {

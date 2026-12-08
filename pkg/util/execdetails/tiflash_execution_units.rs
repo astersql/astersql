@@ -19,12 +19,17 @@ pub const TiFlashUnitRows: TiFlashUnitFields = 1;
 pub const TiFlashUnitHash: TiFlashUnitFields = 2;
 pub const TiFlashUnitScan: TiFlashUnitFields = 4;
 pub const TiFlashUnitNetwork: TiFlashUnitFields = 8;
-const ALL_FIELDS: TiFlashUnitFields =
-    TiFlashUnitRows | TiFlashUnitHash | TiFlashUnitScan | TiFlashUnitNetwork;
+pub const TiFlashUnitJoin: TiFlashUnitFields = 16;
+const ALL_FIELDS: TiFlashUnitFields = TiFlashUnitRows
+    | TiFlashUnitHash
+    | TiFlashUnitScan
+    | TiFlashUnitNetwork
+    | TiFlashUnitJoin;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TiFlashExecutionUnits {
     pub Rows: u64,
+    pub JoinedRows: u64,
     pub HashDistinctEntries: u64,
     pub HashBuildRows: u64,
     pub UserReadBytes: u64,
@@ -40,6 +45,13 @@ fn tiFlashExecutionUnits(summary: &tipb::ExecutorExecutionSummary) -> TiFlashExe
     if let Some(rows) = summary.NumProducedRows {
         units.Rows = rows;
         units.Observed |= TiFlashUnitRows;
+    }
+    if let Some(rows) = summary
+        .GetTiflashJoinStats()
+        .and_then(|stats| stats.JoinedRows)
+    {
+        units.JoinedRows = rows;
+        units.Observed |= TiFlashUnitJoin;
     }
     if let Some(stats) = summary.GetTiflashHashTableStats() {
         if let Some(size) = stats.Size_ {
@@ -92,6 +104,11 @@ impl TiFlashExecutionUnits {
             }
         }
         add(&mut self.Rows, other.Rows, &mut self.Invalid);
+        add(
+            &mut self.JoinedRows,
+            other.JoinedRows,
+            &mut self.Invalid,
+        );
         add(
             &mut self.HashDistinctEntries,
             other.HashDistinctEntries,

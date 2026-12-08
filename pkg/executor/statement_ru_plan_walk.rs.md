@@ -22,7 +22,7 @@
 - `calculate_statement_ru_forest[_with_operators]` 是 forest 级入口；后者还可填充 `StatementRUExplainResult` 的 Main/CTE/ScalarSubQuery 结果数组。
 - `validate_statement_ru_flat_tree` 验证 legacy `FlatPlanTree`，`validate_statement_ru_typed_flat_tree` 验证实际计算所用 typed tree；它们要求每个 child index 恰好指向前一棵子树后的下一个预序项。
 - `calculate_statement_ru_plan[_with_operators]` 先验证整树与可选结果 slice 长度，再交给内部递归 `calculate_statement_ru_plan_child_first`。
-- `collect_statement_ru_join_units`、`collect_statement_ru_aggregation_units`、`collect_statement_ru_reader_scan_bytes`、`collect_statement_ru_point_lookup_evidence`、`collect_statement_ru_mpp_network`、`collect_statement_ru_mpp_scan_bytes` 和 `collect_statement_ru_shuffle_units` 是主要证据适配器。
+- `collect_statement_ru_join_units`、`collect_statement_ru_aggregation_units`、`collect_statement_ru_reader_scan_bytes`、`collect_statement_ru_point_lookup_evidence`、`collect_statement_ru_mpp_network`、`collect_statement_ru_mpp_scan_bytes` 和 `collect_statement_ru_shuffle_units` 是主要证据适配器。Join 适配器对 root 使用 executor candidate-pair 统计，对 MPP 使用 TiFlash `joined_rows`；缺失证据计零，非法 TiFlash 汇总使该算子失败。
 - `merge_statement_ru_unit_delta` 先在 calculator 拷贝上校验四个可变单位，所有字段均合法且累加不溢出时才整体提交，避免留下半个算子的费用。
 
 ## 执行流程
@@ -57,7 +57,7 @@ owner 状态被特意拆成三部分：`final_outcome` 用 Acquire/AcqRel CAS �
 
 该模块遵循 fail-closed：只有完整、结构合法、所有 occurrence 可支持的 forest 才返回 finalized snapshot。`Invalid` 表示不可信的证据或结构（空/非 canonical tree，负数，NaN/infinity，行数越界，child 数或 label 矛盾，结果 slice 长度错误）；`Unsupported` 表示当前算子/site/证据 coverage 不在支持矩阵内。`statement_ru_failed` 将 unsupported 映射为对应 failure reason，其余非完整状态按 invalid 处理。
 
-重要边界包括：root EOF 是必要条件；多 point occurrence 必须使用按 plan ID 的证据；full outer join、TiKV cop join、非 MPP 的非 root join 不支持；MPP 只支持 hash join；TopN root 使用 `offset + count` 且检查溢出，cop/MPP TopN 不允许 offset；point lookup 在 write statement 中不重复计读证据；ExchangeReceiver 不再收取 network work，只由 sender 计费；MPP reader 对实际 TableScan 递归求 scan bytes，防止 reader/scan 重复计费。
+重要边界包括：root EOF 是必要条件；多 point occurrence 必须使用按 plan ID 的证据；full outer join、TiKV cop join、非 MPP 的非 root join 不支持；MPP 只支持 hash join，并以 TiFlash `joined_rows` 累加 candidate pairs，不能再用 join 输出行数或两侧输入行数替代；TopN root 使用 `offset + count` 且检查溢出，cop/MPP TopN 不允许 offset；point lookup 在 write statement 中不重复计读证据；ExchangeReceiver 不再收取 network work，只由 sender 计费；MPP reader 对实际 TableScan 递归求 scan bytes，防止 reader/scan 重复计费。
 
 `Mutex` 中毒时 `take_terminal_setup` 会取回 inner value 并继续 one-shot 消费，而不将毒化变成二次终结机会。本文件不直接 panic-catch；生产终结调用者 `adapter.rs::finishStatementRU` 在其外层使用 `catch_unwind`，将 panic 降级为 failure 且不影响原有 terminal bookkeeping。
 
@@ -71,6 +71,8 @@ owner 状态被特意拆成三部分：`final_outcome` 用 Acquire/AcqRel CAS �
 
 对齐来源 `74dc8d6e8722608c8067d975a9dea84662c60a5d`：Reader 与 point 从值快照读取总字节（TotalKeysSize / total_bytes），统一调用四参数扫描分类。Point 的负总字节和 payload 未覆盖却携带总字节均为 Invalid；完整零值与 legacy 比例回退保持原语义。总字节可相加，响应覆盖仍未证明，校准保持 Incomplete。
 
+对齐来源 `d85afde3fd9c9edfa9adb7d2578c2f508dbadd05`：MPP HashJoin 的 residual CPU work 与 `join_output_rows` 改用 TiFlash 执行摘要中的 `joined_rows`，按收到的多 task 摘要求和；缺失或旧版摘要贡献零但不抹掉其他任务的计数。Hash-state 仍独立来自 TiFlash hash-table stats，root Join 仍使用 executor runtime stats。
+
 
 ## 扩展指南
 
@@ -78,4 +80,4 @@ owner 状态被特意拆成三部分：`final_outcome` 用 Acquire/AcqRel CAS �
 - 新增运行时证据时，不要让 calculator 保留 live object。先向 `StatementRUPlanEvidence` 或专用 snapshot 增加值字段，在 `snapshot_statement_ru_runtime_evidence`/`adapter.rs::SnapshotStatementRUEvidence` 冻结，再由 collector helper 消费。必须定义“缺失”、“有效零值”、“coverage 不完整”和“非法”的不同语义。
 - 修改 tree/forest 布局时，同步修改 `validate_statement_ru_typed_flat_tree`、root-owned units 归属和 `StatementRUExplainResult` 索引规则；不能仅让某个测试树通过而破坏 canonical preorder 不变量。
 - 修改 join/aggregation/reader/point/MPP/shuffle 公式时，优先修改对应 `collect_*` helper，使 delta 先局部校验再合并，避免主遍历分支中出现半提交。性能风险主要来自每 occurrence 对 `evidence.plans` 的线性查找、递归深度和 EXPLAIN 路径的重复 RU 折算；引入索引或缓存时必须保持 occurrence 身份和 forest 顺序。
-- 测试应继续放在独立的 `pkg/executor/statement_ru_plan_walk_test.rs`，并对齐 Go 的 `statement_ru_plan_walk_test.go`。至少覆盖：成功公式、不支持 site/形状、负数与溢出、缺失证据、多 occurrence 不重计、full-report/EXPLAIN 归属，以及并发 terminal 的 one-shot 性。若改变真实 SQL 边界，再同步 Go integration tests 所验证的生产接线。
+- 测试应继续放在独立 Rust 测试文件中；通用遍历测试位于 `pkg/executor/statement_ru_plan_walk_test.rs`，MPP 发布与 Join 行数契约位于 `pkg/executor/statement_ru_mpp_test.rs`。至少覆盖：成功公式、不支持 site/形状、负数与溢出、缺失证据、多 occurrence 不重计、full-report/EXPLAIN 归属，以及并发 terminal 的 one-shot 性。若改变真实 SQL 边界，再同步 Go integration tests 所验证的生产接线。

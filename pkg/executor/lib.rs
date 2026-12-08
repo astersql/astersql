@@ -22,6 +22,8 @@ pub mod admin;
 pub mod admin_plugins;
 #[cfg(test)]
 mod admin_plugins_test;
+#[cfg(test)]
+mod statement_ru_mpp_test;
 /// RU v2 的物理计划证据遍历与终端快照。
 pub mod statement_ru_plan_walk;
 #[cfg(test)]

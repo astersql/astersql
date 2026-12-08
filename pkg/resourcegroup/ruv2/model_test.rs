@@ -223,3 +223,18 @@ fn join_output_rows_candidate_weight_and_invalid_sentinel() {
         .valid()
     );
 }
+
+#[test]
+fn test_stmt_units_commit_d85afde() {
+    let units = StmtUnits {
+        cpu_work: 19.0 + 20.0 * 2.0,
+        join_output_rows: 20.0,
+        ..Default::default()
+    };
+    assert!(units.valid());
+    assert_eq!(
+        calculate(units, default_weights()),
+        Some(StmtResult { total_ru: 79.0 })
+    );
+    assert_eq!(units.add(units).sub(units), units);
+}
