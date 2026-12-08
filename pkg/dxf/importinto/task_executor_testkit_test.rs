@@ -16,9 +16,47 @@
 // Import Into 任务执行器 Go testkit 场景的可执行后处理与重试回归。
 
 use crate::Checksum;
+use std::path::{Path, PathBuf};
+
+struct RestoreOnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> RestoreOnDrop<F> {
+    fn new(restore: F) -> Self {
+        Self(Some(restore))
+    }
+}
+
+impl<F: FnOnce()> Drop for RestoreOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(restore) = self.0.take() {
+            restore();
+        }
+    }
+}
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
-fn import_step_run_subtask_cleans_real_local_engines_before_retry() {
+#[allow(non_snake_case)]
+fn TestImportStepExecutorCleanupAllLocalEnginesOnRetry() {
     use crate::task_executor::{EncodeSortImporterHost, NewEncodeSortStepExecutor};
     use astersql_dxf_framework_proto::{step, subtask};
     use astersql_dxf_framework_taskexecutor_execute as execute;
@@ -88,10 +126,16 @@ fn import_step_run_subtask_cleans_real_local_engines_before_retry() {
         }
     }
 
-    let csv_dir =
-        std::env::temp_dir().join(format!("astersql-import-retry-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&csv_dir).unwrap();
-    let csv_path = csv_dir.join("data.csv");
+    let csv_dir = TestTempDir::new("astersql-import-retry");
+    let _restore_config = RestoreOnDrop::new(astersql_config::restore_func());
+    astersql_config::update_global(|config| {
+        config.temp_dir = csv_dir.path().to_string_lossy().into_owned();
+    });
+    assert_eq!(
+        Path::new(&astersql_config::get_global_config().temp_dir),
+        csv_dir.path()
+    );
+    let csv_path = csv_dir.path().join("data.csv");
     std::fs::write(&csv_path, b"1,1\n").unwrap();
     let (domain, _session) =
         astersql_session::runtime::CreateAnalyzeSession().expect("concrete import session");
@@ -179,7 +223,6 @@ fn import_step_run_subtask_cleans_real_local_engines_before_retry() {
             "close",
         ]
     );
-    std::fs::remove_dir_all(csv_dir).unwrap();
 }
 
 #[test]

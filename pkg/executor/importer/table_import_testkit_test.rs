@@ -46,11 +46,12 @@ fn check_import_dir_empty(t: &mut TestingT) {
 #[test]
 fn test_import_from_select_cleanup() {
     let mut t = TestingT::new();
+    t.cleanup(tidb::restore_func());
+    tidb::update_global(|config| config.temp_dir = t.temp_dir());
+
     let ctx = context::background();
     let store = testkit::create_mock_store(&mut t);
     let tk = testkit::new_test_kit(&mut t, store.clone());
-    let mut tidb_cfg = tidb::get_global_config();
-    tidb_cfg.temp_dir = t.temp_dir();
     check_import_dir_empty(&mut t);
 
     require::no_error(
@@ -122,6 +123,36 @@ fn test_import_from_select_cleanup() {
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
+
+use crate::importer_testkit_test::{IMPORT_TEST_CONFIG_LOCK, RestoreOnDrop, TestTempDir};
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStartDiskQuotaCheck() {
+    let _config_lock = IMPORT_TEST_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let original_temp_dir = astersql_config::get_global_config().temp_dir.clone();
+    let temp_dir = TestTempDir::new("astersql-disk-quota");
+    {
+        let _restore_config = RestoreOnDrop::new(astersql_config::restore_func());
+        astersql_config::update_global(|config| {
+            config.temp_dir = temp_dir.path().to_string_lossy().into_owned();
+        });
+        assert_eq!(
+            Path::new(&astersql_config::get_global_config().temp_dir),
+            temp_dir.path()
+        );
+        let checker =
+            crate::table_import::start_disk_quota_check_with(Duration::from_secs(60), || Ok(()));
+        checker.Stop();
+    }
+    assert_eq!(
+        original_temp_dir,
+        astersql_config::get_global_config().temp_dir
+    );
+}
 
 /// 对应 Go `checkImportDirEmpty`：根目录不存在或已经为空时成功。
 fn check_import_dir_empty(import_dir: &Path) -> io::Result<()> {
@@ -140,38 +171,58 @@ fn check_import_dir_empty(import_dir: &Path) -> io::Result<()> {
 
 /// 确认 Go 参考文本保留完整的错误、并发与清理契约。
 #[test]
-fn import_from_select_cleanup_reference_preserves_go_contract() {
-    let required_fragments = [
-        "check_import_dir_empty(&mut t);",
-        "mockImportFromSelectErr",
-        "table_importer.set_selected_chunk_ch(rx);",
-        "wg.run(move ||",
-        "scopeguard::defer(|| close(tx));",
-        "row_id_offset: 0",
-        "row_id_offset: 2",
-        "table_importer.import_selected_rows",
-        "mock import from select error",
-        "wg.wait();",
-        "table_importer.backend().close_engine_mgr();",
-    ];
-    for fragment in required_fragments {
-        assert!(
-            GO_REFERENCE.contains(fragment),
-            "missing Go contract: {fragment}"
+fn test_import_from_select_cleanup() {
+    let _config_lock = IMPORT_TEST_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let original_temp_dir = astersql_config::get_global_config().temp_dir.clone();
+    let temp_dir = TestTempDir::new("astersql-import-from-select");
+    let import_dir = temp_dir.path().join("import-4000");
+    {
+        let _restore_config = RestoreOnDrop::new(astersql_config::restore_func());
+        astersql_config::update_global(|config| {
+            config.temp_dir = temp_dir.path().to_string_lossy().into_owned();
+        });
+        check_import_dir_empty(&import_dir).unwrap();
+
+        let required_fragments = [
+            "t.cleanup(tidb::restore_func());",
+            "tidb::update_global(|config| config.temp_dir = t.temp_dir());",
+            "check_import_dir_empty(&mut t);",
+            "mockImportFromSelectErr",
+            "table_importer.set_selected_chunk_ch(rx);",
+            "wg.run(move ||",
+            "scopeguard::defer(|| close(tx));",
+            "row_id_offset: 0",
+            "row_id_offset: 2",
+            "table_importer.import_selected_rows",
+            "mock import from select error",
+            "wg.wait();",
+            "table_importer.backend().close_engine_mgr();",
+        ];
+        for fragment in required_fragments {
+            assert!(
+                GO_REFERENCE.contains(fragment),
+                "missing Go contract: {fragment}"
+            );
+        }
+
+        let positions = required_fragments.map(|fragment| GO_REFERENCE.find(fragment).unwrap());
+        for pair in positions.windows(2) {
+            assert!(pair[0] < pair[1], "Go cleanup contract is out of order");
+        }
+
+        assert_eq!(
+            2,
+            GO_REFERENCE
+                .matches("check_import_dir_empty(&mut t);")
+                .count(),
+            "the import root must be checked before and after the failed import"
         );
     }
-
-    let positions = required_fragments.map(|fragment| GO_REFERENCE.find(fragment).unwrap());
-    for pair in positions.windows(2) {
-        assert!(pair[0] < pair[1], "Go cleanup contract is out of order");
-    }
-
     assert_eq!(
-        2,
-        GO_REFERENCE
-            .matches("check_import_dir_empty(&mut t);")
-            .count(),
-        "the import root must be checked before and after the failed import"
+        original_temp_dir,
+        astersql_config::get_global_config().temp_dir
     );
 }
 

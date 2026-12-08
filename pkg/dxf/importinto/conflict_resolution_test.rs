@@ -834,7 +834,8 @@ fn conflict_resolution_task_meta_preserves_table_columns_and_indexes() {
 }
 
 #[test]
-fn framework_conflict_resolution_lifecycle_deletes_rows_and_closes_resources() {
+#[allow(non_snake_case)]
+fn TestConflictResolutionStepExecutor() {
     use astersql_dxf_framework_proto::{
         step,
         subtask::{NewAllocatable, NewSubtask, StepResource},

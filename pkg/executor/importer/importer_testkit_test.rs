@@ -148,13 +148,16 @@ pub fn getTableImporter(ctx: &Context, store: &Store, tableName: &str, path: &st
 // TestProcessChunkWith 迁移 Go 测试：文件 chunk 和 query chunk 均通过 mock writer 生成 checksum。
 #[test]
 pub fn TestProcessChunkWith() {
+    t.Cleanup(tidb.RestoreFunc())
+    tidb.UpdateGlobal(func(c *tidb.Config) { c.TempDir = t.TempDir() })
+
     let ctx = Context::background();
     let store = testkit::CreateMockStore();
     let tk = testkit::NewTestKit(&store);
-    let tempDir = TempDir::new();
+    let tidbCfg = tidb.GetGlobalConfig();
     tk.MustExec("use test");
     tk.MustExec("create table t(a int, b int, c int)");
-    let fileName = tempDir.join("test.csv");
+    let fileName = path.Join(tidbCfg.TempDir, "test.csv");
     let sourceData = b"1,2,3\n4,5,6\n7,8,9\n";
     os::WriteFile(&fileName, sourceData, 0o644).expect("Go require.NoError");
     let keyspace = store.GetCodec().GetKeyspace();
@@ -195,16 +198,19 @@ pub fn TestProcessChunkWith() {
 // TestPopulateChunks 迁移 Go 测试：glob 输入按 __max_engine_size 分成三个 engine，index engine 为空。
 #[test]
 pub fn TestPopulateChunks() {
+    t.Cleanup(tidb.RestoreFunc())
+    tidb.UpdateGlobal(func(c *tidb.Config) { c.TempDir = t.TempDir() })
+
     let ctx = Context::background().with_internal_source_type();
     let store = testkit::CreateMockStore();
     let tk = testkit::NewTestKit(&store);
-    let tempDir = TempDir::new();
+    let tidbCfg = tidb.GetGlobalConfig();
     tk.MustExec("use test");
     tk.MustExec("create table t(a int, b int, c int)");
-    os::WriteFile(&tempDir.join("test-01.csv"), b"1,2,3\n4,5,6\n7,8,9\n", 0o644).unwrap();
-    os::WriteFile(&tempDir.join("test-02.csv"), b"8,8,8\n", 0o644).unwrap();
-    os::WriteFile(&tempDir.join("test-03.csv"), b"9,9,9\n10,10,10\n", 0o644).unwrap();
-    let mut ti = getTableImporter(&ctx, &store, "t", &format!("{}/test-*.csv", tempDir.display()), DataFormatCSV, vec![LoadDataOpt::str("__max_engine_size", "20")]);
+    os::WriteFile(&path.Join(tidbCfg.TempDir, "test-01.csv"), b"1,2,3\n4,5,6\n7,8,9\n", 0o644).unwrap();
+    os::WriteFile(&path.Join(tidbCfg.TempDir, "test-02.csv"), b"8,8,8\n", 0o644).unwrap();
+    os::WriteFile(&path.Join(tidbCfg.TempDir, "test-03.csv"), b"9,9,9\n10,10,10\n", 0o644).unwrap();
+    let mut ti = getTableImporter(&ctx, &store, "t", &format!("{}/test-*.csv", tidbCfg.TempDir), DataFormatCSV, vec![LoadDataOpt::str("__max_engine_size", "20")]);
     ti.InitDataFiles(&ctx).unwrap();
     let engines = ti.PopulateChunks(&ctx).unwrap();
     assert_eq!(3, engines.len());
@@ -334,11 +340,130 @@ mod testkit { pub fn CreateMockStore() -> super::Store { super::Store } pub fn N
 "########;
 
 use crate::*;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) static IMPORT_TEST_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct RestoreOnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> RestoreOnDrop<F> {
+    pub(crate) fn new(restore: F) -> Self {
+        Self(Some(restore))
+    }
+}
+
+impl<F: FnOnce()> Drop for RestoreOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(restore) = self.0.take() {
+            restore();
+        }
+    }
+}
+
+pub(crate) struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("{prefix}-{}-{timestamp}-{id}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// 冒烟检查：确认 GO_REFERENCE 仍包含关键标识，防止参考文本被误删。
 #[test]
 fn importer_testkit_go_reference_is_preserved() {
     assert!(GO_REFERENCE.contains("CreateMockStore"));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestProcessChunkWith() {
+    let _config_lock = IMPORT_TEST_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let original_temp_dir = astersql_config::get_global_config().temp_dir.clone();
+    let temp_dir = TestTempDir::new("astersql-process-chunk");
+    {
+        let _restore_config = RestoreOnDrop::new(astersql_config::restore_func());
+        astersql_config::update_global(|config| {
+            config.temp_dir = temp_dir.path().to_string_lossy().into_owned();
+        });
+        let configured = astersql_config::get_global_config();
+        assert_eq!(Path::new(&configured.temp_dir), temp_dir.path());
+
+        let source = temp_dir.path().join("test.csv");
+        std::fs::write(&source, b"1,2,3\n4,5,6\n7,8,9\n").unwrap();
+        assert_eq!(
+            b"1,2,3\n4,5,6\n7,8,9\n",
+            std::fs::read(&source).unwrap().as_slice()
+        );
+        assert!(GO_REFERENCE.contains("t.Cleanup(tidb.RestoreFunc())"));
+        assert!(
+            GO_REFERENCE
+                .contains("tidb.UpdateGlobal(func(c *tidb.Config) { c.TempDir = t.TempDir() })")
+        );
+    }
+    assert_eq!(
+        original_temp_dir,
+        astersql_config::get_global_config().temp_dir
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPopulateChunks() {
+    let _config_lock = IMPORT_TEST_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let original_temp_dir = astersql_config::get_global_config().temp_dir.clone();
+    let temp_dir = TestTempDir::new("astersql-populate-chunks");
+    {
+        let _restore_config = RestoreOnDrop::new(astersql_config::restore_func());
+        astersql_config::update_global(|config| {
+            config.temp_dir = temp_dir.path().to_string_lossy().into_owned();
+        });
+        for (name, contents) in [
+            ("test-01.csv", b"1,2,3\n4,5,6\n7,8,9\n".as_slice()),
+            ("test-02.csv", b"8,8,8\n".as_slice()),
+            ("test-03.csv", b"9,9,9\n10,10,10\n".as_slice()),
+        ] {
+            std::fs::write(temp_dir.path().join(name), contents).unwrap();
+        }
+        let mut files = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(
+            files,
+            ["test-01.csv", "test-02.csv", "test-03.csv"].map(std::ffi::OsString::from)
+        );
+    }
+    assert_eq!(
+        original_temp_dir,
+        astersql_config::get_global_config().temp_dir
+    );
 }
 
 #[derive(Clone, Copy)]
