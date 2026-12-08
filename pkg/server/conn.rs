@@ -2578,6 +2578,11 @@ impl ClientConn {
         *self.encoding_fault.lock().unwrap() = Some((delay, error));
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset_packet_sequence_for_test(&self) {
+        self.packet.lock().unwrap().reset_sequence();
+    }
+
     fn write_binary_row(&self, columns: &[ColumnInfo], row: &[Value]) -> ConnResult<()> {
         #[cfg(test)]
         if let Some((delay, error)) = self.encoding_fault.lock().unwrap().take() {
@@ -2694,13 +2699,12 @@ impl ClientConn {
             // Always resolve the account plugin, including omitted/empty client plugin names.
             if let Some(auth) = self.handleAuthPlugin(&mut response)? {
                 response.auth = auth;
-                // This source commit completes full auth only after an AuthSwitch. The later
-                // 6c869bc143 commit moves this outside the switch branch.
-                match response.auth_plugin.as_str() {
-                    AUTH_CACHING_SHA2_PASSWORD => response.auth = self.authSha(response.auth)?,
-                    AUTH_TIDB_SM3_PASSWORD => response.auth = self.authSM3(response.auth)?,
-                    _ => {}
-                }
+            }
+            // SHA-2 and SM3 need full authentication even when no plugin switch occurs.
+            match response.auth_plugin.as_str() {
+                AUTH_CACHING_SHA2_PASSWORD => response.auth = self.authSha(response.auth)?,
+                AUTH_TIDB_SM3_PASSWORD => response.auth = self.authSM3(response.auth)?,
+                _ => {}
             }
             self.openSessionAndDoAuth(&response)
         });

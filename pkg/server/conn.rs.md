@@ -73,7 +73,7 @@ RustCodeGraph 索引显示该文件直接被 `pkg/server/runtime.rs`、`pkg/serv
 
 `writeError` 将内部 `[expression:1305]` 映射为 `1305 (42000)` 后，从客户端消息中去掉错误类别前缀，以匹配 Go `terror.ToSQLError` 使用原消息的行为。空间函数夹具逐条校验该 ERR 包的消息。
 
-`run_loop` 区分可回复错误和必须断连错误：一般命令错误写 ERR 后继续；客户端退出和结果不确定不再回复。锁中毒统一转为 `ConnError::Poisoned`。`handleChangeUser` 在新身份认证完成前保留旧会话，并且无论客户端省略、留空还是声明插件名，都先查询账户插件；TCP 不能借伪造认证数据绕过 `auth_socket`，Unix socket 的该插件也会清除客户端认证字节。插件切换到 SHA2/SM3 时继续读取完整密码，空切换响应保持为空并交给会话拒绝。新上下文建立后由 `moveResourceGroupCounter` 立即把逻辑连接从旧资源组转到新会话的初始组，使认证阶段自行绑定账户资源组时不会在成功末尾重复计数。任何打开、插件交换、认证或选库失败都会记住临时会话的最终资源组，关闭临时会话、恢复旧上下文并反向迁移计数，再恢复用户、数据库和插件；成功后才关闭旧会话并清空预处理缓存。
+`run_loop` 区分可回复错误和必须断连错误：一般命令错误写 ERR 后继续；客户端退出和结果不确定不再回复。锁中毒统一转为 `ConnError::Poisoned`。`handleChangeUser` 在新身份认证完成前保留旧会话，并且无论客户端省略、留空还是声明插件名，都先查询账户插件；TCP 不能借伪造认证数据绕过 `auth_socket`，Unix socket 的该插件也会清除客户端认证字节。账户插件解析为 SHA2/SM3 后，无论是否发生插件切换都继续读取完整密码；空认证数据不会触发无意义的完整认证。新上下文建立后由 `moveResourceGroupCounter` 立即把逻辑连接从旧资源组转到新会话的初始组，使认证阶段自行绑定账户资源组时不会在成功末尾重复计数。任何打开、插件交换、完整认证或选库失败都会记住临时会话的最终资源组，关闭临时会话、恢复旧上下文并反向迁移计数，再恢复用户、数据库和插件；成功后才关闭旧会话并清空预处理缓存。
 
 值得注意的当前边界是：`writeStats` 只返回简化统计；`dispatch` 对 CreateDb、DropDb、ProcessInfo、Connect、ProcessKill、Debug 等枚举值仍返回不支持；默认 `TiDBContext::execute_local_infile` 也明确返回未支持。文档不能把 Go 文件已具备的更完整能力视为 Rust 已支持。
 
@@ -87,7 +87,7 @@ RustCodeGraph 索引显示该文件直接被 `pkg/server/runtime.rs`、`pkg/serv
 
 ## 与 Go 版本的对应关系
 
-Rust 保留了 Go 的主要命名和顺序：`newClientConn`/`clientConn`、`handshake`、`Run`、`dispatch`、`handleQuery`、`handleStmt`、`handleChangeUser`、`writeResultSet`、`writeError`、`Close`/`closeConn`，并保留 dispatching ↔ reading 的 CAS、非事务停机退出、认证插件切换、压缩优先 zlib、重入关闭以及换用户失败回滚旧会话等关键语义。来源提交 `1bcfcd48663` 对应的增量是 CHANGE USER 始终核对账户插件，并仅在本次插件切换产生响应时完成 SHA2/SM3 全认证；后继 `6c869bc143` 的“无需切换也完成全认证”不在本次范围。
+Rust 保留了 Go 的主要命名和顺序：`newClientConn`/`clientConn`、`handshake`、`Run`、`dispatch`、`handleQuery`、`handleStmt`、`handleChangeUser`、`writeResultSet`、`writeError`、`Close`/`closeConn`，并保留 dispatching ↔ reading 的 CAS、非事务停机退出、认证插件切换、压缩优先 zlib、重入关闭以及换用户失败回滚旧会话等关键语义。来源提交 `1bcfcd48663` 对应的增量是 CHANGE USER 始终核对账户插件；来源提交 `6c869bc143` 进一步把 SHA2/SM3 完整认证移出 AuthSwitch 条件，使已经协商同一插件的后续换用户仍会读取并校验完整密码。
 
 实现形态存在有意的 Rust 化：Go 的具体 `Server`、`TiDBContext`、`PacketIO` 被三个服务 trait、会话 trait 和 `PacketIo` 注入；Go 的 `sync.Once` 对应 `AtomicBool::swap`；Go context cancel 对应 `CancellationToken`；Go 的结果集接口被 `ProtocolResultSet` 和拥有型 `Value` 桥接；锁中毒成为显式错误。
 

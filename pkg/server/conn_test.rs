@@ -698,16 +698,15 @@ fn TestChangeUserAuthSwitch() {
 
     for case in cases {
         for explicit_empty_plugin in [false, true] {
+            let next_name = format!("{}_next", case.name);
             let (connection, mut peer, fixture) = change_user_auth_connection(
                 CLIENT_PROTOCOL_41 | (1 << 15) | (1 << 19),
                 false,
                 "",
-                [change_user_auth_account(
-                    case.name,
-                    case.plugin,
-                    case.password,
-                    "",
-                )],
+                [
+                    change_user_auth_account(case.name, case.plugin, case.password, ""),
+                    change_user_auth_account(&next_name, case.plugin, case.password, ""),
+                ],
             );
             let old = connection.getCtx().unwrap().unwrap();
             if !case.no_switch {
@@ -774,6 +773,33 @@ fn TestChangeUserAuthSwitch() {
             if !case.denied {
                 assert_eq!(read_mysql_packet(&mut peer)[0], 0x00, "{}", case.name);
             }
+            if case.denied || case.plugin == AUTH_NATIVE_PASSWORD {
+                connection.Close().unwrap();
+                continue;
+            }
+
+            // The negotiated plugin must complete SHA2/SM3 authentication on the next
+            // change without sending another AuthSwitchRequest.
+            connection.reset_packet_sequence_for_test();
+            if !case.password.is_empty() {
+                write_mysql_packet(&mut peer, 1, case.password);
+            }
+            connection
+                .handleChangeUser(&change_user_payload(
+                    &next_name,
+                    case.switch_auth,
+                    Some(case.plugin),
+                ))
+                .unwrap();
+            assert_eq!(connection.identity_snapshot().0, next_name);
+            let request = fixture.requests.lock().unwrap().last().unwrap().clone();
+            assert_eq!(request.identity.username, next_name);
+            assert_eq!(request.identity.plugin, case.plugin);
+            assert_eq!(request.auth_data, case.password);
+            if !case.password.is_empty() {
+                assert_eq!(read_mysql_packet(&mut peer), vec![1, 4], "{}", case.name);
+            }
+            assert_eq!(read_mysql_packet(&mut peer)[0], 0x00, "{}", case.name);
             connection.Close().unwrap();
         }
     }
