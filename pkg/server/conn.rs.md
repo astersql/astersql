@@ -73,7 +73,7 @@ RustCodeGraph 索引显示该文件直接被 `pkg/server/runtime.rs`、`pkg/serv
 
 `writeError` 将内部 `[expression:1305]` 映射为 `1305 (42000)` 后，从客户端消息中去掉错误类别前缀，以匹配 Go `terror.ToSQLError` 使用原消息的行为。空间函数夹具逐条校验该 ERR 包的消息。
 
-`run_loop` 区分可回复错误和必须断连错误：一般命令错误写 ERR 后继续；客户端退出和结果不确定不再回复。锁中毒统一转为 `ConnError::Poisoned`。`handleChangeUser` 在新身份认证完成前保留旧会话，任何解析、插件交换或认证失败都会关闭临时新会话并恢复用户、数据库、插件和旧上下文；只有成功后才关闭旧会话、迁移资源组计数并清空预处理缓存。
+`run_loop` 区分可回复错误和必须断连错误：一般命令错误写 ERR 后继续；客户端退出和结果不确定不再回复。锁中毒统一转为 `ConnError::Poisoned`。`handleChangeUser` 在新身份认证完成前保留旧会话；新上下文建立后由 `moveResourceGroupCounter` 立即把逻辑连接从旧资源组转到新会话的初始组，使认证阶段自行绑定账户资源组时不会在成功末尾重复计数。任何打开、插件交换、认证或选库失败都会记住临时会话的最终资源组，关闭临时会话、恢复旧上下文并反向迁移计数，再恢复用户、数据库和插件；成功后才关闭旧会话并清空预处理缓存。
 
 值得注意的当前边界是：`writeStats` 只返回简化统计；`dispatch` 对 CreateDb、DropDb、ProcessInfo、Connect、ProcessKill、Debug 等枚举值仍返回不支持；默认 `TiDBContext::execute_local_infile` 也明确返回未支持。文档不能把 Go 文件已具备的更完整能力视为 Rust 已支持。
 

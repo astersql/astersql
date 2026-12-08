@@ -273,6 +273,290 @@ fn change_user_connection_with_packet_limit(
     (connection, peer)
 }
 
+struct ResourceGroupSession {
+    state: std::sync::Mutex<SessionState>,
+}
+
+impl ResourceGroupSession {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(SessionState {
+                status: 0x0002,
+                resource_group: "default".into(),
+                ..SessionState::default()
+            }),
+        }
+    }
+
+    fn move_resource_group(&self, resource_group: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.resource_group == resource_group {
+            return;
+        }
+        // The real SessionVars resource-group setter owns this transition.
+        unsafe {
+            let gauge = (&*std::ptr::addr_of!(astersql_metrics::server::ConnGauge))
+                .as_ref()
+                .expect("connection gauge initialized");
+            gauge
+                .with_label_values(&[state.resource_group.as_str()])
+                .dec();
+            gauge.with_label_values(&[resource_group]).inc();
+        }
+        state.resource_group = resource_group.into();
+    }
+}
+
+impl TiDBContext for ResourceGroupSession {
+    fn state(&self) -> SessionState {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn set_connection_status(&self, _: i32) {}
+
+    fn wait_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(28_800)
+    }
+
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
+    fn auth_plugin_for_user(&self, _: &str, _: &str) -> ConnResult<String> {
+        Ok(AUTH_NATIVE_PASSWORD.into())
+    }
+
+    fn authenticate(&self, request: &AuthRequest) -> ConnResult<()> {
+        let resource_group = match request.identity.username.as_str() {
+            "root" => "default",
+            "u_rg" => "rg_test",
+            user => {
+                return Err(ConnError::AccessDenied {
+                    user: user.into(),
+                    host: request.identity.hostname.clone(),
+                });
+            }
+        };
+        self.move_resource_group(resource_group);
+        Ok(())
+    }
+
+    fn set_compression(&self, _: CompressionAlgorithm, _: i32) {}
+
+    fn set_process_info(&self, _: &str, _: u8) {}
+
+    fn clear_process_info(&self) {}
+
+    fn is_connection_admin(&self) -> bool {
+        true
+    }
+
+    fn execute_init_connect(&self, _: &str) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn use_db(&self, database: &str, _: &CancellationToken) -> ConnResult<()> {
+        if database == "no_such_db" {
+            Err(ConnError::Session("unknown database no_such_db".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn execute_query(
+        &self,
+        _: &str,
+        _: bool,
+        _: &CancellationToken,
+    ) -> ConnResult<Vec<QueryResult>> {
+        Ok(Vec::new())
+    }
+
+    fn field_list(&self, _: &str, _: &str) -> ConnResult<Vec<ColumnInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn prepare_statement(&self, _: &str, _: &CancellationToken) -> ConnResult<PreparedMetadata> {
+        Err(ConnError::UnsupportedCommand(Command::StmtPrepare as u8))
+    }
+
+    fn execute_prepared_statement(
+        &self,
+        _: u32,
+        _: &[crate::conn_stmt::BinaryParam],
+        _: &CancellationToken,
+    ) -> ConnResult<QueryResult> {
+        Err(ConnError::UnsupportedCommand(Command::StmtExecute as u8))
+    }
+
+    fn close_prepared_statement(&self, _: u32) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn execute_command(
+        &self,
+        _: Command,
+        _: &[u8],
+        _: &CancellationToken,
+    ) -> ConnResult<Option<QueryResult>> {
+        Ok(None)
+    }
+
+    fn change_user(&self, _: &[u8], _: &CancellationToken) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn reset_connection(&self, _: &CancellationToken) -> ConnResult<()> {
+        self.move_resource_group("default");
+        Ok(())
+    }
+
+    fn cancel(&self) {}
+
+    fn close(&self) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn last_statement(&self) -> String {
+        String::new()
+    }
+
+    fn process_snapshot(&self) -> SessionProcessSnapshot {
+        SessionProcessSnapshot {
+            sql: String::new(),
+            command: Command::Sleep as u8,
+            start_time: std::time::SystemTime::now(),
+        }
+    }
+}
+
+struct ResourceGroupSessionDriver;
+
+impl SessionDriver for ResourceGroupSessionDriver {
+    fn open_ctx(
+        &self,
+        _: u64,
+        _: u32,
+        _: u8,
+        _: &str,
+        _: Option<&TlsState>,
+    ) -> ConnResult<std::sync::Arc<dyn TiDBContext>> {
+        Ok(std::sync::Arc::new(ResourceGroupSession::new()))
+    }
+}
+
+fn resource_group_change_user_connection() -> (std::sync::Arc<ClientConn>, std::net::TcpStream) {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig::default(),
+        Arc::new(crate::runtime::CanonicalServerDriver),
+    );
+    server
+        .set_connection_runtime(
+            Arc::new(ResourceGroupSessionDriver),
+            Arc::new(crate::runtime::CanonicalConnectionDomain::new(domain)),
+        )
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    let connection = newClientConn(
+        server,
+        Box::new(crate::runtime::TcpPacketIo::new(socket, 32 << 20).unwrap()),
+        vec![7; 20],
+        false,
+    );
+    let handshake = std::thread::spawn(move || {
+        let mut header = [0; 4];
+        peer.read_exact(&mut header).unwrap();
+        let size =
+            usize::from(header[0]) | (usize::from(header[1]) << 8) | (usize::from(header[2]) << 16);
+        peer.read_exact(&mut vec![0; size]).unwrap();
+        let capability = CLIENT_PROTOCOL_41 | (1 << 19);
+        let mut response = capability.to_le_bytes().to_vec();
+        response.extend_from_slice(&(64_u32 << 20).to_le_bytes());
+        response.push(45);
+        response.extend_from_slice(&[0; 23]);
+        response.extend_from_slice(b"root\0\0mysql_native_password\0");
+        peer.write_all(&[response.len() as u8, 0, 0, 1]).unwrap();
+        peer.write_all(&response).unwrap();
+        peer
+    });
+    connection.handshake().unwrap();
+    (connection, handshake.join().unwrap())
+}
+
+fn set_connection_gauge(resource_group: &str, value: f64) {
+    unsafe {
+        (&*std::ptr::addr_of!(astersql_metrics::server::ConnGauge))
+            .as_ref()
+            .expect("connection gauge initialized")
+            .with_label_values(&[resource_group])
+            .set(value);
+    }
+}
+
+fn connection_gauge(resource_group: &str) -> f64 {
+    unsafe {
+        (&*std::ptr::addr_of!(astersql_metrics::server::ConnGauge))
+            .as_ref()
+            .expect("connection gauge initialized")
+            .with_label_values(&[resource_group])
+            .get()
+    }
+}
+
+#[test]
+fn TestChangeUserAndResetSessionResourceGroupCounter() {
+    unsafe {
+        astersql_metrics::metrics::InitMetrics().expect("initialize connection gauge");
+    }
+    let (connection, _peer) = resource_group_change_user_connection();
+    set_connection_gauge("default", 1.0);
+    set_connection_gauge("rg_test", 0.0);
+    let require_counter = |rg_test, default_group| {
+        assert_eq!(connection_gauge("rg_test"), rg_test);
+        assert_eq!(connection_gauge("default"), default_group);
+    };
+    let change_user = |user: &str, database: &str| {
+        let mut packet = vec![Command::ChangeUser as u8];
+        packet.extend_from_slice(user.as_bytes());
+        packet.extend_from_slice(&[0, 0]);
+        packet.extend_from_slice(database.as_bytes());
+        packet.extend_from_slice(&[0, 0, 0]);
+        connection.dispatch(&packet)
+    };
+
+    change_user("root", "test").unwrap();
+    require_counter(0.0, 1.0);
+
+    change_user("u_rg", "").unwrap();
+    require_counter(1.0, 0.0);
+    connection
+        .dispatch(&[Command::ResetConnection as u8])
+        .unwrap();
+    require_counter(0.0, 1.0);
+
+    change_user("u_rg", "").unwrap();
+    require_counter(1.0, 0.0);
+    change_user("u_rg", "").unwrap();
+    require_counter(1.0, 0.0);
+
+    assert!(change_user("u_rg", "no_such_db").is_err());
+    assert_eq!(connection.identity_snapshot().0, "u_rg");
+    require_counter(1.0, 0.0);
+
+    assert!(change_user("no_such_user", "").is_err());
+    assert_eq!(connection.identity_snapshot().0, "u_rg");
+    require_counter(1.0, 0.0);
+
+    change_user("root", "").unwrap();
+    require_counter(0.0, 1.0);
+    connection.Close().unwrap();
+}
+
 #[test]
 fn change_user_auth_failure_restores_old_session() {
     let (connection, _peer) = change_user_connection();

@@ -2665,7 +2665,7 @@ impl ClientConn {
             .map_err(|_| ConnError::Poisoned("database"))? = database;
         // Rust openSession is lazy: detach without closing to force a new context.
         self.SetCtx(None)?;
-        let outcome = (|| {
+        let open_outcome = (|| {
             // ConcreteSessionDriver selects its initial database during open_ctx.
             // Delay that selection until authentication, as Go does in DoAuth.
             let tls_state = self.getTLSState()?;
@@ -2676,7 +2676,10 @@ impl ClientConn {
                 "",
                 tls_state.as_ref(),
             )?;
-            self.SetCtx(Some(new_context))?;
+            self.SetCtx(Some(new_context))
+        })();
+        self.moveResourceGroupCounter(&old_group);
+        let outcome = open_outcome.and_then(|_| {
             if !response.auth_plugin.is_empty() {
                 let original_auth = response.auth.clone();
                 self.handleAuthPlugin(&mut response)?;
@@ -2688,8 +2691,9 @@ impl ClientConn {
                 response.auth_plugin = AUTH_NATIVE_PASSWORD.to_owned();
             }
             self.openSessionAndDoAuth(&response)
-        })();
+        });
         if let Err(error) = outcome {
+            let new_group = self.currentResourceGroupName();
             if let Some(new_context) = self.getCtx()? {
                 if !old_context
                     .as_ref()
@@ -2702,6 +2706,7 @@ impl ClientConn {
                 }
             }
             self.SetCtx(old_context)?;
+            self.moveResourceGroupCounter(&new_group);
             *self.user.write().map_err(|_| ConnError::Poisoned("user"))? = old_user;
             *self
                 .database
@@ -2717,18 +2722,6 @@ impl ClientConn {
             if let Err(error) = old_context.close() {
                 astersql_util_logutil::log::background_logger()
                     .debug(format!("close old context failed: {error}"));
-            }
-        }
-        let new_group = self.currentResourceGroupName();
-        if old_group != new_group {
-            // Metrics are initialized once before serving connections.
-            unsafe {
-                if let Some(gauge) =
-                    (&*std::ptr::addr_of!(astersql_metrics::server::ConnGauge)).as_ref()
-                {
-                    gauge.with_label_values(&[&old_group]).dec();
-                    gauge.with_label_values(&[&new_group]).inc();
-                }
             }
         }
         self.prepared_statements
@@ -3057,6 +3050,28 @@ impl ClientConn {
             .map(|context| context.state().resource_group)
             .filter(|group| !group.is_empty())
             .unwrap_or_else(|| "default".into())
+    }
+
+    /// Move the logical connection gauge from the previously observed group.
+    pub fn moveResourceGroupCounter(&self, old_group: &str) {
+        let old_group = if old_group.is_empty() {
+            "default"
+        } else {
+            old_group
+        };
+        let new_group = self.currentResourceGroupName();
+        if old_group == new_group {
+            return;
+        }
+        // Metrics are initialized once before serving connections.
+        unsafe {
+            if let Some(gauge) =
+                (&*std::ptr::addr_of!(astersql_metrics::server::ConnGauge)).as_ref()
+            {
+                gauge.with_label_values(&[old_group]).dec();
+                gauge.with_label_values(&[&new_group]).inc();
+            }
+        }
     }
 
     /// 汇总压缩启用状态与算法，供 SHOW STATUS。
