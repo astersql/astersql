@@ -161,6 +161,38 @@ fn analyze_save_updates_histogram_auxiliary_rows() {
     }));
 }
 
+/// Commit f01fb0a keeps add-column statistics in the same lock order as
+/// ANALYZE: lock `stats_meta` before mutating any histogram rows.
+#[test]
+#[allow(non_snake_case)]
+fn TestInsertColStats2KVDoesNotDeadlockWithAnalyzeSave() {
+    let store = RecordingStore::new();
+    let column = crate::ColumnStats {
+        histogram: crate::Histogram {
+            id: 100,
+            ..Default::default()
+        },
+        stats_version: 2,
+        ..Default::default()
+    };
+
+    crate::insert_column_stats_to_kv(&store, 7, &column).unwrap();
+
+    let statements = store
+        .statements
+        .lock()
+        .expect("recording store mutex poisoned");
+    assert_eq!(
+        statements.first().map(String::as_str),
+        Some("select count from mysql.stats_meta where table_id=7 for update")
+    );
+    let histogram_write = statements
+        .iter()
+        .position(|sql| sql.contains("mysql.stats_histograms"))
+        .expect("add-column statistics must write a histogram row");
+    assert!(histogram_write > 0);
+}
+
 /// A complete storage load replaces the histogram maps; removed DDL objects
 /// must not survive through the optional cache baseline.
 #[test]

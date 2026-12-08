@@ -284,13 +284,19 @@ pub fn save_meta_to_storage(
     Ok(())
 }
 
-/// 插入/替换列直方图元行后，再写入桶、TopN 等明细。
+/// 锁定表级统计元数据后，插入/替换列直方图元行及桶、TopN 等明细。
 pub fn insert_column_stats_to_kv(
     store: &dyn SqlStore,
     table_id: i64,
     column: &ColumnStats,
 ) -> Result<(), Error> {
     let version = store.start_ts()?;
+    // Keep the same lock order as ANALYZE. Without this metadata lock, an
+    // add-column transaction can hold the new histogram row while waiting for
+    // stats_meta, as ANALYZE holds stats_meta and waits for that histogram row.
+    store.execute(&format!(
+        "select count from mysql.stats_meta where table_id={table_id} for update"
+    ))?;
     save_column_or_index_stats_at_version(
         store,
         table_id,

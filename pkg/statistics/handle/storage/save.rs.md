@@ -9,7 +9,7 @@
 - `save_analyze_result_to_storage` 持久化一次 `ANALYZE` 结果，串联表级 `stats_meta` 更新和所有列/索引统计明细写入，并返回供历史统计记录使用的版本号。
 - `save_column_or_index_stats_at_version` 统一执行单个列/索引统计的“删除旧附属行、写入新行”顺序，避免旧 TopN、FMSketch 或桶残留。
 - `save_top_n`、`save_buckets` 将明细限制为每批最多 10 个元组，并在非首元组使 SQL 接近 1 MiB 时提前截断，控制单条内部 SQL 大小。
-- `save_column_or_index_stats`、`insert_column_stats_to_kv` 和 `insert_table_stats_to_kv` 提供较窄的覆盖写入/整表导入入口；`save_meta_to_storage` 只更新表级计数与版本。
+- `save_column_or_index_stats`、`insert_column_stats_to_kv` 和 `insert_table_stats_to_kv` 提供较窄的覆盖写入/整表导入入口；新增列入口在写直方图前锁定对应 `stats_meta` 行；`save_meta_to_storage` 只更新表级计数与版本。
 
 本文件不负责统计计算、SQL 事务的开始/提交/回滚、缓存刷新或历史快照记录。统计数据结构、错误类型和存储执行接口来自 `stats_read_writer.rs`；事务原子性取决于传入 `SqlStore` 的会话/事务实现。
 
@@ -23,7 +23,7 @@
 - `save_analyze_result_to_storage(...) -> Result<u64, Error>`：公开主入口。`0` 是有业务含义的返回值，表示过期 v2 ANALYZE 被跳过，或已有 meta 的 MV/全局索引辅助 ANALYZE 不应触发表级历史 meta 记录。
 - `save_column_or_index_stats(...)`：公开单对象覆盖入口；自行取 `start_ts`，v2 不保存 CMSketch，先清理旧 FMSketch，再在载荷存在时插入新值，不更新时间戳。
 - `save_meta_to_storage(...)`：公开单表 meta 更新入口，调用者显式提供版本、计数和修改计数。
-- `insert_column_stats_to_kv(...)`：公开列统计写入入口；复用核心函数，但固定 `is_index=false` 且关闭 FM 保存，所以只删除旧 FM 行。整表导入也关闭 FM 保存；不能将单对象入口的新语义推及这些入口。
+- `insert_column_stats_to_kv(...)`：公开列统计写入入口；取得 `start_ts` 后先以 `SELECT ... FOR UPDATE` 锁定对应 `stats_meta` 行，再复用核心函数。它固定 `is_index=false` 且关闭 FM 保存，所以只删除旧 FM 行。整表导入也关闭 FM 保存；不能将单对象入口的新语义推及这些入口。
 - `insert_table_stats_to_kv(...)`：公开整表写入入口；先写 meta，再遍历 `TableStats::columns` 和 `indices`。索引版本取 `max(table.version, index.histogram.last_update_version)`。
 
 文件中没有 trait、struct、impl、宏或条件编译项；五个公开函数通过 crate 根重导出，三个私有函数封装 SQL 细节。
@@ -40,6 +40,8 @@
 
 `save_top_n` 和 `save_buckets` 都维护 `[offset, limit)` 窗口。每成功拼入一个元组才推进 `end`，执行成功后令 `offset=end`；长度判断只作用于第二个及后续元组，所以即使单项很大也不会形成零进展循环。桶的 `bucket_id` 使用全局数组下标，批次切分不会重编号。
 
+`insert_column_stats_to_kv` 先取得版本，再对真实 `table_id` 执行 `select count ... for update`，之后才删除或替换 `stats_top_n`、`stats_fm_sketch`、`stats_histograms` 和 `stats_buckets`。这与 `save_analyze_result_to_storage` 的“先锁 meta、后写直方图”顺序一致；锁查询失败时不会开始任何直方图修改。
+
 `insert_table_stats_to_kv` 不自行获取新时间戳，而使用 `TableStats::version` 贯穿 meta 与列统计；索引可因 `last_update_version` 更大而使用更高的直方图版本。HashMap 的遍历顺序未定义，因此列与索引之间的 SQL 顺序不是稳定接口。
 
 ## 数据与状态
@@ -53,6 +55,7 @@
 - `total_column_size` 写入前以 `max(0)` 钳制，meta 的合并 `count` 和 `modify_count` 也不会写成负数。
 - v2 路径将 `cm_sketch` 写为 SQL `NULL`；非 v2 是否写 CMSketch由 `save_cmsketch` 参数控制。
 - 每次保存都会先删除旧 FMSketch；只有 `save_fm_sketch=true` 且载荷存在时才重新插入，防止陈旧草图继续可见。
+- 新增列入口必须在任何直方图或附属行修改前锁定真实 `stats_meta.table_id`；此顺序与 ANALYZE 保持一致，避免两个事务各持一类行锁后互相等待。
 
 单对象保存固定传 `save_fm_sketch=true`、`update_analyze_time=false`；`ColumnStats.fm_sketch: Option<Vec<u8>>` 是已编码的不透明字节。`Some` 载荷写入 `mysql.stats_fm_sketch(table_id,is_index,hist_id,value)`，`None` 只删除旧行。`read.rs::fm_sketch_from_storage` 通过 `select hex(value)` 与 `decode_hex` 恢复字节，本文件不编码/解码 `statistics::FMSketch` 协议，不能据此保证任意字节载荷有效。
 
@@ -81,7 +84,7 @@ SQL 由内部数值和 `sql_bytes` 产生；当前接口没有接收任意表名
 
 ## 并发与资源生命周期
 
-文件没有线程、异步任务、channel、显式 mutex 或资源句柄。并发协调唯一可见机制是 `save_analyze_result_to_storage` 发出的 `SELECT ... FOR UPDATE`；锁何时释放由 `SqlStore` 背后的事务决定。`SqlStore` trait 要求 `Send + Sync`，因此实现可被跨线程共享，但本文件逐条同步调用它，不引入并行写入。
+文件没有线程、异步任务、channel、显式 mutex 或资源句柄。并发协调由 `save_analyze_result_to_storage` 与 `insert_column_stats_to_kv` 发出的 `SELECT ... FOR UPDATE` 完成；两者都在直方图写入前锁 meta，锁何时释放由 `SqlStore` 背后的事务决定。`SqlStore` trait 要求 `Send + Sync`，因此实现可被跨线程共享，但本文件逐条同步调用它，不引入并行写入。
 
 ANALYZE 写入的生命周期是“取得 start_ts → 锁定/读取 meta → 更新 meta → 顺序替换各列/索引附属行 → 返回版本”。旧 TopN、FMSketch 和桶在新数据插入前删除，要求整个序列由调用者的事务包裹才能对并发读者呈现原子替换。`StatsReadWriter` 的缓存 mutex 与历史记录生命周期位于 `stats_read_writer.rs`，本文件不接触缓存。
 
@@ -95,7 +98,7 @@ ANALYZE 写入的生命周期是“取得 start_ts → 锁定/读取 meta → �
 - Go 会跳过 nil 的普通虚拟列直方图；Rust 的 `columns` 只包含具体 `ColumnStats`，没有 nil/虚拟列分支。
 - Go 单对象保存先 `EncodeFMSketch(fms)` 再删除/插入；Rust 已恢复可选 FM 字节载荷的替换语义，但把编码责任留给调用方。Go `SaveColOrIdxStatsToStorage` 还能按 `count` 参数更新 meta 并返回版本；Rust `save_column_or_index_stats` 只写列/索引明细且返回 `()`。
 - Go `SaveMetaToStorage` 批量 UPSERT 多个 `MetaUpdate` 并可选择是否刷新 `last_stats_histograms_version`；Rust `save_meta_to_storage` 是单表 UPDATE，版本由调用者传入。
-- Go `InsertColStats2KV` 为新增列根据默认值建立占位直方图/桶；Rust `insert_column_stats_to_kv` 保存一份已经构造好的完整 `ColumnStats`，不是同一 DDL 语义。
+- Go `InsertColStats2KV` 与 Rust `insert_column_stats_to_kv` 都在直方图写入前锁定真实 `stats_meta` 行，保持与 ANALYZE 相同的锁顺序。Go 还会读取表行数并根据新增列默认值建立占位直方图/桶；Rust 保存一份已经构造好的完整 `ColumnStats`，这些既有 DDL 语义差异不属于本提交增量。
 - Go `InsertTableStats2KV` 基于 schema 创建零值占位行并返回 start TS；Rust 同名语义入口导入已有 `TableStats` 内容。Rust 搜索也未发现它们接入 Go 对应的 DDL 调用链。
 
 ## 扩展指南
