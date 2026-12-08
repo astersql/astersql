@@ -32,7 +32,7 @@
 
 ## 执行流程
 
-`global_index_handle_equal(global, physical_id, indexed, current)` 在 global 且 current 尚不是 `PartitionHandle` 时，用 physical ID 和 `current.Copy()` 构造分区 handle 后比较；已有分区 handle 原样保留，非 global 直接 `indexed.Equal(current)`。这避免不同分区的相同内部 handle 被当成同一行。冻结版本的精确引用仅见独立分区测试，不能据此声称事务回填已调用该 helper。
+`global_index_handle_equal(global, physical_id, indexed, current)` 在 global 且 current 尚不是 `PartitionHandle` 时，用 physical ID 和 `current.Copy()` 构造分区 handle 后比较；已有分区 handle 原样保留，非 global 直接 `indexed.Equal(current)`。这避免不同分区的相同内部 handle 被当成同一行。直接 TRUNCATE PARTITION 路径的 `pkg/session/runtime/ddl.rs::cleanup_truncated_partition_global_indexes` 会在事务中重新读取索引 value、解码当前 owner，再调用本 helper；只有当前 owner 仍等于被截断分区的旧行才删除该元素键。
 
 `init_for_reorg_indexes` 在 URI/hook 之后、选择后端之前增加 NextGen 门禁：仅当 `IsNextGen() && ingest_initialized() && IsFastReorg && !UseCloudStorage` 同时成立时，返回 `ErrNotSupportedYet`（`add index or modify column with local sort`）。无 ingest 环境的 txn-merge 回退及非 fast 的 txn 回填仍允许；cloud 使用还要求 `IsDistReorg`，仅 URI 非空不足以绕过限制。该检查先于磁盘预检、后端选择和 telemetry；已有 ReorgTp 也不能绕过它。
 
@@ -63,8 +63,9 @@ owner failover URI 恢复只在 `use_cloud_storage && !merge_temp_index && cache
 - `pkg/session/fts_runtime.rs::alter_table` 调用 `BuildCanonicalFullTextIndex`。
 - `pkg/ddl/persistent_actions.rs::initialize_reorg_indexes` 限定 action 为 ADD INDEX、ADD PRIMARY KEY 或 MODIFY COLUMN 后，取得 `JobExecutionContext::reorg_index_environment()` 并调用 `init_for_reorg_indexes`。
 - `pkg/ddl/partition.rs` 调用 `next_recreated_index_partition_id` 推进 recreated-index reorg。
+- `pkg/session/runtime/ddl.rs::cleanup_truncated_partition_global_indexes` 调用 `global_index_handle_equal`，为直接 TRUNCATE PARTITION 的每个已展开全局索引项判定当前 owner。
 
-RustCodeGraph 的 `node init_for_reorg_indexes` 明确给出 caller `persistent_actions.rs::initialize_reorg_indexes`，并给出 callees `load_cloud_storage_uri`、`after_load_cloud_storage_uri`、`pick_job_backfill_type`；`node resolve_cloud_storage_uri_after_owner_failover` 当前只发现两个 `index_nokit_test.rs` 测试 caller。对 `BuildCanonicalFullTextIndex` 的图节点能定位定义及构造的真实元数据类型，但未列出 session caller，因此用仓库搜索核实了 `fts_runtime.rs` 的 import 与调用。
+RustCodeGraph 的 `node init_for_reorg_indexes` 明确给出 caller `persistent_actions.rs::initialize_reorg_indexes`，并给出 callees `load_cloud_storage_uri`、`after_load_cloud_storage_uri`、`pick_job_backfill_type`；`node resolve_cloud_storage_uri_after_owner_failover` 当前只发现两个 `index_nokit_test.rs` 测试 caller。对 `BuildCanonicalFullTextIndex` 的图节点能定位定义及构造的真实元数据类型，但未列出 session caller，因此用仓库搜索核实了 `fts_runtime.rs` 的 import 与调用。`global_index_handle_equal` 的新增生产 caller 同样由 `pkg/session/runtime/ddl.rs` 源码和仓库搜索确认。
 
 主要下游 crate 依赖均由 `pkg/ddl/Cargo.toml` 声明：`astersql-meta-model`、`astersql-parser`/`ast`/`mysql` 提供真实元数据、AST、错误和 flag；`astersql-config-deploymode` 提供 Starter gate；`astersql-util-logutil` 记录异常分区游标；`astersql-util-dbterror` 生成 partial-index 兼容错误；`astersql-metrics` 记录 ingest telemetry；`astersql-ddl-ingest` 与 `astersql-dxf-framework-handle` 提供再导出资源接口。
 

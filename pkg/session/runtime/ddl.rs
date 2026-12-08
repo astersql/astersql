@@ -17,6 +17,13 @@
 
 use super::*;
 
+struct TruncatedGlobalIndexEntry {
+    key: kv::Key,
+    index_column_count: usize,
+    physical_id: i64,
+    row_handle: Box<dyn kv::Handle>,
+}
+
 fn has_explicit_region_split_config(table: &astersql_meta_model::TableInfo) -> bool {
     table.TableSplitPolicy.is_some()
         || table
@@ -36,6 +43,104 @@ fn should_pre_split_after_create(
 }
 
 impl ConcreteSession {
+    /// Remove global-index entries owned by the partitions being truncated.
+    ///
+    /// Multi-valued indexes are expanded by the normal row codec, so every
+    /// element is checked independently. Each partition is committed as one
+    /// batch. Before deleting a key, the transaction rereads its current handle;
+    /// a surviving partition that took over the key is therefore preserved.
+    fn cleanup_truncated_partition_global_indexes(
+        &self,
+        table: &astersql_meta_model::TableInfo,
+        physical_ids: &[i64],
+    ) -> SessionResult<()> {
+        if physical_ids.is_empty() || !table.Indices.iter().any(|index| index.Global) {
+            return Ok(());
+        }
+
+        let target_ids = physical_ids.iter().copied().collect::<BTreeSet<_>>();
+        let flags = self.dml_type_flags();
+        let mut batches = BTreeMap::<i64, Vec<TruncatedGlobalIndexEntry>>::new();
+        for (_, row) in self.scan_registered_table(table)? {
+            let physical_id = Self::row_physical_id(table, &row);
+            if !target_ids.contains(&physical_id) {
+                continue;
+            }
+            let row_handle = relational_row_handle(table, &row, flags)?;
+            for (key, _) in encode_relational_index_entries(table, &row, flags)? {
+                let index_id =
+                    astersql_tablecodec::DecodeIndexID(astersql_tablecodec::kv::Key(key.0.clone()))
+                        .map_err(|error| {
+                            session_error("decode truncated partition index", error)
+                        })?;
+                let index = table
+                    .Indices
+                    .iter()
+                    .find(|index| index.ID == index_id)
+                    .ok_or_else(|| {
+                        SessionError::new("truncated partition index metadata missing")
+                    })?;
+                if !index.Global {
+                    continue;
+                }
+                batches
+                    .entry(physical_id)
+                    .or_default()
+                    .push(TruncatedGlobalIndexEntry {
+                        key,
+                        index_column_count: index.Columns.len(),
+                        physical_id,
+                        row_handle: row_handle.Copy(),
+                    });
+            }
+        }
+
+        let context = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+        for (offset, physical_id) in physical_ids.iter().enumerate() {
+            if let Some(entries) = batches.remove(physical_id) {
+                self.domain
+                    .storage_handle()
+                    .with_storage(|store| {
+                        kv::RunInNewTxn(&context, store, true, |ctx, txn| {
+                            for entry in &entries {
+                                let current = match txn.Get(ctx, entry.key.clone(), &[]) {
+                                    Ok(current) => current,
+                                    Err(error) if kv::IsErrNotFound(&error) => continue,
+                                    Err(error) => return Err(error),
+                                };
+                                let Some(indexed_handle) = astersql_tablecodec::DecodeIndexHandle(
+                                    entry.key.0.clone(),
+                                    current.Value,
+                                    entry.index_column_count,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                if astersql_ddl::index::global_index_handle_equal(
+                                    true,
+                                    entry.physical_id,
+                                    indexed_handle.as_ref(),
+                                    entry.row_handle.as_ref(),
+                                ) {
+                                    txn.Delete(entry.key.clone())?;
+                                }
+                            }
+                            Ok(())
+                        })
+                    })
+                    .map_err(|error| {
+                        session_error("cleanup truncated partition global indexes", error)
+                    })?;
+            }
+            if offset + 1 < physical_ids.len() {
+                astersql_testkit_testfailpoint::inject(
+                    "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn check_base_table_materialized_view_dependency_constraints(
         table: &astersql_meta_model::TableInfo,
         operation: &str,
@@ -2960,6 +3065,11 @@ impl ConcreteSession {
                         .filter(|definition| removed_names.contains(&definition.Name.L))
                         .cloned()
                         .collect::<Vec<_>>();
+                    let old_physical_ids = replacements
+                        .iter()
+                        .map(|definition| definition.ID)
+                        .collect::<Vec<_>>();
+                    self.cleanup_truncated_partition_global_indexes(&table, &old_physical_ids)?;
                     self.domain
                         .ddl_replace_partitions(
                             database,

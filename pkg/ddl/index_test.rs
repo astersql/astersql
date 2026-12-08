@@ -5,9 +5,10 @@ use super::index::{
     IndexKind, JobErrorKind, TableInfo, TaskKeyBuilder, adjust_concurrency,
     analyze_status_decision, build_index_columns, calc_bytes_length_for_decimal,
     check_and_build_index_condition_string, check_primary_key_on_generated_column,
-    get_index_column_length, index_column_slice_equal, is_retryable_job_error, remove_index_info,
-    rename_index, task_key,
+    get_index_column_length, global_index_handle_equal, index_column_slice_equal,
+    is_retryable_job_error, remove_index_info, rename_index, task_key,
 };
+use astersql_kv::{IntHandle, NewPartitionHandle};
 
 fn column(column_type: ColumnType) -> ColumnInfo {
     ColumnInfo {
@@ -262,4 +263,17 @@ fn hidden_column_survives_same_name_index_copy_until_last_consumer() {
     assert_eq!(table.indices[0].columns[0].offset, 0);
     remove_index_info(&mut table, "expr").unwrap();
     assert!(table.columns.is_empty());
+}
+
+/// Go adee1920e10: cleanup is decided per expanded multi-valued element.
+/// A key taken over by a surviving partition is kept while an element still
+/// owned by the truncated partition is deleted.
+#[test]
+fn test_backfill_data_commit_adee192() {
+    let old_row = IntHandle(11);
+    let taken_over = NewPartitionHandle(21, Box::new(IntHandle(21)));
+    let still_old = NewPartitionHandle(11, Box::new(IntHandle(11)));
+
+    assert!(!global_index_handle_equal(true, 11, &taken_over, &old_row));
+    assert!(global_index_handle_equal(true, 11, &still_old, &old_row));
 }

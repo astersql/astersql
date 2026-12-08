@@ -27,7 +27,10 @@ use astersql_meta_model::{
 };
 use astersql_parser_ast::NewCIStr;
 use astersql_parser_mysql::r#type::{NotNullFlag, PreventNullInsertFlag};
-use std::sync::Mutex;
+use astersql_testkit::TestKit;
+use astersql_testkit::mockstore::CreateAnalyzeStatsStore;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 static GLOBAL_INDEX_SUPPORT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -215,4 +218,88 @@ fn global_index_handle_equality_includes_the_backfill_partition() {
         &indexed,
         &other_partition
     ));
+}
+
+/// Go `TestGlobalIndexTruncatePartitionMVIndexKeepTakeoverEntry`: truncate
+/// cleanup checks every expanded MV-index element and keeps a key that a row in
+/// a surviving partition takes over between partition batches.
+#[allow(non_snake_case)]
+#[test]
+fn TestGlobalIndexTruncatePartitionMVIndexKeepTakeoverEntry() {
+    let store = CreateAnalyzeStatsStore();
+    let mut ddl = TestKit::new(store.clone());
+    ddl.MustExec("use test", Vec::new());
+    ddl.MustExec(
+        "create table t (p int primary key, j json, \
+         unique key m ((cast(j as unsigned array))) global) \
+         partition by range(p) (partition p0 values less than (10), \
+         partition p1 values less than (20), partition p2 values less than maxvalue)",
+        Vec::new(),
+    );
+    ddl.MustExec(
+        "insert into t values (1, '[100]'), (11, '[7, 8]')",
+        Vec::new(),
+    );
+
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let callback_ran = Arc::clone(&hook_ran);
+    let callback_store = store.clone();
+    let _hook = astersql_testkit_testfailpoint::enable_call(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        move || {
+            if callback_ran.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            // Go reaches this hook after DeleteOnly makes the old element key
+            // eligible for takeover. The compact Rust runtime has no
+            // intermediate partition schema state, so use real DML to remove
+            // the old owner before inserting the surviving-partition owner.
+            // Cleanup already captured the old element-7/8 entries and must
+            // therefore reread ownership instead of blindly deleting key 7.
+            let mut writer = TestKit::new(callback_store.clone());
+            writer.MustExec("use test", Vec::new());
+            writer.MustExec("delete from t where p = 11", Vec::new());
+            writer.MustExec("insert into t values (21, '[7]')", Vec::new());
+        },
+    );
+
+    ddl.MustExec("alter table t truncate partition p0, p1", Vec::new());
+    assert!(hook_ran.load(Ordering::SeqCst));
+    ddl.MustQuery("select p from t order by p", Vec::new())
+        .Check(astersql_testkit::Rows(&["21"]));
+    ddl.MustExec("admin check table t", Vec::new());
+    ddl.MustQuery("select p from t where 7 member of (j)", Vec::new())
+        .Check(astersql_testkit::Rows(&["21"]));
+    let duplicate = ddl.ExecToErr("insert into t values (22, '[7]')");
+    assert!(duplicate.to_string().contains("Duplicate entry"));
+    ddl.MustExec("insert into t values (23, '[8]')", Vec::new());
+    ddl.MustQuery("select p from t where 8 member of (j)", Vec::new())
+        .Check(astersql_testkit::Rows(&["23"]));
+    ddl.MustExec("admin check table t", Vec::new());
+
+    ddl.MustExec(
+        "create table t_cleanup (p int primary key, c int, j json, \
+         unique key m (c, (cast(j as unsigned array))) global, \
+         unique key g (c) global) partition by range(p) \
+         (partition p0 values less than (10), partition p1 values less than maxvalue)",
+        Vec::new(),
+    );
+    ddl.MustExec(
+        "insert into t_cleanup values (1, 1, '[]'), (2, 2, null), \
+         (3, 3, '[7, 7, 8]'), (11, 4, '[9]')",
+        Vec::new(),
+    );
+    ddl.MustExec("alter table t_cleanup truncate partition p0", Vec::new());
+    ddl.MustExec("admin check table t_cleanup", Vec::new());
+    ddl.MustExec(
+        "insert into t_cleanup values (12, 1, '[]'), (13, 2, null), \
+         (14, 3, '[7, 8]')",
+        Vec::new(),
+    );
+    ddl.MustQuery(
+        "select p from t_cleanup where c = 3 and 7 member of (j)",
+        Vec::new(),
+    )
+    .Check(astersql_testkit::Rows(&["14"]));
+    ddl.MustExec("admin check table t_cleanup", Vec::new());
 }

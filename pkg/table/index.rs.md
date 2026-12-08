@@ -25,14 +25,14 @@
 - `Index`：核心 trait。`Meta`/`TableMeta` 暴露元数据；两个 `MeetPartialCondition*` 分别接受 Datum 切片和 chunk `Row`；`Create`/`Delete` 处理写路径；`Exist` 查重；`GenIndexKey`/`GenIndexValue` 负责实际编码；`FetchValues` 支持复用输出容器。`GenIndexKVIter` 返回借用当前实现的 `IndexKVGenerator<'index, Self>`，因而带 `Self: Sized` 约束，其余方法仍能通过 `dyn Index` 使用。
 - `IndexKVGenerator<'index, I>`：借用索引实现，拥有错误上下文、时区、handle、handle 还原数据与索引数据，并以 `cursor` 维护迭代位置。
 - `NewMultiValueIndexKVGenerator` / `NewPlainIndexKVGenerator`：分别初始化多组值与单组值路径。普通路径不存储多值列表，多值路径的 `index_values` 为空。
-- `IndexKVGenerator::{Next, Valid}`：`Valid` 是调用 `Next` 前的状态检查；`Next` 选择当前值组，先生成 key 和 `distinct`，再以 `untouched = false` 生成 value，两步都成功后才增加游标。
+- `IndexKVGenerator::{PeekIndexedValues, Next, Valid}`：`Valid` 是调用 `PeekIndexedValues`/`Next` 前的状态检查；`PeekIndexedValues` 借用当前普通值组或多值展开项而不推进游标；`Next` 复用同一组值，先生成 key 和 `distinct`，再以 `untouched = false` 生成 value，两步都成功后才增加游标。
 
 ## 执行流程
 
 1. 写入方根据 AddRecord/UpdateRecord 或直接创建索引的语义组装 `CreateIdxOption` 列表。`NewCreateIdxOpt` 或 `AddRecordOpt::GetCreateIdxOpt` / `UpdateRecordOpt::GetCreateIdxOpt` 得到最终快照。
 2. 调用者必须先使用 `MeetPartialCondition` 或 `MeetPartialConditionWithChunk` 判断当前行是否应该进入部分索引。`Index::Create`、`Delete` 和 `GenIndexKVIter` 的契约明确不内置该判断。
 3. 对需要生成 KV 的行，具体 `Index` 实现的 `GenIndexKVIter` 根据索引类型调用 `NewPlainIndexKVGenerator` 或 `NewMultiValueIndexKVGenerator`，并转移行级输入。
-4. 调用者以 `while generator.Valid()` 形式驱动生成器。每次 `Next` 将调用者给出的 key/value 缓冲区分别传入 `GenIndexKey` 和 `GenIndexValue`，使实现可以复用容量或保留前缀。
+4. 调用者以 `while generator.Valid()` 形式驱动生成器；需要把当前元素与清理/冲突决策关联时，先用 `PeekIndexedValues` 观察本次将编码的值。每次 `Next` 将调用者给出的 key/value 缓冲区分别传入 `GenIndexKey` 和 `GenIndexValue`，使实现可以复用容量或保留前缀。
 5. `GenIndexKey` 返回的 `distinct` 原样传给 `GenIndexValue`；`GenIndexValue` 还接收 handle、handle 还原数据和固定的 `untouched = false`。只有两个编码操作均成功，`cursor` 才前进。
 6. 普通生成器初始 `cursor == 0`，一次成功后即无效；多值生成器在 `cursor < all_index_values.len()` 时有效，按保存顺序访问每组值。
 
@@ -40,7 +40,7 @@
 
 `CreateIdxOpt` 是一次变更的值对象：公共部分可由 `table.rs` 的 `WithCtx`、`DupKeyCheckMode` 和 `PessimisticLazyDupKeyCheckMode` 写入，两个索引专用标志由零大小选项置位。`Ctx()` 返回 clone，而枚举和布尔值按值返回；外部不能直接改写内部字段。
 
-`IndexKVGenerator` 把不变的行级环境与可变的游标放在一起。`index` 是带生命周期的借用，其余输入由生成器拥有，因此生成期间不需要从调用者借用 Datum 容器或 handle。普通和多值模式共用一个结构，由 `is_multi_value` 选择 `index_values` 或 `all_index_values[cursor]`。错误时不改变 `cursor`，故当前项仍可重试；但如果不先检查 `Valid`就在多值耗尽后再调用 `Next`，会因切片越界而 panic。
+`IndexKVGenerator` 把不变的行级环境与可变的游标放在一起。`index` 是带生命周期的借用，其余输入由生成器拥有，因此生成期间不需要从调用者借用 Datum 容器或 handle。普通和多值模式共用一个结构，由 `is_multi_value` 选择 `index_values` 或 `all_index_values[cursor]`；`PeekIndexedValues` 返回的切片直接借用这份内部存储，不复制 Datum，也不改变 `cursor`。错误时不改变 `cursor`，故当前项仍可观察和重试；但如果不先检查 `Valid` 就在多值耗尽后调用 `PeekIndexedValues` 或 `Next`，会因切片越界而 panic。
 
 ## 依赖与调用关系
 
@@ -68,7 +68,7 @@ RustCodeGraph 将 `pkg/table/index.rs` 标记为被 14 个索引文件使用，�
 
 Go `NewCreateIdxOpt(opts ...CreateIdxOption) *CreateIdxOpt` 在 Rust 中是选项 trait-object 切片并按值返回；Go 的 interface/nil 语义则用 trait object、`Box<dyn Handle>` 和 `Option<Box<dyn Handle>>` 表达。
 
-`IndexKVGenerator::Next` 与 Go 顺序一致：先取当前值、再生成 key、再生成 value，只在都成功后增加游标；`Valid` 对普通索引仍以游标是否为 0 判断。
+`IndexKVGenerator::PeekIndexedValues` 与 Go 新接口一致地返回当前值组而不推进；`Next` 先复用该入口，再生成 key 和 value，只在都成功后增加游标。key/value 任一步报错后，`Valid` 和下一次 `PeekIndexedValues` 仍指向同一项；`Valid` 对普通索引仍以游标是否为 0 判断。
 
 差异和迁移边界是：Go 的完整生产具体实现位于 `pkg/table/tables/index.go`，其 `GenIndexKVIter` 可真正返回 `table.IndexKVGenerator`；Rust `pkg/table/tables/index.rs` 当前并未实现这里的 `Index` trait，而且使用了该模块自己的精简元数据与 Datum 类型。因此本文件的契约、选项组装和生成器逻辑有独立测试，但与生产具体索引实现的端到端接线尚不能从当前 Rust 源码证明。
 

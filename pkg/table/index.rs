@@ -418,6 +418,19 @@ pub fn NewPlainIndexKVGenerator<'index, I: Index + ?Sized>(
 }
 
 impl<I: Index + ?Sized> IndexKVGenerator<'_, I> {
+    /// Returns the indexed values for the next entry without advancing.
+    ///
+    /// The returned slice is borrowed from the generator; clone it if the
+    /// values are needed after advancing. Callers must check `Valid` first.
+    /// 返回下一条索引项的值但不推进游标；调用前必须先检查 `Valid`。
+    pub fn PeekIndexedValues(&self) -> &[Datum] {
+        if self.is_multi_value {
+            &self.all_index_values[self.cursor]
+        } else {
+            &self.index_values
+        }
+    }
+
     /// Returns the next key/value pair.
     ///
     /// Just like Go, the cursor advances only after both generators succeed.
@@ -429,11 +442,7 @@ impl<I: Index + ?Sized> IndexKVGenerator<'_, I> {
         key_buffer: Vec<u8>,
         value_buffer: Vec<u8>,
     ) -> IndexResult<(Vec<u8>, Vec<u8>, bool)> {
-        let indexed_values = if self.is_multi_value {
-            &self.all_index_values[self.cursor]
-        } else {
-            &self.index_values
-        };
+        let indexed_values = self.PeekIndexedValues();
         let (key, distinct) = self.index.GenIndexKey(
             &self.error_context,
             self.location,

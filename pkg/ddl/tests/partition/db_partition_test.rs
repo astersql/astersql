@@ -583,10 +583,9 @@ fn TestTruncatePartitionWithGlobalIndex() {
             .Check(astersql_testkit::Rows(&[]));
     }
 
-    // Model deletion of the obsolete unique entries before a replacement insert.
+    // TRUNCATE now removes obsolete unique entries before a replacement insert.
     let table = real_table(&reader, "test_global");
     domain.storage().with_storage(|store| {
-        let mut txn = store.Begin(&[]).unwrap();
         let snapshot = store.GetSnapshot(store.CurrentVersion("global").unwrap());
         for name in ["idx_b", "idx_c"] {
             let index = table.FindIndexByName(name).unwrap();
@@ -596,16 +595,11 @@ fn TestTruncatePartitionWithGlobalIndex() {
                 snapshot: snapshot.as_ref(),
             };
             let key = runtime.index_key(vec![NewIntDatum(15)]).unwrap();
-            let old = snapshot
-                .Get(&kv::Context::todo(), kv::Key(key.clone()), &[])
-                .unwrap();
-            assert_eq!(
-                runtime.global_index_partition_id(&old.Value).unwrap(),
-                old_partition.ID
-            );
-            txn.Delete(kv::Key(key)).unwrap();
+            let error = snapshot
+                .Get(&kv::Context::todo(), kv::Key(key), &[])
+                .unwrap_err();
+            assert!(kv::IsErrNotFound(&error));
         }
-        txn.Commit(&kv::Context::todo()).unwrap();
     });
     reader.MustExec("insert into test_global values (15,15,15)", vec![]);
     assert_eq!(

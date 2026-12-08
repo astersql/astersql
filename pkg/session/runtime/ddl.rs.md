@@ -15,6 +15,7 @@
 ## 主要符号
 
 - `has_explicit_region_split_config` / `should_pre_split_after_create`：识别表、索引或 `SHARD_ROW_ID_BITS + PRE_SPLIT_REGIONS` 的显式切分配置，并确保 Restore 启动模式不做预切分。
+- `cleanup_truncated_partition_global_indexes`：直接 TRUNCATE PARTITION 在替换分区元数据前扫描旧分区行，复用正常 row codec 展开普通/多值全局索引项，按旧 physical ID 分批；每项在 DDL 事务内重读当前 value 并解码 owner，仅删除仍属于旧分区行的键。
 - `ddl_system_table_id`：仅为 `mysql` 库中的系统表选择 `astersql_meta_metadef` 固定 ID；NextGen 特有的 masking policy 还受 `IsNextGen()` 约束。
 - `validate_ddl_collation`、`validate_create_table_collations`、`ddl_collation_charset`：拒绝新排序规则模式不支持的 `_roman_ci`，并校验 database/table/column charset 与 collation 的对应关系。
 - `auto_random_bits_from_definition`：解析 `AUTO_RANDOM` shard/range bits，要求 BIGINT、合法位数和至少 27 位可分配空间，并拒绝与 `AUTO_INCREMENT`、默认值共存。
@@ -37,6 +38,7 @@
 2. 各入口解析未限定 schema，通常以 `current_database()` 补齐，并先验证 database/table 是否存在、对象是否为 base table，以及权限、会话变量和语句选项。
 3. `execute_create_table` 安装 planner expression factory，构造或复制 `TableInfo`，清零 LIKE 来源的 ID/allocator/foreign key 状态，处理本地临时表的进程内高位 ID；共享表则建立 runtime job，调用 `Domain::ddl_create_table`，执行预切分，更新 schema version，并记录 AUTO_RANDOM 可用空间提示。
 4. `execute_alter_table` 先对 RENAME/EXCHANGE 执行源表和目标表的有序权限检查，验证 collation 和大行限制，然后建立 runtime job。`execute_alter_table_inner` 逐个匹配 `AlterTableType`：覆盖分区方式切换与增删/截断/重组/交换分区、列增改名删、索引增改名/可见性/删除、外键、TiFlash 副本、TTL、placement、storage class、auto ID 和 shard bits；不支持的分支明确返回“requires the full DDL session ABI”。成功且 `ddl_should_analyze` 为真时，外层再运行 `ANALYZE TABLE` 并更新 job detail。
+   直接 `TRUNCATE PARTITION` 会先取得被替换定义的旧 physical ID；若表含全局索引，`cleanup_truncated_partition_global_indexes` 用 `encode_relational_index_entries` 展开每行的实际索引 KV（多值数组按去重后的每个元素展开，空数组无项，NULL 仍按索引编码规则处理），再按分区提交清理事务。事务对每个捕获键重新 `Get` 和 `DecodeIndexHandle`，通过 `global_index_handle_equal` 防止删除已由保留分区接管的同值键，之后才调用 `Domain::ddl_replace_partitions`。
 5. `execute_drop_table` 先处理会话内 local temporary table 及其数据和 allocator。持久化路径在开启 `foreign_key_checks` 时用语句完整表名单预检并把子表排在父表前。每次等待当前 job 完成后触发 `afterDropTableObject`，再处理下一项。直接路径保存旧 `TableInfo` snapshot 后使用已有的批量元数据事务。`execute_truncate_table` 同样保存旧表 snapshot，替换表元数据后重新预切分。
 6. `RuntimeDdlJobGuard::finish` 根据 `SessionResult` 收束作业；失败路径可借助已附加 snapshot 恢复或向管理语句暴露失败状态。直接元数据路径在需要时调用 `update_self_version_with_retry`，持久化 action 路径则由 DDL owner 接管。
 
@@ -71,6 +73,7 @@ RustCodeGraph 的精确 `callees` 为 `execute_alter_table` 找到 `stats_table`
 - `IF EXISTS`/`IF NOT EXISTS` 并非一律静默：建表已存在和删表不存在会按语义写入 Note/Warning；无保护条件时返回错误。空当前数据库且引用未限定名称时返回 1046。
 - `CREATE TABLE LIKE` 不复制 allocator 水位、foreign keys 或物理 ID；temporary table 还拒绝 partition、placement、auto_random 和预切分等不兼容属性。
 - 唯一索引校验以字符串拼接现有行值形成检测 key，属于此运行时的兼容实现；表达式 UNIQUE key 若未物化会拒绝，而不是猜测执行表达式。
+- 分区全局索引清理只处理扫描时可见且属于目标 physical ID 的行；key 已不存在时跳过，当前 owner 已变化时保留，读取/解码/删除或提交错误均中止 TRUNCATE。清理以旧分区为提交批次，不能把“捕获旧键”直接等同于删除资格。
 - ALTER TABLE 只支持 `execute_alter_table_inner` 明确列出的 `AlterTableType`。未覆盖类型返回完整 ABI 未实现错误；`CACHE/NOCACHE` 在 mock runtime 中接受但没有异步 cache population 副作用，文档不能据此宣称完整生产缓存流程已移植。
 - failpoint 覆盖建表回滚、owner version 等待、schema version 更新、truncate version 错误、外键检查和 analyze 阶段；它们是测试/故障注入边界，不是正常分支。
 
@@ -79,11 +82,14 @@ RustCodeGraph 的精确 `callees` 为 `execute_alter_table` 找到 `stats_table`
 - 会话内部用 `RefCell`，假设 `ConcreteSession` 的可变状态由当前会话串行访问；跨会话/Domain 状态通过 `Mutex` map、原子 ID 和 `Arc<Domain>` 协调。
 - 本地临时表 ID 由 `NEXT_RUNTIME_LOCAL_TEMPORARY_TABLE_ID.fetch_add(..., Ordering::AcqRel)` 分配；region split 全局开关按 `SeqCst` 读取；测试用 RAII reset guard 在退出时恢复开关。
 - runtime DDL job 在变更前创建 guard，结果无论成功失败都传给 `finish`；DROP/TRUNCATE 在写入前附加旧表 snapshot。扩展新失败点时必须维持“建立 job -> 附 snapshot（若需回滚）-> 变更 -> finish”的顺序。
+- 多分区全局索引清理每个 physical ID 使用独立 `RunInNewTxn(..., retryable = true)` DDL 事务；分区批次之间的 `mockDMLExecution` 测试钩子允许并发 DML 接管某个唯一元素键。下一批删除前必须重读 value 中的 authoritative partition ID/handle，事务冲突由 KV 重试边界处理。
 - `pre_split_and_scatter` 对 temporary table 和 Restore 模式提前返回；region splitter 调用完成后才登记 `RUNTIME_REGION_COUNTS`。表级/索引级 split policy 取最大 `Regions`，否则以最多 20 位的 `PreSplitRegions` 计算 `1 << bits`，避免不受控位移。
 - `update_self_version_with_retry` 是同步且有界的 10 次循环，没有 sleep 或后台任务；耗尽后返回错误。真正的异步 DDL owner 生命周期位于下游 DDL 子系统，不在本文件实现。
 
 ## 与 Go 版本的对应关系
 
+- 来源 `adee1920e108895992f4877d2b718b821f1060a4` 的 Go `BackfillData` 改为按 `GenIndexKVIter` 展开的每个 MV 元素记录 key/value，并在删除前检查当前 global-index owner。Rust 直接 runtime 不复刻完整 DDL worker/schema-state 机，而在现有 `execute_alter_table_inner` TRUNCATE PARTITION 分支复用 `encode_relational_index_entries` 得到等价逐元素 KV，按分区事务重读 owner 后删除；普通全局索引走同一路径。`pkg/table/index.rs::PeekIndexedValues` 单独保持 Go generator 的可观察当前项与错误不推进契约。
+- Go 测试可在 DeleteOnly 状态直接插入接管行；精简 Rust runtime 没有该中间 schema state，集成测试在两个清理批次间用真实 DELETE+INSERT 形成同一个“捕获的旧 element-7 键已归 surviving partition”状态，再验证清理保留新 owner。该局部测试接线不扩大为完整 DDL 状态机移植。
 - 来源 `4150cef7a280246667f8bf0b97c6cd53bcd09f56` 原测试的 ALTER COLUMN SET DEFAULT 使用既有 `BuildColumnInfoFromAST` 验证默认值，再经 `Domain::ddl_modify_column` 发布持久化元数据。只替换当前默认值及表达式标记，保留原始默认值、类型、ID、索引及其他列属性；DROP DEFAULT 仍由既有入口决定。本提交未新增DDL状态机。
 
 两者的架构边界不同：Go `pkg/ddl/executor.go` 直接处于完整 DDL executor/owner 体系；Rust 文件还承担 mock/runtime catalog、局部临时表和运行时作业快照的兼容接线，并在 `persistent_actions_enabled()` 下把 Go action type 参数序列化后交给 normal DDL owner。
@@ -121,6 +127,8 @@ NextGen、MySQL、dist task、已有persistent service、普通非唯一非列�
 依据：来源Go ingest错误分类/NextGen重试与原自动恢复测试，以及用户明确授权的限定前置执行链。限定生产链已通过持久化 SQL/DXF/MVCC 恢复回归；真实集群部署仍需独立验证。
 
 ## 验证依据
+
+`adee1920e10` 对齐的定向证据包括：`TestGlobalIndexTruncatePartitionMVIndexKeepTakeoverEntry` 覆盖多分区批次间 element-7 接管、旧 element-8 可复用、重复接管键仍冲突、空数组、NULL、重复数组元素、复合 MV 与普通全局索引，并以 `ADMIN CHECK TABLE` 验证索引一致性；`test_backfill_data_commit_adee192` 验证同一旧行展开项可分别得到“保留新 owner/删除旧 owner”决策；table generator 独立测试验证 peek 与 key/value 错误不推进。
 
 `cargo test -p astersql-session --features nextgen --lib port_0766a90d52_ -- --test-threads=1`：2通过、0忽略，覆盖运行中真实重试/无暂停、并发DML、自动恢复与索引结果，以及启动前回滚的索引归属保护。Ready另含fmt检查、make lint及NextGen二进制构建；PG六组与无本任务基线逐失败名称比较无新增失败。
 

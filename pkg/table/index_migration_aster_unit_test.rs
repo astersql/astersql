@@ -22,7 +22,7 @@ use chrono_tz::UTC;
 use errctx_dependency::errctx::Context;
 use kv_dependency::{Handle, IntHandle};
 use model_dependency::{IndexInfo, TableInfo};
-use types_dependency::datum::Datum;
+use types_dependency::datum::{Datum, NewIntDatum};
 
 /// 记录 GenIndexKey/GenIndexValue 调用次数并可注入失败的测试用 Index。
 #[derive(Default)]
@@ -244,6 +244,37 @@ fn multi_value_generator_visits_every_value_and_then_becomes_invalid() {
     let (second_key, second_value, _) = generator.Next(Vec::new(), Vec::new()).unwrap();
     assert_eq!(second_key[0], 3);
     assert_eq!(second_value[2], 3);
+    assert!(!generator.Valid());
+}
+
+/// Go adee1920e10: cleanup callers can inspect the exact scalar values for
+/// each multi-valued entry before advancing, and failed generation keeps the
+/// same values visible for retry.
+#[test]
+fn test_peek_indexed_values_commit_adee192() {
+    let index = RecordingIndex::default();
+    let values = vec![vec![NewIntDatum(7)], vec![NewIntDatum(8)]];
+    let mut generator = NewMultiValueIndexKVGenerator(
+        &index,
+        context(),
+        UTC,
+        Box::new(IntHandle(11)),
+        Vec::new(),
+        values.clone(),
+    );
+
+    assert_eq!(generator.PeekIndexedValues()[0].GetInt64(), 7);
+    let retained = generator.PeekIndexedValues().to_vec();
+    generator.Next(Vec::new(), Vec::new()).unwrap();
+    assert_eq!(retained[0].GetInt64(), 7);
+    assert_eq!(generator.PeekIndexedValues()[0].GetInt64(), 8);
+
+    index.fail_value.set(true);
+    assert!(generator.Next(Vec::new(), Vec::new()).is_err());
+    assert!(generator.Valid());
+    assert_eq!(generator.PeekIndexedValues()[0].GetInt64(), 8);
+    index.fail_value.set(false);
+    generator.Next(Vec::new(), Vec::new()).unwrap();
     assert!(!generator.Valid());
 }
 
