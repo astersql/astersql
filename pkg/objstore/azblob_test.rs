@@ -483,6 +483,7 @@ fn azure_writer_options_stage_bounded_concurrent_blocks() {
             Some(&WriterOption {
                 Concurrency: 4,
                 PartSize: 4 * 1024 * 1024,
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -511,6 +512,7 @@ fn azure_stage_failure_never_commits_blocks() {
                 Some(&WriterOption {
                     Concurrency: concurrency,
                     PartSize: 4,
+                    ..Default::default()
                 }),
             )
             .unwrap();
@@ -536,6 +538,7 @@ fn azure_concurrent_upload_round_trips_ordered_owned_data() {
             Some(&WriterOption {
                 Concurrency: 4,
                 PartSize: 4 * 1024 * 1024,
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -557,6 +560,7 @@ fn azure_synchronous_write_failure_is_retained_by_close() {
             Some(&WriterOption {
                 Concurrency: 1,
                 PartSize: 4,
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -588,6 +592,7 @@ fn azure_upload_uses_creation_context_only_for_concurrent_stages() {
                 Some(&WriterOption {
                     Concurrency: concurrency,
                     PartSize: 4,
+                    ..Default::default()
                 }),
             )
             .unwrap();
@@ -613,6 +618,7 @@ fn azure_default_and_nonpositive_options_keep_synchronous_uploads() {
         Some(WriterOption {
             Concurrency: -1,
             PartSize: -1,
+            ..Default::default()
         }),
     ] {
         let server = BlockServer::start(false);
@@ -644,6 +650,7 @@ fn azure_commit_retains_tier_and_wait_cancels_derived_context() {
             Some(&WriterOption {
                 Concurrency: 4,
                 PartSize: 4,
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -671,6 +678,7 @@ fn azure_parent_cancellation_interrupts_inflight_staging_without_commit() {
             Some(&WriterOption {
                 Concurrency: 4,
                 PartSize: 4,
+                ..Default::default()
             }),
         )
         .unwrap();

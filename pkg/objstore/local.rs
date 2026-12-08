@@ -19,8 +19,16 @@
 // 范围读、目录遍历、硬链接复制等，对应 Go `local.go`。
 
 use std::any::Any;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::fd::IntoRawFd;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -45,6 +53,38 @@ use storeapi as storeapi_api;
 const localFilePerm: u32 = 0o644;
 /// 本地存储 URI 前缀。
 pub const LocalURIPrefix: &str = "file://";
+/// 直接 I/O 的最小写块，与 Go `directio.BlockSize` 一致。
+const DIRECT_IO_BLOCK_SIZE: usize = 4096;
+/// 未指定 PartSize 时的直接 I/O 缓冲大小。
+const DEFAULT_DIRECT_IO_BUFFER_SIZE: usize = 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+const DIRECT_IO_ALIGNMENT: usize = 4096;
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+const DIRECT_IO_ALIGNMENT: usize = 0;
+
+#[cfg(test)]
+type DirectOpenFn = fn(&Path) -> io::Result<File>;
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_OPEN_OVERRIDE: RefCell<Option<DirectOpenFn>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct DirectOpenOverrideGuard;
+
+#[cfg(test)]
+impl Drop for DirectOpenOverrideGuard {
+    fn drop(&mut self) {
+        DIRECT_OPEN_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_direct_open_for_test(open: DirectOpenFn) -> DirectOpenOverrideGuard {
+    DIRECT_OPEN_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(open));
+    DirectOpenOverrideGuard
+}
 
 /// 基于本地目录的对象存储实现（`file://`）。
 pub struct LocalStorage {
@@ -79,13 +119,48 @@ impl LocalStorage {
         fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
         let file = File::create(path)?;
         let writer = match part_size.filter(|size| *size > 0) {
-            Some(size) => BufWriter::with_capacity((size as usize).max(16), file),
+            Some(size) => BufWriter::with_capacity(
+                usize::try_from(size)
+                    .map_err(|_| anyhow!("local writer part size is too large"))?
+                    .max(16),
+                file,
+            ),
             None => BufWriter::new(file),
         };
         Ok(Box::new(LocalWriter {
             writer,
             closed: false,
         }))
+    }
+
+    fn create_direct(&self, name: &str, part_size: i64) -> Result<Box<dyn ObjectWriter>> {
+        let buffer_size = direct_buffer_size(part_size)?;
+        let path = self.object_path(name);
+        fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        match open_local_direct(&path) {
+            Ok(file) => Ok(Box::new(LocalDirectWriter::new(file, buffer_size)?)),
+            Err(error) => {
+                // 不打印用户控制的文件名或底层错误文本，避免凭据随路径进入日志。
+                eprintln!(
+                    "failed to open local file with direct I/O ({:?}); falling back to buffered I/O",
+                    error.kind()
+                );
+                self.create_buffered(name, Some(part_size))
+            }
+        }
+    }
+
+    fn create_writer(
+        &self,
+        name: &str,
+        part_size: i64,
+        direct_io: bool,
+    ) -> Result<Box<dyn ObjectWriter>> {
+        if direct_io {
+            self.create_direct(name, part_size)
+        } else {
+            self.create_buffered(name, Some(part_size))
+        }
     }
 }
 
@@ -257,9 +332,10 @@ impl Storage for LocalStorage {
         &self,
         _ctx: &Context,
         name: &str,
-        _option: Option<&WriterOption>,
+        option: Option<&WriterOption>,
     ) -> Result<Box<dyn ObjectWriter>> {
-        self.create_buffered(name, None)
+        let option = option.cloned().unwrap_or_default();
+        self.create_writer(name, option.PartSize, option.DirectIO)
     }
 
     /// 重命名对象。
@@ -401,8 +477,30 @@ impl storeapi_api::Storage for LocalStorage {
         option: Option<&storeapi_api::WriterOption>,
     ) -> Result<Box<dyn objectio_api::Writer>> {
         context.check()?;
-        self.create_buffered(name, option.map(|option| option.PartSize))
-            .map(|writer| Box::new(StoreapiLocalWriter(writer)) as Box<dyn objectio_api::Writer>)
+        let option = option.cloned().unwrap_or_default();
+        if option.DirectIO {
+            let buffer_size = direct_buffer_size(option.PartSize)?;
+            let path = self.object_path(name);
+            fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
+            match open_local_direct(&path) {
+                Ok(file) => Ok(Box::new(LocalDirectWriter::new(file, buffer_size)?)),
+                Err(error) => {
+                    eprintln!(
+                        "failed to open local file with direct I/O ({:?}); falling back to buffered I/O",
+                        error.kind()
+                    );
+                    self.create_buffered(name, Some(option.PartSize))
+                        .map(|writer| {
+                            Box::new(StoreapiLocalWriter(writer)) as Box<dyn objectio_api::Writer>
+                        })
+                }
+            }
+        } else {
+            self.create_buffered(name, Some(option.PartSize))
+                .map(|writer| {
+                    Box::new(StoreapiLocalWriter(writer)) as Box<dyn objectio_api::Writer>
+                })
+        }
     }
     fn Rename(
         &self,
@@ -500,6 +598,313 @@ impl ObjectWriter for LocalWriter {
         self.closed = true;
         Ok(())
     }
+}
+
+/// 为直接 I/O 分配满足块大小和内存对齐约束的自有缓冲。
+struct AlignedBuffer {
+    storage: Vec<u8>,
+    offset: usize,
+    len: usize,
+}
+
+impl AlignedBuffer {
+    fn new(len: usize) -> Result<Self> {
+        let storage_len = len
+            .checked_add(DIRECT_IO_ALIGNMENT)
+            .ok_or_else(|| anyhow!("local direct I/O part size is too large"))?;
+        let storage = vec![0; storage_len];
+        let offset = if DIRECT_IO_ALIGNMENT == 0 {
+            0
+        } else {
+            let alignment = storage.as_ptr() as usize % DIRECT_IO_ALIGNMENT;
+            if alignment == 0 {
+                0
+            } else {
+                DIRECT_IO_ALIGNMENT - alignment
+            }
+        };
+        Ok(Self {
+            storage,
+            offset,
+            len,
+        })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.storage[self.offset..self.offset + self.len]
+    }
+}
+
+/// 本地直接 I/O writer：始终复制进自有对齐缓冲，close 时补齐块并截断填充。
+pub(crate) struct LocalDirectWriter {
+    file: Option<File>,
+    buffer: AlignedBuffer,
+    used: usize,
+    size: u64,
+    error: Option<String>,
+    closed: bool,
+}
+
+impl LocalDirectWriter {
+    fn new(file: File, buffer_size: usize) -> Result<Self> {
+        Ok(Self {
+            file: Some(file),
+            buffer: AlignedBuffer::new(buffer_size)?,
+            used: 0,
+            size: 0,
+            error: None,
+            closed: false,
+        })
+    }
+
+    fn previous_error(&self) -> anyhow::Error {
+        anyhow!(
+            self.error
+                .as_deref()
+                .unwrap_or("local direct I/O writer failed")
+                .to_owned()
+        )
+    }
+
+    fn fail_and_close(&mut self, error: io::Error) -> anyhow::Error {
+        let message = error.to_string();
+        if let Some(file) = self.file.take() {
+            let _ = close_file(file);
+        }
+        self.buffer.storage.clear();
+        self.closed = true;
+        self.error = Some(message.clone());
+        anyhow!(message)
+    }
+
+    fn flush_block(&mut self, len: usize) -> Result<()> {
+        let result = match self.file.as_mut() {
+            Some(file) => file.write(&self.buffer.as_mut_slice()[..len]),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "local direct I/O file is closed",
+            )),
+        };
+        match result {
+            Ok(written) if written == len => Ok(()),
+            Ok(_) => {
+                Err(self.fail_and_close(io::Error::new(io::ErrorKind::WriteZero, "short write")))
+            }
+            Err(error) => Err(self.fail_and_close(error)),
+        }
+    }
+
+    fn write_data(&mut self, data: &[u8]) -> Result<usize> {
+        if self.error.is_some() {
+            return Err(self.previous_error());
+        }
+        if self.closed {
+            return Err(anyhow!(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "writer closed"
+            )));
+        }
+        let mut remaining = data;
+        let mut written = 0;
+        while !remaining.is_empty() {
+            let available = self.buffer.len - self.used;
+            let count = available.min(remaining.len());
+            self.buffer.as_mut_slice()[self.used..self.used + count]
+                .copy_from_slice(&remaining[..count]);
+            self.used += count;
+            self.size = self
+                .size
+                .checked_add(count as u64)
+                .ok_or_else(|| anyhow!("local direct I/O size overflow"))?;
+            written += count;
+            remaining = &remaining[count..];
+            if self.used == self.buffer.len {
+                if let Err(error) = self.flush_block(self.buffer.len) {
+                    return Err(error.context(format!("after writing {written} bytes")));
+                }
+                self.used = 0;
+            }
+        }
+        Ok(written)
+    }
+
+    fn close_writer(&mut self) -> Result<()> {
+        if self.error.is_some() {
+            return Err(self.previous_error());
+        }
+        if self.closed {
+            return Err(anyhow!(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "writer closed"
+            )));
+        }
+        if self.used > 0 {
+            let padded = self.used.div_ceil(DIRECT_IO_BLOCK_SIZE) * DIRECT_IO_BLOCK_SIZE;
+            self.buffer.as_mut_slice()[self.used..padded].fill(0);
+            self.flush_block(padded)?;
+        }
+        if let Err(error) = self
+            .file
+            .as_ref()
+            .expect("open direct I/O file")
+            .set_len(self.size)
+        {
+            return Err(self.fail_and_close(error));
+        }
+        let close_result = close_file(self.file.take().expect("open direct I/O file"));
+        self.buffer.storage.clear();
+        self.closed = true;
+        if let Err(error) = close_result {
+            let message = error.to_string();
+            self.error = Some(message.clone());
+            return Err(anyhow!(message));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_file_for_test(&mut self, file: File) {
+        if let Some(old) = self.file.replace(file) {
+            let _ = close_file(old);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_open_file_for_test(&self) -> bool {
+        self.file.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_error_for_test(&self) -> bool {
+        self.error.is_some()
+    }
+}
+
+impl ObjectWriter for LocalDirectWriter {
+    fn write(&mut self, _ctx: &Context, data: &[u8]) -> Result<usize> {
+        self.write_data(data)
+    }
+
+    fn close(&mut self, _ctx: &Context) -> Result<()> {
+        self.close_writer()
+    }
+}
+
+impl objectio_api::Writer for LocalDirectWriter {
+    fn write(&mut self, context: &objectio_api::Context, data: &[u8]) -> io::Result<usize> {
+        context.check()?;
+        self.write_data(data).map_err(io::Error::other)
+    }
+
+    fn close(&mut self, context: &objectio_api::Context) -> io::Result<()> {
+        context.check()?;
+        self.close_writer().map_err(io::Error::other)
+    }
+}
+
+fn direct_buffer_size(part_size: i64) -> Result<usize> {
+    let maximum =
+        isize::MAX as i128 - DIRECT_IO_ALIGNMENT as i128 - (DIRECT_IO_BLOCK_SIZE - 1) as i128;
+    if part_size > 0 && i128::from(part_size) > maximum {
+        return Err(anyhow!("local direct I/O part size is too large"));
+    }
+    let requested = if part_size > 0 {
+        usize::try_from(part_size)
+            .map_err(|_| anyhow!("local direct I/O part size is too large"))?
+    } else {
+        DEFAULT_DIRECT_IO_BUFFER_SIZE
+    };
+    requested
+        .checked_add(DIRECT_IO_BLOCK_SIZE - 1)
+        .map(|size| size / DIRECT_IO_BLOCK_SIZE * DIRECT_IO_BLOCK_SIZE)
+        .and_then(|size| size.checked_add(DIRECT_IO_ALIGNMENT).map(|_| size))
+        .ok_or_else(|| anyhow!("local direct I/O part size is too large"))
+}
+
+fn open_local_direct(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    if let Some(open) = DIRECT_OPEN_OVERRIDE.with(|slot| *slot.borrow()) {
+        return open(path);
+    }
+    open_local_direct_impl(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_local_direct_impl(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o666)
+        .custom_flags(libc::O_DIRECT);
+    options.open(path)
+}
+
+#[cfg(target_os = "macos")]
+fn open_local_direct_impl(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    let file = options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o666)
+        .open(path)?;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_local_direct_impl(path: &Path) -> io::Result<File> {
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+    options.open(path)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
+fn open_local_direct_impl(_path: &Path) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "direct I/O is unsupported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn close_file(file: File) -> io::Result<()> {
+    let descriptor = file.into_raw_fd();
+    if unsafe { libc::close(descriptor) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn close_file(file: File) -> io::Result<()> {
+    drop(file);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn new_local_direct_writer_for_test(
+    path: &Path,
+    part_size: i64,
+) -> Result<LocalDirectWriter> {
+    let buffer_size = direct_buffer_size(part_size)?;
+    LocalDirectWriter::new(open_local_direct_impl(path)?, buffer_size)
 }
 
 /// 路径是否存在；NotFound 视为 false，其它错误上抛。

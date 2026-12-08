@@ -17,7 +17,7 @@
 - `TombstoneSize: i64 = -1`：`WalkDir` 可用的已删除对象尺寸哨兵值，是 `WalkOption::include_tombstone` 契约的一部分。
 - `Context`：内部是 `Arc<AtomicBool>`。`background` 创建未取消实例，`from_cancellation_flag` 复用上游标志，`cancel`/`is_cancelled` 分别以 Release/Acquire 语义写读，`check_cancelled` 转为 `context canceled` 错误，`wait_timeout` 每次最多睡眠 10 ms 后重查。
 - `WalkOption`：携带 `sub_dir`、`obj_prefix`、`skip_sub_dir`、`include_tombstone` 和 `start_after`，控制遍历范围、递归、墓碑与起始键。
-- `ReaderOption`：`start_offset` 为包含起点，`end_offset` 为不包含终点；二者都可为 `None`。`WriterOption` 目前是无字段兼容占位类型。
+- `ReaderOption`：`start_offset` 为包含起点，`end_offset` 为不包含终点；二者都可为 `None`。`WriterOption` 保存上传并发、part 大小和本地直接 I/O 标志，默认均为零/关闭。
 - `CopySpec { from, to }`：跨存储复制的源键与目标键。
 - `ObjectReader: Read + Seek + Send`：在标准读/定位能力外要求 `close` 和 `get_file_size`。`ObjectWriter: Send` 以 `write(ctx, data)` 分块接收数据，并以 `close(ctx)` 完成提交。
 - `Storage`：核心 trait，继承 `Any + Send + Sync`；`as_any` 支持后端类型下转。`DeleteFiles` 默认按输入顺序调用 `DeleteFile` 并在首个错误停止；`CopyFrom` 默认报“不支持”；`is_strong_consistent` 默认为 `false`。
@@ -46,7 +46,7 @@ URL 构造主流程如下：
 
 `StorageRef` 使后端对象可被多个流程共享；具体后端必须自行满足 `Send + Sync` 并保护内部可变数据。本 trait 没有统一锁、缓存或事务状态。`WalkOption`、`ReaderOption`、`CopySpec`、`Options` 和 HTTP 配置都是调用期值；`New` 不保存 options 本身，是否复制其内容由具体构造器或外部工厂决定。
 
-`WriterOption` 当前没有状态；`HttpClient` 也只是配置描述，并未在此文件中建立套接字或运行连接池。
+`WriterOption` 是传给后端的值配置；本地后端消费 `PartSize`/`DirectIO`，云后端可消费 multipart 参数或忽略不适用字段。`HttpClient` 也只是配置描述，并未在此文件中建立套接字或运行连接池。
 
 ## 依赖与调用关系
 
@@ -90,6 +90,7 @@ reader/writer 是显式关闭资源：`ObjectWriter::close(ctx)` 是提交边界
 
 - Go `New` 直接分派 S3/KS3/OSS/GCS/Azure 的生产构造器，并对 protobuf oneof 中的 nil 配置返回 `ErrStorageInvalidConfig`。Rust 的自有 `StorageBackend` 枚举不需要相同 nil 检查，但云后端统一依赖 `external_factory`；当前未发现仓库内注入点。
 - Go 使用标准 `context.Context`；Rust 使用只表达共享取消位的轻量 `Context`，没有 deadline、value 或取消原因。
+- Rust 迁移期旧接口的 `WriterOption` 复制 `storeapi::WriterOption` 的三个字段，使 dumpling 适配层不会在进入 `StorageRef` 时丢失 DirectIO；非本地后端继续按各自实现选择字段。
 - Go 的 `http.Client` 和 `http.Transport` 是可执行网络类型，`CloneDefaultHTTPTransport` 实际 clone 当前默认 transport 并返回类型断言结果。Rust 类型只保留所需配置字段，clone 辅助的 bool 固定为 `true`。
 - Go `ReadDataInRange` 用 `start + int64(len(p))` 后的回绕判断溢出；Rust 同时使用 `i64::try_from` 和 `checked_add`。Go 用 logger 记录 reader close 错误，Rust 写入 stderr；两者都不覆盖原读结果。
 - Go 通过包装的 `berrors` 保留结构化错误身份；Rust 使用 `anyhow` 文本与错误链，上游不应假设两者可做同样的错误身份匹配。

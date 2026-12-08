@@ -114,13 +114,15 @@ pub trait Uploader {
     fn CompleteUpload(&mut self, ctx: &Context) -> Result<()>;
 }
 
-/// 创建对象 writer 时的并发数和分片大小配置。
+/// 创建对象 writer 时的并发数、分片大小与本地直接 I/O 配置。
 #[derive(Clone, Debug, Default)]
 pub struct WriterOption {
     /// 分片上传并发数。
     pub Concurrency: i32,
     /// 单个分片字节大小。
     pub PartSize: i64,
+    /// 本地流式写绕过操作系统页缓存；其他后端忽略该字段。
+    pub DirectIO: bool,
 }
 
 /// 打开对象 reader 时的范围和预取配置。

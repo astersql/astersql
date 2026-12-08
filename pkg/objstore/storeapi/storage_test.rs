@@ -17,6 +17,24 @@
 
 use crate::{GetHTTPRange, NewPrefix};
 
+/// WriterOption 的直接 I/O 标志默认关闭，并可与 multipart 参数组合。
+#[test]
+fn test_writer_option_commit_34195a9() {
+    let default = crate::WriterOption::default();
+    assert_eq!(default.Concurrency, 0);
+    assert_eq!(default.PartSize, 0);
+    assert!(!default.DirectIO);
+
+    let direct = crate::WriterOption {
+        Concurrency: 4,
+        PartSize: 5 * 1024 * 1024,
+        DirectIO: true,
+    };
+    assert_eq!(direct.Concurrency, 4);
+    assert_eq!(direct.PartSize, 5 * 1024 * 1024);
+    assert!(direct.DirectIO);
+}
+
 /// 校验空前缀、多斜杠输入规范化，以及 JoinStr / ObjectKey 拼接。
 #[test]
 fn test_prefix() {

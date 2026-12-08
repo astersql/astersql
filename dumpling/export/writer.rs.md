@@ -86,7 +86,7 @@
 - `writeMetaToFile → metaData、getSpecialComments、MetaIR::MetaSQL、LazyStringWriter`。
 - `NextName → IndexStr → OutputTemplate::Execute`。
 
-格式实现位于 [`writer_util.rs`](writer_util.rs)：`writeSQLFile`、`writeCSVFile` 和 `writeParquetFile` 借用批量读取游标，`LazyStringWriter` 在首次 `Write` 时才调用 `Storage::CreateWithOptions`。SQL 和 CSV 数据文件设置 `WriterOption { Concurrency: 4, PartSize: 5 MiB }`；Parquet 与 metadata 不设置该选项。
+格式实现位于 [`writer_util.rs`](writer_util.rs)：`writeSQLFile`、`writeCSVFile` 和 `writeParquetFile` 借用批量读取游标，`LazyStringWriter` 在首次 `Write` 时才调用 `Storage::CreateWithOptions`。所有表数据格式都设置 `DirectIO=true`；SQL/CSV 另外设置 `Concurrency=4`、`PartSize=5 MiB`，Parquet 保持 multipart 字段默认值。metadata 不设置该选项。
 
 ## 错误处理与边界
 
@@ -103,7 +103,7 @@
 
 [`dump.rs`](dump.rs) 通过共享接收器驱动多个 Writer。每次尝试启动一个读取线程，写出端在当前线程消费游标。退出时先取消尝试并等待读取线程结束，再关闭源 IR。重试会重新生成文件名并启动源端。SQL Writer 在取得替代连接后关闭旧连接，KV 来源通过新的 `StartWithoutConn` 重开扫描。
 
-`LazyStringWriter` 只在第一次写字节时打开对象，`Close` 通过 `Option::take` 保证底层 writer 最多关闭一次。SQL/CSV 的 multipart 参数是资源/性能契约：并发度 4、part size 5 MiB。这里的“并发度”属于对象存储单文件上传选项，不代表多个 `TaskEnum` 并行执行。
+`LazyStringWriter` 只在第一次写字节时打开对象，`Close` 通过 `Option::take` 保证底层 writer 最多关闭一次。所有数据文件请求本地直接 I/O；云后端忽略该标志。SQL/CSV 的 multipart 参数仍是资源/性能契约：并发度 4、part size 5 MiB。这里的“并发度”属于对象存储单文件上传选项，不代表多个 `TaskEnum` 并行执行。
 
 ## 与 Go 版本的对应关系
 

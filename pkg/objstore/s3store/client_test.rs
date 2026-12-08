@@ -158,6 +158,7 @@ fn TestDynamicRequestResponseLogging() {
                     Some(&storeapi::WriterOption {
                         PartSize: PAYLOAD.len() as i64,
                         Concurrency: 1,
+                        ..Default::default()
                     }),
                 )
                 .unwrap();

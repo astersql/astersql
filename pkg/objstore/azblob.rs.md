@@ -41,7 +41,7 @@
 
 `Open` 先 `head` 获得总长度，再按 `ReaderOption` 构建半开区间 `[start,end)`。`ObjectStoreReader` 首次读取或 seek 改变位置后才调用 `get_range`；读取量受配置的 `end` 限制。`SeekFrom::End` 以完整对象总长为基准，而不是范围尾；若 seek 到范围尾之外、但仍在对象内，后续读取仍受原范围尾限制。
 
-`Create` 根据 `WriterOption::PartSize` 选择块大小（非正数回退 64 MiB），把 `Concurrency` 钳制为至少 1，再由 `objectio::new_uploader_writer` 缓冲分块。`AzureBlockUploader::write` 惰性初始化 multipart upload；同步模式直接等待 `put_part`，并发模式先在任务数达到上限时 join 一个，再把拥有独立字节副本的 part future 放入 `JoinSet`。`close` 等待所有 stage，若任一失败则不 commit；否则检查关闭 context 并调用 `complete`。
+`Create` 根据 `WriterOption::PartSize` 选择块大小（非正数回退 64 MiB），把 `Concurrency` 钳制为至少 1，再由 `objectio::new_uploader_writer` 缓冲分块。`DirectIO` 只适用于本地文件，Azure 明确忽略。`AzureBlockUploader::write` 惰性初始化 multipart upload；同步模式直接等待 `put_part`，并发模式先在任务数达到上限时 join 一个，再把拥有独立字节副本的 part future 放入 `JoinSet`。`close` 等待所有 stage，若任一失败则不 commit；否则检查关闭 context 并调用 `complete`。
 
 ## 数据与状态
 

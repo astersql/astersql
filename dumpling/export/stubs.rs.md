@@ -10,13 +10,13 @@ export crate 的历史 SQL、MySQL、存储、HTTP、指标及 PD 替身集合�
 
 ## 主要符号
 
-`ServerTypeDumpService` 标识服务来源。服务模式的存储适配器接通对象存储工厂和 Dumpling 同步 writer 接口，并在最后一个所有者释放后关闭存储句柄。
+`ServerTypeDumpService` 标识服务来源。服务模式的存储适配器接通对象存储工厂和 Dumpling 同步 writer 接口，把 `Concurrency`、`PartSize`、`DirectIO` 完整转换到迁移期旧存储选项，并在最后一个所有者释放后关闭存储句柄。
 
 MysqlConfig 保存连接参数，TLS 与 AllowFallbackToPlaintext 承载 MySQL TLS 策略；DB、Conn、Rows 与 PDClient 提供现有内存行为。
 
 ## 执行流程
 
-Config::GetDriverConfig 创建 MysqlConfig；现有 openDB 忽略配置返回 DB::new。真实 TLS 升级入口在 config.rs 的 MysqlTLSConfig::connect。
+Config::GetDriverConfig 创建 MysqlConfig；现有 openDB 忽略配置返回 DB::new。真实 TLS 升级入口在 config.rs 的 MysqlTLSConfig::connect。`DumpServiceStorage::CreateWithOptions` 将 dumpling 的 storeapi 写选项逐字段转给底层 `StorageRef::Create`，因此本地 DirectIO 与 multipart 参数不会在适配层丢失。
 
 `Conn::exec_before` 为自动一致性探测接收父取消状态和独立期限。独立测试通过 SQL 文本登记一次响应延迟，并从同一连接的执行日志核对探测和清理顺序。
 

@@ -198,6 +198,7 @@ fn create_and_open_calls_preserve_distinct_options() {
         Some(&WriterOption {
             Concurrency: 2,
             PartSize: 8,
+            ..Default::default()
         }),
     )
     .unwrap();
@@ -208,6 +209,7 @@ fn create_and_open_calls_preserve_distinct_options() {
         Some(&WriterOption {
             Concurrency: 4,
             PartSize: 16,
+            ..Default::default()
         }),
     )
     .unwrap();

@@ -18,7 +18,7 @@ Handler 负责把冲突 KV 还原为逻辑行并重编码；本收集器作为 `
 
 - `MaxConflictRowFileSize: AtomicI64`：单个冲突行文件的轮转阈值，默认 8 GiB。它在写入一行之前检查当前文件已有大小，因此允许最后一行使文件略超阈值，下一行才触发轮转。
 - `maxTotalConflictRowFileSize: AtomicI64`：所有共享同一计数器的 collector 的总记录阈值，默认 1 GiB；仅通过测试辅助函数调整。
-- `minUploadPartSize`：对象存储 writer 的 part 大小，5 MiB；`switchFile` 同时固定上传并发为 20。
+- `minUploadPartSize`：对象存储 writer 的 part 大小，5 MiB；`switchFile` 同时固定上传并发为 20，并通过默认字段保持 `DirectIO=false`，不改变冲突记录文件的既有后端策略。
 - `CollectResult`：公开汇总结构，包含 `RowCount`、`TotalFileSize`、`RowRecordingCapped`、`Checksum`、`Filenames`。`NewCollectResult` 用集群 keyspace 初始化 checksum；`Merge` 对可选结果做累加、布尔或、checksum 相加和文件名追加。
 - `ConflictCollector`：保存对象存储、文件前缀、可暂时取出的 Handler、当前结果、本地 `BoundedKeySet`、跨 worker 的原子文件大小计数、文件序号、当前文件大小、可选 writer 和停止记录标记。
 - `NewCollector(...) -> ConflictCollector`：公开构造入口。`kv_group == DataKVGroup` 时创建 `DataKVHandler`；否则创建带 `LazyRefreshedSnapshot` 和 `KeyFilter(global_set, local_set)` 的 `IndexKVHandler`。未传共享文件计数器时会分配一个从零开始的独立计数器。

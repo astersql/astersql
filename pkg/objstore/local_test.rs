@@ -24,6 +24,218 @@ use objstore::local::NewLocalStorage;
 use objstore::storage::{Context, ReaderOption, Storage, WalkOption};
 
 #[test]
+fn TestLocalDirectIO() {
+    use objstore::compress::with_compression;
+    use objstore::objectio::{CompressType, compressedio::DecompressConfig};
+    use storeapi::{Storage as ApiStorage, WriterOption as ApiWriterOption};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = NewLocalStorage(dir.path()).unwrap();
+    let context = storeapi::Context::default();
+    for part_size in [0, 1, 4097, 16384] {
+        for size in [0, 1, 4095, 4096, 4097, 65537] {
+            for chunk_size in [1, 3000, 65537] {
+                let name = format!("direct/part{part_size}-size{size}-chunk{chunk_size}");
+                let mut writer = ApiStorage::Create(
+                    &store,
+                    &context,
+                    &name,
+                    Some(&ApiWriterOption {
+                        PartSize: part_size,
+                        DirectIO: true,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                let mut data = (0..size)
+                    .map(|index| (index % 251 + 1) as u8)
+                    .collect::<Vec<_>>();
+                let expected = data.clone();
+                for offset in (0..data.len()).step_by(chunk_size) {
+                    let end = (offset + chunk_size).min(data.len());
+                    let written = writer.write(&context, &data[offset..end]).unwrap();
+                    assert_eq!(written, end - offset);
+                    data[offset..end].fill(0);
+                }
+                writer.close(&context).unwrap();
+                assert_eq!(
+                    ApiStorage::ReadFile(&store, &context, &name).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    for compress_type in [CompressType::Gzip, CompressType::Snappy, CompressType::Zstd] {
+        let dir = tempfile::tempdir().unwrap();
+        let compressed = with_compression(
+            NewLocalStorage(dir.path()).unwrap(),
+            compress_type,
+            DecompressConfig::default(),
+        );
+        let mut writer = ApiStorage::Create(
+            &compressed,
+            &context,
+            "compressed",
+            Some(&ApiWriterOption {
+                PartSize: 4097,
+                DirectIO: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let data = b"direct I/O with compression\n".repeat(10_000);
+        assert_eq!(writer.write(&context, &data).unwrap(), data.len());
+        writer.close(&context).unwrap();
+        assert_eq!(
+            ApiStorage::ReadFile(&compressed, &context, "compressed").unwrap(),
+            data
+        );
+    }
+}
+
+#[test]
+fn TestLocalDirectIOFallback() {
+    use objstore::local::override_direct_open_for_test;
+    use storeapi::{Storage as ApiStorage, WriterOption as ApiWriterOption};
+
+    fn unsupported(_path: &std::path::Path) -> std::io::Result<fs::File> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "simulated direct I/O failure",
+        ))
+    }
+
+    let _override = override_direct_open_for_test(unsupported);
+    let dir = tempfile::tempdir().unwrap();
+    let store = NewLocalStorage(dir.path()).unwrap();
+    let context = storeapi::Context::default();
+    let secret = "secret-access-key=do-not-log";
+    let name = format!("nested/{secret}");
+    ApiStorage::WriteFile(&store, &context, &name, b"old data").unwrap();
+    let mut writer = ApiStorage::Create(
+        &store,
+        &context,
+        &name,
+        Some(&ApiWriterOption {
+            PartSize: 4097,
+            DirectIO: true,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let data = b"buffered fallback\n".repeat(1_000);
+    for chunk in data.chunks(3_000) {
+        assert_eq!(writer.write(&context, chunk).unwrap(), chunk.len());
+    }
+    writer.close(&context).unwrap();
+    assert_eq!(ApiStorage::ReadFile(&store, &context, &name).unwrap(), data);
+
+    fs::create_dir(dir.path().join("directory")).unwrap();
+    assert!(
+        ApiStorage::Create(
+            &store,
+            &context,
+            "directory",
+            Some(&ApiWriterOption {
+                DirectIO: true,
+                ..Default::default()
+            }),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn TestLocalDirectIOErrors() {
+    use objstore::local::new_local_direct_writer_for_test;
+    use objstore::objectio::{CompressType, Context as ApiContext, Writer as ApiWriter};
+    use storeapi::{Storage as ApiStorage, WriterOption as ApiWriterOption};
+
+    let dir = tempfile::tempdir().unwrap();
+    let filename = dir.path().join("data");
+    for stage in ["write", "close", "truncate", "buffered-close"] {
+        let Ok(mut writer) = new_local_direct_writer_for_test(&filename, 4096) else {
+            // Filesystems without direct-I/O support are covered by the fallback test.
+            break;
+        };
+        writer.replace_file_for_test(fs::File::open(&filename).unwrap());
+        if stage == "buffered-close" {
+            let mut buffered = objstore::objectio::new_buffered_writer(
+                Box::new(writer),
+                4096,
+                CompressType::NoCompression,
+                None,
+            );
+            let write_result = buffered.write(&ApiContext::default(), &vec![0; 4096]);
+            if write_result.is_ok() {
+                assert!(buffered.close(&ApiContext::default()).is_err());
+            } else {
+                assert!(write_result.is_err());
+            }
+            continue;
+        }
+
+        match stage {
+            "write" => {
+                let error = objstore::storage::ObjectWriter::write(
+                    &mut writer,
+                    &Context::background(),
+                    &vec![0; 4097],
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("after writing 4096 bytes"));
+            }
+            "close" => {
+                objstore::storage::ObjectWriter::write(
+                    &mut writer,
+                    &Context::background(),
+                    b"tail",
+                )
+                .unwrap();
+                assert!(
+                    objstore::storage::ObjectWriter::close(&mut writer, &Context::background())
+                        .is_err()
+                );
+            }
+            "truncate" => assert!(
+                objstore::storage::ObjectWriter::close(&mut writer, &Context::background())
+                    .is_err()
+            ),
+            _ => unreachable!(),
+        }
+        assert!(!writer.has_open_file_for_test());
+        assert!(writer.has_error_for_test());
+        assert!(
+            objstore::storage::ObjectWriter::close(&mut writer, &Context::background()).is_err()
+        );
+        assert!(
+            objstore::storage::ObjectWriter::write(&mut writer, &Context::background(), b"retry")
+                .is_err()
+        );
+    }
+
+    assert!(new_local_direct_writer_for_test(&filename, i64::MAX).is_err());
+    assert!(new_local_direct_writer_for_test(&filename.join("missing"), 4096).is_err());
+
+    let store = NewLocalStorage(dir.path()).unwrap();
+    let context = storeapi::Context::default();
+    assert!(
+        ApiStorage::Create(
+            &store,
+            &context,
+            "huge",
+            Some(&ApiWriterOption {
+                PartSize: i64::MAX,
+                DirectIO: true,
+                ..Default::default()
+            }),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn local_storage_storeapi_bridge_streams_and_observes_cancellation() {
     use storeapi::{
         Context as ApiContext, ReaderOption as ApiReaderOption, Storage as ApiStorage,
@@ -413,6 +625,7 @@ fn local_writer_honors_part_size_buffer() {
         Some(&ApiWriterOption {
             PartSize: 16384,
             Concurrency: 1,
+            ..Default::default()
         }),
     )
     .unwrap();

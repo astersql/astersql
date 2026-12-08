@@ -974,7 +974,11 @@ impl Storage for DumpServiceStorage {
         name: &str,
         option: Option<&astersql_objstore_storeapi::WriterOption>,
     ) -> Result<Box<dyn ObjectWriter>> {
-        let option = option.map(|_| astersql_objstore::storage::WriterOption);
+        let option = option.map(|option| astersql_objstore::storage::WriterOption {
+            Concurrency: option.Concurrency,
+            PartSize: option.PartSize,
+            DirectIO: option.DirectIO,
+        });
         let writer = self
             .0
             .Create(&Default::default(), name, option.as_ref())

@@ -607,6 +607,7 @@ fn create_supports_sync_and_concurrent_upload_paths() {
     let option = storeapi::WriterOption {
         Concurrency: 2,
         PartSize: 2,
+        ..Default::default()
     };
     let mut async_writer = store.Create(ctx.clone(), "async", Some(&option)).unwrap();
     async_writer.write(&ctx, b"defg").unwrap();

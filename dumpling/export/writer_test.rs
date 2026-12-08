@@ -266,7 +266,7 @@ fn csv_file_size_rotation_preserves_all_rows() {
 }
 
 #[test]
-fn data_files_forward_multipart_options_to_lazy_create() {
+fn TestWriteTableDataDirectIO() {
     struct RecordingStore {
         inner: MemStorage,
         options: std::sync::Mutex<Vec<Option<astersql_objstore_storeapi::WriterOption>>>,
@@ -293,7 +293,11 @@ fn data_files_forward_multipart_options_to_lazy_create() {
             self.inner.FilePath()
         }
     }
-    for format in [FileFormatCSVString, FileFormatSQLTextString] {
+    for format in [
+        FileFormatCSVString,
+        FileFormatSQLTextString,
+        FileFormatParquetString,
+    ] {
         let mut conf = default_config_for_test();
         conf.FileType = format.into();
         conf.NoHeader = true;
@@ -315,7 +319,13 @@ fn data_files_forward_multipart_options_to_lazy_create() {
         let options = store.options.lock().unwrap();
         assert_eq!(options.len(), 1);
         let opt = options[0].as_ref().unwrap();
-        assert_eq!(opt.Concurrency, 4);
-        assert_eq!(opt.PartSize, 5 * 1024 * 1024);
+        assert!(opt.DirectIO);
+        if format != FileFormatParquetString {
+            assert_eq!(opt.Concurrency, 4);
+            assert_eq!(opt.PartSize, 5 * 1024 * 1024);
+        } else {
+            assert_eq!(opt.Concurrency, 0);
+            assert_eq!(opt.PartSize, 0);
+        }
     }
 }

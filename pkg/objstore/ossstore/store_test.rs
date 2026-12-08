@@ -343,6 +343,7 @@ fn test_store() {
             Some(&storeapi::WriterOption {
                 PartSize: 5 * 1024 * 1024,
                 Concurrency: 20,
+                ..Default::default()
             }),
         )
         .unwrap();

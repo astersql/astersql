@@ -39,7 +39,7 @@
 4. 普通对象操作先调用 `Context::check`，再用 `object_path` 定位对象。`WriteFile` 通过 `put_with_context` 写完整内容；`ReadFile` 通过 `get` 读完整内容；`FileExists` 把 not-found 转成 `false`；`DeleteFile` 请求忽略不存在错误。
 5. `Open` 先 `head` 获得总长度，再把 `ReaderOption` 解释为 `[start, min(end,total))`，创建支持 seek 的 `ObjectStoreReader`。启用 recorder 时，`Open` 的属性请求先计一个零字节读请求，随后各个新 range 的首次 `read` 再计请求和字节。
 6. `WalkDir` 组合 `config.prefix`、`WalkOption.SubDir` 和 `ObjPrefix`，列出对象后按完整 location 排序；它移除存储前缀，把相对名和大小交给回调，并在本地再次过滤 `name <= StartAfter` 的项。
-7. `Create` 在 `WriterOption.Concurrency > 1` 时选择 multipart：分片大小至少为 `GCS_MINIMUM_CHUNK_SIZE`，底层是 [`gcs_extra.rs`](./gcs_extra.rs) 的 `GCSWriter`，外层再加无压缩缓冲；其他情况使用单对象 `ObjectStoreWriter`。两条路径都会应用 `put_attributes`，启用 recorder 时还会再包一层 `RecordingWriter`。
+7. `Create` 在 `WriterOption.Concurrency > 1` 时选择 multipart：分片大小至少为 `GCS_MINIMUM_CHUNK_SIZE`，底层是 [`gcs_extra.rs`](./gcs_extra.rs) 的 `GCSWriter`，外层再加无压缩缓冲；其他情况使用单对象 `ObjectStoreWriter`。`DirectIO` 只适用于本地文件，GCS 两条路径都忽略；两条路径都会应用 `put_attributes`，启用 recorder 时还会再包一层 `RecordingWriter`。
 8. `Rename` 严格按 `ReadFile -> WriteFile -> DeleteFile` 顺序执行，因此不是原子 rename；前两步产生的流量会进入 recorder，目标写入也会重新应用当前 storage class。任一步失败即停止，可能同时保留源对象和已写目标对象。
 9. `PresignFile` 检查 context 后调用构造时安装的 signer。通过 `with_store` 构造的实例没有 signer，会返回 `GCS signer is unavailable`。
 

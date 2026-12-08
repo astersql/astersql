@@ -274,15 +274,18 @@ impl Writer {
     ) -> Result<()> {
         while iter.HasNext() {
             let mut lazy = LazyStringWriter::new(self.ext_storage.clone(), file_name);
+            let mut option = astersql_objstore_storeapi::WriterOption {
+                DirectIO: true,
+                ..Default::default()
+            };
             if matches!(
                 self.file_fmt,
                 FileFormat::FileFormatSQLText | FileFormat::FileFormatCSV
             ) {
-                lazy.option = Some(astersql_objstore_storeapi::WriterOption {
-                    Concurrency: uploadConcurrency,
-                    PartSize: uploadPartSize,
-                });
+                option.Concurrency = uploadConcurrency;
+                option.PartSize = uploadPartSize;
             }
+            lazy.option = Some(option);
             let stats = self.metrics.as_ref();
             let result = match self.file_fmt {
                 FileFormat::FileFormatSQLText => {

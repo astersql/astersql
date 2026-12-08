@@ -33,7 +33,8 @@
   `IncludeTombstone`、`StartAfter` 控制列举范围和分页。字段是请求提示，实际
   支持程度由后端决定；例如注释明确 `SkipSubDir` 当前只对本地存储有效。
 - `ReaderOption`：`StartOffset` 为包含端、`EndOffset` 为排除端；正数
-  `PrefetchSize` 请求预取 reader。`WriterOption` 提供并发数与分片大小。
+  `PrefetchSize` 请求预取 reader。`WriterOption` 提供并发数、分片大小与
+  `DirectIO`；该标志只要求本地流式写绕过页缓存，其他后端忽略。
 - `Options`：后端构造的公共配置，包含凭据传播标志、无凭据标志、Smithy HTTP
   客户端、权限列表、可注入 S3 `Retryer`、对象锁检查开关和共享
   `AccessStats`。
@@ -177,6 +178,8 @@ RustCodeGraph 的文件索引报告本文件有 70 个符号并被 10 个已索�
   通过 `Send + Sync` 和 `Arc<dyn Storage>` 显式表达。
 - Go `errors.New` 哨兵在 Rust 中是实现 `Error` 的类型化零尺寸值，因此可经包装
   后用类型向下检查。
+- 来源提交 `34195a95cf0` 新增的 `WriterOption::DirectIO` 已保留；默认关闭，
+  可与 `Concurrency`/`PartSize` 同时设置，由本地后端执行并由压缩装饰器原样转发。
 
 Rust 还增加了 `Storage::AccessRequestSnapshot`、`StorageRef`、`Prefix::as_str`
 和独立 `ReadSeekCloser` 抽象；它们是 Rust 接线需要，并非 Go 文件中的同名公开

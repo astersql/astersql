@@ -30,7 +30,7 @@
 1. 调用者用 `with_compression` 选择透传或装饰存储，也可直接构造 `WithCompression` 以便后续取回 inner storage。
 2. `WriteFile` 在开启压缩时创建 `SharedBuffer`，通过 `objectio::compressedio::new_writer` 写入全部明文，显式 `close` 以完成压缩帧，然后把完整压缩结果一次交给底层 `WriteFile`。
 3. `ReadFile` 先从底层取回全部压缩字节，用 `new_decompress_reader` 包装 `Cursor<Vec<u8>>`，再 `read_to_end` 产生明文。
-4. `Create` 先创建底层 writer；开启压缩时将它交给 `objectio::new_buffered_writer`，该 writer 在 5 MiB 分块上压缩并上传，关闭时刷出尾块并关闭底层 writer。
+4. `Create` 把完整 `WriterOption` 原样传给底层（包括本地 `DirectIO`），再在开启压缩时将所得 writer 交给 `objectio::new_buffered_writer`；该 writer 在 5 MiB 分块上压缩并上传，关闭时刷出尾块并关闭底层 writer。
 5. `Open` 先获得底层 `objectio::Reader`，再调用 `intercept_decompress_reader`。解压器从 `SharedObjectReader` 读取，返回的 `CompressReader` 向调用者暴露解压字节，但当前位置查询反映的是底层压缩流的偏移。
 6. 限长读取中，`limit < 0` 立即失败，`limit == 0` 与普通拦截相同，`limit > 0` 则先以 `take(limit)` 截断底层字节，然后选择透传或解压。
 
@@ -63,6 +63,7 @@ Go 主链则明确有生产调用：`pkg/lightning/mydump/parser.go` 和 `reader
 - `new_limited_intercept_reader` 拒绝负数；若正数限制在一个压缩帧中间截断，解压读取应从 codec 获得截断/数据错误，本层不尝试补齐。
 - 包装后只允许 `SeekFrom::Current(0)`；任何实际移动都返回 `InvalidInput`。`file_size` 固定返回 `Unsupported`，因为本层既没有明文大小元数据，也不把压缩对象大小冒充为逻辑大小。
 - `Create` 只有在成功创建底层 writer 后才加包装；调用者必须调用 writer `close` 才能刷出压缩尾块并完成对象。
+- `DirectIO` 不在压缩层解释；它在底层本地 writer 创建时生效。压缩 writer 的块大小仍固定为 5 MiB，不能把它误认为覆盖本地直接 I/O 的 `PartSize` 对齐缓冲。
 
 ## 并发与资源生命周期
 

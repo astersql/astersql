@@ -967,6 +967,7 @@ fn test_multi_upload_error_not_overwritten() {
             Some(&storeapi::WriterOption {
                 Concurrency: 2,
                 PartSize: 1024,
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -995,6 +996,7 @@ fn test_ks3_create_honors_part_size() {
             Some(&storeapi::WriterOption {
                 Concurrency: 2,
                 PartSize: PART_SIZE as i64,
+                ..Default::default()
             }),
         )
         .unwrap();

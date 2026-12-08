@@ -28,7 +28,7 @@ GCS 后端的分片上传辅助层：将同步的 `objectio::Writer` 接口桥�
 
 ## 执行流程
 
-1. `GCSStorage::Create` 首先检查调用 context。当 `WriterOption::Concurrency > 1` 时，它把 `PartSize` 至少提升到 5 MiB，传入对象路径、并发度和 storage-class 属性创建 `GCSWriter`，再用 `objectio::new_buffered_writer` 按 part size 切块。并发度不大于 1 时使用非 multipart 的 `ObjectStoreWriter`。
+1. `GCSStorage::Create` 首先检查调用 context。当 `WriterOption::Concurrency > 1` 时，它把 `PartSize` 至少提升到 5 MiB，传入对象路径、并发度和 storage-class 属性创建 `GCSWriter`，再用 `objectio::new_buffered_writer` 按 part size 切块。并发度不大于 1 时使用非 multipart 的 `ObjectStoreWriter`；本地专用的 `DirectIO` 在两条 GCS 路径都不生效。
 2. `new_with_attributes` 同步创建两 worker 线程的 Tokio runtime，然后 `block_on(ObjectStore::put_multipart_opts)` 初始化 multipart session。初始化失败则不返回 writer。
 3. 外层 buffered writer 把每个完整块交给 `GCSWriter::write`。`write` 先拒绝已关闭 writer 或重放 `stage_error`，再检查本次调用 context，最后进入 `upload_part`。
 4. `upload_part` 检查 part 数与构造时 context，将输入复制为拥有所有权的 `Bytes`，并在专用 runtime 上阻塞等待 `put_part`。成功后才更新 `current_part` 和 `total_size`；失败则由 `write` 存入 `stage_error`。

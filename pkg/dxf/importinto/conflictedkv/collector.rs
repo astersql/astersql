@@ -205,6 +205,7 @@ impl ConflictCollector {
         let option = WriterOption {
             Concurrency: 20,
             PartSize: minUploadPartSize,
+            ..Default::default()
         };
         let writer = self
             .store

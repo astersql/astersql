@@ -113,9 +113,16 @@ pub struct ReaderOption {
     pub end_offset: Option<i64>,
 }
 
-/// 创建写入器时的选项占位（当前无额外字段，保留与 Go 对齐）。
+/// 创建写入器时的并发数、分片大小与本地直接 I/O 配置。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WriterOption;
+pub struct WriterOption {
+    /// 分片上传并发数。
+    pub Concurrency: i32,
+    /// 单个分片字节大小。
+    pub PartSize: i64,
+    /// 本地流式写绕过操作系统页缓存；其他后端忽略该字段。
+    pub DirectIO: bool,
+}
 
 /// 跨存储复制规格：源对象键与目标对象键。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
