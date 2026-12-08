@@ -45,13 +45,15 @@ pub trait PlanGenerator: Send + Sync {
     ///
     /// - `defaultSchema`：默认数据库（schema）名，用于解析未限定库名的表；
     /// - `sql`：原始 SQL 文本；
-    /// - `charset` / `collation`：连接使用的字符集与排序规则。
+    /// - `charset` / `collation`：连接使用的字符集与排序规则；
+    /// - `redactLog`：调用会话的 `tidb_redact_log` 值。
     fn Generate(
         &self,
         defaultSchema: &str,
         sql: &str,
         charset: &str,
         collation: &str,
+        redactLog: &str,
     ) -> Result<Vec<BindingPlanInfo>>;
 }
 
@@ -76,6 +78,7 @@ impl PlanGenerator for planGenerator {
         sql: &str,
         charset: &str,
         collation: &str,
+        redactLog: &str,
     ) -> Result<Vec<BindingPlanInfo>> {
         let plans = generatePlanWithSCtx(
             self.runtime.as_ref(),
@@ -83,6 +86,7 @@ impl PlanGenerator for planGenerator {
             sql,
             charset,
             collation,
+            redactLog,
         )?;
         Ok(plans
             .into_iter()
@@ -340,8 +344,9 @@ pub fn generatePlanWithSCtx(
     sql: &str,
     charset: &str,
     collation: &str,
+    redactLog: &str,
 ) -> Result<Vec<genedPlan>> {
-    let spec = runtime.generation_spec(defaultSchema, sql, charset, collation)?;
+    let spec = runtime.generation_spec(defaultSchema, sql, charset, collation, redactLog)?;
     breadthFirstPlanSearch(runtime, &spec)
 }
 

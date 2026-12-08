@@ -1944,6 +1944,7 @@ fn TestGlobalSystemVariableInitialValue() {
         ),
         (vardef::TiDBMemOOMAction, "CANCEL", vardef::OOMActionLog),
         (vardef::TiDBEnableAutoAnalyze, "ON", vardef::Off),
+        (vardef::TiDBRedactLog, vardef::On, vardef::Off),
         (vardef::TiDBRowFormatVersion, "1", "2"),
         (
             vardef::TiDBTxnAssertionLevel,
@@ -2889,6 +2890,14 @@ fn port_f95ec32c8c_sysvar_cache_values() {
     assert!(!session.contains_key("test_cache_global_var"));
     assert_eq!(global["test_cache_global_var"], "y");
     assert_eq!(global["test_cache_config_var"], "c");
+    assert_eq!(session[vardef::TiDBRedactLog], vardef::On);
+    assert_eq!(global[vardef::TiDBRedactLog], vardef::On);
+    for value in [vardef::Off, vardef::Marker] {
+        let mut redaction = HashMap::from([(vardef::TiDBRedactLog.to_owned(), value.to_owned())]);
+        let (session, global) = sysvar::SysVarCacheValues(&mut redaction);
+        assert_eq!(session[vardef::TiDBRedactLog], value);
+        assert_eq!(global[vardef::TiDBRedactLog], value);
+    }
     let saved = config::get_global_config();
     let mut starter = (*saved).clone();
     starter.deploy_mode = config::DeployMode::Starter;

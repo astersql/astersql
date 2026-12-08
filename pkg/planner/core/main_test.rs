@@ -159,6 +159,25 @@ fn planner_test_context_with_stats_state(
     enable_agg_pushdown: bool,
     configure: impl FnOnce(&mut variable_dependency::session::SessionVars),
 ) -> base::ContextRef {
+    planner_test_context_with_stats_state_and_redaction(
+        pending_items,
+        sync_failed,
+        stats_load_waiter,
+        enable_agg_pushdown,
+        None,
+        configure,
+    )
+}
+
+/// 构造测试上下文，并可覆盖仅用于固定计划断言的表达式脱敏模式。
+fn planner_test_context_with_stats_state_and_redaction(
+    pending_items: usize,
+    sync_failed: bool,
+    stats_load_waiter: Option<Arc<dyn base::StatsLoadWaiter>>,
+    enable_agg_pushdown: bool,
+    redact_log: Option<&str>,
+    configure: impl FnOnce(&mut variable_dependency::session::SessionVars),
+) -> base::ContextRef {
     logicalop::InstallPredicateSimplificationPassthrough();
     let mut session_vars = variable_dependency::session::SessionVars::default();
     session_vars.SetCurrentDB("test");
@@ -185,14 +204,15 @@ fn planner_test_context_with_stats_state(
     session_vars.IsolationReadEngines = HashSet::from([kv_dependency::StoreType::TiKV]);
     configure(&mut session_vars);
     let session_vars = Arc::new(session_vars);
-    let eval_ctx =
-        exprstatic_dependency::NewEvalContext(vec![exprstatic_dependency::WithOptionalProperty(
-            vec![Box::new(
-                expression_expropt_dependency::SessionVarsPropProvider::new(Arc::clone(
-                    &session_vars,
-                )),
-            )],
-        )]);
+    let mut eval_options = vec![exprstatic_dependency::WithOptionalProperty(vec![Box::new(
+        expression_expropt_dependency::SessionVarsPropProvider::new(Arc::clone(&session_vars)),
+    )])];
+    if let Some(redact_log) = redact_log {
+        eval_options.push(exprstatic_dependency::WithEnableRedactLog(
+            redact_log.to_owned(),
+        ));
+    }
+    let eval_ctx = exprstatic_dependency::NewEvalContext(eval_options);
     let expr_ctx = exprstatic_dependency::NewExprContext(vec![
         exprstatic_dependency::WithEvalCtx(Arc::new(eval_ctx)),
         exprstatic_dependency::WithColumnIDAllocator(Arc::new(
@@ -738,14 +758,21 @@ pub(crate) fn optimize_query_without_post_with_window_concurrency_for_test(
     sql: &str,
     window_concurrency: usize,
 ) -> Result<Box<dyn base::PhysicalPlan>, String> {
-    let context = planner_test_context_with_stats_state(0, false, None, false, |vars| {
-        vars.SetSystemVar(vardef_dependency::TiDBCostModelVersion, "1")
-            .unwrap();
-        // Go's MockContext leaves EnablePipelinedWindowExec at its zero value;
-        // it does not load the server's ON default for this planner fixture.
-        vars.SetSystemVar(vardef_dependency::TiDBEnablePipelinedWindowFunction, "0")
-            .unwrap();
-    });
+    let context = planner_test_context_with_stats_state_and_redaction(
+        0,
+        false,
+        None,
+        false,
+        Some(vardef_dependency::Off),
+        |vars| {
+            vars.SetSystemVar(vardef_dependency::TiDBCostModelVersion, "1")
+                .unwrap();
+            // Go's MockContext leaves EnablePipelinedWindowExec at its zero value;
+            // it does not load the server's ON default for this planner fixture.
+            vars.SetSystemVar(vardef_dependency::TiDBEnablePipelinedWindowFunction, "0")
+                .unwrap();
+        },
+    );
     let (_, opt_flag, built) =
         build_runtime_for_test_with_context(sql, context).map_err(|error| {
             error

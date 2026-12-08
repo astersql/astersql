@@ -54,7 +54,7 @@ fn parse_stmt(sql: &str) -> Box<dyn ast::Node> {
 #[test]
 fn test_redact_explain_modes_and_fixture_tables() {
     assert_eq!(TiDBRedactLog, "tidb_redact_log");
-    assert_eq!(DefTiDBRedactLog, Off);
+    assert_eq!(DefTiDBRedactLog, On);
     assert_eq!(Marker, "MARKER");
     assert_eq!(On, "ON");
 

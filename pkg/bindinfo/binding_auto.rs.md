@@ -18,7 +18,7 @@
 
 - `PlanExecInfo`：一次或多次执行的累计统计载体。`Plan` 保存文本计划；`ResultRows`、`ExecCount`、`ProcessedKeys`、`TotalTime` 是派生平均指标的原始量。`planExecInfo` 只是保留 Go 小写类型名的公开别名。
 - `PlanRuntime: Send + Sync`：运行时适配接口。`historical_bindings` 读取 SQL 或摘要对应的历史绑定；`plan_exec_info` 按计划摘要取统计；`execute_binding` 试跑绑定；`generation_spec` 和 `plan_under_state` 为 `planGenerator` 提供搜索空间与按状态产出计划的能力。
-- `ExploreContext`：携带 `CurrentDB`、`Charset`、`Collation`，这些值同时传给历史绑定查询和候选生成，避免未限定表名、解析字符集和排序规则脱离会话环境。
+- `ExploreContext`：携带 `CurrentDB`、`Charset`、`Collation` 和 `EnableRedactLog`；前四项同时传给候选生成，使未限定表名、解析字符集、排序规则和计划文本脱敏都沿用调用会话环境。
 - `BindingPlanInfo`：探索结果单元，持有共享的 `Arc<Binding>`、计划文本、五项执行派生指标及 `Recommend`/`Reason`。默认值表示“尚无统计、尚未推荐”，不是一次零成本执行。
 - `BindingPlanEvolution`：面向调用者的线程安全接口；核心方法 `ExplorePlansForSQL(&ExploreContext, &str, bool)` 返回完整候选列表，而不是只返回获胜者。
 - `bindingAuto`：crate 内默认实现，组合一个共享 `PlanRuntime`、一个 `PlanGenerator` 以及规则和 LLM 两个 `PlanPerfPredictor` trait 对象。
@@ -37,7 +37,7 @@
 
 1. 调用 `getBindingPlanInfo(CurrentDB, sqlOrDigest, Charset, Collation)`。输入先 `trim`；空输入立即返回 `BindError("SQL or digest is empty")`。运行时返回的每个 `Binding` 中，`StatusDeleted` 被丢弃。
 2. 对非删除绑定，只有 `PlanDigest` 非空时才调用 `getPlanExecInfo`。统计缺失或 `ExecCount <= 0` 时仍保留候选，但 `Plan` 和派生指标保持默认值；正执行次数才交给 `apply_exec_info`。
-3. 调用默认或注入的 `PlanGenerator::Generate` 生成新候选。默认实现进一步经同一 `PlanRuntime` 的 `generation_spec` 与 `plan_under_state` 枚举搜索状态，并把计划提示写入绑定 SQL；细节属于 `binding_plan_generation.rs`。
+3. 调用默认或注入的 `PlanGenerator::Generate` 生成新候选，并显式传入调用会话的 `EnableRedactLog`。默认实现把该值继续交给 `PlanRuntime::generation_spec`，避免计划生成使用借用会话自身的默认脱敏模式；随后经 `plan_under_state` 枚举搜索状态并把计划提示写入绑定 SQL。
 4. `analyze == true` 时，仅把“新生成候选”切片交给 `runToGetExecInfo`。历史候选不会被再次执行；其中新候选若已带 `ExecTimes > 0` 也会跳过。
 5. 将新候选追加在历史候选之后。这个稳定顺序决定同分时谁先获得推荐，同时可能被规则预测器自身的排序改变。
 6. 先调用规则预测器。`fillRecommendation` 在候选为空或最高分为 `0.0` 时返回 `false`，此时再调用 LLM 预测器；规则层产生非零最高分后不再调用 LLM。
@@ -93,6 +93,7 @@ Rust 标准库层面只直接依赖 `std::sync::Arc`。本文件引用的其余�
 - Go 直接持有 `DestroyableSessionPool`，在本文件中解析/规范化 SQL、读系统表、查询 statements stats、切换并恢复会话变量及执行绑定；Rust 把这些能力全部委托给 `PlanRuntime`。所以 Rust 的正确性取决于适配器是否复现 Go 的 SQL/digest 判别、默认库规范化、统计表选择和会话恢复。
 - Go 的 analyze 执行临时关闭 plan baselines，并用 defer 恢复当前库和开关；Rust 本文件没有可见的等价操作，它属于 `execute_binding` 实现必须承担的契约风险。
 - Go 在生产路径直接从会话收集耗时、扫描键和返回行；Rust 由运行时返回 `PlanExecInfo` 后统一换算。
+- Go 在借用池化会话生成候选前临时写入调用者的 `EnableRedactLog` 并在返回时恢复；Rust 通过 `ExploreContext → PlanGenerator → PlanRuntime::generation_spec` 显式传递同一模式，具体借用会话的写入与恢复仍由运行时适配器负责。
 - Go 用数组直接索引预测器输出，默认要求等长；Rust 对缺项更防御，但仍没有显式验证长度。
 
 ## 扩展指南

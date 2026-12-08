@@ -51,8 +51,31 @@ use std::sync::{Arc, Mutex};
 struct FixedGenerator(Vec<BindingPlanInfo>);
 
 impl PlanGenerator for FixedGenerator {
-    fn Generate(&self, _: &str, _: &str, _: &str, _: &str) -> Result<Vec<BindingPlanInfo>> {
+    fn Generate(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<BindingPlanInfo>> {
         Ok(self.0.clone())
+    }
+}
+
+struct RedactionRecordingGenerator(Arc<Mutex<Vec<String>>>);
+
+impl PlanGenerator for RedactionRecordingGenerator {
+    fn Generate(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        redact_log: &str,
+    ) -> Result<Vec<BindingPlanInfo>> {
+        self.0.lock().unwrap().push(redact_log.to_owned());
+        Ok(Vec::new())
     }
 }
 
@@ -91,7 +114,14 @@ impl PlanRuntime for RecordingRuntime {
         })
     }
 
-    fn generation_spec(&self, _: &str, _: &str, _: &str, _: &str) -> Result<GenerationSpec> {
+    fn generation_spec(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<GenerationSpec> {
         Err(BindError("unused generation_spec".to_owned()))
     }
 
@@ -109,6 +139,35 @@ fn candidate(sql: &str, digest: &str) -> BindingPlanInfo {
         }),
         ..BindingPlanInfo::default()
     }
+}
+
+#[test]
+fn test_explore_plans_forsql_commit_47dc121() {
+    let runtime = Arc::new(RecordingRuntime {
+        historical: Vec::new(),
+        executions: Mutex::new(Vec::new()),
+        historical_info: None,
+    });
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let evolution = bindingAuto {
+        runtime,
+        planGenerator: Box::new(RedactionRecordingGenerator(Arc::clone(&recorded))),
+        ruleBasedPredictor: Box::new(ZeroPredictor),
+        llmPredictor: Box::new(ZeroPredictor),
+    };
+
+    evolution
+        .ExplorePlansForSQL(
+            &ExploreContext {
+                EnableRedactLog: "MARKER".to_owned(),
+                ..ExploreContext::default()
+            },
+            "select 1",
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(*recorded.lock().unwrap(), vec!["MARKER"]);
 }
 
 #[test]

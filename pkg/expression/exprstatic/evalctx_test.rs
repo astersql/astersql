@@ -445,7 +445,7 @@ fn TestEvalCtxLoadSystemVars() {
             ),
             ("timestamp".to_owned(), "1234567890.123456".to_owned()),
             ("MAX_ALLOWED_PACKET".to_owned(), "524288".to_owned()),
-            ("TIDB_REDACT_LOG".to_owned(), "ON".to_owned()),
+            ("TIDB_REDACT_LOG".to_owned(), "MARKER".to_owned()),
             ("default_week_format".to_owned(), "5".to_owned()),
             ("div_precision_increment".to_owned(), "12".to_owned()),
         ]))
@@ -462,7 +462,7 @@ fn TestEvalCtxLoadSystemVars() {
     );
     assert_eq!(loaded.CurrentTime().unwrap().timezone(), Berlin);
     assert_eq!(loaded.GetMaxAllowedPacket(), 524288);
-    assert_eq!(loaded.GetTiDBRedactLog(), "ON");
+    assert_eq!(loaded.GetTiDBRedactLog(), "MARKER");
     assert_eq!(loaded.GetDefaultWeekFormatMode(), "5");
     assert_eq!(loaded.GetDivPrecisionIncrement(), 12);
     assert_eq!(loaded.CurrentDB(), defaults.CurrentDB());

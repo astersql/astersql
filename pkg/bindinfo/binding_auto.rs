@@ -73,6 +73,7 @@ pub trait PlanRuntime: Send + Sync {
         sql: &str,
         charset: &str,
         collation: &str,
+        redact_log: &str,
     ) -> Result<crate::GenerationSpec>;
     /// 在指定的搜索状态（一组优化器开关/提示取值）下生成候选执行计划。
     fn plan_under_state(
@@ -91,6 +92,8 @@ pub struct ExploreContext {
     pub Charset: String,
     /// 排序规则（collation），决定字符串比较与排序的规则。
     pub Collation: String,
+    /// 调用会话的 `tidb_redact_log` 值，生成计划文本时必须沿用。
+    pub EnableRedactLog: String,
 }
 
 /// 候选“绑定 + 计划”的汇总信息，聚合了执行统计与推荐结论，
@@ -174,6 +177,7 @@ impl BindingPlanEvolution for bindingAuto {
             sqlOrDigest,
             &stmtSCtx.Charset,
             &stmtSCtx.Collation,
+            &stmtSCtx.EnableRedactLog,
         )?;
         // analyze 模式：对缺少执行统计的候选实际执行一次，补齐指标。
         if analyze {

@@ -28,7 +28,7 @@ use crate::{
     CheckpointKeepStrategy, CompressionType, Config, ConfigError, DEFAULT_BLOCK_SIZE,
     DuplicateResolutionAlgorithm, Duration, FileRouteRule, KV_WRITE_BATCH_SIZE, NoSettings,
     PostOpLevel, SettingsProvider, TiDbSettings, get_default_filter, load_global_config,
-    new_config, parse_charset, toml_codec,
+    new_config, new_global_config, parse_charset, toml_codec,
 };
 
 #[derive(Clone)]
@@ -807,6 +807,52 @@ fn test_duplicate_resolution_algorithm() {
 #[test]
 /// 验证从 TOML 加载完整配置字段。
 fn test_load_config() {
+    assert!(new_global_config().security.redact_info_log);
+
+    let mut task = new_config();
+    task.load_from_toml(b"").unwrap();
+    assert!(task.security.redact_info_log);
+    task.load_from_toml(b"[security]\nredact-info-log = false\n")
+        .unwrap();
+    assert!(!task.security.redact_info_log);
+
+    for (name, config, cli, enabled) in [
+        ("default", "", None, true),
+        ("cli-disable", "", Some("false"), false),
+        (
+            "config-disable",
+            "[security]\nredact-info-log = false\n",
+            None,
+            false,
+        ),
+        (
+            "cli-enable-overrides-config",
+            "[security]\nredact-info-log = false\n",
+            Some("true"),
+            true,
+        ),
+        (
+            "cli-disable-overrides-config",
+            "[security]\nredact-info-log = true\n",
+            Some("false"),
+            false,
+        ),
+    ] {
+        let directory = tempfile_dir();
+        let path = directory.join(format!("{name}.toml"));
+        std::fs::write(&path, config).unwrap();
+        let mut args = vec!["--config".to_owned(), path.to_string_lossy().into_owned()];
+        if let Some(value) = cli {
+            args.push(format!("--redact-info-log={value}"));
+        }
+        let global = load_global_config(&args, None).unwrap();
+        assert_eq!(global.security.redact_info_log, enabled, "{name}");
+        let mut task = new_config();
+        task.load_from_global(&global).unwrap();
+        assert_eq!(task.security.redact_info_log, enabled, "{name}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     assert!(
         load_global_config(&["-tidb-port".into(), "sss".into()], None)
             .unwrap_err()

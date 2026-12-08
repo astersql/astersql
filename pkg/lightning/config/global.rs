@@ -141,7 +141,10 @@ pub fn new_global_config() -> GlobalConfig {
             checksum: PostOpLevel::Required,
             analyze: PostOpLevel::Optional,
         },
-        security: Security::default(),
+        security: Security {
+            redact_info_log: true,
+            ..Security::default()
+        },
         config_file_content: Vec::new(),
     }
 }
@@ -317,8 +320,9 @@ pub fn load_global_config(
     if let Some(value) = flags.string("key") {
         config.security.key_path = value.into();
     }
-    if flags.bool("redact-info-log", false)? {
-        config.security.redact_info_log = true;
+    if flags.values.contains_key("redact-info-log") {
+        config.security.redact_info_log =
+            flags.bool("redact-info-log", config.security.redact_info_log)?;
     }
     if !flags.filters.is_empty() {
         config.mydumper.filter = flags.filters;

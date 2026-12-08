@@ -7,7 +7,7 @@ TOML 字段映射的主体不在本文件，而在 [`toml_codec.rs`](./toml_code
 ## 核心职责
 
 - 用 `Config` 聚合 `[lightning]`、`[tidb]`、`[checkpoint]`、`[mydumper]`、`[tikv-importer]`、`[post-restore]`、`[cron]`、`[security]`、`[conflict]` 和路由规则。
-- 用 `new_config` 提供独立的默认配置实例，包括 CPU 相关并发、CSV 方言、过滤规则、Region 参数、cron 周期及冲突阈值哨兵值。
+- 用 `new_config` 提供独立的默认配置实例，包括 CPU 相关并发、CSV 方言、过滤规则、Region 参数、cron 周期、冲突阈值哨兵值，以及默认开启的敏感日志脱敏。
 - 用 `Config::adjust_with_settings` 以固定顺序完成后端归一化、默认值填充、路径处理、TLS/PD 发现、checkpoint 派生和冲突策略合并；后续步骤依赖前序步骤已经完成。
 - 提供配置文本协议：`PostOpLevel`、`CheckpointKeepStrategy`、`DuplicateResolutionAlgorithm`、`CompressionType`、`Duration` 和 `Charset` 的解析或显示。
 - 校验跨字段约束，例如 local 后端必须有 `sorted-kv-dir`、CSV 分隔符不能相互形成前缀、local 不能使用 `ignore` 冲突策略、tidb 后端不能启用导入前冲突预检。
@@ -21,7 +21,7 @@ TOML 字段映射的主体不在本文件，而在 [`toml_codec.rs`](./toml_code
 
 - `ConfigError::{Invalid, Parse, Io, Help}` 区分非法配置、文本解析、I/O 和 CLI help；`Display` 为 `Invalid` 添加 `[Lightning:Config:ErrInvalidConfig]` 前缀，`From<std::io::Error>` 保留底层 I/O 错误。
 - `Config` 是任务配置根；`string` 只输出 task id、TiDB 地址、数据源和 backend 的精简 JSON，`redact` 临时替换 `source_dir` 后恢复原值，`load_from_global` / `load_from_toml` 负责加载，`adjust` / `adjust_with_settings` 负责最终调整。
-- `new_config() -> Config` 每次新建拥有独立 `Vec`、`HashMap` 和原子字段的默认配置，避免多个任务共享可变默认过滤器。
+- `new_config() -> Config` 每次新建拥有独立 `Vec`、`HashMap` 和原子字段的默认配置，避免多个任务共享可变默认过滤器；`security.redact_info_log` 默认为 `true`。
 - `SettingsProvider`、`HttpSettings`、`NoSettings` 和 `TiDbSettings` 把 TiDB `/settings` 发现抽象成可替换边界；测试用 provider 可在不联网时验证调整逻辑。
 
 ### 配置段

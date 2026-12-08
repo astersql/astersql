@@ -44,7 +44,7 @@
 安装默认值流程如下：
 
 1. 真实入口 `GlobalSystemVariableInitialValue` 调用 `RuntimeEnvironment::current()`。
-2. `GlobalSystemVariableInitialValueWithRuntime` 按变量名匹配：TiKV 存储下为 async commit 和 1PC 返回 `ON`；测试环境将 OOM action 改为 `LOG`、auto analyze 改为 `OFF`。
+2. `GlobalSystemVariableInitialValueWithRuntime` 按变量名匹配：TiKV 存储下为 async commit 和 1PC 返回 `ON`；测试环境将 OOM action 改为 `LOG`，并把 auto analyze 与 `tidb_redact_log` 改为 `OFF`。日志脱敏测试需显式开启目标模式。
 3. 新安装固定覆盖 row format v2、mutation checker `ON`、adaptive LIMIT scan `ON`；事务断言级别及悲观事务公平锁按 classic/next-gen 分支选择。
 4. 未列出的变量原样返回 `var_value`。`pkg/session/runtime/control.rs` 以正式注册表中的名称和默认值调用它，得到 `SET ... = DEFAULT` 的实际字符串。
 
@@ -111,6 +111,8 @@ Rust 的 `sysvar_test.rs::TestGlobalSystemVariableInitialValue` 增加了显式 
 
 ### 来源 f95ec32c8c 的局部增量
 
-SysVarCacheValues 依据真实 GetSysVars 注册表生成 session/global 两份缓存，保留配置初始化值、默认值、SkipInit 和 HasGlobalScope 规则；Starter 只覆盖表中已存在的 max_allowed_packet。该函数不调用 SetGlobal，供跨 keyspace 缓存安全复用。对应 Go 新增 SysVarCacheValues 与 overrideSysVarWithConfig。
+SysVarCacheValues 先确保 Rust 的惰性内建注册表已完成初始化，再依据真实 GetSysVars 注册表生成 session/global 两份缓存，保留配置初始化值、默认值、SkipInit 和 HasGlobalScope 规则；Starter 只覆盖表中已存在的 max_allowed_packet。该函数不调用 SetGlobal，供跨 keyspace 缓存安全复用。对应 Go 新增 SysVarCacheValues 与 overrideSysVarWithConfig。
+
+来源 `47dc1214658` 将注册表中的 `tidb_redact_log` 默认值提升为 `ON`，因此表中没有持久值时 session/global 两份缓存都得到 `ON`；已有 `OFF` 或 `MARKER` 持久值仍原样保留。
 
 Starter 判定复用进程部署模式 deploymode::IsStarter（包含 NextGen 条件），不能只看 Config.deploy_mode；Classic 与依赖 nextgen feature 的两次聚焦验证分别证明不覆盖/覆盖已有 packet 行。

@@ -16,7 +16,7 @@
 
 ## 主要符号
 
-- `PlanGenerator: Send + Sync`：公开生成接口；`Generate(defaultSchema, sql, charset, collation)` 返回 `Result<Vec<BindingPlanInfo>>`。
+- `PlanGenerator: Send + Sync`：公开生成接口；`Generate(defaultSchema, sql, charset, collation, redactLog)` 返回 `Result<Vec<BindingPlanInfo>>`，其中最后一个参数是调用会话的 `tidb_redact_log` 值。
 - `planGenerator`：默认实现，内部用 `Arc<dyn PlanRuntime>` 共享运行时；`new` 构造它，`Generate` 驱动搜索并包装绑定。
 - `tableName` / `indexHint`：提示目标的数据模型。`tableName::HintName` 优先使用别名，二者的 `Display`/`String` 为状态编码提供稳定文本。
 - `genedPlan`：运行时返回的计划摘要、可复现提示和二维计划文本；`PlanText` 用制表符连接列、换行连接行。
@@ -31,8 +31,8 @@
 
 ## 执行流程
 
-1. `bindingAuto::ExplorePlansForSQL` 把当前库、SQL（或调用方传入文本）、字符集和排序规则交给 `PlanGenerator::Generate`。
-2. `planGenerator::Generate` 调用 `generatePlanWithSCtx`；后者让 `PlanRuntime::generation_spec` 解析环境并生成 `GenerationSpec`，然后进入 `breadthFirstPlanSearch`。
+1. `bindingAuto::ExplorePlansForSQL` 把当前库、SQL（或调用方传入文本）、字符集、排序规则和调用会话的脱敏模式交给 `PlanGenerator::Generate`。
+2. `planGenerator::Generate` 调用 `generatePlanWithSCtx`；后者把脱敏模式继续交给 `PlanRuntime::generation_spec`，由运行时在生成计划时应用并恢复借用会话状态，然后进入 `breadthFirstPlanSearch`。
 3. `getStartState` 以无 leading、无索引提示、无 `no_decorrelate`，以及规格中的变量/fix 默认值建立初始状态。索引提示槽位数与 `index_hint_options.len()` 对齐。
 4. BFS 使用 `VecDeque` 出队当前状态，调用 `genPlanUnderState`，后者直接委托 `PlanRuntime::plan_under_state`。计划以 `planDigest` 写入 `HashMap`，相同摘要会覆盖先前条目但仍只计一个候选。
 5. `neighboring_states` 按固定顺序生成邻居：每个可选查询块、所有不同表组成的有序 leading 二元组、每张表的每个索引选项、每个变量的一次调整、每个 fix 的一次调整。只有 `Encode` 尚未出现的状态才入队。

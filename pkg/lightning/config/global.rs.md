@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-- 用 `new_global_config` 建立与 Go `NewGlobalConfig` 对齐的默认值，包括 TiDB 地址、检查点开关、默认表过滤器以及导入后的校验/统计级别。
+- 用 `new_global_config` 建立与 Go `NewGlobalConfig` 对齐的默认值，包括 TiDB 地址、检查点开关、默认表过滤器、导入后的校验/统计级别以及默认开启的日志脱敏。
 - 用 `parse_flags` 解析 Lightning 全局 CLI 参数，支持 `-c`/`-config` 别名、`--key=value`、布尔开关、枚举白名单、重复 `-f` 过滤器和调用方提前登记的额外 flag。
 - 用 `decode_global_toml` 只解码全局层关心的 TOML 字段，并把原始字节保存在 `GlobalConfig::config_file_content` 中，供 `Config::load_from_global` 继续解析任务级字段。
 - 在 `load_global_config` 中落实覆盖顺序和跨字段约束：默认值先于 TOML，CLI 的非空/非零显式值最后覆盖；server mode 必须具备监听地址；日志配置在返回前规范化。
@@ -20,7 +20,7 @@
 - `GlobalMydumper`：数据源目录、已废弃但仍兼容的 `no_schema`、表过滤规则和忽略列规则。
 - `GlobalImporter`、`GlobalCheckpoint`、`GlobalPostRestore`：分别保存后端/本地排序目录、断点续传开关、导入后 checksum/analyze 级别。
 - `GlobalConfig`：聚合上述各段、`Security` 以及原始 `config_file_content`；字段均为拥有所有权的值，因此每次加载结果互不共享可变状态。
-- `new_global_config() -> GlobalConfig`：公开默认值构造器。关键默认值为 host `127.0.0.1`、user `root`、status port `10080`、checkpoint 开启、checksum `Required`、analyze `Optional`、`check_requirements` 开启。
+- `new_global_config() -> GlobalConfig`：公开默认值构造器。关键默认值为 host `127.0.0.1`、user `root`、status port `10080`、checkpoint 开启、checksum `Required`、analyze `Optional`、`check_requirements` 开启、`security.redact_info_log = true`。
 - `load_global_config(args, extra_flags)`：公开主入口，返回 `Result<GlobalConfig, ConfigError>`。
 - `FlagSet::register`：公开的扩展 flag 登记接口；这里只负责允许名称通过未知参数检查，不负责为扩展 flag 暴露解析值。
 - `ParsedFlags`、`parse_flags`：内部 CLI 表示与解析器；普通键写入 `values`，`-f` 追加到 `filters`。
@@ -33,7 +33,7 @@
 2. `parse_flags` 接受单/双横线与内联等号形式，把 `c` 归一为 `config`，使重复的 `-c`/`-config` 通过 `HashMap::insert` 呈现“最后一次生效”。布尔 flag 未带值时视为 `true`；非布尔 flag 必须消耗下一参数；未知 flag、缺值和非法枚举立即返回 `ConfigError::Invalid`。
 3. 若 `-V` 为真，入口打印 `AsterSQL Lightning` 并返回 `ConfigError::Help`。`-h`/`--help` 在解析阶段同样返回 `Help`。
 4. 入口通过 `new_global_config` 建立默认配置。若设置 `config`，读取整个文件，用 `decode_global_toml` 合并全局段，并保存同一份原始字节到 `config_file_content`。
-5. CLI 值在 TOML 之后应用。字符串仅在非空时覆盖，端口仅在非零时覆盖；false-default 开关只在真时置位，true-default 开关只在显式假时关闭；非空的 `-f` 列表整体替换默认 filter。
+5. CLI 值在 TOML 之后应用。字符串仅在非空时覆盖，端口仅在非零时覆盖；`redact-info-log` 只有在命令行显式出现时才覆盖 TOML，且 `true` 与 `false` 都有效；其他布尔开关按各自默认值处理。非空的 `-f` 列表整体替换默认 filter。
 6. 未显式指定日志文件时，`timestamp_log_file_name` 在系统临时目录生成带 Unix 纳秒时间戳的文件名。若 `status_addr` 仍为空而 TOML 给出了非零 `pprof_port`，则生成 `:<port>` 兼容地址。
 7. server mode 且最终 `status_addr` 为空时返回配置错误；否则调用 `LogConfig::adjust`，返回合并后的 `GlobalConfig`。
 8. 调用方可将结果传给 `Config::load_from_global`：它先解析 `config_file_content` 中的完整任务配置，再用全局结构中的 TiDB、mydumper、importer、checkpoint、post-restore、security 等字段覆盖对应项。

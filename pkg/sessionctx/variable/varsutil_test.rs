@@ -132,6 +132,7 @@ fn test_ti_db_opt_on() {
 /// 新会话变量默认字段合理性。
 fn test_new_session_vars() {
     let vars = session();
+    assert_eq!(GetSysVar(vardef::TiDBRedactLog).unwrap().Value, vardef::On);
     assert!(vars.StmtCtx.warnings().is_empty());
     assert_eq!(vars.system("autocommit"), None);
     assert_eq!(vars.SnapshotTS, 0);

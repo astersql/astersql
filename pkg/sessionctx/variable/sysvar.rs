@@ -251,6 +251,8 @@ pub fn GlobalSystemVariableInitialValueWithRuntime(
         // 测试环境避免 OOM 直接取消，改为只记日志；并关闭自动 analyze。
         vardef::TiDBMemOOMAction if runtime.in_test => vardef::OOMActionLog.to_owned(),
         vardef::TiDBEnableAutoAnalyze if runtime.in_test => vardef::Off.to_owned(),
+        // 测试用例会断言错误与执行计划中的字面量；脱敏测试自行显式开启。
+        vardef::TiDBRedactLog if runtime.in_test => vardef::Off.to_owned(),
         vardef::TiDBRowFormatVersion => vardef::DefTiDBRowFormatV2.to_string(),
         vardef::TiDBTxnAssertionLevel if runtime.next_gen => {
             runtime.default_txn_assertion_level.clone()
@@ -415,6 +417,9 @@ pub fn SysVarCacheValues(
     std::collections::HashMap<String, String>,
     std::collections::HashMap<String, String>,
 ) {
+    // Go's package-level sysvar slice is populated before cache construction.
+    // Rust registers lazily, so make the same precondition explicit here.
+    crate::register_builtin_sysvars();
     if deploymode::IsStarter() {
         if let Some(value) = table.get_mut(vardef::MaxAllowedPacket) {
             *value = config::get_global_config().max_allowed_packet.to_string();

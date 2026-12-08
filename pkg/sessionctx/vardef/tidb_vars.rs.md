@@ -22,6 +22,7 @@
 - `UnlimitedRateLimiter::Allow` 恒返回 `true`，作为 `GlobalSlowLogRateLimiter` 的无限速实现。它没有令牌桶状态。
 - `GlobalSlowLogRulesValue` 目前只含 `RulesMap: HashMap<i64, String>`；`GlobalSlowLogRules` 再以 `LazyLock<RwLock<_>>` 包装。
 - 变量名常量（`TiDB*` 等）定义 SQL/配置键；`Def*`、`Min*`、`Max*` 定义默认值与边界；`On`、`Off`、`Warn` 等定义规范文本。
+- `DefTiDBRedactLog = On` 使新会话与系统变量注册表默认开启日志脱敏；测试环境的新集群安装值由 `variable/sysvar.rs` 单独回退为 `Off`，不会改变这里的公开默认值。
 - 物化视图维护变量包含任务最大并发、刷新任务比例、CPU/内存背压阈值、刷新/清理历史保留时间和 MLog 自动分析比例；相应默认值为 `0`、`0.6`、`0.8`、`0.8`、`168` 小时、`168` 小时和 `10.0`。
 - 进程全局 `static` 可按用途分为：日志与诊断（如 `ProcessGeneralLog`、`QueryLogMaxLen`）、统计分析（如 `RunAutoAnalyze`、`AnalyzeColumnOptions`）、DDL（如 `DDLReorgWorkerCounter`、`DDLErrorCountLimit`）、内存与计划缓存、TTL、资源控制、schema/事务限制、连接属性计数及 embedding 配置。
 - `ExchangeCompressionMode(i32)` 保留 Go 枚举数值；`Name` 返回规范名，`ToTipbCompressionMode` 转为本地 `CompressionMode`，`ToExchangeCompressionMode` 对输入做 ASCII 大写后返回 `(模式, 是否识别)`。

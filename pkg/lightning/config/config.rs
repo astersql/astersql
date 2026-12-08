@@ -1565,7 +1565,10 @@ pub fn new_config() -> Config {
             checksum_via_sql: false,
         },
         routes: Vec::new(),
-        security: Security::default(),
+        security: Security {
+            redact_info_log: true,
+            ..Security::default()
+        },
         conflict: Conflict {
             strategy: DuplicateResolutionAlgorithm::None,
             precheck_conflict_before_import: false,

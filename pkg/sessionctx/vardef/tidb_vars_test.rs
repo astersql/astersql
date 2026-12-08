@@ -22,6 +22,11 @@ use std::thread;
 use astersql_sessionctx_vardef::*;
 
 #[test]
+fn test_tidb_vars_commit_47dc121() {
+    assert_eq!(DefTiDBRedactLog, On);
+}
+
+#[test]
 fn test_tidb_vars_commit_1a35831() {
     assert_eq!(TiDBMLogAutoAnalyzeRatio, "tidb_mlog_auto_analyze_ratio");
     assert_eq!(TiDBMViewTaskMax, "tidb_mview_task_max");
