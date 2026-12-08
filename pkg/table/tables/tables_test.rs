@@ -251,6 +251,43 @@ fn two_column_table() -> TableCommon {
     .unwrap()
 }
 
+fn composite_unique_table(binary_value: bool) -> TableCommon {
+    let mut columns = (0..3)
+        .map(|offset| column(offset, SchemaState::Public, false))
+        .collect::<Vec<_>>();
+    columns[1].info.field_type = 253; // MySQL VAR_STRING
+    columns[1].info.collation = if binary_value {
+        "binary".to_owned()
+    } else {
+        "utf8mb4_bin".to_owned()
+    };
+    columns[2].info.field_type = 253;
+    columns[2].info.collation = "utf8mb4_bin".to_owned();
+    let meta = TableInfo {
+        id: 10,
+        columns: columns.iter().map(|column| column.info.clone()).collect(),
+    };
+    let mut index = index_info("unique_composite", 0, true);
+    index.columns = vec![
+        IndexColumn {
+            name: "c0".to_owned(),
+            offset: 0,
+            length: None,
+        },
+        IndexColumn {
+            name: "c1".to_owned(),
+            offset: 1,
+            length: None,
+        },
+        IndexColumn {
+            name: "c2".to_owned(),
+            offset: 2,
+            length: None,
+        },
+    ];
+    TableCommon::new(meta, 20, columns, vec![index], vec![], false).unwrap()
+}
+
 // 构造阶段必须尽早拒绝错位列和尚未进入任何模式状态的索引，
 // 避免后续按偏移访问或维护索引时才暴露损坏的元数据。
 #[test]
@@ -325,6 +362,7 @@ fn add_update_remove_and_iteration_preserve_unique_index_atomicity() {
         Err(TableError::DuplicateIndex {
             index: "unique_b".to_owned(),
             handle: 2,
+            entry: "a".to_owned(),
         })
     );
     assert_eq!(
@@ -345,6 +383,7 @@ fn add_update_remove_and_iteration_preserve_unique_index_atomicity() {
         Err(TableError::DuplicateIndex {
             index: "unique_b".to_owned(),
             handle: 2,
+            entry: "a".to_owned(),
         })
     );
     assert_eq!(
@@ -356,6 +395,7 @@ fn add_update_remove_and_iteration_preserve_unique_index_atomicity() {
         Err(TableError::DuplicateIndex {
             index: "unique_b".to_owned(),
             handle: 1,
+            entry: "b".to_owned(),
         }),
         "failed update must restore the original unique index entry"
     );
@@ -379,6 +419,51 @@ fn add_update_remove_and_iteration_preserve_unique_index_atomicity() {
         table.remove_record(2, &[]),
         Err(TableError::RecordNotFound(2))
     );
+}
+
+#[test]
+fn local_duplicate_index_escapes_binary_values() {
+    for (value, binary_value, expected) in [
+        (vec![0xA1, 0xB2, 0x00, 0xF6], true, r"1-\xA1\xB2\x00\xF6-p"),
+        (b"A\0B\0".to_vec(), true, r"1-A\x00B\x00-p"),
+        ("中文".as_bytes().to_vec(), false, "1-中文-p"),
+    ] {
+        let mut table = composite_unique_table(binary_value);
+        let duplicate = vec![
+            Datum::Int(1),
+            Datum::Bytes(value.clone()),
+            Datum::Bytes(b"p".to_vec()),
+        ];
+        table.add_record(duplicate.clone(), Some(1)).unwrap();
+
+        assert_eq!(
+            table.add_record(duplicate.clone(), Some(2)),
+            Err(TableError::DuplicateIndex {
+                index: "unique_composite".to_owned(),
+                handle: 1,
+                entry: expected.to_owned(),
+            })
+        );
+
+        let old_row = vec![
+            Datum::Int(2),
+            Datum::Bytes(value.clone()),
+            Datum::Bytes(b"p".to_vec()),
+        ];
+        table.add_record(old_row.clone(), Some(2)).unwrap();
+        assert_eq!(
+            table.update_record(2, &old_row, duplicate, &[true, false, false]),
+            Err(TableError::DuplicateIndex {
+                index: "unique_composite".to_owned(),
+                handle: 1,
+                entry: expected.to_owned(),
+            })
+        );
+        assert_eq!(
+            table.row_with_columns(2, &[0]).unwrap(),
+            vec![Datum::Int(2)]
+        );
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@
 ## 核心职责
 
 1. `table_from_meta_for_validation` 按 Go `TableFromMetaWithCollate` 的关键顺序验证完整表、列、索引状态，解析生成列和表达式默认值，加载 CHECK 约束，并在启用表达式运行时时构造正常分区、重组分区和部分索引条件表达式。它保留对原始 `TableInfo` 的借用，避免转换到精简模型时丢失 catalog 字段。
-2. `TableCommon` 保存表/物理表标识、列、索引、约束、内存行、唯一索引键、handle 分配进度和可选序列；提供 DDL `SchemaState` 相关筛选、键前缀、行增删改查及扫描迭代。
+2. `TableCommon` 保存表/物理表标识、列、索引、约束、内存行、唯一索引键、handle 分配进度和可选序列；提供 DDL `SchemaState` 相关筛选、键前缀、行增删改查及扫描迭代。本地唯一索引冲突会在确认冲突后才生成错误 entry，并把 BIT 或 `binary` collation 列中的控制字节和非 ASCII 字节转义为大写 `\xHH`，普通文本列仍保留 UTF-8 字符。
 3. `SequenceCommon` 通过 `SequenceAllocator` 管理本地序列号段，支持递增、递减、循环轮次、缓存耗尽续租以及 SETVAL/rebase。
 4. 独立辅助函数处理主键/公共句柄元数据、分片位溢出、可省略列、恢复数据截断、二进制排序规则尾空格、下推扫描描述与默认值编码。
 5. `TemporaryTable` 以原子变量保存“已修改”标志和估算大小，供并发读取轻量状态。
@@ -41,7 +41,7 @@
 内存行写入流程如下：
 
 1. `TableCommon::new` 验证精简列偏移，拒绝 StateNone 索引，并通过 `Index::new` 固化物理表 ID、元数据和排序规则；行、索引映射与 handle 计数从空状态开始。
-2. `add_record` 先校验行宽；无显式 handle 时调用 `alloc_handle_ids(1)`，然后拒绝重复记录、为所有可写且满足部分索引条件的索引生成键并检查唯一性，最后才提交行与索引项。显式 handle 会推进 `next_handle` 的上界。
+2. `add_record` 先校验行宽；无显式 handle 时调用 `alloc_handle_ids(1)`，然后拒绝重复记录、为所有可写且满足部分索引条件的索引生成键并检查唯一性，最后才提交行与索引项。显式 handle 会推进 `next_handle` 的上界。唯一索引成功路径不会预先分配错误文本；只有发现其他 handle 已占用 distinct key 时，才把各索引值连接为 `entry`。精简 Datum 复用 `Bytes` 表达文本和二进制，故错误格式化按对应索引列元数据区分：BIT 或精确 `binary` collation 按可打印 ASCII 原样、其余字节 `\xHH` 的规则编码，其他列按 UTF-8 文本保留。
 3. `update_record` 校验旧行、新行及 `touched` 长度并确认记录存在；删除旧索引后尝试建立新索引。新索引失败时重建旧索引，因此唯一性冲突不会丢掉原索引；成功后替换行。当前实现只校验 `touched` 的长度，索引重建并未据其跳过未触碰索引。
 4. `remove_record` 先确认记录存在，再删除全部可删索引键，最后删除行。`row_with_columns` 做按偏移投影，`iter_records` 继承 `BTreeMap` 的 handle 升序。
 
@@ -85,7 +85,7 @@
 
 内存表严格要求行宽等于列数，且 `update_record` 要求 `touched.len()` 相同。重复 handle 返回 `RecordExists`，缺失记录返回 `RecordNotFound`，投影/索引取值越界返回 `InvalidColumnOffset`。handle 连续分配和类型转换使用 checked 运算，溢出映射为 `SequenceRunOut`。
 
-唯一索引冲突在写行前检查；更新失败会尽力恢复旧索引。恢复分支忽略重建旧索引自身的错误，因此若内部索引逻辑未来引入新的可失败条件，需要重新审视原子性保证。删除索引键成功而后续行删除不会失败于当前内存实现，但它并非通用事务回滚机制。
+唯一索引冲突在写行前检查；`DuplicateIndex` 同时返回原 owner handle、索引名和用连字符连接的冲突 entry。entry 的 `NULL`、有符号/无符号整数使用文本表示；BIT 或精确 `binary` collation 列的 `Datum::Bytes` 保留 0x20..0x7e 的可打印 ASCII，其余原始字节转为大写 `\xHH`，因此无效 UTF-8 也不会经 lossy 转换损坏；普通文本列按 UTF-8 输出。更新失败会尽力恢复旧索引。恢复分支忽略重建旧索引自身的错误，因此若内部索引逻辑未来引入新的可失败条件，需要重新审视原子性保证。删除索引键成功而后续行删除不会失败于当前内存实现，但它并非通用事务回滚机制。
 
 序列 increment 为零或候选超出 end 时 `seek_sequence_value` 返回 None；新缓存仍无可用值时返回 `SequenceRunOut`。未绑定序列返回 `SequenceMissing`。序列互斥锁中毒使用 `expect`，会 panic，而不是转换为 `TableError`。
 

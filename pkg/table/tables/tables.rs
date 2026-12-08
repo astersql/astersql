@@ -250,10 +250,17 @@ pub struct Constraint {
 pub enum TableError {
     InvalidColumnOffset(usize),
     IndexCondition(String),
-    RowLength { expected: usize, actual: usize },
+    RowLength {
+        expected: usize,
+        actual: usize,
+    },
     RecordExists(i64),
     RecordNotFound(i64),
-    DuplicateIndex { index: String, handle: i64 },
+    DuplicateIndex {
+        index: String,
+        handle: i64,
+        entry: String,
+    },
     IndexStateCannotNone(String),
     SequenceMissing,
     SequenceRunOut,
@@ -749,6 +756,42 @@ impl TableCommon {
         }
     }
 
+    fn index_value_is_binary(&self, index: &Index, position: usize) -> bool {
+        index
+            .index_info
+            .columns
+            .get(position)
+            .and_then(|index_column| self.columns.get(index_column.offset))
+            .is_some_and(|column| {
+                column.info.field_type == 16 || column.info.collation.eq_ignore_ascii_case("binary")
+            })
+    }
+
+    fn gen_index_key_entry(&self, index: &Index, values: &[Datum]) -> String {
+        values
+            .iter()
+            .enumerate()
+            .map(|(position, value)| match value {
+                Datum::Null => "NULL".to_owned(),
+                Datum::Int(value) => value.to_string(),
+                Datum::Uint(value) => value.to_string(),
+                Datum::Bytes(value) if self.index_value_is_binary(index, position) => {
+                    let mut output = String::with_capacity(value.len());
+                    for byte in value {
+                        if (0x20..0x7f).contains(byte) {
+                            output.push(*byte as char);
+                        } else {
+                            output.push_str(&format!(r"\x{byte:02X}"));
+                        }
+                    }
+                    output
+                }
+                Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+
     /// 为可写索引生成键；唯一索引冲突时返回 DuplicateIndex。
     fn build_index_entries(
         &self,
@@ -784,6 +827,7 @@ impl TableCommon {
                 return Err(TableError::DuplicateIndex {
                     index: index.index_info.name.clone(),
                     handle: *owner,
+                    entry: self.gen_index_key_entry(index, &values),
                 });
             }
             entries.push((key, handle));
