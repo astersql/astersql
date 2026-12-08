@@ -22,6 +22,7 @@
 
 use crate::detacher_impl::rangeDetacher;
 use crate::points_impl::{builder, getFullRange, point};
+use crate::types_impl::{checkCollators, compareLexicographically};
 use crate::{
     EmptyRangeSize, FullIntRange, FullNotNullRange, FullRange, Range, Ranges, ast, bytes, charset,
     codec, collate, errctx, errors, format, mysql, types,
@@ -857,6 +858,158 @@ struct sortRange {
     originalValue: Range,
     encodedStart: Vec<u8>,
     encodedEnd: Vec<u8>,
+}
+
+// IntersectSortedRanges intersects sorted, non-overlapping index ranges. Input
+// string datums must already be converted to index sort keys, as for UnionRanges.
+// The bool reports that the output exceeded rangeMaxSize (zero means unlimited).
+pub fn IntersectSortedRanges(
+    sctx: &rangerctx::RangerContext<'_>,
+    left: &Ranges,
+    right: &Ranges,
+    rangeMaxSize: i64,
+    mergeConsecutive: bool,
+) -> Result<(Ranges, bool), errors::Error> {
+    // Check the sweep invariant before narrowing any range. This also protects
+    // callers if a future range-construction path stops normalizing its output.
+    for ranges in [left, right] {
+        for pair in ranges.windows(2) {
+            let previous = &pair[0];
+            let next = &pair[1];
+            if !checkCollators(
+                previous,
+                next,
+                std::cmp::min(previous.LowVal.len(), next.LowVal.len()),
+            ) {
+                return Err(errors::New("incompatible range collators"));
+            }
+            let collators = if next.Collators.len() > previous.Collators.len() {
+                &next.Collators
+            } else {
+                &previous.Collators
+            };
+            let (comparison, error) = compareLexicographically(
+                sctx.TypeCtx.clone(),
+                &previous.HighVal,
+                &next.LowVal,
+                collators,
+                previous.HighExclude,
+                next.LowExclude,
+                false,
+                true,
+            );
+            if let Some(error) = error {
+                return Err(errors::Trace(error));
+            }
+            if comparison >= 0 {
+                return Err(errors::New(
+                    "intersection requires sorted, non-overlapping ranges",
+                ));
+            }
+        }
+    }
+
+    let mut intersection = Ranges::default();
+    let mut memoryUsage = 0_i64;
+    let mut lastEnd = Vec::new();
+    let (mut leftIndex, mut rightIndex) = (0_usize, 0_usize);
+    while leftIndex < left.len() && rightIndex < right.len() {
+        let leftRange = &left[leftIndex];
+        let rightRange = &right[rightIndex];
+        if !checkCollators(
+            leftRange,
+            rightRange,
+            std::cmp::min(leftRange.LowVal.len(), rightRange.LowVal.len()),
+        ) {
+            return Err(errors::New("incompatible range collators"));
+        }
+        let collators = if rightRange.Collators.len() > leftRange.Collators.len() {
+            &rightRange.Collators
+        } else {
+            &leftRange.Collators
+        };
+        let (comparison, error) = compareLexicographically(
+            sctx.TypeCtx.clone(),
+            &leftRange.HighVal,
+            &rightRange.HighVal,
+            collators,
+            leftRange.HighExclude,
+            rightRange.HighExclude,
+            false,
+            false,
+        );
+        if let Some(error) = error {
+            return Err(errors::Trace(error));
+        }
+        let (overlap, error) = leftRange.IntersectRange(sctx.TypeCtx.clone(), rightRange);
+        if let Some(error) = error {
+            return Err(errors::Trace(error));
+        }
+
+        // The interval ending first cannot intersect a later interval in the
+        // opposite input. Equal ends advance both sides, bounding visits by N+M.
+        if comparison <= 0 {
+            leftIndex += 1;
+        }
+        if comparison >= 0 {
+            rightIndex += 1;
+        }
+        let Some(overlap) = overlap else {
+            continue;
+        };
+
+        memoryUsage += overlap.MemUsage();
+        if rangeMaxSize > 0 && memoryUsage > rangeMaxSize {
+            return Ok((Ranges::default(), true));
+        }
+
+        let mut start =
+            codec::EncodeKey(sctx.TypeCtx.Location(), Vec::new(), overlap.LowVal.clone()).map_err(
+                |error| {
+                    errors::Trace(
+                        sctx.ErrCtx
+                            .HandleError(Some(error))
+                            .map(Into::into)
+                            .unwrap_or_else(|| errors::New("range lower bound encoding ignored")),
+                    )
+                },
+            )?;
+        if overlap.LowExclude {
+            start = kv::Key(start).PrefixNext().0;
+        }
+        let mut end =
+            codec::EncodeKey(sctx.TypeCtx.Location(), Vec::new(), overlap.HighVal.clone())
+                .map_err(|error| {
+                    errors::Trace(
+                        sctx.ErrCtx
+                            .HandleError(Some(error))
+                            .map(Into::into)
+                            .unwrap_or_else(|| errors::New("range upper bound encoding ignored")),
+                    )
+                })?;
+        if !overlap.HighExclude {
+            end = kv::Key(end).PrefixNext().0;
+        }
+
+        let boundaryComparison = bytes::Compare(&lastEnd, &start);
+        if !intersection.is_empty()
+            && (boundaryComparison > 0 || (mergeConsecutive && boundaryComparison == 0))
+        {
+            if bytes::Compare(&end, &lastEnd) > 0 {
+                let last = intersection
+                    .last_mut()
+                    .expect("non-empty intersection has a last range");
+                last.HighVal = overlap.HighVal;
+                last.HighExclude = overlap.HighExclude;
+                lastEnd = end;
+            }
+        } else {
+            intersection.push(overlap);
+            lastEnd = end;
+        }
+    }
+
+    Ok((intersection, false))
 }
 
 // UnionRanges sorts `ranges`, union adjacent ones if possible.

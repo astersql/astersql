@@ -11,7 +11,7 @@
 - 用 `MutableRanges`/`RangeRebuildContext` 表达计划缓存重建边界。普通 `Ranges` 的 `Rebuild` 是空操作，但接口允许规划器侧实现按执行上下文重建的范围对象。
 - 提供点范围、仅 NULL、全范围、相等前缀等形态判定，为点查选择、扫描类型选择和统计估算服务。
 - 把范围格式化为诊断文本或按脱敏策略显示，并把 Datum 边界编码成 KV 层所需的左闭右开字节区间。
-- 实现多列、不同宽度、不同开闭属性范围的比较与求交；较短边界通过无穷哨兵补齐后再逐列比较。
+- 实现多列、不同宽度、不同开闭属性范围的比较与求交；前缀边界按开闭和上下界位置直接排序，确保闭低端位于包含 `NULL` 的所有后缀之前，并按索引存储数值比较 ENUM、SET 与 BIT。
 - 估算范围对象的内存占用，供计划及范围构建的内存核算使用。
 
 本文件不负责从表达式构造范围、不访问存储、不执行扫描，也不管理计划缓存本身；这些职责分别在 ranger 的构造/拆分模块、planner 和 executor/store 层。
@@ -31,13 +31,13 @@
 - `Range::{Subset,IntersectRange}`：单范围覆盖与求交入口。`Subset` 检查宽度、collator 类型、开闭兼容和边界前缀；`IntersectRange` 先排除互不相交，再选择较大的低端和较小的高端，并保留较细粒度边界的 collator 数量。
 - `Range::PrefixEqualLen`：返回低/高边界从首列开始相等的列数，供组合索引选择率估算。
 - `const EmptyRangeSize`：`size_of::<Range>()` 的运行平台相关值，是内存估算基数。
-- 私有 `isBoundaryValue`、`extendBound`、`compareLexicographically`、`prefix`、`checkCollators`：分别处理边界哨兵、宽度补齐、带开闭语义的字典序比较、前缀相等和 collator 类型一致性。
+- 私有 `isBoundaryValue`、`indexOrderDatum`、`prefix` 以及 crate 内可见的 `compareLexicographically`、`checkCollators`：分别处理边界哨兵、ENUM/SET/BIT 索引序转换、前缀相等、带开闭语义的字典序比较和 collator 类型一致性。
 
 ## 执行流程
 
 1. 范围构造模块把表达式端点变成 `Datum`，并为每列装配对应 `Collator`，形成 `Range`/`Ranges`。`pkg/util/ranger/lib.rs` 将这些类型与 `points`、`detacher`、`ranger` 的构造 API 放在同一公开 crate 表面。
-2. 优化阶段消费范围形态：`detacher.rs` 用 `IsPoint` 比较 CNF 候选，并在优化器开关 `Fix54337` 打开时先用 `Subset` 选择更窄集合；互不覆盖时调用 `IntersectRanges`。若求交返回 `None`，调用方退回启发式选择，而不是采用不可信交集。
-3. 单范围求交 `IntersectRange` 选择两个输入中更宽的列数和相应 collator 列表；它四次调用 `compareLexicographically`：两次判断是否分离、一次选最终低端、一次选最终高端。不同宽度的边界先由 `extendBound` 以 `MinNotNullDatum`/`MaxValueDatum` 补齐；同值时再用“低端或高端、开或闭”打破平局。
+2. 优化阶段消费范围形态：`detacher.rs` 用 `IsPoint` 比较 CNF 候选，并在优化器开关 `Fix54337` 打开时先用 `Subset` 选择更窄集合；普通候选互不覆盖时调用 `IntersectRanges`，追加后缀后的有序集合由 `ranger.rs::IntersectSortedRanges` 线性求交。比较或 collator 失败时调用方保守保留原范围。
+3. 单范围求交 `IntersectRange` 选择两个输入中更宽的列数和相应 collator 列表；它四次调用 `compareLexicographically`：两次判断是否分离、一次选最终低端、一次选最终高端。共同列先经 `indexOrderDatum` 把 ENUM、SET、BIT 转成索引数值序；不同宽度时不再填充 `MinNotNullDatum`/`MaxValueDatum`，而按短边界是低/高端及开/闭直接判定其位于全部后缀之前或之后。
 4. 访问路径和物理计划据此分类：`OnlyPointRange` 分别使用 nullable/non-nullable 点判断；物理索引/表扫描用 `IsFullRange` 判断 full scan；唯一索引还要求单个、等宽、非 NULL 点范围才视为 point get。
 5. 统计估算读取同一结构：`GetRowCountByIndexRanges` 用 `IsFullRange` 决定是否可走全范围快捷路径，`getPseudoRowCountByIndexRanges` 用 `PrefixEqualLen` 计算组合索引等值前缀。
 6. 生成存储请求时，`Encode` 将 Datum 边界编码为字节；开低端向后推进，闭高端也向后推进，从而让最终字节区间统一为 `[start,end)`。编码错误先交给 `errctx::Context::HandleError`，由上下文决定返回错误还是吞掉并继续使用空编码结果。
@@ -49,13 +49,13 @@
 
 `Ranges` 拥有 `Vec<Range>`，不同于 Go 的 `[]*Range`：Rust 集合不能保存 nil `Range` 元素。Go nil slice 在部分 API 语义上改用 `Option<Ranges>`/`Option<Box<dyn MutableRanges>>` 表达；但当前 `Ranges::CloneForPlanCache` 对任何已存在的 `Ranges` 都返回 `Some`，因为 Rust 的 `Vec` 自身没有 nil 状态。`Range::Equal` 的参数用 `Option<&Range>` 表示 Go 的 nil 指针。
 
-开闭状态只存于 `LowExclude`/`HighExclude`；无穷不是额外枚举，而由 `KindMinNotNull`、`KindMaxValue` 以及特定整型极值在不同语境中承担。`compareLexicographically` 只克隆并补齐局部边界，不修改输入；`Encode` 消耗并复用输入 `Vec<u8>`；其余判断方法只读。`Clone` 深拷贝 Datum 容器和 collator 对象，避免计划缓存副本共享可变范围状态。
+开闭状态只存于 `LowExclude`/`HighExclude`；无穷不是额外枚举，而由 `KindMinNotNull`、`KindMaxValue` 以及特定整型极值在不同语境中承担。前缀边界还存在“低于包括 NULL 在内的全部后缀”这一逻辑位置，`compareLexicographically` 直接用边界属性表达它，不构造伪 Datum；比较不修改输入。`Encode` 消耗并复用输入 `Vec<u8>`；其余判断方法只读。`Clone` 深拷贝 Datum 容器和 collator 对象，避免计划缓存副本共享可变范围状态。
 
 ## 依赖与调用关系
 
 上游调用分为四类：
 
-- 范围构造与合并：`pkg/util/ranger/detacher.rs` 直接调用 `IsPoint`、`Subset`、`IntersectRanges` 和 `MemUsage`；`pkg/util/ranger/ranger.rs` 调用 `IsPoint` 并累计 Datum 内存。
+- 范围构造与合并：`pkg/util/ranger/detacher.rs` 直接调用 `IsPoint`、`Subset`、`IntersectRanges` 和 `MemUsage`；`pkg/util/ranger/ranger.rs` 还复用 crate 内的 `compareLexicographically`/`checkCollators` 实现有序集合交集并累计结果内存。
 - 规划器访问路径：`pkg/planner/util/path.rs::OnlyPointRange` 调用 nullable/non-nullable 点判断；`pkg/planner/core/operator/physicalop/{physical_index_scan.rs,physical_table_scan.rs}` 持有 `Ranges` 并调用 `IsFullRange`、`IsPointNonNullable`、`String` 和 `MemUsage`。
 - 基数估算：`pkg/planner/cardinality/{row_count_index.rs,pseudo.rs}` 分别调用 `IsFullRange`、`IsPoint`、`PrefixEqualLen`。
 - 计划数据模型：logical/physical scan、index join、selectivity 等多个 planner 结构直接把 `Range` 或 `Ranges` 作为字段，证明它是规划主链的共享值类型，而非 ranger 内部临时对象。
@@ -81,7 +81,7 @@ RustCodeGraph `status` 显示索引包含本文件并识别 56 个符号，文�
 
 并发约束主要体现在重建接口：`RangeRebuildContext` 要求 `Send + Sync`，使上下文可安全作为跨线程边界的 trait object；`MutableRanges` 自身没有声明 `Send + Sync`，是否跨线程共享由具体持有者和实现决定。普通 `Ranges::Rebuild` 不保存上下文且立即成功。
 
-资源均为内存所有权资源：`Range::Clone` 克隆 Datum 和 collator 对象；`IntersectRange` 为结果分配边界/Collator 容器并克隆所选数据；临时补齐向量在比较结束时释放；`Encode` 复用调用方传入缓冲的容量后把所有权随返回值交回。`MemUsage` 是估算值，不负责分配限额或释放，并且明确不计 collator 实例本体。
+资源均为内存所有权资源：`Range::Clone` 克隆 Datum 和 collator 对象；`IntersectRange` 为结果分配边界/Collator 容器并克隆所选数据；索引序转换只产生当前比较列的临时 Datum；`Encode` 复用调用方传入缓冲的容量后把所有权随返回值交回。`MemUsage` 是估算值，不负责分配限额或释放，并且明确不计 collator 实例本体。
 
 ## 与 Go 版本的对应关系
 
@@ -93,12 +93,12 @@ RustCodeGraph `status` 显示索引包含本文件并识别 56 个符号，文�
 - Go `unsafe.Sizeof(Range{})` 对应 Rust `size_of::<Range>()`；两者的数值均与各自 ABI 有关，测试只验证本实现内部公式，不要求跨语言字节数相等。
 - Rust `formatDatum` 显式提取浮点、十进制、日期时间、时长、bytes、string、ENUM、SET、JSON、binary literal/bit 的用户可见值。`types_test.rs` 校验命名数据类型以及十进制和日期时间边界的显示。
 
-Rust 测试复现 Go 的点范围、全范围、内存公式和大量交集案例，并额外检查多列交集保留粒度/Collator 数量。当前 Rust 独立测试未直接覆盖 `Encode`、`Subset`、`PrefixEqualLen`、`Redact`、`Equal`、`MutableRanges` 的全部分支；这些不能仅凭已有测试声称完全验证。
+Rust 测试复现 Go 的点范围、全范围、内存公式和大量交集案例，并额外检查多列交集保留粒度/Collator 数量、nullable suffix 前缀关系，以及 ENUM/SET/BIT 的索引数值序和 BIT 严格转换错误。当前 Rust 独立测试未直接覆盖 `Encode`、`Subset`、`PrefixEqualLen`、`Redact`、`Equal`、`MutableRanges` 的全部分支；这些不能仅凭已有测试声称完全验证。
 
 ## 扩展指南
 
 - 新增范围形态判断时，优先放在 `impl Range`，并明确 NULL、`MinNotNull`/`MaxValue`、整数极值、开闭端点和多列宽度语义；若是集合属性则放在 `impl Ranges`。同步扩展独立的 `pkg/util/ranger/types_test.rs`，并与 `types_test.go` 的对应语义核对，禁止把测试内嵌回生产文件。
-- 修改比较或求交时必须同时检查 `extendBound`、`compareLexicographically`、`IntersectRange` 的组合不变量，至少覆盖交换输入对称性、相接但因开区间为空、不同列宽、较细粒度范围和 collator 不匹配。错误与空交集的 `Option` 区分是调用契约，不能无调用方迁移就改变。
+- 修改比较或求交时必须同时检查 `indexOrderDatum`、`compareLexicographically`、`IntersectRange` 的组合不变量，至少覆盖交换输入对称性、nullable suffix、相接但因开区间为空、不同列宽、ENUM/SET/BIT 索引序、严格转换错误、较细粒度范围和 collator 不匹配。错误与空交集的 `Option` 区分是调用契约，不能无调用方迁移就改变。
 - 新增 Datum 类型或格式时，需同步审查 `formatDatum` 的左右边界极值显示和脱敏行为；不要让 Rust `Debug` 表示泄露成用户诊断文本。若输出被用于 EXPLAIN，还要核对 `physical_index_scan.rs::ranges_to_string`。
 - 修改 `Encode` 时必须维持 KV `[start,end)` 契约、缓冲复用、时区语义和 `errctx` 处理顺序；应在独立测试中覆盖低端开/闭、高端开/闭、编码错误被提升/消解两类策略，而不能只比较可读字符串。
 - 扩展 `MutableRanges` 时应保留对象安全，并评估是否需要为 trait 本身增加 `Send + Sync`；普通 `Ranges` 的空操作重建不能被误认为所有动态范围都无需上下文。若计划缓存要求可空语义，需要明确设计 `Option`，不能用空 `Vec` 偷换 nil。

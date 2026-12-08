@@ -18,8 +18,8 @@
 // 覆盖：点范围判定与字符串展示、full range（含无符号 handle）、内存估算、
 // 多列/单列区间交集（空集、子集、重叠）以及交集后粒度与 collator 数量保持。
 
-use crate::test_support_aster_unit_test::int_range;
-use crate::{EmptyRangeSize, Range, Ranges, collate, types};
+use crate::test_support_aster_unit_test::{int_range, ranger_context};
+use crate::{EmptyRangeSize, IntersectSortedRanges, Range, Ranges, UnionRanges, collate, types};
 
 #[test]
 fn decimal_and_datetime_bounds_use_sql_range_text() {
@@ -74,6 +74,10 @@ fn intersection(left: &Range, right: &Range) -> Option<Range> {
     let (result, error) = left.IntersectRange((*types::StrictContext).clone(), right);
     assert!(error.is_none());
     result
+}
+
+fn range_strings(ranges: &Ranges) -> Vec<String> {
+    ranges.iter().map(Range::String).collect()
 }
 
 /// 验证 Range 的 String 展示与 IsPointNonNullable 点范围判定。
@@ -288,6 +292,47 @@ fn test_intersection_empty() {
 /// 验证内层区间完全落在外层时，交集等于内层（含开闭区间）。
 #[test]
 fn test_intersection_subset() {
+    let nullable_point = Range {
+        LowVal: vec![types::NewIntDatum(1), types::Datum::default()],
+        HighVal: vec![types::NewIntDatum(1), types::Datum::default()],
+        Collators: collate::GetBinaryCollatorSlice(2),
+        ..Range::default()
+    };
+    for exclude in [false, true] {
+        for lower in [false, true] {
+            let mut prefix = build_range(&[0], &[2], false, false);
+            if lower {
+                prefix.LowVal[0] = types::NewIntDatum(1);
+                prefix.LowExclude = exclude;
+            } else {
+                prefix.HighVal[0] = types::NewIntDatum(1);
+                prefix.HighExclude = exclude;
+            }
+            for reverse in [false, true] {
+                let (left, right) = if reverse {
+                    (&nullable_point, &prefix)
+                } else {
+                    (&prefix, &nullable_point)
+                };
+                let got = intersection(left, right);
+                if exclude {
+                    assert!(
+                        got.is_none(),
+                        "exclusive prefix must not intersect nullable suffix: left={} right={}",
+                        left.String(),
+                        right.String()
+                    );
+                } else {
+                    assert_eq!(
+                        got.expect("closed prefix must include nullable suffix")
+                            .String(),
+                        nullable_point.String()
+                    );
+                }
+            }
+        }
+    }
+
     let cases = [
         (
             int_range(1, 5, false, false),
@@ -385,4 +430,273 @@ fn test_multicolumn_intersection_keeps_granularity() {
     let result = intersection(&outer, &inner).unwrap();
     assert_eq!(result.String(), "(1 3,1 4]");
     assert_eq!(result.Collators.len(), 2);
+}
+
+/// 验证有序范围线性求交、索引存储顺序、配额回退和非法输入保护。
+#[test]
+fn test_intersect_sorted_ranges() {
+    let context = ranger_context();
+
+    for values in [
+        vec![
+            types::NewMysqlEnumDatum(types::Enum {
+                Name: "a".to_owned(),
+                Value: 1,
+            }),
+            types::NewMysqlEnumDatum(types::Enum {
+                Name: "z".to_owned(),
+                Value: 2,
+            }),
+            types::NewMysqlEnumDatum(types::Enum {
+                Name: "b".to_owned(),
+                Value: 3,
+            }),
+        ],
+        vec![
+            types::NewMysqlSetDatum(
+                types::Set {
+                    Name: "a".to_owned(),
+                    Value: 1,
+                },
+                String::new(),
+            ),
+            types::NewMysqlSetDatum(
+                types::Set {
+                    Name: "z".to_owned(),
+                    Value: 2,
+                },
+                String::new(),
+            ),
+            types::NewMysqlSetDatum(
+                types::Set {
+                    Name: "a,z".to_owned(),
+                    Value: 3,
+                },
+                String::new(),
+            ),
+        ],
+    ] {
+        let bound = |value: types::Datum| vec![types::NewIntDatum(0), value];
+        let wide = Ranges(vec![Range {
+            LowVal: bound(values[0].clone()),
+            HighVal: bound(values[2].clone()),
+            Collators: collate::GetBinaryCollatorSlice(2),
+            ..Range::default()
+        }]);
+        let points = Ranges(
+            values
+                .into_iter()
+                .map(|value| Range {
+                    LowVal: bound(value.clone()),
+                    HighVal: bound(value),
+                    Collators: collate::GetBinaryCollatorSlice(2),
+                    ..Range::default()
+                })
+                .collect(),
+        );
+        for expected in [Ranges(vec![points[1].clone()]), points.clone()] {
+            for reverse in [false, true] {
+                let (left, right) = if reverse {
+                    (&expected, &wide)
+                } else {
+                    (&wide, &expected)
+                };
+                let (actual, fallback) =
+                    IntersectSortedRanges(&context, left, right, 0, false).unwrap();
+                assert!(!fallback);
+                assert_eq!(range_strings(&actual), range_strings(&expected));
+            }
+        }
+    }
+
+    for mysql_bit in [false, true] {
+        for width in [-1, 2, 8] {
+            let bit = |value| {
+                let literal = types::NewBinaryLiteralFromUint(value, width);
+                if mysql_bit {
+                    types::NewMysqlBitDatum(literal)
+                } else {
+                    types::NewBinaryLiteralDatum(literal)
+                }
+            };
+            let bound = |value| vec![types::NewIntDatum(1), value];
+            let wide = Ranges(vec![Range {
+                LowVal: bound(types::MinNotNullDatum()),
+                HighVal: bound(bit(512)),
+                HighExclude: true,
+                Collators: collate::GetBinaryCollatorSlice(2),
+                ..Range::default()
+            }]);
+            let points = Ranges(
+                [255, 256, 511, 512]
+                    .into_iter()
+                    .map(|value| {
+                        let datum = bit(value);
+                        Range {
+                            LowVal: bound(datum.clone()),
+                            HighVal: bound(datum),
+                            Collators: collate::GetBinaryCollatorSlice(2),
+                            ..Range::default()
+                        }
+                    })
+                    .collect(),
+            );
+            let expected = Ranges(points[..3].to_vec());
+            for reverse in [false, true] {
+                let (left, right) = if reverse {
+                    (&points, &wide)
+                } else {
+                    (&wide, &points)
+                };
+                let (actual, fallback) =
+                    IntersectSortedRanges(&context, left, right, 0, false).unwrap();
+                assert!(!fallback);
+                assert_eq!(range_strings(&actual), range_strings(&expected));
+            }
+        }
+    }
+
+    for mysql_bit in [false, true] {
+        for overflow in [false, true] {
+            let mut literal = types::BinaryLiteral(vec![0; 9]);
+            literal.0[8] = 255;
+            if overflow {
+                literal.0[0] = 1;
+            }
+            let datum = if mysql_bit {
+                types::NewMysqlBitDatum(literal)
+            } else {
+                types::NewBinaryLiteralDatum(literal)
+            };
+            let point = Ranges(vec![Range {
+                LowVal: vec![datum.clone()],
+                HighVal: vec![datum],
+                Collators: collate::GetBinaryCollatorSlice(1),
+                ..Range::default()
+            }]);
+            let wide = Ranges(vec![Range {
+                LowVal: vec![types::MinNotNullDatum()],
+                HighVal: vec![types::NewUintDatum(512)],
+                HighExclude: true,
+                Collators: collate::GetBinaryCollatorSlice(1),
+                ..Range::default()
+            }]);
+            for reverse in [false, true] {
+                let (left, right) = if reverse {
+                    (&point, &wide)
+                } else {
+                    (&wide, &point)
+                };
+                let result = IntersectSortedRanges(&context, left, right, 0, false);
+                if overflow {
+                    assert!(result.is_err());
+                } else {
+                    let (actual, fallback) = result.unwrap();
+                    assert!(!fallback);
+                    assert_eq!(range_strings(&actual), range_strings(&point));
+                }
+            }
+        }
+    }
+
+    for open in [false, true] {
+        let mut left = Ranges::default();
+        let mut right = Ranges::default();
+        for i in 0_i64..32 {
+            left.push(Range {
+                LowVal: vec![types::NewIntDatum(i * 3)],
+                HighVal: vec![types::NewIntDatum(i * 3 + 1)],
+                LowExclude: open,
+                Collators: collate::GetBinaryCollatorSlice(1),
+                ..Range::default()
+            });
+            right.push(Range {
+                LowVal: vec![types::NewIntDatum(i * 3), types::Datum::default()],
+                HighVal: vec![types::NewIntDatum(i * 3 + 2), types::NewIntDatum(2)],
+                HighExclude: open,
+                Collators: collate::GetBinaryCollatorSlice(2),
+                ..Range::default()
+            });
+        }
+        for merge in [false, true] {
+            let pairwise = left
+                .IntersectRanges(context.TypeCtx.clone(), right.clone())
+                .expect("matching collators");
+            let expected = UnionRanges(&context, pairwise, merge).unwrap();
+            for reverse in [false, true] {
+                let (lhs, rhs) = if reverse {
+                    (&right, &left)
+                } else {
+                    (&left, &right)
+                };
+                let (actual, fallback) =
+                    IntersectSortedRanges(&context, lhs, rhs, 0, merge).unwrap();
+                assert!(!fallback);
+                assert_eq!(range_strings(&actual), range_strings(&expected));
+
+                let (limited, fallback) =
+                    IntersectSortedRanges(&context, lhs, rhs, 1, merge).unwrap();
+                assert!(fallback);
+                assert!(limited.is_empty());
+            }
+        }
+    }
+
+    let make_range = |low, high| build_range(&[low], &[high], false, false);
+    let left = Ranges(vec![make_range(0, 10)]);
+    let right = Ranges(vec![make_range(0, 1), make_range(2, 3), make_range(4, 10)]);
+    for merge in [false, true] {
+        let expected = UnionRanges(
+            &context,
+            left.IntersectRanges(context.TypeCtx.clone(), right.clone())
+                .expect("matching collators"),
+            merge,
+        )
+        .unwrap();
+        for reverse in [false, true] {
+            let (lhs, rhs) = if reverse {
+                (&right, &left)
+            } else {
+                (&left, &right)
+            };
+            let before = (range_strings(lhs), range_strings(rhs));
+            let (actual, fallback) = IntersectSortedRanges(&context, lhs, rhs, 0, merge).unwrap();
+            assert!(!fallback);
+            assert_eq!(range_strings(&actual), range_strings(&expected));
+            assert_eq!(before, (range_strings(lhs), range_strings(rhs)));
+        }
+    }
+
+    for right in [Ranges::default(), Ranges(vec![make_range(11, 12)])] {
+        let (actual, fallback) = IntersectSortedRanges(&context, &left, &right, 0, true).unwrap();
+        assert!(!fallback);
+        assert!(actual.is_empty());
+    }
+    for invalid in [
+        Ranges(vec![make_range(3, 4), make_range(0, 1)]),
+        Ranges(vec![make_range(0, 3), make_range(2, 4)]),
+    ] {
+        assert!(IntersectSortedRanges(&context, &left, &invalid, 0, true).is_err());
+    }
+}
+
+/// 以 Go benchmark 的规模做确定性烟测，防止线性扫描退化或漏掉不相交输入。
+#[test]
+fn benchmark_intersect_sorted_ranges() {
+    let context = ranger_context();
+    for size in [16_i64, 128, 1024] {
+        for disjoint in [false, true] {
+            let mut left = Ranges::default();
+            let mut right = Ranges::default();
+            for i in 0..size {
+                left.push(build_range(&[i * 4], &[i * 4 + 1], false, false));
+                let start = i * 4 + if disjoint { 2 } else { 0 };
+                right.push(build_range(&[start], &[start + 1], false, false));
+            }
+            let (actual, fallback) =
+                IntersectSortedRanges(&context, &left, &right, 0, true).unwrap();
+            assert!(!fallback);
+            assert_eq!(actual.len(), if disjoint { 0 } else { size as usize });
+        }
+    }
 }

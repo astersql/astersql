@@ -28,7 +28,8 @@
 use crate::checker_impl::conditionChecker;
 use crate::points_impl::{builder, point};
 use crate::ranger_impl::{
-    convertStringFTToBinaryCollate, hasPrefix, newFieldType, points2EqOrInCond, points2Ranges,
+    IntersectSortedRanges, convertStringFTToBinaryCollate, hasPrefix, newFieldType,
+    points2EqOrInCond, points2Ranges,
 };
 use crate::{
     AppendRanges2PointRanges, FullRange, Ranges, UnionRanges, ast, chunk, collate, errors, mysql,
@@ -542,6 +543,52 @@ fn chooseBetweenRangeAndPoint(
 }
 
 impl rangeDetacher<'_, '_> {
+    // Restore leading-column constraints that remained outside the suffix
+    // ranges appended to a point prefix.
+    fn intersectAppendedRanges(
+        &self,
+        res: &mut DetachRangeResult,
+        best: Option<&cnfItemRangeResult>,
+    ) {
+        if !fixcontrol::GetBoolWithDefault(
+            &self.sctx.OptimizerFixControl,
+            fixcontrol::Fix54337,
+            false,
+        ) {
+            return;
+        }
+        let Some(bestRange) = best.and_then(|candidate| candidate.rangeResult.as_ref()) else {
+            return;
+        };
+        let (intersection, fallback) = match IntersectSortedRanges(
+            self.sctx,
+            &res.Ranges,
+            &bestRange.Ranges,
+            self.rangeMaxSize,
+            self.mergeConsecutive,
+        ) {
+            Ok(result) => result,
+            Err(_) => return,
+        };
+        if fallback {
+            self.sctx.RecordRangeFallback(self.rangeMaxSize);
+            return;
+        }
+        res.Ranges = intersection;
+        res.AccessConds = AppendConditionsIfNotExist(
+            self.sctx.ExprCtx.GetEvalCtx(),
+            res.AccessConds.clone(),
+            bestRange.AccessConds.clone(),
+        );
+        // Access conditions can be approximate for prefix indexes, so neither
+        // candidate's residual filters may be removed merely by intersecting.
+        res.RemainedConds = AppendConditionsIfNotExist(
+            self.sctx.ExprCtx.GetEvalCtx(),
+            res.RemainedConds.clone(),
+            bestRange.RemainedConds.clone(),
+        );
+    }
+
     // detachCNFCondAndBuildRangeForIndex will detach the index filters from table filters. These conditions are connected with `and`
     // It will first find the point query column and then extract the range query column.
     // considerDNF is true means it will try to extract access conditions from the DNF expressions.
@@ -727,6 +774,7 @@ impl rangeDetacher<'_, '_> {
                         }
                         res.EqOrInCount += tailRes.EqOrInCount;
                     }
+                    self.intersectAppendedRanges(&mut res, bestCNFItemRes.as_ref());
                     return Ok(res);
                 }
                 res.RemainedConds.extend(tailRes.RemainedConds.clone());

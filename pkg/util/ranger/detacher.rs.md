@@ -10,7 +10,7 @@
 
 1. 识别单列或复合索引前缀上的 EQ、NullEQ、IN、IS NULL 和范围谓词，合并同一列的多个约束，并保持“索引列必须从第一列连续命中”的不变量（`getPotentialEqOrInColOffset`、`ExtractEqAndInCondition`）。
 2. 分别处理 CNF 与 DNF：CNF 先取连续 EQ/IN 前缀，再为下一列附加范围；DNF 必须逐个 OR 分支都能得到 access range，否则退化为全范围并保留整体 filter（`detachCNFCondAndBuildRangeForIndex`、`detachDNFCondAndBuildRangeForIndex`）。
-3. 在多个 CNF 子项、点范围与非点范围之间选择更有选择性的结果；修复开关 `Fix54337` 控制是否尝试 subset/intersection，`Fix44389` 控制特定非点多列结果的选择（`extractBestCNFItemRanges`、`mergeTwoCNFRanges`、`chooseBetweenRangeAndPoint`）。
+3. 在多个 CNF 子项、点范围与非点范围之间选择更有选择性的结果；修复开关 `Fix54337` 控制是否尝试 subset/intersection，并在后缀列追加完成后把完整列约束与最佳 CNF 候选再次求交，`Fix44389` 控制特定非点多列结果的选择（`extractBestCNFItemRanges`、`mergeTwoCNFRanges`、`intersectAppendedRanges`、`chooseBetweenRangeAndPoint`）。
 4. 遵守 `rangeMaxSize` 的内存上限。范围爆炸时记录 fallback，并把未安全用于 range 的条件送回残留条件；`points2Ranges` 报告无效 TIMESTAMP 端点时也回退宽范围，但由 ranger 区分语义回退与内存记录。
 5. 为 `index(tidb_shard(a), a, ...)` 补生成列前缀条件；EQ 计算一个 shard 值，IN 展开为若干 `(tidb_shard(a)=x AND a=v)` 的析取（`AddExpr4EqAndInCondition` 及 `AddGcColumn*`）。
 6. 提供选择率估算和规则优化使用的轻量辅助：按单列提取条件、按列合并 DNF item、去重追加条件（`ExtractAccessConditionsForColumn`、`DetachCondsForColumn`、`MergeDNFItems4Col`、`AppendConditionsIfNotExist`）。
@@ -26,6 +26,7 @@
 - `detachColumnCNFConditions` / `detachColumnDNFConditions`：借助 `conditionChecker` 提取单列 access 条件。DNF 任一分支无可用 access 条件时整棵 DNF 放弃；前缀索引或 collation 近似导致 `shouldReserve` 时仍保留 filter。
 - `ExtractEqAndInCondition`：按索引列归位 EQ/IN 类条件，以端点交集合并同列多条件，产生空交集时提前返回空 range，并在参数可能被覆盖时标记跳过计划缓存。
 - `extractBestCNFItemRanges` / `cnfItemRangeResult`：递归构造每个 CNF item 的 range，以是否为等长点范围、最小/最大覆盖列数比较候选。
+- `rangeDetacher::intersectAppendedRanges`：仅在 `Fix54337` 打开且存在最佳 CNF 候选时调用 `IntersectSortedRanges`；成功后用交集替换已追加后缀的 ranges，并去重补入候选的 access/remained conditions。错误或配额回退都保守保留原 ranges，后者还记录 range fallback。
 - `excludeToIncludeForIntPoint` / `allSinglePoints`：将整数开边界等价移动为闭边界，并判断一组区间是否全为单点；覆盖 `i64`/`u64` 边界及不可满足区间。
 - `MergeDNFItems4Col`：按 `Column.UniqueID` 合并同列、可建 range 的 DNF item；跳过多列条件和 `_tidb_rowid`，避免选择率递归失控。
 - `AddExpr4EqAndInCondition`、`NeedAddGcColumn4ShardIndex`、`IsValidShardIndex`：分片索引识别、准入检查与条件重写的公开 API。
@@ -39,6 +40,8 @@
 其余情况走 CNF。`ExtractEqAndInCondition` 先寻找连续 EQ/IN 前缀并对同列条件求交；随后 `ranger.rs::buildRangeOnColsByCNFCond` 把第一列端点变成 ranges，再逐列用 `appendPoints2Ranges` 追加，非等值尾列则先求端点交集。前缀索引且允许合并时，代码额外保留未合并的 `pointRanges`，防止 `UnionRanges` 把点变成连续区间后无法继续追加后缀列。
 
 启用 `considerDNF` 时，代码还会递归评估各 CNF item，选择覆盖列更多的点范围或更有选择性的交集。已有 EQ/IN 前缀后，剩余列通过 `detachCondAndBuildRange` 递归构造并追加到点范围；追加产生 range-size fallback 时，尾部 access 条件重新归入 residual。没有等值前缀时，则对第一列运行 `detachColumnCNFConditions` 和 `buildCNFIndexRange`。简化入口将 `considerDNF=false`，只逐项检查下一索引列并构造 CNF range。
+
+后缀追加和 `EqCondCount`/`EqOrInCount` 更新完成后，`intersectAppendedRanges` 将当前完整列 ranges 与此前选出的最佳 CNF item ranges 做有序线性交集。只有交集成功且未超过配额时才替换结果，并把参与交集的条件去重并入 access/remained；比较、collator 或编码错误以及配额 fallback 都保留原扫描范围，避免把未证明安全的交集用于访问路径。
 
 分片索引重写是独立流程。`AddExpr4EqAndInCondition` 将条件映射到索引列，拒绝同列重复条件或非 EQ/IN 表达式；`NeedAddGcColumn4ShardIndex` 验证索引首列是 `tidb_shard` 生成列且第二列正是其参数。EQ 要求除首列外所有索引列均有稳定常量，然后求值生成列；IN 则对每个常量求 shard 值并重建 OR-of-AND 表达式。
 
@@ -59,13 +62,13 @@
 - `selectivity.rs` 使用 `MergeDNFItems4Col` 防止 DNF 选择率递归，并分别用 `ExtractAccessConditionsForColumn` 或 `DetachCondAndBuildRangeForIndex` 计算列/索引 ranges。
 - `cross_estimation.rs`、`transformation_rules.rs` 和 `logical_datasource.rs` 使用 `DetachCondsForColumn` 做单列 access/filter 划分。
 
-下游依赖分三层：`checker.rs::conditionChecker` 判断表达式能否安全成为 access 条件；`points.rs::builder` 将表达式变为排序端点；`ranger.rs` 的 `points2Ranges`、`appendPoints2Ranges`、`buildRangeOnColsByCNFCond`、`buildCNFIndexRange`、`UnionRanges` 和 `AppendRanges2PointRanges` 完成区间物化与合并。表达式组合、相等比较、列提取和求值来自 `astersql-expression`；修复开关来自 `astersql-planner-util-fixcontrol`；上下文与 fallback 记录来自 `astersql-util-ranger-context`；元数据常量来自 `astersql-meta-model`。
+下游依赖分三层：`checker.rs::conditionChecker` 判断表达式能否安全成为 access 条件；`points.rs::builder` 将表达式变为排序端点；`ranger.rs` 的 `points2Ranges`、`appendPoints2Ranges`、`buildRangeOnColsByCNFCond`、`buildCNFIndexRange`、`IntersectSortedRanges`、`UnionRanges` 和 `AppendRanges2PointRanges` 完成区间物化、求交与合并。表达式组合、相等比较、列提取和求值来自 `astersql-expression`；修复开关来自 `astersql-planner-util-fixcontrol`；上下文与 fallback 记录来自 `astersql-util-ranger-context`；元数据常量来自 `astersql-meta-model`。
 
 `Cargo.toml` 将 Go 包映射声明为 `pkg/util/ranger`，且 `autotests=false`；因此 Rust 测试不是 Cargo 自动发现的同文件测试，而由 `lib.rs` 显式挂载 `ranger_test.rs`、`migration_aster_unit_test.rs`、`bench_test.rs` 等独立模块。
 
 ## 错误处理与边界
 
-可恢复的构造/求值错误通过 `GoResult<T> = Result<T, errors::Error>` 向上传递，并在 `UnionRanges`、表达式求值或端点构造边界使用 `errors::Trace` 保留错误链。range intersection 的接口以 `Option` 表示失败；失败时不返回不可信交集，而是退回候选选择启发式。内存超限不是函数错误：上下文记录 fallback，函数返回更宽的 range 并保留额外 filter。无效 TIMESTAMP 端点也是成功的安全回退，但 `detachDNFCondAndBuildRangeForIndex` 不再额外调用 `RecordRangeFallback`，避免把语义原因记成内存告警。
+可恢复的构造/求值错误通过 `GoResult<T> = Result<T, errors::Error>` 向上传递，并在 `UnionRanges`、表达式求值或端点构造边界使用 `errors::Trace` 保留错误链。单个候选的 `IntersectRanges` 以 `Option` 表示失败；失败时退回候选选择启发式。追加后缀后的 `IntersectSortedRanges` 用 `Result<(Ranges,bool)>` 区分错误、精确结果与配额回退，`intersectAppendedRanges` 在错误或回退时都保留原范围，且只为配额回退调用 `RecordRangeFallback`。无效 TIMESTAMP 端点也是成功的安全回退，但 `detachDNFCondAndBuildRangeForIndex` 不再额外记录内存告警。
 
 重要正确性边界包括：DNF 任一可满足分支无 access 条件时不能只扫描其它分支；nullable unique index 的 `col <=> NULL` 不进入 point-get 等值路径；不同 collation 的字符串条件不能直接视为等值前缀；非整数严格不等式不参与“边界合成等值”路径；前缀索引条件通常必须重检；参数或 deferred 常量不作为稳定的相同值依据。
 
@@ -83,12 +86,13 @@
 
 Rust 的 `valueInfo` 虽为 `pub struct`，字段保持私有，对应 Go 未导出类型的封装意图。
 
-测试覆盖程度并不等价。Go 的 `ranger_test.go` 包含大量 SQL 级前缀索引、shard index、fallback、DNF 最小 access 数和 collation 场景；Rust 的 `ranger_test.rs` 与 `migration_aster_unit_test.rs` 已覆盖核心 EQ/DNF、前缀截断与 residual、有限配额回退、分区不合并、简化入口、binary collation，以及单列拆分，但当前 shard-index Rust 测试只证明普通非分片 EQ/IN 不被改写，没有覆盖合法 `tidb_shard` EQ/IN 的正向展开。
+测试覆盖程度并不等价。Go 的 `ranger_test.go` 包含大量 SQL 级前缀索引、shard index、fallback、DNF 最小 access 数和 collation 场景；Rust 的 `ranger_test.rs` 与 `migration_aster_unit_test.rs` 已覆盖核心 EQ/DNF、前缀截断与 residual、有限配额回退、分区不合并、简化入口、binary collation，以及单列拆分。本次 `test_intersect_appended_ranges_with_full_column_constraints` 以 Go `issue72780` 的约束形状验证完整列 ranges 会与最佳 CNF 候选精确求交；当前 Rust SQL planner 对该复杂查询仍生成 `IndexFullScan`，端到端 EXPLAIN 接线属于独立规划器缺口，不扩入本提交。当前 shard-index Rust 测试也仍只证明普通非分片 EQ/IN 不被改写，没有覆盖合法 `tidb_shard` EQ/IN 的正向展开。
 
 ## 扩展指南
 
 - 新增可建 range 的谓词类型时，先同步修改 `checker.rs` 的可访问性判断、`getPotentialEqOrInColOffset`/`allEqOrIn` 的快速路径和 `points.rs::builder` 的端点语义；只改其中一处会造成条件误提取或无法物化。测试应放在独立的 `ranger_test.rs` 或新的独立 `*_test.rs`，不要嵌入生产文件。
 - 改动 CNF/DNF 选择策略时，重点维护三个不变量：不能丢失 residual filter；只能向点范围追加后缀列；range 配额回退必须仍产生正确的宽范围。同步覆盖 `Fix44389`、`Fix54337` 开关两侧以及 subset、intersection 失败和长 IN 列表。
+- 修改追加后缀后的交集逻辑时，必须覆盖 nullable suffix、单段对多段、access/remained 去重、输入 ranges 不变、比较/编码错误与配额回退；错误和回退路径都不得用空交集覆盖原扫描范围。
 - 优化前缀索引时，需同时验证字符/字节前缀、collation、计划缓存中的 mutable constant，并确保 `shouldReserve` 只在精确等价得到证明时取消。
 - 扩展 shard index 形态时，从 `IsValidShardIndex` 和 `NeedAddGcColumn4ShardIndex` 接入，不要直接放宽 `AddGcColumn*` 的 `unwrap` 前提。至少增加合法 EQ、合法 IN、多列全等值、重复同列条件、错误虚拟表达式、求值错误与空值的 Rust 独立测试，并与 `ranger_test.go::TestShardIndexFuncSuites` 对照。
 - 若接通分区规划器主链，应同步检查 `rule_partition_processor.rs` 的真实调用、分区 collation 语义，以及 `test_partition_path_does_not_merge_distinct_points` 之外的规划级测试；当前仅有函数级证据不足以证明端到端接线。

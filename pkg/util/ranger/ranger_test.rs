@@ -51,6 +51,18 @@ fn in_condition(
     scalar(context, ast::In, args)
 }
 
+/// 用 LogicAnd 折叠多条件，构造一个 CNF 分支。
+fn conjunction(
+    context: &rangerctx::RangerContext<'_>,
+    conditions: Vec<expression::ExprBox>,
+) -> expression::ExprBox {
+    let mut conditions = conditions.into_iter();
+    let first = conditions.next().expect("CNF requires at least one item");
+    conditions.fold(first, |left, right| {
+        scalar(context, ast::LogicAnd, vec![left, right])
+    })
+}
+
 /// 构造 binary collation 的 Varchar 测试列。
 fn string_column() -> expression::Column {
     let mut field_type = field_type(mysql::TypeVarchar);
@@ -176,6 +188,56 @@ fn test_index_range() {
     assert_eq!(result.Ranges.len(), 1);
     assert_eq!(result.Ranges[0].String(), "[4 9,4 +inf]");
     assert_eq!(result.EqCondCount, 1);
+}
+
+/// Go c5b8e96c47b / issue72780：IN 前缀追加后缀 range 后，必须再次与
+/// 原 CNF/DNF 的全列约束求交，不能保留 a=1/2/5 的宽范围。
+#[test]
+fn test_intersect_appended_ranges_with_full_column_constraints() {
+    let mut context = ranger_context();
+    context
+        .OptimizerFixControl
+        .insert(fixcontrol::Fix54337, "ON".to_owned());
+    let a = column(1, 0);
+    let b = column(2, 1);
+    let c = column(3, 2);
+
+    let b_less_or_null = disjunction(
+        &context,
+        vec![
+            comparison(&context, ast::LT, &b, 10),
+            scalar(&context, ast::IsNull, vec![Box::new(b.clone())]),
+        ],
+    );
+    let c_less_or_null = disjunction(
+        &context,
+        vec![
+            comparison(&context, ast::LT, &c, 20),
+            scalar(&context, ast::IsNull, vec![Box::new(c.clone())]),
+        ],
+    );
+    let constrained_zero = disjunction(
+        &context,
+        vec![
+            conjunction(&context, vec![equality(&context, &a, 0), b_less_or_null]),
+            conjunction(
+                &context,
+                vec![
+                    equality(&context, &a, 0),
+                    equality(&context, &b, 10),
+                    c_less_or_null,
+                ],
+            ),
+        ],
+    );
+    let result = detach(
+        &context,
+        vec![in_condition(&context, &a, &[1, 0, 5, 2]), constrained_zero],
+        vec![a, b, c],
+    );
+    let ranges: Vec<_> = result.Ranges.iter().map(Range::String).collect();
+    assert_eq!(ranges, ["[0 NULL,0 10)", "[0 10 NULL,0 10 20)"]);
+    assert!(result.AccessConds.len() >= 2);
 }
 
 /// 非分片索引上 AddExpr4EqAndInCondition 保持原条件。

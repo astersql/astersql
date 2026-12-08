@@ -741,57 +741,32 @@ fn formatDatum(d: types::Datum, isLeftSide: bool) -> String {
     }
 }
 
-// extendBound extends a partial bound slice by appending "infinite" sentinel values.
-// It's used when constructing multi-column index scan ranges.
-// The logic depends on whether the bound is a lower or upper bound,
-// and whether it's open (exclusive) or closed (inclusive):
-//   - Lower Bound (`low == true`):
-// - Open -> append +∞ (represented by MaxInt64): exclude current value, start just above
-//   - Closed -> append –∞ (represented by MinInt64): include all lower values
-//   - Upper Bound (`low == false`):
-// - Open -> append –∞ (represented by MinInt64): exclude current value, stop just below
-//   - Closed -> append +∞ (represented by MaxInt64): include all higher values
-// This padding is essential in multi-column indexes when only a prefix of the columns
-// is constrained. The remaining columns are filled with ±∞ to form complete range bounds.
-// extendBound 给较短边界补齐无穷哨兵，确保多列索引范围比较时维度一致。
-fn extendBound(
-    mut bound: Vec<types::Datum>,
-    lowIndex: usize,
-    highIndex: usize,
-    low: bool,
-    open: bool,
-) -> Vec<types::Datum> {
-    for _i in lowIndex..highIndex {
-        if low {
-            if open {
-                // Open lower bound -> +∞ (exclude the current value)
-                // 开低边界补 +∞，表示排除当前前缀后从更大的后缀开始。
-                bound.push(types::MaxValueDatum());
-            } else {
-                // Closed lower bound -> –∞ (include all lower values)
-                // 闭低边界补 -∞，表示包含当前前缀下所有更小后缀。
-                bound.push(types::MinNotNullDatum());
+// indexOrderDatum preserves the numeric index ordering of ENUM, SET and BIT values.
+fn indexOrderDatum(datum: &types::Datum) -> Result<types::Datum, GoError> {
+    match datum.Kind() {
+        types::KindMysqlEnum => Ok(types::NewUintDatum(datum.GetMysqlEnum().Value)),
+        types::KindMysqlSet => Ok(types::NewUintDatum(datum.GetMysqlSet().Value)),
+        types::KindMysqlBit | types::KindBinaryLiteral => {
+            match datum
+                .GetBinaryLiteral()
+                .ToInt((*types::StrictContext).clone())
+            {
+                Ok(value) => Ok(types::NewUintDatum(value)),
+                Err(error) => Err(error.error.into()),
             }
-        } else if open {
-            // Open upper bound -> –∞ (exclude the current value)
-            // 开高边界补 -∞，表示停在当前前缀之前。
-            bound.push(types::MinNotNullDatum());
-        } else {
-            // Closed upper bound -> +∞ (include all higher values)
-            // 闭高边界补 +∞，表示包含当前前缀下所有更大后缀。
-            bound.push(types::MaxValueDatum());
         }
+        _ => Ok(datum.clone()),
     }
-    bound
 }
 
 // compareLexicographically compares two bounds from two ranges and returns 0, 1, -1
 // for equal, greater than or less than respectively. It gets the two bounds,
 // collations and if each bound is open (open1, open2) or closed. In addition,
 // it also gets if each bound is lower or upper (low1, low2).
-// Lower bounds logically can be extended with -infinity and upper bounds can be extended with +infinity.
-// compareLexicographically 先补齐边界长度，再逐列按 collator 比较；值相等时用开闭区间和上下界身份打破平局。
-fn compareLexicographically(
+// A shorter prefix is ordered directly from its open/closed and lower/upper
+// attributes because no Datum sentinel sorts below a NULL suffix.
+// compareLexicographically 先比较共同列，再按前缀边界属性和开闭语义确定不同宽度或同值边界的顺序。
+pub(crate) fn compareLexicographically(
     tc: types::Context,
     bound1: &[types::Datum],
     bound2: &[types::Datum],
@@ -803,27 +778,34 @@ fn compareLexicographically(
 ) -> (i32, Option<GoError>) {
     let n1 = bound1.len();
     let n2 = bound2.len();
-    let mut localBound1 = bound1.to_vec();
-    let mut localBound2 = bound2.to_vec();
-
-    if n1 < n2 {
-        // Copy bound1 before extending
-        // Go 里复制后再补齐，避免修改原 slice；同样 clone 后 append。
-        localBound1 = extendBound(localBound1, n1, n2, low1, open1);
-    } else if n2 < n1 {
-        // Copy bound2 before extending
-        localBound2 = extendBound(localBound2, n2, n1, low2, open2);
-    }
-
-    let n = std::cmp::max(n1, n2);
-    for i in 0..n {
-        let cmp = match localBound1[i].Compare(tc.clone(), &localBound2[i], collators[i].as_ref()) {
+    for i in 0..std::cmp::min(n1, n2) {
+        // Datum::Compare uses names for ENUM/SET and bytes for BIT literals.
+        // Range bounds must instead follow their numeric index storage order.
+        let left = match indexOrderDatum(&bound1[i]) {
+            Ok(left) => left,
+            Err(error) => return (0, Some(error)),
+        };
+        let right = match indexOrderDatum(&bound2[i]) {
+            Ok(right) => right,
+            Err(error) => return (0, Some(error)),
+        };
+        let cmp = match left.Compare(tc.clone(), &right, collators[i].as_ref()) {
             Ok(cmp) => cmp,
             Err(error) => return (0, Some(error)),
         };
         if cmp != 0 {
             return (cmp, None);
         }
+    }
+
+    // A closed lower prefix precedes every suffix, including NULL. An open
+    // upper prefix does too; the other prefix bounds follow every suffix.
+    // No Datum sentinel represents these positions outside all suffix values.
+    if n1 < n2 {
+        return (if low1 != open1 { -1 } else { 1 }, None);
+    }
+    if n2 < n1 {
+        return (if low2 != open2 { 1 } else { -1 }, None);
     }
 
     match (open1, open2) {
@@ -874,7 +856,7 @@ fn prefix(
 }
 
 // checkCollators 确保两个 Range 在指定前缀长度内使用相同 collator。
-fn checkCollators(ran1: &Range, ran2: &Range, length: usize) -> bool {
+pub(crate) fn checkCollators(ran1: &Range, ran2: &Range, length: usize) -> bool {
     // Make sure both ran and superRange have the same collations.
     // The current code path for this function always will have same collation
     // for ran and superRange. It is added here for future
