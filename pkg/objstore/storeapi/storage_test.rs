@@ -17,6 +17,12 @@
 
 use crate::{GetHTTPRange, NewPrefix};
 
+#[test]
+fn test_max_upload_parts_commit_e722f8f() {
+    assert_eq!(crate::MaxUploadParts, 10_000);
+    assert_eq!(crate::S3DeleteObjectsLimit, 1_000);
+}
+
 /// WriterOption 的直接 I/O 标志默认关闭，并可与 multipart 参数组合。
 #[test]
 fn test_writer_option_commit_34195a9() {

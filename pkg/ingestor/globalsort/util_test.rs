@@ -508,6 +508,203 @@ fn batched_cleanup_propagates_scan_and_delete_errors() {
 }
 
 #[test]
+fn TestGetAllFileNames() {
+    let names = [
+        "subtask/7/meta.json".to_owned(),
+        "subtask/6/meta.json".to_owned(),
+        "p00000000/subtask/0/0".to_owned(),
+    ];
+    assert_eq!(
+        astersql_ingestor_simplesst::util::GetAllFileNamesFromScan(&["subtask"], || {
+            Ok::<_, crate::Error>(names.to_vec())
+        })
+        .unwrap(),
+        [names[2].clone(), names[1].clone(), names[0].clone()]
+    );
+    assert_eq!(
+        astersql_ingestor_simplesst::util::GetAllFileNamesFromScan(&["subtask"], || {
+            Err::<Vec<String>, _>(crate::Error::InvalidData("walk failed".into()))
+        })
+        .unwrap_err(),
+        crate::Error::InvalidData("walk failed".into())
+    );
+}
+
+struct StreamingCleanupStorage {
+    paths: Vec<String>,
+    walk_error: Option<crate::Error>,
+    delete_error: Option<(usize, crate::Error)>,
+    walks: std::sync::atomic::AtomicUsize,
+    walked: std::sync::atomic::AtomicUsize,
+    batches: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl StreamingCleanupStorage {
+    fn new(paths: Vec<String>) -> Self {
+        Self {
+            paths,
+            walk_error: None,
+            delete_error: None,
+            walks: std::sync::atomic::AtomicUsize::new(0),
+            walked: std::sync::atomic::AtomicUsize::new(0),
+            batches: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Storage for StreamingCleanupStorage {
+    fn read(&self, _path: &str) -> crate::Result<Vec<u8>> {
+        Err(crate::Error::InvalidData("unused read".into()))
+    }
+
+    fn write(&self, _path: &str, _bytes: Vec<u8>) -> crate::Result<()> {
+        Err(crate::Error::InvalidData("unused write".into()))
+    }
+
+    fn list_prefix(&self, _prefix: &str) -> crate::Result<Vec<String>> {
+        Err(crate::Error::InvalidData(
+            "cleanup must use streaming walk".into(),
+        ))
+    }
+
+    fn walk_files(
+        &self,
+        prefix: &str,
+        callback: &mut dyn FnMut(&str) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        assert!(prefix.is_empty());
+        self.walks.fetch_add(1, Ordering::SeqCst);
+        for (index, path) in self.paths.iter().enumerate() {
+            self.walked.fetch_add(1, Ordering::SeqCst);
+            callback(path)?;
+            assert_eq!(
+                self.batches.lock().unwrap().len(),
+                (index + 1) / astersql_objstore::storeapi::S3DeleteObjectsLimit,
+                "full batches must be deleted before the walk continues"
+            );
+        }
+        match &self.walk_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn delete_files(&self, paths: &[String]) -> crate::Result<()> {
+        let mut batches = self.batches.lock().unwrap();
+        batches.push(paths.to_vec());
+        let call = batches.len();
+        match &self.delete_error {
+            Some((error_call, error)) if *error_call == call => Err(error.clone()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn cleanup_file_name(index: usize) -> String {
+    if index % 2 == 0 {
+        format!("subtask/{index}/meta.json")
+    } else {
+        format!("p00000000/subtask2/{index}/0_stat/0")
+    }
+}
+
+#[test]
+fn TestCleanUpFilesBatched() {
+    use std::sync::atomic::Ordering;
+
+    let limit = astersql_objstore::storeapi::S3DeleteObjectsLimit;
+    for file_count in [0, 1, limit, limit + 1, 2 * limit, 2 * limit + 1] {
+        let paths = (0..file_count).map(cleanup_file_name).collect::<Vec<_>>();
+        let store = StreamingCleanupStorage::new(paths.clone());
+        crate::CleanUpFilesInDirectories(&store, &["subtask", "subtask2", "subtask"]).unwrap();
+        assert_eq!(store.walks.load(Ordering::SeqCst), 1);
+        assert_eq!(store.walked.load(Ordering::SeqCst), file_count);
+        let batches = store.batches.lock().unwrap();
+        assert_eq!(batches.len(), file_count.div_ceil(limit));
+        assert!(
+            batches
+                .iter()
+                .all(|batch| !batch.is_empty() && batch.len() <= limit)
+        );
+        assert_eq!(batches.concat(), paths);
+    }
+
+    let store = StreamingCleanupStorage::new(vec![cleanup_file_name(0)]);
+    crate::CleanUpFilesInDirectories(&store, &[]).unwrap();
+    assert_eq!(store.walks.load(Ordering::SeqCst), 0);
+    assert!(store.batches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn TestCleanUpFilesErrors() {
+    use std::sync::atomic::Ordering;
+
+    let limit = astersql_objstore::storeapi::S3DeleteObjectsLimit;
+    for (name, file_count, walk_error, delete_error, expected, walked, calls) in [
+        (
+            "walk",
+            limit + 1,
+            Some(crate::Error::InvalidData("walk failed".into())),
+            None,
+            crate::Error::InvalidData("walk failed".into()),
+            limit + 1,
+            1,
+        ),
+        (
+            "full batch",
+            limit + 1,
+            None,
+            Some((1, crate::Error::InvalidData("delete failed".into()))),
+            crate::Error::InvalidData("delete failed".into()),
+            limit,
+            1,
+        ),
+        (
+            "final batch",
+            limit + 1,
+            None,
+            Some((2, crate::Error::InvalidData("delete failed".into()))),
+            crate::Error::InvalidData("delete failed".into()),
+            limit + 1,
+            2,
+        ),
+        (
+            "canceled",
+            limit,
+            None,
+            Some((1, crate::Error::Cancelled)),
+            crate::Error::Cancelled,
+            limit,
+            1,
+        ),
+        (
+            "canceled before final batch",
+            1,
+            None,
+            Some((1, crate::Error::Cancelled)),
+            crate::Error::Cancelled,
+            1,
+            1,
+        ),
+    ] {
+        let mut store = StreamingCleanupStorage::new(
+            (0..file_count).map(cleanup_file_name).collect::<Vec<_>>(),
+        );
+        store.walk_error = walk_error;
+        store.delete_error = delete_error;
+        assert_eq!(
+            crate::CleanUpFilesInDirectories(&store, &["subtask", "subtask2"]).unwrap_err(),
+            expected,
+            "{name}"
+        );
+        assert_eq!(store.walked.load(Ordering::SeqCst), walked, "{name}");
+        assert_eq!(store.batches.lock().unwrap().len(), calls, "{name}");
+    }
+}
+
+#[test]
 fn divide_merge_sort_exact_targets_and_limits() {
     let files: Vec<String> = (0..4580).map(|i| i.to_string()).collect();
     let groups = DivideMergeSortDataFiles(&files, 8, 1).unwrap();

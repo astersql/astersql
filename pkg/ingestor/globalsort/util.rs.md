@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-1. `CleanUpFiles`、`CleanUpFilesInDirectories` 根据任务目录找出普通路径和随机分区路径下的对象并批量删除；多目录版本只扫描对象存储一次。
+1. `CleanUpFiles`、`CleanUpFilesInDirectories` 根据任务目录找出普通路径和随机分区路径下的对象；多目录版本只扫描对象存储一次，并在遍历期间按公共 S3 删除上限分批删除。
 2. `MockExternalEngine` 将等长的 key/value 输入每四条分块，写出成对的 `.data`/`.stat` 测试文件，使拆分逻辑能稳定覆盖多文件场景。
 3. `SortedKVMeta`、`NewSortedKVMeta` 与其方法把 writer 摘要转换为半开键范围，累加大小、条数、文件统计与冲突信息，并能展开 data/stat 文件清单。
 4. `ExternalMetaCodec` 与 `BaseExternalMeta` 定义“内联元数据 + 外部元数据”的协议；具体 JSON 格式由使用者实现 codec，本文件只按 `ExternalPath` 决定读写哪一种形态。
@@ -17,7 +17,7 @@
 
 - 常量 `META_NAME = "meta.json"` 固定所有计划/子任务元数据的叶子文件名；`MAX_MERGE_SORT_FILE_COUNT_STEP = 4000` 同时封顶单组输入步长和允许的目标文件总数阈值。
 - `CleanUpFiles(store, non_partitioned_dir)` 是单目录兼容入口，直接委托 `CleanUpFilesInDirectories`。
-- `CleanUpFilesInDirectories(store, dirs)` 去除目录两端的 `/`，调用 `astersql_ingestor_simplesst::util::GetAllFileNamesFromScan` 从一次 `store.list_prefix("")` 结果中筛选普通/随机分区文件，再交给 `Storage::delete_files`。
+- `CleanUpFilesInDirectories(store, dirs)` 去除目录两端的 `/`，调用 `astersql_ingestor_simplesst::util::WalkFilesFromScan` 从一次 `store.walk_files("")` 中筛选普通/随机分区文件；缓冲达到 `storeapi::S3DeleteObjectsLimit` 时立即 `delete_files`，遍历完成后再删除最终不足一批的文件。
 - `MockExternalEngine(storage, keys, values)` 校验切片等长，以 `MOCK_ENGINE_KVS_PER_FILE = 4` 分块；data 内容由 `encode_kvs` 编码，stat 内容保存首尾 key 的小端 `u32` 长度和原始字节。
 - `SortedKVMeta` 的公开字段为 `StartKey`、`EndKey`、`TotalKVSize`、`TotalKVCnt`、`MultipleFilesStats`、`ConflictInfo`。`EndKey` 是排他上界。
 - `NewSortedKVMeta(Option<&WriterSummary>)` 对 `None` 或 min/max 同时为空返回默认值，否则复制摘要并用 `next_key(summary.max)` 构造排他上界。
@@ -31,7 +31,7 @@
 
 ## 执行流程
 
-清理流程从 `CleanUpFiles` 或 DXF 的批量入口进入。空目录列表立即成功；非空列表先规范化斜杠，再全量列举一次对象名。`GetAllFileNamesFromScan` 同时识别任务直属路径和形如随机分区前缀下的任务路径，筛选结果最后一次性交给 `delete_files`。因此重复目录不会导致重复扫描，扫描失败时不会进入删除阶段。
+清理流程从 `CleanUpFiles` 或 DXF 的批量入口进入。空目录列表立即成功；非空列表先规范化斜杠，再遍历一次对象名。`WalkFilesFromScan` 同时识别任务直属路径和形如随机分区前缀下的任务路径，保持存储遍历顺序把命中项交给回调。缓冲每达到 1000 个就同步删除并清空，遍历结束后删除余项；因此重复目录不会导致重复扫描或重复命中，也不会让完整文件列表驻留内存。
 
 元数据汇总流程通常始于 writer 关闭回调产生的 `WriterSummary`。`NewSortedKVMeta` 将 `[min, max]` 转换为 `[StartKey, next_key(max))`；后续 `MergeSummary` 再调用 `Merge`。若来源为空元数据则忽略；若接收者为空则完整克隆来源；否则键下界取字典序最小值、上界取最大值，计数按 `u64` 模 (2^{64}) 回绕相加，文件统计按输入顺序追加，冲突计数与文件列表交给 `ConflictInfo::merge`。
 
@@ -63,7 +63,7 @@ RustCodeGraph 对本文件给出的上游包括 `pkg/ddl/backfilling_dist_schedu
 
 ## 错误处理与边界
 
-- `CleanUpFilesInDirectories` 对空列表成功且不访问存储；列举或删除错误通过 `?` 原样传播。它会先把全部匹配文件名收集到内存，再批量删除，Go 源码也标注了大任务可能产生高内存占用的 TODO。
+- `CleanUpFilesInDirectories` 对空列表成功且不访问存储；遍历或删除错误通过 `?` 原样传播。满批删除发生在遍历回调内，任一错误都立即停止；此前已成功删除的批次不会回滚，调用方可安全重试剩余清理。内存上界为一个删除批次的文件名，而不是全部匹配对象。
 - `MockExternalEngine` 对 keys/values 长度不等返回 `Error::InvalidArgument`；空输入返回两个空文件列表，不会触发块内 `expect`。一旦某个写入失败会立即返回，之前已经写出的文件不会回滚。
 - `NewSortedKVMeta` 将 `None` 与 min/max 同时为空视作空摘要；只有一个端点为空时仍按非空摘要处理。
 - `SortedKVMeta::Merge` 的计数使用 `wrapping_add`，明确匹配 Go `uint64` 的溢出回绕，而非 panic 或饱和。文件统计和冲突文件列表不去重。
@@ -81,7 +81,7 @@ RustCodeGraph 对本文件给出的上游包括 `pkg/ddl/backfilling_dist_schedu
 
 ## 与 Go 版本的对应关系
 
-- 清理语义一致：都支持多个非分区目录并只遍历对象存储一次，也都会把匹配文件名整体收集后删除。Go 版本额外接受 `context.Context` 和 `skipCleanUpFiles` failpoint；Rust 接口没有取消上下文或该 failpoint。
+- 来源提交 `e722f8f1541` 的清理语义已对齐：多个非分区目录只遍历一次，匹配文件按 `S3DeleteObjectsLimit` 有界批次在遍历中删除，并在最后处理不足一批的余项。Go 版本额外接受 `context.Context` 和 `skipCleanUpFiles` failpoint；Rust 通过存储错误（含 `Error::Cancelled`）传播取消，没有该 failpoint。
 - Go `MockExternalEngine` 使用真实 simplesst writer、内存/块大小和 property 距离配置来制造多文件；Rust 为确定性测试直接每四条写一个自定义 data/stat 对。它保留“产生多文件供 split 测试”的意图，但 stat 二进制并非完整 Go writer 产物，不应当作生产格式替代。
 - `SortedKVMeta` 字段、半开范围、合并规则和文件展开顺序对应 Go。Rust 显式 `wrapping_add`，保证 debug/release 都符合 Go `uint64` 回绕；Rust 返回拥有所有权的 `Vec<String>`，Go 返回新 slice。
 - Go 依靠反射和 `external:"true"` struct tag 自动筛出内外字段；Rust 无同等运行时反射，改为 `ExternalMetaCodec` 由具体类型显式实现四个操作。这是接口实现差异，内外分离语义由 `test_read_write_json` 对照验证。
@@ -91,7 +91,7 @@ RustCodeGraph 对本文件给出的上游包括 `pkg/ddl/backfilling_dist_schedu
 
 ## 扩展指南
 
-修改清理规则时，应优先改 `CleanUpFilesInDirectories` 与 `astersql_ingestor_simplesst::util::GetAllFileNamesFromScan` 的契约，并同步 `util_test.rs` 中单次扫描、重复目录、随机分区、邻近任务保留及 scan/delete 错误传播用例。若要解决全量文件名驻留内存问题，需要同时设计 `Storage` 的分页列举和分批删除语义，不能只在本文件切片已有结果。
+修改清理规则时，应优先改 `CleanUpFilesInDirectories` 与 `astersql_ingestor_simplesst::util::WalkFilesFromScan` 的契约，并同步 `util_test.rs` 中单次扫描、重复目录、随机分区、邻近任务保留、满批/余批以及 scan/delete/取消错误传播用例。真实对象存储适配器必须覆盖 `Storage::walk_files` 并接到分页列举，不能退回先构造完整 `Vec`。
 
 为 `SortedKVMeta` 增加字段时，应同步 `NewSortedKVMeta`、`Merge`、默认/空值判定、外部协议实现和所有 JSON/协议转换点，尤其是 `pkg/dxf/importinto/task_executor.rs`、`planner.rs` 及其独立测试。新增计数必须明确是 Go 式回绕、饱和还是报错，不能依赖 Rust 构建模式。文件路径展开若改变排序或去重规则，会影响归并规划，应同时更新 planner 测试。
 

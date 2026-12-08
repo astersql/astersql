@@ -332,6 +332,8 @@ pub fn GenPermCheckObjectKey() -> String {
 
 /// Shared per-object S3/GCS/OSS multipart limit.
 pub const MaxUploadParts: usize = 10_000;
+/// Maximum number of objects accepted by one S3/OSS multi-delete request.
+pub const S3DeleteObjectsLimit: usize = 1_000;
 /// Typed sentinel retained through IO/anyhow wrappers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExceedMaxUploadParts;

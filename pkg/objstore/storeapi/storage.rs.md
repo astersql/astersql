@@ -53,9 +53,10 @@
   从起点到对象末尾的范围。
 - `GenPermCheckObjectKey`：生成 `perm-check/<UUID v4>`，避免并发权限探测相互
   覆盖。
-- `MaxUploadParts = 10_000`、`ExceedMaxUploadParts` 和
+- `MaxUploadParts = 10_000`、`S3DeleteObjectsLimit = 1_000`、`ExceedMaxUploadParts` 和
   `ErrExceedMaxUploadParts`：S3/GCS/OSS 共用的单对象分片上限及可穿过
-  `io::Error`/`anyhow` 后继续按类型识别的零尺寸错误值。
+  `io::Error`/`anyhow` 后继续按类型识别的零尺寸错误值；删除上限统一 S3-like、
+  KS3 与 globalsort 的多对象删除批次。
 
 ## 执行流程
 
@@ -78,6 +79,8 @@
    返回错误时，该错误通过 `Result` 终止遍历。
 6. 多段上传实现必须在追加分片时检查 `MaxUploadParts`。S3 客户端在超过上限时
    返回 `ErrExceedMaxUploadParts`，使上层可以区别容量上限与普通传输错误。
+7. 多对象删除实现按 `S3DeleteObjectsLimit` 切分请求；上层流式清理也使用同一上限，
+   保证文件名缓冲不会超过单次后端请求能够消费的数量。
 
 前缀的独立流程是：`NewPrefix` 去掉输入两端所有 `/`；空值保持空字符串，非空
 值追加恰好一个尾 `/`。`JoinStr` 先规范化右值再直接拼接，`ObjectKey` 则保留
@@ -172,7 +175,7 @@ RustCodeGraph 的文件索引报告本文件有 70 个符号并被 10 个已索�
 直接对照文件是 `pkg/objstore/storeapi/storage.go`，Rust 总体保留了 Go 的公开命名
 和语义：权限字符串、`WalkOption`/`ReaderOption`/`WriterOption`、`Uploader`、
 `Copier`、`CopySpec`、`Storage`、`Options`、前缀规范化、HTTP Range 转换、
-权限探测 key 与 10,000 分片限制均一一对应。
+权限探测 key、10,000 分片限制与 1,000 个对象的多删除限制均一一对应。
 
 - Go interface 对应 Rust trait object；Go 中天然可共享的 interface 在 Rust 中
   通过 `Send + Sync` 和 `Arc<dyn Storage>` 显式表达。
@@ -206,5 +209,7 @@ Rust 还增加了 `Storage::AccessRequestSnapshot`、`StorageRef`、`Prefix::as_
 - 修改分片限制：同时检查 `MaxUploadParts`、`ErrExceedMaxUploadParts`、S3/GCS/OSS
   writer 以及 dumpling 的错误注释/检测逻辑；风险包括超出云服务硬限制、分片大小
   与内存/吞吐变化、错误类型在包装中丢失。
+- 修改多删除限制：同时检查 `S3DeleteObjectsLimit`、S3-like/KS3 `DeleteFiles`、
+  globalsort 的流式清理批次和 `Batched` 的输入快照；不能在各后端重新引入私有常量。
 - 新增 trait 方法时，优先提供可证明安全的默认实现，否则所有真实后端、装饰器、
   mock 和测试替身都必须同步。兼容性审查应覆盖 Cargo 搜索列出的直接依赖 crate。

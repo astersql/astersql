@@ -89,7 +89,10 @@ fn test_batched() {
     for (name, operation, expected) in cases {
         match operation {
             Operation::DeleteFiles => {
-                batched.DeleteFiles(&ctx, &["file1.txt".into(), "file2.txt".into()])
+                let mut names = vec!["file1.txt".into(), "file2.txt".into()];
+                batched.DeleteFiles(&ctx, &names).map(|_| {
+                    names[0] = "reused.txt".into();
+                })
             }
             Operation::DeleteFile => batched.DeleteFile(&ctx, "file3.txt"),
             Operation::WriteFile => batched.WriteFile(&ctx, "file4.txt", b"content"),

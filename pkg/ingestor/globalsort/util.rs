@@ -43,9 +43,22 @@ pub fn CleanUpFilesInDirectories(store: &dyn Storage, non_partitioned_dirs: &[&s
         .iter()
         .map(|dir| dir.trim_matches('/'))
         .collect();
-    let names = astersql_ingestor_simplesst::util::GetAllFileNamesFromScan(&dirs, || {
-        store.list_prefix("")
-    })?;
+    let mut names = Vec::with_capacity(astersql_objstore::storeapi::S3DeleteObjectsLimit);
+    astersql_ingestor_simplesst::util::WalkFilesFromScan(
+        &dirs,
+        |callback| store.walk_files("", callback),
+        |path| {
+            names.push(path.to_owned());
+            if names.len() == astersql_objstore::storeapi::S3DeleteObjectsLimit {
+                store.delete_files(&names)?;
+                names.clear();
+            }
+            Ok(())
+        },
+    )?;
+    if names.is_empty() {
+        return Ok(());
+    }
     store.delete_files(&names)
 }
 

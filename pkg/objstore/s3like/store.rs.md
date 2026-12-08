@@ -16,7 +16,7 @@
 
 ## 主要符号
 
-- 全局参数与限制：`HardcodedChunkSize` 和 `WriteBufferSize` 默认均为 5 MiB；本文件实际在 `Create` 中读取 `WriteBufferSize`，`HardcodedChunkSize` 是向 crate 使用方保留的公共兼容参数。`MAX_ERROR_RETRIES = 3` 控制正文读取尝试次数，`s3DeleteObjectsLimit = 1000` 控制每批删除数量。`MAX_SKIP_OFFSET_BY_READ` 在同 crate 的读取器实现中使用。两个可变全局均为 `static mut`，访问或修改需要调用方自行保证同步。
+- 全局参数与限制：`HardcodedChunkSize` 和 `WriteBufferSize` 默认均为 5 MiB；本文件实际在 `Create` 中读取 `WriteBufferSize`，`HardcodedChunkSize` 是向 crate 使用方保留的公共兼容参数。`MAX_ERROR_RETRIES = 3` 控制正文读取尝试次数，批量删除复用 `storeapi::S3DeleteObjectsLimit = 1000`。`MAX_SKIP_OFFSET_BY_READ` 在同 crate 的读取器实现中使用。两个可变全局均为 `static mut`，访问或修改需要调用方自行保证同步。
 - 配置键：`S3AccessKey`、`S3SecretAccessKey`、`S3RoleARN`、`S3ExternalID` 是公开查询参数名；`s3.*` 私有常量供 `DefineS3Flags` 与 `ParseFromFlags` 共用。
 - `Storage`：可克隆的存储句柄。克隆会共享 `s3Cli` 和 `accessRec` 的 `Arc`，但复制 `BucketPrefix` 与 `backuppb::S3` 值。
 - `NewStorage<C: PrefixClient + 'static>`：把具体客户端封装进 `Arc<dyn PrefixClient>`。AWS 路径由 `pkg/objstore/s3store/store.rs` 调用，OSS 路径由 `pkg/objstore/ossstore/store.rs` 调用。
@@ -40,7 +40,7 @@
 
 写入有两条路径。`Create` 在未给选项或 `Concurrency <= 1` 时调用同步 `MultipartWriter`；并发度大于 1 时用 `MultipartUploader(name, PartSize, Concurrency)` 构造 `AsyncWriter`。两条路径最后都由 `objectio::NewBufferedWriter` 包装，缓冲大小优先采用正的 `PartSize`，否则读取全局 `WriteBufferSize`，压缩类型固定为 `NoCompression`，并传入访问统计。`WriteFile` 则直接 `PutObject` 并在成功后记写字节。
 
-`Rename` 依次执行完整读取、新键完整写入、旧键删除；任一步失败即返回，所以它既不是服务端复制，也不是原子操作。`CopyFrom` 才使用 `CopyObject`，源位置由 `BucketPrefixProvider` 给出。`DeleteFiles` 用 `chunks(1000)` 顺序删除，任一批失败即停止。
+`Rename` 依次执行完整读取、新键完整写入、旧键删除；任一步失败即返回，所以它既不是服务端复制，也不是原子操作。`CopyFrom` 才使用 `CopyObject`，源位置由 `BucketPrefixProvider` 给出。`DeleteFiles` 用 `chunks(storeapi::S3DeleteObjectsLimit)` 顺序删除，任一批失败即停止；上限与 globalsort 清理、KS3 委托路径共用同一公共常量。
 
 配置链是 `DefineS3Flags` 注册默认值，调用方覆盖 flag 后由 `ParseFromFlags` 填入 `S3BackendOptions`，再由 `SetForcePathStyle` 结合 provider、加速端点、AWS 域名/RoleARN 以及原始 URL 中是否显式指定 force-path-style 作调整，最后 `Apply` 校验并写入 `backuppb::S3`。
 

@@ -3,6 +3,48 @@
 use super::*;
 
 #[test]
+fn test_s3_delete_objects_limit_commit_e722f8f() {
+    use std::sync::{Arc, Mutex};
+
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&batches);
+    let mut client = crate::mock::client_mock::NewMockPrefixClient();
+    client
+        .expect_DeleteObjects()
+        .times(3)
+        .returning(move |_ctx, names| {
+            recorded.lock().unwrap().push(names.to_vec());
+            Ok(())
+        });
+    let storage = NewStorage(
+        client,
+        storeapi::NewBucketPrefix("bucket", "root"),
+        backuppb::S3 {
+            Bucket: "bucket".into(),
+            Prefix: "root/".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    let names = (0..(2 * storeapi::S3DeleteObjectsLimit + 1))
+        .map(|index| format!("object-{index}"))
+        .collect::<Vec<_>>();
+    storage
+        .DeleteFiles(&storeapi::Context::default(), &names)
+        .unwrap();
+    let batches = batches.lock().unwrap();
+    assert_eq!(
+        batches.iter().map(Vec::len).collect::<Vec<_>>(),
+        [
+            storeapi::S3DeleteObjectsLimit,
+            storeapi::S3DeleteObjectsLimit,
+            1,
+        ]
+    );
+    assert_eq!(batches.concat(), names);
+}
+
+#[test]
 fn apply_distinguishes_missing_scheme_from_missing_host_like_go() {
     let mut target = backuppb::S3::default();
 

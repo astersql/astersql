@@ -337,3 +337,49 @@ fn batched_file_discovery_scans_once_matches_segments_and_propagates_errors() {
         "scan failed"
     );
 }
+
+#[test]
+fn test_get_all_file_names_commit_e722f8f() {
+    let names = [
+        "subtask/7/meta.json",
+        "subtask/6/meta.json",
+        "p00000000/subtask/0/0",
+    ];
+    assert_eq!(
+        crate::util::GetAllFileNamesFromScan(&["subtask"], || {
+            Ok::<_, &'static str>(names.into_iter().map(str::to_owned).collect())
+        })
+        .unwrap(),
+        [names[2], names[1], names[0]].map(str::to_owned)
+    );
+
+    let mut visited = Vec::new();
+    crate::util::WalkFilesFromScan(
+        &["subtask"],
+        |callback| {
+            for name in names {
+                callback(name)?;
+            }
+            Ok::<_, &'static str>(())
+        },
+        |path| {
+            visited.push(path.to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(visited, names.map(str::to_owned));
+
+    assert_eq!(
+        crate::util::WalkFilesFromScan(
+            &["subtask"],
+            |callback| {
+                callback(names[0])?;
+                Err("walk failed")
+            },
+            |_path| Ok(()),
+        )
+        .unwrap_err(),
+        "walk failed"
+    );
+}

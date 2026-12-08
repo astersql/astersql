@@ -274,6 +274,15 @@ pub trait Storage: Send + Sync {
     fn write(&self, path: &str, value: Vec<u8>) -> Result<()>;
     fn delete_files(&self, paths: &[String]) -> Result<()>;
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
+    /// Visit matching object names without requiring the caller to retain the
+    /// complete listing. Object-store adapters should override this with their
+    /// native paginated walk; the fallback preserves in-memory test fixtures.
+    fn walk_files(&self, prefix: &str, callback: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        for path in self.list_prefix(prefix)? {
+            callback(&path)?;
+        }
+        Ok(())
+    }
 }
 
 /// 进程内 `BTreeMap` 实现的存储，供单测使用。

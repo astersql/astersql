@@ -64,9 +64,6 @@ pub(crate) const MAX_ERROR_RETRIES: usize = 3;
 pub(crate) const MAX_SKIP_OFFSET_BY_READ: i64 = 1 << 16;
 // AWS 官方域名片段，用于判断是否走 virtual-host 风格。
 const domainAWS: &str = "amazonaws.com";
-// S3 DeleteObjects 单次最多删除的对象数上限。
-const s3DeleteObjectsLimit: usize = 1000;
-
 /// 写缓冲默认大小（5MiB），可通过 WriterOption.PartSize 覆盖。
 pub static mut WriteBufferSize: usize = 5 * 1024 * 1024;
 
@@ -221,7 +218,7 @@ impl Storage {
     /// 批量删除，按 S3 上限分批调用 DeleteObjects。
     pub fn DeleteFiles(&self, ctx: &storeapi::Context, files: &[String]) -> Result<()> {
         // S3 批量删除上限为 1000，超限则分批。
-        for batch in files.chunks(s3DeleteObjectsLimit) {
+        for batch in files.chunks(storeapi::S3DeleteObjectsLimit) {
             self.s3Cli.DeleteObjects(ctx, batch)?;
         }
         Ok(())

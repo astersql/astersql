@@ -42,6 +42,36 @@ fn uri_uses_ks3_scheme() {
 }
 
 #[test]
+fn test_delete_files_commit_e722f8f() {
+    let mock = Arc::new(MockS3::default());
+    let storage = new_ks3(mock.clone(), "bucket", "prefix/");
+    let names = (0..(2 * storeapi::S3DeleteObjectsLimit + 1))
+        .map(|index| format!("object-{index}"))
+        .collect::<Vec<_>>();
+
+    storeapi::Storage::DeleteFiles(&storage, &storeapi::Context::default(), &names).unwrap();
+
+    let calls = mock.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .delete_batches
+            .iter()
+            .map(|(input, _)| input.keys.len())
+            .collect::<Vec<_>>(),
+        [
+            storeapi::S3DeleteObjectsLimit,
+            storeapi::S3DeleteObjectsLimit,
+            1,
+        ]
+    );
+    assert_eq!(calls.delete_batches[0].0.keys[0], "prefix/object-0");
+    assert_eq!(
+        calls.delete_batches[2].0.keys[0],
+        format!("prefix/object-{}", 2 * storeapi::S3DeleteObjectsLimit)
+    );
+}
+
+#[test]
 fn copy_from_deletes_existing_target_and_retries() {
     let mock = Arc::new(MockS3::default());
     mock.push_copy(Err(api_error("ObjectAlreayExists", "target exists")));

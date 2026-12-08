@@ -1,6 +1,6 @@
 # Rust 文件说明文档新增清单
 
-清单登记 2649 个含实际业务逻辑的非测试 Rust 文件，每个文件对应一个同目录的 `<文件名>.rs.md`。此清单是计划范围清单；真正的阅读勾选清单将在执行阶段生成到 `docs/rust-architecture/README.md`。
+清单登记 2650 个含实际业务逻辑的非测试 Rust 文件，每个文件对应一个同目录的 `<文件名>.rs.md`。此清单是计划范围清单；真正的阅读勾选清单将在执行阶段生成到 `docs/rust-architecture/README.md`。
 
 维护规则：修改含实际业务逻辑的合格生产 `.rs` 文件时，必须同步更新同目录的同名 `.rs.md`；新增合格生产 `.rs` 文件时，必须新建同目录说明并加入本清单。
 
@@ -1194,6 +1194,7 @@
 - [ ] [`pkg/ingestor/globalsort/engine.rs.md`](../pkg/ingestor/globalsort/engine.rs.md)
 - [ ] [`pkg/ingestor/globalsort/engine_api.rs.md`](../pkg/ingestor/globalsort/engine_api.rs.md)
 - [ ] [`pkg/ingestor/globalsort/kvgroup.rs.md`](../pkg/ingestor/globalsort/kvgroup.rs.md)
+- [ ] [`pkg/ingestor/globalsort/lib.rs.md`](../pkg/ingestor/globalsort/lib.rs.md)
 - [ ] [`pkg/ingestor/globalsort/merge.rs.md`](../pkg/ingestor/globalsort/merge.rs.md)
 - [ ] [`pkg/ingestor/globalsort/merge_v2.rs.md`](../pkg/ingestor/globalsort/merge_v2.rs.md)
 - [ ] [`pkg/ingestor/globalsort/orphandata.rs.md`](../pkg/ingestor/globalsort/orphandata.rs.md)

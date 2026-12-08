@@ -9,7 +9,7 @@
 - `get_max_overlapping` 对带权区间端点进行原地排序和扫描，计算任一点的最大累计权重，供 writer 汇总 SST 文件重叠度。
 - `remove_duplicates` 与 `remove_duplicates_more_than_two` 对“已按 key 排序”的输入按连续同 key 分组：前者移除整个重复组，后者每组保留前两项。
 - `get_read_range_from_props` 批量读取统计文件，为多个升序 job key 生成 `[job_key][stat_path]` 偏移矩阵，使数据读取者能从不晚于目标 key 的位置开始 seek。
-- `GetAllFileNamesFromScan` 以一次对象列表扫描筛选普通任务目录和随机分区前缀下的文件；`GetAllFileNamesInDirectories` 与单目录包装函数把它接到 `MemoryStorage`。
+- `WalkFilesFromScan` 以一次流式扫描筛选普通任务目录和随机分区前缀下的文件并保持扫描顺序；`GetAllFileNamesFromScan` 在其上收集、排序完整结果，`GetAllFileNamesInDirectories` 与单目录包装函数再把它接到 `MemoryStorage`。
 
 这些职责都是无持久状态的辅助计算；唯一外部状态来自传入的存储快照和统计文件内容。
 
@@ -22,7 +22,7 @@
 - `remove_duplicates_more_than_two`：以 `keep = 2`、`record = true` 调用同一核心。第三返回值是所有大小至少为 2 的重复组的元素总数，包含保留下来的前两项，不等同于 `removed.len()`。
 - `get_read_range_from_props`：固定使用 64 个统计文件的批次并发预算。`get_read_range_from_props_with_limit` 是可测试的参数化实现，传入 0 也会被提升为 1。
 - `read_offsets_for_path`：单统计文件扫描器，使用 `StatsReader::from_storage(..., 250 * 1024)` 和 `next_prop()` 得到 `FirstKey`/`Offset`。
-- `get_all_file_names`、`GetAllFileNames`：单目录包装；`GetAllFileNamesInDirectories` 支持批量目录；`GetAllFileNamesFromScan` 将目录匹配算法与具体对象存储扫描解耦。
+- `get_all_file_names`、`GetAllFileNames`：单目录包装；`GetAllFileNamesInDirectories` 支持批量目录；`GetAllFileNamesFromScan` 返回排序后的完整列表；`WalkFilesFromScan` 将同一目录匹配算法接到逐项扫描和访问回调。
 
 ## 执行流程
 
@@ -38,13 +38,13 @@
 
 `Endpoint.Key`、去重回调返回的 key 和统计属性 `FirstKey` 都按字节字典序比较。去重函数虽然接收 `&mut Vec<T>`，当前 Rust 实现不在原向量内压缩，而是克隆元素生成 `output`/`removed`；因此要求 `T: Clone`，且调用者应使用返回值而不是期待 `input` 已被改写。偏移结果的外层顺序严格对应 `job_keys`，内层顺序严格对应 `paths`，空文件或创建 reader 时的 EOF 对应全零列。
 
-目录集合仅在一次调用内存在；重复目录不会导致重复结果。`GetAllFileNamesFromScan` 保留扫描器返回的完整路径（包括可能的前导 `/`），仅用去除前导斜杠后的视图做分段匹配。
+目录集合仅在一次调用内存在；重复目录不会导致重复结果。`WalkFilesFromScan` 保留扫描器返回的完整路径（包括可能的前导 `/`），仅用去除前导斜杠后的视图做分段匹配，并把扫描器或访问回调的首个错误原样返回。`GetAllFileNamesFromScan` 只在需要兼容旧接口时收集并排序。
 
 ## 依赖与调用关系
 
 下游依赖包括 `stat_reader::StatsReader`（打开和迭代范围属性）、`writer::IsValidPartition`（校验 `p` 加八位二进制的分区目录）、crate 的 `MemoryStorage`/`Result`/`Error`，以及标准库排序、`HashSet` 和 scoped threads。
 
-RustCodeGraph 将该文件标为被 `pkg/ingestor/globalsort/util.rs` 与 `pkg/ingestor/simplesst/util_test.rs` 使用。源码补充显示 `writer.rs::MultipleFilesStat` 的统计更新以及 `GetMaxOverlappingTotal` 调用 `get_max_overlapping`；`globalsort/util.rs::CleanUpFilesInDirectories` 将真实 `Storage::list_prefix("")` 作为闭包传给 `GetAllFileNamesFromScan`，再把结果交给 `delete_files`。当前仓库搜索未发现 `remove_duplicates*` 和 `get_read_range_from_props*` 在独立测试之外的 Rust 生产调用，因此文档不把它们描述成已接通的完整生产链。
+RustCodeGraph 将该文件标为被 `pkg/ingestor/globalsort/util.rs` 与 `pkg/ingestor/simplesst/util_test.rs` 使用。源码补充显示 `writer.rs::MultipleFilesStat` 的统计更新以及 `GetMaxOverlappingTotal` 调用 `get_max_overlapping`；`globalsort/util.rs::CleanUpFilesInDirectories` 将真实 `Storage::walk_files("")` 接到 `WalkFilesFromScan`，在匹配回调内按固定上限删除。当前仓库搜索未发现 `remove_duplicates*` 和 `get_read_range_from_props*` 在独立测试之外的 Rust 生产调用，因此文档不把它们描述成已接通的完整生产链。
 
 ## 错误处理与边界
 
@@ -67,7 +67,7 @@ RustCodeGraph 将该文件标为被 `pkg/ingestor/globalsort/util.rs` 与 `pkg/i
 
 Go `GetReadRangeFromProps` 使用带 context 的 error group、并发上限 64、真实 `storeapi.Storage` 和日志任务；Rust 保留 64 上限、每路径并发和偏移算法，但使用同步 scoped threads、`MemoryStorage`，没有 context 取消与任务日志。这是接口/运行环境差异，不应推断 Rust 已具备 Go 的取消传播能力。
 
-Go `GetAllFileNames` 直接 `WalkDir` 并接受可变数量目录；Rust 将匹配算法抽为 `GetAllFileNamesFromScan`，以便 `globalsort` 的通用 `Storage` 复用。二者都匹配 `dir/...` 与 `pXXXXXXXX/dir/...`、忽略目录自身并排序结果；Rust 额外容忍内存 fixture 的前导斜杠。
+Go `GetAllFileNames` 与 `WalkFiles` 直接 `WalkDir` 并接受可变数量目录；Rust 将匹配算法抽为 `WalkFilesFromScan`，以便 `globalsort` 的通用 `Storage` 流式复用，再由 `GetAllFileNamesFromScan` 收集排序。两者都匹配 `dir/...` 与 `pXXXXXXXX/dir/...`、忽略目录自身；Rust 额外容忍内存 fixture 的前导斜杠。
 
 ## 扩展指南
 
@@ -77,4 +77,4 @@ Go `GetAllFileNames` 直接 `WalkDir` 并接受可变数量目录；Rust 将匹�
 
 把偏移扫描接到真实对象存储前，需要在调用边界补足 Go 版本已有的 context 取消、日志和通用 storage 抽象，同时保持结果矩阵索引、EOF、提前停止和 64 并发预算。新增错误分支应同步 `pkg/ingestor/simplesst/util_test.rs`，尤其验证 reader 关闭和部分批次失败语义。
 
-改变目录规则时，应以 `GetAllFileNamesFromScan` 为唯一匹配核心，并同步检查 `writer::IsValidPartition`、`globalsort::CleanUpFilesInDirectories` 及扫描一次/错误透传测试；宽化匹配可能误删其他任务对象，是最高兼容性风险。
+改变目录规则时，应以 `WalkFilesFromScan` 为唯一匹配核心，并同步检查 `writer::IsValidPartition`、`GetAllFileNamesFromScan`、`globalsort::CleanUpFilesInDirectories` 及扫描一次/顺序/错误透传测试；宽化匹配可能误删其他任务对象，是最高兼容性风险。

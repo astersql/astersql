@@ -228,15 +228,41 @@ pub fn GetAllFileNamesFromScan<E>(
     dirs: &[&str],
     scan: impl FnOnce() -> std::result::Result<Vec<String>, E>,
 ) -> std::result::Result<Vec<String>, E> {
+    let mut result = Vec::new();
+    WalkFilesFromScan(
+        dirs,
+        |callback| {
+            for path in scan()? {
+                callback(&path)?;
+            }
+            Ok(())
+        },
+        |path| {
+            result.push(path.to_owned());
+            Ok(())
+        },
+    )?;
+    result.sort();
+    Ok(result)
+}
+
+/// Visit matching files in storage walk order without collecting or sorting
+/// the complete listing. Errors from either the scanner or visitor stop the walk.
+pub fn WalkFilesFromScan<E>(
+    dirs: &[&str],
+    scan: impl FnOnce(&mut dyn FnMut(&str) -> std::result::Result<(), E>) -> std::result::Result<(), E>,
+    mut visit: impl FnMut(&str) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     if dirs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let dirs: std::collections::HashSet<_> = dirs.iter().copied().collect();
-    let mut result = Vec::new();
-    for path in scan()? {
+    scan(&mut |path| {
         // Memory fixtures retain leading slashes that object stores normalize.
         let mut parts = path.trim_start_matches('/').split('/');
-        let Some(first) = parts.next() else { continue };
+        let Some(first) = parts.next() else {
+            return Ok(());
+        };
         let matches = if dirs.contains(first) {
             parts.next().is_some()
         } else if IsValidPartition(first.as_bytes()) {
@@ -245,9 +271,8 @@ pub fn GetAllFileNamesFromScan<E>(
             false
         };
         if matches {
-            result.push(path);
+            visit(path)?;
         }
-    }
-    result.sort();
-    Ok(result)
+        Ok(())
+    })
 }
