@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-1. 将 `ast::AnalyzeTableStmt` 解析为 `SessionAnalyzeInput`，解析/合并持久化分析选项，过滤锁定对象、视图、序列、分区、列和索引，并创建实现 `astersql_executor::analyze::CanonicalAnalyzeRuntime` 的 `SessionAnalyzeRuntime`（`execute_analyze_with_context`）。
+1. 将 `ast::AnalyzeTableStmt` 解析为 `SessionAnalyzeInput`，解析/合并持久化分析选项，过滤锁定对象、视图、序列、未就绪物化视图、分区、列和索引，并创建实现 `astersql_executor::analyze::CanonicalAnalyzeRuntime` 的 `SessionAnalyzeRuntime`（`execute_analyze_with_context`）。
 2. 通过 `prepare_batch` 构建表、分区及动态裁剪模式下的全局统计；通过 `save_batch` 暴露保存阶段与失败点；通过 `publish_batch` 原子地发布缓存、列使用信息、持久化元数据和历史统计；失败时用 `record_failure` 记录任务状态。
 3. 将 Domain 的目录、锁表、物理统计、列使用和任务状态适配为 `ShowStatsRuntime`，交给 `astersql_executor::show_stats::ShowExec` 生成 `SHOW STATS_META/HISTOGRAMS/TOPN/BUCKETS/HEALTHY/LOCKED` 等结果（`SessionShowStatsRuntime`、`execute_show_stats`）。
 4. 补足会话拥有的展示与系统表兼容逻辑，包括标识符引用、时区化更新时间、`SHOW CREATE TABLE` 的区域拆分策略、`mysql.analyze_jobs` 的投影/过滤/排序/分页，以及受限统计 SQL 的字面量和 DML 路由。
@@ -33,7 +33,7 @@ ANALYZE 主流程如下：
 
 1. `dispatch.rs` 或 DDL/typed 入口调用 `execute_analyze`；该函数建立默认 `analyzeContext`，执行完后仅为非 restricted SQL 增加手工 ANALYZE 指标。
 2. `execute_analyze_with_context` 解析显式选项与 `DEFAULT` 重置，调用 planner 的 `handleAnalyzeOptions`/`fillAnalyzeOptions`，并从独立 restricted `ConcreteSession` 读取 `mysql.analyze_options`。它根据持久化开关、分析版本、动态/静态分区模式，把表级与分区级历史选项按 Go 的覆盖次序合并。
-3. 对每张目标表解析元数据：拒绝视图和序列；跳过被统计锁覆盖的表/分区并发出 warning；验证列选择，报告缺失依赖列；忽略 columnar index；读取会话数据行，形成 `SessionAnalyzeInput`。无剩余输入时成功返回。
+3. 对每张目标表解析最新元数据：先拒绝视图和序列，再用 planner core 的 `CheckMViewReadable` 拒绝 building/deferred MV 或非法 maintenance 会话；该检查发生在临时表登记、选项读取和统计 preflush 之前。随后跳过被统计锁覆盖的表/分区并发出 warning，验证列选择、报告缺失依赖列、忽略 columnar index，并读取会话数据行形成 `SessionAnalyzeInput`。无剩余输入时成功返回。
 4. `AnalyzeExec::RunCanonicalWithContext` 回调 `preflush_stats_delta`，在构建前刷新涉及的逻辑表和分区统计增量，并在前后检查 context 与 `SQLKiller`。
 5. `prepare_batch` 检查近似内存用量，分配统计版本，按分区表达式拆分行。单 worker 顺序构建；多 worker 使用 scoped threads、原子任务下标和结果互斥量并行构建。选择性分析通过 `merge_previous_analyze_stats` 保留旧统计；动态分区裁剪还合并本次与未触及分区的持久化统计，校正全局 `realtime_count`/`modify_count`，最后按 `physical_id` 排序。
 6. `save_batch` 先记录 `running` job，执行保存 failpoint/暂停点；`publish_batch` 再发布统计缓存和 finished jobs，写列使用时间、统计元数据、必要的未分析直方图和历史统计。只有 canonical 管线成功后，会话才写回 `mysql.analyze_options`；失败由 `record_failure` 写 failed job，因此不会把失败分析的选项当成已生效。
@@ -50,7 +50,7 @@ SHOW 主流程是：`execute_show_stats` 以 Domain context 构造 `SessionShowS
 - 统计实体由 `TableStats` 表示，关键状态包括 `version`、`last_analyze_version`、`realtime_count`、`modify_count`、列/索引直方图、TopN、bucket 和加载状态。选择性分析不得覆盖未选择对象；动态全局统计不得丢失未选择分区。
 - 分析任务经历 `running`、`finished` 或 `failed`；动态分区的 global merge job 只在物理分析成功后生成（`SessionAnalyzeRuntime::jobs`）。
 - 列使用记录保留原 `last_used_at`，只更新本次被分析列的 `last_analyzed_at`；虚拟生成列跳过，stored generated column 可记录。
-- `ConcreteSession.state` 使用 `RefCell`；本文件在 restricted 查询或读取运行时开关时短暂借用，避免把可变借用跨越外部调用。
+- `ConcreteSession.state` 使用 `RefCell`；本文件把 `in_restricted_sql`、`in_mview_maintenance` 与可选认证身份快照成 `MViewSessionContext`，避免把状态借用跨越元数据循环或外部调用。
 
 ## 依赖与调用关系
 
@@ -66,14 +66,14 @@ SHOW 主流程是：`execute_show_stats` 以 Domain context 构造 `SessionShowS
 - `astersql-statistics`：`RuntimeStatsBuilder` 和分区统计合并；`astersql-statistics-handle`：统计版本、缓存、持久化表示、锁表、任务和列使用。
 - `astersql-meta-model`：`TableInfo`、列、索引、分区及 region split policy。
 - `Domain`/`DomainStatsContext`（经 `super::*`）：目录、统计 handle、restricted backend、delta flush、持久化和历史统计的生命周期所有者。
-- `astersql-planner-core::planbuilder`：ANALYZE 选项验证、补默认值和合并。
+- `astersql-planner-core`：ANALYZE 选项验证、补默认值和合并，以及物化视图可读性检查。
 - `chrono`/`chrono-tz`：TSO 时间展示；`astersql-testkit-testfailpoint`：独立测试使用的失败点守卫。
 
 `pkg/session/Cargo.toml` 明确声明上述 workspace path 依赖，并声明 `chrono = 0.4`、`chrono-tz = 0.10`；本文件没有自己的 feature gate，随 `astersql-session` 库编译。
 
 ## 错误处理与边界
 
-- 对外统一返回 `SessionResult`；下游错误使用 `session_error("操作", error)` 增加阶段上下文，canonical executor 错误转换为 `AnalyzeError` 后再回到 session error。
+- 对外统一返回 `SessionResult`；物化视图就绪检查保留模型层的 building/deferred 错误文本并在统计管线启动前返回。其他下游错误使用 `session_error("操作", error)` 增加阶段上下文，canonical executor 错误转换为 `AnalyzeError` 后再回到 session error。
 - `SQLKiller`、调用方 `analyzeContext` 错误在 preflush 和每个构建任务前后检查；worker panic 映射为明确的 `analyze build worker panicked`。
 - 内存配额使用输入字符串字节数加固定 collector 基线的估算，而非精确 allocator 统计；超限返回与 Go 回归场景兼容的错误文本，不发布统计。
 - 锁污染被视为内部不变量破坏，多个 `Mutex::lock` 用 `expect` 终止；普通用户输入错误（未知表/列、视图/序列、无效选项、受限 SHOW 表达式）返回可诊断错误或 warning。

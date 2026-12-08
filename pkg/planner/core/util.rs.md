@@ -11,6 +11,7 @@
 3. 四个 `extractStringFrom*` 函数把集合或切片生成确定性的逗号分隔文本，供诊断或解释信息使用。
 4. `tableHasDirtyContent` 根据逻辑表或物理分区 ID 查询 `PlannerContext.vars.dirty_tables`。
 5. `getLowerDB` 返回 `CIString` 已缓存的小写形式。
+6. `CheckMViewReadable` 在读取或手工 ANALYZE 前检查物化视图初始构建状态，并按 restricted maintenance、shadow 表和认证身份边界决定拒绝或放行。
 
 这些职责均为纯内存计算，不执行 SQL、不访问存储，也不创建计划节点。
 
@@ -29,6 +30,9 @@
 - `pub struct TableInfo`：仅保存 `id`、`temp_table` 和 `partition_ids` 的局部元信息。当前判断逻辑不读取 `temp_table`。
 - `tableHasDirtyContent`：非分区表检查逻辑表 ID；分区表只检查每个物理分区 ID。
 - `getLowerDB`：消费 `CIString` 并返回其 `L` 字段；`SessionVars` 参数当前未使用。
+- `MViewSessionContext`：只保存物化视图访问检查所需的 maintenance、restricted SQL 与可选认证身份，不复制完整会话变量。
+- `CheckMViewReadable`：接受真实 `model_dependency::TableInfo`；普通表、ready/legacy 物化视图直接通过，building/deferred 使用模型层 `AccessErrorMessage`，shadow 表对普通已认证用户返回 SELECT 拒绝。
+- `checkMViewReadableState`：供 typed planner 复用相同判定的 crate 内入口；`allowMViewMaintenanceBypass` 保证 maintenance 绕过只存在于 restricted SQL。
 
 ## 执行流程
 
@@ -38,6 +42,8 @@
 
 格式化函数均以空集合/空切片自然产生空串。字符串切片函数会原地改变元素顺序；数值与布尔函数只排序临时字符串，所以 `10` 会按字典序排在 `3` 前。脏表判断在 `partition_ids` 为空时查询 `table.id`，否则对物理分区执行 `any`，找到首个脏分区即返回。
 
+物化视图检查先排除普通表；shadow 表先校验 maintenance 会话是否合法，再允许 restricted maintenance 或未认证内部会话，其他已认证身份得到 SELECT 拒绝。普通物化视图的 ready（包括默认零值 legacy 元数据）直接通过；building/deferred 只有 restricted maintenance 可绕过，否则返回模型层状态错误。
+
 ## 数据与状态
 
 本文件自身没有全局可变状态。`AstNode`、`TableInfo` 和两个抽取器都拥有各自的数据；抽取器通过可变借用向 `Vec<AstNode>` 追加克隆，重复对同一实例调用 `Extract` 会累积结果，不会自动清空。
@@ -46,7 +52,7 @@
 
 ## 依赖与调用关系
 
-直接依赖很小：crate 根重导入 `CIString`、`PlannerContext`、`SessionVars`，标准库提供 `BTreeSet`。这些都是同步内存类型；`Cargo.toml` 没有为本文件定义专用 feature，`nextgen` feature 也没有条件编译这里的符号。
+直接依赖包括 crate 根重导入的 `CIString`、`PlannerContext`、`SessionVars`，`model_dependency` 提供真实 `TableInfo` 与物化视图构建状态，标准库提供 `BTreeSet`。这些都是同步内存类型；`Cargo.toml` 没有为本文件定义专用 feature，`nextgen` feature 也没有条件编译这里的符号。
 
 装配路径为 `lib.rs -> mod util -> pub use util::*`。已确认的 Rust 生产调用关系是 `plan_cacheable_checker::{Cacheable, CacheableWithCtx, NonPreparedPlanCacheableWithCtx} -> AstNode`；这些函数递归匹配同一个简化枚举。对其余 util 函数的精确全库 Rust 搜索只命中独立测试 [`util_test.rs`](./util_test.rs)，所以不能把 Go 调用方当作 Rust 已接线调用方。
 
@@ -54,7 +60,7 @@ Go 侧的对应调用更广：`logical_plan_builder.go` 使用聚合/窗口抽�
 
 ## 错误处理与边界
 
-所有函数均返回普通值，没有 `Result`、日志或 panic 分支。未知语义通过 `AstNode::Other` 的显式标志交给构造者；错误地把写节点标成 `read_only: true` 会导致误判，因此新增 AST 种类时不能默认套用该分支。
+除物化视图访问检查外，原有函数均返回普通值。`CheckMViewReadable` 返回 `Result<(), String>`：非 restricted maintenance 返回内部会话错误；shadow 表返回 SELECT 权限拒绝；building/deferred 返回模型层访问错误。内部状态入口只在已确认存在物化视图状态后使用 `expect`，公开入口负责建立该不变量。未知 AST 语义仍通过 `AstNode::Other` 的显式标志交给构造者。
 
 关键边界包括：`SET GLOBAL` 是否为写由 `check_global_vars` 控制；DML 始终为写；子查询对只读判定会递归、对两个抽取器则是硬边界；分区表不会再检查逻辑表 ID；空输入格式化为空串；字符串内容仅加双引号，不进行引号或反斜线转义；字符串切片会被排序这一副作用属于 API 契约。
 
@@ -76,7 +82,7 @@ Rust 使用 `BTreeSet` 直接获得键顺序，Go 使用 map/set 收集后显式
 - Go 抽取器实现 `ast.InPlaceVisitor`，遇到 `SelectStmt` / `SetOprStmt` 时停止下钻；聚合抽取器还以 `skipAggMap` 跳过已在外层构建的相关聚合。Rust 用固有方法和局部枚举实现，只把 `Subquery` 当边界，也没有 `skipAggMap`。
 - Go `tableHasDirtyContent` 通过 `PlanContext.HasDirtyContent` 与完整 `model.TableInfo.GetPartitionInfo()` 查询状态；Rust 直接读取简化上下文集合和 `partition_ids`。
 - Go `getLowerDB` 在参数的 `L` 为空时回退到 `strings.ToLower(vars.CurrentDB)`；Rust 总是返回 `database.L`，所以空 schema 得到空串而非当前数据库。
-- Go `util.go` 还包含物化视图可读/可写检查；Rust 本文件没有这些符号。
+- Go `CheckMViewReadable` 的 ordinary MV、shadow、legacy ready 与 maintenance 分支已由 Rust 同名函数覆盖；可写检查仍不在本文件，不能据此声称完整复刻 Go `util.go`。
 
 因此文档中的“对齐”仅适用于逐项明确的局部规则，不能声称该 Rust 文件已完整复刻 Go 文件。
 

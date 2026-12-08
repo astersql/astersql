@@ -18,11 +18,79 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    AggregateFuncExtractor, AstNode, CIString, IsReadOnly, IsReadOnlyInternal, PlannerContext,
-    SessionVars, TableInfo, WindowFuncExtractor, extractStringFromBoolSlice,
-    extractStringFromStringSet, extractStringFromStringSlice, extractStringFromUint64Slice,
-    getLowerDB, tableHasDirtyContent,
+    AggregateFuncExtractor, AstNode, CIString, CheckMViewReadable, IsReadOnly, IsReadOnlyInternal,
+    MViewSessionContext, PlannerContext, SessionVars, TableInfo, WindowFuncExtractor,
+    extractStringFromBoolSlice, extractStringFromStringSet, extractStringFromStringSlice,
+    extractStringFromUint64Slice, getLowerDB, tableHasDirtyContent,
 };
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCheckMViewReadableShadow() {
+    let mut vars = MViewSessionContext {
+        authenticated_user: Some(("u".into(), "%".into())),
+        ..Default::default()
+    };
+    let shadow = model_dependency::TableInfo {
+        Name: model_dependency::ast::NewCIStr("__mv_shadow_1"),
+        MaterializedViewShadow: Some(model_dependency::MaterializedViewShadowInfo {
+            SourceMViewID: 100,
+        }),
+        ..Default::default()
+    };
+    let mview = |name: &str, state| model_dependency::TableInfo {
+        Name: model_dependency::ast::NewCIStr(name),
+        MaterializedView: Some(model_dependency::MaterializedViewInfo {
+            InitBuildState: state,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let building = mview("mv_building", model_dependency::MViewInitBuildBuilding);
+    let ready = mview("mv_ready", model_dependency::MViewInitBuildReady);
+    let legacy = model_dependency::TableInfo {
+        Name: model_dependency::ast::NewCIStr("mv_legacy"),
+        MaterializedView: Some(model_dependency::MaterializedViewInfo::default()),
+        ..Default::default()
+    };
+    let deferred = mview("mv_deferred", model_dependency::MViewInitBuildDeferred);
+    let base = model_dependency::TableInfo {
+        Name: model_dependency::ast::NewCIStr("t"),
+        ..Default::default()
+    };
+
+    assert!(CheckMViewReadable(Some(&vars), Some(&base), "").is_ok());
+    assert!(CheckMViewReadable(Some(&vars), Some(&ready), "").is_ok());
+    assert!(CheckMViewReadable(Some(&vars), Some(&legacy), "").is_ok());
+    assert!(
+        CheckMViewReadable(Some(&vars), Some(&shadow), "")
+            .unwrap_err()
+            .contains("SELECT command denied")
+    );
+    assert!(
+        CheckMViewReadable(Some(&vars), Some(&building), "")
+            .unwrap_err()
+            .contains("initial build is in progress")
+    );
+    assert!(
+        CheckMViewReadable(Some(&vars), Some(&deferred), "")
+            .unwrap_err()
+            .contains("is not ready: initial build has not completed")
+    );
+
+    vars.in_mview_maintenance = true;
+    for table in [&shadow, &building, &deferred] {
+        assert!(
+            CheckMViewReadable(Some(&vars), Some(table), "")
+                .unwrap_err()
+                .contains("maintenance should only run in restricted SQL mode")
+        );
+    }
+    vars.in_restricted_sql = true;
+    for table in [&shadow, &building, &deferred] {
+        assert!(CheckMViewReadable(Some(&vars), Some(table), "").is_ok());
+    }
+}
 
 /// DML 始终非只读；SET GLOBAL 与 EXPLAIN DML 同样非只读。
 #[test]

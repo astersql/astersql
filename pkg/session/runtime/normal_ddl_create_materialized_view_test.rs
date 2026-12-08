@@ -857,6 +857,63 @@ fn normal_ddl_plan_create_materialized_view_2_definition_precision() {
 }
 
 #[test]
+#[allow(non_snake_case)]
+fn TestCreateMaterializedViewRefreshInfoRunningAndSuccess() {
+    let (f, table, mut job) = setup(JobVersion::V2);
+
+    run(&f, &mut job).unwrap();
+    f.domain.reload().unwrap();
+    let error = f
+        .pool
+        .acquire()
+        .unwrap()
+        .query("ANALYZE TABLE test.normal_mview")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("initial build is in progress"),
+        "{error}"
+    );
+    for sql in [
+        "REFRESH MATERIALIZED VIEW test.normal_mview FAST",
+        "REFRESH MATERIALIZED VIEW test.normal_mview COMPLETE IN PLACE",
+    ] {
+        let error = f.pool.acquire().unwrap().query(sql).unwrap_err();
+        assert!(
+            error.to_string().contains("initial build is in progress"),
+            "{sql}: {error}"
+        );
+    }
+
+    run(&f, &mut job).unwrap();
+    run(&f, &mut job).unwrap();
+    f.domain.reload().unwrap();
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let ready_table = f.reader().get_table(f.db, table.ID).unwrap().unwrap();
+    let ready_state = ready_table
+        .MaterializedView
+        .as_ref()
+        .unwrap()
+        .InitBuildState;
+    assert!(
+        ready_state == astersql_meta_model::MViewInitBuildReady,
+        "unexpected materialized view state: {ready_state}"
+    );
+    // This fixture drives the persistent DDL job directly, bypassing the
+    // Domain DDL subscriber that normally creates the statistics metadata.
+    astersql_statistics_handle::AnalyzeStatsStorage::register_table_stats(
+        &mut *f.domain.stats_handle().lock().unwrap(),
+        ready_table.ID,
+    )
+    .unwrap();
+    f.domain.persist_stats_meta(&[ready_table.ID]).unwrap();
+    f.pool
+        .acquire()
+        .unwrap()
+        .query("ANALYZE TABLE test.normal_mview")
+        .unwrap();
+}
+
+#[test]
 fn normal_ddl_plan_create_materialized_view_3_publication() {
     for v in [JobVersion::V1, JobVersion::V2] {
         let (f, t, mut j) = setup(v);

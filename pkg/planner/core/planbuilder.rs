@@ -464,6 +464,10 @@ pub struct AnalyzeStatement {
     pub reset_options: Vec<AnalyzeOptionType>,
     pub version: i32,
     pub incremental: bool,
+    /// 物化视图初始构建状态；`None` 表示普通表。
+    pub materialized_view_init_build_state: Option<u8>,
+    /// 是否为物化视图内部 shadow 表。
+    pub materialized_view_shadow: bool,
 }
 #[derive(Clone, Debug)]
 /// 单个索引统计任务。
@@ -597,6 +601,8 @@ pub struct PlanBuilder {
     pub isForUpdateRead: bool,
     pub warnings: Vec<String>,
     pub unusedViewHints: Vec<String>,
+    /// 物化视图可读性检查使用的当前会话状态。
+    pub mview_session: crate::MViewSessionContext,
     nonViableFTSMatch: bool,
     predicateMatchSeen: bool,
 }
@@ -1030,6 +1036,7 @@ impl PlanBuilder {
         analyze: &AnalyzeStatement,
         options: HashMap<AnalyzeOptionType, u64>,
     ) -> Result<BuiltPlan> {
+        self.checkAnalyzeMViewReadable(analyze)?;
         let ids = GetPhysicalIDsAndPartitionNames(&analyze.table, &analyze.partition_names)?;
         let columns = getAnalyzeColumnList(&analyze.columns, &analyze.table)?;
         let tasks = ids
@@ -1047,12 +1054,25 @@ impl PlanBuilder {
             column_tasks: tasks,
         })
     }
+    fn checkAnalyzeMViewReadable(&self, analyze: &AnalyzeStatement) -> Result<()> {
+        crate::util::checkMViewReadableState(
+            Some(&self.mview_session),
+            &analyze.table.name,
+            analyze.materialized_view_shadow,
+            analyze
+                .materialized_view_init_build_state
+                .map(model_dependency::MViewInitBuildState),
+            &analyze.table.name,
+        )
+        .map_err(BuilderError)
+    }
     /// 构建AnalyzeIndex（对应同名 Go 逻辑）。
     pub fn buildAnalyzeIndex(
         &mut self,
         analyze: &AnalyzeStatement,
         _options: HashMap<AnalyzeOptionType, u64>,
     ) -> Result<BuiltPlan> {
+        self.checkAnalyzeMViewReadable(analyze)?;
         let ids = GetPhysicalIDsAndPartitionNames(&analyze.table, &analyze.partition_names)?;
         let mut tasks = Vec::new();
         for name in &analyze.index_names {
@@ -1075,6 +1095,7 @@ impl PlanBuilder {
         analyze: &AnalyzeStatement,
         _options: HashMap<AnalyzeOptionType, u64>,
     ) -> Result<BuiltPlan> {
+        self.checkAnalyzeMViewReadable(analyze)?;
         let ids = GetPhysicalIDsAndPartitionNames(&analyze.table, &analyze.partition_names)?;
         let tasks = analyze
             .table

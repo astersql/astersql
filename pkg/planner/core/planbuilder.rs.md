@@ -2,7 +2,7 @@
 
 ## 文件定位
 
-**生成访问与统计元数据**：构造/筛选 TiKV、TiFlash、索引访问路径；计算 handle 列、物理分区 ID、ANALYZE 列集合、持久化选项合并与 index/column tasks。
+**生成访问与统计元数据**：构造/筛选 TiKV、TiFlash、索引访问路径；手工 ANALYZE 在生成任何物理任务前检查物化视图初始构建状态，再计算 handle 列、物理分区 ID、ANALYZE 列集合、持久化选项合并与 index/column tasks。
 
 ## 核心职责
 
@@ -12,7 +12,7 @@
 2. **构建 typed 计划**：以 `BuiltPlan::{Logical, Execute, Set, Binding, Prepare, Admin, Analyze, Show, Insert, Ddl, RenameTables, Explain, Trace, Command, RefreshMaterializedView, MViewDeltaMerge, MViewCompleteDeltaApply}` 表达规划结果；SHOW/ADMIN 辅助函数同时给出结果集 `Schema`。
 3. **维护构建期状态**：在 `PlanBuilder` 中积累权限 `visitInfo`、优化标志、当前子句、查询块偏移、handle 列作用域、外层 CTE、锁定读标志、告警及全文/谓词匹配标记；`ResetForReuse` 清除一次构建留下的可变状态。
 4. **落实边界规则**：校验 INSERT 列和值、生成列、索引/分区名、ANALYZE 选项、DDL job 参数、绑定 SQL、IMPORT INTO 列赋值与 NextGen SEM 存储 URI。
-5. **生成访问与统计元数据**：构造/筛选 TiKV、TiFlash、索引访问路径；计算 handle 列、物理分区 ID、ANALYZE 列集合、持久化选项合并与 index/column tasks。
+5. **生成访问与统计元数据**：构造/筛选 TiKV、TiFlash、索引访问路径；手工 ANALYZE 在生成任何物理任务前检查物化视图初始构建状态，再计算 handle 列、物理分区 ID、ANALYZE 列集合、持久化选项合并与 index/column tasks。
 6. **收集权限需求**：LOAD/IMPORT、统计对象、RENAME TABLE、GRANT/REVOKE 辅助逻辑将所需静态或动态权限加入 `visitInfo`，实际授权判定留给后续阶段。
 
 ## 主要符号
@@ -22,12 +22,12 @@
 - `capFlagType`、`canExpandAST`、`renameView`，以及 `subQueryCtx*`：与 Go 命名对齐的能力/子查询上下文常量；本文件内未将所有常量接入 `PlanBuilder` 状态。
 - `cteInfo`、`handleColHelper`：前者记录 CTE 构建标记；后者用 `Vec<HashMap<i64, Vec<usize>>>` 实现作用域栈，`popMap`/`popSelectOffset` 在栈不变量被破坏时 panic。
 - `ColumnInfo`、`TableInfo`、`IndexMeta`、`PartitionInfo`、`SchemaColumn`、`Schema`：本模块使用的精简元数据和输出 schema。
-- `Value`、`Statement`、`AdminStatement`、`ShowKind`、`InsertStatement`、`AnalyzeStatement`：构建入口的数据模型。`Value::UserVar` 和 `Value::Default` 保留规划期语义。
+- `Value`、`Statement`、`AdminStatement`、`ShowKind`、`InsertStatement`、`AnalyzeStatement`：构建入口的数据模型。`AnalyzeStatement` 额外携带可选 MV 初始构建状态和 shadow 标志，让 typed 入口不伪造完整 `TableInfo`；`Value::UserVar` 和 `Value::Default` 保留规划期语义。
 - `AnalyzeIndexTask`、`AnalyzeColumnsTask`：按物理表/分区生成的统计任务描述。
 - `BuiltPlan`：本文件统一输出枚举。子计划通过 `Box<BuiltPlan>` 包装，逻辑关系计划通过 `PlanNode` 表达。
 - `BuilderError`、`Result<T>`：字符串错误包装和模块内统一返回类型。
 - `PlanBuilderOpt`、`PlanBuilderOptNoExecution`、`PlanBuilderOptAllowCastArray`、`NewPlanBuilder`：构造选项分别控制子查询预处理副作用和 CAST ARRAY 路径。
-- `PlanBuilder`：核心有状态构建器；`Init`、`ResetForReuse`、`Build` 是主要生命周期/入口函数，`GetVisitInfo`、`GetOptFlag` 等暴露构建结果状态。
+- `PlanBuilder`：核心有状态构建器；`mview_session` 保存可读性检查所需的最小会话状态，`Init`、`ResetForReuse`、`Build` 是主要生命周期/入口函数，`GetVisitInfo`、`GetOptFlag` 等暴露构建结果状态。
 - 重要辅助族：访问路径 `getPossibleAccessPaths`/`getPathByIndexName`；ANALYZE `handleAnalyzeOptions`/`mergeAnalyzeOptionsWithResets`/`fillAnalyzeOptions`；schema `buildShowSchema`；导入 URI `checkNextGenS3PathWithSem`/`processNextGenS3PathWithSem`；DDL job `checkAlterDDLJobOptValue`。
 
 ## 执行流程
@@ -43,7 +43,7 @@
 主要分支的内部流程：
 
 - **INSERT/REPLACE**：`buildInsert` 依次调用 `getAffectCols`、`buildValuesListOfInsert`、`resolveGeneratedColumns`。显式列名大小写不敏感且不可重复；未给列名时排除隐藏列，并根据行宽判断是否保留生成列占位；非 `DEFAULT` 值不能直接写生成列；每个值由 `convertValue` 做受限类型转换。
-- **ANALYZE**：`buildAnalyze` 用 `handleAnalyzeOptions` 仅验证显式选项，再以 `mergeAnalyzeOptionsWithResets` 合并未被 DEFAULT 重置的保存值，最后 `fillAnalyzeOptions` 按当前全局变量填默认项。无索引名时按物理 ID 生成列任务，有索引名时解析索引并生成索引任务。
+- **ANALYZE**：`buildAnalyze` 用 `handleAnalyzeOptions` 仅验证显式选项，再以 `mergeAnalyzeOptionsWithResets` 合并未被 DEFAULT 重置的保存值，最后 `fillAnalyzeOptions` 按当前全局变量填默认项。`buildAnalyzeTable`、`buildAnalyzeIndex` 与 `buildAnalyzeAllIndex` 先调用同一 util 层可读性判定；building/deferred MV 在物理 ID、列集合和 task 生成之前失败，restricted maintenance 可绕过。随后无索引名时按物理 ID 生成列任务，有索引名时解析索引并生成索引任务。
 - **访问路径**：`getPossibleAccessPaths` 从 table path 起步，过滤 invisible/ignore/use/force 条件后加入索引路径，可选加入 TiFlash；有 FORCE 时仅保留匹配索引，结果为空返回错误。
 - **SHOW/ADMIN**：`buildShowSchema` 和一组 `build*Schema` 函数定义稳定的输出列；ADMIN 分支按命令填充 schema 与 payload，并校验索引或 DDL job 选项。
 - **IMPORT INTO/SEM**：`checkImportIntoColAssignments` 以小写列名检测重复。NextGen SEM 下，`checkNextGenS3PathWithSem` 要求 role ARN 或完整 access/secret key；Premium 模式要求显式 external ID 等于全局 keyspace，并由 `processNextGenS3PathWithSem` 重写为当前 keyspace；Starter 模式要求调用者提供非空 external ID 且保留原 URI。
@@ -76,7 +76,7 @@ ANALYZE 新增 `NDVRate`，同 SampleRate 以 `f64::to_bits` 存入 `u64` map，
 
 `validate_plan_replayer_capture` 在会话分派 CAPTURE 或 REMOVE 时校验解析后的 AST。先校验 SQL digest，再校验 plan digest。摘要须为 1 至 128 字节的 ASCII 十六进制文本，plan digest 也允许单独的 `*`。DUMP 和 LOAD 跳过这项校验。
 
-可恢复校验统一返回 `BuilderError(String)`，多数路径使用 `?` 原样传播。重要失败条件包括：空 prepared statement/SET 名称；绑定 SQL 为空或结构不匹配；索引、列、分区不存在；INSERT 列重复、行宽不符、生成列被显式赋非 DEFAULT；无可用访问路径；ANALYZE 选项越界或 sample num/rate 同时给出；IMPORT 重复赋值或 SEM 凭证/external ID 不合规；DDL job 并发、batch size、最大写速率越界。
+可恢复校验统一返回 `BuilderError(String)`，多数路径使用 `?` 原样传播。重要失败条件包括：空 prepared statement/SET 名称；绑定 SQL 为空或结构不匹配；索引、列、分区不存在；INSERT 列重复、行宽不符、生成列被显式赋非 DEFAULT；无可用访问路径；ANALYZE 选项越界、sample num/rate 同时给出或目标物化视图初始构建未就绪；IMPORT 重复赋值或 SEM 凭证/external ID 不合规；DDL job 并发、batch size、最大写速率越界。
 
 `convertValue` 只实现有限的 typed 转换：NULL/DEFAULT 透传，同类型透传，字符串可解析为整数，整数可转 float，其他值可格式化为字符串；不应把它描述为完整 SQL 类型转换器。`splitWhere` 按字面量 `" and "` 拆分表达式名称，同样是 typed 辅助而非真正 AST 布尔分解。
 
@@ -124,3 +124,7 @@ buildMaterializedViewShowSchema 为六种物化 SHOW 生成 Go 同名列，列�
 ### 59bfe3daab 局部增量
 
 59bfe3daab：buildCompareMaterializedView 解析数据库，顺序收集 OPERATE VIEW 与可选 CREATE/INSERT，摘要模式有 compare result 列，输出模式无结果列；canonical session 实际调用本方法。
+
+### b100f8e0ac9 局部增量
+
+`buildAnalyzeTable` 在生成列统计任务前调用共享物化视图可读性判定；由于 Rust 将 Go 最终回到 `buildAnalyzeTable` 的 index/all-index 路径拆成了独立函数，三路都复用 `checkAnalyzeMViewReadable`。typed `AnalyzeStatement` 只携带本判定所需的构建状态与 shadow 标志；真实 SQL 的当前直接执行入口位于 `pkg/session/runtime/statistics.rs`，也调用同一公开检查，避免 typed 单测通过但用户 `ANALYZE TABLE` 绕过。

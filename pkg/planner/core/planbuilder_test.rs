@@ -230,6 +230,8 @@ fn builder_constructs_show_analyze_and_admin_plans() {
         reset_options: Vec::new(),
         version: 2,
         incremental: false,
+        materialized_view_init_build_state: None,
+        materialized_view_shadow: false,
     };
     let BuiltPlan::Analyze {
         index_tasks,
@@ -580,6 +582,8 @@ fn go_error_messages_and_table_plan() {
         reset_options: Vec::new(),
         version: 2,
         incremental: false,
+        materialized_view_init_build_state: None,
+        materialized_view_shadow: false,
     };
     let BuiltPlan::Analyze { column_tasks, .. } = builder.Build(&Statement::Analyze(stmt)).unwrap()
     else {
@@ -604,6 +608,73 @@ fn go_error_messages_and_table_plan() {
         .unwrap();
     assert_eq!(opts[&AnalyzeOptionType::Buckets], 512);
     assert_eq!(opts[&AnalyzeOptionType::TopN], 0);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestBuildAnalyzeTableChecksMViewReadable() {
+    let statement = |state| AnalyzeStatement {
+        table: table(),
+        partition_names: Vec::new(),
+        index_names: Vec::new(),
+        columns: Vec::new(),
+        column_choice: ColumnChoice::All,
+        options: Vec::new(),
+        reset_options: Vec::new(),
+        version: 2,
+        incremental: false,
+        materialized_view_init_build_state: Some(state),
+        materialized_view_shadow: false,
+    };
+    let mut builder = NewPlanBuilder(&[]);
+    let error = builder
+        .Build(&Statement::Analyze(statement(
+            model_dependency::MViewInitBuildBuilding.0,
+        )))
+        .expect_err("building materialized view must reject manual ANALYZE");
+    assert!(
+        error.0.contains("initial build is in progress"),
+        "{}",
+        error.0
+    );
+    let mut index_statement = statement(model_dependency::MViewInitBuildBuilding.0);
+    index_statement.index_names = vec!["idx_name".into()];
+    let error = builder
+        .Build(&Statement::Analyze(index_statement))
+        .expect_err("building materialized view must also reject index ANALYZE");
+    assert!(
+        error.0.contains("initial build is in progress"),
+        "{}",
+        error.0
+    );
+
+    assert!(
+        builder
+            .Build(&Statement::Analyze(statement(
+                model_dependency::MViewInitBuildReady.0,
+            )))
+            .is_ok()
+    );
+
+    builder.mview_session.in_mview_maintenance = true;
+    let error = builder
+        .Build(&Statement::Analyze(statement(
+            model_dependency::MViewInitBuildDeferred.0,
+        )))
+        .expect_err("maintenance without restricted SQL must reject");
+    assert!(
+        error
+            .0
+            .contains("maintenance should only run in restricted SQL mode")
+    );
+    builder.mview_session.in_restricted_sql = true;
+    assert!(
+        builder
+            .Build(&Statement::Analyze(statement(
+                model_dependency::MViewInitBuildDeferred.0,
+            )))
+            .is_ok()
+    );
 }
 
 #[test]

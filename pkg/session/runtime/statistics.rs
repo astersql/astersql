@@ -1717,6 +1717,21 @@ impl ConcreteSession {
         let mut inputs = Vec::new();
         let locked = self.domain.stats_context().locked_table_ids();
         let mut skipped = Vec::new();
+        let mview_session = {
+            let state = self.state.borrow();
+            astersql_planner_core::MViewSessionContext {
+                in_mview_maintenance: state.in_mview_maintenance,
+                in_restricted_sql: state.in_restricted_sql,
+                authenticated_user: self.login_user.as_ref().map(|username| {
+                    (
+                        username.clone(),
+                        self.authenticated_host
+                            .clone()
+                            .unwrap_or_else(|| "%".into()),
+                    )
+                }),
+            }
+        };
         // A named index remains targeted for a selected partition under
         // dynamic pruning. Ordinary version-2 index ANALYZE collects the full
         // table and emits the compatibility warning below.
@@ -1754,6 +1769,12 @@ impl ConcreteSession {
                     table.Name.O
                 )));
             }
+            astersql_planner_core::CheckMViewReadable(
+                Some(&mview_session),
+                Some(&info),
+                &table.Name.O,
+            )
+            .map_err(SessionError::new)?;
             // Temporary tables stay out of the statistics cache until ANALYZE
             // writes their `mysql.stats_meta` row, exactly as in Go.
             self.domain

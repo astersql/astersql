@@ -19,6 +19,31 @@ use crate::job_worker::{
 };
 use astersql_meta_model::group_3::{Job, JobState};
 
+#[test]
+#[allow(non_snake_case)]
+fn TestCreateMaterializedViewRefreshInfoRunningAndSuccess() {
+    let vars = astersql_planner_core::MViewSessionContext {
+        authenticated_user: Some(("u".into(), "%".into())),
+        ..Default::default()
+    };
+    let mut table = astersql_meta_model::TableInfo {
+        Name: astersql_meta_model::ast::NewCIStr("mv_state"),
+        MaterializedView: Some(astersql_meta_model::MaterializedViewInfo {
+            InitBuildState: astersql_meta_model::MViewInitBuildBuilding,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(
+        astersql_planner_core::CheckMViewReadable(Some(&vars), Some(&table), "")
+            .unwrap_err()
+            .contains("initial build is in progress")
+    );
+    table.MaterializedView.as_mut().unwrap().InitBuildState =
+        astersql_meta_model::MViewInitBuildReady;
+    assert!(astersql_planner_core::CheckMViewReadable(Some(&vars), Some(&table), "").is_ok());
+}
+
 struct Lease;
 
 impl JobLease for Lease {

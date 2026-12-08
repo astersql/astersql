@@ -20,7 +20,90 @@
 // 到存储引擎可见版本的表。
 
 use crate::{CIString, PlannerContext, SessionVars};
+use model_dependency::MViewInitBuildState;
 use std::collections::BTreeSet;
+
+/// 物化视图访问检查所需的最小会话状态。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MViewSessionContext {
+    /// 当前是否为物化视图内部维护会话。
+    pub in_mview_maintenance: bool,
+    /// 当前是否为 restricted SQL 会话。
+    pub in_restricted_sql: bool,
+    /// 已认证的用户名和命中的账号主机；`None` 表示内部未认证会话。
+    pub authenticated_user: Option<(String, String)>,
+}
+
+fn allowMViewMaintenanceBypass(vars: Option<&MViewSessionContext>) -> Result<bool, String> {
+    let Some(vars) = vars.filter(|vars| vars.in_mview_maintenance) else {
+        return Ok(false);
+    };
+    if !vars.in_restricted_sql {
+        return Err(
+            "materialized view maintenance should only run in restricted SQL mode".to_owned(),
+        );
+    }
+    Ok(true)
+}
+
+pub(crate) fn checkMViewReadableState(
+    vars: Option<&MViewSessionContext>,
+    table_name: &str,
+    materialized_view_shadow: bool,
+    init_build_state: Option<MViewInitBuildState>,
+    alias_name: &str,
+) -> Result<(), String> {
+    if !materialized_view_shadow && init_build_state.is_none() {
+        return Ok(());
+    }
+    let object_name = if alias_name.is_empty() {
+        table_name
+    } else {
+        alias_name
+    };
+    if materialized_view_shadow {
+        let allow_maintenance = allowMViewMaintenanceBypass(vars)?;
+        let Some((username, hostname)) = vars.and_then(|vars| vars.authenticated_user.as_ref())
+        else {
+            return Ok(());
+        };
+        if allow_maintenance {
+            return Ok(());
+        }
+        return Err(format!(
+            "SELECT command denied to user '{username}'@'{hostname}' for table '{object_name}'"
+        ));
+    }
+    let init_build_state = init_build_state.expect("materialized view state checked above");
+    if init_build_state.IsReady() {
+        return Ok(());
+    }
+    if allowMViewMaintenanceBypass(vars)? {
+        return Ok(());
+    }
+    Err(init_build_state.AccessErrorMessage(object_name))
+}
+
+/// 检查普通读取或 ANALYZE 是否可访问物化视图及其 shadow 表。
+pub fn CheckMViewReadable(
+    vars: Option<&MViewSessionContext>,
+    table: Option<&model_dependency::TableInfo>,
+    alias_name: &str,
+) -> Result<(), String> {
+    let Some(table) = table else {
+        return Ok(());
+    };
+    checkMViewReadableState(
+        vars,
+        &table.Name.O,
+        table.MaterializedViewShadow.is_some(),
+        table
+            .MaterializedView
+            .as_ref()
+            .map(model_dependency::MaterializedViewInfo::GetInitBuildState),
+        alias_name,
+    )
+}
 
 /// 简化的 AST 节点枚举，用于只读判定与函数抽取（非完整解析器 AST）。
 #[derive(Clone, Debug, Eq, PartialEq)]
