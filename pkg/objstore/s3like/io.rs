@@ -47,6 +47,8 @@ pub struct S3ObjectReader {
     ctx: storeapi::Context,
     /// 预取缓冲区大小；0 表示关闭预取。
     prefetchSize: usize,
+    /// 防止重开失败后重复关闭同一个响应体。
+    reader_closed: bool,
 }
 
 impl S3ObjectReader {
@@ -68,7 +70,16 @@ impl S3ObjectReader {
             rangeInfo,
             ctx,
             prefetchSize,
+            reader_closed: false,
         }
+    }
+
+    fn set_reader(&mut self, mut reader: Box<dyn ReadCloser>, range: &RangeInfo) {
+        if self.prefetchSize > 0 {
+            reader = prefetch::reader::NewReader(reader, range.RangeSize(), self.prefetchSize);
+        }
+        self.reader = reader;
+        self.reader_closed = false;
     }
 
     /// 关闭旧流并从当前 `pos` 重新打开对象（可选预取包装）。
@@ -78,15 +89,12 @@ impl S3ObjectReader {
         if end == self.rangeInfo.Size {
             end = 0;
         }
-        let _ = self.reader.close();
-        let (mut reader, range) = self
+        let _ = <Self as objectio::Reader>::close(self);
+        let (reader, range) = self
             .storage
             .open(&self.ctx, &self.name, self.pos, end)
             .map_err(io::Error::other)?;
-        if self.prefetchSize > 0 {
-            reader = prefetch::reader::NewReader(reader, range.RangeSize(), self.prefetchSize);
-        }
-        self.reader = reader;
+        self.set_reader(reader, &range);
         Ok(())
     }
 
@@ -187,8 +195,9 @@ impl Seek for S3ObjectReader {
         }
         // 越过对象末尾：换成空流并夹到 Size。
         if realOffset >= self.rangeInfo.Size {
-            let _ = self.reader.close();
+            let _ = <Self as objectio::Reader>::close(self);
             self.reader = Box::new(EmptyBody(Cursor::new(Vec::new())));
+            self.reader_closed = false;
             self.pos = self.rangeInfo.Size;
             return Ok(self.pos as u64);
         }
@@ -200,15 +209,12 @@ impl Seek for S3ObjectReader {
         }
 
         // 远距离或后退：关闭后从新偏移重新 open。
-        self.reader.close()?;
-        let (mut reader, range) = self
+        <Self as objectio::Reader>::close(self)?;
+        let (reader, range) = self
             .storage
             .open(&self.ctx, &self.name, realOffset, 0)
             .map_err(io::Error::other)?;
-        if self.prefetchSize > 0 {
-            reader = prefetch::reader::NewReader(reader, range.RangeSize(), self.prefetchSize);
-        }
-        self.reader = reader;
+        self.set_reader(reader, &range);
         self.rangeInfo = range;
         self.pos = realOffset;
         Ok(realOffset as u64)
@@ -217,6 +223,10 @@ impl Seek for S3ObjectReader {
 
 impl objectio::Reader for S3ObjectReader {
     fn close(&mut self) -> io::Result<()> {
+        if self.reader_closed {
+            return Ok(());
+        }
+        self.reader_closed = true;
         self.reader.close()
     }
     fn file_size(&self) -> io::Result<i64> {

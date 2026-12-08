@@ -11,21 +11,24 @@
 - Snappy 使用 framed stream 解码器 `snap::read::FrameDecoder`，实际格式错误通常在后续 `read` 时暴露。
 - Zstd 根据 `DecompressConfig::zstd_decode_concurrency` 选择执行模型：值恰为 `1` 时由调用线程惰性解码；其他值（包括默认值 `0`、负数和大于 `1`）均由一个后台线程解码。
 - 异步 Zstd 路径负责把后台线程的解压数据、错误和 EOF 转换成标准 `Read` 语义，同时用有界通道施加背压。
+- 所有压缩格式都返回 `DecompressReader`，调用者可显式 `close` 解码器；关闭解码器不关闭输入源。
 
 这些职责的边界可由 `reader.rs::new_reader`、`LazyZstdReader::read`、`AsyncZstdReader::read` 和 `decode_zstd` 直接复核。
 
 ## 主要符号
 
-- `type SendReader = Box<dyn Read + Send>`：公开函数输入和输出中的动态 Reader 载体。`Send` 是必要约束，因为异步 Zstd 分支会把压缩源移入新线程。
-- `LazyZstdReader { source, decoder }`：同步 Zstd 状态机。`source: Option<SendReader>` 在第一次读取时被取走，`decoder: Option<SendReader>` 保存初始化后的 `ZstdDecoder`。
+- `type SendReader = Box<dyn Read + Send>`：公开函数输入中的动态 Reader 载体。`Send` 是必要约束，因为异步 Zstd 分支会把压缩源移入新线程。
+- `DecompressReader: Read + Send`：增加显式 `close`；同步包装器在关闭时释放 codec，异步包装器还会断开接收端并 join worker。
+- `ClosingReader`：包装 Gzip/Snappy 同步 decoder，并记忆最近读取错误，使 `close` 不吞掉已经观察到的解码错误。
+- `LazyZstdReader { source, decoder, closed, last_error }`：同步 Zstd 状态机。`source` 在第一次读取时被取走，显式关闭会释放 source/decoder，关闭后读取返回 `BrokenPipe`。
 - `LazyZstdReader::new(source)`：只保存源，不解析 Zstd 帧；因此构造成功不代表输入有效。
 - `impl Read for LazyZstdReader`：首次 `read` 时构造解码器，此后直接委托。内部的 `BrokenPipe` 分支保护“源已被取走但解码器仍不存在”的失效状态。
 - `DecodeMessage::{Data, Error, Eof}`：后台工作线程到消费线程的完整协议。`Data` 拥有一块已解压字节，`Error` 携带原始 `io::Error`，`Eof` 表示正常结束。
-- `AsyncZstdReader { receiver, current, finished }`：异步消费端；`current` 保存当前数据块的游标，`finished` 保证 EOF 或错误后不再阻塞等待消息。
-- `AsyncZstdReader::new(source)`：建立容量为 `1` 的同步通道并启动一个未命名、未保留 `JoinHandle` 的线程执行 `decode_zstd`。
+- `AsyncZstdReader { receiver, current, finished, worker, closed, last_error }`：异步消费端；保存 worker `JoinHandle`，显式关闭时先断开 receiver 再等待线程退出。
+- `AsyncZstdReader::new(source)`：建立容量为 `1` 的同步通道并启动一个线程执行 `decode_zstd`，同时保留其 `JoinHandle`。
 - `impl Read for AsyncZstdReader`：先耗尽 `current`，再阻塞接收下一条消息；空输出缓冲区立即返回 `0`，不会等待通道。
 - `decode_zstd(source, sender)`：工作线程入口。创建 `ZstdDecoder`，用固定的 32 KiB 临时缓冲循环读取并发送拥有所有权的块。
-- `pub fn new_reader(compress_type, cfg, reader) -> io::Result<Option<SendReader>>`：唯一公开工厂；外层 `Result` 表示可在构造时发现的错误，`Option` 表示是否需要解压包装。
+- `pub fn new_reader(...) -> io::Result<Option<Box<dyn DecompressReader>>>`：唯一公开工厂；外层 `Result` 表示构造期错误，`Option` 表示是否需要解压包装。
 
 ## 执行流程
 
@@ -36,13 +39,14 @@
 5. 其他 Zstd 配置返回 `AsyncZstdReader`。构造时立即启动线程；线程可在调用者第一次读取前消费管道式输入。
 6. `decode_zstd` 每次最多读取 32 KiB 解压数据，将实际长度复制进新的 `Vec<u8>` 后发送。容量为 `1` 的通道允许至多一条待消费消息，使生产者受消费者速度约束。
 7. `AsyncZstdReader::read` 先读取当前 `Cursor<Vec<u8>>`；耗尽后阻塞在 `recv()`。收到数据便替换游标并继续循环，收到错误便返回一次错误并进入完成态，收到 EOF 或通道断开便返回 `0`。
-8. `NoCompression` 不返回原始输入，而返回 `Ok(None)`；调用方必须保留或直接使用原始 Reader。`pkg/importsdk/file_scanner.rs::open` 在调用工厂前已单独处理这一分支。
+8. 调用方显式 `close` 时，同步 reader 释放 decoder；异步 reader 先丢弃 receiver 解除发送背压，再 join worker。若 worker 正阻塞于源读取，调用方必须先取消或打断源。
+9. `NoCompression` 不返回原始输入，而返回 `Ok(None)`；调用方必须保留或直接使用原始 Reader。
 
 ## 数据与状态
 
 本文件不持有全局可变状态。每个 Reader 实例独占其输入源和解码状态。
 
-同步 Zstd 的核心不变量是：正常状态下 `source` 与 `decoder` 只有一个拥有输入；第一次成功或失败地 `take()` 后，源不再可恢复。成功初始化后所有读取都经 `decoder`。异步 Zstd 的核心不变量是：`current` 只表示最近收到且尚未读完的数据块；`finished == true` 后后续非空读取稳定返回 EOF，不再访问通道。
+同步 Zstd 的核心不变量是：正常状态下 `source` 与 `decoder` 只有一个拥有输入；第一次成功或失败地 `take()` 后，源不再可恢复。成功初始化后所有读取都经 `decoder`。异步 Zstd 的核心不变量是：`current` 只表示最近收到且尚未读完的数据块；`closed` 后 receiver 与 worker 句柄都已取走，后续读取稳定返回 `BrokenPipe`。
 
 异步路径每个实例创建一个后台线程、一个容量为 `1` 的通道、一个 32 KiB 工作缓冲，并对每个已解压块分配一个恰好为有效长度的 `Vec<u8>`。这限制了排队数据量，但仍有逐块复制和分配成本。`zstd_decode_concurrency` 并不创建指定数量的线程：当前 Rust 实现只区分“恰为 1”与“非 1”，非 1 路径始终只有一个解码线程。
 
@@ -72,7 +76,7 @@ Cargo 边界由 `pkg/objstore/compressedio/Cargo.toml` 确认；`pkg/objstore/ob
 - Snappy 没有构造期校验；`FrameDecoder::read` 的错误原样返回。
 - 同步惰性 Zstd 在首次读取时传播 `ZstdDecoder::new` 的错误，之后传播解码读取错误。`BrokenPipe("zstd source is unavailable")` 是内部状态保护，正常公开调用路径不应触发。
 - 异步 Zstd 把解码器构造错误和读取错误包装为 `DecodeMessage::Error`；消费端返回该错误并置 `finished = true`。错误后的后续读取表现为 EOF，不会重复返回同一错误。
-- 若工作线程在显式发送消息前异常退出或 sender 被丢弃，`recv` 断开被消费端当作 EOF；线程 panic 不会经 `io::Error` 暴露，也没有 join 结果可检查。
+- 若工作线程在显式发送消息前异常退出或 sender 被丢弃，正常读取把通道断开视为 EOF；显式 `close` 的 join 若观察到线程 panic，则返回 `zstd decoder worker panicked`。
 - 若消费端提前丢弃，工作线程下一次发送失败即返回；EOF/错误消息发送失败也被有意忽略，因为已不存在消费者。
 - `read(&mut [])` 按 `Read` 约定立即返回 `Ok(0)`。这不是流结束信号，且实现不会因此接收新消息。
 - `NoCompression` 的 `None` 是 API 契约而非错误。传入的 Reader 随 `new_reader` 调用被消费并在该分支结束时丢弃，因此需要原流的调用方应像现有调用点一样先绕过工厂。
@@ -83,9 +87,9 @@ Gzip、Snappy 和并发度为 `1` 的 Zstd 都在调用 `read` 的线程上执�
 
 非 1 Zstd 在 `AsyncZstdReader::new` 时立即把源移交后台线程。这一点允许无缓冲/零容量管道的生产者在调用者开始读取解压结果之前继续推进；`pkg/objstore/objectio/writer_test.rs::test_new_compress_reader` 专门验证了默认配置的后台消费与并发度 1 的同步消费差异。
 
-通道容量为 `1`，所以后台线程最多领先消费端一个 `DecodeMessage`；当消费者变慢时，工作线程阻塞于 `send`，形成自然背压。Reader 被丢弃时 receiver 关闭，工作线程在当前解码读取或下一次发送之后退出。由于没有保存 `JoinHandle`，析构不会等待线程完成；底层 source 最终由工作线程释放。该实现没有取消令牌，若底层 `Read` 永久阻塞，丢弃消费端不能主动中断该读取。
+通道容量为 `1`，所以后台线程最多领先消费端一个 `DecodeMessage`；当消费者变慢时，工作线程阻塞于 `send`，形成自然背压。显式 `close` 先丢弃 receiver，使阻塞发送立即失败，再 join worker。该类型不拥有输入源的取消句柄；若底层 `Read` 永久阻塞，调用方必须先取消或关闭源，然后才能安全等待 decoder。
 
-`AsyncZstdReader` 和 `LazyZstdReader` 都不提供 `Clone`、`Seek` 或显式 `close`。资源释放依赖 Rust drop；需要关闭外层对象存储句柄时，应由持有该句柄的更高层包装处理。
+`AsyncZstdReader` 和 `LazyZstdReader` 不提供 `Clone` 或 `Seek`，但都实现显式 `close`。外层对象存储压缩包装负责“取消源 → close decoder → close source”的完整顺序。
 
 ## 与 Go 版本的对应关系
 
@@ -103,5 +107,5 @@ Go `zstd.NewReader` 的构造/预读细节由上游库决定；Rust 同步分支
 - 调整 Gzip 实现时必须保留构造期非法头报错和多 member 读取；同步更新 `invalid_gzip_header_is_rejected_when_reader_is_created` 与 `gzip_reader_consumes_all_members_like_go`。
 - 修改 Zstd 配置含义、块大小或通道容量时，重点检查管道死锁、首读延迟、峰值内存、逐块分配以及提前丢弃 Reader 后的线程退出。同步维护 `pkg/objstore/objectio/writer_test.rs::test_new_compress_reader` 和 `migration_aster_unit_test.rs::zstd_sync_decode_configuration_round_trips`。
 - 若要真正实现数值型多 worker 并发，不能只增加线程数：需要确认 zstd 帧能否安全分区、输出顺序、错误仲裁和取消方式，并以 Go `WithDecoderConcurrency` 的可观察行为为兼容基线。
-- 若要增加显式取消或等待线程结束，应在 `AsyncZstdReader` 中加入生命周期协议，并考虑底层阻塞 `Read` 无法仅靠关闭 receiver 中断的问题。
+- 若要改变显式取消或等待协议，必须继续考虑底层阻塞 `Read` 无法仅靠关闭 receiver 中断的问题，并与外层压缩 reader 的取消顺序联合验证。
 - 改变公开签名时要审查所有 RustCodeGraph 调用者，尤其是导入 SDK、session runtime 和 RealTiKV harness；`NoCompression` 的 `None` 约定不能静默改成返回原 Reader。

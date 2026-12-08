@@ -13,14 +13,14 @@
 
 ## 主要符号
 
-- `pub struct S3ObjectReader`：持有 `Arc<Storage>`、对象名、当前 `Box<dyn ReadCloser>`、逻辑位置 `pos`、`RangeInfo`、创建时的 `storeapi::Context` 和 `prefetchSize`。`storage` 使用 `Arc`，是为了让 reader 独立拥有可用于后续重开的存储句柄。
+- `pub struct S3ObjectReader`：持有 `Arc<Storage>`、对象名、当前 `Box<dyn ReadCloser>`、逻辑位置 `pos`、`RangeInfo`、创建时的 `storeapi::Context`、`prefetchSize` 与 `reader_closed`。最后一项保证同一响应体最多关闭一次。
 - `S3ObjectReader::new(...) -> Self`：crate 内构造器；将初始 `pos` 设为 `rangeInfo.Start`。生产调用点是 `Storage::Open`，测试也可在同 crate 内直接构造。
-- `S3ObjectReader::reopen(&mut self)`：忽略旧流关闭错误，按当前 `pos` 和原 Range 的结束边界重新调用 `Storage::open`；当 `End + 1 == Size` 时把结束参数改为 `0`，遵循 `open` 中“0 表示读到 EOF”的约定。若启用了预取，用新响应的 `RangeSize()` 重新套 `prefetch::reader::NewReader`。
+- `S3ObjectReader::reopen(&mut self)`：通过幂等 `close` 关闭旧流，按当前 `pos` 和原 Range 的结束边界重新调用 `Storage::open`；当 `End + 1 == Size` 时把结束参数改为 `0`。成功后由 `set_reader` 可选重建预取并清除关闭标志；失败时保留已关闭旧流，下一次读取仍可再次尝试重开。
 - `S3ObjectReader::discard_exact(&mut self, amount)`：用 8 KiB 栈缓冲反复调用自身 `Read` 丢弃指定字节；提前读到 `0` 时返回 `UnexpectedEof`。因为走的是自身 `Read`，跳过的数据同样参与重试、位置推进和访问统计。
 - `impl Read for S3ObjectReader`：把请求裁剪到当前 Range 剩余长度；成功时记录读取字节并推进 `pos`；失败时在 context 未取消且本次调用重试数小于 `MAX_ERROR_RETRIES`（当前为 3）时记录可重试错误并重开。
 - `struct EmptyBody(Cursor<Vec<u8>>)`：仅供文件内部使用的空 `ReadCloser`。seek 到或越过对象尾时替代真实正文，确保后续读取稳定返回 `0`，而不发送 S3 不接受的零长度 Range 请求。
 - `impl Seek for S3ObjectReader`：处理 `Start`、`Current`、`End` 三类定位，拒绝 `Start(u64)` 无法转成 `i64` 和最终负偏移；相同位置不动作，尾部越界钳制到 `Size`，最多 64 KiB 的前向移动走丢弃读取，其余位置重新打开 Range。
-- `impl objectio::Reader for S3ObjectReader`：`close` 转发到底层 `ReadCloser::close`，`file_size` 返回 `rangeInfo.Size`。
+- `impl objectio::Reader for S3ObjectReader`：`close` 以 `reader_closed` 保证当前底层响应最多关闭一次，`file_size` 返回 `rangeInfo.Size`。
 - `pub struct AsyncWriter`：拥有可取出的 `Option<os_pipe::PipeWriter>` 和 `Option<JoinHandle<anyhow::Result<()>>>`。`Option` 让关闭过程能取得所有权，并使第二次关闭不再重复 join。
 - `AsyncWriter::new(ctx, uploader)`：创建 OS pipe，spawn 一个线程，在该线程内执行 `uploader.Upload(&ctx, &mut reader)`；context 和 uploader 一并移入线程。
 - `impl objectio::Writer for AsyncWriter`：`write` 向 pipe 写端转发，关闭后写入返回 `BrokenPipe`；`close` 先 drop 写端使读端看到 EOF，再 join 后台线程，分别把线程 panic 和 uploader 的 `anyhow::Error` 映射为 `io::Error`。
@@ -75,7 +75,7 @@ RustCodeGraph 的文件查询确认 `pkg/objstore/s3like/io.rs` 已索引、共 
 
 ## 并发与资源生命周期
 
-`S3ObjectReader` 的生命周期是“首次 `Storage::open` 获得 body—零到多次读/seek—显式 close”。失败重开会先尝试关闭旧 body，再替换为新 body；远距 seek 只有在旧 body 成功关闭后才建立新 body；EOF 占位会释放原网络 body 并持有一个纯内存空 cursor。`Arc<Storage>` 仅解决重开期间存储实例的所有权，不把 reader 变成可并发读写对象。
+`S3ObjectReader` 的生命周期是“首次 `Storage::open` 获得 body—零到多次读/seek—显式 close”。失败重开会先把旧 body 标记并关闭一次；若新 open 失败，后续 `Read` 可再次进入重开而不会重复关闭旧响应。成功的 `set_reader` 或 EOF 空占位会重置 `reader_closed`。远距 seek 只有在旧 body 成功关闭后才建立新 body；`Arc<Storage>` 仅解决重开期间存储实例的所有权，不把 reader 变成可并发读写对象。
 
 `AsyncWriter` 的生命周期是“创建 pipe—spawn uploader—写端持续供数—drop 写端发送 EOF—join uploader”。先 drop 写端再 join 的顺序是关键，否则 uploader 可能永远等待输入而 close 永远等待线程。OS pipe 不会把整对象无限堆积在内存中：生产者超过内核缓冲能力时会阻塞，形成背压；真正的 multipart 并行度和分片调度属于具体 `Uploader`，不由这个线程包装器实现。
 
@@ -91,7 +91,7 @@ RustCodeGraph 的文件查询确认 `pkg/objstore/s3like/io.rs` 已索引、共 
 
 ## 扩展指南
 
-若要修改读取重试策略，优先改 `S3ObjectReader::read` 和 `reopen`，同时检查 `store.rs` 中 `MAX_ERROR_RETRIES`、`RecordRetryableError` 与 `Storage::open` 的 Range 校验。必须在独立测试文件中扩展 `pkg/objstore/s3like/io_test.rs` 或现有的 `pkg/objstore/s3store/s3_test.rs`；不要把测试嵌入 `io.rs`。至少保留“取消后不重试”“三次重试后返回错误”“重开失败保留原错误”“成功后下一次 read 的计数重新开始”四类契约。
+若要修改读取重试策略，优先改 `S3ObjectReader::read`、`reopen` 与 `set_reader`，同时检查 `reader_closed`、`MAX_ERROR_RETRIES`、`RecordRetryableError` 与 `Storage::open` 的 Range 校验。必须在独立测试文件中扩展 `io_test.rs` 或 `s3store/s3_test.rs`；至少保留“取消后不重试”“重开失败保留原错误且可再次读取”“同一响应只关闭一次”“成功后重试计数重置”四类契约。
 
 若要调整 seek 策略，接入点是 `Seek for S3ObjectReader` 与 `discard_exact`。改变 64 KiB 阈值需同步评估请求次数、顺序读取成本、预取丢弃成本，并更新 `store.rs` 中常量和 `test_open_seek` 对 GetObject Range 调用的断言；新增偏移算法要继续处理负数、`u64 -> i64` 溢出、wrapping 的 Current/End 语义和 EOF 钳制。
 

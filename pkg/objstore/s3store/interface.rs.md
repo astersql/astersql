@@ -24,7 +24,7 @@
   - 对象锁：`GetObjectLockConfigurationInput`。
 - `S3Error`、`api_error`、`error_code`：把 code/message 保存为可下转的错误，并沿 `anyhow` 错误链查找 code。字段私有，调用者通过 `error_code` 判断 `NoSuchKey`、`NotFound` 等分支。
 - `MemoryBody`：以 `Cursor<Vec<u8>>` 顺序读取；`close` 只设置关闭标志，关闭后读取返回 `BrokenPipe`。
-- `AwsBody`：持有 SDK `ByteStream`、共享 runtime、当前 chunk 的 `Cursor` 与关闭标志；读取时先消费当前 chunk，耗尽后用 runtime 拉取下一 chunk，EOF 返回 0，SDK 流错误转换为 `io::Error`。`close` 同时标记关闭、替换为空流并清空当前缓冲。
+- `AwsBody`：持有 SDK `ByteStream`、共享 runtime、请求 `Context`、当前 chunk 的 `Cursor` 与关闭标志；拉取下一 chunk 时在 SDK future 与 context 取消之间 `select!`。`close` 同时标记关闭、替换为空流并清空当前缓冲。
 - `S3API`：覆盖 HeadBucket、ListObjects v1/v2、Get/Put/Delete、Head/Copy、multipart 生命周期、对象锁查询、预签名 GET 和桶区域探测。`presign_get_object`、`bucket_region` 是 Rust 侧高层调用所需的扩展，不在同路径 Go `S3API` 方法集中。
 - `AwsS3Api { client, runtime, access_rec }`：真实适配器。`record_get` / `record_put` 用合成的 HTTP method 调用 `objectio::recording::AccessStats::rec_request`；`run` 统一委托给 `run_cancellable`。
 - 内部辅助 `sdk_error`、`content_md5`、`optional`：分别负责常见错误码识别、MD5 的 Base64 编码、以及按 `Option<String>` 条件应用 SDK builder 字段。
@@ -38,7 +38,7 @@
 3. 对 `PutObject` / `UploadPart`，若 `RequestOptions::content_md5` 为真，使用 `content_md5` 设置请求头；`DeleteObjects` 则构建 `ObjectIdentifier` 和 `Delete`，并在相同选项下选择 CRC32 checksum。
 4. 将 `request.send()` 交给 `AwsS3Api::run`。`run_cancellable` 先拒绝已取消上下文，再阻塞 runtime，直至 SDK future 完成或上下文取消。
 5. SDK 错误经 `sdk_error(operation, error)` 转换；成功响应则投影到本地 DTO。列举只保留 key/size 和分页字段，HeadObject 只保留复制状态，对象锁查询只返回是否为 `Enabled`。
-6. `GetObject` 不预读完整对象，而是把 `output.body` 包装成 `AwsBody`，同时保留 `content_length` 和 `content_range`。调用者随后同步读取，`AwsBody::read` 按需拉取 SDK chunk。
+6. `GetObject` 不预读完整对象，而是把 `output.body`、runtime 和同一请求 context 包装成 `AwsBody`，同时保留长度/Range。调用者同步读取时，`AwsBody::read` 按需拉取 SDK chunk，并可被压缩 reader 关闭所触发的子 context 取消打断。
 
 multipart 主链由 `client.rs` 编排而非本文件编排：Create 返回 `upload_id`；每次 UploadPart 返回可选 ETag；调用端按 part number 形成 `CompletedPart` 列表后 Complete，任一并行 part 失败时调用 Abort。本文件只负责把这些阶段准确映射到 AWS SDK。
 
@@ -50,7 +50,7 @@ multipart 主链由 `client.rs` 编排而非本文件编排：Create 返回 `upl
 
 `AwsS3Api` 可克隆：AWS client 与 runtime 本身可共享，访问统计使用 `Option<Arc<AccessStats>>`。它不保存某次请求的可变状态；每个方法创建自己的 builder。`S3API: Send + Sync` 允许 `Arc<dyn S3API>` 被 `client.rs::MultipartUploader` 的 scoped worker 线程并发调用。
 
-响应体是例外的有状态对象：`MemoryBody.inner` / `AwsBody.current` 保存当前读位置，`closed` 是单调的关闭状态。它们通过 `&mut self` 读取和关闭，不在内部加锁，也没有声明可并发读；所有权和可变借用负责串行化单个 body 的使用。`AwsBody` 在 close 后丢弃流和缓冲，后续读取稳定返回 `BrokenPipe`。
+响应体是例外的有状态对象：`MemoryBody.inner` / `AwsBody.current` 保存当前读位置，`closed` 是单调的关闭状态；`AwsBody.context` 贯穿请求建立后的流式读取。它们通过 `&mut self` 串行读取和关闭；`AwsBody` 在 close 后丢弃流和缓冲，后续读取稳定返回 `BrokenPipe`。
 
 ## 依赖与调用关系
 
@@ -70,13 +70,13 @@ builder 构建失败（例如无效 `ObjectIdentifier` / `Delete`）直接转为
 
 `presign_get_object` 只做调用前 `ctx.check()`，生成期间不会监听后续取消。`bucket_region` 在失败响应含非空 `x-amz-bucket-region` 时返回该 region，即使原 HeadBucket 返回错误；这正是跨区域重定向探测路径。其对 `newBucketRegionDetectionRetryer().IsErrorRetryable(...)` 的调用结果被丢弃，只保留与既有重试诊断路径的接线事实，不能据此宣称这里执行了重试。
 
-流式读取边界包括：空目标 buffer 立即返回 0；流自然结束返回 0；SDK chunk 错误成为 `io::Error::other`；close 后读取返回 `BrokenPipe`。`MemoryBody::close` 不清除内存，而 `AwsBody::close` 会清空当前 chunk 并替换底层流。
+流式读取边界包括：空目标 buffer 立即返回 0；流自然结束返回 0；SDK chunk 错误成为 `io::Error::other`；context 取消返回 `Interrupted("operation cancelled")`；close 后读取返回 `BrokenPipe`。`MemoryBody::close` 不清除内存，而 `AwsBody::close` 会清空当前 chunk 并替换底层流。
 
 ## 并发与资源生命周期
 
 `AwsS3Api` 的共享生命周期由 `Arc` 管理；`Runtime` 也存于 `Arc`，既用于发起请求，也必须一直存活到 `AwsBody` 读完，因为 body 的每次补充读取都调用同一个 runtime。返回 `GetObjectOutput` 后，即使原请求方法已经结束，`AwsBody` 仍持有 runtime 和 `ByteStream`，保证响应流所需资源不会提前释放。
 
-取消采用协作式竞争：`tokio::select!` 在 future 和 `Context::wait_cancelled` 中先完成者胜出。取消分支返回后 future 被丢弃，从调用方视角在途操作终止；本文件不提供独立后台任务、重试循环或 join handle。`interface_test.rs::in_flight_s3_request_stops_on_context_cancellation` 使用永久 pending future 和另一线程触发 `Context::cancel`，验证该生命周期边界。
+取消采用协作式竞争：请求 future 与 `AwsBody` 的每次后续 chunk future 都和 `Context::wait_cancelled` 竞争。取消分支返回后 future 被丢弃，从调用方视角在途操作终止；因此压缩 reader 先取消子 context，便能让阻塞在 HTTP body 的 decoder worker 返回，再完成 join 与源关闭。
 
 trait 的 `Send + Sync` 约束支持共享服务实例并发调用；具体并行分片策略在 `client.rs::MultipartUploader` 中。单个 `AwsBody` / `MemoryBody` 依靠独占可变借用顺序访问，没有内部同步保证。调用者应显式 close 不再需要的 body；`AwsBody::close` 可主动释放尚未消费的 SDK 流和 chunk 缓冲。
 
@@ -86,7 +86,7 @@ trait 的 `Send + Sync` 约束支持共享服务实例并发调用；具体并�
 
 错误判断也采用不同机制：Go `client.go` 通过 `errors.As(..., smithy.APIError)` 读取 modeled code；Rust 用 `S3Error` / `error_code` 并由 `sdk_error` 从 SDK 错误文本识别有限的常见 code。请求选项方面，Go 的 `withContentMD5` 是 SDK option function；Rust 将其压缩成 `RequestOptions::content_md5`。Put/UploadPart 可直接设置 Content-MD5，但 DeleteObjects 因 Rust SDK 不暴露序列化 XML body 而使用 CRC32 checksum，这是已记录的实现差异，不能视为字节级完全相同。
 
-Go 请求天然异步感知传入 context；Rust 通过共享 runtime 上的 `run_cancellable` 恢复取消语义。Rust `AwsBody` 则负责把异步 `ByteStream` 转成 Go `io.ReadCloser` 风格的同步接口。
+Go 请求和响应体天然感知传入 context；Rust 通过 `run_cancellable` 处理请求建立阶段，并由持有同一 context 的 `AwsBody` 处理后续响应体读取。`AwsBody` 同时把异步 `ByteStream` 转成 Go `io.ReadCloser` 风格的同步接口。
 
 ## 扩展指南
 

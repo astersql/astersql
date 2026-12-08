@@ -9,7 +9,7 @@
 - `ReadCloser` 将 Rust 的 `Read` 与显式 `close` 合并为一个可装箱的边界 trait，对应 Go 的 `io.ReadCloser`。
 - `NewReader` 分配两个半尺寸工作缓冲、无容量的数据通道和关闭通知通道，并启动一个后台线程。
 - `Reader::run` 用 `readFullGo` 尽量填满一个半缓冲，再把已读取部分交给前台；它在两个工作缓冲间交替。
-- `Reader::Read` 从当前 `Cursor<Vec<u8>>` 消费数据，必要时跨多个预取块填满调用方切片，并保持“本次已有数据时先返回数据，错误留到下次读取”的 Go 行为。
+- `Reader::Read` 从当前 `Cursor<Vec<u8>>` 消费数据，等待新块时同时观察关闭通道；关闭后或等待期间收到关闭信号返回 `BrokenPipe`。
 - `Reader::Close` 关闭底层资源、通知并等待后台线程，且通过 `closed` 保证显式重复关闭幂等。
 
 实现的目标是把底层读取与前台消费重叠，降低顺序读取对象数据时的同步 I/O 等待；它不提供随机访问、seek、自动重试或数据校验，这些职责由 `S3ObjectReader` 等上层承担。
@@ -17,7 +17,7 @@
 ## 主要符号
 
 - `pub trait ReadCloser: Read + Send`：要求底层流可跨线程转移，并提供 `fn close(&mut self) -> io::Result<()>`。`NewReader` 的输入和输出都是 `Box<dyn ReadCloser + Send>`，调用者无需依赖具体 `Reader` 类型。
-- `pub struct Reader`：保存共享底层流 `r`、前台当前块 `curBufReader`、接收端 `bufCh`、后台错误槽 `err`、线程句柄 `wg`、幂等标记 `closed` 和关闭发送端 `closedCh`。
+- `pub struct Reader`：保存共享底层流 `r`、前台当前块、数据接收端、错误槽、线程句柄、幂等标记，以及关闭发送端 `closedCh` 和前台观察用接收端 `closedRx`。
 - `pub fn NewReader(r, rangeSize, prefetchSize)`：公开构造入口。每个工作缓冲的长度是 `prefetchSize / 2`，整数除法会向下取整；返回 trait object，并立即启动 `Reader::run`。
 - `fn Reader::run(...)`：后台线程入口，交替选择两个工作缓冲，执行读满、发送、记录终止错误的循环。
 - `fn Reader::readFullGo(reader, buf)`：局部模拟 Go `io.ReadFull`。它反复调用 Rust `Read::read`，直到缓冲填满、读到 `Ok(0)`，或遇到错误；返回“累计字节数 + 可选错误”。
@@ -34,7 +34,7 @@
 3. 后台 `run` 先把索引从 0 切到 1，锁住底层流并调用 `readFullGo`。分片源即使单次只返回少量字节，也会被反复读取，直到半缓冲填满或终止。
 4. 后台把本轮实际读取的前 `n` 字节复制成独立 `Vec<u8>`，累计 `readSize`，再通过 `select!` 在“关闭通知”和“向 `bufCh` 交付”之间选择。零容量通道使发送与前台接收同步；交付后后台可继续填充另一个工作缓冲。
 5. 若本轮有错误，后台在交付已读字节之后处理它：由预取缓冲偏大产生、且累计读取量恰好等于 `rangeSize` 的 `UnexpectedEof` 被当作正常结束；其他错误以 `(ErrorKind, String)` 写入共享错误槽。线程返回时数据通道发送端被丢弃，前台据此识别终止。
-6. 前台 `Read` 在没有当前块时阻塞接收一个 `Vec<u8>`，用 `Cursor` 顺序消费。调用方切片大于当前块剩余数据时，它丢弃耗尽的 `Cursor` 并继续接收下一块，直至填满或通道断开。
+6. 前台 `Read` 在没有当前块时用 `select!` 等待数据块或关闭通知；后者返回 `BrokenPipe`。取得块后用 `Cursor` 顺序消费，调用方切片较大时继续接收下一块。
 7. 通道断开时，若当前调用已经取得字节，`Read` 先返回 `(total, None)`；下一次调用才从错误槽重建错误。错误槽为空代表正常 EOF，在 Rust `Read` 约定中表现为 `Ok(0)`。
 8. 显式 `Close` 首先调用底层 `close`，随后丢弃唯一的 `closedCh` 发送端以唤醒后台 `select!`，再 `join` 后台线程并设置 `closed = true`。
 
@@ -44,7 +44,7 @@
 
 - 前台独占：`curBufReader` 只由 `&mut self` 的 `Read` 修改，保存尚未消费完的已交付块；`closed` 与两个 `Option` 句柄也只在 `Close` 中推进。
 - 跨线程共享：底层 `r` 由 `Arc<Mutex<Box<dyn ReadCloser + Send>>>` 保护；`err` 是一次性终止错误槽。错误只在后台停止前写入，前台只在数据通道断开后读取。
-- 通道状态：`bufCh` 是数据接收端；后台独占发送端。`closedCh` 的发送端由前台持有，后台只观察接收端断开，并不发送实际的 `()` 值。
+- 通道状态：`bufCh` 是数据接收端；后台独占发送端。`closedCh` 的发送端由前台持有，后台和前台 `Read` 各持有一个接收端克隆并观察断开，不发送实际的 `()` 值。
 - 后台局部状态：`buf: [Vec<u8>; 2]`、`bufIdx` 和累计的 `readSize` 归工作线程所有。交付时会复制有效区间，因此已交付块不会因下一轮复用工作缓冲而改变。
 - `rangeSize` 不存入返回的 `Reader`，只移动到后台线程，作为区分“预取缓冲大于剩余 Range”与真实短读错误的终止边界。
 
@@ -77,13 +77,13 @@ crate 内没有 feature 开关。直接依赖只有 `crossbeam-channel`；`Arc`�
 - 关闭错误：`Close` 即使收到底层 `close` 错误，仍会通知、等待线程并标记已关闭，最后返回该底层错误；第二次 `Close` 返回成功，不会再次关闭底层流。
 - 线程异常：锁中毒会通过 `expect` panic；`Close` 忽略 `join` 返回的 panic 信息。调用者只会看到底层 `close` 的结果。
 - 参数边界：`prefetchSize` 未在本文件校验。值为 0 或 1 时，半缓冲长度为 0，后台会反复交付空块，前台 `Read` 不能取得有效进展。当前生产调用点仅检查 `prefetchSize > 0`，并未排除 1；安全调用方应保证至少为 2，或扩展构造器时增加显式校验。`rangeSize` 的准确性也由调用方负责；不匹配会改变尾部错误是否被视为正常 EOF。
-- API 边界：注释明确 `Read` 与 `Close` 不可并发调用；两者都要求 `&mut self`，普通安全 Rust 调用会执行该限制。关闭后继续读取、空目标切片以及未显式关闭便直接 drop 的行为没有单独的公开契约测试。
+- API 边界：并发的多个 `Read` 不受支持；安全 Rust 的 `&mut self` 仍串行化直接调用。关闭后继续读取明确返回 `BrokenPipe`，由 `test_close_before_drain_read` 覆盖；空目标切片与未显式关闭便 drop 仍没有自动关闭保证。
 
 ## 并发与资源生命周期
 
 每个 `NewReader` 创建一个原生线程。数据 channel 为零容量：后台必须等到前台接收当前块才能完成发送，但一旦交付即可在前台消费当前块期间读取下一块，从而形成一块消费、一块填充的流水线。关闭 channel 同样为零容量，但实际以丢弃发送端表示关闭；后台在下一次 `select!` 时退出。
 
-底层流被 `Arc<Mutex<_>>` 共享。后台在整个 `readFullGo` 期间持锁，`Close` 必须先取得同一把锁才能调用底层 `close`；因此若底层 `read` 长时间阻塞且自身不会返回，当前 Rust 锁布局不能像 Go 版本那样从另一执行流并发调用 `Close` 来打断它，`Close` 也会等待锁。这是扩展网络流或取消语义时必须评估的资源回收风险。
+底层流被 `Arc<Mutex<_>>` 共享。后台在整个 `readFullGo` 期间持锁，`Close` 必须先取得同一把锁才能调用底层 `close`；因此若底层 `read` 长时间阻塞且自身不观察外部取消，`Close` 会等待锁。压缩对象存储链通过先取消 reader 子 context 让 S3 body 读取返回，再进入预取 `close`，避免该路径死锁；其他调用方仍须提供可被取消或可终止的底层读取。
 
 `Close` 的既定顺序是“底层 close → 断开关闭通道 → join → 标记 closed”。这一顺序确保正常返回后后台不再访问共享资源。类型没有实现 `Drop`：只丢弃返回的 trait object 会断开关闭通道并最终释放 `Arc`，但不会保证调用底层 `ReadCloser::close`，也不会在当前线程显式 `join`；需要确定性释放外部资源的上层必须调用 `close`。生产侧 `S3ObjectReader` 的 `objectio::Reader::close` 会向内委托这一调用。
 
@@ -102,7 +102,7 @@ Rust 的 [`migration_aster_unit_test.rs`](migration_aster_unit_test.rs) 另补�
 
 - 调整预取大小或缓冲策略：修改 `NewReader` 的半缓冲分配与 `Reader::run` 的交付所有权模型；同步更新 `reader_test.rs::test_fill_prefetch_buffer` 和 Go 对照测试表达的“两个半缓冲”不变量。应测奇数、0、1、极大尺寸及内存峰值，避免空缓冲活锁和无界复制。
 - 改变 EOF/错误语义：集中修改 `readFullGo`、`run` 的 `UnexpectedEof` 判定和 `Read` 的通道断开分支；必须覆盖部分数据加错误、`rangeSize` 过大/过小、底层自发 `UnexpectedEof` 以及错误 source 保真。不能仅让标准内存 `Cursor` 场景通过。
-- 增加取消或超时：接入点是 `run` 的 `select!`、底层读取的同步方式以及 `Close` 顺序。需要先解决后台持锁读取使 `Close` 无法并发打断的限制，并增加阻塞型 `ReadCloser` 的独立测试。
+- 增加取消或超时：接入点是前后台的关闭 `select!`、底层读取的同步方式以及 `Close` 顺序。新增网络流必须让底层读取观察外部取消，并与压缩 reader 的“先取消、后关闭”协议联合测试。
 - 减少复制或改为缓冲池：需要让块所有权在前后台之间安全归还，而不仅是把 `to_vec()` 删除；应保持块顺序、当前块消费完才复用和关闭时不悬挂，并用压力测试验证峰值内存及吞吐。
 - 增加自动资源回收：若实现 `Drop`，不能在不可控上下文中无限阻塞 `join`，且需明确底层 `close` 失败无法从 `Drop` 返回。显式 `close` 的错误契约仍应保留。
 - 增加生产调用点：调用方须提供准确的总 Range 字节数、至少 2 的有效预取尺寸，并确保最终调用 `close`。对象存储侧若改变 Range/seek 约定，应同步复核三个 `NewReader` 调用点。

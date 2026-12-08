@@ -22,20 +22,50 @@ use std::io::{self, Read, Seek};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+struct CancellationState {
+    cancelled: Arc<AtomicBool>,
+    parent: Option<Arc<CancellationState>>,
+}
+
 /// A small cancellation token corresponding to the part of Go's context used
 /// by object writers. Storage implementations can check it before remote I/O.
 /// 对象写入侧使用的轻量取消令牌（对应 Go context 的取消部分）；
 /// 存储实现可在远程 I/O 前检查是否已取消。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Context {
-    /// 是否已请求取消（跨克隆共享）。
-    cancelled: Arc<AtomicBool>,
+    state: Arc<CancellationState>,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(CancellationState {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                parent: None,
+            }),
+        }
+    }
 }
 
 impl Context {
     /// 与上层任务共用取消标志，使存储 I/O 可直接观察任务关闭。
     pub fn from_cancellation_flag(cancelled: Arc<AtomicBool>) -> Self {
-        Self { cancelled }
+        Self {
+            state: Arc::new(CancellationState {
+                cancelled,
+                parent: None,
+            }),
+        }
+    }
+
+    /// 创建可独立取消、同时继承父级取消状态的子上下文。
+    pub fn child(&self) -> Self {
+        Self {
+            state: Arc::new(CancellationState {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                parent: Some(Arc::clone(&self.state)),
+            }),
+        }
     }
 
     /// Wait for cancellation while an object-store request is in flight.
@@ -47,12 +77,19 @@ impl Context {
 
     /// 标记为已取消。
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.state.cancelled.store(true, Ordering::Release);
     }
 
     /// 查询是否已取消。
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        let mut state = Some(self.state.as_ref());
+        while let Some(current) = state {
+            if current.cancelled.load(Ordering::Acquire) {
+                return true;
+            }
+            state = current.parent.as_deref();
+        }
+        false
     }
 
     /// 若已取消则返回 Interrupted 错误，否则 Ok。
@@ -71,7 +108,7 @@ impl Context {
 /// Streaming external-file reader, equivalent to Go's ReadSeekCloser plus
 /// `GetFileSize`.
 /// 流式外部文件读取器，等价于 Go 的 ReadSeekCloser 加上 `GetFileSize`。
-pub trait Reader: Read + Seek {
+pub trait Reader: Read + Seek + Send {
     /// 关闭底层资源。
     fn close(&mut self) -> io::Result<()>;
     /// 返回对象字节大小。

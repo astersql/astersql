@@ -50,6 +50,8 @@ pub struct Reader {
     closed: bool,
     /// 关闭通知发送端；drop 后 worker 从 closedCh 退出。
     closedCh: Option<Sender<()>>,
+    /// 前台 Read 同时观察关闭通知，避免永久等待 bufCh。
+    closedRx: Receiver<()>,
 }
 
 // NewReader creates a new Reader.
@@ -62,6 +64,7 @@ pub fn NewReader(
 ) -> Box<dyn ReadCloser + Send> {
     let (buf_sender, buf_receiver) = bounded::<Vec<u8>>(0);
     let (closed_sender, closed_receiver) = bounded::<()>(0);
+    let read_closed_receiver = closed_receiver.clone();
     let shared_reader = Arc::new(Mutex::new(r));
     let shared_err = Arc::new(Mutex::new(None));
     let worker_reader = Arc::clone(&shared_reader);
@@ -86,6 +89,7 @@ pub fn NewReader(
         wg: Some(worker),
         closed: false,
         closedCh: Some(closed_sender),
+        closedRx: read_closed_receiver,
     })
 }
 
@@ -168,23 +172,42 @@ impl Reader {
         let mut total = 0usize;
         loop {
             if self.curBufReader.is_none() {
-                match self.bufCh.recv() {
-                    Ok(b) => {
-                        // 对应 bytes.NewReader(b)，后续 Read 会从这段已预取数据中顺序消费。
-                        self.curBufReader = Some(Cursor::new(b));
+                if self.closed {
+                    return (
+                        total,
+                        Some(io::Error::new(
+                            ErrorKind::BrokenPipe,
+                            "prefetch reader is closed",
+                        )),
+                    );
+                }
+                select! {
+                    recv(self.closedRx) -> _ => {
+                        return (
+                            total,
+                            Some(io::Error::new(ErrorKind::BrokenPipe, "prefetch reader is closed")),
+                        );
                     }
-                    Err(_) => {
-                        if total > 0 {
-                            // Go 语义：本次已经读到数据时先返回数据和 nil，错误留到下一次 Read。
-                            return (total, None);
+                    recv(self.bufCh) -> message => {
+                        match message {
+                            Ok(b) => {
+                                // 对应 bytes.NewReader(b)，后续 Read 会从这段已预取数据中顺序消费。
+                                self.curBufReader = Some(Cursor::new(b));
+                            }
+                            Err(_) => {
+                                if total > 0 {
+                                    // Go 语义：本次已经读到数据时先返回数据和 nil，错误留到下一次 Read。
+                                    return (total, None);
+                                }
+                                let err = self
+                                    .err
+                                    .lock()
+                                    .expect("prefetch reader error slot poisoned")
+                                    .as_ref()
+                                    .map(|(kind, message)| io::Error::new(*kind, message.clone()));
+                                return (0, err);
+                            }
                         }
-                        let err = self
-                            .err
-                            .lock()
-                            .expect("prefetch reader error slot poisoned")
-                            .as_ref()
-                            .map(|(kind, message)| io::Error::new(*kind, message.clone()));
-                        return (0, err);
                     }
                 }
             }

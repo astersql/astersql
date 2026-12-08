@@ -18,16 +18,12 @@
 // `WithCompression` 包装下层 `Storage`；`CompressionStorage` 在无压缩时退化为透传。
 // 流式 Open/Create 通过拦截 Reader/Writer 完成解压与压缩。
 
-use std::cell::RefCell;
+use std::fmt;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
-use flate2::read::MultiGzDecoder;
-use snap::read::FrameDecoder;
-use zstd::stream::read::Decoder as ZstdDecoder;
+use anyhow::Result;
 
 use crate::azblob::lock_unpoisoned;
 use crate::{objectio, storeapi};
@@ -106,15 +102,23 @@ impl<S: storeapi::Storage> storeapi::Storage for WithCompression<S> {
         if self.compress_type == objectio::CompressType::NoCompression {
             return Ok(data);
         }
-        let mut reader = new_decompress_reader(
+        let mut reader = objectio::compressedio::new_reader(
             self.compress_type,
             self.decompress_config.clone(),
             Box::new(Cursor::new(data)),
         )?
         .ok_or_else(|| anyhow::anyhow!("decompression reader is unavailable"))?;
         let mut output = Vec::new();
-        reader.read_to_end(&mut output)?;
-        Ok(output)
+        let read_result = reader.read_to_end(&mut output);
+        let close_result = reader.close();
+        match (read_result, close_result) {
+            (Ok(_), Ok(())) => Ok(output),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error.into()),
+            (Err(read_error), Err(close_error)) => Err(anyhow::Error::new(AppendedError {
+                primary: read_error.into(),
+                secondary: close_error,
+            })),
+        }
     }
 
     fn FileExists(&self, ctx: &objectio::Context, name: &str) -> Result<bool> {
@@ -131,8 +135,32 @@ impl<S: storeapi::Storage> storeapi::Storage for WithCompression<S> {
         path: &str,
         option: Option<&storeapi::ReaderOption>,
     ) -> Result<Box<dyn objectio::Reader>> {
-        let reader = self.storage.Open(ctx, path, option)?;
-        intercept_decompress_reader(reader, self.compress_type, self.decompress_config.clone())
+        let reader_context = ctx.child();
+        let reader = match self.storage.Open(&reader_context, path, option) {
+            Ok(reader) => reader,
+            Err(error) => {
+                reader_context.cancel();
+                return Err(error);
+            }
+        };
+        match intercept_decompress_reader(
+            reader,
+            self.compress_type,
+            self.decompress_config.clone(),
+        ) {
+            Ok(reader) => Ok(Box::new(ReaderWithCancel {
+                reader,
+                context: reader_context,
+            })),
+            Err(error) => {
+                reader_context.cancel();
+                let (primary, mut reader) = error.into_parts();
+                match reader.close() {
+                    Ok(()) => Err(primary),
+                    Err(secondary) => Err(anyhow::Error::new(AppendedError { primary, secondary })),
+                }
+            }
+        }
     }
 
     fn DeleteFiles(&self, ctx: &objectio::Context, names: &[String]) -> Result<()> {
@@ -284,31 +312,146 @@ impl<S: storeapi::Storage> storeapi::Storage for CompressionStorage<S> {
     }
 }
 
+struct ReaderWithCancel {
+    reader: Box<dyn objectio::Reader>,
+    context: objectio::Context,
+}
+
+impl Read for ReaderWithCancel {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(output)
+    }
+}
+
+impl Seek for ReaderWithCancel {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.reader.seek(position)
+    }
+}
+
+impl objectio::Reader for ReaderWithCancel {
+    fn close(&mut self) -> io::Result<()> {
+        // 先打断源读取与重试，再等待解码器 worker 停止。
+        self.context.cancel();
+        self.reader.close()
+    }
+
+    fn file_size(&self) -> io::Result<i64> {
+        self.reader.file_size()
+    }
+}
+
+struct AppendedError {
+    primary: anyhow::Error,
+    secondary: io::Error,
+}
+
+impl fmt::Debug for AppendedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AppendedError")
+            .field("primary", &self.primary.to_string())
+            .field("secondary", &self.secondary.to_string())
+            .finish()
+    }
+}
+
+impl fmt::Display for AppendedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}; {}", self.primary, self.secondary)
+    }
+}
+
+impl std::error::Error for AppendedError {}
+
+struct MultipleIoErrors(io::Error, io::Error);
+
+impl fmt::Debug for MultipleIoErrors {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("MultipleIoErrors")
+            .field(&self.0.to_string())
+            .field(&self.1.to_string())
+            .finish()
+    }
+}
+
+impl fmt::Display for MultipleIoErrors {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}; {}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for MultipleIoErrors {}
+
+fn combine_io_errors(first: io::Result<()>, second: io::Result<()>) -> io::Result<()> {
+    match (first, second) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(first), Err(second)) => Err(io::Error::other(MultipleIoErrors(first, second))),
+    }
+}
+
 #[derive(Clone)]
 /// 可共享的对象 Reader，供解压流与 Seek 同时持有同一底层句柄。
-struct SharedObjectReader(Rc<RefCell<Box<dyn objectio::Reader>>>);
+struct SharedObjectReader(Arc<Mutex<Box<dyn objectio::Reader>>>);
+
+impl SharedObjectReader {
+    fn close(&self) -> io::Result<()> {
+        lock_unpoisoned(&self.0).close()
+    }
+
+    fn into_inner(self) -> Box<dyn objectio::Reader> {
+        let mutex = Arc::try_unwrap(self.0)
+            .unwrap_or_else(|_| panic!("decompressor retained the source after init failure"));
+        mutex
+            .into_inner()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
 
 impl Read for SharedObjectReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.0.borrow_mut().read(output)
+        lock_unpoisoned(&self.0).read(output)
     }
 }
 
 impl Seek for SharedObjectReader {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.0.borrow_mut().seek(position)
+        lock_unpoisoned(&self.0).seek(position)
+    }
+}
+
+struct PassthroughDecoder(Option<Box<dyn Read + Send>>);
+
+impl Read for PassthroughDecoder {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "reader is closed"))?
+            .read(output)
+    }
+}
+
+impl objectio::compressedio::DecompressReader for PassthroughDecoder {
+    fn close(&mut self) -> io::Result<()> {
+        self.0.take();
+        Ok(())
     }
 }
 
 /// 解压拦截 Reader：读走解压流，Seek 仅支持探测当前位置。
 struct CompressReader {
-    reader: Box<dyn Read>,
+    decoder: Option<Box<dyn objectio::compressedio::DecompressReader>>,
     source: SharedObjectReader,
 }
 
 impl Read for CompressReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(output)
+        self.decoder
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "reader is closed"))?
+            .read(output)
     }
 }
 
@@ -328,7 +471,13 @@ impl Seek for CompressReader {
 
 impl objectio::Reader for CompressReader {
     fn close(&mut self) -> io::Result<()> {
-        self.source.0.borrow_mut().close()
+        let decoder_result = match self.decoder.as_mut() {
+            Some(decoder) => decoder.close(),
+            None => Ok(()),
+        };
+        // decoder 已停止后再关闭 source，避免后台 worker 与 source.Close 竞态。
+        self.decoder.take();
+        combine_io_errors(decoder_result, self.source.close())
     }
 
     fn file_size(&self) -> io::Result<i64> {
@@ -339,20 +488,69 @@ impl objectio::Reader for CompressReader {
     }
 }
 
+/// 解压器初始化失败；保留输入 reader 的所有权，交由调用者决定何时关闭。
+pub struct InterceptError {
+    error: anyhow::Error,
+    reader: Box<dyn objectio::Reader>,
+}
+
+impl InterceptError {
+    fn new(error: impl Into<anyhow::Error>, reader: Box<dyn objectio::Reader>) -> Self {
+        Self {
+            error: error.into(),
+            reader,
+        }
+    }
+
+    pub fn into_parts(self) -> (anyhow::Error, Box<dyn objectio::Reader>) {
+        (self.error, self.reader)
+    }
+}
+
+impl fmt::Debug for InterceptError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InterceptError")
+            .field("error", &self.error.to_string())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for InterceptError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+impl std::error::Error for InterceptError {}
+
 /// 在已有 Reader 外包一层解压；无压缩时原样返回。
 pub fn intercept_decompress_reader(
     reader: Box<dyn objectio::Reader>,
     compress_type: objectio::CompressType,
     config: objectio::compressedio::DecompressConfig,
-) -> Result<Box<dyn objectio::Reader>> {
+) -> std::result::Result<Box<dyn objectio::Reader>, InterceptError> {
     if compress_type == objectio::CompressType::NoCompression {
         return Ok(reader);
     }
-    let source = SharedObjectReader(Rc::new(RefCell::new(reader)));
-    let decompressor = new_decompress_reader(compress_type, config, Box::new(source.clone()))?
-        .ok_or_else(|| anyhow::anyhow!("decompression reader is unavailable"))?;
+    let source = SharedObjectReader(Arc::new(Mutex::new(reader)));
+    let decompressor =
+        match objectio::compressedio::new_reader(compress_type, config, Box::new(source.clone())) {
+            Ok(Some(decompressor)) => decompressor,
+            Ok(None) => {
+                let reader = source.into_inner();
+                return Err(InterceptError::new(
+                    anyhow::anyhow!("decompression reader is unavailable"),
+                    reader,
+                ));
+            }
+            Err(error) => {
+                let reader = source.into_inner();
+                return Err(InterceptError::new(error, reader));
+            }
+        };
     Ok(Box::new(CompressReader {
-        reader: decompressor,
+        decoder: Some(decompressor),
         source,
     }))
 }
@@ -363,23 +561,39 @@ pub fn new_limited_intercept_reader(
     compress_type: objectio::CompressType,
     config: objectio::compressedio::DecompressConfig,
     limit: i64,
-) -> Result<Box<dyn objectio::Reader>> {
+) -> std::result::Result<Box<dyn objectio::Reader>, InterceptError> {
     if limit < 0 {
-        bail!("compressReader doesn't support negative limit, n: {limit}");
+        return Err(InterceptError::new(
+            anyhow::anyhow!("compressReader doesn't support negative limit, n: {limit}"),
+            reader,
+        ));
     }
     if limit == 0 {
         return intercept_decompress_reader(reader, compress_type, config);
     }
-    let source = SharedObjectReader(Rc::new(RefCell::new(reader)));
-    let limited: Box<dyn Read> = Box::new(source.clone().take(limit as u64));
-    let body = if compress_type == objectio::CompressType::NoCompression {
-        limited
-    } else {
-        new_decompress_reader(compress_type, config, limited)?
-            .ok_or_else(|| anyhow::anyhow!("decompression reader is unavailable"))?
-    };
+    let source = SharedObjectReader(Arc::new(Mutex::new(reader)));
+    let limited: Box<dyn Read + Send> = Box::new(source.clone().take(limit as u64));
+    let decoder: Box<dyn objectio::compressedio::DecompressReader> =
+        if compress_type == objectio::CompressType::NoCompression {
+            Box::new(PassthroughDecoder(Some(limited)))
+        } else {
+            match objectio::compressedio::new_reader(compress_type, config, limited) {
+                Ok(Some(decoder)) => decoder,
+                Ok(None) => {
+                    let reader = source.into_inner();
+                    return Err(InterceptError::new(
+                        anyhow::anyhow!("decompression reader is unavailable"),
+                        reader,
+                    ));
+                }
+                Err(error) => {
+                    let reader = source.into_inner();
+                    return Err(InterceptError::new(error, reader));
+                }
+            }
+        };
     Ok(Box::new(CompressReader {
-        reader: body,
+        decoder: Some(decoder),
         source,
     }))
 }
@@ -402,33 +616,5 @@ impl Write for SharedBuffer {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-/// 按压缩类型构造解压 `Read`；无压缩返回 `None`。
-fn new_decompress_reader(
-    compress_type: objectio::CompressType,
-    config: objectio::compressedio::DecompressConfig,
-    reader: Box<dyn Read>,
-) -> io::Result<Option<Box<dyn Read>>> {
-    match compress_type {
-        objectio::CompressType::NoCompression => Ok(None),
-        objectio::CompressType::Gzip => {
-            // Go's gzip reader validates the header at construction and reads
-            // concatenated members by default.
-            let decoder = MultiGzDecoder::new(reader);
-            if decoder.header().is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid gzip header",
-                ));
-            }
-            Ok(Some(Box::new(decoder)))
-        }
-        objectio::CompressType::Snappy => Ok(Some(Box::new(FrameDecoder::new(reader)))),
-        objectio::CompressType::Zstd => {
-            let _decode_concurrency = config.zstd_decode_concurrency;
-            Ok(Some(Box::new(ZstdDecoder::new(reader)?)))
-        }
     }
 }

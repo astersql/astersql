@@ -15,11 +15,12 @@
 
 ## 主要符号
 
-- `Context { cancelled: Arc<AtomicBool> }`：共享取消令牌。`Clone` 只克隆 `Arc`，所以所有副本观察同一标志；`Default` 创建未取消的新令牌。
+- `Context { state: Arc<CancellationState> }`：共享取消状态节点。`Clone` 共享同一节点；`Default` 创建未取消的根节点。
 - `Context::from_cancellation_flag`：接入上层已有的 `Arc<AtomicBool>`，避免复制一套互不相干的取消状态。
+- `Context::child`：创建拥有独立取消标志、同时沿父链观察取消的新节点；取消子节点不会反向取消父节点。
 - `Context::cancel` / `is_cancelled` / `check`：分别使用 Release 写、Acquire 读，并把已取消状态映射为 `io::ErrorKind::Interrupted`、消息 `operation cancelled`。
 - `Context::wait_cancelled`：异步轮询取消标志，每次未取消时休眠 10 ms。它不会自行产生错误，调用者通常在分支胜出后再调用 `check` 取得统一错误。
-- `Reader: Read + Seek`：要求实现 `close(&mut self)` 和 `file_size(&self)`；`Close`、`GetFileSize` 是为 Go 命名兼容保留的默认转发方法。
+- `Reader: Read + Seek + Send`：要求实现 `close(&mut self)` 和 `file_size(&self)`；`Send` 允许解压 worker 拥有 reader，`Close`、`GetFileSize` 是 Go 命名兼容别名。
 - `Writer`：要求实现 `write(&mut self, &Context, &[u8])` 与 `close(&mut self, &Context)`；`Write`、`Close` 同样只是默认转发别名。
 - `IOWriter<'a>`：拥有一个 `Context`，同时以可变借用保存 `&'a mut dyn Writer`；借用期保证适配器存活期间不能从别处并发可变访问该 writer。
 - `NewIOWriter`：绑定上下文并构造适配器。名称故意保持 Go 风格；返回具体 `IOWriter`，而 Go 版本返回 `io.Writer` 接口。
@@ -27,7 +28,7 @@
 
 ## 执行流程
 
-取消流程为：上层创建 `Context::default()` 或用 `from_cancellation_flag` 绑定共享标志；任务终止方调用 `cancel`；对象后端在进入同步 I/O 前调用 `check`，或在 `tokio::select!` 中同时等待远程 future 和 `wait_cancelled`。例如 [`../azblob.rs`](../azblob.rs) 的 Azure 分块上传在父上下文或组上下文取消时停止等待，并通过 `check` 返回 `Interrupted`。
+取消流程为：上层创建根 `Context`，需要独立资源生命周期时调用 `child`；任务终止方调用对应节点的 `cancel`；对象后端在进入同步 I/O 前调用 `check`，或在 `tokio::select!` 中同时等待远程 future 和 `wait_cancelled`。压缩 reader 使用子上下文关闭单个读取流，同时仍继承调用方父上下文的取消。
 
 读取流程由 trait 使用方驱动：`storeapi` 返回 `Box<dyn Reader>`，调用者使用标准 `Read`/`Seek`，必要时查询 `file_size`，最后显式 `close`。例如 Azure `ObjectStoreReader` 的 `close` 丢弃当前范围读取器，`file_size` 返回缓存的对象总长；[`../gcs.rs`](../gcs.rs) 的 `RecordingReader` 则转发关闭和大小查询，同时在标准读/定位操作上记录访问量。
 
@@ -37,7 +38,7 @@
 
 ## 数据与状态
 
-`Context` 的唯一状态是堆上共享的布尔原子值。状态只从 `false` 变为 `true`，没有重置 API；因此取消是单向且对所有克隆永久可见的。Acquire/Release 配对为取消前后的跨线程观察提供同步边界，但本文件不携带取消原因、截止时间、键值或父子上下文树。
+每个 `CancellationState` 节点保存一个共享原子标志和可选父节点。节点状态只从 `false` 变为 `true`，没有重置 API；`is_cancelled` 沿父链检查，因此父取消永久向子传播，子取消不影响父。Acquire/Release 配对提供跨线程同步边界；本文件仍不携带取消原因、截止时间或值。
 
 `Reader` 与 `Writer` trait 本身不保存状态；具体实现负责文件位置、缓冲、上传句柄、错误记忆与关闭状态。例如 Azure writer 保存 `closed`、上传任务集合或首个错误，GCS 记录包装器保存累计字节。调用方不能从 trait 契约推断关闭是否幂等，必须遵守“最后调用一次 `close`”的正常生命周期。
 
@@ -66,7 +67,7 @@ RustCodeGraph 将目标文件列为被 11 个文件使用，并识别到 GCS、�
 
 ## 并发与资源生命周期
 
-`Context` 可安全克隆并跨任务共享；原子标志避免为取消检查持锁。其轮询实现会周期性唤醒，适合当前轻量取消桥接，但大量长期等待者会产生定时唤醒成本。它不保存 `Waker`，因此没有事件驱动通知。
+`Context` 可安全克隆并跨任务共享；节点链只读且每级用原子标志检查，不需要锁。轮询实现会周期性唤醒，适合当前轻量取消桥接，但大量长期等待者会产生定时唤醒成本。它不保存 `Waker`，因此没有事件驱动通知。
 
 `IOWriter` 的 `&mut dyn Writer` 表达独占访问，不自行提供并发写。它的生命周期被编译器限制在底层 writer 的可变借用期内；先 `drop` 适配器后才能再次直接使用或关闭底层 writer。适配器丢弃时仅结束借用，不进行 I/O。
 
@@ -76,7 +77,7 @@ RustCodeGraph 将目标文件列为被 11 个文件使用，并识别到 GCS、�
 
 `Reader` 对应 Go `Reader interface { io.ReadSeekCloser; GetFileSize() }`；Rust 用 `Read + Seek` 超 trait 加显式 `close`/`file_size` 表达同一能力，并提供 `Close`/`GetFileSize` 兼容别名。Rust 不依赖 `Drop` 代替 Go 的显式关闭。
 
-Go 使用功能完整的 `context.Context`；Rust `Context` 只移植了本对象 I/O 所需的共享取消能力，没有 deadline、value 或取消原因，这是明确的能力差异。
+Go 使用功能完整的 `context.Context`；Rust `Context` 只移植了共享取消与父子传播，没有 deadline、value 或取消原因，这是明确的能力差异。
 
 Rust 返回具体 `IOWriter` 并实现 `io::Write`；两者都只转发写入，不拥有关闭职责。Rust 额外提供固定成功的 `flush`，是满足 `io::Write` trait 的必要方法，不表示远端已刷新。
 

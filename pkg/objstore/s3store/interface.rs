@@ -302,16 +302,18 @@ impl prefetch::reader::ReadCloser for MemoryBody {
 pub struct AwsBody {
     body: ByteStream,
     runtime: Arc<Runtime>,
+    context: storeapi::Context,
     current: Cursor<Vec<u8>>,
     closed: bool,
 }
 
 impl AwsBody {
     /// 由 SDK 响应流和执行该流的 Tokio Runtime 构造。
-    pub fn new(body: ByteStream, runtime: Arc<Runtime>) -> Self {
+    pub fn new(body: ByteStream, runtime: Arc<Runtime>, context: storeapi::Context) -> Self {
         Self {
             body,
             runtime,
+            context,
             current: Cursor::new(Vec::new()),
             closed: false,
         }
@@ -332,10 +334,19 @@ impl Read for AwsBody {
             if read != 0 {
                 return Ok(read);
             }
-            match self.runtime.block_on(self.body.try_next()) {
+            let context = self.context.clone();
+            let result = self.runtime.block_on(async {
+                tokio::select! {
+                    result = self.body.try_next() => result.map_err(io::Error::other),
+                    _ = context.wait_cancelled() => {
+                        Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled"))
+                    }
+                }
+            });
+            match result {
                 Ok(Some(bytes)) => self.current = Cursor::new(bytes.to_vec()),
                 Ok(None) => return Ok(0),
-                Err(error) => return Err(io::Error::other(error)),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -677,7 +688,7 @@ impl S3API for AwsS3Api {
         let content_length = output.content_length();
         let content_range = output.content_range().map(str::to_owned);
         Ok(GetObjectOutput {
-            body: Box::new(AwsBody::new(output.body, self.runtime.clone())),
+            body: Box::new(AwsBody::new(output.body, self.runtime.clone(), ctx.clone())),
             content_length,
             content_range,
         })

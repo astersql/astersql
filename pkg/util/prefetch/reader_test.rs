@@ -117,6 +117,10 @@ fn test_convert_unexpected_eof() {
 fn test_close_before_drain_read() {
     let mut reader = NewReader(Box::new(TestReader::new(&vec![0; 1024])), 1024, 2);
     reader.close().unwrap();
+    assert_eq!(
+        reader.read(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }
 
 /// 每次最多返回 `fragment_size` 字节的分片源，并用原子计数记录已消费偏移。

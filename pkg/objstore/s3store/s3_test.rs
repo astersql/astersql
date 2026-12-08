@@ -29,10 +29,11 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow};
+use objstore::compress::WithCompression;
 use objstore::locking::{ErrLocked, LockMetaInput, TryLockRemote};
 use objstore::parse::{
     BackendOptions, ParseBackend, S3BackendOptions as ParseS3BackendOptions, StorageBackend,
@@ -331,6 +332,93 @@ impl Read for AlwaysFailBody {
 impl ReadCloser for AlwaysFailBody {
     fn close(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CancellationScenario {
+    Retry,
+    Read,
+}
+
+struct CancellationBody {
+    context: storeapi::Context,
+    started: Option<mpsc::SyncSender<()>>,
+    close_count: Arc<AtomicUsize>,
+    fail_immediately: bool,
+    closed: bool,
+}
+
+impl Read for CancellationBody {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        if self.closed {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "body is closed"));
+        }
+        if self.fail_immediately {
+            return Err(io::Error::other("always fail read"));
+        }
+        if let Some(started) = self.started.take() {
+            let _ = started.send(());
+        }
+        while !self.context.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "operation cancelled",
+        ))
+    }
+}
+
+impl ReadCloser for CancellationBody {
+    fn close(&mut self) -> io::Result<()> {
+        if !self.closed {
+            self.closed = true;
+            self.close_count.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+struct CancellationApi {
+    scenario: CancellationScenario,
+    calls: AtomicUsize,
+    started: Mutex<Option<mpsc::SyncSender<()>>>,
+    close_count: Arc<AtomicUsize>,
+}
+
+impl S3API for CancellationApi {
+    fn get_object(
+        &self,
+        context: &storeapi::Context,
+        _: &GetObjectInput,
+        _: RequestOptions,
+    ) -> Result<GetObjectOutput> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if matches!(self.scenario, CancellationScenario::Retry) && call > 0 {
+            if let Some(started) = self.started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            while !context.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return Err(anyhow!("operation cancelled"));
+        }
+        Ok(GetObjectOutput {
+            body: Box::new(CancellationBody {
+                context: context.clone(),
+                started: if matches!(self.scenario, CancellationScenario::Read) {
+                    self.started.lock().unwrap().take()
+                } else {
+                    None
+                },
+                close_count: self.close_count.clone(),
+                fail_immediately: matches!(self.scenario, CancellationScenario::Retry),
+                closed: false,
+            }),
+            content_length: Some(16),
+            content_range: None,
+        })
     }
 }
 
@@ -1318,6 +1406,53 @@ fn test_s3_range_reader_retry_read_and_un_retryable_case() {
     let error = reader.read(&mut next).unwrap_err();
     assert!(error.to_string().contains("mock read error"));
     assert_eq!(api.calls.lock().unwrap().gets.len(), 1);
+}
+
+fn assert_compressed_close_cancels(scenario: CancellationScenario, prefetch_size: i32) {
+    let close_count = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let api = Arc::new(CancellationApi {
+        scenario,
+        calls: AtomicUsize::new(0),
+        started: Mutex::new(Some(started_tx)),
+        close_count: close_count.clone(),
+    });
+    let storage = WithCompression::new(
+        NewS3StorageForTest(api, &options(), None),
+        objectio::CompressType::Zstd,
+        objectio::compressedio::DecompressConfig {
+            zstd_decode_concurrency: 2,
+        },
+    );
+    let parent = storeapi::Context::default();
+    let mut reader = storage
+        .Open(
+            &parent,
+            "test.zst",
+            Some(&storeapi::ReaderOption {
+                PrefetchSize: prefetch_size,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    reader.close().unwrap();
+    assert!(!parent.is_cancelled());
+    assert_eq!(close_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_s3_compressed_reader_close_during_retry() {
+    for prefetch_size in [0, 16] {
+        assert_compressed_close_cancels(CancellationScenario::Retry, prefetch_size);
+    }
+}
+
+#[test]
+fn test_s3_compressed_reader_close_during_read() {
+    for prefetch_size in [0, 16] {
+        assert_compressed_close_cancels(CancellationScenario::Read, prefetch_size);
+    }
 }
 
 #[test]

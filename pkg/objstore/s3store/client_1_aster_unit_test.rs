@@ -538,7 +538,11 @@ fn memory_body_closes_without_losing_read_semantics() {
 /// AWS SDK Body 保持流式读取，不在 GetObject 返回前一次性物化整个对象。
 fn aws_body_adapter_reads_incrementally_and_releases_on_close() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
-    let mut body = AwsBody::new(ByteStream::from_static(b"abcdef"), runtime);
+    let mut body = AwsBody::new(
+        ByteStream::from_static(b"abcdef"),
+        runtime,
+        storeapi::Context::default(),
+    );
     let mut first = [0_u8; 2];
     assert_eq!(std::io::Read::read(&mut body, &mut first).unwrap(), 2);
     assert_eq!(&first, b"ab");
