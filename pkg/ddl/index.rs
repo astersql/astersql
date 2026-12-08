@@ -862,6 +862,23 @@ pub fn remove_dependent_hidden_columns(table: &mut TableInfo, index: &IndexInfo)
     }
 }
 
+/// Build the internal ANALYZE statement used after an index DDL completes.
+///
+/// Database and table names are SQL identifiers rather than string literals.
+/// `%n` therefore encloses each component in backticks and doubles embedded
+/// backticks, matching Go's `sqlescape.MustEscapeSQL("%n.%n", ...)` call.
+pub fn build_analyze_table_sql(database_name: &str, table_name: &str) -> String {
+    use astersql_util_sqlescape::{MustEscapeSQL, SqlArg};
+
+    MustEscapeSQL(
+        "ANALYZE TABLE %n.%n;",
+        &[
+            SqlArg::String(database_name.to_owned()),
+            SqlArg::String(table_name.to_owned()),
+        ],
+    )
+}
+
 /// 建索引后自动 ANALYZE（收集统计信息以供优化器使用）任务的状态。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AnalyzeStatus {

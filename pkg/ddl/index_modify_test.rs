@@ -35,7 +35,19 @@ use crate::executor::{
     ColumnInfo, DdlAction, Executor, ExecutorError, Ident, IndexInfo, MemoryJobBackend, OnExist,
     SessionContext, TableInfo,
 };
+use crate::index::build_analyze_table_sql;
 use std::time::Duration;
+
+/// Go `TestAnalyzeTableWithQuotedIdentifiers` 的核心回归：库名和表名中的
+/// 反引号必须按 SQL 标识符规则加倍，不能直接插入内部 ANALYZE 语句。
+#[test]
+#[allow(non_snake_case)]
+fn TestAnalyzeTableWithQuotedIdentifiers() {
+    assert_eq!(
+        "ANALYZE TABLE `db``name`.`table``name`;",
+        build_analyze_table_sql("db`name", "table`name")
+    );
+}
 
 /// 验证索引的校验与重命名行为和 Go 版本的错误语义一致：
 /// - 在不存在的列上建索引返回 `ColumnNotFound`；

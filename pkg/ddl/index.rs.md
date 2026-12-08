@@ -8,7 +8,7 @@
 
 1. 在真实元数据上实现兼容策略：`set_global_index_version` 根据集群能力、GLOBAL/UNIQUE、聚簇句柄和列可空性选择全局索引磁盘格式；`BuildCanonicalFullTextIndex` 为 Starter 部署校验并追加规范 FULLTEXT 元数据。
 2. 在简化元数据上实现索引定义校验和变换：列数/重复列/前缀长度/键长、生成列主键、特殊列存索引、重命名、可见性、删除及隐藏列清理。
-3. 提供回填策略的纯决策辅助：ANALYZE 状态决策、沿标准错误 source 链识别可重试错误（含 PD TSO stream 创建/关闭瞬时失败）、任务键、并发度、行大小与分区游标。
+3. 提供建索引后 ANALYZE 的安全 SQL 构造与状态决策：库名和表名通过 `%n` 标识符规则分别引用，沿标准错误 source 链识别可重试错误（含 PD TSO stream 创建/关闭瞬时失败），并提供任务键、并发度、行大小与分区游标辅助。
 4. 初始化真实 reorg job：加载 cloud storage URI，保持已启动 job 的 `ReorgTp` 不变，在 ingest、txn-merge、txn 间选择，拒绝无 fast reorg 的 partial index，并设置 telemetry 与 `BackfillStateRunning`。
 5. 处理 owner 切换后仅存在于 owner 内存中的 cloud URI 恢复，并再导出 ingest 环境与 DXF URI 解析入口。
 
@@ -21,6 +21,7 @@
 - `build_index_info` / `build_index_info_for_deploy_mode`：简化索引构造总入口。后者接收 Starter 能力，校验特殊索引与条件，单调分配 ID，维护列引用计数并写入 `table.indices`；前者固定以非 Starter 调用。
 - `validate_special_index`：Vector 必须单列且类型为 Vector；Inverted 至少一列且仅接受列举的标量/时间类型；FullText 必须单个 CHAR/VARCHAR/TEXT 列。
 - `validate_rename_index`、`rename_index`、`set_index_visibility`、`remove_index_info`、`remove_dependent_hidden_columns`：完成大小写兼容的名称变换、主键可见性约束、引用计数维护，以及删隐藏列后的全部索引 offset 修复。
+- `build_analyze_table_sql`：用 `astersql-util-sqlescape::MustEscapeSQL` 和两个 `%n` 占位符构造 `ANALYZE TABLE <db>.<table>;`，分别引用库表标识符并把名称内的反引号加倍。
 - `AnalyzeStatus` / `analyze_status_decision`、`ReorgType` / `pick_backfill_type`、`JobErrorKind` / `is_retryable_error` / `is_retryable_job_error`：简化的状态和策略函数。`JobErrorKind` 实现标准 `Error`，分类器沿 `source` 链保留包装前的错误身份；PD TSO stream 创建和关闭错误可重试，PD proto 反序列化错误不会被该规则误判。job 错误阈值固定为“下一次错误使计数达到 5 时停止”。
 - `TaskKeyBuilder` / `task_key`：生成 `ddl/backfill/<job-id>[/<multi-schema-seq>][/merge]`；只保留非负 multi-schema 序号。
 - `find_next_partition_id`、`find_next_non_touched_partition_id`、`next_non_touched_partition_id`、`next_recreated_index_partition_id`：推进普通、跳过 dropping、或优先沿 adding definitions 推进的分区游标；真实元数据版本以 0 表示结束/未找到。
@@ -39,6 +40,8 @@
 FULLTEXT 快速路径如下：`pkg/session/fts_runtime.rs::alter_table` 识别 `ALTER TABLE ... ADD FULLTEXT`，调用 `BuildCanonicalFullTextIndex`；函数依次检查约束种类与部署模式、键列形态、列存在性与字符串类型、索引名和 parser，随后递增 `MaxIndexID`、构造 Public `IndexInfo`、修改列 flag 并写入 `Indices`。任一校验失败都在写元数据前返回；ID 分配发生在全部校验之后。
 
 简化索引构造路径为 `build_index_info → build_index_info_for_deploy_mode → build_index_columns → check_index_column/get_index_column_length → validate_special_index → allocate_index_id → add_index_column_flag → table.indices.push`。主键先检查非 STORED generated column 和 invisible 冲突；GLOBAL 仅在 `table.partitioned` 时生效。删除路径反向执行：定位并移除索引，递减列引用，然后删除该索引涉及的隐藏列，最后按列名重算剩余索引的 offset。
+
+内部 ANALYZE SQL 构造路径为 `build_analyze_table_sql → sqlescape::MustEscapeSQL`。库名和表名分别作为 `SqlArg::String` 绑定到 `%n`，因此每个限定名组件都独立加反引号，组件内已有反引号会加倍；函数只返回 SQL 文本，不负责取得内部会话或执行 ANALYZE。
 
 重组错误分类路径为 `is_retryable_job_error → is_retryable_error → job_error_kind`。最后一步从外层错误开始沿 `std::error::Error::source` 追溯 `JobErrorKind`，因此注释/包装不会丢失 PD TSO stream 错误身份；找不到已知类型时才应用调用方的 `retry_unknown` 策略。
 
@@ -71,7 +74,7 @@ owner failover URI 恢复只在 `use_cloud_storage && !merge_temp_index && cache
 
 RustCodeGraph 的 `node init_for_reorg_indexes` 明确给出 caller `persistent_actions.rs::initialize_reorg_indexes`，并给出 callees `load_cloud_storage_uri`、`after_load_cloud_storage_uri`、`pick_job_backfill_type`；`node resolve_cloud_storage_uri_after_owner_failover` 当前只发现两个 `index_nokit_test.rs` 测试 caller。对 `BuildCanonicalFullTextIndex` 的图节点能定位定义及构造的真实元数据类型，但未列出 session caller，因此用仓库搜索核实了 `fts_runtime.rs` 的 import 与调用。`global_index_handle_equal` 的新增生产 caller 同样由 `pkg/session/runtime/ddl.rs` 源码和仓库搜索确认。
 
-主要下游 crate 依赖均由 `pkg/ddl/Cargo.toml` 声明：`astersql-meta-model`、`astersql-parser`/`ast`/`mysql` 提供真实元数据、AST、错误和 flag；`astersql-config-deploymode` 提供 Starter gate；`astersql-util-logutil` 记录异常分区游标；`astersql-util-dbterror` 生成 partial-index 兼容错误；`astersql-metrics` 记录 ingest telemetry；`astersql-ddl-ingest` 与 `astersql-dxf-framework-handle` 提供再导出资源接口。
+主要下游 crate 依赖均由 `pkg/ddl/Cargo.toml` 声明：`astersql-meta-model`、`astersql-parser`/`ast`/`mysql` 提供真实元数据、AST、错误和 flag；`astersql-config-deploymode` 提供 Starter gate；`astersql-util-sqlescape` 提供 `%n` 标识符转义；`astersql-util-logutil` 记录异常分区游标；`astersql-util-dbterror` 生成 partial-index 兼容错误；`astersql-metrics` 记录 ingest telemetry；`astersql-ddl-ingest` 与 `astersql-dxf-framework-handle` 提供再导出资源接口。
 
 PD TSO stream 重试分类只依赖标准库 `std::error::Error`，没有新增 `client-rust` 或其他外部依赖；`BackfillDistExecutor::is_retryable_error` 在排除索引元数据缺失后委托本文件的统一分类器。
 
@@ -88,6 +91,8 @@ PD TSO stream 重试分类只依赖标准库 `std::error::Error`，没有新增 
 `init_for_reorg_indexes` 使用 `Result<(), String>` 对接现有 job worker 边界：缺失 reorg meta、URI 加载、磁盘预检、telemetry 初始化和 unsupported partial index 均向上传播。空索引列表是严格 no-op。partial index 的拒绝发生在后端选择之后，因此 job 中选出的 `ReorgTp` 会保留，但不会递增 telemetry 或设置 BackfillState。
 
 `resolve_cloud_storage_uri_after_owner_failover` 保证 cloud-enabled job 不因新 owner 缺少 URI 而错误降级；错误消息包含 job ID。merge temporary index 明确旁路 cloud。`next_non_touched_partition_id` 遇到未知 current ID 只告警并返回 0，与 Go 的 warning-only fallback 对齐。
+
+`build_analyze_table_sql` 的两个参数在 Rust 类型层面固定为字符串，因此 `%n` 的参数数量和类型静态匹配；`MustEscapeSQL` 不会在该入口的正常调用中失败。该函数刻意不接受预先拼接的限定名，避免把点号或反引号当作未转义 SQL 结构。
 
 简化 `build_index_condition_checker` 是明确边界：它不解析 `check_and_build_index_condition_string` 返回的一般 SQL 文本，只支持把文本当作 map key 的 `> 0` 判断。不能据此声称 Rust 已实现 Go `checkIndexCondition` 的完整 AST 类型检查和表达式执行。
 
@@ -107,7 +112,9 @@ reorg 生命周期边界由 `ReorgIndexEnvironment` 显式分离：URI 加载和
 
 Rust 的 `index_column_slice_equal` 与 Go repair-table 语义一样只比较规范化名称，不比较 offset 和 prefix length。
 
-差异必须保留可见：Go `index.go` 还包含完整 worker schema-state 迁移、回填扫描与写入、唯一键冲突处理、分布式任务提交/暂停/调参、ANALYZE 执行和复杂 partial-index AST 校验；这些不在当前 Rust 文件中。Rust `JobErrorKind` 仍用枚举和固定阈值近似 Go 的完整错误码/消息集合与可配置 `DDLErrorCountLimit`，但已严格保留本提交新增的两类 PD TSO stream 身份、包装链识别和无关 PD 错误边界。`build_index_condition_checker` 也只是测试用最小行判断。`BuildCanonicalFullTextIndex` 则是 Rust session runtime 的规范快速路径，并非 Go `onCreateIndex` job 状态机的完整复刻。
+`build_analyze_table_sql` 对应 Go `analyzeTableInner` 中 `sqlescape.MustEscapeSQL("%n.%n", dbName, tblName)` 加 `ANALYZE TABLE` 前缀和分号的增量，保留库表名称内反引号加倍的行为。
+
+差异必须保留可见：Go `index.go` 还包含完整 worker schema-state 迁移、回填扫描与写入、唯一键冲突处理、分布式任务提交/暂停/调参、完整 ANALYZE worker 执行和复杂 partial-index AST 校验；这些不在当前 Rust 文件中。Rust `JobErrorKind` 仍用枚举和固定阈值近似 Go 的完整错误码/消息集合与可配置 `DDLErrorCountLimit`，但已严格保留本提交新增的两类 PD TSO stream 身份、包装链识别和无关 PD 错误边界。`build_index_condition_checker` 也只是测试用最小行判断。`BuildCanonicalFullTextIndex` 则是 Rust session runtime 的规范快速路径，并非 Go `onCreateIndex` job 状态机的完整复刻。
 
 ## 扩展指南
 
@@ -118,5 +125,7 @@ Rust 的 `index_column_slice_equal` 与 Go repair-table 语义一样只比较规
 若改变全局索引磁盘格式，必须同步 `pkg/ddl/tests/partition/global_index_version_test.rs`，验证能力开关、GLOBAL→LOCAL 清零、unique/nullability、clustered handle 和 metadata clone；该修改具有磁盘格式与跨版本兼容风险。
 
 若扩展简化构造规则，修改最接近的 `build_index_columns`、`get_index_column_length`、`validate_special_index` 或 `build_index_info_for_deploy_mode`，测试应放在独立的 `pkg/ddl/index_test.rs`、`db_change_test.rs` 或 `db_integration_test.rs`，不要内嵌到生产文件。partial index 若要支持一般 SQL 条件，不能继续扩张当前字符串 checker；应接入 AST、类型/列可见性校验和真正的表达式执行上下文，并评估与 Go `checkIndexCondition` 的语义一致性。
+
+若接入建索引后的内部 ANALYZE worker，应复用 `build_analyze_table_sql`，并在独立测试中同时验证生成文本、内部执行结果和 analyze job 记录；不要重新用字符串格式化拼接库表名。
 
 性能风险集中在回填后端、并发度、键长和分区游标；兼容风险集中在任务键、`ReorgTp` 持久值、GlobalIndexVersion 和错误分类。任何更改都应先搜索 Go 对应函数与现有 Rust production caller，避免把测试模型误接到真实 job 主链。

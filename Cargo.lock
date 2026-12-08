@@ -2020,6 +2020,7 @@ dependencies = [
  "astersql-util-set",
  "astersql-util-size",
  "astersql-util-slice",
+ "astersql-util-sqlescape",
  "astersql-util-sqlexec",
  "astersql-util-sqlkiller",
  "astersql-util-stringutil",
