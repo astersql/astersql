@@ -22,6 +22,7 @@ use crate::plan_cost_ver1::PlanCostOption;
 use crate::plan_cost_ver2::GetPlanCost;
 use crate::task::{
     Expression, FieldType, PlanKind, PlanNode, StatsInfo, StoreType, Task, TaskType, attach2Task,
+    mvIndexCoveredConditionLabel,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -75,6 +76,8 @@ pub struct AccessPath {
     pub table_filters: Vec<Expression>,
     pub index_columns: Vec<usize>,
     pub partial_index_paths: Vec<AccessPath>,
+    /// JSON predicates enforced exactly by this MV IndexMerge path's ranges.
+    pub index_merge_mv_covered_conditions: Vec<Expression>,
     pub count_after_access: f64,
     pub count_after_index: f64,
     pub min_count_after_access: f64,
@@ -1654,6 +1657,11 @@ pub fn convertToIndexMergeScan(
     reader.schema = ds.schema.clone();
     reader.flags.keep_order = candidate.matchPropResult.matched();
     reader.conditions = candidate.path.table_filters.clone();
+    for condition in &candidate.path.index_merge_mv_covered_conditions {
+        reader
+            .labels
+            .insert(mvIndexCoveredConditionLabel(condition), 1.0);
+    }
     let task = Task::Cop {
         index_plan: None,
         table_plan: Some(reader),

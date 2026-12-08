@@ -21,10 +21,10 @@
   - 索引形状：`Index`、`FullIdxCols`/`FullIdxColLens`、`IdxCols`/`IdxColLens`、`ConstCols`；`-1` 表示完整列而非前缀索引。
   - 范围与过滤：`Ranges`、`AccessConds`、`EqCondCount`、`EqOrInCondCount`、`IndexFilters`、`TableFilters`。
   - 基数：`CountAfterAccess`、`MinCountAfterAccess`、`MaxCountAfterAccess`、`CountAfterIndex`。
-  - IndexMerge：`PartialIndexPaths`、三层的 `PartialAlternativeIndexPaths`、`KeepIndexMergeORSourceFilter`、`IndexMergeORSourceFilter`、`IndexMergeIsIntersection`、`IndexMergeAccessMVIndex`。三层分别表达 OR 分支、该分支的备选方案、一个方案包含的部分路径。
+  - IndexMerge：`PartialIndexPaths`、三层的 `PartialAlternativeIndexPaths`、`KeepIndexMergeORSourceFilter`、`IndexMergeORSourceFilter`、`IndexMergeIsIntersection`、`IndexMergeAccessMVIndex`、`IndexMergeMVCoveredConds`。最后一个字段只保存 MV ranges 已精确覆盖、可免 Root 复查的 JSON 谓词。
   - 路径/执行属性：`StoreType`、`IsDNFCond`、`MinAccessCondsForDNFCond`、句柄路径标志、强制排序标志、`IsSingleScan`、`IsUkShardIndexPath`、IndexLookUp 下推来源、分组 range 信息及 `NoncacheableReason`。
 - `Default for AccessPath`：构造空的 TiKV 路径；容器为空、计数为零、布尔值为假、`Index` 和源过滤为空、IndexLookUp 下推来源为 `None`。
-- `Clone for AccessPath` 与公开别名 `Clone`：复制索引元数据、表达式/range 向量和递归的 IndexMerge 路径。为保持 Go 结构体字面量遗漏字段的零值语义，副本的 `IndexMergeAccessMVIndex` 固定为 `false`，`IndexLookUpPushDownBy` 固定为 `IndexLookUpPushDownNone`，而不是照抄源对象。
+- `Clone for AccessPath` 与公开别名 `Clone`：复制索引元数据、表达式/range 向量和递归的 IndexMerge 路径。来源 `2f3a0667362e7b64ad62b1fa1e564682bc0006b9` 要求复制 `IndexMergeAccessMVIndex` 与 `IndexMergeMVCoveredConds`；仍未列入 Go Clone 字面量的 `IndexLookUpPushDownBy` 保持 `IndexLookUpPushDownNone`。
 - 路径判断方法：`IsTablePath`、`IsTiKVTablePath`、`IsTiFlashSimpleTablePath`、`OnlyPointRange`、`IsFullScanRange`、`IsUndetermined`、`IsIndexJoinUnapplicable`。
 - 相关条件处理：公开的 `SplitCorColAccessCondFromFilters`，内部的 `mark_const_col`、`isColEqConstant`、`isColEqCorCol`、`isColRangeCorCol`、`isColEqExpr`、`columnComparedWith`。
 - 列长度摘要：`Col2Len = HashMap<i64, isize>`、`ExtractCol2Len`、递归辅助 `extractCol2LenFromExpr`、内部比较函数 `compareLength`/`dominate`，以及公开的 `CompareCol2Len`。
@@ -68,7 +68,7 @@
 
 本文件没有封装这些字段，也没有构造期校验。尤其 `SplitCorColAccessCondFromFilters` 会按 `IdxCols` 下标访问 `IdxColLens`，`extractCol2LenFromExpr` 会按找到的列下标访问传入的长度切片；调用方必须保证长度数组不短于对应列数组。`mark_const_col` 会在首次需要时按 `IdxCols.len()` 延迟创建 `ConstCols`，并以 `get_mut` 防止已有短向量导致越界写入。
 
-`ExprBox`、`IndexInfo`、`Range` 和嵌套 `AccessPath` 均由所有权容器持有。`Clone` 生成独立容器和元素副本；但是两个特意遗漏的字段会恢复 Go 零值，调用者不能把 `Clone` 当作所有位状态的逐位复制。
+`ExprBox`、`IndexInfo`、`Range` 和嵌套 `AccessPath` 均由所有权容器持有。`Clone` 生成独立容器和元素副本；MV 访问位与精确覆盖条件现在随副本传播，`IndexLookUpPushDownBy` 仍恢复 Go 零值，调用者不能把 `Clone` 当作所有位状态的逐位复制。
 
 ## 依赖与调用关系
 
@@ -115,6 +115,7 @@ Cargo 证据见 `pkg/planner/util/Cargo.toml`：上述 crate 都是 `astersql-pl
 
 - `IndexLookUpPushDownByType` 三个值和判别值 `0/1/2` 一致；Rust 用 `#[repr(i32)]` 固定表示。
 - `AccessPath` 字段覆盖 Go 的索引列、range、过滤、估算、IndexMerge、存储类型、排序强制、分组 range 和不可缓存原因；Go 指针/切片分别映射为 Rust 的 `Option`/`Vec`/拥有型元素。
+- 来源 `2f3a0667362e7b64ad62b1fa1e564682bc0006b9` 将 `IndexMergeAccessMVIndex` 和 `IndexMergeMVCoveredConds` 明确纳入 Go `Clone`；Rust 同步复制布尔位与表达式容器，避免候选克隆后丢失 Selection 安全判定依据。
 
 存在一项有注释依据的 Rust 局部接线差异：`SplitCorColAccessCondFromFilters` 末尾还扫描 `IndexFilters` 中完整索引列的常量等值并补记 `ConstCols`，但不移动或删除过滤；源码注释说明 Rust detacher 会把部分此类等值留在 `IndexFilters`。此外，Go 测试需要创建 mock context 并关闭 stats handle，Rust 的独立测试使用包级 `setup_for_planner_util_test`，本文件本身没有资源差异。
 

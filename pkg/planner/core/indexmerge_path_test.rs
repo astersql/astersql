@@ -13,12 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::find_best_task::{AccessPath, Datum, IndexInfo};
+use crate::find_best_task::{AccessPath, Datum, IndexInfo, Range};
 use crate::indexmerge_path::{
     IndexMergeDataSource, IndexMergeHint, SINGLE_VALUE_MV_TP, checkAccessFilter4IdxCol,
-    cleanAccessPathForFTS, cleanAccessPathForMVIndexHint, generateANDIndexMerge4MVIndex,
-    generateIndexMergePath, generateMVIndexMergePartialPaths4And, indexMergeContainSpecificIndex,
-    isSafeTypeConversion4MVIndexRange,
+    cleanAccessPathForFTS, cleanAccessPathForMVIndexHint, collectMVCoveredJSONConds,
+    generateANDIndexMerge4MVIndex, generateIndexMergePath, generateMVIndexMergePartialPaths4And,
+    indexMergeContainSpecificIndex, isSafeTypeConversion4MVIndexRange,
+    mvIndexRangeCoversJSONPredicates, rangesRestrictColumnToPoint,
 };
 use crate::task::{Expression, FieldType, StoreType, TypeCode};
 use std::collections::HashSet;
@@ -207,6 +208,57 @@ fn mv_predicate(column: usize, name: &str) -> Expression {
         name: name.into(),
         ..Default::default()
     }
+}
+
+#[test]
+fn test_convert_to_index_merge_scan_commit_2f3a066_exact_range_detection() {
+    let index = index(vec![5, 7], true);
+    let json = mv_predicate(7, "json-overlaps:[3]");
+    let ordinary = mv_predicate(5, "eq:11");
+    let exact = AccessPath {
+        ranges: vec![Range {
+            low: vec![Datum::Int(11), Datum::Int(3)],
+            high: vec![Datum::Int(11), Datum::Int(3)],
+            ..Range::default()
+        }],
+        ..AccessPath::default()
+    };
+
+    assert!(rangesRestrictColumnToPoint(&exact.ranges, 1));
+    assert!(mvIndexRangeCoversJSONPredicates(
+        &index,
+        std::slice::from_ref(&exact),
+        &[ordinary.clone(), json.clone()],
+    ));
+    assert_eq!(
+        collectMVCoveredJSONConds(&[ordinary, json.clone()])
+            .iter()
+            .map(|condition| condition.name.as_str())
+            .collect::<Vec<_>>(),
+        ["json-overlaps:[3]"]
+    );
+
+    let inexact = AccessPath {
+        ranges: vec![Range {
+            low: vec![Datum::Int(11), Datum::Int(3)],
+            high: vec![Datum::Int(11), Datum::Int(4)],
+            ..Range::default()
+        }],
+        ..AccessPath::default()
+    };
+    assert!(!mvIndexRangeCoversJSONPredicates(
+        &index,
+        &[inexact],
+        std::slice::from_ref(&json),
+    ));
+
+    let mut floating = json;
+    floating.return_type = Some(field_type(TypeCode::Float, false));
+    assert!(!mvIndexRangeCoversJSONPredicates(
+        &index,
+        &[exact],
+        &[floating],
+    ));
 }
 
 #[test]

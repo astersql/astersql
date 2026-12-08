@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use super::{
     AccessPath, Col2Len, CompareCol2Len, IndexLookUpPushDownByHint, IndexLookUpPushDownNone,
 };
-use expression::types;
+use expression::{mysql, types};
 
 /// 验证 `CompareCol2Len`：比较两份列 ID→前缀长度映射的优劣与可比性。
 /// Col2Len 中 `-1` 表示整列（无前缀限制）；不可比时仍返回偏序结果。
@@ -92,20 +92,32 @@ fn test_compare_col2_len() {
     }
 }
 
-/// Go's `AccessPath.Clone` only copies the fields named in its struct literal.
-/// Fields omitted there retain their zero values in the clone.
+/// Go 2f3a066 adds the MV access flag and exactly-covered predicates to the
+/// `AccessPath.Clone` struct literal; unrelated omitted fields keep zero values.
 #[test]
-fn test_access_path_clone_preserves_go_zero_value_semantics() {
+fn test_access_path_commit_2f3a066() {
     crate::main_test::setup_for_planner_util_test();
+    let covered: expression::ExprBox = Box::new(expression::Column::new(
+        *types::NewFieldType(mysql::TypeLonglong),
+        7,
+        7,
+        0,
+    ));
     let original = AccessPath {
         IndexMergeAccessMVIndex: true,
+        IndexMergeMVCoveredConds: vec![covered],
         IndexLookUpPushDownBy: IndexLookUpPushDownByHint,
         ..Default::default()
     };
 
     let cloned = original.Clone();
 
-    assert!(!cloned.IndexMergeAccessMVIndex);
+    assert!(cloned.IndexMergeAccessMVIndex);
+    assert_eq!(cloned.IndexMergeMVCoveredConds.len(), 1);
+    assert!(!std::ptr::eq(
+        original.IndexMergeMVCoveredConds[0].as_ref(),
+        cloned.IndexMergeMVCoveredConds[0].as_ref(),
+    ));
     assert_eq!(cloned.IndexLookUpPushDownBy, IndexLookUpPushDownNone);
 }
 

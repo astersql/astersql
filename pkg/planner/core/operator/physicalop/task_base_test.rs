@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::physical_common_plans::{PhysicalKind, PhysicalPlanNode, Stats};
+use crate::physical_common_plans::{PhysicalExpr, PhysicalKind, PhysicalPlanNode, Stats};
 use crate::task_base::{CopTask, SimpleWarnings};
 
 fn plan(row_count: f64) -> PhysicalPlanNode {
@@ -85,5 +85,23 @@ fn cop_conversion_finishes_index_stats_before_building_the_reader() {
     assert!(
         !task.index_plan_finished,
         "conversion must mutate only its copy"
+    );
+}
+
+#[test]
+fn test_root_task_commit_2f3a066() {
+    let covered = vec![PhysicalExpr::Column(7)];
+    let task = CopTask {
+        table_plan: Some(plan(3.0)),
+        index_merge_mv_covered_conditions: covered.clone(),
+        ..CopTask::default()
+    };
+
+    let root = task.convert_to_root_task();
+    assert_eq!(root.index_merge_mv_covered_conditions, covered);
+    assert_eq!(
+        root.convert_to_root_task()
+            .index_merge_mv_covered_conditions,
+        root.index_merge_mv_covered_conditions
     );
 }

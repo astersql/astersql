@@ -88,6 +88,8 @@ pub struct AccessPath {
     pub IndexMergeIsIntersection: bool,
     /// 是否访问多值（MV）索引。
     pub IndexMergeAccessMVIndex: bool,
+    /// MV IndexMerge ranges 已精确覆盖、无需在 Root 重复计算的 JSON 条件。
+    pub IndexMergeMVCoveredConds: Vec<expression::ExprBox>,
     /// 存储引擎类型（TiKV / TiFlash 等）。
     pub StoreType: kv::StoreType,
     /// 访问条件是否为 DNF（析取范式）。
@@ -146,6 +148,7 @@ impl Default for AccessPath {
             IndexMergeORSourceFilter: None,
             IndexMergeIsIntersection: false,
             IndexMergeAccessMVIndex: false,
+            IndexMergeMVCoveredConds: Vec::new(),
             StoreType: kv::StoreType::TiKV,
             IsDNFCond: false,
             MinAccessCondsForDNFCond: 0,
@@ -190,9 +193,8 @@ impl Clone for AccessPath {
             KeepIndexMergeORSourceFilter: self.KeepIndexMergeORSourceFilter,
             IndexMergeORSourceFilter: self.IndexMergeORSourceFilter.clone(),
             IndexMergeIsIntersection: self.IndexMergeIsIntersection,
-            // Go's Clone struct literal omits this field, so the clone keeps
-            // the zero value rather than inheriting the source path's state.
-            IndexMergeAccessMVIndex: false,
+            IndexMergeAccessMVIndex: self.IndexMergeAccessMVIndex,
+            IndexMergeMVCoveredConds: self.IndexMergeMVCoveredConds.clone(),
             StoreType: self.StoreType,
             IsDNFCond: self.IsDNFCond,
             MinAccessCondsForDNFCond: self.MinAccessCondsForDNFCond,

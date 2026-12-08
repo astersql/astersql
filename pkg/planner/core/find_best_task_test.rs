@@ -26,10 +26,13 @@ use logicalop_dependency::{
 
 use crate::find_best_task::{
     AccessPath, DataSource, Datum, IndexInfo, LogicalPlan, PhysicalProperty, Range, SortItem,
-    candidatePath, compareCandidates, compareEqOrIn, convertToPointGet, findBestTask,
-    getTaskPlanCost, isCandidatesPseudo, mockLogicalPlan4Test, skylinePruning,
+    candidatePath, compareCandidates, compareEqOrIn, convertToIndexMergeScan, convertToPointGet,
+    findBestTask, getTaskPlanCost, isCandidatesPseudo, mockLogicalPlan4Test, skylinePruning,
 };
-use crate::task::{Expression, PlanKind, StatsInfo, StoreType, Task, TaskType};
+use crate::task::{
+    Expression, PlanKind, PlanNode, StatsInfo, StoreType, Task, TaskType,
+    attach2Task4PhysicalSelection,
+};
 
 struct FdCountingChild {
     dual: LogicalTableDual,
@@ -184,6 +187,90 @@ fn root_plan(task: &Task) -> &crate::task::PlanNode {
         panic!("expected a valid root task");
     };
     plan
+}
+
+#[test]
+fn test_convert_to_index_merge_scan_commit_2f3a066() {
+    let covered = Expression {
+        name: "json-overlaps:[1,3,7]".into(),
+        column: Some(7),
+        ..Expression::default()
+    };
+    let residual = Expression {
+        name: "json-overlaps:[2,6]".into(),
+        column: Some(7),
+        ..Expression::default()
+    };
+    let candidate = candidatePath {
+        path: AccessPath {
+            partial_index_paths: vec![AccessPath {
+                index: Some(IndexInfo {
+                    columns: vec![7],
+                    prefix_lengths: vec![None],
+                    unique: false,
+                    global: false,
+                    multi_valued: true,
+                    vector: false,
+                }),
+                ranges: vec![Range {
+                    low: vec![Datum::Int(1)],
+                    high: vec![Datum::Int(1)],
+                    ..Range::default()
+                }],
+                ..AccessPath::default()
+            }],
+            index_merge_mv_covered_conditions: vec![covered.clone()],
+            ..AccessPath::default()
+        },
+        accessCondsColMap: Default::default(),
+        indexCondsColMap: Default::default(),
+        matchPropResult: Default::default(),
+        partialOrderMatchResult: Default::default(),
+        matchWithAdvisorySortItems: false,
+        partialPathMatchResults: Vec::new(),
+        indexJoinCols: 0,
+        countAfterAccess4IndexJoin: 0.0,
+        countAfterAccess4IndexJoinOK: false,
+        isFullRange: false,
+        eqOrInCount: 0,
+    };
+    let task = convertToIndexMergeScan(
+        &DataSource::default(),
+        &PhysicalProperty::default(),
+        &candidate,
+    );
+    assert_eq!(root_plan(&task).kind, PlanKind::IndexMergeReader);
+
+    let mut selection = PlanNode::new(PlanKind::Selection);
+    selection.conditions = vec![covered.clone()];
+    let without_recheck = attach2Task4PhysicalSelection(selection, vec![task.clone()]);
+    assert_eq!(root_plan(&without_recheck).kind, PlanKind::IndexMergeReader);
+
+    let mut selection = PlanNode::new(PlanKind::Selection);
+    selection.conditions = vec![covered.clone(), residual.clone()];
+    let residual_only = attach2Task4PhysicalSelection(selection, vec![task.clone()]);
+    assert_eq!(root_plan(&residual_only).kind, PlanKind::Selection);
+    assert_eq!(root_plan(&residual_only).conditions.len(), 1);
+    assert_eq!(root_plan(&residual_only).conditions[0].name, residual.name);
+
+    let mut projection = PlanNode::new(PlanKind::Projection);
+    projection.children = vec![root_plan(&task).clone()];
+    let mut selection = PlanNode::new(PlanKind::Selection);
+    selection.conditions = vec![covered.clone()];
+    let through_projection = attach2Task4PhysicalSelection(selection, vec![Task::root(projection)]);
+    assert_eq!(root_plan(&through_projection).kind, PlanKind::Projection);
+
+    let mut union_scan = PlanNode::new(PlanKind::UnionScan);
+    union_scan.children = vec![root_plan(&task).clone()];
+    let mut selection = PlanNode::new(PlanKind::Selection);
+    selection.conditions = vec![covered];
+    let kept_above_union = attach2Task4PhysicalSelection(selection, vec![Task::root(union_scan)]);
+    assert_eq!(root_plan(&kept_above_union).kind, PlanKind::Selection);
+    assert_eq!(root_plan(&kept_above_union).conditions.len(), 1);
+    assert_eq!(
+        root_plan(&kept_above_union).children[0].kind,
+        PlanKind::UnionScan
+    );
 }
 
 /// Go 1139439f13: PointGet must resolve an integer handle against the current

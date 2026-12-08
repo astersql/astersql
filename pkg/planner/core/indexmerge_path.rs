@@ -309,14 +309,85 @@ pub fn generateANDIndexMerge4MVIndex(
             continue;
         }
         if let Some(partial) = buildPartialPaths4MVIndexWithPath(ds, &path, &access, kind)? {
-            ds.source.paths.push(merge_path(
-                partial,
-                remaining,
-                kind == MULTI_VALUES_AND_MV_TP,
-            ));
+            let mut index_merge_path =
+                merge_path(partial, remaining, kind == MULTI_VALUES_AND_MV_TP);
+            if mvIndexRangeCoversJSONPredicates(
+                index,
+                &index_merge_path.partial_index_paths,
+                &access,
+            ) {
+                index_merge_path.index_merge_mv_covered_conditions =
+                    collectMVCoveredJSONConds(&access);
+            }
+            ds.source.paths.push(index_merge_path);
         }
     }
     Ok(())
+}
+
+/// Reports whether every MV JSON predicate is enforced exactly by every partial range.
+///
+/// The compact Rust planner records the MV element type on the JSON predicate's
+/// `return_type`. Floating-point array elements are intentionally conservative:
+/// their ranges cannot distinguish every JSON integer above 2^53. The array
+/// column position is recovered from the predicate column and the index column
+/// order, matching the column-by-column check in Go.
+pub fn mvIndexRangeCoversJSONPredicates(
+    index: &IndexInfo,
+    partial_paths: &[AccessPath],
+    access_filters: &[Expression],
+) -> bool {
+    access_filters
+        .iter()
+        .filter(|filter| is_mv_json_predicate(filter))
+        .all(|filter| {
+            if filter
+                .return_type
+                .as_ref()
+                .is_some_and(|field_type| field_type.code == TypeCode::Float)
+            {
+                return false;
+            }
+            let Some(column_index) = filter.column.and_then(|column| {
+                index
+                    .columns
+                    .iter()
+                    .position(|candidate| *candidate == column)
+            }) else {
+                return false;
+            };
+            partial_paths
+                .iter()
+                .all(|partial_path| rangesRestrictColumnToPoint(&partial_path.ranges, column_index))
+        })
+}
+
+/// Reports whether every range fixes `column_index` to one included value.
+pub fn rangesRestrictColumnToPoint(ranges: &[Range], column_index: usize) -> bool {
+    !ranges.is_empty()
+        && ranges.iter().all(|range| {
+            range.low.len() == range.high.len()
+                && range.low.len() > column_index
+                && range.low[column_index] == range.high[column_index]
+                && !range.low_exclusive
+                && !range.high_exclusive
+        })
+}
+
+/// Returns only MEMBER OF / JSON_CONTAINS / JSON_OVERLAPS access predicates.
+pub fn collectMVCoveredJSONConds(access_filters: &[Expression]) -> Vec<Expression> {
+    access_filters
+        .iter()
+        .filter(|filter| is_mv_json_predicate(filter))
+        .cloned()
+        .collect()
+}
+
+fn is_mv_json_predicate(filter: &Expression) -> bool {
+    let name = filter.name.to_ascii_lowercase();
+    name.starts_with("member-of:")
+        || name.starts_with("json-contains:")
+        || name.starts_with("json-overlaps:")
 }
 
 /// 用单个值表达式与过滤构造一条 MV 索引局部路径。

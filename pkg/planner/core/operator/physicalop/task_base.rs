@@ -719,6 +719,8 @@ pub struct IndexJoinInfo {
 pub struct RootTask {
     pub plan: Option<PhysicalPlanNode>,
     pub index_join_info: Option<IndexJoinInfo>,
+    /// JSON predicates enforced exactly by the bottom MV IndexMergeReader.
+    pub index_merge_mv_covered_conditions: Vec<PhysicalExpr>,
     pub warnings: SimpleWarnings,
 }
 impl RootTask {
@@ -834,6 +836,7 @@ impl MppTask {
         RootTask {
             plan: Some(root),
             index_join_info: None,
+            index_merge_mv_covered_conditions: Vec::new(),
             warnings: self.warnings.clone(),
         }
     }
@@ -858,6 +861,8 @@ pub struct CopTask {
     pub root_condition_selectivity: Option<f64>,
     pub partition_info: Option<String>,
     pub index_join_info: Option<IndexJoinInfo>,
+    /// Exact MV IndexMerge predicates propagated to the resulting RootTask.
+    pub index_merge_mv_covered_conditions: Vec<PhysicalExpr>,
     pub warnings: SimpleWarnings,
 }
 impl CopTask {
@@ -963,6 +968,7 @@ impl CopTask {
         RootTask {
             plan: Some(plan),
             index_join_info: task.index_join_info.clone(),
+            index_merge_mv_covered_conditions: task.index_merge_mv_covered_conditions.clone(),
             warnings: task.warnings.clone(),
         }
     }

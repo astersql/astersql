@@ -269,6 +269,32 @@ fn test_write_multi_valued_index() {
     );
     testkit.MustExec("delete from t1", Vec::new());
     assert_index_keys(&scan_multi_valued_index!(domain, table, table.ID), &[]);
+
+    // DOUBLE ARRAY ranges are built from f64 and cannot distinguish every JSON
+    // integer above 2^53, so the JSON predicate must still be rechecked.
+    testkit.MustExec("drop table t1", Vec::new());
+    testkit.MustExec(
+        "create table t1(pk int primary key, a json, index idx((cast(a->'$' as double array))))",
+        Vec::new(),
+    );
+    testkit.MustExec(
+        "insert into t1 values (1, '[9007199254740993]'), (2, '[9007199254740992]'), (3, '[42]')",
+        Vec::new(),
+    );
+    testkit.MustExec("analyze table t1", Vec::new());
+    testkit
+        .MustQuery(
+            "select pk from t1 ignore index(idx) where json_overlaps(a->'$', '[9007199254740993]')",
+            Vec::new(),
+        )
+        .Check(Rows(&["1"]));
+    testkit
+        .MustQuery(
+            "select pk from t1 use index(idx) where json_overlaps(a->'$', '[9007199254740993]')",
+            Vec::new(),
+        )
+        .Check(Rows(&["1"]));
+    testkit.MustExec("drop table t1", Vec::new());
 }
 
 // 分区索引以分区物理 ID 隔离，分别扫描 p0、p1 可验证路由结果和删除后的清理。

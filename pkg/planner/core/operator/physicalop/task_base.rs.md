@@ -19,9 +19,9 @@
 - `WarningLevel::{Warning, Note}` 与 `SqlWarning { level, message }`：把 Go 的 `context.SQLWarn` 简化为枚举和字符串消息。
 - `SimpleWarnings`：私有 `warnings: Vec<SqlWarning>`；`warning_count` 查询数量，`append_warning`/`append_note` 经过私有 `append` 执行 `u16::MAX` 上限，`copy_from` 合并多个源，`get_warnings` 返回克隆副本。
 - `IndexJoinInfo { range_columns, correlated_columns }`：仅保存两组 `i64` 标识，没有 Go `IndexJoinInfo` 的完整表达式/范围对象。
-- `RootTask { plan, index_join_info, warnings }`：`invalid` 以 `plan.is_none()` 判无效；`count` 从 `Stats.row_count` 取值；`convert_to_root_task` 克隆自身。
+- `RootTask { plan, index_join_info, index_merge_mv_covered_conditions, warnings }`：`invalid` 以 `plan.is_none()` 判无效；`count` 从 `Stats.row_count` 取值；`convert_to_root_task` 克隆自身，也保留精确 MV range 已覆盖的 JSON 条件。
 - `MppTask { plan, partition_type, hash_columns, root_conditions, table_column_histograms, warnings }`：`new` 要求一个有效计划并合并警告；`convert_to_root_task` 构造跨层 reader 链。
-- `CopTask { table_plan, index_plan, index_plan_finished, keep_order, need_extra_projection, root_conditions, root_condition_selectivity, partition_info, index_join_info, warnings }`：`finish_index_plan` 完成 index 阶段并同步统计；`convert_to_root_task` 选择 reader 形态并挂接补偿算子。
+- `CopTask { table_plan, index_plan, index_plan_finished, keep_order, need_extra_projection, root_conditions, root_condition_selectivity, partition_info, index_join_info, index_merge_mv_covered_conditions, warnings }`：`finish_index_plan` 完成 index 阶段并同步统计；`convert_to_root_task` 选择 reader 形态并挂接补偿算子，同时把精确覆盖条件传到 Root。
 
 所有结构都派生 `Clone`；`RootTask`、`CopTask` 还派生 `Default`，默认值即无计划的无效任务。`MppTask` 不提供 `Default`，构造入口是 `MppTask::new`。
 
@@ -31,7 +31,7 @@
 
 `MppTask::convert_to_root_task` 的步骤是：若 `plan` 为空则返回默认无效 `RootTask`；否则克隆原计划及 schema/stats；依次新建 Single 分区的 `ExchangeSender`、`ExchangeReceiver` 和名为 `TableReader` 的 `PhysicalKind::Other`；若 `root_conditions` 非空，再新增 `Selection`，把行数固定乘以 `0.8`；最后克隆警告进入 `RootTask`。节点 ID 逐层以子节点 ID 加一生成。
 
-`CopTask::convert_to_root_task` 先拒绝 index/table 都为空的任务，然后克隆 `self`，保证调用者不被改变；克隆体调用 `finish_index_plan`。reader 类型按计划组合决定：两侧都有计划时依据 `partition_info` 选择普通或分区 IndexLookUp；仅 index 时选 IndexReader；仅 table 时选 TableReader。reader 的孩子顺序是 index 在前、table 在后，schema/stats 取最后一个孩子；Root 属性被写入 `required_properties`。随后按需加与当前 schema 等长的列投影，再按 `root_condition_selectivity` 加 Selection；最后把 `index_join_info` 和警告克隆到 Root。
+`CopTask::convert_to_root_task` 先拒绝 index/table 都为空的任务，然后克隆 `self`，保证调用者不被改变；克隆体调用 `finish_index_plan`。reader 类型按计划组合决定：两侧都有计划时依据 `partition_info` 选择普通或分区 IndexLookUp；仅 index 时选 IndexReader；仅 table 时选 TableReader。reader 的孩子顺序是 index 在前、table 在后，schema/stats 取最后一个孩子；Root 属性被写入 `required_properties`。随后按需加与当前 schema 等长的列投影，再按 `root_condition_selectivity` 加 Selection；最后把 `index_join_info`、`index_merge_mv_covered_conditions` 和警告克隆到 Root。
 
 ## 数据与状态
 
@@ -69,7 +69,7 @@ RustCodeGraph 对文件给出的直接使用文件为 `base_physical_plan.rs`、
 
 - Go 的任务实现 `base.Task` 并使用动态 `base.PhysicalPlan`；本文件使用 `PhysicalPlanNode` 值树且没有实现该 trait。
 - Go MPP 转换展开虚拟列、收集分区信息、校验原计划必须是 TableScan/Selection、用 `cardinality.Selectivity` 估算并在失败时记录日志；Rust 固定包装简化节点并以 `0.8` 缩放。
-- Go Cop 支持 Index Merge、MV Index、公共句柄、额外 handle 列、原始 schema、直方图、期望行数、部分有序匹配、真实分区信息和聚合下推投影例外；Rust `CopTask` 没有这些字段或分支。
+- Go Cop 支持完整的 Index Merge、MV Index、公共句柄、额外 handle 列、原始 schema、直方图、期望行数、部分有序匹配、真实分区信息和聚合下推投影例外；Rust `CopTask` 目前只新增了来源 `2f3a0667362e7b64ad62b1fa1e564682bc0006b9` 所需的精确 MV 覆盖条件传播，仍没有其余完整分支。
 - Go 警告保存 `error` 与 SQLWarn 指针，最终返回值副本；Rust 保存字符串并对整个 `SqlWarning` 克隆。
 - Go 的 reader 类型是具体物理算子；Rust 主要以 `PhysicalKind::Other(String)` 标记 reader 名称。
 

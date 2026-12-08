@@ -11,6 +11,7 @@
 - 定义执行位置与计划载体：`StoreType`、`TaskType`、`PlanKind`、`PlanNode`、`Task` 以及表达式、字段类型、统计信息和警告等辅助结构。
 - 维护任务当前计划槽。`Task::plan`、`take_plan`、`into_root` 与 `attachPlan2Task` 统一处理 Root/MPP 的单一计划，以及 Cop 在 `index_finished` 前后的 `index_plan`/`table_plan` 选择。
 - 按物理算子分发附着。`attach2Task` 根据 `PlanKind` 调用 UnionScan、Join、Limit、TopN、Projection、聚合、Window、CTE、Sequence 等专用路径。
+- `attach2Task4PhysicalSelection` 仅在底层可经 Projection/Selection 到达 IndexMergeReader 时删除其精确 MV ranges 已覆盖的 JSON 条件；遇到 UnionScan 或其他可能改变行集合的算子时保留复查。
 - 保留关键优化语义：UnionScan 与 Projection/Selection 的重排、Cop/MPP/Root 落点转换、Limit/TopN 下推、MPP Join 分区键类型协商、重函数排序键物化、统计和网络代价辅助估算。
 - 用 `Task::Invalid` 将缺子任务、错误任务类型等结构性失败显式带回调用方，避免这些路径因索引越界而 panic。
 
@@ -23,6 +24,7 @@
 - `PlanFlags` 汇集保序、分页、MPP 强制、临时表、分区、缓存、细粒度 shuffle、部分有序等布尔状态；`PlanNode` 另保存 schema、表达式、排序/分组项、连接参数、并发度、offset/count、存储类型、标签和代价。
 - `Task::{Root, Cop, Mpp, Invalid}` 是核心状态机。Root 还保存 `index_join`，Cop 区分索引计划与表计划，MPP 保存 `partition_keys`；三种有效任务都拥有 `TaskWarnings`。
 - `attachPlan2Task` 是一元节点的公共附着原语；`root_binary` 是二元算子的内部公共原语；`attach2Task` 是公开分发入口。
+- `mvIndexCoveredConditionLabel` 以小写函数名和列下标编码轻量表达式身份；`removeMVIndexCoveredConds` 沿只读计划链核对 IndexMergeReader 的保留 label，并返回仍需执行的条件。
 - `needConvert`、`decimal_bucket`、`negotiateCommonType` 为 MPP 分区键类型对齐服务；`convertPartitionKeysIfNeed4PhysicalHashJoin` 在发生转换时关闭相关子计划的 `fine_grained_shuffle`。
 - `HeavyFunctionNameMap`、`ContainHeavyFunction`、`getPushedDownTopN`、`tryReturnDistanceFromIndex` 识别向量距离/全文匹配等重函数，并在 Local TopN 前插入 Projection 只计算一次。
 - `extractRows`、`calcPagingCost`、`getAvgRowSize`、`collectRowSizeFromMPPPlan`、`accumulateNetSeekCost4MPP` 提供简化统计和代价辅助值。
@@ -37,6 +39,8 @@
 6. Limit 对 Cop 下推一个 `offset = 0、count = offset + count` 的局部节点，对 MPP 原位附着，其余提升到 Root。`sinkIntoIndexLookUp` 和 `sinkIntoIndexMerge` 可把同样的局部 Limit 写入 Cop 计划槽。
 7. TopN 先以 `canPushDownToTiKV`/`canPushDownToTiFlash` 检查任务落点、表达式 protobuf 可转换性与虚拟列。可下推时创建 Local TopN，并在 Root 保留 Global TopN；`getPushedDownTopN` 的更细路径还会在有 offset 或重函数时保留 Global，并由 `tryReturnDistanceFromIndex` 插入 Projection、把重函数排序项改写成列引用。
 8. UnionAll 在所有子任务均为 MPP 时保持 MPP，否则把所有分支提升到 Root；两条路径都汇总警告。HashAgg 只在 MPP 输入时保持 MPP；CTEStorage 强制 Root；Window 的专用 MPP 入口要求 MPP 并开启细粒度 shuffle。
+
+Selection 的 MV IndexMerge 特例在普通附着前执行：空余条件直接返回原 Task；部分条件被覆盖时构造新的条件列表再附着；底层计划若为 Projection/Selection 可继续下探，若为 UnionScan、Join 或任意其他节点则不删除任何条件。这保留了事务内未提交行绕过索引时的复查语义。
 
 ## 数据与状态
 
@@ -79,6 +83,8 @@ MPP 在这里是计划的执行形态，不表示本模块直接启动并行工�
 Rust 并非逐对象完整复刻。Go 使用 `base.PhysicalPlan`、`base.Task` 和 `physicalop` 的具体类型，带 session context、直方图、fix control、failpoint、索引路径、schema/column ID、partition property 及更完整代价公式；Rust 本文件用 `PlanNode`、字符串表达式名、标签和简化统计替代。若 Go 后续分支、hint、warning 或 schema 修复在 Rust 中没有对应字段，应记录为移植差异，不能通过删除 Go 分支或弱化断言来“对齐”。
 
 测试对应关系：Go `task_test.go::TestPhysicalUnionScanAttach2Task` 验证重排不破坏原计划；Rust `task_test.rs` 进一步验证三种形状、缺 child 返回 Invalid、warnings/index_join 保留以及类型转换边界。
+
+来源 `2f3a0667362e7b64ad62b1fa1e564682bc0006b9` 的 Selection 优化通过 `find_best_task_test.rs::test_convert_to_index_merge_scan_commit_2f3a066` 覆盖：精确条件全部删除、未覆盖条件保留、Projection 可穿透、UnionScan 不可穿透。Go 在 `RootTask` 保存表达式切片，本地简化模型把同一身份存在 IndexMergeReader label 中。
 
 ## 扩展指南
 

@@ -79,6 +79,18 @@ pub struct Expression {
     pub return_type: Option<FieldType>,
 }
 
+const MV_INDEX_COVERED_CONDITION_LABEL_PREFIX: &str = "mv-index-covered:";
+
+/// Stable identity used by the compact planner to carry an exactly covered MV
+/// JSON predicate through an IndexMergeReader without exposing it as a filter.
+pub(crate) fn mvIndexCoveredConditionLabel(expression: &Expression) -> String {
+    format!(
+        "{MV_INDEX_COVERED_CONDITION_LABEL_PREFIX}{}:{:?}",
+        expression.name.to_ascii_lowercase(),
+        expression.column
+    )
+}
+
 /// 统计信息摘要：行数与平均行大小，供代价估算。
 #[derive(Clone, Debug, Default)]
 pub struct StatsInfo {
@@ -1117,6 +1129,11 @@ pub fn attach2Task4PhysicalSelection(mut plan: PlanNode, mut tasks: Vec<Task>) -
     tasks
         .pop()
         .map(|task| {
+            let conditions = removeMVIndexCoveredConds(&plan.conditions, &task);
+            if conditions.is_empty() {
+                return task;
+            }
+            plan.conditions = conditions;
             attachPlan2Task(
                 {
                     plan.kind = PlanKind::Selection;
@@ -1126,6 +1143,37 @@ pub fn attach2Task4PhysicalSelection(mut plan: PlanNode, mut tasks: Vec<Task>) -
             )
         })
         .unwrap_or_else(|| Task::invalid("selection requires one child"))
+}
+
+/// Removes predicates already enforced exactly by the underlying MV
+/// IndexMergeReader. Projection and Selection are row-preserving and may be
+/// crossed; UnionScan and every other operator keep the recheck.
+pub fn removeMVIndexCoveredConds(conditions: &[Expression], task: &Task) -> Vec<Expression> {
+    let Some(mut plan) = task.plan() else {
+        return conditions.to_vec();
+    };
+    loop {
+        if plan.kind == PlanKind::IndexMergeReader {
+            break;
+        }
+        if matches!(plan.kind, PlanKind::Projection | PlanKind::Selection) {
+            let Some(child) = plan.children.first() else {
+                return conditions.to_vec();
+            };
+            plan = child;
+            continue;
+        }
+        return conditions.to_vec();
+    }
+    conditions
+        .iter()
+        .filter(|condition| {
+            !plan
+                .labels
+                .contains_key(&mvIndexCoveredConditionLabel(condition))
+        })
+        .cloned()
+        .collect()
 }
 /// StreamAgg（流式聚合）附着。
 pub fn attach2Task4PhysicalStreamAgg(mut plan: PlanNode, mut tasks: Vec<Task>) -> Task {
