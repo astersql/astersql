@@ -70,6 +70,10 @@ pub trait QueueSource: Send + Sync + 'static {
     fn recreate_job(&self, _table_id: i64) -> Result<Option<Box<dyn AnalysisJob>>, String> {
         Ok(None)
     }
+    /// Whether the current table metadata identifies an internal materialized-view log.
+    fn is_materialized_view_log(&self, _table_id: i64) -> Result<bool, String> {
+        Ok(false)
+    }
     /// 刷新指定作业的 Indicators（尤其是 LastAnalysisDuration）。
     fn refreshed_indicators(&self, _table_id: i64) -> Result<Option<Indicators>, String> {
         Ok(None)
@@ -82,6 +86,7 @@ pub struct AnalysisScanTable {
     /// None means the schema no longer exists in the current InfoSchema.
     pub schema_name: Option<String>,
     pub is_view: bool,
+    pub is_materialized_view_log: bool,
     /// None is non-partitioned; Some(empty) is still a partitioned table.
     pub partitions: Option<Vec<PartitionDefinition>>,
 }
@@ -101,6 +106,9 @@ pub trait AnalysisTableSource: PartitionStatsProvider + Send + Sync + 'static {
         &self,
         visit: &mut dyn FnMut(AnalysisScanTable) -> Result<(), String>,
     ) -> Result<(), String>;
+    fn is_materialized_view_log(&self, _table_id: i64) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Streaming adapter for the existing queue and analysis job factory. Runtime
@@ -135,7 +143,10 @@ impl<S: AnalysisTableSource> QueueSource for TableScanQueueSource<S> {
                 return Ok(());
             }
             table_count += 1;
-            if parameters.locked_tables.contains(&table.info.id) || table.is_view {
+            if parameters.locked_tables.contains(&table.info.id)
+                || table.is_view
+                || table.is_materialized_view_log
+            {
                 return Ok(());
             }
             let Some(definitions) = table.partitions else {
@@ -182,6 +193,10 @@ impl<S: AnalysisTableSource> QueueSource for TableScanQueueSource<S> {
             ])
             .info("Fetched all tables");
         Ok(())
+    }
+
+    fn is_materialized_view_log(&self, table_id: i64) -> Result<bool, String> {
+        self.0.is_materialized_view_log(table_id)
     }
 }
 
@@ -412,6 +427,9 @@ impl AnalysisPriorityQueue {
     /// 若 job 为 Some 则 Push，否则无操作。
     pub fn TryCreateJob(&self, job: Option<Box<dyn AnalysisJob>>) -> Result<(), String> {
         if let Some(job) = job {
+            if self.source.is_materialized_view_log(job.GetTableID())? {
+                return Ok(());
+            }
             self.Push(job)?;
         }
         Ok(())
@@ -419,6 +437,9 @@ impl AnalysisPriorityQueue {
 
     /// 更新已有作业（实质为 Push/AddOrUpdate）。
     pub fn TryUpdateJob(&self, job: Box<dyn AnalysisJob>) -> Result<(), String> {
+        if self.source.is_materialized_view_log(job.GetTableID())? {
+            return Ok(());
+        }
         self.Push(job)
     }
 
@@ -437,7 +458,9 @@ impl AnalysisPriorityQueue {
         let mut state = self.lock_state();
         Self::require_initialized(&state)?;
         for job in jobs {
-            if !state.running_jobs.contains(&job.GetTableID()) {
+            if !state.running_jobs.contains(&job.GetTableID())
+                && !self.source.is_materialized_view_log(job.GetTableID())?
+            {
                 Self::push_locked(&self.state, &self.calculator, &mut state, job)?;
             }
         }
@@ -455,6 +478,9 @@ impl AnalysisPriorityQueue {
             // Go consumes the retry marker before attempting recreation. A missing table or
             // recreation failure is not retained forever; future DML/DDL changes may enqueue it.
             self.lock_state().must_retry_jobs.remove(&table_id);
+            if self.source.is_materialized_view_log(table_id)? {
+                continue;
+            }
             if let Some(job) = self.source.recreate_job(table_id)? {
                 let mut state = self.lock_state();
                 if !state.running_jobs.contains(&table_id) {
@@ -556,6 +582,9 @@ impl AnalysisPriorityQueue {
     /// 删除后按数据源重建并 Push。
     pub fn RecreateAndPushJob(&self, table_id: i64) -> Result<(), String> {
         self.DeleteByTableID(table_id)?;
+        if self.source.is_materialized_view_log(table_id)? {
+            return Ok(());
+        }
         if let Some(job) = self.source.recreate_job(table_id)? {
             self.Push(job)?;
         }

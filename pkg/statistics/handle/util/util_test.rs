@@ -225,6 +225,10 @@ impl SessionContext for FakeSessionContext {
         Ok(())
     }
 
+    fn system_variable(&self, name: &str) -> Option<String> {
+        self.system_variables.lock().unwrap().get(name).cloned()
+    }
+
     fn location(&self) -> String {
         self.location.lock().unwrap().clone()
     }
@@ -407,7 +411,7 @@ fn test_update_sctx_vars_filters_analyze_skip_column_types() {
     });
     let context = FakeSessionContext::new(global_vars);
 
-    update_sctx_vars_for_stats(&context).expect("global variables must update");
+    let _restore = update_sctx_vars_for_stats(&context).expect("global variables must update");
 
     assert_eq!(
         vec!["json", "text", "mediumblob"],
@@ -533,5 +537,99 @@ fn stats_refresh_ignores_deprecated_merge_concurrency() {
         values: Mutex::new(values),
     });
     let context = FakeSessionContext::new(global_vars);
-    update_sctx_vars_for_stats(&context).expect("refresh must not read the obsolete concurrency");
+    let _restore = update_sctx_vars_for_stats(&context)
+        .expect("refresh must not read the obsolete concurrency");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCallWithSCtxRestoresStatsSessionVars() {
+    let global_vars = Arc::new(FakeGlobalVars {
+        values: Mutex::new(HashMap::from([
+            (TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS, "1".to_owned()),
+            (TIDB_ANALYZE_PARTITION_CONCURRENCY, "3".to_owned()),
+            (TIDB_ANALYZE_VERSION, "1".to_owned()),
+            (TIDB_ANALYZE_STORE_BATCH_SIZE, "9".to_owned()),
+            (TIDB_ENABLE_HISTORICAL_STATS, "1".to_owned()),
+            (TIDB_PARTITION_PRUNE_MODE, "static".to_owned()),
+            (TIDB_ENABLE_ANALYZE_SNAPSHOT, "1".to_owned()),
+            (TIDB_ANALYZE_SKIP_COLUMN_TYPES, "json,text".to_owned()),
+            (TIDB_SKIP_MISSING_PARTITION_STATS, "1".to_owned()),
+            (INNODB_LOCK_WAIT_TIMEOUT, "17".to_owned()),
+            (TIME_ZONE, "Asia/Shanghai".to_owned()),
+        ])),
+    });
+    let pool = FakeSessionPool {
+        context: FakeSessionContext::new(Arc::clone(&global_vars)),
+        released: Arc::new(AtomicBool::new(false)),
+    };
+
+    let original = update_sctx_vars_for_stats(&pool.context).unwrap();
+    std::mem::forget(original);
+    *global_vars.values.lock().unwrap() = default_global_vars("UTC");
+
+    call_with_sctx(
+        &pool,
+        |context| {
+            let variables = context.session_variables();
+            assert!(!variables.enable_async_merge_global_stats());
+            assert_eq!(0, variables.analyze_partition_concurrency());
+            assert_eq!(0, variables.analyze_version());
+            assert_eq!(4, variables.analyze_store_batch_size());
+            assert_eq!("UTC", variables.time_zone());
+            Err(StatsError::Sql(
+                "stop after observing temporary values".to_owned(),
+            ))
+        },
+        &[],
+    )
+    .expect_err("callback error should propagate");
+
+    let variables = pool.context.session_variables();
+    assert!(variables.enable_async_merge_global_stats());
+    assert_eq!(3, variables.analyze_partition_concurrency());
+    assert_eq!(1, variables.analyze_version());
+    assert_eq!(9, variables.analyze_store_batch_size());
+    assert!(variables.enable_historical_stats());
+    assert_eq!("static", variables.partition_prune_mode());
+    assert!(variables.enable_analyze_snapshot());
+    assert_eq!(vec!["json", "text"], variables.analyze_skip_column_types());
+    assert!(variables.skip_missing_partition_stats());
+    assert_eq!(17_000, variables.lock_wait_timeout_millis());
+    assert_eq!("Asia/Shanghai", variables.time_zone());
+    assert_eq!("Asia/Shanghai", variables.statement_time_zone());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestUpdateSCtxVarsForStatsRestore() {
+    let global_vars = Arc::new(FakeGlobalVars {
+        values: Mutex::new(default_global_vars("Asia/Shanghai")),
+    });
+    let context = FakeSessionContext::new(Arc::clone(&global_vars));
+    let original = update_sctx_vars_for_stats(&context).unwrap();
+    std::mem::forget(original);
+
+    {
+        let mut values = global_vars.values.lock().unwrap();
+        values.insert(TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS, "1".to_owned());
+        values.insert(TIDB_ANALYZE_PARTITION_CONCURRENCY, "8".to_owned());
+        values.insert(TIDB_ANALYZE_VERSION, "2".to_owned());
+        values.insert(TIDB_ANALYZE_STORE_BATCH_SIZE, "11".to_owned());
+        values.insert(TIDB_ENABLE_HISTORICAL_STATS, "1".to_owned());
+        values.insert(TIDB_PARTITION_PRUNE_MODE, "dynamic".to_owned());
+        values.remove(TIDB_ENABLE_ANALYZE_SNAPSHOT);
+    }
+
+    assert!(update_sctx_vars_for_stats(&context).is_err());
+    let variables = context.session_variables();
+    assert!(!variables.enable_async_merge_global_stats());
+    assert_eq!(0, variables.analyze_partition_concurrency());
+    assert_eq!(0, variables.analyze_version());
+    assert_eq!(4, variables.analyze_store_batch_size());
+    assert!(!variables.enable_historical_stats());
+    assert_eq!("static", variables.partition_prune_mode());
+    assert!(!variables.enable_analyze_snapshot());
+    assert_eq!("Asia/Shanghai", variables.time_zone());
+    assert_eq!("Asia/Shanghai", variables.statement_time_zone());
 }

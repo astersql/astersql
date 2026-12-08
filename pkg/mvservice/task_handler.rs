@@ -34,6 +34,14 @@ pub struct MLogAccumulationTask {
     pub alert_rows: u64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct MLogAnalyzeTask {
+    pub schema_name: String,
+    pub log_name: String,
+    pub reason: String,
+    pub ratio: f64,
+}
+
 /// All persistence operations needed by the in-memory MV scheduler.
 pub trait MVTaskHandler: Send + Sync {
     fn refresh_mv(
@@ -118,6 +126,23 @@ pub trait MVTaskHandler: Send + Sync {
             return Ok(BTreeMap::new());
         }
         Err("MV log accumulation counts are not registered".to_owned())
+    }
+
+    fn load_all_tidb_mv_log_analyze_tasks(
+        &self,
+        _ctx: &Cancellation,
+        _session_pool: &dyn SessionPool,
+    ) -> Result<BTreeMap<i64, MLogAnalyzeTask>, String> {
+        Ok(BTreeMap::new())
+    }
+
+    fn analyze_mv_log(
+        &self,
+        _ctx: &Cancellation,
+        _session_pool: &dyn SessionPool,
+        _mlog_id: i64,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     fn current_tso(

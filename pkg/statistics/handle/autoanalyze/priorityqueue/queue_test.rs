@@ -1090,6 +1090,7 @@ fn port_da76b94491_rebuild_consumes_stream_without_batch_collection() {
 struct PortDa76Source {
     metadata: astersql_meta::Mutator,
     locked: std::sync::Mutex<std::collections::HashSet<i64>>,
+    materialized_view_logs: std::sync::Mutex<std::collections::HashSet<i64>>,
     static_prune: bool,
     failure: std::sync::Mutex<Option<&'static str>>,
     reads: std::sync::Mutex<Vec<i64>>,
@@ -1146,6 +1147,11 @@ impl crate::AnalysisTableSource for std::sync::Arc<PortDa76Source> {
                         _ => Some("test".into()),
                     },
                     is_view: id == 7,
+                    is_materialized_view_log: self
+                        .materialized_view_logs
+                        .lock()
+                        .unwrap()
+                        .contains(&id),
                     partitions: (id == 3 || id == 8).then(|| {
                         vec![
                             crate::PartitionDefinition {
@@ -1170,6 +1176,14 @@ impl crate::AnalysisTableSource for std::sync::Arc<PortDa76Source> {
                 Ok(())
             })
             .map_err(|error| error.to_string())
+    }
+
+    fn is_materialized_view_log(&self, table_id: i64) -> Result<bool, String> {
+        Ok(self
+            .materialized_view_logs
+            .lock()
+            .unwrap()
+            .contains(&table_id))
     }
 }
 fn port_da76_source(static_prune: bool) -> std::sync::Arc<PortDa76Source> {
@@ -1196,10 +1210,23 @@ fn port_da76_source(static_prune: bool) -> std::sync::Arc<PortDa76Source> {
     std::sync::Arc::new(PortDa76Source {
         metadata,
         locked: std::sync::Mutex::new([1, 3, 80, 81].into_iter().collect()),
+        materialized_view_logs: std::sync::Mutex::new(std::collections::HashSet::new()),
         static_prune,
         failure: std::sync::Mutex::new(None),
         reads: std::sync::Mutex::new(Vec::new()),
     })
+}
+
+#[test]
+fn TestAnalysisPriorityQueueSkipsMaterializedViewLog() {
+    let source = port_da76_source(false);
+    source.locked.lock().unwrap().remove(&1);
+    source.materialized_view_logs.lock().unwrap().insert(2);
+    let queue =
+        crate::NewAnalysisPriorityQueue(std::sync::Arc::new(crate::TableScanQueueSource(source)));
+    queue.Initialize().unwrap();
+    assert_eq!(port_da76_ids(&queue), [1]);
+    queue.Close();
 }
 fn port_da76_ids(queue: &crate::AnalysisPriorityQueue) -> Vec<i64> {
     let mut ids = queue

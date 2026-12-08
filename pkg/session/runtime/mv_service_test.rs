@@ -52,6 +52,141 @@ fn eventually<T: core::fmt::Debug + PartialEq>(mut observe: impl FnMut() -> T, e
 }
 
 #[test]
+fn TestNeedAnalyzeMLog() {
+    let base = astersql_statistics_handle::TableStats {
+        realtime_count: astersql_statistics::EffectiveAutoAnalyzeMinCnt(),
+        initialized: true,
+        ..Default::default()
+    };
+    assert_eq!(need_analyze_mlog(None, 0.5), (false, String::new()));
+    assert_eq!(
+        need_analyze_mlog(
+            Some(&astersql_statistics_handle::TableStats {
+                pseudo: true,
+                ..base.clone()
+            }),
+            0.5,
+        ),
+        (false, String::new())
+    );
+    assert_eq!(
+        need_analyze_mlog(
+            Some(&astersql_statistics_handle::TableStats {
+                realtime_count: base.realtime_count - 1,
+                ..base.clone()
+            }),
+            0.5,
+        ),
+        (false, String::new())
+    );
+    assert_eq!(
+        need_analyze_mlog(Some(&base), 0.5),
+        (true, "mlog unanalyzed".to_owned())
+    );
+    let analyzed = astersql_statistics_handle::TableStats {
+        last_analyze_version: 1,
+        analyze_count: 1_000,
+        modify_count: 500,
+        realtime_count: 1_500,
+        initialized: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        need_analyze_mlog(Some(&analyzed), 0.5),
+        (false, String::new())
+    );
+    assert_eq!(
+        need_analyze_mlog(
+            Some(&astersql_statistics_handle::TableStats {
+                modify_count: 501,
+                ..analyzed.clone()
+            }),
+            0.5,
+        ),
+        (true, "too many mlog modifications(501/1000>0.5)".to_owned())
+    );
+    assert_eq!(
+        need_analyze_mlog(
+            Some(&astersql_statistics_handle::TableStats {
+                modify_count: 1_000,
+                ..analyzed
+            }),
+            0.0,
+        ),
+        (false, String::new())
+    );
+}
+
+#[test]
+fn TestServerHelperMLogAnalyzeControls() {
+    let (fixture, _) = create_fixture();
+    let helper = SqlMaintenance::new(&fixture.domain);
+    let canceled = Cancellation::default();
+    canceled.cancel();
+    assert!(
+        helper
+            .load_all_tidb_mv_log_analyze_tasks(&canceled, helper.as_ref())
+            .unwrap()
+            .is_empty()
+    );
+
+    fixture.domain.close();
+    assert!(
+        helper
+            .load_all_tidb_mv_log_analyze_tasks(&Cancellation::default(), helper.as_ref(),)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn TestServerHelperAnalyzeMVLogExecutesEligibleLog() {
+    let (fixture, session) = create_fixture();
+    let values = (3..=1_003)
+        .map(|id| format!("({id},{id},{id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    query(
+        &session,
+        &format!("INSERT INTO src_runtime VALUES {values}"),
+    );
+    fixture.domain.flush_stats().unwrap();
+    fixture.domain.update_stats().unwrap();
+
+    let log = fixture
+        .domain
+        .table_by_name("test", "$mlog$src_runtime")
+        .unwrap();
+    let helper = SqlMaintenance::new(&fixture.domain);
+    let cancel = Cancellation::default();
+    let tasks = helper
+        .load_all_tidb_mv_log_analyze_tasks(&cancel, helper.as_ref())
+        .unwrap();
+    assert_eq!(tasks.keys().copied().collect::<Vec<_>>(), [log.ID]);
+
+    helper
+        .analyze_mv_log(&cancel, helper.as_ref(), log.ID)
+        .unwrap();
+    fixture.domain.update_stats().unwrap();
+    let stats = fixture
+        .domain
+        .stats_handle()
+        .lock()
+        .unwrap()
+        .non_pseudo_physical_table_stats(log.ID)
+        .cloned()
+        .expect("analyzed MV log statistics");
+    assert!(stats.last_analyze_version > 0);
+    assert_eq!(stats.modify_count, 0);
+    assert!(
+        helper
+            .load_all_tidb_mv_log_analyze_tasks(&cancel, helper.as_ref())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn test_94c5102_materialized_view_service_automatic_maintenance() {
     let (fixture, session) = create_fixture();
     let domain = &fixture.domain;

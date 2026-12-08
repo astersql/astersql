@@ -134,6 +134,9 @@ impl TaskExecutor {
             self.changed.notify_all()
         }
     }
+    pub fn max_concurrency(&self) -> usize {
+        self.state.lock().unwrap().max
+    }
     pub fn set_timeout(&self, timeout: Duration) {
         let s = self.state.lock().unwrap();
         if s.lifecycle != 2 {
@@ -142,6 +145,9 @@ impl TaskExecutor {
     }
     pub fn set_backpressure_controller(&self, c: Option<Arc<dyn TaskBackpressureController>>) {
         *self.backpressure.write().unwrap() = c
+    }
+    pub fn has_backpressure_controller(&self) -> bool {
+        self.backpressure.read().unwrap().is_some()
     }
     pub fn submit(&self, name: impl Into<String>, task: Task) -> bool {
         let mut s = self.state.lock().unwrap();

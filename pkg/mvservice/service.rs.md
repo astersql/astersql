@@ -6,11 +6,11 @@
 
 ## 核心职责
 
-维护物化视图刷新和 MV 日志清理的待执行集合，按到期时间调度任务；刷新节点拓扑与元数据；处理成功、普通失败、手动取消和 panic；在停止时关闭两个执行器并报告最终指标。
+维护物化视图刷新和 MV 日志清理的待执行集合，按到期时间调度任务；每三分钟扫描并并发分析符合条件的 MV 日志；刷新节点拓扑与元数据；处理成功、普通失败、手动取消和 panic；在停止时关闭三个执行器并报告最终指标。
 
 ## 主要符号
 
-`MVService`、`Helper`、`MVMetricsReporter`、`MViewTask`、`MLogPurgeTask`、`MVServiceMetricsSnapshot`、`TaskExecutorMetricsSnapshot`。
+`MVService`、`Helper`、`MVMetricsReporter`、`MViewTask`、`MLogPurgeTask`、`MLogAnalyzeTask`、`MVServiceMetricsSnapshot`、`TaskExecutorMetricsSnapshot`。
 
 ## 执行流程
 
@@ -20,7 +20,9 @@
 
 ## 数据与状态
 
-维护快照包含刷新、清理两个执行器的独立快照与原合计，供 Prometheus 分组件记录状态和事件。
+维护快照包含刷新、清理、MV 日志分析三个执行器的独立快照与合计，供 Prometheus 分组件记录状态和事件。
+
+分析扫描以独立下一次时间和运行标记防止重叠；已提交 ID 集合覆盖排队及运行阶段，执行完成或提交拒绝时清除，避免同一日志并发 ANALYZE。
 
 两类队列各由互斥锁保护 `pending` 映射和按 `(时间, ID)` 排序的集合。到期任务先写入最大时间占位，避免完成前被重复选取；元数据刷新保留正在执行对象，删除已经失去归属或元数据已删除的对象。原子字段保存抓取时间、并发配置、脏标记、重试配置和运行指标。
 
@@ -47,6 +49,8 @@
 覆盖该提交 `service.go` 的刷新/清理队列、元数据抓取、拓扑归属、DDL 通知、执行结果、重试、指标和停止行为。Rust 使用纳秒 `Timestamp` 与 `BTreeSet` 实现 Go 的毫秒时间和可更新优先队列；后续 `94c510267e28f4a37f83adf0412fd5256479f3f1` 在 Domain 中接入调度器和生产 helper。
 
 维护时钟、告警分级、owner 规则和历史回收对应 `cf7274314825133a6e2411f4b13d76f10d482663`。SQL 由会话层的 `SqlMaintenance` 执行。
+
+来源 `e51a8506edf7cd4b7970c592fb40d26f55250dd1` 增加独立并发为 2 的日志分析执行器、三分钟候选扫描、哈希 owner 过滤、提交去重、失败计时和指标聚合。
 
 ## 扩展指南
 

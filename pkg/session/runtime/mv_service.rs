@@ -1,10 +1,13 @@
 // Copyright 2026 AsterSQL.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use astersql_domain::Domain;
+use astersql_domain::{
+    Domain,
+    domain::{ProcessInfo, SystemProcess},
+};
 use astersql_mvservice::{
     metrics_reporter::PrometheusReporter,
     server_maintainer::{
@@ -16,12 +19,18 @@ use astersql_mvservice::{
     },
     service_settings::DEFAULT_MV_HISTORY_GC_MAX_RECORDS,
     task_handler::{
-        ERR_MV_TASK_CANCELED_MANUALLY, MLogAccumulationTask, MVTaskHandler, SessionPool,
+        ERR_MV_TASK_CANCELED_MANUALLY, MLogAccumulationTask, MLogAnalyzeTask, MVTaskHandler,
+        SessionPool,
     },
     time_proxy::{Timestamp, unix, unix_milli},
 };
 
 use astersql_sessiontxn_staleread::{TSO_LOGICAL_BITS, extract_physical};
+use astersql_statistics_handle_autoanalyze_exec::{
+    CheckAutoAnalyzeWindow, TIDB_AUTO_ANALYZE_END_TIME, TIDB_AUTO_ANALYZE_START_TIME,
+};
+use astersql_statistics_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST;
+use astersql_util_sqlkiller::sqlkiller::{QueryInterrupted, SQLKiller};
 
 use super::{
     ConcreteSession, SessionError, SessionResult, ast, dispatch::quote_argument, mview_refresh,
@@ -30,6 +39,39 @@ use super::{
 const HISTORY_BATCH_SIZE: u64 = 10_000;
 const REFRESH_ALERT_BATCH_SIZE: usize = 128;
 const HISTORY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+
+fn need_analyze_mlog(
+    stats: Option<&astersql_statistics_handle::TableStats>,
+    ratio: f64,
+) -> (bool, String) {
+    let Some(stats) = stats else {
+        return (false, String::new());
+    };
+    if stats.pseudo || stats.realtime_count < astersql_statistics::EffectiveAutoAnalyzeMinCnt() {
+        return (false, String::new());
+    }
+    if stats.last_analyze_version == 0 {
+        return (true, "mlog unanalyzed".to_owned());
+    }
+    if ratio == 0.0 {
+        return (false, String::new());
+    }
+    let count = if stats.analyze_count > 0 {
+        stats.analyze_count
+    } else {
+        stats.realtime_count
+    };
+    if count <= 0 || stats.modify_count as f64 / count as f64 <= ratio {
+        return (false, String::new());
+    }
+    (
+        true,
+        format!(
+            "too many mlog modifications({}/{}>{ratio})",
+            stats.modify_count, count
+        ),
+    )
+}
 
 struct HistoryTable {
     table: &'static str,
@@ -227,6 +269,63 @@ pub(super) struct SqlMaintenance {
     reporter: PrometheusReporter,
 }
 
+struct AnalyzeSystemProcess {
+    id: u64,
+    sql: String,
+    killer: Arc<SQLKiller>,
+}
+
+impl SystemProcess for AnalyzeSystemProcess {
+    fn connection_id(&self) -> u64 {
+        self.id
+    }
+
+    fn process_info(&self) -> Option<ProcessInfo> {
+        Some(ProcessInfo {
+            id: self.id,
+            user: "auto_analyze".to_owned(),
+            database: String::new(),
+            command: "Query".to_owned(),
+            sql: self.sql.clone(),
+        })
+    }
+
+    fn kill(&self) {
+        self.killer.SendKillSignal(QueryInterrupted);
+    }
+}
+
+struct AnalyzeProcessGuard {
+    domain: Arc<Domain>,
+    id: u64,
+}
+
+impl AnalyzeProcessGuard {
+    fn new(domain: Arc<Domain>, session: &ConcreteSession, sql: &str) -> Result<Self, String> {
+        let id = domain.next_connection_id();
+        GLOBAL_AUTO_ANALYZE_PROCESS_LIST.track(id);
+        let process = Arc::new(AnalyzeSystemProcess {
+            id,
+            sql: sql.to_owned(),
+            killer: session.SQLKiller(),
+        });
+        if let Err(error) = domain.sys_processes().track(id, process) {
+            GLOBAL_AUTO_ANALYZE_PROCESS_LIST.untrack(id);
+            domain.release_connection_id(id);
+            return Err(error.to_string());
+        }
+        Ok(Self { domain, id })
+    }
+}
+
+impl Drop for AnalyzeProcessGuard {
+    fn drop(&mut self) {
+        GLOBAL_AUTO_ANALYZE_PROCESS_LIST.untrack(self.id);
+        self.domain.sys_processes().untrack(self.id);
+        self.domain.release_connection_id(self.id);
+    }
+}
+
 impl SqlMaintenance {
     pub(super) fn new(domain: &Arc<Domain>) -> Arc<Self> {
         Arc::new(Self {
@@ -240,6 +339,76 @@ impl SqlMaintenance {
             .upgrade()
             .filter(|domain| !domain.is_closed())
             .ok_or_else(|| "materialized view maintenance Domain is closed".to_owned())
+    }
+
+    fn mlog_analyze_stopped(&self, cancel: &Cancellation) -> bool {
+        cancel.is_canceled()
+            || !astersql_sessionctx_vardef::RunAutoAnalyze.Load()
+            || self
+                .domain
+                .upgrade()
+                .is_none_or(|domain| domain.is_closed())
+    }
+
+    fn can_analyze_mlog(&self, cancel: &Cancellation) -> bool {
+        if self.mlog_analyze_stopped(cancel) {
+            return false;
+        }
+        let Ok(domain) = self.domain() else {
+            return false;
+        };
+        let mut parameters = HashMap::new();
+        for name in [TIDB_AUTO_ANALYZE_START_TIME, TIDB_AUTO_ANALYZE_END_TIME] {
+            if let Some(value) = domain.global_system_variable(name) {
+                parameters.insert(name.to_owned(), value);
+            }
+        }
+        CheckAutoAnalyzeWindow(&parameters).2 && !self.mlog_analyze_stopped(cancel)
+    }
+
+    fn mlog_auto_analyze_ratio(&self) -> Result<f64, String> {
+        let domain = self.domain()?;
+        let value = domain
+            .global_system_variable(astersql_sessionctx_vardef::TiDBMLogAutoAnalyzeRatio)
+            .unwrap_or_else(|| astersql_sessionctx_vardef::DefMLogAutoAnalyzeRatio.to_string());
+        match value.parse::<f64>() {
+            Ok(value) if value.is_finite() => Ok(value.max(0.0)),
+            _ => {
+                super::BgLogger().log(
+                    super::LogLevel::Warn,
+                    "failed to parse mlog auto analyze ratio, using default",
+                    [super::LogField::String("value".into(), value)],
+                );
+                Ok(astersql_sessionctx_vardef::DefMLogAutoAnalyzeRatio)
+            }
+        }
+    }
+
+    fn resolve_mlog_identity(
+        session: &ConcreteSession,
+        id: i64,
+    ) -> SessionResult<Option<(String, String)>> {
+        let schema = session.domain().info_schema();
+        let Some(table) = schema.TableByID(id) else {
+            return Ok(None);
+        };
+        let model = table
+            .ModelMeta()
+            .map_err(|error| SessionError::new(error.to_string()))?;
+        if model.MaterializedViewLog.is_none() {
+            return Ok(None);
+        }
+        let Some(database) = astersql_infoschema::SchemaByTable(schema.as_ref(), table.Meta())
+        else {
+            return Ok(None);
+        };
+        if database.name.lower.is_empty() || table.Meta().name.lower.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            database.name.lower.clone(),
+            table.Meta().name.lower.clone(),
+        )))
     }
 
     fn with_session<T>(
@@ -759,6 +928,110 @@ impl MVTaskHandler for SqlMaintenance {
                 counts.insert(id, count);
             }
             Ok(counts)
+        })
+    }
+
+    fn load_all_tidb_mv_log_analyze_tasks(
+        &self,
+        ctx: &Cancellation,
+        _: &dyn SessionPool,
+    ) -> Result<BTreeMap<i64, MLogAnalyzeTask>, String> {
+        if !self.can_analyze_mlog(ctx) {
+            return Ok(BTreeMap::new());
+        }
+        let ratio = self.mlog_auto_analyze_ratio()?;
+        self.with_session(ctx, |session| {
+            if !self.can_analyze_mlog(ctx) {
+                return Ok(BTreeMap::new());
+            }
+            let locked =
+                mview_refresh::rows(session, "SELECT table_id FROM mysql.stats_table_locked")?
+                    .into_iter()
+                    .filter_map(|row| {
+                        row.first()
+                            .and_then(|id| optional_number::<i64>(id).ok())
+                            .flatten()
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+            let rows =
+                mview_refresh::rows(session, "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info")?;
+            let domain = session.domain();
+            let handle = domain.stats_handle();
+            let handle = handle
+                .lock()
+                .map_err(|error| SessionError::new(error.to_string()))?;
+            let mut tasks = BTreeMap::new();
+            for row in rows {
+                let [id] = row.as_slice() else {
+                    return Err(SessionError::new("invalid MV log metadata row"));
+                };
+                let Some(id) = optional_number::<i64>(id)?.filter(|id| *id > 0) else {
+                    continue;
+                };
+                if locked.contains(&id) {
+                    continue;
+                }
+                let Some((schema_name, log_name)) = Self::resolve_mlog_identity(session, id)?
+                else {
+                    continue;
+                };
+                let (needed, reason) =
+                    need_analyze_mlog(handle.non_pseudo_physical_table_stats(id), ratio);
+                if needed {
+                    tasks.insert(
+                        id,
+                        MLogAnalyzeTask {
+                            schema_name,
+                            log_name,
+                            reason,
+                            ratio,
+                        },
+                    );
+                }
+            }
+            Ok(tasks)
+        })
+    }
+
+    fn analyze_mv_log(
+        &self,
+        ctx: &Cancellation,
+        _: &dyn SessionPool,
+        id: i64,
+    ) -> Result<(), String> {
+        if self.mlog_analyze_stopped(ctx) {
+            return Ok(());
+        }
+        self.with_session(ctx, |session| {
+            let Some((schema_name, log_name)) = Self::resolve_mlog_identity(session, id)? else {
+                return Ok(());
+            };
+            let locked = mview_refresh::rows(
+                session,
+                &format!("SELECT table_id FROM mysql.stats_table_locked WHERE table_id={id}"),
+            )?;
+            if !locked.is_empty() {
+                return Ok(());
+            }
+            let ratio = self.mlog_auto_analyze_ratio().map_err(SessionError::new)?;
+            let domain = session.domain();
+            let stats = domain
+                .stats_handle()
+                .lock()
+                .map_err(|error| SessionError::new(error.to_string()))?
+                .non_pseudo_physical_table_stats(id)
+                .cloned();
+            if !need_analyze_mlog(stats.as_ref(), ratio).0 || !self.can_analyze_mlog(ctx) {
+                return Ok(());
+            }
+            let sql = format!(
+                "ANALYZE TABLE {}.{}",
+                mview_refresh::ident(&schema_name),
+                mview_refresh::ident(&log_name)
+            );
+            let _process = AnalyzeProcessGuard::new(domain.clone(), session, &sql)
+                .map_err(SessionError::new)?;
+            mview_refresh::sql(session, &sql)
         })
     }
 

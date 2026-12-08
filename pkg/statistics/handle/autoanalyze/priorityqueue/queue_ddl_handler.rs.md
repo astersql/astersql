@@ -20,7 +20,7 @@
 - `SchemaChangeEvent`：供本处理层使用的扁平事件。`table_id` 表示主表或新表，`old_table_id` 表示被替换的旧对象，`affected_table_ids` 携带其它受影响物理 ID，`added_index_analyzed` 表示新增索引是否已在 DDL 阶段完成分析。`Default` 会产生 `action: None`、ID 为零且集合为空的事件。
 - `AnalysisPriorityQueue::HandleDDLEvent(run_auto_analyze, event)`：公开总入口，先检查 `IsInitialized`，再按动作分派；只有就绪门禁错误能向调用者传播。
 - `GetAndDeleteJob(table_id)`：公开薄封装，调用 `queue.rs::DeleteByTableID`；删除不存在的作业也是成功。
-- `RecreateAndPushJobForTable(table_id)`：公开薄封装，调用 `queue.rs::RecreateAndPushJob`，后者先删除旧作业，再调用 `QueueSource::recreate_job`，若返回 `Some(job)` 才入堆。
+- `RecreateAndPushJobForTable(table_id)`：公开薄封装，调用 `queue.rs::RecreateAndPushJob`，后者先删除旧作业，按当前元数据排除物化视图日志，再调用 `QueueSource::recreate_job`，若返回 `Some(job)` 才入堆。
 - `HandleAddIndexEvent`：若 `added_index_analyzed` 为真则跳过，否则重建 `table_id`。
 - `HandleTruncateTableEvent`、`HandleDropTableEvent`、`HandleDropSchemaEvent`：删除事件指出的所有失效物理 ID，不重建新作业。
 - `HandleTruncateTablePartitionEvent`、`HandleDropTablePartitionEvent`、`HandleReorganizePartitionEvent`：共同调用私有函数 `delete_partitions_and_recreate_global`。

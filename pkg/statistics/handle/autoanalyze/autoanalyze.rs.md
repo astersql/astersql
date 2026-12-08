@@ -8,7 +8,7 @@
 
 - 用 `AnalyzeJob`、`AnalyzeProgress`、`JobStore` 和一组生命周期函数表示并持久化分析作业；状态依次为 `pending`、`running`、`finished`/`failed`，结束时清空 `process_id`。
 - 用 `cleanup_corrupted_jobs_on_current_instance` 和 `cleanup_corrupted_jobs_on_dead_instances` 找出超过时限且已失去所属进程或实例的作业，并批量置为失败。
-- 用 `need_analyze_table` 判断未分析表或修改比例超阈值的表；用 `random_pick_one_table_and_try_auto_analyze` 在时间窗口、锁、schema、视图和最小行数等约束下选择一个表或一组分区。
+- 用 `need_analyze_table` 判断未分析表或修改比例超阈值的表；用 `random_pick_one_table_and_try_auto_analyze` 在时间窗口、锁、schema、视图、物化视图日志和最小行数等约束下选择一个表或一组分区。MV 日志由 MVService 独立调度，普通随机自动分析不得抢占。
 - 用 `AnalyzeRequest` 返回参数化 SQL 模板、标识符参数、目标统计版本和 snapshot 标志。本层只生成请求，不执行 `ANALYZE`。
 - 用 `PriorityRefresher` 抽象优先级队列的外部实现，`StatsAnalyze<R>` 只规定调用次序和关闭语义。
 
@@ -28,7 +28,7 @@
 2. `start_analyze_job` 对 `None` 或无 ID 作业静默返回；否则记录内存开始时间、初始化进度 dump 时间并尽力把数据库状态改为 `running`。`update_analyze_job_progress` 累加行数，只有累计值严格大于 10,000,000 且距上次 dump 严格超过 5 秒才增加 `processed_rows`。
 3. `finish_analyze_job` 选择 `finished` 或 `failed`，记录结束时间、可选截断后的失败原因并清空 `process_id`；只有 `TableAnalysis` 把尚未刷盘的 `delta_count` 补入 `processed_rows`，`GlobalStatsMerge` 不补刷。
 4. 坏作业清理分两条路径：当前实例路径保留 `process_id` 为空的记录，也保留仍在运行集合中的记录，只失败“有 process_id 但不再运行”的作业；死亡实例路径先读取存活实例集合，再失败归属不在集合中的过期作业。空 ID 集合不会执行更新。
-5. 调度前可由 `parse_auto_analyze_window` 把 `HH:MM` 转为分钟，并由 `within_day_time_period` 判断普通或跨午夜窗口。`random_pick_one_table_and_try_auto_analyze` 先按确定性 xorshift 种子打乱 schema 和表；跳过系统/内存库、视图、锁表，并在每张表前重新调用 `window_open`，窗口关闭立即终止本轮。
+5. 调度前可由 `parse_auto_analyze_window` 把 `HH:MM` 转为分钟，并由 `within_day_time_period` 判断普通或跨午夜窗口。`random_pick_one_table_and_try_auto_analyze` 先按确定性 xorshift 种子打乱 schema 和表；跳过系统/内存库、视图、物化视图日志、锁表，并在每张表前重新调用 `window_open`，窗口关闭立即终止本轮。
 6. 非分区表进入 `analyze_table`：缺失统计、伪统计或行数低于门槛时跳过；否则优先因未分析/修改比例生成整表请求，其次寻找 public、非 columnar 且尚未分析的索引。
 7. 分区表在静态模式逐分区复用 `analyze_table`，命中第一项即返回一条请求；动态模式先收集所有需要重分析的分区并按 `partition_batch_size.max(1)` 分批，若没有脏分区再按索引收集缺失统计的分区。动态索引还跳过 `special_global` 索引。
 8. `StatsAnalyze::handle_priority_queue` 在测试模式先处理 DML 变化、重排必须重试的作业，随后调用一次最高优先级分析，最后等待测试任务结束；非测试模式只调用分析入口并返回其布尔结果。
@@ -71,7 +71,7 @@ Go 对照的真实上游链是 `pkg/domain/domain.go:autoAnalyzeWorker -> statsA
 
 主要状态选择、剩余进度只用于 TableAnalysis、文本上限和清空 `process_id` 的意图保持一致；Rust 用 `JobStore` 替代 Go 的 session context、`ExecRows`、infosync 和日志/failpoint。
 
-Rust 保留了锁表/锁分区、系统库/视图、伪统计、小表、普通/列存/特殊全局索引、动态分批及版本 snapshot 等核心分支，但返回请求而非调用 `exec.AutoAnalyze`，也没有真实 infoschema、锁查询、日志和每三秒调度。
+Rust 保留了锁表/锁分区、系统库/视图、物化视图日志排除、伪统计、小表、普通/列存/特殊全局索引、动态分批及版本 snapshot 等核心分支，但返回请求而非调用 `exec.AutoAnalyze`，也没有真实 infoschema、锁查询、日志和每三秒调度。MV 日志独立分析链位于会话层 `SqlMaintenance` 与 `mvservice` crate。
 
 Rust `StatsAnalyze<R>` 对应 Go `statsAnalyze` 的优先队列片段，不包含 Go 的 `statsHandle`、`sysProcTracker`、`NewStatsAnalyze`、经典随机路径参数读取或 panic recovery。
 

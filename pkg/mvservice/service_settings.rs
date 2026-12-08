@@ -32,6 +32,7 @@ pub(crate) const DEFAULT_MV_BASIC_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_SERVER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_MV_TASK_RETRY_BASE: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_MV_TASK_RETRY_MAX: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_MLOG_ANALYZE_TASK_CONCURRENCY: usize = 2;
 pub(crate) const DEFAULT_MV_HISTORY_GC_INTERVAL: Duration = Duration::from_secs(20 * 60);
 pub const DEFAULT_MV_HISTORY_GC_RETENTION: Duration = Duration::from_secs(365 * 24 * 3600);
 pub const DEFAULT_MV_HISTORY_GC_MAX_RECORDS: u64 = 1_000_000;
@@ -50,6 +51,7 @@ pub struct Config {
     pub refresh_task_concurrency_ratio: f64,
     pub refresh_task_timeout: Duration,
     pub purge_task_timeout: Duration,
+    pub mlog_analyze_task_concurrency: usize,
     pub fetch_interval: Duration,
     pub basic_interval: Duration,
     pub server_refresh_interval: Duration,
@@ -68,6 +70,7 @@ impl Default for Config {
             refresh_task_concurrency_ratio: DEFAULT_MV_REFRESH_TASK_CONCURRENCY_RATIO,
             refresh_task_timeout: DEFAULT_MV_REFRESH_TASK_TIMEOUT,
             purge_task_timeout: DEFAULT_MV_PURGE_TASK_TIMEOUT,
+            mlog_analyze_task_concurrency: DEFAULT_MLOG_ANALYZE_TASK_CONCURRENCY,
             fetch_interval: DEFAULT_MV_FETCH_INTERVAL,
             basic_interval: DEFAULT_MV_BASIC_INTERVAL,
             server_refresh_interval: DEFAULT_SERVER_REFRESH_INTERVAL,
@@ -125,6 +128,9 @@ pub(crate) fn normalize_mv_service_config(mut config: Config) -> Config {
     }
     if config.server_consistent_hash_replicas <= 0 {
         config.server_consistent_hash_replicas = defaults.server_consistent_hash_replicas;
+    }
+    if config.mlog_analyze_task_concurrency == 0 {
+        config.mlog_analyze_task_concurrency = defaults.mlog_analyze_task_concurrency;
     }
     config
 }
@@ -297,7 +303,10 @@ impl MVService {
     ) {
         self.refresh_executor
             .set_backpressure_controller(controller.clone());
-        self.purge_executor.set_backpressure_controller(controller);
+        self.purge_executor
+            .set_backpressure_controller(controller.clone());
+        self.mlog_analyze_executor
+            .set_backpressure_controller(controller);
     }
 
     pub fn set_mview_refresh_hist_retention(&self, retention: Duration) -> Result<(), String> {

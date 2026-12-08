@@ -21,7 +21,7 @@ use crate::{
         Config, DEFAULT_MV_BASIC_INTERVAL, DEFAULT_MV_HISTORY_GC_RETENTION, TaskBackpressureConfig,
         calc_retry_delay, split_task_concurrency,
     },
-    task_handler::{MVTaskHandler, SessionPool, is_mv_task_canceled_manually},
+    task_handler::{MLogAnalyzeTask, MVTaskHandler, SessionPool, is_mv_task_canceled_manually},
     time_proxy::{Clock, Timestamp, current_clock},
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -39,6 +39,7 @@ const HISTORY_GC_OWNER_KEY: &str = "gc-mv-op-hist";
 const REFRESH_ALERT_CLEANUP_OWNER_KEY: &str = "gc-mv-refresh-alert";
 const REFRESH_ALERT_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 const MLOG_ACCUMULATION_SCAN_INTERVAL: Duration = Duration::from_secs(20 * 60);
+const MLOG_ANALYZE_SCAN_INTERVAL: Duration = Duration::from_secs(3 * 60);
 const HISTORY_GC_RETRY_MAX_ATTEMPTS: i64 = 8;
 const MV_RUN_EVENT_GET_TSO_ERROR: &str = "get_tso_error";
 const MV_TASK_DURATION_HISTORY_GC: &str = "history_gc";
@@ -49,8 +50,10 @@ const MAX_NEXT_SCHEDULE_TS: Timestamp = i128::MAX;
 
 const MV_TASK_DURATION_TYPE_REFRESH: &str = "mv_refresh";
 const MV_TASK_DURATION_TYPE_PURGE: &str = "mvlog_purge";
+const MV_TASK_DURATION_TYPE_MLOG_ANALYZE: &str = "mvlog_analyze";
 const MV_FETCH_TYPE_MLOG_PURGE: &str = "fetch_mlog";
 const MV_FETCH_TYPE_MVIEW_REFRESH: &str = "fetch_mviews";
+const MV_FETCH_TYPE_MLOG_ANALYZE: &str = "fetch_mlog_analyze";
 const MV_DURATION_RESULT_SUCCESS: &str = "success";
 const MV_DURATION_RESULT_FAILED: &str = "failed";
 
@@ -100,9 +103,12 @@ pub struct MVServiceMetricsSnapshot {
     pub log_accumulation_count: i64,
     pub running_mv_refresh_count: i64,
     pub running_mvlog_purge_count: i64,
+    pub running_mvlog_analyze_count: i64,
+    pub mlog_analyze_task_count: i64,
     pub executor: TaskExecutorMetricsSnapshot,
     pub refresh_executor: TaskExecutorMetricsSnapshot,
     pub purge_executor: TaskExecutorMetricsSnapshot,
+    pub mlog_analyze_executor: TaskExecutorMetricsSnapshot,
 }
 
 pub trait MVMetricsReporter: Send + Sync {
@@ -380,6 +386,8 @@ struct RuntimeMetrics {
     mvlog_count: AtomicI64,
     running_mv_refresh_count: AtomicI64,
     running_mvlog_purge_count: AtomicI64,
+    running_mvlog_analyze_count: AtomicI64,
+    mlog_analyze_task_count: AtomicI64,
     refresh_warning_count: AtomicI64,
     refresh_overdue_count: AtomicI64,
     log_accumulation_count: AtomicI64,
@@ -412,6 +420,7 @@ pub struct MVService {
     pub(crate) sch: ServerConsistentHash,
     pub(crate) refresh_executor: Arc<TaskExecutor>,
     pub(crate) purge_executor: Arc<TaskExecutor>,
+    pub(crate) mlog_analyze_executor: Arc<TaskExecutor>,
     pub(crate) refresh_task_concurrency_ratio_bits: AtomicU64,
     pub(crate) refresh_concurrency: AtomicUsize,
     pub(crate) purge_concurrency: AtomicUsize,
@@ -429,11 +438,14 @@ pub struct MVService {
     metrics: RuntimeMetrics,
     mview_refresh: Mutex<ScheduledQueue<MViewTask>>,
     mlog_purge: Mutex<ScheduledQueue<MLogPurgeTask>>,
+    mlog_analyze_tasks: Mutex<BTreeSet<i64>>,
     clock: Clock,
     next_refresh_alert_scan_millis: AtomicI64,
     refresh_alerts: Mutex<BTreeMap<i64, RefreshAlertTask>>,
     next_log_accumulation_scan_millis: AtomicI64,
     log_accumulation_scan_running: AtomicBool,
+    next_mlog_analyze_scan_millis: AtomicI64,
+    mlog_analyze_scan_running: AtomicBool,
     pub(crate) refresh_hist_retention_millis: AtomicU64,
     pub(crate) purge_hist_retention_millis: AtomicU64,
     next_history_gc_millis: AtomicI64,
@@ -477,6 +489,11 @@ impl MVService {
                 config.purge_task_timeout,
                 clock.clone(),
             ),
+            mlog_analyze_executor: TaskExecutor::with_clock(
+                config.mlog_analyze_task_concurrency as isize,
+                Duration::ZERO,
+                clock.clone(),
+            ),
             refresh_task_concurrency_ratio_bits: AtomicU64::new(
                 config.refresh_task_concurrency_ratio.to_bits(),
             ),
@@ -496,11 +513,14 @@ impl MVService {
             metrics: RuntimeMetrics::default(),
             mview_refresh: Mutex::new(ScheduledQueue::default()),
             mlog_purge: Mutex::new(ScheduledQueue::default()),
+            mlog_analyze_tasks: Mutex::new(BTreeSet::new()),
             clock,
             next_refresh_alert_scan_millis: AtomicI64::new(0),
             refresh_alerts: Mutex::default(),
             next_log_accumulation_scan_millis: AtomicI64::new(0),
             log_accumulation_scan_running: AtomicBool::new(false),
+            next_mlog_analyze_scan_millis: AtomicI64::new(0),
+            mlog_analyze_scan_running: AtomicBool::new(false),
             refresh_hist_retention_millis: AtomicU64::new(
                 DEFAULT_MV_HISTORY_GC_RETENTION.as_millis() as u64,
             ),
@@ -552,11 +572,13 @@ impl MVService {
     pub fn combined_task_executor_metrics(&self) -> TaskExecutorMetricsSnapshot {
         Self::snapshot_executor(&self.refresh_executor)
             .add(Self::snapshot_executor(&self.purge_executor))
+            .add(Self::snapshot_executor(&self.mlog_analyze_executor))
     }
 
     pub fn metrics_snapshot(&self) -> MVServiceMetricsSnapshot {
         let refresh_executor = Self::snapshot_executor(&self.refresh_executor);
         let purge_executor = Self::snapshot_executor(&self.purge_executor);
+        let mlog_analyze_executor = Self::snapshot_executor(&self.mlog_analyze_executor);
         let report_refresh_alerts = self.refresh_alert_owners().1;
         MVServiceMetricsSnapshot {
             refresh_warning_count: if report_refresh_alerts {
@@ -577,9 +599,17 @@ impl MVService {
                 .metrics
                 .running_mvlog_purge_count
                 .load(Ordering::SeqCst),
-            executor: refresh_executor.add(purge_executor),
+            running_mvlog_analyze_count: self
+                .metrics
+                .running_mvlog_analyze_count
+                .load(Ordering::SeqCst),
+            mlog_analyze_task_count: self.metrics.mlog_analyze_task_count.load(Ordering::SeqCst),
+            executor: refresh_executor
+                .add(purge_executor)
+                .add(mlog_analyze_executor),
             refresh_executor,
             purge_executor,
+            mlog_analyze_executor,
         }
     }
 
@@ -593,11 +623,13 @@ impl MVService {
     fn run_task_executors(self: &Arc<Self>) {
         self.refresh_executor.run();
         self.purge_executor.run();
+        self.mlog_analyze_executor.run();
     }
 
     fn close_task_executors(&self) {
         self.refresh_executor.close();
         self.purge_executor.close();
+        self.mlog_analyze_executor.close();
     }
 
     fn fetch_exec_tasks(&self, now: Timestamp) -> (Vec<Arc<MLogPurgeTask>>, Vec<Arc<MViewTask>>) {
@@ -680,6 +712,82 @@ impl MVService {
         self.observe_task_duration(MV_TASK_DURATION_TYPE_PURGE, started, &result);
         self.handle_purge_task_result(&task, &result);
         result.map(|_| ())
+    }
+
+    fn analyze_mlogs(self: &Arc<Self>, tasks: BTreeMap<i64, MLogAnalyzeTask>) {
+        for (id, task) in tasks {
+            log::info!(
+                "mv service: mlog analyze needed; mvlog_id={id}; schema={}; mlog={}; reason={}; ratio={}",
+                task.schema_name,
+                task.log_name,
+                task.reason,
+                task.ratio,
+            );
+            if !self.mark_mlog_analyze_task_submitted(id) {
+                continue;
+            }
+            let service = Arc::clone(self);
+            if !self.mlog_analyze_executor.submit(
+                format!("mvlog-analyze/{id}"),
+                Box::new(move || service.execute_mlog_analyze_task(id)),
+            ) {
+                self.unmark_mlog_analyze_task_submitted(id);
+            }
+        }
+    }
+
+    fn execute_mlog_analyze_task(self: &Arc<Self>, id: i64) -> Result<(), String> {
+        self.metrics
+            .running_mvlog_analyze_count
+            .fetch_add(1, Ordering::SeqCst);
+        let started = self.clock.now();
+        let execution = catch_unwind(AssertUnwindSafe(|| {
+            self.helper
+                .analyze_mv_log(&self.ctx, self.session_pool.as_ref(), id)
+        }));
+        self.metrics
+            .running_mvlog_analyze_count
+            .fetch_sub(1, Ordering::SeqCst);
+        self.unmark_mlog_analyze_task_submitted(id);
+        let result = match execution {
+            Ok(result) => result,
+            Err(panic) => Err(format!(
+                "analyze MV log task panicked: {}",
+                panic_message(panic)
+            )),
+        };
+        self.helper.observe_task_duration(
+            MV_TASK_DURATION_TYPE_MLOG_ANALYZE,
+            if result.is_ok() {
+                MV_DURATION_RESULT_SUCCESS
+            } else {
+                MV_DURATION_RESULT_FAILED
+            },
+            nanos_to_duration(self.clock.since(started)),
+        );
+        if let Err(error) = &result {
+            log::warn!("analyze MV log task failed; mvlog_id={id}; error={error}");
+        }
+        result
+    }
+
+    fn mark_mlog_analyze_task_submitted(&self, id: i64) -> bool {
+        let mut running = self.mlog_analyze_tasks.lock().unwrap();
+        if !running.insert(id) {
+            return false;
+        }
+        self.metrics
+            .mlog_analyze_task_count
+            .store(running.len() as i64, Ordering::SeqCst);
+        true
+    }
+
+    fn unmark_mlog_analyze_task_submitted(&self, id: i64) {
+        let mut running = self.mlog_analyze_tasks.lock().unwrap();
+        running.remove(&id);
+        self.metrics
+            .mlog_analyze_task_count
+            .store(running.len() as i64, Ordering::SeqCst);
     }
 
     fn observe_task_duration(
@@ -1168,6 +1276,50 @@ impl MVService {
         });
     }
 
+    pub(crate) fn maybe_scan_mlog_analyze(self: &Arc<Self>, now: Timestamp) {
+        if self.next_mlog_analyze_scan_millis.load(Ordering::SeqCst) > to_millis(now)
+            || self.mlog_analyze_scan_running.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        self.next_mlog_analyze_scan_millis.store(
+            to_millis(add_duration(now, MLOG_ANALYZE_SCAN_INTERVAL)),
+            Ordering::SeqCst,
+        );
+        let service = Arc::clone(self);
+        std::thread::spawn(move || {
+            let started = service.clock.now();
+            let scan = catch_unwind(AssertUnwindSafe(|| {
+                let mut tasks = service.helper.load_all_tidb_mv_log_analyze_tasks(
+                    &service.ctx,
+                    service.session_pool.as_ref(),
+                )?;
+                service.filter_unowned_tasks(&mut tasks);
+                service.analyze_mlogs(tasks);
+                Ok::<(), String>(())
+            }));
+            let result = match scan {
+                Ok(Ok(())) => MV_DURATION_RESULT_SUCCESS,
+                Ok(Err(error)) => {
+                    log::warn!("fetch mvlog analyze tasks failed: {error}");
+                    MV_DURATION_RESULT_FAILED
+                }
+                Err(_) => {
+                    log::error!("MVService mlog analyze scan panicked");
+                    MV_DURATION_RESULT_FAILED
+                }
+            };
+            service
+                .mlog_analyze_scan_running
+                .store(false, Ordering::SeqCst);
+            service.helper.observe_task_duration(
+                MV_FETCH_TYPE_MLOG_ANALYZE,
+                result,
+                nanos_to_duration(service.clock.since(started)),
+            );
+        });
+    }
+
     pub(crate) fn maybe_gc_operation_history(self: &Arc<Self>, now: Timestamp) {
         if self.next_history_gc_millis.load(Ordering::SeqCst) > to_millis(now)
             || self.history_gc_running.swap(true, Ordering::SeqCst)
@@ -1299,6 +1451,7 @@ impl MVService {
                 self.maybe_gc_operation_history(now);
                 self.maybe_scan_refresh_alerts(now);
                 self.maybe_scan_log_accumulation(now);
+                self.maybe_scan_mlog_analyze(now);
                 next_maintenance = add_duration(now, self.basic_interval);
             }
 
@@ -1424,6 +1577,16 @@ impl MVService {
         task: Arc<MLogPurgeTask>,
     ) -> Result<(), String> {
         self.execute_purge_task(task)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn analyze_mlogs_for_test(self: &Arc<Self>, tasks: BTreeMap<i64, MLogAnalyzeTask>) {
+        self.analyze_mlogs(tasks);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mlog_analyze_task_submitted_for_test(&self, id: i64) -> bool {
+        self.mlog_analyze_tasks.lock().unwrap().contains(&id)
     }
 
     #[cfg(test)]

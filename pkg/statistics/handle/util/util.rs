@@ -211,6 +211,7 @@ pub struct SessionVariables {
     enable_async_merge_global_stats: AtomicBool,
     analyze_partition_concurrency: AtomicI64,
     analyze_version: AtomicI64,
+    analyze_store_batch_size: AtomicI64,
     enable_historical_stats: AtomicBool,
     partition_prune_mode: RwLock<String>,
     enable_analyze_snapshot: AtomicBool,
@@ -229,6 +230,7 @@ impl SessionVariables {
             enable_async_merge_global_stats: AtomicBool::new(false),
             analyze_partition_concurrency: AtomicI64::new(0),
             analyze_version: AtomicI64::new(0),
+            analyze_store_batch_size: AtomicI64::new(0),
             enable_historical_stats: AtomicBool::new(false),
             partition_prune_mode: RwLock::new(String::new()),
             enable_analyze_snapshot: AtomicBool::new(false),
@@ -253,6 +255,11 @@ impl SessionVariables {
     /// ANALYZE 统计版本号。
     pub fn analyze_version(&self) -> i64 {
         self.analyze_version.load(Ordering::Acquire)
+    }
+
+    /// ANALYZE 每个 store 的请求批大小。
+    pub fn analyze_store_batch_size(&self) -> i64 {
+        self.analyze_store_batch_size.load(Ordering::Acquire)
     }
 
     /// 是否启用历史统计。
@@ -306,6 +313,9 @@ pub trait SessionContext: Send + Sync {
         None
     }
     fn set_system_variable(&self, name: &str, value: &str) -> Result<(), StatsError>;
+    fn system_variable(&self, _name: &str) -> Option<String> {
+        None
+    }
     fn location(&self) -> String;
 }
 
@@ -335,71 +345,199 @@ fn global(variables: &SessionVariables, name: &str) -> Result<String, StatsError
     variables.global_vars_accessor.get_global_sys_var(name)
 }
 
+#[derive(Clone)]
+struct StatsSessionVarsSnapshot {
+    enable_async_merge_global_stats: bool,
+    analyze_partition_concurrency: i64,
+    analyze_version: i64,
+    analyze_store_batch_size: i64,
+    analyze_store_batch_size_value: String,
+    enable_historical_stats: bool,
+    partition_prune_mode: String,
+    enable_analyze_snapshot: bool,
+    analyze_skip_column_types: Vec<String>,
+    skip_missing_partition_stats: bool,
+    lock_wait_timeout_millis: i64,
+    time_zone: String,
+    time_zone_value: String,
+    statement_time_zone: String,
+}
+
+impl StatsSessionVarsSnapshot {
+    fn capture(context: &dyn SessionContext, variables: &SessionVariables) -> Self {
+        let analyze_store_batch_size = variables.analyze_store_batch_size();
+        let time_zone = variables.time_zone();
+        Self {
+            enable_async_merge_global_stats: variables.enable_async_merge_global_stats(),
+            analyze_partition_concurrency: variables.analyze_partition_concurrency(),
+            analyze_version: variables.analyze_version(),
+            analyze_store_batch_size,
+            analyze_store_batch_size_value: context
+                .system_variable(TIDB_ANALYZE_STORE_BATCH_SIZE)
+                .unwrap_or_else(|| analyze_store_batch_size.to_string()),
+            enable_historical_stats: variables.enable_historical_stats(),
+            partition_prune_mode: variables.partition_prune_mode(),
+            enable_analyze_snapshot: variables.enable_analyze_snapshot(),
+            analyze_skip_column_types: variables.analyze_skip_column_types(),
+            skip_missing_partition_stats: variables.skip_missing_partition_stats(),
+            lock_wait_timeout_millis: variables.lock_wait_timeout_millis(),
+            time_zone_value: context.system_variable(TIME_ZONE).unwrap_or_else(|| {
+                if time_zone.is_empty() {
+                    "SYSTEM".to_owned()
+                } else {
+                    time_zone.clone()
+                }
+            }),
+            time_zone,
+            statement_time_zone: variables.statement_time_zone(),
+        }
+    }
+
+    fn restore(&self, context: &dyn SessionContext, variables: &SessionVariables) {
+        let _ = context.set_system_variable(
+            TIDB_ANALYZE_STORE_BATCH_SIZE,
+            &self.analyze_store_batch_size_value,
+        );
+        let _ = context.set_system_variable(TIME_ZONE, &self.time_zone_value);
+        variables
+            .enable_async_merge_global_stats
+            .store(self.enable_async_merge_global_stats, Ordering::Release);
+        variables
+            .analyze_partition_concurrency
+            .store(self.analyze_partition_concurrency, Ordering::Release);
+        variables
+            .analyze_version
+            .store(self.analyze_version, Ordering::Release);
+        variables
+            .analyze_store_batch_size
+            .store(self.analyze_store_batch_size, Ordering::Release);
+        variables
+            .enable_historical_stats
+            .store(self.enable_historical_stats, Ordering::Release);
+        *variables.partition_prune_mode.write().unwrap() = self.partition_prune_mode.clone();
+        variables
+            .enable_analyze_snapshot
+            .store(self.enable_analyze_snapshot, Ordering::Release);
+        *variables.analyze_skip_column_types.write().unwrap() =
+            self.analyze_skip_column_types.clone();
+        variables
+            .skip_missing_partition_stats
+            .store(self.skip_missing_partition_stats, Ordering::Release);
+        variables
+            .lock_wait_timeout_millis
+            .store(self.lock_wait_timeout_millis, Ordering::Release);
+        *variables.time_zone.write().unwrap() = self.time_zone.clone();
+        *variables.statement_time_zone.write().unwrap() = self.statement_time_zone.clone();
+    }
+}
+
+/// 恢复 `update_sctx_vars_for_stats` 暂时覆盖的会话变量。
+pub struct StatsSessionVarsRestore<'a> {
+    context: &'a dyn SessionContext,
+    variables: Arc<SessionVariables>,
+    snapshot: Option<StatsSessionVarsSnapshot>,
+}
+
+impl StatsSessionVarsRestore<'_> {
+    pub fn restore(mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            snapshot.restore(self.context, &self.variables);
+        }
+    }
+}
+
+impl Drop for StatsSessionVarsRestore<'_> {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            snapshot.restore(self.context, &self.variables);
+        }
+    }
+}
+
 /// 从全局变量刷新统计相关会话缓存，并同步时区到语句上下文。
-pub fn update_sctx_vars_for_stats(context: &dyn SessionContext) -> Result<(), StatsError> {
+///
+/// 任一步失败都会恢复原值；成功返回的 guard 在显式 `restore` 或析构时恢复。
+pub fn update_sctx_vars_for_stats(
+    context: &dyn SessionContext,
+) -> Result<StatsSessionVarsRestore<'_>, StatsError> {
     let variables = context.session_variables();
+    let snapshot = StatsSessionVarsSnapshot::capture(context, &variables);
+    let update = (|| {
+        let value = global(&variables, TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS)?;
+        variables
+            .enable_async_merge_global_stats
+            .store(option_on(&value), Ordering::Release);
 
-    let value = global(&variables, TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS)?;
-    variables
-        .enable_async_merge_global_stats
-        .store(option_on(&value), Ordering::Release);
+        let value = global(&variables, TIDB_ANALYZE_PARTITION_CONCURRENCY)?;
+        variables.analyze_partition_concurrency.store(
+            parse_i64(TIDB_ANALYZE_PARTITION_CONCURRENCY, &value)?,
+            Ordering::Release,
+        );
 
-    let value = global(&variables, TIDB_ANALYZE_PARTITION_CONCURRENCY)?;
-    variables.analyze_partition_concurrency.store(
-        parse_i64(TIDB_ANALYZE_PARTITION_CONCURRENCY, &value)?,
-        Ordering::Release,
-    );
+        let value = global(&variables, TIDB_ANALYZE_VERSION)?;
+        variables
+            .analyze_version
+            .store(parse_i64(TIDB_ANALYZE_VERSION, &value)?, Ordering::Release);
 
-    let value = global(&variables, TIDB_ANALYZE_VERSION)?;
-    variables
-        .analyze_version
-        .store(parse_i64(TIDB_ANALYZE_VERSION, &value)?, Ordering::Release);
+        // Auto Analyze sessions are pooled, so refresh their session value from the
+        // latest global setting before building a request.
+        let value = global(&variables, TIDB_ANALYZE_STORE_BATCH_SIZE)?;
+        context.set_system_variable(TIDB_ANALYZE_STORE_BATCH_SIZE, &value)?;
+        variables.analyze_store_batch_size.store(
+            parse_i64(TIDB_ANALYZE_STORE_BATCH_SIZE, &value)?,
+            Ordering::Release,
+        );
 
-    // Auto Analyze sessions are pooled, so refresh their session value from the
-    // latest global setting before building a request.
-    let value = global(&variables, TIDB_ANALYZE_STORE_BATCH_SIZE)?;
-    context.set_system_variable(TIDB_ANALYZE_STORE_BATCH_SIZE, &value)?;
+        let value = global(&variables, TIDB_ENABLE_HISTORICAL_STATS)?;
+        variables
+            .enable_historical_stats
+            .store(option_on(&value), Ordering::Release);
 
-    let value = global(&variables, TIDB_ENABLE_HISTORICAL_STATS)?;
-    variables
-        .enable_historical_stats
-        .store(option_on(&value), Ordering::Release);
+        let value = global(&variables, TIDB_PARTITION_PRUNE_MODE)?;
+        *variables.partition_prune_mode.write().unwrap() = value;
 
-    let value = global(&variables, TIDB_PARTITION_PRUNE_MODE)?;
-    *variables.partition_prune_mode.write().unwrap() = value;
+        let value = global(&variables, TIDB_ENABLE_ANALYZE_SNAPSHOT)?;
+        variables
+            .enable_analyze_snapshot
+            .store(option_on(&value), Ordering::Release);
 
-    let value = global(&variables, TIDB_ENABLE_ANALYZE_SNAPSHOT)?;
-    variables
-        .enable_analyze_snapshot
-        .store(option_on(&value), Ordering::Release);
+        // Keep the same lower-case, comma-separated whitelist semantics as Go's
+        // variable.ParseAnalyzeSkipColumnTypes. Validation normally rejects other
+        // values before this path, but parsing still ignores them defensively.
+        let value = global(&variables, TIDB_ANALYZE_SKIP_COLUMN_TYPES)?;
+        *variables.analyze_skip_column_types.write().unwrap() = value
+            .to_ascii_lowercase()
+            .split(',')
+            .filter(|value| ANALYZE_SKIP_ALLOWED_COLUMN_TYPES.contains(value))
+            .map(str::to_owned)
+            .collect();
 
-    // Keep the same lower-case, comma-separated whitelist semantics as Go's
-    // variable.ParseAnalyzeSkipColumnTypes. Validation normally rejects other
-    // values before this path, but parsing still ignores them defensively.
-    let value = global(&variables, TIDB_ANALYZE_SKIP_COLUMN_TYPES)?;
-    *variables.analyze_skip_column_types.write().unwrap() = value
-        .to_ascii_lowercase()
-        .split(',')
-        .filter(|value| ANALYZE_SKIP_ALLOWED_COLUMN_TYPES.contains(value))
-        .map(str::to_owned)
-        .collect();
+        let value = global(&variables, TIDB_SKIP_MISSING_PARTITION_STATS)?;
+        variables
+            .skip_missing_partition_stats
+            .store(option_on(&value), Ordering::Release);
 
-    let value = global(&variables, TIDB_SKIP_MISSING_PARTITION_STATS)?;
-    variables
-        .skip_missing_partition_stats
-        .store(option_on(&value), Ordering::Release);
+        let value = global(&variables, INNODB_LOCK_WAIT_TIMEOUT)?;
+        variables.lock_wait_timeout_millis.store(
+            parse_i64(INNODB_LOCK_WAIT_TIMEOUT, &value)?.saturating_mul(1000),
+            Ordering::Release,
+        );
 
-    let value = global(&variables, INNODB_LOCK_WAIT_TIMEOUT)?;
-    variables.lock_wait_timeout_millis.store(
-        parse_i64(INNODB_LOCK_WAIT_TIMEOUT, &value)?.saturating_mul(1000),
-        Ordering::Release,
-    );
-
-    let value = global(&variables, TIME_ZONE)?;
-    context.set_system_variable(TIME_ZONE, &value)?;
-    *variables.time_zone.write().unwrap() = value;
-    *variables.statement_time_zone.write().unwrap() = context.location();
-    Ok(())
+        let value = global(&variables, TIME_ZONE)?;
+        context.set_system_variable(TIME_ZONE, &value)?;
+        *variables.time_zone.write().unwrap() = value;
+        *variables.statement_time_zone.write().unwrap() = context.location();
+        Ok::<(), StatsError>(())
+    })();
+    if let Err(error) = update {
+        snapshot.restore(context, &variables);
+        return Err(error);
+    }
+    Ok(StatsSessionVarsRestore {
+        context,
+        variables,
+        snapshot: Some(snapshot),
+    })
 }
 
 /// 从会话池取上下文、刷新变量后执行回调；与 Go `util.Recover` 一样吞掉普通 panic。
@@ -413,7 +551,7 @@ where
 {
     let mut callback = Some(callback);
     let mut run = |context: &dyn SessionContext| {
-        update_sctx_vars_for_stats(context)?;
+        let _restore = update_sctx_vars_for_stats(context)?;
         let callback = callback
             .take()
             .expect("session pool invoked callback more than once");

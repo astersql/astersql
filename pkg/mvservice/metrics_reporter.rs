@@ -24,14 +24,19 @@ use crate::service::{MVMetricsReporter, MVServiceMetricsSnapshot, TaskExecutorMe
 
 #[derive(Default)]
 pub struct PrometheusReporter {
-    previous: Mutex<(TaskExecutorMetricsSnapshot, TaskExecutorMetricsSnapshot)>,
+    previous: Mutex<[TaskExecutorMetricsSnapshot; 3]>,
 }
 
 impl MVMetricsReporter for PrometheusReporter {
     fn report_metrics(&self, snapshot: MVServiceMetricsSnapshot) {
         let mut previous = self.previous.lock().unwrap();
-        report_executor("mv_refresh", snapshot.refresh_executor, &mut previous.0);
-        report_executor("mvlog_purge", snapshot.purge_executor, &mut previous.1);
+        report_executor("mv_refresh", snapshot.refresh_executor, &mut previous[0]);
+        report_executor("mvlog_purge", snapshot.purge_executor, &mut previous[1]);
+        report_executor(
+            "mvlog_analyze",
+            snapshot.mlog_analyze_executor,
+            &mut previous[2],
+        );
         set_status("service", "mv_total", snapshot.mv_count);
         set_status("service", "mvlog_total", snapshot.mvlog_count);
         set_status(

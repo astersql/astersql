@@ -6,13 +6,15 @@
 
 ## 核心职责
 
-抽象刷新、日志清理、手动取消退避持久化和两类元数据加载，并统一识别“用户手动取消”错误；`SessionPool` 抽象具体处理器需要的会话资源。
+抽象刷新、日志清理、日志统计分析、手动取消退避持久化和元数据加载，并统一识别“用户手动取消”错误；`SessionPool` 抽象具体处理器需要的会话资源。
 
 ## 主要符号
 
-`MVTaskHandler`、`SessionPool`、`is_mv_task_canceled_manually`、`ERR_MV_REFRESH_HANDLER_NOT_REGISTERED`、`ERR_MV_LOG_PURGE_HANDLER_NOT_REGISTERED`、`ERR_MV_TASK_CANCELED_MANUALLY`。
+`MVTaskHandler`、`MLogAnalyzeTask`、`SessionPool`、`is_mv_task_canceled_manually`、`ERR_MV_REFRESH_HANDLER_NOT_REGISTERED`、`ERR_MV_LOG_PURGE_HANDLER_NOT_REGISTERED`、`ERR_MV_TASK_CANCELED_MANUALLY`。
 
 `MLogAccumulationTask` 包含日志的 schema、表名和告警行数阈值。新增的 `MVTaskHandler` 方法负责刷新告警写入与清理、日志计数、集群 TSO 及历史回收。
+
+`MLogAnalyzeTask` 保存候选日志的 schema、日志名、触发原因和比例；处理器提供候选批量加载及按 ID 执行 ANALYZE 的入口。
 
 ## 执行流程
 
@@ -41,6 +43,8 @@
 覆盖该提交 `MVTaskHandler` 的六组操作和手动取消错误识别。Rust 用 `Option<Timestamp>` 表达 Go 的零时间，避免把 Unix 纪元与“无下一次计划”混淆。
 
 告警和历史维护接口对应 `cf7274314825133a6e2411f4b13d76f10d482663` 的 `MVTaskHandler`。
+
+候选描述与分析接口对应 `e51a8506edf7cd4b7970c592fb40d26f55250dd1`。
 
 ## 扩展指南
 

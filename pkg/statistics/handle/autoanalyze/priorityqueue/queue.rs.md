@@ -16,7 +16,7 @@
 ## 主要符号
 
 - 常量 `NOT_INITIALIZED_ERR_MSG`：需要初始化的 API 的统一错误文本。三个刷新间隔分别是 `LAST_ANALYSIS_DURATION_REFRESH_INTERVAL`（10 分钟）、`DML_CHANGES_FETCH_INTERVAL`（2 分钟）和 `MUST_RETRY_JOB_REQUEUE_INTERVAL`（5 分钟）；`SLOW_LOG_THRESHOLD` 的慢操作阈值尚未启用；逐表扫描完成日志单独记录数量和耗时。
-- trait `QueueSource: Send + Sync + 'static`：把完整 TiDB 统计元数据访问隔离到队列外。`build_analysis_jobs` 是兼容批量入口；`visit_analysis_jobs` 默认适配旧入口，新扫描适配器直接逐项发出作业；`changed_analysis_jobs`、`recreate_job`、`refreshed_indicators` 默认返回空结果，便于测试和渐进接线。
+- trait `QueueSource: Send + Sync + 'static`：把完整 TiDB 统计元数据访问隔离到队列外。`build_analysis_jobs` 是兼容批量入口；`visit_analysis_jobs` 默认适配旧入口，新扫描适配器直接逐项发出作业；`is_materialized_view_log` 供全量、DML、重试和 DDL 重建统一排除内部日志；其余增量入口默认返回空结果。
 - `QueueState`：由 `Mutex` 保护的可变数据，包括 `heap`、`initialized`、`running_jobs` 和 `must_retry_jobs`。其 `Default` 创建空堆并保持未初始化。
 - `WorkerControl`：保存退出信道 `Sender<()>` 和 `JoinHandle<()>`，二者共同决定 worker 是否已经启动以及如何等待退出。
 - `AnalysisPriorityQueue`：外部可克隆句柄。`source`、`calculator`、`state`、`worker` 均由 `Arc` 共享；克隆句柄操作的是同一队列和同一个 worker。
@@ -31,10 +31,10 @@
 ## 执行流程
 
 1. 调用方用 `NewAnalysisPriorityQueue` 注入 `QueueSource`。此时 `initialized == false`，堆和两个 ID 集合为空。
-2. `Initialize` 先检查幂等条件，随后 `rebuild_from_scan` 持有状态锁，重置堆和两个集合，调用 `QueueSource::visit_analysis_jobs` 在扫描过程中直接 `push_locked`。成功才标记初始化并启动 worker；`Rebuild` 采用同一入口。`TableScanQueueSource` 一次读取会话参数与锁快照，逐表过滤缺失/系统 schema、锁表及视图。非分区表直接调用现有工厂；分区先排除锁分区，再复用 `GetPartitionStats`，按静态/动态模式调用现有作业工厂。只保留当前表及其分区统计，不保留全部 TableInfo 或作业 Vec。成功后用现有 StatsLogger 记录用户表数量与耗时。
+2. `Initialize` 先检查幂等条件，随后 `rebuild_from_scan` 持有状态锁，重置堆和两个集合，调用 `QueueSource::visit_analysis_jobs` 在扫描过程中直接 `push_locked`。成功才标记初始化并启动 worker；`Rebuild` 采用同一入口。`TableScanQueueSource` 一次读取会话参数与锁快照，逐表过滤缺失/系统 schema、锁表、视图及物化视图日志。非分区表直接调用现有工厂；分区先排除锁分区，再复用 `GetPartitionStats`，按静态/动态模式调用现有作业工厂。只保留当前表及其分区统计，不保留全部 TableInfo 或作业 Vec。成功后用现有 StatsLogger 记录用户表数量与耗时。
 3. `start_worker` 在 `WorkerControl` 锁下防止重复启动，建立 MPSC 退出信道，并每秒通过 `recv_timeout` 醒来累计三组 elapsed 时间。到期时分别调用 DML 增量、失败重试和时长刷新；这些后台调用的错误当前被显式丢弃。
 4. 调度方调用 `Pop`：在状态锁内验证初始化、从最大堆取最高权重作业、把 ID 加入 `running_jobs`，再返回拥有作业的 `Box`。作业在入堆时已装好钩子；成功结束会清除 running ID，失败结束会清除 running ID，并按 `must_retry` 参数决定是否加入重试集合。
-5. `ProcessDMLChanges` 先复制运行集合，再让数据源构造增量作业；重新持锁并确认仍处于初始化状态后，只把不在 running 集合中的作业交给 `push_locked`。相同 key 的待执行作业由堆的 `AddOrUpdate` 覆盖更新。
+5. `ProcessDMLChanges` 先复制运行集合，再让数据源构造增量作业；重新持锁并确认仍处于初始化状态后，只把不在 running 集合且当前元数据不是物化视图日志的作业交给 `push_locked`。`TryCreateJob`、`TryUpdateJob`、must-retry 与 DDL 重建采用同一过滤边界。
 6. `RequeueMustRetryJobs` 先复制重试 ID。每个 ID 在尝试 `recreate_job` 之前就从重试集合移除；数据源返回作业且 ID 当前不在运行集合时重新入堆。缺表、返回 `None` 或重建报错都不会永久保留该标记，后续只能由新的 DML/DDL/失败事件再次产生。
 7. `RefreshLastAnalysisDuration` 复制当前堆 key，逐个向数据源取新指标。找到作业后先 `DeleteByKey`，只复制新值的 `LastAnalysisDuration`，保留变化比例、表大小和既有钩子，再重算权重并 `Update` 回堆。
 8. DDL 路径由 `queue_ddl_handler.rs::HandleDDLEvent` 进入：删除类事件调用 `DeleteByTableID`，需重建的事件经 `RecreateAndPushJobForTable` 到达 `RecreateAndPushJob`，后者先删旧项再向 `QueueSource` 请求新作业。

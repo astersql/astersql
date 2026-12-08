@@ -166,7 +166,9 @@ astersql-util-metricsutil = { path = "../util/metricsutil" }
 "astersql-sessiontxn-staleread" = { package = "astersql-sessiontxn-staleread", path = "../sessiontxn/staleread" }
 "astersql-statistics" = { package = "astersql-statistics", path = "../statistics" }
 "astersql-statistics-handle" = { package = "astersql-statistics-handle", path = "../statistics/handle" }
+"astersql-statistics-handle-autoanalyze-exec" = { package = "astersql-statistics-handle-autoanalyze-exec", path = "../statistics/handle/autoanalyze/exec" }
 "astersql-statistics-handle-syncload" = { package = "astersql-statistics-handle-syncload", path = "../statistics/handle/syncload" }
+"astersql-statistics-handle-util" = { package = "astersql-statistics-handle-util", path = "../statistics/handle/util" }
 "astersql-statistics-handle-usage" = { package = "astersql-statistics-handle-usage", path = "../statistics/handle/usage" }
 "astersql-statistics-handle-usage-indexusage" = { package = "astersql-statistics-handle-usage-indexusage", path = "../statistics/handle/usage/indexusage" }
 "astersql-store" = { package = "astersql-store", path = "../store" }

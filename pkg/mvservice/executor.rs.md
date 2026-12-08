@@ -10,7 +10,7 @@
 
 ## 主要符号
 
-TaskExecutor、Task、TaskQueue、Metrics。
+TaskExecutor、Task、TaskQueue、Metrics；`max_concurrency` 与 `has_backpressure_controller` 提供只读运行态检查。
 
 ## 执行流程
 
@@ -34,7 +34,7 @@ Init/Running/Closed 生命周期；动态并发上限与超时；submitted/finis
 
 ## 与 Go 版本的对应关系
 
-来源 `7e84fb645ad620aed44570985a64efde83a85db9`：executor.go 全部新增 hunk；Go goroutine 映射为拥有 Arc 的线程，panic 转错误并记录 Rust backtrace；超时不是取消任务。
+来源 `7e84fb645ad620aed44570985a64efde83a85db9`：executor.go 全部新增 hunk；Go goroutine 映射为拥有 Arc 的线程，panic 转错误并记录 Rust backtrace；超时不是取消任务。来源 `e51a8506edf7cd4b7970c592fb40d26f55250dd1` 复用同一执行器承载独立的 MV 日志 ANALYZE 并发队列。
 
 本提交只导出 crate 框架，和 Go 来源一样尚未接入后续后台调度；不宣称 SQL 生产调度调用已经存在。独立测试通过 crate 的实际入口验证行为。PostgreSQL 方言、协议、类型与事务实现未改动。
 

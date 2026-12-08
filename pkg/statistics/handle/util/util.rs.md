@@ -7,7 +7,7 @@
 ## 核心职责
 
 1. 用 `SessionContext`、`SessionPool`、`SqlExecutor`、`RestrictedSqlExecutor`、`Transaction` 和 `GlobalVariableAccessor` 抽象 Go 版本依赖的真实会话设施。
-2. `update_sctx_vars_for_stats` 在每次借用池化会话时刷新会影响统计行为的全局变量，避免自动分析等长生命周期内部会话保留旧配置。
+2. `update_sctx_vars_for_stats` 在每次借用池化会话时先保存完整统计会话快照，再刷新会影响统计行为的全局变量；任一步失败立即回滚，成功返回的 guard 在回调正常返回、报错或 panic 展开时恢复原值。
 3. `call_with_sctx` 统一“借会话—刷新变量—可选事务—执行回调—归还会话”的控制流，并按 Go `util.Recover` 的现有语义吞掉普通 panic。
 4. `exec`/`exec_with_ctx` 和 `exec_rows`/`exec_rows_with_ctx`/`exec_with_opts` 分别封装流式内部 SQL 与物化受限 SQL；`ExecRowsTimeout`、`EXEC_ROWS_TIMEOUT`、`IN_TEST` 提供与 Go failpoint/测试 mock 对齐的注入点。
 5. 提供统计元历史来源常量、`duration_to_ts`、`is_special_global_index` 等被统计存储、自动分析和 DDL 逻辑消费的通用判断或编码规则。
@@ -19,7 +19,7 @@
 - `SqlValue`、`Row`、`ResultField`、`RecordSet`：内部 SQL 参数、物化结果和流式结果的轻量边界类型。
 - `SessionVariables`：保存全局变量访问器和刷新后的统计会话快照；布尔/整数使用原子量，字符串及列表使用 `RwLock`。公开 getter 返回标量或克隆值，不向调用方暴露锁守卫。
 - `SessionContext` 与 `SessionPool`：前者提供变量、事务、SQL 执行器、系统变量设置和时区位置；后者通过 `with_session` 将归还策略留给具体池实现。
-- `update_sctx_vars_for_stats`、`call_with_sctx`、`get_current_prune_mode`：池化会话刷新和使用的主入口。
+- `StatsSessionVarsSnapshot`、`StatsSessionVarsRestore`、`update_sctx_vars_for_stats`、`call_with_sctx`、`get_current_prune_mode`：池化会话快照、恢复、刷新和使用的主入口。
 - `wrap_txn`、私有 `finish_transaction`、`get_start_ts`：悲观事务包装、提交/回滚和事务版本读取。
 - `exec`、`exec_with_ctx`、`exec_rows`、`exec_rows_with_ctx`、`exec_with_opts`：内部 SQL 执行入口；其中 `exec_with_opts` 只接受选项，执行上下文固定为 `STATS_CONTEXT`。
 - `duration_to_ts`：把毫秒物理时间编码到 TiDB TSO 的高位（左移 18 位）。

@@ -18,6 +18,7 @@
 use crate::{
     service::MVService,
     service_settings::{Config, TaskBackpressureConfig},
+    task_handler::MLogAnalyzeTask,
     task_handler_test::{MockSessionPool, TestHelper, make_service, wait_until},
     time_proxy::current_clock,
 };
@@ -42,6 +43,7 @@ fn TestNewMVServiceConfig() {
     config.retry_base_delay = Duration::from_secs(3);
     config.retry_max_delay = Duration::from_secs(21);
     config.server_consistent_hash_replicas = 17;
+    config.mlog_analyze_task_concurrency = 5;
     config.task_backpressure = TaskBackpressureConfig {
         cpu_threshold: 0.7,
         mem_threshold: 0.8,
@@ -49,6 +51,7 @@ fn TestNewMVServiceConfig() {
     };
     let service = make_service(helper, config);
     assert_eq!(service.task_concurrency(), (2, 1));
+    assert_eq!(service.mlog_analyze_executor.max_concurrency(), 5);
     assert_eq!(service.refresh_task_concurrency_ratio(), 0.6);
     assert_eq!(service.fetch_interval(), Duration::from_secs(37));
     assert_eq!(
@@ -116,6 +119,7 @@ fn TestMVServiceUpdateConfigs() {
     };
     service.set_task_backpressure_config(backpressure).unwrap();
     assert_eq!(service.task_backpressure_config(), backpressure);
+    assert!(service.mlog_analyze_executor.has_backpressure_controller());
     service
         .set_task_backpressure_config(TaskBackpressureConfig::default())
         .unwrap();
@@ -123,6 +127,7 @@ fn TestMVServiceUpdateConfigs() {
         service.task_backpressure_config(),
         TaskBackpressureConfig::default()
     );
+    assert!(!service.mlog_analyze_executor.has_backpressure_controller());
     assert!(
         service
             .set_task_backpressure_config(TaskBackpressureConfig {
@@ -160,6 +165,86 @@ fn TestMVServiceUpdateConfigs() {
     assert_eq!(service.task_concurrency(), (9, 1));
     service.set_task_max_concurrency(2);
     assert_eq!(service.task_concurrency(), (1, 1));
+}
+
+fn mlog_analyze_task(id: i64) -> (i64, MLogAnalyzeTask) {
+    (
+        id,
+        MLogAnalyzeTask {
+            schema_name: "test".to_owned(),
+            log_name: format!("mlog_{id}"),
+            reason: "too many modifications".to_owned(),
+            ratio: 0.5,
+        },
+    )
+}
+
+#[test]
+fn TestMVServiceMLogAnalyzeScanSubmitsTasks() {
+    let helper = Arc::new(TestHelper::default());
+    helper.set_analyze_tasks(BTreeMap::from([mlog_analyze_task(42)]));
+    let service = make_service(helper.clone(), Config::default());
+    assert!(service.sch.init());
+    service.sch.refresh().unwrap();
+    service.mlog_analyze_executor.run();
+
+    service.maybe_scan_mlog_analyze(current_clock().now());
+    wait_until(|| helper.analyze_calls.lock().unwrap().as_slice() == [42]);
+    wait_until(|| !service.mlog_analyze_task_submitted_for_test(42));
+
+    service.mlog_analyze_executor.close();
+}
+
+#[test]
+fn TestMVServiceMLogAnalyzeScanFailureWaitsUntilNextInterval() {
+    let helper = Arc::new(TestHelper::default());
+    helper.set_analyze_fetch_error(Some("scan failed".to_owned()));
+    let service = make_service(helper.clone(), Config::default());
+    let now = current_clock().now();
+
+    service.maybe_scan_mlog_analyze(now);
+    wait_until(|| helper.analyze_fetch_calls.load(Ordering::SeqCst) == 1);
+    service.maybe_scan_mlog_analyze(now);
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(helper.analyze_fetch_calls.load(Ordering::SeqCst), 1);
+
+    service.mlog_analyze_executor.close();
+}
+
+#[test]
+fn TestMVServiceMLogAnalyzeTaskDedupAndNoImmediateRetry() {
+    let helper = Arc::new(TestHelper::default());
+    helper.set_analyze_delay(Duration::from_millis(50));
+    let service = make_service(helper.clone(), Config::default());
+    service.mlog_analyze_executor.run();
+    let tasks = BTreeMap::from([mlog_analyze_task(7)]);
+
+    service.analyze_mlogs_for_test(tasks.clone());
+    service.analyze_mlogs_for_test(tasks);
+    wait_until(|| helper.analyze_calls.lock().unwrap().len() == 1);
+    wait_until(|| !service.mlog_analyze_task_submitted_for_test(7));
+    assert_eq!(helper.analyze_calls.lock().unwrap().as_slice(), [7]);
+
+    service.mlog_analyze_executor.close();
+}
+
+#[test]
+fn TestMVServiceMLogAnalyzeSubmitRejectedCleansDedupState() {
+    let helper = Arc::new(TestHelper::default());
+    let service = make_service(helper, Config::default());
+    service.mlog_analyze_executor.close();
+
+    service.analyze_mlogs_for_test(BTreeMap::from([mlog_analyze_task(9)]));
+
+    assert!(!service.mlog_analyze_task_submitted_for_test(9));
+    assert_eq!(
+        service
+            .mlog_analyze_executor
+            .metrics
+            .rejected
+            .load(Ordering::SeqCst),
+        1
+    );
 }
 
 #[test]

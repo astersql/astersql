@@ -347,6 +347,8 @@ pub struct TableInfo {
     pub name: String,
     /// 视图不参与自动分析。
     pub view: bool,
+    /// 物化视图日志由 MVService 独立调度分析。
+    pub materialized_view_log: bool,
     pub stats: Option<TableStats>,
     pub indexes: Vec<IndexInfo>,
     pub partitions: Vec<Partition>,
@@ -469,7 +471,7 @@ pub fn random_pick_one_table_and_try_auto_analyze(
             if !window_open() {
                 return Vec::new();
             }
-            if table.view || locked.contains(&table.id) {
+            if table.view || table.materialized_view_log || locked.contains(&table.id) {
                 continue;
             }
             // 非分区表：直接尝试整表/索引分析。

@@ -25,7 +25,7 @@ use crate::{
     service_settings::Config,
     task_handler::{
         ERR_MV_LOG_PURGE_HANDLER_NOT_REGISTERED, ERR_MV_REFRESH_HANDLER_NOT_REGISTERED,
-        ERR_MV_TASK_CANCELED_MANUALLY, MVTaskHandler, SessionPool,
+        ERR_MV_TASK_CANCELED_MANUALLY, MLogAnalyzeTask, MVTaskHandler, SessionPool,
     },
     time_proxy::{Timestamp, current_clock},
 };
@@ -56,6 +56,12 @@ pub(crate) struct TestHelper {
     logs: Mutex<BTreeMap<i64, Timestamp>>,
     views: Mutex<BTreeMap<i64, Timestamp>>,
     fetch_views_error: Mutex<Option<String>>,
+    analyze_tasks: Mutex<BTreeMap<i64, MLogAnalyzeTask>>,
+    analyze_fetch_error: Mutex<Option<String>>,
+    analyze_error: Mutex<Option<String>>,
+    analyze_delay: Mutex<Duration>,
+    pub(crate) analyze_fetch_calls: AtomicUsize,
+    pub(crate) analyze_calls: Mutex<Vec<i64>>,
     pub(crate) fetch_logs_calls: AtomicUsize,
     pub(crate) fetch_views_calls: AtomicUsize,
     pub(crate) last_refresh_id: AtomicI64,
@@ -79,6 +85,12 @@ impl Default for TestHelper {
             logs: Mutex::new(BTreeMap::new()),
             views: Mutex::new(BTreeMap::new()),
             fetch_views_error: Mutex::new(None),
+            analyze_tasks: Mutex::new(BTreeMap::new()),
+            analyze_fetch_error: Mutex::new(None),
+            analyze_error: Mutex::new(None),
+            analyze_delay: Mutex::new(Duration::ZERO),
+            analyze_fetch_calls: AtomicUsize::new(0),
+            analyze_calls: Mutex::new(Vec::new()),
             fetch_logs_calls: AtomicUsize::new(0),
             fetch_views_calls: AtomicUsize::new(0),
             last_refresh_id: AtomicI64::new(0),
@@ -111,6 +123,18 @@ impl TestHelper {
     ) {
         *self.logs.lock().unwrap() = logs;
         *self.views.lock().unwrap() = views;
+    }
+
+    pub(crate) fn set_analyze_tasks(&self, tasks: BTreeMap<i64, MLogAnalyzeTask>) {
+        *self.analyze_tasks.lock().unwrap() = tasks;
+    }
+
+    pub(crate) fn set_analyze_fetch_error(&self, error: Option<String>) {
+        *self.analyze_fetch_error.lock().unwrap() = error;
+    }
+
+    pub(crate) fn set_analyze_delay(&self, delay: Duration) {
+        *self.analyze_delay.lock().unwrap() = delay;
     }
 
     fn set_server_responses(&self, responses: Vec<Result<BTreeMap<String, ServerInfo>, String>>) {
@@ -252,6 +276,35 @@ impl MVTaskHandler for TestHelper {
             .iter()
             .map(|(id, next)| (*id, MViewTask::new(*id, *next)))
             .collect())
+    }
+
+    fn load_all_tidb_mv_log_analyze_tasks(
+        &self,
+        _ctx: &Cancellation,
+        _session_pool: &dyn SessionPool,
+    ) -> Result<BTreeMap<i64, MLogAnalyzeTask>, String> {
+        self.analyze_fetch_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.analyze_fetch_error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(self.analyze_tasks.lock().unwrap().clone())
+    }
+
+    fn analyze_mv_log(
+        &self,
+        _ctx: &Cancellation,
+        _session_pool: &dyn SessionPool,
+        mlog_id: i64,
+    ) -> Result<(), String> {
+        self.analyze_calls.lock().unwrap().push(mlog_id);
+        let delay = *self.analyze_delay.lock().unwrap();
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+        if let Some(error) = self.analyze_error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 

@@ -378,6 +378,29 @@ fn test_random_pick_one_table_and_try_auto_analyze_picks_unanalyzed_table() {
     );
 }
 
+#[test]
+fn test_random_pick_one_table_and_try_auto_analyze_commit_e51a850() {
+    let mut log = table_with_stats(1, "$mlog$t", unanalyzed_stats());
+    log.materialized_view_log = true;
+    let mut schemas = vec![SchemaInfo {
+        name: "test".into(),
+        tables: vec![log, table_with_stats(2, "ordinary", unanalyzed_stats())],
+        ..Default::default()
+    }];
+    let requests = random_pick_one_table_and_try_auto_analyze(
+        &mut schemas,
+        &HashSet::new(),
+        0.6,
+        PartitionPruneMode::Dynamic,
+        2,
+        1,
+        3,
+        || true,
+    );
+    assert_eq!(1, requests.len());
+    assert_eq!(vec!["test", "ordinary"], requests[0].params);
+}
+
 // test_auto_analyze_locked_table 对应 Go 的 TestAutoAnalyzeLockedTable：锁表时跳过、解锁后重新触发。
 #[test]
 fn test_auto_analyze_locked_table() {
