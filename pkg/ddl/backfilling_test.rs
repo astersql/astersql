@@ -38,7 +38,9 @@ use crate::backfilling_dist_executor::{
     BackfillDistExecutor, BackfillStep, BackfillTaskMeta, ExecutorError,
 };
 use crate::backfilling_operators::{IndexRecord, TableScanTask, TableScanWorker};
-use crate::index::{ReorgType, pick_backfill_type};
+use crate::index::{
+    JobErrorKind, ReorgType, is_retryable_error, is_retryable_job_error, pick_backfill_type,
+};
 use crate::reorg::{SqlMode, new_reorg_expression_context, new_reorg_table_mutate_context};
 
 /// 测试辅助函数：由字节切片构造 KV 存储中的 key。
@@ -136,6 +138,43 @@ fn test_index_info_not_found_is_non_retryable() {
         .expect_err("missing index metadata must fail");
     assert_eq!(ExecutorError::IndexInfoNotFound(2), error);
     assert!(!BackfillDistExecutor::is_retryable_error(&error));
+}
+
+#[derive(Debug)]
+struct AnnotatedJobError(JobErrorKind);
+
+impl std::fmt::Display for AnnotatedJobError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "wrapped: {}", self.0)
+    }
+}
+
+impl std::error::Error for AnnotatedJobError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// PD TSO stream setup/closure failures are transient during reorg and retain
+/// their retry identity through wrappers and the distributed executor policy.
+#[test]
+#[allow(non_snake_case)]
+fn TestBackfillRetryableErrors() {
+    for error in [
+        JobErrorKind::PdClientCreateTsoStream,
+        JobErrorKind::PdClientTsoStreamClosed,
+    ] {
+        assert!(is_retryable_error(&error, false));
+
+        let wrapped = AnnotatedJobError(error);
+        assert!(is_retryable_error(&wrapped, false));
+        assert!(BackfillDistExecutor::is_retryable_error(&error));
+        assert!(is_retryable_job_error(&error, 0));
+        assert!(!is_retryable_job_error(&error, 4));
+    }
+
+    let unrelated = JobErrorKind::PdClientProtoUnmarshal;
+    assert!(!is_retryable_error(&unrelated, false));
 }
 
 /// 验证回填方式的选择逻辑。

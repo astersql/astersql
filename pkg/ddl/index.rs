@@ -24,6 +24,8 @@
 //   重试错误判定以及分布式任务键（task key）的生成等辅助逻辑。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error as StdError;
+use std::fmt;
 
 /// Select the on-disk global-index format using the same compatibility rules as Go.
 ///
@@ -925,19 +927,67 @@ pub enum JobErrorKind {
     DuplicateKey,
     /// 作业被用户取消。
     Cancelled,
+    /// PD client 创建 TSO stream 时遇到的瞬时错误。
+    PdClientCreateTsoStream,
+    /// PD client 的 TSO stream 意外关闭。
+    PdClientTsoStreamClosed,
+    /// PD client 无法反序列化响应；该错误不属于 TSO stream 瞬时错误。
+    PdClientProtoUnmarshal,
     /// 未知错误。
     Unknown,
 }
-/// 判断错误是否可重试：写冲突、Region 不可用、超时属于瞬时错误可重试；
-/// 未知错误由 `retry_unknown` 决定。
-pub fn is_retryable_error(error: JobErrorKind, retry_unknown: bool) -> bool {
-    matches!(
-        error,
-        JobErrorKind::WriteConflict | JobErrorKind::RegionUnavailable | JobErrorKind::Timeout
-    ) || (error == JobErrorKind::Unknown && retry_unknown)
+
+impl fmt::Display for JobErrorKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::WriteConflict => "write conflict",
+            Self::RegionUnavailable => "region unavailable",
+            Self::Timeout => "operation timed out",
+            Self::DuplicateKey => "duplicate key",
+            Self::Cancelled => "DDL job cancelled",
+            Self::PdClientCreateTsoStream => "PD client failed to create TSO stream",
+            Self::PdClientTsoStreamClosed => "PD client TSO stream closed",
+            Self::PdClientProtoUnmarshal => "PD client failed to unmarshal response",
+            Self::Unknown => "unknown DDL job error",
+        })
+    }
+}
+
+impl StdError for JobErrorKind {}
+
+fn job_error_kind(error: &(dyn StdError + 'static)) -> Option<JobErrorKind> {
+    let mut current = Some(error);
+    while let Some(candidate) = current {
+        if let Some(kind) = candidate.downcast_ref::<JobErrorKind>() {
+            return Some(*kind);
+        }
+        current = candidate.source();
+    }
+    None
+}
+
+/// 判断错误是否可重试：写冲突、Region 不可用、超时以及 PD TSO stream
+/// 创建/关闭错误属于瞬时错误；错误身份会沿 `source` 链追溯，未知错误由
+/// `retry_unknown` 决定。
+pub fn is_retryable_error(error: &(dyn StdError + 'static), retry_unknown: bool) -> bool {
+    match job_error_kind(error) {
+        Some(
+            JobErrorKind::WriteConflict
+            | JobErrorKind::RegionUnavailable
+            | JobErrorKind::Timeout
+            | JobErrorKind::PdClientCreateTsoStream
+            | JobErrorKind::PdClientTsoStreamClosed,
+        ) => true,
+        Some(JobErrorKind::Unknown) | None => retry_unknown,
+        Some(
+            JobErrorKind::DuplicateKey
+            | JobErrorKind::Cancelled
+            | JobErrorKind::PdClientProtoUnmarshal,
+        ) => false,
+    }
 }
 /// 判断作业级错误是否可重试：累计错误次数达到 5 次即放弃。
-pub fn is_retryable_job_error(error: JobErrorKind, error_count: i64) -> bool {
+pub fn is_retryable_job_error(error: &(dyn StdError + 'static), error_count: i64) -> bool {
     error_count + 1 < 5 && is_retryable_error(error, true)
 }
 

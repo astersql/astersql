@@ -25,6 +25,9 @@
 // - 回填流程的阶段划分（`BackfillStep`）与阶段执行器的选择逻辑
 //   （`BackfillDistExecutor`）。
 
+use std::error::Error as StdError;
+use std::fmt;
+
 use crate::backfilling::Key;
 use crate::backfilling_read_index::SortedKvMeta;
 
@@ -295,6 +298,27 @@ pub enum ExecutorError {
     Decode(MetaError),
 }
 
+impl fmt::Display for ExecutorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInitialized => formatter.write_str("backfill executor is not initialized"),
+            Self::IndexInfoNotFound(index_id) => {
+                write!(
+                    formatter,
+                    "backfill index metadata {index_id} was not found"
+                )
+            }
+            Self::LocalImportHasNoWriteAndIngest => {
+                formatter.write_str("local import has no write-and-ingest step")
+            }
+            Self::UnknownStep => formatter.write_str("unknown backfill step"),
+            Self::Decode(error) => write!(formatter, "decode backfill metadata failed: {error:?}"),
+        }
+    }
+}
+
+impl StdError for ExecutorError {}
+
 /// 分布式回填执行器，负责在单个执行节点上根据任务元数据
 /// 选择并驱动各阶段的执行。
 #[derive(Clone, Debug)]
@@ -361,8 +385,18 @@ impl BackfillDistExecutor {
 
     /// 判断错误是否可重试。Go 实现仅显式排除索引元数据缺失，其他未知错误
     /// 交给 `isRetryableError(err, true)` 并按可重试处理。
-    pub fn is_retryable_error(error: &ExecutorError) -> bool {
-        !matches!(error, ExecutorError::IndexInfoNotFound(_))
+    pub fn is_retryable_error(error: &(dyn StdError + 'static)) -> bool {
+        let mut current = Some(error);
+        while let Some(candidate) = current {
+            if matches!(
+                candidate.downcast_ref::<ExecutorError>(),
+                Some(ExecutorError::IndexInfoNotFound(_))
+            ) {
+                return false;
+            }
+            current = candidate.source();
+        }
+        crate::index::is_retryable_error(error, true)
     }
 
     /// 关闭执行器，释放其占用的资源（此处仅置标志位）。

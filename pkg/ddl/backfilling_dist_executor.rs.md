@@ -10,7 +10,7 @@
 2. 用 `BackfillSubTaskMeta` 表达一个物理表键区间及各阶段产物，包括快照 `ts`、range job/split keys、数据/统计文件、按索引分组的 `SortedKvMeta` 与兼容旧版本的单组元数据。
 3. 通过 `marshal`/`unmarshal` 和私有 `put_*`/`take_*` 辅助函数维护 Rust 自定义二进制协议；通过 `decode_backfill_subtask_meta`、`write_external_backfill_subtask_meta` 在内联元数据和 `ExternalMetaStorage` 之间拆分/合并字段。
 4. 用 `BackfillStep` 和 `BackfillDistExecutor::get_step_executor` 校验初始化状态、索引存在性以及本地/全局导入模式的阶段合法性。
-5. 明确执行器契约：`is_idempotent` 恒为真；`IndexInfoNotFound` 不可重试，其他 `ExecutorError` 当前均可重试；`close` 只维护本地关闭标志。
+5. 明确执行器契约：`is_idempotent` 恒为真；沿标准错误 source 链遇到 `IndexInfoNotFound` 时不可重试，其他错误委托 `index::is_retryable_error(error, true)`，从而保留 PD TSO stream 瞬时错误身份；`close` 只维护本地关闭标志。
 
 ## 主要符号
 
@@ -25,7 +25,7 @@
 - `decode_backfill_subtask_meta`：解码内联载荷；当存在路径且提供 storage 时再读外部载荷，只把外置字段合并回来，最后统一应用兼容修正。
 - `write_external_backfill_subtask_meta`：设置外部路径，并把清空路径及内联字段后的副本写入外部存储；未提供 storage 时是无操作成功。
 - `BackfillStep`：`Init`、`ReadIndex`、`MergeSort`、`WriteAndIngest`、`MergeTemporaryIndex`、`Done` 六个阶段。
-- `BackfillDistExecutor`：持有 `task_id`、可选任务元数据、当前节点可用索引 ID 和关闭标志；公开 `new`、`init`、`get_step_executor`、`is_idempotent`、`is_retryable_error`、`close`、`is_closed`。
+- `BackfillDistExecutor`：持有 `task_id`、可选任务元数据、当前节点可用索引 ID 和关闭标志；公开 `new`、`init`、`get_step_executor`、`is_idempotent`、`is_retryable_error`、`close`、`is_closed`。重试入口接受标准 `Error` trait object，不把调用面限制为本文件的 `ExecutorError`。
 
 ## 执行流程
 
@@ -51,7 +51,7 @@
 
 ## 依赖与调用关系
 
-crate 边界由 [`pkg/ddl/Cargo.toml`](Cargo.toml) 确认：crate 名为 `astersql-ddl`、入口为 `lib.rs`。本文件直接依赖同 crate 的 `backfilling::Key` 和 `backfilling_read_index::SortedKvMeta`，没有直接使用外部 crate；其上层/下层关系主要通过数据类型连接：
+crate 边界由 [`pkg/ddl/Cargo.toml`](Cargo.toml) 确认：crate 名为 `astersql-ddl`、入口为 `lib.rs`。本文件直接依赖同 crate 的 `backfilling::Key`、`backfilling_read_index::SortedKvMeta` 和 `index::is_retryable_error`，错误遍历使用标准库 `std::error::Error`，没有直接使用外部 crate；其上层/下层关系主要通过数据类型连接：
 
 - 上游规划：[`backfilling_dist_scheduler.rs`](backfilling_dist_scheduler.rs) 创建 `BackfillTaskMeta`/`BackfillSubTaskMeta`、决定 `BackfillStep`、聚合 `BackfillTaskSummary`。
 - 下游阶段：[`backfilling_merge_sort.rs`](backfilling_merge_sort.rs) 调用 `write_external_backfill_subtask_meta`；`backfilling_merge_temp.rs` 和 `backfilling_import_cloud.rs` 消费 `BackfillSubTaskMeta`。
@@ -68,7 +68,7 @@ RustCodeGraph 对 `BackfillDistExecutor`、`decode_backfill_subtask_meta`、`wri
 - 如果内联载荷带 `external_path` 但调用者没有提供 storage，解码仍成功，外置字段保持内联载荷中的值（正常 `marshal` 会清空这些字段）。这是一种允许延迟解析指针的边界，不等同于已得到完整元数据。
 - `apply_compatibility` 以空 `row_start`/空 `meta_groups` 判断旧格式；合法的新格式若确实使用空起点，也会从 legacy 字段补值。修改兼容判据必须同时核对 v7.5 单索引数据。
 - `get_step_executor` 在任何阶段选择前验证全部 `element_ids`；缺失返回 `IndexInfoNotFound(id)`。`Init`、`Done` 和未来未知阶段都返回 `UnknownStep`；本地模式的 `WriteAndIngest` 单独返回 `LocalImportHasNoWriteAndIngest`。
-- 重试策略只把 `IndexInfoNotFound` 判为不可重试。它比 Go 的完整分类更粗：Go 还委托 `common.IsRetryableError`/`isRetryableError`，Go 测试中确认的“磁盘空间确定不足不可重试”没有对应的 Rust `ExecutorError` 变体；扩展错误模型时不可简单沿用“除索引缺失外全部重试”。
+- 重试策略沿 source 链把 `IndexInfoNotFound` 判为不可重试，随后委托统一的 DDL 分类器并以 `retry_unknown=true` 保持既有未知错误策略。该路径能识别直接或包装的 PD TSO stream 创建/关闭瞬时错误。它仍比 Go 的完整分类更粗：Go 还委托 `common.IsRetryableError`，Go 测试中确认的“磁盘空间确定不足不可重试”没有对应的 Rust `ExecutorError` 变体；扩展错误模型时不可简单沿用未知错误回退。
 
 ## 并发与资源生命周期
 
@@ -86,7 +86,7 @@ RustCodeGraph 对 `BackfillDistExecutor`、`decode_backfill_subtask_meta`、`wri
 - Go 的 `BackfillTaskMeta` 内嵌完整 `model.Job`；Rust 将其缩为 `job_id/schema_id/table_id` 等标量，并额外含 `batch_size/max_write_speed`。Rust 当前不能仅凭该结构重建 Go `newBackfillStepExecutor` 所需的完整 job/table/runtime 上下文。
 - Go `backfillDistExecutor` 嵌入 `BaseTaskExecutor`，`Init` 解码框架任务，`GetStepExecutor` 构造真实 read-index/merge-sort/cloud-import/merge-temp executor，`Close` 释放基类资源；Rust 门面只保存元数据、验证已有索引 ID、返回 `BackfillStep` 并设置关闭标志。
 - Go `decodeBackfillSubTaskMeta`/`writeExternalBackfillSubTaskMeta` 已面向 `storeapi.Storage`；Rust 用本地 trait 解耦，且解码函数当前没有生产接线。
-- Go 的重试分类能识别通用可重试错误和确定的环境失败；Rust 类型模型只特判 `IndexInfoNotFound`。因此 Rust 是聚焦移植而不是 Go 文件的完整等价实现。
+- Go 的重试分类能识别通用可重试错误和确定的环境失败；Rust 先排除 `IndexInfoNotFound`，再复用统一 DDL 分类器，已覆盖本提交的直接/包装 PD TSO stream 错误，但尚未覆盖全部环境错误。因此 Rust 是聚焦移植而不是 Go 文件的完整等价实现。
 
 ## 扩展指南
 

@@ -97,9 +97,9 @@ fn analyze_decision_tuple_matches_go_proceed_contract() {
 
 #[test]
 fn job_retry_uses_go_next_error_threshold_and_unknown_policy() {
-    assert!(is_retryable_job_error(JobErrorKind::Unknown, 3));
-    assert!(!is_retryable_job_error(JobErrorKind::Unknown, 4));
-    assert!(!is_retryable_job_error(JobErrorKind::WriteConflict, 4));
+    assert!(is_retryable_job_error(&JobErrorKind::Unknown, 3));
+    assert!(!is_retryable_job_error(&JobErrorKind::Unknown, 4));
+    assert!(!is_retryable_job_error(&JobErrorKind::WriteConflict, 4));
 }
 
 #[test]
