@@ -4,14 +4,14 @@
 
 ## 文件定位
 
-范围爆炸时记录 fallback，并把未安全用于 range 的条件送回残留条件，保证正确性不依赖优化是否成功。
+范围爆炸时记录内存 fallback，并把未安全用于 range 的条件送回残留条件；无效 TIMESTAMP 端点的语义 fallback 同样保留条件，但不伪装成内存超限事件。
 
 ## 核心职责
 
 1. 识别单列或复合索引前缀上的 EQ、NullEQ、IN、IS NULL 和范围谓词，合并同一列的多个约束，并保持“索引列必须从第一列连续命中”的不变量（`getPotentialEqOrInColOffset`、`ExtractEqAndInCondition`）。
 2. 分别处理 CNF 与 DNF：CNF 先取连续 EQ/IN 前缀，再为下一列附加范围；DNF 必须逐个 OR 分支都能得到 access range，否则退化为全范围并保留整体 filter（`detachCNFCondAndBuildRangeForIndex`、`detachDNFCondAndBuildRangeForIndex`）。
 3. 在多个 CNF 子项、点范围与非点范围之间选择更有选择性的结果；修复开关 `Fix54337` 控制是否尝试 subset/intersection，`Fix44389` 控制特定非点多列结果的选择（`extractBestCNFItemRanges`、`mergeTwoCNFRanges`、`chooseBetweenRangeAndPoint`）。
-4. 遵守 `rangeMaxSize` 的内存上限。范围爆炸时记录 fallback，并把未安全用于 range 的条件送回残留条件，保证正确性不依赖优化是否成功。
+4. 遵守 `rangeMaxSize` 的内存上限。范围爆炸时记录 fallback，并把未安全用于 range 的条件送回残留条件；`points2Ranges` 报告无效 TIMESTAMP 端点时也回退宽范围，但由 ranger 区分语义回退与内存记录。
 5. 为 `index(tidb_shard(a), a, ...)` 补生成列前缀条件；EQ 计算一个 shard 值，IN 展开为若干 `(tidb_shard(a)=x AND a=v)` 的析取（`AddExpr4EqAndInCondition` 及 `AddGcColumn*`）。
 6. 提供选择率估算和规则优化使用的轻量辅助：按单列提取条件、按列合并 DNF item、去重追加条件（`ExtractAccessConditionsForColumn`、`DetachCondsForColumn`、`MergeDNFItems4Col`、`AppendConditionsIfNotExist`）。
 
@@ -65,7 +65,7 @@
 
 ## 错误处理与边界
 
-可恢复的构造/求值错误通过 `GoResult<T> = Result<T, errors::Error>` 向上传递，并在 `UnionRanges`、表达式求值或端点构造边界使用 `errors::Trace` 保留错误链。range intersection 的接口以 `Option` 表示失败；失败时不返回不可信交集，而是退回候选选择启发式。内存超限不是函数错误：上下文记录 fallback，函数返回更宽的 range 并保留额外 filter。
+可恢复的构造/求值错误通过 `GoResult<T> = Result<T, errors::Error>` 向上传递，并在 `UnionRanges`、表达式求值或端点构造边界使用 `errors::Trace` 保留错误链。range intersection 的接口以 `Option` 表示失败；失败时不返回不可信交集，而是退回候选选择启发式。内存超限不是函数错误：上下文记录 fallback，函数返回更宽的 range 并保留额外 filter。无效 TIMESTAMP 端点也是成功的安全回退，但 `detachDNFCondAndBuildRangeForIndex` 不再额外调用 `RecordRangeFallback`，避免把语义原因记成内存告警。
 
 重要正确性边界包括：DNF 任一可满足分支无 access 条件时不能只扫描其它分支；nullable unique index 的 `col <=> NULL` 不进入 point-get 等值路径；不同 collation 的字符串条件不能直接视为等值前缀；非整数严格不等式不参与“边界合成等值”路径；前缀索引条件通常必须重检；参数或 deferred 常量不作为稳定的相同值依据。
 

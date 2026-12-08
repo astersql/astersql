@@ -1375,3 +1375,57 @@ fn test_analyze_columnar_index() {
         assert!(vector_column.buckets.is_empty() && vector_column.top_n.is_empty());
     });
 }
+
+/// A partial-index predicate whose TIMESTAMP range is only approximate cannot
+/// prove implication. Exact predicate matching remains eligible.
+#[test]
+#[allow(non_snake_case)]
+fn TestPartialIndexInvalidTimestampRange() {
+    run_under_cascades(|_domain, tk| {
+        tk.MustExec("use test", Vec::new());
+        tk.MustExec("set time_zone = 'UTC'", Vec::new());
+        tk.MustExec("set sql_mode = 'ALLOW_INVALID_DATES'", Vec::new());
+        tk.MustExec(
+            "create table t_invalid_timestamp (k int, ts timestamp, index idx(k) where ts < '0000-00-00 12:00:00')",
+            Vec::new(),
+        );
+        tk.MustExec(
+            "insert into t_invalid_timestamp values (0, '0000-00-00 00:00:00'), (1, '2017-03-01 00:00:00')",
+            Vec::new(),
+        );
+        assert_query_rows(
+            tk,
+            "select k from t_invalid_timestamp ignore index (idx) where ts >= '2017-03-01'",
+            &[&["1"]],
+        );
+        assert_query_rows(
+            tk,
+            "select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'",
+            &[&["1"]],
+        );
+        let fallback_plan = tk
+            .MustQuery(
+                "explain select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'",
+                Vec::new(),
+            )
+            .Rows();
+        assert!(
+            fallback_plan
+                .iter()
+                .any(|row| row.iter().any(|value| value.contains("IndexFullScan"))),
+            "invalid TIMESTAMP implication must fall back to a full scan: {fallback_plan:?}"
+        );
+        assert!(
+            fallback_plan
+                .iter()
+                .all(|row| row.iter().all(|value| !value.contains("IndexRangeScan"))),
+            "invalid TIMESTAMP implication must not produce an index range: {fallback_plan:?}"
+        );
+
+        assert_explain_uses_index(
+            tk,
+            "select k from t_invalid_timestamp force index (idx) where ts < '0000-00-00 12:00:00'",
+            "idx",
+        );
+    });
+}

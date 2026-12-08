@@ -39,7 +39,7 @@
 
 1. 为返回的访问条件和每个 `TableFilters` 的“已消费”标记分配容器。
 2. 对当前索引列遍历尚未消费的表过滤。若第一待匹配列首先遇到“列 = 常量”，说明前面的 range detach 已发生 fallback；函数立即返回空访问条件和原过滤副本，避免在没有相关列条件时触发错误的范围重建。
-3. “列 = 常量”或“列 = 相关列”均可延长连续前缀。每次匹配都会通过 `PlanContext -> ExprCtx` 设置跳过计划缓存的原因。只有完整索引列（`IdxColLens[index] == -1`）才从残留过滤中移除并由 `mark_const_col` 标记；前缀索引必须保留过滤以复核被截断的值。
+3. “列 = 常量”或“列 = 相关列”均可延长连续前缀。每次匹配都会通过 `PlanContext -> ExprCtx` 设置跳过计划缓存的原因。只有完整索引列（`IdxColLens[index] == -1`）才可标记为 `ConstCols`；一旦连续后缀中出现 TIMESTAMP 列，该列和后续后缀谓词即使已用于 access 也继续保留为 residual，以便运行时发现无效日历端点、丢弃该后缀范围时仍能过滤。前缀索引同样必须保留过滤以复核被截断的值。
 4. 若等值未匹配，再寻找 `<`、`<=`、`>`、`>=` 与相关列的比较。命中后把它作为前缀末端访问条件，但始终保留在残留过滤中，然后提前返回；范围条件不能继续扩展等值前缀。
 5. 某一列完全未匹配时终止前缀扫描。随后额外检查 `IndexFilters`：Rust detacher 可能把完整索引列的常量等值保留在这里，因此只补记 `ConstCols`，不移动或删除该过滤。
 6. 最终返回新访问条件和所有未消费的 `TableFilters`。直接调用者 `logical_datasource.rs:979-985` 把前者追加到 `AccessConds`，把后者写回路径。
@@ -98,7 +98,7 @@ Cargo 证据见 `pkg/planner/util/Cargo.toml`：上述 crate 都是 `astersql-pl
 
 - `IdxColLens` 与 `IdxCols`、传给 `ExtractCol2Len` 的索引列与长度必须同下标且长度足够，否则直接下标访问可能 panic。
 - `columnComparedWith` 明确拒绝非二元函数，避免读取不存在的参数；字符串列还必须通过 `CompatibleCollate`。
-- 前缀索引上的等值和相关范围过滤会保留为 residual filter，以防截断后的 range 只是原谓词的超集。
+- 前缀索引上的等值、相关范围过滤，以及相关 TIMESTAMP 等值开始的整个索引后缀都会保留为 residual filter；前两者防止前缀截断扩大结果，后者防止运行时无效端点回退后漏掉过滤。
 - `SplitCorColAccessCondFromFilters` 一旦提升相关条件就调用 `SetSkipPlanCache("Correlated subquery is not cached currently")`；这是兼容性/正确性保护，不是可忽略的性能提示。
 - `IsFullScanRange` 的 unsigned 语义只用于整数主键句柄；扩大该条件会改变边界值是否被视为全范围。
 - `CompareCol2Len` 的第一个返回值并不总表示可用于裁决的全序；第二个返回值为 `false` 时，调用者必须用其他准则决定胜者。

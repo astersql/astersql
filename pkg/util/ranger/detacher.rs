@@ -1222,7 +1222,6 @@ impl rangeDetacher<'_, '_> {
                 points2Ranges(self.sctx, points, &tmpNewTp, self.rangeMaxSize)
                     .map_err(errors::Trace)?;
             if rangeFallback {
-                self.sctx.RecordRangeFallback(self.rangeMaxSize);
                 return Ok((FullRange(), Vec::new(), Vec::new(), true, -1));
             }
             totalRanges.extend(ranges.clone());

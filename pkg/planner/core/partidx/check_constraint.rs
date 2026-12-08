@@ -144,7 +144,7 @@ pub trait ConstraintContext {
         column: &Column,
         column_length: i32,
         range_memory_quota: i64,
-    ) -> Result<Vec<Range>, RangeError>;
+    ) -> Result<(Vec<Range>, Vec<Expression>, Vec<Expression>), RangeError>;
 
     fn extract_access_conditions_for_column(
         &self,
@@ -196,7 +196,7 @@ impl ConstraintContext for StructuralContext {
         _column: &Column,
         _column_length: i32,
         _range_memory_quota: i64,
-    ) -> Result<Vec<Range>, RangeError> {
+    ) -> Result<(Vec<Range>, Vec<Expression>, Vec<Expression>), RangeError> {
         Err(RangeError(
             "range construction requires a planner ranger adapter".to_owned(),
         ))
@@ -313,11 +313,14 @@ fn implCompareExpr<C: ConstraintContext + ?Sized>(
         return false;
     };
     let predicate_expression = Expression::Scalar(predicate.clone());
-    let Ok(predicate_ranges) = context.build_column_ranges(&[predicate_expression], column, -1, 0)
+    let Ok((predicate_ranges, _, predicate_remained)) =
+        context.build_column_ranges(&[predicate_expression], column, -1, 0)
     else {
         return false;
     };
-    if predicate_ranges.is_empty() {
+    // A partial-index predicate needs an exact range. A wider semantic
+    // fallback cannot prove that the query filter implies the predicate.
+    if predicate_ranges.is_empty() || !predicate_remained.is_empty() {
         return false;
     }
 
@@ -325,7 +328,8 @@ fn implCompareExpr<C: ConstraintContext + ?Sized>(
     if column_conditions.is_empty() {
         return false;
     }
-    let Ok(filter_ranges) = context.build_column_ranges(&column_conditions, column, -1, 0) else {
+    let Ok((filter_ranges, _, _)) = context.build_column_ranges(&column_conditions, column, -1, 0)
+    else {
         return false;
     };
     if filter_ranges.is_empty() {
@@ -350,7 +354,8 @@ fn implIsNotNull<C: ConstraintContext + ?Sized>(
     if column_conditions.is_empty() {
         return false;
     }
-    let Ok(ranges) = context.build_column_ranges(&column_conditions, target_column, -1, 0) else {
+    let Ok((ranges, _, _)) = context.build_column_ranges(&column_conditions, target_column, -1, 0)
+    else {
         return false;
     };
     !ranges.is_empty()

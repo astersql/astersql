@@ -27,6 +27,13 @@ use crate::{
     codec, collate, errctx, errors, format, mysql, types,
 };
 
+/// Requests a wider range while retaining the original predicate as a filter.
+const ERR_INVALID_TIMESTAMP_RANGE: &str = "invalid TIMESTAMP range endpoint";
+
+fn is_invalid_timestamp_range(error: &errors::Error) -> bool {
+    error.to_string() == ERR_INVALID_TIMESTAMP_RANGE
+}
+
 // validInterval 对应 Go 的 validInterval。
 // 它把低/高端点编码成 KV key，再结合开闭区间调整边界，用字节序比较判断区间是否非空。
 fn validInterval(
@@ -145,24 +152,29 @@ fn estimateMemUsageForPoints2Ranges(rangePoints: &[point]) -> i64 {
 // points2Ranges build index ranges from range points.
 // Only one column is built there. If there're multiple columns, use appendPoints2Ranges.
 // rangeMaxSize is the max memory limit for ranges. O indicates no memory limit.
-// If the second return value is true, it means that the estimated memory usage of ranges exceeds rangeMaxSize and it falls back to full range.
-// points2Ranges 把单列端点构造成索引 Range；第二个返回值表示是否因内存配额回退到全范围。
+// The second return value reports fallback to full range because of invalid TIMESTAMP endpoints or the memory limit.
+// points2Ranges 把单列端点构造成索引 Range；第二个返回值表示是否因无效 TIMESTAMP 端点或内存配额回退到全范围。
 pub(crate) fn points2Ranges(
     sctx: &rangerctx::RangerContext,
     rangePoints: Vec<point>,
     newTp: &types::FieldType,
     rangeMaxSize: i64,
 ) -> Result<(Ranges, bool), errors::Error> {
-    let rangePoints = convertPointsInPlace(
+    let rangePoints = match convertPointsInPlace(
         sctx,
         rangePoints,
         newTp,
         mysql::HasNotNullFlag(newTp.GetFlag()),
         false,
-    )?;
+    ) {
+        Ok(range_points) => range_points,
+        Err(error) if is_invalid_timestamp_range(&error) => return Ok((FullRange(), true)),
+        Err(error) => return Err(errors::Trace(error)),
+    };
 
     // 先估算再真正构造 Range，避免长 IN 条件在超过内存配额后仍做大批分配。
     if rangeMaxSize > 0 && estimateMemUsageForPoints2Ranges(&rangePoints) > rangeMaxSize {
+        sctx.RecordRangeFallback(rangeMaxSize);
         let fullRange = if mysql::HasNotNullFlag(newTp.GetFlag()) {
             FullNotNullRange()
         } else {
@@ -216,6 +228,19 @@ pub(crate) fn convertPointInPlace(
         _ => {}
     }
 
+    if p.value.Kind() == types::KindMysqlTime && newTp.GetType() == mysql::TypeTimestamp {
+        let timestamp = p.value.GetMysqlTime();
+        // Validate in UTC before ConvertTo can normalize an invalid calendar date
+        // near a DST transition. UTC deliberately does not reject valid local
+        // wall-clock values that happen to fall in a DST gap.
+        if !timestamp.IsZero()
+            && let Err(error) = timestamp.GoTime(chrono_tz::UTC)
+        {
+            sctx.SetSkipPlanCache(&format!("{} when converting {}", error, p.value.String()));
+            return Err(errors::New(ERR_INVALID_TIMESTAMP_RANGE));
+        }
+    }
+
     // Go 的 ConvertTo 返回 (casted, err)：某些可容忍错误仍会返回修剪后的 casted 边界值。
     // Rust 用同样的“双返回值”形状表达，避免假设存在额外的 helper API。
     let mut casted = match p.value.ConvertTo(sctx.TypeCtx.clone(), newTp) {
@@ -244,8 +269,8 @@ pub(crate) fn convertPointInPlace(
                 && newTp.GetType() == mysql::TypeTimestamp
                 && err.Equal(&types::ErrWrongValue)
             {
-                // See issue #28424: query failed after add index
-                // Ignore conversion from Date[Time] to Timestamp since it must be either out of range or impossible date, which will not match a point select
+                // See issue #28424: query failed after add index.
+                // Keep calendar-valid out-of-range values as bounds; invalid dates were rejected above.
             } else if newTp.GetType() == mysql::TypeEnum && err.Equal(&types::ErrTruncated) {
                 // Ignore the types.ErrorTruncated when we convert TypeEnum values.
                 // We should cover Enum upper overflow, and convert to the biggest value.
@@ -357,8 +382,7 @@ fn estimateMemUsageForAppendPoints2Ranges(origin: &Ranges, rangePoints: &[point]
 // appended to point ranges. For example, we have an index (a, b), if the condition is (a > 1 and b = 2), then we can not
 // build a conjunctive ranges for this index.
 // rangeMaxSize is the max memory limit for ranges. O indicates no memory limit.
-// If the second return value is true, it means that the estimated memory usage of ranges after appending points exceeds
-// rangeMaxSize and the function rejects appending points to ranges.
+// The second return value reports that invalid TIMESTAMP endpoints or the memory limit prevented appending points.
 // appendPoints2Ranges 对应多列索引追加下一列等值/IN 点范围。
 fn appendPoints2Ranges(
     sctx: &rangerctx::RangerContext,
@@ -367,11 +391,16 @@ fn appendPoints2Ranges(
     newTp: &types::FieldType,
     rangeMaxSize: i64,
 ) -> Result<(Ranges, bool), errors::Error> {
-    let rangePoints = convertPointsInPlace(sctx, rangePoints, newTp, false, false)?;
+    let rangePoints = match convertPointsInPlace(sctx, rangePoints, newTp, false, false) {
+        Ok(range_points) => range_points,
+        Err(error) if is_invalid_timestamp_range(&error) => return Ok((origin, true)),
+        Err(error) => return Err(errors::Trace(error)),
+    };
     // 追加前先估算内存；超限时返回原范围并报告 fallback，不再做 fanout。
     if rangeMaxSize > 0
         && estimateMemUsageForAppendPoints2Ranges(&origin, &rangePoints) > rangeMaxSize
     {
+        sctx.RecordRangeFallback(rangeMaxSize);
         return Ok((origin, true));
     }
 
@@ -553,6 +582,7 @@ fn points2TableRanges(
 ) -> Result<(Ranges, bool), errors::Error> {
     let rangePoints = convertPointsInPlace(sctx, rangePoints, newTp, true, true)?;
     if rangeMaxSize > 0 && estimateMemUsageForPoints2Ranges(&rangePoints) > rangeMaxSize {
+        sctx.RecordRangeFallback(rangeMaxSize);
         return Ok((FullIntRange(mysql::HasUnsignedFlag(newTp.GetFlag())), true));
     }
 
@@ -613,7 +643,6 @@ fn buildColumnRange(
 
     if rangeFallback {
         // fallback 时所有 accessConditions 都变成 remained conditions，让上层保留过滤语义。
-        sctx.RecordRangeFallback(rangeMaxSize);
         return Ok((ranges, Vec::new(), accessConditions));
     }
     if colLen != types::UnspecifiedLength {
@@ -623,8 +652,8 @@ fn buildColumnRange(
 }
 
 // BuildTableRange builds range of PK column for PhysicalTableScan.
-// rangeMaxSize is the max memory limit for ranges. O indicates no memory limit. If you ask that all conds must be used
-// for building ranges, set rangeMemQuota to 0 to avoid range fallback.
+// rangeMaxSize limits the memory used by ranges; 0 disables only memory-limit fallback.
+// Conditions not represented by the returned ranges must still be applied as filters.
 // The second return value is the conditions used to build ranges and the third return value is the remained conditions.
 // If you use the function to build ranges for some access path, you need to update the path's access conditions and filter
 // conditions by the second and third return values respectively.
@@ -647,8 +676,8 @@ pub fn BuildTableRange(
 }
 
 // BuildColumnRange builds range from access conditions for general columns.
-// rangeMaxSize is the max memory limit for ranges. O indicates no memory limit. If you ask that all conds must be used
-// for building ranges, set rangeMemQuota to 0 to avoid range fallback.
+// rangeMemQuota limits the memory used by ranges; 0 disables only memory-limit fallback.
+// Conditions not represented by the returned ranges must still be applied as filters.
 // The second return value is the conditions used to build ranges and the third return value is the remained conditions.
 // If you use the function to build ranges for some access path, you need to update the path's access conditions and filter
 // conditions by the second and third return values respectively.
@@ -714,8 +743,7 @@ impl<'a, 'ctx> rangeDetacher<'a, 'ctx> {
                 rangeFallback = fallback;
             }
             if rangeFallback {
-                // 内存 fallback 发生在第 i 列时，Go 返回已使用条件 accessConds[:i] 和剩余条件 accessConds[i:]。
-                self.sctx.RecordRangeFallback(self.rangeMaxSize);
+                // 回退发生在第 i 列时，返回已使用条件 accessConds[:i] 和剩余条件 accessConds[i:]。
                 return Ok((ranges, accessConds[..i].to_vec(), accessConds[i..].to_vec()));
             }
         }
@@ -778,7 +806,6 @@ impl<'a, 'ctx> rangeDetacher<'a, 'ctx> {
             rangeFallback = fallback;
         }
         if rangeFallback {
-            self.sctx.RecordRangeFallback(self.rangeMaxSize);
             return Ok((
                 ranges,
                 accessConds[..eqAndInCount].to_vec(),

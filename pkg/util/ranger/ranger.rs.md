@@ -9,14 +9,14 @@
 1. **端点标准化与区间有效性**：`convertPointInPlace` 按目标 `FieldType` 转换 `Datum` 并修正开闭边界，`convertPointsInPlace` 成对处理端点、过滤空区间，`validInterval` 以 KV 编码后的字节序判断区间是否仍非空。
 2. **构造扫描范围**：`points2Ranges` 构造普通索引/列范围，`points2TableRanges` 构造整数 handle 表范围；`BuildColumnRange` 与 `BuildTableRange` 是对应公开入口。
 3. **构造多列索引范围**：`appendPoints2Ranges`、`appendPoints2IndexRange` 和 `AppendRanges2PointRanges` 只在已有前缀为点范围时追加下一列，并形成笛卡尔积；`rangeDetacher::buildRangeOnColsByCNFCond`、`buildCNFIndexRange` 把它们接入 CNF 条件拆分流程。
-4. **控制范围膨胀**：三组 `estimateMemUsage*` 在分配前估算结果内存；超过 `rangeMaxSize` 时返回较宽范围，并把未使用谓词保留为 remained conditions，不能把回退误解为丢弃过滤语义。
+4. **安全回退**：三组 `estimateMemUsage*` 在分配前估算结果内存；超过 `rangeMaxSize` 时返回较宽范围。日历无效的 TIMESTAMP 端点也触发语义回退。两类回退都把未使用谓词保留为 remained conditions，但只有内存回退调用 `RecordRangeFallback`。
 5. **区间规范化与前缀索引处理**：`UnionRanges` 对编码边界排序并合并重叠/相邻范围；`cutPrefixForPoints`、`CutDatumByPrefixLen`、`ReachPrefixLen` 处理前缀长度及开闭边界。
 6. **辅助表达与诊断**：`points2EqOrInCond` 从点集合恢复 `EQ`/`IN`/`IS NULL` 条件，`RangesToString` 和 `RangeSingleColToString` 把范围恢复为 SQL 条件文本。
 
 ## 主要符号
 
 - `validInterval(ec, loc, low, high) -> Result<bool, Error>`：分别编码左右端点；低端开区间和高端闭区间通过 `kv::Key::PrefixNext` 转成半开 KV 边界，最后要求编码后的左边界严格小于右边界。
-- `convertPointInPlace(sctx, p, newTp)`：调用 `Datum::ConvertTo`；转换失败时设置跳过 plan cache 的原因，并仅对 Year、Bit、数值溢出、非法时间到 Timestamp、Enum 截断等 Go 已定义场景采用容忍/钳制策略。转换值相对原值发生移动时，按起点/终点和开/闭属性调整 `point.excl`。
+- `convertPointInPlace(sctx, p, newTp)`：调用 `Datum::ConvertTo`；Date/Datetime 转 TIMESTAMP 前先用 UTC 校验日历合法性，避免 DST 调整把 `2017-02-30` 一类值变成可用窄边界，同时不拒绝合法的本地 DST 空洞时间。转换失败时设置跳过 plan cache 的原因，并仅对 Year、Bit、数值溢出、日历合法但超出 TIMESTAMP 范围、Enum 截断等 Go 已定义场景采用容忍/钳制策略。转换值相对原值发生移动时，按起点/终点和开/闭属性调整 `point.excl`。
 - `convertPointsInPlace(...)`：以两个 `point` 为一个区间；表范围将 `NULL`/`MinNotNull`/`MaxValue` 映射为有符号或无符号整数边界，`skipNull` 会丢弃上界为 `NULL` 的区间，并将有效端点压紧到返回向量前部。
 - `points2Ranges`、`points2TableRanges`：从端点对创建 `Range`。前者在 NOT NULL 类型回退到 `FullNotNullRange`，否则回退到 `FullRange`；后者回退到 `FullIntRange(unsigned)`。
 - `AppendRanges2PointRanges(pointRanges, ranges, rangeMaxSize)`：公开的多列范围拼接入口。追加范围的开闭属性来自后缀 `ranges`，collator 列表按前缀、后缀顺序拼接；超配额时原样返回 `pointRanges` 并令布尔值为 `true`。
@@ -38,7 +38,7 @@
 2. 为每个 access condition 调用 `points_impl::builder::build`，再通过 `builder::intersection` 累积端点交集；builder 记录的错误会立即向上传播。
 3. `newFieldType` 放宽字段类型；字符串端点在完成表达式比较后由 `convertStringFTToBinaryCollate` 切到 binary collation，以编码键顺序构造最终范围。
 4. 表路径调用 `points2TableRanges`，普通列路径调用 `points2Ranges`。两者先转换端点、过滤无效区间，再检查预计内存。
-5. 若超配额，`RangerContext::RecordRangeFallback` 记录回退，返回全范围、空 used conditions 和完整 remained conditions；否则返回精确范围和完整 used conditions。指定前缀长度的普通列结果还会执行 `UnionRanges(..., true)`。
+5. 若超配额，端点物化函数就地调用 `RangerContext::RecordRangeFallback`；若遇到无效 TIMESTAMP，则只报告语义回退。两者都返回宽范围、空 used conditions 和完整 remained conditions；否则返回精确范围和完整 used conditions。指定前缀长度的普通列结果还会执行 `UnionRanges(..., true)`。
 
 多列 CNF 索引路径由 `rangeDetacher::buildRangeOnColsByCNFCond` 驱动：第 1 个等值/IN 列经 `points2Ranges` 建立点范围，后续等值/IN 列经 `appendPoints2Ranges` 扩展；第一个非等值列的所有条件先求交集，再作为最后一列追加。非点范围不会继续追加后续列，这是 B-Tree 联合索引“等值前缀后最多接一段范围”的约束。最终 `buildCNFIndexRange` 只在前缀索引存在时额外合并范围。
 
@@ -49,7 +49,7 @@
 - `Range` 持有 `LowVal`、`HighVal`、`LowExclude`、`HighExclude` 和逐列 `Collators`；`Ranges` 是其集合。多列范围中，前缀列必须为点，开闭属性只属于最后一列。
 - `point` 保存单个端点的 `Datum`、是否起点和是否排除；调用方必须向端点转范围函数传入偶数个、按低高成对排列的端点。本文件多处使用 `step_by(2)` 和 `j + 1`，该配对是内部前置不变量。
 - `RangerContext` 提供类型/时区/错误上下文，并保存 plan-cache 跳过原因及 range fallback 记录。文件本身不保存全局可变状态。
-- `rangeMaxSize == 0` 表示不限制；正数限制的是构造结果的估算内存。估算包含 `Range` 固定开销、Datum 内存和 collator 槽位，但不是运行时分配器的精确统计。
+- `rangeMaxSize == 0` 只表示不限制内存；无效 TIMESTAMP 端点仍必须语义回退。正数限制的是构造结果的估算内存。估算包含 `Range` 固定开销、Datum 内存和 collator 槽位，但不是运行时分配器的精确统计。
 - 构造函数预分配 `Vec` 容量及临时 Datum/Range 缓冲区，随后为每个结果生成独立 Vec。Rust 版本用克隆保持结果间所有权隔离；`ranger_test.rs::test_range_clone_does_not_share_collators` 与 Go 回归用例共同约束“修改一个范围不得污染相邻范围”。
 - `sortRange` 只活跃于一次 `UnionRanges` 调用；编码缓冲区随函数返回释放，不会缓存到 context。
 
@@ -73,7 +73,7 @@
 - `RangesToString` 显式拒绝 LowVal/HighVal 列数不一致，以及除最后一列外出现非等值前缀的范围。它按 `colNames[j]` 和 `Collators[j]` 索引，因此调用方仍必须保证列名、collator 数量与范围宽度一致；本函数没有额外长度检查。
 - 空 `Ranges` 传给 `UnionRanges` 返回空集合；空普通列条件返回全范围；空追加后缀返回原点范围且不报告 fallback。
 - 前缀索引裁剪后，实际发生裁剪或起点正好达到前缀长度时必须把端点改为闭区间，否则 `col > 'xx'` 在长度 2 的前缀索引上会漏掉 `'xxx'`。
-- 内存回退是保守扩大扫描范围，不是成功构造精确范围；上层必须使用返回的 remained conditions 继续过滤。任务测试 `test_range_fallback_for_build_table_range`、`test_range_fallback_for_build_column_range` 和 Go 同名测试覆盖此契约。
+- 内存回退和无效 TIMESTAMP 语义回退都是保守扩大扫描范围，不是成功构造精确范围；上层必须使用返回的 remained conditions 继续过滤。`TestInvalidTimestampRange` 还验证多列索引保留已成功构造的等值前缀，只把 TIMESTAMP 后缀送回 residual。
 
 ## 并发与资源生命周期
 

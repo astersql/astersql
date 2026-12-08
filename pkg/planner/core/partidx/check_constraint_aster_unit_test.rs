@@ -18,6 +18,7 @@
 // 前置谓词精确匹配，以及单列 `IS NOT NULL` 的空值拒绝规则。
 
 use super::*;
+use std::cell::Cell;
 
 /// 构造列引用；`id` 与字段类型可独立变化，用于验证逻辑列身份只取决于 UniqueID。
 fn column(unique_id: i64, id: i64, field_type: &str) -> Expression {
@@ -139,4 +140,96 @@ fn always_meet_constraints_matches_go_and_or_null_rejection() {
             arguments: vec![target],
         })]
     ));
+}
+
+struct TimestampFallbackContext {
+    approximate_predicate: bool,
+    range_builds: Cell<usize>,
+}
+
+impl ConstraintContext for TimestampFallbackContext {
+    fn expressions_equal(&self, _left: &Expression, _right: &Expression) -> bool {
+        false
+    }
+
+    fn build_column_ranges(
+        &self,
+        conditions: &[Expression],
+        _column: &Column,
+        _column_length: i32,
+        _range_memory_quota: i64,
+    ) -> Result<(Vec<Range>, Vec<Expression>, Vec<Expression>), RangeError> {
+        let build = self.range_builds.get();
+        self.range_builds.set(build + 1);
+        let predicate_range = Range {
+            low_values: vec![BoundValue::MinNotNull],
+            high_values: vec![BoundValue::Integer(10)],
+            low_exclude: false,
+            high_exclude: true,
+        };
+        let filter_range = Range {
+            low_values: vec![BoundValue::Integer(5)],
+            high_values: vec![BoundValue::Integer(10)],
+            low_exclude: false,
+            high_exclude: true,
+        };
+        let ranges = if build == 0 {
+            vec![predicate_range]
+        } else {
+            vec![filter_range]
+        };
+        let remained = if build == 0 && self.approximate_predicate {
+            conditions.to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok((ranges, conditions.to_vec(), remained))
+    }
+
+    fn extract_access_conditions_for_column(
+        &self,
+        filters: &[Expression],
+        _column: &Column,
+    ) -> Vec<Expression> {
+        filters.to_vec()
+    }
+
+    fn union_ranges(
+        &self,
+        _ranges: Vec<Range>,
+        _merge_consecutive: bool,
+    ) -> Result<Vec<Range>, RangeError> {
+        Ok(vec![Range {
+            low_values: vec![BoundValue::MinNotNull],
+            high_values: vec![BoundValue::Integer(10)],
+            low_exclude: false,
+            high_exclude: true,
+        }])
+    }
+}
+
+/// Go 2a6eaa1: an approximate TIMESTAMP range cannot prove a partial-index
+/// predicate, even when the widened range would otherwise pass the union test.
+#[test]
+fn test_impl_compare_expr_commit_2a6eaa1() {
+    let indexed = column(11, 11, "timestamp");
+    let predicate = compare(indexed.clone(), CompareOp::Less, 10);
+    let filter = compare(indexed, CompareOp::GreaterEqual, 5);
+
+    let exact = TimestampFallbackContext {
+        approximate_predicate: false,
+        range_builds: Cell::new(0),
+    };
+    assert!(CheckConstraints(
+        &exact,
+        &[predicate.clone()],
+        &[filter.clone()]
+    ));
+
+    let approximate = TimestampFallbackContext {
+        approximate_predicate: true,
+        range_builds: Cell::new(0),
+    };
+    assert!(!CheckConstraints(&approximate, &[predicate], &[filter]));
+    assert_eq!(approximate.range_builds.get(), 1);
 }

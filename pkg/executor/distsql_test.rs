@@ -20,6 +20,7 @@
 
 use crate::distsql::{
     ByItem, CalculateBatchSize, Datum, GetLackHandles, Handle, getDatumRow, needMergeSort,
+    rebuildIndexRanges,
 };
 use std::collections::BTreeSet;
 
@@ -65,6 +66,32 @@ fn get_lack_handles_consumes_obtained_handles_and_reports_duplicates() {
 fn get_datum_row_stops_at_the_available_field_metadata() {
     let row = vec![Datum::Signed(1), Datum::Signed(2), Datum::Signed(3)];
     assert_eq!(getDatumRow(&row, &[0, 1]), row[..2]);
+}
+
+/// Go 2a6eaa1 removed the executor-side assertion that every substituted
+/// condition had to become an exact access condition. A ranger backend may
+/// safely return a wider range when an invalid TIMESTAMP endpoint is retained
+/// as a planner filter.
+#[test]
+fn test_rebuild_index_ranges_commit_2a6eaa1() {
+    let backend = crate::table_readers_required_rows_test::RequiredRowsBackend::new(
+        Vec::new(),
+        std::time::Duration::ZERO,
+    );
+    let ranges = rebuildIndexRanges(
+        &backend,
+        &["ts < cast('2017-02-30' as date)".to_owned()],
+        &[2],
+        &[-1],
+    )
+    .expect("semantic range fallback remains usable by the executor");
+    assert_eq!(
+        ranges,
+        vec![crate::distsql::KeyRange {
+            start: vec![0],
+            end: vec![255],
+        }]
+    );
 }
 
 fn lookup_workers(

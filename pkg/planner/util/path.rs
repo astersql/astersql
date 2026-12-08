@@ -248,6 +248,8 @@ impl AccessPath {
     ) -> (Vec<expression::ExprBox>, Vec<expression::ExprBox>) {
         let mut access = Vec::with_capacity(self.IdxCols.len().saturating_sub(eq_or_in_count));
         let mut used = vec![false; self.TableFilters.len()];
+        let mut reserved = vec![false; self.TableFilters.len()];
+        let mut reserve_suffix = false;
 
         // 从已有等值/IN 之后的索引列继续匹配相关列或常量等值。
         for index in eq_or_in_count..self.IdxCols.len() {
@@ -269,6 +271,16 @@ impl AccessPath {
                     .GetExprCtx()
                     .SetSkipPlanCache("Correlated subquery is not cached currently");
                 access.push(filter.clone());
+                // A runtime TIMESTAMP bound may be calendar-invalid. Ranger
+                // then keeps the preceding range prefix and discards this
+                // column plus the remaining suffix, so their predicates must
+                // stay available as post-scan filters.
+                reserve_suffix = reserve_suffix
+                    || self.IdxCols[index]
+                        .GetType(context.GetExprCtx().GetEvalCtx())
+                        .GetType()
+                        == expression::mysql::TypeTimestamp;
+                reserved[filter_index] = reserve_suffix;
                 if self.IdxColLens[index] == -1 {
                     used[filter_index] = true;
                     self.mark_const_col(index);
@@ -298,7 +310,7 @@ impl AccessPath {
                     .TableFilters
                     .iter()
                     .enumerate()
-                    .filter(|(filter_index, _)| !used[*filter_index])
+                    .filter(|(filter_index, _)| !used[*filter_index] || reserved[*filter_index])
                     .map(|(_, filter)| filter.clone())
                     .collect();
                 return (access, remained);
@@ -324,7 +336,7 @@ impl AccessPath {
             .TableFilters
             .iter()
             .enumerate()
-            .filter(|(index, _)| !used[*index])
+            .filter(|(index, _)| !used[*index] || reserved[*index])
             .map(|(_, filter)| filter.clone())
             .collect();
         (access, remained)
@@ -333,8 +345,9 @@ impl AccessPath {
     /// 记录访问条件将索引列限制为每次执行的单一值。
     ///
     /// 相关等值的范围在执行时重建，因此计划期的 ranger 不会把该列记入 ConstCols。
-    /// 重建范围对等值列是点范围，跳过该列后索引剩余列仍保持顺序。前缀索引列不会
-    /// 调用此方法，因为前缀截断无法保证原始列值唯一。
+    /// 等值过滤使存活行在该列上保持单值，即使无效 TIMESTAMP 端点触发范围回退、
+    /// 需要 residual filter，跳过该列后索引剩余列仍保持顺序。前缀索引列不会调用
+    /// 此方法，因为前缀截断无法保证原始列值唯一。
     fn mark_const_col(&mut self, index: usize) {
         if self.ConstCols.is_empty() {
             self.ConstCols = vec![false; self.IdxCols.len()];

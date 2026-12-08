@@ -17,7 +17,7 @@
 - `Literal`、`CompareOp`、`FunctionName`、`ScalarFunction`、`Expression`：本 crate 内的轻量表达式模型。`Expression::column`/`scalar` 是安全的节点类型访问器；比较算子包括普通大小/等值、不等、NULL-safe 等值和 `IN`。
 - `BoundValue` 与 `Range`：表达 ranger 结果所需的区间端点、低高边界向量及开闭标志。`implCompareExpr` 依赖完整 `Range` 相等来判断并集是否改变前置谓词区间。
 - `RangeError`：上下文区间操作失败的字符串错误包装，实现 `Display` 和 `Error`。
-- `ConstraintContext`：算法与真实表达式/ranger 服务之间的接口；四个方法分别负责表达式相等、构造列区间、抽取目标列访问条件、合并区间。
+- `ConstraintContext`：算法与真实表达式/ranger 服务之间的接口；四个方法分别负责表达式相等、构造列区间、抽取目标列访问条件、合并区间。`build_column_ranges` 返回 `(ranges, used, remained)`，使调用方能区分精确区间与安全超集。
 - `StructuralContext`：轻量实现。`expressions_equal` 递归比较树；`extract_access_conditions_for_column` 保留任何包含目标 `unique_id` 的表达式；另外两个方法返回“不具备 planner ranger adapter”的错误。
 - `CheckConstraints`、`AlwaysMeetConstraints`：两个公开业务入口。其余 `exactMatch`、`canBeImpliedFromExprs`、`implCompareExpr`、`implIsNotNull`、`checkIsNullRejected`、`containsColumn` 都是模块内部辅助函数。
 - 文件没有模块级可变状态、宏、条件编译项或异步函数；测试条件编译发生在相邻 `lib.rs`，测试代码独立位于 `check_constraint_aster_unit_test.rs`。
@@ -29,7 +29,7 @@
 1. 前置谓词为空时直接返回 `true`；数量不是一个时返回 `false`。这使后续只需处理单谓词元数据。
 2. `exactMatch` 为每个过滤项维护一次性 `matched` 标记，逐个寻找 `context.expressions_equal` 的过滤表达式，避免一个过滤项重复满足多个前置谓词；当前入口限制为单谓词，但辅助函数仍保留一般的一对一算法。
 3. 精确匹配失败后，`canBeImpliedFromExprs` 要求前置谓词为标量函数。若形式为 `UnaryNot(IsNull(Column))`，进入 `implIsNotNull`；若为 `Compare(_)`，进入 `implCompareExpr`；其他形态返回 `false`。
-4. `implCompareExpr` 从比较函数前两个参数中找列，分别构造前置谓词区间和过滤条件在该列上的区间。它合并“过滤区间 + 前置谓词区间”，调用 `union_ranges(..., false)`；仅当合并结果与原前置谓词区间完全相等时返回 `true`，即过滤区间是前置谓词区间的子集。
+4. `implCompareExpr` 从比较函数前两个参数中找列，分别构造前置谓词区间和过滤条件在该列上的区间。前置谓词若产生 `remained`，说明区间只是安全超集，不能用于证明 partial-index 蕴含，立即返回 `false`。精确时再合并“过滤区间 + 前置谓词区间”，调用 `union_ranges(..., false)`；仅当合并结果与原前置谓词区间完全相等时返回 `true`，即过滤区间是前置谓词区间的子集。
 5. `implIsNotNull` 抽取目标列条件并构造区间；只有区间非空，且每个区间都不以“包含的 `Null` 下界”开始，才证明过滤条件排除了 `NULL`。
 
 `AlwaysMeetConstraints(context, pre_predicates, filters)` 只接受单个 `UnaryNot(IsNull(Column))`。随后遍历顶层过滤项：`checkIsNullRejected` 对 `OR` 要求所有标量分支都拒绝 `NULL`，对 `AND` 只要求至少一个标量分支拒绝 `NULL`；目标列上的 `IS NULL` 和 `NullEqual` 明确不构成拒绝；其他比较只要任一前两个参数是同一逻辑列即构成拒绝。任一顶层过滤项通过便返回 `true`。
@@ -62,7 +62,7 @@ Go 对照的生产上游是 `DataSource.CheckPartialIndexes`：它解析索引 `
 
 文件不创建线程、异步任务、锁、通道、事务或外部句柄；所有临时集合在函数返回时释放。公开函数只共享不可变 `&C` 和输入切片，因此本文件自身没有并发写入或竞态状态。它也没有给 `ConstraintContext` 增加 `Send`/`Sync` 约束；若调用方跨线程共享上下文，线程安全责任属于上下文实现和上层规划器。
 
-资源成本主要来自表达式/区间克隆和 ranger 调用。传给 `build_column_ranges` 的 `column_length` 固定为 `-1`、`range_memory_quota` 固定为 `0`，传给 `union_ranges` 的 `merge_consecutive` 固定为 `false`，其真实资源含义与限制必须由适配器保持与 Go ranger 一致。本文件不持有 ranger 返回值到调用之外，也不缓存证明结果。
+资源成本主要来自表达式/区间克隆和 ranger 调用。传给 `build_column_ranges` 的 `column_length` 固定为 `-1`、`range_memory_quota` 固定为 `0`；零配额只关闭内存回退，不能关闭无效 TIMESTAMP 端点的语义回退。传给 `union_ranges` 的 `merge_consecutive` 固定为 `false`，其真实资源含义与限制必须由适配器保持与 Go ranger 一致。本文件不持有 ranger 返回值到调用之外，也不缓存证明结果。
 
 ## 与 Go 版本的对应关系
 

@@ -382,6 +382,69 @@ fn test_empty_column_conditions_return_full_range() {
     assert!(remained.is_empty());
 }
 
+/// Go 2a6eaa1: calendar-invalid TIMESTAMP endpoints must widen the range and
+/// keep the rejected predicate as a residual filter, even when rangeMaxSize is
+/// zero (which disables only memory fallback).
+#[test]
+#[allow(non_snake_case)]
+fn TestInvalidTimestampRange() {
+    let mut context = ranger_context();
+    context.TypeCtx = context
+        .TypeCtx
+        .WithFlags(context.TypeCtx.Flags().WithIgnoreInvalidDateErr(true));
+    let integer = column(1, 0);
+    let timestamp = expression::Column::new(field_type(mysql::TypeTimestamp), 2, 2, 1);
+    // The lightweight test registry normalizes TIMESTAMP operands through an
+    // opaque CAST. Build the predicate with its DATETIME carrier while passing
+    // the real TIMESTAMP target below, so ranger still exercises the same
+    // endpoint conversion as planner-built expressions.
+    let timestamp_predicate_column =
+        expression::Column::new(field_type(mysql::TypeDatetime), 2, 2, 1);
+    let invalid_time = types::NewTime(
+        types::FromDate(2017, 2, 30, 0, 0, 0, 0),
+        mysql::TypeDatetime,
+        0,
+    );
+    let invalid_bound: expression::ExprBox = Box::new(expression::Constant::with_type(
+        types::NewTimeDatum(invalid_time),
+        field_type(mysql::TypeDatetime),
+    ));
+    let timestamp_condition = scalar(
+        &context,
+        ast::LT,
+        vec![Box::new(timestamp_predicate_column), invalid_bound],
+    );
+
+    let (ranges, access, remained) = BuildColumnRange(
+        vec![timestamp_condition.clone()],
+        &mut context,
+        timestamp
+            .RetType
+            .as_ref()
+            .expect("timestamp column has a type"),
+        types::UnspecifiedLength,
+        0,
+    )
+    .expect("invalid TIMESTAMP bound falls back safely");
+    assert_eq!(ranges.len(), FullRange().len());
+    assert!(ranges[0].Equal(Some(&FullRange()[0])));
+    assert!(access.is_empty());
+    assert_eq!(remained.len(), 1);
+
+    let detached = DetachCondAndBuildRangeForIndex(
+        &context,
+        vec![equality(&context, &integer, 1), timestamp_condition],
+        vec![integer, timestamp],
+        vec![types::UnspecifiedLength; 2],
+        0,
+    )
+    .expect("invalid TIMESTAMP suffix keeps the valid equality prefix");
+    assert_eq!(detached.Ranges.len(), 1);
+    assert_eq!(detached.Ranges[0].String(), "[1,1]");
+    assert_eq!(detached.AccessConds.len(), 1);
+    assert_eq!(detached.RemainedConds.len(), 1);
+}
+
 /// Clone 后 Collators 独立。
 #[test]
 fn test_range_clone_does_not_share_collators() {

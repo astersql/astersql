@@ -20,11 +20,93 @@
 // 点查范围（point range）指 LowVal 与 HighVal 相等的单点谓词。
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::{
     AccessPath, Col2Len, CompareCol2Len, IndexLookUpPushDownByHint, IndexLookUpPushDownNone,
 };
 use expression::{mysql, types};
+
+struct PathPlanContext {
+    plan_id: AtomicI32,
+    session: planctx::variable::SessionVars,
+    expression: Arc<exprstatic::ExprContext>,
+    build_pb: plan_base::BuildPBContext,
+    builtin_function_usage: plan_base::BuiltinFunctionUsageCounter,
+}
+
+impl PathPlanContext {
+    fn new() -> Self {
+        let expression = Arc::new(exprstatic::NewExprContext(Vec::new()));
+        let expression_for_build: Arc<dyn planctx::exprctx::BuildContext> = expression.clone();
+        Self {
+            plan_id: AtomicI32::new(0),
+            session: planctx::variable::SessionVars::default(),
+            expression,
+            build_pb: plan_base::BuildPBContext {
+                ExprCtx: expression_for_build,
+                Client: None,
+                TiFlashFastScan: false,
+                TiFlashFineGrainedShuffleBatchSize: 0,
+                GroupConcatMaxLen: 0,
+                InExplainStmt: false,
+                WarnHandler: None,
+                ExtraWarnghandler: None,
+            },
+            builtin_function_usage: plan_base::BuiltinFunctionUsageCounter::default(),
+        }
+    }
+}
+
+impl plan_base::PlanContext for PathPlanContext {
+    fn alloc_plan_id(&self) -> i32 {
+        self.plan_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn ignore_explain_id_suffix(&self) -> bool {
+        false
+    }
+
+    fn GetSessionVars(&self) -> &planctx::variable::SessionVars {
+        &self.session
+    }
+
+    fn GetExprCtx(&self) -> &dyn planctx::exprctx::ExprContext {
+        self.expression.as_ref()
+    }
+
+    fn GetRangerCtx(&self) -> &planctx::rangerctx::RangerContext<'_> {
+        panic!("path test does not build ranges")
+    }
+
+    fn GetNullRejectCheckExprCtx(&self) -> &dyn planctx::exprctx::ExprContext {
+        self.expression.as_ref()
+    }
+
+    fn GetBuildPBCtx(&self) -> &plan_base::BuildPBContext {
+        &self.build_pb
+    }
+
+    fn BuiltinFunctionUsageInc(&self, scalar_func_sig_name: &str) {
+        self.builtin_function_usage.Inc(scalar_func_sig_name)
+    }
+}
+
+fn comparison_with(
+    context: &PathPlanContext,
+    name: &str,
+    column: &expression::Column,
+    other: expression::ExprBox,
+) -> expression::ExprBox {
+    expression::NewFunctionBase(
+        context.expression.as_ref(),
+        name,
+        *types::NewFieldType(mysql::TypeTiny),
+        vec![Box::new(column.clone()), other],
+    )
+    .unwrap_or_else(|error| panic!("{name} must be constructible: {error}"))
+}
 
 /// 验证 `CompareCol2Len`：比较两份列 ID→前缀长度映射的优劣与可比性。
 /// Col2Len 中 `-1` 表示整列（无前缀限制）；不可比时仍返回偏序结果。
@@ -180,4 +262,45 @@ fn test_only_point_range() {
         vec![model::IndexColumn::default(), model::IndexColumn::default()];
     index.Ranges = vec![one_point];
     assert!(!index.OnlyPointRange(type_context));
+}
+
+/// Go 2a6eaa1: once a correlated TIMESTAMP equality appears in an index
+/// suffix, that predicate and later suffix predicates must remain as filters
+/// because runtime range rebuilding may reject the timestamp endpoint.
+#[test]
+fn test_split_cor_col_access_cond_from_filters_commit_2a6eaa1() {
+    crate::main_test::setup_for_planner_util_test();
+    let context = PathPlanContext::new();
+    let integer_type = *types::NewFieldType(mysql::TypeLonglong);
+    let timestamp_type = *types::NewFieldType(mysql::TypeTimestamp);
+    let key = expression::Column::new(integer_type.clone(), 1, 1, 0);
+    let timestamp = expression::Column::new(timestamp_type.clone(), 2, 2, 1);
+    let suffix = expression::Column::new(integer_type.clone(), 3, 3, 2);
+    let correlated_timestamp: expression::ExprBox = Box::new(expression::CorrelatedColumn {
+        column: expression::Column::new(timestamp_type, 20, 20, 0),
+        data: None,
+    });
+    let timestamp_equality =
+        comparison_with(&context, parser_ast::EQ, &timestamp, correlated_timestamp);
+    let suffix_equality = comparison_with(
+        &context,
+        parser_ast::EQ,
+        &suffix,
+        Box::new(expression::Constant::with_type(
+            types::NewIntDatum(1),
+            integer_type,
+        )),
+    );
+    let mut path = AccessPath {
+        IdxCols: vec![key, timestamp, suffix],
+        IdxColLens: vec![-1; 3],
+        TableFilters: vec![timestamp_equality, suffix_equality],
+        ..Default::default()
+    };
+
+    let (access, remained) = path.SplitCorColAccessCondFromFilters(&context, 1);
+
+    assert_eq!(access.len(), 2);
+    assert_eq!(remained.len(), 2);
+    assert_eq!(path.ConstCols, vec![false, true, true]);
 }
