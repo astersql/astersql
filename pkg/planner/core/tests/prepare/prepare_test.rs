@@ -38,6 +38,41 @@ use astersql_testkit::mockstore::{CreateMockStoreAndDomain, CreatePlannerTestSto
 use astersql_types::metadata::FieldType;
 use astersql_types::metadata::mysql;
 
+/// 以可控的随机抽样值复现 Go `randValue` 的 float 分支，便于验证所有边界。
+fn rand_float_value(rtype: &str, sign_draw: u32, mantissa_draw: u32, exponent_draw: u32) -> String {
+    if rtype == "invalid" {
+        return "'invalid-float'".to_owned();
+    }
+
+    assert!(sign_draw < 2, "sign draw must match rand.Intn(2)");
+    assert!(
+        mantissa_draw < 9999,
+        "mantissa draw must match rand.Intn(9999)"
+    );
+    let sign = if sign_draw == 0 { "+" } else { "-" };
+    let mantissa = mantissa_draw + 1;
+    let exponent = match rtype {
+        "valid" | "str" => {
+            assert!(exponent_draw < 38, "exponent draw must match rand.Intn(38)");
+            exponent_draw
+        }
+        "out-of-range" => {
+            assert!(
+                exponent_draw < 100,
+                "exponent draw must match rand.Intn(100)"
+            );
+            exponent_draw + 38
+        }
+        other => panic!("unsupported float random value type: {other}"),
+    };
+    let value = format!("{sign}0.{mantissa:04}E{exponent}");
+    if rtype == "str" {
+        format!("'{value}'")
+    } else {
+        value
+    }
+}
+
 /// 构造仅设置基础类型码的 `FieldType`（无 flag）。
 fn field_type(tp: u8) -> FieldType {
     let mut ft = FieldType::default();
@@ -49,6 +84,34 @@ fn field_type(tp: u8) -> FieldType {
 fn unsigned(mut ft: FieldType) -> FieldType {
     ft.AddFlag(mysql::UnsignedFlag);
     ft
+}
+
+/// Go commit 6c452bbb498：float 随机值的四位尾数必须非零，避免生成不能下推的负零。
+#[test]
+fn test_rand_value_commit_6c452bb() {
+    for (rtype, exponent_draws) in [
+        ("valid", [0, 37]),
+        ("out-of-range", [0, 99]),
+        ("str", [0, 37]),
+    ] {
+        for sign_draw in 0..=1 {
+            for mantissa_draw in 0..9999 {
+                for exponent_draw in exponent_draws {
+                    let value = rand_float_value(rtype, sign_draw, mantissa_draw, exponent_draw);
+                    assert!(
+                        !value.contains("0.0000E"),
+                        "{rtype} generated zero from draw {mantissa_draw}: {value}"
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(rand_float_value("valid", 0, 0, 0), "+0.0001E0");
+    assert_eq!(rand_float_value("valid", 1, 9998, 37), "-0.9999E37");
+    assert_eq!(rand_float_value("out-of-range", 1, 9998, 99), "-0.9999E137");
+    assert_eq!(rand_float_value("str", 0, 0, 0), "'+0.0001E0'");
+    assert_eq!(rand_float_value("invalid", 0, 0, 0), "'invalid-float'");
 }
 
 // prepared_plan_cache_reuses_across_compatible_param_type_changes 对应 Go
