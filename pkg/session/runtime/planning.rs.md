@@ -29,7 +29,7 @@ MySQL `SOUNDEX` 的参数个数在语句检查阶段按正式表达式注册规�
 - `estimated_table_records` / `estimated_table_stats`：先读 stats handle cache，再回退 `stats_context().physical_stats`，最终回退 `PseudoRowCount` 和版本 0；不为估算扫描用户表。
 - `PlannedKVResult`：公开执行结果，包含行、物理算子名、扫描行数、代价和 TopN 局部有序索引开关快照。
 - `parameter_markers` / `bind_parameter_markers` / `validate_prepared_limit_arguments`：识别不在引号或注释中的 `?`，校验参数数量，并在文本替换前为 LIMIT/OFFSET 保留 TiDB 风格错误。
-- `named_prepared_partial_index_cacheable`、`negative_unsigned_equality_parameter`、`parameter_shape_class`：根据 AST、表元数据、部分索引条件及参数值识别不能安全复用同一计划的情况，供 `runtime/dispatch.rs` 的 named prepared 路径调用。
+- `named_prepared_partial_index_cacheable`、`negative_unsigned_equality_parameter`、`parameter_shape_class`：根据 AST、表元数据、部分索引条件及参数值识别不能安全复用同一计划的情况，供 `runtime/dispatch.rs` 的 named prepared 路径调用。部分索引预判遵守表上的 `USE`/`FORCE`/`IGNORE INDEX` 提示，只检查本次可选索引，避免无关部分索引误伤已限定访问路径的缓存准入。
 - `ExecutePlannedKVSelect`：一次性 SELECT 的完整 parse/build/optimize/execute 入口。
 - `PreparePlannedKVSelect`：创建并登记 `PreparedPlannedKVSelect`，保存 AST、参数 marker、schema/version 和语句文本。
 - `PlanPreparedPlannedKVSelect`：只绑定参数并生成/恢复物理计划，不读取数据；返回 `PreparedKVPhysicalPlan`。

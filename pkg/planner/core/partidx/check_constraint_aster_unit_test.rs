@@ -99,6 +99,35 @@ fn always_meet_constraints_uses_logical_column_identity_and_rejects_null_safe_eq
     ));
 }
 
+/// Go 1858a2c: a direct `IS NOT NULL` filter is represented as
+/// `UnaryNot(IsNull(column))` and must null-reject that same logical column.
+#[test]
+fn test_check_is_null_rejected_commit_1858a2c() {
+    let target = column(18, 18, "int");
+    let rewritten_target = column(18, 180, "bigint");
+    let other = column(19, 19, "int");
+    let precondition = is_not_null(target);
+
+    assert!(AlwaysMeetConstraints(
+        &StructuralContext,
+        &[precondition.clone()],
+        &[is_not_null(rewritten_target.clone())]
+    ));
+    assert!(!AlwaysMeetConstraints(
+        &StructuralContext,
+        &[precondition.clone()],
+        &[is_not_null(other)]
+    ));
+    assert!(!AlwaysMeetConstraints(
+        &StructuralContext,
+        &[precondition],
+        &[Expression::Scalar(ScalarFunction {
+            name: FunctionName::UnaryNot,
+            arguments: vec![compare(rewritten_target, CompareOp::Equal, 1)],
+        })]
+    ));
+}
+
 #[test]
 // OR 只有在每个分支都拒绝目标列的 NULL 时，才能蕴含 `IS NOT NULL`。
 fn always_meet_constraints_matches_go_and_or_null_rejection() {

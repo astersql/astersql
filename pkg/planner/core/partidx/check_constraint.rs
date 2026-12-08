@@ -400,7 +400,7 @@ pub fn AlwaysMeetConstraints<C: ConstraintContext + ?Sized>(
     })
 }
 
-/// 递归检查 AND/OR 组合下，比较谓词是否对目标列形成空值拒绝。
+/// 递归检查 AND/OR 组合下，比较谓词或直接 `NOT(IS NULL(col))` 是否对目标列形成空值拒绝。
 fn checkIsNullRejected<C: ConstraintContext + ?Sized>(
     context: &C,
     target_column: &Column,
@@ -426,6 +426,17 @@ fn checkIsNullRejected<C: ConstraintContext + ?Sized>(
         })
     {
         return false;
+    }
+    if filter.name == FunctionName::UnaryNot {
+        let Some(inner) = filter.arguments.first().and_then(Expression::scalar) else {
+            return false;
+        };
+        if inner.name != FunctionName::IsNull {
+            return false;
+        }
+        return inner.arguments.first().is_some_and(|argument| {
+            context.expressions_equal(argument, &Expression::Column(target_column.clone()))
+        });
     }
     let FunctionName::Compare(operation) = filter.name else {
         return false;

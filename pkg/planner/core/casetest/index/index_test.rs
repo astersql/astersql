@@ -97,6 +97,17 @@ fn assert_query_rows(tk: &TestKit, sql: &str, expected: &[&[&str]]) {
     assert_eq!(actual, expected, "sql={sql}");
 }
 
+fn assert_last_plan_from_cache(tk: &TestKit, prepared_query: &str, parameter: i64, expected: &str) {
+    let actual = tk
+        .MustQuery("select @@last_plan_from_cache", Vec::new())
+        .Rows();
+    assert_eq!(
+        actual,
+        vec![vec![expected.to_owned()]],
+        "prepared_query={prepared_query}, parameter={parameter}"
+    );
+}
+
 fn assert_sorted_query_rows(tk: &TestKit, sql: &str, expected: &[&[&str]]) {
     let mut actual = tk.MustQuery(sql, Vec::new());
     actual.Sort();
@@ -980,6 +991,51 @@ fn run_partial_index_with_plan_cache_round(cascades: bool) {
     assert_explain_uses_index(&tk, "select * from t where b = 20", "idx2");
     tk.MustExec("execute stmt using @a", Vec::new());
     assert_query_rows(&tk, "select @@last_plan_from_cache", &[&["0"]]);
+
+    // Go 1858a2c: both an explicit IS NOT NULL predicate and the equality
+    // inferred from a join must keep the partial-index prepared plan cacheable.
+    // The earlier Rust assertions use fixture rows to verify the legacy cases,
+    // so isolate the upstream rows before reproducing the new result sets.
+    tk.MustExec("delete from t", Vec::new());
+    tk.MustExec(
+        "insert into t values (1, 10), (2, 20), (NULL, 30)",
+        Vec::new(),
+    );
+    tk.MustExec("create table partial_cache_outer(a int, b int)", Vec::new());
+    tk.MustExec(
+        "insert into partial_cache_outer values (1, 10), (2, 20), (NULL, 30)",
+        Vec::new(),
+    );
+    for (query, explain_query) in [
+        (
+            "select a, b from t use index(idx1) where a is not null and b = ?",
+            Some("select a, b from t use index(idx1) where a is not null and b = 20"),
+        ),
+        (
+            "select t.a, t.b from partial_cache_outer l join t use index(idx1) on l.a = t.a where l.b = ?",
+            // The current Rust EXPLAIN FOR CONNECTION facade is cleared by the
+            // @@last_plan_from_cache query, while a fresh literal replan does not
+            // preserve the prepared join's derived predicate. The result and two
+            // cache hits below therefore remain the direct prepared-plan evidence.
+            None,
+        ),
+    ] {
+        tk.MustExec(&format!("prepare stmt from '{query}'"), Vec::new());
+        tk.MustExec("set @a = 10", Vec::new());
+        assert_query_rows(&tk, "execute stmt using @a", &[&["1", "10"]]);
+        assert_last_plan_from_cache(&tk, query, 10, "0");
+
+        tk.MustExec("set @a = 20", Vec::new());
+        assert_query_rows(&tk, "execute stmt using @a", &[&["2", "20"]]);
+        assert_last_plan_from_cache(&tk, query, 20, "1");
+        if let Some(explain_query) = explain_query {
+            assert_explain_uses_index(&tk, explain_query, "idx1");
+        }
+
+        tk.MustExec("set @a = 30", Vec::new());
+        assert_query_rows(&tk, "execute stmt using @a", &[]);
+        assert_last_plan_from_cache(&tk, query, 30, "1");
+    }
 }
 
 #[test]

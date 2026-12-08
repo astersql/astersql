@@ -1604,7 +1604,35 @@ pub(super) fn named_prepared_partial_index_cacheable(
     let Some(table) = session.metadata_table(&database, &table_name)? else {
         return Ok(true);
     };
+    let mut hinted_indexes = HashSet::new();
+    let mut ignored_indexes = HashSet::new();
+    for hint in source.Source.IndexHints.iter().filter(|hint| {
+        matches!(
+            hint.HintScope,
+            ast::IndexHintScope::Scan | ast::IndexHintScope::Join
+        )
+    }) {
+        let names = hint
+            .IndexNames
+            .iter()
+            .map(|name| name.L.clone())
+            .collect::<Vec<_>>();
+        match hint.HintType {
+            ast::IndexHintType::Use | ast::IndexHintType::Force => {
+                hinted_indexes.extend(names);
+            }
+            ast::IndexHintType::Ignore => {
+                ignored_indexes.extend(names);
+            }
+            ast::IndexHintType::OrderIndex | ast::IndexHintType::NoOrderIndex => {}
+        }
+    }
     for index in &table.Indices {
+        if (!hinted_indexes.is_empty() && !hinted_indexes.contains(&index.Name.L))
+            || ignored_indexes.contains(&index.Name.L)
+        {
+            continue;
+        }
         if index.ConditionExprString.is_empty()
             || partial_index_condition_is_parameter_invariant(&index.ConditionExprString)
         {

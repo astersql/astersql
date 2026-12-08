@@ -2214,6 +2214,21 @@ fn partial_index_filter_null_rejects(column: &Column, filter: &dyn expression::E
     if function.FuncName.L == parser_ast::IsNull {
         return false;
     }
+    if function.FuncName.L == parser_ast::UnaryNot {
+        let Some(inner) = function
+            .GetArgs()
+            .first()
+            .and_then(|argument| argument.as_scalar_function())
+            .filter(|inner| inner.FuncName.L == parser_ast::IsNull)
+        else {
+            return false;
+        };
+        return inner
+            .GetArgs()
+            .first()
+            .and_then(|argument| argument.as_column())
+            .is_some_and(|candidate| candidate.UniqueID == column.UniqueID);
+    }
     if function.FuncName.L == parser_ast::NullEQ
         || !expression::CompareOpMap.contains(function.FuncName.L.as_str())
     {

@@ -7,7 +7,7 @@
 ## 核心职责
 
 - `CheckConstraints` 先尝试表达式一对一精确匹配，再对单个前置谓词尝试有限的蕴含证明。比较谓词通过 ranger 区间集合包含关系证明；规范形式 `NOT(IS NULL(column))` 通过生成区间是否排除 `NULL` 证明。
-- `AlwaysMeetConstraints` 专门处理单个 `NOT(IS NULL(column))` 前置谓词，并递归分析过滤表达式的 `AND`/`OR` 结构，判断至少一条过滤条件是否必然拒绝该列的 `NULL`。该路径对应 Go 计划缓存的特殊处理，不是一般布尔定理证明器。
+- `AlwaysMeetConstraints` 专门处理单个 `NOT(IS NULL(column))` 前置谓词，并递归分析过滤表达式的 `AND`/`OR` 结构，判断至少一条过滤条件是否必然拒绝该列的 `NULL`。过滤条件自身为同列的 `NOT(IS NULL(column))` 时也直接构成空值拒绝；该分支严格对应 Go 提交 `1858a2c529376dc29c2cc985e5a24b00b299f003`。该路径对应 Go 计划缓存的特殊处理，不是一般布尔定理证明器。
 - `ConstraintContext` 把表达式相等、列访问条件提取、区间构造和区间合并交给调用方，使排序规则、类型转换、告警、内存配额与计划缓存策略仍由真实规划器上下文负责。
 - `StructuralContext` 只提供不依赖会话语义的结构判等和按列抽取；其区间构造、区间并集会明确返回 `RangeError`，因此它只适合精确匹配及 `AlwaysMeetConstraints` 的结构化路径，不足以验证 ranger 蕴含路径。
 
@@ -32,7 +32,7 @@
 4. `implCompareExpr` 从比较函数前两个参数中找列，分别构造前置谓词区间和过滤条件在该列上的区间。前置谓词若产生 `remained`，说明区间只是安全超集，不能用于证明 partial-index 蕴含，立即返回 `false`。精确时再合并“过滤区间 + 前置谓词区间”，调用 `union_ranges(..., false)`；仅当合并结果与原前置谓词区间完全相等时返回 `true`，即过滤区间是前置谓词区间的子集。
 5. `implIsNotNull` 抽取目标列条件并构造区间；只有区间非空，且每个区间都不以“包含的 `Null` 下界”开始，才证明过滤条件排除了 `NULL`。
 
-`AlwaysMeetConstraints(context, pre_predicates, filters)` 只接受单个 `UnaryNot(IsNull(Column))`。随后遍历顶层过滤项：`checkIsNullRejected` 对 `OR` 要求所有标量分支都拒绝 `NULL`，对 `AND` 只要求至少一个标量分支拒绝 `NULL`；目标列上的 `IS NULL` 和 `NullEqual` 明确不构成拒绝；其他比较只要任一前两个参数是同一逻辑列即构成拒绝。任一顶层过滤项通过便返回 `true`。
+`AlwaysMeetConstraints(context, pre_predicates, filters)` 只接受单个 `UnaryNot(IsNull(Column))`。随后遍历顶层过滤项：`checkIsNullRejected` 对 `OR` 要求所有标量分支都拒绝 `NULL`，对 `AND` 只要求至少一个标量分支拒绝 `NULL`；目标列上的 `IS NULL` 和 `NullEqual` 明确不构成拒绝；同列的 `UnaryNot(IsNull(Column))` 直接构成拒绝；其他比较只要任一前两个参数是同一逻辑列即构成拒绝。任一顶层过滤项通过便返回 `true`。
 
 ## 数据与状态
 
@@ -54,7 +54,7 @@ Go 对照的生产上游是 `DataSource.CheckPartialIndexes`：它解析索引 `
 
 公开接口用保守的 `bool` 表示“已证明/未证明”，不会把无法处理的形式当作满足约束。前置谓词数量错误、节点类型不符、缺少列参数、没有目标列访问条件、空区间、区间构造失败或区间合并失败，都会返回 `false`。`RangeError` 的具体信息在这些路径中被丢弃；调用者只能知道证明失败，不能区分逻辑不蕴含与适配器故障。
 
-`StructuralContext` 的 ranger 方法总是报错，所以使用它调用非精确匹配的 `CheckConstraints` 会保守返回 `false`。`checkIsNullRejected` 只检查比较表达式前两个参数；空参数通过 `first`/`get` 安全失败。`OR` 中出现非标量分支会使该 `OR` 证明失败，`AND` 中的非标量分支则被忽略，只要另一个标量分支能拒绝 `NULL` 即可。
+`StructuralContext` 的 ranger 方法总是报错，所以使用它调用非精确匹配的 `CheckConstraints` 会保守返回 `false`。`checkIsNullRejected` 对比较表达式检查前两个参数，对 `UnaryNot(IsNull(...))` 检查首个内层参数；空参数或错误嵌套通过 `first`/`get` 安全失败。`OR` 中出现非标量分支会使该 `OR` 证明失败，`AND` 中的非标量分支则被忽略，只要另一个标量分支能拒绝 `NULL` 即可。
 
 此实现不是完整 SQL 逻辑蕴含器：只支持单个前置谓词、单列比较区间及规范的 `NOT(IS NULL(column))`；普通 `IS NULL`、任意函数组合或多谓词只能依靠精确匹配。比较值的排序规则、类型转换和 SQL 警告语义完全取决于未来的真实 `ConstraintContext` 适配器。
 

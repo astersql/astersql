@@ -75,7 +75,7 @@ RustCodeGraph 的文件节点还显示 `memtable_infoschema_extractor.rs`、`phy
 
 对以 IS NULL 为条件的部分唯一索引，普通查询还须在下推谓词中匹配该条件才能保留索引路径。 提示命中可用路径时采用提示候选。
 
-部分索引的计划缓存判定刻意保守：`partial_index_always_meets_constraints` 只证明单个 `IS NOT NULL` 约束，且要求已下推过滤对同列 null-reject。更复杂的蕴含不能据此扩展，否则可能让带参数的计划错误复用。
+部分索引的计划缓存判定刻意保守：`partial_index_always_meets_constraints` 只证明单个 `IS NOT NULL` 约束，且要求已下推过滤对同列 null-reject。普通比较以及同列的直接 `NOT(IS NULL(column))` 都构成空值拒绝；后者是 Go 提交 `1858a2c529376dc29c2cc985e5a24b00b299f003` 在当前 Rust 生产路径中不可缺少的局部接线。更复杂的蕴含不能据此扩展，否则可能让带参数的计划错误复用。
 
 当前 Rust 与 Go 的能力边界也属于错误风险：Rust `UsedHypoTiFlashReplicas` 只检查 `TableInfo.TiFlashReplica.Available`，没有 Go 侧 `SessionVars.InExplainStmt/HypoTiFlashReplicas` 上下文；`BuildKeyInfo` 没有 Go 侧 for-update/RC 下查询最新索引状态的分支；`ExtractFD` 通过原表列的 UniqueID 建立键的函数依赖。整数句柄和非部分的公开主键或非空唯一键贡献严格依赖，可空唯一键贡献弱依赖。Go 对锁定读索引版本、谓词和生成列的其他 FD 分支仍有待对齐。调用方不应假定这些部分已完全对齐。
 
