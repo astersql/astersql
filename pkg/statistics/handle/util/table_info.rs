@@ -15,11 +15,11 @@
 
 // 按物理 ID（表或分区）查找表元信息。
 //
-// InfoSchema V1 对分区查找代价高；快照 getter 在构造时一次性建立分区→表映射，
-// V2 则直接走 InfoSchema 索引。physical_id 可能是表 ID 或分区 ID。
+// InfoSchema V1 对分区查找代价高；快照 getter 在首次需要分区反查时建立一次
+// 分区→表映射，V2 则直接走 InfoSchema 索引。physical_id 可能是表 ID 或分区 ID。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// 分区定义：分区 ID 与名称。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -94,10 +94,10 @@ impl TableInfoGetter for CachedTableInfoGetter {
 }
 
 /// Per-InfoSchema-snapshot physical-ID lookup used by stats initialization and
-/// delta dumping. V1 builds its partition map once; V2 uses its indexed lookup.
+/// delta dumping. V1 builds its partition map on first use; V2 uses its indexed lookup.
 pub struct SnapshotTableInfoGetter<'a> {
     info_schema: &'a dyn InfoSchema,
-    partition_to_table: HashMap<i64, i64>,
+    partition_to_table: OnceLock<HashMap<i64, i64>>,
     is_v2: bool,
 }
 
@@ -107,11 +107,7 @@ impl<'a> SnapshotTableInfoGetter<'a> {
         let is_v2 = info_schema.is_v2();
         Self {
             info_schema,
-            partition_to_table: if is_v2 {
-                HashMap::new()
-            } else {
-                build_partition_id_to_table_id(info_schema)
-            },
+            partition_to_table: OnceLock::new(),
             is_v2,
         }
     }
@@ -121,7 +117,10 @@ impl<'a> SnapshotTableInfoGetter<'a> {
         if self.is_v2 {
             self.info_schema.table_id_by_partition_id(physical_id)
         } else {
-            self.partition_to_table.get(&physical_id).copied()
+            self.partition_to_table
+                .get_or_init(|| build_partition_id_to_table_id(self.info_schema))
+                .get(&physical_id)
+                .copied()
         }
     }
 

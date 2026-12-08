@@ -23,7 +23,7 @@
 // with fakes that implement those traits, instead of `testkit`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::*;
@@ -436,11 +436,12 @@ fn test_update_sctx_vars_filters_analyze_skip_column_types() {
 /// one partitioned table. `table_item_by_partition_id` panics exactly like
 /// Go's `partitionItemLookupForbiddenInfoSchema.TableItemByPartitionID`,
 /// proving `SnapshotTableInfoGetter` never falls back to the expensive V1
-/// per-partition scan and instead resolves partitions through its immutable
-/// partition-to-table map.
+/// per-partition scan and only builds its immutable partition-to-table map on
+/// the first lookup that needs it.
 struct PartitionItemLookupForbiddenInfoSchema {
     normal: Arc<TableMeta>,
     partitioned: Arc<TableMeta>,
+    partition_map_builds: Arc<AtomicUsize>,
 }
 
 impl InfoSchema for PartitionItemLookupForbiddenInfoSchema {
@@ -487,12 +488,13 @@ impl InfoSchema for PartitionItemLookupForbiddenInfoSchema {
     }
 
     fn partitioned_tables(&self) -> Vec<Arc<TableMeta>> {
+        self.partition_map_builds.fetch_add(1, Ordering::SeqCst);
         vec![Arc::clone(&self.partitioned)]
     }
 }
 
 #[test]
-/// 验证 snapshot getter 经 pid→表映射解析分区，不触发 V1 昂贵的按分区扫描。
+/// 验证 snapshot getter 首次需要时只建立一次 pid→表映射，普通表查询不触发扫描。
 #[allow(non_snake_case)]
 fn TestSnapshotTableInfoGetterAvoidsV1PartitionScan() {
     let normal = Arc::new(TableMeta {
@@ -511,9 +513,11 @@ fn TestSnapshotTableInfoGetterAvoidsV1PartitionScan() {
         }],
     });
     let partition_id = partitioned.partitions[0].id;
+    let partition_map_builds = Arc::new(AtomicUsize::new(0));
     let is = PartitionItemLookupForbiddenInfoSchema {
         normal: Arc::clone(&normal),
         partitioned: Arc::clone(&partitioned),
+        partition_map_builds: Arc::clone(&partition_map_builds),
     };
     let getter = SnapshotTableInfoGetter::new(&is);
 
@@ -521,16 +525,17 @@ fn TestSnapshotTableInfoGetterAvoidsV1PartitionScan() {
         .table_info_by_id(normal.id)
         .expect("normal table must resolve");
     assert_eq!(normal.id, table.id);
+    let item = getter
+        .table_item_by_id(normal.id)
+        .expect("normal table item must resolve");
+    assert_eq!("normal", item.table_name);
+    assert_eq!(0, partition_map_builds.load(Ordering::SeqCst));
+
     let table = getter
         .table_info_by_id(partition_id)
         .expect("partition must resolve to its parent");
     assert_eq!(partitioned.id, table.id);
     assert!(getter.table_info_by_id(1_i64 << 60).is_none());
-
-    let item = getter
-        .table_item_by_id(normal.id)
-        .expect("normal table item must resolve");
-    assert_eq!("normal", item.table_name);
 
     let item = getter
         .table_item_by_id(partition_id)
@@ -540,6 +545,7 @@ fn TestSnapshotTableInfoGetterAvoidsV1PartitionScan() {
     assert_eq!(getter.parent_table_id(normal.id), None);
     assert_eq!(getter.parent_table_id(partition_id), Some(partitioned.id));
     assert_eq!(getter.parent_table_id(1_i64 << 60), None);
+    assert_eq!(1, partition_map_builds.load(Ordering::SeqCst));
 }
 
 #[test]
