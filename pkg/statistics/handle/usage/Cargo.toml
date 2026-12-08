@@ -11,6 +11,9 @@ path = "lib.rs"
 go-package = "pkg/statistics/handle/usage"
 legacy-tasks = ["task-954", "task-1489"]
 
+[dependencies]
+"astersql-statistics-handle-storage" = { package = "astersql-statistics-handle-storage", path = "../storage" }
+
 [target.'cfg(any())'.dependencies]
 "astersql-infoschema" = { package = "astersql-infoschema", path = "../../../infoschema" }
 "astersql-meta-metadef" = { package = "astersql-meta-metadef", path = "../../../meta/metadef" }

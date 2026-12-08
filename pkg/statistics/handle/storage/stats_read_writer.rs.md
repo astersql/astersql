@@ -23,6 +23,7 @@
 - `Bucket`、`Histogram`、`TopNItem`、`ColumnStats`、`TableStats`：统计信息的内存表示。`TableStats.columns`/`indices` 以字符串键保存，当前 `read.rs` 用十进制 `hist_id` 字符串作为键。
 - `AnalyzeResults`：一次待保存 ANALYZE 的表 ID、snapshot、行数基线、修改计数基线、统计版本、MV/全局索引标志和列/索引统计集合；`columns` 元组首项用布尔值区分索引。
 - `StatsHandler: Send + Sync`：提供 `Arc<dyn SqlStore>`、lease 以及 `record_historical_stats_meta(version, source, analyze, id)` 回调。
+- `STATS_CACHE_LEASE_OFFSET` / `is_stats_meta_write_too_slow`：统一慢写判定；lease 为零时禁用，否则耗时达到 `5 * lease` 即需要在提交后推进版本。
 - `StatsReadWriter` / `new_stats_read_writer`：拥有 handler，并以 `Mutex<HashMap<i64, TableStats>>` 保存最近加载的表统计；构造函数总是从空缓存开始。
 - `StatsReadWriter::{change_global_stats_id,update_stats_meta_version_for_gc,save_analyze_result,stats_meta_count_and_modify_count,table_stats_from_storage}`：当前公开门面全集。
 - `sql_bytes`：crate 内可见的二进制 SQL 编码器，输出小写十六进制 `x'..'`；空切片输出 `x''`。
@@ -31,7 +32,7 @@
 
 ## 执行流程
 
-`save_analyze_result` 是写入主流程。它先记录 `Instant`，调用 `save_analyze_result_to_storage(store, results, analyze_snapshot)`。该下游函数取 `start_ts`，锁读当前 meta，拒绝覆盖相等或更新的 v2 snapshot，更新/替换 `stats_meta`，再逐项写 histogram、TopN、bucket、FM Sketch 和列分析时间；返回 0 表示无需记录新的表级历史 meta。若返回非零版本，handler lease 为正且总耗时达到 lease 的一半，门面再次调用 `update_stats_meta_version_and_last_histogram_version` 推进 meta 版本，避免其他节点错过增量刷新。二次推进失败会被转换成稳定的公共错误文本。最终版本非零时，以调用方传入的 `source` 和 `analyze=true` 记录历史 meta。
+`save_analyze_result` 是写入主流程。它先记录 `Instant`，调用 `save_analyze_result_to_storage(store, results, analyze_snapshot)`。该下游函数取 `start_ts`，锁读当前 meta，拒绝覆盖相等或更新的 v2 snapshot，更新/替换 `stats_meta`，再逐项写 histogram、TopN、bucket、FM Sketch 和列分析时间；返回 0 表示无需记录新的表级历史 meta。若返回非零版本且总耗时达到 `is_stats_meta_write_too_slow` 的 `5 * lease` 窗口，门面再次调用 `update_stats_meta_version_and_last_histogram_version` 推进 meta 与直方图版本，避免其他节点错过 ANALYZE。二次推进失败会被转换成稳定的公共错误文本。最终版本非零时，以调用方传入的 `source` 和 `analyze=true` 记录历史 meta。
 
 `update_stats_meta_version_for_gc` 调用同一版本更新函数；版本非零才用固定 source `schema_change`、`analyze=false` 记录历史。`change_global_stats_id` 委托 `update.rs::change_global_stats_id`，顺序改写六张统计系统表中的 `table_id`。
 
@@ -75,7 +76,7 @@ GC SQL 通过 `format!` 拼接数字和内部表名；`gc_timestamp`/`set_gc_tim
 
 缓存只在读取基线和插入结果时各持锁一次，实际 SQL I/O 在锁外执行，因此慢存储不会长期阻塞其他缓存访问。同一 table ID 的并发加载可能都读取相同旧基线并并行访问存储，最后完成者覆盖缓存；文件没有 per-key 单飞、snapshot 新旧比较或 compare-and-swap。调用方若允许不同 snapshot 并发，必须接受“最后写入缓存者获胜”，而每个调用仍返回自己加载的结果。
 
-`save_analyze_result` 用墙钟 `Instant` 只测本次同步调用耗时；lease 为零时禁用慢写判断。`SqlStore` 的 GC 删除和清理循环均串行执行，目标文件不提供并行度控制。多语句事务、连接借还和取消均不由这些 trait 显式建模。
+`save_analyze_result` 用墙钟 `Instant` 只测本次同步调用耗时；lease 为零时禁用慢写判断。`Duration::saturating_mul` 防止极大 lease 乘以偏移量时溢出。`SqlStore` 的 GC 删除和清理循环均串行执行，目标文件不提供并行度控制。
 
 ## 与 Go 版本的对应关系
 
@@ -84,7 +85,7 @@ Rust `StatsReadWriter` 对应 `stats_read_writer.go::statsReadWriter`，`StatsHa
 需要明确的差异如下：
 
 - Go 通过 `util.CallWithSCtx(..., FlagWrapTxn)` 显式借 session 并包事务；Rust trait 本身不声明事务边界。
-- Go 的慢写阈值使用 `cache.LeaseOffset * lease`、带日志和 failpoint；Rust固定使用 `lease / 2`，没有日志/failpoint，测试以 2ns lease 触发分支。
+- Go 与 Rust 都使用 `LeaseOffset(5) * lease` 判断慢写，且 lease 为零时禁用。Rust 未移植日志和 failpoint；`test_is_stats_meta_write_too_slow_commit_249288e` 固定阈值边界。
 - Go `TableStatsFromStorage` 接受 `TableInfo`、`loadAll` 和 lease，并从 handle cache 取基线；Rust只接收 table ID/snapshot，使用 writer 私有缓存，也无法返回“缺少 meta”的 `nil` 语义。
 - Rust 的统计数据结构和 `Value`/`Row` 是简化模型；Go 使用完整 `statistics.Table`、`types.Datum`、session context 与 schema 元数据。
 - Go `StatsReadWriter` interface 还有大量本文件 Rust 结构体未实现的方法；仓库另有 `pkg/statistics/handle/types/interfaces.rs::StatsReadWriter`，其 PascalCase trait 与这里的结构体没有已确认的 impl 接线。

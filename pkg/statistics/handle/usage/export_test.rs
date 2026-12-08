@@ -37,6 +37,14 @@ impl UsageStore for NoopStore {
         Ok(())
     }
 
+    fn lease(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn update_stats_meta_version(&self, _table_ids: &[i64]) -> Result<u64, Error> {
+        Ok(0)
+    }
+
     fn save_column_usage(&self, _entries: &[crate::ColStatsUsageEntry]) -> Result<(), Error> {
         Ok(())
     }

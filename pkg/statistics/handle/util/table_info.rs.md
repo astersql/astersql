@@ -2,117 +2,74 @@
 
 ## 文件定位
 
-位于 statistics handle 与 InfoSchema 之间，负责把“物理 ID（普通表 ID 或分区 ID）”解析为统计模块需要的父表元数据或轻量表条目。
+位于 statistics handle 与 InfoSchema 之间，负责把物理 ID（普通表或分区）解析为父表元数据。通用查找保持无状态；初始化统计和 delta dump 使用绑定单个 InfoSchema 快照的 `SnapshotTableInfoGetter`。
 
 ## 核心职责
 
-本文件承担四项紧密相关的职责：
-
 1. 用 `PartitionDefinition`、`TableMeta`、`TableItem` 描述查找所需的最小元数据。
-2. 用 `InfoSchema` trait 抽象 schema 版本、V1/V2 类型、表/分区查找和分区表枚举能力。
-3. 用 `TableInfoGetter` 统一普通查找与初始化统计专用查找。普通查找允许 InfoSchema 自己按分区 ID 反查；初始化统计在 InfoSchema V1 上改用缓存，避免每个分区都触发全表扫描。
-4. `CachedTableInfoGetter` 维护“分区 ID → 父表 ID”映射，并在 schema 版本变化时整体重建。
+2. 用 `InfoSchema` trait 抽象 V1/V2、表/分区查找与分区表枚举能力。
+3. 用 `TableInfoGetter` 提供普通的完整表元数据查找。
+4. 用 `SnapshotTableInfoGetter` 在构造时固定一个 InfoSchema：V1 一次性构建分区到父表映射，V2 使用自身的分区索引。
 
-该设计保留了同路径 Go 实现 [`table_info.go`](table_info.go) 的关键性能语义：V2 直接使用通用查找；V1 初始化统计时用按 schema 版本失效的映射把昂贵扫描摊销到一次重建。
+这对应 Go 提交 `249288e17a4f649d41fc15fb807d2104f95ae7c5`：删除共享 getter 中会跨 schema 版本重建的可变 init-stats 缓存，改为每个快照拥有独立、只读的分区映射。
 
 ## 主要符号
 
-- `PartitionDefinition { id, name }`：最小分区描述。缓存算法只读取 `id`，`name` 用于保持元数据表达完整。
-- `TableMeta { id, schema_name, table_name, partitions }`：可共享的父表元数据。API 以 `Arc<TableMeta>` 返回它，避免复制分区列表。
-- `TableItem { id, schema_name, table_name }`：不携带分区列表的轻量条目，供只需要身份和名称的初始化统计路径使用。
-- `InfoSchema: Send + Sync`：注入式查询边界。`schema_meta_version` 驱动缓存失效，`is_v2` 选择算法；`table_by_id`、`find_table_by_partition_id`、`table_item_by_id`、`table_item_by_partition_id` 提供查找；`partitioned_tables` 是 V1 缓存重建的数据源。
-- `TableInfoGetter: Send + Sync`：对上游暴露四种查找。`table_info_by_id`/`table_item_by_id` 是通用入口；带 `for_init_stats` 后缀的两个入口为初始化统计提供 V1 优化。
-- `PartitionCache`：私有缓存状态，包含 `partition_to_table: HashMap<i64, i64>` 和建图时的 `schema_version`。
-- `CachedTableInfoGetter { init_stats_v1: Mutex<PartitionCache> }`：唯一内置实现。`new` 创建空缓存；`partition_id_to_table_id_for_init_stats` 完成加锁、版本检查、重建和查值。
-- `build_partition_id_to_table_id`：遍历 `InfoSchema::partitioned_tables` 返回的每张表及其 `partitions`，构造分区到父表的映射。
-- `new_table_info_getter`：返回 `Arc<dyn TableInfoGetter>`，隐藏具体实现并允许多线程共享。
-
-本文件没有常量、枚举、条件编译项或错误类型；除 `PartitionCache` 和辅助查找方法外，其余上述类型/trait/函数均为公开 API。
+- `PartitionDefinition { id, name }`：最小分区描述。
+- `TableMeta { id, schema_name, table_name, partitions }`：父表元数据，以 `Arc` 返回。
+- `TableItem { id, schema_name, table_name }`：只含身份和名称的轻量条目。
+- `InfoSchema: Send + Sync`：提供 `table_by_id`、`find_table_by_partition_id`、`table_id_by_partition_id`、两类 table-item 查找和 `partitioned_tables`。`table_id_by_partition_id` 默认复用完整分区查找，V2 实现可覆盖为索引查询。
+- `TableInfoGetter` / `CachedTableInfoGetter`：保留通用完整元数据查找契约；具体实现已无缓存状态，名称为兼容现有公开 API 保留。
+- `SnapshotTableInfoGetter<'a>`：持有一个 `&dyn InfoSchema`、`is_v2` 标志和 V1 专用只读 `HashMap<partition_id, table_id>`。
+- `build_partition_id_to_table_id`：遍历当前快照中的分区表并构建映射。
+- `new_table_info_getter`：返回通用 getter 的 `Arc<dyn TableInfoGetter>`。
 
 ## 执行流程
 
-### 通用完整元数据查找
+通用 `CachedTableInfoGetter::table_info_by_id` 先按表 ID 查询，失败后让 InfoSchema 按分区 ID 返回父表。它不维护版本或分区缓存。
 
-`CachedTableInfoGetter::table_info_by_id` 先调用 `InfoSchema::table_by_id(physical_id)`。命中表示输入是普通表 ID，立即返回；未命中才调用 `find_table_by_partition_id`，由 InfoSchema 解析分区并返回父表。两步都失败时返回 `None`。
+`SnapshotTableInfoGetter::new` 先读取 `is_v2`。V1 当场遍历 `partitioned_tables` 并保存不可变 pid→tid 映射；V2 不建图。之后：
 
-### 初始化统计的完整元数据查找
-
-`table_info_by_id_for_init_stats` 先判断 `InfoSchema::is_v2`：
-
-- V2：委托 `table_info_by_id`，使用 InfoSchema 的高效表/分区索引。
-- V1：先按表 ID 调用 `table_by_id`；未命中时调用 `partition_id_to_table_id_for_init_stats`。后者持锁读取 schema 版本，版本变化则调用 `build_partition_id_to_table_id` 重建映射，再按分区 ID 得到父表 ID；最后重新调用 `table_by_id(parent_id)` 取得父表。
-
-### 初始化统计的轻量条目查找
-
-`table_item_by_id_for_init_stats` 与上一个流程同构。V2 委托通用 `table_item_by_id`；V1 先尝试 `InfoSchema::table_item_by_id(physical_id)`，未命中才经同一缓存解析父表 ID，然后再次按表 ID取得 `TableItem`。它刻意不调用 `table_item_by_partition_id`，因为同路径 Go 实现说明 V1 的该操作会扫描所有表。
-
-### 通用轻量条目查找
-
-`table_item_by_id` 先执行 `InfoSchema::table_item_by_id`，失败后执行 `table_item_by_partition_id`。因此该入口适用于普通查询或 V2；初始化统计必须使用专用入口才能避开 V1 的逐分区扫描。
-
-### 缓存建图
-
-`build_partition_id_to_table_id` 遍历所有分区表，对每个 `PartitionDefinition` 写入 `mapping[partition.id] = table.id`。重复分区 ID 会由后遍历的值覆盖；代码依赖上游保证物理分区 ID 唯一，没有在本层额外校验。
+1. `parent_table_id` 在 V1 查本地映射，在 V2 调用 `table_id_by_partition_id`。
+2. `table_info_by_id` 和 `table_item_by_id` 都先尝试普通表 ID；未命中时经 `parent_table_id` 得到父表 ID，再按父表 ID 查询。
+3. V1 快照路径不会调用 `find_table_by_partition_id`、`table_id_by_partition_id` 或 `table_item_by_partition_id`，避免每个分区触发全表扫描。
 
 ## 数据与状态
 
-持久状态只存在于 `CachedTableInfoGetter::init_stats_v1`。初始 `PartitionCache` 由 `Default` 生成：映射为空、版本为 `0`。第一次查找仅在 `info_schema.schema_meta_version() != 0` 时重建；因此接口隐含要求有效 InfoSchema 版本与初始哨兵可区分，或者版本为 `0` 时空映射就是可接受状态。Go 实现同样以零值版本初始化，语义一致。
+快照 getter 的唯一内部状态是构造时生成的 `partition_to_table`。它不比较 schema version、不持锁、不在调用过程中重建，也不会被另一个 InfoSchema 实例复用。父表对象和轻量条目仍从所绑定的 InfoSchema 查询，因此映射只缓存整数身份，不复制完整表结构。
 
-缓存键和值都是 `i64`：键是物理分区 ID，值是逻辑父表 ID。缓存不保存 `Arc<TableMeta>` 或 `TableItem`，所以最终返回值始终从当前传入的 InfoSchema 再查一次，避免缓存直接持有可能过期的完整元数据。
-
-`TableMeta` 通过 `Arc` 在调用者之间共享；`TableItem` 按值返回并拥有字符串。所有 DTO 派生 `Clone`、`Debug`、`Default`、`Eq`、`PartialEq`，便于构造 fake InfoSchema 和比较测试结果。
+`HashMap::insert` 对重复分区 ID 后写覆盖；代码依赖上游物理 ID 全局唯一。未知表、未知分区和映射到已不可见父表都返回 `None`。
 
 ## 依赖与调用关系
 
-下游调用关系均是显式 trait 调用：
+`pkg/statistics/handle/util/lib.rs` 公开重导出本模块；`types/interfaces.rs` 继续把 `TableInfoGetter` 纳入统计句柄接口。Rust bootstrap 的简化模型使用自己的 `BootstrapTableInfoSnapshot` 保存同一提交要求的“单次初始化只看一个快照”语义；生产 Go 的 bootstrap 和 usage 直接使用本文件对应的 Go `SnapshotTableInfoGetter`。
 
-- 通用查找调用 `InfoSchema::{table_by_id, find_table_by_partition_id, table_item_by_id, table_item_by_partition_id}`。
-- 初始化统计先调用 `InfoSchema::{is_v2, schema_meta_version}`，V1 缓存重建还调用 `partitioned_tables`。
-- `partition_id_to_table_id_for_init_stats` 调用本文件的 `build_partition_id_to_table_id`；两个 init-stats API 共享这一私有路径。
-
-Rust 上游现状需要分两层理解：
-
-- [`lib.rs`](lib.rs) 公开重导出本模块；[`../types/interfaces.rs`](../types/interfaces.rs) 又重导出 `TableInfoGetter`，并把它列为 `StatsHandle` 的 supertrait。因此该接口已经进入 Rust statistics handle 的类型契约。
-- 仓库搜索只发现 [`util_test.rs`](util_test.rs) 构造 `new_table_info_getter` 并调用 init-stats 轻量查找；当前生产 Rust 代码没有构造 `CachedTableInfoGetter`，也没有调用两个 `*_for_init_stats` 方法。也就是说，本文件的实现和接口契约存在，但与 Rust `Handle` 的运行时组合仍未形成与 Go 相同的接线。
-
-Go 上游已完整接线：[`../handle.go`](../handle.go) 的 `NewHandle` 注入 `util.NewTableInfoGetter()`；[`../bootstrap.go`](../bootstrap.go) 在加载 `stats_meta` 时调用 `TableItemByIDForInitStats`，并在初始化直方图时调用 `TableInfoByIDForInitStats`。其他 Go 统计路径通过嵌入在 Handle/StatsHandle 中的 `TableInfoGetter` 使用通用查找。
-
-RustCodeGraph 的全局索引状态可用，但 `files --filter table_info.rs` 和目标完整路径查询没有收录此文件；因此本文件的直接调用关系以 `rg` 和源码读取核验，不能声称已由图数据库确认 callers/callees。
+当前 Rust 直接行为验证位于 `util_test.rs::TestSnapshotTableInfoGetterAvoidsV1PartitionScan`：fake V1 InfoSchema 让逐分区 table-ID/table-item 入口直接 panic，并验证普通表、分区父表、未知 ID 与 `parent_table_id` 的结果。
 
 ## 错误处理与边界
 
-所有查找失败都以 `Option::None` 表示，没有日志或错误分类。以下情况对上游不可区分：ID 不存在、对象刚被删除、分区缓存中没有该 ID、缓存得到父表 ID后父表再次查找失败。调用者必须把 `None` 当作正常的“当前 schema 中不可解析”结果，而不能假设是内部错误。
+所有查找以 `Option` 表达缺失，不区分对象删除、未知 ID 或父表查找失败。trait 方法没有 I/O 错误通道；未来若接入可失败数据源，需要整体升级契约，不能吞掉错误。
 
-`Mutex::lock().unwrap()` 在锁中毒时会 panic；本文件没有恢复策略。`InfoSchema` trait 方法也不返回 `Result`，无法表达存储/刷新错误。这符合当前纯内存查询抽象，但若未来实现可能失败，需要先扩展 trait 契约并同步所有实现和调用者。
-
-缓存失效只比较 schema 版本，不比较 InfoSchema 实例身份。若两个不同实例使用相同版本号却描述不同 schema，并共享同一个 getter，旧映射会被复用；当前设计依赖 schema 版本在该共享范围内能唯一代表元数据快照。
-
-建图时不验证重复分区 ID，也不校验父表 ID。`HashMap::insert` 对重复键后写覆盖；该行为依赖 InfoSchema 的全局物理 ID 唯一不变量。空分区列表、空分区表集合和未知 ID 都自然得到 `None`。
+V2 的默认 `table_id_by_partition_id` 会调用完整分区查找；真实 V2 后端应覆盖为索引实现。V1 在构造时对全部分区建图，构造成本与分区数量线性相关，但之后每次父表解析为哈希查询。
 
 ## 并发与资源生命周期
 
-`InfoSchema` 和 `TableInfoGetter` 都要求 `Send + Sync`，构造函数又返回 `Arc<dyn TableInfoGetter>`，明确支持多个统计任务共享 getter。`CachedTableInfoGetter` 用一个 `Mutex<PartitionCache>` 串行化 V1 初始化统计的缓存检查、全量重建和查值；因此不会出现两个线程同时用不同 schema 版本重建并交叉写入映射。
-
-锁在 `partition_id_to_table_id_for_init_stats` 返回前释放。完整表/轻量条目的最终 `table_by_id` 或 `table_item_by_id` 调用发生在锁外，缩短了持锁时间；但 `build_partition_id_to_table_id` 及其 `partitioned_tables` 全量遍历发生在锁内，版本切换后的首个查找会阻塞其他并发 V1 init-stats 查找。这是与 Go `sync.RWMutex` 实现相同的串行重建语义，尽管 Rust 这里使用独占 `Mutex`，没有并行读路径。
-
-缓存没有后台任务、通道、显式关闭或容量淘汰。它随最后一个 `Arc<dyn TableInfoGetter>` 释放而销毁；映射随 schema 版本变化整体替换。返回的 `Arc<TableMeta>` 生命周期独立于缓存，因为缓存只持有整数 ID。
+`InfoSchema` 和通用 `TableInfoGetter` 要求 `Send + Sync`。`SnapshotTableInfoGetter` 只持只读引用和构造完成后不再修改的映射，可在其 InfoSchema 引用生命周期内并发读；没有 Mutex、后台任务或显式关闭。每个新 schema 快照必须新建 getter，禁止把旧 getter 延长到另一个版本使用。
 
 ## 与 Go 版本的对应关系
 
-|
-| `NewTableInfoGetter` | `new_table_info_getter` | 都以接口对象隐藏实现；Rust 额外用 `Arc` 提供共享所有权。
+Go 与 Rust 都遵循以下提交增量：
 
-两者的数据模型不同。Go 直接接收真实 `infoschema.InfoSchema`，返回 `table.Table`/`infoschema.TableItem`，并通过 `ListTablesWithSpecialAttribute(PartitionAttribute)` 建图；Rust 定义本地 `InfoSchema`、`TableMeta`、`TableItem`，由 `partitioned_tables` 直接提供候选表。Go 建图使用 `intest.AssertNotNil` 断言候选表确有分区信息；Rust 的 `TableMeta.partitions` 总是一个向量，因此没有同等的空值断言。
+- 通用 `TableInfoGetter` 不再承担 init-stats 专用缓存职责；
+- 每个 InfoSchema 快照独立构造 snapshot getter；
+- V1 只遍历一次分区表，V2 使用分区索引；
+- `ParentTableID`、完整表和轻量 table-item 查找共享同一物理 ID 解析规则。
 
-Go 实现已嵌入生产 `Handle` 并由 `bootstrap.go` 使用；Rust 当前只有接口组合与测试调用，尚不能据此宣称生产初始化统计已走这条缓存路径。
+Rust 使用本地 DTO/trait，Go 使用真实 `infoschema.InfoSchema`、`table.Table` 和 `infoschema.TableItem`；Rust 尚未把该本地 util 类型直接接到生产 Domain，因此不能用 util 单测替代生产集成证据。
 
 ## 扩展指南
 
-- 若新增查找形态，先判断它是通用路径还是 init-stats 性能敏感路径。V1 分区查找不得绕过 `partition_id_to_table_id_for_init_stats` 回退到逐分区全表扫描。
-- 若修改缓存失效条件、锁粒度或建图数据源，应同步 [`table_info.go`](table_info.go) 的语义，并为“版本不变复用、版本变化重建、并发查找”增加独立 Rust 测试。Rust 测试必须继续放在 [`util_test.rs`](util_test.rs) 或新的独立 `*_test.rs` 文件中，不能内嵌到生产源文件。
-- 若把本地 DTO/trait 换成真实 `astersql-infoschema` 和 meta 类型，需要同时调整 [`Cargo.toml`](Cargo.toml) 中目前位于 `cfg(any())` 的依赖、[`lib.rs`](lib.rs) 的公开导出以及 [`../types/interfaces.rs`](../types/interfaces.rs) 的 `StatsHandle` 契约，并核查对象安全性和 trait-object 转换。
-- 若完成生产接线，应在 Rust `Handle` 构造与初始化统计调用点接入 `new_table_info_getter`/两个 init-stats 方法，并以同路径 Go [`../handle.go`](../handle.go)、[`../bootstrap.go`](../bootstrap.go) 为行为基准；不能只依靠本文件单测声称主链已经启用。
-- 若让 `InfoSchema` 操作可失败，不能只在实现内吞掉错误；应把 `Option` 契约升级为可区分“未找到”和“查询失败”的结果，并逐一迁移上游。
-- 性能风险集中在 schema 版本变化时的锁内全量建图，以及误用通用 V1 分区查找造成的重复扫描；兼容风险集中在物理 ID 唯一性、schema 版本作用域和公开 trait 签名。
-
-现有独立 Rust 测试 [`util_test.rs`](util_test.rs) 的 `test_table_item_by_id_for_init_stats_avoids_v1_partition_scan` 覆盖普通表命中、分区经缓存解析、未知 ID 返回 `None`，并令 `table_item_by_partition_id` 直接 panic，从而证明 V1 专用路径没有调用昂贵回退。对应 Go 测试位于 [`util_test.go`](util_test.go) 的 `TestTableItemByIDForInitStatsAvoidsV1PartitionScan`。当前未见针对完整元数据入口、V2 分支、schema 版本失效、重复 ID 或并发重建的专门 Rust 测试，扩展这些区域时应优先补齐。
+- 新的快照敏感调用者应在一次操作开始时构造一个 `SnapshotTableInfoGetter`，贯穿该操作复用，不要恢复跨快照共享的可变缓存。
+- 新增 InfoSchema V2 实现时覆盖 `table_id_by_partition_id`，并为“不遍历全部分区表”增加测试。
+- 修改建图数据源或物理 ID 规则时，同步核对 Go `table_info.go`、bootstrap 与 usage 的消费者。
+- Rust 测试继续放在独立 `util_test.rs` 或新的 `*_test.rs`，不要嵌入生产源文件。

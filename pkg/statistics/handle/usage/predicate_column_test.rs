@@ -37,6 +37,8 @@ struct MockStore {
     meta: Mutex<HashMap<i64, Option<i64>>>,
     delta_updates: Mutex<Vec<(i64, TableDelta, bool)>>,
     paused_delta_write: Mutex<Option<PausedDeltaWrite>>,
+    lease: Mutex<Duration>,
+    version_updates: Mutex<Vec<Vec<i64>>>,
     column_saves: Mutex<Vec<Vec<crate::ColStatsUsageEntry>>>,
     save_error: Mutex<Option<Error>>,
 }
@@ -67,6 +69,18 @@ impl UsageStore for MockStore {
             .unwrap()
             .push((table_id, delta, locked));
         Ok(())
+    }
+
+    fn lease(&self) -> Duration {
+        *self.lease.lock().unwrap()
+    }
+
+    fn update_stats_meta_version(&self, table_ids: &[i64]) -> Result<u64, Error> {
+        self.version_updates
+            .lock()
+            .unwrap()
+            .push(table_ids.to_vec());
+        Ok(500)
     }
 
     fn save_column_usage(&self, entries: &[crate::ColStatsUsageEntry]) -> Result<(), Error> {
@@ -209,6 +223,7 @@ fn TestDumpStatsDeltaMergeKeepsEarliestInitTime() {
         .extend([(table, true), (lock_table, true)]);
     usage.dump_ratio = 0.5;
     usage.max_delta_age = Duration::from_secs(1);
+    *store.lease.lock().unwrap() = Duration::from_nanos(1);
 
     let first_init = SystemTime::UNIX_EPOCH;
     let second_init = first_init + usage.max_delta_age + Duration::from_millis(100);
@@ -284,6 +299,10 @@ fn TestDumpStatsDeltaMergeKeepsEarliestInitTime() {
         )
     );
     assert!(pending.take().is_empty());
+    assert_eq!(
+        store.version_updates.lock().unwrap().as_slice(),
+        &[vec![lock_table], vec![table]]
+    );
 }
 
 #[test]

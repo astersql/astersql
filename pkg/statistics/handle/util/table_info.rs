@@ -15,11 +15,11 @@
 
 // 按物理 ID（表或分区）查找表元信息。
 //
-// InfoSchema V1 对分区查找代价高，初始化统计时用带 schema 版本的分区→表缓存；
-// V2 则直接走 InfoSchema 查询。physical_id 可能是表 ID 或分区 ID。
+// InfoSchema V1 对分区查找代价高；快照 getter 在构造时一次性建立分区→表映射，
+// V2 则直接走 InfoSchema 索引。physical_id 可能是表 ID 或分区 ID。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// 分区定义：分区 ID 与名称。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -51,68 +51,32 @@ pub trait InfoSchema: Send + Sync {
     fn is_v2(&self) -> bool;
     fn table_by_id(&self, physical_id: i64) -> Option<Arc<TableMeta>>;
     fn find_table_by_partition_id(&self, partition_id: i64) -> Option<Arc<TableMeta>>;
+    fn table_id_by_partition_id(&self, partition_id: i64) -> Option<i64> {
+        self.find_table_by_partition_id(partition_id)
+            .map(|table| table.id)
+    }
     fn table_item_by_id(&self, id: i64) -> Option<TableItem>;
     fn table_item_by_partition_id(&self, partition_id: i64) -> Option<TableItem>;
     fn partitioned_tables(&self) -> Vec<Arc<TableMeta>>;
 }
 
-/// 统计侧表信息查找接口，区分普通查询与初始化统计路径。
+/// 统计侧通用表信息查找接口。
 pub trait TableInfoGetter: Send + Sync {
     fn table_info_by_id(
         &self,
         info_schema: &dyn InfoSchema,
         physical_id: i64,
     ) -> Option<Arc<TableMeta>>;
-    fn table_info_by_id_for_init_stats(
-        &self,
-        info_schema: &dyn InfoSchema,
-        physical_id: i64,
-    ) -> Option<Arc<TableMeta>>;
-    fn table_item_by_id_for_init_stats(
-        &self,
-        info_schema: &dyn InfoSchema,
-        physical_id: i64,
-    ) -> Option<TableItem>;
-    fn table_item_by_id(&self, info_schema: &dyn InfoSchema, physical_id: i64)
-    -> Option<TableItem>;
 }
 
-/// InfoSchema V1 初始化统计用的分区→表 ID 缓存，随 schema 版本失效重建。
+/// 无状态的通用 `TableInfoGetter` 实现。
 #[derive(Default)]
-struct PartitionCache {
-    partition_to_table: HashMap<i64, i64>,
-    schema_version: i64,
-}
-
-/// 带 V1 分区缓存的 `TableInfoGetter` 实现。
-#[derive(Default)]
-pub struct CachedTableInfoGetter {
-    init_stats_v1: Mutex<PartitionCache>,
-}
+pub struct CachedTableInfoGetter;
 
 impl CachedTableInfoGetter {
-    /// 构造空缓存的 getter。
+    /// 构造无状态的通用 getter。
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// V1 初始化统计：按分区 ID 查所属表 ID，必要时按 schema 版本重建映射。
-    fn partition_id_to_table_id_for_init_stats(
-        &self,
-        info_schema: &dyn InfoSchema,
-        partition_id: i64,
-    ) -> Option<i64> {
-        // InfoSchema V1 performs a full table scan for every partition lookup.
-        // Serialize cache rebuild and lookup exactly as Go does because callers
-        // can initialize statistics concurrently.
-        // V1 每次分区查找会全表扫描；与 Go 一样串行化缓存重建，避免并发 init 竞态。
-        let mut cache = self.init_stats_v1.lock().unwrap();
-        let version = info_schema.schema_meta_version();
-        if version != cache.schema_version {
-            cache.schema_version = version;
-            cache.partition_to_table = build_partition_id_to_table_id(info_schema);
-        }
-        cache.partition_to_table.get(&partition_id).copied()
     }
 }
 
@@ -127,44 +91,54 @@ impl TableInfoGetter for CachedTableInfoGetter {
             .table_by_id(physical_id)
             .or_else(|| info_schema.find_table_by_partition_id(physical_id))
     }
+}
 
-    fn table_info_by_id_for_init_stats(
-        &self,
-        info_schema: &dyn InfoSchema,
-        physical_id: i64,
-    ) -> Option<Arc<TableMeta>> {
-        if info_schema.is_v2() {
-            return self.table_info_by_id(info_schema, physical_id);
+/// Per-InfoSchema-snapshot physical-ID lookup used by stats initialization and
+/// delta dumping. V1 builds its partition map once; V2 uses its indexed lookup.
+pub struct SnapshotTableInfoGetter<'a> {
+    info_schema: &'a dyn InfoSchema,
+    partition_to_table: HashMap<i64, i64>,
+    is_v2: bool,
+}
+
+impl<'a> SnapshotTableInfoGetter<'a> {
+    /// Capture one schema snapshot without sharing mutable caches across versions.
+    pub fn new(info_schema: &'a dyn InfoSchema) -> Self {
+        let is_v2 = info_schema.is_v2();
+        Self {
+            info_schema,
+            partition_to_table: if is_v2 {
+                HashMap::new()
+            } else {
+                build_partition_id_to_table_id(info_schema)
+            },
+            is_v2,
         }
-        // V1：表 ID 直查失败时，经分区缓存解析出表 ID 再查
-        info_schema.table_by_id(physical_id).or_else(|| {
-            self.partition_id_to_table_id_for_init_stats(info_schema, physical_id)
-                .and_then(|table_id| info_schema.table_by_id(table_id))
+    }
+
+    /// Return the parent table ID only when `physical_id` is a partition.
+    pub fn parent_table_id(&self, physical_id: i64) -> Option<i64> {
+        if self.is_v2 {
+            self.info_schema.table_id_by_partition_id(physical_id)
+        } else {
+            self.partition_to_table.get(&physical_id).copied()
+        }
+    }
+
+    /// Resolve a physical table or partition to parent table metadata.
+    pub fn table_info_by_id(&self, physical_id: i64) -> Option<Arc<TableMeta>> {
+        self.info_schema.table_by_id(physical_id).or_else(|| {
+            self.parent_table_id(physical_id)
+                .and_then(|table_id| self.info_schema.table_by_id(table_id))
         })
     }
 
-    fn table_item_by_id_for_init_stats(
-        &self,
-        info_schema: &dyn InfoSchema,
-        physical_id: i64,
-    ) -> Option<TableItem> {
-        if info_schema.is_v2() {
-            return self.table_item_by_id(info_schema, physical_id);
-        }
-        info_schema.table_item_by_id(physical_id).or_else(|| {
-            self.partition_id_to_table_id_for_init_stats(info_schema, physical_id)
-                .and_then(|table_id| info_schema.table_item_by_id(table_id))
+    /// Resolve a physical table or partition to its lightweight parent item.
+    pub fn table_item_by_id(&self, physical_id: i64) -> Option<TableItem> {
+        self.info_schema.table_item_by_id(physical_id).or_else(|| {
+            self.parent_table_id(physical_id)
+                .and_then(|table_id| self.info_schema.table_item_by_id(table_id))
         })
-    }
-
-    fn table_item_by_id(
-        &self,
-        info_schema: &dyn InfoSchema,
-        physical_id: i64,
-    ) -> Option<TableItem> {
-        info_schema
-            .table_item_by_id(physical_id)
-            .or_else(|| info_schema.table_item_by_partition_id(physical_id))
     }
 }
 

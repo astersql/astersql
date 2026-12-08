@@ -19,7 +19,7 @@
 // 分页或按表 ID 列表加载统计，写入本地 `StatsCache`，并在内存配额允许时
 // 逐步加载完整直方图、TopN 与桶数据。对应 Go `handle` 包的 init stats 路径。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::handle::{
     Bucket, ColumnStats, Error, Handle, HandleBackend, IndexStats, StatsCache, TableInfo,
@@ -109,12 +109,41 @@ pub trait BootstrapBackend: HandleBackend {
     fn query_top_n(&mut self, range: [i64; 2]) -> Result<Vec<TopNRow>, Error>;
     fn query_bucket_table_ids(&mut self, range: [i64; 2]) -> Result<HashSet<i64>, Error>;
     fn query_buckets(&mut self, range: [i64; 2]) -> Result<Vec<BucketRow>, Error>;
-    fn physical_id_exists(&self, physical_id: i64) -> bool;
-    fn table_info(&self, physical_id: i64) -> Option<TableInfo>;
+    /// Capture the table metadata used throughout this initialization attempt.
+    fn table_info_snapshot(&self) -> BootstrapTableInfoSnapshot;
     fn total_memory(&mut self) -> Result<u64, Error>;
     fn stats_cache_quota(&self) -> i64;
     fn init_concurrency(&self) -> usize;
     fn set_init_percentage(&mut self, percentage: f64);
+}
+
+/// Immutable physical-ID lookup captured from one InfoSchema snapshot.
+///
+/// Partition IDs map to their parent `TableInfo`, so meta filtering and
+/// histogram validation observe the same schema even if the live schema moves
+/// forward while a slow initialization is still reading system tables.
+#[derive(Clone, Debug, Default)]
+pub struct BootstrapTableInfoSnapshot {
+    physical_tables: HashMap<i64, TableInfo>,
+}
+
+impl BootstrapTableInfoSnapshot {
+    /// Build a snapshot from `(physical_id, parent_table_info)` pairs.
+    pub fn from_physical_tables(tables: impl IntoIterator<Item = (i64, TableInfo)>) -> Self {
+        Self {
+            physical_tables: tables.into_iter().collect(),
+        }
+    }
+
+    /// Return whether the physical table or partition exists in this snapshot.
+    pub fn physical_id_exists(&self, physical_id: i64) -> bool {
+        self.physical_tables.contains_key(&physical_id)
+    }
+
+    /// Resolve a physical table or partition to its parent table metadata.
+    pub fn table_info(&self, physical_id: i64) -> Option<&TableInfo> {
+        self.physical_tables.get(&physical_id)
+    }
 }
 
 /// 生成加载 `stats_meta` 的 SQL；`table_ids` 非空时附加 IN 过滤。
@@ -276,8 +305,9 @@ impl<B: BootstrapBackend> Handle<B> {
         if let Err(error) = self.backend.begin() {
             return finish_transaction(Err(error), self.backend.commit());
         }
+        let table_info_snapshot = self.backend.table_info_snapshot();
         let result = (|| {
-            let (mut local, _) = self.load_meta(table_ids)?;
+            let (mut local, _) = self.load_meta(&table_info_snapshot, table_ids)?;
             local.wait_for_async_updates();
             let options = GenHistogramSqlOptions::table_ids(table_ids);
             let rows = self.backend.query_histograms(&options.selection())?;
@@ -297,8 +327,9 @@ impl<B: BootstrapBackend> Handle<B> {
             if let Err(error) = self.backend.begin() {
                 return finish_transaction(Err(error), self.backend.commit());
             }
+            let table_info_snapshot = self.backend.table_info_snapshot();
             let result = (|| {
-                let (mut local, max_table_id) = self.load_meta(table_ids)?;
+                let (mut local, max_table_id) = self.load_meta(&table_info_snapshot, table_ids)?;
                 local.wait_for_async_updates();
                 self.backend
                     .set_init_percentage(INIT_STATS_PERCENTAGE_INTERVAL);
@@ -311,7 +342,7 @@ impl<B: BootstrapBackend> Handle<B> {
                         .query_histograms(&QuerySelection::Range(range))?;
                     let full =
                         is_full_cache(&local, total_memory, self.backend.stats_cache_quota());
-                    self.load_histograms_full(&mut local, rows, full);
+                    self.load_histograms_full(&table_info_snapshot, &mut local, rows, full);
                     local.wait_for_async_updates();
                 }
                 // 第二阶段：缓存未满时加载 TopN。
@@ -353,12 +384,16 @@ impl<B: BootstrapBackend> Handle<B> {
     }
 
     /// 加载 stats_meta 到本地缓存，跳过 schema 中已不存在的 physical_id。
-    fn load_meta(&mut self, table_ids: &[i64]) -> Result<(StatsCache, i64), Error> {
+    fn load_meta(
+        &mut self,
+        table_info_snapshot: &BootstrapTableInfoSnapshot,
+        table_ids: &[i64],
+    ) -> Result<(StatsCache, i64), Error> {
         let rows = self.backend.query_meta(table_ids)?;
         let mut cache = StatsCache::default();
         let mut max_physical_id = 0;
         for row in rows {
-            if !self.backend.physical_id_exists(row.table_id) {
+            if !table_info_snapshot.physical_id_exists(row.table_id) {
                 continue;
             }
             max_physical_id = max_physical_id.max(row.table_id);
@@ -383,12 +418,13 @@ impl<B: BootstrapBackend> Handle<B> {
     /// 将直方图行写入缓存；校验列/索引 ID 属于当前表元信息。
     fn load_histograms_full(
         &self,
+        table_info_snapshot: &BootstrapTableInfoSnapshot,
         cache: &mut StatsCache,
         rows: Vec<HistogramRow>,
         cache_full: bool,
     ) {
         for row in rows {
-            let Some(info) = self.backend.table_info(row.table_id) else {
+            let Some(info) = table_info_snapshot.table_info(row.table_id) else {
                 continue;
             };
             let Some(table) = cache.get_mut(row.table_id) else {

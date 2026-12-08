@@ -2,11 +2,11 @@
 
 ## 文件定位
 
-定义 bootstrap 后端契约 `BootstrapBackend`，把事务控制、四类统计表查询、InfoSchema 存在性检查、表结构查询、内存探测、缓存配额和初始化进度更新隔离在算法之外。
+定义 bootstrap 后端契约 `BootstrapBackend`，并用 `BootstrapTableInfoSnapshot` 把一次初始化期间的物理 ID 与表结构固定在同一 InfoSchema 快照上。
 
 ## 核心职责
 
-- 定义 bootstrap 后端契约 `BootstrapBackend`，把事务控制、四类统计表查询、InfoSchema 存在性检查、表结构查询、内存探测、缓存配额和初始化进度更新隔离在算法之外。
+- 定义 bootstrap 后端契约 `BootstrapBackend`，把事务控制、四类统计表查询、InfoSchema 快照捕获、内存探测、缓存配额和初始化进度更新隔离在算法之外。
 - 用 `gen_init_stats_meta_sql`、`gen_init_stats_histograms_sql`、`gen_init_stats_top_n_sql_for_indexes`、`gen_init_stats_buckets_sql_for_indexes` 生成与 Go 版本一致的高优先级查询文本；`QuerySelection` 和 `GenHistogramSqlOptions` 同时描述实际后端查询范围与 SQL 生成范围。
 - 先加载表级 meta，再建立列/索引直方图摘要；完整模式在缓存配额允许时继续加载索引 TopN 和桶，并更新 `fully_loaded` / `pre_scalar_ready` 状态。
 - 支持全量刷新和指定物理表 ID 的局部刷新：`publish_cache` 对空 `table_ids` 整体替换缓存，对非空列表逐表合并并关闭临时缓存。
@@ -17,7 +17,8 @@
 - 常量 `INIT_STATS_STEP`（500）决定 `LoadStrategy::MaxTableId` 的分页宽度；`INIT_STATS_PERCENTAGE_INTERVAL`（33.0）决定 meta/直方图与 TopN 阶段的进度点。
 - 输入行类型 `MetaRow`、`HistogramRow`、`TopNRow`、`BucketRow` 分别映射四张 `mysql.stats_*` 表中本算法需要的字段。它们是后端与纯组装逻辑之间的数据边界，而不是数据库行读取器本身。
 - `QuerySelection::{All, TableIds, Range}` 表示直方图查询的全表、显式 ID 列表或半开区间；`GenHistogramSqlOptions::{paging, table_ids, selection}` 负责构造并转换该选择。
-- `BootstrapBackend: HandleBackend` 是核心依赖倒置接口。除基础 `HandleBackend` 生命周期能力外，它要求 `begin` / `commit`、四类查询、`physical_id_exists`、`table_info`、`total_memory`、`stats_cache_quota`、`init_concurrency` 和 `set_init_percentage`。
+- `BootstrapBackend: HandleBackend` 是核心依赖倒置接口。除基础 `HandleBackend` 生命周期能力外，它要求 `begin` / `commit`、四类查询、`table_info_snapshot`、`total_memory`、`stats_cache_quota`、`init_concurrency` 和 `set_init_percentage`。
+- `BootstrapTableInfoSnapshot` 是一次初始化私有的不可变 `physical_id -> TableInfo` 映射；普通表 ID 和分区 ID 都解析到父表元数据。
 - `LoadStrategy::{MaxTableId, TableList}` 决定任务分片。`new` 在未指定表列表时选最大 ID 扫描；`tasks` 产生 `[start, end)`；`total_task_count` 保留 Go 的进度任务数估算语义。
 - 公开入口 `Handle::init_stats_lite` 只加载 meta 与直方图存在性/分析标志；`Handle::init_stats` 加载完整索引统计并执行内存降级。
 - 内部组装函数 `load_meta`、`load_histograms_lite`、`load_histograms_full`、`load_top_n`、`load_buckets` 分别更新缓存的一个阶段；`publish_cache` 是最终发布边界。
@@ -28,7 +29,7 @@
 轻量路径 `Handle::init_stats_lite` 的顺序如下：
 
 1. 调用 `BootstrapBackend::begin`。即使 begin 返回错误，也调用 `commit`，然后由 `finish_transaction` 返回 begin 错误；这一行为由 `init_stats_lite_commits_when_begin_fails` 固定。
-2. `load_meta` 调用 `query_meta(table_ids)`，过滤 `physical_id_exists == false` 的残留统计，为每个有效物理表创建 `TableStats`。加载后等待临时缓存的异步更新边界。
+2. begin 成功后立即调用 `table_info_snapshot`；`load_meta` 调用 `query_meta(table_ids)`，以该快照过滤已删除 physical ID，为每个有效物理表创建 `TableStats`。加载后等待临时缓存的异步更新边界。
 3. `GenHistogramSqlOptions::table_ids` 把空列表解释为全表、非空列表解释为 `TableIds`，后端据此 `query_histograms`。
 4. `load_histograms_lite` 只更新表级 `stats_version` / `last_analyze_version`，并为索引写入 `analyzed`、为列写入 `analyzed_or_synthesized`，不加载 CMS、TopN 或桶。
 5. `publish_cache` 在全量模式替换全局缓存，在局部模式逐表合并；最后提交事务。
@@ -44,7 +45,7 @@
 
 ## 数据与状态
 
-`load_meta` 建立后续阶段的主键集合：`TableStats::physical_id` 来自 `MetaRow::table_id`，`version`、`modify_count`、`realtime_count` 直接映射；`last_analyze_version` 初始化为 `snapshot`，`last_stats_hist_version` 为 `max(last_histogram_version.unwrap_or(snapshot), snapshot)`，防止直方图版本倒退。只有通过 `physical_id_exists` 的物理表进入缓存，`max_physical_id` 也只统计这些表。
+`load_meta` 建立后续阶段的主键集合：`TableStats::physical_id` 来自 `MetaRow::table_id`，`version`、`modify_count`、`realtime_count` 直接映射；`last_analyze_version` 初始化为 `snapshot`，`last_stats_hist_version` 为 `max(last_histogram_version.unwrap_or(snapshot), snapshot)`，防止直方图版本倒退。只有存在于 `BootstrapTableInfoSnapshot` 的物理表进入缓存，`max_physical_id` 也只统计这些表。完整直方图阶段复用同一个快照，不会因慢查询期间 live schema 前进而前后观察到不同表结构。
 
 `load_histograms_full` 还要求 `table_info(table_id)` 存在，并分别用 `TableInfo::index_ids` / `column_ids` 拒绝已从 schema 删除的对象。索引的 `cms_loaded` 仅在缓存未满且 `cm_sketch` 非空时为真；无论 CMS 是否加载，索引的版本、NDV、空值数、总列大小和相关度都会保留。列的 `analyzed_or_synthesized` 与 `loaded_or_evicted` 在 `stats_version != 0`、`ndv > 0` 或 `null_count > 0` 任一成立时置真，对应“新增带默认值列可合成统计”的语义。
 
@@ -56,7 +57,7 @@
 
 上游关系：`pkg/statistics/handle/lib.rs` 导出本模块；仓库局部搜索确认 `Handle::init_stats` 的直接调用仅在 `pkg/statistics/handle/bootstrap_test.rs`，`Handle::init_stats_lite` 除同文件测试外还出现在名称相同但类型不同的 Domain/handletest 路径。由于生产代码没有 `BootstrapBackend` 实现，泛型约束阻止生产 `Handle` 实例调用本文件入口。`pkg/domain/domain.rs::initialize_stats` 是实际启动统计入口之一，但它调用 Domain 固有方法而非本文件方法。
 
-下游关系：本文件直接依赖 `crate::handle` 的 `Handle`、`HandleBackend`、`StatsCache`、`TableInfo`、`TableStats`、`IndexStats`、`ColumnStats`、`Bucket` 和 `Error`。所有外部 I/O 通过 `BootstrapBackend` 完成，算法层本身不直接依赖 SQL 执行器、InfoSchema 或内存探测库。`Cargo.toml` 表明该 crate 直接依赖 statistics、types、meta model、kv、datum、stmtctx 及 history/lockstats/storage/types/util 等子 crate；本文件实际源码仅使用同 crate 的 handle 抽象和标准库 `HashSet`。
+下游关系：本文件直接依赖 `crate::handle` 的 `Handle`、`HandleBackend`、`StatsCache`、`TableInfo`、`TableStats`、`IndexStats`、`ColumnStats`、`Bucket` 和 `Error`。所有外部 I/O 通过 `BootstrapBackend` 完成，算法层本身不直接依赖 SQL 执行器、InfoSchema 或内存探测库。`BootstrapTableInfoSnapshot` 使用标准库 `HashMap`，查询任务集合使用 `HashSet`。
 
 SQL 生成函数当前没有被本文件的加载流程直接调用：加载流程把结构化范围传给后端的 `query_*` 方法。因此后端实现若使用这些 SQL helper，必须自行保证 `QuerySelection` 与 SQL 参数一致。RustCodeGraph 已将 `init_stats`、`init_stats_lite`、`load_meta`、`load_histograms_full`、`load_top_n`、`load_buckets`、`is_full_cache` 定位到本文件；其全局 callers/callees 命令未在限定时间内返回，直接调用关系由上述局部源码搜索补证。
 
@@ -81,6 +82,8 @@ SQL 生成函数当前没有被本文件的加载流程直接调用：加载流�
 
 尚未完全对齐的地方必须视为迁移限制：
 
+- Go 提交 `249288e17a4f649d41fc15fb807d2104f95ae7c5` 为一次 init 创建 `SnapshotTableInfoGetter` 并贯穿 meta/直方图阶段；Rust 以 `BootstrapBackend::table_info_snapshot` 和 `BootstrapTableInfoSnapshot` 保留同一可观察语义，回归 `test_init_stats_meta4_chunk_commit_249288e` 覆盖 live schema 在 meta 查询后变化的场景。
+
 - Go 使用 `initstats.RangeWorker` 按配置并发度执行 histogram、TopN、bucket 三阶段；Rust 读取并发度但串行执行。
 - Go 从 SQL record set 分 chunk 流式读取并在 chunk 之间等待 LFU 异步更新；Rust 后端一次返回 `Vec<Row>`，会把单个范围的全部结果保存在内存中。
 - Go 对 CMS/TopN 做真实反序列化并保留对象；Rust 只根据字节是否为空记录 `cms_loaded`，没有解码 `cm_sketch` 内容。
@@ -90,7 +93,7 @@ SQL 生成函数当前没有被本文件的加载流程直接调用：加载流�
 
 ## 扩展指南
 
-接入生产时，首要扩展点是为真实 statistics Handle 后端实现 `BootstrapBackend`，并决定 Domain 是否统一调用本文件入口。实现必须把 `QuerySelection::Range` 解释为半开区间，提供与同文件 SQL helper 一致的排序，且在 `table_info` / `physical_id_exists` 中使用同一 InfoSchema 快照。接线后应在 Domain 启动、刷新与指定表恢复场景添加独立集成测试，不能仅依赖 mock backend。
+接入生产时，首要扩展点是为真实 statistics Handle 后端实现 `BootstrapBackend`，并决定 Domain 是否统一调用本文件入口。实现必须把 `QuerySelection::Range` 解释为半开区间，提供与同文件 SQL helper 一致的排序，并让 `table_info_snapshot` 同时收集普通表和分区 physical ID。接线后应在 Domain 启动、刷新与指定表恢复场景添加独立集成测试，不能仅依赖 mock backend。
 
 若补齐 Go 并发语义，修改重点是 `Handle::init_stats` 中三个 `strategy.tasks()` 循环和目前未使用的 `_concurrency`。需要保持阶段间顺序、每批异步缓存屏障、首个错误传播、配额短路以及进度单调性；后端若需并发，还必须重新设计当前 `&mut self` 接口。性能测试应关注范围结果 `Vec` 峰值、锁竞争与局部刷新大量离散 ID 时的任务数。
 

@@ -94,20 +94,34 @@ pub fn update_stats_meta(
     }
     // 对将要更新的行加行锁，避免并发 dump 冲突。
     if !locked_ids.is_empty() {
-        store.execute(&format!(
-            "select * from mysql.stats_table_locked where table_id in ({}) for update",
-            join_ids(&locked_ids)
-        ))?;
+        exec_and_close_record_set(
+            store,
+            &format!(
+                "select * from mysql.stats_table_locked where table_id in ({}) for update",
+                join_ids(&locked_ids)
+            ),
+        )?;
     }
     if !unlocked_ids.is_empty() {
-        store.execute(&format!(
-            "select * from mysql.stats_meta where table_id in ({}) for update",
-            join_ids(&unlocked_ids)
-        ))?;
+        exec_and_close_record_set(
+            store,
+            &format!(
+                "select * from mysql.stats_meta where table_id in ({}) for update",
+                join_ids(&unlocked_ids)
+            ),
+        )?;
     }
     exec_delta(store, "stats_table_locked", &locked, false)?;
     exec_delta(store, "stats_meta", &positive, false)?;
     exec_delta(store, "stats_meta", &negative, true)
+}
+
+/// Execute a lock read and consume its result before subsequent writes.
+/// `SqlStore::execute` materializes the complete record set, so dropping the
+/// returned rows is the Rust equivalent of closing Go's `RecordSet`.
+fn exec_and_close_record_set(store: &dyn SqlStore, sql: &str) -> Result<(), Error> {
+    drop(store.execute(sql)?);
+    Ok(())
 }
 
 /// 对指定系统表执行 INSERT ... ON DUPLICATE KEY UPDATE 增量合并。
@@ -155,8 +169,30 @@ pub fn update_stats_meta_version_and_last_histogram_version(
     store: &dyn SqlStore,
     physical_id: i64,
 ) -> Result<u64, Error> {
+    update_stats_meta_versions(store, true, &[physical_id])
+}
+
+/// Refresh only `stats_meta.version` for a set of physical tables.
+///
+/// Slow delta dumps use this after committing their original start-ts version;
+/// keeping `last_stats_histograms_version` unchanged prevents an unnecessary
+/// column/index statistics reload.
+pub fn update_stats_meta_version(store: &dyn SqlStore, physical_ids: &[i64]) -> Result<u64, Error> {
+    update_stats_meta_versions(store, false, physical_ids)
+}
+
+fn update_stats_meta_versions(
+    store: &dyn SqlStore,
+    update_histogram_version: bool,
+    physical_ids: &[i64],
+) -> Result<u64, Error> {
     let version = store.start_ts()?;
-    store.execute(&format!("update mysql.stats_meta set version={version}, last_stats_histograms_version={version} where table_id={physical_id}"))?;
+    let mut sql = format!("update mysql.stats_meta set version = {version}");
+    if update_histogram_version {
+        sql.push_str(&format!(", last_stats_histograms_version = {version}"));
+    }
+    sql.push_str(&format!(" where table_id in ({})", join_ids(physical_ids)));
+    store.execute(&sql)?;
     Ok(version)
 }
 

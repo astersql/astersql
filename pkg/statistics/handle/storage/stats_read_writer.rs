@@ -23,6 +23,15 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Stats cache updates look back this many leases from their newest version.
+pub const STATS_CACHE_LEASE_OFFSET: u32 = 5;
+
+/// Return whether a `stats_meta` write can fall behind another node's cache
+/// look-back window and therefore needs a newer version after it commits.
+pub fn is_stats_meta_write_too_slow(lease: Duration, duration: Duration) -> bool {
+    !lease.is_zero() && duration >= lease.saturating_mul(STATS_CACHE_LEASE_OFFSET)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// 存储层错误包装，持有可读错误信息。
 pub struct Error(pub String);
@@ -346,10 +355,7 @@ impl StatsReadWriter {
             analyze_snapshot,
         )?;
         // 写入过慢时重新推进 version，避免租约窗口内版本落后。
-        if version != 0
-            && self.handler.lease() > Duration::ZERO
-            && started.elapsed() >= self.handler.lease() / 2
-        {
+        if version != 0 && is_stats_meta_write_too_slow(self.handler.lease(), started.elapsed()) {
             version = crate::update_stats_meta_version_and_last_histogram_version(
                 self.handler.store().as_ref(),
                 results.table_id,

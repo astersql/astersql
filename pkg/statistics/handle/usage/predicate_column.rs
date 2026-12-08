@@ -22,7 +22,7 @@
 use crate::{ColStatsUsageEntry, SessionStatsItem, SessionStatsList, TableDelta, TableItemId};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Go's default lower bound for dumping a table delta.
 pub const DUMP_STATS_DELTA_RATIO: f64 = 1.0 / 10_000.0;
@@ -47,6 +47,10 @@ pub trait UsageStore: Send + Sync {
     fn stats_meta_count(&self, table_id: i64) -> Result<Option<i64>, Error>;
     /// 将表级增量（delta）写入存储；`locked` 表示表统计是否被锁定。
     fn update_delta(&self, table_id: i64, delta: TableDelta, locked: bool) -> Result<(), Error>;
+    /// Stats cache lease. Zero disables slow-write version refreshes.
+    fn lease(&self) -> Duration;
+    /// Refresh only `stats_meta.version` for a completed slow delta dump.
+    fn update_stats_meta_version(&self, table_ids: &[i64]) -> Result<u64, Error>;
     /// 批量保存列使用时间条目。
     fn save_column_usage(&self, entries: &[ColStatsUsageEntry]) -> Result<(), Error>;
     /// 加载全部列使用时间映射。
@@ -110,8 +114,10 @@ impl StatsUsageImpl {
         now: impl Fn() -> SystemTime,
     ) -> Result<(), Error> {
         self.sessions.sweep();
+        let dump_started = Instant::now();
         let mut pending = self.sessions.table_delta().take();
         let ids = crate::collect_pending_stats_delta_table_ids(&pending, targets);
+        let mut unlocked_updates = Vec::new();
         let result = (|| {
             for id in ids {
                 let Some(mut delta) = pending.remove(&id) else {
@@ -142,12 +148,13 @@ impl StatsUsageImpl {
                     .and_then(|time| now().duration_since(time).ok())
                     .is_some_and(|age| age > self.max_delta_age);
                 if force || old || ratio {
-                    if let Err(error) =
-                        self.store
-                            .update_delta(id, delta, self.schema.table_locked(id))
-                    {
+                    let locked = self.schema.table_locked(id);
+                    if let Err(error) = self.store.update_delta(id, delta, locked) {
                         pending.insert(id, delta);
                         return Err(error);
+                    }
+                    if !locked {
+                        unlocked_updates.push(id);
                     }
                 } else {
                     pending.insert(id, delta);
@@ -155,6 +162,16 @@ impl StatsUsageImpl {
             }
             Ok(())
         })();
+        if result.is_ok()
+            && !unlocked_updates.is_empty()
+            && astersql_statistics_handle_storage::is_stats_meta_write_too_slow(
+                self.store.lease(),
+                dump_started.elapsed(),
+            )
+        {
+            // Go logs this best-effort failure and keeps the committed delta.
+            let _ = self.store.update_stats_meta_version(&unlocked_updates);
+        }
         self.sessions.table_delta().merge(pending);
         result
     }

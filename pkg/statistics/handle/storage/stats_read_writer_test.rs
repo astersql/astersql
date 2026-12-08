@@ -81,6 +81,36 @@ impl crate::SqlStore for RecordingStore {
     }
 }
 
+/// Commit 249288e shares the exact slow-write predicate between ANALYZE and
+/// delta dumping, then refreshes only `stats_meta.version` for a slow dump.
+#[test]
+fn test_is_stats_meta_write_too_slow_commit_249288e() {
+    use std::time::Duration;
+
+    assert!(!crate::is_stats_meta_write_too_slow(
+        Duration::ZERO,
+        Duration::from_secs(60)
+    ));
+    assert!(!crate::is_stats_meta_write_too_slow(
+        Duration::from_millis(100),
+        Duration::from_millis(499)
+    ));
+    assert!(crate::is_stats_meta_write_too_slow(
+        Duration::from_millis(100),
+        Duration::from_millis(500)
+    ));
+
+    let store = RecordingStore::new();
+    let version = crate::update_stats_meta_version(&store, &[7, 9]).unwrap();
+    assert_eq!(version, 321);
+    let statements = store.statements.lock().unwrap();
+    assert_eq!(
+        statements.as_slice(),
+        &["update mysql.stats_meta set version = 321 where table_id in (7,9)"]
+    );
+    assert!(!statements[0].contains("last_stats_histograms_version"));
+}
+
 /// ANALYZE persists the histogram row, removes stale sketches, and records
 /// the column analyze time just like the Go storage path.
 #[test]

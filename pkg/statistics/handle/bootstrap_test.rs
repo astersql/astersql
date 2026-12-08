@@ -24,9 +24,9 @@
 use std::collections::HashSet;
 
 use crate::{
-    BootstrapBackend, BucketRow, Error, GenHistogramSqlOptions, Handle, HandleBackend,
-    HistogramRow, MetaRow, QuerySelection, TableInfo, TopNRow, gen_init_stats_histograms_sql,
-    gen_init_stats_meta_sql,
+    BootstrapBackend, BootstrapTableInfoSnapshot, BucketRow, Error, GenHistogramSqlOptions, Handle,
+    HandleBackend, HistogramRow, MetaRow, QuerySelection, TableInfo, TopNRow,
+    gen_init_stats_histograms_sql, gen_init_stats_meta_sql,
 };
 
 /// 非分页且无表 ID：应加载全部直方图记录。
@@ -101,6 +101,8 @@ fn test_gen_init_stats_meta_sql_table_ids() {
 #[derive(Default)]
 struct HistogramBackend {
     histogram: HistogramRow,
+    schema_present: bool,
+    drop_schema_after_meta_query: bool,
 }
 
 impl HandleBackend for HistogramBackend {
@@ -132,6 +134,9 @@ impl BootstrapBackend for HistogramBackend {
     }
 
     fn query_meta(&mut self, _table_ids: &[i64]) -> Result<Vec<MetaRow>, Error> {
+        if self.drop_schema_after_meta_query {
+            self.schema_present = false;
+        }
         Ok(vec![MetaRow {
             version: 10,
             table_id: 42,
@@ -161,16 +166,19 @@ impl BootstrapBackend for HistogramBackend {
         Ok(Vec::new())
     }
 
-    fn physical_id_exists(&self, physical_id: i64) -> bool {
-        physical_id == 42
-    }
-
-    fn table_info(&self, physical_id: i64) -> Option<TableInfo> {
-        (physical_id == 42).then(|| TableInfo {
-            id: 42,
-            index_ids: vec![7],
-            ..TableInfo::default()
-        })
+    fn table_info_snapshot(&self) -> BootstrapTableInfoSnapshot {
+        if self.schema_present {
+            BootstrapTableInfoSnapshot::from_physical_tables([(
+                42,
+                TableInfo {
+                    id: 42,
+                    index_ids: vec![7],
+                    ..TableInfo::default()
+                },
+            )])
+        } else {
+            BootstrapTableInfoSnapshot::default()
+        }
     }
 
     fn total_memory(&mut self) -> Result<u64, Error> {
@@ -204,6 +212,8 @@ fn init_stats_preserves_index_histogram_fields() {
             correlation: 0.75,
             ..HistogramRow::default()
         },
+        schema_present: true,
+        ..HistogramBackend::default()
     };
     let mut handle = Handle::new(backend, false, true).expect("create statistics handle");
 
@@ -215,6 +225,32 @@ fn init_stats_preserves_index_histogram_fields() {
     assert_eq!(index.ndv, 12);
     assert_eq!(index.null_count, 3);
     assert_eq!(index.correlation, 0.75);
+}
+
+/// Commit 249288e creates one table-info getter per InfoSchema snapshot and
+/// reuses it for both meta and histogram loading. A later live-schema change
+/// must therefore not make rows from the captured snapshot disappear midway.
+#[test]
+fn test_init_stats_meta4_chunk_commit_249288e() {
+    let backend = HistogramBackend {
+        schema_present: true,
+        drop_schema_after_meta_query: true,
+        ..HistogramBackend::default()
+    };
+    let mut handle = Handle::new(backend, false, true).expect("create statistics handle");
+
+    handle
+        .init_stats_lite(&[])
+        .expect("initialize statistics from one schema snapshot");
+
+    assert!(!handle.backend().schema_present);
+    assert_eq!(
+        handle
+            .stats_meta(42)
+            .expect("snapshot table stats")
+            .physical_id,
+        42
+    );
 }
 
 #[derive(Default)]
@@ -281,12 +317,8 @@ impl BootstrapBackend for TransactionBackend {
         Ok(Vec::new())
     }
 
-    fn physical_id_exists(&self, _physical_id: i64) -> bool {
-        false
-    }
-
-    fn table_info(&self, _physical_id: i64) -> Option<TableInfo> {
-        None
+    fn table_info_snapshot(&self) -> BootstrapTableInfoSnapshot {
+        BootstrapTableInfoSnapshot::default()
     }
 
     fn total_memory(&mut self) -> Result<u64, Error> {

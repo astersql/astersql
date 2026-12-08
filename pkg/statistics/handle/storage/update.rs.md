@@ -10,6 +10,8 @@
 - `update_stats_meta`：批量合并表级 `modify_count` 与行数 `count`。它先区分统计锁定与非锁定记录，再把非锁定记录按行数增量正负分组，以便生成三种不同的 UPSERT。
 - `change_global_stats_id`：在表从非分区形态切换到分区形态或反向切换时，把六张统计系统表里的全局统计 `table_id` 从旧 ID 改为新 ID。
 - `update_stats_meta_version_and_last_histogram_version`：针对单个物理表同时推进 `version` 和 `last_stats_histograms_version`，供统计 GC 与耗时较长的 ANALYZE 保存路径使用。
+- `update_stats_meta_version`：批量只推进 `stats_meta.version`，供慢 delta dump 重新进入其他节点统计缓存的回看窗口，同时避免不必要的列/索引统计重载。
+- `exec_and_close_record_set`：执行 `SELECT ... FOR UPDATE` 并丢弃已经完全物化的返回行，对应 Go 显式关闭 `RecordSet` 后才记录完整语句耗时。
 
 本文件只做 SQL 语句编排和错误短路传播，不读取查询结果，也不拥有统计对象缓存。
 
@@ -30,12 +32,12 @@
 
 1. `updates` 为空时不获取锁、不执行 SQL，直接返回 `Ok(())`。
 2. 遍历每个 `DeltaUpdate`。锁定记录进入 `locked_ids`/`locked`，并保留 `delta` 的原始符号；非锁定记录进入 `unlocked_ids`，写入值时将 `delta` 转为 `unsigned_abs()`，再按原始符号分入 `positive` 或 `negative`。
-3. 若存在锁定 ID，对 `mysql.stats_table_locked` 执行 `SELECT ... FOR UPDATE`；若存在非锁定 ID，对 `mysql.stats_meta` 执行同类行锁查询。这一步必须先于 UPSERT，以降低并发 dump 的写冲突。
+3. 若存在锁定 ID，对 `mysql.stats_table_locked` 执行 `SELECT ... FOR UPDATE`；若存在非锁定 ID，对 `mysql.stats_meta` 执行同类行锁查询。两次均通过 `exec_and_close_record_set` 消费结果，这一步必须先于 UPSERT，以降低并发 dump 的写冲突。
 4. 依次执行锁定记录的正向合并、非锁定正增量合并、非锁定负增量合并。锁定记录即使 `delta < 0` 也使用 `count + values(count)`，所以负值会原样减少锁表中暂存的行数；`update_test.rs::locked_negative_delta_keeps_its_sign_like_go` 固定了这一语义。
 5. 非锁定负增量使用 `if(count > values(count), count - values(count), 0)`，保证持久化行数不会降到零以下；所有类别都执行 `modify_count = modify_count + values(modify_count)`，并用本批 `start_ts` 覆盖 `version`。
 6. 任一 `SqlStore::execute` 返回错误时立即退出，后续 SQL 不再执行。
 
-其他入口均为顺序流程：`update_stats_version` 获取一次时间戳后更新两张表；`change_global_stats_id` 按常量数组顺序更新六张表；单表版本刷新获取一次时间戳、更新一行并返回该时间戳。
+其他入口均为顺序流程：`update_stats_version` 获取一次时间戳后更新两张表；`change_global_stats_id` 按常量数组顺序更新六张表；两个 meta 版本入口共享 `update_stats_meta_versions`，按 ID 列表生成 `IN (...)`，再选择是否同时更新 `last_stats_histograms_version`。
 
 ## 数据与状态
 
@@ -47,7 +49,7 @@
 - 非锁定 `stats_meta.count` 按 `TableDelta.delta` 增减，负向更新以零为下限。
 - 锁定表的变化不写入 `stats_meta`，而是原符号暂存在 `stats_table_locked.count`，等待解锁流程处理。
 - `change_global_stats_id` 必须对 `CHANGE_GLOBAL_STATS_TABLES` 中所有表使用相同的 `from`/`to`，否则一个全局统计对象会被拆成不一致的 ID 集合。
-- 单表版本刷新将 `version` 与 `last_stats_histograms_version` 设置为完全相同的时间戳。
+- ANALYZE/GC 版本刷新将 `version` 与 `last_stats_histograms_version` 设置为完全相同的时间戳；慢 delta 版本刷新只更新前者。
 
 SQL 由数字 ID、时间戳、计数和固定表名拼接而成，没有接收自由文本参数；不过原子性仍依赖外部事务，而不是字符串构造方式。
 
@@ -59,7 +61,7 @@ SQL 由数字 ID、时间戳、计数和固定表名拼接而成，没有接收�
 
 - `pkg/dxf/importinto/scheduler.rs::FlushImportStatsProduction` 在导入任务完成事务内构造非锁定 `DeltaUpdate`，以导入行数同时作为修改量和正行数增量调用 `update_stats_meta`。
 - `pkg/statistics/handle/storage/stats_read_writer.rs::StatsReadWriter::change_global_stats_id` 直接委托本文件的同名函数；DDL 订阅者的 `AlterTablePartitioning` 和 `RemovePartitioning` 分支经 `StatsBackend::change_global_stats_id` 触发该能力。
-- `StatsReadWriter::update_stats_meta_version_for_gc` 调用单表版本刷新，随后记录 `schema_change` 历史；`StatsReadWriter::save_analyze_result` 在保存耗时达到租约一半时也调用它重新推进版本。
+- `StatsReadWriter::update_stats_meta_version_for_gc` 调用单表版本刷新，随后记录 `schema_change` 历史；`StatsReadWriter::save_analyze_result` 在保存耗时达到 `5 * lease` 时也调用它重新推进版本。
 - `pkg/statistics/handle/ddl/subscriber.rs` 的 `FlashbackCluster` 分支经过后端的 `update_all_stats_versions` 抽象表达全局版本更新；当前源码检索未发现 `update_stats_version` 的直接 Rust 生产调用实现，因此不能据此声称该入口已完整接线。
 
 RustCodeGraph 将 `update.rs` 标记为被 `pkg/dxf/importinto/scheduler.rs` 和 `update_test.rs` 使用；其 `callees update_stats_meta` 查询确认内部调用 `exec_delta`。图上的 `execute` 解析到了测试实现，故具体存储后端和事务边界仍以调用方源码为准。
@@ -74,7 +76,7 @@ RustCodeGraph 将 `update.rs` 标记为被 `pkg/dxf/importinto/scheduler.rs` 和
 
 ## 并发与资源生命周期
 
-`update_stats_meta` 在写入前对两类目标行分别执行 `SELECT ... FOR UPDATE`，锁的持有时长由 `SqlStore` 背后的外部事务决定。函数不会开始、提交或回滚事务；若每次 `execute` 不共享同一事务，前置行锁就无法覆盖后续 UPSERT。调用者因此必须确保整段调用处于一致事务中。
+`update_stats_meta` 在写入前对两类目标行分别执行 `SELECT ... FOR UPDATE`，并在继续前丢弃物化结果。锁的持有时长由 `SqlStore` 背后的外部事务决定。函数不会开始、提交或回滚事务；若每次 `execute` 不共享同一事务，前置行锁就无法覆盖后续 UPSERT。调用者因此必须确保整段调用处于一致事务中。
 
 一次调用按固定顺序同步执行，内部没有任务、通道、后台线程或长期资源。局部 `Vec` 与格式化 SQL 在返回时释放。`SqlStore` 的 `Send + Sync` 允许实现被并发共享，但本函数不为多个并发调用提供进程内互斥；数据库行锁才是冲突协调机制。`change_global_stats_id` 和两类版本更新没有自行取得行锁，同样依赖上层事务/数据库更新语义。
 
@@ -86,6 +88,7 @@ RustCodeGraph 将 `update.rs` 标记为被 `pkg/dxf/importinto/scheduler.rs` 和
 - Go 的 `DeltaUpdate` 持有 `variable.TableDelta` 指针对象；Rust 在本 crate 内定义 `Copy` 的 `TableDelta`/`DeltaUpdate` 并以切片批量传递。
 - Go 为向量预分配容量并收集 `cacheInvalidateIDs`（当前函数中未进一步使用）；Rust 使用普通 `Vec::new()`，没有该未消费列表，不改变最终 SQL 行为。
 - Go 注释明确 `UpdateStatsMeta` 必须在事务中调用；Rust 实现只通过先执行 `FOR UPDATE` 隐含这一前置条件。
+- Go 提交 `249288e17a4f649d41fc15fb807d2104f95ae7c5` 新增批量 `UpdateStatsMetaVer` 且不改 `last_stats_histograms_version`；Rust 的 `update_stats_meta_version` 保留同一 SQL 状态变化。
 - Go 的 DDL/usage 路径已广泛调用这些入口，包括 Flashback、统计 delta dump 与分区全局统计调整；Rust 当前直接生产调用较少，不能把 Go 的完整接线状态等同于 Rust 现状。
 
 相关 Go 验证包括 `pkg/statistics/handle/storage/stats_read_writer_test.go::TestUpdateStatsMetaVersionForGC` 和 `pkg/statistics/handle/ddl/ddl_test.go::TestDDLHistogram` 等，它们验证版本/历史写入或 `last_stats_histograms_version` 的外部效果；它们不是 Rust 测试，不能替代 Rust 接线验证。

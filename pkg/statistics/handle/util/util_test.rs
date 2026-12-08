@@ -429,15 +429,15 @@ fn test_update_sctx_vars_filters_analyze_skip_column_types() {
 }
 
 // ---------------------------------------------------------------------------
-// TestTableItemByIDForInitStatsAvoidsV1PartitionScan
+// TestSnapshotTableInfoGetterAvoidsV1PartitionScan
 // ---------------------------------------------------------------------------
 
 /// Fake `InfoSchema` V1 (i.e. `is_v2() == false`) with one normal table and
 /// one partitioned table. `table_item_by_partition_id` panics exactly like
 /// Go's `partitionItemLookupForbiddenInfoSchema.TableItemByPartitionID`,
-/// proving `TableItemByIDForInitStats` never falls back to the expensive V1
-/// per-partition scan and instead resolves partitions through the getter's
-/// cached partition-to-table map.
+/// proving `SnapshotTableInfoGetter` never falls back to the expensive V1
+/// per-partition scan and instead resolves partitions through its immutable
+/// partition-to-table map.
 struct PartitionItemLookupForbiddenInfoSchema {
     normal: Arc<TableMeta>,
     partitioned: Arc<TableMeta>,
@@ -467,6 +467,10 @@ impl InfoSchema for PartitionItemLookupForbiddenInfoSchema {
             .then(|| Arc::clone(&self.partitioned))
     }
 
+    fn table_id_by_partition_id(&self, partition_id: i64) -> Option<i64> {
+        panic!("TableIDByPartitionID should not be called for partition ID {partition_id}");
+    }
+
     fn table_item_by_id(&self, id: i64) -> Option<TableItem> {
         [&self.normal, &self.partitioned]
             .into_iter()
@@ -488,8 +492,9 @@ impl InfoSchema for PartitionItemLookupForbiddenInfoSchema {
 }
 
 #[test]
-/// 验证 init stats 经缓存 pid→表映射解析分区，不触发 V1 昂贵的按分区扫描。
-fn test_table_item_by_id_for_init_stats_avoids_v1_partition_scan() {
+/// 验证 snapshot getter 经 pid→表映射解析分区，不触发 V1 昂贵的按分区扫描。
+#[allow(non_snake_case)]
+fn TestSnapshotTableInfoGetterAvoidsV1PartitionScan() {
     let normal = Arc::new(TableMeta {
         id: 1,
         schema_name: "test".to_owned(),
@@ -510,23 +515,31 @@ fn test_table_item_by_id_for_init_stats_avoids_v1_partition_scan() {
         normal: Arc::clone(&normal),
         partitioned: Arc::clone(&partitioned),
     };
-    let getter = new_table_info_getter();
+    let getter = SnapshotTableInfoGetter::new(&is);
+
+    let table = getter
+        .table_info_by_id(normal.id)
+        .expect("normal table must resolve");
+    assert_eq!(normal.id, table.id);
+    let table = getter
+        .table_info_by_id(partition_id)
+        .expect("partition must resolve to its parent");
+    assert_eq!(partitioned.id, table.id);
+    assert!(getter.table_info_by_id(1_i64 << 60).is_none());
 
     let item = getter
-        .table_item_by_id_for_init_stats(&is, normal.id)
-        .expect("normal table must resolve");
+        .table_item_by_id(normal.id)
+        .expect("normal table item must resolve");
     assert_eq!("normal", item.table_name);
 
     let item = getter
-        .table_item_by_id_for_init_stats(&is, partition_id)
-        .expect("partition must resolve through the cached pid2tid map");
+        .table_item_by_id(partition_id)
+        .expect("partition must resolve through the snapshot pid2tid map");
     assert_eq!("partitioned", item.table_name);
-
-    assert!(
-        getter
-            .table_item_by_id_for_init_stats(&is, 1_i64 << 60)
-            .is_none()
-    );
+    assert!(getter.table_item_by_id(1_i64 << 60).is_none());
+    assert_eq!(getter.parent_table_id(normal.id), None);
+    assert_eq!(getter.parent_table_id(partition_id), Some(partitioned.id));
+    assert_eq!(getter.parent_table_id(1_i64 << 60), None);
 }
 
 #[test]
