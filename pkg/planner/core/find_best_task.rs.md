@@ -17,12 +17,13 @@
 
 - `PhysicalProperty`：规划需求的值对象，包含 `task_type`、排序项、期望行数、enforcer 开关、MPP 任意分区标志、部分有序需求、Index Join 列数和向量 TopK。`without_order` 清空硬排序、把期望行数恢复为无穷并放宽 MPP 分区，但保留其余字段。
 - `AccessPath`：表或索引访问路径，集中保存 range、访问/索引/表过滤条件、行数上下界、索引属性、存储类型、强制保序标志以及 IndexMerge 子路径；`index_merge_mv_covered_conditions` 仅保存已由精确 MV ranges 保证成立的 JSON 谓词。
+- `DataSource`：除路径、统计和 schema 外，用 `generated_column_expressions` 记录隐藏生成列的规范化虚拟表达式，用 `not_null_columns` 保留影响排序等价性的空值属性。
 - `LogicalPlan`：拥有子节点、按切片组织的 `PlanAlternative`、可选 `DataSource`、属性到 Task 的缓存和 sequence 标志。这里使用值递归和克隆，而不是 Go 版的 planner interface 树。
-- `candidatePath`：skyline 比较包装，缓存列覆盖 map、属性匹配结果、IndexMerge 各分支结果、等值谓词数量，以及 Index Join 单次 probe 的调整后行数。
+- `candidatePath`：skyline 比较包装，缓存列覆盖 map、属性匹配结果、实际命中的排序列、IndexMerge 各分支结果、等值谓词数量，以及 Index Join 单次 probe 的调整后行数。
 - `findBestTask`：本模型的主入口，缓存键由 `property_key` 编码完整属性和代价模型版本。
 - `enumeratePhysicalPlans4TaskHelper` / `enumeratePhysicalPlans4Task`：先给每个物理候选规划子 Task 并 `attach2Task`，再在 hinted、preferred、普通候选槽位内比较代价；hinted 候选优先于其他候选，preferred 次之。
 - `getTaskPlanCost` / `compareTaskCost`：按 Root、MPP、Cop Task 形态选择代价计算任务类型；无效 Task 的代价为 `f64::MAX`，有效 Task 即使代价达到最大值也不因此失效。
-- `matchProperty` / `matchPartialOrderProperty`：验证路径列顺序、等值前缀、升降序一致性、前缀索引限制和 grouped ranges，返回不匹配、匹配或需 MergeSort。
+- `matchProperty` / `matchPartialOrderProperty`：验证路径列顺序、等值前缀、升降序一致性、前缀索引限制和 grouped ranges；`matchProperty` 同时返回每个排序项实际命中的索引列。
 - `compareCandidates` / `skylinePruning`：实现多维支配关系和增量保留集合。多值索引直接视为不可比较；当 Index Join 调整行数不稳定时，不启用经验性的 1000 倍行数剪枝。
 - `hasStatsForEstimation` / `isCandidatesPseudo`：索引统计存在时直接视为可估算；索引统计缺失时，只有访问条件引用的全部索引列都有列统计才取消 pseudo 标记。
 - `comparePseudo`：缺统计索引的等值/IN 优势不再受 prefer-range 开关门控；真正剪枝还要求访问列集合可比较且胜方严格覆盖败方，避免不同列上的缺统计索引误删已分析路径。
@@ -52,7 +53,7 @@ DataSource 分支的主流程如下：
 1. `tryToGetDualTask` 发现无列引用且名字为 `false` 的已下推条件时，直接返回零行 `TableDual` Root Task。
 2. `skylinePruning` 将每条 `AccessPath` 包装成 table、index 或 IndexMerge candidate，对每个新候选与已保留候选逐一执行 `compareCandidates`。缺统计的大范围回表仍可淘汰另一个索引，已保留的表路径继续参与代价比较。
 3. `appendPrunedRangeCandidates` 对有分析统计、多个 IN 列且非唯一全键点查的索引候选，构造更短等值/IN 前缀并去重 ranges；被移除的访问条件回到表过滤，候选还要通过每个节省 seek 最多扫描 100 行的上界保护。随后 `findBestTask4LogicalDataSource` 按优先判定顺序选择转换函数：TABLESAMPLE、IndexMerge、单 range PointGet、多 range BatchPointGet、TableScan、IndexScan。
-4. 各转换函数先验证 Task 类型、排序匹配、保序强制、存储能力或 PointGet 唯一性；不满足时返回 Invalid Task。满足时创建 `PlanNode`，设置统计、schema、range、条件、store 与 flags，并以 `selection` 包裹剩余过滤。`convertToIndexMergeScan` 还把 `index_merge_mv_covered_conditions` 编码为 IndexMergeReader 的保留 label，供 `task.rs` 安全删除 Root 复查。
+4. 各转换函数先验证 Task 类型、排序匹配、保序强制、存储能力或 PointGet 唯一性；不满足时返回 Invalid Task。满足时创建 `PlanNode`，设置统计、schema、range、条件、store 与 flags，并以 `selection` 包裹剩余过滤。IndexLookup/IndexMerge 需要合并有序输入时使用各索引实际命中的隐藏列构造 `by_items`；`convertToIndexMergeScan` 还把 `index_merge_mv_covered_conditions` 编码为 IndexMergeReader 的保留 label，供 `task.rs` 安全删除 Root 复查。
 5. 每个有效转换结果由 `compareTaskCost` 与当前最优项比较。函数最终调用 `validateTableSamplePlan`，但当前代码丢弃其 `Result`，随后返回 best Task。
 
 ## 数据与状态
@@ -89,7 +90,7 @@ DataSource 分支的主流程如下：
 - `validateTableSamplePlan` 能在 TABLESAMPLE 得到非 TableSample 有效 Task 时返回错误，但 `findBestTask4LogicalDataSource` 当前用 `let _ = ...` 丢弃错误。因此调用者看不到该错误；扩展时不能假定验证失败会使主流程失败。
 - `splitIndexFilterConditions` 仅按表达式的单一 `column` 下标是否在 `index_columns` 中划分，不等同于 Go 版完整的索引覆盖表达式分析。
 - `isPointGetPath` 要求非空 range、非空唯一索引（整型 handle 除外）、无前缀索引、range 宽度等于索引列数、schema 无 Vector，且每个 range 都是无 NULL 的闭区间点。
-- `matchProperty` 要求所有排序项方向一致；等值/单值 IN 前缀之后才匹配排序列，并拒绝涉及前缀索引的排序。存在 `grouped_ranges` 时返回 `MatchedNeedMergeSort`。
+- `matchProperty` 要求所有排序项方向一致；等值/单值 IN 前缀之后才匹配排序列。列标识不同但虚拟表达式相同且 NOT NULL 属性一致时可视作等价；前缀列不能直接满足完整排序，但固定前缀可跳过。存在 `grouped_ranges` 时返回 `MatchedNeedMergeSort`。
 
 ## 并发与资源生命周期
 
@@ -106,6 +107,8 @@ Go 提交 `79b6212296870c749a4c345dd22db232ccc6518e` 让 `compareCandidates` 保
 来源 `1c0793ea5765e203868fbed4c0840541cabb46d2`：`AccessPath` 保存 `eq_cond_count`、`eq_or_in_cond_count` 与 `const_cols`；`buildPrunedRangeAccessPath`、`rangesCoverAllIndexColumns` 和 `appendPrunedRangeCandidates` 对齐 Go 的短前缀 IN-list 备选、唯一索引排除、分析统计门槛和 saved-seek 行数保护。Rust 精简模型没有 Go 的完整 histogram/ranger，因此短前缀的 range 由现有 ranges 投影去重，保留既有行数上下界，而不是声称重做完整基数估算。
 
 来源 `2f3a0667362e7b64ad62b1fa1e564682bc0006b9`：`convertToIndexMergeScan` 传播单 MV IndexMerge 已精确覆盖的 JSON 条件。Go 通过 `CopTask`/`RootTask` 字段传递表达式；本地简化 `Task` 没有对应字段，因此使用 IndexMergeReader 的保留 label 保存同一条件身份，Selection 删除规则由 `task.rs` 执行。
+
+来源 `dbbbaf900caba11c5c1ade60ad90e9e63d8c5eaf`：`matchProperty` 返回实际满足排序的索引列；重复表达式索引可用各自隐藏生成列满足同一 ORDER BY，但只有空值属性一致时才等价。`candidatePath` 和每个 IndexMerge 分支保存这些列，分区/分组 IndexLookup 与 IndexMerge 的 merge-sort `by_items` 使用实际列而不是被替换后的规范列，避免跨索引列 ID 合并错误。Rust 用规范化表达式字符串和列 ID 表达 Go `EqualByExprAndID` 的同一语义边界。
 
 来源 e5c382810a：isPointGetConvertableSchema 接收 single_point，isPointGetPath 按 ranges.len()==1 传入；ExtraPhysTblID（有符号 ID -3，在本模型 columns: Vec<usize> 中保留位表示）只允许单点，不允许批量路径。既有模型没有 Go ColumnInfo.State，不能声称已建立完整公开状态校验；本变更不扩展该历史缺口，也不把本地枚举模型等同于现役 SQL 的全部规划接线。
 

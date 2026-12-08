@@ -3842,6 +3842,41 @@ pub fn test_virtual_expr_push_down() {
         1,
         expression::infer_pushdown::StoreType::TiKV,
     );
+
+    // The ORDER BY expression is substituted with the canonical hidden column,
+    // while this index owns a different hidden column for the same expression.
+    // The path still provides the order and records its own column for merging.
+    let data_source = crate::find_best_task::DataSource {
+        generated_column_expressions: [(7, "lower(s)".into()), (19, "lower(s)".into())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let path = crate::find_best_task::AccessPath {
+        index: Some(crate::find_best_task::IndexInfo {
+            columns: vec![19],
+            prefix_lengths: vec![None],
+            unique: false,
+            global: false,
+            multi_valued: false,
+            vector: false,
+        }),
+        is_single_scan: true,
+        ..Default::default()
+    };
+    let property = crate::find_best_task::PhysicalProperty {
+        sort_items: vec![crate::find_best_task::SortItem {
+            column: 7,
+            desc: false,
+        }],
+        ..Default::default()
+    };
+    let candidate = crate::find_best_task::getIndexCandidate(&data_source, &path, &property);
+    assert_eq!(
+        candidate.matchPropResult,
+        crate::find_best_task::PropMatchResult::Matched
+    );
+    assert_eq!(candidate.matchedSortCols, vec![19]);
 }
 
 // —— 窗口函数、虚拟列与历史 issue 回归 ——

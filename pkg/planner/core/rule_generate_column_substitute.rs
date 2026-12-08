@@ -62,10 +62,19 @@ pub fn collectGenerateColumn(p: &PlanNode, map: &mut ExprColumnMap) {
     for e in &p.expressions {
         if e.virtual_column {
             if let Some(c) = e.column {
-                map.insert(e.name.to_ascii_lowercase(), c);
+                addGenerateColumn(map, &e.name, c);
             }
         }
     }
+}
+/// 记录一个虚拟表达式的稳定替换目标。
+///
+/// 多个表达式索引可为同一表达式各自创建隐藏生成列。只保留列标识最小（表中
+/// 最早声明）的目标，避免收集/哈希顺序改变后续规划选择。
+pub fn addGenerateColumn(map: &mut ExprColumnMap, virtual_expr: &str, column: usize) {
+    map.entry(virtual_expr.to_ascii_lowercase())
+        .and_modify(|existing| *existing = (*existing).min(column))
+        .or_insert(column);
 }
 /// 若表达式名与候选生成列定义匹配，则改写为列引用。
 pub fn tryToSubstituteExpr(expr: &mut Expression, candidateExpr: &str, column: usize) -> bool {

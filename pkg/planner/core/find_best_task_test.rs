@@ -226,6 +226,7 @@ fn test_convert_to_index_merge_scan_commit_2f3a066() {
         accessCondsColMap: Default::default(),
         indexCondsColMap: Default::default(),
         matchPropResult: Default::default(),
+        matchedSortCols: Vec::new(),
         partialOrderMatchResult: Default::default(),
         matchWithAdvisorySortItems: false,
         partialPathMatchResults: Vec::new(),
@@ -306,6 +307,7 @@ fn point_get_resolves_non_first_integer_handle_against_current_schema() {
         accessCondsColMap: Default::default(),
         indexCondsColMap: Default::default(),
         matchPropResult: Default::default(),
+        matchedSortCols: Vec::new(),
         partialOrderMatchResult: Default::default(),
         matchWithAdvisorySortItems: false,
         partialPathMatchResults: Vec::new(),
@@ -499,6 +501,7 @@ fn index_join_candidate(count: f64, adjusted: f64, adjusted_ok: bool) -> candida
         accessCondsColMap: Default::default(),
         indexCondsColMap: Default::default(),
         matchPropResult: Default::default(),
+        matchedSortCols: Vec::new(),
         partialOrderMatchResult: Default::default(),
         matchWithAdvisorySortItems: false,
         partialPathMatchResults: Vec::new(),
@@ -538,6 +541,7 @@ fn range_count_candidate(eq_or_in_count: usize, range_count: usize) -> candidate
         accessCondsColMap: Default::default(),
         indexCondsColMap: Default::default(),
         matchPropResult: Default::default(),
+        matchedSortCols: Vec::new(),
         partialOrderMatchResult: Default::default(),
         matchWithAdvisorySortItems: false,
         partialPathMatchResults: Vec::new(),
@@ -638,6 +642,7 @@ fn skyline_index_candidate(
         accessCondsColMap: columns.iter().map(|column| (*column, 1)).collect(),
         indexCondsColMap: Default::default(),
         matchPropResult: Default::default(),
+        matchedSortCols: Vec::new(),
         partialOrderMatchResult: Default::default(),
         matchWithAdvisorySortItems: false,
         partialPathMatchResults: Vec::new(),
@@ -668,6 +673,7 @@ fn TestFindBestTaskSuite() {
         accessCondsColMap: Default::default(),
         indexCondsColMap: Default::default(),
         matchPropResult: Default::default(),
+        matchedSortCols: Vec::new(),
         partialOrderMatchResult: Default::default(),
         matchWithAdvisorySortItems: false,
         partialPathMatchResults: Vec::new(),
@@ -836,4 +842,140 @@ fn port_e5c382810a_physical_id_is_single_point_only() {
         ..ds
     };
     assert!(crate::find_best_task::isPointGetPath(&public_ds, &path));
+}
+
+fn duplicate_expression_index(columns: &[usize], prefix: &[Option<usize>]) -> AccessPath {
+    AccessPath {
+        index: Some(IndexInfo {
+            columns: columns.to_vec(),
+            prefix_lengths: prefix.to_vec(),
+            unique: false,
+            global: false,
+            multi_valued: false,
+            vector: false,
+        }),
+        is_single_scan: true,
+        ..AccessPath::default()
+    }
+}
+
+#[test]
+fn duplicate_expression_index_ordering_records_the_actual_hidden_column() {
+    let data_source = DataSource {
+        generated_column_expressions: [
+            (7, "lower(s)".into()),
+            (17, "lower(s)".into()),
+            (27, "lower(s)".into()),
+        ]
+        .into_iter()
+        .collect(),
+        partitioned: true,
+        ..DataSource::default()
+    };
+    let property = PhysicalProperty {
+        task_type: TaskType::CopMultiRead,
+        sort_items: vec![SortItem {
+            column: 7,
+            desc: false,
+        }],
+        ..PhysicalProperty::default()
+    };
+    let mut path = duplicate_expression_index(&[17], &[None]);
+    path.is_single_scan = false;
+    let candidate = crate::find_best_task::getIndexCandidate(&data_source, &path, &property);
+
+    assert_eq!(
+        candidate.matchPropResult,
+        crate::find_best_task::PropMatchResult::Matched
+    );
+    assert_eq!(candidate.matchedSortCols, vec![17]);
+    let task = crate::find_best_task::convertToIndexScan(&data_source, &property, &candidate);
+    let Task::Cop {
+        index_plan: Some(index_scan),
+        ..
+    } = task
+    else {
+        panic!("expected an index lookup cop task")
+    };
+    assert_eq!(index_scan.by_items[0].column, Some(17));
+}
+
+#[test]
+fn expression_index_merge_sort_preserves_nullability_and_branch_columns() {
+    let expressions: std::collections::HashMap<usize, String> = [
+        (7, "lower(s)".into()),
+        (17, "lower(s)".into()),
+        (27, "lower(s)".into()),
+    ]
+    .into_iter()
+    .collect();
+    let property = PhysicalProperty {
+        sort_items: vec![SortItem {
+            column: 7,
+            desc: false,
+        }],
+        ..PhysicalProperty::default()
+    };
+    let nullable_source = DataSource {
+        generated_column_expressions: expressions.clone(),
+        not_null_columns: [17].into_iter().collect(),
+        ..DataSource::default()
+    };
+    let mismatch = crate::find_best_task::getIndexCandidate(
+        &nullable_source,
+        &duplicate_expression_index(&[17], &[None]),
+        &property,
+    );
+    assert_eq!(
+        mismatch.matchPropResult,
+        crate::find_best_task::PropMatchResult::NotMatched
+    );
+
+    let data_source = DataSource {
+        generated_column_expressions: expressions,
+        ..DataSource::default()
+    };
+    let mut left = duplicate_expression_index(&[1, 17], &[None, None]);
+    left.access_conditions.push(Expression {
+        name: "eq".into(),
+        column: Some(1),
+        ..Expression::default()
+    });
+    let mut right = duplicate_expression_index(&[2, 27], &[None, None]);
+    right.access_conditions.push(Expression {
+        name: "eq".into(),
+        column: Some(2),
+        ..Expression::default()
+    });
+    let merge_path = AccessPath {
+        partial_index_paths: vec![left, right],
+        ..AccessPath::default()
+    };
+    let candidate =
+        crate::find_best_task::getIndexMergeCandidate(&data_source, &merge_path, &property);
+    assert_eq!(
+        candidate.matchPropResult,
+        crate::find_best_task::PropMatchResult::Matched
+    );
+    assert_eq!(
+        candidate.partialPathMatchResults[0].matchedSortCols,
+        vec![17]
+    );
+    assert_eq!(
+        candidate.partialPathMatchResults[1].matchedSortCols,
+        vec![27]
+    );
+    let merge = convertToIndexMergeScan(&data_source, &property, &candidate);
+    let reader = root_plan(&merge);
+    assert_eq!(reader.children[0].by_items[0].column, Some(17));
+    assert_eq!(reader.children[1].by_items[0].column, Some(27));
+
+    let mut prefix = duplicate_expression_index(&[17, 27], &[Some(1), None]);
+    prefix.const_cols = vec![true, false];
+    let candidate = crate::find_best_task::getIndexCandidate(&data_source, &prefix, &property);
+    assert_eq!(
+        candidate.matchPropResult,
+        crate::find_best_task::PropMatchResult::Matched
+    );
+    assert_eq!(candidate.matchedSortCols, vec![27]);
 }

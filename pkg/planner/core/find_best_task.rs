@@ -213,6 +213,13 @@ pub struct DataSource {
     pub memory_db: bool,
     pub sample: bool,
     pub columns: Vec<usize>,
+    /// Virtual generated expression keyed by the column identity. Expression
+    /// indexes that repeat one expression have different column identities but
+    /// the same normalized value here.
+    pub generated_column_expressions: HashMap<usize, String>,
+    /// Column identities carrying the NOT NULL attribute. Equivalent generated
+    /// expressions are order-compatible only when their nullability matches.
+    pub not_null_columns: HashSet<usize>,
     /// Integer/common handle column identities before resolving against the
     /// current output schema order.
     pub handle_columns: Vec<usize>,
@@ -242,6 +249,8 @@ impl Default for DataSource {
             memory_db: false,
             sample: false,
             columns: Vec::new(),
+            generated_column_expressions: HashMap::new(),
+            not_null_columns: HashSet::new(),
             handle_columns: Vec::new(),
             new_collation_enabled: false,
             common_handle_version0: false,
@@ -390,9 +399,11 @@ pub struct candidatePath {
     pub accessCondsColMap: HashMap<usize, usize>,
     pub indexCondsColMap: HashMap<usize, usize>,
     pub matchPropResult: PropMatchResult,
+    /// Actual index columns that satisfied the requested sort items.
+    pub matchedSortCols: Vec<usize>,
     pub partialOrderMatchResult: PartialOrderMatchResult,
     pub matchWithAdvisorySortItems: bool,
-    pub partialPathMatchResults: Vec<PropMatchResult>,
+    pub partialPathMatchResults: Vec<indexMergePathMatch>,
     pub indexJoinCols: usize,
     /// Adjusted per-probe CountAfterAccess used only for IndexJoin comparison.
     pub countAfterAccess4IndexJoin: f64,
@@ -400,6 +411,13 @@ pub struct candidatePath {
     pub countAfterAccess4IndexJoinOK: bool,
     pub isFullRange: bool,
     pub eqOrInCount: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+/// Ordering result and concrete sort columns for one IndexMerge partial path.
+pub struct indexMergePathMatch {
+    pub result: PropMatchResult,
+    pub matchedSortCols: Vec<usize>,
 }
 
 /// 将物理属性编码为缓存键字符串。
@@ -914,22 +932,22 @@ pub fn compareCandidates(
 
 /// 判断访问路径能否满足所需排序等物理属性。
 pub fn matchProperty(
-    _ds: &DataSource,
+    ds: &DataSource,
     path: &AccessPath,
     prop: &PhysicalProperty,
-) -> PropMatchResult {
+) -> (PropMatchResult, Vec<usize>) {
     if prop.is_sort_empty() {
-        return PropMatchResult::NotMatched;
+        return (PropMatchResult::NotMatched, Vec::new());
     }
     if path.force_no_keep_order {
-        return PropMatchResult::NotMatched;
+        return (PropMatchResult::NotMatched, Vec::new());
     }
     if prop
         .sort_items
         .windows(2)
         .any(|items| items[0].desc != items[1].desc)
     {
-        return PropMatchResult::NotMatched;
+        return (PropMatchResult::NotMatched, Vec::new());
     }
     let columns: Vec<usize> = if path.is_int_handle {
         vec![0]
@@ -945,25 +963,44 @@ pub fn matchProperty(
         .take_while(|e| e.name == "eq" || e.name == "in-single")
         .count();
     let mut pos = equal_prefix.min(columns.len());
+    let mut matched_sort_cols = Vec::with_capacity(prop.sort_items.len());
     for item in &prop.sort_items {
-        if columns.get(pos) != Some(&item.column) {
-            return PropMatchResult::NotMatched;
+        let mut found = false;
+        while let Some(index_column) = columns.get(pos).copied() {
+            let is_prefix = path
+                .index
+                .as_ref()
+                .and_then(|index| index.prefix_lengths.get(pos))
+                .is_some_and(Option::is_some);
+            let same_expression = ds
+                .generated_column_expressions
+                .get(&item.column)
+                .zip(ds.generated_column_expressions.get(&index_column))
+                .is_some_and(|(required, provided)| {
+                    required.eq_ignore_ascii_case(provided)
+                        && ds.not_null_columns.contains(&item.column)
+                            == ds.not_null_columns.contains(&index_column)
+                });
+            if !is_prefix && (index_column == item.column || same_expression) {
+                matched_sort_cols.push(index_column);
+                pos += 1;
+                found = true;
+                break;
+            }
+            if path.const_cols.get(pos).copied().unwrap_or(false) {
+                pos += 1;
+                continue;
+            }
+            break;
         }
-        pos += 1;
-    }
-    if path.index.as_ref().is_some_and(|i| {
-        i.prefix_lengths
-            .iter()
-            .skip(equal_prefix)
-            .take(prop.sort_items.len())
-            .any(Option::is_some)
-    }) {
-        return PropMatchResult::NotMatched;
+        if !found {
+            return (PropMatchResult::NotMatched, Vec::new());
+        }
     }
     if path.grouped_ranges.is_empty() {
-        PropMatchResult::Matched
+        (PropMatchResult::Matched, matched_sort_cols)
     } else {
-        PropMatchResult::MatchedNeedMergeSort
+        (PropMatchResult::MatchedNeedMergeSort, matched_sort_cols)
     }
 }
 
@@ -1017,19 +1054,29 @@ pub fn matchPropForIndexMergeAlternatives(
     ds: &DataSource,
     path: &AccessPath,
     prop: &PhysicalProperty,
-) -> (AccessPath, Vec<PropMatchResult>, bool, PropMatchResult) {
+) -> (AccessPath, Vec<indexMergePathMatch>, bool, PropMatchResult) {
     let mut cloned = path.clone();
+    let advisory = prop.sort_items.is_empty() && !prop.sort_item_hints.is_empty();
+    let mut effective_prop = prop.clone();
+    if advisory {
+        effective_prop.sort_items = effective_prop.sort_item_hints.clone();
+    }
     let matches: Vec<_> = cloned
         .partial_index_paths
         .iter()
-        .map(|p| matchProperty(ds, p, prop))
+        .map(|p| {
+            let (result, matchedSortCols) = matchProperty(ds, p, &effective_prop);
+            indexMergePathMatch {
+                result,
+                matchedSortCols,
+            }
+        })
         .collect();
-    let all = !matches.is_empty() && matches.iter().all(|m| m.matched());
-    let advisory = prop.sort_items.is_empty() && !prop.sort_item_hints.is_empty();
+    let all = !matches.is_empty() && matches.iter().all(|m| m.result.matched());
     let result = if all
         && matches
             .iter()
-            .any(|m| *m == PropMatchResult::MatchedNeedMergeSort)
+            .any(|m| m.result == PropMatchResult::MatchedNeedMergeSort)
     {
         PropMatchResult::MatchedNeedMergeSort
     } else if all {
@@ -1080,7 +1127,7 @@ pub fn isMatchPropForIndexMerge(
     ds: &DataSource,
     path: &AccessPath,
     prop: &PhysicalProperty,
-) -> (Vec<PropMatchResult>, PropMatchResult) {
+) -> (Vec<indexMergePathMatch>, PropMatchResult) {
     let (_, partials, _, result) = matchPropForIndexMergeAlternatives(ds, path, prop);
     (partials, result)
 }
@@ -1176,11 +1223,13 @@ pub fn getTableCandidate(
     path: &AccessPath,
     prop: &PhysicalProperty,
 ) -> candidatePath {
+    let (matchPropResult, _) = matchProperty(ds, path, prop);
     candidatePath {
         path: path.clone(),
         accessCondsColMap: expr_columns(&path.access_conditions),
         indexCondsColMap: expr_columns(&path.access_conditions),
-        matchPropResult: matchProperty(ds, path, prop),
+        matchPropResult,
+        matchedSortCols: Vec::new(),
         partialOrderMatchResult: prop
             .partial_order
             .as_ref()
@@ -1202,6 +1251,9 @@ pub fn getIndexCandidate(
     prop: &PhysicalProperty,
 ) -> candidatePath {
     let mut c = getTableCandidate(ds, path, prop);
+    let (matchPropResult, matchedSortCols) = matchProperty(ds, path, prop);
+    c.matchPropResult = matchPropResult;
+    c.matchedSortCols = matchedSortCols;
     let mut conds = path.access_conditions.clone();
     conds.extend(path.index_filters.clone());
     c.indexCondsColMap = expr_columns(&conds);
@@ -1568,6 +1620,35 @@ pub fn convertToIndexScan(
     scan.conditions = candidate.path.access_conditions.clone();
     scan.flags.keep_order = candidate.matchPropResult.matched();
     scan.flags.desc = prop.sort_items.first().is_some_and(|i| i.desc);
+    if ((ds.partitioned
+        && candidate
+            .path
+            .index
+            .as_ref()
+            .is_some_and(|index| !index.global))
+        || candidate.matchPropResult == PropMatchResult::MatchedNeedMergeSort)
+        && !prop.sort_items.is_empty()
+    {
+        let merge_columns: Vec<_> =
+            if !candidate.path.is_single_scan && prop.partial_order.is_none() {
+                if candidate.matchedSortCols.len() != prop.sort_items.len() {
+                    return Task::invalid("index lookup sort columns are incomplete");
+                }
+                candidate.matchedSortCols.clone()
+            } else {
+                prop.sort_items.iter().map(|item| item.column).collect()
+            };
+        scan.by_items = prop
+            .sort_items
+            .iter()
+            .zip(merge_columns)
+            .map(|(item, column)| Expression {
+                name: if item.desc { "desc" } else { "asc" }.into(),
+                column: Some(column),
+                ..Expression::default()
+            })
+            .collect();
+    }
     let (index_filters, table_filters) =
         splitIndexFilterConditions(&candidate.path.index_filters, &candidate.path.index_columns);
     let index_plan = selection(scan, index_filters, ds.stats.clone());
@@ -1634,28 +1715,56 @@ pub fn convertToIndexMergeScan(
         return Task::invalid("index merge requirements not satisfied");
     }
     let mut partials = Vec::new();
+    let effective_sort_items = if candidate.matchWithAdvisorySortItems {
+        &prop.sort_item_hints
+    } else {
+        &prop.sort_items
+    };
     for (id, path) in candidate.path.partial_index_paths.iter().enumerate() {
         let matched = candidate
             .partialPathMatchResults
             .get(id)
-            .copied()
+            .cloned()
             .unwrap_or_default();
-        partials.push(if path.is_table_path() {
-            convertToPartialTableScan(ds, prop, path, matched)
+        let mut scan = if path.is_table_path() {
+            convertToPartialTableScan(ds, prop, path, matched.result)
         } else {
             let mut scan = PlanNode::new(PlanKind::IndexScan);
             scan.stats.row_count = path.count_after_access;
             scan.schema = ds.schema.clone();
             scan.ranges = path.ranges.len();
-            scan.flags.keep_order = matched.matched();
+            scan.flags.keep_order = matched.result.matched();
             scan
-        });
+        };
+        if matched.result.matched() {
+            let merge_columns: Vec<_> = if path.is_table_path() {
+                effective_sort_items
+                    .iter()
+                    .map(|item| item.column)
+                    .collect()
+            } else {
+                if matched.matchedSortCols.len() != effective_sort_items.len() {
+                    return Task::invalid("index merge sort columns are incomplete");
+                }
+                matched.matchedSortCols
+            };
+            scan.by_items = effective_sort_items
+                .iter()
+                .zip(merge_columns)
+                .map(|(item, column)| Expression {
+                    name: if item.desc { "desc" } else { "asc" }.into(),
+                    column: Some(column),
+                    ..Expression::default()
+                })
+                .collect();
+        }
+        partials.push(scan);
     }
     let mut reader = PlanNode::new(PlanKind::IndexMergeReader);
     reader.children = partials;
     reader.stats = ds.stats.clone();
     reader.schema = ds.schema.clone();
-    reader.flags.keep_order = candidate.matchPropResult.matched();
+    reader.flags.keep_order = candidate.matchPropResult == PropMatchResult::Matched;
     reader.conditions = candidate.path.table_filters.clone();
     for condition in &candidate.path.index_merge_mv_covered_conditions {
         reader

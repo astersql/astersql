@@ -28,6 +28,68 @@ fn new_testkit() -> TestKit {
     TestKit::new(store)
 }
 
+/// Go TestDuplicateExpressionIndexOrdering: duplicate generated expressions
+/// behind different indexes must retain one stable result ordering.
+#[test]
+#[allow(non_snake_case)]
+fn TestDuplicateExpressionIndexOrdering() {
+    let mut tk = new_testkit();
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec(
+        "create table t_dup_expr (id int primary key, s varchar(20), \
+         g1 varchar(20) as (lower(s)) virtual, \
+         g2 varchar(20) as (lower(s)) virtual, \
+         key idx_g1(g1,id), key idx_g2(g2,id))",
+        Vec::new(),
+    );
+    tk.MustExec(
+        "insert into t_dup_expr(id,s) values (1,'B'),(2,'a'),(3,'C')",
+        Vec::new(),
+    );
+    for _ in 0..20 {
+        tk.MustQuery(
+            "select id,s from t_dup_expr force index(idx_g1) order by lower(s),id",
+            Vec::new(),
+        )
+        .Check(Rows(&["2 a", "1 B", "3 C"]));
+        tk.MustQuery(
+            "select id,s from t_dup_expr force index(idx_g2) order by lower(s),id",
+            Vec::new(),
+        )
+        .Check(Rows(&["2 a", "1 B", "3 C"]));
+    }
+}
+
+/// Go TestExpressionIndexMergeSort: a prefix duplicate cannot replace the
+/// full-length generated column used for ordered merging.
+#[test]
+#[allow(non_snake_case)]
+fn TestExpressionIndexMergeSort() {
+    let mut tk = new_testkit();
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec(
+        "create table t_merge_expr (id int primary key, s varchar(20), \
+         g1 varchar(20) as (lower(s)) virtual, \
+         g2 varchar(20) as (lower(s)) virtual, \
+         key ix(g1(1),g2))",
+        Vec::new(),
+    );
+    tk.MustExec(
+        "insert into t_merge_expr(id,s) values (1,'ab'),(2,'aa'),(3,'B')",
+        Vec::new(),
+    );
+    for order in ["asc", "desc"] {
+        let sql =
+            format!("select id,s from t_merge_expr force index(ix) order by g2 {order},id {order}");
+        let expected = if order == "asc" {
+            Rows(&["2 aa", "1 ab", "3 B"])
+        } else {
+            Rows(&["3 B", "1 ab", "2 aa"])
+        };
+        tk.MustQuery(&sql, Vec::new()).Check(expected);
+    }
+}
+
 /// 代表性 issue 查询应能解析，且规范化后 digest 长度固定、无状态泄漏。
 #[test]
 fn planner_issue_queries_parse_and_normalize_without_state_leakage() {

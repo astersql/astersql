@@ -81,6 +81,27 @@ fn substitution_map_is_case_insensitive_and_stable_on_hot_path() {
     }
 }
 
+/// 重复表达式索引必须稳定绑定到最早声明的隐藏生成列。
+#[test]
+fn duplicate_expression_indexes_share_the_earliest_hidden_column() {
+    for columns in [[19, 7, 13], [7, 13, 19], [13, 19, 7]] {
+        let mut plan = PlanNode::new(PlanKind::Other("DataSource".to_owned()));
+        for column in columns {
+            plan.expressions.push(Expression {
+                name: "LOWER(s)".to_owned(),
+                column: Some(column),
+                virtual_column: true,
+                ..Default::default()
+            });
+        }
+
+        let mut map = ExprColumnMap::new();
+        collectGenerateColumn(&plan, &mut map);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["lower(s)"], 7);
+    }
+}
+
 /// 与 Go 的 LogicalOptRule 契约一致：规则名固定，Optimize 的布尔返回值不报告原地替换。
 #[test]
 fn optimizer_metadata_matches_go_contract() {

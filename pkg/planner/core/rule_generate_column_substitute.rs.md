@@ -15,7 +15,8 @@
 
 ## 主要符号
 
-- `pub type ExprColumnMap = HashMap<String, usize>`：以 ASCII 小写表达式名为键、`PlanNode` 列下标为值。重复键使用 `HashMap::insert` 的后写覆盖语义；遍历顺序决定最终值。
+- `pub type ExprColumnMap = HashMap<String, usize>`：以 ASCII 小写表达式名为键、`PlanNode` 列下标为值。
+- `addGenerateColumn`：合并重复表达式索引产生的候选，稳定保留数值最小、也就是轻量模型中最早声明的隐藏生成列标识。
 - `pub struct GcSubstituter`：无字段、可 `Default` 构造的规则对象，不保存跨调用状态。
 - `GcSubstituter::Optimize(&self, PlanNode) -> (PlanNode, bool)`：取得计划所有权，执行收集与替换，返回改写后的计划和固定为 `false` 的变化标志。
 - `GcSubstituter::substitute(&self, &mut PlanNode, &ExprColumnMap) -> bool`：递归改写单棵计划树，并在内部准确累计是否发生替换；当前 `Optimize` 有意忽略该返回值。
@@ -33,7 +34,7 @@
 
 1. 创建空 `HashMap`。
 2. 对输入计划调用 `collectGenerateColumn`。每到一个非 CTE 节点，先递归子节点，再判断自身是否为字符串恰好等于 `DataSource` 的 `PlanKind::Other`；仅该类型节点继续扫描 `expressions`。
-3. 对每个虚拟列表达式，只在 `column` 为 `Some` 时，把 `name.to_ascii_lowercase()` 和列下标放入映射。没有列下标的候选被静默忽略。
+3. 对每个虚拟列表达式，只在 `column` 为 `Some` 时调用 `addGenerateColumn`；名称先转为 ASCII 小写，重复名称保留最小列标识。没有列下标的候选被静默忽略。
 4. 若映射为空，直接返回原计划；否则调用 `substitute`。
 5. `substitute` 在当前节点依次串接 `expressions`、`conditions`、`by_items`、`group_items`、`agg_funcs`，对每个元素调用 `substituteExpression`，然后递归所有 `children`。
 6. 返回计划，变化标志始终为 `false`。
@@ -49,7 +50,7 @@
 - `Expression.virtual_column` 决定表达式能否作为生成列候选。
 - `PlanNode` 的五组表达式向量是替换面，`children` 形成递归计划树。
 
-映射键只做 ASCII 小写归一化，未处理空白、括号、限定名、函数参数结构或非 ASCII 大小写。两个不同数据源若产生相同小写名称，后遍历并插入者覆盖先前值；代码没有记录来源 schema，也没有歧义检测。
+映射键只做 ASCII 小写归一化，未处理空白、括号、限定名、函数参数结构或非 ASCII 大小写。两个不同数据源若产生相同小写名称，也会被当成同一表达式并保留最小列标识；代码没有记录来源 schema，也没有歧义检测。
 
 ## 依赖与调用关系
 
@@ -79,6 +80,8 @@ RustCodeGraph 将目标文件识别为 12 个符号，并显示源文件直接�
 资源生命周期由 Rust 所有权自然约束：`Optimize` 消费输入 `PlanNode`，在局部可变变量中就地改写，再把所有权交还调用者；递归函数只借用计划和映射。风险主要是递归深度与工作量，而非同步：收集和替换各遍历一次计划树；每个待替换表达式通常进行一次字符串小写分配和一次哈希查找。极深计划树可能受到调用栈限制，代码没有显式深度保护。
 
 ## 与 Go 版本的对应关系
+
+来源 `dbbbaf900caba11c5c1ade60ad90e9e63d8c5eaf`：重复表达式索引不再各自保留替换候选。Go 用 `EqualByExprAndID` 合并结构等价的虚拟表达式并选择最小 `UniqueID`；Rust 轻量模型用规范化名称作为等价键并选择最小列下标，从而消除遍历/哈希顺序对后续规划的影响。
 
 Rust 是明显的轻量移植，以下 Go 行为尚未在本文件中实现：
 
