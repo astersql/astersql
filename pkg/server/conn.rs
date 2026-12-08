@@ -1544,7 +1544,9 @@ impl ClientConn {
     pub fn handshake(self: &Arc<Self>) -> ConnResult<()> {
         self.writeInitialHandshake()?;
         let mut response = self.readOptionalSSLRequestAndHandshakeResponse()?;
-        self.handleAuthPlugin(&mut response)?;
+        if let Some(auth) = self.handleAuthPlugin(&mut response)? {
+            response.auth = auth;
+        }
         match response.auth_plugin.as_str() {
             AUTH_CACHING_SHA2_PASSWORD => response.auth = self.authSha(response.auth)?,
             AUTH_TIDB_SM3_PASSWORD => response.auth = self.authSM3(response.auth)?,
@@ -1663,12 +1665,15 @@ impl ClientConn {
         Ok(response)
     }
 
-    /// 按用户配置的插件决定是否发起 AuthSwitch。
-    pub fn handleAuthPlugin(&self, response: &mut HandshakeResponse) -> ConnResult<()> {
+    /// 按用户配置的插件决定是否发起 AuthSwitch；Some 保留空切换响应与未切换的区别。
+    pub fn handleAuthPlugin(
+        &self,
+        response: &mut HandshakeResponse,
+    ) -> ConnResult<Option<Vec<u8>>> {
         let context = self.openSession()?;
         let (host, _) = self.PeerHost(false)?;
         if response.auth_plugin == AUTH_TIDB_SESSION_TOKEN {
-            return Ok(());
+            return Ok(None);
         }
         let user = self
             .user
@@ -1681,8 +1686,13 @@ impl ClientConn {
         } else {
             configured
         };
-        if configured == AUTH_SOCKET && !self.unix_socket {
-            return Err(ConnError::AccessDenied { user, host });
+        if configured == AUTH_SOCKET {
+            if !self.unix_socket {
+                return Err(ConnError::AccessDenied { user, host });
+            }
+            // auth_socket credentials come from the Unix transport/session, never client bytes.
+            response.auth_plugin = AUTH_SOCKET.to_owned();
+            return Ok(Some(Vec::new()));
         }
         let advertised = self
             .auth_plugin
@@ -1696,11 +1706,12 @@ impl ClientConn {
                 }
                 response.auth_plugin = AUTH_NATIVE_PASSWORD.to_owned();
             } else {
-                response.auth = self.authSwitchRequest(&configured)?;
+                let auth = self.authSwitchRequest(&configured)?;
                 response.auth_plugin = configured;
+                return Ok(Some(auth));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// 发送 AuthSwitchRequest 并读取客户端新的认证数据。
@@ -2680,15 +2691,16 @@ impl ClientConn {
         })();
         self.moveResourceGroupCounter(&old_group);
         let outcome = open_outcome.and_then(|_| {
-            if !response.auth_plugin.is_empty() {
-                let original_auth = response.auth.clone();
-                self.handleAuthPlugin(&mut response)?;
-                if response.auth.is_empty() {
-                    response.auth = original_auth;
+            // Always resolve the account plugin, including omitted/empty client plugin names.
+            if let Some(auth) = self.handleAuthPlugin(&mut response)? {
+                response.auth = auth;
+                // This source commit completes full auth only after an AuthSwitch. The later
+                // 6c869bc143 commit moves this outside the switch branch.
+                match response.auth_plugin.as_str() {
+                    AUTH_CACHING_SHA2_PASSWORD => response.auth = self.authSha(response.auth)?,
+                    AUTH_TIDB_SM3_PASSWORD => response.auth = self.authSM3(response.auth)?,
+                    _ => {}
                 }
-            } else {
-                // The concrete driver uses the default plugin for legacy packets.
-                response.auth_plugin = AUTH_NATIVE_PASSWORD.to_owned();
             }
             self.openSessionAndDoAuth(&response)
         });

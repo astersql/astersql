@@ -273,6 +273,652 @@ fn change_user_connection_with_packet_limit(
     (connection, peer)
 }
 
+#[derive(Clone)]
+struct ChangeUserAuthAccount {
+    plugin: String,
+    password: Vec<u8>,
+    socket_mapping: String,
+}
+
+struct ChangeUserAuthFixture {
+    accounts: std::collections::HashMap<String, ChangeUserAuthAccount>,
+    socket_os_user: String,
+    requests: std::sync::Mutex<Vec<AuthRequest>>,
+}
+
+impl ChangeUserAuthFixture {
+    fn account(&self, user: &str, host: &str) -> ConnResult<&ChangeUserAuthAccount> {
+        self.accounts
+            .get(user)
+            .ok_or_else(|| ConnError::AccessDenied {
+                user: user.into(),
+                host: host.into(),
+            })
+    }
+}
+
+struct ChangeUserAuthSession {
+    fixture: std::sync::Arc<ChangeUserAuthFixture>,
+}
+
+impl TiDBContext for ChangeUserAuthSession {
+    fn state(&self) -> SessionState {
+        SessionState {
+            status: 0x0002,
+            resource_group: "default".into(),
+            ..SessionState::default()
+        }
+    }
+
+    fn set_connection_status(&self, _: i32) {}
+
+    fn wait_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(28_800)
+    }
+
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
+    fn auth_plugin_for_user(&self, user: &str, host: &str) -> ConnResult<String> {
+        Ok(self.fixture.account(user, host)?.plugin.clone())
+    }
+
+    fn authenticate(&self, request: &AuthRequest) -> ConnResult<()> {
+        self.fixture.requests.lock().unwrap().push(request.clone());
+        let account = self
+            .fixture
+            .account(&request.identity.username, &request.identity.hostname)?;
+        let accepted = if request.identity.plugin != account.plugin {
+            false
+        } else if account.plugin == AUTH_SOCKET {
+            self.fixture.socket_os_user == request.identity.username
+                || (!account.socket_mapping.is_empty()
+                    && self.fixture.socket_os_user == account.socket_mapping)
+        } else {
+            request.auth_data == account.password
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(ConnError::AccessDenied {
+                user: request.identity.username.clone(),
+                host: request.identity.hostname.clone(),
+            })
+        }
+    }
+
+    fn set_compression(&self, _: CompressionAlgorithm, _: i32) {}
+
+    fn set_process_info(&self, _: &str, _: u8) {}
+
+    fn clear_process_info(&self) {}
+
+    fn is_connection_admin(&self) -> bool {
+        true
+    }
+
+    fn execute_init_connect(&self, _: &str) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn use_db(&self, _: &str, _: &CancellationToken) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn execute_query(
+        &self,
+        _: &str,
+        _: bool,
+        _: &CancellationToken,
+    ) -> ConnResult<Vec<QueryResult>> {
+        Ok(Vec::new())
+    }
+
+    fn field_list(&self, _: &str, _: &str) -> ConnResult<Vec<ColumnInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn prepare_statement(&self, _: &str, _: &CancellationToken) -> ConnResult<PreparedMetadata> {
+        Err(ConnError::UnsupportedCommand(Command::StmtPrepare as u8))
+    }
+
+    fn execute_prepared_statement(
+        &self,
+        _: u32,
+        _: &[crate::conn_stmt::BinaryParam],
+        _: &CancellationToken,
+    ) -> ConnResult<QueryResult> {
+        Err(ConnError::UnsupportedCommand(Command::StmtExecute as u8))
+    }
+
+    fn close_prepared_statement(&self, _: u32) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn execute_command(
+        &self,
+        _: Command,
+        _: &[u8],
+        _: &CancellationToken,
+    ) -> ConnResult<Option<QueryResult>> {
+        Ok(None)
+    }
+
+    fn change_user(&self, _: &[u8], _: &CancellationToken) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn reset_connection(&self, _: &CancellationToken) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn cancel(&self) {}
+
+    fn close(&self) -> ConnResult<()> {
+        Ok(())
+    }
+
+    fn last_statement(&self) -> String {
+        String::new()
+    }
+
+    fn process_snapshot(&self) -> SessionProcessSnapshot {
+        SessionProcessSnapshot {
+            sql: String::new(),
+            command: Command::Sleep as u8,
+            start_time: std::time::SystemTime::now(),
+        }
+    }
+}
+
+struct ChangeUserAuthDriver {
+    fixture: std::sync::Arc<ChangeUserAuthFixture>,
+}
+
+impl SessionDriver for ChangeUserAuthDriver {
+    fn open_ctx(
+        &self,
+        _: u64,
+        _: u32,
+        _: u8,
+        _: &str,
+        _: Option<&TlsState>,
+    ) -> ConnResult<std::sync::Arc<dyn TiDBContext>> {
+        Ok(std::sync::Arc::new(ChangeUserAuthSession {
+            fixture: std::sync::Arc::clone(&self.fixture),
+        }))
+    }
+}
+
+fn write_mysql_packet(stream: &mut std::net::TcpStream, sequence: u8, payload: &[u8]) {
+    use std::io::Write;
+
+    let len = payload.len();
+    let header = [len as u8, (len >> 8) as u8, (len >> 16) as u8, sequence];
+    stream.write_all(&header).unwrap();
+    stream.write_all(payload).unwrap();
+}
+
+fn read_mysql_packet(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).unwrap();
+    let len =
+        usize::from(header[0]) | (usize::from(header[1]) << 8) | (usize::from(header[2]) << 16);
+    let mut payload = vec![0; len];
+    stream.read_exact(&mut payload).unwrap();
+    payload
+}
+
+fn change_user_auth_account(
+    user: &str,
+    plugin: &str,
+    password: &[u8],
+    socket_mapping: &str,
+) -> (String, ChangeUserAuthAccount) {
+    (
+        user.into(),
+        ChangeUserAuthAccount {
+            plugin: plugin.into(),
+            password: password.to_vec(),
+            socket_mapping: socket_mapping.into(),
+        },
+    )
+}
+
+fn change_user_auth_connection(
+    capability: u32,
+    unix_socket: bool,
+    socket_os_user: &str,
+    accounts: impl IntoIterator<Item = (String, ChangeUserAuthAccount)>,
+) -> (
+    std::sync::Arc<ClientConn>,
+    std::net::TcpStream,
+    std::sync::Arc<ChangeUserAuthFixture>,
+) {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    let mut accounts = accounts
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    accounts.insert(
+        "root".into(),
+        ChangeUserAuthAccount {
+            plugin: AUTH_NATIVE_PASSWORD.into(),
+            password: Vec::new(),
+            socket_mapping: String::new(),
+        },
+    );
+    let fixture = Arc::new(ChangeUserAuthFixture {
+        accounts,
+        socket_os_user: socket_os_user.into(),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig::default(),
+        Arc::new(crate::runtime::CanonicalServerDriver),
+    );
+    server
+        .set_connection_runtime(
+            Arc::new(ChangeUserAuthDriver {
+                fixture: Arc::clone(&fixture),
+            }),
+            Arc::new(crate::runtime::CanonicalConnectionDomain::new(domain)),
+        )
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    let connection = newClientConn(
+        server,
+        Box::new(crate::runtime::TcpPacketIo::new(socket, 32 << 20).unwrap()),
+        b"12345678901234567890".to_vec(),
+        unix_socket,
+    );
+    let handshake = std::thread::spawn(move || {
+        let mut header = [0; 4];
+        peer.read_exact(&mut header).unwrap();
+        let size =
+            usize::from(header[0]) | (usize::from(header[1]) << 8) | (usize::from(header[2]) << 16);
+        peer.read_exact(&mut vec![0; size]).unwrap();
+        let mut response = capability.to_le_bytes().to_vec();
+        response.extend_from_slice(&(64_u32 << 20).to_le_bytes());
+        response.push(45);
+        response.extend_from_slice(&[0; 23]);
+        response.extend_from_slice(b"root\0\0");
+        if capability & (1 << 19) != 0 {
+            response.extend_from_slice(AUTH_NATIVE_PASSWORD.as_bytes());
+            response.push(0);
+        }
+        write_mysql_packet(&mut peer, 1, &response);
+        assert_eq!(read_mysql_packet(&mut peer)[0], 0x00);
+        peer
+    });
+    connection.handshake().unwrap();
+    let peer = handshake.join().unwrap();
+    fixture.requests.lock().unwrap().clear();
+    connection.useDB("test", &CancellationToken::new()).unwrap();
+    (connection, peer, fixture)
+}
+
+fn change_user_payload(user: &str, auth: &[u8], plugin: Option<&str>) -> Vec<u8> {
+    let mut payload = user.as_bytes().to_vec();
+    payload.push(0);
+    payload.push(auth.len() as u8);
+    payload.extend_from_slice(auth);
+    payload.extend_from_slice(&[0, 0, 0]);
+    if let Some(plugin) = plugin {
+        payload.extend_from_slice(plugin.as_bytes());
+        payload.push(0);
+    }
+    payload
+}
+
+#[test]
+fn TestChangeUserAuthSwitch() {
+    struct Case {
+        name: &'static str,
+        plugin: &'static str,
+        password: &'static [u8],
+        switch_auth: &'static [u8],
+        no_switch: bool,
+        full_auth: Option<&'static [u8]>,
+        omit_continuation: bool,
+        denied: bool,
+    }
+
+    let cases = [
+        Case {
+            name: "native_empty",
+            plugin: AUTH_NATIVE_PASSWORD,
+            password: b"",
+            switch_auth: b"",
+            no_switch: false,
+            full_auth: None,
+            omit_continuation: false,
+            denied: false,
+        },
+        Case {
+            name: "native_empty_response",
+            plugin: AUTH_NATIVE_PASSWORD,
+            password: b"password",
+            switch_auth: b"",
+            no_switch: false,
+            full_auth: None,
+            omit_continuation: false,
+            denied: true,
+        },
+        Case {
+            name: "native_no_switch",
+            plugin: AUTH_NATIVE_PASSWORD,
+            password: b"password",
+            switch_auth: b"",
+            no_switch: true,
+            full_auth: None,
+            omit_continuation: false,
+            denied: false,
+        },
+        Case {
+            name: "sha2",
+            plugin: AUTH_CACHING_SHA2_PASSWORD,
+            password: b"password",
+            switch_auth: b"sha2_scramble",
+            no_switch: false,
+            full_auth: Some(b"password"),
+            omit_continuation: false,
+            denied: false,
+        },
+        Case {
+            name: "sha2_empty",
+            plugin: AUTH_CACHING_SHA2_PASSWORD,
+            password: b"",
+            switch_auth: b"",
+            no_switch: false,
+            full_auth: None,
+            omit_continuation: false,
+            denied: false,
+        },
+        Case {
+            name: "sha2_wrong_password",
+            plugin: AUTH_CACHING_SHA2_PASSWORD,
+            password: b"password",
+            switch_auth: b"sha2_scramble",
+            no_switch: false,
+            full_auth: Some(b"wrong_password"),
+            omit_continuation: false,
+            denied: true,
+        },
+        Case {
+            name: "sha2_read_error",
+            plugin: AUTH_CACHING_SHA2_PASSWORD,
+            password: b"password",
+            switch_auth: b"sha2_scramble",
+            no_switch: false,
+            full_auth: None,
+            omit_continuation: true,
+            denied: true,
+        },
+        Case {
+            name: "sm3",
+            plugin: AUTH_TIDB_SM3_PASSWORD,
+            password: b"password",
+            switch_auth: b"sm3_scramble",
+            no_switch: false,
+            full_auth: Some(b"password"),
+            omit_continuation: false,
+            denied: false,
+        },
+        Case {
+            name: "sm3_empty",
+            plugin: AUTH_TIDB_SM3_PASSWORD,
+            password: b"",
+            switch_auth: b"",
+            no_switch: false,
+            full_auth: None,
+            omit_continuation: false,
+            denied: false,
+        },
+        Case {
+            name: "sm3_read_error",
+            plugin: AUTH_TIDB_SM3_PASSWORD,
+            password: b"password",
+            switch_auth: b"sm3_scramble",
+            no_switch: false,
+            full_auth: None,
+            omit_continuation: true,
+            denied: true,
+        },
+    ];
+
+    for case in cases {
+        for explicit_empty_plugin in [false, true] {
+            let (connection, mut peer, fixture) = change_user_auth_connection(
+                CLIENT_PROTOCOL_41 | (1 << 15) | (1 << 19),
+                false,
+                "",
+                [change_user_auth_account(
+                    case.name,
+                    case.plugin,
+                    case.password,
+                    "",
+                )],
+            );
+            let old = connection.getCtx().unwrap().unwrap();
+            if !case.no_switch {
+                write_mysql_packet(&mut peer, 1, case.switch_auth);
+                if let Some(full_auth) = case.full_auth {
+                    write_mysql_packet(&mut peer, 3, full_auth);
+                } else if case.omit_continuation {
+                    peer.shutdown(std::net::Shutdown::Write).unwrap();
+                }
+            }
+            let initial_auth = if case.no_switch {
+                case.password
+            } else {
+                b"untrusted_initial_auth"
+            };
+            let presented_plugin = if case.no_switch {
+                Some(case.plugin)
+            } else if explicit_empty_plugin {
+                Some("")
+            } else {
+                None
+            };
+            let result = connection.handleChangeUser(&change_user_payload(
+                case.name,
+                initial_auth,
+                presented_plugin,
+            ));
+            if case.denied {
+                if case.omit_continuation {
+                    assert!(matches!(result, Err(ConnError::Io(_))), "{}", case.name);
+                } else {
+                    assert!(
+                        matches!(result, Err(ConnError::AccessDenied { .. })),
+                        "{}",
+                        case.name
+                    );
+                }
+                assert!(std::sync::Arc::ptr_eq(
+                    &old,
+                    &connection.getCtx().unwrap().unwrap()
+                ));
+                assert_eq!(connection.identity_snapshot().0, "root");
+                assert_eq!(connection.identity_snapshot().1, "test");
+            } else {
+                result.unwrap();
+                assert_eq!(connection.identity_snapshot().0, case.name);
+                let request = fixture.requests.lock().unwrap().last().unwrap().clone();
+                assert_eq!(request.identity.username, case.name);
+                assert_eq!(request.identity.plugin, case.plugin);
+                assert_eq!(request.auth_data, case.password);
+            }
+
+            if !case.no_switch {
+                let mut expected = vec![0xfe];
+                expected.extend_from_slice(case.plugin.as_bytes());
+                expected.push(0);
+                expected.extend_from_slice(b"12345678901234567890");
+                expected.push(0);
+                assert_eq!(read_mysql_packet(&mut peer), expected, "{}", case.name);
+                if case.plugin != AUTH_NATIVE_PASSWORD && !case.switch_auth.is_empty() {
+                    assert_eq!(read_mysql_packet(&mut peer), vec![1, 4], "{}", case.name);
+                }
+            }
+            if !case.denied {
+                assert_eq!(read_mysql_packet(&mut peer)[0], 0x00, "{}", case.name);
+            }
+            connection.Close().unwrap();
+        }
+    }
+}
+
+#[test]
+fn TestChangeUserAuthSocket() {
+    struct Protocol {
+        capability: u32,
+        plugin: Option<&'static str>,
+    }
+    struct Case {
+        user: &'static str,
+        auth: &'static [u8],
+        unix_socket: bool,
+        os_user: &'static str,
+        denied: bool,
+    }
+
+    let protocols = [
+        Protocol {
+            capability: CLIENT_PROTOCOL_41 | (1 << 15),
+            plugin: None,
+        },
+        Protocol {
+            capability: CLIENT_PROTOCOL_41 | (1 << 15) | (1 << 19),
+            plugin: Some(""),
+        },
+        Protocol {
+            capability: CLIENT_PROTOCOL_41 | (1 << 15) | (1 << 19),
+            plugin: None,
+        },
+        Protocol {
+            capability: CLIENT_PROTOCOL_41 | (1 << 15) | (1 << 19),
+            plugin: Some(AUTH_NATIVE_PASSWORD),
+        },
+    ];
+    let cases = [
+        Case {
+            user: "socket_user",
+            auth: b"socket_user",
+            unix_socket: false,
+            os_user: "",
+            denied: true,
+        },
+        Case {
+            user: "socket_user",
+            auth: b"",
+            unix_socket: false,
+            os_user: "",
+            denied: true,
+        },
+        Case {
+            user: "socket_mapped",
+            auth: b"socket_os_user",
+            unix_socket: false,
+            os_user: "",
+            denied: true,
+        },
+        Case {
+            user: "socket_user",
+            auth: b"socket_user",
+            unix_socket: true,
+            os_user: "other_os_user",
+            denied: true,
+        },
+        Case {
+            user: "socket_user",
+            auth: b"",
+            unix_socket: true,
+            os_user: "other_os_user",
+            denied: true,
+        },
+        Case {
+            user: "socket_mapped",
+            auth: b"socket_os_user",
+            unix_socket: true,
+            os_user: "other_os_user",
+            denied: true,
+        },
+        Case {
+            user: "socket_user",
+            auth: b"untrusted_client_data",
+            unix_socket: true,
+            os_user: "socket_user",
+            denied: false,
+        },
+        Case {
+            user: "socket_mapped",
+            auth: b"",
+            unix_socket: true,
+            os_user: "socket_os_user",
+            denied: false,
+        },
+    ];
+
+    for protocol in protocols {
+        for case in &cases {
+            let (connection, mut peer, fixture) = change_user_auth_connection(
+                protocol.capability,
+                case.unix_socket,
+                case.os_user,
+                [
+                    change_user_auth_account("socket_user", AUTH_SOCKET, b"", ""),
+                    change_user_auth_account("socket_mapped", AUTH_SOCKET, b"", "socket_os_user"),
+                ],
+            );
+            let old = connection.getCtx().unwrap().unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let result = connection.handleChangeUser(&change_user_payload(
+                case.user,
+                case.auth,
+                protocol.plugin,
+            ));
+            if case.denied {
+                assert!(
+                    matches!(result, Err(ConnError::AccessDenied { .. })),
+                    "{} unix={}",
+                    case.user,
+                    case.unix_socket
+                );
+                assert!(std::sync::Arc::ptr_eq(
+                    &old,
+                    &connection.getCtx().unwrap().unwrap()
+                ));
+                assert_eq!(connection.identity_snapshot().0, "root");
+                assert_eq!(connection.identity_snapshot().1, "test");
+            } else {
+                result.unwrap();
+                assert_eq!(connection.identity_snapshot().0, case.user);
+                assert_eq!(read_mysql_packet(&mut peer)[0], 0x00);
+            }
+            if case.unix_socket {
+                let request = fixture.requests.lock().unwrap().last().unwrap().clone();
+                assert_eq!(request.identity.username, case.user);
+                assert_eq!(request.identity.plugin, AUTH_SOCKET);
+                assert!(request.auth_data.is_empty());
+            } else {
+                assert!(fixture.requests.lock().unwrap().is_empty());
+            }
+            connection.Close().unwrap();
+        }
+    }
+}
+
 struct ResourceGroupSession {
     state: std::sync::Mutex<SessionState>,
 }
