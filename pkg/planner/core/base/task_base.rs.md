@@ -17,6 +17,7 @@
 - `Task::mpp_partition_type`：默认返回 `property::AnyType`，表示没有对父算子声明更强的分区保证。
 - `Task::mpp_hash_cols`：默认返回空 `Vec<MPPPartitionColumn>`，每次调用交付独立所有权。
 - `Task::set_mpp_partition`：默认为 no-op；只有需要保存 MPP 元数据的实现者才覆写。
+- `Task::{preserves_nominal_sort_order, set_preserves_nominal_sort_order}`：记录仅列 `NominalSort` 虽已从物理树消失、其孩子顺序仍属于父属性要求。默认实现为 `false`/no-op，当前 `RootTask` 覆写并在复制时保留该标记。
 - `pub static mut INVALID_TASK: Option<Box<dyn Task>>`：未同步的全局可变槽位，初值为 `None`。对它的任何安全使用都必须由后续接线层额外解决初始化时序、并发和对象访问问题。
 - `pub trait MPPSink: crate::PhysicalPlan`：所有 sink 必须同时是物理计划。`get_compression_mode` 返回 Exchange 压缩模式；`get_self_tasks` 借用内部任务切片；`set_self_tasks`/`set_target_tasks` 整体替换有序列表；`append_target_tasks` 按输入顺序追加。
 
@@ -33,7 +34,7 @@ MPP fragment 调度链是另一条直接流程：`pkg/planner/core/operator/phys
 
 ## 数据与状态
 
-`Task` 本身不持有字段，但它约束实现者同时管理四类状态：当前物理计划、估算行数/失效标记、非致命警告和 MPP 分区元数据。当前唯一搜索到的生产 Rust 实现 `pkg/planner/core/operator/physicalop/task.rs::RootTask` 保存 `plan`、可选 `source`、`warnings`、Root 残余条件/选择率及 `mpp_partition_type`/`mpp_hash_cols`。其 `copy()` 会克隆物理计划、来源任务、警告、表达式和 MPP 列，因此当前实现并不是源文件注释所说的“共享同一物理计划指针”式浅拷贝；扩展者必须以实现代码为准。
+`Task` 本身不持有字段，但它约束实现者同时管理当前物理计划、估算行数/失效标记、非致命警告、MPP 分区元数据，以及已消除 `NominalSort` 的顺序保留标记。当前唯一搜索到的生产 Rust 实现 `pkg/planner/core/operator/physicalop/task.rs::RootTask` 保存 `plan`、可选 `source`、`warnings`、Root 残余条件/选择率、`mpp_partition_type`/`mpp_hash_cols` 和 `preserves_nominal_sort_order`。其 `copy()` 会克隆物理计划、来源任务、警告、表达式、MPP 列和该标记，因此当前实现并不是源文件注释所说的“共享同一物理计划指针”式浅拷贝；扩展者必须以实现代码为准。
 
 `MPPSink` 的任务列表语义是有序的：`set_*` 获取 `Vec` 所有权并替换原列表，`append_target_tasks` 保留现有目标并追加。`get_self_tasks` 返回借用切片，不允许调用者绕过 setter 直接改写。
 
@@ -61,7 +62,7 @@ MPP fragment 调度链是另一条直接流程：`pkg/planner/core/operator/phys
 
 ## 与 Go 版本的对应关系
 
-Rust 额外加入了三个 MPP 分区方法和 `plan_mut`；它们并非当前 Go base `Task` 接口的对应成员，而是 Rust 物理算子接线所需的局部扩展。
+Rust 额外加入了三个 MPP 分区方法、`plan_mut` 和 `NominalSort` 顺序标记方法；它们并非当前 Go base `Task` 接口的对应成员，而是 Rust 物理算子接线所需的局部扩展。顺序标记补偿 Rust 将 Window Shuffle 延后到任务选择后的架构差异，对应 Go 在 `enumeratePhysicalPlans4TaskHelper` 仍能直接检查当前 `NominalSort` 候选的条件。
 
 Rust `INVALID_TASK` 仍是未接线槽位，Rust 优化路径主要通过 `Task::invalid()` 和 `Option`/`Result` 表达候选失败，不应声称该全局单例已完成移植。
 

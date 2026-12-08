@@ -9,7 +9,7 @@
 1. `FromLogical` 把 `logicalop::LogicalSort` 转为可行的名义排序候选，并区分 Root 与 MPP 的属性保留规则。
 2. `Init` 保存统计信息、查询块偏移和唯一的子节点所需属性；`ByItems` 保存原始排序表达式，`OnlyColumn` 记录是否全为列引用。
 3. `ResolveIndices` 先解析通用物理节点，再按第一个子节点的 Schema 重写每个排序表达式的列下标。
-4. `Attach2Task` 在 `OnlyColumn` 为真时透传唯一子任务；否则克隆子计划和当前节点，把当前节点包装为新的 `RootTask`。
+4. `Attach2Task` 在 `OnlyColumn` 为真时透传唯一子任务并记录“仍需保留孩子顺序”；否则克隆子计划和当前节点，把当前节点包装为新的 `RootTask`。
 5. `Clone`、`MemoryUsage` 和两个代价接口提供物理计划框架需要的复制、记账和成本委托能力。
 
 本文件不执行排序算法，也不编码 executor protobuf；真实 `PhysicalSort` 在 `physical_sort.rs`。对含标量函数的名义排序，最终“抽出表达式、保持原输出”的两层 Projection 语义由 `pkg/planner/core/rule_inject_extra_projection.rs::TurnNominalSortIntoProj` 描述，而不是在本文件内完成。
@@ -23,7 +23,7 @@
 - `NominalSort::Clone(new_ctx) -> Result<Self, expression::Error>`：换用新上下文克隆基础计划，同时深克隆 Schema 与排序项。
 - `NominalSort::ResolveIndices() -> Result<(), expression::Error>`：解析基础计划与排序表达式下标。
 - `NominalSort::MemoryUsage() -> i64`：合计生产者、`Vec` 头部、按 capacity 计算的指针槽位、各 `ByItems` 和布尔字段。
-- `NominalSort::Attach2Task(tasks) -> Box<dyn Task>`：按 `OnlyColumn` 选择透传或 Root 包装路径。
+- `NominalSort::Attach2Task(tasks) -> Box<dyn Task>`：按 `OnlyColumn` 选择透传或 Root 包装路径；透传分支调用 `Task::set_preserves_nominal_sort_order(true)`，供延后的 Window Shuffle 优化读取。
 - `GetPlanCostVer1` / `GetPlanCostVer2`：原样委托 `BasePhysicalPlan`，本文件没有单独的名义排序成本公式。
 
 文件内没有模块级常量、trait 定义、条件编译项或异步入口；trait 实现在相邻 `lib.rs` 中生成。
@@ -36,7 +36,7 @@ MPP 路径调用 `FromLogical(logical, required, true)`，只接受 `only_column
 
 计划完成后，`lib.rs` 中 `ConcretePhysicalOperator::resolve_operator` 转发到 `ResolveIndices`。该函数先递归解析 `PhysicalSchemaProducer`；若不存在第一个子节点则安静返回成功，否则逐项调用 `item.Expr.ResolveIndices(child_schema)`，遇到首个表达式错误立即返回。
 
-挂接阶段由 `ConcretePhysicalOperator::attach_operator_to_task` 转发到 `Attach2Task`。纯列路径取出第一个子任务并直接返回；非纯列路径克隆所有传入任务的计划，克隆当前 `NominalSort` 到相同上下文，安装这些孩子并创建 `RootTask`。随后规划器的额外投影规则可把名义排序消去：`OnlyColumn` 为真时返回孩子；否则在孩子之上增加一个物化标量排序键的底部 Projection，并在顶层 Projection 剪掉额外列（`rule_inject_extra_projection.rs::TurnNominalSortIntoProj`）。
+挂接阶段由 `ConcretePhysicalOperator::attach_operator_to_task` 转发到 `Attach2Task`。纯列路径取出第一个子任务，写入顺序保留标记后返回；非纯列路径克隆所有传入任务的计划，克隆当前 `NominalSort` 到相同上下文，安装这些孩子并创建 `RootTask`。顺序标记是 Rust 的局部接线：Go 在候选枚举当场跳过 Shuffle，Rust 的测试/后处理入口在节点已消除后才执行 Shuffle，因此必须随 Task 保留这项属性。随后规划器的额外投影规则可把名义排序消去：`OnlyColumn` 为真时返回孩子；否则在孩子之上增加一个物化标量排序键的底部 Projection，并在顶层 Projection 剪掉额外列（`rule_inject_extra_projection.rs::TurnNominalSortIntoProj`）。
 
 ## 数据与状态
 

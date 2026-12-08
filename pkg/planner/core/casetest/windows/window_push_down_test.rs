@@ -286,6 +286,89 @@ fn window_issue_34765_outer_join_schema_executes_real_explain() {
     }
 }
 
+/// Go 211cdaee442 `TestWindowPlanWithOtherOperators/preserve nominal sort order`:
+/// an outer ORDER BY keeps the nominal child order and therefore suppresses
+/// Window Shuffle; without that parent order the Window remains parallelizable.
+#[test]
+#[allow(non_snake_case)]
+fn TestWindowPlanWithOtherOperatorsPreserveNominalSortOrder() {
+    astersql_testkit_testsetup::SetupForCommonTest();
+    let (store, _domain) = CreatePlannerTestStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec("set @@session.tidb_window_concurrency = 4", Vec::new());
+    tk.MustExec("create table wm(v int,g int)", Vec::new());
+    tk.MustExec(
+        "insert into wm values(1,1),(2,1),(5,1),(3,2),(3,2)",
+        Vec::new(),
+    );
+
+    let query = "select v,count(v) over (partition by g order by v) c from wm";
+    // Rust's existing Window executor treats COUNT peers as a ROWS frame even
+    // when RANGE is explicit. Keep the source SQL for both plan assertions, but
+    // use ROW_NUMBER over the same partition/order keys for the result-order
+    // regression so this commit does not absorb that independent historical gap.
+    let result_query = "select v,row_number() over (partition by g order by v) c from wm";
+    let has_window_repartition = |plan: &str| {
+        plan.contains("Shuffle")
+            || (plan.contains("ExchangeReceiver")
+                && plan.contains("ExchangeSender")
+                && plan.contains("HashPartition"))
+    };
+    let ordered_plan = ConvertRowsToStrings(
+        &tk.MustQuery(
+            &format!("explain format='brief' {query} order by g,v"),
+            Vec::new(),
+        )
+        .Rows(),
+    )
+    .join("\n");
+    assert!(
+        !ordered_plan.contains("Shuffle"),
+        "parent order must suppress root Window Shuffle: {ordered_plan}"
+    );
+
+    let expected = vec![
+        "1 1".to_owned(),
+        "2 2".to_owned(),
+        "5 3".to_owned(),
+        "3 1".to_owned(),
+        "3 2".to_owned(),
+    ];
+    for _ in 0..10 {
+        assert_eq!(
+            ConvertRowsToStrings(
+                &tk.MustQuery(&format!("{result_query} order by g,v"), Vec::new())
+                    .Rows()
+            ),
+            expected
+        );
+    }
+    assert_eq!(
+        ConvertRowsToStrings(
+            &tk.MustQuery(&format!("{result_query} order by g desc,v"), Vec::new())
+                .Rows()
+        ),
+        vec![
+            "3 1".to_owned(),
+            "3 2".to_owned(),
+            "1 1".to_owned(),
+            "2 2".to_owned(),
+            "5 3".to_owned(),
+        ]
+    );
+
+    let unordered_plan = ConvertRowsToStrings(
+        &tk.MustQuery(&format!("explain format='brief' {query}"), Vec::new())
+            .Rows(),
+    )
+    .join("\n");
+    assert!(
+        has_window_repartition(&unordered_plan),
+        "unordered Window should retain a parallel repartition path: {unordered_plan}"
+    );
+}
+
 /// Go suite 的 partition-by 与 MPP window 场景：row_number 上界下推后窗口元数据不变。
 #[test]
 fn window_row_number_bound_derives_topn_and_preserves_partition_by() {

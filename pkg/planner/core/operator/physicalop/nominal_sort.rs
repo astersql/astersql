@@ -164,10 +164,12 @@ impl NominalSort {
     /// 仅列排序时透传子任务；否则物化为 RootTask 上的真实排序计划。
     pub fn Attach2Task(&self, tasks: Vec<Box<dyn Task>>) -> Box<dyn Task> {
         if self.OnlyColumn {
-            return tasks
+            let mut task = tasks
                 .into_iter()
                 .next()
                 .expect("NominalSort requires one child task");
+            task.set_preserves_nominal_sort_order(true);
+            return task;
         }
         let children = tasks
             .iter()

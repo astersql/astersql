@@ -318,6 +318,13 @@ impl PhysicalProjection {
 
     /// 挂接任务：若可下推到 TableReader 则把投影塞进读侧，否则作为 Root 投影。
     pub fn Attach2Task(&self, tasks: Vec<Box<dyn Task>>) -> Box<dyn Task> {
+        let preserves_nominal_sort_order = tasks
+            .first()
+            .is_some_and(|task| task.preserves_nominal_sort_order());
+        let preserve_nominal_sort_order = |mut task: Box<dyn Task>| {
+            task.set_preserves_nominal_sort_order(preserves_nominal_sort_order);
+            task
+        };
         if self.get_child_req_props(0).TaskTp != property::RootTaskType
             && can_projection_push_to_store(self, kv::StoreType::TiKV)
             && let Some(task) = tasks.first()
@@ -341,7 +348,10 @@ impl PhysicalProjection {
                 reader
                     .PhysicalSchemaProducer
                     .SetSchema(self.schema().Clone());
-                return Box::new(crate::RootTask::New(Box::new(reader), None));
+                return preserve_nominal_sort_order(Box::new(crate::RootTask::New(
+                    Box::new(reader),
+                    None,
+                )));
             }
             if let Some(reader) = task
                 .plan()
@@ -360,7 +370,10 @@ impl PhysicalProjection {
                 reader
                     .PhysicalSchemaProducer
                     .SetSchema(self.schema().Clone());
-                return Box::new(crate::RootTask::New(Box::new(reader), None));
+                return preserve_nominal_sort_order(Box::new(crate::RootTask::New(
+                    Box::new(reader),
+                    None,
+                )));
             }
         }
         // 尝试把投影推入 TableReader，减少从存储拉回的列。
@@ -403,7 +416,10 @@ impl PhysicalProjection {
                 .PhysicalSchemaProducer
                 .SetSchema(self.schema().Clone());
             reader.set_output_names(self.output_names());
-            return Box::new(crate::RootTask::New(Box::new(reader), None));
+            return preserve_nominal_sort_order(Box::new(crate::RootTask::New(
+                Box::new(reader),
+                None,
+            )));
         }
         let children = tasks
             .iter()
@@ -420,7 +436,7 @@ impl PhysicalProjection {
                 .set_stats(child.stats_info().clone());
         }
         projection.set_children(children);
-        Box::new(crate::RootTask::New(Box::new(projection), None))
+        preserve_nominal_sort_order(Box::new(crate::RootTask::New(Box::new(projection), None)))
     }
 
     /// 代价模型 v1。

@@ -1011,6 +1011,30 @@ fn unique_key_and_delete_fixtures_are_typed_and_reach_real_planner_paths() {
     }
 }
 
+/// Go 211cdaee442: an eliminated NominalSort still requires its Window child
+/// order, so an outer ORDER BY must prevent the post-enumeration root Shuffle.
+#[test]
+fn test_window_nominal_sort_preserves_order_commit_211cdae() {
+    let has_shuffle = |sql: &str| {
+        let plan = optimize_query_without_post_with_window_concurrency_for_test(sql, 4)
+            .unwrap_or_else(|error| panic!("optimize {sql:?}: {error}"));
+        super::FlattenTypedPhysicalPlan(plan.as_ref())
+            .expect("flatten physical Window plan")
+            .iter()
+            .any(|op| op.Origin.as_any().is::<physicalop::PhysicalShuffle>())
+    };
+    let query = "select a,count(a) over(partition by b order by a) c from t";
+
+    assert!(
+        has_shuffle(query),
+        "an unordered parent should allow Window Shuffle"
+    );
+    assert!(
+        !has_shuffle(&format!("{query} order by b,a")),
+        "NominalSort child order must suppress Window Shuffle"
+    );
+}
+
 #[test]
 fn go_merge_187_mpp_cte_site_optimizer_retains_shuffle_evidence_fields() {
     let fixture = plan_fixture("TestWindowParallelFunction");

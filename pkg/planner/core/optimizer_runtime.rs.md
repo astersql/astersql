@@ -21,7 +21,8 @@
 - `inject_join_reorder_expression` 在 Join 重排的叶子侧物化非列等值键。只在引用的投影输出可安全内联时替换其列引用，并按规范哈希复用已有的确定性键。
 - `DoOptimize(ctx, sctx, flag, plan)`：公开根入口。当前 `_ctx` 未被主流程读取，真正状态来自 `sctx` 和逻辑计划；返回 `Result<(PhysicalPlan, f64), expression::Error>`。
 - `do_optimize_with_update_projection_policy`：`DoOptimize` 与 `DoOptimizeForUpdate` 的共同实现。更新语句或 `StmtCtx` 已登记逻辑列引用时，保留必要投影/列布局。
-- `physical_optimize_without_post`：安装 canonical task/cost routers，清空 canonical task cache，传播 TiFlash 可用性，以空根属性调用 `FindBestTask`，克隆候选、保留 plan ID、解析索引并计算代价。
+- `physical_optimize_without_post`：安装 canonical task/cost routers，清空 canonical task cache，传播 TiFlash 可用性，以空根属性调用 `FindBestTask`，克隆候选、保留 plan ID、解析索引并计算代价；同时返回已选 Task 的 `preserves_nominal_sort_order` 标记，供延后执行的 Window Shuffle 判断。
+- `PhysicalOptimizeForTestWithWindowConcurrency` / `optimize_by_shuffle_for_window`：测试入口按窗口并发注入 `PhysicalShuffle`。当已消除的 `NominalSort` 仍要求孩子顺序时，以非空属性启动遍历，并让该状态穿过保序 Projection 继续向下传播；无标记路径仍允许无序 Window 并行化。
 - `LogicalOptimizeForMpp`、`PhysicalOptimizeForMpp`：面向独立 MPP producer/CTE seed 的逻辑和物理入口。后者要求 `MppTaskType`、允许 enforcer、检查 invalid task，并压缩或提升 producer 局部结构。
 - `ShouldSkipReuseChunkForPhysicalPlan`：对真实物理 reader/point-get 使用 schema 与统计判断；`ShouldSkipReuseChunkForPointGet` 是只持有已解析字段类型时的紧凑桥接。
 - `with_transient_plan_ids`：用 RAII `Drop` 恢复 plan-ID checkpoint，保证试探性建计划即使提前返回也不永久消耗编号。
@@ -35,7 +36,7 @@
 1. `planbuilder_runtime.rs` 或 `expression_rewriter.rs` 构造 `LogicalPlanRef` 并调用 crate 根再导出的 `DoOptimize`。
 2. `do_optimize_with_update_projection_policy` 先捕获 Plan Replayer 所需的表统计，并判定更新/锁计划是否必须保持输出 schema。
 3. `logical_optimize_in_place` 依据 `flag & rule_flag` 依次运行 `LOGICAL_RULES`。例如列裁剪同时清除失效 Apply/空投影，谓词下推保留根残余谓词，聚合下推先做唯一键消除，Join 重排前提升相关谓词。
-4. 若开启 TopN 下推，根部 `Limit + Sort` 可由 `rewrite_root_limit_sort_to_topn` 改写；随后 `physical_optimize_without_post` 通过 `FindBestTask` 选择候选并取得初始代价。
+4. 若开启 TopN 下推，根部 `Limit + Sort` 可由 `rewrite_root_limit_sort_to_topn` 改写；随后 `physical_optimize_without_post` 通过 `FindBestTask` 选择候选并取得初始代价及被消除 `NominalSort` 的顺序标记。常规入口忽略该额外标记，带窗口并发的测试入口将它交给现有 Shuffle 后处理。
 5. 物理树依次经过选择性 TiFlash 等值条件物化、残余 scan filter 保留、常量 Sort 消除、聚合投影注入、TiFlash `count(*)` 改写、广播 Join exchange 规范化、MPP reader 展平/边界折叠、窗口 exchange 保证和根 sender 修复。
 6. 根据 update/select-lock 等约束消除冗余投影；必要时恢复 MPP partial aggregate 输入投影、limited index lookup 内外投影或更新 range selection。
 7. 运行 fine-grained shuffle，校准多种 Join/MPP/标量子查询 plan ID，填充 index join inner plan，调用 `resolve_indices`，最后按默认根属性重新计算 cost model v1 代价并返回。
@@ -90,6 +91,8 @@ MPP CTE 路径先由 `LogicalOptimizeForMpp` 复用同一逻辑规则流水线�
 ## 与 Go 版本的对应关系
 
 Rust `DoOptimize` 将 Volcano 主链和多项 `postOptimize` 行为集中在本文件；Go 还包含 Cascades 分支和 `adjustOptimizationFlags` 等外围逻辑，因此不能假定两个单文件逐行同构。规则数组的次序与 flag 映射明确要求对齐 Go `optRuleList`/`optRuleFlags`，Rust 测试会观测实际执行次序。
+
+Go 提交 `211cdaee442` 在 `enumeratePhysicalPlans4TaskHelper` 仍持有当前物理候选时直接识别 `NominalSort` 并跳过 `optimizeByShuffle`。Rust 的 Window Shuffle 测试入口在 Task 选择完成、NominalSort 已透传后才遍历物理树，所以通过 Task 标记保存同一判定；这只是架构所需的局部接线，不把缺失的旧版 shuffle 枚举子系统扩入本提交。
 
 Rust 额外提供只接收 `FieldType` 的 point-get 桥接入口；真实物理计划入口则与 Go 一样利用 reader、行数和直方图信息。
 

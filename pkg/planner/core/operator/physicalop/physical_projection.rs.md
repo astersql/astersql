@@ -26,7 +26,7 @@
 - `ExtractCorrelatedCols`：遍历每个表达式并汇总其相关列；本方法不去重。
 - `ExplainInfo` / `ExplainNormalizedInfo`：前者按日志脱敏和共享 `StmtCtx` 的 Explain 格式输出表达式，必要时追加 TiFlash 细粒度 shuffle 流数；后者根据全局 `IgnoreInlistPlanDigest` 选择是否忽略 IN 列表内容后排序归一化。
 - `ResolveIndices`：先解析 `PhysicalSchemaProducer`，再以第一个孩子 schema 解析每个投影表达式；缺少孩子时成功返回。
-- `Attach2Task`：根据孩子属性和 Reader 类型选择存储侧投影或 Root 投影，所有成功路径都构造新的计划对象而不原地改写输入 Reader。
+- `Attach2Task`：根据孩子属性和 Reader 类型选择存储侧投影或 Root 投影，所有成功路径都构造新的计划对象而不原地改写输入 Reader；Projection 保序，因此新任务会继承孩子的 `preserves_nominal_sort_order` 标记。
 - `GetPlanCostVer1` / `GetPlanCostVer2`：本地入口委托 `BasePhysicalPlan`；经 `lib.rs` 的 `PhysicalPlan` trait 调用时，会优先走 planner core 安装的全局成本路由器。
 - `ToPB`：仅接受 TiKV/TiFlash，编码表达式、递归编码唯一孩子并设置 `TypeProjection` 与 executor ID。
 - `MemoryUsage`：估算 schema producer、每个表达式及两个 bool 的内存，不是分配器级精确统计。
@@ -47,7 +47,7 @@
 
 旧 Cascades 路径在 `pkg/planner/cascades/old/implementation_rules.rs::ImplProjection`：它同样调用 `TryToGetChildProp`，然后构造并初始化 `PhysicalProjection`，但该规则本身只生成对应给定属性的实现，不复刻本文传统入口的整套额外 MPP/cop 枚举。
 
-候选被选中后，`Attach2Task` 先尝试三种 Reader 内嵌路径：cop 属性且有收益时嵌入 `PhysicalIndexReader` 的 index plan；嵌入 `PhysicalIndexLookUpReader` 的 table plan；或依据 `PhysicalTableReader::StoreType` 嵌入 table plan。每条路径都会克隆投影、被包裹的内部计划和 Reader，更新 Reader schema；TableReader 路径还复制输出名。不能下推时，函数克隆全部孩子计划，把第一孩子统计复制给投影，安装孩子后返回以投影为根的新 `RootTask`。
+候选被选中后，`Attach2Task` 先读取第一孩子的 `preserves_nominal_sort_order`。随后尝试三种 Reader 内嵌路径：cop 属性且有收益时嵌入 `PhysicalIndexReader` 的 index plan；嵌入 `PhysicalIndexLookUpReader` 的 table plan；或依据 `PhysicalTableReader::StoreType` 嵌入 table plan。每条路径都会克隆投影、被包裹的内部计划和 Reader，更新 Reader schema；TableReader 路径还复制输出名。不能下推时，函数克隆全部孩子计划，把第一孩子统计复制给投影，安装孩子后返回以投影为根的新 `RootTask`。所有返回路径把先前读取的顺序标记写回新任务，避免 Projection 这一保序层丢失 NominalSort 的要求。
 
 `ToPB` 是存储侧终点：检查 store，要求 PB client，调用 `ProjectionExpressionsToPBList`，递归编码第一个孩子，然后组装带 explain ID 的 `tipb::Executor`。
 

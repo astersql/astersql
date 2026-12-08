@@ -13,9 +13,9 @@
 
 ## 主要符号
 
-- `RootTask { plan, source, warnings, RootTaskConds, RootTaskSelectivity, FromDataSource, mpp_partition_type, mpp_hash_cols }`：`plan` 必须存在；构造函数 `New` 将选择率设为 `1.0`、分区类型设为 `property::AnyType`，`NewWithMpp` 再覆盖分区类型和 Hash 列。
+- `RootTask { plan, source, warnings, RootTaskConds, RootTaskSelectivity, FromDataSource, mpp_partition_type, mpp_hash_cols, preserves_nominal_sort_order }`：`plan` 必须存在；构造函数 `New` 将选择率设为 `1.0`、分区类型设为 `property::AnyType`，并把名义排序标记初始化为 `false`；`NewWithMpp` 再覆盖分区类型和 Hash 列。
 - `RootTask::{GetPlan, GetPlanMut, SetPlan}`：分别提供只读、可变访问和整体替换。计划字段保持私有，外部应经这些入口或 `Task::{plan, plan_mut}` 访问。
-- `impl Task for RootTask`：行数来自 `plan.stats_count()`；`copy` 深克隆计划、递归复制 `source` 并克隆条件/警告/分区列；`convert_to_root_task` 返回副本；`invalid` 将来源任务的失效状态向上透传；MPP getter 返回值克隆 Hash 列，setter 原子式替换这组元数据。
+- `impl Task for RootTask`：行数来自 `plan.stats_count()`；`copy` 深克隆计划、递归复制 `source` 并克隆条件/警告/分区列及名义排序标记；`convert_to_root_task` 返回副本；`invalid` 将来源任务的失效状态向上透传；MPP getter 返回值克隆 Hash 列，setter 原子式替换这组元数据。`preserves_nominal_sort_order` getter/setter 保存仅列 `NominalSort` 透传后的顺序要求，使 canonical task cache 的复制不丢失提交 `211cdaee442` 的判定依据。
 - `CopTask { TablePlan, IndexPlan, RootTaskConds, IndexPlanFinished }`：当前是 Go `CopTask` 的聚焦子集；`Default` 表示两侧计划为空、无 Root 条件、索引侧未结束。
 - `CopTask::HandleRootTaskConds(&self, &mut RootTask, Option<f64>)`：把 Cop 侧残余条件转换为 Root 选择算子。
 - `CopTask::FinishIndexPlan(&mut self)`：幂等地结束索引侧，并在双侧计划均存在时把索引统计复制到表侧，同时保留表侧 `StatsVersion`。
@@ -32,7 +32,7 @@
 
 ## 数据与状态
 
-`RootTask` 拥有 `Box<dyn PhysicalPlan>`，因此不存在 Go 中空 `p` 的正常构造状态。`source: Option<Box<dyn Task>>` 记录它从何种任务提升而来，并决定 `invalid()` 是否透传失效；它不是执行期父指针。`warnings` 与 `RootTaskConds` 都随 `copy` 独立克隆，防止候选任务之间共享可变容器。MPP Hash 列在读写边界也按值克隆。
+`RootTask` 拥有 `Box<dyn PhysicalPlan>`，因此不存在 Go 中空 `p` 的正常构造状态。`source: Option<Box<dyn Task>>` 记录它从何种任务提升而来，并决定 `invalid()` 是否透传失效；它不是执行期父指针。`warnings` 与 `RootTaskConds` 都随 `copy` 独立克隆，防止候选任务之间共享可变容器。MPP Hash 列在读写边界也按值克隆。`preserves_nominal_sort_order` 默认关闭，只由已消除的仅列 `NominalSort` 及保序 Projection 向上传递。
 
 `RootTask::memory_usage` 当前只累计计划及 Root 条件表达式的内存估算，没有计入 `source`、`warnings`、MPP Hash 列和结构体自身开销；调用者不应把它理解为完整堆占用。`CopTask` 不实现 `Task`，其状态只服务于本文件的收尾方法。`IndexPlanFinished` 是单向幂等标志；一旦置为 `true`，后续调用不会重新同步统计。
 

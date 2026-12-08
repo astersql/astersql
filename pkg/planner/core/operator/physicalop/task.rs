@@ -43,6 +43,8 @@ pub struct RootTask {
     mpp_partition_type: MPPPartitionType,
     /// 当前 MPP fragment 对父 Join 可见的 Hash 列。
     mpp_hash_cols: Vec<MPPPartitionColumn>,
+    /// 仅列 NominalSort 已被消除，但其孩子顺序仍需保留。
+    preserves_nominal_sort_order: bool,
 }
 
 impl RootTask {
@@ -57,6 +59,7 @@ impl RootTask {
             FromDataSource: false,
             mpp_partition_type: property::AnyType,
             mpp_hash_cols: Vec::new(),
+            preserves_nominal_sort_order: false,
         }
     }
 
@@ -110,6 +113,7 @@ impl Task for RootTask {
                 .iter()
                 .map(MPPPartitionColumn::Clone)
                 .collect(),
+            preserves_nominal_sort_order: self.preserves_nominal_sort_order,
         })
     }
     fn plan(&self) -> &dyn PhysicalPlan {
@@ -151,6 +155,12 @@ impl Task for RootTask {
     ) {
         self.mpp_partition_type = partition_type;
         self.mpp_hash_cols = hash_cols;
+    }
+    fn preserves_nominal_sort_order(&self) -> bool {
+        self.preserves_nominal_sort_order
+    }
+    fn set_preserves_nominal_sort_order(&mut self, preserved: bool) {
+        self.preserves_nominal_sort_order = preserved;
     }
 }
 

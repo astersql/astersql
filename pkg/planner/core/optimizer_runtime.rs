@@ -8350,7 +8350,7 @@ fn do_optimize_with_update_projection_policy(
         None
     };
 
-    let (physical, _) = if let Some(rewritten) = rewritten.as_deref_mut() {
+    let (physical, _, _) = if let Some(rewritten) = rewritten.as_deref_mut() {
         physical_optimize_without_post(rewritten)?
     } else {
         physical_optimize_without_post(plan.as_mut())?
@@ -9495,7 +9495,7 @@ mod optimizer_runtime_projection_test;
 
 fn physical_optimize_without_post(
     plan: &mut dyn logicalop::LogicalPlan,
-) -> Result<(Box<dyn base::PhysicalPlan>, f64), expression::Error> {
+) -> Result<(Box<dyn base::PhysicalPlan>, f64, bool), expression::Error> {
     // Logical build resets the statement allocator. Physical candidates keep
     // using that allocator; resetting here would restart IDs mid-statement.
     // The physical crate owns the recursion and operator dispatch, while core
@@ -9514,6 +9514,7 @@ fn physical_optimize_without_post(
             "Can't find a proper physical plan for this query",
         ));
     }
+    let preserves_nominal_sort_order = task.preserves_nominal_sort_order();
 
     fn preserve_plan_ids(
         source: &dyn base::PhysicalPlan,
@@ -9539,13 +9540,14 @@ fn physical_optimize_without_post(
     physical.resolve_indices()?;
     let cost =
         physical.get_plan_cost_ver1(property.TaskTp, &costusage::new_default_plan_cost_option())?;
-    Ok((physical, cost))
+    Ok((physical, cost, preserves_nominal_sort_order))
 }
 
 pub(crate) fn PhysicalOptimizeForTest(
     plan: &mut logicalop::LogicalPlanRef,
 ) -> Result<(Box<dyn base::PhysicalPlan>, f64), expression::Error> {
-    physical_optimize_without_post(plan.as_mut())
+    let (physical, cost, _) = physical_optimize_without_post(plan.as_mut())?;
+    Ok((physical, cost))
 }
 
 /// Optimize an already logically optimized fragment as an MPP producer.
@@ -9848,8 +9850,13 @@ pub(crate) fn PhysicalOptimizeForTestWithWindowConcurrency(
     plan: &mut logicalop::LogicalPlanRef,
     window_concurrency: usize,
 ) -> Result<(Box<dyn base::PhysicalPlan>, f64), expression::Error> {
-    let (physical, _) = physical_optimize_without_post(plan.as_mut())?;
-    let physical = optimize_by_shuffle_for_window(physical, window_concurrency, true)?;
+    let (physical, _, preserves_nominal_sort_order) =
+        physical_optimize_without_post(plan.as_mut())?;
+    let physical = optimize_by_shuffle_for_window(
+        physical,
+        window_concurrency,
+        !preserves_nominal_sort_order,
+    )?;
     fn needs_window_projection_normalization(plan: &dyn base::PhysicalPlan) -> bool {
         fn reaches_window(mut plan: &dyn base::PhysicalPlan) -> bool {
             loop {
@@ -9937,7 +9944,7 @@ fn optimize_by_shuffle_for_window(
             optimize_by_shuffle_for_window(
                 child,
                 window_concurrency,
-                !plan.as_any().is::<physicalop::PhysicalSort>(),
+                property_is_empty && !plan.as_any().is::<physicalop::PhysicalSort>(),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;

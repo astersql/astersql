@@ -65,6 +65,14 @@ pub trait Task {
     }
     /// 可变访问当前任务承载的物理计划。
     fn plan_mut(&mut self) -> &mut dyn crate::PhysicalPlan;
+
+    /// 当前任务是否由仅列 NominalSort 透传，因而仍需保留孩子顺序。
+    fn preserves_nominal_sort_order(&self) -> bool {
+        false
+    }
+
+    /// 记录仅列 NominalSort 已透传、孩子顺序仍属于父属性要求。
+    fn set_preserves_nominal_sort_order(&mut self, _preserved: bool) {}
 }
 
 /// 对应 Go 的包级 `InvalidTask`。它由 core 包的空 RootTask 初始化为公共无效单例；

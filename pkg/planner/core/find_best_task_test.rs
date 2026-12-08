@@ -25,9 +25,10 @@ use logicalop_dependency::{
 };
 
 use crate::find_best_task::{
-    AccessPath, DataSource, Datum, IndexInfo, LogicalPlan, PhysicalProperty, Range, SortItem,
-    candidatePath, compareCandidates, compareEqOrIn, convertToIndexMergeScan, convertToPointGet,
-    findBestTask, getTaskPlanCost, isCandidatesPseudo, mockLogicalPlan4Test, skylinePruning,
+    AccessPath, DataSource, Datum, IndexInfo, LogicalPlan, PhysicalProperty, PlanAlternative,
+    Range, SortItem, candidatePath, compareCandidates, compareEqOrIn, convertToIndexMergeScan,
+    convertToPointGet, enumeratePhysicalPlans4TaskHelper, findBestTask, getTaskPlanCost,
+    isCandidatesPseudo, mockLogicalPlan4Test, skylinePruning,
 };
 use crate::task::{
     Expression, PlanKind, PlanNode, StatsInfo, StoreType, Task, TaskType,
@@ -390,6 +391,67 @@ fn inapplicable_hint_warns_and_falls_back_to_matching_plan() {
             PlanKind::Other("mockPhysicalPlan1".to_owned())
         );
     }
+}
+
+/// Go 211cdaee442: NominalSort is eliminated after asking its child for order,
+/// so the enumerator must keep the Window child as-is instead of replacing it
+/// with a shuffle-optimized task under an empty parent property.
+#[test]
+fn test_enumerate_physical_plans4_task_helper_commit_211cdae() {
+    let data_source = LogicalPlan {
+        data_source: Some(DataSource {
+            paths: vec![AccessPath {
+                count_after_access: 5.0,
+                ..AccessPath::default()
+            }],
+            stats: StatsInfo {
+                row_count: 5.0,
+                ..StatsInfo::default()
+            },
+            ..DataSource::default()
+        }),
+        ..LogicalPlan::default()
+    };
+    let window = LogicalPlan {
+        children: vec![data_source],
+        alternatives: vec![vec![PlanAlternative {
+            plan: PlanNode::new(PlanKind::Window),
+            child_properties: vec![PhysicalProperty::default()],
+            hint: false,
+            preferred: false,
+        }]],
+        ..LogicalPlan::default()
+    };
+    let logical = LogicalPlan {
+        children: vec![window],
+        ..LogicalPlan::default()
+    };
+    let nominal_sort = PlanAlternative {
+        plan: PlanNode::new(PlanKind::NominalSort),
+        child_properties: vec![PhysicalProperty {
+            sort_items: vec![SortItem {
+                column: 0,
+                desc: false,
+            }],
+            ..PhysicalProperty::default()
+        }],
+        hint: false,
+        preferred: false,
+    };
+
+    let (task, hinted) = enumeratePhysicalPlans4TaskHelper(
+        &logical,
+        &[nominal_sort],
+        &PhysicalProperty::default(),
+        false,
+        1,
+    );
+
+    assert!(!hinted);
+    let plan = root_plan(&task);
+    assert_eq!(plan.kind, PlanKind::Window);
+    assert_eq!(plan.children.len(), 1);
+    assert_eq!(plan.children[0].kind, PlanKind::TableScan);
 }
 
 /// 不同 MPP 分区要求不能命中同一个 FindBestTask 缓存项。

@@ -3,11 +3,31 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use base::{PhysicalPlan, Plan};
+use base::{PhysicalPlan, Plan, Task as _};
 
-use crate::{PhysicalProjection, PhysicalTableScan};
+use crate::{PhysicalProjection, PhysicalTableDual, PhysicalTableScan};
 
 static IGNORE_INLIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn projection_preserves_nominal_sort_order_marker() {
+    let context: base::ContextRef = Arc::new(TestPlanContext::new());
+    let mut child: Box<dyn base::Task> = Box::new(crate::RootTask::New(
+        Box::new(PhysicalTableDual::New(context.clone(), 1)),
+        None,
+    ));
+    child.set_preserves_nominal_sort_order(true);
+    let projection = PhysicalProjection::New(context.clone()).Init(
+        context,
+        property::StatsInfo::default(),
+        0,
+        vec![Box::new(property::PhysicalProperty::default())],
+    );
+
+    let task = projection.Attach2Task(vec![child]);
+
+    assert!(task.preserves_nominal_sort_order());
+}
 
 struct PushDownClient;
 
