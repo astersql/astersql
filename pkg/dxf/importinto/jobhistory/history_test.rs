@@ -35,7 +35,7 @@ fn history_aggregates_task_and_subtask_rows_via_canonical_store() {
     ])]);
     manager.push_result(vec![
         Row::new(vec![
-            Value::Int(proto::ImportStepEncodeAndSort),
+            Value::Int(proto::ImportStepQuery),
             Value::String("data".to_string()),
             Value::Int(1_073_741_824),
             Value::Int(100),

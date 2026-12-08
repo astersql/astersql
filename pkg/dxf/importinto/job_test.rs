@@ -256,6 +256,21 @@ fn byte_sizes_follow_go_docker_units_format() {
 }
 
 #[test]
+fn query_progress_is_not_available() {
+    let info = RuntimeInfo {
+        Step: proto::ImportStepQuery,
+        Processed: 10,
+        Total: 100,
+        Speed: 5,
+        ..Default::default()
+    };
+    assert_eq!(info.Percent(), "N/A");
+    assert_eq!(info.TotalSize(), "N/A");
+    assert_eq!(info.ProcessedSize(), "N/A");
+    assert_eq!(info.SpeedStr(), "N/A");
+}
+
+#[test]
 fn exported_time_formatter_preserves_go_negative_duration() {
     assert_eq!(FormatSecondAsTime(-1), "00:00:-1");
 }
@@ -511,6 +526,16 @@ fn starter_global_sort_uses_synchronous_prepare() {
     assert!(crate::job::ShouldUseAsyncPrepare(&global_sort_plan));
     astersql_config_deploymode::Set(astersql_config_deploymode::PremiumReserved).unwrap();
     assert!(crate::job::ShouldUseAsyncPrepare(&global_sort_plan));
+    global_sort_plan.QuerySource = Some(Arc::new(importer::QuerySource {
+        ReadTS: 1,
+        SchemaVersion: 1,
+        EncodeTimestamp: 1,
+        Tables: Vec::new(),
+        SessionStates: Default::default(),
+        InMViewMaintenance: true,
+    }));
+    assert!(!crate::job::ShouldUseAsyncPrepare(&global_sort_plan));
+    global_sort_plan.QuerySource = None;
     astersql_config_deploymode::Set(astersql_config_deploymode::Starter).unwrap();
     assert!(!crate::job::ShouldUseAsyncPrepare(&global_sort_plan));
 

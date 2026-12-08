@@ -1,5 +1,9 @@
 # `pkg/executor/builder.rs`
 
+## d05c6d9de10 增量
+
+`buildImportInto` 根据计划的 `runs_query_on_worker` 判定是否构造本地 SELECT 子执行器：Classic 保留本地管线，NextGen 查询只捕获来源并交由 DXF worker 执行。
+
 ## 文件定位
 
 这里没有具体表写入实现，也没有新增显式的 `updateForUpdateTS` 调用；事务准备由具体适配负责。

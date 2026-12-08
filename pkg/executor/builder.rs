@@ -1527,6 +1527,10 @@ pub trait ImportIntoPlanData: PlanData {
     fn target_table_id(&self) -> i64;
     /// selectplan。
     fn select_plan(&self) -> Option<Plan<'_>>;
+    /// NextGen 全局排序查询由 DXF worker 构建 SELECT executor。
+    fn runs_query_on_worker(&self) -> bool {
+        false
+    }
 }
 
 /// LOAD DATA计划的构建数据接口。
@@ -3422,7 +3426,7 @@ impl executorBuilder {
             return None;
         }
 
-        let child = match plan.select_plan() {
+        let child = match plan.select_plan().filter(|_| !plan.runs_query_on_worker()) {
             Some(select_plan) => {
                 let child = self.build(Some(select_plan));
                 if self.err.is_some() {

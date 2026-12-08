@@ -115,6 +115,7 @@ mod foreign_key_test;
 pub mod grant;
 /// IMPORT INTO 批量导入。
 pub mod import_into;
+pub mod import_into_query;
 /// IMPORT INTO 作业存储与分布式任务取消。
 pub mod import_into_storage;
 /// Index Merge 多索引合并读取。
@@ -567,6 +568,9 @@ mod delete_test;
 #[cfg(test)]
 #[path = "distribute_table_test.rs"]
 mod distribute_table_test;
+#[cfg(test)]
+#[path = "import_into_query_test.rs"]
+mod import_into_query_test;
 #[cfg(test)]
 #[path = "import_into_test.rs"]
 mod import_into_test;

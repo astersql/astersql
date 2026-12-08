@@ -139,6 +139,35 @@ pub fn NewConfiguredEncodeSortFactory(
     index_block: usize,
     summaries: Arc<GlobalWriterSummaries>,
 ) -> EncodeSortWorkerFactory {
+    NewConfiguredEncodeSortFactoryWithQueryReceiver(
+        runtime,
+        pool_context,
+        meta,
+        task_id,
+        subtask_id,
+        data_memory,
+        index_memory,
+        data_block,
+        index_block,
+        summaries,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn NewConfiguredEncodeSortFactoryWithQueryReceiver(
+    runtime: Arc<ConfiguredEncodeSortRuntime>,
+    pool_context: PoolContext,
+    meta: crate::proto::TaskMeta,
+    task_id: i64,
+    subtask_id: i64,
+    data_memory: u64,
+    index_memory: u64,
+    data_block: usize,
+    index_block: usize,
+    summaries: Arc<GlobalWriterSummaries>,
+    query_receiver: Option<importer::SharedQueryChunkReceiver>,
+) -> EncodeSortWorkerFactory {
     let meta = Arc::new(Mutex::new(meta));
     Arc::new(move || {
         let worker_context = Context::with_cancel_check(Arc::new({
@@ -177,11 +206,14 @@ pub fn NewConfiguredEncodeSortFactory(
         )?;
         controller.InitDataStore(&astersql_objstore_storeapi::Context::default())?;
         let worker_id = uuid::Uuid::new_v4().to_string();
-        let table_importer = importer::NewTableImporter(
+        let mut table_importer = importer::NewTableImporter(
             controller,
             format!("{task_id}-{subtask_id}-{worker_id}"),
             runtime.importer_service(),
         )?;
+        if let Some(receiver) = &query_receiver {
+            table_importer.SetSelectedChunkReceiver(receiver.clone());
+        }
         let keyspace = table_importer.GetKeySpace();
         let indices = meta
             .Plan
@@ -421,9 +453,43 @@ pub fn RunEncodeSortChunks(
     data_block: usize,
     index_block: usize,
 ) -> Result<(), errors::SharedError> {
+    RunEncodeSortChunksWithSource(
+        context,
+        task_meta,
+        step_meta.Chunks.clone(),
+        None,
+        step_meta,
+        runtime,
+        task_id,
+        subtask_id,
+        concurrency,
+        data_memory,
+        index_memory,
+        data_block,
+        index_block,
+    )
+}
+
+/// 使用显式源 chunk 驱动编码；查询导入以并发数构造虚拟 chunk，并共享查询结果接收端。
+#[allow(clippy::too_many_arguments)]
+pub fn RunEncodeSortChunksWithSource(
+    context: PoolContext,
+    task_meta: crate::proto::TaskMeta,
+    chunks: Vec<importer::Chunk>,
+    query_receiver: Option<importer::SharedQueryChunkReceiver>,
+    step_meta: &mut crate::proto::ImportStepMeta,
+    runtime: Arc<ConfiguredEncodeSortRuntime>,
+    task_id: i64,
+    subtask_id: i64,
+    concurrency: usize,
+    data_memory: u64,
+    index_memory: u64,
+    data_block: usize,
+    index_block: usize,
+) -> Result<(), errors::SharedError> {
     let summaries = Arc::new(GlobalWriterSummaries::default());
     let factory = runtime.WorkerFactory.clone().unwrap_or_else(|| {
-        NewConfiguredEncodeSortFactory(
+        NewConfiguredEncodeSortFactoryWithQueryReceiver(
             runtime,
             context.clone(),
             task_meta.clone(),
@@ -434,6 +500,7 @@ pub fn RunEncodeSortChunks(
             data_block,
             index_block,
             summaries.clone(),
+            query_receiver,
         )
     });
     let mut operator = newEncodeAndSortOperator(
@@ -451,7 +518,7 @@ pub fn RunEncodeSortChunks(
         return Err(errors::New(error.to_string()));
     }
     let mut send_error = None;
-    for chunk in &step_meta.Chunks {
+    for chunk in &chunks {
         if !source.Channel().send(EncodeSortTask {
             Plan: task_meta.Plan.clone(),
             Chunk: chunk.clone(),

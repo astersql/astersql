@@ -300,6 +300,13 @@ impl LogicalPlan {
             dxfproto::ImportStepImport | dxfproto::ImportStepEncodeAndSort => {
                 generateImportSpecs(&plan_ctx, self)?
             }
+            dxfproto::ImportStepQuery => vec![Box::new(ImportSpec {
+                ImportStepMeta: ImportStepMeta {
+                    ID: 1,
+                    ..Default::default()
+                },
+                Plan: self.Plan.clone(),
+            })],
             dxfproto::ImportStepMergeSort => generateMergeSortSpecs(&plan_ctx, self)?,
             dxfproto::ImportStepWriteAndIngest => generateWriteIngestSpecs(&plan_ctx, self)?,
             dxfproto::ImportStepCollectConflicts => generateCollectConflictsSpecs(&plan_ctx, self)?,
@@ -314,6 +321,7 @@ impl LogicalPlan {
                     .as_ref()
                     .map(|table| table.Name.L.clone())
                     .unwrap_or_default(),
+                EncodeStep: crate::scheduler::getStepOfEncode(&self.Plan),
             })],
             _ => Vec::new(),
         };
@@ -397,20 +405,17 @@ impl_meta_spec!(WriteIngestSpec, WriteIngestStepMeta);
 impl_meta_spec!(CollectConflictsSpec, CollectConflictsStepMeta);
 impl_meta_spec!(ConflictResolutionSpec, ConflictResolutionStepMeta);
 
-/// 后处理步骤规格：聚合前序 checksum、删除行 checksum 与 MaxIDs。
+/// 后处理步骤规格：聚合源步骤 checksum、删除行 checksum 与 MaxIDs。
 pub struct PostProcessSpec {
     pub Schema: String,
     pub Table: String,
+    pub EncodeStep: dxfproto::Step,
 }
 
 impl PipelineSpec for PostProcessSpec {
     fn ToSubtaskMeta(&self, plan_ctx: &PlanCtx) -> Result<Vec<u8>, errors::SharedError> {
-        let encode_step = if plan_ctx.GlobalSort {
-            dxfproto::ImportStepEncodeAndSort
-        } else {
-            dxfproto::ImportStepImport
-        };
-        let import_metas = if let Some(bytes) = plan_ctx.PreviousSubtaskMetas.get(&encode_step) {
+        let import_metas = if let Some(bytes) = plan_ctx.PreviousSubtaskMetas.get(&self.EncodeStep)
+        {
             bytes
                 .iter()
                 .map(|bytes| ImportStepMeta::Unmarshal(bytes))
@@ -641,7 +646,7 @@ fn previous_import_metas(
 ) -> Result<Vec<ImportStepMeta>, errors::SharedError> {
     if let Some(bytes) = ctx
         .PreviousSubtaskMetas
-        .get(&dxfproto::ImportStepEncodeAndSort)
+        .get(&crate::scheduler::getStepOfEncode(&plan.Plan))
     {
         bytes
             .iter()
@@ -1058,7 +1063,7 @@ pub fn collectConflictInfos(
     let mut result = KVGroupConflictInfos::default();
     let import_metas = if let Some(bytes) = plan_ctx
         .PreviousSubtaskMetas
-        .get(&dxfproto::ImportStepEncodeAndSort)
+        .get(&crate::scheduler::getStepOfEncode(&plan.Plan))
     {
         bytes
             .iter()

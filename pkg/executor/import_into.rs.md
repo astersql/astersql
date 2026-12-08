@@ -1,5 +1,9 @@
 # `pkg/executor/import_into.rs`
 
+## d05c6d9de10 增量
+
+NextGen 查询来源在提交前捕获 `QuerySource` 并跳过文件初始化和本地 SELECT 管线，提交 DXF 作业后用 query 专用结果回填；Classic 查询仍走既有同步本地导入。文件路径判定只对文件来源执行。
+
 ## 文件定位
 
 `ImportIntoExec::Next` 实现文件导入的总编排：建立导入计划、校验赋值、建立控制器、选择同步或异步准备、用隔离会话做前置检查、初始化 TiKV 配置、提交任务、按 detached 状态决定是否等待，最后回填作业信息。

@@ -1,5 +1,9 @@
 # `pkg/executor/importer/query_source.rs`
 
+## d05c6d9de10 增量
+
+`QuerySource` 使用 `EncodeTimestamp`（反序列化兼容旧 `Timestamp` 名称）并持久化 `InMViewMaintenance`；worker 用这两个字段恢复语句时间语义和物化视图维护上下文。
+
 ## 文件定位
 
 IMPORT FROM SELECT 的可序列化捕获模型和 worker 恢复、MVCC 最小 schema 重建，来源 964af3fa4679579548ffdfee4fb995cf1fcf037b。

@@ -48,6 +48,40 @@ fn port_964af3fa46_capture_restore_session_states() {
     submit.execute("rollback").unwrap();
 }
 
+#[test]
+fn test_import_query_worker_executes_captured_snapshot() {
+    let (domain, submit) = port_964af3fa46_setup();
+    submit
+        .execute("insert into query_src values (1),(2),(3)")
+        .unwrap();
+    submit.SetInMViewMaintenance(true);
+    let statement = "import into unused_target from select i from query_src order by i";
+    let source = Arc::new(submit.CaptureImportQuerySource(statement).unwrap());
+    assert!(source.InMViewMaintenance);
+
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let output = astersql_dxf_importinto::QueryChunkSender::New(
+        sender,
+        astersql_resourcemanager_pool_workerpool::Context::background(),
+    );
+    let runner = super::import_query::ImportQueryWorkerRunner::new(domain);
+    astersql_dxf_importinto::ImportQueryRunner::RunImportQuery(
+        &runner,
+        astersql_dxf_framework_taskexecutor_execute::Context::default(),
+        source,
+        statement,
+        1 << 20,
+        output,
+    )
+    .unwrap();
+    let chunks = receiver.into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        chunks.iter().map(|chunk| chunk.rows.len()).sum::<usize>(),
+        3
+    );
+    assert_eq!(chunks[0].row_id_offset, 0);
+}
+
 fn port_964af3fa46_setup() -> (std::sync::Arc<Domain>, crate::runtime::ConcreteSession) {
     let (domain, session) = crate::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
     for sql in [

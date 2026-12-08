@@ -856,7 +856,9 @@ pub fn nextImportSubtasksBatch(
         })
     };
     match next_step {
-        framework_proto::ImportStepImport | framework_proto::ImportStepEncodeAndSort => {
+        framework_proto::ImportStepImport
+        | framework_proto::ImportStepEncodeAndSort
+        | framework_proto::ImportStepQuery => {
             scheduler
                 .metrics
                 .bytes_counter
@@ -886,15 +888,15 @@ pub fn nextImportSubtasksBatch(
                     .inc();
             }
         }
-        framework_proto::ImportStepMergeSort => fetch(framework_proto::ImportStepEncodeAndSort)?,
+        framework_proto::ImportStepMergeSort => fetch(scheduler.sourceStep)?,
         framework_proto::ImportStepWriteAndIngest => {
-            fetch(framework_proto::ImportStepEncodeAndSort)?;
+            fetch(scheduler.sourceStep)?;
             fetch(framework_proto::ImportStepMergeSort)?;
             advance(importer::JobStepImporting)?;
         }
         framework_proto::ImportStepCollectConflicts
         | framework_proto::ImportStepConflictResolution => {
-            fetch(framework_proto::ImportStepEncodeAndSort)?;
+            fetch(scheduler.sourceStep)?;
             fetch(framework_proto::ImportStepMergeSort)?;
             fetch(framework_proto::ImportStepWriteAndIngest)?;
             advance(importer::JobStepResolvingConflicts)?;
@@ -902,7 +904,7 @@ pub fn nextImportSubtasksBatch(
         framework_proto::ImportStepPostProcess => {
             scheduler.switchTiKV2NormalMode(task);
             advance(importer::JobStepValidating)?;
-            fetch(getStepOfEncode(scheduler.GlobalSort))?;
+            fetch(scheduler.sourceStep)?;
             fetch(framework_proto::ImportStepCollectConflicts)?;
         }
         framework_proto::StepDone => return Ok(Vec::new()),
@@ -929,7 +931,7 @@ pub fn nextImportSubtasksBatch(
     let metas = physical.ToSubtaskMetas(&plan_ctx, next_step)?;
     let post_process = if next_step == framework_proto::ImportStepPostProcess {
         let summaries = handle
-            .previous_subtask_summaries(task.ID, getStepOfEncode(task_meta.Plan.IsGlobalSort()))
+            .previous_subtask_summaries(task.ID, getStepOfEncode(&task_meta.Plan))
             .map_err(|error| errors::New(error.to_string()))?;
         let row_counts: Vec<i64> = summaries.iter().map(|summary| summary.row_count).collect();
         let conflict_metas = handle
@@ -1438,6 +1440,8 @@ pub struct importScheduler {
     pub metrics: Arc<astersql_lightning_metric::Common>,
     /// 是否走 global sort（云端排序）流水线。
     pub GlobalSort: bool,
+    /// 文件编码、本地导入或查询编码三者中的实际首个业务步骤。
+    pub sourceStep: framework_proto::Step,
     modeSwitch: Mutex<Option<Instant>>,
     taskInfoMap: Mutex<HashMap<i64, taskInfo>>,
     currTaskID: AtomicI64,
@@ -1457,6 +1461,7 @@ impl importScheduler {
             runtime,
             metrics,
             GlobalSort: false,
+            sourceStep: framework_proto::ImportStepImport,
             modeSwitch: Mutex::new(None),
             taskInfoMap: Mutex::new(HashMap::new()),
             currTaskID: AtomicI64::new(0),
@@ -1472,6 +1477,7 @@ impl importScheduler {
         let task_meta = TaskMeta::Unmarshal(&task.Meta)?;
         let mut scheduler = Self::withoutMeta(runtime, task.ID, task.Keyspace.clone());
         scheduler.GlobalSort = task_meta.Plan.IsGlobalSort();
+        scheduler.sourceStep = getStepOfEncode(&task_meta.Plan);
         Ok(scheduler)
     }
 
@@ -1597,17 +1603,13 @@ impl importScheduler {
             .collect())
     }
 
-    /// 按 local / global sort 状态机返回下一步。
+    /// 按 local / global sort / query source 状态机返回下一步。
     pub fn GetNextStep(&self, task: &framework_proto::TaskBase) -> framework_proto::Step {
         match task.Step {
-            framework_proto::StepInit | framework_proto::StepPrepared => {
-                if self.GlobalSort {
-                    framework_proto::ImportStepEncodeAndSort
-                } else {
-                    framework_proto::ImportStepImport
-                }
+            framework_proto::StepInit | framework_proto::StepPrepared => self.sourceStep,
+            framework_proto::ImportStepEncodeAndSort | framework_proto::ImportStepQuery => {
+                framework_proto::ImportStepMergeSort
             }
-            framework_proto::ImportStepEncodeAndSort => framework_proto::ImportStepMergeSort,
             framework_proto::ImportStepMergeSort => framework_proto::ImportStepWriteAndIngest,
             framework_proto::ImportStepWriteAndIngest => {
                 framework_proto::ImportStepCollectConflicts
@@ -1641,9 +1643,11 @@ pub fn updateMeta(
     Ok(())
 }
 
-/// 根据是否 global sort 返回编码阶段对应的第一步。
-pub fn getStepOfEncode(global_sort: bool) -> framework_proto::Step {
-    if global_sort {
+/// 根据查询源与排序模式返回编码阶段对应的第一步。
+pub fn getStepOfEncode(plan: &importer::Plan) -> framework_proto::Step {
+    if plan.QuerySource.is_some() {
+        framework_proto::ImportStepQuery
+    } else if plan.IsGlobalSort() {
         framework_proto::ImportStepEncodeAndSort
     } else {
         framework_proto::ImportStepImport
@@ -1669,7 +1673,9 @@ pub fn updateTaskSummary(
     post_process: Option<PostProcessSummaryInput<'_>>,
 ) -> Result<(), errors::SharedError> {
     match next_step {
-        framework_proto::ImportStepEncodeAndSort | framework_proto::ImportStepImport => {
+        framework_proto::ImportStepEncodeAndSort
+        | framework_proto::ImportStepImport
+        | framework_proto::ImportStepQuery => {
             task_meta.Summary.EncodeSummary = step_summary.clone();
         }
         framework_proto::ImportStepMergeSort => {

@@ -1,5 +1,9 @@
 # `pkg/dxf/importinto/encode_and_sort_operator.rs`
 
+## d05c6d9de10 增量
+
+配置型 encode worker factory 可注入共享查询结果接收端；查询步骤用合成 chunk 启动与计划并发度相同的 worker，并沿用原有 data/index writer、checksum、冲突和 global-sort 汇总逻辑。
+
 ## 文件定位
 
 `getWriterMemorySizeLimit` 与 `subtaskPrefix` 提供与 Go 版本一致的资源分配和对象路径约定。

@@ -45,6 +45,7 @@ fn test_step() {
         Step2Str(ImportInto, ImportStepConflictResolution),
         "conflict-resolution"
     );
+    assert_eq!(Step2Str(ImportInto, ImportStepQuery), "query");
     assert_eq!(Step2Str(ImportInto, StepPrepared), "prepared");
     assert_eq!(Step2Str(ImportInto, StepDone), "done");
     assert_eq!(Step2Str(ImportInto, 123), "unknown step 123");

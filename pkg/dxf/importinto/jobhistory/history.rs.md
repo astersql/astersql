@@ -1,5 +1,9 @@
 # `pkg/dxf/importinto/jobhistory/history.rs`
 
+## d05c6d9de10 增量
+
+`ImportStepQuery` 的子任务时间归入 `Duration::Encode`，因此历史作业仍按原有六阶段模型展示查询 worker 的编码耗时。
+
 ## 文件定位
 
 负责从已经归档的 `mysql.tidb_global_task_history` 与 `mysql.tidb_background_subtask_history` 读取单个 IMPORT INTO 作业，并转换成适合 JSON 展示的汇总信息。

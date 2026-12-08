@@ -278,7 +278,9 @@ pub fn GetFromHistory(
     for (step, bounds) in stepDurations {
         let duration = formatDuration((bounds[1] - bounds[0]).max(0));
         match step {
-            proto::ImportStepEncodeAndSort => info.Duration.Encode = duration,
+            proto::ImportStepEncodeAndSort | proto::ImportStepQuery => {
+                info.Duration.Encode = duration
+            }
             proto::ImportStepMergeSort => info.Duration.MergeSort = duration,
             proto::ImportStepWriteAndIngest => info.Duration.Ingest = duration,
             proto::ImportStepCollectConflicts => info.Duration.CollectConflicts = duration,

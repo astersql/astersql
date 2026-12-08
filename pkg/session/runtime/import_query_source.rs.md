@@ -1,5 +1,9 @@
 # `pkg/session/runtime/import_query_source.rs`
 
+## d05c6d9de10 增量
+
+提交会话捕获 `EncodeTimestamp` 和 `in_mview_maintenance`，连同查询状态、读取 TS 与最小 schema 一并写入 `QuerySource`，供远端 worker 独立恢复。
+
 ## 文件定位
 
 IMPORT 查询源的 ConcreteSession 专用适配，对应 Go query_source.go 与 session.go 的本提交增量。

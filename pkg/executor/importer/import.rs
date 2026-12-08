@@ -844,25 +844,39 @@ impl LoadDataController {
 
     /// 打开数据源与（若全局排序）cloud storage。
     pub fn InitDataStore(&mut self, context: &StorageContext) -> Result<(), String> {
-        // 查询数据源无需打开文件存储。
-        if self.Plan.DataSourceType == DataSourceTypeQuery {
-            return Ok(());
-        }
-        if self.data_store.is_none() {
-            let source = parse_data_source_path(&self.Plan.Path)?;
-            self.data_store = Some(initExternalStore(
-                context,
-                &source.storage_uri,
-                "IMPORT INTO data source",
-                self.storage_factory.as_ref(),
-            )?);
-        }
-        if self.Plan.IsGlobalSort() && self.global_sort_store.is_none() {
+        // 查询源没有文件路径，但全局排序存储仍是编码结果的目的地。
+        let opened_global_sort = self.Plan.IsGlobalSort() && self.global_sort_store.is_none();
+        if opened_global_sort {
             self.global_sort_store = Some(GetSortStore(
                 context,
                 &self.Plan.CloudStorageURI,
                 self.storage_factory.as_ref(),
             )?);
+        }
+        if self.Plan.Path.is_empty() {
+            return Ok(());
+        }
+        if self.data_store.is_none() {
+            let source = parse_data_source_path(&self.Plan.Path)?;
+            let data_store = initExternalStore(
+                context,
+                &source.storage_uri,
+                "IMPORT INTO data source",
+                self.storage_factory.as_ref(),
+            );
+            match data_store {
+                Ok(store) => self.data_store = Some(store),
+                Err(error) => {
+                    if opened_global_sort {
+                        if let Some(storage) = self.global_sort_store.take()
+                            && let Ok(mut storage) = storage.lock()
+                        {
+                            storage.Close();
+                        }
+                    }
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -1838,11 +1852,8 @@ fn initOptions(
             return Err(format!("duplicated IMPORT INTO option {name}"));
         }
     }
-    // nextgen + SEM：限制查询导入、本地排序及部分选项。
+    // nextgen + SEM：限制本地排序及部分选项；查询导入由 DXF worker 执行。
     if session.IsNextGen() && session.SEMEnabled() {
-        if plan.DataSourceType == DataSourceTypeQuery {
-            return Err("IMPORT INTO from query is not supported by nextgen SEM".into());
-        }
         if plan.IsLocalSort() {
             return Err("IMPORT INTO with local sort is not supported by nextgen SEM".into());
         }

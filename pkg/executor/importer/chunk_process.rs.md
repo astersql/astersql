@@ -1,5 +1,9 @@
 # `pkg/executor/importer/chunk_process.rs`
 
+## d05c6d9de10 增量
+
+DXF query worker 复用现有 `QueryChunkEncodeReader` 和 `NewQueryChunkProcessor`，查询结果的稳定行号由 `row_id_offset + cursor` 生成；本提交的接线位于 task executor 与 `TableImporter`，这里不复制新的编码实现。
+
 ## 文件定位
 
 位于单个导入 chunk 的执行中段：上游 `pkg/executor/importer/engine_process.rs::ProcessChunkWithWriterAndLogger` 已取得表 KV 编码器、keyspace 和 data/index writer 后，按 `DataSourceType` 调用 `NewFileChunkProcessor` 或 `NewQueryChunkProcessor`；本文件负责“读取一行 -> 编码成表/索引 KV -> 分批 -> 写入两个 writer”。

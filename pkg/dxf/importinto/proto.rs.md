@@ -1,5 +1,9 @@
 # `pkg/dxf/importinto/proto.rs`
 
+## d05c6d9de10 增量
+
+任务 wire 现在持久化 `QuerySource`，使 DXF worker 能恢复读取时间戳、最小 schema、会话状态、编码时间和 MV maintenance 标志，而无需依赖提交会话仍然存活。
+
 ## 文件定位
 
 文件头已有 `// Copyright 2026 AsterSQL.`，表明这份 Rust 实现已进入实际移植维护范围，而非仅保存 Go 草稿。

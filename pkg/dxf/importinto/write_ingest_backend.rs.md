@@ -1,5 +1,9 @@
 # `pkg/dxf/importinto/write_ingest_backend.rs`
 
+## d05c6d9de10 增量
+
+`GlobalSortImportHost` 继续代理宿主的查询 runner，因此替换 write-and-ingest backend 后不会丢失 `ImportStepQuery` 的 worker 执行能力。
+
 [查看对应 Rust 源文件](./write_ingest_backend.rs)
 
 ## 文件定位

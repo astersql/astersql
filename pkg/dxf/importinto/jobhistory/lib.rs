@@ -32,7 +32,8 @@ pub mod injectfailpoint {
 pub mod proto {
     pub use proto_crate::step::{
         ImportStepCollectConflicts, ImportStepConflictResolution, ImportStepEncodeAndSort,
-        ImportStepMergeSort, ImportStepPostProcess, ImportStepWriteAndIngest, Step,
+        ImportStepMergeSort, ImportStepPostProcess, ImportStepQuery, ImportStepWriteAndIngest,
+        Step,
     };
     pub use proto_crate::task::TaskStatePending;
     pub use proto_crate::r#type::ImportInto;

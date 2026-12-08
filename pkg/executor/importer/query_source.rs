@@ -30,9 +30,14 @@ pub struct SourceTable {
 pub struct QuerySource {
     pub ReadTS: u64,
     pub SchemaVersion: i64,
-    pub Timestamp: i64,
+    /// 查询捕获时的 Unix 秒时间戳，作为查询 chunk 的编码时间戳。
+    #[serde(alias = "Timestamp")]
+    pub EncodeTimestamp: i64,
     pub Tables: Vec<SourceTable>,
     pub SessionStates: SessionStates,
+    /// 提交会话是否处于物化视图维护；SessionStates 不携带该标志。
+    #[serde(default)]
+    pub InMViewMaintenance: bool,
 }
 
 /// Concrete sessions bind their existing setters/decoders here. No SQL or

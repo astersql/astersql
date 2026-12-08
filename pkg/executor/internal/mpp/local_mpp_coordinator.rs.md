@@ -1,5 +1,9 @@
 # `pkg/executor/internal/mpp/local_mpp_coordinator.rs`
 
+## d05c6d9de10 核查
+
+查询 worker 恢复的只读时间戳继续由现有 dispatch session 写入 MPP 请求；当前 Rust 接口已从会话快照生成请求，不需要为本提交复制额外 coordinator 分支。
+
 ## 文件定位
 
 源文件已经带有 `// Copyright 2026 AsterSQL.`，并非门面或桩：其 1553 行实现包含生产传输适配、状态机、请求编码、拓扑标记和结果类型。

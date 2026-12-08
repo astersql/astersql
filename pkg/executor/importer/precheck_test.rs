@@ -444,3 +444,57 @@ fn async_prepare_checks_data_source_access_without_discovering_matches() {
     remote.CheckDataSourceAccess(&context).unwrap();
     std::fs::remove_dir_all(remote_directory).unwrap();
 }
+
+#[test]
+fn test_init_data_store_without_source() {
+    use astersql_planner_core_operator_physicalop::MetadataTableAdapter;
+    use std::sync::Mutex;
+
+    struct RecordingFactory(Arc<Mutex<Vec<(String, String)>>>);
+    impl importer::ImportStorageFactory for RecordingFactory {
+        fn Open(
+            &self,
+            _: &astersql_objstore_storeapi::Context,
+            uri: &str,
+            target: &str,
+        ) -> Result<importer::SharedStorage, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((uri.to_owned(), target.to_owned()));
+            Ok(Arc::new(Mutex::new(Box::new(
+                astersql_objstore::azblob::MemoryStorage::default(),
+            ))))
+        }
+    }
+
+    let meta = Arc::new(astersql_meta_model::TableInfo {
+        ID: 1,
+        Name: astersql_parser_ast::NewCIStr("t"),
+        ..Default::default()
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut controller = importer::NewLoadDataController(
+        importer::Plan {
+            DBName: "test".into(),
+            DataSourceType: importer::DataSourceTypeQuery,
+            TableInfo: Some(meta.clone()),
+            InImportInto: true,
+            Path: String::new(),
+            CloudStorageURI: "s3://bucket/sort".into(),
+            ..Default::default()
+        },
+        Arc::new(MetadataTableAdapter::New(&meta)),
+        importer::ASTArgs::default(),
+        services_with_storage_factory(Arc::new(RecordingFactory(calls.clone()))),
+        vec![],
+    )
+    .unwrap();
+    controller
+        .InitDataStore(&astersql_objstore_storeapi::Context::default())
+        .unwrap();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![("s3://bucket/sort".into(), "cloud storage".into())]
+    );
+}

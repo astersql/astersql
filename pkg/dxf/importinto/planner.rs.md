@@ -1,5 +1,9 @@
 # `pkg/dxf/importinto/planner.rs`
 
+## d05c6d9de10 增量
+
+查询来源的首个物理计划只生成一个 `ImportStepQuery` 处理器；后续 merge、ingest、冲突收集和 post-process 都从 query 步读取 encode meta。`PostProcessSpec` 显式保存实际 encode 步骤，避免按排序模式误选文件导入步骤。
+
 ## 文件定位
 
 聚合数据/索引 KV 冲突与后处理 checksum、allocator 最大值（`collectConflictInfos`、`PostProcessSpec::ToSubtaskMeta`）。

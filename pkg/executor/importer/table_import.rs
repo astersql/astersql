@@ -636,6 +636,11 @@ impl TableImporter {
         self.chunk_receiver = Some(Arc::new(Mutex::new(receiver)));
     }
 
+    /// 为并行编码 worker 绑定同一个查询结果接收端。
+    pub fn SetSelectedChunkReceiver(&mut self, receiver: SharedQueryChunkReceiver) {
+        self.chunk_receiver = Some(receiver);
+    }
+
     /// 从选行 channel 导入数据：打开引擎、处理 chunk、导入清理并做后处理。
     pub fn ImportSelectedRows(
         &mut self,

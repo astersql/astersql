@@ -1,5 +1,9 @@
 # `pkg/session/runtime/import_query.rs`
 
+## d05c6d9de10 增量
+
+`ImportQueryWorkerRunner` 在 worker 新会话中恢复捕获状态、最小 InfoSchema、快照时间戳和 MV maintenance 标志，解析持久化 SQL 后执行 SELECT，并把结果按稳定 offset 分批发送给 DXF encode 管线。
+
 ## 文件定位
 
 `QueryRuntime` 实现 `importer::TableImporterRuntime`，把当前表元信息、SQL mode、DML 类型标志、自增分配器和查询 chunk 接收端适配给通用 importer。

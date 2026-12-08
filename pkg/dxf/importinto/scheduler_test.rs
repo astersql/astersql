@@ -17,7 +17,7 @@
 // 覆盖调度状态、重试、持久化及按排序模式选择编码步骤。
 
 use crate::getStepOfEncode;
-use astersql_dxf_framework_proto::{ImportStepEncodeAndSort, ImportStepImport};
+use astersql_dxf_framework_proto::{ImportStepEncodeAndSort, ImportStepImport, ImportStepQuery};
 
 #[test]
 fn post_process_summary_preserves_existing_rows_and_go_arithmetic() {
@@ -1741,8 +1741,22 @@ fn scheduler_retryability_preserves_go_normalized_region_error_code() {
 /// global sort 应进入 EncodeAndSort；local sort 直接进入 Import。
 #[test]
 fn scheduler_selects_encode_step_from_sort_mode() {
-    assert_eq!(getStepOfEncode(true), ImportStepEncodeAndSort);
-    assert_eq!(getStepOfEncode(false), ImportStepImport);
+    let mut plan = astersql_executor_importer::Plan::default();
+    plan.CloudStorageURI = "s3://bucket/prefix".into();
+    assert_eq!(getStepOfEncode(&plan), ImportStepEncodeAndSort);
+    plan.CloudStorageURI.clear();
+    assert_eq!(getStepOfEncode(&plan), ImportStepImport);
+    plan.QuerySource = Some(std::sync::Arc::new(
+        astersql_executor_importer::QuerySource {
+            ReadTS: 1,
+            SchemaVersion: 1,
+            EncodeTimestamp: 1,
+            Tables: Vec::new(),
+            SessionStates: Default::default(),
+            InMViewMaintenance: true,
+        },
+    ));
+    assert_eq!(getStepOfEncode(&plan), ImportStepQuery);
 }
 
 /// Keep admission fixtures backed by the same canonical SQL/KV path as jobs.

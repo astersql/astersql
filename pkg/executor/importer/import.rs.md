@@ -1,5 +1,9 @@
 # `pkg/executor/importer/import.rs`
 
+## d05c6d9de10 增量
+
+查询来源允许 NextGen + Global Sort，并在没有文件路径时仍先打开 global-sort store；成功后不创建文件 data store。若后续文件存储打开失败，新建的 global-sort store 会立即关闭。
+
 ## 文件定位
 
 表达导入配置：`Plan` 聚合目标表、数据源、CSV 规则、会话 SQL mode、并发/配额、冲突处理、全局排序、前置检查和持久化诊断参数；`Summary`/`StepSummary` 表达各执行阶段统计。

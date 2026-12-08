@@ -112,6 +112,31 @@ pub trait ImportIntoRuntime {
         table: &Self::Table,
         plan: &Self::Plan,
     ) -> Result<Self::Controller, Self::Error>;
+    /// 当前 SELECT 是否由 DXF worker 执行，而不是在提交会话本地消费。
+    fn runs_query_on_worker(&self, _plan: &Self::Plan) -> bool {
+        false
+    }
+    /// 捕获查询快照、会话状态与来源表元数据并写入导入计划。
+    fn prepare_query_for_worker(
+        &mut self,
+        _context: &mut Self::Context,
+        _controller: &mut Self::Controller,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    /// 控制器是否使用文件数据源；查询源跳过文件发现与本地路径判断。
+    fn controller_is_file_source(&self, _controller: &Self::Controller) -> bool {
+        true
+    }
+    /// 查询任务完成后按任务摘要设置 affected rows 与语句消息。
+    fn fill_query_info(
+        &mut self,
+        _context: &mut Self::Context,
+        _job_id: i64,
+        _task: &Self::Task,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
     /// 是否延迟到后台再初始化数据文件。
     fn should_use_async_prepare(&self, controller: &Self::Controller) -> bool;
     /// 解析并打开待导入数据文件。
@@ -298,13 +323,20 @@ impl<R: ImportIntoRuntime> ImportIntoExec<R> {
             &self.plan,
         )?);
 
-        // SELECT 源：走并发管线，跳过文件任务提交。
-        if self.select_executor.is_some() {
+        let runs_query_on_worker = self.runtime.runs_query_on_worker(&self.plan);
+        if runs_query_on_worker {
+            self.runtime.prepare_query_for_worker(
+                context,
+                self.controller.as_mut().expect("initialized above"),
+            )?;
+        } else if self.select_executor.is_some() {
+            // Classic SELECT 源：走提交会话并发管线，跳过 DXF 任务提交。
             return self.importFromSelect(context);
         }
         let controller = self.controller.as_mut().expect("initialized above");
         let async_prepare = self.runtime.should_use_async_prepare(controller);
-        if !async_prepare {
+        let file_source = self.runtime.controller_is_file_source(controller);
+        if file_source && !async_prepare {
             self.runtime.initialize_data_files(context, controller)?;
             if self.runtime.next_generation_kernel() {
                 self.runtime
@@ -320,6 +352,11 @@ impl<R: ImportIntoRuntime> ImportIntoExec<R> {
             .controller_is_detached(self.controller.as_ref().expect("initialized"))
         {
             self.waitTask(context, job_id, &task)?;
+        }
+        if !file_source {
+            self.runtime.fill_query_info(context, job_id, &task)?;
+            self.data_filled = true;
+            return Ok(());
         }
         self.fillJobInfo(context, job_id, request)
     }
@@ -340,15 +377,20 @@ impl<R: ImportIntoRuntime> ImportIntoExec<R> {
     /// 按路径本地性与分布式开关选择提交方式。
     pub fn submitTask(&mut self, context: &mut R::Context) -> Result<(i64, R::Task), R::Error> {
         let controller = self.controller.as_mut().expect("controller initialized");
-        let local = self
-            .runtime
-            .path_is_local(self.runtime.controller_path(controller))?;
-        // 本地文件先切 chunk 再提交单机任务。
-        if local {
-            self.runtime.populate_chunks(context, controller)?;
-            return self
+        if self.runtime.controller_is_file_source(controller) {
+            let local = self
                 .runtime
-                .submit_standalone_task(context, controller, &self.statement, true);
+                .path_is_local(self.runtime.controller_path(controller))?;
+            // 本地文件先切 chunk 再提交单机任务。
+            if local {
+                self.runtime.populate_chunks(context, controller)?;
+                return self.runtime.submit_standalone_task(
+                    context,
+                    controller,
+                    &self.statement,
+                    true,
+                );
+            }
         }
         if self.runtime.distributed_tasks_enabled() {
             self.runtime

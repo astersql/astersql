@@ -1,5 +1,9 @@
 # `pkg/dxf/importinto/task_executor.rs`
 
+## d05c6d9de10 增量
+
+`ImportStepQuery` 由节点执行器直接构造查询/编码管线：worker 恢复捕获的会话和快照，SELECT 结果经有界 `QueryChunk` 通道送给每个 encode worker；查询、编码和框架取消会相互传播，任一侧失败都会停止另一侧。
+
 源文件：[task_executor.rs](task_executor.rs)。本文只描述当前 Rust 实现；同目录 Go 文件用于语义对照，不代表两者内部类型必须一一同构。
 
 ## 文件定位

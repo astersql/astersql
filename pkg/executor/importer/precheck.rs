@@ -100,13 +100,16 @@ impl LoadDataController {
             .as_deref()
             .unwrap_or_else(|| self.Table.Meta());
         CheckImportTableTTL(table_info).map_err(|error| error.to_string())?;
-        // 文件源：禁止同表已有活跃 job，并按需校验导入体量。
-        if self.Plan.DataSourceType == DataSourceTypeFile {
+        // 文件源以及 NextGen 查询源：禁止同表已有活跃 job。
+        if self.Plan.DataSourceType == DataSourceTypeFile
+            || (astersql_config_kerneltype::IsNextGen()
+                && self.Plan.DataSourceType == crate::DataSourceTypeQuery)
+        {
             let table_name = self.Table.Meta().Name.L.as_str();
             if service.ActiveJobCount(&self.Plan.DBName, table_name)? > 0 {
                 return Err("there is active job on the target table already".into());
             }
-            if check_total_file_size {
+            if self.Plan.DataSourceType == DataSourceTypeFile && check_total_file_size {
                 self.CheckImportDataSize(service)?;
             }
         }

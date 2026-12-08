@@ -1,5 +1,9 @@
 # [`pkg/dxf/importinto/scheduler.rs`](scheduler.rs)
 
+## d05c6d9de10 增量
+
+调度器在初始化时确定 `sourceStep`：查询来源为 `ImportStepQuery`，文件来源仍为 local/global encode 步。首批子任务直接进入该步骤，所有下游前序 meta 和摘要聚合都复用同一来源步骤。
+
 ## 文件定位
 
 负责的是任务级状态机、作业表状态、子任务批次生成所需的上下文和外围资源生命周期。

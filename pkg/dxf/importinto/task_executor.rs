@@ -41,10 +41,11 @@ use astersql_lightning_backend_encode::Context as EncodeContext;
 use astersql_lightning_common as lightning_common;
 use astersql_lightning_mydump::SourceType;
 use astersql_objstore_storeapi::{Context as ObjectContext, StorageRef};
-use astersql_resourcemanager_pool_workerpool::Context as PoolContext;
+use astersql_resourcemanager_pool_workerpool::{Context as PoolContext, Error as PoolError};
 
 use crate::encode_and_sort_operator::{
-    ConfiguredEncodeSortRuntime, RunEncodeSortChunks, getWriterMemorySizeLimit,
+    ConfiguredEncodeSortRuntime, RunEncodeSortChunks, RunEncodeSortChunksWithSource,
+    getWriterMemorySizeLimit,
 };
 
 use crate::proto::*;
@@ -88,6 +89,54 @@ pub struct EncodeSortStepExecutor {
     parent_importer: Option<Box<dyn EncodeSortImporterHost>>,
     parquet_estimated: bool,
     concurrency: usize,
+    query_runner: Option<Arc<dyn ImportQueryRunner>>,
+}
+
+/// DXF worker 查询执行边界；生产宿主用系统会话恢复 QuerySource 并执行 SELECT。
+pub trait ImportQueryRunner: Send + Sync {
+    fn RunImportQuery(
+        &self,
+        context: execute::Context,
+        source: Arc<importer::QuerySource>,
+        statement: &str,
+        memory_quota: i64,
+        output: QueryChunkSender,
+    ) -> Result<(), errors::SharedError>;
+}
+
+/// 查询生产者使用的可取消有界发送端。
+#[derive(Clone)]
+pub struct QueryChunkSender {
+    sender: mpsc::SyncSender<importer::QueryChunk>,
+    context: PoolContext,
+}
+
+impl QueryChunkSender {
+    pub fn New(sender: mpsc::SyncSender<importer::QueryChunk>, context: PoolContext) -> Self {
+        Self { sender, context }
+    }
+
+    pub fn IsCancelled(&self) -> bool {
+        self.context.IsCancelled()
+    }
+
+    pub fn Send(&self, mut chunk: importer::QueryChunk) -> Result<(), errors::SharedError> {
+        loop {
+            if self.context.IsCancelled() {
+                return Err(errors::New("import query was cancelled"));
+            }
+            match self.sender.try_send(chunk) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Full(pending)) => {
+                    chunk = pending;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(errors::New("import query output was closed"));
+                }
+            }
+        }
+    }
 }
 
 /// The Go failpoint tests isolate table-importer construction and the local
@@ -161,7 +210,19 @@ pub fn NewEncodeSortStepExecutor(
         parent_importer: None,
         parquet_estimated: false,
         concurrency: 0,
+        query_runner: None,
     }
+}
+
+pub fn NewQueryStepExecutor(
+    task_id: i64,
+    task_meta: TaskMeta,
+    runtime: Arc<ConfiguredEncodeSortRuntime>,
+    runner: Arc<dyn ImportQueryRunner>,
+) -> EncodeSortStepExecutor {
+    let mut executor = NewEncodeSortStepExecutor(task_id, task_meta, runtime);
+    executor.query_runner = Some(runner);
+    executor
 }
 
 pub fn GetEncodeSortStepExecutor(
@@ -333,6 +394,42 @@ impl EncodeSortStepExecutor {
         }
         let concurrency = self.concurrency;
         let pool = PoolContext::background();
+        let query_execution = if let Some(runner) = &self.query_runner {
+            let source = self
+                .task_meta
+                .Plan
+                .QuerySource
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("query step has no query source"))?;
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let receiver = Arc::new(Mutex::new(receiver));
+            let chunks = (0..concurrency)
+                .map(|_| importer::Chunk {
+                    Timestamp: source.EncodeTimestamp,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
+            let output = QueryChunkSender {
+                sender,
+                context: pool.clone(),
+            };
+            let runner = runner.clone();
+            let query_pool = pool.clone();
+            let query_context = context.clone();
+            let statement = self.task_meta.Stmt.clone();
+            let memory_quota = resource.Mem.Capacity() / 4;
+            let handle = std::thread::spawn(move || {
+                let result =
+                    runner.RunImportQuery(query_context, source, &statement, memory_quota, output);
+                if let Err(error) = &result {
+                    query_pool.OnError(PoolError::new(error.to_string()));
+                }
+                result
+            });
+            Some((chunks, receiver, handle))
+        } else {
+            None
+        };
         let encode_context = EncodeContext::with_cancel_check(Arc::new({
             let pool = pool.clone();
             move || pool.IsCancelled()
@@ -400,19 +497,45 @@ impl EncodeSortStepExecutor {
                 }
             })
         };
-        let result = RunEncodeSortChunks(
-            pool,
-            self.task_meta.clone(),
-            &mut step_meta,
-            local_runtime.clone(),
-            self.task_id,
-            subtask.ID,
-            concurrency,
-            data_memory,
-            index_memory,
-            data_block,
-            index_block,
-        );
+        let result = if let Some((chunks, receiver, _)) = query_execution.as_ref() {
+            RunEncodeSortChunksWithSource(
+                pool.clone(),
+                self.task_meta.clone(),
+                chunks.clone(),
+                Some(receiver.clone()),
+                &mut step_meta,
+                local_runtime.clone(),
+                self.task_id,
+                subtask.ID,
+                concurrency,
+                data_memory,
+                index_memory,
+                data_block,
+                index_block,
+            )
+        } else {
+            RunEncodeSortChunks(
+                pool.clone(),
+                self.task_meta.clone(),
+                &mut step_meta,
+                local_runtime.clone(),
+                self.task_id,
+                subtask.ID,
+                concurrency,
+                data_memory,
+                index_memory,
+                data_block,
+                index_block,
+            )
+        };
+        if result.is_err() {
+            pool.Cancel();
+        }
+        let query_result = query_execution.map(|(_, _, handle)| {
+            handle
+                .join()
+                .map_err(|_| errors::New("import query worker panicked"))?
+        });
         let _ = done.send(());
         let _ = watcher.join();
         if let Err(error) = result {
@@ -425,6 +548,9 @@ impl EncodeSortStepExecutor {
                 // opening the same engine IDs on retry cannot report already exists.
                 importer.CleanupAllLocalEngines(&EncodeContext::default());
             }
+            return Err(error.into());
+        }
+        if let Some(Err(error)) = query_result {
             return Err(error.into());
         }
         if let Some(importer) = self
@@ -475,6 +601,21 @@ impl execute::StepExecutor for EncodeSortStepExecutor {
     fn Init(&mut self, context: execute::Context) -> anyhow::Result<()> {
         if context.is_cancelled() {
             return Err(anyhow::anyhow!("encode sort cancelled"));
+        }
+        if self.query_runner.is_some() {
+            if self.task_meta.Plan.QuerySource.is_none() {
+                return Err(anyhow::anyhow!("query step has no query source"));
+            }
+            let node_new_collation = astersql_util_collate::NewCollationEnabled();
+            let task_new_collation = self
+                .task_meta
+                .Plan
+                .GetUseNewCollateOrDefault(node_new_collation);
+            if task_new_collation != node_new_collation {
+                return Err(anyhow::anyhow!(
+                    "import query needs new collation {task_new_collation}, but this node has {node_new_collation}"
+                ));
+            }
         }
         if self.parent_importer.is_none() && self.runtime.WorkerFactory.is_none() {
             self.parent_importer = Some(self.build_parent_importer(0)?);
@@ -546,6 +687,10 @@ pub fn GetConflictResolutionStepExecutor(
 /// owns this handle; no per-keyspace lookup is performed during dispatch.
 pub trait ImportStepHost: Send + Sync {
     fn TaskStore(&self) -> Arc<dyn astersql_kv::Storage + Send + Sync>;
+    /// 返回能在系统会话中执行持久化查询源的 worker runner。
+    fn QueryRunner(&self) -> Option<Arc<dyn ImportQueryRunner>> {
+        None
+    }
     fn NewWriteIngestBackend(
         &self,
         task: &Task,
@@ -575,6 +720,20 @@ pub fn GetImportStepExecutor(
             meta,
             encode_runtime,
         ))),
+        step::ImportStepQuery => {
+            let runner = host.QueryRunner().ok_or_else(|| {
+                errors::New(format!(
+                    "query runner is unavailable for import task {}",
+                    task.ID
+                ))
+            })?;
+            Ok(Box::new(NewQueryStepExecutor(
+                task.ID,
+                meta,
+                encode_runtime,
+                runner,
+            )))
+        }
         step::ImportStepMergeSort => Ok(Box::new(NewMergeSortStepExecutor(
             task.ID,
             meta,

@@ -1,5 +1,9 @@
 # `pkg/executor/importer/table_import.rs`
 
+## d05c6d9de10 增量
+
+`TableImporter::SetSelectedChunkReceiver` 把 DXF query worker 的共享 `QueryChunk` 接收端安装到通用 importer，使多个 encode worker 在不复制 SELECT 结果的前提下消费同一有界队列。
+
 [对应源文件](./table_import.rs)
 
 ## 文件定位

@@ -1,5 +1,9 @@
 # `pkg/dxf/importinto/job.rs`
 
+## d05c6d9de10 增量
+
+查询来源不使用异步 prepare；查询阶段的百分比、总量、处理量和速度统一显示 `N/A`，避免把 SELECT 结果误解释成文件字节进度。运行时摘要把 query 子任务计入 encode 统计。
+
 ## 文件定位
 
 `StorageTaskSubmissionService::CreateJobAndTask` 负责真实持久化顺序：创建 import job，Classic 模式下切换表模式，再按 keyspace 决定同事务创建 DXF task，或在用户 keyspace job 提交后到 SYSTEM/DXF 服务 keyspace 开第二个事务。

@@ -25,7 +25,9 @@ fn scheduler_persists_task_meta_before_distributing_subtasks() {
     let meta = TaskMeta::default();
     let bytes = meta.Marshal().unwrap();
     assert!(!bytes.is_empty());
-    assert_eq!(getStepOfEncode(true), ImportStepEncodeAndSort);
+    let mut plan = astersql_executor_importer::Plan::default();
+    plan.CloudStorageURI = "s3://bucket/prefix".into();
+    assert_eq!(getStepOfEncode(&plan), ImportStepEncodeAndSort);
     let decoded = TaskMeta::Unmarshal(&bytes).unwrap();
     assert_eq!(decoded.Stmt, meta.Stmt);
 }

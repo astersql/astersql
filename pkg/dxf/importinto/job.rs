@@ -385,7 +385,10 @@ pub fn SubmitTask(
 /// NextGen 且全局排序时启用异步 prepare（先轻量登记再异步准备）。
 /// Starter 的导入大小受限，使用同步 prepare 以更快返回校验结果。
 pub fn ShouldUseAsyncPrepare(plan: &importer::Plan) -> bool {
-    kerneltype::IsNextGen() && !deploymode::IsStarter() && plan.IsGlobalSort()
+    kerneltype::IsNextGen()
+        && !deploymode::IsStarter()
+        && plan.IsGlobalSort()
+        && plan.QuerySource.is_none()
 }
 
 /// 组装 LogicalPlan 并调用提交服务；异步 prepare 时强制并发与节点数为 1。
@@ -644,6 +647,9 @@ impl RuntimeInfo {
 
     /// 进度百分比字符串；post-process/init 或总量无效时返回 N/A 或 0。
     pub fn Percent(&self) -> String {
+        if self.Step == dxfproto::ImportStepQuery {
+            return NOT_AVAILABLE.to_owned();
+        }
         if matches!(
             self.Step,
             dxfproto::ImportStepPostProcess | dxfproto::StepInit
@@ -666,6 +672,9 @@ impl RuntimeInfo {
 
     /// 当前步骤总量的人类可读形式。
     pub fn TotalSize(&self) -> String {
+        if self.Step == dxfproto::ImportStepQuery {
+            return NOT_AVAILABLE.to_owned();
+        }
         if self.isConflictStep() {
             format!("{} conflicts", self.Total)
         } else {
@@ -675,6 +684,9 @@ impl RuntimeInfo {
 
     /// 当前步骤已处理量的人类可读形式。
     pub fn ProcessedSize(&self) -> String {
+        if self.Step == dxfproto::ImportStepQuery {
+            return NOT_AVAILABLE.to_owned();
+        }
         if self.isConflictStep() {
             format!("{} conflicts", self.Processed)
         } else {
@@ -684,6 +696,9 @@ impl RuntimeInfo {
 
     /// 速度的人类可读形式。
     pub fn SpeedStr(&self) -> String {
+        if self.Step == dxfproto::ImportStepQuery {
+            return NOT_AVAILABLE.to_owned();
+        }
         if self.isConflictStep() {
             format!("{} conflicts/s", self.Speed)
         } else {
@@ -788,7 +803,9 @@ pub fn GetRuntimeInfoForJob(
         dxfproto::ImportStepImport | dxfproto::ImportStepWriteAndIngest => {
             task_meta.Summary.IngestSummary.Bytes
         }
-        dxfproto::ImportStepEncodeAndSort => task_meta.Summary.EncodeSummary.Bytes,
+        dxfproto::ImportStepEncodeAndSort | dxfproto::ImportStepQuery => {
+            task_meta.Summary.EncodeSummary.Bytes
+        }
         dxfproto::ImportStepMergeSort => task_meta.Summary.MergeSummary.Bytes,
         dxfproto::ImportStepCollectConflicts => task_meta.Summary.CollectConflictsSummary.RowCnt,
         dxfproto::ImportStepConflictResolution => task_meta.Summary.ResolveConflictsSummary.RowCnt,

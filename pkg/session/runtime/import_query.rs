@@ -10,6 +10,104 @@ use astersql_lightning_backend_encode as encode;
 use astersql_lightning_verification as verification;
 use std::sync::mpsc;
 
+/// 在 DXF worker 的系统会话中恢复查询快照并执行 IMPORT FROM SELECT。
+pub struct ImportQueryWorkerRunner {
+    domain: Arc<astersql_domain::Domain>,
+}
+
+impl ImportQueryWorkerRunner {
+    pub fn new(domain: Arc<astersql_domain::Domain>) -> Self {
+        Self { domain }
+    }
+}
+
+impl astersql_dxf_importinto::ImportQueryRunner for ImportQueryWorkerRunner {
+    fn RunImportQuery(
+        &self,
+        context: astersql_dxf_framework_taskexecutor_execute::Context,
+        source: Arc<importer::QuerySource>,
+        statement: &str,
+        memory_quota: i64,
+        output: astersql_dxf_importinto::QueryChunkSender,
+    ) -> Result<(), astersql_errors::SharedError> {
+        let run = || -> SessionResult<()> {
+            if context.is_cancelled() || output.IsCancelled() {
+                return Err(error("import query was cancelled"));
+            }
+            let worker = ConcreteSession::new(self.domain.clone());
+            source.RestoreStates(&worker).map_err(error)?;
+            let schema = self
+                .domain
+                .storage()
+                .with_storage(|store| {
+                    source.BuildMinimalInfoSchema(store, self.domain.info_schema().as_ref())
+                })
+                .map_err(error)?;
+            {
+                let mut state = worker.state.borrow_mut();
+                state.snapshot_read_ts = Some(source.ReadTS);
+                state.import_query_schema = Some(schema);
+                state.in_mview_maintenance = source.InMViewMaintenance;
+            }
+            worker.execute(&format!(
+                "set tidb_mem_quota_query={}, tidb_partition_prune_mode='static'",
+                memory_quota.max(0)
+            ))?;
+
+            let mut parser = Parser::with_dialect(worker.sql_dialect());
+            parser.SetSQLMode(
+                astersql_parser_mysql::r#const::GetSQLMode(&worker.state.borrow().sql_mode)
+                    .map_err(error)?,
+            );
+            let (mut nodes, _) = parser.ParseSQL(statement, &[]).map_err(error)?;
+            if nodes.len() != 1 {
+                return Err(error("import query requires one statement"));
+            }
+            let statement = nodes
+                .remove(0)
+                .into_any()
+                .downcast::<ast::ImportIntoStmt>()
+                .map_err(|_| error("import query requires IMPORT INTO FROM SELECT"))?;
+            let query = statement
+                .Select
+                .ok_or_else(|| error("import query requires SELECT"))?;
+            let selected = worker.execute_insert_select_node(query.as_ref())?;
+            let mut row_id_offset = 0_i64;
+            for batch in selected.rows.chunks(1024) {
+                if context.is_cancelled() || output.IsCancelled() {
+                    return Err(error("import query was cancelled"));
+                }
+                let rows = batch
+                    .iter()
+                    .map(|row| {
+                        selected
+                            .columns
+                            .iter()
+                            .map(|column| match row.get(column).cloned().flatten() {
+                                None => encode::Datum::Null,
+                                Some(value) => match super::row_codec::binary_runtime_bytes(&value)
+                                {
+                                    Some(bytes) => encode::Datum::Bytes(bytes),
+                                    None => encode::Datum::String(value),
+                                },
+                            })
+                            .collect()
+                    })
+                    .collect();
+                output
+                    .Send(importer::QueryChunk {
+                        rows,
+                        row_id_offset,
+                    })
+                    .map_err(error)?;
+                row_id_offset = row_id_offset.wrapping_add(batch.len() as i64);
+            }
+            Ok(())
+        };
+        run().map_err(|error| astersql_errors::New(error.to_string()))
+    }
+}
+
 struct QueryRuntime {
     table: astersql_meta_model::TableInfo,
     flags: astersql_types::Flags,
@@ -269,7 +367,7 @@ impl ConcreteSession {
         importer::ProcessChunk(
             &context,
             &importer::Chunk {
-                Timestamp: captured.Timestamp,
+                Timestamp: captured.EncodeTimestamp,
                 ..Default::default()
             },
             &runtime,

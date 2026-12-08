@@ -1,5 +1,9 @@
 # [`pkg/dxf/framework/proto/step.rs`](step.rs)
 
+## d05c6d9de10 增量
+
+IMPORT INTO 新增持久化业务步骤 `ImportStepQuery = 8`，稳定字符串为 `query`；该编号是 DXF 任务、子任务和历史记录的跨进程协议，不能与既有七个导入步骤重排。
+
 ## 文件定位
 
 不同任务类型可以复用同一个正整数，因为解释时必须同时提供 `TaskType`。

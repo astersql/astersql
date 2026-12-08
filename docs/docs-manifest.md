@@ -816,6 +816,7 @@
 - [ ] [`pkg/executor/foreign_key.rs.md`](../pkg/executor/foreign_key.rs.md)
 - [ ] [`pkg/executor/grant.rs.md`](../pkg/executor/grant.rs.md)
 - [ ] [`pkg/executor/import_into.rs.md`](../pkg/executor/import_into.rs.md)
+- [ ] [`pkg/executor/import_into_query.rs.md`](../pkg/executor/import_into_query.rs.md)
 - [ ] [`pkg/executor/import_into_storage.rs.md`](../pkg/executor/import_into_storage.rs.md)
 - [ ] [`pkg/executor/importer/chunk_process.rs.md`](../pkg/executor/importer/chunk_process.rs.md)
 - [ ] [`pkg/executor/importer/engine_process.rs.md`](../pkg/executor/importer/engine_process.rs.md)

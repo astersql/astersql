@@ -146,6 +146,22 @@ fn import_step_dispatch_uses_bound_runtime_store_for_all_host_stages() {
         fn TaskStore(&self) -> Arc<dyn astersql_kv::Storage + Send + Sync> {
             self.store.clone()
         }
+        fn QueryRunner(&self) -> Option<Arc<dyn crate::task_executor::ImportQueryRunner>> {
+            struct Runner;
+            impl crate::task_executor::ImportQueryRunner for Runner {
+                fn RunImportQuery(
+                    &self,
+                    _: execute::Context,
+                    _: Arc<astersql_executor_importer::QuerySource>,
+                    _: &str,
+                    _: i64,
+                    _: crate::task_executor::QueryChunkSender,
+                ) -> Result<(), astersql_errors::SharedError> {
+                    Ok(())
+                }
+            }
+            Some(Arc::new(Runner))
+        }
         fn NewWriteIngestBackend(
             &self,
             _: &astersql_dxf_framework_proto::task::Task,
@@ -211,6 +227,7 @@ fn import_step_dispatch_uses_bound_runtime_store_for_all_host_stages() {
         step::ImportStepPostProcess,
         step::ImportStepCollectConflicts,
         step::ImportStepConflictResolution,
+        step::ImportStepQuery,
     ];
     for stage in stages {
         let mut task = crate::task_executor::NodeFrameworkTask(2, 1, meta.clone(), stage);
@@ -226,7 +243,8 @@ fn import_step_dispatch_uses_bound_runtime_store_for_all_host_stages() {
             .into_iter()
             .filter(|stage| *stage != step::ImportStepEncodeAndSort
                 && *stage != step::ImportStepMergeSort
-                && *stage != step::ImportStepWriteAndIngest)
+                && *stage != step::ImportStepWriteAndIngest
+                && *stage != step::ImportStepQuery)
             .collect::<Vec<_>>()
     );
     let unknown = crate::task_executor::NodeFrameworkTask(2, 1, meta, 0);

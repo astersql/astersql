@@ -499,6 +499,8 @@ impl From<SummaryWire> for importer::Summary {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct PlanWire {
+    #[serde(default, alias = "QuerySource")]
+    query_source: Option<importer::QuerySource>,
     #[serde(alias = "DBName")]
     db_name: String,
     #[serde(alias = "DBID")]
@@ -596,6 +598,7 @@ struct PlanWire {
 impl From<&importer::Plan> for PlanWire {
     fn from(plan: &importer::Plan) -> Self {
         Self {
+            query_source: plan.QuerySource.as_deref().cloned(),
             db_name: plan.DBName.clone(),
             db_id: plan.DBID,
             table_info: plan.TableInfo.as_deref().cloned(),
@@ -676,6 +679,7 @@ impl From<PlanWire> for importer::Plan {
             })
         });
         importer::Plan {
+            QuerySource: plan.query_source.map(Arc::new),
             DBName: plan.db_name,
             DBID: plan.db_id,
             TableInfo: table_info.map(Arc::new),

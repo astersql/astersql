@@ -165,6 +165,8 @@ pub const ImportStepCollectConflicts: Step = 6;
 // in external storage, if any conflicts are detected, we will resolve them
 // here. so there might be 0 subtasks in this step.
 pub const ImportStepConflictResolution: Step = 7;
+// ImportStepQuery：在 DXF worker 执行 SELECT，并将结果直接送入编码/排序流水线。
+pub const ImportStepQuery: Step = 8;
 
 /// ImportInto 业务 step → 字符串。
 fn importIntoStep2Str(s: Step) -> String {
@@ -176,6 +178,7 @@ fn importIntoStep2Str(s: Step) -> String {
         ImportStepWriteAndIngest => "ingest".to_string(),
         ImportStepCollectConflicts => "collect-conflicts".to_string(),
         ImportStepConflictResolution => "conflict-resolution".to_string(),
+        ImportStepQuery => "query".to_string(),
         _ => unknownStepStr(s),
     }
 }

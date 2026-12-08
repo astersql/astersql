@@ -298,9 +298,10 @@ impl ConcreteSession {
             QuerySource {
                 ReadTS: read_ts,
                 SchemaVersion: schema_version,
-                Timestamp: timestamp,
+                EncodeTimestamp: timestamp,
                 Tables: resolver.tables.into_values().collect(),
                 SessionStates: states,
+                InMViewMaintenance: self.state.borrow().in_mview_maintenance,
             },
             planned_query,
         ))

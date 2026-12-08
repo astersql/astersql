@@ -46,6 +46,7 @@ fn post_process_reads_previous_wire_metas_and_reports_invalid_json() {
     let spec = PostProcessSpec {
         Schema: String::new(),
         Table: String::new(),
+        EncodeStep: dxfproto::ImportStepImport,
     };
     let value: serde_json::Value =
         serde_json::from_slice(&spec.ToSubtaskMeta(&ctx).unwrap()).unwrap();
@@ -982,4 +983,67 @@ fn planner_saturating_conflict_total_matches_go() {
         },
     );
     assert_eq!(totalConflicts(&infos), 17);
+}
+
+#[test]
+fn test_plan_reads_query_step_metas() {
+    use crate::{LogicalPlan, PlanCtx, collectConflictInfos};
+    use astersql_dxf_framework_proto as dxfproto;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let query_source = astersql_executor_importer::QuerySource {
+        ReadTS: 42,
+        SchemaVersion: 9,
+        EncodeTimestamp: 123,
+        Tables: Vec::new(),
+        SessionStates: Default::default(),
+        InMViewMaintenance: true,
+    };
+    let mut logical = LogicalPlan::default();
+    logical.Plan.QuerySource = Some(Arc::new(query_source));
+    logical.Plan.CloudStorageURI = "memstore://planner-query".into();
+    let task_meta = logical.ToTaskMeta().unwrap();
+    let mut restored = LogicalPlan::default();
+    restored.FromTaskMeta(&task_meta).unwrap();
+    assert_eq!(restored.Plan.QuerySource.as_ref().unwrap().ReadTS, 42);
+
+    let storage_context = astersql_objstore::storage::Context::background();
+    let store =
+        astersql_objstore::storage::NewFromURL(&storage_context, "memstore://planner-query")
+            .unwrap();
+    let query_ctx = PlanCtx {
+        NextTaskStep: dxfproto::ImportStepQuery,
+        TaskID: 55,
+        ObjectStore: Some(store),
+        StorageContext: storage_context,
+        ..Default::default()
+    };
+    let physical = restored.ToPhysicalPlan(query_ctx.clone()).unwrap();
+    let metas = physical
+        .ToSubtaskMetas(&query_ctx, dxfproto::ImportStepQuery)
+        .unwrap();
+    assert_eq!(metas.len(), 1);
+    assert_eq!(crate::ImportStepMeta::Unmarshal(&metas[0]).unwrap().ID, 1);
+
+    let source_meta = crate::ImportStepMeta {
+        RecordedConflictKVCount: 1,
+        SortedDataMeta: Some(crate::SortedKVMeta {
+            ConflictInfo: ConflictInfo {
+                Count: 1,
+                Files: vec!["conflicts".into()],
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let conflict_ctx = PlanCtx {
+        PreviousSubtaskMetas: HashMap::from([(
+            dxfproto::ImportStepQuery,
+            vec![source_meta.Marshal().unwrap()],
+        )]),
+        ..Default::default()
+    };
+    let conflicts = collectConflictInfos(&conflict_ctx, &restored).unwrap();
+    assert_eq!(conflicts.ConflictInfos["data"].Count, 1);
 }

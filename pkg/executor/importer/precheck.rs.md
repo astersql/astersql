@@ -1,5 +1,9 @@
 # `pkg/executor/importer/precheck.rs`
 
+## d05c6d9de10 增量
+
+NextGen 查询导入同样检查目标表是否已有活动作业；非零导入大小和 Starter 体量限制只适用于文件来源，因为 SELECT 在提交阶段没有可用的文件字节总量。
+
 ## 文件定位
 
 定义 `ImportPrecheckService`，隔离活跃导入 job、目标表行探测、Starter 部署参数、PiTR/CDC 状态和 Global Sort 云存储权限等外部依赖。
