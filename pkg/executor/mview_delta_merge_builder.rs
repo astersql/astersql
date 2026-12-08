@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use astersql_parser_mysql::r#type::{
-    TypeBlob, TypeLongBlob, TypeMediumBlob, TypeString, TypeTinyBlob, TypeVarString, TypeVarchar,
-    UnsignedFlag,
+    TypeBit, TypeBlob, TypeLongBlob, TypeMediumBlob, TypeString, TypeTinyBlob, TypeVarString,
+    TypeVarchar, UnsignedFlag,
 };
 use astersql_parser_types::FieldType;
 use astersql_planner_core::{MViewAggInfo, MViewAggKind, MViewDeltaMerge, PlanNode};
@@ -452,6 +452,12 @@ fn count(value: &Datum) -> Result<i64, String> {
     Ok(value.GetInt64())
 }
 fn compare(a: &Datum, b: &Datum, field: &FieldType) -> Result<i32, String> {
+    // Go's BIT MIN/MAX merger evaluates values through the string path so the
+    // original byte literal, rather than an integer/UTF-8 conversion, decides
+    // the ordering. Compare the binary literals directly for the same reason.
+    if field.GetType() == TypeBit {
+        return Ok(a.GetBinaryLiteral4Cmp().Compare(b.GetBinaryLiteral4Cmp()));
+    }
     a.Compare(
         astersql_types::DefaultStmtNoWarningContext.clone(),
         b,

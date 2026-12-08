@@ -18,6 +18,8 @@ FAST MV 刷新聚合 sink、快照重算与表 API 适配；由 builder::buildMV
 
 build 校验 target 类型、COUNT(*) 与重算布局。Next 读取 chunk，保存旧行并合并聚合；必要的 MIN/MAX 重算通过 Resources 在 ReaderSnapshot 中执行。写入阶段比较存在性、最终 count 和 touched，分别 insert/delete/update/noop。成功 EOF 发布 affected rows 和语句消息；退出时登记已观察统计。
 
+来源 2f4ea713beae5bdc24146b4dc9a30123bcb7e721 的 BIT MIN/MAX 修复位于局部 `compare` 入口：`TypeBit` 直接按去除前导零后的二进制字面量长度与字节序比较，同时保留原 Datum 写回。它与 Go 将 BIT 交给 string merger 的目的相同，避免 ETInt 路径和 UTF-8 lossy 转换改变 `0x00ff`、`0x0100` 以及 BIT(64) 高位边界的排序；其他类型继续使用带字段 collation 的 `Datum::Compare`。
+
 来源 fba22fa599b70bb8e688c8ca4fb6c287fd1a4d53 的 touched 列比较通过 MarkTouchedRowsByColumn 接线：合并前后目标 Datum 批量写入现有 typed Chunk，再按实际 update candidate 顺序标记 bitmap。新插入和删除行不进入 update 比较；COUNT 错误继续传播。仅改变 touched 判断，不改变聚合、快照、表写入或事务生命周期。当前适配新增两份目标列缓冲，可能增加每 chunk 内存与复制成本；未作性能基准。
 
 ## 数据与状态
@@ -48,4 +50,4 @@ Resources 继承 MutationRuntime，提供表字段、重算 reader 和可选 `(p
 
 ## 验证依据
 
-`port_37a4cd4f43_` 聚焦测试覆盖真实 FAST 写入、复合 NULL/空串键重算、原 Go FAST/COMPLETE 结果和快照；原有 mview_delta_merge_* 测试保护布局、快照状态恢复和回滚。结果记录于提交正文。
+`port_37a4cd4f43_` 聚焦测试覆盖真实 FAST 写入、复合 NULL/空串键重算、原 Go FAST/COMPLETE 结果和快照；`test_min_max_bit_merge` 与 `test_materialized_view_refresh_fast_min_max_bit` 覆盖 BIT(1/8/16/64) 快路径、删除极值重算、NULL/全 NULL 组及 BIT(64) 高位边界。原有 mview_delta_merge_* 测试保护布局、快照状态恢复和回滚。结果记录于提交正文。

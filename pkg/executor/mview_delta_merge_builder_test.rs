@@ -18,10 +18,13 @@ use crate::adapter::{AdapterResult, CascadeBatch, ChunkConfig, ExecExecutor, Exe
 use crate::builder::*;
 use crate::mview_complete_delta_apply::{MutationBatch, MutationRuntime};
 use crate::mview_delta_merge_builder::*;
-use astersql_parser_mysql::r#type::{TypeLonglong, TypeVarchar};
+use astersql_parser_mysql::r#type::{
+    NotNullFlag, TypeBit, TypeLonglong, TypeVarchar, UnsignedFlag,
+};
 use astersql_parser_types::{FieldType, NewFieldType};
 use astersql_planner_core::{MViewAggInfo, MViewAggKind as K, MViewDeltaMerge, PlanKind, PlanNode};
-use astersql_types::datum::{Datum, NewIntDatum};
+use astersql_types::datum::{Datum, NewIntDatum, NewMysqlBitDatum};
+use astersql_types::scalar::NewBinaryLiteralFromUint;
 use astersql_util_chunk as chunk;
 use astersql_util_memory::tracker::Tracker;
 use std::collections::BTreeMap;
@@ -77,6 +80,97 @@ fn minmax_plan() -> MViewDeltaMerge {
     p.full_update_key_result_col_indexes = vec![1];
     p.full_update_output_mv_offsets = vec![2, 0];
     p
+}
+
+fn bit_field(width: usize, nullable: bool) -> FieldType {
+    let mut field = NewFieldType(TypeBit);
+    field.SetFlen(width as isize);
+    field.SetCollate("binary".to_owned());
+    field.AddFlag(UnsignedFlag);
+    if !nullable {
+        field.AddFlag(NotNullFlag);
+    }
+    field
+}
+
+fn bit_datum(value: u64, width: usize) -> Datum {
+    NewMysqlBitDatum(NewBinaryLiteralFromUint(value, width.div_ceil(8) as isize))
+}
+
+fn bit_minmax_plan() -> MViewDeltaMerge {
+    let mut p = plan();
+    p.delta_column_count = 9;
+    p.mv_column_count = 4;
+    p.mv_table_pk_cols = vec![9];
+    p.group_key_mv_offsets = vec![0];
+    p.count_star_mv_offset = 1;
+    p.agg_infos = vec![
+        info(K::Min, 2, &[1, 2, 3, 4]),
+        info(K::Max, 3, &[5, 6, 7, 8]),
+        info(K::CountStar, 1, &[0]),
+    ];
+    p.full_update_inner_source = Some(PlanNode::New(2, PlanKind::IndexReader, vec![]));
+    p.full_update_inner_column_count = 3;
+    p.full_update_index_ranges = vec![vec!["key".into()]];
+    p.full_update_key_off_to_index_off = vec![0];
+    p.full_update_key_result_col_indexes = vec![2];
+    p.full_update_output_mv_offsets = vec![2, 3, 0];
+    p
+}
+
+fn bit_minmax_fields(width: usize, nullable: bool) -> Vec<FieldType> {
+    let count = NewFieldType(TypeLonglong);
+    let bit = bit_field(width, nullable);
+    vec![
+        count.clone(),
+        bit.clone(),
+        count.clone(),
+        bit.clone(),
+        count.clone(),
+        bit.clone(),
+        count.clone(),
+        bit.clone(),
+        count.clone(),
+        NewFieldType(TypeLonglong),
+        count,
+        bit.clone(),
+        bit,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bit_minmax_row(
+    width: usize,
+    delta_count: i64,
+    min_added: Option<u64>,
+    min_removed: Option<u64>,
+    max_added: Option<u64>,
+    max_removed: Option<u64>,
+    group: i64,
+    old_count: Option<i64>,
+    old_min: Option<u64>,
+    old_max: Option<u64>,
+) -> Vec<Datum> {
+    let value = |value: Option<u64>| {
+        value
+            .map(|value| bit_datum(value, width))
+            .unwrap_or_default()
+    };
+    vec![
+        NewIntDatum(delta_count),
+        value(min_added),
+        NewIntDatum(i64::from(min_added.is_some())),
+        value(min_removed),
+        NewIntDatum(i64::from(min_removed.is_some())),
+        value(max_added),
+        NewIntDatum(i64::from(max_added.is_some())),
+        value(max_removed),
+        NewIntDatum(i64::from(max_removed.is_some())),
+        NewIntDatum(group),
+        old_count.map(NewIntDatum).unwrap_or_default(),
+        value(old_min),
+        value(old_max),
+    ]
 }
 
 #[test]
@@ -416,6 +510,108 @@ impl Resources for Resource {
     }
 }
 
+struct BitResource {
+    writes: Mutex<Writes>,
+    target_fields: Vec<FieldType>,
+    recompute_value: Datum,
+}
+
+impl MutationRuntime for BitResource {
+    fn run_atomic(
+        &self,
+        apply: &mut dyn FnMut(&mut dyn MutationBatch) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut writes = self.writes.lock().unwrap();
+        let mut staged = writes.clone();
+        apply(&mut staged)?;
+        *writes = staged;
+        Ok(())
+    }
+}
+
+impl Resources for BitResource {
+    fn refresh_context(&self) -> Option<(i32, Arc<astersql_sessionctx_stmtctx::StatementContext>)> {
+        None
+    }
+
+    fn target_field_types(&self) -> Vec<FieldType> {
+        self.target_fields.clone()
+    }
+
+    fn read_full_update(
+        &self,
+        _: &PlanNode,
+        _: &ReaderSnapshot,
+        request: &LookupRequest,
+    ) -> Result<ExecutorBox, BuildError> {
+        assert_eq!(request.key_to_index, vec![0]);
+        assert_eq!(request.ranges, vec![vec!["key".to_owned()]]);
+        let rows = request
+            .keys
+            .iter()
+            .map(|key| {
+                vec![
+                    self.recompute_value.clone(),
+                    self.recompute_value.clone(),
+                    key[0].clone(),
+                ]
+            })
+            .collect();
+        Ok(Box::new(Source::new(
+            rows,
+            vec![
+                self.target_fields[2].clone(),
+                self.target_fields[3].clone(),
+                self.target_fields[0].clone(),
+            ],
+        )))
+    }
+}
+
+#[test]
+fn test_min_max_bit_merge() {
+    for (width, low, high) in [
+        (1, 0, 1),
+        (8, 127, 128),
+        (16, 255, 256),
+        (64, i64::MAX as u64, 1_u64 << 63),
+    ] {
+        let field = bit_field(width, true);
+        let low = bit_datum(low, width);
+        let high = bit_datum(high, width);
+        let null = Datum::default();
+
+        assert_eq!(
+            minmax_decision(&low, &high, &null, 1, 0, K::Min, &field).unwrap(),
+            MinMaxDecision::Old,
+            "BIT({width}) MIN must preserve the lower byte literal"
+        );
+        assert_eq!(
+            minmax_decision(&low, &high, &null, 1, 0, K::Max, &field).unwrap(),
+            MinMaxDecision::Added,
+            "BIT({width}) MAX must select the higher byte literal"
+        );
+        assert_eq!(
+            minmax_decision(&high, &low, &null, 1, 0, K::Min, &field).unwrap(),
+            MinMaxDecision::Added,
+            "BIT({width}) MIN must select the lower byte literal"
+        );
+        assert_eq!(
+            minmax_decision(&high, &low, &null, 1, 0, K::Max, &field).unwrap(),
+            MinMaxDecision::Old,
+            "BIT({width}) MAX must preserve the higher byte literal"
+        );
+        assert_eq!(
+            minmax_decision(&low, &null, &low, 0, 1, K::Min, &field).unwrap(),
+            MinMaxDecision::Recompute
+        );
+        assert_eq!(
+            minmax_decision(&high, &null, &high, 0, 1, K::Max, &field).unwrap(),
+            MinMaxDecision::Recompute
+        );
+    }
+}
+
 #[test]
 fn mview_delta_merge_executor_insert_update_delete_and_reopen() {
     let p = plan();
@@ -493,6 +689,199 @@ fn mview_delta_merge_minmax_executes_single_and_batch_at_snapshot() {
                 2
             }
         );
+    }
+}
+
+#[test]
+fn test_materialized_view_refresh_fast_min_max_bit() {
+    for width in [8, 16, 64] {
+        for nullable in [false, true] {
+            let high = 1_u64 << (width - 1);
+            let low = high - 1;
+            let max_value = high | low;
+            let zero_or_null = (!nullable).then_some(0);
+            let fields = bit_minmax_fields(width, nullable);
+            let target_fields = fields[9..].to_vec();
+            let initial = vec![
+                vec![
+                    NewIntDatum(1),
+                    NewIntDatum(1),
+                    bit_datum(low, width),
+                    bit_datum(low, width),
+                ],
+                vec![
+                    NewIntDatum(2),
+                    NewIntDatum(1),
+                    bit_datum(high, width),
+                    bit_datum(high, width),
+                ],
+                vec![
+                    NewIntDatum(3),
+                    NewIntDatum(3),
+                    bit_datum(low, width),
+                    bit_datum(high, width),
+                ],
+                vec![
+                    NewIntDatum(5),
+                    NewIntDatum(1),
+                    bit_datum(low, width),
+                    bit_datum(low, width),
+                ],
+                vec![
+                    NewIntDatum(6),
+                    NewIntDatum(1),
+                    zero_or_null
+                        .map(|value| bit_datum(value, width))
+                        .unwrap_or_default(),
+                    zero_or_null
+                        .map(|value| bit_datum(value, width))
+                        .unwrap_or_default(),
+                ],
+                vec![
+                    NewIntDatum(7),
+                    NewIntDatum(1),
+                    bit_datum(high, width),
+                    bit_datum(high, width),
+                ],
+            ];
+            let resource = Arc::new(BitResource {
+                writes: Mutex::new(Writes {
+                    rows: initial,
+                    ..Default::default()
+                }),
+                target_fields,
+                recompute_value: bit_datum(low, width),
+            });
+            let source_rows = vec![
+                bit_minmax_row(
+                    width,
+                    1,
+                    Some(high),
+                    None,
+                    Some(high),
+                    None,
+                    1,
+                    Some(1),
+                    Some(low),
+                    Some(low),
+                ),
+                bit_minmax_row(
+                    width,
+                    1,
+                    Some(low),
+                    None,
+                    Some(low),
+                    None,
+                    2,
+                    Some(1),
+                    Some(high),
+                    Some(high),
+                ),
+                bit_minmax_row(
+                    width,
+                    -2,
+                    None,
+                    Some(low),
+                    None,
+                    Some(high),
+                    3,
+                    Some(3),
+                    Some(low),
+                    Some(high),
+                ),
+                bit_minmax_row(
+                    width,
+                    1,
+                    Some(high),
+                    None,
+                    Some(high),
+                    None,
+                    4,
+                    None,
+                    None,
+                    None,
+                ),
+                bit_minmax_row(
+                    width,
+                    -1,
+                    None,
+                    Some(low),
+                    None,
+                    Some(low),
+                    5,
+                    Some(1),
+                    Some(low),
+                    Some(low),
+                ),
+                bit_minmax_row(
+                    width,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    6,
+                    Some(1),
+                    zero_or_null,
+                    zero_or_null,
+                ),
+                bit_minmax_row(
+                    width,
+                    1,
+                    Some(max_value),
+                    None,
+                    Some(max_value),
+                    None,
+                    7,
+                    Some(1),
+                    Some(high),
+                    Some(high),
+                ),
+            ];
+            let child = Source::new(source_rows, fields);
+            let mut exec = build(
+                &bit_minmax_plan(),
+                Box::new(child),
+                resource.clone(),
+                reader(),
+            )
+            .unwrap();
+            exec.Open().unwrap();
+            let mut output = exec.NewChunk();
+            exec.Next(&mut output).unwrap();
+            exec.Close().unwrap();
+
+            let writes = resource.writes.lock().unwrap();
+            let expected = [
+                (1, 2, Some(low), Some(high)),
+                (2, 2, Some(low), Some(high)),
+                (3, 1, Some(low), Some(low)),
+                (4, 1, Some(high), Some(high)),
+                (6, 1, zero_or_null, zero_or_null),
+                (7, 2, Some(high), Some(max_value)),
+            ];
+            assert_eq!(writes.rows.len(), expected.len());
+            for (group, count, min, max) in expected {
+                let row = writes
+                    .rows
+                    .iter()
+                    .find(|row| row[0].GetInt64() == group)
+                    .unwrap_or_else(|| panic!("BIT({width}) nullable={nullable}: group {group}"));
+                assert_eq!(row[1].GetInt64(), count);
+                for (actual, expected) in [(&row[2], min), (&row[3], max)] {
+                    if let Some(expected) = expected {
+                        assert!(
+                            actual.Equals(&bit_datum(expected, width)),
+                            "BIT({width}) nullable={nullable}: group {group}, actual={}",
+                            actual.String()
+                        );
+                    } else {
+                        assert!(actual.IsNull());
+                    }
+                }
+            }
+            assert!(writes.rows.iter().all(|row| row[0].GetInt64() != 5));
+        }
     }
 }
 
