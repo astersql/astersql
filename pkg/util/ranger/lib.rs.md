@@ -6,7 +6,7 @@ Ranger crate 入口，导出范围构造与比较 API。
 
 ## 核心职责
 
-组织 types、points、checker、detacher、ranger、row_count_bound 模块，提供表达式与类型模块兼容入口。
+组织 types、points、checker、detacher、ranger、row_count_bound 模块，提供表达式与类型模块兼容入口；在测试构建中显式挂载独立的 detacher、ranger、points、types 等测试模块。
 
 ## 主要符号
 
@@ -22,7 +22,7 @@ Range、Ranges、端点/范围工厂、DetachCondAndBuildRangeForIndex、RowCoun
 
 ## 依赖与调用关系
 
-复用 expression、model、types 和 rangerctx；模块内部依赖经 crate 根统一访问。
+复用 expression、model、types 和 rangerctx；模块内部依赖经 crate 根统一访问。`Cargo.toml` 设置 `autotests=false`，因此 `detacher_test.rs` 等独立测试文件由本入口使用 `#[cfg(test)]` 与 `#[path]` 显式接入。
 
 ## 错误处理与边界
 
@@ -38,4 +38,4 @@ Range、Ranges、端点/范围工厂、DetachCondAndBuildRangeForIndex、RowCoun
 
 ## 扩展指南
 
-新增范围 API 时在此导出，并将独立测试挂入已有测试模块；不将测试与生产逻辑混放。
+新增范围 API 时在此导出；新增独立测试文件时在测试模块区显式挂载，不将测试与生产逻辑混放。

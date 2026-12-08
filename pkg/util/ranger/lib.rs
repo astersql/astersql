@@ -120,6 +120,9 @@ mod migration_aster_unit_test;
 #[path = "bench_test.rs"]
 mod bench_test;
 #[cfg(test)]
+#[path = "detacher_test.rs"]
+mod detacher_test;
+#[cfg(test)]
 #[path = "points_test.rs"]
 mod points_test;
 #[cfg(test)]

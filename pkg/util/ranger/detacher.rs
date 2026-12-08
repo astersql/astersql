@@ -829,6 +829,13 @@ impl rangeDetacher<'_, '_> {
                                 res.RemainedConds,
                                 bestRange.AccessConds.clone(),
                             );
+                            // Access conditions can yield approximate ranges for prefix indexes.
+                            // Keep the chosen candidate's residual filters when replacing ranges.
+                            res.RemainedConds = AppendConditionsIfNotExist(
+                                self.sctx.ExprCtx.GetEvalCtx(),
+                                res.RemainedConds,
+                                bestRange.RemainedConds.clone(),
+                            );
                             res.Ranges = bestRange.Ranges.clone();
                             res.AccessConds = bestRange.AccessConds.clone();
                         }

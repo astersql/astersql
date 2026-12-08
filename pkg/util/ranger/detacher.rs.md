@@ -10,7 +10,7 @@
 
 1. 识别单列或复合索引前缀上的 EQ、NullEQ、IN、IS NULL 和范围谓词，合并同一列的多个约束，并保持“索引列必须从第一列连续命中”的不变量（`getPotentialEqOrInColOffset`、`ExtractEqAndInCondition`）。
 2. 分别处理 CNF 与 DNF：CNF 先取连续 EQ/IN 前缀，再为下一列附加范围；DNF 必须逐个 OR 分支都能得到 access range，否则退化为全范围并保留整体 filter（`detachCNFCondAndBuildRangeForIndex`、`detachDNFCondAndBuildRangeForIndex`）。
-3. 在多个 CNF 子项、点范围与非点范围之间选择更有选择性的结果；修复开关 `Fix54337` 控制是否尝试 subset/intersection，并在后缀列追加完成后把完整列约束与最佳 CNF 候选再次求交，`Fix44389` 控制特定非点多列结果的选择（`extractBestCNFItemRanges`、`mergeTwoCNFRanges`、`intersectAppendedRanges`、`chooseBetweenRangeAndPoint`）。
+3. 在多个 CNF 子项、点范围与非点范围之间选择更有选择性的结果；修复开关 `Fix54337` 控制是否尝试 subset/intersection，并在后缀列追加完成后把完整列约束与最佳 CNF 候选再次求交；以最佳候选的严格子集范围替换首列范围时，去重保留候选的残余过滤条件，避免前缀索引近似范围放大结果；`Fix44389` 控制特定非点多列结果的选择（`extractBestCNFItemRanges`、`mergeTwoCNFRanges`、`intersectAppendedRanges`、`chooseBetweenRangeAndPoint`）。
 4. 遵守 `rangeMaxSize` 的内存上限。范围爆炸时记录 fallback，并把未安全用于 range 的条件送回残留条件；`points2Ranges` 报告无效 TIMESTAMP 端点时也回退宽范围，但由 ranger 区分语义回退与内存记录。
 5. 为 `index(tidb_shard(a), a, ...)` 补生成列前缀条件；EQ 计算一个 shard 值，IN 展开为若干 `(tidb_shard(a)=x AND a=v)` 的析取（`AddExpr4EqAndInCondition` 及 `AddGcColumn*`）。
 6. 提供选择率估算和规则优化使用的轻量辅助：按单列提取条件、按列合并 DNF item、去重追加条件（`ExtractAccessConditionsForColumn`、`DetachCondsForColumn`、`MergeDNFItems4Col`、`AppendConditionsIfNotExist`）。
@@ -39,7 +39,7 @@
 
 其余情况走 CNF。`ExtractEqAndInCondition` 先寻找连续 EQ/IN 前缀并对同列条件求交；随后 `ranger.rs::buildRangeOnColsByCNFCond` 把第一列端点变成 ranges，再逐列用 `appendPoints2Ranges` 追加，非等值尾列则先求端点交集。前缀索引且允许合并时，代码额外保留未合并的 `pointRanges`，防止 `UnionRanges` 把点变成连续区间后无法继续追加后缀列。
 
-启用 `considerDNF` 时，代码还会递归评估各 CNF item，选择覆盖列更多的点范围或更有选择性的交集。已有 EQ/IN 前缀后，剩余列通过 `detachCondAndBuildRange` 递归构造并追加到点范围；追加产生 range-size fallback 时，尾部 access 条件重新归入 residual。没有等值前缀时，则对第一列运行 `detachColumnCNFConditions` 和 `buildCNFIndexRange`。简化入口将 `considerDNF=false`，只逐项检查下一索引列并构造 CNF range。
+启用 `considerDNF` 时，代码还会递归评估各 CNF item，选择覆盖列更多的点范围或更有选择性的交集。已有 EQ/IN 前缀后，剩余列通过 `detachCondAndBuildRange` 递归构造并追加到点范围；追加产生 range-size fallback 时，尾部 access 条件重新归入 residual。没有等值前缀时，则对第一列运行 `detachColumnCNFConditions` 和 `buildCNFIndexRange`；若最佳 CNF 候选是首列结果的严格子集，替换 range/access 条件后还会将候选的 `RemainedConds` 去重并回填，确保前缀索引产生的近似访问范围仍由原谓词过滤。简化入口将 `considerDNF=false`，只逐项检查下一索引列并构造 CNF range。
 
 后缀追加和 `EqCondCount`/`EqOrInCount` 更新完成后，`intersectAppendedRanges` 将当前完整列 ranges 与此前选出的最佳 CNF item ranges 做有序线性交集。只有交集成功且未超过配额时才替换结果，并把参与交集的条件去重并入 access/remained；比较、collator 或编码错误以及配额 fallback 都保留原扫描范围，避免把未证明安全的交集用于访问路径。
 
@@ -86,7 +86,7 @@
 
 Rust 的 `valueInfo` 虽为 `pub struct`，字段保持私有，对应 Go 未导出类型的封装意图。
 
-测试覆盖程度并不等价。Go 的 `ranger_test.go` 包含大量 SQL 级前缀索引、shard index、fallback、DNF 最小 access 数和 collation 场景；Rust 的 `ranger_test.rs` 与 `migration_aster_unit_test.rs` 已覆盖核心 EQ/DNF、前缀截断与 residual、有限配额回退、分区不合并、简化入口、binary collation，以及单列拆分。本次 `test_intersect_appended_ranges_with_full_column_constraints` 以 Go `issue72780` 的约束形状验证完整列 ranges 会与最佳 CNF 候选精确求交；当前 Rust SQL planner 对该复杂查询仍生成 `IndexFullScan`，端到端 EXPLAIN 接线属于独立规划器缺口，不扩入本提交。当前 shard-index Rust 测试也仍只证明普通非分片 EQ/IN 不被改写，没有覆盖合法 `tidb_shard` EQ/IN 的正向展开。
+测试覆盖程度并不等价。Go 的 `ranger_test.go` 包含大量 SQL 级前缀索引、shard index、fallback、DNF 最小 access 数和 collation 场景；Rust 的 `ranger_test.rs` 与 `migration_aster_unit_test.rs` 已覆盖核心 EQ/DNF、前缀截断与 residual、有限配额回退、分区不合并、简化入口、binary collation，以及单列拆分。`test_intersect_appended_ranges_with_full_column_constraints` 以 Go `issue72780` 的约束形状验证完整列 ranges 会与最佳 CNF 候选精确求交；`detacher_test.rs::test_detachcnf_cond_and_build_range_for_index_commit_379c5c4` 对齐 Go `issue73063`，验证 DNF 最佳候选替换首列范围后仍保留前缀索引残余过滤。当前 Rust SQL planner 对前一复杂查询仍生成 `IndexFullScan`，端到端 EXPLAIN 接线属于独立规划器缺口，不扩入本提交。当前 shard-index Rust 测试也仍只证明普通非分片 EQ/IN 不被改写，没有覆盖合法 `tidb_shard` EQ/IN 的正向展开。
 
 ## 扩展指南
 

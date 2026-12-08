@@ -769,7 +769,37 @@ fn test_range_intersection() {
     let (store, _domain) = CreatePlannerTestStoreAndDomain();
     let mut setup_tk = TestKit::new(store.clone());
     prepare_range_intersection_fixture(&mut setup_tk);
+    setup_tk.MustExec("use test", Vec::new());
+    setup_tk.MustExec(
+        "create table r (a int, b varchar(20), c int, key idx(a,b(1)))",
+        Vec::new(),
+    );
+    setup_tk.MustExec(
+        "insert into r values (1,'xa',1),(1,'xz',1),(1,'ya',1),(2,'zz',1),(3,'aa',1),(1,'xz',0)",
+        Vec::new(),
+    );
     drop(setup_tk);
+
+    // Go 379c5c45e37 / issue73063: the prefix range includes `xa`, so the
+    // `b > 'xx'` predicate must remain a filter on the a=1 branch. Conversely,
+    // that predicate must not filter the a>2 branch.
+    for fix_control in ["54337:OFF,44389:OFF", "", "54337:OFF,44389:ON"] {
+        let mut tk = TestKit::new(store.clone());
+        tk.MustExec("use test", Vec::new());
+        tk.MustExec(
+            &format!("set tidb_opt_fix_control='{fix_control}'"),
+            Vec::new(),
+        );
+        for index_hint in ["force index(idx)", "ignore index(idx)"] {
+            assert_query_rows(
+                &tk,
+                &format!(
+                    "select * from r {index_hint} where ((a=1 and b>'xx') or a>2) and c=1 order by a,b,c"
+                ),
+                &[&["1", "xz", "1"], &["1", "ya", "1"], &["3", "aa", "1"]],
+            );
+        }
+    }
 
     std::thread::scope(|scope| {
         for cascades in [false, true] {
