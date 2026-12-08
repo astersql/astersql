@@ -210,6 +210,64 @@ fn planner_issue_execution_regressions_preserve_query_results() {
     .Check(Rows(&[]));
 }
 
+/// Go b0bd1604893 / issue 72560：NULL 或可变常量参与列的加减时，索引顺序
+/// 不能替代显式排序；严格非 NULL 常量仍可利用索引顺序。
+#[test]
+#[allow(non_snake_case)]
+fn TestPlannerIssueRegressions() {
+    let mut tk = new_testkit();
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec(
+        "create table t_order_null (id int primary key, c int not null, key i(c))",
+        Vec::new(),
+    );
+    tk.MustExec(
+        "insert into t_order_null values (1, 30), (2, 10), (3, 20)",
+        Vec::new(),
+    );
+    tk.MustExec("analyze table t_order_null", Vec::new());
+
+    for order_by in [
+        "null-c desc, id",
+        "null-c, id",
+        "c-null, id",
+        "null+c desc, id",
+        "c+null, id",
+    ] {
+        for index_hint in ["use index(i)", "ignore index(i)"] {
+            let sql = format!(
+                "select /* issue:72560 */ id from t_order_null {index_hint} order by {order_by}"
+            );
+            tk.MustQuery(&sql, Vec::new()).Check(Rows(&["1", "2", "3"]));
+        }
+    }
+
+    let query = "select /* issue:72560 */ id from t_order_null use index(i) order by 1-c desc, id";
+    tk.MustQuery(query, Vec::new())
+        .Check(Rows(&["2", "3", "1"]));
+    let plan = tk.MustQuery(&format!("explain format = 'brief' {query}"), Vec::new());
+    plan.MultiCheckContain(&["index:i(c)".to_owned(), "keep order:true".to_owned()]);
+    plan.CheckNotContain("Sort");
+
+    tk.MustExec("set @@tidb_enable_prepared_plan_cache = 1", Vec::new());
+    tk.MustExec(
+        "prepare order_null_stmt from 'select /* issue:72560 */ id from t_order_null use index(i) order by nullif(?, 0) - c desc, id'",
+        Vec::new(),
+    );
+    tk.MustExec("set @p = 1", Vec::new());
+    for _ in 0..2 {
+        tk.MustQuery("execute order_null_stmt using @p", Vec::new())
+            .Check(Rows(&["2", "3", "1"]));
+    }
+    tk.MustQuery("select @@last_plan_from_cache", Vec::new())
+        .Check(Rows(&["1"]));
+    tk.MustExec("set @p = 0", Vec::new());
+    tk.MustQuery("execute order_null_stmt using @p", Vec::new())
+        .Check(Rows(&["1", "2", "3"]));
+    tk.MustQuery("select @@last_plan_from_cache", Vec::new())
+        .Check(Rows(&["1"]));
+}
+
 /// 继续覆盖 Go 回归中的错误分类、用户变量计划和分区 NULL-safe 比较。
 #[test]
 fn planner_issue_boundary_regressions_keep_errors_and_plan_shape() {

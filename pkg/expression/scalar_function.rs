@@ -562,6 +562,9 @@ impl ScalarFunction {
     }
 
     /// 识别仅由加、减、取负和常量包裹的单列排序键，并累计是否需要反转排序方向。
+    ///
+    /// 加减法的常量操作数必须不可变且非 NULL；否则表达式可能恒为 NULL，或在
+    /// prepared plan 的后续执行中变为 NULL，不能沿用底层列的索引顺序。
     pub fn GetSingleColumn(&self, reverse: bool) -> (Option<&Column>, bool) {
         let args = self.GetArgs();
         match self.FuncName.L.as_str() {
@@ -1020,7 +1023,7 @@ fn single_column_from_binary(
     reverse: bool,
     subtraction: bool,
 ) -> (Option<&Column>, bool) {
-    if args[1].as_any().is::<Constant>() {
+    if is_non_null_constant(args[1].as_ref()) {
         if let Some(column) = args[0].as_any().downcast_ref::<Column>() {
             return (Some(column), reverse);
         }
@@ -1028,7 +1031,7 @@ fn single_column_from_binary(
             return scalar.GetSingleColumn(reverse);
         }
     }
-    if args[0].as_any().is::<Constant>() {
+    if is_non_null_constant(args[0].as_ref()) {
         let direction = if subtraction { !reverse } else { reverse };
         if let Some(column) = args[1].as_any().downcast_ref::<Column>() {
             return (Some(column), direction);
@@ -1038,6 +1041,14 @@ fn single_column_from_binary(
         }
     }
     (None, false)
+}
+
+/// 只有严格常量且当前值非 NULL，才可安全参与排序键的单列归约。
+fn is_non_null_constant(expr: &dyn Expression) -> bool {
+    let Some(constant) = expr.as_any().downcast_ref::<Constant>() else {
+        return false;
+    };
+    constant.ConstLevel() == ConstStrict && !constant.Value.IsNull()
 }
 
 /// Construct a resolved object directly; its SQL name is never a synthetic registry alias.

@@ -16,7 +16,7 @@ Go 对照：[`scalar_function.go`](./scalar_function.go)
 - 维护普通哈希与规范哈希，分别服务于结构身份、缓存/集合比较和可交换或等价比较式的语义判等。
 - 支持表达式树改写：去关联、索引解析、虚拟表达式索引解析、列重映射、遍历和克隆。
 - 转发字符集、排序规则、 coercibility、repertoire、显式字符集标记与内存估算等元数据。
-- 为排序键分析识别 `列 ± 常量`、`常量 ± 列` 和一元负号等可归约为单列的形态。
+- 为排序键分析识别 `列 ± 常量`、`常量 ± 列` 和一元负号等可归约为单列的形态；加减法只接受严格、不可变且非 NULL 的常量操作数。
 
 本文件不实现具体 SQL 函数算法；算法位于各 `builtin_*` 实现。它也不负责函数名到 PB signature 的编码，那部分在 `expr_to_pb.rs` 等文件中。
 
@@ -36,7 +36,7 @@ Go 对照：[`scalar_function.go`](./scalar_function.go)
 - `NewFunctionWithInit/NewFunction/NewFunctionBase/NewFunctionTryFold/NewFunctionInternal`：公开构造策略。`NewFunctionInternal` 记录错误后返回 `None`，只供旧内部调用。
 - `defaultScalarFunctionCheck`：拒绝元数据尚未初始化的 `GROUPING` 节点。
 - `ResolveIndices/ResolveIndicesByVirtualExpr/RemapColumn/Decorrelate`：递归改写子节点；公开解析与重映射路径先克隆，避免改写共享树。
-- `GetSingleColumn`、`single_column_from_unary/binary`：分析排序键等价列及方向翻转。
+- `GetSingleColumn`、`single_column_from_unary/binary`、`is_non_null_constant`：分析排序键等价列及方向翻转；拒绝 NULL、参数标记和 deferred constant，避免错误沿用索引顺序。
 - `ScalarFuncs2Exprs`、`emptyScalarFunctionSize`、`MemoryUsage`：动态表达式转换和内存估算辅助。
 
 ## 执行流程
@@ -65,6 +65,8 @@ Go 对照：[`scalar_function.go`](./scalar_function.go)
 
 `typeInferForNull` 只替换确为 `Constant`、类型为 `TypeNull` 且值为 NULL 的参数；它不会改变非 NULL 参数，也不会在全 NULL、全非 NULL或少于两个参数时工作。
 
+排序键归约把 `ConstLevel::ConstStrict` 与 `Datum::IsNull()` 作为共同边界。普通非 NULL 常量可保留底层列的顺序关系；NULL 常量会让算术结果对所有行均为 NULL，参数标记和 deferred constant 则可能在缓存计划的后续执行中变为 NULL，因此三者都不能据此省略 `Sort`。
+
 ## 依赖与调用关系
 
 上游直接证据：
@@ -92,6 +94,7 @@ Go 对照：[`scalar_function.go`](./scalar_function.go)
 - `Eval` 对未支持的 `EvalType` 返回显式错误；各具体 `Eval*` 原样传播 builtin 错误。ENUM 转换服从 `TypeCtx` 的截断策略。
 - `StringWithCtx` 的 CAST 分支和多处类型/哈希路径假定 `RetType` 存在；手工构造无返回类型节点会 panic。
 - `GetSingleColumn` 辅助函数按合法运算符元数直接索引参数；只应传入已完成函数签名校验的 `+`、`-`、一元负号节点。
+- `GetSingleColumn` 对加减法的常量侧同时检查 `ConstStrict` 与非 NULL；放宽任一条件都会使 prepared plan 或 `ORDER BY NULL ± col` 错误复用索引顺序。
 - 规范哈希是语义等价的工程化归一规则，不是任意 SQL 等价证明；扩展规则前必须确认 NULL、溢出、排序规则和副作用语义允许重排。
 - `Equal` 在双方普通哈希均已生成时直接比较哈希，是快速路径；调用者必须在参数原地变化后清除旧缓存，否则可能得到陈旧结果。测试模式的 `assertCheckHashCode` 用重算来捕捉这一错误。
 
@@ -112,6 +115,8 @@ Go 来源 `7fa5afdeb8412ec26fd848054a9bc1f703a2eb90` 的压缩 SQL 接线：Eval
 语言层差异主要是所有权和错误表示：Go 的接口/指针切片映射为 `Box<dyn ...>` 与 `Vec`，可空 `*FieldType` 映射为 `Option<FieldType>`，三返回值求值映射为 `Result<(T, bool), Error>`。Go 回调可返回替换后的 `*ScalarFunction`，Rust `ScalarFunctionCallBack` 原地修改 `&mut ScalarFunction`；当前默认检查和初始化用途仍能表达，但若未来 Go 回调需要用完全不同节点替换对象，Rust 签名需要同步扩展。
 
 Go `typeInferForNull` 仅在原类型不已经满足特定条件时克隆；Rust 对所有匹配的 NULL 常量都克隆并设置推导类型。结果不变量相同：NULL 采用非 NULL 操作数类型且清除 `NotNullFlag`，但分配细节可能不同。
+
+Go 来源提交 `b0bd16048934d29fa6c95c3d237bce514a69f262` 收紧了 `GetSingleColumn` 的常量条件。Rust 对应实现使用 `Constant::ConstLevel()` 排除参数标记和 deferred expression，并用 `Datum::IsNull()` 排除 NULL；普通严格常量、一元负号和减法方向翻转保持原逻辑。
 
 Rust `Eval` 对未知 `EvalType` 返回错误，而当前 Go `switch` 没有显式 default；这是更明确的边界失败。Rust `NewFunctionInternal` 用 `Option` 表示 Go 的可能 nil 表达式。
 

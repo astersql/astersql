@@ -30,6 +30,76 @@ fn int_column(unique_id: i64) -> Column {
     )
 }
 
+/// 构造只用于表达式树形状测试的二元标量函数。
+fn binary_scalar_function(
+    name: &str,
+    left: Box<dyn Expression>,
+    right: Box<dyn Expression>,
+) -> ScalarFunction {
+    ScalarFunction {
+        FuncName: ast::NewCIStr(name),
+        RetType: Some(*types::NewFieldType(mysql::TypeLonglong)),
+        Function: Box::new(crate::planner_bridge_kernel::BuiltinGroupingImplSig::new(
+            vec![left, right],
+        )),
+        hashcode: Vec::new(),
+        canonicalhashcode: Vec::new(),
+    }
+}
+
+/// Go b0bd1604893：只有不可变且非 NULL 的常量操作数才能把排序键归约为单列。
+#[test]
+fn test_get_single_column_commit_b0bd160() {
+    let strict = Constant::with_type(
+        types::NewIntDatum(5),
+        *types::NewFieldType(mysql::TypeLonglong),
+    );
+    let strict_plus_column =
+        binary_scalar_function(ast::Plus, Box::new(strict), Box::new(int_column(11)));
+    let (column, descending) = strict_plus_column.GetSingleColumn(false);
+    assert_eq!(column.map(|column| column.UniqueID), Some(11));
+    assert!(!descending);
+
+    let null_minus_column =
+        binary_scalar_function(ast::Minus, Box::new(NewNull()), Box::new(int_column(12)));
+    let (column, descending) = null_minus_column.GetSingleColumn(false);
+    assert!(column.is_none());
+    assert!(!descending);
+
+    let column_plus_null =
+        binary_scalar_function(ast::Plus, Box::new(int_column(13)), Box::new(NewNull()));
+    let (column, descending) = column_plus_null.GetSingleColumn(false);
+    assert!(column.is_none());
+    assert!(!descending);
+
+    let mut parameter = Constant::with_type(
+        types::NewIntDatum(5),
+        *types::NewFieldType(mysql::TypeLonglong),
+    );
+    parameter.ParamMarker = Some(ParamMarker::new(0));
+    let parameter_minus_column =
+        binary_scalar_function(ast::Minus, Box::new(parameter), Box::new(int_column(14)));
+    let (column, descending) = parameter_minus_column.GetSingleColumn(false);
+    assert!(column.is_none());
+    assert!(!descending);
+
+    let deferred_source = binary_scalar_function(
+        ast::Plus,
+        Box::new(int_column(15)),
+        Box::new(NewSignedOne()),
+    );
+    let deferred = Constant::with_deferred(
+        types::NewIntDatum(5),
+        *types::NewFieldType(mysql::TypeLonglong),
+        deferred_source,
+    );
+    let deferred_plus_column =
+        binary_scalar_function(ast::Plus, Box::new(deferred), Box::new(int_column(16)));
+    let (column, descending) = deferred_plus_column.GetSingleColumn(false);
+    assert!(column.is_none());
+    assert!(!descending);
+}
+
 /// 语义相等依赖规范哈希；不同列应判定不等，且重复比较不改缓存。
 #[test]
 fn semantic_equality_uses_canonical_identity_and_rejects_different_columns() {
