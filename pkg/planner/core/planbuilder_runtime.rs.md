@@ -24,6 +24,7 @@
 - `RuntimeExecute`：用 `Arc<dyn Plan>` 保持 prepared plan 生命周期，复制目标 schema，并支持缓存克隆。
 - `RuntimeAnalyze`/`RuntimeSimple`：分别保留 `crate::Analyze` 和原始 `ast::NodeRef`；两者都显式拒绝计划缓存克隆。
 - `PlanBuilder`：已初始化的构建状态；除了 `Build`/`BuildNodeRef`，还暴露访问信息、hint 状态、优化标志、FOR UPDATE 状态、FTS 信号和查询块偏移操作。
+- `PlanBuilder::projNameIndex`：当前普通宽投影的临时 `FieldNameIndex`；初始化为空，不跨语句复用，由投影入口按嵌套作用域保存、替换和恢复。
 - `PendingPlanBuilder`：未持有 session/InfoSchema 的配置阶段；`noExecution`、`allowCastArray`、`withResultSetBuilder`、`withDataSourceProvider` 是链式选项，`Init` 才生成 `PlanBuilder`。
 
 本文件没有条件编译项；唯一的全局状态是惰性初始化、只读的 `EMPTY_EXPLAIN_STATS`。
@@ -45,7 +46,7 @@
 
 ## 数据与状态
 
-`PlanBuilder` 是单次构建过程的可变状态中心。`outerSchemas`/`outerNames`/`outerCTEs` 和 `outerBlockExpand` 描述嵌套查询环境；`qbOffset`、`tableHintInfo`、`hintState` 将 hint 绑定到查询块；`colMapper`、`allNames`、`correlatedAggMapper` 服务于列解析和相关聚合；`visitInfo` 在构建期间累积权限检查材料，并由 `optimize.rs::buildPlan` 去重后写入 `StmtCtx` 的逻辑计划表集合。
+`PlanBuilder` 是单次构建过程的可变状态中心。`outerSchemas`/`outerNames`/`outerCTEs` 和 `outerBlockExpand` 描述嵌套查询环境；`qbOffset`、`tableHintInfo`、`hintState` 将 hint 绑定到查询块；`colMapper`、`allNames`、`correlatedAggMapper` 服务于列解析和相关聚合；`projNameIndex` 只缓存当前宽投影的输入名字；`visitInfo` 在构建期间累积权限检查材料，并由 `optimize.rs::buildPlan` 去重后写入 `StmtCtx` 的逻辑计划表集合。
 
 `inUpdateStmt`、`inDeleteStmt`、`isForUpdateRead`、`inStraightJoin` 是影响下游构建决策的动态模式位。UPDATE/DELETE 构建在调用内部结果集 builder 前保存旧值，调用后立即恢复，因此出错也不会泄漏语句模式。`nonViableFTSMatch` 与 `predicateMatchSeen` 是上层多轮优化的信号；它们属于当前 builder，不是全局状态。
 
@@ -86,6 +87,7 @@ Rust 保留了重要语义：从 session 初始化 no-decorrelate/semi-join 开�
 - Go `cteInfo` 含完整的递归计划、统计、storage ID、inline 策略和 consumer count；本文件的 `CteInfo` 只承担子查询可见性检查所需的两个标志，更完整的 Rust CTE 环境在 `logical_plan_builder_runtime::CteEnvironment`。
 - Go `handleColHelper` 保存 table ID 到 handle columns 的 map 栈，可合并并读取尾部 map；本 Rust `HandleColHelper` 仅保存作用域计数。Rust DELETE 直接从已构建的 `DataSource` 树收集 handle 与列布局，不可把这一精简误解为 Go helper 能力已完整移植。
 - Go builder 保留 expression-rewriter pool 和更多 view/partition/CTE/lateral 状态；Rust 注释明确说每次 rewrite 拥有已重置的本地 rewriter，因此不含 pool。
+- 来源提交 `8626dd7860717679b217b000637ab97fdc3df515` 新增的 `projNameIndex` 位于本 Rust 运行时 builder，而不是同仓的轻量骨架 `planbuilder.rs`；这是实际 parser→PlanBuilder→expression rewriter 调用链的对应字段。它只缓存投影字段名索引，不进入 `ResetForReuse` 的可复用配置。
 - Go `GetOptFlag` 还会在 sampling 时返回 0；本 Rust 实现直接返回 `optFlag`。扩展 sampling 语义时需专门对齐，不应假设现有 getter 已等价。
 
 Rust 直接回归 `pkg/planner/core/planbuilder_runtime_test.rs::init_uses_the_session_no_decorrelate_setting_like_go` 只验证了 Init 的 no-decorrelate 对齐。更广的 Go 语义证据来自 `planbuilder_test.go`、`logical_plans_test.go` 和 `integration_test.go`，其中包括 INSERT 权限、UPDATE 等值条件、DELETE 列裁剪、EXPLAIN ANALYZE DML 和嵌套虚拟 generated-column UPDATE。

@@ -30,6 +30,7 @@
 - `build_select_source`、`build_result_set_runtime`、`build_join_runtime`、`build_lateral_join_runtime`、`build_table_source_runtime`（第 3950、4032、4070、4365、4569 行）负责 FROM、Join/Lateral 和表源。
 - `install_declared_index_paths`/`install_hypothetical_indexes`（第 5006、5111 行）把 INDEX/MERGE/HYPO_INDEX 及 TiKV/TiFlash hint 落入 `DataSource`。 FORCE INDEX 只指定部分唯一索引时保留表扫描候选，供下推谓词无法证明索引条件时使用。
 - `build_select_projection`（第 5415 行）生成最终选择列表、辅助排序列和输出名；别名解析/相关聚合子查询预构建位于第 5639–5858 行。
+- `PROJ_NAME_INDEX_THRESHOLD` 与 `build_select_projection_with_name_index`：当选择字段和输入字段都至少为 32 时，在普通 SELECT 投影作用域安装一次字段名索引；嵌套投影临时替换并在成功或错误返回后恢复外层索引。
 - `build_limit_runtime`、`read_limit_value`、`build_distinct_runtime`（第 5888、5958、5988 行）是可独立测试的运行时边界构造器。
 - `impl PlanBuilder`（第 6033 行）提供 `buildLimit`、`buildDistinct`、`buildApplyWithJoinType`、`buildSemiApply`、私有 `buildSemiJoin` 与 `buildMaxOneRow`。
 - `resetCTECheckForSubQuery`、`appendDynamicVisitInfo`（第 6248、6256 行）是重导出的尾部辅助 API。
@@ -46,7 +47,7 @@
 4. `build_select_runtime_inner` 先建立 WITH 环境并设置列裁剪标志，再由 `build_select_source` 形成 FROM 树。它在 WHERE 前为相关聚合预构建子查询源，随后重写谓词；恒假条件降为零行 `LogicalTableDual`，普通条件产生 `LogicalSelection`，缓存表的 `LogicalUnionScan` 同时保留一份条件。
 5. 锁读在 FROM/WHERE 上方、聚合/窗口/最终投影下方插入 `LogicalLock`；FOR UPDATE 同时递归标记所有 `DataSource::IsForUpdateRead`。UPDATE 使用的 SELECT 形 AST 走专用短路，只处理 ORDER/LIMIT，避免重复最终投影。
 6. 普通 SELECT 校验 `ONLY_FULL_GROUP_BY` 与 `GROUPING()` 参数，收集聚合和窗口表达式。聚合阶段建立 group-by/aggregate mapper、HAVING；窗口阶段解析命名窗口继承和 frame，按规格分组构造窗口节点，并用前后投影安置参数与最终输出。
-7. `build_select_projection` 建立 SELECT 列、别名和 ORDER BY 辅助列；之后按语句属性附加 DISTINCT、Sort/TopN 优化标志与 LIMIT，并清理仅在当前查询定义的 CTE 名称。
+7. `build_select_projection` 先按 32 字段阈值决定是否索引输入 `OutputNames`，再由 `build_select_projection_with_name_index` 建立 SELECT 列、别名和 ORDER BY 辅助列；离开投影时恢复此前索引。之后按语句属性附加 DISTINCT、Sort/TopN 优化标志与 LIMIT，并清理仅在当前查询定义的 CTE 名称。
 8. `BuildBorrowedResultSetNode` 恢复调用前的 CTE 环境，对完整树执行 `RecheckLogicalCTE` 后返回。
 
 普通投影、窗口选择投影与聚合后投影为计算表达式分配新 `Column` 时，先由返回类型建立列元数据；仅当返回类型的 `EvalType` 为字符串时，再把表达式的 repertoire 写入新列。这样 ASCII 字符串表达式不会在投影边界退化为 Unicode，同时 JSON 等非字符串结果继续使用类型派生的 Unicode repertoire，保持 Go `buildProjectionField` 的条件顺序与边界。
@@ -62,6 +63,7 @@ FROM/JOIN 流程递归构建左右结果集。普通 join 按类型设置 Schema
 - **Schema 与名称必须同步**：几乎每个新算子都成对调用 `SetSchema`/`SetOutputNames`，再 `SetChildren`。Union、CTE、外连接、Apply 会新分配列 ID或清除 NOT NULL；公共列合并和辅助列投影必须保持列数、顺序与名称一致。
 - **投影 repertoire**：直接输入列沿用原列；计算表达式的新列只在字符串返回类型上复制表达式 repertoire。JSON 列必须保留 `Column::Repertoire` 按类型得到的 Unicode 值，不能把表达式 repertoire 无条件写入 Schema。
 - **PlanBuilder 可变状态**：本文件读写 `optFlag`、`curClause`、`runtimeCTEs`、`tableHintInfo`、`subQueryHintFlags`、`inStraightJoin`、`outerSchemas`、`outerNames`、`isForUpdateRead`、`visitInfo`、handle 映射和 CTE 信息。临时覆盖通常保存旧值并在子构建结束后恢复。
+- **宽投影索引作用域**：`projNameIndex` 仅在当前普通 SELECT 投影构建期间存在；窄投影会显式暂停外层索引，宽嵌套投影安装自己的索引，返回后恢复。表达式重写器还会用准确切片身份二次校验，防止子查询改变输入计划后误用旧索引。
 - **优化标志**：谓词产生 predicate pushdown/key info/simplification；Union/Distinct/Limit/Apply 等分别开启列裁剪、聚合下推、TopN 下推、decorrelate、常量传播、投影消除、semi-join rewrite 等规则。新算子若漏设标志，计划虽可构建但后续行为可能偏离 Go。
 - **CTE 共享状态**：`Arc<RwLock<StatsInfo>>` 允许多个 CTE 读者共享 seed 统计；CTE 类本身经引用类型共享。`runtimeCTEs` 是按构建栈隔离的普通 `HashMap`，不是全局注册表。
 - **列 ID 与计划 ID**：通过 expression/plan context 分配；源码特别保持 Go 的节点初始化顺序，因为 ID 会出现在裁剪与计划快照中。Union 先初始化 UnionAll 再建立各臂投影；相关聚合也会真实预构建子查询源，而不是仅做语义探测。
@@ -125,6 +127,7 @@ Rust 不是逐行同名：它把 Go 文件的大型 `PlanBuilder` 方法群拆�
 - Rust `build_select_runtime(_inner)` ↔ Go `buildSelect`（第 4290 行）；FROM/WHERE/聚合/窗口/投影/排序/LIMIT 的相对顺序和临时状态恢复均以 Go 为契约。
 - Rust LIMIT/DISTINCT ↔ Go `buildLimit`（第 2607 行）和 `buildDistinct`（第 2004 行）。Rust 单测明确固定 offset/count 饱和、缺省 count 为零、FirstRow 聚合等 Go 可观察行为。
 - Rust `build_select_projection`/`build_select_projection_with_windows`/`build_post_aggregation_projection` 的新列构造 ↔ Go `buildProjectionField`。来源提交 `787e9e1eba902dab7434b75af8107d280da6ab08` 只允许字符串结果用表达式 repertoire 覆盖类型默认值；JSON 结果仍为 Unicode。
+- 来源提交 `8626dd7860717679b217b000637ab97fdc3df515` 的 `buildProjection` 字段名索引落在 Rust 实际生产入口 `build_select_projection`：阈值同为 32，索引作用域覆盖字段重写并在嵌套调用后恢复。Rust 的 wildcard 已直接按 schema 展开、不重复做字段名查找；索引主要服务至少 32 个显式列引用的宽投影。
 
 ## 扩展指南
 

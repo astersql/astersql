@@ -630,6 +630,8 @@ pub struct PlanBuilder {
     pub qbOffset: Vec<i32>,
     /// 累积的输出列名切片。
     pub allNames: Vec<expression::types::NameSlice>,
+    /// 当前宽投影输入列名索引；只服务于仍覆盖同一 NameSlice 的重写器。
+    pub(crate) projNameIndex: Option<expression::FieldNameIndex>,
     /// 相关聚合表达式映射。
     pub correlatedAggMapper: HashMap<String, expression::ExprBox>,
     /// 子查询上下文标志。
@@ -746,6 +748,7 @@ impl PendingPlanBuilder {
                 handleHelper: HandleColHelper::default(),
                 qbOffset: Vec::new(),
                 allNames: Vec::new(),
+                projNameIndex: None,
                 correlatedAggMapper: HashMap::new(),
                 subQueryCtx: 0,
                 subQueryHintFlags: 0,

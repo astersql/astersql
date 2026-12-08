@@ -484,6 +484,23 @@ pub fn rewriteWithPreprocess(
     rewriteExprNode(&mut rewriter, expr_node, as_scalar)
 }
 
+/// 返回表达式重写器针对当前计划实际使用的 schema 与字段名切片。
+fn rewriterSchemaAndNames(
+    plan: &dyn logicalop::LogicalPlan,
+) -> (&expression::Schema, &types::NameSlice) {
+    if let Some(join) = plan.as_any().downcast_ref::<logicalop::LogicalJoin>()
+        && let Some(schema) = &join.FullSchema
+    {
+        return (schema, &join.FullNames);
+    }
+    (plan.Schema(), plan.OutputNames())
+}
+
+/// 返回表达式重写器针对当前计划实际使用的字段名切片。
+pub(crate) fn rewriterNames(plan: &dyn logicalop::LogicalPlan) -> &types::NameSlice {
+    rewriterSchemaAndNames(plan).1
+}
+
 /// 构造绑定当前计划 schema/names 的 expressionRewriter。
 pub fn getExpressionRewriter<'a>(
     builder: &'a mut PlanBuilder,
@@ -492,19 +509,11 @@ pub fn getExpressionRewriter<'a>(
 ) -> expressionRewriter<'a> {
     let mut rewriter = expressionRewriter::new(ctx, plan, builder);
     if let Some(plan_context) = rewriter.planCtx.as_ref() {
-        if let Some(join) = plan_context
-            .plan
-            .as_any()
-            .downcast_ref::<logicalop::LogicalJoin>()
-        {
-            if let Some(schema) = &join.FullSchema {
-                rewriter.schema = Some(schema.Clone());
-                rewriter.names = join.FullNames.Shallow();
-                return rewriter;
-            }
-        }
-        rewriter.schema = Some(plan_context.plan.Schema().Clone());
-        rewriter.names = plan_context.plan.OutputNames().Shallow();
+        let (schema, names) = rewriterSchemaAndNames(plan_context.plan.as_ref());
+        let schema = schema.Clone();
+        let names = names.Shallow();
+        rewriter.schema = Some(schema);
+        rewriter.names = names;
     }
     rewriter
 }
@@ -527,21 +536,25 @@ pub fn rewriteExprNode(
         return Err(errors::Trace(error));
     }
     if let (Some(context), Some(column_len)) = (rewriter.planCtx.as_mut(), original_column_len) {
-        let mut names = context.plan.OutputNames().Shallow();
-        names.0.truncate(column_len);
-        while names.0.len() < context.plan.Schema().Len() {
-            names.0.push(Some(types::EmptyName.clone()));
+        if context.plan.Schema().Len() != column_len
+            || context.plan.OutputNames().0.len() != column_len
+        {
+            let mut names = context.plan.OutputNames().Shallow();
+            names.0.truncate(column_len);
+            while names.0.len() < context.plan.Schema().Len() {
+                names.0.push(Some(types::EmptyName.clone()));
+            }
+            // After rewriting finished, only old columns are visible.
+            // e.g. select * from t where t.a in (select t1.a from t1);
+            // The output columns before we enter the subquery are the columns from t.
+            // But when we leave the subquery `t.a in (select t1.a from t1)`, we got a Apply operator
+            // and the output columns become [t.*, t1.*]. But t1.* is used only inside the subquery. If there's another filter
+            // which is also a subquery where t1 is involved. The name resolving will fail if we still expose the column from
+            // the previous subquery.
+            // So here we just reset the names to empty to avoid this situation.
+            // TODO: implement ScalarSubQuery and resolve it during optimizing. In building phase, we will not change the plan's structure.
+            context.plan.SetOutputNames(names);
         }
-        // After rewriting finished, only old columns are visible.
-        // e.g. select * from t where t.a in (select t1.a from t1);
-        // The output columns before we enter the subquery are the columns from t.
-        // But when we leave the subquery `t.a in (select t1.a from t1)`, we got a Apply operator
-        // and the output columns become [t.*, t1.*]. But t1.* is used only inside the subquery. If there's another filter
-        // which is also a subquery where t1 is involved. The name resolving will fail if we still expose the column from
-        // the previous subquery.
-        // So here we just reset the names to empty to avoid this situation.
-        // TODO: implement ScalarSubQuery and resolve it during optimizing. In building phase, we will not change the plan's structure.
-        context.plan.SetOutputNames(names);
     }
 
     let plan = rewriter
@@ -5114,6 +5127,53 @@ pub fn shouldRemapRedundantBaseColumn(
     name.Redundant && !name.OrigTblName.L.is_empty()
 }
 
+#[cfg(test)]
+pub(crate) type FieldNameLookupHookForTest = Box<dyn FnMut(&ast::ColumnName, bool)>;
+
+#[cfg(test)]
+thread_local! {
+    static FIELD_NAME_LOOKUP_HOOK_FOR_TEST: std::cell::RefCell<Option<FieldNameLookupHookForTest>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn setFieldNameLookupHookForTest(hook: Option<FieldNameLookupHookForTest>) {
+    FIELD_NAME_LOOKUP_HOOK_FOR_TEST.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn notifyFieldNameLookupForTest(column: &ast::ColumnName, indexed: bool) {
+    FIELD_NAME_LOOKUP_HOOK_FOR_TEST.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(column, indexed);
+        }
+    });
+}
+
+/// 优先使用仍覆盖当前计划字段名切片的宽投影索引，否则保持全扫描语义。
+fn findFieldName(
+    rewriter: &expressionRewriter<'_>,
+    column_name: &ast::ColumnName,
+) -> Result<Option<usize>, errors::Error> {
+    let indexed = rewriter.planCtx.as_ref().and_then(|plan_context| {
+        let names = rewriterNames(plan_context.plan.as_ref());
+        plan_context
+            .builder
+            .projNameIndex
+            .as_ref()
+            .filter(|index| index.Covers(names))
+            .map(|index| index.FindFieldName(column_name))
+    });
+    if let Some(result) = indexed {
+        #[cfg(test)]
+        notifyFieldNameLookupForTest(column_name, true);
+        return result;
+    }
+    #[cfg(test)]
+    notifyFieldNameLookupForTest(column_name, false);
+    expression::FindFieldName(&rewriter.names, column_name)
+}
+
 // toColumn 对应 Go 的同名函数；保留参数、返回值、关键分支与错误传播，外部类型待 Rust 模块接线。
 /// 列名格式化为字符串。
 fn columnNameString(column_name: &ast::ColumnName) -> String {
@@ -5133,7 +5193,7 @@ pub fn toColumn(rewriter: &mut expressionRewriter<'_>, node: &ast::ExprNode) {
     let ast::ExprKind::Column(column_name) = &node.Kind else {
         return;
     };
-    let index = match expression::FindFieldName(&rewriter.names, column_name) {
+    let index = match findFieldName(rewriter, column_name) {
         Ok(index) => index,
         Err(_) => {
             rewriter.err = Some(

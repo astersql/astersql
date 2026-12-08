@@ -5472,8 +5472,32 @@ fn resolve_projection_input_expression(
     Box::new(function)
 }
 
-/// 构建 SELECT 列表投影。
+/// 宽投影开始复用字段名索引的选择字段/输入列下限。
+const PROJ_NAME_INDEX_THRESHOLD: usize = 32;
+
+/// 构建 SELECT 列表投影，并在调用期间安装、最终恢复当前投影的字段名索引。
 fn build_select_projection(
+    builder: &mut PlanBuilder,
+    select: &crate::ast::SelectStmt,
+    source: logicalop::LogicalPlanRef,
+    table_info: Option<&expression::model::TableInfo>,
+    query_block: i32,
+) -> Result<logicalop::LogicalPlanRef, expression::Error> {
+    let previous_index = builder.projNameIndex.take();
+    let input_names = crate::expression_rewriter::rewriterNames(source.as_ref());
+    if select.Fields.Fields.len() >= PROJ_NAME_INDEX_THRESHOLD
+        && input_names.0.len() >= PROJ_NAME_INDEX_THRESHOLD
+    {
+        builder.projNameIndex = Some(expression::NewFieldNameIndex(input_names));
+    }
+    let result =
+        build_select_projection_with_name_index(builder, select, source, table_info, query_block);
+    builder.projNameIndex = previous_index;
+    result
+}
+
+/// 在调用方管理好的字段名索引作用域内构建 SELECT 列表投影。
+fn build_select_projection_with_name_index(
     builder: &mut PlanBuilder,
     select: &crate::ast::SelectStmt,
     mut source: logicalop::LogicalPlanRef,

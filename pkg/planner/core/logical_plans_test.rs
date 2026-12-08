@@ -28,11 +28,157 @@ use physicalop_dependency as physicalop;
 use rule_dependency as rule;
 
 use super::main_test::{
-    FixtureExpected, build_runtime_for_test, logical_optimize_default_for_test,
-    logical_optimize_for_test, logical_optimize_partition_fixture_for_test,
-    logical_optimize_with_agg_pushdown_for_test, logical_plan_string,
-    optimize_query_without_post_with_window_concurrency_for_test, plan_fixture,
+    FixtureExpected, build_logical_for_test, build_runtime_for_test,
+    logical_optimize_default_for_test, logical_optimize_for_test,
+    logical_optimize_partition_fixture_for_test, logical_optimize_with_agg_pushdown_for_test,
+    logical_plan_string, optimize_query_without_post_with_window_concurrency_for_test,
+    plan_fixture,
 };
+
+#[test]
+#[allow(non_snake_case)]
+fn TestNameResolver() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    const COLUMNS: [&str; 12] = [
+        "a", "b", "c", "d", "e", "c_str", "d_str", "e_str", "f", "g", "h", "i_date",
+    ];
+    let fields = |aliases: &[&str]| {
+        aliases
+            .iter()
+            .flat_map(|alias| {
+                COLUMNS
+                    .iter()
+                    .map(move |column| format!("{alias}.{column}"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let outer = fields(&["t1", "t2", "t3"]);
+    let inner = fields(&["s1", "s2", "s3"]);
+    let from = "from t t1, t t2, t t3";
+
+    struct Case {
+        sql: String,
+        indexed: Vec<(&'static str, usize)>,
+        scanned: Vec<(&'static str, usize)>,
+        ambiguous: bool,
+    }
+    let mut scalar_fields = outer[..24].to_vec();
+    scalar_fields.push("(select max(s.a) from t s where s.b = t1.c)".to_owned());
+    scalar_fields.extend_from_slice(&outer[24..]);
+    let mut nested_fields = outer[..24].to_vec();
+    nested_fields.push(format!(
+        "exists (select {} from t s1, t s2, t s3 where s1.a = t1.a)",
+        inner.join(", ")
+    ));
+    nested_fields.extend_from_slice(&outer[24..]);
+    let mut ambiguous_fields = outer.clone();
+    ambiguous_fields.push("a".to_owned());
+    let cases = vec![
+        Case {
+            sql: format!("select {} {from}", outer.join(", ")),
+            indexed: vec![("t1", 12), ("t2", 12), ("t3", 12)],
+            scanned: Vec::new(),
+            ambiguous: false,
+        },
+        Case {
+            sql: format!("select {} {from}", scalar_fields.join(", ")),
+            indexed: vec![("t1", 12), ("t2", 12)],
+            scanned: vec![("s", 2), ("t1", 1), ("t3", 12)],
+            ambiguous: false,
+        },
+        Case {
+            sql: format!("select {} {from}", nested_fields.join(", ")),
+            indexed: vec![("t1", 12), ("t2", 12), ("s1", 12), ("s2", 12), ("s3", 12)],
+            scanned: vec![("s1", 1), ("t1", 1), ("t3", 12)],
+            ambiguous: false,
+        },
+        Case {
+            sql: format!("select {} {from}", ambiguous_fields.join(", ")),
+            indexed: vec![("t1", 12), ("t2", 12), ("t3", 12), ("", 1)],
+            scanned: Vec::new(),
+            ambiguous: true,
+        },
+    ];
+
+    for case in cases {
+        let lookups = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+        let captured = Rc::clone(&lookups);
+        crate::expression_rewriter::setFieldNameLookupHookForTest(Some(Box::new(
+            move |column, indexed| {
+                captured
+                    .borrow_mut()
+                    .push((column.Table.L.clone(), indexed));
+            },
+        )));
+        let result = build_logical_for_test(&case.sql);
+        crate::expression_rewriter::setFieldNameLookupHookForTest(None);
+
+        let mut got_indexed = HashMap::<String, usize>::new();
+        let mut got_scanned = HashMap::<String, usize>::new();
+        for (table, indexed) in lookups.borrow().iter() {
+            let target = if *indexed {
+                &mut got_indexed
+            } else {
+                &mut got_scanned
+            };
+            *target.entry(table.clone()).or_default() += 1;
+        }
+        let expected_indexed = case
+            .indexed
+            .iter()
+            .map(|(table, count)| ((*table).to_owned(), *count))
+            .collect::<HashMap<_, _>>();
+        let expected_scanned = case
+            .scanned
+            .iter()
+            .map(|(table, count)| ((*table).to_owned(), *count))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(got_indexed, expected_indexed, "indexed: {}", case.sql);
+        assert_eq!(got_scanned, expected_scanned, "scanned: {}", case.sql);
+        if case.ambiguous {
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("expected ambiguous field error: {}", case.sql),
+            };
+            assert!(
+                error.contains("ambiguous"),
+                "expected ambiguous field error: {}",
+                case.sql
+            );
+            continue;
+        }
+
+        let (_, plan) = result.unwrap_or_else(|error| panic!("{}: {error}", case.sql));
+        let projection = plan
+            .as_any()
+            .downcast_ref::<logicalop::LogicalProjection>()
+            .unwrap_or_else(|| panic!("top plan is not projection: {}", case.sql));
+        let child = projection.Children().first().expect("projection child");
+        for (index, expression) in projection.Exprs.iter().enumerate() {
+            let Some(column) = expression.as_column() else {
+                continue;
+            };
+            let Some(name) = projection.OutputNames().0[index].as_ref() else {
+                continue;
+            };
+            if name.TblName.L.is_empty() {
+                continue;
+            }
+            let child_index = child
+                .Schema()
+                .ColumnIndex(column)
+                .expect("projected input column remains in child schema");
+            let child_name = child.OutputNames().0[child_index]
+                .as_ref()
+                .expect("projected input column keeps its name");
+            assert_eq!(name.TblName.L, child_name.TblName.L, "{}", case.sql);
+            assert_eq!(name.ColName.L, child_name.ColName.L, "{}", case.sql);
+        }
+    }
+}
 
 /// 按 Go 用例名返回显式优化规则标志组合；`None` 表示使用 PlanBuilder 默认标志。
 fn fixture_flags(name: &str) -> Option<u64> {

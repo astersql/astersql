@@ -40,7 +40,8 @@ fn names(fields: Vec<Arc<types::FieldName>>) -> types::NameSlice {
 }
 
 #[test]
-fn find_field_name_matches_every_go_case() {
+#[allow(non_snake_case)]
+fn TestFindFieldName() {
     struct Case {
         label: &'static str,
         names: types::NameSlice,
@@ -138,18 +139,90 @@ fn find_field_name_matches_every_go_case() {
             expected: Some(0),
             ambiguous: false,
         },
+        Case {
+            label: "Interleaved names across tables",
+            names: names(vec![
+                f("db", "t1", "a", false),
+                f("db", "t1", "col", false),
+                f("db", "t2", "a", false),
+                f("db", "t2", "col", false),
+            ]),
+            column: column("", "t2", "col"),
+            expected: Some(3),
+            ambiguous: false,
+        },
+        Case {
+            label: "Interleaved names, unqualified is ambiguous",
+            names: names(vec![
+                f("db", "t1", "col", false),
+                f("db", "t1", "b", false),
+                f("db", "t2", "col", false),
+            ]),
+            column: column("", "", "col"),
+            expected: None,
+            ambiguous: true,
+        },
+        Case {
+            label: "Empty names",
+            names: types::NameSlice(Vec::new()),
+            column: column("", "", "col"),
+            expected: None,
+            ambiguous: false,
+        },
     ];
     for case in cases {
         let result = FindFieldName(&case.names, &case.column);
+        let indexed = NewFieldNameIndex(&case.names).FindFieldName(&case.column);
         if case.ambiguous {
             let error = result.expect_err(case.label).to_string();
+            let indexed_error = indexed.expect_err(case.label).to_string();
             assert!(
-                error.contains("db.tbl.col") && error.contains("ambiguous"),
+                error.contains(&case.column.Name.O) && error.contains("ambiguous"),
                 "{}: {error}",
                 case.label
             );
+            assert_eq!(indexed_error, error, "{}", case.label);
         } else {
-            assert_eq!(result.unwrap(), case.expected, "{}", case.label);
+            let result = result.unwrap();
+            assert_eq!(result, case.expected, "{}", case.label);
+            assert_eq!(indexed.unwrap(), result, "{}", case.label);
+        }
+    }
+
+    let exact = names(vec![
+        f("db", "t", "a", false),
+        f("db", "t", "b", false),
+        f("db", "t", "c", false),
+        f("db", "t", "d", false),
+    ]);
+    let index = NewFieldNameIndex(&exact);
+    assert!(index.Covers(&exact));
+    assert!(!index.Covers(&exact.Shallow()));
+    assert!(!index.Covers(&types::NameSlice(exact.0[..3].to_vec())));
+    assert!(!index.Covers(&types::NameSlice(Vec::new())));
+    assert!(
+        !NewFieldNameIndex(&types::NameSlice(Vec::new())).Covers(&types::NameSlice(Vec::new()))
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn BenchmarkFindFieldName() {
+    // Stable Rust has no built-in benchmark harness in this crate. Exercise the
+    // same wide-projection workload as the Go benchmark as a behavioral test.
+    for size in [32usize, 1000, 4000] {
+        let fields = names(
+            (0..size)
+                .map(|index| field("db", "tbl", &format!("c{index}"), false))
+                .collect(),
+        );
+        let index = NewFieldNameIndex(&fields);
+        for position in 0..size {
+            let ast_column = column("db", "tbl", &format!("c{position}"));
+            assert_eq!(
+                index.FindFieldName(&ast_column).unwrap(),
+                FindFieldName(&fields, &ast_column).unwrap()
+            );
         }
     }
 }
@@ -165,6 +238,12 @@ fn find_field_name_skips_unusable_and_absent_rust_entries() {
     ]);
     assert_eq!(
         FindFieldName(&fields, &column("db", "tbl", "col")).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        NewFieldNameIndex(&fields)
+            .FindFieldName(&column("db", "tbl", "col"))
+            .unwrap(),
         Some(2)
     );
 }

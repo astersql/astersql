@@ -11,7 +11,8 @@
 1. `ParseSimpleExprWithTableInfo` 保留面向旧外部仓库的兼容入口，把单个 `TableInfo` 转成 `WithTableInfo("", table_info)` 构建选项后转交 `ParseSimpleExpr`。
 2. `ParseSimpleExpr` 拒绝空输入，把表达式包装为 `select <expression>`，优先使用 `BuildContext::ParseSQL` 提供的会话解析器，否则创建默认 `parser::New()`；解析告警追加到当前 `EvalContext`，首条语句的首个投影表达式交给 `BuildSimpleExpr`。
 3. `FindFieldName` 在 `types::NameSlice` 中按列名及可选的库名、表名解析唯一位置，跳过空槽位和 `NotExplicitUsable` 项，并处理 `Redundant` 字段与真正歧义。
-4. `FindFieldNameIdxByColName` 为只需要列名的简单场景返回首个匹配下标；未找到以 `None` 表示。
+4. `FieldNameIndex` 为宽字段名切片建立“首位置 + 同名下一位置”索引；只有原始非空 `Vec` 的地址与长度都未变化时 `Covers` 才允许复用，并保持全扫描的候选顺序、冗余列优先级和错误。
+5. `FindFieldNameIdxByColName` 为只需要列名的简单场景返回首个匹配下标；未找到以 `None` 表示。
 
 这些函数只做入口规范化、选择和委派，不负责执行表达式、维护 schema，或决定具体标量函数语义。
 
@@ -20,10 +21,11 @@
 - `ParseSimpleExprWithTableInfo(ctx, expression_text, table_info) -> Result<Box<dyn Expression>, Error>`：兼容门面。它不复制构建逻辑，唯一的语义增量是生成 `WithTableInfo` 选项。
 - `ParseSimpleExpr<'a>(ctx, expression_text, options) -> Result<Box<dyn Expression>, Error>`：文本解析主入口。`options: Vec<BuildOption<'a>>` 的生命周期允许构建选项借用表等外部元数据；成功值是动态分派的表达式对象。
 - `FindFieldName(names, ast_column) -> Result<Option<usize>, Error>`：限定名查找。`Some(i)` 表示唯一选中的槽位，`None` 表示无匹配，`Err` 表示存在两个非冗余候选。
+- `NewFieldNameIndex` / `FieldNameIndex::{Covers, FindFieldName}`：逆序构造同名位置链，并在宽投影重复解析列名时只访问同名候选。
 - `FindFieldNameIdxByColName(names, column_name) -> Option<usize>`：不检查库、表、可用性或冗余标志，只按 `ColName.L` 返回首项。
 - 间接关键符号 `BuildSimpleExpr`（`pkg/expression/expression.rs`）：从 `BUILD_SIMPLE_EXPR_FACTORY` 取得已安装的构建函数；未安装时返回 `BuildSimpleExpr factory is not installed`。因此本文件的解析成功不等于表达式构建一定成功。
 
-本文件没有模块级可变状态、常量、类型、trait、条件编译项或私有辅助函数；四个定义均为公开函数。
+本文件没有模块级可变状态或条件编译项。`findFieldName` 是全扫描与索引查找共享的私有规则实现；索引保存字段名的浅拷贝、原切片地址/长度、首位置映射和下一位置链。
 
 ## 执行流程
 
@@ -36,7 +38,7 @@
 5. 从第一条语句向下检查 `ast::SelectStmt -> Fields -> first field -> Expr`。形状不符分别返回“未得到 SELECT”或“字段列表为空”的错误。
 6. 调用 `BuildSimpleExpr(ctx, expression, options)`，把构建结果或错误直接返回。
 
-`FindFieldName` 对 `NameSlice` 做一次顺序扫描。候选必须非空、可显式引用、列名相等；AST 中非空的 schema/table 还必须与候选匹配。首个候选先记录；后续若任一候选为 `Redundant`，保留非冗余者（两个都冗余则保留较早项）；若已有项与新项都非冗余，则立即构造包含限定列名的 ambiguous 错误。扫描结束返回记录的位置或 `None`。其时间复杂度为 O(n)，除歧义错误路径拼接名称外不分配与候选数成比例的额外状态。
+`FindFieldName` 对 `NameSlice` 做一次顺序扫描。`FieldNameIndex::FindFieldName` 从目标小写列名的首位置开始沿 `next` 升序访问；被略过的位置正是全扫描会因列名不同而跳过的位置。两条路径共享其余规则：候选必须非空、可显式引用，AST 中非空的 schema/table 必须匹配；冗余与非冗余同名时保留非冗余者，两个有效非冗余候选立即报 ambiguous。全扫描为 O(n)，索引探测为 O(k)，其中 k 是同名列数；建索引为 O(n) 时间和 O(n) 空间。
 
 ## 数据与状态
 
@@ -45,6 +47,7 @@
 - 唯一可观察副作用是把 parser 告警追加到 `ctx.GetEvalCtx()`。表达式构建器也可能依据 `BuildContext` 和 `BuildOption` 读取上下文或元数据，但其状态约束属于 `BuildSimpleExpr` 的实现边界。
 - 名称比较使用 `ast::CIStr` 的小写字段 `.L`，所以依赖上游已经建立的规范化值，而不是在此处重新进行大小写折叠。
 - `FindFieldName` 的局部 `found: Option<usize>` 是扫描状态；它不修改 `NameSlice`。Rust 的 `NameSlice` 可含 `None`，本实现将其跳过，这是 Go 指针切片在正常调用中没有显式表达的安全边界。
+- `FieldNameIndex` 的 `source_pointer/source_len` 只用于身份校验；实际查找读取创建时的 `NameSlice::Shallow()`。因此元素相同但重新分配的浅拷贝不会误命中，长度变化也会回退全扫描。
 
 ## 依赖与调用关系
 
@@ -54,6 +57,7 @@
 - `ParseSimpleExpr -> BuildContext::ParseSQL` 或 `parser::New().ParseSQL`，随后调用 `EvalContext::AppendWarning` 与 `BuildSimpleExpr`。
 - `BuildSimpleExpr -> BUILD_SIMPLE_EXPR_FACTORY`（`pkg/expression/expression.rs`）；该工厂把 AST 构建实现与本入口解耦。
 - `FindFieldName` 依赖 `types::NameSlice`、`types::FieldName` 和 `ast::ColumnName` 的命名/可用性标志。
+- `NewFieldNameIndex` 由规划器宽投影入口构造，`expression_rewriter` 仅在 `Covers` 当前计划的准确字段名切片时使用。
 
 RustCodeGraph 显示 `ParseSimpleExpr` 的生产调用者跨越表与 DDL/规划路径，例如 `pkg/table/constraint.rs::buildConstraintExpression`、`pkg/table/column.rs::getColDefaultExprValue`、`pkg/table/tables/canonical_partition_expr.rs::build`、`pkg/ddl/storage_class.rs::{compare_range,is_unsigned,range_value}`、`pkg/ddl/split_region.rs::policy_bounds` 与 planner 的 `partial_index_always_meets_constraints`。兼容入口还由 `pkg/table/tables/tables.rs::table_from_meta_for_validation` 使用。
 
@@ -71,7 +75,7 @@ RustCodeGraph 显示 `ParseSimpleExpr` 的生产调用者跨越表与 DDL/规划
 
 ## 并发与资源生命周期
 
-本文件不创建线程、异步任务、锁、通道、事务、网络连接或文件句柄。四个函数均只有调用栈局部状态；名称查找是只读的，可由多个线程并发调用，前提是传入类型本身满足调用环境的共享约束。
+本文件不创建线程、异步任务、锁、通道、事务、网络连接或文件句柄。名称查找与建好后的索引探测均为只读；索引不延长原 `NameSlice` 的身份有效期，调用方必须先用 `Covers` 校验当前切片。
 
 `ParseSimpleExpr` 对共享状态的唯一写入是 `EvalContext::AppendWarning`，其同步与生命周期由具体 `BuildContext`/`EvalContext` 实现负责。本函数不会缓存解析器或表达式，也不会延长 `table_info`、AST 或构建选项借用超过返回过程。返回的 `Box<dyn Expression>` 拥有表达式对象；临时 SQL、AST 容器和告警向量在函数结束时释放。
 
@@ -80,9 +84,10 @@ RustCodeGraph 显示 `ParseSimpleExpr` 的生产调用者跨越表与 DDL/规划
 - Go `ParseSimpleExprWithTableInfo` 同样是外部兼容入口并标记 deprecated；Rust 注释建议新调用直接使用 `ParseSimpleExpr` 与 `WithTableInfo`。
 - 两版 `ParseSimpleExpr` 都拒绝空串、包装成 `select ...`、优先采用上下文 SQL parser、追加 warnings，最后调用 `BuildSimpleExpr`。Rust 用 `Option<Result<...>>` 表达上下文是否提供 parser，并对 SELECT/字段 AST 形状增加显式检查。
 - 两版 `FindFieldName` 都使用 `.L` 比较名称，空 schema/table 充当通配限定，跳过不可显式引用列，优先非冗余候选，并在两个非冗余候选冲突时报告 field-list 歧义。Rust 还跳过 `NameSlice` 中的 `None`；返回的 `Option<usize>` 对应 Go 的索引与 `-1` 哨兵。
+- 来源提交 `8626dd7860717679b217b000637ab97fdc3df515` 的 `FieldNameIndex` 已移植：两版都按小写列名建立升序位置链，只覆盖建索引时的同一非空切片，并复用完整匹配/歧义语义。
 - `FindFieldNameIdxByColName` 的 Rust `Some(index)/None` 对应 Go 的 `index/-1`，均返回首个同列名项。
 
-Go 测试把优化后的 `FindFieldName` 与保留的原实现逐例比较，并含 10 至 10000 项的基准；Rust 独立测试复刻同一组语义案例，另外覆盖 `None` 槽、`NotExplicitUsable`、首匹配、空输入和上下文 parser 优先级。Rust 测试没有复刻 Go benchmark，因此本文不宣称两版具有实测等价性能。
+Go 测试把索引查找与全扫描逐例比较并包含宽切片基准；Rust 独立测试同样比较普通、交错、歧义、不可用、空输入和 32/1000/4000 列批量解析结果，并验证精确切片覆盖。稳定 Rust 用例复刻基准工作负载但不做计时断言，因此不宣称两版具有实测等价性能。
 
 ## 扩展指南
 

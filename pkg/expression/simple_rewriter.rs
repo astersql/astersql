@@ -19,6 +19,7 @@
 // 并按库/表/列名在字段名切片中解析唯一列下标。
 
 use crate::*;
+use std::collections::HashMap;
 
 /// 兼容旧外部仓库的入口；新调用应直接使用 ParseSimpleExpr 与 WithTableInfo。
 pub fn ParseSimpleExprWithTableInfo(
@@ -69,12 +70,29 @@ pub fn FindFieldName(
     names: &types::NameSlice,
     ast_column: &ast::ColumnName,
 ) -> Result<Option<usize>, Error> {
+    findFieldName(names, ast_column, None, None)
+}
+
+/// `FindFieldName` 的共享实现；提供索引时只遍历同名列，并保持原切片顺序。
+fn findFieldName(
+    names: &types::NameSlice,
+    ast_column: &ast::ColumnName,
+    first: Option<&HashMap<String, usize>>,
+    next: Option<&[Option<usize>]>,
+) -> Result<Option<usize>, Error> {
     let db_name = &ast_column.Schema.L;
     let table_name = &ast_column.Table.L;
     let column_name = &ast_column.Name.L;
     let mut found: Option<usize> = None;
 
-    for (index, name) in names.0.iter().enumerate() {
+    let mut position = first
+        .map(|first| first.get(column_name).copied())
+        .unwrap_or_else(|| (!names.0.is_empty()).then_some(0));
+    while let Some(index) = position {
+        position = next
+            .map(|next| next[index])
+            .unwrap_or_else(|| (index + 1 < names.0.len()).then_some(index + 1));
+        let name = &names.0[index];
         let Some(name) = name.as_deref() else {
             continue;
         };
@@ -116,6 +134,49 @@ pub fn FindFieldName(
         found = Some(index);
     }
     Ok(found)
+}
+
+/// 按小写列名索引 `NameSlice`，供宽投影重复解析字段时复用。
+pub struct FieldNameIndex {
+    names: types::NameSlice,
+    source_pointer: usize,
+    source_len: usize,
+    first: HashMap<String, usize>,
+    next: Vec<Option<usize>>,
+}
+
+/// 为当前字段名切片建立按列名串联、位置升序的索引。
+pub fn NewFieldNameIndex(names: &types::NameSlice) -> FieldNameIndex {
+    let mut first = HashMap::with_capacity(names.0.len());
+    let mut next = vec![None; names.0.len()];
+    for index in (0..names.0.len()).rev() {
+        let Some(name) = names.0[index].as_deref() else {
+            continue;
+        };
+        next[index] = first.get(&name.ColName.L).copied();
+        first.insert(name.ColName.L.clone(), index);
+    }
+    FieldNameIndex {
+        names: names.Shallow(),
+        source_pointer: names.0.as_ptr() as usize,
+        source_len: names.0.len(),
+        first,
+        next,
+    }
+}
+
+impl FieldNameIndex {
+    /// 仅当参数仍是建索引时的同一非空 Vec 和同一长度时返回 true。
+    pub fn Covers(&self, names: &types::NameSlice) -> bool {
+        self.source_len > 0
+            && names.0.len() == self.source_len
+            && names.0.as_ptr() as usize == self.source_pointer
+    }
+
+    /// 使用索引解析字段名；匹配、冗余列优先级和歧义错误与全扫描一致。
+    pub fn FindFieldName(&self, ast_column: &ast::ColumnName) -> Result<Option<usize>, Error> {
+        findFieldName(&self.names, ast_column, Some(&self.first), Some(&self.next))
+    }
 }
 
 /// 仅按列名返回首个匹配下标；None 对应 Go 的 -1。
