@@ -2260,6 +2260,37 @@ pub fn popExistsSubPlan(
     }
 }
 
+/// 逐列构造 IN 子查询的等值连接条件，并按需标记 NULL-aware 操作数。
+pub(crate) fn buildInSubqueryConditions(
+    rewriter: &mut expressionRewriter<'_>,
+    left: &dyn expression::Expression,
+    inner_columns: &[expression::Column],
+    mark_in_operand: bool,
+) -> Result<Vec<expression::ExprBox>, errors::Error> {
+    let eval_context = rewriter.sctx.GetEvalCtx();
+    let mut on_conditions = Vec::with_capacity(inner_columns.len());
+    for (index, column) in inner_columns.iter().enumerate() {
+        let mut lhs = if inner_columns.len() > 1 {
+            expression::GetFuncArg(left, index)
+        } else {
+            left.CloneExpr()
+        };
+        let mut rhs = Box::new(column.Clone()) as expression::ExprBox;
+        // When both operands are non-null, an ordinary equality suffices.
+        if mark_in_operand
+            && (!expression::ExprNotNull(eval_context, lhs.as_ref())
+                || !expression::ExprNotNull(eval_context, rhs.as_ref()))
+        {
+            // Mark both sides. If projection elimination replaces the inner column
+            // with a constant, the outer column's mark keeps the EQ NULL-aware.
+            lhs = expression::SetExprColumnInOperand(lhs);
+            rhs = expression::SetExprColumnInOperand(rhs);
+        }
+        on_conditions.push(constructBinaryOpFunction(rewriter, lhs, rhs, ast::EQ)?);
+    }
+    Ok(on_conditions)
+}
+
 // handleInSubquery 对应 Go 的同名函数；保留参数、返回值、关键分支与错误传播，外部类型待 Rust 模块接线。
 /// 处理 IN/NOT IN 子查询。
 pub fn handleInSubquery(
@@ -2280,7 +2311,7 @@ pub fn handleInSubquery(
         if let Some(error) = rewriter.err.take() {
             return Err(error);
         }
-        let mut left = rewriter
+        let left = rewriter
             .ctxStack
             .last()
             .ok_or_else(|| errors::New("IN-subquery left expression is empty"))?
@@ -2294,52 +2325,33 @@ pub fn handleInSubquery(
         if left_length != subquery_plan.Schema().Len() {
             return Err(expression::ErrOperandColumns.GenWithStackByArgs(left_length));
         }
+        // AntiSemiJoin, LeftOuterSemiJoin and AntiLeftOuterSemiJoin need to
+        // distinguish UNKNOWN from FALSE when comparing nullable IN operands.
         let mark_in_operand = *Not
             || (was_scalar && !canTreatInSubqueryAsExistsForFilter(rewriter, Some(plan_context)));
-        let right = if subquery_plan.Schema().Len() == 1 {
-            let mut column = subquery_plan.Schema().Columns[0].Clone();
-            if mark_in_operand
-                && (!expression::ExprNotNull(rewriter.sctx.GetEvalCtx(), left.as_ref())
-                    || !expression::ExprNotNull(rewriter.sctx.GetEvalCtx(), &column))
-            {
-                column.InOperand = true;
-                left = expression::SetExprColumnInOperand(left);
-            }
-            Box::new(column) as expression::ExprBox
-        } else {
-            let mut arguments = Vec::with_capacity(subquery_plan.Schema().Len());
-            for (index, source_column) in subquery_plan.Schema().Columns.iter().enumerate() {
-                let mut column = source_column.Clone();
-                if mark_in_operand {
-                    let left_argument = expression::GetFuncArg(left.as_ref(), index);
-                    if !expression::ExprNotNull(rewriter.sctx.GetEvalCtx(), left_argument.as_ref())
-                        || !expression::ExprNotNull(rewriter.sctx.GetEvalCtx(), &column)
-                    {
-                        column.InOperand = true;
-                        let scalar = left
-                            .as_any_mut()
-                            .downcast_mut::<expression::ScalarFunction>()
-                            .expect("multi-column IN left operand is ROW");
-                        scalar.GetArgsMut()[index] =
-                            expression::SetExprColumnInOperand(left_argument);
-                    }
-                }
-                arguments.push(Box::new(column) as expression::ExprBox);
-            }
-            let return_type = arguments[0].GetType(rewriter.sctx.GetEvalCtx()).DeepCopy();
-            newFunction(rewriter, ast::RowFunc, return_type, arguments)?
-        };
-        let mut check_condition =
-            constructBinaryOpFunction(rewriter, left.CloneExpr(), right.CloneExpr(), ast::EQ)?;
+        let mut on_conditions = buildInSubqueryConditions(
+            rewriter,
+            left.as_ref(),
+            &subquery_plan.Schema().Columns,
+            mark_in_operand,
+        )?;
 
-        // If the leftKey and the rightKey have different collations, don't convert the sub-query to an inner-join
-        // since when converting we will add a distinct-agg upon the right child and this distinct-agg doesn't have the right collation.
-        // To keep it simple, we forbid this converting if they have different collations.
-        // tested by TestCollateSubQuery.
-        let left_type = left.GetType(rewriter.sctx.GetEvalCtx());
-        let right_type = right.GetType(rewriter.sctx.GetEvalCtx());
-        let collations_compatible =
-            collate::CompatibleCollate(left_type.GetCollate(), right_type.GetCollate());
+        // The inner join rewrite adds a DISTINCT that groups by the inner key's
+        // collation. If that groups values differently from the join comparison,
+        // the rewrite can change the result. See TestCollateSubQuery.
+        let right_collation = if left_length > 1 {
+            // Preserve the row-level check: the former RHS ROW used the connection collation.
+            rewriter.sctx.GetCharsetInfo().1
+        } else {
+            subquery_plan.Schema().Columns[0]
+                .GetType(rewriter.sctx.GetEvalCtx())
+                .GetCollate()
+                .to_owned()
+        };
+        let collations_compatible = collate::CompatibleCollate(
+            left.GetType(rewriter.sctx.GetEvalCtx()).GetCollate(),
+            &right_collation,
+        );
         let correlated = coreusage::ExtractCorColumnsBySchema4LogicalPlan(
             subquery_plan.as_ref(),
             plan_context.plan.Schema(),
@@ -2412,7 +2424,6 @@ pub fn handleInSubquery(
             plan_context.builder.optFlag |= rule::FLAG_EMPTY_SELECTION_ELIMINATOR;
             let mut distinct_length = subquery_plan.Schema().Len();
             let mut distinct_child = subquery_plan;
-            let mut join_condition = check_condition;
             // IN-subquery rewrite turns:
             //   outer_col IN (SELECT inner_col ...)
             // into:
@@ -2424,7 +2435,7 @@ pub fn handleInSubquery(
             // To keep semantics equivalent to IN, we project the RHS comparison expression first,
             // then distinct on that projected key.
             if left_length == 1 {
-                if let Some(equal_condition) = join_condition
+                if let Some(equal_condition) = on_conditions[0]
                     .as_any()
                     .downcast_ref::<expression::ScalarFunction>()
                     .filter(|function| function.FuncName.L == ast::EQ)
@@ -2460,7 +2471,7 @@ pub fn handleInSubquery(
                         projection.SetOutputNames(output_names);
                         projection.SetChildren(vec![plan_context.plan.take()]);
                         plan_context.plan.replace(Box::new(projection));
-                        join_condition = constructBinaryOpFunction(
+                        on_conditions[0] = constructBinaryOpFunction(
                             rewriter,
                             Box::new(projection_column),
                             rhs,
@@ -2468,7 +2479,7 @@ pub fn handleInSubquery(
                         )?;
                     }
                 }
-                if let Some(equal_condition) = join_condition
+                if let Some(equal_condition) = on_conditions[0]
                     .as_any()
                     .downcast_ref::<expression::ScalarFunction>()
                     .filter(|function| function.FuncName.L == ast::EQ)
@@ -2507,7 +2518,7 @@ pub fn handleInSubquery(
                         distinct_length = 1;
                         // Rebuild join condition against the projected key; this preserves
                         // the same coercion behavior while preventing duplicate matches.
-                        join_condition = constructBinaryOpFunction(
+                        on_conditions[0] = constructBinaryOpFunction(
                             rewriter,
                             left.CloneExpr(),
                             Box::new(projection_column),
@@ -2543,7 +2554,7 @@ pub fn handleInSubquery(
                 .extend(distinct.OutputNames().0.iter().cloned());
             join.SetOutputNames(output_names);
             join.SetChildren(vec![plan_context.plan.take(), distinct]);
-            join.AttachOnConds(expression::SplitCNFItems(join_condition.as_ref()));
+            join.AttachOnConds(on_conditions);
             // set FullSchema and FullNames for this join
             let inherited_full_schema = {
                 let children = join.Children();
@@ -2570,7 +2581,7 @@ pub fn handleInSubquery(
             let new_plan = plan_context.builder.buildSemiApply(
                 plan_context.plan.take(),
                 subquery_plan,
-                expression::SplitCNFItems(check_condition.as_ref()),
+                on_conditions,
                 was_scalar,
                 *Not,
                 semi_rewrite,

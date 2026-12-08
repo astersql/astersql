@@ -26,6 +26,7 @@
 - `rewriterSchemaAndNames` / `rewriterNames`：统一普通计划与带 `FullSchema/FullNames` 的 Join 名字空间；`findFieldName` 在 `PlanBuilder::projNameIndex` 精确覆盖该名字切片时走索引，否则回退 `expression::FindFieldName`。
 - `Enter` / `Leave`：访问器分派中心。`Enter` 提前处理映射后的聚合/窗口与各类子查询、维护折叠/祖先状态；`Leave` 根据节点种类消费子表达式并压入结果。
 - `constructBinaryOpFunction`：处理标量和行值比较；行的 `=`/`<=>` 合成 CNF，`!=` 合成 DNF，大小比较展开为字典序 DNF。
+- `buildInSubqueryConditions`：按左右列位置逐项构造 `IN` 子查询等值条件；需要区分 UNKNOWN 与 FALSE 时分别标记两侧 `InOperand`，避免先合成 ROW 比较再拆分。
 - `buildSubquery`、`handleExistSubquery`、`handleInSubquery`、`handleCompareSubquery`、`handleScalarSubquery`：子查询主干。
 - `matchAgainstToExpression`、`ftsNativeViable`、`matchAgainstToBuiltin`、`matchAgainstToLike`：全文检索双路径。
 - `toColumn`、`findFieldNameFromNaturalUsingJoin`、`resolveRedundantColumnFromNaturalUsingJoinPlan`：普通列、相关列以及 NATURAL/USING 冗余列解析。
@@ -37,7 +38,7 @@
 
 遍历时，AST 的 `Accept` 调用 `Enter` 后递归子节点，再调用 `Leave`。每个普通叶子或复合节点最终向 `ctxStack`/`ctxNameStk` 同步压入一个结果；复合节点按子节点数弹栈。`rewriteExprNode` 检查错误与最终栈深度，拒绝多列 ROW 作为标量，并返回“可选表达式 + 可能已插入 Apply/Join 的计划”。若 schema 长度和 output names 长度都未变化，它不再替换字段名 `Vec`，从而保留宽投影索引的准确切片身份；只有子查询等改变计划列布局时才重建并隐藏临时名称。
 
-子查询流程是：`buildSubquery` 暂存并恢复 outer schema/names、window specs、subquery context 与 hint flags；具体 handler 检查左右列数和 collation，提取相关列，解释 `NO_DECORRELATE`/`SEMI_JOIN_REWRITE`。相关子查询或含 CTE consumer 的子计划通常进入 Apply/SemiApply；无相关标量子查询可调用 `DoOptimize` 后通过 `eval_subquery_first_row` 规划期求值，EXPLAIN 非 ANALYZE 且启用不求值选项时则注册 `ScalarSubQueryExpr`。`IN` 在满足会话开关、非 NOT、非标量、无相关列且 collation 兼容时可改写为 InnerJoin + 比较域上的 Distinct，否则构造 SemiApply。
+子查询流程是：`buildSubquery` 暂存并恢复 outer schema/names、window specs、subquery context 与 hint flags；具体 handler 检查左右列数和 collation，提取相关列，解释 `NO_DECORRELATE`/`SEMI_JOIN_REWRITE`。相关子查询或含 CTE consumer 的子计划通常进入 Apply/SemiApply；无相关标量子查询可调用 `DoOptimize` 后通过 `eval_subquery_first_row` 规划期求值，EXPLAIN 非 ANALYZE 且启用不求值选项时则注册 `ScalarSubQueryExpr`。`IN` 先由 `buildInSubqueryConditions` 按列生成独立等值条件；多列 ROW 的 InnerJoin+Distinct 可行性仍使用连接 collation 做整体判断。在满足会话开关、非 NOT、非标量、无相关列且 collation 兼容时才改写为 InnerJoin + 比较域上的 Distinct，否则构造 SemiApply。
 
 `handleInSubquery` 通过 `AlternativeCorrelateEnabled()` 读取当前轮次的会话覆盖。启用时，满足条件的相关 `IN` 保留 Apply，无相关的正向 `IN` 使用带 `PreferCorrelate` 的 SemiApply，供后续关联规则处理。Rust 在每个优化轮重新构建逻辑树，并在该轮的数据源上直接推导物理枚举使用的访问路径。
 
@@ -92,6 +93,8 @@ Go 文件的 `evalAstExprWithPlanCtx`、`buildSimpleExpr`、`rewriteWithPreproce
 Rust 的结构性差异有四类：Go receiver 被改为自由函数加 `&mut expressionRewriter`；Go 的 `map[*ast.AggregateFuncExpr]int` 改为规范化结构字符串键；Go 可直接替换接口计划值，Rust 用 `MovableLogicalPlan`；Go 指针共享 builder，Rust 用受严格同步生命周期约束的 `PlanBuilderPtr`。
 
 来源提交 `8626dd7860717679b217b000637ab97fdc3df515` 的名字索引接线保持同一回退边界：普通列解析只有在当前计划的 `OutputNames`（或 Join `FullNames`）仍被 builder 索引覆盖时才走索引；子查询扩展计划后立即回退扫描。测试钩子为线程局部且仅在 `cfg(test)` 编译，用于证明每次解析实际采用的路径。
+
+来源提交 `dfb1cb4001acc7dea735e6cb8cf8d91ebb26acfd` 将 `IN` 子查询连接条件改为逐列构造。Rust 保留后继提交已加入的左右比较域投影：单列条件仍可在比较注入隐式 CAST 时物化投影并重建 `on_conditions[0]`；多列条件直接交给 Join/SemiApply，且 ROW 级 collation 检查使用连接 collation，避免错误选择 InnerJoin+Distinct。
 
 ## 扩展指南
 
