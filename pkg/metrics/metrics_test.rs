@@ -242,7 +242,7 @@ fn test_mv_service_refresh_schedule_duration_histogram_commit_94c5102() {
             .find(|family| family.name() == name)
             .unwrap()
     };
-    assert_eq!(family("tidb_mv_service_task_status").get_metric().len(), 3);
+    assert_eq!(family("tidb_mv_service_task_status").get_metric().len(), 6);
     let operation =
         family("tidb_mv_service_operation_duration_seconds").get_metric()[0].get_histogram();
     assert_eq!(operation.get_bucket().len(), 20);
