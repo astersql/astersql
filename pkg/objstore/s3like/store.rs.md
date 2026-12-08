@@ -79,7 +79,7 @@
 - 外层 HTTP/2 重试只识别 `IsHTTP2ConnAborted`，最多额外五轮；它与内层三次正文尝试相乘，最坏情况下可能发生多次网络读取。固定 sleep 是同步阻塞当前线程。
 - `FileSynced` 仅把 `COMPLETE`、`COMPLETED`、`REPLICA` 视为完成，`PENDING` 视为未完成；`FAILED`、空字符串和未知值均返回带状态的错误。
 - `ParseRangeInfo` 不接受通配总长、空格变体、负数或溢出 `i64` 的数字；解析错误会点名 start/end/size。它只解析格式，不验证 `Start <= End < Size`，该语义依赖响应提供者和 `open` 的请求区间校验。
-- `open` 对完整响应缺失 `ContentLength`、部分响应缺失/非法 `ContentRange`、响应区间不匹配均报错。返回错误前不会显式关闭已经取得的 `Body`，具体释放依赖 trait 对象析构行为，这是扩展客户端时应关注的资源边界。
+- `open` 对完整响应缺失 `ContentLength`、部分响应缺失/非法 `ContentRange`、响应区间不匹配均报错。只有全部校验成功才把 `Body` 所有权转交 reader；校验失败会显式调用 `Body.close`，并在 close 也失败时保留原校验错误。
 - `Apply` 要求非空 endpoint 同时具备合法 scheme 与 host；无 profile 时 AccessKey/SecretAccessKey 必须同时为空或同时存在。有 profile 时允许部分/显式凭证，保持命令行覆盖凭证链的 Go 语义。
 - `PresignFile` 拒绝零时长；`Duration` 本身不能表示负数。底层未覆盖默认 `PresignObject` 时返回“不支持”错误。
 - `Rename` 的写成功、删失败会同时保留新旧对象；读成功、写失败则旧对象不变。调用方不能依赖原子性。
@@ -90,7 +90,7 @@
 
 同步写路径的 multipart 生命周期由底层 `objectio::Writer` 管理；并发路径由 `AsyncWriter` 和 `Uploader` 管理后台上传与关闭时的错误汇总。本文件始终再包一层缓冲 writer，调用者必须执行 `close` 才能完成尾块刷新和 multipart 收尾。`Storage::Close` 不替代 writer 的 `close`。
 
-读取正文在 `doReadFile` 中读尽后立即调用 `Body.close`，且忽略 close 错误，因为此时主要结果由正文读取决定。流式 `Open` 把 `Body` 所有权交给预取层或 `S3ObjectReader`；其关闭、重开与 seek 生命周期由这些 reader 实现负责。预取缓冲只在 `PrefetchSize > 0` 时启用。
+读取正文在 `doReadFile` 中读尽后立即调用 `Body.close`，且忽略 close 错误，因为此时主要结果由正文读取决定。流式 `Open` 在长度、范围格式和请求区间全部校验成功后，才把 `Body` 所有权交给预取层或 `S3ObjectReader`；校验失败由 `open` 立即关闭 Body，关闭错误不会覆盖主校验错误。成功转移后的关闭、重开与 seek 生命周期由这些 reader 实现负责。预取缓冲只在 `PrefetchSize > 0` 时启用。
 
 `WalkDir`、`DeleteFiles` 和 `ReadFile` 的控制循环均是同步顺序执行；本文件不会并行删除或列举分页。`ReadFile` 的 `thread::sleep` 会阻塞执行线程，不适合直接放在要求全异步、不可阻塞的执行器线程上。
 
@@ -130,3 +130,7 @@
 ## 3c21da08aa8 增量对齐
 
 S3BackendOptions::Apply 和 objstore 的后端解析共用 validate_s3_endpoint_option，先校验 URL 语法，再检查 scheme 和 host。语法错误经 invalid_storage_config 保留 BR 错误类型。公开的 validate_endpoint 给各真实后端构造器复用，只检查语法，后续由 SDK 检查自身配置。
+
+## 10017f51edc 增量对齐
+
+`Storage::open` 仅在 ContentLength/ContentRange 解析和请求区间校验全部成功后转移响应体所有权。任一校验失败都会显式关闭已经取得的 Body；close 失败被忽略，以保留原始校验错误。成功路径仍由返回的 `S3ObjectReader` 或预取 reader 负责关闭。

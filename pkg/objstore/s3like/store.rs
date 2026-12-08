@@ -344,41 +344,53 @@ impl Storage {
         endOffset: i64,
     ) -> Result<(Box<dyn ReadCloser>, RangeInfo)> {
         // 全文下载用 ContentLength 构造 Range；部分下载解析 Content-Range。
-        let result = self
+        let mut result = self
             .s3Cli
             .GetObject(ctx, path, startOffset, endOffset)?
             .expect("PrefixClient.GetObject returned nil without error");
-        let range = if result.IsFullRange {
-            let objectSize = result.ContentLength.ok_or_else(|| {
-                anyhow!("open file '{path}' failed. The S3 object has no content length")
-            })?;
-            if objectSize == 0 {
-                RangeInfo {
-                    Start: 0,
-                    End: 0,
-                    Size: 0,
+        let validation = (|| {
+            let range = if result.IsFullRange {
+                let objectSize = result.ContentLength.ok_or_else(|| {
+                    anyhow!("open file '{path}' failed. The S3 object has no content length")
+                })?;
+                if objectSize == 0 {
+                    RangeInfo {
+                        Start: 0,
+                        End: 0,
+                        Size: 0,
+                    }
+                } else {
+                    RangeInfo {
+                        Start: 0,
+                        End: objectSize - 1,
+                        Size: objectSize,
+                    }
                 }
             } else {
-                RangeInfo {
-                    Start: 0,
-                    End: objectSize - 1,
-                    Size: objectSize,
-                }
+                ParseRangeInfo(result.ContentRange.as_deref())?
+            };
+            if startOffset != range.Start
+                || (endOffset != 0 && endOffset != range.End.wrapping_add(1))
+            {
+                return Err(anyhow!(
+                    "open file '{}' failed, expected range: [{},{}), got: {}",
+                    path,
+                    startOffset,
+                    endOffset,
+                    result.ContentRange.as_deref().unwrap_or("<empty>"),
+                ));
             }
-        } else {
-            ParseRangeInfo(result.ContentRange.as_deref())?
-        };
-        if startOffset != range.Start || (endOffset != 0 && endOffset != range.End.wrapping_add(1))
-        {
-            return Err(anyhow!(
-                "open file '{}' failed, expected range: [{},{}), got: {}",
-                path,
-                startOffset,
-                endOffset,
-                result.ContentRange.as_deref().unwrap_or("<empty>"),
-            ));
+            Ok(range)
+        })();
+        match validation {
+            Ok(range) => Ok((result.Body, range)),
+            Err(error) => {
+                // Only a validated response transfers body ownership to the caller.
+                // Preserve the validation error when cleanup itself also fails.
+                let _ = result.Body.close();
+                Err(error)
+            }
         }
-        Ok((result.Body, range))
     }
 
     /// 创建写对象：并发≤1 用同步分片 Writer，否则用异步 Uploader + 缓冲。
@@ -701,7 +713,7 @@ pub fn ParseRangeInfo(info: Option<&str>) -> Result<RangeInfo> {
     Ok(RangeInfo {
         Start: parse(1, "start offset")?,
         End: parse(2, "end offset")?,
-        Size: parse(3, "size size")?,
+        Size: parse(3, "size")?,
     })
 }
 

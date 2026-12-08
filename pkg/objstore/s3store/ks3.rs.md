@@ -69,7 +69,7 @@ RustCodeGraph 的精确 `callers/callees` 命令对本文件符号未输出静�
 
 `KS3Storage` 通过其字段类型和 `storeapi::Storage: Send + Sync` 面向并发共享；本文件没有 `Mutex`、通道、后台任务或显式 runtime。`Arc<T>` 仅出现在测试构造入口，用于把可共享的 `S3API` 交给通用测试构造器。
 
-网络响应体、分片 writer、预取 reader、访问统计和 SDK runtime 的生命周期由 `inner` 管理。本层的 `Close` 只是委托 `inner.Close()`；`MarkStrongConsistency` 是空操作。权限探测创建的临时对象由同一次 `putAndDeleteObjectCheckKS3` 调用同步清理，但清理失败会作为结果返回，并可能留下对象。`CopyFrom` 的删除再复制序列没有锁或事务保护，既不原子，也不能阻止其他客户端在两步之间观察或写入目标。
+网络响应体、分片 writer、预取 reader、访问统计和 SDK runtime 的生命周期由 `inner` 管理。`Open` 只有在通用 S3-like 层完成长度、Content-Range 和请求区间校验后才取得响应体所有权；校验失败由内层立即关闭 Body，并保留原校验错误。本层的 `Close` 只是委托 `inner.Close()`；`MarkStrongConsistency` 是空操作。权限探测创建的临时对象由同一次 `putAndDeleteObjectCheckKS3` 调用同步清理，但清理失败会作为结果返回，并可能留下对象。`CopyFrom` 的删除再复制序列没有锁或事务保护，既不原子，也不能阻止其他客户端在两步之间观察或写入目标。
 
 ## 与 Go 版本的对应关系
 
@@ -92,3 +92,7 @@ cb395494e6 S3 公共输入结构增加可选 context 后的必要编译接线：
 ## 3c21da08aa8 增量对齐
 
 NewKS3Storage 先校验 endpoint，再判断区域和 Role ARN 并复用 S3 构造路径。畸形配置保留 BR 存储配置错误类型，消息固定为 invalid KS3 endpoint URL，凭据回写只发生在构造成功后。
+
+## 10017f51edc 增量对齐
+
+KS3 的 `Open` 继续委托 `s3like::Storage`，不在本文件复制范围解析逻辑。共享内层现在在校验失败时关闭 GetObject 响应体，校验成功后才把响应体交给调用者，因此 KS3 与普通 S3 保持相同的所有权边界。

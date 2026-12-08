@@ -13,8 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::{self, Cursor, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use s3store::*;
 
@@ -39,6 +40,198 @@ fn uri_uses_ks3_scheme() {
     let storage = new_ks3(Arc::new(MockS3::default()), "bucket", "prefix/");
 
     assert_eq!(storeapi::Storage::URI(&storage), "ks3://bucket/prefix/");
+}
+
+struct CloseTrackingReader {
+    inner: Cursor<Vec<u8>>,
+    close_count: Arc<AtomicUsize>,
+    close_error: bool,
+}
+
+impl Read for CloseTrackingReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buffer)
+    }
+}
+
+impl s3like::ReadCloser for CloseTrackingReader {
+    fn close(&mut self) -> io::Result<()> {
+        self.close_count.fetch_add(1, Ordering::SeqCst);
+        if self.close_error {
+            Err(io::Error::other("close failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn TestOpenResponseBodyOwnership() {
+    struct Case {
+        name: &'static str,
+        content_length: Option<i64>,
+        content_range: Option<&'static str>,
+        start_offset: i64,
+        end_offset: i64,
+        data: &'static [u8],
+        error_contains: Option<&'static str>,
+    }
+
+    let cases = [
+        Case {
+            name: "missing content length",
+            content_length: None,
+            content_range: None,
+            start_offset: 0,
+            end_offset: 0,
+            data: b"",
+            error_contains: Some("The S3 object has no content length"),
+        },
+        Case {
+            name: "missing content range",
+            content_length: None,
+            content_range: None,
+            start_offset: 1,
+            end_offset: 4,
+            data: b"",
+            error_contains: Some("ContentRange is empty"),
+        },
+        Case {
+            name: "empty content range",
+            content_length: None,
+            content_range: Some(""),
+            start_offset: 1,
+            end_offset: 4,
+            data: b"",
+            error_contains: Some("ContentRange is empty"),
+        },
+        Case {
+            name: "malformed content range",
+            content_length: None,
+            content_range: Some("invalid"),
+            start_offset: 1,
+            end_offset: 4,
+            data: b"",
+            error_contains: Some("invalid content range"),
+        },
+        Case {
+            name: "content range overflow",
+            content_length: None,
+            content_range: Some("bytes 1-3/9223372036854775808"),
+            start_offset: 1,
+            end_offset: 4,
+            data: b"",
+            error_contains: Some("invalid size value"),
+        },
+        Case {
+            name: "range start mismatch",
+            content_length: None,
+            content_range: Some("bytes 0-3/5"),
+            start_offset: 1,
+            end_offset: 4,
+            data: b"",
+            error_contains: Some("expected range:"),
+        },
+        Case {
+            name: "range end mismatch",
+            content_length: None,
+            content_range: Some("bytes 1-2/5"),
+            start_offset: 1,
+            end_offset: 4,
+            data: b"",
+            error_contains: Some("expected range:"),
+        },
+        Case {
+            name: "full object",
+            content_length: Some(5),
+            content_range: None,
+            start_offset: 0,
+            end_offset: 0,
+            data: b"abcde",
+            error_contains: None,
+        },
+        Case {
+            name: "empty object",
+            content_length: Some(0),
+            content_range: None,
+            start_offset: 0,
+            end_offset: 0,
+            data: b"",
+            error_contains: None,
+        },
+        Case {
+            name: "bounded range",
+            content_length: None,
+            content_range: Some("bytes 1-3/5"),
+            start_offset: 1,
+            end_offset: 4,
+            data: b"bcd",
+            error_contains: None,
+        },
+        Case {
+            name: "open ended range",
+            content_length: None,
+            content_range: Some("bytes 1-4/5"),
+            start_offset: 1,
+            end_offset: 0,
+            data: b"bcde",
+            error_contains: None,
+        },
+    ];
+
+    for case in cases {
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let mock = Arc::new(MockS3::default());
+        mock.push_get(Ok(GetObjectOutput {
+            body: Box::new(CloseTrackingReader {
+                inner: Cursor::new(case.data.to_vec()),
+                close_count: Arc::clone(&close_count),
+                close_error: case.error_contains.is_some(),
+            }),
+            content_length: case.content_length,
+            content_range: case.content_range.map(str::to_owned),
+        }));
+        let storage = new_ks3(mock.clone(), "bucket", "prefix/");
+        let option =
+            (case.start_offset != 0 || case.end_offset != 0).then_some(storeapi::ReaderOption {
+                StartOffset: Some(case.start_offset),
+                EndOffset: (case.end_offset != 0).then_some(case.end_offset),
+                ..Default::default()
+            });
+
+        let result = storeapi::Storage::Open(
+            &storage,
+            &storeapi::Context::default(),
+            "file",
+            option.as_ref(),
+        );
+        if let Some(expected) = case.error_contains {
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("{}: expected validation error", case.name));
+            assert!(
+                error.to_string().contains(expected),
+                "{}: {error:#}",
+                case.name
+            );
+            assert_eq!(
+                close_count.load(Ordering::SeqCst),
+                1,
+                "{}: validation failure must close the body exactly once",
+                case.name
+            );
+            continue;
+        }
+
+        let mut reader = result.unwrap_or_else(|error| panic!("{}: {error:#}", case.name));
+        assert_eq!(close_count.load(Ordering::SeqCst), 0, "{}", case.name);
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).unwrap();
+        assert_eq!(data, case.data, "{}", case.name);
+        reader.close().unwrap();
+        assert_eq!(close_count.load(Ordering::SeqCst), 1, "{}", case.name);
+        mock.assert_drained();
+    }
 }
 
 #[test]
