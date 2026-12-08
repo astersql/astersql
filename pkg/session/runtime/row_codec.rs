@@ -1206,9 +1206,19 @@ pub(super) fn relational_index_mutations(
                     astersql_meta_model::BackfillStateReadyToMerge
                         | astersql_meta_model::BackfillStateMerging
                 );
+                let handle = relational_row_handle(table, row, flags)?;
+                let handle = if deleting {
+                    astersql_table_tables::index::global_index_delete_handle(
+                        index.Global,
+                        ConcreteSession::row_physical_id(table, row),
+                        handle,
+                    )
+                } else {
+                    handle
+                };
                 let elem = astersql_tablecodec::TempIndexValueElem {
                     Value: value.clone(),
-                    Handle: relational_row_handle(table, row, flags)?,
+                    Handle: handle,
                     KeyVer: if merging {
                         astersql_tablecodec::TempIndexKeyTypeMerge
                     } else {

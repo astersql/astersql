@@ -16,6 +16,7 @@ expression-runtime = ["dep:expression", "dep:exprstatic-dependency", "dep:stmtct
 [dependencies]
 generatedexpr = { package = "astersql-util-generatedexpr", path = "../../util/generatedexpr" }
 table-dependency = { package = "astersql-table", path = ".." }
+kv-dependency = { package = "astersql-kv", path = "../../kv" }
 crc32fast = "1"
 model-dependency = { package = "astersql-meta-model", path = "../../meta/model" }
 collate-dependency = { package = "astersql-util-collate", path = "../../util/collate" }

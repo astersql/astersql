@@ -24,6 +24,7 @@
 - `backfill_relational_index`、`reorganize_partition_rows`、`clear_temporary_table_data`、`clear_local_temporary_table_data`：为 DDL/维护流程复用行编码和统一 mutation 提交路径。
 - `validate_and_lock_foreign_keys`：检查子行引用；显式悲观事务根据共享锁配置取共享或排他锁，显式乐观事务记录已检查父键供 prewrite 冲突检测，autocommit/default 路径取排他运行时锁。
 - `run_autocommit_commit_retry`：实现测试可观察的 commit/TSO 重试次数，并在每轮检查 SQL killer；真实重试行为受 TiDB 对应 failpoint 控制。
+- `global_unique_index_delete_matches_owner`：在 ReadyToMerge/Merging 删除 distinct 全局唯一索引键前，从事务读取当前 value，解码其分区 handle，并与同批 record mutation 的实际物理分区和内部 handle 比较；所有者不匹配时跳过删除。
 - `apply_relational_mutations` / `apply_relational_mutations_with_autocommit`：所有关系型写入的提交汇聚点，负责 entry-size 检查、加锁、显式事务缓冲或 autocommit transaction、schema/read-only fence、回滚/提交、报告和资源清理。
 - `row_physical_id`、`record_relational_stats`、`record_stats_delta`、`flush_pending_stats_deltas`：计算分区物理 ID，并以写前/写后行差异生成 row/modified delta；事务内暂存，适当时统一刷新。
 - `evaluate_generated_columns` / `evaluate_ordinary_generated_columns` / `fill_embedding_generated_rows`：求值普通和 `embed_text` 生成列；向量结果经目标列类型转换，并保留隐藏向量距离列的特殊处理。
@@ -50,6 +51,8 @@ INSERT 的主流程位于 `execute_relational_insert_with_load_counts`：
 
 单表 DELETE 在 `execute_relational_delete` 中同样先筛选、排序和截取目标键；拿到删除锁后重新扫描最新视图并重验谓词，随后删除 record 与索引、追加 MLog、递归处理 FK delete cascade，再统一提交和记统计。join UPDATE/DELETE 由 `source.rs` 的 join 执行结果构造目标行，使用 record key 集合避免同一目标行被 join 多次修改。
 
+online DDL 的 distinct 全局唯一索引删除在 mutation 已持锁、进入真实事务后读取当前索引 value。若 value 的 `PartitionHandle` 不等于本批删除 record 的“物理分区 ID + 内部 handle”，正式索引删除被跳过，临时删除历史仍按原状态机写入；同分区同 handle 才删除正式键。nullable/non-distinct 键因 handle 已在 key 中，不进入这一 value 所有者 guard。
+
 MySQL autocommit 的普通 `ON DUPLICATE KEY UPDATE` 若有 public 二级唯一索引，先准备 VALUES，再对每个输入行的 record key 和非 NULL 唯一 index key 调用当前 statement transaction 的 `BatchGet`。保留 VALUES 中重复的索引键，使真实 TiKV 返回的重复锁进入 client-rust 的解析器；解析成功后，仍执行已有完整冲突扫描，避免 UPDATE 表达式改动唯一值时漏检其他行。读取失败直接返回带 `batch read UPSERT duplicate keys` 的错误；扫描和批量读耗时都累计在 prefetch 时间。PostgreSQL、显式事务、REPLACE、IGNORE 及没有二级唯一索引的路径保持其既有分支。
 
 ## 数据与状态
@@ -57,7 +60,7 @@ MySQL autocommit 的普通 `ON DUPLICATE KEY UPDATE` 若有 public 二级唯一�
 - 行在本文件内主要表示为 `HashMap<String, Option<String>>`；`None` 表示 SQL NULL。持久化边界通过 `encode_relational_row`、`relational_index_mutations` 和 tablecodec 转成 `kv::Key`/bytes。
 - `TableInfo` 提供列、索引、外键、分区、TTL、生成列表达式和 AUTO_INCREMENT 元数据；public 状态决定索引/列是否参与写路径，pending write index 还会从运行时注册表补入。
 - `ConcreteSession.state` 保存 transaction、悲观模式、warning/message、protocol affected rows/insert ID、最近报告、自增重试 ID、事务写键、乐观 FK 检查键、统计 delta、savepoint 后待提交 TTL 行数等。访问通过 `borrow`/`borrow_mut` 严格缩小借用范围；跨存储调用前常显式 `drop(state)`。
-- mutation 使用 `Vec<(kv::Key, Option<Vec<u8>>)>`：`Some(value)` 是 set，`None` 是 delete。record、secondary index、临时索引历史和 MLog mutation 在同一事务中应用。
+- mutation 使用 `Vec<(kv::Key, Option<Vec<u8>>)>`：`Some(value)` 是 set，`None` 是 delete。record、secondary index、临时索引历史和 MLog mutation 在同一事务中应用；全局唯一索引 guard 从同批 record key 解出预期分区与 handle，不另建事务外状态。
 - `DmlExecutionReport` 记录算子、表、affected rows、last insert ID、write/prewrite keys、是否已提交、commit wait、自增计数和 INSERT/FK 阶段耗时；显式事务内写入时 `Committed` 为 false，真正提交由事务生命周期负责。
 - 统计按 `StatsTableKey` 与物理 table/partition ID 聚合 `(row_delta, modified_rows)`；显式事务暂存，autocommit 可在写后立即记录。TTL savepoint 后的插入计数也延迟到可确认的事务边界。
 
@@ -85,6 +88,7 @@ MySQL autocommit 的普通 `ON DUPLICATE KEY UPDATE` 若有 public 二级唯一�
 - 所有运行时失败统一返回 `SessionResult`；外部 crate 错误用 `session_error` 或 `session_kv_error` 添加“解析 LIMIT”“编码唯一索引”“应用/提交事务”等阶段上下文。
 - 目标表不存在、注册元数据缺 ID/名称/列、LIMIT/OFFSET 不是 `usize`、表达式或类型转换失败都会立即返回；文档不应把本文件描述成支持任意 planner 表达式，实际能力受 `dml_runtime` 和关系查询求值器覆盖范围限制。
 - 写入前拒绝超过 `txn_entry_size_limit` 的单项 mutation，错误码形态为 `[kv:8025]`。唯一键错误使用 `[kv:1062]Duplicate entry ...`；`IGNORE` 可将特定错误变成 warning/钳制值，但不会吞掉任意基础设施错误。
+- 全局唯一索引删除 guard 对缺失旧键保持 delete 的幂等语义；读取、key/value 解码和元数据解析错误均返回带阶段上下文的 `SessionError`，不会退化成盲删。所有者不匹配是正常跳过，并从实际 write key/byte 计数中扣除。
 - 交换校验允许目标分区原 ID 或交换普通表 ID。行落在其他分区时返回 `1748`，无匹配分区时返回 `1526`。开启 CHECK 约束时，同时检查目标分区表可写状态中的约束。
 - autocommit 写入任一 `Set/Delete` 失败、注入 commit 错误、schema 在执行期间改变、只读模式在 commit 前开启或 `Commit` 失败时，都回滚（可执行处）、释放行锁并返回错误。成功提交前不会发布整批行，独立测试验证了多行语句原子性。
 - 外键检查受会话 `foreign_key_checks` 等状态影响；级联递归存在深度上限。测试证明超过 15 层会以 `cascade depth exceeded` 原子失败，而 15 层可成功。
@@ -109,6 +113,7 @@ MySQL autocommit 的普通 `ON DUPLICATE KEY UPDATE` 若有 public 二级唯一�
 commit 刷出 pending_stats_deltas 时，已附着内部 collector 的会话先累积到真实 SessionStatsItem，再由 Domain sweep 转交原统计增量队列；rollback 仍丢弃 pending delta，避免重复记账。
 
 - Rust 显式事务缓冲和 autocommit commit 边界对应 Go [`pkg/session/txn.go`](../txn.go) 的 statement/transaction 生命周期以及 `txnmanager.go` 的 `OnStmtCommit`。当前 Rust 是面向 `ConcreteSession` 的窄运行时实现，不等价于完整 Go planner/executor 的全部优化和算子框架。
+- Go 提交 `498e82802cc` 在 `tables.Index.Delete` 中用补齐分区的 `fullHandle` 校验现有 distinct 全局索引 value；Rust 的真实 DML KV 入口在 `apply_relational_mutations_with_autocommit` 执行同一所有者判断，覆盖显式事务与 autocommit。
 - Rust 独立测试 `dml_runtime_test.rs` 与 `mysql_dml_compat_test.rs` 用真实 SQL/KV 验证这些可观察语义；因此扩展时应优先复刻对应 Go 行为，而不是为了通过局部用例简化错误、锁或计数规则。
 
 Go `d3a10d865e6c7a969641dcb5ca0b60c3353b4b18` 的生成列与自增值检查顺序接入本文件的 SQL INSERT/INSERT SELECT 路径。当前 Rust 交换 DDL 同步切换物理 ID。分区 crate 的回归通过现有元数据发布入口提供 `ExchangePartitionInfo`，由第二个 SQL 会话写入，再通过 SQL 执行交换并查询分区结果。

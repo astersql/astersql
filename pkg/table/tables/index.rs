@@ -454,6 +454,28 @@ pub fn gen_temp_index_key_by_state(
     }
 }
 
+/// Return the complete row identity used by a global-index delete.
+///
+/// DML callers can carry a bare inner handle even though global index values
+/// identify a row by both its physical partition and that inner handle. Attach
+/// the current physical ID exactly once; callers that already supplied a
+/// `PartitionHandle` retain its original partition identity.
+pub fn global_index_delete_handle(
+    global: bool,
+    physical_id: i64,
+    handle: Box<dyn kv_dependency::Handle>,
+) -> Box<dyn kv_dependency::Handle> {
+    if global
+        && handle
+            .as_any()
+            .downcast_ref::<kv_dependency::PartitionHandle>()
+            .is_none()
+    {
+        return Box::new(kv_dependency::NewPartitionHandle(physical_id, handle));
+    }
+    handle
+}
+
 /// 除 DeleteOnly / DeleteReorganization 外，索引均可写。
 pub fn is_index_writable(index: &IndexInfo) -> bool {
     !matches!(

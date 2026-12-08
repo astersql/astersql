@@ -21,9 +21,10 @@
 use crate::index::{
     BackfillState, ColumnInfo, Index, IndexColumn, IndexError, IndexInfo, SchemaState,
     TEMP_INDEX_PREFIX, TableInfo, dedup_index_columns, gen_temp_index_key_by_state,
-    is_index_writable, need_restored_data,
+    global_index_delete_handle, is_index_writable, need_restored_data,
 };
 use crate::mutation_checker::Datum;
+use kv_dependency::{Handle, IntHandle, NewPartitionHandle, PartitionHandle};
 
 // 构造只保留名称和表列偏移量的索引列，便于各测试突出自身关注的字段。
 fn index_column(name: &str, offset: usize) -> IndexColumn {
@@ -300,4 +301,35 @@ fn temporary_index_key_tracks_backfill_state() {
             (key.to_vec(), None, 0)
         );
     }
+}
+
+/// Go `TestGlobalUniqueIndexDeleteGuardPartitionID`: a global-index delete
+/// compares both the physical partition and the inner row handle. A caller
+/// that already supplied a `PartitionHandle` must not be wrapped again.
+#[allow(non_snake_case)]
+#[test]
+fn TestGlobalUniqueIndexDeleteGuardPartitionID() {
+    let p0 = global_index_delete_handle(true, 101, Box::new(IntHandle(1)));
+    let p0 = p0
+        .as_any()
+        .downcast_ref::<PartitionHandle>()
+        .expect("global delete handle must carry its physical partition");
+    assert_eq!(p0.PartitionID, 101);
+    assert_eq!(p0.Handle.IntValue(), 1);
+
+    let already_wrapped = NewPartitionHandle(102, Box::new(IntHandle(1)));
+    let preserved = global_index_delete_handle(true, 101, already_wrapped.Copy());
+    assert!(preserved.Equal(&already_wrapped));
+    assert_eq!(
+        preserved
+            .as_any()
+            .downcast_ref::<PartitionHandle>()
+            .expect("partition-aware handle must remain partition-aware")
+            .PartitionID,
+        102
+    );
+
+    let local = global_index_delete_handle(false, 101, Box::new(IntHandle(1)));
+    assert!(local.as_any().downcast_ref::<PartitionHandle>().is_none());
+    assert_eq!(local.IntValue(), 1);
 }

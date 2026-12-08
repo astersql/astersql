@@ -752,6 +752,87 @@ impl ConcreteSession {
         )
     }
 
+    /// Go `tables.Index.Delete` checks the owner encoded in a distinct global
+    /// index value before deleting it during backfill. The row mutation carries
+    /// the physical partition ID that a bare record handle lacks.
+    fn global_unique_index_delete_matches_owner(
+        schema: &dyn astersql_infoschema::InfoSchema,
+        transaction: &mut dyn kv::Transaction,
+        key: &kv::Key,
+        record_handles: &[(i64, Box<dyn kv::Handle>)],
+    ) -> SessionResult<bool> {
+        if astersql_tablecodec::IsRecordKey(&key.0)
+            || !astersql_tablecodec::IsIndexKey(&key.0)
+            || astersql_tablecodec::IsTempIndexKey(&key.0)
+        {
+            return Ok(true);
+        }
+        let table_id =
+            astersql_tablecodec::DecodeTableID(astersql_tablecodec::kv::Key(key.0.clone()));
+        let Some(table) = schema.TableByID(table_id) else {
+            return Ok(true);
+        };
+        let table = table
+            .ModelMeta()
+            .map_err(|error| session_error("read global index delete metadata", error))?;
+        let index_id =
+            astersql_tablecodec::DecodeIndexID(astersql_tablecodec::kv::Key(key.0.clone()))
+                .map_err(|error| session_error("decode global index delete key", error))?;
+        let Some(index) = table.Indices.iter().find(|index| index.ID == index_id) else {
+            return Ok(true);
+        };
+        if !index.Global
+            || !index.Unique
+            || index.BackfillState == astersql_meta_model::BackfillStateInapplicable
+        {
+            return Ok(true);
+        }
+
+        // Unique indexes containing NULL append the handle to the key and do
+        // not use the distinct-value delete guard.
+        let mut suffix =
+            key.0[astersql_tablecodec::prefixLen + astersql_tablecodec::idLen..].to_vec();
+        for _ in 0..index.Columns.len() {
+            let (_, remain) = astersql_tablecodec::codec::CutOne(suffix)
+                .map_err(|error| session_error("decode global index columns", error))?;
+            suffix = remain;
+        }
+        if !suffix.is_empty() {
+            return Ok(true);
+        }
+
+        let current = match transaction.Get(&kv::Context::default(), key.clone(), &[]) {
+            Ok(value) => value,
+            Err(error) if kv::IsErrNotFound(&error) => return Ok(true),
+            Err(error) => {
+                return Err(session_kv_error(
+                    "read global unique index delete owner",
+                    error,
+                ));
+            }
+        };
+        let indexed = astersql_tablecodec::DecodeHandleInIndexValue(current.Value)
+            .map_err(|error| session_error("decode global unique index delete owner", error))?
+            .ok_or_else(|| SessionError::new("global unique index value has no row handle"))?;
+        let partition = table.GetPartitionInfo();
+        Ok(record_handles.iter().any(|(physical_id, handle)| {
+            let belongs_to_table = *physical_id == table.ID
+                || partition.is_some_and(|partition| {
+                    partition
+                        .Definitions
+                        .iter()
+                        .any(|definition| definition.ID == *physical_id)
+                });
+            belongs_to_table
+                && astersql_table_tables::index::global_index_delete_handle(
+                    true,
+                    *physical_id,
+                    handle.Copy(),
+                )
+                .Equal(indexed.as_ref())
+        }))
+    }
+
     fn apply_relational_mutations_with_autocommit(
         &self,
         table: &str,
@@ -767,6 +848,14 @@ impl ConcreteSession {
         // Pin the schema used by these mutations before any commit pause. The
         // commit check must run regardless of whether a failpoint is enabled.
         let start_schema = self.domain.info_schema();
+        let record_handles = mutations
+            .iter()
+            .filter(|(key, _)| astersql_tablecodec::IsRecordKey(&key.0))
+            .map(|(key, _)| {
+                astersql_tablecodec::DecodeRecordKey(astersql_tablecodec::kv::Key(key.0.clone()))
+                    .map_err(|error| session_error("decode relational mutation row handle", error))
+            })
+            .collect::<SessionResult<Vec<_>>>()?;
         let mut mlog_stats =
             BTreeMap::<i64, (astersql_statistics_handle::StatsTableKey, i64)>::new();
         for (key, value) in &mutations {
@@ -800,8 +889,8 @@ impl ConcreteSession {
             });
             entry.1 += if value.is_some() { 1 } else { -1 };
         }
-        let write_keys = mutations.len() as u64;
-        let write_bytes = mutations
+        let mut write_keys = mutations.len() as u64;
+        let mut write_bytes = mutations
             .iter()
             .map(|(key, value)| {
                 key.0.len() as u64 + value.as_ref().map_or(0, |value| value.len() as u64) + 16
@@ -881,6 +970,7 @@ impl ConcreteSession {
         let mut state = self.state.borrow_mut();
         let mut committed = false;
         let mut commit_wait = std::time::Duration::ZERO;
+        let mut skipped_mutation_keys = HashSet::<Vec<u8>>::new();
         if let Some(transaction) = state.transaction.as_mut() {
             for (key, value) in mutations {
                 match value {
@@ -895,15 +985,31 @@ impl ConcreteSession {
                         })?;
                         transaction.Set(key, value)
                     }
-                    None => transaction.Delete(key),
+                    None => {
+                        if !Self::global_unique_index_delete_matches_owner(
+                            start_schema.as_ref(),
+                            transaction.as_mut(),
+                            &key,
+                            &record_handles,
+                        )? {
+                            write_keys = write_keys.saturating_sub(1);
+                            write_bytes = write_bytes.saturating_sub(key.0.len() as u64 + 16);
+                            skipped_mutation_keys.insert(key.0.clone());
+                            continue;
+                        }
+                        transaction.Delete(key)
+                    }
                 }
                 .map_err(|error| session_kv_error("apply relational transaction DML", error))?;
             }
             state.txn_mem_buffer_keys = state.txn_mem_buffer_keys.saturating_add(write_keys);
             state.txn_mem_buffer_bytes = state.txn_mem_buffer_bytes.saturating_add(write_bytes);
-            state
-                .transaction_write_keys
-                .extend(mutation_runtime_keys.iter().cloned());
+            state.transaction_write_keys.extend(
+                mutation_runtime_keys
+                    .iter()
+                    .filter(|key| !skipped_mutation_keys.contains(&key.key))
+                    .cloned(),
+            );
             if state.transaction_conflict_context.is_none() {
                 state.transaction_conflict_context = conflict_context;
             }
@@ -947,7 +1053,26 @@ impl ConcreteSession {
                         })?;
                         transaction.Set(key, value)
                     }
-                    None => transaction.Delete(key),
+                    None => match Self::global_unique_index_delete_matches_owner(
+                        start_schema.as_ref(),
+                        transaction.as_mut(),
+                        &key,
+                        &record_handles,
+                    ) {
+                        Ok(true) => transaction.Delete(key),
+                        Ok(false) => {
+                            write_keys = write_keys.saturating_sub(1);
+                            write_bytes = write_bytes.saturating_sub(key.0.len() as u64 + 16);
+                            skipped_mutation_keys.insert(key.0.clone());
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = transaction.Rollback();
+                            drop(state);
+                            self.release_all_row_locks();
+                            return Err(error);
+                        }
+                    },
                 };
                 if let Err(error) = result {
                     let _ = transaction.Rollback();
@@ -993,6 +1118,7 @@ impl ConcreteSession {
             astersql_testkit_testfailpoint::inject("tikvclient/asyncCommitDoNothing");
             let written_keys = mutation_runtime_keys
                 .iter()
+                .filter(|key| !skipped_mutation_keys.contains(&key.key))
                 .cloned()
                 .collect::<HashSet<_>>();
             let related_table_ids = written_keys

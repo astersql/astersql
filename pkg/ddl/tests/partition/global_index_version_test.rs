@@ -20,10 +20,11 @@
 // `Get/SetGlobalIndexV1Supported` 控制集群是否接受 V1 能力边界。
 
 use astersql_ddl::index::{global_index_handle_equal, set_global_index_version};
-use astersql_kv::{IntHandle, NewPartitionHandle};
+use astersql_kv::{self as kv, Handle, IntHandle, NewPartitionHandle};
 use astersql_meta_model::{
-    ColumnInfo, GetGlobalIndexV1Supported, GlobalIndexVersionLegacy, GlobalIndexVersionV1,
-    GlobalIndexVersionV2, IndexColumn, IndexInfo, SetGlobalIndexV1Supported, TableInfo,
+    BackfillStateReadyToMerge, ColumnInfo, GetGlobalIndexV1Supported, GlobalIndexVersionLegacy,
+    GlobalIndexVersionV1, GlobalIndexVersionV2, IndexColumn, IndexInfo, SchemaState,
+    SetGlobalIndexV1Supported, TableInfo,
 };
 use astersql_parser_ast::NewCIStr;
 use astersql_parser_mysql::r#type::{NotNullFlag, PreventNullInsertFlag};
@@ -218,6 +219,137 @@ fn global_index_handle_equality_includes_the_backfill_partition() {
         &indexed,
         &other_partition
     ));
+}
+
+/// Go `TestGlobalUniqueIndexDeleteGuardAfterValidatedExchange`: two rows can
+/// retain the same inner `_tidb_rowid` after a validated partition exchange.
+/// During ReadyToMerge, deleting p0 must preserve the normal global-unique
+/// entry owned by p1; deleting p1 itself must remove it.
+#[allow(non_snake_case)]
+#[test]
+fn TestGlobalUniqueIndexDeleteGuardAfterValidatedExchange() {
+    for global_version in [GlobalIndexVersionLegacy, GlobalIndexVersionV1] {
+        let store = CreateAnalyzeStatsStore();
+        let domain = store.domain();
+        let mut tk = TestKit::new(store);
+        tk.MustExec("use test", Vec::new());
+        tk.MustExec(
+            "create table t (a int, c varchar(20) not null) \
+             partition by range(a) (partition p0 values less than (10), \
+             partition p1 values less than maxvalue)",
+            Vec::new(),
+        );
+        tk.MustExec("insert into t values (1, 'x')", Vec::new());
+        tk.MustExec("create table tx like t", Vec::new());
+        tk.MustExec("alter table tx remove partitioning", Vec::new());
+        tk.MustExec("insert into tx values (11, 'x')", Vec::new());
+        tk.MustExec(
+            "alter table t exchange partition p1 with table tx with validation",
+            Vec::new(),
+        );
+        tk.MustQuery("select a, c, _tidb_rowid from t order by a", Vec::new())
+            .Check(astersql_testkit::Rows(&["1 x 1", "11 x 1"]));
+
+        let mut table = domain.table_by_name("test", "t").unwrap().as_ref().clone();
+        let partition = table.GetPartitionInfo().unwrap();
+        let p0_id = partition.GetPartitionIDByName("p0");
+        let p1_id = partition.GetPartitionIDByName("p1");
+        let c_offset = table
+            .Columns
+            .iter()
+            .position(|column| column.Name.L == "c")
+            .unwrap();
+        let table_name = table.Name.clone();
+        let table = domain
+            .ddl_add_index(
+                "test",
+                "t",
+                IndexInfo {
+                    Name: NewCIStr("uk"),
+                    Table: table_name,
+                    Columns: vec![IndexColumn {
+                        Name: NewCIStr("c"),
+                        Offset: c_offset as isize,
+                        Length: -1,
+                        ..Default::default()
+                    }],
+                    State: SchemaState::WriteReorganization,
+                    BackfillState: BackfillStateReadyToMerge,
+                    Unique: true,
+                    Global: true,
+                    GlobalIndexVersion: global_version,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let index = table
+            .Indices
+            .iter()
+            .find(|index| index.Name.L == "uk")
+            .unwrap();
+        let indexed_values = vec![astersql_types::datum::NewStringDatum("x".to_owned())];
+        let handle: Box<dyn Handle> = if global_version >= GlobalIndexVersionV1 {
+            Box::new(NewPartitionHandle(p1_id, Box::new(IntHandle(1))))
+        } else {
+            Box::new(IntHandle(1))
+        };
+        let (index_key, distinct) = astersql_tablecodec::GenIndexKeyBorrowed(
+            astersql_tablecodec::codec::NewEncoder(
+                astersql_tablecodec::collate::NewCollationEnabled(),
+            ),
+            Some(astersql_tablecodec::time::UTC),
+            &table,
+            index,
+            table.ID,
+            indexed_values.clone(),
+            Some(handle.as_ref()),
+            None,
+        )
+        .unwrap();
+        assert!(distinct);
+        let index_value = astersql_tablecodec::GenIndexValuePortalBorrowed(
+            astersql_tablecodec::collate::NewCollationEnabled(),
+            Some(astersql_tablecodec::time::UTC),
+            &table,
+            index,
+            false,
+            true,
+            false,
+            indexed_values,
+            handle.as_ref(),
+            p1_id,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        domain.storage_handle().with_storage(|storage| {
+            let mut txn = storage.Begin(&[]).unwrap();
+            txn.Set(kv::Key(index_key.clone()), index_value.clone())
+                .unwrap();
+            txn.Commit(&kv::Context::default()).unwrap();
+        });
+
+        tk.MustExec("delete from t where a = 1", Vec::new());
+        tk.MustQuery("select a, c from t order by a", Vec::new())
+            .Check(astersql_testkit::Rows(&["11 x"]));
+        domain.storage_handle().with_storage(|storage| {
+            let snapshot = storage.GetSnapshot(storage.CurrentVersion("guard-p0").unwrap());
+            let kept = snapshot
+                .Get(&kv::Context::default(), kv::Key(index_key.clone()), &[])
+                .unwrap();
+            assert_eq!(kept.Value, index_value);
+        });
+
+        tk.MustExec("delete from t where a = 11", Vec::new());
+        domain.storage_handle().with_storage(|storage| {
+            let snapshot = storage.GetSnapshot(storage.CurrentVersion("guard-p1").unwrap());
+            let error = snapshot
+                .Get(&kv::Context::default(), kv::Key(index_key.clone()), &[])
+                .unwrap_err();
+            assert!(kv::IsErrNotFound(&error));
+        });
+        assert_ne!(p0_id, p1_id);
+    }
 }
 
 /// Go `TestGlobalIndexTruncatePartitionMVIndexKeepTakeoverEntry`: truncate

@@ -12,7 +12,7 @@
 2. 为 binary 字符串和 BIT 提供可逆的文本桥接，避免非 UTF-8 字节在 session 的字符串行模型中丢失（`BINARY_RUNTIME_PREFIX`、`binary_runtime_bytes`）。
 3. 按普通整数句柄、无符号整数句柄或 common handle 生成记录句柄，再编码记录 key/value（`relational_row_handle`、`encode_relational_row_with_format`）。
 4. 根据索引元数据生成普通、唯一、部分、多值及 DDL 变更期索引条目（`relational_index_value_rows`、`encode_relational_index_value_row`、`encode_relational_index_entries`）。
-5. 将 old/new row 合并为确定顺序的索引 mutation，并在 online DDL backfill/merge 阶段写临时索引键和值（`relational_index_mutations`）。
+5. 将 old/new row 合并为确定顺序的索引 mutation，并在 online DDL backfill/merge 阶段写临时索引键和值；全局删除元素会先补齐实际物理分区 ID（`relational_index_mutations`）。
 6. 提供旧行 origin default 与插入时表达式 default 的轻量运行时求值（`origin_default_runtime_value`、`insert_default_runtime_value`）。
 
 ## 主要符号
@@ -30,7 +30,7 @@
 - `encode_relational_index_value_row`：应用 changing type 后，调用 `GenIndexKey` 与 `GenIndexValuePortal`，传入 restored-data、distinct、handle 和物理表 ID 信息。
 - `encode_relational_index_entries`：筛选当前应维护的本地索引；排除 clustered primary 与 global index，按 `ConditionExprString` 过滤部分索引，再展开并编码条目。
 - `encode_relational_unique_index_entries`：只生成 Public、本地、非 clustered 的 unique index；跳过含 NULL 的非 distinct 键，返回 `(key, indexed datums, index name)` 供冲突检查。
-- `relational_index_mutations`：旧行产生删除、新行产生写入；以 `BTreeMap<Vec<u8>, _>` 合并同键操作；根据索引状态/backfill 状态编码临时索引 mutation，并在 merging 阶段同时维护正式键。
+- `relational_index_mutations`：旧行产生删除、新行产生写入；以 `BTreeMap<Vec<u8>, _>` 合并同键操作；根据索引状态/backfill 状态编码临时索引 mutation，并在 merging 阶段同时维护正式键。全局删除调用 `global_index_delete_handle`，保证 distinct 临时删除值携带非嵌套 `PartitionHandle`。
 
 全部生产符号可见性均为 `pub(super)`（或 `ConcreteSession` 的 `pub(super)` 方法），没有对 crate 外公开的 API、trait、结构体或条件编译生产分支。测试模块由 `runtime.rs` 的 `#[cfg(test)] mod row_codec_test` 独立装配。
 
@@ -42,7 +42,7 @@
 2. `relational_row_handle` 决定 common handle、显式/自增整数主键或隐藏 `_tidb_rowid`；分区表的最终物理 ID 由 `ConcreteSession::row_physical_id` 决定。
 3. `encode_relational_row_with_format` 只编码可写 schema state 的列。changing column 从 dependency column 读取旧值并转为新类型；禁止 NULL 的过渡列会产生 `[ddl:1138]` 错误。
 4. 每个字符串值经 `runtime_value_to_datum` 恢复为强类型 Datum，随后 `astersql_tablecodec::EncodeRow` 生成值、`EncodeRowKeyWithHandle` 生成键。
-5. 调用方再用 `relational_index_mutations` 为旧/新行生成删除或写入操作；普通索引直接维护正式键，online DDL 中间状态还可能写 temp index key/value。
+5. 调用方再用 `relational_index_mutations` 为旧/新行生成删除或写入操作；普通索引直接维护正式键，online DDL 中间状态还可能写 temp index key/value。删除全局索引时以 `row_physical_id` 补齐裸 handle，已有分区 handle 不会二次包装。
 
 索引值流程从 `relational_index_value_rows` 开始。普通列得到一个 Datum；多值索引列把 JSON 数组转换成元素 Datum，并以单元素 `EncodeKey` 的结果去重，再与此前列组合。空数组意味着该行没有索引项。`encode_relational_index_value_row` 随后生成 TiDB 兼容 index key/value；部分索引先由 `ParseGeneratedExpr` 与 `row_matches_simple_where` 判定是否参与。
 
@@ -83,7 +83,7 @@ RustCodeGraph 的精确 `query` 为 `encode_relational_row`、`encode_relational
 - `PreventNullInsertFlag` 在 DDL 过渡列上阻止 NULL；changing type 的试转换即使结果未替换原 Datum，也会提前验证兼容性。
 - 未知索引列、非法 MVIndex JSON/元素类型会失败；空 JSON 数组合法但生成零索引项；重复数组元素按编码值去重。
 - clustered primary 不生成独立索引 KV，global index 在此本地编码路径被排除；unique 索引只对不含 NULL 的条目做 distinct 冲突探测。
-- temp index mutation 依据 `DeleteOnly`、`ReadyToMerge`、`Merging` 等状态选择 delete/backfill/merge key version；修改此逻辑会影响 online DDL 可见性与恢复兼容性。
+- temp index mutation 依据 `DeleteOnly`、`ReadyToMerge`、`Merging` 等状态选择 delete/backfill/merge key version；distinct 全局删除必须携带 `PartitionHandle`，否则 tablecodec 会拒绝编码。修改此逻辑会影响 online DDL 可见性与恢复兼容性。
 
 ## 并发与资源生命周期
 

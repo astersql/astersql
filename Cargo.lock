@@ -10649,6 +10649,7 @@ version = "0.1.0"
 dependencies = [
  "astersql-expression",
  "astersql-expression-exprstatic",
+ "astersql-kv",
  "astersql-meta-model",
  "astersql-sessionctx-stmtctx",
  "astersql-table",
