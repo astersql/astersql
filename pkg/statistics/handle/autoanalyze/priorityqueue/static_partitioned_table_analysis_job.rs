@@ -168,6 +168,13 @@ impl AnalysisJob for StaticPartitionedTableAnalysisJob {
             }
             return (false, TABLE_NOT_EXIST.to_owned());
         };
+        let (ready, fail_reason, need_retry) = check_table_ready_for_analyze(&metadata);
+        if !ready {
+            if let Some(hook) = self.failure_hook.clone() {
+                hook(self, need_retry);
+            }
+            return (false, fail_reason);
+        }
         if metadata.partitions.is_empty() {
             if let Some(hook) = self.failure_hook.clone() {
                 hook(self, false);

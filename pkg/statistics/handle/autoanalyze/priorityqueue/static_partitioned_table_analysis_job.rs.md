@@ -7,7 +7,7 @@
 ## 核心职责
 
 - 用 `GlobalTableID` 标识逻辑分区表、用 `StaticPartitionID` 标识本次唯一目标物理分区，并把后者作为队列键；因此同一逻辑表的不同静态分区拥有独立的排队、运行中去重和失败冷却状态（`GetTableID`、`ValidateAndPrepare`）。
-- 在执行前通过 `AnalysisRuntime::table_by_id` 解析 schema、逻辑表、目标分区和索引名称，并只针对目标分区调用 `IsValidToAnalyze` 做失败冷却判断（`ValidateAndPrepare`）。
+- 在执行前通过 `AnalysisRuntime::table_by_id` 读取最新元数据，先拒绝初始构建未就绪的物化视图，再解析 schema、逻辑表、目标分区和索引名称，并只针对目标分区调用 `IsValidToAnalyze` 做失败冷却判断（`ValidateAndPrepare`）。
 - 根据 `IndexIDs` 是否为空，在“分析整个分区”和“分析分区中新索引”两条路径间选择；索引路径只执行 `IndexNames` 的第一个索引，因为 Analyze V2 分析一个索引时会同时刷新该分区的列和其他索引（`GetAnalyzeType`、`AnalyzeStaticPartitionIndexes`）。
 - 将成功、可重试失败和不可重试的元数据失效反馈给队列，并提供权重、指标、JSON 视图和人类可读展示（`finish` 以及 `AnalysisJob`、`fmt::Display` 实现）。
 
@@ -28,7 +28,7 @@
 
 1. `AnalysisJobFactory::CreateStaticPartitionAnalysisJob` 检查分区统计是否合格，计算变化率、表大小、距上次分析时长及待分析索引；若变化率为零且没有新索引则不创建作业，否则调用 `NewStaticPartitionTableAnalysisJob`。
 2. `AnalysisPriorityQueue::Push` 以 `GetTableID()` 返回的物理分区 ID 检查是否已运行，计算 `Weight`，注册成功/失败 hook，再交给最大堆；`Pop` 弹出最高权重作业并把同一分区 ID 放进 `running_jobs`。
-3. 执行方应先调用 `ValidateAndPrepare`。该方法按全局表 ID 取 `TableMetadata`，依次拒绝“表不存在”“不是分区表”“目标分区不存在”；这些结构性失败调用 `failure_hook(job, false)`，表示不应重试。
+3. 执行方应先调用 `ValidateAndPrepare`。该方法按全局表 ID 取 `TableMetadata`，依次拒绝“表不存在”“物化视图初始构建未就绪”“不是分区表”“目标分区不存在”。表/分区结构性失败调用 `failure_hook(job, false)`；物化视图未就绪使用模型层访问错误并调用 `failure_hook(job, true)`，等待构建完成后重试。
 4. 元数据有效时，方法写入 schema、表和分区名称，并用公共辅助 `index_names` 按 `IndexIDs` 从元数据顺序提取索引名。随后只把当前 `StaticPartitionName` 传给 `IsValidToAnalyze`；冷却检查失败调用 `failure_hook(job, true)`，表示队列应记录为必须重试。
 5. `Analyze` 根据 `GetAnalyzeType` 派发。没有索引 ID 时生成 `analyze table %n.%n partition %n`；有索引 ID 时只对第一个解析出的索引生成 `analyze table %n.%n partition %n index %n`。两者最终都调用 `AnalysisRuntime::execute_analyze`。
 6. `execute_analyze` 的 `Ok(true)` 触发成功 hook；`Ok(false)` 或 `Err(_)` 触发 `failure_hook(job, true)`。只有 `Err` 原样返回给调用方，布尔失败被 hook 消化为 `Ok(())`。
@@ -45,13 +45,14 @@
 
 上游直接构造者是 `AnalysisJobFactory::CreateStaticPartitionAnalysisJob`；它提供全局表 ID、目标分区 ID、缺失索引集合和调度指标。队列侧的 [`queue.rs`](queue.rs) 通过 `AnalysisJob` trait 使用 `GetTableID`、`SetWeight`、`RegisterSuccessHook`、`RegisterFailureHook` 和 `AsJSON`，[`heap.rs`](heap.rs) 也使用 `GetTableID` 作为增删查键。
 
-本文件通过 `use crate::job::*` 依赖 [`job.rs`](job.rs) 中的 `AnalysisJob`、`AnalysisRuntime`、`Indicators`、hook 类型、错误常量、`IsValidToAnalyze`、`index_names`、`AsJSONIndicators` 和 Go 风格时长格式化。运行时边界向下提供元数据查询、历史分析耗时查询和 ANALYZE 执行；本 crate 唯一显式外部依赖 `astersql-statistics-handle-logutil` 由公共 `job.rs` 的冷却逻辑用于日志，本文件没有直接调用外部 crate API。
+本文件通过 `use crate::job::*` 依赖 [`job.rs`](job.rs) 中的 `AnalysisJob`、`AnalysisRuntime`、`Indicators`、hook 类型、错误常量、`check_table_ready_for_analyze`、`IsValidToAnalyze`、`index_names`、`AsJSONIndicators` 和 Go 风格时长格式化。运行时边界向下提供元数据查询、历史分析耗时查询和 ANALYZE 执行；crate 通过公共 `job.rs` 使用 `astersql-meta-model` 解释初始构建状态，并使用 `astersql-statistics-handle-logutil` 记录冷却日志，本文件不直接调用外部 crate API。
 
 RustCodeGraph 将目标文件识别为包含 27 个符号的已索引 Rust 文件，并显示其直接文件级使用者为 `static_partitioned_table_analysis_job_test.rs`。对 trait impl 方法的 `callers`/`callees` 查询未返回边，因此队列和工厂关系由上述实际源码引用补证，不能据图缺边推断生产路径不存在。
 
 ## 错误处理与边界
 
 - `table_by_id(GlobalTableID)` 返回空时返回 `(false, TABLE_NOT_EXIST)`；元数据存在但没有分区时返回 `NOT_PARTITIONED_TABLE`；找不到指定物理分区时返回 `PARTITION_NOT_EXIST`。三者均以 `need_retry = false` 调失败 hook。
+- 元数据表示物化视图且初始构建状态非 ready 时，在分区校验前返回 `AccessErrorMessage` 并以 `need_retry = true` 调失败 hook；因此 building/deferred 不会被当作永久结构性错误。
 - `IsValidToAnalyze` 查询失败历史或平均耗时失败，以及尚处冷却期时，都令校验失败并以 `need_retry = true` 调 hook。它只接收当前分区名，所以一个分区刚失败不会冷却同表其他分区。
 - Rust 的 `TableMetadata` 已包含 `schema_name`，本文件没有 Go 版本独立的 `SchemaByID` 查询，因此 Rust 当前没有单独产生 `SCHEMA_NOT_EXIST` 的分支；这是运行时抽象差异，不应在文档中声称该分支已移植。
 - `index_names` 只按 ID 筛选，不在本文件再次检查 public/columnar 属性；索引 ID 由上游工厂选择。无法解析任何索引名时，索引作业按成功空操作处理，避免错误地分析整个分区。

@@ -236,6 +236,7 @@ use crate::{
     ANALYZE_INDEX, ANALYZE_TABLE, AnalysisJob, AnalysisRuntime, IndexMetadata,
     NewNonPartitionedTableAnalysisJob, TABLE_NOT_EXIST, TableMetadata,
 };
+use astersql_meta_model::MViewInitBuildBuilding;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -420,4 +421,33 @@ fn validate_and_prepare_matches_go_failure_hook_retry_semantics() {
     };
     assert!(!cooling_down.ValidateAndPrepare(&runtime).0);
     assert_eq!(vec![true], *retry_calls.lock().unwrap());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestNonPartitionedTableValidateAndPrepareRetriesNotReadyMV() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut job =
+        NewNonPartitionedTableAnalysisJob(1, HashMap::new(), 2, false, 0.5, 10.0, Duration::ZERO);
+    let recorded = Arc::clone(&calls);
+    job.RegisterFailureHook(Arc::new(move |_, retry| {
+        recorded.lock().unwrap().push(retry);
+    }));
+    let runtime = Runtime {
+        table: Some(TableMetadata {
+            id: 1,
+            schema_name: "test".into(),
+            table_name: "mv_not_ready".into(),
+            materialized_view_init_build_state: Some(MViewInitBuildBuilding.0),
+            ..TableMetadata::default()
+        }),
+        execute_result: Mutex::new(Ok(true)),
+        ..Runtime::default()
+    };
+
+    let (valid, fail_reason) = job.ValidateAndPrepare(&runtime);
+
+    assert!(!valid);
+    assert_eq!(vec![true], *calls.lock().unwrap());
+    assert!(fail_reason.contains("initial build is in progress"));
 }

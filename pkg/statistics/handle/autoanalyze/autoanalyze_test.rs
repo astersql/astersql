@@ -401,6 +401,46 @@ fn test_random_pick_one_table_and_try_auto_analyze_commit_e51a850() {
     assert_eq!(vec!["test", "ordinary"], requests[0].params);
 }
 
+#[test]
+#[allow(non_snake_case)]
+fn TestShouldSkipAutoAnalyzeTableNotReadyMV() {
+    use astersql_meta_model::{
+        MViewInitBuildBuilding, MViewInitBuildDeferred, MViewInitBuildReady, MViewInitBuildState,
+    };
+
+    let table = |name: &str, state: MViewInitBuildState| TableInfo {
+        name: name.into(),
+        materialized_view_init_build_state: Some(state.0),
+        ..Default::default()
+    };
+
+    assert!(should_skip_auto_analyze_table(Some(&table(
+        "mv_not_ready",
+        MViewInitBuildBuilding,
+    ))));
+    assert!(should_skip_auto_analyze_table(Some(&table(
+        "mv_deferred",
+        MViewInitBuildDeferred,
+    ))));
+    assert!(!should_skip_auto_analyze_table(Some(&table(
+        "mv_ready",
+        MViewInitBuildReady,
+    ))));
+    assert!(!should_skip_auto_analyze_table(Some(&TableInfo {
+        name: "normal_table".into(),
+        ..Default::default()
+    })));
+    assert!(should_skip_auto_analyze_table(Some(&TableInfo {
+        view: true,
+        ..Default::default()
+    })));
+    assert!(should_skip_auto_analyze_table(Some(&TableInfo {
+        materialized_view_log: true,
+        ..Default::default()
+    })));
+    assert!(!should_skip_auto_analyze_table(None));
+}
+
 // test_auto_analyze_locked_table 对应 Go 的 TestAutoAnalyzeLockedTable：锁表时跳过、解锁后重新触发。
 #[test]
 fn test_auto_analyze_locked_table() {

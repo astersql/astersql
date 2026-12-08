@@ -9,27 +9,29 @@
 1. 用 `AnalysisJob` 统一非分区表、静态分区表和动态分区表作业的校验、执行、权重、指标、身份、回调和日志视图接口。
 2. 用 `AnalysisRuntime` 隔离作业状态机与真实会话/统计执行环境，使作业只依赖元数据查询、历史耗时查询和 ANALYZE SQL 执行能力。
 3. 在 `IsValidToAnalyze` 中实现失败后的再分析冷却策略，避免刚失败或仍处于等待期的对象反复占用队列。
-4. 提供跨具体作业复用的数据模型与 Go 兼容格式化，包括指标 JSON、带符号纳秒时长、字符串列表映射和索引名解析。
-5. 用 `IsDynamicPartitionedTableAnalysisJob` 做运行时具体类型识别，供需要区分动态分区作业的上层逻辑使用。
+4. 用 `check_table_ready_for_analyze` 在三类作业解析名称或分区前统一拒绝初始构建未就绪的物化视图，并把该暂时状态标为需要重试。
+5. 提供跨具体作业复用的数据模型与 Go 兼容格式化，包括指标 JSON、带符号纳秒时长、字符串列表映射和索引名解析。
+6. 用 `IsDynamicPartitionedTableAnalysisJob` 做运行时具体类型识别，供需要区分动态分区作业的上层逻辑使用。
 
-这些职责由 `job.rs` 的 `AnalysisJob`、`AnalysisRuntime`、`IsValidToAnalyze`、`AsJSONIndicators`、`format_go_duration`、`format_go_string_list_map` 与 `index_names` 直接体现；实际 SQL 拼装与作业字段保存在三个 `*_analysis_job.rs` 文件中。
+这些职责由 `job.rs` 的 `AnalysisJob`、`AnalysisRuntime`、`check_table_ready_for_analyze`、`IsValidToAnalyze`、`AsJSONIndicators`、`format_go_duration`、`format_go_string_list_map` 与 `index_names` 直接体现；实际 SQL 拼装与作业字段保存在三个 `*_analysis_job.rs` 文件中。
 
 ## 主要符号
 
 - `DEFAULT_FAILED_ANALYSIS_WAIT_TIME`：没有成功分析平均耗时记录时采用的 30 分钟冷却阈值。`SCHEMA_NOT_EXIST`、`TABLE_NOT_EXIST`、`NOT_PARTITIONED_TABLE`、`PARTITION_NOT_EXIST` 是具体作业校验时共享的稳定原因文本。
 - `AnalysisDuration(i64)`：以有符号纳秒保存与 Go `time.Duration` 对齐的值。`from_secs` 和两倍平均耗时计算都保留 `i64` wrapping 语义；`Display` 委托给 Go 风格时长格式化。它与标准库 `Duration` 的比较只允许非负值相等。
 - `Indicators`：调度权重输入，包含变更比例 `ChangePercentage`、表规模 `TableSize` 和距上次分析时长 `LastAnalysisDuration`。`IndicatorsJSON` 是三个字段的字符串展示形式。
-- `IndexMetadata`、`PartitionMetadata`、`TableMetadata`：`AnalysisRuntime::table_by_id` 返回的精简元数据边界，供具体作业刷新 schema、表、索引和分区名称。
+- `IndexMetadata`、`PartitionMetadata`、`TableMetadata`：`AnalysisRuntime::table_by_id` 返回的精简元数据边界，供具体作业刷新 schema、表、索引、分区名称和物化视图初始构建状态。
 - `AnalysisJobJSON`：跨三类作业的统一诊断视图，包含类型、表身份、分区/索引名、指标和权重；具体作业在各自 `AsJSON` 中构造它。
 - `AnalysisRuntime`：`Send + Sync` 的宿主接口。它提供表元数据、最后失败间隔、平均成功耗时、动态分区批量大小（默认 128）和 `execute_analyze`；返回 `Result<_, String>`，让宿主错误沿作业边界传播。
 - `SuccessJobHook`、`FailureJobHook`：以 `Arc<dyn Fn... + Send + Sync>` 保存的完成回调。回调取得完整可变 `AnalysisJob`，失败回调还取得 `mustRetry`。
 - `AnalysisJob`：要求实现 `Display + Send + Sync`。核心方法是 `ValidateAndPrepare`、`Analyze`、权重和指标 getter/setter、表 ID、钩子注册、`AsJSON` 及供向下转型的 `as_any`；默认 `String` 与 `Display` 输出保持一致。
+- `check_table_ready_for_analyze`：公共物化视图就绪门禁；就绪或普通表返回允许，未就绪时复用模型层 `AccessErrorMessage` 并返回 `need_retry = true`。
 - `IsValidToAnalyze`：公共冷却门禁。`IsDynamicPartitionedTableAnalysisJob` 通过 `Any::is` 检查动态分区具体类型。
 - `format_go_duration`、`format_go_string_list_map`、`AsJSONIndicators`、`index_names`：分别负责 Go 时长文本、稳定排序的 Go map 文本、指标展示和按元数据顺序筛选索引名。
 
 ## 执行流程
 
-作业的完整路径是：`AnalysisJobFactory` 创建具体作业并装箱为 `Box<dyn AnalysisJob>`；`AnalysisPriorityQueue` 与 `AnalysisJobHeap` 根据 `GetTableID`、`GetWeight` 等接口保存、更新和弹出作业；执行前调用具体类型的 `ValidateAndPrepare`，由运行时元数据刷新名称并调用本文件的 `IsValidToAnalyze`；通过后再由具体类型的 `Analyze` 拼 SQL、调用 `AnalysisRuntime::execute_analyze`，并触发已注册的成功或失败钩子。
+作业的完整路径是：`AnalysisJobFactory` 创建具体作业并装箱为 `Box<dyn AnalysisJob>`；`AnalysisPriorityQueue` 与 `AnalysisJobHeap` 根据 `GetTableID`、`GetWeight` 等接口保存、更新和弹出作业；执行前调用具体类型的 `ValidateAndPrepare`，先以最新元数据调用 `check_table_ready_for_analyze`，通过后再刷新名称并调用本文件的 `IsValidToAnalyze`；最后由具体类型的 `Analyze` 拼 SQL、调用 `AnalysisRuntime::execute_analyze`，并触发已注册的成功或失败钩子。
 
 `IsValidToAnalyze` 的分支顺序是一个可观察契约：
 
@@ -47,7 +49,7 @@
 
 本文件没有全局可变队列状态。常量与元数据值均为只读；`Indicators`、`TableMetadata` 和 JSON 视图由调用者按值拥有。作业内可变状态通过 `&mut dyn AnalysisJob` 暴露给校验、执行及钩子，因而权重、指标、解析后的名称和回调效果都归具体作业对象所有。
 
-`AnalysisDuration` 特意不使用标准库无符号时长作为内部表示：Go 的 `time.Duration` 是有符号 `int64` 纳秒，可能出现负值和 wrapping 溢出。格式化按纳秒、微秒、毫秒、秒、分钟、小时逐级输出，支持 `i64::MIN`；指标浮点格式还保留 `+Inf`、`-Inf`、`NaN` 与负零的 Go 文本语义。
+`AnalysisDuration` 特意不使用标准库无符号时长作为内部表示：Go 的 `time.Duration` 是有符号 `int64` 纳秒，可能出现负值和 wrapping 溢出。格式化按纳秒、微秒、毫秒、秒、分钟、小时逐级输出，支持 `i64::MIN`；指标浮点格式还保留 `+Inf`、`-Inf`、`NaN` 与负零的 Go 文本语义。`TableMetadata.materialized_view_init_build_state` 保存模型枚举的字节投影；`None` 表示普通表，状态解释始终委托 `astersql-meta-model`。
 
 `index_names` 以请求 ID map 作为成员集合，但遍历 `TableMetadata.indices`，所以输出顺序由元数据决定，不由 `HashMap` 决定；不存在的请求 ID 被静默忽略。`format_go_string_list_map` 则显式排序字符串键，以消除 Rust `HashMap` 的非确定迭代顺序，同时保留每个值向量的原顺序。
 
@@ -58,15 +60,17 @@
 - `analysis_job_factory.rs` 返回 `Box<dyn AnalysisJob>`，构造三类作业。
 - `queue.rs` 的构建、重建、推入、更新和弹出 API 传递 `Box<dyn AnalysisJob>`；`heap.rs` 以表 ID 为键并按作业权重组织它们。
 - `calculator.rs::CalculateWeight` 和 `GetSpecialEvent` 只依赖 `&dyn AnalysisJob` 的指标与新索引状态。
-- `non_partitioned_table_analysis_job.rs`、`static_partitioned_table_analysis_job.rs`、`dynamic_partitioned_table_analysis_job.rs` 实现 trait；三者的 `ValidateAndPrepare` 都调用 `IsValidToAnalyze`，三者的 `AsJSON` 都调用 `AsJSONIndicators`。非分区与静态分区实现还调用 `index_names`。
+- `non_partitioned_table_analysis_job.rs`、`static_partitioned_table_analysis_job.rs`、`dynamic_partitioned_table_analysis_job.rs` 实现 trait；三者的 `ValidateAndPrepare` 都先调用 `check_table_ready_for_analyze`，随后调用 `IsValidToAnalyze`，三者的 `AsJSON` 都调用 `AsJSONIndicators`。非分区与静态分区实现还调用 `index_names`。
 
-下游依赖只有日志设施和标准库。冷却错误使用 `StatsErrVerboseSampleLogger`，策略性跳过使用 `StatsSampleLogger`，日志携带 schema、table、partitions；涉及等待阈值时还携带最近失败和平均耗时。执行、历史查询和元数据查询均反向委托给调用者实现的 `AnalysisRuntime`。
+下游依赖包括 `astersql-meta-model`、日志设施和标准库。物化视图门禁使用模型层状态判断与错误文案；冷却错误使用 `StatsErrVerboseSampleLogger`，策略性跳过使用 `StatsSampleLogger`，日志携带 schema、table、partitions；涉及等待阈值时还携带最近失败和平均耗时。执行、历史查询和元数据查询均反向委托给调用者实现的 `AnalysisRuntime`。
 
 RustCodeGraph 对目标文件识别出 60 个符号；精确图查询对通用名称存在大量同名噪声，因此调用边又以目标目录内直接引用检索核实。crate 之外通过 `lib.rs` 的重导出使用公开类型；`format_go_duration`、`format_go_string_list_map` 和 `index_names` 保持 `pub(crate)`，只服务 crate 内实现与测试。
 
 ## 错误处理与边界
 
 `AnalysisRuntime` 使用字符串错误而非专门错误枚举。`IsValidToAnalyze` 会给历史查询错误添加固定上下文前缀，记录原始错误后返回拒绝；它不会吞掉错误，也不会尝试执行 ANALYZE。策略性跳过不是 `Err`，而是 `(false, reason)`，使队列能区分“不适合当前执行”与具体作业 `Analyze` 的执行失败。
+
+物化视图处于 deferred、building 或其他非 ready 状态时，`check_table_ready_for_analyze` 同样返回策略性拒绝；失败原因来自 `MViewInitBuildState::AccessErrorMessage(table_name)`，三类作业都以 `need_retry = true` 调失败钩子，等待后续元数据变为 ready，而不是把任务永久丢弃。
 
 冷却比较都是严格小于：30 分钟和平均耗时两倍的相等边界均允许分析。没有最后失败记录时，即使存在平均耗时也允许分析。最近失败为零优先于后续冷却判断。日志字段由闭包每次重新构造，避免跨分支共享可变上下文。
 

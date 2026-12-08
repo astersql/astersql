@@ -7,7 +7,7 @@
 ## 核心职责
 
 - 用 `DynamicPartitionedTableAnalysisJob` 保存逻辑表 ID、待处理的物理分区/索引 ID、统计版本、重写告警标志和优先级指标。
-- 在 `ValidateAndPrepare` 中重新读取当前表元数据，将持久的 ID 映射为执行 SQL 所需的 schema、表、分区和索引名称，并执行最近失败分析的冷却检查。
+- 在 `ValidateAndPrepare` 中重新读取当前表元数据，先拒绝初始构建未就绪的物化视图，再将持久的 ID 映射为执行 SQL 所需的 schema、表、分区和索引名称，并执行最近失败分析的冷却检查。
 - 在 `Analyze` 中根据是否存在 `PartitionIndexIDs`，选择整分区分析或新增索引分析；两条路径都按 `AnalysisRuntime::partition_batch_size` 分批生成参数化 `ANALYZE TABLE` 模板并交给 `execute_analyze`。
 - 维护成功/失败钩子、队列权重和指标，并通过 `AsJSON`、`Display` 提供观测视图。
 
@@ -30,7 +30,7 @@
 ## 执行流程
 
 1. `AnalysisJobFactory::CreateDynamicPartitionedTableAnalysisJob` 先要求全局统计存在且可分析，再计算版本是否匹配、跨分区指标、需重分析的分区 ID 和缺统计索引；两类集合都为空时返回 `None`，否则调用本文件构造器。
-2. 调度者应调用 `ValidateAndPrepare`。它通过 `runtime.table_by_id(GlobalTableID)` 获取最新 `TableMetadata`：找不到表时以 `need_retry = false` 调失败钩子并返回 `TABLE_NOT_EXIST`；表没有分区时同样不可重试并返回 `NOT_PARTITIONED_TABLE`。
+2. 调度者应调用 `ValidateAndPrepare`。它通过 `runtime.table_by_id(GlobalTableID)` 获取最新 `TableMetadata`：找不到表时以 `need_retry = false` 调失败钩子并返回 `TABLE_NOT_EXIST`；找到表后先调用 `check_table_ready_for_analyze`，未就绪物化视图以 `need_retry = true` 返回模型层访问错误；只有就绪或普通表才继续检查分区，表没有分区时不可重试并返回 `NOT_PARTITIONED_TABLE`。
 3. 校验成功取得元数据后，方法写入 `SchemaName`/`GlobalTableName`，建立分区 ID 到名称的映射，再过滤 `PartitionIDs` 得到 `PartitionNames`。它清空旧的 `PartitionIndexNames`，遍历元数据索引，把仍存在的索引 ID 和分区 ID 转为名称；空的索引分区集合不会保留。
 4. 若两类名称均为空，返回 `(true, "")`，不调用冷却检查。否则把整分区名称与索引涉及的分区名称合并，调用 `IsValidToAnalyze`；拒绝时以 `need_retry = true` 调失败钩子并原样返回原因。
 5. `Analyze` 依据原始 `PartitionIndexIDs` 是否为空选择路径。整分区路径将 `PartitionNames` 按 `max(partition_batch_size, 1)` 分块，生成 `analyze table %n.%n partition ...`；索引路径对 `PartitionIndexNames` 的首个条目分块，并追加 `index %n` 与索引名参数。
@@ -54,11 +54,12 @@
 - `queue.rs` 以 `Box<dyn AnalysisJob>` 接收、堆排序、弹出和生成 JSON 快照；当前生产 Rust 搜索没有发现它调用本文件的校验/执行方法。
 - `job.rs::IsDynamicPartitionedTableAnalysisJob` 通过 `as_any().is::<DynamicPartitionedTableAnalysisJob>()` 识别类型。
 
-RustCodeGraph 确认的下游边包括：`ValidateAndPrepare → AnalysisRuntime::table_by_id / GetPartitionNames / IsValidToAnalyze`；`Analyze → AnalyzePartitions / AnalyzePartitionIndexes / finish`；两个批执行器都调用 `GetPartitionSQL`、`partition_batch_size` 和 `execute_analyze`。公共类型和行为契约来自 `job.rs` 的 `AnalysisJob`、`AnalysisRuntime`、`TableMetadata`、`Indicators`、钩子别名及格式化辅助函数。
+RustCodeGraph 确认的下游边包括：`ValidateAndPrepare → AnalysisRuntime::table_by_id / check_table_ready_for_analyze / GetPartitionNames / IsValidToAnalyze`；`Analyze → AnalyzePartitions / AnalyzePartitionIndexes / finish`；两个批执行器都调用 `GetPartitionSQL`、`partition_batch_size` 和 `execute_analyze`。公共类型和行为契约来自 `job.rs` 的 `AnalysisJob`、`AnalysisRuntime`、`TableMetadata`、`Indicators`、钩子别名及格式化辅助函数。
 
 ## 错误处理与边界
 
 - 表不存在、表不再分区是不可重试的元数据失效：返回固定原因并以 `false` 调失败钩子。Rust 的 `TableMetadata` 已含 schema 名，没有 Go 中独立 `SchemaByID` 查询，因此没有单独的 `SCHEMA_NOT_EXIST` 分支。
+- 初始构建未就绪是可恢复的暂时状态：在分区类型与名称解析前返回模型层访问错误，并以 `true` 调失败钩子，避免当前任务被永久移出重试集合。
 - 已删除/未知的分区或索引 ID 被 `filter_map` 静默丢弃。若全部 ID 都过期，校验仍返回成功，随后 `Analyze` 成为空操作；独立 Rust 测试明确锁定了这一行为。
 - 冷却查询失败或冷却期未满由 `IsValidToAnalyze` 转为 `(false, reason)`，并标为需要重试。
 - `partition_batch_size()` 为零时被 `.max(1)` 规范成 1，避免 `chunks(0)` panic。

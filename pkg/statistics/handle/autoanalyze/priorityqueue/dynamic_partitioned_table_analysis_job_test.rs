@@ -495,6 +495,7 @@ fn validate_matches_go_for_missing_table_and_stale_partition_ids() {
                 id: 10,
                 name: "p0".into(),
             }],
+            materialized_view_init_build_state: None,
         }),
     };
     assert_eq!((true, String::new()), stale.ValidateAndPrepare(&runtime));

@@ -18,6 +18,7 @@
 // 定义 AnalysisJob / AnalysisRuntime、调度指标 Indicators、失败冷却判定
 // IsValidToAnalyze，以及与 Go 格式对齐的 Duration / map 字符串化工具。
 
+use astersql_meta_model::MViewInitBuildState;
 use astersql_statistics_handle_logutil::log::{LogField, LogLevel};
 use astersql_statistics_handle_logutil::{StatsErrVerboseSampleLogger, StatsSampleLogger};
 use std::any::Any;
@@ -113,8 +114,24 @@ pub struct TableMetadata {
     pub id: i64,
     pub schema_name: String,
     pub table_name: String,
+    /// 物化视图初始构建状态；`None` 表示普通表。
+    pub materialized_view_init_build_state: Option<u8>,
     pub indices: Vec<IndexMetadata>,
     pub partitions: Vec<PartitionMetadata>,
+}
+
+/// 检查物化视图是否已经完成初始构建。
+///
+/// 未就绪属于暂时状态：返回模型层的访问错误文案，并要求队列重试。
+pub(crate) fn check_table_ready_for_analyze(metadata: &TableMetadata) -> (bool, String, bool) {
+    let Some(raw_state) = metadata.materialized_view_init_build_state else {
+        return (true, String::new(), false);
+    };
+    let state = MViewInitBuildState(raw_state);
+    if state.IsReady() {
+        return (true, String::new(), false);
+    }
+    (false, state.AccessErrorMessage(&metadata.table_name), true)
 }
 
 /// Indicators 的 JSON/日志友好字符串形式。

@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 astersql-meta-metadef = { path = "../../../../meta/metadef" }
+astersql-meta-model = { path = "../../../../meta/model" }
 astersql-statistics-handle-logutil = { path = "../../logutil" }
 
 [dev-dependencies]

@@ -19,6 +19,7 @@
 // 在时间窗口内随机挑选表/分区（含动态裁剪批次）生成 `AnalyzeRequest`；
 // 并通过优先级队列包装器驱动实际分析。
 
+use astersql_meta_model::MViewInitBuildState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -349,6 +350,8 @@ pub struct TableInfo {
     pub view: bool,
     /// 物化视图日志由 MVService 独立调度分析。
     pub materialized_view_log: bool,
+    /// 物化视图初始构建状态；`None` 表示普通表。
+    pub materialized_view_init_build_state: Option<u8>,
     pub stats: Option<TableStats>,
     pub indexes: Vec<IndexInfo>,
     pub partitions: Vec<Partition>,
@@ -448,9 +451,25 @@ fn parse_hhmm(value: &str) -> Result<u16, Error> {
     Ok(hour * 60 + minute)
 }
 
+/// 判断普通自动分析是否应跳过该表。
+///
+/// 与 Go `ShouldSkipAutoAnalyzeTable` 一致：空值与普通表可分析，视图、物化视图
+/// 日志以及初始构建未就绪的物化视图跳过。
+pub fn should_skip_auto_analyze_table(table: Option<&TableInfo>) -> bool {
+    let Some(table) = table else {
+        return false;
+    };
+    if table.view || table.materialized_view_log {
+        return true;
+    }
+    table
+        .materialized_view_init_build_state
+        .is_some_and(|state| !MViewInitBuildState(state).IsReady())
+}
+
 /// 随机打乱 schema/表后，挑选第一个需要分析的表/分区并返回请求列表。
 ///
-/// `window_open` 为 false 时立即返回空；锁定表 ID、视图、系统库均跳过。
+/// `window_open` 为 false 时立即返回空；锁定表 ID、视图、系统库和未就绪物化视图均跳过。
 pub fn random_pick_one_table_and_try_auto_analyze(
     schemas: &mut [SchemaInfo],
     locked: &HashSet<i64>,
@@ -471,7 +490,7 @@ pub fn random_pick_one_table_and_try_auto_analyze(
             if !window_open() {
                 return Vec::new();
             }
-            if table.view || table.materialized_view_log || locked.contains(&table.id) {
+            if should_skip_auto_analyze_table(Some(table)) || locked.contains(&table.id) {
                 continue;
             }
             // 非分区表：直接尝试整表/索引分析。

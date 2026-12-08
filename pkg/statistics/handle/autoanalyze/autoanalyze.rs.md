@@ -8,7 +8,7 @@
 
 - 用 `AnalyzeJob`、`AnalyzeProgress`、`JobStore` 和一组生命周期函数表示并持久化分析作业；状态依次为 `pending`、`running`、`finished`/`failed`，结束时清空 `process_id`。
 - 用 `cleanup_corrupted_jobs_on_current_instance` 和 `cleanup_corrupted_jobs_on_dead_instances` 找出超过时限且已失去所属进程或实例的作业，并批量置为失败。
-- 用 `need_analyze_table` 判断未分析表或修改比例超阈值的表；用 `random_pick_one_table_and_try_auto_analyze` 在时间窗口、锁、schema、视图、物化视图日志和最小行数等约束下选择一个表或一组分区。MV 日志由 MVService 独立调度，普通随机自动分析不得抢占。
+- 用 `need_analyze_table` 判断未分析表或修改比例超阈值的表；用 `should_skip_auto_analyze_table` 和 `random_pick_one_table_and_try_auto_analyze` 在时间窗口、锁、schema、视图、物化视图日志、物化视图初始构建状态和最小行数等约束下选择一个表或一组分区。MV 日志由 MVService 独立调度，初始构建未就绪的物化视图也必须等到就绪后才进入普通自动分析。
 - 用 `AnalyzeRequest` 返回参数化 SQL 模板、标识符参数、目标统计版本和 snapshot 标志。本层只生成请求，不执行 `ANALYZE`。
 - 用 `PriorityRefresher` 抽象优先级队列的外部实现，`StatsAnalyze<R>` 只规定调用次序和关闭语义。
 
@@ -18,7 +18,7 @@
 - 错误与存储：`Error(String)` 是简单错误包装；`SqlValue` 是 SQL 绑定值；`JobStore` 提供执行 SQL、读取自增 ID、查询过期作业和存活实例的最小接口。
 - 作业模型：`JobType::{TableAnalysis, GlobalStatsMerge}` 区分是否需要在结束时补刷剩余行数；`AnalyzeProgress` 保存未刷盘增量和上次刷盘时间；`AnalyzeJob` 保存作业 ID、对象名、描述、起止时间和进度。
 - 调度模型：`IndexInfo`、`TableStats`、`Partition`、`TableInfo`、`SchemaInfo` 是从完整 TiDB 元数据/统计对象压缩出的值对象；`PartitionPruneMode` 区分静态逐分区和动态批量；`AnalyzeRequest` 是生成结果。
-- 公开算法：`need_analyze_table`、`within_day_time_period`、`parse_auto_analyze_window`、`random_pick_one_table_and_try_auto_analyze`、`analyze_version_matches_for_table`、`ten_minutes_ago`、`group_stats_by_partition`。
+- 公开算法：`need_analyze_table`、`within_day_time_period`、`parse_auto_analyze_window`、`should_skip_auto_analyze_table`、`random_pick_one_table_and_try_auto_analyze`、`analyze_version_matches_for_table`、`ten_minutes_ago`、`group_stats_by_partition`。
 - 内部算法：`truncate_text`、`parse_hhmm`、`analyze_table`、`analyze_dynamic_partitions`、`partition_requests`、`analyze_version_matches`、`shuffle`、`epoch_seconds` 和 `batch_fail_jobs`。
 - 队列门面：`PriorityRefresher` 定义分析、测试同步及关闭钩子；`StatsAnalyze<R>` 提供 `new`、`handle_priority_queue`、`close_priority_queue`、`close`。
 
@@ -28,7 +28,7 @@
 2. `start_analyze_job` 对 `None` 或无 ID 作业静默返回；否则记录内存开始时间、初始化进度 dump 时间并尽力把数据库状态改为 `running`。`update_analyze_job_progress` 累加行数，只有累计值严格大于 10,000,000 且距上次 dump 严格超过 5 秒才增加 `processed_rows`。
 3. `finish_analyze_job` 选择 `finished` 或 `failed`，记录结束时间、可选截断后的失败原因并清空 `process_id`；只有 `TableAnalysis` 把尚未刷盘的 `delta_count` 补入 `processed_rows`，`GlobalStatsMerge` 不补刷。
 4. 坏作业清理分两条路径：当前实例路径保留 `process_id` 为空的记录，也保留仍在运行集合中的记录，只失败“有 process_id 但不再运行”的作业；死亡实例路径先读取存活实例集合，再失败归属不在集合中的过期作业。空 ID 集合不会执行更新。
-5. 调度前可由 `parse_auto_analyze_window` 把 `HH:MM` 转为分钟，并由 `within_day_time_period` 判断普通或跨午夜窗口。`random_pick_one_table_and_try_auto_analyze` 先按确定性 xorshift 种子打乱 schema 和表；跳过系统/内存库、视图、物化视图日志、锁表，并在每张表前重新调用 `window_open`，窗口关闭立即终止本轮。
+5. 调度前可由 `parse_auto_analyze_window` 把 `HH:MM` 转为分钟，并由 `within_day_time_period` 判断普通或跨午夜窗口。`random_pick_one_table_and_try_auto_analyze` 先按确定性 xorshift 种子打乱 schema 和表；`should_skip_auto_analyze_table` 跳过视图、物化视图日志及初始构建未就绪的物化视图，入口再跳过锁表和系统/内存库，并在每张表前重新调用 `window_open`，窗口关闭立即终止本轮。
 6. 非分区表进入 `analyze_table`：缺失统计、伪统计或行数低于门槛时跳过；否则优先因未分析/修改比例生成整表请求，其次寻找 public、非 columnar 且尚未分析的索引。
 7. 分区表在静态模式逐分区复用 `analyze_table`，命中第一项即返回一条请求；动态模式先收集所有需要重分析的分区并按 `partition_batch_size.max(1)` 分批，若没有脏分区再按索引收集缺失统计的分区。动态索引还跳过 `special_global` 索引。
 8. `StatsAnalyze::handle_priority_queue` 在测试模式先处理 DML 变化、重排必须重试的作业，随后调用一次最高优先级分析，最后等待测试任务结束；非测试模式只调用分析入口并返回其布尔结果。
@@ -39,13 +39,15 @@
 
 `TableStats.analyzed` 控制“从未分析”分支；已分析表使用 `analyze_row_count`（若大于零）作为修改率分母，否则使用 `realtime_count`。调用 `need_analyze_table` 本身没有最小行数/伪统计保护，这两项由 `analyze_table` 和动态分区过滤器负责。`ratio == 0` 只禁止已分析表按修改量触发，未分析表和缺失普通索引仍可触发。
 
+`TableInfo.materialized_view_init_build_state` 是完整模型 `MViewInitBuildState` 的字节投影：`None` 表示普通表，`Some(ready)` 表示已就绪物化视图，其余已知或未知状态都先由模型层 `IsReady` 判断后跳过。该投影避免在当前精简值对象中复制完整物化视图定义，同时保留上游枚举值语义。
+
 `AnalyzeRequest.params` 按数据库、表、分区列表、可选索引的顺序保存标识符；动态分区 SQL 使用逗号分隔 `%n`。`snapshot` 在参与判断的既有统计版本与请求版本不一致时为真；缺失、伪统计或版本小于等于零按 Go 语义视为兼容。`group_stats_by_partition` 只收集 `stats.is_some()` 的分区并克隆统计对象。
 
 ## 依赖与调用关系
 
 RustCodeGraph 的下游调用边显示：`insert_analyze_job` 调用 `JobStore::execute`、`last_insert_id`、`truncate_text`；`start_analyze_job` 调用进度初始化、`epoch_seconds` 和 `execute`；`update_analyze_job_progress` 调用 `AnalyzeProgress::update` 和 `execute`；`finish_analyze_job` 调用 `delta_count`、`truncate_text`、`epoch_seconds` 和 `execute`。两条清理入口分别调用 `JobStore` 查询方法和 `batch_fail_jobs`。调度入口调用 `shuffle`、`analyze_table`、`analyze_dynamic_partitions`，后两者再落到 `need_analyze_table`、版本判断与 `partition_requests`。
 
-本 Rust 文件只直接依赖 `std::{collections, fmt, time}`。同目录 `Cargo.toml` 的正常依赖为空，dev-dependencies 提供 Domain、statistics、handle 与 testkit 测试支撑；列出的 infoschema、sessionctx、lockstats、exec、refresher 等完整生产依赖全部位于 `cfg(any())` 下。RustCodeGraph 对本文件公开函数没有返回生产 callers，这与 `lib.rs` 的测试模块直接调用和当前“独立移植层”定位一致。
+本 Rust 文件直接依赖 `std::{collections, fmt, time}` 与 `astersql-meta-model::MViewInitBuildState`；后者是本次就绪门禁所需的最小生产依赖。dev-dependencies 提供 Domain、statistics、handle 与 testkit 测试支撑；列出的 infoschema、sessionctx、lockstats、exec、refresher 等完整生产依赖仍位于 `cfg(any())` 下。RustCodeGraph 对本文件公开函数没有返回生产 callers，这与 `lib.rs` 的测试模块直接调用和当前“独立移植层”定位一致。
 
 Go 对照的真实上游链是 `pkg/domain/domain.go:autoAnalyzeWorker -> statsAnalyze.HandleAutoAnalyze -> statsAnalyze.handleAutoAnalyze -> RandomPickOneTableAndTryAutoAnalyze -> tryAutoAnalyzeTable`；优先级队列开启时，`handleAutoAnalyze` 改走 `refresher.AnalyzeHighestPriorityTables`。Go 文件还被 executor 的分析流程用于作业生命周期，而 Rust 版本尚未复刻这些 session pool、system process tracker、真实 SQL executor 和日志接线。
 
@@ -71,7 +73,7 @@ Go 对照的真实上游链是 `pkg/domain/domain.go:autoAnalyzeWorker -> statsA
 
 主要状态选择、剩余进度只用于 TableAnalysis、文本上限和清空 `process_id` 的意图保持一致；Rust 用 `JobStore` 替代 Go 的 session context、`ExecRows`、infosync 和日志/failpoint。
 
-Rust 保留了锁表/锁分区、系统库/视图、物化视图日志排除、伪统计、小表、普通/列存/特殊全局索引、动态分批及版本 snapshot 等核心分支，但返回请求而非调用 `exec.AutoAnalyze`，也没有真实 infoschema、锁查询、日志和每三秒调度。MV 日志独立分析链位于会话层 `SqlMaintenance` 与 `mvservice` crate。
+Rust 保留了锁表/锁分区、系统库/视图、物化视图日志排除、物化视图初始构建就绪门禁、伪统计、小表、普通/列存/特殊全局索引、动态分批及版本 snapshot 等核心分支，但返回请求而非调用 `exec.AutoAnalyze`，也没有真实 infoschema、锁查询、日志和每三秒调度。MV 日志独立分析链位于会话层 `SqlMaintenance` 与 `mvservice` crate。
 
 Rust `StatsAnalyze<R>` 对应 Go `statsAnalyze` 的优先队列片段，不包含 Go 的 `statsHandle`、`sysProcTracker`、`NewStatsAnalyze`、经典随机路径参数读取或 panic recovery。
 

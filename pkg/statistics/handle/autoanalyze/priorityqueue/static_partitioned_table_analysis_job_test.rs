@@ -449,6 +449,7 @@ fn validate_and_prepare_matches_go_failure_hook_retry_semantics() {
                 id: 10,
                 name: "p0".into(),
             }],
+            materialized_view_init_build_state: None,
         }),
         last_failed: Some(Duration::ZERO),
         ..Runtime::default()

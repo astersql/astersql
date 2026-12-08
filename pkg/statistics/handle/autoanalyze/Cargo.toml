@@ -7,6 +7,9 @@ publish.workspace = true
 [lib]
 path = "lib.rs"
 
+[dependencies]
+"astersql-meta-model" = { package = "astersql-meta-model", path = "../../../meta/model" }
+
 [package.metadata.porting]
 go-package = "pkg/statistics/handle/autoanalyze"
 legacy-tasks = ["task-968", "task-1478"]
@@ -16,7 +19,6 @@ legacy-tasks = ["task-968", "task-1478"]
 "astersql-domain-infosync" = { package = "astersql-domain-infosync", path = "../../../domain/infosync" }
 "astersql-infoschema" = { package = "astersql-infoschema", path = "../../../infoschema" }
 "astersql-meta-metadef" = { package = "astersql-meta-metadef", path = "../../../meta/metadef" }
-"astersql-meta-model" = { package = "astersql-meta-model", path = "../../../meta/model" }
 "astersql-parser-ast" = { package = "astersql-parser-ast", path = "../../../parser/ast" }
 "astersql-parser-terror" = { package = "astersql-parser-terror", path = "../../../parser/terror" }
 "astersql-sessionctx" = { package = "astersql-sessionctx", path = "../../../sessionctx" }
