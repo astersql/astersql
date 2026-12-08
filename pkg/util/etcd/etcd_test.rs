@@ -17,8 +17,23 @@
 //
 // 用内存 KV 代替真实 etcd，验证 `SetEtcdCliByNamespace` 后写入落在带前缀的 key 上。
 
+use etcd_client::proto::{
+    PbCompactionRequest, PbCompactionResponse, PbDeleteRequest, PbDeleteResponse, PbEvent,
+    PbKeyValue, PbKvServer, PbKvService, PbPutRequest, PbPutResponse, PbRangeRequest,
+    PbRangeResponse, PbResponseHeader, PbTxnRequest, PbTxnResponse, PbWatchRequest,
+    PbWatchRequestUnion, PbWatchResponse, PbWatchServer, PbWatchService,
+};
+use etcd_client::{Client, WatchOptions};
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::{Stream, StreamExt};
+use tonic::transport::Server;
+use tonic::{Request, Response, Status};
 use util_etcd::{NamespacedClient, SetEtcdCliByNamespace};
 
 #[derive(Clone, Default)]
@@ -99,4 +114,164 @@ async fn namespaced_real_kv_roundtrip_keeps_binary_keys_and_values() {
         [0, 255]
     );
     raw.delete(key, None).await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct EtcdCompatibilityFixture {
+    stored: Arc<Mutex<Option<PbKeyValue>>>,
+}
+
+fn unsupported<T>(operation: &str) -> Result<Response<T>, Status> {
+    Err(Status::unimplemented(format!(
+        "{operation} is outside this compatibility fixture"
+    )))
+}
+
+#[tonic::async_trait]
+impl PbKvService for EtcdCompatibilityFixture {
+    async fn range(
+        &self,
+        _request: Request<PbRangeRequest>,
+    ) -> Result<Response<PbRangeResponse>, Status> {
+        unsupported("range")
+    }
+
+    async fn put(&self, request: Request<PbPutRequest>) -> Result<Response<PbPutResponse>, Status> {
+        let request = request.into_inner();
+        let revision = 1;
+        *self.stored.lock().unwrap() = Some(PbKeyValue {
+            key: request.key,
+            create_revision: revision,
+            mod_revision: revision,
+            version: 1,
+            value: request.value,
+            lease: request.lease,
+        });
+        Ok(Response::new(PbPutResponse {
+            header: Some(PbResponseHeader {
+                revision,
+                ..Default::default()
+            }),
+            prev_kv: None,
+        }))
+    }
+
+    async fn delete_range(
+        &self,
+        _request: Request<PbDeleteRequest>,
+    ) -> Result<Response<PbDeleteResponse>, Status> {
+        unsupported("delete_range")
+    }
+
+    async fn txn(
+        &self,
+        _request: Request<PbTxnRequest>,
+    ) -> Result<Response<PbTxnResponse>, Status> {
+        unsupported("txn")
+    }
+
+    async fn compact(
+        &self,
+        _request: Request<PbCompactionRequest>,
+    ) -> Result<Response<PbCompactionResponse>, Status> {
+        unsupported("compact")
+    }
+}
+
+#[tonic::async_trait]
+impl PbWatchService for EtcdCompatibilityFixture {
+    type WatchStream = Pin<Box<dyn Stream<Item = Result<PbWatchResponse, Status>> + Send>>;
+
+    async fn watch(
+        &self,
+        request: Request<tonic::Streaming<PbWatchRequest>>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let mut requests = request.into_inner();
+        let request = requests
+            .next()
+            .await
+            .ok_or_else(|| Status::invalid_argument("missing watch request"))??;
+        let PbWatchRequestUnion::CreateRequest(create) = request
+            .request_union
+            .ok_or_else(|| Status::invalid_argument("missing watch request union"))?
+        else {
+            return Err(Status::invalid_argument("expected watch create request"));
+        };
+        let kv = self
+            .stored
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("put must precede watch"))?;
+        if create.key != kv.key || create.start_revision > kv.mod_revision {
+            return Err(Status::out_of_range(
+                "requested revision has no matching event",
+            ));
+        }
+        let response = PbWatchResponse {
+            header: Some(PbResponseHeader {
+                revision: kv.mod_revision,
+                ..Default::default()
+            }),
+            watch_id: 1,
+            created: true,
+            events: vec![PbEvent {
+                r#type: 0,
+                kv: Some(kv),
+                prev_kv: None,
+            }],
+            ..Default::default()
+        };
+        Ok(Response::new(Box::pin(tokio_stream::iter([Ok(response)]))))
+    }
+}
+
+#[tokio::test]
+async fn TestEtcdOpenTelemetryCompatibility() {
+    let fixture = EtcdCompatibilityFixture::default();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(PbKvServer::new(fixture.clone()))
+            .add_service(PbWatchServer::new(fixture))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let mut client = Client::connect([format!("http://{address}")], None)
+        .await
+        .unwrap();
+    let put_response = client
+        .put("otel-compatibility", "value", None)
+        .await
+        .unwrap();
+    let revision = put_response.header().unwrap().revision();
+
+    let mut watch = client
+        .watch(
+            "otel-compatibility",
+            Some(WatchOptions::new().with_start_revision(revision)),
+        )
+        .await
+        .unwrap();
+    let watch_response = tokio::time::timeout(Duration::from_secs(10), watch.message())
+        .await
+        .expect("watch timed out")
+        .unwrap()
+        .expect("watch stream closed before delivering the put event");
+    assert_eq!(watch_response.events().len(), 1);
+    assert_eq!(watch_response.events()[0].kv().unwrap().value(), b"value");
+
+    drop(watch);
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("test server shutdown timed out")
+        .unwrap();
 }

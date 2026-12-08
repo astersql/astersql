@@ -14,6 +14,11 @@ metrics = "0.24"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tracing = "0.1"
 
+[dev-dependencies]
+etcd-client = { version = "0.19", features = ["build-server"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+
 [package.metadata.porting]
 go-package = "pkg/util/etcd"
 legacy-tasks = ["task-324"]

@@ -12251,6 +12251,8 @@ dependencies = [
  "etcd-client",
  "metrics",
  "tokio",
+ "tokio-stream",
+ "tonic 0.14.6",
  "tracing",
 ]
 
@@ -15405,6 +15407,7 @@ dependencies = [
  "tonic-prost-build",
  "tower 0.5.3",
  "tower-service",
+ "visible",
 ]
 
 [[package]]
@@ -21225,6 +21228,16 @@ name = "virtue"
 version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
+
+[[package]]
+name = "visible"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a044005fd5c0fc1ebd79c622e5606431c6b879a6a19acafb754be9926a2de73e"
+dependencies = [
+ "quote",
+ "syn 1.0.109",
+]
 
 [[package]]
 name = "vob"
