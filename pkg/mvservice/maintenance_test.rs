@@ -21,10 +21,19 @@ use crate::{
 };
 use std::sync::{atomic::AtomicUsize, mpsc};
 
+type AlertMetadata = (
+    Option<RefreshAlertIdentity>,
+    u64,
+    Option<Timestamp>,
+    Option<String>,
+    bool,
+);
+
 #[derive(Default)]
 struct MaintenanceHelper {
-    metadata: Mutex<BTreeMap<i64, (Option<RefreshAlertIdentity>, u64, Option<Timestamp>)>>,
+    metadata: Mutex<BTreeMap<i64, AlertMetadata>>,
     loads: AtomicUsize,
+    sync_attempts: AtomicUsize,
     syncs: Mutex<Vec<Vec<RefreshAlertState>>>,
     fail_sync: AtomicBool,
     cleanups: AtomicUsize,
@@ -84,14 +93,12 @@ impl MVTaskHandler for MaintenanceHelper {
             .lock()
             .unwrap()
             .iter()
-            .map(|(&id, (metadata, tso, time))| {
+            .map(|(&id, (metadata, tso, time, level, snapshot_matches))| {
                 (
                     id,
-                    MViewTask::new(id, unix(100_000, 0)).with_refresh_alert_metadata(
-                        metadata.clone(),
-                        *tso,
-                        *time,
-                    ),
+                    MViewTask::new(id, unix(100_000, 0))
+                        .with_refresh_alert_metadata(metadata.clone(), *tso, *time)
+                        .with_persisted_refresh_alert_state(level.clone(), *snapshot_matches),
                 )
             })
             .collect())
@@ -104,10 +111,18 @@ impl MVTaskHandler for MaintenanceHelper {
         _: Timestamp,
         states: &[RefreshAlertState],
     ) -> Result<(), String> {
+        self.sync_attempts.fetch_add(1, Ordering::SeqCst);
         if self.fail_sync.load(Ordering::SeqCst) {
             return Err("sync failed".to_owned());
         }
         self.syncs.lock().unwrap().push(states.to_vec());
+        let mut metadata = self.metadata.lock().unwrap();
+        for state in states {
+            if let Some(task) = metadata.get_mut(&state.view_id) {
+                task.3 = state.level.map(|level| level.as_str().to_owned());
+                task.4 = state.level.is_some();
+            }
+        }
         Ok(())
     }
 
@@ -207,15 +222,185 @@ fn identity() -> RefreshAlertIdentity {
     }
 }
 
+fn scan_refresh_alerts_now(service: &MVService, now: Timestamp) {
+    service
+        .next_refresh_alert_scan_millis
+        .store(0, Ordering::SeqCst);
+    service.maybe_scan_refresh_alerts(now);
+}
+
 #[test]
-fn commit_cf72743_refresh_alert_levels_scan_interval_and_tso_deduplication() {
+#[allow(non_snake_case)]
+fn TestMVServiceMaybeLogRefreshAlertTasksSyncsAlertStates() {
     let (service, helper) = setup(Config::default());
     let last_success = unix(1_000, 0);
+    helper.metadata.lock().unwrap().insert(
+        301,
+        (Some(identity()), 123, Some(last_success), None, false),
+    );
+
+    scan_refresh_alerts_now(&service, unix(1_040, 0));
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(service.metrics_snapshot().refresh_warning_count, 1);
+
+    scan_refresh_alerts_now(&service, unix(1_040, 0));
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 1);
+
+    {
+        let mut metadata = helper.metadata.lock().unwrap();
+        metadata.get_mut(&301).unwrap().3 = Some("overdue".to_owned());
+    }
+    scan_refresh_alerts_now(&service, unix(1_100, 0));
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(service.metrics_snapshot().refresh_warning_count, 0);
+    assert_eq!(service.metrics_snapshot().refresh_overdue_count, 1);
+
+    {
+        let mut metadata = helper.metadata.lock().unwrap();
+        let task = metadata.get_mut(&301).unwrap();
+        task.3 = None;
+        task.4 = false;
+    }
+    helper.fail_sync.store(true, Ordering::SeqCst);
+    scan_refresh_alerts_now(&service, unix(1_100, 0));
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(helper.metadata.lock().unwrap()[&301].3, None);
+
+    helper.fail_sync.store(false, Ordering::SeqCst);
+    scan_refresh_alerts_now(&service, unix(1_100, 0));
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        helper.metadata.lock().unwrap()[&301].3.as_deref(),
+        Some("overdue")
+    );
+
+    scan_refresh_alerts_now(&service, unix(1_100, 0));
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMVServiceMaybeLogRefreshAlertTasksResyncsWhenLastSuccessReadTSOChanges() {
+    let (service, helper) = setup(Config::default());
+    helper.metadata.lock().unwrap().insert(
+        501,
+        (Some(identity()), 123, Some(unix(1_000, 0)), None, false),
+    );
+    let now = unix(1_040, 0);
+
+    scan_refresh_alerts_now(&service, now);
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 1);
+
+    {
+        let mut metadata = helper.metadata.lock().unwrap();
+        let task = metadata.get_mut(&501).unwrap();
+        task.1 = 124;
+        task.2 = Some(unix(1_005, 0));
+        task.3 = Some("warning".to_owned());
+        task.4 = false;
+    }
+    helper.fail_sync.store(true, Ordering::SeqCst);
+    scan_refresh_alerts_now(&service, now);
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 2);
+    {
+        let pending = service.refresh_alerts.lock().unwrap();
+        assert_eq!(pending[&501].last_synced_read_tso, Some(123));
+        assert!(!pending[&501].metadata.persisted_alert_snapshot_matches);
+    }
+
+    helper.fail_sync.store(false, Ordering::SeqCst);
+    scan_refresh_alerts_now(&service, now);
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 3);
+    {
+        let pending = service.refresh_alerts.lock().unwrap();
+        assert_eq!(pending[&501].last_synced_read_tso, Some(124));
+        assert!(pending[&501].metadata.persisted_alert_snapshot_matches);
+    }
+
+    scan_refresh_alerts_now(&service, now);
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMVServiceBuildMVRefreshTasksDoesNotDeleteAlertsOnTemporaryMetadataMiss() {
+    let (service, helper) = setup(Config::default());
     helper
         .metadata
         .lock()
         .unwrap()
-        .insert(101, (Some(identity()), 123, Some(last_success)));
+        .insert(602, (Some(identity()), 123, Some(unix(1, 0)), None, false));
+
+    scan_refresh_alerts_now(&service, unix(100, 0));
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 1);
+    helper.metadata.lock().unwrap().get_mut(&602).unwrap().0 = None;
+    scan_refresh_alerts_now(&service, unix(100, 0));
+
+    assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 1);
+    let pending = service.refresh_alerts.lock().unwrap();
+    assert_eq!(pending[&602].metadata.identity, Some(identity()));
+    assert_eq!(pending[&602].last_synced_read_tso, Some(123));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMVServiceRefreshAlertRestoresMissingPersistedState() {
+    for (level, last_success) in [("warning", unix(1_060, 0)), ("overdue", unix(1_000, 0))] {
+        for missing in ["alert", "snapshot_time", "current_snapshot_time"] {
+            let (service, helper) = setup(Config::default());
+            helper.metadata.lock().unwrap().insert(
+                101,
+                (
+                    Some(identity()),
+                    123,
+                    Some(last_success),
+                    Some(level.to_owned()),
+                    true,
+                ),
+            );
+            let now = unix(1_100, 0);
+
+            scan_refresh_alerts_now(&service, now);
+            assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 1);
+
+            {
+                let mut metadata = helper.metadata.lock().unwrap();
+                let task = metadata.get_mut(&101).unwrap();
+                match missing {
+                    "alert" => {
+                        task.3 = None;
+                        task.4 = false;
+                    }
+                    "snapshot_time" | "current_snapshot_time" => task.4 = false,
+                    _ => unreachable!(),
+                }
+            }
+            scan_refresh_alerts_now(&service, now);
+            assert_eq!(
+                helper.sync_attempts.load(Ordering::SeqCst),
+                2,
+                "level={level} missing={missing}"
+            );
+            assert_eq!(
+                helper.metadata.lock().unwrap()[&101].3.as_deref(),
+                Some(level)
+            );
+            assert!(helper.metadata.lock().unwrap()[&101].4);
+
+            scan_refresh_alerts_now(&service, now);
+            assert_eq!(helper.sync_attempts.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[test]
+fn commit_cf72743_refresh_alert_levels_scan_interval_and_tso_deduplication() {
+    let (service, helper) = setup(Config::default());
+    let last_success = unix(1_000, 0);
+    helper.metadata.lock().unwrap().insert(
+        101,
+        (Some(identity()), 123, Some(last_success), None, false),
+    );
     for (seconds, warning, overdue, expected_syncs) in [
         (1_000, 0, 0, 1),
         (1_029, 0, 0, 1),
@@ -261,7 +446,7 @@ fn commit_cf72743_refresh_alert_sync_failure_unresolved_metadata_and_cleanup() {
         .metadata
         .lock()
         .unwrap()
-        .insert(101, (Some(identity()), 99, Some(unix(1, 0))));
+        .insert(101, (Some(identity()), 99, Some(unix(1, 0)), None, false));
     helper.fail_sync.store(true, Ordering::SeqCst);
     service.maybe_scan_refresh_alerts(unix(100, 0));
     assert!(helper.syncs.lock().unwrap().is_empty());
@@ -293,7 +478,7 @@ fn commit_cf72743_refresh_alert_global_checker_metrics_and_cleanup_owners() {
             .metadata
             .lock()
             .unwrap()
-            .insert(101, (Some(identity()), 1, Some(unix(1, 0))));
+            .insert(101, (Some(identity()), 1, Some(unix(1, 0)), None, false));
         assert!(!service.sch.available_int64(101) || id == "c");
         service.maybe_scan_refresh_alerts(unix(100, 0));
         assert_eq!(helper.syncs.lock().unwrap().len(), usize::from(checker));

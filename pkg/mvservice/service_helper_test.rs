@@ -3,6 +3,34 @@
 use crate::server_maintainer::{ServerInfo, latest_server_infos_by_instance};
 
 #[test]
+#[allow(non_snake_case)]
+fn TestServerHelperLoadAllTiDBMVRefresh() {
+    use crate::{
+        service::{MViewTask, RefreshAlertIdentity},
+        time_proxy::unix,
+    };
+
+    let task = MViewTask::new(101, unix(900, 0))
+        .with_refresh_alert_metadata(
+            Some(RefreshAlertIdentity {
+                schema_name: "test".to_owned(),
+                view_name: "mv".to_owned(),
+                warning_seconds: 60,
+                overdue_seconds: 300,
+            }),
+            123_456_789,
+            Some(unix(800, 0)),
+        )
+        .with_persisted_refresh_alert_state(Some("warning".to_owned()), true);
+
+    assert_eq!(task.next_refresh(), unix(900, 0));
+    assert_eq!(
+        task.persisted_refresh_alert_state(),
+        (Some("warning".to_owned()), true)
+    );
+}
+
+#[test]
 fn test_94c5102_latest_server_infos_by_instance_keeps_newest_ddl_id() {
     let server = |id: &str, port, start_timestamp| ServerInfo {
         id: id.into(),

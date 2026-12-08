@@ -162,13 +162,15 @@ struct RefreshAlertMetadata {
     identity: Option<RefreshAlertIdentity>,
     last_success_read_tso: u64,
     last_success_time: Option<Timestamp>,
+    persisted_alert_level: Option<String>,
+    persisted_alert_snapshot_matches: bool,
 }
 
 #[derive(Default)]
 struct RefreshAlertTask {
     next_refresh: Timestamp,
     metadata: RefreshAlertMetadata,
-    last_synced: Option<(Option<RefreshAlertLevel>, u64)>,
+    last_synced_read_tso: Option<u64>,
     last_logged_warning_tso: u64,
     last_logged_overdue_tso: u64,
 }
@@ -203,8 +205,29 @@ impl MViewTask {
             identity,
             last_success_read_tso,
             last_success_time,
+            persisted_alert_level: None,
+            persisted_alert_snapshot_matches: false,
         };
         self
+    }
+
+    pub fn with_persisted_refresh_alert_state(
+        mut self,
+        level: Option<String>,
+        snapshot_matches: bool,
+    ) -> Self {
+        let metadata = self.refresh_alert.get_mut().unwrap();
+        metadata.persisted_alert_level = level;
+        metadata.persisted_alert_snapshot_matches = snapshot_matches;
+        self
+    }
+
+    pub fn persisted_refresh_alert_state(&self) -> (Option<String>, bool) {
+        let metadata = self.refresh_alert.lock().unwrap();
+        (
+            metadata.persisted_alert_level.clone(),
+            metadata.persisted_alert_snapshot_matches,
+        )
     }
 
     pub fn next_refresh(&self) -> Timestamp {
@@ -1094,7 +1117,15 @@ impl MVService {
                 let next_refresh = task.next_refresh();
                 let entry = pending.entry(id).or_default();
                 entry.next_refresh = next_refresh;
-                entry.metadata = task.refresh_alert.into_inner().unwrap();
+                let metadata = task.refresh_alert.into_inner().unwrap();
+                if metadata.identity.is_some() {
+                    entry.metadata.identity = metadata.identity;
+                }
+                entry.metadata.last_success_read_tso = metadata.last_success_read_tso;
+                entry.metadata.last_success_time = metadata.last_success_time;
+                entry.metadata.persisted_alert_level = metadata.persisted_alert_level;
+                entry.metadata.persisted_alert_snapshot_matches =
+                    metadata.persisted_alert_snapshot_matches;
             }
             let mut states = Vec::new();
             let (mut warning, mut overdue) = (0, 0);
@@ -1109,7 +1140,14 @@ impl MVService {
                     None => {}
                 }
                 let synced = (level, task.metadata.last_success_read_tso);
-                if task.last_synced != Some(synced) {
+                let persisted_level = task.metadata.persisted_alert_level.as_deref();
+                // Schedule DDL or another checker may change the persisted level or snapshot.
+                // Resolved alerts do not require a matching snapshot because a retained refresh-
+                // failure row may legitimately contain an older snapshot time.
+                if task.last_synced_read_tso != Some(task.metadata.last_success_read_tso)
+                    || persisted_level != level.map(RefreshAlertLevel::as_str)
+                    || (level.is_some() && !task.metadata.persisted_alert_snapshot_matches)
+                {
                     states.push((
                         RefreshAlertState {
                             view_id,
@@ -1143,7 +1181,10 @@ impl MVService {
                 let mut pending = self.refresh_alerts.lock().unwrap();
                 for (state, synced) in states {
                     if let Some(task) = pending.get_mut(&state.view_id) {
-                        task.last_synced = Some(synced);
+                        task.last_synced_read_tso = Some(synced.1);
+                        task.metadata.persisted_alert_level =
+                            synced.0.map(|level| level.as_str().to_owned());
+                        task.metadata.persisted_alert_snapshot_matches = synced.0.is_some();
                     }
                 }
             }

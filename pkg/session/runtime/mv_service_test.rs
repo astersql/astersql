@@ -418,6 +418,80 @@ fn tso_at(millis: i64) -> u64 {
     (millis as u64) << TSO_LOGICAL_BITS
 }
 
+#[test]
+#[allow(non_snake_case)]
+fn TestServerHelperLoadAllTiDBMVRefresh() {
+    let (fixture, session) = create_fixture();
+    let helper = SqlMaintenance::new(&fixture.domain);
+    let cancel = Cancellation::default();
+    let view_id = fixture
+        .domain
+        .table_by_name("test", "mv_runtime")
+        .unwrap()
+        .ID;
+    let snapshot_millis = extract_physical(
+        helper
+            .current_tso(&cancel, helper.as_ref())
+            .expect("current TSO"),
+    );
+    let snapshot = timestamp_literal(unix_milli(snapshot_millis)).unwrap();
+    query(
+        &session,
+        &format!(
+            "UPDATE {REFRESH_INFO}
+             SET NEXT_REFRESH_UNIX_SECONDS={},LAST_SUCCESS_READ_TSO={}
+             WHERE MVIEW_ID={view_id}",
+            snapshot_millis.div_euclid(1000) + 3_600,
+            tso_at(snapshot_millis)
+        ),
+    );
+    query(
+        &session,
+        &format!(
+            "INSERT INTO {FRESHNESS_ALERTS}
+             (MVIEW_ID,MVIEW_SCHEMA,MVIEW_NAME,ALERT_LEVEL,LAST_SUCCESS_SNAPSHOT_TIME)
+             VALUES ({view_id},'test','mv_runtime','warning',{snapshot})"
+        ),
+    );
+
+    let tasks = helper
+        .load_all_tidb_mv_refresh(&cancel, helper.as_ref())
+        .unwrap();
+    assert_eq!(
+        tasks[&view_id].persisted_refresh_alert_state(),
+        (Some("warning".to_owned()), true)
+    );
+
+    query(
+        &session,
+        &format!(
+            "UPDATE {FRESHNESS_ALERTS}
+             SET LAST_SUCCESS_SNAPSHOT_TIME=DATE_SUB({snapshot},INTERVAL 1 SECOND)
+             WHERE MVIEW_ID={view_id}"
+        ),
+    );
+    let tasks = helper
+        .load_all_tidb_mv_refresh(&cancel, helper.as_ref())
+        .unwrap();
+    assert_eq!(
+        tasks[&view_id].persisted_refresh_alert_state(),
+        (Some("warning".to_owned()), false)
+    );
+
+    query(
+        &session,
+        &format!("DELETE FROM {FRESHNESS_ALERTS} WHERE MVIEW_ID={view_id}"),
+    );
+    let tasks = helper
+        .load_all_tidb_mv_refresh(&cancel, helper.as_ref())
+        .unwrap();
+    assert_eq!(
+        tasks[&view_id].persisted_refresh_alert_state(),
+        (None, false)
+    );
+    fixture.domain.close();
+}
+
 fn insert_history(
     session: &ConcreteSession,
     history: &HistoryTable,

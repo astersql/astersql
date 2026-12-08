@@ -125,6 +125,21 @@ where
     }
 }
 
+fn optional_text(value: &str) -> Option<&str> {
+    (!matches!(value.to_ascii_lowercase().as_str(), "null" | "<nil>")).then_some(value)
+}
+
+fn persisted_alert_snapshot_matches(value: &str, last_success_time: Option<Timestamp>) -> bool {
+    let (Some(value), Some(last_success_time)) = (optional_text(value), last_success_time) else {
+        return false;
+    };
+    let parsed = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S"));
+    parsed.is_ok_and(|time| {
+        i128::from(time.and_utc().timestamp_micros()) * 1_000 == last_success_time
+    })
+}
+
 fn execute_history_batch(
     cancel: &Cancellation,
     session: &ConcreteSession,
@@ -723,13 +738,16 @@ impl MVTaskHandler for SqlMaintenance {
         self.with_session(ctx, |session| {
             let rows = mview_refresh::rows(
                 session,
-                "SELECT MVIEW_ID, NEXT_REFRESH_UNIX_SECONDS, LAST_SUCCESS_READ_TSO
-                FROM mysql.tidb_mview_refresh_info WHERE NEXT_REFRESH_UNIX_SECONDS IS NOT NULL",
+                "SELECT i.MVIEW_ID, i.NEXT_REFRESH_UNIX_SECONDS, i.LAST_SUCCESS_READ_TSO,
+                        a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
+                 FROM mysql.tidb_mview_refresh_info AS i
+                 LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID=i.MVIEW_ID
+                 WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL",
             )?;
             let schema = session.domain().info_schema();
             let mut tasks = BTreeMap::new();
             for row in rows {
-                let [id, next, tso] = row.as_slice() else {
+                let [id, next, tso, persisted_level, persisted_snapshot] = row.as_slice() else {
                     return Err(SessionError::new("invalid MV refresh metadata row"));
                 };
                 let (Some(id), Some(next)) =
@@ -741,6 +759,7 @@ impl MVTaskHandler for SqlMaintenance {
                     continue;
                 }
                 let tso = optional_number::<u64>(tso)?.unwrap_or_default();
+                let last_success_time = (tso > 0).then(|| unix_milli(extract_physical(tso)));
                 let identity = schema.TableByID(id).and_then(|table| {
                     let meta = table.ModelMeta().ok()?;
                     let db = astersql_infoschema::SchemaByTable(schema.as_ref(), table.Meta())?;
@@ -761,11 +780,12 @@ impl MVTaskHandler for SqlMaintenance {
                 });
                 tasks.insert(
                     id,
-                    MViewTask::new(id, unix(next, 0)).with_refresh_alert_metadata(
-                        identity,
-                        tso,
-                        (tso > 0).then(|| unix_milli(extract_physical(tso))),
-                    ),
+                    MViewTask::new(id, unix(next, 0))
+                        .with_refresh_alert_metadata(identity, tso, last_success_time)
+                        .with_persisted_refresh_alert_state(
+                            optional_text(persisted_level).map(str::to_owned),
+                            persisted_alert_snapshot_matches(persisted_snapshot, last_success_time),
+                        ),
                 );
             }
             Ok(tasks)
