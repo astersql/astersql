@@ -21,6 +21,8 @@
 use std::collections::HashSet;
 
 use crate::builtin_grouping_kernel::{GroupingMode, GroupingSig};
+use crate::*;
+use exprstatic::NewEvalContext;
 
 /// 单条 GROUPING 用例：输入 id、模式、marks 与期望整数结果。
 #[derive(Debug)]
@@ -182,4 +184,67 @@ fn test_grouping() {
             test_case.grouping_id, test_case.mode, test_case.grouping_ids,
         );
     }
+}
+
+/// Go `TestGroupingFuncEqual`: GROUPING signatures over one Expand share the
+/// same GID column, so mode and ordered marks must participate in equality and
+/// the cached hash code.
+#[test]
+#[allow(non_snake_case)]
+fn TestGroupingFuncEqual() {
+    fn new_grouping(mode: tipb::GroupingMode, grouping_marks: Vec<HashSet<u64>>) -> ScalarFunction {
+        let gid = Column::new(*types::NewFieldType(mysql::TypeLonglong), 1, 1, 0);
+        let signature = BuiltinGroupingImplSig::new(vec![Box::new(gid)]);
+        signature
+            .SetMetadata(mode, grouping_marks)
+            .expect("the Go fixture contains valid GROUPING metadata");
+        ScalarFunction {
+            FuncName: ast::NewCIStr(ast::Grouping),
+            RetType: Some(signature.getRetTp().clone()),
+            Function: Box::new(signature),
+            hashcode: Vec::new(),
+            canonicalhashcode: Vec::new(),
+        }
+    }
+
+    let ctx = NewEvalContext(Vec::new());
+    let mut ga = new_grouping(tipb::GroupingMode::ModeNumericCmp, vec![HashSet::from([1])]);
+    let mut gb = new_grouping(tipb::GroupingMode::ModeNumericCmp, vec![HashSet::from([0])]);
+
+    assert!(ga.Equal(
+        &ctx,
+        &new_grouping(tipb::GroupingMode::ModeNumericCmp, vec![HashSet::from([1])],),
+    ));
+    assert!(!ga.Equal(&ctx, &gb));
+    assert!(!gb.Equal(&ctx, &ga));
+    assert!(!ga.Equal(
+        &ctx,
+        &new_grouping(tipb::GroupingMode::ModeBitAnd, vec![HashSet::from([1])],),
+    ));
+    assert!(!ga.Equal(
+        &ctx,
+        &new_grouping(
+            tipb::GroupingMode::ModeNumericCmp,
+            vec![HashSet::from([1]), HashSet::from([0])],
+        ),
+    ));
+
+    let ab = new_grouping(
+        tipb::GroupingMode::ModeNumericCmp,
+        vec![HashSet::from([1]), HashSet::from([0])],
+    );
+    let ba = new_grouping(
+        tipb::GroupingMode::ModeNumericCmp,
+        vec![HashSet::from([0]), HashSet::from([1])],
+    );
+    assert!(!ab.Equal(&ctx, &ba));
+
+    let ga_hash = ga.HashCode().to_vec();
+    let gb_hash = gb.HashCode().to_vec();
+    assert_ne!(ga_hash, gb_hash);
+    assert!(!ga.Equal(&ctx, &gb));
+    assert!(ga.Equal(
+        &ctx,
+        &new_grouping(tipb::GroupingMode::ModeNumericCmp, vec![HashSet::from([1])],),
+    ));
 }

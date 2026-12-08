@@ -6,12 +6,13 @@
 
 ## 核心职责
 
-本文件承担四项职责：
+本文件承担五项职责：
 
 1. 用 `GroupingMode` 表达优化器重写后可用的三种判定方式，以及尚未初始化的 `Invalid` 状态。
 2. 用 `GroupingSig::set_metadata` 安装并校验每个 `GROUPING` 参数对应的 mark 集合；校验失败后保证签名不可求值。
 3. 将单个 `grouping_id` 按参数顺序折叠为一个位图整数：每处理一个参数，结果左移一位，再写入该参数是否由聚合层次补成 NULL 的标志位。
 4. 为调用层提供标量求值 `eval`、批量求值 `eval_many` 和排序后的可序列化快照 `metadata`。
+5. 通过 `GroupingSig` 的结构相等语义保存 mode 与外层有序 marks 的身份，供桥接层区分共享同一 GID 参数的不同 `GROUPING()` 结果。
 
 它不负责从原始列推导 marks。真实推导发生在 `pkg/planner/core/expression_rewriter.rs` 的 `GROUPING` 重写分支：原始参数被替换为 Expand 的 GID 列，同时根据 `logicalop::GroupingMode` 构造 `HashSet<u64>`，再调用 `BuiltinGroupingImplSig::SetMetadata`。
 
@@ -20,7 +21,7 @@
 - `GroupingMode::{Invalid, BitAnd, NumericCmp, NumericSet}`：求值策略枚举。`Default` 是 `Invalid`，它表示不可用状态而不是一种合法 SQL 模式。
 - `GroupingMetadata { mode, grouping_marks }`：面向调用层的拥有型快照。内部 `HashSet` 会在 `GroupingSig::metadata` 中转成逐组升序的 `Vec<Vec<u64>>`，使 protobuf 输出和测试回读不受哈希迭代顺序影响。
 - `GroupingError`：可比较、可克隆的领域错误，包括未初始化、非法模式，以及 BitAnd/NumericCmp 的某组 mark 数量不等于 1。
-- `GroupingSig { mode, grouping_marks, is_meta_inited }`：运行时状态。字段私有，调用者只能通过构造器、安装方法、只读访问器和求值 API 操作。
+- `GroupingSig { mode, grouping_marks, is_meta_inited }`：运行时状态。字段私有，调用者只能通过构造器、安装方法、只读访问器和求值 API 操作；派生的结构相等会保留外层 marks 顺序，并按集合内容比较每个内层 `HashSet`。
 - `GroupingSig::new` / `Default::default`：创建 `Invalid`、空 marks、未初始化的签名。
 - `GroupingSig::set_metadata`：替换模式和全部 marks，设置初始化标志，再调用 `check_metadata`；失败时保留传入值供诊断，但把 `is_meta_inited` 清回 `false`，从可用性角度避免半初始化状态参与求值。
 - `GroupingSig::metadata`：重新校验状态并返回排序快照。
@@ -39,6 +40,7 @@
 5. `eval` 再次检查元数据，然后 `grouping` 按模式分派。三个算法都按 `grouping_marks` 的外层顺序处理参数，因此参数次序决定结果位次：较早参数最终处于更高位。
 6. BitAnd 在 `grouping_id & mark == 0` 时写 1；NumericCmp 在 `grouping_id <= mark` 时写 1；NumericSet 在集合不包含 `grouping_id` 时写 1。写 1 表示该列在当前聚合层次中不需要、由 ROLLUP/CUBE/GROUPING SETS 产生 NULL；写 0 表示该列参与该分组。
 7. 表达式编码时，`planner_bridge.rs::groupingModeAndMarks` 调用 `metadata` 获取确定顺序的快照，`expr_to_pb.rs` 再把桥接层生成的 metadata 字节写入 protobuf。
+8. 表达式等价比较时，桥接层读取两侧 `GroupingSig`，比较 `grouping_mode()` 与 `grouping_marks()` 后再比较基础参数；表达式哈希则通过 `metadata` 的确定性快照编码同一语义身份。
 
 `eval_many` 是本文件提供的独立批量 API，行为等于对同一已校验状态逐项运行 `grouping`。当前生产接线的 `BuiltinGroupingImplSig` 明确声明 `vectorized() == true`，但本文件内核的 `eval_many` 在生产 Rust 代码中没有直接调用点；不能据此把它描述成当前 chunk 向量执行路径。
 
@@ -58,6 +60,7 @@
 
 - `pkg/expression/lib.rs` 私有挂载 `builtin_grouping_kernel`；测试配置下另通过 `expression_encryption::builtin_grouping` 暴露测试门面。
 - `pkg/expression/planner_bridge.rs::BuiltinGroupingImplSig::new` 创建 `GroupingSig::new`；`SetMetadata` 调用 `set_metadata`；`evalInt` 调用 `eval`；`groupingModeAndMarks` 调用 `metadata`。
+- `pkg/expression/planner_bridge.rs::BuiltinGroupingImplSig::equal` 读取 `grouping_mode` 与 `grouping_marks`，避免不同 GROUPING 结果因共享 GID 参数而被判等；`pkg/expression/scalar_function.rs::ReHashCode` 通过 `groupingModeAndMarks` 生成一致的缓存哈希。
 - `pkg/planner/core/expression_rewriter.rs` 是生产端元数据来源和安装调用点。它构造 marks 后调用桥接签名的 `SetMetadata`，错误写入 rewriter 状态。
 - `pkg/expression/expr_to_pb.rs` 通过 builtin trait 的 `metadata()` 间接消费本文件的排序快照。
 
@@ -88,6 +91,7 @@ RustCodeGraph 的全局索引能定位 Go `BuiltinGroupingImplSig`、Rust `plann
 
 - Rust `metadata` 对应 Go `metadata` 的数据语义，但错误接口不同：Go 校验失败时记录日志并返回空 protobuf，Rust 返回结构化 `GroupingError`；日志/错误类型转换由桥接层处理。
 - Rust `eval_many` 只接受 GID 切片并返回新 `Vec`；Go `vecEvalInt` 从 chunk 获取临时列缓冲并复用结果列。两者共享算法，但资源管理和 chunk 接口并非一比一移植。
+- Go 提交 `e35413c6cfcc742ddcc05fa8efe5ecc67286adaf` 要求 GROUPING 等价性同时比较 mode 与 marks。Rust 内核已有对应结构语义，实际 `builtinFunc::equal` 接线位于 `planner_bridge.rs`，缓存哈希位于 `scalar_function.rs::ReHashCode`。
 
 额外的 `pkg/expression/planner_bridge_test.rs::grouping_metadata_is_installed_atomically` 验证桥接状态从未初始化到可回读/可编码；`builtin_encryption_11_aster_unit_test.rs` 还覆盖克隆、排序快照、批量求值及非法单元素约束。
 

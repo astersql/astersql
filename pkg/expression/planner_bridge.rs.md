@@ -9,7 +9,7 @@
 本文件承担六组彼此相关、但都服务于“规划期表达式语义落到运行时表达式对象”的职责：
 
 1. 用 `PlannerBuiltinBase` 统一保存参数、返回类型、 protobuf 签名码、排序器、collation 信息和跨会话共享状态，并为本文件的三个特殊 builtin 提供通用 trait 行为。
-2. 用 `BuiltinGroupingImplSig` 保存并执行规划器写入的 GROUPING mode/marks 元数据，同时支持 protobuf 元数据序列化和恢复。
+2. 用 `BuiltinGroupingImplSig` 保存并执行规划器写入的 GROUPING mode/marks 元数据，把二者纳入表达式等价性，同时支持 protobuf 元数据序列化和恢复。
 3. 用 `BuiltinFtsMysqlMatchAgainstSig` 表示不能在普通表达式求值器直接执行的 MATCH...AGAINST，并提供受限的 ILIKE 回退树构造与选择率替代入口。
 4. 用 `BuiltinJsonSumCrc32Sig` 校验 JSON 数组元素目标类型，把每个元素转换成稳定字符串后累计 CRC32。
 5. 实现比较、BETWEEN、IF/IFNULL/CASE/COALESCE/LEAD/LAG 等表达式的规划期类型合并，以及整数列比较常量的边界精化。
@@ -21,7 +21,7 @@
 
 - `PlannerBuiltinBase`（私有）：保存 `args`、`return_type`、`pb_code`、`collator`、`collation_info`、`share_flag`。`new` 初始化排序器，`equal` 比较类型和参数语义，`safe_to_share` 委托 `builtin_threadsafe_generated_kernel::safeToShareAcrossSession`，`memory_usage` 汇总自身、类型和参数内存。
 - `impl_collation_info!`（私有宏）：把 `CollationInfo` 的读写方法转发到各签名的 `base.collation_info`，减少三个 builtin 的重复实现。
-- `BuiltinGroupingImplSig`（公开类型，构造器仅 crate 内可见）：`RwLock<GroupingSig>` 封装 GROUPING 状态。`SetMetadata` 将 `tipb::GroupingMode` 映射到内部 mode 并原子安装 marks；`builtinFunc` 实现提供初始化检查、元数据回读/恢复/序列化及 `evalInt`。
+- `BuiltinGroupingImplSig`（公开类型，构造器仅 crate 内可见）：`RwLock<GroupingSig>` 封装 GROUPING 状态。`SetMetadata` 将 `tipb::GroupingMode` 映射到内部 mode 并原子安装 marks；`equal` 先比较 mode 与按参数位置排列的 marks，再比较返回类型和参数表达式；其余 `builtinFunc` 实现提供初始化检查、元数据回读/恢复/序列化及 `evalInt`。
 - `BuiltinFtsMysqlMatchAgainstSig`（私有）：用 `AtomicU8` 保存 modifier。其 `evalReal` 只允许首参数为 SQL NULL 的快速路径，其他普通求值均返回“必须使用全文索引”错误；`SafeToShareAcrossSession` 固定为 `false`。
 - `BuiltinJsonSumCrc32Sig`（私有）：保留目标数组元素 `FieldType`。`converted_item` 按 string/int/real/datetime/duration 分支转换单个 JSON 元素；`evalInt` 对数组逐元素计算 `crc32fast::hash` 并以 wrapping addition 累加。
 - `build_builtin`（crate 内）：被 `pkg/expression/builtin.rs:6357` 调用，只识别 `ast::Grouping` 与 `ast::FTSMysqlMatchAgainst`，未知名称返回 `None` 让通用构造链继续处理。
@@ -33,7 +33,7 @@
 
 ## 执行流程
 
-GROUPING 流程从 `build_builtin` 创建带 unsigned BIGINT 返回类型的 `BuiltinGroupingImplSig` 开始。`pkg/planner/core/expression_rewriter.rs:4910` 在重写时调用 `SetMetadata`；内部 kernel 校验 mode 与 marks 后才成为已初始化状态。执行时 `evalInt` 先求 grouping id，NULL 原样传播，否则在读锁内调用 `GroupingSig::eval`。计划序列化通过 `metadata` 生成 `tipb::GroupingFunctionMetadata`，反序列化则由 `restoreGroupingModeAndMarks` 重建集合。
+GROUPING 流程从 `build_builtin` 创建带 unsigned BIGINT 返回类型的 `BuiltinGroupingImplSig` 开始。`pkg/planner/core/expression_rewriter.rs:4910` 在重写时调用 `SetMetadata`；内部 kernel 校验 mode 与 marks 后才成为已初始化状态。执行时 `evalInt` 先求 grouping id，NULL 原样传播，否则在读锁内调用 `GroupingSig::eval`。计划序列化通过 `metadata` 生成 `tipb::GroupingFunctionMetadata`，反序列化则由 `restoreGroupingModeAndMarks` 重建集合。DISTINCT、GROUP BY 与集合算子比较表达式时，`equal` 在共享 GID 参数之外继续比较 mode 和外层有序 marks；因此 `GROUPING(a)` 与 `GROUPING(b)` 不会仅因参数都已重写为同一 GID 列而被合并。`ScalarFunction::ReHashCode` 使用同一份排序后的元数据生成缓存哈希，保证缓存前后的等价判断一致。
 
 FTS 构造先由 `build_builtin` 验证至少两个参数、首参数为字符串或 NULL 常量、后续参数均为字符串列。规划器在 `expression_rewriter.rs:4292` 写入 modifier；直接表达式回退在 `expression_rewriter.rs:4404-4428` 先校验 token，再调用 `BuildFTSToILikeExpression`。自然语言模式把“列 × 空白分词”的谓词组成 DNF；布尔模式把 `+` 必含词按“每词跨列 OR、词间 AND”组织，把 `-` 排除词包装为 NOT，并仅在没有必含词时让可选词形成正向过滤。单谓词固定为 `IFNULL(column ILIKE '%term%' ESCAPE '\\', 0)`。选择率入口 `BuildFTSToILikeExpressionFromBuiltin` 只接受单列、常量搜索串，从签名读取 modifier 后复用同一构造器。
 
@@ -47,7 +47,7 @@ JSON_SUM_CRC32 流程由 `expression_rewriter.rs:3130` 调用 `BuildJSONSumCrc32
 
 `PlannerBuiltinBase.args` 和 `return_type` 是签名的主要不可变语义；`pb_code`、`collator`、`collation_info` 可由 `builtinFunc`/`CollationInfo` 接口更新。克隆会深克隆参数和字段类型，并依据返回类型重建 collator；`share_flag` 的当前数值被复制到新的 `Arc<AtomicU32>`，克隆体不与原对象共享同一原子实例。
 
-GROUPING 元数据是唯一由 `RwLock` 保护的复合状态。`SetMetadata` 在写锁内交给内部 `GroupingSig::set_metadata`，读取、执行和序列化在读锁内完成。FTS modifier 使用 `Arc<AtomicU8>`，但 `Clone` 同样复制当前值到新的原子；由于签名明确返回不可跨 session 共享，原子主要保证本对象的并发读写安全，而不是授权会话间共享。JSON 数组目标类型在构造后保持不变。
+GROUPING 元数据是唯一由 `RwLock` 保护的复合状态。`SetMetadata` 在写锁内交给内部 `GroupingSig::set_metadata`，读取、执行、等价比较和序列化在读锁内完成。mode 与 `grouping_marks` 的外层位置共同构成签名身份；内层 `HashSet` 的迭代顺序不构成身份，外层顺序则不能交换。锁中毒时 `equal` 保守返回 false。FTS modifier 使用 `Arc<AtomicU8>`，但 `Clone` 同样复制当前值到新的原子；由于签名明确返回不可跨 session 共享，原子主要保证本对象的并发读写安全，而不是授权会话间共享。JSON 数组目标类型在构造后保持不变。
 
 类型推导、常量精化和 FTS/JSON 表达式构造主要使用局部值，不保留跨调用状态。`GetTimeValue` 读取 `EvalContext` 的语句当前时间；显式时区通过派生的 `TypeContext` 使用，不修改共享上下文。
 
@@ -86,6 +86,7 @@ GROUPING 通过 `RwLock` 允许元数据安装和读取并发协调，但正确�
 - FTS 签名对应 `pkg/expression/builtin_fts.go`，ILIKE 回退对应 `pkg/expression/fts_to_like.go`。自然语言/布尔 mode、query expansion 拒绝、必含/排除/可选组合以及单列选择率限制均对齐。Rust validator 直接按 token 字节验证其严格子集，扩展语法仍不在回退范围。
 - JSON_SUM_CRC32 对应 `pkg/expression/builtin_json.go`。两者都要求 JSON array 并按目标元素类型转换后 CRC 累加；Go 构造路径还先调用 `TryPushCastIntoControlFunctionForHybridType`，Rust 当前实现未出现这一预处理，扩展混合类型时必须专门复核此差异。
 - 控制函数对应 `pkg/expression/builtin_control.go::InferType4ControlFuncs`。Rust 额外以二参数包装器加 variadic 实现承接 Go 的可变参数行为，并对空参数返回错误而非 panic。
+- GROUPING 等价性对应 Go 提交 `e35413c6cfcc742ddcc05fa8efe5ecc67286adaf` 的 `BuiltinGroupingImplSig.equal`：先区分 mode 和每个参数位置的 marks，再复用基础参数比较；Rust 的 `ScalarFunction::ReHashCode` 已同步编码这些元数据。
 
 Go 是语义基线，但本文只描述当前 Rust 事实，不把 Go 中尚未出现在 Rust 调用链的能力写成已支持。
 
@@ -93,7 +94,7 @@ Go 是语义基线，但本文只描述当前 Rust 事实，不把 Go 中尚未�
 
 新增 planner 专用 builtin 时，应先判断能否复用通用 `builtin.rs` 实现；只有确需规划器私有状态时才扩展 `build_builtin`。新增签名需实现完整 `builtinFunc`/`CollationInfo` 契约，明确 PB code、返回类型、NULL 传播、内存统计、克隆语义和跨会话共享性，并把独立测试放在 `pkg/expression/*_test.rs`，不要内嵌到生产文件。
 
-扩展 GROUPING mode 或元数据字段时，至少同步 `SetMetadata`、`groupingModeAndMarks`、`restoreGroupingModeAndMarks`、`metadata`、内部 `builtin_grouping_kernel::GroupingSig` 和 `pkg/expression/planner_bridge_test.rs`；还需检查 tipb protobuf 兼容性及计划 clone/序列化路径。marks 的遍历顺序若影响 protobuf 或结果位序，必须保持确定性契约。
+扩展 GROUPING mode 或元数据字段时，至少同步 `SetMetadata`、`equal`、`groupingModeAndMarks`、`restoreGroupingModeAndMarks`、`metadata`、`ScalarFunction::ReHashCode`、内部 `builtin_grouping_kernel::GroupingSig` 和独立测试文件；还需检查 tipb protobuf 兼容性及计划 clone/序列化路径。marks 的遍历顺序若影响等价性、哈希、protobuf 或结果位序，必须保持确定性契约。
 
 扩展 FTS 回退语法时，应同时修改 validator、parser/组合逻辑、planner 的 graceful fallback 以及 `fts_to_like_test.go`/`planner_bridge_test.rs`。ILIKE 只是受限近似，通配符、词边界、ranking、query expansion 或多列选择率不能仅放宽校验后宣称兼容；需要评估结果正确性和统计估算偏差。
 

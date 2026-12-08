@@ -282,10 +282,17 @@ impl builtinFunc for BuiltinGroupingImplSig {
         &mut self.base.args
     }
     fn equal(&self, ctx: &dyn EvalContext, other: &dyn builtinFunc) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.base.equal(ctx, &other.base))
+        let Some(other) = other.as_any().downcast_ref::<Self>() else {
+            return false;
+        };
+        let metadata_equal = match (self.state.read(), other.state.read()) {
+            (Ok(left), Ok(right)) => {
+                left.grouping_mode() == right.grouping_mode()
+                    && left.grouping_marks() == right.grouping_marks()
+            }
+            _ => false,
+        };
+        metadata_equal && self.base.equal(ctx, &other.base)
     }
     fn getRetTp(&self) -> &types::FieldType {
         &self.base.return_type
