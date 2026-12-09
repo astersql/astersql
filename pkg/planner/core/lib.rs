@@ -154,6 +154,8 @@ mod initialize_test;
 mod logical_initialize;
 mod logical_plan_builder_runtime;
 mod memtable_infoschema_extractor;
+#[cfg(test)]
+mod memtable_infoschema_extractor_test;
 mod memtable_predicate_extractor;
 #[cfg(test)]
 mod memtable_predicate_extractor_test;

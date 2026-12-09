@@ -54,6 +54,34 @@ impl TxStructure {
         }
     }
 
+    // HGetBatch gets hash fields in input order, returning None for missing fields.
+    /// 批量读取哈希字段，保留输入顺序和重复项；缺失字段返回 `None`。
+    ///
+    /// `TxStructure` 的通用 `Retriever` 表面只保证点读，因此这里保留 Go 的
+    /// 兼容回退路径。真实 MVCC snapshot 的元数据读取器会直接使用底层
+    /// `Snapshot::BatchGet`，避免把生产批量读取退化为逐点请求。
+    pub fn HGetBatch(
+        &self,
+        ctx: &kv::Context,
+        key: &[u8],
+        fields: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<u8>>>, errors::SharedError> {
+        if fields.is_empty() {
+            return Ok(Vec::new());
+        }
+        fields
+            .iter()
+            .map(|field| {
+                let dataKey = self.encodeHashDataKey(key, field);
+                match kv::GetValue(ctx, self.reader.as_ref(), dataKey) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(error) if kv::IsErrNotFound(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .collect()
+    }
+
     /// 将整数编码为十进制字符串字节，作为哈希字段的整数值表示。
     fn hashFieldIntegerVal(&self, value: i64) -> Vec<u8> {
         value.to_string().into_bytes()

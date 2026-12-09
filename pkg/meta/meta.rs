@@ -424,6 +424,37 @@ impl Mutator {
             })
             .transpose()
     }
+    /// 批量读取表元数据，结果与输入 ID 对齐，缺失表保留为 `None`。
+    pub fn get_tables(
+        &self,
+        ctx: &context::Context,
+        db_id: i64,
+        table_ids: &[i64],
+    ) -> Result<Vec<Option<model::TableInfo>>, errors::Error> {
+        ctx.check_error()?;
+        if table_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = db_key(db_id);
+        self.check_db_exists(&db)?;
+        let fields = table_ids
+            .iter()
+            .map(|table_id| table_key(*table_id))
+            .collect::<Vec<_>>();
+        self.txn
+            .hget_batch(ctx, &db, &fields)?
+            .into_iter()
+            .map(|value| {
+                value
+                    .map(|value| {
+                        let mut table: model::TableInfo = json::unmarshal(&value)?;
+                        table.db_id = db_id;
+                        Ok(table)
+                    })
+                    .transpose()
+            })
+            .collect()
+    }
     pub fn check_table_exists_public(
         &self,
         db_id: i64,

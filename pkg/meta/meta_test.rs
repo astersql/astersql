@@ -165,6 +165,42 @@ fn test_meta() {
     );
     assert_eq!(m.list_simple_tables(1).unwrap()[0].name.original, "t2");
 
+    let table2 = model::TableInfo {
+        id: 2,
+        name: ast::CiString::new("t_batch"),
+        ..Default::default()
+    };
+    m.create_table_or_view(1, &table2).unwrap();
+    let batch = m
+        .get_tables(&context::Context::default(), 1, &[2, 99, 1, 2])
+        .unwrap();
+    assert_eq!(batch.len(), 4);
+    assert_eq!(batch[0].as_ref().unwrap().name.original, "t_batch");
+    assert!(batch[1].is_none());
+    assert_eq!(batch[2].as_ref().unwrap().name.original, "t2");
+    assert_eq!(batch[3].as_ref().unwrap().name.original, "t_batch");
+    assert!(batch.iter().flatten().all(|table| table.db_id == 1));
+    assert!(
+        m.get_tables(&context::Context::default(), 999, &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        m.get_tables(&context::Context::default(), 999, &[1])
+            .is_err()
+    );
+    let cancelled = context::Context::default();
+    cancelled.cancel();
+    assert!(m.get_tables(&cancelled, 1, &[1]).is_err());
+    let reader: &dyn reader::Reader = &m;
+    assert_eq!(
+        reader
+            .get_tables(&context::Context::default(), 1, &[1, 404])
+            .unwrap()
+            .len(),
+        2
+    );
+
     let mut accessors = m.get_auto_id_accessors(1, 1);
     assert_eq!(
         accessors.get().unwrap(),

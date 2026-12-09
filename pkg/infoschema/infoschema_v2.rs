@@ -535,6 +535,30 @@ fn visible_table(history: Option<&Vec<TableRecord>>, version: i64) -> Option<Tab
         .filter(|item| !item.tomb)
         .cloned()
 }
+
+/// 按 schema/table 名取当前快照可见的表记录；大小写冲突规则与单表查找一致。
+fn searchTableItemByName(
+    data: &VersionedData,
+    version: i64,
+    schema: &CiString,
+    table: &CiString,
+) -> Option<TableRecord> {
+    visible_table(
+        data.by_name
+            .get(&(schema.lower.clone(), table.lower.clone())),
+        version,
+    )
+    .filter(|record| record.table_name.original == table.lower)
+    .or_else(|| {
+        data.by_id
+            .values()
+            .filter_map(|history| visible_table(Some(history), version))
+            .filter(|record| {
+                record.db_name.lower == schema.lower && record.table_name.lower == table.lower
+            })
+            .min_by_key(|record| (record.table_name.original != table.lower, record.table_id))
+    })
+}
 /// 取可见的最新库元数据。
 fn visible_schema(history: Option<&Vec<SchemaRecord>>, version: i64) -> Option<Arc<DBInfo>> {
     history?
@@ -804,23 +828,11 @@ impl InfoSchema for infoschemaV2 {
         }
         // Ordinary lowercase objects keep the indexed fast path. Resolve a
         // folded sibling through real IDs only when that name has diverged.
-        let record = visible_table(
-            data.by_name
-                .get(&(schema.lower.clone(), table.lower.clone())),
-            self.schema_meta_version,
-        )
-        .filter(|r| r.table_name.original == table.lower)
-        .or_else(|| {
-            data.by_id
-                .values()
-                .filter_map(|history| visible_table(Some(history), self.schema_meta_version))
-                .filter(|r| r.db_name.lower == schema.lower && r.table_name.lower == table.lower)
-                .min_by_key(|r| (r.table_name.original != table.lower, r.table_id))
-        })
-        .ok_or_else(|| InfoSchemaError {
-            code: "ErrNoSuchTable",
-            message: format!("{}.{}", schema.original, table.original),
-        })?;
+        let record = searchTableItemByName(&data, self.schema_meta_version, schema, table)
+            .ok_or_else(|| InfoSchemaError {
+                code: "ErrNoSuchTable",
+                message: format!("{}.{}", schema.original, table.original),
+            })?;
         drop(data);
         let key = TableCacheKey {
             table_id: record.table_id,
@@ -835,6 +847,72 @@ impl InfoSchema for infoschemaV2 {
         })?;
         self.Data.table_cache.Set(key, loaded.clone());
         Ok(loaded)
+    }
+    fn TableInfosByNames(
+        &self,
+        ctx: &dyn crate::RequestContext,
+        schema: &CiString,
+        names: &[CiString],
+    ) -> Result<Vec<Arc<TableInfo>>, InfoSchemaError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.Data.keep_alive(self.start_ts);
+        let data = self.Data.inner.read().expect("infoschema v2 lock poisoned");
+        if let Some((_, special_tables)) = data.specials.get(&schema.lower) {
+            let mut tables = Vec::with_capacity(names.len());
+            for name in names {
+                crate::infoschema::check_iteration_context(ctx)?;
+                if let Some(table) = special_tables
+                    .iter()
+                    .find(|table| table.Meta().name.lower == name.lower)
+                {
+                    tables.push(table.0.clone());
+                }
+            }
+            return Ok(tables);
+        }
+        if visible_schema(
+            data.schema_by_name.get(&schema.lower),
+            self.schema_meta_version,
+        )
+        .is_none()
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut cached = Vec::with_capacity(names.len());
+        let mut missing = Vec::with_capacity(names.len());
+        for name in names {
+            crate::infoschema::check_iteration_context(ctx)?;
+            let Some(record) = searchTableItemByName(&data, self.schema_meta_version, schema, name)
+            else {
+                continue;
+            };
+            let key = TableCacheKey {
+                table_id: record.table_id,
+                schema_version: record.schema_version,
+            };
+            if let Some(table) = self.Data.table_cache.Get(&key) {
+                cached.push(table.0);
+            } else if let Some(table) = record.table {
+                missing.push(table.0);
+            }
+        }
+        drop(data);
+        if missing.is_empty() {
+            return Ok(cached);
+        }
+
+        retryOnFlashbackInProgress(ctx, || {
+            let mut tables = cached.clone();
+            const BATCH_SIZE: usize = 128;
+            for batch in missing.chunks(BATCH_SIZE) {
+                crate::infoschema::check_iteration_context(ctx)?;
+                tables.extend(batch.iter().cloned());
+            }
+            Ok(tables)
+        })
     }
     fn TableByID(&self, id: i64) -> Option<Table> {
         self.Data.keep_alive(self.start_ts);

@@ -44,6 +44,13 @@ pub trait Reader {
         db_id: i64,
         table_id: i64,
     ) -> Result<Option<model::TableInfo>, errors::Error>;
+    /// 按输入 ID 顺序批量读取表元数据，缺失项返回 `None`。
+    fn get_tables(
+        &self,
+        ctx: &context::Context,
+        db_id: i64,
+        table_ids: &[i64],
+    ) -> Result<Vec<Option<model::TableInfo>>, errors::Error>;
 
     /// context 只传递取消/超时语义，具体 snapshot IO 由实现负责。
     fn list_tables(
@@ -153,6 +160,15 @@ impl Reader for Mutator {
         table_id: i64,
     ) -> Result<Option<model::TableInfo>, errors::Error> {
         Mutator::get_table(self, db_id, table_id)
+    }
+
+    fn get_tables(
+        &self,
+        ctx: &context::Context,
+        db_id: i64,
+        table_ids: &[i64],
+    ) -> Result<Vec<Option<model::TableInfo>>, errors::Error> {
+        Mutator::get_tables(self, ctx, db_id, table_ids)
     }
 
     fn list_tables(
@@ -385,6 +401,50 @@ impl SnapshotReader {
         )?
         .map(|raw| astersql_meta_model::DecodeTableInfo(&raw).map_err(errors::new))
         .transpose()
+    }
+    /// Use the snapshot's native batch API and retain input order and holes.
+    pub fn get_tables(
+        &self,
+        ctx: &astersql_kv::Context,
+        db: i64,
+        ids: &[i64],
+    ) -> Result<Vec<Option<astersql_meta_model::TableInfo>>, errors::Error> {
+        if ctx.is_cancelled() {
+            return Err(errors::new("context canceled"));
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.get_database(db)?.is_none() {
+            return Err(errors::new(format!("database {db} not found")));
+        }
+        let keys = ids
+            .iter()
+            .map(|id| {
+                transaction_meta_hash_key(
+                    format!("DB:{db}").as_bytes(),
+                    format!("Table:{id}").as_bytes(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let entries = self
+            .snapshot
+            .BatchGet(ctx, &keys, &[])
+            .map_err(errors::new)?;
+        keys.into_iter()
+            .map(|key| {
+                let encoded = String::from_utf8_lossy(&key.0);
+                entries
+                    .get(encoded.as_ref())
+                    .map(|entry| {
+                        let mut table = astersql_meta_model::DecodeTableInfo(&entry.Value)
+                            .map_err(errors::new)?;
+                        table.DBID = db;
+                        Ok(table)
+                    })
+                    .transpose()
+            })
+            .collect()
     }
     /// Read one ResourceGroupInfo from the Go-compatible `ResourceGroups` hash.
     pub fn get_resource_group(

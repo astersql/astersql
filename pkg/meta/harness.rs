@@ -495,6 +495,25 @@ pub mod structure {
                 .cloned())
         }
 
+        /// 批量读取 hash 字段，保留输入顺序、重复项和缺失项。
+        pub fn hget_batch(
+            &self,
+            ctx: &crate::context::Context,
+            hash: &[u8],
+            fields: &[Vec<u8>],
+        ) -> Result<Vec<Option<Vec<u8>>>, errors::Error> {
+            ctx.check_error()?;
+            if fields.is_empty() {
+                return Ok(Vec::new());
+            }
+            let state = self.state.lock().unwrap();
+            let values = state.hashes.get(&self.state_key(hash));
+            Ok(fields
+                .iter()
+                .map(|field| values.and_then(|values| values.get(field)).cloned())
+                .collect())
+        }
+
         /// 将 hash field 解析为 int64；缺失视为 0。
         pub fn hget_i64(&self, hash: &[u8], field: &[u8]) -> Result<i64, errors::Error> {
             match self.hget(hash, field)? {

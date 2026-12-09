@@ -42,6 +42,48 @@ pub const SequenceName: &str = "sequence_name";
 pub const ColumnName: &str = "column_name";
 pub const DDLStateName: &str = "state";
 
+/// 按 schema 与 table-name 谓词批量读取表元数据，并保持 schema/table 排序对齐。
+///
+/// 这是 Go `findTableAndSchemaByName` 的 Rust 入口。每个 schema 只发起一次
+/// `TableInfosByNames`，会话临时表由 InfoSchema 层覆盖，局部临时表不进入
+/// information_schema 结果。
+pub fn FindTableAndSchemaByName(
+    ctx: &dyn infoschema_dependency::RequestContext,
+    schema: &dyn infoschema_dependency::InfoSchema,
+    schemas: &[CIStr],
+    table_names: &[CIStr],
+) -> Result<(Vec<CIStr>, Vec<TableInfo>), infoschema_dependency::InfoSchemaError> {
+    let names = table_names
+        .iter()
+        .map(|name| infoschema_dependency::CiString::new(name.O.clone()))
+        .collect::<Vec<_>>();
+    let mut pairs = Vec::with_capacity(table_names.len());
+    for schema_name in schemas {
+        let db = infoschema_dependency::CiString::new(schema_name.O.clone());
+        for table in infoschema_dependency::TableInfosByNames(ctx, schema, &db, &names)? {
+            let model =
+                table
+                    .model_meta
+                    .clone()
+                    .ok_or_else(|| infoschema_dependency::InfoSchemaError {
+                        code: "ErrTableMetadataUnavailable",
+                        message: table.name.original.clone(),
+                    })?;
+            if model.TempTableType == model_dependency::TempTableLocal {
+                continue;
+            }
+            pairs.push((schema_name.clone(), (*model).clone()));
+        }
+    }
+    pairs.sort_by(|left, right| {
+        left.0
+            .L
+            .cmp(&right.0.L)
+            .then_with(|| left.1.Name.L.cmp(&right.1.Name.L))
+    });
+    Ok(pairs.into_iter().unzip())
+}
+
 fn predicate_value_as_string(value: &PredicateValue) -> String {
     match value {
         PredicateValue::String(value) => value.to_lowercase(),

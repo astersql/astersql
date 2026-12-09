@@ -80,6 +80,37 @@ fn TestHashNilEquivalentAndReverseIterator() {
     assert_eq!(b"a", bounded.Key());
 }
 
+/// `HGetBatch` preserves the requested field order, duplicates and missing
+/// entries, matching the metadata batch-read contract added by 193e3a5a1fc.
+#[test]
+fn TestHash() {
+    let (mut tx, _) = writable(&[10]);
+    tx.HSet(b"hash", b"1", b"1").unwrap();
+    tx.HSet(b"hash", b"2", b"2").unwrap();
+
+    let fields = vec![
+        b"2".to_vec(),
+        b"missing".to_vec(),
+        b"1".to_vec(),
+        b"2".to_vec(),
+    ];
+    assert_eq!(
+        tx.HGetBatch(&super::kv::Context::todo(), b"hash", &fields)
+            .unwrap(),
+        vec![
+            Some(b"2".to_vec()),
+            None,
+            Some(b"1".to_vec()),
+            Some(b"2".to_vec()),
+        ]
+    );
+    assert!(
+        tx.HGetBatch(&super::kv::Context::todo(), b"hash", &[])
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// 所有 structure 错误都必须保留注册的 MySQL 错误码。
 #[test]
 fn TestError() {

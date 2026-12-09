@@ -344,6 +344,27 @@ pub trait InfoSchema: Send + Sync {
     fn SchemaByName(&self, schema: &CiString) -> Option<Arc<DBInfo>>;
     fn SchemaByID(&self, id: i64) -> Option<Arc<DBInfo>>;
     fn TableByName(&self, schema: &CiString, table: &CiString) -> Result<Table, InfoSchemaError>;
+    /// 批量按名读取表元数据；缺失表跳过，保留上下文取消与其它错误。
+    fn TableInfosByNames(
+        &self,
+        ctx: &dyn crate::RequestContext,
+        schema: &CiString,
+        names: &[CiString],
+    ) -> Result<Vec<Arc<TableInfo>>, InfoSchemaError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tables = Vec::with_capacity(names.len());
+        for name in names {
+            check_iteration_context(ctx)?;
+            match self.TableByName(schema, name) {
+                Ok(table) => tables.push(table.0),
+                Err(error) if is_table_not_exists_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(tables)
+    }
     fn ModelTableInfoByName(
         &self,
         schema: &CiString,
@@ -1378,15 +1399,20 @@ impl SessionExtendedInfoSchema {
         Ok(())
     }
 
+    /// 只查会话临时表与 MDL 固定表，不回落到底层 InfoSchema。
+    fn sessionTableByName(&self, schema: &CiString, table: &CiString) -> Option<Table> {
+        self.temporary
+            .TableByName(schema, table)
+            .or_else(|| self.mdl_tables.TableByName(schema, table))
+    }
+
     /// 先查会话临时表，再回落到底层 InfoSchema。
     pub fn TableByName(
         &self,
         schema: &CiString,
         table: &CiString,
     ) -> Result<Table, InfoSchemaError> {
-        self.temporary
-            .TableByName(schema, table)
-            .or_else(|| self.mdl_tables.TableByName(schema, table))
+        self.sessionTableByName(schema, table)
             .map(Ok)
             .unwrap_or_else(|| self.base.TableByName(schema, table))
     }
@@ -1430,6 +1456,28 @@ impl InfoSchema for SessionExtendedInfoSchema {
     }
     fn TableByName(&self, schema: &CiString, table: &CiString) -> Result<Table, InfoSchemaError> {
         self.TableByName(schema, table)
+    }
+    fn TableInfosByNames(
+        &self,
+        ctx: &dyn crate::RequestContext,
+        schema: &CiString,
+        names: &[CiString],
+    ) -> Result<Vec<Arc<TableInfo>>, InfoSchemaError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tables = Vec::with_capacity(names.len());
+        let mut remaining = Vec::with_capacity(names.len());
+        for name in names {
+            check_iteration_context(ctx)?;
+            if let Some(table) = self.sessionTableByName(schema, name) {
+                tables.push(table.0);
+            } else {
+                remaining.push(name.clone());
+            }
+        }
+        tables.extend(self.base.TableInfosByNames(ctx, schema, &remaining)?);
+        Ok(tables)
     }
     fn ModelTableInfoByExactName(
         &self,
@@ -1486,4 +1534,18 @@ impl InfoSchema for SessionExtendedInfoSchema {
     fn GCOldVersion(&self, version: i64) -> Option<(usize, i64)> {
         self.base.GCOldVersion(version)
     }
+}
+
+fn is_table_not_exists_error(error: &InfoSchemaError) -> bool {
+    error.code == ErrTableNotExists.mysql_name || error.code == "ErrNoSuchTable"
+}
+
+/// 批量按表名读取元数据，不回填共享表缓存；会话表覆盖底层同名表。
+pub fn TableInfosByNames(
+    ctx: &dyn crate::RequestContext,
+    schema: &dyn InfoSchema,
+    db: &CiString,
+    names: &[CiString],
+) -> Result<Vec<Arc<TableInfo>>, InfoSchemaError> {
+    schema.TableInfosByNames(ctx, db, names)
 }

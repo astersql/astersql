@@ -54,8 +54,9 @@ pub use infoschema::{
     MaskingPolicyInfo, MaskingPolicyLoader, MaskingPolicyRestrictOps, MaskingPolicyStatus,
     MaskingPolicyType, MockInfoSchema, MockInfoSchemaWithSchemaVer, PartitionDefinition,
     PartitionInfo, PolicyInfo, ReferredFKInfo, ResourceGroupInfo, SchemaByTable, Table, TableInfo,
-    TableIsSequence, TableIsView, TableItem, bucketCount, infoSchema, isMaskingPolicyTableNotReady,
-    loadMaskingPoliciesWithTableIDs, normalizeMaskingPolicyTableIDs, tableBucketIdx,
+    TableInfosByNames, TableIsSequence, TableIsView, TableItem, bucketCount, infoSchema,
+    isMaskingPolicyTableNotReady, loadMaskingPoliciesWithTableIDs, normalizeMaskingPolicyTableIDs,
+    tableBucketIdx,
 };
 pub use infoschema_v2::{
     Data as V2Data, IsSpecialDB, IsV2, NewData as NewV2Data, NewInfoSchemaV2, infoschemaV2,
@@ -116,6 +117,9 @@ mod metrics_test;
 #[cfg(test)]
 #[path = "sieve_test.rs"]
 mod sieve_test;
+#[cfg(test)]
+#[path = "table_name_batch_test.rs"]
+mod table_name_batch_test;
 #[cfg(test)]
 #[path = "tables_test.rs"]
 mod tables_test;
