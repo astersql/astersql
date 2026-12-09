@@ -93,7 +93,9 @@ Go `fef9c4a64ea969314dc3df03afde487489e3c2cd` 的 `onExchangeTablePartition` 新
 
 `stage_reorganize_partition_definitions` 对应来源 `prepareReorganizePartition` 中保留原 Definitions、按原表顺序收集 DroppingDefinitions 的增量，复制完整 AddingDefinitions 和目标分区设置。它接收已经校验类型/边界的请求，不承担表达式校验、索引重建、PD副作用或中间状态推进；当前仅由真实事务回归fixture使用，不应据此声称完整正常SQL重组已接线。
 
-`remove_replaced_partition_indexes` 对应同名Go辅助函数，先收集 DeleteOnly 索引，再清除列flag/依赖隐藏列并删除索引元信息；全局索引的旧table/index ID进入finished args，局部索引随物理分区清理。
+`remove_partition_indexes` 对应 Go 的显式选择辅助函数，只清理调用方给出的索引 ID：第一阶段让所有待删索引仍留在 `TableInfo.Indices` 中，逐项修复列 flag、共享表达式隐藏列和后续 offset；第二阶段才删除索引元信息并返回全局索引的旧 table/index ID。这样同名替代索引、共享隐藏列和无关的 `DeleteOnly` 索引都能保留。`remove_replaced_partition_indexes` 只负责选择并把 retired `DeleteOnly` 索引转为 `None`；回滚尾段则逐索引调用辅助函数，使下一项观察到前一项删除后的实时 offset。
+
+来源 `2f29996dd993dd9d3b142276a5f1b7cf52718a66` 还把 Go ADD/DROP/TRUNCATE/REORGANIZE 的 TiFlash、placement 与 label 外部副作用拆为带顺序说明的辅助函数，没有改变原调用顺序。Rust 当前普通内存分区 API 不拥有这些 PD 副作用，持久化入口也只覆盖回滚与 Public 最终化，因此本次不伪造未接线的前向 owner 状态机；边界由本文“执行流程”和“错误处理与边界”继续明确。
 
 `can_finish_persisted_partition`/`finish_persisted_partition` 为来源 `finishReorganizePartition` 提供真实持久化入口，仅接受三类分区重组动作的 Public 阶段。`persistent_actions::step` 与 `NormalDdlExecutor` 接通该阶段恢复，未将这些动作整体登记为可从初始状态执行。它先保存 added/dropped 通知快照及GC物理ID，清空中间态、清理旧索引；改变表ID时迁移三个持久化autoID字段并重建表元信息；使用既有placement和schema/table更新入口，复用已有update_version_and_table（保留multi-schema skip_version）完成最终元数据后才调用事务内notifier并完成作业。新job快照只在全部成功后替换旧job，失败保留Public和原参数，可从持久状态重试。
 

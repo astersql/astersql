@@ -249,6 +249,111 @@ fn port_9453792437_retired_indexes_keep_cleanup_ids_and_adjust_hidden_offsets() 
 }
 
 #[test]
+fn TestRemovePartitionIndexes() {
+    use astersql_meta_model::{ColumnInfo, IndexColumn, IndexInfo, SchemaState as S, TableInfo};
+    use astersql_parser_ast::NewCIStr;
+    use astersql_parser_mysql::r#type::{
+        HasMultipleKeyFlag, HasUniKeyFlag, MultipleKeyFlag, UniqueKeyFlag,
+    };
+
+    let column = |id, name: &str, offset, hidden| ColumnInfo {
+        ID: id,
+        Name: NewCIStr(name),
+        Offset: offset,
+        Hidden: hidden,
+        ..Default::default()
+    };
+    let index = |id, name: &str, column: &ColumnInfo, global, unique| IndexInfo {
+        ID: id,
+        Name: NewCIStr(name),
+        State: S::Public,
+        Global: global,
+        Unique: unique,
+        Columns: vec![IndexColumn {
+            Name: column.Name.clone(),
+            Offset: column.Offset,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let columns = vec![
+        column(1, "a", 0, false),
+        column(2, "b", 1, false),
+        column(3, "_shared", 2, true),
+        column(4, "_private", 3, true),
+        column(5, "tail", 4, false),
+    ];
+    let old_global = index(1, "idx_a", &columns[0], true, false);
+    let new_global = index(2, "idx_a", &columns[0], true, false);
+    let local_unique = index(3, "idx_b", &columns[1], false, true);
+    let private_expression = index(4, "idx_private", &columns[3], false, false);
+    let old_expression = index(5, "idx_shared", &columns[2], true, false);
+    let new_expression = index(6, "idx_shared", &columns[2], true, false);
+    let mut unrelated = index(7, "idx_tail", &columns[4], false, false);
+    unrelated.State = S::DeleteOnly;
+    let mut table = TableInfo {
+        ID: 100,
+        Columns: columns,
+        Indices: vec![
+            old_global,
+            new_global,
+            local_unique,
+            private_expression,
+            old_expression,
+            new_expression,
+            unrelated,
+        ],
+        ..Default::default()
+    };
+    for index in &table.Indices {
+        let flag = if index.Unique && index.Columns.len() == 1 {
+            UniqueKeyFlag
+        } else {
+            MultipleKeyFlag
+        };
+        table.Columns[index.Columns[0].Offset as usize].AddFlag(flag);
+    }
+
+    let cleanup = crate::partition::remove_partition_indexes(&mut table, &[1, 3, 4, 5]);
+    // A partitioning change may replace the table ID after collecting cleanup IDs.
+    table.ID = 200;
+
+    assert_eq!(
+        cleanup
+            .iter()
+            .map(|item| (item.TableID, item.IndexID))
+            .collect::<Vec<_>>(),
+        vec![(100, 1), (100, 5)]
+    );
+    assert_eq!(
+        table
+            .Indices
+            .iter()
+            .map(|index| index.ID)
+            .collect::<Vec<_>>(),
+        vec![2, 6, 7]
+    );
+    assert_eq!(table.Indices[2].State, S::DeleteOnly);
+    assert_eq!(
+        table
+            .Columns
+            .iter()
+            .map(|column| column.ID)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 5]
+    );
+    assert!(HasMultipleKeyFlag(table.Columns[0].GetFlag()));
+    assert!(!HasUniKeyFlag(table.Columns[1].GetFlag()));
+    assert!(HasMultipleKeyFlag(table.Columns[2].GetFlag()));
+    assert_eq!(table.Columns[3].Offset, 3);
+    assert_eq!(table.Indices[2].Columns[0].Offset, 3);
+    for (offset, column) in table.Columns.iter().enumerate() {
+        assert_eq!(column.Offset, offset as isize);
+    }
+}
+
+#[test]
 fn port_fef9c4a64e_max_ids_preserve_physical_history_and_logical_metadata() {
     use astersql_meta_model::{ConstraintInfo, TableInfo};
     use astersql_parser_ast::NewCIStr;

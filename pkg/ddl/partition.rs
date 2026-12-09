@@ -1306,7 +1306,7 @@ pub fn rollback_persisted_partition(
     job: &mut astersql_meta_model::group_3::Job,
 ) -> Result<i64, String> {
     use astersql_meta_model::SchemaState as S;
-    use astersql_meta_model::group_2::{JobArgsCompat, TableIDIndexID, TablePartitionArgs};
+    use astersql_meta_model::group_2::{JobArgsCompat, TablePartitionArgs};
     use astersql_meta_model::group_3::JobState;
     if !matches!(job.state, JobState::Cancelling | JobState::Rollingback) {
         return Err("partition rollback requires a cancelling or rolling-back job".into());
@@ -1406,18 +1406,13 @@ pub fn rollback_persisted_partition(
                     .Indices
                     .iter()
                     .filter(|i| i.State == S::DeleteOnly)
-                    .cloned()
+                    .map(|i| i.ID)
                     .collect();
-                for index in removed {
-                    crate::index::drop_model_index_column_flag(&mut table, &index);
-                    crate::index::remove_model_dependent_hidden_columns(&mut table, &index);
-                    table.Indices.retain(|i| i.ID != index.ID);
-                    if index.Global {
-                        args.OldGlobalIndexes.push(TableIDIndexID {
-                            TableID: table.ID,
-                            IndexID: index.ID,
-                        });
-                    }
+                for index_id in removed {
+                    // Go rollbackLikeDropPartition removes one index at a time so
+                    // the next cleanup observes the current flags and offsets.
+                    args.OldGlobalIndexes
+                        .extend(remove_partition_indexes(&mut table, &[index_id]));
                 }
                 if remove_partition {
                     table.Partition = None;
@@ -1471,8 +1466,74 @@ pub fn can_finish_persisted_partition(job: &astersql_meta_model::group_3::Job) -
         && matches!(job.state, JobState::Running | JobState::Cancelling)
 }
 
-/// Go removeReplacedPartitionIndexes: collect first, then remove retired indexes
-/// and their hidden columns, retaining old table/index IDs for delete-range GC.
+/// Go removePartitionIndexes: clean only the explicitly selected indexes.
+///
+/// Keep every selected index in `table.Indices` during the flag/hidden-column
+/// pass so same-name replacement indexes and shared expression columns remain
+/// visible. Re-fetching by ID after each compaction observes repaired offsets.
+pub(crate) fn remove_partition_indexes(
+    table: &mut astersql_meta_model::TableInfo,
+    index_ids: &[i64],
+) -> Vec<astersql_meta_model::group_2::TableIDIndexID> {
+    for index_id in index_ids {
+        let Some(index) = table
+            .Indices
+            .iter()
+            .find(|index| index.ID == *index_id)
+            .cloned()
+        else {
+            continue;
+        };
+        crate::index::drop_model_index_column_flag(table, &index);
+        crate::index::remove_model_dependent_hidden_columns(table, &index);
+        // Go MoveColumnInfo repairs every IndexInfo, including the index that
+        // owns a hidden column moved past the retained column slice. The Rust
+        // helper intentionally skips that soon-to-be-removed index, so repair
+        // its live offsets here before the next selected index is inspected.
+        let retained_offsets: Vec<_> = table
+            .Columns
+            .iter()
+            .map(|column| (column.Name.L.clone(), column.Offset))
+            .collect();
+        let removed_offset = table.Columns.len() as isize;
+        if let Some(selected) = table
+            .Indices
+            .iter_mut()
+            .find(|candidate| candidate.ID == *index_id)
+        {
+            for column in &mut selected.Columns {
+                column.Offset = retained_offsets
+                    .iter()
+                    .find(|(name, _)| *name == column.Name.L)
+                    .map(|(_, offset)| *offset)
+                    .unwrap_or(removed_offset);
+            }
+        }
+    }
+
+    let mut cleanup = Vec::new();
+    for index_id in index_ids {
+        let Some(index) = table
+            .Indices
+            .iter()
+            .find(|index| index.ID == *index_id)
+            .cloned()
+        else {
+            continue;
+        };
+        table.Indices.retain(|candidate| candidate.ID != index.ID);
+        if index.Global {
+            cleanup.push(astersql_meta_model::group_2::TableIDIndexID {
+                TableID: table.ID,
+                IndexID: index.ID,
+            });
+        }
+    }
+    cleanup
+}
+
+/// Go removeReplacedPartitionIndexes: select retired indexes, transition them
+/// to None, and retain old table/index IDs for delete-range GC.
 pub fn remove_replaced_partition_indexes(
     table: &mut astersql_meta_model::TableInfo,
     args: &mut astersql_meta_model::group_2::TablePartitionArgs,
@@ -1484,21 +1545,13 @@ pub fn remove_replaced_partition_indexes(
         .filter(|i| i.State == SchemaState::DeleteOnly)
         .map(|i| i.ID)
         .collect();
-    for id in removed {
-        // Removing one expression column shifts the remaining live offsets.
-        let mut index = table.Indices.iter().find(|i| i.ID == id).unwrap().clone();
-        index.State = SchemaState::None;
-        crate::index::drop_model_index_column_flag(table, &index);
-        crate::index::remove_model_dependent_hidden_columns(table, &index);
-        table.Indices.retain(|i| i.ID != index.ID);
-        if index.Global {
-            args.OldGlobalIndexes
-                .push(astersql_meta_model::group_2::TableIDIndexID {
-                    TableID: table.ID,
-                    IndexID: index.ID,
-                });
+    for index_id in &removed {
+        if let Some(index) = table.Indices.iter_mut().find(|index| index.ID == *index_id) {
+            index.State = SchemaState::None;
         }
     }
+    args.OldGlobalIndexes
+        .extend(remove_partition_indexes(table, &removed));
 }
 
 /// Go finishReorganizePartition. All metadata and the notification use the

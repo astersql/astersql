@@ -100,3 +100,5 @@ Rust 独立测试用内存模型复现计数、主要动作分支、约束与列
 ### 持久化分区恢复入口
 
 `convert_partition_metadata_to_rollback` 由 `partition::rollback_persisted_partition` 在真实事务中调用。DeleteReorganization 阶段按 OriginalPartitionIDsOrder 查找物理 ID，克隆定义，排除新增替换分区；缺失 ID 返回 `Internal error, failed to find original partition definitions: missing partition ID …`，不替换 Definitions。调用者负责 schema version、表元数据与作业持久化；本函数本身不提交事务。此路径对应 Go d1f1bd2b2a14cdd7bee196fb51c019e7784683a7 的 restoreOriginalPartitionDefinitions 和转换调用点，区别于上文简化 RollbackJob 决策接口。
+
+来源 `2f29996dd993dd9d3b142276a5f1b7cf52718a66` 将 Go 的 `DDLChangedIndex` 查询命名为三态角色：键不存在表示 unchanged，`false` 表示旧替代索引，`true` 表示新副本。Rust 的 `convert_partition_metadata_to_rollback` 已用 `HashMap::get` 的 `None`/`Some(false)`/`Some(true)` 三态匹配保持同一边界：只恢复旧索引，只把已接收写入的新副本降为 `WriteOnly`，无关索引不变。
