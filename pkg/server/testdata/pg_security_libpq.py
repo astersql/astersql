@@ -1,7 +1,10 @@
 """Independent PostgreSQL TLS and SCRAM probe driven by the Rust server test."""
 
+import base64
 import ctypes as c
 import ctypes.util
+import hashlib
+import hmac
 import os
 from pathlib import Path
 import re
@@ -70,6 +73,8 @@ field_modifier = api("PQfmod", integer, ptr, integer)
 field_format = api("PQfformat", integer, ptr, integer)
 server_version = api("PQserverVersion", integer, ptr)
 parameter_status = api("PQparameterStatus", text, ptr, text)
+encrypt_password_conn = api("PQencryptPasswordConn", ptr, ptr, text, text, text)
+free_pq = api("PQfreemem", None, ptr)
 
 
 class ConnectionOption(c.Structure):
@@ -492,12 +497,72 @@ def signature_main(args):
         protocol, case, port, ca, user, database,
     ))
 
+
+# Input, expected derivation bytes, and a distinct input that must fail.
+# The two fallback negatives model silent normalization and lossy UTF-8 repair.
+PASSWORD_BYTES = {
+    "ascii": (b"ascii-password", b"ascii-password", b"wrong-password"),
+    "saslprep-mapping": (b"caf\xc3\xa9\xc2\xa0\xc2\xad", b"caf\xc3\xa9 ", b"caf\xc3\xa9"),
+    "saslprep-prohibited": (b"x\xc2\xa0\x07", b"x\xc2\xa0\x07", b"x \x07"),
+    "invalid-utf8": (b"x\xff", b"x\xff", b"x\xef\xbf\xbd"),
+}
+
+
+def password_bytes_main(args):
+    signal.alarm(20)
+    action, name, user, *location = args
+    password, expected_bytes, wrong = PASSWORD_BYTES[name]
+    if action == "derive":
+        assert not location
+        # An explicit algorithm makes this call independent of any server.
+        # Use a failed, local parse-only handle so libpq can hold diagnostics.
+        conn = connect_start(*connection_params([("dbname", "invalid_option_for_probe=1")]), 1)
+        assert conn, "libpq returned no handle for verifier derivation"
+        try:
+            assert socket_fd(conn) < 0, "verifier generation unexpectedly opened a socket"
+            encrypted = encrypt_password_conn(conn, password, user.encode(), b"scram-sha-256")
+            assert encrypted, "libpq verifier derivation failed"
+            try:
+                verifier = c.string_at(encrypted)
+            finally:
+                free_pq(encrypted)
+        finally:
+            finish(conn)
+
+        mechanism, params, keys = verifier.split(b"$")
+        assert mechanism == b"SCRAM-SHA-256", "unexpected verifier mechanism"
+        rounds, salt = params.split(b":")
+        stored_key, server_key = (base64.b64decode(key, validate=True) for key in keys.split(b":"))
+        salted = hashlib.pbkdf2_hmac(
+            "sha256", expected_bytes, base64.b64decode(salt, validate=True), int(rounds),
+        )
+        client = hmac.digest(salted, b"Client Key", "sha256")
+        assert hmac.compare_digest(hashlib.sha256(client).digest(), stored_key), "stored key byte mismatch"
+        assert hmac.compare_digest(hmac.digest(salted, b"Server Key", "sha256"), server_key), (
+            "server key byte mismatch"
+        )
+        # Captured by the Rust parent solely for importing the isolated test role.
+        sys.stdout.buffer.write(verifier)
+        return
+
+    assert action == "login"
+    protocol, case, port, ca, database = location
+    assert case in ("success", "wrong-password", "recovery")
+    location = [("host", "localhost"), ("hostaddr", "127.0.0.1"), ("port", port), ("sslrootcert", ca)]
+    inspect_scram(name, protocol, case, user, location + scram_options(
+        protocol, case, user, database, wrong if case == "wrong-password" else password,
+    ))
+
+
 def interrupted(_signum, _frame):
     raise AssertionError("libpq probe interrupted or timed out")
 
 
 def main():
     # Bound PQexec as well as connection setup and the relay's socket reads.
+    if sys.argv[1] == "password-bytes":
+        password_bytes_main(sys.argv[2:])
+        return
     if sys.argv[1] == "scram":
         for sig in (signal.SIGALRM, signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, interrupted)

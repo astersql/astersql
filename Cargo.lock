@@ -9662,6 +9662,7 @@ version = "0.1.0"
 dependencies = [
  "astersql-meta",
  "astersql-meta-metadef",
+ "astersql-meta-model",
  "astersql-statistics-handle-logutil",
 ]
 

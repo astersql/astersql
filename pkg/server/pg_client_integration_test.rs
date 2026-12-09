@@ -37,7 +37,7 @@ struct ScramFixture {
     certificates: CertificateDirectory,
 }
 
-fn scram_fixture(mysql_probe: bool) -> ScramFixture {
+fn scram_fixture(mysql_probe: bool, verifier: Option<&str>) -> ScramFixture {
     use crate::pg_tls_test::{listener_config, start_server_with_runtime};
     use astersql_parser_ast::SqlDialect;
     use astersql_session::runtime::{
@@ -45,7 +45,23 @@ fn scram_fixture(mysql_probe: bool) -> ScramFixture {
     };
 
     let (kernel, native) = CreateAnalyzeSession().unwrap();
-    crate::pg_conn_test::import_scram_user(&native, SCRAM_READER);
+    if let Some(verifier) = verifier {
+        assert!(
+            verifier
+                .bytes()
+                .all(|byte| { byte.is_ascii_alphanumeric() || b"-:$+/=".contains(&byte) }),
+            "unexpected character in generated verifier"
+        );
+        let sql = format!(
+            "CREATE USER '{SCRAM_READER}'@'%' IDENTIFIED WITH 'postgresql_scram_sha256' AS '{verifier}' REQUIRE SSL"
+        );
+        assert!(
+            native.execute(&sql).is_ok(),
+            "shared SCRAM account import failed"
+        );
+    } else {
+        crate::pg_conn_test::import_scram_user(&native, SCRAM_READER);
+    }
     if mysql_probe {
         native
             .execute("CREATE TABLE test.scram_mysql_probe (id INT)")
@@ -150,7 +166,7 @@ fn pg15_libpq_scram() {
         driver,
         ids,
         certificates,
-    } = scram_fixture(true);
+    } = scram_fixture(true, None);
     let pg = server.0.postgres_listener_addr().unwrap();
     let mysql_addr = server.0.listener_addr().unwrap();
     let service = server.0.postgres_service_for_test();
@@ -304,7 +320,7 @@ fn pg15_libpq_server_signature() {
         driver,
         ids,
         certificates,
-    } = scram_fixture(false);
+    } = scram_fixture(false, None);
     let pg = server.0.postgres_listener_addr().unwrap();
     let service = server.0.postgres_service_for_test();
     let baseline = (0, 0, 0);
@@ -383,6 +399,89 @@ fn pg15_libpq_server_signature() {
     let certificate_path = certificates.0.clone();
     drop(certificates);
     assert!(!certificate_path.exists());
+}
+
+#[test]
+fn pg15_scram_password_bytes() {
+    use std::time::Instant;
+
+    for input in [
+        "ascii",
+        "saslprep-mapping",
+        "saslprep-prohibited",
+        "invalid-utf8",
+    ] {
+        let derived = security_probe()
+            .args(["password-bytes", "derive", input, SCRAM_READER])
+            .output()
+            .expect("start independent libpq verifier derivation");
+        assert!(
+            derived.status.success(),
+            "{input}: verifier derivation or independent key check failed: {}",
+            String::from_utf8_lossy(&derived.stderr).trim()
+        );
+        let verifier = std::str::from_utf8(&derived.stdout).expect("verifier must be ASCII");
+        let ScramFixture {
+            server,
+            driver,
+            ids,
+            certificates,
+        } = scram_fixture(false, Some(verifier));
+        let pg = server.0.postgres_listener_addr().unwrap();
+        let service = server.0.postgres_service_for_test();
+        let baseline = (0, 0, 0);
+        assert_eq!(service.resource_counts(), baseline);
+        assert_eq!(driver.session_counts(), baseline);
+        assert_eq!(ids.allocated_count(), 0);
+
+        let mut opened = 0;
+        for protocol in ["3.0", "3.2"] {
+            for case in ["success", "wrong-password", "recovery"] {
+                let output = security_probe()
+                    .args([
+                        "password-bytes",
+                        "login",
+                        input,
+                        SCRAM_READER,
+                        protocol,
+                        case,
+                    ])
+                    .arg(pg.port().to_string())
+                    .arg(certificates.0.join("root.pem"))
+                    .arg(SCRAM_DATABASE)
+                    .output()
+                    .expect("start independent libpq password byte probe");
+                assert!(
+                    output.status.success(),
+                    "{input} protocol {protocol} {case}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                let evidence = std::str::from_utf8(&output.stdout).unwrap();
+                assert!(evidence.starts_with("libpq "));
+                opened += 1;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while service.resource_counts() != baseline
+                    || driver.session_counts() != (opened, opened, 0)
+                    || ids.allocated_count() != 0
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{input} protocol {protocol} {case}: PG resources did not return to baseline"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                println!(
+                    "{}; active/socket/worker={baseline:?}, IDs=0",
+                    evidence.trim_end()
+                );
+            }
+        }
+        server.0.close();
+        assert!(TcpStream::connect_timeout(&pg, Duration::from_secs(1)).is_err());
+        let certificate_path = certificates.0.clone();
+        drop(certificates);
+        assert!(!certificate_path.exists());
+    }
 }
 
 #[test]
