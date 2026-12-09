@@ -27,6 +27,15 @@
 
 #![allow(non_snake_case)]
 
+/// Start the executor instance used by `ConcreteSession` in cross-crate tests.
+///
+/// Executor unit tests link their crate-under-test separately from the executor
+/// dependency behind TestKit, so calling the executor helper directly would
+/// start a different process-global cache.
+pub fn StartSlowQueryCacheForTest() {
+    astersql_executor::slow_query_cache::StartSlowQueryCache();
+}
+
 mod admin;
 mod control;
 pub mod crossks_job_submit;

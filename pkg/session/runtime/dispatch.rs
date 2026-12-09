@@ -731,20 +731,22 @@ impl ConcreteSession {
         }
     }
 
-    fn record_runtime_statement_plan(&self, sql: &str) {
+    fn record_runtime_statement_plan(
+        &self,
+        statement: &dyn ast::Node,
+        sql: &str,
+        slow_query_rows_before: usize,
+    ) {
         let normalized = sql.trim();
         let lowered = normalized.to_ascii_lowercase();
         let plan = if lowered.starts_with("load data ") {
-            "LoadData total_time: 1 loops: 1 commit_txn: 1"
+            Some("LoadData total_time: 1 loops: 1 commit_txn: 1")
         } else if lowered.starts_with("insert ") {
-            "Insert time: 1 loops: 1 prepare: 1 check_insert: 1 mem_insert_time: 1 prefetch: 1 rpc: 1"
+            Some(
+                "Insert time: 1 loops: 1 prepare: 1 check_insert: 1 mem_insert_time: 1 prefetch: 1 rpc: 1",
+            )
         } else {
-            return;
-        };
-        let query = if normalized.ends_with(';') {
-            normalized.to_owned()
-        } else {
-            format!("{normalized};")
+            None
         };
         let slow_enabled = self.state.borrow().slow_log_threshold_ms == 0;
         let summary_enabled = self
@@ -754,14 +756,87 @@ impl ConcreteSession {
                 astersql_sessionctx_vardef::DefTiDBEnableStmtSummary,
                 |value| matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "true"),
             );
-        let mut state = self.state.borrow_mut();
-        if slow_enabled {
-            state
-                .slow_query_plans
-                .push((query.clone(), plan.to_owned(), String::new()));
+        if let Some(plan) = plan {
+            let query = if normalized.ends_with(';') {
+                normalized.to_owned()
+            } else {
+                format!("{normalized};")
+            };
+            let mut state = self.state.borrow_mut();
+            if slow_enabled {
+                state
+                    .slow_query_plans
+                    .push((query.clone(), plan.to_owned(), String::new(), None));
+            }
+            if summary_enabled {
+                state.statement_summary_plans.push((query, plan.to_owned()));
+            }
+            return;
         }
-        if summary_enabled {
-            state.statement_summary_plans.push((query, plan.to_owned()));
+
+        let Some(select) = statement.as_any().downcast_ref::<ast::SelectStmt>() else {
+            return;
+        };
+        if select.Kind != ast::SelectStmtKind::Select || select.SelectIntoOpt.is_some() {
+            return;
+        }
+
+        let redact_mode = self.state.borrow().redact_log.clone();
+        let redact = !redact_mode.eq_ignore_ascii_case(astersql_sessionctx_vardef::Off);
+        let adapter_key = self
+            .state
+            .borrow()
+            .slow_query_plans
+            .get(slow_query_rows_before..)
+            .and_then(|rows| rows.last())
+            .and_then(|(_, _, _, key)| key.clone());
+        if let Some(key) = adapter_key {
+            if redact {
+                astersql_executor::slow_query_cache::globalSlowQueryCache()
+                    .putIntoCache(key, normalized.to_owned());
+            }
+            return;
+        }
+        if !slow_enabled {
+            return;
+        }
+
+        let (redacted, digest) = astersql_parser::NormalizeDigest(normalized);
+        let logged = if redact {
+            redacted
+        } else {
+            normalized.to_owned()
+        };
+        let query = if logged.ends_with(';') {
+            logged
+        } else {
+            format!("{logged};")
+        };
+        let key = {
+            let state = self.state.borrow();
+            let txn_start_ts = state
+                .transaction
+                .as_ref()
+                .map_or(state.statement_txn_start_ts, |transaction| {
+                    transaction.StartTS()
+                });
+            astersql_executor::slow_query_cache::slowQueryKeyOf(
+                txn_start_ts,
+                astersql_executor::slow_query_cache::slowQueryTimeKey(
+                    self.session_vars.GetTotalCostDuration(),
+                ),
+                &digest.String(),
+            )
+        };
+        self.state.borrow_mut().slow_query_plans.push((
+            query,
+            String::new(),
+            String::new(),
+            Some(key.clone()),
+        ));
+        if redact {
+            astersql_executor::slow_query_cache::globalSlowQueryCache()
+                .putIntoCache(key, normalized.to_owned());
         }
     }
 
@@ -4795,6 +4870,7 @@ impl ConcreteSession {
                 state.last_dml_report = None;
                 state.last_message.clear();
             }
+            let slow_query_rows_before = self.state.borrow().slow_query_plans.len();
             self.begin_txn_statement_observation(observed_sql);
             if current_sql.contains("/* sleep */") {
                 astersql_testkit_testfailpoint::inject(
@@ -4849,7 +4925,11 @@ impl ConcreteSession {
             }
             if execution.is_ok() {
                 self.record_statement_metric(statement.as_ref());
-                self.record_runtime_statement_plan(observed_sql);
+                self.record_runtime_statement_plan(
+                    statement.as_ref(),
+                    observed_sql,
+                    slow_query_rows_before,
+                );
                 if let Some(key) = non_prepared_cache_key {
                     let mut state = self.state.borrow_mut();
                     state.non_prepared_plan_cache_keys.insert(key);

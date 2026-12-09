@@ -30,7 +30,9 @@
 
 use astersql_infoschema_test_clustertablestest::harness;
 
-use astersql_infoschema::tables::{FormatStoreServerVersion, FormatTiDBVersion};
+use astersql_infoschema::tables::{
+    FormatStoreServerVersion, FormatTiDBVersion, TableSlowQuery, table_registry,
+};
 use astersql_infoschema::{
     CiString, ClusterTableMemoryUsage, ClusterTableMemoryUsageOpsHistory,
     ClusterTableStatementsSummary, ClusterTableTrxSummary, ColumnInfo, DBInfo, InfoSchema,
@@ -250,6 +252,17 @@ fn test_slow_query() {
         "information_schema",
         "cluster_slow_query"
     ));
+    let slow_query_columns = &table_registry()
+        .get(TableSlowQuery)
+        .expect("SLOW_QUERY table metadata")
+        .columns;
+    assert_eq!(
+        slow_query_columns
+            .last()
+            .expect("new slow-query column")
+            .name,
+        "In_memory_original_query"
+    );
 
     const FIXTURE: &str = r#"# Time: 2019-02-12T19:33:56.571953+08:00
 # Txn_start_ts: 406315658548871171

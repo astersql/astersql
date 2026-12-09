@@ -133,3 +133,7 @@ Go/Rust 已有对齐证据包括：`FormatSQL` 的 `QueryLogMaxLen` 字节限制
 SummaryStmt 将 StatementNode 已提供且不同于普通文本的非空 secure_text 保存到 StatementSummary.sensitive_sql；空安全文本不覆盖样本。该字段经会话桥接送至持久化记录，不读取全局脱敏模式提前替换内存样本。
 
 来源：Go commit `70970592ab0719ffd90e5415dac5ad34b0635187`；不改变 SQL 方言、协议、事务或类型语义。
+
+## 来源 13377f0999b 的慢查询明文缓存边界
+
+`LogSlowQuery` 在生成脱敏文本前捕获 `StatementNode.original_text`，仅当会话启用 ON/MARKER 脱敏且 `isSlowQueryCacheable` 判定为直接、非 prepared `SELECT` 时保留候选原文。runtime 返回与慢日志行一致的 `slowQueryKey` 后才非阻塞入队；TABLE、VALUES、集合操作、非 SELECT 和 prepared execution 均不缓存。ConcreteSession 的内部 prepared fast path 由 session 调度层用前端 AST 完成最终判定，避免把实现细节误当成客户端 prepared 语义。

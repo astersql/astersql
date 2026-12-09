@@ -778,6 +778,10 @@ pub struct Server {
     auto_id_service: RwLock<Option<Arc<dyn AutoIdService>>>,
 }
 
+pub(crate) fn should_start_slow_query_cache() -> bool {
+    !astersql_util_intest::InTest.load(Ordering::Acquire)
+}
+
 impl Server {
     /// 使用默认 NoopStandbyController 创建 Server。
     pub fn new(config: ServerConfig, driver: Arc<dyn ServerDriver>) -> Result<Arc<Self>, String> {
@@ -1095,6 +1099,9 @@ impl Server {
 
     /// 初始化监听、激活 Domain，并启动 status/MySQL accept worker。
     pub fn run(self: &Arc<Self>, domain: Arc<dyn Domain>) -> Result<(), String> {
+        if should_start_slow_query_cache() {
+            astersql_executor::slow_query_cache::StartSlowQueryCache();
+        }
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

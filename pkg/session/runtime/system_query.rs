@@ -1322,18 +1322,35 @@ impl ConcreteSession {
                 .borrow()
                 .slow_query_plans
                 .iter()
-                .map(|(query, plan, read_pool)| {
+                .map(|(query, plan, read_pool, key)| {
+                    let original = key
+                        .as_ref()
+                        .and_then(|key| {
+                            astersql_executor::slow_query_cache::globalSlowQueryCache()
+                                .getUnredactedQueries(std::slice::from_ref(key), || false)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|mut values| values.pop())
+                        .unwrap_or_default();
                     HashMap::from([
                         ("time".to_owned(), Some(String::new())),
                         ("query".to_owned(), Some(query.clone())),
                         ("plan".to_owned(), Some(plan.clone())),
                         ("read_pool_task_details".to_owned(), Some(read_pool.clone())),
+                        ("in_memory_original_query".to_owned(), Some(original)),
                     ])
                 })
                 .collect();
             return Ok(Some(project_virtual_rows(
                 statement,
-                &["TIME", "QUERY", "PLAN", "READ_POOL_TASK_DETAILS"],
+                &[
+                    "TIME",
+                    "QUERY",
+                    "PLAN",
+                    "READ_POOL_TASK_DETAILS",
+                    "IN_MEMORY_ORIGINAL_QUERY",
+                ],
                 rows,
             )?));
         }
@@ -1371,10 +1388,39 @@ impl ConcreteSession {
                     .unwrap_or_else(|| "unknown".to_owned());
                 self.set_warning(format!("TiDB server timeout, address is {address}"));
             }
+            let instance = self
+                .runtime_topology()
+                .first()
+                .map(|node| node.address.clone())
+                .unwrap_or_default();
+            let rows = self
+                .state
+                .borrow()
+                .slow_query_plans
+                .iter()
+                .map(|(query, _plan, _read_pool, key)| {
+                    let original = key
+                        .as_ref()
+                        .and_then(|key| {
+                            astersql_executor::slow_query_cache::globalSlowQueryCache()
+                                .getUnredactedQueries(std::slice::from_ref(key), || false)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|mut values| values.pop())
+                        .unwrap_or_default();
+                    HashMap::from([
+                        ("instance".to_owned(), Some(instance.clone())),
+                        ("time".to_owned(), Some(String::new())),
+                        ("query".to_owned(), Some(query.clone())),
+                        ("in_memory_original_query".to_owned(), Some(original)),
+                    ])
+                })
+                .collect();
             return Ok(Some(project_virtual_rows(
                 statement,
-                &["INSTANCE", "TIME", "QUERY"],
-                Vec::new(),
+                &["INSTANCE", "TIME", "QUERY", "IN_MEMORY_ORIGINAL_QUERY"],
+                rows,
             )?));
         }
         if table_name.eq_ignore_ascii_case("cluster_info") {

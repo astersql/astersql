@@ -2800,7 +2800,14 @@ impl crate::adapter::AdapterRuntime for RUTerminalRuntime {
         self.last_query_ru_v2.borrow_mut().push(total_ru_v2);
     }
     fn PlanReplayerCapture(&self, _statement: &StatementNode, _start_ts: u64, _continuous: bool) {}
-    fn SlowQuery(&self, _transaction_ts: u64, _sql: &str, _success: bool, _has_more_results: bool) {
+    fn SlowQuery(
+        &self,
+        _transaction_ts: u64,
+        _sql: &str,
+        _success: bool,
+        _has_more_results: bool,
+    ) -> Option<crate::slow_query_cache::slowQueryKey> {
+        None
     }
     fn Summary(&self, _summary: &StatementSummary) {}
     fn UpdatePreviousStatement(&self, _sql: &str, _digest: &str) {}

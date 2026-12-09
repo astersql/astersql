@@ -200,3 +200,7 @@ pg_table导出pg_empty_catalog_select（替代原pg_tablespace_catalog_select）
 ## MySQL 时区生成列索引
 
 注册私有 `mysql_timestamp` 模块，由关系表达式、SET、DML 和索引扫描共享会话时间转换。
+
+## 13377f0999b 跨 crate 测试入口
+
+`StartSlowQueryCacheForTest` 只转发到 ConcreteSession 实际链接的 executor 实例。executor 单元测试同时存在 crate-under-test 与 TestKit 依赖中的 executor 实例，测试必须通过此入口启动后者；生产仍由 `pkg/server/server.rs` 管理启动，不依赖该测试辅助。

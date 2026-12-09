@@ -228,3 +228,7 @@ ConcreteSessionInner 析构在既有 KV 回滚后尽力撤销 PG XID，覆盖客
 ## PostgreSQL 持久标量函数
 
 含本库持久 SQL 函数的 SELECT 沿用 session 的关系表达式绑定和执行入口。PostgreSQL 集合查询通过既有关系执行入口处理各分支的签名、结果描述和 EXECUTE 校验。
+
+## 来源 13377f0999b 的直接 SELECT 接线
+
+`record_runtime_statement_plan` 记录语句前的慢查询行数，并只为前端 AST 为 `SelectStmtKind::Select` 的直接 SELECT 完成缓存决策。若 adapter 已产生慢查询行，复用其 key；否则在阈值为零的现有回退路径生成脱敏 query、digest、事务 TS 和查询时长并追加行。只有 session 的 `redact_log` 为 ON/MARKER 才非阻塞写入原始 SQL；EXECUTE、TABLE、VALUES、集合操作与脱敏关闭路径不写缓存，也不会重复添加 adapter 已记录的行。

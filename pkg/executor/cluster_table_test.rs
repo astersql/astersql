@@ -21,6 +21,23 @@
 use crate::memtable_reader::{
     MemTableResult, logMessage, logResponseHeap, logStream, logStreamResult,
 };
+use astersql_testkit::mockstore::CreateMockStoreAndDomain;
+use astersql_testkit::{Rows, StartSlowQueryCacheForTest, TestKit};
+
+#[test]
+fn TestClusterTableSlowQueryInMemoryOriginalQuery() {
+    StartSlowQueryCacheForTest();
+    let mut tk = TestKit::new(CreateMockStoreAndDomain().0);
+    tk.MustExec("set tidb_slow_log_threshold=0", Vec::new());
+    tk.MustExec("set @@session.tidb_redact_log=on", Vec::new());
+    tk.MustQuery("select 7123456789", Vec::new())
+        .Check(Rows(&["7123456789"]));
+    tk.MustQuery(
+        "select query, in_memory_original_query from information_schema.cluster_slow_query where in_memory_original_query = 'select 7123456789'",
+        Vec::new(),
+    )
+    .Check(Rows(&["select ?; select 7123456789"]));
+}
 
 /// 空流：`next_messages` 立即返回结束，仅占位以满足 trait。
 struct EmptyStream;

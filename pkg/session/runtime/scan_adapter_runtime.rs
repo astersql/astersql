@@ -1426,14 +1426,20 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
             statement.text
         ));
     }
-    fn SlowQuery(&self, transaction_ts: u64, sql: &str, success: bool, has_more_results: bool) {
+    fn SlowQuery(
+        &self,
+        transaction_ts: u64,
+        sql: &str,
+        success: bool,
+        has_more_results: bool,
+    ) -> Option<astersql_executor::slow_query_cache::slowQueryKey> {
         let mut effects = self.effects.borrow_mut();
         effects.slow_queries.push((sql.to_owned(), success));
         effects
             .events
             .push(format!("slow:{transaction_ts}:{has_more_results}"));
         let Some(started) = effects.process_started else {
-            return;
+            return None;
         };
         let duration = started.elapsed().unwrap_or_default();
         let duration_ms = duration.as_millis().min(u128::from(u64::MAX)) as u64;
@@ -1442,32 +1448,48 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(300)
         });
-        if duration_ms >= threshold_ms {
-            let pool = self
-                .session
-                .WithSessionVars(|vars| vars.StmtCtx.GetExecDetails().ReadPoolTaskDetails);
-            if let Some(pool) = pool.filter(|pool| !pool.Empty()) {
-                let query = if sql.ends_with(';') {
-                    sql.to_owned()
-                } else {
-                    format!("{sql};")
-                };
-                self.session.state.borrow_mut().slow_query_plans.push((
-                    query,
-                    String::new(),
-                    pool.String(),
-                ));
-            }
-            self.session
-                .domain
-                .log_slow_query(astersql_domain::domain::SlowQueryInfo {
-                    sql: sql.to_owned(),
-                    digest: self.statement_context.borrow().sql_digest.text.clone(),
-                    duration_ms,
-                    start: started,
-                    internal: self.RestrictedSQL(),
-                });
+        if duration_ms < threshold_ms {
+            return None;
         }
+
+        let digest = self.statement_context.borrow().sql_digest.text.clone();
+        let key = astersql_executor::slow_query_cache::slowQueryKeyOf(
+            transaction_ts,
+            astersql_executor::slow_query_cache::slowQueryTimeKey(duration),
+            &digest,
+        );
+        let pool = self
+            .session
+            .WithSessionVars(|vars| vars.StmtCtx.GetExecDetails().ReadPoolTaskDetails)
+            .filter(|pool| !pool.Empty());
+        let is_select = sql.trim_start().to_ascii_lowercase().starts_with("select ");
+        if is_select || pool.is_some() {
+            let query = if sql.ends_with(';') {
+                sql.to_owned()
+            } else {
+                format!("{sql};")
+            };
+            self.session.state.borrow_mut().slow_query_plans.push((
+                query,
+                String::new(),
+                pool.map_or_else(String::new, |pool| pool.String()),
+                Some(key.clone()),
+            ));
+        }
+        self.session
+            .domain
+            .log_slow_query(astersql_domain::domain::SlowQueryInfo {
+                sql: sql.to_owned(),
+                digest,
+                duration_ms,
+                start: started,
+                internal: self.RestrictedSQL(),
+            });
+        // The session dispatch layer owns the final cache decision because it
+        // can distinguish a direct SELECT from a frontend prepared EXECUTE.
+        // Returning no key prevents the adapter's internal prepared fast path
+        // from retaining plaintext before that distinction is available.
+        None
     }
     fn Summary(&self, summary: &StatementSummary) {
         self.effects
@@ -2010,10 +2032,9 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
         self.session.state.borrow().in_restricted_sql
     }
     fn RedactLog(&self) -> bool {
-        self.session.WithSessionVars(|vars| {
-            vars.GetSystemVar("tidb_redact_log")
-                .is_some_and(|value| value.eq_ignore_ascii_case("ON") || value == "1")
-        })
+        let mode = self.session.state.borrow().redact_log.clone();
+        mode.eq_ignore_ascii_case(astersql_sessionctx_vardef::On)
+            || mode.eq_ignore_ascii_case(astersql_sessionctx_vardef::Marker)
     }
 }
 

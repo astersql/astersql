@@ -16,6 +16,15 @@
 use crate::slow_log::{self, Threshold};
 
 #[test]
+fn test_slow_log_commit_13377f0() {
+    assert_eq!(
+        slow_log::SlowLogInMemoryOriginalQueryStr,
+        "In_memory_original_query"
+    );
+    assert_ne!(slow_log::SlowLogInMemoryOriginalQueryStr, "Query");
+}
+
+#[test]
 fn rule_fields_match_the_go_accessor_registry() {
     assert!(slow_log::ParseSlowLogFieldValue("Plan_digest", "digest").is_err());
 }

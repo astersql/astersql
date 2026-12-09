@@ -724,6 +724,15 @@ pub(super) fn slow_query_columns() -> Vec<columnInfo> {
             "",
         ),
         col("Query", ColumnType::LongBlob, 0, None, false, false, ""),
+        col(
+            "In_memory_original_query",
+            ColumnType::LongBlob,
+            0,
+            None,
+            false,
+            false,
+            "",
+        ),
     ]
 }
 

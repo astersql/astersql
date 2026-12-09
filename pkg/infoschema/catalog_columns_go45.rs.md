@@ -93,3 +93,7 @@ RustCodeGraph 能识别本文件及三个函数，但未生成它们的 callers/
 5. 特别评估兼容风险：消费者可能依赖列序号；历史表必须与当前摘要表一致；集群表会在基础结构上形成远端查询契约。性能风险通常很低，但增加大量列会提高注册表和每行结果的元数据/传输开销。
 
 不要在本文件实现慢日志解析或摘要聚合；这些属于数据生产路径。也不要为绕过类型缺口而把字段简化成通用字符串，因为 `buildTableMeta` 的模型类型会直接影响 SQL 类型检查和客户端元数据。
+
+## 来源 13377f0999b 的列增量
+
+`slow_query_columns` 在 `Query` 后追加 `In_memory_original_query`，类型为 `LongBlob`，不设置主键、unsigned、not-null 或 binary 标志。`CLUSTER_SLOW_QUERY` 复用同一基础列布局，因此本地与集群表都在末尾暴露该列；独立 infoschema 与 clustertablestest 用例同时固定名称、类型和尾部位置。

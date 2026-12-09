@@ -89,3 +89,7 @@ Rust 用 `Threshold` 取代 Go 的 `any`，用 `BTreeMap/BTreeSet` 取代 Go map
 新增格式化字段时，应在 `SlowQueryLogItems` 增加数据，确定零值是否省略、单位与字段顺序，再修改 `SlowLogFormat`；同步 `pkg/sessionctx/variable/slow_log_test.rs` 的格式测试，并对照 Go `SlowLogFormat` 及 `pkg/sessionctx/variable/tests/slowlog/slow_log_test.{go,rs}`。不要把测试写回生产源文件。若字段由 session runtime 或 executor 产生，还需同步其构造/补齐路径，尤其是延后到协议响应完成才可得的 `WriteSQLRespTotal`。
 
 兼容风险集中在日志字段名/顺序/单位、规则规范化字符串及哈希、大小写策略、缺失详情的零阈值行为和初始化顺序。性能风险集中在无条件采集昂贵计划或执行详情；应继续依赖有效字段集合和 Setter 的惰性采集。并发字段新增时必须明确原子快照或锁的语义，不能把统计读取误作同步屏障。
+
+## 来源 13377f0999b 的字段名
+
+`SlowLogInMemoryOriginalQueryStr` 固定为 `In_memory_original_query`，供 infoschema 元数据、解析器和查询投影共享外部列名。该列只由进程内缓存填充，不是磁盘慢日志 `# key: value` 字段，`SlowLogFormat` 不会把明文写入日志。

@@ -80,6 +80,8 @@ pub struct slowLogTask {
 pub struct parsedSlowLog<Row, Error> {
     /// 解析出的结果行。
     pub rows: Vec<Row>,
+    /// 与 rows 一一对应的进程内原始 SQL 缓存键。
+    pub keys: Vec<crate::slow_query_cache::slowQueryKey>,
     /// 解析错误（若有）。
     pub err: Option<Error>,
 }
@@ -213,6 +215,13 @@ pub trait SlowQueryRuntime {
     fn parse_time(&self, value: &str) -> Result<Self::Time, Self::Error>;
     /// 写入 Query SQL 文本。
     fn set_query_sql(&mut self, row: &mut Self::Row, value: &str) -> Result<(), Self::Error>;
+    /// 写入仅存在于内存中的原始 SQL 列。
+    fn set_in_memory_original_query(&mut self, row: &mut Self::Row, index: usize, value: &str);
+    /// 将缓存读取错误转换为运行时错误。
+    fn cache_read_error(
+        &self,
+        error: crate::slow_query_cache::SlowQueryCacheReadError,
+    ) -> Self::Error;
     /// 追加会话 warning。
     fn append_warning(&mut self, error: Self::Error);
     /// 估算一行占用内存。
@@ -257,6 +266,8 @@ pub struct slowQueryRetriever<R: SlowQueryRuntime> {
     pub columnValueFactoryMap: HashMap<String, R::ColumnFactory>,
     /// INSTANCE 列工厂。
     pub instanceFactory: Option<R::ColumnFactory>,
+    /// `In_memory_original_query` 输出列位置；该列不来自磁盘字段工厂。
+    pub inMemoryOriginalQueryIndex: Option<usize>,
     /// 运行时统计。
     pub stats: slowQueryRuntimeStats,
     /// 上一批 fetch 占用的内存字节数。
@@ -279,8 +290,11 @@ impl<R: SlowQueryRuntime> slowQueryRetriever<R> {
     /// 构建列工厂、检查器，并按时间排序（可选降序）收集全部日志文件。
     pub fn initialize(&mut self, context: &R::Context) -> Result<(), R::Error> {
         self.columnValueFactoryMap.clear();
+        self.inMemoryOriginalQueryIndex = None;
         for (index, column) in self.runtime.output_columns().into_iter().enumerate() {
-            if column.eq_ignore_ascii_case("INSTANCE") {
+            if column.eq_ignore_ascii_case("In_memory_original_query") {
+                self.inMemoryOriginalQueryIndex = Some(index);
+            } else if column.eq_ignore_ascii_case("INSTANCE") {
                 self.instanceFactory = Some(self.runtime.instance_factory(index)?);
             } else if let Some(factory) = self.runtime.column_factory(&column, index)? {
                 self.columnValueFactoryMap.insert(column, factory);
@@ -356,12 +370,28 @@ impl<R: SlowQueryRuntime> slowQueryRetriever<R> {
     pub fn dataForSlowLog(&mut self, context: &R::Context) -> Result<Vec<R::Row>, R::Error> {
         // 先释放上一批占用，再记账本批。
         self.memConsume(-self.lastFetchSize);
-        let Some(parsed) = self.runtime.receive_parsed(context)? else {
+        let Some(mut parsed) = self.runtime.receive_parsed(context)? else {
             self.lastFetchSize = 0;
             return Ok(Vec::new());
         };
         if let Some(error) = parsed.err {
             return Err(error);
+        }
+        if !astersql_config::diagnosticmode::Enabled()
+            && let Some(index) = self.inMemoryOriginalQueryIndex
+            && parsed.keys.len() == parsed.rows.len()
+        {
+            let values = crate::slow_query_cache::globalSlowQueryCache()
+                .getUnredactedQueries(&parsed.keys, || {
+                    self.runtime.context_cancelled(context).is_some()
+                })
+                .map_err(|error| self.runtime.cache_read_error(error))?;
+            if let Some(values) = values {
+                for (row, value) in parsed.rows.iter_mut().zip(values) {
+                    self.runtime
+                        .set_in_memory_original_query(row, index, &value);
+                }
+            }
         }
         self.lastFetchSize = calculateDatumsSize(&self.runtime, &parsed.rows);
         self.memConsume(self.lastFetchSize);
@@ -432,15 +462,18 @@ impl<R: SlowQueryRuntime> slowQueryRetriever<R> {
         _context: &R::Context,
         lines: &[String],
         base: offset,
-    ) -> Result<Vec<R::Row>, R::Error> {
+    ) -> Result<(Vec<R::Row>, Vec<crate::slow_query_cache::slowQueryKey>), R::Error> {
         let checker = self.checker.as_ref().expect("slow log initialized").clone();
         let mut result = Vec::new();
+        let mut keys = Vec::new();
         let mut row = None;
+        let mut key = crate::slow_query_cache::slowQueryKeyOf(0, 0.0, "");
         let mut user = String::new();
         for (index, line) in lines.iter().enumerate() {
             if let Some(value) = line.strip_prefix("# Time: ") {
                 // 新条目开始：写入 Time 列，时间不匹配则丢弃该行。
                 let mut next = self.runtime.new_row();
+                key = crate::slow_query_cache::slowQueryKeyOf(0, 0.0, "");
                 if !self.setColumnValue(&mut next, "Time", value, &checker, base.line + index)? {
                     row = None;
                     continue;
@@ -452,6 +485,7 @@ impl<R: SlowQueryRuntime> slowQueryRetriever<R> {
                 };
                 let (names, values) = splitByColon(fields);
                 for (name, value) in names.iter().zip(values.iter()) {
+                    updateSlowQueryKey(&mut key, name, value);
                     if name == "User" {
                         user = parseUserOrHostValue(value);
                     }
@@ -471,10 +505,11 @@ impl<R: SlowQueryRuntime> slowQueryRetriever<R> {
                     }
                     self.runtime.set_default_values(&mut current);
                     result.push(current);
+                    keys.push(key.clone());
                 }
             }
         }
-        Ok(result)
+        Ok((result, keys))
     }
 
     /// 按字段名写入列值；未知字段忽略，Time 走时间合法性检查。
@@ -759,6 +794,39 @@ pub fn splitByColon(line: &str) -> (Vec<String>, Vec<String>) {
         (fields, values)
     } else {
         (Vec::new(), Vec::new())
+    }
+}
+
+/// Updates the cache identity from the three slow-log fields shared by the
+/// write path and the later table scan.
+pub fn updateSlowQueryKey(
+    key: &mut crate::slow_query_cache::slowQueryKey,
+    field: &str,
+    value: &str,
+) {
+    match field {
+        "Txn_start_ts" => {
+            if let Ok(txn_start_ts) = value.parse::<u64>() {
+                *key = crate::slow_query_cache::slowQueryKeyOf(
+                    txn_start_ts,
+                    key.query_time(),
+                    &key.digest,
+                );
+            }
+        }
+        "Query_time" => {
+            if let Ok(query_time) = value.parse::<f64>() {
+                *key = crate::slow_query_cache::slowQueryKeyOf(
+                    key.txnStartTS,
+                    query_time,
+                    &key.digest,
+                );
+            }
+        }
+        "Digest" => {
+            *key = crate::slow_query_cache::slowQueryKeyOf(key.txnStartTS, key.query_time(), value);
+        }
+        _ => {}
     }
 }
 

@@ -29,10 +29,32 @@ use crate::tables::{
     ColumnType, FilterClusterServerInfo, FormatStoreServerVersion, GetShardingInfo,
     GetTiDBServerInfo, ServerDiscovery, ServerInfo, StoreInfo, StoreLabel, TableCheckConstraints,
     TableClusterConfig, TableCollations, TableColumnPrivileges, TableColumns, TableConstraints,
-    TableKeyColumn, TablePartitions, TableSchemaPrivileges, TableSchemata, TableStatistics,
-    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableUserPrivileges, TableViews,
-    columnInfo, is_tiflash_store, is_tiflash_write_node, table_registry,
+    TableKeyColumn, TablePartitions, TableSchemaPrivileges, TableSchemata, TableSlowQuery,
+    TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+    TableUserPrivileges, TableViews, columnInfo, is_tiflash_store, is_tiflash_write_node,
+    table_registry,
 };
+
+#[test]
+fn test_slow_query_cols_commit_13377f0() {
+    let columns = table_registry()
+        .get(TableSlowQuery)
+        .expect("SLOW_QUERY table metadata")
+        .columns
+        .clone();
+    let original = columns
+        .last()
+        .expect("in-memory original query column must be appended");
+    assert_eq!(original.name, "In_memory_original_query");
+    assert_eq!(original.column_type, ColumnType::LongBlob);
+    assert_eq!(
+        columns
+            .iter()
+            .filter(|column| column.name.eq_ignore_ascii_case("unredacted_query"))
+            .count(),
+        0
+    );
+}
 
 fn assert_go_column_names(table_name: &str, expected: &[&str]) -> Vec<columnInfo> {
     let columns = table_registry()

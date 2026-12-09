@@ -178,3 +178,7 @@ new_with_global_accessor 保留普通会话局部初始化顺序，完成构造�
 ## MySQL 时区生成列索引
 
 慢速索引检查开关和事务断言级别保存于具体会话。默认保持快速检查与常规断言级别。
+
+## 13377f0999b 慢查询行状态
+
+`slow_query_plans` 的每行在 query、plan、read-pool 详情之外保存可选 `slowQueryKey`。`None` 表示没有可回查的缓存身份；`Some` 由 adapter 或直接 SELECT 回退路径产生，供本地与集群系统表在读取时查询进程缓存。该状态仍归单个 ConcreteSession 生命周期所有，不保存原始 SQL 本身。

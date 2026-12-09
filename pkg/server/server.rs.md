@@ -106,3 +106,7 @@ listener worker 和每连接 worker 都是命名 OS 线程。listener 被设为�
 ## 来源 79dd44070093868c2d7c9daf192e098c158bd6a8 的局部对齐
 
 ServerConfig.skip_grant_table 来自启动入口的安全配置；init_tidb_listener 在幂等返回之前检查诊断 socket-only 条件，拒绝已存在 TCP listener、配置 TCP 与缺少 socket。诊断模式 port=0 不启用普通 Rust 测试的临时 TCP 端口；空 host 可用于诊断 Unix socket。Unix listener 独立幂等，accept worker 可仅启动 Unix 分支，关闭仍由既有 close 回收。正常模式保留原端口 0 临时 TCP 行为；Go RunInGoTest 对应此 Rust 测试行为，不新建全局开关。PostgreSQL listener 和协议保持独立。
+
+## 来源 13377f0999b 的启动接线
+
+`run` 在进入监听循环前幂等调用进程级 `StartSlowQueryCache`。`should_start_slow_query_cache` 在 `InTest` 为真时跳过自动启动，保持测试显式控制全局 worker；生产启动失败不新增独立错误，因为缓存启动本身无 I/O，诊断模式由缓存模块内部拒绝启动。

@@ -761,3 +761,15 @@ fn port_79dd440700_listener_socket_only_and_rejections() {
     astersql_util_intest::InTest.store(previous, Ordering::SeqCst);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn test_run_commit_13377f0() {
+    let previous = astersql_util_intest::InTest.swap(true, Ordering::SeqCst);
+    assert!(
+        !crate::server::should_start_slow_query_cache(),
+        "unit-test servers start the cache explicitly when exercising it"
+    );
+    astersql_util_intest::InTest.store(false, Ordering::SeqCst);
+    assert!(crate::server::should_start_slow_query_cache());
+    astersql_util_intest::InTest.store(previous, Ordering::SeqCst);
+}

@@ -37,6 +37,8 @@ pub const SlowLogRowPrefixStr: &str = "# ";
 pub const SlowLogSpaceMarkStr: &str = ": ";
 /// SQL 行后缀分号。
 pub const SlowLogSQLSuffixStr: &str = ";";
+/// 慢查询表中仅由进程内缓存填充的原始 SQL 列。
+pub const SlowLogInMemoryOriginalQueryStr: &str = "In_memory_original_query";
 /// 事务开始时间戳字段名。
 pub const SlowLogTxnStartTSStr: &str = "Txn_start_ts";
 /// Keyspace 名称字段（多租户隔离命名空间）。

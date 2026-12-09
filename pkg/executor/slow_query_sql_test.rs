@@ -17,10 +17,10 @@
 //
 // 慢日志按行解析；`\r\n` 需规范化。`slowQueryRuntimeStats` 聚合多文件读耗时与并发度。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use astersql_testkit::mockstore::CreateMockStoreAndDomain;
-use astersql_testkit::{Rows, TestKit};
+use astersql_testkit::{Rows, StartSlowQueryCacheForTest, TestKit};
 use astersql_util_execdetails::execdetails::util::ScanDetail;
 
 use crate::slow_query::{calculateLogSize, slowQueryRuntimeStats, splitSlowLogLines};
@@ -44,6 +44,39 @@ fn slow_query_without_slow_log_is_empty() {
         Vec::new(),
     )
     .Check(Rows(&[]));
+}
+
+#[test]
+fn TestSlowQueryInMemoryOriginalQuery() {
+    StartSlowQueryCacheForTest();
+    let mut tk = slow_query_testkit();
+    tk.MustExec("set tidb_slow_log_threshold=0", Vec::new());
+    tk.MustExec("set @@session.tidb_redact_log=on", Vec::new());
+    tk.MustQuery("select 123456789", Vec::new())
+        .Check(Rows(&["123456789"]));
+    let sql = "select query, in_memory_original_query from information_schema.slow_query where in_memory_original_query = 'select 123456789'";
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let result = tk.MustQuery(sql, Vec::new());
+        if result.Equal(Rows(&["select ?; select 123456789"])) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            result.Check(Rows(&["select ?; select 123456789"]));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tk.MustExec("set @@session.tidb_redact_log=off", Vec::new());
+    tk.MustQuery(sql, Vec::new())
+        .Check(Rows(&["select ?; select 123456789"]));
+    tk.MustQuery("select 987654321", Vec::new())
+        .Check(Rows(&["987654321"]));
+    tk.MustQuery(
+        "select in_memory_original_query from information_schema.slow_query where query = 'select 987654321;'",
+        Vec::new(),
+    )
+    .Check(Rows(&[""]));
 }
 
 /// Exercise the real session -> executor -> information_schema slow-query
@@ -100,6 +133,11 @@ fn tiflash_replica_with_tikv_hint_uses_tikv_plan() {
         "a TiKV-forced plan must not contain an MPP exchange: {plan:?}"
     );
     tk.MustQuery(query, Vec::new()).Check(Rows(&["1"]));
+}
+
+#[test]
+fn TestStorageEnginesInSlowQuery() {
+    tiflash_replica_with_tikv_hint_uses_tikv_plan();
 }
 
 /// Go `TestPointReadScanDetailsInDiagnostics`: an unrelated point read must

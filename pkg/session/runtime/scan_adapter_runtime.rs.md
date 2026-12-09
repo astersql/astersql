@@ -105,3 +105,7 @@ StatementRUInstallState 对执行语句（包括 prepared_text）重新解析以
 Summary 将 adapter 的原始 SQL 写入 StmtCtx.OriginalSQL，把 sensitive_sql 和当前 PlanCacheParams.String() 冻结到 StmtExecInfo；参数为拥有所有权的快照，不引用下一语句可复用的会话内存。这是 70970592ab 的必要局部采集接线。
 
 来源：Go commit `70970592ab0719ffd90e5415dac5ad34b0635187`；不改变 SQL 方言、协议、事务或类型语义。
+
+## 来源 13377f0999b 的慢查询键
+
+`SlowQuery` 在达到阈值后用事务 TS、实际持续时间和 SQL digest 构造 `slowQueryKey`，并把 key 与 session 可见慢查询行一起保存。adapter 内部 prepared fast path 无法表达前端是否直接执行，因此 ConcreteSession 返回 `None` 阻止 adapter 提前缓存，最终资格由 `dispatch.rs` 的前端 AST 判定。`RedactLog` 读取 ConcreteSession 的 ON/OFF/MARKER 状态，与 SET 和调度缓存路径共享同一来源。

@@ -91,3 +91,7 @@ Rust 独立测试 `slow_query_test.rs` 明确以 Go `TestSplitByColon` 用例矩
 - 若调整文件发现/时间剪枝，修改 runtime 的 `list_log_files` 契约及 `getAllFiles`，同步验证压缩/非压缩轮转文件、1 秒容差、损坏文件 warning 和取消行为。
 - 若修改尾读，保持调用方游标不变、负 cursor/EOF/max-cache 边界和 CRLF 语义，并同步 `slow_query_test.rs` 与 `benchmark_test.rs` 中的真实文件用例。
 - 性能风险主要在压缩文件整体物化、批大小、Row 内存双重记账和大文件尾读；兼容风险主要在字段语法、时区/时间容差、权限过滤、limit 与日志轮转顺序。
+
+## 来源 13377f0999b 的缓存回查
+
+`parsedSlowLog` 让每个输出 row 与一个 `slowQueryKey` 同下标保存；`parseLog` 在读取 `Txn_start_ts`、`Query_time`、`Digest` 时同步更新该键。`slowQueryRetriever` 识别 `In_memory_original_query` 列但不为它创建磁盘字段工厂；批次解析完成后，非诊断模式按键查询进程缓存并通过 runtime 写入对应 row，随后再计算 row 内存占用。缓存读取消/worker 错误交由 runtime 记录，磁盘慢日志行仍可返回且原文列为空。

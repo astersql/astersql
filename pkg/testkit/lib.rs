@@ -47,6 +47,11 @@ impl From<std::io::Error> for TestError {
 /// 测试结果别名：默认成功单元 `()`，失败为 [`TestError`]。
 pub type TestResult<T = ()> = std::result::Result<T, TestError>;
 
+/// Start the slow-query cache owned by TestKit's concrete session runtime.
+pub fn StartSlowQueryCacheForTest() {
+    astersql_session::runtime::StartSlowQueryCacheForTest();
+}
+
 /// 异步 TestKit 子模块。
 pub mod asynctestkit;
 /// 数据库驱动与 MockDB 抽象。

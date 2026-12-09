@@ -551,7 +551,13 @@ pub trait AdapterRuntime {
     fn ReportRUV2Consumption(&self, resource_group: &str, tikv: f64, tidb: f64, tiflash: f64);
     fn RecordLastQuery(&self, error: Option<&str>, total_ru_v2: f64);
     fn PlanReplayerCapture(&self, statement: &StatementNode, start_ts: u64, continuous: bool);
-    fn SlowQuery(&self, transaction_ts: u64, sql: &str, success: bool, has_more_results: bool);
+    fn SlowQuery(
+        &self,
+        transaction_ts: u64,
+        sql: &str,
+        success: bool,
+        has_more_results: bool,
+    ) -> Option<crate::slow_query_cache::slowQueryKey>;
     fn Summary(&self, summary: &StatementSummary);
     fn UpdatePreviousStatement(&self, sql: &str, digest: &str);
     fn RecordNetworkTraffic(&self, sent: u64, received: u64, mpp: u64);
@@ -2163,12 +2169,27 @@ impl ExecStmt {
 
     /// 按需写入慢查询日志。
     pub fn LogSlowQuery(&self, transaction_ts: u64, success: bool, has_more_results: bool) {
-        self.Ctx.SlowQuery(
+        // Capture the original string before the runtime formats the redacted
+        // slow-log row. Only direct, non-prepared SELECT statements qualify.
+        let unredacted_sql = (self.Ctx.RedactLog() && self.isSlowQueryCacheable())
+            .then(|| self.StmtNode.original_text.clone())
+            .filter(|sql| !sql.is_empty());
+        let cache_key = self.Ctx.SlowQuery(
             transaction_ts,
             &self.GetTextToLog(false),
             success,
             has_more_results,
         );
+        if let (Some(key), Some(sql)) = (cache_key, unredacted_sql) {
+            crate::slow_query_cache::globalSlowQueryCache().putIntoCache(key, sql);
+        }
+    }
+
+    /// Reports whether this statement may retain its original SQL in the
+    /// plaintext slow-query cache. Prepared execution, TABLE, VALUES and set
+    /// operations stay outside the boundary, as do all non-SELECT statements.
+    pub fn isSlowQueryCacheable(&self) -> bool {
+        isSlowQueryCacheable(&self.StmtNode, self.isPreparedStmt)
     }
 
     /// 上报网络收发与 MPP 流量。
@@ -2326,6 +2347,26 @@ impl ExecStmt {
             plan_digest.bytes,
         )
     }
+}
+
+/// Standalone form of `ExecStmt::isSlowQueryCacheable`, kept testable without
+/// constructing an executor runtime.
+pub fn isSlowQueryCacheable(statement: &StatementNode, is_prepared: bool) -> bool {
+    if is_prepared || statement.kind != StatementKind::Select {
+        return false;
+    }
+    let tokens = statement
+        .original_text
+        .split_ascii_whitespace()
+        .map(|token| token.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    tokens.first().is_some_and(|token| token == "select")
+        && !tokens
+            .iter()
+            .any(|token| matches!(token.as_str(), "union" | "intersect" | "except"))
+        && !tokens.windows(2).any(|tokens| {
+            tokens[0] == "into" && matches!(tokens[1].as_str(), "outfile" | "dumpfile")
+        })
 }
 
 pub fn FinishErrorRFCCode(error: &errors::SharedError) -> Option<String> {

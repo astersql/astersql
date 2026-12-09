@@ -244,6 +244,8 @@ pub mod shuffle;
 pub mod simple;
 /// 慢查询表读取。
 pub mod slow_query;
+/// 脱敏慢查询的进程内原始 SQL 缓存。
+pub mod slow_query_cache;
 /// Region/表 Split。
 pub mod split;
 /// 语句摘要（Statement Summary）。
@@ -459,6 +461,10 @@ mod chunk_size_control_test;
 #[cfg(test)]
 #[path = "slow_query_test.rs"]
 mod slow_query_test;
+
+#[cfg(test)]
+#[path = "slow_query_cache_test.rs"]
+mod slow_query_cache_test;
 
 #[cfg(test)]
 #[path = "slow_query_sql_test.rs"]

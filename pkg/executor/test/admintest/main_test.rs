@@ -22,6 +22,18 @@ use astersql_testkit_testsetup::SetupForCommonTest;
 /// Go `TestMain` 会在执行测试前启用 TiKV failpoints。
 const TIKV_FAILPOINTS_ENABLED: bool = true;
 
+#[test]
+fn test_main_test_commit_13377f0() {
+    assert_eq!(
+        astersql_executor::slow_query_cache::slowQueryCacheCapacity,
+        50_000
+    );
+    assert_eq!(
+        astersql_executor::slow_query_cache::slowQueryCacheMaxMem,
+        50 * 1024 * 1024
+    );
+}
+
 /// Go `TestMain` 的公共初始化、autoid 步长和全局配置覆盖应真实执行。
 #[test]
 fn test_main_applies_go_test_environment_overrides() {
