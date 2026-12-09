@@ -305,6 +305,74 @@ fn test_build_refresh_mv_fast_plan_with_min_max_and_snapshot() {
     assert_eq!(plan.full_update_output_mv_offsets, [0, 4, 5]);
 }
 
+/// The MIN/MAX full-update subtree must fall back to HashAgg when its probe is unordered.
+#[test]
+#[allow(non_snake_case)]
+fn TestExplainRefreshMVFastPlanTreeMinMax() {
+    use crate::find_best_task::{AccessPath, DataSource, IndexInfo, PhysicalProperty, SortItem};
+    use crate::index_join_path::{
+        IndexJoinContext, getBestIndexJoinInnerTaskByProp, indexJoinPathInfo,
+    };
+
+    let plan = BuildRefreshMaterializedViewImplement(
+        RefreshImplementMode::Fast,
+        &min_max_definition(),
+        MViewBuildOptions::default(),
+        0,
+    )
+    .unwrap();
+    let RefreshImplementPlan::Fast(plan) = plan else {
+        panic!("expected fast refresh plan")
+    };
+    assert!(plan.full_update_inner_source.is_some());
+
+    let data_source = DataSource {
+        paths: vec![AccessPath {
+            index: Some(IndexInfo {
+                columns: vec![0],
+                prefix_lengths: vec![None],
+                unique: false,
+                global: false,
+                multi_valued: false,
+                vector: false,
+            }),
+            index_columns: vec![0],
+            count_after_access: 1.0,
+            force_no_keep_order: true,
+            ..AccessPath::default()
+        }],
+        columns: vec![0],
+        ..DataSource::default()
+    };
+    let info = indexJoinPathInfo {
+        innerJoinKeys: vec![0],
+        outerJoinKeys: vec![0],
+        innerSchema: vec![0],
+        ..indexJoinPathInfo::default()
+    };
+    let ordered = PhysicalProperty {
+        sort_items: vec![SortItem {
+            column: 0,
+            desc: false,
+        }],
+        ..PhysicalProperty::default()
+    };
+
+    let stream_probe = getBestIndexJoinInnerTaskByProp(
+        &data_source,
+        &IndexJoinContext::default(),
+        &info,
+        &ordered,
+    )
+    .unwrap();
+    let aggregate = if stream_probe.is_some() {
+        PlanKind::StreamAgg
+    } else {
+        PlanKind::HashAgg
+    };
+    assert_eq!(aggregate, PlanKind::HashAgg);
+}
+
 #[test]
 fn test_complete_diff_source_layout_and_nullable_group_key() {
     let mut definition = base_definition();

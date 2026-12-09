@@ -1,12 +1,13 @@
 // Copyright 2026 AsterSQL.
 
 use super::find_best_task::{
-    AccessPath, DataSource, Datum, IndexInfo, Range, getIndexCandidateForIndexJoin,
+    AccessPath, DataSource, Datum, IndexInfo, PhysicalProperty, Range, SortItem,
+    getIndexCandidateForIndexJoin,
 };
 use super::index_join_path::{
-    appendTailTemplateRange, indexJoinPathCmp4UnComparableOnes,
-    indexJoinPathCountAfterAccess4Compare, indexJoinPathGetRangeInfoAndMaxOneRow,
-    indexJoinPathInfo, indexJoinPathResult, isNDVClose,
+    IndexJoinContext, appendTailTemplateRange, getBestIndexJoinInnerTaskByProp,
+    indexJoinPathCmp4UnComparableOnes, indexJoinPathCountAfterAccess4Compare,
+    indexJoinPathGetRangeInfoAndMaxOneRow, indexJoinPathInfo, indexJoinPathResult, isNDVClose,
 };
 use super::task::Expression;
 
@@ -184,5 +185,73 @@ fn index_join_compare_count_rejects_unstable_key_shapes() {
     assert_eq!(
         indexJoinPathCountAfterAccess4Compare(&info, &path, &[0, 1], 2),
         (30_300.0, false)
+    );
+}
+
+/// Ordered parents may only consume probe paths that preserve the requested order.
+#[test]
+fn test_get_best_index_join_inner_task_by_prop_commit_710e940() {
+    let path = AccessPath {
+        index: Some(IndexInfo {
+            columns: vec![7],
+            prefix_lengths: vec![None],
+            unique: false,
+            global: false,
+            multi_valued: false,
+            vector: false,
+        }),
+        index_columns: vec![7],
+        count_after_access: 10.0,
+        ..AccessPath::default()
+    };
+    let mut data_source = DataSource {
+        paths: vec![path],
+        columns: vec![7],
+        ..DataSource::default()
+    };
+    let info = indexJoinPathInfo {
+        innerJoinKeys: vec![7],
+        outerJoinKeys: vec![1],
+        innerSchema: vec![7],
+        ..indexJoinPathInfo::default()
+    };
+    let context = IndexJoinContext::default();
+    let unordered = PhysicalProperty::default();
+    let ordered = PhysicalProperty {
+        sort_items: vec![SortItem {
+            column: 7,
+            desc: false,
+        }],
+        ..PhysicalProperty::default()
+    };
+
+    assert!(
+        getBestIndexJoinInnerTaskByProp(&data_source, &context, &info, &unordered)
+            .unwrap()
+            .is_some(),
+        "an unordered parent may consume the probe path"
+    );
+    assert!(
+        getBestIndexJoinInnerTaskByProp(&data_source, &context, &info, &ordered)
+            .unwrap()
+            .is_some(),
+        "a full-length index can preserve the requested order"
+    );
+
+    data_source.paths[0].force_no_keep_order = true;
+    assert!(
+        getBestIndexJoinInnerTaskByProp(&data_source, &context, &info, &ordered)
+            .unwrap()
+            .is_none(),
+        "an ordered parent must reject an explicitly unordered probe path"
+    );
+
+    data_source.paths[0].force_no_keep_order = false;
+    data_source.paths[0].grouped_ranges = vec![vec![Range::default()]];
+    assert!(
+        getBestIndexJoinInnerTaskByProp(&data_source, &context, &info, &ordered)
+            .unwrap()
+            .is_none(),
+        "an IndexJoin probe cannot rely on a merge-sort property"
     );
 }

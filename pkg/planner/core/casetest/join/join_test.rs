@@ -144,6 +144,78 @@ fn test_semi_join_order_runs_go_result_contract() {
     }
 }
 
+/// Prefix-index probes under an inner aggregation must not claim an order they cannot preserve.
+#[test]
+fn TestSemiJoinOrder_prefix_index_inner_aggregation() {
+    let (store, domain) = astersql_testkit::mockstore::CreatePlannerTestStoreAndDomain();
+    let mut tk = astersql_testkit::TestKit::new(store);
+    tk.MustExec(
+        "CREATE TABLE IF NOT EXISTS mysql.analyze_options (table_id BIGINT(64) NOT NULL, sample_num BIGINT(64) NOT NULL DEFAULT 0, sample_rate DOUBLE NOT NULL DEFAULT -1, buckets BIGINT(64) NOT NULL DEFAULT 0, topn BIGINT(64) NOT NULL DEFAULT -1, column_choice enum('DEFAULT','ALL','PREDICATE','LIST') NOT NULL DEFAULT 'DEFAULT', column_ids TEXT(19372), PRIMARY KEY (table_id) CLUSTERED)",
+        Vec::new(),
+    );
+    tk.MustExec("use test", Vec::new());
+
+    for (column_type, index_column) in [
+        ("blob(54)", "c0(58)"),
+        ("blob(54)", "c0(11)"),
+        ("varbinary(54)", "c0"),
+    ] {
+        tk.MustExec(
+            &format!("create table t0(c0 {column_type} not null)"),
+            Vec::new(),
+        );
+        tk.MustExec(
+            &format!("create table t1(c0 {column_type} not null)"),
+            Vec::new(),
+        );
+        tk.MustExec(
+            "insert into t0 values (unhex('')),(unhex('')),(unhex('302E36313136373338343339313134343736')),(unhex('2D5E097B69')),(unhex('2D31353234393434393733')),(unhex('3147')),(unhex('')),(unhex('534A4959EC92A54F5075'))",
+            Vec::new(),
+        );
+        let t1_values = (0..32)
+            .map(|_| "('')")
+            .chain(std::iter::once("('-1524944973')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        tk.MustExec(&format!("insert into t1 values {t1_values}"), Vec::new());
+        tk.MustExec(
+            &format!("create index i0 on t0({index_column})"),
+            Vec::new(),
+        );
+        if let Err(error) = tk.Exec("analyze table t0,t1", Vec::new()) {
+            assert!(
+                error
+                    .message()
+                    .contains("Data Too Long, field len 54, data len 60"),
+                "unexpected ANALYZE failure for {column_type}: {error}"
+            );
+        }
+        domain
+            .drop_stats_tables("test", &[String::from("t0")])
+            .unwrap();
+        domain
+            .drop_stats_tables("test", &[String::from("t1")])
+            .unwrap();
+
+        let mut expected_rows = vec!["__astersql_binary_hex__:"; 33];
+        expected_rows[32] = "__astersql_binary_hex__:2D31353234393434393733";
+        let expected = astersql_testkit::Rows(&expected_rows);
+        tk.MustQuery(
+            "select t1.c0 from t1 where t1.c0 in (select t0.c0 from t0)",
+            Vec::new(),
+        )
+        .Sort()
+        .Check(expected.clone());
+        tk.MustQuery(
+            "select ref0 from (select t1.c0 as ref0,t1.c0 in (select t0.c0 from t0) as ref1 from t1) s where ref1",
+            Vec::new(),
+        )
+        .Sort()
+        .Check(expected);
+        tk.MustExec("drop table t0,t1", Vec::new());
+    }
+}
+
 /// 收集 hint 解析过程中产生的 warning，供断言“无意外警告”。
 #[derive(Default)]
 struct RecordingWarnHandler {

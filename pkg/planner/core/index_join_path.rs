@@ -21,8 +21,8 @@
 // `tidb_opt_range_max_size` 时回退（range fallback）。
 
 use crate::find_best_task::{
-    AccessPath, DataSource, Datum, PhysicalProperty, Range, candidatePath, compareCandidates,
-    getIndexCandidateForIndexJoin,
+    AccessPath, DataSource, Datum, PhysicalProperty, PropMatchResult, Range, candidatePath,
+    compareCandidates, getIndexCandidateForIndexJoin, matchProperty,
 };
 use crate::task::{Expression, StatsInfo};
 use std::cell::{Cell, RefCell};
@@ -996,8 +996,19 @@ pub fn getBestIndexJoinInnerTaskByProp(
     ds: &DataSource,
     context: &IndexJoinContext,
     info: &indexJoinPathInfo,
+    prop: &PhysicalProperty,
 ) -> Result<Option<AccessPath>> {
-    Ok(getBestIndexJoinPathResultByProp(ds, context, info)?.map(|r| r.chosenPath))
+    let Some(result) = getBestIndexJoinPathResultByProp(ds, context, info)? else {
+        return Ok(None);
+    };
+    // This path bypasses normal property enforcement. An ordered parent such as
+    // StreamAgg must not consume a probe path that cannot preserve the required order.
+    if !prop.is_sort_empty()
+        && matchProperty(ds, &result.chosenPath, prop).0 != PropMatchResult::Matched
+    {
+        return Ok(None);
+    }
+    Ok(Some(result.chosenPath))
 }
 /// 按物理属性在候选路径中选出最佳 Index Join 构建结果。
 pub fn getBestIndexJoinPathResultByProp(
