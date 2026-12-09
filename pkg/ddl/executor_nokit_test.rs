@@ -26,7 +26,9 @@
 
 use crate::ddl::{Job, JobState};
 use crate::executor::{is_undroppable_table, is_undroppable_table_with_id};
+use crate::foreign_key::{RecoverTableForeignKeyError, prepare_recover_table_foreign_keys};
 use crate::job_submitter::{JobSpec, build_query_string_from_jobs, merge_create_table_jobs};
+use astersql_meta_model::{FKInfo, FKVersion0, FKVersion1, TableInfo as ModelTableInfo};
 
 /// 构造一个用于测试的 `JobSpec`（DDL Job 提交前的封装描述）。
 ///
@@ -64,6 +66,97 @@ fn spec(
         // 后，合并结果会把被吸收的原始 Job 填入这里。
         merged_jobs: Vec::new(),
     }
+}
+
+fn recover_table_info(
+    name: &str,
+    parent_schema: &str,
+    parent_table: &str,
+    version: i32,
+) -> ModelTableInfo {
+    ModelTableInfo {
+        ID: 42,
+        Name: astersql_meta_model::ast::NewCIStr(name),
+        ForeignKeys: vec![FKInfo {
+            RefSchema: astersql_meta_model::ast::NewCIStr(parent_schema),
+            RefTable: astersql_meta_model::ast::NewCIStr(parent_table),
+            Version: version,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCheckRecoverTableForeignKeys() {
+    let self_referencing = recover_table_info("old", "test", "old", FKVersion1);
+    let renamed = prepare_recover_table_foreign_keys(
+        std::iter::empty::<(&str, &ModelTableInfo)>(),
+        "test",
+        &self_referencing,
+        Some("restored"),
+    )
+    .unwrap();
+    assert_eq!(renamed.Name.L, "restored");
+    assert_eq!(renamed.ForeignKeys[0].RefTable.L, "restored");
+    assert_eq!(self_referencing.ForeignKeys[0].RefTable.L, "old");
+
+    let unchanged = prepare_recover_table_foreign_keys(
+        std::iter::empty::<(&str, &ModelTableInfo)>(),
+        "test",
+        &self_referencing,
+        None,
+    )
+    .unwrap();
+    assert_eq!(unchanged.ForeignKeys[0].RefTable.L, "old");
+
+    for external in [
+        recover_table_info("old", "test", "parent", FKVersion1),
+        recover_table_info("old", "other", "old", FKVersion1),
+    ] {
+        assert!(matches!(
+            prepare_recover_table_foreign_keys(
+                std::iter::empty::<(&str, &ModelTableInfo)>(),
+                "test",
+                &external,
+                Some("restored"),
+            ),
+            Err(RecoverTableForeignKeyError::ExternalEndpoint)
+        ));
+    }
+
+    let legacy = recover_table_info("old", "other", "parent", FKVersion0);
+    prepare_recover_table_foreign_keys(
+        std::iter::empty::<(&str, &ModelTableInfo)>(),
+        "test",
+        &legacy,
+        Some("restored"),
+    )
+    .unwrap();
+
+    let no_foreign_key = ModelTableInfo {
+        Name: astersql_meta_model::ast::NewCIStr("old"),
+        ..Default::default()
+    };
+    prepare_recover_table_foreign_keys(
+        std::iter::empty::<(&str, &ModelTableInfo)>(),
+        "test",
+        &no_foreign_key,
+        None,
+    )
+    .unwrap();
+
+    let incoming = recover_table_info("child", "test", "restored", FKVersion1);
+    assert!(matches!(
+        prepare_recover_table_foreign_keys(
+            [("test", &incoming)],
+            "test",
+            &self_referencing,
+            Some("restored"),
+        ),
+        Err(RecoverTableForeignKeyError::IncomingReference)
+    ));
 }
 
 /// 验证 SQL 拼接逻辑与 Go 版本的格式化行为一致：

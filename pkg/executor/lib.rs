@@ -95,6 +95,8 @@ pub mod cte;
 pub mod cte_table_reader;
 /// DDL 语句在执行器侧的入口。
 pub mod ddl;
+#[cfg(test)]
+mod ddl_test;
 /// DELETE 执行器。
 pub mod delete;
 /// 会话/任务分离（Detach）。

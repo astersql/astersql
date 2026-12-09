@@ -18,6 +18,76 @@
 use super::*;
 
 impl ConcreteSession {
+    fn runtime_recovery_foreign_key_tables(
+        &self,
+    ) -> SessionResult<Vec<(String, Arc<astersql_meta_model::TableInfo>)>> {
+        let info_schema = self.domain.info_schema();
+        let mut current = Vec::new();
+        for database in info_schema.AllSchemas() {
+            let tables = info_schema
+                .SchemaTableInfos(&database.name)
+                .map_err(|error| session_error("read current foreign-key metadata", error))?;
+            for table in tables {
+                let model = table.model_meta.clone().unwrap_or_else(|| {
+                    Arc::new(astersql_meta_model::TableInfo {
+                        Name: astersql_meta_model::ast::NewCIStr(&table.name.original),
+                        ForeignKeys: table
+                            .foreign_keys
+                            .iter()
+                            .map(|foreign_key| astersql_meta_model::FKInfo {
+                                Name: astersql_meta_model::ast::NewCIStr(
+                                    &foreign_key.name.original,
+                                ),
+                                RefSchema: astersql_meta_model::ast::NewCIStr(
+                                    &foreign_key.ref_schema.original,
+                                ),
+                                RefTable: astersql_meta_model::ast::NewCIStr(
+                                    &foreign_key.ref_table.original,
+                                ),
+                                Version: astersql_meta_model::FKVersion1,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    })
+                });
+                current.push((database.name.lower.clone(), model));
+            }
+        }
+        Ok(current)
+    }
+
+    fn prepare_runtime_recovery_table(
+        &self,
+        database: &str,
+        table: &astersql_meta_model::TableInfo,
+        new_name: Option<&str>,
+    ) -> SessionResult<astersql_meta_model::TableInfo> {
+        let destination = new_name
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&table.Name.L);
+        if self.domain.stats_table(database, destination).is_some() {
+            return Err(SessionError::new(format!(
+                "[schema:1050]Table '{}' already exists",
+                destination
+            )));
+        }
+        let current = self.runtime_recovery_foreign_key_tables()?;
+        astersql_executor::ddl::prepare_flashback_table_foreign_keys(
+            current
+                .iter()
+                .map(|(schema, table)| (schema.as_str(), table.as_ref())),
+            database,
+            table,
+            new_name,
+        )
+        .map_err(|error| {
+            let error = astersql_util_dbterror::ErrGeneralUnsupportedDDL
+                .GenWithStackByArgs(&[error.to_string().into()]);
+            SessionError::with_source(error.to_string(), error)
+        })
+    }
+
     fn runtime_gc_safe_point(&self) -> SessionResult<u64> {
         let rows = self
             .domain
@@ -90,12 +160,12 @@ impl ConcreteSession {
     fn restore_runtime_table(
         &self,
         database: &str,
-        mut table: astersql_meta_model::TableInfo,
+        table: astersql_meta_model::TableInfo,
         new_name: Option<&str>,
     ) -> SessionResult<astersql_meta_model::TableInfo> {
-        if let Some(new_name) = new_name.filter(|name| !name.is_empty()) {
-            table.Name = ast::NewCIStr(new_name);
-        }
+        // Recheck immediately before metadata persistence. This is the owner-side
+        // guard for foreign-key DDLs that race the frontend admission check.
+        let mut table = self.prepare_runtime_recovery_table(database, &table, new_name)?;
         // Go disables TTL scheduling on recovered/flashback tables so no
         // expiration job can run before the operator inspects the restored
         // data and explicitly re-enables TTL.
@@ -126,6 +196,12 @@ impl ConcreteSession {
             .find(|(_, info)| table_name.is_none_or(|name| info.Name.L.eq_ignore_ascii_case(name)))
             .cloned()
             .ok_or_else(|| SessionError::new("recoverable table metadata is missing"))?;
+        // Frontend guard: reject before a recovery job is visible to the owner.
+        let _ = self.prepare_runtime_recovery_table(&database, &table, new_name)?;
+        astersql_testkit_testfailpoint::inject_value(
+            "github.com/pingcap/tidb/pkg/ddl/afterCheckRecoverTableForeignKeys",
+            &table.ID.to_string(),
+        );
         let recovery_id = begin_runtime_ddl_job(
             &self.domain,
             &database,

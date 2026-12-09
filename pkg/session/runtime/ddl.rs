@@ -833,6 +833,17 @@ impl ConcreteSession {
         // CREATE LIKE copies a model, not the source catalog rows' provenance.
         // Only the admitted PG creation path below may certify fresh versions.
         table.PostgreSQLCatalogRowVersions.clear();
+        // Go persists newly declared foreign keys as the current metadata
+        // version and resolves an omitted reference schema to the table's
+        // database before the table becomes visible. Recovery deliberately
+        // ignores only genuinely legacy v0 metadata, so retain that boundary
+        // here instead of teaching the recovery guard to guess.
+        for foreign_key in &mut table.ForeignKeys {
+            if foreign_key.RefSchema.L.is_empty() {
+                foreign_key.RefSchema = ast::NewCIStr(&database);
+            }
+            foreign_key.Version = astersql_meta_model::FKVersion1;
+        }
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
             table.PostgreSQLNamespace = self.pg_relation_namespace(&table.Name.O)?;
             table.PostgreSQLOwner = Some(self.pg_database_role_id(&self.pg_schema_identity())?);

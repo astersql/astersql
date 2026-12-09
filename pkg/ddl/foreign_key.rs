@@ -28,6 +28,8 @@
 
 use std::collections::BTreeMap;
 
+use astersql_meta_model::TableInfo as ModelTableInfo;
+
 use crate::column::{ColumnInfo, ColumnKind, IndexInfo, SchemaState, TableInfo};
 
 /// Resolve the parent name of an enforced FK in the durable table metadata.
@@ -44,6 +46,86 @@ pub(crate) fn enforced_foreign_key_parent<'a>(
         &foreign_key.RefSchema.L
     };
     Some((parent_schema, &foreign_key.RefTable.L))
+}
+
+/// Why a dropped table cannot be recovered independently from the rest of its
+/// historical foreign-key graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoverTableForeignKeyError {
+    /// The historical table was a child of a different table.
+    ExternalEndpoint,
+    /// A currently visible child points at the name being restored.
+    IncomingReference,
+}
+
+impl std::fmt::Display for RecoverTableForeignKeyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ExternalEndpoint => "recover/flashback table with foreign keys",
+            Self::IncomingReference => "recover/flashback table referenced by foreign keys",
+        })
+    }
+}
+
+impl std::error::Error for RecoverTableForeignKeyError {}
+
+/// Validate and clone the historical metadata used by RECOVER/FLASHBACK TABLE.
+///
+/// Version-1 foreign keys are safe for standalone recovery only when every
+/// historical edge is a self-reference. A rename rewrites those proven
+/// self-references to the destination name. The live catalog is then checked
+/// for incoming edges to that destination so a recovered parent cannot be
+/// attached to children that belong to a different table incarnation.
+pub fn prepare_recover_table_foreign_keys<'a>(
+    current_tables: impl IntoIterator<Item = (&'a str, &'a ModelTableInfo)>,
+    schema: &str,
+    original_table: &ModelTableInfo,
+    new_name: Option<&str>,
+) -> Result<ModelTableInfo, RecoverTableForeignKeyError> {
+    let destination = astersql_meta_model::ast::NewCIStr(
+        new_name
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&original_table.Name.L),
+    );
+    let mut restored = original_table.clone();
+
+    for foreign_key in &original_table.ForeignKeys {
+        let Some((parent_schema, parent_table)) = enforced_foreign_key_parent(schema, foreign_key)
+        else {
+            continue;
+        };
+        if !parent_schema.eq_ignore_ascii_case(schema)
+            || !parent_table.eq_ignore_ascii_case(&original_table.Name.L)
+        {
+            return Err(RecoverTableForeignKeyError::ExternalEndpoint);
+        }
+    }
+
+    if destination.L != original_table.Name.L {
+        for foreign_key in &mut restored.ForeignKeys {
+            if foreign_key.Version >= astersql_meta_model::FKVersion1 {
+                foreign_key.RefTable = destination.clone();
+            }
+        }
+    }
+    restored.Name = destination;
+
+    for (child_schema, current_table) in current_tables {
+        for foreign_key in &current_table.ForeignKeys {
+            let Some((parent_schema, parent_table)) =
+                enforced_foreign_key_parent(child_schema, foreign_key)
+            else {
+                continue;
+            };
+            if parent_schema.eq_ignore_ascii_case(schema)
+                && parent_table.eq_ignore_ascii_case(&restored.Name.L)
+            {
+                return Err(RecoverTableForeignKeyError::IncomingReference);
+            }
+        }
+    }
+
+    Ok(restored)
 }
 
 /// 引用动作：父表行被删除/更新时对子表引用行采取的策略。

@@ -19,6 +19,26 @@
 // 分发到 Domain/DDL 子系统，以及失败时的 schema changed 错误转换与会话状态收尾。
 #![allow(non_snake_case)]
 
+/// Prepare the table metadata submitted by the SQL FLASHBACK/RECOVER frontend.
+///
+/// Keeping this adapter at the executor boundary mirrors Go's
+/// `executeFlashbackTable`: callers receive a clone, self-references follow a
+/// rename, and unsafe external or incoming edges are rejected before queuing.
+pub fn prepare_flashback_table_foreign_keys<'a>(
+    current_tables: impl IntoIterator<Item = (&'a str, &'a astersql_meta_model::TableInfo)>,
+    schema: &str,
+    original_table: &astersql_meta_model::TableInfo,
+    new_name: Option<&str>,
+) -> Result<astersql_meta_model::TableInfo, astersql_ddl::foreign_key::RecoverTableForeignKeyError>
+{
+    astersql_ddl::foreign_key::prepare_recover_table_foreign_keys(
+        current_tables,
+        schema,
+        original_table,
+        new_name,
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// 解析后的 DDL 语句种类，含若干暂不支持的 Flashback 变体。
 pub enum DdlStatementKind {

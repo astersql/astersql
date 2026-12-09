@@ -24,6 +24,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use astersql_testkit::NewTestKit;
+use astersql_testkit::mockstore::CreateMockStoreAndDomain;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// 将 Go 测试关注的恢复失败归一化，便于精确核对各条错误分支。
 enum ErrorKind {
@@ -849,6 +852,99 @@ fn test_flashback_table() {
         .unwrap();
     catalog.insert("Test2", "t", &[3]).unwrap();
     assert_eq!(catalog.rows("Test2", "t").unwrap(), vec![1, 2, 3]);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestFlashbackTableForeignKeyOwnerCheck() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = NewTestKit(store);
+    tk.MustExec(
+        "INSERT HIGH_PRIORITY INTO mysql.tidb VALUES \
+         ('tikv_gc_safe_point', '19700101-00:00:01 +0000 UTC', '') \
+         ON DUPLICATE KEY UPDATE variable_value = '19700101-00:00:01 +0000 UTC'",
+        Vec::new(),
+    );
+
+    tk.MustExec("create database fk_flashback_b1322c5", Vec::new());
+    tk.MustExec("use fk_flashback_b1322c5", Vec::new());
+    tk.MustExec("create table p (id int primary key)", Vec::new());
+    tk.MustExec(
+        "create table c (id int primary key, pid int, \
+         foreign key (pid) references p(id))",
+        Vec::new(),
+    );
+    tk.MustExec("drop table c", Vec::new());
+    tk.MustExec("drop table p", Vec::new());
+
+    let error = tk.ExecToErr("flashback table c to p");
+    assert!(
+        error
+            .message()
+            .contains("recover/flashback table with foreign keys"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        tk.MustQuery("show tables like 'p'", Vec::new())
+            .Rows()
+            .is_empty()
+    );
+
+    tk.MustExec("create table p (id int primary key)", Vec::new());
+    let error = tk.ExecToErr("flashback table c");
+    assert!(
+        error
+            .message()
+            .contains("recover/flashback table with foreign keys"),
+        "unexpected error: {error}"
+    );
+
+    tk.MustExec(
+        "create table incoming (id int primary key, pid int, \
+         foreign key (pid) references p(id))",
+        Vec::new(),
+    );
+    tk.MustExec("set foreign_key_checks = 0", Vec::new());
+    tk.MustExec("drop table p", Vec::new());
+    tk.MustExec("set foreign_key_checks = 1", Vec::new());
+    let error = tk.ExecToErr("recover table p");
+    assert!(
+        error
+            .message()
+            .contains("recover/flashback table referenced by foreign keys"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        tk.MustQuery("show tables like 'p'", Vec::new())
+            .Rows()
+            .is_empty()
+    );
+
+    tk.MustExec("create database fk_self_flashback_b1322c5", Vec::new());
+    tk.MustExec("use fk_self_flashback_b1322c5", Vec::new());
+    tk.MustExec(
+        "create table tree (id int primary key, parent_id int, \
+         foreign key (parent_id) references tree(id) on delete cascade)",
+        Vec::new(),
+    );
+    tk.MustExec("insert into tree values (1, null), (2, 1)", Vec::new());
+    tk.MustExec("drop table tree", Vec::new());
+    tk.MustExec("flashback table tree to restored_tree", Vec::new());
+    let create_sql = tk
+        .MustQuery("show create table restored_tree", Vec::new())
+        .Rows()[0][1]
+        .clone();
+    assert!(
+        create_sql.contains("REFERENCES `restored_tree`"),
+        "self-reference was not renamed: {create_sql}"
+    );
+    tk.MustExec("insert into restored_tree values (3, 1)", Vec::new());
+    tk.MustExec("delete from restored_tree where id = 1", Vec::new());
+    assert!(
+        tk.MustQuery("select * from restored_tree", Vec::new())
+            .Rows()
+            .is_empty()
+    );
 }
 
 #[test]
