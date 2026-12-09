@@ -41,17 +41,32 @@ impl RuntimeTimeZone {
         if !matches!(sign, "+" | "-") {
             return None;
         }
-        let (hours, minutes) = offset.split_once(':')?;
-        let hours = hours.parse::<u32>().ok()?;
-        let minutes = minutes.parse::<u32>().ok()?;
-        let maximum_minutes = if sign == "-" { 12 * 60 + 59 } else { 14 * 60 };
-        let offset_minutes = hours.checked_mul(60)?.checked_add(minutes)?;
-        if minutes >= 60 || offset_minutes > maximum_minutes {
+        let mut fields = offset.split(':');
+        let hours = fields.next()?.parse::<u32>().ok()?;
+        let minutes = fields.next()?.parse::<u32>().ok()?;
+        let seconds = fields
+            .next()
+            .map(str::parse::<u32>)
+            .transpose()
+            .ok()?
+            .unwrap_or(0);
+        if fields.next().is_some() || minutes >= 60 || seconds >= 60 {
             return None;
         }
-        let seconds =
-            i32::try_from(offset_minutes.checked_mul(60)?).ok()? * if sign == "-" { -1 } else { 1 };
-        FixedOffset::east_opt(seconds).map(Self::Fixed)
+        let offset_seconds = hours
+            .checked_mul(3600)?
+            .checked_add(minutes.checked_mul(60)?)?
+            .checked_add(seconds)?;
+        let maximum_seconds = if sign == "-" {
+            12 * 3600 + 59 * 60
+        } else {
+            14 * 3600
+        };
+        if offset_seconds > maximum_seconds {
+            return None;
+        }
+        let offset_seconds = i32::try_from(offset_seconds).ok()? * if sign == "-" { -1 } else { 1 };
+        FixedOffset::east_opt(offset_seconds).map(Self::Fixed)
     }
 }
 

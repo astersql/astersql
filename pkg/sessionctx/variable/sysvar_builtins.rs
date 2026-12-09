@@ -691,6 +691,25 @@ fn register_basic_clamped_vars() {
         u64::MAX,
     ));
     RegisterSysVar(bool_var("tidb_mview_enable", false, scope_both()));
+    RegisterSysVar(bool_var(
+        vardef::TiDBTrackAggregateMemoryUsage,
+        vardef::DefTiDBTrackAggregateMemoryUsage,
+        scope_both(),
+    ));
+    let mut parallel_hashagg_spill = bool_var(
+        vardef::TiDBEnableParallelHashaggSpill,
+        vardef::DefTiDBEnableParallelHashaggSpill,
+        scope_both(),
+    );
+    parallel_hashagg_spill.SetSession = Some(Arc::new(|vars, value| {
+        if !crate::TiDBOptOn(value) {
+            vars.StmtCtx.append_warning(error(
+                "tidb_enable_parallel_hashagg_spill will be removed in the future and hash aggregate spill will be enabled by default.",
+            ));
+        }
+        Ok(())
+    }));
+    RegisterSysVar(parallel_hashagg_spill);
     RegisterSysVar(int_var(
         vardef::DivPrecisionIncrement,
         vardef::DefDivPrecisionIncrement as i64,

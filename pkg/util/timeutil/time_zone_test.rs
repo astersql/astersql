@@ -162,6 +162,26 @@ fn test_zone_name() {
             "+00:00",
         ),
         (
+            "positive seconds",
+            Location::fixed("", 30).unwrap(),
+            "+00:00:30",
+        ),
+        (
+            "negative seconds",
+            Location::fixed("", -30).unwrap(),
+            "-00:00:30",
+        ),
+        (
+            "positive mixed offset",
+            Location::fixed("", 8 * 3600 + 30 * 60 + 45).unwrap(),
+            "+08:30:45",
+        ),
+        (
+            "negative mixed offset",
+            Location::fixed("", -(6 * 3600 + 15 * 60 + 45)).unwrap(),
+            "-06:15:45",
+        ),
+        (
             "named fixed zone",
             Location::fixed("UTC+8", 8 * 3600).unwrap(),
             "UTC+8",
@@ -169,7 +189,12 @@ fn test_zone_name() {
     ];
 
     for (name, location, expected) in cases {
-        assert_eq!(ZoneName(&location), expected, "{name}");
+        let formatted = ZoneName(&location);
+        assert_eq!(formatted, expected, "{name}");
+        if matches!(&location, Location::Fixed { name, .. } if name.is_empty()) {
+            let parsed = ParseTimeZone(&formatted).unwrap();
+            assert_eq!(Zone(&parsed).1, Zone(&location).1, "{name}");
+        }
     }
 }
 

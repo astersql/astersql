@@ -6,6 +6,8 @@
 
 ## 核心职责
 
+`RuntimeTimeZone::parse` 接受 IANA 名称、`SYSTEM` 与 MySQL 固定偏移 `+/-HH:MM[:SS]`；秒字段参与总偏移边界校验，保证物化视图定义时区的秒级偏移可以写入内部会话。
+
 - 定义会话拥有的可变状态：`SessionState` 汇集事务、临时表、MDL、预编译语句、计划缓存观测、告警、慢日志、统计增量、stale read、优化器开关及协议结果等状态；`ConcreteSessionInner` 汇集共享 `Domain`、`SessionVars`、内存 tracker、`SQLKiller`、会话 binding、连接身份和语句级 RU/CTE 状态。
 - 定义生产会话和协议边界：`ConcreteSession`、`ConcreteProtocolState`、`ConcretePreparedArgument`、`ConcreteResultField` 与 `ConcreteRecordSet` 为服务器适配层提供连接状态、参数字面量化、列元数据和逐行消费接口。
 - 建立并启动规范 `Domain`：`CanonicalSessionFactory` 从 TiKV store 初始化 Domain、跨 keyspace 工厂、server-info、DDL owner、TTL/MV 后台任务和外部 workload manager，再为连接创建相互隔离的会话。

@@ -96,7 +96,7 @@ RustCodeGraph 对 `acquire_with_cancellation` 确认其构造 `SystemSessionLeas
 - 池关闭、取消、context 向下转型失败、active transaction 缺失都会显式报错。仅 cleanup、RU 上报、部分 drop-table alert 清理等“尽力而为”路径有意忽略错误，源码中均能看到局部范围。
 - `ConcreteJobExecutionContext::query` 拒绝多语句和事务控制/DDL，防止 handler 绕过外层 job worker 的提交、回滚和重试协议。
 - 回填严格检查表/索引存在、schema state、物理表 key range、列 offset、唯一键冲突和 missing handle；iterator 在生成闭包结束后无条件 `Close`，生成错误再向上传播。
-- materialized-view 构建会保存并恢复 current database、SQL mode、timezone 和 hint vars；出错时尝试 rollback。系统表缺失、陈旧 refresh TSO、NULL/错误类型调度表达式都有专门错误分支。
+- materialized-view 构建会保存并恢复 current database、SQL mode、timezone 和 hint vars；SQL mode 名称稳定排序，无名时区保留秒级偏移，持久作业中的聚合内存跟踪与并行 hashagg spill 也随其他执行变量应用并恢复；出错时尝试 rollback。系统表缺失、陈旧 refresh TSO、NULL/错误类型调度表达式都有专门错误分支。
 - 多处 `Mutex::lock().unwrap()` 表示 poisoning 被视为不可恢复的内部错误；用户输入/存储错误通常转换为 `Result`。扩展共享状态时应沿用既有策略，避免把可预期外部失败变成 panic。
 
 ## 并发与资源生命周期
@@ -113,7 +113,7 @@ DDL notifier 借用同一系统会话池，通过租约保留内部 SQL 会话�
 
 ## 与 Go 版本的对应关系
 
-63ec01b244 的 SessionVars/initial_build 测试在既有 worker 应用执行变量后复用 Go 原始 TiFlash 观察点；传递实际内存、engine 和八项 TiFlash 设置。真实构建 SQL、事务与恢复路径保持原有执行，回调只用于测试观察，不替代建表或查询。
+63ec01b244 的 SessionVars/initial_build 测试在既有 worker 应用执行变量后复用 Go 原始 TiFlash 观察点；传递实际内存、engine、八项 TiFlash 设置及两项聚合执行开关。真实构建 SQL、事务与恢复路径保持原有执行，回调只用于测试观察，不替代建表或查询。
 
 - `pkg/session/syssession/pool.go` 的 `AdvancedSessionPool` 是底层池语义来源：空池即新建、容量只限制 idle cache、Put 时检查 avoid-reuse/pending transaction/reset、Close 后拒绝 Get。Rust `SystemSessionPool::new_with_validator` 固定容量 5，并复用已移植的 syssession crate 实现这些规则。
 - Go 使用 session context 和 `infosync.StoreInternalSession/DeleteInternalSession`；Rust 不直接写全局 infosync，而是把 stable ID 与 `transaction_mdl` 交给 `session_factory.rs` 的 coordinator callbacks。这是实现形态差异，但借用期间可见、归还/销毁后删除的生命周期一致。

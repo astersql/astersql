@@ -27,7 +27,7 @@
 - `infer_tz_name_from_file_name(path)`：从包含 `zoneinfo.default/` 或 `zoneinfo/` 的路径截取后缀，否则返回 `UnsupportedZoneInfoPath`。
 - `SystemLocation()`、`SetSystemTZ(name)`、`GetSystemTZ()`：系统时区的读取位置、一次性设置与名称读取 API。未正确设置时 `GetSystemTZ` 报错，而 `SystemLocation` 在加载失败时降级为 `Location::Local`。
 - 私有 `load_named_location(name)` 与公开 `LoadLocation(name)`：前者解析 `Local` 或 `chrono_tz::Tz`，后者处理特殊占位 `System` 并增加缓存。
-- `Zone(location)`、`ZoneName(location)`：取当前时刻的名称和偏移；`Local` 对外改名为 `System`，无名固定时区格式化为 `+/-HH:MM`。
+- `Zone(location)`、`ZoneName(location)`：取当前时刻的名称和偏移；`Local` 对外改名为 `System`，无名固定时区格式化为可往返解析的 `+/-HH:MM[:SS]`，仅在秒偏移非零时输出秒字段。
 - `ConstructTimeZone(name, offset)`：名称非空时名称优先且忽略 `offset`；空名时构造固定偏移。
 - `WithinDayTimePeriod(start, end, now)`：转换至 UTC 后只比较小时和分钟，普通区间与跨午夜区间都包含端点。
 - 私有 `parse_duration_seconds(value)` 与 `ParseTimeZone(value)`：解析 2 或 3 段持续时间，随后执行 MySQL 偏移上下界校验；负向最大 `-12:59`，正向最大 `+14:00`。
@@ -38,9 +38,9 @@
 
 `LoadLocation` 先把精确字符串 `System` 直接映射到 `Location::Local`，再在读锁下查缓存。未命中时调用 `load_named_location`：`Local` 也是专用分支，其他字符串由 `chrono_tz::Tz::from_str` 解析。成功后在写锁下写回克隆值；失败不进入缓存。
 
-`ParseTimeZone` 的优先级为：大小写不敏感的 `SYSTEM`；命名时区或 `Local`；带正负号的固定偏移；最终未知时区错误。固定偏移主体允许 `HH:MM` 或 `HH:MM:SS`，分钟和秒必须在 `0..60`，算术使用 checked 操作防止溢出。范围校验具有正负不对称的 MySQL 规则，成功后以空名称构造 `Location::Fixed`。
+`ParseTimeZone` 的优先级为：大小写不敏感的 `SYSTEM`；命名时区或 `Local`；带正负号的固定偏移；最终未知时区错误。固定偏移主体允许 `HH:MM` 或 `HH:MM:SS`，分钟和秒必须在 `0..60`，算术使用 checked 操作防止溢出。范围校验具有正负不对称的 MySQL 规则，成功后以空名称构造 `Location::Fixed`。`ZoneName` 对无名固定偏移执行逆向格式化，并在秒偏移非零时保留 `:SS`，保证解析往返不丢精度。
 
-调用 `ZoneName` 时先执行 `Zone`，后者在 `Utc::now()` 时刻计算实际偏移，并把 `Local` 显示名规范为 `System`。若名称非空则原样返回；只有空名称固定时区才根据偏移生成可被 `ParseTimeZone` 理解的 `+/-HH:MM` 字符串。
+调用 `ZoneName` 时先执行 `Zone`，后者在 `Utc::now()` 时刻计算实际偏移，并把 `Local` 显示名规范为 `System`。若名称非空则原样返回；只有空名称固定时区才根据偏移生成可被 `ParseTimeZone` 理解的 `+/-HH:MM[:SS]` 字符串。
 
 `WithinDayTimePeriod` 把三个输入都转换到 UTC，仅提取小时和分钟。若结束分钟不早于开始分钟，使用 `start <= now <= end`；否则把区间解释为跨午夜，使用 `now <= end || now >= start`。日期、秒和更细粒度都不参与结果。
 

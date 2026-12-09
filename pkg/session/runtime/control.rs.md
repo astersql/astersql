@@ -6,6 +6,8 @@ DML 与统计辅助：为特殊的 session KV 表执行 INSERT/UPDATE/DELETE，�
 
 ## 核心职责
 
+物化视图执行会话所需的 `tidb_track_aggregate_memory_usage` 与 `tidb_enable_parallel_hashagg_spill` 经过规范系统变量校验写入会话缓存，使刷新和 DDL 内部会话能够捕获调用方显式值，而不是回退到默认值。
+
 本文件把 `ConcreteSession` 的控制职责分成以下几组：
 
 - 事务生命周期：开始显式/隐式事务，提交或回滚，提交前只读与 schema 校验，冲突检测/受限 SQL 重试，保存点恢复，锁释放及提交后统计、TTL 和临时表收尾。关键符号为 `begin_transaction`、`ensure_implicit_transaction`、`finish_transaction_with_retry`、`create_savepoint`、`rollback_to_savepoint`。

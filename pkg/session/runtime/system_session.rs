@@ -1151,7 +1151,9 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
             let schema = job.schema_name.replace('`',"``");
             let name = table.Name.O.replace('`',"``");
             if !query(session,&format!("SELECT 1 FROM `{schema}`.`{name}` LIMIT 1"))?.is_empty() { return Err(sys_error("create materialized view: detected residual build rows on retry")); }
-            let mode=astersql_parser_mysql::r#const::Str2SQLMode.iter().filter(|(_,flag)| flag.0 != 0 && (reorg.SQLMode & flag.0 as u64) == flag.0 as u64).map(|(name,_)|*name).collect::<Vec<_>>().join(",");
+            let mut mode_names=astersql_parser_mysql::r#const::Str2SQLMode.iter().filter(|(_,flag)| flag.0 != 0 && (reorg.SQLMode & flag.0 as u64) == flag.0 as u64).map(|(name,_)|*name).collect::<Vec<_>>();
+            mode_names.sort_unstable();
+            let mode=mode_names.join(",");
             let old_db=session.state.borrow().current_database.clone();
             let old_mode=session.state.borrow().sql_mode.clone();
             let old_tz=session.time_zone.borrow().clone();
@@ -1160,7 +1162,11 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
                 session.state.borrow_mut().current_database=job.schema_name.clone();
                 session.state.borrow_mut().sql_mode=mode;
                 if let Some(location)=&reorg.Location {
-                    let zone=if location.name.is_empty() { format!("{}{:02}:{:02}",if location.offset<0{"-"}else{"+"},location.offset.abs()/3600,(location.offset.abs()%3600)/60) } else {location.name.clone()};
+                    let zone=if location.name.is_empty() {
+                        let offset=location.offset.abs();
+                        if offset%60==0 { format!("{}{:02}:{:02}",if location.offset<0{"-"}else{"+"},offset/3600,(offset%3600)/60) }
+                        else { format!("{}{:02}:{:02}:{:02}",if location.offset<0{"-"}else{"+"},offset/3600,(offset%3600)/60,offset%60) }
+                    } else {location.name.clone()};
                     *session.time_zone.borrow_mut()=super::session::RuntimeTimeZone::parse(&zone).ok_or_else(||sys_error("invalid build timezone"))?;
                 }
                 for (name,value) in &job.session_vars {
@@ -1176,7 +1182,7 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
                 // Preserve Go's initial-build observation boundary without
                 // requiring system-variable expressions in the build SELECT.
                 let applied_point = "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildTiFlashSessionVarsApplied";
-                let values = ["tidb_mem_quota_query", "tidb_isolation_read_engines", "tidb_max_tiflash_threads", "tidb_max_bytes_before_tiflash_external_join", "tidb_max_bytes_before_tiflash_external_group_by", "tidb_max_bytes_before_tiflash_external_sort", "tiflash_mem_quota_query_per_node", "tiflash_query_spill_ratio", "tiflash_fine_grained_shuffle_stream_count", "tiflash_fine_grained_shuffle_batch_size"].map(|name| session.session_vars.GetSystemVar(name).unwrap_or_default());
+                let values = ["tidb_mem_quota_query", "tidb_isolation_read_engines", "tidb_max_tiflash_threads", "tidb_max_bytes_before_tiflash_external_join", "tidb_max_bytes_before_tiflash_external_group_by", "tidb_max_bytes_before_tiflash_external_sort", "tiflash_mem_quota_query_per_node", "tiflash_query_spill_ratio", "tiflash_fine_grained_shuffle_stream_count", "tiflash_fine_grained_shuffle_batch_size", "tidb_track_aggregate_memory_usage", "tidb_enable_parallel_hashagg_spill"].map(|name| session.session_vars.GetSystemVar(name).unwrap_or_default());
                 astersql_testkit_testfailpoint::inject_value(applied_point, &serde_json::to_string(&values).map_err(sys_error)?);
                 // One SQL statement observes a real transaction snapshot. Keeping
                 // that transaction explicit exposes the same query start TSO even

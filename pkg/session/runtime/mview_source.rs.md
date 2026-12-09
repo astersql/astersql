@@ -18,7 +18,7 @@ canonical session 与 MV merge/apply sink 的真实数据源、事务 writer 桥
 
 63ec01b244：固定 MVCC 时间戳的数据源同时使用 Domain 既有的 `snapshot_info_schema(read_ts)`，使 MIN/MAX 回查在目标时刻可见的索引上规划，避免扫描目标快照时尚不存在的新索引；不另建历史 schema 子系统。
 
-构建拥有独立 SessionVars 的规划 context 时，通过既有可变 `SetSystemVar` 同步八个 TiFlash 设置的 native 字段和文本 getter；不只复制 hint 字符串。这样实际 source context 接收维护会话配置，原会话的恢复由协调器 guard 负责。
+构建拥有独立 SessionVars 的规划 context 时，通过既有可变 `SetSystemVar` 同步八个 TiFlash 设置以及聚合内存跟踪、并行 hashagg spill 的 native 字段和文本 getter；不只复制 hint 字符串。这样实际 source context 接收维护会话配置，原会话的恢复由协调器 guard 负责。
 
 `compile_mview_source_with_empty` 与既有 stats 编译共享同一实现；在 DoOptimize/resolve_indices 后、生成 typed executor 前调用 `FinalizeMViewDeltaMergeSource`。普通查询和 MIN/MAX 回查通过不传 merge 继续原路径，无空输入猜测；扫描仍绑定传入的真实 MVCC 时间戳。
 

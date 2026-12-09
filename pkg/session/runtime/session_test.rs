@@ -37,13 +37,22 @@ fn session_read_staleness_honors_mock_stale_read_tso() {
 fn fixed_time_zone_range_matches_go_parse_time_zone() {
     let (_, session) = CreateAnalyzeSession().expect("create canonical session");
 
-    for value in ["-12:59", "+14:00"] {
+    for value in ["-12:59", "+14:00", "+00:00:30", "-06:15:45"] {
         session
             .execute(&format!("SET time_zone = '{value}'"))
             .unwrap_or_else(|error| panic!("Go accepts boundary time zone {value}: {error}"));
     }
 
-    for value in ["-13:00", "-14:00", "+14:01", "--01:00", "+-01:00"] {
+    for value in [
+        "-13:00",
+        "-14:00",
+        "+14:01",
+        "+14:00:01",
+        "-12:59:01",
+        "+01:00:60",
+        "--01:00",
+        "+-01:00",
+    ] {
         let error = match session.execute(&format!("SET time_zone = '{value}'")) {
             Ok(_) => panic!("Go rejects fixed time zone {value}"),
             Err(error) => error,

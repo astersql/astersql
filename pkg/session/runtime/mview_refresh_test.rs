@@ -405,17 +405,23 @@ fn port_a87bf8db64_initialization_restores_definition_and_execution_vars() {
     );
     query(&caller, "SET tidb_mview_maintain_import_threads=3");
     query(&caller, "SET tidb_mview_maintain_import_disk_quota='2GiB'");
+    query(&caller, "SET tidb_track_aggregate_memory_usage=OFF");
+    query(&caller, "SET tidb_enable_parallel_hashagg_spill=OFF");
     let internal = ConcreteSession::new(caller.domain.clone());
     query(&internal, "SET sql_mode='STRICT_TRANS_TABLES'");
     query(&internal, "SET time_zone='+00:00'");
     query(&internal, "SET div_precision_increment=4");
-    let info = caller
+    let mut info = caller
         .domain
         .table_by_name("test", "mv_runtime")
         .unwrap()
         .MaterializedView
         .clone()
         .unwrap();
+    info.DefinitionTimeZone = astersql_meta_model::TimeZoneLocation {
+        offset: 30,
+        ..Default::default()
+    };
     let names = [
         "sql_mode",
         "time_zone",
@@ -447,11 +453,17 @@ fn port_a87bf8db64_initialization_restores_definition_and_execution_vars() {
             Some("9")
         );
         assert_eq!(internal.state.borrow().sql_mode, "");
+        assert_eq!(
+            internal.session_vars.GetSystemVar("time_zone").as_deref(),
+            Some("+00:00:30")
+        );
         for (name, expected) in [
             ("tidb_mem_quota_query", "4096"),
             ("tidb_isolation_read_engines", "tikv"),
             ("tidb_mview_maintain_import_threads", "3"),
             ("tidb_mview_maintain_import_disk_quota", "2GiB"),
+            ("tidb_track_aggregate_memory_usage", "OFF"),
+            ("tidb_enable_parallel_hashagg_spill", "OFF"),
         ] {
             assert_eq!(
                 internal.session_vars.GetSystemVar(name).as_deref(),

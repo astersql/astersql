@@ -1110,6 +1110,16 @@ fn port_63ec01b244_initial_build_applies_and_restores_execution_variables() {
             "tiflash_fine_grained_shuffle_batch_size",
             "4096",
         ),
+        (
+            "tidb_track_aggregate_memory_usage",
+            "tidb_track_aggregate_memory_usage",
+            "OFF",
+        ),
+        (
+            "tidb_enable_parallel_hashagg_spill",
+            "tidb_enable_parallel_hashagg_spill",
+            "OFF",
+        ),
     ];
     let mut lease = f.pool.acquire().unwrap();
     let before = settings

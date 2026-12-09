@@ -8521,6 +8521,8 @@ impl ConcreteSession {
                 | "tiflash_query_spill_ratio"
                 | "tiflash_fine_grained_shuffle_stream_count"
                 | "tiflash_fine_grained_shuffle_batch_size"
+                | astersql_sessionctx_vardef::TiDBTrackAggregateMemoryUsage
+                | astersql_sessionctx_vardef::TiDBEnableParallelHashaggSpill
                 | astersql_sessionctx_vardef::DivPrecisionIncrement
                 | astersql_sessionctx_vardef::CTEMaxRecursionDepth
                 | "tidb_dml_batch_size"

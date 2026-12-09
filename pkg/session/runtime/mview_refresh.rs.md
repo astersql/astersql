@@ -18,7 +18,7 @@
 
 语句结果同时清理旧 `last_dml_report`，避免 no-op 再次发布前一条 DML 的 affected rows。历史收尾在 Rust 中按固定微秒 wall-clock 起止时间计算精确六位小数，再写入同一 UPDATE，保持 Go TIMESTAMPDIFF 等式；不向通用 DML 表达式系统补建时间单位 AST 支持。`check_materialized_shadow_access` 由 dispatch 前置调用，复用真实表元数据，保护用户写入、DDL 与 JOIN 读访问；restricted 维护语句仍可操作自己的 shadow。
 
-维护会话保留 Go 的整组 execution settings 与单变量 apply 故障点：手动刷新直接报错；automatic 模式记录警告并跳过失败项，其他变量继续应用。RAII guard 同时恢复已成功应用的原值，测试覆盖六种组合。
+维护会话保留 Go 的整组 execution settings 与单变量 apply 故障点：手动刷新直接报错；automatic 模式记录警告并跳过失败项，其他变量继续应用。整组设置包含聚合内存跟踪与并行 hashagg spill，并且即使值与默认字段相同也经过系统变量写入以同步可编码缓存。RAII guard 同时恢复已成功应用的原值，测试覆盖六种组合。
 
 CREATE_SHADOW 的观察回调之后、DDL 提交之前再次检查真实 monitor 的取消状态，防止收到取消后仍创建再删除 shadow。锁释放仍实际执行 RELEASE_LOCK；原 Go count fault point 只覆盖结果检查以复现提交后的清理异常，不能把已经提交的刷新数据回滚或追加 failed 历史。
 
@@ -44,7 +44,7 @@ done 标记保证重复 Next 无副作用；history 与 maintenance 使用不同
 
 05fd982b2d 的 PROFILE 从真实 typed 算子的 Open/Next/Close 采样 actRows、循环次数与耗时，沿执行树共享 RuntimeStatsColl；行数来自返回 Chunk，既不使用计划估算也不使用树节点数。legacy INSERT/DELETE/IMPORT 仍执行原 SQL 路径，根写入阶段统计来自真实 Execute/RecordSet drain 的输出行数与耗时；没有执行 typed 子树的静态源行不冒充已采样。无算子内存/磁盘 tracker 时保留 N/A，不伪造计数。
 
-捕获 panic 后执行清理；成功 cutover 在 observer end 前解除 shadow 清理责任。历史 finalize 重试一次；锁只在实际获取后释放。初始化 guard 恢复真实 SQLMode/timezone/precision 与维护参数；失败历史保留取消请求者，rollback/cleanup 错误附加原失败。15 项真实 runtime 回归覆盖成功、失败和恢复路径。
+捕获 panic 后执行清理；成功 cutover 在 observer end 前解除 shadow 清理责任。历史 finalize 重试一次；锁只在实际获取后释放。初始化 guard 恢复真实 SQLMode/timezone/precision 与维护参数；SQL mode 名称稳定排序，无名固定时区保留非零秒偏移；失败历史保留取消请求者，rollback/cleanup 错误附加原失败。15 项真实 runtime 回归覆盖成功、失败和恢复路径。
 
 ## 并发与资源生命周期
 

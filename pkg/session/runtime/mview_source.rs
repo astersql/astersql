@@ -303,6 +303,8 @@ impl ConcreteSession {
             "tiflash_query_spill_ratio",
             "tiflash_fine_grained_shuffle_stream_count",
             "tiflash_fine_grained_shuffle_batch_size",
+            "tidb_track_aggregate_memory_usage",
+            "tidb_enable_parallel_hashagg_spill",
         ] {
             if let Some(value) = self.session_vars.GetSystemVar(name) {
                 variables

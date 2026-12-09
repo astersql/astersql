@@ -1355,21 +1355,33 @@ pub(super) fn initialize_session(
             })?;
         guard.original.push((name, original));
     }
-    let mode = astersql_parser_mysql::r#const::Str2SQLMode
+    let mut mode_names = astersql_parser_mysql::r#const::Str2SQLMode
         .iter()
         .filter(|(_, flag)| flag.0 != 0 && (info.DefinitionSQLMode.0 & flag.0) == flag.0)
         .map(|(name, _)| *name)
-        .collect::<Vec<_>>()
-        .join(",");
+        .collect::<Vec<_>>();
+    mode_names.sort_unstable();
+    let mode = mode_names.join(",");
     sql(session, &format!("SET sql_mode={}", quoted(&mode)))?;
     let zone = if info.DefinitionTimeZone.name.is_empty() {
         let offset = info.DefinitionTimeZone.offset;
-        format!(
-            "{}{:02}:{:02}",
-            if offset < 0 { "-" } else { "+" },
-            offset.abs() / 3600,
-            (offset.abs() % 3600) / 60
-        )
+        let absolute = offset.abs();
+        if absolute % 60 == 0 {
+            format!(
+                "{}{:02}:{:02}",
+                if offset < 0 { "-" } else { "+" },
+                absolute / 3600,
+                (absolute % 3600) / 60
+            )
+        } else {
+            format!(
+                "{}{:02}:{:02}:{:02}",
+                if offset < 0 { "-" } else { "+" },
+                absolute / 3600,
+                (absolute % 3600) / 60,
+                absolute % 60
+            )
+        }
     } else {
         info.DefinitionTimeZone.name.clone()
     };
@@ -1439,6 +1451,14 @@ pub(super) fn initialize_session(
         (
             "tiflash_fine_grained_shuffle_batch_size",
             "tiflash_fine_grained_shuffle_batch_size",
+        ),
+        (
+            "tidb_track_aggregate_memory_usage",
+            "tidb_track_aggregate_memory_usage",
+        ),
+        (
+            "tidb_enable_parallel_hashagg_spill",
+            "tidb_enable_parallel_hashagg_spill",
         ),
     ] {
         if let Some(value) = caller.session_vars.GetSystemVar(source) {

@@ -267,8 +267,8 @@ pub fn Zone(location: &Location) -> (String, i64) {
     (name, i64::from(location.offset_at_utc(Utc::now())))
 }
 
-/// Returns a timezone name, formatting unnamed fixed offsets as `+/-HH:MM`.
-/// 返回可读时区名；无名固定偏移格式化为 `+/-HH:MM`。
+/// Returns a timezone name, formatting unnamed fixed offsets as `+/-HH:MM[:SS]`.
+/// 返回可读时区名；无名固定偏移格式化为 `+/-HH:MM[:SS]`。
 pub fn ZoneName(location: &Location) -> String {
     let (name, offset) = Zone(location);
     if !name.is_empty() {
@@ -277,7 +277,14 @@ pub fn ZoneName(location: &Location) -> String {
 
     let sign = if offset < 0 { '-' } else { '+' };
     let absolute = offset.abs();
-    format!("{sign}{:02}:{:02}", absolute / 3600, absolute % 3600 / 60)
+    let hours = absolute / 3600;
+    let minutes = absolute % 3600 / 60;
+    let seconds = absolute % 60;
+    if seconds == 0 {
+        format!("{sign}{hours:02}:{minutes:02}")
+    } else {
+        format!("{sign}{hours:02}:{minutes:02}:{seconds:02}")
+    }
 }
 
 /// Constructs a named timezone, or an unnamed fixed timezone when name is empty.
