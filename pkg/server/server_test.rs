@@ -334,6 +334,47 @@ fn connection_limit_registration_and_shutdown_are_consistent() {
     assert!(server.register_connection(first).is_err());
 }
 
+#[allow(non_snake_case)]
+#[test]
+fn TestGetConAttrs() {
+    let server = Server::new_test(ServerConfig::default(), Arc::new(Driver));
+    let connection = Arc::new(Connection {
+        id: 41,
+        internal: false,
+        closed: AtomicBool::new(false),
+        query_killed: AtomicBool::new(false),
+    });
+    let session_connection_id = connection
+        .process_info()
+        .expect("test connection has process info")
+        .connection_id;
+    assert_ne!(
+        session_connection_id, 1,
+        "the test must not rely on the first process-wide connection ID"
+    );
+    server.register_connection(connection).unwrap();
+
+    let attrs = server.connection_attributes("alice");
+    assert_eq!(attrs[&session_connection_id]["program"], "mysql");
+
+    let alice = astersql_session_sessmgr::auth::UserIdentity {
+        username: "alice".into(),
+        hostname: "127.0.0.1".into(),
+        ..Default::default()
+    };
+    let attrs = astersql_session_sessmgr::Manager::GetConAttrs(server.as_ref(), &alice);
+    assert_eq!(attrs[&session_connection_id]["program"], "mysql");
+    assert!(attrs.contains_key(&session_connection_id));
+
+    let bob = astersql_session_sessmgr::auth::UserIdentity {
+        username: "bob".into(),
+        hostname: "127.0.0.1".into(),
+        ..Default::default()
+    };
+    let attrs = astersql_session_sessmgr::Manager::GetConAttrs(server.as_ref(), &bob);
+    assert!(!attrs.contains_key(&session_connection_id));
+}
+
 #[test]
 fn performance_schema_connection_totals_exclude_internal_sessions() {
     let server = Server::new_test(ServerConfig::default(), Arc::new(Driver));
