@@ -93,6 +93,87 @@ fn port_59bfe3daab_compare_summary_output_and_watermark() {
     );
 }
 
+#[test]
+fn test_validate_statement_read_only_in_staleness_commit_71c0fd6() {
+    for (name, transaction_statements) in [("start_transaction", false), ("set_transaction", true)]
+    {
+        let (f, session) = fixture();
+        let snapshot = f
+            .domain
+            .storage()
+            .with_storage(|store| store.CurrentVersion("global"))
+            .unwrap()
+            .Ver;
+        let compare_sql =
+            format!("COMPARE MATERIALIZED VIEW test.mv_runtime AS OF TIMESTAMP {snapshot}");
+        let output_sql = format!("{compare_sql} OUTPUT INTO TABLE test.compare_stale_output");
+        let observer = ConcreteSession::new(f.domain.clone());
+        query(&observer, "USE test");
+        query(&observer, "INSERT INTO src_runtime VALUES (4,3,40)");
+
+        if transaction_statements {
+            query(
+                &session,
+                &format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP {snapshot}"),
+            );
+            query(&session, "BEGIN");
+        } else {
+            query(
+                &session,
+                &format!("START TRANSACTION READ ONLY AS OF TIMESTAMP {snapshot}"),
+            );
+        }
+
+        assert_eq!(
+            query(&session, "SELECT COUNT(*) FROM src_runtime"),
+            vec![vec!["3"]],
+            "{name} must retain the historical snapshot"
+        );
+        assert_eq!(query(&session, &compare_sql).len(), 1);
+        let before = session.StaleReadStateForTest();
+        assert!(before.transaction_active, "{name}");
+        assert!(before.is_staleness, "{name}");
+        assert_ne!(before.start_ts, 0, "{name}");
+
+        let error = match session.execute(&output_sql) {
+            Ok(_) => panic!("{name} must reject COMPARE OUTPUT"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(
+            error, "only support read-only statement during read-only staleness transactions",
+            "{name}"
+        );
+        let after = session.StaleReadStateForTest();
+        assert!(after.transaction_active, "{name}");
+        assert!(after.is_staleness, "{name}");
+        assert_eq!(after.start_ts, before.start_ts, "{name}");
+        assert_eq!(after.txn_read_ts, before.txn_read_ts, "{name}");
+        assert!(
+            f.domain
+                .table_by_name("test", "compare_stale_output")
+                .is_err(),
+            "{name} must not create the output table"
+        );
+        assert_eq!(
+            query(&session, "SELECT COUNT(*) FROM src_runtime"),
+            vec![vec!["3"]],
+            "{name} must keep using the original snapshot after rejection"
+        );
+        assert_eq!(
+            query(&observer, "SELECT COUNT(*) FROM src_runtime"),
+            vec![vec!["4"]],
+            "{name} observer must see the post-snapshot write"
+        );
+
+        query(&session, "ROLLBACK");
+        assert_eq!(
+            query(&session, "SELECT COUNT(*) FROM src_runtime"),
+            vec![vec!["4"]],
+            "{name} must return to current reads after rollback"
+        );
+    }
+}
+
 fn compare_now(session: &ConcreteSession, suffix: &str) -> Vec<Vec<String>> {
     // Timestamp expressions have no TSO logical component, as in the Go test.
     std::thread::park_timeout(Duration::from_millis(20));

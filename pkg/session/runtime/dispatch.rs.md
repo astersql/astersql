@@ -41,6 +41,8 @@
 
 05fd982b2d：PURGE 的内部调用标志从当前会话 in_restricted_sql 读取（先复制再调用，避免跨执行持有 RefCell 借用），自动 NEXT 调度/日志通过真实 SQL 生效。RefreshMaterializedViewStmt 在已有 purge/cancel 邻近分支调用 execute_refresh_sql，返回普通刷新无结果集或 DRY RUN/PROFILE 单列结果集。预处理语句执行重入该分支，复用同一事务拒绝规则；PostgreSQL 方言由刷新入口拒绝，不改共享协议/类型逻辑。
 
+71c0fd6f3fe：统一前置校验在活动或待用的陈旧只读事务中检查 `CompareMaterializedViewStmt.OutputTable`。无输出的比较仍可读取历史快照；带 `OUTPUT INTO TABLE` 的形式在权限、快照解析和内部输出会话创建前返回与 Go 一致的只读事务错误，因此不会创建输出表，也不会提交、回滚或替换原事务快照。
+
 `ShutdownStmt` 在既有 SEM 检查之后走最小直接分发：除 skip-grant-table 和无登录身份的内部会话外，用现有权限缓存及 active roles 检查 `ShutdownPriv`；失败返回1227，成功调用 `astersql_executor::simple::scheduleProcessShutdown(1s)` 并立即返回无结果集。消费者发送真实 SIGTERM，最终走 cmd 的 canonical server 清理；不接管其他 generic SimpleBackend 能力，不改变 PostgreSQL 解析、事务或协议分支。
 
 诊断模式在每条已解析 AST 进入语句循环后首先检查：仅非 restricted SQL 调用 `diagnostic_sql::is_diagnostic_sql_allowed`，传入当前库和 InfoSchema 的 view 判定；拒绝时立即返回只读模式错误。该检查早于 scalar-subquery registry 清理、过期事务处理、告警重置、tracker 与语句 guard 建立，因此拒绝分支没有进入后续正常语句收尾链。
@@ -103,6 +105,7 @@ RustCodeGraph 的文件节点报告 `dispatch.rs` 被 11 个文件使用，并�
 
 - SEM 下 restricted SQL 要求 `RESTRICTED_SQL_ADMIN`；NextGen 下特定系统库/表 DDL被拒绝。
 - stale transaction 和 pending snapshot 都禁止写入与 locking SELECT；EXPLAIN/EXPLAIN ANALYZE 对 DML 也有对应限制。
+- stale transaction 和 pending snapshot 对 `COMPARE MATERIALIZED VIEW` 保留无输出的只读形式，但拒绝带 `OUTPUT INTO TABLE` 的写入形式；拒绝不消费待用时间戳，也不改变活动事务的 start/read TSO。
 - `BATCH` AST 通过 `nontransactional::check_pending_txn_read_ts` 校验待用的一次性读时间戳。拒绝时保留时间戳供后续查询使用，完整批作业执行仍需接入 `HandleNonTransactionalDML`。
 - 非临时表 DDL、资源组 DDL及用户/权限变更遵循相应隐式提交边界；本地临时表创建被排除在普通 DDL 隐式提交之外。
 - `EXPLAIN FORMAT=RU` 必须和 ANALYZE 一起使用；非 ANALYZE EXPLAIN 的受支持子句有显式类型限制。

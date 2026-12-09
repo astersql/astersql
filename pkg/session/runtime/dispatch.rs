@@ -1778,6 +1778,19 @@ impl ConcreteSession {
             )
             .map_err(|error| SessionError::new(error.message))?;
         }
+        let reject_stale_compare_output = {
+            let state = self.state.borrow();
+            (state.transaction_stale_read_ts.is_some() || state.pending_stale_read_ts.is_some())
+                && statement
+                    .as_any()
+                    .downcast_ref::<ast::CompareMaterializedViewStmt>()
+                    .is_some_and(|compare| compare.OutputTable.is_some())
+        };
+        if reject_stale_compare_output {
+            return Err(SessionError::new(
+                "only support read-only statement during read-only staleness transactions",
+            ));
+        }
         if let Some(sql) = statement_sql {
             self.refresh_session_stale_read_ts(sql)?;
             self.record_replica_read_request(statement, sql);
