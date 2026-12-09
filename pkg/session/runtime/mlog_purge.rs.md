@@ -26,6 +26,7 @@
 - `purge_sql_string`、`purge_history_time`、`purge_history_duration`：分别处理动态 SQL 字符串、UTC 微秒时间和秒.微秒耗时格式。
 - `resolve_mlog_database`：显式 schema 为空时使用当前库；两者都为空则返回 `No database selected`。
 - `finalize_purge_history`：历史终态更新失败时原样重试一次，两次失败才返回合并错误。
+- `recovered_mlog_purge_error`：把 purge 主闭包的 panic payload 转回 `SessionError`。payload 本来就是 `SessionError` 时原对象返回；字符串或未知 payload 才包装为 panic 错误文本。
 - `derive_mlog_next_purge_seconds`：把 MLog 元数据中的 `PurgeNext` 包装成 `select <expr>` 解析，并按保存的 SQL mode 调用 `mview_ddl::mlog_schedule_unix_seconds_with_mode` 求下一 UTC 秒；空表达式返回 `None`。
 - `ConcreteSession::check_mlog_operate_privilege`：对已登录用户校验目标日志表上的 `OPERATE VIEW`；没有登录身份的内部会话直接通过。
 - `ConcreteSession::execute_purge_materialized_view_log`：手工与自动清理共用的核心编排器，`automatic` 决定历史 method 和是否重算下一调度时间。
@@ -46,7 +47,7 @@
 7. 若统计成功，`mlog_purge_row_id_ranges` 生成扫描范围，`MLogPurgeThrottlePlan::new` 根据下次调度（自动任务重新计算，手工任务使用锁定的时间）、最低速率和预算比例建立计划；到期或无有效计划时不节流。
 8. 每个范围从空 cursor 开始循环。每轮先检查取消并刷新心跳，再开启独立 KV 事务，调用 `purge_mlog_snapshot_batch_from`，提交后累计 `purged` 并通过 `Domain::record_stats_mutation` 扣减行数、增加 modify count。
 9. 需要节流时按最多 200ms 的小段睡眠，每段后重新检查取消；范围耗尽后进入下一范围。全部完成后在 maintenance 事务更新 `LAST_PURGED_TSO`；自动任务同时计算并更新下一执行秒，最后提交。
-10. 任一步失败都尝试回滚 maintenance 事务。若 running 历史已建立，将其终结为 failed；若失败发生更早但已取得 job ID，则插入 failed 历史。成功提交后将 running 历史终结为 success；此终结两次都失败仅向原会话追加 warning，因为数据和 checkpoint 已提交。
+10. purge 主闭包由 `catch_unwind` 包住；普通错误与 panic 恢复后的 `SessionError` 进入同一失败收尾。任一步失败都尝试回滚 maintenance 事务。若 running 历史已建立，将其终结为 failed；若失败发生更早则分配 fallback job ID 并插入 failed 历史。成功提交后将 running 历史终结为 success；此终结两次都失败仅向原会话追加 warning，因为数据和 checkpoint 已提交。
 
 底层批处理 `purge_mlog_snapshot_batch_from` 先验证 `batch_size > 0`；`safe_purge_tso == 0` 直接视为耗尽。它把可选整数 handle 区间编码为 KV 边界，从 cursor 的下一 key 继续，读取每条记录的 MVCC `CommitTs`，收集至多 batch size 个满足栅栏的 key，关闭 iterator 后再调用事务 `Delete`。cursor 使用“最后检查过的 key”而非“最后删除的 key”，因此不会在不合格记录上反复扫描。
 
@@ -85,6 +86,7 @@ crate 依赖由 `pkg/session/Cargo.toml` 明确声明：KV/表 key 来自 `aster
 - 记录若没有可用 `CommitTs`（值为 0）会报错，而不是假定其可删除。所有删除必须同时满足上、下 TSO 栅栏。
 - 统计扫描的 30 秒超时及其他统计错误属于 best effort：只禁用自适应计划，不影响正确的无节流删除。相反，真实批删除、统计 mutation 记录、checkpoint 或 maintenance commit 失败属于任务失败。
 - 历史终结最多尝试两次。失败任务若连 failed 历史也无法落盘，会返回该终结错误；成功数据提交后的 success 历史失败只产生 warning，避免把已经提交的 purge 伪装成可回滚失败。
+- purge 设置阶段发生 panic 时也会进入 failed-history 路径；若 payload 是 `SessionError`，不会添加 `panic:` 前缀或丢失其 source。字符串及未知 payload 会转换成可记录的 `SessionError`。
 - 动态 SQL中的 schema、表名、错误和请求者通过 `purge_sql_string` 转义；数字来自已解析整数。当前 helper 是手工构造 SQL，扩展字段时必须继续区分字符串和数字，不能直接插入未经转义文本。
 - `run_mlog_purge_tick` 对无效 ID 字符串返回错误，对元数据已消失的到期项静默跳过；一个任务错误会阻止本次 tick 继续处理后续行。
 
@@ -105,7 +107,8 @@ crate 依赖由 `pkg/session/Cargo.toml` 明确声明：KV/表 key 来自 `aster
 a87bf8db64 的时间工具提取通过 purge_history_duration 调用 executor::mview_task::format_duration_seconds，保留整数微秒六位小数并复用 Go Duration 上限，避免浮点时间误差。
 
 - Go `PurgeMaterializedViewLogExec.executePurgeMaterializedViewLog` 对应 Rust `ConcreteSession::execute_purge_materialized_view_log`；两者都校验权限、使用 purge-info NOWAIT 锁、以 StartTS 建 job ID、计算依赖视图最小 TSO、使用历史 cutoff、防 checkpoint 倒退、分批删除并写 success/failed 历史。
-- Go 通过 TiFlash/SQL 统计和带 `_tidb_commit_ts`、`_tidb_rowid` 条件的 DELETE 执行；Rust 直接在 KV snapshot 上读取 commit ts 并删除编码 row key。因此 Rust 保留相同 fence 与范围意图，但执行层、计划选择和错误形态并不逐行等同。
+- Go 通过 TiFlash/SQL 统计和带 `_tidb_commit_ts`、`_tidb_rowid` 条件的 DELETE 执行；Rust 直接在 KV snapshot 上读取 commit ts 并删除编码 row key。因此 Rust 不读取、应用或恢复 `tidb_max_tiflash_threads` / `tidb_mlog_purge_delete_tiflash_threads`，1a51a486316 的“COUNT 使用原 TiFlash 并发、仅 DELETE 使用 purge 并发”在该后端没有线程切换动作；回归验证 caller 变量保持不变。Rust 保留相同 fence 与范围意图，但执行层、计划选择和错误形态并不逐行等同。
+- 1a51a486316 把 Go recover 从格式化 `%v` 改为保留 error；Rust 对应地保留 panic 中的 `SessionError`，并确保早期 panic 仍写 failed 历史。
 - Go 用 `startMVTaskMonitor` 独立监测取消/心跳，并能利用 context 取消睡眠/执行；Rust 在清理循环和分段睡眠中同步轮询历史表。Rust 当前没有 Go 的 maintenance session memory quota、isolation read engine、TiFlash thread 配置应用/恢复，也没有相同 failpoint 集合。
 - Go 在成功后设置 affected rows 和 SQL message；当前 Rust 编排器只维护本地 `purged`、统计元数据与历史，没有在此文件写回语句 affected rows/message。扩展或兼容性评估不得假定这些用户可见细节已完全对齐。
 - Go 的 checkpoint UPDATE 带单调条件，Rust 依靠持有 purge-info 行锁及 cutoff fence 后直接赋值；在现有锁生命周期内目标相同，但若未来缩短锁范围，必须重新加入存储层单调保护。

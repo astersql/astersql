@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::persistent_mview_out_of_place_cutover::{
-    replace_materialized_view_id, rewrite_materialized_view_base,
+    replace_materialized_view_id, rewrite_materialized_view_base, validate_cutover_args,
+    validate_old_materialized_view, validate_shadow_table,
 };
 
 #[test]
@@ -78,4 +79,80 @@ fn normal_dispatch_accepts_cutover_action() {
     assert!(crate::persistent_actions::handler_available(
         astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW_SHADOW
     ));
+}
+
+#[test]
+fn test_on_refresh_materialized_view_complete_out_of_place_cutover_commit_1a51a48() {
+    use astersql_meta_model::{
+        MaterializedViewInfo, MaterializedViewShadowInfo, SchemaState, TableInfo,
+        group_3::{Job, JobState},
+    };
+
+    fn make_job() -> Job {
+        Job {
+            table_id: 10,
+            ..Default::default()
+        }
+    }
+
+    for (old_id, shadow_id, build_tso, message) in [
+        (9, 11, 1, "mismatched old materialized view id"),
+        (10, 10, 1, "shadow table id equals old materialized view id"),
+        (10, 11, 0, "invalid build read tso"),
+    ] {
+        let mut job = make_job();
+        let error = validate_cutover_args(&mut job, old_id, shadow_id, build_tso).unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert_eq!(job.state, JobState::Cancelled);
+    }
+
+    let mut job = make_job();
+    let old = TableInfo {
+        Revision: 7,
+        MaterializedView: Some(MaterializedViewInfo {
+            BaseTableIDs: vec![1],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let error = validate_old_materialized_view(&mut job, &old, Some(6)).unwrap_err();
+    assert!(
+        error.contains("expected 6 but got 7"),
+        "revision error must keep both values: {error}"
+    );
+    assert!(!error.contains("%!(EXTRA"), "{error}");
+
+    let mut job = make_job();
+    let wrong_count = TableInfo {
+        MaterializedView: Some(MaterializedViewInfo {
+            BaseTableIDs: vec![1, 2],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(
+        validate_old_materialized_view(&mut job, &wrong_count, None)
+            .unwrap_err()
+            .contains("got 2")
+    );
+
+    let mut job = make_job();
+    let missing_shadow = TableInfo::default();
+    assert!(
+        validate_shadow_table(&mut job, &missing_shadow, 10)
+            .unwrap_err()
+            .contains("missing shadow metadata")
+    );
+
+    let mut job = make_job();
+    let non_public_shadow = TableInfo {
+        MaterializedViewShadow: Some(MaterializedViewShadowInfo { SourceMViewID: 10 }),
+        State: SchemaState::WriteOnly,
+        ..Default::default()
+    };
+    assert!(
+        validate_shadow_table(&mut job, &non_public_shadow, 10)
+            .unwrap_err()
+            .contains("not in public, but write only")
+    );
 }

@@ -457,6 +457,103 @@ fn go_merge_49_sql_purge_records_failure_before_delete() {
 }
 
 #[test]
+#[allow(non_snake_case)]
+fn TestPurgeMaterializedViewLogEarlyFailureWritesHist() {
+    let session = canonical_mlog_session();
+    session
+        .execute("create table t_purge_early_fail_1a51a48 (a int)")
+        .unwrap();
+    session
+        .execute("create materialized view log on t_purge_early_fail_1a51a48 (a)")
+        .unwrap();
+    session
+        .execute("insert into t_purge_early_fail_1a51a48 values (1), (2), (3)")
+        .unwrap();
+
+    let expected = SessionError::new("query interrupted during MLog purge setup");
+    let panicked = expected.clone();
+    let purge_thread = std::thread::current().id();
+    let _guard = astersql_testkit_testfailpoint::enable_call(
+        "github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnPurgeSession",
+        move || {
+            if std::thread::current().id() == purge_thread {
+                std::panic::panic_any(panicked.clone());
+            }
+        },
+    );
+    let error = match session.execute("purge materialized view log on t_purge_early_fail_1a51a48") {
+        Ok(_) => panic!("panic-injected MLog purge must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(error, expected);
+    assert_eq!(
+        error.to_string(),
+        "query interrupted during MLog purge setup"
+    );
+
+    let mut count = session
+        .execute("select count(*) from `$mlog$t_purge_early_fail_1a51a48`")
+        .unwrap()
+        .remove(0);
+    assert_eq!(count.Next().unwrap().unwrap(), vec!["3".to_owned()]);
+    let mut history = session
+        .execute("select PURGE_STATUS, PURGE_ROWS, PURGE_FAILED_REASON from mysql.tidb_mlog_purge_hist order by PURGE_JOB_ID desc limit 1")
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        history.Next().unwrap().unwrap(),
+        vec![
+            "failed".to_owned(),
+            "0".to_owned(),
+            "query interrupted during MLog purge setup".to_owned(),
+        ]
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPurgeMaterializedViewLogTiFlashThreads() {
+    for (suffix, insert) in [("manual", true), ("empty", false)] {
+        let session = canonical_mlog_session();
+        let table = format!("t_purge_tiflash_threads_{suffix}_1a51a48");
+        session
+            .execute(&format!("create table {table} (a int)"))
+            .unwrap();
+        session
+            .execute(&format!("create materialized view log on {table} (a)"))
+            .unwrap();
+        if insert {
+            session
+                .execute(&format!("insert into {table} values (1), (2), (3)"))
+                .unwrap();
+        }
+        session.execute("set @@tidb_max_tiflash_threads=9").unwrap();
+        session
+            .execute("set @@tidb_mlog_purge_delete_tiflash_threads=2")
+            .unwrap();
+        session
+            .execute(&format!("purge materialized view log on {table}"))
+            .unwrap();
+
+        // Rust counts and deletes directly at the KV MVCC fence. It never
+        // applies the delete-only TiFlash setting to the count or caller.
+        let mut threads = session
+            .execute("select @@tidb_max_tiflash_threads, @@tidb_mlog_purge_delete_tiflash_threads")
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            threads.Next().unwrap().unwrap(),
+            vec!["9".to_owned(), "2".to_owned()]
+        );
+        let mut count = session
+            .execute(&format!("select count(*) from `$mlog${table}`"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(count.Next().unwrap().unwrap(), vec!["0".to_owned()]);
+    }
+}
+
+#[test]
 fn go_merge_49_scheduled_mlog_purge_uses_auto_history() {
     let session = canonical_mlog_session();
     session.execute("create table t_mlog_auto (a int)").unwrap();

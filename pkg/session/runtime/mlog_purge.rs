@@ -374,6 +374,24 @@ fn finalize_purge_history(session: &ConcreteSession, sql: &str) -> SessionResult
     Ok(())
 }
 
+fn recovered_mlog_purge_error(payload: Box<dyn std::any::Any + Send>) -> SessionError {
+    let payload = match payload.downcast::<SessionError>() {
+        Ok(error) => return *error,
+        Err(payload) => payload,
+    };
+    let payload = match payload.downcast::<String>() {
+        Ok(message) => {
+            return SessionError::new(format!("purge materialized view log: panic: {message}"));
+        }
+        Err(payload) => payload,
+    };
+    let message = payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or("unknown panic payload");
+    SessionError::new(format!("purge materialized view log: panic: {message}"))
+}
+
 fn derive_mlog_next_purge_seconds(
     log: &astersql_meta_model::TableInfo,
     database: &str,
@@ -510,7 +528,10 @@ impl ConcreteSession {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_MLOG_PURGE_BATCH_SIZE);
-        let operation = (|| -> SessionResult<()> {
+        let operation = || -> SessionResult<()> {
+            astersql_testkit_testfailpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnPurgeSession",
+            );
             maintenance.execute("begin pessimistic")?;
             let row = purge_sql_row(
                 &maintenance,
@@ -748,7 +769,9 @@ impl ConcreteSession {
             }
             maintenance.execute("commit")?;
             Ok(())
-        })();
+        };
+        let operation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+            .unwrap_or_else(|payload| Err(recovered_mlog_purge_error(payload)));
         if let Err(error) = operation {
             let _ = maintenance.execute("rollback");
             let reason = purge_sql_string(&error.to_string());

@@ -377,6 +377,7 @@ pub enum Statement {
         definition: crate::MViewDefinition,
         options: crate::MViewBuildOptions,
         target_refresh_read_ts: u64,
+        transaction_start_ts: u64,
     },
     Simple(String),
 }
@@ -818,19 +819,28 @@ impl PlanBuilder {
                 definition,
                 options,
                 target_refresh_read_ts,
-            } => match crate::BuildRefreshMaterializedViewImplement(
-                *mode,
-                definition,
-                *options,
-                *target_refresh_read_ts,
-            )
-            .map_err(BuilderError)?
-            {
-                crate::RefreshImplementPlan::Fast(plan) => Ok(BuiltPlan::MViewDeltaMerge(plan)),
-                crate::RefreshImplementPlan::CompleteDeltaApply(plan) => {
-                    Ok(BuiltPlan::MViewCompleteDeltaApply(plan))
+                transaction_start_ts,
+            } => {
+                if *transaction_start_ts == 0 {
+                    return Err(BuilderError(
+                        "RefreshMaterializedViewImplementStmt: invalid transaction start tso"
+                            .to_owned(),
+                    ));
                 }
-            },
+                match crate::BuildRefreshMaterializedViewImplement(
+                    *mode,
+                    definition,
+                    *options,
+                    *target_refresh_read_ts,
+                )
+                .map_err(BuilderError)?
+                {
+                    crate::RefreshImplementPlan::Fast(plan) => Ok(BuiltPlan::MViewDeltaMerge(plan)),
+                    crate::RefreshImplementPlan::CompleteDeltaApply(plan) => {
+                        Ok(BuiltPlan::MViewCompleteDeltaApply(plan))
+                    }
+                }
+            }
             Statement::Simple(name) => self.buildSimple(name),
         }
     }

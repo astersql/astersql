@@ -556,6 +556,22 @@ pub enum RefreshImplementPlan {
     CompleteDeltaApply(MViewCompleteDeltaApply),
 }
 
+pub(crate) fn validate_full_update_lookup_metadata(
+    output_column_count: usize,
+    mv_offsets: &[usize],
+) -> Result<(), String> {
+    if output_column_count == 0 {
+        return Err("mview full-update lookup template: invalid output column count".to_owned());
+    }
+    if mv_offsets.len() != output_column_count {
+        return Err(format!(
+            "mview full-update lookup template: invalid mv-offset mapping length: got {}, expected {output_column_count}",
+            mv_offsets.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Wire the pure mview build metadata into the two executor-facing physical plans.
 pub fn BuildRefreshMaterializedViewImplement(
     mode: RefreshImplementMode,
@@ -585,6 +601,12 @@ pub fn BuildRefreshMaterializedViewImplement(
                 .any(|info| matches!(info.kind, MViewAggKind::Min | MViewAggKind::Max));
             if has_min_max && result.full_update_supporting_indexes.is_empty() {
                 return Err("refresh materialized view fast with MIN/MAX requires base table index whose leading columns cover all GROUP BY columns".to_owned());
+            }
+            if has_min_max {
+                validate_full_update_lookup_metadata(
+                    result.full_update_lookup_column_count,
+                    &result.full_update_lookup_mv_offsets,
+                )?;
             }
             let full_update_inner_source = has_min_max.then(|| {
                 PlanNode::New(

@@ -483,6 +483,35 @@ fn test_planbuilder_dispatches_mview_refresh() {
 }
 
 #[test]
+fn test_build_refresh_materialized_view_implement_commit_1a51a48() {
+    let statement = |transaction_start_ts| Statement::RefreshMaterializedViewImplement {
+        mode: RefreshImplementMode::Fast,
+        definition: base_definition(),
+        options: MViewBuildOptions::default(),
+        target_refresh_read_ts: 0,
+        transaction_start_ts,
+    };
+    let error = NewCorePlanBuilder(&[]).Build(&statement(0)).unwrap_err();
+    assert_eq!(
+        error.0,
+        "RefreshMaterializedViewImplementStmt: invalid transaction start tso"
+    );
+    assert!(matches!(
+        NewCorePlanBuilder(&[]).Build(&statement(1)).unwrap(),
+        BuiltPlan::MViewDeltaMerge(_)
+    ));
+
+    assert_eq!(
+        validate_full_update_lookup_metadata(0, &[]).unwrap_err(),
+        "mview full-update lookup template: invalid output column count"
+    );
+    assert_eq!(
+        validate_full_update_lookup_metadata(2, &[0]).unwrap_err(),
+        "mview full-update lookup template: invalid mv-offset mapping length: got 1, expected 2"
+    );
+}
+
+#[test]
 fn port_a87bf8db64_sources_preserve_where_layout_and_handles() {
     use crate::mview_refresh_source::*;
     let parse = || {

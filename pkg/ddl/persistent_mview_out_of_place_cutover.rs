@@ -36,6 +36,93 @@ fn invalid(job: &mut Job, detail: &str) -> String {
     )
 }
 
+pub(crate) fn validate_cutover_args(
+    job: &mut Job,
+    old_mview_id: i64,
+    shadow_table_id: i64,
+    build_read_tso: u64,
+) -> Result<(), String> {
+    if old_mview_id != job.table_id {
+        return Err(invalid(job, "mismatched old materialized view id"));
+    }
+    if old_mview_id == shadow_table_id {
+        return Err(invalid(
+            job,
+            "shadow table id equals old materialized view id",
+        ));
+    }
+    if build_read_tso == 0 {
+        return Err(invalid(job, "invalid build read tso"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_old_materialized_view(
+    job: &mut Job,
+    old: &TableInfo,
+    expected_revision: Option<u64>,
+) -> Result<i64, String> {
+    let mview = old
+        .MaterializedView
+        .as_ref()
+        .ok_or_else(|| invalid(job, "old object is not a materialized view"))?;
+    if mview.BaseTableIDs.len() != 1 {
+        return Err(invalid(
+            job,
+            &format!(
+                "materialized view must reference exactly one base table in Stage-1, got {}",
+                mview.BaseTableIDs.len()
+            ),
+        ));
+    }
+    if let Some(expected) = expected_revision
+        && expected != old.Revision
+    {
+        return Err(invalid(
+            job,
+            &format!(
+                "stale old materialized view revision detected before cutover, expected {expected} but got {}",
+                old.Revision
+            ),
+        ));
+    }
+    Ok(mview.BaseTableIDs[0])
+}
+
+pub(crate) fn validate_shadow_table(
+    job: &mut Job,
+    shadow: &TableInfo,
+    old_mview_id: i64,
+) -> Result<(), String> {
+    if shadow.MaterializedView.is_some()
+        || shadow.MaterializedViewLog.is_some()
+        || shadow.View.is_some()
+        || shadow.Sequence.is_some()
+    {
+        return Err(invalid(
+            job,
+            "shadow table is not a protected physical table",
+        ));
+    }
+    let metadata = shadow
+        .MaterializedViewShadow
+        .as_ref()
+        .ok_or_else(|| invalid(job, "shadow table is missing shadow metadata"))?;
+    if metadata.SourceMViewID != old_mview_id {
+        return Err(invalid(
+            job,
+            "shadow table source materialized view id mismatch",
+        ));
+    }
+    if shadow.State != SchemaState::Public {
+        return Err(invalid(
+            job,
+            &format!("shadow table is not in public, but {}", shadow.State),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn replace_materialized_view_id(
     ids: &[i64],
     old_id: i64,
@@ -78,12 +165,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     let args =
         astersql_meta_model::group_2::GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
             .map_err(|e| cancel(job, e))?;
-    if args.OldMViewID != job.table_id
-        || args.OldMViewID == args.ShadowTableID
-        || args.BuildReadTSO == 0
-    {
-        return Err(invalid(job, "invalid table IDs or build read tso"));
-    }
+    validate_cutover_args(job, args.OldMViewID, args.ShadowTableID, args.BuildReadTSO)?;
 
     let mut old = None;
     let mut promoted = None;
@@ -96,22 +178,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     })?;
     let old = old.ok_or_else(|| invalid(job, "old materialized view does not exist"))?;
     let mut promoted = promoted.ok_or_else(|| invalid(job, "shadow table does not exist"))?;
-    let mview = old
-        .MaterializedView
-        .as_ref()
-        .ok_or_else(|| invalid(job, "old object is not a materialized view"))?;
-    if mview.BaseTableIDs.len() != 1 {
-        return Err(invalid(job, "materialized view must have one base table"));
-    }
-    if args
-        .ExpectedOldMViewRevision
-        .is_some_and(|revision| revision != old.Revision)
-    {
-        return Err(invalid(
-            job,
-            "stale old materialized view revision detected before cutover",
-        ));
-    }
+    let base_id = validate_old_materialized_view(job, &old, args.ExpectedOldMViewRevision)?;
     // Legacy ordinary-index DDL can leave Revision unchanged. The shadow is
     // the pre-build index snapshot; compare it inside the worker transaction
     // so concurrent MV index DDL is still subject to the cutover CAS.
@@ -124,21 +191,8 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
             "stale old materialized view revision detected before cutover",
         ));
     }
-    if promoted.MaterializedView.is_some()
-        || promoted.MaterializedViewLog.is_some()
-        || promoted.View.is_some()
-        || promoted.Sequence.is_some()
-        || promoted
-            .MaterializedViewShadow
-            .as_ref()
-            .map(|s| s.SourceMViewID)
-            != Some(args.OldMViewID)
-        || promoted.State != SchemaState::Public
-    {
-        return Err(invalid(job, "invalid shadow table metadata"));
-    }
+    validate_shadow_table(job, &promoted, args.OldMViewID)?;
 
-    let base_id = mview.BaseTableIDs[0];
     let mut base = None;
     let mut log = None;
     context.with_transaction(&mut |txn| {

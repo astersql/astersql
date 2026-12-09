@@ -20,6 +20,7 @@
 
 - `cancel(job: &mut Job, message: impl ToString) -> String`：把 `job.state` 设置为 `JobState::Cancelled`，并把错误归一成字符串。解码错误、刷新信息迁移错误会走此路径。
 - `invalid(job: &mut Job, detail: &str) -> String`：在取消 job 的同时，为本模块的校验错误添加 `[ddl:8204]refresh materialized view complete OUT OF PLACE cutover:` 前缀。
+- `validate_cutover_args`、`validate_old_materialized_view`、`validate_shadow_table`：把参数、旧 MV 与 shadow 的校验拆成生产入口实际调用的分支。每个分支返回独立原因；revision 冲突同时报告 expected/got，单基表限制报告实际数量。
 - `replace_materialized_view_id(ids, old_id, new_id) -> (Vec<i64>, bool)`：按原顺序遍历 ID；把每个 `old_id` 替换成 `new_id`，用 `HashSet` 保留首次出现值并删除重复项。布尔值只表示是否见过旧 ID，即使输入本来已有新 ID也不会误报“已替换”。
 - `rewrite_materialized_view_base(table, old_id, new_id) -> Result<(), String>`：要求 `table.MaterializedViewBase` 存在，调用上述替换函数，并要求旧 ID 确实出现在 `MViewIDs` 中；成功后写回去重后的列表。
 - `step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64, String>`：唯一公开运行入口；返回新 schema version，成功时将 job 完结为 `Done/Public`。
@@ -30,9 +31,9 @@
 
 63ec01b244 的 revision-CAS 回归同时覆盖旧 ordinary-index 发布器未推进 Revision 的情况：在 worker 的同一事务内比较旧 MV 与构建前 shadow 的索引元数据，拒绝并发索引 DDL，避免在 SQL 刷新入口做非原子的预检查。
 
-1. `GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)` 解码参数。必须满足 `OldMViewID == job.table_id`、旧 ID 与 shadow ID 不同、`BuildReadTSO != 0`。
-2. 第一个 `context.with_transaction` 读取同一 schema 下的旧 MV 和 shadow table。旧对象必须有 `MaterializedView`，且当前实现只允许恰好一个 `BaseTableIDs`；如果参数携带 `ExpectedOldMViewRevision`，它必须等于旧对象的 `Revision`。
-3. shadow 必须处于 `Public`，必须以 `MaterializedViewShadow.SourceMViewID == OldMViewID` 指向旧 MV，并且不能已经是 MV、MLog、普通 View 或 Sequence。
+1. `GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)` 解码参数。`validate_cutover_args` 分别拒绝旧 ID 与 job 不匹配、shadow ID 等于旧 ID、`BuildReadTSO == 0`，避免把不同故障压成同一个错误。
+2. 第一个 `context.with_transaction` 读取同一 schema 下的旧 MV 和 shadow table。旧对象必须有 `MaterializedView`，且当前实现只允许恰好一个 `BaseTableIDs`；如果参数携带 `ExpectedOldMViewRevision`，它必须等于旧对象的 `Revision`，冲突错误携带两侧数值。
+3. shadow 必须处于 `Public`，必须以 `MaterializedViewShadow.SourceMViewID == OldMViewID` 指向旧 MV，并且不能已经是 MV、MLog、普通 View 或 Sequence；缺 shadow metadata、来源不符、类型不符和状态不符各自返回独立原因。
 4. 第二个 `with_transaction` 读取唯一基表；若基表的 `MaterializedViewBase.MLogID` 非零，再读取 MLog。随后必须在基表的 `MViewIDs` 中把旧 ID 改成 shadow ID。
 5. 若读取到了 MLog，则其 `MaterializedViewLog.BaseTableID` 必须匹配基表。只有 `DependentMViewIDs` 实际包含旧 ID时才更新并保留该 MLog 进入最终写集合；否则丢弃本地 `log`，不写它。
 6. `migrate_mview_refresh_info(&args)` 校验刷新行仍处于调用者预期的 `LAST_SUCCESS_READ_TSO`，把主键改为 shadow ID，并写入 `BuildReadTSO`、完成时间以及可选的下一刷新时间。实际实现位于 `pkg/session/runtime/system_session.rs`。
@@ -66,6 +67,8 @@ job 在任何参数/元数据校验失败时变为 `Cancelled`；成功时变为
 
 可预期的无效输入均返回 `Err(String)` 并取消 job，包括：参数解码失败；ID/TSO 不合法；旧 MV、shadow 或基表不存在；旧对象不是单基表 MV；revision 已过期；shadow 类型、来源或状态不符；基表反向引用缺失；MLog 元数据类型或基表引用错误；刷新调度行缺失/陈旧；元事务或通知失败。
 
+1a51a486316 的错误维护增量在 Rust 中保留具体上下文：旧 revision 冲突为 `expected <n> but got <n>`；单基表限制带实际数量；shadow 的物理类型、metadata、来源和 schema state 不再共用 `invalid shadow table metadata`。这些字符串先经 `invalid` 添加 8204 前缀，因此仍保持原错误分类边界。
+
 `ExpectedOldMViewRevision` 和预期 `LAST_SUCCESS_READ_TSO` 是两个乐观并发防线：前者防止用过期定义提升 shadow，后者防止覆盖较新的刷新进度。`BuildReadTSO == 0` 被视为非法，避免发布没有有效读快照的构建结果。
 
 当前 Rust 边界与 Go 版本并非完全相同，扩展时不能忽略：
@@ -87,7 +90,7 @@ job 在任何参数/元数据校验失败时变为 `Cancelled`；成功时变为
 
 Go 实现还显式设置各 `TableInfo.UpdateTS`、用 `repairTableOrViewWithCheck` 更新表。63ec01b244 的迁移回归补齐 migrate-refresh-info 后、发布事件处及提交前的三个原 Go fault point；这些注入点返回取消错误，由既有 worker 事务统一回滚。Go 的 `migrateMViewRefreshInfoForOutOfPlaceCutover` 使用 table API 原地维护四列系统表；Rust 的 session 实现使用同一 worker 事务中的 SELECT/UPDATE SQL。以上实现差异应通过持久元数据、刷新信息、通知事件和告警的回归断言验证，而不能仅由编译结果宣称完全等价。
 
-Rust 独立测试目前只覆盖 ID 替换/去重、基表改写错误、事件携带新旧元数据和动作分派，不覆盖完整 `step` 的事务与失败恢复。
+Rust 独立测试覆盖 ID 替换/去重、基表改写错误、事件携带新旧元数据、动作分派，以及 1a51a486316 的参数/revision/基表数量/shadow 状态错误；仍不覆盖完整 `step` 的事务与失败恢复。
 
 ## 扩展指南
 

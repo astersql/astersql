@@ -6,7 +6,7 @@
 
 ## 核心职责
 
-冻结增量增加 `Statement::RefreshMaterializedView` 和内部 `RefreshMaterializedViewImplement`。前者调用 `BuildRefreshMaterializedView` 后记录 `OperateView` 权限，DRY RUN/PROFILE 另记录 `ShowView`；后者把 Fast/CompleteDeltaApply 转成 `BuiltPlan::MViewDeltaMerge`/`MViewCompleteDeltaApply`。这证明 typed 入口已分派，不能代替真实 parser/runtime 入口与 executor adapter 的完整接线证据。
+冻结增量增加 `Statement::RefreshMaterializedView` 和内部 `RefreshMaterializedViewImplement`。前者调用 `BuildRefreshMaterializedView` 后记录 `OperateView` 权限，DRY RUN/PROFILE 另记录 `ShowView`；后者携带 `transaction_start_ts`，先拒绝零 TSO，再把 Fast/CompleteDeltaApply 转成 `BuiltPlan::MViewDeltaMerge`/`MViewCompleteDeltaApply`。这证明 typed 入口已分派，不能代替真实 parser/runtime 入口与 executor adapter 的完整接线证据。
 
 1. **语句分派**：`PlanBuilder::Build` 对 `Statement` 的全部变体进行穷尽匹配，将 SELECT、EXECUTE、SET、绑定、ADMIN、ANALYZE、SHOW、INSERT、数据导入、统计命令、DDL、TRACE/EXPLAIN 等路由到专用构建函数。
 2. **构建 typed 计划**：以 `BuiltPlan::{Logical, Execute, Set, Binding, Prepare, Admin, Analyze, Show, Insert, Ddl, RenameTables, Explain, Trace, Command, RefreshMaterializedView, MViewDeltaMerge, MViewCompleteDeltaApply}` 表达规划结果；SHOW/ADMIN 辅助函数同时给出结果集 `Schema`。
@@ -41,6 +41,8 @@
 5. 调用方读取 `BuiltPlan`，并可通过 `GetVisitInfo`、`GetIsForUpdateRead`、`GetHintState`、`GetOptFlag` 取得附带状态；复用前调用 `ResetForReuse`。
 
 主要分支的内部流程：
+
+- **物化视图内部刷新**：`RefreshMaterializedViewImplement` 要求调用方提供非零 `transaction_start_ts`；零值返回 `RefreshMaterializedViewImplementStmt: invalid transaction start tso`，不会产生部分计划。通过后才调用 `BuildRefreshMaterializedViewImplement`。
 
 - **INSERT/REPLACE**：`buildInsert` 依次调用 `getAffectCols`、`buildValuesListOfInsert`、`resolveGeneratedColumns`。显式列名大小写不敏感且不可重复；未给列名时排除隐藏列，并根据行宽判断是否保留生成列占位；非 `DEFAULT` 值不能直接写生成列；每个值由 `convertValue` 做受限类型转换。
 - **ANALYZE**：`buildAnalyze` 用 `handleAnalyzeOptions` 仅验证显式选项，再以 `mergeAnalyzeOptionsWithResets` 合并未被 DEFAULT 重置的保存值，最后 `fillAnalyzeOptions` 按当前全局变量填默认项。`buildAnalyzeTable`、`buildAnalyzeIndex` 与 `buildAnalyzeAllIndex` 先调用同一 util 层可读性判定；building/deferred MV 在物理 ID、列集合和 task 生成之前失败，restricted maintenance 可绕过。随后无索引名时按物理 ID 生成列任务，有索引名时解析索引并生成索引任务。
