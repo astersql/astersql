@@ -397,6 +397,38 @@ fn test_table_name_extract() {
     assert_eq!(info.name.original, "Orders\"X");
 }
 
+#[test]
+fn TestIsJobMatch() {
+    let mut job = astersql_meta_model::group_3::Job {
+        schema_name: "db1".into(),
+        table_name: "t1".into(),
+        ..Default::default()
+    };
+    let data = job.encode(true).unwrap();
+    let cases: &[(&str, &[&str], &[&str], bool)] = &[
+        ("no filters", &[], &[], true),
+        ("schema matches", &["db1"], &[], true),
+        ("schema differs", &["db2"], &[], false),
+        ("table matches", &[], &["t1"], true),
+        ("table differs", &[], &["t2"], false),
+        ("both match", &["db1"], &["t1"], true),
+        ("same table in another schema", &["db2"], &["t1"], false),
+        ("same schema with another table", &["db1"], &["t2"], false),
+        ("both differ", &["db2"], &["t2"], false),
+        (
+            "multiple schemas and tables",
+            &["db2", "db1"],
+            &["t2", "t1"],
+            true,
+        ),
+    ];
+    let names = |values: &[&str]| values.iter().copied().map(String::from).collect();
+    for &(name, schemas, tables, expected) in cases {
+        let matched = is_job_match(&data, &names(schemas), &names(tables)).unwrap();
+        assert_eq!(matched, expected, "{name}");
+    }
+}
+
 /// Corresponds to Go `TestNameExtractFromJob`.
 /// 从 DDL Job JSON 提取 schema/table 名并做匹配。
 #[test]
