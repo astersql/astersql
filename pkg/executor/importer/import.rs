@@ -85,22 +85,9 @@ pub const defaultCharacterSet: &str = "utf8mb4";
 /// 默认 NULL 字面量定义（`\N`）。
 pub const defaultFieldNullDef: &[&str] = &[r"\N"];
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-/// CSV/定界文本的字段与行分隔配置。
-pub struct LineFieldsInfo {
-    /// 字段分隔符。
-    pub FieldsTerminatedBy: String,
-    /// 字段包围符。
-    pub FieldsEnclosedBy: String,
-    /// 转义字符。
-    pub FieldsEscapedBy: String,
-    /// 是否 OPTIONALLY ENCLOSED。
-    pub FieldsOptEnclosed: bool,
-    /// 行起始前缀。
-    pub LinesStartingBy: String,
-    /// 行终止符。
-    pub LinesTerminatedBy: String,
-}
+use crate::{ImportOption, ImportOptionValue, Input};
+use astersql_lightning_importdef::ImportIntoDataSource;
+pub use astersql_lightning_importdef::LineFieldsInfo;
 
 /// 服务器本地磁盘路径允许的文件后缀（含压缩）。
 const SUPPORTED_SERVER_SUFFIXES: &[&str] = &[
@@ -197,7 +184,7 @@ pub struct ImportParameters {
     /// 数据格式名。
     pub Format: String,
     /// 其余选项名→值。
-    pub Options: HashMap<String, String>,
+    pub Options: HashMap<String, Option<String>>,
 }
 
 #[derive(Clone)]
@@ -474,7 +461,7 @@ pub struct Summary {
     pub TooManyConflicts: bool,
 }
 
-/// 导入所需的会话能力：系统变量、权限、选项求值等。
+/// 导入所需的会话能力：系统变量、权限和参数格式化。
 pub trait ImportSessionContext {
     fn SQLMode(&self) -> SQLMode;
     fn SystemVariable(&self, name: &str) -> Option<String>;
@@ -482,7 +469,6 @@ pub trait ImportSessionContext {
     fn User(&self) -> String;
     fn Keyspace(&self) -> String;
     fn LocationID(&self) -> String;
-    fn EvalLoadDataOption(&self, option: &ast::LoadDataOpt) -> Result<ImportOptionValue, String>;
     fn FormatColumnOrUserVariable(
         &self,
         value: &ast::ColumnNameOrUserVar,
@@ -494,44 +480,6 @@ pub trait ImportSessionContext {
     fn MaxDistTaskNodes(&self) -> i32;
     fn AutoMaxDistTaskNodes(&self) -> Result<i32, String>;
     fn DefaultCloudStorageURI(&self) -> String;
-}
-
-/// 已解析的 LOAD DATA 计划视图。
-pub trait ResolvedLoadDataPlan {
-    fn DBName(&self) -> &str;
-    fn DBID(&self) -> i64;
-    fn Path(&self) -> &str;
-    fn Charset(&self) -> Option<&str>;
-    fn FileLocRef(&self) -> ast::FileLocRef;
-    fn OnDuplicate(&self) -> ast::OnDuplicateKeyHandlingType;
-    fn FieldsInfo(&self) -> Option<&ast::FieldsClause>;
-    fn LinesInfo(&self) -> Option<&ast::LinesClause>;
-    fn IgnoreLines(&self) -> Option<u64>;
-    fn ColumnsAndUserVars(&self) -> &[ast::ColumnNameOrUserVar];
-    fn ColumnAssignments(&self) -> &[ast::Assignment];
-}
-
-/// 已解析的 IMPORT INTO 计划视图。
-pub trait ResolvedImportIntoPlan {
-    fn DBName(&self) -> &str;
-    fn DBID(&self) -> i64;
-    fn Path(&self) -> &str;
-    fn Format(&self) -> Option<&str>;
-    fn ColumnsAndUserVars(&self) -> &[ast::ColumnNameOrUserVar];
-    fn ColumnAssignments(&self) -> &[ast::Assignment];
-    fn Options(&self) -> &[ast::LoadDataOpt];
-    fn HasSelectPlan(&self) -> bool;
-}
-
-#[derive(Clone, Debug, PartialEq)]
-/// 导入选项求值后的类型化取值。
-pub enum ImportOptionValue {
-    /// 字符串选项值。
-    String(String),
-    /// 整数选项值。
-    Integer(i64),
-    /// 布尔选项值（无参选项视为 true）。
-    Boolean(bool),
 }
 
 /// SET 子句单列赋值表达式。
@@ -861,7 +809,7 @@ impl LoadDataController {
             let data_store = initExternalStore(
                 context,
                 &source.storage_uri,
-                "IMPORT INTO data source",
+                &format!("IMPORT INTO {ImportIntoDataSource}"),
                 self.storage_factory.as_ref(),
             );
             match data_store {
@@ -888,7 +836,7 @@ impl LoadDataController {
         let storage = initExternalStore(
             context,
             &source.storage_uri,
-            "IMPORT INTO data source",
+            &format!("IMPORT INTO {ImportIntoDataSource}"),
             self.storage_factory.as_ref(),
         )?;
         let storage = storage
@@ -1232,44 +1180,6 @@ impl LoadDataController {
     }
 }
 
-/// 从 LOAD DATA AST 视图构造导入计划。
-pub fn NewPlanFromLoadDataPlan(
-    session: &dyn ImportSessionContext,
-    load: &dyn ResolvedLoadDataPlan,
-) -> Result<Plan, String> {
-    let mut plan = Plan::default();
-    plan.DBName = load.DBName().to_owned();
-    plan.DBID = load.DBID();
-    plan.Path = load.Path().to_owned();
-    plan.Format = DataFormatDelimitedData.to_owned();
-    plan.Restrictive = session.SQLMode().HasStrictMode()
-        && load.OnDuplicate() != ast::OnDuplicateKeyHandlingType::Ignore;
-    plan.SQLMode = session.SQLMode();
-    plan.Charset = load
-        .Charset()
-        .map(str::to_owned)
-        .or_else(|| session.SystemVariable("character_set_database"));
-    plan.ImportantSysVars = getImportantSysVars(session);
-    plan.LineFieldsInfo = lineFieldsInfoFromAST(load.FieldsInfo(), load.LinesInfo());
-    plan.IgnoreLines = load.IgnoreLines().unwrap_or(0);
-    if let Some(fields) = load.FieldsInfo() {
-        if let Some(null) = &fields.DefinedNullBy {
-            plan.FieldNullDef.push(null.clone());
-            plan.NullValueOptEnclosed = fields.NullValueOptEnclosed;
-        }
-    }
-    if plan.FieldNullDef.is_empty() && !plan.LineFieldsInfo.FieldsEnclosedBy.is_empty() {
-        plan.FieldNullDef.push("NULL".into());
-    }
-    if let Some(escape) = plan.LineFieldsInfo.FieldsEscapedBy.as_bytes().first() {
-        plan.FieldNullDef
-            .push(String::from_utf8_lossy(&[*escape, b'N']).into_owned());
-    }
-    plan.DistSQLScanConcurrency = session.DistSQLScanConcurrency();
-    plan.DataSourceType = DataSourceTypeFile;
-    Ok(plan)
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// 本地导入引擎（Lightning local backend）配置。
 pub struct LocalBackendConfig {
@@ -1447,42 +1357,45 @@ pub fn GetTargetNodeCPUCnt(
     provider.TargetNodeCPUCount().map(|count| count.max(1))
 }
 
-/// 从 IMPORT INTO AST 构造计划并初始化选项/参数。
-pub fn NewImportPlan(
+/// Build a plan from resolved inputs without consulting the planner.
+pub fn NewImportPlanFromInput(
     session: &dyn ImportSessionContext,
-    import: &dyn ResolvedImportIntoPlan,
-    table: &dyn Table,
+    input: Option<&Input>,
     target_node_cpu_count: usize,
 ) -> Result<Plan, String> {
+    let input = input
+        .filter(|input| input.TableInfo.is_some())
+        .ok_or("import preparation requires target table metadata")?;
     let mut plan = Plan::default();
-    plan.TableInfo = Some(Arc::new(table.Meta().clone()));
+    plan.TableInfo = input.TableInfo.clone();
     plan.DesiredTableInfo = plan.TableInfo.clone();
-    plan.DBName = import.DBName().to_owned();
-    plan.DBID = import.DBID();
-    plan.Path = import.Path().to_owned();
-    plan.Format = import
-        .Format()
+    plan.DBName = input.DBName.to_owned();
+    plan.DBID = input.DBID;
+    plan.Path = input.Path.to_owned();
+    plan.Format = input
+        .Format
+        .as_deref()
         .unwrap_or(DataFormatAuto)
         .to_ascii_lowercase();
     plan.Restrictive = session.SQLMode().HasStrictMode();
     plan.LocationID = session.LocationID();
     plan.SQLMode = session.SQLMode();
-    plan.ImportantSysVars = getImportantSysVars(session);
+    plan.ImportantSysVars = GetImportantSysVars(session);
     plan.DistSQLScanConcurrency = session.DistSQLScanConcurrency();
     plan.InImportInto = true;
-    plan.DataSourceType = getDataSourceType(import);
+    plan.DataSourceType = input.DataSourceType;
     plan.User = session.User();
     plan.Keyspace = session.Keyspace();
     plan.FieldNullDef = defaultFieldNullDef
         .iter()
         .map(|value| (*value).into())
         .collect();
-    plan.setUseNewCollate(table.UseNewCollate());
+    plan.setUseNewCollate(input.UseNewCollate);
     plan.initDefaultOptions(target_node_cpu_count);
     plan.CloudStorageURI = session.DefaultCloudStorageURI();
-    initOptions(&mut plan, session, import.Options())?;
+    initOptions(&mut plan, session, &input.Options)?;
     plan.adjustOptions(target_node_cpu_count);
-    plan.initParameters(session, import)?;
+    plan.initParameters(session, input)?;
     plan.CheckNonCSVFormatOptions()?;
     Ok(plan)
 }
@@ -1492,37 +1405,36 @@ impl Plan {
     pub fn initParameters(
         &mut self,
         session: &dyn ImportSessionContext,
-        import: &dyn ResolvedImportIntoPlan,
+        input: &Input,
     ) -> Result<(), String> {
-        let columns_and_variables = if import.ColumnsAndUserVars().is_empty() {
+        let columns_and_variables = if input.ColumnsAndUserVars.is_empty() {
             String::new()
         } else {
-            let formatted = import
-                .ColumnsAndUserVars()
+            let formatted = input
+                .ColumnsAndUserVars
                 .iter()
                 .map(|value| session.FormatColumnOrUserVariable(value))
                 .collect::<Result<Vec<_>, _>>()?;
             format!("({})", formatted.join(", "))
         };
-        let set_clause = import
-            .ColumnAssignments()
+        let set_clause = input
+            .ColumnAssignments
             .iter()
             .map(|value| session.FormatAssignment(value))
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
-        let mut options = HashMap::with_capacity(import.Options().len());
-        for option in import.Options() {
-            let value = match session.EvalLoadDataOption(option)? {
-                ImportOptionValue::String(value) => {
-                    if option.Name.eq_ignore_ascii_case("cloud_storage_uri") {
-                        session.RedactURL(&value)
-                    } else {
-                        value
-                    }
+        let mut options = HashMap::with_capacity(input.Options.len());
+        for option in &input.Options {
+            let value = option.Value.as_ref().map(|value| match value {
+                ImportOptionValue::String(value)
+                    if option.Name.eq_ignore_ascii_case("cloud_storage_uri") =>
+                {
+                    session.RedactURL(value)
                 }
+                ImportOptionValue::String(value) => value.clone(),
                 ImportOptionValue::Integer(value) => value.to_string(),
                 ImportOptionValue::Boolean(value) => value.to_string(),
-            };
+            });
             options.insert(option.Name.clone(), value);
         }
         self.Parameters = Some(ImportParameters {
@@ -1545,64 +1457,6 @@ pub fn newDefaultLineFieldsInfo() -> LineFieldsInfo {
         FieldsOptEnclosed: false,
         LinesStartingBy: String::new(),
         LinesTerminatedBy: String::new(),
-    }
-}
-
-/// 从 AST FIELDS/LINES 子句填充分隔配置（LOAD DATA 默认制表符）。
-fn lineFieldsInfoFromAST(
-    fields: Option<&ast::FieldsClause>,
-    lines: Option<&ast::LinesClause>,
-) -> LineFieldsInfo {
-    let mut result = LineFieldsInfo {
-        FieldsTerminatedBy: "\t".into(),
-        FieldsEscapedBy: "\\".into(),
-        LinesTerminatedBy: "\n".into(),
-        ..LineFieldsInfo::default()
-    };
-    if let Some(fields) = fields {
-        if let Some(value) = &fields.Terminated {
-            result.FieldsTerminatedBy = value.clone();
-        }
-        if let Some(value) = &fields.Enclosed {
-            result.FieldsEnclosedBy = value.clone();
-        }
-        if let Some(value) = &fields.Escaped {
-            result.FieldsEscapedBy = value.clone();
-        }
-        result.FieldsOptEnclosed = fields.OptEnclosed;
-    }
-    if let Some(lines) = lines {
-        if let Some(value) = &lines.Starting {
-            result.LinesStartingBy = value.clone();
-        }
-        if let Some(value) = &lines.Terminated {
-            result.LinesTerminatedBy = value.clone();
-        }
-    }
-    result
-}
-
-/// 从 LOAD DATA 计划提取 ASTArgs。
-pub fn ASTArgsFromPlan(plan: &dyn ResolvedLoadDataPlan) -> ASTArgs {
-    ASTArgs {
-        FileLocRef: plan.FileLocRef(),
-        ColumnsAndUserVars: plan.ColumnsAndUserVars().to_vec(),
-        ColumnAssignments: plan.ColumnAssignments().to_vec(),
-        OnDuplicate: plan.OnDuplicate(),
-        FieldsInfo: plan.FieldsInfo().cloned(),
-        LinesInfo: plan.LinesInfo().cloned(),
-    }
-}
-
-/// 从 IMPORT INTO 计划提取 ASTArgs。
-pub fn ASTArgsFromImportPlan(plan: &dyn ResolvedImportIntoPlan) -> ASTArgs {
-    ASTArgs {
-        FileLocRef: ast::FileLocRef::ServerOrRemote,
-        ColumnsAndUserVars: plan.ColumnsAndUserVars().to_vec(),
-        ColumnAssignments: plan.ColumnAssignments().to_vec(),
-        OnDuplicate: ast::OnDuplicateKeyHandlingType::Replace,
-        FieldsInfo: None,
-        LinesInfo: None,
     }
 }
 
@@ -1801,7 +1655,7 @@ pub fn getHarmonicMean(ratios: &[f64]) -> f64 {
 }
 
 /// 收集影响编码的重要系统变量（带默认值）。
-pub fn getImportantSysVars(session: &dyn ImportSessionContext) -> HashMap<String, String> {
+pub fn GetImportantSysVars(session: &dyn ImportSessionContext) -> HashMap<String, String> {
     const DEFAULTS: &[(&str, &str)] = &[
         ("max_allowed_packet", "67108864"),
         ("div_precision_increment", "4"),
@@ -1823,20 +1677,11 @@ pub fn getImportantSysVars(session: &dyn ImportSessionContext) -> HashMap<String
         .collect()
 }
 
-/// 有 SELECT 计划则为 Query，否则 File。
-pub fn getDataSourceType(plan: &dyn ResolvedImportIntoPlan) -> DataSourceType {
-    if plan.HasSelectPlan() {
-        DataSourceTypeQuery
-    } else {
-        DataSourceTypeFile
-    }
-}
-
 /// 解析并应用 IMPORT INTO 选项，校验 SEM/数据源约束。
 fn initOptions(
     plan: &mut Plan,
     session: &dyn ImportSessionContext,
-    options: &[ast::LoadDataOpt],
+    options: &[ImportOption],
 ) -> Result<(), String> {
     let mut names = HashSet::with_capacity(options.len());
     for option in options {
@@ -1894,11 +1739,10 @@ fn initOptions(
     for option in options {
         let name = option.Name.to_ascii_lowercase();
         plan.SpecifiedOptionNames.insert(name.clone());
-        let value = if option.Value.is_some() {
-            session.EvalLoadDataOption(option)?
-        } else {
-            ImportOptionValue::Boolean(true)
-        };
+        let value = option
+            .Value
+            .clone()
+            .unwrap_or(ImportOptionValue::Boolean(true));
         match (name.as_str(), value) {
             ("character_set", ImportOptionValue::String(value)) if is_supported_charset(&value) => {
                 plan.Charset = Some(value)
@@ -2115,7 +1959,7 @@ struct ParsedDataSourcePath {
 /// Split the storage root from the object key while preserving credentials in the URI.
 fn parse_data_source_path(path: &str) -> Result<ParsedDataSourcePath, String> {
     let mut parsed = astersql_objstore::parse::ParseRawURL(path)
-        .map_err(|error| format!("invalid IMPORT INTO data source URI: {error}"))?;
+        .map_err(|error| format!("invalid IMPORT INTO {ImportIntoDataSource} URI: {error}"))?;
     let is_local = astersql_objstore::parse::IsLocal(&parsed);
     if is_local {
         let file_name_key = std::path::Path::new(&parsed.path)
@@ -2147,10 +1991,9 @@ fn check_data_source_glob(pattern: &str) -> Result<(), String> {
             b'\\' => {
                 index += 1;
                 if index == bytes.len() {
-                    return Err(
-                        "invalid IMPORT INTO data source URI: Glob pattern error: trailing escape"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "invalid IMPORT INTO {ImportIntoDataSource} URI: Glob pattern error: trailing escape"
+                    ));
                 }
             }
             b'[' => {
@@ -2168,7 +2011,7 @@ fn check_data_source_glob(pattern: &str) -> Result<(), String> {
                 }
                 if index == bytes.len() || index == content_start {
                     return Err(format!(
-                        "invalid IMPORT INTO data source URI: Glob pattern error near {}",
+                        "invalid IMPORT INTO {ImportIntoDataSource} URI: Glob pattern error near {}",
                         &pattern[start..]
                     ));
                 }

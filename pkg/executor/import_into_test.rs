@@ -621,3 +621,149 @@ fn task_committed_after_lookup_miss_does_not_delay_pending_job_cancel() {
     })
     .unwrap();
 }
+
+use astersql_executor_importer::ImportSessionContext;
+#[path = "importer/input_test_support.rs"]
+mod input_support;
+
+#[test]
+#[allow(non_snake_case)]
+fn TestNewImportPlanMatchesResolvedInput() {
+    use crate::import_into::{ASTArgsFromImportPlan, NewImportPlan, ResolvedImportIntoPlan};
+    use astersql_executor_importer as importer;
+    use astersql_parser_ast as ast;
+    use astersql_planner_core_operator_physicalop::MetadataTableAdapter;
+    use astersql_table::Table;
+    use std::sync::Arc;
+
+    let session = input_support::TestSession("");
+    let meta = Arc::new(astersql_meta_model::TableInfo {
+        ID: 42,
+        Name: ast::NewCIStr("t"),
+        State: astersql_meta_model::StatePublic,
+        ..Default::default()
+    });
+    let table = MetadataTableAdapter::New(&meta);
+    for source in [importer::DataSourceTypeFile, importer::DataSourceTypeQuery] {
+        let mut stmt = ast::ImportIntoStmt {
+            Path: std::env::temp_dir()
+                .join("data.csv")
+                .to_string_lossy()
+                .into_owned(),
+            Format: Some("csv".into()),
+            Options: vec![ast::LoadDataOpt {
+                Name: "thread".into(),
+                Value: Some(ast::ExprNode::IntValue(2)),
+            }],
+            ..Default::default()
+        };
+        let mut direct = importer::Input {
+            DBName: "test".into(),
+            DBID: 7,
+            TableInfo: Some(meta.clone()),
+            Path: stmt.Path.clone(),
+            Format: stmt.Format.clone(),
+            DataSourceType: source,
+            UseNewCollate: table.UseNewCollate(),
+            Options: vec![importer::ImportOption {
+                Name: "thread".into(),
+                Value: Some(importer::ImportOptionValue::Integer(2)),
+            }],
+            ..Default::default()
+        };
+        let from_sql = |stmt: &ast::ImportIntoStmt| {
+            let resolved = ResolvedImportIntoPlan {
+                DBName: "Test",
+                DBID: 7,
+                Statement: stmt,
+                HasSelectPlan: source == importer::DataSourceTypeQuery,
+            };
+            let args = ASTArgsFromImportPlan(&resolved);
+            assert_eq!(args.FileLocRef, ast::FileLocRef::ServerOrRemote);
+            assert_eq!(args.OnDuplicate, ast::OnDuplicateKeyHandlingType::Replace);
+            NewImportPlan(&session, &resolved, &table, 4)
+        };
+        let sql = from_sql(&stmt).unwrap();
+        let input = importer::NewImportPlanFromInput(&session, Some(&direct), 4).unwrap();
+        assert_eq!(sql.DataSourceType, source);
+        assert_eq!(sql.Parameters, input.Parameters);
+        assert_eq!(sql.ImportantSysVars, input.ImportantSysVars);
+        assert_eq!(sql.SpecifiedOptionNames, input.SpecifiedOptionNames);
+        let encode = |plan| {
+            let bytes = astersql_dxf_importinto::TaskMeta {
+                Plan: plan,
+                ..Default::default()
+            }
+            .Marshal()
+            .unwrap();
+            // Object key order varies across independently constructed HashMaps.
+            astersql_types::json_binary::ParseBinaryJSONFromString(
+                std::str::from_utf8(&bytes).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(encode(sql), encode(input));
+        stmt.Options[0].Value = Some(ast::ExprNode::StringValue(
+            "bad".into(),
+            "utf8mb4",
+            "utf8mb4_bin",
+        ));
+        direct.Options[0].Value = Some(importer::ImportOptionValue::String("bad".into()));
+        assert_eq!(
+            from_sql(&stmt).err().unwrap(),
+            importer::NewImportPlanFromInput(&session, Some(&direct), 4)
+                .err()
+                .unwrap()
+        );
+        stmt.Options[0].Value = Some(ast::ExprNode {
+            Kind: ast::ExprKind::Column(Default::default()),
+            ..Default::default()
+        });
+        assert!(from_sql(&stmt).err().unwrap().contains("thread"));
+    }
+}
+
+fn plan_for_resolved_path(path: &str) -> String {
+    use crate::import_into::{NewImportPlan, ResolvedImportIntoPlan};
+    let stmt = astersql_parser_ast::ImportIntoStmt {
+        Path: path.into(),
+        ..Default::default()
+    };
+    let plan = ResolvedImportIntoPlan {
+        DBName: "test",
+        DBID: 7,
+        Statement: &stmt,
+        HasSelectPlan: false,
+    };
+    let table =
+        astersql_planner_core_operator_physicalop::MetadataTableAdapter::New(&Default::default());
+    NewImportPlan(&input_support::TestSession(""), &plan, &table, 4)
+        .unwrap()
+        .Path
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestClassicS3ExternalID() {
+    let path = "s3://bucket/file.csv?role-arn=role&external-id=allowed";
+    assert_eq!(plan_for_resolved_path(path), path);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestNextGenS3ExternalID() {
+    use astersql_planner_core::planbuilder::{checkStarterS3Path, processNextGenS3PathWithSem};
+    for key in ["external-id", "external_id"] {
+        let path = format!("s3://bucket/file.csv?role-arn=role&{key}=allowed");
+        checkStarterS3Path(&path).unwrap();
+        assert_eq!(plan_for_resolved_path(&path), path);
+    }
+    let path = "s3://bucket/file.csv?role-arn=role";
+    assert!(checkStarterS3Path(path).is_err());
+    assert_eq!(plan_for_resolved_path(path), path);
+    if !astersql_config_deploymode::IsStarter() {
+        let processed = processNextGenS3PathWithSem(path).unwrap();
+        assert!(processed.contains("external-id="));
+        assert_eq!(plan_for_resolved_path(&processed), processed);
+    }
+}

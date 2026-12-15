@@ -954,3 +954,74 @@ pub const LoadDataVarKey: loadDataVarKeyType = loadDataVarKeyType(0);
 pub const LoadDataReaderBuilderKey: loadDataVarKeyType = loadDataVarKeyType(1);
 /// 本地读取 WaitGroup 会话键。
 pub const LoadDataReaderWg: loadDataVarKeyType = loadDataVarKeyType(2);
+
+use astersql_executor_importer::{
+    ASTArgs, DataFormatDelimitedData, DataSourceTypeFile, GetImportantSysVars,
+    ImportSessionContext, Plan,
+};
+use astersql_lightning_importdef::NewLineFieldsInfo;
+use astersql_parser_ast as ast;
+/// 已解析的 LOAD DATA 计划视图。
+pub trait ResolvedLoadDataPlan {
+    fn DBName(&self) -> &str;
+    fn DBID(&self) -> i64;
+    fn Path(&self) -> &str;
+    fn Charset(&self) -> Option<&str>;
+    fn FileLocRef(&self) -> ast::FileLocRef;
+    fn OnDuplicate(&self) -> ast::OnDuplicateKeyHandlingType;
+    fn FieldsInfo(&self) -> Option<&ast::FieldsClause>;
+    fn LinesInfo(&self) -> Option<&ast::LinesClause>;
+    fn IgnoreLines(&self) -> Option<u64>;
+    fn ColumnsAndUserVars(&self) -> &[ast::ColumnNameOrUserVar];
+    fn ColumnAssignments(&self) -> &[ast::Assignment];
+}
+
+/// 从 LOAD DATA AST 视图构造导入计划。
+pub fn NewPlanFromLoadDataPlan(
+    session: &dyn ImportSessionContext,
+    load: &dyn ResolvedLoadDataPlan,
+) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    plan.DBName = load.DBName().to_owned();
+    plan.DBID = load.DBID();
+    plan.Path = load.Path().to_owned();
+    plan.Format = DataFormatDelimitedData.to_owned();
+    plan.Restrictive = session.SQLMode().HasStrictMode()
+        && load.OnDuplicate() != ast::OnDuplicateKeyHandlingType::Ignore;
+    plan.SQLMode = session.SQLMode();
+    plan.Charset = load
+        .Charset()
+        .map(str::to_owned)
+        .or_else(|| session.SystemVariable("character_set_database"));
+    plan.ImportantSysVars = GetImportantSysVars(session);
+    plan.LineFieldsInfo = NewLineFieldsInfo(load.FieldsInfo(), load.LinesInfo());
+    plan.IgnoreLines = load.IgnoreLines().unwrap_or(0);
+    if let Some(fields) = load.FieldsInfo() {
+        if let Some(null) = &fields.DefinedNullBy {
+            plan.FieldNullDef.push(null.clone());
+            plan.NullValueOptEnclosed = fields.NullValueOptEnclosed;
+        }
+    }
+    if plan.FieldNullDef.is_empty() && !plan.LineFieldsInfo.FieldsEnclosedBy.is_empty() {
+        plan.FieldNullDef.push("NULL".into());
+    }
+    if let Some(escape) = plan.LineFieldsInfo.FieldsEscapedBy.as_bytes().first() {
+        plan.FieldNullDef
+            .push(String::from_utf8_lossy(&[*escape, b'N']).into_owned());
+    }
+    plan.DistSQLScanConcurrency = session.DistSQLScanConcurrency();
+    plan.DataSourceType = DataSourceTypeFile;
+    Ok(plan)
+}
+
+/// 从 LOAD DATA 计划提取 ASTArgs。
+pub fn ASTArgsFromPlan(plan: &dyn ResolvedLoadDataPlan) -> ASTArgs {
+    ASTArgs {
+        FileLocRef: plan.FileLocRef(),
+        ColumnsAndUserVars: plan.ColumnsAndUserVars().to_vec(),
+        ColumnAssignments: plan.ColumnAssignments().to_vec(),
+        OnDuplicate: plan.OnDuplicate(),
+        FieldsInfo: plan.FieldsInfo().cloned(),
+        LinesInfo: plan.LinesInfo().cloned(),
+    }
+}

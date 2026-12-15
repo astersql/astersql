@@ -10,8 +10,12 @@ pub mod model {
     pub use model_dependency::group_1::TableInfo;
 }
 
+mod format;
 #[path = "tidb.rs"]
 mod tidb;
+pub use format::*;
+#[cfg(test)]
+mod format_test;
 pub use tidb::*;
 
 #[cfg(test)]

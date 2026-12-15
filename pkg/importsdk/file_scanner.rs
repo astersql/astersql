@@ -743,7 +743,7 @@ impl fileScanner {
             Charset: Some(self.config.data_character_set.clone()),
             ImportantSysVars: important_sys_vars,
             FieldNullDef: field_null_def,
-            LineFieldsInfo: execimporter::LineFieldsInfo {
+            LineFieldsInfo: astersql_lightning_importdef::LineFieldsInfo {
                 FieldsTerminatedBy: self.config.csv_config.FieldsTerminatedBy.clone(),
                 FieldsEnclosedBy: self.config.csv_config.FieldsEnclosedBy.clone(),
                 FieldsEscapedBy: fields_escaped_by,

@@ -511,10 +511,12 @@ impl importer::ImportJobCodec for ImportJobJsonCodec {
                     .map(|(name, value)| {
                         (
                             name.clone(),
-                            value
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| value.to_string()),
+                            (!value.is_null()).then(|| {
+                                value
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| value.to_string())
+                            }),
                         )
                     })
                     .collect()

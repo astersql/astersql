@@ -139,3 +139,27 @@ fn sorted_kv_meta_empty_summary_and_counter_overflow_match_go() {
     assert_eq!(meta.TotalKVSize, 0);
     assert_eq!(meta.TotalKVCnt, 1);
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPlanMetadataCompatibility() {
+    let legacy = serde_json::json!({"DBName":"db","DBID":7,"FieldsTerminatedBy":",","LinesTerminatedBy":"\n","DataSourceType":"query","OnDupKey":"error"});
+    let meta = crate::TaskMeta::Unmarshal(
+        &serde_json::to_vec(&serde_json::json!({"Plan": legacy})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta.Plan.LineFieldsInfo.FieldsTerminatedBy, ",");
+    assert_eq!(meta.Plan.LineFieldsInfo.LinesTerminatedBy, "\n");
+    let encoded: serde_json::Value = serde_json::from_slice(&meta.Marshal().unwrap()).unwrap();
+    let plan = encoded["plan"].as_object().unwrap();
+    for (key, value) in legacy.as_object().unwrap() {
+        assert_eq!(plan.get(key), Some(value), "{key}");
+    }
+    assert!(!plan.contains_key("LineFieldsInfo"));
+    let old_rust = crate::TaskMeta::Unmarshal(br#"{"plan":{"db_name":"db","db_id":7,"fields_terminated_by":",","lines_terminated_by":"\n","data_source_type":"query","on_dup_key":"error"}}"#).unwrap();
+    assert_eq!(old_rust.Plan.DBName, meta.Plan.DBName);
+    assert_eq!(old_rust.Plan.DBID, meta.Plan.DBID);
+    assert_eq!(old_rust.Plan.LineFieldsInfo, meta.Plan.LineFieldsInfo);
+    assert_eq!(old_rust.Plan.DataSourceType, meta.Plan.DataSourceType);
+    assert_eq!(old_rust.Plan.OnDupKey, meta.Plan.OnDupKey);
+}

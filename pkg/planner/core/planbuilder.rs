@@ -3149,8 +3149,12 @@ pub fn checkAlterDDLJobOptValue(option: &AlterDDLJobOpt) -> Result<()> {
     }
 }
 fn first_query_values(path: &str) -> Result<HashMap<String, String>> {
-    let url = Url::parse(path)
-        .map_err(|error| BuilderError(format!("invalid data source URI: {error}")))?;
+    let url = Url::parse(path).map_err(|error| {
+        BuilderError(format!(
+            "invalid {} URI: {error}",
+            astersql_lightning_importdef::ImportIntoDataSource
+        ))
+    })?;
     let mut values = HashMap::new();
     for (key, value) in url.query_pairs() {
         values
@@ -3183,9 +3187,10 @@ pub fn checkStarterS3Path(path: &str) -> Result<()> {
         }
     }
     if !has_external_id {
-        return Err(BuilderError(
-            "invalid data source URI: external ID is required for Starter deployments".into(),
-        ));
+        return Err(BuilderError(format!(
+            "invalid {} URI: external ID is required for Starter deployments",
+            astersql_lightning_importdef::ImportIntoDataSource
+        )));
     }
     Ok(())
 }
@@ -3232,8 +3237,12 @@ pub fn processNextGenS3PathWithSem(path: &str) -> Result<String> {
         return Ok(path.to_owned());
     }
 
-    let mut url = Url::parse(path)
-        .map_err(|error| BuilderError(format!("invalid data source URI: {error}")))?;
+    let mut url = Url::parse(path).map_err(|error| {
+        BuilderError(format!(
+            "invalid {} URI: {error}",
+            astersql_lightning_importdef::ImportIntoDataSource
+        ))
+    })?;
     let existing = url
         .query_pairs()
         .filter(|(key, _)| key.as_ref() != "external-id")

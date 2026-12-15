@@ -345,11 +345,12 @@ fn import_parameters_display_matches_go_json() {
     p.ColumnsAndVars.clear();
     p.SetClause.clear();
     p.Options = HashMap::from([
-        ("z".into(), "line\n\"quoted\"".into()),
-        ("a".into(), "1".into()),
+        ("z".into(), Some("line\n\"quoted\"".into())),
+        ("a".into(), Some("1".into())),
+        ("detached".into(), None),
     ]);
     assert_eq!(
-        r#"{"file-location":"s3://bucket/file.csv","format":"csv","options":{"a":"1","z":"line\n\"quoted\""}}"#,
+        r#"{"file-location":"s3://bucket/file.csv","format":"csv","options":{"a":"1","detached":null,"z":"line\n\"quoted\""}}"#,
         p.to_string()
     );
 }

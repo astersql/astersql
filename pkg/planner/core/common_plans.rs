@@ -24,7 +24,7 @@ use crate::{
     CIString, ExplainFlatPlanInRUFormat, ExplainFlatPlanInRowFormat, ExplainRUResult,
     FlattenPhysicalPlan, ToString,
 };
-use parser_ast_dependency::{FieldsClause, LinesClause};
+use astersql_lightning_importdef::LineFieldsInfo;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Join 类型：半连接、外连接、内连接等。
@@ -853,52 +853,6 @@ pub struct SelectInto {
     pub TargetPlan: Option<PlanNode>,
     pub IntoOpt: String,
     pub LineFieldsInfo: LineFieldsInfo,
-}
-
-/// LOAD DATA / SELECT INTO 的字段与行分隔配置。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct LineFieldsInfo {
-    pub FieldsTerminatedBy: String,
-    pub FieldsEnclosedBy: String,
-    pub FieldsEscapedBy: String,
-    pub FieldsOptEnclosed: bool,
-    pub LinesStartingBy: String,
-    pub LinesTerminatedBy: String,
-}
-/// 从 AST 的 Fields/Lines 子句构造 `LineFieldsInfo`，缺省为制表符字段与换行行终止。
-pub fn NewLineFieldsInfo(
-    fields: Option<&FieldsClause>,
-    lines: Option<&LinesClause>,
-) -> LineFieldsInfo {
-    let mut info = LineFieldsInfo {
-        FieldsTerminatedBy: "\t".into(),
-        FieldsEnclosedBy: String::new(),
-        FieldsEscapedBy: "\\".into(),
-        FieldsOptEnclosed: false,
-        LinesStartingBy: String::new(),
-        LinesTerminatedBy: "\n".into(),
-    };
-    if let Some(fields) = fields {
-        if let Some(terminated) = &fields.Terminated {
-            info.FieldsTerminatedBy = terminated.clone();
-        }
-        if let Some(enclosed) = &fields.Enclosed {
-            info.FieldsEnclosedBy = enclosed.clone();
-        }
-        if let Some(escaped) = &fields.Escaped {
-            info.FieldsEscapedBy = escaped.clone();
-        }
-        info.FieldsOptEnclosed = fields.OptEnclosed;
-    }
-    if let Some(lines) = lines {
-        if let Some(starting) = &lines.Starting {
-            info.LinesStartingBy = starting.clone();
-        }
-        if let Some(terminated) = &lines.Terminated {
-            info.LinesTerminatedBy = terminated.clone();
-        }
-    }
-    info
 }
 
 /// 供 JSON 编码的 EXPLAIN 行信息（含递归子节点）。

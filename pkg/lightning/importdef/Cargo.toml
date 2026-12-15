@@ -8,8 +8,12 @@ publish.workspace = true
 path = "lib.rs"
 
 [dependencies]
+astersql-parser-ast = { path = "../../parser/ast" }
 model-dependency = { package = "astersql-meta-model", path = "../../meta/model" }
 
 [package.metadata.porting]
 go-package = "pkg/lightning/importdef"
 legacy-tasks = ["task-430"]
+
+[dev-dependencies]
+astersql-parser = { path = "../../parser" }

@@ -723,3 +723,244 @@ fn server_disk_data_file_uses_basename_inside_parent_storage() {
         "bucket/data.csv"
     );
 }
+
+#[path = "input_test_support.rs"]
+mod input_support;
+use input_support::TestSession;
+
+fn option(name: &str, value: Option<ImportOptionValue>) -> ImportOption {
+    ImportOption {
+        Name: name.into(),
+        Value: value,
+    }
+}
+fn string_option(name: &str, value: &str) -> ImportOption {
+    option(name, Some(ImportOptionValue::String(value.into())))
+}
+fn integer_option(name: &str, value: i64) -> ImportOption {
+    option(name, Some(ImportOptionValue::Integer(value)))
+}
+fn resolved_input(source: DataSourceType, options: Vec<ImportOption>) -> Input {
+    Input {
+        DBName: "test".into(),
+        DBID: 7,
+        TableInfo: Some(std::sync::Arc::new(astersql_meta_model::TableInfo {
+            ID: 42,
+            Name: astersql_parser_ast::NewCIStr("t"),
+            State: astersql_meta_model::StatePublic,
+            ..Default::default()
+        })),
+        Path: std::env::temp_dir()
+            .join("data.csv")
+            .to_string_lossy()
+            .into_owned(),
+        Format: Some("CSV".into()),
+        DataSourceType: source,
+        Options: options,
+        ..Default::default()
+    }
+}
+#[test]
+fn TestImportPlanFromInput() {
+    for source in [DataSourceTypeFile, DataSourceTypeQuery] {
+        let input = resolved_input(source, vec![integer_option("thread", 2)]);
+        let p = NewImportPlanFromInput(&TestSession(""), Some(&input), 4).unwrap();
+        for meta in [p.TableInfo, p.DesiredTableInfo] {
+            assert!(std::sync::Arc::ptr_eq(
+                input.TableInfo.as_ref().unwrap(),
+                &meta.unwrap()
+            ));
+        }
+        assert_eq!(
+            (p.DBName.as_str(), p.DBID, p.Format.as_str()),
+            ("test", 7, "csv")
+        );
+        assert_eq!(p.DataSourceType, source);
+        assert_eq!(p.ThreadCnt, 2);
+        assert_eq!(
+            p.Parameters.unwrap().Options["thread"].as_deref(),
+            Some("2")
+        );
+    }
+    for input in [None, Some(&Input::default())] {
+        assert!(
+            NewImportPlanFromInput(&TestSession(""), input, 4)
+                .err()
+                .unwrap()
+                .contains("target table metadata")
+        );
+    }
+}
+#[test]
+fn TestInitOptionsFromQueryPositiveCase() {
+    let mut input = resolved_input(
+        DataSourceTypeQuery,
+        vec![
+            integer_option("thread", 4),
+            option("disable_precheck", None),
+            string_option("disk_quota", "100gib"),
+        ],
+    );
+    let p = NewImportPlanFromInput(&TestSession(""), Some(&input), 4).unwrap();
+    assert_eq!(p.ThreadCnt, 4);
+    assert!(p.DisablePrecheck);
+    assert_eq!(p.DiskQuota, ByteSize(100 << 30));
+    input.Options = vec![string_option("disk_quota", "50gib")];
+    assert_eq!(
+        NewImportPlanFromInput(&TestSession(""), Some(&input), 4)
+            .unwrap()
+            .DiskQuota,
+        ByteSize(50 << 30)
+    );
+}
+#[test]
+fn TestInitOptionsFromQueryNegativeCase() {
+    for opt in [
+        string_option("character_set", "utf8"),
+        string_option("fields_terminated_by", ","),
+        string_option("checksum_table", "off"),
+        string_option("max_write_speed", "20mib"),
+        integer_option("record_errors", 1),
+        option("detached", None),
+        option("disable_tikv_import_mode", None),
+        string_option("__max_engine_size", "1gib"),
+        string_option("cloud_storage_uri", "s3://bucket/path"),
+    ] {
+        let input = resolved_input(DataSourceTypeQuery, vec![opt]);
+        assert!(
+            NewImportPlanFromInput(&TestSession(""), Some(&input), 4)
+                .err()
+                .unwrap()
+                .contains("not supported for import from query")
+        );
+    }
+    for opt in [
+        string_option("disk_quota", "aa"),
+        string_option("disk_quota", "220MiBxxx"),
+        integer_option("disk_quota", 1),
+        option("disk_quota", Some(ImportOptionValue::Boolean(false))),
+    ] {
+        let input = resolved_input(DataSourceTypeQuery, vec![opt]);
+        assert!(NewImportPlanFromInput(&TestSession(""), Some(&input), 4).is_err());
+    }
+    let input = resolved_input(
+        DataSourceTypeQuery,
+        vec![
+            string_option("disk_quota", "100gib"),
+            string_option("disk_quota", "200gib"),
+        ],
+    );
+    assert!(
+        NewImportPlanFromInput(&TestSession(""), Some(&input), 4)
+            .err()
+            .unwrap()
+            .contains("duplicated")
+    );
+}
+#[test]
+fn TestInitOptionsDisallowOnDuplicateKeyWithLocalSort() {
+    let input = resolved_input(
+        DataSourceTypeFile,
+        vec![string_option("on_duplicate_key", "capture")],
+    );
+    assert!(
+        NewImportPlanFromInput(&TestSession(""), Some(&input), 4)
+            .err()
+            .unwrap()
+            .contains("local sort")
+    );
+    let p = NewImportPlanFromInput(&TestSession("s3://bucket/path/dxf/"), Some(&input), 4).unwrap();
+    assert_eq!(p.OnDupKey, OnDupKeyModeCapture);
+    assert_eq!(p.CloudStorageURI, "s3://bucket/path/dxf/");
+}
+#[test]
+fn TestInitOptionsPositiveCase() {
+    let mut input = resolved_input(
+        DataSourceTypeFile,
+        vec![
+            string_option("character_set", "utf8"),
+            string_option("fields_terminated_by", "aaa"),
+            string_option("fields_enclosed_by", "|"),
+            string_option("fields_escaped_by", ""),
+            string_option("fields_defined_null_by", "N"),
+            string_option("lines_terminated_by", "END"),
+            integer_option("skip_rows", 1),
+            string_option("disk_quota", "100gib"),
+            string_option("checksum_table", "optional"),
+            integer_option("thread", 100000),
+            string_option("max_write_speed", "200mib"),
+            option("split_file", None),
+            integer_option("record_errors", 123),
+            option("detached", None),
+            option("disable_tikv_import_mode", None),
+            string_option("__max_engine_size", "100gib"),
+            option("disable_precheck", None),
+        ],
+    );
+    let p = NewImportPlanFromInput(&TestSession(""), Some(&input), 4).unwrap();
+    assert_eq!(p.Charset.as_deref(), Some("utf8"));
+    assert_eq!(p.LineFieldsInfo.FieldsTerminatedBy, "aaa");
+    assert_eq!(p.LineFieldsInfo.FieldsEnclosedBy, "|");
+    assert_eq!(p.LineFieldsInfo.FieldsEscapedBy, "");
+    assert_eq!(p.FieldNullDef, ["N"]);
+    assert_eq!(p.LineFieldsInfo.LinesTerminatedBy, "END");
+    assert_eq!(p.IgnoreLines, 1);
+    assert_eq!(p.DiskQuota, ByteSize(100 << 30));
+    assert_eq!(p.Checksum, PostOpLevel::Optional);
+    assert_eq!(p.OnDupKey, OnDupKeyModeError);
+    assert_eq!(p.ThreadCnt, 4);
+    assert_eq!(p.MaxWriteSpeed, ByteSize(200 << 20));
+    assert_eq!(p.MaxRecordedErrors, 123);
+    assert_eq!(p.MaxEngineSize, ByteSize(100 << 30));
+    assert!(
+        p.SplitFile
+            && p.Detached
+            && p.DisableTiKVImportMode
+            && p.DisablePrecheck
+            && p.CloudStorageURI.is_empty()
+    );
+    for uri in [
+        "s3://bucket/path2",
+        "gs://bucket/path2",
+        "azure://container/path2",
+        "azblob://container/path3",
+        "",
+    ] {
+        input.Options.push(string_option("cloud_storage_uri", uri));
+        assert_eq!(
+            NewImportPlanFromInput(&TestSession("s3://bucket/path/dxf/"), Some(&input), 4)
+                .unwrap()
+                .CloudStorageURI,
+            uri
+        );
+        input.Options.pop();
+    }
+}
+#[test]
+fn TestInitParameters() {
+    let mut input = resolved_input(
+        DataSourceTypeFile,
+        vec![string_option(
+            "cloud_storage_uri",
+            "azblob://this-is-for-storage/path?account-name=test-account&sas_token=bbbbbb",
+        )],
+    );
+    input.Path = "azure://bucket/path?account-name=test-account&sas-token=111111".into();
+    let mut plan = NewImportPlanFromInput(&TestSession(""), Some(&input), 4).unwrap();
+    let p = plan.Parameters.as_ref().unwrap();
+    assert_eq!(
+        p.FileLocation,
+        "azure://bucket/path?account-name=test-account&sas-token=xxxxxx"
+    );
+    assert_eq!(p.Options.len(), 1);
+    assert_eq!(
+        p.Options["cloud_storage_uri"].as_deref(),
+        Some("azblob://this-is-for-storage/path?account-name=test-account&sas_token=xxxxxx")
+    );
+    input.Options = vec![option("detached", None), integer_option("thread", 3)];
+    plan.initParameters(&TestSession(""), &input).unwrap();
+    let p = plan.Parameters.unwrap();
+    assert_eq!(p.Options.len(), 2);
+    assert_eq!(p.Options["thread"].as_deref(), Some("3"));
+    assert_eq!(p.Options["detached"], None);
+}

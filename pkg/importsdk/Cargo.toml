@@ -12,6 +12,7 @@ go-package = "pkg/importsdk"
 legacy-tasks = ["task-1204", "task-1207", "task-1208"]
 
 [dependencies]
+astersql-lightning-importdef = { path = "../lightning/importdef" }
 "astersql-ddl" = { package = "astersql-ddl", path = "../ddl" }
 "astersql-errors" = { package = "astersql-errors", path = "../errors" }
 "astersql-executor-importer" = { package = "astersql-executor-importer", path = "../executor/importer" }

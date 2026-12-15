@@ -501,9 +501,9 @@ impl From<SummaryWire> for importer::Summary {
 struct PlanWire {
     #[serde(default, alias = "QuerySource")]
     query_source: Option<importer::QuerySource>,
-    #[serde(alias = "DBName")]
+    #[serde(rename = "DBName", alias = "db_name")]
     db_name: String,
-    #[serde(alias = "DBID")]
+    #[serde(rename = "DBID", alias = "db_id")]
     db_id: i64,
     #[serde(default, alias = "TableInfo")]
     table_info: Option<model::TableInfo>,
@@ -535,27 +535,27 @@ struct PlanWire {
     max_write_speed: i64,
     #[serde(alias = "MaxEngineSize")]
     max_engine_size: i64,
-    #[serde(alias = "OnDupKey")]
+    #[serde(rename = "OnDupKey", alias = "on_dup_key")]
     on_dup_key: String,
     #[serde(alias = "InImportInto")]
     in_import_into: bool,
-    #[serde(alias = "DataSourceType")]
+    #[serde(rename = "DataSourceType", alias = "data_source_type")]
     data_source_type: String,
     #[serde(alias = "IsRaftKV2")]
     is_raft_kv2: bool,
     #[serde(alias = "SpecifiedOptionNames")]
     specified_option_names: HashMap<String, serde_json::Value>,
-    #[serde(alias = "FieldsTerminatedBy")]
+    #[serde(rename = "FieldsTerminatedBy", alias = "fields_terminated_by")]
     fields_terminated_by: String,
-    #[serde(alias = "FieldsEnclosedBy")]
+    #[serde(rename = "FieldsEnclosedBy", alias = "fields_enclosed_by")]
     fields_enclosed_by: String,
-    #[serde(alias = "FieldsEscapedBy")]
+    #[serde(rename = "FieldsEscapedBy", alias = "fields_escaped_by")]
     fields_escaped_by: String,
-    #[serde(alias = "FieldsOptEnclosed")]
+    #[serde(rename = "FieldsOptEnclosed", alias = "fields_opt_enclosed")]
     fields_opt_enclosed: bool,
-    #[serde(alias = "LinesStartingBy")]
+    #[serde(rename = "LinesStartingBy", alias = "lines_starting_by")]
     lines_starting_by: String,
-    #[serde(alias = "LinesTerminatedBy")]
+    #[serde(rename = "LinesTerminatedBy", alias = "lines_terminated_by")]
     lines_terminated_by: String,
     #[serde(alias = "Charset")]
     charset: Option<String>,

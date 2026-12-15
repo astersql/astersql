@@ -3517,6 +3517,7 @@ dependencies = [
  "astersql-kv",
  "astersql-lightning-backend-encode",
  "astersql-lightning-backend-kv",
+ "astersql-lightning-importdef",
  "astersql-lightning-log",
  "astersql-lightning-mydump",
  "astersql-meta",
@@ -3787,12 +3788,7 @@ dependencies = [
  "astersql-parser-format",
  "astersql-parser-mysql",
  "astersql-parser-terror",
- "astersql-planner-core",
- "astersql-planner-core-base",
  "astersql-planner-core-operator-physicalop",
- "astersql-planner-core-resolve",
- "astersql-planner-planctx",
- "astersql-planner-util",
  "astersql-session",
  "astersql-sessionctx",
  "astersql-sessionctx-sessionstates",
@@ -5176,6 +5172,7 @@ dependencies = [
  "astersql-executor-importer",
  "astersql-lightning-common",
  "astersql-lightning-config",
+ "astersql-lightning-importdef",
  "astersql-lightning-log",
  "astersql-lightning-mydump",
  "astersql-meta-metabuild",
@@ -5726,6 +5723,8 @@ name = "astersql-lightning-importdef"
 version = "0.1.0"
 dependencies = [
  "astersql-meta-model",
+ "astersql-parser",
+ "astersql-parser-ast",
 ]
 
 [[package]]
@@ -6673,6 +6672,7 @@ dependencies = [
  "astersql-expression-exprstatic",
  "astersql-infoschema",
  "astersql-kv",
+ "astersql-lightning-importdef",
  "astersql-meta-model",
  "astersql-parser",
  "astersql-parser-ast",

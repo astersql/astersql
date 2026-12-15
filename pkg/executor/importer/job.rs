@@ -608,7 +608,10 @@ impl fmt::Display for ImportParameters {
                 }
                 write_json_string(formatter, name)?;
                 formatter.write_str(":")?;
-                write_json_string(formatter, value)?;
+                match value {
+                    Some(value) => write_json_string(formatter, value)?,
+                    None => formatter.write_str("null")?,
+                }
             }
             formatter.write_str("}")?;
         }

@@ -17,6 +17,7 @@ nextgen = [
 ]
 
 [dependencies]
+astersql-lightning-importdef = { path = "../../lightning/importdef" }
 chrono = "0.4"
 chrono-tz = "0.10"
 astersql-bindinfo = { path = "../../bindinfo" }

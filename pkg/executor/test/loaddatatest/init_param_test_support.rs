@@ -130,7 +130,7 @@ struct ResolvedLoadData {
     plan: astersql_planner_core::LoadData,
     stmt: ast::LoadDataStmt,
 }
-impl importer::ResolvedLoadDataPlan for ResolvedLoadData {
+impl astersql_executor::load_data::ResolvedLoadDataPlan for ResolvedLoadData {
     fn DBName(&self) -> &str {
         "test"
     }
@@ -183,12 +183,6 @@ impl importer::ImportSessionContext for InitSession {
         unreachable!("execution service must not run during LOAD DATA initialization")
     }
     fn LocationID(&self) -> String {
-        unreachable!("execution service must not run during LOAD DATA initialization")
-    }
-    fn EvalLoadDataOption(
-        &self,
-        option: &ast::LoadDataOpt,
-    ) -> Result<importer::ImportOptionValue, String> {
         unreachable!("execution service must not run during LOAD DATA initialization")
     }
     fn FormatColumnOrUserVariable(
@@ -255,11 +249,11 @@ pub(super) fn build_controller(sql: &str) -> Result<importer::LoadDataController
             .collect(),
         ..Default::default()
     };
-    let plan = importer::NewPlanFromLoadDataPlan(&InitSession, &resolved)?;
+    let plan = astersql_executor::load_data::NewPlanFromLoadDataPlan(&InitSession, &resolved)?;
     importer::NewLoadDataController(
         plan,
         Arc::new(astersql_planner_core_operator_physicalop::MetadataTableAdapter::New(&meta)),
-        importer::ASTArgsFromPlan(&resolved),
+        astersql_executor::load_data::ASTArgsFromPlan(&resolved),
         services(),
         vec![],
     )

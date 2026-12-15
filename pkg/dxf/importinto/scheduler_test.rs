@@ -940,6 +940,13 @@ fn import_job_json_codec_round_trips_go_named_fields() {
     assert!(value.get("columns-and-vars").is_none());
     assert!(value.get("options").is_none());
     assert_eq!(codec.DecodeParameters(&encoded).unwrap(), parameters);
+    let mut with_flags = parameters;
+    with_flags.Options.insert("detached".into(), None);
+    with_flags
+        .Options
+        .insert("fields_escaped_by".into(), Some(String::new()));
+    let encoded = codec.EncodeParameters(&with_flags).unwrap();
+    assert_eq!(codec.DecodeParameters(&encoded).unwrap(), with_flags);
     let summary = Summary {
         EncodeSummary: StepSummary {
             Bytes: 10,

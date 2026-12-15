@@ -52,22 +52,7 @@ impl Default for SelectIntoContext {
     }
 }
 
-/// OUTFILE 的字段/行分隔与转义选项（对应 `FIELDS` / `LINES` 子句）。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct LineFieldsInfo {
-    /// 字段分隔符。
-    pub FieldsTerminatedBy: String,
-    /// 字段包围符。
-    pub FieldsEnclosedBy: String,
-    /// 转义字符。
-    pub FieldsEscapedBy: String,
-    /// 是否仅对字符串类可选包围。
-    pub FieldsOptEnclosed: bool,
-    /// 每个输出行的字面前缀。
-    pub LinesStartingBy: String,
-    /// 行终止符。
-    pub LinesTerminatedBy: String,
-}
+pub use astersql_lightning_importdef::LineFieldsInfo;
 
 /// Supplies the child executor operations that SELECT INTO needs. There are no
 /// fallback implementations: adapters must preserve the real executor's

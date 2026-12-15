@@ -73,44 +73,43 @@ pub trait ImportIntoRuntime {
     type Context;
     type Request;
     type Plan;
-    type Table;
+    type Table: astersql_table::Table;
     type SelectExecutor;
-    type ImportPlan;
     type Assignment;
     type Expression: ImportExpression;
     type Controller;
     type Task;
     type JobInfo;
-    type Error: From<UnsupportedImportFunction>;
+    type Error: From<UnsupportedImportFunction> + From<String>;
 
     /// 重置并扩展结果集请求缓冲。
     fn grow_and_reset_request(&self, request: &mut Self::Request);
-    /// 由逻辑计划与目标表构建导入计划。
-    fn create_import_plan(
-        &mut self,
+    fn import_session(&self) -> &dyn importer::ImportSessionContext;
+    fn resolved_import_plan<'a>(&self, plan: &'a Self::Plan) -> ResolvedImportIntoPlan<'a>;
+    fn target_node_cpu_count(
+        &self,
         context: &mut Self::Context,
         plan: &Self::Plan,
-        table: &Self::Table,
-    ) -> Result<Self::ImportPlan, Self::Error>;
+    ) -> Result<usize, Self::Error>;
     /// 取出列赋值列表。
     fn column_assignments(&self, plan: &Self::Plan) -> Vec<Self::Assignment>;
     /// 编码上下文当前可提供的可选属性位掩码。
     fn encoding_optional_properties(
         &mut self,
-        import_plan: &Self::ImportPlan,
+        import_plan: &importer::Plan,
     ) -> Result<u64, Self::Error>;
     /// 将单条赋值编译为可校验的表达式树。
     fn build_assignment_expression(
         &mut self,
-        import_plan: &Self::ImportPlan,
+        import_plan: &importer::Plan,
         assignment: &Self::Assignment,
     ) -> Result<Self::Expression, Self::Error>;
     /// 创建导入控制器（路径、配置、作业状态等）。
     fn create_controller(
         &mut self,
-        import_plan: Self::ImportPlan,
+        import_plan: importer::Plan,
         table: &Self::Table,
-        plan: &Self::Plan,
+        args: ASTArgs,
     ) -> Result<Self::Controller, Self::Error>;
     /// 当前 SELECT 是否由 DXF worker 执行，而不是在提交会话本地消费。
     fn runs_query_on_worker(&self, _plan: &Self::Plan) -> bool {
@@ -255,7 +254,7 @@ pub trait ImportIntoRuntime {
 /// 用编码上下文提供的属性位校验全部列赋值表达式。
 pub fn ValidateImportIntoColAssignmentsWithEncodeCtx<R: ImportIntoRuntime>(
     runtime: &mut R,
-    import_plan: &R::ImportPlan,
+    import_plan: &importer::Plan,
     assignments: &[R::Assignment],
 ) -> Result<(), R::Error> {
     let provided = runtime.encoding_optional_properties(import_plan)?;
@@ -308,20 +307,24 @@ impl<R: ImportIntoRuntime> ImportIntoExec<R> {
         if self.data_filled {
             return Ok(());
         }
-        let import_plan = self
-            .runtime
-            .create_import_plan(context, &self.plan, &self.table)?;
+        let resolved = self.runtime.resolved_import_plan(&self.plan);
+        let import_plan = NewImportPlan(
+            self.runtime.import_session(),
+            &resolved,
+            &self.table,
+            self.runtime.target_node_cpu_count(context, &self.plan)?,
+        )?;
+        let args = ASTArgsFromImportPlan(&resolved);
         let assignments = self.runtime.column_assignments(&self.plan);
         ValidateImportIntoColAssignmentsWithEncodeCtx(
             &mut self.runtime,
             &import_plan,
             &assignments,
         )?;
-        self.controller = Some(self.runtime.create_controller(
-            import_plan,
-            &self.table,
-            &self.plan,
-        )?);
+        self.controller = Some(
+            self.runtime
+                .create_controller(import_plan, &self.table, args)?,
+        );
 
         let runs_query_on_worker = self.runtime.runs_query_on_worker(&self.plan);
         if runs_query_on_worker {
@@ -478,4 +481,82 @@ pub fn cancelAndWaitImportJob<R: ImportIntoRuntime>(
     job_id: i64,
 ) -> Result<(), R::Error> {
     runtime.cancel_and_wait_import_job(context, job_id)
+}
+
+use astersql_executor_importer::{
+    self as importer, ASTArgs, DataSourceType, DataSourceTypeFile, DataSourceTypeQuery,
+    ImportOption, ImportOptionValue, Input,
+};
+use astersql_parser_ast as ast;
+use std::sync::Arc;
+
+/// 已解析的 IMPORT INTO 计划视图。
+pub struct ResolvedImportIntoPlan<'a> {
+    pub DBName: &'a str,
+    pub DBID: i64,
+    pub Statement: &'a ast::ImportIntoStmt,
+    pub HasSelectPlan: bool,
+}
+
+/// 有 SELECT 计划则为 Query，否则 File。
+pub fn getDataSourceType(plan: &ResolvedImportIntoPlan<'_>) -> DataSourceType {
+    if plan.HasSelectPlan {
+        DataSourceTypeQuery
+    } else {
+        DataSourceTypeFile
+    }
+}
+
+/// 从 IMPORT INTO 计划提取 ASTArgs。
+pub fn ASTArgsFromImportPlan(plan: &ResolvedImportIntoPlan<'_>) -> ASTArgs {
+    ASTArgs {
+        FileLocRef: ast::FileLocRef::ServerOrRemote,
+        ColumnsAndUserVars: plan.Statement.ColumnsAndUserVars.clone(),
+        ColumnAssignments: plan.Statement.ColumnAssignments.clone(),
+        OnDuplicate: ast::OnDuplicateKeyHandlingType::Replace,
+        FieldsInfo: None,
+        LinesInfo: None,
+    }
+}
+
+pub fn NewImportPlan(
+    session: &dyn importer::ImportSessionContext,
+    plan: &ResolvedImportIntoPlan<'_>,
+    table: &dyn astersql_table::Table,
+    target_node_cpu_count: usize,
+) -> Result<importer::Plan, String> {
+    let mut options = Vec::with_capacity(plan.Statement.Options.len());
+    for option in &plan.Statement.Options {
+        let invalid = || format!("invalid value for IMPORT INTO option {}", option.Name);
+        let value = match option.Value.as_ref().map(|v| &v.Kind) {
+            None => None,
+            Some(ast::ExprKind::Value(v)) => Some(match &v.Datum {
+                ast::ValueDatum::Int64(n) => ImportOptionValue::Integer(*n),
+                ast::ValueDatum::Uint64(n) => {
+                    ImportOptionValue::Integer((*n).try_into().map_err(|_| invalid())?)
+                }
+                ast::ValueDatum::String(s) => ImportOptionValue::String(s.clone()),
+                ast::ValueDatum::Bool(b) => ImportOptionValue::Boolean(*b),
+                _ => return Err(invalid()),
+            }),
+            _ => return Err(invalid()),
+        };
+        options.push(ImportOption {
+            Name: option.Name.clone(),
+            Value: value,
+        });
+    }
+    let input = Input {
+        DBName: plan.DBName.to_lowercase(),
+        DBID: plan.DBID,
+        TableInfo: Some(Arc::new(table.Meta().clone())),
+        Path: plan.Statement.Path.clone(),
+        Format: plan.Statement.Format.clone(),
+        DataSourceType: getDataSourceType(plan),
+        ColumnsAndUserVars: plan.Statement.ColumnsAndUserVars.clone(),
+        ColumnAssignments: plan.Statement.ColumnAssignments.clone(),
+        Options: options,
+        UseNewCollate: table.UseNewCollate(),
+    };
+    importer::NewImportPlanFromInput(session, Some(&input), target_node_cpu_count)
 }
