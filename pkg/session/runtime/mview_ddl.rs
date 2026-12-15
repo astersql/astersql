@@ -8,6 +8,11 @@ pub(super) fn build_schedule_expression(
     context: &dyn astersql_expression::BuildContext,
     expression: &ast::ExprNode,
 ) -> Result<astersql_expression::ExprBox, astersql_expression::errors::Error> {
+    // The DDL worker reparses stored expressions as SELECT (<expression>).
+    let mut expression = expression;
+    while let ast::ExprKind::Parentheses(inner) = &expression.Kind {
+        expression = inner;
+    }
     if let ast::ExprKind::Function { FnName, Args, .. } = &expression.Kind
         && FnName.L == "current_date"
         && Args.is_empty()
@@ -128,6 +133,190 @@ pub(super) fn mlog_schedule_unix_seconds_with_mode(
 }
 
 impl ConcreteSession {
+    fn mlog_purge_metadata(
+        &self,
+        purge: Option<&ast::MLogPurgeClause>,
+        creating: bool,
+    ) -> SessionResult<(String, String, String)> {
+        let Some(purge) = purge else {
+            return Ok(Default::default());
+        };
+
+        if purge.Immediate {
+            return Err(SessionError::new(if creating {
+                "PURGE IMMEDIATE is not supported for CREATE MATERIALIZED VIEW LOG"
+            } else {
+                "PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG"
+            }));
+        }
+        if creating && purge.Next.is_none() {
+            return Err(SessionError::new(
+                "PURGE NEXT is required for CREATE MATERIALIZED VIEW LOG",
+            ));
+        }
+        let context = plan_context_with_params(
+            Arc::clone(&self.session_vars),
+            &[],
+            false,
+            self.sql_dialect(),
+        );
+        let expression_context =
+            astersql_planner_core_base::PlanContext::GetExprCtx(context.as_ref());
+        let validate = |expression: &ast::ExprNode, clause: &str| -> SessionResult<String> {
+            let built = build_schedule_expression(expression_context, expression)
+                .map_err(|error| session_error("build materialized view log schedule", error))?;
+            let tp = built.GetType(expression_context.GetEvalCtx()).GetType();
+            if !matches!(
+                tp,
+                astersql_parser_mysql::r#type::TypeDate
+                    | astersql_parser_mysql::r#type::TypeDatetime
+                    | astersql_parser_mysql::r#type::TypeTimestamp
+            ) {
+                return Err(SessionError::new(format!(
+                    "{clause} expression must return DATE/DATETIME/TIMESTAMP"
+                )));
+            }
+            ast::sql_restore::restore_expr(expression)
+                .map_err(|error| SessionError::new(format!("restore {clause}: {error}")))
+        };
+        Ok((
+            "DEFERRED".to_owned(),
+            purge
+                .StartWith
+                .as_ref()
+                .map(|expr| validate(expr, "PURGE START WITH"))
+                .transpose()?
+                .unwrap_or_default(),
+            purge
+                .Next
+                .as_ref()
+                .map(|expr| validate(expr, "PURGE NEXT"))
+                .transpose()?
+                .unwrap_or_default(),
+        ))
+    }
+
+    pub(super) fn execute_alter_mlog_purge(
+        &self,
+        statement: &ast::AlterMaterializedViewLogStmt,
+        purge: Option<&ast::MLogPurgeClause>,
+    ) -> SessionResult<()> {
+        let target = statement
+            .Table
+            .as_ref()
+            .ok_or_else(|| SessionError::new("ALTER MATERIALIZED VIEW LOG has no base table"))?;
+        let database = if target.Schema.L.is_empty() {
+            self.current_database()
+        } else {
+            target.Schema.L.clone()
+        };
+        let base = self
+            .domain
+            .table_by_name(&database, &target.Name.L)
+            .map_err(|e| session_error("resolve base table", e))?;
+        let name = astersql_meta_model::MaterializedViewLogTableName(&base.Name);
+        let log = self
+            .domain
+            .table_by_name(&database, &name.L)
+            .map_err(|e| session_error("resolve materialized view log", e))?;
+        let mut info = log
+            .MaterializedViewLog
+            .clone()
+            .filter(|l| l.BaseTableID == base.ID)
+            .ok_or_else(|| {
+                SessionError::new("materialized view log metadata does not match base table")
+            })?;
+        if let Some(user) = self.login_user.as_deref() {
+            let host = self
+                .authenticated_host
+                .as_deref()
+                .or(self.login_host.as_deref())
+                .unwrap_or("%");
+            if !runtime_privilege_handle(&self.domain)
+                .Get()
+                .RequestVerification(
+                    &self.active_roles.borrow(),
+                    user,
+                    host,
+                    &database,
+                    &name.L,
+                    "",
+                    astersql_privilege_privileges::AlterPriv,
+                )
+            {
+                return Err(SessionError::new(format!(
+                    "[planner:1142]ALTER command denied to user '{user}'@'{host}' for table '{}'",
+                    name.O
+                )));
+            }
+        }
+        (info.PurgeMethod, info.PurgeStartWith, info.PurgeNext) =
+            self.mlog_purge_metadata(purge, false)?;
+        let update = purge.is_some_and(|p| p.StartWith.is_some() || p.Next.is_some());
+        let mode = astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
+            .map_err(|e| session_error("parse MLog purge SQL mode", e))?;
+        if update {
+            info.PurgeScheduleSQLMode = mode;
+        }
+        self.submit_normal_action(
+            &database,
+            &name.L,
+            astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE,
+            serde_json::json!({
+                "purge_method": info.PurgeMethod,
+                "purge_start_with": info.PurgeStartWith,
+                "purge_next": info.PurgeNext,
+                "purge_schedule_sql_mode": mode.0,
+                "update_purge_schedule": update,
+            }),
+        )?;
+
+        // Metadata is already committed. A running purge can hold the schedule
+        // row, so use an independent transaction and warn on lock contention.
+        let (seconds, apply) =
+            super::system_session::derive_mlog_schedule(&database, &name.O, &info, false)
+                .map_err(SessionError::new)?;
+        if !apply {
+            return Ok(());
+        }
+        let maintenance = ConcreteSession::new(Arc::clone(&self.domain));
+        let id = log.ID;
+        let next = seconds.map_or_else(|| "NULL".to_owned(), |s| s.to_string());
+        mview_refresh::sql(&maintenance, "BEGIN PESSIMISTIC")?;
+        let result = (|| {
+            let rows = mview_refresh::rows(
+                &maintenance,
+                &format!(
+                    "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID={id} FOR UPDATE WAIT 10"
+                ),
+            )?;
+            if rows.is_empty() {
+                return Err(SessionError::new(
+                    "alter materialized view log purge: purge info row missing in mysql.tidb_mlog_purge_info",
+                ));
+            }
+            mview_refresh::sql(
+                &maintenance,
+                &format!(
+                    "UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS={next} WHERE MLOG_ID={id}"
+                ),
+            )?;
+            mview_refresh::sql(&maintenance, "COMMIT")
+        })();
+        if let Err(error) = result {
+            let _ = mview_refresh::sql(&maintenance, "ROLLBACK");
+            let message = error.to_string().to_ascii_lowercase();
+            if message.contains("lock wait timeout")
+                || message.contains("lock acquire fail and nowait")
+            {
+                self.set_warning("alter materialized view log purge: metadata updated but failed to update mysql.tidb_mlog_purge_info.NEXT_PURGE_UNIX_SECONDS within 10s due to row lock contention; please retry later if immediate reschedule is needed".to_owned());
+                return Ok(());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn execute_create_materialized_view_log(
         &self,
         statement: &ast::CreateMaterializedViewLogStmt,
@@ -166,55 +355,8 @@ impl ConcreteSession {
                 "CREATE MATERIALIZED VIEW LOG requires a base table",
             ));
         }
-        let (purge_method, purge_start_with, purge_next) = if let Some(purge) = &statement.Purge {
-            if purge.Immediate {
-                return Err(SessionError::new(
-                    "PURGE IMMEDIATE is not supported for CREATE MATERIALIZED VIEW LOG",
-                ));
-            }
-            let next = purge.Next.as_ref().ok_or_else(|| {
-                SessionError::new("PURGE NEXT is required for CREATE MATERIALIZED VIEW LOG")
-            })?;
-            let context = plan_context_with_params(
-                Arc::clone(&self.session_vars),
-                &[],
-                false,
-                self.sql_dialect(),
-            );
-            let expression_context =
-                astersql_planner_core_base::PlanContext::GetExprCtx(context.as_ref());
-            let validate = |expression: &ast::ExprNode, clause: &str| -> SessionResult<String> {
-                let built =
-                    build_schedule_expression(expression_context, expression).map_err(|error| {
-                        session_error("build materialized view log schedule", error)
-                    })?;
-                let tp = built.GetType(expression_context.GetEvalCtx()).GetType();
-                if !matches!(
-                    tp,
-                    astersql_parser_mysql::r#type::TypeDate
-                        | astersql_parser_mysql::r#type::TypeDatetime
-                        | astersql_parser_mysql::r#type::TypeTimestamp
-                ) {
-                    return Err(SessionError::new(format!(
-                        "{clause} expression must return DATE/DATETIME/TIMESTAMP"
-                    )));
-                }
-                ast::sql_restore::restore_expr(expression)
-                    .map_err(|error| SessionError::new(format!("restore {clause}: {error}")))
-            };
-            (
-                "DEFERRED".to_owned(),
-                purge
-                    .StartWith
-                    .as_ref()
-                    .map(|expr| validate(expr, "PURGE START WITH"))
-                    .transpose()?
-                    .unwrap_or_default(),
-                validate(next, "PURGE NEXT")?,
-            )
-        } else {
-            (String::new(), String::new(), String::new())
-        };
+        let (purge_method, purge_start_with, purge_next) =
+            self.mlog_purge_metadata(statement.Purge.as_ref(), true)?;
         let purge_sql_mode =
             astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
                 .map_err(|error| session_error("parse MLog purge SQL mode", error))?;

@@ -1412,7 +1412,7 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
             .MaterializedViewLog
             .as_ref()
             .ok_or("materialized view log metadata missing")?;
-        derive_create_mlog_schedule(schema, &log.Name.O, info)
+        derive_mlog_schedule(schema, &log.Name.O, info, true)
     }
 
     fn masking_policy_timestamp(&mut self) -> Result<String, String> {
@@ -2444,10 +2444,11 @@ pub(super) fn write_index_backfill_records(
 
 /// Go deriveMaterializedScheduleNextUnixSecondsForDDL. A fresh context keeps
 /// the worker's timezone, SQL mode and statement error policy untouched.
-fn derive_create_mlog_schedule(
+pub(super) fn derive_mlog_schedule(
     schema: &str,
     table: &str,
     info: &astersql_meta_model::MaterializedViewLogInfo,
+    creating: bool,
 ) -> Result<(Option<i64>, bool), String> {
     use astersql_expression_exprstatic::{NewExprContext, WithEvalCtx};
     let start = info.PurgeStartWith.trim();
@@ -2516,7 +2517,11 @@ fn derive_create_mlog_schedule(
     };
     if result.is_none() {
         super::BgLogger().log(if next.is_empty(){super::LogLevel::Warn}else{super::LogLevel::Error},
-            "create materialized view log: purge schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
+            if creating {
+                "create materialized view log: purge schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL"
+            } else {
+                "alter materialized view log purge: schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL"
+            },
             [super::LogField::String("schemaName".into(),schema.into()),super::LogField::String("tableName".into(),table.into()),super::LogField::String("nullExprClause".into(),clause.into()),super::LogField::String("purgeStartWith".into(),start.into()),super::LogField::String("purgeNext".into(),next.into())]);
     }
     Ok((result.map(|t| t.and_utc().timestamp()), true))

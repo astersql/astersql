@@ -4031,9 +4031,35 @@ fn materialized_schedule_runtime_uses_schedule_sql_mode() {
 
 #[test]
 fn advisory_lock_contention_preserves_only_the_owner() {
+    use super::system_session::{SystemSessionCallbacks, SystemSessionPool};
+
     let f = Fixture::new();
+    // Count only this pair's checkouts. Other background tasks can borrow
+    // system sessions independently of either GET_LOCK attempt.
+    let active = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let pool = SystemSessionPool::new_with_callbacks(
+        f.domain.clone(),
+        SystemSessionCallbacks {
+            borrowed: {
+                let active = active.clone();
+                Arc::new(move |session| {
+                    assert!(active.lock().unwrap().insert(session.session_id()));
+                })
+            },
+            returned: {
+                let active = active.clone();
+                Arc::new(move |id| {
+                    assert!(active.lock().unwrap().remove(&id));
+                })
+            },
+            ..Default::default()
+        },
+    );
     let owner = ConcreteSession::new(f.domain.clone());
     let contender = ConcreteSession::new(f.domain.clone());
+    owner.set_advisory_session_pool(pool.clone());
+    contender.set_advisory_session_pool(pool.clone());
+    assert!(active.lock().unwrap().is_empty());
     owner
         .connection_id
         .store(101, std::sync::atomic::Ordering::Release);
@@ -4054,6 +4080,8 @@ fn advisory_lock_contention_preserves_only_the_owner() {
         vec![vec!["1"]]
     );
     assert_eq!(held(), Some((owner.connection_id(), 1)));
+    let owner_leases = active.lock().unwrap().clone();
+    assert_eq!(owner_leases.len(), 1);
     for timeout in [1, 0] {
         assert_eq!(
             query(
@@ -4063,6 +4091,7 @@ fn advisory_lock_contention_preserves_only_the_owner() {
             vec![vec!["0"]]
         );
         assert_eq!(held(), Some((owner.connection_id(), 1)));
+        assert_eq!(*active.lock().unwrap(), owner_leases);
         assert_eq!(
             query(&contender, "select release_lock('mygloballock')"),
             vec![vec!["0"]]
@@ -4073,6 +4102,8 @@ fn advisory_lock_contention_preserves_only_the_owner() {
         vec![vec!["1"]]
     );
     assert_eq!(held(), None);
+    assert!(active.lock().unwrap().is_empty());
+    pool.close();
 }
 
 #[test]

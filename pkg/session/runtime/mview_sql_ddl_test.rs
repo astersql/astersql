@@ -438,11 +438,31 @@ fn alter_purge_schedule_uses_definition_mode_in_utc() {
     let (f, s) = setup(&[
         "create table t(a int)",
         "create materialized view log on t(a)",
+    ]);
+    EnableMockDDLForTest(&f.domain).unwrap();
+    reject(
+        &s,
+        "alter materialized view log on t purge start with 1 next date_add(now(),interval 1 hour)",
+        "PURGE START WITH expression must return DATE/DATETIME/TIMESTAMP",
+    );
+    reject(
+        &s,
+        "alter materialized view log on t purge next 300",
+        "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP",
+    );
+    reject(
+        &s,
+        "alter materialized view log on t purge immediate",
+        "PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG",
+    );
+    for sql in [
         "alter materialized view log on t purge start with current_date next date_add(now(),interval 1 hour)",
         "set time_zone='+08:00'",
         "set sql_mode='PIPES_AS_CONCAT'",
         "alter materialized view log on t purge next cast(date_add('2030-01-01',interval (1 || 2) day) as datetime)",
-    ]);
+    ] {
+        query(&s, sql);
+    }
     let table = f.domain.table_by_name("test", "$mlog$t").unwrap();
     assert_eq!(
         table
