@@ -24,6 +24,7 @@
 //! 补充要点5：collateCompatibilityTables 与 SQLPair 生成校对修复语句。
 //! 补充要点6：SchemaVersionPairT 连接上下游版本，驱动 schema update。
 
+use astersql_parser_types::mysql::{HasNotNullFlag, NotNullFlag};
 use std::collections::{HashMap, HashSet};
 
 use crate::stubs::{
@@ -713,6 +714,14 @@ pub fn CheckSysTableCompatibility(
             };
 
             let mut upstream_type = up_col.FieldType.clone();
+            if is_upgraded_nullable_column(SystemDB, &up.Name.L, up_col, down_col) {
+                log::Warn(&format!(
+                    "nullable column in backup data is NOT NULL in cluster: {}.{}",
+                    up.Name.O, down_col.Name.O
+                ));
+                upstream_type.AddFlag(NotNullFlag);
+                can_load = false;
+            }
             upstream_type.SetCollate(up_col.Collate.clone());
             let mut downstream_type = down_col.FieldType.clone();
             downstream_type.SetCollate(down_col.Collate.clone());
@@ -752,4 +761,87 @@ pub fn CheckSysTableCompatibility(
         }
     }
     Ok(can_load)
+}
+
+fn is_upgraded_nullable_column(
+    db: &str,
+    table: &str,
+    backup: &model::ColumnInfo,
+    cluster: &model::ColumnInfo,
+) -> bool {
+    db == SystemDB
+        && table == sysUserTableName
+        && matches!(
+            backup.Name.L.as_str(),
+            "create_role_priv"
+                | "drop_role_priv"
+                | "account_locked"
+                | "shutdown_priv"
+                | "reload_priv"
+                | "file_priv"
+                | "config_priv"
+                | "create_tablespace_priv"
+        )
+        && !HasNotNullFlag(backup.FieldType.GetFlag())
+        && HasNotNullFlag(cluster.FieldType.GetFlag())
+}
+
+/// Restricted count and write operations on the same restore session.
+pub trait SystemTableExecutor {
+    fn query_count(&mut self, sql: &str) -> Result<Option<i64>>;
+    fn execute(&mut self, sql: &str) -> Result<()>;
+}
+
+/// Logical restore into an existing system table after collation checks.
+pub fn ReplaceTemporaryTableToSystable(
+    session: &mut dyn SystemTableExecutor,
+    db: &str,
+    temporary_db: &str,
+    upstream: &model::TableInfo,
+    downstream: &model::TableInfo,
+) -> Result<()> {
+    let table = &upstream.Name.L;
+    // Empty sql_mode would coerce NULL to the implicit default during REPLACE.
+    let mut columns = Vec::new();
+    let mut conditions = Vec::new();
+    if db == SystemDB && table == sysUserTableName {
+        for backup in &upstream.Columns {
+            let Some(cluster) = downstream
+                .Columns
+                .iter()
+                .find(|c| c.Name.L == backup.Name.L)
+            else {
+                continue;
+            };
+            if is_upgraded_nullable_column(db, table, backup, cluster) {
+                columns.push(backup.Name.O.as_str());
+                conditions.push(format!("{} IS NULL", EncloseName(&backup.Name.L)));
+            }
+        }
+    }
+    if !conditions.is_empty() {
+        let sql = format!(
+            "SELECT COUNT(1) FROM {} WHERE {}",
+            EncloseDBAndTable(temporary_db, table),
+            conditions.join(" OR ")
+        );
+        let context = format!("failed to count NULL values in {db}.{table}");
+        let count = session
+            .query_count(&sql)
+            .map_err(|err| Error::Annotate(err, &context))?
+            .ok_or_else(|| Error::new(context))?;
+        if count > 0 {
+            return Err(berrors::ErrRestoreIncompatibleSys(format!(
+                "{count} rows of {db}.{table} in backup data have NULL in {}, which is NOT NULL in cluster",
+                columns.join(", ")
+            )));
+        }
+    }
+    session.execute(&BuildSystemTableReplaceSQL(
+        db,
+        temporary_db,
+        table,
+        upstream,
+        downstream,
+    )?)
 }

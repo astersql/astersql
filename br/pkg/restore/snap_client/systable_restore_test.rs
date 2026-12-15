@@ -99,6 +99,23 @@ fn materialized_view_maintenance_tables_are_unrecoverable() {
 /// 测试 `test_check_sys_table_compatibility`：锁定与 Go 对应场景一致的可观察行为。
 /// 关注前置 fixture、断言边界与失败时不应产生的副作用。
 fn test_check_sys_table_compatibility() {
+    use astersql_parser_types::mysql::{HasNotNullFlag, NotNullFlag};
+    let (backup, target) = upgraded_user_tables();
+    assert!(HasNotNullFlag(target.Columns[2].FieldType.GetFlag()));
+    assert!(
+        !CheckSysTableCompatibility(
+            std::slice::from_ref(&target),
+            std::slice::from_ref(&backup),
+            false
+        )
+        .unwrap()
+    );
+    assert!(!HasNotNullFlag(backup.Columns[2].FieldType.GetFlag()));
+    let mut nullable_host = target.clone();
+    nullable_host.Columns[0].FieldType.DelFlag(NotNullFlag);
+    let err = CheckSysTableCompatibility(&[target], &[nullable_host], false).unwrap_err();
+    assert_eq!(err.code, Some("BR:Restore:ErrRestoreIncompatibleSys"));
+
     let user = table(
         "user",
         vec![
@@ -581,4 +598,149 @@ fn monitor_analyze_defaults_bootstrap_version() {
     assert_eq!(last, unsafe {
         astersql_session::upgrade_def::currentBootstrapVersion
     });
+}
+
+fn upgraded_user_tables() -> (model::TableInfo, model::TableInfo) {
+    use astersql_parser_types::mysql::{NotNullFlag, TypeEnum};
+    let mut target = table(
+        "user",
+        vec![
+            typed_col("Host", "utf8mb4_bin", TypeVarchar),
+            typed_col("User", "utf8mb4_bin", TypeVarchar),
+            typed_col("CREATE_TABLESPACE_PRIV", "utf8mb4_bin", TypeEnum),
+        ],
+    );
+    target.Columns[2]
+        .FieldType
+        .SetElems(vec!["N".into(), "Y".into()]);
+    for column in &mut target.Columns {
+        column.FieldType.AddFlag(NotNullFlag);
+    }
+    let mut backup = target.clone();
+    backup.Columns[2].Name = model::CIStr::new("Create_tablespace_priv");
+    backup.Columns[2].FieldType.DelFlag(NotNullFlag);
+    (backup, target)
+}
+
+#[test]
+fn TestRestoreSystemSchemasRejectsNullInUpgradedNullableColumn() {
+    use crate::systable_restore::{ReplaceTemporaryTableToSystable, SystemTableExecutor};
+    struct RestoreSession {
+        temporary: (&'static str, &'static str, Option<char>),
+        users: Vec<(&'static str, &'static str, char)>,
+    }
+    impl SystemTableExecutor for RestoreSession {
+        fn query_count(&mut self, sql: &str) -> Result<Option<i64>, Error> {
+            assert_eq!(
+                sql,
+                "SELECT COUNT(1) FROM `__tidb_br_temporary_mysql`.`user` WHERE `create_tablespace_priv` IS NULL"
+            );
+            Ok(Some(i64::from(self.temporary.2.is_none())))
+        }
+        fn execute(&mut self, sql: &str) -> Result<(), Error> {
+            assert_eq!(
+                sql,
+                "REPLACE INTO `mysql`.`user`(`host`,`user`,`create_tablespace_priv`) SELECT `host`,`user`,`create_tablespace_priv` FROM `__tidb_br_temporary_mysql`.`user`;"
+            );
+            let (host, name, privilege) = self.temporary;
+            // Empty sql_mode would silently coerce NULL to the implicit default.
+            self.users.push((host, name, privilege.unwrap_or('N')));
+            Ok(())
+        }
+    }
+    let (backup, target) = upgraded_user_tables();
+    let restore = |session: &mut RestoreSession| {
+        ReplaceTemporaryTableToSystable(
+            session,
+            "mysql",
+            &TemporaryDBName("mysql").to_lowercase(),
+            &backup,
+            &target,
+        )
+    };
+    let mut session = RestoreSession {
+        temporary: ("%", "br_restore_null_tablespace", None),
+        users: vec![],
+    };
+    let err = restore(&mut session).unwrap_err();
+    assert_eq!(err.code, Some("BR:Restore:ErrRestoreIncompatibleSys"));
+    assert!(
+        err.msg
+            .contains("1 rows of mysql.user in backup data have NULL in Create_tablespace_priv")
+    );
+    assert!(session.users.is_empty());
+    session.temporary = ("%", "br_restore_tablespace", Some('Y'));
+    restore(&mut session).unwrap();
+    assert_eq!(session.users, [("%", "br_restore_tablespace", 'Y')]);
+}
+
+#[test]
+fn upgraded_nullable_count_errors_prevent_replace() {
+    use crate::systable_restore::{ReplaceTemporaryTableToSystable, SystemTableExecutor};
+    struct CountSession(Result<Option<i64>, Error>);
+    impl SystemTableExecutor for CountSession {
+        fn query_count(&mut self, sql: &str) -> Result<Option<i64>, Error> {
+            assert_eq!(
+                sql,
+                "SELECT COUNT(1) FROM `tmp`.`user` WHERE `create_tablespace_priv` IS NULL OR `file_priv` IS NULL"
+            );
+            self.0.clone()
+        }
+        fn execute(&mut self, _: &str) -> Result<(), Error> {
+            panic!("unexpected REPLACE")
+        }
+    }
+    let (mut backup, mut target) = upgraded_user_tables();
+    let mut file = backup.Columns[2].clone();
+    file.Name = model::CIStr::new("File_priv");
+    backup.Columns.push(file.clone());
+    file.FieldType
+        .AddFlag(astersql_parser_types::mysql::NotNullFlag);
+    target.Columns.insert(0, file);
+    let restore = |result| {
+        ReplaceTemporaryTableToSystable(&mut CountSession(result), "mysql", "tmp", &backup, &target)
+            .unwrap_err()
+    };
+    assert_eq!(
+        restore(Ok(None)).msg,
+        "failed to count NULL values in mysql.user"
+    );
+    let err = restore(Err(Error::with_code("query", "unavailable")));
+    assert_eq!(err.code, Some("query"));
+    assert_eq!(
+        err.msg,
+        "failed to count NULL values in mysql.user: unavailable"
+    );
+    assert!(restore(Ok(Some(2))).msg.contains(
+        "2 rows of mysql.user in backup data have NULL in Create_tablespace_priv, File_priv"
+    ));
+}
+
+#[test]
+fn upgraded_nullable_only_relaxes_nullability_for_user_privileges() {
+    for name in [
+        "create_role_priv",
+        "drop_role_priv",
+        "account_locked",
+        "shutdown_priv",
+        "reload_priv",
+        "file_priv",
+        "config_priv",
+        "create_tablespace_priv",
+    ] {
+        let (mut backup, mut target) = upgraded_user_tables();
+        backup.Columns[2].Name = model::CIStr::new(name);
+        target.Columns[2].Name = model::CIStr::new(name);
+        let check = |down: &model::TableInfo, up: &model::TableInfo| {
+            CheckSysTableCompatibility(std::slice::from_ref(down), std::slice::from_ref(up), false)
+        };
+        assert!(!check(&target, &backup).unwrap(), "{name}");
+        assert!(check(&backup, &target).unwrap(), "{name}");
+        let mut incompatible = backup.clone();
+        incompatible.Columns[2].FieldType.SetElems(vec!["X".into()]);
+        assert!(check(&target, &incompatible).is_err());
+        backup.Name = model::CIStr::new("db");
+        target.Name = backup.Name.clone();
+        assert!(check(&target, &backup).is_err());
+    }
 }
