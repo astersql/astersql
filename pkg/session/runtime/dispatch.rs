@@ -3930,6 +3930,67 @@ impl ConcreteSession {
         ))
     }
 
+    fn prepare_table_metadata(
+        &self,
+        statement: &dyn ast::Node,
+        sql: &str,
+        database: &str,
+    ) -> astersql_planner_core::PlanCacheStmt {
+        use astersql_planner_core::{PlanCacheStmt, PlanCacheTable};
+        let mut stmt = PlanCacheStmt::default();
+        stmt.SchemaVersion = self.domain.info_schema().SchemaMetaVersion();
+        // Named statements share cache entries by SQL, dialect and database.
+        // The refreshed table list and version map must remain statement-owned.
+        let state = self.state.borrow();
+        if let Some(template) = state.prepared_by_name.values().find(|candidate| {
+            candidate.sql == sql
+                && candidate.database == database
+                && candidate.dialect == self.sql_dialect()
+                && candidate.table_metadata.borrow().SchemaVersion == stmt.SchemaVersion
+        }) {
+            let cached = template.table_metadata.borrow();
+            crate::session::rebuild_prepare_table_metadata(&mut stmt, &cached);
+            return stmt;
+        }
+        drop(state);
+        let mut databases = Vec::new();
+        let mut names = Vec::new();
+        let mut tables = Vec::new();
+        for reference in Self::statement_tables(statement) {
+            let db = if reference.Schema.L.is_empty() {
+                database
+            } else {
+                &reference.Schema.L
+            };
+            let name = relation_name(&reference);
+            // Only physical tables contribute metadata (e.g. skip CTE aliases).
+            let Some(table) = self
+                .local_temporary_table(db, name)
+                .or_else(|| self.runtime_stats_table(db, name).map(|(_, t)| t))
+            else {
+                continue;
+            };
+            if stmt
+                .RelateVersion
+                .insert(table.ID, table.Revision)
+                .is_some()
+            {
+                continue;
+            }
+            databases.push(ast::NewCIStr(db));
+            names.push(ast::NewCIStr(name));
+            tables.push(PlanCacheTable {
+                database: ast::NewCIStr(db),
+                name: ast::NewCIStr(name),
+                id: table.ID,
+                revision: table.Revision,
+                ..Default::default()
+            });
+        }
+        stmt.SetDBNameAndTbls(databases, names, tables);
+        stmt
+    }
+
     /// Parse PREPARE and validate locking targets before registering the statement.
     /// 执行 PREPARE。
     pub(super) fn execute_prepare(&self, statement: &ast::PrepareStmt) -> SessionResult<()> {
@@ -3953,6 +4014,8 @@ impl ConcreteSession {
         self.check_select_lock_targets(statements[0].as_ref(), |db, table| {
             self.resolve_runtime_table(db, table)
         })?;
+        let database = self.current_database();
+        let table_metadata = self.prepare_table_metadata(statements[0].as_ref(), &sql, &database);
         let parsed = statements.into_iter().next().map(std::rc::Rc::from);
         let name = statement.Name.to_lowercase();
         let already_present = self.state.borrow().prepared_by_name.contains_key(&name);
@@ -3963,7 +4026,6 @@ impl ConcreteSession {
                 )));
             }
         }
-        let database = self.current_database();
         let replaced = self.state.borrow_mut().prepared_by_name.insert(
             name,
             NamedPreparedStatement {
@@ -3971,6 +4033,7 @@ impl ConcreteSession {
                 sql,
                 parsed,
                 database,
+                table_metadata: Rc::new(RefCell::new(table_metadata)),
                 planned: false,
                 planned_catalog_version: None,
                 last_parameter_shape: None,
@@ -4239,7 +4302,7 @@ impl ConcreteSession {
                 !state.transaction_write_keys.is_empty(),
             )
         };
-        let (sql, parsed, dialect, database, planned, last_parameter_shape, plan_cache) = {
+        let (sql, parsed, dialect, database, planned, last_parameter_shape, plan_cache, metadata) = {
             let state = self.state.borrow();
             let prepared = state.prepared_by_name.get(&name).ok_or_else(|| {
                 SessionError::new(format!(
@@ -4264,6 +4327,7 @@ impl ConcreteSession {
                 planned,
                 prepared.last_parameter_shape,
                 state.prepared_plan_cache,
+                Rc::clone(&prepared.table_metadata),
             )
         };
         self.state.borrow_mut().last_query_string = sql.clone();
@@ -4271,6 +4335,45 @@ impl ConcreteSession {
         for variable in &statement.UsingVars {
             arguments.push(self.execute_parameter(variable)?);
         }
+        let mut metadata = metadata.borrow_mut();
+        let changed = astersql_planner_core::planCachePreprocess(
+            &mut metadata,
+            |db, name| {
+                let table = self
+                    .local_temporary_table(&db.O, &name.O)
+                    .or_else(|| self.runtime_stats_table(&db.O, &name.O).map(|(_, t)| t))
+                    .ok_or_else(|| format!("Table '{db}.{name}' doesn't exist"))?;
+                Ok(astersql_planner_core::PlanCacheTable {
+                    database: db.clone(),
+                    name: name.clone(),
+                    id: table.ID,
+                    revision: table.Revision,
+                    ..Default::default()
+                })
+            },
+            |mut table| {
+                let locked = self.resolve_runtime_table(&table.database.O, &table.name.O)?;
+                table.id = locked.ID;
+                table.revision = locked.Revision;
+                Some(table)
+            },
+        )
+        .map_err(|err| SessionError::new(err.message))?;
+        metadata.SchemaVersion = self.domain.info_schema().SchemaMetaVersion();
+        let lock_failed = metadata
+            .RelateVersion
+            .values()
+            .any(|&version| version == u64::MAX);
+        drop(metadata);
+        if changed {
+            let mut state = self.state.borrow_mut();
+            if let Some(prepared) = state.prepared_by_name.get_mut(&name) {
+                prepared.planned = false;
+                prepared.cached_transaction_contexts.clear();
+                prepared.typed_plan_catalog_version = None;
+            }
+        }
+        let planned = planned && !changed;
         let lowered_template = sql.to_ascii_lowercase();
         let ignores_plan_cache = lowered_template.contains("ignore_plan_cache");
         let uncorrelated_subquery = lowered_template.contains("(select ");
@@ -4444,6 +4547,7 @@ impl ConcreteSession {
                 ));
         }
         let cache_allowed = plan_cache
+            && !changed
             && skip_reason.is_none()
             && partial_index_cacheable
             && partition_cacheable
@@ -4529,6 +4633,7 @@ impl ConcreteSession {
                 && let Some(prepared) = state.prepared_by_name.get_mut(&name)
             {
                 prepared.planned = plan_cache
+                    && !lock_failed
                     && skip_reason.is_none()
                     && partial_index_cacheable
                     && partition_cacheable

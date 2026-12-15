@@ -52,3 +52,38 @@ pub fn IsSafeToReusePointGetExecutor(
 ) -> bool {
     autocommit && !in_txn && !stale && stmt_version == schema_version
 }
+
+/// Refresh the table-dependent part of the cache key before lookup. The caller
+/// handles the catalog version separately and replans on either mismatch.
+pub fn planCachePreprocess(
+    stmt: &mut PlanCacheStmt,
+    mut resolve: impl FnMut(
+        &crate::ast::CIStr,
+        &crate::ast::CIStr,
+    ) -> Result<crate::PlanCacheTable, String>,
+    mut lock: impl FnMut(crate::PlanCacheTable) -> Option<crate::PlanCacheTable>,
+) -> Result<bool, crate::PlanCacheError> {
+    // Removing old IDs one at a time would erase an earlier entry after a swap.
+    stmt.RelateVersion.clear();
+    let mut changed = false;
+    for i in 0..stmt.DBName().len() {
+        let table = resolve(&stmt.DBName()[i], &stmt.TableNames()[i]).map_err(|err| {
+            crate::PlanCacheError::new(format!("Schema change caused error: {err}"))
+        })?;
+        let id = table.id;
+        let Some(current) = lock(table) else {
+            stmt.RelateVersion.insert(id, u64::MAX);
+            changed = true;
+            continue;
+        };
+        let previous = &mut stmt.metadata_lock_tables[i];
+        changed |= previous.id != current.id || previous.revision != current.revision;
+        stmt.RelateVersion.insert(current.id, current.revision);
+        *previous = current;
+    }
+    if changed {
+        stmt.PointGet.TakeExecutor();
+        stmt.PointGet.TakeColumnInfos();
+    }
+    Ok(changed)
+}

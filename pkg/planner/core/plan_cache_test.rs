@@ -113,3 +113,62 @@ fn test_get_plan_from_plan_cache_commit_c96e91d() {
         }
     }
 }
+
+#[test]
+fn test_plan_cache_preprocess_commit_87d45a1() {
+    use crate::{PlanCacheTable, planCachePreprocess};
+    let table = |name: &str, id, revision| PlanCacheTable {
+        database: ast::NewCIStr("db"),
+        name: ast::NewCIStr(name),
+        id,
+        revision,
+        ..Default::default()
+    };
+    let mut stmt = PlanCacheStmt::default();
+    stmt.SetDBNameAndTbls(
+        vec![ast::NewCIStr("db"); 2],
+        vec![ast::NewCIStr("a"), ast::NewCIStr("b")],
+        vec![table("a", 1, 7), table("b", 2, 7)],
+    );
+    stmt.RelateVersion.extend([(1, 7), (2, 7), (3, 9)]);
+    stmt.PointGet.CacheExecutor(());
+    stmt.PointGet.CacheColumnInfos(vec![()]);
+    let resolve = |db: &ast::CIStr, name: &ast::CIStr| {
+        assert_eq!(db.L, "db");
+        Ok(match name.L.as_str() {
+            "a" => table("a", 2, 7),
+            "b" => table("b", 1, 7),
+            _ => panic!("lost prepare-time name"),
+        })
+    };
+    assert!(planCachePreprocess(&mut stmt, resolve, Some).unwrap());
+    assert_eq!(
+        stmt.RelateVersion,
+        std::collections::HashMap::from([(2, 7), (1, 7)])
+    );
+    assert_eq!(stmt.Tbls()[0].id, 2);
+    assert!(stmt.PointGet.TakeExecutor().is_none());
+    assert!(stmt.PointGet.TakeColumnInfos().is_none());
+    assert!(!planCachePreprocess(&mut stmt, resolve, Some).unwrap());
+
+    assert!(
+        planCachePreprocess(&mut stmt, resolve, |mut t| {
+            t.revision += 1;
+            Some(t)
+        })
+        .unwrap()
+    );
+    assert_eq!(
+        stmt.RelateVersion,
+        std::collections::HashMap::from([(2, 8), (1, 8)])
+    );
+    assert!(planCachePreprocess(&mut stmt, resolve, |t| (t.id != 2).then_some(t)).unwrap());
+    assert_eq!(
+        stmt.RelateVersion,
+        std::collections::HashMap::from([(2, u64::MAX), (1, 7)])
+    );
+    assert_eq!(stmt.Tbls()[0].revision, 8);
+    let err = planCachePreprocess(&mut stmt, |_, _| Err("missing".into()), Some).unwrap_err();
+    assert_eq!(err.message, "Schema change caused error: missing");
+    assert!(stmt.RelateVersion.is_empty());
+}

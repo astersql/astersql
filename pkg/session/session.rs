@@ -413,3 +413,17 @@ impl cachedTableRenewLease {
         self.lease.iter().all(|lease| commit_ts < *lease)
     }
 }
+
+/// Rebuild only the metadata-lock inputs. The new AST and its table references
+/// belong to the new statement, even when the prepared SQL is identical.
+pub(crate) fn rebuild_prepare_table_metadata(
+    stmt: &mut astersql_planner_core::PlanCacheStmt,
+    cached: &astersql_planner_core::PlanCacheStmt,
+) {
+    stmt.SetDBNameAndTbls(
+        cached.DBName().to_vec(),
+        cached.TableNames().to_vec(),
+        cached.Tbls().to_vec(),
+    );
+    stmt.RelateVersion.clone_from(&cached.RelateVersion);
+}

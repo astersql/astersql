@@ -264,3 +264,47 @@ fn coalesce_plan_cache_update() {
     relaxed.Put("relaxed".to_owned(), value);
     assert!(relaxed.Get("relaxed", &signatures[1]).is_some());
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPlanCacheDirtyTables_rename_table() {
+    use astersql_testkit::mockstore::CreateMockStoreAndDomain;
+    use astersql_testkit::{Rows, TestKit};
+
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store.clone());
+    for sql in [
+        "use test",
+        "set session transaction_isolation = 'REPEATABLE-READ'",
+        "set session tidb_enable_prepared_plan_cache = 1",
+        "create table t (a int)",
+        "create table t_new (a int)",
+        "insert into t values (1)",
+        "insert into t_new values (2)",
+        "prepare s from 'select a from t where a < ? order by a'",
+        "set @a = 10",
+    ] {
+        tk.MustExec(sql, vec![]);
+    }
+    let execute = "execute s using @a";
+    let hit = "select @@last_plan_from_cache";
+    tk.MustQuery(execute, vec![]).Check(Rows(&["1"]));
+    tk.MustQuery(execute, vec![]).Check(Rows(&["1"]));
+    tk.MustQuery(hit, vec![]).Check(Rows(&["1"]));
+
+    let mut ddl = TestKit::new(store);
+    ddl.MustExec("use test", vec![]);
+    ddl.MustExec("rename table t to t_old", vec![]);
+    ddl.MustExec("rename table t_new to t", vec![]);
+
+    tk.MustExec("begin", vec![]);
+    tk.MustQuery(execute, vec![]).Check(Rows(&["2"]));
+    tk.MustQuery(execute, vec![]).Check(Rows(&["2"]));
+    tk.MustQuery(hit, vec![]).Check(Rows(&["1"]));
+    tk.MustExec("insert into t values (3)", vec![]);
+    tk.MustQuery(execute, vec![]).Check(Rows(&["2", "3"]));
+    tk.MustQuery(hit, vec![]).Check(Rows(&["0"]));
+    tk.MustQuery(execute, vec![]).Check(Rows(&["2", "3"]));
+    tk.MustQuery(hit, vec![]).Check(Rows(&["1"]));
+    tk.MustExec("rollback", vec![]);
+}

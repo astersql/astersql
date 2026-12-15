@@ -454,6 +454,7 @@ pub(super) struct NamedPreparedStatement {
     pub(super) sql: String,
     pub(super) parsed: Option<Rc<dyn ast::Node>>,
     pub(super) database: String,
+    pub(super) table_metadata: Rc<RefCell<astersql_planner_core::PlanCacheStmt>>,
     pub(super) planned: bool,
     /// Catalog version of the plan recorded by the last successful EXECUTE.
     pub(super) planned_catalog_version: Option<u64>,
@@ -1747,11 +1748,7 @@ impl ConcreteSession {
         Some(result)
     }
 
-    /// Register physical table names before specialized SQL execution paths.
-    pub(super) fn register_statement_mdl(&self, statement: &dyn ast::Node) -> SessionResult<()> {
-        if !astersql_sessionctx_vardef::IsMDLEnabled() {
-            return Ok(());
-        }
+    pub(super) fn statement_tables(statement: &dyn ast::Node) -> Vec<ast::TableName> {
         struct Tables(Vec<ast::TableName>);
         impl ast::Visitor for Tables {
             fn enter(&mut self, _: &dyn ast::Node) -> bool {
@@ -1767,8 +1764,16 @@ impl ConcreteSession {
         }
         let mut tables = Tables(Vec::new());
         statement.accept(&mut tables);
+        tables.0
+    }
+
+    /// Register physical table names before specialized SQL execution paths.
+    pub(super) fn register_statement_mdl(&self, statement: &dyn ast::Node) -> SessionResult<()> {
+        if !astersql_sessionctx_vardef::IsMDLEnabled() {
+            return Ok(());
+        }
         let current_database = self.current_database();
-        for table in tables.0 {
+        for table in Self::statement_tables(statement) {
             let database = if table.Schema.L.is_empty() {
                 &current_database
             } else {

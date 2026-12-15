@@ -693,3 +693,77 @@ mod advisory_lock_alignment {
         }
     }
 }
+
+#[test]
+fn test_rebuild_from_prepare_cache_commit_87d45a1() {
+    let (_, session) = crate::runtime::CreateAnalyzeSession().unwrap();
+    for sql in [
+        "use test",
+        "create table original (a int)",
+        "prepare first_stmt from 'select a from original'",
+        "prepare second_stmt from 'select a from original'",
+        "execute first_stmt",
+        "rename table original to renamed",
+    ] {
+        session.execute(sql).unwrap();
+    }
+    for name in ["first_stmt", "second_stmt"] {
+        let err = session
+            .execute(&format!("execute {name}"))
+            .err()
+            .expect("missing original table");
+        assert!(
+            err.to_string().contains("Schema change caused error:"),
+            "{err}"
+        );
+    }
+    session.execute("create table original (a int)").unwrap();
+    session.execute("execute second_stmt").unwrap();
+    session.execute("execute first_stmt").unwrap();
+}
+
+#[test]
+fn test_rebuild_from_prepare_cache_commit_87d45a1_independent_tables() {
+    use astersql_planner_core::{
+        PlanCacheStmt, PlanCacheTable, ast::NewCIStr, planCachePreprocess,
+    };
+    let mut cached = PlanCacheStmt::default();
+    cached.SetDBNameAndTbls(
+        vec![NewCIStr("test")],
+        vec![NewCIStr("t")],
+        vec![PlanCacheTable {
+            name: NewCIStr("t_old"),
+            id: 1,
+            revision: 8,
+            ..Default::default()
+        }],
+    );
+    cached.RelateVersion.insert(1, 8);
+    let mut rebuilt = PlanCacheStmt::default();
+    crate::session::rebuild_prepare_table_metadata(&mut rebuilt, &cached);
+    assert!(
+        planCachePreprocess(
+            &mut rebuilt,
+            |db, name| {
+                assert_eq!((db.L.as_str(), name.L.as_str()), ("test", "t"));
+                Ok(PlanCacheTable {
+                    name: name.clone(),
+                    id: 2,
+                    revision: 8,
+                    ..Default::default()
+                })
+            },
+            Some
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        rebuilt.RelateVersion,
+        std::collections::HashMap::from([(2, 8)])
+    );
+    assert_eq!(cached.Tbls()[0].id, 1);
+    assert_eq!(
+        cached.RelateVersion,
+        std::collections::HashMap::from([(1, 8)])
+    );
+}

@@ -431,7 +431,8 @@ pub struct PlanCacheStmt<ColumnInfo = (), Executor = (), FastPlan = ()> {
     has_subquery: bool,
     tables: Vec<PlanCacheTable>,
     db_names: Vec<ast::CIStr>,
-    metadata_lock_tables: Vec<PlanCacheTable>,
+    table_names: Vec<ast::CIStr>,
+    pub(crate) metadata_lock_tables: Vec<PlanCacheTable>,
 }
 
 impl<ColumnInfo, Executor, FastPlan> Default for PlanCacheStmt<ColumnInfo, Executor, FastPlan> {
@@ -461,6 +462,7 @@ impl<ColumnInfo, Executor, FastPlan> Default for PlanCacheStmt<ColumnInfo, Execu
             has_subquery: false,
             tables: Vec::new(),
             db_names: Vec::new(),
+            table_names: Vec::new(),
             metadata_lock_tables: Vec::new(),
         }
     }
@@ -518,15 +520,24 @@ impl<ColumnInfo, Executor, FastPlan> PlanCacheStmt<ColumnInfo, Executor, FastPla
         &self.metadata_lock_tables
     }
 
+    /// Names are fixed at PREPARE even when EXECUTE replaces the table metadata.
+    pub fn TableNames(&self) -> &[ast::CIStr] {
+        &self.table_names
+    }
+
     /// EXECUTE may replace refreshed table entries and must not mutate a
     /// cached template's backing storage.
     /// EXECUTE 可替换刷新后的表条目，不得改写缓存模板的底层存储。
     pub fn SetDBNameAndTbls(
         &mut self,
         database_names: Vec<ast::CIStr>,
+        table_names: Vec<ast::CIStr>,
         tables: Vec<PlanCacheTable>,
     ) {
+        assert_eq!(database_names.len(), tables.len());
+        assert_eq!(table_names.len(), tables.len());
         self.db_names = database_names;
+        self.table_names = table_names;
         self.metadata_lock_tables = tables;
     }
 
@@ -734,7 +745,17 @@ pub fn GeneratePlanCacheStmtWithAST(
     statement.ForUpdateRead = input.for_update_read;
     statement.SnapshotTSEvaluator = input.snapshot_ts_evaluator;
     statement.CollectPlanCacheStmtInfo(input.limits, input.has_subquery, input.referenced_tables);
-    statement.SetDBNameAndTbls(input.database_names, input.metadata_lock_tables);
+    if input.database_names.len() != input.metadata_lock_tables.len() {
+        return Err(PlanCacheError::new(
+            "missing database for metadata lock table",
+        ));
+    }
+    let mut names = Vec::with_capacity(input.metadata_lock_tables.len());
+    for table in &input.metadata_lock_tables {
+        names.push(table.name.clone());
+        statement.RelateVersion.insert(table.id, table.revision);
+    }
+    statement.SetDBNameAndTbls(input.database_names, names, input.metadata_lock_tables);
     runtime.CheckPreparedPrivileges(&statement)?;
     Ok((statement, plan, parameter_count))
 }

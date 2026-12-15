@@ -211,3 +211,20 @@ fn prepared_binding_key_is_captured_before_build_and_without_plan_cache() {
     .unwrap();
     assert_eq!(statement.BindingInfo, PlanCacheBindingInfo::default());
 }
+
+#[test]
+fn test_plan_cache_preprocess_commit_87d45a1_prepare_names() {
+    let input = PlanCachePrepareInput {
+        database_names: vec![ast::NewCIStr("db")],
+        metadata_lock_tables: vec![PlanCacheTable {
+            name: ast::NewCIStr("Original"),
+            id: 1,
+            revision: 9,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (stmt, _, _) = GeneratePlanCacheStmtWithAST(&PrepareBindingRuntime, input).unwrap();
+    assert_eq!(stmt.TableNames(), &[ast::NewCIStr("Original")]);
+    assert_eq!(stmt.RelateVersion.get(&1), Some(&9));
+}
