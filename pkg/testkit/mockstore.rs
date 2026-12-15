@@ -1846,6 +1846,7 @@ impl AnalyzeStatsStore {
             ("db", CreateDBTable),
             ("tables_priv", CreateTablesPrivTable),
             ("global_grants", CreateGlobalGrantsTable),
+            ("role_edges", astersql_meta_metadef::CreateRoleEdgesTable),
         ] {
             bootstrap.execute(definition, &[]).unwrap_or_else(|error| {
                 panic!("bootstrap mysql.{name} for privilege test: {error}")

@@ -2496,7 +2496,7 @@ impl ConcreteSession {
             )));
         }
 
-        let table_id = prepared
+        let (table_id, table_db, table_name) = prepared
             .Ast
             .with_node(|statement| {
                 let select = statement.as_any().downcast_ref::<ast::SelectStmt>()?;
@@ -2511,7 +2511,7 @@ impl ConcreteSession {
                     source.Source.Schema.L.as_str()
                 };
                 self.snapshot_table(&planning_schema, schema, relation_name(&source.Source))
-                    .map(|table| table.ID)
+                    .map(|table| (table.ID, schema.to_owned(), table.Name.O.clone()))
             })
             .flatten()
             .ok_or_else(|| SessionError::new("prepared SELECT table is absent from infoschema"))?;
@@ -2607,6 +2607,10 @@ impl ConcreteSession {
         let from_plan_cache = cached_value.is_some();
 
         let (physical, cost) = if from_plan_cache {
+            // A shared physical plan can hit even on the first EXECUTE in this session.
+            if self.sql_dialect() != ast::SqlDialect::PostgreSQL {
+                self.check_cached_select_privilege(&table_db, &table_name)?;
+            }
             let physical = cached_value
                 .as_ref()
                 .expect("cache state checked")

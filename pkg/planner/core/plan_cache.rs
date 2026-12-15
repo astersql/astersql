@@ -10,6 +10,18 @@
 
 use crate::{Datum, PlanCacheStmt, PlanCacheValue};
 
+/// Recheck the prepare-time table names against the caller's current grants.
+/// A cached PointGet executor never carries authorization across executions.
+pub fn CheckCachedSelectPrivileges<E>(
+    stmt: &PlanCacheStmt,
+    mut verify: impl FnMut(&str, &str) -> Result<(), E>,
+) -> Result<(), E> {
+    for (db, table) in stmt.DBName().iter().zip(stmt.TableNames()) {
+        verify(&db.O, &table.O)?;
+    }
+    Ok(())
+}
+
 /// Restore lock scope after a cached physical plan has been restored successfully.
 pub fn RestoreCachedLockTargets(
     stmt_ctx: &stmtctx_dependency::StatementContext,

@@ -246,3 +246,25 @@ fn test_plan_cache_preprocess_commit_40c5806() {
     refresh(&mut stmt, 1);
     assert_eq!(first, key(&stmt));
 }
+
+#[test]
+fn test_get_plan_from_plan_cache_commit_032f17c() {
+    let mut stmt = PlanCacheStmt::default();
+    stmt.SetDBNameAndTbls(
+        vec![ast::NewCIStr("test")],
+        vec![ast::NewCIStr("t")],
+        vec![crate::PlanCacheTable::default()],
+    );
+    stmt.PointGet.CacheExecutor(());
+    let check = |allowed| {
+        crate::CheckCachedSelectPrivileges(&stmt, |db, table| {
+            assert_eq!((db, table), ("test", "t"));
+            if allowed { Ok(()) } else { Err(1142) }
+        })
+    };
+    assert_eq!(check(true), Ok(()));
+    assert_eq!(check(false), Err(1142));
+    assert_eq!(check(true), Ok(()));
+    assert_eq!(stmt.PointGet.TakeExecutor(), Some(()));
+    assert_eq!(check(false), Err(1142));
+}

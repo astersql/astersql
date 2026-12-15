@@ -4337,6 +4337,32 @@ impl ConcreteSession {
         )))
     }
 
+    pub(super) fn check_cached_select_privilege(&self, db: &str, table: &str) -> SessionResult<()> {
+        let (Some(user), Some(host)) = (
+            self.login_user.as_deref(),
+            self.authenticated_host.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        if runtime_privilege_handle(&self.domain)
+            .Get()
+            .RequestVerification(
+                &self.active_roles.borrow(),
+                user,
+                host,
+                db,
+                table,
+                "",
+                astersql_privilege_privileges::SelectPriv,
+            )
+        {
+            return Ok(());
+        }
+        Err(SessionError::new(format!(
+            "[planner:1142]SELECT command denied to user '{user}'@'{host}' for table '{table}'"
+        )))
+    }
+
     /// Go `EXECUTE stmt USING @v`: binds the user variables into the parameter
     /// markers and runs the statement. A prepared plan-cache hit replays the
     /// cached plan, so no logical optimization -- and therefore no
@@ -4571,7 +4597,6 @@ impl ConcreteSession {
         metadata.StmtCacheable =
             skip_reason.is_none() && partial_index_cacheable && partition_cacheable;
         let schema_key = self.plan_cache_schema_key(&mut metadata, parsed.as_ref(), plan_cache);
-        drop(metadata);
         let planned = !changed && {
             let state = self.state.borrow();
             state.prepared_by_name.values().any(|candidate| {
@@ -4610,6 +4635,12 @@ impl ConcreteSession {
             && !negative_equality_parameter
             && !parameter_shape_changed;
         let mut from_plan_cache = cache_allowed && planned;
+        if from_plan_cache && prepared_select.is_some() && dialect != ast::SqlDialect::PostgreSQL {
+            astersql_planner_core::CheckCachedSelectPrivileges(&metadata, |db, table| {
+                self.check_cached_select_privilege(db, table)
+            })?;
+        }
+        drop(metadata);
         {
             let mut state = self.state.borrow_mut();
             state.skip_predicate_collection = from_plan_cache;

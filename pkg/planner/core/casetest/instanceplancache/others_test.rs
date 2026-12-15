@@ -298,12 +298,12 @@ pub fn TestInstancePlanCacheSchemaChange() {
     check_cache(&harness.tk, "1");
 }
 
-/// Match the Go fixture without adding data or changing the prepared SQL.
-fn privilege_harness() -> Harness {
+/// Shared privilege fixture for both cache modes.
+fn privilege_harness(enabled: u8) -> Harness {
     let mut harness = Harness::new_with_privileges();
     exec(
         &mut harness.tk,
-        "set global tidb_enable_instance_plan_cache=1",
+        &format!("set global tidb_enable_instance_plan_cache={enabled}"),
     );
     exec(&mut harness.tk, "create table t (a int, primary key(a))");
     harness
@@ -327,19 +327,85 @@ fn authenticated_session(
 
 #[test]
 pub fn TestInstancePlanCachePrivilegeChanges() {
-    let mut harness = privilege_harness();
-    exec(&mut harness.tk, "create user 'u1'");
-    exec(&mut harness.tk, "grant select on test.t to 'u1'");
-    let mut u1 = authenticated_session(&harness, "u1", "%");
-    exec(&mut u1, "prepare st from 'select a from test.t where a<1'");
-    query(&u1, "execute st").Check(Vec::<Vec<&str>>::new());
-    query(&u1, "execute st").Check(Vec::<Vec<&str>>::new());
-    check_cache(&u1, "1");
-    exec(&mut harness.tk, "revoke select on test.t from 'u1'");
-    u1.MustExecToErr("execute st");
-    exec(&mut harness.tk, "grant select on test.t to 'u1'");
-    query(&u1, "execute st").Check(Vec::<Vec<&str>>::new());
-    check_cache(&u1, "1");
+    for enabled in [0, 1] {
+        let mut harness = privilege_harness(enabled);
+        exec(&mut harness.tk, "insert into t values(0)");
+        exec(&mut harness.tk, "create user 'u1'");
+        exec(&mut harness.tk, "grant select on test.t to 'u1'");
+        let mut u1 = authenticated_session(&harness, "u1", "%");
+        exec(&mut u1, "prepare st from 'select a from test.t where a<1'");
+        for _ in 0..2 {
+            query(&u1, "execute st").Check(vec![vec!["0"]]);
+        }
+        check_cache(&u1, "1");
+
+        exec(&mut u1, "set @point_key=0");
+        exec(
+            &mut u1,
+            "prepare point_stmt from 'select * from test.t where a=?'",
+        );
+        let point = "execute point_stmt using @point_key";
+        for _ in 0..2 {
+            query(&u1, point).Check(vec![vec!["0"]]);
+        }
+        check_cache(&u1, "1");
+
+        // An explicit column also exercises the typed KV adapter, which excludes wildcards.
+        exec(
+            &mut u1,
+            "prepare typed_point from 'select a from test.t where a=?'",
+        );
+        let typed = "execute typed_point using @point_key";
+        for _ in 0..2 {
+            query(&u1, typed).Check(vec![vec!["0"]]);
+        }
+        check_cache(&u1, "1");
+        // The second session has no local hit and can reuse the shared physical plan.
+        let mut other = (enabled == 1).then(|| {
+            let mut tk = authenticated_session(&harness, "u1", "%");
+            exec(&mut tk, "set @point_key=0");
+            exec(
+                &mut tk,
+                "prepare typed_point from 'select a from test.t where a=?'",
+            );
+            tk
+        });
+        exec(&mut harness.tk, "revoke select on test.t from 'u1'");
+        if let Some(tk) = &mut other {
+            tk.MustContainErrMsg(typed, "[planner:1142]");
+        }
+        u1.MustContainErrMsg(typed, "[planner:1142]");
+        u1.MustContainErrMsg(point, "[planner:1142]");
+        u1.MustExecToErr("execute st");
+
+        exec(&mut harness.tk, "grant select on test.t to 'u1'");
+        query(&u1, "execute st").Check(vec![vec!["0"]]);
+        check_cache(&u1, "1");
+        query(&u1, point).Check(vec![vec!["0"]]);
+        check_cache(&u1, "1");
+
+        exec(&mut harness.tk, "revoke select on test.t from 'u1'");
+        exec(&mut harness.tk, "create role 'point_reader'");
+        exec(&mut harness.tk, "grant select on test.t to 'point_reader'");
+        exec(&mut harness.tk, "grant 'point_reader' to 'u1'");
+        exec(&mut u1, "set role all");
+        query(&u1, point).Check(vec![vec!["0"]]);
+        exec(&mut u1, "set role none");
+        u1.MustContainErrMsg(point, "[planner:1142]");
+        exec(&mut u1, "set role all");
+        query(&u1, point).Check(vec![vec!["0"]]);
+
+        exec(
+            &mut u1,
+            "prepare literal_point from 'select * from test.t where a=0'",
+        );
+        query(&u1, "execute literal_point").Check(vec![vec!["0"]]);
+        exec(
+            &mut harness.tk,
+            "revoke select on test.t from 'point_reader'",
+        );
+        u1.MustContainErrMsg("execute literal_point", "[planner:1142]");
+    }
 }
 
 #[test]
@@ -372,7 +438,7 @@ pub fn TestInstancePlanCacheDifferentCharset() {
 
 #[test]
 pub fn TestInstancePlanCacheDifferentUsers() {
-    let mut harness = privilege_harness();
+    let mut harness = privilege_harness(1);
     for account in ["'u1'", "'u1'@'localhost'", "'u2'"] {
         exec(&mut harness.tk, &format!("create user {account}"));
         exec(
