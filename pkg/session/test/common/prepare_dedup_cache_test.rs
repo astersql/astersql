@@ -293,3 +293,50 @@ fn protocol_prepare_execute_close_loop_matches_go_results() {
         tk.Session().DropPreparedStmt(id).expect("drop loop handle");
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPrepareStmtDedupCacheClientCharset() {
+    let (_domain, session) = CreateAnalyzeSession().unwrap();
+    for sql in [
+        "set tidb_enable_cache_prepare_stmt=on",
+        "set tidb_enable_prepared_plan_cache=off",
+        "set character_set_connection=utf8mb4",
+        "set collation_connection=utf8mb4_bin",
+        "set character_set_client=gbk",
+    ] {
+        session.execute(sql).unwrap();
+    }
+    let query = b"select length('\xd6\xd0'), '\xd6\xd0' as value";
+    let run = || {
+        let (id, count, fields) = session.prepare_protocol_statement_bytes(query).unwrap();
+        assert_eq!(count, 0);
+        let mut sets = session.execute_protocol_statement(id, &[]).unwrap();
+        assert_eq!(sets.len(), 1);
+        let row = sets[0].Next().unwrap().unwrap();
+        assert!(sets[0].Next().unwrap().is_none());
+        sets[0].Close().unwrap();
+        (
+            row[0].parse::<i64>().unwrap(),
+            row[1].clone(),
+            fields[1].column.FieldType.GetFlen(),
+        )
+    };
+    for _ in 0..2 {
+        let (length, value, _) = run();
+        assert_eq!(length, 3);
+        assert_eq!(value, "中");
+    }
+    session.execute("set character_set_client=latin1").unwrap();
+    session
+        .execute("set tidb_enable_cache_prepare_stmt=off")
+        .unwrap();
+    let expected = run();
+    assert_ne!(expected.1, "中");
+    session
+        .execute("set tidb_enable_cache_prepare_stmt=on")
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(run(), expected);
+    }
+}

@@ -26,6 +26,25 @@ use std::time::Duration;
 use std::time::Instant;
 use stmtctx_dependency::StatementContext;
 
+/// Raw SQL can contain non-UTF-8 client bytes. Keep the exact Go key layout.
+pub fn PrepareDedupCacheKey(
+    sql: &[u8],
+    charset: &str,
+    collation: &str,
+    current_db: &str,
+    client_charset: &str,
+    sql_mode: u64,
+) -> Vec<u8> {
+    let mut key = sql.to_vec();
+    for part in [charset, collation, current_db, client_charset] {
+        key.push(0);
+        key.extend_from_slice(part.as_bytes());
+    }
+    key.push(0);
+    key.extend_from_slice(&sql_mode.to_le_bytes());
+    key
+}
+
 /// Supplies one shard per row-ID allocation and reuses it until the step is consumed.
 pub struct RowIdShardGenerator {
     next_seed: u64,

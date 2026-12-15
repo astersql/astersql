@@ -1986,8 +1986,83 @@ impl ConcreteSession {
         sql: &str,
         supplied: &[u32],
     ) -> SessionResult<(u64, usize, Vec<ConcreteResultField>)> {
+        self.prepare_protocol_bytes_with_types(sql.as_bytes(), supplied)
+    }
+
+    /// The client encoding applies before SQL can be represented by a Rust str.
+    pub fn prepare_protocol_statement_bytes(
+        &self,
+        sql: &[u8],
+    ) -> SessionResult<(u64, usize, Vec<ConcreteResultField>)> {
+        self.prepare_protocol_bytes_with_types(sql, &[])
+    }
+
+    fn prepare_protocol_bytes_with_types(
+        &self,
+        raw: &[u8],
+        supplied: &[u32],
+    ) -> SessionResult<(u64, usize, Vec<ConcreteResultField>)> {
+        use astersql_parser_charset::encoding::{FindEncoding, OpDecode, OpReplaceNoErr};
+        use astersql_sessionctx_vardef as vars;
+
         self.begin_pg_date_statement();
-        let (statements, parser_warnings) = self.parse_protocol_sql(sql).map_err(|error| {
+        let mut dedup = None;
+        let decoded;
+        let sql;
+        let parsed = if self.sql_dialect() == ast::SqlDialect::MySQL {
+            let get = |name| {
+                self.session_vars
+                    .GetSessionOrGlobalSystemVar((), name)
+                    .unwrap_or_default()
+            };
+            let client = get(vars::CharacterSetClient).to_ascii_lowercase();
+            let charset = get(vars::CharacterSetConnection);
+            let collation = get(vars::CollationConnection);
+            let mode = astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
+                .map_err(|error| session_error("parse protocol sql_mode", error))?;
+            if self.state.borrow().cache_prepare_stmt {
+                let key = astersql_sessionctx_variable::session::PrepareDedupCacheKey(
+                    raw,
+                    &charset,
+                    &collation,
+                    &self.current_database(),
+                    &client,
+                    mode.0 as u64,
+                );
+                dedup = Some((key, self.domain.info_schema().SchemaMetaVersion()));
+            }
+            // Normalize once, before parsing, so execution can safely reparse the
+            // saved SQL even after a later SET character_set_client.
+            sql = if raw.is_ascii() || matches!(client.as_str(), "" | "utf8" | "utf8mb4") {
+                std::str::from_utf8(raw).map_err(|e| session_error("decode prepared SQL", e))?
+            } else {
+                let bytes = FindEncoding(&client)
+                    .Transform(&mut Vec::new(), raw, OpDecode)
+                    .map_err(|e| session_error("decode prepared SQL", e))?;
+                // TiDB latin1 passes bytes through to the connection converter.
+                let bytes = FindEncoding("utf8mb4")
+                    .Transform(&mut Vec::new(), &bytes, OpReplaceNoErr)
+                    .map_err(|e| session_error("convert prepared SQL", e))?;
+                decoded = String::from_utf8(bytes)
+                    .map_err(|e| session_error("decode prepared SQL", e))?;
+                &decoded
+            };
+            super::parse_with_params(
+                sql,
+                mode,
+                self.sql_dialect(),
+                &[],
+                &[
+                    &astersql_parser::CharsetConnection(charset),
+                    &astersql_parser::CollationConnection(collation),
+                    &astersql_parser::CharsetClient("utf8mb4".into()),
+                ],
+            )
+        } else {
+            sql = std::str::from_utf8(raw).map_err(|e| session_error("decode prepared SQL", e))?;
+            self.parse_protocol_sql(sql)
+        };
+        let (statements, parser_warnings) = parsed.map_err(|error| {
             let hidden_mysql_function = error.mysql_hidden_function().is_some();
             let error = self.normalize_mysql_function_parse_error(error);
             // Unknown functions retain the normalized 1305 diagnostic for
@@ -2126,7 +2201,19 @@ impl ConcreteSession {
         let description_statement = returning_analysis
             .as_ref()
             .map_or(statement, |nodes| &nodes[0]);
-        let mut fields = if self.sql_dialect() == ast::SqlDialect::PostgreSQL
+        // Always reparse and resolve the new statement. Only the result
+        // description is reusable across IDs in the current schema.
+        let cached = dedup.as_ref().and_then(|(key, version)| {
+            let state = self.state.borrow();
+            state
+                .prepare_cache
+                .iter()
+                .find(|entry| entry.key == *key && entry.schema_version == *version)
+                .map(|entry| entry.fields.clone())
+        });
+        let mut fields = if let Some(fields) = cached {
+            fields
+        } else if self.sql_dialect() == ast::SqlDialect::PostgreSQL
             && let Some(insert) = description_statement
                 .as_any()
                 .downcast_ref::<ast::InsertStmt>()
@@ -2443,6 +2530,22 @@ impl ConcreteSession {
                 state.current_warnings.extend(parser_warnings);
                 state.last_warnings = state.current_warnings.clone();
             }
+        }
+        if let Some((key, schema_version)) = dedup {
+            let capacity = self
+                .session_vars
+                .GetSystemVar(vars::TiDBSessionPlanCacheSize)
+                .and_then(|size| size.parse().ok())
+                .unwrap_or(vars::DefTiDBSessionPlanCacheSize as usize);
+            state.prepare_cache.retain(|entry| entry.key != key);
+            state
+                .prepare_cache
+                .push_front(super::session::PrepareCacheEntry {
+                    key,
+                    schema_version,
+                    fields: fields.clone(),
+                });
+            state.prepare_cache.truncate(capacity);
         }
         Ok((statement_id, parameter_count, fields))
     }
@@ -4598,6 +4701,9 @@ impl ConcreteSession {
                 Ok(astersql_sessionctx_vardef::InstancePlanCacheMaxMemSize
                     .Load()
                     .to_string())
+            }
+            astersql_sessionctx_vardef::TiDBEnableCachePrepareStmt => {
+                Ok(u8::from(self.state.borrow().cache_prepare_stmt).to_string())
             }
             "tidb_enable_prepared_plan_cache" => {
                 Ok(u8::from(self.state.borrow().prepared_plan_cache).to_string())
@@ -8021,7 +8127,11 @@ impl ConcreteSession {
                         .map_err(|error| SessionError::new(error.to_string()))?;
                     self.state.borrow_mut().sql_mode = formatted;
                 }
-                astersql_sessionctx_vardef::CharacterSetConnection
+                astersql_sessionctx_vardef::TiDBEnableCachePrepareStmt => {
+                    self.state.borrow_mut().cache_prepare_stmt = variable_is_on(&value);
+                }
+                astersql_sessionctx_vardef::CharacterSetClient
+                | astersql_sessionctx_vardef::CharacterSetConnection
                 | astersql_sessionctx_vardef::CharsetDatabase
                 | astersql_sessionctx_vardef::CollationConnection
                 | astersql_sessionctx_vardef::CollationDatabase

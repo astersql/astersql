@@ -139,7 +139,15 @@ pub(super) struct RuntimeForeignKeyDeleteCascade {
     pub deleted: Vec<HashMap<String, Option<String>>>,
 }
 
+pub(super) struct PrepareCacheEntry {
+    pub(super) key: Vec<u8>,
+    pub(super) schema_version: i64,
+    pub(super) fields: Vec<ConcreteResultField>,
+}
+
 pub(super) struct SessionState {
+    pub(super) cache_prepare_stmt: bool,
+    pub(super) prepare_cache: std::collections::VecDeque<PrepareCacheEntry>,
     /// Session-local schema catalog used by CREATE DATABASE/USE.
     pub(super) databases: BTreeSet<String>,
     /// Successful PG sequence values survive rollback, but never a new connection.
@@ -578,6 +586,8 @@ impl Default for SessionState {
             pessimistic_lock_ttl_expired_for_test: false,
             lock_wait_timeout_elapsed_for_test: false,
             prepared: HashMap::new(),
+            cache_prepare_stmt: astersql_sessionctx_vardef::DefEnableCachePrepareStmt,
+            prepare_cache: Default::default(),
             protocol_prepared_planned: HashMap::new(),
             prepared_planned: HashMap::new(),
             next_prepared_id: 1,

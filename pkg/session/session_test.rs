@@ -767,3 +767,25 @@ fn test_rebuild_from_prepare_cache_commit_87d45a1_independent_tables() {
         std::collections::HashMap::from([(1, 8)])
     );
 }
+
+#[test]
+fn test_prepare_stmt_commit_b0f09ba() {
+    let (_, session) = crate::runtime::CreateAnalyzeSession().unwrap();
+    session
+        .execute("set tidb_enable_cache_prepare_stmt=on")
+        .unwrap();
+    session.execute("set character_set_client=gbk").unwrap();
+    let run = || {
+        let (id, _, _) = session.prepare_protocol_statement("select '£'").unwrap();
+        let mut sets = session.execute_protocol_statement(id, &[]).unwrap();
+        let row = sets[0].Next().unwrap().unwrap();
+        sets[0].Close().unwrap();
+        (id, row)
+    };
+    let first = run();
+    let second = run();
+    assert_ne!(first.0, second.0);
+    assert_eq!(first.1, second.1);
+    session.execute("set character_set_client=utf8mb4").unwrap();
+    assert_ne!(first.1, run().1);
+}

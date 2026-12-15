@@ -79,3 +79,23 @@ fn retry_id_cursor_can_be_reset_through_shared_session_variables() {
     assert_eq!(copy.GetCurrAutoIncrementID(), (17, true));
     assert_eq!(copy.GetCurrAutoRandomID(), (23, true));
 }
+
+#[test]
+fn test_prepare_dedup_cache_key_commit_b0f09ba() {
+    let key = |client| {
+        super::PrepareDedupCacheKey(
+            b"\xd6\xd0",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "db",
+            client,
+            0x0807060504030201,
+        )
+    };
+    assert_eq!(
+        key("gbk"),
+        b"\xd6\xd0\0utf8mb4\0utf8mb4_bin\0db\0gbk\0\x01\x02\x03\x04\x05\x06\x07\x08"
+    );
+    assert_ne!(key("gbk"), key("latin1"));
+    assert_ne!(key("gbk"), key(""));
+}

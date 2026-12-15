@@ -1412,6 +1412,16 @@ fn parse_with_registered_declarations(
     dialect: ast::SqlDialect,
     registered: &[String],
 ) -> SessionResult<(Vec<Box<dyn ast::Node>>, Vec<SessionWarning>)> {
+    parse_with_params(sql, mode, dialect, registered, &[])
+}
+
+fn parse_with_params(
+    sql: &str,
+    mode: astersql_parser_mysql::r#const::SQLMode,
+    dialect: ast::SqlDialect,
+    registered: &[String],
+    params: &[&dyn astersql_parser::ParseParam],
+) -> SessionResult<(Vec<Box<dyn ast::Node>>, Vec<SessionWarning>)> {
     let normalized = sql.trim_start().to_ascii_lowercase();
     if normalized.starts_with("declare ") && normalized.contains(" cursor ") {
         return Err(SessionError::new("unsupported SQL cursor statement"));
@@ -1421,7 +1431,7 @@ fn parse_with_registered_declarations(
     #[cfg(test)]
     PARSED_DIALECTS.with(|observed| observed.borrow_mut().push(parser.sql_dialect()));
     parser
-        .ParseSQL(sql, &[])
+        .ParseSQL(sql, params)
         .map_err(|error| {
             if error
                 .downcast_ref::<astersql_parser::PostgreSQLCapabilityError>()
