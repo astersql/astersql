@@ -188,7 +188,7 @@ fn mview_complete_delta_apply_mapping_validation() {
         mappings(&p, &f, &t2)
             .unwrap_err()
             .to_string()
-            .contains("out of range")
+            .contains("!= writable ordinal 1")
     );
     let mut t2 = t.clone();
     t2.writable[1].as_mut().unwrap().offset = 3;
@@ -196,14 +196,16 @@ fn mview_complete_delta_apply_mapping_validation() {
         mappings(&p, &f, &t2)
             .unwrap_err()
             .to_string()
-            .contains("out of range")
+            .contains("!= writable ordinal 1")
     );
     let mut t2 = t.clone();
     t2.writable.swap(0, 2);
-    let m = mappings(&p, &f, &t2).unwrap();
-    assert_eq!(m.current, vec![3, 2, 1]);
-    assert_eq!(m.recomputed, vec![6, 5, 4]);
-    assert_eq!(m.compare, vec![0, 1]);
+    assert!(
+        mappings(&p, &f, &t2)
+            .unwrap_err()
+            .to_string()
+            .contains("offset 2 != writable ordinal 0")
+    );
 }
 #[test]
 fn mview_complete_delta_apply_production_mutations_preserve_keys_and_handles() {
@@ -657,6 +659,25 @@ fn port_fba22fa599_complete_names_and_float_values() {
                 vec![]
             },
             "type {tp}"
+        );
+    }
+}
+
+#[test]
+fn output_mlog_writer_offsets() {
+    let mut target = target_columns(&fields(2));
+    validate_writer_offsets(&target).unwrap();
+    for (a, b, message) in [
+        (1, 0, "offset 1 != writable ordinal 0"),
+        (0, 2, "offset 2 != writable ordinal 1"),
+    ] {
+        target.writable[0].as_mut().unwrap().offset = a;
+        target.writable[1].as_mut().unwrap().offset = b;
+        assert!(
+            validate_writer_offsets(&target)
+                .unwrap_err()
+                .to_string()
+                .contains(message)
         );
     }
 }

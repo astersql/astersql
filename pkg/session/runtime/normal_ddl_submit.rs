@@ -24,7 +24,11 @@ pub(super) fn submit_and_wait(
     state: Option<Arc<dyn submit::ServerState>>,
     job: &mut Job,
 ) -> Result<(), String> {
-    if job.tp == astersql_meta_model::group_3::ACTION_CREATE_MATERIALIZED_VIEW && job.table_id == 0
+    if matches!(
+        job.tp,
+        astersql_meta_model::group_3::ACTION_CREATE_MATERIALIZED_VIEW
+            | astersql_meta_model::group_3::ACTION_CREATE_MATERIALIZED_VIEW_LOG
+    ) && job.table_id == 0
     {
         use submit::SessionPool;
         let mut args: serde_json::Value =
@@ -227,13 +231,50 @@ impl super::ConcreteSession {
                         .ok_or_else(|| format!("missing table {id}"))
                 };
                 let current = lookup(info.ID).map_err(super::SessionError::new)?;
-                let updates = astersql_ddl::persistent_modify_column::related_column_updates(
-                    &current, old, &new, lookup,
-                )
-                .map_err(super::SessionError::new)?;
-                if !updates.is_empty() {
-                    job.involving_schema_info = std::iter::once(current.Name.L.clone())
-                        .chain(updates.into_iter().map(|t| t.Name.L))
+                let mut columns = vec![new];
+                if let Some(batch) = args["mview_batch"].as_array() {
+                    for value in batch {
+                        columns.push(
+                            serde_json::from_value(value.clone())
+                                .map_err(|e| super::SessionError::new(e.to_string()))?,
+                        );
+                    }
+                }
+                for (index, column) in columns.iter().enumerate() {
+                    let prior = if index == 0 {
+                        old
+                    } else {
+                        current
+                            .Columns
+                            .iter()
+                            .find(|c| c.Name.L == column.Name.L)
+                            .ok_or_else(|| super::SessionError::new("unknown batch column"))?
+                    };
+                    astersql_ddl::persistent_modify_column::related_column_updates(
+                        &current, prior, column, lookup,
+                    )
+                    .map_err(super::SessionError::new)?;
+                }
+                let mut pending = vec![current];
+                let mut seen = std::collections::BTreeSet::new();
+                let mut names = Vec::new();
+                while let Some(table) = pending.pop() {
+                    if !seen.insert(table.ID) {
+                        continue;
+                    }
+                    names.push(table.Name.L);
+                    if let Some(links) = table.MaterializedViewBase {
+                        for id in std::iter::once(links.MLogID)
+                            .chain(links.MViewIDs)
+                            .filter(|id| *id != 0)
+                        {
+                            pending.push(lookup(id).map_err(super::SessionError::new)?);
+                        }
+                    }
+                }
+                if names.len() > 1 {
+                    job.involving_schema_info = names
+                        .into_iter()
                         .map(|table| astersql_meta_model::group_3::InvolvingSchemaInfo {
                             database: job.schema_name.clone(),
                             table,
@@ -350,7 +391,11 @@ impl super::ConcreteSession {
             running.id = job.id;
         }
         if (action == 12 && !job.involving_schema_info.is_empty())
-            || action == astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW
+            || matches!(
+                action,
+                astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW
+                    | astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW_LOG
+            )
         {
             self.domain
                 .refresh_materialized_view_metadata()

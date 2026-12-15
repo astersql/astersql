@@ -308,7 +308,16 @@ impl JobScheduler {
                 };
                 let step =
                     worker.transit_persisted_job_step(session, lease, executor, &mut job, bytes);
-                let step = step.and_then(|version| executor.wait_synced(&job, version, lease));
+                let step = step.and_then(|version| {
+                    if job.tp == astersql_meta_model::group_3::ACTION_CREATE_MATERIALIZED_VIEW_LOG {
+                        astersql_testkit_testfailpoint::inject_value(
+                            "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
+                            &job.table_name,
+                        );
+                    }
+                    executor.wait_synced(&job, version, lease)
+                });
+                session.release_refresh_lock();
                 // An unfinished or failed step retains its conflict dependency;
                 // a failed step may have committed before schema sync failed.
                 let finished = matches!(

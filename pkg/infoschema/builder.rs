@@ -227,6 +227,18 @@ impl Builder {
                 } else if diff.old_table_id > 0 {
                     affected.extend(self.applyDropTable(diff.schema_id, diff.old_table_id));
                 }
+                // CREATE MLog publishes the owner link in the same transaction.
+                // Reload it on both publication and rollback, even for a cached MV.
+                if diff.action_type == ActionType::CreateMaterializedViewLog {
+                    for option in &diff.affected_options {
+                        affected.extend(self.apply_table_ids(
+                            metadata,
+                            option.schema_id,
+                            option.table_id,
+                            option.old_table_id,
+                        )?);
+                    }
+                }
             }
             // 主表更新后，再处理 AffectedOptions 中的其余表。
             ActionType::CreateTables => {

@@ -172,7 +172,8 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         }
         for id in &ids {
             let base = get(&meta, job, *id)?;
-            if base.View.is_some()
+            if base.MaterializedView.is_some()
+                || base.View.is_some()
                 || base.Sequence.is_some()
                 || base.TempTableType != astersql_meta_model::TempTableNone
             {

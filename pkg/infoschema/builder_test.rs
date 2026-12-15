@@ -509,3 +509,68 @@ fn drop_table_invalidates_owned_identity_sequence_from_affected_options() {
     assert!(schema.TableByID(100).is_none());
     assert!(schema.TableByID(101).is_none());
 }
+
+#[test]
+fn output_mlog_create_reloads_owner() {
+    for cache in [0, 1 << 30] {
+        let mut db = DBInfo {
+            id: 1,
+            name: CiString::new("testdb"),
+            tables: vec![mock_table(10, 1, "mv")],
+            ..Default::default()
+        };
+        let mut builder = NewBuilder(cache, NewData(), cache != 0);
+        builder.InitWithDBInfos(std::slice::from_mut(&mut db), Vec::new(), Vec::new(), 1);
+        let mut owner = (*mock_table(10, 1, "mv")).clone();
+        owner.model_meta = Some(Arc::new(astersql_meta_model::TableInfo {
+            ID: 10,
+            MaterializedView: Some(Default::default()),
+            MaterializedViewBase: Some(astersql_meta_model::MaterializedViewBaseInfo {
+                MLogID: 11,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let metadata = MockMetadata {
+            db: Some(db),
+            tables: [
+                ((1, 10), owner),
+                ((1, 11), (*mock_table(11, 1, "$mlog$mv")).clone()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let affected = builder
+            .ApplyDiff(
+                &metadata,
+                &SchemaDiff {
+                    version: 2,
+                    action_type: ActionType::CreateMaterializedViewLog,
+                    schema_id: 1,
+                    table_id: 11,
+                    affected_options: vec![AffectedOption {
+                        schema_id: 1,
+                        table_id: 10,
+                        old_schema_id: 1,
+                        old_table_id: 10,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(affected, vec![10, 11]);
+        let schema = builder.Build(2);
+        assert_eq!(
+            schema
+                .TableByID(10)
+                .unwrap()
+                .ModelMeta()
+                .unwrap()
+                .MaterializedViewBase
+                .as_ref()
+                .unwrap()
+                .MLogID,
+            11
+        );
+    }
+}

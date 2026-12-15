@@ -27,6 +27,96 @@ use std::time::{Duration, Instant, SystemTime};
 use astersql_meta_model::group_2::MViewRefreshSource;
 use astersql_util_mviewutil::refresh_source as source;
 
+/// Check committed schema diffs under the same advisory lock as CREATE MLog.
+pub(super) fn ensure_refresh_schema(session: &ConcreteSession) -> SessionResult<()> {
+    static RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let check = || {
+        session
+            .sql_killer
+            .HandleSignal()
+            .map_err(|e| SessionError::new(e.to_string()))
+    };
+    check()?;
+    let domain = &session.domain;
+    let snapshot = domain
+        .storage()
+        .with_storage(|store| store.CurrentVersion("global").map(|v| store.GetSnapshot(v)))
+        .map_err(|e| {
+            session_error(
+                "refresh materialized view: failed to get schema-check timestamp",
+                e,
+            )
+        })?;
+    let read = |name: &[u8]| match snapshot.Get(
+        &kv::Context::default(),
+        astersql_meta::transaction_meta_string_key(name),
+        &[],
+    ) {
+        Ok(raw) => Ok(Some(raw.Value)),
+        Err(e) if kv::IsErrNotFound(&e) => Ok(None),
+        Err(e) => Err(session_error(
+            "refresh materialized view: failed to read schema metadata",
+            e,
+        )),
+    };
+    let Some(raw) = read(b"SchemaVersionKey")? else {
+        return Ok(());
+    };
+    let mut required = std::str::from_utf8(&raw)
+        .map_err(|e| SessionError::new(e.to_string()))?
+        .parse::<i64>()
+        .map_err(|e| SessionError::new(e.to_string()))?;
+    let current = domain.info_schema().SchemaMetaVersion();
+    while required > current {
+        check()?;
+        if read(format!("Diff:{required}").as_bytes())?.is_some_and(|v| !v.is_empty()) {
+            break;
+        }
+        required -= 1;
+    }
+    if domain.info_schema().SchemaMetaVersion() >= required {
+        return Ok(());
+    }
+    let _guard = RELOAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    check()?;
+    if domain.info_schema().SchemaMetaVersion() < required {
+        domain
+            .reload()
+            .map_err(|e| session_error("refresh materialized view: failed to reload schema", e))?;
+        let version = domain.info_schema().SchemaMetaVersion();
+        if version < required {
+            return Err(SessionError::new(format!(
+                "refresh materialized view: schema version {version} is behind required version {required}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_output_log(
+    table: &astersql_meta_model::TableInfo,
+    database: &str,
+    mode: Mode,
+) -> SessionResult<()> {
+    let Some(base) = &table.MaterializedViewBase else {
+        return Ok(());
+    };
+    let (operation, reason) = match mode {
+        Mode::CompleteInPlace if base.MLogID != 0 => ("IN PLACE", "a materialized view log"),
+        Mode::CompleteOutOfPlace if base.MLogID != 0 || !base.MViewIDs.is_empty() => (
+            "OUT OF PLACE",
+            "a materialized view log or dependent materialized view",
+        ),
+        _ => return Ok(()),
+    };
+    Err(SessionError::new(format!(
+        "refresh materialized view complete {operation} is not supported for materialized view {database}.{} with {reason}",
+        table.Name.O
+    )))
+}
+
 fn sources(
     schema: astersql_infoschema::SchemaRef,
     id: i64,
@@ -498,6 +588,9 @@ impl RefreshMaterializedViewExec {
                 "refresh materialized view: invalid select sql",
             ));
         }
+        if mode == Mode::CompleteInPlace {
+            check_output_log(&table, &database, mode)?;
+        }
         self.session.check_refresh_base_select(info)?;
         let maintenance = ConcreteSession::new(self.session.domain.clone());
         let history = ConcreteSession::new(self.session.domain.clone());
@@ -524,7 +617,7 @@ impl RefreshMaterializedViewExec {
         let method = format!("{name} {}", if self.automatic { "auto" } else { "manual" });
         let started = Instant::now();
         let started_at = now_sql();
-        let lock_name = format!("mv_refresh_{}_{}", table.DBID, table.ID);
+        let lock_name = astersql_util_mviewutil::refresh_advisory_lock_name(table.DBID, table.ID);
         let mut job_id = 0;
         let mut history_started = false;
         let mut refresh_result = (0_u64, String::new());
@@ -561,11 +654,23 @@ impl RefreshMaterializedViewExec {
                     .is_none_or(|value| value != "1")
                 {
                     return Err(SessionError::new(format!(
-                        "another refresh is running for materialized view {database}.{}, please retry later",
+                        "another refresh or materialized view log creation is running for materialized view {database}.{}, please retry later",
                         table.Name.O
                     )));
                 }
                 acquired_lock = true;
+                ensure_refresh_schema(&self.session)?;
+                let table = self
+                    .session
+                    .domain
+                    .info_schema()
+                    .TableByID(table.ID)
+                    .ok_or_else(|| {
+                        SessionError::new("refresh materialized view target does not exist")
+                    })?
+                    .ModelMeta()
+                    .map_err(|e| SessionError::new(e.to_string()))?;
+                check_output_log(&table, &database, mode)?;
                 fault("mockRefreshMaterializedViewErrorBeforeInsertHist")?;
                 let locked = if mode == Mode::CompleteOutOfPlace {
                     read_refresh_info(&maintenance, table.ID, false)?

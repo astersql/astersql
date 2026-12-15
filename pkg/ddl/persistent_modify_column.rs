@@ -24,6 +24,8 @@ use astersql_parser_ast as ast;
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Args {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mview_batch: Vec<ColumnInfo>,
     column: Option<Box<ColumnInfo>>,
     old_column_id: i64,
     old_column_name: astersql_meta_model::ast::CIStr,
@@ -1070,40 +1072,58 @@ pub fn related_column_updates(
     mut lookup: impl FnMut(i64) -> Result<TableInfo, String>,
 ) -> Result<Vec<TableInfo>, String> {
     use astersql_parser_mysql::r#type as mysql;
-    let Some(links) = &base.MaterializedViewBase else {
-        return Ok(Vec::new());
-    };
-    let mut updates = Vec::new();
-    for id in std::iter::once(links.MLogID)
-        .chain(links.MViewIDs.iter().copied())
-        .filter(|id| *id != 0)
-    {
-        let mut table = lookup(id)?;
-        let offsets = related_offsets(&table, base.ID, old, new)?;
-        if offsets.is_empty() {
+    let mut pending = std::collections::VecDeque::from([(base.clone(), old.clone(), new.clone())]);
+    let mut visited = std::collections::HashSet::new();
+    let mut updates: Vec<TableInfo> = Vec::new();
+    while let Some((base, old, new)) = pending.pop_front() {
+        if !visited.insert((base.ID, old.ID)) {
             continue;
         }
-        if old.Name.L != new.Name.L {
-            return Err("cannot rename a column used by a materialized view or log".into());
-        }
-        let keys = mysql::PriKeyFlag | mysql::UniqueKeyFlag | mysql::MultipleKeyFlag;
-        for i in offsets {
-            let mut column = table.Columns[i].clone();
-            let flags = column.GetFlag() & keys;
-            column.FieldType = new.FieldType.clone();
-            column.FieldType.DelFlag(
-                keys | mysql::AutoIncrementFlag
-                    | mysql::OnUpdateNowFlag
-                    | mysql::PreventNullInsertFlag
-                    | mysql::GeneratedColumnFlag,
-            );
-            column.AddFlag(flags);
-            if !no_reorg_data_strict(&table, &table.Columns[i], &column) {
-                return Err("MODIFY COLUMN with materialized view dependencies only supports no-reorg compatible type changes".into());
+        let Some(links) = &base.MaterializedViewBase else {
+            continue;
+        };
+        for id in std::iter::once(links.MLogID)
+            .chain(links.MViewIDs.iter().copied())
+            .filter(|id| *id != 0)
+        {
+            let index = updates.iter().position(|t| t.ID == id);
+            let mut table = match index {
+                Some(i) => updates[i].clone(),
+                None => lookup(id)?,
+            };
+            let offsets = related_offsets(&table, base.ID, &old, &new)?;
+            if offsets.is_empty() {
+                continue;
             }
-            table.Columns[i] = column;
+            if old.Name.L != new.Name.L {
+                return Err("cannot rename a column used by a materialized view or log".into());
+            }
+            let keys = mysql::PriKeyFlag | mysql::UniqueKeyFlag | mysql::MultipleKeyFlag;
+            for i in offsets {
+                let mut column = table.Columns[i].clone();
+                let flags = column.GetFlag() & keys;
+                column.FieldType = new.FieldType.clone();
+                column.FieldType.DelFlag(
+                    keys | mysql::AutoIncrementFlag
+                        | mysql::OnUpdateNowFlag
+                        | mysql::PreventNullInsertFlag
+                        | mysql::GeneratedColumnFlag,
+                );
+                column.AddFlag(flags);
+                if !no_reorg_data_strict(&table, &table.Columns[i], &column) {
+                    return Err("MODIFY COLUMN with materialized view dependencies only supports no-reorg compatible type changes".into());
+                }
+                if table.MaterializedViewBase.is_some() {
+                    pending.push_back((table.clone(), table.Columns[i].clone(), column.clone()));
+                }
+                table.Columns[i] = column;
+            }
+            if let Some(i) = index {
+                updates[i] = table;
+            } else {
+                updates.push(table);
+            }
         }
-        updates.push(table);
     }
     Ok(updates)
 }
@@ -1473,29 +1493,55 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         return Err(error);
     }
     let mut version = 0;
-    let mut migration_failed = false;
-    let result =
-        context.with_transaction(&mut |txn| {
-            if converting_auto_increment {
-                let range_bits = astersql_meta_autoid::AUTO_RANDOM_RANGE_BITS_DEFAULT;
-                if let Err(error) = crate::column::migrate_auto_increment_to_auto_random(
-                    txn,
-                    job.schema_id,
-                    &table,
-                    &new,
-                    args.new_shard_bits,
-                    range_bits,
-                ) {
-                    let error = error.to_string();
-                    migration_failed = error.starts_with("[ddl:8216]");
-                    return Err(error);
-                }
-                table.AutoRandomBits = args.new_shard_bits;
-                table.AutoRandomRangeBits = range_bits;
+    let mut changes = vec![(old.clone(), new.clone())];
+    if !args.mview_batch.is_empty() {
+        context.mark_must_rollback_transaction_on_error();
+        for mut column in args.mview_batch.clone() {
+            let i = table
+                .Columns
+                .iter()
+                .position(|c| c.Name.L == column.Name.L)
+                .ok_or("missing batch column")?;
+            let prior = table.Columns[i].clone();
+            if !no_reorg_data_strict(&table, &prior, &column)
+                || changes.iter().any(|(old, _)| old.ID == prior.ID)
+            {
+                job.state = JobState::Cancelled;
+                return Err("invalid materialized view no-reorg column batch".into());
             }
-            let mut meta = TransactionMutator::new(txn);
-            version = meta.gen_schema_version()?;
-            let mut updates = related_column_updates(&table, &old, &new, |id| {
+            column.ID = prior.ID;
+            column.State = SchemaState::Public;
+            column.Offset = prior.Offset;
+            sync_policy(context, &table, &prior, &column)?;
+            changes.push((prior, column));
+        }
+    }
+    let mut migration_failed = false;
+    let result = context.with_transaction(&mut |txn| {
+        if converting_auto_increment {
+            let range_bits = astersql_meta_autoid::AUTO_RANDOM_RANGE_BITS_DEFAULT;
+            if let Err(error) = crate::column::migrate_auto_increment_to_auto_random(
+                txn,
+                job.schema_id,
+                &table,
+                &new,
+                args.new_shard_bits,
+                range_bits,
+            ) {
+                let error = error.to_string();
+                migration_failed = error.starts_with("[ddl:8216]");
+                return Err(error);
+            }
+            table.AutoRandomBits = args.new_shard_bits;
+            table.AutoRandomRangeBits = range_bits;
+        }
+        let mut meta = TransactionMutator::new(txn);
+        version = meta.gen_schema_version()?;
+        // Read through this transaction so later sub-jobs see earlier changes,
+        // including logs added after the scheduling snapshot was taken.
+        let mut affected = Vec::new();
+        for (index, (before, after)) in changes.iter().enumerate() {
+            let changed = related_column_updates(&table, before, after, |id| {
                 meta.get_table(job.schema_id, id)?
                     .ok_or_else(|| format!("missing materialized view dependency {id}"))
             })
@@ -1503,27 +1549,32 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
                 job.state = JobState::Cancelled;
                 err
             })?;
-            if updates.is_empty() {
-                meta.set_table_schema_diff(job, version)?;
-            } else {
-                let mut affected = Vec::with_capacity(updates.len());
-                for related in &mut updates {
-                    if !job.involving_schema_info.iter().any(|entry| {
-                        entry.database == job.schema_name && entry.table == related.Name.L
-                    }) {
-                        job.state = JobState::Cancelled;
-                        return Err(
-                            format!("materialized view dependencies changed during MODIFY COLUMN: missing {}.{} in {:?}",job.schema_name,related.Name.L,job.involving_schema_info),
-                        );
-                    }
+            if index > 0
+                && astersql_testkit_testfailpoint::eval_bool(
+                    "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr",
+                )
+            {
+                job.state = JobState::Cancelled;
+                return Err("mock update version and tableInfo error".into());
+            }
+            for mut related in changed {
+                if !affected.contains(&related.ID) {
                     affected.push(related.ID);
-                    meta.update_table(job.schema_id, related)?;
                 }
-                meta.set_drop_mview_schema_diff(job, version, &affected)?;
+                meta.update_table(job.schema_id, &mut related)?;
+            }
+            if index > 0 {
+                table.Columns[after.Offset as usize] = after.clone();
             }
             meta.update_table(job.schema_id, &mut table)?;
-            Ok(Vec::new())
-        });
+        }
+        if affected.is_empty() {
+            meta.set_table_schema_diff(job, version)?;
+        } else {
+            meta.set_drop_mview_schema_diff(job, version, &affected)?;
+        }
+        Ok(Vec::new())
+    });
     if migration_failed {
         job.state = JobState::Cancelled;
     }

@@ -531,6 +531,13 @@ impl MutationRuntime for BitResource {
 }
 
 impl Resources for BitResource {
+    fn complete_delta_target_columns(
+        &self,
+    ) -> Result<crate::mview_complete_delta_apply_builder::TargetColumns, BuildError> {
+        Ok(complete_delta_apply::target_columns(
+            &self.target_field_types(),
+        ))
+    }
     fn refresh_context(&self) -> Option<(i32, Arc<astersql_sessionctx_stmtctx::StatementContext>)> {
         None
     }
@@ -1548,6 +1555,13 @@ impl MutationRuntime for BadResource {
     }
 }
 impl Resources for BadResource {
+    fn complete_delta_target_columns(
+        &self,
+    ) -> Result<crate::mview_complete_delta_apply_builder::TargetColumns, BuildError> {
+        Ok(complete_delta_apply::target_columns(
+            &self.target_field_types(),
+        ))
+    }
     fn refresh_context(&self) -> Option<(i32, Arc<astersql_sessionctx_stmtctx::StatementContext>)> {
         self.inner.refresh_context()
     }
@@ -1824,6 +1838,13 @@ impl MutationRuntime for CompositeKeysResource {
     }
 }
 impl Resources for CompositeKeysResource {
+    fn complete_delta_target_columns(
+        &self,
+    ) -> Result<crate::mview_complete_delta_apply_builder::TargetColumns, BuildError> {
+        Ok(complete_delta_apply::target_columns(
+            &self.target_field_types(),
+        ))
+    }
     fn refresh_context(&self) -> Option<(i32, Arc<astersql_sessionctx_stmtctx::StatementContext>)> {
         self.inner.refresh_context()
     }

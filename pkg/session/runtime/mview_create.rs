@@ -384,6 +384,12 @@ impl ConcreteSession {
             .domain
             .table_by_name(&db, &src.Name.L)
             .map_err(|e| session_error("resolve materialized view base", e))?;
+        if base.MaterializedView.is_some() {
+            return Err(SessionError::new(format!(
+                "[schema:1347]'{}.{}' is not BASE TABLE",
+                db, base.Name.O
+            )));
+        }
         let missing = || SessionError::new("materialized view log does not exist");
         let log_id = base
             .MaterializedViewBase

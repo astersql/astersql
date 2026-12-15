@@ -156,3 +156,33 @@ fn test_on_refresh_materialized_view_complete_out_of_place_cutover_commit_1a51a4
             .contains("not in public, but write only")
     );
 }
+
+#[test]
+fn output_mlog_cutover_dependencies() {
+    use astersql_meta_model::{
+        MaterializedViewBaseInfo, MaterializedViewInfo, TableInfo, group_3::Job,
+    };
+    let mut table = TableInfo {
+        MaterializedView: Some(MaterializedViewInfo {
+            BaseTableIDs: vec![42],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for (log, views, valid) in [(0, vec![], true), (3, vec![], false), (0, vec![4], false)] {
+        table.MaterializedViewBase = Some(MaterializedViewBaseInfo {
+            MLogID: log,
+            MViewIDs: views,
+        });
+        let result = validate_old_materialized_view(&mut Job::default(), &table, None);
+        if valid {
+            assert_eq!(result.unwrap(), 42)
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("with a materialized view log or dependent materialized view")
+            )
+        }
+    }
+}

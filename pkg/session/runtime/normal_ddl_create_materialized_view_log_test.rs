@@ -374,7 +374,7 @@ fn normal_ddl_plan_create_materialized_view_log_1_metadata_and_args() {
 fn normal_ddl_plan_create_materialized_view_log_1_rejects_invalid_metadata() {
     let f = Fixture::new();
     for v in [JobVersion::V1, JobVersion::V2] {
-        for case in 0..12 {
+        for case in 0..14 {
             f.reset();
             let mut t = table(&f);
             let mut base = f.reader().get_table(f.db, f.table).unwrap().unwrap();
@@ -403,8 +403,18 @@ fn normal_ddl_plan_create_materialized_view_log_1_rejects_invalid_metadata() {
                     base.TempTableType = astersql_meta_model::TempTableGlobal;
                     "BASE TABLE"
                 }
-                6 => {
-                    base.MaterializedView = Some(Default::default());
+                6 | 12 | 13 => {
+                    if case == 13 {
+                        base.State = SchemaState::WriteOnly;
+                    }
+                    base.MaterializedView = Some(astersql_meta_model::MaterializedViewInfo {
+                        InitBuildState: match case {
+                            6 => astersql_meta_model::MViewInitBuildDeferred,
+                            12 => astersql_meta_model::MViewInitBuildBuilding,
+                            _ => astersql_meta_model::MViewInitBuildReady,
+                        },
+                        ..Default::default()
+                    });
                     "BASE TABLE"
                 }
                 7 => {

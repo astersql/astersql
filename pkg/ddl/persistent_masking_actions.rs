@@ -105,6 +105,18 @@ pub fn drop_policies_on_table(
     Ok(())
 }
 
+pub fn drop_mview_dependency_error(table: &astersql_meta_model::TableInfo) -> Option<&'static str> {
+    table.MaterializedView.as_ref()?;
+    let base = table.MaterializedViewBase.as_ref()?;
+    if !base.MViewIDs.is_empty() {
+        Some("[ddl:8200]Unsupported DROP MATERIALIZED VIEW with materialized view dependencies")
+    } else if base.MLogID != 0 {
+        Some("[ddl:8200]Unsupported DROP MATERIALIZED VIEW with materialized view log")
+    } else {
+        None
+    }
+}
+
 pub fn drop_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64, String> {
     let args = astersql_meta_model::group_2::GetDropTableArgs(job).map_err(|e| {
         job.state = JobState::Cancelled;
@@ -124,6 +136,10 @@ pub fn drop_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> Resul
         })?;
         match t.State {
             SchemaState::Public => {
+                if job.tp==astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW && let Some(error)=drop_mview_dependency_error(&t) {
+                    job.state=JobState::Cancelled;
+                    return Err(error.into());
+                }
                 let kind=if t.MaterializedViewLog.is_some() {Some("materialized view log table")}
                     else if t.MaterializedView.is_some() {Some("materialized view table")}
                     else if t.MaterializedViewShadow.is_some() {Some("materialized view shadow table")}

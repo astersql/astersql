@@ -66,6 +66,19 @@ pub(crate) fn validate_old_materialized_view(
         .MaterializedView
         .as_ref()
         .ok_or_else(|| invalid(job, "old object is not a materialized view"))?;
+    if old
+        .MaterializedViewBase
+        .as_ref()
+        .is_some_and(|b| b.MLogID != 0 || !b.MViewIDs.is_empty())
+    {
+        return Err(invalid(
+            job,
+            &format!(
+                "refresh materialized view complete OUT OF PLACE is not supported for materialized view {}.{} with a materialized view log or dependent materialized view",
+                job.schema_name, old.Name.O
+            ),
+        ));
+    }
     if mview.BaseTableIDs.len() != 1 {
         return Err(invalid(
             job,

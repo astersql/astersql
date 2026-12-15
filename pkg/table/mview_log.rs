@@ -38,6 +38,7 @@ pub enum MLogSourceStmt {
     Delete,
     Replace,
     LoadData,
+    Refresh,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +64,7 @@ pub fn classify_add_record(
     removed_conflict: bool,
 ) -> MLogDMLType {
     match source {
+        MLogSourceStmt::Refresh => MLogDMLType::Insert,
         MLogSourceStmt::Update => MLogDMLType::Update,
         MLogSourceStmt::Insert | MLogSourceStmt::Replace | MLogSourceStmt::LoadData
             if is_update || removed_conflict =>
@@ -379,7 +381,10 @@ impl Table for MLogTable {
                 .lock()
                 .map_err(|_| New("mlog conflict marker lock poisoned"))? = true;
         }
-        let dml = if self.source == MLogSourceStmt::Delete {
+        let dml = if matches!(
+            self.source,
+            MLogSourceStmt::Delete | MLogSourceStmt::Refresh
+        ) {
             MLogDMLType::Delete
         } else {
             MLogDMLType::Update

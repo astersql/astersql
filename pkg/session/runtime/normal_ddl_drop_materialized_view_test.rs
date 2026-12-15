@@ -402,3 +402,38 @@ fn create_mlog_accepts_current_date_schedule() {
     assert!(!info.PurgeStartWith.is_empty());
     assert!(!info.PurgeNext.is_empty());
 }
+
+#[test]
+fn output_mlog_worker_rechecks_drop() {
+    let (fixture, mut view, create) = setup(JobVersion::V2);
+    view.State = SchemaState::Public;
+    let mut job = drop_job(
+        JobVersion::V2,
+        ACTION_DROP_MATERIALIZED_VIEW,
+        create.schema_id,
+        view.ID,
+        &view.Name.L,
+    );
+    view.MaterializedViewBase = Some(astersql_meta_model::MaterializedViewBaseInfo {
+        MLogID: 99,
+        ..Default::default()
+    });
+    seed(&fixture, &view);
+    install_job(&fixture, &mut job);
+    run(&fixture, &mut job).unwrap();
+    assert_eq!(job.state, JobState::Cancelled);
+    assert!(
+        job.error
+            .unwrap()
+            .contains("DROP MATERIALIZED VIEW with materialized view log")
+    );
+    assert_eq!(
+        fixture
+            .reader()
+            .get_table(create.schema_id, view.ID)
+            .unwrap()
+            .unwrap()
+            .State,
+        SchemaState::Public
+    );
+}

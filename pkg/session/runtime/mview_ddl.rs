@@ -422,6 +422,56 @@ impl ConcreteSession {
         Ok(())
     }
 
+    pub(super) fn execute_drop_mlog(
+        &self,
+        stmt: &ast::DropMaterializedViewLogStmt,
+    ) -> SessionResult<()> {
+        let target = stmt
+            .Table
+            .as_ref()
+            .ok_or_else(|| SessionError::new("missing materialized view log base"))?;
+        let db = if target.Schema.L.is_empty() {
+            self.current_database()
+        } else {
+            target.Schema.L.clone()
+        };
+
+        let name = astersql_meta_model::MaterializedViewLogTableName(&target.Name);
+        if let Some(user) = self.login_user.as_deref() {
+            let host = self
+                .authenticated_host
+                .as_deref()
+                .or(self.login_host.as_deref())
+                .unwrap_or("%");
+            if !runtime_privilege_handle(&self.domain)
+                .Get()
+                .RequestVerification(
+                    &self.active_roles.borrow(),
+                    user,
+                    host,
+                    &db,
+                    &name.L,
+                    "",
+                    astersql_privilege_privileges::DropPriv,
+                )
+            {
+                return Err(SessionError::new(format!(
+                    "[planner:1142]DROP command denied to user '{user}'@'{host}' for table '{}'",
+                    name.O
+                )));
+            }
+        }
+        if stmt.IfExists && self.resolve_runtime_table(&db, &name.L).is_none() {
+            return Ok(());
+        }
+        self.submit_normal_action(
+            &db,
+            &name.L,
+            astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW_LOG,
+            serde_json::json!({"identifiers":[{"Schema":ast::NewCIStr(&db),"Name":name}]}),
+        )
+    }
+
     pub(super) fn execute_drop_mview(
         &self,
         statement: &ast::DropMaterializedViewStmt,
@@ -465,6 +515,12 @@ impl ConcreteSession {
                 .is_none()
         {
             return Ok(());
+        }
+        if let Some(error) = self
+            .resolve_runtime_table(&db, &view.Name.L)
+            .and_then(|t| astersql_ddl::persistent_masking_actions::drop_mview_dependency_error(&t))
+        {
+            return Err(SessionError::new(error));
         }
         self.submit_normal_action(
             &db,
@@ -665,7 +721,9 @@ impl ConcreteSession {
         if base.View.is_some()
             || base.Sequence.is_some()
             || base.MaterializedViewLog.is_some()
-            || base.MaterializedView.is_some()
+            || base.MaterializedView.as_ref().is_some_and(|mv| {
+                base.State != astersql_meta_model::StatePublic || !mv.GetInitBuildState().IsReady()
+            })
             || base.MaterializedViewShadow.is_some()
             || base.TempTableType != astersql_meta_model::TempTableNone
         {
@@ -788,6 +846,41 @@ impl ConcreteSession {
             LogAccumulationAlertRows: alert_rows,
             ..Default::default()
         });
+        // Output logs must be published by the owner under the refresh lock.
+        if base.MaterializedView.is_some() {
+            use astersql_meta_model::group_3::{
+                ACTION_CREATE_MATERIALIZED_VIEW_LOG, InvolvingSchemaInfo, Job,
+            };
+            log.DBID = base.DBID;
+            log.State = astersql_meta_model::SchemaState::None;
+            let mut job = Job {
+                tp: ACTION_CREATE_MATERIALIZED_VIEW_LOG,
+                schema_id: base.DBID,
+                schema_name: database.to_lowercase(),
+                table_name: log.Name.L.clone(),
+                sql_mode: purge_sql_mode.0 as u64,
+                involving_schema_info: [&base.Name, &log.Name]
+                    .into_iter()
+                    .map(|name| InvolvingSchemaInfo {
+                        database: database.to_lowercase(),
+                        table: name.L.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                raw_args: serde_json::to_vec(&serde_json::json!({"table_info":log}))
+                    .map_err(|e| session_error("encode output log", e))?,
+                ..Default::default()
+            };
+            self.domain
+                .ddl()
+                .ok_or_else(|| SessionError::new("normal DDL service unavailable"))?
+                .submit_persistent_job(&mut job)
+                .map_err(SessionError::new)?;
+            self.domain
+                .refresh_materialized_view_metadata()
+                .map_err(|e| session_error("reload output log", e))?;
+            return self.update_self_version_with_retry();
+        }
         let next_purge_unix_seconds = if let Some(purge) = &statement.Purge {
             let next = purge
                 .Next

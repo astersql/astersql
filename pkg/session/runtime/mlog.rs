@@ -68,6 +68,11 @@ impl<'a> RuntimeMLog<'a> {
         old_new: i64,
         mutations: &mut Vec<(kv::Key, Option<Vec<u8>>)>,
     ) -> SessionResult<()> {
+        if let Some(message) = astersql_testkit_testfailpoint::eval_string(
+            "github.com/pingcap/tidb/pkg/table/tables/mockMLogWriteError",
+        ) {
+            return Err(SessionError::new(message));
+        }
         let mut log_row = HashMap::with_capacity(self.log.Columns.len() + 1);
         let log_info = self
             .log

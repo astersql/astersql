@@ -339,7 +339,20 @@ fn go_merge_49_mlog_propagates_mutation_errors_without_extra_log_rows() {
 
 #[test]
 fn go_merge_49_mlog_writes_real_table_mutations_and_restores_row_ids() {
-    let (table, events) = wrapped(MLogSourceStmt::Insert);
+    assert_log_mutations(MLogSourceStmt::Insert, "U", "U");
+}
+
+#[test]
+fn output_mlog_refresh_mutations() {
+    assert_log_mutations(MLogSourceStmt::Refresh, "D", "I");
+    assert_eq!(
+        crate::mview_log::classify_add_record(MLogSourceStmt::Refresh, true, true),
+        crate::mview_log::MLogDMLType::Insert
+    );
+}
+
+fn assert_log_mutations(source: MLogSourceStmt, remove: &str, add: &str) {
+    let (table, events) = wrapped(source);
     let mut context = TestContext::default();
     context.reserved.Reset(10, 20);
     let mut txn = kv_dependency::test_fixtures::MockTxn::default();
@@ -399,8 +412,8 @@ fn go_merge_49_mlog_writes_real_table_mutations_and_restores_row_ids() {
         ("old", "I", 1),
         ("old", "U", -1),
         ("new", "U", 1),
-        ("old", "U", -1),
-        ("new", "U", 1),
+        ("old", remove, -1),
+        ("new", add, 1),
     ];
     for (event, (value, dml, marker)) in log.iter().zip(expected) {
         assert_eq!(event.kind, "add");

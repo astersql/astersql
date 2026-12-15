@@ -4844,12 +4844,277 @@ fn refresh_source_sql_lifecycle() {
     );
     query(&session, "drop materialized view mv_source_info");
     assert!(sources().is_empty());
-    // The SQL dispatcher has no DROP MATERIALIZED VIEW LOG handler yet.
-    // Use the existing owner job for the fixture teardown.
-    let name = "$mlog$t_mv_source_info";
-    session.submit_normal_action("test",name,astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW_LOG,
-        serde_json::json!({"identifiers":[{"Schema":ast::NewCIStr("test"),"Name":ast::NewCIStr(name)}]})).unwrap();
-    f.domain.refresh_materialized_view_metadata().unwrap();
+    query(&session, "drop materialized view log on t_mv_source_info");
     assert!(f.domain.info_schema().TableByID(log).is_none());
     query(&session, "drop table t_mv_source_info");
+}
+
+#[test]
+fn output_mlog_refresh() {
+    for method in ["fast", "complete delta apply"] {
+        let (_f, s) = super::mview_sql_ddl_test::setup(&[
+            "create table src (a int not null,b int not null)",
+            "insert into src values (1,10),(1,5),(2,7)",
+            "create materialized view log on src (a,b)",
+            "create materialized view mv (a,s,cnt) refresh fast as select a,sum(b),count(1) from src group by a",
+            "create materialized view log on mv (a,s,cnt)",
+        ]);
+        for sql in [
+            "update src set b=11 where a=1 and b=10",
+            "delete from src where a=2",
+            "insert into src values (3,4)",
+        ] {
+            query(&s, sql);
+        }
+        for _ in 0..2 {
+            query(&s, &format!("refresh materialized view mv {method}"));
+            assert_eq!(
+                query(&s, "select * from mv order by a"),
+                vec![vec!["1", "16", "2"], vec!["3", "4", "1"]]
+            );
+            assert_eq!(
+                query(&s, "select * from `$mlog$mv` order by a,`_MLOG$_OLD_NEW`"),
+                vec![
+                    vec!["1", "15", "2", "U", "-1"],
+                    vec!["1", "16", "2", "U", "1"],
+                    vec!["2", "7", "1", "D", "-1"],
+                    vec!["3", "4", "1", "I", "1"]
+                ]
+            );
+        }
+        if method == "fast" {
+            query(&s, "update src set b=12 where a=1 and b=11");
+            query(&s, "delete from src where a=3");
+            query(&s, "insert into src values(4,8)");
+            query(&s, "refresh materialized view mv complete delta apply");
+            assert_eq!(
+                query(
+                    &s,
+                    "select * from `$mlog$mv` order by a,`_MLOG$_DML_TYPE`,`_MLOG$_OLD_NEW`,s"
+                ),
+                vec![
+                    vec!["1", "15", "2", "U", "-1"],
+                    vec!["1", "16", "2", "U", "-1"],
+                    vec!["1", "16", "2", "U", "1"],
+                    vec!["1", "17", "2", "U", "1"],
+                    vec!["2", "7", "1", "D", "-1"],
+                    vec!["3", "4", "1", "D", "-1"],
+                    vec!["3", "4", "1", "I", "1"],
+                    vec!["4", "8", "1", "I", "1"]
+                ]
+            );
+        }
+        for sql in [
+            "drop materialized view log on mv",
+            "drop materialized view mv",
+            "drop materialized view log on src",
+            "drop table src",
+        ] {
+            query(&s, sql);
+        }
+    }
+}
+
+#[test]
+fn output_mlog_rollback() {
+    for mode in ["fast", "complete delta apply"] {
+        let (_f, s) = super::mview_sql_ddl_test::setup(&[
+            "create table t(a int not null,b int not null)",
+            "insert into t values(1,10),(1,5)",
+            "create materialized view log on t(a,b)",
+            "create materialized view mv(a,s,cnt) as select a,sum(b),count(1) from t group by a",
+            "create materialized view log on mv(a,s,cnt)",
+            "update t set b=11 where b=10",
+        ]);
+        let watermark = || {
+            query(
+                &s,
+                "select last_success_read_tso from mysql.tidb_mview_refresh_info",
+            )
+        };
+        let before = watermark();
+        let refresh = format!("refresh materialized view mv {mode}");
+        let failure = astersql_testkit_testfailpoint::enable(
+            "github.com/pingcap/tidb/pkg/table/tables/mockMLogWriteError",
+            "return(\"mock mlog write failure\")",
+        );
+        let error = s.execute(&refresh).err().unwrap();
+        drop(failure);
+        assert!(
+            error.to_string().contains("mock mlog write failure"),
+            "{error}"
+        );
+        assert_eq!(watermark(), before);
+        assert_eq!(query(&s, "select * from mv"), vec![vec!["1", "15", "2"]]);
+        assert!(query(&s, "select * from `$mlog$mv`").is_empty());
+        query(&s, &refresh);
+        assert_eq!(query(&s, "select * from mv"), vec![vec!["1", "16", "2"]]);
+        assert_eq!(
+            query(&s, "select count(*) from `$mlog$mv`"),
+            vec![vec!["2"]]
+        );
+    }
+}
+
+#[test]
+fn output_mlog_null_and_minmax() {
+    for mode in ["fast", "complete delta apply"] {
+        for minmax in [false, true] {
+            let (_f, s) = super::mview_sql_ddl_test::setup(&[
+                "create table t(a int not null,b int,key(a))",
+                if minmax {
+                    "insert into t values (1,10),(1,20),(2,null)"
+                } else {
+                    "insert into t values (1,null),(2,10)"
+                },
+                "create materialized view log on t(a,b)",
+                if minmax {
+                    "create materialized view mv(a,cnt,mn,mx) as select a,count(1),min(b),max(b) from t group by a"
+                } else {
+                    "create materialized view mv(a,s,n,cnt) as select a,sum(b),count(b),count(1) from t group by a"
+                },
+                if minmax {
+                    "create materialized view log on mv(a,cnt,mn,mx)"
+                } else {
+                    "create materialized view log on mv(a,s,n,cnt)"
+                },
+                if minmax {
+                    "delete from t where a=1 and b=20"
+                } else {
+                    "update t set b=10 where a=1"
+                },
+                if minmax {
+                    "update t set b=5 where a=2"
+                } else {
+                    "update t set b=null where a=2"
+                },
+            ]);
+            query(&s, &format!("refresh materialized view mv {mode}"));
+            let rows = query(&s, "select * from `$mlog$mv` order by a,`_MLOG$_OLD_NEW`");
+            assert_eq!(
+                rows,
+                if minmax {
+                    vec![
+                        vec!["1", "2", "10", "20", "U", "-1"],
+                        vec!["1", "1", "10", "10", "U", "1"],
+                        vec!["2", "1", "<nil>", "<nil>", "U", "-1"],
+                        vec!["2", "1", "5", "5", "U", "1"],
+                    ]
+                } else {
+                    vec![
+                        vec!["1", "<nil>", "0", "1", "U", "-1"],
+                        vec!["1", "10", "1", "1", "U", "1"],
+                        vec!["2", "10", "1", "1", "U", "-1"],
+                        vec!["2", "<nil>", "0", "1", "U", "1"],
+                    ]
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn output_mlog_schema_versions() {
+    let (f, s) = super::mview_sql_ddl_test::setup(&["create table version_test(a int)"]);
+    let bump = |diff: bool| {
+        let mut transaction = f
+            .domain
+            .storage()
+            .with_storage(|store| store.Begin(&[]))
+            .unwrap();
+        let mut meta = astersql_meta::TransactionMutator::new(transaction.as_mut());
+        let version = meta.gen_schema_version().unwrap();
+        if diff {
+            meta.set_table_schema_diff(
+                &astersql_meta_model::group_3::Job {
+                    schema_id: f.db,
+                    table_id: f.domain.table_by_name("test", "version_test").unwrap().ID,
+                    tp: 12,
+                    ..Default::default()
+                },
+                version,
+            )
+            .unwrap();
+        }
+        transaction.Commit(&kv::Context::default()).unwrap();
+        version
+    };
+    let before = f.domain.schema_reload_count();
+    bump(false);
+    bump(false);
+    super::mview_refresh::ensure_refresh_schema(&s).unwrap();
+    assert_eq!(f.domain.schema_reload_count(), before);
+    let required = bump(true);
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let domain = f.domain.clone();
+            let gate = &barrier;
+            scope.spawn(move || {
+                let session = ConcreteSession::new(domain);
+                gate.wait();
+                super::mview_refresh::ensure_refresh_schema(&session).unwrap();
+            });
+        }
+    });
+    assert_eq!(f.domain.info_schema().SchemaMetaVersion(), required);
+    assert_eq!(f.domain.schema_reload_count(), before + 1);
+}
+
+#[test]
+fn output_mlog_conflicts_with_active_refresh() {
+    struct TryCreate(ConcreteSession, Option<String>);
+    const CREATE: &str = "create materialized view log on mv_runtime(g,s,cnt)";
+    impl StepObserver for TryCreate {
+        fn on_step_start(&mut self, _: &ObserveStep, _: SystemTime) {
+            if self.1.is_none() {
+                self.1 = Some(
+                    self.0
+                        .execute(CREATE)
+                        .err()
+                        .expect("refresh must exclude CREATE")
+                        .to_string(),
+                );
+            }
+        }
+        fn on_step_end(&mut self, _: &ObserveStep, _: SystemTime, _: Option<&str>) {}
+        fn on_step_plan_rows(&mut self, _: &ObserveStep, _: Vec<Vec<String>>) {}
+    }
+    for mode in [
+        "fast",
+        "complete delta apply",
+        "complete in place",
+        "complete out of place",
+    ] {
+        for rollback in [false, true] {
+            let (f, s) = super::mview_sql_ddl_test::setup(&[
+                "create table src(g int not null,b int not null)",
+                "create materialized view log on src(g,b)",
+                "create materialized view mv_runtime(g,s,cnt) as select g,sum(b),count(1) from src group by g",
+                "insert into src values (1,10)",
+            ]);
+            let other = ConcreteSession::new(f.domain.clone());
+            query(&other, "use test");
+            query(&other, "set tidb_mview_enable=on");
+            let mut observer = TryCreate(other, None);
+            let fault=rollback.then(||astersql_testkit_testfailpoint::enable(
+              if mode=="complete out of place"{"github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow"}else{"github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorAfterDataChanges"},
+              "return(\"rollback refresh for lock test\")"));
+            let (_, result) = run(&s, mode, &mut observer);
+            drop(fault);
+            let error = observer.1.unwrap();
+            assert!(error.contains("refresh is running"), "{mode}: {error}");
+            if rollback {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("rollback refresh for lock test")
+                );
+            } else {
+                result.unwrap();
+            }
+            query(&s, CREATE);
+        }
+    }
 }

@@ -223,6 +223,8 @@ pub fn build_placement_affects(old_ids: &[i64], new_ids: &[i64]) -> Vec<Affected
 /// A pooled SQL session and its actual KV transaction. Operations stay on the
 /// session's owning thread; SQL job writes and metadata writes share one commit.
 pub trait DurableJobSession {
+    /// End the CREATE MLog critical section after schema synchronization or rollback.
+    fn release_refresh_lock(&mut self) {}
     /// Bind transient reorg contexts to one leadership tenure.
     fn bind_owner_epoch(&mut self, _: u64) -> Result<(), String> {
         Ok(())
@@ -320,6 +322,11 @@ pub trait JobExecutionContext {
         _: &astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
     ) -> Result<(), String> {
         Err("materialized view refresh cutover migration unavailable".into())
+    }
+
+    /// Keep the refresh lock until the DDL transaction commits or rolls back.
+    fn lock_mview_refresh(&mut self, _: i64, _: i64) -> Result<bool, String> {
+        Err("materialized view refresh lock unavailable".into())
     }
 
     /// Evaluate persisted MLog schedules on an isolated UTC evaluation context.

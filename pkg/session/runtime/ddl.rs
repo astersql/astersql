@@ -3008,6 +3008,7 @@ impl ConcreteSession {
                 "[ddl:8200]TiKV disk full while importing index",
             ));
         }
+        let mut mview_batch = Vec::new();
         let mut handled_additive_spec = false;
         let mut replaced_mview_index = None;
         for spec in &statement.Specs {
@@ -3786,6 +3787,31 @@ impl ConcreteSession {
                             ast::ColumnPositionType::First => 1,
                             ast::ColumnPositionType::After => 2,
                         };
+                        let mut old_name = definition.Name.Name.clone();
+                        if info.MaterializedViewBase.is_some()
+                            && statement.Specs.len() > 1
+                            && statement.Specs.iter().all(|s| {
+                                s.Tp == ast::AlterTableType::ModifyColumn
+                                    && s.Position.Tp == ast::ColumnPositionType::None
+                            })
+                        {
+                            if !astersql_ddl::persistent_modify_column::no_reorg_data_strict(
+                                &info,
+                                &info.Columns[offset],
+                                &column,
+                            ) || new_shard_bits != 0
+                            {
+                                return Err(SessionError::new(
+                                    "MODIFY COLUMN with materialized view dependencies only supports no-reorg compatible type changes",
+                                ));
+                            }
+                            mview_batch.push(column);
+                            if mview_batch.len() < statement.Specs.len() {
+                                continue;
+                            }
+                            column = mview_batch.remove(0);
+                            old_name = column.Name.clone();
+                        }
                         self.submit_runtime_action(
                             job_id,
                             database,
@@ -3793,7 +3819,8 @@ impl ConcreteSession {
                             12,
                             serde_json::json!({
                                 "column": column,
-                                "old_column_name": definition.Name.Name,
+                                "mview_batch":mview_batch,
+                                "old_column_name": old_name,
                                 "modify_column_type": 0,
                                 "new_shard_bits": new_shard_bits,
                                 "position": {

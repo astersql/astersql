@@ -139,9 +139,9 @@ pub fn mappings(
         let col = column
             .as_ref()
             .ok_or_else(|| error(format!("target writable column at offset {i} is nil")))?;
-        if col.offset < 0 || col.offset as usize >= target.public_count {
+        if col.offset != i as isize {
             return Err(error(format!(
-                "target writable column `{}` offset {} out of range",
+                "target writable column `{}` offset {} != writable ordinal {i}",
                 col.name, col.offset
             )));
         }

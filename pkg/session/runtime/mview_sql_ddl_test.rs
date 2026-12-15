@@ -702,3 +702,309 @@ fn add_log_columns_cancel_is_atomic() {
     assert!(ddl.contains("CREATE MATERIALIZED VIEW LOG ON `t_mlog_add_column_atomic` (`id`)"));
     assert!(!ddl.contains("`b`") && !ddl.contains("`c`"));
 }
+
+#[test]
+fn output_mlog_modify_column() {
+    let (f, s) = setup(&[
+        "create table t(a int not null,b int not null)",
+        "insert into t values(1,10)",
+        "create materialized view log on t(a,b)",
+        "create materialized view mv(k,l,cnt) as select a,b,count(1) from t group by a,b",
+        "create materialized view log on mv(k,l)",
+        "alter table t modify column a bigint not null, modify column b bigint not null",
+    ]);
+    for name in ["t", "$mlog$t", "mv", "$mlog$mv"] {
+        let table = f.domain.table_by_name("test", name).unwrap();
+        for c in &table.Columns[..2] {
+            assert_eq!(
+                c.GetType(),
+                astersql_parser_mysql::r#type::TypeLonglong,
+                "{name} {}",
+                c.Name.O
+            );
+        }
+    }
+    query(&s, "insert into t values(2147483648,2147483649)");
+    query(&s, "refresh materialized view mv fast");
+    assert_eq!(
+        query(&s, "select k,l from `$mlog$mv`"),
+        vec![vec!["2147483648", "2147483649"]]
+    );
+}
+
+#[test]
+fn output_mlog_ddl() {
+    let (f, s) = setup(&[
+        "create table t(a int not null,b int not null)",
+        "insert into t values(1,10)",
+        "create materialized view log on t(a,b)",
+        "create materialized view mv(a,s,cnt) as select a,sum(b),count(1) from t group by a",
+    ]);
+    let mv = f.domain.table_by_name("test", "mv").unwrap();
+    let lock = format!("mv_refresh_{}_{}", f.db, mv.ID);
+    let create = "create materialized view log on mv(a)";
+    assert_eq!(
+        query(&s, &format!("select get_lock('{lock}',0)"))[0][0],
+        "1"
+    );
+    reject(&s, create, "refresh is running");
+    query(&s, &format!("select release_lock('{lock}')"));
+    query(&s, create);
+    assert_eq!(
+        query(&s, &format!("select get_lock('{lock}',0)"))[0][0],
+        "1"
+    );
+    query(&s, &format!("select release_lock('{lock}')"));
+    reject(
+        &s,
+        "create materialized view child(a,cnt) as select a,count(1) from mv group by a",
+        "BASE TABLE",
+    );
+    for stmt in [
+        "drop materialized view mv",
+        "drop materialized view if exists mv",
+    ] {
+        reject(
+            &s,
+            stmt,
+            "DROP MATERIALIZED VIEW with materialized view log",
+        );
+    }
+    for mode in ["in place", "out of place"] {
+        reject(
+            &s,
+            &format!("refresh materialized view mv complete {mode}"),
+            "with a materialized view log",
+        );
+    }
+    for mode in ["fast", "complete delta apply"] {
+        query(&s, "update t set b=b+1");
+        query(&s, &format!("refresh materialized view mv {mode}"));
+        assert!(query(&s, "select * from `$mlog$mv`").is_empty());
+    }
+    assert_eq!(query(&s, "select s from mv"), vec![vec!["12"]]);
+    query(&s, "drop materialized view log on mv");
+    query(&s, "drop materialized view mv");
+    assert!(f.domain.table_by_name("test", "$mlog$mv").is_err());
+}
+
+#[test]
+fn output_mlog_batch_rollback() {
+    let (f, s) = setup(&[
+        "create table t(a int not null,b int not null)",
+        "create materialized view log on t(a,b)",
+        "create materialized view mv(k,l,cnt) as select a,b,count(1) from t group by a,b",
+        "create materialized view log on mv(k,l)",
+    ]);
+    let alter = "alter table t modify column a bigint not null, modify column b bigint not null";
+    let failure = astersql_testkit_testfailpoint::enable(
+        "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr",
+        "1*return(1)",
+    );
+    reject(&s, alter, "mock update version and tableInfo error");
+    drop(failure);
+    for name in ["t", "$mlog$t", "mv", "$mlog$mv"] {
+        let id = f.domain.table_by_name("test", name).unwrap().ID;
+        let table = f.reader().get_table(f.db, id).unwrap().unwrap();
+        for c in &table.Columns[..2] {
+            assert_eq!(
+                c.GetType(),
+                astersql_parser_mysql::r#type::TypeLong,
+                "{name}"
+            );
+        }
+    }
+    query(&s, alter);
+}
+
+#[test]
+fn output_mlog_late_dependency() {
+    use astersql_meta_model::group_3::{ACTION_MODIFY_COLUMN, InvolvingSchemaInfo, Job};
+    let (f, s) = setup(&[
+        "create table t(a int not null,b int not null)",
+        "create materialized view log on t(a,b)",
+        "create materialized view known(k,l,cnt) as select a,b,count(1) from t group by a,b",
+        "create materialized view log on known(k,l)",
+    ]);
+    let base = f.domain.table_by_name("test", "t").unwrap();
+    let mut cols = base.Columns.clone();
+    for c in &mut cols {
+        c.SetType(astersql_parser_mysql::r#type::TypeLonglong);
+        c.SetFlen(20);
+    }
+    let mut job=Job{
+        tp:ACTION_MODIFY_COLUMN,schema_id:f.db,table_id:base.ID,schema_name:"test".into(),table_name:"t".into(),
+        involving_schema_info:["t","$mlog$t","known","$mlog$known"].into_iter().map(|name|InvolvingSchemaInfo{database:"test".into(),table:name.into(),..Default::default()}).collect(),
+        raw_args:serde_json::to_vec(&serde_json::json!({"column":cols[0],"old_column_name":cols[0].Name,"mview_batch":[cols[1]]})).unwrap(),
+        ..Default::default()
+    };
+    query(
+        &s,
+        "create materialized view late_mv(k,l,cnt) as select a,b,count(1) from t group by a,b",
+    );
+    query(&s, "create materialized view log on late_mv(k,l)");
+    let names = [
+        "$mlog$t",
+        "known",
+        "$mlog$known",
+        "late_mv",
+        "$mlog$late_mv",
+    ];
+    let ids = names.map(|name| f.domain.table_by_name("test", name).unwrap().ID);
+    f.domain
+        .ddl()
+        .unwrap()
+        .submit_persistent_job(&mut job)
+        .unwrap();
+    let mut tx = f
+        .domain
+        .storage_handle()
+        .with_storage(|store| store.Begin(&[]))
+        .unwrap();
+    let raw = tx
+        .Get(
+            &kv::Context::default(),
+            astersql_meta::transaction_meta_string_key(
+                format!("Diff:{}", job.last_schema_version).as_bytes(),
+            ),
+            &[],
+        )
+        .unwrap()
+        .Value;
+    tx.Rollback().unwrap();
+    let diff: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let affected = diff["affected_options"].as_array().unwrap();
+    assert_eq!(affected.len(), ids.len());
+    for id in ids {
+        assert!(affected.iter().any(|entry| entry["table_id"] == id));
+        let table = f.reader().get_table(f.db, id).unwrap().unwrap();
+        for c in &table.Columns[..2] {
+            assert_eq!(c.GetType(), astersql_parser_mysql::r#type::TypeLonglong);
+        }
+    }
+}
+
+#[test]
+fn output_mlog_lock_until_sync() {
+    use astersql_testkit_testfailpoint as fp;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    for rollback in [false, true] {
+        let (f, s) = setup(&[
+            "create table t(a int not null,b int not null)",
+            "create materialized view log on t(a,b)",
+            "create materialized view mv_sync(a,s,cnt) as select a,sum(b),count(1) from t group by a",
+        ]);
+        let (ready, wait) = mpsc::channel();
+        let (release, rx) = mpsc::channel();
+        let rx = Mutex::new(Some(rx));
+        let hook = fp::enable_value_call(
+            "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
+            move |name| {
+                if name == "$mlog$mv_sync"
+                    && let Some(resume) = rx.lock().unwrap().take()
+                {
+                    let _ = ready.send(());
+                    let _ = resume.recv_timeout(Duration::from_secs(15));
+                }
+            },
+        );
+        let fault = rollback.then(|| {
+            fp::enable(
+                "github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists",
+                "return(true)",
+            )
+        });
+        let domain = f.domain.clone();
+        let create = std::thread::spawn(move || {
+            let session = ConcreteSession::new(domain);
+            query(&session, "use test");
+            query(&session, "set tidb_mview_enable=on");
+            session
+                .execute("create materialized view log on mv_sync(a,s,cnt)")
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        let reached = wait.recv_timeout(Duration::from_secs(15));
+        let conflict = s.execute("refresh materialized view mv_sync fast").err();
+        let _ = release.send(());
+        let result = create.join().unwrap();
+        drop((hook, fault));
+        reached.unwrap();
+        assert!(
+            conflict
+                .unwrap()
+                .to_string()
+                .contains("another refresh or materialized view log creation is running")
+        );
+        if rollback {
+            let e = result.unwrap_err();
+            assert!(e.contains("tidb_mlog_purge_info"), "{e}");
+            assert!(f.domain.table_by_name("test", "$mlog$mv_sync").is_err());
+        } else {
+            result.unwrap();
+        }
+        let id = f.domain.table_by_name("test", "mv_sync").unwrap().ID;
+        let lock = format!("mv_refresh_{}_{}", f.db, id);
+        assert_eq!(
+            query(&s, &format!("select get_lock('{lock}',1)"))[0][0],
+            "1"
+        );
+        assert_eq!(
+            query(&s, &format!("select release_lock('{lock}')"))[0][0],
+            "1"
+        );
+    }
+}
+
+#[test]
+fn output_mlog_ready_lifecycle() {
+    let (f, s) = setup(&[
+        "create table t(a int not null,b int not null)",
+        "insert into t values(1,10)",
+        "create materialized view log on t(a,b)",
+        "create materialized view mv(a,s,cnt) as select a,sum(b),count(1) from t group by a",
+        "create materialized view log on mv(a)",
+    ]);
+    let view = || f.domain.table_by_name("test", "mv").unwrap();
+    let log = f.domain.table_by_name("test", "$mlog$mv").unwrap();
+    let id = view().ID;
+    assert_eq!(log.MaterializedViewLog.as_ref().unwrap().BaseTableID, id);
+    assert_eq!(view().MaterializedViewBase.as_ref().unwrap().MLogID, log.ID);
+    let show = || query(&s, "show create materialized view log on mv")[0][1].clone();
+    assert!(show().contains("CREATE MATERIALIZED VIEW LOG ON `mv` (`a`)"));
+    query(&s, "alter materialized view log on mv add column (s,cnt)");
+    assert!(show().contains("CREATE MATERIALIZED VIEW LOG ON `mv` (`a`, `s`, `cnt`)"));
+    query(
+        &s,
+        "alter materialized view log on mv purge next date_add(now(),interval 1 hour)",
+    );
+    let purge = || {
+        query(
+            &s,
+            &format!(
+                "select next_purge_unix_seconds from mysql.tidb_mlog_purge_info where mlog_id={}",
+                log.ID
+            ),
+        )
+    };
+    assert_ne!(purge()[0][0], "<nil>");
+    query(&s, "purge materialized view log on mv");
+    reject(
+        &s,
+        "drop materialized view if exists mv",
+        "with materialized view log",
+    );
+    assert_eq!(view().ID, id);
+    assert_eq!(purge().len(), 1);
+    query(&s, "drop materialized view log on mv");
+    assert!(purge().is_empty());
+    assert!(
+        view()
+            .MaterializedViewBase
+            .as_ref()
+            .is_none_or(|b| b.MLogID == 0)
+    );
+    assert_eq!(query(&s, "select * from mv"), vec![vec!["1", "10", "1"]]);
+    query(&s, "drop materialized view mv");
+}

@@ -175,3 +175,8 @@ mod go_merge_30_test;
 pub mod refresh_source;
 #[cfg(test)]
 mod refresh_source_test;
+
+/// Shared by refresh and output log publication.
+pub fn refresh_advisory_lock_name(schema_id: i64, mview_id: i64) -> String {
+    format!("mv_refresh_{schema_id}_{mview_id}")
+}

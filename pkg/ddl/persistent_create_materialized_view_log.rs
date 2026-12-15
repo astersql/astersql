@@ -82,7 +82,9 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
             || table.View.is_some()
             || table.Sequence.is_some()
             || table.TempTableType != astersql_meta_model::TempTableNone
-            || table.MaterializedView.is_some()
+            || table.MaterializedView.as_ref().is_some_and(|mv| {
+                table.State != SchemaState::Public || !mv.GetInitBuildState().IsReady()
+            })
             || table.MaterializedViewShadow.is_some()
             || table.MaterializedViewLog.is_some()
         {
@@ -128,8 +130,17 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         base = Some(table);
         Ok(Vec::new())
     })?;
-    crate::persistent_create_table::create_table(context, job, &mut log, false)?;
     let mut base = base.ok_or("base table metadata unavailable")?;
+    if base.MaterializedView.is_some() && !context.lock_mview_refresh(job.schema_id, base.ID)? {
+        return Err(cancel(
+            job,
+            format!(
+                "cannot create materialized view log on {}.{}: materialized view refresh is running, please retry later",
+                job.schema_name, base.Name.O
+            ),
+        ));
+    }
+    crate::persistent_create_table::create_table(context, job, &mut log, false)?;
     base.MaterializedViewBase
         .get_or_insert_with(Default::default)
         .MLogID = log.ID;
@@ -151,10 +162,22 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         )
     };
     context.mark_must_rollback_transaction_on_error();
-    if let Err(error) = context.query(&sql, "mlog-purge-info-upsert") {
+    let purge_result = if astersql_testkit_testfailpoint::eval_bool(
+        "github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists",
+    ) {
+        Err("unknown DML table tidb_mlog_purge_info".to_string())
+    } else {
+        context.query(&sql, "mlog-purge-info-upsert")
+    };
+    if let Err(error) = purge_result {
         if is_missing_purge_table(&error) {
             job.state = JobState::Rollingback;
-            return Err(astersql_util_dbterror::ErrInvalidDDLJob.GenWithStackByArgs(&["create materialized view log: required system table mysql.tidb_mlog_purge_info does not exist".into()]).to_string());
+            return Err(astersql_util_dbterror::ErrInvalidDDLJob
+                .GenWithStack(
+                    "create materialized view log: required system table mysql.tidb_mlog_purge_info does not exist",
+                    &[],
+                )
+                .to_string());
         }
         return Err(error);
     }

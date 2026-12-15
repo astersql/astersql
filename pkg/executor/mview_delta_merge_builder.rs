@@ -367,6 +367,23 @@ pub fn recompute_layout(
     }))
 }
 
+pub(crate) fn validate_writer_offsets(
+    columns: &crate::mview_complete_delta_apply_builder::TargetColumns,
+) -> Result<(), BuildError> {
+    for (i, column) in columns.writable.iter().enumerate() {
+        let col = column
+            .as_ref()
+            .ok_or_else(|| error(format!("target writable column at offset {i} is nil")))?;
+        if col.offset != i as isize {
+            return Err(error(format!(
+                "target writable column `{}` offset {} != writable ordinal {i}",
+                col.name, col.offset
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn build(
     plan: &MViewDeltaMerge,
     child: ExecutorBox,
@@ -395,6 +412,8 @@ pub fn build(
     {
         return Err(error("MView target handle columns invalid"));
     }
+    let columns = resources.complete_delta_target_columns()?;
+    validate_writer_offsets(&columns)?;
     let target_fields = resources.target_field_types();
     if target_fields.len() != plan.mv_column_count
         || target_fields

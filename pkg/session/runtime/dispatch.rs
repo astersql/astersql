@@ -2477,6 +2477,13 @@ impl ConcreteSession {
             self.execute_create_materialized_view_log(create)?;
             return Ok(None);
         }
+        if let Some(drop) = statement
+            .as_any()
+            .downcast_ref::<ast::DropMaterializedViewLogStmt>()
+        {
+            self.execute_drop_mlog(drop)?;
+            return Ok(None);
+        }
         if let Some(alter) = statement
             .as_any()
             .downcast_ref::<ast::AlterMaterializedViewStmt>()

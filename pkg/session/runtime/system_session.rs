@@ -592,6 +592,7 @@ impl SystemSessionPool {
         }
         let context = self.pool.get().map_err(|error| error.to_string())?;
         let lease = SystemSessionLease {
+            refresh_lock: Default::default(),
             pool: Arc::clone(&self.pool),
             context,
             metadata_error: None,
@@ -645,7 +646,21 @@ impl astersql_domain_crossks::SessionPool for SystemSessionPool {
     }
 }
 
+struct RefreshLock {
+    key: (u64, String),
+    owner: u64,
+}
+impl Drop for RefreshLock {
+    fn drop(&mut self) {
+        super::system_query::RUNTIME_USER_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, value| key != &self.key || value.0 != self.owner);
+    }
+}
+
 pub struct SystemSessionLease {
+    refresh_lock: Arc<Mutex<Option<RefreshLock>>>,
     metadata_error: Option<String>,
     pool: Arc<ddl::Pool>,
     context: Arc<dyn ddl::SessionContext>,
@@ -747,6 +762,7 @@ impl Drop for SystemSessionLease {
         // Cancellation and an abandoned transaction have the same cleanup path.
         self.context
             .rollback_transaction(&ddl::ExecutionContext::default());
+        self.refresh_lock.lock().unwrap().take();
         if self.pool.put(Arc::clone(&self.context)).is_err() {
             self.context.close();
             let _ = self.pool.destroy(Arc::clone(&self.context));
@@ -1103,6 +1119,7 @@ struct ConcreteJobExecutionContext<'a>(
     Arc<Mutex<MViewBuildContexts>>,
     Arc<astersql_ddl::storage_class_transition::StorageClassTransitionManager>,
     bool,
+    Arc<Mutex<Option<RefreshLock>>>,
 );
 impl astersql_ddl::index::ReorgIndexEnvironment for ConcreteJobExecutionContext<'_> {
     fn load_cloud_storage_uri(&mut self, job_id: i64) -> Result<String, String> {
@@ -1181,6 +1198,7 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         let table = table.clone();
         let context = self.1.get().map_err(|e| e.to_string())?;
         let independent = SystemSessionLease {
+            refresh_lock: Default::default(),
             metadata_error: None,
             pool: self.1.clone(),
             context,
@@ -1268,6 +1286,7 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
     fn prewrite_create_mview_refresh(&mut self, id: i64) -> Result<u64, String> {
         let context = self.1.get().map_err(|e| e.to_string())?;
         let mut independent = SystemSessionLease {
+            refresh_lock: Default::default(),
             metadata_error: None,
             pool: self.1.clone(),
             context,
@@ -1455,6 +1474,35 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         Ok(())
     }
 
+    fn lock_mview_refresh(&mut self, schema: i64, id: i64) -> Result<bool, String> {
+        let key = (
+            super::runtime_domain_id(&self.0.domain),
+            astersql_util_mviewutil::refresh_advisory_lock_name(schema, id),
+        );
+        let owner = self.0.connection_id();
+        let mut guard = self.5.lock().unwrap();
+        if guard.is_some() {
+            return Err("worker already holds a refresh lock".into());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            {
+                let mut locks = super::system_query::RUNTIME_USER_LOCKS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let std::collections::hash_map::Entry::Vacant(entry) = locks.entry(key.clone()) {
+                    entry.insert((owner, 1));
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        *guard = Some(RefreshLock { key, owner });
+        Ok(true)
+    }
     fn derive_create_mlog_schedule(
         &mut self,
         schema: &str,
@@ -1893,6 +1941,9 @@ impl astersql_ddl::delete_range::DeleteRangeExecutor for SystemSessionLease {
     }
 }
 impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
+    fn release_refresh_lock(&mut self) {
+        self.refresh_lock.lock().unwrap().take();
+    }
     fn transaction_size(&mut self) -> Result<usize, String> {
         self.concrete()
             .call(|session| {
@@ -1953,6 +2004,7 @@ impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
     ) -> Result<(), String> {
         let context = self.pool.get().map_err(|e| e.to_string())?;
         let mut gc = SystemSessionLease {
+            refresh_lock: Default::default(),
             metadata_error: None,
             pool: self.pool.clone(),
             context,
@@ -1965,6 +2017,7 @@ impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
         operation: astersql_ddl::job_worker::ExecutionOperation,
     ) -> Result<Vec<u8>, String> {
         let pool = self.pool.clone();
+        let refresh_lock = self.refresh_lock.clone();
         let builds = self.concrete().mview_builds.clone();
         let storage_class_transitions = self.concrete().storage_class_transitions.clone();
         self.concrete()
@@ -1978,6 +2031,7 @@ impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
                     builds,
                     storage_class_transitions,
                     false,
+                    refresh_lock,
                 ))
                 .map_err(sys_error)
             })
@@ -2001,6 +2055,7 @@ impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
             .call(|session| session.commit_ddl_transaction().map_err(sys_error))
             .map_err(|e| e.to_string())?;
         self.concrete().variables.set_in_transaction(false);
+
         Ok(())
     }
 

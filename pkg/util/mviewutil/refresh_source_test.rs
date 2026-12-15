@@ -56,3 +56,11 @@ fn resolve_refresh_sources() {
         assert_eq!(sources[1].TableID, 2);
     }
 }
+
+#[test]
+fn output_mlog_refresh_advisory_lock_name() {
+    assert_eq!(
+        crate::refresh_advisory_lock_name(12, 345),
+        "mv_refresh_12_345"
+    );
+}
