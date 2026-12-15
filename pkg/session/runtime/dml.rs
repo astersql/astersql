@@ -2822,6 +2822,7 @@ impl ConcreteSession {
         let mut rebase_count = 0;
         let mut lock_rows = Vec::new();
         let mut unchanged_lock_rows = Vec::new();
+        let mut unchanged_record_keys = Vec::new();
         let has_secondary_unique_index = table.Indices.iter().any(|index| {
             index.Unique
                 // A nonclustered PRIMARY KEY is a separate unique index; its
@@ -3887,9 +3888,8 @@ impl ConcreteSession {
             };
             let mut unchanged_row = if plan.Replace {
                 working_rows
-                    .get(&key.0)
-                    .filter(|existing| unchanged(existing))
-                    .cloned()
+                    .get_key_value(&key.0)
+                    .filter(|(_, existing)| unchanged(existing))
             } else {
                 None
             };
@@ -3960,15 +3960,20 @@ impl ConcreteSession {
                             .collect::<Option<Vec<_>>>();
                         if existing.as_ref() == Some(&incoming) {
                             if unchanged(existing_row) {
-                                unchanged_row = Some(existing_row.clone());
+                                unchanged_row = Some((existing_key, existing_row));
                             }
                             replaced_unique_keys.insert(existing_key.clone());
                         }
                     }
                 }
-                if let Some(existing_row) = unchanged_row {
+                if let Some((existing_key, existing_row)) = unchanged_row {
                     affected_rows += 1;
-                    unchanged_lock_rows.push(existing_row);
+                    // The stored key retains the physical partition and the original
+                    // handle, even when REPLACE found the row by a unique index.
+                    if pessimistic_transaction {
+                        unchanged_record_keys.push(existing_key.clone());
+                    }
+                    unchanged_lock_rows.push(existing_row.clone());
                     continue;
                 }
                 for existing_key in &replaced_unique_keys {
@@ -4530,6 +4535,7 @@ impl ConcreteSession {
                     &table,
                     lock_rows.iter().chain(unchanged_lock_rows.iter()),
                 ))
+                .chain(unchanged_record_keys)
                 .collect(),
             affected_rows,
             last_insert_id,

@@ -1104,6 +1104,41 @@ fn run_case(test_name: &str, case: Case) {
                 .MustQuery("select * from t where id=1 for update nowait", Vec::new())
                 .Check(Rows(&["1 10 100"]));
             contender.MustExec("rollback", Vec::new());
+            for isolation in ["READ COMMITTED", "REPEATABLE READ"] {
+                for partition in [
+                    "",
+                    " partition by range(id) (partition p0 values less than (1000), partition p1 values less than (maxvalue))",
+                ] {
+                    holder.MustExec("drop table if exists unchanged", Vec::new());
+                    holder.MustExec(&format!("create table unchanged (id bool zerofill primary key clustered){partition}"), Vec::new());
+                    holder.MustExec("insert into unchanged values (false), (true)", Vec::new());
+                    holder.MustExec(
+                        &format!("set session transaction isolation level {isolation}"),
+                        Vec::new(),
+                    );
+                    holder.MustExec("begin pessimistic", Vec::new());
+                    holder.MustExec("replace into unchanged values (false)", Vec::new());
+                    holder.CheckExecResult(1, 0);
+                    contender.MustExec("begin pessimistic", Vec::new());
+                    contender.MustGetErrMsg(
+                        "select * from unchanged where id = 0 for update nowait",
+                        "[tikv:3572]Statement could not be acquired immediately and NOWAIT is set",
+                    );
+                    contender.MustExec("rollback", Vec::new());
+                    contender.MustExec("set innodb_lock_wait_timeout = 1", Vec::new());
+                    let update =
+                        "update unchanged set id = id + 19 where id = '' or id >= -1598653439";
+                    contender.MustGetErrMsg(
+                        update,
+                        "[tikv:1205]Lock wait timeout exceeded; try restarting transaction",
+                    );
+                    holder.MustExec("rollback", Vec::new());
+                    contender.MustExec(update, Vec::new());
+                    contender
+                        .MustQuery("select id from unchanged order by id", Vec::new())
+                        .Check(Rows(&["19", "20"]));
+                }
+            }
         }
         Case::OptimisticConflict => {
             create_accounts(&mut tk);

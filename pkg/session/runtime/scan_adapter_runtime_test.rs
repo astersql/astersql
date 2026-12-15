@@ -3623,3 +3623,47 @@ fn port_70970592ab_adapter_samples_reach_real_persistence() {
         }
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAddUnchangedKeysForLockByRow_GlobalIndexNewTableID() {
+    use crate::testutil::TestSession;
+    use astersql_infoschema::infoschema::{CiString, InfoSchema};
+
+    let (domain, session) = crate::runtime::CreateAnalyzeSession().unwrap();
+    session.Execute("create table unchanged_hash (a int primary key clustered, b int) partition by hash(a) partitions 2").unwrap();
+    session
+        .Execute("insert into unchanged_hash values (999,null)")
+        .unwrap();
+    let table = domain
+        .info_schema()
+        .ModelTableInfoByName(&CiString::new("test"), &CiString::new("unchanged_hash"))
+        .unwrap();
+    let physical_id = table.GetPartitionInfo().unwrap().Definitions[1].ID;
+    assert_ne!(physical_id, table.ID);
+    let row = std::collections::HashMap::from([
+        ("a".to_owned(), Some("999".to_owned())),
+        ("b".to_owned(), None),
+    ]);
+    let (logical_key, _) =
+        crate::runtime::encode_relational_row(&table, &row, Default::default()).unwrap();
+    let handle = Box::new(kv::IntHandle(999));
+    let expected = astersql_tablecodec::EncodeRowKeyWithHandle(physical_id, handle).0;
+    assert_eq!(logical_key.0, expected);
+
+    session.Execute("begin pessimistic").unwrap();
+    session
+        .Execute("replace into unchanged_hash values (999,null)")
+        .unwrap();
+    {
+        let state = session.state.borrow();
+        let records = state
+            .held_row_locks
+            .iter()
+            .filter(|lock| astersql_tablecodec::IsRecordKey(&lock.key))
+            .map(|lock| &lock.key)
+            .collect::<Vec<_>>();
+        assert_eq!(records, [&expected]);
+    }
+    session.Execute("rollback").unwrap();
+}
