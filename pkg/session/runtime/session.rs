@@ -1219,33 +1219,39 @@ impl CanonicalSessionFactory {
                 session_error("install cross-keyspace session factory", error.0)
             })?;
         }
-        if let Err(error) = super::mv_service::register(&factory.domain)
-            .and_then(|()| BootstrapCanonicalDomain(Arc::clone(&factory.domain)))
-        {
-            factory.domain.close();
-            return Err(error);
-        }
-        drop(bootstrap_owner_lock);
         let mv_etcd = serving_ddl_runtime.as_ref().map(|(_, _, _, client, _)| {
             Arc::clone(client) as Arc<dyn astersql_ddl_schemaver::EtcdClient>
         });
-        if let Some((owner, owner_runtime, cancellation, schema_client, id)) = serving_ddl_runtime {
-            if let Err(error) = super::session_factory::install_serving_ddl_runtime(
-                &factory.domain,
-                owner,
-                owner_runtime,
-                cancellation,
-                schema_client,
-                &id,
-                astersql_sessionctx_vardef::GetSchemaLease(),
-            ) {
-                factory.domain.close();
-                return Err(session_error("start serving durable DDL", error));
-            }
-        }
-        if let Err(error) = factory.domain.start(StartMode::Normal) {
+        if let Err(error) = super::mv_service::register(&factory.domain).and_then(|()| {
+            BootstrapCanonicalDomainWithDDL(factory.domain.clone(), |mode| {
+                // Bootstrap SQL runs synchronously on this Domain. Only the final
+                // owner consumes the durable queue, after reloading committed MDL.
+                if mode != astersql_ddl::ddl::StartMode::Normal {
+                    return Ok(());
+                }
+                drop(bootstrap_owner_lock.take());
+                if let Some((owner, owner_runtime, cancellation, schema_client, id)) =
+                    serving_ddl_runtime.take()
+                {
+                    super::session_factory::install_serving_ddl_runtime(
+                        &factory.domain,
+                        owner,
+                        owner_runtime,
+                        cancellation,
+                        schema_client,
+                        &id,
+                        astersql_sessionctx_vardef::GetSchemaLease(),
+                    )
+                    .map_err(|error| session_error("start serving durable DDL", error))?;
+                }
+                factory
+                    .domain
+                    .start(StartMode::Normal)
+                    .map_err(|error| session_error("start canonical Domain", error))
+            })
+        }) {
             factory.domain.close();
-            return Err(session_error("start canonical Domain", error));
+            return Err(error);
         }
         factory.reconcile_configured_starter_bootstrap(
             || {
@@ -3227,17 +3233,40 @@ pub(super) fn init_bootstrap_dependent_tables(
 /// intentionally absent here: `metadata_catalog` overlays those registries
 /// without writing them to TiKV.
 pub fn BootstrapCanonicalDomain(domain: Arc<Domain>) -> SessionResult<ConcreteSession> {
+    // Lightweight callers use synchronous bootstrap SQL without a background owner.
+    BootstrapCanonicalDomainWithDDL(domain, |_| Ok(())).map(|(session, _)| session)
+}
+
+/// A caller providing a temporary scheduler owns its lifetime via the returned
+/// guard. Drop it before reloading the committed policy for the normal owner.
+pub fn BootstrapCanonicalDomainWithDDL<G>(
+    domain: Arc<Domain>,
+    mut start: impl FnMut(astersql_ddl::ddl::StartMode) -> SessionResult<G>,
+) -> SessionResult<(ConcreteSession, Option<G>)> {
+    use crate::upgrade_run::{LegacyMDLMigration, init_mdl_for_bootstrap};
+    use astersql_ddl::ddl::StartMode as Mode;
+
     if astersql_config_kerneltype::IsNextGen() {
         bootstrap_canonical_nextgen_schemas(&domain)?;
     }
     let session = ConcreteSession::new(Arc::clone(&domain));
     let was_bootstrapped = canonical_bootstrapped(&session, &domain)?;
     let previous_bootstrap_version = canonical_bootstrap_version(&session, &domain)?;
-    // The serving factory holds the owner lock; this read observes upgrades by other nodes.
-    if previous_bootstrap_version.is_some_and(|version| {
-        version > 0 && version < unsafe { crate::upgrade_def::currentBootstrapVersion }
-    }) && astersql_config_deploymode::IsStarter()
+    // Recheck under the serving factory owner lock in case another node upgraded.
+    let mode = if !was_bootstrapped {
+        Mode::Bootstrap
+    } else if previous_bootstrap_version
+        .is_some_and(|v| v > 0 && v < unsafe { crate::upgrade_def::currentBootstrapVersion })
     {
+        Mode::Upgrade
+    } else {
+        Mode::Normal
+    };
+    let migration = domain
+        .storage_handle()
+        .with_storage(|store| init_mdl_for_bootstrap(store, mode))?;
+    let temporary = (mode != Mode::Normal).then(|| start(mode)).transpose()?;
+    if mode == Mode::Upgrade && astersql_config_deploymode::IsStarter() {
         if let Some(manager) = domain.external_workload_manager() {
             let mut manager = manager
                 .lock()
@@ -3249,7 +3278,7 @@ pub fn BootstrapCanonicalDomain(domain: Arc<Domain>) -> SessionResult<ConcreteSe
             .map_err(|e| SessionError::new(format!("abort GCV2 worker failed: {e}")))?;
             if terminate {
                 if cfg!(test) {
-                    return Ok(session);
+                    return Ok((session, None));
                 }
                 return Err(SessionError::new(
                     "GCV2 worker aborted before bootstrap upgrade",
@@ -3285,7 +3314,25 @@ pub fn BootstrapCanonicalDomain(domain: Arc<Domain>) -> SessionResult<ConcreteSe
     if !was_bootstrapped {
         session.execute("ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='stats')")?;
     }
+    if migration == LegacyMDLMigration::Required {
+        session.execute("INSERT IGNORE INTO mysql.global_variables (variable_name,variable_value) VALUES ('tidb_enable_metadata_lock','0')")?;
+    }
     upgrade_canonical_domain(&session, previous_bootstrap_version)?;
+    if migration == LegacyMDLMigration::Required {
+        session.execute("UPDATE mysql.global_variables SET variable_value='1' WHERE variable_name='tidb_enable_metadata_lock'")?;
+        domain
+            .storage_handle()
+            .with_storage(|store| {
+                let ctx = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+                kv::RunInNewTxn(&ctx, store, true, |_, txn| {
+                    txn.Set(
+                        astersql_meta::transaction_meta_string_key(b"metadataLock"),
+                        b"1".to_vec(),
+                    )
+                })
+            })
+            .map_err(|e| session_error("persist legacy metadata lock", e))?;
+    }
     if domain.stats_table("sys", "sys_config").is_none() {
         session
             .execute(astersql_meta_metadef::CreateSysConfigTable)
@@ -3434,7 +3481,12 @@ pub fn BootstrapCanonicalDomain(domain: Arc<Domain>) -> SessionResult<ConcreteSe
             crate::upgrade_def::currentBootstrapVersion
         });
     });
-    Ok(session)
+    drop(temporary);
+    domain
+        .storage_handle()
+        .with_storage(|store| init_mdl_for_bootstrap(store, Mode::Normal))?;
+    let normal = start(Mode::Normal)?;
+    Ok((session, Some(normal)))
 }
 
 fn create_analyze_domain() -> SessionResult<Arc<Domain>> {

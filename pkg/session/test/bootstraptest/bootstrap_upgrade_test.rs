@@ -153,3 +153,143 @@ fn mock_upgrade_flag_rewrites_latest_version_and_appends_action() {
     MockUpgradeToVerLatestKind.store(0, Ordering::SeqCst);
     assert!(!WithMockUpgrade.load(Ordering::SeqCst));
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestUpgradeVersionMockLatest() {
+    use astersql_ddl::{
+        ddl::{Ddl, StartMode},
+        job_scheduler::JobScheduler,
+        job_worker::{JobWorker, WorkerType},
+    };
+    use astersql_kv as kv;
+    use astersql_session::{
+        bootstrap::CreateBootstrapUpgradeTestSession,
+        runtime::{BootstrapCanonicalDomainWithDDL, CreateUnbootstrappedRootSessionForTest},
+        testutil::{MustExec, MustExecToRecodeSet},
+    };
+    use astersql_sessionctx_vardef::{IsMDLEnabled, SetEnableMDL};
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SetEnableMDL(self.0);
+        }
+    }
+    let _restore = Restore(IsMDLEnabled());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = waiting.clone();
+    let dispatch = tx.clone();
+    let _start = astersql_testkit_testfailpoint::enable_value_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeDDLStart",
+        move |mode| {
+            tx.send((mode.to_owned(), IsMDLEnabled())).unwrap();
+            armed.store(true, Ordering::SeqCst);
+        },
+    );
+    let _dispatch = astersql_testkit_testfailpoint::enable_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs",
+        move || {
+            if waiting.swap(false, Ordering::SeqCst) {
+                dispatch
+                    .send(("dispatch".to_owned(), IsMDLEnabled()))
+                    .unwrap();
+            }
+        },
+    );
+    let start = |mode: StartMode| {
+        let mut ddl = Ddl::new("bootstrap", []);
+        ddl.options.store = Some("mock".into());
+        ddl.start(mode).unwrap();
+        let mut scheduler = JobScheduler::new(
+            JobWorker::new(WorkerType::General),
+            JobWorker::new(WorkerType::AddIndex),
+        );
+        scheduler.on_become_owner();
+        scheduler.schedule().unwrap();
+        Ok((ddl, scheduler))
+    };
+    let check = |mode: &str, enabled: bool| {
+        for phase in [mode, "dispatch"] {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                (phase.to_owned(), enabled)
+            );
+        }
+    };
+    let (domain, _) = CreateUnbootstrappedRootSessionForTest().unwrap();
+    SetEnableMDL(false);
+    BootstrapCanonicalDomainWithDDL(domain.clone(), start).unwrap();
+    check("Bootstrap", true);
+    check("Normal", true);
+    domain.close();
+    if astersql_config_kerneltype::IsNextGen() {
+        return;
+    }
+    for state in [Some(true), Some(false), None] {
+        let (domain, session) = CreateBootstrapUpgradeTestSession();
+        let version = unsafe { astersql_session::upgrade_def::currentBootstrapVersion } - 1;
+        MustExec(
+            &session,
+            &format!(
+                "UPDATE mysql.tidb SET variable_value='{version}' WHERE variable_name='tidb_server_version'"
+            ),
+            &[],
+        );
+        MustExec(
+            &session,
+            "DELETE FROM mysql.global_variables WHERE variable_name='tidb_enable_metadata_lock'",
+            &[],
+        );
+        if let Some(value) = state {
+            MustExec(
+                &session,
+                &format!(
+                    "INSERT INTO mysql.global_variables (variable_name,variable_value) VALUES ('tidb_enable_metadata_lock','{}')",
+                    u8::from(value)
+                ),
+                &[],
+            );
+        }
+        let key = astersql_meta::transaction_meta_string_key(b"metadataLock");
+        let ctx = kv::Context::default();
+        domain.storage_handle().with_storage(|store| {
+            let mut txn = store.Begin(&[]).unwrap();
+            txn.Set(
+                astersql_meta::transaction_meta_string_key(b"BootstrapKey"),
+                version.to_string().into_bytes(),
+            )
+            .unwrap();
+            match state {
+                Some(enabled) => txn.Set(key.clone(), if enabled { b"1" } else { b"0" }.to_vec()),
+                None => txn.Delete(key.clone()),
+            }
+            .unwrap();
+            txn.Commit(&ctx).unwrap();
+        });
+        drop(session);
+        SetEnableMDL(state != Some(true));
+        let (upgraded, _normal) = BootstrapCanonicalDomainWithDDL(domain.clone(), start).unwrap();
+        check("Upgrade", state == Some(true));
+        check("Normal", state != Some(false));
+        let expected = if state == Some(false) { "0" } else { "1" };
+        domain.storage_handle().with_storage(|store| {
+            let mut txn = store.Begin(&[]).unwrap();
+            assert_eq!(txn.Get(&ctx, key, &[]).unwrap().Value, expected.as_bytes());
+            txn.Rollback().unwrap();
+        });
+        let mut rows = MustExecToRecodeSet(
+            &upgraded,
+            "SELECT variable_value FROM mysql.global_variables WHERE variable_name='tidb_enable_metadata_lock'",
+            &[],
+        );
+        assert_eq!(rows.Next().unwrap().unwrap()[0], expected);
+        assert!(rows.Next().unwrap().is_none());
+        rows.Close().unwrap();
+        // Also exercise the persistent owner and its first real queue load.
+        SetEnableMDL(state == Some(false));
+        astersql_session::runtime::EnableMockDDLForTest(&domain).unwrap();
+        check("Normal", state != Some(false));
+        domain.close();
+    }
+}

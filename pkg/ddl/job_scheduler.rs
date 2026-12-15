@@ -158,6 +158,9 @@ impl JobScheduler {
             return Ok(0);
         }
         let mut delivered = 0;
+        astersql_testkit_testfailpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs",
+        );
         let count = self.queue.len();
         // 只遍历本轮开始时队列长度，避免新入队任务在同轮被重复处理。
         for _ in 0..count {
@@ -257,6 +260,9 @@ impl JobScheduler {
         if self.closed || !lease.is_owner() || lease.is_cancelled() {
             return Ok(0);
         }
+        astersql_testkit_testfailpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs",
+        );
         let rows = session.query(
             &format!("select reorg, job_meta from mysql.tidb_ddl_job where job_id >= {min_job_id} order by job_id"),
             "load_ddl_jobs",

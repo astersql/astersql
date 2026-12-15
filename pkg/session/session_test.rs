@@ -789,3 +789,58 @@ fn test_prepare_stmt_commit_b0f09ba() {
     session.execute("set character_set_client=utf8mb4").unwrap();
     assert_ne!(first.1, run().1);
 }
+
+#[test]
+fn TestMDLInitializationPolicies() {
+    use crate::upgrade_run::{InitMDLVariableForBR, LegacyMDLMigration, init_mdl_for_bootstrap};
+    use astersql_ddl::ddl::StartMode::*;
+    use astersql_kv::{Context, IsErrNotFound, Storage};
+    use astersql_sessionctx_vardef::{IsMDLEnabled, SetEnableMDL};
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+    let _guard = crate::upgrade_run_test::mdl_guard();
+    for mode in [Normal, Bootstrap, Upgrade, BR] {
+        for state in [None, Some(true), Some(false)] {
+            let store = NewMockStorage(KVStore::NewMemoryWithWallClockTSO(), None).unwrap();
+            let key = astersql_meta::transaction_meta_string_key(b"metadataLock");
+            let ctx = Context::default();
+            if let Some(value) = state {
+                let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+                txn.Set(key.clone(), if value { b"1" } else { b"0" }.to_vec())
+                    .unwrap();
+                txn.Commit(&ctx).unwrap();
+            }
+            let expected =
+                mode == Bootstrap || state == Some(true) || (mode == Normal && state.is_none());
+            SetEnableMDL(!expected);
+            if mode == BR {
+                InitMDLVariableForBR(store.as_ref()).unwrap();
+            } else {
+                let migration = init_mdl_for_bootstrap(store.as_ref(), mode).unwrap();
+                assert_eq!(
+                    migration == LegacyMDLMigration::Required,
+                    mode == Upgrade && state.is_none()
+                );
+            }
+            assert_eq!(
+                IsMDLEnabled(),
+                expected || astersql_config_kerneltype::IsNextGen(),
+                "{mode:?}/{state:?}"
+            );
+            let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+            let actual = match txn.Get(&ctx, key, &[]) {
+                Ok(row) => Some(row.Value),
+                Err(e) if IsErrNotFound(&e) => None,
+                Err(e) => panic!("{e}"),
+            };
+            txn.Rollback().unwrap();
+            assert_eq!(
+                actual,
+                if expected {
+                    Some(b"1".to_vec())
+                } else {
+                    state.map(|_| b"0".to_vec())
+                }
+            );
+        }
+    }
+}

@@ -30,6 +30,12 @@ pub(crate) fn bootstrap_session_impl_diagnostic(
 ) -> SessionResult<ConcreteSession> {
     let session = ConcreteSession::new(Arc::clone(&domain));
     ValidateDiagnosticBootstrap(&session, &domain)?;
+    domain.storage_handle().with_storage(|store| {
+        crate::upgrade_run::init_mdl_variable(
+            store,
+            crate::upgrade_run::MdlInitPolicy::EnableOnNull,
+        )
+    })?;
     session.load_diagnostic_metadata_readers()?;
     domain
         .start_diagnostic()

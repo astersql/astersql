@@ -34,8 +34,6 @@ pub struct VersionedUpgrade {
 pub trait UpgradeRuntime {
     type Error;
 
-    fn metadata_lock(&mut self) -> Result<Option<bool>, Self::Error>;
-    fn set_metadata_lock_enabled(&mut self, enabled: bool);
     fn bootstrap_version(&mut self) -> Result<i64, Self::Error>;
     fn current_bootstrap_version(&mut self) -> i64;
     fn support_upgrade_http_version(&mut self) -> i64;
@@ -249,10 +247,83 @@ pub fn plan_binding_digest_refresh(
     invalid
 }
 
-/// 执行升级主循环：已达目标则直接返回。
-pub fn upgrade<R: UpgradeRuntime>(runtime: &mut R) -> Result<(), R::Error> {
-    // 元数据锁变量若原为 NULL，需在升级链前后跑 v99 钩子。
-    let metadata_lock_was_null = InitMDLVariableForUpgrade(runtime)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyMDLMigration {
+    Skip,
+    Required,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MdlInitPolicy {
+    ForceEnable,
+    EnableOnNull,
+    KeepDisabledOnNull,
+}
+
+/// Read and (when required) write the metadata key in the same retryable
+/// transaction. A failed attempt must never publish its value to DDL workers.
+pub(crate) fn init_mdl_variable(
+    store: &dyn astersql_kv::Storage,
+    policy: MdlInitPolicy,
+) -> crate::SessionResult<bool> {
+    use astersql_kv as kv;
+    let ctx = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+    let mut enabled = false;
+    let mut missing = false;
+    kv::RunInNewTxn(&ctx, store, true, |ctx, txn| {
+        let key = astersql_meta::transaction_meta_string_key(b"metadataLock");
+        if policy != MdlInitPolicy::ForceEnable {
+            let value = match txn.Get(ctx, key.clone(), &[]) {
+                Ok(row) => row.Value,
+                Err(err) if kv::IsErrNotFound(&err) => Vec::new(),
+                Err(err) => return Err(err),
+            };
+            missing = value.is_empty();
+            if !missing || policy == MdlInitPolicy::KeepDisabledOnNull {
+                enabled = value == b"1";
+                return Ok(());
+            }
+        }
+        enabled = true;
+        txn.Set(key, b"1".to_vec())
+    })
+    .map_err(|e| crate::SessionError::new(format!("initialize metadata lock: {e}")))?;
+    astersql_sessionctx_vardef::SetEnableMDL(enabled);
+    Ok(missing)
+}
+
+pub fn InitMDLVariableForBR(store: &dyn astersql_kv::Storage) -> crate::SessionResult {
+    init_mdl_variable(store, MdlInitPolicy::KeepDisabledOnNull).map(|_| ())
+}
+
+pub(crate) fn init_mdl_for_bootstrap(
+    store: &dyn astersql_kv::Storage,
+    mode: astersql_ddl::ddl::StartMode,
+) -> crate::SessionResult<LegacyMDLMigration> {
+    use astersql_ddl::ddl::StartMode;
+    let policy = match mode {
+        StartMode::Bootstrap => MdlInitPolicy::ForceEnable,
+        StartMode::Upgrade => MdlInitPolicy::KeepDisabledOnNull,
+        StartMode::Normal => MdlInitPolicy::EnableOnNull,
+        StartMode::BR => {
+            return Err(crate::SessionError::new(
+                "unexpected BR mode during bootstrap",
+            ));
+        }
+    };
+    let missing = init_mdl_variable(store, policy)?;
+    Ok(if mode == StartMode::Upgrade && missing {
+        LegacyMDLMigration::Required
+    } else {
+        LegacyMDLMigration::Skip
+    })
+}
+
+/// The migration decision belongs to the pre-start metadata transaction.
+pub fn upgrade_with_mdl_migration<R: UpgradeRuntime>(
+    runtime: &mut R,
+    migration: LegacyMDLMigration,
+) -> Result<(), R::Error> {
     let from = runtime.bootstrap_version()?;
     let target = runtime.current_bootstrap_version();
     // 已是最新 bootstrap 版本，无需升级。
@@ -260,7 +331,7 @@ pub fn upgrade<R: UpgradeRuntime>(runtime: &mut R) -> Result<(), R::Error> {
         return Ok(());
     }
     printClusterState(runtime, from);
-    if metadata_lock_was_null {
+    if migration == LegacyMDLMigration::Required {
         runtime.upgrade_version_99_before()?;
     }
     // 仅执行版本号大于当前 from 的迁移步骤。
@@ -269,7 +340,7 @@ pub fn upgrade<R: UpgradeRuntime>(runtime: &mut R) -> Result<(), R::Error> {
             runtime.execute_upgrade(item, from)?;
         }
     }
-    if metadata_lock_was_null {
+    if migration == LegacyMDLMigration::Required {
         runtime.upgrade_version_99_after()?;
     }
     runtime.update_bootstrap_version()?;
@@ -282,21 +353,6 @@ pub fn upgrade<R: UpgradeRuntime>(runtime: &mut R) -> Result<(), R::Error> {
         return Err(commit_error);
     }
     Ok(())
-}
-
-/// 初始化升级用元数据锁变量；返回原先是否为 NULL。
-pub fn InitMDLVariableForUpgrade<R: UpgradeRuntime>(runtime: &mut R) -> Result<bool, R::Error> {
-    let setting = match runtime.metadata_lock() {
-        Ok(setting) => setting,
-        Err(error) => {
-            // Go initializes `enable` to false and applies it even when the
-            // metadata transaction returns an error.
-            runtime.set_metadata_lock_enabled(false);
-            return Err(error);
-        }
-    };
-    runtime.set_metadata_lock_enabled(setting.unwrap_or(false));
-    Ok(setting.is_none())
 }
 
 /// 当版本达到支持升级 HTTP 检查的阈值时，打印/检查集群状态。

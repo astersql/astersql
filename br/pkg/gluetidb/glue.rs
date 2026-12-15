@@ -104,7 +104,8 @@ pub trait DomainHooks: Send + Sync {
     ) -> Result<Option<Arc<Domain>>, SharedError>;
     fn StartOwnerManager(&self, store: &dyn Storage) -> Result<(), SharedError>;
     fn StartDomain(&self, dom: &Domain) -> Result<(), SharedError>;
-    fn InitMDLVariable(&self, store: &dyn Storage) -> Result<(), SharedError>;
+    /// Read the persisted value without creating a missing metadata key.
+    fn ReadMetadataLock(&self, store: &dyn Storage) -> Result<Option<bool>, SharedError>;
     fn UpdateTableStatsLoop(&self, dom: &Domain) -> Result<(), SharedError>;
     fn CreateSession(&self, store: &dyn Storage) -> Result<Box<dyn Session>, SharedError>;
     fn CloseDomain(&self, dom: &Domain);
@@ -130,8 +131,10 @@ impl DomainHooks for NopDomainHooks {
     fn StartDomain(&self, _dom: &Domain) -> Result<(), SharedError> {
         Ok(())
     }
-    fn InitMDLVariable(&self, _store: &dyn Storage) -> Result<(), SharedError> {
-        Ok(())
+    fn ReadMetadataLock(&self, _store: &dyn Storage) -> Result<Option<bool>, SharedError> {
+        Err(astersql_errors::New(
+            "domain hooks: metadata storage not configured",
+        ))
     }
     fn UpdateTableStatsLoop(&self, _dom: &Domain) -> Result<(), SharedError> {
         Ok(())
@@ -319,13 +322,15 @@ impl Glue {
         active_hooks().GetOrCreateDomainWithFilter(store, self.InfoSchemaFilter.as_deref(), true)
     }
 
-    // 若尚无 Domain：加锁后 StartOwnerManager → 创建 → StartDomain。
+    // 若尚无 Domain：加锁后加载 MDL → StartOwnerManager → 创建 → StartDomain。
     fn startDomainAsNeeded(&self, store: &dyn Storage) -> Result<(), SharedError> {
         let _guard = self.startDomainMu.lock().unwrap();
         // 双重检查：持锁后再查，防止并发重复启动。
         if self.getDomainInner(None)?.is_some() {
             return Ok(());
         }
+        let enabled = active_hooks().ReadMetadataLock(store)?;
+        astersql_sessionctx_vardef::SetEnableMDL(enabled.unwrap_or(false));
         active_hooks().StartOwnerManager(store)?;
         let dom = self
             .getDomainInner(Some(store))?
@@ -342,8 +347,6 @@ impl Glue {
             .getDomainInner(Some(store))?
             .ok_or_else(|| astersql_errors::New("domain missing after start"))?;
         if existDom.is_none() {
-            // 仅首次：InitMDL + UpdateTableStatsLoop，对齐 Go。
-            active_hooks().InitMDLVariable(store)?;
             active_hooks().UpdateTableStatsLoop(&dom)?;
         }
         Ok(dom)
@@ -400,8 +403,6 @@ impl Glue {
         let shared_session = Arc::new(Mutex::new(Some(se)));
         let _session_guard = OneShotSessionGuard(Arc::clone(&shared_session));
         let dom = self.getDomainInner(Some(store))?;
-        // 会话前初始化 MDL，与 Go UseOneShotSession 顺序一致。
-        active_hooks().InitMDLVariable(store)?;
         let _domain_guard = OneShotDomainGuard {
             domain: closeDomain.then_some(dom).flatten(),
             hooks: active_hooks(),

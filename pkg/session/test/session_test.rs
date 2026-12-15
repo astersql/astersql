@@ -1312,15 +1312,14 @@ impl BootstrapRuntime for BootstrapSqlRuntime {
     type Error = String;
     type LockGuard = ();
 
-    fn init_mdl_for_bootstrap(&mut self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
     fn is_ddl_owner(&mut self) -> Result<bool, Self::Error> {
         Ok(true)
     }
 
-    fn upgrade(&mut self) -> Result<(), Self::Error> {
+    fn upgrade_with_mdl_migration(
+        &mut self,
+        _migration: astersql_session::upgrade_run::LegacyMDLMigration,
+    ) -> Result<(), Self::Error> {
         Ok(())
     }
 

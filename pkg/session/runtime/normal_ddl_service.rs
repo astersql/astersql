@@ -445,6 +445,10 @@ impl DdlService for NormalDdlService {
         if matches!(mode, StartMode::Upgrade) && !self.campaign_enabled {
             return Err("DDL must be enabled when upgrading".into());
         }
+        astersql_testkit_testfailpoint::inject_value(
+            "github.com/pingcap/tidb/pkg/ddl/beforeDDLStart",
+            &format!("{mode:?}"),
+        );
         self.pool.start_dxf_worker()?;
         if self.campaign_enabled {
             if matches!(mode, StartMode::Upgrade) {

@@ -397,6 +397,7 @@ struct IsolationHooks {
     started_owner: Mutex<i32>,
     // StartDomain 调用次数。
     started_domain: Mutex<i32>,
+    mdl_loads: Mutex<usize>,
     // BR Domain 必须在发布的 server info 上禁用 TiDB RPC。
     disable_rpc: Mutex<bool>,
 }
@@ -410,6 +411,7 @@ impl IsolationHooks {
             last_session: Mutex::new(None),
             started_owner: Mutex::new(0),
             started_domain: Mutex::new(0),
+            mdl_loads: Mutex::new(0),
             disable_rpc: Mutex::new(false),
         }
     }
@@ -452,13 +454,28 @@ impl DomainHooks for IsolationHooks {
     }
 
     fn StartDomain(&self, _dom: &Domain) -> Result<(), SharedError> {
+        assert_eq!(*self.mdl_loads.lock().unwrap(), 1, "MDL before BR start");
+        use astersql_ddl::{
+            ddl::{Ddl, StartMode},
+            job_scheduler::JobScheduler,
+            job_worker::{JobWorker, WorkerType},
+        };
+        let mut ddl = Ddl::new("br", []);
+        ddl.options.store = Some("bootstrap".into());
+        ddl.start(StartMode::BR).unwrap();
+        let mut scheduler = JobScheduler::new(
+            JobWorker::new(WorkerType::General),
+            JobWorker::new(WorkerType::AddIndex),
+        );
+        scheduler.on_become_owner();
+        scheduler.schedule().unwrap();
         *self.started_domain.lock().unwrap() += 1;
         Ok(())
     }
 
-    // MDL 初始化空成功。
-    fn InitMDLVariable(&self, _store: &dyn Storage) -> Result<(), SharedError> {
-        Ok(())
+    fn ReadMetadataLock(&self, _store: &dyn Storage) -> Result<Option<bool>, SharedError> {
+        *self.mdl_loads.lock().unwrap() += 1;
+        Ok(Some(true))
     }
 
     // 统计循环空成功。
@@ -692,4 +709,50 @@ fn test_the_session_isoation() {
         test_tables[2].placement_policy.as_deref(),
         Some("fivereplication")
     );
+}
+
+#[test]
+fn TestMDLInitializedBeforeBRDomainStarts() {
+    let _guard = crate::test_support::domain_state_guard();
+    use astersql_sessionctx_vardef::{IsMDLEnabled, SetEnableMDL};
+    let original = IsMDLEnabled();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dispatch = tx.clone();
+    let _probe = astersql_testkit_testfailpoint::enable_value_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeDDLStart",
+        move |mode| tx.send((mode.to_owned(), IsMDLEnabled())).unwrap(),
+    );
+    let _dispatch = astersql_testkit_testfailpoint::enable_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs",
+        move || {
+            dispatch
+                .send(("dispatch".to_string(), IsMDLEnabled()))
+                .unwrap()
+        },
+    );
+    for entry in ["GetDomain", "CreateSession", "UseOneShotSession"] {
+        let hooks = Arc::new(IsolationHooks::new(Arc::new(Mutex::new(
+            IsolationState::new(),
+        ))));
+        hooks.CloseBootstrapDomain();
+        SetEnableMDL(false);
+        set_domain_hooks_for_test(Some(hooks.clone()));
+        let g = New();
+        match entry {
+            "GetDomain" => {
+                g.GetDomain(&BootstrapStore).unwrap();
+            }
+            "CreateSession" => g.CreateSession(&BootstrapStore).unwrap().Close(),
+            _ => g
+                .UseOneShotSession(&BootstrapStore, false, &mut |_| Ok(()))
+                .unwrap(),
+        }
+        g.GetDomain(&BootstrapStore).unwrap();
+        assert_eq!(*hooks.started_domain.lock().unwrap(), 1);
+        assert_eq!(*hooks.mdl_loads.lock().unwrap(), 1);
+        assert_eq!(rx.try_recv().unwrap(), ("BR".into(), true));
+        assert_eq!(rx.try_recv().unwrap(), ("dispatch".into(), true));
+        set_domain_hooks_for_test(None);
+    }
+    SetEnableMDL(original);
 }

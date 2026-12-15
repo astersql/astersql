@@ -431,3 +431,25 @@ fn non_touched_index_phase_processes_current_and_propagates_errors() {
         }
     }
 }
+
+#[test]
+fn test_start_commit_3559916() {
+    use crate::ddl::StartMode;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _probe = astersql_testkit_testfailpoint::enable_value_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeDDLStart",
+        move |mode| tx.send(mode.to_owned()).unwrap(),
+    );
+    let mut ddl = Ddl::new("startup", []);
+    ddl.options.store = Some("mock".into());
+    for mode in [
+        StartMode::Bootstrap,
+        StartMode::Upgrade,
+        StartMode::Normal,
+        StartMode::BR,
+    ] {
+        ddl.start(mode).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), format!("{mode:?}"));
+        ddl.stop();
+    }
+}

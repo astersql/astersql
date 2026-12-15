@@ -271,10 +271,10 @@ use system_query::*;
 
 pub(crate) use session::ValidateDiagnosticBootstrap;
 pub use session::{
-    AddRecordWithoutAutoIDRebaseForTest, BootstrapCanonicalDomain, CanonicalSessionFactory,
-    ConcreteColumnOrigin, ConcretePreparedArgument, ConcreteProtocolState, ConcreteRecordSet,
-    ConcreteResultField, ConcreteSession, ConcreteTestRuntime, CreateAnalyzeSession,
-    CreateDanglingIndexForTest, CreateUnbootstrappedAnalyzeSessionForTest,
+    AddRecordWithoutAutoIDRebaseForTest, BootstrapCanonicalDomain, BootstrapCanonicalDomainWithDDL,
+    CanonicalSessionFactory, ConcreteColumnOrigin, ConcretePreparedArgument, ConcreteProtocolState,
+    ConcreteRecordSet, ConcreteResultField, ConcreteSession, ConcreteTestRuntime,
+    CreateAnalyzeSession, CreateDanglingIndexForTest, CreateUnbootstrappedAnalyzeSessionForTest,
     CreateUnbootstrappedRootSessionForTest, EnableMockDDLForTest, RuntimeDomain,
     SplitSQLStatements, SplitSQLStatementsWithDialect,
 };

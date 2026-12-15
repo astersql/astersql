@@ -580,12 +580,13 @@ pub trait BootstrapRuntime {
     type Error;
     type LockGuard;
 
-    /// 为 bootstrap 初始化元数据锁（MDL）。
-    fn init_mdl_for_bootstrap(&mut self) -> Result<(), Self::Error>;
     /// 当前节点是否为 DDL Owner（负责集群级 DDL 的领导者）。
     fn is_ddl_owner(&mut self) -> Result<bool, Self::Error>;
     /// 对已 bootstrap 集群执行版本升级。
-    fn upgrade(&mut self) -> Result<(), Self::Error>;
+    fn upgrade_with_mdl_migration(
+        &mut self,
+        _migration: crate::upgrade_run::LegacyMDLMigration,
+    ) -> Result<(), Self::Error>;
     /// 休眠指定时长（非 Owner 等待 Owner 完成初始化）。
     fn sleep(&mut self, duration: Duration);
     /// 切换到系统库；若不存在返回 false。
@@ -658,10 +659,9 @@ pub fn DisableRunBootstrapSQLFileInTest() {
 
 /// 集群 bootstrap 入口：已初始化则 upgrade，否则由 DDL Owner 执行 DDL/DML 初始化。
 pub fn bootstrap<R: BootstrapRuntime>(runtime: &mut R) -> Result<(), BootstrapError<R::Error>> {
-    runtime.init_mdl_for_bootstrap()?;
     loop {
         if checkBootstrapped(runtime)? {
-            runtime.upgrade()?;
+            runtime.upgrade_with_mdl_migration(crate::upgrade_run::LegacyMDLMigration::Skip)?;
             return Ok(());
         }
         // 仅 DDL Owner 执行实际初始化；非 Owner 短暂等待后重试。

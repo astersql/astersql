@@ -13,7 +13,12 @@ legacy-tasks = []
 kind = "library"
 lane = 2
 
+[dev-dependencies]
+astersql-ddl = { path = "../../../pkg/ddl" }
+astersql-testkit-testfailpoint = { path = "../../../pkg/testkit/testfailpoint" }
+
 [dependencies]
+astersql-sessionctx-vardef = { path = "../../../pkg/sessionctx/vardef" }
 "astersql-br-pkg-glue" = { package = "astersql-br-pkg-glue", path = "../glue" }
 "astersql-br-pkg-gluetikv" = { package = "astersql-br-pkg-gluetikv", path = "../gluetikv" }
 "astersql-errors" = { package = "astersql-errors", path = "../../../pkg/errors" }

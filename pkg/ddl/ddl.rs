@@ -46,6 +46,7 @@ pub enum StartMode {
     Bootstrap,
     /// 集群版本升级过程中启动，可能需要执行升级相关的元数据变更。
     Upgrade,
+    BR,
 }
 /// 创建对象（如表）时，若同名对象已存在的处理策略。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -281,6 +282,10 @@ impl Ddl {
         if self.options.store.is_none() {
             return Err("DDL store is not configured".into());
         }
+        astersql_testkit_testfailpoint::inject_value(
+            "github.com/pingcap/tidb/pkg/ddl/beforeDDLStart",
+            &format!("{mode:?}"),
+        );
         self.start_mode = mode;
         self.started = true;
         Ok(())

@@ -142,8 +142,8 @@ impl DomainHooks for RecHooks {
         Ok(())
     }
     // MDL / 统计循环钩子置空成功。
-    fn InitMDLVariable(&self, _store: &dyn Storage) -> Result<(), SharedError> {
-        Ok(())
+    fn ReadMetadataLock(&self, _store: &dyn Storage) -> Result<Option<bool>, SharedError> {
+        Ok(Some(true))
     }
     fn UpdateTableStatsLoop(&self, _dom: &Domain) -> Result<(), SharedError> {
         Ok(())

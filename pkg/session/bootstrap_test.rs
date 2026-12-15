@@ -1008,13 +1008,13 @@ impl crate::bootstrap::BootstrapRuntime for BootstrapRuntimeRecorder {
     type Error = String;
     type LockGuard = ();
 
-    fn init_mdl_for_bootstrap(&mut self) -> Result<(), Self::Error> {
-        Ok(())
-    }
     fn is_ddl_owner(&mut self) -> Result<bool, Self::Error> {
         Ok(true)
     }
-    fn upgrade(&mut self) -> Result<(), Self::Error> {
+    fn upgrade_with_mdl_migration(
+        &mut self,
+        _migration: crate::upgrade_run::LegacyMDLMigration,
+    ) -> Result<(), Self::Error> {
         Ok(())
     }
     fn sleep(&mut self, _: std::time::Duration) {}

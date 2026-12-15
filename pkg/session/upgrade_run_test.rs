@@ -11,104 +11,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
+use crate::upgrade_run::{MdlInitPolicy, init_mdl_variable};
+use astersql_sessionctx_vardef::{IsMDLEnabled, SetEnableMDL};
+use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
 
-use crate::upgrade_run::{UpgradeRuntime, VersionedUpgrade};
+pub(crate) struct MdlGuard(bool, std::sync::MutexGuard<'static, ()>);
 
-struct MetadataLockRuntime {
-    setting: Result<Option<bool>, &'static str>,
-    enabled: Option<bool>,
+pub(crate) fn mdl_guard() -> MdlGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    MdlGuard(IsMDLEnabled(), lock)
 }
 
-impl UpgradeRuntime for MetadataLockRuntime {
-    type Error = &'static str;
-
-    fn metadata_lock(&mut self) -> Result<Option<bool>, Self::Error> {
-        self.setting
-    }
-
-    fn set_metadata_lock_enabled(&mut self, enabled: bool) {
-        self.enabled = Some(enabled);
-    }
-
-    fn bootstrap_version(&mut self) -> Result<i64, Self::Error> {
-        unreachable!()
-    }
-
-    fn current_bootstrap_version(&mut self) -> i64 {
-        unreachable!()
-    }
-
-    fn support_upgrade_http_version(&mut self) -> i64 {
-        unreachable!()
-    }
-
-    fn internal_sql_timeout(&mut self) -> Duration {
-        unreachable!()
-    }
-
-    fn check_cluster_state(&mut self, _: i64, _: i64, _: Duration) {
-        unreachable!()
-    }
-
-    fn upgrade_functions(&mut self) -> Vec<VersionedUpgrade> {
-        unreachable!()
-    }
-
-    fn execute_upgrade(&mut self, _: VersionedUpgrade, _: i64) -> Result<(), Self::Error> {
-        unreachable!()
-    }
-
-    fn upgrade_version_99_before(&mut self) -> Result<(), Self::Error> {
-        unreachable!()
-    }
-
-    fn upgrade_version_99_after(&mut self) -> Result<(), Self::Error> {
-        unreachable!()
-    }
-
-    fn update_bootstrap_version(&mut self) -> Result<(), Self::Error> {
-        unreachable!()
-    }
-
-    fn commit(&mut self) -> Result<(), Self::Error> {
-        unreachable!()
-    }
-
-    fn sleep(&mut self, _: Duration) {
-        unreachable!()
+impl Drop for MdlGuard {
+    fn drop(&mut self) {
+        SetEnableMDL(self.0);
     }
 }
 
 #[test]
-fn mdl_is_disabled_when_reading_persisted_setting_fails() {
-    let mut runtime = MetadataLockRuntime {
-        setting: Err("metadata read failed"),
-        enabled: None,
-    };
-
-    assert_eq!(
-        crate::upgrade_run::InitMDLVariableForUpgrade(&mut runtime),
-        Err("metadata read failed")
-    );
-    assert_eq!(runtime.enabled, Some(false));
+fn mdl_is_unchanged_when_reading_persisted_setting_fails() {
+    let _guard = mdl_guard();
+    let kv = KVStore::NewMemoryWithWallClockTSO();
+    let store = NewMockStorage(kv.clone(), None).unwrap();
+    SetEnableMDL(true);
+    kv.FailNextBegin("metadata read failed");
+    assert!(init_mdl_variable(store.as_ref(), MdlInitPolicy::KeepDisabledOnNull).is_err());
+    assert!(IsMDLEnabled());
 }
 
 #[test]
-fn mdl_setting_and_null_marker_match_go_semantics() {
-    for (setting, expected_enabled, expected_was_null) in [
-        (Some(true), true, false),
-        (Some(false), false, false),
-        (None, false, true),
-    ] {
-        let mut runtime = MetadataLockRuntime {
-            setting: Ok(setting),
-            enabled: None,
-        };
-        assert_eq!(
-            crate::upgrade_run::InitMDLVariableForUpgrade(&mut runtime),
-            Ok(expected_was_null)
-        );
-        assert_eq!(runtime.enabled, Some(expected_enabled));
-    }
+fn mdl_is_unchanged_when_commit_fails() {
+    let _guard = mdl_guard();
+    let store = NewMockStorage(KVStore::NewMemoryWithWallClockTSO(), None).unwrap();
+    let _scenario = fail::FailScenario::setup();
+    fail::cfg("mockCommitErrorInNewTxn", "return(no_retry)").unwrap();
+    SetEnableMDL(false);
+    assert!(init_mdl_variable(store.as_ref(), MdlInitPolicy::ForceEnable).is_err());
+    assert_eq!(IsMDLEnabled(), astersql_config_kerneltype::IsNextGen());
 }

@@ -1222,7 +1222,10 @@ version = "0.1.0"
 dependencies = [
  "astersql-br-pkg-glue",
  "astersql-br-pkg-gluetikv",
+ "astersql-ddl",
  "astersql-errors",
+ "astersql-sessionctx-vardef",
+ "astersql-testkit-testfailpoint",
 ]
 
 [[package]]
