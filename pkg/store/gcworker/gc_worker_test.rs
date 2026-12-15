@@ -1297,3 +1297,50 @@ fn gc_job_notifies_actual_safe_point_and_skips_failed_broadcast() {
         );
     }
 }
+
+#[test]
+fn gc_placement_rules_for_mview_cutover_preserve_shadow() {
+    use astersql_ddl_placement as placement;
+    use astersql_domain_infosync::{PlacementManager, mockPlacementManager};
+    use astersql_meta_model::group_3::{
+        ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, Job, JobVersion,
+    };
+    let manager = mockPlacementManager::default();
+    let mut old = placement::NewBundleFromOptions(Some(&placement::model::PlacementSettings {
+        PrimaryRegion: "r1".into(),
+        Regions: "r1, r2".into(),
+        ..Default::default()
+    }))
+    .unwrap()
+    .unwrap();
+    old.ID = placement::GroupID(40);
+    let mut shadow = old.clone();
+    shadow.ID = placement::GroupID(41);
+    manager.PutRuleBundles(&[old, shadow.clone()]).unwrap();
+    assert!(
+        !manager
+            .GetRuleBundle(&placement::GroupID(40))
+            .unwrap()
+            .IsEmpty()
+    );
+    let mut job = Job {
+        id: 1,
+        table_id: 40,
+        tp: ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+        version: JobVersion::V2,
+        raw_args: br#"{"old_mview_id":40,"shadow_table_id":41,"build_read_tso":1}"#.to_vec(),
+        ..Default::default()
+    };
+    let mut cache = std::collections::HashSet::new();
+    super::gc_worker::gc_mview_cutover_placement(&mut job, &manager, &mut cache).unwrap();
+    assert_eq!(cache, std::collections::HashSet::from([40]));
+    assert!(
+        manager
+            .GetRuleBundle(&placement::GroupID(40))
+            .unwrap()
+            .IsEmpty()
+    );
+    let retained = manager.GetRuleBundle(&placement::GroupID(41)).unwrap();
+    assert!(!retained.IsEmpty());
+    assert_eq!(retained.String(), shadow.String());
+}

@@ -1198,6 +1198,11 @@ impl ConcreteSession {
             .unwrap_or_else(|| state.current_database.clone())
     }
 
+    /// Session marker corresponding to Go's sessionctx.LastExecuteDDL.
+    pub fn last_execute_ddl(&self) -> bool {
+        self.state.borrow().last_execute_ddl
+    }
+
     /// 返回连接 ID。
     pub fn connection_id(&self) -> u64 {
         self.connection_id.load(Ordering::Acquire)
@@ -1677,6 +1682,36 @@ impl ConcreteSession {
         // Keep the completed statement's marker observable until the next SQL
         // statement starts, as Go's ResetContextOfStmt does.
         self.session_vars.BeginTableCacheStatement();
+        let creates_local_temporary_table = statement
+            .as_any()
+            .downcast_ref::<ast::CreateTableStmt>()
+            .is_some_and(|create| create.TemporaryKeyword == ast::TemporaryKeyword::Local);
+        let implicit_commit_ddl = statement.as_any().is::<ast::CreateDatabaseStmt>()
+            || statement.as_any().is::<ast::DropDatabaseStmt>()
+            || (statement.as_any().is::<ast::CreateTableStmt>() && !creates_local_temporary_table)
+            || statement
+                .as_any()
+                .is::<ast::CreateMaterializedViewLogStmt>()
+            || statement.as_any().is::<ast::DropTableStmt>()
+            || statement.as_any().is::<ast::CreateSequenceStmt>()
+            || statement.as_any().is::<ast::DropSequenceStmt>()
+            || statement.as_any().is::<ast::AlterTableStmt>()
+            || statement.as_any().is::<ast::CreateIndexStmt>()
+            || statement.as_any().is::<ast::DropIndexStmt>()
+            || statement.as_any().is::<ast::RenameTableStmt>()
+            || statement.as_any().is::<ast::TruncateTableStmt>()
+            || statement.as_any().is::<ast::CreateResourceGroupStmt>()
+            || statement.as_any().is::<ast::AlterResourceGroupStmt>()
+            || statement.as_any().is::<ast::DropResourceGroupStmt>();
+        // REFRESH and PURGE are maintenance statements, even when their
+        // internal execution creates or swaps a shadow table.
+        self.state.borrow_mut().last_execute_ddl = implicit_commit_ddl
+            || creates_local_temporary_table
+            || statement.as_any().is::<ast::CreateMaterializedViewStmt>()
+            || statement.as_any().is::<ast::AlterMaterializedViewStmt>()
+            || statement.as_any().is::<ast::AlterMaterializedViewLogStmt>()
+            || statement.as_any().is::<ast::DropMaterializedViewStmt>()
+            || statement.as_any().is::<ast::DropMaterializedViewLogStmt>();
         struct StatementMDL<'a>(&'a ConcreteSession, bool);
         impl Drop for StatementMDL<'_> {
             fn drop(&mut self) {
@@ -2084,27 +2119,6 @@ impl ConcreteSession {
         // Go `session.executeStmt` runs MySQL's implicit-commit boundary before
         // DDL. This applies even when autocommit is disabled and also when the
         // DDL itself later fails.
-        let creates_local_temporary_table = statement
-            .as_any()
-            .downcast_ref::<ast::CreateTableStmt>()
-            .is_some_and(|create| create.TemporaryKeyword == ast::TemporaryKeyword::Local);
-        let implicit_commit_ddl = statement.as_any().is::<ast::CreateDatabaseStmt>()
-            || statement.as_any().is::<ast::DropDatabaseStmt>()
-            || (statement.as_any().is::<ast::CreateTableStmt>() && !creates_local_temporary_table)
-            || statement
-                .as_any()
-                .is::<ast::CreateMaterializedViewLogStmt>()
-            || statement.as_any().is::<ast::DropTableStmt>()
-            || statement.as_any().is::<ast::CreateSequenceStmt>()
-            || statement.as_any().is::<ast::DropSequenceStmt>()
-            || statement.as_any().is::<ast::AlterTableStmt>()
-            || statement.as_any().is::<ast::CreateIndexStmt>()
-            || statement.as_any().is::<ast::DropIndexStmt>()
-            || statement.as_any().is::<ast::RenameTableStmt>()
-            || statement.as_any().is::<ast::TruncateTableStmt>()
-            || statement.as_any().is::<ast::CreateResourceGroupStmt>()
-            || statement.as_any().is::<ast::AlterResourceGroupStmt>()
-            || statement.as_any().is::<ast::DropResourceGroupStmt>();
         let transactional_create = self.sql_dialect() == ast::SqlDialect::PostgreSQL
             && statement
                 .as_any()

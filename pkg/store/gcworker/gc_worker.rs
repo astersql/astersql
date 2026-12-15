@@ -1665,3 +1665,27 @@ pub(crate) fn parse_duration(value: &str) -> GCResult<Duration> {
         .map(Duration::from_nanos)
         .map_err(|_| GCError::new("duration overflow"))
 }
+
+/// Placement cleanup for the out-of-place refresh history job. The promoted
+/// shadow remains live, so only the old view is eligible for removal.
+pub fn gc_mview_cutover_placement(
+    job: &mut astersql_meta_model::group_3::Job,
+    manager: &dyn astersql_domain_infosync::PlacementManager,
+    cache: &mut HashSet<i64>,
+) -> GCResult {
+    use astersql_meta_model::group_2::GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs;
+    if job.tp != astersql_meta_model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
+        return Err(GCError::new(
+            "expected materialized view cutover history job",
+        ));
+    }
+    let args = GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+        .map_err(|err| GCError::new(err.to_string()))?;
+    if !cache.contains(&args.OldMViewID) {
+        manager
+            .PutRuleBundles(&[astersql_ddl_placement::NewBundle(args.OldMViewID)])
+            .map_err(|err| GCError::new(err.to_string()))?;
+        cache.insert(args.OldMViewID);
+    }
+    Ok(())
+}

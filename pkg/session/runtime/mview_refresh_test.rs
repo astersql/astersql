@@ -1926,9 +1926,9 @@ fn port_63ec01b244_statement_result_all_refresh_modes() {
             "CREATE TABLE mv_runtime (g int not null,s decimal(65,0) not null,cnt bigint not null)",
             "SELECT g,SUM(v),COUNT(1) FROM test.src_runtime GROUP BY g",
         );
-        if mode == "complete out of place" {
-            EnableMockDDLForTest(&f.domain).unwrap();
-        }
+        EnableMockDDLForTest(&f.domain).unwrap();
+        query(&session, "CREATE INDEX idx_result_g ON mv_runtime(g)");
+        assert!(session.last_execute_ddl(), "{mode}");
         query(&session, "UPDATE src_runtime SET v=11 WHERE id=1");
         query(&session, "DELETE FROM src_runtime WHERE id=2");
         query(&session, "INSERT INTO src_runtime VALUES (3,3,30)");
@@ -1947,6 +1947,7 @@ fn port_63ec01b244_statement_result_all_refresh_modes() {
             &session,
             &format!("REFRESH MATERIALIZED VIEW mv_runtime {command}"),
         );
+        assert!(!session.last_execute_ddl(), "{mode}");
         assert_eq!(
             session.session_vars.StmtCtx.AffectedRows(),
             inserted + updated + deleted,
@@ -3967,5 +3968,256 @@ fn port_66d0e9e835_original_go_materialized_view_setup() {
         "show materialized views",
     ] {
         query(&session, sql);
+    }
+}
+
+#[test]
+fn hist_time_uses_location() {
+    use chrono::{DateTime, FixedOffset, Timelike, Utc};
+    let input = "2026-06-14T12:00:00.123456789Z"
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    for (seconds, expected) in [
+        (8 * 3600, "2026-06-14 20:00:00.123456 +0800"),
+        (0, "2026-06-14 12:00:00.123456 +0000"),
+    ] {
+        let time = astersql_executor::mview_task::hist_time(Some(input.into())).unwrap();
+        let local =
+            DateTime::<Utc>::from(time).with_timezone(&FixedOffset::east_opt(seconds).unwrap());
+        assert_eq!(
+            local.format("%Y-%m-%d %H:%M:%S%.6f %z").to_string(),
+            expected
+        );
+        assert_eq!(local.nanosecond(), 123456000);
+    }
+}
+
+#[test]
+fn materialized_schedule_runtime_uses_schedule_sql_mode() {
+    use astersql_parser_mysql::r#const::GetSQLMode;
+    let f = Fixture::new();
+    let session = ConcreteSession::new(f.domain.clone());
+    let allow = "ALLOW_INVALID_DATES";
+    let strict = "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO";
+    let evaluate = |sql: &str, mode: &str| {
+        let mode = GetSQLMode(mode).unwrap();
+        let mut parser = astersql_parser::New();
+        parser.SetSQLMode(mode);
+        let stmt = parser
+            .ParseOneStmt(&format!("SELECT {sql}"), "", "")
+            .unwrap();
+        let select = stmt.as_any().downcast_ref::<ast::SelectStmt>().unwrap();
+        let expr = select.Fields.Fields[0].Expr.as_ref().unwrap();
+        super::mview_ddl::evaluate_materialized_schedule(expr, mode)
+    };
+    query(&session, &format!("set @@session.sql_mode='{strict}'"));
+    let invalid = evaluate("CAST('2026-02-31' AS DATE)", allow)
+        .unwrap()
+        .unwrap();
+    assert_eq!(invalid.String(), "2026-02-31");
+    assert_eq!(session.state.borrow().sql_mode, strict);
+    query(&session, &format!("set @@session.sql_mode='{allow}'"));
+    let err = evaluate("'2026-02-31 00:00:00'", strict).unwrap_err();
+    assert!(
+        err.to_string().contains("expected DATE/DATETIME/TIMESTAMP"),
+        "{err}"
+    );
+    let date = evaluate("CAST('2026-02-28' AS DATE)", strict)
+        .unwrap()
+        .unwrap();
+    assert_eq!(date.Type(), astersql_parser_mysql::r#type::TypeDate);
+    assert_eq!(session.state.borrow().sql_mode, allow);
+}
+
+#[test]
+fn advisory_lock_contention_preserves_only_the_owner() {
+    let f = Fixture::new();
+    let owner = ConcreteSession::new(f.domain.clone());
+    let contender = ConcreteSession::new(f.domain.clone());
+    owner
+        .connection_id
+        .store(101, std::sync::atomic::Ordering::Release);
+    contender
+        .connection_id
+        .store(102, std::sync::atomic::Ordering::Release);
+    let key = (runtime_domain_id(&f.domain), "mygloballock".to_owned());
+    let held = || {
+        super::system_query::RUNTIME_USER_LOCKS
+            .lock()
+            .unwrap()
+            .get(&key)
+            .copied()
+    };
+    assert_eq!(held(), None);
+    assert_eq!(
+        query(&owner, "select get_lock('mygloballock',1)"),
+        vec![vec!["1"]]
+    );
+    assert_eq!(held(), Some((owner.connection_id(), 1)));
+    for timeout in [1, 0] {
+        assert_eq!(
+            query(
+                &contender,
+                &format!("select get_lock('mygloballock',{timeout})")
+            ),
+            vec![vec!["0"]]
+        );
+        assert_eq!(held(), Some((owner.connection_id(), 1)));
+        assert_eq!(
+            query(&contender, "select release_lock('mygloballock')"),
+            vec![vec!["0"]]
+        );
+    }
+    assert_eq!(
+        query(&owner, "select release_lock('mygloballock')"),
+        vec![vec!["1"]]
+    );
+    assert_eq!(held(), None);
+}
+
+#[test]
+fn fast_min_refresh_uses_remaining_group_index() {
+    let (f, session) = fixture_definition(
+        "CREATE TABLE src_runtime (id int not null,g int not null,v int not null,index idx_ab(id,g),index idx_ba(g,id))",
+        "(1,2,10)",
+        "CREATE TABLE mv_runtime (id int not null,g int not null,minc int,cnt bigint not null)",
+        "SELECT id,g,MIN(v),COUNT(1) FROM test.src_runtime GROUP BY id,g",
+    );
+    EnableMockDDLForTest(&f.domain).unwrap();
+    query(&session, "DROP INDEX idx_ab ON src_runtime");
+    query(&session, "INSERT INTO src_runtime VALUES (1,2,5)");
+    query(&session, "REFRESH MATERIALIZED VIEW mv_runtime FAST");
+    assert_eq!(
+        query(&session, "SELECT id,g,minc,cnt FROM mv_runtime"),
+        vec![vec!["1", "2", "5", "2"]]
+    );
+}
+
+#[test]
+fn fast_sum_refresh_reads_logged_column_updates_and_inserts() {
+    let (_f, session) = fixture_definition(
+        "CREATE TABLE src_runtime (id int not null,g int not null,v int not null)",
+        "(1,10,100),(1,20,200),(2,30,300)",
+        "CREATE TABLE mv_runtime (id int not null,s decimal(65,0) not null,cnt bigint not null)",
+        "SELECT id,SUM(v),COUNT(1) FROM test.src_runtime GROUP BY id",
+    );
+    let rows = "SELECT id,s,cnt FROM mv_runtime ORDER BY id";
+    assert_eq!(
+        query(&session, rows),
+        vec![vec!["1", "300", "2"], vec!["2", "300", "1"]]
+    );
+    query(&session, "UPDATE src_runtime SET v=150 WHERE id=1 AND g=10");
+    query(&session, "INSERT INTO src_runtime VALUES (2,40,400)");
+    query(&session, "REFRESH MATERIALIZED VIEW mv_runtime FAST");
+    assert_eq!(
+        query(&session, rows),
+        vec![vec!["1", "350", "2"], vec!["2", "700", "2"]]
+    );
+}
+
+#[test]
+fn mlog_tracked_and_untracked_updates_preserve_before_and_after_values() {
+    let f = Fixture::new();
+    BootstrapCanonicalDomain(f.domain.clone()).unwrap();
+    let session = ConcreteSession::new(f.domain.clone());
+    for sql in [
+        "use test",
+        "set tidb_mview_enable=on",
+        "create table t_mlog_add_column (id int not null, n int not null, s varchar(10) not null, d date not null, note text not null, untouched int)",
+        "insert into t_mlog_add_column values (1, 7, 'old', '2026-01-02', 'memo', 100)",
+        "create materialized view log on t_mlog_add_column (id,n,s,d,note)",
+    ] {
+        query(&session, sql);
+    }
+    let create = query(
+        &session,
+        "show create materialized view log on t_mlog_add_column",
+    );
+    assert!(
+        create[0][1].contains(
+            "CREATE MATERIALIZED VIEW LOG ON `t_mlog_add_column` (`id`, `n`, `s`, `d`, `note`)"
+        ),
+        "{create:?}"
+    );
+    query(
+        &session,
+        "update t_mlog_add_column set untouched=101 where id=1",
+    );
+    assert!(query(&session, "select * from `$mlog$t_mlog_add_column`").is_empty());
+    query(&session, "update t_mlog_add_column set s='new' where id=1");
+    let mut rows = query(
+        &session,
+        "select id,n,s,cast(d as char),note,`_MLOG$_DML_TYPE`,`_MLOG$_OLD_NEW` from `$mlog$t_mlog_add_column`",
+    );
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["1", "7", "new", "2026-01-02", "memo", "U", "1"],
+            vec!["1", "7", "old", "2026-01-02", "memo", "U", "-1"]
+        ]
+    );
+}
+
+#[test]
+fn mlog_stored_generated_column_update_records_both_images() {
+    let f = Fixture::new();
+    BootstrapCanonicalDomain(f.domain.clone()).unwrap();
+    let session = ConcreteSession::new(f.domain.clone());
+    for sql in [
+        "use test",
+        "set tidb_mview_enable=on",
+        "create table t_add_mlog_unsupported (id int, b blob, j json, g1 int, g2 int as (g1 + 1) stored)",
+        "insert into t_add_mlog_unsupported (id,g1) values (1,10)",
+        "create materialized view log on t_add_mlog_unsupported (id,g2)",
+        "update t_add_mlog_unsupported set g1=20 where id=1",
+    ] {
+        query(&session, sql);
+    }
+    let mut rows = query(
+        &session,
+        "select id,g2,`_MLOG$_DML_TYPE`,`_MLOG$_OLD_NEW` from `$mlog$t_add_mlog_unsupported` where `_MLOG$_DML_TYPE`='U'",
+    );
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![vec!["1", "11", "U", "-1"], vec!["1", "21", "U", "1"]]
+    );
+}
+
+#[test]
+fn materialized_view_alias_and_count_column_results() {
+    for (definition, ddl, expected) in [
+        (
+            "SELECT g,COUNT(v),COUNT(1) FROM test.src_runtime GROUP BY g",
+            "CREATE TABLE mv_runtime (g int not null,cnt_v bigint not null,cnt bigint not null)",
+            vec![vec!["1", "2", "2"], vec!["2", "1", "1"]],
+        ),
+        (
+            "SELECT x.g,COUNT(1) FROM test.src_runtime x WHERE x.v>0 GROUP BY x.g",
+            "CREATE TABLE mv_runtime (g int not null,cnt bigint not null)",
+            vec![vec!["1", "2"], vec!["2", "1"]],
+        ),
+        (
+            "SELECT g AS k,COUNT(1) FROM test.src_runtime GROUP BY g",
+            "CREATE TABLE mv_runtime (k int not null,cnt bigint not null)",
+            vec![vec!["1", "2"], vec!["2", "1"]],
+        ),
+    ] {
+        let (_f, session) = fixture_definition(
+            "CREATE TABLE src_runtime (id int primary key,g int not null,v int not null)",
+            "(1,1,10),(2,1,5),(3,2,7)",
+            ddl,
+            definition,
+        );
+        query(
+            &session,
+            "REFRESH MATERIALIZED VIEW mv_runtime COMPLETE IN PLACE",
+        );
+        assert_eq!(
+            query(&session, "SELECT * FROM mv_runtime ORDER BY 1"),
+            expected,
+            "{definition}"
+        );
     }
 }

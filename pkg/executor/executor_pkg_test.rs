@@ -516,3 +516,73 @@ fn port_37a4cd4f43_merge_stats_string_merge_clone_reset() {
         "mview_delta_merge_agg:{merge_worker:{total:0, active:0}, reader:0s, writer:{time:0s, chunks:0, row_ops:0, rows:{insert:0, update:0, delete:0, noop:0}}}"
     );
 }
+
+#[test]
+fn TestMergeRuntimeStats() {
+    use crate::mview_complete_delta_apply::RefreshWriterStats;
+    use crate::mviewdeltamergeagg::MergeRuntimeStats;
+    use astersql_util_execdetails::execdetails::{RuntimeStats, TpMViewDeltaMergeAggRuntimeStats};
+
+    let ms = Duration::from_millis;
+    let mut stats = MergeRuntimeStats::new(3);
+    stats.reader_time = ms(15);
+    stats.writer_time = ms(8);
+    stats.merge_worker_time = vec![ms(10), ms(20), Duration::ZERO];
+    assert_eq!(
+        stats.String(),
+        "mview_delta_merge_agg:{merge_worker:{total:3, active:2, min:10ms, max:20ms, avg:15ms}, reader:15ms, writer:{time:8ms, chunks:0, row_ops:0, rows:{insert:0, update:0, delete:0, noop:0}}}"
+    );
+
+    let mut stats = MergeRuntimeStats {
+        reader_time: ms(3),
+        writer_time: ms(4),
+        merge_worker_time: vec![ms(5), ms(7)],
+        writer_detail: RefreshWriterStats {
+            chunks: 1,
+            row_ops: 11,
+            noop_rows: 1,
+            insert_rows: 3,
+            update_rows: 5,
+            delete_rows: 2,
+            ..Default::default()
+        },
+    };
+    let other = MergeRuntimeStats {
+        reader_time: ms(2),
+        writer_time: ms(1),
+        merge_worker_time: vec![ms(1), ms(2), ms(9)],
+        writer_detail: RefreshWriterStats {
+            chunks: 2,
+            row_ops: 9,
+            noop_rows: 2,
+            insert_rows: 1,
+            update_rows: 4,
+            delete_rows: 2,
+            ..Default::default()
+        },
+    };
+    stats.Merge(&other);
+    assert_eq!(stats.reader_time, ms(5));
+    assert_eq!(stats.writer_time, ms(5));
+    assert_eq!(stats.merge_worker_time, [ms(6), ms(9), ms(9)]);
+    assert_eq!(
+        stats.writer_detail,
+        RefreshWriterStats {
+            chunks: 3,
+            row_ops: 20,
+            noop_rows: 3,
+            insert_rows: 4,
+            update_rows: 9,
+            delete_rows: 4,
+            ..Default::default()
+        }
+    );
+    let cloned = stats.CloneBox();
+    let cloned = cloned.as_any().downcast_ref::<MergeRuntimeStats>().unwrap();
+    assert_eq!(cloned.reader_time, stats.reader_time);
+    assert_eq!(cloned.writer_time, stats.writer_time);
+    assert_eq!(cloned.merge_worker_time, stats.merge_worker_time);
+    assert_eq!(cloned.writer_detail, stats.writer_detail);
+    assert_eq!(cloned.String(), stats.String());
+    assert_eq!(cloned.Tp(), TpMViewDeltaMergeAggRuntimeStats);
+}

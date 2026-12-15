@@ -923,3 +923,29 @@ fn test_commit_cf72743_reconcile_stale_history_rows() {
     }
     fixture.domain.close();
 }
+
+#[test]
+fn materialized_refresh_and_purge_schedule_use_utc_and_pipes_as_concat() {
+    let (fixture, session) = create_fixture();
+    query(&session, "set time_zone='+08:00'");
+    let sql = "cast(date_add('2030-01-01', interval (1 || 2) day) as datetime)";
+    let mode = astersql_parser_mysql::r#const::GetSQLMode("PIPES_AS_CONCAT").unwrap();
+    let expected = "2030-01-13T00:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        .timestamp();
+    let mut view = (*fixture.domain.table_by_name("test", "mv_runtime").unwrap()).clone();
+    let info = view.MaterializedView.as_mut().unwrap();
+    info.RefreshScheduleSQLMode = mode;
+    info.RefreshNext = sql.into();
+    assert_eq!(Task::Refresh.resolve_next(&view).unwrap(), Some(expected));
+    let mut log = (*fixture
+        .domain
+        .table_by_name("test", "$mlog$src_runtime")
+        .unwrap())
+    .clone();
+    let info = log.MaterializedViewLog.as_mut().unwrap();
+    info.PurgeScheduleSQLMode = mode;
+    info.PurgeNext = sql.into();
+    assert_eq!(Task::Purge.resolve_next(&log).unwrap(), Some(expected));
+}

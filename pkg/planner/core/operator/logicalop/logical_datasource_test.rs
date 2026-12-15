@@ -659,3 +659,14 @@ fn unresolved_declared_column_suppresses_entire_handle_append() {
     assert!(columns.is_empty());
     assert!(lengths.is_empty());
 }
+
+#[test]
+fn extra_commit_ts_schema_column_is_unsigned_longlong() {
+    let mut source = DataSource::default().Init(range_test_context(), 0);
+    source.DBName = parser_ast::NewCIStr("test");
+    source.TableInfo.Name = parser_ast::NewCIStr("t");
+    let column = source.NewExtraCommitTSSchemaCol();
+    let field = column.RetType.as_ref().unwrap();
+    assert_eq!(field.GetType(), mysql::r#type::TypeLonglong);
+    assert!(mysql::r#type::HasUnsignedFlag(field.GetFlag()));
+}

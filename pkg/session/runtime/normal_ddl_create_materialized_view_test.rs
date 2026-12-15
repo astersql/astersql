@@ -302,6 +302,46 @@ fn check(v: JobVersion) {
     );
 }
 #[test]
+fn create_mview_persists_definition_and_schedule_metadata() {
+    let (f, mut table, mut job) = setup(JobVersion::V2);
+    let log = f
+        .reader()
+        .get_table(f.db, f.table)
+        .unwrap()
+        .unwrap()
+        .MaterializedViewBase
+        .unwrap()
+        .MLogID;
+    let mode = astersql_parser_mysql::r#const::GetSQLMode("STRICT_TRANS_TABLES").unwrap();
+    let info = table.MaterializedView.as_mut().unwrap();
+    info.DefinitionTimeZone.name = "Asia/Shanghai".into();
+    info.DefinitionSQLMode = mode;
+    info.RefreshScheduleSQLMode = mode;
+    rewrite_args(&mut job, &table, &[log]);
+    replace(&f, &mut job);
+    run(&f, &mut job).unwrap();
+    assert!(job.error.is_none(), "{:?}", job.error);
+    let saved = f
+        .reader()
+        .get_table(f.db, table.ID)
+        .unwrap()
+        .unwrap()
+        .MaterializedView
+        .unwrap();
+    assert_eq!(saved.BaseTableIDs, [f.table]);
+    assert_eq!(saved.RefreshMethod, "FAST");
+    assert!(saved.RefreshStartWith.is_empty());
+    assert_eq!(saved.RefreshNext, "DATE_ADD(NOW(), INTERVAL 1 HOUR)");
+    assert_eq!(saved.AlertWarningSec, 0);
+    assert_eq!(saved.AlertOverdueSec, 0);
+    assert!(!saved.AlertRefreshFailed);
+    assert_eq!(saved.DefinitionSQLMode, mode);
+    assert_eq!(saved.RefreshScheduleSQLMode, mode);
+    assert_eq!(saved.DefinitionTimeZone.name, "Asia/Shanghai");
+    assert_eq!(saved.DefinitionTimeZone.offset, 0);
+}
+
+#[test]
 fn normal_ddl_plan_create_materialized_view_1_v1() {
     check(JobVersion::V1)
 }
@@ -821,6 +861,31 @@ fn normal_ddl_plan_create_materialized_view_2_owner_epoch() {
             .unwrap()[0][0],
         "1"
     );
+}
+
+#[test]
+fn initial_build_restores_maintenance_mode() {
+    let f = Fixture::new();
+    let session = super::ConcreteSession::new(f.domain.clone());
+    for original in [false, true] {
+        session.SetInMViewMaintenance(original);
+        let increment = || {
+            session
+                .session_vars
+                .GetSystemVar("div_precision_increment")
+                .unwrap()
+        };
+        let before = increment();
+        {
+            let _build = super::system_session::MViewBuildSession::enter(&session, 6).unwrap();
+            assert!(session.state.borrow().in_mview_maintenance);
+            assert_eq!(increment(), "6");
+        }
+        assert_eq!(session.state.borrow().in_mview_maintenance, original);
+        assert_eq!(increment(), before);
+        assert!(super::system_session::MViewBuildSession::enter(&session, 31).is_err());
+        assert_eq!(session.state.borrow().in_mview_maintenance, original);
+    }
 }
 
 #[test]

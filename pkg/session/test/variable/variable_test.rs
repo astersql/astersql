@@ -437,3 +437,72 @@ fn general_log_records_sql_and_nonzero_transaction_start_ts() {
     }));
     drop(restore);
 }
+
+#[test]
+fn mview_maintenance_quota_and_isolation_scope() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store.clone());
+    for (name, default, local, global, ordinary, unchanged) in [
+        (
+            "tidb_mview_maintain_mem_quota",
+            "2147483648".to_owned(),
+            "536870912",
+            "3221225472",
+            "tidb_mem_quota_query",
+            "1073741824".to_owned(),
+        ),
+        (
+            "tidb_mview_maintain_isolation_read_engines",
+            GetSysVar("tidb_mview_maintain_isolation_read_engines")
+                .unwrap()
+                .Value
+                .clone(),
+            "tikv",
+            "tidb",
+            "tidb_isolation_read_engines",
+            GetSysVar("tidb_isolation_read_engines")
+                .unwrap()
+                .Value
+                .clone(),
+        ),
+    ] {
+        let select = format!("select @@{name}");
+        tk.MustQuery(&select, vec![]).Check(Rows(&[&default]));
+        tk.MustExec(&format!("set @@session.{name} = '{local}'"), vec![]);
+        tk.MustQuery(&select, vec![]).Check(Rows(&[local]));
+        tk.MustQuery(&format!("select @@{ordinary}"), vec![])
+            .Check(Rows(&[&unchanged]));
+        let original = tk
+            .MustQuery(&format!("select @@global.{name}"), vec![])
+            .Rows()[0][0]
+            .clone();
+        tk.MustExec(&format!("set @@global.{name} = '{global}'"), vec![]);
+        let mut next = TestKit::new(store.clone());
+        let inherited = next.MustQuery(&select, vec![]).Rows()[0][0].clone();
+        tk.MustExec(&format!("set @@global.{name} = '{original}'"), vec![]);
+        assert_eq!(inherited, global);
+    }
+}
+
+#[test]
+fn mview_maintenance_import_disk_quota() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    let select = "select @@tidb_mview_maintain_import_disk_quota";
+    assert_eq!(tk.MustQuery(select, vec![]).Rows()[0][0], "");
+    tk.MustExec(
+        "set @@session.tidb_mview_maintain_import_disk_quota = '100gib'",
+        vec![],
+    );
+    tk.MustQuery(select, vec![]).Check(Rows(&["100gib"]));
+    let error = tk
+        .Exec(
+            "set @@session.tidb_mview_maintain_import_disk_quota = 'bad'",
+            vec![],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.message(),
+        "[variable:1231]Variable 'tidb_mview_maintain_import_disk_quota' can't be set to the value of 'bad'"
+    );
+}

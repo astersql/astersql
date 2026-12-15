@@ -756,6 +756,32 @@ fn normal_ddl_plan_create_materialized_view_log_1_rollback_existing_metadata() {
         let mut j = insert(&f, &t, JobVersion::V2);
         j.state = JobState::Rollingback;
         replace_job(&f, &mut j);
+        // Force the first rollback to lose its schema-version write.
+        {
+            use astersql_ddl::job_worker::DurableJobExecutor;
+            let mut first = f.pool.acquire().unwrap();
+            first.begin().unwrap();
+            let mut attempt = f.queue(j.id).unwrap();
+            executor().step(&mut first, &mut attempt).unwrap();
+            let mut other = f.pool.acquire().unwrap();
+            other.begin().unwrap();
+            other
+                .with_transaction(Box::new(|txn| {
+                    astersql_meta::TransactionMutator::new(txn).gen_schema_version()?;
+                    Ok(Vec::new())
+                }))
+                .unwrap();
+            other.commit().unwrap();
+            let err = first.commit().unwrap_err();
+            assert!(
+                err.to_lowercase().contains("conflict")
+                    || err.contains(astersql_kv::TxnRetryableMark),
+                "{err}"
+            );
+            first.rollback();
+            assert_eq!(f.queue(j.id).unwrap().state, JobState::Rollingback);
+            assert!(f.reader().get_table(f.db, t.ID).unwrap().is_some());
+        }
         run(&f);
         assert_eq!(f.queue(j.id).unwrap().state, JobState::RollbackDone);
         assert!(f.reader().get_table(f.db, t.ID).unwrap().is_none());
@@ -788,6 +814,7 @@ fn normal_ddl_plan_create_materialized_view_log_1_rollback_existing_metadata() {
         }
         txn.Rollback().unwrap();
         let d = diff(&f, &f.queue(j.id).unwrap());
+        assert_eq!(d["type"], 85);
         assert_eq!(d["table_id"], 0);
         assert_eq!(d["old_table_id"], t.ID);
         assert_eq!(d["affected_options"][0]["table_id"], f.table);

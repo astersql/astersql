@@ -15,6 +15,47 @@ use astersql_domain::Domain;
 use astersql_session_syssession as sys;
 use astersql_util_codec as codec;
 
+/// Keep the definition precision and maintenance flag scoped to the pooled build.
+pub(super) struct MViewBuildSession<'a> {
+    session: &'a ConcreteSession,
+    previous: bool,
+    old_increment: String,
+    _precision: super::relational_value::BuildDivisionPrecision,
+}
+
+impl<'a> MViewBuildSession<'a> {
+    pub(super) fn enter(
+        session: &'a ConcreteSession,
+        precision: i32,
+    ) -> super::SessionResult<Self> {
+        let guard = super::relational_value::BuildDivisionPrecision::enter(precision)?;
+        // The planned SELECT reads the session variable, while the relational
+        // evaluator uses the scoped division context.
+        let old_increment = session
+            .session_vars
+            .SetHintSystemVarWithOldState("div_precision_increment", &precision.to_string())
+            .map_err(|e| super::session_error("set initial build division precision", e))?;
+        let previous = session.state.borrow().in_mview_maintenance;
+        session.SetInMViewMaintenance(true);
+        Ok(Self {
+            session,
+            previous,
+            old_increment,
+            _precision: guard,
+        })
+    }
+}
+
+impl Drop for MViewBuildSession<'_> {
+    fn drop(&mut self) {
+        self.session.SetInMViewMaintenance(self.previous);
+        let _ = self
+            .session
+            .session_vars
+            .SetHintSystemVarWithOldState("div_precision_increment", &self.old_increment);
+    }
+}
+
 fn sys_error(error: impl std::fmt::Display) -> sys::SessionError {
     sys::SessionError::new(error.to_string())
 }
@@ -1195,7 +1236,7 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
                     let quota=job.session_vars.get("tidb_mview_maintain_import_disk_quota").map(String::as_str).unwrap_or("50GiB").replace('\'',"''");
                     format!("IMPORT INTO `{schema}`.`{name}` FROM ({}) WITH disable_precheck, thread={threads}, disk_quota='{quota}'",info.SQLContent)
                 } else { format!("REPLACE INTO `{schema}`.`{name}` {}",info.SQLContent) };
-                let _precision=super::relational_value::BuildDivisionPrecision::enter(info.DefinitionDivPrecisionIncrement).map_err(sys_error)?;
+                let _build = MViewBuildSession::enter(session, info.DefinitionDivPrecisionIncrement).map_err(sys_error)?;
                 query(session, &sql)?;
                 query(session,"COMMIT")?;
                 if read_ts==0 { return Err(sys_error("create materialized view: invalid build read tso")); }
@@ -2408,37 +2449,14 @@ fn derive_create_mlog_schedule(
     table: &str,
     info: &astersql_meta_model::MaterializedViewLogInfo,
 ) -> Result<(Option<i64>, bool), String> {
-    use astersql_expression_exprstatic::{
-        NewEvalContext, NewExprContext, WithErrLevelMap, WithEvalCtx, WithLocation, WithSQLMode,
-        WithTypeFlags, errctx,
-    };
+    use astersql_expression_exprstatic::{NewExprContext, WithEvalCtx};
     let start = info.PurgeStartWith.trim();
     let next = info.PurgeNext.trim();
     if start.is_empty() && next.is_empty() {
         return Ok((None, true));
     }
     let mode = info.PurgeScheduleSQLMode;
-    let flags = astersql_types::scalar::StrictFlags
-        .WithTruncateAsWarning(!mode.HasStrictMode())
-        .WithIgnoreInvalidDateErr(mode.HasAllowInvalidDatesMode())
-        .WithIgnoreZeroInDate(!mode.HasStrictMode() || mode.HasAllowInvalidDatesMode())
-        .WithCastTimeToYearThroughConcat(true);
-    let mut levels = [errctx::Level::LevelError; errctx::errGroupCount];
-    for group in [
-        errctx::ErrGroup::ErrGroupTruncate,
-        errctx::ErrGroup::ErrGroupBadNull,
-        errctx::ErrGroup::ErrGroupNoDefault,
-    ] {
-        levels[group as usize] = errctx::ResolveErrLevel(false, !mode.HasStrictMode());
-    }
-    levels[errctx::ErrGroup::ErrGroupDividedByZero as usize] =
-        errctx::ResolveErrLevel(!mode.HasErrorForDivisionByZeroMode(), !mode.HasStrictMode());
-    let eval = std::sync::Arc::new(NewEvalContext(vec![
-        WithSQLMode(mode),
-        WithLocation(chrono_tz::UTC),
-        WithTypeFlags(flags),
-        WithErrLevelMap(levels),
-    ]));
+    let eval = super::mview_ddl::schedule_eval_context(mode);
     let context = NewExprContext(vec![WithEvalCtx(eval.clone())]);
     let evaluate = |sql: &str| -> Result<Option<chrono::NaiveDateTime>, String> {
         let mut parser = astersql_parser::New();
@@ -2456,7 +2474,7 @@ fn derive_create_mlog_schedule(
             .first()
             .and_then(|f| f.Expr.as_ref())
             .ok_or("missing schedule expression")?;
-        let built = astersql_planner_core::PlannerBuildSimpleExpr(&context, expr, Vec::new())
+        let built = super::mview_ddl::build_schedule_expression(&context, expr)
             .map_err(|e| e.to_string())?;
         let value = built
             .Eval(eval.as_ref(), astersql_expression::chunk::Row::default())

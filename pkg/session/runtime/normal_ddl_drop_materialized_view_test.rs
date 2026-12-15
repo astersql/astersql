@@ -271,3 +271,121 @@ fn drop_materialized_view_log_cleans_base_and_purge_state() {
             .is_empty()
     );
 }
+
+#[test]
+fn mlog_name_length_by_rune_and_reuse_after_drop() {
+    use super::mview_refresh_test::query;
+    use astersql_meta_model::{MaterializedViewLogTableName, MaterializedViewLogTableNamePrefix};
+    use astersql_parser_mysql::r#const::MaxTableNameLength;
+
+    for ascii in [true, false] {
+        let f = super::normal_ddl_fixture::Fixture::new();
+        super::BootstrapCanonicalDomain(f.domain.clone()).unwrap();
+        let session = super::ConcreteSession::new(f.domain.clone());
+        query(&session, "USE test");
+        query(&session, "SET tidb_mview_enable=ON");
+        let prefix = MaterializedViewLogTableNamePrefix;
+        let limit = MaxTableNameLength - prefix.chars().count();
+        let base = if ascii {
+            "t".repeat(MaxTableNameLength)
+        } else {
+            "表".repeat(limit)
+        };
+        let expected = format!(
+            "{prefix}{}",
+            if ascii {
+                "t".repeat(limit)
+            } else {
+                base.clone()
+            }
+        );
+        assert_eq!(
+            MaterializedViewLogTableName(&astersql_meta_model::ast::NewCIStr(&base)).O,
+            expected
+        );
+        query(
+            &session,
+            &format!("create table `{base}` (id int primary key)"),
+        );
+        query(
+            &session,
+            &format!("create materialized view log on `{base}` (id)"),
+        );
+        let lookup = format!(
+            "select table_name from information_schema.tables where table_schema='test' and table_name='{expected}'"
+        );
+        assert_eq!(query(&session, &lookup), vec![vec![expected.clone()]]);
+        let longer = format!("{base}表");
+        if ascii {
+            query(&session, &format!("insert into `{base}` values (1)"));
+            assert_eq!(
+                query(
+                    &session,
+                    &format!("select id, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `{expected}`")
+                ),
+                vec![vec!["1", "I", "1"]]
+            );
+        } else {
+            assert_eq!(
+                MaterializedViewLogTableName(&astersql_meta_model::ast::NewCIStr(&longer)).O,
+                expected
+            );
+            query(&session, &format!("create table `{longer}` (id int)"));
+            let err = session
+                .execute(&format!("create materialized view log on `{longer}` (id)"))
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("already exists"), "{err}");
+        }
+        let log = f.domain.table_by_name("test", &expected).unwrap();
+        let mut job = drop_job(
+            JobVersion::V2,
+            ACTION_DROP_MATERIALIZED_VIEW_LOG,
+            f.db,
+            log.ID,
+            &expected,
+        );
+        install_job(&f, &mut job);
+        for state in [
+            SchemaState::WriteOnly,
+            SchemaState::DeleteOnly,
+            SchemaState::None,
+        ] {
+            run(&f, &mut job).unwrap();
+            assert_eq!(job.schema_state, state, "{:?}", job.error);
+        }
+        assert_eq!(job.state, JobState::Done);
+        assert!(f.reader().get_table(f.db, log.ID).unwrap().is_none());
+        f.domain.refresh_materialized_view_metadata().unwrap();
+        assert!(query(&session, &lookup).is_empty());
+        if !ascii {
+            query(
+                &session,
+                &format!("create materialized view log on `{longer}` (id)"),
+            );
+            assert_eq!(query(&session, &lookup), vec![vec![expected]]);
+        }
+    }
+}
+
+#[test]
+fn create_mlog_accepts_current_date_schedule() {
+    use super::mview_refresh_test::query;
+    let f = super::normal_ddl_fixture::Fixture::new();
+    super::BootstrapCanonicalDomain(f.domain.clone()).unwrap();
+    let session = super::ConcreteSession::new(f.domain.clone());
+    query(&session, "USE test");
+    query(&session, "SET tidb_mview_enable=ON");
+    query(&session, "create table t_current_date_schedule (a int)");
+    query(
+        &session,
+        "create materialized view log on t_current_date_schedule (a) purge start with current_date next date_add(now(), interval 1 hour)",
+    );
+    let table = f
+        .domain
+        .table_by_name("test", "$mlog$t_current_date_schedule")
+        .unwrap();
+    let info = table.MaterializedViewLog.as_ref().unwrap();
+    assert!(!info.PurgeStartWith.is_empty());
+    assert!(!info.PurgeNext.is_empty());
+}

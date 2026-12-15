@@ -333,7 +333,7 @@ fn port_a87bf8db64_observer_preserves_errors_and_unwinding() {
 #[test]
 fn port_a87bf8db64_restore_refresh_statement_for_slow_log() {
     use astersql_parser_ast as ast;
-    let implementation = ast::RefreshMaterializedViewImplementStmt {
+    let mut implementation = ast::RefreshMaterializedViewImplementStmt {
         RefreshStmt: Some(ast::RefreshMaterializedViewStmt {
             ViewName: Some(ast::TableName {
                 Name: ast::NewCIStr("mv"),
@@ -350,6 +350,24 @@ fn port_a87bf8db64_restore_refresh_statement_for_slow_log() {
     assert_eq!(
         crate::adapter::restoreStmtTextForSlowLogWhenEmptySQL(&implementation),
         "IMPLEMENT FOR REFRESH MATERIALIZED VIEW `mv` COMPLETE IN PLACE USING TIMESTAMP"
+    );
+    implementation.RefreshStmt = Some(ast::RefreshMaterializedViewStmt {
+        ViewName: Some(ast::TableName {
+            Schema: ast::NewCIStr("test"),
+            Name: ast::NewCIStr("mv"),
+            ..Default::default()
+        }),
+        Type: ast::RefreshMaterializedViewType::Fast,
+        ..Default::default()
+    });
+    implementation.LastSuccessfulRefreshReadTSO = 123456789;
+    assert_eq!(
+        crate::adapter::restoreStmtTextForSlowLogWhenEmptySQL(&implementation),
+        "IMPLEMENT FOR REFRESH MATERIALIZED VIEW `test`.`mv` FAST USING TIMESTAMP"
+    );
+    assert!(
+        crate::adapter::restoreStmtTextForSlowLogWhenEmptySQL(&ast::SelectStmt::default())
+            .is_empty()
     );
     assert!(
         crate::adapter::restoreStmtTextForSlowLogWhenEmptySQL(

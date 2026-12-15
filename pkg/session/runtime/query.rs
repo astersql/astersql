@@ -6360,7 +6360,7 @@ impl ConcreteSession {
             .WithIgnoreZeroInDate(true)
             .WithIgnoreInvalidDateErr(mode.HasAllowInvalidDatesMode())
             .WithIgnoreZeroDateErr(!mode.HasNoZeroDateMode() || !mode.HasStrictMode());
-        let eval = Arc::new(astersql_expression_exprstatic::NewEvalContext(vec![
+        let mut eval_options = vec![
             astersql_expression_exprstatic::WithSQLMode(mode),
             astersql_expression_exprstatic::WithTypeFlags(flags),
             astersql_expression_exprstatic::WithErrLevelMap(levels),
@@ -6372,7 +6372,18 @@ impl ConcreteSession {
                     .clone()
                     .unwrap_or_default(),
             ),
-        ]));
+        ];
+        if self.state.borrow().in_mview_maintenance
+            && let Some(increment) = self
+                .session_vars
+                .GetSystemVar("div_precision_increment")
+                .and_then(|value| value.parse().ok())
+        {
+            eval_options.push(astersql_expression_exprstatic::WithDivPrecisionIncrement(
+                increment,
+            ));
+        }
+        let eval = Arc::new(astersql_expression_exprstatic::NewEvalContext(eval_options));
         let context = astersql_expression_exprstatic::NewExprContext(vec![
             astersql_expression_exprstatic::WithEvalCtx(eval.clone()),
         ]);

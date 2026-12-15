@@ -8549,6 +8549,12 @@ impl ConcreteSession {
                     self.session_vars
                         .SetHintSystemVarWithOldState(&name, &value)
                         .map_err(|error| {
+                            if name == "tidb_mview_maintain_import_disk_quota"
+                                && error.kind()
+                                    == astersql_sessionctx_variable::VariableErrorKind::WrongValue
+                            {
+                                return SessionError::new(format!("[variable:1231]{error}"));
+                            }
                             session_error("set executor memory system variable", error)
                         })?;
                 }

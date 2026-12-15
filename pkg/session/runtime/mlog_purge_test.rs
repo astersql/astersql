@@ -51,3 +51,62 @@ fn go_merge_49_adaptive_purge_splits_linear_and_sharded_row_ids() {
         ]
     );
 }
+
+#[test]
+fn mlog_purge_row_id_and_commit_ts_bounds() {
+    let f = crate::runtime::normal_ddl_fixture::Fixture::new();
+    let log_id = f.table + 8000;
+    let key = |id| {
+        kv::Key(
+            astersql_tablecodec::EncodeRowKeyWithHandle(
+                log_id,
+                Box::new(astersql_tablecodec::kv::IntHandle(id)),
+            )
+            .0,
+        )
+    };
+    f.domain.storage().with_storage(|store| {
+        let ctx = kv::Context::default();
+        let insert = |ids: &[i64]| {
+            let mut txn = store.Begin(&[]).unwrap();
+            for &id in ids {
+                txn.Set(key(id), vec![1]).unwrap();
+            }
+            txn.Commit(&ctx).unwrap();
+            store
+                .GetSnapshot(store.CurrentVersion("global").unwrap())
+                .Get(&ctx, key(ids[0]), &[])
+                .unwrap()
+                .CommitTs
+        };
+        let lower = insert(&[11]);
+        insert(&[9, 10, 21]);
+        let upper = insert(&[20]);
+        insert(&[19]);
+        let mut txn = store.Begin(&[]).unwrap();
+        let (deleted, _, exhausted) = purge_mlog_snapshot_batch_from(
+            txn.as_mut(),
+            log_id,
+            Some(lower),
+            upper,
+            16,
+            None,
+            Some(MLogRowIDRange { start: 10, end: 20 }),
+        )
+        .unwrap();
+        assert_eq!(deleted, 2);
+        assert!(exhausted);
+        txn.Commit(&ctx).unwrap();
+        let snapshot = store.GetSnapshot(store.CurrentVersion("global").unwrap());
+        for id in [9, 11, 19, 21] {
+            assert_eq!(
+                snapshot.Get(&ctx, key(id), &[]).unwrap().Value,
+                vec![1],
+                "row {id}"
+            );
+        }
+        for id in [10, 20] {
+            assert!(snapshot.Get(&ctx, key(id), &[]).is_err(), "row {id}");
+        }
+    });
+}

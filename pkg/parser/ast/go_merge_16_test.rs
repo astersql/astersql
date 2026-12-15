@@ -171,19 +171,21 @@ fn go_merge_16_refresh_modes_and_sem_commands() {
     );
     assert!(
         RefreshMaterializedViewStmt {
-            Type: RefreshMaterializedViewType::Unknown(9),
+            Type: RefreshMaterializedViewType::Unknown(-1),
             ..stmt.clone()
         }
         .mode()
-        .is_err()
+        .unwrap_err()
+        .contains("unknown REFRESH MATERIALIZED VIEW type")
     );
     assert!(
         RefreshMaterializedViewStmt {
-            CompleteType: RefreshMaterializedViewCompleteType::Unknown(0),
+            CompleteType: RefreshMaterializedViewCompleteType::Unknown(-1),
             ..stmt
         }
         .mode()
-        .is_err()
+        .unwrap_err()
+        .contains("COMPLETE refresh mode must be specified explicitly")
     );
 }
 
@@ -466,4 +468,50 @@ fn refresh_materialized_view_visitors_preserve_order_skip_and_stop() {
         assert_eq!(Walk(&mut root, &mut trace), result);
         assert_eq!(trace.events, expected);
     }
+}
+
+#[test]
+fn refresh_materialized_view_restore_bounds_and_complete_options() {
+    let refresh = RefreshMaterializedViewStmt {
+        ViewName: Some(TableName {
+            Schema: NewCIStr("test"),
+            Name: NewCIStr("mv"),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let implement = RefreshMaterializedViewImplementStmt {
+        RefreshStmt: Some(refresh.clone()),
+        LastSuccessfulRefreshReadTSO: 4242,
+        TargetRefreshReadTSO: 5252,
+        MLogRetainedLowerTSO: 3131,
+        ..Default::default()
+    };
+    assert_eq!(
+        implement.restore().unwrap(),
+        "IMPLEMENT FOR REFRESH MATERIALIZED VIEW `test`.`mv` FAST USING TIMESTAMP 4242 UP TO TIMESTAMP 5252 MLOG RETAINED LOWER TIMESTAMP 3131"
+    );
+    for option in [
+        RefreshMaterializedViewCompleteType::OutOfPlace,
+        RefreshMaterializedViewCompleteType::DeltaApply,
+    ] {
+        let fast = RefreshMaterializedViewStmt {
+            CompleteType: option,
+            ..refresh.clone()
+        };
+        assert_eq!(
+            fast.restore().unwrap(),
+            "REFRESH MATERIALIZED VIEW `test`.`mv` FAST"
+        );
+    }
+    let complete = RefreshMaterializedViewStmt {
+        Type: RefreshMaterializedViewType::Complete,
+        ..refresh
+    };
+    assert!(
+        complete
+            .restore()
+            .unwrap_err()
+            .contains("COMPLETE refresh mode must be specified explicitly")
+    );
 }

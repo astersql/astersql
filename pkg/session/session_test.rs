@@ -558,6 +558,12 @@ mod session_parity {
         assert_eq!(session.getAdvisoryLockOwner(), owner);
 
         session.Close();
+        assert_eq!(
+            session
+                .advisoryLockOwnerID
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
         assert_eq!(session.getAdvisoryLockOwner(), 12_345);
     }
 

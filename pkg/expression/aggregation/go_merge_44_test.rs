@@ -247,3 +247,26 @@ fn go_merge_44_outer_join_count_defaults_and_not_null_flag() {
         ));
     }
 }
+
+#[test]
+fn TestNewDistAggFuncSumInt() {
+    let ctx = exprstatic::NewExprContext(Vec::new());
+    let mut arg = tipb::Expr::new();
+    arg.set_tp(tipb::ExprType::ColumnRef);
+    arg.set_val(codec::EncodeInt(Vec::new(), 0));
+    let mut pb = tipb::Expr::new();
+    pb.set_tp(tipb::ExprType::SumInt);
+    pb.set_agg_func_mode(AggFunctionModeToPB(CompleteMode));
+    pb.mut_children().push(arg);
+    let (mut agg, desc) =
+        NewDistAggFunc(&pb, &[*types::NewFieldType(mysql::TypeLonglong)], &ctx).unwrap();
+    assert_eq!(desc.Name, ast::AggFuncSumInt);
+    let mut state = agg.CreateContext(Arc::new(exprstatic::NewEvalContext(Vec::new())));
+    let stmt = stmtctx::NewStmtCtx();
+    for value in [1, 2, 3] {
+        agg.Update(&mut state, &stmt, row(&[Some(value)])).unwrap();
+    }
+    let result = agg.GetResult(&state);
+    assert_eq!(result.Kind(), types::KindInt64);
+    assert_eq!(result.GetInt64(), 6);
+}

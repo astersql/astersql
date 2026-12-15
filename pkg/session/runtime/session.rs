@@ -259,6 +259,7 @@ pub(super) struct SessionState {
     pub(super) last_message: String,
     /// SQL text recorded in the Go `sessionctx.QueryString` slot.
     pub(super) last_query_string: String,
+    pub(super) last_execute_ddl: bool,
     pub(super) last_query_info: String,
     /// MySQL protocol write time supplied when the server finishes the statement response.
     pub(super) last_write_sql_resp_duration: Duration,
@@ -584,6 +585,7 @@ impl Default for SessionState {
             last_dml_report: None,
             last_message: String::new(),
             last_query_string: String::new(),
+            last_execute_ddl: false,
             last_query_info: "null".to_owned(),
             last_write_sql_resp_duration: Duration::ZERO,
             defer_protocol_finish: false,

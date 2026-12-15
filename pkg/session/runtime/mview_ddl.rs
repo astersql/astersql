@@ -2,6 +2,26 @@
 
 use super::*;
 
+// Resolve CURRENT_DATE against this evaluation's clock and timezone.
+// Only the typed value is transient; metadata keeps the original expression.
+pub(super) fn build_schedule_expression(
+    context: &dyn astersql_expression::BuildContext,
+    expression: &ast::ExprNode,
+) -> Result<astersql_expression::ExprBox, astersql_expression::errors::Error> {
+    if let ast::ExprKind::Function { FnName, Args, .. } = &expression.Kind
+        && FnName.L == "current_date"
+        && Args.is_empty()
+    {
+        let tp = astersql_parser_mysql::r#type::TypeDate;
+        let date = astersql_expression::GetTimeValue(context, "current_date", tp, 0, None)?;
+        return Ok(Box::new(astersql_expression::Constant::with_type(
+            date,
+            *astersql_expression::types::NewFieldType(tp),
+        )));
+    }
+    astersql_planner_core::PlannerBuildSimpleExpr(context, expression, Vec::new())
+}
+
 pub(super) fn mlog_schedule_unix_seconds(
     session: &ConcreteSession,
     expression: &ast::ExprNode,
@@ -13,9 +33,8 @@ pub(super) fn mlog_schedule_unix_seconds(
         session.sql_dialect(),
     );
     let expression_context = astersql_planner_core_base::PlanContext::GetExprCtx(context.as_ref());
-    let built =
-        astersql_planner_core::PlannerBuildSimpleExpr(expression_context, expression, Vec::new())
-            .map_err(|error| session_error("build MLog purge schedule", error))?;
+    let built = build_schedule_expression(expression_context, expression)
+        .map_err(|error| session_error("build MLog purge schedule", error))?;
     let (value, null) = built
         .EvalTime(
             expression_context.GetEvalCtx(),
@@ -33,25 +52,75 @@ pub(super) fn mlog_schedule_unix_seconds(
         .transpose()
 }
 
+pub(super) fn schedule_eval_context(
+    mode: astersql_parser_mysql::r#const::SQLMode,
+) -> Arc<astersql_expression_exprstatic::EvalContext> {
+    use astersql_expression_exprstatic::{
+        NewEvalContext, WithErrLevelMap, WithLocation, WithSQLMode, WithTypeFlags, errctx,
+    };
+    let flags = astersql_types::scalar::StrictFlags
+        .WithTruncateAsWarning(!mode.HasStrictMode())
+        .WithIgnoreInvalidDateErr(mode.HasAllowInvalidDatesMode())
+        .WithIgnoreZeroInDate(!mode.HasStrictMode() || mode.HasAllowInvalidDatesMode())
+        .WithCastTimeToYearThroughConcat(true);
+    let mut levels = [errctx::Level::LevelError; errctx::errGroupCount];
+    for group in [
+        errctx::ErrGroup::ErrGroupTruncate,
+        errctx::ErrGroup::ErrGroupBadNull,
+        errctx::ErrGroup::ErrGroupNoDefault,
+    ] {
+        levels[group as usize] = errctx::ResolveErrLevel(false, !mode.HasStrictMode());
+    }
+    levels[errctx::ErrGroup::ErrGroupDividedByZero as usize] =
+        errctx::ResolveErrLevel(!mode.HasErrorForDivisionByZeroMode(), !mode.HasStrictMode());
+    std::sync::Arc::new(NewEvalContext(vec![
+        WithSQLMode(mode),
+        WithLocation(chrono_tz::UTC),
+        WithTypeFlags(flags),
+        WithErrLevelMap(levels),
+    ]))
+}
+
+// Preserve MySQL DATE values (including ALLOW_INVALID_DATES) until the caller
+// actually needs to convert the schedule to an instant.
+pub(super) fn evaluate_materialized_schedule(
+    expression: &ast::ExprNode,
+    sql_mode: astersql_parser_mysql::r#const::SQLMode,
+) -> SessionResult<Option<astersql_types::time::Time>> {
+    let eval = schedule_eval_context(sql_mode);
+    let context = astersql_expression_exprstatic::NewExprContext(vec![
+        astersql_expression_exprstatic::WithEvalCtx(Arc::clone(&eval)),
+    ]);
+    let built = build_schedule_expression(&context, expression)
+        .map_err(|error| session_error("build MLog purge NEXT", error))?;
+    let value = built
+        .Eval(eval.as_ref(), astersql_expression::chunk::Row::default())
+        .map_err(|error| session_error("evaluate materialized schedule", error))?;
+    if value.IsNull() {
+        return Ok(None);
+    }
+    if value.Kind() != astersql_types::datum::KindMysqlTime
+        || !matches!(
+            value.GetMysqlTime().Type(),
+            astersql_parser_mysql::r#type::TypeDate
+                | astersql_parser_mysql::r#type::TypeDatetime
+                | astersql_parser_mysql::r#type::TypeTimestamp
+        )
+    {
+        return Err(SessionError::new(
+            "materialized schedule expression expected DATE/DATETIME/TIMESTAMP",
+        ));
+    }
+    Ok(Some(value.GetMysqlTime()))
+}
+
 pub(super) fn mlog_schedule_unix_seconds_with_mode(
     expression: &ast::ExprNode,
     sql_mode: astersql_parser_mysql::r#const::SQLMode,
 ) -> SessionResult<Option<i64>> {
-    let eval = Arc::new(astersql_expression_exprstatic::NewEvalContext(vec![
-        astersql_expression_exprstatic::WithSQLMode(sql_mode),
-        astersql_expression_exprstatic::WithLocation(chrono_tz::UTC),
-    ]));
-    let context = astersql_expression_exprstatic::NewExprContext(vec![
-        astersql_expression_exprstatic::WithEvalCtx(Arc::clone(&eval)),
-    ]);
-    let built = astersql_planner_core::PlannerBuildSimpleExpr(&context, expression, Vec::new())
-        .map_err(|error| session_error("build MLog purge NEXT", error))?;
-    let (value, null) = built
-        .EvalTime(eval.as_ref(), astersql_expression::chunk::Row::default())
-        .map_err(|error| session_error("evaluate MLog purge NEXT", error))?;
-    if null {
+    let Some(value) = evaluate_materialized_schedule(expression, sql_mode)? else {
         return Ok(None);
-    }
+    };
     let value = value.String();
     let datetime = parse_runtime_datetime(&value)
         .ok_or_else(|| SessionError::new(format!("invalid MLog purge NEXT time {value:?}")))?;
@@ -115,12 +184,10 @@ impl ConcreteSession {
             let expression_context =
                 astersql_planner_core_base::PlanContext::GetExprCtx(context.as_ref());
             let validate = |expression: &ast::ExprNode, clause: &str| -> SessionResult<String> {
-                let built = astersql_planner_core::PlannerBuildSimpleExpr(
-                    expression_context,
-                    expression,
-                    Vec::new(),
-                )
-                .map_err(|error| session_error("build materialized view log schedule", error))?;
+                let built =
+                    build_schedule_expression(expression_context, expression).map_err(|error| {
+                        session_error("build materialized view log schedule", error)
+                    })?;
                 let tp = built.GetType(expression_context.GetEvalCtx()).GetType();
                 if !matches!(
                     tp,
