@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2015 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -2408,4 +2409,31 @@ fn TestSQLVariableAccelerateUserCreationUpdate() {
 
     handle.UpdateAll(&latest).expect("full reload");
     assert!(handle.CheckFullData());
+}
+
+#[test]
+#[serial(privileges)]
+fn test_get_user_resource_group_commit_6375454() {
+    let mut source = RowDataSource::default();
+    source.user = vec![
+        user_row("%", "u1", &[]),
+        user_row("localhost", "u1", &[]),
+        user_row("%", "u2", &[]),
+    ];
+    source.user[0].insert("user_attributes".into(), json!({"resource_group":"rg1"}));
+    source.user[1].insert("user_attributes".into(), json!({"resource_group":"rg2"}));
+    let handle = load(source.clone());
+    let p = auth_as(&handle, "u1", "%");
+    assert_eq!(p.GetUserResourceGroup("u1", "%"), "rg1");
+    assert_eq!(p.GetUserResourceGroup("u1", "localhost"), "rg2");
+    assert_eq!(p.GetUserResourceGroup("u1", "remote"), "");
+    assert_eq!(p.GetUserResourceGroup("missing", "%"), "");
+    assert_eq!(p.GetUserResourceGroup("u2", "%"), "");
+    source.user[0].insert("user_attributes".into(), json!({"resource_group":"rg3"}));
+    handle.UpdateAll(&source).unwrap();
+    assert_eq!(p.GetUserResourceGroup("u1", "%"), "rg3");
+    let old = SkipWithGrant();
+    let _restore = DeferCleanup(|| set_skip_with_grant(old));
+    set_skip_with_grant(true);
+    assert_eq!(p.GetUserResourceGroup("u1", "%"), "");
 }

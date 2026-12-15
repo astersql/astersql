@@ -438,6 +438,23 @@ impl UserPrivileges {
             .map(|r| (r.base.User.clone(), true))
             .unwrap_or_default()
     }
+    /// The host has already been matched at login. Do not expand wildcards again.
+    pub fn GetUserResourceGroup(&self, user: &str, host: &str) -> String {
+        if SkipWithGrant() {
+            return String::new();
+        }
+        if let Err(error) = self.Handle.ensureActiveUser(user) {
+            eprintln!("failed to load account for resource group lookup: {error}");
+        }
+        self.Handle
+            .Get()
+            .user
+            .iter()
+            .find(|record| record.base.fullyMatch(user, host))
+            .map(|record| record.ResourceGroup.clone())
+            .unwrap_or_default()
+    }
+
     /// 仅匹配身份并写入 self，不做密码校验。
     pub fn GetAuthWithoutVerification(&mut self, user: &str, host: &str) -> bool {
         if SkipWithGrant() {

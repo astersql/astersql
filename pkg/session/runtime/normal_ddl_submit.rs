@@ -199,7 +199,7 @@ impl super::ConcreteSession {
                     offset,
                     ..Default::default()
                 })),
-                ResourceGroupName: self.session_vars.StmtCtx.ResourceGroupName.clone(),
+                ResourceGroupName: self.statement_resource_group(),
                 Version: CurrentReorgMetaVersion,
                 UseNewCollate: Some(astersql_util_collate::NewCollationEnabled()),
                 ..Default::default()

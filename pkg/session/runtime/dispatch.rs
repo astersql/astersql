@@ -1139,6 +1139,7 @@ impl ConcreteSession {
         self.login_host = Some(login_host);
         self.authenticated_host = Some(authenticated_host);
         self.has_process_privilege = has_process_privilege;
+        self.state.borrow_mut().resource_group_name = self.account_resource_group();
     }
 
     pub fn AuthenticateUserForTest(
@@ -1158,6 +1159,7 @@ impl ConcreteSession {
         self.login_host = Some(identity.hostname.clone());
         self.authenticated_host = Some(record.Host().to_owned());
         *self.active_roles.borrow_mut() = privileges.getDefaultRoles(record.User(), record.Host());
+        self.state.borrow_mut().resource_group_name = self.account_resource_group();
         self.has_process_privilege = false;
         Ok(())
     }
@@ -2147,6 +2149,22 @@ impl ConcreteSession {
         }
         if let Some(alter_database) = statement.as_any().downcast_ref::<ast::AlterDatabaseStmt>() {
             self.execute_alter_database(alter_database)?;
+            return Ok(None);
+        }
+        if let Some(set) = statement
+            .as_any()
+            .downcast_ref::<ast::SetResourceGroupStmt>()
+        {
+            if !self.resource_group_exists(&set.Name.L) {
+                return Err(SessionError::new(format!(
+                    "resource group {} does not exist",
+                    set.Name.L
+                )));
+            }
+            self.state
+                .borrow_mut()
+                .resource_group_name
+                .clone_from(&set.Name.L);
             return Ok(None);
         }
         if let Some(create_group) = statement
@@ -4764,6 +4782,7 @@ impl ConcreteSession {
                     }
                 }
             }
+            self.rebind_dropped_resource_group();
             // Reset per-statement sync-load results before planning the next SQL.
             self.session_vars
                 .StmtCtx

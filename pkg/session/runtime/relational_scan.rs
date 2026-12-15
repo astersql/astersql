@@ -2228,15 +2228,7 @@ impl ConcreteSession {
             .borrow()
             .runaway_resource_group_name
             .clone()
-            .unwrap_or_else(|| {
-                let configured =
-                    self.WithSessionVars(|vars| vars.StmtCtx.ResourceGroupName.clone());
-                if configured.is_empty() {
-                    astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME.into()
-                } else {
-                    configured
-                }
-            })
+            .unwrap_or_else(|| self.statement_resource_group())
     }
     pub(super) fn scan_registered_table(
         &self,

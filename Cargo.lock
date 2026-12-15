@@ -9135,6 +9135,7 @@ dependencies = [
  "astersql-kv",
  "astersql-parser",
  "astersql-parser-ast",
+ "astersql-parser-auth",
  "astersql-session",
  "astersql-sessionctx-variable",
  "astersql-testkit",

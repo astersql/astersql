@@ -12,6 +12,7 @@ go-package = "pkg/session/test/resourcegrouptest"
 legacy-tasks = ["task-1461"]
 
 [dev-dependencies]
+astersql-parser-auth = { path = "../../../parser/auth" }
 "astersql-kv" = { package = "astersql-kv", path = "../../../kv" }
 "astersql-parser" = { package = "astersql-parser", path = "../../../parser" }
 "astersql-parser-ast" = { package = "astersql-parser-ast", path = "../../../parser/ast" }

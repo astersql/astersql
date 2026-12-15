@@ -374,3 +374,74 @@ fn resource_group_hint_in_txn_matches_go_test() {
     // CreateMockStore/NewTestKit pair; this also makes the test fail if the table vanished.
     assert!(domain.table_by_name("test", "t").is_ok());
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestSessionFallsBackFromDroppedResourceGroup() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut root = TestKit::new(store.clone());
+    for sql in [
+        "set global tidb_enable_resource_control=on",
+        "use test",
+        "create table t (id int primary key)",
+        "create resource group rg1 ru_per_sec=1000",
+        "create resource group rg2 ru_per_sec=1000",
+        "create user u1 resource group rg1",
+        "grant all on test.* to u1",
+    ] {
+        root.MustExec(sql, vec![]);
+    }
+    let mut tk = TestKit::new(store.clone());
+    tk.Session()
+        .AuthenticateUserForTest(&astersql_parser_auth::parser::auth::auth::UserIdentity {
+            username: "u1".into(),
+            hostname: "%".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let current = "select current_resource_group()";
+    tk.MustQuery(current, vec![]).Check(Rows(&["rg1"]));
+    root.MustExec("alter user u1 resource group rg2", vec![]);
+    tk.MustQuery(current, vec![]).Check(Rows(&["rg1"]));
+    root.MustExec("drop resource group rg1", vec![]);
+    tk.MustQuery(current, vec![]).Check(Rows(&["rg2"]));
+    tk.MustQuery("show warnings", vec![]).Check(vec![vec![
+        "Warning".to_owned(),
+        "1105".to_owned(),
+        "resource group rg1 no longer exists, the session now uses resource group rg2".to_owned(),
+    ]]);
+    tk.MustQuery(current, vec![]).Check(Rows(&["rg2"]));
+    tk.MustQuery("show warnings", vec![]).Check(Rows(&[]));
+
+    root.MustExec("create resource group rg3 ru_per_sec=1000", vec![]);
+    let mut tk2 = TestKit::new(store.clone());
+    tk2.MustExec("use test", vec![]);
+    tk2.MustExec("set resource group rg3", vec![]);
+    let checker = enable("TxnResourceGroupChecker", "return(default)");
+    tk2.MustExec("begin pessimistic", vec![]);
+    tk2.MustQuery("select * from t", vec![]).Check(Rows(&[]));
+    drop(checker);
+    root.MustExec("drop resource group rg3", vec![]);
+    tk2.MustExec("insert into t values (1)", vec![]);
+    tk2.MustQuery(current, vec![]).Check(Rows(&["default"]));
+    tk2.MustExec("commit", vec![]);
+    root.MustQuery("select * from t", vec![])
+        .Check(Rows(&["1"]));
+
+    root.MustExec("create resource group rg4 ru_per_sec=1000", vec![]);
+    let mut tk3 = TestKit::new(store);
+    tk3.MustExec("set resource group rg4", vec![]);
+    root.MustExec("drop resource group rg4", vec![]);
+    root.MustExec("create resource group rg4 ru_per_sec=2000", vec![]);
+    tk3.MustQuery(current, vec![]).Check(Rows(&["rg4"]));
+    tk3.MustQuery("show warnings", vec![]).Check(Rows(&[]));
+
+    // Resource control disabled: even a valid account binding is ignored.
+    tk.MustExec("set resource group rg4", vec![]);
+    root.MustExec("set global tidb_enable_resource_control=off", vec![]);
+    root.MustExec("drop resource group rg4", vec![]);
+    tk.MustQuery(current, vec![]).Check(Rows(&["default"]));
+    tk.MustQuery("show warnings", vec![]).Check(Rows(&[
+        "Warning 1105 resource group rg4 no longer exists, the session now uses resource group default",
+    ]));
+}

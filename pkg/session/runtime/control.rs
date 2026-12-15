@@ -1548,6 +1548,7 @@ impl ConcreteSession {
             kv::EnableAsyncCommit,
             Some(Box::new(state.enable_async_commit)),
         );
+        kv::SetTxnResourceGroup(transaction.as_mut(), state.resource_group_name.clone());
         transaction.SetOption(kv::Pessimistic, Some(Box::new(pessimistic)));
         transaction.SetOption(kv::Enable1PC, Some(Box::new(state.enable_1pc)));
         transaction.SetOption(kv::TxnScope, Some(Box::new(transaction_scope.clone())));
@@ -5325,6 +5326,82 @@ impl ConcreteSession {
         }
     }
 
+    // ConcreteSession shares SessionVars through Arc. Keep the mutable binding
+    // on SessionState and resolve it underneath explicit statement overrides.
+    pub(super) fn statement_resource_group(&self) -> String {
+        let configured = &self.session_vars.StmtCtx.ResourceGroupName;
+        if configured.is_empty() {
+            self.state.borrow().resource_group_name.clone()
+        } else {
+            configured.clone()
+        }
+    }
+
+    pub(super) fn account_resource_group(&self) -> String {
+        if let (Some(user), Some(host)) = (&self.login_user, &self.authenticated_host)
+            && self
+                .domain
+                .global_system_variable("tidb_enable_resource_control")
+                .map_or_else(
+                    || astersql_sessionctx_vardef::EnableResourceControl.Load(),
+                    |value| variable_is_on(&value),
+                )
+        {
+            let privileges = astersql_privilege_privileges::NewUserPrivileges(
+                runtime_privilege_handle(&self.domain),
+            );
+            let bound = privileges.GetUserResourceGroup(user, host);
+            if !bound.is_empty() {
+                return bound;
+            }
+        }
+        astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME.into()
+    }
+
+    pub(super) fn resource_group_exists(&self, name: &str) -> bool {
+        let domain = runtime_domain_id(&self.domain);
+        name.eq_ignore_ascii_case(astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME)
+            || RUNTIME_RESOURCE_GROUPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&domain)
+                .is_some_and(|groups| groups.contains_key(&name.to_lowercase()))
+    }
+
+    pub(super) fn rebind_dropped_resource_group(&self) {
+        let mut state = self.state.borrow_mut();
+        let dropped = &state.resource_group_name;
+        if dropped.is_empty()
+            || dropped == astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME
+            || self.resource_group_exists(dropped)
+        {
+            return;
+        }
+        let mut target = self.account_resource_group();
+        if !self.resource_group_exists(&target) {
+            target = astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME.into();
+        }
+        BgLogger().log(
+            LogLevel::Info,
+            "resource group of the session no longer exists, rebind the session",
+            [
+                LogField::String("dropped".into(), dropped.clone()),
+                LogField::String("target".into(), target.clone()),
+            ],
+        );
+        let warning = format!(
+            "resource group {dropped} no longer exists, the session now uses resource group {target}"
+        );
+        state.resource_group_name.clone_from(&target);
+        state.runaway_resource_group_name = None;
+        self.session_vars
+            .StmtCtx
+            .AppendWarningWithCode(1105, warning);
+        if let Some(txn) = state.transaction.as_mut().filter(|txn| txn.Valid()) {
+            kv::SetTxnResourceGroup(txn.as_mut(), target);
+        }
+    }
+
     pub(super) fn execute_create_resource_group(
         &self,
         statement: &ast::CreateResourceGroupStmt,
@@ -5516,7 +5593,6 @@ impl ConcreteSession {
                     || spec.DualPasswordOption != ast::DualPasswordOptionType::None
             })
             || !statement.ResourceOptions.is_empty()
-            || statement.ResourceGroupNameOption.is_some()
             || statement.PasswordOrLockOptions.iter().any(|option| {
                 !matches!(
                     option.Type,
@@ -5670,10 +5746,20 @@ impl ConcreteSession {
                     fields.push("password_expired='Y'".to_owned());
                     record.PasswordExpired = true;
                 }
-                if let Some(metadata) = metadata.as_ref() {
+                if let Some(group) = &statement.ResourceGroupNameOption {
+                    record.ResourceGroup = group.Value.to_lowercase();
+                }
+                if metadata.is_some() || statement.ResourceGroupNameOption.is_some() {
+                    let mut patch = serde_json::json!({});
+                    if let Some(metadata) = metadata.as_ref() {
+                        patch["metadata"] = metadata.clone();
+                    }
+                    if statement.ResourceGroupNameOption.is_some() {
+                        patch["resource_group"] = record.ResourceGroup.clone().into();
+                    }
                     fields.push(format!(
                         "user_attributes=json_merge_patch(coalesce(user_attributes, '{{}}'), {})",
-                        quote(&serde_json::json!({"metadata": metadata}).to_string()),
+                        quote(&patch.to_string()),
                     ));
                 }
                 if let Some(issuer) = statement
@@ -5832,6 +5918,13 @@ impl ConcreteSession {
             .find(|option| option.Type == ast::AuthTokenOrTLSOptionType::TokenIssuer)
             .map(|option| option.Value.as_str())
             .unwrap_or_default();
+        let group = statement
+            .ResourceGroupNameOption
+            .as_ref()
+            .map(|group| group.Value.to_lowercase());
+        let attributes = group
+            .as_ref()
+            .map(|name| quote(&serde_json::json!({"resource_group": name}).to_string()));
         let account_locked = statement.IsCreateRole
             || statement
                 .PasswordOrLockOptions
@@ -5961,7 +6054,7 @@ impl ConcreteSession {
                 ""
             };
             persisted_rows.push(format!(
-                "({}, {}, {}, {}, {}, {}, {})",
+                "({}, {}, {}, {}, {}, {}, {}, {})",
                 quote(&host),
                 quote(user),
                 quote(&password),
@@ -5973,6 +6066,7 @@ impl ConcreteSession {
                 } else {
                     "'N'"
                 },
+                attributes.as_deref().unwrap_or("NULL"),
             ));
             new_users.push((
                 host,
@@ -5987,7 +6081,7 @@ impl ConcreteSession {
         }
 
         let insert_sql = format!(
-            "INSERT {}INTO mysql.user (Host, User, authentication_string, plugin, Token_issuer, Account_locked, Password_expired) VALUES {}",
+            "INSERT {}INTO mysql.user (Host, User, authentication_string, plugin, Token_issuer, Account_locked, Password_expired, User_attributes) VALUES {}",
             if statement.IfNotExists { "IGNORE " } else { "" },
             persisted_rows.join(", "),
         );
@@ -6043,6 +6137,7 @@ impl ConcreteSession {
                 let mut record = astersql_privilege_privileges::NewUserRecord(&host, &user);
                 record.AuthenticationString = password.clone();
                 record.AuthPlugin = plugin.clone();
+                record.ResourceGroup = group.clone().unwrap_or_default();
                 record.AccountLocked = account_locked;
                 if plugin == scram_plugin {
                     record.PasswordExpired = password_expired;

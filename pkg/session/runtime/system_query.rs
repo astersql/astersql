@@ -4104,6 +4104,12 @@ impl ConcreteSession {
                     self.state.borrow().info_row_count.to_string()
                 }
                 ast::ExprKind::Function { FnName, Args, .. }
+                    if FnName.L.eq_ignore_ascii_case("current_resource_group")
+                        && Args.is_empty() =>
+                {
+                    self.statement_resource_group()
+                }
+                ast::ExprKind::Function { FnName, Args, .. }
                     if FnName.L.eq_ignore_ascii_case("current_user") && Args.is_empty() =>
                 {
                     format!(

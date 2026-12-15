@@ -883,3 +883,57 @@ fn port_f95ec32c8c_runtime_global_cache_lifecycle_and_system_keyspace() {
             .unwrap();
     }
 }
+
+#[test]
+fn test_execute_stmt_impl_commit_6375454() {
+    use astersql_kv::{RPCInterceptor, RequestKind, ResourceGroupName, RpcInterceptor, RpcRequest};
+    let (_, session) = super::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+    session
+        .execute("create resource group rg93 ru_per_sec=1000")
+        .unwrap();
+    session.execute("set resource group rg93").unwrap();
+    let checker =
+        astersql_testkit_testfailpoint::enable("TxnResourceGroupChecker", "return(default)");
+    session.execute("begin pessimistic").unwrap();
+    drop(checker);
+    let txn_group = || {
+        let state = session.state.borrow();
+        let txn = state.transaction.as_ref().unwrap();
+        (
+            txn.StartTS(),
+            txn.GetOption(ResourceGroupName)
+                .unwrap()
+                .downcast_ref::<String>()
+                .unwrap()
+                .clone(),
+        )
+    };
+    let (start, name) = txn_group();
+    assert_eq!(name, "rg93");
+    let other = super::ConcreteSession::new(session.domain().clone());
+    other.execute("drop resource group rg93").unwrap();
+    session.execute("select 1").unwrap();
+    assert_eq!(txn_group(), (start, "default".into()));
+    assert_eq!(session.cop_resource_group_name(), "default");
+    {
+        let state = session.state.borrow();
+        let txn = state.transaction.as_ref().unwrap();
+        let check = txn
+            .GetOption(RPCInterceptor)
+            .unwrap()
+            .downcast_ref::<RpcInterceptor>()
+            .unwrap();
+        for kind in [
+            RequestKind::PessimisticLock,
+            RequestKind::Prewrite,
+            RequestKind::Commit,
+        ] {
+            check(&mut RpcRequest {
+                Kind: kind,
+                ResourceGroupName: txn_group().1,
+            })
+            .unwrap();
+        }
+    }
+    session.execute("commit").unwrap();
+}

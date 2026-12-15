@@ -130,6 +130,14 @@ impl Manager for TestManager {
         (resource_group_name.to_owned(), self.allow)
     }
 
+    fn GetUserResourceGroup(&self, user: &str, host: &str) -> String {
+        if (user, host) == ("u1", "%") {
+            "rg1".into()
+        } else {
+            String::new()
+        }
+    }
+
     fn DBIsVisible(&self, _active_role: &[RoleIdentity], _db: &str) -> bool {
         self.allow
     }
@@ -244,4 +252,13 @@ fn manager_binding_matches_go_context_round_trip_and_replacement() {
 
     BindPrivilegeManager(&mut ctx, None);
     assert!(GetPrivilegeManager(&ctx).is_none());
+}
+
+#[test]
+fn test_manager_commit_6375454() {
+    let mut ctx = TestSessionContext::default();
+    BindPrivilegeManager(&mut ctx, Some(Arc::new(TestManager { allow: true })));
+    let manager = GetPrivilegeManager(&ctx).unwrap();
+    assert_eq!(manager.GetUserResourceGroup("u1", "%"), "rg1");
+    assert_eq!(manager.GetUserResourceGroup("u1", "localhost"), "");
 }

@@ -1389,16 +1389,7 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
         self.runaway_resource_group_override
             .borrow()
             .clone()
-            .unwrap_or_else(|| {
-                let name = self
-                    .session
-                    .WithSessionVars(|vars| vars.StmtCtx.ResourceGroupName.clone());
-                if name.is_empty() {
-                    astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME.into()
-                } else {
-                    name
-                }
-            })
+            .unwrap_or_else(|| self.session.statement_resource_group())
     }
     fn ReportRUV2Consumption(&self, resource_group: &str, tikv: f64, tidb: f64, tiflash: f64) {
         self.effects
@@ -1985,7 +1976,7 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
                 astersql_metrics::server::RecordQueryDuration(
                     sql_type,
                     &database,
-                    &vars.StmtCtx.ResourceGroupName,
+                    &self.ResourceGroupName(),
                     seconds,
                 );
                 astersql_metrics::server::RecordQueryScanMetrics(
@@ -2004,7 +1995,7 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
                 );
                 self.effects.borrow_mut().events.push(format!(
                     "statement_duration:{sql_type}:{database}:{}",
-                    vars.StmtCtx.ResourceGroupName
+                    self.ResourceGroupName()
                 ));
             }
         });

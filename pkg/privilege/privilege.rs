@@ -154,6 +154,8 @@ pub trait Manager {
         exec: &mut dyn RestrictedSqlExecutor,
         resource_group_name: &str,
     ) -> (String, bool);
+    /// Return the exact authenticated account's group, or empty if unbound.
+    fn GetUserResourceGroup(&self, user: &str, host: &str) -> String;
     /// 判断活动角色下指定库是否可见。
     fn DBIsVisible(&self, active_role: &[RoleIdentity], db: &str) -> bool;
     /// 构造 INFORMATION_SCHEMA.USER_PRIVILEGES 风格行。
