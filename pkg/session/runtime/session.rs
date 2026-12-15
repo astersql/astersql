@@ -707,6 +707,9 @@ pub struct ConcreteSession {
 }
 
 pub struct ConcreteSessionInner {
+    pub(super) advisory_pool: std::cell::OnceCell<Arc<super::system_session::SystemSessionPool>>,
+    pub(super) advisory_sessions:
+        RefCell<HashMap<String, super::system_session::SystemSessionLease>>,
     pub(super) sql_dialect: ast::SqlDialect,
     pub(super) statement_ru_scope_depth: Cell<usize>,
     pub(super) statement_ru_pending:
@@ -1870,6 +1873,8 @@ impl ConcreteSession {
         let instance_plan_cache = runtime_instance_plan_cache(&domain);
         let mut session = Self {
             inner: Rc::new(ConcreteSessionInner {
+                advisory_pool: Default::default(),
+                advisory_sessions: Default::default(),
                 sql_dialect,
                 statement_ru_scope_depth: Cell::new(0),
                 statement_ru_pending: RefCell::new(None),

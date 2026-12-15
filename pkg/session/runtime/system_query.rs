@@ -3749,6 +3749,11 @@ pub(super) static RUNTIME_USER_LOCKS: LazyLock<Mutex<HashMap<(u64, String), (u64
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl ConcreteSession {
+    /// Install the store's shared system pool before the first GET_LOCK.
+    pub fn set_advisory_session_pool(&self, pool: Arc<super::system_session::SystemSessionPool>) {
+        assert!(self.advisory_pool.set(pool).is_ok());
+    }
+
     pub(super) fn user_lock_name(&self, expression: &ast::ExprNode) -> SessionResult<String> {
         let name = relational_expression_value(expression, &HashMap::new())?
             .ok_or_else(|| SessionError::new("Incorrect user-level lock name 'NULL'"))?;
@@ -3787,6 +3792,20 @@ impl ConcreteSession {
                             message: format!("Truncated incorrect get_lock value: '{timeout}'"),
                         });
                 }
+                // Reentrant calls share the original checkout. Acquire before taking
+                // the lock table mutex so pool callbacks can inspect session state.
+                let lease = if let Some(pool) = self.advisory_pool.get()
+                    && !self.advisory_sessions.borrow().contains_key(&lock_name)
+                {
+                    let lease = pool.acquire().map_err(SessionError::new)?;
+                    astersql_testkit_testfailpoint::inject_value(
+                        "github.com/pingcap/tidb/pkg/session/afterGetAdvisoryLockSession",
+                        &format!("{owner},{}", lease.session_id()),
+                    );
+                    Some(lease)
+                } else {
+                    None
+                };
                 let mut locks = RUNTIME_USER_LOCKS
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3797,6 +3816,11 @@ impl ConcreteSession {
                     }
                     Some(_) => Ok("0".to_owned()),
                     None => {
+                        if let Some(lease) = lease {
+                            self.advisory_sessions
+                                .borrow_mut()
+                                .insert(lock_name.clone(), lease);
+                        }
                         locks.insert((domain_id, lock_name), (owner, 1));
                         Ok("1".to_owned())
                     }
@@ -3822,6 +3846,8 @@ impl ConcreteSession {
                 *references = references.saturating_sub(1);
                 if *references == 0 {
                     locks.remove(&key);
+                    drop(locks);
+                    self.advisory_sessions.borrow_mut().remove(&key.1);
                 }
                 Ok("1".to_owned())
             }
@@ -3840,6 +3866,8 @@ impl ConcreteSession {
                     .map(|(_, references)| *references)
                     .sum::<u64>();
                 locks.retain(|_, (held_by, _)| *held_by != owner);
+                drop(locks);
+                self.advisory_sessions.borrow_mut().clear();
                 Ok(released.to_string())
             }
             _ => unreachable!("user lock function checked by caller"),

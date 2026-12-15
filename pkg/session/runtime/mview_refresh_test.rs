@@ -4412,3 +4412,69 @@ fn mview_ddl_planner_requires_visible_leading_keys_and_count_star() {
         assert!(error.contains(expected), "{index}: {error}");
     }
 }
+
+#[test]
+fn test_get_advisory_lock_commit_7981253() {
+    use super::system_session::{SystemSessionCallbacks, SystemSessionPool};
+    let f = Fixture::new();
+    let session = ConcreteSession::new(f.domain.clone());
+    session.connection_id.store(7981253, Ordering::Release);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let pool = SystemSessionPool::new_with_callbacks(
+        f.domain.clone(),
+        SystemSessionCallbacks {
+            borrowed: {
+                let events = events.clone();
+                Arc::new(move |session| {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(("borrow", session.session_id()))
+                })
+            },
+            returned: {
+                let events = events.clone();
+                Arc::new(move |id| events.lock().unwrap().push(("return", id)))
+            },
+            ..Default::default()
+        },
+    );
+    session.set_advisory_session_pool(pool.clone());
+    let _guard = astersql_testkit_testfailpoint::enable_value_call(
+        "github.com/pingcap/tidb/pkg/session/afterGetAdvisoryLockSession",
+        {
+            let events = events.clone();
+            move |value| {
+                if let Some(id) = value.strip_prefix("7981253,") {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(("attempt", id.parse().unwrap()));
+                }
+            }
+        },
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            query(&session, "select get_lock('nested',0)"),
+            vec![vec!["1"]]
+        );
+    }
+    assert_eq!(
+        query(&session, "select release_lock('nested')"),
+        vec![vec!["1"]]
+    );
+    let id = events.lock().unwrap()[0].1;
+    assert_eq!(*events.lock().unwrap(), [("borrow", id), ("attempt", id)]);
+    assert_eq!(
+        query(&session, "select release_all_locks()"),
+        vec![vec!["1"]]
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        [("borrow", id), ("attempt", id), ("return", id)]
+    );
+    pool.close();
+    assert!(session.execute("select get_lock('closed',0)").is_err());
+    assert_eq!(events.lock().unwrap().len(), 3);
+}

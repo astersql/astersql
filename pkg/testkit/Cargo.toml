@@ -45,6 +45,7 @@ legacy-tasks = ["task-1290", "task-1291", "task-1294", "task-1497"]
 "astersql-store-mockstore-mockstorage" = { package = "astersql-store-mockstore-mockstorage", path = "../store/mockstore/mockstorage" }
 "astersql-store-mockstore-teststore" = { package = "astersql-store-mockstore-teststore", path = "../store/mockstore/teststore" }
 "astersql-testkit-testenv" = { package = "astersql-testkit-testenv", path = "testenv" }
+"astersql-testkit-testfailpoint" = { path = "testfailpoint" }
 "astersql-types" = { package = "astersql-types", path = "../types" }
 "astersql-util" = { package = "astersql-util", path = "../util" }
 "astersql-util-breakpoint" = { package = "astersql-util-breakpoint", path = "../util/breakpoint" }

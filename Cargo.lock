@@ -10845,6 +10845,7 @@ dependencies = [
  "astersql-store-mockstore-teststore",
  "astersql-table-tables",
  "astersql-testkit-testenv",
+ "astersql-testkit-testfailpoint",
  "astersql-types",
  "astersql-util",
  "astersql-util-breakpoint",

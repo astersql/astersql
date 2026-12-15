@@ -195,7 +195,14 @@ fn TestFTSIndexSyntax() {
 #[test]
 /// GET_LOCK/RELEASE_LOCK 覆盖参数、名称、引用计数、批量释放与跨会话竞争。
 fn TestGetLock() {
+    use astersql_testkit::mocksessionmanager::MockSessionManager;
+    use astersql_testkit_testfailpoint::enable_value_call;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
     let (store, _domain) = CreateMockStoreAndDomain();
+    let manager = MockSessionManager::default();
+    let pool = store.advisory_session_pool(&manager);
     let mut tk = TestKit::new(store.clone());
     let tk2 = TestKit::new(store);
 
@@ -324,19 +331,75 @@ fn TestGetLock() {
     tk.MustQuery("SELECT RELEASE_LOCK('mygloballock')", Vec::new())
         .Check(Rows(&["0"]));
 
+    // Keep an unrelated checkout registered throughout both contention attempts.
+    let background = pool.acquire().unwrap();
+    let owners = [tk.ConnectionID(), tk2.ConnectionID()];
+    #[derive(Default)]
+    struct Attempts {
+        sessions: Vec<(u64, bool)>,
+        active: HashMap<u64, usize>,
+    }
+    let attempts = Arc::new(Mutex::new(Attempts::default()));
+    let _checkout = enable_value_call(
+        "github.com/pingcap/tidb/pkg/session/afterGetAdvisoryLockSession",
+        {
+            let attempts = attempts.clone();
+            let manager = manager.clone();
+            move |value| {
+                let (owner, internal) = value.split_once(',').unwrap();
+                let internal = internal.parse::<u64>().unwrap();
+                // Connection IDs are scoped to a store.
+                if !owners.contains(&owner.parse().unwrap())
+                    || !manager.ContainsInternalSession(internal)
+                {
+                    return;
+                }
+                let mut attempts = attempts.lock().unwrap();
+                let index = attempts.sessions.len();
+                attempts.sessions.push((internal, false));
+                assert!(attempts.active.insert(internal, index).is_none());
+            }
+        },
+    );
+    let _returned = enable_value_call(
+        "github.com/pingcap/tidb/pkg/testkit/afterDeleteInternalSession",
+        {
+            let attempts = attempts.clone();
+            move |value| {
+                let mut attempts = attempts.lock().unwrap();
+                if let Some(index) = attempts.active.remove(&value.parse::<u64>().unwrap()) {
+                    attempts.sessions[index].1 = true;
+                }
+            }
+        },
+    );
+    let check_sessions = |expected: &[bool]| {
+        let attempts = attempts.lock().unwrap();
+        assert!(manager.ContainsInternalSession(background.session_id()));
+        assert_eq!(attempts.sessions.len(), expected.len());
+        for (i, (&(id, returned), &want)) in attempts.sessions.iter().zip(expected).enumerate() {
+            assert_eq!(returned, want, "advisory lock attempt {}", i + 1);
+            if !want {
+                assert!(manager.ContainsInternalSession(id));
+            }
+        }
+    };
     tk2.MustQuery("SELECT GET_LOCK('mygloballock',1)", Vec::new())
         .Check(Rows(&["1"]));
-    for timeout in [1, 0] {
+    check_sessions(&[false]);
+    for (timeout, expected) in [(1, &[false, true][..]), (0, &[false, true, true][..])] {
         tk.MustQuery(
             &format!("SELECT GET_LOCK('mygloballock',{timeout})"),
             Vec::new(),
         )
         .Check(Rows(&["0"]));
+        check_sessions(expected);
         tk.MustQuery("SELECT RELEASE_LOCK('mygloballock')", Vec::new())
             .Check(Rows(&["0"]));
     }
     tk2.MustQuery("SELECT RELEASE_LOCK('mygloballock')", Vec::new())
         .Check(Rows(&["1"]));
+    check_sessions(&[true, true, true]);
     tk2.MustQuery("SELECT RELEASE_ALL_LOCKS()", Vec::new())
         .Check(Rows(&["0"]));
     tk.MustQuery("SELECT RELEASE_ALL_LOCKS()", Vec::new())

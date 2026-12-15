@@ -124,3 +124,29 @@ fn server_attributes_status_and_old_ddl_jobs_match_go_contracts() {
     assert_eq!(jobs, HashSet::from([12]));
     assert!(manager.GetStatusVars().is_empty());
 }
+
+#[test]
+fn test_delete_internal_session_commit_7981253() {
+    let manager = MockSessionManager::default();
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _guard = astersql_testkit_testfailpoint::enable_value_call(
+        "github.com/pingcap/tidb/pkg/testkit/afterDeleteInternalSession",
+        {
+            let manager = manager.clone();
+            let observed = observed.clone();
+            move |value| {
+                let id = value.parse::<u64>().unwrap();
+                if id == 7981253 {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(manager.ContainsInternalSession(id));
+                }
+            }
+        },
+    );
+    manager.StoreInternalSession(7981253, None);
+    manager.DeleteInternalSession(7981253);
+    manager.DeleteInternalSession(7981253);
+    assert_eq!(*observed.lock().unwrap(), [false, false]);
+}

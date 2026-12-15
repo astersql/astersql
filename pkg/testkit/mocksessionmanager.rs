@@ -252,6 +252,10 @@ impl MockSessionManager {
             .expect("session manager poisoned")
             .internal_sessions
             .remove(&id);
+        astersql_testkit_testfailpoint::inject_value(
+            "github.com/pingcap/tidb/pkg/testkit/afterDeleteInternalSession",
+            &id.to_string(),
+        );
     }
 
     /// Go returns map iteration order; callers must not rely on sorting.

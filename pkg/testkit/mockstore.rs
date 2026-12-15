@@ -39,6 +39,7 @@ use astersql_meta_metadef::{
     CreateGlobalPrivTable, CreateStatsBucketsTable, CreateStatsHistogramsTable,
     CreateStatsMetaTable, CreateTablesPrivTable, CreateUserTable,
 };
+use astersql_session::runtime::system_session::{SystemSessionCallbacks, SystemSessionPool};
 use astersql_session::runtime::{
     CONCRETE_NULL_VALUE, ConcretePreparedArgument, ConcreteSession, CreateAnalyzeSession,
     CreateUnbootstrappedAnalyzeSessionForTest, RegisterRuntimeTopology, RuntimeReplicaReadRequest,
@@ -541,6 +542,7 @@ struct AnalyzeStoreState {
 ///
 /// 在同一 `Domain` 与存储上产出相互独立的 SQL 会话。
 pub struct AnalyzeStatsStore {
+    advisory_pool: std::sync::OnceLock<Arc<SystemSessionPool>>,
     domain: Arc<Domain>,
     runtime_topology: Vec<(u64, String)>,
     active_sessions: Arc<AtomicUsize>,
@@ -720,15 +722,6 @@ impl AnalyzeSessionDatabase {
         })
     }
 
-    /// 在既有 Domain 上创建非受限会话。
-    fn from_domain(
-        domain: Arc<Domain>,
-        active_sessions: Arc<AtomicUsize>,
-        connection_id: u64,
-    ) -> Self {
-        Self::from_domain_with_scope(domain, active_sessions, connection_id, false)
-    }
-
     /// `restricted` mirrors Go's system session pool: sessions handed to
     /// internal workers run with `SessionVars.InRestrictedSQL` set.
     ///
@@ -738,9 +731,13 @@ impl AnalyzeSessionDatabase {
         active_sessions: Arc<AtomicUsize>,
         connection_id: u64,
         restricted: bool,
+        advisory_pool: Option<Arc<SystemSessionPool>>,
     ) -> Self {
         Self::spawn(active_sessions, connection_id, move || {
             let session = ConcreteSession::new(Arc::clone(&domain));
+            if let Some(pool) = advisory_pool {
+                session.set_advisory_session_pool(pool);
+            }
             session.SetInRestrictedSQL(restricted);
             Ok((domain, session))
         })
@@ -1926,6 +1923,7 @@ impl AnalyzeStatsStore {
             domain,
             runtime_topology,
             active_sessions,
+            advisory_pool: Default::default(),
             next_connection_id: AtomicU64::new(1),
             state: Mutex::new(AnalyzeStoreState {
                 closed: false,
@@ -1956,9 +1954,32 @@ impl AnalyzeStatsStore {
             Arc::new(AtomicUsize::new(0)),
             0,
             true,
+            None,
         ));
         state.auto_analyze_session = Some(Arc::clone(&session));
         Ok(session)
+    }
+
+    /// Register internal checkouts for user sessions opened after this call.
+    pub fn advisory_session_pool(
+        &self,
+        manager: &crate::mocksessionmanager::MockSessionManager,
+    ) -> Arc<SystemSessionPool> {
+        let borrowed = manager.clone();
+        let returned = manager.clone();
+        let destroyed = manager.clone();
+        let pool = SystemSessionPool::new_with_callbacks(
+            self.domain.clone(),
+            SystemSessionCallbacks {
+                borrowed: Arc::new(move |session| {
+                    borrowed.StoreInternalSession(session.session_id(), None)
+                }),
+                returned: Arc::new(move |id| returned.DeleteInternalSession(id)),
+                destroyed: Arc::new(move |id| destroyed.DeleteInternalSession(id)),
+            },
+        );
+        assert!(self.advisory_pool.set(pool.clone()).is_ok());
+        pool
     }
 
     /// 打开新用户会话并登记弱引用。
@@ -1973,10 +1994,12 @@ impl AnalyzeStatsStore {
         // 清理已释放的弱引用后再登记新会话。
         state.sessions.retain(|session| session.strong_count() > 0);
         let connection_id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
-        let session = Arc::new(AnalyzeSessionDatabase::from_domain(
+        let session = Arc::new(AnalyzeSessionDatabase::from_domain_with_scope(
             Arc::clone(&self.domain),
             Arc::clone(&self.active_sessions),
             connection_id,
+            false,
+            self.advisory_pool.get().cloned(),
         ));
         let weak = Arc::downgrade(&session);
         state.latest_session = Some(weak.clone());
