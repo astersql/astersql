@@ -112,6 +112,69 @@ pub(crate) struct MetadataCatalog {
     tables: BTreeMap<(String, String), TableInfo>,
 }
 
+/// Check the proposed index set both before staging a replacement and under
+/// the catalog writer lock. Concurrent drops can see the same old indexes.
+pub fn check_mview_minmax_indexes<T: std::ops::Deref<Target = TableInfo>>(
+    table: &TableInfo,
+    index: &str,
+    operation: &str,
+    by_id: impl Fn(i64) -> Option<T>,
+) -> Result<(), kv::errors::SharedError> {
+    let Some(base) = table
+        .MaterializedViewBase
+        .as_ref()
+        .filter(|b| !b.MViewIDs.is_empty())
+    else {
+        return Ok(());
+    };
+    if by_id(base.MLogID).is_none_or(|t| t.MaterializedViewLog.is_none()) {
+        return Err(kv::errors::New(format!(
+            "[ddl:8200]{operation} on base table with invalid materialized view log metadata"
+        )));
+    }
+    for &id in &base.MViewIDs {
+        let invalid = || {
+            kv::errors::New(format!(
+                "[ddl:8200]{operation} on base table with invalid dependent materialized view metadata"
+            ))
+        };
+        let view = by_id(id).ok_or_else(invalid)?;
+        let info = view.MaterializedView.as_ref().ok_or_else(invalid)?;
+        let select = astersql_parser::New()
+            .ParseOneStmt(&info.SQLContent, "", "")
+            .map_err(|_| invalid())?
+            .into_any()
+            .downcast::<ast::SelectStmt>()
+            .map_err(|_| invalid())?;
+        let minmax = select.Fields.Fields.iter().any(|field| {
+            matches!(
+                field.Expr.as_ref().map(|e| &e.Kind),
+                Some(ast::ExprKind::AggregateFunction { Name, .. })
+                    if Name.eq_ignore_ascii_case("min") || Name.eq_ignore_ascii_case("max")
+            )
+        });
+        if !minmax {
+            continue;
+        }
+        let keys = select
+            .GroupBy
+            .iter()
+            .map(|item| match &item.Expr.Kind {
+                ast::ExprKind::Column(c) => Ok(c.Name.L.as_str()),
+                _ => Err(invalid()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !astersql_util_mviewutil::HasIndexWithPrefixCoveringColumns(Some(table), &keys, "", true)
+        {
+            return Err(kv::errors::New(format!(
+                "[ddl:8200]Unsupported DDL operation: {operation} on base table index {index} required by materialized view {} for MIN/MAX fast refresh",
+                view.Name.O
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 /// 一次 DDL 元数据变更的结果摘要，供上层刷新缓存 / 统计。
 pub struct DdlMetadataChange {
@@ -1738,6 +1801,11 @@ impl DdlMetadataService {
             }
             new.Indices
                 .retain(|index| !removed_index_ids.contains(&index.ID));
+            if let Some(index) = indexes.first() {
+                check_mview_minmax_indexes(&new, index, "DROP INDEX", |id| {
+                    catalog.tables.values().find(|t| t.ID == id)
+                })?;
+            }
             for index in &mut new.Indices {
                 for column in &mut index.Columns {
                     column.Offset = new
@@ -2137,6 +2205,11 @@ impl DdlMetadataService {
                 {
                     index.Invisible = invisible;
                 }
+            }
+            if invisible {
+                check_mview_minmax_indexes(&new, &index_name, "ALTER INDEX INVISIBLE", |id| {
+                    catalog.tables.values().find(|t| t.ID == id)
+                })?;
             }
             catalog.tables.insert(key, new.clone());
             Ok(DdlMetadataChange {

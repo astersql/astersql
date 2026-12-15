@@ -1664,6 +1664,29 @@ impl ConcreteSession {
                     "unknown database {new_database}"
                 )));
             }
+            if let Ok(table) = self
+                .domain
+                .table_by_name(&old_database, &pair.OldTable.Name.L)
+            {
+                let kind = if table.MaterializedViewLog.is_some() {
+                    Some("materialized view log table")
+                } else if table.MaterializedView.is_some() {
+                    Some("materialized view table")
+                } else if table
+                    .MaterializedViewBase
+                    .as_ref()
+                    .is_some_and(|b| !b.MViewIDs.is_empty())
+                {
+                    Some("base table with materialized view dependencies")
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    return Err(SessionError::new(format!(
+                        "[ddl:8200]Unsupported DDL operation: RENAME TABLE on {kind}"
+                    )));
+                }
+            }
             renames.push((
                 old_database,
                 if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
@@ -2894,6 +2917,7 @@ impl ConcreteSession {
             ));
         }
         let mut handled_additive_spec = false;
+        let mut replaced_mview_index = None;
         for spec in &statement.Specs {
             let removed_names = spec
                 .PartitionNames
@@ -3255,6 +3279,15 @@ impl ConcreteSession {
                     return Ok(());
                 }
                 ast::AlterTableType::AddColumns => {
+                    if self
+                        .domain
+                        .table_by_name(database, &statement.Table.Name.L)
+                        .is_ok_and(|t| t.MaterializedViewLog.is_some())
+                    {
+                        return Err(SessionError::new(
+                            "[ddl:8200]Unsupported DDL operation: ALTER TABLE on materialized view log table",
+                        ));
+                    }
                     let (_, info) = self
                         .domain
                         .stats_table(database, &statement.Table.Name.L)
@@ -4610,6 +4643,44 @@ impl ConcreteSession {
                         InvertedInfo: inverted_info,
                         ..astersql_meta_model::IndexInfo::default()
                     };
+                    // ADD INDEX publishes before the deferred DROP. Validate the final
+                    // set first, so an invalid replacement leaves both names untouched.
+                    if table
+                        .MaterializedViewBase
+                        .as_ref()
+                        .is_some_and(|b| !b.MViewIDs.is_empty())
+                        && statement.Specs.len() == 2
+                        && let Some(drop) = statement
+                            .Specs
+                            .iter()
+                            .find(|s| s.Tp == ast::AlterTableType::DropIndex)
+                    {
+                        let name = if drop.IndexName.L.is_empty() {
+                            drop.Name.to_lowercase()
+                        } else {
+                            drop.IndexName.L.clone()
+                        };
+                        let mut proposed = table.clone();
+                        proposed.Indices.retain(|i| i.Name.L != name);
+                        let found = proposed.Indices.len() < table.Indices.len();
+                        if !found && !drop.IfExists {
+                            return Err(SessionError::new(
+                                "unknown index in ALTER TABLE DROP INDEX",
+                            ));
+                        }
+                        proposed.Indices.push(prepared_index.clone());
+                        let schema = self.domain.info_schema();
+                        astersql_domain::canonical_domain::check_mview_minmax_indexes(
+                            &proposed,
+                            &name,
+                            "DROP INDEX",
+                            |id| schema.TableByID(id)?.ModelMeta().ok(),
+                        )
+                        .map_err(|e| session_error("ALTER TABLE", e))?;
+                        if found {
+                            replaced_mview_index = Some(name);
+                        }
+                    }
                     if persistent_nextgen_index
                         && !prepared_index.IsColumnarIndex()
                         && !prepared_index.Unique
@@ -4776,6 +4847,17 @@ impl ConcreteSession {
                 }
                 _ => {}
             }
+        }
+        if let Some(index) = replaced_mview_index {
+            return self
+                .domain
+                .ddl_drop_table_items(
+                    database,
+                    &statement.Table.Name.L,
+                    &BTreeSet::new(),
+                    &BTreeSet::from([index]),
+                )
+                .map_err(|e| session_error("ALTER TABLE", e));
         }
         if handled_additive_spec {
             return Ok(());

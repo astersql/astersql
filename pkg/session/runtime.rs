@@ -92,6 +92,8 @@ pub mod mview_refresh;
 #[cfg(test)]
 mod mview_refresh_test;
 mod mview_source;
+#[cfg(test)]
+mod mview_sql_ddl_test;
 pub use import_file::{ImportFileSubtask, ImportFileTask};
 mod canonical_table_reader;
 mod index_advisor;

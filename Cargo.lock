@@ -2696,6 +2696,7 @@ dependencies = [
  "astersql-util-memory",
  "astersql-util-memoryusagealarm",
  "astersql-util-mock",
+ "astersql-util-mviewutil",
  "astersql-util-printer",
  "astersql-util-replayer",
  "astersql-util-servermemorylimit",

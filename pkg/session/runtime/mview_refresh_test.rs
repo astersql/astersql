@@ -4221,3 +4221,194 @@ fn materialized_view_alias_and_count_column_results() {
         );
     }
 }
+
+fn minmax_index_fixture(predicate: &str) -> (Fixture, ConcreteSession) {
+    let (f, session) = fixture_definition(
+        "CREATE TABLE src_runtime (id int not null,g int not null,v int not null,index idx_ab(id,g),index idx_ba(g,id))",
+        "(1,2,10)",
+        "CREATE TABLE mv_runtime (id int not null,g int not null,minc int,cnt bigint not null)",
+        &format!("SELECT id,g,MIN(v),COUNT(1) FROM test.src_runtime {predicate} GROUP BY id,g"),
+    );
+    EnableMockDDLForTest(&f.domain).unwrap();
+    (f, session)
+}
+
+fn assert_minmax_dependency(error: &str) {
+    assert!(
+        error.contains("required by materialized view mv_runtime"),
+        "{error}"
+    );
+    assert!(error.contains("MIN/MAX fast refresh"), "{error}");
+}
+
+#[test]
+fn mview_ddl_last_minmax_index() {
+    for (first, last) in [
+        (
+            "DROP INDEX idx_ab ON src_runtime",
+            "ALTER TABLE src_runtime DROP INDEX idx_ba",
+        ),
+        (
+            "ALTER TABLE src_runtime ALTER INDEX idx_ab INVISIBLE",
+            "ALTER TABLE src_runtime ALTER INDEX idx_ba INVISIBLE",
+        ),
+    ] {
+        let (_f, session) = minmax_index_fixture("WHERE v > 0");
+        query(&session, first);
+        assert_minmax_dependency(&session.execute(last).err().expect(last).to_string());
+    }
+}
+
+#[test]
+fn mview_ddl_concurrent_minmax_index_drop() {
+    let (f, session) = minmax_index_fixture("");
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let threads = ["idx_ab", "idx_ba"].map(|index| {
+            let domain = f.domain.clone();
+            let start = &barrier;
+            scope.spawn(move || {
+                let worker = ConcreteSession::new(domain);
+                start.wait();
+                worker
+                    .execute(&format!("DROP INDEX {index} ON test.src_runtime"))
+                    .err()
+                    .map(|e| e.to_string())
+            })
+        });
+        threads.map(|t| t.join().unwrap())
+    });
+    let errors = results.into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_minmax_dependency(&errors[0]);
+    query(&session, "INSERT INTO src_runtime VALUES (1,2,5)");
+    query(&session, "REFRESH MATERIALIZED VIEW mv_runtime FAST");
+    assert_eq!(
+        query(&session, "SELECT id,g,minc,cnt FROM mv_runtime"),
+        vec![vec!["1", "2", "5", "2"]]
+    );
+}
+
+#[test]
+fn mview_ddl_related_tables_reject_rename_and_log_alter() {
+    let (f, session) = fixture();
+    EnableMockDDLForTest(&f.domain).unwrap();
+    for (sql, part) in [
+        (
+            "RENAME TABLE `$mlog$src_runtime` TO `$mlog$t2`",
+            "RENAME TABLE on materialized view log table",
+        ),
+        (
+            "RENAME TABLE src_runtime TO t2",
+            "RENAME TABLE on base table with materialized view dependencies",
+        ),
+        (
+            "RENAME TABLE mv_runtime TO mv2",
+            "RENAME TABLE on materialized view table",
+        ),
+        (
+            "ALTER TABLE `$mlog$src_runtime` ADD COLUMN c int",
+            "ALTER TABLE on materialized view log table",
+        ),
+    ] {
+        let error = session.execute(sql).err().expect(sql).to_string();
+        assert!(error.contains(part), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn mview_ddl_nonclustered_primary_minmax_index() {
+    let (f, session) = fixture_definition(
+        "CREATE TABLE src_runtime (id int not null primary key nonclustered,g int not null,v int not null)",
+        "(1,2,10)",
+        "CREATE TABLE mv_runtime (id int not null,minc int,cnt bigint not null)",
+        "SELECT id,MIN(v),COUNT(1) FROM test.src_runtime GROUP BY id",
+    );
+    EnableMockDDLForTest(&f.domain).unwrap();
+    let err = session
+        .execute("ALTER TABLE src_runtime DROP PRIMARY KEY")
+        .err()
+        .expect("required primary key");
+    assert_minmax_dependency(&err.to_string());
+}
+
+#[test]
+fn mview_ddl_replace_minmax_index() {
+    let (f, session) = fixture_definition(
+        "CREATE TABLE src_runtime (id int not null,g int not null,v int not null,index idx_ab(id,g))",
+        "(1,2,10)",
+        "CREATE TABLE mv_runtime (id int not null,g int not null,minc int,cnt bigint not null)",
+        "SELECT id,g,MIN(v),COUNT(1) FROM test.src_runtime GROUP BY id,g",
+    );
+    EnableMockDDLForTest(&f.domain).unwrap();
+    query(
+        &session,
+        "ALTER TABLE src_runtime DROP INDEX idx_ab, ADD INDEX idx_ba(g,id)",
+    );
+    let indexes = || {
+        f.domain
+            .table_by_name("test", "src_runtime")
+            .unwrap()
+            .Indices
+            .iter()
+            .map(|i| i.Name.L.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(indexes(), ["idx_ba"]);
+    query(&session, "INSERT INTO src_runtime VALUES (1,2,5)");
+    query(&session, "REFRESH MATERIALIZED VIEW mv_runtime FAST");
+    assert_eq!(
+        query(&session, "SELECT id,g,minc,cnt FROM mv_runtime"),
+        vec![vec!["1", "2", "5", "2"]]
+    );
+    let err = session
+        .execute("ALTER TABLE src_runtime DROP INDEX idx_ba, ADD INDEX idx_c(v)")
+        .err()
+        .expect("invalid index replacement");
+    assert_minmax_dependency(&err.to_string());
+    assert_eq!(indexes(), ["idx_ba"]);
+}
+
+#[test]
+fn mview_ddl_planner_requires_visible_leading_keys_and_count_star() {
+    use astersql_planner_core::{
+        BuildRefreshMaterializedViewImplement, MViewBuildOptions, RefreshImplementMode,
+    };
+    for (index, projection, expected) in [
+        (
+            "index idx_cab(v,id,g)",
+            "MIN(v),COUNT(1)",
+            "requires base table index whose leading columns cover all GROUP BY columns",
+        ),
+        (
+            "index idx_ab(id,g) invisible",
+            "MIN(v),COUNT(1)",
+            "requires base table index whose leading columns cover all GROUP BY columns",
+        ),
+        (
+            "index idx_ab(id,g)",
+            "SUM(v),COUNT(v)",
+            "requires COUNT(*) in SELECT list",
+        ),
+    ] {
+        let (f, session) = fixture_definition(
+            &format!(
+                "CREATE TABLE src_runtime(id int not null,g int not null,v int not null,{index})"
+            ),
+            "(1,2,10)",
+            "CREATE TABLE mv_runtime(id int not null,g int not null,agg int,cnt bigint not null)",
+            &format!("SELECT id,g,{projection} FROM test.src_runtime GROUP BY id,g"),
+        );
+        let table = f.domain.table_by_name("test", "mv_runtime").unwrap();
+        let (definition, _, _) = super::mview_source::definition(&session, "test", &table).unwrap();
+        let error = BuildRefreshMaterializedViewImplement(
+            RefreshImplementMode::Fast,
+            &definition,
+            MViewBuildOptions::default(),
+            19,
+        )
+        .err()
+        .expect(index);
+        assert!(error.contains(expected), "{index}: {error}");
+    }
+}

@@ -949,3 +949,69 @@ fn materialized_refresh_and_purge_schedule_use_utc_and_pipes_as_concat() {
     info.PurgeNext = sql.into();
     assert_eq!(Task::Purge.resolve_next(&log).unwrap(), Some(expected));
 }
+
+#[test]
+fn mview_ddl_persisted_schedule_resolves_with_saved_mode() {
+    use astersql_meta_model::group_3::{
+        ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE, ACTION_ALTER_MATERIALIZED_VIEW_REFRESH,
+    };
+    let (fixture, session) = create_fixture();
+    crate::runtime::EnableMockDDLForTest(&fixture.domain).unwrap();
+    query(&session, "set time_zone='+08:00'");
+    query(&session, "set sql_mode='PIPES_AS_CONCAT'");
+    let mode =
+        astersql_parser_mysql::r#const::GetSQLMode(&session.state.borrow().sql_mode).unwrap();
+    let sql = "cast(date_add('2030-01-01', interval (1 || 2) day) as datetime)";
+    session
+        .submit_normal_action(
+            "test",
+            "mv_runtime",
+            ACTION_ALTER_MATERIALIZED_VIEW_REFRESH,
+            serde_json::json!({
+                "refresh_method":"FAST","refresh_start_with":"CURRENT_DATE()","refresh_next":sql,
+                "refresh_schedule_sql_mode":mode.0,"update_refresh_schedule":true
+            }),
+        )
+        .unwrap();
+    session
+        .submit_normal_action(
+            "test",
+            "$mlog$src_runtime",
+            ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE,
+            serde_json::json!({
+                "purge_method":"SCHEDULE","purge_start_with":"CURRENT_DATE()","purge_next":sql,
+                "purge_schedule_sql_mode":mode.0,"update_purge_schedule":true
+            }),
+        )
+        .unwrap();
+    query(&session, "set sql_mode=''");
+    let expected = "2030-01-13T00:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        .timestamp();
+    for (name, task) in [
+        ("mv_runtime", Task::Refresh),
+        ("$mlog$src_runtime", Task::Purge),
+    ] {
+        let id = fixture.domain.table_by_name("test", name).unwrap().ID;
+        let table = fixture.reader().get_table(fixture.db, id).unwrap().unwrap();
+        let (start, next, saved) = match task {
+            Task::Refresh => {
+                let v = table.MaterializedView.as_ref().unwrap();
+                (
+                    &v.RefreshStartWith,
+                    &v.RefreshNext,
+                    v.RefreshScheduleSQLMode,
+                )
+            }
+            Task::Purge => {
+                let l = table.MaterializedViewLog.as_ref().unwrap();
+                (&l.PurgeStartWith, &l.PurgeNext, l.PurgeScheduleSQLMode)
+            }
+        };
+        assert_eq!(start, "CURRENT_DATE()");
+        assert_eq!(next, sql);
+        assert_eq!(saved, mode);
+        assert_eq!(task.resolve_next(&table).unwrap(), Some(expected));
+    }
+}
