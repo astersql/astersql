@@ -423,6 +423,7 @@ impl stats_util::RestrictedSqlExecutor for QueryExecutor {
     }
 }
 struct TestHandle {
+    panic_on_lookup: std::sync::atomic::AtomicBool,
     lease_ms: AtomicU64,
     session: Arc<TestSession>,
     loaded: Mutex<Vec<i64>>,
@@ -433,6 +434,7 @@ struct TestHandle {
 impl TestHandle {
     fn new(rows: Vec<Row>) -> Self {
         Self {
+            panic_on_lookup: Default::default(),
             lease_ms: AtomicU64::new(0),
             session: Arc::new(TestSession {
                 state: Arc::new(Mutex::new(QueryState {
@@ -461,6 +463,9 @@ impl crate::StatsCacheHandle for TestHandle {
         _: &dyn stats_types::InfoSchema,
         id: i64,
     ) -> stats_types::Result<Option<Arc<model::TableInfo>>> {
+        if self.panic_on_lookup.swap(false, Ordering::SeqCst) {
+            panic!("mock panic in TableInfoByID");
+        }
         Ok((!self.missing.lock().unwrap().contains(&id)).then(|| {
             Arc::new(model::TableInfo {
                 ID: id,
@@ -852,4 +857,28 @@ fn constructor_accepts_existing_dynamic_stats_handle_contract() {
         Arc<dyn stats_types::StatsHandle>,
     ) -> Result<crate::StatsCacheImpl, crate::CacheError> =
         NewStatsCacheImpl::<dyn stats_types::StatsHandle>;
+}
+
+#[test]
+fn test_update_commit_12d84a9() {
+    let handle = Arc::new(TestHandle::new(vec![meta(2, 8, Some(5))]));
+    handle.panic_on_lookup.store(true, Ordering::SeqCst);
+    let cache = refresh_cache(handle.clone(), false);
+    let schema = infoschema::infoSchema::new(1);
+    let update = || cache.Update(&Default::default(), &schema, &[]);
+    assert!(
+        update()
+            .unwrap_err()
+            .to_string()
+            .contains("panic in StatsCacheImpl.Update")
+    );
+    assert!(handle.loaded.lock().unwrap().is_empty());
+    update().unwrap();
+    assert_eq!(*handle.loaded.lock().unwrap(), vec![2]);
+    let cached = cache.Get(2).unwrap();
+    handle.session.state.lock().unwrap().error =
+        Some(StatsError::Sql("inject timeout error".into()));
+    assert!(update().unwrap_err().0.contains("inject timeout error"));
+    assert!(Arc::ptr_eq(&cached, &cache.Get(2).unwrap()));
+    cache.Close();
 }

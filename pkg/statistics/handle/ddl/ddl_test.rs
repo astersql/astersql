@@ -32,6 +32,7 @@ struct RecordingBackend {
     historical_enabled: bool,
     inserted_tables: Vec<(i64, i64)>,
     inserted_columns: Vec<(i64, Vec<i64>)>,
+    panic_on_drop: bool,
     version_updates: Vec<i64>,
     historical: Vec<(i64, u64)>,
     meta: HashMap<i64, (i64, i64)>,
@@ -90,6 +91,9 @@ impl StatsBackend for RecordingBackend {
     }
 
     fn update_stats_meta_version(&mut self, physical_id: i64) -> Result<u64, crate::Error> {
+        if std::mem::take(&mut self.panic_on_drop) {
+            panic!("missing table info");
+        }
         self.version_updates.push(physical_id);
         self.start_ts += 1;
         Ok(self.start_ts)
@@ -508,4 +512,18 @@ fn TestSystemTableDDLHasNoEvent_is_caller_policy() {
     // 因此调用方不得入队系统表事件。此处验证初始队列为空。
     let mut handler = DdlHandler::new(RecordingBackend::default());
     assert!(handler.next_event().is_none());
+}
+
+#[test]
+fn TestDDLTable_drop_panic_skips_only_one_event() {
+    let mut handler = DdlHandler::new(RecordingBackend {
+        panic_on_drop: true,
+        ..Default::default()
+    });
+    for id in [0, 42] {
+        handler
+            .handle_ddl_event(&SchemaChangeEvent::DropTable(plain_table(id, &[])))
+            .unwrap();
+    }
+    assert_eq!(handler.subscriber().backend().version_updates, vec![42]);
 }

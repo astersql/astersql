@@ -9670,6 +9670,7 @@ dependencies = [
  "astersql-meta-metadef",
  "astersql-meta-model",
  "astersql-statistics-handle-logutil",
+ "astersql-statistics-handle-util",
 ]
 
 [[package]]
@@ -9786,6 +9787,9 @@ dependencies = [
 [[package]]
 name = "astersql-statistics-handle-ddl"
 version = "0.1.0"
+dependencies = [
+ "astersql-statistics-handle-util",
+]
 
 [[package]]
 name = "astersql-statistics-handle-ddl-testutil"
@@ -9930,6 +9934,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "astersql-config",
+ "astersql-statistics-handle-util",
  "astersql-util-logutil",
  "crossbeam-channel",
  "serial_test",
@@ -10140,6 +10145,7 @@ dependencies = [
  "astersql-util",
  "astersql-util-chunk",
  "astersql-util-intest",
+ "astersql-util-logutil",
  "astersql-util-sqlexec",
  "astersql-util-sqlexec-mock",
 ]

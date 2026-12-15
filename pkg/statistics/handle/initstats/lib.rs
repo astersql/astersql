@@ -29,3 +29,6 @@ pub use load_stats_page::*;
 #[path = "migration_aster_unit_test.rs"]
 /// 迁移相关单元测试。
 mod migration_aster_unit_test;
+
+#[cfg(test)]
+mod load_stats_page_test;

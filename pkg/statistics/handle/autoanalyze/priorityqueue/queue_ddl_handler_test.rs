@@ -1642,3 +1642,36 @@ fn destructive_ddl_actions_remove_every_obsolete_physical_job() {
         );
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestDropTable() {
+    struct PanicSource;
+    impl QueueSource for PanicSource {
+        fn build_analysis_jobs(&self) -> Result<Vec<Box<dyn crate::AnalysisJob>>, String> {
+            Ok(Vec::new())
+        }
+        fn recreate_job(&self, _: i64) -> Result<Option<Box<dyn crate::AnalysisJob>>, String> {
+            panic!("missing table info")
+        }
+    }
+    let queue = NewAnalysisPriorityQueue(Arc::new(PanicSource));
+    queue.RebuildWithoutLock(vec![job(42)]).unwrap();
+    for (action, table_id) in [
+        (SchemaChangeAction::DropTable, 0),
+        (SchemaChangeAction::AddIndex, 7),
+        (SchemaChangeAction::DropTable, 42),
+    ] {
+        queue
+            .HandleDDLEvent(
+                true,
+                &SchemaChangeEvent {
+                    action: Some(action),
+                    table_id,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    assert!(queue.Snapshot().unwrap().0.is_empty());
+}

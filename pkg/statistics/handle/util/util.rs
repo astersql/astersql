@@ -540,7 +540,24 @@ pub fn update_sctx_vars_for_stats(
     })
 }
 
-/// 从会话池取上下文、刷新变量后执行回调；与 Go `util.Recover` 一样吞掉普通 panic。
+/// Record one recovered stats panic. Callers decide whether to skip or retry.
+pub fn recover_stats_panic<T>(operation: &str, f: impl FnOnce() -> T) -> Option<T> {
+    use astersql_metrics::metrics::{LabelStats, PanicCounter};
+    catch_unwind(AssertUnwindSafe(f))
+        .map_err(|payload| {
+            PanicCounter.with_label_values(&[LabelStats]).inc();
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            astersql_util_logutil::log::background_logger()
+                .warn(format!("panic in {operation}: {message}"));
+        })
+        .ok()
+}
+
+/// 从会话池取上下文、刷新变量后执行回调，panic 时返回错误。
 pub fn call_with_sctx<F>(
     pool: &dyn SessionPool,
     callback: F,
@@ -562,10 +579,8 @@ where
             callback(context)
         }
     };
-    match catch_unwind(AssertUnwindSafe(|| pool.with_session(&mut run))) {
-        Ok(result) => result,
-        Err(_) => Ok(()),
-    }
+    recover_stats_panic("CallWithSCtx", || pool.with_session(&mut run))
+        .ok_or_else(|| StatsError::Sql("panic in CallWithSCtx".into()))?
 }
 
 /// 经 `call_with_sctx` 读取当前分区剪枝模式。
@@ -606,7 +621,13 @@ where
     F: FnOnce(&dyn SessionContext) -> Result<(), StatsError>,
 {
     exec_rows(context, "BEGIN PESSIMISTIC", &[])?;
-    finish_transaction(context, callback(context))
+    match catch_unwind(AssertUnwindSafe(|| callback(context))) {
+        Ok(result) => finish_transaction(context, result),
+        Err(payload) => {
+            let _ = finish_transaction(context, Err(StatsError::Sql("panic in WrapTxn".into())));
+            std::panic::resume_unwind(payload)
+        }
+    }
 }
 
 /// 取当前事务 start_ts。

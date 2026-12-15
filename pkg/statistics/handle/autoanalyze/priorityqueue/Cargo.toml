@@ -9,6 +9,7 @@ path = "lib.rs"
 doctest = false
 
 [dependencies]
+stats-util = { package = "astersql-statistics-handle-util", path = "../../util" }
 astersql-meta-metadef = { path = "../../../../meta/metadef" }
 astersql-meta-model = { path = "../../../../meta/model" }
 astersql-statistics-handle-logutil = { path = "../../logutil" }

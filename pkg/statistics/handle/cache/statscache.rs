@@ -248,6 +248,18 @@ impl StatsCacheImpl {
         schema: &dyn stats_types::InfoSchema,
         ids: &[i64],
     ) -> stats_types::Result<()> {
+        stats_util::recover_stats_panic("StatsCacheImpl.Update", || {
+            self.update_inner(ctx, schema, ids)
+        })
+        .ok_or_else(|| stats_types::Error("panic in StatsCacheImpl.Update".into()))?
+    }
+
+    fn update_inner(
+        &self,
+        ctx: &stats_types::ExecutionContext,
+        schema: &dyn stats_types::InfoSchema,
+        ids: &[i64],
+    ) -> stats_types::Result<()> {
         let _timer = LoadTimer(std::time::Instant::now());
         let handle = self
             .handle

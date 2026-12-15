@@ -177,11 +177,41 @@ impl GlobalVariableAccessor for FakeGlobalVars {
     }
 }
 
-/// Minimal `SessionContext`: only `session_variables`, `set_system_variable`,
-/// and `location` are exercised by `update_sctx_vars_for_stats`, which is the
-/// only thing `call_with_sctx` invokes before running the caller's callback in
-/// these tests. Any other trait method is unreachable from this suite.
+#[derive(Default)]
+struct TestTransaction {
+    pending: Mutex<Option<usize>>,
+    committed: AtomicUsize,
+    rolled_back: AtomicUsize,
+}
+
+impl RestrictedSqlExecutor for TestTransaction {
+    fn exec_restricted_sql(
+        &self,
+        _: &ExecutionContext,
+        _: &[ExecOption],
+        sql: &str,
+        _: &[SqlValue],
+    ) -> Result<(Vec<Row>, Vec<ResultField>), StatsError> {
+        let mut pending = self.pending.lock().unwrap();
+        match sql {
+            "BEGIN PESSIMISTIC" => *pending = Some(0),
+            "insert into test.t values (1)" => *pending.as_mut().unwrap() += 1,
+            "COMMIT" => {
+                self.committed
+                    .fetch_add(pending.take().unwrap(), Ordering::SeqCst);
+            }
+            "rollback" => {
+                self.rolled_back
+                    .fetch_add(pending.take().unwrap(), Ordering::SeqCst);
+            }
+            _ => panic!("unexpected SQL {sql}"),
+        }
+        Ok(Default::default())
+    }
+}
+
 struct FakeSessionContext {
+    txn: Arc<TestTransaction>,
     variables: Arc<SessionVariables>,
     location: Mutex<String>,
     system_variables: Mutex<HashMap<String, String>>,
@@ -190,6 +220,7 @@ struct FakeSessionContext {
 impl FakeSessionContext {
     fn new(global_vars: Arc<FakeGlobalVars>) -> Self {
         Self {
+            txn: Default::default(),
             variables: Arc::new(SessionVariables::new(global_vars)),
             location: Mutex::new(String::new()),
             system_variables: Mutex::new(HashMap::new()),
@@ -211,7 +242,7 @@ impl SessionContext for FakeSessionContext {
     }
 
     fn restricted_sql_executor(&self) -> Arc<dyn RestrictedSqlExecutor> {
-        unreachable!("this suite never executes restricted SQL through CallWithSCtx")
+        self.txn.clone()
     }
 
     fn set_system_variable(&self, name: &str, value: &str) -> Result<(), StatsError> {
@@ -248,9 +279,14 @@ impl SessionPool for FakeSessionPool {
         &self,
         callback: &mut dyn FnMut(&dyn SessionContext) -> Result<(), StatsError>,
     ) -> Result<(), StatsError> {
-        let result = callback(&self.context);
-        self.released.store(true, Ordering::Release);
-        result
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _release = Release(&self.released);
+        callback(&self.context)
     }
 }
 
@@ -290,7 +326,7 @@ fn test_call_sctx_failed() {
 }
 
 #[test]
-/// Go 的 CallWithSCtx 会通过 util.Recover 吞掉普通 panic，并返回 nil。
+/// 普通 panic 和事务 panic 都必须返回错误。
 fn test_call_with_sctx_recovers_panic() {
     let global_vars = Arc::new(FakeGlobalVars {
         values: Mutex::new(default_global_vars("UTC")),
@@ -306,7 +342,31 @@ fn test_call_with_sctx_recovers_panic() {
         &[],
     );
 
-    assert_eq!(Ok(()), result);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("panic in CallWithSCtx")
+    );
+    assert!(pool.released.swap(false, Ordering::AcqRel));
+    let result = call_with_sctx(
+        &pool,
+        |ctx| {
+            exec_rows(ctx, "insert into test.t values (1)", &[])?;
+            panic!("simulated panic")
+        },
+        &[FLAG_WRAP_TXN],
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("panic in CallWithSCtx")
+    );
+    assert!(pool.released.load(Ordering::Acquire));
+    assert!(pool.context.txn.pending.lock().unwrap().is_none());
+    assert_eq!(pool.context.txn.rolled_back.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.context.txn.committed.load(Ordering::SeqCst), 0);
 }
 
 // ---------------------------------------------------------------------------

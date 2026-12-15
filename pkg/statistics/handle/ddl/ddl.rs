@@ -61,11 +61,13 @@ impl<B: StatsBackend> DdlHandler<B> {
     ///
     /// 处理单个 DDL 事件：订阅者失败时仅告警并吞掉错误（与 Go best-effort 一致）。
     pub fn handle_ddl_event(&mut self, event: &SchemaChangeEvent) -> Result<(), Error> {
-        if let Err(error) = self.subscriber.handle(event) {
-            self.subscriber
-                .backend_mut()
-                .warn_ignored_event_error(event, &error);
-        }
+        stats_util::recover_stats_panic("ddlHandlerImpl.HandleDDLEvent", || {
+            if let Err(error) = self.subscriber.handle(event) {
+                self.subscriber
+                    .backend_mut()
+                    .warn_ignored_event_error(event, &error);
+            }
+        });
         Ok(())
     }
 

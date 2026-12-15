@@ -417,3 +417,59 @@ fn test_domain_commit_94c5102() {
     assert!(owner.get_mv_service().is_none());
     assert!(peer.get_mv_service().is_none());
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatWorkRecoverFromPanic() {
+    use astersql_metrics::metrics::{LabelDomain, PanicCounter};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let storage = Arc::try_unwrap(
+        astersql_store_mockstore_mockstorage::NewMockStorage(
+            astersql_store_mockstore_mockstorage::KVStore::NewMemoryWithWallClockTSO(),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap_or_else(|_| panic!("mock storage retained"));
+    let domain = Arc::new(crate::Domain::new_mock(
+        storage,
+        Arc::new(crate::KvInfoSchemaLoader::default()),
+    ));
+    domain.set_stats_lease(Duration::from_millis(10)).unwrap();
+    domain.enable_stats_owner();
+    domain.set_stats_updating(true);
+    let counter = PanicCounter.with_label_values(&[LabelDomain]);
+    let before = counter.get();
+    let worker = domain.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let join = std::thread::spawn(move || {
+        let missing = |kind| {
+            tx.send(kind).unwrap();
+            panic!("missing stats handle");
+        };
+        worker.gc_stats_worker(|| missing("gc"), || missing("memory"), || missing("health"));
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ticks = Vec::new();
+    while Instant::now() < deadline && !join.is_finished() {
+        if let Ok(kind) = rx.recv_timeout(Duration::from_millis(10)) {
+            ticks.push(kind);
+        }
+        if ticks.contains(&"gc")
+            && ticks.contains(&"memory")
+            && ticks.iter().filter(|&&k| k == "health").count() >= 5
+            && counter.get() >= before + 4.0
+        {
+            break;
+        }
+    }
+    let updating = domain.stats_updating();
+    domain.close();
+    join.join().unwrap();
+    assert!(updating);
+    assert!(ticks.contains(&"gc") && ticks.contains(&"memory"));
+    assert!(ticks.iter().filter(|&&k| k == "health").count() >= 5);
+    assert!(counter.get() >= before + 4.0);
+    assert!(!domain.stats_updating());
+}

@@ -12,6 +12,7 @@ go-package = "pkg/domain"
 legacy-tasks = ["task-1046", "task-1047", "task-1048", "task-1049", "task-1051", "task-1309"]
 
 [dependencies]
+"astersql-util-memory" = { package = "astersql-util-memory", path = "../util/memory" }
 astersql-util-mviewutil = { path = "../util/mviewutil" }
 "astersql-ddl-notifier" = { package = "astersql-ddl-notifier", path = "../ddl/notifier" }
 astersql-mvservice = { path = "../mvservice" }
@@ -124,7 +125,6 @@ tonic = { version = "0.12", default-features = false }
 "astersql-util-gctuner" = { package = "astersql-util-gctuner", path = "../util/gctuner" }
 "astersql-util-globalconn" = { package = "astersql-util-globalconn", path = "../util/globalconn" }
 "astersql-util-intest" = { package = "astersql-util-intest", path = "../util/intest" }
-"astersql-util-memory" = { package = "astersql-util-memory", path = "../util/memory" }
 "astersql-util-memoryusagealarm" = { package = "astersql-util-memoryusagealarm", path = "../util/memoryusagealarm" }
 "astersql-util-printer" = { package = "astersql-util-printer", path = "../util/printer" }
 "astersql-util-replayer" = { package = "astersql-util-replayer", path = "../util/replayer" }

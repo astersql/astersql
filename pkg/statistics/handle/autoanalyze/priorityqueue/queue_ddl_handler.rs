@@ -74,6 +74,17 @@ impl AnalysisPriorityQueue {
         run_auto_analyze: bool,
         event: &SchemaChangeEvent,
     ) -> Result<(), String> {
+        stats_util::recover_stats_panic("AnalysisPriorityQueue.HandleDDLEvent", || {
+            self.dispatch_ddl_event(run_auto_analyze, event)
+        })
+        .unwrap_or(Ok(()))
+    }
+
+    fn dispatch_ddl_event(
+        &self,
+        run_auto_analyze: bool,
+        event: &SchemaChangeEvent,
+    ) -> Result<(), String> {
         if !self.IsInitialized() {
             return if run_auto_analyze {
                 Err(ERR_NOT_READY_RETRY_LATER.to_owned())

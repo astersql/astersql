@@ -6889,6 +6889,68 @@ impl Domain {
         }
     }
 
+    /// Run the stats maintenance loop until Domain shutdown. The caller supplies
+    /// the analyze-window check and cache operations for its stats handle.
+    pub fn gc_stats_worker(
+        &self,
+        mut check_windows: impl FnMut(),
+        mut trigger_evict: impl FnMut(),
+        mut update_health: impl FnMut(),
+    ) {
+        use astersql_util_memory::memstats::{ForceReadMemStats, ReadMemInterval};
+        use std::time::Instant;
+        fn call_with_recover(tick: impl FnOnce()) {
+            use astersql_metrics::metrics::{LabelDomain, PanicCounter};
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(tick)).is_err() {
+                PanicCounter.with_label_values(&[LabelDomain]).inc();
+                astersql_util_logutil::log::background_logger().warn("panic in gcStatsWorker");
+            }
+        }
+
+        let lease = self.stats_handle.lock().unwrap().lease();
+        if lease.is_zero() {
+            self.set_stats_updating(false);
+            return;
+        }
+        let now = Instant::now();
+        let mut gc = now + lease * 100;
+        let mut memory = now + ReadMemInterval;
+        let mut health = now + lease * 20;
+        while !self.closed.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= gc {
+                gc = now + lease * 100;
+                call_with_recover(|| {
+                    if !self.stats_owner.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Err(error) = self.gc_stats(self.schema_lease()) {
+                        astersql_util_logutil::log::background_logger()
+                            .warn(format!("GC stats failed: {error}"));
+                    }
+                    check_windows();
+                });
+            }
+            if now >= memory {
+                memory = now + ReadMemInterval;
+                call_with_recover(|| {
+                    ForceReadMemStats();
+                    trigger_evict();
+                });
+            }
+            if now >= health {
+                health = now + lease * 20;
+                call_with_recover(&mut update_health);
+            }
+            thread::park_timeout(
+                gc.min(memory)
+                    .min(health)
+                    .saturating_duration_since(Instant::now()),
+            );
+        }
+        self.set_stats_updating(false);
+    }
+
     /// 标记统计更新循环状态。
     pub fn set_stats_updating(&self, value: bool) {
         self.stats_updating.store(value, Ordering::Release);

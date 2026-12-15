@@ -9,6 +9,7 @@ path = "lib.rs"
 doctest = false
 
 [dependencies]
+stats-util = { package = "astersql-statistics-handle-util", path = "../util" }
 anyhow = "1"
 crossbeam-channel = "0.5"
 config-dependency = { package = "astersql-config", path = "../../../config" }

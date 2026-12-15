@@ -12,6 +12,8 @@ go-package = "pkg/statistics/handle/util"
 legacy-tasks = ["task-877", "task-1490"]
 
 [dependencies]
+"astersql-metrics" = { package = "astersql-metrics", path = "../../../metrics" }
+astersql-util-logutil = { path = "../../../util/logutil" }
 "astersql-sessionctx-vardef" = { package = "astersql-sessionctx-vardef", path = "../../../sessionctx/vardef" }
 "astersql-testkit-testfailpoint" = { package = "astersql-testkit-testfailpoint", path = "../../../testkit/testfailpoint" }
 
@@ -20,7 +22,6 @@ legacy-tasks = ["task-877", "task-1490"]
 "astersql-infoschema-context" = { package = "astersql-infoschema-context", path = "../../../infoschema/context" }
 "astersql-kv" = { package = "astersql-kv", path = "../../../kv" }
 "astersql-meta-model" = { package = "astersql-meta-model", path = "../../../meta/model" }
-"astersql-metrics" = { package = "astersql-metrics", path = "../../../metrics" }
 "astersql-parser-terror" = { package = "astersql-parser-terror", path = "../../../parser/terror" }
 "astersql-planner-core-resolve" = { package = "astersql-planner-core-resolve", path = "../../../planner/core/resolve" }
 "astersql-session-syssession" = { package = "astersql-session-syssession", path = "../../../session/syssession" }

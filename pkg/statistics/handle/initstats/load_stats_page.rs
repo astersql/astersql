@@ -177,7 +177,16 @@ impl RangeWorker {
         total_percentage_step: f64,
     ) {
         for task in task_receiver {
-            if let Err(err) = process_task(task) {
+            let result =
+                stats_util::recover_stats_panic("RangeWorker.processTask", || process_task(task))
+                    .unwrap_or_else(|| {
+                        Err(anyhow::anyhow!(
+                            "panic in loading {task_name} for table IDs [{}, {})",
+                            task.StartTid,
+                            task.EndTid
+                        ))
+                    });
+            if let Err(err) = result {
                 BgLogger().error(format!("load stats failed: {err:#}"));
             }
             if let Some(progress_logger) = &progress_logger {
