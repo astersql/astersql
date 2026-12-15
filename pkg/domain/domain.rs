@@ -4432,6 +4432,34 @@ impl Domain {
         self.publish_ddl_metadata_change(change).map(|_| ())
     }
 
+    pub fn ddl_add_mlog_columns(
+        &self,
+        database: &str,
+        base: &astersql_meta_model::TableInfo,
+        log: &astersql_meta_model::TableInfo,
+        columns: &[astersql_meta_model::ColumnInfo],
+        cancel: &dyn Fn(&[astersql_meta_model::ColumnInfo]) -> bool,
+    ) -> Result<(), DomainError> {
+        let change = self
+            .store
+            .with_storage(|store| {
+                self.ddl_metadata
+                    .add_mlog_columns(store, database, base, log, columns, cancel)
+            })
+            .map_err(|e| DomainError::Ddl(e.to_string()))?;
+        if !change.changed {
+            return Err(DomainError::Ddl("[ddl:8214]Cancelled DDL job".into()));
+        }
+        let published = self.publish_ddl_metadata_change(change)?;
+        let (_, table) = published
+            .new_tables
+            .first()
+            .ok_or_else(|| DomainError::Ddl("missing updated log".into()))?;
+        let start = log.Columns.len() - 2;
+        self.insert_col_stats_2_kv(table, &table.Columns[start..start + columns.len()])?;
+        Ok(())
+    }
+
     /// `ALTER TABLE ... ADD COLUMN`: publishes the metadata and then runs Go's
     /// `statistics/handle/ddl` add-column handler, which synthesizes the
     /// statistics of the new columns out of their origin default value.

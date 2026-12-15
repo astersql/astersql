@@ -199,7 +199,7 @@ fn check_column(
     Ok(())
 }
 
-fn origin_default(col: &mut ColumnInfo) -> Result<(), String> {
+pub fn origin_default(col: &mut ColumnInfo) -> Result<(), String> {
     use astersql_meta_model::DefaultValue;
     use astersql_parser_mysql::r#type as mysql;
     if col.GetOriginDefaultValue().is_some() || !mysql::HasNotNullFlag(col.GetFlag()) {

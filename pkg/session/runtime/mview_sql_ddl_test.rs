@@ -529,12 +529,49 @@ fn alter_refresh_schedule_uses_definition_mode_in_utc() {
 
 #[test]
 fn add_log_columns_preserves_old_rows_and_tracks_changes() {
-    let (_f, s) = setup(&[
+    let (f, s) = setup(&[
         "create table t(id int not null,n int not null,s varchar(10) not null,d date not null,note text not null,untouched int)",
         "create materialized view log on t(id)",
         "insert into t values (1,7,'old','2026-01-02','memo',100)",
         "alter materialized view log on t add column (n,s,d,note)",
     ]);
+    let log = f.domain.table_by_name("test", "$mlog$t").unwrap();
+    assert_eq!(
+        log.MaterializedViewLog
+            .as_ref()
+            .unwrap()
+            .Columns
+            .iter()
+            .map(|c| c.L.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "n", "s", "d", "note"]
+    );
+    assert_eq!(
+        log.Columns
+            .iter()
+            .map(|c| c.Name.O.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "id",
+            "n",
+            "s",
+            "d",
+            "note",
+            "_MLOG$_DML_TYPE",
+            "_MLOG$_OLD_NEW"
+        ]
+    );
+    for (col, expected) in log.Columns[1..5].iter().zip(["0", " ", "0000-00-00", " "]) {
+        assert!(astersql_parser_mysql::r#type::HasNotNullFlag(col.GetFlag()));
+        assert_eq!(
+            super::row_codec::origin_default_runtime_value(col).as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        log.Columns[4].GetType(),
+        astersql_parser_mysql::r#type::TypeBlob
+    );
     assert_eq!(
         query(
             &s,
@@ -559,4 +596,109 @@ fn add_log_columns_preserves_old_rows_and_tracks_changes() {
             vec!["1", "7", "old", "2026-01-02", "memo", "U", "-1"]
         ]
     );
+}
+
+#[test]
+fn add_log_columns_rejects_invalid_requests() {
+    let (_f, s) = setup(&[
+        "create table t(id int,b int,c int,bin blob,j json)",
+        "create materialized view log on t(id)",
+    ]);
+    for (cols, msg) in [
+        ("id", "1060"),
+        ("b,b", "1060"),
+        ("missing_col", "1054"),
+        ("`_MLOG$_DML_TYPE`", "1060"),
+        (
+            "b), add column (c",
+            "[ddl:8200]Unsupported ALTER MATERIALIZED VIEW LOG with multiple ADD COLUMN actions",
+        ),
+        (
+            "bin",
+            "ALTER MATERIALIZED VIEW LOG does not support BLOB column bin",
+        ),
+        (
+            "j",
+            "ALTER MATERIALIZED VIEW LOG does not support JSON column j",
+        ),
+    ] {
+        reject(
+            &s,
+            &format!("alter materialized view log on t add column ({cols})"),
+            msg,
+        );
+    }
+}
+
+#[test]
+fn add_log_columns_cancel_is_atomic() {
+    let (f, s) = setup(&[
+        "create table t_mlog_add_column_atomic(id int,b int,c int)",
+        "create materialized view log on t_mlog_add_column_atomic(id)",
+    ]);
+    let domain = f.domain.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let guard = astersql_testkit_testfailpoint::enable_value_call(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        move |value| {
+            let Ok(job) = serde_json::from_str::<serde_json::Value>(value) else {
+                return;
+            };
+            if job["type"] != "multi schema change"
+                || job["schema"] != "test"
+                || job["table"] != "$mlog$t_mlog_add_column_atomic"
+            {
+                return;
+            }
+            assert_eq!(
+                job["subjobs"],
+                serde_json::json!([
+                    ["b", astersql_meta_model::StateWriteReorganization],
+                    ["c", astersql_meta_model::StateWriteReorganization]
+                ])
+            );
+            let cancel = ConcreteSession::new(domain.clone());
+            query(&cancel, "use test");
+            query(&cancel, &format!("admin cancel ddl jobs {}", job["id"]));
+            tx.send(()).unwrap();
+        },
+    );
+    reject(
+        &s,
+        "alter materialized view log on t_mlog_add_column_atomic add column (b,c)",
+        "Cancelled DDL job",
+    );
+    drop(guard);
+    rx.try_recv()
+        .expect("expected mlog multi-column add cancellation");
+    let log = f
+        .domain
+        .table_by_name("test", "$mlog$t_mlog_add_column_atomic")
+        .unwrap();
+    assert_eq!(
+        log.MaterializedViewLog.as_ref().unwrap().Columns,
+        [ast::NewCIStr("id")]
+    );
+    assert!(
+        !log.Columns
+            .iter()
+            .any(|c| matches!(c.Name.L.as_str(), "b" | "c"))
+    );
+    let stored = f.reader().get_table(f.db, log.ID).unwrap().unwrap();
+    assert_eq!(
+        stored.MaterializedViewLog.as_ref().unwrap().Columns,
+        [ast::NewCIStr("id")]
+    );
+    assert!(
+        !stored
+            .Columns
+            .iter()
+            .any(|c| matches!(c.Name.L.as_str(), "b" | "c"))
+    );
+    let ddl = &query(
+        &s,
+        "show create materialized view log on t_mlog_add_column_atomic",
+    )[0][1];
+    assert!(ddl.contains("CREATE MATERIALIZED VIEW LOG ON `t_mlog_add_column_atomic` (`id`)"));
+    assert!(!ddl.contains("`b`") && !ddl.contains("`c`"));
 }

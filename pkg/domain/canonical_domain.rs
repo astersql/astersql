@@ -1890,6 +1890,94 @@ impl DdlMetadataService {
         })
     }
 
+    /// Stage the whole MLog batch under the catalog writer lock. The public
+    /// columns and the DML tracking list change at the same schema version.
+    pub(crate) fn add_mlog_columns(
+        &self,
+        store: &dyn kv::Storage,
+        database: &str,
+        base: &TableInfo,
+        log: &TableInfo,
+        columns: &[astersql_meta_model::ColumnInfo],
+        cancel: &dyn Fn(&[astersql_meta_model::ColumnInfo]) -> bool,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        let database = database.to_ascii_lowercase();
+        self.mutate_with_kv(store, |catalog, txn| {
+            let key = (database.clone(), log.Name.L.clone());
+            let old = catalog
+                .tables
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| kv::errors::New("materialized view log missing"))?;
+            let current = catalog
+                .tables
+                .get(&(database.clone(), base.Name.L.clone()))
+                .ok_or_else(|| kv::errors::New("base table missing"))?;
+            if current.ID != base.ID
+                || current.UpdateTS != base.UpdateTS
+                || old.ID != log.ID
+                || old.UpdateTS != log.UpdateTS
+                || current.MaterializedViewBase.as_ref().map(|m| m.MLogID) != Some(old.ID)
+            {
+                return Err(kv::errors::New(
+                    "materialized view log or base table changed during ADD COLUMN",
+                ));
+            }
+            let mut new = old.clone();
+            let info = new
+                .MaterializedViewLog
+                .as_ref()
+                .filter(|m| m.BaseTableID == current.ID && m.Columns.len() + 2 == old.Columns.len())
+                .ok_or_else(|| kv::errors::New("invalid materialized view log metadata"))?;
+            let start = info.Columns.len();
+            let split = new.Columns.len();
+            new.MaxColumnID = new
+                .MaxColumnID
+                .max(old.Columns.iter().map(|c| c.ID).max().unwrap_or(0));
+            for mut column in columns.iter().cloned() {
+                new.MaxColumnID += 1;
+                column.ID = new.MaxColumnID;
+                column.Offset = new.Columns.len() as isize;
+                column.State = astersql_meta_model::StateWriteReorganization;
+                new.Columns.push(column);
+            }
+            // Keep non-public columns behind both system columns until the
+            // switch. Roll back the staged KV write on cancellation. Readers
+            // see only the old schema or the complete public batch.
+            let db_id = catalog
+                .databases
+                .get(&database)
+                .map(|db| db.ID)
+                .unwrap_or(old.DBID);
+            txn.Set(
+                tidb_hash_key(
+                    format!("DB:{db_id}").as_bytes(),
+                    format!("Table:{}", old.ID).as_bytes(),
+                ),
+                EncodeTableInfo(&new).map_err(kv::errors::New)?,
+            )?;
+            if cancel(&new.Columns[split..]) {
+                return Ok(DdlMetadataChange::default());
+            }
+            let info = new.MaterializedViewLog.as_mut().expect("validated MLog");
+            for column in &mut new.Columns[split..] {
+                column.State = astersql_meta_model::StatePublic;
+                info.Columns.push(column.Name.clone());
+            }
+            new.Columns[start..].rotate_left(split - start);
+            for (i, column) in new.Columns.iter_mut().enumerate().skip(start) {
+                column.Offset = i as isize;
+            }
+            catalog.tables.insert(key, new.clone());
+            Ok(DdlMetadataChange {
+                old_tables: vec![(database.clone(), old)],
+                new_tables: vec![(database, new)],
+                changed: true,
+                ..Default::default()
+            })
+        })
+    }
+
     /// Go `onAddColumn`: appends public columns and allocates their IDs from
     /// `TableInfo.MaxColumnID`.
     pub fn add_columns(

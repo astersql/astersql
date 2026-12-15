@@ -2515,6 +2515,17 @@ impl ConcreteSession {
         if let Some(alter) = statement
             .as_any()
             .downcast_ref::<ast::AlterMaterializedViewLogStmt>()
+            && alter
+                .Actions
+                .iter()
+                .any(|a| a.Tp == ast::AlterMaterializedViewLogActionType::AddColumn)
+        {
+            self.execute_add_mlog_columns(alter)?;
+            return Ok(None);
+        }
+        if let Some(alter) = statement
+            .as_any()
+            .downcast_ref::<ast::AlterMaterializedViewLogStmt>()
             && let [action] = alter.Actions.as_slice()
             && action.Tp == ast::AlterMaterializedViewLogActionType::Purge
         {

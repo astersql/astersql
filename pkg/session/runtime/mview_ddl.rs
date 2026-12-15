@@ -201,6 +201,133 @@ impl ConcreteSession {
         ))
     }
 
+    pub(super) fn execute_add_mlog_columns(
+        &self,
+        statement: &ast::AlterMaterializedViewLogStmt,
+    ) -> SessionResult<()> {
+        use astersql_meta_model::{ColumnInfo, DefaultValue};
+        use astersql_parser_mysql::r#type as mysql;
+        let [action] = statement.Actions.as_slice() else {
+            return Err(SessionError::new(
+                "[ddl:8200]Unsupported ALTER MATERIALIZED VIEW LOG with multiple ADD COLUMN actions",
+            ));
+        };
+        let target = statement
+            .Table
+            .as_ref()
+            .ok_or_else(|| SessionError::new("missing materialized view log target"))?;
+        let db = if target.Schema.L.is_empty() {
+            self.current_database()
+        } else {
+            target.Schema.L.clone()
+        };
+        let base = self
+            .domain
+            .table_by_name(&db, &target.Name.L)
+            .map_err(|e| session_error("resolve base table", e))?;
+        let name = astersql_meta_model::MaterializedViewLogTableName(&base.Name);
+        self.check_materialized_alter_privilege(&db, &name)?;
+        let log = self
+            .domain
+            .table_by_name(&db, &name.L)
+            .map_err(|e| session_error("resolve materialized view log", e))?;
+        astersql_table::mview_log::validate_meta(&base, &log)
+            .map_err(|e| SessionError::new(e.to_string()))?;
+        let mut seen: HashSet<_> = log.Columns.iter().map(|c| c.Name.L.clone()).collect();
+        let mut columns = Vec::new();
+        for requested in &action.Cols {
+            if !seen.insert(requested.L.clone()) {
+                return Err(SessionError::new(format!(
+                    "[ddl:1060]Duplicate column name '{}'",
+                    requested.O
+                )));
+            }
+            let src = base
+                .Columns
+                .iter()
+                .find(|c| c.Name.L == requested.L && !c.Hidden)
+                .ok_or_else(|| {
+                    SessionError::new(format!(
+                        "[ddl:1054]Unknown column '{}' in 'field list'",
+                        requested.O
+                    ))
+                })?;
+            let tp = src.GetType();
+            let binary = src.FieldType.GetCharset() == astersql_parser_charset::CharsetBin;
+            let blob = astersql_parser_types::IsTypeBlob(tp);
+            if tp == mysql::TypeJSON || blob && binary {
+                let kind = if tp == mysql::TypeJSON {
+                    "JSON"
+                } else {
+                    "BLOB"
+                };
+                return Err(SessionError::new(format!(
+                    "ALTER MATERIALIZED VIEW LOG does not support {kind} column {}",
+                    requested.O
+                )));
+            }
+            // A generated base column is logged as its computed value, never
+            // as an expression evaluated against a partial log row.
+            let mut col = ColumnInfo {
+                Name: src.Name.clone(),
+                FieldType: src.FieldType.clone(),
+                ..Default::default()
+            };
+            col.FieldType.DelFlag(
+                mysql::PriKeyFlag
+                    | mysql::UniqueKeyFlag
+                    | mysql::MultipleKeyFlag
+                    | mysql::AutoIncrementFlag
+                    | mysql::OnUpdateNowFlag,
+            );
+            if mysql::HasNotNullFlag(col.GetFlag())
+                && !binary
+                && (blob
+                    || matches!(
+                        tp,
+                        mysql::TypeString | mysql::TypeVarchar | mysql::TypeVarString
+                    ))
+            {
+                col.SetOriginDefaultValue(Some(DefaultValue::String(b" ".to_vec())))
+                    .map_err(|e| session_error("set MLog origin default", e))?;
+            } else {
+                astersql_ddl::persistent_drop_column::origin_default(&mut col)
+                    .map_err(SessionError::new)?;
+            }
+            columns.push(col);
+        }
+        if columns.is_empty() {
+            return Err(SessionError::new("ADD COLUMN requires columns"));
+        }
+        let kind = if columns.len() == 1 {
+            "add column"
+        } else {
+            "multi schema change"
+        };
+        let id = begin_runtime_ddl_job(&self.domain, &db, &name.L, kind);
+        let guard = RuntimeDdlJobGuard::new(id);
+        let cancelled = |staged: &[ColumnInfo]| {
+            let subjobs = staged
+                .iter()
+                .map(|col| (&col.Name.L, col.State))
+                .collect::<Vec<_>>();
+            let checkpoint = serde_json::json!({
+                "id":id, "type":kind, "schema":db, "table":name.L, "subjobs":subjobs
+            });
+            astersql_testkit_testfailpoint::inject_value(
+                "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+                &checkpoint.to_string(),
+            );
+            runtime_ddl_cancelled(id)
+        };
+        let result = self
+            .domain
+            .ddl_add_mlog_columns(&db, &base, &log, &columns, &cancelled)
+            .map_err(|e| session_error("ALTER MATERIALIZED VIEW LOG ADD COLUMN", e));
+        guard.finish(&result);
+        result
+    }
+
     pub(super) fn execute_alter_mlog_purge(
         &self,
         statement: &ast::AlterMaterializedViewLogStmt,
