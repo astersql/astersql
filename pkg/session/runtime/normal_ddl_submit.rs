@@ -24,6 +24,27 @@ pub(super) fn submit_and_wait(
     state: Option<Arc<dyn submit::ServerState>>,
     job: &mut Job,
 ) -> Result<(), String> {
+    if job.tp == astersql_meta_model::group_3::ACTION_CREATE_MATERIALIZED_VIEW && job.table_id == 0
+    {
+        use submit::SessionPool;
+        let mut args: serde_json::Value =
+            serde_json::from_slice(&job.raw_args).map_err(|e| e.to_string())?;
+        let mut allocator = SessionPool::get(pool.as_ref()).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<i64, submit::Error> {
+            allocator.begin()?;
+            submit::lock_global_id_key(allocator.as_mut())?;
+            let id = allocator.generate_global_ids(1)?[0];
+            allocator.commit()?;
+            Ok(id)
+        })();
+        if result.is_err() {
+            allocator.rollback();
+        }
+        SessionPool::put(pool.as_ref(), allocator);
+        job.table_id = result.map_err(|e| e.to_string())?;
+        args["table_info"]["id"] = job.table_id.into();
+        job.raw_args = serde_json::to_vec(&args).map_err(|e| e.to_string())?;
+    }
     let manager = astersql_ddl_systable::new_manager(pool.clone());
     let min = Arc::new(astersql_ddl_systable::new_min_job_id_refresher(
         manager.clone(),

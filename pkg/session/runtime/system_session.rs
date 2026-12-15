@@ -1189,6 +1189,11 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
             let info = table.MaterializedView.as_ref().ok_or_else(||sys_error("create materialized view: invalid metadata"))?;
             let reorg = job.reorg_meta.as_ref().ok_or_else(||sys_error("create materialized view: missing reorg metadata"))?;
             if info.SQLContent.is_empty() { return Err(sys_error("create materialized view: invalid select sql")); }
+            // The table is already published for the build. Non-clustered views
+            // need their row-ID allocator before the first INSERT.
+            if !table.PKIsHandle && !table.IsCommonHandle {
+                session.domain.refresh_materialized_view_metadata().map_err(sys_error)?;
+            }
             let schema = job.schema_name.replace('`',"``");
             let name = table.Name.O.replace('`',"``");
             if !query(session,&format!("SELECT 1 FROM `{schema}`.`{name}` LIMIT 1"))?.is_empty() { return Err(sys_error("create materialized view: detected residual build rows on retry")); }

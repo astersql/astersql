@@ -3955,7 +3955,7 @@ fn port_66d0e9e835_materialized_grant_and_show_privileges() {
 
 #[test]
 fn port_66d0e9e835_original_go_materialized_view_setup() {
-    let (_f, session) = super::mview_sql_ddl_test::setup_with_view(&[
+    let (_f, session) = super::mview_sql_ddl_test::setup(&[
         "create table t (a int not null, b int not null)",
         "create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)",
         "create materialized view mv (a, s, cnt) as select a, sum(b), count(1) from t group by a",

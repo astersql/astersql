@@ -87,6 +87,7 @@ mod mv_service;
 mod mview_compare;
 #[cfg(test)]
 mod mview_compare_test;
+mod mview_create;
 mod mview_ddl;
 pub mod mview_refresh;
 #[cfg(test)]

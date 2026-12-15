@@ -2483,6 +2483,13 @@ impl ConcreteSession {
         }
         if let Some(create) = statement
             .as_any()
+            .downcast_ref::<ast::CreateMaterializedViewStmt>()
+        {
+            self.execute_create_mview(create)?;
+            return Ok(None);
+        }
+        if let Some(create) = statement
+            .as_any()
             .downcast_ref::<ast::CreateMaterializedViewLogStmt>()
         {
             self.execute_create_materialized_view_log(create)?;
@@ -2492,12 +2499,15 @@ impl ConcreteSession {
             .as_any()
             .downcast_ref::<ast::AlterMaterializedViewStmt>()
             && let [action] = alter.Actions.as_slice()
-            && (action.Tp == ast::AlterMaterializedViewActionType::Comment
-                || (action.Tp == ast::AlterMaterializedViewActionType::Refresh
-                    && action
-                        .Refresh
-                        .as_ref()
-                        .is_some_and(|r| r.Next.is_some() || r.StartWith.is_some())))
+            && (matches!(
+                action.Tp,
+                ast::AlterMaterializedViewActionType::Comment
+                    | ast::AlterMaterializedViewActionType::Attributes
+            ) || (action.Tp == ast::AlterMaterializedViewActionType::Refresh
+                && action
+                    .Refresh
+                    .as_ref()
+                    .is_some_and(|r| r.Next.is_some() || r.StartWith.is_some())))
         {
             self.execute_alter_mview(alter, action)?;
             return Ok(None);

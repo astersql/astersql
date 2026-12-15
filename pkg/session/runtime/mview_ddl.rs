@@ -322,6 +322,15 @@ impl ConcreteSession {
         self.check_materialized_alter_privilege(&database, &view.Name)?;
         let mode = astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
             .map_err(|e| session_error("parse materialized view SQL mode", e))?;
+        if action.Tp == ast::AlterMaterializedViewActionType::Attributes {
+            let (warning, overdue, failed) = super::mview_create::attributes(&action.Attributes)?;
+            self.submit_normal_action(&database,&view.Name.L,astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES,
+                serde_json::json!({"alert_warning_sec":warning,"alert_overdue_sec":overdue,"alert_refresh_failed":failed}))?;
+            self.domain
+                .refresh_materialized_view_metadata()
+                .map_err(|e| session_error("reload materialized view attributes", e))?;
+            return Ok(());
+        }
         if action.Tp == ast::AlterMaterializedViewActionType::Comment {
             let mut warnings = Vec::new();
             let comment = astersql_ddl::executor::validate_comment_length(

@@ -8865,6 +8865,7 @@ dependencies = [
  "astersql-util-logutil-consistency",
  "astersql-util-memory",
  "astersql-util-metricsutil",
+ "astersql-util-mviewutil",
  "astersql-util-parser",
  "astersql-util-ranger",
  "astersql-util-ranger-context",

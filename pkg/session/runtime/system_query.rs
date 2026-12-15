@@ -2976,6 +2976,14 @@ impl ConcreteSession {
                     }
                 }
             }
+            // Derived projections use MySQL numeric coercion unless the
+            // virtual row identifies the column as a string.
+            for row in &mut rows {
+                row.insert(
+                    relational_string_column_marker("index_name"),
+                    Some("1".to_owned()),
+                );
+            }
             return Ok(Some(project_virtual_rows(
                 statement,
                 &[

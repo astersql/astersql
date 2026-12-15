@@ -19,9 +19,10 @@ use super::mview_refresh_test::query;
 use super::normal_ddl_fixture::Fixture;
 use super::*;
 
-fn setup(statements: &[&str]) -> (Fixture, ConcreteSession) {
+pub(super) fn setup(statements: &[&str]) -> (Fixture, ConcreteSession) {
     let f = Fixture::new();
     BootstrapCanonicalDomain(f.domain.clone()).unwrap();
+    EnableMockDDLForTest(&f.domain).unwrap();
     let s = ConcreteSession::new(f.domain.clone());
     query(&s, "use test");
     query(&s, "set tidb_mview_enable=on");
@@ -29,180 +30,6 @@ fn setup(statements: &[&str]) -> (Fixture, ConcreteSession) {
         query(&s, sql);
     }
     (f, s)
-}
-
-// Use only when CREATE is a prerequisite for ALTER or SHOW. Submit the parsed definition
-// through the persistent create job so the worker owns all dependency links,
-// initial rows and schedule checkpoints. Never use this for CREATE assertions.
-pub(super) fn setup_with_view(statements: &[&str]) -> (Fixture, ConcreteSession) {
-    let (f, s) = setup(&[]);
-    EnableMockDDLForTest(&f.domain).unwrap();
-    for sql in statements {
-        let statement = astersql_parser::New().ParseOneStmt(sql, "", "").unwrap();
-        if let Some(create) = statement
-            .as_any()
-            .downcast_ref::<ast::CreateMaterializedViewStmt>()
-        {
-            build_view(&f, &s, create);
-        } else {
-            query(&s, sql);
-        }
-    }
-    (f, s)
-}
-
-fn build_view(f: &Fixture, s: &ConcreteSession, create: &ast::CreateMaterializedViewStmt) {
-    use astersql_ddl_jobsubmit::SessionPool;
-    use astersql_meta_model::group_3::{ACTION_CREATE_MATERIALIZED_VIEW, DDLReorgMeta, Job};
-    let name = create.ViewName.as_ref().unwrap();
-    let select = create
-        .Select
-        .as_ref()
-        .unwrap()
-        .as_any()
-        .downcast_ref::<ast::SelectStmt>()
-        .unwrap();
-    let from = &select.From.as_ref().unwrap().TableRefs;
-    let Some(ast::ResultSetNode::TableSource(source)) = from.Left.as_deref() else {
-        panic!("single table required")
-    };
-    assert!(from.Right.is_none());
-    let base = f
-        .domain
-        .table_by_name("test", &source.Source.Name.L)
-        .unwrap();
-    let log_id = base.MaterializedViewBase.as_ref().unwrap().MLogID;
-    let version = f
-        .domain
-        .storage()
-        .with_storage(|store| store.CurrentVersion("global"))
-        .unwrap()
-        .Ver;
-    let sql = ast::sql_restore::restore_select_stmt(select).unwrap();
-    let plan = astersql_parser::New()
-        .ParseOneStmt(&sql, "", "")
-        .unwrap()
-        .into_any()
-        .downcast::<ast::SelectStmt>()
-        .unwrap();
-    let executor = s.compile_mview_source(*plan, version).unwrap();
-    assert_eq!(executor.Schema().len(), create.Cols.len());
-    let cols = create
-        .Cols
-        .iter()
-        .zip(executor.Schema())
-        .map(|(col, output)| ast::ColumnDef {
-            Name: ast::ColumnName {
-                Name: col.clone(),
-                ..Default::default()
-            },
-            Tp: output.field_type.clone(),
-            Options: vec![],
-        })
-        .collect();
-    // These ALTER fixtures all group by a single non-null column.
-    let [item] = select.GroupBy.as_slice() else {
-        panic!("expected one group key")
-    };
-    let ast::ExprKind::Column(key) = &item.Expr.Kind else {
-        panic!("expected a column")
-    };
-    let column = base
-        .Columns
-        .iter()
-        .find(|c| c.Name.L == key.Name.L)
-        .unwrap();
-    assert!(astersql_parser_mysql::r#type::HasNotNullFlag(
-        column.GetFlag()
-    ));
-    let pos = select.Fields.Fields.iter().position(|field| matches!(field.Expr.as_ref().map(|e| &e.Kind), Some(ast::ExprKind::Column(col)) if col.Name.L == key.Name.L)).unwrap();
-    let primary = ast::Constraint {
-        Tp: ast::ConstraintType::PrimaryKey,
-        Keys: vec![ast::IndexPartSpecification {
-            Column: Some(ast::ColumnName {
-                Name: create.Cols[pos].clone(),
-                ..Default::default()
-            }),
-            Length: -1,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let context = astersql_meta_metabuild::NewContext::<(), std::convert::Infallible>(Vec::new());
-    let mut table = astersql_ddl::BuildTableInfoFromAST(
-        &context,
-        &ast::CreateTableStmt {
-            Table: name.clone(),
-            Cols: cols,
-            Constraints: vec![primary],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut allocator = SessionPool::get(f.pool.as_ref()).unwrap();
-    allocator.begin().unwrap();
-    let version = allocator.current_version().unwrap();
-    allocator.lock_global_id_key(version).unwrap();
-    table.ID = allocator.generate_global_ids(1).unwrap()[0];
-    allocator.commit().unwrap();
-    SessionPool::put(f.pool.as_ref(), allocator);
-    let mode = astersql_parser_mysql::r#const::GetSQLMode(&s.state.borrow().sql_mode).unwrap();
-    let refresh = create.Refresh.as_ref();
-    let (start, next) = s
-        .schedule_metadata(
-            refresh.and_then(|r| r.StartWith.as_ref()),
-            refresh.and_then(|r| r.Next.as_ref()),
-            "REFRESH",
-        )
-        .unwrap();
-    table.State = astersql_meta_model::SchemaState::None;
-    table.MaterializedView = Some(astersql_meta_model::MaterializedViewInfo {
-        BaseTableIDs: vec![base.ID],
-        InitBuildState: astersql_meta_model::MViewInitBuildBuilding,
-        SQLContent: sql,
-        DefinitionSQLMode: mode,
-        DefinitionDivPrecisionIncrement: s
-            .session_vars
-            .GetSystemVar("div_precision_increment")
-            .unwrap()
-            .parse()
-            .unwrap(),
-        RefreshMethod: "FAST".to_owned(),
-        RefreshStartWith: start,
-        RefreshNext: next,
-        RefreshScheduleSQLMode: mode,
-        ..Default::default()
-    });
-    let mut job = Job {
-        tp: ACTION_CREATE_MATERIALIZED_VIEW,
-        schema_id: f.db,
-        table_id: table.ID,
-        schema_name: "test".to_owned(),
-        table_name: name.Name.L.clone(),
-        sql_mode: mode.0 as u64,
-        reorg_meta: Some(DDLReorgMeta {
-            SQLMode: mode.0 as u64,
-            ..Default::default()
-        }),
-        raw_args: serde_json::to_vec(
-            &serde_json::json!({"table_info":table,"mlog_table_ids":[log_id]}),
-        )
-        .unwrap(),
-        ..Default::default()
-    };
-    super::normal_ddl_submit::submit_and_wait(
-        &f.pool,
-        &astersql_owner::manager::Context::new(),
-        None,
-        &mut job,
-    )
-    .unwrap();
-    f.domain.refresh_materialized_view_metadata().unwrap();
-    let published = f.domain.table_by_name("test", &name.Name.L).unwrap();
-    assert!(
-        published.MaterializedView.as_ref().unwrap().InitBuildState
-            == astersql_meta_model::MViewInitBuildReady
-    );
 }
 
 fn reject(s: &ConcreteSession, sql: &str, expected: &str) {
@@ -215,12 +42,19 @@ fn reject(s: &ConcreteSession, sql: &str, expected: &str) {
 
 #[test]
 fn nullable_group_key_has_non_primary_unique_index() {
-    let (_f, s) = setup(&[
+    let (f, s) = setup(&[
         "create table t(id bigint not null primary key,g1 int,v1 bigint not null,key idx_g1(g1))",
         "insert into t values(1,null,10)",
         "create materialized view log on t(id,g1,v1)",
         "create materialized view mv_nullable_key_agg(g1,cnt) refresh fast as select g1,count(*) as cnt from t group by g1",
     ]);
+    let view = f
+        .domain
+        .table_by_name("test", "mv_nullable_key_agg")
+        .unwrap();
+    assert!(!view.PKIsHandle && !view.IsCommonHandle);
+    assert_eq!(view.Indices.len(), 1);
+    assert!(view.Indices[0].Unique && !view.Indices[0].Primary);
     assert_eq!(
         query(
             &s,
@@ -232,7 +66,7 @@ fn nullable_group_key_has_non_primary_unique_index() {
 
 #[test]
 fn modify_column_propagates_to_all_dependent_objects() {
-    let (f, s) = setup_with_view(&[
+    let (f, s) = setup(&[
         "create table t(a int not null,b int not null)",
         "insert into t values (1,10),(2,-1)",
         "create materialized view log on t(a,b)",
@@ -299,7 +133,7 @@ fn modify_column_propagates_to_all_dependent_objects() {
 
 #[test]
 fn change_column_preserves_group_results() {
-    let (_f, s) = setup_with_view(&[
+    let (_f, s) = setup(&[
         "create table t(a int not null,b int not null)",
         "insert into t values (1,10),(2,20)",
         "create materialized view log on t(a,b)",
@@ -536,7 +370,7 @@ fn alert_attributes() {
 
 #[test]
 fn alter_comment_length() {
-    let (f, s) = setup_with_view(&[
+    let (f, s) = setup(&[
         "create table t(a int not null)",
         "create materialized view log on t(a)",
         "create materialized view mv(a,cnt) as select a,count(1) from t group by a",
@@ -663,7 +497,7 @@ fn alter_purge_schedule_uses_definition_mode_in_utc() {
 
 #[test]
 fn alter_refresh_schedule_uses_definition_mode_in_utc() {
-    let (f, s) = setup_with_view(&[
+    let (f, s) = setup(&[
         "create table t(a int not null,b int not null)",
         "create materialized view log on t(a,b)",
         "create materialized view mv(a,s,cnt) refresh fast start with current_date next date_add(now(),interval 1 hour) as select a,sum(b),count(1) from t group by a",
