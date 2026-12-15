@@ -853,35 +853,32 @@ pub fn check_drop_column_with_foreign_key(
 
 /// 构造校验存量数据是否满足外键约束的 SQL。
 ///
-/// 生成形如 `SELECT 1 FROM 子表 WHERE 外键列非空 AND (外键列) NOT IN
-/// (SELECT 被引用列 FROM 父表) LIMIT 1` 的语句：查到任意一行即说明
-/// 存在违反外键约束的数据（NULL 值按 SQL 语义不参与外键检查）。
+/// 子键任一列为 NULL 时免检。逐列匹配父键，避免父键中的 NULL
+/// 使 NOT IN 返回 UNKNOWN 而漏报孤儿行。
 pub fn build_foreign_key_check_sql(
     schema: &str,
     table: &str,
     foreign_key: &ForeignKeyInfo,
 ) -> String {
-    // 拼接各列的 IS NOT NULL 条件与反引号包裹的列名列表。
+    let quoted = |s: &str| format!("`{}`", s.replace('`', "``"));
     let non_null = foreign_key
         .columns
         .iter()
-        .map(|column| format!("`{column}` IS NOT NULL"))
+        .map(|column| format!("c.{} IS NOT NULL", quoted(column)))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let child_columns = foreign_key
-        .columns
-        .iter()
-        .map(|column| format!("`{column}`"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let parent_columns = foreign_key
+    let matches = foreign_key
         .referenced_columns
         .iter()
-        .map(|column| format!("`{column}`"))
+        .zip(&foreign_key.columns)
+        .map(|(parent, child)| format!("r.{} = c.{}", quoted(parent), quoted(child)))
         .collect::<Vec<_>>()
-        .join(",");
+        .join(" AND ");
     format!(
-        "SELECT 1 FROM `{schema}`.`{table}` WHERE {non_null} AND ({child_columns}) NOT IN (SELECT {parent_columns} FROM `{}`.`{}`) LIMIT 1",
-        foreign_key.referenced_schema, foreign_key.referenced_table
+        "SELECT 1 FROM {}.{} AS c WHERE {non_null} AND NOT EXISTS (SELECT 1 FROM {}.{} AS r WHERE {matches}) LIMIT 1",
+        quoted(schema),
+        quoted(table),
+        quoted(&foreign_key.referenced_schema),
+        quoted(&foreign_key.referenced_table),
     )
 }

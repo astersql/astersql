@@ -175,6 +175,52 @@ fn create_table_foreign_key_parent_validation_honors_go_exceptions() {
 }
 
 #[test]
+fn TestAddForeignKey() {
+    let (store, domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    let fk_count = || {
+        domain
+            .table_by_name("test", "t2")
+            .unwrap()
+            .ForeignKeys
+            .len()
+    };
+    for sql in [
+        "set @@foreign_key_checks=1",
+        "use test",
+        "create table t1 (id int key, business_key int, unique key uk_business_key(business_key))",
+        "create table t2 (id int key, parent_key int, index idx_parent_key(parent_key))",
+        "insert into t1 values (1, 1), (2, null)",
+        "insert into t2 values (1, 1), (2, 2)",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+    let add_fk = "alter table t2 add constraint fk_parent foreign key (parent_key) references t1(business_key)";
+    tk.MustContainErrMsg(add_fk, "[ddl:1452]");
+    assert_eq!(fk_count(), 0);
+
+    tk.MustExec("delete from t2 where parent_key = 2", Vec::new());
+    tk.MustExec("insert into t2 values (2, null)", Vec::new());
+    tk.MustExec(add_fk, Vec::new());
+    assert_eq!(fk_count(), 1);
+
+    for sql in [
+        "drop table if exists t1,t2",
+        "create table t1 (id int key, a int, b int, unique key uk_ab(a, b))",
+        "create table t2 (id int key, x int, y int, index idx_xy(x, y))",
+        "insert into t1 values (1, 1, 1), (2, 2, null)",
+        "insert into t2 values (1, 1, 1), (2, 2, 2)",
+    ] {
+        tk.MustExec(sql, Vec::new());
+    }
+    tk.MustContainErrMsg(
+        "alter table t2 add constraint fk_xy foreign key (x, y) references t1(a, b)",
+        "[ddl:1452]",
+    );
+    assert_eq!(fk_count(), 0);
+}
+
+#[test]
 fn TestRenameTablesWithForeignKey() {
     let (store, domain) = CreateMockStoreAndDomain();
     let mut testkit = TestKit::new(store);
@@ -1318,7 +1364,7 @@ fn acceptable_column_change_matrix_preserves_length_and_type_rules() {
     ));
 }
 
-/// 复合外键检查 SQL：过滤 NULL，并按列序做 NOT IN 反连接探测。
+/// 复合外键检查 SQL：过滤 NULL，并按列序做 NOT EXISTS 反连接探测。
 #[test]
 fn foreign_key_check_sql_preserves_composite_column_order_and_null_filtering() {
     let foreign_key = ForeignKeyInfo {
@@ -1330,7 +1376,7 @@ fn foreign_key_check_sql_preserves_composite_column_order_and_null_filtering() {
     };
     assert_eq!(
         build_foreign_key_check_sql("child_schema", "child_table", &foreign_key),
-        "SELECT 1 FROM `child_schema`.`child_table` WHERE `tenant` IS NOT NULL AND `parent_id` IS NOT NULL AND (`tenant`,`parent_id`) NOT IN (SELECT `tenant`,`id` FROM `parent_schema`.`parent_table`) LIMIT 1"
+        "SELECT 1 FROM `child_schema`.`child_table` AS c WHERE c.`tenant` IS NOT NULL AND c.`parent_id` IS NOT NULL AND NOT EXISTS (SELECT 1 FROM `parent_schema`.`parent_table` AS r WHERE r.`tenant` = c.`tenant` AND r.`id` = c.`parent_id`) LIMIT 1"
     );
 }
 

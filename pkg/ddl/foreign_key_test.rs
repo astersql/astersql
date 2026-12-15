@@ -244,3 +244,26 @@ fn dropping_redundant_index_accepts_primary_key_handle_like_go() {
 
     check_index_needed_in_foreign_key(&catalog, "test", "parent", 10).unwrap();
 }
+
+#[test]
+fn test_check_foreign_key_constrain_commit_6a0ead3() {
+    use crate::column::SchemaState;
+    use crate::foreign_key::{ForeignKeyInfo, ReferentialAction, build_foreign_key_check_sql};
+
+    let fk = ForeignKeyInfo {
+        id: 1,
+        name: "fk_parent".into(),
+        columns: vec!["parent_key".into()],
+        referenced_schema: "test".into(),
+        referenced_table: "t1".into(),
+        referenced_columns: vec!["business_key".into()],
+        on_delete: ReferentialAction::NoAction,
+        on_update: ReferentialAction::NoAction,
+        version: 1,
+        state: SchemaState::WriteOnly,
+    };
+    assert_eq!(
+        build_foreign_key_check_sql("test", "t2", &fk),
+        "SELECT 1 FROM `test`.`t2` AS c WHERE c.`parent_key` IS NOT NULL AND NOT EXISTS (SELECT 1 FROM `test`.`t1` AS r WHERE r.`business_key` = c.`parent_key`) LIMIT 1"
+    );
+}
