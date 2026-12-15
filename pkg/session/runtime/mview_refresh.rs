@@ -584,6 +584,15 @@ impl RefreshMaterializedViewExec {
                     )?;
                     locked
                 };
+                watermark = locked.0;
+                if mode == Mode::Fast && watermark.is_none() {
+                    return Err(SessionError::new(
+                        "refresh materialized view fast: LAST_SUCCESS_READ_TSO is NULL",
+                    ));
+                }
+                if mode == Mode::Fast && target_ts > 0 && watermark == Some(target_ts) {
+                    return Ok(());
+                }
                 let registered = if mode == Mode::CompleteOutOfPlace {
                     Vec::new()
                 } else {
@@ -594,15 +603,6 @@ impl RefreshMaterializedViewExec {
                         &sources(maintenance.domain.info_schema(), table.ID)?,
                         &registered,
                     )?;
-                }
-                watermark = locked.0;
-                if mode == Mode::Fast && watermark.is_none() {
-                    return Err(SessionError::new(
-                        "refresh materialized view fast: LAST_SUCCESS_READ_TSO is NULL",
-                    ));
-                }
-                if mode == Mode::Fast && target_ts > 0 && watermark == Some(target_ts) {
-                    return Ok(());
                 }
                 // The pessimistic locking read can observe commits newer than
                 // txn.start_ts; its data snapshot and persisted watermark must

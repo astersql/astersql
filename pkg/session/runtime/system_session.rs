@@ -1419,6 +1419,18 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
             &format!("INSERT INTO mysql.tidb_mview_refresh_info (MVIEW_ID,LAST_SUCCESS_READ_TSO,LAST_SUCCESS_REFRESH_END_UNIX_SECONDS,NEXT_REFRESH_UNIX_SECONDS) VALUES ({},{},{},{}) ON DUPLICATE KEY UPDATE LAST_SUCCESS_READ_TSO=VALUES(LAST_SUCCESS_READ_TSO),LAST_SUCCESS_REFRESH_END_UNIX_SECONDS=VALUES(LAST_SUCCESS_REFRESH_END_UNIX_SECONDS),NEXT_REFRESH_UNIX_SECONDS=VALUES(NEXT_REFRESH_UNIX_SECONDS)", table.ID, read_ts, now, next_sql),
             "mview-refresh-info-upsert",
         )?;
+        // Optimistic SQL can defer key conflicts to commit, after the worker
+        // has already chosen the next job state. Reject existing keys here
+        // so a restart cannot repeatedly attempt the same failed publication.
+        let existing = astersql_util_mviewutil::refresh_source::read(table.ID, |sql| {
+            self.query(sql, "mview-refresh-source-read")
+        })?;
+        if let Some(log) = logs.iter().find(|log| existing.binary_search(log).is_ok()) {
+            return Err(format!(
+                "[kv:1062]Duplicate entry '{}-{log}' for key 'tidb_mview_fast_refresh_source_info.PRIMARY'",
+                table.ID
+            ));
+        }
         astersql_util_mviewutil::refresh_source::insert(table.ID, logs, |sql| {
             self.query(sql, "mview-refresh-source-insert")
         })

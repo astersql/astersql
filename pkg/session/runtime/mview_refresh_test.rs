@@ -756,7 +756,7 @@ fn port_a87bf8db64_where_nullable_keys_and_minmax_match_full_query() {
 
 #[test]
 fn port_a87bf8db64_bounded_fast_persists_target_and_rejects_older_watermark() {
-    let (_, session) = fixture();
+    let (_fixture, session) = fixture();
     query(&session, "INSERT INTO src_runtime VALUES(4,3,7)");
     let target = session
         .domain
@@ -792,25 +792,23 @@ fn port_a87bf8db64_bounded_fast_persists_target_and_rejects_older_watermark() {
     );
     let (_, result) = run(&session, &command, &mut Observer::default());
     result.unwrap();
-    let log = query(
-        &session,
-        "SELECT MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info",
-    )[0][0]
-        .clone();
+    // An empty interval consumes no logs, even with a stale registration.
     query(
         &session,
-        "UPDATE mysql.tidb_mview_fast_refresh_source_info SET MLOG_ID=-1",
+        "INSERT INTO mysql.tidb_mview_fast_refresh_source_info (MVIEW_ID,MLOG_ID) SELECT MVIEW_ID,0 FROM mysql.tidb_mview_refresh_info",
     );
-    let err = run(&session, &command, &mut Observer::default())
-        .1
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("input log baseline has changed"),
-        "{err}"
+    run(&session, &command, &mut Observer::default()).1.unwrap();
+    assert_eq!(session.session_vars.StmtCtx.AffectedRows(), 0);
+    assert_eq!(
+        query(
+            &session,
+            "SELECT LAST_SUCCESS_READ_TSO FROM mysql.tidb_mview_refresh_info"
+        ),
+        vec![vec![target.to_string()]]
     );
     query(
         &session,
-        &format!("UPDATE mysql.tidb_mview_fast_refresh_source_info SET MLOG_ID={log}"),
+        "DELETE FROM mysql.tidb_mview_fast_refresh_source_info WHERE MLOG_ID=0",
     );
     assert_eq!(
         query(
@@ -4846,6 +4844,12 @@ fn refresh_source_sql_lifecycle() {
     );
     query(&session, "drop materialized view mv_source_info");
     assert!(sources().is_empty());
-    query(&session, "drop materialized view log on t_mv_source_info");
+    // The SQL dispatcher has no DROP MATERIALIZED VIEW LOG handler yet.
+    // Use the existing owner job for the fixture teardown.
+    let name = "$mlog$t_mv_source_info";
+    session.submit_normal_action("test",name,astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW_LOG,
+        serde_json::json!({"identifiers":[{"Schema":ast::NewCIStr("test"),"Name":ast::NewCIStr(name)}]})).unwrap();
+    f.domain.refresh_materialized_view_metadata().unwrap();
+    assert!(f.domain.info_schema().TableByID(log).is_none());
     query(&session, "drop table t_mv_source_info");
 }
