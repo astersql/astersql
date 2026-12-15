@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2019 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -11,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Copyright 2026 AsterSQL.
 
 // MDLoader 单元测试：目录扫描、路由、过滤、视图占位剔除与压缩体积估算。
 //
@@ -463,6 +463,16 @@ fn aurora_auto_mapping_validates_and_routes_complete_inventory() {
             "db%20",
             "order%2Eitems",
         ),
+        (
+            "export/db/db.order_items/1/part-a.parquet",
+            "db",
+            "order_items",
+        ),
+        (
+            "snap_test/snap_test.orders/1/part-00000-id.gz.parquet",
+            "snap_test",
+            "orders",
+        ),
     ];
     for (path, schema, table) in cases {
         let storage = Arc::new(MemoryStorage::with(&[(path, b"data")]));
@@ -480,7 +490,7 @@ fn aurora_auto_mapping_validates_and_routes_complete_inventory() {
     for (paths, message) in [
         (vec!["export[1]/db/db.users/a/part-a.parquet"], "glob"),
         (
-            vec!["export/db/db.order_items/1/part-a.parquet"],
+            vec!["export/db/db.order`items/1/part-a.parquet"],
             "ambiguous",
         ),
         (

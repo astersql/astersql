@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2019 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -11,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Copyright 2026 AsterSQL.
 
 // mydump 目录加载器：扫描存储中的 dump 文件并组装库/表/视图元数据。
 //
@@ -491,9 +491,10 @@ fn newAuroraFileRouter(
                     "inconsistent Aurora database/table directory: {path}"
                 ))
             })?;
+        // 保留导出名称中的下划线，AWS 的有损转换无法逆推原名。
         if format!("{schema}{table}")
             .chars()
-            .any(|c| matches!(c, '_' | '\\' | '`' | '"' | ' ' | '*' | '?' | '[' | ']'))
+            .any(|c| matches!(c, '\\' | '`' | '"' | ' ' | '*' | '?' | '[' | ']'))
         {
             return Err(MydumpError::Routing(format!(
                 "ambiguous Aurora identifier in {path}; provide an explicit file route with the original name"

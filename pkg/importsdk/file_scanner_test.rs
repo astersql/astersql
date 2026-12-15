@@ -246,6 +246,68 @@ fn aurora_snapshot_paths_are_automatically_mapped() {
 }
 
 #[test]
+fn TestAuroraSourceSafety() {
+    for (paths, expected) in [
+        (
+            vec!["export/db/db.order_items/1/part-a.parquet"],
+            Ok("db/order_items"),
+        ),
+        (
+            vec!["snap_test/snap_test.orders/1/part-00000-id.gz.parquet"],
+            Ok("snap_test/orders"),
+        ),
+        (
+            vec![
+                "export/my_db/my_db.order_items/1/part-a.parquet",
+                "export/my_db/my_db.order_items/2/part-b.parquet",
+            ],
+            Ok("my_db/order_items"),
+        ),
+        (
+            vec!["export/my db/my db.users/1/part-a.parquet"],
+            Err("ambiguous"),
+        ),
+        (
+            vec!["export/db/db.order`items/1/part-a.parquet"],
+            Err("ambiguous"),
+        ),
+        (
+            vec![r#"export/db/db.order"items/1/part-a.parquet"#],
+            Err("ambiguous"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for path in &paths {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"data").unwrap();
+        }
+        let mut cfg = defaultSDKConfig();
+        WithEstimateRealSize(false)(&mut cfg);
+        let result = NewFileScanner(
+            &(),
+            &format!("file://{}", dir.path().display()),
+            Arc::new(CanonicalDatabase::default()),
+            cfg,
+        );
+        match expected {
+            Err(message) => {
+                let error = result.err().expect("ambiguous identifier must fail");
+                assert!(error.to_string().contains(message), "{paths:?}: {error}");
+            }
+            Ok(name) => {
+                let mut scanner = result.unwrap_or_else(|error| panic!("{paths:?}: {error}"));
+                let metas = scanner.GetTableMetas(&()).unwrap();
+                assert_eq!(metas.len(), 1, "{paths:?}");
+                assert_eq!(format!("{}/{}", metas[0].Database, metas[0].Table), name);
+                assert_eq!(metas[0].DataFiles.len(), paths.len(), "{paths:?}");
+                scanner.Close().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn aurora_source_never_skips_missing_schema_during_estimation() {
     let tmp_dir = tempfile::tempdir().expect("tempdir");
     let path = tmp_dir.path().join("export/db/db.users/1/part-a.parquet");
