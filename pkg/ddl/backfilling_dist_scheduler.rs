@@ -144,6 +144,36 @@ impl LitBackfillScheduler {
         Ok(plan)
     }
 
+    /// 为 WriteAndIngest 阶段按任务节点数切分每个索引。NextGen 在扩容前
+    /// 就按任务上限规划；Classic 只计入当前任务可用的执行节点。
+    pub fn plan_global_sort_ingest_subtasks(
+        &mut self,
+        subtasks: &[BackfillSubTaskMeta],
+        eligible_nodes: usize,
+        next_gen_max_nodes: Option<usize>,
+        mut ranges: impl FnMut(usize, &SortedKvMeta, usize) -> Result<(u64, Vec<RangeSplit>), PlanError>,
+    ) -> Result<Vec<BackfillSubTaskMeta>, PlanError> {
+        let node_count = next_gen_max_nodes.map_or(eligible_nodes, |limit| limit.max(1));
+        self.plan_global_sort_ingest(subtasks, |groups, element_ids| {
+            let mut plan = Vec::new();
+            for (index, group) in groups.iter().enumerate() {
+                if group.start_key.is_empty() && group.end_key.is_empty() {
+                    continue;
+                }
+                if node_count == 0 {
+                    return Err(PlanError::NoNodes);
+                }
+                let (ts, splits) = ranges(index, group, node_count)?;
+                // 旧版子任务可能未记录元素 ID。
+                let element_id = element_ids.get(index).copied().unwrap_or_default();
+                plan.extend(split_subtask_meta_for_one_kv_group(
+                    group, element_id, node_count, ts, &splits,
+                )?);
+            }
+            Ok(plan)
+        })
+    }
+
     /// 任务成功时汇总 merge-temp-index 子任务已提交字节。
     pub fn record_merge_temp_index_summary(
         &mut self,
@@ -534,7 +564,8 @@ pub fn split_subtask_meta_for_one_kv_group(
                 start_key: start.clone(),
                 end_key: end.clone(),
                 file_count: split.data_files.len(),
-                total_kv_size: kv_meta.total_kv_size / instance_count as u64,
+                // 非空范围不能因整数除法被误判为空引擎。
+                total_kv_size: (kv_meta.total_kv_size / instance_count as u64).max(1),
             }],
             element_ids: (element_id > 0).then_some(element_id).into_iter().collect(),
             ..BackfillSubTaskMeta::default()

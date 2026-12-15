@@ -30,11 +30,12 @@
 
 use crate::backfilling_dist_executor::{
     BACKFILL_TASK_META_VERSION_0, BACKFILL_TASK_META_VERSION_1, BackfillStep, BackfillSubTaskMeta,
-    BackfillTaskMeta, BackfillTaskSummary,
+    BackfillTaskMeta, BackfillTaskSummary, ExternalMetaStorage, decode_backfill_subtask_meta,
+    write_external_backfill_subtask_meta,
 };
 use crate::backfilling_dist_scheduler::{
-    DdlRuWeights, LitBackfillScheduler, Modification, MultipleFilesStat, PlanError, RegionMeta,
-    calculate_region_batch, generate_merge_sort_plan, generate_plan_for_physical_table,
+    DdlRuWeights, LitBackfillScheduler, Modification, MultipleFilesStat, PlanError, RangeSplit,
+    RegionMeta, calculate_region_batch, generate_merge_sort_plan, generate_plan_for_physical_table,
     generate_temporary_index_plan, task_ru,
 };
 use crate::backfilling_operators::{
@@ -42,6 +43,13 @@ use crate::backfilling_operators::{
     TemporaryIndexScanTask, TemporaryIndexStore, TemporaryStoreError,
 };
 use crate::backfilling_read_index::SortedKvMeta;
+use astersql_ingestor_globalsort as globalsort;
+use astersql_ingestor_simplesst::writer::{WriterBuilder, WriterSink};
+use astersql_objstore::{
+    local::{LocalStorage, NewLocalStorage},
+    storage::{Context, Storage},
+};
+use std::sync::Arc;
 
 /// 构造 `count` 个连续的 Region 元数据，用作测试输入。
 ///
@@ -203,7 +211,7 @@ fn test_calculate_region_batch() {
 #[test]
 fn test_backfilling_scheduler_global_sort_mode() {
     // 设置了 cloud_storage_uri 即启用全局排序模式。
-    let scheduler = LitBackfillScheduler::new(BackfillTaskMeta {
+    let mut scheduler = LitBackfillScheduler::new(BackfillTaskMeta {
         cloud_storage_uri: "gs://sorted/addindex".to_owned(),
         ..BackfillTaskMeta::default()
     });
@@ -243,6 +251,151 @@ fn test_backfilling_scheduler_global_sort_mode() {
     let plan = generate_merge_sort_plan(&[meta], &stats, &[10], 1, 4).unwrap();
     assert!(!plan.is_empty());
     assert!(plan.iter().all(|subtask| subtask.element_ids == vec![10]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = IngestStore(Arc::new(NewLocalStorage(dir.path()).unwrap()));
+    scheduler.task_meta.cloud_storage_uri = store.0.URI();
+    let mut writer = WriterBuilder::new()
+        .set_memory_size_limit(1024)
+        .set_block_size(1024)
+        .build_with_sink(Arc::new(store.clone()), "data", "writer");
+    writer.write_row(b"ta", &[b'v'; 40]).unwrap();
+    let summary = writer.close().unwrap();
+    let kv = SortedKvMeta {
+        start_key: summary.Min,
+        end_key: globalsort::next_key(&summary.Max),
+        file_count: summary.KVFileCount,
+        total_kv_size: summary.TotalSize,
+    };
+    assert_eq!(42, kv.total_kv_size);
+    let [[data, stat]] = summary.MultipleFilesStats[0].Filenames.as_slice() else {
+        panic!("expected one SST")
+    };
+    let files = [globalsort::MultipleFilesStat {
+        filenames: vec![globalsort::FilePair {
+            data_file: data.clone(),
+            stat_file: stat.clone(),
+            properties: vec![],
+        }],
+    }];
+    let subtasks = [kv.clone(), SortedKvMeta::default()].map(|group| {
+        let meta = BackfillSubTaskMeta {
+            element_ids: vec![10],
+            meta_groups: vec![group],
+            ..Default::default()
+        };
+        BackfillSubTaskMeta::unmarshal(&meta.marshal()).unwrap()
+    });
+
+    // 64 个在线节点中只有部分可用于当前任务。NextGen 扩容前仅有一个执行节点。
+    let live_nodes = 64;
+    for (nodes, size) in [(1, 42), (2, 21), (live_nodes, 1)] {
+        for (eligible, limit) in [(nodes, None), (1, Some(nodes))] {
+            let mut plan = scheduler
+                .plan_global_sort_ingest_subtasks(
+                    &subtasks,
+                    eligible,
+                    limit,
+                    |index, group, count| {
+                        assert_eq!(0, index);
+                        assert_eq!(nodes, count);
+                        let mut splitter = globalsort::split::NewRangeSplitter(
+                            &files,
+                            &store,
+                            (group.total_kv_size / count as u64) as i64,
+                            i64::MAX,
+                            1024,
+                            1024,
+                            1024,
+                            1024,
+                        )
+                        .unwrap();
+                        let range = splitter.SplitOneRangesGroup().unwrap();
+                        splitter.Close().unwrap();
+                        assert!(range.end_key_of_group.is_empty());
+                        Ok((
+                            1,
+                            vec![RangeSplit {
+                                data_files: range.data_files,
+                                stat_files: range.stat_files,
+                                interior_job_keys: range.interior_range_job_keys,
+                                interior_region_keys: range.interior_region_split_keys,
+                                end_key: None,
+                            }],
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                42,
+                scheduler.task_meta.summary.as_ref().unwrap().index_kv_size
+            );
+            assert_eq!(1, plan.len());
+            write_external_backfill_subtask_meta(Some(&mut store), &mut plan[0], "plan/0").unwrap();
+            let m = decode_backfill_subtask_meta(Some(&store), &plan[0].marshal()).unwrap();
+            assert_eq!(1, m.meta_groups.len());
+            assert_eq!(size, m.meta_groups[0].total_kv_size, "node count {nodes}");
+            assert_eq!(kv.start_key, m.meta_groups[0].start_key);
+            assert_eq!(kv.end_key, m.meta_groups[0].end_key);
+            assert_eq!(&m.data_files, std::slice::from_ref(data));
+            assert_eq!(&m.stat_files, std::slice::from_ref(stat));
+            assert_eq!(vec![10], m.element_ids);
+        }
+    }
+    store.0.Close();
+}
+
+// 让 SST 写入、范围切分和子任务元数据读写共享同一临时目录。
+#[derive(Clone)]
+struct IngestStore(Arc<LocalStorage>);
+
+impl WriterSink for IngestStore {
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.0
+            .WriteFile(&Context::default(), path, data)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl ExternalMetaStorage for IngestStore {
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.0
+            .ReadFile(&Context::default(), path)
+            .map_err(|e| e.to_string())
+    }
+    fn write(&mut self, path: &str, value: &[u8]) -> Result<(), String> {
+        self.write_file(path, value)
+    }
+}
+
+impl globalsort::Storage for IngestStore {
+    fn record_format(&self) -> globalsort::RecordFormat {
+        globalsort::RecordFormat::GoBigEndian64
+    }
+    fn read(&self, path: &str) -> globalsort::Result<Vec<u8>> {
+        ExternalMetaStorage::read(self, path).map_err(globalsort::Error::InvalidData)
+    }
+    fn write(&self, path: &str, value: Vec<u8>) -> globalsort::Result<()> {
+        self.write_file(path, &value)
+            .map_err(globalsort::Error::InvalidData)
+    }
+    fn delete_files(&self, paths: &[String]) -> globalsort::Result<()> {
+        self.0
+            .DeleteFiles(&Context::default(), paths)
+            .map_err(|e| globalsort::Error::InvalidData(e.to_string()))
+    }
+    fn list_prefix(&self, prefix: &str) -> globalsort::Result<Vec<String>> {
+        let mut files = Vec::new();
+        self.0
+            .WalkDir(&Context::default(), None, &mut |path, _| {
+                if path.starts_with(prefix) {
+                    files.push(path.to_owned());
+                }
+                Ok(())
+            })
+            .map_err(|e| globalsort::Error::InvalidData(e.to_string()))?;
+        Ok(files)
+    }
 }
 
 #[test]
