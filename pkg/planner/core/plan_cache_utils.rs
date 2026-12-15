@@ -415,6 +415,8 @@ pub struct PlanCacheStmt<ColumnInfo = (), Executor = (), FastPlan = ()> {
     pub PointGet: PointGetExecutorCache<ColumnInfo, Executor, FastPlan>,
     pub SchemaVersion: i64,
     pub RelateVersion: HashMap<i64, u64>,
+    pub(crate) snapshot_version: Option<HashMap<i64, u64>>,
+    pub(crate) metadata_lock_failed: bool,
     pub StmtCacheable: bool,
     pub UncacheableReason: String,
     pub HasUsePlanCacheHint: bool,
@@ -446,6 +448,8 @@ impl<ColumnInfo, Executor, FastPlan> Default for PlanCacheStmt<ColumnInfo, Execu
             PointGet: PointGetExecutorCache::default(),
             SchemaVersion: 0,
             RelateVersion: HashMap::new(),
+            snapshot_version: None,
+            metadata_lock_failed: false,
             StmtCacheable: false,
             UncacheableReason: String::new(),
             HasUsePlanCacheHint: false,
@@ -476,6 +480,25 @@ impl<ColumnInfo, Executor, FastPlan> PlanCacheStmt<ColumnInfo, Executor, FastPla
             StmtText: stmt_text.into(),
             ..Self::default()
         }
+    }
+
+    /// Named EXECUTE also indexes plans by this part of the planner key.
+    pub fn AppendSchemaKey(&self, key: &mut Vec<u8>, global_version: i64) {
+        if let Some(snapshot) = &self.snapshot_version {
+            key.reserve(16 + (self.RelateVersion.len() + snapshot.len()) * 16);
+            encode_i64(key, 0);
+        } else {
+            encode_i64(key, global_version);
+        }
+        HashInt64Uint64Map(key, &self.RelateVersion);
+        if let Some(snapshot) = &self.snapshot_version {
+            encode_i64(key, snapshot.len() as i64);
+            HashInt64Uint64Map(key, snapshot);
+        }
+    }
+
+    pub fn MetadataLockFailed(&self) -> bool {
+        self.metadata_lock_failed
     }
 
     /// 返回语句中收集到的 LIMIT 列表。
@@ -815,8 +838,7 @@ pub fn NewPlanCacheKeyWithMatchedBinding<ColumnInfo, Executor, FastPlan>(
     key.extend_from_slice(context.host_name.as_bytes());
     key.extend_from_slice(statement_database.as_bytes());
     key.extend_from_slice(statement.StmtText.as_bytes());
-    encode_i64(&mut key, statement.SchemaVersion);
-    HashInt64Uint64Map(&mut key, &statement.RelateVersion);
+    statement.AppendSchemaKey(&mut key, statement.SchemaVersion);
     key.extend_from_slice(context.partition_prune_mode.as_bytes());
     encode_i64(&mut key, latest_schema_version);
     encode_i64(&mut key, context.sql_mode as i64);

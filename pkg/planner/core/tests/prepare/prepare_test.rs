@@ -1355,3 +1355,92 @@ fn test_prepare_cache_privilege_changes() {
     .Check(vec![vec!["3"]]);
     tk.MustExec("drop user 'prepare_user'@'localhost'", Vec::new());
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestPlanCacheWithUnrelatedSchemaChange() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store.clone());
+    let mut ddl = TestKit::new(store);
+    tk.MustExec("use test", vec![]);
+    ddl.MustExec("use test", vec![]);
+    tk.MustExec("create table t (a int, b int)", vec![]);
+    tk.MustExec("insert into t values (1, 10), (2, 20)", vec![]);
+    tk.MustExec("set @@tidb_enable_prepared_plan_cache=1", vec![]);
+    tk.MustExec("prepare stmt from 'select * from t where a < ?'", vec![]);
+    tk.MustExec("set @a = 2", vec![]);
+    let mut check = |hit: &str| {
+        tk.MustQuery("execute stmt using @a", vec![])
+            .Check(vec![vec!["1", "10"]]);
+        tk.MustQuery("select @@last_plan_from_cache", vec![])
+            .Check(vec![vec![hit]]);
+    };
+    check("0");
+    check("1");
+    ddl.MustExec("create table unrelated (a int)", vec![]);
+    check("1");
+    ddl.MustExec("alter table t add index idx_a (a)", vec![]);
+    check("0");
+    check("1");
+}
+
+#[test]
+fn test_explainfor_unrelated_schema_change() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    tk.MustExec("use test", vec![]);
+    tk.MustExec("set tidb_enable_prepared_plan_cache=1", vec![]);
+    tk.MustExec("create table t(a int)", vec![]);
+    tk.MustExec("prepare stmt from 'select * from t;'", vec![]);
+    tk.MustQuery("execute stmt", vec![])
+        .Check(Vec::<Vec<String>>::new());
+    tk.MustQuery("execute stmt", vec![])
+        .Check(Vec::<Vec<String>>::new());
+    tk.MustQuery("select @@last_plan_from_cache", vec![])
+        .Check(vec![vec!["1"]]);
+    tk.MustExec("create database plan_cache", vec![]);
+    tk.MustExec("use plan_cache", vec![]);
+    tk.MustExec("create table t(a int)", vec![]);
+    tk.MustExec("insert into t values(1)", vec![]);
+    tk.MustQuery("execute stmt", vec![])
+        .Check(Vec::<Vec<String>>::new());
+    tk.MustQuery("select @@last_plan_from_cache", vec![])
+        .Check(vec![vec!["1"]]);
+    tk.MustExec("alter table t add column b int", vec![]);
+    tk.MustQuery("execute stmt", vec![])
+        .Check(Vec::<Vec<String>>::new());
+    tk.MustQuery("select @@last_plan_from_cache", vec![])
+        .Check(vec![vec!["1"]]);
+}
+
+#[test]
+fn test_explainfor_unrelated_schema_change_non_prepared_and_rc() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store.clone());
+    let mut ddl = TestKit::new(store);
+    tk.MustExec("use test", vec![]);
+    ddl.MustExec("use test", vec![]);
+    tk.MustExec("create table t(a int)", vec![]);
+    tk.MustExec("insert into t values(1)", vec![]);
+    tk.MustExec(
+        "set @@session.tidb_enable_non_prepared_plan_cache=1",
+        vec![],
+    );
+    let check = |tk: &mut TestKit, hit: &str| {
+        tk.MustQuery("select * from t where a < 2", vec![])
+            .Check(vec![vec!["1"]]);
+        tk.MustQuery("select @@last_plan_from_cache", vec![])
+            .Check(vec![vec![hit]]);
+    };
+    check(&mut tk, "0");
+    check(&mut tk, "1");
+    ddl.MustExec("create table unrelated (a int)", vec![]);
+    check(&mut tk, "1");
+    ddl.MustExec("alter table t add index idx_a (a)", vec![]);
+    check(&mut tk, "0");
+    tk.MustExec("set transaction_isolation='READ-COMMITTED'", vec![]);
+    check(&mut tk, "0");
+    check(&mut tk, "1");
+    ddl.MustExec("create table unrelated_rc (a int)", vec![]);
+    check(&mut tk, "0");
+}

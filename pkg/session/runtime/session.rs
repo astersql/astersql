@@ -400,7 +400,7 @@ pub(super) struct SessionState {
     pub(super) prepared_plan_cache: bool,
     /// Go `tidb_enable_non_prepared_plan_cache` and its session-local normalized keys.
     pub(super) non_prepared_plan_cache: bool,
-    pub(super) non_prepared_plan_cache_keys: HashSet<String>,
+    pub(super) non_prepared_plan_cache_keys: HashSet<(String, String, Vec<u8>)>,
     /// Go `tidb_mem_arbitrator_wait_averse`.
     pub(super) mem_arbitrator_wait_averse: String,
     /// Session-local mock of the GLOBAL memory OOM action.
@@ -464,15 +464,15 @@ pub(super) struct NamedPreparedStatement {
     pub(super) database: String,
     pub(super) table_metadata: Rc<RefCell<astersql_planner_core::PlanCacheStmt>>,
     pub(super) planned: bool,
-    /// Catalog version of the plan recorded by the last successful EXECUTE.
-    pub(super) planned_catalog_version: Option<u64>,
+    /// Encoded schema key of the plan recorded by the last successful EXECUTE.
+    pub(super) planned_catalog_version: Option<Vec<u8>>,
     /// Parameter-shape class used by point/range plan selection regressions.
     pub(super) last_parameter_shape: Option<bool>,
     /// Cached transaction contexts: `(in_transaction, has_dirty_tables)`.
     pub(super) cached_transaction_contexts: HashSet<(bool, bool)>,
     /// Canonical physical plan cache entry for a SELECT executed through ExecStmt.
     pub(super) typed_plan_id: Option<u64>,
-    pub(super) typed_plan_catalog_version: Option<u64>,
+    pub(super) typed_plan_catalog_version: Option<Vec<u8>>,
 }
 
 impl SessionState {

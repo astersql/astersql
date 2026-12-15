@@ -343,11 +343,17 @@ impl DdlMetadataService {
         // UpdateTS at its parser default (zero), which broke metadata cloning
         // checks and made INFORMATION_SCHEMA create/update timestamps stale.
         for (database, table) in &mut change.new_tables {
+            // This catalog bypasses TransactionMutator::update_table. Preserve
+            // its revision contract for plans keyed by existing table IDs.
+            if let Some((_, old)) = change.old_tables.iter().find(|(_, old)| old.ID == table.ID) {
+                table.Revision = old.Revision.wrapping_add(1);
+            }
             table.UpdateTS = start_ts;
             if let Some(catalog_table) = catalog
                 .tables
                 .get_mut(&(database.clone(), catalog_table_name(&table)))
             {
+                catalog_table.Revision = table.Revision;
                 catalog_table.UpdateTS = start_ts;
             }
         }

@@ -172,3 +172,77 @@ fn test_plan_cache_preprocess_commit_87d45a1() {
     assert_eq!(err.message, "Schema change caused error: missing");
     assert!(stmt.RelateVersion.is_empty());
 }
+
+#[test]
+fn test_plan_cache_preprocess_commit_40c5806() {
+    use crate::{NewPlanCacheKey, PlanCacheKeyContext, PlanCacheTable, planCachePreprocess};
+    let table = PlanCacheTable {
+        database: ast::NewCIStr("db"),
+        name: ast::NewCIStr("t"),
+        id: 7,
+        revision: 3,
+        ..Default::default()
+    };
+    let mut stmt = PlanCacheStmt::new(ast::misc::Prepared::default(), "select * from t");
+    stmt.SetDBNameAndTbls(
+        vec![table.database.clone()],
+        vec![table.name.clone()],
+        vec![table.clone()],
+    );
+    stmt.StmtCacheable = true;
+    stmt.SchemaVersion = 10;
+    let key = |stmt: &PlanCacheStmt| {
+        NewPlanCacheKey(&PlanCacheKeyContext::default(), stmt)
+            .unwrap()
+            .key
+            .unwrap()
+    };
+    planCachePreprocess(&mut stmt, |_, _| Ok(table.clone()), Some).unwrap();
+    let refresh = |stmt: &mut PlanCacheStmt, revision| {
+        crate::planCacheSnapshotVersions(stmt, true, true, true, |db, t| {
+            assert_eq!(db.L, "db");
+            assert_eq!(t.revision, 3);
+            Some((t.id, revision))
+        });
+    };
+    let global = key(&stmt);
+    refresh(&mut stmt, 1);
+    let first = key(&stmt);
+    assert_ne!(first, global);
+    stmt.SchemaVersion += 1;
+    assert_eq!(first, key(&stmt));
+
+    refresh(&mut stmt, 2);
+    assert_ne!(first, key(&stmt));
+    stmt.SchemaVersion = 10;
+    for (enabled, rr, read_only, locking, cacheable) in [
+        (false, true, true, false, true),
+        (true, false, true, false, true),
+        (true, true, false, false, true),
+        (true, true, true, true, true),
+        (true, true, true, false, false),
+    ] {
+        refresh(&mut stmt, 1);
+        stmt.ForUpdateRead = locking;
+        stmt.StmtCacheable = cacheable;
+        crate::planCacheSnapshotVersions(&mut stmt, enabled, rr, read_only, |_, _| {
+            panic!("ineligible")
+        });
+        assert_eq!(global, key(&stmt));
+        stmt.ForUpdateRead = false;
+        stmt.StmtCacheable = true;
+    }
+    for original in [None, Some((8, 1))] {
+        refresh(&mut stmt, 1);
+        crate::planCacheSnapshotVersions(&mut stmt, true, true, true, |_, _| original);
+        assert_eq!(global, key(&stmt));
+    }
+    refresh(&mut stmt, 1);
+    planCachePreprocess(&mut stmt, |_, _| Ok(table.clone()), |_| None).unwrap();
+    refresh(&mut stmt, 1);
+    assert!(stmt.snapshot_version.is_none());
+    assert!(stmt.MetadataLockFailed());
+    planCachePreprocess(&mut stmt, |_, _| Ok(table.clone()), Some).unwrap();
+    refresh(&mut stmt, 1);
+    assert_eq!(first, key(&stmt));
+}

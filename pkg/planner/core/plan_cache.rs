@@ -64,6 +64,8 @@ pub fn planCachePreprocess(
     mut lock: impl FnMut(crate::PlanCacheTable) -> Option<crate::PlanCacheTable>,
 ) -> Result<bool, crate::PlanCacheError> {
     // Removing old IDs one at a time would erase an earlier entry after a swap.
+    stmt.snapshot_version = None;
+    stmt.metadata_lock_failed = false;
     stmt.RelateVersion.clear();
     let mut changed = false;
     for i in 0..stmt.DBName().len() {
@@ -72,6 +74,7 @@ pub fn planCachePreprocess(
         })?;
         let id = table.id;
         let Some(current) = lock(table) else {
+            stmt.metadata_lock_failed = true;
             stmt.RelateVersion.insert(id, u64::MAX);
             changed = true;
             continue;
@@ -86,4 +89,38 @@ pub fn planCachePreprocess(
         stmt.PointGet.TakeColumnInfos();
     }
     Ok(changed)
+}
+
+/// Finish preprocessing using the original transaction schema, without MDL overrides.
+/// The resolver returns None for views, virtual tables and missing snapshot tables.
+pub fn planCacheSnapshotVersions(
+    stmt: &mut PlanCacheStmt,
+    cache_enabled: bool,
+    repeatable_read: bool,
+    read_only: bool,
+    mut resolve: impl FnMut(&crate::ast::CIStr, &crate::PlanCacheTable) -> Option<(i64, u64)>,
+) {
+    stmt.snapshot_version = None;
+    if !stmt.StmtCacheable
+        || !cache_enabled
+        || stmt.metadata_lock_failed
+        || !repeatable_read
+        || stmt.ForUpdateRead
+        || !read_only
+        || stmt.Tbls().is_empty()
+        || stmt.Tbls().len() != stmt.RelateVersion.len()
+    {
+        return;
+    }
+    let mut versions = std::collections::HashMap::with_capacity(stmt.Tbls().len());
+    for (db, table) in stmt.DBName().iter().zip(stmt.Tbls()) {
+        let Some((id, revision)) = resolve(db, table) else {
+            return;
+        };
+        if id != table.id || !stmt.RelateVersion.contains_key(&id) {
+            return;
+        }
+        versions.insert(id, revision);
+    }
+    stmt.snapshot_version = Some(versions);
 }
