@@ -792,6 +792,102 @@ pub trait SystemTableExecutor {
     fn execute(&mut self, sql: &str) -> Result<()>;
 }
 
+impl crate::client::SnapClient {
+    /// Run the optional privilege check before NULL checks and REPLACE on the same session.
+    pub fn ReplaceTemporaryTableToSystable(
+        &self,
+        session: &mut dyn SystemTableExecutor,
+        db: &str,
+        temporary_db: &str,
+        upstream: &model::TableInfo,
+        downstream: &model::TableInfo,
+    ) -> Result<()> {
+        if self.GetCheckPrivilegeTableRowsCollateCompatibility() {
+            checkPrivilegeTableRowsCollateCompatibility(
+                session,
+                db,
+                &upstream.Name.L,
+                upstream,
+                downstream,
+            )?;
+        }
+        ReplaceTemporaryTableToSystable(session, db, temporary_db, upstream, downstream)
+    }
+}
+
+fn checkPrivilegeTableRowsCollateCompatibility(
+    session: &mut dyn SystemTableExecutor,
+    db: &str,
+    table: &str,
+    upstream: &model::TableInfo,
+    downstream: &model::TableInfo,
+) -> Result<()> {
+    let tables = collateCompatibilityTables();
+    let Some(pair) = tables.get(db).and_then(|tables| tables.get(table)) else {
+        return Ok(());
+    };
+    let required = |col: &&model::ColumnInfo| pair.columns.contains(col.Name.L.as_str());
+    let check_count = |side: &str, count: usize| {
+        if count != pair.columns.len() {
+            return Err(berrors::ErrRestoreIncompatibleSys(format!(
+                "incompatible column collate, {side} table {db}.{table} has only {count} columns with collate utf8mb4_bin"
+            )));
+        }
+        Ok(())
+    };
+    let mut collations = HashMap::with_capacity(pair.columns.len());
+    let mut count = 0;
+    for col in upstream.Columns.iter().filter(required) {
+        if !matches!(col.Collate.as_str(), "utf8mb4_bin" | "utf8mb4_general_ci") {
+            return Err(berrors::ErrRestoreIncompatibleSys(format!(
+                "incompatible column collate, upstream table {db}.{table} column {} collate is {} but should be utf8mb4_bin",
+                col.Name.L, col.Collate
+            )));
+        }
+        collations.insert(&col.Name.L, &col.Collate);
+        count += 1;
+    }
+    check_count("upstream", count)?;
+
+    // Upgraded clusters may retain binary columns. Only conversions can merge rows.
+    let matched = downstream
+        .Columns
+        .iter()
+        .filter(|col| collations.get(&col.Name.L).copied() == Some(&col.Collate))
+        .count();
+    if matched == pair.columns.len() {
+        return Ok(());
+    }
+
+    let mut count = 0;
+    for col in downstream.Columns.iter().filter(required) {
+        if col.Collate != "utf8mb4_general_ci" {
+            return Err(berrors::ErrRestoreIncompatibleSys(format!(
+                "incompatible column collate, downstream table {db}.{table} column {} collate is {} but should be utf8mb4_general_ci",
+                col.Name.L, col.Collate
+            )));
+        }
+        count += 1;
+    }
+    check_count("downstream", count)?;
+
+    let mut query = |sql: &str| {
+        let context = "failed to get the count of privilege rows";
+        session
+            .query_count(sql)
+            .map_err(|err| Error::Annotate(err, context))?
+            .ok_or_else(|| Error::new(context))
+    };
+    let before = query(pair.upstreamCollateSQL)?;
+    let after = query(pair.downstreamCollateSQL)?;
+    if before != after {
+        return Err(Error::new(format!(
+            "there are duplicated rows with collate utf8mb4_general_ci [upstream count {before} != downstream count {after}]"
+        )));
+    }
+    Ok(())
+}
+
 /// Logical restore into an existing system table after collation checks.
 pub fn ReplaceTemporaryTableToSystable(
     session: &mut dyn SystemTableExecutor,

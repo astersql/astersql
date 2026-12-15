@@ -369,6 +369,136 @@ fn test_check_privilege_table_rows_collate_compatibility() {
     let columns_priv = mysql.get("columns_priv").expect("columns_priv");
     assert!(columns_priv.columns.contains("column_name"));
 
+    use crate::systable_restore::SystemTableExecutor;
+    struct Privileges {
+        rows: Vec<Vec<&'static str>>,
+        queries: Vec<String>,
+        writes: usize,
+    }
+    impl SystemTableExecutor for Privileges {
+        fn query_count(&mut self, sql: &str) -> Result<Option<i64>, Error> {
+            self.queries.push(sql.into());
+            let count = if sql.contains("GROUP BY") {
+                self.rows
+                    .iter()
+                    .map(|row| {
+                        // Only DB differs in these ASCII fixtures.
+                        (row[0], row[1].to_ascii_lowercase(), &row[2..])
+                    })
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            } else {
+                self.rows.len()
+            };
+            Ok(Some(count as i64))
+        }
+        fn execute(&mut self, sql: &str) -> Result<(), Error> {
+            assert!(sql.contains("REPLACE"));
+            self.writes += 1;
+            Ok(())
+        }
+    }
+    for (name, width) in [("db", 3), ("tables_priv", 4), ("columns_priv", 5)] {
+        let names = ["Host", "DB", "User", "Table_name", "Column_name"];
+        let upstream = table(
+            name,
+            names[..width]
+                .iter()
+                .map(|n| col(n, "utf8mb4_bin"))
+                .collect(),
+        );
+        let mut downstream = upstream.clone();
+        downstream.Columns.reverse();
+        let mut session = Privileges {
+            rows: ["test", "Test"]
+                .map(|db| ["%", db, "newroot", "ta1", "ca1"][..width].to_vec())
+                .into(),
+            queries: vec![],
+            writes: 0,
+        };
+        let restore =
+            |session: &mut Privileges, source: &model::TableInfo, target: &model::TableInfo| {
+                rc.ReplaceTemporaryTableToSystable(
+                    session,
+                    "mysql",
+                    "__TiDB_BR_Temporary_mysql",
+                    source,
+                    target,
+                )
+            };
+        restore(&mut session, &upstream, &downstream).unwrap();
+        assert_eq!(session.writes, 1);
+        assert!(session.queries.is_empty());
+
+        let mut missing_up = upstream.clone();
+        let mut missing_down = downstream.clone();
+        missing_up.Columns.retain(|c| c.Name.L != "db");
+        missing_down.Columns.retain(|c| c.Name.L != "db");
+        assert!(restore(&mut session, &missing_up, &downstream).is_err());
+        assert!(restore(&mut session, &upstream, &missing_down).is_err());
+        let mut unsupported = upstream.clone();
+        unsupported.Columns[1].Collate = "utf8mb4_unicode_ci".into();
+        assert!(restore(&mut session, &unsupported, &unsupported.clone()).is_err());
+        assert!(session.queries.is_empty());
+
+        let pair = &mysql[name];
+        for column in &mut downstream.Columns {
+            if pair.columns.contains(column.Name.L.as_str()) {
+                column.Collate = "utf8mb4_general_ci".into();
+            }
+        }
+        let err = restore(&mut session, &upstream, &downstream).unwrap_err();
+        assert!(err.to_string().contains("duplicated rows"));
+        assert_eq!(
+            session.queries,
+            [pair.upstreamCollateSQL, pair.downstreamCollateSQL]
+        );
+        session.queries.clear();
+        let err = restore(&mut session, &downstream, &upstream).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("collate is utf8mb4_bin but should be utf8mb4_general_ci")
+        );
+        assert_eq!(session.writes, 1);
+        session.rows.retain(|row| row[1] != "Test");
+        restore(&mut session, &downstream, &downstream.clone()).unwrap();
+        assert!(session.queries.is_empty());
+        assert_eq!(session.writes, 2);
+        restore(&mut session, &upstream, &downstream).unwrap();
+        assert_eq!(session.writes, 3);
+        assert_eq!(
+            session.queries,
+            [pair.upstreamCollateSQL, pair.downstreamCollateSQL]
+        );
+
+        if width > 3 {
+            // A mixed schema must match by column name, even after reordering.
+            let mut mixed = upstream.clone();
+            mixed.Columns[1].Collate = "utf8mb4_general_ci".into();
+            let mut reordered = mixed.clone();
+            reordered.Columns.reverse();
+            session.queries.clear();
+            restore(&mut session, &mixed, &reordered).unwrap();
+            assert!(session.queries.is_empty());
+            assert!(restore(&mut session, &upstream, &reordered).is_err());
+        }
+        let writes = session.writes;
+        let mut unchecked = NewRestoreClientForTest();
+        unchecked.SetCheckPrivilegeTableRowsCollateCompatibility(false);
+        session.queries.clear();
+        unchecked
+            .ReplaceTemporaryTableToSystable(
+                &mut session,
+                "mysql",
+                "__TiDB_BR_Temporary_mysql",
+                &downstream,
+                &upstream,
+            )
+            .unwrap();
+        assert!(session.queries.is_empty());
+        assert_eq!(session.writes, writes + 1);
+    }
+
     // The helper accepts only the exact Go migration direction and table column.
     assert!(!checkSysTableColumnCollateCompatibility(
         "mysql",
