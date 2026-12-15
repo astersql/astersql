@@ -26,43 +26,43 @@ pub use crate::bootstrap::TableBasicInfo;
 pub const DDLJobTables: [TableBasicInfo; 3] = [
     TableBasicInfo {
         id: astersql_meta_metadef::TiDBDDLJobTableID,
-        name: "tidb_ddl_job",
+        name: astersql_meta_metadef::TiDBDDLJobTableName,
         create_sql: astersql_meta_metadef::CreateTiDBDDLJobTable,
     },
     TableBasicInfo {
         id: astersql_meta_metadef::TiDBDDLReorgTableID,
-        name: "tidb_ddl_reorg",
+        name: astersql_meta_metadef::TiDBDDLReorgTableName,
         create_sql: astersql_meta_metadef::CreateTiDBReorgTable,
     },
     TableBasicInfo {
         id: astersql_meta_metadef::TiDBDDLHistoryTableID,
-        name: "tidb_ddl_history",
+        name: astersql_meta_metadef::TiDBDDLHistoryTableName,
         create_sql: astersql_meta_metadef::CreateTiDBDDLHistoryTable,
     },
 ];
 
 pub const MDLTables: [TableBasicInfo; 1] = [TableBasicInfo {
     id: astersql_meta_metadef::TiDBMDLInfoTableID,
-    name: "tidb_mdl_info",
+    name: astersql_meta_metadef::TiDBMDLInfoTableName,
     create_sql: astersql_meta_metadef::CreateTiDBMDLTable,
 }];
 
 pub const BackfillTables: [TableBasicInfo; 2] = [
     TableBasicInfo {
         id: astersql_meta_metadef::TiDBBackgroundSubtaskTableID,
-        name: "tidb_background_subtask",
+        name: astersql_meta_metadef::TiDBBackgroundSubtaskTableName,
         create_sql: astersql_meta_metadef::CreateTiDBBackgroundSubtaskTable,
     },
     TableBasicInfo {
         id: astersql_meta_metadef::TiDBBackgroundSubtaskHistoryTableID,
-        name: "tidb_background_subtask_history",
+        name: astersql_meta_metadef::TiDBBackgroundSubtaskHistoryTableName,
         create_sql: astersql_meta_metadef::CreateTiDBBackgroundSubtaskHistoryTable,
     },
 ];
 
 pub const DDLNotifierTables: [TableBasicInfo; 1] = [TableBasicInfo {
     id: astersql_meta_metadef::TiDBDDLNotifierTableID,
-    name: "tidb_ddl_notifier",
+    name: astersql_meta_metadef::TiDBDDLNotifierTableName,
     create_sql: astersql_meta_metadef::CreateTiDBDDLNotifierTable,
 }];
 

@@ -1251,9 +1251,6 @@ pub const CreateTiDBBackgroundSubtaskHistoryTable: &str = r###"create table mysq
 		summary json,
 		key idx_task_key(task_key),
 		key idx_state_update_time(state_update_time))"###;
-// NotifierTableName is `tidb_ddl_notifier`.
-/// `tidb_ddl_notifier` 表名常量。
-pub const NotifierTableName: &str = "tidb_ddl_notifier";
 // CreateTiDBDDLNotifierTable is the CREATE TABLE SQL of `tidb_ddl_notifier`.
 /// 创建 `mysql.tidb_ddl_notifier` 的 SQL。
 pub const CreateTiDBDDLNotifierTable: &str = r###"CREATE TABLE mysql.tidb_ddl_notifier (
@@ -1363,3 +1360,85 @@ pub const CreateTiDBStorageClassTransitionHistoryTable: &str = r###"CREATE TABLE
 		PRIMARY KEY (table_id, start_ts, direction),
 		KEY idx_state_table_id (state, table_id),
 		KEY idx_finish_time_table_id (finish_time, table_id))"###;
+
+/// Bootstrap and DDL share these canonical lower-case names. Views are excluded.
+macro_rules! builtin_mysql_tables {
+    ($($name:ident = $value:literal),+ $(,)?) => {
+        $(pub const $name: &str = $value;)+
+        pub const BuiltinMySQLTableNames: &[&str] = &[$($name),+];
+
+        /// Both arguments are the lower-case names from the parsed identifiers.
+        pub fn IsBuiltinSystemTable(schema: &str, table: &str) -> bool {
+            crate::IsSystemDB(schema) && matches!(table, $($value)|+)
+        }
+    };
+}
+
+builtin_mysql_tables! {
+    UserTableName = "user",
+    PasswordHistoryTableName = "password_history",
+    GlobalPrivTableName = "global_priv",
+    DBTableName = "db",
+    TablesPrivTableName = "tables_priv",
+    ColumnsPrivTableName = "columns_priv",
+    GlobalVariablesTableName = "global_variables",
+    TiDBTableName = "tidb",
+    HelpTopicTableName = "help_topic",
+    StatsMetaTableName = "stats_meta",
+    StatsHistogramsTableName = "stats_histograms",
+    StatsBucketsTableName = "stats_buckets",
+    GCDeleteRangeTableName = "gc_delete_range",
+    GCDeleteRangeDoneTableName = "gc_delete_range_done",
+    StatsFeedbackTableName = "stats_feedback",
+    RoleEdgesTableName = "role_edges",
+    DefaultRolesTableName = "default_roles",
+    BindInfoTableName = "bind_info",
+    StatsTopNTableName = "stats_top_n",
+    ExprPushdownBlacklistTableName = "expr_pushdown_blacklist",
+    OptRuleBlacklistTableName = "opt_rule_blacklist",
+    StatsExtendedTableName = "stats_extended",
+    StatsFMSketchTableName = "stats_fm_sketch",
+    GlobalGrantsTableName = "global_grants",
+    CapturePlanBaselinesBlacklistTableName = "capture_plan_baselines_blacklist",
+    ColumnStatsUsageTableName = "column_stats_usage",
+    TableCacheMetaTableName = "table_cache_meta",
+    AnalyzeOptionsTableName = "analyze_options",
+    StatsHistoryTableName = "stats_history",
+    StatsMetaHistoryTableName = "stats_meta_history",
+    AnalyzeJobsTableName = "analyze_jobs",
+    AdvisoryLocksTableName = "advisory_locks",
+    PlanReplayerStatusTableName = "plan_replayer_status",
+    PlanReplayerTaskTableName = "plan_replayer_task",
+    StatsTableLockedTableName = "stats_table_locked",
+    TiDBTTLTableStatusTableName = "tidb_ttl_table_status",
+    TiDBTTLTaskTableName = "tidb_ttl_task",
+    TiDBTTLJobHistoryTableName = "tidb_ttl_job_history",
+    TiDBGlobalTaskTableName = "tidb_global_task",
+    TiDBGlobalTaskHistoryTableName = "tidb_global_task_history",
+    TiDBImportJobsTableName = "tidb_import_jobs",
+    TiDBRunawayWatchTableName = "tidb_runaway_watch",
+    TiDBRunawayQueriesTableName = "tidb_runaway_queries",
+    TiDBTimersTableName = "tidb_timers",
+    TiDBRunawayWatchDoneTableName = "tidb_runaway_watch_done",
+    DistFrameworkMetaTableName = "dist_framework_meta",
+    RequestUnitByGroupTableName = "request_unit_by_group",
+    TiDBPITRIDMapTableName = "tidb_pitr_id_map",
+    TiDBRestoreRegistryTableName = "tidb_restore_registry",
+    IndexAdvisorResultsTableName = "index_advisor_results",
+    TiDBKernelOptionsTableName = "tidb_kernel_options",
+    TiDBWorkloadValuesTableName = "tidb_workload_values",
+    TiDBMaskingPolicyTableName = "tidb_masking_policy",
+    TiDBMViewRefreshInfoTableName = "tidb_mview_refresh_info",
+    TiDBMLogPurgeInfoTableName = "tidb_mlog_purge_info",
+    TiDBMViewRefreshHistTableName = "tidb_mview_refresh_hist",
+    TiDBMViewRefreshAlertTableName = "tidb_mview_refresh_alert",
+    TiDBMLogPurgeHistTableName = "tidb_mlog_purge_hist",
+    TiDBStorageClassTransitionHistoryTableName = "tidb_storage_class_transition_history",
+    TiDBDDLJobTableName = "tidb_ddl_job",
+    TiDBDDLReorgTableName = "tidb_ddl_reorg",
+    TiDBDDLHistoryTableName = "tidb_ddl_history",
+    TiDBMDLInfoTableName = "tidb_mdl_info",
+    TiDBBackgroundSubtaskTableName = "tidb_background_subtask",
+    TiDBBackgroundSubtaskHistoryTableName = "tidb_background_subtask_history",
+    TiDBDDLNotifierTableName = "tidb_ddl_notifier",
+}

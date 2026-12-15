@@ -66,7 +66,7 @@ pub fn PubSchemaChangeInTransaction(
 ) -> Result<(), Error> {
     crate::InsertSchemaChangeSQL(
         "mysql",
-        "tidb_ddl_notifier",
+        astersql_meta_metadef::TiDBDDLNotifierTableName,
         &SchemaChange {
             ddlJobID: ddl_job_id,
             subJobID: sub_job_id,

@@ -16,6 +16,9 @@
 //! DDL metadata changes, job lifecycle, and backfill operations.
 
 use super::*;
+use astersql_ddl::executor::{
+    is_system_schema_in_next_gen, is_system_table_in_next_gen, is_undroppable_table,
+};
 
 struct TruncatedGlobalIndexEntry {
     key: kv::Key,
@@ -1531,6 +1534,14 @@ impl ConcreteSession {
                     .local_temporary_auto_ids
                     .retain(|(table_id, _), _| *table_id != local.ID);
             } else {
+                if is_undroppable_table(&database, &table.Name.L)
+                    && self.domain.table_by_name(&database, &table.Name.L).is_ok()
+                {
+                    return Err(SessionError::new(format!(
+                        "[ddl:8267]Drop tidb system table '{}.{}' is forbidden",
+                        database, table.Name.L
+                    )));
+                }
                 if statement.IfExists
                     && self
                         .runtime_stats_table(&database, relation_name(table))
@@ -1662,6 +1673,14 @@ impl ConcreteSession {
             if !destination_exists {
                 return Err(SessionError::new(format!(
                     "unknown database {new_database}"
+                )));
+            }
+            // Earlier pairs can move the same table across schemas. Its snapshot
+            // name no longer identifies the source of this pair.
+            if is_system_table_in_next_gen(&old_database, &pair.OldTable.Name.L) {
+                return Err(SessionError::new(format!(
+                    "[ddl:8267]Rename system table '{}.{}' is forbidden",
+                    old_database, pair.OldTable.Name.L
                 )));
             }
             if let Ok(table) = self
@@ -2165,6 +2184,11 @@ impl ConcreteSession {
         statement: &ast::DropDatabaseStmt,
     ) -> SessionResult<()> {
         let name = statement.Name.to_ascii_lowercase();
+        if is_system_schema_in_next_gen(&name) {
+            return Err(SessionError::new(format!(
+                "[ddl:8267]Drop '{name}' database is forbidden"
+            )));
+        }
         if matches!(
             name.as_str(),
             "mysql" | "information_schema" | "performance_schema" | "sys" | "metrics_schema"
@@ -2612,6 +2636,17 @@ impl ConcreteSession {
                 database, statement.Table.Name.O
             )));
         }
+        if statement
+            .Specs
+            .iter()
+            .any(|spec| spec.Tp == ast::AlterTableType::Partition)
+            && is_system_table_in_next_gen(&database, &table)
+            && self.domain.table_by_name(&database, &table).is_ok()
+        {
+            return Err(SessionError::new(format!(
+                "[ddl:8267]Change system table '{database}.{table}' to partitioned table is forbidden"
+            )));
+        }
         // COMPRESSION='NONE' has no DDL job or metadata side effect.
         // Keep the existing option validation and table lookup in the inner path.
         if !statement.Specs.is_empty()
@@ -2985,6 +3020,8 @@ impl ConcreteSession {
                     let partition = astersql_ddl::BuildPartitionInfo(options).map_err(|error| {
                         session_error("build ALTER TABLE partition metadata", error)
                     })?;
+                    // Capture rows before the new partition IDs replace the old scan range.
+                    let rows = self.scan_registered_table(&table)?;
                     self.domain
                         .ddl_set_table_partitioning(
                             database,
@@ -2992,6 +3029,11 @@ impl ConcreteSession {
                             Some(partition),
                         )
                         .map_err(|error| session_error("ALTER TABLE PARTITION BY", error))?;
+                    let target = self
+                        .domain
+                        .table_by_name(database, &table.Name.L)
+                        .map_err(|error| session_error("load partitioned table", error))?;
+                    self.reorganize_partition_rows(&table, &target, &rows)?;
                     self.update_self_version_with_retry()?;
                     return Ok(());
                 }
@@ -3179,7 +3221,9 @@ impl ConcreteSession {
                         .ok_or_else(|| {
                             SessionError::new("exchange table metadata is unavailable")
                         })?;
-                    if astersql_meta_metadef::IsReservedID(exchange_info.ID) {
+                    if astersql_meta_metadef::IsReservedID(exchange_info.ID)
+                        || is_system_table_in_next_gen(new_database, &exchange_info.Name.L)
+                    {
                         return Err(SessionError::new(format!(
                             "[ddl:8267]Exchange partition on system table '{}.{}' is forbidden",
                             new_database, exchange_info.Name.L
@@ -5285,6 +5329,17 @@ impl ConcreteSession {
                 "42501",
                 "permission denied for table",
             ));
+        }
+        if is_system_table_in_next_gen(database, &statement.Table.Name.L)
+            && self
+                .domain
+                .table_by_name(database, &statement.Table.Name.L)
+                .is_ok()
+        {
+            return Err(SessionError::new(format!(
+                "[ddl:8267]Truncate system table '{}.{}' is forbidden",
+                database, statement.Table.Name.L
+            )));
         }
         if self.persistent_actions_enabled() {
             let info = self

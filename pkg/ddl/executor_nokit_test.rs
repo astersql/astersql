@@ -20,12 +20,12 @@
 // - `build_query_string_from_jobs`：把多个 DDL Job 的 SQL 语句拼接成一条查询串；
 // - `merge_create_table_jobs`：把同一 schema 下可合并的建表 Job 批量合并，
 //   以减少 DDL Job 数量、提升批量建表吞吐；
-// - `is_undroppable_table` / `is_undroppable_table_with_id`：判断某张表是否禁止删除
-//   （如系统表、保留全局 ID 范围内的表）。
+// - `is_undroppable_table`：判断某张表是否禁止删除
+//   （按库名、表名判断）。
 //
 
 use crate::ddl::{Job, JobState};
-use crate::executor::{is_undroppable_table, is_undroppable_table_with_id};
+use crate::executor::{is_system_schema_in_next_gen, is_undroppable_table};
 use crate::foreign_key::{RecoverTableForeignKeyError, prepare_recover_table_foreign_keys};
 use crate::job_submitter::{JobSpec, build_query_string_from_jobs, merge_create_table_jobs};
 use astersql_meta_model::{FKInfo, FKVersion0, FKVersion1, TableInfo as ModelTableInfo};
@@ -304,26 +304,40 @@ fn merge_create_table_jobs_balances_batches_of_at_most_eight() {
     assert!(merged.iter().all(|job| job.merged_jobs.len() <= 8));
 }
 
-/// 验证"禁止删除表"的判定规则与 Go 版本一致：
-/// 保留全局 ID 区间内的表、workload_schema 下的表以及 mysql 库中的
-/// 关键系统表（tidb、GC 删除区间表）都不允许被 DROP。
 #[test]
 fn undroppable_table_rules_match_go() {
-    // 保留的全局 ID 区间上下界：落在 (LOWER, UPPER] 内的表 ID 属于系统保留。
-    const UPPER: i64 = 0x0000_FFFF_FFFF_FFFF;
-    const LOWER: i64 = UPPER - 1000;
-
-    // 表 ID 落在保留区间内的表不可删除；普通 ID 的表可删除。
-    assert!(is_undroppable_table_with_id("test", "table", UPPER));
-    assert!(is_undroppable_table_with_id("test", "table", LOWER + 1));
-    assert!(!is_undroppable_table_with_id("test", "table", 100));
-    // workload_schema 库整体禁删；mysql 库中 tidb 与 GC（垃圾回收）
-    // 相关的 gc_delete_range 系列表禁删，其余表（如 user）可删除。
-    assert!(is_undroppable_table("workload_schema", "any_table"));
-    assert!(is_undroppable_table("mysql", "tidb"));
-    assert!(is_undroppable_table("mysql", "gc_delete_range"));
-    assert!(is_undroppable_table("mysql", "gc_delete_range_done"));
-    assert!(!is_undroppable_table("mysql", "user"));
-    assert!(!is_undroppable_table("test", "test_table"));
-    assert!(!is_undroppable_table("information_schema", "tables"));
+    let next_gen = astersql_config_kerneltype::IsNextGen();
+    for (schema, table, always, builtin) in [
+        ("workload_schema", "any_table", true, false),
+        ("mysql", "tidb", true, true),
+        ("mysql", "gc_delete_range", true, true),
+        ("mysql", "gc_delete_range_done", true, true),
+        ("mysql", "user", false, true),
+        ("MySQL", "UsEr", false, true),
+        ("mysql", "custom_table", false, false),
+        ("sys", "schema_unused_indexes", false, false),
+        ("test", "test_table", false, false),
+        ("information_schema", "tables", false, false),
+    ] {
+        assert_eq!(
+            is_undroppable_table(schema, table),
+            always || next_gen && builtin,
+            "{schema}.{table}"
+        );
+    }
+    for name in ["mysql", "sys", "test"] {
+        assert_eq!(
+            is_system_schema_in_next_gen(name),
+            next_gen && name != "test"
+        );
+    }
+    if next_gen {
+        let _guard = astersql_testkit_testfailpoint::enable(
+            "github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen",
+            "return(true)",
+        );
+        assert!(!is_system_schema_in_next_gen("sys"));
+        assert!(!is_undroppable_table("mysql", "user"));
+        assert!(is_undroppable_table("mysql", "tidb"));
+    }
 }

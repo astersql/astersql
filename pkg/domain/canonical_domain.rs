@@ -1413,6 +1413,7 @@ impl DdlMetadataService {
                 .cloned()
                 .ok_or_else(|| kv::errors::New(format!("unknown table {}.{}", key.0, key.1)))?;
             if let Some(partition) = partition.as_mut() {
+                ensure_partition_definitions(partition);
                 for definition in &mut partition.Definitions {
                     definition.ID = allocate_id(catalog);
                 }
@@ -2738,6 +2739,18 @@ fn allocate_id(catalog: &mut MetadataCatalog) -> i64 {
     catalog.next_id
 }
 
+/// HASH and KEY may specify only a count, with implicit names p0, p1, ...
+fn ensure_partition_definitions(partition: &mut astersql_meta_model::PartitionInfo) {
+    if partition.Definitions.is_empty() && partition.Num > 0 {
+        partition.Definitions = (0..partition.Num)
+            .map(|number| PartitionDefinition {
+                Name: ast::NewCIStr(&format!("p{number}")),
+                ..PartitionDefinition::default()
+            })
+            .collect();
+    }
+}
+
 /// 为表及分区定义补齐 / 校准物理 ID，并回写用户 ID 的 next_id 上界。
 /// metadef 的固定系统 ID 来自独立保留区间，不得把普通对象分配器推进到该区间。
 pub(crate) fn assign_table_physical_ids(catalog: &mut MetadataCatalog, table: &mut TableInfo) {
@@ -2757,14 +2770,7 @@ pub(crate) fn assign_table_physical_ids(catalog: &mut MetadataCatalog, table: &m
         column.PostgreSQLHasDefault = Some(column.PostgreSQLDefaultID.is_some());
     }
     if let Some(partition) = table.Partition.as_mut() {
-        if partition.Definitions.is_empty() && partition.Num > 0 {
-            partition.Definitions = (0..partition.Num)
-                .map(|number| PartitionDefinition {
-                    Name: ast::NewCIStr(&format!("p{number}")),
-                    ..PartitionDefinition::default()
-                })
-                .collect();
-        }
+        ensure_partition_definitions(partition);
         for definition in &mut partition.Definitions {
             if definition.ID <= 0 || definition.ID == table.ID {
                 definition.ID = allocate_id(catalog);

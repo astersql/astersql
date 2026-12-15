@@ -2181,6 +2181,7 @@ name = "astersql-ddl-notifier"
 version = "0.1.0"
 dependencies = [
  "astersql-ddl-session",
+ "astersql-meta-metadef",
  "astersql-meta-model",
  "astersql-parser-ast",
  "serde",
@@ -2453,6 +2454,7 @@ dependencies = [
  "astersql-kv",
  "astersql-meta",
  "astersql-meta-autoid",
+ "astersql-meta-metadef",
  "astersql-meta-model",
  "astersql-parser-ast",
  "astersql-parser-mysql",

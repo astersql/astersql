@@ -66,18 +66,22 @@ fn consistently(timeout: Duration, mut condition: impl FnMut() -> bool) {
 fn fresh_store(db: &str) -> Arc<dyn Store> {
     static NEXT_STORE_ID: AtomicUsize = AtomicUsize::new(0);
     OpenTableStore(
-        db,
-        format!(
-            "tidb_ddl_notifier_test_{}",
-            NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed)
-        ),
+        // OpenTableStore shares data per (database, table). Isolate the
+        // database for each test while exercising the real table name.
+        format!("{db}_{}", NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed)),
+        astersql_meta_metadef::TiDBDDLNotifierTableName,
     )
 }
 
 /// 验证向表存储发布多条变更后 List 可读回对应条数。
 #[test]
 fn test_publish_to_table_store() {
-    let store = fresh_store("mysql");
+    PubSchemaChangeInTransaction(1, -1, NewCreateTableEvent(table(1000, "t1")), |sql, _| {
+        assert!(sql.starts_with("INSERT INTO mysql.tidb_ddl_notifier ("));
+        Ok(())
+    })
+    .unwrap();
+    let store = OpenTableStore("mysql", astersql_meta_metadef::TiDBDDLNotifierTableName);
     let session = Session::default();
     PubSchemeChangeToStore(
         &session,
@@ -99,6 +103,10 @@ fn test_publish_to_table_store() {
     let (mut result, close) = store.List(Session::default());
     assert_eq!(result.Read(&mut changes).unwrap(), 2);
     close();
+    for job in [1, 2] {
+        store.DeleteAndCommit(&session, job, -1).unwrap();
+    }
+    assert_eq!(store.Count(), 0);
 }
 
 /// 基本 pub/sub：handler 先返回 NotReady 再成功，最终应按发布顺序看到全部事件。

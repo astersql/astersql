@@ -58,6 +58,23 @@ pub fn TestMySQLDBTables() {
         );
     }
     assert_eq!(versionedBootstrapSchemas[0].databases[0].tables.len(), 52);
+    use crate::ddl_tables::{BackfillTables, DDLJobTables, DDLNotifierTables, MDLTables};
+    use astersql_meta_metadef::IsBuiltinSystemTable;
+    for (db, view) in [
+        ("mysql", "schema_index_usage"),
+        ("mysql", "tidb_mdl_view"),
+        ("sys", "schema_unused_indexes"),
+    ] {
+        assert!(!IsBuiltinSystemTable(db, view));
+    }
+    for table in DDLJobTables
+        .iter()
+        .chain(&MDLTables)
+        .chain(&BackfillTables)
+        .chain(&DDLNotifierTables)
+    {
+        assert!(IsBuiltinSystemTable("mysql", table.name), "{}", table.name);
+    }
     let mut ids = systemDatabases
         .iter()
         .map(|database| database.id)
@@ -65,6 +82,12 @@ pub fn TestMySQLDBTables() {
     for schema in versionedBootstrapSchemas {
         for database in schema.databases {
             for table in database.tables {
+                assert!(
+                    IsBuiltinSystemTable(database.name, table.name),
+                    "{}.{}",
+                    database.name,
+                    table.name
+                );
                 assert!(table.create_sql.contains("IF NOT EXISTS mysql."));
                 ids.push(table.id);
             }

@@ -5346,74 +5346,10 @@ pub fn test_get_reverse_key() {
 #[test]
 pub fn test_forbidden_ddl_in_next_gen() {
     let _serial = serial_parity_guard();
-    // test_forbidden_ddl_in_next_gen 对应 Go 函数 TestForbiddenDDLInNextGen(t *testing.T) 。
-    // 保留 Go testing.T 步骤映射；本函数末尾执行对应的真实 Rust 集成场景。
-    // 测试使用真实 MockStore/TestKit；仅 Go 的外部 TiKV/TiFlash 服务由内存边界替代。
-    let _steps = &[
-        GoTestStep {
-            action: "MustExec",
-            detail: r########"tk.MustExec("use test")"########,
-        },
-        GoTestStep {
-            action: "MustExec",
-            detail: r########"tk.MustExec("create table t(id int)")"########,
-        },
-        GoTestStep {
-            action: "ExecToErr",
-            detail: r########"require.ErrorIs(t, tk.ExecToErr(sql), dbterror.ErrForbiddenDDL)"########,
-        },
-    ];
-    record_go_test_steps("TestForbiddenDDLInNextGen", _steps);
-
-    // 以下原始 Go 函数体按声明就近保留，供后续把记录的外部依赖逐步接到真正 Rust API。
-    keep_go_source(
-        "TestForbiddenDDLInNextGen",
-        r########"	if kerneltype.IsClassic() {
-		t.Skip("those forbidden DDLs are only for next-gen")
-	}
-	store, _ := testkit.CreateMockStoreAndDomain(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table t(id int)")
-	tk.MustExec(`CREATE TABLE IF NOT EXISTS pt (
-		table_id BIGINT(64) NOT NULL,
-		sample_num BIGINT(64) NOT NULL DEFAULT 0,
-		sample_rate DOUBLE NOT NULL DEFAULT -1,
-		buckets BIGINT(64) NOT NULL DEFAULT 0,
-		topn BIGINT(64) NOT NULL DEFAULT -1,
-		column_choice enum('DEFAULT','ALL','PREDICATE','LIST') NOT NULL DEFAULT 'DEFAULT',
-		column_ids TEXT(19372),
-		PRIMARY KEY (table_id) CLUSTERED
-	) partition by range(table_id)(partition p0 values less than MAXVALUE);`)
-
-	for _, sql := range []string{
-		`drop database sys`,
-		`drop database mysql`,
-		`drop table mysql.tidb_global_task`,
-		`truncate table mysql.tidb_global_task`,
-		`rename table mysql.tidb_global_task to test.t1`,
-		`rename table test.t to test.t1, mysql.tidb_global_task to test.t2`,
-		`alter table mysql.analyze_options partition by hash(table_id) partitions 8`,
-		`alter table pt exchange partition p0 with table mysql.analyze_options`,
-	} {
-		t.Run(sql, func(t *testing.T) {
-			require.ErrorIs(t, tk.ExecToErr(sql), dbterror.ErrForbiddenDDL)
-		})
-	}"########,
-    );
-
     if astersql_config_kerneltype::IsClassic() {
         return;
     }
-    let (store, _) = create_mock_store();
-    let mut tk = astersql_testkit::TestKit::new(store);
-    tk.MustExec("use test", Vec::new());
-    tk.MustExec("create table t(id int)", Vec::new());
-    tk.MustExec(
-        "create table pt(table_id bigint not null primary key clustered) partition by range(table_id)(partition p0 values less than maxvalue)",
-        Vec::new(),
-    );
-    for sql in [
+    let forbidden = [
         "drop database sys",
         "drop database mysql",
         "drop table mysql.tidb_global_task",
@@ -5422,9 +5358,168 @@ pub fn test_forbidden_ddl_in_next_gen() {
         "rename table test.t to test.t1, mysql.tidb_global_task to test.t2",
         "alter table mysql.analyze_options partition by hash(table_id) partitions 8",
         "alter table pt exchange partition p0 with table mysql.analyze_options",
-    ] {
-        let error = tk.Exec(sql, Vec::new()).unwrap_err();
-        assert!(error.message().starts_with("[ddl:8267]"), "{error:?}");
+        "DROP TABLE IF EXISTS `MySQL`.`UsEr`",
+        "truncate table `mysql`.`stats_meta`",
+        "alter table mysql.user rename to test.moved",
+    ];
+    for ordinary_ids in [false, true] {
+        let (store, domain) = create_mock_store();
+        let mut tk = astersql_testkit::TestKit::new(store);
+        let mut exec = |sql: &str| tk.MustExec(sql, Vec::new());
+        exec("use test");
+        exec("create table t(id int)");
+        exec("create table pt(table_id bigint(64) not null, sample_num bigint(64) not null default 0,
+            sample_rate double not null default -1, buckets bigint(64) not null default 0,
+            topn bigint(64) not null default -1, column_choice enum('DEFAULT','ALL','PREDICATE','LIST') not null default 'DEFAULT',
+            column_ids text(19372), primary key(table_id) clustered) partition by range(table_id)(partition p0 values less than maxvalue)");
+        if ordinary_ids {
+            reassign_persisted_system_object_ids(&domain);
+        }
+        for sql in forbidden {
+            let error = tk.Exec(sql, Vec::new()).unwrap_err();
+            assert!(
+                error.message().starts_with("[ddl:8267]"),
+                "{sql}: {error:?}"
+            );
+        }
+        assert!(domain.table_by_name("test", "t").is_ok());
+        if ordinary_ids {
+            continue;
+        }
+        for (db, name) in [("sys", "schema_unused_indexes"), ("mysql", "tidb_mdl_view")] {
+            let view = format!("{db}.{name}");
+            if domain.table_by_name(db, name).is_err() {
+                tk.MustExec(&format!("create view {view} as select 1 as id"), Vec::new());
+            }
+            tk.MustExec(&format!("drop view {view}"), Vec::new());
+        }
+        assert!(
+            tk.Exec("drop database sys", Vec::new())
+                .unwrap_err()
+                .message()
+                .starts_with("[ddl:8267]")
+        );
+        let exec = |tk: &mut astersql_testkit::TestKit, sql: &str| tk.MustExec(sql, Vec::new());
+        let rows = |tk: &astersql_testkit::TestKit, table: &str| {
+            tk.MustQuery(&format!("select * from {table}"), Vec::new())
+                .Rows()
+        };
+        exec(&mut tk, "create table mysql.custom_table(id int)");
+        exec(&mut tk, "insert into mysql.custom_table values (1)");
+        exec(&mut tk, "truncate table mysql.custom_table");
+        assert!(rows(&tk, "mysql.custom_table").is_empty());
+        exec(&mut tk, "insert into mysql.custom_table values (2)");
+        assert_eq!(rows(&tk, "mysql.custom_table"), [["2"]]);
+        exec(
+            &mut tk,
+            "alter table mysql.custom_table partition by hash(id) partitions 2",
+        );
+        let partitioned = domain.table_by_name("mysql", "custom_table").unwrap();
+        assert_eq!(partitioned.GetPartitionInfo().unwrap().Definitions.len(), 2);
+        assert_eq!(rows(&tk, "mysql.custom_table"), [["2"]]);
+        exec(
+            &mut tk,
+            "rename table mysql.custom_table to mysql.custom_renamed",
+        );
+        exec(
+            &mut tk,
+            "rename table test.t to test.t1, mysql.custom_renamed to test.custom_moved",
+        );
+        exec(
+            &mut tk,
+            "rename table test.custom_moved to mysql.custom_table",
+        );
+        assert_eq!(rows(&tk, "mysql.custom_table"), [["2"]]);
+        exec(&mut tk, "drop table mysql.custom_table");
+        exec(&mut tk, "create table mysql.custom_exchange(id int)");
+        exec(
+            &mut tk,
+            "create table test.custom_partition(id int) partition by range(id) (partition p0 values less than (10))",
+        );
+        exec(&mut tk, "insert into mysql.custom_exchange values (1)");
+        exec(&mut tk, "insert into test.custom_partition values (2)");
+        exec(
+            &mut tk,
+            "alter table test.custom_partition exchange partition p0 with table mysql.custom_exchange",
+        );
+        assert_eq!(rows(&tk, "mysql.custom_exchange"), [["2"]]);
+        assert_eq!(rows(&tk, "test.custom_partition"), [["1"]]);
+        exec(
+            &mut tk,
+            "drop table mysql.custom_exchange, test.custom_partition",
+        );
+        exec(&mut tk, "create table test.user(id int)");
+        exec(&mut tk, "insert into test.user values (1)");
+        exec(
+            &mut tk,
+            "rename table test.user to mysql.custom_tmp, mysql.custom_tmp to test.user_final",
+        );
+        assert_eq!(rows(&tk, "test.user_final"), [["1"]]);
+        exec(&mut tk, "drop table test.user_final");
+    }
+}
+
+fn reassign_persisted_system_object_ids(domain: &astersql_domain::Domain) {
+    use astersql_kv as kv;
+    use astersql_meta::{
+        TransactionMutator, transaction_meta_hash_key, transaction_meta_string_key,
+    };
+    use astersql_meta_metadef::{
+        AnalyzeOptionsTableName, IsReservedID, SysDatabaseID, SystemDatabaseID,
+        TiDBGlobalTaskTableName,
+    };
+    domain
+        .storage_handle()
+        .with_storage(|store| {
+            kv::RunInNewTxn(&kv::Context::default(), store, false, |_, txn| {
+                let last = kv::IncInt64(txn, &transaction_meta_string_key(b"NextGlobalID"), 4)?;
+                for (old, new) in [(SystemDatabaseID, last - 3), (SysDatabaseID, last - 2)] {
+                    let mut m = TransactionMutator::new(txn);
+                    let mut db = m.get_database(old).unwrap().unwrap();
+                    let tables = m.list_tables(old).unwrap();
+                    db.ID = new;
+                    m.create_database(&db).unwrap();
+                    for mut table in tables {
+                        m.drop_table_only(old, table.ID).unwrap();
+                        table.DBID = new;
+                        if old == SystemDatabaseID {
+                            match table.Name.L.as_str() {
+                                TiDBGlobalTaskTableName => table.ID = last - 1,
+                                AnalyzeOptionsTableName => table.ID = last,
+                                _ => {}
+                            }
+                        }
+                        m.create_table(new, &table).unwrap();
+                    }
+                    txn.Delete(transaction_meta_hash_key(
+                        b"DBs",
+                        format!("DB:{old}").as_bytes(),
+                    ))?;
+                }
+                let version = TransactionMutator::new(txn).gen_schema_version().unwrap();
+                // Force reload to rebuild both database and table maps from KV.
+                let diff = format!(
+                    r#"{{"version":{version},"type":0,
+                "schema_id":0,"table_id":0,"regenerate_schema_map":true}}"#
+                );
+                txn.Set(
+                    transaction_meta_string_key(format!("Diff:{version}").as_bytes()),
+                    diff.into_bytes(),
+                )?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    domain.reload().unwrap();
+    let schemas = domain.info_schema().AllSchemas();
+    for name in ["mysql", "sys"] {
+        assert!(!IsReservedID(
+            schemas.iter().find(|db| db.name.lower == name).unwrap().id
+        ));
+    }
+    for name in [TiDBGlobalTaskTableName, AnalyzeOptionsTableName] {
+        let table = domain.table_by_name("mysql", name).unwrap();
+        assert!(!IsReservedID(table.ID));
     }
 }
 

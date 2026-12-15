@@ -174,65 +174,73 @@ fn exchange_partition_rejects_reserved_system_table_target() {
         &admin,
         "create table test.exchange_pt (a int primary key) partition by range(a) (partition p0 values less than(100))",
     );
-    // Use persisted metadata with the same reserved ID as the actual job table.
+    // Keep the reserved-ID-only case separate from the three built-in names.
+    use astersql_meta_metadef as meta;
+    let reserved = meta::ReservedGlobalIDLowerBound + 1;
     domain
         .ddl_create_table(
             "mysql",
             astersql_meta_model::TableInfo {
-                ID: astersql_meta_metadef::TiDBDDLJobTableID,
+                ID: reserved,
                 Name: astersql_parser_ast::NewCIStr("exchange_reserved"),
                 ..Default::default()
             },
             false,
         )
         .unwrap();
-    let before_partitioned = domain.stats_table("test", "exchange_pt").unwrap().1;
-    let before_target = domain.stats_table("mysql", "exchange_reserved").unwrap().1;
-    let error = admin
-        .execute(
-            "alter table test.exchange_pt exchange partition p0 with table mysql.exchange_reserved",
-        )
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("[ddl:8267]"), "{error}");
-    assert!(
-        error.contains("Exchange partition on system table 'mysql.exchange_reserved'"),
-        "{error}"
-    );
-    assert_eq!(
-        domain.stats_table("test", "exchange_pt").unwrap().1.ID,
-        before_partitioned.ID
-    );
-    assert_eq!(
-        domain
-            .stats_table("test", "exchange_pt")
+    for (name, id) in [
+        ("tidb_ddl_job", meta::TiDBDDLJobTableID),
+        ("tidb_ddl_reorg", meta::TiDBDDLReorgTableID),
+        ("tidb_ddl_history", meta::TiDBDDLHistoryTableID),
+        ("exchange_reserved", reserved),
+    ] {
+        assert_eq!(domain.table_by_name("mysql", name).unwrap().ID, id);
+        let before_partitioned = domain.stats_table("test", "exchange_pt").unwrap().1;
+        let before_target = domain.stats_table("mysql", name).unwrap().1;
+        let error = admin
+            .execute(&format!(
+                "alter table test.exchange_pt exchange partition p0 with table mysql.{name}"
+            ))
+            .err()
             .unwrap()
-            .1
-            .Partition
-            .as_ref()
-            .unwrap()
-            .Definitions
-            .iter()
-            .map(|part| part.ID)
-            .collect::<Vec<_>>(),
-        before_partitioned
-            .Partition
-            .as_ref()
-            .unwrap()
-            .Definitions
-            .iter()
-            .map(|part| part.ID)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        domain
-            .stats_table("mysql", "exchange_reserved")
-            .unwrap()
-            .1
-            .ID,
-        before_target.ID
-    );
+            .to_string();
+        assert!(error.contains("[ddl:8267]"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "Exchange partition on system table 'mysql.{name}'"
+            )),
+            "{error}"
+        );
+        assert_eq!(
+            domain.stats_table("test", "exchange_pt").unwrap().1.ID,
+            before_partitioned.ID
+        );
+        assert_eq!(
+            domain
+                .stats_table("test", "exchange_pt")
+                .unwrap()
+                .1
+                .Partition
+                .as_ref()
+                .unwrap()
+                .Definitions
+                .iter()
+                .map(|part| part.ID)
+                .collect::<Vec<_>>(),
+            before_partitioned
+                .Partition
+                .as_ref()
+                .unwrap()
+                .Definitions
+                .iter()
+                .map(|part| part.ID)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            domain.stats_table("mysql", name).unwrap().1.ID,
+            before_target.ID
+        );
+    }
 }
 
 #[test]

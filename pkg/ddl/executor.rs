@@ -1194,6 +1194,11 @@ impl<B: JobBackend> Executor<B> {
         if_exists: bool,
     ) -> Result<(), ExecutorError> {
         let key = name.to_ascii_lowercase();
+        if self.schemas.contains_key(&key) && is_system_schema_in_next_gen(&key) {
+            return Err(ExecutorError::Unsupported(format!(
+                "[ddl:8267]Drop '{key}' database is forbidden"
+            )));
+        }
         let Some(schema) = self.schemas.remove(&key) else {
             return if if_exists {
                 session.notes.push(format!("schema {name} does not exist"));
@@ -1317,9 +1322,10 @@ impl<B: JobBackend> Executor<B> {
     ) -> Result<TableInfo, ExecutorError> {
         // 系统关键表禁止删除。
         if is_undroppable_table(&ident.schema, &ident.table) {
-            return Err(ExecutorError::Unsupported(
-                "system table cannot be dropped".into(),
-            ));
+            return Err(ExecutorError::Unsupported(format!(
+                "[ddl:8267]Drop tidb system table '{}' is forbidden",
+                ident.key()
+            )));
         }
         let schema = self.schema_mut(&ident.schema)?;
         let key = ident.table.to_ascii_lowercase();
@@ -1353,6 +1359,12 @@ impl<B: JobBackend> Executor<B> {
         session: &mut SessionContext,
         ident: &Ident,
     ) -> Result<i64, ExecutorError> {
+        if self.table_exists(ident) && is_system_table_in_next_gen(&ident.schema, &ident.table) {
+            return Err(ExecutorError::Unsupported(format!(
+                "[ddl:8267]Truncate system table '{}' is forbidden",
+                ident.key()
+            )));
+        }
         let new_id = self.alloc_id();
         let schema = self.schema_mut(&ident.schema)?;
         let table = schema
@@ -1385,7 +1397,13 @@ impl<B: JobBackend> Executor<B> {
     ) -> Result<(), ExecutorError> {
         // 目标名不得在本批内重复。
         let mut targets = BTreeSet::new();
-        for (_, target) in renames {
+        for (source, target) in renames {
+            if is_system_table_in_next_gen(&source.schema, &source.table) {
+                return Err(ExecutorError::Unsupported(format!(
+                    "[ddl:8267]Rename system table '{}' is forbidden",
+                    source.key()
+                )));
+            }
             check_identifier(&target.table, "table")?;
             if !targets.insert(target.key()) {
                 return Err(ExecutorError::TableExists(target.key()));
@@ -1910,6 +1928,14 @@ impl<B: JobBackend> Executor<B> {
     ) -> Result<(), ExecutorError> {
         let partitioned_table = self.table(partitioned)?.clone();
         let normal_table = self.table(normal)?.clone();
+        if astersql_meta_metadef::IsReservedID(normal_table.id)
+            || is_system_table_in_next_gen(&normal.schema, &normal.table)
+        {
+            return Err(ExecutorError::Unsupported(format!(
+                "[ddl:8267]Exchange partition on system table '{}' is forbidden",
+                normal.key()
+            )));
+        }
         // 两表的列定义、索引数量等必须完全兼容。
         check_table_def_compatible(&partitioned_table, &normal_table)?;
         let partition = partitioned_table
@@ -2663,29 +2689,42 @@ pub fn validate_comment_length(
     comment[..end].into()
 }
 
-/// 判断某表是否禁止删除（不校验表 ID 的简化版本）。
-pub fn is_undroppable_table(schema: &str, table: &str) -> bool {
-    is_undroppable_table_with_id(schema, table, 0)
+fn check_system_objects_in_next_gen() -> bool {
+    astersql_config_kerneltype::IsNextGen()
+        && !astersql_testkit_testfailpoint::is_active(
+            "github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen",
+        )
 }
 
-/// 判断某表是否禁止删除：保留 ID 段内的表、workload_schema 下的表，
-/// 以及 mysql 库中若干与 GC（垃圾回收）相关的系统关键表。
-pub fn is_undroppable_table_with_id(schema: &str, table: &str, table_id: i64) -> bool {
-    const RESERVED_GLOBAL_ID_UPPER_BOUND: i64 = 0x0000_FFFF_FFFF_FFFF;
-    const RESERVED_GLOBAL_ID_LOWER_BOUND: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 1000;
+/// System schemas stay protected even if their persisted IDs change.
+pub fn is_system_schema_in_next_gen(schema: &str) -> bool {
+    check_system_objects_in_next_gen()
+        && (schema.eq_ignore_ascii_case("mysql") || schema.eq_ignore_ascii_case("sys"))
+}
 
-    // 保留的全局 ID 区间用于系统内部表。
-    if table_id > RESERVED_GLOBAL_ID_LOWER_BOUND && table_id <= RESERVED_GLOBAL_ID_UPPER_BOUND {
-        return true;
-    }
-    if schema.eq_ignore_ascii_case("workload_schema") {
-        return true;
-    }
-    schema.eq_ignore_ascii_case("mysql")
-        && matches!(
-            table.to_ascii_lowercase().as_str(),
-            "tidb" | "gc_delete_range" | "gc_delete_range_done"
+/// Classify by the current source name, independent of the physical table ID.
+pub fn is_system_table_in_next_gen(schema: &str, table: &str) -> bool {
+    check_system_objects_in_next_gen()
+        && astersql_meta_metadef::IsBuiltinSystemTable(
+            &schema.to_ascii_lowercase(),
+            &table.to_ascii_lowercase(),
         )
+}
+
+pub fn is_undroppable_table(schema: &str, table: &str) -> bool {
+    use astersql_meta_metadef::{
+        GCDeleteRangeDoneTableName, GCDeleteRangeTableName, TiDBTableName,
+    };
+    is_system_table_in_next_gen(schema, table)
+        || schema.eq_ignore_ascii_case("workload_schema")
+        || (schema.eq_ignore_ascii_case("mysql")
+            && [
+                TiDBTableName,
+                GCDeleteRangeTableName,
+                GCDeleteRangeDoneTableName,
+            ]
+            .iter()
+            .any(|name| table.eq_ignore_ascii_case(name)))
 }
 
 /// `OPTIMIZE TABLE` 不受支持，统一返回错误。

@@ -2749,46 +2749,52 @@ fn ensure_canonical_ddl_system_tables(
     domain: &Domain,
 ) -> SessionResult<()> {
     for (name, create_sql) in [
-        ("tidb_ddl_job", astersql_meta_metadef::CreateTiDBDDLJobTable),
         (
-            "tidb_ddl_reorg",
+            astersql_meta_metadef::TiDBDDLJobTableName,
+            astersql_meta_metadef::CreateTiDBDDLJobTable,
+        ),
+        (
+            astersql_meta_metadef::TiDBDDLReorgTableName,
             astersql_meta_metadef::CreateTiDBReorgTable,
         ),
         (
-            "tidb_ddl_history",
+            astersql_meta_metadef::TiDBDDLHistoryTableName,
             astersql_meta_metadef::CreateTiDBDDLHistoryTable,
         ),
-        ("tidb_mdl_info", astersql_meta_metadef::CreateTiDBMDLTable),
         (
-            "tidb_background_subtask",
+            astersql_meta_metadef::TiDBMDLInfoTableName,
+            astersql_meta_metadef::CreateTiDBMDLTable,
+        ),
+        (
+            astersql_meta_metadef::TiDBBackgroundSubtaskTableName,
             astersql_meta_metadef::CreateTiDBBackgroundSubtaskTable,
         ),
         (
-            "tidb_background_subtask_history",
+            astersql_meta_metadef::TiDBBackgroundSubtaskHistoryTableName,
             astersql_meta_metadef::CreateTiDBBackgroundSubtaskHistoryTable,
         ),
         (
-            "tidb_ddl_notifier",
+            astersql_meta_metadef::TiDBDDLNotifierTableName,
             astersql_meta_metadef::CreateTiDBDDLNotifierTable,
         ),
         (
-            "tidb_mlog_purge_info",
+            astersql_meta_metadef::TiDBMLogPurgeInfoTableName,
             astersql_meta_metadef::CreateTiDBMLogPurgeInfoTable,
         ),
         (
-            "tidb_mview_refresh_info",
+            astersql_meta_metadef::TiDBMViewRefreshInfoTableName,
             astersql_meta_metadef::CreateTiDBMViewRefreshInfoTable,
         ),
         (
-            "tidb_mview_refresh_hist",
+            astersql_meta_metadef::TiDBMViewRefreshHistTableName,
             astersql_meta_metadef::CreateTiDBMViewRefreshHistTable,
         ),
         (
-            "tidb_mview_refresh_alert",
+            astersql_meta_metadef::TiDBMViewRefreshAlertTableName,
             astersql_meta_metadef::CreateTiDBMViewRefreshAlertTable,
         ),
         (
-            "tidb_mlog_purge_hist",
+            astersql_meta_metadef::TiDBMLogPurgeHistTableName,
             astersql_meta_metadef::CreateTiDBMLogPurgeHistTable,
         ),
     ] {

@@ -8,6 +8,7 @@ publish.workspace = true
 path = "lib.rs"
 
 [dependencies]
+astersql-meta-metadef = { path = "../../meta/metadef" }
 ddl-session = { package = "astersql-ddl-session", path = "../session" }
 meta-model = { package = "astersql-meta-model", path = "../../meta/model" }
 parser-ast = { package = "astersql-parser-ast", path = "../../parser/ast" }

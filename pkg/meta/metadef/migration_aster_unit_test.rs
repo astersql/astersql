@@ -109,5 +109,27 @@ fn system_table_sql_preserves_go_tokens_and_order() {
             "constant {name}"
         );
     }
-    assert_eq!(NotifierTableName, "tidb_ddl_notifier");
+    assert_eq!(TiDBDDLNotifierTableName, "tidb_ddl_notifier");
+}
+
+#[test]
+fn test_builtin_mysql_table_names_commit_11a7434() {
+    assert_eq!(BuiltinMySQLTableNames.len(), 66);
+    let mut seen = std::collections::HashSet::new();
+    for &name in BuiltinMySQLTableNames {
+        assert!(seen.insert(name), "{name}");
+        assert!(IsBuiltinSystemTable("mysql", name));
+        assert!(!IsBuiltinSystemTable("sys", name));
+        assert!(!IsBuiltinSystemTable("test", name));
+    }
+    for name in [
+        "USER",
+        "custom_table",
+        "tidb_mdl_view",
+        "schema_index_usage",
+        "tidb_global_task_backup",
+    ] {
+        assert!(!IsBuiltinSystemTable("mysql", name));
+    }
+    assert!(!IsBuiltinSystemTable("MYSQL", "user"));
 }

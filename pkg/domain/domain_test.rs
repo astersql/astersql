@@ -369,7 +369,7 @@ fn test_domain_commit_94c5102() {
     owner_rx.recv_timeout(timeout).unwrap();
     peer_rx.recv_timeout(timeout).unwrap();
 
-    let store = notifier::OpenTableStore("mysql", "task_94c5102_notifier");
+    let store = notifier::OpenTableStore("mysql", astersql_meta_metadef::TiDBDDLNotifierTableName);
     let notifier = notifier::NewDDLNotifier(
         notifier::SessionPool::default(),
         store.clone(),

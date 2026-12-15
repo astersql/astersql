@@ -1832,24 +1832,6 @@ impl ConcreteSession {
             self.refresh_session_stale_read_ts(sql)?;
             self.record_replica_read_request(statement, sql);
             let lowered = sql.trim_start().to_ascii_lowercase();
-            if astersql_config_kerneltype::IsNextGen()
-                && (lowered.starts_with("drop database sys")
-                    || lowered.starts_with("drop database mysql")
-                    || lowered.starts_with("drop table mysql.tidb_global_task")
-                    || lowered.starts_with("truncate table mysql.tidb_global_task")
-                    || (lowered.starts_with("rename table ")
-                        && lowered.contains("mysql.tidb_global_task"))
-                    || (lowered.starts_with("alter table mysql.analyze_options")
-                        && lowered.contains(" partition by "))
-                    || (lowered.starts_with("alter table ")
-                        && lowered.contains(" exchange partition ")
-                        && lowered.contains(" mysql.analyze_options")))
-            {
-                return Err(SessionError::new(format!(
-                    "[ddl:8267]{} is forbidden",
-                    sql.trim().trim_end_matches(';')
-                )));
-            }
             if self.state.borrow().transaction_stale_read_ts.is_some()
                 && ["insert ", "update ", "delete ", "replace ", "load data "]
                     .iter()
