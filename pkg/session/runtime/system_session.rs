@@ -1412,7 +1412,14 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
             .MaterializedViewLog
             .as_ref()
             .ok_or("materialized view log metadata missing")?;
-        derive_mlog_schedule(schema, &log.Name.O, info, true)
+        derive_materialized_schedule(
+            schema,
+            &log.Name.O,
+            &info.PurgeStartWith,
+            &info.PurgeNext,
+            info.PurgeScheduleSQLMode,
+            "create materialized view log",
+        )
     }
 
     fn masking_policy_timestamp(&mut self) -> Result<String, String> {
@@ -2444,19 +2451,20 @@ pub(super) fn write_index_backfill_records(
 
 /// Go deriveMaterializedScheduleNextUnixSecondsForDDL. A fresh context keeps
 /// the worker's timezone, SQL mode and statement error policy untouched.
-pub(super) fn derive_mlog_schedule(
+pub(super) fn derive_materialized_schedule(
     schema: &str,
     table: &str,
-    info: &astersql_meta_model::MaterializedViewLogInfo,
-    creating: bool,
+    start: &str,
+    next: &str,
+    mode: astersql_parser_mysql::r#const::SQLMode,
+    operation: &str,
 ) -> Result<(Option<i64>, bool), String> {
     use astersql_expression_exprstatic::{NewExprContext, WithEvalCtx};
-    let start = info.PurgeStartWith.trim();
-    let next = info.PurgeNext.trim();
+    let start = start.trim();
+    let next = next.trim();
     if start.is_empty() && next.is_empty() {
         return Ok((None, true));
     }
-    let mode = info.PurgeScheduleSQLMode;
     let eval = super::mview_ddl::schedule_eval_context(mode);
     let context = NewExprContext(vec![WithEvalCtx(eval.clone())]);
     let evaluate = |sql: &str| -> Result<Option<chrono::NaiveDateTime>, String> {
@@ -2517,7 +2525,9 @@ pub(super) fn derive_mlog_schedule(
     };
     if result.is_none() {
         super::BgLogger().log(if next.is_empty(){super::LogLevel::Warn}else{super::LogLevel::Error},
-            if creating {
+            if operation == "alter materialized view refresh" {
+                "alter materialized view refresh: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL"
+            } else if operation == "create materialized view log" {
                 "create materialized view log: purge schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL"
             } else {
                 "alter materialized view log purge: schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL"

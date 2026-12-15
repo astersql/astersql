@@ -2490,6 +2490,20 @@ impl ConcreteSession {
         }
         if let Some(alter) = statement
             .as_any()
+            .downcast_ref::<ast::AlterMaterializedViewStmt>()
+            && let [action] = alter.Actions.as_slice()
+            && (action.Tp == ast::AlterMaterializedViewActionType::Comment
+                || (action.Tp == ast::AlterMaterializedViewActionType::Refresh
+                    && action
+                        .Refresh
+                        .as_ref()
+                        .is_some_and(|r| r.Next.is_some() || r.StartWith.is_some())))
+        {
+            self.execute_alter_mview(alter, action)?;
+            return Ok(None);
+        }
+        if let Some(alter) = statement
+            .as_any()
             .downcast_ref::<ast::AlterMaterializedViewLogStmt>()
             && let [action] = alter.Actions.as_slice()
             && action.Tp == ast::AlterMaterializedViewLogActionType::Purge

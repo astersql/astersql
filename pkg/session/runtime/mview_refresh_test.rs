@@ -3955,20 +3955,12 @@ fn port_66d0e9e835_materialized_grant_and_show_privileges() {
 
 #[test]
 fn port_66d0e9e835_original_go_materialized_view_setup() {
-    // Keep the original Go SHOW suite's DDL prerequisite observable; no model stub.
-    let f = Fixture::new();
-    BootstrapCanonicalDomain(f.domain.clone()).unwrap();
-    let session = ConcreteSession::new(f.domain.clone());
-    for sql in [
-        "use test",
-        "set tidb_mview_enable=on",
+    let (_f, session) = super::mview_sql_ddl_test::setup_with_view(&[
         "create table t (a int not null, b int not null)",
         "create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)",
         "create materialized view mv (a, s, cnt) as select a, sum(b), count(1) from t group by a",
-        "show materialized views",
-    ] {
-        query(&session, sql);
-    }
+    ]);
+    query(&session, "show materialized views");
 }
 
 #[test]

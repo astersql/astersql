@@ -230,13 +230,13 @@ impl HistoryTable {
 }
 
 #[derive(Clone, Copy)]
-enum Task {
+pub(super) enum Task {
     Refresh,
     Purge,
 }
 
 impl Task {
-    fn schedule(self) -> (&'static str, &'static str, &'static str) {
+    pub(super) fn schedule(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Refresh => (
                 "tidb_mview_refresh_info",

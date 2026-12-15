@@ -154,6 +154,17 @@ impl ConcreteSession {
                 "PURGE NEXT is required for CREATE MATERIALIZED VIEW LOG",
             ));
         }
+        let (start, next) =
+            self.schedule_metadata(purge.StartWith.as_ref(), purge.Next.as_ref(), "PURGE")?;
+        Ok(("DEFERRED".to_owned(), start, next))
+    }
+
+    pub(super) fn schedule_metadata(
+        &self,
+        start: Option<&ast::ExprNode>,
+        next: Option<&ast::ExprNode>,
+        kind: &str,
+    ) -> SessionResult<(String, String)> {
         let context = plan_context_with_params(
             Arc::clone(&self.session_vars),
             &[],
@@ -164,7 +175,7 @@ impl ConcreteSession {
             astersql_planner_core_base::PlanContext::GetExprCtx(context.as_ref());
         let validate = |expression: &ast::ExprNode, clause: &str| -> SessionResult<String> {
             let built = build_schedule_expression(expression_context, expression)
-                .map_err(|error| session_error("build materialized view log schedule", error))?;
+                .map_err(|error| session_error("build materialized schedule", error))?;
             let tp = built.GetType(expression_context.GetEvalCtx()).GetType();
             if !matches!(
                 tp,
@@ -180,17 +191,11 @@ impl ConcreteSession {
                 .map_err(|error| SessionError::new(format!("restore {clause}: {error}")))
         };
         Ok((
-            "DEFERRED".to_owned(),
-            purge
-                .StartWith
-                .as_ref()
-                .map(|expr| validate(expr, "PURGE START WITH"))
+            start
+                .map(|e| validate(e, &format!("{kind} START WITH")))
                 .transpose()?
                 .unwrap_or_default(),
-            purge
-                .Next
-                .as_ref()
-                .map(|expr| validate(expr, "PURGE NEXT"))
+            next.map(|e| validate(e, &format!("{kind} NEXT")))
                 .transpose()?
                 .unwrap_or_default(),
         ))
@@ -226,30 +231,7 @@ impl ConcreteSession {
             .ok_or_else(|| {
                 SessionError::new("materialized view log metadata does not match base table")
             })?;
-        if let Some(user) = self.login_user.as_deref() {
-            let host = self
-                .authenticated_host
-                .as_deref()
-                .or(self.login_host.as_deref())
-                .unwrap_or("%");
-            if !runtime_privilege_handle(&self.domain)
-                .Get()
-                .RequestVerification(
-                    &self.active_roles.borrow(),
-                    user,
-                    host,
-                    &database,
-                    &name.L,
-                    "",
-                    astersql_privilege_privileges::AlterPriv,
-                )
-            {
-                return Err(SessionError::new(format!(
-                    "[planner:1142]ALTER command denied to user '{user}'@'{host}' for table '{}'",
-                    name.O
-                )));
-            }
-        }
+        self.check_materialized_alter_privilege(&database, &name)?;
         (info.PurgeMethod, info.PurgeStartWith, info.PurgeNext) =
             self.mlog_purge_metadata(purge, false)?;
         let update = purge.is_some_and(|p| p.StartWith.is_some() || p.Next.is_some());
@@ -271,35 +253,180 @@ impl ConcreteSession {
             }),
         )?;
 
-        // Metadata is already committed. A running purge can hold the schedule
-        // row, so use an independent transaction and warn on lock contention.
-        let (seconds, apply) =
-            super::system_session::derive_mlog_schedule(&database, &name.O, &info, false)
-                .map_err(SessionError::new)?;
+        self.update_materialized_schedule(
+            super::mv_service::Task::Purge,
+            &database,
+            &log,
+            &info.PurgeStartWith,
+            &info.PurgeNext,
+            info.PurgeScheduleSQLMode,
+        )
+    }
+
+    fn check_materialized_alter_privilege(
+        &self,
+        database: &str,
+        name: &ast::CIStr,
+    ) -> SessionResult<()> {
+        if let Some(user) = self.login_user.as_deref() {
+            let host = self
+                .authenticated_host
+                .as_deref()
+                .or(self.login_host.as_deref())
+                .unwrap_or("%");
+            if !runtime_privilege_handle(&self.domain)
+                .Get()
+                .RequestVerification(
+                    &self.active_roles.borrow(),
+                    user,
+                    host,
+                    database,
+                    &name.L,
+                    "",
+                    astersql_privilege_privileges::AlterPriv,
+                )
+            {
+                return Err(SessionError::new(format!(
+                    "[planner:1142]ALTER command denied to user '{user}'@'{host}' for table '{}'",
+                    name.O
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn execute_alter_mview(
+        &self,
+        statement: &ast::AlterMaterializedViewStmt,
+        action: &ast::AlterMaterializedViewAction,
+    ) -> SessionResult<()> {
+        let target = statement
+            .ViewName
+            .as_ref()
+            .ok_or_else(|| SessionError::new("ALTER MATERIALIZED VIEW has no target"))?;
+        let database = if target.Schema.L.is_empty() {
+            self.current_database()
+        } else {
+            target.Schema.L.clone()
+        };
+        let view = self
+            .domain
+            .table_by_name(&database, &target.Name.L)
+            .map_err(|e| session_error("resolve materialized view", e))?;
+        if view.MaterializedView.is_none() {
+            return Err(SessionError::new(format!(
+                "{}.{} is not a materialized view",
+                database, target.Name.O
+            )));
+        }
+        self.check_materialized_alter_privilege(&database, &view.Name)?;
+        let mode = astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
+            .map_err(|e| session_error("parse materialized view SQL mode", e))?;
+        if action.Tp == ast::AlterMaterializedViewActionType::Comment {
+            let mut warnings = Vec::new();
+            let comment = astersql_ddl::executor::validate_comment_length(
+                &action.Comment,
+                2048,
+                &mut warnings,
+            );
+            if !warnings.is_empty() {
+                let message = format!(
+                    "Comment for table '{}' is too long (max = 2048)",
+                    view.Name.O
+                );
+                if mode.HasStrictMode() {
+                    return Err(SessionError::new(message));
+                }
+                self.set_warning_with_code(1628, message);
+            }
+            self.submit_normal_action(
+                &database,
+                &view.Name.L,
+                astersql_meta_model::group_3::ACTION_MODIFY_TABLE_COMMENT,
+                serde_json::json!({"comment":comment}),
+            )?;
+            self.domain
+                .refresh_materialized_view_metadata()
+                .map_err(|e| session_error("reload materialized view comment", e))?;
+            return Ok(());
+        }
+        let refresh = action
+            .Refresh
+            .as_ref()
+            .ok_or_else(|| SessionError::new("missing refresh clause"))?;
+        if refresh.Method != ast::MViewRefreshMethod::Fast {
+            return Err(SessionError::new("unknown refresh method"));
+        }
+        let (start, next) =
+            self.schedule_metadata(refresh.StartWith.as_ref(), refresh.Next.as_ref(), "REFRESH")?;
+        self.submit_normal_action(
+            &database,
+            &view.Name.L,
+            astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH,
+            serde_json::json!({
+                "refresh_method":"FAST", "refresh_start_with":start, "refresh_next":next,
+                "refresh_schedule_sql_mode":mode.0,
+                "update_refresh_schedule":refresh.StartWith.is_some() || refresh.Next.is_some(),
+            }),
+        )?;
+        self.update_materialized_schedule(
+            super::mv_service::Task::Refresh,
+            &database,
+            &view,
+            &start,
+            &next,
+            mode,
+        )
+    }
+
+    // Metadata is committed before touching the maintenance row. Lock contention
+    // in a concurrent refresh or purge must not roll back the completed job.
+    fn update_materialized_schedule(
+        &self,
+        task: super::mv_service::Task,
+        database: &str,
+        table: &astersql_meta_model::TableInfo,
+        start: &str,
+        next: &str,
+        mode: astersql_parser_mysql::r#const::SQLMode,
+    ) -> SessionResult<()> {
+        use super::mv_service::Task;
+        let (info_table, key, column) = task.schedule();
+        let (operation, kind) = match task {
+            Task::Purge => ("alter materialized view log purge", "purge"),
+            Task::Refresh => ("alter materialized view refresh", "refresh"),
+        };
+        let (seconds, apply) = super::system_session::derive_materialized_schedule(
+            database,
+            &table.Name.O,
+            start,
+            next,
+            mode,
+            operation,
+        )
+        .map_err(SessionError::new)?;
         if !apply {
             return Ok(());
         }
         let maintenance = ConcreteSession::new(Arc::clone(&self.domain));
-        let id = log.ID;
+        let id = table.ID;
         let next = seconds.map_or_else(|| "NULL".to_owned(), |s| s.to_string());
         mview_refresh::sql(&maintenance, "BEGIN PESSIMISTIC")?;
         let result = (|| {
             let rows = mview_refresh::rows(
                 &maintenance,
                 &format!(
-                    "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID={id} FOR UPDATE WAIT 10"
+                    "SELECT {key} FROM mysql.{info_table} WHERE {key}={id} FOR UPDATE WAIT 10"
                 ),
             )?;
             if rows.is_empty() {
-                return Err(SessionError::new(
-                    "alter materialized view log purge: purge info row missing in mysql.tidb_mlog_purge_info",
-                ));
+                return Err(SessionError::new(format!(
+                    "{operation}: {kind} info row missing in mysql.{info_table}"
+                )));
             }
             mview_refresh::sql(
                 &maintenance,
-                &format!(
-                    "UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS={next} WHERE MLOG_ID={id}"
-                ),
+                &format!("UPDATE mysql.{info_table} SET {column}={next} WHERE {key}={id}"),
             )?;
             mview_refresh::sql(&maintenance, "COMMIT")
         })();
@@ -309,7 +436,7 @@ impl ConcreteSession {
             if message.contains("lock wait timeout")
                 || message.contains("lock acquire fail and nowait")
             {
-                self.set_warning("alter materialized view log purge: metadata updated but failed to update mysql.tidb_mlog_purge_info.NEXT_PURGE_UNIX_SECONDS within 10s due to row lock contention; please retry later if immediate reschedule is needed".to_owned());
+                self.set_warning(format!("{operation}: metadata updated but failed to update mysql.{info_table}.{column} within 10s due to row lock contention; please retry later if immediate reschedule is needed"));
                 return Ok(());
             }
             return Err(error);
