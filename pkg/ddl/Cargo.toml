@@ -46,6 +46,7 @@ astersql-ddl-schemaver = { path = "schemaver" }
 "astersql-parser-ast" = { package = "astersql-parser-ast", path = "../parser/ast" }
 "astersql-parser-charset" = { package = "astersql-parser-charset", path = "../parser/charset" }
 "astersql-parser-mysql" = { package = "astersql-parser-mysql", path = "../parser/mysql" }
+"astersql-resourcegroup" = { package = "astersql-resourcegroup", path = "../resourcegroup" }
 "astersql-sessionctx-vardef" = { package = "astersql-sessionctx-vardef", path = "../sessionctx/vardef" }
 "astersql-sessionctx-variable" = { package = "astersql-sessionctx-variable", path = "../sessionctx/variable" }
 "astersql-util-dbterror" = { package = "astersql-util-dbterror", path = "../util/dbterror" }
@@ -136,7 +137,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-parser-terror" = { package = "astersql-parser-terror", path = "../parser/terror" }
 "astersql-parser-types" = { package = "astersql-parser-types", path = "../parser/types" }
 "astersql-privilege" = { package = "astersql-privilege", path = "../privilege" }
-"astersql-resourcegroup" = { package = "astersql-resourcegroup", path = "../resourcegroup" }
 "astersql-resourcemanager-pool-workerpool" = { package = "astersql-resourcemanager-pool-workerpool", path = "../resourcemanager/pool/workerpool" }
 "astersql-resourcemanager-util" = { package = "astersql-resourcemanager-util", path = "../resourcemanager/util" }
 "astersql-sessionctx" = { package = "astersql-sessionctx", path = "../sessionctx" }

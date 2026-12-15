@@ -266,6 +266,58 @@ pub fn calculate_region_batch(
     })
 }
 
+/// 读取首尾记录键，为读索引阶段确定物理表的扫描范围。
+pub fn scan_read_index_range(
+    snapshot: &mut dyn astersql_kv::Snapshot,
+    physical: i64,
+    job_type: astersql_meta_model::group_3::ActionType,
+    foreground_group: &str,
+    next_gen: bool,
+) -> Result<Option<(Key, Key)>, String> {
+    use astersql_kv as kv;
+    use astersql_meta_model::group_3 as model;
+
+    // The scheduler owns this snapshot. Never modify the DDL owner's context.
+    let group = if next_gen {
+        let source = match job_type {
+            model::ACTION_ADD_INDEX => "ddl_add_index",
+            model::ACTION_MODIFY_COLUMN => "ddl_modify_column",
+            model::ACTION_DROP_INDEX => "ddl_drop_index",
+            model::ACTION_REORGANIZE_PARTITION => "ddl_reorganize_partition",
+            model::ACTION_CREATE_MATERIALIZED_VIEW => "ddl_create_materialized_view",
+            _ => kv::InternalTxnDDL,
+        };
+        snapshot.SetOption(kv::RequestSourceInternal, Some(Box::new(true)));
+        snapshot.SetOption(kv::RequestSourceType, Some(Box::new(source.to_owned())));
+        snapshot.SetOption(
+            kv::ExplicitRequestSourceType,
+            Some(Box::new(kv::InternalTxnDDL.to_owned())),
+        );
+        astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME
+    } else {
+        foreground_group
+    };
+    snapshot.SetOption(kv::ResourceGroupName, Some(Box::new(group.to_owned())));
+    let prefix = astersql_kv::Key(astersql_tablecodec::GenTableRecordPrefix(physical).0);
+    let upper = prefix.PrefixNext();
+    let mut first = snapshot
+        .Iter(prefix.clone(), Some(upper.clone()))
+        .map_err(|e| e.to_string())?;
+    let start = first.Valid().then(|| first.Key().0);
+    first.Close();
+    let Some(start) = start else { return Ok(None) };
+    let mut last = snapshot
+        .IterReverse(Some(upper), Some(prefix))
+        .map_err(|e| e.to_string())?;
+    let end = if last.Valid() {
+        last.Key().Next().0
+    } else {
+        astersql_kv::Key(start.clone()).Next().0
+    };
+    last.Close();
+    Ok(Some((start, end)))
+}
+
 /// 为单个物理表（分区表的一个分区或普通表本身）生成读索引阶段的子任务计划。
 ///
 /// 将表的行数据 key 范围 `[table_start, table_end)` 按 Region 批次切分，

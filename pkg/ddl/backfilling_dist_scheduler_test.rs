@@ -62,6 +62,57 @@ fn regions(count: u8) -> Vec<RegionMeta> {
 /// 步骤流转为 Init -> ReadIndex -> Done，跳过 MergeSort 与 WriteAndIngest。
 #[test]
 fn test_backfilling_scheduler_local_mode() {
+    use crate::backfilling_dist_executor::decode_execution_job;
+    use crate::backfilling_dist_scheduler::scan_read_index_range;
+    use astersql_meta_model::group_3::{ACTION_ADD_INDEX, DDLReorgMeta, Job};
+    let mut job = Job {
+        tp: ACTION_ADD_INDEX,
+        table_id: 11,
+        reorg_meta: Some(DDLReorgMeta {
+            ResourceGroupName: "tenant_only".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let encoded = job.encode(false).unwrap();
+    let original = encoded.clone();
+    for (next_gen, expected) in [(true, "default"), (false, "tenant_only")] {
+        let mut snapshot = RecordingSnapshot::default();
+        let (start, end) = scan_read_index_range(
+            &mut snapshot,
+            job.table_id,
+            job.tp,
+            &job.reorg_meta.as_ref().unwrap().ResourceGroupName,
+            next_gen,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(end, kv::Key(start).Next().0);
+        let attribution = (
+            expected.to_owned(),
+            if next_gen { "ddl_add_index" } else { "" }.to_owned(),
+        );
+        let worker = decode_execution_job(&encoded, next_gen).unwrap();
+        assert_eq!(
+            (
+                snapshot.scans.into_inner(),
+                worker.reorg_meta.unwrap().ResourceGroupName
+            ),
+            (vec![attribution.clone(), attribution], expected.to_owned())
+        );
+        assert_eq!(encoded, original);
+        assert_eq!(
+            job.reorg_meta.as_ref().unwrap().ResourceGroupName,
+            "tenant_only"
+        );
+    }
+    assert!(
+        decode_execution_job(&Job::default().encode(false).unwrap(), true)
+            .unwrap()
+            .reorg_meta
+            .is_none()
+    );
+    assert!(decode_execution_job(b"{", true).is_err());
     // 默认元数据中 cloud_storage_uri 为空，即本地模式。
     let scheduler = LitBackfillScheduler::new(BackfillTaskMeta::default());
     assert_eq!(
@@ -682,4 +733,81 @@ fn merge_limit_error_is_not_retryable() {
     assert!(LitBackfillScheduler::is_retryable_scheduler_message(
         "temporary scheduler error"
     ));
+}
+
+use astersql_kv as kv;
+
+#[derive(Default)]
+struct RecordingSnapshot {
+    group: String,
+    source: String,
+    scans: std::cell::RefCell<Vec<(String, String)>>,
+}
+
+struct SingleKey(kv::Key);
+impl kv::Iterator for SingleKey {
+    fn Valid(&self) -> bool {
+        !self.0.0.is_empty()
+    }
+    fn Key(&self) -> kv::Key {
+        self.0.clone()
+    }
+    fn Value(&self) -> Vec<u8> {
+        unreachable!()
+    }
+    fn Next(&mut self) -> Result<(), kv::errors::SharedError> {
+        self.Close();
+        Ok(())
+    }
+    fn Close(&mut self) {
+        self.0.0.clear();
+    }
+}
+
+impl kv::Getter for RecordingSnapshot {
+    fn Get(
+        &self,
+        _: &kv::Context,
+        _: kv::Key,
+        _: &[kv::GetOption],
+    ) -> Result<kv::ValueEntry, kv::errors::SharedError> {
+        unreachable!()
+    }
+}
+impl kv::Retriever for RecordingSnapshot {
+    fn Iter(
+        &self,
+        start: kv::Key,
+        end: Option<kv::Key>,
+    ) -> Result<Box<dyn kv::Iterator>, kv::errors::SharedError> {
+        assert_eq!(end, Some(start.PrefixNext()));
+        self.scans
+            .borrow_mut()
+            .push((self.group.clone(), self.source.clone()));
+        Ok(Box::new(SingleKey(start.Next())))
+    }
+    fn IterReverse(
+        &self,
+        end: Option<kv::Key>,
+        start: Option<kv::Key>,
+    ) -> Result<Box<dyn kv::Iterator>, kv::errors::SharedError> {
+        self.Iter(start.unwrap(), end)
+    }
+}
+impl kv::Snapshot for RecordingSnapshot {
+    fn BatchGet(
+        &self,
+        _: &kv::Context,
+        _: &[kv::Key],
+        _: &[kv::BatchGetOption],
+    ) -> Result<std::collections::HashMap<String, kv::ValueEntry>, kv::errors::SharedError> {
+        unreachable!()
+    }
+    fn SetOption(&mut self, opt: i32, val: Option<Box<dyn std::any::Any>>) {
+        match opt {
+            kv::ResourceGroupName => self.group = *val.unwrap().downcast().unwrap(),
+            kv::RequestSourceType => self.source = *val.unwrap().downcast().unwrap(),
+            _ => {}
+        }
+    }
 }

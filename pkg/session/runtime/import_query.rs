@@ -34,44 +34,13 @@ impl astersql_dxf_importinto::ImportQueryRunner for ImportQueryWorkerRunner {
             if context.is_cancelled() || output.IsCancelled() {
                 return Err(error("import query was cancelled"));
             }
-            let worker = ConcreteSession::new(self.domain.clone());
-            source.RestoreStates(&worker).map_err(error)?;
-            let schema = self
-                .domain
-                .storage()
-                .with_storage(|store| {
-                    source.BuildMinimalInfoSchema(store, self.domain.info_schema().as_ref())
-                })
-                .map_err(error)?;
-            {
-                let mut state = worker.state.borrow_mut();
-                state.snapshot_read_ts = Some(source.ReadTS);
-                state.import_query_schema = Some(schema);
-                state.in_mview_maintenance = source.InMViewMaintenance;
-            }
-            worker.execute(&format!(
-                "set tidb_mem_quota_query={}, tidb_partition_prune_mode='static'",
-                memory_quota.max(0)
-            ))?;
-
-            let mut parser = Parser::with_dialect(worker.sql_dialect());
-            parser.SetSQLMode(
-                astersql_parser_mysql::r#const::GetSQLMode(&worker.state.borrow().sql_mode)
-                    .map_err(error)?,
-            );
-            let (mut nodes, _) = parser.ParseSQL(statement, &[]).map_err(error)?;
-            if nodes.len() != 1 {
-                return Err(error("import query requires one statement"));
-            }
-            let statement = nodes
-                .remove(0)
-                .into_any()
-                .downcast::<ast::ImportIntoStmt>()
-                .map_err(|_| error("import query requires IMPORT INTO FROM SELECT"))?;
-            let query = statement
-                .Select
-                .ok_or_else(|| error("import query requires SELECT"))?;
-            let selected = worker.execute_insert_select_node(query.as_ref())?;
+            let mut worker = ConcreteSession::new(self.domain.clone());
+            let selected = worker.execute_worker_select(
+                &source,
+                statement,
+                memory_quota,
+                astersql_config_kerneltype::IsNextGen(),
+            )?;
             let mut row_id_offset = 0_i64;
             for batch in selected.rows.chunks(1024) {
                 if context.is_cancelled() || output.IsCancelled() {
@@ -160,6 +129,74 @@ fn error(e: impl std::fmt::Display) -> SessionError {
     SessionError::new(e.to_string())
 }
 impl ConcreteSession {
+    pub(super) fn execute_worker_select(
+        &mut self,
+        source: &importer::QuerySource,
+        statement: &str,
+        memory_quota: i64,
+        next_gen: bool,
+    ) -> SessionResult<super::query::InsertSelectRows> {
+        source.RestoreStates(self).map_err(error)?;
+        let schema = self
+            .domain
+            .storage()
+            .with_storage(|store| {
+                source.BuildMinimalInfoSchema(store, self.domain.info_schema().as_ref())
+            })
+            .map_err(error)?;
+        {
+            let mut state = self.state.borrow_mut();
+            state.snapshot_read_ts = Some(source.ReadTS);
+            state.import_query_schema = Some(schema);
+            state.in_mview_maintenance = source.InMViewMaintenance;
+        }
+        self.execute(&format!(
+            "set tidb_mem_quota_query={}, tidb_partition_prune_mode='static'",
+            memory_quota.max(0)
+        ))?;
+
+        // Subqueries can issue coprocessor requests while the SELECT is being planned.
+        let group = if next_gen {
+            astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME
+        } else {
+            &source.SessionStates.ResourceGroupName
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            // RestoreStates carries the captured group in the request override.
+            // Bind it to the worker session so a stale override cannot take priority.
+            state.runaway_resource_group_name = None;
+            state.resource_group_name = if group.is_empty() {
+                astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME.into()
+            } else {
+                group.to_owned()
+            };
+        }
+        let mut parser = Parser::with_dialect(self.sql_dialect());
+        parser.SetSQLMode(
+            astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
+                .map_err(error)?,
+        );
+        let (mut nodes, _) = parser.ParseSQL(statement, &[]).map_err(error)?;
+        if nodes.len() != 1 {
+            return Err(error("import query requires one statement"));
+        }
+        let statement = nodes
+            .remove(0)
+            .into_any()
+            .downcast::<ast::ImportIntoStmt>()
+            .map_err(|_| error("import query requires IMPORT INTO FROM SELECT"))?;
+        let query = statement
+            .Select
+            .ok_or_else(|| error("import query requires SELECT"))?;
+        // Pin the statement attribution after parsing the captured RESOURCE_GROUP hint.
+        Arc::get_mut(&mut self.session_vars)
+            .ok_or_else(|| error("import worker session variables are shared"))?
+            .StmtCtx
+            .ResourceGroupName = group.to_owned();
+        self.execute_insert_select_node(query.as_ref())
+    }
+
     pub(super) fn execute_import_query(
         &self,
         statement: &ast::ImportIntoStmt,

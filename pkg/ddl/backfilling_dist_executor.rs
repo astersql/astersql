@@ -319,6 +319,18 @@ impl fmt::Display for ExecutorError {
 
 impl StdError for ExecutorError {}
 
+/// 仅解码 worker 的执行副本，保留任务中的原始 Job。
+pub fn decode_execution_job(
+    encoded: &[u8],
+    next_gen: bool,
+) -> Result<astersql_meta_model::group_3::Job, serde_json::Error> {
+    let mut job = astersql_meta_model::group_3::Job::decode(encoded)?;
+    if next_gen && let Some(meta) = job.reorg_meta.as_mut() {
+        meta.ResourceGroupName = astersql_resourcegroup::DEFAULT_RESOURCE_GROUP_NAME.into();
+    }
+    Ok(job)
+}
+
 /// 分布式回填执行器，负责在单个执行节点上根据任务元数据
 /// 选择并驱动各阶段的执行。
 #[derive(Clone, Debug)]

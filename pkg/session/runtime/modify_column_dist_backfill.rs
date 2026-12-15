@@ -388,13 +388,14 @@ impl executor::Extension for Extension {
             )));
         }
         let meta: TaskMeta = serde_json::from_slice(&task.Meta).map_err(error)?;
-        let job = astersql_meta_model::group_3::Job::decode(
+        let mut job = astersql_ddl::backfilling_dist_executor::decode_execution_job(
             &serde_json::to_vec(&meta.job).map_err(error)?,
+            astersql_config_kerneltype::IsNextGen(),
         )
         .map_err(error)?;
         astersql_testkit_testfailpoint::inject_value(
             "github.com/pingcap/tidb/pkg/ddl/beforeGetUserTableForBackfillStep",
-            &serde_json::to_string(&meta.job).map_err(error)?,
+            &String::from_utf8(job.encode(false).map_err(error)?).map_err(error)?,
         );
         let step = ReadIndex::new(
             self.domain
@@ -1102,6 +1103,12 @@ pub(super) fn run(
         task,
         param.clone(),
         Arc::new(Planner {
+            job_type: job.tp,
+            resource_group: job
+                .reorg_meta
+                .as_ref()
+                .map(|m| m.ResourceGroupName.clone())
+                .unwrap_or_default(),
             domain: session.domain.clone(),
             physical_ids,
             index_ids: request.index_ids.clone(),
@@ -1198,6 +1205,8 @@ pub(super) fn run(
 }
 
 struct Planner {
+    job_type: astersql_meta_model::group_3::ActionType,
+    resource_group: String,
     domain: Arc<Domain>,
     physical_ids: Vec<i64>,
     index_ids: Vec<i64>,
@@ -1223,8 +1232,6 @@ impl Planner {
                     ));
                 }
             } else {
-                let prefix = super::kv::Key(astersql_tablecodec::GenTableRecordPrefix(physical).0);
-                let upper = prefix.PrefixNext();
                 let range =
                     self.domain
                         .storage_handle()
@@ -1235,23 +1242,13 @@ impl Planner {
                             if version.Ver == 0 {
                                 return Err("invalid storage current version 0".into());
                             }
-                            let snapshot = store.GetSnapshot(version);
-                            let mut first = snapshot
-                                .Iter(prefix.clone(), Some(upper.clone()))
-                                .map_err(|e| e.to_string())?;
-                            let start = first.Valid().then(|| first.Key().0);
-                            first.Close();
-                            let Some(start) = start else { return Ok(None) };
-                            let mut last = snapshot
-                                .IterReverse(Some(upper), Some(prefix))
-                                .map_err(|e| e.to_string())?;
-                            let end = if last.Valid() {
-                                last.Key().Next().0
-                            } else {
-                                super::kv::Key(start.clone()).Next().0
-                            };
-                            last.Close();
-                            Ok(Some((start, end)))
+                            planning::scan_read_index_range(
+                                store.GetSnapshot(version).as_mut(),
+                                physical,
+                                self.job_type,
+                                &self.resource_group,
+                                astersql_config_kerneltype::IsNextGen(),
+                            )
                         })?;
                 if let Some(range) = range {
                     bounds.push((0, range));

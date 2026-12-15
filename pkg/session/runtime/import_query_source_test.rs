@@ -556,3 +556,84 @@ fn port_964af3fa46_read_committed_uses_statement_snapshot() {
     );
     s.execute("rollback").unwrap();
 }
+
+#[test]
+fn test_import_query_plan_execution() {
+    // RENAME TABLE updates placement labels even on the mock store.
+    if astersql_domain_infosync::getGlobalInfoSyncer().is_err() {
+        astersql_domain_infosync::GlobalInfoSyncerInit(
+            "import_query_plan_execution".into(),
+            Arc::new(|| 1),
+            None,
+            None,
+            None,
+            astersql_domain_infosync::Codec::default(),
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    let (domain, submit) = port_964af3fa46_setup();
+    submit
+        .execute("insert into query_src values (1),(2),(3),(4),(5),(6),(7)")
+        .unwrap();
+    submit.SetInMViewMaintenance(true);
+    for (sql, count) in [
+        (
+            "import into unused_target from select /*+ STREAM_AGG() RESOURCE_GROUP(rg1) */ count(*) from query_src",
+            "7",
+        ),
+        (
+            "import into unused_target from select /*+ RESOURCE_GROUP(rg1) */ (select count(*) from query_renamed)",
+            "8",
+        ),
+    ] {
+        submit.state.borrow_mut().runaway_resource_group_name = Some("rg1".into());
+        // The task stores source metadata separately from its SQL. Capture the
+        // inner SELECT's snapshot without requiring the submitter to evaluate
+        // the scalar subquery. The worker receives the full hinted statement.
+        let capture_sql = if count == "8" {
+            "import into unused_target from select count(*) from query_renamed"
+        } else {
+            sql
+        };
+        let q = submit.CaptureImportQuerySource(capture_sql).unwrap();
+        assert_ne!(q.SchemaVersion, 0);
+        if count == "7" {
+            submit.execute("insert into query_src values (9)").unwrap();
+            submit
+                .execute("rename table query_src to query_renamed")
+                .unwrap();
+        }
+        for (next_gen, expected) in [(true, "default"), (false, "rg1")] {
+            let mut worker = ConcreteSession::new(domain.clone());
+            for _ in 0..2 {
+                let selected = worker
+                    .execute_worker_select(&q, sql, 1 << 20, next_gen)
+                    .unwrap();
+                assert_eq!(selected.rows.len(), 1);
+                assert_eq!(
+                    selected.rows[0][&selected.columns[0]].as_deref(),
+                    Some(count)
+                );
+                assert_eq!(worker.state.borrow().resource_group_name, expected);
+                assert_eq!(worker.cop_resource_group_name(), expected);
+                assert_eq!(
+                    worker.WithSessionVars(|v| v.StmtCtx.ResourceGroupName.clone()),
+                    expected
+                );
+                assert_eq!(q.SessionStates.ResourceGroupName, "rg1");
+                assert_eq!(
+                    worker
+                        .state
+                        .borrow()
+                        .import_query_schema
+                        .as_ref()
+                        .unwrap()
+                        .SchemaMetaVersion(),
+                    q.SchemaVersion
+                );
+            }
+        }
+    }
+}
