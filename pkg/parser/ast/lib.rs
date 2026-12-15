@@ -2301,6 +2301,7 @@ pub struct RefreshMaterializedViewImplementStmt {
     pub RefreshStmt: Option<RefreshMaterializedViewStmt>,
     pub LastSuccessfulRefreshReadTSO: u64,
     pub TargetRefreshReadTSO: u64,
+    pub RegisteredMLogIDs: Vec<i64>,
     pub MLogRetainedLowerTSO: u64,
 }
 

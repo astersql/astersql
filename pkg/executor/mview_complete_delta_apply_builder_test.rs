@@ -51,6 +51,8 @@ pub(super) fn target_columns(
 }
 pub(super) fn complete_plan() -> astersql_planner_core::MViewCompleteDeltaApply {
     astersql_planner_core::MViewCompleteDeltaApply {
+        refresh_read_tso: 0,
+        refresh_sources: vec![],
         source: PlanNode::New(1, PlanKind::TableReader, vec![]),
         mv_table_id: 10,
         mv_column_count: 3,

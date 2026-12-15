@@ -627,6 +627,7 @@ pub fn BuildRefreshMaterializedViewImplement(
             let full_update_key_result_col_indexes =
                 (0..definition.group_key_mv_offsets.len()).collect::<Vec<_>>();
             Ok(RefreshImplementPlan::Fast(MViewDeltaMerge {
+                registered_mlog_ids: vec![],
                 mlog_empty: false,
                 source,
                 full_update_inner_source,
@@ -674,6 +675,8 @@ pub fn BuildRefreshMaterializedViewImplement(
             );
             Ok(RefreshImplementPlan::CompleteDeltaApply(
                 MViewCompleteDeltaApply {
+                    refresh_read_tso: 0,
+                    refresh_sources: vec![],
                     source,
                     mv_table_id: result.mv_table_id,
                     mv_column_count: result.mv_column_count,

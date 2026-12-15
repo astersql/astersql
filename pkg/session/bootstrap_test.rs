@@ -674,6 +674,11 @@ pub fn TestBindInfoUniqueIndex() {
 #[test]
 pub fn TestVersionedBootstrapSchemas() {
     let schemas = crate::bootstrap::versionedBootstrapSchemas;
+    let migration = schemas.iter().find(|s| s.version == 5).unwrap();
+    assert_eq!(
+        migration.databases[0].tables[0].name,
+        "tidb_mview_fast_refresh_source_info"
+    );
     assert_eq!(schemas[0].databases[0].tables.len(), 52);
     assert!(schemas[0].databases[1].tables.is_empty());
     assert!(
@@ -1198,7 +1203,15 @@ fn nextgen_production_bootstrap_preserves_reserved_schema_ids_and_version() {
                 .Get(&astersql_kv::Context::default(), key, &[])
         })
         .unwrap();
-    assert_eq!(version.Value, b"4");
+    assert_eq!(version.Value, b"5");
+    let source = domain
+        .table_by_name("mysql", "tidb_mview_fast_refresh_source_info")
+        .unwrap();
+    assert!(source.IsCommonHandle);
+    assert_eq!(
+        source.ID,
+        astersql_meta_metadef::TiDBMViewFastRefreshSourceInfoTableID
+    );
     crate::runtime::BootstrapCanonicalDomain(domain.clone()).unwrap();
     assert_eq!(
         domain

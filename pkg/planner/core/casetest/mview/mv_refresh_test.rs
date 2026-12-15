@@ -596,7 +596,7 @@ fn port_a87bf8db64_sources_preserve_where_layout_and_handles() {
     };
     let definition = base_definition();
     let original = parse();
-    let (fast, plan) = BuildFastRefreshSource(
+    let (fast, mut plan) = BuildFastRefreshSource(
         &definition,
         "mv",
         "$mlog$src",
@@ -607,6 +607,9 @@ fn port_a87bf8db64_sources_preserve_where_layout_and_handles() {
         },
     )
     .unwrap();
+    let before = plan.MemoryUsage();
+    plan.registered_mlog_ids = vec![12, 13];
+    assert_eq!(plan.MemoryUsage() - before, 16);
     assert_eq!(fast.Fields.Fields.len(), 8);
     assert_eq!(plan.delta_column_count, 3);
     let sql = ast::sql_restore::restore_node(&fast).unwrap();
@@ -614,7 +617,10 @@ fn port_a87bf8db64_sources_preserve_where_layout_and_handles() {
     assert!(sql.contains("b`>2"), "{sql}");
     assert!(sql.contains("LEFT JOIN"), "{sql}");
     assert!(sql.contains("__mview_mv_rowid"), "{sql}");
-    let (diff, layout) = BuildCompleteRefreshSource(&definition, "mv", *parse()).unwrap();
+    let (diff, mut layout) = BuildCompleteRefreshSource(&definition, "mv", *parse()).unwrap();
+    let before = layout.MemoryUsage();
+    layout.refresh_sources = vec![Default::default()];
+    assert_eq!(layout.MemoryUsage() - before, 16);
     assert_eq!(diff.Fields.Fields.len(), 10);
     assert_eq!(layout.current_handle_cols, vec![1]);
     let from = diff.From.as_ref().unwrap();

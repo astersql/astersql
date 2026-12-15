@@ -1014,3 +1014,17 @@ impl crate::mview_complete_delta_apply::MutationBatch for TableMutationBatch<'_>
             .map_err(|e| e.to_string())
     }
 }
+
+/// Even an optimizer-eliminated scan must match the computation snapshot.
+pub fn validate_binding(
+    plan: &MViewDeltaMerge,
+    sources: &[astersql_meta_model::group_2::MViewRefreshSource],
+) -> Result<(), String> {
+    if !sources
+        .iter()
+        .any(|source| source.TableID == plan.base_table_id && source.MLogID == plan.mlog_table_id)
+    {
+        return Err("refresh materialized view: planned source/log binding differs from the computation snapshot; retry refresh".into());
+    }
+    Ok(())
+}

@@ -282,6 +282,12 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
             let action = crate::persistent_actions::step(context, &mut current);
             match action {
                 Ok(version) => {
+                    if current.state == JobState::Cancelled
+                        && context.must_rollback_transaction_on_error()
+                    {
+                        rollback_transaction_after_step
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     context.with_transaction(&mut |txn| {
                         txn.ReleaseStatement(stage).map_err(|e| e.to_string())?;
                         Ok(Vec::new())
@@ -317,7 +323,9 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
             .unwrap()
             .take()
             .ok_or("DDL transaction did not return its executed job")?;
-        if job.state == JobState::Cancelled {
+        if job.state == JobState::Cancelled
+            && !rollback_transaction.load(std::sync::atomic::Ordering::Acquire)
+        {
             return self.finish(session, job);
         }
         let version = job.last_schema_version;

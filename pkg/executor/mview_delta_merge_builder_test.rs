@@ -48,6 +48,7 @@ fn row(v: &[i64]) -> Vec<Datum> {
 }
 fn plan() -> MViewDeltaMerge {
     MViewDeltaMerge {
+        registered_mlog_ids: vec![],
         mlog_empty: false,
         source: PlanNode::New(1, PlanKind::TableReader, vec![]),
         full_update_inner_source: None,
@@ -2297,5 +2298,34 @@ fn port_fba22fa599_delta_float_zero_preserves_noop() {
         exec.Next(&mut out).unwrap();
         exec.Close().unwrap();
         assert!(rt.writes.lock().unwrap().touched.is_empty(), "type {tp}");
+    }
+}
+
+#[test]
+fn refresh_source_snapshot_identity() {
+    let mut plan = plan();
+    let binding = astersql_meta_model::group_2::MViewRefreshSource {
+        TableID: 11,
+        MLogID: 12,
+    };
+    for empty in [false, true] {
+        plan.mlog_empty = empty;
+        validate_binding(&plan, &[binding]).unwrap();
+        for replaced in [
+            astersql_meta_model::group_2::MViewRefreshSource {
+                TableID: 21,
+                ..binding
+            },
+            astersql_meta_model::group_2::MViewRefreshSource {
+                MLogID: 22,
+                ..binding
+            },
+        ] {
+            assert!(
+                validate_binding(&plan, &[replaced])
+                    .unwrap_err()
+                    .contains("planned source/log binding differs")
+            );
+        }
     }
 }

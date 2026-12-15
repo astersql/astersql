@@ -94,20 +94,43 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
                     job.set_row_count(count);
                     return Ok(0);
                 }
-                context.finish_create_mview_refresh(&job.schema_name, &actual, read_ts)?;
+                let mut finished = Vec::with_capacity(ids.len() + 1);
+                let mut logs = Vec::with_capacity(ids.len());
+                context.mark_must_rollback_transaction_on_error();
+                let publish = context
+                    .with_transaction(&mut |txn| {
+                        let meta = TransactionMutator::new(txn);
+                        for id in &ids {
+                            let base = get(&meta, job, *id)?;
+                            logs.push(
+                                base.MaterializedViewBase
+                                    .as_ref()
+                                    .ok_or("base table materialized view metadata missing")?
+                                    .MLogID,
+                            );
+                            finished.push(std::sync::Arc::new(base));
+                        }
+                        Ok(vec![])
+                    })
+                    .and_then(|_| {
+                        context.finish_create_mview_refresh(
+                            &logs,
+                            &job.schema_name,
+                            &actual,
+                            read_ts,
+                        )
+                    });
+                if let Err(error) = publish {
+                    job.state = JobState::Rollingback;
+                    return Err(error);
+                }
                 let mut table = actual;
                 table.MaterializedView.as_mut().unwrap().InitBuildState =
                     astersql_meta_model::MViewInitBuildReady;
-                let mut finished = Vec::with_capacity(ids.len() + 1);
                 let mut version = 0;
                 context.with_transaction(&mut |txn| {
                     let mut meta = TransactionMutator::new(txn);
                     meta.update_table(job.schema_id, &mut table)?;
-                    for id in &ids {
-                        if let Some(base) = meta.get_table(job.schema_id, *id)? {
-                            finished.push(std::sync::Arc::new(base));
-                        }
-                    }
                     version = meta.gen_schema_version()?;
                     meta.set_table_schema_diff(job, version)?;
                     Ok(vec![])

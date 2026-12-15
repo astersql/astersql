@@ -35,6 +35,8 @@ impl DurableJobExecutor for Initial {
         j: &mut Job,
     ) -> Result<DurableJobStep, String> {
         let mut current = Job::decode(&j.encode(false).unwrap()).unwrap();
+        let rollback = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on_error = rollback.clone();
         let output = s.with_execution_context(Box::new(move |ctx| {
             let mut stage = None;
             ctx.with_transaction(&mut |txn| {
@@ -55,6 +57,10 @@ impl DurableJobExecutor for Initial {
                     })?;
                 }
                 Err(e) => {
+                    on_error.store(
+                        ctx.must_rollback_transaction_on_error(),
+                        std::sync::atomic::Ordering::Release,
+                    );
                     ctx.with_transaction(&mut |txn| {
                         txn.CleanupStatement(stage.unwrap())
                             .map_err(|e| e.to_string())?;
@@ -72,7 +78,7 @@ impl DurableJobExecutor for Initial {
             schema_version: j.last_schema_version,
             update_raw_args: false,
             removed: false,
-            must_rollback_transaction: false,
+            must_rollback_transaction: rollback.load(std::sync::atomic::Ordering::Acquire),
         })
     }
 }
@@ -925,9 +931,19 @@ fn normal_ddl_plan_create_materialized_view_2_definition_precision() {
 #[allow(non_snake_case)]
 fn TestCreateMaterializedViewRefreshInfoRunningAndSuccess() {
     let (f, table, mut job) = setup(JobVersion::V2);
-
+    let sources = || {
+        f.pool
+            .acquire()
+            .unwrap()
+            .query(format!(
+                "SELECT MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info WHERE MVIEW_ID={}",
+                table.ID
+            ))
+            .unwrap()
+    };
     run(&f, &mut job).unwrap();
     f.domain.reload().unwrap();
+    assert!(sources().is_empty());
     let error = f
         .pool
         .acquire()
@@ -954,6 +970,11 @@ fn TestCreateMaterializedViewRefreshInfoRunningAndSuccess() {
     f.domain.reload().unwrap();
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
     let ready_table = f.reader().get_table(f.db, table.ID).unwrap().unwrap();
+    let base = f.reader().get_table(f.db, f.table).unwrap().unwrap();
+    assert_eq!(
+        sources(),
+        vec![vec![base.MaterializedViewBase.unwrap().MLogID.to_string()]]
+    );
     let ready_state = ready_table
         .MaterializedView
         .as_ref()
@@ -1245,4 +1266,35 @@ fn port_63ec01b244_initial_build_applies_and_restores_execution_variables() {
         .map(|(_, target, _)| lease.query(format!("SELECT @@session.{target}")).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(after, before);
+}
+
+#[test]
+fn refresh_source_duplicate_rolls_back_create() {
+    let (f, table, mut job) = setup(JobVersion::V2);
+    run(&f, &mut job).unwrap();
+    f.domain.reload().unwrap();
+    run(&f, &mut job).unwrap();
+    let log = f
+        .reader()
+        .get_table(f.db, f.table)
+        .unwrap()
+        .unwrap()
+        .MaterializedViewBase
+        .unwrap()
+        .MLogID;
+    let session = f.pool.acquire().unwrap();
+    session.query(format!("INSERT INTO mysql.tidb_mview_fast_refresh_source_info (MVIEW_ID,MLOG_ID) VALUES ({},{log})",table.ID)).unwrap();
+    run(&f, &mut job).unwrap();
+    assert_eq!(job.state, JobState::Rollingback, "{:?}", job.error);
+    assert_eq!(session.query(format!("SELECT LAST_SUCCESS_REFRESH_END_UNIX_SECONDS IS NULL FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID={}",table.ID)).unwrap(),vec![vec!["1"]]);
+    run(&f, &mut job).unwrap();
+    assert!(
+        session
+            .query(format!(
+                "SELECT MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info WHERE MVIEW_ID={}",
+                table.ID
+            ))
+            .unwrap()
+            .is_empty()
+    );
 }

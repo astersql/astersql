@@ -519,6 +519,19 @@ pub const versionedBootstrapSchemas: &[versionedBootstrapSchema] = &[
         databases: MVIEW_DATABASES,
         nextgen_only: false,
     },
+    versionedBootstrapSchema {
+        version: astersql_meta::NextGenBootTableVersion::MaterializedViewRefreshSource as i32,
+        databases: &[DatabaseBasicInfo {
+            id: metadef::SystemDatabaseID,
+            name: "mysql",
+            tables: &[TableBasicInfo {
+                id: metadef::TiDBMViewFastRefreshSourceInfoTableID,
+                name: metadef::TiDBMViewFastRefreshSourceInfoTableName,
+                create_sql: metadef::CreateTiDBMViewFastRefreshSourceInfoTable,
+            }],
+        }],
+        nextgen_only: false,
+    },
 ];
 
 /// 用于约束检查的系统表属性摘要。

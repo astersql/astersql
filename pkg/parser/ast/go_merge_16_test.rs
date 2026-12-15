@@ -268,6 +268,7 @@ fn go_merge_16_materialized_restore_and_traversal() {
         stmt.restore().unwrap()
     );
     let impl_stmt = RefreshMaterializedViewImplementStmt {
+        RegisteredMLogIDs: vec![1234],
         RefreshStmt: Some(stmt),
         LastSuccessfulRefreshReadTSO: 1,
         TargetRefreshReadTSO: 2,

@@ -92,6 +92,7 @@ pub enum NextGenBootTableVersion {
     MaskingPolicy = 2,
     StorageClassTransition = 3,
     MaterializedView = 4,
+    MaterializedViewRefreshSource = 5,
 }
 
 // DDLTableVersion 记录并发 DDL、MDL、分布式回填和 notifier 表的演进阶段。

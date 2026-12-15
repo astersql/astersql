@@ -137,6 +137,7 @@ pub(super) fn fixture_definition(
         .unwrap()
         .DependentMViewIDs
         .push(view_id);
+    let log_id = log.ID;
     save_meta(&f, log);
     save_meta(&f, view);
     save_meta(&f, base);
@@ -150,6 +151,12 @@ pub(super) fn fixture_definition(
         &session,
         &format!(
             "INSERT INTO mysql.tidb_mview_refresh_info (MVIEW_ID,LAST_SUCCESS_READ_TSO) VALUES ({view_id},{read})"
+        ),
+    );
+    query(
+        &session,
+        &format!(
+            "INSERT INTO mysql.tidb_mview_fast_refresh_source_info (MVIEW_ID,MLOG_ID) VALUES ({view_id},{log_id})"
         ),
     );
     (f, session)
@@ -785,6 +792,26 @@ fn port_a87bf8db64_bounded_fast_persists_target_and_rejects_older_watermark() {
     );
     let (_, result) = run(&session, &command, &mut Observer::default());
     result.unwrap();
+    let log = query(
+        &session,
+        "SELECT MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info",
+    )[0][0]
+        .clone();
+    query(
+        &session,
+        "UPDATE mysql.tidb_mview_fast_refresh_source_info SET MLOG_ID=-1",
+    );
+    let err = run(&session, &command, &mut Observer::default())
+        .1
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("input log baseline has changed"),
+        "{err}"
+    );
+    query(
+        &session,
+        &format!("UPDATE mysql.tidb_mview_fast_refresh_source_info SET MLOG_ID={log}"),
+    );
     assert_eq!(
         query(
             &session,
@@ -2336,6 +2363,12 @@ fn port_63ec01b244_cutover_dependency_and_cas_contracts() {
             if step.name == "OUT_OF_PLACE_CUTOVER" && !self.hit {
                 self.hit = true;
                 match self.action {
+                    "missing" => {
+                        query(
+                            &self.session,
+                            "DELETE FROM mysql.tidb_mview_fast_refresh_source_info",
+                        );
+                    }
                     "watermark" => {
                         query(
                             &self.session,
@@ -2352,7 +2385,7 @@ fn port_63ec01b244_cutover_dependency_and_cas_contracts() {
         fn on_step_end(&mut self, _: &ObserveStep, _: SystemTime, _: Option<&str>) {}
         fn on_step_plan_rows(&mut self, _: &ObserveStep, _: Vec<Vec<String>>) {}
     }
-    for action in ["success", "watermark", "revision"] {
+    for action in ["success", "watermark", "revision", "missing"] {
         let (f, session) = fixture();
         EnableMockDDLForTest(&f.domain).unwrap();
         let old = f.domain.table_by_name("test", "mv_runtime").unwrap().ID;
@@ -2383,6 +2416,13 @@ fn port_63ec01b244_cutover_dependency_and_cas_contracts() {
             assert_eq!(
                 query(
                     &session,
+                    "SELECT MVIEW_ID,MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info"
+                ),
+                vec![vec![new.to_string(), base_info.MLogID.to_string()]]
+            );
+            assert_eq!(
+                query(
+                    &session,
                     "SELECT MVIEW_ID FROM mysql.tidb_mview_refresh_info"
                 ),
                 vec![vec![new.to_string()]]
@@ -2397,7 +2437,9 @@ fn port_63ec01b244_cutover_dependency_and_cas_contracts() {
         } else {
             let error = result.unwrap_err().to_string();
             assert!(
-                error.contains(if action == "watermark" {
+                error.contains(if action == "missing" {
+                    "input log records are missing"
+                } else if action == "watermark" {
                     "stale LAST_SUCCESS_READ_TSO"
                 } else {
                     "stale old materialized view revision"
@@ -2406,6 +2448,13 @@ fn port_63ec01b244_cutover_dependency_and_cas_contracts() {
             );
             assert_eq!(new, old);
             assert_eq!(ids, &[old]);
+            assert_eq!(
+                query(
+                    &session,
+                    "SELECT MVIEW_ID FROM mysql.tidb_mview_refresh_info"
+                ),
+                vec![vec![old.to_string()]]
+            );
             assert_eq!(
                 query(&session, "SELECT * FROM mv_runtime ORDER BY g"),
                 before
@@ -2868,7 +2917,7 @@ fn port_63ec01b244_unsigned_build_read_tso_survives_real_cutover() {
     let old = f.domain.table_by_name("test", "mv_runtime").unwrap().ID;
     let tso = (1_u64 << 63) + 12345;
     let _override = astersql_testkit_testfailpoint::enable(
-        "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildReadTSO",
+        "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlacePersistReadTSO",
         &format!("return(\"{tso}\")"),
     );
     query(&session, "INSERT INTO src_runtime VALUES (4,3,40)");
@@ -3071,6 +3120,10 @@ fn port_63ec01b244_cutover_failure_rolls_back_metadata_info_alerts_and_progress(
         syncer
             .tiflashReplicaManager
             .UpdateTiFlashProgressCache(old, 0.75);
+        let before_sources = query(
+            &session,
+            "SELECT * FROM mysql.tidb_mview_fast_refresh_source_info",
+        );
         let before = query(&session, "SELECT * FROM mv_runtime ORDER BY g");
         let watermark = query(
             &session,
@@ -3092,6 +3145,13 @@ fn port_63ec01b244_cutover_failure_rolls_back_metadata_info_alerts_and_progress(
             .expect_err("cutover fault must roll back the real DDL transaction")
             .to_string();
         assert!(error.contains("cutover injected failure"), "{error}");
+        assert_eq!(
+            before_sources,
+            query(
+                &session,
+                "SELECT * FROM mysql.tidb_mview_fast_refresh_source_info"
+            )
+        );
         drop(fault);
         assert_eq!(
             f.domain.table_by_name("test", "mv_runtime").unwrap().ID,
@@ -4500,4 +4560,292 @@ fn test_get_advisory_lock_commit_7981253() {
     pool.close();
     assert!(session.execute("select get_lock('closed',0)").is_err());
     assert_eq!(events.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn refresh_source_rejects_missing_records() {
+    let (_f, session) = fixture();
+    query(
+        &session,
+        "DELETE FROM mysql.tidb_mview_fast_refresh_source_info",
+    );
+    for mode in [
+        "fast",
+        "complete in place",
+        "complete delta apply",
+        "complete out of place",
+    ] {
+        let err = run(&session, mode, &mut Observer::default()).1.unwrap_err();
+        assert!(
+            err.to_string().contains("input log records are missing"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn refresh_source_baseline_recovery_and_atomicity() {
+    for mode in [
+        "complete delta apply",
+        "complete in place",
+        "complete out of place",
+    ] {
+        let (f, session) = fixture();
+        EnableMockDDLForTest(&f.domain).unwrap();
+        let sources = || {
+            query(
+                &session,
+                "SELECT MVIEW_ID,MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info ORDER BY MVIEW_ID,MLOG_ID",
+            )
+        };
+        let data = || query(&session, "SELECT * FROM mv_runtime ORDER BY g");
+        let info = || query(&session, "SELECT * FROM mysql.tidb_mview_refresh_info");
+        let original = sources();
+        let id = &original[0][0];
+        let log = &original[0][1];
+        let before = data();
+        let watermark = info();
+        query(&session, "INSERT INTO src_runtime VALUES (4,3,40)");
+        for logs in [
+            vec!["-1"],
+            vec!["0"],
+            vec![log.as_str(), "-1"],
+            vec![log.as_str(), "0"],
+        ] {
+            query(
+                &session,
+                "DELETE FROM mysql.tidb_mview_fast_refresh_source_info",
+            );
+            for value in logs {
+                query(
+                    &session,
+                    &format!(
+                        "INSERT INTO mysql.tidb_mview_fast_refresh_source_info (MVIEW_ID,MLOG_ID) VALUES ({id},{value})"
+                    ),
+                );
+            }
+            let stale = sources();
+            let err = run(&session, "fast", &mut Observer::default())
+                .1
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("input log baseline has changed"),
+                "{err}"
+            );
+            assert_eq!(data(), before);
+            assert_eq!(info(), watermark);
+            assert_eq!(sources(), stale);
+        }
+        let stale = sources();
+        let fault = if mode == "complete out of place" {
+            "ddl/mockMViewRefreshOutOfPlaceCutoverAfterMigrateRefreshInfoError"
+        } else {
+            "executor/mockRefreshMaterializedViewAfterReplaceSourceInfoError"
+        };
+        let inject = astersql_testkit_testfailpoint::enable(
+            &format!("github.com/pingcap/tidb/pkg/{fault}"),
+            "return(\"source rollback\")",
+        );
+        let err = run(&session, mode, &mut Observer::default()).1.unwrap_err();
+        assert!(err.to_string().contains("source rollback"), "{err}");
+        drop(inject);
+        assert_eq!(sources(), stale);
+        assert_eq!(info(), watermark);
+        assert_eq!(data(), before);
+        run(&session, mode, &mut Observer::default()).1.unwrap();
+        let new_id = f
+            .domain
+            .table_by_name("test", "mv_runtime")
+            .unwrap()
+            .ID
+            .to_string();
+        assert_eq!(new_id != *id, mode == "complete out of place");
+        assert_eq!(sources(), vec![vec![new_id, log.clone()]]);
+        assert_eq!(data().len(), 3);
+        run(&session, "fast", &mut Observer::default()).1.unwrap();
+    }
+}
+
+#[test]
+fn refresh_source_log_sets() {
+    use astersql_util_mviewutil::refresh_source as source;
+    for extra in [false, true] {
+        let (_f, session) = fixture();
+        if extra {
+            query(
+                &session,
+                "DROP TABLE mysql.tidb_mview_fast_refresh_source_info",
+            );
+            query(
+                &session,
+                "CREATE TABLE mysql.tidb_mview_fast_refresh_source_info (MLOG_ID bigint not null, EXTRA int default 7, MVIEW_ID bigint not null, primary key (MVIEW_ID,MLOG_ID) nonclustered, key idx_mlog (MLOG_ID,MVIEW_ID))",
+            );
+        }
+        let write = |s: &str| {
+            super::mview_refresh::sql(&session, s)
+                .map(|_| vec![])
+                .map_err(|e| e.to_string())
+        };
+        let read = |id| source::read(id, |s| Ok(query(&session, s))).unwrap();
+        query(&session, "BEGIN OPTIMISTIC");
+        source::insert(1001, &[0, 10, 11], write).unwrap();
+        source::insert(1002, &[10], write).unwrap();
+        assert_eq!(read(1001), vec![0, 10, 11]);
+        query(&session, "COMMIT");
+        query(&session, "BEGIN OPTIMISTIC");
+        let error = source::insert(1002, &[9, 10, 12], write)
+            .and_then(|_| write("COMMIT").map(|_| ()))
+            .unwrap_err();
+        assert!(
+            error.to_lowercase().contains("duplicate") || error.contains("1062"),
+            "{error}"
+        );
+        query(&session, "ROLLBACK");
+        assert_eq!(read(1002), vec![10]);
+        source::delete(&[1001], write).unwrap();
+        assert!(read(1001).is_empty());
+        assert_eq!(read(1002), vec![10]);
+    }
+}
+
+#[test]
+fn refresh_source_drop_database() {
+    let (_f, session) = fixture();
+    query(&session, "DROP DATABASE test");
+    for table in [
+        "tidb_mview_fast_refresh_source_info",
+        "tidb_mview_refresh_info",
+    ] {
+        assert!(query(&session, &format!("SELECT MVIEW_ID FROM mysql.{table}")).is_empty());
+    }
+}
+
+#[test]
+fn refresh_source_snapshot_identity_and_missing_log() {
+    use super::mview_refresh::{check_baseline, snapshot_sources};
+    let (f, session) = fixture();
+    let id = f.domain.table_by_name("test", "mv_runtime").unwrap().ID;
+    let mut base = (*f.domain.table_by_name("test", "src_runtime").unwrap()).clone();
+    let current = || {
+        f.domain
+            .storage()
+            .with_storage(|s| s.CurrentVersion("global"))
+            .unwrap()
+            .Ver
+    };
+    let original = current();
+    let log = base.MaterializedViewBase.as_ref().unwrap().MLogID;
+    for replacement in [log + 10000, 0] {
+        base.MaterializedViewBase.as_mut().unwrap().MLogID = replacement;
+        save_meta(&f, base.clone());
+        let snapshot = snapshot_sources(&session, id, current()).unwrap();
+        assert_eq!(snapshot[0].MLogID, replacement);
+        let err = check_baseline(&snapshot, &[log]).unwrap_err();
+        assert!(
+            err.to_string().contains(if replacement == 0 {
+                "source has no materialized view log"
+            } else {
+                "baseline has changed"
+            }),
+            "{err}"
+        );
+        let prior = snapshot_sources(&session, id, original).unwrap();
+        assert_eq!(prior[0].TableID, base.ID);
+        check_baseline(&prior, &[log]).unwrap();
+    }
+}
+
+#[test]
+fn refresh_source_sql_lifecycle() {
+    let (f, session) = super::mview_sql_ddl_test::setup(&[
+        "create table t_mv_source_info (a int not null, b int not null)",
+        "insert into t_mv_source_info values (1,10),(2,20)",
+        "create materialized view log on t_mv_source_info (a,b)",
+        "create materialized view mv_source_info (a,s,cnt) refresh fast as select a,sum(b),count(*) from t_mv_source_info group by a",
+    ]);
+    let target = || f.domain.table_by_name("test", "mv_source_info").unwrap().ID;
+    let old = target();
+    let log = f
+        .domain
+        .table_by_name("test", "t_mv_source_info")
+        .unwrap()
+        .MaterializedViewBase
+        .as_ref()
+        .unwrap()
+        .MLogID;
+    let sources = || {
+        query(
+            &session,
+            "select MVIEW_ID,MLOG_ID from mysql.tidb_mview_fast_refresh_source_info",
+        )
+    };
+    let data = || query(&session, "select * from mv_source_info order by a");
+    let fast = "refresh materialized view mv_source_info fast";
+    assert_eq!(sources(), vec![vec![old.to_string(), log.to_string()]]);
+    query(&session, "insert into t_mv_source_info values (1,5)");
+    query(&session, fast);
+    assert_eq!(data(), vec![vec!["1", "15", "2"], vec!["2", "20", "1"]]);
+    query(
+        &session,
+        "update mysql.tidb_mview_fast_refresh_source_info set MLOG_ID=0",
+    );
+    query(&session, "insert into t_mv_source_info values (2,3)");
+    assert!(
+        session
+            .execute(fast)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("baseline has changed")
+    );
+    assert_eq!(data(), vec![vec!["1", "15", "2"], vec!["2", "20", "1"]]);
+    query(
+        &session,
+        "refresh materialized view mv_source_info complete delta apply",
+    );
+    assert_eq!(data(), vec![vec!["1", "15", "2"], vec!["2", "23", "2"]]);
+    assert_eq!(sources(), vec![vec![old.to_string(), log.to_string()]]);
+    query(
+        &session,
+        &format!("insert into mysql.tidb_mview_fast_refresh_source_info values ({old},-1)"),
+    );
+    assert!(
+        session
+            .execute(fast)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("baseline has changed")
+    );
+    query(
+        &session,
+        "refresh materialized view mv_source_info complete in place",
+    );
+    assert_eq!(sources(), vec![vec![old.to_string(), log.to_string()]]);
+    query(
+        &session,
+        "update mysql.tidb_mview_fast_refresh_source_info set MLOG_ID=-1",
+    );
+    query(
+        &session,
+        "refresh materialized view mv_source_info complete out of place",
+    );
+    assert_ne!(target(), old);
+    assert_eq!(sources(), vec![vec![target().to_string(), log.to_string()]]);
+    query(
+        &session,
+        "delete from mysql.tidb_mview_fast_refresh_source_info",
+    );
+    assert!(
+        session
+            .execute(fast)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("input log records are missing for test.mv_source_info")
+    );
+    query(&session, "drop materialized view mv_source_info");
+    assert!(sources().is_empty());
+    query(&session, "drop materialized view log on t_mv_source_info");
+    query(&session, "drop table t_mv_source_info");
 }

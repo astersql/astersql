@@ -1310,7 +1310,10 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
             ),
             "mview-refresh-cutover-read-refresh-info",
         )?;
-        if rows.len() != 1 {
+        if rows.len() > 1 {
+            return Err("[ddl:8204]refresh materialized view complete OUT OF PLACE cutover: inconsistent refresh info row in mysql.tidb_mview_refresh_info".into());
+        }
+        if rows.is_empty() {
             return Err("[ddl:8204]refresh materialized view complete OUT OF PLACE cutover: refresh info row missing in mysql.tidb_mview_refresh_info".into());
         }
         let observed = rows[0].first().map(String::as_str).unwrap_or("NULL");
@@ -1323,6 +1326,11 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         if stale {
             return Err("[ddl:8204]refresh materialized view complete OUT OF PLACE cutover: stale LAST_SUCCESS_READ_TSO detected before cutover".into());
         }
+        let build_read = astersql_testkit_testfailpoint::eval_string(
+            "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlacePersistReadTSO",
+        )
+        .and_then(|s| s.trim_matches('"').parse::<u64>().ok())
+        .unwrap_or(args.BuildReadTSO);
         let next = if args.ShouldUpdateNextRefreshUnixSeconds {
             args.NextRefreshUnixSeconds
                 .map_or_else(|| "NULL".to_owned(), |v| v.to_string())
@@ -1332,15 +1340,37 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         self.query(
             &format!(
                 "UPDATE mysql.tidb_mview_refresh_info SET MVIEW_ID={}, LAST_SUCCESS_READ_TSO={}, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS=UNIX_TIMESTAMP(), NEXT_REFRESH_UNIX_SECONDS={} WHERE MVIEW_ID={}",
-                args.ShadowTableID, args.BuildReadTSO, next, args.OldMViewID
+                args.ShadowTableID, build_read, next, args.OldMViewID
             ),
             "mview-refresh-cutover-update-refresh-info",
         )?;
+        use astersql_util_mviewutil::refresh_source as source;
+        let old = args.OldMViewID;
+        let new = args.ShadowTableID;
+        let mut query = |sql: &str| self.query(sql, "mview-refresh-cutover-source");
+        let previous = source::read(old, &mut query)?;
+        if previous.is_empty() {
+            return Err("[ddl:8204]refresh materialized view complete OUT OF PLACE cutover: input log records are missing".into());
+        }
+        if !source::read(new, &mut query)?.is_empty() {
+            return Err("[ddl:8204]refresh materialized view complete OUT OF PLACE cutover: shadow already has input log records".into());
+        }
+        let logs = source::log_ids(&args.BuildSources);
+        if logs == previous {
+            query(&format!(
+                "UPDATE {} SET MVIEW_ID={new} WHERE MVIEW_ID={old}",
+                source::TABLE
+            ))?;
+        } else {
+            source::delete(&[old], &mut query)?;
+            source::insert(new, &logs, query)?;
+        }
         Ok(())
     }
 
     fn finish_create_mview_refresh(
         &mut self,
+        logs: &[i64],
         _schema: &str,
         table: &astersql_meta_model::TableInfo,
         read_ts: u64,
@@ -1389,10 +1419,15 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
             &format!("INSERT INTO mysql.tidb_mview_refresh_info (MVIEW_ID,LAST_SUCCESS_READ_TSO,LAST_SUCCESS_REFRESH_END_UNIX_SECONDS,NEXT_REFRESH_UNIX_SECONDS) VALUES ({},{},{},{}) ON DUPLICATE KEY UPDATE LAST_SUCCESS_READ_TSO=VALUES(LAST_SUCCESS_READ_TSO),LAST_SUCCESS_REFRESH_END_UNIX_SECONDS=VALUES(LAST_SUCCESS_REFRESH_END_UNIX_SECONDS),NEXT_REFRESH_UNIX_SECONDS=VALUES(NEXT_REFRESH_UNIX_SECONDS)", table.ID, read_ts, now, next_sql),
             "mview-refresh-info-upsert",
         )?;
-        Ok(())
+        astersql_util_mviewutil::refresh_source::insert(table.ID, logs, |sql| {
+            self.query(sql, "mview-refresh-source-insert")
+        })
     }
 
     fn delete_create_mview_refresh(&mut self, id: i64) -> Result<(), String> {
+        astersql_util_mviewutil::refresh_source::delete(&[id], |sql| {
+            self.query(sql, "mview-refresh-source-delete")
+        })?;
         if let Err(error) = self.query(
             &format!("DELETE FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID={id}"),
             "mview-refresh-info-delete",

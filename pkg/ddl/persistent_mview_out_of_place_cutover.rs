@@ -234,6 +234,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         log = None;
     }
 
+    context.mark_must_rollback_transaction_on_error();
     context
         .migrate_mview_refresh_info(&args)
         .map_err(|e| cancel(job, e))?;

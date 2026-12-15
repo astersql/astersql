@@ -57,6 +57,7 @@ fn drop_view(version: JobVersion) {
     let (fixture, mut view, create) = setup(version);
     view.State = SchemaState::Public;
     seed(&fixture, &view);
+    fixture.pool.acquire().unwrap().query(format!("INSERT INTO mysql.tidb_mview_fast_refresh_source_info (MVIEW_ID,MLOG_ID) VALUES ({},10)",view.ID)).unwrap();
     fixture
         .pool
         .acquire()
@@ -119,6 +120,18 @@ fn drop_view(version: JobVersion) {
     assert_eq!(
         log.MaterializedViewLog.unwrap().DependentMViewIDs,
         vec![7001]
+    );
+    assert!(
+        fixture
+            .pool
+            .acquire()
+            .unwrap()
+            .query(format!(
+                "SELECT MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info WHERE MVIEW_ID={}",
+                view.ID
+            ))
+            .unwrap()
+            .is_empty()
     );
     assert!(
         fixture

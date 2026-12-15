@@ -880,9 +880,20 @@ pub fn GetAlterMaterializedViewLogPurgeArgs(
     getOrDecodeArgs(Default::default(), job)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MViewRefreshSource {
+    #[serde(rename = "table_id")]
+    pub TableID: i64,
+    #[serde(rename = "mlog_id")]
+    pub MLogID: i64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+    #[serde(rename = "build_sources")]
+    pub BuildSources: Vec<MViewRefreshSource>,
     #[serde(rename = "old_mview_id", skip_serializing_if = "is_default")]
     pub OldMViewID: i64,
     #[serde(rename = "shadow_table_id", skip_serializing_if = "is_default")]
@@ -924,7 +935,8 @@ impl_simple_args!(
     ExpectedLastSuccessReadTSONull,
     NextRefreshUnixSeconds,
     ShouldUpdateNextRefreshUnixSeconds,
-    ExpectedOldMViewRevision
+    ExpectedOldMViewRevision,
+    BuildSources
 );
 pub fn GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(
     job: &mut Job,

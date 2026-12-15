@@ -323,6 +323,7 @@ pub struct DataReaderSnapshot {
 /// Physical FAST-refresh merge operator.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MViewDeltaMerge {
+    pub registered_mlog_ids: Vec<i64>,
     /// Only an optimizer-proven empty MLog permits omitting MIN/MAX lookup.
     pub mlog_empty: bool,
     pub source: PlanNode,
@@ -345,6 +346,38 @@ pub struct MViewDeltaMerge {
 }
 
 impl MViewDeltaMerge {
+    pub fn MemoryUsage(&self) -> i64 {
+        let offsets = self.full_update_key_off_to_index_off.capacity()
+            + self.full_update_key_result_col_indexes.capacity()
+            + self.full_update_output_mv_offsets.capacity()
+            + self.mv_table_pk_cols.capacity()
+            + self.group_key_mv_offsets.capacity();
+        let ranges = self
+            .full_update_index_ranges
+            .iter()
+            .map(|r| {
+                r.capacity() * size_of::<String>() + r.iter().map(String::capacity).sum::<usize>()
+            })
+            .sum::<usize>();
+        let aggregates = self
+            .agg_infos
+            .iter()
+            .map(|a| a.arg_col_name.capacity() + a.dependencies.capacity() * size_of::<usize>())
+            .sum::<usize>();
+        (size_of::<Self>() - size_of::<PlanNode>()
+            + self.registered_mlog_ids.capacity() * size_of::<i64>()
+            + offsets * size_of::<usize>()
+            + self.agg_infos.capacity() * size_of::<MViewAggInfo>()
+            + self.full_update_index_ranges.capacity() * size_of::<Vec<String>>()
+            + ranges
+            + aggregates) as i64
+            + self.source.MemoryUsage()
+            + self
+                .full_update_inner_source
+                .as_ref()
+                .map_or(0, |p| p.MemoryUsage() - size_of::<PlanNode>() as i64)
+    }
+
     /// Aggregate dependency layout and optional full-update strategy shown by EXPLAIN.
     pub fn ExplainInfo(&self) -> String {
         let dependencies = self
@@ -384,6 +417,8 @@ impl MViewDeltaMerge {
 /// Physical COMPLETE DELTA APPLY sink.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MViewCompleteDeltaApply {
+    pub refresh_read_tso: u64,
+    pub refresh_sources: Vec<model_dependency::group_2::MViewRefreshSource>,
     pub source: PlanNode,
     pub mv_table_id: i64,
     pub mv_column_count: usize,
@@ -396,6 +431,18 @@ pub struct MViewCompleteDeltaApply {
 }
 
 impl MViewCompleteDeltaApply {
+    pub fn MemoryUsage(&self) -> i64 {
+        let offsets = self.current_handle_cols.capacity()
+            + self.group_key_mv_offsets.capacity()
+            + self.current_row_input_col_ids.capacity()
+            + self.recomputed_row_input_col_ids.capacity();
+        (size_of::<Self>() - size_of::<PlanNode>()
+            + self.refresh_sources.capacity()
+                * size_of::<model_dependency::group_2::MViewRefreshSource>()
+            + offsets * size_of::<usize>()) as i64
+            + self.source.MemoryUsage()
+    }
+
     /// Row-image offsets consumed by the delta-apply executor.
     pub fn ExplainInfo(&self) -> String {
         let format_offsets = |values: &[usize]| {

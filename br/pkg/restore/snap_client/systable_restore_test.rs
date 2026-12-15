@@ -80,6 +80,7 @@ fn table(name: &str, columns: Vec<model::ColumnInfo>) -> model::TableInfo {
 fn materialized_view_maintenance_tables_are_unrecoverable() {
     for table_name in [
         "tidb_mview_refresh_info",
+        "tidb_mview_fast_refresh_source_info",
         "tidb_mlog_purge_info",
         "tidb_mview_refresh_hist",
         "tidb_mview_refresh_alert",
@@ -394,6 +395,13 @@ fn test_check_privilege_table_rows_collate_compatibility() {
 /// 测试 `test_monitor_the_system_table_incremental`：锁定与 Go 对应场景一致的可观察行为。
 /// 关注前置 fixture、断言边界与失败时不应产生的副作用。
 fn test_monitor_the_system_table_incremental() {
+    assert_eq!(
+        astersql_session::upgrade_def::upgradeToVerFunctions
+            .last()
+            .unwrap()
+            .version,
+        321
+    );
     use crate::systable_restore::SchemaVersionPairT;
     let pair = SchemaVersionPairT {
         UpstreamVersionMajor: 7,

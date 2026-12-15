@@ -227,6 +227,7 @@ pub const TiDBSoftDeleteTableStatusTableID: i64 = ReservedGlobalIDUpperBound - 6
 // TiDBMaskingPolicyTableID is the table ID of `tidb_masking_policy`.
 pub const TiDBMaskingPolicyTableID: i64 = ReservedGlobalIDUpperBound - 62;
 pub const TiDBStorageClassTransitionHistoryTableID: i64 = ReservedGlobalIDUpperBound - 63;
+pub const TiDBMViewFastRefreshSourceInfoTableID: i64 = ReservedGlobalIDUpperBound - 69;
 pub const TiDBMViewRefreshInfoTableID: i64 = ReservedGlobalIDUpperBound - 64;
 pub const TiDBMLogPurgeInfoTableID: i64 = ReservedGlobalIDUpperBound - 65;
 pub const TiDBMViewRefreshHistTableID: i64 = ReservedGlobalIDUpperBound - 66;

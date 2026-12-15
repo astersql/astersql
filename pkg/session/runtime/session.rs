@@ -2782,6 +2782,10 @@ fn ensure_canonical_ddl_system_tables(
             astersql_meta_metadef::CreateTiDBMLogPurgeInfoTable,
         ),
         (
+            astersql_meta_metadef::TiDBMViewFastRefreshSourceInfoTableName,
+            astersql_meta_metadef::CreateTiDBMViewFastRefreshSourceInfoTable,
+        ),
+        (
             astersql_meta_metadef::TiDBMViewRefreshInfoTableName,
             astersql_meta_metadef::CreateTiDBMViewRefreshInfoTable,
         ),

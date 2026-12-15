@@ -210,6 +210,7 @@ fn unrecoverable_table() -> HashMap<String, HashMap<String, ()>> {
                 "tidb_ttl_task",
                 "tidb_timers",
                 "tidb_mview_refresh_info",
+                "tidb_mview_fast_refresh_source_info",
                 "tidb_mlog_purge_info",
                 "tidb_mview_refresh_hist",
                 "tidb_mview_refresh_alert",

@@ -40,6 +40,10 @@ fn go_merge_12_system_ids_and_sql() {
         TiDBStorageClassTransitionHistoryTableID,
         ReservedGlobalIDUpperBound - 63
     );
+    assert_eq!(
+        TiDBMViewFastRefreshSourceInfoTableID,
+        ReservedGlobalIDUpperBound - 69
+    );
     assert_eq!(TiDBMViewRefreshInfoTableID, ReservedGlobalIDUpperBound - 64);
     assert_eq!(TiDBMLogPurgeInfoTableID, ReservedGlobalIDUpperBound - 65);
     assert_eq!(TiDBMViewRefreshHistTableID, ReservedGlobalIDUpperBound - 66);
@@ -53,6 +57,10 @@ fn go_merge_12_system_ids_and_sql() {
     assert!(CreateTablesPrivTable.contains("'Operate View'"));
     assert!(CreateTiDBTTLTaskTable.contains("scan_index_id bigint DEFAULT NULL"));
     for (sql, table) in [
+        (
+            CreateTiDBMViewFastRefreshSourceInfoTable,
+            "tidb_mview_fast_refresh_source_info",
+        ),
         (CreateTiDBMViewRefreshInfoTable, "tidb_mview_refresh_info"),
         (CreateTiDBMLogPurgeInfoTable, "tidb_mlog_purge_info"),
         (CreateTiDBMViewRefreshHistTable, "tidb_mview_refresh_hist"),

@@ -499,8 +499,37 @@ impl DdlMetadataService {
             &[astersql_ddl::schema::DropSchemaTTLTableInfo],
         ) -> Result<(), kv::errors::SharedError>,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        self.mutate_with_kv(
+            store,
+            Self::drop_database_operation(database, if_exists, before_drop),
+        )
+    }
+
+    pub(crate) fn drop_database_in_transaction(
+        transaction: &mut dyn kv::Transaction,
+        database: &str,
+        before_drop: impl FnOnce(
+            &[astersql_ddl::schema::DropSchemaTTLTableInfo],
+        ) -> Result<(), kv::errors::SharedError>,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        Self::mutate_transaction(
+            transaction,
+            Self::drop_database_operation(database, true, before_drop),
+        )
+    }
+
+    fn drop_database_operation(
+        database: &str,
+        if_exists: bool,
+        before_drop: impl FnOnce(
+            &[astersql_ddl::schema::DropSchemaTTLTableInfo],
+        ) -> Result<(), kv::errors::SharedError>,
+    ) -> impl FnOnce(
+        &mut MetadataCatalog,
+        &mut dyn kv::Transaction,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         let database = database.to_ascii_lowercase();
-        self.mutate_with_kv(store, move |catalog, transaction| {
+        move |catalog, transaction| {
             let existing = catalog
                 .tables
                 .iter()
@@ -543,7 +572,7 @@ impl DdlMetadataService {
                 old_tables,
                 ..DdlMetadataChange::default()
             })
-        })
+        }
     }
 
     /// Apply TTL options and coordinate the controller in the current metadata

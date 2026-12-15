@@ -255,29 +255,43 @@ fn bootstrap_schema_catalog_uses_every_authoritative_system_table_definition_onc
 
 #[test]
 fn materialized_view_system_tables_survive_rebootstrap() {
-    let (mut tk, rebootstrap) = new_rebootstrap_test_kit();
-    let tables = [
-        "tidb_mview_refresh_info",
-        "tidb_mlog_purge_info",
-        "tidb_mview_refresh_hist",
-        "tidb_mview_refresh_alert",
-        "tidb_mlog_purge_hist",
-    ];
+    for previous in [315, 320] {
+        let (mut tk, rebootstrap) = new_rebootstrap_test_kit();
+        let tables = [
+            "tidb_mview_refresh_info",
+            "tidb_mview_fast_refresh_source_info",
+            "tidb_mlog_purge_info",
+            "tidb_mview_refresh_hist",
+            "tidb_mview_refresh_alert",
+            "tidb_mlog_purge_hist",
+        ];
 
-    for table in tables {
-        tk.MustExec(&format!("drop table mysql.{table}"), Vec::new());
-    }
-    drop(tk);
+        set_bootstrap_version(&mut tk, previous);
+        for table in tables {
+            if previous < 316 || table == "tidb_mview_fast_refresh_source_info" {
+                tk.MustExec(&format!("drop table mysql.{table}"), Vec::new());
+            }
+        }
+        drop(tk);
 
-    let tk = rebootstrap();
-    for table in tables {
-        assert_eq!(
+        let tk = rebootstrap();
+        for table in tables {
+            assert_eq!(
             tk.MustQuery(
                 &format!("select table_name from information_schema.tables where table_schema='mysql' and table_name='{table}'"),
                 Vec::new(),
             )
             .Rows(),
             vec![vec![table.to_owned()]],
+        );
+        }
+        assert_eq!(
+            tk.MustQuery(
+                "select variable_value from mysql.tidb where variable_name='tidb_server_version'",
+                Vec::new()
+            )
+            .Rows(),
+            vec![vec!["321".to_string()]]
         );
     }
 }

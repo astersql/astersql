@@ -3741,6 +3741,23 @@ impl Domain {
                     })
             })
             .map_err(|error| DomainError::Ddl(error.to_string()))?;
+        self.publish_drop_database(change)
+    }
+
+    /// Stage the catalog removal in the same transaction as MV maintenance SQL.
+    pub fn stage_drop_mview_database(
+        &self,
+        transaction: &mut dyn astersql_kv::Transaction,
+        database: &str,
+    ) -> Result<DdlMetadataChange, DomainError> {
+        DdlMetadataService::drop_database_in_transaction(transaction, database, |tables| {
+            self.drop_schema_ttl_tables(database, tables)
+                .map_err(|error| astersql_kv::errors::New(error.to_string()))
+        })
+        .map_err(|error| DomainError::Ddl(error.to_string()))
+    }
+
+    pub fn publish_drop_database(&self, change: DdlMetadataChange) -> Result<(), DomainError> {
         let change = self.publish_ddl_metadata_change(change)?;
         self.remove_tiflash_rules_for_dropped_tables(&change.old_tables)
     }

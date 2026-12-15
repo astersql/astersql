@@ -300,6 +300,7 @@ pub trait JobExecutionContext {
     /// Publish the successful initial build into the durable refresh schedule.
     fn finish_create_mview_refresh(
         &mut self,
+        _: &[i64],
         _: &str,
         _: &astersql_meta_model::TableInfo,
         _: u64,
@@ -593,6 +594,10 @@ impl JobWorker {
                     return Err("job meta changed by others".into());
                 }
                 result.schema_version = 0;
+                // The cancelled job must be archived only in the reopened transaction.
+                if job.state == astersql_meta_model::group_3::JobState::Cancelled {
+                    result = executor.step(session, job)?;
+                }
             }
             check_job_lease(lease)?;
             let failed = matches!(

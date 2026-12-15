@@ -2179,6 +2179,57 @@ impl ConcreteSession {
     }
 
     /// 执行 DROP DATABASE。
+    fn drop_mview_database(&self, name: &str) -> SessionResult<()> {
+        use super::mview_refresh::sql;
+        let maintenance = ConcreteSession::new(self.domain.clone());
+        maintenance.state.borrow_mut().in_restricted_sql = true;
+        let _guard = self.domain.lock_transactional_ddl();
+        sql(&maintenance, "BEGIN OPTIMISTIC")?;
+        let result = (|| {
+            let change = {
+                let mut state = maintenance.state.borrow_mut();
+                let txn = state
+                    .transaction
+                    .as_mut()
+                    .ok_or_else(|| SessionError::new("missing DROP DATABASE transaction"))?;
+                self.domain
+                    .stage_drop_mview_database(txn.as_mut(), name)
+                    .map_err(|e| session_error("stage DROP DATABASE", e))?
+            };
+            let ids: Vec<_> = change
+                .old_tables
+                .iter()
+                .filter(|(_, t)| t.MaterializedView.is_some())
+                .map(|(_, t)| t.ID)
+                .collect();
+            astersql_util_mviewutil::refresh_source::delete(&ids, |statement| {
+                sql(&maintenance, statement)
+                    .map(|_| vec![])
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(SessionError::new)?;
+            for id in ids {
+                sql(
+                    &maintenance,
+                    &format!("DELETE FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID={id}"),
+                )?;
+            }
+            maintenance.commit_ddl_transaction()?;
+            Ok(change)
+        })();
+        drop(_guard);
+        match result {
+            Ok(change) => self
+                .domain
+                .publish_drop_database(change)
+                .map_err(|e| session_error("publish DROP DATABASE", e)),
+            Err(error) => {
+                let _ = sql(&maintenance, "ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
     pub(super) fn execute_drop_database(
         &self,
         statement: &ast::DropDatabaseStmt,
@@ -2228,7 +2279,7 @@ impl ConcreteSession {
         }
         let job_id = begin_runtime_ddl_job(&self.domain, &name, "", "drop schema");
         let job_guard = RuntimeDdlJobGuard::new(job_id);
-        let old_tables = self
+        let old_tables: Vec<_> = self
             .domain
             .stats_context()
             .catalog()
@@ -2236,11 +2287,17 @@ impl ConcreteSession {
             .filter(|((database, _), _)| database.eq_ignore_ascii_case(&name))
             .map(|((database, _), (_, table))| (database, table))
             .collect();
+        let has_views = old_tables
+            .iter()
+            .any(|(_, table)| table.MaterializedView.is_some());
         attach_runtime_ddl_snapshot(job_id, old_tables);
-        let result = self
-            .domain
-            .ddl_drop_database(&name, true)
-            .map_err(|error| session_error("persist DROP DATABASE metadata", error));
+        let result = if has_views {
+            self.drop_mview_database(&name)
+        } else {
+            self.domain
+                .ddl_drop_database(&name, true)
+                .map_err(|error| session_error("persist DROP DATABASE metadata", error))
+        };
         if result.is_err() {
             job_guard.finish(&result);
             return result;

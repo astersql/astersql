@@ -171,3 +171,7 @@ fn index_prefix_covers(index: &IndexInfo, prefix_len: usize, group_set: &HashSet
 #[cfg(test)]
 #[path = "go_merge_30_test.rs"]
 mod go_merge_30_test;
+
+pub mod refresh_source;
+#[cfg(test)]
+mod refresh_source_test;

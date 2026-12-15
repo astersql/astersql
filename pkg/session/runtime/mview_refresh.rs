@@ -24,6 +24,73 @@ use astersql_planner_core::mview_refresh_builder::MViewBuildOptions;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant, SystemTime};
 
+use astersql_meta_model::group_2::MViewRefreshSource;
+use astersql_util_mviewutil::refresh_source as source;
+
+fn sources(
+    schema: astersql_infoschema::SchemaRef,
+    id: i64,
+) -> SessionResult<Vec<MViewRefreshSource>> {
+    source::resolve(id, |key| {
+        schema
+            .TableByID(key)
+            .map(|table| table.ModelMeta().map_err(|e| e.to_string()))
+            .transpose()
+    })
+    .map_err(SessionError::new)
+}
+
+pub(super) fn snapshot_sources(
+    session: &ConcreteSession,
+    id: i64,
+    ts: u64,
+) -> SessionResult<Vec<MViewRefreshSource>> {
+    let schema = session.domain.snapshot_info_schema(ts).map_err(|e| {
+        session_error(
+            "refresh materialized view: cannot load computation snapshot schema",
+            e,
+        )
+    })?;
+    sources(schema, id)
+}
+
+fn registered_logs(
+    session: &ConcreteSession,
+    id: i64,
+    name: Option<(&str, &str)>,
+) -> SessionResult<Vec<i64>> {
+    let logs = source::read(id, |statement| {
+        rows(session, statement).map_err(|e| e.to_string())
+    })
+    .map_err(SessionError::new)?;
+    if logs.is_empty() {
+        let suffix = name
+            .map(|(db, table)| format!(" for {db}.{table}"))
+            .unwrap_or_default();
+        return Err(SessionError::new(format!(
+            "refresh materialized view: input log records are missing{suffix}"
+        )));
+    }
+    Ok(logs)
+}
+
+pub(super) fn check_baseline(
+    bindings: &[MViewRefreshSource],
+    registered: &[i64],
+) -> SessionResult<()> {
+    if bindings.iter().any(|s| s.MLogID == 0) {
+        return Err(SessionError::new(
+            "refresh materialized view fast: source has no materialized view log; run COMPLETE refresh to rebuild the input log baseline",
+        ));
+    }
+    if source::log_ids(bindings) != registered {
+        return Err(SessionError::new(
+            "refresh materialized view fast: input log baseline has changed; run COMPLETE refresh to rebuild it",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
@@ -439,6 +506,7 @@ impl RefreshMaterializedViewExec {
         maintenance.SetInMViewMaintenance(true);
         history.state.borrow_mut().in_restricted_sql = true;
         sql(&maintenance, &format!("USE {}", ident(&database)))?;
+        registered_logs(&maintenance, table.ID, Some((&database, &table.Name.O)))?;
         let target_ts = statement
             .AsOf
             .as_ref()
@@ -516,6 +584,17 @@ impl RefreshMaterializedViewExec {
                     )?;
                     locked
                 };
+                let registered = if mode == Mode::CompleteOutOfPlace {
+                    Vec::new()
+                } else {
+                    registered_logs(&maintenance, table.ID, None)?
+                };
+                if mode == Mode::Fast {
+                    check_baseline(
+                        &sources(maintenance.domain.info_schema(), table.ID)?,
+                        &registered,
+                    )?;
+                }
                 watermark = locked.0;
                 if mode == Mode::Fast && watermark.is_none() {
                     return Err(SessionError::new(
@@ -554,6 +633,7 @@ impl RefreshMaterializedViewExec {
                     maintenance.sql_killer.clone(),
                 );
                 cancellation = Some(monitor.cancellation.clone());
+                let mut confirmed = None;
                 let execution_start = Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if mode == Mode::CompleteOutOfPlace {
@@ -581,6 +661,8 @@ impl RefreshMaterializedViewExec {
                             read_ts,
                             watermark,
                             target_ts,
+                            &registered,
+                            &mut confirmed,
                         )
                     }
                 }));
@@ -609,7 +691,29 @@ impl RefreshMaterializedViewExec {
                     } else {
                         read_ts
                     };
+                    let (persisted, bindings) = match mode {
+                        Mode::CompleteDeltaApply => confirmed.ok_or_else(|| {
+                            SessionError::new("missing complete refresh snapshot")
+                        })?,
+                        Mode::CompleteInPlace => (
+                            persisted,
+                            snapshot_sources(&maintenance, table.ID, persisted)?,
+                        ),
+                        _ => (persisted, Vec::new()),
+                    };
                     step(observer, &steps[steps.len() - 3], || {
+                        if mode != Mode::Fast {
+                            let logs = source::log_ids(&bindings);
+                            if logs != registered {
+                                source::replace(table.ID, &logs, |statement| {
+                                    sql(&maintenance, statement)
+                                        .map(|_| vec![])
+                                        .map_err(|e| e.to_string())
+                                })
+                                .map_err(SessionError::new)?;
+                            }
+                        }
+                        fault("mockRefreshMaterializedViewAfterReplaceSourceInfoError")?;
                         persist_success(
                             &maintenance,
                             table.ID,
@@ -896,6 +1000,8 @@ impl RefreshMaterializedViewExec {
         read_ts: u64,
         watermark: Option<u64>,
         target_ts: u64,
+        registered: &[i64],
+        confirmed: &mut Option<(u64, Vec<MViewRefreshSource>)>,
     ) -> SessionResult<()> {
         let qualified = format!("{}.{}", ident(database), ident(&table.Name.O));
         if mode == Mode::CompleteInPlace {
@@ -1022,6 +1128,7 @@ impl RefreshMaterializedViewExec {
             RefreshStmt: Some(self.statement.clone()),
             LastSuccessfulRefreshReadTSO: watermark.unwrap_or(0),
             TargetRefreshReadTSO: target_ts,
+            RegisteredMLogIDs: registered.to_vec(),
             ..Default::default()
         };
         let slow_text =
@@ -1036,7 +1143,12 @@ impl RefreshMaterializedViewExec {
             statement: Arc::from(astersql_sessionctx_stmtctx::NewStmtCtx()),
         });
         let statement_context = resources.statement.clone();
-        let mut executor = if let Some(plan) = delta {
+        let bindings = snapshot_sources(maintenance, table.ID, read_ts)?;
+        let mut executor = if let Some(mut plan) = delta {
+            plan.registered_mlog_ids = implementation.RegisteredMLogIDs;
+            check_baseline(&bindings, &plan.registered_mlog_ids)?;
+            astersql_executor::mview_delta_merge_builder::validate_binding(&plan, &bindings)
+                .map_err(SessionError::new)?;
             let reader = ReaderSnapshot {
                 ts: if target_ts > 0 { target_ts } else { read_ts },
                 snapshot: std::sync::Mutex::new(Box::new(KvRefreshSnapshot(
@@ -1050,11 +1162,10 @@ impl RefreshMaterializedViewExec {
             };
             astersql_executor::mview_delta_merge_builder::build(&plan, child, resources, reader)
         } else {
-            astersql_executor::mview_complete_delta_apply_builder::build(
-                complete.as_ref().unwrap(),
-                child,
-                resources,
-            )
+            let plan = complete.as_mut().unwrap();
+            plan.refresh_read_tso = read_ts;
+            plan.refresh_sources = bindings;
+            astersql_executor::mview_complete_delta_apply_builder::build(plan, child, resources)
         }
         .map_err(|e| SessionError::new(e.to_string()))?;
         let mut executor =
@@ -1090,6 +1201,9 @@ impl RefreshMaterializedViewExec {
                     false,
                 );
                 if result.is_ok() {
+                    if let Some(plan) = complete.take() {
+                        *confirmed = Some((plan.refresh_read_tso, plan.refresh_sources));
+                    }
                     maintenance
                         .session_vars
                         .StmtCtx
@@ -1183,12 +1297,6 @@ impl RefreshMaterializedViewExec {
                         "refresh materialized view complete OUT OF PLACE: invalid build read tso",
                     )
                 })?;
-                let actual_read = astersql_testkit_testfailpoint::eval_string(
-                    "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildReadTSO",
-                )
-                .map(|value| serde_json::from_str::<String>(&value).unwrap_or(value).parse::<u64>().map_err(|e| session_error("decode shadow build read tso", e)))
-                .transpose()?
-                .unwrap_or(actual_read);
                 shadow.read_ts.set(actual_read);
                 maintenance.session_vars.StmtCtx.SetAffectedRows(inserted);
                 maintenance
@@ -1199,6 +1307,7 @@ impl RefreshMaterializedViewExec {
             },
         );
         build?;
+        let build_sources = snapshot_sources(maintenance, table.ID, shadow.read_ts.get())?;
         let load_result = (
             maintenance.session_vars.StmtCtx.AffectedRows(),
             maintenance.session_vars.StmtCtx.GetMessage(),
@@ -1209,7 +1318,7 @@ impl RefreshMaterializedViewExec {
             .flatten();
         timed_step(&mut self.timings.cutover, observer, &steps[3], || {
             monitor.check_cancelled()?;
-            let args=astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {OldMViewID:table.ID,ShadowTableID:shadow.id.get(),BuildReadTSO:shadow.read_ts.get(),ExpectedOldMViewRevision:Some(table.Revision),ExpectedLastSuccessReadTSO:watermark.unwrap_or(0),ExpectedLastSuccessReadTSONull:watermark.is_none(),NextRefreshUnixSeconds:next_schedule,ShouldUpdateNextRefreshUnixSeconds:self.automatic};
+            let args=astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {OldMViewID:table.ID,ShadowTableID:shadow.id.get(),BuildReadTSO:shadow.read_ts.get(),BuildSources:build_sources,ExpectedOldMViewRevision:Some(table.Revision),ExpectedLastSuccessReadTSO:watermark.unwrap_or(0),ExpectedLastSuccessReadTSONull:watermark.is_none(),NextRefreshUnixSeconds:next_schedule,ShouldUpdateNextRefreshUnixSeconds:self.automatic};
             maintenance.submit_normal_action(
                 database,
                 &table.Name.O,

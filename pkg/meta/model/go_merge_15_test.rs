@@ -323,7 +323,17 @@ fn go_merge_15_materialized_view_args_both_versions() {
         args::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
             OldMViewID: 1,
             ShadowTableID: 2,
-            BuildReadTSO: 3,
+            BuildReadTSO: u64::MAX,
+            BuildSources: vec![
+                args::MViewRefreshSource {
+                    TableID: 20,
+                    MLogID: 30,
+                },
+                args::MViewRefreshSource {
+                    TableID: 21,
+                    MLogID: 0,
+                },
+            ],
             ExpectedOldMViewRevision: Some(4),
             ExpectedLastSuccessReadTSO: 5,
             NextRefreshUnixSeconds: Some(6),

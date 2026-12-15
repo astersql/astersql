@@ -1260,6 +1260,12 @@ pub const CreateTiDBDDLNotifierTable: &str = r###"CREATE TABLE mysql.tidb_ddl_no
 		processed_by_flag BIGINT UNSIGNED DEFAULT 0 COMMENT 'flag to mark which subscriber has processed the event',
 		PRIMARY KEY(ddl_job_id, sub_job_id))"###;
 
+pub const CreateTiDBMViewFastRefreshSourceInfoTable: &str = r"CREATE TABLE IF NOT EXISTS mysql.tidb_mview_fast_refresh_source_info (
+        MVIEW_ID bigint NOT NULL,
+        MLOG_ID bigint NOT NULL,
+        PRIMARY KEY(MVIEW_ID, MLOG_ID) CLUSTERED,
+        KEY idx_mlog (MLOG_ID, MVIEW_ID))";
+
 /// Go `CreateTiDBMViewRefreshInfoTable` 的系统表定义。
 pub const CreateTiDBMViewRefreshInfoTable: &str = r###"CREATE TABLE IF NOT EXISTS mysql.tidb_mview_refresh_info (
 		MVIEW_ID bigint NOT NULL,
@@ -1428,6 +1434,7 @@ builtin_mysql_tables! {
     TiDBKernelOptionsTableName = "tidb_kernel_options",
     TiDBWorkloadValuesTableName = "tidb_workload_values",
     TiDBMaskingPolicyTableName = "tidb_masking_policy",
+    TiDBMViewFastRefreshSourceInfoTableName = "tidb_mview_fast_refresh_source_info",
     TiDBMViewRefreshInfoTableName = "tidb_mview_refresh_info",
     TiDBMLogPurgeInfoTableName = "tidb_mlog_purge_info",
     TiDBMViewRefreshHistTableName = "tidb_mview_refresh_hist",

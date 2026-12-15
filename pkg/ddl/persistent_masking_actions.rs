@@ -264,6 +264,13 @@ pub fn drop_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> Resul
                 ),
                 "mview-refresh-info-delete",
             )?;
+            context.query(
+                &format!(
+                    "DELETE FROM mysql.tidb_mview_fast_refresh_source_info WHERE MVIEW_ID={}",
+                    t.ID
+                ),
+                "mview-refresh-source-delete",
+            )?;
             let _ = context.query(
                 &format!(
                     "DELETE FROM mysql.tidb_mview_refresh_alert WHERE MVIEW_ID={}",
