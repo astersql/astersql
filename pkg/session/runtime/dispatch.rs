@@ -2532,6 +2532,13 @@ impl ConcreteSession {
             self.execute_alter_mlog_purge(alter, action.Purge.as_ref())?;
             return Ok(None);
         }
+        if let Some(drop) = statement
+            .as_any()
+            .downcast_ref::<ast::DropMaterializedViewStmt>()
+        {
+            self.execute_drop_mview(drop)?;
+            return Ok(None);
+        }
         if let Some(compare) = statement
             .as_any()
             .downcast_ref::<ast::CompareMaterializedViewStmt>()

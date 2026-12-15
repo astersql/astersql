@@ -158,6 +158,17 @@ impl super::ConcreteSession {
         action: u8,
         args: serde_json::Value,
     ) -> super::SessionResult<()> {
+        self.submit_runtime_action(0, database, table, action, args)
+    }
+
+    pub(super) fn submit_runtime_action(
+        &self,
+        runtime_id: i64,
+        database: &str,
+        table: &str,
+        action: u8,
+        args: serde_json::Value,
+    ) -> super::SessionResult<()> {
         let info = self
             .snapshot_table(&self.domain.info_schema(), database, table)
             .ok_or_else(|| super::SessionError::new(format!("unknown table {database}.{table}")))?;
@@ -185,13 +196,51 @@ impl super::ConcreteSession {
             let new: astersql_meta_model::ColumnInfo =
                 serde_json::from_value(args["column"].clone())
                     .map_err(|e| super::SessionError::new(e.to_string()))?;
-            let old_name = args["old_column_name"]["L"]
-                .as_str()
-                .or_else(|| args["old_column_name"]["l"].as_str())
-                .unwrap_or("");
-            if let Some(old) = info.Columns.iter().find(|c| c.Name.L == old_name) {
-                job.need_reorg =
-                    !astersql_ddl::persistent_modify_column::no_reorg_data_strict(&info, old, &new);
+            let old_name: astersql_parser_ast::CIStr =
+                serde_json::from_value(args["old_column_name"].clone())
+                    .map_err(|e| super::SessionError::new(e.to_string()))?;
+            let old = info
+                .Columns
+                .iter()
+                .find(|c| c.Name.L == old_name.L)
+                .ok_or_else(|| {
+                    super::SessionError::new(format!("unknown column {}", old_name.O))
+                })?;
+            job.need_reorg =
+                !astersql_ddl::persistent_modify_column::no_reorg_data_strict(&info, old, &new);
+            if runtime_id != 0 {
+                // Load all dependencies at one committed version. The source
+                // InfoSchema snapshot may predate the last view publication.
+                let snapshot = self
+                    .domain
+                    .storage_handle()
+                    .with_storage(|store| {
+                        let v = store.CurrentVersion("global")?;
+                        Ok::<_, astersql_kv::Error>(store.GetSnapshot(v))
+                    })
+                    .map_err(|e| super::SessionError::new(e.to_string()))?;
+                let reader = astersql_meta::SnapshotReader::new(snapshot);
+                let lookup = |id: i64| {
+                    reader
+                        .get_table(db.id, id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("missing table {id}"))
+                };
+                let current = lookup(info.ID).map_err(super::SessionError::new)?;
+                let updates = astersql_ddl::persistent_modify_column::related_column_updates(
+                    &current, old, &new, lookup,
+                )
+                .map_err(super::SessionError::new)?;
+                if !updates.is_empty() {
+                    job.involving_schema_info = std::iter::once(current.Name.L.clone())
+                        .chain(updates.into_iter().map(|t| t.Name.L))
+                        .map(|table| astersql_meta_model::group_3::InvolvingSchemaInfo {
+                            database: job.schema_name.clone(),
+                            table,
+                            ..Default::default()
+                        })
+                        .collect();
+                }
             }
         }
         if action == 7 {
@@ -290,9 +339,27 @@ impl super::ConcreteSession {
             .ok_or_else(|| super::SessionError::new("normal DDL service unavailable"))?
             .submit_persistent_job(&mut job)
             .map_err(super::SessionError::new)?;
-        self.domain
-            .reload()
-            .map_err(|e| super::SessionError::new(e.to_string()))?;
+        if runtime_id != 0
+            && let Some(running) = super::RUNTIME_DDL_JOBS
+                .lock()
+                .expect("runtime DDL jobs lock poisoned")
+                .active
+                .get_mut(&runtime_id)
+        {
+            // ADMIN history must identify the synced job in DDLJobHistory.
+            running.id = job.id;
+        }
+        if (action == 12 && !job.involving_schema_info.is_empty())
+            || action == astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW
+        {
+            self.domain
+                .refresh_materialized_view_metadata()
+                .map_err(|e| super::SessionError::new(e.to_string()))?;
+        } else {
+            self.domain
+                .reload()
+                .map_err(|e| super::SessionError::new(e.to_string()))?;
+        }
         self.update_self_version_with_retry()
     }
 }

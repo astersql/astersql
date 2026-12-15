@@ -456,6 +456,20 @@ impl ConcreteSession {
                         value.trim().trim_end_matches(';').split_whitespace().next()
                     })
                     .and_then(|value| value.parse::<i64>().ok());
+                let job_type = statement.where_expr.as_ref().and_then(|expr| {
+                    let ast::ExprKind::Binary { Op, L, R } = &expr.Kind else {
+                        return None;
+                    };
+                    match (&L.Kind, &R.Kind) {
+                        (ast::ExprKind::Column(c), ast::ExprKind::Value(v))
+                        | (ast::ExprKind::Value(v), ast::ExprKind::Column(c))
+                            if Op == "=" && c.Name.L == "job_type" =>
+                        {
+                            Some(v.text().to_owned())
+                        }
+                        _ => None,
+                    }
+                });
                 let jobs = RUNTIME_DDL_JOBS
                     .lock()
                     .expect("runtime DDL jobs lock poisoned");
@@ -468,6 +482,11 @@ impl ConcreteSession {
                             && Weak::ptr_eq(&job.domain, &Arc::downgrade(&self.domain))
                     })
                     .filter(|job| wanted.is_none_or(|id| job.id == id))
+                    .filter(|job| {
+                        job_type
+                            .as_ref()
+                            .is_none_or(|kind| job.kind.eq_ignore_ascii_case(kind))
+                    })
                     .map(|job| {
                         vec![
                             job.id.to_string(),

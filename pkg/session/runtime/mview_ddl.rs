@@ -422,6 +422,61 @@ impl ConcreteSession {
         Ok(())
     }
 
+    pub(super) fn execute_drop_mview(
+        &self,
+        statement: &ast::DropMaterializedViewStmt,
+    ) -> SessionResult<()> {
+        let view = statement
+            .ViewName
+            .as_ref()
+            .ok_or_else(|| SessionError::new("missing materialized view name"))?;
+        let db = if view.Schema.L.is_empty() {
+            self.current_database()
+        } else {
+            view.Schema.L.clone()
+        };
+        if let Some(user) = self.login_user.as_deref() {
+            let host = self
+                .authenticated_host
+                .as_deref()
+                .or(self.login_host.as_deref())
+                .unwrap_or("%");
+            if !runtime_privilege_handle(&self.domain)
+                .Get()
+                .RequestVerification(
+                    &self.active_roles.borrow(),
+                    user,
+                    host,
+                    &db,
+                    &view.Name.L,
+                    "",
+                    astersql_privilege_privileges::DropPriv,
+                )
+            {
+                return Err(SessionError::new(format!(
+                    "[planner:1142]DROP command denied to user '{user}'@'{host}' for table '{}'",
+                    view.Name.O
+                )));
+            }
+        }
+        if statement.IfExists
+            && self
+                .snapshot_table(&self.domain.info_schema(), &db, &view.Name.L)
+                .is_none()
+        {
+            return Ok(());
+        }
+        self.submit_normal_action(
+            &db,
+            &view.Name.L,
+            astersql_meta_model::group_3::ACTION_DROP_MATERIALIZED_VIEW,
+            serde_json::json!({
+                "identifiers":[{"Schema":ast::NewCIStr(&db),"Name":view.Name}],
+                "fk_check":self.state.borrow().foreign_key_checks,
+            }),
+        )
+    }
+
     pub(super) fn execute_alter_mview(
         &self,
         statement: &ast::AlterMaterializedViewStmt,

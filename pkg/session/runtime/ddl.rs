@@ -3685,7 +3685,8 @@ impl ConcreteSession {
                             ast::ColumnPositionType::First => 1,
                             ast::ColumnPositionType::After => 2,
                         };
-                        self.submit_normal_action(
+                        self.submit_runtime_action(
+                            job_id,
                             database,
                             &statement.Table.Name.L,
                             12,
@@ -3780,7 +3781,7 @@ impl ConcreteSession {
                     })?;
                     Self::check_embedding_column_dependencies(&column, &info)?;
                     if self.persistent_actions_enabled() {
-                        self.submit_normal_action(database,&statement.Table.Name.L,12,serde_json::json!({"column":column,"old_column_name":old_name.Name,"modify_column_type":0,"position":{"Tp":match spec.Position.Tp {ast::ColumnPositionType::None=>0,ast::ColumnPositionType::First=>1,ast::ColumnPositionType::After=>2},"RelativeColumn":spec.Position.RelativeColumn.as_ref().map(|column|serde_json::json!({"Name":column.Name}))}}))?;
+                        self.submit_runtime_action(job_id,database,&statement.Table.Name.L,12,serde_json::json!({"column":column,"old_column_name":old_name.Name,"modify_column_type":0,"position":{"Tp":match spec.Position.Tp {ast::ColumnPositionType::None=>0,ast::ColumnPositionType::First=>1,ast::ColumnPositionType::After=>2},"RelativeColumn":spec.Position.RelativeColumn.as_ref().map(|column|serde_json::json!({"Name":column.Name}))}}))?;
                         handled_additive_spec = true;
                         continue;
                     }

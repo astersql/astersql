@@ -957,6 +957,157 @@ fn advance_reorg(
     Ok(version)
 }
 
+struct ColumnUse<'a>(&'a str, bool);
+impl ast::ExprNodeVisitor for ColumnUse<'_> {
+    fn Enter(&mut self, e: &ast::ExprNode) -> (ast::ExprNode, bool) {
+        if matches!(&e.Kind,ast::ExprKind::Column(c) if c.Name.L==self.0) {
+            self.1 = true;
+        }
+        (e.clone(), self.1)
+    }
+    fn Leave(&mut self, e: &ast::ExprNode) -> (ast::ExprNode, bool) {
+        (e.clone(), true)
+    }
+}
+
+fn related_offsets(
+    table: &TableInfo,
+    base_id: i64,
+    old: &ColumnInfo,
+    new: &ColumnInfo,
+) -> Result<Vec<usize>, String> {
+    use astersql_parser_mysql::r#type as mysql;
+    let name = &old.Name.L;
+    if let Some(log) = &table.MaterializedViewLog {
+        if log.BaseTableID != base_id {
+            return Err("modify column: invalid materialized view log metadata".into());
+        }
+        if !log.Columns.iter().any(|c| c.L == *name) {
+            return Ok(vec![]);
+        }
+        return table
+            .Columns
+            .iter()
+            .position(|c| c.Name.L == *name)
+            .map(|i| vec![i])
+            .ok_or_else(|| "modify column: materialized view log column not found".into());
+    }
+    let info = table
+        .MaterializedView
+        .as_ref()
+        .filter(|v| v.BaseTableIDs == [base_id])
+        .ok_or("modify column: dependent materialized view base table mismatch")?;
+    let sel = astersql_parser::New()
+        .ParseOneStmt(&info.SQLContent, "", "")
+        .map_err(|e| e.to_string())?
+        .into_any()
+        .downcast::<ast::SelectStmt>()
+        .map_err(|_| "invalid materialized view definition")?;
+    if sel.Fields.Fields.len() != table.Columns.len() {
+        return Err("modify column: materialized view output schema mismatch".into());
+    }
+    let references = |expr: &ast::ExprNode| {
+        let mut visitor = ColumnUse(name, false);
+        expr.Accept(&mut visitor);
+        visitor.1
+    };
+    let unsupported = |reason: &str| {
+        format!(
+            "[ddl:8200]MODIFY COLUMN on base table with materialized view dependencies does not support modifying columns used in {reason}"
+        )
+    };
+    let mut direct = Vec::new();
+    for (i, field) in sel.Fields.Fields.iter().enumerate() {
+        let expr = field.Expr.as_ref().ok_or_else(|| unsupported("SELECT *"))?;
+        if matches!(&expr.Kind,ast::ExprKind::Column(c) if c.Name.L==*name) {
+            direct.push(i);
+        } else if references(expr) {
+            return Err(unsupported("non-direct SELECT expressions"));
+        }
+    }
+    if sel.Where.as_ref().is_some_and(references) {
+        return Err(unsupported("WHERE clause"));
+    }
+    if sel.Having.as_ref().is_some_and(references) {
+        return Err(unsupported("HAVING clause"));
+    }
+    if sel.OrderBy.iter().any(|item| references(&item.Expr)) {
+        return Err(unsupported("ORDER BY clause"));
+    }
+    let group_key = sel.GroupBy.iter().any(|item| {
+        if references(&item.Expr) {
+            return true;
+        }
+        let ast::ExprKind::Column(alias) = &item.Expr.Kind else {
+            return false;
+        };
+        direct
+            .iter()
+            .any(|&i| sel.Fields.Fields[i].AsName.L == alias.Name.L)
+    });
+    if group_key {
+        if direct.is_empty() {
+            return Err(
+                "MODIFY COLUMN does not support modifying columns used only as group keys".into(),
+            );
+        }
+        if old.FieldType.GetCharset() != new.FieldType.GetCharset()
+            || old.FieldType.GetCollate() != new.FieldType.GetCollate()
+            || mysql::HasNotNullFlag(old.GetFlag()) != mysql::HasNotNullFlag(new.GetFlag())
+        {
+            return Err("MODIFY COLUMN does not support changing charset/collation/nullability of group keys".into());
+        }
+    }
+    Ok(direct)
+}
+
+/// Validate once before enqueueing and again against the worker transaction.
+/// Return only changed objects, preserving each dependent column's identity.
+pub fn related_column_updates(
+    base: &TableInfo,
+    old: &ColumnInfo,
+    new: &ColumnInfo,
+    mut lookup: impl FnMut(i64) -> Result<TableInfo, String>,
+) -> Result<Vec<TableInfo>, String> {
+    use astersql_parser_mysql::r#type as mysql;
+    let Some(links) = &base.MaterializedViewBase else {
+        return Ok(Vec::new());
+    };
+    let mut updates = Vec::new();
+    for id in std::iter::once(links.MLogID)
+        .chain(links.MViewIDs.iter().copied())
+        .filter(|id| *id != 0)
+    {
+        let mut table = lookup(id)?;
+        let offsets = related_offsets(&table, base.ID, old, new)?;
+        if offsets.is_empty() {
+            continue;
+        }
+        if old.Name.L != new.Name.L {
+            return Err("cannot rename a column used by a materialized view or log".into());
+        }
+        let keys = mysql::PriKeyFlag | mysql::UniqueKeyFlag | mysql::MultipleKeyFlag;
+        for i in offsets {
+            let mut column = table.Columns[i].clone();
+            let flags = column.GetFlag() & keys;
+            column.FieldType = new.FieldType.clone();
+            column.FieldType.DelFlag(
+                keys | mysql::AutoIncrementFlag
+                    | mysql::OnUpdateNowFlag
+                    | mysql::PreventNullInsertFlag
+                    | mysql::GeneratedColumnFlag,
+            );
+            column.AddFlag(flags);
+            if !no_reorg_data_strict(&table, &table.Columns[i], &column) {
+                return Err("MODIFY COLUMN with materialized view dependencies only supports no-reorg compatible type changes".into());
+            }
+            table.Columns[i] = column;
+        }
+        updates.push(table);
+    }
+    Ok(updates)
+}
+
 pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64, String> {
     let mut args = decode(job).map_err(|e| {
         job.state = JobState::Cancelled;
@@ -1323,30 +1474,56 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     }
     let mut version = 0;
     let mut migration_failed = false;
-    let result = context.with_transaction(&mut |txn| {
-        if converting_auto_increment {
-            let range_bits = astersql_meta_autoid::AUTO_RANDOM_RANGE_BITS_DEFAULT;
-            if let Err(error) = crate::column::migrate_auto_increment_to_auto_random(
-                txn,
-                job.schema_id,
-                &table,
-                &new,
-                args.new_shard_bits,
-                range_bits,
-            ) {
-                let error = error.to_string();
-                migration_failed = error.starts_with("[ddl:8216]");
-                return Err(error);
+    let result =
+        context.with_transaction(&mut |txn| {
+            if converting_auto_increment {
+                let range_bits = astersql_meta_autoid::AUTO_RANDOM_RANGE_BITS_DEFAULT;
+                if let Err(error) = crate::column::migrate_auto_increment_to_auto_random(
+                    txn,
+                    job.schema_id,
+                    &table,
+                    &new,
+                    args.new_shard_bits,
+                    range_bits,
+                ) {
+                    let error = error.to_string();
+                    migration_failed = error.starts_with("[ddl:8216]");
+                    return Err(error);
+                }
+                table.AutoRandomBits = args.new_shard_bits;
+                table.AutoRandomRangeBits = range_bits;
             }
-            table.AutoRandomBits = args.new_shard_bits;
-            table.AutoRandomRangeBits = range_bits;
-        }
-        let mut meta = TransactionMutator::new(txn);
-        version = meta.gen_schema_version()?;
-        meta.set_table_schema_diff(job, version)?;
-        meta.update_table(job.schema_id, &mut table)?;
-        Ok(Vec::new())
-    });
+            let mut meta = TransactionMutator::new(txn);
+            version = meta.gen_schema_version()?;
+            let mut updates = related_column_updates(&table, &old, &new, |id| {
+                meta.get_table(job.schema_id, id)?
+                    .ok_or_else(|| format!("missing materialized view dependency {id}"))
+            })
+            .map_err(|err| {
+                job.state = JobState::Cancelled;
+                err
+            })?;
+            if updates.is_empty() {
+                meta.set_table_schema_diff(job, version)?;
+            } else {
+                let mut affected = Vec::with_capacity(updates.len());
+                for related in &mut updates {
+                    if !job.involving_schema_info.iter().any(|entry| {
+                        entry.database == job.schema_name && entry.table == related.Name.L
+                    }) {
+                        job.state = JobState::Cancelled;
+                        return Err(
+                            format!("materialized view dependencies changed during MODIFY COLUMN: missing {}.{} in {:?}",job.schema_name,related.Name.L,job.involving_schema_info),
+                        );
+                    }
+                    affected.push(related.ID);
+                    meta.update_table(job.schema_id, related)?;
+                }
+                meta.set_drop_mview_schema_diff(job, version, &affected)?;
+            }
+            meta.update_table(job.schema_id, &mut table)?;
+            Ok(Vec::new())
+        });
     if migration_failed {
         job.state = JobState::Cancelled;
     }
