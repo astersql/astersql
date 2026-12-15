@@ -80,7 +80,7 @@ fn changing_tiflash_replica_count_preserves_availability_like_go() {
 
 #[test]
 fn test_on_rename_tables_commit_3a02502() {
-    use astersql_kv::{Context, GetValue, Storage, Transaction};
+    use astersql_kv::{Context, GetValue, Storage};
     use astersql_meta::{TransactionMutator, transaction_meta_string_key};
     use astersql_meta_model::ast::NewCIStr;
     use astersql_meta_model::group_2::ast::NewCIStr as JobName;
@@ -89,32 +89,8 @@ fn test_on_rename_tables_commit_3a02502() {
     use astersql_meta_model::{DBInfo, FKInfo, FKVersion1, SchemaState, TableInfo};
     use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
 
-    struct RenameContext<'a>(&'a mut dyn Transaction);
-
-    impl crate::job_worker::JobExecutionContext for RenameContext<'_> {
-        fn query(&mut self, sql: &str, _: &str) -> Result<Vec<Vec<String>>, String> {
-            assert!(sql.starts_with("SELECT ") && sql.contains("mysql.tidb_masking_policy"));
-            Ok(Vec::new())
-        }
-
-        fn with_transaction(
-            &mut self,
-            operation: &mut dyn FnMut(&mut dyn Transaction) -> Result<Vec<u8>, String>,
-        ) -> Result<Vec<u8>, String> {
-            operation(self.0)
-        }
-
-        fn update_table_labels(
-            &mut self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &TableInfo,
-            _: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-    }
+    use crate::db_rename_test::revision::{FK_LOCK, RenameContext};
+    let _guard = FK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
     let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();

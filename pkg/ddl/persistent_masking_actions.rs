@@ -564,6 +564,8 @@ pub fn rename_tables(context: &mut dyn JobExecutionContext, job: &mut Job) -> Re
                         .ok_or("relation rename cannot change namespace")?
                         .to_owned();
                 }
+                // Invalidate cached name-to-ID bindings when publishing the new name.
+                t.Revision = t.Revision.wrapping_add(1);
                 meta.create_table(info.NewSchemaID, &t)?;
                 bindings.record(
                     t.ID,

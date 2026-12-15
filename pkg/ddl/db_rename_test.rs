@@ -603,3 +603,315 @@ fn test_show_running_rename_table() {
     assert_eq!(JobState::Synced, ddl.all_jobs()[0].state);
     assert!(ddl.jobs.is_empty());
 }
+
+pub(super) mod revision {
+    use crate::persistent_actions::step;
+    use astersql_kv::{Context, GetValue, IntHandle, Storage, Transaction};
+    use astersql_meta::TransactionMutator;
+    use astersql_meta_model::ast::NewCIStr;
+    use astersql_meta_model::group_2::ast::NewCIStr as JobName;
+    use astersql_meta_model::group_2::{RenameTableArgs, RenameTablesArgs};
+    use astersql_meta_model::group_3::{
+        ACTION_RENAME_TABLE, ACTION_RENAME_TABLES, Job, JobState, JobVersion,
+    };
+    use astersql_meta_model::{DBInfo, FKInfo, FKVersion1, SchemaState, TableInfo};
+    use astersql_sessionctx_vardef::EnableForeignKey;
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+    use astersql_tablecodec::EncodeRowKeyWithHandle;
+
+    pub(crate) static FK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) struct RenameContext<'a>(pub(crate) &'a mut dyn Transaction);
+
+    impl crate::job_worker::JobExecutionContext for RenameContext<'_> {
+        fn query(&mut self, sql: &str, _: &str) -> Result<Vec<Vec<String>>, String> {
+            assert!(sql.starts_with("SELECT ") && sql.contains("mysql.tidb_masking_policy"));
+            Ok(Vec::new())
+        }
+
+        fn with_transaction(
+            &mut self,
+            operation: &mut dyn FnMut(&mut dyn Transaction) -> Result<Vec<u8>, String>,
+        ) -> Result<Vec<u8>, String> {
+            operation(self.0)
+        }
+
+        fn update_table_labels(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            table: &TableInfo,
+            _: bool,
+        ) -> Result<(), String> {
+            if table.Name.L == "fail_name" {
+                return Err("occur an error after renaming table".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn setup(names: &[&str]) -> std::sync::Arc<dyn Storage> {
+        let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+        let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+        let mut meta = TransactionMutator::new(txn.as_mut());
+        for (id, schema) in [(1, "test"), (2, "rename_revision")] {
+            meta.create_database(&DBInfo {
+                ID: id,
+                Name: NewCIStr(schema),
+                State: SchemaState::Public,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        for (i, name) in names.iter().enumerate() {
+            let mut table = TableInfo {
+                ID: 11 + i as i64,
+                Name: NewCIStr(name),
+                State: SchemaState::Public,
+                Revision: 7,
+                ..Default::default()
+            };
+            if matches!(*name, "parent" | "child") {
+                table.ForeignKeys.push(FKInfo {
+                    Name: NewCIStr("fk"),
+                    RefSchema: NewCIStr("test"),
+                    RefTable: NewCIStr("parent"),
+                    Version: FKVersion1,
+                    State: SchemaState::Public,
+                    ..Default::default()
+                });
+            }
+            meta.create_table(1, &table).unwrap();
+        }
+        for i in 1..=names.len() as i64 {
+            txn.Set(
+                EncodeRowKeyWithHandle(10 + i, Box::new(IntHandle(i))),
+                vec![i as u8],
+            )
+            .unwrap();
+        }
+        txn.Commit(&Context::default()).unwrap();
+        store
+    }
+
+    fn info(store: &dyn Storage, db: i64, name: &str) -> TableInfo {
+        let mut txn = store.Begin(&[]).unwrap();
+        TransactionMutator::new(txn.as_mut())
+            .list_tables(db)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.Name.L == name)
+            .unwrap()
+    }
+
+    fn check_rows(store: &dyn Storage, expected: [i64; 2]) {
+        let txn = store.Begin(&[]).unwrap();
+        for (name, value) in ["t1", "t2"].into_iter().zip(expected) {
+            let id = info(store, 1, name).ID;
+            let key = EncodeRowKeyWithHandle(id, Box::new(IntHandle(value)));
+            assert_eq!(
+                GetValue(&Context::default(), txn.as_ref(), key).unwrap(),
+                [value as u8]
+            );
+        }
+    }
+
+    type Move<'a> = (i64, i64, &'a str, i64, &'a str);
+
+    fn job(moves: &[Move<'_>]) -> Job {
+        let mut infos: Vec<_> = moves
+            .iter()
+            .map(|&(id, old, from, new, to)| RenameTableArgs {
+                TableID: id,
+                OldSchemaID: old,
+                OldSchemaName: JobName(if old == 1 { "test" } else { "rename_revision" }),
+                OldTableName: JobName(from),
+                NewSchemaID: new,
+                NewTableName: JobName(to),
+                ..Default::default()
+            })
+            .collect();
+        let (tp, raw_args) = if infos.len() == 1 {
+            (
+                ACTION_RENAME_TABLE,
+                serde_json::to_vec(&infos.pop().unwrap()).unwrap(),
+            )
+        } else {
+            (
+                ACTION_RENAME_TABLES,
+                serde_json::to_vec(&RenameTablesArgs {
+                    RenameTableInfos: infos,
+                })
+                .unwrap(),
+            )
+        };
+        Job {
+            tp,
+            raw_args,
+            table_id: moves[0].0,
+            schema_id: moves[0].3,
+            version: JobVersion::V2,
+            state: JobState::Running,
+            ..Default::default()
+        }
+    }
+
+    fn commit_step(store: &dyn Storage, job: &mut Job) -> Result<(), String> {
+        let mut txn = store.Begin(&[]).unwrap();
+        match step(&mut RenameContext(txn.as_mut()), job) {
+            Ok(version) => {
+                assert!(version > 0);
+                txn.Commit(&Context::default()).unwrap();
+                Ok(())
+            }
+            Err(err) => {
+                txn.Rollback().unwrap();
+                Err(err)
+            }
+        }
+    }
+
+    fn rename(store: &dyn Storage, moves: &[Move<'_>]) {
+        let mut job = job(moves);
+        commit_step(store, &mut job).unwrap();
+        assert_eq!(job.schema_state, SchemaState::Public);
+        assert_eq!(job.state, JobState::Running);
+        commit_step(store, &mut job).unwrap();
+        assert_eq!(job.state, JobState::Done);
+    }
+
+    fn unchanged(before: &TableInfo, after: &TableInfo) {
+        use astersql_meta_model::EncodeTableInfo;
+        assert_eq!(
+            EncodeTableInfo(before).unwrap(),
+            EncodeTableInfo(after).unwrap()
+        );
+    }
+
+    fn advanced(before: &TableInfo, after: &TableInfo) {
+        assert_eq!(before.ID, after.ID);
+        assert!(
+            after.Revision > before.Revision,
+            "{} -> {}: {} -> {}",
+            before.Name.L,
+            after.Name.L,
+            before.Revision,
+            after.Revision
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestRenameTableRevision() {
+        let _guard = FK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                EnableForeignKey.Store(self.0);
+            }
+        }
+        let _restore = Restore(EnableForeignKey.Load());
+        for enabled in [true, false] {
+            EnableForeignKey.Store(enabled);
+            let store = setup(&["t1", "t2"]);
+            let s = store.as_ref();
+            let single = |old, from: &str, new, to: &str| {
+                let before = info(s, old, from);
+                rename(s, &[(before.ID, old, from, new, to)]);
+                advanced(&before, &info(s, new, to));
+            };
+            single(1, "t1", 1, "tmp");
+            single(1, "t2", 1, "t1");
+            single(1, "tmp", 1, "t2");
+            check_rows(s, [2, 1]);
+            // ALTER TABLE ... RENAME dispatches the same single-table action.
+            single(1, "t1", 1, "tmp");
+            single(1, "tmp", 2, "tmp");
+            single(2, "tmp", 1, "t1");
+            let a = info(s, 1, "t1");
+            let b = info(s, 1, "t2");
+            rename(
+                s,
+                &[
+                    (a.ID, 1, "t1", 1, "tmp"),
+                    (b.ID, 1, "t2", 1, "t1"),
+                    (a.ID, 1, "tmp", 1, "t2"),
+                ],
+            );
+            advanced(&a, &info(s, 1, "t2"));
+            advanced(&b, &info(s, 1, "t1"));
+            check_rows(s, [1, 2]);
+            let a = info(s, 1, "t1");
+            let b = info(s, 1, "t2");
+            let mut failed = job(&[(a.ID, 1, "t1", 1, "tmp"), (b.ID, 1, "t2", 1, "fail_name")]);
+            assert!(
+                commit_step(s, &mut failed)
+                    .unwrap_err()
+                    .contains("occur an error after renaming table")
+            );
+            unchanged(&a, &info(s, 1, "t1"));
+            unchanged(&b, &info(s, 1, "t2"));
+            check_rows(s, [1, 2]);
+            single(1, "t1", 1, "tmp");
+            assert_eq!(info(s, 1, "tmp").Revision, a.Revision + 1);
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestRenameTableRevisionWithForeignKeys() {
+        let _guard = FK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = setup(&["parent", "child"]);
+        let s = store.as_ref();
+        let get = |name| info(s, 1, name);
+        let (mut parent, mut child) = (get("parent"), get("child"));
+        for (moves, p, c) in [
+            (
+                vec![(11, 1, "parent", 1, "renamed_parent")],
+                "renamed_parent",
+                "child",
+            ),
+            (
+                vec![
+                    (12, 1, "child", 1, "renamed_child"),
+                    (11, 1, "renamed_parent", 1, "parent"),
+                ],
+                "parent",
+                "renamed_child",
+            ),
+        ] {
+            rename(s, &moves);
+            let (next_parent, next_child) = (get(p), get(c));
+            advanced(&parent, &next_parent);
+            advanced(&child, &next_child);
+            assert_eq!(next_parent.ForeignKeys[0].RefTable.L, p);
+            assert_eq!(next_child.ForeignKeys[0].RefTable.L, p);
+            (parent, child) = (next_parent, next_child);
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestRenameTableRevisionRetry() {
+        let store = setup(&["revision_retry"]);
+        let s = store.as_ref();
+        let before = info(s, 1, "revision_retry");
+        let moves = [(before.ID, 1, "revision_retry", 1, "revision_renamed")];
+        let mut attempt = job(&moves);
+        let mut txn = s.Begin(&[]).unwrap();
+        step(&mut RenameContext(txn.as_mut()), &mut attempt).unwrap();
+        assert_eq!(attempt.schema_state, SchemaState::Public);
+        txn.Rollback().unwrap();
+        unchanged(&before, &info(s, 1, "revision_retry"));
+        let mut retry = job(&moves);
+        for state in [JobState::Running, JobState::Done] {
+            commit_step(s, &mut retry).unwrap();
+            assert_eq!(retry.schema_state, SchemaState::Public);
+            assert_eq!(retry.state, state);
+            let after = info(s, 1, "revision_renamed");
+            assert_eq!(after.ID, before.ID);
+            assert_eq!(after.Revision, before.Revision + 1);
+        }
+    }
+}
