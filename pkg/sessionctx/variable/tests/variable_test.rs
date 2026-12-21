@@ -1,5 +1,5 @@
-// Copyright 2022 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2022 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -820,15 +820,11 @@ pub fn TestOrderByDependency(t: &testing::T) {
         vardef::TiDBEnforceMPPExecution:                 "1",
         vardef::TiDBAllowMPPExecution:                   "1",
         vardef::TiDBEnableLocalTxn:                      "1",
-        vardef::TiDBEnablePlanReplayerContinuousCapture: "1",
-        vardef::TiDBEnableHistoricalStats:               "1",
     }
     let mut names = variable::OrderByDependency(vars);
     require::Greater(t, slices.Index(names, vardef::TxReadOnly), slices.Index(names, vardef::TiDBEnableNoopFuncs));
     require::Greater(t, slices.Index(names, vardef::SQLAutoIsNull), slices.Index(names, vardef::TiDBEnableNoopFuncs));
     require::Greater(t, slices.Index(names, vardef::TiDBEnforceMPPExecution), slices.Index(names, vardef::TiDBAllowMPPExecution));
-    // Depended variables below are global variables, so actually it doesn't matter.
-    require::Greater(t, slices.Index(names, vardef::TiDBEnablePlanReplayerContinuousCapture), slices.Index(names, vardef::TiDBEnableHistoricalStats));
     require::Contains(t, names, "unknown");
 }
 "################;
@@ -1180,11 +1176,6 @@ fn go_test_relaxed_validation_time_and_dependency_order() {
         (vardef::TiDBEnableNoopFuncs.to_owned(), "1".to_owned()),
         (vardef::TiDBEnforceMPPExecution.to_owned(), "1".to_owned()),
         (vardef::TiDBAllowMPPExecution.to_owned(), "1".to_owned()),
-        (
-            vardef::TiDBEnablePlanReplayerContinuousCapture.to_owned(),
-            "1".to_owned(),
-        ),
-        (vardef::TiDBEnableHistoricalStats.to_owned(), "1".to_owned()),
     ]);
     let ordered = OrderByDependency(&names);
     assert!(ordered.contains(&"unknown".to_owned()));
@@ -1218,16 +1209,6 @@ fn go_test_relaxed_validation_time_and_dependency_order() {
                 .position(|name| name == vardef::TiDBAllowMPPExecution)
                 .unwrap()
     );
-    assert!(
-        ordered
-            .iter()
-            .position(|name| name == vardef::TiDBEnablePlanReplayerContinuousCapture)
-            .unwrap()
-            > ordered
-                .iter()
-                .position(|name| name == vardef::TiDBEnableHistoricalStats)
-                .unwrap()
-    );
 }
 
 #[test]
@@ -1245,10 +1226,6 @@ fn port_f137844d4f_order_by_dependency() {
         ("tidb_enable_noop_functions", "tx_read_only"),
         ("tidb_enable_noop_functions", "sql_auto_is_null"),
         ("tidb_allow_mpp", "tidb_enforce_mpp"),
-        (
-            "tidb_enable_historical_stats",
-            "tidb_enable_plan_replayer_continuous_capture",
-        ),
     ];
     let mut values: HashMap<String, String> = pairs
         .iter()

@@ -1340,9 +1340,6 @@ pub mod statistics {
                 pub use facade_statistics_handle_handletest_statstest::*;
             }
         }
-        pub mod history {
-            pub use facade_statistics_handle_history::*;
-        }
         pub mod initstats {
             pub use facade_statistics_handle_initstats::*;
         }

@@ -34,9 +34,6 @@ mod dump_test;
 /// GC 行为相关测试（含 Go 草稿归档）。
 mod gc_test;
 #[cfg(test)]
-/// JSON 编解码边界与损坏载荷的单元测试。
-mod json_aster_unit_test;
-#[cfg(test)]
 /// 从存储加载直方图相关测试（含 Go 草稿归档）。
 mod read_test;
 #[cfg(test)]

@@ -119,7 +119,7 @@ pub struct mergePartitionStatsRequest {
     pub components: Vec<statisticsComponent>,
 }
 
-/// 全局统计合并依赖的运行时：作业登记、合并落盘、历史记录与日志。
+/// 全局统计合并依赖的运行时：作业登记、合并落盘与日志。
 pub trait globalStatsRuntime: Send + Sync {
     fn table_identity(&self, table_id: i64) -> Option<tableIdentity>;
     fn add_new_analyze_job(&self, job: &analyzeJob) -> GlobalStatsResult;
@@ -131,11 +131,9 @@ pub trait globalStatsRuntime: Send + Sync {
         request: mergePartitionStatsRequest,
     ) -> GlobalStatsResult;
     fn finish_global_stats_job(&self, job: &analyzeJob, error: Option<&GlobalStatsError>);
-    fn record_historical_stats(&self, table_id: i64) -> GlobalStatsResult;
     fn log_missing_partitioned_table(&self, table_id: i64);
     fn log_add_job_error(&self, job: &analyzeJob, error: &GlobalStatsError);
     fn log_merge_error(&self, job: &analyzeJob, table_id: i64, error: &GlobalStatsError);
-    fn log_historical_error(&self, table_id: i64, error: &GlobalStatsError);
 }
 
 /// 负责驱动分区表全局统计合并的 ANALYZE 执行侧入口。
@@ -146,17 +144,15 @@ pub struct AnalyzeExec {
 }
 
 impl AnalyzeExec {
-    /// 按表遍历待合并对象，启动作业、合并分区统计并记录历史。
-    /// 合并/历史失败仅记诊断，不使本函数整体失败（与 Go 行为一致）。
+    /// 按表遍历待合并对象，启动作业、合并分区统计。
+    /// 合并失败仅记诊断，不使本函数整体失败（与 Go 行为一致）。
     pub fn handleGlobalStats(&self, statsMap: globalStatsMap) -> GlobalStatsResult {
         let global_table_ids = statsMap
             .keys()
             .map(|key| key.tableID)
             .collect::<BTreeSet<_>>();
-        let mut historical_table_ids = BTreeSet::new();
 
         for table_id in global_table_ids {
-            historical_table_ids.insert(table_id);
             for (key, info) in &statsMap {
                 if key.tableID != table_id {
                     continue;
@@ -195,13 +191,6 @@ impl AnalyzeExec {
             }
         }
 
-        // Merge and history failures are job-level diagnostics. As in Go, they
-        // do not turn handleGlobalStats itself into a statement error.
-        for table_id in historical_table_ids {
-            if let Err(error) = self.runtime.record_historical_stats(table_id) {
-                self.runtime.log_historical_error(table_id, &error);
-            }
-        }
         Ok(())
     }
 

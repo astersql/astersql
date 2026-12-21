@@ -33,19 +33,15 @@ use astersql_statistics_asyncload as asyncload;
 pub use astersql_statistics_handle::lockstats::SqlValue;
 use astersql_statistics_handle::{
     AnalyzeStatsStorage, Bucket as StatsBucket, EffectiveAutoAnalyzeMinCnt,
-    Error as StatsHandleError, HandleBackend, HistoricalStatsMeta, RuntimeAnalyzeJob,
-    RuntimeColumnUsage, RuntimeHistoricalSnapshot, StatsMetaRow, StatsTableKey, TableStats,
-    dump_stats_delta_ratio, lockstats, storage as stats_storage,
+    Error as StatsHandleError, HandleBackend, RuntimeAnalyzeJob, RuntimeColumnUsage, StatsMetaRow,
+    StatsTableKey, TableStats, dump_stats_delta_ratio, lockstats, storage as stats_storage,
 };
-pub use astersql_statistics_handle::{
-    Handle, HistoricalMetaPanicGuard, KvStatsStore, StatsKvStorage,
-};
+pub use astersql_statistics_handle::{Handle, KvStatsStore, StatsKvStorage};
 
 use crate::autoid_store::KvAutoIdStore;
 use crate::canonical_domain::{
     DdlMetadataChange, DdlMetadataService, InfoSchemaLoader, LoadedInfoSchema, StorageHandle,
 };
-use crate::historical_stats::{HistoricalStatsStore, HistoricalStatsWorker};
 
 /// Server-ID lease lifetime. It must outlive the lost-PD detection window so an
 /// unreachable node stops serving before another node can reuse its ID.
@@ -923,7 +919,6 @@ pub struct Domain {
     stats_flush_lock: Mutex<()>,
     pending_stats_flush: Mutex<Option<PendingStatsFlush>>,
     last_stats_preflush_ids: Arc<Mutex<Vec<i64>>>,
-    historical_stats_worker: HistoricalStatsWorker,
     auto_analyze_executor: RwLock<Option<std::sync::Weak<dyn AutoAnalyzeExecutor>>>,
     cross_keyspace: RwLock<Option<CrossKeyspaceBinding>>,
 }
@@ -945,7 +940,6 @@ pub trait AutoAnalyzeExecutor: Send + Sync {
 pub struct StatsSessionVars {
     pub analyze_version: i32,
     pub partition_prune_mode: String,
-    pub historical_stats: bool,
     pub analyze_snapshot: bool,
     pub skip_missing_partition_stats: bool,
     /// Go `SessionVars.AnalyzeSkipColumnTypes`, refreshed from
@@ -958,7 +952,6 @@ impl Default for StatsSessionVars {
         Self {
             analyze_version: 2,
             partition_prune_mode: "dynamic".to_owned(),
-            historical_stats: false,
             analyze_snapshot: false,
             skip_missing_partition_stats: true,
             analyze_skip_column_types: parse_analyze_skip_column_types(
@@ -1106,48 +1099,6 @@ impl stats_storage::StatsCatalog for Domain {
     }
 }
 
-/// 历史统计存取适配器。
-struct DomainHistoricalStatsStore {
-    stats_handle: Arc<Mutex<Handle<DomainStatsBackend>>>,
-}
-
-impl HistoricalStatsStore for DomainHistoricalStatsStore {
-    fn table_exists(&self, table_id: i64) -> Result<bool, String> {
-        Ok(self
-            .stats_handle
-            .lock()
-            .expect("domain stats handle lock poisoned")
-            .stats_meta_rows()
-            .iter()
-            .any(|stats| stats.physical_id == table_id))
-    }
-
-    /// 转储指定表的历史统计。
-    fn dump_historical_stats(&self, table_id: i64) -> Result<(), String> {
-        let mut handle = self
-            .stats_handle
-            .lock()
-            .expect("domain stats handle lock poisoned");
-        if !handle
-            .dump_historical_stats(table_id, u64::MAX)
-            .map_err(|error| error.to_string())?
-        {
-            return Err(format!(
-                "table {table_id} has no analyzed statistics to dump"
-            ));
-        }
-        let blocks = handle
-            .historical_json_blocks(table_id, u64::MAX)
-            .ok_or_else(|| format!("table {table_id} historical dump was not persisted"))?;
-        if blocks.is_empty() || blocks.iter().any(Vec::is_empty) {
-            return Err(format!(
-                "table {table_id} produced empty historical JSON blocks"
-            ));
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone)]
 /// 统计任务执行上下文（会话变量、catalog 视图等）。
 pub struct DomainStatsContext {
@@ -1201,101 +1152,6 @@ impl DomainStatsContext {
         })
     }
 
-    pub fn history(&self, table_id: i64) -> Vec<HistoricalStatsMeta> {
-        self.handle
-            .lock()
-            .expect("domain stats handle lock poisoned")
-            .historical_stats(table_id)
-    }
-
-    pub fn historical_snapshot(
-        &self,
-        table_id: i64,
-        version: u64,
-    ) -> Option<RuntimeHistoricalSnapshot> {
-        self.handle
-            .lock()
-            .expect("domain stats handle lock poisoned")
-            .historical_snapshot(table_id, version)
-    }
-
-    pub fn historical_json_blocks(&self, table_id: i64, version: u64) -> Option<Vec<Vec<u8>>> {
-        self.handle
-            .lock()
-            .expect("domain stats handle lock poisoned")
-            .historical_json_blocks(table_id, version)
-    }
-
-    pub fn decode_historical_json_blocks(
-        &self,
-        blocks: &[Vec<u8>],
-    ) -> Result<(String, TableStats), String> {
-        astersql_statistics_handle::DecodeHistoricalJsonBlocks(blocks)
-            .map_err(|error| error.to_string())
-    }
-
-    /// 转储指定表的历史统计。
-    pub fn dump_historical_stats(&self, table_id: i64) -> Result<(), String> {
-        let mut handle = self
-            .handle
-            .lock()
-            .expect("domain stats handle lock poisoned");
-        if !handle
-            .dump_historical_stats(table_id, u64::MAX)
-            .map_err(|error| error.to_string())?
-        {
-            return Err(format!("table {table_id} has no historical meta"));
-        }
-        Ok(())
-    }
-
-    /// Go `Handle::RecordHistoricalStatsToStorage`: dumps the table statistics
-    /// JSON and persists every block as a `mysql.stats_history` row, returning
-    /// the recorded version (0 when the table has nothing to dump).
-    pub fn record_historical_stats_to_storage(&self, table_id: i64) -> Result<u64, String> {
-        let (version, blocks) = {
-            let mut handle = self
-                .handle
-                .lock()
-                .expect("domain stats handle lock poisoned");
-            if !handle
-                .dump_historical_stats(table_id, u64::MAX)
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(0);
-            }
-            let version = handle
-                .historical_stats(table_id)
-                .last()
-                .map(|meta| meta.version)
-                .unwrap_or_default();
-            let blocks = handle
-                .historical_json_blocks(table_id, u64::MAX)
-                .ok_or_else(|| format!("table {table_id} historical dump was not persisted"))?;
-            (version, blocks)
-        };
-        let create_time = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as i64;
-        for (sequence, block) in blocks.iter().enumerate() {
-            let mut payload = String::from("x'");
-            for byte in block {
-                payload.push_str(&format!("{byte:02x}"));
-            }
-            payload.push('\'');
-            self.stats_store
-                .execute(
-                    &format!(
-                        "insert into mysql.stats_history(table_id, stats_data, seq_no, version, create_time) values ({table_id}, {payload}, {sequence}, {version}, {create_time})"
-                    ),
-                    &[],
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(version)
-    }
-
     /// 回收已删表残留统计。
     pub fn gc_dropped_stats(&self) -> Result<(), DomainError> {
         let ids = self
@@ -1310,23 +1166,11 @@ impl DomainStatsContext {
                 .remove_persisted_table(*physical_id)
                 .map_err(DomainError::Stats)?;
         }
-        self.handle
-            .lock()
-            .expect("domain stats handle lock poisoned")
-            .remove_historical_snapshots(&ids);
         self.dropped_stats_ids
             .lock()
             .expect("dropped stats IDs lock poisoned")
             .clear();
         Ok(())
-    }
-
-    /// 回收早于保留期的历史统计。
-    pub fn gc_historical_stats_older_than(&self, retention: Duration) -> usize {
-        self.handle
-            .lock()
-            .expect("domain stats handle lock poisoned")
-            .gc_historical_stats_older_than(retention)
     }
 
     /// 当前统计 catalog 版本。
@@ -1527,12 +1371,6 @@ impl Domain {
             Arc::clone(&stats_handle),
         ));
         let auto_id_store: Arc<dyn IdStore> = Arc::new(KvAutoIdStore::new(Arc::clone(&storage)));
-        let historical_stats_worker = HistoricalStatsWorker::new(
-            Arc::new(DomainHistoricalStatsStore {
-                stats_handle: Arc::clone(&stats_handle),
-            }),
-            32,
-        );
         Self {
             slow_queries: Mutex::new(SlowQueryState::new(
                 config.slow_query_top_n,
@@ -1616,7 +1454,6 @@ impl Domain {
             stats_flush_lock: Mutex::new(()),
             pending_stats_flush: Mutex::new(None),
             last_stats_preflush_ids: Arc::new(Mutex::new(Vec::new())),
-            historical_stats_worker,
             auto_analyze_executor: RwLock::new(None),
             cross_keyspace: RwLock::new(None),
         }
@@ -2683,7 +2520,6 @@ impl Domain {
                 }
                 variables.partition_prune_mode = value.to_ascii_lowercase();
             }
-            "tidb_enable_historical_stats" => variables.historical_stats = enabled(name)?,
             "tidb_enable_analyze_snapshot" => variables.analyze_snapshot = enabled(name)?,
             "tidb_skip_missing_partition_stats" => {
                 variables.skip_missing_partition_stats = enabled(name)?;
@@ -2843,7 +2679,7 @@ impl Domain {
         if physical_ids.is_empty() {
             return Ok(());
         }
-        self.flush_stats_delta_history(&physical_ids).map(|_| ())
+        self.flush_stats_deltas(&physical_ids).map(|_| ())
     }
 
     /// 强制刷盘统计增量。
@@ -3083,13 +2919,6 @@ impl Domain {
             .store(true, Ordering::Release);
     }
 
-    pub fn EnablePanicWhenRecordingHistoricalStatsMetaForTest(&self) -> HistoricalMetaPanicGuard {
-        self.stats_handle
-            .lock()
-            .expect("domain stats handle lock poisoned")
-            .EnablePanicWhenRecordingHistoricalStatsMetaForTest()
-    }
-
     /// 持久化指定物理表的统计元数据。
     pub fn persist_stats_meta(&self, physical_ids: &[i64]) -> Result<(), DomainError> {
         for physical_id in physical_ids {
@@ -3187,13 +3016,6 @@ impl Domain {
             .expect("dropped stats IDs lock poisoned")
             .clear();
         Ok(())
-    }
-
-    /// 清理超出保留期的历史统计。
-    pub fn clear_outdated_history_stats(&self, retention: Duration) -> Result<(), DomainError> {
-        stats_storage::new_stats_gc(self.stats_store.as_ref(), self)
-            .clear_outdated_history_stats(retention)
-            .map_err(|error| DomainError::Stats(error.to_string()))
     }
 
     /// 构造统计上下文。
@@ -5150,14 +4972,6 @@ impl Domain {
         Ok(())
     }
 
-    /// 开关历史统计。
-    pub fn set_historical_stats_enabled(&self, enabled: bool) {
-        self.stats_handle
-            .lock()
-            .expect("domain stats handle lock poisoned")
-            .set_historical_enabled(enabled);
-    }
-
     /// 按物理 ID 取表统计。
     pub fn stats_table(
         &self,
@@ -5592,11 +5406,8 @@ impl Domain {
         Ok(())
     }
 
-    /// 提交统计增量历史（两阶段刷盘后半）。
-    pub fn flush_stats_delta_history(
-        &self,
-        physical_ids: &[i64],
-    ) -> Result<Option<u64>, DomainError> {
+    /// 提交统计增量（两阶段刷盘后半）。
+    pub fn flush_stats_deltas(&self, physical_ids: &[i64]) -> Result<Option<u64>, DomainError> {
         let _flush = self
             .stats_flush_lock
             .lock()
@@ -5655,7 +5466,7 @@ impl Domain {
         } else {
             Some(
                 handle
-                    .flush_runtime_stats_deltas(&unlocked_deltas, "flush stats")
+                    .flush_runtime_stats_deltas(&unlocked_deltas)
                     .map_err(|error| DomainError::Stats(error.to_string()))?,
             )
         };
@@ -5702,7 +5513,7 @@ impl Domain {
 
     /// 对指定表执行 Analyze 并返回版本。
     pub fn analyze_stats_table(&self, table: &StatsTableKey) -> Result<u64, DomainError> {
-        let (version, historical_enabled, profile) = {
+        let (version, profile) = {
             let mut handle = self
                 .stats_handle
                 .lock()
@@ -5716,7 +5527,7 @@ impl Domain {
                     table.table_id
                 ))
             })?;
-            (version, handle.historical_enabled(), profile)
+            (version, profile)
         };
         self.stats_store
             .persist_meta(table.table_id)
@@ -5725,28 +5536,6 @@ impl Domain {
             .lock()
             .expect("persisted histogram lock poisoned")
             .insert(table.table_id, profile);
-        if !historical_enabled {
-            return Ok(version);
-        }
-        if !self
-            .historical_stats_worker
-            .send_table_to_dump_historical_stats(table.table_id)
-        {
-            return Err(DomainError::Stats(format!(
-                "historical stats queue is full for table {}",
-                table.table_id
-            )));
-        }
-        let queued = self
-            .historical_stats_worker
-            .get_one_historical_stats_table()
-            .ok_or_else(|| DomainError::Stats("historical stats task disappeared".to_owned()))?;
-        self.historical_stats_worker
-            .dump_historical_stats(queued)
-            .map_err(DomainError::Stats)?;
-        self.stats_context()
-            .record_historical_stats_to_storage(queued)
-            .map_err(DomainError::Stats)?;
         Ok(version)
     }
 

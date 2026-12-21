@@ -18,7 +18,7 @@
 //
 // 对应 Go `handle_test.go`：经 CreateMockStoreAndDomain / TestKit / Domain
 // InfoSchema 与生产路径统计 handle，覆盖空表分析、列 ID、版本、直方图加载、
-// 相关性、分区全局合并、FM Sketch、缓存、增量 modify_count、历史统计、
+// 相关性、分区全局合并、FM Sketch、缓存、增量 modify_count、
 // InitStatsLite、BIT 列、系统/临时表缓存排除、索引裁剪异步加载等。
 
 use std::collections::BTreeMap;
@@ -992,43 +992,6 @@ fn go_test_flush_pending_stats_delta_before_analyze() {
             Vec::new(),
         )
         .Check(vec![vec!["5", "0"]]);
-}
-
-/// 开启历史统计后，RecordHistoricalStatsToStorage 写入 stats_history。
-#[test]
-fn go_test_record_historical_stats_to_storage() {
-    let (_store, domain, mut testkit, _guard) = new_store_and_domain();
-    domain.set_historical_stats_enabled(true);
-    testkit.MustExec("set @@tidb_analyze_version = 2", Vec::new());
-    testkit.MustExec("use test", Vec::new());
-    testkit.MustExec("drop table if exists t", Vec::new());
-    testkit.MustExec("create table t(a int, b varchar(10))", Vec::new());
-    testkit.MustExec(
-        "insert into t value(1, 'aaa'), (3, 'aab'), (5, 'bba'), (2, 'bbb'), (4, 'cca'), (6, 'ccc')",
-        Vec::new(),
-    );
-    // Go marks the column statistics as needed with two predicate SELECTs
-    // before creating the indexes.
-    // Go 用两条谓词 SELECT 标记列统计为 needed，再创建索引。
-    testkit.MustExec("select * from t where a = 3", Vec::new());
-    testkit.MustExec("select * from t where b = 'bbb'", Vec::new());
-    testkit.MustExec("alter table t add index single(a)", Vec::new());
-    testkit.MustExec("alter table t add index multi(a, b)", Vec::new());
-    testkit.MustExec("analyze table t with 2 topn", Vec::new());
-
-    let table = table_meta(&domain, "t");
-    let version = domain
-        .stats_context()
-        .record_historical_stats_to_storage(table.ID)
-        .expect("RecordHistoricalStatsToStorage");
-    let rows = testkit
-        .MustQuery(
-            &format!("select count(*) from mysql.stats_history where version = '{version}'"),
-            Vec::new(),
-        )
-        .Rows();
-    let num: i64 = rows[0][0].parse().expect("history row count");
-    assert!(num >= 1);
 }
 
 /// 上游 Go 跳过：列被驱逐后的 loaded 状态（此处 ignore）。

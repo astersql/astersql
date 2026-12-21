@@ -29,12 +29,10 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 struct RecordingBackend {
     prune_mode: PartitionPruneMode,
-    historical_enabled: bool,
     inserted_tables: Vec<(i64, i64)>,
     inserted_columns: Vec<(i64, Vec<i64>)>,
     panic_on_drop: bool,
     version_updates: Vec<i64>,
-    historical: Vec<(i64, u64)>,
     meta: HashMap<i64, (i64, i64)>,
     locked: HashSet<i64>,
     start_ts: u64,
@@ -45,7 +43,6 @@ struct RecordingBackend {
     all_versions_updates: usize,
     ignored_errors: usize,
     schemas: HashMap<i64, String>,
-    cache_ready: HashSet<i64>,
 }
 
 impl Default for PartitionPruneMode {
@@ -59,35 +56,26 @@ impl StatsBackend for RecordingBackend {
         Ok(self.prune_mode)
     }
 
-    fn historical_stats_enabled(&mut self) -> Result<bool, crate::Error> {
-        Ok(self.historical_enabled)
-    }
-
-    fn cache_initialized(&self, physical_id: i64) -> bool {
-        self.cache_ready.contains(&physical_id)
-    }
-
     fn insert_table_stats(
         &mut self,
         table: &TableInfo,
         physical_id: i64,
-    ) -> Result<u64, crate::Error> {
+    ) -> Result<(), crate::Error> {
         self.inserted_tables.push((table.id, physical_id));
         self.meta.entry(physical_id).or_insert((0, 0));
-        self.cache_ready.insert(physical_id);
         self.start_ts += 1;
-        Ok(self.start_ts)
+        Ok(())
     }
 
     fn insert_column_stats(
         &mut self,
         physical_id: i64,
         columns: &[ColumnInfo],
-    ) -> Result<u64, crate::Error> {
+    ) -> Result<(), crate::Error> {
         self.inserted_columns
             .push((physical_id, columns.iter().map(|c| c.id).collect()));
         self.start_ts += 1;
-        Ok(self.start_ts)
+        Ok(())
     }
 
     fn update_stats_meta_version(&mut self, physical_id: i64) -> Result<u64, crate::Error> {
@@ -97,15 +85,6 @@ impl StatsBackend for RecordingBackend {
         self.version_updates.push(physical_id);
         self.start_ts += 1;
         Ok(self.start_ts)
-    }
-
-    fn record_historical_stats_meta(
-        &mut self,
-        physical_id: i64,
-        start_ts: u64,
-    ) -> Result<(), crate::Error> {
-        self.historical.push((physical_id, start_ts));
-        Ok(())
     }
 
     fn stats_meta(&mut self, physical_id: i64) -> Result<Option<(i64, i64)>, crate::Error> {
@@ -261,9 +240,7 @@ fn TestTruncateTable_inserts_new_and_marks_old() {
 
 #[test]
 fn go_merge_47_materialized_view_cutover_and_metadata_events() {
-    let mut backend = RecordingBackend::default();
-    backend.historical_enabled = true;
-    backend.cache_ready.insert(30);
+    let backend = RecordingBackend::default();
     let mut handler = DdlHandler::new(backend);
     let old = plain_table(30, &[]);
     let new = plain_table(31, &[]);
@@ -276,7 +253,6 @@ fn go_merge_47_materialized_view_cutover_and_metadata_events() {
     let backend = handler.subscriber().backend();
     assert!(backend.inserted_tables.contains(&(31, 31)));
     assert!(backend.version_updates.contains(&30));
-    assert!(backend.historical.iter().any(|(id, _)| *id == 30));
 
     for event in [
         SchemaChangeEvent::AlterMaterializedViewRefresh,

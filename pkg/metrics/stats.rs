@@ -1,5 +1,5 @@
-// Copyright 2018 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2018 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@
 // 统计信息（Statistics）与 Plan Replayer 相关 Prometheus 指标。
 //
 // 覆盖自动/手动 ANALYZE、伪估计（outdated stats 导致）、同步加载、统计健康度、
-// 历史统计与 Plan Replayer 任务。本文件只描述指标元数据，不采集或不注册。
+// Plan Replayer 任务。本文件只描述指标元数据，不采集或不注册。
 
 use crate::bindinfo::compat_prometheus::{
     CounterCompat as _, GaugeCompat as _, MetricCompat as _, ObserverCompat as _,
@@ -59,8 +59,6 @@ pub static mut StatsDeltaLoadHistogram: Option<prometheus::Histogram> = None;
 pub static mut StatsDeltaUpdateHistogram: Option<prometheus::Histogram> = None;
 /// 后台统计使用量更新作业耗时。
 pub static mut StatsUsageUpdateHistogram: Option<prometheus::Histogram> = None;
-/// 历史统计操作计数。
-pub static mut HistoricalStatsCounter: Option<prometheus::CounterVec> = None;
 /// Plan Replayer 捕获任务计数（用于复现执行计划问题）。
 pub static mut PlanReplayerTaskCounter: Option<prometheus::CounterVec> = None;
 /// 已注册的 Plan Replayer 任务数。
@@ -176,15 +174,6 @@ pub unsafe fn InitStatsMetrics() {
             Help: "Gauge of stats healthy",
         },
         &[LblType],
-    ));
-    HistoricalStatsCounter = Some(metricscommon::NewCounterVec(
-        prometheus::CounterOpts {
-            Namespace: "tidb",
-            Subsystem: "statistics",
-            Name: "historical_stats",
-            Help: "counter of the historical stats operation",
-        },
-        &[LblType, LblResult],
     ));
     PlanReplayerTaskCounter = Some(metricscommon::NewCounterVec(
         prometheus::CounterOpts {

@@ -782,7 +782,6 @@ dependencies = [
  "astersql-statistics-handle-handletest-initstats",
  "astersql-statistics-handle-handletest-lockstats",
  "astersql-statistics-handle-handletest-statstest",
- "astersql-statistics-handle-history",
  "astersql-statistics-handle-initstats",
  "astersql-statistics-handle-internal",
  "astersql-statistics-handle-lockstats",
@@ -9579,7 +9578,6 @@ dependencies = [
  "astersql-statistics-handle-cache",
  "astersql-statistics-handle-ddl",
  "astersql-statistics-handle-globalstats",
- "astersql-statistics-handle-history",
  "astersql-statistics-handle-initstats",
  "astersql-statistics-handle-lockstats",
  "astersql-statistics-handle-logutil",
@@ -9915,20 +9913,6 @@ dependencies = [
  "astersql-testkit",
  "astersql-testkit-analyzehelper",
  "astersql-testkit-testsetup",
-]
-
-[[package]]
-name = "astersql-statistics-handle-history"
-version = "0.1.0"
-dependencies = [
- "astersql-meta-model",
- "astersql-sessionctx",
- "astersql-statistics-handle-logutil",
- "astersql-statistics-handle-storage",
- "astersql-statistics-handle-types",
- "astersql-statistics-handle-util",
- "astersql-statistics-util",
- "astersql-util-intest",
 ]
 
 [[package]]

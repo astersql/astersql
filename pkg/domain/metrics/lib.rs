@@ -36,11 +36,9 @@ pub const LblResult: &str = "result";
 #[path = "../../../pkg/metrics/stats.rs"]
 pub mod stats;
 
-/// 将 stats 中 Plan Replayer / HistoricalStats 相关句柄导出为 `metrics`。
+/// 将 stats 中 Plan Replayer 相关句柄导出为 `metrics`。
 pub mod metrics {
-    pub use crate::stats::{
-        HistoricalStatsCounter, PlanReplayerRegisterTaskGauge, PlanReplayerTaskCounter,
-    };
+    pub use crate::stats::{PlanReplayerRegisterTaskGauge, PlanReplayerTaskCounter};
 }
 
 /// Domain 专用指标变量绑定（InitMetricsVars）。

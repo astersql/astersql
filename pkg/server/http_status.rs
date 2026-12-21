@@ -431,6 +431,9 @@ fn plan_replayer_download_response(request: &Request) -> Response {
     else {
         return Response::text(404, "can't find dump file");
     };
+    if file_name.starts_with("capture_replayer_") {
+        eprintln!("legacy plan replayer capture file may have no statistics: {file_name}");
+    }
     let path = format!(
         "{}/{}",
         astersql_util_replayer::GetPlanReplayerDirName(),

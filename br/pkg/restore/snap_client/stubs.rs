@@ -982,8 +982,7 @@ pub trait StatsHandler: Send + Sync {
     /// 留意空集合、取消上下文与默认值是否保持一致。
     fn SaveMetaToStorage(
         &self,
-        _source: &str,
-        _update_cache: bool,
+        _refresh_last_histogram_version: bool,
         updates: &[model::MetaUpdate],
     ) -> Result<()>;
 }
@@ -999,8 +998,7 @@ impl StatsHandler for MemStatsHandler {
     /// 留意空集合、取消上下文与默认值是否保持一致。
     fn SaveMetaToStorage(
         &self,
-        _source: &str,
-        _update_cache: bool,
+        _refresh_last_histogram_version: bool,
         updates: &[model::MetaUpdate],
     ) -> Result<()> {
         self.saved.lock().unwrap().extend_from_slice(updates);

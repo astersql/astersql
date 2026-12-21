@@ -613,7 +613,6 @@ fn go_test_stats_variables() {
     let variables = domain.stats_session_vars();
     assert_eq!(variables.analyze_version, 2);
     assert_eq!(variables.partition_prune_mode, "dynamic");
-    assert!(!variables.historical_stats);
     assert!(!variables.analyze_snapshot);
     assert!(variables.skip_missing_partition_stats);
     assert_eq!(domain.get_current_prune_mode(), "dynamic");
@@ -623,7 +622,6 @@ fn go_test_stats_variables() {
         "set global tidb_partition_prune_mode = 'static'",
         Vec::new(),
     );
-    testkit.MustExec("set global tidb_enable_historical_stats = on", Vec::new());
     testkit.MustExec("set global tidb_enable_analyze_snapshot = 1", Vec::new());
     testkit.MustExec(
         "set global tidb_skip_missing_partition_stats = false",
@@ -633,7 +631,6 @@ fn go_test_stats_variables() {
     let variables = domain.stats_session_vars();
     assert_eq!(variables.analyze_version, 2);
     assert_eq!(variables.partition_prune_mode, "static");
-    assert!(variables.historical_stats);
     assert!(variables.analyze_snapshot);
     assert!(!variables.skip_missing_partition_stats);
     assert_eq!(domain.get_current_prune_mode(), "static");
@@ -1225,7 +1222,7 @@ fn go_test_fill_missing_stats_meta() {
     testkit.MustExec("insert into t2 values (5, 6), (15, 16)", Vec::new());
     // Targeted dump of specific physical IDs.
     domain
-        .flush_stats_delta_history(&[key1_id, p1])
+        .flush_stats_deltas(&[key1_id, p1])
         .expect("DumpStatsDeltaToKV selective");
     check_stats_meta(&mut testkit, key1_id, "4", "2");
     check_stats_meta(&mut testkit, p0, "2", "2");

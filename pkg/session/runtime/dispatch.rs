@@ -176,10 +176,14 @@ impl astersql_domain::plan_replayer_dump::PlanReplaySource for SessionPlanReplay
 
     fn stats(
         &self,
-        _table: &astersql_domain::plan_replayer_dump::TableNamePair,
-        _historical_ts: u64,
-    ) -> Result<(String, Option<String>), String> {
-        Ok(("{}".to_owned(), None))
+        table: &astersql_domain::plan_replayer_dump::TableNamePair,
+    ) -> Result<String, String> {
+        String::from_utf8(table_stats_json(
+            &self.0.domain,
+            &table.database,
+            &table.table,
+        )?)
+        .map_err(|error| error.to_string())
     }
 
     fn stats_memory_status(
@@ -631,6 +635,11 @@ impl ConcreteSession {
         statement: &ast::PlanReplayerStmt,
         statement_sql: &str,
     ) -> SessionResult<ConcreteRecordSet> {
+        if statement.HistoricalStatsInfo.is_some() {
+            return Err(SessionError::new(
+                "WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics",
+            ));
+        }
         let statements = if !statement.StmtList.is_empty() {
             statement.StmtList.clone()
         } else {
@@ -648,20 +657,11 @@ impl ConcreteSession {
         if statements.is_empty() {
             return Err(SessionError::new("plan replayer: SQL text is empty"));
         }
-        let historical_stats_ts = statement
-            .HistoricalStatsInfo
-            .as_ref()
-            .and_then(|clause| match &clause.TsExpr.Kind {
-                ast::ExprKind::Value(value) => value.text().parse::<u64>().ok(),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let file_name = astersql_util_replayer::GeneratePlanReplayerFileName(false, false, false)
+        let file_name = astersql_util_replayer::GeneratePlanReplayerFileName(false, false)
             .map_err(|error| SessionError::new(error.to_string()))?;
         let task = astersql_domain::plan_replayer::PlanReplayerDumpTask {
             statements,
             analyze: statement.Analyze,
-            historical_stats_ts,
             start_ts: 0,
             file_name: file_name.clone(),
             session_bindings: self
@@ -681,7 +681,6 @@ impl ConcreteSession {
         let (archive, _) = astersql_domain::plan_replayer_dump::dump_plan_replayer_info(
             &SessionPlanReplaySource(self),
             &task,
-            false,
         )
         .map_err(SessionError::new)?;
         let encoded = astersql_domain::plan_replayer_dump::encode_replay_archive(&archive)

@@ -23,7 +23,7 @@ use crate::mockstore::{CreateAnalyzeStatsStore, CreateAnalyzeStatsStoreWithAnaly
 use crate::{DbValue, TestKit};
 use astersql_session::testutil::TestSession;
 
-/// INSERT 后 modify_count 上升；ANALYZE 后与 SHOW STATS_META 一致且历史为空。
+/// INSERT 后 modify_count 上升；ANALYZE 后与 SHOW STATS_META 一致。
 #[test]
 fn analyze_and_show_stats_share_canonical_session_state() {
     let store = CreateAnalyzeStatsStoreWithAnalyzeOptionsForTest();
@@ -72,8 +72,6 @@ fn analyze_and_show_stats_share_canonical_session_state() {
     assert_eq!(analyzed.row_count, 3);
     assert_eq!(analyzed.modify_count, 0);
     assert!(analyzed.version > 0);
-    let history = context.history(table_id);
-    assert!(history.is_empty());
 }
 
 /// 取消与本地 preflush 注入错误均不得刷盘；成功路径才递增 preflush_count。
@@ -203,7 +201,6 @@ fn sql_killer_interrupts_failpoint_paused_analyze() {
     // analyze-options table from the system-schema bootstrap.
     let store = CreateAnalyzeStatsStoreWithAnalyzeOptionsForTest();
     let mut testkit = TestKit::new(store.clone());
-    testkit.MustExec("set global tidb_enable_historical_stats = 1", Vec::new());
     testkit.MustExec("create table t(a int)", Vec::new());
     testkit.MustExec("insert into t values (1)", Vec::new());
     testkit.MustExec("analyze table t", Vec::new());
@@ -211,7 +208,6 @@ fn sql_killer_interrupts_failpoint_paused_analyze() {
     let context = testkit.AnalyzeStatsContext().unwrap();
     let table_id = context.table("test", "t").unwrap().table_id;
     let current_before = context.physical_stats(table_id).unwrap();
-    let history_before = context.history(table_id);
     let jobs_before = context.analyze_jobs();
     let killer = store.sql_killer();
     // 后台线程跑 ANALYZE，主线程等到 pause 点后发 Kill。
@@ -223,7 +219,6 @@ fn sql_killer_interrupts_failpoint_paused_analyze() {
     let error = worker.join().unwrap().unwrap_err();
     assert!(error.message().contains("Query execution was interrupted"));
     assert_eq!(context.physical_stats(table_id).unwrap(), current_before);
-    assert_eq!(context.history(table_id), history_before);
     let jobs_after = context.analyze_jobs();
     assert_eq!(jobs_after.len(), jobs_before.len() + 1);
     let failed = jobs_after.last().unwrap();
@@ -256,7 +251,6 @@ fn sql_killer_cancels_parallel_build_workers_without_leaking_active_count() {
     let context = testkit.AnalyzeStatsContext().unwrap();
     let table_id = context.table("test", "t").unwrap().table_id;
     let current_before = context.physical_stats(table_id).unwrap();
-    let history_before = context.history(table_id);
     let killer = store.sql_killer();
     let pause = astersql_session::runtime::EnableAnalyzeBuildPauseForTest(&killer);
     let worker = std::thread::spawn(move || testkit.Exec("analyze table t", Vec::new()));
@@ -266,7 +260,6 @@ fn sql_killer_cancels_parallel_build_workers_without_leaking_active_count() {
     let error = worker.join().unwrap().unwrap_err();
     assert!(error.message().contains("Query execution was interrupted"));
     assert_eq!(context.physical_stats(table_id).unwrap(), current_before);
-    assert_eq!(context.history(table_id), history_before);
     let jobs = context.analyze_jobs();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "failed");

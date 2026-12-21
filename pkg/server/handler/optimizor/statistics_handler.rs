@@ -11,15 +11,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// 统计信息 HTTP 处理器：导出表统计、历史统计与优先级队列快照。
+// 统计信息 HTTP 处理器：导出表统计与优先级队列快照。
 //
-// 对齐 Go 侧 `StatsHandler` / `StatsHistoryHandler` / `StatsPriorityQueueHandler`。
-// 统计信息（statistics）供优化器估算代价；历史统计按 snapshot（时间戳快照）回放；
+// 对齐 Go 侧 `StatsHandler` / `StatsPriorityQueueHandler`。
+// 统计信息（statistics）供优化器估算代价；
 // 优先级队列反映 Analyze 等统计任务的调度顺序。
 
 #![allow(dead_code, non_snake_case)]
 
-/// 统计导出运行时：路由参数、表解析、dump 与历史统计开关等依赖。
+/// 统计导出运行时：路由参数、表解析、dump等依赖。
 pub trait StatisticsRuntime<D> {
     type Error;
     type Table;
@@ -34,13 +34,6 @@ pub trait StatisticsRuntime<D> {
         database: &str,
         table: &str,
     ) -> Result<Self::Table, Self::Error>;
-    fn snapshot_table(
-        &mut self,
-        domain: &D,
-        snapshot: u64,
-        database: &str,
-        table: &str,
-    ) -> Result<Self::Table, Self::Error>;
     fn dump_stats(
         &mut self,
         domain: &D,
@@ -48,19 +41,8 @@ pub trait StatisticsRuntime<D> {
         table: &Self::Table,
         dump_partition_stats: bool,
     ) -> Result<Self::Payload, Self::Error>;
-    fn historical_stats_enabled(&mut self, domain: &D) -> Result<bool, Self::Error>;
-    fn parse_snapshot(&mut self, value: &str) -> Result<u64, Self::Error>;
-    fn dump_historical_stats(
-        &mut self,
-        domain: &D,
-        database: &str,
-        table: &Self::Table,
-        snapshot: u64,
-    ) -> Result<Self::Payload, Self::Error>;
     fn priority_queue_snapshot(&mut self, domain: &D) -> Result<Self::Payload, Self::Error>;
     fn invalid_boolean(&mut self, value: &str) -> Self::Error;
-    fn historical_stats_disabled(&mut self) -> Self::Error;
-    fn log_snapshot_fallback(&mut self, error: &Self::Error);
     fn write_data(&mut self, data: &Self::Payload);
     fn write_error(&mut self, error: Self::Error);
 }
@@ -118,83 +100,6 @@ impl<D> StatsHandler<D> {
             Err(error) => runtime.write_error(error),
         }
     }
-}
-
-/// 历史统计 dump 的 HTTP 入口。
-pub struct StatsHistoryHandler<D> {
-    domain: D,
-}
-
-/// 构造 StatsHistoryHandler。
-pub fn NewStatsHistoryHandler<D>(domain: D) -> StatsHistoryHandler<D> {
-    StatsHistoryHandler { domain }
-}
-
-impl<D> StatsHistoryHandler<D> {
-    /// 导出历史统计：校验开关、解析 snapshot，必要时回退到当前表元数据。
-    pub fn ServeHTTP<R>(&self, runtime: &mut R)
-    where
-        R: StatisticsRuntime<D>,
-    {
-        runtime.set_json_content_type();
-        // 历史统计未开启时拒绝请求。
-        match runtime.historical_stats_enabled(&self.domain) {
-            Ok(true) => {}
-            Ok(false) => {
-                let error = runtime.historical_stats_disabled();
-                runtime.write_error(error);
-                return;
-            }
-            Err(error) => {
-                runtime.write_error(error);
-                return;
-            }
-        }
-
-        let database = runtime.route_value("db");
-        let table_name = runtime.route_value("table");
-        let snapshot_value = runtime.route_value("snapshot");
-        let snapshot = match runtime.parse_snapshot(&snapshot_value) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                runtime.write_error(error);
-                return;
-            }
-        };
-        let table =
-            // 快照表不存在时回退到当前 InfoSchema 中的表。
-            match getSnapshotTableInfo(&self.domain, snapshot, &database, &table_name, runtime) {
-                Ok(table) => table,
-                Err(error) => {
-                    runtime.log_snapshot_fallback(&error);
-                    match runtime.current_table(&self.domain, &database, &table_name) {
-                        Ok(table) => table,
-                        Err(error) => {
-                            runtime.write_error(error);
-                            return;
-                        }
-                    }
-                }
-            };
-        match runtime.dump_historical_stats(&self.domain, &database, &table, snapshot) {
-            Ok(data) => runtime.write_data(&data),
-            Err(error) => runtime.write_error(error),
-        }
-    }
-}
-
-/// 按 snapshot 时间戳解析表元数据（InfoSchema 历史视图）。
-pub fn getSnapshotTableInfo<D, R>(
-    domain: &D,
-    snapshot: u64,
-    database: &str,
-    table: &str,
-    runtime: &mut R,
-) -> Result<R::Table, R::Error>
-where
-    R: StatisticsRuntime<D>,
-{
-    runtime.snapshot_table(domain, snapshot, database, table)
 }
 
 /// 统计任务优先级队列快照的 HTTP 入口。

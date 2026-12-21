@@ -1,5 +1,5 @@
-// Copyright 2023 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2023 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,9 +44,9 @@ fn healthy_bucket_configs_match_go_order_bounds_and_labels() {
     }
 }
 
-/// `InitMetricsVars` 应绑定全部 Gauge，并使历史统计 Counter 可递增。
+/// `InitMetricsVars` 应绑定全部 Gauge。
 #[test]
-fn init_binds_each_gauge_and_historical_counter_labels() {
+fn init_binds_each_gauge() {
     let _guard = METRICS_TEST_LOCK
         .lock()
         .expect("metrics test lock must not be poisoned");
@@ -57,16 +57,6 @@ fn init_binds_each_gauge_and_historical_counter_labels() {
         gauge.set(index as f64 + 0.5);
         assert_eq!(gauge.get(), index as f64 + 0.5);
     }
-
-    let success_before = DumpHistoricalStatsSuccessCounter.get();
-    let failed_before = DumpHistoricalStatsFailedCounter.get();
-    DumpHistoricalStatsSuccessCounter.inc();
-    DumpHistoricalStatsFailedCounter.inc_by(2.0);
-    assert_eq!(
-        DumpHistoricalStatsSuccessCounter.get(),
-        success_before + 1.0
-    );
-    assert_eq!(DumpHistoricalStatsFailedCounter.get(), failed_before + 2.0);
 }
 
 /// 重复调用 init 应复用同一组全局指标句柄，已写入的值不丢失。

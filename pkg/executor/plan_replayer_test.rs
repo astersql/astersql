@@ -192,7 +192,6 @@ fn dump_info() -> PlanReplayerDumpInfo<String, ()> {
     PlanReplayerDumpInfo {
         statements: Vec::new(),
         analyze: false,
-        historical_stats_timestamp: 0,
         start_timestamp: 0,
         path: String::new(),
         file: None,

@@ -18,8 +18,7 @@ use std::sync::Mutex;
 
 use crate::{
     Bucket, ColumnStats, Error, Histogram, JsonTable, PredicateColumn, TableStats, TopNItem,
-    blocks_to_json_table, generate_json_table_from_stats, json_table_to_blocks,
-    table_stats_from_json,
+    generate_json_table_from_stats, table_stats_from_json,
 };
 
 fn column(name: &str, id: i64, stats_version: i64) -> ColumnStats {
@@ -102,26 +101,12 @@ impl crate::SqlStore for DumpLoadStore {
 }
 
 #[test]
-fn dump_and_load_preserve_complete_table_statistics() {
-    let table = complete_json_table();
-    let blocks = json_table_to_blocks(&table, 11).unwrap();
-
-    assert!(
-        blocks.len() > 1,
-        "small blocks must exercise ordered reassembly"
-    );
-    assert!(blocks.iter().all(|block| block.len() <= 11));
-    assert_eq!(blocks_to_json_table(&blocks).unwrap(), table);
-}
-
-#[test]
 fn fm_sketch_dump_load_persists_columns_and_indices() {
-    let blocks = json_table_to_blocks(&complete_json_table(), 11).unwrap();
-    let loaded = blocks_to_json_table(&blocks).unwrap();
+    let loaded = table_stats_from_json(42, &complete_json_table());
     let store = DumpLoadStore::default();
 
-    crate::save_column_or_index_stats(&store, 42, false, &loaded.stats.columns["a"]).unwrap();
-    crate::save_column_or_index_stats(&store, 42, true, &loaded.stats.indices["idx"]).unwrap();
+    crate::save_column_or_index_stats(&store, 42, false, &loaded.columns["a"]).unwrap();
+    crate::save_column_or_index_stats(&store, 42, true, &loaded.indices["idx"]).unwrap();
 
     let statements = store.statements();
     for is_index in [0, 1] {
@@ -156,8 +141,8 @@ fn sampled_fm_sketch_dump_load_preserves_envelope() {
 
     let mut table = complete_json_table();
     table.stats.columns.get_mut("a").unwrap().fm_sketch = Some(encoded.clone());
-    let loaded = blocks_to_json_table(&json_table_to_blocks(&table, 11).unwrap()).unwrap();
-    let restored = loaded.stats.columns["a"].fm_sketch.as_deref().unwrap();
+    let loaded = table_stats_from_json(42, &table);
+    let restored = loaded.columns["a"].fm_sketch.as_deref().unwrap();
     assert_eq!(restored, encoded);
     let decoded = astersql_statistics::DecodeFMSketch(Some(restored))
         .unwrap()
@@ -171,11 +156,11 @@ fn fm_sketch_dump_without_sketches_clears_stale_rows() {
     let mut json = complete_json_table();
     json.stats.columns.get_mut("a").unwrap().fm_sketch = None;
     json.stats.indices.get_mut("idx").unwrap().fm_sketch = None;
-    let loaded = blocks_to_json_table(&json_table_to_blocks(&json, 11).unwrap()).unwrap();
+    let loaded = table_stats_from_json(42, &json);
     let store = DumpLoadStore::default();
 
-    crate::save_column_or_index_stats(&store, 42, false, &loaded.stats.columns["a"]).unwrap();
-    crate::save_column_or_index_stats(&store, 42, true, &loaded.stats.indices["idx"]).unwrap();
+    crate::save_column_or_index_stats(&store, 42, false, &loaded.columns["a"]).unwrap();
+    crate::save_column_or_index_stats(&store, 42, true, &loaded.indices["idx"]).unwrap();
 
     let statements = store.statements();
     assert!(statements.iter().any(|sql| {
@@ -276,22 +261,4 @@ fn dump_stops_at_the_first_cancellation_error() {
 
     assert_eq!(error.0, "cancelled");
     assert_eq!(cancellation_checks, 1);
-}
-
-#[test]
-fn block_conversion_rejects_invalid_boundaries() {
-    assert_eq!(
-        json_table_to_blocks(&complete_json_table(), 0)
-            .unwrap_err()
-            .0,
-        "block size must be positive"
-    );
-    assert_eq!(
-        blocks_to_json_table(&[]).unwrap_err().0,
-        "Block empty error"
-    );
-
-    let mut blocks = json_table_to_blocks(&complete_json_table(), 17).unwrap();
-    blocks.pop();
-    assert!(blocks_to_json_table(&blocks).is_err());
 }

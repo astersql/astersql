@@ -39,13 +39,9 @@ impl PlanReplaySource for Source {
         Ok(format!("create {}", table.table))
     }
 
-    fn stats(
-        &self,
-        table: &TableNamePair,
-        _historical_ts: u64,
-    ) -> Result<(String, Option<String>), String> {
+    fn stats(&self, table: &TableNamePair) -> Result<String, String> {
         self.stats_calls.borrow_mut().push(table.table.clone());
-        Ok(("{}".into(), Some(format!("fallback {}", table.table))))
+        Ok("{}".into())
     }
 
     fn stats_memory_status(&self, table: &TableNamePair) -> Result<String, String> {
@@ -94,8 +90,7 @@ fn task(statements: &[&str]) -> PlanReplayerDumpTask {
 #[test]
 fn dump_layout_and_view_filtering_match_go() {
     let source = Source::default();
-    let (archive, records) =
-        dump_plan_replayer_info(&source, &task(&["select * from v"]), false).unwrap();
+    let (archive, records) = dump_plan_replayer_info(&source, &task(&["select * from v"])).unwrap();
 
     assert!(archive.files.contains_key("view/test.v.view.txt"));
     assert!(archive.files.contains_key("schema/test.base.schema.txt"));
@@ -122,10 +117,7 @@ fn dump_layout_and_view_filtering_match_go() {
         archive.files.get("debug_trace/debug_trace0.json").unwrap(),
         b""
     );
-    assert_eq!(
-        archive.files.get(PLAN_REPLAYER_ERROR_MESSAGE_FILE).unwrap(),
-        b"fallback base\n"
-    );
+    assert!(!archive.files.contains_key(PLAN_REPLAYER_ERROR_MESSAGE_FILE));
     assert_eq!(records[0].sql_digest, "");
     assert_eq!(records[0].plan_digest, "");
 }
@@ -135,7 +127,7 @@ fn encoded_plan_is_decoded_to_go_compatible_path() {
     let source = Source::default();
     let mut task = task(&["select 1"]);
     task.encoded_plan = "encoded".into();
-    let (archive, records) = dump_plan_replayer_info(&source, &task, false).unwrap();
+    let (archive, records) = dump_plan_replayer_info(&source, &task).unwrap();
 
     assert_eq!(
         archive.files.get("explain/sql.txt").unwrap(),
@@ -147,11 +139,15 @@ fn encoded_plan_is_decoded_to_go_compatible_path() {
 }
 
 #[test]
-fn sql_meta_uses_capture_history_switch_and_omits_zero_snapshot() {
+fn continuous_capture_dumps_current_stats_without_history_metadata() {
     let source = Source::default();
-    let (archive, _) = dump_plan_replayer_info(&source, &task(&[]), true).unwrap();
+    let mut task = task(&["select * from test.t"]);
+    task.is_capture = true;
+    task.is_continuous_capture = true;
+    let (archive, _) = dump_plan_replayer_info(&source, &task).unwrap();
+    assert_eq!(archive.files["stats/test.t.json"], b"{}");
     let meta = std::str::from_utf8(archive.files.get("sql_meta.toml").unwrap()).unwrap();
-    assert!(meta.contains("enableHistoricalStats = true"));
+    assert!(!meta.contains("enableHistoricalStats"));
     assert!(!meta.contains("historicalStatsTS"));
 }
 
@@ -168,8 +164,7 @@ fn table_alias_is_not_mistaken_for_a_cte() {
 #[test]
 fn replay_archive_zip_round_trip_preserves_paths_and_bytes() {
     let source = Source::default();
-    let (archive, _) =
-        dump_plan_replayer_info(&source, &task(&["select * from test.t"]), false).unwrap();
+    let (archive, _) = dump_plan_replayer_info(&source, &task(&["select * from test.t"])).unwrap();
     let encoded = encode_replay_archive(&archive).expect("encode replay zip");
     assert_eq!(&encoded[..4], b"PK\x03\x04");
     assert_eq!(decode_replay_archive(&encoded).unwrap(), archive);

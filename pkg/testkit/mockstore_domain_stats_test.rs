@@ -471,9 +471,9 @@ fn commit_succeeds_before_retryable_stats_outbox_flush() {
         .Check(vec![vec!["1", "2"]]);
 }
 
-/// 删表后 GC 清除直方图与历史及 meta。
+/// 删表后 GC 清除直方图与 meta，保留历史行。
 #[test]
-fn stats_gc_removes_kv_histograms_and_history_with_dropped_meta() {
+fn stats_gc_removes_current_stats_but_preserves_history() {
     let (store, domain) = CreateMockStoreAndDomain();
     let mut testkit = TestKit::new(store);
     testkit.MustExec("create table gc_stats(a int, index ia(a))", Vec::new());
@@ -528,8 +528,10 @@ fn stats_gc_removes_kv_histograms_and_history_with_dropped_meta() {
                     Vec::new(),
                 )
                 .Rows(),
-            vec![vec!["0".to_owned()]],
-            "{table} rows survived dropped-table GC"
+            vec![vec![
+                if table.contains("history") { "1" } else { "0" }.to_owned()
+            ]],
+            "{table} after dropped-table GC"
         );
     }
 }
@@ -577,9 +579,9 @@ fn stats_gc_deletes_only_the_dropped_histogram_identity() {
     assert_ne!(dropped_index, retained_index);
 }
 
-/// 历史 GC 保留新于保留期截止点的行。
+/// 统计 GC 保留全部旧历史行。
 #[test]
-fn history_gc_retains_rows_newer_than_the_retention_cutoff() {
+fn stats_gc_retains_expired_and_recent_history_rows() {
     let (_store, domain) = CreateMockStoreAndDomain();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -612,21 +614,17 @@ fn history_gc_retains_rows_newer_than_the_retention_cutoff() {
             .expect("insert history fixtures");
     }
 
-    domain
-        .clear_outdated_history_stats(Duration::from_secs(60))
-        .expect("retention GC");
+    domain.gc_stats(Duration::ZERO).expect("retention GC");
 
     for table in ["stats_meta_history", "stats_history"] {
         assert_eq!(
             domain
                 .restricted_stats_query(
-                    &format!(
-                        "select table_id from mysql.{table} where create_time > {now} order by table_id"
-                    ),
+                    &format!("select table_id from mysql.{table} order by table_id"),
                     &[],
                 )
                 .expect("retained history query"),
-            vec![vec!["12".to_owned()]]
+            vec![vec!["11".to_owned()], vec!["12".to_owned()]]
         );
     }
 }

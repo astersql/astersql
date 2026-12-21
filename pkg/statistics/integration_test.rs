@@ -226,10 +226,9 @@ fn table_last_analyze_version_is_separate_from_hist_version() {
     assert_ne!(table.LastAnalyzeVersion, table.LastStatsHistVersion);
 }
 
-// Go TestGlobalIndexWithHistoricalStats.
 #[test]
 /// 拷贝 HistColl 保留 PhysicalID 与 StatsVer。
-fn global_index_historical_stats_keep_physical_id() {
+fn hist_coll_copy_keeps_physical_id() {
     let mut collection = NewHistColl(88, 10, 0, 0, 0);
     collection.StatsVer = Version2;
     let copied = collection.Copy();

@@ -13,20 +13,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// 统计信息句柄（Handle）：缓存、持久化增量、历史快照与 ANALYZE 发布。
+// 统计信息句柄（Handle）：缓存、持久化增量与 ANALYZE 发布。
 //
 // 对应 TiDB `statistics/handle` 的核心运行时对象：维护物理表级 `TableStats`
-// 缓存，协调 delta 刷盘、列使用统计、ANALYZE 作业与历史统计 JSON 编解码。
+// 缓存，协调 delta 刷盘、列使用统计、ANALYZE 作业。
 // 优化器通过此处拿到的直方图/TopN/NDV 等做代价估算与索引选择。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
 
-pub use crate::runtime_stats::{RuntimeAnalyzeJob, RuntimeColumnUsage, RuntimeHistoricalSnapshot};
-pub use astersql_statistics_handle_history::HistoricalStatsMeta;
+use std::time::Duration;
+
+pub use crate::runtime_stats::{RuntimeAnalyzeJob, RuntimeColumnUsage};
 
 /// etcd 上统计 owner 竞选使用的 key。
 pub const STATS_OWNER_KEY: &str = "/tidb/stats/owner";
@@ -67,29 +66,6 @@ pub fn SetDumpStatsDeltaRatio(ratio: f64) {
 /// 将 dump 阈值恢复为默认值。
 pub fn ResetDumpStatsDeltaRatio() {
     set_dump_stats_delta_ratio(DEFAULT_DUMP_STATS_DELTA_RATIO);
-}
-
-#[derive(Default)]
-/// 测试用 failpoint：记录历史统计元数据时可注入 panic。
-struct HistoricalMetaFailpoints {
-    next_id: AtomicU64,
-    active: Mutex<HashSet<u64>>,
-}
-
-/// 启用历史元数据 panic failpoint 的 RAII 守卫；析构时注销。
-pub struct HistoricalMetaPanicGuard {
-    failpoints: Arc<HistoricalMetaFailpoints>,
-    id: u64,
-}
-
-impl Drop for HistoricalMetaPanicGuard {
-    fn drop(&mut self) {
-        self.failpoints
-            .active
-            .lock()
-            .expect("historical statistics failpoint lock poisoned")
-            .remove(&self.id);
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,7 +311,7 @@ impl StatsCache {
     }
 
     /// 清空全部缓存条目。
-    /// 清空缓存、作业、历史与 DDL 队列，并重置后端会话统计列表。
+    /// 清空缓存与 DDL 队列，并重置后端会话统计列表。
     pub fn clear(&mut self) {
         self.tables.clear();
     }
@@ -399,7 +375,7 @@ pub trait HandleBackend {
     fn register_ddl_handler(&mut self) {}
 }
 
-/// 统计子系统主句柄：缓存、后端、DDL 事件队列、历史快照与 ANALYZE 作业。
+/// 统计子系统主句柄：缓存、后端、DDL 事件队列与 ANALYZE 作业。
 pub struct Handle<B> {
     pub(crate) cache: StatsCache,
     pub(crate) backend: B,
@@ -409,579 +385,7 @@ pub struct Handle<B> {
     next_stats_version: u64,
     column_usage: HashMap<(i64, i64), RuntimeColumnUsage>,
     analyze_jobs: Vec<RuntimeAnalyzeJob>,
-    historical_snapshots: HashMap<i64, Vec<HistoricalTableStats>>,
-    historical_enabled: bool,
-    historical_meta_failpoints: Arc<HistoricalMetaFailpoints>,
     lease: Duration,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-/// 内存中的历史统计快照条目（可延迟编码为 JSON blocks）。
-struct HistoricalTableStats {
-    stats: TableStats,
-    source: String,
-    json_blocks: Option<Vec<Vec<u8>>>,
-    created_at: SystemTime,
-}
-
-/// 将表统计编码为旧版历史 JSON，并按最大列大小切块。
-fn encode_legacy_historical_json_blocks(
-    stats: &TableStats,
-    source: &str,
-) -> Result<Vec<Vec<u8>>, Error> {
-    // 源字符串须可嵌入 JSON，禁止引号、反斜杠与控制字符。
-    if source
-        .bytes()
-        .any(|byte| byte == b'"' || byte == b'\\' || byte < b' ')
-    {
-        return Err(Error(
-            "historical statistics source is not JSON-safe".to_owned(),
-        ));
-    }
-    fn bytes_json(bytes: &[u8]) -> String {
-        format!(
-            "[{}]",
-            bytes
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    }
-    fn topn_json(topn: &[(Vec<u8>, u64)]) -> String {
-        format!(
-            "[{}]",
-            topn.iter()
-                .map(|(value, count)| format!(
-                    "{{\"value_len\":{},\"value\":{},\"count\":{count}}}",
-                    value.len(),
-                    bytes_json(value)
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    }
-    fn buckets_json(buckets: &[Bucket]) -> String {
-        format!(
-            "[{}]",
-            buckets.iter()
-                .map(|bucket| format!(
-                    "{{\"count\":{},\"repeats\":{},\"lower_len\":{},\"lower\":{},\"upper_len\":{},\"upper\":{},\"ndv\":{}}}",
-                    bucket.count,
-                    bucket.repeats,
-                    bucket.lower.len(),
-                    bytes_json(&bucket.lower),
-                    bucket.upper.len(),
-                    bytes_json(&bucket.upper),
-                    bucket.ndv
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    }
-    let mut columns = stats.columns.iter().collect::<Vec<_>>();
-    columns.sort_by_key(|(id, _)| **id);
-    let columns = columns
-        .into_iter()
-        .map(|(id, column)| format!(
-            "{{\"id\":{id},\"analyzed_or_synthesized\":{},\"stats_version\":{},\"ndv\":{},\"null_count\":{},\"total_column_size\":{},\"version\":{},\"loaded_or_evicted\":{},\"field_type\":{},\"correlation_bits\":{},\"average_size_bits\":{},\"top_n_len\":{},\"top_n\":{},\"buckets_len\":{},\"buckets\":{}}}",
-            u8::from(column.analyzed_or_synthesized), column.stats_version, column.ndv,
-            column.null_count, column.total_column_size, column.version,
-            u8::from(column.loaded_or_evicted), column.field_type, column.correlation.to_bits(),
-            column.average_size.to_bits(), column.top_n.len(), topn_json(&column.top_n),
-            column.buckets.len(), buckets_json(&column.buckets)
-        ))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut indexes = stats.indexes.iter().collect::<Vec<_>>();
-    indexes.sort_by_key(|(id, _)| **id);
-    let indexes = indexes
-        .into_iter()
-        .map(|(id, index)| format!(
-            "{{\"id\":{id},\"analyzed\":{},\"stats_version\":{},\"version\":{},\"ndv\":{},\"null_count\":{},\"total_column_size\":{},\"correlation_bits\":{},\"cms_loaded\":{},\"fully_loaded\":{},\"top_n_len\":{},\"top_n\":{},\"buckets_len\":{},\"buckets\":{}}}",
-            u8::from(index.analyzed), index.stats_version, index.version, index.ndv,
-            index.null_count, index.total_column_size, index.correlation.to_bits(),
-            u8::from(index.cms_loaded), u8::from(index.fully_loaded), index.top_n.len(),
-            topn_json(&index.top_n), index.buckets.len(), buckets_json(&index.buckets)
-        ))
-        .collect::<Vec<_>>()
-        .join(",");
-    let encoded = format!(
-        "{{\"source\":\"{source}\",\"table\":{{\"physical_id\":{},\"pseudo\":{},\"initialized\":{},\"version\":{},\"modify_count\":{},\"realtime_count\":{},\"last_analyze_version\":{},\"last_stats_hist_version\":{},\"stats_version\":{},\"pre_scalar_ready\":{},\"columns_len\":{},\"columns\":[{columns}],\"indexes_len\":{},\"indexes\":[{indexes}]}}}}",
-        stats.physical_id, u8::from(stats.pseudo), u8::from(stats.initialized), stats.version,
-        stats.modify_count, stats.realtime_count, stats.last_analyze_version,
-        stats.last_stats_hist_version, stats.stats_version, u8::from(stats.pre_scalar_ready),
-        stats.columns.len(), stats.indexes.len()
-    )
-    .into_bytes();
-    Ok(encoded
-        .chunks(astersql_statistics_handle_history::MAX_COLUMN_SIZE)
-        .map(|chunk| chunk.to_vec())
-        .collect())
-}
-
-/// 解码旧版历史 JSON blocks，并与规范重编码结果比对以校验结构。
-fn decode_legacy_historical_json_blocks(blocks: &[Vec<u8>]) -> Result<(String, TableStats), Error> {
-    if blocks.is_empty() || blocks.iter().any(Vec::is_empty) {
-        return Err(Error(
-            "historical statistics JSON blocks must not be empty".to_owned(),
-        ));
-    }
-    let encoded = String::from_utf8(blocks.concat())
-        .map_err(|error| Error(format!("historical statistics JSON is not UTF-8: {error}")))?;
-    if !encoded.ends_with("}}") {
-        return Err(Error(
-            "historical statistics JSON has an invalid envelope".to_owned(),
-        ));
-    }
-    let source_start = encoded
-        .strip_prefix("{\"source\":\"")
-        .ok_or_else(|| Error("historical statistics JSON misses source".to_owned()))?;
-    let source_end = source_start
-        .find('"')
-        .ok_or_else(|| Error("historical statistics JSON has unterminated source".to_owned()))?;
-    let source = source_start[..source_end].to_owned();
-    let table = &source_start[source_end + 1..];
-    let numbers = table
-        .split(|character: char| !character.is_ascii_digit() && character != '-')
-        .filter(|token| !token.is_empty() && *token != "-")
-        .map(|token| {
-            token.parse::<i128>().map_err(|error| {
-                Error(format!(
-                    "invalid historical statistics JSON number {token}: {error}"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut position = 0;
-    let mut take = || -> Result<i128, Error> {
-        let value = numbers.get(position).copied().ok_or_else(|| {
-            Error("historical statistics JSON ended before the table was complete".to_owned())
-        })?;
-        position += 1;
-        Ok(value)
-    };
-    fn as_i64(value: i128) -> Result<i64, Error> {
-        i64::try_from(value).map_err(|_| Error(format!("historical i64 overflow: {value}")))
-    }
-    fn as_u64(value: i128) -> Result<u64, Error> {
-        u64::try_from(value).map_err(|_| Error(format!("historical u64 overflow: {value}")))
-    }
-    fn as_usize(value: i128) -> Result<usize, Error> {
-        usize::try_from(value).map_err(|_| Error(format!("historical usize overflow: {value}")))
-    }
-    fn decode_bytes(take: &mut impl FnMut() -> Result<i128, Error>) -> Result<Vec<u8>, Error> {
-        let length = as_usize(take()?)?;
-        (0..length)
-            .map(|_| {
-                u8::try_from(take()?).map_err(|_| Error("historical byte overflow".to_owned()))
-            })
-            .collect()
-    }
-    fn decode_topn(
-        take: &mut impl FnMut() -> Result<i128, Error>,
-    ) -> Result<Vec<(Vec<u8>, u64)>, Error> {
-        let length = as_usize(take()?)?;
-        (0..length)
-            .map(|_| Ok((decode_bytes(take)?, as_u64(take()?)?)))
-            .collect()
-    }
-    fn decode_buckets(
-        take: &mut impl FnMut() -> Result<i128, Error>,
-    ) -> Result<Vec<Bucket>, Error> {
-        let length = as_usize(take()?)?;
-        (0..length)
-            .map(|_| {
-                Ok(Bucket {
-                    count: as_i64(take()?)?,
-                    repeats: as_i64(take()?)?,
-                    lower: decode_bytes(take)?,
-                    upper: decode_bytes(take)?,
-                    ndv: as_i64(take()?)?,
-                })
-            })
-            .collect()
-    }
-    let mut stats = TableStats {
-        physical_id: as_i64(take()?)?,
-        pseudo: take()? != 0,
-        initialized: take()? != 0,
-        version: as_u64(take()?)?,
-        modify_count: as_i64(take()?)?,
-        realtime_count: as_i64(take()?)?,
-        last_analyze_version: as_u64(take()?)?,
-        last_stats_hist_version: as_u64(take()?)?,
-        stats_version: as_i64(take()?)?,
-        pre_scalar_ready: take()? != 0,
-        ..TableStats::default()
-    };
-    let column_count = as_usize(take()?)?;
-    for _ in 0..column_count {
-        let id = as_i64(take()?)?;
-        let column = ColumnStats {
-            analyzed_or_synthesized: take()? != 0,
-            stats_version: as_i64(take()?)?,
-            ndv: as_i64(take()?)?,
-            null_count: as_i64(take()?)?,
-            total_column_size: as_i64(take()?)?,
-            version: as_u64(take()?)?,
-            loaded_or_evicted: take()? != 0,
-            field_type: u8::try_from(take()?)
-                .map_err(|_| Error("historical field type overflow".to_owned()))?,
-            correlation: f64::from_bits(as_u64(take()?)?),
-            average_size: f64::from_bits(as_u64(take()?)?),
-            top_n: decode_topn(&mut take)?,
-            buckets: decode_buckets(&mut take)?,
-            fm_sketch: Vec::new(),
-        };
-        stats.columns.insert(id, column);
-    }
-    let index_count = as_usize(take()?)?;
-    for _ in 0..index_count {
-        let id = as_i64(take()?)?;
-        let index = IndexStats {
-            analyzed: take()? != 0,
-            stats_version: as_i64(take()?)?,
-            version: as_u64(take()?)?,
-            ndv: as_i64(take()?)?,
-            null_count: as_i64(take()?)?,
-            total_column_size: as_i64(take()?)?,
-            correlation: f64::from_bits(as_u64(take()?)?),
-            cms_loaded: take()? != 0,
-            fully_loaded: take()? != 0,
-            top_n: decode_topn(&mut take)?,
-            buckets: decode_buckets(&mut take)?,
-            fm_sketch: Vec::new(),
-        };
-        stats.indexes.insert(id, index);
-    }
-    if position != numbers.len() {
-        return Err(Error(
-            "historical statistics JSON has trailing numeric data".to_owned(),
-        ));
-    }
-    let canonical = encode_legacy_historical_json_blocks(&stats, &source)?.concat();
-    if canonical != encoded.as_bytes() {
-        return Err(Error(
-            "historical statistics JSON is not in canonical structure".to_owned(),
-        ));
-    }
-    Ok((source, stats))
-}
-
-/// 校验历史统计来源字符串可安全落库（非空且无可打印控制字符）。
-fn validate_historical_source(source: &str) -> Result<(), Error> {
-    if source.is_empty() || source.bytes().any(|byte| byte == b'\0' || byte < b' ') {
-        return Err(Error(
-            "historical statistics source is not storage-safe".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// 运行时 `Bucket` 转为 storage 层表示（`repeats`→`repeat`）。
-fn storage_bucket(bucket: &Bucket) -> astersql_statistics_handle_storage::Bucket {
-    astersql_statistics_handle_storage::Bucket {
-        count: bucket.count,
-        repeat: bucket.repeats,
-        lower: bucket.lower.clone(),
-        upper: bucket.upper.clone(),
-        ndv: bucket.ndv,
-    }
-}
-
-/// storage 层桶转回运行时 `Bucket`。
-fn runtime_bucket(bucket: &astersql_statistics_handle_storage::Bucket) -> Bucket {
-    Bucket {
-        count: bucket.count,
-        repeats: bucket.repeat,
-        lower: bucket.lower.clone(),
-        upper: bucket.upper.clone(),
-        ndv: bucket.ndv,
-    }
-}
-
-/// 经 storage `JsonTable` 路径编码历史统计，并切分为可持久化的 gzip blocks。
-fn encode_historical_json_blocks(stats: &TableStats, source: &str) -> Result<Vec<Vec<u8>>, Error> {
-    validate_historical_source(source)?;
-    let mut table = astersql_statistics_handle_storage::JsonTable {
-        database_name: source.to_owned(),
-        table_name: format!(
-            "{}:{}:{}:{}:{}",
-            u8::from(stats.pseudo),
-            u8::from(stats.initialized),
-            stats.last_analyze_version,
-            stats.last_stats_hist_version,
-            u8::from(stats.pre_scalar_ready)
-        ),
-        stats: astersql_statistics_handle_storage::TableStats {
-            physical_id: stats.physical_id,
-            count: stats.realtime_count,
-            modify_count: stats.modify_count,
-            version: stats.version,
-            stats_version: stats.stats_version,
-            ..Default::default()
-        },
-        predicate_columns: Vec::new(),
-        is_historical_stats: true,
-    };
-    // 列/索引元数据编码进 name，便于解码时还原标志位与类型。
-    for (id, column) in &stats.columns {
-        let name = format!(
-            "c:{id}:{}:{}:{}:{}",
-            u8::from(column.analyzed_or_synthesized),
-            u8::from(column.loaded_or_evicted),
-            column.field_type,
-            column.average_size.to_bits()
-        );
-        table.stats.columns.insert(
-            name.clone(),
-            astersql_statistics_handle_storage::ColumnStats {
-                name,
-                histogram: astersql_statistics_handle_storage::Histogram {
-                    id: *id,
-                    ndv: column.ndv,
-                    null_count: column.null_count,
-                    last_update_version: column.version,
-                    total_column_size: column.total_column_size,
-                    correlation: column.correlation,
-                    buckets: column.buckets.iter().map(storage_bucket).collect(),
-                },
-                top_n: column
-                    .top_n
-                    .iter()
-                    .map(
-                        |(encoded, count)| astersql_statistics_handle_storage::TopNItem {
-                            encoded: encoded.clone(),
-                            count: *count,
-                        },
-                    )
-                    .collect(),
-                stats_version: column.stats_version,
-                fm_sketch: (!column.fm_sketch.is_empty()).then(|| column.fm_sketch.clone()),
-                ..Default::default()
-            },
-        );
-    }
-    for (id, index) in &stats.indexes {
-        let name = format!(
-            "i:{id}:{}:{}:{}",
-            u8::from(index.analyzed),
-            u8::from(index.cms_loaded),
-            u8::from(index.fully_loaded)
-        );
-        table.stats.indices.insert(
-            name.clone(),
-            astersql_statistics_handle_storage::ColumnStats {
-                name,
-                histogram: astersql_statistics_handle_storage::Histogram {
-                    id: *id,
-                    ndv: index.ndv,
-                    null_count: index.null_count,
-                    last_update_version: index.version,
-                    total_column_size: index.total_column_size,
-                    correlation: index.correlation,
-                    buckets: index.buckets.iter().map(storage_bucket).collect(),
-                    ..Default::default()
-                },
-                cmsketch: index.cms_loaded.then(|| vec![1]),
-                top_n: index
-                    .top_n
-                    .iter()
-                    .map(
-                        |(encoded, count)| astersql_statistics_handle_storage::TopNItem {
-                            encoded: encoded.clone(),
-                            count: *count,
-                        },
-                    )
-                    .collect(),
-                stats_version: index.stats_version,
-                fm_sketch: (!index.fm_sketch.is_empty()).then(|| index.fm_sketch.clone()),
-                ..Default::default()
-            },
-        );
-    }
-    astersql_statistics_handle_storage::json_table_to_blocks(
-        &table,
-        astersql_statistics_handle_history::MAX_COLUMN_SIZE,
-    )
-    .map_err(|error| Error(error.to_string()))
-}
-
-/// 解析历史元数据中的 `0`/`1` 布尔标志。
-fn parse_storage_flag(value: &str) -> Result<bool, Error> {
-    match value {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => Err(Error(format!("invalid historical boolean {value}"))),
-    }
-}
-
-/// 校验历史统计 gzip member 头、块长度与结尾校验字段布局。
-fn validate_historical_gzip_member(data: &[u8]) -> Result<(), Error> {
-    if data.len() < 18 || data[..10] != [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255] {
-        return Err(Error("invalid historical gzip header".to_owned()));
-    }
-    let mut at = 10usize;
-    loop {
-        let header = *data
-            .get(at)
-            .ok_or_else(|| Error("truncated historical gzip block".to_owned()))?;
-        at += 1;
-        if header & 0x06 != 0 {
-            return Err(Error("unsupported historical gzip block".to_owned()));
-        }
-        let len = u16::from_le_bytes(
-            data.get(at..at + 2)
-                .ok_or_else(|| Error("truncated historical gzip length".to_owned()))?
-                .try_into()
-                .unwrap(),
-        );
-        let nlen = u16::from_le_bytes(
-            data.get(at + 2..at + 4)
-                .ok_or_else(|| Error("truncated historical gzip length".to_owned()))?
-                .try_into()
-                .unwrap(),
-        );
-        if len != !nlen {
-            return Err(Error("invalid historical gzip length".to_owned()));
-        }
-        at = at
-            .checked_add(4 + usize::from(len))
-            .ok_or_else(|| Error("oversized historical gzip block".to_owned()))?;
-        if at > data.len() {
-            return Err(Error("truncated historical gzip payload".to_owned()));
-        }
-        if header & 1 != 0 {
-            break;
-        }
-    }
-    if at.checked_add(8) != Some(data.len()) {
-        return Err(Error(
-            "historical gzip member has trailing or missing bytes".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// 解码 gzip 历史 JSON blocks 为来源名与 `TableStats`（Go 风格导出名）。
-pub fn DecodeHistoricalJsonBlocks(blocks: &[Vec<u8>]) -> Result<(String, TableStats), Error> {
-    let encoded = blocks.concat();
-    validate_historical_gzip_member(&encoded)?;
-    let table = astersql_statistics_handle_storage::blocks_to_json_table(blocks)
-        .map_err(|error| Error(error.to_string()))?;
-    validate_historical_source(&table.database_name)?;
-    if !table.is_historical_stats || !table.predicate_columns.is_empty() {
-        return Err(Error(
-            "historical JSONTable contains invalid auxiliary fields".to_owned(),
-        ));
-    }
-    let metadata = table.table_name.split(':').collect::<Vec<_>>();
-    if metadata.len() != 5 {
-        return Err(Error(
-            "historical JSONTable has invalid table metadata".to_owned(),
-        ));
-    }
-    let mut stats = TableStats {
-        physical_id: table.stats.physical_id,
-        pseudo: parse_storage_flag(metadata[0])?,
-        initialized: parse_storage_flag(metadata[1])?,
-        version: table.stats.version,
-        modify_count: table.stats.modify_count,
-        realtime_count: table.stats.count,
-        last_analyze_version: metadata[2]
-            .parse()
-            .map_err(|error| Error(format!("invalid last analyze version: {error}")))?,
-        last_stats_hist_version: metadata[3]
-            .parse()
-            .map_err(|error| Error(format!("invalid histogram version: {error}")))?,
-        stats_version: table.stats.stats_version,
-        pre_scalar_ready: parse_storage_flag(metadata[4])?,
-        // Historical JSON does not store analyze_count separately; after ANALYZE
-        // it matches realtime_count on the live profile.
-        analyze_count: table.stats.count,
-        ..Default::default()
-    };
-    for (key, item) in table.stats.columns {
-        if item.name != key {
-            return Err(Error("historical column key/name mismatch".to_owned()));
-        }
-        let metadata = key.split(':').collect::<Vec<_>>();
-        if metadata.len() != 6 || metadata[0] != "c" {
-            return Err(Error("historical column metadata is invalid".to_owned()));
-        }
-        let id = metadata[1]
-            .parse::<i64>()
-            .map_err(|error| Error(format!("invalid historical column ID: {error}")))?;
-        if id != item.histogram.id || stats.columns.contains_key(&id) {
-            return Err(Error("historical column ID mismatch".to_owned()));
-        }
-        stats.columns.insert(
-            id,
-            ColumnStats {
-                analyzed_or_synthesized: parse_storage_flag(metadata[2])?,
-                stats_version: item.stats_version,
-                ndv: item.histogram.ndv,
-                null_count: item.histogram.null_count,
-                total_column_size: item.histogram.total_column_size,
-                version: item.histogram.last_update_version,
-                loaded_or_evicted: parse_storage_flag(metadata[3])?,
-                field_type: metadata[4]
-                    .parse()
-                    .map_err(|error| Error(format!("invalid historical field type: {error}")))?,
-                correlation: item.histogram.correlation,
-                average_size: f64::from_bits(
-                    metadata[5].parse().map_err(|error| {
-                        Error(format!("invalid historical average size: {error}"))
-                    })?,
-                ),
-                top_n: item
-                    .top_n
-                    .into_iter()
-                    .map(|item| (item.encoded, item.count))
-                    .collect(),
-                buckets: item.histogram.buckets.iter().map(runtime_bucket).collect(),
-                fm_sketch: item.fm_sketch.unwrap_or_default(),
-            },
-        );
-    }
-    for (key, item) in table.stats.indices {
-        if item.name != key {
-            return Err(Error("historical index key/name mismatch".to_owned()));
-        }
-        let metadata = key.split(':').collect::<Vec<_>>();
-        if metadata.len() != 5 || metadata[0] != "i" {
-            return Err(Error("historical index metadata is invalid".to_owned()));
-        }
-        let id = metadata[1]
-            .parse::<i64>()
-            .map_err(|error| Error(format!("invalid historical index ID: {error}")))?;
-        if id != item.histogram.id || stats.indexes.contains_key(&id) {
-            return Err(Error("historical index ID mismatch".to_owned()));
-        }
-        stats.indexes.insert(
-            id,
-            IndexStats {
-                analyzed: parse_storage_flag(metadata[2])?,
-                stats_version: item.stats_version,
-                version: item.histogram.last_update_version,
-                ndv: item.histogram.ndv,
-                null_count: item.histogram.null_count,
-                total_column_size: item.histogram.total_column_size,
-                correlation: item.histogram.correlation,
-                cms_loaded: parse_storage_flag(metadata[3])?,
-                top_n: item
-                    .top_n
-                    .into_iter()
-                    .map(|item| (item.encoded, item.count))
-                    .collect(),
-                buckets: item.histogram.buckets.iter().map(runtime_bucket).collect(),
-                fully_loaded: parse_storage_flag(metadata[4])?,
-                fm_sketch: item.fm_sketch.unwrap_or_default(),
-            },
-        );
-    }
-    Ok((table.database_name, stats))
 }
 
 impl<B: HandleBackend> Handle<B> {
@@ -999,44 +403,8 @@ impl<B: HandleBackend> Handle<B> {
             next_stats_version: 0,
             column_usage: HashMap::new(),
             analyze_jobs: Vec::new(),
-            historical_snapshots: HashMap::new(),
-            historical_enabled: in_test,
-            historical_meta_failpoints: Arc::new(HistoricalMetaFailpoints::default()),
             lease: Duration::ZERO,
         })
-    }
-
-    /// 测试专用：下一次记录历史统计元数据时触发 panic。
-    pub fn EnablePanicWhenRecordingHistoricalStatsMetaForTest(&self) -> HistoricalMetaPanicGuard {
-        let id = self
-            .historical_meta_failpoints
-            .next_id
-            .fetch_add(1, Ordering::Relaxed);
-        self.historical_meta_failpoints
-            .active
-            .lock()
-            .expect("historical statistics failpoint lock poisoned")
-            .insert(id);
-        HistoricalMetaPanicGuard {
-            failpoints: Arc::clone(&self.historical_meta_failpoints),
-            id,
-        }
-    }
-
-    /// 若存在活动 failpoint，则 panic 并消费一次。
-    fn fail_if_recording_historical_stats_meta(&self) {
-        let should_panic = {
-            let mut active = self
-                .historical_meta_failpoints
-                .active
-                .lock()
-                .expect("historical statistics failpoint lock poisoned");
-            let id = active.iter().next().copied();
-            id.is_some_and(|id| active.remove(&id))
-        };
-        if should_panic {
-            panic!("record historical statistics meta");
-        }
     }
 
     /// 只读访问统计缓存。
@@ -1105,51 +473,19 @@ impl<B: HandleBackend> Handle<B> {
         stats.last_stats_hist_version = last_histogram_version;
     }
 
-    /// 列出某表内存历史快照的元信息。
-    pub fn historical_stats(&self, table_id: i64) -> Vec<HistoricalStatsMeta> {
-        self.historical_snapshots
-            .get(&table_id)
-            .into_iter()
-            .flatten()
-            .map(|entry| HistoricalStatsMeta {
-                table_id,
-                version: entry.stats.version,
-                modify_count: entry.stats.modify_count,
-                row_count: entry.stats.realtime_count,
-                source: entry.source.clone(),
-            })
-            .collect()
-    }
-
     /// 分配下一个单调递增的统计版本号。
     pub fn allocate_stats_version(&mut self) -> u64 {
         self.next_stats_version = self.next_stats_version.saturating_add(1);
         self.next_stats_version
     }
 
-    /// 发布 ANALYZE 结果到缓存（默认来源标记为 `analyze`）。
+    /// 发布 ANALYZE 结果到缓存。
     pub fn publish_runtime_stats(
         &mut self,
         version: u64,
         profiles: Vec<TableStats>,
         jobs: Vec<RuntimeAnalyzeJob>,
     ) -> Result<(), Error> {
-        self.publish_runtime_stats_with_source(version, profiles, jobs, "analyze")
-    }
-
-    /// 校验批内表/作业一致性后，原子提交统计配置文件与可选历史快照。
-    pub fn publish_runtime_stats_with_source(
-        &mut self,
-        version: u64,
-        profiles: Vec<TableStats>,
-        jobs: Vec<RuntimeAnalyzeJob>,
-        source: &str,
-    ) -> Result<(), Error> {
-        if source.is_empty() {
-            return Err(Error(
-                "historical statistics source must not be empty".to_owned(),
-            ));
-        }
         // 同一批内物理表 ID 不得重复，且必须已在缓存中注册。
         let mut physical_ids = HashSet::new();
         for profile in &profiles {
@@ -1197,11 +533,6 @@ impl<B: HandleBackend> Handle<B> {
         }
         // 先在副本上组装，成功后再替换，保证提交原子性。
         let mut next_cache = self.cache.clone();
-        let mut next_history = self.historical_snapshots.clone();
-        if self.historical_enabled {
-            self.fail_if_recording_historical_stats_meta();
-            encode_historical_json_blocks(&TableStats::default(), source)?;
-        }
         for mut profile in profiles {
             profile.version = version;
             profile.last_analyze_version = version;
@@ -1210,38 +541,19 @@ impl<B: HandleBackend> Handle<B> {
             // ANALYZE 成功后以当前行数作为后续自动分析比例的分母。
             profile.analyze_count = profile.realtime_count;
             profile.pseudo = false;
-            let physical_id = profile.physical_id;
-            if self.historical_enabled {
-                next_history
-                    .entry(physical_id)
-                    .or_default()
-                    .push(HistoricalTableStats {
-                        stats: profile.clone(),
-                        source: source.to_owned(),
-                        json_blocks: None,
-                        created_at: SystemTime::now(),
-                    });
-            }
             next_cache.put(profile);
         }
         self.cache = next_cache;
-        self.historical_snapshots = next_history;
         self.next_stats_version = self.next_stats_version.max(version);
         self.record_analyze_jobs(jobs);
         Ok(())
     }
 
-    /// 批量应用行增量/修改计数并推进版本，可选写入历史快照。
+    /// 批量应用行增量/修改计数并推进版本。
     pub fn flush_runtime_stats_deltas(
         &mut self,
         deltas: &[(i64, (i64, i64))],
-        source: &str,
     ) -> Result<u64, Error> {
-        if source.is_empty() {
-            return Err(Error(
-                "historical statistics source must not be empty".to_owned(),
-            ));
-        }
         for (physical_id, (_, modified_rows)) in deltas {
             if *modified_rows < 0 {
                 return Err(Error("modified row count must not be negative".to_owned()));
@@ -1252,11 +564,6 @@ impl<B: HandleBackend> Handle<B> {
         }
         let version = self.next_stats_version.saturating_add(1);
         let mut next_cache = self.cache.clone();
-        let mut next_history = self.historical_snapshots.clone();
-        if self.historical_enabled {
-            self.fail_if_recording_historical_stats_meta();
-            encode_historical_json_blocks(&TableStats::default(), source)?;
-        }
         for (physical_id, (row_delta, modified_rows)) in deltas {
             let stats = next_cache
                 .tables
@@ -1265,20 +572,8 @@ impl<B: HandleBackend> Handle<B> {
             stats.realtime_count = stats.realtime_count.saturating_add(*row_delta).max(0);
             stats.modify_count = stats.modify_count.saturating_add(*modified_rows);
             stats.version = version;
-            if self.historical_enabled {
-                next_history
-                    .entry(*physical_id)
-                    .or_default()
-                    .push(HistoricalTableStats {
-                        stats: stats.clone(),
-                        source: source.to_owned(),
-                        json_blocks: None,
-                        created_at: SystemTime::now(),
-                    });
-            }
         }
         self.cache = next_cache;
-        self.historical_snapshots = next_history;
         self.next_stats_version = version;
         Ok(version)
     }
@@ -1312,102 +607,6 @@ impl<B: HandleBackend> Handle<B> {
         stats.version = version;
         self.next_stats_version = version;
         Ok(version)
-    }
-
-    /// 开关内存历史统计快照记录。
-    pub fn set_historical_enabled(&mut self, enabled: bool) {
-        self.historical_enabled = enabled;
-    }
-
-    /// 是否启用历史统计快照。
-    pub fn historical_enabled(&self) -> bool {
-        self.historical_enabled
-    }
-
-    /// 回收超过保留期的历史快照，返回删除条数。
-    pub fn gc_historical_stats_older_than(&mut self, retention: Duration) -> usize {
-        let now = SystemTime::now();
-        let before = self
-            .historical_snapshots
-            .values()
-            .map(Vec::len)
-            .sum::<usize>();
-        self.historical_snapshots.retain(|_, snapshots| {
-            snapshots.retain(|snapshot| {
-                now.duration_since(snapshot.created_at).unwrap_or_default() <= retention
-            });
-            !snapshots.is_empty()
-        });
-        before
-            - self
-                .historical_snapshots
-                .values()
-                .map(Vec::len)
-                .sum::<usize>()
-    }
-
-    /// 按版本查找历史快照；若无匹配则回退为当前缓存表的非历史视图。
-    pub fn historical_snapshot(
-        &self,
-        table_id: i64,
-        version: u64,
-    ) -> Option<RuntimeHistoricalSnapshot> {
-        if let Some(snapshot) = self
-            .historical_snapshots
-            .get(&table_id)
-            .and_then(|snapshots| {
-                snapshots
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.stats.version <= version)
-            })
-        {
-            return Some(RuntimeHistoricalSnapshot {
-                table_id,
-                version: snapshot.stats.version,
-                row_count: snapshot.stats.realtime_count,
-                modify_count: snapshot.stats.modify_count,
-                is_historical: true,
-            });
-        }
-        let table = self.cache.get(table_id)?;
-        Some(RuntimeHistoricalSnapshot {
-            table_id,
-            version: table.version,
-            row_count: table.realtime_count,
-            modify_count: table.modify_count,
-            is_historical: false,
-        })
-    }
-
-    /// 取已编码的历史 JSON blocks（若该快照尚未 dump 则为 `None`）。
-    pub fn historical_json_blocks(&self, table_id: i64, version: u64) -> Option<Vec<Vec<u8>>> {
-        self.historical_snapshots
-            .get(&table_id)?
-            .iter()
-            .rev()
-            .find(|entry| entry.stats.version <= version)
-            .and_then(|entry| entry.json_blocks.clone())
-    }
-
-    /// 按需将匹配版本的历史快照编码为 JSON blocks。
-    pub fn dump_historical_stats(&mut self, table_id: i64, version: u64) -> Result<bool, Error> {
-        let Some(entry) = self
-            .historical_snapshots
-            .get_mut(&table_id)
-            .and_then(|snapshots| {
-                snapshots
-                    .iter_mut()
-                    .rev()
-                    .find(|entry| entry.stats.version <= version)
-            })
-        else {
-            return Ok(false);
-        };
-        if entry.json_blocks.is_none() {
-            entry.json_blocks = Some(encode_historical_json_blocks(&entry.stats, &entry.source)?);
-        }
-        Ok(true)
     }
 
     /// 记录列统计使用情况（供谓词列/自动分析决策）。
@@ -1450,26 +649,15 @@ impl<B: HandleBackend> Handle<B> {
         }
     }
 
-    /// 从缓存与列使用中移除物理表；历史快照留给 GC 路径处理。
+    /// 从缓存与列使用中移除物理表。
     pub fn remove_tables(&mut self, physical_ids: &[i64]) {
         for physical_id in physical_ids {
             self.cache.tables.remove(physical_id);
             self.column_usage
                 .retain(|(table_id, _), _| table_id != physical_id);
-            // Keep historical_snapshots until GCStats / gc_dropped_stats runs.
-            // Dropping a table must not erase mysql.stats_*_history rows early.
         }
     }
 
-    /// 显式删除指定物理表的历史快照。
-    pub fn remove_historical_snapshots(&mut self, physical_ids: &[i64]) {
-        for physical_id in physical_ids {
-            self.historical_snapshots.remove(physical_id);
-        }
-    }
-
-    /// Reconciles cache membership with committed metadata without wiping
-    /// historical snapshots or unrelated runtime state for retained tables.
     /// 按提交后的元数据集合对齐缓存：淘汰多余表并合并保留表的列/索引集合。
     pub fn reconcile_cache_profiles(&mut self, profiles: Vec<TableStats>) {
         let retained = profiles

@@ -19,10 +19,9 @@
 // 后续真正接线时应替换为仓库内明确的 Rust 类型，而不是在本批测试这里推测依赖。
 // Plan Replayer HTTP API 测试（机械迁移占位）。
 //
-// 覆盖 dump/load、capture、历史统计以及相关 issue 回归；
+// 覆盖 dump/load、capture 以及相关 issue 回归；
 // 当前以中文注释保留 Go 测试语义，不真正拉起服务或连库。
 
-/// Copyright 2026 AsterSQL.
 pub struct GoValue;
 
 static PLAN_REPLAYER_E2E_SERIAL: std::sync::OnceLock<std::sync::Mutex<()>> =
@@ -956,163 +955,18 @@ pub fn get_info_from_plan_replayer_zip() {
 }
 
 #[test]
-// TestDumpPlanReplayerAPIWithHistoryStats 对应 Go 函数 `func TestDumpPlanReplayerAPIWithHistoryStats(t *testing.T) {`。
-// 这是 HTTP/SQL 测试：保留 setup、请求、断言和清理顺序，但不会启动服务器或连接数据库。
-/// TestDumpPlanReplayerAPIWithHistoryStats 对应 Go 函数 `func TestDumpPlanReplayerAPIWithHistoryStats(t *testing.T) {`。
-pub fn test_dump_plan_replayer_api_with_history_stats() {
-    assert_numeric_historical_timestamp_is_recorded();
-    // Go 原始签名: func TestDumpPlanReplayerAPIWithHistoryStats(t *testing.T) {
-    // 错误处理: require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/domain/sendHistoricalStats", "return(true)"))
-    // 资源收尾: defer func() {
-    // 错误处理: require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/domain/sendHistoricalStats"))
-    // 迁移语句: }()
-    // 外部依赖/testkit: store := testkit.CreateMockStore(t)
-    // 状态准备: dom, err := session.GetDomain(store)
-    // 错误处理: require.NoError(t, err)
-    // 状态准备: server, client := prepareServerAndClientForTest(t, store, dom)
-    // 资源收尾: defer server.Close()
-    // 状态准备: statsHandle := dom.StatsHandle()
-    // 状态准备: hsWorker := dom.GetHistoricalStatsWorker()
-
-    // 保留 Go 注释: // 1. prepare test data
-
-    // 保留 Go 注释: // time1, ts1: before everything starts
-    // 外部依赖/testkit: tk := testkit.NewTestKit(t, store)
-    // 状态准备: tk.MustExec("set global tidb_enable_historical_stats = 1")
-    // 资源收尾: defer tk.MustExec("set global tidb_enable_historical_stats = 0")
-    // 时间相关: time1 := time.Now()
-    // 状态准备: ts1 := oracle.GoTimeToTS(time1)
-
-    // 迁移语句: tk.MustExec("use test")
-    // 迁移语句: tk.MustExec("create table t(a int, b int, c int, index ia(a))")
-    // 状态准备: is := dom.InfoSchema()
-    // 上下文: tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
-    // 错误处理: require.NoError(t, err)
-    // 状态准备: tblInfo := tbl.Meta()
-
-    // 保留 Go 注释: // 1-1. first insert and first analyze, trigger first dump history stats
-    // 迁移语句: tk.MustExec("insert into t value(1,1,1), (2,2,2), (3,3,3)")
-    // 迁移语句: tk.MustExec("analyze table t with 1 samplerate")
-    // 状态准备: tblID := hsWorker.GetOneHistoricalStatsTable()
-    // 状态准备: err = hsWorker.DumpHistoricalStats(tblID, statsHandle)
-    // 错误处理: require.NoError(t, err)
-
-    // 保留 Go 注释: // time2, stats1: after first analyze
-    // 时间相关: time2 := time.Now()
-    // 状态准备: ts2 := oracle.GoTimeToTS(time2)
-    // 状态准备: stats1, err := statsHandle.DumpStatsToJSON("test", tblInfo, nil, true)
-    // 错误处理: require.NoError(t, err)
-    // 迁移语句: stats1.Sort()
-
-    // 保留 Go 注释: // 1-2. second insert and second analyze, trigger second dump history stats
-    // 迁移语句: tk.MustExec("insert into t value(4,4,4), (5,5,5), (6,6,6)")
-    // 迁移语句: tk.MustExec("analyze table t with 1 samplerate")
-    // 状态准备: tblID = hsWorker.GetOneHistoricalStatsTable()
-    // 状态准备: err = hsWorker.DumpHistoricalStats(tblID, statsHandle)
-    // 错误处理: require.NoError(t, err)
-
-    // 保留 Go 注释: // time3, stats2: after second analyze
-    // 时间相关: time3 := time.Now()
-    // 状态准备: ts3 := oracle.GoTimeToTS(time3)
-    // 状态准备: stats2, err := statsHandle.DumpStatsToJSON("test", tblInfo, nil, true)
-    // 错误处理: require.NoError(t, err)
-    // 迁移语句: stats2.Sort()
-
-    // 保留 Go 注释: // 2. get the plan replayer and assert
-
-    // 状态准备: template := "plan replayer dump with stats as of timestamp '%s' explain %s"
-    // 状态准备: query := "select * from t where a > 1"
-
-    // 保留 Go 注释: // 2-1. specify time1 to get the plan replayer
-    // 状态准备: filename1 := requirePlanReplayerFileTokenFromResult(t, tk.MustQuery(
-    // 格式化参数: fmt.Sprintf(template, strconv.FormatUint(ts1, 10), query),
-    // 迁移语句: ).Rows())
-    // 状态准备: zip1 := fetchZipFromPlanReplayerAPI(t, client, filename1)
-    // 状态准备: jsonTbls1, metas1, errMsg1 := getInfoFromPlanReplayerZip(t, zip1)
-
-    // 保留 Go 注释: // the TS is recorded in the plan replayer, and it's the same as the TS we calculated above
-    // 断言: require.Len(t, metas1, 1)
-    // 断言: require.Contains(t, metas1[0], "historicalStatsTS")
-    // 参数解析: tsInReplayerMeta1, err := strconv.ParseUint(metas1[0]["historicalStatsTS"], 10, 64)
-    // 错误处理: require.NoError(t, err)
-    // 断言: require.Equal(t, ts1, tsInReplayerMeta1)
-
-    // 保留 Go 注释: // the result is the same as stats2, and IsHistoricalStats is false.
-    // 断言: require.Len(t, jsonTbls1, 1)
-    // 断言: require.False(t, jsonTbls1[0].IsHistoricalStats)
-    // 迁移语句: jsonTbls1[0].Sort()
-    // 断言: require.Equal(t, jsonTbls1[0], stats2)
-
-    // 保留 Go 注释: // because we failed to get historical stats, there's an error message.
-    // 断言: require.Equal(t, []string{"Historical stats for test.t are unavailable, fallback to latest stats", ""}, errMsg1)
-
-    // 保留 Go 注释: // 2-2. specify time2 to get the plan replayer
-    // 状态准备: filename2 := requirePlanReplayerFileTokenFromResult(t, tk.MustQuery(
-    // 格式化参数: fmt.Sprintf(template, time2.Format("2006-01-02 15:04:05.000000"), query),
-    // 迁移语句: ).Rows())
-    // 状态准备: zip2 := fetchZipFromPlanReplayerAPI(t, client, filename2)
-    // 状态准备: jsonTbls2, metas2, errMsg2 := getInfoFromPlanReplayerZip(t, zip2)
-
-    // 保留 Go 注释: // the TS is recorded in the plan replayer, and it's the same as the TS we calculated above
-    // 断言: require.Len(t, metas2, 1)
-    // 断言: require.Contains(t, metas2[0], "historicalStatsTS")
-    // 参数解析: tsInReplayerMeta2, err := strconv.ParseUint(metas2[0]["historicalStatsTS"], 10, 64)
-    // 错误处理: require.NoError(t, err)
-    // 断言: require.Equal(t, ts2, tsInReplayerMeta2)
-
-    // 保留 Go 注释: // the result is the same as stats1, and IsHistoricalStats is true.
-    // 断言: require.Len(t, jsonTbls2, 1)
-    // 断言: require.True(t, jsonTbls2[0].IsHistoricalStats)
-    // 状态准备: jsonTbls2[0].IsHistoricalStats = false
-    // 迁移语句: jsonTbls2[0].Sort()
-    // 断言: require.Equal(t, jsonTbls2[0], stats1)
-
-    // 保留 Go 注释: // succeeded to get historical stats, there should be no error message.
-    // 迁移语句: require.Empty(t, errMsg2)
-
-    // 保留 Go 注释: // 2-3. specify time3 to get the plan replayer
-    // 状态准备: filename3 := requirePlanReplayerFileTokenFromResult(t, tk.MustQuery(
-    // 格式化参数: fmt.Sprintf(template, time3.Format("2006-01-02T15:04:05.000000Z07:00"), query),
-    // 迁移语句: ).Rows())
-    // 状态准备: zip3 := fetchZipFromPlanReplayerAPI(t, client, filename3)
-    // 状态准备: jsonTbls3, metas3, errMsg3 := getInfoFromPlanReplayerZip(t, zip3)
-
-    // 保留 Go 注释: // the TS is recorded in the plan replayer, and it's the same as the TS we calculated above
-    // 断言: require.Len(t, metas3, 1)
-    // 断言: require.Contains(t, metas3[0], "historicalStatsTS")
-    // 参数解析: tsInReplayerMeta3, err := strconv.ParseUint(metas3[0]["historicalStatsTS"], 10, 64)
-    // 错误处理: require.NoError(t, err)
-    // 断言: require.Equal(t, ts3, tsInReplayerMeta3)
-
-    // 保留 Go 注释: // the result is the same as stats2, and IsHistoricalStats is true.
-    // 断言: require.Len(t, jsonTbls3, 1)
-    // 断言: require.True(t, jsonTbls3[0].IsHistoricalStats)
-    // 状态准备: jsonTbls3[0].IsHistoricalStats = false
-    // 迁移语句: jsonTbls3[0].Sort()
-    // 断言: require.Equal(t, jsonTbls3[0], stats2)
-
-    // 保留 Go 注释: // succeeded to get historical stats, there should be no error message.
-    // 迁移语句: require.Empty(t, errMsg3)
-
-    // 保留 Go 注释: // 3. remove the plan replayer files generated during the test
-    // 状态准备: gcHandler := dom.GetDumpFileGCChecker()
-    // 上下文: gcHandler.GCDumpFiles(context.Background(), 0, 0)
-}
-
-#[test]
 /// plan replayer file names preserve capture modes。
 fn plan_replayer_file_names_preserve_capture_modes() {
     use astersql_util_replayer::{GeneratePlanReplayerFileName, GetPlanReplayerDirName};
 
-    let normal = GeneratePlanReplayerFileName(false, false, false).expect("normal replay name");
-    let capture =
-        GeneratePlanReplayerFileName(true, false, false).expect("normal capture replay name");
-    let historical =
-        GeneratePlanReplayerFileName(true, false, true).expect("historical capture replay name");
+    let normal = GeneratePlanReplayerFileName(false, false).expect("normal replay name");
+    let capture = GeneratePlanReplayerFileName(true, false).expect("normal capture replay name");
+    let continuous =
+        GeneratePlanReplayerFileName(true, true).expect("continuous capture replay name");
 
     assert!(normal.starts_with("replayer_") && normal.ends_with(".zip"));
     assert!(capture.starts_with("capture_normal_replayer_") && capture.ends_with(".zip"));
-    assert!(historical.starts_with("capture_replayer_") && historical.ends_with(".zip"));
+    assert!(continuous.starts_with("capture_normal_replayer_") && continuous.ends_with(".zip"));
     assert_eq!(GetPlanReplayerDirName(), "replayer");
 }
 
@@ -1126,6 +980,7 @@ struct HandlerRuntime {
     status: Option<u16>,
     body: Vec<u8>,
     fail_body: bool,
+    logs: Vec<String>,
     errors: Vec<String>,
 }
 
@@ -1165,39 +1020,6 @@ impl crate::plan_replayer::PlanReplayerRuntime for HandlerRuntime {
             body: Vec::new(),
         })
     }
-    fn decode_zip(
-        &mut self,
-        _content: &[u8],
-    ) -> Result<crate::plan_replayer::Archive, Self::Error> {
-        Err("decode zip unexpectedly called".to_owned())
-    }
-    fn encode_zip(
-        &mut self,
-        _archive: &crate::plan_replayer::Archive,
-    ) -> Result<Vec<u8>, Self::Error> {
-        Err("encode zip unexpectedly called".to_owned())
-    }
-    fn resolve_table(
-        &mut self,
-        database: &str,
-        table: &str,
-    ) -> Result<crate::plan_replayer::TableMeta, Self::Error> {
-        Ok(crate::plan_replayer::TableMeta {
-            id: 7,
-            database: database.to_owned(),
-            table: table.to_owned(),
-        })
-    }
-    fn dump_historical_stats(
-        &mut self,
-        _table: &crate::plan_replayer::TableMeta,
-        _snapshot: u64,
-    ) -> Result<Vec<u8>, Self::Error> {
-        Ok(br#"{}"#.to_vec())
-    }
-    fn invalid_data(&mut self, message: &str) -> Self::Error {
-        message.to_owned()
-    }
     fn set_header(&mut self, _name: &str, _value: &str) {}
     fn write_status(&mut self, status: u16) {
         self.status = Some(status);
@@ -1212,33 +1034,16 @@ impl crate::plan_replayer::PlanReplayerRuntime for HandlerRuntime {
     fn write_error(&mut self, error: Self::Error) {
         self.errors.push(error);
     }
-    fn log(&mut self, _message: &str, _file: &str, _address: &str, _forwarded: bool) {}
+    fn log(&mut self, message: &str, _file: &str, _address: &str, _forwarded: bool) {
+        self.logs.push(message.to_owned());
+    }
     fn log_forward_error(&mut self, _address: &str, _error: &Self::Error) {}
 }
 
 #[test]
-fn plan_replayer_uses_go_archive_metadata_names_and_forward_url() {
-    use crate::plan_replayer::{
-        Archive, downloadFileHandler, handleDownloadFile, loadSQLMetaFile, loadSchemaMeta,
-    };
-    use std::collections::BTreeMap;
-
-    let mut archive = Archive {
-        entries: BTreeMap::new(),
-    };
-    archive.entries.insert(
-        "sql_meta.toml".to_owned(),
-        b"startTS = 123456\nisCapture = true\n".to_vec(),
-    );
-    archive.entries.insert(
-        "schema/schema_meta.txt".to_owned(),
-        b"demo;orders\n".to_vec(),
-    );
+fn plan_replayer_uses_go_forward_url() {
+    use crate::plan_replayer::{downloadFileHandler, handleDownloadFile};
     let mut runtime = HandlerRuntime::default();
-    assert_eq!(loadSQLMetaFile(&archive, &mut runtime).unwrap(), 123456);
-    let tables = loadSchemaMeta(&archive, &mut runtime).unwrap();
-    assert_eq!(tables[&7].info.database, "demo");
-    assert_eq!(tables[&7].info.table, "orders");
 
     let handler = downloadFileHandler {
         scheme: "https".to_owned(),
@@ -1282,21 +1087,6 @@ fn plan_replayer_propagates_final_body_write_errors() {
 }
 
 #[test]
-fn plan_replayer_rejects_sql_meta_without_start_ts() {
-    use crate::plan_replayer::{Archive, loadSQLMetaFile};
-    use std::collections::BTreeMap;
-
-    let archive = Archive {
-        entries: BTreeMap::from([("sql_meta.toml".to_owned(), b"isCapture = true\n".to_vec())]),
-    };
-    let mut runtime = HandlerRuntime::default();
-    assert_eq!(
-        loadSQLMetaFile(&archive, &mut runtime).unwrap_err(),
-        "missing startTS"
-    );
-}
-
-#[test]
 fn plan_replayer_formats_ipv6_forward_addresses_like_go() {
     use crate::plan_replayer::{downloadFileHandler, handleDownloadFile};
 
@@ -1324,7 +1114,7 @@ fn plan_replayer_formats_ipv6_forward_addresses_like_go() {
 }
 
 #[test]
-fn shared_download_handler_only_rewrites_plan_replayer_capture_files() {
+fn shared_download_handler_preserves_legacy_capture_bytes() {
     use crate::plan_replayer::{downloadFileHandler, handleDownloadFile};
 
     let handler = downloadFileHandler {
@@ -1343,6 +1133,16 @@ fn shared_download_handler_only_rewrites_plan_replayer_capture_files() {
     };
 
     handleDownloadFile(&handler, &mut runtime).unwrap();
+    assert_eq!(runtime.body, original);
+    let legacy = downloadFileHandler {
+        downloaded_filename: "plan_replayer".into(),
+        ..handler
+    };
+    let mut runtime = HandlerRuntime {
+        local_file: Some(original.clone()),
+        ..Default::default()
+    };
+    handleDownloadFile(&legacy, &mut runtime).unwrap();
     assert_eq!(runtime.body, original);
 }
 
@@ -1596,15 +1396,47 @@ fn assert_binding_is_exported_as_replayable_sql() {
     );
 }
 
-fn assert_numeric_historical_timestamp_is_recorded() {
+#[test]
+fn plan_replayer_warns_only_for_legacy_capture_downloads() {
+    let handler = crate::plan_replayer::NewPlanReplayerHandler("localhost".into(), 10080);
+    for (name, legacy) in [
+        ("capture_replayer_old.zip", true),
+        ("capture_normal_replayer_new.zip", false),
+        ("capture_replayer.zip", false),
+    ] {
+        let mut runtime = HandlerRuntime {
+            route_file_name: Some(name.into()),
+            local_file: Some(b"original".to_vec()),
+            ..Default::default()
+        };
+        handler.ServeHTTP(&mut runtime);
+        assert_eq!(runtime.body, b"original");
+        assert!(runtime.errors.is_empty());
+        assert_eq!(
+            runtime
+                .logs
+                .iter()
+                .any(|line| line.contains("may have no statistics")),
+            legacy
+        );
+    }
+}
+#[test]
+fn plan_replayer_dumps_current_table_stats() {
     with_real_replay_archive(
-        &["CREATE TABLE historical_replay (a INT)"],
-        "PLAN REPLAYER DUMP WITH STATS AS OF TIMESTAMP '123' EXPLAIN SELECT * FROM historical_replay",
+        &[
+            "create table replay_current(a int)",
+            "insert into replay_current values(1),(2)",
+            "analyze table replay_current",
+        ],
+        "select * from replay_current",
         |archive| {
-            let meta =
-                std::str::from_utf8(archive.files.get("sql_meta.toml").expect("SQL meta entry"))
-                    .expect("meta UTF-8");
-            assert!(meta.contains("historicalStatsTS = 123"), "meta: {meta}");
+            let stats =
+                std::str::from_utf8(&archive.files["stats/test.replay_current.json"]).unwrap();
+            assert!(stats.contains("\"count\":2"), "{stats}");
+            assert!(stats.contains("\"is_historical_stats\":false"));
+            let meta = std::str::from_utf8(&archive.files["sql_meta.toml"]).unwrap();
+            assert!(!meta.contains("historicalStatsTS") && !meta.contains("enableHistoricalStats"));
         },
     );
 }

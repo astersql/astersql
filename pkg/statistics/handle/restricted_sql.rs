@@ -901,45 +901,6 @@ impl<B: HandleBackend + Send> storage::SqlStore for KvStatsStore<B> {
         .map_err(|error| storage::Error(error.to_string()))
     }
 
-    /// GC：删除某表 meta_history 与 history。
-    fn gc_delete_history(&self, table_id: i64) -> Result<(), storage::Error> {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .expect("statistics SQL operation lock poisoned");
-        self.with_executor(|executor| {
-            delete_prefix(
-                executor.transaction.as_mut(),
-                &table_id_prefix(META_HISTORY, table_id),
-            )?;
-            delete_prefix(
-                executor.transaction.as_mut(),
-                &table_id_prefix(HISTORY, table_id),
-            )
-        })
-        .map_err(|error| storage::Error(error.to_string()))
-    }
-
-    /// GC：按保留秒数清理过期 history 记录。
-    fn gc_clear_expired_history(&self, retention_seconds: u64) -> Result<(), storage::Error> {
-        let cutoff = current_unix_seconds().saturating_sub(retention_seconds);
-        let _operation = self
-            .operation_lock
-            .lock()
-            .expect("statistics SQL operation lock poisoned");
-        self.with_executor(|executor| {
-            for table in [META_HISTORY, HISTORY] {
-                for (key, _) in scan(executor.transaction.as_ref(), &prefix(table))? {
-                    if decode_history_key(table, &key)?.3 <= cutoff {
-                        delete(executor.transaction.as_mut(), key)?;
-                    }
-                }
-            }
-            Ok(())
-        })
-        .map_err(|error| storage::Error(error.to_string()))
-    }
-
     /// 读取 `mysql.tidb` 中 GC 相关系统变量。
     fn gc_timestamp(&self, variable_name: &str) -> Result<Option<String>, storage::Error> {
         let _operation = self
@@ -1160,15 +1121,7 @@ impl<B: HandleBackend + Send> KvRestrictedExecutor<'_, B> {
         table_id: i64,
         remove_handle: bool,
     ) -> Result<(), StatsError> {
-        for table in [
-            META,
-            LOCKED,
-            HISTOGRAM,
-            FM_SKETCH,
-            BUCKET,
-            META_HISTORY,
-            HISTORY,
-        ] {
+        for table in [META, LOCKED, HISTOGRAM, FM_SKETCH, BUCKET] {
             if table == META || table == LOCKED {
                 delete(self.transaction.as_mut(), record_key(table, table_id))?;
             } else {

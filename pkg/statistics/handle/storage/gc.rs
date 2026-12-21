@@ -16,7 +16,7 @@
 // 统计系统表 GC（垃圾回收）逻辑。
 //
 // 扫描超过多倍 lease 的旧 `stats_meta` 版本，删除已不存在的物理表/列/索引
-// 对应的直方图、桶、历史记录；并维护 `tidb_stats_gc_last_ts` 水位。
+// 对应的直方图、桶，并维护 `tidb_stats_gc_last_ts` 水位。
 // GC（Garbage Collection）此处指清理过期统计元数据，而非存储引擎 MVCC GC。
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,22 +53,12 @@ impl StatsGc<'_> {
     pub fn gc_stats(&self, ddl_lease: Duration) -> Result<(), Error> {
         gc_stats(self.store, self.catalog, ddl_lease)
     }
-    /// 按保留期清理过期历史统计。
-    pub fn clear_outdated_history_stats(&self, retention: Duration) -> Result<(), Error> {
-        clear_outdated_history_stats(self.store, retention)
-    }
     /// 从 KV/系统表删除给定物理表的统计（`soft` 时保留部分 meta）。
     pub fn delete_table_stats_from_kv(&self, ids: &[i64], soft: bool) -> Result<(), Error> {
         delete_table_stats_from_kv(self.store, ids, soft)
     }
 }
 
-/// Statistics older than ten leases are safe to collect. The last timestamp is
-/// advanced only after the main scan succeeds; historical-retention cleanup is
-/// intentionally best-effort like the Go implementation.
-///
-/// 超过十倍 lease 的统计可安全回收。主扫描成功后才推进水位；
-/// 历史保留清理与 Go 一样为尽力而为（best-effort）。
 pub fn gc_stats(
     store: &dyn SqlStore,
     catalog: &dyn StatsCatalog,
@@ -92,12 +82,7 @@ pub fn gc_stats(
     // 仅处理 (last_gc, gc_version) 窗口内的 meta，避免重复全表扫描。
     for id in store.gc_meta_ids(last_gc, gc_version)? {
         gc_table_stats(store, catalog, id)?;
-        if !catalog.table_exists(id) {
-            gc_history_stats_from_kv(store, id)?;
-        }
     }
-    // 默认保留 7 天历史；失败不影响主水位推进。
-    let _ = clear_outdated_history_stats(store, Duration::from_secs(7 * 24 * 3600));
     write_gc_timestamp(store, gc_version)
 }
 
@@ -112,28 +97,6 @@ pub fn delete_table_stats_from_kv(
         store.gc_delete_table_stats(*id, soft, version)?;
     }
     Ok(())
-}
-
-/// 计算批次数：`ceil(total / batch)`；非法输入返回 0。
-pub fn batch_count(total: i64, batch: i64) -> i64 {
-    if total <= 0 || batch <= 0 {
-        0
-    } else {
-        total / batch + i64::from(total % batch != 0)
-    }
-}
-
-/// 清理超过 `retention` 的 `stats_meta_history` / `stats_history` 行。
-pub fn clear_outdated_history_stats(
-    store: &dyn SqlStore,
-    retention: Duration,
-) -> Result<(), Error> {
-    store.gc_clear_expired_history(retention.as_secs())
-}
-
-/// 删除指定物理表的全部历史统计。
-fn gc_history_stats_from_kv(store: &dyn SqlStore, physical_id: i64) -> Result<(), Error> {
-    store.gc_delete_history(physical_id)
 }
 
 /// 删除单个列/索引的直方图及相关桶、FM Sketch。

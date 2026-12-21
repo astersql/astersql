@@ -524,7 +524,6 @@ members = [
     "pkg/statistics/handle/handletest/initstats",
     "pkg/statistics/handle/handletest/lockstats",
     "pkg/statistics/handle/handletest/statstest",
-    "pkg/statistics/handle/history",
     "pkg/statistics/handle/initstats",
     "pkg/statistics/handle/internal",
     "pkg/statistics/handle/lockstats",
@@ -1437,7 +1436,6 @@ facade_statistics_handle_handletest_analyze = { package = "astersql-statistics-h
 facade_statistics_handle_handletest_initstats = { package = "astersql-statistics-handle-handletest-initstats", path = "pkg/statistics/handle/handletest/initstats" }
 facade_statistics_handle_handletest_lockstats = { package = "astersql-statistics-handle-handletest-lockstats", path = "pkg/statistics/handle/handletest/lockstats" }
 facade_statistics_handle_handletest_statstest = { package = "astersql-statistics-handle-handletest-statstest", path = "pkg/statistics/handle/handletest/statstest" }
-facade_statistics_handle_history = { package = "astersql-statistics-handle-history", path = "pkg/statistics/handle/history" }
 facade_statistics_handle_lockstats = { package = "astersql-statistics-handle-lockstats", path = "pkg/statistics/handle/lockstats" }
 facade_statistics_handle_storage = { package = "astersql-statistics-handle-storage", path = "pkg/statistics/handle/storage" }
 facade_statistics_handle_syncload = { package = "astersql-statistics-handle-syncload", path = "pkg/statistics/handle/syncload" }

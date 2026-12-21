@@ -401,7 +401,6 @@ pub unsafe fn RegisterMetrics() -> Result<(), prometheus::Error> {
         crate::stats::StatsDeltaLoadHistogram,
         crate::stats::StatsDeltaUpdateHistogram,
         crate::stats::StatsUsageUpdateHistogram,
-        crate::stats::HistoricalStatsCounter,
         crate::stats::PlanReplayerTaskCounter,
         crate::stats::PlanReplayerRegisterTaskGauge,
         crate::stmtsummary::StmtSummaryWindowRecordCount,

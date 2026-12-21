@@ -365,8 +365,6 @@ pub trait analyzeRuntime: Send + Sync {
         result: &analyzeResults,
         enable_snapshot: bool,
     ) -> AnalyzeResultValue;
-    fn historical_stats_enabled(&self) -> AnalyzeResultValue<bool>;
-    fn enqueue_historical_stats(&self, table_id: i64);
     fn merge_global_stats(&self, map: &globalStatsMap) -> AnalyzeResultValue;
     fn execute_internal_sql(&self, sql: &str) -> AnalyzeResultValue;
     fn update_stats(&self, table_and_partition_ids: &[i64]) -> AnalyzeResultValue;
@@ -911,7 +909,7 @@ impl AnalyzeExec {
         result
     }
 
-    /// 启动 save worker，合并全局统计键，记录历史统计并汇总错误。
+    /// 启动 save worker，合并全局统计键，汇总错误。
     pub fn handleResultsErrorWithConcurrency(
         &self,
         buildStatsConcurrency: usize,
@@ -924,7 +922,6 @@ impl AnalyzeExec {
             mpsc::sync_channel::<Arc<analyzeResults>>(saveStatsConcurrency);
         let save_receiver = Arc::new(Mutex::new(save_receiver));
         let (error_sender, error_receiver) = mpsc::channel();
-        let table_ids = Arc::new(Mutex::new(BTreeSet::new()));
         let mut analysis_error = None;
 
         thread::scope(|scope| {
@@ -985,10 +982,6 @@ impl AnalyzeExec {
                         .expect("global statistics mutex poisoned"),
                     result.as_ref(),
                 );
-                table_ids
-                    .lock()
-                    .expect("historical table IDs mutex poisoned")
-                    .insert(result.tableID.statisticsID());
                 if save_sender.send(result).is_err() {
                     analysis_error = Some(AnalyzeError("save result workers exited".into()));
                     break;
@@ -1001,17 +994,6 @@ impl AnalyzeExec {
             .try_iter()
             .map(|error| error.0)
             .collect::<BTreeSet<_>>();
-        for table_id in table_ids
-            .lock()
-            .expect("historical table IDs mutex poisoned")
-            .iter()
-            .copied()
-        {
-            if let Err(error) = recordHistoricalStats(self.runtime.as_ref(), table_id) {
-                self.runtime
-                    .log_warning(&format!("record historical stats failed: {error}"));
-            }
-        }
         if !save_errors.is_empty() {
             return Err(AnalyzeError(
                 save_errors.into_iter().collect::<Vec<_>>().join(","),
@@ -1264,14 +1246,6 @@ pub fn getTableIDFromTask(task: &analyzeTask) -> analyzeTableID {
                 .tableID
         }
     }
-}
-
-/// 若启用历史统计则入队记录。
-pub fn recordHistoricalStats(runtime: &dyn analyzeRuntime, tableID: i64) -> AnalyzeResultValue {
-    if runtime.historical_stats_enabled()? {
-        runtime.enqueue_historical_stats(tableID);
-    }
-    Ok(())
 }
 
 /// 上下文取消或 errExitCh 置位时返回中断错误。

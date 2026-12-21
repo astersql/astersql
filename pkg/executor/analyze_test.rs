@@ -324,10 +324,6 @@ impl analyzeRuntime for TestRuntime {
         self.state.saved.fetch_add(1, Ordering::AcqRel);
         self.save_error.clone().map_or(Ok(()), Err)
     }
-    fn historical_stats_enabled(&self) -> AnalyzeResultValue<bool> {
-        Ok(false)
-    }
-    fn enqueue_historical_stats(&self, _: i64) {}
     fn merge_global_stats(&self, _: &globalStatsMap) -> AnalyzeResultValue {
         Ok(())
     }

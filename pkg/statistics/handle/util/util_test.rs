@@ -147,7 +147,6 @@ fn default_global_vars(time_zone: &str) -> HashMap<&'static str, String> {
         (TIDB_ANALYZE_PARTITION_CONCURRENCY, "0".to_owned()),
         (TIDB_ANALYZE_VERSION, "0".to_owned()),
         (TIDB_ANALYZE_STORE_BATCH_SIZE, "4".to_owned()),
-        (TIDB_ENABLE_HISTORICAL_STATS, "0".to_owned()),
         (TIDB_PARTITION_PRUNE_MODE, "static".to_owned()),
         (TIDB_ENABLE_ANALYZE_SNAPSHOT, "0".to_owned()),
         (TIDB_ANALYZE_SKIP_COLUMN_TYPES, String::new()),
@@ -457,7 +456,6 @@ fn test_update_sctx_vars_filters_analyze_skip_column_types() {
             (TIDB_ANALYZE_PARTITION_CONCURRENCY, "0".to_owned()),
             (TIDB_ANALYZE_VERSION, "0".to_owned()),
             (TIDB_ANALYZE_STORE_BATCH_SIZE, "7".to_owned()),
-            (TIDB_ENABLE_HISTORICAL_STATS, "0".to_owned()),
             (TIDB_PARTITION_PRUNE_MODE, "static".to_owned()),
             (TIDB_ENABLE_ANALYZE_SNAPSHOT, "0".to_owned()),
             (
@@ -629,7 +627,6 @@ fn TestCallWithSCtxRestoresStatsSessionVars() {
             (TIDB_ANALYZE_PARTITION_CONCURRENCY, "3".to_owned()),
             (TIDB_ANALYZE_VERSION, "1".to_owned()),
             (TIDB_ANALYZE_STORE_BATCH_SIZE, "9".to_owned()),
-            (TIDB_ENABLE_HISTORICAL_STATS, "1".to_owned()),
             (TIDB_PARTITION_PRUNE_MODE, "static".to_owned()),
             (TIDB_ENABLE_ANALYZE_SNAPSHOT, "1".to_owned()),
             (TIDB_ANALYZE_SKIP_COLUMN_TYPES, "json,text".to_owned()),
@@ -669,7 +666,6 @@ fn TestCallWithSCtxRestoresStatsSessionVars() {
     assert_eq!(3, variables.analyze_partition_concurrency());
     assert_eq!(1, variables.analyze_version());
     assert_eq!(9, variables.analyze_store_batch_size());
-    assert!(variables.enable_historical_stats());
     assert_eq!("static", variables.partition_prune_mode());
     assert!(variables.enable_analyze_snapshot());
     assert_eq!(vec!["json", "text"], variables.analyze_skip_column_types());
@@ -695,7 +691,6 @@ fn TestUpdateSCtxVarsForStatsRestore() {
         values.insert(TIDB_ANALYZE_PARTITION_CONCURRENCY, "8".to_owned());
         values.insert(TIDB_ANALYZE_VERSION, "2".to_owned());
         values.insert(TIDB_ANALYZE_STORE_BATCH_SIZE, "11".to_owned());
-        values.insert(TIDB_ENABLE_HISTORICAL_STATS, "1".to_owned());
         values.insert(TIDB_PARTITION_PRUNE_MODE, "dynamic".to_owned());
         values.remove(TIDB_ENABLE_ANALYZE_SNAPSHOT);
     }
@@ -706,7 +701,6 @@ fn TestUpdateSCtxVarsForStatsRestore() {
     assert_eq!(0, variables.analyze_partition_concurrency());
     assert_eq!(0, variables.analyze_version());
     assert_eq!(4, variables.analyze_store_batch_size());
-    assert!(!variables.enable_historical_stats());
     assert_eq!("static", variables.partition_prune_mode());
     assert!(!variables.enable_analyze_snapshot());
     assert_eq!("Asia/Shanghai", variables.time_zone());

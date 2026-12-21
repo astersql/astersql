@@ -195,30 +195,6 @@ pub trait SqlStore: Send + Sync {
         Ok(())
     }
 
-    /// 删除表的历史统计（stats_history / stats_meta_history）。
-    fn gc_delete_history(&self, table_id: i64) -> Result<(), Error> {
-        self.execute(&format!(
-            "delete from mysql.stats_history where table_id={table_id}"
-        ))?;
-        self.execute(&format!(
-            "delete from mysql.stats_meta_history where table_id={table_id}"
-        ))?;
-        Ok(())
-    }
-
-    /// 按保留窗口分批删除过期历史统计，避免长事务。
-    fn gc_clear_expired_history(&self, retention_seconds: u64) -> Result<(), Error> {
-        let rows = self.execute(&format!("select count(*) from mysql.stats_meta_history use index (idx_create_time) where create_time <= NOW() - INTERVAL {retention_seconds} SECOND"))?;
-        let count = rows.first().map_or(0, |row| row.int(0));
-        for _ in 0..crate::batch_count(count, 1000) {
-            self.execute(&format!("delete from mysql.stats_meta_history use index (idx_create_time) where create_time <= NOW() - INTERVAL {retention_seconds} SECOND limit 1000"))?;
-        }
-        for _ in 0..crate::batch_count(count, 50) {
-            self.execute(&format!("delete from mysql.stats_history use index (idx_create_time) where create_time <= NOW() - INTERVAL {retention_seconds} SECOND limit 50"))?;
-        }
-        Ok(())
-    }
-
     /// 读取 `mysql.tidb` 中记录的 GC 进度时间戳变量。
     fn gc_timestamp(&self, variable_name: &str) -> Result<Option<String>, Error> {
         self.execute(&format!(
@@ -300,12 +276,11 @@ pub struct AnalyzeResults {
     pub columns: Vec<(bool, ColumnStats)>,
 }
 
-/// 上层 Handle 依赖：提供 SqlStore、租约与历史元数据记录回调。
+/// 上层 Handle 依赖：提供 SqlStore 和租约。
 /// Lease（租约）控制统计缓存刷新与同步加载超时相关节奏。
 pub trait StatsHandler: Send + Sync {
     fn store(&self) -> Arc<dyn SqlStore>;
     fn lease(&self) -> Duration;
-    fn record_historical_stats_meta(&self, version: u64, source: &str, analyze: bool, id: i64);
 }
 
 /// 统计读写器：委托存储层函数，并缓存已加载的 TableStats。
@@ -328,48 +303,34 @@ impl StatsReadWriter {
         crate::change_global_stats_id(self.handler.store().as_ref(), from, to)
     }
 
-    /// 刷新 meta 版本供 GC 识别，并可选记录历史元数据（schema_change）。
+    /// 刷新 meta 版本供 GC 识别。
     pub fn update_stats_meta_version_for_gc(&self, physical_id: i64) -> Result<(), Error> {
-        let version = crate::update_stats_meta_version_and_last_histogram_version(
+        crate::update_stats_meta_version_and_last_histogram_version(
             self.handler.store().as_ref(),
             physical_id,
         )?;
-        if version != 0 {
-            self.handler
-                .record_historical_stats_meta(version, "schema_change", false, physical_id);
-        }
         Ok(())
     }
 
-    /// 保存 ANALYZE 结果；若耗时超过租约一半则再 bump 版本，最后记历史。
+    /// 保存 ANALYZE 结果；若耗时超过租约一半则再 bump 版本。
     pub fn save_analyze_result(
         &self,
         results: &AnalyzeResults,
         analyze_snapshot: bool,
-        source: &str,
     ) -> Result<(), Error> {
         let started = Instant::now();
-        let mut version = crate::save_analyze_result_to_storage(
+        let version = crate::save_analyze_result_to_storage(
             self.handler.store().as_ref(),
             results,
             analyze_snapshot,
         )?;
         // 写入过慢时重新推进 version，避免租约窗口内版本落后。
         if version != 0 && is_stats_meta_write_too_slow(self.handler.lease(), started.elapsed()) {
-            version = crate::update_stats_meta_version_and_last_histogram_version(
+            crate::update_stats_meta_version_and_last_histogram_version(
                 self.handler.store().as_ref(),
                 results.table_id,
             )
-            .map_err(|_| {
-                Error(
-                    "failed to update stats meta version during analyze result save. The system may be too busy. Please retry the operation later"
-                        .to_owned(),
-                )
-            })?;
-        }
-        if version != 0 {
-            self.handler
-                .record_historical_stats_meta(version, source, true, results.table_id);
+            .map_err(|error| Error(format!("failed to update stats meta version while saving statistics; the system may be too busy; please retry the operation later: {error}")))?;
         }
         Ok(())
     }

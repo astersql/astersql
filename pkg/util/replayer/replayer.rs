@@ -82,13 +82,8 @@ pub fn GeneratePlanReplayerFile(
     storage: &dyn Storage,
     isCapture: bool,
     isContinuesCapture: bool,
-    enableHistoricalStatsForCapture: bool,
 ) -> Result<(Box<dyn WriteCloser>, String), Error> {
-    let file_name = generatePlanReplayerFileName(
-        isCapture,
-        isContinuesCapture,
-        enableHistoricalStatsForCapture,
-    )?;
+    let file_name = generatePlanReplayerFileName(isCapture, isContinuesCapture)?;
     let object_path = format!("{}/{file_name}", GetPlanReplayerDirName());
     let writer = storage.create(&ctx, object_path, None)?;
     Ok((NewFileWriter(ctx, writer), file_name))
@@ -121,20 +116,14 @@ impl WriteCloser for FileWriter {
 pub fn GeneratePlanReplayerFileName(
     isCapture: bool,
     isContinuesCapture: bool,
-    enableHistoricalStatsForCapture: bool,
 ) -> Result<String, Error> {
-    generatePlanReplayerFileName(
-        isCapture,
-        isContinuesCapture,
-        enableHistoricalStatsForCapture,
-    )
+    generatePlanReplayerFileName(isCapture, isContinuesCapture)
 }
 
 /// 按捕获模式选择前缀，并拼接随机 key 与纳秒时间戳。
 fn generatePlanReplayerFileName(
     isCapture: bool,
     isContinuesCapture: bool,
-    enableHistoricalStatsForCapture: bool,
 ) -> Result<String, Error> {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as i64;
 
@@ -144,12 +133,7 @@ fn generatePlanReplayerFileName(
     })?;
     let key = URL_SAFE.encode(random_bytes);
 
-    // `capture_replayer` has special meaning to the /plan_replayer/dump/
-    // HTTP handler, so preserve the Go branch order and exact prefixes.
-    // 前缀分支顺序必须与 Go 一致，否则 dump HTTP 接口无法识别捕获文件。
-    let prefix = if isContinuesCapture || isCapture && enableHistoricalStatsForCapture {
-        "capture_replayer"
-    } else if isCapture && !enableHistoricalStatsForCapture {
+    let prefix = if isCapture || isContinuesCapture {
         "capture_normal_replayer"
     } else {
         "replayer"

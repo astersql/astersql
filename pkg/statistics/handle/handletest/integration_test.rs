@@ -193,7 +193,7 @@ fn go_test_issue_44369_and_table_last_analyze_version() {
 }
 
 #[test]
-fn go_test_global_index_with_historical_stats() {
+fn global_index_analyze_does_not_write_history() {
     let (_store, domain, mut testkit, _guard) = new_store_and_domain();
     testkit.MustExec("set tidb_analyze_version = 2", Vec::new());
     testkit.MustExec("set global tidb_enable_historical_stats = true", Vec::new());
@@ -219,5 +219,5 @@ fn go_test_global_index_with_historical_stats() {
             ),
             Vec::new(),
         )
-        .Check(vec![vec!["10"]]);
+        .Check(vec![vec!["0"]]);
 }

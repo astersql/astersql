@@ -25,21 +25,6 @@ use astersql_meta_model::{TableInfo, mysql, types};
 
 use crate::{Bucket, ColumnStats, IndexStats, TableStats};
 
-/// 运行时可见的历史统计快照摘要（表 ID、版本、行数与修改计数）。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RuntimeHistoricalSnapshot {
-    /// 物理表 ID。
-    pub table_id: i64,
-    /// 统计版本（通常对应写入时的时间戳）。
-    pub version: u64,
-    /// 快照中的行数。
-    pub row_count: i64,
-    /// 相对上次 ANALYZE 的修改行累计。
-    pub modify_count: i64,
-    /// 是否来自历史统计表（`stats_history` / `stats_meta_history`）。
-    pub is_historical: bool,
-}
-
 /// 列使用记录：上次被谓词使用与上次被 ANALYZE 的时间。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RuntimeColumnUsage {

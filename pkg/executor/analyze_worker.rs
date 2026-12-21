@@ -65,12 +65,6 @@ pub struct analyzeResults {
     pub payload: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// 统计元数据历史记录的来源标记。
-pub enum statsMetaHistorySource {
-    Analyze,
-}
-
 /// 落盘 worker 依赖的运行时边界：杀进程信号、写存储、收尾与日志。
 pub trait analyzeSaveStatsRuntime: Send + Sync {
     fn handle_kill_signal(&self) -> AnalyzeSaveResult;
@@ -79,7 +73,6 @@ pub trait analyzeSaveStatsRuntime: Send + Sync {
         context: &analyzeContext,
         result: &mut analyzeResults,
         analyze_snapshot: bool,
-        source: statsMetaHistorySource,
     ) -> AnalyzeSaveResult;
     fn finish_analyze_job(&self, job: Option<&analyzeJob>, error: Option<&AnalyzeSaveError>);
     fn destroy_and_put_to_pool(&self, result: analyzeResults);
@@ -164,7 +157,6 @@ impl analyzeSaveStatsWorker {
                     context,
                     &mut results,
                     analyzeSnapshot,
-                    statsMetaHistorySource::Analyze,
                 ) {
                     Ok(()) => self.runtime.finish_analyze_job(results.job.as_ref(), None),
                     Err(error) => {

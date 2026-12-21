@@ -409,10 +409,6 @@ mod copr_cache_test;
 mod tikv_regions_peers_table_test;
 
 #[cfg(test)]
-#[path = "historical_stats_test.rs"]
-mod historical_stats_test;
-
-#[cfg(test)]
 #[path = "executor_failpoint_test.rs"]
 mod executor_failpoint_test;
 

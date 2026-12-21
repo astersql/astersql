@@ -1,5 +1,5 @@
-// Copyright 2023 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2023 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,14 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// 统计健康度与历史统计相关的 Prometheus 指标定义。
+// 统计健康度相关的 Prometheus 指标定义。
 //
 // 「健康度」（healthy）衡量统计相对表修改量的新鲜程度，按区间分桶上报 Gauge；
-// 历史统计（historical stats）导出成功/失败用 Counter 计数。
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
-use prometheus::{Counter, CounterVec, Gauge, GaugeVec, Opts};
+use prometheus::{Gauge, GaugeVec, Opts};
 use std::sync::LazyLock;
 
 /// 健康度 [0,50) 分桶下标。
@@ -122,18 +121,6 @@ static StatsHealthyGauge: LazyLock<GaugeVec> = LazyLock::new(|| {
     .expect("stats healthy metric descriptor must be valid")
 });
 
-/// 历史统计操作计数器向量，标签为 type / result。
-static HistoricalStatsCounter: LazyLock<CounterVec> = LazyLock::new(|| {
-    CounterVec::new(
-        Opts::new(
-            "tidb_statistics_historical_stats",
-            "counter of the historical stats operation",
-        ),
-        &["type", "result"],
-    )
-    .expect("historical stats metric descriptor must be valid")
-});
-
 // Go exposes the child metric handles after package initialization. LazyLock gives the
 // same process-wide lifetime while making repeated initialization safe in Rust.
 /// 各健康度桶对应的子 Gauge 句柄列表，进程内惰性初始化且可安全重复 force。
@@ -149,23 +136,14 @@ pub static StatsHealthyGauges: LazyLock<Vec<Gauge>> = LazyLock::new(|| {
         .collect()
 });
 
-/// 历史统计 dump 成功次数计数器。
-pub static DumpHistoricalStatsSuccessCounter: LazyLock<Counter> =
-    LazyLock::new(|| HistoricalStatsCounter.with_label_values(&["dump", "success"]));
-/// 历史统计 dump 失败次数计数器。
-pub static DumpHistoricalStatsFailedCounter: LazyLock<Counter> =
-    LazyLock::new(|| HistoricalStatsCounter.with_label_values(&["dump", "fail"]));
-
 // Go init 在包加载时注册指标；实现中显式保留同样的初始化入口。
 /// 包级初始化入口，对应 Go 的 `init`，强制创建全部指标句柄。
 pub fn init() {
     InitMetricsVars();
 }
 
-// InitMetricsVars 为每个健康度桶绑定标签，并注册历史统计导出成功/失败计数器。
-/// 强制初始化健康度 Gauge 列表与历史统计成功/失败 Counter。
+// InitMetricsVars 为每个健康度桶绑定标签。
+/// 强制初始化健康度 Gauge 列表。
 pub fn InitMetricsVars() {
     LazyLock::force(&StatsHealthyGauges);
-    LazyLock::force(&DumpHistoricalStatsSuccessCounter);
-    LazyLock::force(&DumpHistoricalStatsFailedCounter);
 }

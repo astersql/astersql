@@ -1,5 +1,5 @@
-// Copyright 2023 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2023 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +15,7 @@
 
 // 统计 Handle 子系统接口与 DTO 定义。
 //
-// 聚合 GC、用量、历史、ANALYZE、缓存、锁表、读写、同步加载、全局合并与 DDL
+// 聚合 GC、用量、ANALYZE、缓存、锁表、读写、同步加载、全局合并与 DDL
 // 等 trait，作为 Domain/session 与 statistics handle 的稳定边界。
 
 use aster_sql_ddl_notifier::SchemaChangeEvent;
@@ -67,10 +67,9 @@ impl std::error::Error for Error {}
 /// 本模块 Result 别名。
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// 统计垃圾回收：清理过期/已删对象统计与历史。
+/// 统计垃圾回收：清理过期/已删对象统计。
 pub trait StatsGC: Send + Sync {
     fn GCStats(&self, info_schema: &dyn InfoSchema, ddl_lease: Duration) -> Result<()>;
-    fn ClearOutdatedHistoryStats(&self) -> Result<()>;
     fn DeleteTableStatsFromKV(&self, stats_ids: &[i64], soft: bool) -> Result<()>;
 }
 
@@ -100,25 +99,6 @@ pub trait StatsUsage: IndexUsage {
     fn ResetSessionStatsList(&self);
     fn DumpStatsDeltaToKV(&self, force_dump: bool, table_ids: &[i64]) -> Result<()>;
     fn DumpColStatsUsageToKV(&self) -> Result<()>;
-}
-
-/// 历史统计元数据记录与按快照落盘。
-pub trait StatsHistory: Send + Sync {
-    fn RecordHistoricalStatsMeta(
-        &self,
-        version: u64,
-        source: &str,
-        enforce: bool,
-        table_ids: &[i64],
-    );
-    fn CheckHistoricalStatsEnable(&self) -> Result<bool>;
-    fn RecordHistoricalStatsToStorage(
-        &self,
-        db_name: &str,
-        table_info: &TableInfo,
-        physical_id: i64,
-        is_partition: bool,
-    ) -> Result<u64>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -304,17 +284,14 @@ pub trait StatsReadWriter: Send + Sync {
         fm_sketch: Option<&FMSketch>,
         stats_version: i32,
         update_analyze_time: bool,
-        source: &str,
     ) -> Result<()>;
     fn SaveAnalyzeResultToStorage(
         &self,
         results: &AnalyzeResults,
         analyze_snapshot: bool,
-        source: &str,
     ) -> Result<()>;
     fn SaveMetaToStorage(
         &self,
-        source: &str,
         refresh_last_histogram_version: bool,
         updates: &[MetaUpdate],
     ) -> Result<()>;
@@ -334,12 +311,6 @@ pub trait StatsReadWriter: Send + Sync {
         history_executor: &mut dyn RestrictedSQLExecutor,
         dump_partition_stats: bool,
     ) -> Result<JSONTable>;
-    fn DumpHistoricalStatsBySnapshot(
-        &self,
-        db_name: &str,
-        table_info: &TableInfo,
-        snapshot: u64,
-    ) -> Result<(JSONTable, Vec<String>)>;
     fn DumpStatsToJSONBySnapshot(
         &self,
         db_name: &str,
@@ -447,7 +418,6 @@ pub trait StatsHandle:
     + TableInfoGetter
     + StatsGC
     + StatsUsage
-    + StatsHistory
     + StatsAnalyze
     + StatsCache
     + StatsLock

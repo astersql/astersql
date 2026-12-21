@@ -13,10 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// 统计运行时（ANALYZE / 历史统计 / 分区）Aster 单元测试。
+// 统计运行时（ANALYZE / 分区）Aster 单元测试。
 //
 // 对齐 Go 侧行为：自动分析、flush 原子性、索引-only ANALYZE、
-// 类型化桶、SHOW 过滤、分区动态/静态裁剪、历史 dump/GC、
+// 类型化桶、SHOW 过滤、分区动态/静态裁剪、
 // 批保存失败原子性与并发度设置等。
 
 use crate::mockstore::{
@@ -59,9 +59,9 @@ fn domain_auto_analyze_flushes_and_analyzes_an_eligible_table() {
     assert!(stats.last_analyze_version > 0);
 }
 
-/// flush stats_delta 原子落盘并记录共享版本历史。
+/// flush stats_delta 原子落盘并记录共享版本。
 #[test]
-fn flush_stats_delta_is_atomic_and_records_shared_version_history() {
+fn flush_stats_delta_is_atomic_and_records_shared_version() {
     let store = CreateAnalyzeStatsStore();
     let mut testkit = TestKit::new(store);
     testkit.MustExec("set global tidb_enable_historical_stats = 1", Vec::new());
@@ -118,69 +118,13 @@ fn flush_stats_delta_is_atomic_and_records_shared_version_history() {
             .realtime_count,
         2
     );
-    let mut history_ids = vec![table_id, partitioned_id];
-    history_ids.extend(partitions);
-    let histories = history_ids
-        .iter()
-        .map(|id| context.history(*id))
-        .collect::<Vec<_>>();
-    assert!(histories.iter().all(|history| history.len() == 1));
+    let mut ids = vec![table_id, partitioned_id];
+    ids.extend(partitions);
+    let version = context.persisted_physical_stats(table_id).unwrap().version;
     assert!(
-        histories
-            .iter()
-            .all(|history| history[0].source == "flush stats")
+        ids.iter()
+            .all(|id| context.persisted_physical_stats(*id).unwrap().version == version)
     );
-    assert!(
-        histories
-            .iter()
-            .all(|history| history[0].version == histories[0][0].version)
-    );
-    assert!(history_ids.iter().all(|id| {
-        context
-            .historical_json_blocks(*id, histories[0][0].version)
-            .is_none()
-    }));
-    for id in &history_ids {
-        context.dump_historical_stats(*id).unwrap();
-    }
-    assert!(history_ids.iter().all(|id| {
-        context
-            .historical_json_blocks(*id, histories[0][0].version)
-            .is_some()
-    }));
-    let mut corrupt = context
-        .historical_json_blocks(table_id, histories[0][0].version)
-        .unwrap();
-    corrupt.last_mut().unwrap().push(b'x');
-    assert!(context.decode_historical_json_blocks(&corrupt).is_err());
-    let canonical = context
-        .historical_json_blocks(table_id, histories[0][0].version)
-        .unwrap()
-        .concat();
-    let mut bad_magic = canonical.clone();
-    bad_magic[0] = 0;
-    let mut bad_payload_field = canonical.clone();
-    let payload = bad_payload_field
-        .windows(b"payload".len())
-        .position(|window| window == b"payload")
-        .unwrap();
-    bad_payload_field[payload] = b'P';
-    let mut truncated = canonical.clone();
-    truncated.truncate(truncated.len() - 3);
-    for damaged in [bad_magic, bad_payload_field, truncated] {
-        assert!(context.decode_historical_json_blocks(&[damaged]).is_err());
-    }
-    assert_eq!(
-        context.gc_historical_stats_older_than(std::time::Duration::from_secs(86_400)),
-        0
-    );
-    assert_eq!(context.history(table_id).len(), 1);
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    assert_eq!(
-        context.gc_historical_stats_older_than(std::time::Duration::ZERO),
-        4
-    );
-    assert!(history_ids.iter().all(|id| context.history(*id).is_empty()));
     assert_eq!(
         context
             .persisted_physical_stats(table_id)
@@ -424,7 +368,6 @@ fn partition_analyze_show_and_lock_use_one_production_stats_handle() {
             DbValue::I64(2),
         ],
     );
-    testkit.MustExec("set global tidb_enable_historical_stats = 1", Vec::new());
     testkit.MustExec("analyze table t with 1 topn", Vec::new());
 
     let histograms = testkit
@@ -466,106 +409,9 @@ fn partition_analyze_show_and_lock_use_one_production_stats_handle() {
         ]);
 }
 
-/// 历史回退、多表同版本与 DROP GC 为规范行为。
+/// ALTER DROP 仅移除当前统计项。
 #[test]
-fn history_fallback_multi_table_version_and_drop_gc_are_canonical() {
-    let store = CreateAnalyzeStatsStore();
-    let mut testkit = TestKit::new(store);
-    testkit.MustExec("create table fallback_t(a int)", Vec::new());
-    testkit.MustExec("insert into fallback_t values (1)", Vec::new());
-    testkit.MustExec("analyze table fallback_t", Vec::new());
-    let context = testkit.AnalyzeStatsContext().unwrap();
-    let fallback_id = context.table("test", "fallback_t").unwrap().table_id;
-    let fallback = context
-        .historical_snapshot(fallback_id, u64::MAX)
-        .expect("disabled history falls back to current stats");
-    assert!(!fallback.is_historical);
-    assert_eq!(fallback.row_count, 1);
-
-    testkit.MustExec("set global tidb_enable_historical_stats = 1", Vec::new());
-    testkit.MustExec("analyze table fallback_t", Vec::new());
-    assert_eq!(context.history(fallback_id).len(), 1);
-    assert!(
-        context
-            .historical_snapshot(fallback_id, u64::MAX)
-            .unwrap()
-            .is_historical
-    );
-    testkit.MustExec("create table t1(a int)", Vec::new());
-    testkit.MustExec("create table t2(a int)", Vec::new());
-    testkit.MustExec("insert into t1 values (1), (2), (3)", Vec::new());
-    testkit.MustExec("insert into t2 values (4), (5), (6)", Vec::new());
-    testkit.MustExec("analyze table t1, t2", Vec::new());
-    let t1 = context.table("test", "t1").unwrap();
-    let t2 = context.table("test", "t2").unwrap();
-    let t1_history = context.history(t1.table_id);
-    let t2_history = context.history(t2.table_id);
-    assert_eq!(t1_history.len(), 1);
-    assert_eq!(t2_history.len(), 1);
-    assert_eq!(t1_history[0].version, t2_history[0].version);
-    assert_eq!(t1_history[0].source, "analyze");
-    let json = context
-        .historical_json_blocks(t1.table_id, t1_history[0].version)
-        .unwrap();
-    let (source, decoded) = context.decode_historical_json_blocks(&json).unwrap();
-    assert_eq!(source, "analyze");
-    assert_eq!(decoded, context.physical_stats(t1.table_id).unwrap());
-
-    testkit.MustExec("drop table t1", Vec::new());
-    context
-        .gc_dropped_stats()
-        .expect("gc dropped historical stats for t1");
-    assert!(context.history(t1.table_id).is_empty());
-    assert_eq!(context.history(t2.table_id).len(), 1);
-}
-
-/// 分区历史 dump 区分动态/静态裁剪模式。
-#[test]
-fn partition_history_dump_respects_dynamic_and_static_pruning() {
-    let store = CreateAnalyzeStatsStore();
-    let mut testkit = TestKit::new(store);
-    testkit.MustExec("set global tidb_enable_historical_stats = 1", Vec::new());
-    testkit.MustExec(
-        "create table history_pt(a int) partition by hash(a) partitions 2",
-        Vec::new(),
-    );
-    testkit.MustExec("insert into history_pt values(1),(2)", Vec::new());
-    let context = testkit.AnalyzeStatsContext().unwrap();
-    let table_id = context.table("test", "history_pt").unwrap().table_id;
-    let catalog = context.catalog();
-    let partition_ids = catalog
-        .get(&("test".to_owned(), "history_pt".to_owned()))
-        .unwrap()
-        .1
-        .GetPartitionInfo()
-        .unwrap()
-        .Definitions
-        .iter()
-        .map(|partition| partition.ID)
-        .collect::<Vec<_>>();
-
-    testkit.MustExec("set @@tidb_partition_prune_mode = 'dynamic'", Vec::new());
-    testkit.MustExec("analyze table history_pt", Vec::new());
-    let dynamic_version = context.history(table_id)[0].version;
-    assert!(partition_ids.iter().all(|id| {
-        let history = context.history(*id);
-        history.len() == 1 && history[0].version == dynamic_version
-    }));
-
-    testkit.MustExec("set @@tidb_partition_prune_mode = 'static'", Vec::new());
-    testkit.MustExec("analyze table history_pt", Vec::new());
-    assert_eq!(context.history(table_id).len(), 1);
-    let static_versions = partition_ids
-        .iter()
-        .map(|id| context.history(*id)[1].version)
-        .collect::<Vec<_>>();
-    assert_eq!(static_versions[0], static_versions[1]);
-    assert!(static_versions[0] > dynamic_version);
-}
-
-/// ALTER DROP 保留旧历史，仅移除当前统计项。
-#[test]
-fn alter_drop_keeps_old_history_and_removes_only_current_stats_items() {
+fn alter_drop_removes_only_current_stats_items() {
     let store = CreateAnalyzeStatsStore();
     let mut testkit = TestKit::new(store);
     testkit.MustExec("set global tidb_enable_historical_stats = 1", Vec::new());
@@ -577,11 +423,7 @@ fn alter_drop_keeps_old_history_and_removes_only_current_stats_items() {
     testkit.MustExec("analyze table alter_history", Vec::new());
     let context = testkit.AnalyzeStatsContext().unwrap();
     let table_id = context.table("test", "alter_history").unwrap().table_id;
-    let history = context.history(table_id);
-    let blocks = context
-        .historical_json_blocks(table_id, history[0].version)
-        .unwrap();
-    let (_, old_stats) = context.decode_historical_json_blocks(&blocks).unwrap();
+    let old_stats = context.persisted_physical_stats(table_id).unwrap();
     assert_eq!(old_stats.columns.len(), 2);
     assert_eq!(old_stats.indexes.len(), 1);
 
@@ -590,9 +432,6 @@ fn alter_drop_keeps_old_history_and_removes_only_current_stats_items() {
     let current = context.persisted_physical_stats(table_id).unwrap();
     assert_eq!(current.columns.len(), 1);
     assert!(current.indexes.is_empty());
-    assert_eq!(context.history(table_id), history);
-    let (_, retained) = context.decode_historical_json_blocks(&blocks).unwrap();
-    assert_eq!(retained, old_stats);
 }
 
 /// 列使用量、ANALYZE 状态与 schema snapshot 可查询。
@@ -733,7 +572,6 @@ fn domain_schema_is_cross_session_and_uses_one_snapshot_version() {
 fn analyze_batch_save_failure_is_atomic_and_records_failed_jobs() {
     let store = CreateAnalyzeStatsStore();
     let mut testkit = TestKit::new(store.clone());
-    testkit.MustExec("set global tidb_enable_historical_stats = 1", Vec::new());
     testkit.MustExec("create table t1(a int)", Vec::new());
     testkit.MustExec("insert into t1 values (1)", Vec::new());
     testkit.MustExec("analyze table t1", Vec::new());
@@ -741,11 +579,9 @@ fn analyze_batch_save_failure_is_atomic_and_records_failed_jobs() {
     let context = testkit.AnalyzeStatsContext().unwrap();
     let table_id = context.table("test", "t1").unwrap().table_id;
     let current_before = context.physical_stats(table_id).unwrap();
-    let history_before = context.history(table_id);
     let killer = store.sql_killer();
 
     let mut clean_testkit = TestKit::new(store.clone());
-    clean_testkit.MustExec("set global tidb_enable_historical_stats = 1", Vec::new());
     clean_testkit.MustExec("create table clean_t(a int)", Vec::new());
     clean_testkit.MustExec("insert into clean_t values (9)", Vec::new());
     let clean_context = clean_testkit.AnalyzeStatsContext().unwrap();
@@ -767,7 +603,6 @@ fn analyze_batch_save_failure_is_atomic_and_records_failed_jobs() {
     drop(save_error);
     assert!(error.message().contains("save analyze result"));
     assert_eq!(context.physical_stats(table_id).unwrap(), current_before);
-    assert_eq!(context.history(table_id), history_before);
 
     let jobs = context.analyze_jobs();
     assert_eq!(jobs.len(), 3);
@@ -783,7 +618,6 @@ fn analyze_batch_save_failure_is_atomic_and_records_failed_jobs() {
         failed[0].fail_reason.as_deref(),
         Some("save analyze result to storage failed")
     );
-    assert_eq!(clean_context.history(clean_table_id).len(), 1);
     let clean_jobs = jobs
         .iter()
         .filter(|job| job.table == "clean_t")
@@ -800,20 +634,18 @@ fn analyze_batch_save_failure_is_atomic_and_records_failed_jobs() {
     assert!(clean_usage[0].last_analyzed_at.is_some());
 }
 
-/// 发布未知 profile 整批拒绝，无部分缓存/历史/job。
+/// 发布未知 profile 整批拒绝，无部分缓存/job。
 #[test]
-fn publish_rejects_unknown_profile_without_partial_cache_history_or_jobs() {
+fn publish_rejects_unknown_profile_without_partial_cache_or_jobs() {
     let (domain, session) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
     session
         .Execute("create table t(a int)")
         .expect("create canonical statistics table");
-    domain.set_historical_stats_enabled(true);
     let context = domain.stats_context();
     let table_id = context.table("test", "t").unwrap().table_id;
     let handle = domain.stats_handle();
     let mut handle = handle.lock().unwrap();
     let current_before = handle.stats_meta(table_id).cloned().unwrap();
-    let history_before = handle.historical_stats(table_id);
     let jobs_before = handle.analyze_jobs();
     let mut valid = current_before.clone();
     valid.realtime_count = 7;
@@ -825,17 +657,6 @@ fn publish_rejects_unknown_profile_without_partial_cache_history_or_jobs() {
         .expect_err("unknown second profile must reject the complete batch");
     assert!(error.to_string().contains("unknown statistics table"));
     assert_eq!(handle.stats_meta(table_id), Some(&current_before));
-    assert_eq!(handle.historical_stats(table_id), history_before);
-    assert_eq!(handle.analyze_jobs(), jobs_before);
-
-    let mut valid = current_before.clone();
-    valid.realtime_count = 11;
-    let error = handle
-        .publish_runtime_stats_with_source(100, vec![valid], Vec::new(), "")
-        .expect_err("invalid historical source must fail before any commit");
-    assert!(error.to_string().contains("source must not be empty"));
-    assert_eq!(handle.stats_meta(table_id), Some(&current_before));
-    assert_eq!(handle.historical_stats(table_id), history_before);
     assert_eq!(handle.analyze_jobs(), jobs_before);
 }
 

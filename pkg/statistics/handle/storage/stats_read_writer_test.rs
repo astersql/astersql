@@ -255,13 +255,9 @@ impl crate::StatsHandler for SlowUpdateFailureHandler {
     fn lease(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(2)
     }
-
-    fn record_historical_stats_meta(&self, _version: u64, _source: &str, _analyze: bool, _id: i64) {
-    }
 }
 
-/// A slow-save version refresh failure exposes the stable public Go error,
-/// rather than leaking the lower-level storage error.
+/// The slow-save error includes the original storage cause.
 #[test]
 fn slow_analyze_version_refresh_uses_canonical_error() {
     let store = std::sync::Arc::new(SlowUpdateFailureStore {
@@ -280,12 +276,33 @@ fn slow_analyze_version_refresh_uses_canonical_error() {
                 ..Default::default()
             },
             false,
-            "analyze",
         )
         .unwrap_err();
 
     assert_eq!(
         error.0,
-        "failed to update stats meta version during analyze result save. The system may be too busy. Please retry the operation later"
+        "failed to update stats meta version while saving statistics; the system may be too busy; please retry the operation later: mock update stats meta version failed"
+    );
+}
+
+#[test]
+fn update_stats_meta_version_for_gc_writes_only_current_meta() {
+    struct Handler(std::sync::Arc<RecordingStore>);
+    impl crate::StatsHandler for Handler {
+        fn store(&self) -> std::sync::Arc<dyn crate::SqlStore> {
+            self.0.clone()
+        }
+        fn lease(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+    }
+    let store = std::sync::Arc::new(RecordingStore::new());
+    let writer = crate::new_stats_read_writer(std::sync::Arc::new(Handler(store.clone())));
+    writer.update_stats_meta_version_for_gc(7).unwrap();
+    assert_eq!(
+        store.statements.lock().unwrap().as_slice(),
+        [
+            "update mysql.stats_meta set version = 321, last_stats_histograms_version = 321 where table_id in (7)"
+        ]
     );
 }

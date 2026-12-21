@@ -2,14 +2,14 @@
 
 use crate::analyze_worker::{
     AnalyzeSaveError, AnalyzeSaveResult, analyzeContext, analyzeJob, analyzeResults,
-    analyzeSaveStatsRuntime, newAnalyzeSaveStatsWorker, statsMetaHistorySource,
+    analyzeSaveStatsRuntime, newAnalyzeSaveStatsWorker,
 };
 use std::sync::{Arc, Mutex, mpsc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Event {
     KillCheck,
-    Save(i64, bool, statsMetaHistorySource),
+    Save(i64, bool),
     Finish(u64, Option<String>),
     Destroy(i64),
     SaveWarning(String),
@@ -59,12 +59,11 @@ impl analyzeSaveStatsRuntime for TestRuntime {
         _: &analyzeContext,
         result: &mut analyzeResults,
         analyze_snapshot: bool,
-        source: statsMetaHistorySource,
     ) -> AnalyzeSaveResult {
         if self.panic_on_save {
             panic!("save panic");
         }
-        self.record(Event::Save(result.tableID, analyze_snapshot, source));
+        self.record(Event::Save(result.tableID, analyze_snapshot));
         if self.save_error_table == Some(result.tableID) {
             Err(AnalyzeSaveError("save failed".into()))
         } else {
@@ -135,11 +134,11 @@ fn saves_and_finishes_each_result_before_returning_it_to_the_pool() {
         runtime.events(),
         vec![
             Event::KillCheck,
-            Event::Save(1, true, statsMetaHistorySource::Analyze),
+            Event::Save(1, true),
             Event::Finish(1, None),
             Event::Destroy(1),
             Event::KillCheck,
-            Event::Save(2, true, statsMetaHistorySource::Analyze),
+            Event::Save(2, true),
             Event::Finish(2, None),
             Event::Destroy(2),
         ]
@@ -160,12 +159,12 @@ fn save_failure_is_reported_once_but_later_results_are_still_saved() {
         runtime.events(),
         vec![
             Event::KillCheck,
-            Event::Save(1, false, statsMetaHistorySource::Analyze),
+            Event::Save(1, false),
             Event::SaveWarning("save failed".into()),
             Event::Finish(1, Some("save failed".into())),
             Event::Destroy(1),
             Event::KillCheck,
-            Event::Save(2, false, statsMetaHistorySource::Analyze),
+            Event::Save(2, false),
             Event::Finish(2, None),
             Event::Destroy(2),
         ]
@@ -190,7 +189,7 @@ fn kill_switches_to_drain_mode_with_the_same_error() {
         runtime.events(),
         vec![
             Event::KillCheck,
-            Event::Save(1, false, statsMetaHistorySource::Analyze),
+            Event::Save(1, false),
             Event::Finish(1, None),
             Event::Destroy(1),
             Event::KillCheck,

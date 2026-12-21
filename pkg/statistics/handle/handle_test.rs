@@ -53,16 +53,15 @@ impl HandleBackend for RecordingBackend {
 
 /// Go `Handle.Clear` only resets the cache, pending DDL events, session delta
 /// collectors and the system-schema ID cache. State owned by the embedded
-/// usage, analyze and history services remains intact.
+/// usage and analyze services remains intact.
 #[test]
 fn clear_preserves_embedded_service_state() {
     let backend = RecordingBackend::default();
     let session_resets = Arc::clone(&backend.session_resets);
     let mut handle = Handle::new(backend, false, false).expect("create handle");
-    handle.set_historical_enabled(true);
     handle.register_table_stats(7).expect("register table");
     handle
-        .publish_runtime_stats_with_source(
+        .publish_runtime_stats(
             11,
             vec![TableStats {
                 physical_id: 7,
@@ -70,9 +69,8 @@ fn clear_preserves_embedded_service_state() {
                 ..TableStats::default()
             }],
             Vec::new(),
-            "analyze",
         )
-        .expect("publish stats and history");
+        .expect("publish stats");
     handle.record_column_usage(RuntimeColumnUsage {
         table_id: 7,
         column_id: 1,
@@ -93,5 +91,4 @@ fn clear_preserves_embedded_service_state() {
     assert_eq!(session_resets.load(Ordering::Relaxed), 1);
     assert_eq!(handle.column_usage().len(), 1);
     assert_eq!(handle.analyze_jobs().len(), 1);
-    assert_eq!(handle.historical_stats(7).len(), 1);
 }

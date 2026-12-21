@@ -561,13 +561,36 @@ fn register_compatibility_vars() {
         Ok(())
     }));
     RegisterSysVar(adaptive_limit_scan);
-    let mut historical_stats = bool_var(
+    // Keep the global values readable for old configurations. No setter
+    // should start a worker or change retention of existing rows.
+    const REMOVED_STATS_WARNING: &str =
+        "the historical statistics feature has been removed, so this will have no effect";
+    for name in [
         vardef::TiDBEnableHistoricalStats,
-        false,
-        vardef::ScopeGlobal,
-    );
-    historical_stats.Depended = true;
-    RegisterSysVar(historical_stats);
+        vardef::TiDBEnableHistoricalStatsForCapture,
+    ] {
+        let mut switch = bool_var(name, false, vardef::ScopeGlobal);
+        switch.Validation = Some(Arc::new(|vars, normalized, _, _| {
+            if TiDBOptOn(normalized) {
+                vars.StmtCtx.append_warning(error(REMOVED_STATS_WARNING));
+            }
+            Ok(normalized.to_owned())
+        }));
+        RegisterSysVar(switch);
+    }
+    RegisterSysVar(SysVar {
+        Scope: vardef::ScopeGlobal,
+        Name: vardef::TiDBHistoricalStatsDuration.to_owned(),
+        Value: format_go_duration(vardef::DefTiDBHistoricalStatsDuration as i128),
+        Type: vardef::TypeDuration,
+        MinValue: 1_000_000_000,
+        MaxValue: 365 * 24 * 3_600_000_000_000,
+        Validation: Some(Arc::new(|vars, normalized, _, _| {
+            vars.StmtCtx.append_warning(error(REMOVED_STATS_WARNING));
+            Ok(normalized.to_owned())
+        })),
+        ..SysVar::default()
+    });
     let build_stats = int_var(
         vardef::TiDBBuildStatsConcurrency,
         vardef::DefBuildStatsConcurrency,

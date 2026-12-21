@@ -16,7 +16,6 @@ datum = { package = "astersql-types-datum", path = "../../types/internal/datum" 
 stmtctx = { package = "astersql-sessionctx-stmtctx", path = "../../sessionctx/stmtctx" }
 sqlkiller = { package = "astersql-util-sqlkiller", path = "../../util/sqlkiller" }
 "astersql-kv" = { package = "astersql-kv", path = "../../kv" }
-"astersql-statistics-handle-history" = { package = "astersql-statistics-handle-history", path = "history" }
 "astersql-statistics-handle-lockstats" = { package = "astersql-statistics-handle-lockstats", path = "lockstats" }
 "astersql-statistics-handle-storage" = { package = "astersql-statistics-handle-storage", path = "storage" }
 "astersql-statistics-handle-types" = { package = "astersql-statistics-handle-types", path = "types" }

@@ -79,7 +79,6 @@ pub fn execute_capture_task(
 pub struct PlanReplayerDumpInfo<S, F> {
     pub statements: Vec<S>,
     pub analyze: bool,
-    pub historical_stats_timestamp: u64,
     pub start_timestamp: u64,
     pub path: String,
     pub file: Option<F>,

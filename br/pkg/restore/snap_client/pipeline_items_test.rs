@@ -387,10 +387,19 @@ struct FlakyStatsHandler {
 impl StatsHandler for FlakyStatsHandler {
     fn SaveMetaToStorage(
         &self,
-        _source: &str,
-        _update_cache: bool,
-        _updates: &[model::MetaUpdate],
+        refresh_last_histogram_version: bool,
+        updates: &[model::MetaUpdate],
     ) -> crate::stubs::Result<()> {
+        assert!(!refresh_last_histogram_version);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            (
+                updates[0].PhysicalID,
+                updates[0].Count,
+                updates[0].ModifyCount
+            ),
+            (1, 2, 2)
+        );
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         if attempt < 2 {
             Err(Error::new("transient stats write failure"))

@@ -13,10 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::statistics_handler::{
-    NewStatsHandler, NewStatsHistoryHandler, NewStatsPriorityQueueHandler, StatisticsRuntime,
-    getSnapshotTableInfo,
-};
+use crate::statistics_handler::{NewStatsHandler, NewStatsPriorityQueueHandler, StatisticsRuntime};
 use std::collections::HashMap;
 
 #[derive(Debug, Default)]
@@ -24,11 +21,7 @@ struct Runtime {
     routes: HashMap<String, String>,
     queries: HashMap<String, Vec<String>>,
     current: Option<Result<String, String>>,
-    snapshot: Option<Result<String, String>>,
     dump: Option<Result<String, String>>,
-    enabled: Option<Result<bool, String>>,
-    parsed: Option<Result<u64, String>>,
-    history: Option<Result<String, String>>,
     priority: Option<Result<String, String>>,
     events: Vec<String>,
     written: Option<String>,
@@ -40,7 +33,6 @@ impl Runtime {
         self.routes.extend([
             ("db".into(), "test".into()),
             ("table".into(), "orders".into()),
-            ("snapshot".into(), "20260824123456".into()),
         ]);
         self
     }
@@ -66,18 +58,6 @@ impl StatisticsRuntime<String> for Runtime {
             .take()
             .unwrap_or_else(|| Ok(format!("current-{db}.{table}")))
     }
-    fn snapshot_table(
-        &mut self,
-        d: &String,
-        ts: u64,
-        db: &str,
-        table: &str,
-    ) -> Result<String, String> {
-        self.events.push(format!("snapshot:{d}:{ts}:{db}.{table}"));
-        self.snapshot
-            .take()
-            .unwrap_or_else(|| Ok(format!("snapshot-{db}.{table}")))
-    }
     fn dump_stats(
         &mut self,
         d: &String,
@@ -89,27 +69,6 @@ impl StatisticsRuntime<String> for Runtime {
             .push(format!("dump:{d}:{db}:{table}:{partitions}"));
         self.dump.take().unwrap_or_else(|| Ok("stats-json".into()))
     }
-    fn historical_stats_enabled(&mut self, d: &String) -> Result<bool, String> {
-        self.events.push(format!("enabled:{d}"));
-        self.enabled.take().unwrap_or(Ok(true))
-    }
-    fn parse_snapshot(&mut self, value: &str) -> Result<u64, String> {
-        self.events.push(format!("parse:{value}"));
-        self.parsed.take().unwrap_or(Ok(42))
-    }
-    fn dump_historical_stats(
-        &mut self,
-        d: &String,
-        db: &str,
-        table: &String,
-        ts: u64,
-    ) -> Result<String, String> {
-        self.events
-            .push(format!("historical:{d}:{db}:{table}:{ts}"));
-        self.history
-            .take()
-            .unwrap_or_else(|| Ok("history-json".into()))
-    }
     fn priority_queue_snapshot(&mut self, d: &String) -> Result<String, String> {
         self.events.push(format!("priority:{d}"));
         self.priority
@@ -119,13 +78,6 @@ impl StatisticsRuntime<String> for Runtime {
     fn invalid_boolean(&mut self, value: &str) -> String {
         self.events.push(format!("invalid:{value}"));
         format!("invalid boolean: {value}")
-    }
-    fn historical_stats_disabled(&mut self) -> String {
-        self.events.push("disabled".into());
-        "historical stats disabled".into()
-    }
-    fn log_snapshot_fallback(&mut self, error: &String) {
-        self.events.push(format!("fallback:{error}"));
     }
     fn write_data(&mut self, data: &String) {
         self.events.push(format!("data:{data}"));
@@ -222,91 +174,6 @@ fn current_stats_propagates_lookup_and_dump_errors() {
     NewStatsHandler("domain".into()).ServeHTTP(&mut dump);
     assert_eq!(dump.errors, ["dump failed"]);
     assert_eq!(dump.written, None);
-}
-
-#[test]
-fn history_uses_snapshot_table_and_writes_dump() {
-    let mut runtime = Runtime::default().routed();
-    NewStatsHistoryHandler("domain".into()).ServeHTTP(&mut runtime);
-    assert_eq!(runtime.written.as_deref(), Some("history-json"));
-    assert_eq!(
-        runtime.events,
-        [
-            "content-type",
-            "enabled:domain",
-            "parse:20260824123456",
-            "snapshot:domain:42:test.orders",
-            "historical:domain:test:snapshot-test.orders:42",
-            "data:history-json"
-        ]
-    );
-}
-
-#[test]
-fn history_rejects_disabled_unreadable_or_invalid_snapshot() {
-    let mut disabled = Runtime::default().routed();
-    disabled.enabled = Some(Ok(false));
-    NewStatsHistoryHandler("domain".into()).ServeHTTP(&mut disabled);
-    assert_eq!(disabled.errors, ["historical stats disabled"]);
-    assert!(!disabled.events.iter().any(|e| e.starts_with("parse:")));
-
-    let mut unreadable = Runtime::default().routed();
-    unreadable.enabled = Some(Err("setting failed".into()));
-    NewStatsHistoryHandler("domain".into()).ServeHTTP(&mut unreadable);
-    assert_eq!(unreadable.errors, ["setting failed"]);
-
-    let mut invalid = Runtime::default().routed();
-    invalid.parsed = Some(Err("bad snapshot".into()));
-    NewStatsHistoryHandler("domain".into()).ServeHTTP(&mut invalid);
-    assert_eq!(invalid.errors, ["bad snapshot"]);
-    assert!(!invalid.events.iter().any(|e| e.starts_with("snapshot:")));
-}
-
-#[test]
-fn history_logs_snapshot_failure_and_falls_back_to_current_table() {
-    let mut runtime = Runtime::default().routed();
-    runtime.snapshot = Some(Err("snapshot unavailable".into()));
-    NewStatsHistoryHandler("domain".into()).ServeHTTP(&mut runtime);
-    assert!(
-        runtime
-            .events
-            .contains(&"fallback:snapshot unavailable".into())
-    );
-    assert!(
-        runtime
-            .events
-            .contains(&"current:domain:test.orders".into())
-    );
-    assert!(
-        runtime
-            .events
-            .contains(&"historical:domain:test:current-test.orders:42".into())
-    );
-    assert_eq!(runtime.written.as_deref(), Some("history-json"));
-}
-
-#[test]
-fn history_propagates_fallback_lookup_and_dump_errors() {
-    let mut lookup = Runtime::default().routed();
-    lookup.snapshot = Some(Err("snapshot unavailable".into()));
-    lookup.current = Some(Err("current unavailable".into()));
-    NewStatsHistoryHandler("domain".into()).ServeHTTP(&mut lookup);
-    assert_eq!(lookup.errors, ["current unavailable"]);
-    assert!(!lookup.events.iter().any(|e| e.starts_with("historical:")));
-
-    let mut dump = Runtime::default().routed();
-    dump.history = Some(Err("history dump failed".into()));
-    NewStatsHistoryHandler("domain".into()).ServeHTTP(&mut dump);
-    assert_eq!(dump.errors, ["history dump failed"]);
-    assert_eq!(dump.written, None);
-}
-
-#[test]
-fn snapshot_helper_delegates_all_arguments() {
-    let mut runtime = Runtime::default();
-    let table = getSnapshotTableInfo(&"domain".into(), 99, "db", "table", &mut runtime).unwrap();
-    assert_eq!(table, "snapshot-db.table");
-    assert_eq!(runtime.events, ["snapshot:domain:99:db.table"]);
 }
 
 #[test]

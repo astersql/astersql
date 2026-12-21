@@ -15,12 +15,11 @@
 
 // 表级 LOCK/UNLOCK STATS 集成测试（对应 Go `lock_table_stats_test.go`）。
 //
-// 验证：锁定后 ANALYZE 跳过且统计不变；历史统计 meta 在锁定期不写入；
+// 验证：锁定后 ANALYZE 跳过且统计不变；
 // 重复加锁/解锁告警；多表批量锁定；DROP/TRUNCATE 后锁信息 GC；
 // 分区表整表锁定与解锁时全局 count 回写；锁定期 delta 可为负。
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -174,7 +173,7 @@ fn assert_columns_eventually_initialized(domain: &Domain, physical_id: i64) {
     }
 }
 
-/// 表级锁定：ANALYZE 跳过、统计不变；锁定期不写历史 meta；解锁后可更新。
+/// 表级锁定：ANALYZE 跳过、统计不变；解锁后可更新。
 #[test]
 fn test_lock_and_unlock_table_stats() {
     let (_store, domain, mut testkit, table) = setup_table();
@@ -184,7 +183,6 @@ fn test_lock_and_unlock_table_stats() {
         .expect("initial table statistics");
     assert_columns_initialized(&domain, table.ID);
 
-    exec(&mut testkit, "set @@tidb_enable_historical_stats = on");
     exec(&mut testkit, "lock stats t");
     query(&testkit, SELECT_TABLE_LOCK_SQL).Check(vec![vec!["1"]]);
 
@@ -205,16 +203,8 @@ fn test_lock_and_unlock_table_stats() {
         .expect("query locked tables");
     assert_eq!(locked_tables.len(), 1);
 
-    // 锁定期 flush 不应新增历史统计版本；用 failpoint 守卫确保路径可观测。
     exec(&mut testkit, "insert into t(a, b) values(3,'c')");
-    let history_before_flush = domain.stats_context().history(table.ID).len();
-    let historical_meta_guard = domain.EnablePanicWhenRecordingHistoricalStatsMetaForTest();
     exec(&mut testkit, "flush stats_delta *.*");
-    assert_eq!(
-        domain.stats_context().history(table.ID).len(),
-        history_before_flush
-    );
-    drop(historical_meta_guard);
     exec(&mut testkit, "unlock stats t");
     query(&testkit, SELECT_TABLE_LOCK_SQL).Check(vec![vec!["0"]]);
 
@@ -227,78 +217,6 @@ fn test_lock_and_unlock_table_stats() {
             .realtime_count,
         3
     );
-}
-
-/// 历史 meta failpoint 必须在 TestKit worker 线程可见（跨线程传播）。
-#[test]
-fn historical_meta_failpoint_crosses_testkit_worker_thread() {
-    let (_store, domain, mut testkit, _table) = setup_table();
-    exec(&mut testkit, "set @@tidb_enable_historical_stats = on");
-    exec(&mut testkit, "insert into t(a, b) values(1,'a')");
-    let historical_meta_guard = domain.EnablePanicWhenRecordingHistoricalStatsMetaForTest();
-
-    let flush = catch_unwind(AssertUnwindSafe(|| {
-        exec(&mut testkit, "flush stats_delta *.*");
-    }));
-
-    assert!(
-        flush.is_err(),
-        "historical-meta failpoint must be visible in the TestKit worker thread"
-    );
-    drop(historical_meta_guard);
-}
-
-/// 创建历史 meta failpoint 测试所需的最小真实 Domain 与表。
-fn setup_historical_meta_failpoint_domain() -> (Arc<AnalyzeStatsStore>, Arc<Domain>, TestKit) {
-    setup_common_tests();
-    let (store, domain) = CreateMockStoreAndDomain();
-    let mut testkit = TestKit::new(store.clone());
-    exec(&mut testkit, "use test");
-    exec(
-        &mut testkit,
-        "create table t(a int, b varchar(10), index idx_b (b))",
-    );
-    (store, domain, testkit)
-}
-
-/// 多个 Domain 各自启用历史 meta failpoint，互不串扰（按 Domain 作用域）。
-#[test]
-fn concurrent_historical_meta_failpoint_guards_are_domain_scoped() {
-    let first_setup = thread::spawn(setup_historical_meta_failpoint_domain);
-    let second_setup = thread::spawn(setup_historical_meta_failpoint_domain);
-    let (_first_store, first_domain, mut first) =
-        first_setup.join().expect("first failpoint domain setup");
-    let (_second_store, second_domain, mut second) =
-        second_setup.join().expect("second failpoint domain setup");
-    exec(&mut first, "set @@tidb_enable_historical_stats = on");
-    exec(&mut second, "set @@tidb_enable_historical_stats = on");
-    exec(&mut first, "insert into t(a, b) values(1,'first')");
-    exec(&mut second, "insert into t(a, b) values(1,'second')");
-    let first_guard = first_domain.EnablePanicWhenRecordingHistoricalStatsMetaForTest();
-    let second_guard = second_domain.EnablePanicWhenRecordingHistoricalStatsMetaForTest();
-    let barrier = Arc::new(Barrier::new(2));
-
-    let first_barrier = Arc::clone(&barrier);
-    let first_flush = thread::spawn(move || {
-        first_barrier.wait();
-        catch_unwind(AssertUnwindSafe(|| {
-            exec(&mut first, "flush stats_delta *.*");
-        }))
-        .is_err()
-    });
-    let second_barrier = Arc::clone(&barrier);
-    let second_flush = thread::spawn(move || {
-        second_barrier.wait();
-        catch_unwind(AssertUnwindSafe(|| {
-            exec(&mut second, "flush stats_delta *.*");
-        }))
-        .is_err()
-    });
-
-    assert!(first_flush.join().expect("first failpoint worker"));
-    assert!(second_flush.join().expect("second failpoint worker"));
-    drop(first_guard);
-    drop(second_guard);
 }
 
 /// 分区表整表锁定：全局+各分区共 3 条锁；ANALYZE 跳过；解锁后清空。

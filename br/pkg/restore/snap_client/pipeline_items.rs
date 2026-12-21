@@ -480,7 +480,7 @@ impl statsMetaItemBuffer {
     ) -> Result<()> {
         let mut last_error = None;
         for attempt in 0..8 {
-            match stats_handler.SaveMetaToStorage("br restore", false, meta_updates) {
+            match stats_handler.SaveMetaToStorage(false, meta_updates) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     log::Error("failed to save meta to storage");

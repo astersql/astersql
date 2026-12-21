@@ -16,7 +16,7 @@
 // Schema 变更事件订阅者：按 DDL 类型维护统计元数据。
 //
 // 在创建/截断/删除表或分区、加列、交换分区等 schema 变更后，向统计后端
-// 插入伪统计、延迟删除（更新版本）、调整全局行数增量，并可选记录历史统计元数据。
+// 插入伪统计、延迟删除（更新版本）、调整全局行数增量。
 // 对应 Go `statistics/handle/ddl` 中的 subscriber 逻辑。
 
 use std::collections::HashSet;
@@ -146,26 +146,16 @@ pub enum SchemaChangeEvent {
 pub trait StatsBackend {
     /// 当前会话的分区裁剪模式。
     fn prune_mode(&mut self) -> Result<PartitionPruneMode, Error>;
-    /// 是否启用历史统计（historical stats）。
-    fn historical_stats_enabled(&mut self) -> Result<bool, Error>;
-    /// 指定物理表的统计缓存是否已初始化。
-    fn cache_initialized(&self, physical_id: i64) -> bool;
-    /// 为物理表插入伪表级统计，返回写入用的 start_ts。
-    fn insert_table_stats(&mut self, table: &TableInfo, physical_id: i64) -> Result<u64, Error>;
+    /// 为物理表插入伪表级统计。
+    fn insert_table_stats(&mut self, table: &TableInfo, physical_id: i64) -> Result<(), Error>;
     /// 为物理表插入列级伪统计。
     fn insert_column_stats(
         &mut self,
         physical_id: i64,
         columns: &[ColumnInfo],
-    ) -> Result<u64, Error>;
+    ) -> Result<(), Error>;
     /// 更新 stats_meta 版本（延迟删除语义）。
     fn update_stats_meta_version(&mut self, physical_id: i64) -> Result<u64, Error>;
-    /// 记录历史统计元数据。
-    fn record_historical_stats_meta(
-        &mut self,
-        physical_id: i64,
-        start_ts: u64,
-    ) -> Result<(), Error>;
     /// 读取物理表的 (count, modify_count)。
     fn stats_meta(&mut self, physical_id: i64) -> Result<Option<(i64, i64)>, Error>;
     /// 当前被锁定统计的表集合。
@@ -401,33 +391,19 @@ impl<B: StatsBackend> Subscriber<B> {
         Ok(ids)
     }
 
-    /// 插入表级伪统计并按需记录历史元数据。
+    /// 插入表级伪统计。
     fn insert_stats_for_physical_id(&mut self, table: &TableInfo, id: i64) -> Result<(), Error> {
-        let start_ts = self.backend.insert_table_stats(table, id)?;
-        self.record_historical_stats_meta(id, start_ts)
+        self.backend.insert_table_stats(table, id)
     }
 
-    /// 插入列级伪统计并按需记录历史元数据。
+    /// 插入列级伪统计。
     fn insert_stats_for_columns(&mut self, id: i64, columns: &[ColumnInfo]) -> Result<(), Error> {
-        let start_ts = self.backend.insert_column_stats(id, columns)?;
-        self.record_historical_stats_meta(id, start_ts)
+        self.backend.insert_column_stats(id, columns)
     }
 
     /// 延迟删除：只推进 stats_meta 版本，真实清理由后续 GC 完成。
     fn delayed_delete_stats_for_physical_id(&mut self, id: i64) -> Result<(), Error> {
-        let start_ts = self.backend.update_stats_meta_version(id)?;
-        self.record_historical_stats_meta(id, start_ts)
-    }
-
-    /// 在启用历史统计且缓存已初始化时写入历史元数据。
-    fn record_historical_stats_meta(&mut self, id: i64, start_ts: u64) -> Result<(), Error> {
-        if start_ts == 0
-            || !self.backend.historical_stats_enabled()?
-            || !self.backend.cache_initialized(id)
-        {
-            return Ok(());
-        }
-        self.backend.record_historical_stats_meta(id, start_ts)
+        self.backend.update_stats_meta_version(id).map(|_| ())
     }
 
     /// 删除分区后从全局行数扣减被删分区的 count。

@@ -1341,7 +1341,7 @@ pub const TiDBGCScanLockMode: &str = "tidb_gc_scan_lock_mode";
 pub const TiDBGCMaxWaitTime: &str = "tidb_gc_max_wait_time";
 // TiDBEnableEnhancedSecurity restricts SUPER users from certain operations.
 pub const TiDBEnableEnhancedSecurity: &str = "tidb_enable_enhanced_security";
-// TiDBEnableHistoricalStats enables the historical statistics feature (default off)
+// TiDBEnableHistoricalStats is retained for backward compatibility
 pub const TiDBEnableHistoricalStats: &str = "tidb_enable_historical_stats";
 // TiDBPersistAnalyzeOptions persists analyze options for later analyze and auto-analyze
 pub const TiDBPersistAnalyzeOptions: &str = "tidb_persist_analyze_options";
@@ -1469,9 +1469,9 @@ pub const TiDBTTLDeleteWorkerCount: &str = "tidb_ttl_delete_worker_count";
 pub const PasswordReuseHistory: &str = "password_history";
 // PasswordReuseTime limit how long passwords can be reused.
 pub const PasswordReuseTime: &str = "password_reuse_interval";
-// TiDBHistoricalStatsDuration indicates the duration to remain tidb historical stats
+// TiDBHistoricalStatsDuration is retained for backward compatibility
 pub const TiDBHistoricalStatsDuration: &str = "tidb_historical_stats_duration";
-// TiDBEnableHistoricalStatsForCapture indicates whether use historical stats in plan replayer capture
+// TiDBEnableHistoricalStatsForCapture is retained for backward compatibility
 pub const TiDBEnableHistoricalStatsForCapture: &str = "tidb_enable_historical_stats_for_capture";
 // TiDBEnableResourceControl indicates whether resource control feature is enabled
 pub const TiDBEnableResourceControl: &str = "tidb_enable_resource_control";
@@ -1982,7 +1982,6 @@ pub const DefPasswordReuseTime: i64 = 0;
 pub const DefMaxUserConnections: i64 = 0;
 pub const DefTiDBStoreBatchSize: i64 = 4;
 pub const DefTiDBHistoricalStatsDuration: i64 = 7 * 24 * 3_600_000_000_000;
-pub const DefTiDBEnableHistoricalStatsForCapture: bool = false;
 pub const DefTiDBTTLJobScheduleWindowStartTime: &str = "00:00 +0000";
 pub const DefTiDBTTLJobScheduleWindowEndTime: &str = "23:59 +0000";
 pub const DefTiDBTTLScanWorkerCount: i64 = 4;
@@ -2218,10 +2217,6 @@ pub static IsSandBoxModeEnabled: AtomicBoolValue = AtomicBoolValue::new(false);
 pub static MaxUserConnectionsValue: AtomicU32Value =
     AtomicU32Value::new(DefMaxUserConnections as u32);
 pub static MaxPreparedStmtCountValue: AtomicI64Value = AtomicI64Value::new(DefMaxPreparedStmtCount);
-pub static HistoricalStatsDuration: AtomicI64Value =
-    AtomicI64Value::new(DefTiDBHistoricalStatsDuration);
-pub static EnableHistoricalStatsForCapture: AtomicBoolValue =
-    AtomicBoolValue::new(DefTiDBEnableHistoricalStatsForCapture);
 pub static TTLRunningTasks: AtomicI32Value = AtomicI32Value::new(DefTiDBTTLRunningTasks as i32);
 pub static EnableResourceControl: AtomicBoolValue = AtomicBoolValue::new(false);
 pub static PagingSizeBytes: AtomicI64Value = AtomicI64Value::new(DefPagingSizeBytes);

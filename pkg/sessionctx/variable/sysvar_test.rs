@@ -2932,3 +2932,28 @@ fn port_f95ec32c8c_sysvar_cache_values() {
         UnregisterSysVar(name);
     }
 }
+
+#[test]
+fn TestRemovedHistoricalStatsVarsWarn() {
+    for (name, input, expected, count) in [
+        (vardef::TiDBEnableHistoricalStats, "ON", "ON", 1),
+        (vardef::TiDBEnableHistoricalStats, "OFF", "OFF", 0),
+        (vardef::TiDBEnableHistoricalStatsForCapture, "ON", "ON", 1),
+        (vardef::TiDBEnableHistoricalStatsForCapture, "OFF", "OFF", 0),
+        (vardef::TiDBHistoricalStatsDuration, "24h", "24h0m0s", 1),
+    ] {
+        let (mut vars, _) = session();
+        let sv = sysvar(name);
+        assert_eq!(
+            sv.Validate(&mut vars, input, vardef::ScopeGlobal).unwrap(),
+            expected
+        );
+        assert_eq!(vars.StmtCtx.warnings().len(), count);
+        for w in vars.StmtCtx.warnings() {
+            assert!(
+                w.to_string()
+                    .contains("the historical statistics feature has been removed")
+            );
+        }
+    }
+}

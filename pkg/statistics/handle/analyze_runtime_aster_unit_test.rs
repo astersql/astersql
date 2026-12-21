@@ -2,7 +2,7 @@
 
 // Handle / RuntimeStatsBuilder 相关的 Aster 单元测试。
 //
-// 覆盖统计租约（lease）、强制 delta flush、ANALYZE 后元数据与历史版本、
+// 覆盖统计租约（lease）、强制 delta flush、ANALYZE 后元数据版本、
 // 时区敏感直方图边界编码、复合索引 TopN，以及 RuntimeStatsBuilder 的内存记账释放。
 
 use std::sync::Arc;
@@ -119,9 +119,9 @@ fn handle_exposes_lease_and_forced_delta_flush() {
     ResetDumpStatsDeltaRatio();
 }
 
-/// 验证注册表、记录 DML 增量、ANALYZE 发布后 realtime/modify/version 与历史 stats 一致。
+/// 验证注册表、记录 DML 增量、ANALYZE 发布后 realtime/modify/version 正确。
 #[test]
-fn canonical_handle_context_observes_live_analyze_and_history_state() {
+fn canonical_handle_context_observes_live_analyze_state() {
     let handle = Arc::new(Mutex::new(
         Handle::new(RecordingBackend::default(), false, true).expect("create stats handle"),
     ));
@@ -156,16 +156,6 @@ fn canonical_handle_context_observes_live_analyze_and_history_state() {
     assert_eq!(current.realtime_count, 3);
     assert_eq!(current.modify_count, 0);
     assert_eq!(current.version, version);
-    assert_eq!(
-        context
-            .lock()
-            .unwrap()
-            .historical_stats(42)
-            .last()
-            .unwrap()
-            .version,
-        version
-    );
 }
 
 /// 验证 RuntimeStatsBuilder：时区影响时间戳边界、文本排序规则、复合索引 TopN 形状与非法 Offset 报错。

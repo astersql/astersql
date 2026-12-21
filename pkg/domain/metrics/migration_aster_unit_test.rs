@@ -21,8 +21,7 @@
 use std::sync::Mutex;
 
 use astersql_domain_metrics::domain_metrics::{
-    GenerateHistoricalStatsFailedCounter, GenerateHistoricalStatsSuccessCounter, InitMetricsVars,
-    PlanReplayerCaptureTaskDiscardCounter, PlanReplayerCaptureTaskSendCounter,
+    InitMetricsVars, PlanReplayerCaptureTaskDiscardCounter, PlanReplayerCaptureTaskSendCounter,
     PlanReplayerDumpTaskFailed, PlanReplayerDumpTaskSuccess, PlanReplayerRegisterTaskGauge,
 };
 
@@ -53,18 +52,6 @@ fn init_binds_all_go_label_pairs_to_the_shared_vectors() {
     let _guard = TEST_LOCK.lock().unwrap();
     initialize();
 
-    GenerateHistoricalStatsSuccessCounter
-        .read()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .inc_by(1.0);
-    GenerateHistoricalStatsFailedCounter
-        .read()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .inc_by(2.0);
     PlanReplayerDumpTaskSuccess
         .read()
         .unwrap()
@@ -91,18 +78,6 @@ fn init_binds_all_go_label_pairs_to_the_shared_vectors() {
         .inc_by(6.0);
 
     unsafe {
-        let historical = astersql_domain_metrics::stats::HistoricalStatsCounter
-            .as_ref()
-            .unwrap();
-        assert_eq!(
-            historical.with_label_values(&["generate", "success"]).get(),
-            1.0
-        );
-        assert_eq!(
-            historical.with_label_values(&["generate", "fail"]).get(),
-            2.0
-        );
-
         let replayer = astersql_domain_metrics::stats::PlanReplayerTaskCounter
             .as_ref()
             .unwrap();
@@ -141,7 +116,6 @@ fn register_gauge_shares_the_go_package_handle_and_reinit_rebinds() {
     }
     InitMetricsVars();
 
-    assert_eq!(counter_value(&GenerateHistoricalStatsSuccessCounter), 0.0);
     assert_eq!(
         PlanReplayerRegisterTaskGauge
             .read()

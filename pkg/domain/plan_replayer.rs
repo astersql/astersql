@@ -55,8 +55,6 @@ pub struct PlanReplayerDumpTask {
     pub statements: Vec<String>,
     /// 是否执行 `EXPLAIN ANALYZE`（带真实执行统计）。
     pub analyze: bool,
-    /// 历史统计快照时间戳；0 表示用最新统计。
-    pub historical_stats_ts: u64,
     /// 优化器 debug trace 载荷。
     pub debug_trace: Vec<String>,
     /// dump 文件名（亦用作 status 表 token）。

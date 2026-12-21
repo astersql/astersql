@@ -129,12 +129,8 @@ pub trait PlanReplaySource {
     }
     /// `SHOW CREATE` 结果文本。
     fn show_create(&self, table: &TableNamePair) -> Result<String, String>;
-    /// 导出表统计；可选返回 fallback 警告信息。
-    fn stats(
-        &self,
-        table: &TableNamePair,
-        historical_ts: u64,
-    ) -> Result<(String, Option<String>), String>;
+    /// 导出当前表统计。
+    fn stats(&self, table: &TableNamePair) -> Result<String, String>;
     /// 统计信息内存状态文本。
     fn stats_memory_status(&self, table: &TableNamePair) -> Result<String, String>;
     /// TiFlash 副本描述。
@@ -158,26 +154,16 @@ pub trait PlanReplaySource {
 pub fn dump_plan_replayer_info(
     source: &dyn PlanReplaySource,
     task: &PlanReplayerDumpTask,
-    historical_stats_for_capture_enabled: bool,
 ) -> Result<(ReplayArchive, Vec<PlanReplayerStatusRecord>), String> {
     let mut archive = ReplayArchive::default();
     let sql_meta = format!(
-        "startTS = {}\nisCapture = {}\nisContinues = {}\nsqlDigest = {:?}\nplanDigest = {:?}\nenableHistoricalStats = {}\n",
+        "startTS = {}\nisCapture = {}\nisContinues = {}\nsqlDigest = {:?}\nplanDigest = {:?}\n",
         task.start_ts,
         task.is_capture,
         task.is_continuous_capture,
         task.key.sql_digest,
         task.key.plan_digest,
-        historical_stats_for_capture_enabled,
     );
-    let sql_meta = if task.historical_stats_ts > 0 {
-        format!(
-            "{sql_meta}historicalStatsTS = {}\n",
-            task.historical_stats_ts
-        )
-    } else {
-        sql_meta
-    };
     archive.write(PLAN_REPLAYER_SQL_META_FILE, sql_meta)?;
     archive.write(PLAN_REPLAYER_CONFIG_FILE, source.config()?)?;
     archive.write(PLAN_REPLAYER_META_FILE, source.metadata()?)?;
@@ -206,9 +192,6 @@ pub fn dump_plan_replayer_info(
     let mut schema_meta = String::new();
     let mut tiflash = String::new();
     let mut errors = Vec::new();
-    // 持续 capture 且启用历史统计时跳过即时 stats，避免与历史路径冲突。
-    let skip_stats =
-        task.is_capture && task.is_continuous_capture && historical_stats_for_capture_enabled;
     for table in &tables {
         let safe = format!("{}.{}", table.database, table.table);
         let schema_path = if table.is_view {
@@ -231,12 +214,9 @@ pub fn dump_plan_replayer_info(
                 source.stats_memory_status(table)?,
             )?;
         }
-        if !table.is_view && !skip_stats {
-            let (stats, fallback) = source.stats(table, task.historical_stats_ts)?;
+        if !table.is_view {
+            let stats = source.stats(table)?;
             archive.write(format!("stats/{safe}.json"), stats)?;
-            if let Some(message) = fallback {
-                errors.push(message);
-            }
         }
     }
     archive.write(

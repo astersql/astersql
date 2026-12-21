@@ -344,7 +344,6 @@ fn dump_info(statements: &[&str]) -> PlanReplayerDumpInfo<String, Vec<u8>> {
     PlanReplayerDumpInfo {
         statements: statements.iter().map(|sql| (*sql).to_owned()).collect(),
         analyze: false,
-        historical_stats_timestamp: 0,
         start_timestamp: 0,
         path: String::new(),
         file: None,

@@ -7819,6 +7819,27 @@ impl ConcreteSession {
                 astersql_sessionctx_vardef::InstancePlanCacheReservedPercentage.Store(percentage);
                 continue;
             }
+            if matches!(
+                name.as_str(),
+                astersql_sessionctx_vardef::TiDBEnableHistoricalStats
+                    | astersql_sessionctx_vardef::TiDBEnableHistoricalStatsForCapture
+                    | astersql_sessionctx_vardef::TiDBHistoricalStatsDuration
+            ) {
+                let scope = if is_global {
+                    astersql_sessionctx_vardef::ScopeGlobal
+                } else {
+                    astersql_sessionctx_vardef::ScopeSession
+                };
+                let (normalized, warnings) = self
+                    .session_vars
+                    .ValidateAndSetGlobalSystemVar(&name, value.trim_matches(['\'', '"']), scope)
+                    .map_err(|error| SessionError::new(error.to_string()))?;
+                for warning in warnings {
+                    self.set_warning(warning.to_string());
+                }
+                self.domain.set_global_system_variable(&name, &normalized);
+                continue;
+            }
             if name == astersql_sessionctx_vardef::TiDBMergePartitionStatsConcurrency {
                 let (normalized, warnings) = self
                     .session_vars
@@ -7942,10 +7963,6 @@ impl ConcreteSession {
                         ));
                     }
                     astersql_sessionctx_variable::vardef::VarTiDBSuperReadOnly.Store(enabled);
-                }
-                "tidb_enable_historical_stats" => {
-                    let enabled = matches!(value.to_lowercase().as_str(), "1" | "on" | "true");
-                    self.domain.set_historical_stats_enabled(enabled);
                 }
                 "tidb_server_memory_limit" => {
                     if !variable.IsGlobal {

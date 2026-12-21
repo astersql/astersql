@@ -15,37 +15,11 @@
 //
 // Plan Replayer 用于捕获某次 SQL 的执行计划、统计信息与 schema，便于离线复现与诊断。
 // 本模块对齐 Go 侧 `optimizor.PlanReplayerHandler`：先查本地 dump 文件，不存在则向集群其他
-// TiDB 节点转发；对 capture 类包还会按快照（snapshot）注入历史统计信息。
+// TiDB 节点转发，保留原始归档内容。
 
 #![allow(dead_code, non_snake_case, non_camel_case_types)]
 
-use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-
-use astersql_domain::plan_replayer_dump::{
-    PLAN_REPLAYER_SCHEMA_META_FILE, PLAN_REPLAYER_SQL_META_FILE,
-};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-/// 内存中的 zip 归档：条目名到内容字节的有序映射。
-pub struct Archive {
-    pub entries: BTreeMap<String, Vec<u8>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-/// 表的基本元数据：表 ID、库名与表名。
-pub struct TableMeta {
-    pub id: i64,
-    pub database: String,
-    pub table: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-/// 归档内一张表的信息，可附带历史统计 JSON。
-pub struct tblInfo {
-    pub info: TableMeta,
-    pub json_stats: Option<Vec<u8>>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// 集群中一个 TiDB 节点的状态服务地址（IP + status 端口）。
@@ -73,7 +47,7 @@ pub struct downloadFileHandler {
     pub downloaded_filename: String,
 }
 
-/// Plan Replayer 运行时依赖：目录、拓扑、HTTP、zip 编解码与统计导出等。
+/// Plan Replayer 运行时依赖：目录、拓扑、HTTP、文件下载等。
 pub trait PlanReplayerRuntime {
     type Error;
 
@@ -84,15 +58,6 @@ pub trait PlanReplayerRuntime {
     fn read_local_file(&mut self, path: &Path) -> Result<Option<Vec<u8>>, Self::Error>;
     fn topology(&mut self) -> Result<Vec<Topology>, Self::Error>;
     fn http_get(&mut self, url: &str) -> Result<RemoteResponse, Self::Error>;
-    fn decode_zip(&mut self, content: &[u8]) -> Result<Archive, Self::Error>;
-    fn encode_zip(&mut self, archive: &Archive) -> Result<Vec<u8>, Self::Error>;
-    fn resolve_table(&mut self, database: &str, table: &str) -> Result<TableMeta, Self::Error>;
-    fn dump_historical_stats(
-        &mut self,
-        table: &TableMeta,
-        snapshot: u64,
-    ) -> Result<Vec<u8>, Self::Error>;
-    fn invalid_data(&mut self, message: &str) -> Self::Error;
     fn set_header(&mut self, name: &str, value: &str);
     fn write_status(&mut self, status: u16);
     fn write_body(&mut self, body: &[u8]) -> Result<(), Self::Error>;
@@ -119,6 +84,14 @@ impl PlanReplayerHandler {
     /// 处理 dump 下载请求：组装 downloadFileHandler 并调用 handleDownloadFile。
     pub fn ServeHTTP<R: PlanReplayerRuntime>(&self, runtime: &mut R) {
         let file_name = runtime.route_file_name();
+        if file_name.starts_with("capture_replayer_") {
+            runtime.log(
+                "legacy plan replayer capture file may have no statistics",
+                &file_name,
+                &self.address,
+                runtime.forwarded(),
+            );
+        }
         let handler = downloadFileHandler {
             scheme: runtime.internal_http_scheme(),
             file_path: filepath_join(&runtime.plan_replayer_directory(), &file_name),
@@ -141,13 +114,7 @@ pub fn handleDownloadFile<R: PlanReplayerRuntime>(
 ) -> Result<(), R::Error> {
     let forwarded = runtime.forwarded();
     let local_address = join_host_port(&handler.address, handler.status_port);
-    // 本地命中：capture 包需注入历史统计后再作为 zip 返回。
-    if let Some(mut content) = runtime.read_local_file(&handler.file_path)? {
-        if handler.downloaded_filename == "plan_replayer"
-            && handler.file_name.starts_with("capture_replayer")
-        {
-            content = handlePlanReplayerCaptureFile(&content, runtime)?;
-        }
+    if let Some(content) = runtime.read_local_file(&handler.file_path)? {
         write_zip_response(runtime, &handler.downloaded_filename, &content)?;
         runtime.log(
             "return dump file successfully",
@@ -223,104 +190,6 @@ fn write_zip_response<R: PlanReplayerRuntime>(
         &format!("attachment; filename=\"{downloaded_filename}.zip\""),
     );
     runtime.write_body(content)
-}
-
-/// 处理 capture_replayer 包：解析 SQL meta 中的 start_ts，导出历史统计并写回 zip。
-pub fn handlePlanReplayerCaptureFile<R: PlanReplayerRuntime>(
-    content: &[u8],
-    runtime: &mut R,
-) -> Result<Vec<u8>, R::Error> {
-    let mut archive = runtime.decode_zip(content)?;
-    let snapshot = loadSQLMetaFile(&archive, runtime)?;
-    // 无有效快照时间戳则无需注入历史统计，原样返回。
-    if snapshot == 0 {
-        return Ok(content.to_vec());
-    }
-    let mut tables = loadSchemaMeta(&archive, runtime)?;
-    for table in tables.values_mut() {
-        table.json_stats = Some(runtime.dump_historical_stats(&table.info, snapshot)?);
-    }
-    dumpJSONStatsIntoZipInMemory(&mut archive, &tables, runtime)
-}
-
-/// 从 `sql_meta.toml` 解析 `startTS`（事务开始时间戳，用于历史统计快照）；缺失则返回 0。
-pub fn loadSQLMetaFile<R: PlanReplayerRuntime>(
-    archive: &Archive,
-    runtime: &mut R,
-) -> Result<u64, R::Error> {
-    let Some(content) = archive.entries.get(PLAN_REPLAYER_SQL_META_FILE) else {
-        return Ok(0);
-    };
-    let text =
-        std::str::from_utf8(content).map_err(|_| runtime.invalid_data("invalid SQL meta UTF-8"))?;
-    let mut start_ts = None;
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        // startTS 对应该次捕获的事务开始时间戳（TSO）。
-        if key.trim() == "startTS" {
-            start_ts = Some(
-                value
-                    .trim()
-                    .trim_matches(['\'', '"'])
-                    .parse()
-                    .map_err(|_| runtime.invalid_data("invalid startTS"))?,
-            );
-            break;
-        }
-    }
-    start_ts.ok_or_else(|| runtime.invalid_data("missing startTS"))
-}
-
-/// 从 `schema/schema_meta.txt` 解析库表列表并解析为 TableMeta。
-pub fn loadSchemaMeta<R: PlanReplayerRuntime>(
-    archive: &Archive,
-    runtime: &mut R,
-) -> Result<HashMap<i64, tblInfo>, R::Error> {
-    let Some(content) = archive
-        .entries
-        .get(&format!("schema/{PLAN_REPLAYER_SCHEMA_META_FILE}"))
-    else {
-        return Ok(HashMap::new());
-    };
-    let text = std::str::from_utf8(content)
-        .map_err(|_| runtime.invalid_data("invalid schema meta UTF-8"))?;
-    let mut tables = HashMap::new();
-    for row in text.lines() {
-        let mut fields = row.split(';');
-        let (Some(database), Some(table)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let info = runtime.resolve_table(database, table)?;
-        tables.insert(
-            info.id,
-            tblInfo {
-                info,
-                json_stats: None,
-            },
-        );
-    }
-    Ok(tables)
-}
-
-/// 将各表历史统计 JSON 写入归档的 `stats/` 目录并重新编码为 zip。
-pub fn dumpJSONStatsIntoZipInMemory<R: PlanReplayerRuntime>(
-    archive: &mut Archive,
-    tables: &HashMap<i64, tblInfo>,
-    runtime: &mut R,
-) -> Result<Vec<u8>, R::Error> {
-    for table in tables.values() {
-        let stats = table
-            .json_stats
-            .as_ref()
-            .ok_or_else(|| runtime.invalid_data("missing historical statistics"))?;
-        archive.entries.insert(
-            format!("stats/{}.{}.json", table.info.database, table.info.table),
-            stats.clone(),
-        );
-    }
-    runtime.encode_zip(archive)
 }
 
 /// 按 Go `filepath.Join` 语义合并并清理路径组件。

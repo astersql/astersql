@@ -453,3 +453,28 @@ fn combined_merge_sql_53_partitions_diverse_distributions_repeatable() {
         previous = Some((top, buckets));
     }
 }
+
+#[test]
+fn removed_historical_stats_sql_compatibility() {
+    let (_, session) = CreateAnalyzeSession().unwrap();
+    for (name, value) in [
+        ("tidb_enable_historical_stats", "ON"),
+        ("tidb_enable_historical_stats_for_capture", "ON"),
+        ("tidb_historical_stats_duration", "24h"),
+    ] {
+        session
+            .execute(&format!("set global {name}='{value}'"))
+            .unwrap();
+        let mut rows = session.execute("show warnings").unwrap().remove(0);
+        assert!(
+            rows.Next().unwrap().unwrap()[2]
+                .contains("the historical statistics feature has been removed")
+        );
+        assert!(rows.Next().unwrap().is_none());
+    }
+    let error=session.execute("plan replayer dump with stats as of timestamp '2023-06-28 12:34:00' explain select * from t where a=10").err().expect("historical dump should be rejected");
+    assert_eq!(
+        error.to_string(),
+        "WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics"
+    );
+}

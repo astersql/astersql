@@ -1082,10 +1082,9 @@ impl astersql_executor::analyze::CanonicalAnalyzeRuntime for SessionAnalyzeRunti
             })
             .map(|profile| (profile.physical_id, profile.modify_count))
             .collect::<Vec<_>>();
-        let historical_enabled = {
+        {
             let handle = self.domain.stats_handle();
             let mut handle = handle.lock().expect("domain stats handle lock poisoned");
-            let historical_enabled = handle.historical_enabled();
             handle
                 .publish_runtime_stats(batch.version, batch.profiles, batch.jobs)
                 .map_err(|error| astersql_executor::analyze::AnalyzeError(error.to_string()))?;
@@ -1149,7 +1148,6 @@ impl astersql_executor::analyze::CanonicalAnalyzeRuntime for SessionAnalyzeRunti
                     stats.modify_count = *modify_count;
                 }
             }
-            historical_enabled
         };
         self.domain
             .persist_stats_meta(&physical_ids)
@@ -1176,14 +1174,6 @@ impl astersql_executor::analyze::CanonicalAnalyzeRuntime for SessionAnalyzeRunti
                 self.domain
                     .persist_unanalyzed_histograms(input.key.table_id, &column_ids, &index_ids)
                     .map_err(|error| astersql_executor::analyze::AnalyzeError(error.to_string()))?;
-            }
-        }
-        if historical_enabled {
-            for physical_id in physical_ids {
-                self.domain
-                    .stats_context()
-                    .record_historical_stats_to_storage(physical_id)
-                    .map_err(astersql_executor::analyze::AnalyzeError)?;
             }
         }
         Ok(())
@@ -3333,7 +3323,7 @@ impl ConcreteSession {
             }
         }
         self.domain
-            .flush_stats_delta_history(&physical_ids.into_iter().collect::<Vec<_>>())
+            .flush_stats_deltas(&physical_ids.into_iter().collect::<Vec<_>>())
             .map_err(|error| session_error("FLUSH STATS_DELTA", error))?;
         Ok(())
     }

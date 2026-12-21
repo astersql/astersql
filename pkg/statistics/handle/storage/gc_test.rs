@@ -15,7 +15,7 @@
 
 // 统计 GC 相关测试。
 //
-// 可运行部分覆盖 `batch_count` 与 `current_ts` 单调性；其余 Go 集成用例以
+// 可运行部分覆盖 `current_ts` 单调性；其余 Go 集成用例以
 // 草稿字符串归档，描述 drop 索引/列/表后系统表清理语义。
 
 const _GO_DRAFT_ARCHIVE: &str = r########################################"
@@ -156,14 +156,6 @@ fn test_extrem_case_of_gc() {
 }
 "########################################;
 
-/// 空输入、整除与非整除批次边界。
-#[test]
-fn canonical_stats_gc_batch_count_covers_empty_exact_and_partial_batches() {
-    assert_eq!(crate::batch_count(0, 100), 0);
-    assert_eq!(crate::batch_count(200, 100), 2);
-    assert_eq!(crate::batch_count(201, 100), 3);
-}
-
 /// 多线程并发调用 `current_ts` 必须严格递增、无重复。
 #[test]
 fn current_ts_is_strictly_monotonic_under_concurrency() {
@@ -205,7 +197,11 @@ impl crate::SqlStore for StartTimestampStore {
         Ok(u64::MAX - 1)
     }
 
-    fn execute(&self, _sql: &str) -> Result<Vec<crate::Row>, crate::Error> {
+    fn execute(&self, sql: &str) -> Result<Vec<crate::Row>, crate::Error> {
+        assert!(
+            !sql.contains("stats_history") && !sql.contains("stats_meta_history"),
+            "{sql}"
+        );
         Ok(Vec::new())
     }
 

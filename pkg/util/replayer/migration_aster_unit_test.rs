@@ -80,22 +80,18 @@ fn assert_generated_name(name: &str, expected_prefix: &str) {
     assert!(timestamp.parse::<i64>().unwrap() > 0);
 }
 
-/// 对照 Go：各 (capture, continuous, historical) 组合应对应的文件名前缀。
+/// 对照 Go：各 (capture, continuous) 组合应对应的文件名前缀。
 #[test]
 fn test_generate_plan_replayer_file_name_matches_go_branches() {
     let cases = [
-        ((false, false, false), "replayer_"),
-        ((true, false, false), "capture_normal_replayer_"),
-        ((false, true, false), "capture_replayer_"),
-        ((true, true, false), "capture_replayer_"),
-        ((false, false, true), "replayer_"),
-        ((true, false, true), "capture_replayer_"),
-        ((false, true, true), "capture_replayer_"),
-        ((true, true, true), "capture_replayer_"),
+        ((false, false), "replayer_"),
+        ((true, false), "capture_normal_replayer_"),
+        ((false, true), "capture_normal_replayer_"),
+        ((true, true), "capture_normal_replayer_"),
     ];
 
-    for ((capture, continuous, historical), prefix) in cases {
-        let name = GeneratePlanReplayerFileName(capture, continuous, historical).unwrap();
+    for ((capture, continuous), prefix) in cases {
+        let name = GeneratePlanReplayerFileName(capture, continuous).unwrap();
         assert_generated_name(&name, prefix);
     }
 }
@@ -128,7 +124,7 @@ fn test_generate_file_uses_relative_replayer_path() {
     };
 
     let (mut writer, file_name) =
-        GeneratePlanReplayerFile(Context::default(), &storage, true, false, false).unwrap();
+        GeneratePlanReplayerFile(Context::default(), &storage, true, false).unwrap();
     assert_generated_name(&file_name, "capture_normal_replayer_");
     assert_eq!(
         path.lock().unwrap().as_deref(),

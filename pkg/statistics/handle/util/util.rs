@@ -26,17 +26,6 @@ use std::time::Duration;
 
 pub use astersql_sessionctx_vardef::TiDBMergePartitionStatsConcurrency as TIDB_MERGE_PARTITION_STATS_CONCURRENCY;
 
-/// 统计元历史来源：ANALYZE 收集。
-pub const STATS_META_HISTORY_SOURCE_ANALYZE: &str = "analyze";
-/// 统计元历史来源：加载已有统计。
-pub const STATS_META_HISTORY_SOURCE_LOAD_STATS: &str = "load stats";
-/// 统计元历史来源：刷盘写出。
-pub const STATS_META_HISTORY_SOURCE_FLUSH_STATS: &str = "flush stats";
-/// 统计元历史来源：DDL/ schema 变更。
-pub const STATS_META_HISTORY_SOURCE_SCHEMA_CHANGE: &str = "schema change";
-/// 统计元历史来源：扩展统计。
-pub const STATS_META_HISTORY_SOURCE_EXTENDED_STATS: &str = "extended stats";
-
 /// `call_with_sctx` 标志：用事务包裹回调。
 pub const FLAG_WRAP_TXN: i32 = 0;
 /// 索引列未指定前缀长度时的哨兵值。
@@ -65,8 +54,6 @@ pub const TIDB_ANALYZE_PARTITION_CONCURRENCY: &str = "tidb_analyze_partition_con
 pub const TIDB_ANALYZE_VERSION: &str = "tidb_analyze_version";
 /// 全局变量名：ANALYZE 每个 store 的请求批大小。
 pub const TIDB_ANALYZE_STORE_BATCH_SIZE: &str = "tidb_analyze_store_batch_size";
-/// 全局变量名：是否启用历史统计。
-pub const TIDB_ENABLE_HISTORICAL_STATS: &str = "tidb_enable_historical_stats";
 /// 全局变量名：分区剪枝模式（static/dynamic）。
 pub const TIDB_PARTITION_PRUNE_MODE: &str = "tidb_partition_prune_mode";
 /// 全局变量名：ANALYZE 是否基于快照。
@@ -212,7 +199,6 @@ pub struct SessionVariables {
     analyze_partition_concurrency: AtomicI64,
     analyze_version: AtomicI64,
     analyze_store_batch_size: AtomicI64,
-    enable_historical_stats: AtomicBool,
     partition_prune_mode: RwLock<String>,
     enable_analyze_snapshot: AtomicBool,
     analyze_skip_column_types: RwLock<Vec<String>>,
@@ -231,7 +217,6 @@ impl SessionVariables {
             analyze_partition_concurrency: AtomicI64::new(0),
             analyze_version: AtomicI64::new(0),
             analyze_store_batch_size: AtomicI64::new(0),
-            enable_historical_stats: AtomicBool::new(false),
             partition_prune_mode: RwLock::new(String::new()),
             enable_analyze_snapshot: AtomicBool::new(false),
             analyze_skip_column_types: RwLock::new(Vec::new()),
@@ -260,11 +245,6 @@ impl SessionVariables {
     /// ANALYZE 每个 store 的请求批大小。
     pub fn analyze_store_batch_size(&self) -> i64 {
         self.analyze_store_batch_size.load(Ordering::Acquire)
-    }
-
-    /// 是否启用历史统计。
-    pub fn enable_historical_stats(&self) -> bool {
-        self.enable_historical_stats.load(Ordering::Acquire)
     }
 
     /// 当前分区剪枝模式字符串。
@@ -352,7 +332,6 @@ struct StatsSessionVarsSnapshot {
     analyze_version: i64,
     analyze_store_batch_size: i64,
     analyze_store_batch_size_value: String,
-    enable_historical_stats: bool,
     partition_prune_mode: String,
     enable_analyze_snapshot: bool,
     analyze_skip_column_types: Vec<String>,
@@ -375,7 +354,6 @@ impl StatsSessionVarsSnapshot {
             analyze_store_batch_size_value: context
                 .system_variable(TIDB_ANALYZE_STORE_BATCH_SIZE)
                 .unwrap_or_else(|| analyze_store_batch_size.to_string()),
-            enable_historical_stats: variables.enable_historical_stats(),
             partition_prune_mode: variables.partition_prune_mode(),
             enable_analyze_snapshot: variables.enable_analyze_snapshot(),
             analyze_skip_column_types: variables.analyze_skip_column_types(),
@@ -411,9 +389,6 @@ impl StatsSessionVarsSnapshot {
         variables
             .analyze_store_batch_size
             .store(self.analyze_store_batch_size, Ordering::Release);
-        variables
-            .enable_historical_stats
-            .store(self.enable_historical_stats, Ordering::Release);
         *variables.partition_prune_mode.write().unwrap() = self.partition_prune_mode.clone();
         variables
             .enable_analyze_snapshot
@@ -487,11 +462,6 @@ pub fn update_sctx_vars_for_stats(
             parse_i64(TIDB_ANALYZE_STORE_BATCH_SIZE, &value)?,
             Ordering::Release,
         );
-
-        let value = global(&variables, TIDB_ENABLE_HISTORICAL_STATS)?;
-        variables
-            .enable_historical_stats
-            .store(option_on(&value), Ordering::Release);
 
         let value = global(&variables, TIDB_PARTITION_PRUNE_MODE)?;
         *variables.partition_prune_mode.write().unwrap() = value;
