@@ -518,6 +518,10 @@ impl ServerDomain for CanonicalServerDomain {
             .map_or_else(String::new, |ddl| ddl.local_id())
     }
 
+    fn active_jobs_domain(&self) -> Option<&astersql_domain::Domain> {
+        Some(self.domain.as_ref())
+    }
+
     fn dxf_history_available(&self) -> bool {
         self.domain.storage().with_storage(astersql_kv::IsSystemKS)
     }

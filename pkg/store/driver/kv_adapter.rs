@@ -2466,6 +2466,20 @@ impl kv::Storage for TikvStore {
         )))
     }
 
+    fn CheckPDKeyspace(
+        &self,
+        name: &str,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), kv::errors::SharedError> {
+        use astersql_metaservice::{Context, EtcdMetadataStore};
+        let ctx = Context::with_cancellation_checker(move || cancelled());
+        self.pd_client()
+            .map_err(adapter_error)?
+            .load_keyspace(&ctx, name)
+            .map_err(adapter_error)?
+            .ok_or_else(|| adapter_error("ENTRY_NOT_FOUND"))?;
+        Ok(())
+    }
     fn DDLPDEndpoints(&self) -> Result<Vec<String>, kv::errors::SharedError> {
         self.GetPDAddrs().map_err(adapter_error)
     }

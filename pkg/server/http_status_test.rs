@@ -1018,3 +1018,69 @@ fn advertised_status_disabled_does_not_read_domain_identity() {
     server.run(Arc::new(NoIdentityDomain)).unwrap();
     server.close();
 }
+
+#[test]
+fn test_starthttp_server_commit_30455d4() {
+    use crate::http_status::{active_jobs_body, build_diagnostic_router, build_status_router};
+    use astersql_server_handler_tikvhandler::keyspace_jobs::{MAX_BYTES, PATH};
+    struct System;
+    impl Domain for System {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            0
+        }
+        fn active_jobs_available(&self) -> bool {
+            true
+        }
+    }
+    let server = Server::new_test(ServerConfig::default(), Arc::new(Driver));
+    server.set_domain(Arc::new(System));
+    let mut req = Request {
+        method: Method::Post,
+        path: PATH.into(),
+        query: Default::default(),
+        raw_query: String::new(),
+        headers: Default::default(),
+        body: br#"{"keyspaces":["ks"]}"#.to_vec(),
+    };
+    assert_eq!(
+        build_diagnostic_router(server.clone()).handle(&req).status,
+        404
+    );
+    let router = build_status_router(server);
+    let response = router.handle(&req);
+    if astersql_config_kerneltype::IsNextGen() {
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers["Cache-Control"], "no-store");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+            serde_json::json!({"keyspaces":[{"keyspace":"ks","error":"keyspace runtime unavailable"}]})
+        );
+        req.method = Method::Get;
+        assert_eq!(router.handle(&req).status, 405);
+    } else {
+        assert_eq!(response.status, 404);
+    }
+    let bytes = vec![b' '; MAX_BYTES + 9];
+    let mut reader = bytes.as_slice();
+    let body = active_jobs_body(&mut reader, &format!("Content-Length: {}", bytes.len())).unwrap();
+    assert_eq!(body.len(), MAX_BYTES + 1);
+    assert_eq!(reader.len(), 8);
+    let fragments = (&bytes[..17]).chain(&bytes[17..MAX_BYTES]);
+    assert_eq!(
+        active_jobs_body(fragments, &format!("Content-Length: {MAX_BYTES}"))
+            .unwrap()
+            .len(),
+        MAX_BYTES
+    );
+    assert_eq!(
+        active_jobs_body(
+            &b"1\r\n{\r\n1\r\n}\r\n0\r\n\r\n"[..],
+            "Transfer-Encoding: chunked"
+        )
+        .unwrap(),
+        b"{}"
+    );
+}

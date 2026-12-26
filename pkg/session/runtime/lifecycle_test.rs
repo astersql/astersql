@@ -1000,3 +1000,19 @@ fn crossks_canceled_store_open_skips_runtime_initialization() {
         manager.close();
     }
 }
+
+#[test]
+fn active_jobs_count_preserves_read_and_close_errors() {
+    use super::system_session::finish_count;
+    let row = || Ok(Some(vec!["42".to_owned()]));
+    assert_eq!(finish_count(row(), Ok(())), Ok(42));
+    assert_eq!(
+        finish_count(row(), Err("close".into())).unwrap_err(),
+        "close"
+    );
+    assert_eq!(
+        finish_count(Err("read".into()), Err("close".into())).unwrap_err(),
+        "read"
+    );
+    assert!(finish_count(Ok(None), Ok(())).is_err());
+}

@@ -17,6 +17,11 @@ use super::{ConcreteSession, kv};
 const CROSS_KS_SESSION_POOL_SIZE: usize = astersql_domain_crossks::CROSS_KEYSPACE_SESSION_POOL_SIZE;
 
 enum Command {
+    Counts(
+        astersql_domain_crossks::Cancellation,
+        [&'static str; 2],
+        mpsc::SyncSender<Result<[i64; 2], String>>,
+    ),
     Query(String, mpsc::SyncSender<Result<Vec<Vec<String>>, String>>),
     Metadata(
         MetadataCommand,
@@ -146,9 +151,17 @@ impl SessionPool for CrossKSSessionPool {
 }
 
 fn run_worker(domain: Arc<Domain>, receiver: mpsc::Receiver<Command>) {
-    let session = ConcreteSession::new(domain);
+    let mut session = ConcreteSession::new(domain.clone());
     while let Ok(command) = receiver.recv() {
         match command {
+            Command::Counts(ctx, queries, reply) => {
+                let result = super::system_session::internal_counts(&session, &ctx, queries);
+                if result.is_err() {
+                    // Discard the failed session before returning this worker to the pool.
+                    session = ConcreteSession::new(domain.clone());
+                }
+                let _ = reply.send(result);
+            }
             Command::Query(sql, reply) => {
                 let result = (|| {
                     let mut rows = Vec::new();
@@ -244,6 +257,21 @@ pub struct CrossKSSessionLease {
 }
 
 impl CrossKSSessionLease {
+    pub fn query_internal_counts(
+        &self,
+        ctx: &astersql_domain_crossks::Cancellation,
+        queries: [&'static str; 2],
+    ) -> Result<[i64; 2], String> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.pool.workers[self.index]
+            .sender
+            .send(Command::Counts(ctx.clone(), queries, sender))
+            .map_err(|_| "cross-keyspace system session worker stopped".to_owned())?;
+        receiver
+            .recv()
+            .map_err(|_| "cross-keyspace system session worker stopped".to_owned())?
+    }
+
     /// Execute SQL and return text rows from every result set.
     pub fn query(&self, sql: impl Into<String>) -> Result<Vec<Vec<String>>, String> {
         if self.pool.closed.load(Ordering::Acquire) {

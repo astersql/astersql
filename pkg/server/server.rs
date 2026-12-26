@@ -665,6 +665,15 @@ pub trait Domain: Send + Sync {
         Err("TiFlash replica reports are not configured".into())
     }
 
+    fn active_jobs_domain(&self) -> Option<&astersql_domain::Domain> {
+        None
+    }
+
+    fn active_jobs_available(&self) -> bool {
+        self.active_jobs_domain()
+            .is_some_and(|domain| domain.storage().with_storage(astersql_kv::IsSystemKS))
+    }
+
     /// Whether the production history endpoint is enabled for this keyspace.
     fn dxf_history_available(&self) -> bool {
         true

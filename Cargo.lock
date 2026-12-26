@@ -8427,6 +8427,7 @@ dependencies = [
  "astersql-ddl",
  "astersql-ddl-util",
  "astersql-domain",
+ "astersql-domain-crossks",
  "astersql-domain-infosync",
  "astersql-domain-serverinfo",
  "astersql-dxf-framework-handle",
@@ -8469,6 +8470,7 @@ dependencies = [
  "astersql-util-sqlexec",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

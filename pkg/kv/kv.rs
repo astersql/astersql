@@ -896,6 +896,14 @@ pub trait Storage {
     fn SetOption(&self, key: Box<dyn Any>, value: Box<dyn Any>);
     fn GetOption(&self, key: &dyn Any) -> Option<&dyn Any>;
     fn GetClusterID(&self) -> u64;
+    /// Check PD before opening a runtime. Stores without PD skip the preflight.
+    fn CheckPDKeyspace(
+        &self,
+        _name: &str,
+        _cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), errors::SharedError> {
+        Ok(())
+    }
     fn DDLPDEndpoints(&self) -> Result<Vec<String>, errors::SharedError> {
         Err(errors::New("DDL PD endpoints unavailable"))
     }

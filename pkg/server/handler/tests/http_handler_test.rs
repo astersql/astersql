@@ -114,6 +114,10 @@ impl Domain for HandlerTestDomain {
         ))
     }
 
+    fn active_jobs_available(&self) -> bool {
+        true
+    }
+
     fn dxf_runtime(&self) -> Option<Arc<dyn astersql_server_handler_tikvhandler::DxfRuntime>> {
         Some(self.dxf_runtime.clone())
     }

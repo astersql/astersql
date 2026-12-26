@@ -13,6 +13,11 @@ pub mod dxf;
 pub mod flash_replica;
 /// Redacted global-variable snapshot used by the NextGen status API.
 pub mod global_variables;
+pub mod keyspace_jobs;
+#[cfg(test)]
+mod keyspace_jobs_runtime_test;
+#[cfg(test)]
+mod keyspace_jobs_test;
 /// Status and background refresh for a TiKV store's cached leader routes.
 pub mod region_cache_handler;
 /// 通用 TiKV status handler：schema、Region、MVCC、DDL 等运维接口。

@@ -506,7 +506,95 @@ pub struct SystemSessionPool {
     storage_class_transitions:
         Arc<astersql_ddl::storage_class_transition::StorageClassTransitionManager>,
 }
+
+pub(super) fn finish_count(
+    row: Result<Option<Vec<String>>, String>,
+    close: Result<(), String>,
+) -> Result<i64, String> {
+    let row = row?;
+    close?;
+    row.and_then(|r| r.into_iter().next())
+        .ok_or("missing count row")?
+        .parse::<i64>()
+        .map_err(|e| e.to_string())
+}
+
+/// Run a pair of internal scalar queries on the same borrowed SQL session.
+/// Always close the result, preserving an earlier read error.
+pub(super) fn internal_counts(
+    session: &ConcreteSession,
+    ctx: &astersql_domain_crossks::Cancellation,
+    queries: [&'static str; 2],
+) -> Result<[i64; 2], String> {
+    use astersql_util_sqlkiller::sqlkiller::QueryInterrupted;
+    let restricted = session.state.borrow().in_restricted_sql;
+    session.SetInRestrictedSQL(true);
+    let killer = session.cancellation_handle();
+    let done = astersql_domain_crossks::Cancellation::default();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            if ctx.wait_for_done(&done).is_err() {
+                killer.SendKillSignal(QueryInterrupted);
+            }
+        });
+        struct Finished<'a>(&'a astersql_domain_crossks::Cancellation);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _finished = Finished(&done);
+        let count = |sql: &str| {
+            if let Some(error) = ctx.error() {
+                return Err(error.to_string());
+            }
+            let mut rs = session
+                .execute(sql)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .next()
+                .ok_or("missing count result")?;
+            let row = rs.next_row().map_err(|e| e.to_string());
+            let close = rs.close().map_err(|e| e.to_string());
+            finish_count(row, close)
+        };
+        count(queries[0]).and_then(|ddl| count(queries[1]).map(|imports| [ddl, imports]))
+    });
+    session.SetInRestrictedSQL(restricted);
+    ctx.error().map_or(result, |e| Err(e.to_string()))
+}
+
 impl SystemSessionPool {
+    pub fn query_internal_counts(
+        &self,
+        ctx: &astersql_domain_crossks::Cancellation,
+        queries: [&'static str; 2],
+    ) -> Result<[i64; 2], String> {
+        let context = self.pool.get().map_err(|e| e.to_string())?;
+        let ctx = ctx.clone();
+        let result = context
+            .as_any()
+            .and_then(|c| c.downcast_ref::<ConcreteDdlContext>())
+            .ok_or_else(|| "invalid system session".to_owned())
+            .and_then(|c| {
+                c.call(move |se| internal_counts(se, &ctx, queries).map_err(sys_error))
+                    .map_err(|e| e.to_string())
+            });
+        if result.is_ok() {
+            if let Err(error) = self.pool.put(context.clone()) {
+                context.close();
+                let _ = self.pool.destroy(context);
+                return Err(error.to_string());
+            }
+        } else if self.pool.destroy(context.clone()).is_err() {
+            // A failed statement may have left a transaction open. Invalidate
+            // the session before removing it from the internal registry.
+            context.close();
+            let _ = self.pool.destroy(context);
+        }
+        result
+    }
+
     pub fn new(domain: Arc<Domain>) -> Arc<Self> {
         Self::new_with_callbacks(domain, SystemSessionCallbacks::default())
     }

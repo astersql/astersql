@@ -1495,6 +1495,18 @@ fn dxf_import_history_matches_go_aggregated_job_fields() {
 /// TestDXFAPI 对应 Go 函数 `func TestDXFAPI(t *testing.T) {`。
 pub fn test_dxfapi() {
     let suite = super::http_handler_test::create_basic_http_handler_test_suite();
+    let path = "/keyspaces/jobs/active";
+    let response = suite
+        .client
+        .post_status(path, "application/json", br#"{"keyspaces":[]}"#)
+        .unwrap();
+    if astersql_config_kerneltype::IsNextGen() {
+        assert_eq!(response.status, 400);
+        assert!(response.text().unwrap().contains("keyspaces"));
+        assert_eq!(suite.client.fetch_status(path).unwrap().status, 405);
+    } else {
+        assert_eq!(response.status, 404);
+    }
     for (path, expected) in [
         ("/dxf/schedule/status", "only support GET method"),
         ("/dxf/task/active", "only support GET method"),
@@ -2081,8 +2093,20 @@ fn cleanup_query_drains_real_finished_tasks_in_batches() {
 
 #[test]
 fn cleanup_maintenance_http_rejects_actual_user_keyspace() {
-    // Go skips this keyspace-specific case in the Classic kernel.
     if !astersql_config_kerneltype::IsNextGen() {
+        let suite = super::http_handler_test::create_basic_http_handler_test_suite();
+        assert_eq!(
+            suite
+                .client
+                .post_status(
+                    "/keyspaces/jobs/active",
+                    "application/json",
+                    br#"{"keyspaces":["ks1"]}"#
+                )
+                .unwrap()
+                .status,
+            404
+        );
         return;
     }
     use astersql_server::server::{Server, ServerConfig, ServerDriver, StatusConfig};
@@ -2138,6 +2162,7 @@ fn cleanup_maintenance_http_rejects_actual_user_keyspace() {
         .unwrap();
     let router = astersql_server::http_status::build_status_router(server.clone());
     for path in [
+        "/keyspaces/jobs/active",
         "/dxf/nodes",
         "/dxf/schedule/task_cleanup_batch_size",
         "/dxf/schedule/max_concurrent_task",

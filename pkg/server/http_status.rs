@@ -2095,6 +2095,36 @@ pub fn build_status_router(server: Arc<Server>) -> Router {
     );
     router.add("/metrics", Arc::new(|_| metrics_response()));
     if astersql_config_kerneltype::IsNextGen() {
+        use astersql_server_handler_tikvhandler::keyspace_jobs;
+        let jobs_server = server.clone();
+        router.add_with_disconnect(
+            keyspace_jobs::PATH,
+            Arc::new(move |request, closed| {
+                let Some(domain) = jobs_server.domain().filter(|d| d.active_jobs_available())
+                else {
+                    return Some(Response::text(404, "Not Found"));
+                };
+                let result = keyspace_jobs::serve(
+                    &dxf_method(&request.method),
+                    &request.body,
+                    closed,
+                    |ctx, name| {
+                        let domain = domain
+                            .active_jobs_domain()
+                            .ok_or("keyspace runtime unavailable")?;
+                        keyspace_jobs::count_keyspace(domain, ctx, name)
+                    },
+                );
+                let mut response = match result {
+                    Ok(data) => Response::json(200, data.to_string()),
+                    Err((code, error)) => Response::text(code, error),
+                };
+                response
+                    .headers
+                    .insert("Cache-Control".into(), "no-store".into());
+                Some(response)
+            }),
+        );
         let variables_server = Arc::clone(&server);
         router.add(
             "/variables/global",
@@ -2412,7 +2442,7 @@ pub fn build_status_router(server: Arc<Server>) -> Router {
 }
 
 /// Builds the diagnostic-mode allowlist without exposing cluster management APIs.
-fn build_diagnostic_router(server: Arc<Server>) -> Router {
+pub(crate) fn build_diagnostic_router(server: Arc<Server>) -> Router {
     let router = Router::default();
     let method_not_allowed: Handler = Arc::new(|_| Response::text(405, "Method Not Allowed"));
 
@@ -2771,6 +2801,65 @@ fn serve_status_grpc<S: Read + Write>(
     Ok(())
 }
 
+/// Complete a fragmented body without buffering more than the limit plus one
+/// byte. The status listener closes each connection after one request.
+pub(crate) fn active_jobs_body(reader: impl Read, headers: &str) -> std::io::Result<Vec<u8>> {
+    use astersql_server_handler_tikvhandler::keyspace_jobs::MAX_BYTES;
+    use std::io::{BufRead, BufReader};
+    let invalid = || std::io::Error::from(ErrorKind::InvalidData);
+    let mut length = None;
+    let mut chunked = false;
+    for (key, value) in headers.lines().filter_map(|line| line.split_once(':')) {
+        if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(invalid());
+            }
+            length = Some(value.trim().parse::<usize>().map_err(|_| invalid())?);
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            if !value.trim().eq_ignore_ascii_case("chunked") {
+                return Err(invalid());
+            }
+            chunked = true;
+        }
+    }
+    let mut body = Vec::new();
+    if !chunked {
+        let len = length.unwrap_or(0).min(MAX_BYTES + 1);
+        body.resize(len, 0);
+        reader.take(len as u64).read_exact(&mut body)?;
+        return Ok(body);
+    }
+    if length.is_some() {
+        return Err(invalid());
+    }
+    let mut reader = BufReader::new(reader);
+    loop {
+        let mut line = String::new();
+        Read::by_ref(&mut reader).take(4096).read_line(&mut line)?;
+        let size = line
+            .strip_suffix("\r\n")
+            .ok_or_else(invalid)?
+            .split(';')
+            .next()
+            .unwrap();
+        let size = usize::from_str_radix(size, 16).map_err(|_| invalid())?;
+        if size == 0 {
+            return Ok(body);
+        }
+        let start = body.len();
+        body.resize(start + size.min(MAX_BYTES + 1 - start), 0);
+        reader.read_exact(&mut body[start..])?;
+        if body.len() > MAX_BYTES {
+            return Ok(body);
+        }
+        let mut tail = [0; 2];
+        reader.read_exact(&mut tail)?;
+        if tail != *b"\r\n" {
+            return Err(invalid());
+        }
+    }
+}
+
 fn serve_http_request<S: Read + Write>(
     mut stream: S,
     router: &Router,
@@ -2778,22 +2867,46 @@ fn serve_http_request<S: Read + Write>(
     transport: fn(&S) -> &StatusConnection,
     buffer: &[u8],
 ) {
-    let request_text = String::from_utf8_lossy(buffer);
+    use astersql_server_handler_tikvhandler::keyspace_jobs;
+    let mut prefix = std::borrow::Cow::Borrowed(buffer);
+    let route = b"POST /keyspaces/jobs/active";
+    if !prefix.is_empty() && (route.starts_with(&prefix) || prefix.starts_with(route)) {
+        while !prefix.windows(4).any(|w| w == b"\r\n\r\n") && prefix.len() < 65536 {
+            let mut bytes = [0; 4096];
+            match stream.read(&mut bytes) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => prefix.to_mut().extend_from_slice(&bytes[..n]),
+            }
+        }
+    }
+    let request_text = String::from_utf8_lossy(&prefix);
     let mut lines = request_text.split("\r\n");
     let mut first = lines.next().unwrap_or_default().split_whitespace();
     let method = Method::parse(first.next().unwrap_or_default());
     let target = first.next().unwrap_or("/");
     // 分离 path 与 query，组装 Request。
     let (path, raw_query, query) = parse_target(target);
+    let body = if path == keyspace_jobs::PATH && method == Method::Post {
+        prefix
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .and_then(|end| {
+                let reader = (&prefix[end + 4..]).chain(&mut stream);
+                active_jobs_body(reader, &String::from_utf8_lossy(&prefix[..end])).ok()
+            })
+            .unwrap_or_default()
+    } else {
+        request_text
+            .split_once("\r\n\r\n")
+            .map_or_else(Vec::new, |(_, body)| body.as_bytes().to_vec())
+    };
     let request = Request {
         method,
         path,
         query,
         raw_query,
         headers: HashMap::new(),
-        body: request_text
-            .split_once("\r\n\r\n")
-            .map_or_else(Vec::new, |(_, body)| body.as_bytes().to_vec()),
+        body,
     };
     let Some(response) = router.handle_from(
         &request,
@@ -2822,6 +2935,7 @@ fn serve_http_request<S: Read + Write>(
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         503 => "Service Unavailable",
