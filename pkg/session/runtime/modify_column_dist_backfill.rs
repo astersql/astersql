@@ -1495,9 +1495,12 @@ impl executor::TaskRuntime for TaskRuntimeBinding {
     fn AsAny(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
-    fn Release(&self) {
+    fn Release(&self, close_if_idle: bool) {
         self.released.store(true, Ordering::Release);
-        self.handle.lock().unwrap().take();
+        let handle = self.handle.lock().unwrap().take();
+        if let Some(handle) = handle {
+            handle.release(close_if_idle);
+        }
     }
 
     fn CheckTaskKeyspace(&self, keyspace: &str) -> executor::Result<()> {

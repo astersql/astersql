@@ -2965,8 +2965,8 @@ fn masking_policy_dxf_foreign_runtime_checks_store_and_releases_holders() {
     assert_eq!(manager.active_holder_len("wrong-store"), Some(0));
     task.TaskBase.Keyspace = "runtime-user".into();
     let binding = TaskRuntimeBinding::acquire(source.clone(), &task).unwrap();
-    binding.Release();
-    binding.Release();
+    binding.Release(false);
+    binding.Release(false);
     assert_eq!(manager.active_holder_len("runtime-user"), Some(0));
     assert!(binding.CheckTaskKeyspace("runtime-user").is_err());
     drop(binding);

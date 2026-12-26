@@ -208,23 +208,23 @@ struct CrossKSMinIdLoop {
 }
 
 impl CrossKSMinIdLoop {
-    fn start(refresher: Arc<systable::MinJobIdRefresher>) -> Result<Arc<Self>, ManagerError> {
-        let cancellation = systable::Cancellation::default();
-        let worker_cancel = cancellation.clone();
+    fn start(&self, refresher: Arc<systable::MinJobIdRefresher>) -> Result<(), ManagerError> {
+        let worker_cancel = self.cancellation.clone();
         let thread = thread::Builder::new()
             .name("crossks-min-ddl-job-id".into())
             .spawn(move || refresher.start(&systable::Context::default(), &worker_cancel))
             .map_err(|error| {
                 ManagerError(format!("start cross-keyspace min job ID refresh: {error}"))
             })?;
-        Ok(Arc::new(Self {
-            cancellation,
-            thread: Mutex::new(Some(thread)),
-        }))
+        *self.thread.lock().unwrap() = Some(thread);
+        Ok(())
     }
 }
 
 impl Lifecycle for CrossKSMinIdLoop {
+    fn stop_workers(&self) {
+        let _ = self.close();
+    }
     fn close(&self) -> Result<(), ManagerError> {
         self.cancellation.cancel();
         if let Some(thread) = self
@@ -397,9 +397,6 @@ impl CrossKSProductionRuntimeFactory {
                 return Err(ManagerError(error));
             }
         };
-        let mut owner: Option<Arc<CrossKSDdlOwner>> = None;
-        let mut schema: Option<Arc<CrossKSSchemaSyncer>> = None;
-        let mut min_loop: Option<Arc<CrossKSMinIdLoop>> = None;
         let result = (|| {
             let (etcd, election) = if self.etcd_provider.is_some() {
                 (self.target_etcd(keyspace)?, None)
@@ -422,8 +419,6 @@ impl CrossKSProductionRuntimeFactory {
             let id = server_info_id.to_owned();
             let syncer =
                 CrossKSSchemaSyncer::new(Arc::clone(&domain), Arc::clone(&etcd), id.clone());
-            syncer.start().map_err(ManagerError)?;
-            schema = Some(Arc::clone(&syncer));
             let state = CrossKSStateSyncer::new(Arc::clone(&etcd));
             state.refresh().map_err(ManagerError)?;
             let table_pool: Arc<dyn systable::SessionPool> =
@@ -433,8 +428,10 @@ impl CrossKSProductionRuntimeFactory {
             let refresher = Arc::new(systable::new_min_job_id_refresher(table_manager));
             refresher.refresh(&systable::Context::default());
             let min_id = Arc::new(CrossKSMinJobId::new(Arc::clone(&refresher)));
-            let refresh_loop = CrossKSMinIdLoop::start(refresher)?;
-            min_loop = Some(Arc::clone(&refresh_loop));
+            let refresh_loop = Arc::new(CrossKSMinIdLoop {
+                cancellation: Default::default(),
+                thread: Mutex::new(None),
+            });
             let state_for_submit: Arc<dyn jobsubmit::ServerState> = state.clone();
             let submitter =
                 CrossKSJobSubmitter::new(Arc::clone(&pool), guard, min_id, Some(state_for_submit));
@@ -454,8 +451,6 @@ impl CrossKSProductionRuntimeFactory {
                 ),
             };
             ddl_owner.install_schema_syncer(Arc::clone(&syncer));
-            ddl_owner.start().map_err(ManagerError)?;
-            owner = Some(Arc::clone(&ddl_owner));
             let backend = Arc::new(CrossKSProductionDdlBackend::new(
                 Arc::clone(&domain),
                 Arc::clone(&pool),
@@ -472,12 +467,12 @@ impl CrossKSProductionRuntimeFactory {
             let session_pool: Arc<dyn crossks::SessionPool> = pool.clone();
             let lifecycles: Vec<Arc<dyn Lifecycle>> = vec![
                 Arc::new(TargetDomainLifecycle(Arc::clone(&domain))),
-                syncer,
-                refresh_loop,
-                ddl_owner,
+                syncer.clone(),
+                refresh_loop.clone(),
+                ddl_owner.clone(),
             ];
             let auto_id_client: Arc<dyn crossks::AutoIdClientLifecycle> = auto_id_client;
-            Ok(Arc::new(crossks::SessionManager::new_with_auto_id_client(
+            let runtime = Arc::new(crossks::SessionManager::new_with_auto_id_client(
                 target_store,
                 cache,
                 session_pool,
@@ -485,18 +480,15 @@ impl CrossKSProductionRuntimeFactory {
                 Arc::new(crossks::DdlClient::new(backend)),
                 lifecycles,
                 auto_id_client,
-            )))
+            ));
+            runtime.on_start(move || {
+                syncer.start().map_err(ManagerError)?;
+                refresh_loop.start(refresher)?;
+                ddl_owner.start().map_err(ManagerError)
+            });
+            Ok(runtime)
         })();
         if result.is_err() {
-            if let Some(owner) = owner {
-                owner.close();
-            }
-            if let Some(min_loop) = min_loop {
-                let _ = min_loop.close();
-            }
-            if let Some(schema) = schema {
-                schema.close();
-            }
             pool.close();
             domain.close();
             let _ = crossks::Store::close(store.as_ref());

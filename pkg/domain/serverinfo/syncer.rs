@@ -954,7 +954,12 @@ impl Syncer {
     }
 
     /// 后台循环：session 失效则重启，并按间隔上报 min start TS。
-    pub fn ServerInfoSyncLoop(&mut self, store: &dyn Storage, exit: mpsc::Receiver<()>) {
+    pub fn ServerInfoSyncLoop(
+        &mut self,
+        context: Context,
+        store: &dyn Storage,
+        exit: mpsc::Receiver<()>,
+    ) {
         let mut next_report = Instant::now() + minTSReportInterval;
         loop {
             let now = Instant::now();
@@ -968,7 +973,7 @@ impl Syncer {
                             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return,
                             Err(mpsc::TryRecvError::Empty) => {}
                         }
-                        let _ = self.Restart(Context::Background());
+                        let _ = self.Restart(context.clone());
                     }
                     if Instant::now() >= next_report {
                         if let Some(session) = &self.session {

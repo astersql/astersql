@@ -78,7 +78,7 @@ fn go_merge_43_real_tikv_crossks_runtime_submits_and_consumes_table_mode() {
             .Mode,
         astersql_meta_model::TableMode::TableModeImport
     );
-    handle.release();
+    handle.release(false);
     manager.close();
     target.domain().close();
     serving.close();

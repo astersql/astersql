@@ -82,7 +82,7 @@ where
 /// 若曾跨 keyspace 获取句柄，则调用 Release；同 keyspace 路径无句柄，为空操作。
 fn releaseTaskRuntime(runtimeHandle: Option<Arc<dyn sqlsvrapi::KSRuntimeHandle>>) {
     if let Some(handle) = runtimeHandle {
-        handle.Release();
+        handle.Release(false);
     }
 }
 

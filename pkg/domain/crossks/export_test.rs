@@ -143,7 +143,7 @@ fn test_export_get_and_close_ks() {
     assert!(mgr.get("ks-export").is_none());
     let handle = mgr.acquire("ks-export", "holder").unwrap();
     assert!(mgr.get("ks-export").is_some());
-    handle.release();
+    handle.release(false);
 
     mgr.close_ks("ks-export");
     assert!(mgr.get("ks-export").is_none());

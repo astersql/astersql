@@ -64,7 +64,7 @@ pub trait TaskRuntime: Send + Sync {
         None
     }
     /// Release the holder after executor Close, including failed startup.
-    fn Release(&self) {}
+    fn Release(&self, _close_if_idle: bool) {}
 
     /// 校验 runtime 是否仍绑定任务目标 keyspace。
     fn CheckTaskKeyspace(&self, keyspace: &str) -> Result<()>;

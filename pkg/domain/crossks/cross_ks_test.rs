@@ -297,8 +297,10 @@ fn go_merge_43_stops_runtime_loops_before_revoking_server_lease() {
 
     struct LoopLifecycle(Arc<AtomicBool>);
     impl Lifecycle for LoopLifecycle {
-        fn close(&self) -> Result<(), ManagerError> {
+        fn stop_workers(&self) {
             self.0.store(true, Ordering::SeqCst);
+        }
+        fn close(&self) -> Result<(), ManagerError> {
             Ok(())
         }
     }
@@ -682,7 +684,7 @@ fn test_manager() {
         coordinator.delete_internal_session(42);
         assert_eq!(coordinator.internal_session_count(), 0);
 
-        handle.release();
+        handle.release(false);
         mgr.close_ks(ks);
         assert!(mgr.get(ks).is_none());
         assert_eq!(pool.close_count.load(Ordering::SeqCst), 1);
@@ -745,7 +747,15 @@ fn test_domain_acquire_ks_runtime_handle() {
         .auto_id_client()
         .expect("cross-keyspace runtime must own the AutoID client");
     assert!(Arc::ptr_eq(&schema_client, &runtime_client));
-    handle.release();
+    let check = mgr.acquire(target_ks, "test/job-check").unwrap();
+    assert!(Arc::ptr_eq(
+        &handle.system_session_pool(),
+        &check.system_session_pool()
+    ));
+    check.release(true);
+    assert_eq!(mgr.active_holder_len(target_ks), Some(1));
+    handle.release(false);
+    assert!(mgr.get(target_ks).is_some());
     mgr.close_ks(target_ks);
     assert!(observed_client_before_close.load(Ordering::SeqCst));
     assert!(closed.load(Ordering::SeqCst));
@@ -795,7 +805,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
         handle
             .alter_table_mode(&Cancellation::default(), req.clone())
             .unwrap();
-        handle.release();
+        handle.release(false);
     }
     assert_eq!(backend.submit_count.load(Ordering::SeqCst), 1);
     assert_eq!(backend.refresh_count.load(Ordering::SeqCst), 1);
@@ -809,7 +819,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
         handle
             .alter_table_mode(&Cancellation::default(), req.clone())
             .unwrap();
-        handle.release();
+        handle.release(false);
     }
     assert_eq!(backend.submit_count.load(Ordering::SeqCst), 1);
 
@@ -822,7 +832,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
             .alter_table_mode(&Cancellation::default(), req.clone())
             .unwrap_err();
         assert!(err.0.contains("expected schema name"));
-        handle.release();
+        handle.release(false);
     }
 
     req.schema_name = "test".into();
@@ -835,7 +845,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
             .alter_table_mode(&Cancellation::default(), req.clone())
             .unwrap_err();
         assert!(err.0.contains("expected table name"));
-        handle.release();
+        handle.release(false);
     }
 
     req.table_name = "t_mode".into();
@@ -848,7 +858,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
         handle
             .alter_table_mode(&Cancellation::default(), req)
             .unwrap();
-        handle.release();
+        handle.release(false);
     }
     assert_eq!(backend.submit_count.load(Ordering::SeqCst), 2);
 
@@ -873,7 +883,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
                 target_mode: TableMode::Import,
             },
         );
-        handle.release();
+        handle.release(false);
         result
     });
     thread::sleep(Duration::from_millis(150));

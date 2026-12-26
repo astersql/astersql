@@ -749,7 +749,8 @@ fn test_runtime_holder_released_after_failed_start_and_executor_close() {
         fn CheckTaskKeyspace(&self, _: &str) -> Result<()> {
             Ok(())
         }
-        fn Release(&self) {
+        fn Release(&self, close_if_idle: bool) {
+            assert!(!close_if_idle);
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }

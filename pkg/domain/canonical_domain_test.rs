@@ -333,7 +333,28 @@ fn go_merge_43_domain_passes_server_info_option_and_cleans_registration() {
             .keys()
             .any(|key| key.starts_with("/tidb/server/status_addr/"))
     );
+    let syncer = domain.server_info_syncer().unwrap();
+    let previous = {
+        let syncer = syncer.lock().unwrap();
+        let session = syncer.session.as_ref().unwrap();
+        session.Close();
+        session.Lease()
+    };
     domain.start(super::domain::StartMode::Normal).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let syncer = syncer.lock().unwrap();
+        if !syncer.Done() {
+            assert_ne!(syncer.session.as_ref().unwrap().Lease(), previous);
+            break;
+        }
+        drop(syncer);
+        assert!(
+            Instant::now() < deadline,
+            "Domain did not restart the server info session"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     domain.close();
     let keys = etcd.Snapshot();
     assert!(!keys.contains_key("/tidb/server/info/bootstrap"));

@@ -265,12 +265,15 @@ struct RuntimeLifetime {
     domain: Arc<Domain>,
 }
 impl Lifecycle for RuntimeLifetime {
-    fn close(&self) -> Result<(), ManagerError> {
+    fn stop_workers(&self) {
         self.context.Cancel();
         self.min_cancel.cancel();
         for join in self.loops.lock().unwrap().drain(..) {
             let _ = join.join();
         }
+    }
+    fn close(&self) -> Result<(), ManagerError> {
+        self.stop_workers();
         self.syncer.Close();
         self.domain.close();
         Ok(())
@@ -450,49 +453,53 @@ impl RuntimeFactory for KeyspaceSessionFactory {
             }),
             Some(Arc::new(crossks::EtcdOwnerNotifier(transport.server))),
         );
-        let worker = syncer.clone();
-        let ctx = context.clone();
-        lifetime.loops.lock().unwrap().push(
-            thread::Builder::new()
-                .name("keyspace-schema-sync".into())
-                .spawn(move || {
-                    if let Err(e) = worker.SyncLoop(ctx) {
-                        eprintln!("keyspace schema loop: {e}");
-                    }
-                })
-                .map_err(|e| ManagerError(e.to_string()))?,
-        );
-        let worker = syncer;
-        let ctx = context.clone();
-        lifetime.loops.lock().unwrap().push(
-            thread::Builder::new()
-                .name("keyspace-mdl-check".into())
-                .spawn(move || {
-                    if let Err(e) = worker.MDLCheckLoop(ctx) {
-                        eprintln!("keyspace MDL loop: {e}");
-                    }
-                })
-                .map_err(|e| ManagerError(e.to_string()))?,
-        );
-        let mut should_run_min_job_id_refresher = true;
-        (self.min_job_id_refresher_hook)(&mut should_run_min_job_id_refresher);
-        if should_run_min_job_id_refresher {
-            let cancellation = lifetime.min_cancel.clone();
-            lifetime.loops.lock().unwrap().push(
-                thread::Builder::new()
-                    .name("keyspace-min-job-id".into())
-                    .spawn(move || refresher.start(&Default::default(), &cancellation))
-                    .map_err(|e| ManagerError(e.to_string()))?,
-            );
-        }
         let runtime = Arc::new(crossks::SessionManager::new(
             target.store.clone(),
             Arc::new(SharedSchemaCache(cache)),
             target.pool.clone(),
             target.coordinator.clone(),
             Arc::new(crossks::DdlClient::new(Arc::new(backend))),
-            vec![lifetime],
+            vec![lifetime.clone()],
         ));
+        let hook = self.min_job_id_refresher_hook.clone();
+        runtime.on_start(move || {
+            let worker = syncer.clone();
+            let ctx = context.clone();
+            lifetime.loops.lock().unwrap().push(
+                thread::Builder::new()
+                    .name("keyspace-schema-sync".into())
+                    .spawn(move || {
+                        if let Err(e) = worker.SyncLoop(ctx) {
+                            eprintln!("keyspace schema loop: {e}");
+                        }
+                    })
+                    .map_err(|e| ManagerError(e.to_string()))?,
+            );
+            let worker = syncer;
+            let ctx = context.clone();
+            lifetime.loops.lock().unwrap().push(
+                thread::Builder::new()
+                    .name("keyspace-mdl-check".into())
+                    .spawn(move || {
+                        if let Err(e) = worker.MDLCheckLoop(ctx) {
+                            eprintln!("keyspace MDL loop: {e}");
+                        }
+                    })
+                    .map_err(|e| ManagerError(e.to_string()))?,
+            );
+            let mut should_run_min_job_id_refresher = true;
+            hook(&mut should_run_min_job_id_refresher);
+            if should_run_min_job_id_refresher {
+                let cancellation = lifetime.min_cancel.clone();
+                lifetime.loops.lock().unwrap().push(
+                    thread::Builder::new()
+                        .name("keyspace-min-job-id".into())
+                        .spawn(move || refresher.start(&Default::default(), &cancellation))
+                        .map_err(|e| ManagerError(e.to_string()))?,
+                );
+            }
+            Ok(())
+        });
         runtime.install_global_vars(global_vars);
         let runtime_store: Arc<dyn crossks::Store> = target.store.clone();
         super::modify_column_dist_backfill::register_target_runtime(&runtime_store, &target.domain);

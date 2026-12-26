@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +33,7 @@ use crate::{
 /// 测试 Store：记录 keyspace 与 close 次数。
 struct TestStore {
     ks: String,
+    on_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     close_count: AtomicUsize,
 }
 
@@ -39,6 +41,7 @@ impl TestStore {
     fn new(ks: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             ks: ks.into(),
+            on_close: Mutex::new(None),
             close_count: AtomicUsize::new(0),
         })
     }
@@ -50,6 +53,9 @@ impl Store for TestStore {
     }
 
     fn close(&self) -> Result<(), ManagerError> {
+        if let Some(close) = self.on_close.lock().unwrap().take() {
+            close();
+        }
         self.close_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -191,7 +197,7 @@ fn new_test_manager(
     // Force-create the preloaded runtime by acquiring once when nextgen.
     if !classic && current_ks != target_ks {
         let handle = mgr.acquire(target_ks, "__seed__").unwrap();
-        handle.release();
+        handle.release(false);
         // 重置 last_release_at，避免 seed 影响空闲超时断言。
         // Clear the seed holder side effects for idle-timeout tests.
         mgr.set_last_release_at(target_ks, Instant::now());
@@ -258,15 +264,15 @@ fn test_acquire_runtime_handle_tracks_holder_ids() {
     assert!(mgr.has_active_holder(target_ks, "holder-1"));
     assert!(mgr.has_active_holder(target_ks, "holder-2"));
 
-    first.release();
-    first.release();
+    first.release(false);
+    first.release(false);
     assert!(!mgr.has_active_holder(target_ks, "holder-1"));
     assert!(mgr.has_active_holder(target_ks, "holder-2"));
     assert!(!mgr.last_release_at_is_some(target_ks));
     assert_eq!(pool.close_count.load(Ordering::SeqCst), 0);
 
-    second.release();
-    second.release();
+    second.release(false);
+    second.release(false);
     assert_eq!(mgr.active_holder_len(target_ks), Some(0));
     assert!(mgr.last_release_at_is_some(target_ks));
     assert_eq!(pool.close_count.load(Ordering::SeqCst), 0);
@@ -274,7 +280,7 @@ fn test_acquire_runtime_handle_tracks_holder_ids() {
     let reacquired = mgr.acquire(target_ks, "holder-1").unwrap();
     assert!(mgr.has_active_holder(target_ks, "holder-1"));
     assert_eq!(pool.close_count.load(Ordering::SeqCst), 0);
-    reacquired.release();
+    reacquired.release(false);
 }
 
 #[test]
@@ -357,8 +363,8 @@ fn test_acquire_runtime_handle_concurrently_tracks_holder_ids() {
         let release_start = Arc::clone(&release_start);
         release_handles.push(thread::spawn(move || {
             release_start.wait();
-            runtime.release();
-            runtime.release();
+            runtime.release(false);
+            runtime.release(false);
         }));
     }
     for handle in release_handles {
@@ -381,7 +387,7 @@ fn test_evict_runtime_skips_active_holders() {
 
     let first = mgr.acquire(target_ks, "holder-1").unwrap();
     let second = mgr.acquire(target_ks, "holder-2").unwrap();
-    first.release();
+    first.release(false);
     mgr.set_last_release_at(
         target_ks,
         Instant::now() - CROSS_KEYSPACE_RUNTIME_IDLE_TIMEOUT - Duration::from_secs(1),
@@ -391,7 +397,7 @@ fn test_evict_runtime_skips_active_holders() {
     assert!(mgr.get(target_ks).is_some());
     assert!(mgr.has_active_holder(target_ks, "holder-2"));
     assert_eq!(pool.close_count.load(Ordering::SeqCst), 0);
-    second.release();
+    second.release(false);
 }
 
 #[test]
@@ -412,7 +418,7 @@ fn test_evict_runtime_closes_idle_entry_outside_manager_lock() {
     }
 
     let handle = mgr.acquire(target_ks, "holder-1").unwrap();
-    handle.release();
+    handle.release(false);
     mgr.set_last_release_at(
         target_ks,
         Instant::now() - CROSS_KEYSPACE_RUNTIME_IDLE_TIMEOUT - Duration::from_secs(1),
@@ -438,7 +444,7 @@ fn test_evict_runtime_reacquire_creates_new_runtime() {
     let mgr = new_manager(false, SYSTEM_KEYSPACE, factory.clone());
 
     let handle = mgr.acquire(target_ks, "holder-1").unwrap();
-    handle.release();
+    handle.release(false);
     mgr.set_last_release_at(
         target_ks,
         Instant::now() - CROSS_KEYSPACE_RUNTIME_IDLE_TIMEOUT - Duration::from_secs(1),
@@ -457,7 +463,7 @@ fn test_evict_runtime_reacquire_creates_new_runtime() {
         factory.create_count.load(Ordering::SeqCst),
         create_before + 1
     );
-    reacquired.release();
+    reacquired.release(false);
 }
 
 #[test]
@@ -481,14 +487,33 @@ fn test_runtime_handle_manager_close_closes_all_entries_regardless_of_idle_timeo
     let mgr = new_manager(false, SYSTEM_KEYSPACE, factory);
 
     let first = mgr.acquire(first_ks, "holder-1").unwrap();
-    first.release();
+    first.release(false);
     let second = mgr.acquire(second_ks, "holder-2").unwrap();
-    second.release();
+    second.release(false);
     mgr.set_last_release_at(first_ks, Instant::now());
+    let lookup = mgr.clone();
+    *first_pool.on_close.lock().unwrap() = Some(Box::new(move || {
+        assert!(lookup.get("ks-close-runtime-1").is_some());
+        assert!(lookup.get("ks-close-runtime-2").is_some());
+    }));
 
     mgr.close();
 
     assert!(mgr.all_keyspaces().is_empty());
+    assert!(
+        mgr.acquire(first_ks, "after")
+            .err()
+            .unwrap()
+            .0
+            .contains("closed")
+    );
+    assert!(
+        mgr.get_or_create(first_ks)
+            .err()
+            .unwrap()
+            .0
+            .contains("closed")
+    );
     assert_eq!(first_pool.close_count.load(Ordering::SeqCst), 1);
     assert_eq!(first_store.close_count.load(Ordering::SeqCst), 1);
     assert_eq!(second_pool.close_count.load(Ordering::SeqCst), 1);
@@ -520,4 +545,379 @@ fn test_gc_loop_exits_when_context_cancelled() {
         thread::sleep(Duration::from_millis(10));
     }
     panic!("GC loop did not exit after cancellation");
+}
+
+fn result<T>(rx: &Receiver<T>) -> T {
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("runtime transition timed out")
+}
+
+fn run<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let _ = tx.send(task());
+    });
+    rx
+}
+
+fn shutdown(mgr: &Arc<Manager>) -> Receiver<()> {
+    let mgr = mgr.clone();
+    run(move || mgr.close())
+}
+
+struct Factory<F>(F);
+impl<F> RuntimeFactory for Factory<F>
+where
+    F: Fn(&str) -> Result<Arc<SessionManager>, ManagerError> + Send + Sync,
+{
+    fn create(&self, ks: &str) -> Result<Arc<SessionManager>, ManagerError> {
+        (self.0)(ks)
+    }
+}
+
+#[test]
+fn test_eager_runtime_release() {
+    let (mgr, _, store, pool) = new_test_manager(false, SYSTEM_KEYSPACE, "ks");
+    let ordinary = mgr.acquire("ks", "same").unwrap();
+    let check = mgr.acquire("ks", "check").unwrap();
+    check.release(true);
+    ordinary.release(false);
+    ordinary.release(true);
+    assert_eq!(pool.close_count.load(Ordering::SeqCst), 0);
+    let stale = mgr.acquire("ks", "same").unwrap();
+    assert!(Arc::ptr_eq(&ordinary.store(), &stale.store()));
+    mgr.close_ks("ks");
+    let replacement = mgr.acquire("ks", "same").unwrap();
+    stale.release(true);
+    assert!(mgr.has_active_holder("ks", "same"));
+    assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.close_count.load(Ordering::SeqCst), 1);
+    let runtime = mgr.get("ks").unwrap();
+    replacement.release(true);
+    replacement.release(false);
+    assert!(runtime.is_closed());
+    assert!(mgr.all_keyspaces().is_empty());
+}
+
+#[test]
+fn test_eager_runtime_release_allows_worker_reentry_and_repeated_shutdown() {
+    let factory = CountingFactory::new();
+    let store = TestStore::new("ks");
+    let pool = TestSessPool::new();
+    let runtime = new_session_manager(store.clone(), pool.clone());
+    factory.preload("ks", runtime.clone());
+    let mgr = new_manager(false, SYSTEM_KEYSPACE, factory);
+    let waits = mgr.observe_waits();
+    let (cancel, cancelled) = channel();
+    let (resume, gate) = channel();
+    let (started, startup) = channel();
+    let (finished, drained) = channel();
+    let lookup = mgr.clone();
+    runtime.on_start(move || {
+        thread::spawn(move || {
+            let first = lookup.get_or_create("ks").unwrap();
+            started.send(first.clone()).unwrap();
+            result(&cancelled);
+            result(&gate);
+            let second = lookup.get_or_create("ks").unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            finished.send(second).unwrap();
+        });
+        Ok(())
+    });
+    let (closing, draining) = channel();
+    *pool.on_close.lock().unwrap() = Some(Box::new(move || {
+        cancel.send(()).unwrap();
+        closing.send(()).unwrap();
+        assert!(result(&drained).is_closed());
+    }));
+    let handle = mgr.acquire("ks", "check").unwrap();
+    assert!(Arc::ptr_eq(&runtime, &result(&startup)));
+    let released = run(move || handle.release(true));
+    result(&draining);
+    let a = shutdown(&mgr);
+    let b = shutdown(&mgr);
+    assert_eq!(result(&waits), "close");
+    assert_eq!(result(&waits), "close");
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+    assert!(mgr.acquire("ks", "other").is_err());
+    resume.send(()).unwrap();
+    result(&released);
+    result(&a);
+    result(&b);
+    assert!(mgr.all_keyspaces().is_empty());
+    assert_eq!(pool.close_count.load(Ordering::SeqCst), 1);
+    assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_runtime_shutdown_during_initialization() {
+    for raw in [false, true] {
+        let (started, entered) = channel();
+        let (resume, gate) = channel();
+        let gate = Mutex::new(gate);
+        let store = TestStore::new("ks");
+        let pool = TestSessPool::new();
+        let runtime = new_session_manager(store.clone(), pool.clone());
+        runtime.on_start(|| panic!("abandoned initialization started workers"));
+        let mgr = new_manager(
+            false,
+            SYSTEM_KEYSPACE,
+            Arc::new(Factory(move |_: &str| {
+                started.send(()).unwrap();
+                result(&gate.lock().unwrap());
+                Ok(runtime.clone())
+            })),
+        );
+        let waits = mgr.observe_waits();
+        let lookup = mgr.clone();
+        *pool.on_close.lock().unwrap() =
+            Some(Box::new(move || assert!(lookup.get("ks").is_none())));
+        let creator = mgr.clone();
+        let init = run(move || {
+            if raw {
+                creator.get_or_create("ks").err()
+            } else {
+                creator.acquire("ks", "holder").err()
+            }
+        });
+        result(&entered);
+        assert!(mgr.all_keyspaces().is_empty());
+        let closed = shutdown(&mgr);
+        assert_eq!(result(&waits), "close");
+        assert!(closed.try_recv().is_err());
+        resume.send(()).unwrap();
+        assert!(result(&init).unwrap().0.contains("closed"));
+        result(&closed);
+        assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.close_count.load(Ordering::SeqCst), 1);
+        assert!(mgr.all_keyspaces().is_empty());
+    }
+}
+
+#[test]
+fn test_runtime_retires_before_store_close() {
+    for operation in ["eager", "sweep", "close"] {
+        let (mgr, factory, store, _) = new_test_manager(false, SYSTEM_KEYSPACE, "ks");
+        let waits = mgr.observe_waits();
+        let old = mgr.get("ks").unwrap();
+        let handle = mgr.acquire("ks", "holder").unwrap();
+        let (started, entered) = channel();
+        let (resume, gate) = channel();
+        *store.on_close.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+            result(&gate);
+        }));
+        let owner = mgr.clone();
+        let closed = run(move || match operation {
+            "eager" => handle.release(true),
+            "sweep" => {
+                handle.release(false);
+                owner.sweep_idle_runtimes(Duration::ZERO);
+            }
+            _ => owner.close_ks("ks"),
+        });
+        result(&entered);
+        assert!(mgr.get("ks").is_none());
+        assert!(mgr.all_keyspaces().is_empty());
+        let lookup = mgr.clone();
+        let replacement = run(move || lookup.get_or_create("ks").unwrap());
+        assert_eq!(result(&waits), "lookup");
+        assert_eq!(factory.create_count.load(Ordering::SeqCst), 1);
+        resume.send(()).unwrap();
+        let new = result(&replacement);
+        assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
+        assert!(!Arc::ptr_eq(&old, &new));
+        result(&closed);
+        mgr.close();
+    }
+}
+
+#[test]
+fn test_runtime_keyspaces_progress_independently() {
+    for initializing in [true, false] {
+        for warm in [true, false] {
+            let (started, entered) = channel();
+            let (resume, gate) = channel();
+            let gate = Arc::new(Mutex::new(gate));
+            let other = TestStore::new("other");
+            let expected = other.clone() as Arc<dyn Store>;
+            let factory = Factory(move |ks: &str| {
+                let pool = TestSessPool::new();
+                if ks == "other" {
+                    return Ok(new_session_manager(other.clone(), pool));
+                }
+                let started = started.clone();
+                let gate = gate.clone();
+                let block = move || {
+                    started.send(()).unwrap();
+                    result(&gate.lock().unwrap());
+                };
+                if initializing {
+                    block();
+                } else {
+                    *pool.on_close.lock().unwrap() = Some(Box::new(block));
+                }
+                Ok(new_session_manager(TestStore::new(ks), pool))
+            });
+            let mgr = new_manager(false, SYSTEM_KEYSPACE, Arc::new(factory));
+            if warm {
+                mgr.get_or_create("other").unwrap();
+            }
+            let owner = mgr.clone();
+            let blocked = run(move || owner.acquire("blocked", "holder").unwrap().release(true));
+            result(&entered);
+            let lookup = mgr.clone();
+            let progress = run(move || {
+                let handle = lookup.acquire("other", "other").unwrap();
+                let store = handle.store();
+                handle.release(false);
+                store
+            });
+            assert!(Arc::ptr_eq(&expected, &result(&progress)));
+            resume.send(()).unwrap();
+            result(&blocked);
+            mgr.close();
+        }
+    }
+}
+
+#[test]
+fn test_runtime_sweep_leaves_unvisited_entries_available() {
+    let factory = CountingFactory::new();
+    let mgr = new_manager(false, SYSTEM_KEYSPACE, factory.clone());
+    let (closing, entered) = channel();
+    let (resume, gate) = channel();
+    let first = Arc::new(Mutex::new(Some(gate)));
+    for ks in ["a", "b", "c"] {
+        let pool = TestSessPool::new();
+        let first = first.clone();
+        let closing = closing.clone();
+        *pool.on_close.lock().unwrap() = Some(Box::new(move || {
+            let gate = first.lock().unwrap().take();
+            if let Some(gate) = gate {
+                closing.send(ks).unwrap();
+                result(&gate);
+            }
+        }));
+        factory.preload(ks, new_session_manager(TestStore::new(ks), pool));
+        mgr.acquire(ks, "idle").unwrap().release(false);
+    }
+    let gc = mgr.clone();
+    let swept = run(move || gc.sweep_idle_runtimes(Duration::ZERO));
+    let other = if result(&entered) == "a" { "b" } else { "a" };
+    let runtime = mgr.get(other).unwrap();
+    let handle = mgr.acquire(other, "active").unwrap();
+    resume.send(()).unwrap();
+    result(&swept);
+    assert!(!runtime.is_closed());
+    assert!(Arc::ptr_eq(&runtime.store(), &handle.store()));
+    assert_eq!(mgr.all_keyspaces(), vec![other]);
+    handle.release(false);
+    mgr.close();
+}
+
+#[test]
+fn test_runtime_startup_barrier() {
+    let factory = CountingFactory::new();
+    let mgr = new_manager(false, SYSTEM_KEYSPACE, factory.clone());
+    let waits = mgr.observe_waits();
+    let (started, entered) = channel();
+    let (resume, gate) = channel();
+    let store = TestStore::new("ks");
+    let pool = TestSessPool::new();
+    let runtime = new_session_manager(store.clone(), pool.clone());
+    let lookup = mgr.clone();
+    runtime.on_start(move || {
+        started.send(lookup.get_or_create("ks")?).unwrap();
+        result(&gate);
+        Ok(())
+    });
+    factory.preload("ks", runtime.clone());
+    let creator = mgr.clone();
+    let init = run(move || creator.acquire("ks", "creator").err());
+    assert!(Arc::ptr_eq(&runtime, &result(&entered)));
+    let other = mgr.clone();
+    let waiting = run(move || other.acquire("ks", "other").err());
+    assert_eq!(result(&waits), "lookup");
+    let closed = shutdown(&mgr);
+    assert_eq!(result(&waits), "close");
+    assert_eq!(pool.close_count.load(Ordering::SeqCst), 0);
+    resume.send(()).unwrap();
+    assert!(result(&init).unwrap().0.contains("closed"));
+    assert!(result(&waiting).unwrap().0.contains("closed"));
+    result(&closed);
+    assert_eq!(pool.close_count.load(Ordering::SeqCst), 1);
+    assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_runtime_initialization_failure_wakes_waiters() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let (started, entered) = channel();
+    let (resume, gate) = channel();
+    let gate = Mutex::new(gate);
+    let mgr = new_manager(
+        false,
+        SYSTEM_KEYSPACE,
+        Arc::new(Factory(move |ks: &str| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.send(()).unwrap();
+                result(&gate.lock().unwrap());
+                return Err(ManagerError("missing store".into()));
+            }
+            Ok(new_session_manager(TestStore::new(ks), TestSessPool::new()))
+        })),
+    );
+    let waits = mgr.observe_waits();
+    let creator = mgr.clone();
+    let init = run(move || creator.acquire("ks", "creator").err());
+    result(&entered);
+    let mut waiters = Vec::new();
+    for i in 0..8 {
+        let lookup = mgr.clone();
+        waiters.push(run(move || {
+            let handle = lookup.acquire("ks", &format!("holder-{i}")).unwrap();
+            handle.release(false);
+            handle
+        }));
+        assert_eq!(result(&waits), "lookup");
+    }
+    resume.send(()).unwrap();
+    assert_eq!(result(&init), Some(ManagerError("missing store".into())));
+    let handles: Vec<_> = waiters.iter().map(result).collect();
+    assert!(
+        handles
+            .iter()
+            .all(|h| Arc::ptr_eq(&h.store(), &handles[0].store()))
+    );
+    assert_eq!(mgr.active_holder_len("ks"), Some(0));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    mgr.close();
+}
+
+#[test]
+fn test_runtime_partial_worker_start_failure_retires_before_retry() {
+    let factory = CountingFactory::new();
+    let mgr = new_manager(false, SYSTEM_KEYSPACE, factory.clone());
+    let store = TestStore::new("ks");
+    let pool = TestSessPool::new();
+    let runtime = new_session_manager(store.clone(), pool.clone());
+    let lookup = mgr.clone();
+    runtime.on_start(move || {
+        assert!(lookup.get("ks").is_some());
+        Ok(())
+    });
+    runtime.on_start(|| Err(ManagerError("worker failed".into())));
+    factory.preload("ks", runtime);
+    assert_eq!(
+        mgr.acquire("ks", "holder").err(),
+        Some(ManagerError("worker failed".into()))
+    );
+    assert_eq!(pool.close_count.load(Ordering::SeqCst), 1);
+    assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
+    assert!(mgr.all_keyspaces().is_empty());
+    mgr.acquire("ks", "holder").unwrap().release(true);
+    assert_eq!(factory.create_count.load(Ordering::SeqCst), 2);
 }

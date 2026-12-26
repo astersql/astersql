@@ -185,7 +185,8 @@ impl Runtime for RecordingHandle {
 }
 
 impl KSRuntimeHandle for RecordingHandle {
-    fn Release(&self) {
+    fn Release(&self, close_if_idle: bool) {
+        assert!(!close_if_idle);
         self.releases.fetch_add(1, Ordering::SeqCst);
     }
 }

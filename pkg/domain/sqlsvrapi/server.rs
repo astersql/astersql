@@ -71,17 +71,10 @@ pub trait Runtime: Send + Sync {
     -> Result<(), SqlSvrError>;
 }
 
-// KSRuntimeHandle is an acquired runtime handle for a target keyspace.
-// KSRuntimeHandle 嵌入 Runtime，并额外要求 Release 释放已获取的 handle。
-/// 已获取的目标 keyspace 运行时句柄；用完后须 `Release`，不拥有 Runtime 生命周期。
+/// One holder of a target-keyspace runtime. Only its first release takes effect.
 pub trait KSRuntimeHandle: Runtime {
-    // Release releases the holding of the runtime handle. After calling Release,
-    // the handle should not be used anymore.
-    // the underlying runtime has different lifecycle, the handle is just a view
-    // and does not manage the lifecycle of the runtime.
-    //
-    /// 释放对运行时句柄的持有；之后不应再使用该句柄。
-    fn Release(&self);
+    /// The last holder can close immediately or retain the runtime for idle GC.
+    fn Release(&self, close_if_idle: bool);
 }
 
 // Server defines the interface for a SQL server.

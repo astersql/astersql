@@ -837,6 +837,7 @@ pub struct Domain {
     schema_coordinator:
         RwLock<Option<std::sync::Weak<dyn astersql_session_sessmgr::InfoSchemaCoordinator>>>,
     external_workload_manager: RwLock<Option<Arc<Mutex<Box<dyn astersql_extworkload::Manager>>>>>,
+    server_info_context: astersql_domain_serverinfo::Context,
     server_info_syncer: RwLock<Option<Arc<Mutex<Box<astersql_domain_serverinfo::Syncer>>>>>,
     pg_active_xids: Mutex<BTreeSet<u32>>,
     cross_ks_manager: RwLock<Option<Arc<astersql_domain_crossks::Manager>>>,
@@ -1398,6 +1399,7 @@ impl Domain {
             ddl: RwLock::new(None),
             schema_coordinator: RwLock::new(None),
             external_workload_manager: RwLock::new(None),
+            server_info_context: astersql_domain_serverinfo::Context::Background(),
             server_info_syncer: RwLock::new(None),
             pg_active_xids: Mutex::new(BTreeSet::new()),
             cross_ks_manager: RwLock::new(None),
@@ -6392,11 +6394,15 @@ impl Domain {
             }
         }
         if let Some(syncer) = self.server_info_syncer() {
+            let context = self.server_info_context.clone();
             self.start_periodic_worker("server-info-sync", Duration::from_secs(15), move || {
-                let syncer = syncer.lock().expect("server info syncer lock poisoned");
-                let context = astersql_domain_serverinfo::Context::Background();
-                let _ = syncer.StoreServerInfo(context.clone());
-                let _ = syncer.updateTopologyAliveness(context);
+                let mut syncer = syncer.lock().expect("server info syncer lock poisoned");
+                if syncer.Done() {
+                    let _ = syncer.Restart(context.clone());
+                } else {
+                    let _ = syncer.StoreServerInfo(context.clone());
+                }
+                let _ = syncer.updateTopologyAliveness(context.clone());
             });
         }
         self.start_schema_reload_worker(false);
@@ -7099,6 +7105,7 @@ impl Domain {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.server_info_context.Cancel();
         self.stop_mv_service();
         let workers = std::mem::take(&mut *self.workers.lock().expect("worker lock poisoned"));
         // Broadcast shutdown before joining. A worker may be finishing storage

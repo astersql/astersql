@@ -47,7 +47,7 @@ mockall::mock! {
     }
 
     impl KSRuntimeHandleTrait for KSRuntimeHandle {
-        fn Release(&self);
+        fn Release(&self, close_if_idle: bool);
     }
 }
 

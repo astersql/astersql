@@ -574,6 +574,7 @@ fn status_endpoint_normalization_matches_go_cases() {
 
 #[derive(Default)]
 struct ClaimFaultClient {
+    block_grant: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     inner: MemoryEtcdClient,
     create_faults: Mutex<std::collections::VecDeque<&'static str>>,
     reattach_change: Mutex<Option<(String, i64)>>,
@@ -585,6 +586,18 @@ struct ClaimFaultClient {
     revoke_had_deadline: std::sync::atomic::AtomicBool,
 }
 impl EtcdClient for ClaimFaultClient {
+    fn GrantLease(&self, ctx: &Context, ttl: i32) -> Result<i64, SyncError> {
+        if let Some(started) = self.block_grant.lock().unwrap().take() {
+            started.send(()).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ctx.Done() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            return Err(SyncError("grant cancelled".into()));
+        }
+        self.inner.GrantLease(ctx, ttl)
+    }
+
     fn Get(&self, c: &Context, k: &str, p: bool) -> Result<Vec<crate::KeyValue>, SyncError> {
         self.inner.Get(c, k, p)
     }
@@ -978,7 +991,7 @@ fn status_endpoint_registration_disabled_assumed_default_and_shutdown() {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(()).unwrap();
         struct Store;
-        primary.ServerInfoSyncLoop(&Store, rx);
+        primary.ServerInfoSyncLoop(Context::Background(), &Store, rx);
         assert_eq!(primary.session.as_ref().unwrap().Lease(), lease);
         primary.RevokeSession();
         assert!(
@@ -1252,4 +1265,35 @@ fn skip_empty_tidb_nodes() {
             .expect("local server info");
         assert!(all["br"].StaticInfo.IsDisableRPC());
     });
+}
+
+#[test]
+fn status_endpoint_claim_cancels_in_flight_restart() {
+    use std::{sync::mpsc, time::Duration};
+    let client = Arc::new(ClaimFaultClient::default());
+    let mut syncer = NewCrossKSSyncer(
+        "restart-cancel".into(),
+        Arc::new(|| 0),
+        Some(client.clone()),
+        Arc::new(NoopMinStartTSReporter),
+        "tenant".into(),
+    );
+    let parent = Context::Background();
+    syncer.NewSessionAndStoreServerInfo(parent.clone()).unwrap();
+    syncer.session.as_ref().unwrap().Close();
+    let (started, waiting) = mpsc::channel();
+    *client.block_grant.lock().unwrap() = Some(started);
+    let (exit, rx) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let context = parent.clone();
+    let worker = std::thread::spawn(move || {
+        syncer.ServerInfoSyncLoop(context, &(), rx);
+        syncer.RevokeSession();
+        done.send(()).unwrap();
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    exit.send(()).unwrap();
+    parent.Cancel();
+    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
 }

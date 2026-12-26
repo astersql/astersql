@@ -225,15 +225,19 @@ fn keyspace_runtime_records_release_and_runtime_methods() {
         .times(1)
         .returning(|_, _| Ok(()));
     let release_count = Arc::clone(&releases);
-    runtime.expect_Release().times(1).returning(move || {
-        release_count.fetch_add(1, Ordering::SeqCst);
-    });
+    runtime
+        .expect_Release()
+        .times(1)
+        .returning(move |close_if_idle| {
+            assert!(!close_if_idle);
+            release_count.fetch_add(1, Ordering::SeqCst);
+        });
 
     assert_eq!(runtime.Store().GetKeyspace(), "analytics");
     let resource = runtime.SysSessionPool().Get().unwrap();
     runtime.SysSessionPool().Destroy(resource);
     runtime.AlterTableMode(Context::new(), target()).unwrap();
-    runtime.Release();
+    runtime.Release(false);
     assert_eq!(releases.load(Ordering::SeqCst), 1);
     runtime.checkpoint();
 }

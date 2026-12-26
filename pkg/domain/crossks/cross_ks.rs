@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::{AlterTableModeTarget, Cancellation, DdlClient, SchemaCoordinator};
@@ -47,7 +47,7 @@ pub trait Store: Send + Sync {
     }
 }
 /// 会话池抽象：关闭时释放池内会话。
-pub trait SessionPool: Send + Sync {
+pub trait SessionPool: std::any::Any + Send + Sync {
     fn close(&self);
 }
 /// Shared target InfoSchema cache published by the common schema loader.
@@ -62,6 +62,8 @@ pub trait InfoCache: Send + Sync {
 }
 /// 随 SessionManager 关闭的可逆生命周期组件。
 pub trait Lifecycle: Send + Sync {
+    /// Join workers while session factories can still find this runtime.
+    fn stop_workers(&self) {}
     fn close(&self) -> Result<(), ManagerError>;
 }
 /// Target-keyspace etcd discovery and the lazily connected AutoID RPC client.
@@ -73,6 +75,7 @@ pub trait AutoIdClientLifecycle: Send + Sync {
 /// Virtual server registration owned by a cross-keyspace runtime.
 pub trait ServerInfoSyncer: Send + Sync {
     fn server_info_id(&self) -> String;
+    fn stop_worker(&self) {}
     fn remove_server_info(&self);
     fn revoke_session(&self);
 }
@@ -149,6 +152,7 @@ pub trait RuntimeFactory: Send + Sync {
 
 /// Runs the existing server-info lease recovery loop and joins it before cleanup.
 struct RegisteredServerInfo {
+    context: astersql_domain_serverinfo::Context,
     id: String,
     syncer: Arc<Mutex<astersql_domain_serverinfo::Syncer>>,
     worker: Mutex<Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>>,
@@ -158,6 +162,7 @@ impl RegisteredServerInfo {
         let id = syncer.GetLocalServerInfo().StaticInfo.ID;
         Arc::new(Self {
             id,
+            context: astersql_domain_serverinfo::Context::Background(),
             syncer: Arc::new(Mutex::new(syncer)),
             worker: Mutex::new(None),
         })
@@ -165,10 +170,14 @@ impl RegisteredServerInfo {
     fn start(&self, store: Arc<dyn Store>) -> Result<(), ManagerError> {
         let (exit, receive) = std::sync::mpsc::channel();
         let syncer = self.syncer.clone();
+        let context = self.context.clone();
         let join = std::thread::Builder::new()
             .name("keyspace-server-info".into())
             .spawn(move || {
-                syncer.lock().unwrap().ServerInfoSyncLoop(&store, receive);
+                syncer
+                    .lock()
+                    .unwrap()
+                    .ServerInfoSyncLoop(context, &store, receive);
             })
             .map_err(|e| ManagerError(e.to_string()))?;
         *self.worker.lock().unwrap() = Some((exit, join));
@@ -177,11 +186,15 @@ impl RegisteredServerInfo {
     fn stop(&self) {
         if let Some((exit, join)) = self.worker.lock().unwrap().take() {
             let _ = exit.send(());
+            self.context.Cancel();
             let _ = join.join();
         }
     }
 }
 impl ServerInfoSyncer for RegisteredServerInfo {
+    fn stop_worker(&self) {
+        self.stop();
+    }
     fn server_info_id(&self) -> String {
         self.id.clone()
     }
@@ -252,10 +265,8 @@ impl RuntimeFactory for RegisteredRuntimeFactory {
         let manager = self
             .inner
             .create_with_server_info(keyspace, &server_info_id)?;
-        if let Err(error) = registered.start(manager.store()) {
-            manager.close();
-            return Err(error);
-        }
+        let store = manager.store();
+        manager.on_start(move || registered.start(store));
         registration.into_runtime(&manager);
         Ok(manager)
     }
@@ -307,15 +318,38 @@ pub fn new_manager_with_server_info_provider(
     )
 }
 
-/// 单个 keyspace 运行时条目：SessionManager、活跃持有者集合、上次全部释放时间。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeState {
+    Initializing,
+    Ready,
+    Draining,
+    Closing,
+}
+
 struct RuntimeEntry {
-    session_manager: Arc<SessionManager>,
+    state: RuntimeState,
+    // Unique per reservation, even when a factory returns the same Arc again.
+    done: Arc<Condvar>,
+    session_manager: Option<Arc<SessionManager>>,
     active_holders: HashSet<String>,
     last_release_at: Option<Instant>,
+}
+impl RuntimeEntry {
+    fn visible(&self) -> Option<&Arc<SessionManager>> {
+        self.session_manager
+            .as_ref()
+            .filter(|_| self.state != RuntimeState::Closing)
+    }
+    fn drain(&mut self) -> Arc<SessionManager> {
+        self.state = RuntimeState::Draining;
+        self.session_manager.clone().expect("ready runtime")
+    }
 }
 /// Manager 可变状态：keyspace → RuntimeEntry。
 struct ManagerState {
     runtimes: HashMap<String, RuntimeEntry>,
+    #[cfg(test)]
+    before_wait: Option<std::sync::mpsc::Sender<&'static str>>,
 }
 /// 跨 Keyspace 运行时管理器（进程内单例风格使用）。
 pub struct Manager {
@@ -339,20 +373,29 @@ pub fn new_manager(
         factory,
         state: Mutex::new(ManagerState {
             runtimes: HashMap::new(),
+            #[cfg(test)]
+            before_wait: None,
         }),
         closed: AtomicBool::new(false),
         idle_gc: Mutex::new(None),
     })
 }
 impl Manager {
+    #[cfg(test)]
+    pub(crate) fn observe_waits(&self) -> std::sync::mpsc::Receiver<&'static str> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.state.lock().unwrap().before_wait = Some(tx);
+        rx
+    }
+
     /// 返回当前已加载的全部 keyspace 名。
     pub fn all_keyspaces(&self) -> Vec<String> {
         self.state
             .lock()
             .expect("crossks mutex poisoned")
             .runtimes
-            .keys()
-            .cloned()
+            .iter()
+            .filter_map(|(ks, entry)| entry.visible().map(|_| ks.clone()))
             .collect()
     }
 
@@ -366,7 +409,8 @@ impl Manager {
             .expect("crossks mutex poisoned")
             .runtimes
             .get(ks)
-            .map(|entry| Arc::clone(&entry.session_manager))
+            .and_then(RuntimeEntry::visible)
+            .cloned()
     }
 
     /// 关闭并移除指定 keyspace 的 SessionManager。
@@ -374,16 +418,39 @@ impl Manager {
     /// Closes and removes the session manager for the specified keyspace.
     /// Corresponds to Go `Manager.CloseKS` from `export_test.go`.
     pub fn close_ks(&self, target_ks: &str) {
-        let manager = {
-            let mut state = self.state.lock().expect("crossks mutex poisoned");
-            state
-                .runtimes
-                .remove(target_ks)
-                .map(|entry| entry.session_manager)
-        };
-        if let Some(manager) = manager {
-            manager.close();
+        let mut state = self.state.lock().unwrap();
+        while let Some(entry) = state.runtimes.get_mut(target_ks) {
+            if entry.state == RuntimeState::Ready {
+                let runtime = entry.drain();
+                drop(state);
+                self.close_entry(target_ks, runtime);
+                return;
+            }
+            let done = entry.done.clone();
+            #[cfg(test)]
+            if let Some(tx) = &state.before_wait {
+                let _ = tx.send("close");
+            }
+            state = done.wait(state).unwrap();
         }
+    }
+
+    fn remove_entry(&self, ks: &str) {
+        let entry = self.state.lock().unwrap().runtimes.remove(ks).unwrap();
+        entry.done.notify_all();
+    }
+
+    fn close_entry(&self, ks: &str, runtime: Arc<SessionManager>) {
+        runtime.close_after_workers(|| {
+            self.state
+                .lock()
+                .unwrap()
+                .runtimes
+                .get_mut(ks)
+                .unwrap()
+                .state = RuntimeState::Closing;
+        });
+        self.remove_entry(ks);
     }
 
     /// 查询 `holder_id` 是否仍持有 `ks` 的运行时。
@@ -433,7 +500,7 @@ impl Manager {
         }
     }
 
-    /// 校验目标 KS：非空、非经典内核/非当前 KS、Manager 未关闭。
+    /// 校验目标 KS：非空、非经典内核/非当前 KS。
     fn validate_target_keyspace(&self, keyspace: &str) -> Result<(), ManagerError> {
         if keyspace.is_empty() {
             return Err(ManagerError("target keyspace must not be empty".into()));
@@ -443,41 +510,99 @@ impl Manager {
                 "cross keyspace is not available in classic kernel or current keyspace".into(),
             ));
         }
-        if self.closed.load(Ordering::Acquire) {
-            return Err(ManagerError("cross keyspace manager is closed".into()));
-        }
         Ok(())
     }
-    /// 在已持有锁的前提下，获取或通过 factory 创建 RuntimeEntry。
-    fn get_or_create_locked<'a>(
+
+    // Raw session factories may reenter during worker registration and drain.
+    // Holders wait until the creator has registered itself and all workers.
+    fn lookup(
         &self,
-        state: &'a mut ManagerState,
-        keyspace: &str,
-    ) -> Result<&'a mut RuntimeEntry, ManagerError> {
-        if !state.runtimes.contains_key(keyspace) {
-            let manager = self.factory.create(keyspace)?;
-            state.runtimes.insert(
-                keyspace.into(),
-                RuntimeEntry {
-                    session_manager: manager,
-                    active_holders: HashSet::new(),
-                    last_release_at: None,
-                },
-            );
+        ks: &str,
+        holder: Option<&str>,
+    ) -> Result<(Arc<SessionManager>, Arc<Condvar>), ManagerError> {
+        self.validate_target_keyspace(ks)?;
+        let closed = || ManagerError("cross keyspace runtime manager is closed".into());
+        let mut state = self.state.lock().unwrap();
+        loop {
+            let shutting_down = self.closed.load(Ordering::Acquire);
+            if shutting_down && holder.is_some() {
+                return Err(closed());
+            }
+            let Some(entry) = state.runtimes.get_mut(ks) else {
+                if shutting_down {
+                    return Err(closed());
+                }
+                break;
+            };
+            if let Some(id) = holder {
+                if entry.state == RuntimeState::Ready {
+                    if !entry.active_holders.insert(id.to_owned()) {
+                        return Err(ManagerError(format!(
+                            "cross keyspace runtime for keyspace {ks} is already acquired by holderID {id}"
+                        )));
+                    }
+                    return Ok((entry.session_manager.clone().unwrap(), entry.done.clone()));
+                }
+            } else if let Some(runtime) = entry.visible() {
+                return Ok((runtime.clone(), entry.done.clone()));
+            }
+            let done = entry.done.clone();
+            #[cfg(test)]
+            if let Some(tx) = &state.before_wait {
+                let _ = tx.send("lookup");
+            }
+            state = done.wait(state).unwrap();
         }
-        Ok(state.runtimes.get_mut(keyspace).expect("runtime inserted"))
+
+        let done = Arc::new(Condvar::new());
+        state.runtimes.insert(
+            ks.into(),
+            RuntimeEntry {
+                state: RuntimeState::Initializing,
+                done: done.clone(),
+                session_manager: None,
+                active_holders: HashSet::new(),
+                last_release_at: None,
+            },
+        );
+        drop(state);
+        let runtime = self
+            .factory
+            .create(ks)
+            .inspect_err(|_| self.remove_entry(ks))?;
+        let mut state = self.state.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            drop(state);
+            runtime.close();
+            self.remove_entry(ks);
+            return Err(closed());
+        }
+        state.runtimes.get_mut(ks).unwrap().session_manager = Some(runtime.clone());
+        drop(state);
+        if let Err(error) = runtime.start_workers() {
+            self.close_entry(ks, runtime);
+            return Err(error);
+        }
+        let mut state = self.state.lock().unwrap();
+        let entry = state.runtimes.get_mut(ks).unwrap();
+        let shutdown = self.closed.load(Ordering::Acquire);
+        if !shutdown {
+            if let Some(id) = holder {
+                entry.active_holders.insert(id.to_owned());
+            }
+        }
+        entry.state = RuntimeState::Ready;
+        done.notify_all();
+        if shutdown {
+            return Err(closed());
+        }
+        Ok((runtime, done))
     }
-    /// 校验后获取或创建目标 KS 的 SessionManager（不登记持有者）。
+
     pub fn get_or_create(&self, keyspace: &str) -> Result<Arc<SessionManager>, ManagerError> {
-        self.validate_target_keyspace(keyspace)?;
-        let mut state = self.state.lock().expect("crossks mutex poisoned");
-        Ok(Arc::clone(
-            &self
-                .get_or_create_locked(&mut state, keyspace)?
-                .session_manager,
-        ))
+        self.lookup(keyspace, None).map(|(runtime, _)| runtime)
     }
-    /// 以 holder_id 独占登记并返回 RuntimeHandle；重复 acquire 同一 holder 会失败。
+
     pub fn acquire(
         self: &Arc<Self>,
         keyspace: &str,
@@ -488,60 +613,54 @@ impl Manager {
                 "cross keyspace runtime holderID must not be empty".into(),
             ));
         }
-        self.validate_target_keyspace(keyspace)?;
-        let mut state = self.state.lock().expect("crossks mutex poisoned");
-        let entry = self.get_or_create_locked(&mut state, keyspace)?;
-        if !entry.active_holders.insert(holder_id.into()) {
-            return Err(ManagerError(format!(
-                "cross keyspace runtime for keyspace {keyspace} is already acquired by holderID {holder_id}"
-            )));
-        }
+        let (session_manager, reservation) = self.lookup(keyspace, Some(holder_id))?;
         Ok(RuntimeHandle {
             manager: Arc::downgrade(self),
             target_keyspace: keyspace.into(),
             holder_id: holder_id.into(),
-            session_manager: Arc::clone(&entry.session_manager),
-            released: AtomicBool::new(false),
+            session_manager,
+            reservation,
+            released: std::sync::Once::new(),
         })
     }
-    /// 释放持有者；若无剩余持有者则记录 last_release_at 供空闲回收。
-    fn release(&self, keyspace: &str, holder_id: &str) {
-        let mut state = self.state.lock().expect("crossks mutex poisoned");
-        let Some(entry) = state.runtimes.get_mut(keyspace) else {
+
+    fn release(&self, handle: &RuntimeHandle, close_if_idle: bool) {
+        let ks = &handle.target_keyspace;
+        let mut state = self.state.lock().unwrap();
+        let Some(entry) = state.runtimes.get_mut(ks) else {
             return;
         };
-        entry.active_holders.remove(holder_id);
+        if entry.state != RuntimeState::Ready || !Arc::ptr_eq(&entry.done, &handle.reservation) {
+            return;
+        }
+        entry.active_holders.remove(&handle.holder_id);
         if entry.active_holders.is_empty() {
             entry.last_release_at = Some(Instant::now());
+            if close_if_idle {
+                let runtime = entry.drain();
+                drop(state);
+                self.close_entry(ks, runtime);
+            }
         }
     }
-    /// 驱逐空闲超时的运行时：先在锁内收集，再在锁外 close，避免长时间持锁。
+
     pub fn sweep_idle_runtimes(&self, idle_timeout: Duration) {
-        // 在锁内筛选并移除空闲条目，close 放到锁外执行。
-        let evicted = {
-            let mut state = self.state.lock().expect("crossks mutex poisoned");
-            let keys = state
-                .runtimes
-                .iter()
-                .filter_map(|(key, entry)| {
-                    (entry.active_holders.is_empty()
-                        && entry
-                            .last_release_at
-                            .is_some_and(|time| time.elapsed() >= idle_timeout))
-                    .then_some(key.clone())
-                })
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|key| {
-                    state
-                        .runtimes
-                        .remove(&key)
-                        .map(|entry| entry.session_manager)
-                })
-                .collect::<Vec<_>>()
+        let Some(cutoff) = Instant::now().checked_sub(idle_timeout) else {
+            return;
         };
-        for manager in evicted {
-            manager.close();
+        for ks in self.all_keyspaces() {
+            let mut state = self.state.lock().unwrap();
+            let Some(entry) = state.runtimes.get_mut(&ks) else {
+                continue;
+            };
+            if entry.state == RuntimeState::Ready
+                && entry.active_holders.is_empty()
+                && entry.last_release_at.is_some_and(|at| at <= cutoff)
+            {
+                let runtime = entry.drain();
+                drop(state);
+                self.close_entry(&ks, runtime);
+            }
         }
     }
     /// Start the idle sweep worker owned by this manager.
@@ -621,9 +740,11 @@ impl Manager {
     }
     /// 关闭 Manager：标记 closed 并关闭全部运行时。
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        let mut keys = {
+            let state = self.state.lock().unwrap();
+            self.closed.store(true, Ordering::Release);
+            state.runtimes.keys().cloned().collect::<Vec<_>>()
+        };
         if let Some((stop, thread)) = self
             .idle_gc
             .lock()
@@ -636,16 +757,9 @@ impl Manager {
                 let _ = thread.join();
             }
         }
-        let runtimes = {
-            let mut state = self.state.lock().expect("crossks mutex poisoned");
-            state
-                .runtimes
-                .drain()
-                .map(|(_, entry)| entry.session_manager)
-                .collect::<Vec<_>>()
-        };
-        for runtime in runtimes {
-            runtime.close();
+        keys.sort();
+        for ks in keys {
+            self.close_ks(&ks);
         }
     }
 }
@@ -656,7 +770,8 @@ pub struct RuntimeHandle {
     target_keyspace: String,
     holder_id: String,
     session_manager: Arc<SessionManager>,
-    released: AtomicBool,
+    reservation: Arc<Condvar>,
+    released: std::sync::Once,
 }
 impl RuntimeHandle {
     /// 返回目标 KS 的 Store。
@@ -676,18 +791,18 @@ impl RuntimeHandle {
         self.session_manager.alter_table_mode(cancellation, target)
     }
     /// 幂等释放持有；仅首次生效。
-    pub fn release(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
+    pub fn release(&self, close_if_idle: bool) {
+        self.released.call_once(|| {
             if let Some(manager) = self.manager.upgrade() {
-                manager.release(&self.target_keyspace, &self.holder_id);
+                manager.release(self, close_if_idle);
             }
-        }
+        });
     }
 }
 impl Drop for RuntimeHandle {
     // Drop 时确保持有者被释放，防止泄漏导致无法空闲回收。
     fn drop(&mut self) {
-        self.release();
+        self.release(false);
     }
 }
 
@@ -702,6 +817,7 @@ pub struct SessionManager {
     auto_id_client: Option<Arc<dyn AutoIdClientLifecycle>>,
     server_info_syncer: Mutex<Option<Arc<dyn ServerInfoSyncer>>>,
     closed: AtomicBool,
+    startup: Mutex<Vec<Box<dyn FnOnce() -> Result<(), ManagerError> + Send>>>,
     global_vars: Mutex<Option<crate::global_vars::GlobalVarCache>>,
 }
 impl SessionManager {
@@ -762,6 +878,7 @@ impl SessionManager {
             lifecycles,
             auto_id_client,
             server_info_syncer: Mutex::new(None),
+            startup: Mutex::new(Vec::new()),
             global_vars: Mutex::new(None),
             closed: AtomicBool::new(false),
         }
@@ -835,27 +952,45 @@ impl SessionManager {
     ) -> Result<(), crate::ddl_submit::Error> {
         self.ddl_client.alter_table_mode(cancellation, target)
     }
-    /// 关闭 SessionManager：先停止使用会话池的后台组件，再关闭池和 Store。
+    /// Register work that can call back into the published runtime.
+    pub fn on_start(&self, start: impl FnOnce() -> Result<(), ManagerError> + Send + 'static) {
+        self.startup.lock().unwrap().push(Box::new(start));
+    }
+    fn start_workers(&self) -> Result<(), ManagerError> {
+        let starts = std::mem::take(&mut *self.startup.lock().unwrap());
+        for start in starts {
+            start()?;
+        }
+        Ok(())
+    }
+
     pub fn close(&self) {
+        self.close_after_workers(|| {});
+    }
+    fn close_after_workers(&self, after_workers: impl FnOnce()) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        self.startup.lock().unwrap().clear();
+        self.session_pool.close();
+        let syncer = self.server_info_syncer.lock().unwrap().take();
+        if let Some(syncer) = &syncer {
+            syncer.stop_worker();
         }
         let cache = self.global_vars.lock().unwrap().clone();
         if let Some(cache) = cache {
             cache.close();
         }
-        self.session_pool.close();
         for lifecycle in self.lifecycles.iter().rev() {
-            let _ = lifecycle.close();
+            lifecycle.stop_workers();
         }
-        if let Some(syncer) = self
-            .server_info_syncer
-            .lock()
-            .expect("server info syncer mutex poisoned")
-            .take()
-        {
+        after_workers();
+        if let Some(syncer) = syncer {
             syncer.remove_server_info();
             syncer.revoke_session();
+        }
+        for lifecycle in self.lifecycles.iter().rev() {
+            let _ = lifecycle.close();
         }
         if let Some(auto_id_client) = &self.auto_id_client {
             // Invalidate etcd discovery first. Resetting the RPC cache before

@@ -190,7 +190,8 @@ impl Runtime for RecordingHandle {
 }
 
 impl KSRuntimeHandle for RecordingHandle {
-    fn Release(&self) {
+    fn Release(&self, close_if_idle: bool) {
+        assert!(!close_if_idle);
         self.releases.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -317,7 +318,7 @@ fn server_acquires_keyspace_handle_reports_errors_and_exposes_owner() {
         .AcquireKSRuntime("analytics".to_owned(), "task-557".to_owned())
         .unwrap();
     assert_eq!(acquired.Store().GetKeyspace(), "analytics");
-    acquired.Release();
+    acquired.Release(false);
     assert_eq!(releases.load(Ordering::SeqCst), 1);
     assert_eq!(server.GetDDLOwnerMgr().ID(), "ddl-owner");
     assert_eq!(

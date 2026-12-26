@@ -72,7 +72,7 @@ struct RuntimeLease(Option<Arc<dyn TaskRuntime>>);
 impl Drop for RuntimeLease {
     fn drop(&mut self) {
         if let Some(runtime) = &self.0 {
-            runtime.Release();
+            runtime.Release(false);
         }
     }
 }

@@ -211,14 +211,23 @@ fn test_acquire_task_runtime() {
         assert!(catch_unwind(AssertUnwindSafe(release_runtime)).is_ok());
     }
 
-    // different keyspace acquires and releases handle
-    {
+    // Both DXF callers retain an idle runtime for reuse after task exit.
+    for holder_id in [
+        "holder".to_owned(),
+        crate::GenHolderID("scheduler".into(), 101),
+        crate::GenHolderID("executor".into(), 101),
+    ] {
+        let expected_holder = holder_id.clone();
         let release_count = Arc::new(AtomicUsize::new(0));
         let release_count_for_mock = Arc::clone(&release_count);
         let mut runtime_handle = MockKSRuntimeHandle::new();
-        runtime_handle.expect_Release().times(1).returning(move || {
-            release_count_for_mock.fetch_add(1, Ordering::SeqCst);
-        });
+        runtime_handle
+            .expect_Release()
+            .times(1)
+            .returning(move |close_if_idle| {
+                assert!(!close_if_idle);
+                release_count_for_mock.fetch_add(1, Ordering::SeqCst);
+            });
         let runtime_handle: Arc<dyn KSRuntimeHandle> = Arc::new(runtime_handle);
         let expected_runtime: Arc<dyn Runtime> = runtime_handle.clone();
 
@@ -226,7 +235,7 @@ fn test_acquire_task_runtime() {
         let mut server = MockServer::new();
         server
             .expect_AcquireKSRuntime()
-            .withf(|task_ks, holder| task_ks == "task_ks" && holder == "holder")
+            .withf(move |task_ks, holder| task_ks == "task_ks" && holder == &expected_holder)
             .times(1)
             .returning(move |_, _| Ok(Arc::clone(&handle_for_server)));
         let server: Arc<dyn Server> = Arc::new(server);
@@ -234,7 +243,7 @@ fn test_acquire_task_runtime() {
         let (got_runtime, release_runtime) = AcquireTaskRuntime(
             new_task_session_provider(server, "current_ks"),
             "task_ks".to_owned(),
-            "holder".to_owned(),
+            holder_id,
         )
         .expect("different keyspace should acquire a runtime handle");
         assert!(Arc::ptr_eq(&expected_runtime, &got_runtime));

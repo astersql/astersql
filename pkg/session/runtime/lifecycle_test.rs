@@ -274,7 +274,7 @@ fn crossks_align_lifecycle_shared_system_store_survives_idle_eviction() {
     let handle = manager.acquire("SYSTEM", "lifecycle-holder").unwrap();
     manager.sweep_idle_runtimes(std::time::Duration::ZERO);
     assert!(manager.get("SYSTEM").is_some());
-    handle.release();
+    handle.release(false);
     manager.set_last_release_at(
         "SYSTEM",
         std::time::Instant::now() - std::time::Duration::from_secs(1),
@@ -647,7 +647,7 @@ fn crossks_align_lifecycle_automatic_gc_is_installed_and_stops_with_manager() {
         "factory installation must start the Go idle runtime sweep loop"
     );
     let handle = manager.acquire("SYSTEM", "automatic-gc-holder").unwrap();
-    handle.release();
+    handle.release(false);
     manager.set_last_release_at(
         "SYSTEM",
         std::time::Instant::now() - std::time::Duration::from_secs(1),
@@ -863,7 +863,7 @@ fn port_f95ec32c8c_runtime_global_cache_lifecycle_and_system_keyspace() {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert_eq!(manager.active_holder_len(target), Some(1));
-        handle.release();
+        handle.release(false);
         assert_eq!(manager.active_holder_len(target), Some(0));
         manager.close_ks(target);
         assert!(runtime.is_closed());
@@ -936,4 +936,31 @@ fn test_execute_stmt_impl_commit_6375454() {
         }
     }
     session.execute("commit").unwrap();
+}
+
+#[test]
+fn crossks_job_check_shares_ordinary_runtime() {
+    let f = Fixture::new();
+    f.factory(false)
+        .install_on_domain(&f.domain, "source".into())
+        .unwrap();
+    let manager = f.domain.cross_ks_manager().unwrap();
+    let ordinary = manager.acquire("tenant", "ordinary").unwrap();
+    let check = manager.acquire("tenant", "test/job-check").unwrap();
+    let pool = check.system_session_pool();
+    assert!(Arc::ptr_eq(&pool, &ordinary.system_session_pool()));
+    let pool = (pool.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<super::system_session::SystemSessionPool>()
+        .unwrap();
+    for sql in [
+        "select count(1) from mysql.tidb_ddl_job",
+        "select count(1) from mysql.tidb_import_jobs where status in ('pending', 'running')",
+    ] {
+        assert_eq!(pool.acquire().unwrap().query(sql).unwrap().len(), 1);
+    }
+    check.release(true);
+    assert!(manager.has_active_holder("tenant", "ordinary"));
+    ordinary.release(false);
+    assert_eq!(manager.active_holder_len("tenant"), Some(0));
+    manager.close();
 }

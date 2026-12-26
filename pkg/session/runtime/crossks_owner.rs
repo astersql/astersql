@@ -342,6 +342,9 @@ impl CrossKSDdlOwner {
 }
 
 impl Lifecycle for CrossKSDdlOwner {
+    fn stop_workers(&self) {
+        self.close();
+    }
     fn close(&self) -> Result<(), ManagerError> {
         self.close();
         Ok(())

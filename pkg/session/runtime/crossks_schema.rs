@@ -173,7 +173,7 @@ impl CrossKSSchemaSyncer {
         }
     }
 
-    pub fn close(&self) {
+    fn stop_loop(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -185,6 +185,9 @@ impl CrossKSSchemaSyncer {
         {
             let _ = thread.join();
         }
+    }
+    pub fn close(&self) {
+        self.stop_loop();
         if let Some(lease) = self
             .lease
             .lock()
@@ -197,6 +200,9 @@ impl CrossKSSchemaSyncer {
 }
 
 impl Lifecycle for CrossKSSchemaSyncer {
+    fn stop_workers(&self) {
+        self.stop_loop();
+    }
     fn close(&self) -> Result<(), ManagerError> {
         self.close();
         Ok(())
