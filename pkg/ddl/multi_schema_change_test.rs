@@ -1882,6 +1882,22 @@ pub fn assert_multi_schema() -> CaseRecorder {
 struct DiskFullRunner;
 
 impl crate::multi_schema_change::SubJobRunner for DiskFullRunner {
+    fn set_schema_diff(
+        &mut self,
+        _: u64,
+        _: &[crate::multi_schema_change::MultiAction],
+    ) -> Result<(), crate::multi_schema_change::MultiSchemaError> {
+        Ok(())
+    }
+    fn flush_storage_class_transitions(
+        &mut self,
+    ) -> Result<(), crate::multi_schema_change::MultiSchemaError> {
+        Ok(())
+    }
+    fn mark_must_rollback_transaction_on_error(&mut self) {
+        panic!("unexpected rollback");
+    }
+
     fn run_step(
         &mut self,
         _sub_job: &crate::multi_schema_change::SubJob,
@@ -1949,6 +1965,22 @@ struct CloudModeRunner {
 }
 
 impl crate::multi_schema_change::SubJobRunner for CloudModeRunner {
+    fn set_schema_diff(
+        &mut self,
+        _: u64,
+        _: &[crate::multi_schema_change::MultiAction],
+    ) -> Result<(), crate::multi_schema_change::MultiSchemaError> {
+        Ok(())
+    }
+    fn flush_storage_class_transitions(
+        &mut self,
+    ) -> Result<(), crate::multi_schema_change::MultiSchemaError> {
+        Ok(())
+    }
+    fn mark_must_rollback_transaction_on_error(&mut self) {
+        panic!("unexpected rollback");
+    }
+
     fn run_step(
         &mut self,
         _sub_job: &crate::multi_schema_change::SubJob,
@@ -2057,5 +2089,99 @@ fn every_multi_schema_proxy_path_persists_cloud_mode() {
 
         assert!(job.use_cloud_storage, "{name}");
         assert_eq!(runner.inherited_modes, vec![false], "{name}");
+    }
+}
+
+#[test]
+fn batched_diff_and_staging_failure_restore_all_processed_sub_jobs() {
+    use crate::multi_schema_change::*;
+    struct Runner {
+        fail: &'static str,
+        rollback: bool,
+    }
+    impl SubJobRunner for Runner {
+        fn run_step(
+            &mut self,
+            _: &SubJob,
+            _: bool,
+            skip: bool,
+            _: bool,
+        ) -> Result<StepResult, MultiSchemaError> {
+            let pause = skip && self.fail == "pause";
+            Ok(StepResult {
+                version: if skip { 0 } else { 7 },
+                state: if pause {
+                    MultiJobState::Paused
+                } else {
+                    MultiJobState::Done
+                },
+                error: None,
+                paused_for_disk_full: pause,
+                pause_reason: None,
+                use_cloud_storage: true,
+            })
+        }
+        fn set_schema_diff(
+            &mut self,
+            version: u64,
+            actions: &[MultiAction],
+        ) -> Result<(), MultiSchemaError> {
+            assert_eq!((version, actions.len()), (7, 2));
+            if self.fail == "diff" {
+                Err(MultiSchemaError::Physical("diff".into()))
+            } else {
+                Ok(())
+            }
+        }
+        fn flush_storage_class_transitions(&mut self) -> Result<(), MultiSchemaError> {
+            if self.fail.is_empty() {
+                Ok(())
+            } else {
+                Err(MultiSchemaError::Physical(self.fail.into()))
+            }
+        }
+        fn mark_must_rollback_transaction_on_error(&mut self) {
+            self.rollback = true;
+        }
+    }
+    for fail in ["diff", "flush", "pause"] {
+        let sub = SubJob {
+            action: MultiAction::ModifyComment,
+            state: MultiJobState::Running,
+            schema_version: 0,
+            revertible: false,
+            need_reorg: false,
+            error: None,
+            warning: None,
+        };
+        let mut job = MultiSchemaJob {
+            state: MultiJobState::Running,
+            info: MultiSchemaInfo {
+                revertible: true,
+                sub_jobs: vec![sub; 2],
+                ..Default::default()
+            },
+            resume_reason: None,
+            pause_reason: None,
+            error: None,
+            schema_version: 0,
+            use_cloud_storage: false,
+        };
+        let before = job.info.clone();
+        let mut runner = Runner {
+            fail,
+            rollback: false,
+        };
+        assert_eq!(
+            run_multi_schema_change(&mut job, &mut runner),
+            Err(MultiSchemaError::Physical(fail.into()))
+        );
+        assert!(runner.rollback);
+        assert_eq!(job.info, before);
+        assert_eq!(job.schema_version, 0);
+        assert!(job.use_cloud_storage);
+        runner.fail = "";
+        assert_eq!(run_multi_schema_change(&mut job, &mut runner), Ok(7));
+        assert!(!job.info.revertible);
     }
 }

@@ -1064,7 +1064,7 @@ fn normal_ddl_plan_create_table_pd_placement_and_tiflash_requests() {
     }
 }
 
-static AFFINITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static AFFINITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct AffinityBoundary {
     deletes: Arc<std::sync::Mutex<Vec<(Vec<String>, Option<std::time::Instant>)>>>,
@@ -1146,8 +1146,9 @@ fn normal_ddl_plan_create_table_affinity_requests_failure_and_range_encoding() {
     for level in ["table", "partition"] {
         for fail in [false, true] {
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let deletes = Arc::new(std::sync::Mutex::new(Vec::new()));
             astersql_domain_affinity::init_manager(Some(Arc::new(AffinityBoundary {
-                deletes: Default::default(),
+                deletes: deletes.clone(),
                 requests: requests.clone(),
                 fail,
             })));
@@ -1174,8 +1175,29 @@ fn normal_ddl_plan_create_table_affinity_requests_failure_and_range_encoding() {
             } else {
                 assert_eq!(current.state, JobState::Done, "{:?}", current.error);
             }
+            let deletes = deletes.lock().unwrap();
+            assert_eq!(deletes.len(), usize::from(fail));
+            if fail {
+                assert!(deletes[0].1.is_some());
+                let mut ids = requests.lock().unwrap()[0]
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                ids.sort();
+                let mut removed = deletes[0].0.clone();
+                removed.sort();
+                assert_eq!(removed, ids);
+            }
             let calls = requests.lock().unwrap();
-            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls.len(),
+                if fail {
+                    1 + astersql_domain_affinity::MAX_RETRY_TIMES
+                } else {
+                    1
+                }
+            );
+            assert!(calls.iter().all(|call| call == &calls[0]));
             let ids = if level == "table" {
                 vec![t.ID]
             } else {
@@ -1771,15 +1793,24 @@ fn normal_ddl_storage_class_worker_keeps_multi_schema_non_revertible_boundary() 
 }
 
 fn insert_ttl_action(f: &Fixture, action: u8, args: serde_json::Value) -> Job {
+    insert_table_action(f, 99812, JobVersion::V2, action, args)
+}
+fn insert_table_action(
+    f: &Fixture,
+    id: i64,
+    version: JobVersion,
+    action: u8,
+    args: serde_json::Value,
+) -> Job {
     let mut j = Job {
-        id: 99812,
+        id,
         tp: action,
         schema_id: f.db,
         table_id: f.table,
         schema_name: "test".into(),
         table_name: "normal_ddl_target".into(),
         state: JobState::Queueing,
-        version: JobVersion::V2,
+        version,
         ..Default::default()
     };
     j.raw_args = serde_json::to_vec(&args).unwrap();
@@ -2532,7 +2563,19 @@ fn normal_ddl_truncate_affinity_cleanup_at_history_boundary() {
         None,
     )
     .unwrap();
-    for fail in [true, false] {
+    for (pd_error, oversized, version) in [
+        (true, false, JobVersion::V2),
+        (false, false, JobVersion::V2),
+        (false, true, JobVersion::V1),
+        (false, true, JobVersion::V2),
+    ] {
+        let fail = pd_error || oversized;
+        let _fault = oversized.then(|| {
+            astersql_testkit_testfailpoint::enable(
+                "github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge",
+                "return(job-215011)",
+            )
+        });
         let f = Fixture::new();
         f.pool
             .acquire()
@@ -2556,12 +2599,24 @@ fn normal_ddl_truncate_affinity_cleanup_at_history_boundary() {
         let client = Arc::new(AffinityBoundary {
             deletes: Default::default(),
             requests: Default::default(),
-            fail,
+            fail: pd_error,
         });
         astersql_domain_affinity::init_manager(Some(client.clone()));
-        let job = insert_ttl_action(&f, 11, serde_json::json!({"new_table_id":replacement}));
+        let args = if version == JobVersion::V1 {
+            serde_json::json!([replacement, false, [], 0])
+        } else {
+            serde_json::json!({"new_table_id":replacement})
+        };
+        let job = insert_table_action(&f, 215011, version, 11, args);
         run(&f);
-        assert_eq!(client.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            client.requests.lock().unwrap().len(),
+            if pd_error {
+                1 + astersql_domain_affinity::MAX_RETRY_TIMES
+            } else {
+                1
+            }
+        );
         assert_eq!(f.reader().get_table(f.db, old.ID).unwrap().is_some(), fail);
         assert_eq!(
             f.reader().get_table(f.db, replacement).unwrap().is_some(),
@@ -2593,7 +2648,7 @@ fn normal_ddl_truncate_affinity_cleanup_at_history_boundary() {
         assert_eq!(deletes.len(), 1);
         let unused = if fail { replacement } else { old.ID };
         assert_eq!(deletes[0].0, [format!("_tidb_t_{unused}")]);
-        assert_eq!(deletes[0].1.is_some(), fail);
+        assert!(deletes[0].1.is_some());
         astersql_domain_affinity::init_manager(None);
     }
     if let Some(original) = previous {
@@ -2640,4 +2695,163 @@ fn geometry_ddl_rejection_preserves_table() {
     }
     assert_eq!(session.query("show create table t").unwrap(), before);
     session.query("drop table t").unwrap();
+}
+
+#[test]
+fn normal_ddl_alter_affinity_cleans_only_unused_groups() {
+    let _guard = AFFINITY_TEST_LOCK.lock().unwrap();
+    for (existing, remove, fail) in [
+        (true, true, false),
+        (true, false, true),
+        (false, false, true),
+        (true, false, false),
+        (false, false, false),
+    ] {
+        let f = Fixture::new();
+        if existing {
+            let mut t = f.reader().get_table(f.db, f.table).unwrap().unwrap();
+            t.Affinity = Some(astersql_meta_model::TableAffinityInfo {
+                Level: "table".into(),
+            });
+            let mut txn = f
+                .domain
+                .storage_handle()
+                .with_storage(|s| s.Begin(&[]))
+                .unwrap();
+            astersql_meta::TransactionMutator::new(txn.as_mut())
+                .update_table(f.db, &mut t)
+                .unwrap();
+            txn.Commit(&astersql_kv::Context::default()).unwrap();
+        }
+        let client = Arc::new(AffinityBoundary {
+            requests: Default::default(),
+            deletes: Default::default(),
+            fail,
+        });
+        astersql_domain_affinity::init_manager(Some(client.clone()));
+        let args = if remove {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({"affinity":{"level":"table"}})
+        };
+        let job = insert_ttl_action(&f, 78, args);
+        run(&f);
+        if !fail {
+            assert_eq!(durable(&f, job.id).state, JobState::Done);
+            assert!(client.deletes.lock().unwrap().is_empty());
+            run(&f);
+        }
+        assert_eq!(
+            durable(&f, job.id).state,
+            if fail {
+                JobState::Cancelled
+            } else {
+                JobState::Synced
+            }
+        );
+        let table = f.reader().get_table(f.db, f.table).unwrap().unwrap();
+        assert_eq!(
+            table.Affinity.is_some(),
+            if fail { existing } else { !remove }
+        );
+        let deleted = client.deletes.lock().unwrap();
+        if remove || (fail && !existing) {
+            assert_eq!(deleted.len(), 1);
+            assert_eq!(deleted[0].0, [format!("_tidb_t_{}", f.table)]);
+            assert!(deleted[0].1.is_some());
+        } else {
+            assert!(deleted.is_empty());
+        }
+        astersql_domain_affinity::init_manager(None);
+    }
+}
+
+#[test]
+fn cancelled_affinity_create_after_notify_and_oversized_job_update() {
+    let _guard = AFFINITY_TEST_LOCK.lock().unwrap();
+    for oversized in [true, false] {
+        let f = Fixture::new();
+        let mut t = table(&f);
+        t.Name = astersql_meta_model::ast::NewCIStr("affinity_cancelled_215");
+        t.Affinity = Some(astersql_meta_model::TableAffinityInfo {
+            Level: "table".into(),
+        });
+        let client = Arc::new(AffinityBoundary {
+            requests: Default::default(),
+            deletes: Default::default(),
+            fail: false,
+        });
+        astersql_domain_affinity::init_manager(Some(client.clone()));
+        let job = insert(&f, &t, JobVersion::V2);
+        let point = if oversized {
+            "mockErrEntrySizeTooLarge"
+        } else {
+            "afterAsyncNotifyEvent"
+        };
+        let _fail = astersql_testkit_testfailpoint::enable(
+            &format!("github.com/pingcap/tidb/pkg/ddl/{point}"),
+            "return(affinity_cancelled_215)",
+        );
+        run(&f);
+        if !oversized {
+            for count in 1..=4 {
+                let retry = durable(&f, job.id);
+                assert_eq!(retry.error_count, count);
+                assert_eq!(retry.schema_state, SchemaState::None);
+                assert_eq!(retry.last_schema_version, 0);
+                assert!(client.deletes.lock().unwrap().is_empty());
+                assert!(f.reader().get_table(f.db, t.ID).unwrap().is_none());
+                run(&f);
+            }
+        }
+        let archived = durable(&f, job.id);
+        assert_eq!(archived.state, JobState::Cancelled);
+        assert_eq!(archived.last_schema_version, 0);
+        assert_eq!(archived.schema_state, SchemaState::None);
+        assert!(archived.binlog_info.unwrap().table_info.is_none());
+        assert!(f.reader().get_table(f.db, t.ID).unwrap().is_none());
+        assert!(
+            f.pool
+                .acquire()
+                .unwrap()
+                .query("SELECT ddl_job_id FROM mysql.tidb_ddl_notifier WHERE ddl_job_id=99812")
+                .unwrap()
+                .is_empty()
+        );
+        let deleted = client.deletes.lock().unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].0, [format!("_tidb_t_{}", t.ID)]);
+        assert!(deleted[0].1.is_some());
+        astersql_domain_affinity::init_manager(None);
+    }
+}
+
+#[test]
+fn affinity_batch_delete_step_context() {
+    use super::system_session::create_table_resources as resources;
+    let _guard = AFFINITY_TEST_LOCK.lock().unwrap();
+    let f = Fixture::new();
+    let mut t = table(&f);
+    t.Affinity = Some(astersql_meta_model::TableAffinityInfo {
+        Level: "table".into(),
+    });
+    let client = Arc::new(AffinityBoundary {
+        requests: Default::default(),
+        deletes: Default::default(),
+        fail: false,
+    });
+    astersql_domain_affinity::init_manager(Some(client.clone()));
+    let step = astersql_domain::SQLKiller::default();
+    step.SendKillSignal(1);
+    assert!(
+        resources::delete_affinity(&f.domain, &t, Some(&step))
+            .unwrap_err()
+            .contains("cancelled")
+    );
+    assert!(client.deletes.lock().unwrap().is_empty());
+    resources::delete_affinity(&f.domain, &t, None).unwrap();
+    assert_eq!(client.deletes.lock().unwrap().len(), 1);
+    resources::cleanup_affinity(&f.domain, &[t]).unwrap();
+    assert!(client.deletes.lock().unwrap()[1].1.is_some());
+    astersql_domain_affinity::init_manager(None);
 }

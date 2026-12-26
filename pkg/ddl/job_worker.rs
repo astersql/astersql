@@ -412,6 +412,15 @@ pub trait JobExecutionContext {
         Err("drop-table replica resource unavailable".into())
     }
     /// Rollback must outlive cancellation of the PD create request.
+    fn cleanup_affinity(
+        &mut self,
+        tables: &[astersql_meta_model::TableInfo],
+    ) -> Result<(), String> {
+        for table in tables {
+            self.rollback_truncate_affinity(table)?;
+        }
+        Ok(())
+    }
     fn rollback_truncate_affinity(
         &mut self,
         table: &astersql_meta_model::TableInfo,
@@ -524,6 +533,14 @@ pub trait DurableJobExecutor {
         session: &mut dyn DurableJobSession,
         job: &mut astersql_meta_model::group_3::Job,
     ) -> Result<DurableJobStep, String>;
+    fn finish_oversized(
+        &mut self,
+        _session: &mut dyn DurableJobSession,
+        _job: &mut astersql_meta_model::group_3::Job,
+        _original_args: Option<Vec<u8>>,
+    ) -> Result<DurableJobStep, String> {
+        Err("executor cannot archive oversized DDL jobs".into())
+    }
     fn wait_synced(
         &mut self,
         job: &astersql_meta_model::group_3::Job,
@@ -582,38 +599,18 @@ impl JobWorker {
         // operation, including commit itself, abandons the transaction.
         let ru_before_transaction = job.ru;
         let outcome = (|| {
-            let rows = session.query(
-                &format!(
-                    "select job_meta from mysql.tidb_ddl_job where job_id = {}",
-                    job.id
-                ),
-                "get_job",
-            )?;
-            let current = rows
-                .first()
-                .and_then(|row| row.first())
-                .ok_or_else(|| "DDL job disappeared".to_owned())?;
-            if current.as_bytes() != expected_bytes {
-                return Err("job meta changed by others".into());
-            }
+            check_queue_row(session, job.id, expected_bytes)?;
+            use astersql_meta_model::group_3 as model;
+            let original_args = matches!(
+                job.tp,
+                model::ACTION_TRUNCATE_TABLE | model::ACTION_TRUNCATE_TABLE_PARTITION
+            )
+            .then(|| job.raw_args.clone());
             let mut result = executor.step(session, job)?;
             if result.must_rollback_transaction {
                 session.rollback();
                 session.begin()?;
-                let rows = session.query(
-                    &format!(
-                        "select job_meta from mysql.tidb_ddl_job where job_id = {}",
-                        job.id
-                    ),
-                    "get_job",
-                )?;
-                let current = rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .ok_or_else(|| "DDL job disappeared".to_owned())?;
-                if current.as_bytes() != expected_bytes {
-                    return Err("job meta changed by others".into());
-                }
+                check_queue_row(session, job.id, expected_bytes)?;
                 result.schema_version = 0;
                 // The cancelled job must be archived only in the reopened transaction.
                 if job.state == astersql_meta_model::group_3::JobState::Cancelled {
@@ -643,13 +640,42 @@ impl JobWorker {
             if !result.removed {
                 let bytes = astersql_meta::encode_go_ddl_job(job, result.update_raw_args)?;
                 let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                session.query(
-                    &format!(
-                        "update mysql.tidb_ddl_job set job_meta = X'{hex}' where job_id = {}",
-                        job.id
-                    ),
-                    "update_job",
-                )?;
+                let update = if astersql_testkit_testfailpoint::eval_string(
+                    "github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge",
+                )
+                .is_some_and(|target| {
+                    target == "true"
+                        || target == job.table_name
+                        || target == format!("job-{}", job.id)
+                }) {
+                    Err("[kv:8025]entry too large".to_string())
+                } else {
+                    session.query(
+                        &format!(
+                            "update mysql.tidb_ddl_job set job_meta = X'{hex}' where job_id = {}",
+                            job.id
+                        ),
+                        "update_job",
+                    )
+                };
+                if let Err(error) = update {
+                    if !error.contains("[kv:8025]") && !error.starts_with("entry too large") {
+                        return Err(error);
+                    }
+                    session.rollback();
+                    session.begin()?;
+                    check_job_lease(lease)?;
+                    check_queue_row(session, job.id, expected_bytes)?;
+                    if let Some(info) = &mut job.binlog_info {
+                        info.clean();
+                    }
+                    job.last_schema_version = 0;
+                    job.schema_state = astersql_meta_model::SchemaState::None;
+                    job.state = model::JobState::Cancelled;
+                    job.error = Some(error);
+                    job.error_count += 1;
+                    result = executor.finish_oversized(session, job, original_args)?;
+                }
             }
             // A lease may be lost during SQL execution as well as during the
             // metadata callback. Neither case is allowed to commit.
@@ -1010,4 +1036,26 @@ pub fn run_recover_job<T, E>(
     let value = result?;
     cleanup.map_err(error)?;
     Ok(value)
+}
+
+fn check_queue_row(
+    session: &mut dyn DurableJobSession,
+    id: i64,
+    expected_bytes: &[u8],
+) -> Result<(), String> {
+    let rows = session.query(
+        &format!(
+            "select job_meta from mysql.tidb_ddl_job where job_id = {}",
+            id
+        ),
+        "get_job",
+    )?;
+    let current = rows
+        .first()
+        .and_then(|row| row.first())
+        .ok_or_else(|| "DDL job disappeared".to_owned())?;
+    if current.as_bytes() != expected_bytes {
+        return Err("job meta changed by others".into());
+    }
+    Ok(())
 }

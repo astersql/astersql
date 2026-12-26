@@ -210,9 +210,11 @@ data_type!(
     Name: ast::CIStr,
     State: SchemaState
 });
-data_type!(
-    /// 表亲和性配置。
-    TableAffinityInfo { Affinity: String });
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TableAffinityInfo {
+    #[serde(rename = "level", alias = "Affinity", alias = "affinity")]
+    pub Level: String,
+}
 data_type!(
     /// Region 分裂策略配置字符串。
     RegionSplitPolicy { Value: String });

@@ -788,6 +788,9 @@ impl astersql_domain_affinity::PdClient for AffinityBoundary {
 }
 #[test]
 fn normal_ddl_plan_create_materialized_view_shadow_affinity_requests_failure_and_range_encoding() {
+    let _guard = super::normal_ddl_create_table_test::AFFINITY_TEST_LOCK
+        .lock()
+        .unwrap();
     for level in ["table", "partition"] {
         for fail in [false, true] {
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -820,7 +823,15 @@ fn normal_ddl_plan_create_materialized_view_shadow_affinity_requests_failure_and
                 assert_eq!(current.state, JobState::Done, "{:?}", current.error);
             }
             let calls = requests.lock().unwrap();
-            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls.len(),
+                if fail {
+                    1 + astersql_domain_affinity::MAX_RETRY_TIMES
+                } else {
+                    1
+                }
+            );
+            assert!(calls.iter().all(|call| call == &calls[0]));
             let ids = if level == "table" {
                 vec![t.ID]
             } else {

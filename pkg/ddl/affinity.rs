@@ -369,7 +369,183 @@ pub(crate) fn cleanup_truncate_table(
             };
             let args = GetFinishedTruncateTableArgs(job).map_err(|e| e.to_string())?;
             let target = affinity_target(&new, job.table_id, &args.OldPartitionIDs);
-            context.delete_drop_table_affinity(&target)
+            context.cleanup_affinity(&[target])
+        }
+        _ => Ok(()),
+    }
+}
+
+use crate::job_worker::JobExecutionContext;
+use astersql_meta_model::{TableInfo, group_2 as args, group_3 as model};
+
+fn committed_table(
+    context: &mut dyn JobExecutionContext,
+    job: &model::Job,
+) -> Result<Option<TableInfo>, String> {
+    let mut table = None;
+    context.with_transaction(&mut |txn| {
+        table =
+            astersql_meta::TransactionMutator::new(txn).get_table(job.schema_id, job.table_id)?;
+        Ok(Vec::new())
+    })?;
+    Ok(table)
+}
+
+pub(crate) fn alter_table(
+    context: &mut dyn JobExecutionContext,
+    job: &mut model::Job,
+) -> Result<i64, String> {
+    use args::JobArgsCompat;
+    use astersql_meta_model::SchemaState;
+    let mut args = args::GetAlterTableAffinityArgs(job).map_err(|e| {
+        job.state = model::JobState::Cancelled;
+        e.to_string()
+    })?;
+    let mut loaded = None;
+    context.with_transaction(&mut |txn| {
+        loaded = Some(crate::persistent_actions::public_table(
+            &astersql_meta::TransactionMutator::new(txn),
+            job,
+        )?);
+        Ok(Vec::new())
+    })?;
+    let mut table = loaded.ok_or("missing ALTER AFFINITY metadata")?;
+    args.OldAffinity = table
+        .Affinity
+        .take()
+        .map(|a| Box::new(args::TableAffinityInfo { Level: a.Level }));
+    if let Some(new) = &args.Affinity {
+        if table.TempTableType != astersql_meta_model::TempTableNone
+            || !matches!(
+                (new.Level.as_str(), table.Partition.is_some()),
+                ("table", false) | ("partition", true)
+            )
+        {
+            job.state = model::JobState::Cancelled;
+            return Err(format!(
+                "cannot set affinity '{}' on table {}",
+                new.Level, table.ID
+            ));
+        }
+        table.Affinity = Some(astersql_meta_model::TableAffinityInfo {
+            Level: new.Level.clone(),
+        });
+        context
+            .create_table_affinity(&table)
+            .inspect_err(|_| job.state = model::JobState::Cancelled)?;
+    }
+    let mut version = 0;
+    context.with_transaction(&mut |txn| {
+        version = crate::persistent_actions::update_version_and_table(
+            &mut astersql_meta::TransactionMutator::new(txn),
+            job,
+            &mut table,
+        )?;
+        Ok(Vec::new())
+    })?;
+    job.finish_table_job(
+        model::JobState::Done,
+        SchemaState::Public,
+        version,
+        std::sync::Arc::new(table),
+    );
+    job.FillArgs(args);
+    job.encode(true).map_err(|e| e.to_string())?;
+    Ok(version)
+}
+
+/// Resolve every target against the metadata transaction before contacting PD.
+/// A CREATE can fail after an earlier FK step has already published the table.
+pub(crate) fn cleanup_job(
+    context: &mut dyn JobExecutionContext,
+    job: &mut model::Job,
+) -> Result<(), String> {
+    use model::*;
+    match (job.tp, job.state) {
+        (ACTION_TRUNCATE_TABLE, _) => cleanup_truncate_table(context, job),
+        (
+            ACTION_CREATE_TABLE | ACTION_CREATE_TABLES | ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
+            JobState::Cancelled,
+        ) => {
+            let entries = if job.tp == ACTION_CREATE_TABLES {
+                args::GetBatchCreateTableArgs(job)
+                    .map_err(|e| e.to_string())?
+                    .Tables
+            } else {
+                vec![args::GetCreateTableArgs(job).map_err(|e| e.to_string())?]
+            };
+            let mut unused = Vec::new();
+            context.with_transaction(&mut |txn| {
+                let meta = astersql_meta::TransactionMutator::new(txn);
+                for entry in &entries {
+                    let Some(info) = &entry.TableInfo else {
+                        continue;
+                    };
+                    let table: astersql_meta_model::TableInfo = serde_json::from_value(
+                        serde_json::to_value(info).map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if table.Affinity.is_some()
+                        && meta.get_table(job.schema_id, table.ID)?.is_none()
+                    {
+                        unused.push(table);
+                    }
+                }
+                Ok(Vec::new())
+            })?;
+            if unused.is_empty() {
+                return Ok(());
+            }
+            context.cleanup_affinity(&unused)
+        }
+        (ACTION_ALTER_TABLE_AFFINITY, JobState::Cancelled | JobState::Done) => {
+            let args = args::GetAlterTableAffinityArgs(job).map_err(|e| e.to_string())?;
+            let (Some(level), Some(mut table)) = (if job.state == JobState::Done {
+                (
+                    args.OldAffinity,
+                    job.binlog_info
+                        .as_ref()
+                        .and_then(|b| b.table_info.as_deref())
+                        .cloned(),
+                )
+            } else {
+                (args.Affinity, committed_table(context, job)?)
+            }) else {
+                return Ok(());
+            };
+            if table
+                .Affinity
+                .as_ref()
+                .is_some_and(|a| a.Level == level.Level)
+            {
+                return Ok(());
+            }
+            table.Affinity = Some(astersql_meta_model::TableAffinityInfo { Level: level.Level });
+            context.cleanup_affinity(&[table])
+        }
+        (ACTION_TRUNCATE_TABLE_PARTITION, JobState::Cancelled) => {
+            let Some(table) = committed_table(context, job)? else {
+                return Ok(());
+            };
+            if !table
+                .Affinity
+                .as_ref()
+                .is_some_and(|a| a.Level == "partition")
+            {
+                return Ok(());
+            }
+            let Some(pi) = &table.Partition else {
+                return Ok(());
+            };
+            let mut ids = args::GetTruncateTableArgs(job)
+                .map_err(|e| e.to_string())?
+                .NewPartitionIDs;
+            let committed: BTreeSet<_> = pi.Definitions.iter().map(|d| d.ID).collect();
+            ids.retain(|id| !committed.contains(id));
+            if ids.is_empty() {
+                return Ok(());
+            }
+            context.cleanup_affinity(&[affinity_target(&table, table.ID, &ids)])
         }
         _ => Ok(()),
     }

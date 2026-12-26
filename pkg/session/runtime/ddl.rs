@@ -3312,7 +3312,13 @@ impl ConcreteSession {
                             &old_physical_ids,
                             || self.domain.is_closed() || self.sql_killer.GetKillSignal() > 0,
                             |target| resources::create_affinity(&self.domain, target),
-                            |target| resources::delete_affinity(&self.domain, target),
+                            |target| {
+                                resources::delete_affinity(
+                                    &self.domain,
+                                    target,
+                                    Some(&self.sql_killer),
+                                )
+                            },
                         )
                         .map_err(SessionError::new)?;
                     } else {
@@ -5321,6 +5327,19 @@ impl ConcreteSession {
                                 | ast::TableOptionType::StorageClass
                                 | ast::TableOptionType::Compression
                         ) {
+                            continue;
+                        }
+                        if option.Tp == ast::TableOptionType::Affinity {
+                            let affinity = astersql_meta_model::NewTableAffinityInfoWithLevel(
+                                &option.StrValue,
+                            )
+                            .map_err(|e| SessionError::new(e.to_string()))?;
+                            self.submit_normal_action(
+                                database,
+                                &statement.Table.Name.L,
+                                astersql_meta_model::group_3::ACTION_ALTER_TABLE_AFFINITY,
+                                serde_json::json!({"affinity": affinity}),
+                            )?;
                             continue;
                         }
                         if option.Tp == ast::TableOptionType::Policy {

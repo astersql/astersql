@@ -854,3 +854,112 @@ fn TestAffinityTruncateTablePartitionGrowth() {
         }
     }
 }
+
+#[test]
+fn cancelled_create_batch_shadow_and_partition_keep_committed_groups() {
+    use astersql_meta_model::group_3 as m;
+    for version in [JobVersion::V1, JobVersion::V2] {
+        let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+        let existing = truncate_source("partition");
+        let mut job = seed_truncate(store.as_ref(), &existing, version, vec![]);
+        let unused = crate::affinity::affinity_target(&existing, 9, &[10, 11]);
+        let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+        let mut groups = rules(&existing);
+        let mut ctx = TruncateContext {
+            txn: txn.as_mut(),
+            groups: &mut groups,
+            policy: false,
+            updated: false,
+            rollback: false,
+            failure: "",
+        };
+        job.state = JobState::Cancelled;
+        for action in [
+            m::ACTION_CREATE_TABLE,
+            m::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
+            m::ACTION_CREATE_TABLES,
+        ] {
+            job.tp = action;
+            let mut tables = vec![&unused];
+            if action == m::ACTION_CREATE_TABLES {
+                tables.push(&existing);
+            }
+            ctx.groups.extend(rules(&unused));
+            // PD can accept only the first range before the response is lost.
+            ctx.groups.remove("_tidb_pt_9_p11");
+            job.raw_args = serde_json::to_vec(&match (action, version) {
+                (m::ACTION_CREATE_TABLES, JobVersion::V1) => serde_json::json!([tables, false]),
+                (m::ACTION_CREATE_TABLES, JobVersion::V2) => {
+                    serde_json::json!({"tables":[{"table_info":unused},{"table_info":existing}]})
+                }
+                (_, JobVersion::V1) => serde_json::json!([unused, false]),
+                (_, JobVersion::V2) => serde_json::json!({"table_info":unused}),
+            })
+            .unwrap();
+            job.args.clear();
+            crate::affinity::cleanup_job(&mut ctx, &mut job).unwrap();
+            assert_eq!(*ctx.groups, rules(&existing));
+        }
+        job.tp = m::ACTION_CREATE_TABLE;
+        job.raw_args = serde_json::to_vec(&if version == JobVersion::V1 {
+            serde_json::json!([existing, true])
+        } else {
+            serde_json::json!({"table_info":existing,"fk_check":true})
+        })
+        .unwrap();
+        job.args.clear();
+        crate::affinity::cleanup_job(&mut ctx, &mut job).unwrap();
+        assert_eq!(*ctx.groups, rules(&existing));
+        job.tp = m::ACTION_TRUNCATE_TABLE_PARTITION;
+        job.FillArgs(TruncateTableArgs {
+            OldPartitionIDs: vec![99, 4],
+            NewPartitionIDs: vec![3, 7],
+            ..Default::default()
+        });
+        job.encode(true).unwrap();
+        job.args.clear();
+        ctx.groups
+            .extend(rules(&crate::affinity::affinity_target(&existing, 2, &[7])));
+        crate::affinity::cleanup_job(&mut ctx, &mut job).unwrap();
+        assert_eq!(*ctx.groups, rules(&existing));
+    }
+}
+
+#[test]
+fn truncate_partition_stale_ids_only_affect_matches() {
+    use crate::partition::{
+        PartitionDefinition, PartitionInfo, PartitionedTableInfo, truncate_table_partitions,
+    };
+    let mut table = PartitionedTableInfo {
+        partition: Some(PartitionInfo {
+            definitions: vec![PartitionDefinition {
+                id: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        tiflash_available_partition_ids: vec![3, 4],
+        ..Default::default()
+    };
+    let (old, new) = truncate_table_partitions(&mut table, &[3, 4], &[7, 8]).unwrap();
+    assert_eq!((old.len(), new.len(), old[0].id, new[0].id), (1, 1, 4, 8));
+    assert_eq!(table.tiflash_available_partition_ids, [3]);
+    let (old, new) = truncate_table_partitions(&mut table, &[3, 4], &[7, 8]).unwrap();
+    assert!(old.is_empty() && new.is_empty());
+    prepare_truncate_partitions(
+        &truncate_source("partition"),
+        &[],
+        |_| panic!(),
+        || Ok(()),
+        |_| panic!(),
+    )
+    .unwrap();
+    finish_truncate_partitions(
+        &truncate_source("partition"),
+        &[],
+        || false,
+        |_| panic!(),
+        |_| panic!(),
+    )
+    .unwrap();
+}

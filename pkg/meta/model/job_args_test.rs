@@ -1508,3 +1508,24 @@ fn job_version_and_action_survive_clone() {
     assert_eq!(cloned.tp, FULL_ACTION_ADD_INDEX);
     assert_eq!(cloned.version, FullJobVersion::V1);
 }
+
+#[test]
+fn alter_affinity_preserves_old_level_for_cleanup() {
+    for version in [JobVersion::V1, JobVersion::V2] {
+        for old in [
+            None,
+            Some(Box::new(TableAffinityInfo {
+                Level: "partition".into(),
+            })),
+        ] {
+            let args = AlterTableAffinityArgs {
+                Affinity: None,
+                OldAffinity: old,
+            };
+            let mut job = decode_job(get_job_bytes(&args, version, 78));
+            let raw = String::from_utf8(job.raw_args.clone()).unwrap();
+            assert_eq!(raw.contains("old_affinity"), args.OldAffinity.is_some());
+            assert_eq!(GetAlterTableAffinityArgs(&mut job).unwrap(), args);
+        }
+    }
+}

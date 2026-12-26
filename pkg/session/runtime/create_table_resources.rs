@@ -270,21 +270,22 @@ pub(in crate::runtime) fn create_affinity(domain: &Domain, t: &TableInfo) -> Res
     create_affinity_with_context(domain, t, &astersql_domain_affinity::BackgroundContext)
 }
 
+struct AffinityStep<'a>(&'a astersql_domain::SQLKiller);
+impl astersql_domain_affinity::Context for AffinityStep<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.0.GetKillSignal() > 0
+    }
+    fn deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+}
+
 pub(in crate::runtime) fn create_affinity_for_step(
     domain: &Domain,
     t: &TableInfo,
     killer: &astersql_domain::SQLKiller,
 ) -> Result<(), String> {
-    struct Step<'a>(&'a astersql_domain::SQLKiller);
-    impl astersql_domain_affinity::Context for Step<'_> {
-        fn is_cancelled(&self) -> bool {
-            self.0.GetKillSignal() > 0
-        }
-        fn deadline(&self) -> Option<std::time::Instant> {
-            None
-        }
-    }
-    create_affinity_with_context(domain, t, &Step(killer))
+    create_affinity_with_context(domain, t, &AffinityStep(killer))
 }
 
 fn create_affinity_with_context(
@@ -343,9 +344,11 @@ fn create_affinity_with_context(
             .map_err(|e| e.to_string())
     } else {
         let client = pd_client(domain)?;
-        astersql_domain_affinity::new_pd_manager(Arc::new(client))
-            .create_affinity_groups_if_not_exists(ctx, &groups)
-            .map_err(|e| e.to_string())
+        let manager = astersql_domain_affinity::new_pd_manager(Arc::new(client));
+        astersql_domain_affinity::retry_create(ctx, || {
+            manager.create_affinity_groups_if_not_exists(ctx, &groups)
+        })
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -618,6 +621,13 @@ pub(in crate::runtime) fn rollback_affinity(
     domain: &Domain,
     table: &TableInfo,
 ) -> Result<(), String> {
+    cleanup_affinity(domain, std::slice::from_ref(table))
+}
+
+pub(in crate::runtime) fn cleanup_affinity(
+    domain: &Domain,
+    tables: &[TableInfo],
+) -> Result<(), String> {
     struct Cleanup<'a>(&'a Domain, std::time::Instant);
     impl astersql_domain_affinity::Context for Cleanup<'_> {
         fn is_cancelled(&self) -> bool {
@@ -628,44 +638,57 @@ pub(in crate::runtime) fn rollback_affinity(
         }
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    delete_affinity_with_context(domain, table, &Cleanup(domain, deadline))
+    delete_affinity_with_context(domain, tables, &Cleanup(domain, deadline))
 }
 
 pub(in crate::runtime) fn delete_affinity(
     domain: &Domain,
     table: &TableInfo,
+    step: Option<&astersql_domain::SQLKiller>,
 ) -> Result<(), String> {
-    delete_affinity_with_context(domain, table, &astersql_domain_affinity::BackgroundContext)
+    let step = step.map(AffinityStep);
+    let ctx: &dyn astersql_domain_affinity::Context = match &step {
+        Some(step) => step,
+        None => &astersql_domain_affinity::BackgroundContext,
+    };
+    delete_affinity_with_context(domain, std::slice::from_ref(table), ctx)
 }
 
 fn delete_affinity_with_context(
     domain: &Domain,
-    table: &TableInfo,
+    tables: &[TableInfo],
     ctx: &dyn astersql_domain_affinity::Context,
 ) -> Result<(), String> {
-    let Some(affinity) = &table.Affinity else {
-        return Ok(());
-    };
-    let keyspace = affinity_keyspace_id(domain)?;
-    let ids = match affinity.Level.as_str() {
-        "table" => {
-            vec![astersql_ddl::affinity::table_affinity_group_id_for_keyspace(keyspace, table.ID)]
-        }
-        "partition" => table
-            .GetPartitionInfo()
-            .map(|p| {
-                p.Definitions
-                    .iter()
-                    .map(|d| {
-                        astersql_ddl::affinity::partition_affinity_group_id_for_keyspace(
-                            keyspace, table.ID, d.ID,
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        other => return Err(format!("invalid affinity level: {other}")),
-    };
+    let mut ids = Vec::new();
+    for table in tables {
+        let Some(affinity) = &table.Affinity else {
+            continue;
+        };
+        let keyspace = affinity_keyspace_id(domain)?;
+        ids.extend(match affinity.Level.as_str() {
+            "table" => {
+                vec![
+                    astersql_ddl::affinity::table_affinity_group_id_for_keyspace(
+                        keyspace, table.ID,
+                    ),
+                ]
+            }
+            "partition" => table
+                .GetPartitionInfo()
+                .map(|p| {
+                    p.Definitions
+                        .iter()
+                        .map(|d| {
+                            astersql_ddl::affinity::partition_affinity_group_id_for_keyspace(
+                                keyspace, table.ID, d.ID,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            other => return Err(format!("invalid affinity level: {other}")),
+        });
+    }
     if ids.is_empty() {
         return Ok(());
     }

@@ -2176,6 +2176,8 @@ pub fn GetModifyTableEngineAttributeArgs(
 pub struct AlterTableAffinityArgs {
     #[serde(rename = "affinity", skip_serializing_if = "is_default")]
     pub Affinity: Option<Box<TableAffinityInfo>>,
+    #[serde(rename = "old_affinity", skip_serializing_if = "Option::is_none")]
+    pub OldAffinity: Option<Box<TableAffinityInfo>>,
 }
 impl JobArgs for AlterTableAffinityArgs {
     fn getArgsV1(&self, _: &Job) -> Vec<DynArg> {

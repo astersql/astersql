@@ -432,3 +432,48 @@ fn TestFlashbackTableMaterializedViews() {
         );
     }
 }
+
+#[test]
+fn flashback_schema_version_error_retries_before_advancing() {
+    use crate::schema_version::{SchemaAction, set_schema_diff_at_state};
+    let mut job = FlashbackJob::new(10, vec![]);
+    let mut settings = cluster_settings();
+    for _ in 0..2 {
+        job.apply_action(FlashbackAction::Prepare, &mut settings, |_, _| Ok(None))
+            .unwrap();
+    }
+    let ddl = crate::ddl::Job::new(1, 1, 1, "flashback cluster");
+    for (action, regenerate) in [
+        (FlashbackAction::Flashback, false),
+        (FlashbackAction::Finish, true),
+    ] {
+        let before = (job.clone(), settings.clone());
+        let err = job.apply_action_with_version(
+            action,
+            &mut settings,
+            |_, _| Ok(None),
+            |_| Err(ClusterError::InvalidState),
+        );
+        assert!(err.is_err());
+        assert_eq!(before, (job.clone(), settings.clone()));
+        job.apply_action_with_version(
+            action,
+            &mut settings,
+            |_, _| Ok(None),
+            |state| {
+                let diff = set_schema_diff_at_state(
+                    SchemaAction::FlashbackCluster,
+                    42,
+                    &ddl,
+                    vec![],
+                    state,
+                );
+                assert_eq!(diff.regenerate_schema_map, regenerate);
+                Ok(diff.version)
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(job.state, FlashbackState::Done);
+    assert!(job.last_schema_diff.unwrap().regenerate_schema_map);
+}

@@ -20,7 +20,8 @@ use astersql_meta_model::group_3::{Job, JobState};
 pub fn handler_available(action: u8) -> bool {
     matches!(
         action,
-        astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH
+        astersql_meta_model::group_3::ACTION_ALTER_TABLE_AFFINITY
+            | astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH
             | astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE
             | astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES
     ) || matches!(
@@ -107,6 +108,9 @@ pub fn step(
     }
     if crate::partition::can_finish_persisted_partition(job) {
         return crate::partition::finish_persisted_partition(context, job);
+    }
+    if job.tp == astersql_meta_model::group_3::ACTION_ALTER_TABLE_AFFINITY {
+        return crate::affinity::alter_table(context, job);
     }
     if job.tp == 60 {
         return crate::persistent_create_table::batch_step(context, job);
@@ -535,6 +539,7 @@ pub fn async_notify_event(
     } else {
         sub_job_id
     };
+    context.mark_must_rollback_transaction_on_error();
     astersql_ddl_notifier::PubSchemaChangeInTransaction(job.id, sub_job_id, event, |sql, args| {
         // Only the notifier's integer keys and JSON bytes are bound here.
         // Hex literals preserve JSON bytes without SQL string escaping.
@@ -559,7 +564,15 @@ pub fn async_notify_event(
             .map(|_| ())
             .map_err(astersql_ddl_notifier::Error::Message)
     })
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if astersql_testkit_testfailpoint::eval_string(
+        "github.com/pingcap/tidb/pkg/ddl/afterAsyncNotifyEvent",
+    )
+    .is_some_and(|target| target == job.table_name)
+    {
+        return Err("injected error after async notification".into());
+    }
+    Ok(())
 }
 
 /// Shared initialization stage of ADD INDEX and changing-index reorganization.
@@ -758,6 +771,7 @@ fn stage_storage_class_transitions(
     if changed.is_empty() {
         return Ok(());
     }
+    context.mark_must_rollback_transaction_on_error();
     let rows = context.query(
         &format!(
             "SELECT direction,start_ts,physical_targets,schema_version FROM mysql.tidb_storage_class_transition_history WHERE state='RUNNING' AND table_id={}",

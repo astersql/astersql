@@ -530,10 +530,11 @@ pub fn truncate_table_partitions(
             new.push(definition.clone());
         }
     }
-    if old.len() != old_ids.len() {
-        return Err(PartitionError::PartitionNotFound(String::new()));
+    // A queued request can outlive one or more of its physical partitions.
+    if !old.is_empty() {
+        let dropped: Vec<_> = old.iter().map(|def| def.id).collect();
+        remove_tiflash_available_partition_ids(table, &dropped);
     }
-    remove_tiflash_available_partition_ids(table, old_ids);
     Ok((old, new))
 }
 
@@ -1831,6 +1832,9 @@ pub fn prepare_truncate_partitions<T>(
     publish: impl FnOnce() -> Result<T, String>,
     rollback: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
 ) -> Result<T, String> {
+    if new_ids.is_empty() {
+        return publish();
+    }
     let target = crate::affinity::affinity_target(original, original.ID, new_ids);
     let result = create(&target).and_then(|_| publish());
     if result.is_err()
@@ -1858,6 +1862,9 @@ pub fn finish_truncate_partitions(
     mut create: impl FnMut(&astersql_meta_model::TableInfo) -> Result<(), String>,
     delete: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
 ) -> Result<(), String> {
+    if old_ids.is_empty() {
+        return Ok(());
+    }
     // The direct path has no queued worker. Retry only this idempotent
     // operation while the session is live, never the ID replacement.
     while let Err(error) = create(current) {

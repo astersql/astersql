@@ -70,11 +70,14 @@ pub fn create_groups_if_not_exists(
     if groups.is_empty() {
         return Ok(());
     }
-    package_state()
+    let manager = package_state()
         .read()
         .expect("affinity package state lock poisoned")
         .manager
-        .create_affinity_groups_if_not_exists(ctx, groups)
+        .clone();
+    retry_create(ctx, || {
+        manager.create_affinity_groups_if_not_exists(ctx, groups)
+    })
 }
 
 /// 批量删除 Affinity Group；空输入直接成功。
@@ -100,48 +103,62 @@ pub fn retry_delete(
     ids: &[String],
     mut delete: impl FnMut() -> Result<(), AffinityError>,
 ) -> Result<(), AffinityError> {
-    let check = || {
-        if ctx.is_cancelled() {
-            return Err(AffinityError::new("context cancelled"));
-        }
-        if ctx
-            .deadline()
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            return Err(AffinityError::new("context deadline exceeded"));
-        }
-        Ok(())
-    };
     if ids.is_empty() {
         return Ok(());
     }
-    let mut last_error = None;
-    // 含首次共 MAX_RETRY_TIMES+1 次尝试；中间失败则 sleep 后重试。
-    for attempt in 0..=MAX_RETRY_TIMES {
-        check()?;
-        match delete() {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                if attempt == MAX_RETRY_TIMES {
-                    log::error!(
-                        target: "astersql_domain_affinity",
-                        "Failed to delete affinity groups after retries; error={err}; groupIDs={ids:?}"
-                    );
-                }
-                last_error = Some(err);
-            }
+    retry(ctx, &mut delete, |_| true).inspect_err(|err| {
+        if check_context(ctx).is_ok() {
+            log::error!(target: "astersql_domain_affinity",
+                "Failed to delete affinity groups after retries; error={err}; groupIDs={ids:?}");
         }
-        if attempt != MAX_RETRY_TIMES {
-            // Context exposes a cancellation predicate, not a wakeup channel.
-            let until = Instant::now() + RETRY_INTERVAL;
-            let until = ctx.deadline().map_or(until, |d| d.min(until));
-            while let Some(left) = until.checked_duration_since(Instant::now()) {
-                check()?;
-                thread::sleep(left.min(Duration::from_millis(5)));
-            }
+    })
+}
+
+/// PD may have accepted a partial batch. Repeat the idempotent create on
+/// transport errors and 5xx only, leaving the manager's fallback policy intact.
+pub fn retry_create(
+    ctx: &dyn Context,
+    operation: impl FnMut() -> Result<(), AffinityError>,
+) -> Result<(), AffinityError> {
+    retry(ctx, operation, |err| {
+        err.status_code().is_none_or(|status| status >= 500)
+    })
+}
+
+fn check_context(ctx: &dyn Context) -> Result<(), AffinityError> {
+    if ctx.is_cancelled() {
+        return Err(AffinityError::new("context cancelled"));
+    }
+    if ctx
+        .deadline()
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return Err(AffinityError::new("context deadline exceeded"));
+    }
+    Ok(())
+}
+
+fn retry(
+    ctx: &dyn Context,
+    mut operation: impl FnMut() -> Result<(), AffinityError>,
+    retryable: impl Fn(&AffinityError) -> bool,
+) -> Result<(), AffinityError> {
+    let mut retries = 0;
+    loop {
+        check_context(ctx)?;
+        let Err(err) = operation() else { return Ok(()) };
+        check_context(ctx)?;
+        if retries == MAX_RETRY_TIMES || !retryable(&err) {
+            return Err(err);
+        }
+        retries += 1;
+        let until = Instant::now() + RETRY_INTERVAL;
+        let until = ctx.deadline().map_or(until, |d| d.min(until));
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            check_context(ctx)?;
+            thread::sleep(left.min(Duration::from_millis(5)));
         }
     }
-    Err(last_error.expect("at least one delete attempt must have failed"))
 }
 
 /// 按 id 列表查询 Affinity Group 状态；空列表返回空 Map。

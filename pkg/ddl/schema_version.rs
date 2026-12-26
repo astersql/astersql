@@ -99,16 +99,31 @@ pub fn set_schema_diff(
     job: &Job,
     affected: Vec<AffectedOption>,
 ) -> SchemaDiff {
+    set_schema_diff_at_state(
+        action,
+        version,
+        job,
+        affected,
+        astersql_meta_model::SchemaState::None,
+    )
+}
+
+pub fn set_schema_diff_at_state(
+    action: SchemaAction,
+    version: i64,
+    job: &Job,
+    affected: Vec<AffectedOption>,
+    state: astersql_meta_model::SchemaState,
+) -> SchemaDiff {
     SchemaDiff {
         version,
         action,
         schema_id: job.schema_id,
         table_id: job.table_id,
         // 恢复库与集群闪回会打乱名称映射，需全量重建。
-        regenerate_schema_map: matches!(
-            action,
-            SchemaAction::RecoverSchema | SchemaAction::FlashbackCluster
-        ),
+        regenerate_schema_map: action == SchemaAction::RecoverSchema
+            || (action == SchemaAction::FlashbackCluster
+                && state == astersql_meta_model::SchemaState::WriteReorganization),
         affected,
     }
 }

@@ -251,6 +251,13 @@ pub struct StepResult {
 
 /// 子 job 单步执行器：由上层注入真实 DDL 步进或测试桩。
 pub trait SubJobRunner {
+    fn set_schema_diff(
+        &mut self,
+        version: u64,
+        actions: &[MultiAction],
+    ) -> Result<(), MultiSchemaError>;
+    fn flush_storage_class_transitions(&mut self) -> Result<(), MultiSchemaError>;
+    fn mark_must_rollback_transaction_on_error(&mut self);
     /// 推进一个子 job；`rolling_back` 表示回滚路径，`skip_version` 表示复用已生成版本。
     fn run_step(
         &mut self,
@@ -637,30 +644,60 @@ pub fn run_multi_schema_change(
             return Ok(job.schema_version);
         }
         // 一次性把剩余子 job 推到不可回滚点，仅生成一个 schema 版本。
+        let saved = job.info.sub_jobs.clone();
+        let previous_version = job.schema_version;
+        let restore = |job: &mut MultiSchemaJob, runner: &mut dyn SubJobRunner| {
+            job.info.sub_jobs.clone_from(&saved);
+            job.schema_version = previous_version;
+            runner.mark_must_rollback_transaction_on_error();
+        };
+        let mut actions = Vec::new();
+        let mut batch_version = 0;
         let mut generated = false;
         for index in 0..job.info.sub_jobs.len() {
             if job.info.sub_jobs[index].state.is_finished() {
                 continue;
             }
-            let result = runner.run_step(
-                &job.info.sub_jobs[index],
-                false,
-                generated,
-                job.use_cloud_storage,
-            )?;
+            let previous = job.info.sub_jobs[index].state;
+            let result = runner
+                .run_step(
+                    &job.info.sub_jobs[index],
+                    false,
+                    generated,
+                    job.use_cloud_storage,
+                )
+                .inspect_err(|_| restore(job, runner))?;
             update_parent_job_from_proxy(job, &result);
-            if result.version != 0 {
+            if !generated && result.version != 0 {
+                batch_version = result.version;
                 generated = true;
                 job.schema_version = job.schema_version.max(result.version);
             }
             job.info.sub_jobs[index].state = result.state;
             job.info.sub_jobs[index].schema_version = result.version;
             job.info.sub_jobs[index].error = result.error.clone();
-            if result.error.is_some() {
-                handle_revertible_exception(job, index, result.error.clone());
-                return Ok(job.schema_version);
+            if result.paused_for_disk_full {
+                runner
+                    .flush_storage_class_transitions()
+                    .inspect_err(|_| restore(job, runner))?;
+                promote_disk_full_pause(job, index, previous, &result);
+                return Ok(batch_version);
             }
+            if let Some(error) = result.error {
+                restore(job, runner);
+                handle_revertible_exception(job, index, Some(error.clone()));
+                return Err(MultiSchemaError::SubJob(error));
+            }
+            actions.push(job.info.sub_jobs[index].action.clone());
         }
+        if actions.len() > 1 {
+            runner
+                .set_schema_diff(batch_version, &actions)
+                .inspect_err(|_| restore(job, runner))?;
+        }
+        runner
+            .flush_storage_class_transitions()
+            .inspect_err(|_| restore(job, runner))?;
         job.info.revertible = false;
         return Ok(job.schema_version);
     }

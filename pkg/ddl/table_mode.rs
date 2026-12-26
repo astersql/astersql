@@ -173,6 +173,14 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
     ) -> Result<(), String> {
         self.barrier.recover(job, lease)
     }
+    fn finish_oversized(
+        &mut self,
+        session: &mut dyn crate::job_worker::DurableJobSession,
+        job: &mut astersql_meta_model::group_3::Job,
+        original_args: Option<Vec<u8>>,
+    ) -> Result<crate::job_worker::DurableJobStep, String> {
+        self.finish_with_cleanup_args(session, job, original_args)
+    }
     fn wait_synced(
         &mut self,
         job: &astersql_meta_model::group_3::Job,
@@ -195,6 +203,8 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
                     | astersql_meta_model::group_3::ACTION_REMOVE_PARTITIONING
             ) && matches!(job.state, JobState::Cancelling | JobState::Rollingback);
         if !partition_rollback
+            && !(job.state == JobState::Cancelling
+                && job.tp == astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE_PARTITION)
             && !crate::partition::can_finish_persisted_partition(job)
             && !crate::persistent_actions::handler_available(job.tp)
             && !matches!(
@@ -281,6 +291,7 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
             if current.state != JobState::Rollingback && !dispatch_cancellation {
                 current.state = JobState::Running;
             }
+            let restore = snapshot_job_step(&current);
             let action = crate::persistent_actions::step(context, &mut current);
             match action {
                 Ok(version) => {
@@ -289,22 +300,41 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
                     {
                         rollback_transaction_after_step
                             .store(true, std::sync::atomic::Ordering::Release);
+                        restore(&mut current, true, "");
                     }
                     context.with_transaction(&mut |txn| {
                         txn.ReleaseStatement(stage).map_err(|e| e.to_string())?;
                         Ok(Vec::new())
                     })?;
-                    current.last_schema_version = version;
+                    current.last_schema_version = if current.state == JobState::Cancelled {
+                        0
+                    } else {
+                        version
+                    };
                 }
                 Err(error) => {
                     rollback_transaction_after_step.store(
                         context.must_rollback_transaction_on_error(),
                         std::sync::atomic::Ordering::Release,
                     );
-                    context.with_transaction(&mut |txn| {
-                        txn.CleanupStatement(stage).map_err(|e| e.to_string())?;
-                        Ok(Vec::new())
-                    })?;
+                    // SQL may already have released the statement stage. In
+                    // that case the worker must discard the whole transaction.
+                    if !context.must_rollback_transaction_on_error() {
+                        context.with_transaction(&mut |txn| {
+                            txn.CleanupStatement(stage).map_err(|e| e.to_string())?;
+                            Ok(Vec::new())
+                        })?;
+                    }
+                    let rolling = matches!(
+                        current.state,
+                        JobState::Rollingback | JobState::RollbackDone
+                    );
+                    if context.must_rollback_transaction_on_error()
+                        || (!rolling && current.state != JobState::Cancelled)
+                    {
+                        let kv_only = rolling || current.state == JobState::Cancelled;
+                        restore(&mut current, kv_only, &error);
+                    }
                     current.error = Some(error);
                     current.error_count += 1;
                     current.last_schema_version = 0;
@@ -373,9 +403,30 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> NormalDdlExecutor<B, P> {
         session: &mut dyn crate::job_worker::DurableJobSession,
         job: &mut astersql_meta_model::group_3::Job,
     ) -> Result<crate::job_worker::DurableJobStep, String> {
+        self.finish_with_cleanup_args(session, job, None)
+    }
+    fn finish_with_cleanup_args(
+        &mut self,
+        session: &mut dyn crate::job_worker::DurableJobSession,
+        job: &mut astersql_meta_model::group_3::Job,
+        original_args: Option<Vec<u8>>,
+    ) -> Result<crate::job_worker::DurableJobStep, String> {
+        use astersql_meta_model::group_3 as model;
         use astersql_meta_model::group_3::JobState;
-        if job.tp == astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE
-            && matches!(job.state, JobState::Done | JobState::Cancelled)
+        if matches!(
+            job.tp,
+            model::ACTION_TRUNCATE_TABLE | model::ACTION_ALTER_TABLE_AFFINITY
+        ) && job.state == JobState::Done
+            || job.state == JobState::Cancelled
+                && matches!(
+                    job.tp,
+                    model::ACTION_CREATE_TABLE
+                        | model::ACTION_CREATE_TABLES
+                        | model::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW
+                        | model::ACTION_ALTER_TABLE_AFFINITY
+                        | model::ACTION_TRUNCATE_TABLE
+                        | model::ACTION_TRUNCATE_TABLE_PARTITION
+                )
         {
             // A masking SQL error reaches finish only after the worker reopened
             // its transaction and rechecked the queue row.
@@ -383,11 +434,14 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> NormalDdlExecutor<B, P> {
             if let Err(error) = session.with_execution_context(Box::new(move |ctx| {
                 let mut current =
                     astersql_meta_model::group_3::Job::decode(&bytes).map_err(|e| e.to_string())?;
-                crate::affinity::cleanup_truncate_table(ctx, &mut current)?;
+                if let Some(raw) = original_args {
+                    current.raw_args = raw;
+                }
+                crate::affinity::cleanup_job(ctx, &mut current)?;
                 Ok(Vec::new())
             })) {
                 eprintln!(
-                    "failed to clean up TRUNCATE affinity groups for job {}: {error}",
+                    "failed to clean up affinity groups for job {}: {error}",
                     job.id
                 );
             }
@@ -530,4 +584,48 @@ pub fn on_persistent_alter_table_mode(
         std::sync::Arc::new(table),
     );
     Ok(version)
+}
+
+/// Capture only the fields coupled to this step's transaction. Error counts,
+/// cancellation and durable reorg decisions must survive a failed attempt.
+pub(crate) fn snapshot_job_step(
+    job: &astersql_meta_model::group_3::Job,
+) -> impl FnOnce(&mut astersql_meta_model::group_3::Job, bool, &str) + use<> {
+    use astersql_meta_model::group_3::*;
+    let state = job.state;
+    let schema = job.schema_state;
+    let history = job.binlog_info.clone();
+    let reason = job.resume_reason.clone();
+    let raw = job.raw_args.clone();
+    let decoded = job.args.clone();
+    let subs = job
+        .multi_schema_info
+        .as_ref()
+        .map(|info| info.sub_jobs.clone());
+    move |job: &mut Job, kv_only: bool, error: &str| {
+        if job.tp != ACTION_MODIFY_SCHEMA_READ_ONLY {
+            job.schema_state = schema;
+        }
+        job.binlog_info = history;
+        job.resume_reason = reason;
+        job.last_schema_version = 0;
+        if kv_only {
+            return;
+        }
+        if state == JobState::Running && job.state == JobState::Done {
+            job.state = state;
+        }
+        job.raw_args = raw;
+        job.args = decoded;
+        if let (Some(mut saved), Some(info)) = (subs, &mut job.multi_schema_info) {
+            if error.contains("DDL reorg element does not exist") {
+                for (old, new) in saved.iter_mut().zip(&info.sub_jobs) {
+                    if new.snapshot_ver == 0 {
+                        old.snapshot_ver = 0;
+                    }
+                }
+            }
+            info.sub_jobs = saved;
+        }
+    }
 }

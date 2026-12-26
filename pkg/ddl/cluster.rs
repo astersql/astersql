@@ -104,6 +104,7 @@ pub struct FlashbackJob {
     pub ranges: Vec<KeyRange>,
     /// 已完成闪回的区间数量，用于判断能否进入收尾阶段。
     pub completed_ranges: usize,
+    pub last_schema_diff: Option<crate::schema_version::SchemaDiff>,
 }
 
 /// 闪回相关操作可能返回的错误。
@@ -270,6 +271,7 @@ impl FlashbackJob {
             saved_settings: None,
             ranges,
             completed_ranges: 0,
+            last_schema_diff: None,
         }
     }
 
@@ -283,6 +285,35 @@ impl FlashbackJob {
         settings: &mut ClusterSettings,
         read: impl FnMut(u64, &str) -> Result<Option<i64>, String>,
     ) -> Result<(), ClusterError> {
+        let version = self
+            .last_schema_diff
+            .as_ref()
+            .map_or(0, |diff| diff.version);
+        self.apply_action_with_version(action, settings, read, |_| {
+            version.checked_add(1).ok_or(ClusterError::InvalidState)
+        })
+    }
+
+    /// Publish the diff using the state before the transition. An error must
+    /// leave both the retry point and the saved cluster settings intact.
+    pub fn apply_action_with_version(
+        &mut self,
+        action: FlashbackAction,
+        settings: &mut ClusterSettings,
+        read: impl FnMut(u64, &str) -> Result<Option<i64>, String>,
+        publish: impl FnOnce(astersql_meta_model::SchemaState) -> Result<i64, ClusterError>,
+    ) -> Result<(), ClusterError> {
+        let publish_diff = |state| {
+            let version = publish(state)?;
+            // FLASHBACK CLUSTER affects the entire cluster, with no table or database ID.
+            Ok::<_, ClusterError>(crate::schema_version::set_schema_diff_at_state(
+                crate::schema_version::SchemaAction::FlashbackCluster,
+                version,
+                &crate::ddl::Job::new(0, 0, 0, ""),
+                Vec::new(),
+                state,
+            ))
+        };
         match (self.state, action) {
             // 首次 Prepare：保存并关闭集群设置，进入准备阶段。
             (FlashbackState::Pending, FlashbackAction::Prepare) => {
@@ -296,6 +327,8 @@ impl FlashbackJob {
             }
             // 开始向 TiKV 发送 flashback 请求。
             (FlashbackState::Prepared, FlashbackAction::Flashback) => {
+                self.last_schema_diff =
+                    Some(publish_diff(astersql_meta_model::SchemaState::WriteOnly)?);
                 self.state = FlashbackState::FlashingBack
             }
             // 再次 Flashback：表示所有区间回写完成。
@@ -306,6 +339,9 @@ impl FlashbackJob {
             (FlashbackState::FlashingBack, FlashbackAction::Finish)
                 if self.completed_ranges == self.ranges.len() =>
             {
+                self.last_schema_diff = Some(publish_diff(
+                    astersql_meta_model::SchemaState::WriteReorganization,
+                )?);
                 if let Some(saved) = self.saved_settings.take() {
                     restore_cluster_after_flashback(settings, saved, false);
                 }

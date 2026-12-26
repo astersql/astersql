@@ -500,3 +500,77 @@ fn crossks_align_durable_scheduler_denies_non_owner_before_opening_a_transaction
         assert!(result.is_err());
     }
 }
+
+#[test]
+fn job_step_state_restore_preserves_decisions_and_missing_reorg_reset() {
+    use astersql_meta_model::SchemaState;
+    use astersql_meta_model::group_3::{
+        HistoryInfo, Job, JobResumeReason, JobState, MultiSchemaInfo, SubJob,
+    };
+    for kv_only in [false, true] {
+        let mut job = Job {
+            state: JobState::Running,
+            schema_state: SchemaState::WriteReorganization,
+            binlog_info: Some(HistoryInfo {
+                schema_version: 1,
+                ..Default::default()
+            }),
+            raw_args: b"[1]".to_vec(),
+            resume_reason: Some(JobResumeReason {
+                reason_type: "disk full".into(),
+            }),
+            multi_schema_info: Some(MultiSchemaInfo {
+                sub_jobs: vec![SubJob {
+                    state: JobState::Running,
+                    snapshot_ver: 7,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let restore = crate::table_mode::snapshot_job_step(&job);
+        job.schema_state = SchemaState::Public;
+        job.binlog_info.as_mut().unwrap().schema_version = 2;
+        job.resume_reason = None;
+        job.last_schema_version = 2;
+        job.raw_args = b"[2]".to_vec();
+        job.state = if kv_only {
+            JobState::Cancelled
+        } else {
+            JobState::Done
+        };
+        job.error_count = 1;
+        let sub = &mut job.multi_schema_info.as_mut().unwrap().sub_jobs[0];
+        sub.state = JobState::Done;
+        sub.snapshot_ver = 0;
+        restore(&mut job, kv_only, "DDL reorg element does not exist");
+        assert_eq!(job.schema_state, SchemaState::WriteReorganization);
+        assert_eq!(job.binlog_info.unwrap().schema_version, 1);
+        assert!(job.resume_reason.is_some());
+        assert_eq!(job.last_schema_version, 0);
+        assert_eq!(job.error_count, 1);
+        assert_eq!(
+            job.state,
+            if kv_only {
+                JobState::Cancelled
+            } else {
+                JobState::Running
+            }
+        );
+        assert_eq!(
+            job.raw_args.as_slice(),
+            if kv_only { b"[2]" } else { b"[1]" }
+        );
+        let sub = &job.multi_schema_info.as_ref().unwrap().sub_jobs[0];
+        assert_eq!(sub.snapshot_ver, 0);
+        assert_eq!(
+            sub.state,
+            if kv_only {
+                JobState::Done
+            } else {
+                JobState::Running
+            }
+        );
+    }
+}

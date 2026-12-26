@@ -177,7 +177,15 @@ fn package_api_forwards_context_to_every_pd_operation() {
     )]);
     let ids = vec!["g1".to_owned()];
 
-    create_groups_if_not_exists(&ctx, &groups).unwrap();
+    assert!(create_groups_if_not_exists(&ctx, &groups).is_err());
+    create_groups_if_not_exists(
+        &TestContext {
+            cancelled: false,
+            deadline: Some(deadline),
+        },
+        &groups,
+    )
+    .unwrap();
     delete_groups(&ctx, &ids).unwrap();
     get_groups(&ctx, &ids).unwrap();
     get_group_states(&ctx, &ids).unwrap();
@@ -185,7 +193,7 @@ fn package_api_forwards_context_to_every_pd_operation() {
     assert_eq!(
         *client.observations.lock().unwrap(),
         vec![
-            ("create", true, Some(deadline)),
+            ("create", false, Some(deadline)),
             ("delete", true, Some(deadline)),
             ("get", true, Some(deadline)),
             ("get", true, Some(deadline)),
@@ -259,4 +267,67 @@ fn test_delete_groups_with_retry_commit_896fc42() {
     );
     assert_eq!(client.delete_calls.load(Ordering::SeqCst), 1);
     init_manager(None);
+}
+
+#[test]
+fn affinity_create_retry_transient_only() {
+    use crate::{BackgroundContext, retry_create};
+    for (code, expected) in [(400, 1), (409, 1), (429, 1), (503, 4), (0, 4)] {
+        let mut calls = 0;
+        let err = retry_create(&BackgroundContext, || {
+            calls += 1;
+            Err(if code == 0 {
+                AffinityError::new("connection reset")
+            } else {
+                AffinityError::http_status(code, "failure")
+            })
+        })
+        .unwrap_err();
+        assert_eq!(calls, expected);
+        assert_eq!(err.status_code(), (code != 0).then_some(code));
+    }
+    let mut calls = 0;
+    retry_create(&BackgroundContext, || {
+        calls += 1;
+        if calls == 1 {
+            Err(AffinityError::http_status(503, "unavailable"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn affinity_retry_cancellation_wins_over_request_failure() {
+    use std::sync::atomic::AtomicBool;
+    struct Cancel(AtomicBool);
+    impl Context for Cancel {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn deadline(&self) -> Option<Instant> {
+            None
+        }
+    }
+    for before in [false, true] {
+        for delete in [false, true] {
+            let ctx = Cancel(AtomicBool::new(before));
+            let calls = AtomicUsize::new(0);
+            let op = || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ctx.0.store(true, Ordering::SeqCst);
+                Err(AffinityError::http_status(400, "bad request"))
+            };
+            let error = if delete {
+                crate::retry_delete(&ctx, &["g".into()], op)
+            } else {
+                crate::retry_create(&ctx, op)
+            }
+            .unwrap_err();
+            assert_eq!(error.to_string(), "context cancelled");
+            assert_eq!(calls.load(Ordering::SeqCst), if before { 0 } else { 1 });
+        }
+    }
 }
