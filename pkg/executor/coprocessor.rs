@@ -225,6 +225,34 @@ pub trait CoprocessorBackend {
     fn marshal_stream_response(&self, response: &StreamResponse) -> Result<Vec<u8>, Self::Error>;
 }
 
+// Open 失败也可能留下资源。流式请求和 panic 展开时由 Drop 负责关闭。
+struct ExecutorGuard<B: CoprocessorBackend> {
+    executor: B::Executor,
+    closed: bool,
+}
+
+impl<B: CoprocessorBackend> ExecutorGuard<B> {
+    fn close(&mut self) -> Result<(), B::Error> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        self.executor.close()
+    }
+}
+
+fn log_close_error(error: impl Display) {
+    astersql_parser_terror::Log(Some(&std::io::Error::other(error.to_string())));
+}
+
+impl<B: CoprocessorBackend> Drop for ExecutorGuard<B> {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            log_close_error(error);
+        }
+    }
+}
+
 /// 流式发送 CoprocessorResponse 的通道抽象。
 pub trait CoprocessorStream<E> {
     fn send(&mut self, response: CoprocessorResponse) -> Result<(), E>;
@@ -255,11 +283,26 @@ impl<B: CoprocessorBackend> CoprocessorDAGHandler<B> {
         request: &CoprocessorRequest<B::Range>,
     ) -> CoprocessorResponse {
         let context = copHandlerCtx(context, request);
-        let mut executor = match self.buildDAGExecutor(&context, request) {
+        let mut guard = match self.buildDAGExecutor(&context, request) {
             Ok(executor) => executor,
             Err(error) => return self.buildErrorResponse(&error),
         };
-        if let Err(error) = executor.open(&context) {
+        let response = self.run_unary(&context, &mut guard.executor);
+        if let Err(error) = guard.close() {
+            if response.other_error.is_empty() {
+                return self.buildErrorResponse(&error);
+            }
+            log_close_error(error);
+        }
+        response
+    }
+
+    fn run_unary(
+        &mut self,
+        context: &B::Context,
+        executor: &mut B::Executor,
+    ) -> CoprocessorResponse {
+        if let Err(error) = executor.open(context) {
             return self.buildErrorResponse(&error);
         }
 
@@ -269,7 +312,7 @@ impl<B: CoprocessorBackend> CoprocessorDAGHandler<B> {
         let mut total_chunks = Vec::new();
         loop {
             chunk.reset();
-            if let Err(error) = executor.next(&context, &mut chunk) {
+            if let Err(error) = executor.next(context, &mut chunk) {
                 return self.buildErrorResponse(&error);
             }
             if chunk.num_rows() == 0 {
@@ -284,9 +327,6 @@ impl<B: CoprocessorBackend> CoprocessorDAGHandler<B> {
                 self.sctx.consume_statement_memory(size as i64);
             }
             total_chunks.extend(part_chunks);
-        }
-        if let Err(error) = executor.close() {
-            return self.buildErrorResponse(&error);
         }
         self.buildUnaryResponse(total_chunks)
     }
@@ -304,10 +344,11 @@ impl<B: CoprocessorBackend> CoprocessorDAGHandler<B> {
         let context = copHandlerCtx(context, request);
         self.sctx
             .debug(&context, "handle coprocessor stream request");
-        let mut executor = match self.buildDAGExecutor(&context, request) {
+        let mut guard = match self.buildDAGExecutor(&context, request) {
             Ok(executor) => executor,
             Err(error) => return stream.send(self.buildErrorResponse(&error)),
         };
+        let executor = &mut guard.executor;
         if let Err(error) = executor.open(&context) {
             return stream.send(self.buildErrorResponse(&error));
         }
@@ -353,7 +394,7 @@ impl<B: CoprocessorBackend> CoprocessorDAGHandler<B> {
         &mut self,
         context: &B::Context,
         request: &CoprocessorRequest<B::Range>,
-    ) -> Result<B::Executor, B::Error> {
+    ) -> Result<ExecutorGuard<B>, B::Error> {
         if request.request_type != REQ_TYPE_DAG {
             return Err(self
                 .sctx
@@ -390,7 +431,10 @@ impl<B: CoprocessorBackend> CoprocessorDAGHandler<B> {
             .build_physical_plan(&request.ranges, &dag_request.executors)?;
         let plan = self.sctx.inject_extra_projection(plan);
         let executor = self.sctx.build_executor(context, plan)?;
-        Ok(executor)
+        Ok(ExecutorGuard {
+            executor,
+            closed: false,
+        })
     }
 
     /// 按 DAG 声明的 `encode_type` 将内部 chunk 转为 tipb Chunk 列表。
@@ -523,3 +567,7 @@ impl<B: CoprocessorBackend> CoprocessorDAGHandler<B> {
         chunks
     }
 }
+
+#[cfg(test)]
+#[path = "coprocessor_test.rs"]
+mod tests;
