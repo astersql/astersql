@@ -829,7 +829,7 @@ pub fn nextImportSubtasksBatch(
     manager: &framework_storage::TaskManager,
     handle: &dyn framework_scheduler::TaskHandle,
     task: &mut framework_proto::Task,
-    exec_ids: &[String],
+    node_count: usize,
     next_step: framework_proto::Step,
     services: &ImportSchedulerServices,
 ) -> Result<Vec<Vec<u8>>, errors::SharedError> {
@@ -920,7 +920,7 @@ pub fn nextImportSubtasksBatch(
     plan_ctx.ExecuteNodesCnt = if astersql_config_kerneltype::IsNextGen() {
         task.MaxNodeCount
     } else {
-        exec_ids.len() as i32
+        node_count as i32
     };
     plan_ctx.ThreadCnt = task.GetRuntimeSlots();
     if task_meta.ChunkMap.is_empty() && task_meta.PreparedMetaExternalPath.is_empty() {
@@ -1157,14 +1157,14 @@ impl framework_scheduler::Extension for ImportSchedulerExtension {
         &self,
         handle: &dyn framework_scheduler::TaskHandle,
         task: &mut framework_scheduler::Task,
-        exec_ids: &[String],
+        node_count: usize,
         next_step: framework_scheduler::Step,
     ) -> framework_scheduler::Result<Vec<Vec<u8>>> {
         self.on_next_subtasks_batch_with_context(
             &framework_scheduler::Context::default(),
             handle,
             task,
-            exec_ids,
+            node_count,
             next_step,
         )
     }
@@ -1173,7 +1173,7 @@ impl framework_scheduler::Extension for ImportSchedulerExtension {
         context: &framework_scheduler::Context,
         handle: &dyn framework_scheduler::TaskHandle,
         task: &mut framework_scheduler::Task,
-        exec_ids: &[String],
+        node_count: usize,
         next_step: framework_scheduler::Step,
     ) -> framework_scheduler::Result<Vec<Vec<u8>>> {
         let mut imported = frameworkTaskToImportTask(task)
@@ -1184,7 +1184,7 @@ impl framework_scheduler::Extension for ImportSchedulerExtension {
             &self.manager,
             handle,
             &mut imported,
-            exec_ids,
+            node_count,
             next_step,
             self.services.as_ref(),
         )

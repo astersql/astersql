@@ -1337,13 +1337,13 @@ impl scheduler::Extension for Planner {
         &self,
         handle: &dyn scheduler::TaskHandle,
         task: &mut scheduler::Task,
-        nodes: &[String],
+        node_count: usize,
         next_step: i64,
     ) -> scheduler::Result<Vec<Vec<u8>>> {
         let node_count = if astersql_config_kerneltype::IsNextGen() {
             task.base.max_node_count.max(1) as usize
         } else {
-            nodes.len()
+            node_count
         };
         if matches!(
             next_step,

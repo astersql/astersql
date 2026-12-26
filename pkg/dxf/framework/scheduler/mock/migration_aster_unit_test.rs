@@ -161,7 +161,7 @@ fn metadata_and_batch_callbacks_forward_arguments_and_errors() {
         .expect_OnNextSubtasksBatch()
         .withf(|_, _, task, nodes, step| {
             task.ID == 42
-                && nodes.as_slice() == ["node-a", "node-b"]
+                && *nodes == 2
                 && *step == proto_crate::step::StepOne
         })
         .times(1)
@@ -190,7 +190,7 @@ fn metadata_and_batch_callbacks_forward_arguments_and_errors() {
             (),
             &handle,
             &task,
-            vec!["node-a".to_owned(), "node-b".to_owned()],
+            2,
             proto_crate::step::StepOne,
         )
         .unwrap();

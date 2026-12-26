@@ -33,7 +33,7 @@ fn negative_error_repeat_count_succeeds_like_go() {
     };
 
     assert_eq!(
-        scheduler.next_subtasks_batch(&task, STEP_ONE).unwrap(),
+        scheduler.next_subtasks_batch(&task, 1, STEP_ONE).unwrap(),
         vec![b"subtask-0".to_vec()]
     );
 }

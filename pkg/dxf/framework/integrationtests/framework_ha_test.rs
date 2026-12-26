@@ -86,7 +86,7 @@ fn submit_task_and_check_success_for_ha(task_id: i64, test_context: &TestContext
     assert_eq!(extension.next_step(STEP_INIT), STEP_ONE);
 
     for (step, expected_count) in [(STEP_ONE, 10), (STEP_TWO, 5)] {
-        let batch = extension.next_subtasks_batch(&task, step).unwrap();
+        let batch = extension.next_subtasks_batch(&task, 1, step).unwrap();
         assert_eq!(batch.len(), expected_count);
         for (index, _) in batch.into_iter().enumerate() {
             test_context.CollectSubtask(&Subtask {
@@ -142,7 +142,7 @@ fn test_ha_random_shutdown_in_different_step() {
     let extension = GetMockHATestSchedulerExt();
     assert_eq!(
         extension
-            .next_subtasks_batch(&Task::default(), STEP_ONE)
+            .next_subtasks_batch(&Task::default(), 1, STEP_ONE)
             .unwrap()
             .len(),
         10
@@ -154,7 +154,7 @@ fn test_ha_random_shutdown_in_different_step() {
     context.WaitAsyncOperations().unwrap();
     assert_eq!(
         extension
-            .next_subtasks_batch(&Task::default(), STEP_TWO)
+            .next_subtasks_batch(&Task::default(), 1, STEP_TWO)
             .unwrap()
             .len(),
         5

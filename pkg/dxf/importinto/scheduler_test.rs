@@ -916,7 +916,7 @@ fn registered_import_scheduler_reuses_encode_runtime_services() {
         .on_next_subtasks_batch(
             &Handle,
             &mut task,
-            &["node-1".into()],
+            1,
             astersql_dxf_framework_proto::ImportStepImport,
         )
         .unwrap();
@@ -1187,7 +1187,7 @@ fn import_extension_dispatches_done_and_prepared_local_import_batches() {
         &extension,
         &Handle,
         &mut task,
-        &[],
+        0,
         framework::STEP_DONE,
     )
     .unwrap();
@@ -1196,7 +1196,7 @@ fn import_extension_dispatches_done_and_prepared_local_import_batches() {
         &extension,
         &Handle,
         &mut task,
-        &["node-1".into()],
+        1,
         astersql_dxf_framework_proto::ImportStepImport,
     )
     .unwrap();

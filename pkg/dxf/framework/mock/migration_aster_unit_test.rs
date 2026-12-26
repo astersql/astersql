@@ -24,7 +24,15 @@ fn cleanup_mock_preserves_go_mutable_task_pointer_semantics() {
         Ok(())
     }));
 
-    let mut task = proto::Task {
+    let mut task = example_task();
+    cleanup.Clean((), &mut task).unwrap();
+
+    assert_eq!(task.Meta, b"redacted");
+    assert_eq!(cleanup.Clean.call_count(), 1);
+}
+
+fn example_task() -> proto::Task {
+    proto::Task {
         TaskBase: proto::TaskBase {
             ID: 0,
             Key: String::new(),
@@ -48,11 +56,7 @@ fn cleanup_mock_preserves_go_mutable_task_pointer_semantics() {
             PrevState: proto::TaskStatePending,
             Modifications: Vec::new(),
         },
-    };
-    cleanup.Clean((), &mut task).unwrap();
-
-    assert_eq!(task.Meta, b"redacted");
-    assert_eq!(cleanup.Clean.call_count(), 1);
+    }
 }
 
 #[test]
@@ -113,6 +117,18 @@ fn scheduler_mock_dispatches_lifecycle_handlers() {
     scheduler.Init.set(Box::new(|| Ok(())));
     scheduler.ScheduleTask.set(Box::new(|| {}));
 
+    scheduler
+        .OnNextSubtasksBatch
+        .set(Box::new(|_, _, _, count, step| {
+            assert_eq!((count, step), (2, proto::StepOne));
+            Ok(vec![b"meta".to_vec()])
+        }));
+    assert_eq!(
+        scheduler
+            .OnNextSubtasksBatch((), (), &example_task(), 2, proto::StepOne)
+            .unwrap(),
+        vec![b"meta".to_vec()]
+    );
     scheduler.Init().unwrap();
     scheduler.ScheduleTask();
 

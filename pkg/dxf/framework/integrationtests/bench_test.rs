@@ -167,7 +167,7 @@ impl BenchScheduler {
         }
     }
 
-    fn next_subtasks_batch(&self, task_key: &str) -> Vec<Vec<u8>> {
+    fn next_subtasks_batch(&self, task_key: &str, _node_count: usize) -> Vec<Vec<u8>> {
         vec![task_key.as_bytes().to_vec()]
     }
 
@@ -520,7 +520,7 @@ fn benchmark_scheduler_keeps_go_steps_and_task_key_meta() {
     assert_eq!(scheduler.next_step(proto::StepTwo), proto::StepDone);
     assert_eq!(scheduler.next_step(proto::StepThree), 0);
     assert_eq!(
-        scheduler.next_subtasks_batch("task-007"),
+        scheduler.next_subtasks_batch("task-007", 1),
         vec![b"task-007".to_vec()]
     );
     assert!(scheduler.eligible_instances().is_empty());

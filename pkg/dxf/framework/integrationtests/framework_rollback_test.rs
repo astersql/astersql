@@ -143,7 +143,7 @@ fn rollback_scheduler_keeps_business_step_before_revert() {
     assert_eq!(extension.next_step(STEP_INIT), STEP_ONE);
     assert_eq!(
         extension
-            .next_subtasks_batch(&Task::default(), STEP_ONE)
+            .next_subtasks_batch(&Task::default(), 1, STEP_ONE)
             .unwrap()
             .len(),
         3

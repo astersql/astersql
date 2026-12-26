@@ -48,10 +48,10 @@ fn plan_error_scheduler_preserves_retry_and_permanent_error_branches() {
     let retryable = GetPlanErrSchedulerExt(Arc::new(TestContext::default()));
     let mut task = Task::default();
     task.base.step = STEP_INIT;
-    assert!(retryable.next_subtasks_batch(&task, STEP_ONE).is_err());
+    assert!(retryable.next_subtasks_batch(&task, 1, STEP_ONE).is_err());
     assert_eq!(
         retryable
-            .next_subtasks_batch(&task, STEP_ONE)
+            .next_subtasks_batch(&task, 1, STEP_ONE)
             .unwrap()
             .len(),
         3
@@ -59,7 +59,7 @@ fn plan_error_scheduler_preserves_retry_and_permanent_error_branches() {
     task.base.step = STEP_ONE;
     assert_eq!(
         retryable
-            .next_subtasks_batch(&task, STEP_TWO)
+            .next_subtasks_batch(&task, 1, STEP_TWO)
             .unwrap()
             .len(),
         1
@@ -75,7 +75,7 @@ fn plan_error_scheduler_preserves_retry_and_permanent_error_branches() {
     );
     assert!(
         permanent
-            .next_subtasks_batch(&Task::default(), STEP_ONE)
+            .next_subtasks_batch(&Task::default(), 1, STEP_ONE)
             .is_err()
     );
 
@@ -84,7 +84,7 @@ fn plan_error_scheduler_preserves_retry_and_permanent_error_branches() {
     step_one_task.base.step = STEP_INIT;
     assert_eq!(
         step_two
-            .next_subtasks_batch(&step_one_task, STEP_ONE)
+            .next_subtasks_batch(&step_one_task, 1, STEP_ONE)
             .unwrap()
             .len(),
         10
@@ -92,7 +92,7 @@ fn plan_error_scheduler_preserves_retry_and_permanent_error_branches() {
     step_one_task.base.step = STEP_ONE;
     assert!(
         step_two
-            .next_subtasks_batch(&step_one_task, STEP_TWO)
+            .next_subtasks_batch(&step_one_task, 1, STEP_TWO)
             .is_err()
     );
 }

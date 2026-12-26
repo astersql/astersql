@@ -323,7 +323,7 @@ fn scheduler_local_sort_runs_go_import_validate_done_and_revert_phases() {
         &manager,
         &handle,
         &mut task,
-        &[":4000".into()],
+        1,
         import,
         &services,
     )
@@ -343,7 +343,7 @@ fn scheduler_local_sort_runs_go_import_validate_done_and_revert_phases() {
         &manager,
         &handle,
         &mut task,
-        &[":4000".into()],
+        1,
         validating,
         &services,
     )
@@ -358,7 +358,7 @@ fn scheduler_local_sort_runs_go_import_validate_done_and_revert_phases() {
             &manager,
             &handle,
             &mut task,
-            &[":4000".into()],
+            1,
             proto::StepDone,
             &services
         )
@@ -443,7 +443,7 @@ fn scheduler_local_sort_runs_go_import_validate_done_and_revert_phases() {
         &manager,
         &handle,
         &mut task,
-        &[":4000".into()],
+        1,
         encode,
         &services,
     )
@@ -838,7 +838,7 @@ fn cancelled_jobs_stop_both_admission_hooks_before_any_side_effects() {
                 &manager,
                 &Handle,
                 &mut task,
-                &[":4000".into()],
+                1,
                 astersql_dxf_framework_proto::ImportStepEncodeAndSort,
                 &services
             )

@@ -619,8 +619,63 @@ impl TaskManager {
             for batch in self.splitSubtasks(subtasks[existingTaskCnt..].to_vec()) {
                 self.insertSubtasks(ctx.clone(), se.clone(), batch)?;
             }
-            self.updateTaskStateStep(ctx.clone(), se, task.clone(), nextState, nextStep.clone())
-        })
+            Ok(())
+        })?;
+
+        // 每批重新锁定任务并读取最新分配，避免旧调度器覆盖已切步的结果。
+        let max_size = ((kv::TxnTotalSizeLimit::Load() as f64 * 0.8) as usize)
+            .min(maxSubtaskBatchSize.load(Ordering::SeqCst))
+            .max(1);
+        loop {
+            let mut done = false;
+            self.WithNewTxn(ctx, |se| {
+                let locked = sqlexec::ExecSQL(
+                    ctx, se.GetSQLExecutor(),
+                    "select 1 from mysql.tidb_global_task where id = %? and state = %? and step = %? for update",
+                    vec![task.ID.into(), task.State.into(), task.Step.into()],
+                )?;
+                if locked.is_empty() {
+                    done = true;
+                    return Ok(());
+                }
+                let rows = sqlexec::ExecSQL(
+                    ctx, se.GetSQLExecutor(),
+                    "select ordinal, exec_id from mysql.tidb_background_subtask where task_key = %? and step = %? and state = %? for update",
+                    vec![TaskIDToKey(task.ID).into(), nextStep.into(), proto::SubtaskStatePending.into()],
+                )?;
+                let mut size = 0;
+                let mut updated = false;
+                for row in rows {
+                    let ordinal = row.GetInt64(0);
+                    if ordinal < 1 || ordinal > subtasks.len() as i64 {
+                        continue;
+                    }
+                    let st = &subtasks[ordinal as usize - 1];
+                    if i64::from(st.Ordinal) != ordinal || row.GetString(1) == st.ExecID {
+                        continue;
+                    }
+                    // 单条超出预算时仍允许独立提交，确保恢复持续推进。
+                    if updated && size + st.Meta.len() > max_size {
+                        return Ok(());
+                    }
+                    sqlexec::ExecSQL(
+                        ctx, se.GetSQLExecutor(),
+                        "update mysql.tidb_background_subtask set exec_id = %? where task_key = %? and step = %? and ordinal = %? and state = %?",
+                        vec![st.ExecID.clone().into(), TaskIDToKey(task.ID).into(), nextStep.into(), st.Ordinal.into(), proto::SubtaskStatePending.into()],
+                    )?;
+                    updated = true;
+                    size += st.Meta.len();
+                }
+                if !updated || size + task.Meta.len() <= max_size {
+                    self.updateTaskStateStep(ctx, se, task.clone(), nextState, nextStep)?;
+                    done = true;
+                }
+                Ok(())
+            })?;
+            if done {
+                return Ok(());
+            }
+        }
     }
 
     /// 按 meta 大小将 subtask 切成多批，避免单事务过大。

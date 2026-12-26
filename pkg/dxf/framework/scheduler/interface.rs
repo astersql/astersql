@@ -442,12 +442,12 @@ pub trait Extension: Send + Sync {
     fn on_tick_with_context(&self, _context: &Context, task: &Task) {
         self.on_tick(task);
     }
-    /// 生成下一步的一批子任务 meta。
+    /// 按受 MaxNodeCount 限制的节点数规划，实际执行节点由框架在规划后选取。
     fn on_next_subtasks_batch(
         &self,
         handle: &dyn TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_count: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>>;
     fn on_next_subtasks_batch_with_context(
@@ -455,10 +455,10 @@ pub trait Extension: Send + Sync {
         _context: &Context,
         handle: &dyn TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_count: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>> {
-        self.on_next_subtasks_batch(handle, task, exec_ids, next_step)
+        self.on_next_subtasks_batch(handle, task, node_count, next_step)
     }
     /// 任务完成时的清理回调。
     fn on_done(&self, handle: &dyn TaskHandle, task: &mut Task) -> Result<()>;

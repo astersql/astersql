@@ -67,7 +67,7 @@ mockall::mock! {
             context: Context,
             handle: &H,
             task: &Task,
-            exec_ids: Vec<String>,
+            node_count: usize,
             next_step: Step,
         ) -> Result<Vec<Vec<u8>>>;
 

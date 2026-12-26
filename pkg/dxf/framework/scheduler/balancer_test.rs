@@ -306,3 +306,127 @@ fn test_balance_matches_go_table_driven_edge_cases() {
         );
     }
 }
+
+#[test]
+fn test_balance_avoid_preempting_running_subtasks() {
+    // Each task lists required slots, node cap, and the initial/expected host of each subtask.
+    type Placement = (i32, i32, Vec<(SubtaskState, &'static str, &'static str)>);
+    fn run(capacity: i32, count: usize, used: &[i32], tasks: &[Placement], expected: &[i32]) {
+        let manager = Arc::new(TestTaskManager::default());
+        let nodes = Arc::new(NodeManager::new());
+        nodes.set_nodes(
+            (1..=count)
+                .map(|i| ManagedNode {
+                    id: format!("n{i}"),
+                    role: String::new(),
+                    cpu_count: capacity,
+                })
+                .collect(),
+        );
+        let slots = Arc::new(SlotManager::new());
+        slots.update_capacity(capacity);
+        let snapshot = |values: &[i32]| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (format!("n{}", i + 1), *v))
+                .collect::<HashMap<_, _>>()
+        };
+        *manager.used_slots.lock().unwrap() = snapshot(used);
+        let mut schedulers = Vec::new();
+        for (i, (required, cap, rows)) in tasks.iter().enumerate() {
+            let id = i as i64 + 1;
+            let mut current = task(id, TASK_STATE_RUNNING);
+            current.base.step = 1;
+            current.base.required_slots = *required;
+            current.base.max_node_count = *cap;
+            manager.active_subtasks.lock().unwrap().insert(
+                id,
+                rows.iter()
+                    .enumerate()
+                    .map(|(j, (state, from, _))| subtask(id * 10 + j as i64, from, *state, id))
+                    .collect(),
+            );
+            schedulers.push(scheduler_for(
+                current,
+                manager.clone(),
+                nodes.clone(),
+                slots.clone(),
+            ));
+        }
+        let mut balancer = Balancer::new(Param {
+            task_manager: manager.clone(),
+            node_manager: nodes,
+            slot_manager: slots,
+            server_id: "test".into(),
+            allocated_slots: true,
+            node_resource: None,
+        });
+        balancer.balance(&schedulers).unwrap();
+        assert_eq!(
+            manager
+                .slot_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(balancer.actual_used_slots, Some(snapshot(expected)));
+        let active = manager.active_subtasks.lock().unwrap();
+        for (i, (_, _, rows)) in tasks.iter().enumerate() {
+            let actual = &active[&(i as i64 + 1)];
+            for (j, (_, _, target)) in rows.iter().enumerate() {
+                assert_eq!(actual[j].exec_id, *target);
+            }
+        }
+    }
+    let running = SUBTASK_STATE_RUNNING;
+    let pending = SUBTASK_STATE_PENDING;
+    let keep = |node: &'static str| (3, 1, vec![(running, node, node)]);
+    run(3, 2, &[], &[keep("n1")], &[]);
+    let move_to = |node: &'static str| (3, 1, vec![(pending, "n1", node)]);
+    run(
+        3,
+        5,
+        &[6, 3, 3],
+        &[keep("n1"), move_to("n4"), keep("n2"), keep("n3")],
+        &[3, 3, 3, 3],
+    );
+    run(
+        3,
+        2,
+        &[6],
+        &[move_to("n1"), (3, 1, vec![(running, "n1", "n2")])],
+        &[3, 3],
+    );
+    run(
+        3,
+        2,
+        &[6, 3],
+        &[keep("n1"), move_to("n2"), keep("n2")],
+        &[3, 6],
+    );
+    run(
+        8,
+        4,
+        &[16, 4],
+        &[
+            (8, 1, vec![(running, "n1", "n1")]),
+            (4, 1, vec![(pending, "n1", "n2")]),
+            (4, 1, vec![(pending, "n1", "n3")]),
+            (4, 1, vec![(running, "n2", "n2")]),
+        ],
+        &[8, 8, 4],
+    );
+    run(3, 2, &[], &[keep("n1"), move_to("n2")], &[0, 3]);
+    for (cap, count) in [(0, 3), (2, 4)] {
+        run(
+            3,
+            count,
+            &[3, 3],
+            &[
+                (3, cap, vec![(running, "n1", "n1"), (pending, "n1", "n3")]),
+                keep("n2"),
+            ],
+            &[3, 3, 3],
+        );
+    }
+}

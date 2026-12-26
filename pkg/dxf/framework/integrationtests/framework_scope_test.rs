@@ -116,7 +116,7 @@ fn scope_scheduler_keeps_go_two_step_shape() {
     assert_eq!(extension.next_step(STEP_INIT), STEP_ONE);
     assert_eq!(
         extension
-            .next_subtasks_batch(&Task::default(), STEP_ONE)
+            .next_subtasks_batch(&Task::default(), 1, STEP_ONE)
             .unwrap()
             .len(),
         3
@@ -124,7 +124,7 @@ fn scope_scheduler_keeps_go_two_step_shape() {
     assert_eq!(extension.next_step(STEP_ONE), STEP_TWO);
     assert_eq!(
         extension
-            .next_subtasks_batch(&Task::default(), STEP_TWO)
+            .next_subtasks_batch(&Task::default(), 1, STEP_TWO)
             .unwrap()
             .len(),
         1

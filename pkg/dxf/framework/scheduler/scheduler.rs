@@ -26,7 +26,7 @@
 use crate::interface::*;
 use crate::nodes::filter_by_scope;
 use astersql_dxf_framework_dxfmetric::InitDistTaskMetrics;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -38,8 +38,6 @@ pub(crate) static FINISHED_TASK_METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
 pub const TASK_CANCEL_MESSAGE: &str = astersql_dxf_framework_storage::TaskCancelMessage;
 /// 持久化子任务时的 SQL 重试次数上限。
 pub const RETRY_SQL_TIMES: usize = 30;
-/// 默认事务总大小上限；子任务元数据总和接近该值的 80% 时改走批量写入。
-const DEFAULT_TXN_TOTAL_SIZE_LIMIT: usize = 1024 * 1024 * 1024;
 
 /// 基础调度器：一次 tick 完成一次可持久化的状态机迁移。
 ///
@@ -298,9 +296,11 @@ impl BaseScheduler {
         if eligible.is_empty() {
             eligible = filter_by_scope(&managed, &task.base.target_scope);
         }
-        if task.base.max_node_count > 0 && eligible.len() > task.base.max_node_count as usize {
-            eligible.truncate(task.base.max_node_count as usize);
-        }
+        let node_count = if task.base.max_node_count > 0 {
+            eligible.len().min(task.base.max_node_count as usize)
+        } else {
+            eligible.len()
+        };
         if eligible.is_empty() {
             return Err(SchedulerError::new(
                 "no available TiDB node to dispatch subtasks",
@@ -310,7 +310,7 @@ impl BaseScheduler {
             &self.context,
             self,
             &mut task,
-            &eligible,
+            node_count,
             next_step,
         ) {
             Ok(metas) => metas,
@@ -331,13 +331,37 @@ impl BaseScheduler {
         metas: Vec<Vec<u8>>,
         eligible: Vec<String>,
     ) -> Result<()> {
+        let limit = astersql_dxf_framework_storage::kv::TxnTotalSizeLimit::Load();
+        let use_batch =
+            metas.iter().map(Vec::len).sum::<usize>() >= ((limit as f64 * 0.8) as usize).max(1);
         self.param
             .slot_manager
             .update(&self.param.node_manager, self.param.task_manager.as_ref())?;
-        let eligible = self
+        let mut adjusted = self
             .param
             .slot_manager
-            .adjust_eligible_nodes(eligible, task.base.required_slots);
+            .adjust_eligible_nodes(eligible.clone(), task.base.required_slots);
+        if use_batch {
+            // 已插入的 pending 行也占用槽位。恢复时先保留仍合格的原节点。
+            let existing: HashSet<_> = self
+                .param
+                .task_manager
+                .active_subtasks(task.base.id)?
+                .into_iter()
+                .filter(|st| st.step == step)
+                .map(|st| st.exec_id)
+                .collect();
+            if !existing.is_empty() {
+                adjusted = eligible
+                    .into_iter()
+                    .filter(|id| existing.contains(id))
+                    .chain(adjusted.into_iter().filter(|id| !existing.contains(id)))
+                    .collect();
+            }
+        }
+        if task.base.max_node_count > 0 {
+            adjusted.truncate(task.base.max_node_count as usize);
+        }
         let subtasks = metas
             .into_iter()
             .enumerate()
@@ -347,7 +371,7 @@ impl BaseScheduler {
                     task_id: task.base.id,
                     step,
                     state: SUBTASK_STATE_PENDING,
-                    exec_id: eligible[index % eligible.len()].clone(),
+                    exec_id: adjusted[index % adjusted.len()].clone(),
                     concurrency: task.base.required_slots,
                     ordinal: index as i32 + 1,
                 },
@@ -355,12 +379,6 @@ impl BaseScheduler {
                 error: None,
             })
             .collect::<Vec<_>>();
-        let total_size = subtasks
-            .iter()
-            .map(|subtask| subtask.meta.len())
-            .sum::<usize>();
-        // 元数据过大时走批量接口，避免单事务超限。
-        let use_batch = total_size >= (DEFAULT_TXN_TOTAL_SIZE_LIMIT as f64 * 0.8) as usize;
         let mut last_error = None;
         for _ in 0..RETRY_SQL_TIMES {
             let result = if use_batch {

@@ -261,7 +261,7 @@ fn test_example_application() {
         table.set_step(task_id, next_step);
 
         let metas = scheduler
-            .OnNextSubtasksBatch(&Context::Background(), &task, &[], next_step)
+            .OnNextSubtasksBatch(&Context::Background(), &task, 0, next_step)
             .expect("OnNextSubtasksBatch should build subtaskMeta for every subtask");
         assert_eq!(3, metas.len());
         for bytes in &metas {
@@ -338,7 +338,7 @@ fn scheduler_unknown_step_error_matches_go() {
     };
     let mut scheduler = newScheduler(Context::Background(), task.clone());
     scheduler.subtaskCount = 1;
-    let _ = scheduler.OnNextSubtasksBatch(&Context::Background(), &task, &[], 99);
+    let _ = scheduler.OnNextSubtasksBatch(&Context::Background(), &task, 0, 99);
 }
 
 #[test]
@@ -353,5 +353,5 @@ fn scheduler_negative_subtask_count_matches_go_make() {
     };
     let mut scheduler = newScheduler(Context::Background(), task.clone());
     scheduler.subtaskCount = -1;
-    let _ = scheduler.OnNextSubtasksBatch(&Context::Background(), &task, &[], StepOne);
+    let _ = scheduler.OnNextSubtasksBatch(&Context::Background(), &task, 0, StepOne);
 }

@@ -49,7 +49,7 @@ impl schedulerImpl {
         &self,
         _: &Context,
         task: &Task,
-        _: &[String],
+        _node_count: usize,
         next_step: i64,
     ) -> Result<Vec<Vec<u8>>> {
         match next_step {

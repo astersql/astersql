@@ -71,13 +71,7 @@ pub struct MockScheduler<H> {
     pub OnDone: Handler<dyn FnMut(storage::Context, H, &proto::Task) -> MockResult<()> + Send>,
     /// 为下一 Step 批量生成子任务 meta。
     pub OnNextSubtasksBatch: Handler<
-        dyn FnMut(
-                storage::Context,
-                H,
-                &proto::Task,
-                Vec<String>,
-                proto::Step,
-            ) -> MockResult<Vec<Vec<u8>>>
+        dyn FnMut(storage::Context, H, &proto::Task, usize, proto::Step) -> MockResult<Vec<Vec<u8>>>
             + Send,
     >,
     /// 进入下一步前的准备阶段。
@@ -144,7 +138,7 @@ impl<H> MockScheduler<H> {
             context: storage::Context,
             handle: H,
             task: &proto::Task,
-            exec_ids: Vec<String>,
+            node_count: usize,
             next_step: proto::Step,
         ) -> MockResult<Vec<Vec<u8>>>
     );

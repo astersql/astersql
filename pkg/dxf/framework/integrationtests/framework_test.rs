@@ -73,14 +73,14 @@ fn common_framework_scheduler_keeps_two_step_task_shape() {
     assert_eq!(extension.next_step(STEP_INIT), STEP_ONE);
     assert_eq!(
         extension
-            .next_subtasks_batch(&task, STEP_ONE)
+            .next_subtasks_batch(&task, 1, STEP_ONE)
             .unwrap()
             .len(),
         3
     );
     assert_eq!(
         extension
-            .next_subtasks_batch(&task, STEP_TWO)
+            .next_subtasks_batch(&task, 1, STEP_TWO)
             .unwrap()
             .len(),
         1
@@ -722,7 +722,7 @@ pub fn test_max_runtime_slots() {
             task.MaxNodeCount = PREPARE_NODE_CAP;
             Ok(())
         }).Times(1);
-        scheduler_ext.EXPECT().OnNextSubtasksBatch(gomock::Any(), gomock::Any(), gomock::Any(), gomock::Any(), gomock::Any()).DoAndReturn(|_ctx, _handle, task: &proto::Task, _nodes, next_step| {
+        scheduler_ext.EXPECT().OnNextSubtasksBatch(gomock::Any(), gomock::Any(), gomock::Any(), gomock::Any(), gomock::Any()).DoAndReturn(|_ctx, _handle, task: &proto::Task, _node_count: usize, next_step| {
             require::Equal(t, proto::StepOne, next_step);
             require::Equal(t, proto::StepPrepared, task.Step);
             require::Equal(t, PREPARE_META.as_bytes(), task.Meta);
@@ -770,7 +770,7 @@ pub fn test_max_runtime_slots() {
         scheduler_ext.EXPECT().IsRetryableErr(gomock::Any()).Return(false).AnyTimes();
         scheduler_ext.EXPECT().GetNextStep(gomock::Any()).DoAndReturn(|task: &proto::TaskBase| step_transition[task.Step]).AnyTimes();
         scheduler_ext.EXPECT().OnPrepare(gomock::Any(), gomock::Any(), gomock::Any()).Times(0);
-        scheduler_ext.EXPECT().OnNextSubtasksBatch(gomock::Any(), gomock::Any(), gomock::Any(), gomock::Any(), gomock::Any()).DoAndReturn(|_ctx, _handle, task: &proto::Task, _nodes, next_step| {
+        scheduler_ext.EXPECT().OnNextSubtasksBatch(gomock::Any(), gomock::Any(), gomock::Any(), gomock::Any(), gomock::Any()).DoAndReturn(|_ctx, _handle, task: &proto::Task, _node_count: usize, next_step| {
             require::Equal(t, proto::StepOne, next_step);
             require::Equal(t, proto::StepInit, task.Step);
             require::Equal(t, INITIAL_TASK_META.as_bytes(), task.Meta);

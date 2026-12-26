@@ -520,3 +520,119 @@ fn terminal_transitions_update_metric() {
         1.0
     );
 }
+
+fn assert_step_placement(
+    nodes: &[&str],
+    used: &[i32],
+    cap: i32,
+    existing: &[&str],
+    expected: &[&str],
+) {
+    let manager = Arc::new(TestTaskManager::default());
+    let extension = Arc::new(TestExtension::default());
+    let mut pending = task(1, TASK_STATE_PENDING);
+    pending.base.required_slots = 3;
+    pending.base.max_node_count = cap;
+    manager.insert_task(pending.clone());
+    extension.next_step.store(1, Ordering::Release);
+    *extension.metas.lock().unwrap() = vec![vec![1]; expected.len()];
+    *manager.used_slots.lock().unwrap() = nodes
+        .iter()
+        .zip(used)
+        .map(|(id, slots)| (id.to_string(), *slots))
+        .collect();
+    let active = existing
+        .iter()
+        .enumerate()
+        .map(|(i, id)| SubtaskBase {
+            id: i as i64 + 1,
+            task_id: 1,
+            step: 1,
+            state: SUBTASK_STATE_PENDING,
+            exec_id: id.to_string(),
+            concurrency: 3,
+            ordinal: i as i32 + 1,
+        })
+        .collect();
+    manager.active_subtasks.lock().unwrap().insert(1, active);
+    let node_manager = Arc::new(NodeManager::new());
+    node_manager.set_nodes(
+        nodes
+            .iter()
+            .map(|id| ManagedNode {
+                id: id.to_string(),
+                role: String::new(),
+                cpu_count: 3,
+            })
+            .collect(),
+    );
+    let slot_manager = Arc::new(SlotManager::new());
+    slot_manager.update_capacity(3);
+    let scheduler = BaseScheduler::new(
+        pending,
+        Param {
+            task_manager: manager.clone(),
+            node_manager,
+            slot_manager,
+            server_id: "test".into(),
+            allocated_slots: true,
+            node_resource: None,
+        },
+        extension.clone(),
+    );
+    assert!(!scheduler.schedule_once().unwrap());
+    assert_eq!(
+        extension.planned_nodes.load(Ordering::Acquire),
+        nodes.len().min(cap as usize)
+    );
+    if !existing.is_empty() {
+        assert_eq!(manager.batch_switches.load(Ordering::Relaxed), 1);
+    }
+    let rows = manager.persisted_subtasks.lock().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|st| st.base.exec_id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(scheduler.task().base.step, 1);
+}
+
+#[test]
+fn test_scheduler_schedule_subtasks_to_nodes_with_enough_slots() {
+    let nodes = ["n1", "n2", "n3"];
+    assert_step_placement(&nodes, &[3, 1, 0], 1, &[], &["n3", "n3"]);
+    assert_step_placement(&nodes, &[3, 0, 0], 1, &[], &["n2", "n2"]);
+    assert_step_placement(
+        &["n1", "n2", "n3", "n4"],
+        &[3, 0, 3, 0],
+        2,
+        &[],
+        &["n2", "n4"],
+    );
+    assert_step_placement(&nodes, &[3, 3, 3], 1, &[], &["n1", "n1"]);
+}
+
+#[test]
+fn test_scheduler_batch_recovery_keeps_max_node_count() {
+    use astersql_dxf_framework_storage::kv::TxnTotalSizeLimit;
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TxnTotalSizeLimit::Store(self.0);
+        }
+    }
+    let _restore = Restore(TxnTotalSizeLimit::Load());
+    TxnTotalSizeLimit::Store(1);
+    let nodes = ["n1", "n2", "n3"];
+    assert_step_placement(&nodes[..2], &[3, 0], 1, &["n1", "n1"], &["n1"; 4]);
+    assert_step_placement(&nodes, &[3, 3, 0], 2, &["n1"], &["n1", "n3", "n1", "n3"]);
+    assert_step_placement(
+        &nodes,
+        &[3, 3, 0],
+        2,
+        &["n1", "n2"],
+        &["n1", "n2", "n1", "n2"],
+    );
+    assert_step_placement(&nodes[1..], &[0, 0], 1, &["n1"], &["n2"; 3]);
+}

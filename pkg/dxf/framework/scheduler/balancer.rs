@@ -30,6 +30,8 @@ pub struct Balancer {
     pub param: Param,
     /// 本轮 balance 中各节点累计占用的槽位数。
     current_used_slots: HashMap<String, i32>,
+    /// 本轮首次需要时加载所有任务的占用，迁移成功后同步修正。
+    pub(crate) actual_used_slots: Option<HashMap<String, i32>>,
 }
 
 impl Balancer {
@@ -38,6 +40,7 @@ impl Balancer {
         Self {
             param,
             current_used_slots: HashMap::new(),
+            actual_used_slots: None,
         }
     }
 
@@ -46,6 +49,7 @@ impl Balancer {
     /// 按 scheduler 排名依次均衡；节点用法在任务间传递。
     pub fn balance(&mut self, schedulers: &[Arc<dyn Scheduler>]) -> Result<()> {
         // 重置本轮账本：所有托管节点 used=0。
+        self.actual_used_slots = None;
         let managed_nodes = self.param.node_manager.get_nodes();
         self.current_used_slots = managed_nodes
             .iter()
@@ -81,21 +85,36 @@ impl Balancer {
             return Ok(());
         }
         // 槽位足够且不超过 MaxNodeCount；无可跑节点则跳过记账。
-        let enough = filter_nodes_with_enough_slots(
+        let mut enough = filter_nodes_with_enough_slots(
             &self.current_used_slots,
             self.param.slot_manager.capacity(),
             &eligible_nodes,
             task.base.required_slots,
         );
-        let adjusted = filter_nodes_by_max_node_count(enough, &subtasks, task.base.max_node_count);
-        if adjusted.is_empty() {
+        if enough.is_empty() {
             // No node can run this task. Go deliberately does not account its
             // used slots so lower-ranked tasks still get a chance this tick.
             return Ok(());
         }
-        // 仅改写 pending 的 ExecID，写回存储后再累计 used。
+        let actual = match &mut self.actual_used_slots {
+            Some(slots) => slots,
+            slot @ None => slot.insert(self.param.task_manager.used_slots_on_nodes()?),
+        };
+        let old_nodes = task_nodes(&subtasks);
+        let required = task.base.required_slots;
+        let capacity = self.param.slot_manager.capacity();
+        // 两次稳定排序。需要截断时子任务数优先，同数或无上限时优先免抢占节点。
+        enough.sort_by_key(|node| {
+            let extra = if old_nodes.contains(node) {
+                0
+            } else {
+                required
+            };
+            actual.get(node).copied().unwrap_or_default() + extra > capacity
+        });
+        let adjusted = filter_nodes_by_max_node_count(enough, &subtasks, task.base.max_node_count);
         let changed = rebalance_pending_subtasks(&adjusted, &subtasks);
-        if !changed.is_empty() {
+        let assigned = if !changed.is_empty() {
             let changed_ids: HashMap<i64, String> = changed
                 .iter()
                 .map(|subtask| (subtask.id, subtask.exec_id.clone()))
@@ -106,21 +125,28 @@ impl Balancer {
                 }
             }
             self.param.task_manager.update_subtask_exec_ids(&changed)?;
+            // 快照可能遗漏新任务，每个旧节点只扣一次并截断到零。
+            for node in old_nodes {
+                let used = actual.entry(node).or_default();
+                *used = (*used - required).max(0);
+            }
+            let new_nodes = task_nodes(&subtasks);
+            for node in &new_nodes {
+                *actual.entry(node.clone()).or_default() += required;
+            }
+            new_nodes
+        } else {
+            old_nodes
+        };
+        for node in assigned {
+            *self.current_used_slots.entry(node).or_default() += required;
         }
-        self.update_used_nodes(&task.base, &subtasks);
         Ok(())
     }
+}
 
-    /// 每个出现过的 exec_id 累加 RequiredSlots。
-    fn update_used_nodes(&mut self, task: &TaskBase, subtasks: &[SubtaskBase]) {
-        let nodes: HashSet<_> = subtasks
-            .iter()
-            .map(|subtask| subtask.exec_id.clone())
-            .collect();
-        for node in nodes {
-            *self.current_used_slots.entry(node).or_default() += task.required_slots;
-        }
-    }
+fn task_nodes(subtasks: &[SubtaskBase]) -> HashSet<String> {
+    subtasks.iter().map(|st| st.exec_id.clone()).collect()
 }
 
 /// 按已有 subtask 分布优先保留忙碌节点，再截断到 max_node_count。

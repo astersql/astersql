@@ -23,9 +23,11 @@ pub(super) struct TestTaskManager {
     /// 按任务和步骤预置的子任务统计及错误。
     pub state_counts: Mutex<HashMap<(i64, Step), HashMap<SubtaskState, i64>>>,
     pub task_errors: Mutex<HashMap<i64, Vec<SchedulerError>>>,
+    pub slot_reads: AtomicUsize,
     pub used_slots: Mutex<HashMap<String, i32>>,
     /// 记录调度器请求的写操作，便于测试同时核对调用参数和最终内存状态。
     pub updated_subtasks: Mutex<Vec<SubtaskBase>>,
+    pub batch_switches: AtomicUsize,
     pub persisted_subtasks: Mutex<Vec<Subtask>>,
     pub deleted_nodes: Mutex<Vec<String>>,
     pub transferred_tasks: Mutex<Vec<Task>>,
@@ -325,6 +327,7 @@ impl TaskManager for TestTaskManager {
         next_step: Step,
         subtasks: &[Subtask],
     ) -> Result<()> {
+        self.batch_switches.fetch_add(1, Ordering::Relaxed);
         self.switch_task_step(task, next_state, next_step, subtasks)
     }
 
@@ -341,6 +344,7 @@ impl TaskManager for TestTaskManager {
     }
 
     fn used_slots_on_nodes(&self) -> Result<HashMap<String, i32>> {
+        self.slot_reads.fetch_add(1, Ordering::Relaxed);
         Ok(self
             .used_slots
             .lock()
@@ -451,6 +455,7 @@ pub(super) struct TestExtension {
     /// 正常路径下的步骤、候选执行节点和子任务元数据。
     pub next_step: AtomicI64,
     pub eligible: Mutex<Vec<String>>,
+    pub planned_nodes: AtomicUsize,
     pub metas: Mutex<Vec<Vec<u8>>>,
     /// 对应回调的单次错误注入；回调读取后即清空。
     pub prepare_error: Mutex<Option<SchedulerError>>,
@@ -472,9 +477,10 @@ impl Extension for TestExtension {
         &self,
         _handle: &dyn TaskHandle,
         _task: &mut Task,
-        _exec_ids: &[String],
+        node_count: usize,
         _next_step: Step,
     ) -> Result<Vec<Vec<u8>>> {
+        self.planned_nodes.store(node_count, Ordering::Release);
         // `take` 让错误只影响下一次规划，后续调用自动回到正常脚本结果。
         if let Some(error) = self
             .plan_error

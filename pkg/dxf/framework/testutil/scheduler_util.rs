@@ -106,6 +106,7 @@ impl SchedulerExtension {
     pub fn next_subtasks_batch(
         &self,
         task: &Task,
+        _node_count: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, DxfError> {
         // 特殊模式：INIT 首次返回可重试错，之后生成固定子任务；ONE 生成 task4。

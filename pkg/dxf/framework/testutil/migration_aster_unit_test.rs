@@ -210,7 +210,7 @@ fn scheduler_scripts_match_go_transitions_and_errors() {
         ..Default::default()
     };
     assert_eq!(
-        scheduler.next_subtasks_batch(&task, STEP_ONE).unwrap(),
+        scheduler.next_subtasks_batch(&task, 1, STEP_ONE).unwrap(),
         vec![
             b"subtask-0".to_vec(),
             b"subtask-1".to_vec(),
@@ -218,7 +218,7 @@ fn scheduler_scripts_match_go_transitions_and_errors() {
         ]
     );
     assert_eq!(
-        scheduler.next_subtasks_batch(&task, STEP_TWO).unwrap(),
+        scheduler.next_subtasks_batch(&task, 1, STEP_TWO).unwrap(),
         vec![b"subtask-0".to_vec()]
     );
     assert_eq!(
@@ -238,9 +238,9 @@ fn scheduler_scripts_match_go_transitions_and_errors() {
     let context = Arc::new(TestContext::default());
     let plan_error = GetPlanErrSchedulerExt(context);
     // 首次规划错误可重试，第二次必须产出与 Go mock 相同的三个子任务。
-    assert!(plan_error.next_subtasks_batch(&task, STEP_ONE).is_err());
+    assert!(plan_error.next_subtasks_batch(&task, 1, STEP_ONE).is_err());
     assert_eq!(
-        plan_error.next_subtasks_batch(&task, STEP_ONE).unwrap(),
+        plan_error.next_subtasks_batch(&task, 1, STEP_ONE).unwrap(),
         vec![b"task1".to_vec(), b"task2".to_vec(), b"task3".to_vec()]
     );
     let task = Task {
@@ -251,7 +251,7 @@ fn scheduler_scripts_match_go_transitions_and_errors() {
         ..Default::default()
     };
     assert_eq!(
-        plan_error.next_subtasks_batch(&task, STEP_TWO).unwrap(),
+        plan_error.next_subtasks_batch(&task, 1, STEP_TWO).unwrap(),
         vec![b"task4".to_vec()]
     );
     // 完成回调同样按调用顺序注入一次永久错误，后续调用恢复成功。
