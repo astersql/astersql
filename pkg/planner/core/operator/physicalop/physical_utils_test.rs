@@ -117,10 +117,16 @@ fn single_scan_index_join_distinguishes_covering_and_double_reads() {
 
 /// 构造测试用 ContextRef。
 fn context() -> base::ContextRef {
+    context_with_ratio(vardef::DefTiDBOptOrderingIdxSelRatio)
+}
+
+pub(super) fn context_with_ratio(ratio: f64) -> base::ContextRef {
+    let mut vars = planctx::variable::SessionVars::default();
+    vars.OptOrderingIdxSelRatio = ratio;
     Arc::new(TestPlanContext(
         AtomicI32::new(0),
         base::BuiltinFunctionUsageCounter::default(),
-        planctx::variable::SessionVars::default(),
+        vars,
         exprstatic::NewExprContext(Vec::new()),
     ))
 }
@@ -153,15 +159,19 @@ fn get_tbl_stats_uses_leaf_scan_histograms_like_go() {
 fn calc_child_expected_cnt_records_ordering_selectivity_variable() {
     let ctx = context();
     ctx.GetSessionVars().ResetRelevantOptVarsAndFixes(true);
-    let property = property::NewPhysicalProperty(
-        property::RootTaskType,
-        &[expression::Column::default()],
-        false,
-        1.0,
-        false,
+    assert_eq!(
+        CalcChildExpectedCnt(ctx.as_ref(), 1.0, false, 100.0, 10.0),
+        10.0
     );
-
-    let _ = CalcChildExpectedCnt(ctx.as_ref(), &property, 100.0, 10.0);
+    assert!(ctx.GetSessionVars().RelevantOptVarsAndFixes().0.is_empty());
+    assert_eq!(
+        CalcChildExpectedCnt(ctx.as_ref(), 10.0, false, 100.0, 10.0),
+        f64::MAX
+    );
+    assert_eq!(
+        CalcChildExpectedCnt(ctx.as_ref(), 10.0, true, 100.0, 10.0),
+        100.0 + 90.0 * ctx.GetSessionVars().OptOrderingIdxSelRatio
+    );
 
     assert_eq!(
         ctx.GetSessionVars().RelevantOptVarsAndFixes().0,

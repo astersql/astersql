@@ -10044,7 +10044,13 @@ pub fn ExhaustPhysicalPlans(
         let outer_expected_count = if property.IsSortItemEmpty() {
             f64::MAX
         } else {
-            crate::CalcChildExpectedCnt(context.as_ref(), property, outer_rows, apply_rows)
+            crate::CalcChildExpectedCnt(
+                context.as_ref(),
+                property.ExpectedCnt,
+                true,
+                outer_rows,
+                apply_rows,
+            )
         };
         let mut outer_property = PhysicalProperty::default();
         outer_property.ExpectedCnt = outer_expected_count;
@@ -10402,8 +10408,13 @@ pub fn ExhaustPhysicalPlans(
                     .StatsInfo()
                     .map_or(0.0, |stats| stats.RowCount);
                 let join_rows = join.StatsInfo().map_or(0.0, |stats| stats.RowCount);
-                index_child_properties[outer_index].ExpectedCnt =
-                    crate::CalcChildExpectedCnt(context.as_ref(), property, outer_rows, join_rows);
+                index_child_properties[outer_index].ExpectedCnt = crate::CalcChildExpectedCnt(
+                    context.as_ref(),
+                    property.ExpectedCnt,
+                    !property.IsSortItemEmpty(),
+                    outer_rows,
+                    join_rows,
+                );
                 index_child_properties[outer_index].SortItems = property.SortItems.clone();
                 index_child_properties[base.InnerChildIdx].ExpectedCnt = f64::MAX;
                 for child_property in &mut index_child_properties {

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use base::{ContextRef, PhysicalPlan};
 use expression::{Column, Constant, Schema};
 use model::{ColumnInfo, IndexInfo, TableInfo};
-use property::{HistCollRef, PhysicalProperty};
+use property::HistCollRef;
 use types::datum::Datum;
 
 use crate::PhysPlanPartInfo;
@@ -416,12 +416,12 @@ fn expand_virtual_column(
 /// 按父期望行数与有序选择率，估算下推给子节点的 ExpectedCnt。
 pub fn CalcChildExpectedCnt(
     context: &dyn base::PlanContext,
-    property: &PhysicalProperty,
+    expected_cnt: f64,
+    apply_ordering_penalty: bool,
     child_row_count: f64,
     estimated_row_count: f64,
 ) -> f64 {
-    let has_order = !property.IsSortItemEmpty();
-    let order_ratio = if has_order {
+    let order_ratio = if apply_ordering_penalty {
         context
             .GetSessionVars()
             .RecordRelevantOptVar(vardef::TiDBOptOrderingIdxSelRatio);
@@ -429,20 +429,20 @@ pub fn CalcChildExpectedCnt(
     } else {
         0.0
     };
-    if property.ExpectedCnt < estimated_row_count
+    if expected_cnt < estimated_row_count
         // 父层 Limit/TopN 收紧期望行数，或有序扫描需额外探测行时收紧子期望。
-        || (has_order
+        || (apply_ordering_penalty
             && order_ratio > 0.0
             && child_row_count > estimated_row_count
-            && property.ExpectedCnt < child_row_count
+            && expected_cnt < child_row_count
             && estimated_row_count > 0.0)
     {
-        let rows_to_meet_first = if has_order && order_ratio > 0.0 {
+        let rows_to_meet_first = if apply_ordering_penalty && order_ratio > 0.0 {
             ((child_row_count - estimated_row_count) * order_ratio).max(0.0)
         } else {
             0.0
         };
-        child_row_count * property.ExpectedCnt / estimated_row_count + rows_to_meet_first
+        child_row_count * (expected_cnt / estimated_row_count) + rows_to_meet_first
     } else {
         f64::MAX
     }

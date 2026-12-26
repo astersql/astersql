@@ -111,3 +111,34 @@ fn stats_versions_follow_go_scan_and_index_lookup_rules() {
     assert_eq!(versions.get("index_side"), Some(&11));
     assert!(!versions.contains_key("table_side"));
 }
+
+#[test]
+fn apply_scales_only_the_ordered_outer_child() {
+    use expression::{Column, NewSchema, mysql, types};
+    use logicalop::{LogicalApply, LogicalPlan, LogicalTableDual};
+    use property::{NewPhysicalProperty, RootTaskType, StatsInfo};
+
+    let ctx = crate::physical_utils_test::context_with_ratio(0.5);
+    let key = Column::new(*types::NewFieldType(mysql::TypeLonglong), 1, 1, 0);
+    let mut outer = LogicalTableDual::default().Init(ctx.clone(), 0);
+    outer.SetSchema(NewSchema(vec![key.clone()]));
+    outer.SetStats(StatsInfo {
+        RowCount: 100.0,
+        ..Default::default()
+    });
+    let inner = LogicalTableDual::default().Init(ctx.clone(), 0);
+    let mut apply = LogicalApply::default().Init(ctx, 0);
+    apply.SetChildren(vec![Box::new(outer), Box::new(inner)]);
+    apply.SetSchema(NewSchema(vec![key.clone()]));
+    apply.SetStats(StatsInfo {
+        RowCount: 10.0,
+        ..Default::default()
+    });
+    for (order, expected) in [(vec![], f64::MAX), (vec![key], 55.0)] {
+        let prop = NewPhysicalProperty(RootTaskType, &order, false, 1.0, false);
+        let plans = crate::ExhaustPhysicalPlans(&apply, &prop).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].get_child_req_props(0).ExpectedCnt, expected);
+        assert_eq!(plans[0].get_child_req_props(1).ExpectedCnt, f64::MAX);
+    }
+}

@@ -125,3 +125,75 @@ fn test_get_merge_join_commit_4cf8049() {
         );
     }
 }
+
+#[test]
+fn test_get_merge_join_commit_8a7de76() {
+    use base::JoinType;
+    use expression::{NewFunction, NewSchema, mysql, types};
+    use logicalop::{LogicalJoin, LogicalPlan, LogicalTableDual};
+    use property::{NewPhysicalProperty, RootTaskType, StatsInfo};
+
+    let expected = |kind, sorted: bool, ratio, limit| {
+        let ctx = crate::physical_utils_test::context_with_ratio(ratio);
+        let [left, right] = [column(1), column(2)];
+        let child = |key: &Column, rows| {
+            let mut dual = LogicalTableDual::default().Init(ctx.clone(), 0);
+            dual.SetSchema(NewSchema(vec![key.clone()]));
+            dual.SetStats(StatsInfo {
+                RowCount: rows,
+                ..Default::default()
+            });
+            Box::new(dual) as Box<dyn LogicalPlan>
+        };
+        let mut join = LogicalJoin::default().Init(ctx.clone(), 0);
+        join.JoinType = kind;
+        join.SetChildren(vec![child(&left, 200.0), child(&right, 3960.0)]);
+        join.SetSchema(NewSchema(vec![left.clone()]));
+        join.SetStats(StatsInfo {
+            RowCount: 100.0,
+            ..Default::default()
+        });
+        join.EqualConditions.push(
+            NewFunction(
+                ctx.GetExprCtx(),
+                parser_ast::EQ,
+                *types::NewFieldType(mysql::TypeTiny),
+                vec![Box::new(left.clone()), Box::new(right.clone())],
+            )
+            .unwrap(),
+        );
+        join.LeftProperties = vec![vec![left.clone()]];
+        join.RightProperties = vec![vec![right]];
+        let order = if sorted { vec![left] } else { vec![] };
+        let prop = NewPhysicalProperty(RootTaskType, &order, false, limit, false);
+        let candidates = crate::GetMergeJoinCandidates(&mut join, &prop);
+        assert_eq!(candidates.len(), 1);
+        let plan = &candidates[0]
+            .BasePhysicalJoin
+            .PhysicalSchemaProducer
+            .BasePhysicalPlan;
+        [0, 1].map(|i| plan.GetChildReqProps(i).ExpectedCnt)
+    };
+
+    for kind in [JoinType::SemiJoin, JoinType::AntiSemiJoin] {
+        for ratio in [-1.0_f64, 0.0, 0.5, 1.0] {
+            let penalty = ratio.max(0.0);
+            assert_eq!(
+                expected(kind, false, ratio, 1.0),
+                [2.0 + 100.0 * penalty, 39.6 + 3860.0 * penalty]
+            );
+        }
+        assert_eq!(expected(kind, false, 0.5, 100.0), [f64::MAX; 2]);
+    }
+    for kind in [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterSemiJoin,
+        JoinType::AntiLeftOuterSemiJoin,
+    ] {
+        assert_eq!(expected(kind, false, 0.5, 1.0), [2.0, 39.6]);
+    }
+    assert_eq!(
+        expected(JoinType::InnerJoin, true, 0.5, 1.0),
+        [52.0, 1969.6]
+    );
+}

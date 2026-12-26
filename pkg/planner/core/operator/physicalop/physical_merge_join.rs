@@ -209,9 +209,18 @@ pub fn GetMergeJoinCandidates(
             continue;
         };
         if prop.ExpectedCnt < stats.RowCount {
+            // 半连接和反半连接按键有序读取两侧，即使父层只有 LIMIT，
+            // 首个符合条件的行也可能要扫描大量交错的键才能找到。
+            let apply_ordering_penalty = !prop.IsSortItemEmpty()
+                || matches!(logical.JoinType, JoinType::SemiJoin | JoinType::AntiSemiJoin);
             for (child, row_count) in children.iter_mut().zip(child_rows) {
-                child.ExpectedCnt =
-                    crate::CalcChildExpectedCnt(ctx.as_ref(), prop, row_count, stats.RowCount);
+                child.ExpectedCnt = crate::CalcChildExpectedCnt(
+                    ctx.as_ref(),
+                    prop.ExpectedCnt,
+                    apply_ordering_penalty,
+                    row_count,
+                    stats.RowCount,
+                );
             }
         }
         let mut plan =

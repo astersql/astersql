@@ -1076,3 +1076,94 @@ fn TestIssue71999() {
         "an access prefix wider than the known index columns must stay missing"
     );
 }
+
+/// Issue #73342. Run against an isolated Rust server with statistics enabled.
+#[test]
+#[ignore = "requires mysql CLI and an isolated AsterSQL server on ASTERSQL_TEST_MYSQL_PORT"]
+fn TestOrderingIdxSelectivityRatioForSemiMergeJoin() {
+    let port = std::env::var("ASTERSQL_TEST_MYSQL_PORT").expect("isolated server port");
+    let database = format!("semi_merge_{}", std::process::id());
+    let mut sql = format!(
+        "create database {database}; use {database};
+         create table t (id bigint primary key, state varchar(20) not null, key idx_state (state));
+         create table s (id bigint auto_increment primary key, t_id bigint not null, unique key uk_t_id (t_id));
+         set @@session.cte_max_recursion_depth = 20000;
+         insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 20000)
+           select x, case when x > 19800 then 'pending' when x % 5 = 0 then 'cancelled' else 'done' end from c;
+         insert into s (t_id) select id from t where state = 'cancelled';
+         analyze table t, s;"
+    );
+    let anti =
+        "from t where t.state = 'pending' and not exists (select 1 from s where s.t_id = t.id)";
+    let semi =
+        "from t where t.state = 'cancelled' and exists (select 1 from s where s.t_id = t.id)";
+    let hint = "/*+ merge_join(t, s@sel_2) */";
+    for filter in [anti, semi] {
+        for ratio in ["-1", "0", "0.5", "1"] {
+            sql.push_str(&format!(
+                "set @@session.tidb_opt_ordering_index_selectivity_ratio = {ratio};
+                 select '__case__';
+                 explain format=verbose select {hint} 1 {filter} limit 1;"
+            ));
+        }
+    }
+    sql.push_str(&format!(
+        "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.5;
+         select '__case__';
+         select {hint} t.id {semi} order by t.id limit 1;
+         set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.1;
+         select '__case__';
+         explain select 1 {anti} limit 1;
+         drop database {database};"
+    ));
+    let mysql = std::env::var_os("ASTERSQL_TEST_MYSQL_BIN").unwrap_or_else(|| "mysql".into());
+    let output = std::process::Command::new(mysql)
+        .args([
+            "--no-defaults",
+            "--protocol=TCP",
+            "--host=127.0.0.1",
+            "--user=root",
+            "--password=",
+            "--batch",
+            "--skip-column-names",
+            "--port",
+            &port,
+            "--execute",
+            &sql,
+        ])
+        .output()
+        .expect("execute mysql");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut cases = stdout.split("__case__\n").skip(1);
+    for filter in [anti, semi] {
+        let [disabled, zero, half, full] = ["-1", "0", "0.5", "1"].map(|ratio| {
+            let plan = cases.next().expect("verbose plan");
+            assert!(
+                plan.lines()
+                    .any(|row| row.split('\t').next().unwrap().contains("MergeJoin")),
+                "{filter}, ratio={ratio}: {plan}"
+            );
+            plan.lines()
+                .next()
+                .unwrap()
+                .split('\t')
+                .nth(2)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        });
+        assert_eq!(disabled, zero, "{filter}");
+        assert!(
+            disabled < half && half < full,
+            "{filter}: {disabled}, {half}, {full}"
+        );
+    }
+    assert_eq!(cases.next().unwrap().trim(), "5");
+    let plan = cases.next().unwrap();
+    assert!(plan.contains("IndexJoin"), "{plan}");
+}
