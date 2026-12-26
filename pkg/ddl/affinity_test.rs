@@ -419,9 +419,8 @@ fn rules(t: &TableInfo) -> Rules {
     };
     let ids = t
         .GetPartitionInfo()
-        .unwrap()
-        .Definitions
-        .iter()
+        .into_iter()
+        .flat_map(|p| p.Definitions.iter())
         .map(|d| d.ID)
         .collect();
     build_affinity_group_definitions(None, Some(&table(t.ID, level, ids)), None).unwrap()
@@ -962,4 +961,55 @@ fn truncate_partition_stale_ids_only_affect_matches() {
         |_| panic!(),
     )
     .unwrap();
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAffinityMViewOutOfPlaceCutoverCleanup() {
+    use astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs;
+    use astersql_meta_model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER;
+    let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+    let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+    let mut old = truncate_source("table");
+    old.Partition = None;
+    let mut shadow = old.clone();
+    shadow.ID = 11;
+    for version in [JobVersion::V1, JobVersion::V2] {
+        for (state, has_affinity) in [
+            (JobState::Cancelled, true),
+            (JobState::Done, false),
+            (JobState::Done, true),
+        ] {
+            let mut job = Job {
+                version,
+                state,
+                tp: ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+                ..Default::default()
+            };
+            job.FillArgs(RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                OldMViewID: old.ID,
+                ShadowTableID: shadow.ID,
+                OldMViewHasAffinity: has_affinity,
+                ..Default::default()
+            });
+            // A new owner only has the durable job, without the step's argument cache.
+            let mut restored = Job::decode(&job.encode(true).unwrap()).unwrap();
+            let mut groups = rules(&shadow);
+            groups.extend(rules(&old));
+            let mut ctx = TruncateContext {
+                txn: txn.as_mut(),
+                groups: &mut groups,
+                policy: false,
+                updated: false,
+                rollback: false,
+                failure: "",
+            };
+            crate::affinity::cleanup_job(&mut ctx, &mut restored).unwrap();
+            let mut expected = rules(&shadow);
+            if state != JobState::Done || !has_affinity {
+                expected.extend(rules(&old));
+            }
+            assert_eq!(groups, expected);
+        }
+    }
 }

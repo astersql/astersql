@@ -415,7 +415,9 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> NormalDdlExecutor<B, P> {
         use astersql_meta_model::group_3::JobState;
         if matches!(
             job.tp,
-            model::ACTION_TRUNCATE_TABLE | model::ACTION_ALTER_TABLE_AFFINITY
+            model::ACTION_TRUNCATE_TABLE
+                | model::ACTION_ALTER_TABLE_AFFINITY
+                | model::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER
         ) && job.state == JobState::Done
             || job.state == JobState::Cancelled
                 && matches!(

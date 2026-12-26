@@ -462,6 +462,21 @@ pub(crate) fn cleanup_job(
 ) -> Result<(), String> {
     use model::*;
     match (job.tp, job.state) {
+        (ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, JobState::Done) => {
+            let args = args::GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)?;
+            if !args.OldMViewHasAffinity {
+                return Ok(());
+            }
+            // Stage-1 MVs have a single table group. The promoted table may
+            // have different affinity metadata and must keep its own group.
+            context.cleanup_affinity(&[astersql_meta_model::TableInfo {
+                ID: args.OldMViewID,
+                Affinity: Some(astersql_meta_model::TableAffinityInfo {
+                    Level: "table".into(),
+                }),
+                ..Default::default()
+            }])
+        }
         (ACTION_TRUNCATE_TABLE, _) => cleanup_truncate_table(context, job),
         (
             ACTION_CREATE_TABLE | ACTION_CREATE_TABLES | ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,

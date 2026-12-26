@@ -934,6 +934,13 @@ pub struct RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
         skip_serializing_if = "is_default"
     )]
     pub ShouldUpdateNextRefreshUnixSeconds: bool,
+    #[serde(rename = "old_mlog_id", skip_serializing_if = "is_default")]
+    pub OldMLogID: i64,
+    #[serde(rename = "new_mlog_id", skip_serializing_if = "is_default")]
+    pub NewMLogID: i64,
+    /// Recorded from the retired MV at cutover for post-commit cleanup.
+    #[serde(rename = "old_mview_has_affinity", skip_serializing_if = "is_default")]
+    pub OldMViewHasAffinity: bool,
 }
 impl_simple_args!(
     RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
@@ -945,7 +952,10 @@ impl_simple_args!(
     NextRefreshUnixSeconds,
     ShouldUpdateNextRefreshUnixSeconds,
     ExpectedOldMViewRevision,
-    BuildSources
+    BuildSources,
+    OldMLogID,
+    NewMLogID,
+    OldMViewHasAffinity
 );
 pub fn GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(
     job: &mut Job,

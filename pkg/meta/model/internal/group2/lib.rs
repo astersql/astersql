@@ -354,6 +354,7 @@ impl_decode_tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6);
 impl_decode_tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7);
 impl_decode_tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8);
 impl_decode_tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9);
+impl_decode_tuple!(A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, L:11);
 
 /// 为完整 Job 提供 Go 风格参数编解码方法名，保持现有调用方兼容。
 pub trait JobArgsCompat {

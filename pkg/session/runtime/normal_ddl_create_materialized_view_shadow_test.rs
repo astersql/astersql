@@ -717,7 +717,14 @@ fn partition(t: &mut TableInfo, tp: astersql_meta_model::ast::PartitionType) {
     });
 }
 
+#[derive(Default)]
 struct AffinityBoundary {
+    groups: std::sync::Mutex<std::collections::HashSet<String>>,
+    label_rules: std::sync::Mutex<
+        std::collections::HashMap<String, Vec<astersql_domain_affinity::AffinityGroupKeyRange>>,
+    >,
+    deletes: std::sync::Mutex<Vec<(Vec<String>, Option<std::time::Instant>)>>,
+    fail_delete: bool,
     requests: Arc<
         std::sync::Mutex<
             Vec<
@@ -748,6 +755,8 @@ impl astersql_domain_affinity::PdClient for AffinityBoundary {
                 "PD unavailable",
             ))
         } else {
+            self.groups.lock().unwrap().extend(g.keys().cloned());
+            self.label_rules.lock().unwrap().extend(g.clone());
             Ok(g.iter()
                 .map(|(id, r)| {
                     (
@@ -760,10 +769,25 @@ impl astersql_domain_affinity::PdClient for AffinityBoundary {
     }
     fn batch_delete_affinity_groups(
         &self,
-        _: &dyn astersql_domain_affinity::Context,
-        _: &[String],
-        _: bool,
+        ctx: &dyn astersql_domain_affinity::Context,
+        ids: &[String],
+        force: bool,
     ) -> Result<(), astersql_domain_affinity::AffinityError> {
+        self.deletes
+            .lock()
+            .unwrap()
+            .push((ids.to_vec(), ctx.deadline()));
+        if self.fail_delete {
+            return Err(astersql_domain_affinity::AffinityError::new(
+                "injected delete failure",
+            ));
+        }
+        for id in ids {
+            self.groups.lock().unwrap().remove(id);
+            if force {
+                self.label_rules.lock().unwrap().remove(id);
+            }
+        }
         Ok(())
     }
     fn get_affinity_groups(
@@ -797,6 +821,7 @@ fn normal_ddl_plan_create_materialized_view_shadow_affinity_requests_failure_and
             astersql_domain_affinity::init_manager(Some(Arc::new(AffinityBoundary {
                 requests: requests.clone(),
                 fail,
+                ..Default::default()
             })));
             let f = Fixture::new();
             seed_source(&f);
@@ -1100,5 +1125,134 @@ fn normal_ddl_plan_create_materialized_view_shadow_extra_row_and_random_bases() 
         );
         run(&f);
         assert_eq!(durable(&f, j.id).state, JobState::Synced);
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAffinityMViewOutOfPlaceCutoverCleanup() {
+    use super::mview_refresh_test::{fixture, query, save_meta};
+    use super::system_session::create_table_resources;
+    use astersql_meta_model::group_3::{
+        ACTION_CREATE_MATERIALIZED_VIEW_SHADOW, ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+    };
+
+    let _guard = super::normal_ddl_create_table_test::AFFINITY_TEST_LOCK
+        .lock()
+        .unwrap();
+    for (name, old_affinity, shadow_affinity, fail_delete) in [
+        ("without_affinity", false, false, false),
+        ("with_affinity", true, true, false),
+        ("shadow_only", false, true, false),
+        ("old_only", true, false, false),
+        ("cleanup_failure", true, true, true),
+    ] {
+        let (f, session) = fixture();
+        super::EnableMockDDLForTest(&f.domain).unwrap();
+        let client = Arc::new(AffinityBoundary {
+            fail_delete,
+            ..Default::default()
+        });
+        astersql_domain_affinity::init_manager(Some(client.clone()));
+        let affinity = || astersql_meta_model::TableAffinityInfo {
+            Level: "table".into(),
+        };
+        let mut old = (*f.domain.table_by_name("test", "mv_runtime").unwrap()).clone();
+        if old_affinity {
+            old.Affinity = Some(affinity());
+            save_meta(&f, old.clone());
+            create_table_resources::create_affinity(&f.domain, &old).unwrap();
+        }
+        let mut shadow = old.clone();
+        shadow.ID += 5000;
+        shadow.Revision = 0;
+        shadow.Name = astersql_meta_model::ast::NewCIStr("__mv_shadow_affinity_cleanup");
+        shadow.MaterializedView = None;
+        shadow.MaterializedViewShadow = Some(astersql_meta_model::MaterializedViewShadowInfo {
+            SourceMViewID: old.ID,
+        });
+        shadow.State = SchemaState::None;
+        shadow.Affinity = shadow_affinity.then(affinity);
+        let mut create = Job {
+            tp: ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
+            schema_id: f.db,
+            table_id: shadow.ID,
+            schema_name: "test".into(),
+            table_name: shadow.Name.L.clone(),
+            raw_args: serde_json::to_vec(
+                &serde_json::json!({"table_info": shadow, "fk_check": true}),
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        super::normal_ddl_submit::submit_and_wait(
+            &f.pool,
+            &astersql_owner::manager::Context::new(),
+            None,
+            &mut create,
+        )
+        .unwrap();
+        f.domain.refresh_materialized_view_metadata().unwrap();
+        let source = f.domain.table_by_name("test", "src_runtime").unwrap();
+        query(
+            &session,
+            &format!(
+                "UPDATE mysql.tidb_mview_refresh_info SET LAST_SUCCESS_READ_TSO=NULL WHERE MVIEW_ID={}",
+                old.ID
+            ),
+        );
+        let old_group = format!("_tidb_t_{}", old.ID);
+        let shadow_group = format!("_tidb_t_{}", shadow.ID);
+        let before = client.label_rules.lock().unwrap().clone();
+        assert_eq!(before.contains_key(&old_group), old_affinity, "{name}");
+        assert_eq!(
+            before.contains_key(&shadow_group),
+            shadow_affinity,
+            "{name}"
+        );
+        client.deletes.lock().unwrap().clear();
+        session
+            .submit_normal_action(
+                "test",
+                "mv_runtime",
+                ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+                serde_json::json!({
+                    "old_mview_id": old.ID,
+                    "shadow_table_id": shadow.ID,
+                    "build_read_tso": 123456789,
+                    "build_sources": [{
+                        "table_id": source.ID,
+                        "mlog_id": source.MaterializedViewBase.as_ref().unwrap().MLogID,
+                    }],
+                    "expected_last_success_read_tso_null": true,
+                }),
+            )
+            .unwrap();
+        f.domain.refresh_materialized_view_metadata().unwrap();
+        astersql_domain_affinity::init_manager(None);
+        assert_eq!(
+            f.domain.table_by_name("test", "mv_runtime").unwrap().ID,
+            shadow.ID,
+            "{name}"
+        );
+        let deletes = client.deletes.lock().unwrap();
+        assert_eq!(!deletes.is_empty(), old_affinity, "{name}");
+        for (ids, deadline) in deletes.iter() {
+            assert_eq!(ids.as_slice(), std::slice::from_ref(&old_group), "{name}");
+            assert!(deadline.is_some(), "{name}");
+        }
+        let groups = client.groups.lock().unwrap();
+        let rules = client.label_rules.lock().unwrap();
+        for (id, retained) in [
+            (&old_group, old_affinity && fail_delete),
+            (&shadow_group, shadow_affinity),
+        ] {
+            assert_eq!(groups.contains(id), retained, "{name}");
+            assert_eq!(
+                rules.get(id),
+                if retained { before.get(id) } else { None },
+                "{name}"
+            );
+        }
     }
 }

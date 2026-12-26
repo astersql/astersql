@@ -1473,7 +1473,18 @@ impl RefreshMaterializedViewExec {
             .flatten();
         timed_step(&mut self.timings.cutover, observer, &steps[3], || {
             monitor.check_cancelled()?;
-            let args=astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {OldMViewID:table.ID,ShadowTableID:shadow.id.get(),BuildReadTSO:shadow.read_ts.get(),BuildSources:build_sources,ExpectedOldMViewRevision:Some(table.Revision),ExpectedLastSuccessReadTSO:watermark.unwrap_or(0),ExpectedLastSuccessReadTSONull:watermark.is_none(),NextRefreshUnixSeconds:next_schedule,ShouldUpdateNextRefreshUnixSeconds:self.automatic};
+            let args = astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                OldMViewID: table.ID,
+                ShadowTableID: shadow.id.get(),
+                BuildReadTSO: shadow.read_ts.get(),
+                BuildSources: build_sources,
+                ExpectedOldMViewRevision: Some(table.Revision),
+                ExpectedLastSuccessReadTSO: watermark.unwrap_or(0),
+                ExpectedLastSuccessReadTSONull: watermark.is_none(),
+                NextRefreshUnixSeconds: next_schedule,
+                ShouldUpdateNextRefreshUnixSeconds: self.automatic,
+                ..Default::default()
+            };
             maintenance.submit_normal_action(
                 database,
                 &table.Name.O,

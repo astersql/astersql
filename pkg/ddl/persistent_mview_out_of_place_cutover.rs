@@ -175,7 +175,8 @@ pub(crate) fn rewrite_materialized_view_base(
 }
 
 pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64, String> {
-    let args =
+    use astersql_meta_model::group_2::JobArgsCompat;
+    let mut args =
         astersql_meta_model::group_2::GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
             .map_err(|e| cancel(job, e))?;
     validate_cutover_args(job, args.OldMViewID, args.ShadowTableID, args.BuildReadTSO)?;
@@ -281,6 +282,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         Ok(Vec::new())
     })?;
     cutover_fault(job, "asyncNotifyEventError")?;
+    args.OldMViewHasAffinity = old.Affinity.is_some();
     crate::persistent_actions::async_notify_event(
         context,
         job,
@@ -291,6 +293,8 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         ),
     )?;
     cutover_fault(job, "mockMViewRefreshOutOfPlaceCutoverBeforeCommitError")?;
+    job.FillArgs(args);
+    job.encode(true).map_err(|e| e.to_string())?;
     job.finish_table_job(
         JobState::Done,
         SchemaState::Public,

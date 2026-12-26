@@ -1529,3 +1529,86 @@ fn alter_affinity_preserves_old_level_for_cleanup() {
         }
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestGetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs() {
+    use crate::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER;
+    let base = RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+        OldMViewID: 101,
+        ShadowTableID: 202,
+        BuildReadTSO: (1_u64 << 63) + 303,
+        ExpectedLastSuccessReadTSONull: true,
+        ..Default::default()
+    };
+    for input in [
+        RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+            OldMLogID: 501,
+            NewMLogID: 502,
+            BuildSources: vec![
+                MViewRefreshSource {
+                    TableID: 20,
+                    MLogID: 30,
+                },
+                MViewRefreshSource {
+                    TableID: 21,
+                    MLogID: 0,
+                },
+            ],
+            ExpectedOldMViewRevision: Some(789),
+            ExpectedLastSuccessReadTSO: 404,
+            ExpectedLastSuccessReadTSONull: false,
+            NextRefreshUnixSeconds: Some(123456),
+            ShouldUpdateNextRefreshUnixSeconds: true,
+            OldMViewHasAffinity: true,
+            ..base.clone()
+        },
+        RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+            ShouldUpdateNextRefreshUnixSeconds: true,
+            ..base.clone()
+        },
+        base,
+    ] {
+        for version in [JobVersion1, JobVersion2] {
+            let mut job = decode_job(get_job_bytes(
+                &input,
+                version,
+                ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+            ));
+            let mut raw: serde_json::Value = serde_json::from_slice(&job.raw_args).unwrap();
+            if version == JobVersion1 {
+                let values = raw.as_array_mut().unwrap();
+                assert_eq!(
+                    &values[9..],
+                    &[
+                        serde_json::json!(input.OldMLogID),
+                        serde_json::json!(input.NewMLogID),
+                        serde_json::json!(input.OldMViewHasAffinity),
+                    ]
+                );
+                values.pop();
+            } else {
+                assert_eq!(
+                    raw.as_object_mut()
+                        .unwrap()
+                        .remove("old_mview_has_affinity"),
+                    input.OldMViewHasAffinity.then_some(serde_json::json!(true))
+                );
+            }
+            assert_eq!(
+                GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(&mut job).unwrap(),
+                input
+            );
+            job.args.clear();
+            job.raw_args = serde_json::to_vec(&raw).unwrap();
+            let legacy = GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(&mut job).unwrap();
+            assert_eq!(
+                legacy,
+                RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                    OldMViewHasAffinity: false,
+                    ..input.clone()
+                }
+            );
+        }
+    }
+}
