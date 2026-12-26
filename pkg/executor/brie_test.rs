@@ -18,6 +18,8 @@
 // 校验 `brieKind` 的 SQL 表面字符串、`BrieError` 显示，以及
 // `resultChunk` 的推行与 reset 行为。
 
+use astersql_table_tables::tables::{SequenceAllocator, SequenceCommon, TableError};
+use astersql_util_sqlexec::{GetExecOption, OptionFuncAlias};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -32,9 +34,103 @@ use crate::brie::{
 };
 
 #[derive(Default)]
-struct MockRuntime {
+pub(crate) struct MockRuntime {
+    pub(crate) restore: Mutex<RestoreState>,
     warnings: Mutex<Vec<u64>>,
     kill_error: Mutex<Option<BrieError>>,
+}
+
+pub(crate) fn new_brie_glue_for_test(runtime: Arc<MockRuntime>) -> tidbGlue {
+    tidbGlue {
+        sessionID: runtime.connection_id(),
+        runtime,
+        progress: Arc::new(crate::brie::brieTaskProgress::waiting()),
+        info: Arc::new(Mutex::new(brieTaskInfo::new(brieKind::Restore))),
+    }
+}
+
+// One cache per round for the test sequences (1..=1000, increment 1).
+#[derive(Default)]
+struct SequenceStore {
+    base: i64,
+    round: i64,
+    cycle: bool,
+}
+
+impl SequenceAllocator for SequenceStore {
+    fn alloc_cache(&mut self) -> Result<(i64, i64, i64), TableError> {
+        if self.base == 1000 {
+            if !self.cycle {
+                return Err(TableError::SequenceRunOut);
+            }
+            self.base = 0;
+            self.round += 1;
+        }
+        let base = self.base;
+        self.base = 1000;
+        Ok((base, self.base, self.round))
+    }
+
+    fn rebase(&mut self, value: i64) -> Result<(i64, bool), TableError> {
+        self.base = value;
+        Ok((value, false))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RestoreState {
+    pub(crate) global_autocommit: bool,
+    pub(crate) autocommit: Option<bool>,
+    pub(crate) in_txn: bool,
+    pub(crate) fail_setup: bool,
+    pub(crate) closed: Vec<u64>,
+    pub(crate) bypass: Option<(u64, String)>,
+    pub(crate) databases: BTreeMap<String, bool>,
+    sequences: BTreeMap<String, SequenceCommon>,
+    pub(crate) batches: usize,
+}
+
+impl RestoreState {
+    fn create(&mut self, db: &str, table: &tableInfo) -> BrieResult {
+        if self.in_txn {
+            return Err(BrieError::new("previous SQL transaction still open"));
+        }
+        assert!(self.databases.contains_key(db));
+        let meta = table.sequence.clone().unwrap();
+        let store = SequenceStore {
+            cycle: meta.cycle,
+            ..Default::default()
+        };
+        let key = format!("{db}.{}", table.name);
+        self.sequences
+            .insert(key, SequenceCommon::new(meta, Box::new(store)));
+        Ok(())
+    }
+
+    pub(crate) fn sequence_sql(&mut self, id: u64, sql: &str) -> BrieResult<i64> {
+        let (op, args) = sql.strip_suffix(')').unwrap().split_once('(').unwrap();
+        let (key, value) = args.split_once(", ").unwrap_or((args, ""));
+        let (db, _) = key.split_once('.').unwrap();
+        if self.databases[db]
+            && !self
+                .bypass
+                .as_ref()
+                .is_some_and(|(owner, name)| *owner == id && name == db)
+        {
+            return Err(BrieError::new(format!(
+                "Schema '{db}' is in read only mode."
+            )));
+        }
+        let sequence = self.sequences.get_mut(key).unwrap();
+        match op {
+            "do nextval" | "select nextval" => sequence.next_value(),
+            "do setval" | "select setval" => {
+                sequence.set_value(value.parse().unwrap()).map(|v| v.0)
+            }
+            _ => panic!("unexpected SQL {sql}"),
+        }
+        .map_err(|err| BrieError::new(format!("{err:?}")))
+    }
 }
 
 impl brieRuntime for MockRuntime {
@@ -103,31 +199,78 @@ impl brieRuntime for MockRuntime {
     fn storage_handle(&self, _: u64) -> BrieResult<u64> {
         Ok(2)
     }
-    fn create_session(&self, _: u64) -> BrieResult<u64> {
+    fn create_session(&self, parent: u64) -> BrieResult<u64> {
+        assert_eq!(parent, self.connection_id());
         Ok(3)
     }
-    fn close_session(&self, _: u64) {}
+    fn set_session_system_var(&self, id: u64, name: &str, value: &str) -> BrieResult {
+        assert_eq!((id, name, value), (3, "autocommit", "1"));
+        let mut state = self.restore.lock().unwrap();
+        if state.fail_setup {
+            return Err(BrieError::new("autocommit setup failed"));
+        }
+        state.autocommit = Some(value == "1");
+        Ok(())
+    }
+    fn close_session(&self, id: u64) {
+        self.restore.lock().unwrap().closed.push(id);
+    }
     fn tidb_info(&self) -> String {
         "Release Version: test\nGit Commit Hash: test\nGoVersion: test".into()
     }
-    fn execute_restricted_brie_sql(&self, _: u64, _: &str) -> BrieResult {
-        Ok(())
+    fn execute_restricted_brie_sql(
+        &self,
+        id: u64,
+        opts: Vec<OptionFuncAlias>,
+        sql: &str,
+    ) -> BrieResult {
+        assert!(GetExecOption(opts).UseCurSession);
+        assert_eq!(id, 3);
+        let mut state = self.restore.lock().unwrap();
+        if sql == "set @@sql_mode = ''" {
+            let global = state.global_autocommit;
+            state.autocommit.get_or_insert(global);
+            return Ok(());
+        }
+        state.in_txn = state.autocommit != Some(true);
+        state.sequence_sql(id, sql).map(|_| ())
     }
     fn execute_internal_brie_sql(&self, _: u64, _: &str, _: &[datum]) -> BrieResult {
         Ok(())
     }
-    fn create_database(&self, _: u64, _: &databaseInfo) -> BrieResult {
+    fn create_database(&self, id: u64, schema: &databaseInfo) -> BrieResult {
+        assert_eq!(id, 3);
+        self.restore
+            .lock()
+            .unwrap()
+            .databases
+            .insert(schema.name.clone(), schema.read_only);
         Ok(())
     }
-    fn create_table(&self, _: u64, _: &str, _: &tableInfo, _: &[createTableOption]) -> BrieResult {
-        Ok(())
+    fn create_table(
+        &self,
+        id: u64,
+        db: &str,
+        table: &tableInfo,
+        _: &[createTableOption],
+    ) -> BrieResult {
+        assert_eq!(id, 3);
+        self.restore.lock().unwrap().create(db, table)
     }
     fn create_tables(
         &self,
-        _: u64,
-        _: &BTreeMap<String, Vec<tableInfo>>,
+        id: u64,
+        tables: &BTreeMap<String, Vec<tableInfo>>,
         _: &[createTableOption],
     ) -> BrieResult {
+        assert_eq!(id, 3);
+        let mut state = self.restore.lock().unwrap();
+        state.batches += 1;
+        for (db, group) in tables {
+            for table in group {
+                state.create(db, table)?;
+            }
+        }
         Ok(())
     }
     fn query_string(&self, _: u64) -> String {

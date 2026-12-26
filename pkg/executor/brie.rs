@@ -201,7 +201,7 @@ pub struct brieTaskProgress {
 
 impl brieTaskProgress {
     /// 构造处于 Wait 状态的进度对象。
-    fn waiting() -> Self {
+    pub(crate) fn waiting() -> Self {
         Self {
             current: AtomicI64::new(0),
             state: Mutex::new(brieTaskProgressState {
@@ -657,6 +657,7 @@ pub struct backupMetadata {
 pub struct databaseInfo {
     pub id: i64,
     pub name: String,
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -664,6 +665,7 @@ pub struct databaseInfo {
 pub struct tableInfo {
     pub id: i64,
     pub name: String,
+    pub sequence: Option<astersql_table_tables::tables::SequenceInfo>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -741,9 +743,16 @@ pub trait brieRuntime: Send + Sync {
     fn domain_handle(&self, session_id: u64) -> BrieResult<u64>;
     fn storage_handle(&self, session_id: u64) -> BrieResult<u64>;
     fn create_session(&self, parent_session_id: u64) -> BrieResult<u64>;
+    /// 设置指定会话的系统变量，不修改全局默认值。
+    fn set_session_system_var(&self, session_id: u64, name: &str, value: &str) -> BrieResult;
     fn close_session(&self, session_id: u64);
     fn tidb_info(&self) -> String;
-    fn execute_restricted_brie_sql(&self, session_id: u64, sql: &str) -> BrieResult;
+    fn execute_restricted_brie_sql(
+        &self,
+        session_id: u64,
+        options: Vec<astersql_util_sqlexec::OptionFuncAlias>,
+        sql: &str,
+    ) -> BrieResult;
     fn execute_internal_brie_sql(
         &self,
         session_id: u64,
@@ -1377,9 +1386,19 @@ impl tidbGlue {
 
     /// 创建一次性会话。
     pub fn CreateSession(&self, _storage: u64) -> BrieResult<tidbGlueSession> {
+        let session_id = self.runtime.create_session(self.sessionID)?;
+        // 恢复线程交替执行直接 DDL 和 SQL，下一次建表前必须结束上一条 SQL 的事务。
+        if let Err(err) = self.runtime.set_session_system_var(
+            session_id,
+            astersql_sessionctx_vardef::AutoCommit,
+            "1",
+        ) {
+            self.runtime.close_session(session_id);
+            return Err(err);
+        }
         Ok(tidbGlueSession {
             runtime: self.runtime.clone(),
-            sessionID: self.runtime.create_session(self.sessionID)?,
+            sessionID: session_id,
         })
     }
 
@@ -1450,8 +1469,12 @@ pub struct tidbGlueSession {
 impl tidbGlueSession {
     /// 执行受限 SQL。
     pub fn Execute(&self, _context: &taskContext, sql: &str) -> BrieResult {
-        self.runtime
-            .execute_restricted_brie_sql(self.sessionID, sql)
+        // 只读库写入授权仅在当前恢复子任务的会话内有效。
+        self.runtime.execute_restricted_brie_sql(
+            self.sessionID,
+            vec![Box::new(astersql_util_sqlexec::ExecOptionUseCurSession)],
+            sql,
+        )
     }
 
     /// 执行内部 SQL（可带参数）。

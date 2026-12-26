@@ -19,7 +19,12 @@
 // `splitBatchCreateTable` 递归二分后按原始顺序完成建表，且
 // `mergeQuerys` 拼接结果正确。
 
+use crate::brie::{databaseInfo, tableInfo, taskContext};
+use crate::brie_test::{MockRuntime, new_brie_glue_for_test};
+use crate::show::{ConstructResultOfShowCreateDatabase, CreateDatabaseInput};
+use astersql_table_tables::tables::SequenceInfo;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::brie_utils::{
     BRIECreateDatabase, BRIECreateTable, BRIECreateTables, BrieDDLContext, mergeQuerys,
@@ -318,4 +323,178 @@ fn trusted_restore_authorizes_only_the_active_database() {
     assert!(BRIECreateTable(&mut context, "db", &"t".into(), "", &[]).is_err());
     assert_eq!(context.restore_schema.as_deref(), Some("previous"));
     assert_eq!(context.observed.last().unwrap().as_deref(), Some("db"));
+}
+
+fn restore_sequence(name: &str, cycle: bool) -> tableInfo {
+    tableInfo {
+        name: name.into(),
+        sequence: Some(SequenceInfo {
+            start: 1,
+            min_value: 1,
+            max_value: 1000,
+            increment: 1,
+            cycle,
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_brie_glue_session_read_only_sequence() {
+    let ctx = taskContext::default();
+    for cycle in [false, true] {
+        let runtime = Arc::new(MockRuntime::default());
+        let glue = new_brie_glue_for_test(runtime.clone());
+        let session = glue.CreateSession(0).unwrap();
+        let worker = session.GetSessionCtx();
+        assert_ne!(worker, glue.sessionID);
+        for db in ["restore_ro", "other_ro"] {
+            session
+                .CreateDatabaseOnExistError(
+                    &ctx,
+                    &databaseInfo {
+                        name: db.into(),
+                        read_only: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            session
+                .CreateTable(&ctx, db, &restore_sequence("s", cycle), &[])
+                .unwrap();
+        }
+
+        let execute = |sql| session.Execute(&ctx, sql);
+        runtime.restore.lock().unwrap().bypass = Some((worker, "restore_ro".into()));
+        // The parent session has no explicit replica-writer grant, even during restore.
+        assert!(
+            runtime
+                .restore
+                .lock()
+                .unwrap()
+                .sequence_sql(glue.sessionID, "select nextval(restore_ro.s)")
+                .unwrap_err()
+                .to_string()
+                .contains("read only mode")
+        );
+        if cycle {
+            execute("do setval(restore_ro.s, 1000)").unwrap();
+            execute("do nextval(restore_ro.s)").unwrap();
+        }
+        execute("do setval(restore_ro.s, 41)").unwrap();
+        for sql in ["do setval(other_ro.s, 99)", "do nextval(other_ro.s)"] {
+            assert!(
+                execute(sql)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("read only mode")
+            );
+        }
+        execute("do setval(restore_ro.s, 41)").unwrap();
+        runtime.restore.lock().unwrap().bypass = None;
+
+        for db in ["restore_ro", "other_ro"] {
+            assert!(
+                session
+                    .Execute(&ctx, &format!("do setval({db}.s, 99)"))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("read only mode")
+            );
+            let mut state = runtime.restore.lock().unwrap();
+            for sql in [
+                format!("select nextval({db}.s)"),
+                format!("select setval({db}.s, 99)"),
+            ] {
+                assert!(
+                    state
+                        .sequence_sql(glue.sessionID, &sql)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("read only mode")
+                );
+            }
+        }
+        {
+            let mut state = runtime.restore.lock().unwrap();
+            let read_only = state.databases["restore_ro"];
+            assert!(read_only);
+            let ddl = ConstructResultOfShowCreateDatabase(&CreateDatabaseInput {
+                name: "restore_ro".into(),
+                read_only,
+                if_not_exists: false,
+                charset: "utf8mb4".into(),
+                collation: "utf8mb4_bin".into(),
+                placement_policy: None,
+            })
+            .unwrap();
+            assert!(ddl.contains("READ ONLY = 1"));
+            state.databases.insert("restore_ro".into(), false);
+            assert!(
+                state
+                    .sequence_sql(glue.sessionID, "select nextval(restore_ro.s)")
+                    .unwrap()
+                    > 41
+            );
+        }
+        session.Close();
+    }
+}
+
+#[test]
+fn test_brie_glue_session_autocommit() {
+    let ctx = taskContext::default();
+    for batch in [false, true] {
+        for read_only in [false, true] {
+            let runtime = Arc::new(MockRuntime::default());
+            runtime.restore.lock().unwrap().global_autocommit = false;
+            let session = new_brie_glue_for_test(runtime.clone())
+                .CreateSession(0)
+                .unwrap();
+            session.Execute(&ctx, "set @@sql_mode = ''").unwrap();
+            let db = "restore_autocommit";
+            session
+                .CreateDatabaseOnExistError(
+                    &ctx,
+                    &databaseInfo {
+                        name: db.into(),
+                        read_only,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            for name in ["s1", "s2"] {
+                let table = restore_sequence(name, false);
+                if batch {
+                    session
+                        .CreateTables(&ctx, &BTreeMap::from([(db.into(), vec![table])]), &[])
+                        .unwrap();
+                } else {
+                    session.CreateTable(&ctx, db, &table, &[]).unwrap();
+                }
+                runtime.restore.lock().unwrap().bypass = Some((session.GetSessionCtx(), db.into()));
+                session
+                    .Execute(&ctx, &format!("do setval({db}.{name}, 41)"))
+                    .unwrap();
+                runtime.restore.lock().unwrap().bypass = None;
+            }
+            let state = runtime.restore.lock().unwrap();
+            assert_eq!(state.batches, if batch { 2 } else { 0 });
+            assert!(!state.global_autocommit);
+            assert_eq!(state.autocommit, Some(true));
+            assert!(!state.in_txn);
+            drop(state);
+            session.Close();
+        }
+    }
+}
+
+#[test]
+fn test_brie_glue_session_autocommit_failure_closes_worker() {
+    let runtime = Arc::new(MockRuntime::default());
+    runtime.restore.lock().unwrap().fail_setup = true;
+    let glue = new_brie_glue_for_test(runtime.clone());
+    let error = glue.CreateSession(0).err().expect("setup must fail");
+    assert_eq!(error.to_string(), "autocommit setup failed");
+    assert_eq!(runtime.restore.lock().unwrap().closed, vec![3]);
 }
