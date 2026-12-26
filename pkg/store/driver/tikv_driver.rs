@@ -25,6 +25,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
+use astersql_sessionctx_vardef as vardef;
 use thiserror::Error;
 
 use crate::client_runtime::{ClientConfig, ClientRuntime, KeyspaceConfig};
@@ -187,6 +188,11 @@ pub fn get_const_labels() -> HashMap<String, String> {
 /// 打开 PD 客户端时使用的选项集合。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PdClientOptions {
+    pub max_tso_batch_wait_interval: Duration,
+    pub enable_tso_follower_proxy: bool,
+    pub enable_follower_handle: bool,
+    pub tso_client_rpc_concurrency: usize,
+    pub enable_router_client: bool,
     /// gRPC 最大接收消息大小。
     pub max_receive_message_size: i32,
     /// keepalive 间隔。
@@ -745,7 +751,38 @@ impl TiKVDriver {
 
     /// 由 Driver 当前配置组装 `PdClientOptions`。
     pub fn pdClientOptions(&self) -> PdClientOptions {
+        self.pd_options_with_tso_defaults(
+            vardef::DefTiDBTSOClientBatchMaxWaitTime,
+            vardef::DefTiDBTSOClientRPCMode,
+        )
+    }
+
+    pub(crate) fn pd_options_with_tso_defaults(&self, wait_ms: f64, mode: &str) -> PdClientOptions {
+        // 对齐 PD opt.NewOption 的初值。两个设置独立回退。
+        let mut concurrency = vardef::TSOClientRPCModeToConcurrency(mode);
+        if concurrency == 0 {
+            eprintln!(
+                "invalid TiDB default for PD client TSO RPC mode; using PD client default: {}={mode}",
+                vardef::TiDBTSOClientRPCMode
+            );
+            concurrency = 1;
+        }
+        let wait_ns = (wait_ms * 1_000_000.0) as i64;
+        let max_tso_batch_wait_interval = if (0..=10_000_000).contains(&wait_ns) {
+            Duration::from_nanos(wait_ns as u64)
+        } else {
+            eprintln!(
+                "invalid TiDB default for PD client TSO batch wait interval; using PD client default: {}={wait_ms}ms, expected 0..=10ms",
+                vardef::TiDBTSOClientBatchMaxWaitTime
+            );
+            Duration::ZERO
+        };
         PdClientOptions {
+            max_tso_batch_wait_interval,
+            enable_tso_follower_proxy: vardef::DefTiDBEnableTSOFollowerProxy,
+            enable_follower_handle: vardef::DefPDEnableFollowerHandleRegion,
+            tso_client_rpc_concurrency: concurrency,
+            enable_router_client: vardef::DefTiDBEnableBatchQueryRegion,
             max_receive_message_size: i32::MAX,
             keep_alive_time: Duration::from_secs(self.tikv_config.grpc_keep_alive_time),
             keep_alive_timeout: Duration::from_secs(self.tikv_config.grpc_keep_alive_timeout),

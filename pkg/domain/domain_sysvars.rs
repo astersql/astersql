@@ -88,12 +88,13 @@ impl DomainSysVars {
             TIDB_ENABLE_TSO_FOLLOWER_PROXY
             | PD_ENABLE_FOLLOWER_HANDLE_REGION
             | TIDB_ENABLE_BATCH_QUERY_REGION => DynamicOption::Bool(tidb_opt_on(value)),
-            TIDB_TSO_CLIENT_RPC_MODE => DynamicOption::Integer(match value {
-                "DEFAULT" => 1,
-                "PARALLEL" => 2,
-                "PARALLEL-FAST" => 4,
-                _ => return Err(format!("wrong value for {name}: {value}")),
-            }),
+            TIDB_TSO_CLIENT_RPC_MODE => {
+                let concurrency = astersql_sessionctx_vardef::TSOClientRPCModeToConcurrency(value);
+                if concurrency == 0 {
+                    return Err(format!("wrong value for {name}: {value}"));
+                }
+                DynamicOption::Integer(concurrency)
+            }
             _ => return Ok(()),
         };
         self.options

@@ -46,9 +46,15 @@ fn rpc_mode_matches_go_case_sensitive_constants() {
         );
     }
 
-    assert!(
-        vars.set_pd_client_dynamic_option(TIDB_TSO_CLIENT_RPC_MODE, "parallel")
-            .is_err()
+    assert_eq!(
+        vars.set_pd_client_dynamic_option(TIDB_TSO_CLIENT_RPC_MODE, "parallel"),
+        Err(format!(
+            "wrong value for {TIDB_TSO_CLIENT_RPC_MODE}: parallel"
+        ))
+    );
+    assert_eq!(
+        vars.option(TIDB_TSO_CLIENT_RPC_MODE),
+        Some(DynamicOption::Integer(4))
     );
 }
 

@@ -10278,6 +10278,7 @@ dependencies = [
  "astersql-ingestor-ingestcli",
  "astersql-kv",
  "astersql-metaservice",
+ "astersql-sessionctx-vardef",
  "astersql-store-copr",
  "astersql-store-driver-txn",
  "astersql-testkit-testfailpoint",

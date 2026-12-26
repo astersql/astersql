@@ -14,6 +14,7 @@ astersql-config = { path = "../../config" }
 astersql-config-configtypes = { path = "../../config/configtypes" }
 astersql-testkit-testfailpoint = { path = "../../testkit/testfailpoint" }
 astersql-kv = { package = "astersql-kv", path = "../../kv" }
+astersql-sessionctx-vardef = { path = "../../sessionctx/vardef" }
 astersql-store-copr = { package = "astersql-store-copr", path = "../copr" }
 astersql-store-driver-txn = { package = "astersql-store-driver-txn", path = "txn" }
 thiserror = "2"

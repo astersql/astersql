@@ -2475,6 +2475,16 @@ pub const TSOClientRPCModeParallel: &str = "PARALLEL";
 // by 3/4, at the expense of about 4 times the amount of TSO RPC calls.
 pub const TSOClientRPCModeParallelFast: &str = "PARALLEL-FAST";
 
+/// 返回 TSO RPC 模式对应的 PD 并发数，未知模式返回 0。
+pub fn TSOClientRPCModeToConcurrency(mode: &str) -> usize {
+    match mode {
+        TSOClientRPCModeDefault => 1,
+        TSOClientRPCModeParallel => 2,
+        TSOClientRPCModeParallelFast => 4,
+        _ => 0,
+    }
+}
+
 // StrategyStandard is a choice of variable TiDBPipelinedDmlResourcePolicy,
 // the best performance policy
 pub const StrategyStandard: &str = "standard";

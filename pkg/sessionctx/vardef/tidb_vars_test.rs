@@ -22,6 +22,20 @@ use std::thread;
 use astersql_sessionctx_vardef::*;
 
 #[test]
+fn test_tso_clientrpc_mode_to_concurrency_commit_28be764() {
+    for (mode, expected) in [
+        ("DEFAULT", 1),
+        ("PARALLEL", 2),
+        ("PARALLEL-FAST", 4),
+        ("parallel", 0),
+        ("invalid", 0),
+        ("", 0),
+    ] {
+        assert_eq!(TSOClientRPCModeToConcurrency(mode), expected, "{mode}");
+    }
+}
+
+#[test]
 fn test_tidb_vars_commit_f840673() {
     assert_eq!(TiDBOptEnableSkipScan, "tidb_opt_enable_skip_scan");
     assert!(!DefOptEnableSkipScan);
