@@ -246,3 +246,72 @@ fn TestStatementRUMPPJoinRows() {
         }
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatementRUMPPUnits() {
+    use crate::statement_ru_plan_walk::calculate_statement_ru_plan;
+    use base::PhysicalPlan as _;
+    let context = mpp_test_context();
+    let mut sort = physicalop::PhysicalSort::New(context.clone());
+    sort.set_children(vec![Box::new(physicalop::PhysicalTableScan::New(
+        context.clone(),
+    ))]);
+    let mut sender = physicalop::PhysicalExchangeSender::New(context.clone());
+    sender.set_children(vec![Box::new(sort)]);
+    let mut reader = physicalop::PhysicalTableReader::New(context);
+    reader.StoreType = astersql_kv::StoreType::TiFlash;
+    reader.ReadReqType = physicalop::ReadReqType::MPP;
+    reader.TablePlan = Some(Box::new(sender));
+    let tree = FlattenTypedPhysicalPlan(&reader).unwrap();
+    let ids: Vec<_> = tree.iter().map(|op| op.Origin.id()).collect();
+    for bytes in [0, 300] {
+        let calculate = |columnar: bool| {
+            let stats = execdetails::NewRuntimeStatsColl(None);
+            stats.RecordTiFlashExecutionSummaries(
+                &ids,
+                &[Some(tipb::ExecutorExecutionSummary {
+                    ExecutorId: format!("TableScan_{}", ids[3]),
+                    NumProducedRows: Some(200),
+                    TiflashScanContext: (!columnar).then_some(tipb::TiFlashScanContext {
+                        UserReadBytes: Some(bytes),
+                    }),
+                    ColumnarScanContext: columnar.then_some(tipb::ColumnarScanContext {
+                        UserReadBytes: Some(bytes),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })],
+            );
+            let evidence =
+                snapshot_statement_ru_runtime_evidence(Some(&stats), &ids, None, None, None);
+            let mut calc = StatementRUCalculator::new(StatementRUCalculationSetup {
+                full_report: true,
+                ..Default::default()
+            });
+            assert_eq!(
+                calculate_statement_ru_plan(&tree, 0, &evidence, &mut calc).state,
+                StatementRUOperatorState::Complete
+            );
+            calc.finalize().unwrap()
+        };
+        let expected = calculate(false);
+        let actual = calculate(true);
+        assert_eq!(actual.units, expected.units);
+        assert_eq!(actual.engine_ru, expected.engine_ru);
+        let matrix = actual.report.as_ref().unwrap().matrix();
+        assert_eq!(matrix, expected.report.unwrap().matrix());
+        assert_eq!(
+            matrix
+                .into_iter()
+                .flatten()
+                .fold(StmtUnits::default(), StmtUnits::add),
+            actual.units
+        );
+        assert_eq!(actual.units.scan_bytes, bytes as f64);
+        assert_eq!(
+            actual.calibration_state,
+            crate::statement_ru_result::StatementRUCalibrationState::Incomplete
+        );
+    }
+}

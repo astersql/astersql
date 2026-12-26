@@ -509,7 +509,7 @@ fn go_merge_187_terminal_calculator_adds_response_bytes_once() {
     assert_eq!(calculator.units.frontend_compile_bytes, 5.0);
     assert_eq!(calculator.units.net_bytes, 20.0);
     assert_eq!(
-        calculator.report.unwrap().units[StatementRUEngine::TiKV as usize]
+        calculator.report.unwrap().matrix()[StatementRUEngine::TiKV as usize]
             [StatementRUOperator::CopTransport as usize]
             .net_bytes,
         20.0
@@ -976,12 +976,14 @@ fn go_merge_187_tree_read_path_point_and_forest() {
     assert_eq!(value.units.frontend_compile_bytes, 4.0);
     let report = value.report.unwrap();
     assert_eq!(
-        report.units[StatementRUEngine::TiKV as usize][StatementRUOperator::PointLookup as usize]
+        report.matrix()[StatementRUEngine::TiKV as usize]
+            [StatementRUOperator::PointLookup as usize]
             .scan_bytes,
         80.0
     );
     assert_eq!(
-        report.units[StatementRUEngine::TiKV as usize][StatementRUOperator::PointLookup as usize]
+        report.matrix()[StatementRUEngine::TiKV as usize]
+            [StatementRUOperator::PointLookup as usize]
             .net_bytes,
         14.0
     );
@@ -1234,10 +1236,10 @@ fn go_merge_187_row_and_write_operators() {
         assert_eq!(calculator.units.scan_bytes, 0.0);
         let report = calculator.report.unwrap();
         assert_eq!(
-            report.units[StatementRUEngine::TiDB as usize][label as usize].cpu_work,
+            report.matrix()[StatementRUEngine::TiDB as usize][label as usize].cpu_work,
             work
         );
-        assert!(report.seen[StatementRUEngine::TiDB as usize][label as usize]);
+        assert!(report.slots[StatementRUEngine::TiDB as usize][label as usize] != 0);
         evidence.plans[1].root_rows.Rows = 0;
         let mut calculator = make_calculator();
         assert_eq!(
@@ -1293,7 +1295,9 @@ fn go_merge_187_row_and_write_operators() {
             );
             if state == StatementRUOperatorState::Complete {
                 assert_eq!(calculator.units.cpu_work, work.unwrap());
-                assert!(calculator.report.unwrap().seen[0][StatementRUOperator::Write as usize]);
+                assert!(
+                    calculator.report.unwrap().slots[0][StatementRUOperator::Write as usize] != 0
+                );
             }
         }
     }
@@ -1323,10 +1327,11 @@ fn go_merge_187_row_and_write_operators() {
         if state == StatementRUOperatorState::Complete {
             assert_eq!(calculator.units.scan_bytes, bytes.unwrap_or(0.0));
             assert!(
-                calculator.report.as_ref().unwrap().seen[0][StatementRUOperator::Analyze as usize]
+                calculator.report.as_ref().unwrap().slots[0][StatementRUOperator::Analyze as usize]
+                    != 0
             );
             assert_eq!(
-                calculator.report.unwrap().units[1][StatementRUOperator::Analyze as usize]
+                calculator.report.unwrap().matrix()[1][StatementRUOperator::Analyze as usize]
                     .scan_bytes,
                 bytes.unwrap_or(0.0)
             );
@@ -1500,7 +1505,7 @@ fn go_merge_187_row_and_write_operators_forest_snapshot() {
             if write_statement == 1.0 { 6.0 } else { 0.0 }
         );
         assert_eq!(
-            result.report.unwrap().units[StatementRUEngine::TiKV as usize]
+            result.report.unwrap().matrix()[StatementRUEngine::TiKV as usize]
                 [StatementRUOperator::KVWrite as usize]
                 .write_bytes,
             58.0
@@ -2134,7 +2139,7 @@ fn go_merge_187_mpp_cte_site() {
     );
     let report = calc.report.as_ref().unwrap();
     let sum = report
-        .units
+        .matrix()
         .iter()
         .flatten()
         .fold(StmtUnits::default(), |sum, units| sum.add(*units));
@@ -3718,4 +3723,117 @@ fn port_74dc8d6e87_reader_and_point_backend_scan_bytes() {
         .state(),
         StatementRUOperatorState::Invalid
     );
+}
+
+fn full_report_reader(
+    hash: bool,
+    full_report: bool,
+) -> crate::statement_ru_result::StatementRUFinalizedSnapshot {
+    use crate::statement_ru_plan_walk::{
+        calculate_statement_ru_plan, snapshot_statement_ru_runtime_evidence,
+    };
+    use base::PhysicalPlan as _;
+    let context = ru_join_context();
+    let scan = physicalop::PhysicalTableScan::New(context.clone());
+    let mut reader = physicalop::PhysicalTableReader::New(context.clone());
+    reader.TablePlan = if hash {
+        let mut agg = physicalop::BasePhysicalAgg::New(physicalop::PhysicalSchemaProducer::New(
+            physicalop::NewBasePhysicalPlan(context, "HashAgg", 0),
+        ));
+        agg.GroupByItems = vec![Box::new(astersql_expression::Column::default()); 2];
+        agg.AggFuncs = vec![
+            astersql_expression_aggregation::AggFuncDesc {
+                Filter: None,
+                baseFuncDesc: astersql_expression_aggregation::baseFuncDesc {
+                    Name: "count".into(),
+                    Args: Vec::new(),
+                    RetTp: None,
+                },
+                Mode: Default::default(),
+                HasDistinct: false,
+                OrderByItems: Vec::new(),
+                GroupingID: 0,
+            };
+            3
+        ];
+        let mut agg = physicalop::PhysicalHashAgg {
+            BasePhysicalAgg: agg,
+            TiflashPreAggMode: String::new(),
+        };
+        agg.set_children(vec![Box::new(scan)]);
+        Some(Box::new(agg))
+    } else {
+        Some(Box::new(scan))
+    };
+    let tree = astersql_planner_core::FlattenTypedPhysicalPlan(&reader).unwrap();
+    let ids: Vec<_> = tree.iter().map(|op| op.Origin.id()).collect();
+    let stats = astersql_util_execdetails::execdetails::NewRuntimeStatsColl(None);
+    let mut evidence = snapshot_statement_ru_runtime_evidence(Some(&stats), &ids, None, None, None);
+    for (index, plan) in evidence.plans.iter_mut().enumerate().skip(1) {
+        plan.cop_rows.Rows = if hash && index == 1 { 2 } else { 3 };
+        plan.cop_rows.ObservedSummaries = 1;
+        plan.cop_rows.ExpectedSummaries = if hash { 2 } else { 1 };
+    }
+    evidence.plans[1].scan = Some(astersql_util_execdetails::execdetails::util::ScanDetail {
+        TotalKeys: 1,
+        ProcessedKeys: 1,
+        ProcessedKeysSize: 10,
+        ..Default::default()
+    });
+    let metrics = NewRUV2Metrics();
+    metrics.AddTiKVCoprocessorResponseBytes(20);
+    let mut calc = new_statement_ru_terminal_calculator(
+        Some(&metrics),
+        StatementRUCalculationSetup {
+            frontend_compile_bytes: 11.0,
+            full_report,
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        calculate_statement_ru_plan(&tree, 0, &evidence, &mut calc).state,
+        StatementRUOperatorState::Complete
+    );
+    calc.finalize().unwrap()
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatementRUCalculationTraversal() {
+    let snapshot = full_report_reader(true, true);
+    let matrix = snapshot.report.as_ref().unwrap().matrix();
+    assert_eq!(
+        matrix[StatementRUEngine::TiKV as usize][StatementRUOperator::HashAgg as usize],
+        StmtUnits {
+            cpu_work: 15.0,
+            hash_state_rows: 2.0,
+            operator_num: 1.0,
+            ..Default::default()
+        }
+    );
+    assert_eq!(snapshot.engine_ru.tikv, 49.0);
+    crate::statement_ru_reporting_test::assert_conservation(&snapshot);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatementRUReportingModes() {
+    for full in [false, true] {
+        let snapshot = full_report_reader(false, full);
+        assert_eq!(snapshot.engine_ru.tidb, 12.0);
+        assert_eq!(snapshot.engine_ru.tikv, 31.0);
+        if full {
+            crate::statement_ru_reporting_test::assert_conservation(&snapshot);
+            let matrix = snapshot.report.unwrap().matrix();
+            let kv = &matrix[StatementRUEngine::TiKV as usize];
+            assert_eq!(
+                kv[StatementRUOperator::RangeScan as usize].operator_num,
+                1.0
+            );
+            assert_eq!(kv[StatementRUOperator::Reader as usize].scan_bytes, 10.0);
+        } else {
+            assert!(snapshot.report.is_none());
+        }
+    }
 }

@@ -108,18 +108,19 @@ fn go_merge_197_finalize_applies_tiflash_multiplier_and_freezes_report() {
     assert_eq!(finalized.engine_ru.tidb, 2.0);
     let frozen = finalized.report.unwrap();
     assert_eq!(
-        frozen.units[StatementRUEngine::TiDB as usize][StatementRUOperator::Frontend as usize]
+        frozen.matrix()[StatementRUEngine::TiDB as usize][StatementRUOperator::Frontend as usize]
             .frontend_compile_bytes,
         2.0
     );
     assert_eq!(
-        frozen.units[StatementRUEngine::TiFlash as usize][StatementRUOperator::HashAgg as usize]
+        frozen.matrix()[StatementRUEngine::TiFlash as usize][StatementRUOperator::HashAgg as usize]
             .cpu_work,
         3.0
     );
     assert!(
-        !calculator.report.as_ref().unwrap().seen[StatementRUEngine::TiDB as usize]
+        calculator.report.as_ref().unwrap().slots[StatementRUEngine::TiDB as usize]
             [StatementRUOperator::Frontend as usize]
+            == 0
     );
 }
 
@@ -653,4 +654,27 @@ fn port_74dc8d6e87_backend_scan_bytes() {
             expected
         );
     }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatementRUValueOnlyType() {
+    use crate::statement_ru_reporting::{StatementRUFullReport, StatementRUReportEntry};
+    let StatementRUFullReport {
+        slots,
+        count,
+        inline,
+        overflow,
+    } = StatementRUFullReport::default();
+    let _: [[u8; 23]; 3] = slots;
+    let _: u8 = count;
+    let _: [StatementRUReportEntry; 4] = inline;
+    let _: Vec<StatementRUReportEntry> = overflow;
+    let StatementRUReportEntry {
+        engine,
+        operator,
+        units,
+    } = inline[0];
+    let _: (StatementRUEngine, StatementRUOperator, StmtUnits) = (engine, operator, units);
+    assert!(!std::mem::needs_drop::<StatementRUReportEntry>());
 }

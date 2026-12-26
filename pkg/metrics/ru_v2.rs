@@ -1,5 +1,5 @@
-// Copyright 2026 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2026 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -86,6 +86,13 @@ fn counter_vec(name: &'static str, help: &'static str) -> prometheus::CounterVec
         },
         &[LblType],
     )
+}
+
+/// CounterVec clones share the same descriptor. Keep a clone alive while
+/// comparing this identity, since a new collector can reuse a freed address.
+pub fn unit_vector_identity(vector: &prometheus::CounterVec) -> usize {
+    use ::prometheus::core::Collector;
+    std::ptr::from_ref(vector.desc()[0]) as usize
 }
 
 // InitRUV2Metrics 按 Go 源码顺序初始化 RU v2 指标，最后建立热点标签缓存。

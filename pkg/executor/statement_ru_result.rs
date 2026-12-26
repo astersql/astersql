@@ -167,11 +167,7 @@ impl StatementRUCalculator {
         {
             return None;
         }
-        let report = self.report.as_ref().map(|report| {
-            let mut frozen = report.clone();
-            frozen.add_statement_units(self.units);
-            frozen
-        });
+        let report = self.report.as_ref().map(|report| report.freeze(self.units));
         Some(StatementRUFinalizedSnapshot {
             units: self.units,
             result,
@@ -391,6 +387,9 @@ pub fn install_statement_ru_owner(stmt: &mut crate::adapter::ExecStmt) {
 pub trait StatementRUPublicationSink {
     fn consumption(&self, result: StatementRUEngineResult);
     fn results(&self, snapshot: &StatementRUFinalizedSnapshot);
+    fn unit_vector(&self) -> Option<astersql_metrics::compat_prometheus::CounterVec> {
+        None
+    }
     fn unit(&self, engine: &str, operator: &str, unit: &str, value: f64);
     fn statement(&self, status: &str, reason: &str);
     fn calibration(&self, state: StatementRUCalibrationState, units: StmtUnits);
@@ -479,15 +478,15 @@ impl StatementRUPublicationSink for StatementRUContextSink<'_> {
             &snapshot.sql_type,
         );
     }
+    fn unit_vector(&self) -> Option<astersql_metrics::compat_prometheus::CounterVec> {
+        let _guard = astersql_metrics::metrics::PACKAGE_INIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        astersql_metrics::ru_v2::InitRUV2Metrics();
+        unsafe { (&*std::ptr::addr_of!(astersql_metrics::ru_v2::RUV2Unit)).clone() }
+    }
     fn unit(&self, engine: &str, operator: &str, unit: &str, value: f64) {
-        let counter = {
-            let _guard = astersql_metrics::metrics::PACKAGE_INIT_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            astersql_metrics::ru_v2::InitRUV2Metrics();
-            unsafe { (&*std::ptr::addr_of!(astersql_metrics::ru_v2::RUV2Unit)).clone() }
-        };
-        counter
+        self.unit_vector()
             .expect("RU metrics initialized")
             .with_label_values(&[engine, operator, unit])
             .inc_by(value);
