@@ -3070,11 +3070,11 @@ fn foreign_key_shared_lock_sql_gate_and_persisted_initialization() {
 }
 
 thread_local! {
-    static STATEMENT_RU_POST_COMPILE: std::cell::RefCell<Option<Box<dyn Fn(&astersql_executor::adapter::ExecStmt) -> crate::SessionResult<()>>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static STATEMENT_RU_POST_COMPILE: std::cell::RefCell<Option<Box<dyn Fn(&astersql_executor::adapter::ExecStmt) -> crate::SessionResult<()>>>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
-    static STATEMENT_RU_POST_RUN: std::cell::RefCell<Option<Box<dyn Fn() -> crate::SessionResult<()>>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static STATEMENT_RU_POST_RUN: std::cell::RefCell<Option<Box<dyn Fn() -> crate::SessionResult<()>>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn statement_ru_post_run() -> crate::SessionResult<()> {
@@ -3226,6 +3226,11 @@ fn statement_ru_post_compile_cases(mode: u8) {
                     }
                 );
                 assert_eq!(owner.final_outcome(), StatementRUFinalOutcome::Failure);
+                if fault == 3 && mode != 3 {
+                    assert!(owner.take_terminal_setup().is_none());
+                    assert!(!owner.record_final_outcome(true));
+                    assert_eq!(owner.final_outcome(), StatementRUFinalOutcome::Failure);
+                }
             }
             _ => {
                 assert!(execution.is_err());
@@ -3666,4 +3671,55 @@ fn TestAddUnchangedKeysForLockByRow_GlobalIndexNewTableID() {
         assert_eq!(records, [&expected]);
     }
     session.Execute("rollback").unwrap();
+}
+
+#[test]
+fn statement_ru_result_set_terminal_outcomes_on_adapter_error() {
+    use astersql_executor::statement_ru_plan_walk::StatementRUFinalOutcome;
+    let (domain, session) = crate::runtime::CreateAnalyzeSession().unwrap();
+    session
+        .execute("create table ru_error (id int primary key)")
+        .unwrap();
+    let id = session
+        .PreparePlannedKVSelect("select id from ru_error limit 2", domain.info_schema())
+        .unwrap();
+    let owner = Arc::new(SessionBoundAdapterOwner::new(session));
+    owner
+        .BindPreparedPlannedKVSelect(id, &[], 32, 1024)
+        .unwrap();
+    let mut statement = owner.BuildPreparedExecStmt().unwrap();
+    if statement.StatementCtx.statement_ru_owner.is_none() {
+        astersql_executor::statement_ru_result::install_statement_ru_owner(&mut statement);
+    }
+    let ru = statement.StatementCtx.statement_ru_owner.clone().unwrap();
+    let mut result = statement.Exec().unwrap().unwrap();
+    let error = crate::SessionError::new("statement RU result-set test error");
+    let failed = super::typed_adapter_bridge::finish_adapter_read(
+        &statement,
+        result.as_mut(),
+        Err(error.clone()),
+        true,
+    );
+    assert_eq!(failed.unwrap_err(), error);
+    assert_eq!(
+        owner.Effects().last_error.as_deref(),
+        Some("statement RU result-set test error")
+    );
+    assert_eq!(owner.Effects().slow_queries.len(), 1);
+    assert!(ru.take_terminal_setup().is_none());
+    statement.RecordStatementRUFinalOutcome(true);
+    assert_eq!(ru.final_outcome(), StatementRUFinalOutcome::Failure);
+    domain.close();
+}
+
+#[test]
+fn failed_point_get_has_no_result_set() {
+    let owner = Arc::new(SessionBoundAdapterOwner::new(canonical_dml_session()));
+    let mut statement = point_lock_stmt(owner, "select b from t where a = 1", &[]);
+    statement.isSelectForUpdate = false;
+    let error = statement
+        .Exec()
+        .err()
+        .expect("missing read timestamp must fail PointGet");
+    assert!(error.to_string().contains("typed scan was not bound"));
 }

@@ -2660,3 +2660,7 @@ pub(super) fn derive_materialized_schedule(
 #[cfg(test)]
 #[path = "normal_ddl_create_materialized_view_log_test.rs"]
 mod normal_ddl_create_materialized_view_log_test;
+
+#[cfg(test)]
+#[path = "failed_results_test.rs"]
+pub(super) mod failed_results_test;

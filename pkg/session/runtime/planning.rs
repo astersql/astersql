@@ -2381,20 +2381,16 @@ impl ConcreteSession {
             Ok(())
         })();
         let session_terminal = self.statement_ru_scope_depth.get() != 0;
-        if read.is_err() || !session_terminal {
-            statement.RecordStatementRUFinalOutcome(read.is_ok());
-        }
-        let close = if session_terminal {
-            record_set.Finish()
-        } else {
-            record_set.Close()
-        }
-        .map_err(|error| session_error("close prepared result", error));
+        let terminal = super::typed_adapter_bridge::finish_adapter_read(
+            &statement,
+            record_set.as_mut(),
+            read,
+            session_terminal,
+        );
         if let Some(memory) = &mut memory {
-            memory.exception = read.is_err() || close.is_err();
+            memory.exception = terminal.is_err();
         }
-        read?;
-        close?;
+        terminal?;
         if session_terminal {
             *self.statement_ru_pending.borrow_mut() =
                 Some(super::typed_adapter_bridge::PendingStatementRU {

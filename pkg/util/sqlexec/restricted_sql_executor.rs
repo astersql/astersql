@@ -178,6 +178,7 @@ pub trait SQLExecutor {
     ) -> Result<Vec<Box<dyn RecordSet>>, GoError>;
 
     /// 内部执行（可带参数），至多一个结果集。
+    /// 失败时由执行方关闭已打开的结果集，只返回错误。成功时由调用方关闭返回的结果集。
     fn ExecuteInternal(
         &mut self,
         ctx: &context::Context,
@@ -186,6 +187,7 @@ pub trait SQLExecutor {
     ) -> Result<Option<Box<dyn RecordSet>>, GoError>;
 
     /// 执行已解析的语句节点。
+    /// 失败时由执行方关闭已打开的结果集，只返回错误。成功时由调用方关闭返回的结果集。
     fn ExecuteStmt(
         &mut self,
         ctx: &context::Context,

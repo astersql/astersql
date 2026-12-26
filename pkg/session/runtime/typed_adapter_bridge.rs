@@ -1231,6 +1231,42 @@ impl ConcreteSession {
     }
 }
 
+/// A read or Finish error occurs before the adapter can hand its result to
+/// the session scope. Complete the same terminal here, retaining the first error.
+pub(super) fn finish_adapter_read(
+    statement: &astersql_executor::adapter::ExecStmt,
+    result: &mut dyn astersql_executor::adapter::RecordSet,
+    read: crate::SessionResult<()>,
+    session_terminal: bool,
+) -> crate::SessionResult<()> {
+    if read.is_ok() && !session_terminal {
+        statement.RecordStatementRUFinalOutcome(true);
+        return result
+            .Close()
+            .map_err(|error| super::session_error("close prepared result", error));
+    }
+    let error = match read {
+        Err(error) => {
+            statement.RecordStatementRUFinalOutcome(false);
+            if let Err(finish_error) = result.Finish() {
+                eprintln!("failed to finish statement result: {finish_error}");
+            }
+            error
+        }
+        Ok(()) => match result.Finish() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                statement.RecordStatementRUFinalOutcome(false);
+                crate::SessionError::with_source(format!("finish statement result: {error}"), error)
+            }
+        },
+    };
+    if let Err(close_error) = result.CloseWithError(error.clone().into_shared()) {
+        eprintln!("failed to close statement result: {close_error}");
+    }
+    Err(error)
+}
+
 /// Carry a real executed statement to the session result-set terminal. The
 /// executor has closed, but session cleanup can still fail before publication.
 pub(super) struct PendingStatementRU {
@@ -1296,12 +1332,14 @@ impl SessionStatementRUScope {
         if let Some(mut pending) = pending {
             pending.statement.RecordStatementRUFinalOutcome(false);
             if let Some(mut record_set) = pending.record_set.take() {
-                let _ = record_set.CloseWithError(astersql_errors::New(error.to_string()));
+                if let Err(close_error) = record_set.CloseWithError(error.clone().into_shared()) {
+                    eprintln!("failed to close statement result: {close_error}");
+                }
             } else {
                 let timestamp = pending.statement.Ctx.TransactionStartTS();
                 pending.statement.FinishExecuteStmt(
                     timestamp,
-                    Some(astersql_errors::New(error.to_string())),
+                    Some(error.clone().into_shared()),
                     false,
                 );
             }

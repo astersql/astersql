@@ -15,6 +15,18 @@
 
 use super::*;
 
+impl ConcreteRecordSet {
+    // Buffered results own their rows and iterators. The adapter scope handles
+    // the underlying ExecStmt separately, with this same terminal error.
+    fn close_with_error(mut self, error: &SessionError) {
+        if let Err(close_error) = self.close() {
+            eprintln!("failed to close statement result after {error}: {close_error}");
+        }
+        #[cfg(test)]
+        super::system_session::failed_results_test::observe_failed_close(&mut self, error);
+    }
+}
+
 struct SessionPlanReplaySource<'a>(&'a ConcreteSession);
 
 struct SessionPlanReplayerTaskSource(ConcreteSession);
@@ -839,7 +851,7 @@ impl ConcreteSession {
         }
     }
 
-    fn record_last_query_info(&self, execution: &SessionResult<Option<ConcreteRecordSet>>) {
+    fn record_last_query_info(&self, execution: &SessionResult<()>) {
         let mut state = self.state.borrow_mut();
         let ru_consumption = if astersql_testkit_testfailpoint::is_active(
             "github.com/pingcap/tidb/pkg/executor/mockRUConsumption",
@@ -5233,18 +5245,38 @@ impl ConcreteSession {
                 );
             }
             let mut arbitration = None;
-            let mut execution = match self.begin_statement_memory_arbitration(
-                statement.as_ref(),
-                guard.EffectiveHints(),
-                current_sql,
-                &mut stmt_tracker,
-            ) {
-                Ok(memory_guard) => {
+            // EXPLAIN ANALYZE returns rows for a write. Keep its autocommit
+            // transaction open until the result and statement have both succeeded.
+            let explain_write = explain
+                .filter(|node| node.analyze)
+                .and_then(|node| node.stmt.as_deref())
+                .is_some_and(|child| {
+                    child.as_any().is::<ast::UpdateStmt>()
+                        || child.as_any().is::<ast::DeleteStmt>()
+                        || child.as_any().is::<ast::InsertStmt>()
+                });
+            let mut owns_transaction = false;
+            let mut record_set = None;
+            let mut execution = self
+                .begin_statement_memory_arbitration(
+                    statement.as_ref(),
+                    guard.EffectiveHints(),
+                    current_sql,
+                    &mut stmt_tracker,
+                )
+                .and_then(|memory_guard| {
                     arbitration = memory_guard;
-                    self.execute_statement(statement.as_ref(), Some(current_sql))
-                }
-                Err(error) => Err(error),
-            };
+                    if explain_write
+                        && self.state.borrow().autocommit
+                        && self.state.borrow().transaction.is_none()
+                    {
+                        self.begin_transaction(&ast::BeginStmt::default())?;
+                        owns_transaction = true;
+                    }
+                    // Keep ownership even when a later step changes the outcome to Err.
+                    record_set = self.execute_statement(statement.as_ref(), Some(current_sql))?;
+                    Ok(())
+                });
             #[cfg(test)]
             if execution.is_ok() {
                 if let Err(error) = super::scan_adapter_runtime_test::statement_ru_post_run() {
@@ -5363,6 +5395,12 @@ impl ConcreteSession {
                     &slow_log_items,
                 );
             }
+            if let Err(error) = &execution
+                && error.to_string() == "context canceled"
+                && let Err(killed) = self.sql_killer.HandleSignal()
+            {
+                execution = Err(SessionError::with_source(killed.to_string(), killed));
+            }
             self.record_last_query_info(&execution);
             let statement_memory_charge = if execution.is_ok()
                 && (statement.as_any().is::<ast::InsertStmt>()
@@ -5392,11 +5430,7 @@ impl ConcreteSession {
                     || statement.as_any().is::<ast::ExecuteStmt>()
                     || statement.as_any().is::<ast::ExplainStmt>())
             {
-                let result_rows: u64 = execution
-                    .as_ref()
-                    .ok()
-                    .and_then(|sets| sets.as_ref())
-                    .map_or(0, |set| set.rows.len() as u64);
+                let result_rows: u64 = record_set.as_ref().map_or(0, |set| set.rows.len() as u64);
                 let executes_join = current_sql.to_ascii_lowercase().contains(" join ")
                     || statement
                         .as_any()
@@ -5443,103 +5477,103 @@ impl ConcreteSession {
                 None
             };
             if let Some(error) = cancel_memory_error {
-                stmt_tracker.Detach();
-                *self.last_statement_tracker.borrow_mut() = Some(stmt_tracker);
-                return Err(error);
+                execution = Err(error);
+            } else {
+                stmt_tracker.Consume(statement_memory_charge);
             }
-            stmt_tracker.Consume(statement_memory_charge);
             stmt_tracker.Detach();
             // Retaining only the last detached tracker keeps the action
             // lifecycle inspectable without leaking a session-root child.
             *self.last_statement_tracker.borrow_mut() = Some(stmt_tracker);
             drop(arbitration);
-            match (execution, restore, observation) {
-                (Ok(mut record_set), Ok(()), Ok(())) => {
-                    if let Some(show) = statement.as_any().downcast_ref::<ast::ShowStmt>()
-                        && let Some(predicate) = show.Where.as_ref()
-                        && let Some(record_set) = record_set.as_mut()
-                    {
-                        let columns = record_set
-                            .columns
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>();
-                        let mut filtered = VecDeque::new();
-                        for row in std::mem::take(&mut record_set.rows) {
-                            if Self::show_predicate(predicate, &columns, &row)? {
-                                filtered.push_back(row);
-                            }
-                        }
-                        record_set.rows = filtered;
-                    }
-                    if (statement.as_any().is::<ast::SelectStmt>()
-                        || statement.as_any().is::<ast::ShowStmt>())
-                        && let Some(record_set) = record_set.as_mut()
-                    {
-                        let select_limit = self
-                            .session_vars
-                            .GetSystemVar(astersql_sessionctx_vardef::SQLSelectLimit)
-                            .and_then(|value| value.parse::<u64>().ok())
-                            .unwrap_or(self.session_vars.SelectLimit);
-                        record_set
-                            .truncate_rows(usize::try_from(select_limit).unwrap_or(usize::MAX));
-                    }
-                    if let Some(set) = record_set.as_mut() {
-                        set.found_rows.session = Some(self.session_vars.clone());
-                        set.found_rows.preserve |=
-                            astersql_executor::select::PreserveFoundRows(statement.as_ref());
-                    }
-                    let dml_report = self.state.borrow().last_dml_report.clone();
-                    {
-                        let mut state = self.state.borrow_mut();
-                        if record_set.is_some() {
-                            state.info_row_count = -1;
-                        } else if let Some(report) = dml_report {
-                            state.info_row_count = report.AffectedRows as i64;
-                            if report.AllocCount != 0 && report.LastInsertID != 0 {
-                                state.info_last_insert_id = report.LastInsertID;
-                            }
-                        } else {
-                            state.info_row_count = 0;
+            let mut outcome = execution.and(restore).and(observation);
+            if owns_transaction {
+                let finish = self.finish_transaction(outcome.is_ok());
+                outcome = outcome.and(finish);
+            }
+            let outcome = outcome.and_then(|()| {
+                if let Some(show) = statement.as_any().downcast_ref::<ast::ShowStmt>()
+                    && let Some(predicate) = show.Where.as_ref()
+                    && let Some(record_set) = record_set.as_mut()
+                {
+                    let columns = record_set
+                        .columns
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    let mut filtered = VecDeque::new();
+                    for row in std::mem::take(&mut record_set.rows) {
+                        if Self::show_predicate(predicate, &columns, &row)? {
+                            filtered.push_back(row);
                         }
                     }
-                    if let Some(record_set) = record_set {
-                        record_sets.push(record_set);
+                    record_set.rows = filtered;
+                }
+                if (statement.as_any().is::<ast::SelectStmt>()
+                    || statement.as_any().is::<ast::ShowStmt>())
+                    && let Some(record_set) = record_set.as_mut()
+                {
+                    let select_limit = self
+                        .session_vars
+                        .GetSystemVar(astersql_sessionctx_vardef::SQLSelectLimit)
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(self.session_vars.SelectLimit);
+                    record_set.truncate_rows(usize::try_from(select_limit).unwrap_or(usize::MAX));
+                }
+                if let Some(set) = record_set.as_mut() {
+                    set.found_rows.session = Some(self.session_vars.clone());
+                    set.found_rows.preserve |=
+                        astersql_executor::select::PreserveFoundRows(statement.as_ref());
+                }
+                let dml_report = self.state.borrow().last_dml_report.clone();
+                {
+                    let mut state = self.state.borrow_mut();
+                    if record_set.is_some() {
+                        state.info_row_count = -1;
+                    } else if let Some(report) = dml_report {
+                        state.info_row_count = report.AffectedRows as i64;
+                        if report.AllocCount != 0 && report.LastInsertID != 0 {
+                            state.info_last_insert_id = report.LastInsertID;
+                        }
+                    } else {
+                        state.info_row_count = 0;
                     }
-                    if !is_show_warnings {
-                        let warnings = self.state.borrow().current_warnings.clone();
-                        self.state.borrow_mut().last_warnings = warnings;
-                    }
-                    ru_scope.finish()?;
                 }
-                (Err(error), _, _) => {
-                    let diagnostic = SessionWarning::from_error(&error.clone().into_shared());
-                    if self.sql_dialect() == ast::SqlDialect::MySQL
-                        && diagnostic.code == 3146
-                        && !self
-                            .state
-                            .borrow()
-                            .current_warnings
-                            .iter()
-                            .any(|warning| warning.code == 3146 && warning.level == "Error")
-                    {
-                        self.state.borrow_mut().current_warnings.push(
-                            SessionWarning::error_with_code(diagnostic.code, diagnostic.message),
-                        );
-                    }
-                    let warnings = self.state.borrow().current_warnings.clone();
-                    self.state.borrow_mut().last_warnings = warnings;
-                    ru_scope.fail(&error);
-                    return Err(error);
+                ru_scope.finish()
+            });
+            if let Err(error) = outcome {
+                ru_scope.fail(&error);
+                if let Some(result) = record_set {
+                    result.close_with_error(&error);
                 }
-                (Ok(_), Err(error), _) => {
-                    ru_scope.fail(&error);
-                    return Err(error);
+                let diagnostic = SessionWarning::from_error(&error.clone().into_shared());
+                if self.sql_dialect() == ast::SqlDialect::MySQL
+                    && diagnostic.code == 3146
+                    && !self
+                        .state
+                        .borrow()
+                        .current_warnings
+                        .iter()
+                        .any(|warning| warning.code == 3146 && warning.level == "Error")
+                {
+                    self.state
+                        .borrow_mut()
+                        .current_warnings
+                        .push(SessionWarning::error_with_code(
+                            diagnostic.code,
+                            diagnostic.message,
+                        ));
                 }
-                (Ok(_), Ok(()), Err(error)) => {
-                    ru_scope.fail(&error);
-                    return Err(error);
-                }
+                let warnings = self.state.borrow().current_warnings.clone();
+                self.state.borrow_mut().last_warnings = warnings;
+                return Err(error);
+            }
+            if let Some(result) = record_set {
+                record_sets.push(result);
+            }
+            if !is_show_warnings {
+                let warnings = self.state.borrow().current_warnings.clone();
+                self.state.borrow_mut().last_warnings = warnings;
             }
         }
         Ok(record_sets)

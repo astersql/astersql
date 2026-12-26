@@ -68,6 +68,7 @@ pub trait Session: sessionctx::Context {
         sql: &str,
     ) -> Result<Vec<Box<dyn sqlexec::RecordSet>>, sessionctx::GoError>;
     /// 执行已解析的单条语句 AST。
+    /// 失败时由执行方关闭已打开的结果集，只返回错误。成功时由调用方关闭返回的结果集。
     fn ExecuteStmt(
         &mut self,
         ctx: &sessionctx::ExecutionContext,
@@ -80,6 +81,7 @@ pub trait Session: sessionctx::Context {
         sql: &str,
     ) -> Result<Vec<Box<dyn ast::StmtNode>>, sessionctx::GoError>;
     /// 执行内核内部 SQL（可带类型擦除参数），不走完整客户端协议路径。
+    /// 失败时由执行方关闭已打开的结果集，只返回错误。成功时由调用方关闭返回的结果集。
     fn ExecuteInternal(
         &mut self,
         ctx: &sessionctx::ExecutionContext,

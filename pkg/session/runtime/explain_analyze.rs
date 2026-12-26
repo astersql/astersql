@@ -223,14 +223,12 @@ impl ConcreteSession {
                 }
                 Ok(())
             })();
-            if read.is_err() {
-                exec_stmt.RecordStatementRUFinalOutcome(false);
-            }
-            let close = record_set
-                .Finish()
-                .map_err(|error| session_error("close EXPLAIN ANALYZE result", error));
-            read?;
-            close?;
+            super::typed_adapter_bridge::finish_adapter_read(
+                &exec_stmt,
+                record_set.as_mut(),
+                read,
+                true,
+            )?;
             let scanned_rows = owner.Effects().last_scanned_rows;
             let table = statement
                 .From
