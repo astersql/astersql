@@ -59,3 +59,9 @@ pub use import_mode_switcher::*;
 pub use misc::*;
 pub use restorer::*;
 pub use stubs::*;
+
+#[cfg(test)]
+#[path = "indexrepair/index_repair_test.rs"]
+mod index_repair_test;
+#[path = "indexrepair/index_repair.rs"]
+pub mod indexrepair;

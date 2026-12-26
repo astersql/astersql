@@ -1010,3 +1010,115 @@ fn test_hash_legacy_storage_identity_and_log() {
         assert_eq!(hash(first) == hash(second), equal, "{first} vs {second}");
     }
 }
+
+#[test]
+fn test_global_index_restore_id_selection() {
+    use crate::stubs::{DBReplace, SchemasReplace, TableReplace};
+    let mut mappings = SchemasReplace::default();
+    for (db, filtered) in [(1, false), (2, true)] {
+        let mut schema = DBReplace {
+            FilteredOut: filtered,
+            ..Default::default()
+        };
+        for (old, new, partition, skip) in [
+            (1, 11, 1, false),
+            (2, 2, 22, false),
+            (3, 3, 1, false),
+            (4, 44, 44, true),
+        ] {
+            schema.TableMap.insert(
+                old,
+                TableReplace {
+                    TableID: new,
+                    FilteredOut: skip,
+                    PartitionMap: [(1, partition)].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        mappings.DbReplaceMap.insert(db, schema);
+    }
+    let mut snapshot = remapped_tables(&mappings, true).collect::<Vec<_>>();
+    snapshot.sort();
+    assert_eq!(snapshot, [2, 11]);
+    assert_eq!(remapped_tables(&mappings, false).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn snapshot_repair_checkpoint_skips_import_and_mapping() {
+    use astersql_br_pkg_checkpoint as cp;
+    use astersql_br_pkg_restore::indexrepair::{RepairDomain, RepairSession, model, rec};
+    struct Rebuilt;
+    impl RepairDomain for Rebuilt {
+        fn table(&self, s: &str, t: &str) -> cp::Result<model::TableInfo> {
+            assert_eq!((s, t), ("test", "t"));
+            Ok(model::TableInfo {
+                Indices: vec![model::IndexInfo {
+                    ID: 2,
+                    Name: model::ast::NewCIStr("idx"),
+                    State: model::SchemaState::Public,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        }
+        fn table_by_id(&self, _: i64) -> Option<model::TableInfo> {
+            panic!("unexpected recorder lookup")
+        }
+        fn schema_name(&self, _: i64) -> Option<String> {
+            panic!("unexpected recorder lookup")
+        }
+        fn referred_keys(&self, _: &str, _: &str) -> Vec<rec::ReferredFKInfo> {
+            panic!("unexpected recorder lookup")
+        }
+        fn create_session(&self) -> cp::Result<Box<dyn RepairSession>> {
+            panic!("already repaired")
+        }
+    }
+    let ctx = cp::Context::Background();
+    let manager =
+        cp::NewSnapshotStorageMetaManager(Arc::new(cp::MemStorage::new()), None, 1, "snapshot", 1);
+    manager
+        .SaveCheckpointIngestIndexRepairSQLs(
+            &ctx,
+            &cp::CheckpointIngestIndexRepairSQLs {
+                SQLs: vec![cp::CheckpointIngestIndexRepairSQL {
+                    SchemaName: cp::CIStr::new("test"),
+                    TableName: cp::CIStr::new("t"),
+                    IndexName: "idx".into(),
+                    IndexID: 1,
+                    ..Default::default()
+                }],
+                FKSQLs: vec![],
+            },
+        )
+        .unwrap();
+    let storage = crate::stubs::MemStorage::new();
+    storage.put(
+        crate::stubs::MetaFile,
+        serde_json::to_vec(&crate::stubs::backuppb::BackupMeta {
+            Files: vec![File {
+                Size_: 1024,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut cfg = RestoreConfig {
+        UseCheckpoint: true,
+        RestoreStorage: Some(storage),
+        IndexRepair: Some(Arc::new(RestoreIndexRepair {
+            ctx,
+            domain: Arc::new(Rebuilt),
+            snapshot: Some(Arc::from(manager)),
+            stream: None,
+            mappings: Arc::new(|| panic!("cannot reuse old mappings")),
+        })),
+        ..Default::default()
+    };
+    cfg.Config.PD = vec!["127.0.0.1:2379".into()];
+    cfg.Config.Storage = "local:///snapshot-repair".into();
+    cfg.Config.CheckRequirements = false;
+    RunRestore(&crate::stubs::MemGlue::default(), DBRestoreCmd, &mut cfg).unwrap();
+}

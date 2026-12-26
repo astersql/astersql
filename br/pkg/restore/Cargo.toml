@@ -22,3 +22,10 @@ astersql-br-pkg-restore-utils = { package = "astersql-br-pkg-restore-utils", pat
 astersql-br-pkg-utils-iter = { package = "astersql-br-pkg-utils-iter", path = "../utils/iter" }
 base64 = "0.22"
 sha2 = "0.10"
+astersql-br-pkg-checkpoint = { path = "../checkpoint" }
+astersql-br-pkg-restore-ingestrec = { path = "ingestrec" }
+astersql-errors = { path = "../../../pkg/errors" }
+astersql-meta-model = { path = "../../../pkg/meta/model" }
+astersql-util-sqlescape = { path = "../../../pkg/util/sqlescape" }
+fail = { version = "0.5.1", features = ["failpoints"] }
+serde_json = "1"

@@ -205,6 +205,68 @@ pub fn DefineRestoreCommonFlags(flags: &mut FlagSet) {
     }
 }
 
+use astersql_br_pkg_checkpoint as repair_cp;
+use astersql_br_pkg_restore::indexrepair::{IngestRecorder, RepairDomain, RepairIndexes};
+
+/// Supplied by the owner of the restored schema and the table mapping manager.
+/// Read the mappings after replay, when all partition replacements are known.
+pub struct RestoreIndexRepair {
+    pub ctx: repair_cp::Context,
+    pub domain: Arc<dyn RepairDomain>,
+    pub mappings: Arc<dyn Fn() -> Result<crate::stubs::SchemasReplace> + Send + Sync>,
+    pub snapshot: Option<Arc<dyn repair_cp::SnapshotMetaManager>>,
+    pub stream: Option<Arc<dyn crate::stream::StreamRepairSource>>,
+}
+impl std::fmt::Debug for RestoreIndexRepair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreIndexRepair").finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn remapped_tables(
+    mappings: &crate::stubs::SchemasReplace,
+    snapshot: bool,
+) -> impl Iterator<Item = i64> + '_ {
+    mappings
+        .DbReplaceMap
+        .values()
+        .filter(|db| !db.FilteredOut)
+        .flat_map(|db| db.TableMap.iter())
+        .filter_map(move |(&old, table)| {
+            (!table.FilteredOut
+                && ((snapshot && old != table.TableID)
+                    || table.PartitionMap.iter().any(|(a, b)| a != b)))
+            .then_some(table.TableID)
+        })
+}
+
+impl RestoreIndexRepair {
+    pub(crate) fn record_globals(
+        &self,
+        recorder: &mut IngestRecorder,
+        mappings: &crate::stubs::SchemasReplace,
+        snapshot: bool,
+    ) {
+        for id in remapped_tables(mappings, snapshot) {
+            recorder.AddGlobalIndexes(self.domain.table_by_id(id).as_ref());
+        }
+    }
+
+    fn snapshot_manager(
+        &self,
+        enabled: bool,
+    ) -> Result<Option<&dyn repair_cp::IndexRepairMetaManager>> {
+        if !enabled {
+            return Ok(None);
+        }
+        let manager = self
+            .snapshot
+            .as_deref()
+            .ok_or_else(|| Error::new("snapshot repair checkpoint manager is not configured"))?;
+        Ok(Some(manager))
+    }
+}
+
 /// 完整恢复配置（含 Common 与过滤等）。
 #[derive(Clone, Debug, Default)]
 pub struct RestoreConfig {
@@ -258,6 +320,7 @@ pub struct RestoreConfig {
     pub snapshotRestoreDataSize: u64,
     pub RestoreStartTS: u64,
     pub RestoreID: u64,
+    pub IndexRepair: Option<Arc<RestoreIndexRepair>>,
     pub TiKVConfigControl: Option<Arc<crate::stream::RestoreTiKVConfigControl>>,
 }
 
@@ -1288,6 +1351,7 @@ pub fn RunRestore(g: &dyn Glue, cmdName: &str, cfg: &mut RestoreConfig) -> Resul
         Some(storage) => Arc::new(storage),
         None => crate::common::GetStorage(&cfg.Config.Storage, &cfg.Config)?.1,
     };
+    let restore_config = tweakLocalConfForRestore();
     let result = (|| {
         let (_u, backupMeta) = ReadBackupMeta(MetaFile, &cfg.Config, storage.as_ref())?;
         if backupMeta.IsRawKv || backupMeta.IsTxnKv {
@@ -1302,6 +1366,24 @@ pub fn RunRestore(g: &dyn Glue, cmdName: &str, cfg: &mut RestoreConfig) -> Resul
         g.Record(crate::stubs::RestoreDataSize, archive);
         let needed = EstimateTikvUsage(archive, 3, 3);
         CheckStoreSpace(needed, (needed + 1) as i64, 1)?;
+        let repair = cfg
+            .IndexRepair
+            .as_deref()
+            .filter(|r| r.stream.is_none() && cfg.RestorePhase != 1);
+        let manager = match repair {
+            Some(r) => r.snapshot_manager(cfg.UseCheckpoint)?,
+            None => None,
+        };
+        if let (Some(r), Some(m)) = (repair, manager) {
+            if m.ExistsCheckpointIngestIndexRepairSQLs(&r.ctx)
+                .map_err(|e| Error::new(e.to_string()))?
+            {
+                RepairIndexes(&r.ctx, r.domain.as_ref(), None, Some(m), None)
+                    .map_err(|e| Error::new(e.to_string()))?;
+                SetSuccessStatus(true);
+                return Ok(());
+            }
+        }
         if !backupMeta.Files.is_empty() {
             let mut lifecycle = g.GetRestoreLifecycle(
                 crate::restore_lifecycle::RestoreKind::Snapshot,
@@ -1342,9 +1424,22 @@ pub fn RunRestore(g: &dyn Glue, cmdName: &str, cfg: &mut RestoreConfig) -> Resul
             progress.Close();
             result?;
         }
+        if let Some(r) = repair {
+            let mut recorder = IngestRecorder::New();
+            r.record_globals(&mut recorder, &(r.mappings)()?, true);
+            RepairIndexes(
+                &r.ctx,
+                r.domain.as_ref(),
+                Some(&mut recorder),
+                manager,
+                None,
+            )
+            .map_err(|e| Error::new(format!("failed to rebuild global indexes: {e}")))?;
+        }
         SetSuccessStatus(true);
         Ok(())
     })();
+    restore_config();
     mgr.Close();
     cfg.CloseCheckpointMetaManager();
     result

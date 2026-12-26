@@ -863,3 +863,156 @@ fn test_client_suite_coverage_anchor() {
     // 恒真断言仅作链接锚点。
     assert!(true);
 }
+
+#[test]
+fn TestRepairIngestIndexWithForeignKey() {
+    use astersql_br_pkg_checkpoint::{self as cp, Storage};
+    use astersql_br_pkg_restore::indexrepair::{RepairDomain, RepairSession, model, rec};
+    use model::ast::NewCIStr;
+    #[derive(Clone, Default)]
+    struct Domain(Arc<Mutex<Vec<String>>>);
+    impl RepairDomain for Domain {
+        fn table(&self, s: &str, t: &str) -> cp::Result<TableInfo> {
+            assert_eq!(s, "test");
+            let (id, col, index) = match t {
+                "child" => (1, "pid", "i1"),
+                "parent" => (2, "id", "i2"),
+                _ => panic!(),
+            };
+            let mut table = TableInfo {
+                ID: id,
+                DBID: 10,
+                Name: NewCIStr(t),
+                Columns: vec![model::ColumnInfo {
+                    Name: NewCIStr(col),
+                    ..Default::default()
+                }],
+                Indices: vec![model::IndexInfo {
+                    ID: id,
+                    Name: NewCIStr(index),
+                    State: model::SchemaState::Public,
+                    Columns: vec![model::IndexColumn {
+                        Name: NewCIStr(col),
+                        Length: -1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            if id == 1 {
+                table.ForeignKeys.push(model::FKInfo {
+                    ID: 3,
+                    Name: NewCIStr("fk"),
+                    RefSchema: NewCIStr(s),
+                    RefTable: NewCIStr("parent"),
+                    Cols: vec![NewCIStr("pid")],
+                    RefCols: vec![NewCIStr("id")],
+                    OnDelete: 2,
+                    OnUpdate: 3,
+                    ..Default::default()
+                });
+            }
+            Ok(table)
+        }
+        fn table_by_id(&self, id: i64) -> Option<TableInfo> {
+            self.table("test", if id == 1 { "child" } else { "parent" })
+                .ok()
+        }
+        fn schema_name(&self, _: i64) -> Option<String> {
+            Some("test".into())
+        }
+        fn referred_keys(&self, _: &str, t: &str) -> Vec<rec::ReferredFKInfo> {
+            if t != "parent" {
+                return vec![];
+            }
+            vec![rec::ReferredFKInfo {
+                Cols: vec![rec::CIStr::new("id")],
+                ChildSchema: rec::CIStr::new("test"),
+                ChildTable: rec::CIStr::new("child"),
+                ChildFKName: rec::CIStr::new("fk"),
+            }]
+        }
+        fn create_session(&self) -> cp::Result<Box<dyn RepairSession>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+    impl RepairSession for Domain {
+        fn execute(&mut self, _: &cp::Context, sql: &str) -> cp::Result<()> {
+            if sql != "set @@sql_mode=''" {
+                self.0.lock().unwrap().push(sql.into());
+            }
+            Ok(())
+        }
+    }
+    let ctx = cp::Context::Background();
+    let dom = Domain::default();
+    let manager =
+        cp::NewLogStorageMetaManager(Arc::new(cp::MemStorage::new()), None, 123, "test", 1);
+    let mut client = TEST_NewLogClient(123, 1);
+    let mut recorder = rec::New();
+    for id in [1, 2] {
+        recorder
+            .TryAddJob(
+                Some(&rec::Job {
+                    TableID: id,
+                    Type: rec::ActionType::AddIndex,
+                    State: rec::JobState::Synced,
+                    ReorgMeta: Some(rec::DDLReorgMeta {
+                        ReorgTp: rec::ReorgType::Ingest,
+                    }),
+                    finished_index_args: Some(rec::FinishedModifyIndexArgs {
+                        IndexArgs: vec![rec::IndexArg { IndexID: id }],
+                    }),
+                    ..Default::default()
+                }),
+                false,
+            )
+            .unwrap();
+    }
+    client
+        .RepairIngestIndex(
+            &ctx,
+            &dom,
+            Some(&mut recorder),
+            Some(manager.as_ref()),
+            None,
+        )
+        .unwrap();
+    assert!(!manager.ExistsCheckpointIngestIndexRepairSQLs(&ctx).unwrap());
+    let ddl = std::mem::take(&mut *dom.0.lock().unwrap());
+    assert_eq!(ddl.len(), 6);
+    assert_eq!(ddl[0], "ALTER TABLE `test`.`child` DROP FOREIGN KEY `fk`");
+    for (t, i) in [("child", "i1"), ("parent", "i2")] {
+        let drop = ddl
+            .iter()
+            .position(|sql| sql.ends_with(&format!("DROP INDEX `{i}`")))
+            .unwrap();
+        let add = ddl
+            .iter()
+            .position(|sql| sql.contains(&format!(".`{t}` ADD INDEX `{i}`")))
+            .unwrap();
+        assert!(drop < add && add < 5);
+    }
+    assert_eq!(
+        ddl[5],
+        "ALTER TABLE `test`.`child` ADD CONSTRAINT `fk` FOREIGN KEY (pid) REFERENCES `test`.`parent` (id) ON DELETE CASCADE ON UPDATE SET NULL"
+    );
+    client.useCheckpoint = true;
+    let output = cp::MemStorage::new();
+    client
+        .RepairIngestIndex(
+            &ctx,
+            &dom,
+            Some(&mut recorder),
+            Some(manager.as_ref()),
+            Some(&output),
+        )
+        .unwrap();
+    let plan = manager.LoadCheckpointIngestIndexRepairSQLs(&ctx).unwrap();
+    assert_eq!((plan.SQLs.len(), plan.FKSQLs.len()), (2, 1));
+    let exported = String::from_utf8(output.ReadFile(&ctx, "add-index.sql").unwrap()).unwrap();
+    assert_eq!(exported.matches("ALTER TABLE").count(), 3);
+    assert!(exported.ends_with(&format!("{};\n", ddl[5])));
+    assert_eq!(dom.0.lock().unwrap().len(), 3);
+}

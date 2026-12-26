@@ -1211,3 +1211,22 @@ impl LogClient {
         result
     }
 }
+
+impl LogClient {
+    pub fn RepairIngestIndex(
+        &self,
+        ctx: &astersql_br_pkg_checkpoint::Context,
+        domain: &dyn astersql_br_pkg_restore::indexrepair::RepairDomain,
+        recorder: Option<&mut astersql_br_pkg_restore::indexrepair::IngestRecorder>,
+        manager: Option<&dyn astersql_br_pkg_checkpoint::IndexRepairMetaManager>,
+        output: Option<&dyn astersql_br_pkg_checkpoint::Storage>,
+    ) -> astersql_br_pkg_checkpoint::Result<()> {
+        astersql_br_pkg_restore::indexrepair::RepairIndexes(
+            ctx,
+            domain,
+            recorder,
+            if self.useCheckpoint { manager } else { None },
+            output,
+        )
+    }
+}

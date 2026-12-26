@@ -1099,3 +1099,190 @@ fn stream_restore_initializes_target_ts_before_checkpoint_metadata() {
     assert_eq!(cfg.RestoreTS, 100);
     assert_eq!(stored.RestoredTS, 100);
 }
+
+#[test]
+fn TestWaitUntilSchemaReloadWaitsForTargetVersion() {
+    use std::time::Duration;
+    let ctx = astersql_br_pkg_checkpoint::Context::Background();
+    let mut observations = [
+        (true, Some(9)),
+        (false, None),
+        (false, Some(7)),
+        (false, Some(8)),
+    ]
+    .into_iter();
+    waitUntilSchemaReload(
+        &ctx,
+        8,
+        || observations.next().unwrap(),
+        Duration::ZERO,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(observations.len(), 0);
+    waitUntilSchemaReload(&ctx, 8, || (false, Some(9)), Duration::ZERO, Duration::ZERO).unwrap();
+    for state in [(true, Some(9)), (false, None), (false, Some(7))] {
+        assert!(
+            waitUntilSchemaReload(&ctx, 8, || state, Duration::ZERO, Duration::ZERO)
+                .unwrap_err()
+                .to_string()
+                .contains("failed to wait until schema reload")
+        );
+    }
+    ctx.cancel(astersql_br_pkg_checkpoint::Error::new("cancelled"));
+    assert!(
+        waitUntilSchemaReload(
+            &ctx,
+            8,
+            || panic!("cancelled"),
+            Duration::ZERO,
+            Duration::ZERO
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("cancelled")
+    );
+}
+
+#[test]
+fn stream_repair_waits_before_partial_mode_and_global_index_ddl() {
+    use crate::stubs::{MemGlue, Result};
+    use astersql_br_pkg_checkpoint as cp;
+    use astersql_br_pkg_restore::indexrepair::{RepairDomain, RepairSession, model, rec};
+    use astersql_br_pkg_restore_log_client as log;
+    use std::sync::Mutex;
+    #[derive(Default, Clone)]
+    struct Source(Arc<Mutex<Vec<String>>>);
+    impl Source {
+        fn record(&self, event: &str) {
+            self.0.lock().unwrap().push(event.into());
+        }
+    }
+    impl StreamRepairSource for Source {
+        fn current_storage_schema_version_with_non_empty_diff(&self) -> Result<i64> {
+            self.record("target");
+            Ok(7)
+        }
+        fn lease_expired(&self) -> bool {
+            false
+        }
+        fn loaded_schema_version(&self) -> Option<i64> {
+            self.record("loaded");
+            Some(7)
+        }
+        fn set_table_mode_to_normal(&self, _: &SchemasReplace) -> Result<()> {
+            self.record("normal");
+            Ok(())
+        }
+        fn ingest_recorder(&self) -> Result<rec::IngestRecorder> {
+            self.record("ingest");
+            Ok(rec::New())
+        }
+        fn open_sql_storage(&self, _: &str) -> Result<Arc<dyn cp::Storage>> {
+            panic!("unexpected export")
+        }
+    }
+    impl RepairDomain for Source {
+        fn table(&self, _: &str, _: &str) -> cp::Result<model::TableInfo> {
+            Ok(self.table_by_id(9).unwrap())
+        }
+        fn table_by_id(&self, id: i64) -> Option<model::TableInfo> {
+            assert_eq!(id, 9);
+            Some(model::TableInfo {
+                ID: id,
+                Name: model::ast::NewCIStr("t"),
+                Partition: Some(Default::default()),
+                Columns: vec![model::ColumnInfo {
+                    Name: model::ast::NewCIStr("a"),
+                    ..Default::default()
+                }],
+                Indices: vec![model::IndexInfo {
+                    ID: 1,
+                    Name: model::ast::NewCIStr("g"),
+                    Global: true,
+                    State: model::SchemaState::Public,
+                    Columns: vec![model::IndexColumn {
+                        Name: model::ast::NewCIStr("a"),
+                        Length: -1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        }
+        fn schema_name(&self, _: i64) -> Option<String> {
+            Some("db".into())
+        }
+        fn referred_keys(&self, _: &str, _: &str) -> Vec<rec::ReferredFKInfo> {
+            vec![]
+        }
+        fn create_session(&self) -> cp::Result<Box<dyn RepairSession>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+    impl RepairSession for Source {
+        fn execute(&mut self, _: &cp::Context, sql: &str) -> cp::Result<()> {
+            if sql != "set @@sql_mode=''" {
+                self.record(sql);
+            }
+            Ok(())
+        }
+    }
+    let source = Arc::new(Source::default());
+    let mut cfg = RestoreConfig::default();
+    cfg.Config.ExplicitFilter = true;
+    cfg.RestoreCommonConfig.Online = true;
+    cfg.Config.SwitchModeInterval = std::time::Duration::from_secs(3600);
+    cfg.IndexRepair = Some(Arc::new(crate::restore::RestoreIndexRepair {
+        domain: source.clone(),
+        ctx: cp::Context::Background(),
+        snapshot: None,
+        stream: Some(source.clone()),
+        mappings: Arc::new(|| {
+            let table = TableReplace {
+                TableID: 9,
+                PartitionMap: [(1, 2)].into(),
+                ..Default::default()
+            };
+            let db = DBReplace {
+                TableMap: [(9, table)].into(),
+                ..Default::default()
+            };
+            Ok(SchemasReplace {
+                DbReplaceMap: [(1, db)].into(),
+            })
+        }),
+    }));
+    let inner = MemGlue::default();
+    let glue = crate::restore_lifecycle::RestoreGlue {
+        inner: &inner,
+        factory: Arc::new(|_, _| {
+            let mut runtime = crate::restore_lifecycle_test::fixture_runtime(&[]);
+            runtime.file_sets.clear();
+            Ok(runtime)
+        }),
+    };
+    let mut client = log::TEST_NewLogClient(1, 2);
+    client.sstRestoreManager = Some(log::SstRestoreManager {
+        closed: false,
+        storeCount: 1,
+        replicaCount: 1,
+        workerPoolSize: 2,
+        restorer: None,
+    });
+    let result = restoreStreamBody(&glue, &mut cfg, &mut client);
+    client.Close(&log::stubs::Context::Background());
+    result.unwrap();
+    assert_eq!(
+        source.0.lock().unwrap().as_slice(),
+        [
+            "target",
+            "loaded",
+            "normal",
+            "ingest",
+            "ALTER TABLE `db`.`t` DROP INDEX `g`",
+            "ALTER TABLE `db`.`t` ADD INDEX `g`(`a`) VISIBLE GLOBAL"
+        ]
+    );
+}

@@ -562,12 +562,64 @@ fn prepareStreamRestore(cfg: &mut RestoreConfig) -> Result<()> {
     Ok(())
 }
 
+/// Live metadata supplied by the PiTR replay owner.
+pub trait StreamRepairSource: Send + Sync {
+    fn current_storage_schema_version_with_non_empty_diff(&self) -> Result<i64>;
+    fn lease_expired(&self) -> bool;
+    fn loaded_schema_version(&self) -> Option<i64>;
+    fn set_table_mode_to_normal(&self, mappings: &SchemasReplace) -> Result<()>;
+    fn ingest_recorder(&self) -> Result<astersql_br_pkg_restore::indexrepair::IngestRecorder>;
+    fn open_sql_storage(&self, uri: &str) -> Result<Arc<dyn astersql_br_pkg_checkpoint::Storage>>;
+}
+
+pub(crate) fn waitUntilSchemaReload(
+    ctx: &astersql_br_pkg_checkpoint::Context,
+    target: i64,
+    mut loaded: impl FnMut() -> (bool, Option<i64>),
+    interval: Duration,
+    timeout: Duration,
+) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(e) = ctx.Err() {
+            return Err(Error::new(format!(
+                "failed to wait until schema reload: {e}"
+            )));
+        }
+        let (expired, version) = loaded();
+        if !expired && version.is_some_and(|v| v >= target) {
+            return Ok(());
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(Error::new(format!(
+                "failed to wait until schema reload: timed out waiting for version {target}"
+            )));
+        }
+        std::thread::sleep(interval.min(remaining));
+    }
+}
+
 pub(crate) fn restoreStreamBody(
     g: &dyn Glue,
     cfg: &mut RestoreConfig,
     client: &mut astersql_br_pkg_restore_log_client::LogClient,
 ) -> Result<()> {
     let lifecycle = g.GetRestoreLifecycle(crate::restore_lifecycle::RestoreKind::Stream, &[])?;
+    let repair = cfg.IndexRepair.as_deref().filter(|_| cfg.RestorePhase != 1);
+    let pending = if let Some(r) = repair {
+        let source = r
+            .stream
+            .as_deref()
+            .ok_or_else(|| Error::new("PiTR schema source is not configured"))?;
+        Some((
+            r,
+            source,
+            source.current_storage_schema_version_with_non_empty_diff()?,
+        ))
+    } else {
+        None
+    };
     let count = lifecycle
         .file_sets
         .iter()
@@ -577,7 +629,46 @@ pub(crate) fn restoreStreamBody(
     let reporter = progress.clone();
     let result = lifecycle.RestoreCompactedSST(client, cfg, Arc::new(move |n| reporter.IncBy(n)));
     progress.Close();
-    result
+    result?;
+    if let Some((r, source, target)) = pending {
+        waitUntilSchemaReload(
+            &r.ctx,
+            target,
+            || {
+                if source.lease_expired() {
+                    (true, None)
+                } else {
+                    (false, source.loaded_schema_version())
+                }
+            },
+            Duration::from_secs(1),
+            Duration::from_secs(15 * 60),
+        )?;
+        let mappings = (r.mappings)()?;
+        if cfg.is_partial_restore() {
+            source.set_table_mode_to_normal(&mappings)?;
+        }
+        let mut recorder = source.ingest_recorder()?;
+        r.record_globals(&mut recorder, &mappings, false);
+        let storage = shouldOpenPiTRAddIndexSQLStorage(cfg)
+            .then(|| source.open_sql_storage(&cfg.PiTRAddIndexSQLStorage))
+            .transpose()?;
+        let manager = cfg
+            .TiKVConfigControl
+            .as_ref()
+            .and_then(|control| control.metadata.as_deref())
+            .map(|m| m as &dyn astersql_br_pkg_checkpoint::IndexRepairMetaManager);
+        client
+            .RepairIngestIndex(
+                &r.ctx,
+                r.domain.as_ref(),
+                Some(&mut recorder),
+                manager,
+                storage.as_deref(),
+            )
+            .map_err(|e| Error::new(format!("failed to repair ingest index: {e}")))?;
+    }
+    Ok(())
 }
 
 /// 校验恢复 TS 区间是否落在现有日志 [logMinTS, logMaxTS] 内。
@@ -991,9 +1082,16 @@ pub fn restoreStream(g: &dyn Glue, cfg: &mut RestoreConfig) -> Result<()> {
         .TiKVConfigControl
         .clone()
         .ok_or_else(|| Error::new("stream restore SQL/domain transport is not configured"))?;
+    // Cleanup can replace the operation result when checkpoints are disabled.
+    let mut operation = Ok(());
     restoreStreamWithTiKVConfigControl(cfg, &control, |cfg, client| {
-        restoreStreamBody(g, cfg, client)
-    })
+        let result = restoreStreamBody(g, cfg, client);
+        if cfg.IndexRepair.is_some() {
+            operation = result.clone();
+        }
+        result
+    })?;
+    operation
 }
 
 /// The callback is the existing restore operation, after concurrency adjustment,

@@ -1346,12 +1346,19 @@ dependencies = [
 name = "astersql-br-pkg-restore"
 version = "0.1.0"
 dependencies = [
+ "astersql-br-pkg-checkpoint",
  "astersql-br-pkg-logutil",
+ "astersql-br-pkg-restore-ingestrec",
  "astersql-br-pkg-restore-utils",
  "astersql-br-pkg-utils-iter",
+ "astersql-errors",
+ "astersql-meta-model",
+ "astersql-util-sqlescape",
  "base64 0.22.1",
+ "fail 0.5.1",
  "grpcio",
  "kvproto",
+ "serde_json",
  "sha2 0.10.9",
 ]
 
