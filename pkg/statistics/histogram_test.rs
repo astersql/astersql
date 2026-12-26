@@ -27,6 +27,16 @@ fn histogram() -> Histogram {
 }
 
 #[test]
+fn between_row_count_excludes_repeats_only_when_bucket_end_is_outside_range() {
+    let hist = histogram();
+    let lower = types::NewIntDatum(5);
+    let excluded = hist.BetweenRowCount(&lower, &types::NewIntDatum(6));
+    let included = hist.BetweenRowCount(&lower, &types::NewIntDatum(7));
+    assert_eq!(excluded.MaxEst, 2.0);
+    assert_eq!(included.MaxEst, 3.0);
+}
+
+#[test]
 /// 空直方图内存占用为 0；追加桶后应大于 0。
 fn empty_histogram_has_no_tracking_memory() {
     let field_type = types::NewFieldType(types::mysql::TypeBlob);

@@ -560,8 +560,13 @@ impl Histogram {
             );
         }
         if less_lower != less_upper && lower_bucket == upper_bucket {
-            let bucket_count = self.BucketCount(lower_bucket) as f64;
-            estimate.MaxEst = estimate.MaxEst.max(bucket_count);
+            let bucket = &self.Buckets[lower_bucket];
+            let mut skew_count = self.BucketCount(lower_bucket);
+            // [lower, upper) 未覆盖桶末值时，其重复行不能计入上界。
+            if less_upper <= (bucket.Count - bucket.Repeat) as f64 {
+                skew_count -= bucket.Repeat;
+            }
+            estimate.MaxEst = estimate.MaxEst.max(skew_count as f64);
         }
         estimate
     }

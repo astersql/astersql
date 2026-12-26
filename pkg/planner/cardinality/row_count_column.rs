@@ -305,7 +305,7 @@ pub fn getColumnRowCount(
 }
 
 /// betweenRowCountOnColumn 对应 Go 的 [l, r) 区间估算。
-/// StatsVer 2 在直方图结果上补 TopN 命中数，但只补 Est，不改变 Min/Max 边界。
+/// StatsVer 2 在直方图结果上补 TopN 命中数，同时增加 Est 和 MaxEst，保留直方图的 MinEst。
 pub fn betweenRowCountOnColumn(
     sctx: &dyn planctx::PlanContext,
     c: &statistics::Column,
@@ -323,6 +323,7 @@ pub fn betweenRowCountOnColumn(
         .as_ref()
         .map_or(0, |topn| topn.BetweenCount(&lowEncoded, &highEncoded)) as f64;
     histBetweenCnt.Est += topNCnt;
+    histBetweenCnt.MaxEst += topNCnt;
     histBetweenCnt
 }
 
@@ -408,7 +409,8 @@ pub fn getPseudoRowCountWithPartialStats(
         maxCount += corrSelectivity * tableRowCount;
     }
     totalCount = mathutil::Clamp(totalCount, 1.0, tableRowCount);
-    Ok((totalCount, maxCount))
+    // 不相交的范围可能重复计入同一桶的偏斜上界。
+    Ok((totalCount, maxCount.min(tableRowCount)))
 }
 
 // Go reuses indexRange.Collators[0] for every temporary single-column range.

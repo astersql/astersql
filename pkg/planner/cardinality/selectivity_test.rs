@@ -1042,6 +1042,88 @@ fn TestNewIndexWithLowNDVColumnStats() {
 
 #[test]
 #[allow(non_snake_case)]
+fn TestMissingStatsIndexRangeMaxIncludesTopN() {
+    let mut context = RangeTestContext::default();
+    context.vars.RiskRangeSkewRatio = 0.0;
+    let mut coll = statistics::NewHistColl(1, 1_000, 0, 2, 0);
+    coll.CanNotTriggerLoad = true;
+    let column_stats = |id, ndv, lower, upper, count, repeat, entries: &[(i64, u64)]| {
+        let field = types::NewFieldType(mysql::TypeLonglong);
+        let mut histogram = statistics::NewHistogram(id, ndv, 0, 0, &field, 1, 0);
+        histogram.AppendBucket(
+            &types::NewIntDatum(lower),
+            &types::NewIntDatum(upper),
+            count,
+            repeat,
+        );
+        let mut top = statistics::NewTopN(entries.len());
+        for &(value, frequency) in entries {
+            let key = codec::EncodeKey(chrono_tz::UTC, Vec::new(), vec![types::NewIntDatum(value)])
+                .unwrap();
+            top.AppendTopN(key, frequency);
+        }
+        Box::new(statistics::Column {
+            Histogram: histogram,
+            Info: Some(statistics::ColumnInfo {
+                ID: id,
+                Name: String::new(),
+                FieldType: *field,
+                IsPrimaryKey: false,
+            }),
+            TopN: Some(top),
+            StatsLoadedStatus: statistics::NewStatsFullLoadStatus(),
+            StatsVer: statistics::Version2 as i64,
+            PhysicalID: 1,
+            CMSketch: None,
+            FMSketch: None,
+            IsHandle: false,
+        })
+    };
+    coll.SetCol(1, column_stats(1, 2, 2, 2, 100, 100, &[(1, 900)]));
+    coll.SetCol(2, column_stats(2, 101, 0, 100, 700, 10, &[(15, 300)]));
+
+    // a = 1 AND 10 <= b < 20 命中 TopN 值 15，排除桶末值 100。
+    let column_range = ranger::Range {
+        LowVal: vec![types::NewIntDatum(10)],
+        HighVal: vec![types::NewIntDatum(20)],
+        HighExclude: true,
+        Collators: collate::GetBinaryCollatorSlice(1),
+        ..Default::default()
+    };
+    let index_range = |low, high| ranger::Range {
+        LowVal: vec![types::NewIntDatum(1), types::NewIntDatum(low)],
+        HighVal: vec![types::NewIntDatum(1), types::NewIntDatum(high)],
+        HighExclude: true,
+        Collators: collate::GetBinaryCollatorSlice(2),
+        ..Default::default()
+    };
+    let first = index_range(10, 20);
+    let col = GetRowCountByColumnRanges(&context, &coll, 2, &[&column_range], false).unwrap();
+    assert!((col.Est - 369.0).abs() < 1e-9, "{col:?}");
+    assert!((col.MinEst - 69.0).abs() < 1e-9, "{col:?}");
+    assert_eq!(col.MaxEst, 990.0);
+
+    let columns = [&column(1, 1), &column(2, 2)];
+    let index = GetRowCountByIndexRanges(&context, &coll, 3, &[&first], &columns).unwrap();
+    assert!((index.Est - 369.0 * 0.9_f64.sqrt()).abs() < 1e-9, "{index:?}");
+    assert_eq!(index.MaxEst, 900.0);
+
+    // 两段不相交的范围共享同一桶，合计上界不能超过表行数。
+    coll.SetCol(
+        2,
+        column_stats(2, 103, 0, 100, 400, 10, &[(15, 300), (35, 300)]),
+    );
+    let other = index_range(30, 40);
+    let index = GetRowCountByIndexRanges(&context, &coll, 3, &[&first, &other], &columns).unwrap();
+    assert!(
+        (index.Est - 2.0 * 339.0 * 0.9_f64.sqrt()).abs() < 1e-9,
+        "{index:?}"
+    );
+    assert_eq!(index.MaxEst, 1_000.0);
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn TestMissingStatsIndexWithVirtualColumn() {
     let context = RangeTestContext::default();
     let mut coll = statistics::NewHistColl(1, 1_000, 0, 1, 0);
