@@ -95,6 +95,55 @@ pub(super) fn ensure_refresh_schema(session: &ConcreteSession) -> SessionResult<
     Ok(())
 }
 
+// Run under the advisory lock, before history insertion or shadow DDL.
+pub(super) fn check_out_of_place_mlog_schema(
+    session: &ConcreteSession,
+    schema: astersql_infoschema::SchemaRef,
+    table: &astersql_meta_model::TableInfo,
+    database: &str,
+) -> SessionResult<()> {
+    let Some(id) = table
+        .MaterializedViewBase
+        .as_ref()
+        .map(|b| b.MLogID)
+        .filter(|id| *id != 0)
+    else {
+        return Ok(());
+    };
+    let log = schema
+        .TableByID(id)
+        .ok_or_else(|| {
+            let name = astersql_meta_model::MaterializedViewLogTableName(&table.Name);
+            SessionError::new(format!(
+                "[schema:1146]Table '{database}.{}' doesn't exist",
+                name.O
+            ))
+        })?
+        .ModelMeta()
+        .map_err(|e| SessionError::new(e.to_string()))?;
+    let changing = |log: &astersql_meta_model::TableInfo| {
+        log.Columns
+            .iter()
+            .any(|c| c.State != astersql_meta_model::StatePublic)
+    };
+    // A paused atomic batch has not published its intermediate columns yet.
+    if changing(&log)
+        || RUNTIME_DDL_JOBS.lock().unwrap().active.values().any(|job| {
+            job.domain_id == Arc::as_ptr(&session.domain) as usize
+                && job
+                    .table_info
+                    .as_ref()
+                    .is_some_and(|pending| pending.ID == id && changing(pending))
+        })
+    {
+        return Err(SessionError::new(format!(
+            "[executor:8182]cannot refresh materialized view {database}.{} complete OUT OF PLACE: materialized view log schema change is in progress, please retry later",
+            table.Name.O
+        )));
+    }
+    Ok(())
+}
+
 fn check_output_log(
     table: &astersql_meta_model::TableInfo,
     database: &str,
@@ -654,22 +703,23 @@ impl RefreshMaterializedViewExec {
                     .is_none_or(|value| value != "1")
                 {
                     return Err(SessionError::new(format!(
-                        "another refresh or materialized view log creation is running for materialized view {database}.{}, please retry later",
+                        "[executor:8182]another refresh or materialized view log creation is running for materialized view {database}.{}, please retry later",
                         table.Name.O
                     )));
                 }
                 acquired_lock = true;
                 ensure_refresh_schema(&self.session)?;
-                let table = self
-                    .session
-                    .domain
-                    .info_schema()
+                let current = self.session.domain.info_schema();
+                let table = current
                     .TableByID(table.ID)
                     .ok_or_else(|| {
                         SessionError::new("refresh materialized view target does not exist")
                     })?
                     .ModelMeta()
                     .map_err(|e| SessionError::new(e.to_string()))?;
+                if mode == Mode::CompleteOutOfPlace {
+                    check_out_of_place_mlog_schema(&self.session, current, &table, &database)?;
+                }
                 check_output_log(&table, &database, mode)?;
                 fault("mockRefreshMaterializedViewErrorBeforeInsertHist")?;
                 let locked = if mode == Mode::CompleteOutOfPlace {

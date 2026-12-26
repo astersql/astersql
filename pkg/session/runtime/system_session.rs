@@ -646,10 +646,40 @@ impl astersql_domain_crossks::SessionPool for SystemSessionPool {
     }
 }
 
-struct RefreshLock {
+pub(super) struct RefreshLock {
     key: (u64, String),
     owner: u64,
 }
+impl RefreshLock {
+    pub(super) fn worker_id() -> u64 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn acquire(domain: &Arc<Domain>, owner: u64, schema: i64, id: i64) -> Option<Self> {
+        let key = (
+            super::runtime_domain_id(domain),
+            astersql_util_mviewutil::refresh_advisory_lock_name(schema, id),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            {
+                let mut locks = super::system_query::RUNTIME_USER_LOCKS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let std::collections::hash_map::Entry::Vacant(entry) = locks.entry(key.clone()) {
+                    entry.insert((owner, 1));
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Some(RefreshLock { key, owner })
+    }
+}
+
 impl Drop for RefreshLock {
     fn drop(&mut self) {
         super::system_query::RUNTIME_USER_LOCKS
@@ -1475,33 +1505,12 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
     }
 
     fn lock_mview_refresh(&mut self, schema: i64, id: i64) -> Result<bool, String> {
-        let key = (
-            super::runtime_domain_id(&self.0.domain),
-            astersql_util_mviewutil::refresh_advisory_lock_name(schema, id),
-        );
-        let owner = self.0.connection_id();
         let mut guard = self.5.lock().unwrap();
         if guard.is_some() {
             return Err("worker already holds a refresh lock".into());
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            {
-                let mut locks = super::system_query::RUNTIME_USER_LOCKS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let std::collections::hash_map::Entry::Vacant(entry) = locks.entry(key.clone()) {
-                    entry.insert((owner, 1));
-                    break;
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                return Ok(false);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        *guard = Some(RefreshLock { key, owner });
-        Ok(true)
+        *guard = RefreshLock::acquire(&self.0.domain, self.0.connection_id(), schema, id);
+        Ok(guard.is_some())
     }
     fn derive_create_mlog_schedule(
         &mut self,

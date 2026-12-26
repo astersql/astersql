@@ -5118,3 +5118,379 @@ fn output_mlog_conflicts_with_active_refresh() {
         }
     }
 }
+
+static MLOG_ADD_CASE: Mutex<()> = Mutex::new(());
+
+fn mlog_add_fixture() -> (Fixture, ConcreteSession, String) {
+    let (f, session) = super::mview_sql_ddl_test::setup(&[
+        "create table src_add(a int not null,b int not null)",
+        "insert into src_add values (1,10)",
+        "create materialized view log on src_add(a,b)",
+        "create materialized view mv_runtime(a,s,cnt) refresh fast as select a,sum(b),count(1) from src_add group by a",
+        "create materialized view log on mv_runtime(a)",
+        "insert into src_add values (2,20)",
+    ]);
+    let mv = f.domain.table_by_name("test", "mv_runtime").unwrap();
+    let lock = astersql_util_mviewutil::refresh_advisory_lock_name(f.db, mv.ID);
+    (f, session, lock)
+}
+
+fn mlog_control(f: &Fixture) -> ConcreteSession {
+    let control = ConcreteSession::new(f.domain.clone());
+    query(&control, "use test");
+    query(&control, "set tidb_mview_enable=on");
+    control
+}
+
+struct DuringRefresh<F>(Option<F>);
+impl<F: FnOnce()> StepObserver for DuringRefresh<F> {
+    fn on_step_start(&mut self, _: &ObserveStep, _: SystemTime) {
+        if let Some(action) = self.0.take() {
+            action();
+        }
+    }
+    fn on_step_end(&mut self, _: &ObserveStep, _: SystemTime, _: Option<&str>) {}
+    fn on_step_plan_rows(&mut self, _: &ObserveStep, _: Vec<Vec<String>>) {}
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAlterMaterializedViewLogAddColumnRefreshConflict() {
+    let _serial = MLOG_ADD_CASE.lock().unwrap();
+    for mode in ["fast", "complete delta apply", "complete out of place"] {
+        for columns in ["s", "s,cnt"] {
+            let (f, s, lock) = mlog_add_fixture();
+            let other = mlog_control(&f);
+            let alter = format!("alter materialized view log on mv_runtime add column ({columns})");
+            let conflict = || {
+                let err = other.execute(&alter).err().unwrap().to_string();
+                assert!(
+                    err.contains("8182") && err.contains("materialized view refresh is running"),
+                    "{err}"
+                );
+                let log = f.domain.table_by_name("test", "$mlog$mv_runtime").unwrap();
+                assert_eq!(log.Columns.len(), 3);
+                assert_eq!(
+                    log.MaterializedViewLog.as_ref().unwrap().Columns,
+                    [ast::NewCIStr("a")]
+                );
+                assert_eq!(
+                    f.reader()
+                        .get_table(f.db, log.ID)
+                        .unwrap()
+                        .unwrap()
+                        .Columns
+                        .len(),
+                    3
+                );
+                let jobs = RUNTIME_DDL_JOBS.lock().unwrap();
+                let job = jobs
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|j| {
+                        j.domain_id == Arc::as_ptr(&f.domain) as usize
+                            && j.table == "$mlog$mv_runtime"
+                    })
+                    .unwrap();
+                assert_eq!(job.state, "cancelled");
+            };
+            if mode == "complete out of place" {
+                // The existing OOP cutover rejects public output logs. Hold
+                // its actual advisory lock across the competing SQL instead.
+                assert_eq!(
+                    query(&s, &format!("select get_lock('{lock}',1)"))[0][0],
+                    "1"
+                );
+                conflict();
+                assert_eq!(
+                    query(&s, &format!("select release_lock('{lock}')"))[0][0],
+                    "1"
+                );
+            } else {
+                let mut observer = DuringRefresh(Some(conflict));
+                run(&s, mode, &mut observer).1.unwrap();
+                assert!(observer.0.is_none());
+            }
+            query(&other, &alter);
+            query(&s, "insert into src_add values (3,30)");
+            query(&s, "refresh materialized view mv_runtime fast");
+            assert_eq!(
+                query(&s, "select a,s from `$mlog$mv_runtime` where a=3"),
+                vec![vec!["3", "30"]]
+            );
+            query(&s, "update src_add set b=31 where a=3");
+            query(&s, "refresh materialized view mv_runtime fast");
+            assert_eq!(
+                query(
+                    &s,
+                    "select s from `$mlog$mv_runtime` where a=3 and `_MLOG$_DML_TYPE`='U' order by s"
+                ),
+                vec![vec!["30"], vec!["31"]]
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAlterMaterializedViewLogAddColumnRefreshLockLifetime() {
+    let _serial = MLOG_ADD_CASE.lock().unwrap();
+    use astersql_testkit_testfailpoint::enable_value_call;
+    for columns in ["s", "s,cnt"] {
+        for rollback in [false, true] {
+            let (f, s, lock) = mlog_add_fixture();
+            let domain = f.domain.clone();
+            let cancel = rollback.then(|| {
+                enable_value_call(
+                    "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+                    move |raw| {
+                        let Ok(job) = serde_json::from_str::<serde_json::Value>(raw) else {
+                            return;
+                        };
+                        if job["table"] == "$mlog$mv_runtime" {
+                            query(
+                                &ConcreteSession::new(domain.clone()),
+                                &format!("admin cancel ddl jobs {}", job["id"]),
+                            );
+                        }
+                    },
+                )
+            });
+            let domain = f.domain.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sync = enable_value_call(
+                "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
+                move |name| {
+                    if name != "$mlog$mv_runtime" {
+                        return;
+                    }
+                    let other = ConcreteSession::new(domain.clone());
+                    query(&other, "use test");
+                    query(&other, "set tidb_mview_enable=on");
+                    let err = other
+                        .execute("refresh materialized view mv_runtime fast")
+                        .err()
+                        .unwrap();
+                    tx.send(err.to_string()).unwrap();
+                },
+            );
+            let result = s.execute(&format!(
+                "alter materialized view log on mv_runtime add column ({columns})"
+            ));
+            drop((cancel, sync));
+            let err = rx.try_recv().unwrap();
+            assert!(err.contains("8182"), "{err}");
+            if rollback {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("Cancelled DDL job")
+                );
+            } else {
+                result.unwrap();
+            }
+            let log = f.domain.table_by_name("test", "$mlog$mv_runtime").unwrap();
+            assert_eq!(
+                log.Columns.len(),
+                3 + if rollback {
+                    0
+                } else {
+                    columns.split(',').count()
+                }
+            );
+            assert_eq!(
+                query(&s, &format!("select get_lock('{lock}',1)"))[0][0],
+                "1"
+            );
+            assert_eq!(
+                query(&s, &format!("select release_lock('{lock}')"))[0][0],
+                "1"
+            );
+            query(&s, "refresh materialized view mv_runtime fast");
+        }
+    }
+}
+
+fn assert_intermediate_mlog_rejected(s: &ConcreteSession, lock: &str) {
+    let err = s
+        .execute("refresh materialized view mv_runtime complete out of place")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        err.contains("8182") && err.contains("materialized view log schema change is in progress"),
+        "{err}"
+    );
+    // A second owner must be able to acquire the lock, not just re-enter it.
+    let probe = ConcreteSession::new(s.domain.clone());
+    probe
+        .connection_id
+        .store(71234, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        query(&probe, &format!("select get_lock('{lock}',1)"))[0][0],
+        "1"
+    );
+    assert_eq!(
+        query(&probe, &format!("select release_lock('{lock}')"))[0][0],
+        "1"
+    );
+    assert_eq!(
+        query(
+            s,
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='test' AND table_name LIKE '__mv_shadow_%'"
+        )[0][0],
+        "0"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh() {
+    use astersql_meta_model::{StateDeleteOnly, StateWriteOnly, StateWriteReorganization};
+    use astersql_testkit_testfailpoint::enable_value_call;
+    use std::sync::mpsc;
+    let _serial = MLOG_ADD_CASE.lock().unwrap();
+    let timeout = Duration::from_secs(15);
+    for (columns, state, started, mode) in [
+        ("s", StateDeleteOnly, 1, "fast"),
+        ("s", StateWriteOnly, 1, "complete delta apply"),
+        ("s", StateWriteReorganization, 1, "fast"),
+        ("s,cnt", StateWriteReorganization, 2, "fast"),
+        ("s,cnt", StateWriteReorganization, 2, "complete delta apply"),
+        ("s,cnt", StateWriteReorganization, 1, "fast"),
+        ("s,cnt", StateWriteReorganization, 1, "complete delta apply"),
+    ] {
+        let (f, s, lock) = mlog_add_fixture();
+        let control = mlog_control(&f);
+        let domain = f.domain.clone();
+        let (paused, ready) = mpsc::channel();
+        let pause = enable_value_call(
+            "github.com/pingcap/tidb/pkg/ddl/afterMLogColumnState",
+            move |raw| {
+                let job: serde_json::Value = serde_json::from_str(raw).unwrap();
+                let subs = job["subjobs"].as_array().unwrap();
+                if job["table"] == "$mlog$mv_runtime"
+                    && subs.len() == started
+                    && subs.last().unwrap()[1] == serde_json::json!(state)
+                {
+                    let id = job["id"].as_i64().unwrap();
+                    query(
+                        &ConcreteSession::new(domain.clone()),
+                        &format!("admin pause ddl jobs {id}"),
+                    );
+                    paused.send(id).unwrap();
+                }
+            },
+        );
+        let domain = f.domain.clone();
+        let (done, finished) = mpsc::channel();
+        let ddl = std::thread::spawn(move || {
+            let session = ConcreteSession::new(domain);
+            query(&session, "use test");
+            query(&session, "set tidb_mview_enable=on");
+            let result = session.execute(&format!(
+                "alter materialized view log on mv_runtime add column ({columns})"
+            ));
+            let _ = done.send(result.map(|_| ()).map_err(|e| e.to_string()));
+        });
+        let id = ready.recv_timeout(timeout).unwrap();
+        drop(pause);
+        struct Resume<'a>(&'a ConcreteSession, i64);
+        impl Drop for Resume<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.execute(&format!("admin resume ddl jobs {}", self.1));
+            }
+        }
+        let cleanup = Resume(&control, id);
+        let key = (runtime_domain_id(&f.domain), lock.clone());
+        let deadline = std::time::Instant::now() + timeout;
+        while super::system_query::RUNTIME_USER_LOCKS
+            .lock()
+            .unwrap()
+            .contains_key(&key)
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_intermediate_mlog_rejected(&control, &lock);
+        let (wait, observed) = mpsc::channel();
+        let hook = enable_value_call(
+            "github.com/pingcap/tidb/pkg/ddl/mlogAddColumnRefreshLockWait",
+            move |value| {
+                if value == id.to_string() {
+                    let jobs = RUNTIME_DDL_JOBS.lock().unwrap();
+                    let job = &jobs.active[&id];
+                    let _ = wait.send((job.state.clone(), job.detail.clone(), job.cancelled));
+                }
+            },
+        );
+        let mut observer = DuringRefresh(Some(|| {
+            query(&control, &format!("admin resume ddl jobs {id}"));
+            for _ in 0..3 {
+                let (state, detail, cancelled) = observed.recv_timeout(timeout).unwrap();
+                assert_eq!(state, "running");
+                assert!(detail.contains("8182") && !cancelled);
+                assert!(finished.try_recv().is_err());
+            }
+        }));
+        run(&s, mode, &mut observer).1.unwrap();
+        assert!(observer.0.is_none());
+        drop((cleanup, hook));
+        finished.recv_timeout(timeout).unwrap().unwrap();
+        ddl.join().unwrap();
+        let log = f.domain.table_by_name("test", "$mlog$mv_runtime").unwrap();
+        assert!(
+            log.Columns
+                .iter()
+                .all(|c| c.State == astersql_meta_model::StatePublic)
+        );
+        assert_eq!(log.Columns.len(), 3 + columns.split(',').count());
+        let mv = f.domain.table_by_name("test", "mv_runtime").unwrap();
+        super::mview_refresh::check_out_of_place_mlog_schema(
+            &s,
+            f.domain.info_schema(),
+            &mv,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(
+            query(&s, "select * from mv_runtime order by a"),
+            vec![vec!["1", "10", "1"], vec!["2", "20", "1"]]
+        );
+    }
+}
+
+#[test]
+fn test_execute_refresh_materialized_view_commit_357915c() {
+    let _serial = MLOG_ADD_CASE.lock().unwrap();
+    let (f, s, lock) = mlog_add_fixture();
+    let old = f.domain.info_schema();
+    let mut mv = (*f.domain.table_by_name("test", "mv_runtime").unwrap()).clone();
+    let check = |table: &astersql_meta_model::TableInfo| {
+        super::mview_refresh::check_out_of_place_mlog_schema(&s, old.clone(), table, "test")
+    };
+    check(&mv).unwrap();
+    mv.MaterializedViewBase.as_mut().unwrap().MLogID = i64::MAX;
+    let missing = check(&mv).unwrap_err().to_string();
+    assert!(missing.contains("1146") && missing.contains("$mlog$mv_runtime"));
+    mv.MaterializedViewBase.as_mut().unwrap().MLogID = 0;
+    check(&mv).unwrap();
+    mv.MaterializedViewBase = None;
+    check(&mv).unwrap();
+    let mut log = (*f.domain.table_by_name("test", "$mlog$mv_runtime").unwrap()).clone();
+    let mut pending = log.Columns[0].clone();
+    pending.Name = ast::NewCIStr("s");
+    pending.ID = log.MaxColumnID + 1;
+    log.MaxColumnID = pending.ID;
+    pending.Offset = log.Columns.len() as isize;
+    pending.State = astersql_meta_model::StateWriteReorganization;
+    log.Columns.push(pending);
+    save_meta(&f, log);
+    let version = old.SchemaMetaVersion();
+    f.domain.info_cache().Upsert(old, 0)();
+    assert_intermediate_mlog_rejected(&s, &lock);
+    assert!(f.domain.info_schema().SchemaMetaVersion() > version);
+}

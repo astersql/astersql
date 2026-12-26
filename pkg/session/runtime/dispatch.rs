@@ -2228,6 +2228,8 @@ impl ConcreteSession {
                 admin.statement_type,
                 ast::AdminStmtType::ShowDdlJobs
                     | ast::AdminStmtType::AlterDdlJob
+                    | ast::AdminStmtType::PauseDdlJobs
+                    | ast::AdminStmtType::ResumeDdlJobs
                     | ast::AdminStmtType::CancelDdlJobs
             )
         {

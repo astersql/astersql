@@ -320,12 +320,117 @@ impl ConcreteSession {
             );
             runtime_ddl_cancelled(id)
         };
-        let result = self
-            .domain
-            .ddl_add_mlog_columns(&db, &base, &log, &columns, &cancelled)
-            .map_err(|e| session_error("ALTER MATERIALIZED VIEW LOG ADD COLUMN", e));
+        // Keep the worker lock until publication (or rollback) and job cleanup.
+        let mut lock = None;
+        let result = (|| {
+            if base.MaterializedView.is_some() {
+                let owner = system_session::RefreshLock::worker_id();
+                let mut pending = (*log).clone();
+                lock = Some(self.lock_mlog_add(owner, id, &db, &base, &pending)?);
+                // The runtime commits the batch atomically. Keep intermediate
+                // columns on the scheduling claim, outside the KV transaction,
+                // so a pause can release the worker without blocking refresh.
+                for column in &columns {
+                    pending.Columns.push(column.clone());
+                    for state in [
+                        astersql_meta_model::StateDeleteOnly,
+                        astersql_meta_model::StateWriteOnly,
+                        astersql_meta_model::StateWriteReorganization,
+                    ] {
+                        pending.Columns.last_mut().unwrap().State = state;
+                        attach_runtime_ddl_table_info(id, pending.clone());
+                        let checkpoint = serde_json::json!({
+                            "id": id, "table": name.L, "type": kind,
+                            "subjobs": pending.Columns[log.Columns.len()..].iter()
+                                .map(|c| (&c.Name.L,c.State)).collect::<Vec<_>>()
+                        });
+                        astersql_testkit_testfailpoint::inject_value(
+                            "github.com/pingcap/tidb/pkg/ddl/afterMLogColumnState",
+                            &checkpoint.to_string(),
+                        );
+                        let mut jobs = RUNTIME_DDL_JOBS.lock().unwrap();
+                        while jobs.active[&id].state == "paused" && !jobs.active[&id].cancelled {
+                            drop(lock.take());
+                            jobs = RUNTIME_DDL_CHANGED
+                                .wait_while(jobs, |jobs| {
+                                    let job = &jobs.active[&id];
+                                    job.state == "paused" && !job.cancelled
+                                })
+                                .unwrap();
+                            drop(jobs);
+                            lock = Some(self.lock_mlog_add(owner, id, &db, &base, &pending)?);
+                            jobs = RUNTIME_DDL_JOBS.lock().unwrap();
+                        }
+                        let job = jobs.active.get_mut(&id).unwrap();
+                        if pending.Columns.len() == log.Columns.len() + columns.len()
+                            && state == astersql_meta_model::StateWriteReorganization
+                        {
+                            job.table_info = None;
+                        }
+                        if job.cancelled {
+                            return Err(SessionError::new("[ddl:8214]Cancelled DDL job"));
+                        }
+                    }
+                }
+            }
+            self.domain
+                .ddl_add_mlog_columns(&db, &base, &log, &columns, &cancelled)
+                .map_err(|e| session_error("ALTER MATERIALIZED VIEW LOG ADD COLUMN", e))
+        })();
+        if lock.is_some() {
+            astersql_testkit_testfailpoint::inject_value(
+                "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
+                &name.L,
+            );
+        }
         guard.finish(&result);
+        drop(lock);
         result
+    }
+
+    fn lock_mlog_add(
+        &self,
+        owner: u64,
+        id: i64,
+        db: &str,
+        base: &astersql_meta_model::TableInfo,
+        log: &astersql_meta_model::TableInfo,
+    ) -> SessionResult<system_session::RefreshLock> {
+        let conflict = format!(
+            "[executor:8182]cannot alter materialized view log on {db}.{}: materialized view refresh is running, please retry later",
+            base.Name.O
+        );
+        loop {
+            if let Some(lock) =
+                system_session::RefreshLock::acquire(&self.domain, owner, base.DBID, base.ID)
+            {
+                update_runtime_ddl_detail(id, "running");
+                return Ok(lock);
+            }
+            // A StateNone proxy can follow another sub-job that already
+            // staged a column. Only a pristine job may surrender its claim.
+            if log
+                .Columns
+                .iter()
+                .all(|c| c.State == astersql_meta_model::StatePublic)
+            {
+                RUNTIME_DDL_JOBS
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get_mut(&id)
+                    .unwrap()
+                    .cancelled = true;
+                return Err(SessionError::new(conflict));
+            }
+            // Expected wait for the running ADD COLUMN or multi-schema parent.
+            // Retry here without passing through DDL failure accounting.
+            update_runtime_ddl_detail(id, &conflict);
+            astersql_testkit_testfailpoint::inject_value(
+                "github.com/pingcap/tidb/pkg/ddl/mlogAddColumnRefreshLockWait",
+                &id.to_string(),
+            );
+        }
     }
 
     pub(super) fn execute_alter_mlog_purge(

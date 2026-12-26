@@ -573,7 +573,9 @@ impl ConcreteSession {
                 }
                 return Ok(None);
             }
-            ast::AdminStmtType::CancelDdlJobs => {
+            ast::AdminStmtType::PauseDdlJobs
+            | ast::AdminStmtType::ResumeDdlJobs
+            | ast::AdminStmtType::CancelDdlJobs => {
                 let mut jobs = RUNTIME_DDL_JOBS
                     .lock()
                     .expect("runtime DDL jobs lock poisoned");
@@ -586,8 +588,27 @@ impl ConcreteSession {
                                 && Weak::ptr_eq(&job.domain, &Arc::downgrade(&self.domain))
                         })
                         .ok_or_else(|| SessionError::new(format!("DDL job {id} is not running")))?;
-                    job.cancelled = true;
-                    job.detail = "cancelling".to_owned();
+                    if statement.statement_type == ast::AdminStmtType::CancelDdlJobs {
+                        job.cancelled = true;
+                        job.detail = "cancelling".to_owned();
+                    } else if job
+                        .table_info
+                        .as_ref()
+                        .is_some_and(|log| log.MaterializedViewLog.is_some())
+                        && matches!(job.kind.as_str(), "add column" | "multi schema change")
+                        && !job.cancelled
+                    {
+                        job.state = if statement.statement_type == ast::AdminStmtType::PauseDdlJobs
+                        {
+                            "paused"
+                        } else {
+                            "running"
+                        }
+                        .to_owned();
+                    } else {
+                        return Err(SessionError::new("unsupported ADMIN DDL statement"));
+                    }
+                    RUNTIME_DDL_CHANGED.notify_all();
                 }
                 return Ok(None);
             }
