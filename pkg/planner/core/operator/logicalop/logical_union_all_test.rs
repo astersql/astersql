@@ -187,3 +187,31 @@ fn empty_union_marks_output_not_null_and_caches_fd_set() {
     assert!(result.NotNullCols.Has(22));
     assert!(union.base().FDs().is_some());
 }
+
+#[test]
+fn test_extractfd_commit_2b2fddf() {
+    let ctx = context();
+    let mut union = LogicalUnionAll::default().Init(ctx.clone(), 2);
+    union.SetSchema(schema(&[21]));
+    let mut left = child(ctx.clone(), &[21]);
+    let mut branch = fd::FDSet::default();
+    branch.RegisterUniqueID("id <= 1".into(), 31);
+    left.base_mut().SetFDs(branch);
+    union.SetChildren(vec![left, child(ctx, &[21])]);
+
+    // A parent projection must register the expression in the union's namespace.
+    let mut plan: LogicalPlanRef = Box::new(union);
+    let mut result = plan.ExtractFD().clone();
+    assert!(result.HashCodeToUniqueID.is_empty());
+    result.RegisterUniqueID("id <= 1".into(), 41);
+    assert_eq!(result.IsHashCodeRegistered("id <= 1"), (41, true));
+    assert!(plan.base().FDs().unwrap().HashCodeToUniqueID.is_empty());
+    assert_eq!(
+        plan.Children()[0]
+            .base()
+            .FDs()
+            .unwrap()
+            .IsHashCodeRegistered("id <= 1"),
+        (31, true)
+    );
+}

@@ -182,11 +182,16 @@ impl LogicalUnionAll {
 
     /// 提取函数依赖：NOT NULL 取交集，等价类取各分支公共部分。
     pub fn ExtractFD(&mut self) -> fd::FDSet {
+        self.extract_and_cache_fds().clone()
+    }
+
+    fn extract_and_cache_fds(&mut self) -> &fd::FDSet {
         let mut child_sets = Vec::new();
         for child in self.Children_mut() {
             child_sets.push(child.base_mut().ExtractFD().clone());
         }
         let refs = child_sets.iter().collect::<Vec<_>>();
+        // Default creates a fresh, writable HashCodeToUniqueID for the union output.
         let mut result = fd::FDSet::default();
         let mut not_null = intset::NewFastIntSet(
             self.Schema()
@@ -202,8 +207,8 @@ impl LogicalUnionAll {
         for class in fd::FindCommonEquivClasses(&refs) {
             result.AddEquivalenceUnion(class);
         }
-        self.base_mut().SetFDs(result.clone());
-        result
+        self.base_mut().SetFDs(result);
+        self.base().FDs().expect("just stored union FDs")
     }
 }
 
@@ -219,6 +224,9 @@ impl LogicalPlan for LogicalUnionAll {
     }
     fn base_mut(&mut self) -> &mut BaseLogicalPlan {
         &mut self.LogicalSchemaProducer.BaseLogicalPlan
+    }
+    fn ExtractFD(&mut self) -> &fd::FDSet {
+        self.extract_and_cache_fds()
     }
     fn PredicatePushDown(&mut self, predicates: Vec<Expression>) -> Result<Vec<Expression>> {
         Self::PredicatePushDown(self, predicates)

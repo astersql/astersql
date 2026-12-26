@@ -2345,3 +2345,22 @@ select 1 from (select t.col as c0, 46578369 as c1 from t) as t where
 drop table if exists t;
 create table t (col timestamp);
 explain format='plan_tree' select cast(col as char) from t group by cast(col as char);
+
+# TestUnionAllCorrelatedQuantifiedPredicate
+create table t_union_fd (id bigint);
+create view v_union_fd as select * from t_union_fd union all select * from t_union_fd;
+select 1 from v_union_fd as t1 where (t1.id < all (select 1)) in (select t1.id);
+--disable_result_log
+explain select 1 from v_union_fd as t1 where (t1.id < all (select 1)) in (select t1.id);
+--enable_result_log
+select t1.id from v_union_fd as t1 where t1.id <= all (select t1.id);
+--disable_result_log
+explain select t1.id from v_union_fd as t1 where t1.id <= all (select t1.id);
+--enable_result_log
+insert into t_union_fd values (null), (-1), (0), (1), (2);
+select 1 from v_union_fd as t1 where (t1.id < all (select 1)) in (select t1.id);
+select t1.id from v_union_fd as t1 where (t1.id <= all (select 1)) in (select t1.id);
+--sorted_result
+select t1.id from v_union_fd as t1 where t1.id <= all (select t1.id);
+drop view v_union_fd;
+drop table t_union_fd;

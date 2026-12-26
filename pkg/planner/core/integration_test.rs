@@ -5456,3 +5456,22 @@ fn port_87ffb1fda6_nullable_join_reverse_sort_keeps_sort() {
         );
     }
 }
+
+#[test]
+fn TestUnionAllCorrelatedQuantifiedPredicate() {
+    let context = integration_plan_context(&[kv_dependency::StoreType::TiKV], "tikv", false, false);
+    let schema = integration_multi_info_schema(&["t_union_fd"], false, None, &[]);
+    // Inline the view for the planner. The SQL fixture exercises CREATE VIEW and row results.
+    let union = "(select id from t_union_fd union all select id from t_union_fd)";
+    for (projection, predicate) in [
+        ("1", "(t1.id < all (select 1)) in (select t1.id)"),
+        ("t1.id", "t1.id <= all (select t1.id)"),
+        ("t1.id", "(t1.id <= all (select 1)) in (select t1.id)"),
+    ] {
+        let sql = format!("select {projection} from {union} as t1 where {predicate}");
+        let mut plan = optimize_integration_query_with_schema(&sql, &context, schema.clone());
+        plan.resolve_indices()
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(plan.schema().Len(), 1, "{sql}");
+    }
+}

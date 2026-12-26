@@ -4255,3 +4255,30 @@ Projection	root		cast(planner__core__integration.t.col, var_string(19))->Column
   └─TableReader	root		data:HashAgg
     └─HashAgg	cop[tikv]		group by:cast(planner__core__integration.t.col, var_string(19)), funcs:firstrow(planner__core__integration.t.col)->Column
       └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+create table t_union_fd (id bigint);
+create view v_union_fd as select * from t_union_fd union all select * from t_union_fd;
+select 1 from v_union_fd as t1 where (t1.id < all (select 1)) in (select t1.id);
+1
+explain select 1 from v_union_fd as t1 where (t1.id < all (select 1)) in (select t1.id);
+select t1.id from v_union_fd as t1 where t1.id <= all (select t1.id);
+id
+explain select t1.id from v_union_fd as t1 where t1.id <= all (select t1.id);
+insert into t_union_fd values (null), (-1), (0), (1), (2);
+select 1 from v_union_fd as t1 where (t1.id < all (select 1)) in (select t1.id);
+1
+select t1.id from v_union_fd as t1 where (t1.id <= all (select 1)) in (select t1.id);
+id
+1
+1
+select t1.id from v_union_fd as t1 where t1.id <= all (select t1.id);
+id
+-1
+-1
+0
+0
+1
+1
+2
+2
+drop view v_union_fd;
+drop table t_union_fd;
