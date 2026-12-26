@@ -74,7 +74,7 @@ pub struct TableStats {
     pub last_analyze_version: u64,
     /// 上次 ANALYZE 时记录的行数，优先用作分母。
     pub analyze_row_count: i64,
-    /// 列数，用于估算表规模（行数 × 列数）。
+    /// 统计中的列数。DDL 尚未写入列记录时为零，此时仅按行数估算。
     pub column_count: usize,
     /// 当前统计信息版本号。
     pub stats_version: i32,
@@ -275,8 +275,11 @@ impl AnalysisJobFactory {
 
     /// 估算表规模：实时行数 × 列数，供优先级权重使用。
     pub fn CalculateTableSize(&self, stats: &TableStats) -> f64 {
-        assert!(stats.column_count != 0, "Column count should not be 0");
-        stats.realtime_count as f64 * stats.column_count as f64
+        debug_assert!(
+            stats.realtime_count >= 0,
+            "Table count should not be negative"
+        );
+        stats.realtime_count as f64 * stats.column_count.max(1) as f64
     }
 
     /// 距上次 ANALYZE 的时长。
@@ -340,7 +343,7 @@ impl AnalysisJobFactory {
         global: &TableStats,
         partitions: &HashMap<PartitionIDAndName, TableStats>,
     ) -> (f64, f64, AnalysisDuration, HashMap<i64, ()>) {
-        assert!(global.column_count != 0, "Column count should not be 0");
+        let columns = global.column_count.max(1) as f64;
         let mut change = 0.0;
         let mut size = 0.0;
         let mut duration = 0_i64;
@@ -352,7 +355,7 @@ impl AnalysisJobFactory {
             }
             change += part_change;
             // 分区规模用全局列数估算，与 Go 一致。
-            size += stats.realtime_count as f64 * global.column_count as f64;
+            size += stats.realtime_count as f64 * columns;
             duration = duration.wrapping_add(self.GetTableLastAnalyzeDuration(stats).as_nanos());
             ids.insert(partition.id, ());
         }

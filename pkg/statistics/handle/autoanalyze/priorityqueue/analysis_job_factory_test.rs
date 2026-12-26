@@ -510,3 +510,41 @@ fn partition_duration_average_preserves_sign_and_go_overflow() {
         "Go sums two saturated MaxInt64 durations with wrapping addition before dividing by 2"
     );
 }
+
+#[test]
+fn test_calculate_table_size_commit_1280738() {
+    let factory = factory(0.5, 0);
+    let mut stats = TableStats::default();
+    assert_eq!(factory.CalculateTableSize(&stats), 0.0);
+    stats.realtime_count = 7;
+    assert_eq!(factory.CalculateTableSize(&stats), 7.0);
+
+    // 分区自身有列统计时仍使用全局列数，跳过变化率未达阈值的分区。
+    let partitions = HashMap::from([
+        (NewPartitionIDAndName("p0".into(), 1), analyzed_stats(2, 2)),
+        (NewPartitionIDAndName("p1".into(), 2), analyzed_stats(5, 5)),
+        (NewPartitionIDAndName("p2".into(), 3), analyzed_stats(10, 1)),
+    ]);
+    let (_, size, _, ids) = factory.CalculateIndicatorsForPartitions(&stats, &partitions);
+    assert_eq!(size, 3.5);
+    assert_eq!(ids, HashMap::from([(1, ()), (2, ())]));
+
+    stats.column_count = 3;
+    assert_eq!(factory.CalculateTableSize(&stats), 21.0);
+    assert_eq!(
+        factory
+            .CalculateIndicatorsForPartitions(&stats, &partitions)
+            .1,
+        10.5
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "Table count should not be negative")]
+fn test_calculate_table_size_commit_1280738_negative_count() {
+    factory(0.5, 0).CalculateTableSize(&TableStats {
+        realtime_count: -1,
+        ..TableStats::default()
+    });
+}

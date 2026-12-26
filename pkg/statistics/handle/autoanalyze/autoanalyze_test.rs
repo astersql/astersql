@@ -981,3 +981,33 @@ fn go_test_auto_analyze_skip_column_types() {
                 .to_owned(),
         ]]);
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAutoAnalyzeHandlesEmptyExistenceMapInCache() {
+    let (mut testkit, store, _guard) = new_mock_store_and_domain();
+    let domain = store.domain();
+    for sql in [
+        "use test",
+        "create table t(a int, b int)",
+        "create table tp(a int, b int) partition by hash(a) partitions 2",
+        "insert into t values (1,1),(2,2)",
+        "insert into tp values (1,1),(2,2)",
+        "flush stats_delta *.*",
+    ] {
+        testkit.MustExec(sql, Vec::new());
+    }
+
+    // DDL 尚未写入直方图，刷新后两张表都有统计元数据，但没有列或索引统计。
+    domain.update_stats().expect("StatsHandle.Update");
+    let handle = domain.stats_handle();
+    for name in ["t", "tp"] {
+        let (table, _) = domain.stats_table("test", name).expect("table metadata");
+        let handle = handle.lock().expect("domain statistics handle");
+        let stats = handle.cache().get(table.table_id).expect("cached stats");
+        assert!(stats.columns.is_empty(), "{name}");
+        assert!(stats.indexes.is_empty(), "{name}");
+    }
+    let _min = AutoAnalyzeMinCntGuard::set(0);
+    assert!(domain.try_handle_auto_analyze().expect("HandleAutoAnalyze"));
+}
