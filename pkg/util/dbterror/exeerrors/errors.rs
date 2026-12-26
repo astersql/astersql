@@ -191,7 +191,7 @@ pub static ErrTruncateWrongInsertValue: LazyLock<dbterror::Error> = LazyLock::ne
         mysql::ErrTruncatedWrongValue,
         &parser_mysql::Message(
             "Incorrect %-.32s value: '%-.128s' for column '%.192s' at row %d",
-            &[],
+            &[1],
         ),
     )
 });

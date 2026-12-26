@@ -44,3 +44,6 @@ pub mod exeerrors {
 #[cfg(test)]
 #[path = "migration_aster_unit_test.rs"]
 mod migration_aster_unit_test;
+
+#[cfg(test)]
+mod errors_test;
