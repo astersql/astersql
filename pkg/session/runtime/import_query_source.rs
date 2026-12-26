@@ -68,14 +68,7 @@ impl ResolveSource<'_> {
         let Some(table) = table else {
             return Ok(());
         }; // planner diagnoses unresolved names/CTEs
-        if table.TempTableType != astersql_meta_model::TempTableNone {
-            return Err(unsupported_source(
-                "temporary source tables in IMPORT INTO FROM SELECT",
-            ));
-        }
-        if table.IsSequence() {
-            return Err(unsupported_source("sequences in IMPORT INTO FROM SELECT"));
-        }
+        astersql_executor_importer::CheckSourceTable(&table).map_err(unsupported_source)?;
         self.tables.insert(
             table.ID,
             SourceTable {
@@ -160,6 +153,27 @@ impl ast::InPlaceVisitor for ResolveSource<'_> {
 }
 
 impl ConcreteSession {
+    pub(super) fn parse_import_query(&self, sql: &str) -> SessionResult<Box<ast::ImportIntoStmt>> {
+        if self.sql_dialect() != ast::SqlDialect::MySQL {
+            return Err(SessionError::new("import query requires the MySQL dialect"));
+        }
+        let mode = astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
+            .map_err(|e| SessionError::new(e.to_string()))?;
+        astersql_executor_importer::ParseImportQuery(sql, mode)
+            .map_err(|e| SessionError::with_source(e.to_string(), e))
+    }
+
+    /// Direct imports capture the session group, independent of the last statement hint.
+    pub fn CaptureQueryImportStates(&self) -> SessionResult<(SessionStates, bool)> {
+        let mut states = self.encode_import_session_states()?;
+        states
+            .SystemVars
+            .insert("timestamp".into(), self.select_variable("timestamp", true)?);
+        let state = self.state.borrow();
+        states.ResourceGroupName = state.resource_group_name.clone();
+        Ok((states, state.in_mview_maintenance))
+    }
+
     /// Parse with the session's real dialect and SQL mode. IMPORT remains MySQL-only.
     pub fn CaptureImportQuerySource(&self, sql: &str) -> SessionResult<QuerySource> {
         self.prepare_import_query_source(sql)
@@ -170,25 +184,7 @@ impl ConcreteSession {
         &self,
         sql: &str,
     ) -> SessionResult<(QuerySource, ast::NodeRef)> {
-        if self.sql_dialect() != ast::SqlDialect::MySQL {
-            return Err(SessionError::new("import query requires the MySQL dialect"));
-        }
-        let mut parser = Parser::with_dialect(self.sql_dialect());
-        parser.SetSQLMode(
-            astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
-                .map_err(|e| SessionError::new(e.to_string()))?,
-        );
-        let (mut nodes, _) = parser
-            .ParseSQL(sql, &[])
-            .map_err(|e| session_error("parse import query", e))?;
-        if nodes.len() != 1 {
-            return Err(SessionError::new("import query requires a SELECT"));
-        }
-        let statement = nodes
-            .remove(0)
-            .into_any()
-            .downcast::<ast::ImportIntoStmt>()
-            .map_err(|_| SessionError::new("import query requires a SELECT"))?;
+        let statement = self.parse_import_query(sql)?;
         let mut query = statement
             .Select
             .ok_or_else(|| SessionError::new("import query requires a SELECT"))?;
@@ -251,20 +247,6 @@ impl ConcreteSession {
                 false,
             )
             .map_err(|e| session_error("plan import SELECT", e))?;
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| session_error("capture query clock", e))?
-            .as_secs() as i64;
-        let mut states = self.encode_import_session_states()?;
-        states
-            .SystemVars
-            .insert("timestamp".into(), self.select_variable("timestamp", true)?);
-        states.ResourceGroupName = self
-            .state
-            .borrow()
-            .runaway_resource_group_name
-            .clone()
-            .unwrap_or_default();
         let pinned = {
             let state = self.state.borrow();
             state
@@ -294,17 +276,22 @@ impl ConcreteSession {
                     .Ver
             }
         };
-        Ok((
-            QuerySource {
-                ReadTS: read_ts,
-                SchemaVersion: schema_version,
-                EncodeTimestamp: timestamp,
-                Tables: resolver.tables.into_values().collect(),
-                SessionStates: states,
-                InMViewMaintenance: self.state.borrow().in_mview_maintenance,
-            },
-            planned_query,
-        ))
+        let (mut states, maintenance) = self.CaptureQueryImportStates()?;
+        states.ResourceGroupName = self
+            .state
+            .borrow()
+            .runaway_resource_group_name
+            .clone()
+            .unwrap_or_else(|| self.statement_resource_group());
+        let source = QuerySource::New(
+            read_ts,
+            schema_version,
+            resolver.tables.into_values().collect(),
+            states,
+            maintenance,
+        )
+        .map_err(SessionError::new)?;
+        Ok((source, planned_query))
     }
 
     pub fn CheckCanMigrateStates(&self) -> SessionResult<()> {

@@ -15,8 +15,6 @@
 
 //! IMPORT INTO FROM SELECT 的 DXF worker 路由、计划准备与结果恢复。
 
-use std::sync::Arc;
-
 use astersql_dxf_framework_proto as proto;
 use astersql_dxf_importinto::TaskMeta;
 use astersql_errors as errors;
@@ -43,14 +41,8 @@ pub fn PrepareImportQueryPlan(
             "IMPORT INTO FROM SELECT without global sort storage is not supported",
         ));
     }
-    if node_cpu_count == 0 {
-        return Err(errors::New("DXF worker CPU count must be positive"));
-    }
-    plan.DataSourceType = importer::DataSourceTypeQuery;
-    plan.QuerySource = Some(Arc::new(source));
-    plan.MaxNodeCnt = 1;
-    plan.ThreadCnt = node_cpu_count;
-    Ok(())
+    plan.InitQuerySource(source, node_cpu_count)
+        .map_err(errors::New)
 }
 
 /// 从成功任务的持久化摘要恢复 affected rows 与语句消息。

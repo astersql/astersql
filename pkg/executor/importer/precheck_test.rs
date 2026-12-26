@@ -73,6 +73,9 @@ fn global_sort_missing_bucket_propagates_redacted_invalid_uri() {
     }
 }
 
+#[path = "query_import_test.rs"]
+mod query_import_test;
+
 use crate as importer;
 use std::sync::Arc;
 
@@ -157,12 +160,12 @@ impl importer::ImportStorageFactory for ControllerServices {
 }
 impl importer::TiKVConfigProbe for ControllerServices {
     fn IsRaftKV2(&self) -> Result<bool, String> {
-        unreachable!()
+        Ok(false)
     }
 }
 impl importer::ImportResourceCalculator for ControllerServices {
     fn TargetNodeCPUCnt(&self) -> Result<usize, String> {
-        unreachable!()
+        Ok(8)
     }
     fn ScheduleTuneFactors(&self, _: &str) -> Result<importer::ScheduleTuneFactors, String> {
         unreachable!()
@@ -236,10 +239,14 @@ impl importer::ImportPrecheckService for PrecheckBoundary {
     }
     fn CheckGlobalSortStorePrivileges(
         &mut self,
-        _: &str,
-        _: &[importer::GlobalSortPermission],
+        uri: &str,
+        permissions: &[importer::GlobalSortPermission],
     ) -> Result<(), String> {
-        panic!("no global sort")
+        use importer::GlobalSortPermission::*;
+        assert_eq!(uri, "s3://query-import-sort");
+        assert_eq!(permissions, &[GetObject, ListObjects, PutAndDeleteObject]);
+        self.calls.push("sort");
+        Ok(())
     }
 }
 #[test]

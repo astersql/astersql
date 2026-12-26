@@ -354,8 +354,8 @@ impl SnapshotReader {
             Err(error) => Err(errors::new(error)),
         }
     }
-    /// Recovery reads the newest committed version with an actual diff, as Go.
-    pub fn get_schema_version_with_non_empty_diff(&self) -> Result<i64, String> {
+    /// Read the exact version at this snapshot, including versions without a diff.
+    pub fn get_schema_version(&self) -> Result<i64, String> {
         let ctx = astersql_kv::Context::default();
         let version =
             match self
@@ -369,6 +369,13 @@ impl SnapshotReader {
                 Err(e) if astersql_kv::IsErrNotFound(&e) => 0,
                 Err(e) => return Err(e.to_string()),
             };
+        Ok(version)
+    }
+
+    /// Recovery reads the newest committed version with an actual diff, as Go.
+    pub fn get_schema_version_with_non_empty_diff(&self) -> Result<i64, String> {
+        let version = self.get_schema_version()?;
+        let ctx = astersql_kv::Context::default();
         if version > 0 {
             match self.snapshot.Get(
                 &ctx,

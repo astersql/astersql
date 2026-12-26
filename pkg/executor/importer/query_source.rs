@@ -176,3 +176,115 @@ impl QuerySource {
         Ok(builder.Build(self.ReadTS))
     }
 }
+
+pub fn ParseImportQuery(
+    sql: &str,
+    mode: astersql_parser_mysql::r#const::SQLMode,
+) -> Result<Box<astersql_parser_ast::ImportIntoStmt>, astersql_parser::errors::SharedError> {
+    use astersql_parser::errors;
+    use astersql_parser_ast as ast;
+    let mut parser = astersql_parser::New();
+    parser.SetSQLMode(mode);
+    let mut stmt = parser
+        .ParseOneStmt(sql, "", "")?
+        .into_any()
+        .downcast::<ast::ImportIntoStmt>()
+        .map_err(|_| errors::New("import query requires a SELECT"))?;
+    let query = stmt
+        .Select
+        .as_deref_mut()
+        .ok_or_else(|| errors::New("import query requires a SELECT"))?;
+    struct Sequence(bool);
+    impl ast::InPlaceVisitor for Sequence {
+        fn enter(&mut self, node: &mut dyn ast::Node) -> bool {
+            if let Some(expr) = node.as_any().downcast_ref::<ast::ExprNode>()
+                && let ast::ExprKind::Function { FnName, .. } = &expr.Kind
+                && matches!(FnName.L.as_str(), "nextval" | "lastval" | "setval")
+            {
+                self.0 = true;
+            }
+            self.0
+        }
+        fn leave(&mut self, _: &mut dyn ast::Node) -> bool {
+            !self.0
+        }
+    }
+    let mut sequence = Sequence(false);
+    ast::Walk(query, &mut sequence);
+    if sequence.0 {
+        return Err(astersql_util_dbterror_plannererrors::ErrNotSupportedYet
+            .GenWithStackByArgs(&["sequences in IMPORT INTO FROM SELECT".into()]));
+    }
+    Ok(stmt)
+}
+
+pub fn CheckSourceTable(table: &astersql_meta_model::TableInfo) -> Result<(), &'static str> {
+    if astersql_meta_autoid::is_mem_schema_id(table.ID) {
+        return Err("virtual source tables in IMPORT INTO FROM SELECT");
+    }
+    if table.TempTableType != astersql_meta_model::TempTableNone {
+        return Err("temporary source tables in IMPORT INTO FROM SELECT");
+    }
+    if table.IsSequence() {
+        return Err("sequences in IMPORT INTO FROM SELECT");
+    }
+    Ok(())
+}
+
+pub(crate) fn newQuerySourceAtSnapshot(
+    ctx: &astersql_kv::Context,
+    store: &dyn astersql_kv::Storage,
+    read_ts: u64,
+    db_id: i64,
+    ids: &[i64],
+    capture: impl FnOnce() -> Result<(SessionStates, bool), String>,
+) -> Result<QuerySource, String> {
+    if ids
+        .iter()
+        .copied()
+        .any(astersql_meta_autoid::is_mem_schema_id)
+    {
+        return Err("virtual source tables in IMPORT INTO FROM SELECT".into());
+    }
+    let reader =
+        astersql_meta::SnapshotReader::new(store.GetSnapshot(astersql_kv::NewVersion(read_ts)));
+    let version = reader.get_schema_version()?;
+    let infos = reader
+        .get_tables(ctx, db_id, ids)
+        .map_err(|e| e.to_string())?;
+    let mut tables = Vec::with_capacity(ids.len());
+    for (&id, info) in ids.iter().zip(infos) {
+        let table = info
+            .ok_or_else(|| format!("source table {id} not found at the import query snapshot"))?;
+        CheckSourceTable(&table)?;
+        tables.push(SourceTable {
+            DBID: db_id,
+            ID: id,
+            Revision: table.Revision,
+        });
+    }
+    let (states, maintenance) = capture()?;
+    QuerySource::New(read_ts, version, tables, states, maintenance)
+}
+
+impl QuerySource {
+    pub fn New(
+        read_ts: u64,
+        version: i64,
+        tables: Vec<SourceTable>,
+        states: SessionStates,
+        maintenance: bool,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            ReadTS: read_ts,
+            SchemaVersion: version,
+            Tables: tables,
+            EncodeTimestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs() as i64,
+            SessionStates: states,
+            InMViewMaintenance: maintenance,
+        })
+    }
+}

@@ -99,6 +99,7 @@ pub trait ImportQueryRunner: Send + Sync {
         context: execute::Context,
         source: Arc<importer::QuerySource>,
         statement: &str,
+        column_count: usize,
         memory_quota: i64,
         output: QueryChunkSender,
     ) -> Result<(), errors::SharedError>;
@@ -143,6 +144,7 @@ impl QueryChunkSender {
 /// engine backend. Keep the same boundary injectable while production uses
 /// the complete TableImporter implementation.
 pub trait EncodeSortImporterHost {
+    fn GetFieldCount(&self) -> usize;
     fn EstimateParquetReaderMemory(&self, path: &str, file_size: i64) -> Result<i64, String>;
     fn OpenDataEngine(
         &self,
@@ -164,6 +166,9 @@ pub trait EncodeSortImporterHost {
 }
 
 impl EncodeSortImporterHost for importer::TableImporter {
+    fn GetFieldCount(&self) -> usize {
+        self.LoadDataController.FieldMappings.len()
+    }
     fn EstimateParquetReaderMemory(&self, path: &str, file_size: i64) -> Result<i64, String> {
         self.EstimateParquetReaderMemory(path, file_size)
     }
@@ -417,10 +422,21 @@ impl EncodeSortStepExecutor {
             let query_pool = pool.clone();
             let query_context = context.clone();
             let statement = self.task_meta.Stmt.clone();
+            let column_count = self
+                .parent_importer
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("query importer is not initialized"))?
+                .GetFieldCount();
             let memory_quota = resource.Mem.Capacity() / 4;
             let handle = std::thread::spawn(move || {
-                let result =
-                    runner.RunImportQuery(query_context, source, &statement, memory_quota, output);
+                let result = runner.RunImportQuery(
+                    query_context,
+                    source,
+                    &statement,
+                    column_count,
+                    memory_quota,
+                    output,
+                );
                 if let Err(error) = &result {
                     query_pool.OnError(PoolError::new(error.to_string()));
                 }

@@ -74,6 +74,9 @@ fn TestImportStepExecutorCleanupAllLocalEnginesOnRetry() {
         calls: Arc<Mutex<Vec<&'static str>>>,
     }
     impl EncodeSortImporterHost for Host {
+        fn GetFieldCount(&self) -> usize {
+            unreachable!("file import")
+        }
         fn EstimateParquetReaderMemory(&self, _: &str, _: i64) -> Result<i64, String> {
             Ok(0)
         }

@@ -154,6 +154,7 @@ fn import_step_dispatch_uses_bound_runtime_store_for_all_host_stages() {
                     _: execute::Context,
                     _: Arc<astersql_executor_importer::QuerySource>,
                     _: &str,
+                    _: usize,
                     _: i64,
                     _: crate::task_executor::QueryChunkSender,
                 ) -> Result<(), astersql_errors::SharedError> {

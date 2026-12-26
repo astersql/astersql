@@ -27,6 +27,7 @@ impl astersql_dxf_importinto::ImportQueryRunner for ImportQueryWorkerRunner {
         context: astersql_dxf_framework_taskexecutor_execute::Context,
         source: Arc<importer::QuerySource>,
         statement: &str,
+        column_count: usize,
         memory_quota: i64,
         output: astersql_dxf_importinto::QueryChunkSender,
     ) -> Result<(), astersql_errors::SharedError> {
@@ -38,6 +39,7 @@ impl astersql_dxf_importinto::ImportQueryRunner for ImportQueryWorkerRunner {
             let selected = worker.execute_worker_select(
                 &source,
                 statement,
+                column_count,
                 memory_quota,
                 astersql_config_kerneltype::IsNextGen(),
             )?;
@@ -133,6 +135,7 @@ impl ConcreteSession {
         &mut self,
         source: &importer::QuerySource,
         statement: &str,
+        column_count: usize,
         memory_quota: i64,
         next_gen: bool,
     ) -> SessionResult<super::query::InsertSelectRows> {
@@ -147,7 +150,7 @@ impl ConcreteSession {
         {
             let mut state = self.state.borrow_mut();
             state.snapshot_read_ts = Some(source.ReadTS);
-            state.import_query_schema = Some(schema);
+            state.import_query_schema = Some(schema.clone());
             state.in_mview_maintenance = source.InMViewMaintenance;
         }
         self.execute(&format!(
@@ -172,29 +175,34 @@ impl ConcreteSession {
                 group.to_owned()
             };
         }
-        let mut parser = Parser::with_dialect(self.sql_dialect());
-        parser.SetSQLMode(
-            astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
-                .map_err(error)?,
+        let statement = self.parse_import_query(statement)?;
+        let query = ast::NodeRef::new(
+            statement
+                .Select
+                .ok_or_else(|| error("import query requires a SELECT"))?,
         );
-        let (mut nodes, _) = parser.ParseSQL(statement, &[]).map_err(error)?;
-        if nodes.len() != 1 {
-            return Err(error("import query requires one statement"));
-        }
-        let statement = nodes
-            .remove(0)
-            .into_any()
-            .downcast::<ast::ImportIntoStmt>()
-            .map_err(|_| error("import query requires IMPORT INTO FROM SELECT"))?;
-        let query = statement
-            .Select
-            .ok_or_else(|| error("import query requires SELECT"))?;
         // Pin the statement attribution after parsing the captured RESOURCE_GROUP hint.
         Arc::get_mut(&mut self.session_vars)
             .ok_or_else(|| error("import worker session variables are shared"))?
             .StmtCtx
             .ResourceGroupName = group.to_owned();
-        self.execute_insert_select_node(query.as_ref())
+        let (mut builder, _) = astersql_planner_core::NewPlanBuilder().Init(
+            self.AdapterPlanContext(),
+            schema,
+            astersql_util_hint::NewQBHintHandler(None),
+        );
+        let plan = builder
+            .buildResultSetNode(astersql_planner_core::context::TODO(), &query, false)
+            .map_err(|e| session_error("plan import SELECT", e))?;
+        let actual = plan.Schema().Columns.len();
+        if actual != column_count {
+            return Err(error(format!(
+                "import query returns {actual} columns, but the target expects {column_count}"
+            )));
+        }
+        query
+            .with_node(|node| self.execute_insert_select_node(node))
+            .ok_or_else(|| error("import query AST was consumed"))?
     }
 
     pub(super) fn execute_import_query(

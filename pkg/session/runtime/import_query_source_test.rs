@@ -70,6 +70,7 @@ fn test_import_query_worker_executes_captured_snapshot() {
         astersql_dxf_framework_taskexecutor_execute::Context::default(),
         source,
         statement,
+        1,
         1 << 20,
         output,
     )
@@ -609,7 +610,7 @@ fn test_import_query_plan_execution() {
             let mut worker = ConcreteSession::new(domain.clone());
             for _ in 0..2 {
                 let selected = worker
-                    .execute_worker_select(&q, sql, 1 << 20, next_gen)
+                    .execute_worker_select(&q, sql, 1, 1 << 20, next_gen)
                     .unwrap();
                 assert_eq!(selected.rows.len(), 1);
                 assert_eq!(
@@ -697,4 +698,204 @@ values (41,'2024-01-01 00:00:00','test','t',42,'owner@%','g','{"file-location":"
     assert_eq!(null[0], "43");
     assert_eq!(null[1], crate::runtime::CONCRETE_NULL_VALUE);
     drop(domain);
+}
+
+#[test]
+fn test_capture_query_source_memory_tables() {
+    let (_, submit) = port_964af3fa46_setup();
+    {
+        let mut state = submit.state.borrow_mut();
+        state.resource_group_name = "rg1".into();
+        state.runaway_resource_group_name = Some("statement_group".into());
+    }
+    assert_eq!(
+        submit
+            .CaptureQueryImportStates()
+            .unwrap()
+            .0
+            .ResourceGroupName,
+        "rg1"
+    );
+    submit.execute("begin").unwrap();
+    for query in [
+        "select table_name from information_schema.tables",
+        "select id from information_schema.cluster_processlist",
+    ] {
+        let err = submit
+            .CaptureImportQuerySource(&format!("import into unused_target from {query}"))
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("virtual source tables in IMPORT INTO FROM SELECT"),
+            "{err}"
+        );
+    }
+    submit.execute("rollback").unwrap();
+}
+
+#[test]
+fn test_import_query_plan_execution_column_count() {
+    let (domain, submit) = port_964af3fa46_setup();
+    submit.execute("insert into query_src values (1)").unwrap();
+    let source = Arc::new(
+        submit
+            .CaptureImportQuerySource("import into unused_target from select i from query_src")
+            .unwrap(),
+    );
+    let runner = super::import_query::ImportQueryWorkerRunner::new(domain);
+    for filter in ["", " where 1=0"] {
+        for (projection, expected, actual) in [
+            ("i", 2, 1),
+            ("i, i+1, i+2", 2, 3),
+            ("i", 1, 1),
+            ("i, 42", 2, 2),
+        ] {
+            let sql = format!(
+                "import into unused_target from (select {projection} from query_src{filter})"
+            );
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let result = astersql_dxf_importinto::ImportQueryRunner::RunImportQuery(
+                &runner,
+                Default::default(),
+                source.clone(),
+                &sql,
+                expected,
+                1 << 20,
+                astersql_dxf_importinto::QueryChunkSender::New(
+                    sender,
+                    astersql_resourcemanager_pool_workerpool::Context::background(),
+                ),
+            );
+            if expected != actual {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!(
+                        "import query returns {actual} columns, but the target expects {expected}"
+                    )),
+                    "{sql}: {err}"
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                receiver.into_iter().count(),
+                usize::from(expected == actual && filter.is_empty()),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_import_query_step_explicit_input_fields() {
+    let (domain, submit) = port_964af3fa46_setup();
+    for sql in [
+        "create table grouped_src(g int, v int)",
+        "create table query_dst(g int primary key, s bigint, extra int)",
+        "insert into grouped_src values (1, 2), (1, 3), (2, 7)",
+    ] {
+        submit.execute(sql).unwrap();
+    }
+    let sql = "import into query_dst(g,s) from (select g, sum(v) from grouped_src group by g) with thread=2";
+    let source = Arc::new(submit.CaptureImportQuerySource(sql).unwrap());
+    let table = domain.table_by_name("test", "query_dst").unwrap();
+    assert_eq!(table.Columns.len(), 3);
+    let args = astersql_executor_importer::ASTArgsFromStmt(sql).unwrap();
+    let adapter = astersql_planner_core_operator_physicalop::MetadataTableAdapter::New(&table);
+    let (fields, _) =
+        astersql_executor_importer::buildFieldMappings(&adapter, &args.ColumnsAndUserVars).unwrap();
+    assert_eq!(fields.len(), 2);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    astersql_dxf_importinto::ImportQueryRunner::RunImportQuery(
+        &super::import_query::ImportQueryWorkerRunner::new(domain),
+        Default::default(),
+        source,
+        sql,
+        fields.len(),
+        1 << 20,
+        astersql_dxf_importinto::QueryChunkSender::New(
+            sender,
+            astersql_resourcemanager_pool_workerpool::Context::background(),
+        ),
+    )
+    .unwrap();
+    let rows = receiver
+        .into_iter()
+        .flat_map(|chunk| chunk.rows)
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.len() == 2));
+
+    use astersql_dxf_importinto as dxf;
+    use astersql_executor_importer as importer;
+    use astersql_lightning_backend_encode::{Context, Datum, EncodingConfig};
+    use astersql_objstore_storeapi::{Context as StoreContext, StorageRef};
+    let config = EncodingConfig {
+        Table: Some(Arc::new(
+            importer::NewTableDefinitionFromMeta(&table).unwrap(),
+        )),
+        UseIdentityAutoRowID: true,
+        ..Default::default()
+    };
+    let mut encoder = importer::NewTableKVEncoderFromMeta(
+        &config,
+        &table,
+        Arc::new(importer::CanonicalImportDatumConverter(
+            astersql_types::StrictContext.Flags(),
+        )),
+    )
+    .unwrap();
+    let store: StorageRef = Arc::new(astersql_objstore::azblob::MemoryStorage::default());
+    let summaries = Arc::new(dxf::GlobalWriterSummaries::default());
+    let mut worker = dxf::BuildGlobalChunkWorker(
+        Context::default(),
+        1,
+        6,
+        "query",
+        store.clone(),
+        vec![],
+        Default::default(),
+        importer::OnDupKeyModeCapture,
+        1024,
+        1024,
+        512,
+        512,
+        None,
+        summaries.clone(),
+    );
+    for (i, row) in rows.into_iter().enumerate() {
+        let mut values = vec![Datum::Null; table.Columns.len()];
+        for (field, value) in fields.iter().zip(row) {
+            values[field.Column.as_ref().unwrap().ColumnInfo.Offset as usize] = value;
+        }
+        let pairs = encoder.Encode(&values, i as i64 + 1).unwrap();
+        let data = astersql_lightning_backend_kv::MakeRowsFromKvPairs(
+            pairs
+                .Pairs
+                .into_iter()
+                .filter(|p| astersql_tablecodec::IsRecordKey(&p.key))
+                .collect(),
+        );
+        worker
+            .dataWriter
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .AppendRows(&Context::default(), &[], data.as_ref())
+            .unwrap();
+    }
+    worker.Close().unwrap();
+    let output = dxf::ImportStepMeta {
+        SortedDataMeta: Some(summaries.data_meta()),
+        ..Default::default()
+    };
+    let ctx = StoreContext::default();
+    store
+        .WriteFile(&ctx, "query/6/meta", &output.Marshal().unwrap())
+        .unwrap();
+    let output =
+        dxf::ImportStepMeta::Unmarshal(&store.ReadFile(&ctx, "query/6/meta").unwrap()).unwrap();
+    assert_eq!(output.SortedDataMeta.unwrap().TotalKVCnt, 2);
 }

@@ -484,8 +484,7 @@ pub fn cancelAndWaitImportJob<R: ImportIntoRuntime>(
 }
 
 use astersql_executor_importer::{
-    self as importer, ASTArgs, DataSourceType, DataSourceTypeFile, DataSourceTypeQuery,
-    ImportOption, ImportOptionValue, Input,
+    self as importer, ASTArgs, DataSourceType, DataSourceTypeFile, DataSourceTypeQuery, Input,
 };
 use astersql_parser_ast as ast;
 use std::sync::Arc;
@@ -525,27 +524,7 @@ pub fn NewImportPlan(
     table: &dyn astersql_table::Table,
     target_node_cpu_count: usize,
 ) -> Result<importer::Plan, String> {
-    let mut options = Vec::with_capacity(plan.Statement.Options.len());
-    for option in &plan.Statement.Options {
-        let invalid = || format!("invalid value for IMPORT INTO option {}", option.Name);
-        let value = match option.Value.as_ref().map(|v| &v.Kind) {
-            None => None,
-            Some(ast::ExprKind::Value(v)) => Some(match &v.Datum {
-                ast::ValueDatum::Int64(n) => ImportOptionValue::Integer(*n),
-                ast::ValueDatum::Uint64(n) => {
-                    ImportOptionValue::Integer((*n).try_into().map_err(|_| invalid())?)
-                }
-                ast::ValueDatum::String(s) => ImportOptionValue::String(s.clone()),
-                ast::ValueDatum::Bool(b) => ImportOptionValue::Boolean(*b),
-                _ => return Err(invalid()),
-            }),
-            _ => return Err(invalid()),
-        };
-        options.push(ImportOption {
-            Name: option.Name.clone(),
-            Value: value,
-        });
-    }
+    let options = importer::ResolveStmtOptions(&plan.Statement.Options)?;
     let input = Input {
         DBName: plan.DBName.to_lowercase(),
         DBID: plan.DBID,
