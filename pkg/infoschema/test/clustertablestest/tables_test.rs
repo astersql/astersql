@@ -353,6 +353,7 @@ fn test_reload_drop_database() {
         id: 1,
         name: ci("test_dbs"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     let t2 = Table::new(TableInfo {

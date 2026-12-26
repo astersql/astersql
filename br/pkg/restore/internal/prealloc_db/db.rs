@@ -233,10 +233,28 @@ pub mod variable {
 /// Cancellation token approximating Go `context.Context`.
 #[derive(Clone, Default)]
 pub struct Context {
+    restore_databases: Vec<String>,
     cancelled: Arc<Mutex<Option<Error>>>,
 }
 
 impl Context {
+    fn for_restore(&self, targets: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            cancelled: self.cancelled.clone(),
+            restore_databases: targets
+                .into_iter()
+                .filter(|s| !s.is_empty() && s != "*")
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+        }
+    }
+
+    pub fn CanWriteReadOnlySchema(&self, database: &str) -> bool {
+        self.restore_databases
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(database))
+    }
+
     pub fn Background() -> Self {
         Self::default()
     }
@@ -401,6 +419,7 @@ pub mod model {
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct DBInfo {
+        pub ReadOnly: bool,
         pub ID: i64,
         pub Name: CIStr,
         pub Charset: String,
@@ -416,7 +435,14 @@ pub mod model {
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct InvolvingSchemaInfo {
+        pub Database: String,
+        pub Shared: bool,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Job {
+        pub InvolvingSchemaInfo: Vec<InvolvingSchemaInfo>,
         pub Type: u8,
         pub SchemaName: String,
         pub Query: String,
@@ -588,7 +614,12 @@ impl DB {
                 let table_info = table_info.expect("Go code expects BinlogInfo.TableInfo");
                 let info_cloned = table_info.Clone();
                 let db_name = CIStr::new(ddl_job.SchemaName.clone());
-                if let Err(err) = self.se.CreateTable(ctx, &db_name, &info_cloned, &[]) {
+                if let Err(err) = self.se.CreateTable(
+                    &ctx.for_restore([db_name.L.clone()]),
+                    &db_name,
+                    &info_cloned,
+                    &[],
+                ) {
                     let db_label = db_info
                         .map(|d| d.Name.String())
                         .unwrap_or_else(|| ddl_job.SchemaName.clone());
@@ -621,7 +652,17 @@ impl DB {
                 return Err(errors::Trace(err));
             }
         }
-        if let Err(err) = self.se.Execute(ctx, &ddl_job.Query) {
+        let targets = if ddl_job.InvolvingSchemaInfo.is_empty() {
+            vec![ddl_job.SchemaName.clone()]
+        } else {
+            ddl_job
+                .InvolvingSchemaInfo
+                .iter()
+                .filter(|target| !target.Shared)
+                .map(|target| target.Database.clone())
+                .collect()
+        };
+        if let Err(err) = self.se.Execute(&ctx.for_restore(targets), &ddl_job.Query) {
             eprintln!(
                 "execute ddl query failed query={} db={} historySchemaVersion={} err={err}",
                 ddl_job.Query, ddl_job.SchemaName, ddl_job.BinlogInfo.SchemaVersion
@@ -749,6 +790,7 @@ impl DB {
         table: &metautil::Table,
         to_be_corrected_tables: &HashMap<UniqueTableName, bool>,
     ) -> Result<()> {
+        let ctx = &ctx.for_restore([table.DB.Name.L.clone()]);
         let key = UniqueTableName {
             DB: table.DB.Name.String(),
             Table: table.Info.Name.String(),
@@ -838,9 +880,16 @@ impl DB {
                 .se
                 .as_batch_create_table_session()
                 .expect("batch session just checked");
-            batch
-                .CreateTables(ctx, cloned_infos, &[WithIDAllocated(true)])
-                .map_err(errors::Trace)?;
+            for (database, tables) in cloned_infos {
+                let scoped = ctx.for_restore([database.clone()]);
+                batch
+                    .CreateTables(
+                        &scoped,
+                        HashMap::from([(database, tables)]),
+                        &[WithIDAllocated(true)],
+                    )
+                    .map_err(errors::Trace)?;
+            }
         }
 
         for table in tables.iter() {
@@ -880,10 +929,12 @@ impl DB {
             .as_ref()
             .expect("preallocedIDs must be registered before CreateTable");
         let info_clone = rewrite_table_info(prealloced_ids, &target_info)?;
-        if let Err(err) =
-            self.se
-                .CreateTable(ctx, &table.DB.Name, &info_clone, &[WithIDAllocated(true)])
-        {
+        if let Err(err) = self.se.CreateTable(
+            &ctx.for_restore([table.DB.Name.L.clone()]),
+            &table.DB.Name,
+            &info_clone,
+            &[WithIDAllocated(true)],
+        ) {
             eprintln!(
                 "create table failed db={} table={} err={err}",
                 table.DB.Name, table.Info.Name

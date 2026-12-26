@@ -298,6 +298,7 @@ fn test_info_syncer_marshal() {
         StartTimestamp: 10000,
         JSONServerID: 1,
         DisableRPC: true,
+        SchemaReadOnly: true,
         Labels: HashMap::from([("zone".into(), "ap-northeast-1a".into())]),
     };
     let data = serde_json::to_vec(&info).unwrap();
@@ -305,6 +306,7 @@ fn test_info_syncer_marshal() {
     assert_eq!(value["ddl_id"], "tidb1");
     assert_eq!(value["listening_port"], 4000);
     assert_eq!(value["disable_rpc"], true);
+    assert_eq!(value["schema_read_only"], true);
     assert_eq!(value["labels"]["zone"], "ap-northeast-1a");
     assert_eq!(serde_json::from_slice::<ServerInfo>(&data).unwrap(), info);
 }

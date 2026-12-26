@@ -33,6 +33,7 @@ struct TestRuntime {
     removed: Vec<(i64, i64, Vec<i64>)>,
     commits: usize,
     new_transactions: usize,
+    activation_error: Option<crate::schema_read_only::SchemaWriteError<&'static str>>,
     flushes: usize,
     affected_rows: u64,
     fk_checks: usize,
@@ -137,6 +138,16 @@ impl DeleteRuntime for TestRuntime {
     ) -> Result<(), Self::Error> {
         self.new_transactions += 1;
         Ok(())
+    }
+
+    fn activate_schema_write(
+        &mut self,
+        _: &mut Self::Context,
+        table_id: i64,
+    ) -> Result<(), crate::schema_read_only::SchemaWriteError<Self::Error>> {
+        assert_eq!(table_id, 7);
+        assert!(self.new_transactions > 0);
+        self.activation_error.take().map_or(Ok(()), Err)
     }
 
     fn batch_delete_error(&self, _error: Self::Error) -> Self::Error {
@@ -325,4 +336,22 @@ fn foreign_key_and_lifecycle_hooks_match_delete_contract() {
     assert_eq!(exec.runtime.opened, 1);
     assert_eq!(exec.runtime.closed, 1);
     assert_eq!(exec.runtime.reset_memory, 1);
+}
+
+#[test]
+fn batch_delete_preserves_schema_error_after_transaction_restart() {
+    use crate::schema_read_only::SchemaWriteError::*;
+    for (error, expected) in [
+        (Activation("start failed"), "batch delete failed"),
+        (ReadOnly("schema:3989"), "schema:3989"),
+    ] {
+        let mut exec = DeleteExec {
+            runtime: TestRuntime {
+                activation_error: Some(error),
+                ..Default::default()
+            },
+        };
+        assert_eq!(exec.doBatchDelete(&mut ()), Err(expected));
+        assert_eq!(exec.runtime.commits, 1);
+    }
 }

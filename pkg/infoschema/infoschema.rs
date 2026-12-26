@@ -214,6 +214,7 @@ impl Table {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// 数据库（schema）元数据：ID、名称、表列表与名→ID 映射。
 pub struct DBInfo {
+    pub read_only: bool,
     pub id: i64,
     pub name: CiString,
     pub tables: Vec<Arc<TableInfo>>,
@@ -1060,6 +1061,7 @@ pub fn MockInfoSchemaWithSchemaVer(
             id: 1,
             name: CiString::new("test"),
             tables: Vec::new(),
+            read_only: false,
             table_name_2_id: Default::default(),
         },
         std::mem::take(&mut tables),
@@ -1069,6 +1071,7 @@ pub fn MockInfoSchemaWithSchemaVer(
             id: 2,
             name: CiString::new("mysql"),
             tables: Vec::new(),
+            read_only: false,
             table_name_2_id: Default::default(),
         },
         vec![system],

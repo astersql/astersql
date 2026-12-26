@@ -27,3 +27,15 @@ fn test_errcode_commit_2905f2b() {
         "the reservation commit must not export ErrMVRefreshLogBaselineChanged"
     );
 }
+
+#[test]
+fn schema_read_only_protocol_errors() {
+    use crate::{errcode::*, errname::MySQLErrName};
+    for (code, expected) in [
+        (ErrAccessSysDBRejected, 3552),
+        (ErrSchemaInReadOnlyMode, 3989),
+    ] {
+        assert_eq!(code, expected);
+        assert!(MySQLErrName.contains_key(&code));
+    }
+}

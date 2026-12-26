@@ -686,6 +686,7 @@ fn TestNewImportPlanMatchesResolvedInput() {
         let sql = from_sql(&stmt).unwrap();
         let input = importer::NewImportPlanFromInput(&session, Some(&direct), 4).unwrap();
         assert_eq!(sql.DataSourceType, source);
+        assert!(!sql.SchemaReadOnlyBypass);
         assert_eq!(sql.Parameters, input.Parameters);
         assert_eq!(sql.ImportantSysVars, input.ImportantSysVars);
         assert_eq!(sql.SpecifiedOptionNames, input.SpecifiedOptionNames);
@@ -702,6 +703,8 @@ fn TestNewImportPlanMatchesResolvedInput() {
             )
             .unwrap()
         };
+        let mut sql = sql;
+        sql.SchemaReadOnlyBypass = true; // submission authorization must not survive TaskMeta::Marshal
         assert_eq!(encode(sql), encode(input));
         stmt.Options[0].Value = Some(ast::ExprNode::StringValue(
             "bad".into(),

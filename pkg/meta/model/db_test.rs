@@ -23,6 +23,7 @@ fn db_info_json_matches_go_field_names_and_omissions() {
         Charset: "utf8mb4".to_owned(),
         Collate: "utf8mb4_bin".to_owned(),
         State: StatePublic,
+        ReadOnly: true,
         PlacementPolicyRef: Some(PolicyRefInfo {
             ID: 7,
             Name: ast::NewCIStr("policy"),
@@ -43,6 +44,7 @@ fn db_info_json_matches_go_field_names_and_omissions() {
     assert!(json.contains(r#""charset":"utf8mb4""#), "{json}");
     assert!(json.contains(r#""collate":"utf8mb4_bin""#), "{json}");
     assert!(json.contains(r#""state":5"#), "{json}");
+    assert!(json.contains(r#""read_only":true"#), "{json}");
     assert!(json.contains(r#""policy_ref_info""#), "{json}");
     assert!(json.contains(r#""Deprecated":{}"#), "{json}");
     assert!(!json.contains("TableName2ID"), "{json}");

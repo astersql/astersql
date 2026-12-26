@@ -103,6 +103,14 @@ impl DeleteRuntime for PartitionDeleteRuntime {
     fn new_transaction_in_statement(&mut self, _: &mut Self::Context) -> Result<(), Self::Error> {
         Ok(())
     }
+    fn activate_schema_write(
+        &mut self,
+        _: &mut Self::Context,
+        _: i64,
+    ) -> Result<(), crate::schema_read_only::SchemaWriteError<Self::Error>> {
+        unreachable!("multi-table delete never starts a single-table batch")
+    }
+
     fn batch_delete_error(&self, error: Self::Error) -> Self::Error {
         error
     }

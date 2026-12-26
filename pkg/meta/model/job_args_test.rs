@@ -143,6 +143,17 @@ fn test_drop_schema_args() {
 
 #[test]
 fn test_modify_schema_args() {
+    for version in [JobVersion1, JobVersion2] {
+        for enabled in [true, false] {
+            let input = ModifySchemaArgs {
+                ReadOnly: enabled,
+                DDLStartTS: u64::MAX,
+                ..Default::default()
+            };
+            let mut job = decode_job(get_job_bytes(&input, version, ActionModifySchemaReadOnly));
+            assert_eq!(GetModifySchemaArgs(&mut job).unwrap(), input);
+        }
+    }
     let charset_args = ModifySchemaArgs {
         ToCharset: "aa".into(),
         ToCollate: "bb".into(),

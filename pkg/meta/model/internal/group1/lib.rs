@@ -354,6 +354,7 @@ impl SchemaState {
     pub const Public: Self = Self(5);
     pub const ReplicaOnly: Self = Self(6);
     pub const GlobalTxnOnly: Self = Self(7);
+    pub const PendingReadOnly: Self = Self(8);
 
     pub fn String(self) -> &'static str {
         match self {
@@ -364,6 +365,7 @@ impl SchemaState {
             Self::Public => "public",
             Self::ReplicaOnly => "replica only",
             Self::GlobalTxnOnly => "global txn only",
+            Self::PendingReadOnly => "pending read only",
             _ => "none",
         }
     }
@@ -390,6 +392,7 @@ pub const StateDeleteReorganization: SchemaState = SchemaState::DeleteReorganiza
 pub const StateReplicaOnly: SchemaState = SchemaState::ReplicaOnly;
 /// `SchemaState::GlobalTxnOnly` 别名。
 pub const StateGlobalTxnOnly: SchemaState = SchemaState::GlobalTxnOnly;
+pub const StatePendingReadOnly: SchemaState = SchemaState::PendingReadOnly;
 
 /// 索引回填（backfill）状态。
 #[repr(transparent)]

@@ -79,6 +79,7 @@ pub struct StaticInfo {
     pub JSONServerID: u64,
     /// 当前进程只发布 server info、不能承载 TiDB RPC。
     pub DisableRPC: bool,
+    pub SchemaReadOnly: bool,
 }
 
 impl Default for StaticInfo {
@@ -96,6 +97,7 @@ impl Default for StaticInfo {
             ServerIDGetter: None,
             JSONServerID: 0,
             DisableRPC: false,
+            SchemaReadOnly: false,
         }
     }
 }
@@ -215,6 +217,8 @@ impl StaticInfo {
                 assign_string(value, "assumed_keyspace", &mut self.AssumedKeyspace)
             } else if key.eq_ignore_ascii_case("server_id") {
                 assign_u64(value, "server_id", &mut self.JSONServerID)
+            } else if key.eq_ignore_ascii_case("schema_read_only") {
+                assign_bool(value, "schema_read_only", &mut self.SchemaReadOnly)
             } else if key.eq_ignore_ascii_case("disable_rpc") {
                 assign_bool(value, "disable_rpc", &mut self.DisableRPC)
             } else {
@@ -268,6 +272,9 @@ impl ServerInfo {
                 "\"assumed_keyspace\":{}",
                 json_string(&info.AssumedKeyspace)
             ));
+        }
+        if info.SchemaReadOnly {
+            fields.push(r#""schema_read_only":true"#.into());
         }
         if info.DisableRPC {
             fields.push("\"disable_rpc\":true".into());

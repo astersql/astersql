@@ -46,6 +46,8 @@ pub struct ServerInfo {
     #[serde(rename = "disable_rpc")]
     /// 节点只发布 server info，不接受 TiDB RPC。
     pub DisableRPC: bool,
+    #[serde(default, rename = "schema_read_only")]
+    pub SchemaReadOnly: bool,
     #[serde(rename = "labels")]
     /// 节点标签（如 zone、host），用于调度亲和。
     pub Labels: HashMap<String, String>,
@@ -93,6 +95,7 @@ impl MockGlobalServerInfoManager {
                 .unwrap_or_default()
                 .as_secs() as i64,
             JSONServerID: getter(),
+            SchemaReadOnly: true,
             ..Default::default()
         };
         state.mock_server_port += 1;

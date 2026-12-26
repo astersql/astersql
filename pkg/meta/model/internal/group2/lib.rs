@@ -254,6 +254,7 @@ pub const ActionDropPrimaryKey: ActionType = group_3::ACTION_DROP_PRIMARY_KEY;
 pub const ActionDropResourceGroup: ActionType = group_3::ACTION_DROP_RESOURCE_GROUP;
 pub const ActionDropTable: ActionType = group_3::ACTION_DROP_TABLE;
 pub const ActionDropTablePartition: ActionType = group_3::ACTION_DROP_TABLE_PARTITION;
+pub const ActionModifySchemaReadOnly: ActionType = group_3::ACTION_MODIFY_SCHEMA_READ_ONLY;
 pub const ActionModifySchemaCharsetAndCollate: ActionType =
     group_3::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE;
 pub const ActionRecoverTable: ActionType = group_3::ACTION_RECOVER_TABLE;

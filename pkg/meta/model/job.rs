@@ -327,6 +327,7 @@ pub struct Job {
     pub args: Vec<serde_json::Value>,
     pub raw_args: Vec<u8>,
     pub schema_state: SchemaState,
+    pub check_schema_read_only: bool,
     pub snapshot_ver: u64,
     pub real_start_ts: u64,
     pub start_ts: u64,
@@ -373,6 +374,7 @@ impl Default for Job {
             args: Vec::new(),
             raw_args: Vec::new(),
             schema_state: SchemaState::None,
+            check_schema_read_only: false,
             snapshot_ver: 0,
             real_start_ts: 0,
             start_ts: 0,
@@ -423,6 +425,8 @@ struct JobWire {
     #[serde(with = "raw_json")]
     raw_args: Vec<u8>,
     schema_state: SchemaState,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    check_schema_read_only: bool,
     snapshot_ver: u64,
     real_start_ts: u64,
     start_ts: u64,
@@ -484,6 +488,7 @@ impl JobWire {
             row_count: job.get_row_count(),
             raw_args: job.raw_args.clone(),
             schema_state: job.schema_state,
+            check_schema_read_only: job.check_schema_read_only,
             snapshot_ver: job.snapshot_ver,
             real_start_ts: job.real_start_ts,
             start_ts: job.start_ts,
@@ -539,6 +544,7 @@ impl JobWire {
             args: Vec::new(),
             raw_args: self.raw_args,
             schema_state: self.schema_state,
+            check_schema_read_only: self.check_schema_read_only,
             snapshot_ver: self.snapshot_ver,
             real_start_ts: self.real_start_ts,
             start_ts: self.start_ts,
@@ -1105,6 +1111,7 @@ impl SubJob {
         }
         Job {
             id: parent.id,
+            check_schema_read_only: false,
             tp: self.tp,
             schema_id: parent.schema_id,
             table_id: parent.table_id,

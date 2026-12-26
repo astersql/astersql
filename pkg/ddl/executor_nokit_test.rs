@@ -62,6 +62,7 @@ fn spec(
         },
         id_allocated,
         has_foreign_keys,
+        check_schema_read_only: false,
         // 输入样本初始都是未合并状态；执行 `merge_create_table_jobs`
         // 后，合并结果会把被吸收的原始 Job 填入这里。
         merged_jobs: Vec::new(),
@@ -340,4 +341,17 @@ fn undroppable_table_rules_match_go() {
         assert!(!is_undroppable_table("mysql", "user"));
         assert!(is_undroppable_table("mysql", "tidb"));
     }
+}
+
+#[test]
+fn create_table_jobs_do_not_merge_across_read_only_authorization() {
+    let mut checked = spec(1, 9, "create table a(id int)", false, false);
+    checked.check_schema_read_only = true;
+    let trusted = spec(2, 9, "create table b(id int)", false, false);
+    let jobs = merge_create_table_jobs(vec![checked, trusted]);
+    assert_eq!(jobs.len(), 2);
+    assert_ne!(
+        jobs[0].check_schema_read_only,
+        jobs[1].check_schema_read_only
+    );
 }

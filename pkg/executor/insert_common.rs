@@ -402,6 +402,11 @@ pub trait InsertBackend: Send + Sync + 'static {
     ) -> Result<Vec<Vec<Self::Datum>>, Self::Error>;
     fn statement_commit(&self, context: &Self::Context);
     fn new_transaction_in_statement(&self, context: &Self::Context) -> Result<(), Self::Error>;
+    fn activate_schema_write(
+        &self,
+        context: &Self::Context,
+        table: &Self::Table,
+    ) -> Result<(), crate::schema_read_only::SchemaWriteError<Self::Error>>;
 
     fn retrying(&self) -> bool;
     fn next_retry_auto_increment_id(&self) -> Option<i64>;
@@ -893,7 +898,10 @@ impl<B: InsertBackend> InsertValues<B> {
         self.backend.statement_commit(context);
         self.backend
             .new_transaction_in_statement(context)
-            .map_err(|error| self.backend.batch_insert_error(error))
+            .map_err(|error| self.backend.batch_insert_error(error))?;
+        self.backend
+            .activate_schema_write(context, &self.Table)
+            .map_err(|error| error.into_batch_error(|cause| self.backend.batch_insert_error(cause)))
     }
 
     /// 组装一行 Datum：求值、填默认值并调整自增等特殊列。

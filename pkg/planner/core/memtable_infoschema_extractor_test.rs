@@ -43,12 +43,14 @@ fn test_find_table_and_schema_by_name_commit_193e3a5() {
         id: 2,
         name: infoschema_dependency::CiString::new("b"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     let db_a = DBInfo {
         id: 1,
         name: infoschema_dependency::CiString::new("a"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     data.addDB(1, db_a.clone());

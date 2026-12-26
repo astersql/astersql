@@ -268,6 +268,7 @@ impl Allocator for TestAllocator {
 /// In-memory stand-in for utiltest + testkit SQL/session effects.
 #[derive(Default)]
 struct RecSession {
+    restore_access: Vec<(bool, bool, bool)>,
     executed: Vec<String>,
     created_dbs: Vec<String>,
     /// (db.table, table_id, id_allocated)
@@ -319,6 +320,11 @@ struct SharedSession {
 
 impl Session for SharedSession {
     fn Execute(&mut self, _ctx: &Context, sql: &str) -> Result<()> {
+        self.inner.lock().unwrap().restore_access.push((
+            _ctx.CanWriteReadOnlySchema("test_db"),
+            _ctx.CanWriteReadOnlySchema("other"),
+            _ctx.CanWriteReadOnlySchema("source"),
+        ));
         self.inner.lock().unwrap().record_execute(sql);
         Ok(())
     }
@@ -1291,6 +1297,7 @@ fn test_db_exec_ddl2() {
         model::Job {
             SchemaName: "test_db".into(),
             Type: model::ActionCreateTable,
+            InvolvingSchemaInfo: vec![],
             Query: "CREATE TABLE test_db.t1 (id BIGINT);".into(),
             BinlogInfo: model::HistoryInfo {
                 TableInfo: Some(model::TableInfo {
@@ -1308,6 +1315,24 @@ fn test_db_exec_ddl2() {
         model::Job {
             SchemaName: "test_db".into(),
             Type: ACTION_ADD_INDEX,
+            InvolvingSchemaInfo: vec![
+                model::InvolvingSchemaInfo {
+                    Database: "TEST_DB".into(),
+                    Shared: false,
+                },
+                model::InvolvingSchemaInfo {
+                    Database: "other".into(),
+                    Shared: false,
+                },
+                model::InvolvingSchemaInfo {
+                    Database: "source".into(),
+                    Shared: true,
+                },
+                model::InvolvingSchemaInfo {
+                    Database: "*".into(),
+                    Shared: false,
+                },
+            ],
             Query: "ALTER TABLE test_db.t1 ADD INDEX i1(id);".into(),
             BinlogInfo: model::HistoryInfo {
                 TableInfo: Some(model::TableInfo::default()),
@@ -1325,6 +1350,8 @@ fn test_db_exec_ddl2() {
             .iter()
             .any(|(n, id, _)| n == "test_db.t1" && *id == 20000)
     );
+    assert_eq!(g.restore_access.last(), Some(&(true, true, false)));
+    assert!(!ctx.CanWriteReadOnlySchema("test_db"));
     assert!(g.executed.iter().any(|s| s == "use `test_db`;"));
     assert!(
         g.executed

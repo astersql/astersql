@@ -7295,3 +7295,34 @@ fn pg13_034_unbounded_varchar_column() {
             .is_err()
     );
 }
+
+#[test]
+fn alter_database_read_only_options() {
+    for (sql, value, default_db) in [
+        ("alter schema mydb read only 1", "1", false),
+        ("alter database read only = 0", "0", true),
+        ("alter database mydb read only = default", "DEFAULT", false),
+    ] {
+        let statement = parser::New().ParseOneStmt(sql, "", "").unwrap();
+        let alter = statement
+            .as_any()
+            .downcast_ref::<parser_ast::AlterDatabaseStmt>()
+            .unwrap();
+        assert_eq!(alter.AlterDefaultDatabase, default_db);
+        assert_eq!(alter.Options.len(), 1);
+        assert_eq!(
+            alter.Options[0].Tp,
+            parser_ast::DatabaseOptionType::ReadOnly
+        );
+        assert_eq!(alter.Options[0].Value, value);
+    }
+    for sql in [
+        "create database d read only 1",
+        "alter database d read only 2",
+        "alter database d read only -1",
+        "alter database d read only on",
+        "alter database d read only 1 charset utf8mb4",
+    ] {
+        assert!(parser::New().ParseOneStmt(sql, "", "").is_err(), "{sql}");
+    }
+}

@@ -183,6 +183,7 @@ pub(super) struct SessionState {
     pub(super) import_query_schema: Option<SchemaRef>,
     /// Non-temporary physical tables written or locked by the transaction.
     pub(super) transaction_related_table_ids: HashSet<i64>,
+    pub(super) schema_write_tokens: HashMap<String, Arc<()>>,
     pub(super) transaction_locking_table_ids: HashSet<i64>,
     pub(super) transaction_pessimistic: bool,
     pub(super) transaction_explicit_optimistic: bool,
@@ -522,6 +523,7 @@ impl Default for SessionState {
             transaction_info_schema: None,
             import_query_schema: None,
             transaction_related_table_ids: HashSet::new(),
+            schema_write_tokens: HashMap::new(),
             transaction_locking_table_ids: HashSet::new(),
             transaction_pessimistic: false,
             transaction_explicit_optimistic: false,

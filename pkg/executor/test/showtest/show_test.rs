@@ -90,6 +90,7 @@ fn show_create_database_uses_default_collation_and_escapes_names() {
 
     // Go 使用普通 IF NOT EXISTS 文本，placement 扩展的等号两侧没有空格。
     let sql = ConstructResultOfShowCreateDatabase(&CreateDatabaseInput {
+        read_only: false,
         name: "sales`archive".to_owned(),
         if_not_exists: true,
         charset: "utf8mb4".to_owned(),
@@ -111,6 +112,7 @@ fn show_create_database_uses_explicit_non_default_collation() {
     use astersql_executor::show::{ConstructResultOfShowCreateDatabase, CreateDatabaseInput};
 
     let sql = ConstructResultOfShowCreateDatabase(&CreateDatabaseInput {
+        read_only: false,
         name: "analytics".to_owned(),
         if_not_exists: false,
         charset: "utf8mb4".to_owned(),
@@ -148,6 +150,7 @@ fn show_create_database_rejects_empty_name() {
     use astersql_executor::show::{ConstructResultOfShowCreateDatabase, CreateDatabaseInput};
 
     let error = ConstructResultOfShowCreateDatabase(&CreateDatabaseInput {
+        read_only: false,
         name: String::new(),
         if_not_exists: false,
         charset: String::new(),

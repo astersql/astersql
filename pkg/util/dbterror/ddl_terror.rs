@@ -48,6 +48,8 @@ fn format_mysql_message(template: &str, arguments: &[&str]) -> String {
 
 // 下面每个 pub static 对应 Go var 块中的一个 DDL 错误变量；顺序与源文件保持一致。
 // NewStdErr 的消息先按 Go fmt.Sprintf 路径展开，再保留为 parser mysql 模板。
+pub static ErrAccessSystemDBRejected: LazyLock<Box<terror::Error>> =
+    LazyLock::new(|| ClassDDL.NewStd(mysql::ErrAccessSysDBRejected));
 // ErrInvalidWorker means the worker is invalid.
 // ErrInvalidWorker：DDL worker（执行 DDL 任务的后台工作者）无效。
 pub static ErrInvalidWorker: LazyLock<Box<terror::Error>> =
@@ -1217,7 +1219,8 @@ pub static ErrForbiddenDDL: LazyLock<Box<terror::Error>> =
 
 // Go 会在包初始化阶段按 var 块顺序构造全部错误。集中保留同一顺序，供 crate
 // 初始化入口在 `terror::RegisterFinish` 前一次性 force，避免冻结后首次访问才注册。
-pub(crate) static DDL_ERRORS: [&LazyLock<Box<terror::Error>>; 231] = [
+pub(crate) static DDL_ERRORS: [&LazyLock<Box<terror::Error>>; 232] = [
+    &ErrAccessSystemDBRejected,
     &ErrInvalidWorker,
     &ErrNotOwner,
     &ErrCantDecodeRecord,

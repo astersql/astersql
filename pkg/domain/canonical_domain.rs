@@ -281,6 +281,26 @@ impl DdlMetadataService {
         Ok(catalog.databases.into_keys().collect())
     }
 
+    pub fn modify_schema_read_only(
+        &self,
+        store: &dyn kv::Storage,
+        name: &str,
+        enabled: bool,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        self.mutate(store, |catalog| {
+            let db = catalog
+                .databases
+                .get_mut(name)
+                .ok_or_else(|| kv::errors::New(format!("unknown database {name}")))?;
+            let changed = db.ReadOnly != enabled;
+            db.ReadOnly = enabled;
+            Ok(DdlMetadataChange {
+                changed,
+                ..Default::default()
+            })
+        })
+    }
+
     /// 构造默认的 DDL 元数据服务。
     pub fn new() -> Self {
         Self::default()
@@ -385,7 +405,22 @@ impl DdlMetadataService {
             .databases
             .iter()
             .find(|(name, _)| !catalog.databases.contains_key(*name));
-        let (action, schema_id) = dropped.map_or((0, 0), |(_, db)| {
+        let modified = catalog
+            .databases
+            .iter()
+            .find(|(name, db)| {
+                previous
+                    .databases
+                    .get(*name)
+                    .is_some_and(|old| old.ReadOnly != db.ReadOnly)
+            })
+            .map_or((0, 0), |(_, db)| {
+                (
+                    astersql_meta_model::group_3::ACTION_MODIFY_SCHEMA_READ_ONLY,
+                    db.ID,
+                )
+            });
+        let (action, schema_id) = dropped.map_or(modified, |(_, db)| {
             (astersql_meta_model::group_3::ACTION_DROP_SCHEMA, db.ID)
         });
         let diff = format!(
@@ -3057,6 +3092,7 @@ pub(crate) fn build_info_schema(catalog: &MetadataCatalog) -> SchemaRef {
             infoschema::DBInfo {
                 id: db_id,
                 name: infoschema::CiString::new(database),
+                read_only: database_info.is_some_and(|db| db.ReadOnly),
                 ..infoschema::DBInfo::default()
             },
             tables

@@ -853,6 +853,9 @@ impl Syncer {
 
     /// 删除与本机同 IP:Port 但不同 ID 的陈旧 ServerInfo 及对应 DDL owner 键。
     pub fn cleanupStaleServerAndOwnerInfo(&self, context: Context) {
+        if self.GetLocalServerInfo().StaticInfo.IsAssumed() {
+            return;
+        }
         let Some(client) = &self.etcdCli else {
             return;
         };
@@ -870,6 +873,7 @@ impl Syncer {
         let local = self.GetLocalServerInfo();
         for (id, info) in all_info {
             if id == local.StaticInfo.ID
+                || info.StaticInfo.IsAssumed()
                 || info.StaticInfo.IP != local.StaticInfo.IP
                 || info.StaticInfo.Port != local.StaticInfo.Port
             {
@@ -1163,6 +1167,7 @@ pub fn getServerInfo(
             ServerIDGetter: Some(server_id_getter),
             JSONServerID: 0,
             DisableRPC: disable_rpc,
+            SchemaReadOnly: true,
         },
         DynamicInfo: DynamicInfo {
             Labels: config.Labels,

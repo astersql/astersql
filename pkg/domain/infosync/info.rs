@@ -193,6 +193,7 @@ pub fn GlobalInfoSyncerInit(
         codec.keyspace_id.unwrap_or_default(),
     ));
     let server_info = ServerInfo {
+        SchemaReadOnly: true,
         ID: uuid.clone(),
         JSONServerID: serverIDGetter(),
         Labels: astersql_config::get_global_config().labels.clone(),

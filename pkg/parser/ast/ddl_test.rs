@@ -639,3 +639,15 @@ fn test_resource_group_ddl_stmt_restore() {
         "ALTER RESOURCE GROUP `rg1` BURSTABLE = UNLIMITED"
     );
 }
+
+#[test]
+fn read_only_option_restores_canonical_sql() {
+    for value in ["DEFAULT", "1", "0"] {
+        let option = DatabaseOption {
+            tp: DatabaseOptionType::ReadOnly,
+            value: value.into(),
+            ..Default::default()
+        };
+        assert_eq!(option.restore(), format!("READ ONLY = {value}"));
+    }
+}

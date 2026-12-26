@@ -202,6 +202,7 @@ pub fn metric_schema_db() -> DBInfo {
         id: MetricSchemaDBID,
         name: CiString::new("METRICS_SCHEMA"),
         tables,
+        read_only: false,
         table_name_2_id: Default::default(),
     }
 }

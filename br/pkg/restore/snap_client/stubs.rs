@@ -937,6 +937,7 @@ pub mod model {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     /// `DBInfo`：承载状态/配置；关注谁填充、谁消费、何时需要回写。
     pub struct DBInfo {
+        pub ReadOnly: bool,
         pub ID: i64,
         pub Name: CIStr,
     }

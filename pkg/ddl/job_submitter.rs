@@ -28,6 +28,7 @@ pub struct JobSpec {
     pub id_allocated: bool,
     /// 是否含外键；含外键时不参与批量合并。
     pub has_foreign_keys: bool,
+    pub check_schema_read_only: bool,
     /// 合并进本 Spec 的多个 CREATE TABLE Job（批量创建时填充）。
     pub merged_jobs: Vec<Job>,
 }
@@ -39,6 +40,7 @@ impl JobSpec {
             job,
             id_allocated,
             has_foreign_keys: false,
+            check_schema_read_only: false,
             merged_jobs: Vec::new(),
         }
     }
@@ -86,7 +88,7 @@ impl JobSubmitter {
 pub fn merge_create_table_jobs(jobs: Vec<JobSpec>) -> Vec<JobSpec> {
     const MAX_BATCH_SIZE: usize = 8;
 
-    let mut grouped: BTreeMap<i64, Vec<JobSpec>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(i64, bool), Vec<JobSpec>> = BTreeMap::new();
     let mut passthrough = Vec::new();
     for spec in jobs {
         // 仅无状态 CREATE TABLE 且未分配 ID、无外键时进入按 schema_id 分组。
@@ -99,7 +101,10 @@ pub fn merge_create_table_jobs(jobs: Vec<JobSpec>) -> Vec<JobSpec> {
             && !spec.id_allocated
             && !spec.has_foreign_keys
         {
-            grouped.entry(spec.job.schema_id).or_default().push(spec);
+            grouped
+                .entry((spec.job.schema_id, spec.check_schema_read_only))
+                .or_default()
+                .push(spec);
         } else {
             passthrough.push(spec);
         }

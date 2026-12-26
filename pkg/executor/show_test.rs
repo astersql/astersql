@@ -28,6 +28,7 @@ use std::time::{Duration, SystemTime};
 /// 反引号转义库名/策略名，并在非默认 collation 时发出 CHARACTER SET 子句。
 fn show_create_database_escapes_names_and_emits_non_default_collation() {
     let sql = ConstructResultOfShowCreateDatabase(&CreateDatabaseInput {
+        read_only: true,
         name: "db`name".into(),
         if_not_exists: true,
         charset: "utf8mb4".into(),
@@ -37,7 +38,7 @@ fn show_create_database_escapes_names_and_emits_non_default_collation() {
     .unwrap();
     assert_eq!(
         sql,
-        "CREATE DATABASE IF NOT EXISTS `db``name` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */ /*T![placement] PLACEMENT POLICY=`p``1` */"
+        "CREATE DATABASE IF NOT EXISTS `db``name` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */ /*T![placement] PLACEMENT POLICY=`p``1` */ /* READ ONLY = 1 */"
     );
     assert_eq!(getDefaultCollate("UTF8MB4"), "utf8mb4_bin");
     assert_eq!(

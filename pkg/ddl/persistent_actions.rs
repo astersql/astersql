@@ -47,6 +47,7 @@ pub fn handler_available(action: u8) -> bool {
             | 74
             | 75
             | 76
+            | 77
             | 85
             | 86
             | 87
@@ -61,6 +62,40 @@ pub fn step(
     context: &mut dyn crate::job_worker::JobExecutionContext,
     job: &mut Job,
 ) -> Result<i64, String> {
+    if job.tp == astersql_meta_model::group_3::ACTION_MODIFY_SCHEMA_READ_ONLY {
+        return crate::schema::modify_schema_read_only(context, job);
+    }
+    if job.check_schema_read_only
+        && job.schema_state == SchemaState::None
+        && job.state == JobState::Running
+    {
+        let targets = job.get_involving_schema_info();
+        context.with_transaction(&mut |txn| {
+            let meta = astersql_meta::TransactionMutator::new(txn);
+            let databases = meta.list_databases()?;
+            for target in &targets {
+                if !matches!(
+                    target.mode,
+                    astersql_meta_model::group_3::InvolvingSchemaInfoMode::Exclusive
+                ) || matches!(target.database.as_str(), "" | "*")
+                {
+                    continue;
+                }
+                if let Some(db) = databases
+                    .iter()
+                    .find(|db| db.Name.L.eq_ignore_ascii_case(&target.database) && db.ReadOnly)
+                {
+                    job.state = JobState::Cancelled;
+                    return Err(format!(
+                        "[schema:3989]Schema '{}' is in read only mode.",
+                        db.Name.O
+                    ));
+                }
+            }
+            Ok(Vec::new())
+        })?;
+        job.check_schema_read_only = false;
+    }
     if matches!(
         job.tp,
         astersql_meta_model::group_3::ACTION_REORGANIZE_PARTITION
@@ -172,6 +207,10 @@ fn create_schema(txn: &mut dyn astersql_kv::Transaction, job: &mut Job) -> Resul
         format!("[ddl:1105]{error}")
     })?;
     let mut database = database;
+    if database.ReadOnly {
+        crate::schema::check_schema_read_only_compatibility()
+            .inspect_err(|_| job.state = JobState::Cancelled)?;
+    }
     database.ID = job.schema_id;
     database.State = SchemaState::None;
     let mut meta = astersql_meta::TransactionMutator::new(txn);

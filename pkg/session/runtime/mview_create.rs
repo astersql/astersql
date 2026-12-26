@@ -510,6 +510,7 @@ impl ConcreteSession {
         });
         let mut job = Job {
             tp: ACTION_CREATE_MATERIALIZED_VIEW,
+            check_schema_read_only: !self.can_bypass_restricted_read_only(false),
             schema_id: base.DBID,
             schema_name: db,
             table_name: name.Name.L.clone(),

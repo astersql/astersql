@@ -303,6 +303,12 @@ fn test_cleanup_stale_server_and_owner_info() {
                 ..ServerInfo::default()
             };
             let stale_info_buf = stale_info.Marshal().unwrap();
+            let assumed_path = serverInfoKeyPath("assumed");
+            stale_info.StaticInfo.ID = "assumed".into();
+            stale_info.StaticInfo.AssumedKeyspace = "other".into();
+            client
+                .Put(&ctx, &assumed_path, stale_info.Marshal().unwrap(), None)
+                .unwrap();
             let stale_info_path = serverInfoKeyPath(stale_id);
             client
                 .Put(&ctx, &stale_info_path, stale_info_buf, None)
@@ -360,10 +366,12 @@ fn test_cleanup_stale_server_and_owner_info() {
             );
             let new_info = syncer.GetLocalServerInfo();
             assert_eq!(new_info.StaticInfo.IP, "1.1.1.1");
+            assert!(new_info.StaticInfo.SchemaReadOnly);
             assert_eq!(new_info.StaticInfo.Port, 4000);
             // 注册新节点应触发陈旧清理。
             syncer.NewSessionAndStoreServerInfo(ctx.clone()).unwrap();
 
+            assert_eq!(client.Get(&ctx, &assumed_path, false).unwrap().len(), 1);
             assert!(
                 client
                     .Get(&ctx, &stale_info_path, false)

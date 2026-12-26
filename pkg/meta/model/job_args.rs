@@ -220,6 +220,10 @@ pub fn GetFinishedDropSchemaArgs(job: &mut Job) -> JobArgResult<DropSchemaArgs> 
 #[serde(default, rename_all = "snake_case")]
 /// 修改库字符集/排序规则/默认 Placement 等。
 pub struct ModifySchemaArgs {
+    #[serde(skip_serializing_if = "is_default")]
+    pub ReadOnly: bool,
+    #[serde(rename = "ddl_start_ts", skip_serializing_if = "is_default")]
+    pub DDLStartTS: u64,
     #[serde(rename = "to_charset", skip_serializing_if = "is_default")]
     pub ToCharset: String,
     #[serde(rename = "to_collate", skip_serializing_if = "is_default")]
@@ -231,6 +235,8 @@ impl JobArgs for ModifySchemaArgs {
     fn getArgsV1(&self, job: &Job) -> Vec<DynArg> {
         if job.tp == ActionModifySchemaCharsetAndCollate {
             vec![arg(&self.ToCharset), arg(&self.ToCollate)]
+        } else if job.tp == ActionModifySchemaReadOnly {
+            vec![arg(&self.ReadOnly), arg(&self.DDLStartTS)]
         } else {
             vec![arg(&self.PolicyRef)]
         }
@@ -238,6 +244,9 @@ impl JobArgs for ModifySchemaArgs {
     fn decodeV1(&mut self, job: &Job) -> JobArgResult<()> {
         if job.tp == ActionModifySchemaCharsetAndCollate {
             job.decodeArgs((&mut self.ToCharset, &mut self.ToCollate))
+                .map_err(errors::Trace)
+        } else if job.tp == ActionModifySchemaReadOnly {
+            job.decodeArgs((&mut self.ReadOnly, &mut self.DDLStartTS))
                 .map_err(errors::Trace)
         } else {
             job.decodeArgs(&mut self.PolicyRef).map_err(errors::Trace)

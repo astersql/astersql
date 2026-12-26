@@ -51,6 +51,8 @@ pub struct DBInfo {
     /// Schema 状态机当前态（如 Public、DeleteOnly 等）。
     #[serde(rename = "state")]
     pub State: SchemaState,
+    #[serde(rename = "read_only")]
+    pub ReadOnly: bool,
     /// 可选的放置策略（placement policy）引用。
     #[serde(rename = "policy_ref_info")]
     pub PlacementPolicyRef: Option<PolicyRefInfo>,

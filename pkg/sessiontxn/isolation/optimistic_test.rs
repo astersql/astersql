@@ -287,3 +287,37 @@ fn optimistic_prefers_tidb_snapshot_vars_over_the_live_txn() {
     assert_eq!(read_ts, txn_start_ts);
     assert_eq!(provider.GetStmtForUpdateTS().unwrap(), read_ts);
 }
+
+#[test]
+fn activation_rechecks_only_related_schema_flags() {
+    for related in ["ro", "other"] {
+        let (mut runtime, _) = MockRuntime::new(SessionState::default(), &[42]);
+        runtime.info_schema_version = 2;
+        let mut provider = NewOptimisticTxnContextProvider(Box::new(runtime), false);
+        provider
+            .OnInitialize(RuntimeContext::default(), EnterNewTxnType::BeforeStmt)
+            .unwrap();
+        provider.base.info_schema = Some(Rc::new(MockInfoSchema {
+            version: 1,
+            extended: true,
+        }));
+        provider
+            .base
+            .runtime
+            .session_mut()
+            .txn
+            .related_schema_names
+            .insert(related.into());
+        let result = provider.base.ActivateTxn();
+        if related == "ro" {
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .contains("read only state has changed")
+            );
+        } else {
+            assert_eq!(result.unwrap(), 42);
+        }
+    }
+}

@@ -822,6 +822,8 @@ pub static MySQLErrName: LazyLock<HashMap<u16, mysql::ErrMessage>> = LazyLock::n
         ErrForeignKeyColumnCannotChangeChild =>                     mysql::Message("Cannot change column '%-.192s': used in a foreign key constraint '%-.192s' of table '%-.192s'", &[]),
         ErrFkCannotDeleteParent =>                                  mysql::Message("Cannot delete rows from table which is parent in a foreign key constraint '%-.192s' of table '%-.192s'", &[]),
         ErrMalformedPacket =>                                       mysql::Message("Malformed communication packet.", &[]),
+        ErrAccessSysDBRejected => mysql::Message("Access to system schema '%s' is rejected.", &[]),
+        ErrSchemaInReadOnlyMode => mysql::Message("Schema '%s' is in read only mode.", &[]),
         ErrReadOnlyMode =>                                          mysql::Message("Running in read-only mode", &[]),
         ErrVariableNotSettableInSp =>                               mysql::Message("The system variable %.200s cannot be set in stored procedures.", &[]),
         ErrCantSetGtidPurgedWhenGtidModeIsOff =>                    mysql::Message("@@GLOBAL.GTIDPURGED can only be set when @@GLOBAL.GTIDMODE = ON.", &[]),

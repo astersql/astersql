@@ -28,6 +28,7 @@ fn db(id: i64, name: &str) -> DBInfo {
         id,
         name: CiString::new(name),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     }
 }

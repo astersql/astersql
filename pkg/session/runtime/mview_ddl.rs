@@ -990,6 +990,7 @@ impl ConcreteSession {
             log.State = astersql_meta_model::SchemaState::None;
             let mut job = Job {
                 tp: ACTION_CREATE_MATERIALIZED_VIEW_LOG,
+                check_schema_read_only: !self.can_bypass_restricted_read_only(false),
                 schema_id: base.DBID,
                 schema_name: database.to_lowercase(),
                 table_name: log.Name.L.clone(),

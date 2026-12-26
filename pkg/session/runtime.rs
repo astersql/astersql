@@ -57,6 +57,7 @@ pub mod crossks_store;
 #[cfg(test)]
 mod crossks_store_test;
 mod ddl;
+mod schema_read_only;
 mod ddl_index_validation;
 mod dispatch;
 mod stats_json;

@@ -852,3 +852,94 @@ fn importinto_submission_uses_canonical_sql_and_classic_ddl_backend() {
         astersql_meta_model::TableMode::TableModeImport
     );
 }
+
+#[test]
+fn database_read_only_checks_actual_targets_and_prepared_execution() {
+    let (domain, owner) = crate::runtime::CreateAnalyzeSession().unwrap();
+    let writer = crate::runtime::ConcreteSession::new(domain);
+    for sql in [
+        "create database ro_target",
+        "create database ro_source",
+        "create table ro_target.t(id int primary key)",
+        "create table ro_source.t(id int primary key)",
+        "insert into ro_target.t values (1)",
+    ] {
+        owner.execute(sql).unwrap();
+    }
+    writer.execute("use ro_target").unwrap();
+    writer
+        .execute("prepare ins from 'insert into ro_target.t values (2)'")
+        .unwrap();
+    for _ in 0..2 {
+        owner
+            .execute("alter database ro_target read only = 1")
+            .unwrap();
+    }
+    let mut show = writer.execute("show create database ro_target").unwrap();
+    assert!(show[0].Next().unwrap().unwrap()[1].contains("/* READ ONLY = 1 */"));
+    let mut rows = writer.execute("select options from information_schema.schemata_extensions where schema_name='ro_target'").unwrap();
+    assert_eq!(rows[0].Next().unwrap().unwrap()[0], "READ ONLY=1");
+    writer
+        .execute("insert into ro_source.t select * from ro_target.t")
+        .unwrap();
+    for sql in [
+        "execute ins",
+        "update t set id=3",
+        "delete from t",
+        "select * from t for update",
+        "create table another(id int)",
+        "alter database character set utf8mb4",
+        "rename table ro_source.t to ro_target.other",
+        "drop database ro_target",
+    ] {
+        let err = writer.execute(sql).err().expect(sql);
+        assert!(err.to_string().contains("3989"), "{sql}: {err}");
+    }
+    writer.SetInRestrictedSQL(true);
+    assert!(writer.execute("delete from t").is_err());
+    writer.SetInRestrictedSQL(false);
+    writer.execute("alter database read only default").unwrap();
+    writer.execute("execute ins").unwrap();
+    for db in ["mysql", "information_schema", "performance_schema"] {
+        let err = owner
+            .execute(&format!("alter schema {db} read only 0"))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("3552"));
+    }
+}
+
+#[test]
+fn schema_transition_waits_for_existing_writer_and_rejects_new_writes() {
+    let (domain, writer) = crate::runtime::CreateAnalyzeSession().unwrap();
+    writer.execute("create database ro_wait").unwrap();
+    writer
+        .execute("create table ro_wait.t(id int primary key)")
+        .unwrap();
+    writer.execute("begin").unwrap();
+    writer.execute("insert into ro_wait.t values (1)").unwrap();
+    let other = domain.clone();
+    let alter = std::thread::spawn(move || {
+        crate::runtime::ConcreteSession::new(other)
+            .execute("alter database ro_wait read only 1")
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !domain
+        .info_schema()
+        .SchemaByName(&astersql_infoschema::CiString::new("ro_wait"))
+        .unwrap()
+        .read_only
+    {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(!alter.is_finished());
+    let late = crate::runtime::ConcreteSession::new(domain);
+    assert!(late.execute("insert into ro_wait.t values (2)").is_err());
+    writer.execute("commit").unwrap();
+    alter.join().unwrap().unwrap();
+    late.execute("alter database ro_wait read only 0").unwrap();
+    late.execute("insert into ro_wait.t values (2)").unwrap();
+}

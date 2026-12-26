@@ -1186,6 +1186,10 @@ impl astersql_ddl::index::ReorgIndexEnvironment for ConcreteJobExecutionContext<
     }
 }
 impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionContext<'_> {
+    fn wait_schema_transactions(&mut self, database: &str, exclude_ts: u64) -> Result<(), String> {
+        self.0.wait_schema_transactions(database, exclude_ts)
+    }
+
     fn mark_must_rollback_transaction_on_error(&mut self) {
         self.4 = true;
     }

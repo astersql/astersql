@@ -148,7 +148,12 @@ impl infoschema::MetaOnlyInfoSchema for TestInfoSchema {
         &self,
         _schema: &infoschema::ast::CIStr,
     ) -> Option<Arc<infoschema::model::DBInfo>> {
-        None
+        (self.version == 23).then(|| {
+            Arc::new(infoschema::model::DBInfo {
+                ReadOnly: true,
+                ..Default::default()
+            })
+        })
     }
     fn SchemaExists(&self, _schema: &infoschema::ast::CIStr) -> bool {
         false
@@ -751,4 +756,23 @@ fn migration_stale_tso_error_falls_back_to_timestamp_like_go() {
             .expect("stale TSO errors are logged and timestamp remains usable");
     assert_eq!(42, resolved.timestamp());
     assert_eq!(500_000_000, resolved.nanosecond());
+}
+
+#[test]
+fn read_only_sequence_checks_latest_schema_before_mutation() {
+    let mut session = TestSession::new();
+    session.latest_schema = Arc::new(TestInfoSchema { version: 23 });
+    let context = NewEvalContext(Arc::new(session));
+    let mut sequence = expropt::SequenceOperatorPropReader
+        .get_sequence_operator(&context, "db1", "seq1")
+        .unwrap();
+    assert_eq!(sequence.get_sequence_id(), 88);
+    assert!(
+        sequence
+            .get_sequence_next_val()
+            .unwrap_err()
+            .to_string()
+            .contains("3989")
+    );
+    assert!(sequence.set_sequence_val(42).is_err());
 }

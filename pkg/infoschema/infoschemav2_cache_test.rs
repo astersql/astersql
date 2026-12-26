@@ -113,6 +113,7 @@ fn seed_schema(data: &Arc<crate::infoschema_v2::Data>, cache_cnt: usize) -> Arc<
         id: 1,
         name: ci("db1"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     data.addDB(1, db.clone());

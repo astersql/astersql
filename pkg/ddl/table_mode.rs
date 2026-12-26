@@ -226,8 +226,10 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
                 must_rollback_transaction: false,
             });
         }
-        let dispatch_cancellation =
-            partition_rollback || crate::persistent_add_index::can_convert_cancellation(job);
+        let dispatch_cancellation = partition_rollback
+            || crate::persistent_add_index::can_convert_cancellation(job)
+            || (job.tp == astersql_meta_model::group_3::ACTION_MODIFY_SCHEMA_READ_ONLY
+                && matches!(job.state, JobState::Cancelling | JobState::Rollingback));
         if job.state == JobState::Cancelling && !dispatch_cancellation {
             if job.tp == astersql_meta_model::group_3::ACTION_CREATE_MATERIALIZED_VIEW
                 && job.schema_state == astersql_meta_model::SchemaState::WriteReorganization

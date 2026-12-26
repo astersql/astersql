@@ -74,6 +74,7 @@ pub(super) fn submit_and_wait(
             cdc_write_source: job.cdc_write_source,
             sql_mode: job.sql_mode,
             session_vars: job.session_vars.clone(),
+            check_schema_read_only: job.check_schema_read_only,
             reorg_meta: job.reorg_meta.as_ref().map(|meta| {
                 serde_json::from_value(
                     serde_json::to_value(meta).expect("reorg metadata serialization"),
@@ -201,6 +202,7 @@ impl super::ConcreteSession {
             .map_err(|e| super::SessionError::new(e.to_string()))?;
         let mut job = Job {
             tp: action,
+            check_schema_read_only: !self.can_bypass_restricted_read_only(false),
             schema_id: db.id,
             table_id: info.ID,
             schema_name: database.to_ascii_lowercase(),

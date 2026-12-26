@@ -266,6 +266,13 @@ pub type TransactionOperation =
 /// release their borrow before SQL execution. Explicit resource callbacks retain
 /// Go transaction boundaries for operations requiring an independent session.
 pub trait JobExecutionContext {
+    fn wait_schema_transactions(
+        &mut self,
+        _database: &str,
+        _exclude_ts: u64,
+    ) -> Result<(), String> {
+        Err("database read-only transaction scan unavailable".into())
+    }
     /// Mark an internal SQL mutation whose later error invalidates the entire
     /// DDL transaction rather than only the current statement stage.
     fn mark_must_rollback_transaction_on_error(&mut self) {}

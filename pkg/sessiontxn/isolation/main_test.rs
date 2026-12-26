@@ -58,6 +58,9 @@ pub(crate) struct MockInfoSchema {
 }
 
 impl TxnInfoSchema for MockInfoSchema {
+    fn schema_read_only(&self, name: &str) -> Option<bool> {
+        (name == "ro").then_some(self.version == 2)
+    }
     fn schema_meta_version(&self) -> u64 {
         self.version
     }

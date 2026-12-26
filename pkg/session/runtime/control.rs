@@ -415,6 +415,7 @@ impl ConcreteSession {
         let info = infos
             .entry(self.row_lock_owner)
             .or_insert_with(|| RuntimeTxnInfo {
+                related_table_ids: HashSet::new(),
                 domain_id: Arc::as_ptr(&self.domain) as usize,
                 start_ts: transaction.StartTS(),
                 current_sql_digest: String::new(),
@@ -426,6 +427,8 @@ impl ConcreteSession {
                 database: state.current_database.clone(),
                 all_sql_digests: vec![digest],
             });
+        info.related_table_ids
+            .clone_from(&state.transaction_related_table_ids);
         info.start_ts = transaction.StartTS();
         info.current_sql_digest.clear();
         info.state = "Idle".to_owned();
@@ -946,7 +949,7 @@ impl ConcreteSession {
                 &self.active_roles.borrow(),
                 user,
                 host,
-                "RESTRICTED_REPLICA_WRITER_ADMIN",
+                astersql_privilege::ReplicaWriterAdminPriv,
                 false,
             )
     }
@@ -997,6 +1000,9 @@ impl ConcreteSession {
             self.state.borrow_mut().pg_numeric_locales = numeric_before;
             interval_before.finish(false);
             self.state.borrow_mut().pg_interval_settings = interval_before;
+        }
+        if self.state.borrow().transaction.is_none() {
+            self.state.borrow_mut().schema_write_tokens.clear();
         }
         result.and(pg_cleanup.map(|_| ()))
     }

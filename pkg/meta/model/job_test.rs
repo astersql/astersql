@@ -278,6 +278,7 @@ fn test_location() {
 #[test]
 fn test_job_clone() {
     let mut job = Job {
+        check_schema_read_only: true,
         version: JobVersion::V1,
         id: 100,
         tp: ACTION_CREATE_TABLE,
@@ -293,6 +294,7 @@ fn test_job_clone() {
         ..Default::default()
     };
     let clone = job.clone_job().expect("clone job through codec");
+    assert!(clone.check_schema_read_only);
     assert_eq!(job.id, clone.id);
     assert_eq!(job.tp, clone.tp);
     assert_eq!(job.schema_id, clone.schema_id);

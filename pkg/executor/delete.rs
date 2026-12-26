@@ -102,6 +102,11 @@ pub trait DeleteRuntime {
         &mut self,
         context: &mut Self::Context,
     ) -> Result<(), Self::Error>;
+    fn activate_schema_write(
+        &mut self,
+        context: &mut Self::Context,
+        table_id: i64,
+    ) -> Result<(), crate::schema_read_only::SchemaWriteError<Self::Error>>;
     fn batch_delete_error(&self, error: Self::Error) -> Self::Error;
     /// Start a fresh processed-write accounting lifecycle when runtime stats are enabled.
     fn reset_write_runtime_stats(&mut self);
@@ -222,7 +227,11 @@ impl<R: DeleteRuntime> DeleteExec<R> {
         self.runtime.commit_statement(context);
         self.runtime
             .new_transaction_in_statement(context)
-            .map_err(|error| self.runtime.batch_delete_error(error))
+            .map_err(|error| self.runtime.batch_delete_error(error))?;
+        let table_id = self.runtime.single_table_id();
+        self.runtime
+            .activate_schema_write(context, table_id)
+            .map_err(|error| error.into_batch_error(|cause| self.runtime.batch_delete_error(cause)))
     }
 
     /// 将拼接行拆入各表的 handle 映射，跳过未匹配的外连接空行。

@@ -74,6 +74,7 @@ pub(super) struct RuntimeSavepoint {
 #[derive(Clone, Debug)]
 /// 暴露给事务诊断视图的会话事务快照。
 pub(super) struct RuntimeTxnInfo {
+    pub(super) related_table_ids: HashSet<i64>,
     pub(super) domain_id: usize,
     pub(super) start_ts: u64,
     pub(super) current_sql_digest: String,

@@ -1691,3 +1691,191 @@ impl aliasChecker {
 pub fn getTableRefsAlias(table: &TableName) -> String {
     table.visible_name()
 }
+
+/// Resolve write targets again at EXECUTE time. Read sources (including LIKE,
+/// INSERT SELECT and derived tables) do not inherit the target's restriction.
+pub fn schema_write_targets(
+    statement: &dyn ast::Node,
+    current: &str,
+    promote_share: bool,
+    has_column: impl Fn(&str, &str, &str) -> bool,
+) -> Vec<String> {
+    struct Targets<'a> {
+        current: &'a str,
+        promote: bool,
+        has_column: &'a dyn Fn(&str, &str, &str) -> bool,
+        names: Vec<String>,
+    }
+    impl Targets<'_> {
+        fn add(&mut self, name: &str) {
+            let name = if name.is_empty() { self.current } else { name }.to_ascii_lowercase();
+            if !name.is_empty() && !self.names.contains(&name) {
+                self.names.push(name);
+            }
+        }
+        fn sources(
+            &mut self,
+            refs: Option<&ast::TableRefsClause>,
+            targets: &[ast::TableName],
+            assignments: &[ast::Assignment],
+        ) {
+            let Some(refs) = refs else { return };
+            let mut tables = Vec::new();
+            collect_direct_lock_sources(&refs.TableRefs, &mut tables);
+            for table in tables {
+                let name = &table.Source.Name.L;
+                let alias = if table.AsName.L.is_empty() {
+                    name
+                } else {
+                    &table.AsName.L
+                };
+                let db = if table.Source.Schema.L.is_empty() {
+                    self.current
+                } else {
+                    &table.Source.Schema.L
+                };
+                if !targets.is_empty()
+                    && !targets.iter().any(|t| {
+                        (t.Schema.L.is_empty() || t.Schema.L == db)
+                            && (&t.Name.L == alias || &t.Name.L == name)
+                    })
+                {
+                    continue;
+                }
+                if !assignments.is_empty()
+                    && !assignments.iter().any(|a| {
+                        let c = &a.Column;
+                        (c.Schema.L.is_empty() || c.Schema.L == db)
+                            && (if c.Table.L.is_empty() {
+                                (self.has_column)(db, name, &c.Name.L)
+                            } else {
+                                &c.Table.L == alias
+                            })
+                    })
+                {
+                    continue;
+                }
+                self.add(db);
+            }
+        }
+    }
+    impl ast::Visitor for Targets<'_> {
+        fn enter(&mut self, node: &dyn ast::Node) -> bool {
+            let n = node.as_any();
+            macro_rules! target {
+                ($($ty:ident.$field:ident),*) => {$(if let Some(s) = n.downcast_ref::<ast::$ty>() {
+                    self.add(&s.$field.Schema.L);
+                })*};
+            }
+            target!(
+                CreateTableStmt.Table,
+                CreateViewStmt.ViewName,
+                CreateIndexStmt.Table,
+                DropIndexStmt.Table,
+                TruncateTableStmt.Table,
+                ImportIntoStmt.Table,
+                LoadDataStmt.Table,
+                CreateSequenceStmt.Name,
+                AlterSequenceStmt.Name,
+                FlashBackTableStmt.Table
+            );
+            macro_rules! optional {
+                ($($ty:ident.$field:ident),*) => {$(if let Some(t) = n.downcast_ref::<ast::$ty>().and_then(|s| s.$field.as_ref()) {
+                    self.add(&t.Schema.L);
+                })*};
+            }
+            optional!(
+                CreateMaterializedViewStmt.ViewName,
+                AlterMaterializedViewStmt.ViewName,
+                DropMaterializedViewStmt.ViewName,
+                CreateMaterializedViewLogStmt.Table,
+                AlterMaterializedViewLogStmt.Table,
+                DropMaterializedViewLogStmt.Table,
+                RefreshMaterializedViewStmt.ViewName,
+                PurgeMaterializedViewLogStmt.Table,
+                CompareMaterializedViewStmt.OutputTable,
+                RecoverTableStmt.Table
+            );
+            if let Some(s) = n.downcast_ref::<ast::AlterDatabaseStmt>() {
+                if s.Options
+                    .iter()
+                    .any(|o| o.Tp != ast::DatabaseOptionType::ReadOnly)
+                {
+                    self.add(if s.AlterDefaultDatabase {
+                        ""
+                    } else {
+                        &s.Name.L
+                    });
+                }
+            } else if let Some(s) = n.downcast_ref::<ast::DropDatabaseStmt>() {
+                self.add(&s.Name);
+            } else if let Some(s) = n.downcast_ref::<ast::AlterTableStmt>() {
+                self.add(&s.Table.Schema.L);
+                for t in s.Specs.iter().filter_map(|spec| spec.NewTable.as_ref()) {
+                    self.add(&t.Schema.L);
+                }
+            } else if let Some(s) = n.downcast_ref::<ast::DropTableStmt>() {
+                for t in &s.Tables {
+                    self.add(&t.Schema.L);
+                }
+            } else if let Some(s) = n.downcast_ref::<ast::RenameTableStmt>() {
+                for pair in &s.TableToTables {
+                    self.add(&pair.OldTable.Schema.L);
+                    self.add(&pair.NewTable.Schema.L);
+                }
+            } else if let Some(s) = n.downcast_ref::<ast::DropSequenceStmt>() {
+                for t in &s.Sequences {
+                    self.add(&t.Schema.L);
+                }
+            } else if let Some(s) = n.downcast_ref::<ast::LockTablesStmt>() {
+                for lock in &s.TableLocks {
+                    self.add(&lock.Table.Schema.L);
+                }
+            } else if let Some(s) = n.downcast_ref::<ast::AdminStmt>() {
+                if matches!(
+                    s.statement_type,
+                    ast::AdminStmtType::RecoverIndex | ast::AdminStmtType::CleanupIndex
+                ) {
+                    for t in &s.tables {
+                        self.add(&t.Schema.L);
+                    }
+                }
+            } else if let Some(s) = n.downcast_ref::<ast::InsertStmt>() {
+                self.sources(s.Table.as_ref(), &[], &[]);
+            } else if let Some(s) = n.downcast_ref::<ast::DeleteStmt>() {
+                self.sources(s.TableRefs.as_ref(), &s.Tables, &[]);
+            } else if let Some(s) = n.downcast_ref::<ast::UpdateStmt>() {
+                self.sources(s.TableRefs.as_ref(), &[], &s.List);
+            } else if let Some(s) = n.downcast_ref::<ast::SelectStmt>()
+                && let Some(lock) = &s.lock_info
+            {
+                use ast::SelectLockType::*;
+                let tp = if lock.LockType == None {
+                    lock.lock_type
+                } else {
+                    lock.LockType
+                };
+                if matches!(
+                    tp,
+                    ForUpdate | ForUpdateNoWait | ForUpdateWaitN | ForUpdateSkipLocked
+                ) || (self.promote
+                    && matches!(tp, ForShare | ForShareNoWait | ForShareSkipLocked))
+                {
+                    self.sources(s.From.as_ref(), &lock.Tables, &[]);
+                }
+            }
+            false
+        }
+        fn leave(&mut self, _: &dyn ast::Node) -> bool {
+            true
+        }
+    }
+    let mut targets = Targets {
+        current,
+        promote: promote_share,
+        has_column: &has_column,
+        names: vec![],
+    };
+    statement.accept(&mut targets);
+    targets.names
+}

@@ -99,6 +99,7 @@ pub mod ddl;
 mod ddl_test;
 /// DELETE 执行器。
 pub mod delete;
+pub mod schema_read_only;
 /// 会话/任务分离（Detach）。
 pub mod detach;
 /// 分布式相关表操作。

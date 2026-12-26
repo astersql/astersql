@@ -1687,3 +1687,17 @@ fn TestTiFlashFallback() {
     assert!(!ctx.tiflash_enabled_for_test());
     cc.Close().unwrap();
 }
+
+#[test]
+fn database_read_only_errors_preserve_codes_and_strip_internal_class() {
+    for (prefix, code, message) in [
+        ("[schema:3989]", 3989, "Schema 'ro' is in read only mode."),
+        (
+            "[ddl:3552]",
+            3552,
+            "Access to system schema 'mysql' is rejected.",
+        ),
+    ] {
+        assert_session_error_packet(&format!("{prefix}{message}"), code, b"HY000", message);
+    }
+}

@@ -3551,6 +3551,22 @@ impl Domain {
         self.publish_ddl_metadata_change(change).map(|_| ())
     }
 
+    pub fn ddl_modify_schema_read_only(
+        &self,
+        database: &str,
+        enabled: bool,
+    ) -> Result<bool, DomainError> {
+        let change = self
+            .store
+            .with_storage(|store| {
+                self.ddl_metadata
+                    .modify_schema_read_only(store, database, enabled)
+            })
+            .map_err(|e| DomainError::Ddl(e.to_string()))?;
+        let changed = change.changed;
+        self.publish_ddl_metadata_change(change).map(|_| changed)
+    }
+
     /// DDL 删库及库内表后刷新 canonical InfoSchema。
     pub fn ddl_drop_database(&self, database: &str, if_exists: bool) -> Result<(), DomainError> {
         let change = self

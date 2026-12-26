@@ -65,6 +65,7 @@ fn new_db(id: i64, name: &str) -> DBInfo {
         id,
         name: ci(name),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     }
 }

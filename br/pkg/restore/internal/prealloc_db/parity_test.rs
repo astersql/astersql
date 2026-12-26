@@ -460,6 +460,7 @@ fn go_rust_public_contract_matches() {
     assert_eq!(rec2.lock().unwrap().executed, vec!["set @@sql_mode=''"]);
 
     let job_empty = model::Job {
+        InvolvingSchemaInfo: vec![],
         Type: 99,
         SchemaName: "db".into(),
         Query: String::new(),
@@ -551,6 +552,7 @@ fn go_rust_public_contract_matches() {
 
     // ExecDDL create schema ignores ErrDatabaseExists
     let job_schema = model::Job {
+        InvolvingSchemaInfo: vec![],
         Type: model::ActionCreateSchema,
         SchemaName: "exists_db".into(),
         Query: String::new(),

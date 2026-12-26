@@ -1672,6 +1672,16 @@ impl ConcreteSession {
                     HashMap::from([
                         ("id".to_owned(), Some(info.start_ts.to_string())),
                         (
+                            "related_table_ids".to_owned(),
+                            Some(
+                                info.related_table_ids
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                            ),
+                        ),
+                        (
                             "current_sql_digest".to_owned(),
                             Some(info.current_sql_digest.clone()),
                         ),
@@ -1725,6 +1735,7 @@ impl ConcreteSession {
                     "USER",
                     "DB",
                     "ALL_SQL_DIGESTS",
+                    "RELATED_TABLE_IDS",
                 ]
             };
             return Ok(Some(project_virtual_rows(statement, columns, rows)?));
@@ -2138,7 +2149,9 @@ impl ConcreteSession {
                 rows,
             )?));
         }
-        if table_name.eq_ignore_ascii_case("schemata") {
+        if table_name.eq_ignore_ascii_case("schemata")
+            || table_name.eq_ignore_ascii_case("schemata_extensions")
+        {
             let mut databases = self.state.borrow().databases.clone();
             databases.extend(
                 metadata_catalog
@@ -2157,6 +2170,45 @@ impl ConcreteSession {
                     .ddl_database_names()
                     .map_err(|error| session_error("read database metadata", error))?,
             );
+            if table_name.eq_ignore_ascii_case("schemata_extensions") {
+                if let (Some(user), Some(host)) = (
+                    self.login_user.as_deref(),
+                    self.authenticated_host.as_deref(),
+                ) {
+                    let privileges = runtime_privilege_handle(&self.domain).Get();
+                    let roles = privileges.FindAllUserEffectiveRoles(
+                        user,
+                        host,
+                        &self.active_roles.borrow(),
+                    );
+                    databases.retain(|database| {
+                        privileges.DBIsVisible(user, host, database)
+                            || roles.iter().any(|role| {
+                                privileges.DBIsVisible(&role.Username, &role.Hostname, database)
+                            })
+                    });
+                }
+                let rows = databases
+                    .into_iter()
+                    .map(|db| {
+                        let options = if self.schema_is_read_only(&db) {
+                            "READ ONLY=1"
+                        } else {
+                            ""
+                        };
+                        HashMap::from([
+                            ("catalog_name".to_owned(), Some("def".to_owned())),
+                            ("schema_name".to_owned(), Some(db)),
+                            ("options".to_owned(), Some(options.to_owned())),
+                        ])
+                    })
+                    .collect();
+                return Ok(Some(project_virtual_rows(
+                    statement,
+                    &["CATALOG_NAME", "SCHEMA_NAME", "OPTIONS"],
+                    rows,
+                )?));
+            }
             let rows = databases
                 .into_iter()
                 .map(|database| {
@@ -4136,6 +4188,7 @@ impl ConcreteSession {
                     // Native LASTVAL is nullable and keyed by real sequence ID;
                     // it never reads PostgreSQL currval or LAST_INSERT_ID state.
                     if FnName.L == "nextval" {
+                        let _write = self.register_schema_write(&db)?;
                         let value = self
                             .domain
                             .sequence_next_value(&sequence)

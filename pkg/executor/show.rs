@@ -382,6 +382,7 @@ pub struct CreateTableInput {
 /// 构造 SHOW CREATE DATABASE 的输入。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateDatabaseInput {
+    pub read_only: bool,
     pub name: String,
     pub charset: String,
     pub collation: String,
@@ -1411,6 +1412,9 @@ pub fn ConstructResultOfShowCreateDatabase(input: &CreateDatabaseInput) -> ShowR
             escapeIdentifier(policy)
         )
         .expect("writing to String cannot fail");
+    }
+    if input.read_only {
+        result.push_str(" /* READ ONLY = 1 */");
     }
     Ok(result)
 }

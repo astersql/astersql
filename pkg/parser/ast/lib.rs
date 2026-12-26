@@ -1884,6 +1884,7 @@ pub enum DatabaseOptionType {
     SurvivalPreferences,
     Policy,
     TiFlashReplica,
+    ReadOnly,
 }
 /// 数据库选项结构体。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

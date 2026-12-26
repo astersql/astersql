@@ -243,6 +243,7 @@ impl ConcreteSession {
             Stmt: sql.to_owned(),
             Plan: importer::Plan {
                 DBName: metadata.db.clone(),
+                SchemaReadOnlyBypass: self.can_bypass_restricted_read_only(false),
                 TableInfo: Some(Arc::new(table.clone())),
                 Path: statement.Path.clone(),
                 Format: "csv".into(),

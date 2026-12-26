@@ -190,6 +190,8 @@ pub struct ImportParameters {
 #[derive(Clone)]
 /// 一次导入任务的完整执行计划与选项。
 pub struct Plan {
+    /// Submission-only authorization. Omitted from background task metadata.
+    pub SchemaReadOnlyBypass: bool,
     /// Captured query snapshot and submitter session state.
     pub QuerySource: Option<Arc<crate::QuerySource>>,
     /// 目标库名。
@@ -281,6 +283,7 @@ impl Default for Plan {
     fn default() -> Self {
         Self {
             QuerySource: None,
+            SchemaReadOnlyBypass: false,
             DBName: String::new(),
             DBID: 0,
             TableInfo: None,
@@ -463,6 +466,9 @@ pub struct Summary {
 
 /// 导入所需的会话能力：系统变量、权限和参数格式化。
 pub trait ImportSessionContext {
+    fn CanWriteReadOnlySchema(&self, _database: &str) -> bool {
+        false
+    }
     fn SQLMode(&self) -> SQLMode;
     fn SystemVariable(&self, name: &str) -> Option<String>;
     fn DistSQLScanConcurrency(&self) -> usize;
@@ -1370,6 +1376,7 @@ pub fn NewImportPlanFromInput(
     plan.TableInfo = input.TableInfo.clone();
     plan.DesiredTableInfo = plan.TableInfo.clone();
     plan.DBName = input.DBName.to_owned();
+    plan.SchemaReadOnlyBypass = session.CanWriteReadOnlySchema(&plan.DBName);
     plan.DBID = input.DBID;
     plan.Path = input.Path.to_owned();
     plan.Format = input

@@ -103,6 +103,9 @@ pub trait SessionContext: expropt::AdvisoryLockContext + Send + Sync + 'static {
 /// narrow checker without implementing unrelated authentication operations.
 /// 本包用到的两类权限检查；完整权限管理器有 blanket 实现，窄会话可只实现本 trait。
 pub trait PrivilegeManager: Send + Sync {
+    fn explicit_replica_writer(&self, _roles: &[auth::RoleIdentity]) -> bool {
+        false
+    }
     fn request_verification(
         &self,
         active_roles: &[auth::RoleIdentity],
@@ -123,6 +126,14 @@ impl<T> PrivilegeManager for T
 where
     T: privilege::Manager + Send + Sync,
 {
+    fn explicit_replica_writer(&self, roles: &[auth::RoleIdentity]) -> bool {
+        privilege::Manager::HasExplicitlyGrantedDynamicPrivilege(
+            self,
+            roles,
+            privilege::ReplicaWriterAdminPriv,
+            false,
+        )
+    }
     fn request_verification(
         &self,
         active_roles: &[auth::RoleIdentity],
@@ -421,7 +432,14 @@ pub fn NewEvalContext<C: SessionContext>(sctx: Arc<C>) -> EvalContext<C> {
 
     let sequence_session = Arc::clone(&sctx);
     ctx.set_optional_prop(Box::new(expropt::SequenceOperatorProvider::new(
-        move |db, name| sequence_session.sequence_operator(db, name),
+        move |db, name| {
+            let inner = sequence_session.sequence_operator(db, name)?;
+            Ok(Box::new(CheckedSequence {
+                inner,
+                session: sequence_session.clone(),
+                db: db.to_owned(),
+            }))
+        },
     )));
     ctx.set_optional_prop(Box::new(expropt::AdvisoryLockPropProvider::new(
         Arc::clone(&sctx),
@@ -741,5 +759,55 @@ impl<C: SessionContext> expropt::SessionContext for EmbeddingSession<C> {
     }
     fn embedding_context_values(&self) -> expropt::inference::embed_fn::ContextValues {
         self.0.embedding_context_values()
+    }
+}
+
+struct CheckedSequence<C: SessionContext> {
+    inner: Box<dyn expropt::SequenceOperator>,
+    session: Arc<C>,
+    db: String,
+}
+
+impl<C: SessionContext> CheckedSequence<C> {
+    fn check_write(&self) -> anyhow::Result<()> {
+        use infoschema::MetaOnlyInfoSchema;
+        let name = infoschema::ast::NewCIStr(&self.db);
+        if !self
+            .session
+            .latest_info_schema()
+            .SchemaByName(&name)
+            .is_some_and(|db| db.ReadOnly)
+        {
+            return Ok(());
+        }
+        let roles = self
+            .session
+            .active_roles()
+            .iter()
+            .map(|r| r.as_ref().clone())
+            .collect::<Vec<_>>();
+        if !self.session.current_user().username.is_empty()
+            && self
+                .session
+                .privilege_manager()
+                .is_some_and(|manager| manager.explicit_replica_writer(&roles))
+        {
+            return Ok(());
+        }
+        anyhow::bail!("[schema:3989]Schema '{}' is in read only mode.", self.db)
+    }
+}
+
+impl<C: SessionContext> expropt::SequenceOperator for CheckedSequence<C> {
+    fn get_sequence_id(&self) -> i64 {
+        self.inner.get_sequence_id()
+    }
+    fn get_sequence_next_val(&mut self) -> anyhow::Result<i64> {
+        self.check_write()?;
+        self.inner.get_sequence_next_val()
+    }
+    fn set_sequence_val(&mut self, new_val: i64) -> anyhow::Result<(i64, bool)> {
+        self.check_write()?;
+        self.inner.set_sequence_val(new_val)
     }
 }

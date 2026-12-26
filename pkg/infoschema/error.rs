@@ -38,6 +38,7 @@ schema_error!(ErrDatabaseExists, ErrDBCreateExists);
 schema_error!(ErrDatabaseDropExists, ErrDBDropExists);
 schema_error!(ErrAccessDenied, ErrAccessDenied);
 schema_error!(ErrDatabaseNotExists, ErrBadDB);
+schema_error!(ErrSchemaInReadOnlyMode, ErrSchemaInReadOnlyMode);
 
 // placement policy 与 resource group 的存在性、角色和功能状态错误。
 schema_error!(ErrPlacementPolicyExists, ErrPlacementPolicyExists);
@@ -166,6 +167,7 @@ schema_errors!(
     (ErrDatabaseDropExists, "ErrDBDropExists"),
     (ErrAccessDenied, "ErrAccessDenied"),
     (ErrDatabaseNotExists, "ErrBadDB"),
+    (ErrSchemaInReadOnlyMode, "ErrSchemaInReadOnlyMode"),
     (ErrPlacementPolicyExists, "ErrPlacementPolicyExists"),
     (ErrPlacementPolicyNotExists, "ErrPlacementPolicyNotExists"),
     (ErrResourceGroupExists, "ErrResourceGroupExists"),

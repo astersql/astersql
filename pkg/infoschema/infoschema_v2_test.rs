@@ -43,6 +43,7 @@ fn test_v2_basic() {
         id: 1,
         name: ci("testDB"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     data.addDB(1, db.clone());
@@ -159,6 +160,7 @@ fn test_referred_foreign_keys() {
         id: 1,
         name: ci("db"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     data.addDB(1, parent.clone());
@@ -196,6 +198,7 @@ fn test_reset_before_full_load_hides_partition_and_referred_fk_indexes() {
         id: 1,
         name: ci("db"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     data.addDB(1, db.clone());
@@ -241,6 +244,7 @@ fn test_gc_old_version_applies_one_global_batch_limit() {
         id: 1,
         name: ci("db"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     data.addDB(1, db.clone());
@@ -684,4 +688,22 @@ fn port_d0665b0713_flashback_retry_fresh_results_and_cancellation() {
     });
     assert_eq!(result.unwrap_err().message, "context canceled");
     assert_eq!(attempts, 1);
+}
+
+#[test]
+fn read_only_publication_preserves_older_snapshots() {
+    let data = NewData();
+    let mut db = DBInfo {
+        id: 12,
+        name: ci("ro"),
+        ..Default::default()
+    };
+    data.addDB(1, db.clone());
+    let old = NewInfoSchemaV2(data.clone(), 1, 10);
+    db.read_only = true;
+    data.addDB(2, db);
+    let new = NewInfoSchemaV2(data, 2, 20);
+    assert!(!old.SchemaByName(&ci("ro")).unwrap().read_only);
+    assert!(new.SchemaByName(&ci("ro")).unwrap().read_only);
+    assert!(new.SchemaByID(12).unwrap().read_only);
 }

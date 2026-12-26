@@ -6064,3 +6064,106 @@ fn TestMDLCreateMaterializedViewLogNewTxnWriteMLog() {
         );
     }
 }
+
+#[test]
+fn persisted_schema_read_only_publishes_before_drain_and_serializes_noops() {
+    let f = Fixture::new();
+    let mut scheduler = scheduler();
+    let mut executor = executor();
+    let mut session = f.pool.acquire().unwrap();
+    let lease = Lease(AtomicBool::new(true));
+    for (id, enabled, changed) in [
+        (93011, true, true),
+        (93012, true, false),
+        (93013, false, true),
+    ] {
+        let mut job = Job {
+            id,
+            tp: 77,
+            schema_id: f.db,
+            schema_name: "test".into(),
+            state: JobState::Queueing,
+            version: astersql_meta_model::group_3::JobVersion::V2,
+            raw_args: serde_json::to_vec(
+                &serde_json::json!({"read_only":enabled, "ddl_start_ts":1}),
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let before = version(&f);
+        f.insert_job(&mut job);
+        scheduler
+            .schedule_persisted(&mut session, &lease, &mut executor, 0)
+            .unwrap();
+        assert_eq!(
+            f.reader().get_database(f.db).unwrap().unwrap().ReadOnly,
+            enabled
+        );
+        if enabled && changed {
+            assert_eq!(
+                f.queue(id).unwrap().schema_state,
+                astersql_meta_model::SchemaState::PendingReadOnly
+            );
+        }
+        for _ in 0..3 {
+            if f.queue(id).is_none() {
+                break;
+            }
+            scheduler
+                .schedule_persisted(&mut session, &lease, &mut executor, 0)
+                .unwrap();
+        }
+        assert_eq!(
+            f.reader().get_history_ddl_job(id).unwrap().unwrap().state,
+            JobState::Synced
+        );
+        assert_eq!(version(&f), before + i64::from(changed));
+    }
+}
+
+#[test]
+fn cancelled_pending_schema_read_only_restores_writes() {
+    let f = Fixture::new();
+    let mut scheduler = scheduler();
+    let mut executor = executor();
+    let mut session = f.pool.acquire().unwrap();
+    let lease = Lease(AtomicBool::new(true));
+    let mut job = Job {
+        id: 93014,
+        tp: 77,
+        schema_id: f.db,
+        schema_name: "test".into(),
+        state: JobState::Queueing,
+        version: astersql_meta_model::group_3::JobVersion::V1,
+        raw_args: b"[true,0]".to_vec(),
+        ..Default::default()
+    };
+    f.insert_job(&mut job);
+    scheduler
+        .schedule_persisted(&mut session, &lease, &mut executor, 0)
+        .unwrap();
+    let mut pending = f.queue(job.id).unwrap();
+    assert!(f.reader().get_database(f.db).unwrap().unwrap().ReadOnly);
+    pending.state = JobState::Cancelling;
+    let wire = hex(&pending.encode(false).unwrap());
+    session
+        .query(format!(
+            "update mysql.tidb_ddl_job set job_meta=X'{wire}' where job_id={}",
+            job.id
+        ))
+        .unwrap();
+    for _ in 0..2 {
+        scheduler
+            .schedule_persisted(&mut session, &lease, &mut executor, 0)
+            .unwrap();
+    }
+    assert!(!f.reader().get_database(f.db).unwrap().unwrap().ReadOnly);
+    assert_eq!(
+        f.reader()
+            .get_history_ddl_job(job.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::RollbackDone
+    );
+}

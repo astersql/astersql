@@ -299,6 +299,9 @@ enum DdlRule {
     IndexKeyTypeOptAlt06,
     AlterDatabaseStmtAlt01,
     AlterDatabaseStmtAlt02,
+    DatabaseReadOnlyDefault,
+    DatabaseReadOnlyNumber,
+    AlterDatabaseReadOnly,
     CreateDatabaseStmtAlt01,
     DatabaseOptionAlt01,
     DatabaseOptionAlt02,
@@ -1286,12 +1289,17 @@ fn identify(rule_id: RuleId) -> Option<DdlRule> {
         "indexkeytypeopt_fulltext--351a6700d6cc4224" => Some(DdlRule::IndexKeyTypeOptAlt04),
         "indexkeytypeopt_vector--649d8fcad06210c7" => Some(DdlRule::IndexKeyTypeOptAlt05),
         "indexkeytypeopt_columnar--aacd67564c440671" => Some(DdlRule::IndexKeyTypeOptAlt06),
-        "alterdatabasestmt_alter_databasesym_dbname_datab--0e2c6500627ef3ac" => {
+        "alterdatabasestmt_alter_databasesym_dbname_alter--34b07d1c320b2804" => {
             Some(DdlRule::AlterDatabaseStmtAlt01)
         }
-        "alterdatabasestmt_alter_databasesym_databaseopti--12311dd8098bad4d" => {
+        "alterdatabasestmt_alter_databasesym_alterdatabas--8a8a4f40e9e0ca7b" => {
             Some(DdlRule::AlterDatabaseStmtAlt02)
         }
+        "alterdatabaseoptionlist_read_only_eqopt_database--4ea9b51a9be5ad2f" => {
+            Some(DdlRule::AlterDatabaseReadOnly)
+        }
+        "databasereadonlyopt_default--7627380fb7e440f1" => Some(DdlRule::DatabaseReadOnlyDefault),
+        "databasereadonlyopt_num--34dad026c24ebf16" => Some(DdlRule::DatabaseReadOnlyNumber),
         "createdatabasestmt_create_databasesym_ifnotexist--b7e12b4b9113555d" => {
             Some(DdlRule::CreateDatabaseStmtAlt01)
         }
@@ -5173,6 +5181,27 @@ fn apply_rule(rule: DdlRule, mut rhs: Rhs<'_>, context: Context<'_>) -> Result<b
                 DdlRule::IndexKeyTypeOptAlt05 => parser_ast::IndexKeyType::Vector,
                 _ => parser_ast::IndexKeyType::Columnar,
             }))
+        }
+        DdlRule::DatabaseReadOnlyDefault => out.ident = "DEFAULT".to_owned(),
+        DdlRule::DatabaseReadOnlyNumber => {
+            match rhs[rhs_len]
+                .item
+                .as_deref()
+                .and_then(semantic_numeric_isize)
+            {
+                Some(value @ (0 | 1)) => out.ident = value.to_string(),
+                _ => {
+                    yylex.AppendError(ErrSyntax.GenWithStackByArgs(&[]));
+                    return Err(1);
+                }
+            }
+        }
+        DdlRule::AlterDatabaseReadOnly => {
+            out.item = Some(Box::new(vec![parser_ast::DatabaseOption {
+                Tp: parser_ast::DatabaseOptionType::ReadOnly,
+                Value: rhs[rhs_len].ident.clone(),
+                ..Default::default()
+            }]));
         }
         DdlRule::AlterDatabaseStmtAlt01 | DdlRule::AlterDatabaseStmtAlt02 => {
             out.statement = Some(Box::new(parser_ast::AlterDatabaseStmt {

@@ -151,6 +151,7 @@ fn decode_table_id(key: &[u8]) -> i64 {
 fn mk_table(db: &str, db_id: i64, name: &str, id: i64) -> metautil::Table {
     metautil::Table {
         DB: model::DBInfo {
+            ReadOnly: false,
             ID: db_id,
             Name: model::CIStr::new(db),
         },
@@ -285,11 +286,13 @@ fn test_create_tables() {
 
 #[test]
 fn test_create_tables_with_plan_preserves_source_metadata() {
-    let source = mk_table("source", 1, "orders", 10);
+    let mut source = mk_table("source", 1, "orders", 10);
+    source.DB.ReadOnly = true;
     let source_before = source.clone();
     let plan = TableRestorePlan {
         Source: source,
         TargetDB: model::DBInfo {
+            ReadOnly: false,
             ID: 2,
             Name: model::CIStr::new("archive"),
         },
@@ -318,6 +321,8 @@ fn test_create_tables_with_plan_preserves_source_metadata() {
     let created = client
         .CreateTablesWithPlan(&Context::Background(), std::slice::from_ref(&plan), 0)
         .unwrap();
+    assert!(plan.Source.DB.ReadOnly);
+    assert!(created[0].OldTable.DB.ReadOnly);
     assert_eq!(plan.Source.DB.Name, source_before.DB.Name);
     assert_eq!(plan.Source.Info.Name, source_before.Info.Name);
     assert_eq!(plan.Source.Info.ID, source_before.Info.ID);
@@ -1302,6 +1307,7 @@ fn test_partition_policy_tls_and_reset_helpers_match_go() {
         "db".into(),
         metautil::Database {
             Info: model::DBInfo {
+                ReadOnly: false,
                 ID: 7,
                 Name: model::CIStr::new("db"),
             },

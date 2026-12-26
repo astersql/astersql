@@ -97,6 +97,7 @@ fn test_basic() {
         id: 10,
         name: db_name.clone(),
         tables: vec![Arc::new(tbl.clone())],
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     let data = NewData();
@@ -175,6 +176,7 @@ fn test_build_schema_with_global_temporary_table() {
             name: ci("tmp"),
             ..Default::default()
         })],
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     let data = NewData();
@@ -215,6 +217,7 @@ fn test_apply_diff_create_table() {
         id: 1,
         name: ci("test"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     let data = NewData();
@@ -232,6 +235,7 @@ fn test_apply_diff_create_table() {
             id: 1,
             name: ci("test"),
             tables: vec![Arc::new(table.clone())],
+            read_only: false,
             table_name_2_id: Default::default(),
         },
         table: table.clone(),
@@ -262,6 +266,7 @@ fn test_local_temporary_tables() {
         id: 1,
         name: ci("tmpdb"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     let tbl = Table::new(TableInfo {
@@ -441,6 +446,7 @@ fn test_system_schema_ids() {
                         })
                     })
                     .collect(),
+                read_only: false,
                 table_name_2_id: Default::default(),
             };
             let user = ids::ReservedGlobalIDLowerBound + 1;

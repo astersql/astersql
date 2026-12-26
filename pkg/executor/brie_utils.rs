@@ -30,6 +30,8 @@ pub const defaultCapOfCreateDatabase: usize = 64;
 
 /// BRIE DDL 执行上下文：渲染 SQL、切换会话状态、建库建表。
 pub trait BrieDDLContext {
+    /// Replace the target of the trusted restore for this operation only.
+    fn replace_restore_schema(&mut self, target: Option<String>) -> Option<String>;
     type Database: Clone;
     type Table: Clone;
     type CreateTableOption: Clone;
@@ -134,7 +136,9 @@ pub fn BRIECreateTable<C: BrieDDLContext>(
     context.set_query_string(Some(query));
     context.set_foreign_key_checks(false);
 
+    let previous = context.replace_restore_schema(Some(schema.to_ascii_lowercase()));
     let result = context.create_table_on_exist_ignore(schema, table.clone(), options);
+    context.replace_restore_schema(previous);
     context.set_query_string(previous_query);
     context.set_foreign_key_checks(previous_foreign_key_checks);
     result
@@ -160,7 +164,10 @@ pub fn BRIECreateTables<C: BrieDDLContext>(
                     context, database, table, br_comment,
                 )?);
             }
-            splitBatchCreateTable(context, database, tables, &queries, options)?;
+            let previous = context.replace_restore_schema(Some(database.to_ascii_lowercase()));
+            let result = splitBatchCreateTable(context, database, tables, &queries, options);
+            context.replace_restore_schema(previous);
+            result?;
         }
         Ok(())
     })();

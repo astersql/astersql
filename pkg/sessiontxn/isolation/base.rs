@@ -170,6 +170,7 @@ pub enum StmtErrorAction {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// 当前事务上下文状态（start_ts、for_update_ts、隔离级别、锁缓存等）。
 pub struct TxnContextState {
+    pub related_schema_names: std::collections::BTreeSet<String>,
     pub start_ts: u64,
     pub for_update_ts: u64,
     pub txn_scope: String,
@@ -328,6 +329,9 @@ pub trait TimestampFuture {
 
 /// 事务可见的 InfoSchema（信息模式）抽象。
 pub trait TxnInfoSchema: fmt::Debug {
+    fn schema_read_only(&self, _name: &str) -> Option<bool> {
+        None
+    }
     fn schema_meta_version(&self) -> u64;
     fn is_session_extended(&self) -> bool;
 }
@@ -693,6 +697,27 @@ impl BaseTxnContextProvider {
         };
         self.runtime
             .activate_transaction(&self.context, start_ts, &options)?;
+        let session = self.runtime.session();
+        if !session.txn.is_staleness
+            && session.snapshot_info_schema.is_none()
+            && !session.txn.related_schema_names.is_empty()
+        {
+            let names = session.txn.related_schema_names.clone();
+            let latest = self.runtime.latest_info_schema();
+            let snapshot = self.GetTxnInfoSchema();
+            for name in names {
+                if let (Some(old), Some(new)) = (
+                    snapshot.schema_read_only(&name),
+                    latest.schema_read_only(&name),
+                ) && old != new
+                {
+                    return Err(TxnError::new(
+                        TxnErrorKind::Runtime,
+                        format!("[domain:8028]public schema {name} read only state has changed"),
+                    ));
+                }
+            }
+        }
         let txn = &mut self.runtime.session_mut().txn;
         txn.start_ts = start_ts;
         txn.for_update_ts = start_ts;

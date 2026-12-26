@@ -1714,6 +1714,7 @@ impl ConcreteSession {
             .downcast_ref::<ast::CreateTableStmt>()
             .is_some_and(|create| create.TemporaryKeyword == ast::TemporaryKeyword::Local);
         let implicit_commit_ddl = statement.as_any().is::<ast::CreateDatabaseStmt>()
+            || statement.as_any().is::<ast::AlterDatabaseStmt>()
             || statement.as_any().is::<ast::DropDatabaseStmt>()
             || (statement.as_any().is::<ast::CreateTableStmt>() && !creates_local_temporary_table)
             || statement
@@ -1766,6 +1767,7 @@ impl ConcreteSession {
         let lock_table_ids = self.check_select_lock_targets(statement, |db, table| {
             self.resolve_runtime_table(db, table)
         })?;
+        let _schema_writes = self.check_schema_writes(statement)?;
         self.check_materialized_shadow_access(statement)?;
         if statement.as_any().is::<ast::SelectStmt>() {
             self.session_vars
@@ -3027,6 +3029,9 @@ impl ConcreteSession {
                     create_sql.push_str(&format!(" COLLATE {collation}"));
                 }
                 create_sql.push_str(" */");
+                if self.schema_is_read_only(&database) {
+                    create_sql.push_str(" /* READ ONLY = 1 */");
+                }
                 return Ok(Some(ConcreteRecordSet::new(
                     vec!["Database".to_owned(), "Create Database".to_owned()],
                     vec![vec![database, create_sql]],
@@ -4485,6 +4490,7 @@ impl ConcreteSession {
         }
         let parsed =
             parsed.ok_or_else(|| SessionError::new("prepared statement AST is missing"))?;
+        let _schema_writes = self.check_schema_writes(parsed.as_ref())?;
         let mut metadata = metadata.borrow_mut();
         let read_only = ast::util::IsReadOnly(parsed.as_ref(), true);
         // The outer EXECUTE statement guard releases autocommit MDL on exit.

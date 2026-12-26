@@ -23,6 +23,7 @@ fn sample_server_info() -> ServerInfo {
             ServerIDGetter: Some(Arc::new(|| 9)),
             JSONServerID: 0,
             DisableRPC: false,
+            SchemaReadOnly: false,
         },
         DynamicInfo: DynamicInfo {
             Labels: HashMap::from([("old".into(), "label".into())]),
@@ -47,10 +48,13 @@ fn marshal_matches_go_field_omission_and_escaping() {
 #[test]
 fn display_marshals_server_info_with_current_server_id() {
     let info = sample_server_info();
+    let mut info = info;
+    info.StaticInfo.SchemaReadOnly = true;
 
     let encoded = info.to_string();
     let mut decoded = ServerInfo::default();
     decoded.Unmarshal(encoded.as_bytes()).unwrap();
+    assert!(decoded.StaticInfo.SchemaReadOnly);
 
     assert_eq!(decoded.StaticInfo.ID, info.StaticInfo.ID);
     assert_eq!(decoded.StaticInfo.Keyspace, info.StaticInfo.Keyspace);

@@ -51,6 +51,7 @@ pub enum DatabaseOptionType {
     Collate = 2,
     Encryption = 3,
     SetTiFlashReplica = 4,
+    ReadOnly = 5,
     PlacementPolicy = 0x300c,
 }
 
@@ -119,6 +120,7 @@ impl DatabaseOption {
     /// 尝试还原为 SQL 片段；无效类型返回错误。
     pub fn try_restore(&self) -> Result<String, String> {
         Ok(match self.tp {
+            DatabaseOptionType::ReadOnly => format!("READ ONLY = {}", self.value),
             DatabaseOptionType::Charset => format!("CHARACTER SET = {}", self.value),
             DatabaseOptionType::Collate => format!("COLLATE = {}", self.value),
             DatabaseOptionType::Encryption => format!("ENCRYPTION = {}", quote_string(&self.value)),

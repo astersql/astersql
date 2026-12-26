@@ -47,6 +47,7 @@ fn test_infoschema_overhead_create_tables() {
         id: 1,
         name: ci("test"),
         tables: Vec::new(),
+        read_only: false,
         table_name_2_id: Default::default(),
     };
     data.addDB(1, db.clone());

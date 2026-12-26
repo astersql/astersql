@@ -116,6 +116,7 @@ use crate::tikv_sender::{
 fn table(db: &str, db_id: i64, name: &str, id: i64) -> metautil::Table {
     metautil::Table {
         DB: model::DBInfo {
+            ReadOnly: false,
             ID: db_id,
             Name: model::CIStr::new(db),
         },

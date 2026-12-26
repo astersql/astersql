@@ -251,6 +251,7 @@ pub struct Job {
     /// Complete reorganization configuration captured from the submitting session.
     pub reorg_meta: Option<Arc<model::DDLReorgMeta>>,
     pub session_vars: std::collections::HashMap<String, String>,
+    pub check_schema_read_only: bool,
     /// 任务开始时间戳（start_ts，事务开始 TS）。
     pub start_ts: u64,
     /// BDR（双向复制）角色名。
@@ -283,6 +284,7 @@ impl Default for Job {
             sql_mode: 0,
             reorg_meta: None,
             session_vars: Default::default(),
+            check_schema_read_only: false,
             start_ts: 0,
             bdr_role: String::new(),
             state: JobState::None,
@@ -429,6 +431,7 @@ impl Job {
                 .expect("reorg metadata snapshot")
             }),
             session_vars: self.session_vars.clone(),
+            check_schema_read_only: self.check_schema_read_only,
             need_reorg: self.need_reorg,
             ..model::Job::default()
         };

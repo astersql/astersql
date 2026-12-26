@@ -292,6 +292,7 @@ fn test_table_name_2_id_case_sensitive() {
         id: 1,
         name: CiString::new("testdb"),
         tables: vec![tbl.clone()],
+        read_only: false,
         table_name_2_id: [(mixed.to_string(), tbl.id)].into_iter().collect(),
     };
     run_init_with_db(&mut db);
@@ -318,6 +319,7 @@ fn test_table_name_2_id_case_sensitive_multiple_tables() {
         name: CiString::new("testdb"),
         tables,
         table_name_2_id,
+        read_only: false,
     };
     run_init_with_db(&mut db);
     assert!(
@@ -337,6 +339,7 @@ fn test_table_name_2_id_with_unloaded_tables() {
         id: 1,
         name: CiString::new("testdb"),
         tables: vec![loaded.clone()],
+        read_only: false,
         table_name_2_id: [
             ("LoadedTable".to_string(), loaded.id),
             (unloaded_name.to_string(), unloaded_id),

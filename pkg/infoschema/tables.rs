@@ -319,6 +319,11 @@ const TABLE_NAMES: &[&str] = &[
 // 按表名返回列集；JDBC 目录发现依赖的三张表与 Go 定义逐列对齐。
 fn default_columns(name: &str) -> Vec<columnInfo> {
     match name {
+        TableSchemataExtensions => vec![
+            columnInfo::varchar("CATALOG_NAME", 64),
+            columnInfo::varchar("SCHEMA_NAME", 64),
+            columnInfo::varchar("OPTIONS", 256),
+        ],
         TableSchemata => vec![
             columnInfo::varchar("CATALOG_NAME", 512),
             columnInfo::varchar("SCHEMA_NAME", 64),
@@ -884,6 +889,7 @@ pub fn information_schema_db_with_storage_class(enable_storage_class: bool) -> D
                 .values()
                 .map(|definition| Arc::new(buildTableMeta(definition.name, &definition.columns)))
                 .collect(),
+            read_only: false,
             table_name_2_id: Default::default(),
         })
         .clone();

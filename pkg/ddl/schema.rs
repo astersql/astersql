@@ -278,3 +278,80 @@ impl DropSchemaTTLTableInfo {
         })
     }
 }
+
+/// Standalone runtimes have no topology service. Once a syncer is installed,
+/// a failed or empty topology read must never be interpreted as support.
+pub fn check_schema_read_only_compatibility() -> Result<(), String> {
+    match astersql_domain_infosync::GetAllServerInfo() {
+        Err(astersql_domain_infosync::Error::NotInitialized) => Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(nodes) if nodes.is_empty() => Err("cannot determine whether all TiDB nodes support database read-only mode".into()),
+        Ok(nodes) if nodes.values().any(|node| !node.SchemaReadOnly) =>
+            Err("some TiDB nodes do not support database read-only mode; finish upgrading all nodes before enabling it".into()),
+        Ok(_) => Ok(()),
+    }
+}
+
+pub(crate) fn modify_schema_read_only(
+    context: &mut dyn crate::job_worker::JobExecutionContext,
+    job: &mut astersql_meta_model::group_3::Job,
+) -> Result<i64, String> {
+    use astersql_meta_model::{SchemaState as State, group_3::JobState};
+    let args = astersql_meta_model::group_2::GetModifySchemaArgs(job).map_err(|error| {
+        job.state = JobState::Cancelled;
+        error.to_string()
+    })?;
+    let rollback = matches!(job.state, JobState::Cancelling | JobState::Rollingback);
+    let mut version = 0;
+    let mut drain = None;
+    context.with_transaction(&mut |txn| {
+        let mut meta = astersql_meta::TransactionMutator::new(txn);
+        let mut db = meta.get_database(job.schema_id)?.ok_or_else(|| {
+            job.state = JobState::Cancelled;
+            format!(
+                "[schema:1008]Can't drop database '{}'; database doesn't exist",
+                job.schema_name
+            )
+        })?;
+        if rollback {
+            if job.schema_state == State::None {
+                job.state = JobState::Cancelled;
+                return Ok(Vec::new());
+            }
+            job.state = JobState::Rollingback;
+            job.error
+                .get_or_insert_with(|| "[ddl:8214]Cancelled DDL job".into());
+            if db.ReadOnly == args.ReadOnly {
+                db.ReadOnly = !args.ReadOnly;
+                meta.update_database(&db)?;
+                version = meta.gen_schema_version()?;
+                meta.set_table_schema_diff(job, version)?;
+            }
+            job.finish_db_job(JobState::RollbackDone, State::Public, version, db.into());
+        } else if db.ReadOnly != args.ReadOnly {
+            // A failed transaction may have persisted job progress alone.
+            if args.ReadOnly {
+                check_schema_read_only_compatibility()
+                    .inspect_err(|_| job.state = JobState::Cancelled)?;
+            }
+            job.schema_state = State::PendingReadOnly;
+            db.ReadOnly = args.ReadOnly;
+            meta.update_database(&db)?;
+            version = meta.gen_schema_version()?;
+            meta.set_table_schema_diff(job, version)?;
+            if !args.ReadOnly {
+                job.finish_db_job(JobState::Done, State::Public, version, db.into());
+            }
+        } else if job.schema_state == State::PendingReadOnly && args.ReadOnly {
+            drain = Some(db);
+        } else {
+            job.finish_db_job(JobState::Done, State::Public, 0, db.into());
+        }
+        Ok(Vec::new())
+    })?;
+    if let Some(db) = drain {
+        context.wait_schema_transactions(&db.Name.L, args.DDLStartTS)?;
+        job.finish_db_job(JobState::Done, State::Public, 0, db.into());
+    }
+    Ok(version)
+}

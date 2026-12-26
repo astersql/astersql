@@ -2059,10 +2059,17 @@ impl ConcreteSession {
         statement: &ast::AlterDatabaseStmt,
     ) -> SessionResult<()> {
         let name = if statement.AlterDefaultDatabase || statement.Name.L.is_empty() {
-            self.current_database()
+            self.state.borrow().current_database.clone()
         } else {
             statement.Name.L.clone()
         };
+        if let Some(option) = statement
+            .Options
+            .iter()
+            .find(|o| o.Tp == ast::DatabaseOptionType::ReadOnly)
+        {
+            return self.alter_schema_read_only(&name, option.Value == "1");
+        }
         if !self.state.borrow().databases.contains(&name)
             && !RUNTIME_DATABASES
                 .lock()

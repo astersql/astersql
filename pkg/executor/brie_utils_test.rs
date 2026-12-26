@@ -28,6 +28,8 @@ use crate::brie_utils::{
 
 /// 模拟 DDL 上下文：多表时报 entry too large，单表则记入 completed。
 struct SplitContext {
+    restore_schema: Option<String>,
+    observed: Vec<Option<String>>,
     query: Option<String>,
     foreign_keys: bool,
     completed: Vec<String>,
@@ -44,6 +46,8 @@ impl Default for SplitContext {
     fn default() -> Self {
         Self {
             query: None,
+            restore_schema: None,
+            observed: Vec::new(),
             foreign_keys: false,
             completed: Vec::new(),
             created_databases: Vec::new(),
@@ -58,6 +62,9 @@ impl Default for SplitContext {
 }
 
 impl BrieDDLContext for SplitContext {
+    fn replace_restore_schema(&mut self, target: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.restore_schema, target)
+    }
     type Database = String;
     type Table = String;
     type CreateTableOption = String;
@@ -98,6 +105,7 @@ impl BrieDDLContext for SplitContext {
         table: String,
         _: &[String],
     ) -> Result<(), String> {
+        self.observed.push(self.restore_schema.clone());
         if let Some(error) = self.create_table_error.clone() {
             return Err(error);
         }
@@ -110,6 +118,7 @@ impl BrieDDLContext for SplitContext {
         tables: &[String],
         _: &[String],
     ) -> Result<(), String> {
+        self.observed.push(self.restore_schema.clone());
         self.batch_queries.push((
             schema.to_owned(),
             tables.to_vec(),
@@ -290,4 +299,23 @@ fn test_show_restored_create_table_commit_39a43d9() {
     )
     .unwrap();
     assert_eq!(context.rendered_databases, ["OtherDB", "one", "A", "B"]);
+}
+
+#[test]
+fn trusted_restore_authorizes_only_the_active_database() {
+    let mut context = SplitContext {
+        restore_schema: Some("previous".into()),
+        ..Default::default()
+    };
+    let tables = BTreeMap::from([
+        ("A".into(), vec!["t".into()]),
+        ("B".into(), vec!["s".into()]),
+    ]);
+    BRIECreateTables(&mut context, &tables, "", &[]).unwrap();
+    assert_eq!(context.observed, [Some("a".into()), Some("b".into())]);
+    assert_eq!(context.restore_schema.as_deref(), Some("previous"));
+    context.create_table_error = Some("failed".into());
+    assert!(BRIECreateTable(&mut context, "db", &"t".into(), "", &[]).is_err());
+    assert_eq!(context.restore_schema.as_deref(), Some("previous"));
+    assert_eq!(context.observed.last().unwrap().as_deref(), Some("db"));
 }

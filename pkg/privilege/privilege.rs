@@ -191,6 +191,9 @@ pub trait Manager {
     fn GetUserResources(&self, user: &str, host: &str) -> Result<i64, PrivilegeError>;
 }
 
+/// Only an explicit grant authorizes writes to a read-only schema.
+pub const ReplicaWriterAdminPriv: &str = "RESTRICTED_REPLICA_WRITER_ADMIN";
+
 /// 会话上下文中权限 Manager 的默认键值。
 pub const KEY: KeyType = KeyType(0);
 

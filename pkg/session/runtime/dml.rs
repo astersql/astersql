@@ -1088,6 +1088,7 @@ impl ConcreteSession {
                 .insert(
                     self.row_lock_owner,
                     RuntimeTxnInfo {
+                        related_table_ids: state.transaction_related_table_ids.clone(),
                         domain_id: Arc::as_ptr(&self.domain) as usize,
                         start_ts: transaction.StartTS(),
                         current_sql_digest: digest.clone(),
@@ -2146,6 +2147,7 @@ impl ConcreteSession {
                 if depth >= 15 {
                     return Err(SessionError::new("foreign-key cascade depth exceeded"));
                 }
+                let _child_write = self.register_schema_write(&database)?;
                 Self::validate_unique_indexes(&child, child_rows.iter(), flags)?;
                 // Cascading an update into the child is itself a parent-key
                 // update for any tables that reference that child. Validate
@@ -2380,6 +2382,7 @@ impl ConcreteSession {
             if deleted_children.is_empty() && updated_children.is_empty() {
                 continue;
             }
+            let _child_write = self.register_schema_write(&database)?;
             let recursively_deleted =
                 self.cascade_foreign_key_deletes_at_depth(&child, &deleted_children, depth + 1)?;
             cascaded_deleted_keys.extend(recursively_deleted);

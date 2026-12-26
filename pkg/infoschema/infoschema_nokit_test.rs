@@ -73,6 +73,7 @@ fn test_info_schema_add_del() {
             id: 1,
             name: CiString::new("test"),
             tables: Vec::new(),
+            read_only: false,
             table_name_2_id: Default::default(),
         },
         Vec::new(),

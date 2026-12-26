@@ -43,6 +43,7 @@ pub enum ActionType {
     RecoverSchema,
     ModifySchemaCharsetAndCollate,
     ModifySchemaDefaultPlacement,
+    ModifySchemaReadOnly,
     CreateTable,
     CreateMaterializedView,
     CreateMaterializedViewLog,
@@ -214,6 +215,7 @@ impl Builder {
             ActionType::DropSchema => affected.extend(self.applyDropSchema(diff)?),
             ActionType::RecoverSchema => affected.extend(self.applyRecoverSchema(metadata, diff)?),
             ActionType::ModifySchemaCharsetAndCollate
+            | ActionType::ModifySchemaReadOnly
             | ActionType::ModifySchemaDefaultPlacement => {
                 self.refresh_schema(metadata, diff.schema_id)?
             }
