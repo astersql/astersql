@@ -79,8 +79,18 @@ fn test_masking_policy() {
         name: ast::CiString::new("mp1"),
     };
     m.create_masking_policy(&policy).unwrap();
-    assert!(m.create_masking_policy(&policy).is_err());
-    assert!(m.get_masking_policy(2).is_err());
+    assert_eq!(
+        m.create_masking_policy(&policy).unwrap_err().to_string(),
+        "[meta:8268]masking policy id : 1 already exists"
+    );
+    let missing = "[meta:8269]masking policy id : 2 doesn't exist";
+    assert_eq!(m.get_masking_policy(2).unwrap_err().to_string(), missing);
+    let mut absent = policy.clone();
+    absent.id = 2;
+    assert_eq!(
+        m.update_masking_policy(&absent).unwrap_err().to_string(),
+        missing
+    );
     assert_eq!(m.get_masking_policy(1).unwrap(), policy);
 
     policy.name = ast::CiString::new("mp1-updated");

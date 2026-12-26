@@ -11,6 +11,7 @@ use crate::nontransactional::{
 struct ScanRuntime {
     vars: SessionVars,
     scan_calls: usize,
+    shard_access: Option<bool>,
 }
 
 impl ScanRuntime {
@@ -38,6 +39,7 @@ impl ScanRuntime {
                 max_chunk_size: 32,
             },
             scan_calls: 0,
+            shard_access: Some(true),
         }
     }
 }
@@ -69,6 +71,13 @@ impl NonTransactionalRuntime for ScanRuntime {
         Ok(())
     }
 
+    fn can_read_unmasked_shard(
+        &self,
+        _: &crate::nontransactional::TableInfo,
+        _: &ColumnInfo,
+    ) -> Result<Option<bool>> {
+        Ok(self.shard_access)
+    }
     fn scan_shard_values(&mut self, _sql: &str) -> Result<Vec<Datum>> {
         self.scan_calls += 1;
         assert_eq!(self.vars.select_limit, u64::MAX);
@@ -163,4 +172,41 @@ fn test_check_constraint_commit_1fdec7a() {
     runtime.vars.txn_read_ts = 0;
     let error = checkConstraint(&statement, &mut runtime).unwrap_err();
     assert_eq!(error.message, "table reference is nil");
+}
+
+#[test]
+fn masked_shard_does_not_scan_or_disclose_policy_without_select() {
+    use crate::nontransactional::{
+        TableInfo, TableSource, ResultSetNode, FieldType, HandleNonTransactionalDML, DRY_RUN_QUERY,
+    };
+    let mut runtime = ScanRuntime::new();
+    let mut stmt = statement_with_limit(2);
+    stmt.dry_run = DRY_RUN_QUERY;
+    stmt.dml_stmt.table_refs = Some(ResultSetNode::Table(TableSource {
+        alias: String::new(),
+        table: TableInfo {
+            schema: "test".into(),
+            name: "t".into(),
+            pk_is_handle: true,
+            common_handle: false,
+            indices: vec![],
+            columns: vec![ColumnInfo {
+                name: "id".into(),
+                field_type: FieldType::Signed,
+                primary_key: true,
+                collation_case_insensitive: false,
+            }],
+        },
+    }));
+    runtime.shard_access = Some(false);
+    assert!(
+        HandleNonTransactionalDML(&mut stmt, &mut runtime)
+            .err()
+            .unwrap()
+            .message
+            .contains("shard column id is masked")
+    );
+    assert_eq!(runtime.scan_calls, 0);
+    runtime.shard_access = None;
+    assert!(HandleNonTransactionalDML(&mut stmt, &mut runtime).is_ok());
 }

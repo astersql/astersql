@@ -1288,6 +1288,17 @@ fn TestSecurityEnhancedModeRestrictedTables() {
 #[serial(privileges)]
 /// 动态权限注册/去重/长度校验。
 fn TestDynamicPrivsRegistration() {
+    for name in [
+        "CREATE MASKING POLICY",
+        "ALTER MASKING POLICY",
+        "DROP MASKING POLICY",
+    ] {
+        assert!(
+            GetDynamicPrivileges()
+                .iter()
+                .any(|privilege| privilege == name)
+        );
+    }
     let count = GetDynamicPrivileges().len();
     let handle = load(RowDataSource::default());
     let pm = auth_as(&handle, "", "");

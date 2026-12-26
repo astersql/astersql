@@ -1102,12 +1102,14 @@ fn test_masking_policy_args() {
     let in_args = MaskingPolicyArgs {
         Policy: Some(Box::new(MaskingPolicyInfo {
             ID: 1,
-            Name: ast::NewCIStr("policy"),
-            State: StateDeleteOnly,
+            Name: crate::group_3::ast::NewCIStr("policy"),
+            Expression: "MASK_FULL(secret)".into(),
+            State: crate::group_3::SchemaState::DeleteOnly,
             ..Default::default()
         })),
         PolicyName: ast::NewCIStr("policy_name"),
         PolicyID: 123,
+        AlterAction: MaskingPolicyAlterRestrictOn,
         ReplaceOnExist: false,
     };
     for tp in [
@@ -1123,11 +1125,56 @@ fn test_masking_policy_args() {
                 assert_eq!(in_args.Policy, args.Policy);
                 assert_eq!(in_args.ReplaceOnExist, args.ReplaceOnExist);
             } else if tp == ActionAlterMaskingPolicy {
+                assert_eq!(args.AlterAction, in_args.AlterAction);
                 assert_eq!(in_args.Policy, args.Policy);
                 assert_eq!(in_args.PolicyID, args.PolicyID);
             } else {
                 assert_eq!(in_args.PolicyName, args.PolicyName);
                 assert_eq!(in_args.PolicyID, args.PolicyID);
+            }
+        }
+    }
+}
+
+#[test]
+fn masking_policy_release_85_payloads() {
+    for (wire, action) in [
+        (61, MaskingPolicyAlterEnable),
+        (62, MaskingPolicyAlterDisable),
+        (64, MaskingPolicyAlterExpression),
+        (65, MaskingPolicyAlterRestrictOn),
+        (0, 0),
+    ] {
+        for version in [JobVersion1, JobVersion2] {
+            let mut payload = if version == JobVersion1 {
+                serde_json::json!([{"id":1}])
+            } else {
+                serde_json::json!({"policy":{"id":1},"policy_id":1})
+            };
+            if wire != 0 {
+                if version == JobVersion1 {
+                    payload.as_array_mut().unwrap().push(wire.into());
+                } else {
+                    payload["alter_action"] = wire.into();
+                }
+            }
+            let mut job = Job {
+                version,
+                tp: ActionAlterMaskingPolicy,
+                schema_id: 1,
+                raw_args: serde_json::to_vec(&payload).unwrap(),
+                ..Default::default()
+            };
+            let args = GetMaskingPolicyArgs(&mut job).unwrap();
+            assert_eq!(args.Policy.as_ref().unwrap().ID, 1);
+            assert_eq!(args.AlterAction, action);
+            let job = decode_job(get_job_bytes(&args, version, ActionAlterMaskingPolicy));
+            let raw: serde_json::Value = serde_json::from_slice(&job.raw_args).unwrap();
+            if version == JobVersion1 {
+                assert_eq!(raw.as_array().unwrap().len(), 2);
+                assert_eq!(raw[1], wire);
+            } else {
+                assert_eq!(raw.get("alter_action"), payload.get("alter_action"));
             }
         }
     }

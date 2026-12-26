@@ -5697,11 +5697,41 @@ impl Domain {
 
     /// 按时间戳取 InfoSchema 快照（MVCC 读）。
     pub fn snapshot_info_schema(&self, timestamp: u64) -> Result<SchemaRef, DomainError> {
-        if let Some(schema) = self.info_cache.GetBySnapshotTS(timestamp) {
+        let timestamp = if timestamp == u64::MAX {
+            self.store
+                .with_storage(|store| store.CurrentVersion("global"))
+                .map_err(|err| DomainError::Store(err.to_string()))?
+                .Ver
+        } else {
+            timestamp
+        };
+        if let (Some(schema), valid) = self.info_cache.GetBySnapshotTSWithValidity(timestamp) {
+            if valid {
+                schema.UpdateMaskingPolicySnapshotTS(timestamp);
+            }
             return Ok(schema);
         }
-        self.load_snapshot_info_schema(&self.config.keyspace, timestamp)
-            .map(|loaded| loaded.schema)
+        self.historical_info_schema(timestamp)
+    }
+
+    /// Explicit historical reads must not publish an unapplied schema or
+    /// advance the newest cached schema beyond its last verified timestamp.
+    pub fn historical_info_schema(&self, timestamp: u64) -> Result<SchemaRef, DomainError> {
+        let (cached, valid) = self.info_cache.GetBySnapshotTSWithValidity(timestamp);
+        if let Some(schema) = &cached
+            && (valid || timestamp <= schema.MaskingPolicySnapshotTS())
+        {
+            schema.UpdateMaskingPolicySnapshotTS(timestamp);
+            return Ok(schema.clone());
+        }
+        let loaded = self
+            .load_snapshot_info_schema(&self.config.keyspace, timestamp)?
+            .schema;
+        let schema = cached
+            .filter(|old| old.SchemaMetaVersion() == loaded.SchemaMetaVersion())
+            .unwrap_or(loaded);
+        schema.UpdateMaskingPolicySnapshotTS(timestamp);
+        Ok(schema)
     }
 
     /// 读取计划缓存过期时间戳。
@@ -6682,6 +6712,7 @@ impl Domain {
         if self.closed.load(Ordering::Acquire) {
             return Err(DomainError::Closed);
         }
+        let started = Instant::now();
         let loaded = self.load_info_schema(&self.config.keyspace)?;
         let version = loaded.schema.SchemaMetaVersion();
         let current = self
@@ -6723,6 +6754,22 @@ impl Domain {
                 })
                 .collect::<BTreeMap<_, _>>();
             self.reconcile_stats_auto_id_allocators(&catalog)?;
+            if version > current
+                && let Some(loader) = self
+                    .info_cache
+                    .GetLatest()
+                    .and_then(|schema| schema.MaskingLoader())
+            {
+                loaded.schema.InstallMaskingLoader(loader);
+                loaded
+                    .schema
+                    .UpdateMaskingPolicySnapshotTS(loaded.timestamp);
+                let _ = astersql_infoschema::infoschema::preload_masking_policies(
+                    loaded.schema.as_ref(),
+                    started,
+                    self.config.schema_lease,
+                );
+            }
             self.info_cache.Insert(loaded.schema, loaded.timestamp);
         }
         self.schema_reload_count.fetch_add(1, Ordering::Relaxed);

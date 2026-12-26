@@ -101,6 +101,7 @@ mod mview_sql_ddl_test;
 pub use import_file::{ImportFileSubtask, ImportFileTask};
 mod canonical_table_reader;
 mod index_advisor;
+mod masking_policy;
 mod paging;
 mod planning;
 mod query;

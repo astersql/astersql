@@ -2800,3 +2800,29 @@ fn test_acquireks_runtime_commit_c6fe1f5() {
     );
     domain.close();
 }
+
+#[test]
+fn masking_historical_read_does_not_publish_unapplied_schema() {
+    let domain = Domain::new(
+        TestStorage::new(),
+        Arc::new(TestSchemaLoader::new(1)),
+        DomainConfig {
+            info_cache_capacity: 4,
+            ..Default::default()
+        },
+    );
+    domain.init().unwrap();
+    let latest = domain.info_schema();
+    assert_eq!(latest.MaskingPolicySnapshotTS(), 10);
+    assert_eq!(
+        domain.snapshot_info_schema(30).unwrap().SchemaMetaVersion(),
+        1
+    );
+    assert_eq!(latest.MaskingPolicySnapshotTS(), 10);
+    let historical = domain.historical_info_schema(30).unwrap();
+    assert_eq!(historical.SchemaMetaVersion(), 3);
+    assert_eq!(historical.MaskingPolicySnapshotTS(), 30);
+    assert_eq!(domain.info_schema().SchemaMetaVersion(), 1);
+    domain.historical_info_schema(15).unwrap();
+    assert_eq!(latest.MaskingPolicySnapshotTS(), 15);
+}

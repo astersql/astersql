@@ -95,11 +95,21 @@ fn test_load_masking_policies_retry_on_generic_error() {
     let is = infoSchema::new(0).with_masking_loader(loader.clone(), 0);
 
     // Trigger load via MaskingPolicyByName.
-    let _ = is.MaskingPolicyByName(&CiString::new("p"));
+    assert_eq!(
+        is.MaskingPolicyByName(&CiString::new("p"))
+            .unwrap_err()
+            .code,
+        "ErrTemporary"
+    );
     assert!(!is.masking_policies_loaded());
     assert_eq!(1, loader.calls.load(Ordering::SeqCst));
 
-    let _ = is.MaskingPolicyByName(&CiString::new("p"));
+    assert_eq!(
+        is.MaskingPolicyByName(&CiString::new("p"))
+            .unwrap_err()
+            .code,
+        "ErrTemporary"
+    );
     assert!(!is.masking_policies_loaded());
     assert_eq!(2, loader.calls.load(Ordering::SeqCst));
 }
@@ -113,11 +123,19 @@ fn test_load_masking_policies_no_retry_when_table_not_ready() {
     });
     let is = infoSchema::new(0).with_masking_loader(loader.clone(), 0);
 
-    let _ = is.MaskingPolicyByName(&CiString::new("p"));
+    assert!(
+        is.MaskingPolicyByName(&CiString::new("p"))
+            .unwrap()
+            .is_none()
+    );
     assert!(is.masking_policies_loaded());
     assert_eq!(1, loader.calls.load(Ordering::SeqCst));
 
-    let _ = is.MaskingPolicyByName(&CiString::new("p"));
+    assert!(
+        is.MaskingPolicyByName(&CiString::new("p"))
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(1, loader.calls.load(Ordering::SeqCst));
 }
 
@@ -140,6 +158,7 @@ fn test_init_with_old_info_schema_copies_masking_loaded_state() {
     assert!(new_is.masking_policies_loaded());
     let policy = new_is
         .MaskingPolicyByTableColumn(42, 7)
+        .unwrap()
         .expect("policy should be copied");
     assert_eq!(1, policy.id);
 }
@@ -187,7 +206,11 @@ fn test_masking_policy_by_name_ambiguous() {
         ..Default::default()
     });
 
-    assert!(is.MaskingPolicyByName(&CiString::new("dup")).is_none());
+    assert!(
+        is.MaskingPolicyByName(&CiString::new("dup"))
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// 规范化表 ID：过滤非正数、去重并排序；空输入表示无过滤条件。
@@ -204,4 +227,104 @@ fn test_normalize_masking_policy_table_ids() {
     let (ids, has_filter) = normalizeMaskingPolicyTableIDs(&[0, -1]);
     assert!(has_filter);
     assert!(ids.is_empty());
+}
+
+#[test]
+fn masking_snapshot_validity_and_monotonicity() {
+    let cache = crate::NewCache(4);
+    let first = Arc::new(infoSchema::new(1));
+    cache.Insert(first.clone(), 10);
+    assert!(!cache.GetBySnapshotTSWithValidity(20).1);
+    cache.Insert(Arc::new(infoSchema::new(3)), 30);
+    assert!(cache.GetBySnapshotTSWithValidity(20).0.is_none());
+    cache.InsertEmptySchemaVersion(2);
+    let (schema, bounded) = cache.GetBySnapshotTSWithValidity(20);
+    assert!(bounded);
+    let schema = schema.unwrap();
+    schema.UpdateMaskingPolicySnapshotTS(20);
+    schema.UpdateMaskingPolicySnapshotTS(15);
+    assert_eq!(first.MaskingPolicySnapshotTS(), 20);
+    assert!(!cache.GetBySnapshotTSWithValidity(30).1);
+}
+
+#[test]
+fn masking_reload_replaces_old_entries_and_propagates_failure() {
+    struct Empty;
+    impl MaskingPolicyLoader for Empty {
+        fn load(&self, ids: &[i64], ts: u64) -> Result<Vec<MaskingPolicyInfo>, InfoSchemaError> {
+            assert!(ids.is_empty());
+            assert_eq!(ts, 23);
+            Ok(vec![])
+        }
+    }
+    let schema = infoSchema::new(1).with_masking_loader(Arc::new(Empty), 12);
+    schema.put_masking_policy(MaskingPolicyInfo::default());
+    schema.UpdateMaskingPolicySnapshotTS(23);
+    assert!(!schema.HasMaskingPolicies().unwrap());
+    let schema = infoSchema::new(1).with_masking_loader(
+        Arc::new(CountingLoader {
+            calls: AtomicUsize::new(0),
+            mode: LoaderMode::GenericError,
+        }),
+        1,
+    );
+    assert!(schema.AllMaskingPolicies().is_err());
+    assert!(schema.MaskingPolicyByTableColumn(1, 2).is_err());
+    assert!(schema.HasMaskingPolicies().is_err());
+}
+
+#[test]
+fn masking_cancelled_initiator_releases_waiters_without_publishing_late_rows() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+    struct Gate(Barrier, AtomicUsize);
+    impl MaskingPolicyLoader for Gate {
+        fn load(&self, _: &[i64], _: u64) -> Result<Vec<MaskingPolicyInfo>, InfoSchemaError> {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.0.wait();
+                self.0.wait();
+                return Ok(vec![MaskingPolicyInfo {
+                    table_id: 7,
+                    column_id: 8,
+                    ..Default::default()
+                }]);
+            }
+            Ok(vec![])
+        }
+    }
+    struct Cancel(AtomicBool);
+    impl crate::RequestContext for Cancel {
+        fn deadline(&self) -> Option<std::time::Instant> {
+            None
+        }
+        fn is_done(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn error(&self) -> Option<crate::ContextError> {
+            self.0
+                .load(Ordering::SeqCst)
+                .then_some(crate::ContextError::Cancelled)
+        }
+        fn value(
+            &self,
+            _: &(dyn std::any::Any + Send + Sync),
+        ) -> Option<&(dyn std::any::Any + Send + Sync)> {
+            None
+        }
+    }
+    let loader = Arc::new(Gate(Barrier::new(2), AtomicUsize::new(0)));
+    let schema = Arc::new(infoSchema::new(2).with_masking_loader(loader.clone(), 10));
+    let cancel = Arc::new(Cancel(AtomicBool::new(false)));
+    let worker = {
+        let schema = schema.clone();
+        let cancel = cancel.clone();
+        std::thread::spawn(move || schema.PreloadMaskingPolicies(cancel.as_ref()))
+    };
+    loader.0.wait();
+    cancel.0.store(true, Ordering::SeqCst);
+    assert_eq!(worker.join().unwrap().unwrap_err().code, "ErrContext");
+    assert!(!schema.HasMaskingPolicies().unwrap());
+    loader.0.wait();
+    assert!(schema.MaskingPolicyByTableColumn(7, 8).unwrap().is_none());
+    assert_eq!(loader.1.load(Ordering::SeqCst), 2);
 }

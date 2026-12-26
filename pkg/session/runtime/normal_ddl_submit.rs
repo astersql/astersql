@@ -200,7 +200,17 @@ impl super::ConcreteSession {
             .ok_or_else(|| super::SessionError::new(format!("unknown database {database}")))?;
         let mode = astersql_parser_mysql::r#const::GetSQLMode(&self.state.borrow().sql_mode)
             .map_err(|e| super::SessionError::new(e.to_string()))?;
+        let mut args = args;
+        let query = if matches!(action, 81..=83) {
+            args.as_object_mut()
+                .and_then(|map| map.remove("statement_sql"))
+                .and_then(|sql| sql.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut job = Job {
+            query,
             tp: action,
             check_schema_read_only: !self.can_bypass_restricted_read_only(false),
             schema_id: db.id,
@@ -212,6 +222,14 @@ impl super::ConcreteSession {
                 .map_err(|e| super::SessionError::new(e.to_string()))?,
             ..Default::default()
         };
+        if matches!(action, 81..=83) {
+            job.schema_id = args["policy_id"].as_i64().unwrap_or_default();
+            job.involving_schema_info = vec![astersql_meta_model::group_3::InvolvingSchemaInfo {
+                database: job.schema_name.clone(),
+                table: job.table_name.clone(),
+                ..Default::default()
+            }];
+        }
         if action == 12 {
             let new: astersql_meta_model::ColumnInfo =
                 serde_json::from_value(args["column"].clone())

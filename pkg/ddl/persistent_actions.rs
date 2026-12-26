@@ -50,13 +50,7 @@ pub fn handler_available(action: u8) -> bool {
             | 75
             | 76
             | 77
-            | 85
-            | 86
-            | 87
-            | 88
-            | 92
-            | 93
-            | 94
+            | 81..=83 | 85 | 86 | 87 | 88 | 92 | 93 | 94
     )
 }
 
@@ -121,6 +115,9 @@ pub fn step(
     }
     if matches!(job.tp, 65 | 67) {
         return alter_ttl(context, job);
+    }
+    if matches!(job.tp, 81..=83) {
+        return crate::persistent_masking_actions::policy_step(context, job);
     }
     if job.tp == 12 {
         return crate::persistent_modify_column::step(context, job);

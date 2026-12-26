@@ -1713,6 +1713,21 @@ impl ConcreteSession {
         statement: &dyn ast::Node,
         statement_sql: Option<&str>,
     ) -> SessionResult<Option<ConcreteRecordSet>> {
+        let redact = self.check_masked_reads(statement)?;
+        self.state.borrow_mut().redact_masked_diagnostics |= redact;
+        let result = self.execute_statement_inner(statement, statement_sql);
+        let mut state = self.state.borrow_mut();
+        if redact {
+            state.masked_transaction = state.transaction.as_ref().map(|txn| txn.StartTS());
+        }
+        result
+    }
+
+    fn execute_statement_inner(
+        &self,
+        statement: &dyn ast::Node,
+        statement_sql: Option<&str>,
+    ) -> SessionResult<Option<ConcreteRecordSet>> {
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL
             && super::source::pg_has_write_cte(statement)
             && !statement.as_any().is::<ast::InsertStmt>()
@@ -1742,6 +1757,7 @@ impl ConcreteSession {
             || statement.as_any().is::<ast::AlterTableStmt>()
             || statement.as_any().is::<ast::CreateIndexStmt>()
             || statement.as_any().is::<ast::DropIndexStmt>()
+            || statement.as_any().is::<ast::CreateMaskingPolicyStmt>()
             || statement.as_any().is::<ast::RenameTableStmt>()
             || statement.as_any().is::<ast::TruncateTableStmt>()
             || statement.as_any().is::<ast::CreateResourceGroupStmt>()
@@ -1848,7 +1864,10 @@ impl ConcreteSession {
                 .map_err(|error| session_error("schedule SQL shutdown", error))?;
             return Ok(None);
         }
-        if statement.as_any().is::<ast::NonTransactionalDMLStmt>() {
+        if let Some(batch) = statement
+            .as_any()
+            .downcast_ref::<ast::NonTransactionalDMLStmt>()
+        {
             // Keep the pending read timestamp available for the next statement.
             crate::nontransactional::check_pending_txn_read_ts(
                 self.state
@@ -1857,6 +1876,7 @@ impl ConcreteSession {
                     .unwrap_or_default(),
             )
             .map_err(|error| SessionError::new(error.message))?;
+            self.check_masked_shard(batch)?;
         }
         let reject_stale_compare_output = {
             let state = self.state.borrow();
@@ -2482,6 +2502,13 @@ impl ConcreteSession {
                 .map_err(|error| session_error("DROP INDEX", error))?;
             return Ok(None);
         }
+        if let Some(stmt) = statement
+            .as_any()
+            .downcast_ref::<ast::CreateMaskingPolicyStmt>()
+        {
+            self.create_masking_policy(stmt, statement_sql.unwrap_or_default().to_owned())?;
+            return Ok(None);
+        }
         if let Some(rename) = statement.as_any().downcast_ref::<ast::RenameTableStmt>() {
             self.execute_rename_table(rename)?;
             return Ok(None);
@@ -2861,6 +2888,9 @@ impl ConcreteSession {
             return Ok(None);
         }
         if let Some(show) = statement.as_any().downcast_ref::<ast::ShowStmt>() {
+            if show.Tp == ast::ShowStmtType::MaskingPolicies {
+                return self.show_masking_policies(show).map(Some);
+            }
             if matches!(
                 show.Tp,
                 ast::ShowStmtType::MaterializedViews
@@ -4265,6 +4295,14 @@ impl ConcreteSession {
         {
             return Ok(None);
         }
+        if let Some(table) = self.snapshot_table(
+            &self.catalog_schema_snapshot(),
+            &database,
+            &source.Source.Name.L,
+        ) && !self.enabled_policies(&table)?.is_empty()
+        {
+            return Ok(None);
+        }
         if !Self::simple_typed_select_shape(select) {
             return Ok(None);
         }
@@ -5113,6 +5151,14 @@ impl ConcreteSession {
                 .as_any()
                 .downcast_ref::<ast::ShowStmt>()
                 .is_some_and(|show| show.Tp == ast::ShowStmtType::Warnings);
+            {
+                let mut state = self.state.borrow_mut();
+                let ts = state.transaction.as_ref().map(|txn| txn.StartTS());
+                if ts != state.masked_transaction {
+                    state.masked_transaction = None;
+                }
+                state.redact_masked_diagnostics = state.masked_transaction.is_some();
+            }
             if !is_show_warnings {
                 self.state.borrow_mut().current_warnings.clear();
                 self.session_vars.StmtCtx.SetWarnings(Vec::new());
@@ -5386,6 +5432,12 @@ impl ConcreteSession {
                     }
                 }
             }
+            if self.state.borrow().redact_masked_diagnostics && !is_show_warnings {
+                for warning in &mut self.state.borrow_mut().current_warnings {
+                    warning.message =
+                        super::masking_policy::masked_diagnostic(warning.code, &warning.message);
+                }
+            }
             let observation = self.finish_txn_statement_observation(observed_sql);
             let restore = guard
                 .Finish()
@@ -5583,6 +5635,11 @@ impl ConcreteSession {
                 }
                 ru_scope.finish()
             });
+            let outcome = if self.state.borrow().redact_masked_diagnostics {
+                self.redact_masked_result(outcome)
+            } else {
+                outcome
+            };
             if let Err(error) = outcome {
                 ru_scope.fail(&error);
                 if let Some(result) = record_set {

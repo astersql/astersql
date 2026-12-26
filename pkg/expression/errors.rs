@@ -68,7 +68,7 @@ standard_error!(pub ErrFunctionNotExists, ErrSpDoesNotExist);
 // —— 包内使用的标准错误（含 zlib、参数、字符集、弃用语法等） ——
 standard_error!(errZlibZData, ErrZlibZData);
 standard_error!(errZlibZBuf, ErrZlibZBuf);
-standard_error!(errIncorrectArgs, ErrWrongArguments);
+standard_error!(pub(crate) errIncorrectArgs, ErrWrongArguments);
 standard_error!(errUnknownCharacterSet, ErrUnknownCharacterSet);
 static errDefaultValue: DbError = LazyLock::new(|| {
     dbterror::ClassExpression.NewStdErr(

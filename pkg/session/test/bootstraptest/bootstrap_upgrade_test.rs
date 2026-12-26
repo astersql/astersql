@@ -23,9 +23,9 @@ use std::time::Duration;
 
 use astersql_session::mock_bootstrap::{
     BaseCallback, Callback, MockBootstrapRuntime, MockSimpleUpgradeToVerLatest, MockUpgradeAction,
-    MockUpgradeFlags, MockUpgradeToVerLatestKind, RegisterMockUpgradeFlag, WithMockUpgrade,
-    addMockBootstrapVersionForTest, allDDLs, mockSimpleUpgradeToVerLatest, mockUpgradeToVerLatest,
-    modifyBootstrapVersionForTest,
+    CaptureMockBootstrapStateForTest, MockUpgradeFlags, MockUpgradeToVerLatestKind,
+    RegisterMockUpgradeFlag, WithMockUpgrade, addMockBootstrapVersionForTest, allDDLs,
+    mockSimpleUpgradeToVerLatest, mockUpgradeToVerLatest, modifyBootstrapVersionForTest,
 };
 
 /// 录制升级过程中执行的 SQL 与 sleep 调用，供断言迁移序列。
@@ -135,13 +135,15 @@ fn mock_upgrade_flag_rewrites_latest_version_and_appends_action() {
     assert!(functions.is_empty());
     assert_eq!(callback.before, 0);
 
+    let cleanup = CaptureMockBootstrapStateForTest(current, &functions);
+    let kind = MockUpgradeToVerLatestKind.load(Ordering::SeqCst);
     // Go `TestUpgradeVersionWithUpgradeHTTPOp` explicitly selects the simple mock action.
     RegisterMockUpgradeFlag(&mut flags, true);
     MockUpgradeToVerLatestKind.store(MockSimpleUpgradeToVerLatest, Ordering::SeqCst);
     modifyBootstrapVersionForTest(20, 15, &mut current, 99);
     assert_eq!(current, 99);
 
-    let functions = addMockBootstrapVersionForTest(&mut callback, &mut current, 99, &[]);
+    let mut functions = addMockBootstrapVersionForTest(&mut callback, &mut current, 99, &functions);
     assert_eq!(current, 99);
     assert_eq!(callback.before, 1);
     assert_eq!(functions.len(), 1);
@@ -149,8 +151,11 @@ fn mock_upgrade_flag_rewrites_latest_version_and_appends_action() {
     assert_eq!(functions[0].action, MockUpgradeAction::Simple);
     assert!(WithMockUpgrade.load(Ordering::SeqCst));
 
-    RegisterMockUpgradeFlag(&mut flags, false);
-    MockUpgradeToVerLatestKind.store(0, Ordering::SeqCst);
+    cleanup(&mut current, &mut functions, &mut flags);
+    assert_eq!(current, 20);
+    assert!(functions.is_empty());
+    assert!(!flags.with_mock_upgrade);
+    assert_eq!(MockUpgradeToVerLatestKind.load(Ordering::SeqCst), kind);
     assert!(!WithMockUpgrade.load(Ordering::SeqCst));
 }
 

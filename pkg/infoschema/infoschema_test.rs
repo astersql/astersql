@@ -400,6 +400,7 @@ fn test_masking_policy_query_and_batches_match_go() {
         vec![("a", 1), ("a", 2), ("b", 3)],
         schema
             .AllMaskingPolicies()
+            .unwrap()
             .iter()
             .map(|policy| (policy.name.lower.as_str(), policy.id))
             .collect::<Vec<_>>()

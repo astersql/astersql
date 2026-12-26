@@ -215,12 +215,57 @@ impl ConcreteSession {
         )
     }
 
+    fn recover_policy_rows(
+        &self,
+        database: &str,
+        table: &astersql_meta_model::TableInfo,
+        ts: u64,
+        must_rollback: &mut bool,
+    ) -> SessionResult<()> {
+        let schema = self
+            .domain
+            .historical_info_schema(ts)
+            .map_err(|e| SessionError::new(e.to_string()))?;
+        if self
+            .snapshot_table(&schema, "mysql", "tidb_masking_policy")
+            .is_none()
+        {
+            return Ok(());
+        }
+        let pool = super::system_session::SystemSessionPool::new(self.domain.clone());
+        let sql = format!(
+            "{} WHERE table_id={} ORDER BY policy_id",
+            astersql_meta::masking::SELECT_SQL,
+            table.ID
+        );
+        let rows = pool
+            .acquire()
+            .map_err(SessionError::new)?
+            .read_masking_snapshot(ts, sql)
+            .map_err(SessionError::new)?;
+        for row in rows {
+            let insert = astersql_ddl::persistent_masking_actions::recovered_policy_insert(
+                &row, database, table,
+            )
+            .map_err(SessionError::new)?;
+            *must_rollback = true;
+            super::mview_refresh::sql(self, &insert)?;
+            if astersql_testkit_testfailpoint::eval_bool(
+                "github.com/pingcap/tidb/pkg/ddl/mockRestoreMaskingPolicyError",
+            ) {
+                return Err(SessionError::new("mock masking policy recovery error"));
+            }
+        }
+        Ok(())
+    }
+
     fn restore_runtime_table(
         &self,
         database: &str,
         table: astersql_meta_model::TableInfo,
         new_name: Option<&str>,
         drop_id: i64,
+        snapshot_ts: u64,
         barrier: &RecoverGCBarrier,
     ) -> SessionResult<astersql_meta_model::TableInfo> {
         // Recheck immediately before metadata persistence. This is the owner-side
@@ -247,6 +292,7 @@ impl ConcreteSession {
         let attempt = (|| {
             barrier.check().map_err(SessionError::new)?;
             remove_recover_ranges(&writer, drop_id, &mut must_rollback)?;
+            writer.recover_policy_rows(database, &table, snapshot_ts, &mut must_rollback)?;
             let change = {
                 let mut state = writer.state.borrow_mut();
                 let txn = state
@@ -333,7 +379,14 @@ impl ConcreteSession {
         }
         let result = self
             .with_recover_gc(recovery_id, job.real_start_ts, |barrier| {
-                self.restore_runtime_table(&database, table, new_name, job.id, barrier)
+                self.restore_runtime_table(
+                    &database,
+                    table,
+                    new_name,
+                    job.id,
+                    job.real_start_ts,
+                    barrier,
+                )
             })
             .and_then(|restored| {
                 attach_runtime_ddl_table_info(recovery_id, restored);
@@ -484,6 +537,70 @@ impl ConcreteSession {
             Some(expr) => self.evaluate_stale_read_ts(expr)?,
             None => stmt.FlashbackTSO,
         };
+        self.domain
+            .storage_handle()
+            .with_storage(|store| -> SessionResult<()> {
+                use astersql_infoschema_issyncer::{KvMetaReader, SchemaReader};
+                use astersql_meta_model::group_3::{SchemaDiff, AffectedOption};
+                let snapshot =
+                    KvMetaReader::new(store.GetSnapshot(astersql_kv::NewVersion(target)));
+                let version = store
+                    .CurrentVersion("global")
+                    .map_err(|e| SessionError::new(e.to_string()))?;
+                let latest = KvMetaReader::new(store.GetSnapshot(version));
+                let error =
+                    |e: astersql_infoschema_issyncer::SyncError| SessionError::new(e.to_string());
+                let ids = snapshot
+                    .ListDatabases()
+                    .map_err(error)?
+                    .into_iter()
+                    .filter(|db| {
+                        matches!(
+                            db.NameL.as_str(),
+                            "mysql"
+                                | "sys"
+                                | "information_schema"
+                                | "performance_schema"
+                                | "metrics_schema"
+                        )
+                    })
+                    .map(|db| db.ID)
+                    .collect::<Vec<_>>();
+                for version in snapshot.MaxDiffVersion().map_err(error)? + 1
+                    ..=latest.MaxDiffVersion().map_err(error)?
+                {
+                    let Some(diff) = latest.GetSchemaDiff(version).map_err(error)? else {
+                        continue;
+                    };
+                    let diff = SchemaDiff {
+                        tp: diff.Type.code(),
+                        schema_id: diff.SchemaID,
+                        table_id: diff.TableID,
+                        affected_options: diff
+                            .AffectedOptions
+                            .into_iter()
+                            .map(|o| AffectedOption {
+                                schema_id: o.schema_id,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    };
+                    astersql_ddl::cluster::check_system_schema_diff(
+                        &diff,
+                        &ids,
+                        |db, id| {
+                            snapshot
+                                .GetTable(db, id)
+                                .map(|table| table.is_some())
+                                .map_err(|e| e.to_string())
+                        },
+                        &target.to_string(),
+                    )
+                    .map_err(SessionError::new)?;
+                }
+                Ok(())
+            })?;
         let reader = ConcreteSession::new(self.domain.clone());
         reader.state.borrow_mut().in_restricted_sql = true;
         astersql_ddl::cluster::check_flashback_materialized_views(target, |ts, query| {
@@ -645,6 +762,10 @@ impl ConcreteSession {
                     )
                     .map_err(|e| session_error("restore database metadata", e))?
                 };
+                for table in &tables {
+                    barrier.check().map_err(SessionError::new)?;
+                    writer.recover_policy_rows(destination, table, ts, &mut must_rollback)?;
+                }
                 recover_schema_materialized_view_infos(
                     &tables,
                     ts,

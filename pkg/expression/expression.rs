@@ -61,6 +61,8 @@ pub struct BuildOptions<'a> {
     pub UseNewCollate: bool,
     /// Prepare has unresolved parameter values; defer constant evaluation.
     pub DeferConstantFolding: bool,
+    pub DisableFold: bool,
+    pub DeferredFunctions: std::collections::HashSet<String>,
 }
 
 impl Default for BuildOptions<'_> {
@@ -74,12 +76,24 @@ impl Default for BuildOptions<'_> {
             TargetFieldType: None,
             UseNewCollate: false,
             DeferConstantFolding: false,
+            DisableFold: false,
+            DeferredFunctions: Default::default(),
         }
     }
 }
 
 /// 构建选项闭包；按顺序应用到 `BuildOptions`。
 pub type BuildOption<'a> = Box<dyn Fn(&mut BuildOptions<'a>) + 'a>;
+
+/// Preserve dependencies until masking policy substitution is complete.
+pub fn WithDisableConstantFolding<'a>() -> BuildOption<'a> {
+    Box::new(|o| o.DisableFold = true)
+}
+
+/// Evaluate session-sensitive calls at execution time.
+pub fn WithDeferredFunctions<'a>(functions: std::collections::HashSet<String>) -> BuildOption<'a> {
+    Box::new(move |o| o.DeferredFunctions.clone_from(&functions))
+}
 
 /// 指定源表库名与表元数据。
 pub fn WithTableInfo<'a>(db: &'a str, table: &'a model::TableInfo) -> BuildOption<'a> {

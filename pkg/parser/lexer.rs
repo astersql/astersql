@@ -51,6 +51,7 @@ pub struct Scanner {
     lastKeyword: i32,
     lastKeyword2: i32,
     lastKeyword3: i32,
+    in_privilege_list: bool,
     pub(super) lastHintPos: Pos,
     identifierDot: bool,
     keepHint: bool,
@@ -107,6 +108,7 @@ impl Scanner {
         self.errs.clear();
         self.warns.clear();
         self.stmtStartPos = 0;
+        self.in_privilege_list = false;
         self.inBangComment = false;
         self.lastKeyword = 0;
         self.identifierDot = false;
@@ -346,8 +348,32 @@ impl Scanner {
                 self.lastKeyword = keyword;
             }
         }
-        if self.postgres && tok == token::identifier
-            && self.r.s.as_bytes().get(pos.Offset as usize).is_some_and(|b| *b != b'"' && *b != b'`')
+        // Feed the existing ExtendedPriv production a single dynamic name.
+        // Outside GRANT/REVOKE, CREATE MASKING POLICY retains its DDL tokens.
+        if !self.postgres {
+            if matches!(tok, token::grant | token::revoke) {
+                self.in_privilege_list = true;
+            } else if matches!(tok, token::on | token::to | token::from) || tok == ';' as i32 {
+                self.in_privilege_list = false;
+            } else if self.in_privilege_list
+                && matches!(tok, token::create | token::alter | token::drop)
+                && self.getNextTwoTokens() == (token::masking, token::policy)
+            {
+                self.scan();
+                self.scan();
+                v.ident = format!("{} MASKING POLICY", lit.to_ascii_uppercase());
+                self.lastKeyword = 0;
+                return token::identifier;
+            }
+        }
+        if self.postgres
+            && tok == token::identifier
+            && self
+                .r
+                .s
+                .as_bytes()
+                .get(pos.Offset as usize)
+                .is_some_and(|b| *b != b'"' && *b != b'`')
         {
             tok = match lit.to_ascii_lowercase().as_str() {
                 "overriding" => token::pgOverriding,
@@ -796,6 +822,7 @@ impl Scanner {
             lastKeyword: 0,
             lastKeyword2: 0,
             lastKeyword3: 0,
+            in_privilege_list: false,
             lastHintPos: Pos::default(),
             identifierDot: false,
             keepHint: false,

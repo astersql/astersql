@@ -2129,6 +2129,10 @@ const BUILTIN_NAMES: &[&str] = &[
     "sign",
     "sin",
     "sleep",
+    "mask_date",
+    "mask_full",
+    "mask_null",
+    "mask_partial",
     "soundex",
     "space",
     "sqrt",
@@ -4498,6 +4502,10 @@ pub mod formal_registry {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum CoreBuiltinKind {
+        MaskFull,
+        MaskNull,
+        MaskPartial,
+        MaskDate,
         Compare(&'static str, types::EvalType),
         Interval { integer: bool, has_nullable: bool },
         PgDistinct(bool),
@@ -4942,6 +4950,13 @@ pub mod formal_registry {
         }
         fn evalInt(&self, ctx: &dyn EvalContext, row: chunk::Row) -> Result<(i64, bool), Error> {
             match self.kind {
+                CoreBuiltinKind::MaskFull | CoreBuiltinKind::MaskNull => {
+                    let (_, null) = self.base.args[0].EvalInt(ctx, row)?;
+                    Ok((
+                        Default::default(),
+                        null || self.kind == CoreBuiltinKind::MaskNull,
+                    ))
+                }
                 CoreBuiltinKind::Interval {
                     integer,
                     has_nullable,
@@ -5499,6 +5514,13 @@ pub mod formal_registry {
         }
         fn evalReal(&self, ctx: &dyn EvalContext, row: chunk::Row) -> Result<(f64, bool), Error> {
             match self.kind {
+                CoreBuiltinKind::MaskFull | CoreBuiltinKind::MaskNull => {
+                    let (_, null) = self.base.args[0].EvalReal(ctx, row)?;
+                    Ok((
+                        Default::default(),
+                        null || self.kind == CoreBuiltinKind::MaskNull,
+                    ))
+                }
                 CoreBuiltinKind::PgDatePartTimestamp => {
                     let (unit, first_null) = self.base.args[0].EvalString(ctx, row.clone())?;
                     let (value, second_null) = self.base.args[1].EvalString(ctx, row)?;
@@ -5620,6 +5642,13 @@ pub mod formal_registry {
             row: chunk::Row,
         ) -> Result<(types::MyDecimal, bool), Error> {
             match self.kind {
+                CoreBuiltinKind::MaskFull | CoreBuiltinKind::MaskNull => {
+                    let (_, null) = self.base.args[0].EvalDecimal(ctx, row)?;
+                    Ok((
+                        Default::default(),
+                        null || self.kind == CoreBuiltinKind::MaskNull,
+                    ))
+                }
                 CoreBuiltinKind::Extremum(greatest, types::ETDecimal) => {
                     let (mut selected, null) = self.base.args[0].EvalDecimal(ctx, row.clone())?;
                     if null {
@@ -5768,6 +5797,12 @@ pub mod formal_registry {
             row: chunk::Row,
         ) -> Result<(String, bool), Error> {
             match self.kind {
+                CoreBuiltinKind::MaskNull
+                | CoreBuiltinKind::MaskFull
+                | CoreBuiltinKind::MaskPartial => {
+                    let value = self.evalBinaryDatum(ctx, row).unwrap()?;
+                    Ok((value.GetString(), value.IsNull()))
+                }
                 CoreBuiltinKind::PgNumericDivide => {
                     let (left, left_null) = self.base.args[0].EvalString(ctx, row.clone())?;
                     let (right, right_null) = self.base.args[1].EvalString(ctx, row)?;
@@ -6567,6 +6602,32 @@ pub mod formal_registry {
             row: chunk::Row,
         ) -> Result<(types::Time, bool), Error> {
             match self.kind {
+                CoreBuiltinKind::MaskDate
+                | CoreBuiltinKind::MaskFull
+                | CoreBuiltinKind::MaskNull => {
+                    use types_dependency::time::{FromDate, NewTime};
+                    let (input, null) = self.base.args[0].EvalTime(ctx, row.clone())?;
+                    if null || self.kind == CoreBuiltinKind::MaskNull {
+                        return Ok((types::ZeroTime, true));
+                    }
+                    let (y, m, d) = if self.kind == CoreBuiltinKind::MaskDate {
+                        let (template, null) = self.base.args[1].EvalString(ctx, row)?;
+                        if null {
+                            return Ok((types::ZeroTime, true));
+                        }
+                        let date = crate::builtin_masking::date(ctx, input, &template)?;
+                        (date.Year(), date.Month(), date.Day())
+                    } else {
+                        (1970, 1, 1)
+                    };
+                    let tp = self.base.return_type.GetType();
+                    let fsp = if tp == mysql::TypeDate {
+                        0
+                    } else {
+                        self.base.return_type.GetDecimal() as i32
+                    };
+                    Ok((NewTime(FromDate(y, m, d, 0, 0, 0, 0), tp, fsp), false))
+                }
                 CoreBuiltinKind::SetVar(types::ETDatetime) => {
                     let (value, null) = self.set_user_variable(ctx, row)?;
                     Ok((
@@ -6751,6 +6812,16 @@ pub mod formal_registry {
             row: chunk::Row,
         ) -> Result<(types::Duration, bool), Error> {
             match self.kind {
+                CoreBuiltinKind::MaskFull | CoreBuiltinKind::MaskNull => {
+                    let (_, null) = self.base.args[0].EvalDuration(ctx, row)?;
+                    Ok((
+                        types::Duration {
+                            Duration: 0,
+                            Fsp: self.base.return_type.GetDecimal().max(0) as i32,
+                        },
+                        null || self.kind == CoreBuiltinKind::MaskNull,
+                    ))
+                }
                 CoreBuiltinKind::Case => match self.selected_case_argument(ctx, row.clone())? {
                     Some(index) => self.base.args[index].EvalDuration(ctx, row),
                     None => Ok((types::Duration::default(), true)),
@@ -6873,6 +6944,60 @@ pub mod formal_registry {
             ctx: &dyn EvalContext,
             row: chunk::Row,
         ) -> Option<Result<types::Datum, Error>> {
+            if matches!(
+                self.kind,
+                CoreBuiltinKind::MaskFull
+                    | CoreBuiltinKind::MaskNull
+                    | CoreBuiltinKind::MaskPartial
+            ) && self.base.return_type.EvalType() == types::ETString
+            {
+                return Some((|| {
+                    let mut result = types::Datum::default();
+                    let Some(input) = self.string_argument_bytes(ctx, row.clone())? else {
+                        return Ok(result);
+                    };
+                    if self.kind == CoreBuiltinKind::MaskNull {
+                        return Ok(result);
+                    }
+                    let binary = types::IsBinaryStr(&self.base.return_type);
+                    let bytes = if self.kind == CoreBuiltinKind::MaskFull {
+                        vec![
+                            b'X';
+                            if binary {
+                                input.len()
+                            } else {
+                                String::from_utf8_lossy(&input).chars().count()
+                            }
+                        ]
+                    } else {
+                        let (left, null) = self.base.args[1].EvalInt(ctx, row.clone())?;
+                        if null {
+                            return Ok(result);
+                        }
+                        let (right, null) = self.base.args[2].EvalInt(ctx, row.clone())?;
+                        if null {
+                            return Ok(result);
+                        }
+                        let pad = self.base.args[3].Eval(ctx, row)?;
+                        if pad.IsNull() {
+                            return Ok(result);
+                        }
+                        crate::builtin_masking::partial(
+                            input,
+                            left,
+                            right,
+                            &pad.ToBytes()?,
+                            binary,
+                        )?
+                    };
+                    result.SetBytesAsString(
+                        bytes,
+                        self.base.return_type.GetCollate().to_owned(),
+                        0,
+                    );
+                    Ok(result)
+                })());
+            }
             if let CoreBuiltinKind::Soundex(mode) = self.kind {
                 return Some(self.string_argument_bytes(ctx, row).map(|value| {
                     let mut datum = types::Datum::default();
@@ -7315,6 +7440,66 @@ pub mod formal_registry {
         )
         .then(|| args.iter().map(|arg| arg.CloneExpr()).collect::<Vec<_>>());
         let (kind, return_type, signature) = match name {
+            "mask_full" | "mask_null" | "mask_date" | "mask_partial" => {
+                use CoreBuiltinKind::{MaskDate, MaskFull, MaskNull, MaskPartial};
+                let mut tp = args[0].GetType(ctx.GetEvalCtx()).clone();
+                let binary = types::IsBinaryStr(&tp);
+                let time = matches!(
+                    tp.GetType(),
+                    mysql::TypeDate | mysql::TypeDatetime | mysql::TypeTimestamp
+                );
+                let (kind, sig) = match (name, tp.EvalType()) {
+                    ("mask_full", types::ETString) if binary => {
+                        (MaskFull, "builtinMaskFullBinarySig")
+                    }
+                    ("mask_full", types::ETString) => (MaskFull, "builtinMaskFullStringSig"),
+                    ("mask_full", types::ETDatetime | types::ETTimestamp) if time => {
+                        (MaskFull, "builtinMaskFullTimeSig")
+                    }
+                    ("mask_full", types::ETDuration) if tp.GetType() == mysql::TypeDuration => {
+                        (MaskFull, "builtinMaskFullDurationSig")
+                    }
+                    ("mask_full", types::ETInt) if tp.GetType() == mysql::TypeYear => {
+                        (MaskFull, "builtinMaskFullIntSig")
+                    }
+                    ("mask_full", types::ETReal) => (MaskFull, "builtinMaskFullRealSig"),
+                    ("mask_full", types::ETDecimal) => (MaskFull, "builtinMaskFullDecimalSig"),
+                    ("mask_null", types::ETString) => (MaskNull, "builtinMaskNullStringSig"),
+                    ("mask_null", types::ETDatetime | types::ETTimestamp) if time => {
+                        (MaskNull, "builtinMaskNullTimeSig")
+                    }
+                    ("mask_null", types::ETDuration) if tp.GetType() == mysql::TypeDuration => {
+                        (MaskNull, "builtinMaskNullDurationSig")
+                    }
+                    ("mask_null", types::ETInt) => (MaskNull, "builtinMaskNullIntSig"),
+                    ("mask_null", types::ETReal) => (MaskNull, "builtinMaskNullRealSig"),
+                    ("mask_null", types::ETDecimal) => (MaskNull, "builtinMaskNullDecimalSig"),
+                    ("mask_partial", types::ETString) => {
+                        for index in [1, 2] {
+                            args[index] =
+                                crate::WrapWithCastAsInt(ctx, args[index].CloneExpr(), None);
+                        }
+                        args[3] = crate::WrapWithCastAsString(ctx, args[3].CloneExpr());
+                        (
+                            MaskPartial,
+                            if binary {
+                                "builtinMaskPartialSig"
+                            } else {
+                                "builtinMaskPartialUTF8Sig"
+                            },
+                        )
+                    }
+                    ("mask_date", _) if time => {
+                        args[1] = crate::WrapWithCastAsString(ctx, args[1].CloneExpr());
+                        (MaskDate, "builtinMaskDateSig")
+                    }
+                    _ => return Err(crate::builtin_masking::invalid(name)),
+                };
+                if kind != MaskFull {
+                    tp.DelFlag(mysql::NotNullFlag);
+                }
+                (kind, tp, sig)
+            }
             "is distinct from" | "is not distinct from"
                 if ctx.SQLDialect() == crate::ast::SqlDialect::PostgreSQL =>
             {
@@ -9032,8 +9217,17 @@ pub mod formal_registry {
         // collationInfo uninitialized makes ScalarFunction::Coercibility fall
         // through to deriveCoercibilityForScalarFunc, which is deliberately an
         // unreachable guard because construction must already have derived it.
-        let (default_charset, default_collation) = if base.return_type.EvalType() == types::ETString
+        let (default_charset, default_collation) = if matches!(
+            kind,
+            CoreBuiltinKind::MaskFull | CoreBuiltinKind::MaskPartial | CoreBuiltinKind::MaskNull
+        ) && base.return_type.EvalType()
+            == types::ETString
         {
+            (
+                base.return_type.GetCharset().to_owned(),
+                base.return_type.GetCollate().to_owned(),
+            )
+        } else if base.return_type.EvalType() == types::ETString {
             ctx.GetCharsetInfo()
         } else {
             (
@@ -9380,6 +9574,10 @@ pub mod formal_registry {
         };
     }
 
+    core_factory!(mask_date_factory, "mask_date");
+    core_factory!(mask_full_factory, "mask_full");
+    core_factory!(mask_null_factory, "mask_null");
+    core_factory!(mask_partial_factory, "mask_partial");
     core_factory!(eq_factory, "eq");
     core_factory!(ne_factory, "ne");
     core_factory!(lt_factory, "lt");
@@ -9599,6 +9797,10 @@ pub mod formal_registry {
         ("hex", hex_factory),
         ("find_in_set", find_in_set_factory),
         ("space", space_factory),
+        ("mask_date", mask_date_factory),
+        ("mask_full", mask_full_factory),
+        ("mask_null", mask_null_factory),
+        ("mask_partial", mask_partial_factory),
         ("soundex", soundex_factory),
         ("rpad", rpad_factory),
         ("insert", insert_factory),
@@ -10075,6 +10277,10 @@ pub mod formal_registry {
         ("right", 2, 2),
         ("rtrim", 1, 1),
         ("rpad", 3, 3),
+        ("mask_date", 2, 2),
+        ("mask_full", 1, 1),
+        ("mask_null", 1, 1),
+        ("mask_partial", 4, 4),
         ("soundex", 1, 1),
         ("space", 1, 1),
         ("strcmp", 2, 2),

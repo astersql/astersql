@@ -95,7 +95,7 @@ fn TestMaskingPolicyOperationsRequireSysTable() {
         drop_policies_on_column(&mut ctx, 1, 1),
         sync_policy(&mut ctx, &table, &column, &column),
         update_policy_names(&mut ctx, 1, "new_db", "new_table"),
-        update_policy_table_id_after_truncate(&mut ctx, 1, 2, &mut Default::default()),
+        update_policy_table_id(&mut ctx, 1, 2),
     ] {
         assert_eq!(
             result.unwrap_err(),
@@ -141,10 +141,135 @@ fn TestMaskingPolicyMutatingHelpersSetMustRollbackTxnOnError() {
         update_policy_names(ctx, 1, "new_db", "new_table")
     });
     invoke("update-masking-policy-table-id", |ctx| {
-        update_policy_table_id_after_truncate(ctx, 1, 2, &mut Default::default())
+        update_policy_table_id(ctx, 1, 2)
     });
 
+    invoke("update-masking-policy-names", |ctx| {
+        update_policy_names(ctx, 1, "OLD_DB", "OLD_TABLE")
+    });
     let mut ctx = PolicyContext::default();
-    update_policy_names(&mut ctx, 1, "OLD_DB", "OLD_TABLE").unwrap();
+    update_policy_names(&mut ctx, 1, "old_db", "old_table").unwrap();
     assert_eq!(ctx.marks, 0);
+}
+
+#[test]
+fn alter_merges_only_submitted_attribute_after_rename() {
+    use astersql_meta_model::group_3::*;
+    let original = MaskingPolicyInfo {
+        ColumnName: ast::NewCIStr("new_name"),
+        Expression: "MASK_FULL(new_name)".into(),
+        MaskingType: "MASK_FULL".into(),
+        RestrictOps: 8,
+        Status: MaskingPolicyStatusEnabled,
+        ..Default::default()
+    };
+    let submitted = MaskingPolicyInfo {
+        ColumnName: ast::NewCIStr("old_name"),
+        Expression: "MASK_NULL(old_name)".into(),
+        MaskingType: "MASK_NULL".into(),
+        RestrictOps: 1,
+        Status: MaskingPolicyStatusDisabled,
+        ..Default::default()
+    };
+    for action in [61, 62, 64, 65, 0] {
+        let mut p = original.clone();
+        merge_alter(&mut p, &submitted, action).unwrap();
+        assert_eq!(p.RestrictOps, if matches!(action, 0 | 65) { 1 } else { 8 });
+        assert_eq!(
+            p.Status == MaskingPolicyStatusDisabled,
+            matches!(action, 0 | 61 | 62)
+        );
+        assert_eq!(p.MaskingType == "MASK_NULL", matches!(action, 0 | 64));
+        assert!(p.Expression.contains("new_name"));
+    }
+    let mut bad = submitted;
+    bad.Expression = "MASK_NULL(other)".into();
+    assert!(
+        merge_alter(&mut original.clone(), &bad, 64)
+            .unwrap_err()
+            .contains("8275")
+    );
+}
+
+#[test]
+fn masking_target_reschedules_without_mutating_submitted_args() {
+    use astersql_meta_model::group_3::*;
+    let mut job = Job {
+        schema_name: "old".into(),
+        table_name: "t".into(),
+        raw_args: b"original".to_vec(),
+        ..Default::default()
+    };
+    let p = MaskingPolicyInfo {
+        DBName: ast::NewCIStr("New"),
+        TableName: ast::NewCIStr("T"),
+        ..Default::default()
+    };
+    assert!(reschedule(&mut job, &p));
+    assert_eq!(job.involving_schema_info[0].database, "new");
+    assert_eq!(job.raw_args, b"original");
+    assert!(!reschedule(&mut job, &p));
+}
+
+#[test]
+fn rebound_policy_history_preserves_statement_form_and_literals() {
+    use astersql_meta_model::ast::NewCIStr;
+    let p = MaskingPolicyInfo {
+        Name: NewCIStr("p"),
+        DBName: NewCIStr("next"),
+        TableName: NewCIStr("t`2"),
+        ColumnName: NewCIStr("new"),
+        Expression: "CONCAT(`new`, 'old')".into(),
+        ..Default::default()
+    };
+    let sql = rebound_query(
+        "ALTER TABLE t ADD MASKING POLICY p ON (old) AS concat(old,'old') DISABLE",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(
+        sql,
+        "ALTER TABLE `next`.`t``2` ADD MASKING POLICY `p` ON (`new`) AS CONCAT(`new`, 'old') DISABLE"
+    );
+    assert!(rebound_query("DROP TABLE t", &p).is_none());
+}
+
+#[test]
+fn recovered_policy_insert_rebinds_names_and_requires_the_original_column_id() {
+    use astersql_meta_model::ast::NewCIStr;
+    let row = [
+        "11",
+        "p",
+        "old",
+        "t",
+        "7",
+        "secret",
+        "8",
+        "MASK_FULL(old.t.secret)",
+        "ENABLED",
+        "MASK_FULL",
+        "CTAS",
+        "2026-01-01 00:00:00",
+        "2026-01-01 00:00:00",
+        "root",
+    ]
+    .map(str::to_owned);
+    let mut table = TableInfo {
+        ID: 7,
+        Name: NewCIStr("restored"),
+        ..Default::default()
+    };
+    assert!(
+        recovered_policy_insert(&row, "dest", &table)
+            .unwrap_err()
+            .contains("1054")
+    );
+    table.Columns.push(ColumnInfo {
+        ID: 8,
+        Name: NewCIStr("renamed"),
+        ..Default::default()
+    });
+    let sql = recovered_policy_insert(&row, "dest", &table).unwrap();
+    assert!(sql.contains("restored") && sql.contains("dest") && sql.contains("renamed"));
+    assert!(!sql.contains("old.t.secret"));
 }

@@ -55,6 +55,8 @@ pub static UNCACHEABLE_FUNCTIONS: LazyLock<HashSet<&'static str>> = LazyLock::ne
         "row_count",
         "version",
         "like",
+        "setvar",
+        "get_lock",
         "json_object",
         "json_array",
         "coalesce",
@@ -100,6 +102,11 @@ static UNFOLDABLE_FUNCTIONS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| 
         "setval",
         "any_value",
         "embed_text",
+        "get_lock",
+        "release_lock",
+        "release_all_locks",
+        "is_free_lock",
+        "is_used_lock",
     ])
 });
 
@@ -264,8 +271,16 @@ static MUTABLE_EFFECT_FUNCTIONS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "sleep",
         "setvar",
         "getvar",
+        "nextval",
+        "lastval",
+        "setval",
         "any_value",
         "embed_text",
+        "get_lock",
+        "release_lock",
+        "release_all_locks",
+        "is_free_lock",
+        "is_used_lock",
     ])
 });
 

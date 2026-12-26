@@ -402,7 +402,13 @@ impl Builder {
             | ActionType::DropMaskingPolicy
             | ActionType::None => {}
         }
-        if needRefreshMaskingPoliciesForTableDiff(diff.action_type) {
+        if needRefreshMaskingPoliciesForTableDiff(diff.action_type)
+            || diff
+                .sub_action_types
+                .iter()
+                .copied()
+                .any(needRefreshMaskingPoliciesForTableDiff)
+        {
             self.masking_cache.clear();
             self.masking_loaded = false;
         }
@@ -817,6 +823,7 @@ impl Builder {
         if let Some(loader) = self.masking_loader {
             schema = schema.with_masking_loader(loader, schema_ts);
         }
+        schema.UpdateMaskingPolicySnapshotTS(schema_ts);
         schema.restore_masking_policies(self.masking_cache, self.masking_loaded);
         schema.set_bundles(bundles);
         schema.set_temporary_table_ids(self.temporary_table_ids.clone());
@@ -913,6 +920,11 @@ pub fn needRefreshMaskingPoliciesForTableDiff(action: ActionType) -> bool {
             | ActionType::RenameTables
             | ActionType::TruncateTable
             | ActionType::DropSchema
+            | ActionType::RecoverTable
+            | ActionType::ExchangeTablePartition
+            | ActionType::AlterTablePartitioning
+            | ActionType::RemovePartitioning
+            | ActionType::TableUpdate(6 | 12) // DROP COLUMN / MODIFY COLUMN
     )
 }
 

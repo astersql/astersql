@@ -78,6 +78,8 @@ fn new_std_preserves_wide_error_code() {
 #[test]
 /// 抽检 DDL 自定义模板错误的 Code 与消息文案。
 fn ddl_errors_preserve_go_custom_templates_and_codes() {
+    assert_eq!(ErrMaskingPolicyExists.Code(), 8268);
+    assert_eq!(ErrMaskingPolicyNotExists.Code(), 8269);
     assert_eq!(ErrWaitReorgTimeout.Code(), errno::ErrLockWaitTimeout as i32);
     assert_eq!(
         ErrWaitReorgTimeout.GetMsg(),

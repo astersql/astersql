@@ -77,8 +77,9 @@ fn table(name: &str, columns: Vec<model::ColumnInfo>) -> model::TableInfo {
 }
 
 #[test]
-fn materialized_view_maintenance_tables_are_unrecoverable() {
+fn masking_policy_and_materialized_view_maintenance_tables_are_unrecoverable() {
     for table_name in [
+        "tidb_masking_policy",
         "tidb_mview_refresh_info",
         "tidb_mview_fast_refresh_source_info",
         "tidb_mlog_purge_info",

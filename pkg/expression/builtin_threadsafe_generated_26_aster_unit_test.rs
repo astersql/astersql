@@ -186,8 +186,8 @@ fn concurrent_callers_publish_a_stable_cached_result() {
 #[test]
 /// 核对 Go 生成的全部安全签名数量与去重。
 fn harness_covers_every_go_generated_safe_signature() {
-    assert_eq!(GENERATED_SIGNATURE_COUNT, 510);
-    assert_eq!(GENERATED_THREADSAFE_SIGNATURES.len(), 510);
+    assert_eq!(GENERATED_SIGNATURE_COUNT, 526);
+    assert_eq!(GENERATED_THREADSAFE_SIGNATURES.len(), 526);
     assert!(IsGeneratedThreadsafeSignature("builtinASCIISig"));
     assert!(IsGeneratedThreadsafeSignature(
         "builtinYearWeekWithoutModeSig"

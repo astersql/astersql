@@ -182,6 +182,22 @@ pub struct MockUpgradeFlags {
     pub with_mock_upgrade: bool,
 }
 
+/// 在测试关闭所有 Domain 后调用返回的清理函数。Rust 的版本和升级列表由调用方持有。
+pub fn CaptureMockBootstrapStateForTest(
+    version: i64,
+    functions: &[versionedUpgradeFunction],
+) -> impl FnOnce(&mut i64, &mut Vec<versionedUpgradeFunction>, &mut MockUpgradeFlags) + use<> {
+    let saved = functions.to_vec();
+    let enabled = WithMockUpgrade.load(Ordering::SeqCst);
+    let kind = MockUpgradeToVerLatestKind.load(Ordering::SeqCst);
+    move |current, upgrades, flags| {
+        *current = version;
+        *upgrades = saved;
+        RegisterMockUpgradeFlag(flags, enabled);
+        MockUpgradeToVerLatestKind.store(kind, Ordering::SeqCst);
+    }
+}
+
 /// 同步写入标志结构与全局 `WithMockUpgrade` 原子变量。
 pub fn RegisterMockUpgradeFlag(flags: &mut MockUpgradeFlags, enabled: bool) {
     flags.with_mock_upgrade = enabled;

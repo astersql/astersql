@@ -1522,6 +1522,8 @@ pub struct MaskingPolicyArgs {
     pub ReplaceOnExist: bool,
     #[serde(rename = "policy_name", skip_serializing_if = "is_default")]
     pub PolicyName: ast::CIStr,
+    #[serde(rename = "alter_action", skip_serializing_if = "is_default")]
+    pub AlterAction: MaskingPolicyAlterAction,
     #[serde(rename = "policy_id")]
     pub PolicyID: i64,
 }
@@ -1529,7 +1531,7 @@ impl JobArgs for MaskingPolicyArgs {
     fn getArgsV1(&self, job: &Job) -> Vec<DynArg> {
         match job.tp {
             ActionCreateMaskingPolicy => vec![arg(&self.Policy), arg(&self.ReplaceOnExist)],
-            ActionAlterMaskingPolicy => vec![arg(&self.Policy)],
+            ActionAlterMaskingPolicy => vec![arg(&self.Policy), arg(&self.AlterAction)],
             _ => vec![arg(&self.PolicyName)],
         }
     }
@@ -1539,7 +1541,7 @@ impl JobArgs for MaskingPolicyArgs {
             ActionCreateMaskingPolicy => {
                 job.decodeArgs((&mut self.Policy, &mut self.ReplaceOnExist))
             }
-            ActionAlterMaskingPolicy => job.decodeArgs(&mut self.Policy),
+            ActionAlterMaskingPolicy => job.decodeArgs((&mut self.Policy, &mut self.AlterAction)),
             _ => job.decodeArgs(&mut self.PolicyName),
         }
         .map_err(errors::Trace)

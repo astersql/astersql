@@ -1183,6 +1183,7 @@ pub const ErrGlobalIndexNotExplicitlySet: u16 = 8264;
 pub const ErrWarnGlobalIndexNeedManuallyAnalyze: u16 = 8265;
 pub const ErrInvalidAffinityOption: u16 = 8266;
 pub const ErrForbiddenDDL: u16 = 8267;
+pub const ErrAccessDeniedToMaskedColumn: u16 = 8278;
 pub const ErrMaskingPolicyExists: u16 = 8268;
 pub const ErrMaskingPolicyNotExists: u16 = 8269;
 pub const ErrMaskingPolicyExprInvalidColumn: u16 = 8275;

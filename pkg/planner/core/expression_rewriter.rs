@@ -362,7 +362,8 @@ pub fn buildSimpleExpr<'a>(
         allowBuildCastArray: options.AllowCastArray,
         asScalar: true,
         preprocess: None,
-        disableFoldCounter: isize::from(options.DeferConstantFolding),
+        disableFoldCounter: isize::from(options.DeferConstantFolding || options.DisableFold),
+        deferredFunctions: options.DeferredFunctions,
         tryFoldCounter: 0,
         nextParamOrder: 0,
         astNodeStack: Vec::new(),
@@ -756,6 +757,7 @@ pub struct expressionRewriter<'a> {
     // leaving the scope(enable again), the counter will -1.
     // NOTE: This value can be changed during expression rewritten.
     disableFoldCounter: isize,
+    deferredFunctions: std::collections::HashSet<String>,
     tryFoldCounter: isize,
 
     // Go ParamMarker 的 Offset 是 SQL token 偏移；求值按从左到右的 Order 索引参数。
@@ -793,6 +795,7 @@ impl<'a> expressionRewriter<'a> {
             sourceTable: None,
             preprocess: None,
             disableFoldCounter: 0,
+            deferredFunctions: Default::default(),
             tryFoldCounter: 0,
             nextParamOrder: 0,
             astNodeStack: Vec::new(),
@@ -5016,7 +5019,8 @@ pub fn funcCallToExpression(rewriter: &mut expressionRewriter<'_>, node: &ast::E
         return;
     }
     ctxStackPop(rewriter, Args.len());
-    let result = if useCache(rewriter) && expression::IsDeferredFunctions(rewriter.sctx, &FnName.L)
+    let result = if rewriter.deferredFunctions.contains(&FnName.L)
+        || (useCache(rewriter) && expression::IsDeferredFunctions(rewriter.sctx, &FnName.L))
     {
         // When the expression is unix_timestamp and the number of argument is not zero,
         // we deal with it as normal expression.

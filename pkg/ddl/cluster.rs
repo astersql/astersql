@@ -397,3 +397,38 @@ pub fn check_flashback_materialized_views(
     }
     Ok(())
 }
+
+/// A policy diff carries a policy ID in schema_id. Resolve its table against
+/// the flashback snapshot instead of comparing unrelated ID sequences.
+pub fn check_system_schema_diff(
+    diff: &astersql_meta_model::group_3::SchemaDiff,
+    system_schema_ids: &[i64],
+    mut has_table: impl FnMut(i64, i64) -> Result<bool, String>,
+    timestamp: &str,
+) -> Result<(), String> {
+    use astersql_meta_model::group_3::*;
+    let policy = matches!(
+        diff.tp,
+        ACTION_CREATE_MASKING_POLICY | ACTION_ALTER_MASKING_POLICY | ACTION_DROP_MASKING_POLICY
+    );
+    for &db in system_schema_ids {
+        let modified = if policy {
+            has_table(db, diff.table_id)?
+        } else {
+            diff.schema_id == db
+                || diff.tp == ACTION_RENAME_TABLES
+                    && diff.affected_options.iter().any(|opt| opt.schema_id == db)
+        };
+        if modified {
+            return Err(format!(
+                "Detected modified system table during [{timestamp}, now), can't do flashback"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Policy rows and the user tables whose IDs they bind must rewind together.
+pub fn exclude_system_table_from_flashback(name: &str) -> bool {
+    !name.starts_with("stats_") && !matches!(name, "gc_delete_range" | "tidb_masking_policy")
+}

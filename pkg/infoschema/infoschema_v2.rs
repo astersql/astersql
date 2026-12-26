@@ -25,8 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::infoschema::{
-    CiString, DBInfo, InfoSchema, InfoSchemaError, MaskingPolicyInfo, MaskingPolicyLoader,
-    PartitionDefinition, PlacementBundle, PolicyInfo, ReferredFKInfo, Table, TableInfo, TableItem,
+    CiString, DBInfo, InfoSchema, InfoSchemaError, MaskingCache, MaskingPolicyInfo,
+    MaskingPolicyLoader, PartitionDefinition, PlacementBundle, PolicyInfo, ReferredFKInfo, Table,
+    TableInfo, TableItem,
 };
 use crate::sieve::{Sieve, newSieve};
 use astersql_infoschema_context as context_dependency;
@@ -602,9 +603,7 @@ pub struct infoschemaV2 {
     start_ts: u64,
     bundles: HashMap<i64, Arc<PlacementBundle>>,
     policies: HashMap<i64, Arc<PolicyInfo>>,
-    masking_cache: HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>>,
-    masking_loaded: bool,
-    masking_loader: Option<Arc<dyn MaskingPolicyLoader>>,
+    policy_cache: Arc<MaskingCache>,
 }
 
 impl infoschemaV2 {
@@ -616,9 +615,7 @@ impl infoschemaV2 {
             start_ts,
             bundles: HashMap::new(),
             policies: HashMap::new(),
-            masking_cache: HashMap::new(),
-            masking_loaded: false,
-            masking_loader: None,
+            policy_cache: Arc::new(MaskingCache::new(HashMap::new(), false, None, start_ts)),
         }
     }
     pub fn with_bundles_and_policies(
@@ -636,20 +633,14 @@ impl infoschemaV2 {
         loaded: bool,
         loader: Option<Arc<dyn MaskingPolicyLoader>>,
     ) -> Self {
-        self.masking_cache = cache;
-        self.masking_loaded = loaded;
-        self.masking_loader = loader;
+        self.policy_cache = Arc::new(MaskingCache::new(cache, loaded, loader, self.start_ts));
         self
     }
-    /// 克隆快照并更新读时间戳。
     pub fn CloneAndUpdateTS(&self, start_ts: u64) -> Self {
-        Self::new(self.Data.clone(), self.schema_meta_version, start_ts)
-            .with_bundles_and_policies(self.bundles.clone(), self.policies.clone())
-            .with_masking_cache(
-                self.masking_cache.clone(),
-                self.masking_loaded,
-                self.masking_loader.clone(),
-            )
+        let mut copy = Self::new(self.Data.clone(), self.schema_meta_version, start_ts)
+            .with_bundles_and_policies(self.bundles.clone(), self.policies.clone());
+        copy.policy_cache = self.policy_cache.clone();
+        copy
     }
     /// 表是否已在 SIEVE 缓存中。
     pub fn TableIsCached(&self, id: i64) -> bool {
@@ -1001,11 +992,8 @@ impl InfoSchema for infoschemaV2 {
     fn AllPlacementBundles(&self) -> Vec<Arc<PlacementBundle>> {
         self.bundles.values().cloned().collect()
     }
-    fn MaskingCacheSnapshot(&self) -> (HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>>, bool) {
-        (self.masking_cache.clone(), self.masking_loaded)
-    }
-    fn MaskingLoader(&self) -> Option<Arc<dyn MaskingPolicyLoader>> {
-        self.masking_loader.clone()
+    fn masking_cache(&self) -> Option<&MaskingCache> {
+        Some(&self.policy_cache)
     }
     fn ListTablesWithSpecialAttribute(
         &self,

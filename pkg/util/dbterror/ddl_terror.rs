@@ -896,6 +896,10 @@ pub static ErrOptOnTemporaryTable: LazyLock<Box<terror::Error>> =
 // ErrOptOnCacheTable returns when exec unsupported opt at cache mode
 pub static ErrOptOnCacheTable: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| ClassDDL.NewStd(mysql::ErrOptOnCacheTable));
+pub static ErrMaskingPolicyExists: LazyLock<Box<terror::Error>> =
+    LazyLock::new(|| ClassDDL.NewStd(mysql::ErrMaskingPolicyExists));
+pub static ErrMaskingPolicyNotExists: LazyLock<Box<terror::Error>> =
+    LazyLock::new(|| ClassDDL.NewStd(mysql::ErrMaskingPolicyNotExists));
 // ErrUnsupportedOnCommitPreserve returns when exec unsupported opt on commit preserve
 pub static ErrUnsupportedOnCommitPreserve: LazyLock<Box<terror::Error>> = LazyLock::new(|| {
     ClassDDL.NewStdErr(
@@ -1219,7 +1223,7 @@ pub static ErrForbiddenDDL: LazyLock<Box<terror::Error>> =
 
 // Go 会在包初始化阶段按 var 块顺序构造全部错误。集中保留同一顺序，供 crate
 // 初始化入口在 `terror::RegisterFinish` 前一次性 force，避免冻结后首次访问才注册。
-pub(crate) static DDL_ERRORS: [&LazyLock<Box<terror::Error>>; 232] = [
+pub(crate) static DDL_ERRORS: [&LazyLock<Box<terror::Error>>; 234] = [
     &ErrAccessSystemDBRejected,
     &ErrInvalidWorker,
     &ErrNotOwner,
@@ -1389,6 +1393,8 @@ pub(crate) static DDL_ERRORS: [&LazyLock<Box<terror::Error>>; 232] = [
     &ErrPartitionNoTemporary,
     &ErrOptOnTemporaryTable,
     &ErrOptOnCacheTable,
+    &ErrMaskingPolicyExists,
+    &ErrMaskingPolicyNotExists,
     &ErrUnsupportedOnCommitPreserve,
     &ErrUnsupportedClusteredSecondaryKey,
     &ErrUnsupportedLocalTempTableDDL,

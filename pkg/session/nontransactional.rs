@@ -428,6 +428,12 @@ pub trait NonTransactionalRuntime {
     fn attach_memory_tracker(&mut self, quota: i64) -> Result<()>;
     fn consume_memory(&mut self, bytes: i64) -> Result<()>;
     fn detach_memory_tracker(&mut self) -> Result<()>;
+    /// None leaves a SELECT denial to the boundary query, without revealing a policy.
+    fn can_read_unmasked_shard(
+        &self,
+        table: &TableInfo,
+        column: &ColumnInfo,
+    ) -> Result<Option<bool>>;
     fn scan_shard_values(&mut self, sql: &str) -> Result<Vec<Datum>>;
     fn compare_shard_values(
         &mut self,
@@ -502,6 +508,14 @@ pub fn HandleNonTransactionalDML(
             &table_sources,
         )?;
 
+        if let Some(column) = shard_column_info.as_ref()
+            && runtime.can_read_unmasked_shard(&table_name, column)? == Some(false)
+        {
+            return Err(NonTransactionalError::new(format!(
+                "Non-transactional DML, shard column {} is masked for the current user by a masking policy. Please specify another shard column",
+                column.name.to_lowercase()
+            )));
+        }
         // 仅返回扫描分片值的 SELECT。
         if stmt.dry_run == DRY_RUN_QUERY {
             return buildDryRunResults(

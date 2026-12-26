@@ -3796,3 +3796,160 @@ fn pg13_041_persistent_drop_removes_owned_sequence_but_keeps_unowned() {
     );
     assert!(f.reader().get_table(f.db, unowned.ID).unwrap().is_some());
 }
+
+#[test]
+fn masking_policy_durable_sql_alter_preserves_other_attributes() {
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = f.pool.acquire().unwrap();
+    session.query("CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS MASK_FULL(payload) ENABLE").unwrap();
+    session.query("ALTER TABLE test.normal_ddl_target MODIFY MASKING POLICY p SET RESTRICT ON (ctas,insert_into_select)").unwrap();
+    session
+        .query("ALTER TABLE test.normal_ddl_target DISABLE MASKING POLICY p")
+        .unwrap();
+    let show = "SHOW MASKING POLICIES FOR test.normal_ddl_target WHERE column_name = 'payload'";
+    let rows = session.query(show).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0],
+        [
+            "p",
+            "payload",
+            "MASK_FULL(`payload`)",
+            "DISABLED",
+            "MASK_FULL",
+            "INSERT_INTO_SELECT,CTAS"
+        ]
+    );
+    session
+        .query("ALTER TABLE test.normal_ddl_target DROP MASKING POLICY p")
+        .unwrap();
+    assert!(session.query(show).unwrap().is_empty());
+}
+
+#[test]
+fn masking_policy_select_underlying_order_distinct_and_restrict() {
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    session
+        .execute("INSERT INTO test.normal_ddl_target VALUES (1,'王五'),(2,'ab'),(3,'ab')")
+        .unwrap();
+    session.execute("CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS MASK_FULL(payload) RESTRICT ON (insert_into_select,update_select) ENABLE").unwrap();
+    let mut rows = session
+        .execute("SELECT DISTINCT payload FROM test.normal_ddl_target ORDER BY payload")
+        .unwrap()
+        .remove(0);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["XX"]);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["XX"]);
+    assert_eq!(rows.Next().unwrap(), None);
+    let mut rows = session
+        .execute(
+            "SELECT payload FROM test.normal_ddl_target WHERE payload='ab' ORDER BY id LIMIT 1",
+        )
+        .unwrap()
+        .remove(0);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["XX"]);
+    session
+        .execute("UPDATE test.normal_ddl_target SET payload=payload WHERE id=1")
+        .unwrap();
+    for sql in [
+        "UPDATE test.normal_ddl_target SET payload=concat(payload,'!')",
+        "INSERT INTO test.normal_ddl_target SELECT id+10,payload FROM test.normal_ddl_target",
+    ] {
+        assert!(
+            session
+                .execute(sql)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("[planner:8278]")
+        );
+    }
+    session
+        .execute("ALTER TABLE test.normal_ddl_target DISABLE MASKING POLICY p")
+        .unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT payload FROM test.normal_ddl_target WHERE id=2")
+            .unwrap()[0]
+            .Next()
+            .unwrap()
+            .unwrap(),
+        ["ab"]
+    );
+}
+
+#[test]
+fn masking_diagnostic_keeps_identifiers_and_retry_mark_only() {
+    use super::masking_policy::masked_diagnostic;
+    use astersql_errno::errcode::*;
+    assert_eq!(
+        masked_diagnostic(ErrBadField, "Unknown column 'c'"),
+        "Unknown column 'c'"
+    );
+    let message = masked_diagnostic(
+        ErrTruncatedWrongValue,
+        "Truncated incorrect DOUBLE value: 'secret' [try again later]",
+    );
+    assert!(!message.contains("secret"));
+    assert!(message.ends_with("[try again later]"));
+    assert!(!masked_diagnostic(ErrUnknown, "secret").contains("secret"));
+}
+
+#[test]
+fn masking_computed_projection_and_session_branch_rebind() {
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    session
+        .execute("INSERT INTO test.normal_ddl_target VALUES (1,'abc')")
+        .unwrap();
+    session.execute("CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS CASE WHEN CURRENT_ROLE()='NONE' THEN MASK_PARTIAL(payload,1,0,'*') ELSE payload END ENABLE").unwrap();
+    let mut result=session.execute("SELECT concat(a.payload,'!') FROM test.normal_ddl_target a JOIN test.normal_ddl_target b ON a.id=b.id WHERE b.payload='abc'").unwrap().remove(0);
+    assert_eq!(result.Next().unwrap().unwrap(), ["a**!"]);
+    session
+        .active_roles
+        .borrow_mut()
+        .push(astersql_privilege_privileges::RoleIdentity::new("r", "%"));
+    assert_eq!(
+        session
+            .execute("SELECT payload FROM test.normal_ddl_target")
+            .unwrap()[0]
+            .Next()
+            .unwrap()
+            .unwrap(),
+        ["abc"]
+    );
+    session.active_roles.borrow_mut().clear();
+    assert_eq!(
+        session
+            .execute("SELECT payload FROM test.normal_ddl_target")
+            .unwrap()[0]
+            .Next()
+            .unwrap()
+            .unwrap(),
+        ["a**"]
+    );
+}
+
+#[test]
+fn masking_union_requires_the_same_direct_policy_column() {
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    session
+        .execute("INSERT INTO test.normal_ddl_target VALUES (1,'abc')")
+        .unwrap();
+    session.execute("CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS MASK_FULL(payload) ENABLE").unwrap();
+    let mut rows = session.execute("SELECT payload AS a FROM test.normal_ddl_target UNION ALL SELECT payload AS b FROM test.normal_ddl_target").unwrap().remove(0);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["XXX"]);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["XXX"]);
+    assert_eq!(rows.Next().unwrap(), None);
+    for other in ["id AS payload", "concat(payload,'!')", "'public'"] {
+        let sql = format!(
+            "SELECT payload FROM test.normal_ddl_target UNION ALL SELECT {other} FROM test.normal_ddl_target"
+        );
+        assert!(session.execute(&sql).is_err(), "{sql}");
+    }
+}

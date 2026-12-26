@@ -368,6 +368,13 @@ impl MaskingPolicyStore {
             self.schema_version += 1;
             return Ok(existing.id);
         }
+        if self
+            .policies
+            .values()
+            .any(|p| p.table_id == policy.table_id && p.column_id == policy.column_id)
+        {
+            return Err(MaskingPolicyError::PolicyExists);
+        }
         self.next_id += 1;
         policy.id = self.next_id;
         policy.state = SchemaState::Public;
@@ -382,14 +389,29 @@ impl MaskingPolicyStore {
         policy_id: i64,
         changes: &MaskingPolicyInfo,
     ) -> Result<(), MaskingPolicyError> {
+        self.alter_action(policy_id, changes, 0)
+    }
+
+    pub fn alter_action(
+        &mut self,
+        policy_id: i64,
+        changes: &MaskingPolicyInfo,
+        action: u8,
+    ) -> Result<(), MaskingPolicyError> {
         let existing = self
             .policies
             .get_mut(&policy_id)
             .ok_or_else(|| MaskingPolicyError::PolicyNotFound(changes.name.clone()))?;
-        existing.expression.clone_from(&changes.expression);
-        existing.status = changes.status;
-        existing.masking_type = changes.masking_type;
-        existing.restrict_ops = changes.restrict_ops;
+        if !matches!(action, 61 | 62 | 65) {
+            existing.expression.clone_from(&changes.expression);
+            existing.masking_type = changes.masking_type;
+        }
+        if !matches!(action, 64 | 65) {
+            existing.status = changes.status;
+        }
+        if !matches!(action, 61 | 62 | 64) {
+            existing.restrict_ops = changes.restrict_ops;
+        }
         existing.updated_at = changes.updated_at;
         self.schema_version += 1;
         Ok(())

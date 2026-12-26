@@ -158,7 +158,7 @@ fn TestIllegalFunctions4GeneratedColumns() {
         json_remove json_replace json_schema_valid json_search json_set json_storage_free
         json_storage_size json_type json_unquote json_valid last_day lastval lcase le least left
         leftshift length like ln locate log log10 log2 lower lpad lt ltrim make_set makedate
-        maketime match_against md5 microsecond mid minus minute mod month monthname mul ne nextval
+        maketime mask_date mask_full mask_null mask_partial match_against md5 microsecond mid minus minute mod month monthname mul ne nextval
         not nulleq oct octet_length or ord password period_add period_diff pi plus position pow
         power quarter quote radians regexp regexp_instr regexp_like regexp_replace regexp_substr
         repeat replace reverse right rightshift round rpad rtrim sec_to_time second setval sha sha1
@@ -184,4 +184,23 @@ fn TestIllegalFunctions4GeneratedColumns() {
         .filter(|name| known_good.contains(name))
         .collect();
     assert_eq!(legal, expected);
+}
+
+#[test]
+fn masking_sensitive_side_effects_are_not_folded_or_cached() {
+    for name in [
+        "get_lock",
+        "release_lock",
+        "release_all_locks",
+        "is_free_lock",
+        "is_used_lock",
+        "nextval",
+        "lastval",
+        "setval",
+    ] {
+        assert!(has_mutable_effect(name));
+        assert!(is_unfoldable(name));
+    }
+    assert!(is_uncacheable("get_lock"));
+    assert!(is_uncacheable("setvar"));
 }

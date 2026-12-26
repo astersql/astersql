@@ -41,6 +41,8 @@ fn test_process_info_shallow_cp() {
     let stmt_ctx: Arc<StatementContext> = Arc::from(NewStmtCtx());
     let info = ProcessInfo {
         ID: 233,
+        RedactPlanValues: true,
+        PlanExplainRows: vec![vec!["?".into()]],
         User: "PingCAP".to_owned(),
         Host: "127.0.0.1".to_owned(),
         DB: "Database".to_owned(),
@@ -58,6 +60,8 @@ fn test_process_info_shallow_cp() {
     let cp = info.Clone();
     assert!(!std::ptr::addr_eq(&cp, &info));
     assert_eq!(cp.ID, info.ID);
+    assert!(cp.RedactPlanValues);
+    assert_eq!(cp.PlanExplainRows, info.PlanExplainRows);
     assert_eq!(cp.User, info.User);
     assert_eq!(cp.Host, info.Host);
     assert_eq!(cp.DB, info.DB);

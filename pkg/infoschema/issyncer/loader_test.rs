@@ -872,3 +872,14 @@ fn layout_probe_retries_errors_and_caches_success() {
     assert!(loader.isLegacyNextGen());
     assert!(loader.LoadWithTS(3, false).unwrap().1);
 }
+
+#[test]
+fn historical_masking_snapshot_is_not_published() {
+    let store = InMemoryStore::new();
+    let loader = newLoader(Some(store.clone()), None, None, None);
+    let version = store.currentVersion() as u64;
+    let schema = loader.LoadHistoricalWithTS(version).unwrap();
+    assert_eq!(schema.MaskingPolicySnapshotTS(), version);
+    assert!(loader.latest().is_none());
+    assert!(!loader.LoadWithTS(version, false).unwrap().1);
+}

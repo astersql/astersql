@@ -477,3 +477,26 @@ fn flashback_schema_version_error_retries_before_advancing() {
     assert_eq!(job.state, FlashbackState::Done);
     assert!(job.last_schema_diff.unwrap().regenerate_schema_map);
 }
+
+#[test]
+fn flashback_checks_policy_table_and_all_rename_destinations() {
+    use crate::cluster::{check_system_schema_diff, exclude_system_table_from_flashback};
+    use astersql_meta_model::group_3::*;
+    let mut diff = SchemaDiff {
+        tp: ACTION_DROP_MASKING_POLICY,
+        schema_id: 1,
+        table_id: 17,
+        ..Default::default()
+    };
+    check_system_schema_diff(&diff, &[1], |_, _| Ok(false), "ts").unwrap();
+    assert!(check_system_schema_diff(&diff, &[1], |db, t| Ok((db, t) == (1, 17)), "ts").is_err());
+    diff.tp = ACTION_RENAME_TABLES;
+    diff.schema_id = 2;
+    diff.affected_options.push(AffectedOption {
+        schema_id: 1,
+        ..Default::default()
+    });
+    assert!(check_system_schema_diff(&diff, &[1], |_, _| unreachable!(), "ts").is_err());
+    assert!(!exclude_system_table_from_flashback("tidb_masking_policy"));
+    assert!(exclude_system_table_from_flashback("user"));
+}

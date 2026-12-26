@@ -2636,6 +2636,24 @@ impl ConcreteSession {
 
     /// 执行 ALTER TABLE（含统计相关变更）。
     pub(super) fn execute_alter_table(&self, statement: &ast::AlterTableStmt) -> SessionResult<()> {
+        if let [spec] = statement.Specs.as_slice() {
+            use ast::AlterTableType::*;
+            if matches!(
+                spec.Tp,
+                AddMaskingPolicy
+                    | DropMaskingPolicy
+                    | EnableMaskingPolicy
+                    | DisableMaskingPolicy
+                    | ModifyMaskingPolicyExpression
+                    | ModifyMaskingPolicyRestrictOn
+            ) {
+                return self.alter_masking_policy(
+                    &statement.Table,
+                    spec,
+                    ast::Node::Text(statement),
+                );
+            }
+        }
         // These operations mutate two tables. Match buildDDL's ordered visits
         // before submitting a job or changing either table's data.
         if let Some(user) = self.login_user.as_deref() {

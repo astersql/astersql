@@ -353,17 +353,29 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
             t.Columns.pop();
             finished = true;
         }
-        version = meta.gen_schema_version()?;
-        meta.set_table_schema_diff(job, version)?;
-        meta.update_table(job.schema_id, &mut t)?;
         next_state = Some(next);
         table = Some(t);
         Ok(Vec::new())
     })?;
+    if finished && !rollingback {
+        crate::persistent_masking_actions::drop_policies_on_column(
+            context,
+            job.table_id,
+            dropped_id,
+        )?;
+    }
+    if let Some(t) = table.as_mut() {
+        context.with_transaction(&mut |txn| {
+            let mut meta = TransactionMutator::new(txn);
+            version = meta.gen_schema_version()?;
+            meta.set_table_schema_diff(job, version)?;
+            meta.update_table(job.schema_id, t)?;
+            Ok(Vec::new())
+        })?;
+    }
     if finished {
         let t = table.unwrap();
         if !rollingback {
-            crate::persistent_masking_actions::drop_policies_on_column(context, t.ID, dropped_id)?;
             args.PartitionIDs = t
                 .GetPartitionInfo()
                 .map(|p| p.Definitions.iter().map(|d| d.ID).collect())

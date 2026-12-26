@@ -490,7 +490,7 @@ impl Mutator {
         let value = self.require_hash_value(
             MASKING_POLICIES,
             &self.masking_policy_key(id),
-            "masking policy doesn't exist",
+            &format!("[meta:8269]masking policy id : {id} doesn't exist"),
         )?;
         json::unmarshal(detach_magic_byte(&value)?)
     }
@@ -1124,12 +1124,20 @@ impl Mutator {
     fn check_policy_not_exists(&self, key: &[u8]) -> Result<(), errors::Error> {
         self.require_hash_absent(POLICIES, key, "policy already exists")
     }
-    fn check_masking_policy_exists(&self, key: &[u8]) -> Result<(), errors::Error> {
-        self.require_hash_value(MASKING_POLICIES, key, "masking policy doesn't exist")
-            .map(|_| ())
+    fn check_masking_policy_exists(&self, id: i64, key: &[u8]) -> Result<(), errors::Error> {
+        self.require_hash_value(
+            MASKING_POLICIES,
+            key,
+            &format!("[meta:8269]masking policy id : {id} doesn't exist"),
+        )
+        .map(|_| ())
     }
-    fn check_masking_policy_not_exists(&self, key: &[u8]) -> Result<(), errors::Error> {
-        self.require_hash_absent(MASKING_POLICIES, key, "masking policy already exists")
+    fn check_masking_policy_not_exists(&self, id: i64, key: &[u8]) -> Result<(), errors::Error> {
+        self.require_hash_absent(
+            MASKING_POLICIES,
+            key,
+            &format!("[meta:8268]masking policy id : {id} already exists"),
+        )
     }
     fn check_resource_group_exists(&self, key: &[u8]) -> Result<(), errors::Error> {
         self.require_hash_value(RESOURCE_GROUPS, key, "group doesn't exist")
@@ -1177,7 +1185,7 @@ impl Mutator {
             return Err(errors::new("masking policy.ID is invalid"));
         }
         let key = self.masking_policy_key(policy.id);
-        self.check_masking_policy_not_exists(&key)?;
+        self.check_masking_policy_not_exists(policy.id, &key)?;
         self.txn.hset(
             MASKING_POLICIES,
             &key,
@@ -1189,7 +1197,7 @@ impl Mutator {
         policy: &model::MaskingPolicyInfo,
     ) -> Result<(), errors::Error> {
         let key = self.masking_policy_key(policy.id);
-        self.check_masking_policy_exists(&key)?;
+        self.check_masking_policy_exists(policy.id, &key)?;
         self.txn.hset(
             MASKING_POLICIES,
             &key,

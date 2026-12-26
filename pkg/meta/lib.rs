@@ -12,6 +12,8 @@ extern crate self as astersql_meta;
 mod harness;
 /// 对外再导出 harness 中的桩类型与常量。
 pub use harness::*;
+#[path = "masking/codec.rs"]
+pub mod masking;
 /// 元数据键布局、Mutator 事务读写与序列化（对应 Go `meta.go`）。
 mod meta;
 /// 单表 AutoID / Sequence 字段访问器组合（对应 Go `meta_autoid.go`）。

@@ -203,13 +203,10 @@ data_type!(
     Name: ast::CIStr,
     State: SchemaState
 });
-data_type!(
-    /// 数据脱敏（Masking）策略元信息。
-    MaskingPolicyInfo {
-    ID: i64,
-    Name: ast::CIStr,
-    State: SchemaState
-});
+pub use group_3::{
+    MaskingPolicyAlterAction, MaskingPolicyAlterDisable, MaskingPolicyAlterEnable,
+    MaskingPolicyAlterExpression, MaskingPolicyAlterRestrictOn, MaskingPolicyInfo,
+};
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TableAffinityInfo {
     #[serde(rename = "level", alias = "Affinity", alias = "affinity")]

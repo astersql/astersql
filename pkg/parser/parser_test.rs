@@ -7508,3 +7508,49 @@ fn geometry_column_metadata() {
         assert!(parser_mysql::r#type::HasBinaryFlag(tp.GetFlag()));
     }
 }
+
+#[test]
+fn masking_policy_dynamic_privileges_in_grant_and_revoke() {
+    let mut parser = crate::New();
+    let stmt = parser.ParseOneStmt("grant create masking policy, alter masking policy, drop masking policy on *.* to 'u'@'%'", "", "").unwrap();
+    let grant = stmt
+        .as_any()
+        .downcast_ref::<parser_ast::GrantStmt>()
+        .unwrap();
+    assert_eq!(
+        grant
+            .Privs
+            .iter()
+            .map(|p| p.Name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "CREATE MASKING POLICY",
+            "ALTER MASKING POLICY",
+            "DROP MASKING POLICY"
+        ]
+    );
+    for action in ["create", "alter", "drop"] {
+        let stmt = parser
+            .ParseOneStmt(
+                &format!("revoke {action} masking policy on *.* from 'u'@'%'"),
+                "",
+                "",
+            )
+            .unwrap();
+        let revoke = stmt
+            .as_any()
+            .downcast_ref::<parser_ast::RevokeStmt>()
+            .unwrap();
+        assert_eq!(
+            revoke.Privs[0].Name,
+            format!("{} MASKING POLICY", action.to_uppercase())
+        );
+    }
+    assert!(
+        parser
+            .ParseOneStmt("create masking policy p on t(c) as mask_full(c)", "", "")
+            .unwrap()
+            .as_any()
+            .is::<parser_ast::CreateMaskingPolicyStmt>()
+    );
+}

@@ -51,6 +51,9 @@ pub fn set_sandbox_mode(enabled: bool) {
 /// 内置动态权限名列表（备份恢复、SEM 受限权限、资源组管理等）。
 fn initial_dynamic_privileges() -> Vec<String> {
     [
+        "CREATE MASKING POLICY",
+        "ALTER MASKING POLICY",
+        "DROP MASKING POLICY",
         "BACKUP_ADMIN",
         "RESTORE_ADMIN",
         "SYSTEM_USER",

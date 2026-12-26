@@ -171,31 +171,31 @@ impl InfoCache {
     }
 
     /// 无锁按快照时间戳查找：要求相邻版本连续或中间均为空版本。
-    fn get_schema_by_timestamp_no_lock(state: &CacheState, ts: u64) -> Option<SchemaRef> {
+    fn get_schema_by_timestamp_no_lock(state: &CacheState, ts: u64) -> (Option<SchemaRef>, bool) {
         for (index, entry) in state.cache.iter().enumerate() {
             // 时间戳未填或快照早于该条目，跳过。
             if entry.timestamp == 0 || ts < entry.timestamp as u64 {
                 continue;
             }
             if index == 0 {
-                return Some(entry.infoschema.clone());
+                return (Some(entry.infoschema.clone()), false);
             }
             if state.cache[index - 1].timestamp as u64 > ts {
                 let newer = state.cache[index - 1].infoschema.SchemaMetaVersion();
                 let current = entry.infoschema.SchemaMetaVersion();
                 if newer == current + 1 {
-                    return Some(entry.infoschema.clone());
+                    return (Some(entry.infoschema.clone()), true);
                 }
                 if newer > current
                     && (current + 1..newer)
                         .all(|version| state.empty_schema_versions.contains(&version))
                 {
-                    return Some(entry.infoschema.clone());
+                    return (Some(entry.infoschema.clone()), true);
                 }
             }
             break;
         }
-        None
+        (None, false)
     }
 
     pub fn GetByVersion(&self, version: i64) -> Option<SchemaRef> {
@@ -214,6 +214,11 @@ impl InfoCache {
     }
 
     pub fn GetBySnapshotTS(&self, snapshot_ts: u64) -> Option<SchemaRef> {
+        self.GetBySnapshotTSWithValidity(snapshot_ts).0
+    }
+
+    /// Only a newer cached schema can bound the validity of the selected snapshot.
+    pub fn GetBySnapshotTSWithValidity(&self, snapshot_ts: u64) -> (Option<SchemaRef>, bool) {
         Self::get_schema_by_timestamp_no_lock(
             &self.state.read().expect("infoschema cache lock poisoned"),
             snapshot_ts,
@@ -223,6 +228,7 @@ impl InfoCache {
     /// 按版本插入或更新条目；满容量时淘汰最旧；可能触发 GC 检查窗口更新。
     pub fn Insert(&self, schema: SchemaRef, schema_ts: u64) -> bool {
         let version = schema.SchemaMetaVersion();
+        schema.UpdateMaskingPolicySnapshotTS(schema_ts);
         let mut state = self.state.write().expect("infoschema cache lock poisoned");
         match state.last_check_time {
             None => {
@@ -251,6 +257,9 @@ impl InfoCache {
             // 同代（同 v1/v2）则尽量补时间戳或替换 v2 对象。
             let same_generation = state.cache[index].infoschema.IsV2() == schema.IsV2();
             if same_generation {
+                state.cache[index]
+                    .infoschema
+                    .UpdateMaskingPolicySnapshotTS(schema.MaskingPolicySnapshotTS());
                 if schema_ts > 0 && state.cache[index].timestamp == 0 {
                     state.cache[index].timestamp = schema_ts as i64;
                 } else if schema.IsV2() {

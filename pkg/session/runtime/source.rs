@@ -2108,7 +2108,7 @@ impl ConcreteSession {
     ) -> SessionResult<InsertSelectRows> {
         self.pg_require_select_columns(select)?;
         self.validate_only_full_group_by(select)?;
-        self.execute_insert_select_query_with_outer_unchecked(select, outer)
+        self.execute_insert_select_query_with_outer_unchecked(select, outer, None)
     }
 
     /// Build a view definition without the legacy GROUP BY check. Go delays
@@ -2118,15 +2118,16 @@ impl ConcreteSession {
         node: &dyn ast::Node,
     ) -> SessionResult<InsertSelectRows> {
         if let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>() {
-            return self.execute_insert_select_query_with_outer_unchecked(select, None);
+            return self.execute_insert_select_query_with_outer_unchecked(select, None, None);
         }
         self.execute_insert_select_node(node)
     }
 
-    fn execute_insert_select_query_with_outer_unchecked(
+    pub(super) fn execute_insert_select_query_with_outer_unchecked(
         &self,
         select: &ast::SelectStmt,
         outer: Option<&HashMap<String, Option<String>>>,
+        mut masking: Option<&mut super::masking_policy::ProjectionInputs>,
     ) -> SessionResult<InsertSelectRows> {
         // Full-query execution bypasses the single-table relational planner,
         // so run the same scoped predicate collection point here. Nested
@@ -2160,16 +2161,21 @@ impl ConcreteSession {
                 None
             };
             return self.execute_with_clause(&with, required.as_ref(), outer, || {
-                self.execute_insert_select_query_body_with_outer(select, outer)
+                self.execute_insert_select_query_body_with_outer(
+                    select,
+                    outer,
+                    masking.as_deref_mut(),
+                )
             });
         }
-        self.execute_insert_select_query_body_with_outer(select, outer)
+        self.execute_insert_select_query_body_with_outer(select, outer, masking.as_deref_mut())
     }
 
     pub(super) fn execute_insert_select_query_body_with_outer(
         &self,
         select: &ast::SelectStmt,
         outer: Option<&HashMap<String, Option<String>>>,
+        mut masking: Option<&mut super::masking_policy::ProjectionInputs>,
     ) -> SessionResult<InsertSelectRows> {
         let _scope = self.source_commit_ts_scope(select);
         // Bind before observing rows, including an empty outer source. A private
@@ -2513,6 +2519,9 @@ impl ConcreteSession {
                             }
                         })?;
                     output.insert(column.clone(), value);
+                }
+                if let Some(inputs) = masking.as_deref_mut() {
+                    inputs.retain(&input, &mut output);
                 }
                 rows.push(output);
                 Ok(())
@@ -2969,6 +2978,9 @@ impl ConcreteSession {
                 if !keep {
                     continue;
                 }
+            }
+            if let Some(inputs) = masking.as_deref_mut() {
+                inputs.retain(&representative, &mut output);
             }
             if aggregate_query {
                 let mut order_row = representative;

@@ -383,6 +383,8 @@ pub(super) struct SessionState {
     pub(super) repro_hash_join_max_scan_rows_ratio: f64,
     /// Session-local `tidb_opt_fix_control` text used by relational EXPLAIN.
     pub(super) optimizer_fix_control: String,
+    pub(super) masked_transaction: Option<u64>,
+    pub(super) redact_masked_diagnostics: bool,
     pub(super) current_warnings: Vec<SessionWarning>,
     pub(super) last_warnings: Vec<SessionWarning>,
     /// Go `SessionVars.InRestrictedSQL`, set for internal system sessions.
@@ -672,6 +674,8 @@ impl Default for SessionState {
             repro_hash_join_max_scan_rows_ratio:
                 astersql_sessionctx_vardef::DefOptIndexJoinMaxScanRowsRatio,
             optimizer_fix_control: String::new(),
+            masked_transaction: None,
+            redact_masked_diagnostics: false,
             current_warnings: Vec::new(),
             last_warnings: Vec::new(),
             in_restricted_sql: false,
@@ -768,6 +772,7 @@ pub struct ConcreteSessionInner {
     pub(super) login_user: Option<String>,
     pub(super) login_host: Option<String>,
     pub(super) authenticated_host: Option<String>,
+    pub(super) policy_expressions: RefCell<super::masking_policy::ExpressionCache>,
     pub(super) active_roles: RefCell<Vec<astersql_privilege_privileges::RoleIdentity>>,
     pub(super) has_process_privilege: bool,
     pub(super) connection_id: AtomicU64,
@@ -1975,6 +1980,7 @@ impl ConcreteSession {
                 login_user: None,
                 login_host: None,
                 authenticated_host: None,
+                policy_expressions: Default::default(),
                 active_roles: RefCell::new(Vec::new()),
                 has_process_privilege: false,
                 connection_id: AtomicU64::new(0),

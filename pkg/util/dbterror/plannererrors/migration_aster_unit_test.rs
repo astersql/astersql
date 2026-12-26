@@ -118,6 +118,7 @@ fn all_planner_errors_preserve_go_codes_and_classes() {
         &*ErrAsOf,
         &*ErrOptOnTemporaryTable,
         &*ErrOptOnCacheTable,
+        &*ErrAccessDeniedToMaskedColumn,
         &*ErrDropTableOnTemporaryTable,
         &*ErrPartitionNoTemporary,
         &*ErrViewSelectTemporaryTable,
@@ -171,7 +172,7 @@ fn all_planner_errors_preserve_go_codes_and_classes() {
 
     assert_eq!(
         optimizer_errors.len() + expression_errors.len() + executor_errors.len(),
-        99
+        100
     );
     assert_eq!(
         ErrAccessDenied.MessageTemplate(),

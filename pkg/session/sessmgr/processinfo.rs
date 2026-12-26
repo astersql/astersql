@@ -138,6 +138,8 @@ pub struct ProcessInfo {
     pub RedactSQL: String,
     /// 简要二进制执行计划。
     pub BriefBinaryPlan: String,
+    pub RedactPlanValues: bool,
+    pub PlanExplainRows: Vec<Vec<String>>,
     /// 涉及的索引名列表。
     pub IndexNames: Arc<Vec<String>>,
     /// 涉及的表 ID 列表。
@@ -191,6 +193,8 @@ impl Default for ProcessInfo {
             SessionAlias: String::new(),
             RedactSQL: String::new(),
             BriefBinaryPlan: String::new(),
+            RedactPlanValues: false,
+            PlanExplainRows: Vec::new(),
             IndexNames: Arc::new(Vec::new()),
             TableIDs: Arc::new(Vec::new()),
             OOMAlarmVariablesInfo: OOMAlarmVariablesInfo::default(),
@@ -364,6 +368,8 @@ impl ProcessInfo {
             SessionAlias: self.SessionAlias.clone(),
             RedactSQL: self.RedactSQL.clone(),
             BriefBinaryPlan: self.BriefBinaryPlan.clone(),
+            RedactPlanValues: self.RedactPlanValues,
+            PlanExplainRows: self.PlanExplainRows.clone(),
             IndexNames: self.IndexNames.clone(),
             TableIDs: self.TableIDs.clone(),
             OOMAlarmVariablesInfo: self.OOMAlarmVariablesInfo.clone(),

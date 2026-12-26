@@ -174,21 +174,30 @@ pub trait SchemaAndTable {
 
 /// 与核心查表关系较弱的杂项查询：策略、资源组、脱敏、placement bundle、临时表。
 // Misc 汇总与核心 InfoSchema 查表关系较弱的策略、资源组、脱敏和临时表查询。
-pub trait Misc {
+pub trait Misc: SchemaAndTable {
     fn PolicyByName(&self, name: &ast::CIStr) -> Option<Arc<model::PolicyInfo>>;
     fn ResourceGroupByName(&self, name: &ast::CIStr) -> Option<Arc<model::ResourceGroupInfo>>;
-    fn MaskingPolicyByName(&self, name: &ast::CIStr) -> Option<Arc<model::MaskingPolicyInfo>>;
+    fn MaskingPolicyByName(
+        &self,
+        ctx: &Self::Context,
+        name: &ast::CIStr,
+    ) -> std::result::Result<Option<Arc<model::MaskingPolicyInfo>>, Self::Error>;
     fn MaskingPolicyByTableColumn(
         &self,
+        ctx: &Self::Context,
         tableID: i64,
         columnID: i64,
-    ) -> Option<Arc<model::MaskingPolicyInfo>>;
+    ) -> std::result::Result<Option<Arc<model::MaskingPolicyInfo>>, Self::Error>;
     // PlacementBundleByPhysicalTableID 按物理表 ID 返回 placement rule bundle。
     fn PlacementBundleByPhysicalTableID(&self, id: i64) -> Option<Arc<placement::Bundle>>;
     fn AllPlacementBundles(&self) -> Vec<Arc<placement::Bundle>>;
     fn AllPlacementPolicies(&self) -> Vec<Arc<model::PolicyInfo>>;
     fn ClonePlacementPolicies(&self) -> HashMap<String, Arc<model::PolicyInfo>>;
-    fn AllMaskingPolicies(&self) -> Vec<Arc<model::MaskingPolicyInfo>>;
+    fn AllMaskingPolicies(
+        &self,
+        ctx: &Self::Context,
+    ) -> std::result::Result<Vec<Arc<model::MaskingPolicyInfo>>, Self::Error>;
+    fn HasMaskingPolicies(&self, ctx: &Self::Context) -> std::result::Result<bool, Self::Error>;
     fn AllResourceGroups(&self) -> Vec<Arc<model::ResourceGroupInfo>>;
     fn CloneResourceGroups(&self) -> HashMap<String, Arc<model::ResourceGroupInfo>>;
     fn HasTemporaryTable(&self) -> bool;

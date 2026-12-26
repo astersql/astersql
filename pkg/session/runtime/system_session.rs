@@ -847,6 +847,31 @@ impl SystemSessionLease {
     pub fn session_id(&self) -> u64 {
         self.context.session_id()
     }
+    pub(super) fn read_masking_snapshot(
+        &self,
+        ts: u64,
+        sql: String,
+    ) -> Result<Vec<Vec<String>>, String> {
+        self.concrete()
+            .call(move |session| {
+                let (previous, restricted) = {
+                    let mut state = session.state.borrow_mut();
+                    let saved = (state.snapshot_read_ts, state.in_restricted_sql);
+                    state.in_restricted_sql = true;
+                    if ts != 0 {
+                        state.snapshot_read_ts = Some(ts);
+                    }
+                    saved
+                };
+                let rows = query(session, &sql);
+                let mut state = session.state.borrow_mut();
+                state.snapshot_read_ts = previous;
+                state.in_restricted_sql = restricted;
+                rows
+            })
+            .map_err(|e| e.to_string())
+    }
+
     pub fn query(&self, sql: impl Into<String>) -> Result<Vec<Vec<String>>, String> {
         self.query_with_label(sql.into(), "system")
     }

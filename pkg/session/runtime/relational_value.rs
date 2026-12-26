@@ -1367,23 +1367,30 @@ pub(super) fn pg_bound_column_value(
     }
 }
 
-/// Invoke the formal SOUNDEX signature with the bytes and collation retained by
+/// Invoke the formal SOUNDEX and masking signatures with the bytes and collation retained by
 /// the relational row adapter. The metadata functions only build the signature.
-pub(super) fn mysql_soundex_value(
+pub(super) fn mysql_collated_builtin_value(
     expression: &ast::ExprNode,
     row: &HashMap<String, Option<String>>,
     mut evaluate: impl FnMut(&ast::ExprNode) -> SessionResult<Option<String>>,
 ) -> Option<SessionResult<Option<String>>> {
     use astersql_expression::{BuildContext, CollationInfo, ExprBox, mysql, types};
 
-    fn soundex_args(expression: &ast::ExprNode) -> Option<&[ast::ExprNode]> {
+    fn scalar_args(expression: &ast::ExprNode) -> Option<(&str, &[ast::ExprNode])> {
         match &expression.Kind {
             ast::ExprKind::Function {
                 FnName,
                 Args,
                 Schema,
-            } if Schema.L.is_empty() && FnName.L == "soundex" => Some(Args),
-            ast::ExprKind::Parentheses(inner) => soundex_args(inner),
+            } if Schema.L.is_empty()
+                && matches!(
+                    FnName.L.as_str(),
+                    "soundex" | "mask_full" | "mask_null" | "mask_partial" | "mask_date"
+                ) =>
+            {
+                Some((&FnName.L, Args))
+            }
+            ast::ExprKind::Parentheses(inner) => scalar_args(inner),
             _ => None,
         }
     }
@@ -1401,10 +1408,11 @@ pub(super) fn mysql_soundex_value(
         }
         _ => None,
     };
-    let args = soundex_args(metadata.map_or(expression, |(_, arg)| arg))?;
+    let (function, args) = scalar_args(metadata.map_or(expression, |(_, arg)| arg))?;
 
     fn build_signature(
         ctx: &dyn BuildContext,
+        name: &str,
         args: &[ast::ExprNode],
         row: &HashMap<String, Option<String>>,
         evaluate: &mut impl FnMut(&ast::ExprNode) -> SessionResult<Option<String>>,
@@ -1416,11 +1424,11 @@ pub(super) fn mysql_soundex_value(
             .collect::<SessionResult<Vec<_>>>()?;
         astersql_expression::NewFunctionBase(
             ctx,
-            "soundex",
+            name,
             *types::NewFieldType(mysql::TypeUnspecified),
             args,
         )
-        .map_err(|e| session_error("build SOUNDEX", e))
+        .map_err(|e| session_error(&format!("build {}", name.to_ascii_uppercase()), e))
     }
 
     fn argument(
@@ -1432,8 +1440,8 @@ pub(super) fn mysql_soundex_value(
     ) -> SessionResult<ExprBox> {
         use astersql_expression::{CoercibilityImplicit, Constant, SetCollationToExpression};
 
-        if let Some(args) = soundex_args(expression) {
-            return build_signature(ctx, args, row, evaluate, need_value);
+        if let Some((name, args)) = scalar_args(expression) {
+            return build_signature(ctx, name, args, row, evaluate, need_value);
         }
 
         let string_type = |charset: &str, collate: &str| {
@@ -1525,7 +1533,14 @@ pub(super) fn mysql_soundex_value(
 
     Some((|| {
         let context = astersql_expression_exprstatic::NewExprContext(vec![]);
-        let signature = build_signature(&context, args, row, &mut evaluate, metadata.is_none())?;
+        let signature = build_signature(
+            &context,
+            function,
+            args,
+            row,
+            &mut evaluate,
+            metadata.is_none(),
+        )?;
         let eval = context.GetEvalCtx();
         if let Some((name, _)) = metadata {
             let tp = signature.GetType(eval);
@@ -1538,7 +1553,12 @@ pub(super) fn mysql_soundex_value(
         }
         let result = signature
             .Eval(eval, astersql_expression::chunk::Row::default())
-            .map_err(|e| session_error("evaluate SOUNDEX", e))?;
+            .map_err(|e| {
+                session_error(&format!("evaluate {}", function.to_ascii_uppercase()), e)
+            })?;
+        if function != "soundex" {
+            return datum_to_runtime_value(&result, None);
+        }
         Ok((!result.IsNull()).then(|| bytes_to_runtime_string(result.GetBytes())))
     })())
 }
@@ -1610,8 +1630,9 @@ pub(super) fn relational_expression_value(
         return value.map(Some);
     }
     if !PG_CAST_TABLE.with(|slot| slot.borrow().is_some())
-        && let Some(result) =
-            mysql_soundex_value(expression, row, |arg| relational_expression_value(arg, row))
+        && let Some(result) = mysql_collated_builtin_value(expression, row, |arg| {
+            relational_expression_value(arg, row)
+        })
     {
         return result;
     }

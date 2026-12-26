@@ -1763,7 +1763,7 @@ impl ConcreteSession {
         }
         if self.sql_dialect() == ast::SqlDialect::MySQL
             && let Some(result) =
-                super::relational_value::mysql_soundex_value(expression, row, |arg| {
+                super::relational_value::mysql_collated_builtin_value(expression, row, |arg| {
                     self.relational_query_expression_value(arg, row, group_rows)
                 })
         {
@@ -3954,7 +3954,7 @@ impl ConcreteSession {
             || (self.sql_dialect() == ast::SqlDialect::MySQL
                 && select.Fields.Fields.iter().filter_map(|field| field.Expr.as_ref())
                     .chain(select.Where.iter()).any(|expr| {
-                        Self::is_compression_expression(expr) || expression_contains_function(expr, "soundex")
+                        Self::is_compression_expression(expr) || ["soundex","mask_null","mask_full","mask_partial","mask_date"].iter().any(|name|expression_contains_function(expr,name))
                     }))
             || has_derived_source
             || select
@@ -8280,7 +8280,20 @@ impl ConcreteSession {
         {
             return Ok(result);
         }
-        let selected = self.execute_insert_select_node(node)?;
+        let mut inputs = super::masking_policy::ProjectionInputs::default();
+        let selected = if let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>()
+            && select.Fields.Fields.iter().any(|f| {
+                f.Expr
+                    .as_ref()
+                    .is_some_and(|e| !matches!(e.Kind, ast::ExprKind::Column(_)))
+            })
+            && self.check_masked_reads(node)?
+        {
+            self.validate_only_full_group_by(select)?;
+            self.execute_insert_select_query_with_outer_unchecked(select, None, Some(&mut inputs))?
+        } else {
+            self.execute_insert_select_node(node)?
+        };
         let mut fields = self.relational_query_node_result_fields(node, &selected.columns)?;
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
             self.pg_setop_execution_fields(node, &mut fields)?;
@@ -8335,11 +8348,13 @@ impl ConcreteSession {
             .iter()
             .map(|field| field.column_as_name.O.clone())
             .collect();
-        Ok(ConcreteRecordSet::new_with_fields(
+        let mut result = ConcreteRecordSet::new_with_fields(
             columns,
             rows,
             fields.into_iter().map(Some).collect(),
-        ))
+        );
+        self.mask_query_result(node, &mut result, &inputs, &selected.rows)?;
+        Ok(result)
     }
 
     /// 对齐 Go `InsertExec.Next`：执行 SELECT 子树，再把全部结果交给同一
@@ -9803,19 +9818,27 @@ impl ConcreteSession {
             &statement.WindowSpecs,
             |args, row| self.execute_embed_text(args, row),
         )?;
-        let projected = if has_window && !statement.Distinct {
-            execute_relational_limit(projected, root_limit_window)?
-        } else if statement.Distinct {
+        // DISTINCT and LIMIT operate on raw values. Keep source positions for
+        // the final policy projection, including duplicate-looking masked rows.
+        let mut indices: Vec<_> = (0..projected.len()).collect();
+        if statement.Distinct {
             let mut seen = HashSet::new();
-            let distinct = projected
-                .into_iter()
-                .filter(|row| seen.insert(row.clone()))
-                .collect();
-            execute_relational_limit(distinct, root_limit_window)?
+            indices.retain(|i| seen.insert(&projected[*i]));
+        }
+        let mut projected = if has_window || statement.Distinct {
+            indices = execute_relational_limit(indices, root_limit_window)?;
+            indices.iter().map(|i| projected[*i].clone()).collect()
         } else {
             projected
         };
-        let mut projected = projected;
+        self.mask_output(
+            &table,
+            &statement.Fields,
+            &rows,
+            &mut projected,
+            &indices,
+            &result_fields,
+        )?;
         if self.sql_dialect() == ast::SqlDialect::MySQL {
             let zone = *self.time_zone.borrow();
             for row in &mut projected {

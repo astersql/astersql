@@ -87,6 +87,13 @@ impl NonTransactionalRuntime for StubRuntime {
     fn detach_memory_tracker(&mut self) -> NtResult<()> {
         Ok(())
     }
+    fn can_read_unmasked_shard(
+        &self,
+        _: &astersql_session::nontransactional::TableInfo,
+        _: &astersql_session::nontransactional::ColumnInfo,
+    ) -> NtResult<Option<bool>> {
+        Ok(Some(true))
+    }
     fn scan_shard_values(&mut self, _sql: &str) -> NtResult<Vec<Datum>> {
         Ok(Vec::new())
     }

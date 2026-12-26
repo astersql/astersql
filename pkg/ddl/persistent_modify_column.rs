@@ -175,8 +175,14 @@ fn destination(
     Ok(column.Offset as usize + usize::from(column.Offset < old.Offset))
 }
 
-fn rewrite(expr: &str, old: &str, new: &str) -> Result<String, String> {
-    if old.eq_ignore_ascii_case(new) {
+pub(crate) fn rewrite(
+    expr: &str,
+    old: &str,
+    new: &str,
+    normalize: bool,
+    validate: bool,
+) -> Result<String, String> {
+    if !normalize && !validate && old.eq_ignore_ascii_case(new) {
         return Ok(expr.into());
     }
     let statement = astersql_parser::New()
@@ -193,13 +199,22 @@ fn rewrite(expr: &str, old: &str, new: &str) -> Result<String, String> {
         .Expr
         .as_mut()
         .ok_or("invalid masking policy expression")?;
-    struct Rename<'a>(&'a str, &'a str);
+    struct Rename<'a>(&'a str, &'a str, bool, bool, bool);
     impl ast::InPlaceVisitor for Rename<'_> {
         fn enter(&mut self, node: &mut dyn ast::Node) -> bool {
             if let Some(expr) = node.as_any_mut().downcast_mut::<ast::ExprNode>() {
                 if let ast::ExprKind::Column(column) = &mut expr.Kind {
-                    if column.Name.L.eq_ignore_ascii_case(self.0) {
+                    if self.2 {
+                        column.Schema = Default::default();
+                        column.Table = Default::default();
+                    }
+                    if !self.0.eq_ignore_ascii_case(self.1)
+                        && column.Name.L.eq_ignore_ascii_case(self.0)
+                    {
                         column.Name = ast::NewCIStr(self.1);
+                    }
+                    if self.3 && !column.Name.L.eq_ignore_ascii_case(self.1) {
+                        self.4 = true;
                     }
                 }
             }
@@ -209,10 +224,52 @@ fn rewrite(expr: &str, old: &str, new: &str) -> Result<String, String> {
             true
         }
     }
-    if !ast::Walk(expression, &mut Rename(old, new)) {
+    let mut visitor = Rename(old, new, normalize, validate, false);
+    if !ast::Walk(expression, &mut visitor) {
         return Err("failed to rewrite masking policy expression".into());
     }
+    if visitor.4 {
+        return Err(format!(
+            "[meta:8275]Masking policy expression must only reference column '{new}'"
+        ));
+    }
     ast::sql_restore::restore_expr(expression)
+}
+pub(crate) fn check_policy_column(new: &ColumnInfo) -> Result<(), String> {
+    if new.IsGenerated() {
+        return Err(astersql_util_dbterror::ErrUnsupportedOnGeneratedColumn
+            .GenWithStackByArgs(&["masking policy on generated column".into()])
+            .to_string());
+    }
+    let tp = new.GetType();
+    if !matches!(
+        tp,
+        1 | 2
+            | 3
+            | 4
+            | 5
+            | 7
+            | 8
+            | 9
+            | 10
+            | 11
+            | 12
+            | 13
+            | 15
+            | 16
+            | 246
+            | 249
+            | 250
+            | 251
+            | 252
+            | 253
+            | 254
+    ) {
+        return Err(astersql_util_dbterror::ErrGeneralUnsupportedDDL
+            .GenWithStackByArgs(&["masking policy on unsupported column type".into()])
+            .to_string());
+    }
+    Ok(())
 }
 pub fn sync_policy(
     context: &mut dyn JobExecutionContext,
@@ -221,104 +278,27 @@ pub fn sync_policy(
     new: &ColumnInfo,
 ) -> Result<(), String> {
     let policies = crate::persistent_masking_actions::policies_on_table(context, table.ID)?;
-    for policy in policies {
-        if policy[4].parse::<i64>().map_err(|e| e.to_string())? != table.ID {
-            continue;
-        }
-        if policy[6].parse::<i64>().map_err(|e| e.to_string())? != old.ID
-            && !policy[5].eq_ignore_ascii_case(&old.Name.L)
-            && !policy[5].eq_ignore_ascii_case(&new.Name.L)
+    for mut policy in policies {
+        if policy.TableID != table.ID
+            || (policy.ColumnID != old.ID
+                && policy.ColumnName.L != old.Name.L
+                && policy.ColumnName.L != new.Name.L)
         {
             continue;
         }
-        if new.IsGenerated() {
-            return Err(astersql_util_dbterror::ErrUnsupportedOnGeneratedColumn
-                .GenWithStackByArgs(&["masking policy on generated column".into()])
-                .to_string());
-        }
-        let tp = new.GetType();
-        if !matches!(
-            tp,
-            1 | 2
-                | 3
-                | 4
-                | 5
-                | 7
-                | 8
-                | 9
-                | 10
-                | 11
-                | 12
-                | 13
-                | 15
-                | 16
-                | 246
-                | 249
-                | 250
-                | 251
-                | 252
-                | 253
-                | 254
-        ) {
-            return Err(astersql_util_dbterror::ErrGeneralUnsupportedDDL
-                .GenWithStackByArgs(&["masking policy on unsupported column type".into()])
-                .to_string());
-        }
-        let expression = rewrite(&policy[7], &policy[5], &new.Name.O)?;
-        let now = context.masking_policy_timestamp()?;
-        let quote = crate::table_mode::sql_text;
-        let masking_type = policy[9].trim().to_uppercase();
-        let masking_type = match masking_type.as_str() {
-            "MASK_FULL" | "MASK_PARTIAL" | "MASK_NULL" | "MASK_DATE" | "CUSTOM" => {
-                masking_type.as_str()
-            }
-            _ => "CUSTOM",
-        };
-        let status = if matches!(
-            policy[8].trim().to_uppercase().as_str(),
-            "ENABLE" | "ENABLED"
-        ) {
-            "ENABLED"
-        } else {
-            "DISABLED"
-        };
-        let tokens: Vec<_> = policy[10]
-            .split(',')
-            .map(|token| token.trim().to_uppercase())
-            .collect();
-        let restrict: Vec<_> = [
-            "INSERT_INTO_SELECT",
-            "UPDATE_SELECT",
-            "DELETE_SELECT",
-            "CTAS",
-        ]
-        .into_iter()
-        .filter(|name| tokens.iter().any(|token| token == name))
-        .collect();
-        let restrict = if restrict.is_empty() {
-            "NONE".to_string()
-        } else {
-            restrict.join(",")
-        };
-        crate::persistent_masking_actions::write_policy(
-            context,
-            &format!(
-                "UPDATE mysql.tidb_masking_policy SET policy_name={},db_name={},table_name={},table_id={},column_id={},column_name={},expression={},status={},masking_type={},restrict_on={},updated_at={} WHERE policy_id={}",
-                quote(&policy[1]),
-                quote(&policy[2]),
-                quote(&table.Name.O),
-                table.ID,
-                new.ID,
-                quote(&new.Name.O),
-                quote(&expression),
-                quote(status),
-                quote(masking_type),
-                quote(&restrict),
-                quote(&now),
-                policy[0]
-            ),
-            "update-masking-policy",
+        check_policy_column(new)?;
+        policy.Expression = rewrite(
+            &policy.Expression,
+            &policy.ColumnName.O,
+            &new.Name.O,
+            false,
+            false,
         )?;
+        policy.ColumnID = new.ID;
+        policy.ColumnName = new.Name.clone();
+        policy.TableName = table.Name.clone();
+        let now = context.masking_policy_timestamp()?;
+        crate::persistent_masking_actions::update_policy(context, &policy, &now)?;
     }
     Ok(())
 }

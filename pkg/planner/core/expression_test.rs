@@ -714,3 +714,30 @@ fn test_build_expression_expression_default() {
     assert!(!is_null);
     assert_eq!(uuid.len(), 36, "{uuid}");
 }
+
+#[test]
+fn masking_builder_retains_constant_tree_and_deferred_calls() {
+    use expression_dependency::{WithDisableConstantFolding, WithDeferredFunctions};
+    let ctx = NewExprContext(vec![]);
+    let built = PlannerBuildSimpleExpr(
+        &ctx,
+        &parse_expr("lower('Ab')"),
+        vec![WithDisableConstantFolding()],
+    )
+    .unwrap();
+    assert!(built.as_scalar_function().is_some());
+    let deferred = PlannerBuildSimpleExpr(
+        &ctx,
+        &parse_expr("lower('Ab')"),
+        vec![WithDeferredFunctions(["lower".to_owned()].into())],
+    )
+    .unwrap();
+    assert!(deferred.as_constant().unwrap().DeferredExpr.is_some());
+    let case = PlannerBuildSimpleExpr(
+        &ctx,
+        &parse_expr("case when length('a') then 1 else 2 end"),
+        vec![WithDeferredFunctions(["length".to_owned()].into())],
+    )
+    .unwrap();
+    assert!(case.as_scalar_function().is_some());
+}

@@ -261,6 +261,9 @@ mod builtin_json_vec_kernel;
 mod builtin_like_kernel;
 #[path = "builtin_like_vec.rs"]
 mod builtin_like_vec_kernel;
+mod builtin_masking;
+#[cfg(test)]
+mod builtin_masking_test;
 #[path = "builtin_math.rs"]
 mod builtin_math_kernel;
 #[path = "builtin_math_vec.rs"]

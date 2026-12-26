@@ -443,11 +443,102 @@ pub trait InfoSchema: Send + Sync {
     fn AllPlacementBundles(&self) -> Vec<Arc<PlacementBundle>> {
         Vec::new()
     }
-    fn MaskingCacheSnapshot(&self) -> (HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>>, bool) {
-        (HashMap::new(), false)
+    fn masking_cache(&self) -> Option<&MaskingCache> {
+        None
+    }
+    fn MaskingCacheSnapshot(&self) -> (PolicyMap, bool) {
+        let Some(cache) = self.masking_cache() else {
+            return Default::default();
+        };
+        let loaded = cache.masking_loaded.lock().unwrap();
+        (cache.masking.read().unwrap().clone(), *loaded)
     }
     fn MaskingLoader(&self) -> Option<Arc<dyn MaskingPolicyLoader>> {
-        None
+        self.masking_cache()?.loader.get().cloned()
+    }
+    fn InstallMaskingLoader(&self, loader: Arc<dyn MaskingPolicyLoader>) {
+        if let Some(cache) = self.masking_cache() {
+            let _guard = cache.loading.lock().unwrap();
+            if cache.loader.set(loader).is_ok() && cache.masking.read().unwrap().is_empty() {
+                *cache.masking_loaded.lock().unwrap() = false;
+            }
+        }
+    }
+    fn UpdateMaskingPolicySnapshotTS(&self, ts: u64) {
+        if let Some(cache) = self.masking_cache() {
+            cache.ts.fetch_max(ts, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn MaskingPolicySnapshotTS(&self) -> u64 {
+        self.masking_cache().map_or(0, |cache| {
+            cache.ts.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+    fn PreloadMaskingPolicies(
+        &self,
+        ctx: &dyn crate::RequestContext,
+    ) -> Result<(), InfoSchemaError> {
+        if let Some(cache) = self.masking_cache() {
+            cache.load(ctx)?;
+        }
+        Ok(())
+    }
+    fn HasMaskingPolicies(&self) -> Result<bool, InfoSchemaError> {
+        self.PreloadMaskingPolicies(crate::Background())?;
+        Ok(self
+            .masking_cache()
+            .is_some_and(|c| !c.masking.read().unwrap().is_empty()))
+    }
+    fn MaskingPolicyByTableColumn(
+        &self,
+        table: i64,
+        column: i64,
+    ) -> Result<Option<Arc<MaskingPolicyInfo>>, InfoSchemaError> {
+        self.PreloadMaskingPolicies(crate::Background())?;
+        Ok(self.masking_cache().and_then(|cache| {
+            cache
+                .masking
+                .read()
+                .unwrap()
+                .get(&table)?
+                .get(&column)
+                .cloned()
+        }))
+    }
+    fn MaskingPolicyByName(
+        &self,
+        name: &CiString,
+    ) -> Result<Option<Arc<MaskingPolicyInfo>>, InfoSchemaError> {
+        self.PreloadMaskingPolicies(crate::Background())?;
+        let Some(cache) = self.masking_cache() else {
+            return Ok(None);
+        };
+        let map = cache.masking.read().unwrap();
+        let mut matches = map
+            .values()
+            .flat_map(|cols| cols.values())
+            .filter(|p| p.name.lower == name.lower);
+        let first = matches.next().cloned();
+        Ok(if matches.next().is_some() {
+            None
+        } else {
+            first
+        })
+    }
+    fn AllMaskingPolicies(&self) -> Result<Vec<Arc<MaskingPolicyInfo>>, InfoSchemaError> {
+        self.PreloadMaskingPolicies(crate::Background())?;
+        let Some(cache) = self.masking_cache() else {
+            return Ok(vec![]);
+        };
+        let mut rows: Vec<_> = cache
+            .masking
+            .read()
+            .unwrap()
+            .values()
+            .flat_map(|cols| cols.values().cloned())
+            .collect();
+        rows.sort_by(|a, b| a.name.lower.cmp(&b.name.lower).then(a.id.cmp(&b.id)));
+        Ok(rows)
     }
     fn ListTablesWithSpecialAttribute(
         &self,
@@ -499,10 +590,7 @@ pub struct infoSchema {
     resource_groups: RwLock<HashMap<String, Arc<ResourceGroupInfo>>>,
     bundles: HashMap<i64, Arc<PlacementBundle>>,
     temporary_table_ids: HashSet<i64>,
-    masking: RwLock<HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>>>,
-    masking_loaded: Mutex<bool>,
-    masking_loader: Option<Arc<dyn MaskingPolicyLoader>>,
-    snapshot_ts: u64,
+    policy_cache: MaskingCache,
 }
 
 impl infoSchema {
@@ -518,10 +606,7 @@ impl infoSchema {
             resource_groups: RwLock::new(HashMap::new()),
             bundles: HashMap::new(),
             temporary_table_ids: HashSet::new(),
-            masking: RwLock::new(HashMap::new()),
-            masking_loaded: Mutex::new(false),
-            masking_loader: None,
-            snapshot_ts: 0,
+            policy_cache: MaskingCache::default(),
         }
     }
     pub fn set_bundles(&mut self, bundles: HashMap<i64, Arc<PlacementBundle>>) {
@@ -534,8 +619,8 @@ impl infoSchema {
         loader: Arc<dyn MaskingPolicyLoader>,
         snapshot_ts: u64,
     ) -> Self {
-        self.masking_loader = Some(loader);
-        self.snapshot_ts = snapshot_ts;
+        self.policy_cache.loader = std::sync::OnceLock::from(loader);
+        self.UpdateMaskingPolicySnapshotTS(snapshot_ts);
         self
     }
 
@@ -735,56 +820,10 @@ impl infoSchema {
         self.bundles.values().cloned().collect()
     }
 
-    /// 按表 ID + 列 ID 取脱敏策略（必要时触发惰性加载）。
-    pub fn MaskingPolicyByTableColumn(
-        &self,
-        table_id: i64,
-        column_id: i64,
-    ) -> Option<Arc<MaskingPolicyInfo>> {
-        self.loadMaskingPoliciesIfNeeded();
-        self.masking
-            .read()
-            .expect("masking lock poisoned")
-            .get(&table_id)?
-            .get(&column_id)
-            .cloned()
-    }
-    /// 按策略 ID 查找脱敏策略。
-    pub fn MaskingPolicyByID(&self, id: i64) -> Option<Arc<MaskingPolicyInfo>> {
-        self.loadMaskingPoliciesIfNeeded();
-        self.masking
-            .read()
-            .expect("masking lock poisoned")
-            .values()
-            .flat_map(|columns| columns.values())
-            .find(|policy| policy.id == id)
-            .cloned()
-    }
-    /// 按名查找脱敏策略；重名（歧义）时返回 None。
-    pub fn MaskingPolicyByName(&self, name: &CiString) -> Option<Arc<MaskingPolicyInfo>> {
-        self.loadMaskingPoliciesIfNeeded();
-        let mut found: Option<Arc<MaskingPolicyInfo>> = None;
-        for policy in self
-            .masking
-            .read()
-            .expect("masking lock poisoned")
-            .values()
-            .flat_map(|columns| columns.values())
-        {
-            if policy.name.lower == name.lower {
-                if found.is_some() {
-                    // Ambiguous name: Go returns (nil, false).
-                    return None;
-                }
-                found = Some(policy.clone());
-            }
-        }
-        found
-    }
-
     /// Whether masking policies have been marked loaded (exported for same-crate tests).
     pub fn masking_policies_loaded(&self) -> bool {
         *self
+            .policy_cache
             .masking_loaded
             .lock()
             .expect("masking state lock poisoned")
@@ -794,7 +833,8 @@ impl infoSchema {
     pub fn put_masking_policy(&self, policy: MaskingPolicyInfo) {
         let table_id = policy.table_id;
         let column_id = policy.column_id;
-        self.masking
+        self.policy_cache
+            .masking
             .write()
             .expect("masking lock poisoned")
             .entry(table_id)
@@ -805,6 +845,7 @@ impl infoSchema {
     /// 测试/迁移辅助：直接设置脱敏策略已加载标志。
     pub fn set_masking_policies_loaded(&self, loaded: bool) {
         *self
+            .policy_cache
             .masking_loaded
             .lock()
             .expect("masking state lock poisoned") = loaded;
@@ -812,7 +853,11 @@ impl infoSchema {
 
     /// 克隆表→列→策略的脱敏缓存。
     pub fn clone_masking_policies(&self) -> HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>> {
-        self.masking.read().expect("masking lock poisoned").clone()
+        self.policy_cache
+            .masking
+            .read()
+            .expect("masking lock poisoned")
+            .clone()
     }
 
     /// 用给定映射整体替换脱敏缓存。
@@ -821,71 +866,15 @@ impl infoSchema {
         policies: HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>>,
         loaded: bool,
     ) {
-        *self.masking.write().expect("masking lock poisoned") = policies;
+        *self
+            .policy_cache
+            .masking
+            .write()
+            .expect("masking lock poisoned") = policies;
         self.set_masking_policies_loaded(loaded);
     }
-    /// 列出全部已缓存脱敏策略。
-    pub fn AllMaskingPolicies(&self) -> Vec<Arc<MaskingPolicyInfo>> {
-        self.loadMaskingPoliciesIfNeeded();
-        let mut policies: Vec<_> = self
-            .masking
-            .read()
-            .expect("masking lock poisoned")
-            .values()
-            .flat_map(|columns| columns.values().cloned())
-            .collect();
-        policies.sort_by(|left, right| {
-            left.name
-                .lower
-                .cmp(&right.name.lower)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        policies
-    }
-    /// 清空脱敏缓存并重置 loaded 标志。
     pub fn resetMaskingPolicyCache(&self) {
-        self.masking.write().expect("masking lock poisoned").clear();
-        *self
-            .masking_loaded
-            .lock()
-            .expect("masking state lock poisoned") = false;
-    }
-    /// 若尚未加载则调用 loader；表未就绪则置 loaded 且不再重试。
-    fn loadMaskingPoliciesIfNeeded(&self) {
-        let mut loaded = self
-            .masking_loaded
-            .lock()
-            .expect("masking state lock poisoned");
-        if *loaded {
-            return;
-        }
-        let Some(loader) = &self.masking_loader else {
-            // Go: factory == nil → mark loaded and skip.
-            *loaded = true;
-            return;
-        };
-        match loader.load(&[], self.snapshot_ts) {
-            Ok(policies) => {
-                let mut target = self.masking.write().expect("masking lock poisoned");
-                for policy in policies {
-                    target
-                        .entry(policy.table_id)
-                        .or_default()
-                        .insert(policy.column_id, Arc::new(policy));
-                }
-                *loaded = true;
-            }
-            Err(err)
-                if err.code == ErrTableNotExists.mysql_name || err.code == "ErrNoSuchTable" =>
-            {
-                // Table not ready: treat as loaded so we do not retry forever.
-                // 对应 Go/生产辅助函数 isMaskingPolicyTableNotReady。
-                *loaded = true;
-            }
-            Err(_) => {
-                // Generic error: leave unloaded so the next access retries.
-            }
-        }
+        self.restore_masking_policies(HashMap::new(), false);
     }
 
     /// 将表的外键登记到父表的反向引用索引。
@@ -1014,14 +1003,8 @@ impl InfoSchema for infoSchema {
     fn AllPlacementBundles(&self) -> Vec<Arc<PlacementBundle>> {
         infoSchema::AllPlacementBundles(self)
     }
-    fn MaskingCacheSnapshot(&self) -> (HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>>, bool) {
-        (
-            self.clone_masking_policies(),
-            self.masking_policies_loaded(),
-        )
-    }
-    fn MaskingLoader(&self) -> Option<Arc<dyn MaskingPolicyLoader>> {
-        self.masking_loader.clone()
+    fn masking_cache(&self) -> Option<&MaskingCache> {
+        Some(&self.policy_cache)
     }
 }
 
@@ -1236,10 +1219,7 @@ pub fn maskingPolicyTypeFromString(
         "MASK_NULL" => Ok(MaskingPolicyType::Null),
         "MASK_DATE" => Ok(MaskingPolicyType::Date),
         "CUSTOM" => Ok(MaskingPolicyType::Custom),
-        _ => Err(InfoSchemaError {
-            code: "ErrInvalidMaskingPolicyType",
-            message: policy_type.to_owned(),
-        }),
+        _ => Ok(MaskingPolicyType::Custom),
     }
 }
 /// 解析限制操作字符串为位图。
@@ -1528,6 +1508,9 @@ impl InfoSchema for SessionExtendedInfoSchema {
     fn MaskingCacheSnapshot(&self) -> (HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>>, bool) {
         self.base.MaskingCacheSnapshot()
     }
+    fn masking_cache(&self) -> Option<&MaskingCache> {
+        self.base.masking_cache()
+    }
     fn MaskingLoader(&self) -> Option<Arc<dyn MaskingPolicyLoader>> {
         self.base.MaskingLoader()
     }
@@ -1576,4 +1559,187 @@ pub fn system_table_in_nextgen(
     } else {
         astersql_meta_metadef::IsReservedID(id)
     }
+}
+
+pub type PolicyMap = HashMap<i64, HashMap<i64, Arc<MaskingPolicyInfo>>>;
+
+#[derive(Default)]
+struct LoadAttempt {
+    result: Mutex<Option<Result<(), InfoSchemaError>>>,
+    ready: std::sync::Condvar,
+}
+
+/// Shared by clones of the same schema version. Never hold a cache lock across SQL.
+#[derive(Default)]
+pub struct MaskingCache {
+    masking: RwLock<PolicyMap>,
+    masking_loaded: Mutex<bool>,
+    loading: Mutex<Option<Arc<LoadAttempt>>>,
+    loader: std::sync::OnceLock<Arc<dyn MaskingPolicyLoader>>,
+    ts: std::sync::atomic::AtomicU64,
+}
+
+impl MaskingCache {
+    pub(crate) fn new(
+        map: PolicyMap,
+        loaded: bool,
+        loader: Option<Arc<dyn MaskingPolicyLoader>>,
+        ts: u64,
+    ) -> Self {
+        Self {
+            masking: RwLock::new(map),
+            masking_loaded: Mutex::new(loaded),
+            loader: loader.map(std::sync::OnceLock::from).unwrap_or_default(),
+            ts: ts.into(),
+            ..Default::default()
+        }
+    }
+
+    fn load(&self, ctx: &dyn crate::RequestContext) -> Result<(), InfoSchemaError> {
+        use std::time::{Duration, Instant};
+        let limit = Instant::now() + Duration::from_secs(30);
+        let deadline = ctx.deadline().unwrap_or(limit).min(limit);
+        let check = || {
+            check_iteration_context(ctx)?;
+            if Instant::now() >= deadline {
+                return Err(InfoSchemaError {
+                    code: "ErrContext",
+                    message: "context deadline exceeded".into(),
+                });
+            }
+            Ok(())
+        };
+        loop {
+            let mut current = self.loading.lock().unwrap();
+            if *self.masking_loaded.lock().unwrap() {
+                return Ok(());
+            }
+            check()?;
+            let Some(loader) = self.loader.get() else {
+                *self.masking_loaded.lock().unwrap() = true;
+                return Ok(());
+            };
+            if let Some(attempt) = current.clone() {
+                drop(current);
+                let mut result = attempt.result.lock().unwrap();
+                while result.is_none() {
+                    check()?;
+                    result = attempt
+                        .ready
+                        .wait_timeout(result, Duration::from_millis(10))
+                        .unwrap()
+                        .0;
+                }
+                result.as_ref().unwrap().clone()?;
+                continue;
+            }
+            let attempt = Arc::new(LoadAttempt::default());
+            *current = Some(attempt.clone());
+            drop(current);
+            // The caller's deadline also bounds the initiating read. An
+            // abandoned SQL result cannot update this or a newer snapshot.
+            let loader = loader.clone();
+            let ts = self.ts.load(std::sync::atomic::Ordering::Relaxed);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let rows = std::thread::Builder::new()
+                .name("masking-policy-load".into())
+                .spawn(move || {
+                    let _ = tx.send(loader.load(&[], ts));
+                })
+                .map_err(|e| InfoSchemaError {
+                    code: "ErrMaskingPolicyLoad",
+                    message: e.to_string(),
+                })
+                .and_then(|_| {
+                    loop {
+                        check()?;
+                        match rx.recv_timeout(
+                            Duration::from_millis(10)
+                                .min(deadline.saturating_duration_since(Instant::now())),
+                        ) {
+                            Ok(result) => break result,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => {
+                                break Err(InfoSchemaError {
+                                    code: "ErrMaskingPolicyLoad",
+                                    message: "masking policy loader terminated".into(),
+                                });
+                            }
+                        }
+                    }
+                });
+            let mut current = self.loading.lock().unwrap();
+            let caller = check();
+            let result = caller.clone().and_then(|_| {
+                let mut loaded = self.masking_loaded.lock().unwrap();
+                match rows {
+                    Ok(rows) if !*loaded => {
+                        let mut map = PolicyMap::new();
+                        for row in rows {
+                            map.entry(row.table_id)
+                                .or_default()
+                                .insert(row.column_id, Arc::new(row));
+                        }
+                        *self.masking.write().unwrap() = map;
+                    }
+                    Err(err)
+                        if err.code != ErrTableNotExists.mysql_name
+                            && err.code != "ErrNoSuchTable" =>
+                    {
+                        return Err(err);
+                    }
+                    _ => {}
+                }
+                *loaded = true;
+                Ok(())
+            });
+            *attempt.result.lock().unwrap() = Some(if caller.is_err() {
+                Ok(())
+            } else {
+                result.clone()
+            });
+            *current = None;
+            attempt.ready.notify_all();
+            return result;
+        }
+    }
+}
+
+/// Best-effort schema reload budget. A failed preload leaves the normal
+/// query path responsible for retrying and returning any persistent error.
+pub fn preload_masking_policies(
+    schema: &dyn InfoSchema,
+    started: std::time::Instant,
+    lease: std::time::Duration,
+) -> Result<(), InfoSchemaError> {
+    use std::time::{Instant, Duration};
+    struct Deadline(Instant);
+    impl crate::RequestContext for Deadline {
+        fn deadline(&self) -> Option<Instant> {
+            Some(self.0)
+        }
+        fn is_done(&self) -> bool {
+            Instant::now() >= self.0
+        }
+        fn error(&self) -> Option<crate::ContextError> {
+            (Instant::now() >= self.0).then_some(crate::ContextError::DeadlineExceeded)
+        }
+        fn value(
+            &self,
+            _: &(dyn std::any::Any + Send + Sync),
+        ) -> Option<&(dyn std::any::Any + Send + Sync)> {
+            None
+        }
+    }
+    if schema.MaskingLoader().is_none()
+        || schema
+            .TableByName(
+                &CiString::new("mysql"),
+                &CiString::new("tidb_masking_policy"),
+            )
+            .is_err()
+    {
+        return Ok(());
+    }
+    schema.PreloadMaskingPolicies(&Deadline(started + (lease / 4).min(Duration::from_secs(1))))
 }

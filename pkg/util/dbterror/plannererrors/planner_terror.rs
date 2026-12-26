@@ -212,6 +212,8 @@ pub static ErrOptOnTemporaryTable: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrOptOnTemporaryTable));
 pub static ErrOptOnCacheTable: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrOptOnCacheTable));
+pub static ErrAccessDeniedToMaskedColumn: LazyLock<Box<terror::Error>> =
+    LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrAccessDeniedToMaskedColumn));
 pub static ErrDropTableOnTemporaryTable: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrDropTableOnTemporaryTable));
 // ErrPartitionNoTemporary returns when partition at temporary mode
@@ -243,7 +245,7 @@ pub static ErrNoReferencedRow2: LazyLock<Box<terror::Error>> =
 pub static ErrSpDoesNotExist: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrSpDoesNotExist));
 
-static PLANNER_ERRORS: [&LazyLock<Box<terror::Error>>; 99] = [
+static PLANNER_ERRORS: [&LazyLock<Box<terror::Error>>; 100] = [
     &ErrUnsupportedType,
     &ErrAnalyzeMissIndex,
     &ErrAnalyzeMissColumn,
@@ -330,6 +332,7 @@ static PLANNER_ERRORS: [&LazyLock<Box<terror::Error>>; 99] = [
     &ErrAsOf,
     &ErrOptOnTemporaryTable,
     &ErrOptOnCacheTable,
+    &ErrAccessDeniedToMaskedColumn,
     &ErrDropTableOnTemporaryTable,
     &ErrPartitionNoTemporary,
     &ErrViewSelectTemporaryTable,

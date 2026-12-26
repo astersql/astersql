@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2016 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
 //
@@ -159,7 +160,9 @@ fn caseWhenHandler(
     let mut any_deferred = false;
     for index in (0..len.saturating_sub(1)).step_by(2) {
         let (condition, deferred) = foldConstant(ctx, expr.GetArgs()[index].clone());
-        any_deferred |= deferred;
+        if deferred {
+            return (Box::new(expr), true);
+        }
         expr.GetArgsMut()[index] = condition;
         let Some(constant) = expr.GetArgs()[index].as_constant() else {
             // 条件非常量时后续分支是否执行未知，不能提前求值可能有错误或副作用的表达式。

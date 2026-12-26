@@ -152,12 +152,13 @@ impl InfoCache {
     pub fn snapshots(&self) -> Arc<astersql_infoschema::cache::InfoCache> {
         self.snapshots.clone()
     }
-    fn publish(&self, schema: &SchemaInfo, timestamp: u64) {
+    fn publish(&self, schema: &SchemaInfo, timestamp: u64, read_ts: u64) {
         let snapshot = self
             .snapshots
             .GetByVersion(schema.Version)
             .filter(|snapshot| snapshot.SchemaMetaVersion() == schema.Version)
             .unwrap_or_else(|| schema.CompleteInfoSchema());
+        snapshot.UpdateMaskingPolicySnapshotTS(read_ts);
         self.snapshots.Insert(snapshot, timestamp);
     }
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, LoaderCache>> {
@@ -254,6 +255,23 @@ impl Loader {
     /// 按时间戳/当前存储状态加载 InfoSchema。返回值依次为：
     /// 目标 schema、是否命中缓存、加载前的当前版本、增量变更（全量时为 None）。
     /// 同次加载的版本、diff 与库表读取使用 startTS 的同一个快照。
+    pub fn LoadHistoricalWithTS(
+        &self,
+        ts: u64,
+    ) -> Result<astersql_infoschema::SchemaRef, SyncError> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| SyncError("loader has no backing store".into()))?;
+        let snapshot = store.Snapshot(ts)?;
+        let reader: &dyn SchemaReader = snapshot.as_deref().unwrap_or(store.as_ref());
+        let schema = self
+            .fetchAllSchemasWithTables(reader, reader.MaxDiffVersion()?)?
+            .CompleteInfoSchema();
+        schema.UpdateMaskingPolicySnapshotTS(ts);
+        Ok(schema)
+    }
+
     pub fn LoadWithTS(
         &self,
         startTS: u64,
@@ -285,7 +303,7 @@ impl Loader {
         if let Some(hit) = cacheHit {
             let mut cache = self.cache.lock().unwrap();
             cache.latest = Some(hit.clone());
-            self.cache.publish(&hit, schema_ts);
+            self.cache.publish(&hit, schema_ts, startTS);
             return Ok((hit, true, 0, None));
         }
 
@@ -302,7 +320,7 @@ impl Loader {
                     let mut cache = self.cache.lock().unwrap();
                     cache.byVersion.insert(neededSchemaVersion, is.clone());
                     cache.latest = Some(is.clone());
-                    self.cache.publish(&is, schema_ts);
+                    self.cache.publish(&is, schema_ts, startTS);
                     return Ok((is, false, currentSchemaVersion, Some(change)));
                 }
                 // We can fall back to full load, don't need to return the error.
@@ -315,7 +333,7 @@ impl Loader {
         let mut cache = self.cache.lock().unwrap();
         cache.byVersion.insert(neededSchemaVersion, is.clone());
         cache.latest = Some(is.clone());
-        self.cache.publish(&is, schema_ts);
+        self.cache.publish(&is, schema_ts, startTS);
         Ok((is, false, currentSchemaVersion, None))
     }
 

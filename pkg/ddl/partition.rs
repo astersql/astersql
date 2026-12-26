@@ -1617,6 +1617,7 @@ pub fn finish_persisted_partition(
             return Err("partition replacement IDs missing".into());
         }
         table.ID = requested.NewTableID;
+        crate::persistent_masking_actions::update_policy_table_id(context, old_table_id, table.ID)?;
         if args.OldPhysicalTblIDs.first() != Some(&old_table_id) {
             args.OldPhysicalTblIDs.push(old_table_id);
         }

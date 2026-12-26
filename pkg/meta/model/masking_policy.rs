@@ -22,6 +22,13 @@ use serde::{Deserialize, Serialize};
 
 use group_1::time::Time;
 
+/// Persisted DDL values are independent of parser enum ordinals.
+pub type MaskingPolicyAlterAction = u8;
+pub const MaskingPolicyAlterEnable: MaskingPolicyAlterAction = 61;
+pub const MaskingPolicyAlterDisable: MaskingPolicyAlterAction = 62;
+pub const MaskingPolicyAlterExpression: MaskingPolicyAlterAction = 64;
+pub const MaskingPolicyAlterRestrictOn: MaskingPolicyAlterAction = 65;
+
 // MaskingPolicyStatus 对应 Go 的 byte 状态值，显式判别值保持历史 JSON/元数据兼容。
 /// 脱敏策略启用状态；判别值须与已持久化 JSON/元数据一致。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -81,7 +88,7 @@ pub const MaskingPolicyTypeMaskDate: MaskingPolicyType = MaskingPolicyTypeDate;
 
 // MaskingPolicyInfo 一比一保存策略目标、表达式、限制操作、审计字段及 schema 状态。
 /// 单条脱敏策略的完整元数据：绑定目标、表达式、限制操作、审计与 schema 状态。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaskingPolicyInfo {
     /// 策略稳定 ID。

@@ -71,17 +71,21 @@ impl Misc for EmptyInfoSchema {
 
     fn MaskingPolicyByName(
         &self,
+        _ctx: &Self::Context,
         _name: &infoschemactx::ast::CIStr,
-    ) -> StdOption<Arc<infoschemactx::model::MaskingPolicyInfo>> {
-        None
+    ) -> std::result::Result<StdOption<Arc<infoschemactx::model::MaskingPolicyInfo>>, Self::Error>
+    {
+        Ok(None)
     }
 
     fn MaskingPolicyByTableColumn(
         &self,
+        _ctx: &Self::Context,
         _table_id: i64,
         _column_id: i64,
-    ) -> StdOption<Arc<infoschemactx::model::MaskingPolicyInfo>> {
-        None
+    ) -> std::result::Result<StdOption<Arc<infoschemactx::model::MaskingPolicyInfo>>, Self::Error>
+    {
+        Ok(None)
     }
 
     fn PlacementBundleByPhysicalTableID(
@@ -103,8 +107,14 @@ impl Misc for EmptyInfoSchema {
         HashMap::new()
     }
 
-    fn AllMaskingPolicies(&self) -> Vec<Arc<infoschemactx::model::MaskingPolicyInfo>> {
-        Vec::new()
+    fn AllMaskingPolicies(
+        &self,
+        _ctx: &Self::Context,
+    ) -> std::result::Result<Vec<Arc<infoschemactx::model::MaskingPolicyInfo>>, Self::Error> {
+        Ok(Vec::new())
+    }
+    fn HasMaskingPolicies(&self, _ctx: &Self::Context) -> std::result::Result<bool, Self::Error> {
+        Ok(false)
     }
 
     fn AllResourceGroups(&self) -> Vec<Arc<infoschemactx::model::ResourceGroupInfo>> {

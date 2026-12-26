@@ -103,3 +103,21 @@ fn masking_policy_survives_rename_and_blocks_incompatible_type_change() {
         Err(ExecutorError::Dependency(message)) if message == "masking policy"
     ));
 }
+
+#[test]
+fn replacing_another_policy_on_the_same_column_is_rejected() {
+    let mut store = MaskingPolicyStore::default();
+    let id = store.create(masking_policy(10, 1, "p"), false).unwrap();
+    assert!(store.create(masking_policy(10, 1, "other"), true).is_err());
+    let mut changes = masking_policy(10, 1, "p");
+    changes.expression = "NULL".into();
+    changes.status = MaskingPolicyStatus::Disable;
+    store.alter_action(id, &changes, 62).unwrap();
+    assert_eq!(store.by_id(id).unwrap().expression, "`c_1`");
+    changes.status = MaskingPolicyStatus::Enable;
+    store.alter_action(id, &changes, 64).unwrap();
+    assert_eq!(
+        store.by_id(id).unwrap().status,
+        MaskingPolicyStatus::Disable
+    );
+}

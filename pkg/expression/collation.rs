@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2020 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
 //
@@ -444,8 +445,12 @@ pub(crate) fn deriveCollation(
         | ast::Replace
         | ast::Substring
         | ast::Mid
-        | ast::Translate => return derive(vec![args[0].as_ref()], retType),
-        ast::InsertFunc => return derive(vec![args[0].as_ref(), args[3].as_ref()], retType),
+        | ast::Translate
+        | "mask_full"
+        | "mask_null" => return derive(vec![args[0].as_ref()], retType),
+        ast::InsertFunc | "mask_partial" => {
+            return derive(vec![args[0].as_ref(), args[3].as_ref()], retType);
+        }
         ast::Lpad | ast::Rpad => return derive(vec![args[0].as_ref(), args[2].as_ref()], retType),
         ast::Elt | ast::ExportSet | ast::MakeSet => {
             return derive(args[1..].iter().map(|a| a.as_ref()).collect(), retType);
