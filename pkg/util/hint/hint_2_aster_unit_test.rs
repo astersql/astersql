@@ -526,3 +526,82 @@ fn test_parse_plan_hints_commit_ae5be69() {
     assert!(normalized.contains("`db2`.`x`"), "{normalized}");
     assert!(normalized.contains("`db3`.`x`"), "{normalized}");
 }
+
+#[test]
+fn TestParseSkipScanHints() {
+    let (hints, errors) = parser::ParseHint(
+        "/*+ USE_INDEX(employee_salary, idx_use) IGNORE_INDEX(employee_salary, idx_ignore) SKIP_SCAN(employee_salary, idx_dept_salary) NO_SKIP_SCAN(employee_salary, idx_dept_salary) */",
+        parser::mysql::SQLMode::default(),
+        parser::Pos {
+            Line: 1,
+            Col: 0,
+            Offset: 0,
+        },
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut warnings = Warnings::default();
+    let (plan, _) = ParsePlanHints(
+        hints.into_iter().map(|hint| *hint).collect(),
+        0,
+        "test".into(),
+        &mut NewQBHintHandler(None),
+        false,
+        false,
+        false,
+        false,
+        &mut warnings,
+    )
+    .unwrap();
+    assert!(warnings.text.is_empty());
+    for list in [&plan.SkipScan, &plan.NoSkipScan] {
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].TblName.L, "employee_salary");
+        let index = list[0].IndexHint.as_ref().unwrap();
+        assert_eq!(index.IndexNames[0].L, "idx_dept_salary");
+        assert_eq!(index.HintType, ast::HintUse);
+        assert_eq!(index.HintScope, ast::HintForScan);
+    }
+    assert_eq!(
+        CollectUnmatchedHintWarnings(&plan),
+        [
+            "use_index(test.employee_salary, idx_use) is inapplicable, check whether the table(test.employee_salary) exists",
+            "ignore_index(test.employee_salary, idx_ignore) is inapplicable, check whether the table(test.employee_salary) exists",
+            "skip_scan(test.employee_salary, idx_dept_salary) is inapplicable, check whether the table(test.employee_salary) exists",
+            "no_skip_scan(test.employee_salary, idx_dept_salary) is inapplicable, check whether the table(test.employee_salary) exists",
+        ]
+    );
+}
+
+#[test]
+fn skip_scan_preserves_qualified_table_and_partitions() {
+    let (hints, errors) = parser::ParseHint(
+        "/*+ NO_SKIP_SCAN(test.t1@sel_1 partition(p0) idx1) */",
+        parser::mysql::SQLMode::default(),
+        parser::Pos {
+            Line: 1,
+            Col: 0,
+            Offset: 0,
+        },
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        RestoreTableOptimizerHint(&hints[0]),
+        "no_skip_scan(`test`.`t1`@`sel_1` partition(`p0`) `idx1`)"
+    );
+    let (mut plan, _) = ParsePlanHints(
+        hints.into_iter().map(|hint| *hint).collect(),
+        0,
+        "other".into(),
+        &mut NewQBHintHandler(None),
+        false,
+        false,
+        false,
+        false,
+        &mut Warnings::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.NoSkipScan[0].DBName.L, "test");
+    assert_eq!(plan.NoSkipScan[0].Partitions[0].L, "p0");
+    plan.NoSkipScan[0].Matched = true;
+    assert!(CollectUnmatchedHintWarnings(&plan).is_empty());
+}

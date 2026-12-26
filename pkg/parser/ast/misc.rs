@@ -3114,6 +3114,8 @@ impl TableOptimizerHint {
                 | "force_index"
                 | "order_index"
                 | "no_order_index"
+                | "skip_scan"
+                | "no_skip_scan"
                 | "index_lookup_pushdown"
                 | "no_index_lookup_pushdown",
                 _,

@@ -98,6 +98,8 @@ pub const HintTiFlash: &str = "tiflash";
 pub const HintTiKV: &str = "tikv";
 /// 使用 Index Merge。
 pub const HintIndexMerge: &str = "use_index_merge";
+pub const HintSkipScan: &str = "skip_scan";
+pub const HintNoSkipScan: &str = "no_skip_scan";
 /// 时间范围 hint。
 pub const HintTimeRange: &str = "time_range";
 /// 不写入计划缓存。
@@ -762,6 +764,8 @@ pub struct PlanHints {
     pub ShuffleJoin: Vec<HintedTable>, // shuffle_join
     pub IndexHintList: Vec<HintedIndex>, // use_index, ignore_index
     pub IndexMergeHintList: Vec<HintedIndex>, // use_index_merge
+    pub SkipScan: Vec<HintedIndex>,
+    pub NoSkipScan: Vec<HintedIndex>,
     pub TiFlashTables: Vec<HintedTable>, // isolation_read_engines(xx=tiflash)
     pub TiFlashLMFilters: Vec<HintedColumn>,
     pub TiKVTables: Vec<HintedTable>, // isolation_read_engines(xx=tikv)
@@ -1073,6 +1077,8 @@ pub fn ParsePlanHints(
             | HintNoOrderIndex
             | HintIndexLookUpPushDown
             | HintIndexMerge
+            | HintSkipScan
+            | HintNoSkipScan
             | HintTiFlashLMFilter
             | HintLeading => {
                 if hint.Tables.is_empty() {
@@ -1332,9 +1338,14 @@ pub fn ParsePlanHints(
                 )),
                 _ => {}
             },
-            HintIndexMerge => {
+            HintIndexMerge | HintSkipScan | HintNoSkipScan => {
                 let (dbName, _) = first_table_scope();
-                p.IndexMergeHintList.push(HintedIndex {
+                let indexes = match hint.HintName.L.as_str() {
+                    HintSkipScan => &mut p.SkipScan,
+                    HintNoSkipScan => &mut p.NoSkipScan,
+                    _ => &mut p.IndexMergeHintList,
+                };
+                indexes.push(HintedIndex {
                     DBName: dbName,
                     TblName: hint.Tables[0].TableName.clone(),
                     Partitions: hint.Tables[0].PartitionList.clone(),
@@ -1591,14 +1602,14 @@ pub fn ExtractUnmatchedTables(hintTables: Vec<HintedTable>) -> Vec<String> {
 /// 汇总 index/join/storage 未命中 warning。
 pub fn CollectUnmatchedHintWarnings(hintInfo: &PlanHints) -> Vec<String> {
     let mut warnings = Vec::new();
-    warnings.extend(collectUnmatchedIndexHintWarning(
-        hintInfo.IndexHintList.clone(),
-        false,
-    ));
-    warnings.extend(collectUnmatchedIndexHintWarning(
-        hintInfo.IndexMergeHintList.clone(),
-        true,
-    ));
+    for (indexes, name) in [
+        (&hintInfo.IndexHintList, ""),
+        (&hintInfo.IndexMergeHintList, HintIndexMerge),
+        (&hintInfo.SkipScan, HintSkipScan),
+        (&hintInfo.NoSkipScan, HintNoSkipScan),
+    ] {
+        warnings.extend(collectUnmatchedIndexHintWarning(indexes, name));
+    }
     for column_hint in &hintInfo.TiFlashLMFilters {
         if !column_hint.Matched {
             warnings.push(format!("{}({}) is inapplicable, check whether the table({}.{}) exists",
@@ -1664,16 +1675,16 @@ pub fn CollectUnmatchedHintWarnings(hintInfo: &PlanHints) -> Vec<String> {
 
 /// 收集未匹配的 index hint warning。
 pub fn collectUnmatchedIndexHintWarning(
-    indexHints: Vec<HintedIndex>,
-    usedForIndexMerge: bool,
+    indexHints: &[HintedIndex],
+    hintType: &str,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     for hint in indexHints {
         if !hint.Matched {
-            let hintTypeString = if usedForIndexMerge {
-                HintIndexMerge.to_string()
-            } else {
+            let hintTypeString = if hintType.is_empty() {
                 hint.HintTypeString()
+            } else {
+                hintType.to_string()
             };
             let errMsg = format!(
                 "{}({}) is inapplicable, check whether the table({}.{}) exists",

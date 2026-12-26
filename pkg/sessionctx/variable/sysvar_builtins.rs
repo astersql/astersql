@@ -561,6 +561,16 @@ fn register_compatibility_vars() {
         Ok(())
     }));
     RegisterSysVar(adaptive_limit_scan);
+    let mut skip_scan = bool_var(
+        vardef::TiDBOptEnableSkipScan,
+        vardef::DefOptEnableSkipScan,
+        scope_both(),
+    );
+    skip_scan.SetSession = Some(Arc::new(|vars, value| {
+        vars.SetEnableSkipScan(TiDBOptOn(value));
+        Ok(())
+    }));
+    RegisterSysVar(skip_scan);
     // Keep the global values readable for old configurations. No setter
     // should start a worker or change retention of existing rows.
     const REMOVED_STATS_WARNING: &str =

@@ -35,6 +35,21 @@ struct HintCase {
 /// 表驱动校验 ParseHint：诊断子串命中且 hint 名与期望摘要首词一致。
 #[test]
 fn test_parse_hint() {
+    let hints = parse_ok(
+        "SKIP_SCAN(employee_salary, idx_dept_salary) NO_SKIP_SCAN(employee_salary, idx_dept_salary)",
+    );
+    assert_eq!(hints.len(), 2);
+    for (hint, name) in hints.iter().zip(["SKIP_SCAN", "NO_SKIP_SCAN"]) {
+        assert_eq!(hint.HintName.O, name);
+        assert_eq!(hint.Tables.len(), 1);
+        assert_eq!(hint.Tables[0].TableName.O, "employee_salary");
+        assert_eq!(hint.Indexes.len(), 1);
+        assert_eq!(hint.Indexes[0].O, "idx_dept_salary");
+    }
+    let identifiers = parse_ok("SKIP_SCAN(skip_scan no_skip_scan)");
+    assert_eq!(identifiers[0].Tables[0].TableName.L, "skip_scan");
+    assert_eq!(identifiers[0].Indexes[0].L, "no_skip_scan");
+
     let test_cases = vec![
         HintCase {
             input: "",

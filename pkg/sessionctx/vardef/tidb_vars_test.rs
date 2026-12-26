@@ -22,6 +22,12 @@ use std::thread;
 use astersql_sessionctx_vardef::*;
 
 #[test]
+fn test_tidb_vars_commit_f840673() {
+    assert_eq!(TiDBOptEnableSkipScan, "tidb_opt_enable_skip_scan");
+    assert!(!DefOptEnableSkipScan);
+}
+
+#[test]
 fn test_tidb_vars_commit_47dc121() {
     assert_eq!(DefTiDBRedactLog, On);
 }

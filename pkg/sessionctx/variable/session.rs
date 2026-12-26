@@ -713,6 +713,7 @@ pub struct SessionVars {
     pub EnableSharedLockUpgrade: bool,
     /// Enables statement-local adaptive admission for early-stop ordered LIMIT scans.
     pub EnableAdaptiveLimitScan: bool,
+    enable_skip_scan: bool,
     pub SelectLimit: u64,
     pub UserVars: UserVars,
     systems: HashMap<String, String>,
@@ -935,6 +936,7 @@ impl SessionVars {
             ForeignKeyCheckInSharedLock: vardef::DefTiDBForeignKeyCheckInSharedLock,
             EnableSharedLockUpgrade: vardef::DefTiDBEnableSharedLockUpgrade,
             EnableAdaptiveLimitScan: vardef::DefTiDBEnableAdaptiveLimitScan,
+            enable_skip_scan: vardef::DefOptEnableSkipScan,
             SelectLimit: u64::MAX,
             UserVars: UserVars::new(),
             systems: HashMap::new(),
@@ -1585,6 +1587,15 @@ impl SessionVars {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .SetSystemVarWithRelaxedValidation(name, value)
     }
+    pub fn GetEnableSkipScan(&self) -> bool {
+        self.RecordRelevantOptVar(vardef::TiDBOptEnableSkipScan);
+        self.enable_skip_scan
+    }
+
+    pub fn SetEnableSkipScan(&mut self, enabled: bool) {
+        self.enable_skip_scan = enabled;
+    }
+
     /// 记录本语句相关的优化器变量名。
     pub fn RecordRelevantOptVar(&self, name: &str) {
         if !self

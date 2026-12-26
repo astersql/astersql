@@ -430,6 +430,8 @@ pub fn RestoreTableOptimizerHint(hint: &ast::TableOptimizerHint) -> String {
         | "force_index"
         | "order_index"
         | "no_order_index"
+        | "skip_scan"
+        | "no_skip_scan"
         | "index_lookup_pushdown"
         | "no_index_lookup_pushdown" => {
             if let Some(table) = hint.Tables.first() {

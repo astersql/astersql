@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2016 PingCAP, Inc.
 // Licensed under the Apache License, Version 2.0.
 // Copyright 2026 AsterSQL.
@@ -148,6 +149,37 @@ fn test_sensitive_statement() {
 /// 测试：验证 table_optimizer_hint_restore 行为与 Go 对照一致。
 #[test]
 fn test_table_optimizer_hint_restore() {
+    let mut qualified = HintTable::new("test", "t1");
+    qualified.qb_name = "sel_1".into();
+    qualified.partitions = vec!["p0".into()];
+    for (name, table, index, expected) in [
+        (
+            "skip_scan",
+            HintTable::bare("t1"),
+            "idx1",
+            "SKIP_SCAN(`t1` `idx1`)",
+        ),
+        (
+            "no_skip_scan",
+            qualified,
+            "idx1",
+            "NO_SKIP_SCAN(`test`.`t1`@`sel_1` PARTITION(`p0`) `idx1`)",
+        ),
+        (
+            "skip_scan",
+            HintTable::bare("skip_scan"),
+            "no_skip_scan",
+            "SKIP_SCAN(`skip_scan` `no_skip_scan`)",
+        ),
+    ] {
+        let hint = TableOptimizerHint {
+            hint_name: name.into(),
+            tables: vec![table],
+            indexes: vec![index.into()],
+            ..Default::default()
+        };
+        assert_eq!(hint.restore().unwrap(), expected);
+    }
     for name in [
         "use_index",
         "force_index",

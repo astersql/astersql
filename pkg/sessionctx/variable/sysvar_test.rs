@@ -612,6 +612,26 @@ fn TestMaxExecutionTime() {
 }
 
 #[test]
+fn TestTiDBOptEnableSkipScan() {
+    let (mut vars, _) = session();
+    let variable = sysvar(vardef::TiDBOptEnableSkipScan);
+    assert_eq!(variable.Scope, vardef::ScopeGlobal | vardef::ScopeSession);
+    assert_eq!(variable.Value, vardef::Off);
+    assert_eq!(variable.Type, vardef::TypeBool);
+    assert!(variable.IsHintUpdatableVerified);
+    assert!(!vars.GetEnableSkipScan());
+    vars.ResetRelevantOptVarsAndFixes(true);
+    variable.SetSessionFromHook(&mut vars, vardef::On).unwrap();
+    assert!(vars.GetEnableSkipScan());
+    assert_eq!(
+        vars.RelevantOptVarsAndFixes().0,
+        vec![vardef::TiDBOptEnableSkipScan]
+    );
+    variable.SetSessionFromHook(&mut vars, vardef::Off).unwrap();
+    assert!(!vars.GetEnableSkipScan());
+}
+
+#[test]
 fn TestDMLMaxExecutionTime() {
     let (mut vars, _) = session();
     let variable = sysvar(vardef::TiDBDMLMaxExecutionTime);

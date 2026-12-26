@@ -466,6 +466,9 @@ pub const TiDBAnalyzeDistSQLScanConcurrency: &str = "tidb_analyze_distsql_scan_c
 // TiDBOptInSubqToJoinAndAgg is used to enable/disable the optimizer rule of rewriting IN subquery.
 pub const TiDBOptInSubqToJoinAndAgg: &str = "tidb_opt_insubq_to_join_and_agg";
 
+// TiDBOptEnableSkipScan controls whether the optimizer can use skip index scan.
+pub const TiDBOptEnableSkipScan: &str = "tidb_opt_enable_skip_scan";
+
 // TiDBOptPreferRangeScan is used to enable/disable the optimizer to always prefer range scan over table scan, ignoring their costs.
 pub const TiDBOptPreferRangeScan: &str = "tidb_opt_prefer_range_scan";
 
@@ -1692,6 +1695,7 @@ pub const DefOptIndexJoinMaxScanRowsRatio: f64 = 0.0;
 pub const DefOptSelectivityFactor: f64 = 0.8;
 pub const DefOptForceInlineCTE: bool = false;
 pub const DefOptInSubqToJoinAndAgg: bool = true;
+pub const DefOptEnableSkipScan: bool = false;
 pub const DefOptPreferRangeScan: bool = true;
 pub const DefOptEnableNoDecorrelateInSelect: bool = false;
 pub const DefOptEnableAlternativeLogicalPlans: bool = false;
