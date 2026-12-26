@@ -138,7 +138,7 @@ pub struct ReaderOption {
 
 /// 为支持服务端复制的存储提供扩展能力。
 pub trait Copier {
-    /// 按 CopySpec 将源存储对象复制到当前外部存储。
+    /// 调用方须确保两端属于同一对象存储服务，服务端只用源桶和键定位对象。
     fn CopyFrom(&self, ctx: &Context, external: &dyn Storage, spec: CopySpec) -> Result<()>;
 }
 

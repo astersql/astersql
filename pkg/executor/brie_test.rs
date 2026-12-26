@@ -528,3 +528,28 @@ fn port_cb395494e6_brie_rejects_malformed_query_without_secret_leak() {
         assert!(!error.contains("secret-value"));
     }
 }
+
+#[test]
+fn TestBRIEBuilderOptionsTOS() {
+    let mut builder = executorBuilder {
+        runtime: Arc::new(MockRuntime::default()),
+        sessionID: 1,
+        error: None,
+    };
+    let mut stmt = statement(brieKind::Backup, vec![]);
+    stmt.storage="tos://bucket/prefix?region=cn-beijing&access-key=ak-1&secret-access-key=private-secret&session-token=private-token".into();
+    let crate::brie::brieExecutor::Main(exec) = builder.buildBRIE(&mut stmt).unwrap() else {
+        panic!()
+    };
+    let cfg = exec.backupCfg.unwrap().common;
+    let s3 = cfg.backendOptions.s3;
+    assert_eq!(cfg.storage, "tos://bucket/prefix");
+    assert_eq!(s3.region, "cn-beijing");
+    assert_eq!(s3.access_key, "ak-1");
+    assert_eq!(s3.secret_access_key, "private-secret");
+    assert_eq!(s3.session_token, "private-token");
+    let info = exec.info.unwrap();
+    let info = info.lock().unwrap();
+    assert_eq!(info.storage, cfg.storage);
+    assert!(!info.query.contains("private-"));
+}

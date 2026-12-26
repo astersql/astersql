@@ -25,7 +25,9 @@ use crate::stubs::{BackendOptions, Context, Error, Result, color_hi_red};
 use astersql_objstore::parse::{
     AzureBlobStorage, BackendOptions as ObjstoreBackendOptions, Gcs, S3, StorageBackend,
 };
-use astersql_objstore::storage::{Context as StorageContext, New, Options as StorageOptions};
+use astersql_objstore::storage::{
+    Context as StorageContext, NewWithMutableBackend, Options as StorageOptions,
+};
 
 /// CLI 入口：委托 `runEncode`，保持与 Go 同名公开函数签名语义。
 pub fn Base64ify(ctx: Context, cfg: Base64ifyConfig) -> Result<()> {
@@ -38,12 +40,12 @@ pub fn runEncode(ctx: Context, cfg: Base64ifyConfig) -> Result<()> {
     let storage_ctx = StorageContext::from_cancellation_flag(ctx.cancellation_flag());
     let backend_options = to_objstore_backend_options(&cfg.BackendOptions);
     // 与 Go `objstore.ParseBackend` 对齐：只解析，不立刻读对象。
-    let s = parse_backend(&cfg.StorageURI, &backend_options)?;
+    let mut s = parse_backend(&cfg.StorageURI, &backend_options)?;
 
     // New 用于验证后端可达；选项与 Go storeapi.Options 一致。
-    let store = New(
+    let store = NewWithMutableBackend(
         &storage_ctx,
-        &s,
+        &mut s,
         Some(&StorageOptions {
             send_credentials: cfg.LoadCerd,
             check_s3_object_lock_options: true,
@@ -187,7 +189,7 @@ fn marshal_azure(value: &AzureBlobStorage) -> Vec<u8> {
     output
 }
 
-fn marshal_backend(backend: &StorageBackend) -> Vec<u8> {
+pub(crate) fn marshal_backend(backend: &StorageBackend) -> Vec<u8> {
     let (field, nested) = match backend {
         StorageBackend::Noop => (1, Vec::new()),
         StorageBackend::Local(local) => {

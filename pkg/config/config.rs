@@ -1530,7 +1530,7 @@ impl Config {
         if !self.metering_storage_uri.is_empty() {
             let uri = url::Url::parse(&self.metering_storage_uri)
                 .map_err(|error| message(format!("invalid metering-storage-uri: {error}")))?;
-            if !matches!(uri.scheme(), "s3" | "azure") || uri.host_str().is_none() {
+            if !matches!(uri.scheme(), "s3" | "tos" | "azure") || uri.host_str().is_none() {
                 return Err(message("invalid metering-storage-uri"));
             }
         }

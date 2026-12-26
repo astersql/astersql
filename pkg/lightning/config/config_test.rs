@@ -315,6 +315,7 @@ fn test_check_and_adjust_file_path() {
         (format!("local://{slash_path}"), slash_path),
         ("s3://bucket_name".into(), "".into()),
         ("s3://bucket_name/path/to/dir".into(), "/path/to/dir".into()),
+        ("tos://bucketname/path/to/dir?region=cn-beijing".into(), "/path/to/dir".into()),
         ("oss://bucketname".into(), "".into()),
         ("oss://bucketname/path/to/dir".into(), "/path/to/dir".into()),
         (

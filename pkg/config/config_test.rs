@@ -888,6 +888,12 @@ fn test_metering() {
     // 元组含义：(存储 URI, 期望协议, 期望 bucket, 期望路径前缀)
     for (uri, scheme, bucket, prefix) in [
         (
+            "tos://test-bucket/test-prefix?region-id=test-region",
+            "tos",
+            "test-bucket",
+            "/test-prefix",
+        ),
+        (
             "s3://test-bucket/test-prefix?region-id=test-region",
             "s3",
             "test-bucket",
@@ -907,6 +913,13 @@ fn test_metering() {
         assert_eq!(parsed.scheme(), scheme);
         assert_eq!(parsed.host_str().unwrap(), bucket);
         assert_eq!(parsed.path(), prefix);
+        if scheme == "tos" {
+            assert!(
+                parsed
+                    .query_pairs()
+                    .any(|(k, v)| k == "region-id" && v == "test-region")
+            );
+        }
     }
 }
 

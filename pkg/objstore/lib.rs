@@ -48,6 +48,7 @@ pub mod noop;
 pub mod parse;
 /// Storage trait、选项与工厂等核心类型。
 pub mod storage;
+pub mod tosstore;
 
 #[cfg(test)]
 /// AzBlob 相关 Aster 单元测试夹具。

@@ -25,7 +25,7 @@ pub(crate) fn storage_url_for_restore_hash(raw_url: &str) -> String {
         return InvalidURLPlaceholder.to_owned();
     };
     let keys: &[&str] = match parsed.scheme() {
-        "s3" | "ks3" | "oss" => &[
+        "s3" | "ks3" | "oss" | "tos" => &[
             "access-key",
             "secret-access-key",
             "session-token",

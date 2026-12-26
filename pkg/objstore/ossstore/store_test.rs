@@ -538,3 +538,32 @@ fn test_newoss_storage_commit_3c21da0() {
         assert_eq!(backend, original);
     }
 }
+
+#[test]
+fn TestCopyFromBetweenOSSAndS3CompatibleOSS() {
+    struct CompatibleSource;
+    impl s3like::BucketPrefixProvider for CompatibleSource {
+        fn GetBucketPrefix(&self) -> storeapi::BucketPrefix {
+            storeapi::NewBucketPrefix("src-bucket", "src")
+        }
+    }
+    let api = Arc::new(MemoryOssApi::default());
+    api.objects.lock().unwrap().insert(
+        ("src-bucket".into(), "src/file.sst".into()),
+        b"payload".to_vec(),
+    );
+    let dst = new_store(api.clone(), "dst-bucket", "dst");
+    dst.CopyFrom(
+        &Default::default(),
+        &CompatibleSource,
+        &storeapi::CopySpec {
+            From: "file.sst".into(),
+            To: "file.sst".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        api.object("dst-bucket", "dst/file.sst").unwrap(),
+        b"payload"
+    );
+}

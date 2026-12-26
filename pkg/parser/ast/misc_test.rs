@@ -599,6 +599,10 @@ fn test_redact_url() {
             "ks3://bucket/file?secret-access-key=xxxxxx",
         ),
         (
+            "tos://bucket/file?region=cn-beijing&session-token=fake",
+            "tos://bucket/file?region=cn-beijing&session-token=xxxxxx",
+        ),
+        (
             "oss://bucket/file?access-key=123",
             "oss://bucket/file?access-key=xxxxxx",
         ),

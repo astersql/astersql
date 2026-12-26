@@ -250,6 +250,15 @@ fn test_format_backend_url() {
         (StorageBackend::Noop, "noop:///"),
         (
             StorageBackend::S3(S3 {
+                bucket: "bucket".into(),
+                prefix: "/some prefix/".into(),
+                provider: "tos-sdk".into(),
+                ..Default::default()
+            }),
+            "tos://bucket/some%20prefix/",
+        ),
+        (
+            StorageBackend::S3(S3 {
                 bucket: "bucket".to_owned(),
                 prefix: "/some prefix/".to_owned(),
                 endpoint: "https://s3.example.com/".to_owned(),
@@ -661,6 +670,30 @@ fn test_parse_backend() {
 /// AWS endpoint 或显式 false 关闭 path-style；显式 true 则开启。
 #[test]
 fn test_s3_default_force_style_path() {
+    assert!(crate::parse::IsS3Like(
+        &ParseRawURL("tos://bucket").unwrap()
+    ));
+    for (uri, want) in [
+        ("s3://bucket?provider=volcengine", false),
+        (
+            "s3://bucket/prefix?provider=volcengine&endpoint=https://tos-s3-cn-beijing.volces.com&force-path-style=true",
+            true,
+        ),
+        (
+            "s3://bucket/prefix?provider=volcengine&endpoint=https://tos-s3-cn-beijing.volces.com&force_path_style=true",
+            true,
+        ),
+        (
+            "tos://bucket?provider=aws&force-path-style=true&sse-kms-context=%7B%7D",
+            false,
+        ),
+    ] {
+        let backend = s3(ParseBackend(uri, None).unwrap());
+        assert_eq!(backend.force_path_style, want);
+        if uri.starts_with("tos:") {
+            assert_eq!(backend.provider, "tos-sdk");
+        }
+    }
     assert!(
         !s3(ParseBackend(
             "s3://bucket3/prefix/path?endpoint=http://xxx.amazonaws.com",

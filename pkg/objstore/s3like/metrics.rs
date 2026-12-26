@@ -28,6 +28,7 @@ pub const BackendS3: &str = BACKEND_S3;
 /// 后端标签：阿里云 OSS。
 pub const BACKEND_OSS: &str = "oss";
 pub const BackendOSS: &str = BACKEND_OSS;
+pub const BackendTOS: &str = "tos";
 /// 后端标签：金山云 KS3。
 pub const BACKEND_KS3: &str = "ks3";
 pub const BackendKS3: &str = BACKEND_KS3;

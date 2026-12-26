@@ -40,6 +40,7 @@ fn test_malformed_endpoint_does_not_leak_credentials() {
             ("s3", "S3"),
             ("ks3", "S3"),
             ("oss", "S3"),
+            ("tos", "S3"),
         ] {
             let backend = ParseBackend(&format!("{scheme}://bucket/prefix?{query}"), None);
             let error = match scheme {
@@ -89,5 +90,26 @@ fn test_malformed_endpoint_does_not_leak_credentials() {
             }
             assert!(format!("{error:#}").contains("BR:ExternalStorage:ErrStorageInvalidConfig"));
         }
+    }
+}
+
+#[test]
+fn TestMalformedS3BackendDoesNotLeakCredentials() {
+    for endpoint in [
+        "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIG",
+        "https://host:badport/?FAKE_SIG",
+        "https://host/path/FAKE_SIG",
+    ] {
+        let backend = StorageBackend::S3(crate::parse::S3 {
+            bucket: "bucket".into(),
+            provider: s3like::TOSProvider.into(),
+            endpoint: endpoint.into(),
+            ..Default::default()
+        });
+        let err = crate::storage::NewWithDefaultOpt(&Default::default(), &backend)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("invalid TOS endpoint URL"));
+        assert!(!format!("{err:?}").contains("FAKE_"));
     }
 }

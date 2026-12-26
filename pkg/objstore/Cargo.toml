@@ -10,6 +10,10 @@ path = "lib.rs"
 doctest = false
 
 [dependencies]
+berrors = { package = "astersql-br-pkg-errors", path = "../../br/pkg/errors" }
+hmac = "0.12"
+md-5 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 s3like = { package = "astersql-objstore-s3like", path = "s3like" }
 parser-ast = { package = "astersql-parser-ast", path = "../parser/ast" }
 anyhow = "1"

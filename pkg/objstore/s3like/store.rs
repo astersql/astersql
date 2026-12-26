@@ -589,7 +589,7 @@ impl S3BackendOptions {
     pub fn SetForcePathStyle(&mut self, rawURL: &str) {
         if matches!(self.Provider.as_str(), "alibaba" | "netease" | "tencent")
             || self.UseAccelerateEndpoint
-            || useVirtualHostStyleForAWSS3(self, rawURL)
+            || useVirtualHostStyleByDefault(self, rawURL)
         {
             self.ForcePathStyle = false;
         }
@@ -618,15 +618,17 @@ fn trimOneSlash(value: &str) -> String {
     value.strip_suffix('/').unwrap_or(value).to_owned()
 }
 
-/// 判断 AWS S3 是否应使用 virtual-host 风格寻址。
-fn useVirtualHostStyleForAWSS3(options: &S3BackendOptions, rawURL: &str) -> bool {
+/// 判断是否应使用 virtual-host 风格寻址。
+fn useVirtualHostStyleByDefault(options: &S3BackendOptions, rawURL: &str) -> bool {
     if rawURL.is_empty()
         || rawURL.contains("force-path-style")
         || rawURL.contains("force_path_style")
     {
         return false;
     }
-    options.Provider == "aws" || options.Endpoint.contains(domainAWS) || !options.RoleARN.is_empty()
+    matches!(options.Provider.as_str(), "aws" | "volcengine")
+        || options.Endpoint.contains(domainAWS)
+        || !options.RoleARN.is_empty()
 }
 
 /// 向 FlagSet 注册实验性/正式 S3 后端参数。

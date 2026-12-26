@@ -755,7 +755,30 @@ fn TestClassicS3ExternalID() {
 #[test]
 #[allow(non_snake_case)]
 fn TestNextGenS3ExternalID() {
+    use astersql_objstore::{parse::ParseBackend, storage};
+    use astersql_planner_core::planbuilder::checkNextGenS3PathWithSem;
     use astersql_planner_core::planbuilder::{checkStarterS3Path, processNextGenS3PathWithSem};
+    assert!(
+        checkNextGenS3PathWithSem("tos://bucket?role-arn=arn")
+            .unwrap_err()
+            .0
+            .contains("TOS with role ARN")
+    );
+    for scheme in ["s3", "oss", "tos"] {
+        let mut path =
+            format!("{scheme}://bucket?region=cn-beijing&access-key=ak&secret-access-key=sk");
+        if astersql_config_deploymode::IsStarter() {
+            path.push_str("&external-id=allowed");
+        }
+        let resolved = processNextGenS3PathWithSem(&path).unwrap();
+        assert_eq!(plan_for_resolved_path(&resolved), resolved);
+        if scheme == "tos" {
+            let backend = ParseBackend(&resolved, None).unwrap();
+            storage::New(&storage::Context::default(), &backend, None)
+                .unwrap()
+                .Close();
+        }
+    }
     for key in ["external-id", "external_id"] {
         let path = format!("s3://bucket/file.csv?role-arn=role&{key}=allowed");
         checkStarterS3Path(&path).unwrap();

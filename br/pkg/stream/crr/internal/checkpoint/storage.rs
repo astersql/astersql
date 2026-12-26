@@ -334,7 +334,7 @@ pub(crate) fn validate_incremental_meta_scan_storage(raw_uri: &str) -> Result<()
     };
     match scheme.as_str() {
         // 这些后端在 BR 栈中均支持 StartAfter/续列。
-        "s3" | "oss" | "file" | "gcs" => Ok(()),
+        "s3" | "oss" | "tos" | "file" | "gcs" => Ok(()),
         "" => Err(Error::new(format!(
             "upstream storage uri {raw_uri:?} has empty scheme"
         ))),

@@ -6105,6 +6105,7 @@ name = "astersql-objstore"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "astersql-br-pkg-errors",
  "astersql-objstore-objectio",
  "astersql-objstore-s3like",
  "astersql-objstore-storeapi",
@@ -6115,11 +6116,14 @@ dependencies = [
  "crossbeam-channel",
  "flate2",
  "futures",
+ "hmac 0.12.1",
  "hostname",
  "http 1.5.0",
  "libc",
+ "md-5 0.10.6",
  "object_store",
  "rand 0.8.8",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "serial_test",

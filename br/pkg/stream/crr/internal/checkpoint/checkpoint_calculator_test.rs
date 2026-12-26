@@ -71,7 +71,7 @@ fn test_child_timeout_does_not_extend_parent_deadline() {
 // TestCheckpointCalculatorValidatesMetaScanStorage 对应 Go：允许支持 StartAfter 的 upstream storage。
 #[test]
 fn test_checkpoint_calculator_validates_meta_scan_storage() {
-    for scheme in ["s3", "file", "gcs", "oss", "azure"] {
+    for scheme in ["s3", "file", "gcs", "oss", "tos", "azure"] {
         let upstream = RecordingUpstreamStorage::with_uri(
             MemStorage::new("file:///tmp/upstream"),
             &format!("{scheme}://bucket/prefix/"),

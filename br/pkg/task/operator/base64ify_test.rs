@@ -51,3 +51,31 @@ fn base64ify_uses_backuppb_protobuf_wire_format() {
         "OhMSCWNvbnRhaW5lchoGcHJlZml4"
     );
 }
+
+#[test]
+fn base64ify_tos_forwards_credentials_only_when_requested() {
+    use astersql_objstore::{
+        parse::ParseBackend,
+        storage::{NewWithMutableBackend, Options},
+    };
+    for send in [false, true] {
+        let mut q=ParseBackend("tos://bucket/prefix?region=cn-beijing&access-key=test-id&secret-access-key=test-secret&session-token=test-token",None).unwrap();
+        NewWithMutableBackend(
+            &Default::default(),
+            &mut q,
+            Some(&Options {
+                send_credentials: send,
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+        .Close();
+        let bytes = crate::base64ify::marshal_backend(&q);
+        for value in ["test-id", "test-secret", "test-token"] {
+            assert_eq!(
+                bytes.windows(value.len()).any(|w| w == value.as_bytes()),
+                send
+            );
+        }
+    }
+}

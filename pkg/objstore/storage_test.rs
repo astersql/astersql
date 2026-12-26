@@ -288,3 +288,17 @@ fn test_new_hdfs_storage_ignores_cancelled_context() {
     let storage = NewWithDefaultOpt(&ctx, &backend).unwrap();
     assert!(storage.as_any().is::<HDFSStorage>());
 }
+
+#[test]
+fn TestNewTOSStorage() {
+    let ctx = Context::default();
+    let mut options = crate::parse::BackendOptions::default();
+    options.s3.access_key = "test-id".into();
+    options.s3.secret_access_key = "sk".into();
+    let backend = ParseBackend("tos://bucket/prefix?region=cn-beijing", Some(&options)).unwrap();
+    let s = NewWithDefaultOpt(&ctx, &backend).unwrap();
+    assert!(s.as_any().is::<crate::tosstore::TOSStore>());
+    assert_eq!(s.URI(), "tos://bucket/prefix/");
+    s.Close();
+    assert!(s.PresignFile(&ctx, "x", Duration::from_secs(3)).is_err());
+}

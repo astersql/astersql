@@ -792,6 +792,15 @@ fn test_hash() {
         }
     }
 
+    let tos_hash = |key: &str| {
+        let mut cfg = base.clone();
+        cfg.Config.Storage = format!(
+            "tos://bucket/prefix?access-key={key}&secret-access-key={key}&session-token={key}"
+        );
+        cfg.Hash(FullRestoreCmd).unwrap()
+    };
+    assert_eq!(tos_hash("old"), tos_hash("new"));
+
     // Go ast.RedactURL 使凭据轮换不破坏 checkpoint Hash。
     let mut secret_a = base.clone();
     secret_a.Config.Storage =

@@ -26,6 +26,7 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+pub use s3like::TOSProvider;
 /// 阿里云 OSS SDK 提供者标识，写入 S3 兼容后端的 `provider` 字段。
 pub const OSSProvider: &str = "oss-sdk";
 /// 金山云 KS3 SDK 提供者标识。
@@ -354,7 +355,7 @@ fn parseBackend(
         "noop" => Ok(StorageBackend::Noop),
         "memstore" => Ok(StorageBackend::MemStore),
         // S3 兼容：host 为 bucket，path 为 prefix；ks3/oss 写入对应 provider。
-        "s3" | "ks3" | "oss" => {
+        "s3" | "ks3" | "oss" | "tos" => {
             require_bucket(url, &effective_raw_url, "s3")?;
             let mut backend_options =
                 options
@@ -364,7 +365,12 @@ fn parseBackend(
                         ..S3BackendOptions::default()
                     });
             ExtractQueryParameters(url, &mut backend_options)?;
-            backend_options.SetForcePathStyle(&effective_raw_url);
+            if url.scheme == "tos" {
+                backend_options.provider = TOSProvider.into();
+                backend_options.force_path_style = false;
+            } else {
+                backend_options.SetForcePathStyle(&effective_raw_url);
+            }
             let mut s3 = S3 {
                 bucket: url.host.clone(),
                 prefix: url.path.trim_matches('/').to_owned(),
@@ -543,14 +549,14 @@ impl S3BackendOptions {
     /// 按厂商/加速域名/显式参数决定是否使用 path-style 寻址。
     pub fn SetForcePathStyle(&mut self, raw_url: &str) {
         let explicit = raw_url.contains("force-path-style") || raw_url.contains("force_path_style");
-        // AWS 虚拟主机风格：未显式指定时关闭 force-path-style。
-        let aws_virtual_host = !explicit
-            && (self.provider == "aws"
+        // AWS 和火山引擎虚拟主机风格：未显式指定时关闭 force-path-style。
+        let default_virtual_host = !explicit
+            && (matches!(self.provider.as_str(), "aws" | "volcengine")
                 || self.endpoint.contains("amazonaws.com")
                 || !self.role_arn.is_empty());
         if matches!(self.provider.as_str(), "alibaba" | "netease" | "tencent")
             || self.use_accelerate_endpoint
-            || aws_virtual_host
+            || default_virtual_host
         {
             self.force_path_style = false;
         }
@@ -700,6 +706,7 @@ pub fn FormatBackendURL(backend: &StorageBackend) -> String {
         StorageBackend::S3(s3) => {
             let scheme = match s3.provider.as_str() {
                 OSSProvider => "oss",
+                TOSProvider => "tos",
                 KS3SDKProvider => "ks3",
                 _ => "s3",
             };
@@ -738,7 +745,7 @@ pub fn IsLocal(url: &ParsedURL) -> bool {
 
 /// 判断是否为 S3 兼容 scheme（含 OSS）。
 pub fn IsS3Like(url: &ParsedURL) -> bool {
-    matches!(url.scheme.as_str(), "s3" | "oss")
+    matches!(url.scheme.as_str(), "s3" | "oss" | "tos")
 }
 
 // Go url.ParseQuery rejects malformed percent escapes and unescaped semicolons,

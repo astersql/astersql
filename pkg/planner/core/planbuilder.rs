@@ -3232,7 +3232,7 @@ fn normalize_s3_query_key(key: &str) -> String {
 
 fn is_s3_like_path(path: &str) -> bool {
     Url::parse(path)
-        .map(|url| matches!(url.scheme(), "s3" | "oss"))
+        .map(|url| matches!(url.scheme(), "s3" | "oss" | "tos"))
         .unwrap_or(false)
 }
 
@@ -3279,6 +3279,10 @@ pub fn checkNextGenS3PathWithSem(path: &str) -> Result<()> {
             }
             _ => {}
         }
+    }
+    // Volcengine STS cannot enforce the tenant external ID on AssumeRole.
+    if has_role_arn && Url::parse(path).is_ok_and(|u| u.scheme() == "tos") {
+        return Err(BuilderError("Feature 'IMPORT INTO from TOS with role ARN' is not supported when security enhanced mode is enabled".into()));
     }
     if !has_role_arn && !(has_access_key && has_secret_access_key) {
         return Err(BuilderError(

@@ -87,3 +87,15 @@ fn test_get_http_range() {
     assert!(!full);
     assert_eq!(value, "bytes=50-");
 }
+
+#[test]
+fn test_copier_commit_51945ff() {
+    let source = crate::NewBucketPrefix("src-bucket", "/src/");
+    let target = crate::NewBucketPrefix("dst-bucket", "dst");
+    let spec = crate::CopySpec {
+        From: "file.sst".into(),
+        To: "file.sst".into(),
+    };
+    assert_eq!(source.ObjectKey(&spec.From), "src/file.sst");
+    assert_eq!(target.ObjectKey(&spec.To), "dst/file.sst");
+}

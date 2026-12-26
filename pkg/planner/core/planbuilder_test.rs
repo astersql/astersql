@@ -399,6 +399,21 @@ fn ddl_option_and_sem_path_validation_is_real() {
             .is_err()
     );
     assert!(checkNextGenS3PathWithSem("oss://bucket/path").is_err());
+    for uri in [
+        "tos://bucket?role-arn=arn",
+        "tos://bucket?role_arn=arn",
+        "TOS://bucket?role-arn=arn&access-key=ak&secret-access-key=sk",
+    ] {
+        assert!(
+            checkNextGenS3PathWithSem(uri)
+                .unwrap_err()
+                .0
+                .contains("TOS with role ARN")
+        );
+    }
+    assert!(checkNextGenS3PathWithSem("tos://bucket?role-arn=").is_err());
+    assert!(checkNextGenS3PathWithSem("tos://bucket?access-key=ak&secret-access-key=sk").is_ok());
+    assert!(checkNextGenS3PathWithSem("s3://bucket?provider=tos-sdk&role-arn=arn").is_ok());
     let premium_path =
         processNextGenS3PathWithSem("s3://bucket?access-key=ak&secret-access-key=sk")
             .expect("process Premium path");
@@ -432,6 +447,14 @@ fn starter_sem_accepts_caller_external_id_and_still_requires_auth() {
             "s3://bucket?external-id=allowed&external_id=&access-key=ak&secret-access-key=sk"
         )
         .is_err()
+    );
+    let tos = "tos://bucket?External-id=abc&role-arn=arn";
+    checkStarterS3Path(tos).unwrap();
+    assert!(
+        checkNextGenS3PathWithSem(tos)
+            .unwrap_err()
+            .0
+            .contains("TOS with role ARN")
     );
     assert!(checkStarterS3Path("oss://bucket?EXTERNAL_ID=caller-provided&role-arn=arn").is_ok());
     let caller_path = "s3://bucket?EXTERNAL_ID=caller-provided&access-key=ak&secret-access-key=sk";

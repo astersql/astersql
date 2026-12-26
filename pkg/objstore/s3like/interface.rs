@@ -30,6 +30,7 @@ pub use prefetch::reader::ReadCloser;
 
 /// 阿里云 OSS SDK 提供商标识。
 pub const OSSProvider: &str = "oss-sdk";
+pub const TOSProvider: &str = "tos-sdk";
 /// 金山云 KS3 SDK 提供商标识。
 pub const KS3SDKProvider: &str = "ks3-sdk";
 /// 桶不存在时的错误文案常量。

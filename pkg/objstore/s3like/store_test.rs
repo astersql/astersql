@@ -420,3 +420,22 @@ fn test_apply_commit_3c21da0() {
         assert_eq!(backend, backuppb::S3::default());
     }
 }
+
+#[test]
+fn test_interface_commit_51945ff() {
+    assert_eq!(s3like::TOSProvider, "tos-sdk");
+    assert_eq!(s3like::BackendTOS, "tos");
+    for (suffix, want) in [
+        ("", false),
+        ("&force-path-style=true", true),
+        ("&force_path_style=true", true),
+    ] {
+        let mut opts = s3like::S3BackendOptions {
+            Provider: "volcengine".into(),
+            ForcePathStyle: true,
+            ..Default::default()
+        };
+        opts.SetForcePathStyle(&format!("s3://bucket?provider=volcengine{suffix}"));
+        assert_eq!(opts.ForcePathStyle, want);
+    }
+}

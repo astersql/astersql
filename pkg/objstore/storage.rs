@@ -56,6 +56,10 @@ impl Context {
         Self { cancelled }
     }
 
+    pub(crate) fn io_context(&self) -> storeapi::Context {
+        storeapi::Context::from_cancellation_flag(self.cancelled.clone())
+    }
+
     /// 标记为已取消，后续 `check_cancelled` 将返回错误。
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
@@ -216,6 +220,7 @@ pub enum Permission {
     ListObjects,
     GetObject,
     AccessBuckets,
+    PutAndDeleteObject,
 }
 
 /// 外部（云）后端工厂：由集成模块注入 S3/GCS 等实现。
@@ -229,6 +234,8 @@ pub struct Options {
     pub send_credentials: bool,
     /// 可选的自定义 HTTP 客户端配置。
     pub http_client: Option<HttpClient>,
+    pub tos_transport: Option<Arc<dyn crate::tosstore::Transport>>,
+    pub access_recording: Option<Arc<objectio::recording::AccessStats>>,
     /// 创建后需要校验的权限列表。
     pub check_permissions: Vec<Permission>,
     /// 是否在创建 S3 存储时探测 Object Lock，供外部后端工厂使用。
@@ -272,8 +279,26 @@ pub fn NewFromURL(ctx: &Context, uri: &str) -> Result<StorageRef> {
     NewWithDefaultOpt(ctx, &backend)
 }
 
-/// New keeps Go's backend dispatch. Network backends are delegated to their real provider modules.
-/// 按后端类型分发：本地/noop/内存本地构造，其余委托 `external_factory`。
+/// Preserve credential forwarding changes for callers serializing the backend.
+pub fn NewWithMutableBackend(
+    ctx: &Context,
+    backend: &mut StorageBackend,
+    options: Option<&Options>,
+) -> Result<StorageRef> {
+    if let StorageBackend::S3(q) = backend
+        && q.provider == s3like::TOSProvider
+    {
+        return Ok(Arc::new(crate::tosstore::NewTOSStorage(
+            ctx,
+            q,
+            options.unwrap_or(&Options::default()),
+        )?));
+    }
+    New(ctx, backend, options)
+}
+
+/// Construct native stores directly and use the caller's factory for other cloud providers.
+/// Use NewWithMutableBackend when the serialized credentials are needed after construction.
 pub fn New(
     ctx: &Context,
     backend: &StorageBackend,
@@ -286,6 +311,9 @@ pub fn New(
         StorageBackend::Hdfs(hdfs) => Ok(Arc::new(NewHDFSStorage(hdfs.remote.clone()))),
         StorageBackend::Noop => Ok(Arc::new(newNoopStorage())),
         StorageBackend::MemStore => Ok(Arc::new(NewMemStorage())),
+        StorageBackend::S3(s3) if s3.provider == s3like::TOSProvider => Ok(Arc::new(
+            crate::tosstore::NewTOSStorage(ctx, &mut s3.clone(), options)?,
+        )),
         _ => options
             .external_factory
             .as_ref()

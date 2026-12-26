@@ -714,7 +714,7 @@ pub fn redact_url(input: &str) -> String {
         return InvalidURLPlaceholder.to_owned();
     };
     let (secret, allowed): (&[&str], &[&str]) = match parsed.scheme() {
-        "s3" | "ks3" | "oss" => (
+        "s3" | "ks3" | "oss" | "tos" => (
             &[
                 "endpoint",
                 "access-key",
