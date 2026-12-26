@@ -1456,6 +1456,10 @@ pub fn WriteBackupDDLJobs(
                 continue;
             }
             if let Some(binlog) = &job.BinlogInfo {
+                // 未改变 schema 的作业不能标记扫描下界，整页为零时也要继续翻页。
+                if binlog.SchemaVersion == 0 {
+                    continue;
+                }
                 // 版本已不新于上次备份：历史翻页可结束（返回 finished=true）。
                 if binlog.SchemaVersion <= lastSchemaVersion {
                     return (appendJobs, true);

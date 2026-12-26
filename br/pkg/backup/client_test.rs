@@ -672,7 +672,7 @@ fn test_get_history_ddl_jobs() {
     }
     jobs.reverse();
 
-    let check = |last_version: i64, backup_version: i64, expected: usize| {
+    let check = |jobs: &[Job], last_version: i64, backup_version: i64, expected: usize| {
         let mw = MemMetaWriter::default();
         mw.StartWriteMetasAsync(&ctx, metautil::AppendDDL);
         let last = MemMeta {
@@ -681,7 +681,7 @@ fn test_get_history_ddl_jobs() {
         };
         let snap = MemMeta {
             schema_version: Mutex::new(backup_version),
-            history_jobs: Mutex::new(jobs.clone()),
+            history_jobs: Mutex::new(jobs.to_vec()),
             ..Default::default()
         };
         WriteBackupDDLJobs(
@@ -697,12 +697,104 @@ fn test_get_history_ddl_jobs() {
         )
         .unwrap();
         mw.FinishWriteMetas(&ctx, metautil::AppendDDL).unwrap();
-        assert_eq!(mw.ddls.lock().unwrap().len(), expected);
+        let bytes = mw.ddls.lock().unwrap();
+        assert_eq!(bytes.len(), expected);
+        bytes
+            .iter()
+            .map(|data| serde_json::from_slice::<Job>(data).unwrap())
+            .collect::<Vec<_>>()
     };
-    check(0, 11, 11);
-    check(2, 11, 9);
-    check(0, 2, 2);
-    check(10, 11, 1);
+    check(&jobs, 0, 11, 11);
+    check(&jobs, 2, 11, 9);
+    check(&jobs, 0, 2, 2);
+    check(&jobs, 10, 11, 1);
+
+    // ActionType values from pkg/meta/model/job.go. The backup model stores raw IDs.
+    const ADD_COLUMN: i32 = 5;
+    const MODIFY_CHARSET: i32 = 26;
+    const MODIFY_READ_ONLY: i32 = 77;
+    let job = |id, action, version| Job {
+        ID: id,
+        Type: action,
+        State: model::JobStateSynced,
+        BinlogInfo: Some(HistoryInfo {
+            SchemaVersion: version,
+            ..Default::default()
+        }),
+    };
+    let batch = crate::stubs::ddl::DefNumHistoryJobs;
+    for (name, db, read_only, charset_jobs) in [
+        ("ReadWriteNoop", "test_db", &[false][..], 0),
+        ("ReadOnlyNoop", "test_db", &[true, true][..], 0),
+        ("OtherDatabaseNoop", "noop_db", &[false][..], 0),
+        ("CharsetNoopHistory", "test_db", &[][..], 1),
+        ("ZeroVersionHistoryBatch", "test_db", &[][..], batch),
+    ] {
+        let mut history = vec![job(12, ADD_COLUMN, 12), job(11, ADD_COLUMN, 11)];
+        let control = check(&history, 11, 12, 1);
+        assert_eq!(control[0].Type, ADD_COLUMN);
+        assert_eq!(control[0].ID, 12);
+
+        // Seed the worker history for a writable database and any subsequent no-ops.
+        let mut is_read_only = false;
+        let mut upper = 12;
+        for &target in read_only {
+            let version = if target != is_read_only {
+                is_read_only = target;
+                upper += 1;
+                upper
+            } else {
+                0
+            };
+            let mut change = job(history[0].ID + 1, MODIFY_READ_ONLY, version);
+            change.BinlogInfo.as_mut().unwrap().DBInfo = Some(DBInfo {
+                Name: CIStr::new(db),
+                ..Default::default()
+            });
+            history.insert(0, change);
+        }
+        for _ in 0..charset_jobs {
+            history.insert(0, job(history[0].ID + 1, MODIFY_CHARSET, 0));
+        }
+        for entry in &history[..charset_jobs] {
+            assert_eq!(entry.Type, MODIFY_CHARSET);
+            assert_eq!(entry.State, model::JobStateSynced);
+            assert_eq!(entry.BinlogInfo.as_ref().unwrap().SchemaVersion, 0);
+        }
+        if charset_jobs > 0 {
+            assert_eq!(history[charset_jobs].ID, control[0].ID);
+        }
+        let expected = if name == "ReadOnlyNoop" {
+            vec![ADD_COLUMN, MODIFY_READ_ONLY]
+        } else {
+            vec![ADD_COLUMN]
+        };
+        let saved = check(&history, 11, upper, expected.len());
+        assert_eq!(saved[0].ID, control[0].ID, "{name}");
+        for (entry, action) in saved.iter().zip(expected) {
+            assert_eq!(entry.Type, action, "{name}");
+            assert!(entry.BinlogInfo.as_ref().unwrap().SchemaVersion > 0, "{name}");
+        }
+        if charset_jobs > 0 {
+            history.insert(0, job(history[0].ID + 1, ADD_COLUMN, upper + 1));
+            assert_eq!(check(&history, 11, upper, 1)[0].ID, control[0].ID);
+        }
+    }
+
+    // Missing metadata cannot stop the scan. A real lower bound must stop it,
+    // even if an older job ID has an in-window version.
+    for boundary in [10, 11] {
+        let history = [
+            Job {
+                BinlogInfo: None,
+                ..job(14, ADD_COLUMN, 0)
+            },
+            job(13, ADD_COLUMN, 13),
+            job(12, ADD_COLUMN, boundary),
+            job(11, ADD_COLUMN, 12),
+        ];
+        assert_eq!(check(&history, 11, 13, 1)[0].ID, 13);
+    }
 }
 
 /// 这个用例专门守护“不支持的 DDL 必须被过滤掉”这一约束。
