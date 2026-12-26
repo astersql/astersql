@@ -169,7 +169,7 @@ fn ddl_atomic_accessors_round_trip() {
 /// 进程全局状态默认值，以及若干 Atomic Store/Load 更新。
 fn process_globals_keep_go_defaults_and_atomic_updates() {
     assert!(RunAutoAnalyze.Load());
-    assert!(EnableAutoAnalyzePriorityQueue.Load());
+    assert!(DefTiDBEnableAutoAnalyzePriorityQueue);
     assert_eq!(AnalyzeColumnOptions.Load(), "ALL");
     assert_eq!(QueryLogMaxLen.Load(), 4096);
     assert_eq!(MemoryUsageAlarmRatio.Load(), 0.7);

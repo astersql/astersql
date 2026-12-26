@@ -421,6 +421,8 @@ pub fn FlushImportStatsProduction(
             .TxnStartTS()
             .map_err(|error| errors::New(error.to_string()))?,
     };
+    // Imported rows contribute to CalculateChangePercentage. Small tables
+    // below AutoAnalyzeMinCnt do not trigger auto analyze.
     astersql_statistics_handle_storage::update_stats_meta(
         &store,
         store.start_ts,

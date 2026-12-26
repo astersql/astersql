@@ -2692,6 +2692,24 @@ fn register_global_vars() {
     }));
     RegisterSysVar(schedule);
 
+    let mut priority_queue = bool_var(
+        vardef::TiDBEnableAutoAnalyzePriorityQueue,
+        vardef::DefTiDBEnableAutoAnalyzePriorityQueue,
+        vardef::ScopeGlobal,
+    );
+    // Older versions could persist OFF. The priority queue is now unconditional.
+    priority_queue.GetGlobal = Some(Arc::new(|_, _| Ok(vardef::On.to_owned())));
+    priority_queue.Validation = Some(Arc::new(|_, normalized, _, _| {
+        if !TiDBOptOn(normalized) {
+            return Err(error(
+                "tidb_enable_auto_analyze_priority_queue has been deprecated and TiDB \
+                 will always use priority queue to schedule auto analyze",
+            ));
+        }
+        Ok(normalized.to_owned())
+    }));
+    RegisterSysVar(priority_queue);
+
     let mut auto_concurrency = int_var(
         "tidb_auto_analyze_concurrency",
         3,
@@ -2699,11 +2717,11 @@ fn register_global_vars() {
         0,
         i32::MAX as u64,
     );
-    auto_concurrency.Validation = Some(Arc::new(|_, normalized, original, _| {
-        if !vardef::RunAutoAnalyze.Load() || !vardef::EnableAutoAnalyzePriorityQueue.Load() {
-            Err(error(format!(
-                "cannot set tidb_auto_analyze_concurrency to {original}: auto analyze and priority queue must both be enabled"
-            )))
+    auto_concurrency.Validation = Some(Arc::new(|_, normalized, _, _| {
+        if !vardef::RunAutoAnalyze.Load() {
+            Err(error(
+                "cannot set tidb_auto_analyze_concurrency: requires tidb_enable_auto_analyze to be true",
+            ))
         } else {
             Ok(normalized.to_owned())
         }

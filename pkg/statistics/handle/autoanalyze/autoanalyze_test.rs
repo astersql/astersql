@@ -14,28 +14,13 @@
 // limitations under the License.
 
 // Ports of `pkg/statistics/handle/autoanalyze/autoanalyze_test.go`.
-//
-// Most Go tests in that file drive `HandleAutoAnalyze`/`RandomPickOneTableAndTryAutoAnalyze`
-// through a full mock TiDB store/domain (`testkit.CreateMockStoreAndDomain`), running real
-// `CREATE TABLE`/`INSERT`/`ANALYZE`/`ALTER TABLE` SQL. This crate only carries the pure /
-// trait-based pieces of `autoanalyze.go` (`NeedAnalyzeTable`, the corrupted-job cleanup SQL
-// builders, the random-pick table/partition selection algorithm, the day-time-window parser).
-// Every test below that only exercises those pieces is a real, fully-executed test written
-// against the production functions in `autoanalyze.rs` using in-memory fakes instead of SQL.
-// Go tests that fundamentally need a real `StatsHandle`/session pool/SQL executor
-// (deprecated-variable errors, `show column_stats_usage`, `mysql.analyze_jobs.job_info`
-// formatting, TiFlash/vector-index DDL) are kept as named, ignored tests documenting the
-// blocking dependency, matching the convention used in
-// `pkg/statistics/handle/handletest/handle_test.rs`.
-//
-// 自动分析纯函数与部分 Domain 集成路径的测试：NeedAnalyzeTable、脏作业清理、
-// 随机挑表/时间窗口、以及优先级队列与谓词列等 Go 对照用例。
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::{Duration, SystemTime};
 
 use astersql_statistics::{ResetAutoAnalyzeMinCnt, SetAutoAnalyzeMinCnt};
+use astersql_statistics_handle_autoanalyze_priorityqueue as queue;
 use astersql_testkit::mockstore::{AnalyzeStatsStore, CreateMockStoreAndDomain};
 use astersql_testkit::{Database, TestKit};
 use astersql_testkit_testsetup::SetupForCommonTest;
@@ -132,90 +117,6 @@ fn text_args(args: &[&str]) -> Vec<SqlValue> {
         .collect()
 }
 
-// test_need_analyze_table 对应 Go 的 TestNeedAnalyzeTable：未分析、ratio=0 禁止、修改量超过阈值三组场景。
-#[test]
-fn test_need_analyze_table() {
-    struct Case {
-        name: &'static str,
-        stats: TableStats,
-        ratio: f64,
-        want: bool,
-        reason_prefix: &'static str,
-    }
-    let cases = vec![
-        Case {
-            name: "table unanalyzed",
-            stats: TableStats {
-                analyzed: false,
-                ..Default::default()
-            },
-            ratio: 0.0,
-            want: true,
-            reason_prefix: "table unanalyzed",
-        },
-        Case {
-            name: "table unanalyzed below limit",
-            stats: TableStats {
-                analyzed: false,
-                realtime_count: 500,
-                ..Default::default()
-            },
-            ratio: 0.0,
-            want: true,
-            reason_prefix: "table unanalyzed",
-        },
-        Case {
-            name: "auto analyze disabled",
-            stats: TableStats {
-                analyzed: true,
-                realtime_count: 1,
-                modify_count: 1,
-                analyze_row_count: 1,
-                ..Default::default()
-            },
-            ratio: 0.0,
-            want: false,
-            reason_prefix: "",
-        },
-        Case {
-            name: "modify count is small",
-            stats: TableStats {
-                analyzed: true,
-                realtime_count: 1,
-                modify_count: 0,
-                analyze_row_count: 1,
-                ..Default::default()
-            },
-            ratio: 0.3,
-            want: false,
-            reason_prefix: "",
-        },
-        Case {
-            name: "too many modifications",
-            stats: TableStats {
-                analyzed: true,
-                realtime_count: 1,
-                modify_count: 1,
-                analyze_row_count: 1,
-                ..Default::default()
-            },
-            ratio: 0.3,
-            want: true,
-            reason_prefix: "too many modifications",
-        },
-    ];
-    for case in cases {
-        let (need, reason) = need_analyze_table(&case.stats, case.ratio);
-        assert_eq!(case.want, need, "case {}", case.name);
-        assert!(
-            reason.starts_with(case.reason_prefix),
-            "case {}: reason {reason:?} should start with {:?}",
-            case.name,
-            case.reason_prefix
-        );
-    }
-}
-
 // test_cleanup_corrupted_analyze_jobs_on_current_instance 对应 Go 的
 // TestCleanupCorruptedAnalyzeJobsOnCurrentInstance：process_id 为空或不在运行集合中的 job 会被批量更新。
 #[test]
@@ -285,329 +186,102 @@ fn test_cleanup_corrupted_analyze_jobs_no_op_when_nothing_stale() {
     assert!(store.executed.is_empty());
 }
 
-/// 构造带指定统计的简单表。
-fn table_with_stats(id: i64, name: &str, stats: TableStats) -> TableInfo {
-    TableInfo {
-        id,
-        name: name.to_string(),
-        stats: Some(stats),
-        ..Default::default()
-    }
-}
-
-/// 已分析且行数达到 AUTO_ANALYZE_MIN_COUNT 的统计。
-fn analyzed_stats() -> TableStats {
-    TableStats {
-        analyzed: true,
-        realtime_count: AUTO_ANALYZE_MIN_COUNT,
-        analyze_row_count: AUTO_ANALYZE_MIN_COUNT,
-        analyze_version: 2,
-        ..Default::default()
-    }
-}
-
-/// 未分析但行数达到门槛的统计。
-fn unanalyzed_stats() -> TableStats {
-    TableStats {
-        analyzed: false,
-        realtime_count: AUTO_ANALYZE_MIN_COUNT,
-        ..Default::default()
-    }
-}
-
-// test_skip_auto_analyze_outside_the_available_time 对应 Go 的
-// TestSkipAutoAnalyzeOutsideTheAvailableTime：随机挑表也要尊重不可用时间段，窗口关闭时直接返回空。
-#[test]
-fn test_skip_auto_analyze_outside_the_available_time() {
-    let mut schemas = vec![
-        SchemaInfo {
-            name: "db0".into(),
-            tables: vec![
-                table_with_stats(1, "table0", unanalyzed_stats()),
-                table_with_stats(2, "table1", unanalyzed_stats()),
-            ],
-            ..Default::default()
-        },
-        SchemaInfo {
-            name: "db1".into(),
-            tables: vec![
-                table_with_stats(3, "table0", unanalyzed_stats()),
-                table_with_stats(4, "table1", unanalyzed_stats()),
-            ],
-            ..Default::default()
-        },
-    ];
-
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || false,
-    );
-    assert!(requests.is_empty());
-}
-
-// test_random_pick_one_table_and_try_auto_analyze_picks_unanalyzed_table 补充覆盖：窗口打开且存在未分析表时应生成请求。
-#[test]
-fn test_random_pick_one_table_and_try_auto_analyze_picks_unanalyzed_table() {
-    let mut schemas = vec![SchemaInfo {
-        name: "test".into(),
-        tables: vec![table_with_stats(1, "t", unanalyzed_stats())],
-        ..Default::default()
-    }];
-
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
-    );
-    assert_eq!(1, requests.len());
-    assert_eq!("analyze table %n.%n", requests[0].sql);
-    assert_eq!(
-        vec!["test".to_string(), "t".to_string()],
-        requests[0].params
-    );
-}
-
-#[test]
-fn test_random_pick_one_table_and_try_auto_analyze_commit_e51a850() {
-    let mut log = table_with_stats(1, "$mlog$t", unanalyzed_stats());
-    log.materialized_view_log = true;
-    let mut schemas = vec![SchemaInfo {
-        name: "test".into(),
-        tables: vec![log, table_with_stats(2, "ordinary", unanalyzed_stats())],
-        ..Default::default()
-    }];
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        3,
-        || true,
-    );
-    assert_eq!(1, requests.len());
-    assert_eq!(vec!["test", "ordinary"], requests[0].params);
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn TestShouldSkipAutoAnalyzeTableNotReadyMV() {
-    use astersql_meta_model::{
-        MViewInitBuildBuilding, MViewInitBuildDeferred, MViewInitBuildReady, MViewInitBuildState,
-    };
-
-    let table = |name: &str, state: MViewInitBuildState| TableInfo {
-        name: name.into(),
-        materialized_view_init_build_state: Some(state.0),
-        ..Default::default()
-    };
-
-    assert!(should_skip_auto_analyze_table(Some(&table(
-        "mv_not_ready",
-        MViewInitBuildBuilding,
-    ))));
-    assert!(should_skip_auto_analyze_table(Some(&table(
-        "mv_deferred",
-        MViewInitBuildDeferred,
-    ))));
-    assert!(!should_skip_auto_analyze_table(Some(&table(
-        "mv_ready",
-        MViewInitBuildReady,
-    ))));
-    assert!(!should_skip_auto_analyze_table(Some(&TableInfo {
-        name: "normal_table".into(),
-        ..Default::default()
-    })));
-    assert!(should_skip_auto_analyze_table(Some(&TableInfo {
-        view: true,
-        ..Default::default()
-    })));
-    assert!(should_skip_auto_analyze_table(Some(&TableInfo {
-        materialized_view_log: true,
-        ..Default::default()
-    })));
-    assert!(!should_skip_auto_analyze_table(None));
-}
-
-// test_auto_analyze_locked_table 对应 Go 的 TestAutoAnalyzeLockedTable：锁表时跳过、解锁后重新触发。
 #[test]
 fn test_auto_analyze_locked_table() {
-    let mut schemas = vec![SchemaInfo {
-        name: "test".into(),
-        tables: vec![table_with_stats(1, "t", unanalyzed_stats())],
-        ..Default::default()
-    }];
-    let locked = HashSet::from([1i64]);
-
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &locked,
-        0.0,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
-    );
-    assert!(requests.is_empty(), "locked table must not be picked");
-
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.0,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
-    );
-    assert_eq!(1, requests.len(), "unlocked table should be picked");
+    let (mut tk, store, _guard) = new_mock_store_and_domain();
+    let domain = store.domain();
+    let _min = AutoAnalyzeMinCntGuard::set(0);
+    tk.MustExec("create table t (a int)", Vec::new());
+    tk.MustExec("insert into t values (1)", Vec::new());
+    tk.MustExec("flush stats_delta *.*", Vec::new());
+    domain.update_stats().unwrap();
+    tk.MustExec("lock stats t", Vec::new());
+    assert!(!domain.try_handle_auto_analyze().unwrap());
+    tk.MustExec("unlock stats t", Vec::new());
+    assert!(domain.try_handle_auto_analyze().unwrap());
 }
 
-// disable_auto_analyze_case 对应 Go 共享用例 disableAutoAnalyzeCase：ratio 为 0 时未分析表仍需分析，
-// 已分析表不再分析，新索引仍可触发。两个 Go 测试（PREDICATE / ALL 列选项）只影响 job_info 里的列集合，
-// 在这层随机挑表/索引 API 上观测不到差异，因此共用同一断言，与 Go 共用同一个辅助函数保持一致。
-fn disable_auto_analyze_case() {
-    let mut schemas = vec![SchemaInfo {
-        name: "test".into(),
-        tables: vec![table_with_stats(1, "t", unanalyzed_stats())],
-        ..Default::default()
-    }];
-
-    // ratio == 0 且未分析：应触发。
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.0,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
+fn disable_auto_analyze_case(options: &str) {
+    let (mut tk, store, _guard) = new_mock_store_and_domain();
+    let domain = store.domain();
+    let _min = AutoAnalyzeMinCntGuard::set(0);
+    domain.set_auto_analyze_ratio(0.0).unwrap();
+    tk.MustExec(
+        &format!("set global tidb_analyze_column_options='{options}'"),
+        Vec::new(),
     );
-    assert_eq!(1, requests.len());
-
-    // 分析完成、ratio == 0 之后不应再触发。
-    schemas[0].tables[0].stats = Some(analyzed_stats());
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.0,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
-    );
-    assert!(requests.is_empty());
-
-    // 新增未分析的普通索引仍应触发。
-    schemas[0].tables[0].indexes.push(IndexInfo {
-        id: 1,
-        name: "ia".into(),
-        public: true,
-        columnar: false,
-        special_global: false,
-    });
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.0,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
-    );
-    assert_eq!(1, requests.len());
-    assert_eq!("analyze table %n.%n index %n", requests[0].sql);
+    tk.MustExec("create table t (a int)", Vec::new());
+    tk.MustExec("insert into t values (1)", Vec::new());
+    tk.MustExec("flush stats_delta *.*", Vec::new());
+    domain.update_stats().unwrap();
+    assert!(domain.try_handle_auto_analyze().unwrap());
+    tk.MustExec("insert into t values (2), (3)", Vec::new());
+    tk.MustExec("flush stats_delta *.*", Vec::new());
+    assert!(!domain.try_handle_auto_analyze().unwrap());
+    tk.MustExec("create index ia on t(a)", Vec::new());
+    assert!(domain.try_handle_auto_analyze().unwrap());
 }
 
-/// test_disable_auto_analyze { 单元测试。
 #[test]
 fn test_disable_auto_analyze() {
-    disable_auto_analyze_case();
+    disable_auto_analyze_case("PREDICATE");
 }
 
-/// test_disable_auto_analyze_with_analyze_all_columns_options { 单元测试。
 #[test]
 fn test_disable_auto_analyze_with_analyze_all_columns_options() {
-    disable_auto_analyze_case();
+    disable_auto_analyze_case("ALL");
 }
 
-// test_auto_analyze_with_vector_index 对应 Go 的 TestAutoAnalyzeWithVectorIndex：普通索引可触发
-// auto analyze，而 vector/columnar index 不触发（analyze_table 会跳过 columnar 索引）。
+fn missing_index_job() -> Box<dyn queue::AnalysisJob> {
+    let factory =
+        queue::NewAnalysisJobFactory(queue::SessionContext { analyze_version: 2 }, 0.6, 0);
+    let stats = queue::TableStats {
+        eligible: true,
+        analyzed: true,
+        stats_version: 2,
+        realtime_count: 1001,
+        analyze_row_count: 1001,
+        ..Default::default()
+    };
+    let mut table = queue::TableInfo {
+        id: 1,
+        indices: vec![queue::IndexInfo {
+            id: 10,
+            is_public: true,
+            is_columnar: true,
+            ..Default::default()
+        }],
+    };
+    assert!(
+        factory
+            .CreateNonPartitionedTableAnalysisJob(&table, Some(&stats))
+            .is_none()
+    );
+    table.indices.push(queue::IndexInfo {
+        id: 11,
+        is_public: true,
+        name: "idx".into(),
+        ..Default::default()
+    });
+    factory
+        .CreateNonPartitionedTableAnalysisJob(&table, Some(&stats))
+        .expect("ordinary index triggers analysis")
+}
+
 #[test]
 fn test_auto_analyze_with_vector_index() {
-    let mut table = table_with_stats(1, "t", analyzed_stats());
-    table.indexes.push(IndexInfo {
-        id: 10,
-        name: "vec_idx".into(),
-        public: true,
-        columnar: true,
-        special_global: false,
-    });
-    let mut schemas = vec![SchemaInfo {
-        name: "test".into(),
-        tables: vec![table],
-        ..Default::default()
-    }];
-
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
-    );
-    assert!(
-        requests.is_empty(),
-        "vector/columnar index must not trigger auto analyze"
-    );
-
-    schemas[0].tables[0].indexes.push(IndexInfo {
-        id: 11,
-        name: "idx".into(),
-        public: true,
-        columnar: false,
-        special_global: false,
-    });
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
-    );
-    assert_eq!(
-        1,
-        requests.len(),
-        "ordinary index should trigger auto analyze"
-    );
-    assert_eq!("analyze table %n.%n index %n", requests[0].sql);
-    assert_eq!("idx", requests[0].params[2]);
+    let job = missing_index_job();
+    let job = job
+        .as_any()
+        .downcast_ref::<queue::NonPartitionedTableAnalysisJob>()
+        .unwrap();
+    assert_eq!(job.IndexIDs.len(), 1);
+    assert!(job.IndexIDs.contains_key(&11));
+    let (sql, params) = job.GenSQLForAnalyzeIndex("idx");
+    assert_eq!(sql, "analyze table %n.%n index %n");
+    assert_eq!(params[2], "idx");
 }
 
-// test_auto_analyze_on_empty_table 对应 Go 的 TestAutoAnalyzeOnEmptyTable 的时间窗口部分：
-// within_day_time_period/parse_auto_analyze_window 决定窗口是否打开，random_pick 在窗口关闭时立即返回空。
 #[test]
 fn test_auto_analyze_on_empty_table() {
     assert!(within_day_time_period(0, 1440 - 1, 720));
@@ -618,165 +292,50 @@ fn test_auto_analyze_on_empty_table() {
 
     let (start, end, open) = parse_auto_analyze_window("00:00", "23:59", 720).unwrap();
     assert_eq!((0, 1439, true), (start, end, open));
-
-    let mut schemas = vec![SchemaInfo {
-        name: "test".into(),
-        tables: vec![table_with_stats(1, "t", unanalyzed_stats())],
-        ..Default::default()
-    }];
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || false,
-    );
-    assert!(requests.is_empty());
 }
 
-// test_auto_analyze_out_of_specified_time 对应 Go 的 TestAutoAnalyzeOutOfSpecifiedTime：
-// 普通表和新建索引都被时间窗口挡住，放开窗口后恢复。
 #[test]
 fn test_auto_analyze_out_of_specified_time() {
-    let mut table = table_with_stats(1, "t", analyzed_stats());
-    table.indexes.push(IndexInfo {
-        id: 1,
-        name: "ia".into(),
-        public: true,
-        columnar: false,
-        special_global: false,
-    });
-    let mut schemas = vec![SchemaInfo {
-        name: "test".into(),
-        tables: vec![table],
-        ..Default::default()
-    }];
-
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || false,
-    );
-    assert!(
-        requests.is_empty(),
-        "closed window must block even a newly indexed table"
-    );
-
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        1,
-        1,
-        || true,
-    );
-    assert_eq!(
-        1,
-        requests.len(),
-        "open window should allow the new index to be analyzed"
-    );
-}
-
-// Go AnalyzeVersionMatchesForTableStats treats pseudo and not-yet-versioned
-// statistics as already compatible with the requested analyze version.
-#[test]
-fn test_analyze_version_matches_treats_unversioned_stats_as_compatible() {
-    let table = table_with_stats(
-        1,
-        "t",
-        TableStats {
-            analyzed: false,
-            analyze_version: 0,
-            ..Default::default()
-        },
-    );
-    assert!(analyze_version_matches_for_table(&table, 2));
-
-    let pseudo = table_with_stats(
-        2,
-        "pseudo",
-        TableStats {
-            pseudo: true,
-            analyze_version: 1,
-            ..Default::default()
-        },
-    );
-    assert!(analyze_version_matches_for_table(&pseudo, 2));
-
-    let old_version = table_with_stats(
-        3,
-        "old",
-        TableStats {
-            analyzed: true,
-            analyze_version: 1,
-            ..Default::default()
-        },
-    );
-    assert!(!analyze_version_matches_for_table(&old_version, 2));
-}
-
-// Go's dynamic partition SQL separates each placeholder with a comma.
-#[test]
-fn test_partition_requests_separate_partitions_with_commas() {
-    let table = TableInfo {
-        id: 1,
-        name: "t".into(),
-        partitions: vec![
-            Partition {
-                id: 10,
-                name: "p0".into(),
-                stats: Some(unanalyzed_stats()),
-            },
-            Partition {
-                id: 11,
-                name: "p1".into(),
-                stats: Some(unanalyzed_stats()),
-            },
-            Partition {
-                id: 12,
-                name: "p2".into(),
-                stats: Some(unanalyzed_stats()),
-            },
-        ],
-        ..Default::default()
+    use astersql_statistics_handle_autoanalyze_refresher::{
+        AnalysisExecutor, AnalysisJob, JobSource, Refresher, Worker,
     };
-    let mut schemas = vec![SchemaInfo {
-        name: "test".into(),
-        tables: vec![table],
-        ..Default::default()
-    }];
-    let requests = random_pick_one_table_and_try_auto_analyze(
-        &mut schemas,
-        &HashSet::new(),
-        0.6,
-        PartitionPruneMode::Dynamic,
-        2,
-        2,
-        1,
-        || true,
-    );
 
-    assert_eq!(2, requests.len());
-    assert_eq!("analyze table %n.%n partition %n, %n", requests[0].sql);
-    assert_eq!("analyze table %n.%n partition %n", requests[1].sql);
-    assert_eq!(
-        vec!["test", "t", "p0", "p1"],
-        requests[0]
-            .params
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-    );
+    struct MissingIndex(i64);
+    impl JobSource for MissingIndex {
+        fn initialize(&self) -> Result<Vec<AnalysisJob>, String> {
+            Ok(vec![AnalysisJob {
+                table_id: self.0,
+                priority: 1,
+                must_retry: false,
+            }])
+        }
+        fn process_dml_changes(&self) -> Result<Vec<AnalysisJob>, String> {
+            Ok(Vec::new())
+        }
+        fn desired_concurrency(&self) -> usize {
+            1
+        }
+    }
+    #[derive(Default)]
+    struct Executed(Mutex<Vec<i64>>);
+    impl AnalysisExecutor for Executed {
+        fn analyze(&self, job: &AnalysisJob) -> Result<(), String> {
+            self.0.lock().unwrap().push(job.table_id);
+            Ok(())
+        }
+    }
+
+    let source = Arc::new(MissingIndex(missing_index_job().GetTableID()));
+    let executed = Arc::new(Executed::default());
+    let refresher = Refresher::new(Worker::new(executed.clone(), 1), source);
+    refresher.set_auto_analysis_time_window(600, 660).unwrap();
+    assert!(!refresher.analyze_highest_priority_tables(720).unwrap());
+    assert_eq!(refresher.len(), 1);
+    assert!(executed.0.lock().unwrap().is_empty());
+    assert!(refresher.analyze_highest_priority_tables(630).unwrap());
+    refresher.wait_finished();
+    assert_eq!(*executed.0.lock().unwrap(), vec![1]);
+    refresher.close();
 }
 
 // test_parse_auto_analyze_window_rejects_invalid_time 补充覆盖 parse_hhmm 的错误路径。
@@ -786,7 +345,7 @@ fn test_parse_auto_analyze_window_rejects_invalid_time() {
     assert!(parse_auto_analyze_window("00:00", "not-a-time", 0).is_err());
 }
 
-// test_ten_minutes_ago 覆盖 ten_minutes_ago 与 group_stats_by_partition 两个纯函数。
+// test_ten_minutes_ago 覆盖 ten_minutes_ago。
 #[test]
 fn test_ten_minutes_ago() {
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
@@ -796,41 +355,21 @@ fn test_ten_minutes_ago() {
     );
 }
 
-/// test_group_stats_by_partition { 单元测试。
 #[test]
-fn test_group_stats_by_partition() {
-    let partitions = vec![
-        Partition {
-            id: 1,
-            name: "p0".into(),
-            stats: Some(analyzed_stats()),
-        },
-        Partition {
-            id: 2,
-            name: "p1".into(),
-            stats: None,
-        },
-    ];
-    let grouped = group_stats_by_partition(&partitions);
-    assert_eq!(1, grouped.len());
-    assert!(grouped.contains_key(&1));
-    assert!(!grouped.contains_key(&2));
-}
-
-// go_test_enable_auto_analyze_priority_queue 对应 Go 的 TestEnableAutoAnalyzePriorityQueue：
-// SET GLOBAL ON 写入 vardef 全局量并允许 auto analyze；SET GLOBAL OFF 返回废弃错误。
-#[test]
-fn go_test_enable_auto_analyze_priority_queue() {
+#[allow(non_snake_case)]
+fn TestEnableAutoAnalyzePriorityQueue() {
     let (mut testkit, store, _guard) = new_mock_store_and_domain();
     let domain = store.domain();
     testkit.MustExec("create table t (a int)", Vec::new());
     testkit.MustExec("insert into t values (1)", Vec::new());
-    // Enable auto analyze priority queue.
-    testkit.MustExec(
-        "SET GLOBAL tidb_enable_auto_analyze_priority_queue=ON",
-        Vec::new(),
-    );
-    assert!(astersql_sessionctx_vardef::EnableAutoAnalyzePriorityQueue.Load());
+    // Simulate a pre-upgrade value in the Domain global variable cache.
+    domain.set_global_system_variable("tidb_enable_auto_analyze_priority_queue", "OFF");
+    testkit
+        .MustQuery(
+            "select @@global.tidb_enable_auto_analyze_priority_queue",
+            Vec::new(),
+        )
+        .Check(vec![vec!["1".to_owned()]]);
     testkit.MustExec("flush stats_delta *.*", Vec::new());
     domain.update_stats().expect("StatsHandle.Update");
     let _min = AutoAnalyzeMinCntGuard::set(0);

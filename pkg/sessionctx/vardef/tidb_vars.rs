@@ -1388,7 +1388,7 @@ pub const TiDBMemQuotaAnalyze: &str = "tidb_mem_quota_analyze";
 // TiDBEnableAutoAnalyze determines whether TiDB executes automatic analysis.
 // In test, we disable it by default. See GlobalSystemVariableInitialValue for details.
 pub const TiDBEnableAutoAnalyze: &str = "tidb_enable_auto_analyze";
-// TiDBEnableAutoAnalyzePriorityQueue determines whether TiDB executes automatic analysis with priority queue.
+// TiDBEnableAutoAnalyzePriorityQueue remains readable as ON for compatibility.
 // DEPRECATED: This variable is deprecated, please do not use this variable.
 pub const TiDBEnableAutoAnalyzePriorityQueue: &str = "tidb_enable_auto_analyze_priority_queue";
 // TiDBMemOOMAction indicates what operation TiDB perform when a single SQL statement exceeds
@@ -2074,8 +2074,6 @@ pub const DefConnectAttrsSize: i64 = 4096;
 // Global process state, kept in the same declaration order as Go.
 pub static ProcessGeneralLog: AtomicBoolValue = AtomicBoolValue::new(false);
 pub static RunAutoAnalyze: AtomicBoolValue = AtomicBoolValue::new(DefTiDBEnableAutoAnalyze);
-pub static EnableAutoAnalyzePriorityQueue: AtomicBoolValue =
-    AtomicBoolValue::new(DefTiDBEnableAutoAnalyzePriorityQueue);
 // AnalyzeColumnOptions is a global variable that indicates the default column choice for ANALYZE.
 // The value of this variable is a string that can be one of the following values:
 // "PREDICATE", "ALL".

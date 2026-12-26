@@ -4599,6 +4599,10 @@ impl ConcreteSession {
                 .Load()
                 .to_string());
         }
+        // Ignore a pre-upgrade OFF override before consulting the global cache.
+        if name == astersql_sessionctx_vardef::TiDBEnableAutoAnalyzePriorityQueue {
+            return Ok("1".into());
+        }
         if name == astersql_sessionctx_vardef::TiDBMergePartitionStatsConcurrency {
             return Ok("1".into());
         }

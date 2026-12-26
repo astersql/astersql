@@ -2566,7 +2566,6 @@ impl Domain {
                             .to_owned(),
                     ));
                 }
-                vardef::EnableAutoAnalyzePriorityQueue.Store(true);
             }
             // Go `sysvar.go` for `tidb_analyze_column_options`.
             "tidb_analyze_column_options" => {
@@ -2754,7 +2753,7 @@ impl Domain {
             };
             let meets_minimum = stats.realtime_count >= EffectiveAutoAnalyzeMinCnt();
             let is_unanalyzed = stats.last_analyze_version == 0;
-            // Go `NeedAnalyzeTable` uses AnalyzeRowCount (hist) when available.
+            // Go `CalculateChangePercentage` uses AnalyzeRowCount (hist) when available.
             let tbl_cnt = if stats.analyze_count > 0 {
                 stats.analyze_count as f64
             } else {

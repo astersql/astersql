@@ -2270,21 +2270,48 @@ fn TestTiDBAutoAnalyzeConcurrencyValidation() {
     let (mut vars, _) = session();
     let variable = sysvar("tidb_auto_analyze_concurrency");
     assert_eq!(variable.Value, "3");
-    for (auto, priority, should_error) in [
-        (false, true, true),
-        (true, false, true),
-        (false, false, true),
-        (true, true, false),
-    ] {
-        vardef::RunAutoAnalyze.Store(auto);
-        vardef::EnableAutoAnalyzePriorityQueue.Store(priority);
-        assert_eq!(
-            variable
-                .Validate(&mut vars, "10", vardef::ScopeGlobal)
-                .is_err(),
-            should_error
-        );
-    }
+    vardef::RunAutoAnalyze.Store(false);
+    let disabled = variable.Validate(&mut vars, "10", vardef::ScopeGlobal);
+    vardef::RunAutoAnalyze.Store(true);
+    assert_eq!(
+        disabled.unwrap_err().to_string(),
+        "cannot set tidb_auto_analyze_concurrency: requires tidb_enable_auto_analyze to be true"
+    );
+    assert_eq!(
+        variable
+            .Validate(&mut vars, "10", vardef::ScopeGlobal)
+            .unwrap(),
+        "10"
+    );
+}
+
+#[test]
+#[serial]
+fn TestEnableAutoAnalyzePriorityQueuePersistedOff() {
+    let (mut vars, accessor) = session();
+    let name = vardef::TiDBEnableAutoAnalyzePriorityQueue;
+    vars.GlobalVarsAccessor
+        .set_global_sys_var_only(&Context, name, "OFF", true)
+        .unwrap();
+    assert_eq!(accessor.get(name).as_deref(), Some("OFF"));
+    assert_eq!(
+        vars.GetSessionOrGlobalSystemVar(&Context, name).unwrap(),
+        "ON"
+    );
+    let queue = sysvar(name);
+    assert!(queue.SetGlobal.is_none());
+    assert_eq!(
+        queue.Validate(&mut vars, "1", vardef::ScopeGlobal).unwrap(),
+        "ON"
+    );
+    assert_eq!(
+        queue
+            .Validate(&mut vars, "OFF", vardef::ScopeGlobal)
+            .unwrap_err()
+            .to_string(),
+        "tidb_enable_auto_analyze_priority_queue has been deprecated and TiDB \
+         will always use priority queue to schedule auto analyze"
+    );
 }
 
 /// 对应 Go `TestTiDBOptSelectivityFactor`：校验相关系统变量行为。
