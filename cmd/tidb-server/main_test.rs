@@ -1141,6 +1141,7 @@ fn diagnostic_mode_reopens_real_metadata_and_restricts_workers_and_sql() {
                 "main_test::diagnostic_mode_reopens_real_metadata_and_restricts_workers_and_sql",
             ])
             .env(CHILD, dir.path())
+            .env_remove("GO_FAILPOINTS")
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1196,6 +1197,7 @@ fn diagnostic_mode_reopens_real_metadata_and_restricts_workers_and_sql() {
     legacy_domain.Close();
     storage.Close().unwrap();
     let diagnostic = CanonicalSessionFactory::from_local_store(&store_path).unwrap();
+    diagnostic.domain().wait_for_initial_stats();
     assert_diagnostic_stats_before_profiling(diagnostic.domain());
     assert!(
         diagnostic
@@ -1275,7 +1277,10 @@ fn assert_diagnostic_stats_before_profiling(domain: &Arc<astersql_domain::Domain
             .is_ok_and(|stats| stats.init_stats_done),
         "initial stats load still running after the listener started"
     );
-    assert_eq!(domain.background_worker_names(), vec!["schema-reload"]);
+    assert_eq!(
+        domain.background_worker_names(),
+        vec!["schema-reload", "loadStatsWorker"]
+    );
     assert_eq!(server.status_server_addr(), None);
 
     let mut status = TcpStream::connect_timeout(

@@ -976,6 +976,10 @@ impl CanonicalSessionFactory {
             factory.domain.close();
             return Err(error);
         }
+        if !diagnostic && let Err(error) = factory.domain.start_stats_loading() {
+            factory.domain.close();
+            return Err(session_error("start statistics loader", error));
+        }
         if !diagnostic && let Err(error) = factory.domain.start_mv_service(None) {
             factory.domain.close();
             return Err(session_error("start MV service", error));
@@ -1284,12 +1288,9 @@ impl CanonicalSessionFactory {
                 .map(|m| m as &dyn crate::starter_bootstrap_file::StarterPrivilegeResetMetadata),
         )?;
         initialize_external_workload_gcv2(&factory.domain);
-        if let Err(error) = factory.domain.initialize_stats() {
-            BgLogger().log(
-                LogLevel::Error,
-                "initialize statistics failed",
-                [LogField::String("error".to_owned(), error.to_string())],
-            );
+        if let Err(error) = factory.domain.start_stats_loading() {
+            factory.domain.close();
+            return Err(session_error("start statistics loader", error));
         }
         if let Err(error) = super::ttl_runtime::start_domain_ttl_job_manager_with_transport(
             &factory.domain,

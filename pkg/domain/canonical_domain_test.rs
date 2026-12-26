@@ -1046,6 +1046,82 @@ fn domain_uses_canonical_storage_and_infoschema_lifecycle() {
 }
 
 #[test]
+fn test_load_stats_diagnostic_commit_06a6e4d() {
+    const CHILD: &str = "ASTERSQL_STATS_REFRESH_CASE";
+    const KEY: &str = "github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh";
+    let Ok(value) = std::env::var(CHILD) else {
+        // Isolate GO_FAILPOINTS from other tests running in this process.
+        for value in ["true", "false", "1", "missing"] {
+            let settings = if value == "missing" {
+                format!("{KEY}Other=return(true)")
+            } else {
+                format!("other=return(true);{KEY}=return({value});last=return(false)")
+            };
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "canonical_domain_test::test_load_stats_diagnostic_commit_06a6e4d",
+                ])
+                .env(CHILD, value)
+                .env("GO_FAILPOINTS", settings)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{value}: {status}");
+        }
+        return;
+    };
+
+    for diagnostic in [false, true] {
+        for (disabled, lease) in [
+            (false, Duration::ZERO),
+            (false, Duration::from_millis(20)),
+            (true, Duration::ZERO),
+        ] {
+            let counters = Arc::new(TransactionCounters::default());
+            let domain = Arc::new(Domain::new(
+                TestStorage::with_transactions(counters.clone()),
+                Arc::new(TableSchemaLoader),
+                DomainConfig {
+                    stats_lease: lease,
+                    disable_stats_loading: disabled,
+                    ..Default::default()
+                },
+            ));
+            domain.init().unwrap();
+            if diagnostic {
+                domain.load_stats_diagnostic().unwrap();
+            } else {
+                domain.start_stats_loading().unwrap();
+            }
+            if disabled && !diagnostic {
+                assert!(domain.background_worker_names().is_empty());
+                assert_eq!(counters.begins.load(Ordering::Acquire), 0);
+                domain.close();
+                continue;
+            }
+            domain.wait_for_initial_stats();
+            assert!(domain.stats_handle().lock().unwrap().init_stats_done);
+            if disabled || value == "true" {
+                assert_eq!(domain.background_worker_names(), ["initStats"]);
+                assert_eq!(counters.commits.load(Ordering::Acquire), 1);
+                domain.update_stats().unwrap();
+                assert!(counters.commits.load(Ordering::Acquire) > 1);
+            } else {
+                assert_eq!(domain.background_worker_names(), ["loadStatsWorker"]);
+                if !lease.is_zero() {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while counters.commits.load(Ordering::Acquire) <= 1 {
+                        assert!(Instant::now() < deadline, "periodic refresh did not run");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            domain.close();
+        }
+    }
+}
+
+#[test]
 /// 对齐 Go：Domain 先发布 schema，bootstrap 后统计通过只读内部事务初始化。
 fn domain_initializes_statistics_after_schema_bootstrap_in_read_only_transaction() {
     let counters = Arc::new(TransactionCounters::default());

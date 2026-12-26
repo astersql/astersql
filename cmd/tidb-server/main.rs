@@ -1922,7 +1922,13 @@ pub fn createServer(storage: &kv::Storage, dom: &domain::Domain) -> server::Serv
                 }
             } else {
                 match CreateAnalyzeSession() {
-                    Ok((domain, _)) => domain,
+                    Ok((domain, _)) => {
+                        if let Err(error) = domain.start_stats_loading() {
+                            closeDDLOwnerMgrDomainAndStorage(storage, dom);
+                            log::Fatal(&format!("failed to start statistics loader: {error}"));
+                        }
+                        domain
+                    }
                     Err(error) => {
                         closeDDLOwnerMgrDomainAndStorage(storage, dom);
                         log::Fatal(&format!("failed to initialize mock Domain: {error}"));
@@ -1952,6 +1958,7 @@ pub fn createServer(storage: &kv::Storage, dom: &domain::Domain) -> server::Serv
         eprintln!("INFO:{message}");
         log::Info(&message);
     }
+    canonical_domain.wait_for_initial_stats();
     let svr = match assembleCanonicalServer(canonical_config, canonical_domain, session_driver) {
         Ok(server) => server,
         Err(err) => {

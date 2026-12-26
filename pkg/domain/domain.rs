@@ -130,6 +130,8 @@ pub struct DomainConfig {
     pub schema_lease: Duration,
     /// 统计信息刷新租约时长。
     pub stats_lease: Duration,
+    /// Go's negative stats lease (Duration itself is unsigned).
+    pub disable_stats_loading: bool,
     /// 转储文件 GC 周期。
     pub dump_file_gc_lease: Duration,
     /// InfoCache 容量。
@@ -151,6 +153,7 @@ impl Default for DomainConfig {
         Self {
             schema_lease: Duration::from_secs(45),
             stats_lease: Duration::from_secs(3),
+            disable_stats_loading: false,
             dump_file_gc_lease: Duration::from_secs(60),
             info_cache_capacity: 16,
             stats_cache_capacity: i64::MAX,
@@ -489,7 +492,10 @@ impl WorkerHandle {
     /// 等待后台 worker 完成退出。
     fn join(mut self) {
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            // A weak worker reference can become the last Domain owner.
+            if join.thread().id() != thread::current().id() {
+                let _ = join.join();
+            }
         }
     }
 }
@@ -878,6 +884,7 @@ pub struct Domain {
     schema_reload_count: AtomicU64,
     ddl_notifier_sequence: AtomicI64,
     stats_handle: Arc<Mutex<Handle<DomainStatsBackend>>>,
+    stats_ready: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     internal_session_stats: astersql_statistics_handle_usage::SessionStatsList,
     internal_index_usage: astersql_statistics_handle_usage::IndexUsageCollector,
     stats_store: Arc<KvStatsStore<DomainStatsBackend>>,
@@ -1437,6 +1444,7 @@ impl Domain {
             schema_reload_count: AtomicU64::new(0),
             ddl_notifier_sequence: AtomicI64::new(0),
             stats_handle,
+            stats_ready: Mutex::new(None),
             internal_session_stats: Default::default(),
             internal_index_usage: Default::default(),
             stats_locker: lockstats::NewLocker(stats_store.clone()),
@@ -6382,6 +6390,101 @@ impl Domain {
         self.reconcile_from_committed_metadata_with_mode(false)?;
         self.initialized.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Normal startup skips stats entirely for Go's negative lease.
+    pub fn start_stats_loading(self: &Arc<Self>) -> Result<(), DomainError> {
+        if self.config.disable_stats_loading {
+            return Ok(());
+        }
+        self.spawn_stats_loader()
+    }
+
+    pub(crate) fn spawn_stats_loader(self: &Arc<Self>) -> Result<(), DomainError> {
+        const KEY: &str = "github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh";
+        let skip = std::env::var("GO_FAILPOINTS").is_ok_and(|settings| {
+            settings
+                .split(';')
+                .rev()
+                .filter_map(|entry| entry.split_once('='))
+                .find(|(name, _)| *name == KEY)
+                .is_some_and(|(_, action)| action == "return(true)")
+        });
+        let periodic = !self.config.disable_stats_loading && !skip;
+        let name = if periodic {
+            "loadStatsWorker"
+        } else {
+            "initStats"
+        };
+        let lease = self.stats_lease.lease();
+        let interval = if lease.is_zero() {
+            Duration::from_secs(3)
+        } else {
+            lease
+        };
+        let mut workers = self.workers.lock().expect("worker lock poisoned");
+        if self.is_closed() {
+            return Err(DomainError::Closed);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let weak = Arc::downgrade(self);
+        let (initialized, ready) = std::sync::mpsc::channel();
+        let join = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let logger = astersql_util_logutil::log::background_logger();
+                {
+                    let Some(domain) = weak.upgrade() else { return };
+                    // The in-memory server may already have bootstrapped its cache.
+                    let ready = domain
+                        .stats_handle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .init_stats_done;
+                    if !ready && let Err(error) = domain.initialize_stats() {
+                        logger.warn(format!("initialize statistics failed: {error}"));
+                    }
+                }
+                let _ = initialized.send(());
+                if skip {
+                    logger.info("periodic stats refresh disabled for SQL integration tests");
+                }
+                while periodic && !worker_stop.load(Ordering::Acquire) {
+                    thread::park_timeout(interval);
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(domain) = weak.upgrade() else { break };
+                    if let Err(error) = domain.update_stats() {
+                        logger.warn(format!("update stats info failed: {error}"));
+                    }
+                }
+            })
+            .map_err(|error| DomainError::Worker(format!("start {name}: {error}")))?;
+        *self
+            .stats_ready
+            .lock()
+            .expect("stats readiness lock poisoned") = Some(ready);
+        workers.push(WorkerHandle {
+            name: name.into(),
+            stop,
+            join: Some(join),
+        });
+        Ok(())
+    }
+
+    /// Wait at listener startup, after bootstrap has installed the session runtime.
+    pub fn wait_for_initial_stats(&self) {
+        let mut pending = self
+            .stats_ready
+            .lock()
+            .expect("stats readiness lock poisoned");
+        if let Some(ready) = pending.take() {
+            ready
+                .recv()
+                .expect("stats worker exited before initialization");
+        }
     }
 
     /// 在 bootstrap 完成后执行 Go `initStats` 等价的尽力而为初始化。

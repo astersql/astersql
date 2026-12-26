@@ -28,7 +28,7 @@ impl Domain {
 
     /// Loads the existing statistics cache without enabling any writer,
     /// ownership, GC, usage-history, or auto-analyze path.
-    pub fn load_stats_diagnostic(&self) -> Result<(), DomainError> {
-        self.initialize_stats()
+    pub fn load_stats_diagnostic(self: &std::sync::Arc<Self>) -> Result<(), DomainError> {
+        self.spawn_stats_loader()
     }
 }
