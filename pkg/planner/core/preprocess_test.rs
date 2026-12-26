@@ -294,3 +294,23 @@ fn assignments_keep_user_variables_mutable_for_the_entire_dml_statement() {
         );
     }
 }
+
+#[test]
+fn test_try_lockmdl_and_update_schema_if_necessary_commit_7aa6d52() {
+    use crate::preprocess::implicit_mlog_mdl;
+    use model_dependency::{MaterializedViewBaseInfo, StateDeleteOnly, StatePublic, TableInfo};
+
+    let mut table = TableInfo {
+        State: StatePublic,
+        ..Default::default()
+    };
+    assert_eq!(implicit_mlog_mdl(&table, false, false), None);
+    table.MaterializedViewBase = Some(MaterializedViewBaseInfo::default());
+    assert_eq!(implicit_mlog_mdl(&table, false, false), None);
+    table.MaterializedViewBase.as_mut().unwrap().MLogID = 42;
+    assert_eq!(implicit_mlog_mdl(&table, false, false), Some(42));
+    assert_eq!(implicit_mlog_mdl(&table, true, false), None);
+    assert_eq!(implicit_mlog_mdl(&table, false, true), None);
+    table.State = StateDeleteOnly;
+    assert_eq!(implicit_mlog_mdl(&table, false, false), None);
+}

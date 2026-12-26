@@ -1623,6 +1623,16 @@ impl ConcreteSession {
         })
     }
 
+    fn should_lock_mdl(&self) -> bool {
+        let state = self.state.borrow();
+        astersql_sessionctx_vardef::IsMDLEnabled()
+            && (state.transaction.is_some() || self.mdl_autocommit_write.get())
+            && !state.in_restricted_sql
+            && state.transaction_stale_read_ts.is_none()
+            && !state.current_statement_is_stale
+            && state.snapshot_read_ts.is_none()
+    }
+
     /// Acquire and pin metadata at the first real table access in a txn.
     /// Publishing zero before fetching the latest IS prevents schema loops
     /// from acknowledging a DDL during concurrent metadata lookup.
@@ -1646,16 +1656,7 @@ impl ConcreteSession {
                 }
             }
         }
-        let lock = {
-            let state = self.state.borrow();
-            astersql_sessionctx_vardef::IsMDLEnabled()
-                && (state.transaction.is_some() || self.mdl_autocommit_write.get())
-                && !state.in_restricted_sql
-                && state.transaction_stale_read_ts.is_none()
-                && !state.current_statement_is_stale
-                && state.snapshot_read_ts.is_none()
-        };
-        if !lock {
+        if !self.should_lock_mdl() {
             return self.runtime_stats_table(database, name);
         }
         let key = (
@@ -1783,12 +1784,56 @@ impl ConcreteSession {
         tables.0
     }
 
+    pub(super) fn register_mlog_mdl(
+        &self,
+        database: &str,
+        base: &astersql_meta_model::TableInfo,
+        read_only: bool,
+    ) -> SessionResult<Option<(i64, u64)>> {
+        let Some(id) = astersql_planner_core::preprocess::implicit_mlog_mdl(
+            base,
+            !self.should_lock_mdl() || base.TempTableType != astersql_meta_model::TempTableNone,
+            read_only,
+        ) else {
+            return Ok(None);
+        };
+        let missing = || {
+            SessionError::new(format!(
+                "cannot get materialized view log table id={id} (base={} id={})",
+                base.Name.O, base.ID
+            ))
+        };
+        // A base upgraded by mdl_stats_table may reference a log newer than
+        // the transaction snapshot. Use its ID, never a guessed log name.
+        let log = self
+            .state
+            .borrow()
+            .transaction_info_schema
+            .as_ref()
+            .and_then(|schema| schema.TableByID(id))
+            .or_else(|| self.domain.info_schema().TableByID(id))
+            .ok_or_else(missing)?
+            .ModelMeta()
+            .map_err(|err| SessionError::new(err.to_string()))?;
+        let gate = mlog::publication_gate(&self.domain, id);
+        let _guard = gate.lock().unwrap();
+        let pinned = self.mdl_stats_table(database, &log.Name.O);
+        if let Some(error) = self.mdl_metadata_error.borrow_mut().take() {
+            return Err(SessionError::new(error));
+        }
+        let (_, table) = pinned
+            .filter(|(_, table)| table.ID == id)
+            .ok_or_else(missing)?;
+        Ok(Some((id, table.Revision)))
+    }
+
     /// Register physical table names before specialized SQL execution paths.
     pub(super) fn register_statement_mdl(&self, statement: &dyn ast::Node) -> SessionResult<()> {
         if !astersql_sessionctx_vardef::IsMDLEnabled() {
             return Ok(());
         }
         let current_database = self.current_database();
+        let read_only = ast::util::IsReadOnly(statement, true);
         for table in Self::statement_tables(statement) {
             let database = if table.Schema.L.is_empty() {
                 &current_database
@@ -1799,9 +1844,12 @@ impl ConcreteSession {
                 .local_temporary_table(database, &table.Name.L)
                 .is_none()
             {
-                self.mdl_stats_table(database, &table.Name.L);
+                let base = self.mdl_stats_table(database, &table.Name.L);
                 if let Some(error) = self.mdl_metadata_error.borrow_mut().take() {
                     return Err(SessionError::new(error));
+                }
+                if let Some((_, base)) = base {
+                    self.register_mlog_mdl(database, &base, read_only)?;
                 }
             }
         }

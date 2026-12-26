@@ -1626,6 +1626,19 @@ pub fn isTableAliasDuplicate(
     }
     Ok(())
 }
+/// Check the refreshed base metadata even when a prior read already holds its MDL.
+pub fn implicit_mlog_mdl(
+    table: &model_dependency::TableInfo,
+    skip_lock: bool,
+    read_only: bool,
+) -> Option<i64> {
+    if skip_lock || read_only || table.State != model_dependency::StatePublic {
+        return None;
+    }
+    let id = table.MaterializedViewBase.as_ref()?.MLogID;
+    (id != 0).then_some(id)
+}
+
 /// 尝试加 MDL 并在需要时刷新 schema。
 pub fn tryLockMDLAndUpdateSchemaIfNecessary(
     table: &TableInfo,

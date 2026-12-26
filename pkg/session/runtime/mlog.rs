@@ -4,6 +4,22 @@
 
 use super::*;
 
+// ADD COLUMN publishes all column states atomically in the SQL runtime.
+// Serialize the final MDL check and publication with new writer registration.
+pub(super) fn publication_gate(domain: &Arc<Domain>, id: i64) -> Arc<Mutex<()>> {
+    static GATES: LazyLock<Mutex<HashMap<(u64, i64), Weak<Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap();
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    let slot = gates.entry((runtime_domain_id(domain), id)).or_default();
+    if let Some(gate) = slot.upgrade() {
+        return gate;
+    }
+    let gate = Arc::new(Mutex::new(()));
+    *slot = Arc::downgrade(&gate);
+    gate
+}
+
 pub(super) struct RuntimeMLog<'a> {
     session: &'a ConcreteSession,
     log: astersql_meta_model::TableInfo,
@@ -30,8 +46,7 @@ impl<'a> RuntimeMLog<'a> {
             ));
         }
         let log = session
-            .domain
-            .info_schema()
+            .transaction_mdl_schema(session.domain.info_schema())
             .TableByID(log_id)
             .ok_or_else(|| {
                 SessionError::new(format!("materialized view log ID {log_id} is missing"))

@@ -3996,7 +3996,10 @@ impl ConcreteSession {
     fn refresh_plan_cache_tables(
         &self,
         metadata: &mut astersql_planner_core::PlanCacheStmt,
+        read_only: bool,
     ) -> SessionResult<bool> {
+        let mut logs = Vec::new();
+        let mut lock_error = None;
         let changed = astersql_planner_core::planCachePreprocess(
             metadata,
             |db, name| {
@@ -4014,6 +4017,14 @@ impl ConcreteSession {
             },
             |mut table| {
                 let locked = self.resolve_runtime_table(&table.database.O, &table.name.O)?;
+                match self.register_mlog_mdl(&table.database.O, &locked, read_only) {
+                    Ok(Some(version)) => logs.push(version),
+                    Ok(None) => {}
+                    Err(err) => {
+                        lock_error = Some(err);
+                        return None;
+                    }
+                }
                 table.temporary = locked.TempTableType != astersql_meta_model::TempTableNone;
                 table.id = locked.ID;
                 table.revision = locked.Revision;
@@ -4021,6 +4032,10 @@ impl ConcreteSession {
             },
         )
         .map_err(|err| SessionError::new(err.message))?;
+        if let Some(err) = lock_error {
+            return Err(err);
+        }
+        metadata.RelateVersion.extend(logs);
         metadata.SchemaVersion = self.domain.info_schema().SchemaMetaVersion();
         Ok(changed)
     }
@@ -4429,7 +4444,12 @@ impl ConcreteSession {
         let parsed =
             parsed.ok_or_else(|| SessionError::new("prepared statement AST is missing"))?;
         let mut metadata = metadata.borrow_mut();
-        let changed = self.refresh_plan_cache_tables(&mut metadata)?;
+        let read_only = ast::util::IsReadOnly(parsed.as_ref(), true);
+        // The outer EXECUTE statement guard releases autocommit MDL on exit.
+        if !read_only {
+            self.mdl_autocommit_write.set(true);
+        }
+        let changed = self.refresh_plan_cache_tables(&mut metadata, read_only)?;
         let lock_failed = metadata.MetadataLockFailed();
         if changed {
             let mut state = self.state.borrow_mut();
@@ -4973,7 +4993,7 @@ impl ConcreteSession {
                 let mut metadata =
                     self.prepare_table_metadata(statement.as_ref(), current_sql, &database);
                 metadata.StmtCacheable = true;
-                self.refresh_plan_cache_tables(&mut metadata)
+                self.refresh_plan_cache_tables(&mut metadata, true)
                     .ok()
                     .filter(|_| !metadata.MetadataLockFailed())
                     .map(|_| {

@@ -5373,8 +5373,11 @@ fn TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh() {
                 let job: serde_json::Value = serde_json::from_str(raw).unwrap();
                 let subs = job["subjobs"].as_array().unwrap();
                 if job["table"] == "$mlog$mv_runtime"
+                    // This hook runs after the column transition, never at the
+                    // initial analyze-only publication. For the multi-column
+                    // pause, wait until every started subjob has reached it.
                     && subs.len() == started
-                    && subs.last().unwrap()[1] == serde_json::json!(state)
+                    && subs.iter().all(|sub| sub[1] == serde_json::json!(state))
                 {
                     let id = job["id"].as_i64().unwrap();
                     query(

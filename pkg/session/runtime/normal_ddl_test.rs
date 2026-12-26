@@ -5842,3 +5842,225 @@ fn normal_ddl_plan_upgrade_owner_dynamic_limits_and_mdl() {
     assert_eq!(mode(&f), astersql_meta_model::TableMode::TableModeImport);
     assert_eq!(f.queue(99732).unwrap().state, JobState::Done);
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMDLCreateMaterializedViewLogNewTxnWriteMLog() {
+    use super::mview_refresh_test::query;
+    use super::mview_sql_ddl_test::setup;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (f, writer) = setup(&[]);
+    let _restore = barrier_set_mdl(true);
+    let manager: Arc<dyn astersql_session_sessmgr::InfoSchemaCoordinator> =
+        Arc::new(NormalConnectionCoordinator {
+            mdl: writer.transaction_mdl(),
+            kills: Default::default(),
+        });
+    f.domain.set_schema_coordinator(Arc::downgrade(&manager));
+    let ddl = super::ConcreteSession::new(f.domain.clone());
+    query(&ddl, "use test");
+    query(&ddl, "set tidb_mview_enable=on");
+    let timeout = Duration::from_secs(10);
+    let missing = astersql_meta_model::TableInfo {
+        ID: 88,
+        Name: astersql_meta_model::ast::NewCIStr("missing_log_base"),
+        State: astersql_meta_model::StatePublic,
+        MaterializedViewBase: Some(astersql_meta_model::MaterializedViewBaseInfo {
+            MLogID: i64::MAX,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    query(&writer, "begin pessimistic");
+    assert!(
+        writer
+            .register_mlog_mdl("test", &missing, true)
+            .unwrap()
+            .is_none()
+    );
+    let error = writer
+        .register_mlog_mdl("test", &missing, false)
+        .unwrap_err();
+    assert!(error.to_string().contains(&format!(
+        "cannot get materialized view log table id={} (base=missing_log_base id=88)",
+        i64::MAX
+    )));
+    query(&writer, "rollback");
+
+    for (case, write, finish) in [
+        (
+            "insert",
+            "insert into t_mlog_insert values (2,20)",
+            "commit",
+        ),
+        (
+            "update",
+            "update t_mlog_update set b=20 where id=1",
+            "commit",
+        ),
+        ("delete", "delete from t_mlog_delete where id=1", "commit"),
+        (
+            "rollback",
+            "update t_mlog_rollback set b=20 where id=1",
+            "rollback",
+        ),
+        ("plan_cache", "execute mlog_update_stmt using @b", "commit"),
+    ] {
+        let table = format!("t_mlog_{case}");
+        let log = format!("$mlog${table}");
+        let mv = format!("mv_mlog_{case}");
+        query(
+            &writer,
+            &format!("create table {table}(id int primary key,b int not null)"),
+        );
+        query(&writer, &format!("insert into {table} values (1,10)"));
+        query(
+            &writer,
+            &format!("create materialized view log on {table}(id)"),
+        );
+        let prepared = case == "plan_cache";
+        if prepared {
+            query(&writer, "set tidb_enable_prepared_plan_cache=1");
+            query(
+                &writer,
+                &format!("prepare mlog_update_stmt from 'update {table} set b=? where id=1'"),
+            );
+            query(&writer, "begin pessimistic");
+            query(&writer, "set @b=10");
+            query(&writer, write);
+            query(&writer, write);
+            assert_eq!(
+                query(&writer, "select @@last_plan_from_cache"),
+                vec![vec!["1"]]
+            );
+            query(&writer, "commit");
+        }
+        query(&writer, "begin pessimistic");
+        if prepared {
+            query(&writer, "set @b=20");
+        }
+        query(&writer, write);
+        if prepared {
+            assert_eq!(
+                query(&writer, "select @@last_plan_from_cache"),
+                vec![vec!["1"]]
+            );
+        }
+        let (started, ready) = mpsc::channel();
+        let target = log.clone();
+        let _hook = astersql_testkit_testfailpoint::enable_value_call(
+            "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
+            move |name| {
+                if name == target {
+                    let _ = started.send(());
+                }
+            },
+        );
+        let domain = f.domain.clone();
+        let alter = format!("alter materialized view log on {table} add column (b)");
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let s = super::ConcreteSession::new(domain);
+            query(&s, "use test");
+            query(&s, "set tidb_mview_enable=on");
+            done.send(s.execute(&alter).map(|_| ()).map_err(|e| e.to_string()))
+                .unwrap();
+        });
+        ready.recv_timeout(timeout).unwrap();
+        assert_eq!(
+            result.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "{case}"
+        );
+        query(&writer, finish);
+        result.recv_timeout(timeout).unwrap().unwrap();
+        worker.join().unwrap();
+
+        let base_query = format!("select id,sum(b),count(1) from {table} group by id order by id");
+        let mv_query = format!("select id,s,cnt from {mv} order by id");
+        query(
+            &ddl,
+            &format!(
+                "create materialized view {mv}(id,s,cnt) refresh fast as select id,sum(b),count(1) from {table} group by id"
+            ),
+        );
+        assert_eq!(query(&ddl, &base_query), query(&ddl, &mv_query), "{case}");
+        if prepared {
+            query(&writer, "set @b=30");
+            query(&writer, write);
+            assert_eq!(
+                query(&writer, "select @@last_plan_from_cache"),
+                vec![vec!["0"]]
+            );
+        } else {
+            query(&writer, &format!("update {table} set b=b+1"));
+        }
+        query(&writer, &format!("insert into {table} values (3,30)"));
+        assert_eq!(
+            query(&ddl, &format!("select b from `{log}` where id=3")),
+            vec![vec!["30"]]
+        );
+        query(&ddl, &format!("refresh materialized view {mv} fast"));
+        assert_eq!(query(&ddl, &base_query), query(&ddl, &mv_query), "{case}");
+    }
+
+    for case in [
+        "transaction_before_add_column",
+        "transaction_before_create_mlog",
+    ] {
+        let table = format!("t_{case}");
+        query(
+            &writer,
+            &format!("create table {table}(id int primary key,b int not null)"),
+        );
+        query(&writer, &format!("insert into {table} values (1,10)"));
+        if case == "transaction_before_add_column" {
+            query(
+                &writer,
+                &format!("create materialized view log on {table}(id)"),
+            );
+            query(&writer, "begin pessimistic");
+            assert_eq!(
+                query(&writer, &format!("select b from {table}")),
+                vec![vec!["10"]]
+            );
+            let id = f
+                .domain
+                .table_by_name("test", &format!("$mlog${table}"))
+                .unwrap()
+                .ID;
+            assert!(!writer.mdl_tables.borrow().values().any(|(_, t)| t.ID == id));
+            query(
+                &ddl,
+                &format!("alter materialized view log on {table} add column (b)"),
+            );
+        } else {
+            query(&writer, "begin pessimistic");
+            query(
+                &ddl,
+                &format!("create materialized view log on {table}(id,b)"),
+            );
+        }
+        query(&writer, &format!("update {table} set b=20 where id=1"));
+        assert!(
+            writer
+                .mdl_tables
+                .borrow()
+                .values()
+                .any(|(_, t)| t.Name.L == format!("$mlog${table}"))
+        );
+        query(&writer, "commit");
+        assert_eq!(
+            query(
+                &ddl,
+                &format!(
+                    "select b,`_MLOG$_OLD_NEW` from `$mlog${table}` order by `_MLOG$_OLD_NEW`"
+                )
+            ),
+            vec![vec!["10", "-1"], vec!["20", "1"]],
+            "{case}"
+        );
+    }
+}

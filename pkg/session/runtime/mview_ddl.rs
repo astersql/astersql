@@ -373,6 +373,36 @@ impl ConcreteSession {
                     }
                 }
             }
+            // This atomic DDL bypasses the normal schema sync loop. Fence
+            // writers before publishing the first (delete-only) transition.
+            let gate = mlog::publication_gate(&self.domain, log.ID);
+            let _publication = if astersql_sessionctx_vardef::IsMDLEnabled()
+                && let Some(manager) = self.domain.schema_coordinator()
+            {
+                astersql_testkit_testfailpoint::inject_value(
+                    "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
+                    &name.L,
+                );
+                loop {
+                    let guard = gate.lock().unwrap();
+                    let job = Arc::new(astersql_session_sessmgr::mdldef::JobMDL {
+                        ver: self.domain.info_schema().SchemaMetaVersion() + 1,
+                        table_ids: HashSet::from([log.ID]),
+                    });
+                    let mut jobs = HashMap::from([(id, job)]);
+                    manager.CheckOldRunningTxn(&mut jobs);
+                    if jobs.contains_key(&id) {
+                        break Some(guard);
+                    }
+                    drop(guard);
+                    if runtime_ddl_cancelled(id) {
+                        return Err(SessionError::new("[ddl:8214]Cancelled DDL job"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            } else {
+                None
+            };
             self.domain
                 .ddl_add_mlog_columns(&db, &base, &log, &columns, &cancelled)
                 .map_err(|e| session_error("ALTER MATERIALIZED VIEW LOG ADD COLUMN", e))
