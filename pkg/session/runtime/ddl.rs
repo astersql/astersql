@@ -3158,6 +3158,8 @@ impl ConcreteSession {
                 .collect::<SessionResult<Vec<_>>>()?;
             match spec.Tp {
                 ast::AlterTableType::Partition => {
+                    use astersql_ddl::partition::ERR_FOREIGN_KEY_ON_PARTITIONED;
+
                     let (_, table) = self
                         .domain
                         .stats_table(database, &statement.Table.Name.L)
@@ -3185,7 +3187,14 @@ impl ConcreteSession {
                             &statement.Table.Name.L,
                             Some(partition),
                         )
-                        .map_err(|error| session_error("ALTER TABLE PARTITION BY", error))?;
+                        .map_err(|error| match error {
+                            astersql_domain::DomainError::Ddl(message)
+                                if message == ERR_FOREIGN_KEY_ON_PARTITIONED =>
+                            {
+                                SessionError::new(message)
+                            }
+                            other => session_error("ALTER TABLE PARTITION BY", other),
+                        })?;
                     let target = self
                         .domain
                         .table_by_name(database, &table.Name.L)

@@ -1759,6 +1759,37 @@ pub fn finish_persisted_partition(
     Ok(version)
 }
 
+pub const ERR_FOREIGN_KEY_ON_PARTITIONED: &str =
+    "[schema:1506]Foreign key clause is not yet supported in conjunction with partitioning";
+
+/// The ALTER TABLE ... PARTITION BY check in Go validateReorganizePartition.
+/// Read incoming references from the same catalog snapshot as the target.
+pub fn validate_partitioning_foreign_keys<'a>(
+    schema: &str,
+    table: &astersql_meta_model::TableInfo,
+    tables: impl IntoIterator<Item = (&'a str, &'a astersql_meta_model::TableInfo)>,
+) -> Result<(), &'static str> {
+    if table
+        .ForeignKeys
+        .iter()
+        .any(|fk| fk.Version >= astersql_meta_model::FKVersion1)
+    {
+        return Err(ERR_FOREIGN_KEY_ON_PARTITIONED);
+    }
+    for (child_schema, child) in tables {
+        for fk in &child.ForeignKeys {
+            if let Some((parent_schema, parent)) =
+                crate::foreign_key::enforced_foreign_key_parent(child_schema, fk)
+                && parent_schema.eq_ignore_ascii_case(schema)
+                && parent == table.Name.L
+            {
+                return Err(ERR_FOREIGN_KEY_ON_PARTITIONED);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stage the checked replacement definitions without removing the originals.
 /// Go prepareReorganizePartition collects dropping definitions in table order,
 /// even when a LIST request names nonadjacent partitions in a different order.

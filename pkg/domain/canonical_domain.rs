@@ -1592,6 +1592,16 @@ impl DdlMetadataService {
                 .cloned()
                 .ok_or_else(|| kv::errors::New(format!("unknown table {}.{}", key.0, key.1)))?;
             if let Some(partition) = partition.as_mut() {
+                // Only PARTITION BY supplies a replacement. REMOVE PARTITIONING passes None.
+                astersql_ddl::partition::validate_partitioning_foreign_keys(
+                    &database,
+                    &old,
+                    catalog
+                        .tables
+                        .iter()
+                        .map(|((schema, _), info)| (schema.as_str(), info)),
+                )
+                .map_err(kv::errors::New)?;
                 ensure_partition_definitions(partition);
                 for definition in &mut partition.Definitions {
                     definition.ID = allocate_id(catalog);

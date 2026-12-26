@@ -1424,3 +1424,40 @@ fn create_foreign_key_state_machine_reports_missing_and_invalid_states() {
     );
     assert_eq!(schema_version, 0);
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAlterTableAddForeignKeyError() {
+    for target in ["t1", "t2"] {
+        let (store, domain) = CreateMockStoreAndDomain();
+        let mut tk = TestKit::new(store);
+        for sql in [
+            "set @@global.tidb_enable_foreign_key=1",
+            "set @@foreign_key_checks=1",
+            "use test",
+            "create table t1 (id int primary key)",
+            "create table t2 (id int primary key, foreign key (id) references t1(id))",
+        ] {
+            tk.MustExec(sql, Vec::new());
+        }
+        tk.MustGetErrMsg(
+            &format!("alter table {target} partition by hash(id) partitions 2"),
+            "[schema:1506]Foreign key clause is not yet supported in conjunction with partitioning",
+        );
+        assert!(
+            domain
+                .table_by_name("test", target)
+                .unwrap()
+                .Partition
+                .is_none()
+        );
+        assert_eq!(
+            domain
+                .table_by_name("test", "t2")
+                .unwrap()
+                .ForeignKeys
+                .len(),
+            1
+        );
+    }
+}

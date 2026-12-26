@@ -398,3 +398,50 @@ fn port_fef9c4a64e_max_ids_preserve_physical_history_and_logical_metadata() {
         );
     }
 }
+
+#[test]
+fn test_validate_reorganize_partition_commit_a44dd50() {
+    use crate::partition::validate_partitioning_foreign_keys;
+    use astersql_meta_model::{FKInfo, FKVersion0, FKVersion1, TableInfo, ast::NewCIStr};
+
+    let parent = TableInfo {
+        Name: NewCIStr("Parent"),
+        ..Default::default()
+    };
+    let mut child = TableInfo {
+        Name: NewCIStr("Child"),
+        ForeignKeys: vec![FKInfo {
+            RefTable: NewCIStr("Parent"),
+            Version: FKVersion0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let error =
+        "[schema:1506]Foreign key clause is not yet supported in conjunction with partitioning";
+    assert_eq!(validate_partitioning_foreign_keys("db", &child, []), Ok(()));
+    assert_eq!(
+        validate_partitioning_foreign_keys("db", &parent, [("db", &child)]),
+        Ok(())
+    );
+    for version in [FKVersion1, FKVersion1 + 1] {
+        child.ForeignKeys[0].Version = version;
+        assert_eq!(
+            validate_partitioning_foreign_keys("db", &child, []),
+            Err(error)
+        );
+        assert_eq!(
+            validate_partitioning_foreign_keys("db", &parent, [("db", &child)]),
+            Err(error)
+        );
+        assert_eq!(
+            validate_partitioning_foreign_keys("db", &parent, [("other", &child)]),
+            Ok(())
+        );
+    }
+    child.ForeignKeys[0].RefSchema = NewCIStr("DB");
+    assert_eq!(
+        validate_partitioning_foreign_keys("db", &parent, [("other", &child)]),
+        Err(error)
+    );
+}
