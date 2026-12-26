@@ -641,3 +641,101 @@ fn combined_merge_optimizer_callbacks_use_merged_histogram_and_topn() {
         4.0
     );
 }
+
+#[test]
+fn same_upper_group_crosses_bucket_gate() {
+    check_same_upper_group(false, 98, 100);
+}
+
+#[test]
+fn same_upper_group_with_virtual_topn_index() {
+    check_same_upper_group(true, 8, 9);
+}
+
+fn check_same_upper_group(is_index: bool, zeros: i64, tens: i64) {
+    let ft = types::NewFieldType(if is_index {
+        mysql::TypeBlob
+    } else {
+        mysql::TypeLonglong
+    });
+    let encode =
+        |v| codec::EncodeKey(chrono_tz::UTC, Vec::new(), vec![types::NewIntDatum(v)]).unwrap();
+    let datum = |v| {
+        if is_index {
+            types::NewBytesDatum(encode(v))
+        } else {
+            types::NewIntDatum(v)
+        }
+    };
+    let point = |v, count| {
+        let mut h = statistics::NewHistogram(1, 1, 0, 0, &ft, 1, 0);
+        let d = datum(v);
+        h.AppendBucket(&d, &d, count, count);
+        Some(h)
+    };
+    let mut hists = vec![point(0, zeros)];
+    hists.extend((0..tens).map(|_| point(10, 1)));
+    hists.push(point(20, 1));
+    let mut tops = vec![None; hists.len()];
+    if is_index {
+        let mut top = statistics::NewTopN(1);
+        top.AppendTopN(encode(10), 1);
+        *tops.last_mut().unwrap() = Some(top);
+    }
+    let (top, mut histogram) = statistics::MergePartTopNAndHistToGlobal(
+        &stmtctx_dependency::NewStmtCtx(),
+        &Default::default(),
+        &tops,
+        &hists,
+        0,
+        2,
+        is_index,
+    )
+    .unwrap();
+    assert!(top.is_none());
+    histogram.NDV = 3;
+    let (mass, repeat) = if is_index { (18, 10) } else { (198, 100) };
+    assert_eq!(histogram.Len(), 2);
+    for (i, lo, up, count, freq) in [(0, 0, 10, mass, repeat), (1, 20, 20, 1, 1)] {
+        if is_index {
+            assert_eq!(histogram.GetLower(i).GetBytes(), encode(lo));
+            assert_eq!(histogram.GetUpper(i).GetBytes(), encode(up));
+        } else {
+            assert_eq!(histogram.GetLower(i).GetInt64(), lo);
+            assert_eq!(histogram.GetUpper(i).GetInt64(), up);
+        }
+        assert_eq!(histogram.BucketCount(i), count);
+        assert_eq!(histogram.Buckets[i].Repeat, freq);
+    }
+    let context = TestContext::default();
+    let estimate = if is_index {
+        let index = statistics::Index {
+            CMSketch: None,
+            TopN: top,
+            FMSketch: None,
+            Info: Some(statistics::IndexInfo {
+                Columns: vec![statistics::IndexColumnInfo::default()],
+                ..Default::default()
+            }),
+            Histogram: histogram,
+            StatsLoadedStatus: statistics::NewStatsFullLoadStatus(),
+            PhysicalID: 0,
+            StatsVer: 2,
+        };
+        equalRowCountOnIndex(&context, &index, encode(10), mass + 1, 0)
+    } else {
+        let column = statistics::Column {
+            CMSketch: None,
+            TopN: top,
+            FMSketch: None,
+            Info: None,
+            Histogram: histogram,
+            StatsLoadedStatus: statistics::NewStatsFullLoadStatus(),
+            PhysicalID: 0,
+            StatsVer: 2,
+            IsHandle: false,
+        };
+        equalRowCountOnColumn(&context, &column, datum(10), encode(10), mass + 1, 0).unwrap()
+    };
+    assert_eq!(estimate.Est, repeat as f64);
+}

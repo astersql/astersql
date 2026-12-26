@@ -282,6 +282,10 @@ impl MergeRefs<'_> {
         let (mut sum, mut previous, mut bucket_count) = (0, 0, 1);
         let (mut lower, mut upper): (Option<types::Datum>, Option<types::Datum>) = (None, None);
         let mut repeat_sum = 0;
+        // The first ref retains its effective upper until the overlap scan.
+        let mut group_start = 0;
+        let mut group_start_sum = 0;
+        let mut group_start_lower = None;
         let mut i = self.refs.len() as isize - 1;
         let mut iteration = 0;
         while i >= 0 {
@@ -296,6 +300,16 @@ impl MergeRefs<'_> {
                 continue;
             }
             let effective = self.effective(r).clone();
+            if upper.is_none()
+                || self
+                    .context
+                    .compare(&effective, self.effective(self.refs[group_start]))?
+                    != 0
+            {
+                group_start = i as usize;
+                group_start_sum = sum;
+                group_start_lower = lower.clone();
+            }
             if upper.is_none() {
                 upper = Some(effective.clone());
             }
@@ -328,11 +342,16 @@ impl MergeRefs<'_> {
                     i -= 1;
                     continue;
                 }
-                if self
-                    .context
-                    .compare(self.effective(ahead), upper.as_ref().unwrap())?
-                    != 0
-                {
+                if self.context.compare(self.effective(ahead), &effective)? != 0 {
+                    break;
+                }
+                if group_start_sum > previous {
+                    // A lower group straddles the cut. Revisit it in full so
+                    // its Repeat is counted at the next bucket's upper.
+                    sum = group_start_sum;
+                    lower = group_start_lower.take();
+                    // Both the overlap scan and the next iteration start at i - 1.
+                    i = group_start as isize + 1;
                     break;
                 }
                 i -= 1;

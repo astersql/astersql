@@ -265,10 +265,39 @@ fn combined_merge_issue24349_sql_buckets() {
         buckets,
         vec![
             ("2".into(), "2".into(), "1".into(), "1".into()),
-            ("4".into(), "1".into(), "1".into(), "3".into()),
-            ("8".into(), "1".into(), "3".into(), "4".into())
+            // One histogram repeat and three virtual TopN rows share b=3.
+            ("7".into(), "4".into(), "1".into(), "3".into()),
+            ("8".into(), "1".into(), "4".into(), "4".into())
         ]
     );
+}
+
+#[test]
+fn global_stats_same_upper_group_at_bucket_boundary() {
+    let (domain, session) = CreateAnalyzeSession().unwrap();
+    for sql in [
+        "use test",
+        "set tidb_partition_prune_mode='dynamic'",
+        "set tidb_enable_async_merge_global_stats=off",
+        "set tidb_analyze_version=2",
+        "create table same_upper_group (id int, v bigint) partition by hash(id) partitions 12",
+        "insert into same_upper_group values (0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0)",
+        "insert into same_upper_group values (1,10),(2,10),(3,10),(4,10),(5,10),(6,10),(7,10),(8,10),(9,10),(10,10),(11,20)",
+        "analyze table same_upper_group all columns with 0 topn, 2 buckets, 1 samplerate",
+    ] {
+        session.execute(sql).expect(sql);
+    }
+    domain.update_stats().unwrap();
+    let mut count = session
+        .execute("select count(*) from same_upper_group where v=10")
+        .unwrap()
+        .remove(0);
+    assert_eq!(count.Next().unwrap().unwrap()[0], "10");
+    let mut plan = session
+        .execute("explain select * from same_upper_group where v=10")
+        .unwrap()
+        .remove(0);
+    assert_eq!(plan.Next().unwrap().unwrap()[1], "10.00");
 }
 
 #[test]
