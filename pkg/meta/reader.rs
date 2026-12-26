@@ -136,6 +136,8 @@ pub trait Reader {
     fn get_bdr_role(&self) -> Result<String, errors::Error>;
     /// 系统库（如 mysql）的数据库 ID。
     fn get_system_db_id(&self) -> Result<i64, errors::Error>;
+    /// An empty NextGen keyspace also reports legacy before bootstrap.
+    fn is_legacy_next_gen(&self) -> Result<bool, errors::Error>;
     /// bool 保留 Go isNull，避免把缺失的 cache-size 错当成数值 0。
     fn get_schema_cache_size(&self) -> Result<(u64, bool), errors::Error>;
     /// 集群 bootstrap（初始化）版本号。
@@ -295,6 +297,10 @@ impl Reader for Mutator {
     fn get_bdr_role(&self) -> Result<String, errors::Error> {
         Mutator::get_bdr_role(self)
     }
+    fn is_legacy_next_gen(&self) -> Result<bool, errors::Error> {
+        Mutator::is_legacy_next_gen(self)
+    }
+
     fn get_system_db_id(&self) -> Result<i64, errors::Error> {
         Mutator::get_system_db_id(self)
     }

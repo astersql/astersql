@@ -1549,3 +1549,28 @@ pub fn TableInfosByNames(
 ) -> Result<Vec<Arc<TableInfo>>, InfoSchemaError> {
     schema.TableInfosByNames(ctx, db, names)
 }
+
+/// Classify from the loaded catalog only. Native IDs need no cached table.
+pub fn IsSystemTableInNextGen(schema: Option<&dyn InfoSchema>, legacy: bool, id: i64) -> bool {
+    system_table_in_nextgen(legacy, id, || {
+        schema.and_then(|s| s.TableItemByID(id)).is_some_and(|t| {
+            astersql_meta_metadef::IsBuiltinSystemTable(&t.DBName.lower, &t.TableName.lower)
+        })
+    })
+}
+
+/// The syncer's compact catalog provides the same lazy name lookup as InfoSchema.
+pub fn system_table_in_nextgen(
+    legacy: bool,
+    id: i64,
+    loaded_builtin: impl FnOnce() -> bool,
+) -> bool {
+    if astersql_config_kerneltype::IsClassic() {
+        return false;
+    }
+    if legacy {
+        loaded_builtin()
+    } else {
+        astersql_meta_metadef::IsReservedID(id)
+    }
+}

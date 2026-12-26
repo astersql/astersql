@@ -193,10 +193,10 @@ impl Syncer {
             .ok_or_else(|| SyncError("schema version syncer is not initialized".into()))
     }
     pub fn RefreshMDLFromSQL(&self) -> Result<(), SyncError> {
-        let version = self
+        let schema = self
             .InfoSchema()
-            .ok_or_else(|| SyncError("schema is not loaded".into()))?
-            .Version;
+            .ok_or_else(|| SyncError("schema is not loaded".into()))?;
+        let version = schema.Version;
         let pool = self
             .sysSessionPool
             .as_ref()
@@ -207,7 +207,7 @@ impl Syncer {
             .ok_or_else(|| SyncError("minimum job ID refresher is not initialized".into()))?
             .current_min_job_id();
         let jobs = pool.ReadMDLRows(min, version)?;
-        self.refreshMDLCheckTableInfoWithJobs(jobs, version);
+        self.refresh_mdl_jobs(jobs, version, Some(&schema));
         Ok(())
     }
     /// One iteration, shared by the loop and deterministic network-boundary tests.
@@ -367,9 +367,17 @@ impl Syncer {
         jobs: HashMap<i64, crate::JobMDL>,
         newestVer: i64,
     ) {
+        self.refresh_mdl_jobs(jobs, newestVer, self.InfoSchema().as_ref());
+    }
+    fn refresh_mdl_jobs(
+        &self,
+        jobs: HashMap<i64, crate::JobMDL>,
+        newestVer: i64,
+        schema: Option<&SchemaInfo>,
+    ) {
         let jobs = jobs
             .into_iter()
-            .filter(|(_, job)| !self.skipMDLCheck(&job.TableIDs))
+            .filter(|(_, job)| !self.skip_mdl_for_schema(&job.TableIDs, schema))
             .collect();
         self.mdlCheckTableInfo.replace(newestVer, jobs);
     }
@@ -384,24 +392,19 @@ impl Syncer {
         self.mdlCheckTableInfo.contains(tableID)
     }
 
-    /// skipMDLCheck mirrors Go's `Syncer.skipMDLCheck`:
-    ///   - a regular (non-crossKS) syncer never skips the MDL check.
-    ///   - a crossKS syncer only cares about system tables, so it skips the
-    ///     check unless one of the given table IDs is a reserved (system)
-    ///     table ID.
-    ///
-    /// 是否跳过 MDL 检查：普通 Syncer 永不跳过；跨 KS 仅当涉及保留（系统）表 ID 时才不跳过。
     pub fn skipMDLCheck(&self, tableIDs: &std::collections::HashSet<i64>) -> bool {
-        if !self.crossKS {
-            return false;
-        }
-        // 任一表为保留 ID 则仍需做 MDL 检查。
-        for &id in tableIDs {
-            if metadef::IsReservedID(id) {
-                return false;
-            }
-        }
-        true
+        self.skip_mdl_for_schema(tableIDs, self.InfoSchema().as_ref())
+    }
+
+    fn skip_mdl_for_schema(
+        &self,
+        ids: &std::collections::HashSet<i64>,
+        schema: Option<&SchemaInfo>,
+    ) -> bool {
+        self.crossKS
+            && !ids
+                .iter()
+                .any(|&id| self.loader.is_system_table(schema, id))
     }
 
     /// 委托 Loader 按 TS 加载 InfoSchema。

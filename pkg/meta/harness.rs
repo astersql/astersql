@@ -969,10 +969,7 @@ pub mod mysql {
     pub const UTF8MB4_DEFAULT_COLLATION: &str = "utf8mb4_bin";
 }
 
-/// 内核类型判定桩。
+/// 与真实快照读取使用同一内核类型。
 pub mod kerneltype {
-    /// 是否 nextgen 内核（桩恒为 false，即 classic）。
-    pub fn is_next_gen() -> bool {
-        false
-    }
+    pub use astersql_config_kerneltype::IsNextGen as is_next_gen;
 }

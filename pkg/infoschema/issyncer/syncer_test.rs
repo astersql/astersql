@@ -17,8 +17,7 @@
 
 // Syncer 单元测试：覆盖 `skipMDLCheck` 在普通 / 跨 keyspace 下的分支。
 //
-// MDL（Metadata Lock，元数据锁）检查：跨 KS Syncer 仅关心系统（保留 ID）表，
-// 表集合不含保留 ID 时可跳过；普通 Syncer 永不跳过。
+// 跨 KS Syncer 只检查系统表，普通 Syncer 永不跳过。
 
 use crate::{JobMDL, New, NewCrossKSSyncer, SchemaStore, getFlashbackStartTSFromErrorMsg};
 use std::collections::{HashMap, HashSet};
@@ -66,8 +65,14 @@ fn test_syncer_skip_mdl_check() {
     assert!(syncer.skipMDLCheck(&idSet(&[])));
     assert!(syncer.skipMDLCheck(&idSet(&[123])));
     assert!(syncer.skipMDLCheck(&idSet(&[123, 456])));
-    assert!(!syncer.skipMDLCheck(&idSet(&[metadef::ReservedGlobalIDUpperBound])));
-    assert!(!syncer.skipMDLCheck(&idSet(&[123, metadef::ReservedGlobalIDUpperBound])));
+    assert_eq!(
+        syncer.skipMDLCheck(&idSet(&[metadef::ReservedGlobalIDUpperBound])),
+        astersql_config_kerneltype::IsClassic()
+    );
+    assert_eq!(
+        syncer.skipMDLCheck(&idSet(&[123, metadef::ReservedGlobalIDUpperBound])),
+        astersql_config_kerneltype::IsClassic()
+    );
 
     let mut jobs = HashMap::new();
     jobs.insert(
@@ -87,6 +92,10 @@ fn test_syncer_skip_mdl_check() {
     syncer.refreshMDLCheckTableInfoWithJobs(jobs, 11);
     let (version, jobs) = syncer.mdlCheckSnapshot();
     assert_eq!(version, 11);
+    if astersql_config_kerneltype::IsClassic() {
+        assert!(jobs.is_empty());
+        return;
+    }
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs.get(&2).unwrap().Ver, 11);
     assert!(syncer.mdlCheckContains(metadef::ReservedGlobalIDUpperBound));
@@ -262,4 +271,101 @@ fn crossks_align_infoschema_reload_publishes_real_go_meta() {
         crate::SchemaReader::MaxDiffVersion(&crate::KvSchemaStore::new(storage)).unwrap(),
         1
     );
+}
+
+#[test]
+fn test_syncer_mdl_for_new_legacy_system_table() {
+    if astersql_config_kerneltype::IsClassic() {
+        return;
+    }
+    use crate::{ActionType, DBInfo, SchemaDiff, TableInfo, loader_test::InMemoryStore};
+    use astersql_ddl_schemaver::{Context, NewMemSyncer};
+    use astersql_ddl_systable as systable;
+    struct Rows;
+    impl crate::MDLSessionPool for Rows {
+        fn ReadMDLRows(
+            &self,
+            min: i64,
+            version: i64,
+        ) -> Result<HashMap<i64, JobMDL>, crate::SyncError> {
+            assert_eq!((min, version), (0, 2));
+            Ok(HashMap::from([
+                (
+                    10,
+                    JobMDL {
+                        Ver: 2,
+                        TableIDs: idSet(&[101]),
+                    },
+                ),
+                (
+                    11,
+                    JobMDL {
+                        Ver: 2,
+                        TableIDs: idSet(&[200]),
+                    },
+                ),
+            ]))
+        }
+    }
+    impl systable::SessionPool for Rows {
+        fn get(&self) -> Result<Box<dyn systable::Session>, systable::Error> {
+            panic!("only the cached minimum job ID should be used")
+        }
+        fn put(&self, _: Box<dyn systable::Session>) {
+            unreachable!()
+        }
+    }
+    let store = InMemoryStore::new();
+    store.createDatabase(DBInfo::new(1, "mysql"));
+    store.createTableOrView(1, TableInfo::new(200, 1, "custom_table"));
+    let create = |id, name: &str| {
+        store.createTableOrView(1, TableInfo::new(id, 1, name));
+        store.setSchemaDiff(SchemaDiff {
+            Version: store.genSchemaVersion(),
+            Type: ActionType::CreateTable,
+            SchemaID: 1,
+            TableID: id,
+            ..Default::default()
+        });
+    };
+    create(100, "user");
+    let mut follower = NewCrossKSSyncer(
+        Some(store.clone()),
+        None,
+        0,
+        Some(Arc::new(Rows)),
+        None,
+        "ks",
+    );
+    follower.LoadWithTS(1, false).unwrap();
+    assert!(follower.skipMDLCheck(&idSet(&[101, 200, metadef::ReservedGlobalIDUpperBound])));
+    assert!(!follower.skipMDLCheck(&idSet(&[100, 200])));
+    create(101, "global_priv");
+    let (_, hit, old, changes) = follower.LoadWithTS(2, false).unwrap();
+    assert!(!hit);
+    assert_eq!(old, 1);
+    assert_eq!(changes.unwrap().PhyTblIDS, vec![101]);
+    let protocol = NewMemSyncer();
+    let ctx = Context::Background();
+    protocol.Init(ctx.clone()).unwrap();
+    follower.SetMinJobIDRefresher(Arc::new(systable::new_min_job_id_refresher(
+        systable::new_manager(Arc::new(Rows)),
+    )));
+    follower.InitRequiredFields(Arc::new(|| None), protocol.clone());
+    follower.RefreshMDLFromSQL().unwrap();
+    let (version, jobs) = follower.mdlCheckSnapshot();
+    assert_eq!(version, 2);
+    assert!(jobs.contains_key(&10));
+    assert!(!jobs.contains_key(&11));
+    let loop_ctx = ctx.clone();
+    let worker = std::thread::spawn(move || follower.MDLCheckLoop(loop_ctx));
+    let result = protocol.WaitVersionSynced(
+        ctx.WithTimeout(std::time::Duration::from_secs(5)),
+        10,
+        2,
+        true,
+    );
+    ctx.Cancel();
+    worker.join().unwrap().unwrap();
+    result.unwrap();
 }

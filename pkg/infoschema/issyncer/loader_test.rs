@@ -63,18 +63,18 @@ struct StoreState {
 ///
 /// 测试专用内存 SchemaStore，模拟 Go mockstore/meta.Mutator 的最小子集。
 #[derive(Default)]
-struct InMemoryStore {
+pub(super) struct InMemoryStore {
     state: Mutex<StoreState>,
 }
 
 impl InMemoryStore {
     /// 构造共享的空内存存储。
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
     /// 创建数据库并递增 rawVer。
-    fn createDatabase(&self, db: DBInfo) {
+    pub(super) fn createDatabase(&self, db: DBInfo) {
         let mut s = self.state.lock().unwrap();
         s.tables.entry(db.ID).or_default();
         s.databases.insert(db.ID, db);
@@ -82,7 +82,7 @@ impl InMemoryStore {
     }
 
     /// 在指定库下创建表/视图并递增 rawVer。
-    fn createTableOrView(&self, schemaID: i64, table: TableInfo) {
+    pub(super) fn createTableOrView(&self, schemaID: i64, table: TableInfo) {
         let mut s = self.state.lock().unwrap();
         s.tables
             .entry(schemaID)
@@ -92,7 +92,7 @@ impl InMemoryStore {
     }
 
     /// 分配新的 schema 元版本（同时递增 rawVer），对应 Go GenSchemaVersion。
-    fn genSchemaVersion(&self) -> i64 {
+    pub(super) fn genSchemaVersion(&self) -> i64 {
         let mut s = self.state.lock().unwrap();
         s.schemaVer += 1;
         s.rawVer += 1;
@@ -100,7 +100,7 @@ impl InMemoryStore {
     }
 
     /// 写入指定版本的 SchemaDiff。
-    fn setSchemaDiff(&self, diff: SchemaDiff) {
+    pub(super) fn setSchemaDiff(&self, diff: SchemaDiff) {
         let mut s = self.state.lock().unwrap();
         s.diffs.insert(diff.Version, diff);
         s.rawVer += 1;
@@ -352,85 +352,112 @@ fn test_load_from_ts() {
     assert!(tbls.iter().any(|t| t.NameL == "t1"));
 }
 
-/// test_load_from_ts_for_cross_ks is the port of Go's `TestLoadFromTSForCrossKS`.
-///
-/// 跨 KS：无系统库时报错；仅加载系统库；增量时跳过非保留表 ID 的 diff。
 #[test]
 fn test_load_from_ts_for_cross_ks() {
-    let store = InMemoryStore::new();
-    let loader = NewLoaderForCrossKS(store.clone() as Arc<dyn SchemaStore>, None);
-    let ver = store.currentVersion();
-    let err = loader
-        .LoadWithTS(ver as u64, false)
-        .expect_err("expected system database not found");
-    assert!(err.0.contains("system database not found"));
+    let empty = NewLoaderForCrossKS(InMemoryStore::new(), None);
+    assert_eq!(
+        empty.LoadWithTS(1, false).unwrap_err().0,
+        "system database not found"
+    );
+    if astersql_config_kerneltype::IsClassic() {
+        return;
+    }
+    for (db, first) in [
+        (metadef::SystemDatabaseID, metadef::TiDBDDLReorgTableID),
+        (1, 100),
+    ] {
+        let store = InMemoryStore::new();
+        let follower = crate::NewCrossKSSyncer(Some(store.clone()), None, 0, None, None, "ks");
+        let record = |schema, id, action| {
+            store.setSchemaDiff(SchemaDiff {
+                Version: store.genSchemaVersion(),
+                Type: action,
+                SchemaID: schema,
+                TableID: id,
+                ..Default::default()
+            });
+        };
+        store.createDatabase(DBInfo::new(db, SYSTEM_DB));
+        store.createTableOrView(db, TableInfo::new(first, db, "user"));
+        record(db, first, ActionType::CreateTable);
+        let (initial, hit, old, changes) = follower
+            .LoadWithTS(store.currentVersion() as u64, false)
+            .unwrap();
+        assert!(!hit && changes.is_none());
+        assert_eq!(
+            (
+                initial.Version,
+                old,
+                initial.Databases.len(),
+                initial.Databases[0].ID
+            ),
+            (1, 0, 1, db)
+        );
+        assert_eq!(initial.SchemaTableInfos(SYSTEM_DB)[0].NameL, "user");
+        assert_eq!(follower.loader.isLegacyNextGen(), db == 1);
+        let id = first + 1;
+        store.createTableOrView(db, TableInfo::new(id, db, "global_priv"));
+        record(db, id, ActionType::CreateTable);
+        store.createTableOrView(
+            db,
+            TableInfo::from_model(
+                astersql_meta_model::TableInfo {
+                    ID: id,
+                    Name: astersql_parser_ast::NewCIStr("global_priv"),
+                    State: astersql_meta_model::StatePublic,
+                    Comment: "updated after creation".into(),
+                    ..Default::default()
+                },
+                db,
+            ),
+        );
+        record(db, id, ActionType::TableUpdate(17));
+        store.createTableOrView(db, TableInfo::new(200, db, "t200"));
+        record(db, 200, ActionType::CreateTable);
+        store.createDatabase(DBInfo::new(8000, "userdb"));
+        store.createTableOrView(8000, TableInfo::new(8001, 8000, "user_table"));
+        record(8000, 8001, ActionType::CreateTable);
+        let ts = store.currentVersion() as u64;
+        let owner = newLoader(Some(store.clone()), None, None, None);
+        let loaded = owner.LoadWithTS(ts, false).unwrap().0;
+        assert!(owner.is_system_table(Some(&loaded), id));
+        assert!(
+            !follower
+                .InfoSchema()
+                .unwrap()
+                .Tables
+                .iter()
+                .any(|t| t.ID == id)
+        );
+        let (schema, hit, old, changes) = follower.LoadWithTS(ts, false).unwrap();
+        assert!(!hit);
+        assert_eq!(
+            (
+                schema.Version,
+                old,
+                schema.Databases.len(),
+                schema.Databases[0].ID
+            ),
+            (5, 1, 1, db)
+        );
+        assert_eq!(changes.unwrap().PhyTblIDS, vec![id, id]);
+        let tables = schema.SchemaTableInfos(SYSTEM_DB);
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().any(|t| t.NameL == "user"));
+        let created = tables.iter().find(|t| t.NameL == "global_priv").unwrap();
+        assert_eq!(
+            created.Model.as_ref().unwrap().Comment,
+            "updated after creation"
+        );
+        assert!(!follower.skipMDLCheck(&HashSet::from([id])));
+        assert!(follower.skipMDLCheck(&HashSet::from([200])));
+    }
+}
 
-    let systemDBID = metadef::SystemDatabaseID;
-    store.createDatabase(DBInfo::new(systemDBID, SYSTEM_DB));
-    let testTblID = metadef::ReservedGlobalIDUpperBound - 1;
-    store.createTableOrView(systemDBID, TableInfo::new(testTblID, systemDBID, "t"));
-    let schVer = store.genSchemaVersion();
-    store.setSchemaDiff(SchemaDiff {
-        Version: schVer,
-        Type: ActionType::CreateTable,
-        SchemaID: systemDBID,
-        TableID: testTblID,
-        ..Default::default()
-    });
-
-    let ver = store.currentVersion();
-    let (is, hitCache, oldSchemaVersion, changes) =
-        loader.LoadWithTS(ver as u64, false).expect("LoadWithTS");
-    let allSchemas = is.AllSchemas();
-    assert_eq!(is.SchemaMetaVersion(), 1);
-    assert_eq!(allSchemas.len(), 1);
-    assert_eq!(allSchemas[0].NameL, SYSTEM_DB);
-    assert_eq!(allSchemas[0].ID, systemDBID);
-    assert!(!hitCache);
-    assert_eq!(oldSchemaVersion, 0);
-    assert!(changes.is_none());
-    let tbls = is.SchemaTableInfos(SYSTEM_DB);
-    assert_eq!(tbls.len(), 1);
-    assert_eq!(tbls[0].NameL, "t");
-
-    // load from diff, diff of non-reserved table ID is not loaded
-    // 保留表 ID 的 diff 会加载；普通表 ID=100 的 diff 被 skip。
-    let reservedTblID = metadef::ReservedGlobalIDUpperBound - 2;
-    store.createTableOrView(systemDBID, TableInfo::new(reservedTblID, systemDBID, "t1"));
-    let schVer = store.genSchemaVersion();
-    store.setSchemaDiff(SchemaDiff {
-        Version: schVer,
-        Type: ActionType::CreateTable,
-        SchemaID: systemDBID,
-        TableID: reservedTblID,
-        ..Default::default()
-    });
-
-    store.createTableOrView(systemDBID, TableInfo::new(100, systemDBID, "t100"));
-    let schVer = store.genSchemaVersion();
-    store.setSchemaDiff(SchemaDiff {
-        Version: schVer,
-        Type: ActionType::CreateTable,
-        SchemaID: systemDBID,
-        TableID: 100,
-        ..Default::default()
-    });
-
-    let ver = store.currentVersion();
-    let (is, hitCache, oldSchemaVersion, changes) =
-        loader.LoadWithTS(ver as u64, false).expect("LoadWithTS");
-    let allSchemas = is.AllSchemas();
-    assert_eq!(is.SchemaMetaVersion(), 3);
-    assert_eq!(allSchemas.len(), 1);
-    assert_eq!(allSchemas[0].NameL, SYSTEM_DB);
-    assert_eq!(allSchemas[0].ID, systemDBID);
-    assert!(!hitCache);
-    assert_eq!(oldSchemaVersion, 1);
-    assert_eq!(changes.expect("changes").PhyTblIDS.len(), 1);
-    let tbls = is.SchemaTableInfos(SYSTEM_DB);
-    assert_eq!(tbls.len(), 2);
-    assert!(tbls.iter().any(|t| t.NameL == "t"));
-    assert!(tbls.iter().any(|t| t.NameL == "t1"));
+impl crate::Loader {
+    fn must_skip(&self, diff: &SchemaDiff) -> bool {
+        self.skipLoadingDiff(&TestStoreWithKS, diff).unwrap()
+    }
 }
 
 /// test_loader_skip_loading_diff is the port of Go's `TestLoaderSkipLoadingDiff`.
@@ -439,41 +466,44 @@ fn test_load_from_ts_for_cross_ks() {
 #[test]
 fn test_loader_skip_loading_diff() {
     let syncer = New(None, None, 0, None, None, None);
-    assert!(!syncer.loader.skipLoadingDiff(&SchemaDiff::default()));
-    assert!(!syncer.loader.skipLoadingDiff(&diffWithIds(100, 0)));
-    assert!(!syncer.loader.skipLoadingDiff(&diffWithIds(0, 100)));
-    assert!(!syncer.loader.skipLoadingDiff(&diffWithIds(100, 100)));
+    assert!(!syncer.loader.must_skip(&SchemaDiff::default()));
+    assert!(!syncer.loader.must_skip(&diffWithIds(100, 0)));
+    assert!(!syncer.loader.must_skip(&diffWithIds(0, 100)));
+    assert!(!syncer.loader.must_skip(&diffWithIds(100, 100)));
     assert!(
         !syncer
             .loader
-            .skipLoadingDiff(&diffWithIds(metadef::ReservedGlobalIDUpperBound, 0))
+            .must_skip(&diffWithIds(metadef::ReservedGlobalIDUpperBound, 0))
     );
     assert!(
         !syncer
             .loader
-            .skipLoadingDiff(&diffWithIds(0, metadef::ReservedGlobalIDUpperBound))
+            .must_skip(&diffWithIds(0, metadef::ReservedGlobalIDUpperBound))
     );
-    assert!(!syncer.loader.skipLoadingDiff(&diffWithIds(
+    assert!(!syncer.loader.must_skip(&diffWithIds(
         metadef::ReservedGlobalIDUpperBound,
         metadef::ReservedGlobalIDUpperBound
     )));
 
     let loaderForCrossKS =
         NewLoaderForCrossKS(Arc::new(TestStoreWithKS) as Arc<dyn SchemaStore>, None);
-    assert!(loaderForCrossKS.skipLoadingDiff(&SchemaDiff::default()));
-    assert!(loaderForCrossKS.skipLoadingDiff(&diffWithIds(100, 0)));
-    assert!(loaderForCrossKS.skipLoadingDiff(&diffWithIds(0, 100)));
-    assert!(loaderForCrossKS.skipLoadingDiff(&diffWithIds(100, 100)));
-    assert!(
-        !loaderForCrossKS.skipLoadingDiff(&diffWithIds(metadef::ReservedGlobalIDUpperBound, 0))
-    );
-    assert!(
-        !loaderForCrossKS.skipLoadingDiff(&diffWithIds(0, metadef::ReservedGlobalIDUpperBound))
-    );
-    assert!(!loaderForCrossKS.skipLoadingDiff(&diffWithIds(
-        metadef::ReservedGlobalIDUpperBound,
-        metadef::ReservedGlobalIDUpperBound
-    )));
+    assert!(loaderForCrossKS.must_skip(&SchemaDiff::default()));
+    assert!(loaderForCrossKS.must_skip(&diffWithIds(100, 0)));
+    assert!(loaderForCrossKS.must_skip(&diffWithIds(0, 100)));
+    assert!(loaderForCrossKS.must_skip(&diffWithIds(100, 100)));
+    for (new, old) in [
+        (metadef::ReservedGlobalIDUpperBound, 0),
+        (0, metadef::ReservedGlobalIDUpperBound),
+        (
+            metadef::ReservedGlobalIDUpperBound,
+            metadef::ReservedGlobalIDUpperBound,
+        ),
+    ] {
+        assert_eq!(
+            loaderForCrossKS.must_skip(&diffWithIds(new, old)),
+            astersql_config_kerneltype::IsClassic()
+        );
+    }
 }
 
 /// test_loader_skip_loading_diff_for_br is the port of Go's
@@ -510,12 +540,12 @@ fn test_loader_skip_loading_diff_for_br() {
 
     // Schema diff for system database - should NOT skip.
     assert!(
-        !loaderForBR.skipLoadingDiff(&diffForSchema(1, 10)),
+        !loaderForBR.must_skip(&diffForSchema(1, 10)),
         "should NOT skip diff for system database"
     );
     // CREATE DATABASE diff should always pass through the filter.
     assert!(
-        !loaderForBR.skipLoadingDiff(&SchemaDiff {
+        !loaderForBR.must_skip(&SchemaDiff {
             Type: ActionType::CreateSchema,
             SchemaID: 4,
             ..Default::default()
@@ -531,7 +561,7 @@ fn test_loader_skip_loading_diff_for_br() {
         ActionType::AlterResourceGroup,
     ] {
         assert!(
-            !loaderForBR.skipLoadingDiff(&SchemaDiff {
+            !loaderForBR.must_skip(&SchemaDiff {
                 Type: action,
                 SchemaID: 999,
                 ..Default::default()
@@ -541,32 +571,32 @@ fn test_loader_skip_loading_diff_for_br() {
     }
     // Schema diff for BR-related database - should NOT skip.
     assert!(
-        !loaderForBR.skipLoadingDiff(&diffForSchema(2, 20)),
+        !loaderForBR.must_skip(&diffForSchema(2, 20)),
         "should NOT skip diff for BR-related database"
     );
     // Schema diff for user database - should skip.
     assert!(
-        loaderForBR.skipLoadingDiff(&diffForSchema(3, 30)),
+        loaderForBR.must_skip(&diffForSchema(3, 30)),
         "should skip diff for user database"
     );
     // OldSchemaID for system database - still skipped because selection is based on SchemaID.
     assert!(
-        loaderForBR.skipLoadingDiff(&diffWithOldSchema(1, 3, 40)),
+        loaderForBR.must_skip(&diffWithOldSchema(1, 3, 40)),
         "should skip diff when SchemaID is filtered out even if OldSchemaID is system database"
     );
     // OldSchemaID for BR-related database - still skipped because SchemaID is filtered out.
     assert!(
-        loaderForBR.skipLoadingDiff(&diffWithOldSchema(2, 3, 50)),
+        loaderForBR.must_skip(&diffWithOldSchema(2, 3, 50)),
         "should skip diff when SchemaID is filtered out even if OldSchemaID is BR-related database"
     );
     // Both SchemaID and OldSchemaID as user databases - should skip.
     assert!(
-        loaderForBR.skipLoadingDiff(&diffWithOldSchema(3, 3, 60)),
+        loaderForBR.must_skip(&diffWithOldSchema(3, 3, 60)),
         "should skip diff when both SchemaID and OldSchemaID are user databases"
     );
     // Non-existent SchemaID - should skip.
     assert!(
-        loaderForBR.skipLoadingDiff(&diffForSchema(999, 70)),
+        loaderForBR.must_skip(&diffForSchema(999, 70)),
         "should skip diff for non-existent database"
     );
 }
@@ -696,4 +726,149 @@ fn test_get_timestamp_for_schema_version_with_non_empty_diff_commit_61709c5() {
         crate::loader::schema_timestamp(&TestStoreWithKS, 12, 101),
         0
     );
+}
+
+#[test]
+fn test_loader_skip_loading_diff_metadata() {
+    if astersql_config_kerneltype::IsClassic() {
+        return;
+    }
+    struct Lookup(&'static str, std::cell::Cell<usize>);
+    impl SchemaReader for Lookup {
+        fn GetTable(&self, db: i64, id: i64) -> Result<Option<TableInfo>, SyncError> {
+            assert_eq!((db, id), (2, 101));
+            self.1.set(self.1.get() + 1);
+            match self.0 {
+                "error" => Err(SyncError("lookup error".into())),
+                "" => Ok(None),
+                name => Ok(Some(TableInfo::new(id, db, name))),
+            }
+        }
+    }
+    let store = InMemoryStore::new();
+    store.createDatabase(DBInfo::new(2, "mysql"));
+    store.createDatabase(DBInfo::new(1, "test"));
+    for (id, name) in [(9999, "stats_meta"), (10000, "custom_table")] {
+        store.createTableOrView(2, TableInfo::new(id, 2, name));
+    }
+    let loader = NewLoaderForCrossKS(store, None);
+    loader.LoadWithTS(1, false).unwrap();
+    for (db, id, old_db, old_id, name, skip, reads) in [
+        (2, 101, 0, 0, "global_priv", false, 1),
+        (2, 101, 0, 0, "custom_new", true, 1),
+        (2, 101, 0, 0, "", true, 1),
+        (2, 101, 0, 0, "error", false, 1),
+        (2, 9999, 0, 0, "", false, 0),
+        (2, 10000, 0, 0, "", true, 0),
+        (1, 101, 0, 0, "", true, 0),
+        (3, 101, 0, 0, "", true, 0),
+        (2, 0, 0, 0, "", true, 0),
+        (2, 0, 0, 101, "global_priv", false, 1),
+        (1, 0, 2, 101, "global_priv", false, 1),
+        (2, 0, 1, 101, "", true, 0),
+        (2, 101, 0, 9999, "", false, 0),
+        (2, 10000, 0, 9999, "", false, 0),
+    ] {
+        let reader = Lookup(name, Default::default());
+        let result = loader.skipLoadingDiff(
+            &reader,
+            &SchemaDiff {
+                SchemaID: db,
+                TableID: id,
+                OldSchemaID: old_db,
+                OldTableID: old_id,
+                ..Default::default()
+            },
+        );
+        if name == "error" {
+            assert_eq!(result.unwrap_err().0, "lookup error");
+        } else {
+            assert_eq!(result.unwrap(), skip);
+        }
+        assert_eq!(reader.1.get(), reads);
+    }
+    let native = InMemoryStore::new();
+    native.createDatabase(DBInfo::new(metadef::SystemDatabaseID, "mysql"));
+    let loader = NewLoaderForCrossKS(native, None);
+    loader.LoadWithTS(1, false).unwrap();
+    let reader = Lookup("error", Default::default());
+    assert!(
+        loader
+            .skipLoadingDiff(&reader, &diffForSchema(metadef::SystemDatabaseID, 101))
+            .unwrap()
+    );
+    assert_eq!(reader.1.get(), 0);
+}
+
+#[test]
+fn test_cross_ks_diff_and_mdl_layouts() {
+    use astersql_infoschema::builder::AffectedOption;
+    for legacy in [false, true] {
+        let store = InMemoryStore::new();
+        let db = if legacy { 2 } else { metadef::SystemDatabaseID };
+        store.createDatabase(DBInfo::new(db, "mysql"));
+        for (id, name) in [(9999, "stats_meta"), (10000, "custom_table")] {
+            store.createTableOrView(db, TableInfo::new(id, db, name));
+        }
+        let syncer = crate::NewCrossKSSyncer(Some(store), None, 0, None, None, "ks");
+        syncer.LoadWithTS(1, false).unwrap();
+        assert!(syncer.skipMDLCheck(&HashSet::new()));
+        for (id, builtin) in [
+            (0, false),
+            (123, false),
+            (9999, legacy),
+            (10000, false),
+            (metadef::GlobalPrivTableID, !legacy),
+        ] {
+            let skip = astersql_config_kerneltype::IsClassic() || !builtin;
+            for (new, old) in [(id, 0), (0, id), (id, id)] {
+                assert_eq!(
+                    syncer.loader.must_skip(&diffWithIds(new, old)),
+                    skip,
+                    "legacy={legacy}, new={new}, old={old}"
+                );
+            }
+            assert_eq!(syncer.skipMDLCheck(&HashSet::from([id])), skip);
+            assert_eq!(syncer.skipMDLCheck(&HashSet::from([123, id])), skip);
+        }
+        for affected in [
+            AffectedOption {
+                schema_id: db,
+                table_id: 9999,
+                ..Default::default()
+            },
+            AffectedOption {
+                old_schema_id: db,
+                old_table_id: metadef::GlobalPrivTableID,
+                ..Default::default()
+            },
+        ] {
+            assert!(syncer.loader.must_skip(&SchemaDiff {
+                AffectedOptions: vec![affected],
+                ..diffWithIds(100, 100)
+            }));
+        }
+    }
+}
+
+#[test]
+fn layout_probe_retries_errors_and_caches_success() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Probe(AtomicUsize);
+    impl SchemaReader for Probe {
+        fn IsLegacyNextGen(&self) -> Result<bool, SyncError> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(SyncError("probe failed".into())),
+                1 => Ok(true),
+                _ => panic!("layout should be cached"),
+            }
+        }
+    }
+    impl SchemaStore for Probe {}
+    let loader = newLoader(Some(Arc::new(Probe(AtomicUsize::new(0)))), None, None, None);
+    assert_eq!(loader.LoadWithTS(1, false).unwrap_err().0, "probe failed");
+    assert!(!loader.isLegacyNextGen());
+    loader.LoadWithTS(2, false).unwrap();
+    assert!(loader.isLegacyNextGen());
+    assert!(loader.LoadWithTS(3, false).unwrap().1);
 }

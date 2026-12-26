@@ -410,3 +410,81 @@ fn test_enable_info_schema_v2() {
     let is = NewInfoSchemaV2(data, 1, 1);
     assert!(IsV2(&is));
 }
+
+#[test]
+fn test_system_schema_ids() {
+    use crate::infoschema::IsSystemTableInNextGen;
+    use astersql_meta_metadef as ids;
+    let next = astersql_config_kerneltype::IsNextGen();
+    for v2 in [false, true] {
+        for (mysql, sys, tidb, legacy) in [
+            (1, 2, 100, true),
+            (
+                ids::SystemDatabaseID,
+                ids::SysDatabaseID,
+                ids::TiDBTableID,
+                false,
+            ),
+        ] {
+            let db = |id, name: &str, tables: &[(i64, &str, bool)]| DBInfo {
+                id,
+                name: ci(name),
+                tables: tables
+                    .iter()
+                    .map(|&(table, name, is_view)| {
+                        Arc::new(TableInfo {
+                            id: table,
+                            db_id: id,
+                            name: ci(name),
+                            is_view,
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+                table_name_2_id: Default::default(),
+            };
+            let user = ids::ReservedGlobalIDLowerBound + 1;
+            let mut dbs = vec![
+                db(
+                    mysql,
+                    "mysql",
+                    &[
+                        (tidb, "tidb", false),
+                        (10000, "custom_table", false),
+                        (10001, "tidb_mdl_view", true),
+                    ],
+                ),
+                db(sys, "sys", &[(10002, "schema_unused_indexes", true)]),
+                db(3, "test", &[(user, "user_table", false)]),
+            ];
+            let data = NewData();
+            let mut builder = NewBuilder(1024, data.clone(), v2);
+            builder.InitWithDBInfos(&mut dbs, vec![], vec![], 1);
+            let schema = builder.Build(1);
+            if v2 {
+                let raw = NewInfoSchemaV2(data, 1, 1);
+                for (db, table) in [
+                    ("mysql", "tidb"),
+                    ("mysql", "custom_table"),
+                    ("mysql", "tidb_mdl_view"),
+                    ("sys", "schema_unused_indexes"),
+                ] {
+                    raw.EvictTable(&ci(db), &ci(table));
+                }
+            }
+            let system = |id| IsSystemTableInNextGen(Some(schema.as_ref()), legacy, id);
+            assert_eq!(system(tidb), next);
+            for id in [0, -1, 10000, 10001, 10002] {
+                assert!(!system(id));
+            }
+            for id in [mysql, sys, user, ids::ReservedGlobalIDLowerBound + 2] {
+                assert_eq!(system(id), next && !legacy);
+            }
+        }
+    }
+    assert!(!IsSystemTableInNextGen(None, false, 100));
+    assert_eq!(
+        IsSystemTableInNextGen(None, false, ids::GlobalPrivTableID),
+        next
+    );
+}

@@ -52,6 +52,25 @@ const MetricsSchemaID: i64 = -2;
 /// Loader 依赖的存储抽象：对应 Go 侧 `kv.Storage` + `meta.Reader` 的组合能力。
 /// 默认方法返回空结果，便于只测 keyspace / crossKS 的轻量 stub。
 pub trait SchemaReader {
+    fn IsLegacyNextGen(&self) -> Result<bool, SyncError> {
+        Ok(astersql_config_kerneltype::IsNextGen()
+            && self.GetDatabase(metadef::SystemDatabaseID)?.is_none())
+    }
+    fn GetSystemDBID(&self) -> Result<i64, SyncError> {
+        if astersql_config_kerneltype::IsNextGen() {
+            return astersql_meta::nextgen_system_db_id(|id| {
+                Ok(self
+                    .GetDatabase(id)?
+                    .and_then(|db| metadef::IsSystemDB(&db.NameL).then_some(db.ID)))
+            });
+        }
+        Ok(self
+            .ListDatabases()?
+            .into_iter()
+            .find(|db| metadef::IsSystemDB(&db.NameL))
+            .map_or(0, |db| db.ID))
+    }
+
     fn schema_diff_commit_ts(&self, _version: i64, _start_ts: u64) -> Result<u64, SyncError> {
         Err(SyncError("cannot get store from domain".into()))
     }
@@ -163,6 +182,7 @@ pub struct Loader {
     ///
     /// 为 true 表示跨 keyspace 加载器：仅允许加载系统表相关 diff / 库。
     crossKS: bool,
+    legacyNextGen: std::sync::OnceLock<bool>,
     /// 已加载 schema 的互斥缓存。
     cache: Arc<InfoCache>,
 }
@@ -178,6 +198,7 @@ pub fn newLoader(
         store,
         filter,
         crossKS: false,
+        legacyNextGen: Default::default(),
         cache: infoCache.unwrap_or_else(|| Arc::new(InfoCache::default())),
     }
 }
@@ -193,6 +214,7 @@ pub fn NewLoaderForCrossKS(
         store: Some(store),
         filter: None,
         crossKS: true,
+        legacyNextGen: Default::default(),
         cache: infoCache.unwrap_or_else(|| Arc::new(InfoCache::default())),
     }
 }
@@ -245,6 +267,9 @@ impl Loader {
         // 需要加载到的目标 schema 版本 = 已有非空 diff 的最新版本。
         let snapshot = store.Snapshot(startTS)?;
         let reader: &dyn SchemaReader = snapshot.as_deref().unwrap_or(store.as_ref());
+        if self.legacyNextGen.get().is_none() {
+            let _ = self.legacyNextGen.set(reader.IsLegacyNextGen()?);
+        }
         let neededSchemaVersion = reader.MaxDiffVersion()?;
         let schema_ts = schema_timestamp(reader, neededSchemaVersion, startTS);
 
@@ -294,33 +319,83 @@ impl Loader {
         Ok((is, false, currentSchemaVersion, None))
     }
 
-    /// skipLoadingDiff mirrors Go's `Loader.skipLoadingDiff`: a caller-supplied
-    /// Filter gets first say, then crossKS loaders only accept diffs related
-    /// to reserved (system) table IDs.
-    ///
-    /// 是否跳过该 SchemaDiff：先问 Filter，再对跨 KS 仅保留系统（保留 ID）表相关 diff。
-    pub fn skipLoadingDiff(&self, diff: &SchemaDiff) -> bool {
-        let latest = self.cache.lock().unwrap().latest.clone();
-        self.skipLoadingDiffWithLatest(diff, latest.as_ref())
+    pub(crate) fn isLegacyNextGen(&self) -> bool {
+        self.legacyNextGen.get().copied().unwrap_or(false)
     }
 
-    /// 在已知 latest SchemaInfo 时判断是否跳过 diff（避免重复加锁）。
-    fn skipLoadingDiffWithLatest(&self, diff: &SchemaDiff, latest: Option<&SchemaInfo>) -> bool {
-        if let Some(filter) = &self.filter {
-            if filter.SkipLoadDiff(diff, latest) {
-                return true;
+    pub(crate) fn is_system_table(&self, latest: Option<&SchemaInfo>, id: i64) -> bool {
+        astersql_infoschema::infoschema::system_table_in_nextgen(self.isLegacyNextGen(), id, || {
+            latest.is_some_and(|schema| {
+                schema
+                    .Tables
+                    .iter()
+                    .find(|t| t.ID == id)
+                    .is_some_and(|table| {
+                        schema.SchemaByID(table.SchemaID).is_some_and(|db| {
+                            metadef::IsBuiltinSystemTable(&db.NameL, &table.NameL)
+                        })
+                    })
+            })
+        })
+    }
+
+    pub fn skipLoadingDiff(
+        &self,
+        reader: &dyn SchemaReader,
+        diff: &SchemaDiff,
+    ) -> Result<bool, SyncError> {
+        self.skipLoadingDiffWithLatest(reader, diff, self.latest().as_ref())
+    }
+
+    fn skipLoadingDiffWithLatest(
+        &self,
+        reader: &dyn SchemaReader,
+        diff: &SchemaDiff,
+        latest: Option<&SchemaInfo>,
+    ) -> Result<bool, SyncError> {
+        if self
+            .filter
+            .as_ref()
+            .is_some_and(|f| f.SkipLoadDiff(diff, latest))
+        {
+            return Ok(true);
+        }
+        if !self.crossKS
+            || self.is_system_table(latest, diff.TableID)
+            || self.is_system_table(latest, diff.OldTableID)
+        {
+            return Ok(false);
+        }
+        if !self.isLegacyNextGen() {
+            return Ok(true);
+        }
+        let Some(schema) = latest else {
+            return Ok(true);
+        };
+        // CREATE and subsequent changes in the same batch share the pre-batch cache.
+        let old_db = if diff.OldSchemaID == 0 {
+            diff.SchemaID
+        } else {
+            diff.OldSchemaID
+        };
+        for (db_id, id) in [(diff.SchemaID, diff.TableID), (old_db, diff.OldTableID)] {
+            if id == 0 || schema.Tables.iter().any(|t| t.ID == id) {
+                continue;
+            }
+            let Some(db) = schema
+                .SchemaByID(db_id)
+                .filter(|db| metadef::IsSystemDB(&db.NameL))
+            else {
+                continue;
+            };
+            if reader
+                .GetTable(db_id, id)?
+                .is_some_and(|t| metadef::IsBuiltinSystemTable(&db.NameL, &t.NameL))
+            {
+                return Ok(false);
             }
         }
-
-        if !self.crossKS {
-            return false;
-        }
-
-        // for cross keyspace loader, we only load diff related to system tables.
-        // 跨 KS：若新/旧表 ID 都不是保留（系统）ID，则跳过。
-        let isRelatedToSystemTables =
-            metadef::IsReservedID(diff.TableID) || metadef::IsReservedID(diff.OldTableID);
-        !isRelatedToSystemTables
+        Ok(true)
     }
 
     /// tryLoadSchemaDiffs tries to only load latest schema changes, applying
@@ -349,7 +424,7 @@ impl Loader {
             let Some(diff) = store.GetSchemaDiff(version)? else {
                 continue;
             };
-            if self.skipLoadingDiffWithLatest(&diff, Some(old)) {
+            if self.skipLoadingDiffWithLatest(store, &diff, Some(old))? {
                 builder.SetSchemaVersion(version);
                 continue;
             }
@@ -396,8 +471,12 @@ impl Loader {
 
         if self.crossKS {
             // 跨 KS：必须存在系统库，且只加载其下表。
+            let id = store.GetSystemDBID()?;
+            if id == 0 {
+                return Err(SyncError("system database not found".into()));
+            }
             let db = store
-                .GetDatabase(metadef::SystemDatabaseID)?
+                .GetDatabase(id)?
                 .ok_or_else(|| SyncError("system database not found".to_string()))?;
             tables.extend(store.ListTables(db.ID)?);
             databases.push(db);

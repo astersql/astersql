@@ -642,3 +642,49 @@ fn test_get_schema_diff_committs_commit_61709c5() {
         "read failed"
     );
 }
+
+#[test]
+fn test_get_system_db_id() {
+    let reserved = metadef::SYSTEM_DATABASE_ID;
+    for id in [0, reserved, 1, 10, 11] {
+        let mut m = mutator();
+        m.create_sys_database_by_id("other", 2).unwrap();
+        if id != 0 {
+            m.create_sys_database_by_id("mysql", id).unwrap();
+        }
+        assert_eq!(
+            Reader::is_legacy_next_gen(&m).unwrap(),
+            kerneltype::is_next_gen() && id != reserved
+        );
+        assert_eq!(
+            Reader::get_system_db_id(&m).unwrap(),
+            if kerneltype::is_next_gen() && id == 11 {
+                0
+            } else {
+                id
+            }
+        );
+    }
+    let mut reads = vec![];
+    let missing = nextgen_system_db_id(|id| {
+        reads.push(id);
+        Ok::<_, ()>(None)
+    })
+    .unwrap();
+    assert_eq!(missing, 0);
+    assert_eq!(
+        reads,
+        std::iter::once(reserved).chain(1..=10).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        nextgen_system_db_id(|id| if id == 1 { Err("read") } else { Ok(None) }),
+        Err("read")
+    );
+    assert_eq!(
+        nextgen_system_db_id(|id| {
+            assert_eq!(id, reserved);
+            Ok::<_, ()>(Some(id))
+        }),
+        Ok(reserved)
+    );
+}

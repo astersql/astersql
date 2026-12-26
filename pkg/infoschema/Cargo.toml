@@ -8,6 +8,8 @@ publish.workspace = true
 path = "lib.rs"
 
 [dependencies]
+astersql-config-kerneltype = { path = "../config/kerneltype" }
+"astersql-meta-metadef" = { package = "astersql-meta-metadef", path = "../meta/metadef" }
 "astersql-config" = { package = "astersql-config", path = "../config" }
 "astersql-infoschema-context" = { package = "astersql-infoschema-context", path = "context" }
 "astersql-infoschema-metrics" = { package = "astersql-infoschema-metrics", path = "metrics" }
@@ -37,7 +39,6 @@ legacy-tasks = ["task-864", "task-865", "task-866", "task-867", "task-868", "tas
 "astersql-infoschema-internal" = { package = "astersql-infoschema-internal", path = "internal" }
 "astersql-kv" = { package = "astersql-kv", path = "../kv" }
 "astersql-meta" = { package = "astersql-meta", path = "../meta" }
-"astersql-meta-metadef" = { package = "astersql-meta-metadef", path = "../meta/metadef" }
 "astersql-metrics" = { package = "astersql-metrics", path = "../metrics" }
 "astersql-parser-auth" = { package = "astersql-parser-auth", path = "../parser/auth" }
 "astersql-parser-terror" = { package = "astersql-parser-terror", path = "../parser/terror" }

@@ -1381,7 +1381,19 @@ impl Mutator {
             mysql::UTF8MB4_DEFAULT_COLLATION,
         ))
     }
+    /// Only valid after initial system-schema bootstrap.
+    pub fn is_legacy_next_gen(&self) -> Result<bool, errors::Error> {
+        Ok(kerneltype::is_next_gen() && self.get_database(metadef::SYSTEM_DATABASE_ID)?.is_none())
+    }
+
     pub fn get_system_db_id(&self) -> Result<i64, errors::Error> {
+        if kerneltype::is_next_gen() {
+            return nextgen_system_db_id(|id| {
+                Ok(self
+                    .get_database(id)?
+                    .and_then(|db| (db.name.lower == mysql::SYSTEM_DB).then_some(db.id)))
+            });
+        }
         Ok(self
             .list_databases()?
             .into_iter()
@@ -1460,4 +1472,17 @@ pub fn is_drop_schema_diff(bytes: &[u8], version: i64, schema_id: i64) -> bool {
     diff["version"] == version
         && diff["type"] == astersql_meta_model::group_3::ACTION_DROP_SCHEMA
         && diff["schema_id"] == schema_id
+}
+
+/// Native mysql takes precedence. Starter bootstraps mysql within the first ten IDs.
+/// Both Mutator and the cross-keyspace snapshot adapter must avoid scanning DBs.
+pub fn nextgen_system_db_id<E>(
+    mut lookup_mysql: impl FnMut(i64) -> Result<Option<i64>, E>,
+) -> Result<i64, E> {
+    for id in std::iter::once(metadef::SYSTEM_DATABASE_ID).chain(1..=10) {
+        if let Some(found) = lookup_mysql(id)? {
+            return Ok(found);
+        }
+    }
+    Ok(0)
 }

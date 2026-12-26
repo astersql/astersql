@@ -5234,6 +5234,7 @@ name = "astersql-infoschema"
 version = "0.1.0"
 dependencies = [
  "astersql-config",
+ "astersql-config-kerneltype",
  "astersql-ddl-placement",
  "astersql-ddl-resourcegroup",
  "astersql-domain",
@@ -5929,6 +5930,7 @@ name = "astersql-meta"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "astersql-config-kerneltype",
  "astersql-kv",
  "astersql-meta-model",
  "astersql-util-codec",

@@ -156,35 +156,24 @@ pub const RESERVED_GLOBAL_ID_UPPER_BOUND: i64 = 0x0000_FFFF_FFFF_FFFF;
 /// 系统保留 ID 区间的开区间下界，与 `metadef.ReservedGlobalIDLowerBound` 一致。
 pub const RESERVED_GLOBAL_ID_LOWER_BOUND: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 1000;
 
-/// 按 Go `shouldCheckAssumedServer` 的规则判断是否需要检查假定服务端。
-///
-/// Classic 内核始终不检查；其它内核仅检查系统保留表 ID。保留区间为
-/// `(RESERVED_GLOBAL_ID_LOWER_BOUND, RESERVED_GLOBAL_ID_UPPER_BOUND]`。
-pub(crate) fn should_check_assumed_server_for_kernel(job: &Job, is_classic: bool) -> bool {
-    !is_classic
-        && job.table_id > RESERVED_GLOBAL_ID_LOWER_BOUND
-        && job.table_id <= RESERVED_GLOBAL_ID_UPPER_BOUND
+/// Legacy jobs carry the names before the owner's InfoSchema sees CREATE.
+pub(crate) fn should_check_assumed_server_for_kernel(
+    job: &astersql_meta_model::group_3::Job,
+    is_classic: bool,
+) -> bool {
+    if is_classic {
+        return false;
+    }
+    if !astersql_meta_metadef::IsReservedID(job.schema_id) {
+        return astersql_meta_metadef::IsBuiltinSystemTable(&job.schema_name, &job.table_name);
+    }
+    astersql_meta_metadef::IsReservedID(job.table_id)
 }
 
-/// 使用当前编译内核判断作业是否需要检查假定服务端。
-#[cfg(windows)]
-pub fn should_check_assumed_server(job: &Job) -> bool {
-    debug_assert_eq!(
-        RESERVED_GLOBAL_ID_LOWER_BOUND,
-        astersql_meta_metadef::ReservedGlobalIDLowerBound
-    );
-    debug_assert_eq!(
-        RESERVED_GLOBAL_ID_UPPER_BOUND,
-        astersql_meta_metadef::ReservedGlobalIDUpperBound
-    );
+pub fn should_check_assumed_server(job: &astersql_meta_model::group_3::Job) -> bool {
     should_check_assumed_server_for_kernel(job, astersql_config_kerneltype::IsClassic())
 }
 
-/// 精简的非 Windows 构建不链接 kerneltype；其默认配置对应 Classic 内核。
-#[cfg(not(windows))]
-pub fn should_check_assumed_server(job: &Job) -> bool {
-    should_check_assumed_server_for_kernel(job, true)
-}
 /// 等待观测到的各副本 schema 版本均达到 `target`；否则返回未同步错误。
 pub fn wait_version_synced(
     target: i64,
@@ -298,9 +287,7 @@ impl crate::table_mode::DdlSchemaBarrier for NormalDdlSchemaBarrier {
                         self.context.clone(),
                         job.id,
                         version,
-                        self.nextgen
-                            && job.table_id > RESERVED_GLOBAL_ID_LOWER_BOUND
-                            && job.table_id <= RESERVED_GLOBAL_ID_UPPER_BOUND,
+                        should_check_assumed_server_for_kernel(job, !self.nextgen),
                     )
                     .map_err(|e| e.to_string())?;
                 self.check(lease)?;
@@ -354,9 +341,7 @@ impl crate::table_mode::DdlSchemaBarrier for NormalDdlSchemaBarrier {
                 self.context.clone(),
                 job.id,
                 version,
-                self.nextgen
-                    && job.table_id > RESERVED_GLOBAL_ID_LOWER_BOUND
-                    && job.table_id <= RESERVED_GLOBAL_ID_UPPER_BOUND,
+                should_check_assumed_server_for_kernel(job, !self.nextgen),
             )
             .map_err(|e| e.to_string())?;
         self.check(lease)?;
