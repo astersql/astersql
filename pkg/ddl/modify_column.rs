@@ -25,6 +25,9 @@ use crate::column::{
     ColumnError, ColumnInfo, ColumnKind, ColumnPosition, DefaultValue, IndexInfo, SchemaState,
     TableInfo, locate_offset_to_move, update_index_column,
 };
+use crate::executor::{
+    can_modify_charset_and_collate_without_reorg, check_modify_charset_and_collation,
+};
 use crate::generated_column::{GeneratedColumnError, has_dependent_generated_column};
 
 /// 列修改采用的物理变更路径。
@@ -204,6 +207,15 @@ pub fn is_character_change(old: &ColumnInfo, new: &ColumnInfo) -> bool {
     )
 }
 
+fn charset_change_requires_reorg(old: &ColumnInfo, new: &ColumnInfo) -> bool {
+    !can_modify_charset_and_collate_without_reorg(
+        &old.field_type.charset,
+        &old.field_type.collation,
+        &new.field_type.charset,
+        &new.field_type.collation,
+    )
+}
+
 /// ENUM/SET 元素是否发生缩减或同位改写（相对旧列表）。
 pub fn elements_changed(old_elements: &[String], new_elements: &[String]) -> bool {
     old_elements.len() > new_elements.len()
@@ -222,17 +234,16 @@ pub fn no_reorg_data_strict(
     old_elements: &[String],
     new_elements: &[String],
 ) -> bool {
+    if charset_change_requires_reorg(old, new) {
+        return false;
+    }
     if old.field_type.kind == new.field_type.kind {
         return match old.field_type.kind {
             ColumnKind::Integer => {
                 old.field_type.unsigned == new.field_type.unsigned
                     && new.field_type.flen >= old.field_type.flen
             }
-            ColumnKind::Varchar | ColumnKind::String => {
-                old.field_type.charset == new.field_type.charset
-                    && old.field_type.collation == new.field_type.collation
-                    && new.field_type.flen >= old.field_type.flen
-            }
+            ColumnKind::Varchar | ColumnKind::String => new.field_type.flen >= old.field_type.flen,
             ColumnKind::Enum | ColumnKind::Set => !elements_changed(old_elements, new_elements),
             _ => {
                 new.field_type.flen >= old.field_type.flen
@@ -243,12 +254,10 @@ pub fn no_reorg_data_strict(
     matches!(
         (old.field_type.kind, new.field_type.kind),
         (ColumnKind::String, ColumnKind::Varchar) | (ColumnKind::Varchar, ColumnKind::String)
-    ) && old.field_type.charset == new.field_type.charset
-        && old.field_type.collation == new.field_type.collation
-        && new.field_type.flen >= old.field_type.flen
+    ) && new.field_type.flen >= old.field_type.flen
 }
 
-/// 是否需要重写行数据：非整型变更默认需要；字符类型仅在涉及 binary 字符集时需要。
+/// 是否需要重写行数据：非整型变更默认需要；字符类型需检查字符集转换与二进制填充。
 pub fn need_row_reorganization(old: &ColumnInfo, new: &ColumnInfo) -> bool {
     if is_integer_change(old, new) {
         return false;
@@ -256,7 +265,9 @@ pub fn need_row_reorganization(old: &ColumnInfo, new: &ColumnInfo) -> bool {
     if !is_character_change(old, new) {
         return true;
     }
-    old.field_type.charset == "binary" || new.field_type.charset == "binary"
+    charset_change_requires_reorg(old, new)
+        || old.field_type.charset == "binary"
+        || new.field_type.charset == "binary"
 }
 
 /// 是否需要重建索引：整型看有无符号变化；字符类型看排序规则或 CHAR/VARCHAR 互换。
@@ -265,7 +276,7 @@ pub fn need_index_reorganization(old: &ColumnInfo, new: &ColumnInfo) -> bool {
         return old.field_type.unsigned != new.field_type.unsigned;
     }
     debug_assert!(is_character_change(old, new));
-    old.field_type.collation != new.field_type.collation
+    !astersql_util_collate::CompatibleCollate(&old.field_type.collation, &new.field_type.collation)
         || old.field_type.kind != new.field_type.kind
 }
 
@@ -296,7 +307,12 @@ pub fn get_modify_column_type(
     if is_integer_change(old, new) && old.field_type.unsigned != new.field_type.unsigned {
         return ModifyColumnType::Reorg;
     }
-    if is_character_change(old, new) && old.field_type.collation != new.field_type.collation {
+    if is_character_change(old, new)
+        && !astersql_util_collate::CompatibleCollate(
+            &old.field_type.collation,
+            &new.field_type.collation,
+        )
+    {
         return ModifyColumnType::Reorg;
     }
     if need_row_reorganization(old, new) {
@@ -340,16 +356,19 @@ pub fn check_modify_types(
     if old.generated || new.generated {
         return Err(ModifyColumnError::UnsupportedTypeChange);
     }
-    // GBK 与其它字符集之间不可互换。
-    if old.field_type.charset == "gbk" || new.field_type.charset == "gbk" {
-        if old.field_type.charset != new.field_type.charset {
-            return Err(ModifyColumnError::UnsupportedCharsetChange);
-        }
-    }
-    // 已建索引的字符列不允许改 collation（会影响键序）。
-    if indexed
-        && is_character_change(old, new)
-        && old.field_type.collation != new.field_type.collation
+    if is_character_change(old, new) {
+        check_modify_charset_and_collation(
+            &old.field_type.charset,
+            &old.field_type.collation,
+            &new.field_type.charset,
+            &new.field_type.collation,
+            indexed,
+            old.field_type.kind != new.field_type.kind
+                || (new.field_type.flen > 0 && new.field_type.flen < old.field_type.flen),
+        )
+        .map_err(|_| ModifyColumnError::UnsupportedCharsetChange)?;
+    } else if old.field_type.charset != new.field_type.charset
+        && (old.field_type.charset == "gbk" || new.field_type.charset == "gbk")
     {
         return Err(ModifyColumnError::UnsupportedCharsetChange);
     }
@@ -397,7 +416,13 @@ pub fn build_check_sql_from_modify_column(
             conditions.push(build_check_range_for_integer(old, changing));
         } else {
             // 字符串过长，或 VARCHAR→CHAR 时尾部空格会导致截断。
-            conditions.push(format!("LENGTH({name}) > {}", changing.field_type.flen));
+            let len_fn =
+                if is_character_change(old, changing) && changing.field_type.charset != "binary" {
+                    "CHAR_LENGTH"
+                } else {
+                    "LENGTH"
+                };
+            conditions.push(format!("{len_fn}({name}) > {}", changing.field_type.flen));
             if old.field_type.kind == ColumnKind::Varchar
                 && changing.field_type.kind == ColumnKind::String
             {

@@ -346,3 +346,178 @@ fn test_issue37611() {
         "failed precheck must not advance schema version"
     );
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestModifyColumnCrossCharsetRequiresReorg() {
+    use crate::modify_column::{build_check_sql_from_modify_column, need_row_reorganization};
+    use crate::persistent_modify_column::{
+        check_charset_change, choose_type, no_reorg_data_strict,
+    };
+    use astersql_meta_model as model;
+    use astersql_parser_mysql::r#const::ModeStrictAllTables;
+    use astersql_parser_mysql::r#type::{TypeString, TypeVarchar};
+    use astersql_table::column::{CastColumnValueWithStrictMode, CastErrorKind};
+    use astersql_types::datum::{NewBytesDatum, NewStringDatum};
+
+    fn column(tp: u8, len: isize, charset: &str, collate: &str) -> model::ColumnInfo {
+        let mut col = model::ColumnInfo::default();
+        col.Name = astersql_parser_ast::NewCIStr("c");
+        col.ID = 2;
+        col.SetType(tp);
+        col.SetFlen(len);
+        col.SetCharset(charset.into());
+        col.SetCollate(collate.into());
+        col
+    }
+
+    let strict = ModeStrictAllTables.0 as u64;
+    let mut table = model::TableInfo::default();
+    let binary = column(TypeString, 2, "binary", "binary");
+    let char4 = column(TypeString, 4, "utf8mb4", "utf8mb4_bin");
+    let mb4 = column(TypeVarchar, 10, "utf8mb4", "utf8mb4_bin");
+    let utf8 = column(TypeVarchar, 10, "utf8", "utf8_bin");
+    let mut shorter = utf8.clone();
+    shorter.SetFlen(5);
+
+    // t6 等长降级在提交前拒绝，缩短时进入回填转换。
+    assert!(
+        check_charset_change(&table, &mb4, &utf8)
+            .unwrap_err()
+            .contains("8200")
+    );
+    for (old, new, value, expected) in [
+        (
+            &binary,
+            column(TypeVarchar, 10, "utf8mb4", "utf8mb4_general_ci"),
+            NewBytesDatum(vec![0xff, 0xfe]),
+            CastErrorKind::InvalidCharacter,
+        ),
+        (
+            &char4,
+            column(TypeVarchar, 10, "ascii", "ascii_bin"),
+            NewStringDatum("é".into()),
+            CastErrorKind::InvalidCharacter,
+        ),
+        (
+            &char4,
+            column(TypeVarchar, 4, "binary", "binary"),
+            NewStringDatum("éééé".into()),
+            CastErrorKind::Truncated,
+        ),
+        (
+            &mb4,
+            shorter,
+            NewStringDatum("🐱".into()),
+            CastErrorKind::InvalidCharacter,
+        ),
+    ] {
+        check_charset_change(&table, old, &new).unwrap();
+        assert!(!no_reorg_data_strict(&table, old, &new));
+        assert_eq!(choose_type(&table, old, &new, strict, 0), 4);
+        let err = CastColumnValueWithStrictMode(value, &new.FieldType)
+            .err()
+            .expect("invalid conversion");
+        assert_eq!(err.kind(), expected);
+    }
+
+    // t4 的四个字符占八字节。二进制目标仍按字节检查。
+    let mut old = integer("c");
+    old.field_type.kind = ColumnKind::Varchar;
+    old.field_type.flen = 4;
+    old.field_type.charset = "utf8mb4".into();
+    old.field_type.collation = "utf8mb4_bin".into();
+    let mut new = old.clone();
+    new.field_type.collation = "utf8mb4_general_ci".into();
+    check_modify_types(&old, &new, false).unwrap();
+    assert!(!need_row_reorganization(&old, &new));
+    assert_eq!(
+        build_check_sql_from_modify_column("test", "t4", &old, &new, true),
+        "SELECT `c` FROM `test`.`t4` WHERE CHAR_LENGTH(`c`) > 4 LIMIT 1"
+    );
+    let ci = column(TypeVarchar, 4, "utf8mb4", "utf8mb4_general_ci");
+    let bin = column(TypeVarchar, 4, "utf8mb4", "utf8mb4_bin");
+    check_charset_change(&table, &bin, &ci).unwrap();
+    assert_eq!(choose_type(&table, &bin, &ci, strict, 0), 1);
+    assert!(CastColumnValueWithStrictMode(NewStringDatum("éééé".into()), &ci.FieldType).is_ok());
+    new.field_type.charset = "binary".into();
+    new.field_type.collation = "binary".into();
+    assert!(
+        build_check_sql_from_modify_column("test", "t3", &old, &new, true)
+            .contains("WHERE LENGTH(`c`) > 4")
+    );
+    new.field_type.charset = "ascii".into();
+    new.field_type.collation = "ascii_bin".into();
+    assert!(need_row_reorganization(&old, &new));
+
+    // t5 的两个作业均无需回填，第二次只检查长度。
+    let mut index = model::IndexInfo::default();
+    index.Name = astersql_parser_ast::NewCIStr("idx_c");
+    index.Columns.push(model::IndexColumn {
+        Name: utf8.Name.clone(),
+        ..Default::default()
+    });
+    table.Indices.push(index);
+    table.Columns.push(utf8.clone());
+    let mut narrow = mb4.clone();
+    narrow.SetFlen(5);
+    for (target, expected) in [(&mb4, 1), (&narrow, 2)] {
+        let source = &table.Columns[0];
+        check_charset_change(&table, source, target).unwrap();
+        assert_eq!(choose_type(&table, source, target, strict, 0), expected);
+        assert!(
+            CastColumnValueWithStrictMode(NewStringDatum("abc".into()), &target.FieldType).is_ok()
+        );
+        table.Columns[0] = target.clone();
+    }
+    if astersql_util_collate::NewCollationEnabled() {
+        assert!(check_charset_change(&table, &narrow, &ci).is_err());
+    }
+}
+
+#[test]
+fn test_modify_column_compatible_charset_preserves_index() {
+    let mut table = table_with_columns(&["id", "c"]);
+    let field = &mut table.columns[1].field_type;
+    field.kind = ColumnKind::Varchar;
+    field.flen = 10;
+    field.charset = "utf8".into();
+    field.collation = "utf8_bin".into();
+    table.indices.push(IndexInfo {
+        id: 10,
+        name: "idx_c".into(),
+        state: SchemaState::Public,
+        columns: vec![IndexColumn {
+            name: "c".into(),
+            offset: 1,
+            length: None,
+            use_changing_type: false,
+        }],
+        primary: false,
+        columnar: false,
+    });
+    let indices = table.indices.clone();
+    let id = table.columns[1].id;
+    let mut version = 0;
+    for (len, expected) in [
+        (10, ModifyColumnType::NoReorg),
+        (5, ModifyColumnType::NoReorgWithCheck),
+    ] {
+        let old = &table.columns[1];
+        let mut new = old.clone();
+        new.field_type.charset = "utf8mb4".into();
+        new.field_type.collation = "utf8mb4_bin".into();
+        new.field_type.flen = len;
+        let mut job = args(old, new);
+        let result =
+            advance_modify_column(&mut table, &mut job, &context(), true, &mut version, false)
+                .unwrap();
+        assert!(result.finished);
+        assert_eq!(job.modify_type, expected);
+        assert!(job.changing_column_id.is_none());
+        assert!(job.changing_index_ids.is_empty());
+        assert_eq!(table.columns[1].id, id);
+        assert_eq!(table.columns[1].field_type, job.column.field_type);
+        assert_eq!(table.indices, indices);
+    }
+}

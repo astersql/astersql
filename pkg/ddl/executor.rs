@@ -2488,6 +2488,58 @@ pub fn default_collation(charset: &str, default_utf8mb4: &str) -> Result<String,
     })
 }
 
+fn is_charset_allowing_direct_collation_change(from: &str, to: &str) -> bool {
+    matches!(
+        (from, to),
+        ("utf8", "utf8" | "utf8mb4") | ("utf8mb4" | "latin1", "utf8mb4")
+    )
+}
+
+pub(crate) fn can_modify_charset_and_collate_without_reorg(
+    from: &str,
+    from_collation: &str,
+    to: &str,
+    to_collation: &str,
+) -> bool {
+    is_charset_allowing_direct_collation_change(from, to)
+        || (from == to && from_collation == to_collation)
+}
+
+// 字符列定义已解析。只有类型转换本身允许重组时，才可延后检查字符集转换。
+pub(crate) fn check_modify_charset_and_collation(
+    from: &str,
+    from_collation: &str,
+    to: &str,
+    to_collation: &str,
+    indexed: bool,
+    can_reorg: bool,
+) -> Result<(), String> {
+    if !astersql_parser_charset::charset::ValidCharsetAndCollation(to, to_collation) {
+        return Err(format!(
+            "[ddl:1115]Unknown character set: '{to}', collation: '{to_collation}'"
+        ));
+    }
+    if indexed
+        && astersql_util_collate::NewCollationEnabled()
+        && !astersql_util_collate::CompatibleCollate(from_collation, to_collation)
+    {
+        return Err(format!(
+            "[ddl:8200]Unsupported modifying collation from '{from_collation}' to '{to_collation}' when index is defined on it."
+        ));
+    }
+    if can_modify_charset_and_collate_without_reorg(from, from_collation, to, to_collation)
+        || (can_reorg && from != "gbk" && to != "gbk")
+    {
+        return Ok(());
+    }
+    let change = if from != to {
+        format!("charset from {from} to {to}")
+    } else {
+        format!("change collate from {from_collation} to {to_collation}")
+    };
+    Err(format!("[ddl:8200]Unsupported DDL operation: modify {change}"))
+}
+
 /// 解析语句中出现的多组字符集/排序规则选项，归并为最终的 (charset, collation)。
 ///
 /// 多次出现且互相矛盾时报错；缺省的一方按另一方推导：

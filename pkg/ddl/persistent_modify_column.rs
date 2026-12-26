@@ -88,8 +88,43 @@ pub(crate) fn finished_range_ids(job: &Job) -> Result<(Vec<i64>, Vec<i64>), Stri
     Ok((args.index_ids, args.partition_ids))
 }
 
+fn charset_change_requires_reorg(old: &ColumnInfo, new: &ColumnInfo) -> bool {
+    !crate::executor::can_modify_charset_and_collate_without_reorg(
+        old.GetCharset(),
+        old.GetCollate(),
+        new.GetCharset(),
+        new.GetCollate(),
+    )
+}
+
+/// Check character conversions before queuing a MODIFY or CHANGE COLUMN job.
+pub fn check_charset_change(
+    table: &TableInfo,
+    old: &ColumnInfo,
+    new: &ColumnInfo,
+) -> Result<(), String> {
+    if !matches!(old.GetType(), 15 | 254) || !matches!(new.GetType(), 15 | 254) {
+        return Ok(());
+    }
+    let indexed = table
+        .Indices
+        .iter()
+        .any(|i| i.Columns.iter().any(|c| c.Name.L == old.Name.L));
+    crate::executor::check_modify_charset_and_collation(
+        old.GetCharset(),
+        old.GetCollate(),
+        new.GetCharset(),
+        new.GetCollate(),
+        indexed,
+        astersql_types::field::CheckModifyTypeCompatible(&old.FieldType, &new.FieldType).0,
+    )
+}
+
 /// Go noReorgDataStrict over canonical persisted column types.
 pub fn no_reorg_data_strict(table: &TableInfo, old: &ColumnInfo, new: &ColumnInfo) -> bool {
+    if charset_change_requires_reorg(old, new) {
+        return false;
+    }
     let unsigned = |c: &ColumnInfo| c.GetFlag() & astersql_parser_mysql::r#type::UnsignedFlag != 0;
     let truncation = (new.GetFlen() > 0
         && (new.GetFlen() < old.GetFlen() || new.GetDecimal() < old.GetDecimal()))
@@ -176,6 +211,7 @@ pub fn choose_type(
     }
     let row = !(integer(old.GetType()) && integer(new.GetType()))
         && (!(chars(old.GetType()) && chars(new.GetType()))
+            || charset_change_requires_reorg(old, new)
             || old.GetCharset() == "binary"
             || new.GetCharset() == "binary");
     if row {
@@ -503,7 +539,15 @@ fn check_data(
                 ));
             }
         } else {
-            conditions.push(format!("LENGTH({name}) > {}", new.GetFlen()));
+            let len_fn = if matches!(old.GetType(), 15 | 254)
+                && matches!(new.GetType(), 15 | 254)
+                && new.GetCharset() != "binary"
+            {
+                "CHAR_LENGTH"
+            } else {
+                "LENGTH"
+            };
+            conditions.push(format!("{len_fn}({name}) > {}", new.GetFlen()));
             if matches!(old.GetType(), 15 | 253) && new.GetType() == 254 {
                 conditions.push(format!("{name} LIKE '% '"));
             }

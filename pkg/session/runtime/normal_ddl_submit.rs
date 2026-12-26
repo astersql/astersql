@@ -226,6 +226,8 @@ impl super::ConcreteSession {
                 .ok_or_else(|| {
                     super::SessionError::new(format!("unknown column {}", old_name.O))
                 })?;
+            astersql_ddl::persistent_modify_column::check_charset_change(&info, old, &new)
+                .map_err(super::SessionError::new)?;
             job.need_reorg =
                 !astersql_ddl::persistent_modify_column::no_reorg_data_strict(&info, old, &new);
             if runtime_id != 0 {
