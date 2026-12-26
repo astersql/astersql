@@ -196,8 +196,8 @@ fn build_stats_matches_go_topn_removal_and_v2_standardization() {
             ],
         },
         cms: Some(CMSketch {
-            depth: 1,
-            width: 1,
+            depth: 5,
+            width: 128,
             ..CMSketch::default()
         }),
         fm: Some(FMSketch {
@@ -209,7 +209,7 @@ fn build_stats_matches_go_topn_removal_and_v2_standardization() {
     };
     let mut executor = response_executor(vec![response]);
 
-    let (histogram, _, _, _) = executor.buildStats(&[Range::full()], false).unwrap();
+    let (histogram, _, _) = executor.buildStats(&[Range::full()], false).unwrap();
 
     assert_eq!(histogram.id, 2);
     assert_eq!(histogram.ndv, 7, "FM NDV must not overwrite histogram NDV");
@@ -235,8 +235,37 @@ fn build_stats_offsets_cumulative_counts_when_merging_responses() {
     };
     let mut executor = response_executor(vec![make_response(b'a', 2), make_response(b'b', 3)]);
 
-    let (histogram, _, _, _) = executor.buildStats(&[Range::full()], false).unwrap();
+    let (histogram, _, _) = executor.buildStats(&[Range::full()], false).unwrap();
 
     assert_eq!(histogram.ndv, 2);
     assert_eq!(histogram.buckets.last().unwrap().count, 5);
+}
+
+#[test]
+fn index_analyze_merges_only_topn_and_skips_it_for_simple_stats() {
+    let response = |a, b| AnalyzeIndexResponse {
+        topn: Some(TopN {
+            values: BTreeMap::from([(vec![1], a), (vec![2], b)]),
+        }),
+        cms: Some(CMSketch {
+            depth: 7,
+            width: 64,
+            ..Default::default()
+        }),
+        fm: Some(FMSketch {
+            hashes: BTreeSet::from([11]),
+        }),
+        ..Default::default()
+    };
+    let mut executor = response_executor(vec![response(4, 1), response(2, 5)]);
+    executor.options.topn = 1;
+    let (_, fm, top) = executor.buildStats(&[Range::full()], false).unwrap();
+    assert_eq!(top.values, BTreeMap::from([(vec![1], 6)]));
+    assert_eq!(fm.hashes, BTreeSet::from([11]));
+    let mut stream = ResponseStream {
+        responses: VecDeque::from([response(4, 1)]),
+    };
+    let (_, fm, top) = executor.buildStatsFromResult(&mut stream, false).unwrap();
+    assert!(top.values.is_empty());
+    assert_eq!(fm.hashes, BTreeSet::from([11]));
 }

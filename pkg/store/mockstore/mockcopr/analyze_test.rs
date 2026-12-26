@@ -95,3 +95,24 @@ fn analyze_columns_close_does_not_rewind_the_record_set() {
     assert_eq!(exec.getNext().unwrap(), None);
     assert_eq!(reader.scans.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn column_analyze_returns_samples_and_counts_without_a_sketch() {
+    let handler = coprHandler::new(Arc::new(CountingReader {
+        scans: AtomicUsize::new(0),
+        rows: vec![KvPair {
+            key: vec![1],
+            value: vec![Datum::Int(7), Datum::Null],
+            commit_ts: 1,
+        }],
+    }));
+    let request = analyze_request(Vec::new());
+    let RequestPayload::Analyze(options) = &request.payload else {
+        unreachable!()
+    };
+    let result = handler.handleAnalyzeColumnsReq(&request, options).unwrap();
+    assert_eq!(result.columns[0].samples, vec![Datum::Int(7)]);
+    assert_eq!(result.columns[0].distinct_count, 1);
+    assert_eq!(result.columns[1].null_count, 1);
+    assert!(result.index.is_none());
+}

@@ -67,12 +67,7 @@ fn newTopNHelper(sample: &[Vec<u8>], num_top: u32) -> topNHelper {
             dataCnt { data, cnt }
         })
         .collect::<Vec<_>>();
-    sorted.sort_by(|left, right| {
-        right
-            .cnt
-            .cmp(&left.cnt)
-            .then_with(|| left.data.cmp(&right.data))
-    });
+    sorted.sort_by(|left, right| right.cnt.cmp(&left.cnt));
 
     let sample_ndv = sorted.len() as u32;
     let num_top = num_top.min(sample_ndv);
@@ -250,22 +245,6 @@ impl CMSketch {
         }
     }
 
-    /// 维数相同的两个 sketch 按单元相加合并；维数不同则报错。
-    pub fn MergeCMSketch(&mut self, other: &CMSketch) -> Result<(), astersql_errors::SharedError> {
-        if self.depth != other.depth || self.width != other.width {
-            return Err(astersql_errors::New(
-                "Dimensions of Count-Min Sketch should be the same",
-            ));
-        }
-        self.count += other.count;
-        for (destination, source) in self.table.iter_mut().zip(&other.table) {
-            for (destination, source) in destination.iter_mut().zip(source) {
-                *destination = destination.wrapping_add(*source);
-            }
-        }
-        Ok(())
-    }
-
     /// 返回已插入的总计数。
     pub fn TotalCount(&self) -> u64 {
         self.count
@@ -284,11 +263,6 @@ impl CMSketch {
     /// 返回 (width, depth)。
     pub fn GetWidthAndDepth(&self) -> (i32, i32) {
         (self.width, self.depth)
-    }
-
-    /// ANALYZE 路径下按总计数/NDV 设置 defaultValue。
-    pub fn CalcDefaultValForAnalyze(&mut self, ndv: u64) {
-        self.defaultValue = self.count / ndv.max(1);
     }
 
     /// 返回当前 defaultValue。
@@ -321,24 +295,6 @@ pub fn QueryValue(
         return Ok(count);
     }
     Ok(cmsketch.QueryBytes(&raw))
-}
-
-/// 合并两个 TopN，溢出项写回 CMSketch，返回被 spill 的元数据。
-pub fn MergeTopNAndUpdateCMSketch(
-    destination: &mut TopN,
-    source: &TopN,
-    cmsketch: &mut CMSketch,
-    num_top: u32,
-) -> Vec<TopNMeta> {
-    let (merged, spilled) = MergeTopN(&[source, destination], num_top);
-    let Some(merged) = merged else {
-        return spilled;
-    };
-    destination.TopN = merged.TopN;
-    for item in &spilled {
-        cmsketch.InsertBytesByCount(&item.Encoded, item.Count);
-    }
-    spilled
 }
 
 /// 将 CMSketch 与可选 TopN 序列化为 tipb::CmSketch protobuf。
@@ -622,26 +578,28 @@ pub fn NewTopN(capacity: usize) -> TopN {
     }
 }
 
-/// 合并多个 TopN：同键累加后按频次截取前 `count` 条，其余作为 spill 返回。
-pub fn MergeTopN(top_ns: &[&TopN], count: u32) -> (Option<TopN>, Vec<TopNMeta>) {
+/// 合并多个 TopN：同键累加后按频次截取前 `count` 条。
+pub fn MergeTopN(top_ns: &[&TopN], count: u32) -> Option<TopN> {
     if CheckEmptyTopNs(top_ns) {
-        return (None, Vec::new());
+        return None;
     }
     let mut counter = HashMap::<Vec<u8>, u64>::new();
     for top_n in top_ns {
+        if top_n.TotalCount() == 0 {
+            continue;
+        }
         for item in &top_n.TopN {
             *counter.entry(item.Encoded.clone()).or_default() += item.Count;
         }
     }
     if counter.is_empty() {
-        return (None, Vec::new());
+        return None;
     }
     let sorted = counter
         .into_iter()
         .map(|(Encoded, Count)| TopNMeta { Encoded, Count })
         .collect();
-    let (merged, spilled) = GetMergedTopNFromSortedSlice(sorted, count);
-    (Some(merged), spilled)
+    Some(GetMergedTopNFromSortedSlice(sorted, count))
 }
 
 /// 判断一组 TopN 是否全部为空（TotalCount 均为 0）。
@@ -663,15 +621,11 @@ pub fn TopnMetaCompare(left: &TopNMeta, right: &TopNMeta) -> Ordering {
 }
 
 /// 对已按比较器可排序的切片截取 TopN，并对保留部分按 Encoded 再排序。
-pub fn GetMergedTopNFromSortedSlice(
-    mut sorted: Vec<TopNMeta>,
-    count: u32,
-) -> (TopN, Vec<TopNMeta>) {
+pub fn GetMergedTopNFromSortedSlice(mut sorted: Vec<TopNMeta>, count: u32) -> TopN {
     SortTopnMeta(&mut sorted);
     let count = (count as usize).min(sorted.len());
-    let mut spilled = sorted.split_off(count);
+    sorted.truncate(count);
     let mut final_top_n = TopN { TopN: sorted };
     final_top_n.Sort();
-    spilled.shrink_to_fit();
-    (final_top_n, spilled)
+    final_top_n
 }

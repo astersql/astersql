@@ -93,3 +93,32 @@ fn standalone_column_save_replaces_stale_fm_sketch() {
         sql == "insert into mysql.stats_fm_sketch (table_id,is_index,hist_id,value) values (7,0,8,x'ab')"
     }));
 }
+
+#[test]
+fn analyze_always_writes_null_cm_sketch_even_with_legacy_input() {
+    for version in [1, 2] {
+        let store = SaveStore::new(Vec::new());
+        let column = crate::ColumnStats {
+            cmsketch: Some(vec![0xab]),
+            fm_sketch: Some(vec![0xcd]),
+            ..Default::default()
+        };
+        let results = crate::AnalyzeResults {
+            table_id: 7,
+            stats_version: version,
+            columns: vec![(true, column)],
+            ..Default::default()
+        };
+        crate::save_analyze_result_to_storage(&store, &results, false).unwrap();
+        let statements = store.statements();
+        assert!(statements.iter().any(
+            |sql| sql.starts_with("replace into mysql.stats_histograms ")
+                && sql.contains(&format!("values (7,1,0,0,321,0,NULL,0,{version},"))
+        ));
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("values (7,1,0,x'cd')"))
+        );
+    }
+}

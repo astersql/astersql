@@ -23,7 +23,6 @@ fn destroy_analyze_result_releases_fm_sketch_storage() {
     sketches.push(NewFMSketch(1));
     let mut result = AnalyzeResult {
         Hist: Vec::new(),
-        Cms: Vec::new(),
         TopNs: Vec::new(),
         Fms: sketches,
         IsIndex: 0,

@@ -2,7 +2,7 @@
 
 // 分区表全局统计（global stats）合并 crate 入口。
 //
-// 将各分区的直方图（Histogram）、TopN、CMSketch、FMSketch 等统计结构
+// 将各分区的直方图（Histogram）、TopN、FMSketch 等统计结构
 // 合并为分区表级的全局统计，供动态分区裁剪（dynamic prune）下的优化器代价估算使用。
 
 #![allow(dead_code)]
@@ -23,7 +23,7 @@ pub use topn::*;
 /// 异步全局统计任务封装回归测试。
 mod global_stats_async_test;
 #[cfg(test)]
-/// 全局统计内部 helper 与 CMS 合并单元测试。
+/// 全局统计内部 helper 与 TopN 合并单元测试。
 mod global_stats_internal_test;
 #[cfg(test)]
 /// 全局统计展示、健康度、NDV、DDL 等场景的内存模型回归测试。

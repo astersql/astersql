@@ -24,8 +24,6 @@ fn sampling_to_histogram_pipeline_preserves_count_and_ndv() {
     let builder = SampleBuilder {
         MaxSampleSize: 32,
         MaxFMSketchSize: 128,
-        CMSketchDepth: 5,
-        CMSketchWidth: 128,
     };
     let rows = (0..20)
         .map(|value| vec![types::NewBytesDatum(vec![value as u8])])
@@ -206,7 +204,7 @@ fn duplicate_topn_values_merge_without_double_entries() {
     first.AppendTopN(vec![1], 3);
     let mut second = NewTopN(1);
     second.AppendTopN(vec![1], 4);
-    let (merged, _) = MergeTopN(&[&first, &second], 1);
+    let merged = MergeTopN(&[&first, &second], 1);
     assert_eq!(
         merged.unwrap().TopN,
         vec![TopNMeta {

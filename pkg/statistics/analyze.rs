@@ -15,10 +15,10 @@
 
 // ANALYZE（分析统计信息）结果的数据结构。
 //
-// ANALYZE 扫描表/索引采样，构建直方图（Histogram）、CMSketch、TopN、FMSketch 等，
+// ANALYZE 扫描表/索引采样，构建直方图（Histogram）、TopN、FMSketch 等，
 // 供优化器估算选择率。本文件描述单次分析任务产出的表标识与聚合结果容器。
 
-use crate::{AnalyzeJob, CMSketch, FMSketch, Histogram, TopN};
+use crate::{AnalyzeJob, FMSketch, Histogram, TopN};
 
 /// 非分区表使用的伪分区 ID。
 pub const NonPartitionTableID: i64 = -1;
@@ -58,10 +58,9 @@ impl AnalyzeTableID {
     }
 }
 
-/// AnalyzeResult 保存一列或一个索引的直方图、CMSketch、TopN 和 FMSketch。
+/// AnalyzeResult 保存一列或一个索引的直方图、TopN 和 FMSketch。
 pub struct AnalyzeResult {
     pub Hist: Vec<Histogram>,
-    pub Cms: Vec<CMSketch>,
     pub TopNs: Vec<TopN>,
     pub Fms: Vec<FMSketch>,
     pub IsIndex: i32,

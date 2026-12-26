@@ -44,7 +44,7 @@ impl<F: FnOnce()> Drop for DropGuard<F> {
     }
 }
 
-/// 估算采样收集器当前占用的内存（样本槽位、FM/CM Sketch、TopN 及 Datum 载荷）。
+/// 估算采样收集器当前占用的内存（样本槽位、FM Sketch、TopN 及 Datum 载荷）。
 fn collector_memory(collector: &SampleCollector) -> i64 {
     collector.Samples.capacity() as i64 * EmptySampleItemSize
         + collector.FMSketch.MemoryUsage()
@@ -58,10 +58,6 @@ fn collector_memory(collector: &SampleCollector) -> i64 {
                     .saturating_sub(types::EmptyDatumSize)
             })
             .sum::<i64>()
-        + collector
-            .CMSketch
-            .as_ref()
-            .map_or(0, |cmsketch| cmsketch.MemoryUsage())
         + collector.TopN.as_ref().map_or(0, |topn| topn.MemoryUsage())
 }
 

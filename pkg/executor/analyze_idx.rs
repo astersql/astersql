@@ -15,7 +15,7 @@
 
 // 索引统计 ANALYZE 下推与结果合并。
 //
-// 从存储层拉取索引直方图、CM/FM Sketch 与 TopN，按 v2 统计格式合并；
+// 从存储层拉取索引直方图、FM Sketch 与 TopN，按 v2 统计格式合并；
 // 并提供仅估计 NDV 的轻量路径。
 
 #![allow(non_snake_case)]
@@ -86,7 +86,6 @@ pub enum AnalyzeIndexError {
     Decode(String),
     InvalidStatsVersion(i32),
     MissingResult,
-    Merge(String),
 }
 impl Display for AnalyzeIndexError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
@@ -197,24 +196,6 @@ pub struct CMSketch {
     pub counters: BTreeMap<Vec<u8>, u64>,
     pub default_value: u64,
 }
-impl CMSketch {
-    /// 合并同维度 CMS；维度不一致则报错。
-    fn merge(&mut self, other: &Self) -> Result<(), AnalyzeIndexError> {
-        if self.depth != other.depth || self.width != other.width {
-            return Err(AnalyzeIndexError::Merge("CMS dimensions differ".into()));
-        }
-        for (key, count) in &other.counters {
-            *self.counters.entry(key.clone()).or_default() += count;
-        }
-        Ok(())
-    }
-    /// 按 NDV 估算未显式计数键的默认频次。
-    fn calculate_default(&mut self, ndv: i64) {
-        let total: u64 = self.counters.values().sum();
-        self.default_value = total / (ndv.max(1) as u64);
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 /// Flajolet-Martin Sketch：用于估计 NDV（不同值个数）。
 pub struct FMSketch {
@@ -247,8 +228,11 @@ impl TopN {
     pub fn total_count(&self) -> u64 {
         self.values.values().sum()
     }
-    /// 合并 TopN，超出容量的溢出到 CMS。
-    fn merge(&mut self, other: &Self, capacity: usize, cms: &mut CMSketch) {
+    /// 合并同键频次，按频次降序和编码升序保留前 capacity 项。
+    fn merge(&mut self, other: &Self, capacity: usize) {
+        if other.total_count() == 0 {
+            return;
+        }
         for (value, count) in &other.values {
             *self.values.entry(value.clone()).or_default() += count;
         }
@@ -258,14 +242,7 @@ impl TopN {
             .map(|(value, count)| (value.clone(), *count))
             .collect::<Vec<_>>();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        self.values.clear();
-        for (index, (value, count)) in ranked.into_iter().enumerate() {
-            if index < capacity {
-                self.values.insert(value, count);
-            } else {
-                *cms.counters.entry(value).or_default() += count;
-            }
-        }
+        self.values = ranked.into_iter().take(capacity).collect();
     }
 }
 
@@ -275,6 +252,7 @@ pub struct AnalyzeIndexResponse {
     pub histogram: Histogram,
     pub cms: Option<CMSketch>,
     pub fm: Option<FMSketch>,
+    /// TiKV 响应中 CMS 消息携带的 TopN，已与计数矩阵分开。
     pub topn: Option<TopN>,
 }
 
@@ -309,10 +287,9 @@ pub struct AnalyzeIndexOptions {
 }
 
 #[derive(Clone, Debug, Default)]
-/// 一组直方图/CMS/FM/TopN 结果；`is_index` 区分列与索引。
+/// 一组直方图/FM/TopN 结果；`is_index` 区分列与索引。
 pub struct AnalyzeResult {
     pub histograms: Vec<Histogram>,
-    pub cms: Vec<CMSketch>,
     pub fm: Vec<FMSketch>,
     pub topn: Vec<TopN>,
     pub is_index: bool,
@@ -355,7 +332,7 @@ pub fn analyzeIndexPushdown<B: AnalyzeIndexBackend>(
     };
     let built = idx_exec.buildStats(&ranges, true);
     match built {
-        Ok((histogram, _cms, fm, topn)) => {
+        Ok((histogram, fm, topn)) => {
             if idx_exec.stats_version != STATS_VERSION_2 {
                 return AnalyzeResults {
                     table_id: idx_exec.table_id,
@@ -372,7 +349,6 @@ pub fn analyzeIndexPushdown<B: AnalyzeIndexBackend>(
                 table_id: idx_exec.table_id,
                 results: vec![AnalyzeResult {
                     histograms: vec![histogram],
-                    cms: Vec::new(),
                     fm: vec![fm],
                     topn: vec![topn],
                     is_index: true,
@@ -398,14 +374,14 @@ impl<B: AnalyzeIndexBackend> AnalyzeIndexExec<B> {
         &mut self,
         ranges: &[Range],
         consider_null: bool,
-    ) -> Result<(Histogram, CMSketch, FMSketch, TopN), AnalyzeIndexError> {
+    ) -> Result<(Histogram, FMSketch, TopN), AnalyzeIndexError> {
         self.open(ranges, consider_null)?;
         let mut main = self.result.take().ok_or(AnalyzeIndexError::MissingResult)?;
         let mut null_result = self.countNullRes.take();
         let result = (|| {
             let mut built = self.buildStatsFromResult(main.as_mut(), true)?;
             if let Some(null_result) = null_result.as_mut() {
-                let (null_histogram, _, _, _) =
+                let (null_histogram, _, _) =
                     self.buildStatsFromResult(null_result.as_mut(), false)?;
                 if let Some(bucket) = null_histogram.buckets.last() {
                     built.0.null_count = bucket.count;
@@ -464,17 +440,12 @@ impl<B: AnalyzeIndexBackend> AnalyzeIndexExec<B> {
     pub fn buildStatsFromResult(
         &self,
         result: &mut dyn AnalyzeResultStream,
-        need_cms: bool,
-    ) -> Result<(Histogram, CMSketch, FMSketch, TopN), AnalyzeIndexError> {
+        need_topn: bool,
+    ) -> Result<(Histogram, FMSketch, TopN), AnalyzeIndexError> {
         if self.stats_version != STATS_VERSION_2 {
             return Err(AnalyzeIndexError::InvalidStatsVersion(self.stats_version));
         }
         let mut histogram = Histogram::default();
-        let mut cms = CMSketch {
-            depth: self.options.cms_depth,
-            width: self.options.cms_width,
-            ..Default::default()
-        };
         let mut fm = FMSketch::default();
         let mut topn = TopN::default();
         loop {
@@ -482,27 +453,23 @@ impl<B: AnalyzeIndexBackend> AnalyzeIndexExec<B> {
             let Some(response) = result.next_response()? else {
                 break;
             };
-            (histogram, cms, fm, topn) = updateIndexResult(
+            (histogram, fm, topn) = updateIndexResult(
                 self.backend_ref(),
                 response,
                 histogram,
-                cms,
                 fm,
                 topn,
                 self.options.buckets,
                 self.options.topn,
                 self.stats_version,
-                need_cms,
+                need_topn,
             )?;
         }
-        if need_cms && topn.total_count() > 0 {
+        if need_topn && topn.total_count() > 0 {
             histogram.remove_topn(&topn);
         }
         histogram.standardize_v2();
-        if need_cms {
-            cms.calculate_default(histogram.ndv);
-        }
-        Ok((histogram, cms, fm, topn))
+        Ok((histogram, fm, topn))
     }
 
     /// 仅构建 FM Sketch（及可选 NULL 直方图）的轻量路径。
@@ -515,10 +482,9 @@ impl<B: AnalyzeIndexBackend> AnalyzeIndexExec<B> {
         let mut main = self.result.take().ok_or(AnalyzeIndexError::MissingResult)?;
         let mut null_result = self.countNullRes.take();
         let result = (|| {
-            let (_, _, fm, _) = self.buildStatsFromResult(main.as_mut(), false)?;
+            let (_, fm, _) = self.buildStatsFromResult(main.as_mut(), false)?;
             let null_histogram = if let Some(null_result) = null_result.as_mut() {
-                let (histogram, _, _, _) =
-                    self.buildStatsFromResult(null_result.as_mut(), false)?;
+                let (histogram, _, _) = self.buildStatsFromResult(null_result.as_mut(), false)?;
                 (!histogram.buckets.is_empty()).then_some(histogram)
             } else {
                 None
@@ -567,7 +533,6 @@ pub fn analyzeIndexNDVPushDown<B: AnalyzeIndexBackend>(
                         id: idx_exec.idxInfo.id,
                         ..Default::default()
                     }],
-                    cms: Vec::new(),
                     fm: vec![fm],
                     topn: Vec::new(),
                     is_index: true,
@@ -587,36 +552,32 @@ pub fn analyzeIndexNDVPushDown<B: AnalyzeIndexBackend>(
     }
 }
 
-/// 将单次响应合并进累积的直方图/CMS/FM/TopN。
+/// 将单次响应合并进累积的直方图/FM/TopN。
 pub fn updateIndexResult<B: AnalyzeIndexBackend>(
     backend: &B,
     response: AnalyzeIndexResponse,
     mut histogram: Histogram,
-    mut cms: CMSketch,
     mut fm: FMSketch,
     mut topn: TopN,
     bucket_count: usize,
     topn_count: usize,
     stats_version: i32,
-    need_cms: bool,
-) -> Result<(Histogram, CMSketch, FMSketch, TopN), AnalyzeIndexError> {
+    need_topn: bool,
+) -> Result<(Histogram, FMSketch, TopN), AnalyzeIndexError> {
     if stats_version != STATS_VERSION_2 {
         return Err(AnalyzeIndexError::InvalidStatsVersion(stats_version));
     }
     backend.update_job_progress(response.histogram.total_row_count());
     histogram = merge_histograms(histogram, response.histogram, bucket_count.max(1));
-    if need_cms {
-        if let Some(other_cms) = response.cms {
-            cms.merge(&other_cms)?;
-        }
+    if need_topn {
         if let Some(other_topn) = response.topn {
-            topn.merge(&other_topn, topn_count, &mut cms);
+            topn.merge(&other_topn, topn_count);
         }
     }
     if let Some(other_fm) = response.fm {
         fm.merge(&other_fm);
     }
-    Ok((histogram, cms, fm, topn))
+    Ok((histogram, fm, topn))
 }
 
 // 按响应顺序合并两直方图的累计计数，超桶时成对折叠。

@@ -98,3 +98,13 @@ fn port_74dc8d6e87_analyze_response_keeps_visible_scan_bytes() {
         }
     }
 }
+
+#[test]
+fn columns_ignore_requested_cm_sketch_dimensions() {
+    let mut request = index_request(vec![0]);
+    request.analyze_type = AnalyzeType::Columns;
+    let rows = vec![vec![Datum::Int(1)]];
+    let result = crate::analyze::analyze_columns(&rows, &request).unwrap();
+    assert!(result.cms.is_empty());
+    assert_eq!(result.histograms[0].buckets[0].count, 1);
+}

@@ -15,13 +15,11 @@
 
 // 分区表全局统计合并。
 //
-// 将各分区的直方图（Histogram）、CMSketch、TopN、FMSketch 合并为全局统计
+// 将各分区的直方图（Histogram）、TopN、FMSketch 合并为全局统计
 // （global stats），供优化器在动态裁剪（dynamic prune）模式下估计整表基数。
 // 对应 Go `statistics/handle/globalstats` 的同步合并路径。
 
-use crate::{
-    CmSketch, FmSketch, Histogram, TopN, merge_global_top_n_by_concurrency, merge_partition_top_n,
-};
+use crate::{FmSketch, Histogram, TopN, merge_global_top_n_by_concurrency, merge_partition_top_n};
 use astersql_meta_model::TableInfo;
 use astersql_statistics::{PartitionNDVMerger, UniqueByLocalIndex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,8 +45,6 @@ pub struct PartitionStats {
 pub struct PartitionItemStats {
     /// 等深直方图。
     pub histogram: Histogram,
-    /// Count-Min Sketch，用于近似频率。
-    pub cmsketch: CmSketch,
     /// 高频值 TopN。
     pub top_n: TopN,
     /// FMSketch，用于 NDV（不同值个数）估计。
@@ -61,7 +57,6 @@ pub struct PartitionItemStats {
 #[derive(Clone, Debug, Default)]
 pub struct GlobalStats {
     pub histograms: Vec<Option<Histogram>>,
-    pub cmsketches: Vec<Option<CmSketch>>,
     pub top_ns: Vec<Option<TopN>>,
     pub fm_sketches: Vec<Option<FmSketch>>,
     /// 在 `skip_missing` 模式下记录的缺失分区项描述。
@@ -126,7 +121,7 @@ fn missing_item_error(partition: &PartitionStats, index: usize, column_stats: bo
 
 /// 拉取全部分区统计并合并为 `GlobalStats`。
 ///
-/// 流程：累加行数 → 收集每项已分析的分区样本 → 合并 FM/CM/TopN/直方图；
+/// 流程：累加行数 → 收集每项已分析的分区样本 → 合并 FM/TopN/直方图；
 /// `cancelled` 允许协作取消。
 pub fn merge_partition_stats_to_global(
     provider: &dyn PartitionStatsProvider,
@@ -139,7 +134,6 @@ pub fn merge_partition_stats_to_global(
     let partitions = provider.partitions(table_id)?;
     let mut output = GlobalStats {
         histograms: vec![None; item_count],
-        cmsketches: vec![None; item_count],
         top_ns: vec![None; item_count],
         fm_sketches: vec![None; item_count],
         ..GlobalStats::default()
@@ -184,12 +178,10 @@ pub fn merge_partition_stats_to_global(
         if items.is_empty() {
             continue;
         }
-        // 先合并 FMSketch / CMSketch。
+        // 先合并 FMSketch。
         let mut fms = items[0].fm_sketch.clone();
-        let mut cms = items[0].cmsketch.clone();
         for item in items.iter().skip(1) {
             fms.merge(&item.fm_sketch);
-            cms.merge(&item.cmsketch);
         }
         let mut ndv_merger = PartitionNDVMerger::default();
         let has_complete_sketches = items.iter().all(|item| item.fm_sketch.detailed.is_some());
@@ -288,7 +280,6 @@ pub fn merge_partition_stats_to_global(
             bucket.ndv = 0;
         }
         output.histograms[index] = Some(merged);
-        output.cmsketches[index] = Some(cms);
         output.top_ns[index] = top;
         // 合并后 FMSketch 不再保留（NDV 已写入直方图）。
         output.fm_sketches[index] = None;

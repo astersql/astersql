@@ -65,19 +65,6 @@ impl TopN {
     }
 }
 #[derive(Clone, Debug, Default)]
-/// Count-Min Sketch：近似频次结构，按编码键累加计数。
-pub struct CmSketch {
-    pub counters: HashMap<Vec<u8>, u64>,
-}
-impl CmSketch {
-    /// 将另一份 CMSketch 的计数合并进自身（同键相加）。
-    pub fn merge(&mut self, other: &Self) {
-        for (key, value) in &other.counters {
-            *self.counters.entry(key.clone()).or_default() += value;
-        }
-    }
-}
-#[derive(Clone, Debug, Default)]
 /// Flajolet–Martin Sketch：用于估计 NDV；合并时取较大估计值。
 pub struct FmSketch {
     pub ndv: i64,

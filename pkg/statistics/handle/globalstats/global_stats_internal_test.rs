@@ -19,11 +19,10 @@
 // 以及缺失统计、协作取消和部分写入失败等边界语义。
 
 use crate::{
-    CmSketch, FmSketch, GlobalStats, GlobalStatsWriter, Histogram, MergeOptions,
-    PartitionItemStats, PartitionStats, PartitionStatsProvider, TopN, TopNMeta,
-    merge_partition_stats_to_global, write_global_stats,
+    FmSketch, GlobalStats, GlobalStatsWriter, Histogram, MergeOptions, PartitionItemStats,
+    PartitionStats, PartitionStatsProvider, TopN, TopNMeta, merge_partition_stats_to_global,
+    write_global_stats,
 };
-use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone)]
@@ -41,7 +40,7 @@ impl PartitionStatsProvider for FixtureProvider {
     }
 }
 
-/// 构造同时包含直方图、CM/FM Sketch 和可选 TopN 的已分析统计项。
+/// 构造同时包含直方图、FM Sketch 和可选 TopN 的已分析统计项。
 fn item(name: &[u8], top_count: u64, ndv: i64, exact: &[(&[u8], f64)]) -> PartitionItemStats {
     PartitionItemStats {
         histogram: Histogram {
@@ -52,9 +51,6 @@ fn item(name: &[u8], top_count: u64, ndv: i64, exact: &[(&[u8], f64)]) -> Partit
                 .iter()
                 .map(|(key, count)| (key.to_vec(), *count))
                 .collect(),
-        },
-        cmsketch: CmSketch {
-            counters: HashMap::from([(name.to_vec(), top_count)]),
         },
         top_n: TopN {
             values: if top_count == 0 {
@@ -120,10 +116,6 @@ fn global_stats_merge_accumulates_partition_counts_once() {
     // 表级计数来自分区求和；NDV 取合并后的 FM Sketch 结果，共享 TopN 键的频次为 3+4。
     assert_eq!((result.count, result.modify_count), (18, 6));
     assert_eq!(result.histograms[0].as_ref().unwrap().ndv, 7);
-    assert_eq!(
-        result.cmsketches[0].as_ref().unwrap().counters[b"a".as_slice()],
-        7
-    );
     assert_eq!(result.top_ns[0].as_ref().unwrap().total_count(), 7);
 }
 

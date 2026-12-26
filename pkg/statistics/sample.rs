@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// 统计采样：蓄水池采样收集器、FM/CM Sketch 与 TopN 的样本侧组装及 protobuf 编解码。
+// 统计采样：蓄水池采样收集器、FM Sketch 与 TopN 的样本侧组装及 protobuf 编解码。
 //
 // ANALYZE 扫描过程中用 `SampleCollector` 收集列值样本并估计 NDV（不同值个数）；
 // 合并多路收集器时走 merger 路径，避免重复累计空值与 sketch。
@@ -22,10 +22,7 @@ use std::mem::size_of;
 
 use protobuf::RepeatedField;
 
-use crate::{
-    CMSketch, CMSketchAndTopNFromProto, CMSketchToProto, FMSketch, FMSketchFromProto,
-    FMSketchToProto, NewCMSketch, NewFMSketch, NewTopN, TopN,
-};
+use crate::{FMSketch, FMSketchFromProto, FMSketchToProto, NewFMSketch, TopN, TopNFromProto};
 
 #[derive(Clone)]
 /// 单个采样项：列值 Datum、行句柄与出现序号。
@@ -60,10 +57,9 @@ pub fn sortSampleItems(items: &mut [SampleItem]) -> Result<(), astersql_errors::
 }
 
 #[derive(Clone)]
-/// 列值采样收集器：维护蓄水池样本、FM/CM Sketch、TopN 及计数统计。
+/// 列值采样收集器：维护蓄水池样本、FM Sketch、TopN 及计数统计。
 pub struct SampleCollector {
     pub FMSketch: FMSketch,
-    pub CMSketch: Option<CMSketch>,
     pub TopN: Option<TopN>,
     pub Samples: Vec<SampleItem>,
     pub seenValues: i64,
@@ -83,7 +79,6 @@ impl SampleCollector {
     pub fn New(max_sample_size: i64, max_fm_sketch_size: usize) -> SampleCollector {
         SampleCollector {
             FMSketch: NewFMSketch(max_fm_sketch_size),
-            CMSketch: None,
             TopN: None,
             Samples: Vec::with_capacity(max_sample_size.max(0) as usize),
             seenValues: 0,
@@ -101,7 +96,6 @@ impl SampleCollector {
     /// 清空 sketch、样本与计数，释放收集器内部状态。
     pub fn Destroy(&mut self) {
         self.FMSketch = NewFMSketch(0);
-        self.CMSketch = None;
         self.TopN = None;
         self.Samples.clear();
         self.seenValues = 0;
@@ -138,9 +132,6 @@ impl SampleCollector {
             self.Count += 1;
             self.FMSketch
                 .InsertValue(statement_context, value.clone())?;
-            if let Some(cmsketch) = self.CMSketch.as_mut() {
-                cmsketch.InsertBytes(&value.GetBytes());
-            }
             self.TotalSize += value.GetBytes().len().saturating_sub(1) as i64;
         }
         self.seenValues += 1;
@@ -185,9 +176,6 @@ impl SampleCollector {
         self.Count += other.Count;
         self.TotalSize += other.TotalSize;
         self.FMSketch.MergeFMSketch(&other.FMSketch);
-        if let (Some(destination), Some(source)) = (&mut self.CMSketch, &other.CMSketch) {
-            destination.MergeCMSketch(source)?;
-        }
         let old_merger = self.IsMerger;
         self.IsMerger = true;
         for item in &other.Samples {
@@ -205,36 +193,9 @@ impl SampleCollector {
             .map(|item| item.Value.GetBytes().len() as i64)
             .sum();
     }
-
-    /// 从样本频次与 CMSketch 查询结果提取 TopN 高频值。
-    pub fn ExtractTopN(&mut self, num_top: usize) {
-        if num_top == 0 {
-            return;
-        }
-        let mut counts = std::collections::HashMap::<Vec<u8>, u64>::new();
-        for item in &self.Samples {
-            *counts.entry(item.Value.GetBytes()).or_default() += 1;
-        }
-        let mut entries = counts.into_iter().collect::<Vec<_>>();
-        entries.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-        let mut top_n = NewTopN(num_top.min(entries.len()));
-        for (data, _) in entries.into_iter().take(num_top) {
-            let count = self
-                .CMSketch
-                .as_ref()
-                .map_or(0, |cmsketch| cmsketch.QueryBytes(&data));
-            if let Some(cmsketch) = self.CMSketch.as_mut() {
-                let (h1, h2) = crate::murmur3Sum128(&data);
-                cmsketch.SubValue(h1, h2, count);
-            }
-            top_n.AppendTopN(data, count);
-        }
-        top_n.Sort();
-        self.TopN = Some(top_n);
-    }
 }
 
-/// 将采样收集器序列化为 tipb protobuf（含 FM/CM Sketch 与样本字节）。
+/// 将采样收集器序列化为 tipb protobuf（含 FM Sketch 与样本字节）。
 pub fn SampleCollectorToProto(collector: &SampleCollector) -> tipb::SampleCollector {
     let mut result = tipb::SampleCollector::new();
     result.set_null_count(collector.NullCount);
@@ -248,9 +209,6 @@ pub fn SampleCollectorToProto(collector: &SampleCollector) -> tipb::SampleCollec
             .map(|item| item.Value.GetBytes())
             .collect(),
     ));
-    if let Some(cmsketch) = collector.CMSketch.as_ref() {
-        result.set_cm_sketch(CMSketchToProto(Some(cmsketch), None));
-    }
     result
 }
 
@@ -268,9 +226,7 @@ pub fn SampleCollectorFromProto(proto: &tipb::SampleCollector) -> SampleCollecto
             .unwrap_or_else(|| NewFMSketch(crate::MaxSketchSize));
     }
     if proto.has_cm_sketch() {
-        let (cmsketch, top_n) = CMSketchAndTopNFromProto(Some(proto.get_cm_sketch()));
-        result.CMSketch = cmsketch;
-        result.TopN = top_n;
+        result.TopN = TopNFromProto(proto.get_cm_sketch().get_top_n());
     }
     result.Samples = proto
         .get_samples()
@@ -286,12 +242,10 @@ pub fn SampleCollectorFromProto(proto: &tipb::SampleCollector) -> SampleCollecto
 }
 
 #[derive(Clone, Debug)]
-/// 按列批量采样的构建参数：样本上限、FM/CM Sketch 尺寸。
+/// 按列批量采样的构建参数：样本上限、FM Sketch 尺寸。
 pub struct SampleBuilder {
     pub MaxSampleSize: i64,
     pub MaxFMSketchSize: usize,
-    pub CMSketchDepth: i32,
-    pub CMSketchWidth: i32,
 }
 
 impl SampleBuilder {
@@ -303,11 +257,7 @@ impl SampleBuilder {
     ) -> Result<Vec<SampleCollector>, astersql_errors::SharedError> {
         let column_count = rows.first().map_or(0, Vec::len);
         let mut collectors = (0..column_count)
-            .map(|_| {
-                let mut collector = SampleCollector::New(self.MaxSampleSize, self.MaxFMSketchSize);
-                collector.CMSketch = Some(NewCMSketch(self.CMSketchDepth, self.CMSketchWidth));
-                collector
-            })
+            .map(|_| SampleCollector::New(self.MaxSampleSize, self.MaxFMSketchSize))
             .collect::<Vec<_>>();
         for row in rows {
             for (collector, value) in collectors.iter_mut().zip(row) {

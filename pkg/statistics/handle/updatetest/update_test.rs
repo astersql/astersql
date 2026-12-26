@@ -1365,27 +1365,27 @@ fn deterministic_top_ns(
 }
 
 /// Go `TestMergeTopN`.
-/// 合并多份 TopN：保留条数上限、溢出桶计数正确，且溢出项计数不超过合并最小值。
+/// 合并多份 TopN：保留条数上限、入选值计数正确，且未入选值计数不超过合并最小值。
 #[test]
 fn go_test_merge_top_n() {
     for (top_n_count, entries_per_top_n, value_limit) in
         [(10, 5, 50), (1, 5, 50), (5, 5, 5), (5, 5, 10)]
     {
-        let (top_ns, expected) = deterministic_top_ns(top_n_count, entries_per_top_n, value_limit);
+        let (top_ns, mut expected) =
+            deterministic_top_ns(top_n_count, entries_per_top_n, value_limit);
         let refs = top_ns.iter().collect::<Vec<_>>();
-        let (merged, spilled) = MergeTopN(&refs, entries_per_top_n as u32);
+        let merged = MergeTopN(&refs, entries_per_top_n as u32);
         let merged = merged.expect("non-empty inputs produce a merged TopN");
         assert_eq!(merged.TopN.len(), entries_per_top_n.min(expected.len()));
-        assert_eq!(merged.TopN.len() + spilled.len(), expected.len());
-        for entry in merged.TopN.iter().chain(&spilled) {
+        for entry in &merged.TopN {
             let value = std::str::from_utf8(&entry.Encoded)
                 .unwrap()
                 .parse::<usize>()
                 .unwrap();
-            assert_eq!(entry.Count, expected[&value]);
+            assert_eq!(expected.remove(&value), Some(entry.Count));
         }
         let minimum_merged = merged.TopN.iter().map(|entry| entry.Count).min().unwrap();
-        assert!(spilled.iter().all(|entry| entry.Count <= minimum_merged));
+        assert!(expected.values().all(|&count| count <= minimum_merged));
     }
 }
 

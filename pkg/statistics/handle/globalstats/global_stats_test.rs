@@ -15,15 +15,14 @@
 
 // 分区统计合并为全局统计的回归测试。
 //
-// 通过两个固定分区构造直方图、TopN、CM Sketch 与 FM Sketch，覆盖同步/异步入口、
+// 通过两个固定分区构造直方图、TopN 与 FM Sketch，覆盖同步/异步入口、
 // 串并行合并一致性、取消传播、NDV 计算及缺失统计跳过等关键行为。
 
 use crate::{
-    AsyncMergePartitionStats, CmSketch, FmSketch, GlobalStatsItem, Histogram, MergeOptions,
+    AsyncMergePartitionStats, FmSketch, GlobalStatsItem, Histogram, MergeOptions,
     PartitionItemStats, PartitionStats, PartitionStatsProvider, TopN, TopNMeta,
     merge_partition_stats_to_global,
 };
-use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 pub const ASYNC_MERGE_WARN: &str = "async global stats merge";
@@ -48,12 +47,6 @@ fn item(top: &[(&[u8], u64)], ndv: i64, exact: &[(&[u8], f64)]) -> PartitionItem
             ndv,
             buckets: vec![crate::Bucket { count: ndv, ndv }],
             exact_counts: exact
-                .iter()
-                .map(|(key, count)| (key.to_vec(), *count))
-                .collect(),
-        },
-        cmsketch: CmSketch {
-            counters: top
                 .iter()
                 .map(|(key, count)| (key.to_vec(), *count))
                 .collect(),
@@ -151,11 +144,6 @@ fn test_global_stats_panic_in_io_worker() {
 }
 
 #[test]
-fn test_global_stats_with_cm_sketch_err() {
-    run_global_stats_failpoint_case("dealCMSketchErr");
-}
-
-#[test]
 fn test_global_stats_with_histogram_and_top_n_err() {
     run_global_stats_failpoint_case("dealHistogramAndTopNErr");
 }
@@ -178,10 +166,8 @@ fn test_global_stats_error_same_time() {
 #[test]
 fn test_build_global_level_stats() {
     let result = simple_test();
-    assert_eq!(
-        result.cmsketches[0].as_ref().unwrap().counters[b"a".as_slice()],
-        7
-    );
+    let top = result.top_ns[0].as_ref().unwrap();
+    assert!(top.values.iter().any(|v| v.encoded == b"a" && v.count == 7));
     assert_eq!(result.histograms[0].as_ref().unwrap().id, 1);
 }
 
@@ -398,7 +384,7 @@ fn test_global_stats() {
 #[test]
 fn test_global_index_statistics() {
     let result = merged(2);
-    assert_eq!(result.cmsketches[0].as_ref().unwrap().counters.len(), 3);
+    assert_eq!(result.top_ns[0].as_ref().unwrap().total_count(), 9);
 }
 
 /// 构造同一值横跨精确计数与 TopN 来源的场景，回归问题 #24349。
@@ -465,12 +451,12 @@ fn test_global_stats_and_sql_binding_with_concurrency() {
 }
 
 #[test]
-fn test_merge_global_stats_for_cm_sketch() {
+fn test_merge_global_stats_without_cm_sketch() {
     let result = merged(1);
-    assert_eq!(
-        result.cmsketches[0].as_ref().unwrap().counters[b"d".as_slice()],
-        2
-    );
+    assert_eq!(result.count, 18);
+    let hist = result.histograms[0].as_ref().unwrap();
+    assert_eq!(hist.exact_counts[b"b".as_slice()], 1.0);
+    assert!(result.top_ns[0].as_ref().unwrap().contains(b"d"));
 }
 
 #[test]

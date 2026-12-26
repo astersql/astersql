@@ -15,7 +15,7 @@
 
 // CMSketch 与 TopN 的单元测试：构建、查询、合并、编解码与排序。
 //
-// 覆盖 Count-Min Sketch 频数估计、高频值 TopN 合并溢出到 sketch，以及 protobuf 往返。
+// 覆盖 Count-Min Sketch 频数估计、高频值 TopN 合并与截断，以及 protobuf 往返。
 
 use crate::*;
 
@@ -50,8 +50,8 @@ fn cmsketch_and_topn_build_query_merge_and_round_trip() {
 }
 
 #[test]
-/// MergeTopN 合并相同键的计数，并按频率把溢出项 spill 出去。
-fn merge_topn_coalesces_equal_values_and_spills_by_frequency() {
+/// MergeTopN 合并相同键的计数，只保留频率最高的项。
+fn merge_topn_coalesces_equal_values_and_limits_by_frequency() {
     let mut left = NewTopN(2);
     left.AppendTopN(b"a".to_vec(), 2);
     left.AppendTopN(b"b".to_vec(), 3);
@@ -60,30 +60,25 @@ fn merge_topn_coalesces_equal_values_and_spills_by_frequency() {
     right.AppendTopN(b"a".to_vec(), 5);
     right.AppendTopN(b"c".to_vec(), 4);
     right.Sort();
-    let (merged, spilled) = MergeTopN(&[&left, &right], 2);
+    let merged = MergeTopN(&[&left, &right], 2);
     let merged = merged.unwrap();
     assert_eq!(merged.QueryTopN(b"a"), (7, true));
     assert_eq!(merged.QueryTopN(b"c"), (4, true));
-    assert_eq!(
-        spilled,
-        vec![TopNMeta {
-            Encoded: b"b".to_vec(),
-            Count: 3
-        }]
-    );
+    assert_eq!(merged.Num(), 2);
+    assert_eq!(MergeTopN(&[&left], 0).unwrap().Num(), 0);
+    assert!(MergeTopN(&[&NewTopN(0)], 2).is_none());
 }
 
 // Go TestCMSketch.
-/// 对应 Go TestCMSketch：插入、按哈希扣减，以及维度不匹配时 Merge 失败。
+/// 对应 Go TestCMSketch：插入与按哈希扣减。
 #[test]
-fn cmsketch_insert_subtract_and_dimension_mismatch() {
+fn cmsketch_insert_and_subtract() {
     let mut sketch = NewCMSketch(5, 128);
     sketch.InsertBytesByCount(b"x", 8);
     assert_eq!(sketch.QueryBytes(b"x"), 8);
     let (h1, h2) = murmur3Sum128(b"x");
     sketch.SubValue(h1, h2, 3);
     assert_eq!(sketch.QueryBytes(b"x"), 5);
-    assert!(sketch.MergeCMSketch(&NewCMSketch(4, 128)).is_err());
 }
 
 // Go TestCMSketchCoding.

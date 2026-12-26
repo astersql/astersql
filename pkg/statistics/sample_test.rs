@@ -22,7 +22,6 @@ use crate::*;
 fn sample_collector_reservoir_and_proto_round_trip() {
     let context = stmtctx::NewStmtCtx();
     let mut collector = SampleCollector::New(3, 128);
-    collector.CMSketch = Some(NewCMSketch(5, 128));
     for value in 0..10 {
         collector
             .Collect(&context, types::NewBytesDatum(vec![value]))
@@ -34,8 +33,12 @@ fn sample_collector_reservoir_and_proto_round_trip() {
     let proto = SampleCollectorToProto(&collector);
     let decoded = SampleCollectorFromProto(&proto);
     assert_eq!(decoded.Count, collector.Count);
+    assert_eq!(decoded.NullCount, collector.NullCount);
+    assert_eq!(decoded.FMSketch.NDV(), collector.FMSketch.NDV());
+    assert_eq!(decoded.TotalSize, collector.TotalSize);
     assert_eq!(decoded.Samples.len(), collector.Samples.len());
-    assert!(decoded.CMSketch.is_some());
+    assert!(!proto.has_cm_sketch());
+    assert!(decoded.TopN.is_none());
 }
 
 /// 加权蓄水池应保留权重最高的若干行，且 Base 可与 FromProto 对齐。
@@ -208,48 +211,6 @@ fn TestSampleSerial_sort_sample_items_keeps_first_of_distinct_errors() {
     assert_eq!(sortSampleItems(&mut items).unwrap_err().to_string(), first);
 }
 
-// Go SampleCollector.ExtractTopN.
-/// ExtractTopN must move selected frequencies out of the CMSketch, while a zero limit is a no-op.
-#[test]
-fn extract_top_n_subtracts_selected_counts_and_zero_is_noop() {
-    let mut collector = SampleCollector::New(8, 128);
-    let mut cms = NewCMSketch(5, 128);
-    for _ in 0..3 {
-        cms.InsertBytes(b"frequent");
-    }
-    cms.InsertBytes(b"rare");
-    collector.CMSketch = Some(cms);
-    collector.Samples = vec![
-        SampleItem {
-            Value: types::NewBytesDatum(b"frequent".to_vec()),
-            Handle: 0,
-            Ordinal: 0,
-        },
-        SampleItem {
-            Value: types::NewBytesDatum(b"frequent".to_vec()),
-            Handle: 0,
-            Ordinal: 1,
-        },
-        SampleItem {
-            Value: types::NewBytesDatum(b"rare".to_vec()),
-            Handle: 0,
-            Ordinal: 2,
-        },
-    ];
-
-    collector.ExtractTopN(1);
-    assert_eq!(collector.TopN.as_ref().unwrap().TotalCount(), 3);
-    assert_eq!(collector.CMSketch.as_ref().unwrap().TotalCount(), 1);
-
-    let previous_top_n = collector.TopN.clone();
-    collector.ExtractTopN(0);
-    assert_eq!(
-        collector.TopN.as_ref().unwrap().TotalCount(),
-        previous_top_n.as_ref().unwrap().TotalCount()
-    );
-    assert_eq!(collector.CMSketch.as_ref().unwrap().TotalCount(), 1);
-}
-
 // Go SampleCollector.Destroy and SampleCollectorFromProto.
 /// Lifecycle and decoded transient state must match Go: sketches are cleared and reservoir state is not synthesized.
 #[test]
@@ -301,4 +262,43 @@ fn histogram_uses_active_defaults() {
         crate::BuildHistAndTopN(&ctx, 5, 4, 1, &mut collector, &tp, true).unwrap();
     assert_eq!(top.Num(), 1);
     assert!(explicit.Len() > hist.Len());
+}
+
+#[test]
+fn sample_proto_reads_only_top_n_from_legacy_cm_sketch() {
+    let mut top = NewTopN(1);
+    top.AppendTopN(b"hot".to_vec(), 9);
+    let mut proto = tipb::SampleCollector::new();
+    let mut legacy = CMSketchToProto(None, Some(&top));
+    // An empty counter row would be invalid for a CMS decoder.
+    legacy.mut_rows().push(tipb::CmSketchRow::new());
+    proto.set_cm_sketch(legacy);
+    let decoded = SampleCollectorFromProto(&proto);
+    assert_eq!(decoded.TopN.as_ref().unwrap().QueryTopN(b"hot"), (9, true));
+    assert!(!SampleCollectorToProto(&decoded).has_cm_sketch());
+}
+
+#[test]
+fn collect_and_merge_columns_preserves_fm_ndv_counts_and_sample_limit() {
+    let context = stmtctx::NewStmtCtx();
+    let builder = SampleBuilder {
+        MaxSampleSize: 2,
+        MaxFMSketchSize: 128,
+    };
+    let rows = vec![
+        vec![types::NewIntDatum(1), types::NewIntDatum(2)],
+        vec![types::NewIntDatum(2), types::Datum::default()],
+        vec![types::NewIntDatum(3), types::NewIntDatum(4)],
+    ];
+    let mut collectors = builder.CollectColumnStats(&context, rows).unwrap();
+    assert_eq!(collectors.len(), 2);
+    let right = collectors.pop().unwrap();
+    let left = &mut collectors[0];
+    assert_eq!(left.FMSketch.NDV(), 3);
+    left.IsMerger = true;
+    left.MergeSampleCollector(&context, &right).unwrap();
+    assert_eq!((left.Count, left.NullCount), (5, 1));
+    assert_eq!(left.FMSketch.NDV(), 4);
+    assert_eq!(left.Samples.len(), 2);
+    assert!(!SampleCollectorToProto(left).has_cm_sketch());
 }

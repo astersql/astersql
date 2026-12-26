@@ -242,7 +242,7 @@ pub fn save_analyze_result_to_storage(
             column,
             version,
             results.stats_version,
-            results.stats_version != 2,
+            false, // ANALYZE never persists CMS counters.
             true,
             true,
         )?;
