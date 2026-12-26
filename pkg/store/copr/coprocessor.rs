@@ -298,6 +298,7 @@ pub struct CopRequest {
     pub replica_read: ReplicaReadType,
     pub paging: PagingOptions,
     pub limit_size: u64,
+    pub caller_deadline: Option<Instant>,
     pub maximum_execution_time: Duration,
     pub tikv_client_read_timeout: Duration,
     pub store_busy_threshold: Duration,
@@ -352,6 +353,7 @@ impl Default for CopRequest {
             replica_read: ReplicaReadType::Leader,
             paging: PagingOptions::default(),
             limit_size: 0,
+            caller_deadline: None,
             maximum_execution_time: Duration::ZERO,
             tikv_client_read_timeout: Duration::ZERO,
             store_busy_threshold: Duration::ZERO,
@@ -884,6 +886,65 @@ fn append_batched_task(
     }
 }
 
+// RegionCache and its PD transport are synchronous. Scope the deadline to the
+// current call so concurrent requests sharing a cache cannot change each other.
+#[derive(Clone, Copy)]
+pub(crate) enum ScanDeadline {
+    Caller(Instant),
+    Statement(Instant),
+}
+
+thread_local! {
+    static SCAN_DEADLINE: std::cell::Cell<Option<ScanDeadline>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct ScanScope(Option<ScanDeadline>);
+
+impl Drop for ScanScope {
+    fn drop(&mut self) {
+        SCAN_DEADLINE.set(self.0);
+    }
+}
+
+impl ScanDeadline {
+    fn instant(self) -> Instant {
+        match self {
+            Self::Caller(at) | Self::Statement(at) => at,
+        }
+    }
+
+    pub(crate) fn enter(request: &CopRequest) -> ScanScope {
+        let previous = SCAN_DEADLINE.get();
+        let statement = (!request.maximum_execution_time.is_zero())
+            .then(|| Instant::now().checked_add(request.maximum_execution_time))
+            .flatten();
+        let earliest = [
+            previous,
+            request.caller_deadline.map(Self::Caller),
+            statement.map(Self::Statement),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|deadline| deadline.instant());
+        SCAN_DEADLINE.set(earliest);
+        ScanScope(previous)
+    }
+
+    pub(crate) fn remaining() -> Option<Duration> {
+        SCAN_DEADLINE
+            .get()
+            .map(|deadline| deadline.instant().saturating_duration_since(Instant::now()))
+    }
+
+    pub(crate) fn recover(error: BatchError) -> BatchError {
+        // PD can format the cancellation into text, discarding its cause.
+        match SCAN_DEADLINE.get() {
+            Some(Self::Statement(at)) if Instant::now() >= at => BatchError::MaxExecTimeExceeded,
+            _ => error,
+        }
+    }
+}
+
 /// 按 Region 定位切分请求，构建 CopTask 列表（可含 store 批处理）。
 pub fn build_cop_tasks(
     backend: &dyn CopBackend,
@@ -912,7 +973,12 @@ pub fn build_cop_tasks(
         }
         return Ok(tasks);
     }
-    let locations = backend.split_key_ranges(&ranges, options.skip_buckets)?;
+    let locations = {
+        let _scope = ScanDeadline::enter(request);
+        backend
+            .split_key_ranges(&ranges, options.skip_buckets)
+            .map_err(ScanDeadline::recover)?
+    };
     let mut tasks = Vec::new();
     let mut batch_indexes = HashMap::new();
     let mut next_task_id = 0u64;
@@ -1378,6 +1444,8 @@ impl CopTaskWorker {
         backoffer: &mut Backoffer,
         mut task: CopTask,
     ) -> BatchResult<CopTaskResult> {
+        // Rebuilds after an RPC share this attempt's budget.
+        let _scope = ScanDeadline::enter(&self.request);
         if task.paging || self.request.paging.size_bytes > 0 {
             task.paging_task_index = self.paging_task_index.fetch_add(1, Ordering::AcqRel) + 1;
         }
@@ -2317,6 +2385,7 @@ impl CopClient {
             request.store_batch_size = 0;
         }
         let started = Instant::now();
+        let _scope = ScanDeadline::enter(request);
         let use_hints = optimize_row_hint(request);
         let mut tasks = Vec::new();
         for partition in &request.key_ranges {

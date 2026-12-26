@@ -1402,7 +1402,16 @@ impl RegionMetadataTransport for GrpcRegionMetadataTransport {
         request.set_limit(10_240);
         let mut last_error = None;
         for client in &self.clients {
-            match client.scan_regions_opt(&request, CallOption::default().timeout(self.timeout)) {
+            let timeout = match crate::coprocessor::ScanDeadline::remaining() {
+                Some(remaining) if remaining.is_zero() => {
+                    return Err(BatchError::Transport(
+                        "batchScanRegion from PD failed: context deadline exceeded".into(),
+                    ));
+                }
+                Some(remaining) => remaining.min(self.timeout),
+                None => self.timeout,
+            };
+            match client.scan_regions_opt(&request, CallOption::default().timeout(timeout)) {
                 Ok(mut response) => {
                     check_pd_header(response.get_header())?;
                     let mut locations = Vec::new();

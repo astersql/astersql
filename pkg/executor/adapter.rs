@@ -659,6 +659,38 @@ pub struct recordSet {
     chunk_config: ChunkConfig,
 }
 
+fn normalize_stmt_cancellation_error(
+    runtime: &dyn AdapterRuntime,
+    error: errors::SharedError,
+) -> errors::SharedError {
+    if runtime.SQLKillerHandle().is_some_and(|killer| {
+        killer.GetKillSignal() == astersql_util_sqlkiller::sqlkiller::UnspecifiedKillSignal
+    }) || astersql_parser_terror::ErrResultUndetermined.Equal(Some(&error))
+    {
+        return error;
+    }
+    let cause = errors::Cause(Some(&error)).unwrap_or_else(|| error.clone());
+    // The KV adapter also exposes flattened gRPC status errors.
+    let message = cause.to_string();
+    let message = message
+        .strip_prefix("transport error: ")
+        .unwrap_or(&message);
+    let grpc_status = message
+        .strip_prefix("RpcFailure: ")
+        .and_then(|s| s.split_whitespace().next());
+    if matches!(grpc_status, Some("1-CANCELLED" | "4-DEADLINE_EXCEEDED"))
+        || matches!(
+            message,
+            "context canceled" | "context deadline exceeded" | "request cancelled"
+        )
+        || message.starts_with("rpc error: code = Canceled desc = ")
+        || message.starts_with("rpc error: code = DeadlineExceeded desc = ")
+    {
+        return runtime.KillSignal().err().unwrap_or(error);
+    }
+    error
+}
+
 impl recordSet {
     #[cfg(test)]
     pub(crate) fn last_errors_for_test(&self) -> &[errors::SharedError] {
@@ -704,6 +736,8 @@ impl recordSet {
                 .stmt
                 .nextWithContext(&context, executor.as_mut(), request)
             {
+                // A kill can wake an in-flight Next after the initial signal check.
+                let error = normalize_stmt_cancellation_error(self.stmt.Ctx.as_ref(), error);
                 self.lastErrs.push(error.clone());
                 return Err(error);
             }

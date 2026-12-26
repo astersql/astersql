@@ -38,6 +38,7 @@ pub enum BatchError {
     RemoteReadLimit(String),
     OtherResponse(String),
     ServerTimeout,
+    MaxExecTimeExceeded,
     QueryInterrupted,
     Closed,
 }
@@ -55,6 +56,14 @@ impl Display for BatchError {
             Self::NoAliveStore(message) => f.write_str(message),
             Self::MissingRegion(region) => write!(f, "region {region} is unavailable"),
             Self::RemoteReadLimit(message) | Self::OtherResponse(message) => f.write_str(message),
+            Self::MaxExecTimeExceeded => {
+                write!(
+                    f,
+                    "{}",
+                    astersql_util_dbterror_exeerrors::exeerrors::ErrMaxExecTimeExceeded
+                        .GenWithStackByArgs(&[])
+                )
+            }
             Self::ServerTimeout => f.write_str("TiFlash server timeout"),
             Self::QueryInterrupted => f.write_str("query interrupted"),
             Self::Closed => f.write_str("batch coprocessor is closed"),
@@ -63,6 +72,18 @@ impl Display for BatchError {
 }
 
 impl Error for BatchError {}
+
+impl BatchError {
+    pub fn into_kv_error(self) -> astersql_kv::errors::SharedError {
+        match self {
+            Self::MaxExecTimeExceeded => {
+                astersql_util_dbterror_exeerrors::exeerrors::ErrMaxExecTimeExceeded
+                    .GenWithStackByArgs(&[])
+            }
+            other => astersql_kv::errors::New(other.to_string()),
+        }
+    }
+}
 
 /// Batch Cop 操作的统一 Result 别名。
 pub type BatchResult<T> = Result<T, BatchError>;

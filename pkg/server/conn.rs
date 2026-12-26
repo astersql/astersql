@@ -248,6 +248,8 @@ pub(crate) fn mysql_error_code_and_state(error: &ConnError) -> (u16, &'static [u
                 (1582, b"42000")
             } else if lower.contains("syntax error") || lower.contains("[parser:1064]") {
                 (1064, b"42000")
+            } else if lower.contains("[executor:3024]") {
+                (astersql_errno::errcode::ErrMaxExecTimeExceeded, b"HY000")
             } else if lower.contains("query execution was interrupted")
                 || lower.contains("query interrupted")
                 || lower.contains("query cancelled")
@@ -1325,6 +1327,10 @@ pub trait TiDBContext: Send + Sync {
     fn cancel(&self);
     /// Clear a completed command cancellation without changing transaction state.
     fn finish_query_cancellation(&self) {}
+    #[cfg(test)]
+    fn sql_killer_for_test(&self) -> Option<Arc<astersql_util_sqlkiller::sqlkiller::SQLKiller>> {
+        None
+    }
     fn close(&self) -> ConnResult<()>;
     fn last_statement(&self) -> String;
     fn process_snapshot(&self) -> SessionProcessSnapshot;

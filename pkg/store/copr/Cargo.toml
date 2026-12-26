@@ -30,7 +30,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 "astersql-store-driver-options" = { package = "astersql-store-driver-options", path = "../driver/options", optional = true }
 "astersql-testkit-testsetup" = { package = "astersql-testkit-testsetup", path = "../../testkit/testsetup", optional = true }
 "astersql-util" = { package = "astersql-util", path = "../../util", optional = true }
-"astersql-util-dbterror-exeerrors" = { package = "astersql-util-dbterror-exeerrors", path = "../../util/dbterror/exeerrors", optional = true }
+"astersql-util-dbterror-exeerrors" = { package = "astersql-util-dbterror-exeerrors", path = "../../util/dbterror/exeerrors" }
 "astersql-util-execdetails" = { package = "astersql-util-execdetails", path = "../../util/execdetails", optional = true }
 "astersql-util-hack" = { package = "astersql-util-hack", path = "../../util/hack", optional = true }
 "astersql-util-intest" = { package = "astersql-util-intest", path = "../../util/intest", optional = true }

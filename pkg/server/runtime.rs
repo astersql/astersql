@@ -3437,6 +3437,11 @@ impl TiDBContext for ConcreteTiDBContext {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn sql_killer_for_test(&self) -> Option<Arc<SQLKiller>> {
+        Some(self.cancellation.clone())
+    }
+
     fn finish_query_cancellation(&self) {
         self.cancellation.Reset();
         self.cancel_requested.store(false, Ordering::Release);

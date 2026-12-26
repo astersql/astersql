@@ -216,22 +216,28 @@ impl CopBackend for StoreCopBackend {
         &self,
         request: &CopRequest,
     ) -> BatchResult<Vec<crate::batch_request_sender::BatchResponse>> {
+        use crate::coprocessor::ScanDeadline;
+        let _scope = ScanDeadline::enter(request);
         let mut responses = Vec::new();
         for partition in &request.key_ranges {
             let ranges = crate::batch_request_sender::KeyRanges::new(partition.ranges.clone());
-            let locations = self.region_cache.split_key_ranges_by_locations(
-                ranges,
-                crate::region_cache::UNSPECIFIED_LIMIT,
-                false,
-                false,
-            )?;
+            let locations = self
+                .region_cache
+                .split_key_ranges_by_locations(
+                    ranges,
+                    crate::region_cache::UNSPECIFIED_LIMIT,
+                    false,
+                    false,
+                )
+                .map_err(ScanDeadline::recover)?;
             for location in locations {
                 let region = location.location.region;
                 let context = crate::batch_coprocessor::BatchTaskSource::rpc_context(
                     self.region_cache.as_ref(),
                     region,
                     false,
-                )?
+                )
+                .map_err(ScanDeadline::recover)?
                 .ok_or(crate::batch_request_sender::BatchError::MissingRegion(
                     region,
                 ))?;

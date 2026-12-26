@@ -101,3 +101,66 @@ fn written_shared_lock_keys_are_promoted_deduplicated_and_errors_propagate() {
         .expect_err("transaction lookup errors must be returned");
     assert_eq!(error.to_string(), injected.to_string());
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestRecordSetNextTimeoutDuringFetch() {
+    use crate::statement_ru_plan_walk_test::{RUTerminalRuntime, ru_terminal_stmt};
+    use astersql_util_dbterror_exeerrors::exeerrors::ErrMaxExecTimeExceeded;
+    use astersql_util_sqlkiller::sqlkiller::MaxExecTimeExceeded;
+    use std::sync::Arc;
+
+    for (message, timed_out, normalized) in [
+        ("context canceled", true, true),
+        ("context deadline exceeded", true, true),
+        ("rpc error: code = Canceled desc = canceled", true, true),
+        (
+            "rpc error: code = DeadlineExceeded desc = timeout",
+            true,
+            true,
+        ),
+        (
+            "transport error: RpcFailure: 1-CANCELLED cancelled",
+            true,
+            true,
+        ),
+        (
+            "transport error: RpcFailure: 4-DEADLINE_EXCEEDED",
+            true,
+            true,
+        ),
+        ("transport error: RpcFailure: 14-UNAVAILABLE", true, false),
+        ("context canceled", false, false),
+        ("read failed", true, false),
+    ] {
+        let runtime = Arc::new(RUTerminalRuntime::default());
+        let original = astersql_errors::Wrap(Some(astersql_errors::New(message)), "fetch").unwrap();
+        let error = original.clone();
+        let owner = Arc::downgrade(&runtime);
+        runtime.next_hook.replace(Some(Box::new(move || {
+            if timed_out {
+                owner
+                    .upgrade()
+                    .unwrap()
+                    .killer
+                    .SendKillSignal(MaxExecTimeExceeded);
+            }
+            Err(error)
+        })));
+        let mut stmt = ru_terminal_stmt();
+        stmt.Ctx = runtime.clone();
+        let mut rows = stmt.Exec().unwrap().unwrap();
+        let mut chunk = rows.NewChunk();
+        let err = rows.Next(&mut chunk).unwrap_err();
+        assert_eq!(
+            ErrMaxExecTimeExceeded.Equal(Some(&err)),
+            normalized,
+            "{err}"
+        );
+        if !normalized {
+            assert!(err.ptr_eq(&original));
+        }
+        runtime.killer.Reset();
+        rows.Close().unwrap();
+    }
+}

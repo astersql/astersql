@@ -2618,6 +2618,7 @@ fn ru_log_selection_preserves_unfinalized_details_and_zero_total() {
 }
 #[derive(Default)]
 pub(crate) struct RUTerminalRuntime {
+    pub(crate) next_hook: std::cell::RefCell<Option<Box<dyn FnOnce() -> AdapterResult>>>,
     pub(crate) killer: astersql_util_sqlkiller::sqlkiller::SQLKiller,
     pub(crate) slow_query_success: std::cell::RefCell<Vec<bool>>,
     state: crate::statement_ru_result::StatementRUInstallState,
@@ -2637,7 +2638,9 @@ impl crate::adapter::AdapterRuntime for RUTerminalRuntime {
         _plan: &PlanInfo,
         _telemetry: Option<&TelemetryInfo>,
     ) -> AdapterResult<Box<dyn ExecExecutor>> {
-        Ok(Box::new(RUTerminalExecutor::new(self.stream_mode)))
+        let mut executor = RUTerminalExecutor::new(self.stream_mode);
+        executor.next_hook = self.next_hook.take();
+        Ok(Box::new(executor))
     }
     fn BuildPointGetExecutor(
         &self,
@@ -2853,6 +2856,7 @@ impl crate::adapter::AdapterRuntime for RUTerminalRuntime {
 }
 
 struct RUTerminalExecutor {
+    next_hook: Option<Box<dyn FnOnce() -> AdapterResult>>,
     mode: u8,
     calls: usize,
     schema: Vec<crate::adapter::SchemaColumn>,
@@ -2861,6 +2865,7 @@ impl RUTerminalExecutor {
     fn new(mode: u8) -> Self {
         Self {
             mode,
+            next_hook: None,
             calls: 0,
             schema: if mode == 6 {
                 vec![]
@@ -2887,6 +2892,9 @@ impl ExecExecutor for RUTerminalExecutor {
     fn Next(&mut self, output: &mut chunk::Chunk) -> AdapterResult {
         output.Reset();
         self.calls += 1;
+        if let Some(hook) = self.next_hook.take() {
+            return hook();
+        }
         match self.mode {
             2 => return Err(errors::New("read failed")),
             3 => panic!("read panic"),

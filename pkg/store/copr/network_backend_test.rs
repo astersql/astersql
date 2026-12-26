@@ -30,6 +30,8 @@ use crate::store::StoreBackend;
 struct RecordingMetadata {
     invalidated: Mutex<Vec<RegionVerId>>,
     locate_by_id: AtomicUsize,
+    block_scan: bool,
+    blocked_scans: AtomicUsize,
 }
 
 impl RecordingMetadata {
@@ -59,6 +61,14 @@ impl RegionMetadataTransport for RecordingMetadata {
         _need_leader: bool,
         _need_buckets: bool,
     ) -> BatchResult<Vec<KeyLocation>> {
+        if self.block_scan {
+            self.blocked_scans.fetch_add(1, Ordering::SeqCst);
+            let remaining = crate::ScanDeadline::remaining().expect("missing PD deadline");
+            std::thread::sleep(remaining);
+            return Err(crate::BatchError::Transport(
+                "batchScanRegion from PD failed: context deadline exceeded".into(),
+            ));
+        }
         Ok(vec![Self::location()])
     }
 
@@ -581,4 +591,64 @@ fn read_timeout_tries_three_replicas_before_default_timeout() {
     );
     assert!(attempts[..3].iter().all(|attempt| attempt.timed_out));
     assert!(!attempts[3].timed_out);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestBuildCopTaskContext_timeout_during_pd_region_scan() {
+    use crate::{BatchError, CopRequest, PartitionKeyRanges, ScanDeadline, StoreType};
+    use astersql_util_dbterror_exeerrors::exeerrors::ErrMaxExecTimeExceeded;
+
+    for (batch, partitions) in [(false, 1), (true, 1), (true, 2)] {
+        for caller_first in [false, true] {
+            let metadata = Arc::new(RecordingMetadata {
+                block_scan: true,
+                ..Default::default()
+            });
+            let backend = NetworkBackend::from_transports(
+                metadata.clone(),
+                Arc::new(RecordingCoprocessor::default()),
+                Arc::new(RecordingLockResolver::default()),
+            );
+            let store =
+                crate::Store::new(Arc::new(backend), &Default::default(), false, false).unwrap();
+            let request = CopRequest {
+                store_type: if batch {
+                    StoreType::TiFlash
+                } else {
+                    StoreType::TiKv
+                },
+                batch_cop: batch,
+                maximum_execution_time: Duration::from_millis(1),
+                caller_deadline: caller_first.then(std::time::Instant::now),
+                key_ranges: (0..partitions)
+                    .map(|_| PartitionKeyRanges {
+                        ranges: vec![KeyRange {
+                            start: b"a".to_vec(),
+                            end: b"c".to_vec(),
+                        }],
+                        row_hints: vec![],
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let error = store
+                .get_client()
+                .send(request)
+                .err()
+                .expect("PD scan must fail");
+            assert_eq!(metadata.blocked_scans.load(Ordering::SeqCst), 1);
+            assert_eq!(ScanDeadline::remaining(), None);
+            if caller_first {
+                assert!(error.to_string().contains("batchScanRegion from PD failed"));
+            } else {
+                assert_eq!(error, BatchError::MaxExecTimeExceeded);
+            }
+            assert_eq!(
+                ErrMaxExecTimeExceeded.Equal(Some(&error.into_kv_error())),
+                !caller_first
+            );
+            store.close();
+        }
+    }
 }

@@ -1310,6 +1310,7 @@ use crate::{
 #[derive(Default)]
 struct TestBackend {
     locations: Mutex<Vec<LocatedKeyRanges>>,
+    expire_during_rebuild: AtomicBool,
     response: Mutex<CopProtocolResponse>,
     wires: Mutex<Vec<CopWireRequest>>,
     invalidated: Mutex<Vec<RegionVerId>>,
@@ -1338,6 +1339,12 @@ impl CopBackend for TestBackend {
         _ranges: &KeyRanges,
         _skip_buckets: bool,
     ) -> BatchResult<Vec<LocatedKeyRanges>> {
+        if self.expire_during_rebuild.load(Ordering::Acquire) {
+            assert_eq!(crate::ScanDeadline::remaining(), Some(Duration::ZERO));
+            return Err(BatchError::Transport(
+                "batchScanRegion from PD failed".into(),
+            ));
+        }
         Ok(self.locations.lock().unwrap().clone())
     }
 
@@ -1385,6 +1392,9 @@ impl CopBackend for TestBackend {
 
     fn send(&self, _task: &CopTask, request: &CopWireRequest) -> BatchResult<CopProtocolResponse> {
         self.wires.lock().unwrap().push(request.clone());
+        if self.expire_during_rebuild.load(Ordering::Acquire) {
+            std::thread::sleep(crate::ScanDeadline::remaining().expect("worker deadline"));
+        }
         if self.missing_region_once.swap(false, Ordering::AcqRel) {
             return Err(BatchError::MissingRegion(RegionVerId::new(1, 1, 1)));
         }
@@ -1647,17 +1657,47 @@ fn build_paging_tasks_grows_size_per_location() {
 }
 
 #[test]
-fn build_cop_tasks_does_not_cancel_backoffer_context() {
+#[allow(non_snake_case)]
+fn TestBuildCopTaskContext_does_not_cancel_backoffer_context() {
     let backend = TestBackend::with_locations(vec![location(1, 0, vec![key_range("a", "z")])]);
-    let token = Backoffer::new(1).cancellation();
-    let _ = build_cop_tasks(
+    let mut backoffer = Backoffer::new(1);
+    let token = backoffer.cancellation();
+    let mut req = request(vec![key_range("a", "z")]);
+    req.maximum_execution_time = Duration::from_secs(10);
+    let _scope = crate::ScanDeadline::enter(&req);
+    let before = crate::ScanDeadline::remaining().unwrap();
+    let tasks = build_cop_tasks(
         backend.as_ref(),
-        &request(vec![key_range("a", "z")]),
+        &req,
         KeyRanges::new(vec![key_range("a", "z")]),
         BuildCopTaskOptions::default(),
     )
     .unwrap();
+    assert!(crate::ScanDeadline::remaining().unwrap() <= before);
+    worker(backend, req)
+        .handle_task_once(&mut backoffer, tasks.into_iter().next().unwrap())
+        .unwrap();
     assert!(!token.is_cancelled());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestBuildCopTaskContext_worker_rebuild_keeps_attempt_deadline() {
+    let backend = Arc::new(TestBackend::default());
+    backend.expire_during_rebuild.store(true, Ordering::Release);
+    backend.response.lock().unwrap().region_error = Some("epoch not match".into());
+    let mut req = request(vec![key_range("a", "c")]);
+    req.maximum_execution_time = Duration::from_millis(1);
+    let task = CopTask {
+        region: RegionVerId::new(1, 1, 1),
+        ranges: KeyRanges::new(vec![key_range("a", "c")]),
+        ..Default::default()
+    };
+    let mut backoffer = Backoffer::new(3);
+    let result = worker(backend, req).handle_task_once(&mut backoffer, task);
+    assert!(matches!(result, Err(BatchError::MaxExecTimeExceeded)));
+    assert!(!backoffer.cancellation().is_cancelled());
+    assert_eq!(crate::ScanDeadline::remaining(), None);
 }
 
 #[test]

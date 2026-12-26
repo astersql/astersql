@@ -1701,3 +1701,121 @@ fn database_read_only_errors_preserve_codes_and_strip_internal_class() {
         assert_session_error_packet(&format!("{prefix}{message}"), code, b"HY000", message);
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestConnCopRPCExecutionTimeout() {
+    use astersql_kv as kv;
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+    use astersql_util_sqlkiller::sqlkiller::{MaxExecTimeExceeded, SQLKiller};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct InlineCop {
+        connection_id: u64,
+        killer: Arc<SQLKiller>,
+        timed_out: bool,
+        sent: Arc<AtomicBool>,
+    }
+
+    struct Fetch(Option<(Arc<SQLKiller>, bool, Arc<AtomicBool>)>);
+
+    impl kv::Client for InlineCop {
+        fn IsRequestTypeSupported(&self, tp: i64, _: i64) -> bool {
+            tp == kv::ReqTypeDAG
+        }
+        fn Send(
+            &self,
+            _: &kv::Context,
+            request: &kv::Request,
+            _: &dyn std::any::Any,
+            _: &kv::ClientSendOption,
+        ) -> Option<Box<dyn kv::Response>> {
+            assert_eq!(request.Tp, kv::ReqTypeDAG);
+            assert_eq!(request.ConnID, self.connection_id);
+            Some(Box::new(Fetch(Some((
+                self.killer.clone(),
+                self.timed_out,
+                self.sent.clone(),
+            )))))
+        }
+    }
+
+    impl kv::Response for Fetch {
+        fn Next(
+            &mut self,
+            ctx: &kv::Context,
+        ) -> Result<Option<Box<dyn kv::ResultSubset>>, kv::errors::SharedError> {
+            // Like the inline Cop worker, dispatch on the first fetch, after the kill check.
+            if let Some((killer, timed_out, sent)) = self.0.take()
+                && !sent.swap(true, Ordering::SeqCst)
+            {
+                if timed_out {
+                    killer.SendKillSignal(MaxExecTimeExceeded);
+                }
+                ctx.cancel();
+                assert!(ctx.is_cancelled());
+                return Err(kv::errors::New("context canceled"));
+            }
+            Ok(None)
+        }
+        fn Close(&mut self) -> Result<(), kv::errors::SharedError> {
+            Ok(())
+        }
+    }
+
+    for timed_out in [false, true] {
+        let storage =
+            Arc::try_unwrap(NewMockStorage(KVStore::NewMemoryWithWallClockTSO(), None).unwrap())
+                .ok()
+                .unwrap();
+        let client = storage.canonical_client.clone();
+        let domain = Arc::new(astersql_domain::Domain::new(
+            storage,
+            Arc::new(astersql_domain::KvInfoSchemaLoader::new()),
+            astersql_domain::DomainConfig {
+                schema_lease: Duration::ZERO,
+                stats_lease: Duration::ZERO,
+                ..Default::default()
+            },
+        ));
+        domain.init().unwrap();
+        let session = astersql_session::runtime::BootstrapCanonicalDomain(domain.clone()).unwrap();
+        session
+            .execute("create table test.cop_rpc_timeout (v int)")
+            .unwrap();
+        session
+            .execute("insert into test.cop_rpc_timeout values (1)")
+            .unwrap();
+        let (conn, _peer, packets) =
+            crate::conn_stmt_test::sql_response_connection_in_domain(domain.clone(), 0);
+        let sent = Arc::new(AtomicBool::new(false));
+        client.SetClient(Arc::new(InlineCop {
+            connection_id: conn.connection_id(),
+            killer: conn.openSession().unwrap().sql_killer_for_test().unwrap(),
+            timed_out,
+            sent: sent.clone(),
+        }));
+        // The Rust canonical TableReader selects the lazy Cop path for prepared scans.
+        packets.lock().unwrap().packets.clear();
+        conn.dispatch(b"\x16select /*+ MAX_EXECUTION_TIME(100000) */ v from test.cop_rpc_timeout")
+            .unwrap();
+        let mut execute = vec![Command::StmtExecute as u8];
+        execute.extend_from_slice(&packets.lock().unwrap().packets[0][1..5]);
+        execute.extend_from_slice(&[0, 1, 0, 0, 0]);
+        let err = conn.dispatch(&execute).unwrap_err();
+        assert!(
+            sent.load(Ordering::SeqCst),
+            "Cop request did not reach fetch"
+        );
+        if timed_out {
+            assert_eq!(mysql_error_code_and_state(&err).0, 3024, "{err}");
+        } else {
+            assert!(err.to_string().contains("context canceled"), "{err}");
+        }
+        conn.dispatch(&execute).unwrap();
+        conn.Close().unwrap();
+        domain.close();
+    }
+}

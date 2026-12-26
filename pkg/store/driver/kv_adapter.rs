@@ -1697,7 +1697,7 @@ impl kv::Response for CopResponse {
                         Box::new(CopResultSubset::from(response)) as Box<dyn kv::ResultSubset>
                     })
                 })
-                .map_err(adapter_error),
+                .map_err(copr::BatchError::into_kv_error),
             copr::CopResponseStream::Batch(_) => Err(adapter_error(
                 "batch coprocessor response reached the standard TiKV DAG adapter",
             )),
@@ -1818,6 +1818,7 @@ pub(crate) fn cop_request(req: &kv::Request) -> Result<copr::CopRequest, kv::err
             size_bytes: req.Paging.PagingSizeBytes,
         },
         limit_size: req.LimitSize,
+        caller_deadline: None,
         maximum_execution_time: Duration::from_millis(req.MaxExecutionTime),
         tikv_client_read_timeout: Duration::from_millis(req.TiKVClientReadTimeout),
         store_busy_threshold: req.StoreBusyThreshold,
@@ -1888,7 +1889,11 @@ impl kv::Client for TikvStore {
                 pending_error: None,
                 closed: false,
             }) as Box<dyn kv::Response>,
-            Err(error) => Box::new(CopResponse::error(error)),
+            Err(error) => Box::new(CopResponse {
+                stream: None,
+                pending_error: Some(error.into_kv_error()),
+                closed: false,
+            }),
         })
     }
 

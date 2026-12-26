@@ -420,8 +420,19 @@ pub(super) fn sql_response_connection_with_capability(
     std::net::TcpStream,
     Arc<Mutex<ResponseWriteFault>>,
 ) {
-    use std::io::{Read, Write};
     let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    sql_response_connection_in_domain(domain, additional_capability)
+}
+
+pub(super) fn sql_response_connection_in_domain(
+    domain: Arc<astersql_domain::Domain>,
+    additional_capability: u32,
+) -> (
+    Arc<crate::conn::ClientConn>,
+    std::net::TcpStream,
+    Arc<Mutex<ResponseWriteFault>>,
+) {
+    use std::io::{Read, Write};
     let driver = Arc::new(crate::runtime::ConcreteSessionDriver::new_for_test(
         domain.clone(),
         crate::runtime::BootstrapAuthMode::InsecureRootOnly,
