@@ -426,7 +426,7 @@ impl FieldType {
             deltaFlen += mysql::MaxDecimalScale as isize;
             self.decimal = mysql::MaxDecimalScale as isize;
         } else {
-            self.SetDecimal(old.decimal + deltaDecimal);
+            self.SetDecimalUnderLimit(old.decimal + deltaDecimal);
         }
         if old.flen < 0 {
             self.flen = mysql::MaxDecimalWidth as isize;

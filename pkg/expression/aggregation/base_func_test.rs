@@ -27,6 +27,45 @@ fn TestTypeInfer4AvgSum() {
     shared::avg_final_mode_combines_partial_count_and_sum();
 }
 
+#[test]
+fn TestTypeInfer4AvgScale() {
+    for (name, scale, increment, want_flen, want_scale) in [
+        ("normal", 2, 4, 44, 6),
+        ("at_limit", 26, 4, 44, 30),
+        ("above_limit", 27, 4, 44, 30),
+        ("max_input_scale", 30, 4, 44, 30),
+        ("zero_increment", 30, 0, 40, 30),
+        ("max_increment", 30, 30, 65, 30),
+    ] {
+        let eval =
+            exprstatic::NewEvalContext(vec![exprstatic::WithDivPrecisionIncrement(increment)]);
+        let ctx =
+            exprstatic::NewExprContext(vec![exprstatic::WithEvalCtx(std::sync::Arc::new(eval))]);
+        let mut tp = types::NewFieldType(mysql::TypeNewDecimal);
+        tp.SetFlen(40);
+        tp.SetDecimal(scale);
+        let col = Box::new(expression::Column::new(*tp, 1, 1, 0));
+
+        let mut avg = newBaseFuncDesc(&ctx, ast::AggFuncAvg, vec![col.clone()]).expect(name);
+        let avg_type = avg.RetTp.as_ref().expect(name).Clone();
+        assert_eq!(avg_type.GetType(), mysql::TypeNewDecimal, "{name}");
+        assert_eq!(avg_type.GetFlen(), want_flen, "{name}");
+        assert_eq!(avg_type.GetDecimal(), want_scale, "{name}");
+
+        let sum = newBaseFuncDesc(&ctx, ast::AggFuncSum, vec![col]).expect(name);
+        let sum_type = sum.RetTp.expect(name);
+        assert_eq!(sum_type.GetFlen(), 62, "{name}");
+        assert_eq!(sum_type.GetDecimal(), scale, "{name}");
+
+        avg.Name = ast::AggFuncSum.to_owned();
+        avg.TypeInfer4AvgSum(ctx.GetEvalCtx(), &avg_type)
+            .expect(name);
+        let partial = avg.RetTp.expect(name);
+        assert_eq!(partial.GetFlen(), 62, "{name}");
+        assert_eq!(partial.GetDecimal(), scale, "{name}");
+    }
+}
+
 /// APPROX_PERCENTILE 应隐藏百分位常量求值的底层转换错误，与 Go 的公开错误契约一致。
 #[test]
 fn approx_percentile_reports_invalid_percentage_argument() {

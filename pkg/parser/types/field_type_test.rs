@@ -168,6 +168,32 @@ fn test_field_type() {
     set_strict_integer_display_width(previous_strict_width);
 }
 
+#[test]
+fn TestUpdateFlenAndDecimalUnderLimit() {
+    for (flen, decimal, delta_decimal, delta_flen, want_flen, want_decimal) in [
+        (15, 2, 4, 4, 19, 6),
+        (40, 26, 4, 4, 44, 30),
+        (40, 27, 4, 4, 44, 30),
+        (40, 30, 4, 4, 44, 30),
+        (40, 30, 30, 30, 65, 30),
+        (40, 30, 0, 22, 62, 30),
+        (UnspecifiedLength, 30, 4, 4, 65, 30),
+        (10, UnspecifiedLength, 4, 4, 44, 30),
+        (UnspecifiedLength, UnspecifiedLength, 4, 4, 65, 30),
+    ] {
+        let mut old = NewFieldType(crate::mysql::TypeNewDecimal);
+        old.SetFlen(flen);
+        old.SetDecimal(decimal);
+        let mut ft = NewFieldType(crate::mysql::TypeNewDecimal);
+        ft.UpdateFlenAndDecimalUnderLimit(&old, delta_decimal, delta_flen);
+        assert_eq!(
+            (ft.GetFlen(), ft.GetDecimal()),
+            (want_flen, want_decimal),
+            "{flen}_{decimal}_{delta_decimal}_{delta_flen}"
+        );
+    }
+}
+
 /// TestHasCharset 按类型与字符集矩阵验证 HasCharset 判定。
 #[test]
 #[serial]
