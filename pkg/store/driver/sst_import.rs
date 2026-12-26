@@ -718,3 +718,62 @@ pub fn write_and_ingest_nextgen(
         }
     })
 }
+
+/// Reuse the TLS-aware PD leader connection, without holding a store or snapshot lock.
+pub(crate) struct RecoverPd {
+    pub endpoints: Vec<String>,
+    pub tls: Option<crate::TlsConfig>,
+}
+impl astersql_kv::RecoverGCClient for RecoverPd {
+    fn update(
+        &self,
+        keyspace_id: u32,
+        id: &str,
+        lease: Option<(u64, Duration)>,
+        stopped: &astersql_kv::Context,
+    ) -> std::result::Result<(), String> {
+        let rpc = async {
+            let mut conn = Connection::connect(&self.endpoints, self.tls.clone()).await?;
+            let header = conn.header();
+            let keyspace_scope = Some(pdpb::KeyspaceScope { keyspace_id });
+            let barrier_id = id.to_owned();
+            let response = match lease {
+                Some((barrier_ts, ttl)) => {
+                    conn.pd
+                        .set_gc_barrier(pdpb::SetGcBarrierRequest {
+                            header,
+                            keyspace_scope,
+                            barrier_id,
+                            barrier_ts,
+                            ttl_seconds: ttl.as_secs() as i64,
+                        })
+                        .await?
+                        .into_inner()
+                        .header
+                }
+                None => {
+                    conn.pd
+                        .delete_gc_barrier(pdpb::DeleteGcBarrierRequest {
+                            header,
+                            keyspace_scope,
+                            barrier_id,
+                        })
+                        .await?
+                        .into_inner()
+                        .header
+                }
+            };
+            check_header(response.as_ref())
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?
+            .block_on(async {
+                tokio::select! {
+                    _ = stopped.cancelled() => Ok(()),
+                    result = rpc => result.map_err(|e|e.to_string()),
+                }
+            })
+    }
+}

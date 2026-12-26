@@ -267,6 +267,8 @@ mod rollingback_internal_test;
 #[cfg(test)]
 mod rollingback_test;
 #[cfg(test)]
+mod schema_internal_test;
+#[cfg(test)]
 mod schema_test;
 #[cfg(test)]
 mod sequence_test;

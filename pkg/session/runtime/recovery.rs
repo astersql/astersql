@@ -16,6 +16,20 @@
 //! RECOVER/FLASHBACK TABLE and FLASHBACK DATABASE execution.
 
 use super::*;
+use astersql_ddl::table::RecoverGCBarrier;
+
+fn remove_recover_ranges(
+    writer: &ConcreteSession,
+    drop_id: i64,
+    must_rollback: &mut bool,
+) -> SessionResult<()> {
+    astersql_ddl::delete_range::remove_from_gc_delete_range_with_session(
+        drop_id,
+        must_rollback,
+        |query| mview_refresh::sql(writer, query).map_err(|e| e.to_string()),
+    )
+    .map_err(SessionError::new)
+}
 
 impl ConcreteSession {
     fn runtime_recovery_foreign_key_tables(
@@ -158,11 +172,56 @@ impl ConcreteSession {
         Ok(())
     }
 
+    fn with_recover_gc<T>(
+        &self,
+        id: i64,
+        ts: u64,
+        work: impl FnOnce(&RecoverGCBarrier) -> SessionResult<T>,
+    ) -> SessionResult<T> {
+        let cancel = || {
+            if let Some(job) = RUNTIME_DDL_JOBS
+                .lock()
+                .expect("runtime DDL jobs lock poisoned")
+                .active
+                .get_mut(&id)
+            {
+                job.cancelled = true;
+            }
+        };
+        let pd = self
+            .domain
+            .storage()
+            .with_storage(|store| store.DDLRecoverGCClient())
+            .map_err(|e| {
+                cancel();
+                session_error("resolve recovery PD client", e)
+            })?;
+        astersql_ddl::job_worker::run_recover_job(
+            RecoverGCBarrier::new(pd, id),
+            ts,
+            cancel,
+            SessionError::new,
+            |barrier| {
+                let safe_point = self.runtime_gc_safe_point()?;
+                if safe_point > ts {
+                    cancel();
+                    return Err(SessionError::new(format!(
+                        "snapshot is older than GC safe point {safe_point}"
+                    )));
+                }
+                barrier.check().map_err(SessionError::new)?;
+                work(barrier)
+            },
+        )
+    }
+
     fn restore_runtime_table(
         &self,
         database: &str,
         table: astersql_meta_model::TableInfo,
         new_name: Option<&str>,
+        drop_id: i64,
+        barrier: &RecoverGCBarrier,
     ) -> SessionResult<astersql_meta_model::TableInfo> {
         // Recheck immediately before metadata persistence. This is the owner-side
         // guard for foreign-key DDLs that race the frontend admission check.
@@ -179,9 +238,54 @@ impl ConcreteSession {
                 table.Name.O
             )));
         }
+        use super::mview_refresh::sql;
+        let writer = ConcreteSession::new(self.domain.clone());
+        writer.state.borrow_mut().in_restricted_sql = true;
+        let lock = self.domain.lock_transactional_ddl();
+        sql(&writer, "BEGIN OPTIMISTIC")?;
+        let mut must_rollback = false;
+        let attempt = (|| {
+            barrier.check().map_err(SessionError::new)?;
+            remove_recover_ranges(&writer, drop_id, &mut must_rollback)?;
+            let change = {
+                let mut state = writer.state.borrow_mut();
+                let txn = state
+                    .transaction
+                    .as_mut()
+                    .ok_or_else(|| SessionError::new("missing RECOVER TABLE transaction"))?;
+                astersql_domain::DdlMetadataService::recover_table_in_transaction(
+                    txn.as_mut(),
+                    database,
+                    table,
+                )
+                .map_err(|e| session_error("persist recovered table metadata", e))?
+            };
+            barrier.check().map_err(SessionError::new)?;
+            writer.commit_ddl_transaction()?;
+            Ok(change)
+        })();
+        drop(lock);
+        let change = match attempt {
+            Ok(change) => change,
+            Err(e) => {
+                sql(&writer, "ROLLBACK")?;
+                if must_rollback {
+                    astersql_testkit_testfailpoint::inject_value(
+                        "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+                        database,
+                    );
+                }
+                return Err(e);
+            }
+        };
         self.domain
-            .ddl_create_table(database, table, false)
-            .map_err(|error| session_error("persist recovered table metadata", error))
+            .publish_recovered_database(change)
+            .map_err(|e| session_error("publish RECOVER TABLE", e))?
+            .new_tables
+            .into_iter()
+            .next()
+            .map(|(_, t)| t)
+            .ok_or_else(|| SessionError::new("RECOVER TABLE produced no metadata"))
     }
 
     fn execute_runtime_table_recovery(
@@ -228,7 +332,9 @@ impl ConcreteSession {
             update_runtime_ddl_detail(recovery_id, "retrying recover table commit");
         }
         let result = self
-            .restore_runtime_table(&database, table, new_name)
+            .with_recover_gc(recovery_id, job.real_start_ts, |barrier| {
+                self.restore_runtime_table(&database, table, new_name, job.id, barrier)
+            })
             .and_then(|restored| {
                 attach_runtime_ddl_table_info(recovery_id, restored);
                 self.update_self_version_with_retry()
@@ -348,7 +454,7 @@ impl ConcreteSession {
             begin_runtime_ddl_job(&self.domain, &destination, "", "flashback database");
         let guard = RuntimeDdlJobGuard::new(recovery_id);
         let result = (|| {
-            let change = self.restore_database_snapshot(&job, &destination)?;
+            let change = self.restore_database_snapshot(&job, &destination, recovery_id)?;
             if let Some((_, table)) = change.new_tables.first() {
                 attach_runtime_ddl_table_info(recovery_id, table.clone());
             }
@@ -402,12 +508,8 @@ impl ConcreteSession {
         &self,
         job: &RuntimeDdlJob,
         destination: &str,
+        recovery_id: i64,
     ) -> SessionResult<astersql_domain::DdlMetadataChange> {
-        use super::mview_refresh::{rows, sql};
-        use astersql_ddl::mview_recover::{
-            recover_schema_materialized_view_infos, rewrite_recovered_view_schema,
-        };
-        use astersql_testkit_testfailpoint as fp;
         let drop_info = job.drop_schema.ok_or_else(|| {
             SessionError::new("flashback database: dropped database has no final schema version")
         })?;
@@ -450,21 +552,49 @@ impl ConcreteSession {
                 ),
             ))
         })?;
+        self.with_recover_gc(recovery_id, ts, |barrier| {
+            self.restore_protected_database(
+                job,
+                destination,
+                drop_info.schema_id,
+                ts,
+                reader,
+                barrier,
+            )
+        })
+    }
+
+    fn restore_protected_database(
+        &self,
+        job: &RuntimeDdlJob,
+        destination: &str,
+        schema_id: i64,
+        ts: u64,
+        reader: astersql_meta::SnapshotReader,
+        barrier: &RecoverGCBarrier,
+    ) -> SessionResult<astersql_domain::DdlMetadataChange> {
+        use super::mview_refresh::{rows, sql};
+        use astersql_ddl::mview_recover::{
+            recover_schema_materialized_view_infos, rewrite_recovered_view_schema,
+        };
+        use astersql_testkit_testfailpoint as fp;
         let mut db = reader
-            .get_database(drop_info.schema_id)
+            .get_database(schema_id)
             .map_err(|e| session_error("read dropped schema", e))?
             .filter(|db| db.Name.L == job.database)
             .ok_or_else(|| {
                 SessionError::new("flashback database: schema metadata missing before drop commit")
             })?;
+        barrier.check().map_err(SessionError::new)?;
         db.Name = ast::NewCIStr(destination);
         db.State = astersql_meta_model::StatePublic;
         let ids = job.old_tables.iter().map(|(_, t)| t.ID).collect::<Vec<_>>();
         let mut tables = Vec::with_capacity(ids.len());
         for table in reader
-            .get_tables(&astersql_kv::Context::default(), db.ID, &ids)
+            .get_tables(barrier.context(), db.ID, &ids)
             .map_err(|e| session_error("read recovered tables", e))?
         {
+            barrier.check().map_err(SessionError::new)?;
             let mut table =
                 table.ok_or_else(|| SessionError::new("recoverable table metadata is missing"))?;
             if !table.ForeignKeys.is_empty() {
@@ -477,6 +607,7 @@ impl ConcreteSession {
             }
             tables.push(table);
         }
+        barrier.check().map_err(SessionError::new)?;
         let history = ConcreteSession::new(self.domain.clone());
         history.state.borrow_mut().in_restricted_sql = true;
         if tables
@@ -492,7 +623,16 @@ impl ConcreteSession {
             let lock = self.domain.lock_transactional_ddl();
             sql(&writer, "BEGIN OPTIMISTIC")?;
             let mut injected = false;
+            let mut must_rollback = false;
             let attempt = (|| {
+                barrier.check().map_err(SessionError::new)?;
+                // Runtime history stores one drop ID for the entire database.
+                astersql_ddl::schema::remove_recover_schema_gc_delete_range(job.id, &[], |id| {
+                    remove_recover_ranges(&writer, id, &mut must_rollback)
+                        .map_err(|e| e.to_string())
+                })
+                .map_err(SessionError::new)?;
+                barrier.check().map_err(SessionError::new)?;
                 let change = {
                     let mut state = writer.state.borrow_mut();
                     let txn = state.transaction.as_mut().ok_or_else(|| {
@@ -510,6 +650,7 @@ impl ConcreteSession {
                     ts,
                     |query| rows(&history, query).map_err(|e| e.to_string()),
                     |insert| {
+                        barrier.check()?;
                         sql(&writer, insert).map_err(|e| e.to_string())?;
                         if let Some(error) = fp::eval_string(
                             "github.com/pingcap/tidb/pkg/ddl/mockRecoverSchemaMaterializedViewInfoError",
@@ -526,6 +667,7 @@ impl ConcreteSession {
                     injected = true;
                     return Err(SessionError::new(error));
                 }
+                barrier.check().map_err(SessionError::new)?;
                 writer.commit_ddl_transaction()?;
                 Ok(change)
             })();
@@ -539,10 +681,13 @@ impl ConcreteSession {
                 }
                 Err(error) => {
                     sql(&writer, "ROLLBACK")?;
-                    fp::inject_value(
-                        "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
-                        destination,
-                    );
+                    if must_rollback || injected {
+                        fp::inject_value(
+                            "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+                            destination,
+                        );
+                    }
+                    barrier.check().map_err(SessionError::new)?;
                     if !injected || retried {
                         return Err(error);
                     }

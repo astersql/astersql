@@ -355,3 +355,21 @@ pub(crate) fn modify_schema_read_only(
     }
     Ok(version)
 }
+
+/// Old job payloads only recorded drop IDs on individual tables.
+pub fn remove_recover_schema_gc_delete_range(
+    schema_drop_id: i64,
+    table_drop_ids: &[i64],
+    mut remove: impl FnMut(i64) -> Result<(), String>,
+) -> Result<(), String> {
+    if schema_drop_id != 0 {
+        return remove(schema_drop_id);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for &id in table_drop_ids {
+        if id != 0 && seen.insert(id) {
+            remove(id)?;
+        }
+    }
+    Ok(())
+}

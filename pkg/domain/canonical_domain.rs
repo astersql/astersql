@@ -554,6 +554,17 @@ impl DdlMetadataService {
         )
     }
 
+    /// Stage RECOVER TABLE in the transaction that removed the drop job's GC ranges.
+    pub fn recover_table_in_transaction(
+        transaction: &mut dyn kv::Transaction,
+        database: &str,
+        table: TableInfo,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        Self::mutate_transaction(transaction, move |catalog, _| {
+            Self::create_table_change(catalog, database, table, false, None)
+        })
+    }
+
     /// Stage the whole recovered schema alongside the maintenance inserts.
     pub fn recover_database_in_transaction(
         transaction: &mut dyn kv::Transaction,

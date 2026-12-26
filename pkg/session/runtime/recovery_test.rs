@@ -106,3 +106,70 @@ fn flashback_cluster_reads_current_and_historical_maintenance() {
     );
     query(&session, "insert into flashback_guard values (3)");
 }
+
+#[test]
+fn recover_table_deletes_only_its_drop_ranges_in_metadata_transaction() {
+    let (f, session) = fixture();
+    EnableMockDDLForTest(&f.domain).unwrap();
+    query(
+        &session,
+        "insert into mysql.tidb(variable_name,variable_value,comment) values ('tikv_gc_safe_point','20060102-15:04:05 +0000 UTC','') on duplicate key update variable_value=values(variable_value)",
+    );
+    query(&session, "create table recover_gc(a int)");
+    query(&session, "drop table recover_gc");
+    let id = RUNTIME_DDL_JOBS
+        .lock()
+        .unwrap()
+        .history
+        .iter()
+        .rev()
+        .find(|j| {
+            j.domain_id == Arc::as_ptr(&f.domain) as usize
+                && j.kind == "drop table"
+                && j.table == "recover_gc"
+        })
+        .unwrap()
+        .id;
+    query(
+        &session,
+        &format!(
+            "insert ignore into mysql.gc_delete_range values ({id},1,'00','01',1),({id},2,'01','02',1),(987654321,1,'02','03',1)"
+        ),
+    );
+    let rows = || {
+        query(
+            &session,
+            &format!("select job_id from mysql.gc_delete_range where job_id={id}"),
+        )
+    };
+    let writer = ConcreteSession::new(f.domain.clone());
+    writer.state.borrow_mut().in_restricted_sql = true;
+    query(&writer, "begin optimistic");
+    let mut rollback = false;
+    astersql_ddl::delete_range::remove_from_gc_delete_range_with_session(
+        id,
+        &mut rollback,
+        |sql| super::mview_refresh::sql(&writer, sql).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert!(rollback);
+    assert!(
+        query(
+            &writer,
+            &format!("select job_id from mysql.gc_delete_range where job_id={id}")
+        )
+        .is_empty()
+    );
+    query(&writer, "rollback");
+    assert!(rows().len() >= 2);
+    query(&session, &format!("recover table by job {id}"));
+    assert!(rows().is_empty());
+    assert_eq!(
+        query(
+            &session,
+            "select job_id from mysql.gc_delete_range where job_id=987654321"
+        ),
+        vec![vec!["987654321"]]
+    );
+    assert!(f.domain.table_by_name("test", "recover_gc").is_ok());
+}

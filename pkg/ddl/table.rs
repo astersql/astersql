@@ -767,3 +767,129 @@ pub fn table_physical_ids(table: &TableInfo) -> Vec<i64> {
         table.partition_ids.clone()
     }
 }
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+const RECOVER_GC_TTL: Duration = Duration::from_secs(3600);
+
+#[derive(Clone)]
+struct RecoverLease {
+    client: Arc<dyn astersql_kv::RecoverGCClient>,
+    keyspace: u32,
+    id: String,
+}
+impl RecoverLease {
+    fn update(&self, ts: Option<u64>, stop: &astersql_kv::Context) -> Result<(), String> {
+        match self.client.update(
+            self.keyspace,
+            &self.id,
+            ts.map(|ts| (ts, RECOVER_GC_TTL)),
+            stop,
+        ) {
+            Err(e) if !astersql_config_kerneltype::IsNextGen() && e.contains("Unimplemented") => {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
+
+/// The renewer owns its PD handle so a blocked metadata read cannot starve it.
+pub struct RecoverGCBarrier {
+    lease: Option<RecoverLease>,
+    stop: astersql_kv::Context,
+    context: astersql_kv::Context,
+    pub(crate) interval: Duration,
+    failure: Arc<OnceLock<String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl RecoverGCBarrier {
+    pub fn new(pd: Option<(u32, Arc<dyn astersql_kv::RecoverGCClient>)>, job_id: i64) -> Self {
+        Self {
+            lease: pd.map(|(keyspace, client)| RecoverLease {
+                client,
+                keyspace,
+                id: format!("ddl-recover-{keyspace}-{job_id}"),
+            }),
+            stop: Default::default(),
+            context: Default::default(),
+            interval: RECOVER_GC_TTL / 2,
+            failure: Default::default(),
+            worker: None,
+        }
+    }
+    pub fn protect(&mut self, ts: u64) -> Result<(), String> {
+        self.set(ts)?;
+        self.start_renewing(ts, self.interval)
+    }
+    pub(crate) fn set(&self, ts: u64) -> Result<(), String> {
+        if let Some(lease) = &self.lease {
+            lease.update(Some(ts), &self.stop)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn start_renewing(&mut self, ts: u64, interval: Duration) -> Result<(), String> {
+        let Some(lease) = self.lease.clone() else {
+            return Ok(());
+        };
+        if self.worker.is_some() {
+            return Err("recover barrier renewer already running".into());
+        }
+        let stop = self.stop.clone();
+        let context = self.context.clone();
+        let failure = self.failure.clone();
+        let interval = if interval.is_zero() {
+            RECOVER_GC_TTL / 2
+        } else {
+            interval
+        };
+        self.worker = Some(
+            std::thread::Builder::new()
+                .name("ddl-recover-gc".into())
+                .spawn(move || {
+                    while !stop.is_cancelled() {
+                        std::thread::park_timeout(interval);
+                        if stop.is_cancelled() {
+                            break;
+                        }
+                        if let Err(e) = lease.update(Some(ts), &stop) {
+                            if !stop.is_cancelled() {
+                                let _ = failure.set(e);
+                                context.cancel();
+                            }
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?,
+        );
+        Ok(())
+    }
+    pub fn context(&self) -> &astersql_kv::Context {
+        &self.context
+    }
+    pub fn check(&self) -> Result<(), String> {
+        match self.failure.get() {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.stop.cancel();
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            if worker.join().is_err() {
+                let _ = self.failure.set("recover GC renewer panicked".into());
+            }
+        }
+        if let Some(lease) = self.lease.take() {
+            lease.update(None, &astersql_kv::Context::default())?;
+        }
+        Ok(())
+    }
+}
+impl Drop for RecoverGCBarrier {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}

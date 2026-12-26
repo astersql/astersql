@@ -1800,3 +1800,24 @@ pub fn check_partition_metadata_update() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Reset a private copy because the same PD rules and IDs feed partition patches.
+pub fn build_table_label_rule(
+    codec: astersql_ddl_label::tikv::Codec,
+    schema: &str,
+    table: &str,
+    ids: &[i64],
+    rules: &std::collections::HashMap<String, astersql_ddl_label::Rule>,
+) -> Option<Box<astersql_ddl_label::Rule>> {
+    let id =
+        astersql_ddl_label::NewRuleID(codec.clone(), schema.into(), table.into(), String::new());
+    let mut rule = rules.get(&id)?.Clone();
+    rule.Reset(
+        codec,
+        schema.into(),
+        table.into(),
+        String::new(),
+        ids.to_vec(),
+    );
+    Some(rule)
+}

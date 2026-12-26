@@ -339,10 +339,9 @@ impl DeleteRangeManager {
         }
         self.pending = retained;
     }
-    /// 从 GC 删除范围记录中移除指定作业的所有已完成任务
-    /// （对应作业被彻底回收后清理其残留记录）。
+    /// Recover only removes pending ranges. Completed tasks are GC history.
     pub fn remove_from_gc_delete_range(&mut self, job_id: i64) {
-        self.completed.retain(|task| task.job_id != job_id);
+        self.pending.retain(|task| task.job_id != job_id);
     }
 }
 
@@ -688,4 +687,20 @@ fn normalized_legacy_gc_job(
     }
     copy.raw_args = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
     Ok(copy)
+}
+
+/// Execute on the metadata writer. Mark before SQL since even a failed statement
+/// can leave changes in the transaction that must not be committed on retry.
+pub fn remove_from_gc_delete_range_with_session(
+    job_id: i64,
+    must_rollback: &mut bool,
+    execute: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if job_id == 0 {
+        return Ok(());
+    }
+    *must_rollback = true;
+    execute(&format!(
+        "DELETE FROM mysql.gc_delete_range WHERE job_id = {job_id}"
+    ))
 }

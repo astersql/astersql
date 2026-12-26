@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+astersql-ddl-label = { path = "label" }
 astersql-testkit-testfailpoint = { path = "../testkit/testfailpoint" }
 astersql-store-driver-error = { path = "../store/driver/error" }
 astersql-util-regionsplit = { path = "../util/regionsplit" }
@@ -87,7 +88,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-ddl-copr" = { package = "astersql-ddl-copr", path = "copr" }
 "astersql-ddl-ingest" = { package = "astersql-ddl-ingest", path = "ingest" }
 "astersql-ddl-jobsubmit" = { package = "astersql-ddl-jobsubmit", path = "jobsubmit" }
-"astersql-ddl-label" = { package = "astersql-ddl-label", path = "label" }
 "astersql-ddl-logutil" = { package = "astersql-ddl-logutil", path = "logutil" }
 "astersql-ddl-placement" = { package = "astersql-ddl-placement", path = "placement" }
 "astersql-ddl-resourcegroup" = { package = "astersql-ddl-resourcegroup", path = "resourcegroup" }

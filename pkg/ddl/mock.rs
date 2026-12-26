@@ -47,6 +47,11 @@ pub trait DeleteRangeManager: Send {
     fn add_delete_range_job(&mut self, job_id: i64) -> Result<(), String>;
     /// 从 GC delete-range 队列中移除指定 job。
     fn remove_from_gc_delete_range(&mut self, job_id: i64) -> Result<(), String>;
+    fn remove_from_gc_delete_range_with_session(
+        &mut self,
+        session: &mut dyn crate::job_worker::JobExecutionContext,
+        job_id: i64,
+    ) -> Result<(), String>;
     /// 启动后台处理（Mock 为空操作）。
     fn start(&mut self);
     /// 清空内部状态。
@@ -63,6 +68,14 @@ impl DeleteRangeManager for MockDeleteRange {
     }
 
     fn remove_from_gc_delete_range(&mut self, _job_id: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn remove_from_gc_delete_range_with_session(
+        &mut self,
+        _: &mut dyn crate::job_worker::JobExecutionContext,
+        _: i64,
+    ) -> Result<(), String> {
         Ok(())
     }
 

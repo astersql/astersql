@@ -2453,6 +2453,19 @@ impl kv::Storage for TikvStore {
         TikvStore::GetClusterID(self)
     }
 
+    fn DDLRecoverGCClient(
+        &self,
+    ) -> Result<Option<(u32, std::sync::Arc<dyn kv::RecoverGCClient>)>, kv::errors::SharedError>
+    {
+        Ok(Some((
+            self.DDLKeyspaceID()?,
+            std::sync::Arc::new(crate::sst_import::RecoverPd {
+                endpoints: self.GetPDAddrs().map_err(adapter_error)?,
+                tls: self.TLSConfig(),
+            }),
+        )))
+    }
+
     fn DDLPDEndpoints(&self) -> Result<Vec<String>, kv::errors::SharedError> {
         self.GetPDAddrs().map_err(adapter_error)
     }

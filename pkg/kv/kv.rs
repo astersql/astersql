@@ -770,7 +770,24 @@ pub struct SSTImportOptions {
     pub write_limiter: Option<Arc<dyn SSTWriteLimiter>>,
 }
 
+/// PD GC state operations bound to the serving store, independent of snapshot locks.
+pub trait RecoverGCClient: Send + Sync {
+    /// A lease sets or renews the barrier. None deletes it.
+    fn update(
+        &self,
+        keyspace: u32,
+        id: &str,
+        lease: Option<(u64, Duration)>,
+        stopped: &context::Context,
+    ) -> Result<(), String>;
+}
+
 pub trait Storage {
+    fn DDLRecoverGCClient(
+        &self,
+    ) -> Result<Option<(u32, Arc<dyn RecoverGCClient>)>, errors::SharedError> {
+        Ok(None)
+    }
     /// Read the first available TiKV coprocessor split configuration through PD
     /// store metadata. Non-PD stores return None; query failures remain errors so
     /// the range planner can apply its documented defaults.

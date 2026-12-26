@@ -978,3 +978,29 @@ impl JobWorker {
         Ok(executor.indexes)
     }
 }
+
+/// Both recover job types must join the renewer before deleting the barrier.
+/// A renewal failure is the cancellation cause even if preparation also failed.
+pub fn run_recover_job<T, E>(
+    mut barrier: crate::table::RecoverGCBarrier,
+    snapshot_ts: u64,
+    mut cancel: impl FnMut(),
+    error: impl Fn(String) -> E,
+    work: impl FnOnce(&crate::table::RecoverGCBarrier) -> Result<T, E>,
+) -> Result<T, E> {
+    let result = match barrier.protect(snapshot_ts) {
+        Ok(()) => work(&barrier),
+        Err(e) => {
+            cancel();
+            Err(error(e))
+        }
+    };
+    let cleanup = barrier.finish();
+    if let Err(e) = barrier.check() {
+        cancel();
+        return Err(error(e));
+    }
+    let value = result?;
+    cleanup.map_err(error)?;
+    Ok(value)
+}
