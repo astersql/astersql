@@ -21,7 +21,7 @@
 use crate::*;
 use base::PlanContext as BasePlanContext;
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Return Go's effective NDV for join costing: zero in pseudo statistics is
 /// an unknown placeholder and falls back to the input cardinality.
@@ -871,65 +871,37 @@ impl LogicalJoin {
         };
         let left_keys = left.Schema().PKOrUK.clone();
         let right_keys = right.Schema().PKOrUK.clone();
-        let (join_left, join_right) = self.GetJoinKeys();
         self.Schema_mut().PKOrUK.clear();
         match self.JoinType {
             JoinType::SemiJoin
             | JoinType::AntiSemiJoin
             | JoinType::LeftOuterSemiJoin
             | JoinType::AntiLeftOuterSemiJoin => self.Schema_mut().PKOrUK = left_keys,
-            JoinType::InnerJoin => {
-                // Keep Go's cartesian-product guard: without a column equality there is no
-                // one-to-one relationship from which either child's keys can be derived.
-                // 无列等值时无法建立一一关系，不能继承任一侧键（笛卡尔积守卫）。
+            JoinType::InnerJoin | JoinType::LeftOuterJoin | JoinType::RightOuterJoin => {
                 if self.EqualConditions.is_empty() {
                     return;
                 }
-                if right_keys.iter().any(|key| {
-                    key.iter().all(|column| {
-                        join_right
-                            .iter()
-                            .any(|join| join.UniqueID == column.UniqueID)
-                    })
-                }) {
-                    self.Schema_mut().PKOrUK.extend(left_keys.clone());
+                let mut join_left = HashSet::new();
+                let mut join_right = HashSet::new();
+                for (eq, l, r) in self.join_key_pairs(&self.EqualConditions) {
+                    if expression::JoinKeyCollationCompatible(eq, l) {
+                        join_left.insert(l.UniqueID);
+                    }
+                    if expression::JoinKeyCollationCompatible(eq, r) {
+                        join_right.insert(r.UniqueID);
+                    }
                 }
-                if left_keys.iter().any(|key| {
-                    key.iter().all(|column| {
-                        join_left
-                            .iter()
-                            .any(|join| join.UniqueID == column.UniqueID)
-                    })
-                }) {
+                let left_unique = left_keys
+                    .iter()
+                    .any(|key| key.iter().all(|col| join_left.contains(&col.UniqueID)));
+                let right_unique = right_keys
+                    .iter()
+                    .any(|key| key.iter().all(|col| join_right.contains(&col.UniqueID)));
+                if left_unique && self.JoinType != JoinType::LeftOuterJoin {
                     self.Schema_mut().PKOrUK.extend(right_keys);
                 }
-            }
-            JoinType::LeftOuterJoin => {
-                if self.EqualConditions.is_empty() {
-                    return;
-                }
-                if right_keys.iter().any(|key| {
-                    key.iter().all(|column| {
-                        join_right
-                            .iter()
-                            .any(|join| join.UniqueID == column.UniqueID)
-                    })
-                }) {
+                if right_unique && self.JoinType != JoinType::RightOuterJoin {
                     self.Schema_mut().PKOrUK.extend(left_keys);
-                }
-            }
-            JoinType::RightOuterJoin => {
-                if self.EqualConditions.is_empty() {
-                    return;
-                }
-                if left_keys.iter().any(|key| {
-                    key.iter().all(|column| {
-                        join_left
-                            .iter()
-                            .any(|join| join.UniqueID == column.UniqueID)
-                    })
-                }) {
-                    self.Schema_mut().PKOrUK.extend(right_keys);
                 }
             }
             JoinType::FullOuterJoin => {}
@@ -1082,35 +1054,33 @@ impl LogicalJoin {
     }
     /// 从 eq/nulleq 列对条件中抽取左右键。
     fn extract_keys_from(&self, conditions: &[Expression]) -> (Vec<Column>, Vec<Column>) {
-        let Some([left, right]) = self.Children().get(..2) else {
-            return (Vec::new(), Vec::new());
-        };
-        let mut left_keys = Vec::new();
-        let mut right_keys = Vec::new();
-        for condition in conditions {
-            let Some(function) = condition.as_scalar_function() else {
-                continue;
+        self.join_key_pairs(conditions)
+            .map(|(_, l, r)| (l.clone(), r.clone()))
+            .unzip()
+    }
+
+    fn join_key_pairs<'a>(
+        &'a self,
+        conditions: &'a [Expression],
+    ) -> impl Iterator<Item = (&'a expression::ScalarFunction, &'a Column, &'a Column)> {
+        conditions.iter().filter_map(move |condition| {
+            let [left, right] = self.Children().get(..2)? else {
+                return None;
             };
-            if !matches!(function.FuncName.L.as_str(), "eq" | "nulleq")
-                || function.GetArgs().len() != 2
-            {
-                continue;
+            let eq = condition.as_scalar_function()?;
+            if !matches!(eq.FuncName.L.as_str(), "eq" | "nulleq") {
+                return None;
             }
-            let Some(first) = function.GetArgs()[0].as_column() else {
-                continue;
-            };
-            let Some(second) = function.GetArgs()[1].as_column() else {
-                continue;
-            };
+            let (first, second) = expression::ExtractColumnsFromColOpCol(eq);
+            let (first, second) = (first?, second?);
             if left.Schema().Contains(first) && right.Schema().Contains(second) {
-                left_keys.push(first.clone());
-                right_keys.push(second.clone());
+                Some((eq, first, second))
             } else if left.Schema().Contains(second) && right.Schema().Contains(first) {
-                left_keys.push(second.clone());
-                right_keys.push(first.clone());
+                Some((eq, second, first))
+            } else {
+                None
             }
-        }
-        (left_keys, right_keys)
+        })
     }
 
     /// 从全部连接条件提取关联列。

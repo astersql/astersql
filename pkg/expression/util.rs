@@ -2113,6 +2113,18 @@ pub fn IsColOpCol(function: &ScalarFunction) -> (Option<&Column>, Option<&Column
     let right = function.GetArgs()[1].as_any().downcast_ref::<Column>();
     (left, right, left.is_some() && right.is_some())
 }
+/// 只有连接比较与字符串列的排序规则兼容时，列的唯一性才能用于连接。
+pub fn JoinKeyCollationCompatible(eq: &ScalarFunction, col: &Column) -> bool {
+    if !collate::NewCollationEnabled() {
+        return true;
+    }
+    let Some(tp) = col.RetType.as_ref() else {
+        return false;
+    };
+    tp.EvalType() != types::ETString
+        || collate::CompatibleCollate(&eq.CharsetAndCollation().1, tp.GetCollate())
+}
+
 /// 从“列 op 列”函数中抽出左右列引用。
 pub fn ExtractColumnsFromColOpCol(function: &ScalarFunction) -> (Option<&Column>, Option<&Column>) {
     if function.GetArgs().len() != 2 {

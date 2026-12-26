@@ -154,11 +154,7 @@ fn ch_join(
             join_type: JoinType::Inner,
             left: Box::new(left),
             right: Box::new(right),
-            equal_conditions: vec![JoinEdge {
-                left_column,
-                right_column,
-                null_equal: false,
-            }],
+            equal_conditions: vec![JoinEdge::new(left_column, right_column, false)],
             other_conditions: Vec::new(),
             preferred_method: None,
         },

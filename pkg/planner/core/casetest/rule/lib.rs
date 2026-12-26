@@ -135,11 +135,7 @@ mod support {
                 right: Box::new(right),
                 equal_conditions: edge
                     .map(|(left_column, right_column)| {
-                        vec![JoinEdge {
-                            left_column,
-                            right_column,
-                            null_equal: false,
-                        }]
+                        vec![JoinEdge::new(left_column, right_column, false)]
                     })
                     .unwrap_or_default(),
                 other_conditions: Vec::new(),

@@ -63,21 +63,9 @@ fn dp_reorder_builds_connected_join_tree_with_all_columns() {
     let mut solver = joinReorderDPSolver {
         base: baseSingleGroupJoinOrderSolver {
             eqEdges: vec![
-                JoinEdge {
-                    left_column: 10,
-                    right_column: 20,
-                    null_equal: false,
-                },
-                JoinEdge {
-                    left_column: 20,
-                    right_column: 30,
-                    null_equal: false,
-                },
-                JoinEdge {
-                    left_column: 30,
-                    right_column: 40,
-                    null_equal: false,
-                },
+                JoinEdge::new(10, 20, false),
+                JoinEdge::new(20, 30, false),
+                JoinEdge::new(30, 40, false),
             ],
             ..Default::default()
         },

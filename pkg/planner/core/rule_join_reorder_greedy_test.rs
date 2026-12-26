@@ -55,16 +55,8 @@ fn connected_component_starts_with_lowest_cumulative_cost() {
     let mut solver = joinReorderGreedySolver {
         base: baseSingleGroupJoinOrderSolver {
             eqEdges: vec![
-                JoinEdge {
-                    left_column: 1,
-                    right_column: 2,
-                    null_equal: false,
-                },
-                JoinEdge {
-                    left_column: 2,
-                    right_column: 3,
-                    null_equal: false,
-                },
+                JoinEdge::new(1, 2, false),
+                JoinEdge::new(2, 3, false),
             ],
             ..Default::default()
         },

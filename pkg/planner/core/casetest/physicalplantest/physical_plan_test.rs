@@ -265,3 +265,25 @@ fn overlong_point_get_obeys_chunk_reuse_memory_gate() {
     tk.MustQuery("select @@last_sql_use_alloc", Vec::new())
         .Check(Rows(&["0"]));
 }
+
+#[test]
+fn TestRuleAggElimination4Join() {
+    astersql_testkit::mockstore::RunTestUnderCascades(|tk, _, _| {
+        for sql in [
+            "use test",
+            "create table l (id int primary key, s varchar(10) collate utf8mb4_general_ci)",
+            "create table r (s varchar(10) collate utf8mb4_bin not null unique)",
+            "insert into l values (1, 'a')",
+            "insert into r values ('A'), ('a')",
+        ] {
+            tk.MustExec(sql, Vec::new());
+        }
+        for sql in [
+            "select l.id, count(*) from l join r on l.s collate utf8mb4_general_ci = r.s group by l.id",
+            "select l.id, count(*) from r join l on r.s = l.s collate utf8mb4_general_ci group by l.id",
+            "select l.id, count(*) from l left join r on l.s collate utf8mb4_general_ci = r.s group by l.id",
+        ] {
+            tk.MustQuery(sql, Vec::new()).Check(Rows(&["1 2"]));
+        }
+    });
+}

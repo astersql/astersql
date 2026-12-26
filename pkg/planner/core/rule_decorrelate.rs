@@ -267,11 +267,7 @@ fn collect_correlated_edges(plan: &JoinPlan, outer: &[usize]) -> Vec<JoinEdge> {
                 for predicate in predicates {
                     if predicate.name == "correlated_eq" {
                         if let (Some(inner), Some(outer)) = (predicate.column, outer.first()) {
-                            edges.push(JoinEdge {
-                                left_column: *outer,
-                                right_column: inner,
-                                null_equal: false,
-                            });
+                            edges.push(JoinEdge::new(*outer, inner, false));
                         }
                     }
                 }
@@ -280,11 +276,7 @@ fn collect_correlated_edges(plan: &JoinPlan, outer: &[usize]) -> Vec<JoinEdge> {
                 for predicate in conditions {
                     if predicate.name == "correlated_eq" {
                         if let (Some(inner), Some(outer)) = (predicate.column, outer.first()) {
-                            edges.push(JoinEdge {
-                                left_column: *outer,
-                                right_column: inner,
-                                null_equal: false,
-                            });
+                            edges.push(JoinEdge::new(*outer, inner, false));
                         }
                     }
                 }

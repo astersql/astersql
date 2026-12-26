@@ -27,11 +27,7 @@ fn join() -> JoinPlan {
             join_type: JoinType::Inner,
             left: Box::new(leaf(1, 10)),
             right: Box::new(leaf(2, 20)),
-            equal_conditions: vec![JoinEdge {
-                left_column: 10,
-                right_column: 20,
-                null_equal: false,
-            }],
+            equal_conditions: vec![JoinEdge::new(10, 20, false)],
             other_conditions: Vec::new(),
             preferred_method: None,
         },

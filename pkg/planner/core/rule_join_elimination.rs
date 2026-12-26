@@ -110,6 +110,9 @@ impl OuterJoinEliminator {
         let mut keys = HashSet::new();
         let mut nulls = HashSet::new();
         for edge in conditions {
+            if !edge.collation_compatible[innerChildIdx] {
+                continue;
+            }
             let column = if innerChildIdx == 0 {
                 edge.left_column
             } else {

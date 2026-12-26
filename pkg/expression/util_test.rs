@@ -404,3 +404,29 @@ fn port_3f2de015d9_skip_global_keeps_local_history() {
         ]
     );
 }
+
+#[test]
+fn test_join_key_collation_compatible_commit_d8f5736() {
+    let int = Column::new(*types::NewFieldType(mysql::TypeLonglong), 1, 1, 0);
+    let mut eq = NewFunctionBase(
+        &exprstatic::NewExprContext(vec![]),
+        ast::EQ,
+        *types::NewFieldType(mysql::TypeTiny),
+        vec![Box::new(int.clone()), Box::new(int.clone())],
+    )
+    .unwrap();
+    let eq = eq.as_any_mut().downcast_mut::<ScalarFunction>().unwrap();
+    eq.SetCharsetAndCollation(("utf8mb4".into(), "utf8mb4_general_ci".into()));
+    assert!(JoinKeyCollationCompatible(eq, &int));
+    for (name, compatible) in [
+        ("utf8mb4_general_ci", true),
+        ("utf8_general_ci", true),
+        ("utf8mb4_bin", false),
+        ("utf8mb4_unicode_ci", false),
+    ] {
+        let mut tp = types::NewFieldType(mysql::TypeVarchar);
+        tp.SetCollate(name.into());
+        let col = Column::new(*tp, 2, 2, 0);
+        assert_eq!(JoinKeyCollationCompatible(eq, &col), compatible, "{name}");
+    }
+}

@@ -176,11 +176,7 @@ impl CorrelateSolver {
     }
     /// 构造外层列与内层列之间的相关等值边（JoinEdge）。
     pub fn buildCorrelatedCond(&self, outerColumn: usize, innerColumn: usize) -> JoinEdge {
-        JoinEdge {
-            left_column: outerColumn,
-            right_column: innerColumn,
-            null_equal: false,
-        }
+        JoinEdge::new(outerColumn, innerColumn, false)
     }
     /// 规则注册名。
     pub fn Name(&self) -> &'static str {

@@ -50,11 +50,7 @@ fn semi_join_rewrite_matches_go_plan_shape_and_change_contract() {
         JoinType::Semi,
         leaf(1, vec![1]),
         leaf(2, vec![2, 3]),
-        vec![JoinEdge {
-            left_column: 1,
-            right_column: 2,
-            null_equal: false,
-        }],
+        vec![JoinEdge::new(1, 2, false)],
         Vec::new(),
     );
 

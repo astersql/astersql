@@ -36,11 +36,7 @@ fn preferred_semi_join(edge: JoinEdge) -> JoinPlan {
 
 #[test]
 fn preferred_semi_join_is_rebuilt_as_apply() {
-    let plan = preferred_semi_join(JoinEdge {
-        left_column: 2,
-        right_column: 1,
-        null_equal: false,
-    });
+    let plan = preferred_semi_join(JoinEdge::new(2, 1, false));
 
     let (optimized, changed) = CorrelateSolver.Optimize(plan).expect("correlate");
     assert!(changed);
@@ -68,17 +64,9 @@ fn preferred_semi_join_is_rebuilt_as_apply() {
 #[test]
 fn correlate_aborts_when_go_safety_gates_are_not_met() {
     let cases = [
-        preferred_semi_join(JoinEdge {
-            left_column: 1,
-            right_column: 2,
-            null_equal: true,
-        }),
+        preferred_semi_join(JoinEdge::new(1, 2, true)),
         {
-            let mut plan = preferred_semi_join(JoinEdge {
-                left_column: 1,
-                right_column: 2,
-                null_equal: false,
-            });
+            let mut plan = preferred_semi_join(JoinEdge::new(1, 2, false));
             if let JoinNode::Join {
                 other_conditions, ..
             } = &mut plan.node

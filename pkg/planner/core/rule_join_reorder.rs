@@ -19,7 +19,42 @@ pub struct JoinEdge {
     pub left_column: usize,
     pub right_column: usize,
     pub null_equal: bool,
+    pub(crate) collation_compatible: [bool; 2],
 }
+
+impl JoinEdge {
+    /// 只有列编号的等值边沿用无排序规则限制的语义。
+    pub fn new(left_column: usize, right_column: usize, null_equal: bool) -> Self {
+        Self {
+            left_column,
+            right_column,
+            null_equal,
+            collation_compatible: [true; 2],
+        }
+    }
+
+    /// 压缩为列编号前，分别保留两侧能否用该比较证明唯一性。
+    pub fn from_equality(eq: &expression_dependency::ScalarFunction) -> Option<Self> {
+        use expression_dependency::{ExtractColumnsFromColOpCol, JoinKeyCollationCompatible};
+        let null_equal = match eq.FuncName.L.as_str() {
+            "eq" => false,
+            "nulleq" => true,
+            _ => return None,
+        };
+        let (left, right) = ExtractColumnsFromColOpCol(eq);
+        let (left, right) = (left?, right?);
+        Some(Self {
+            left_column: left.UniqueID.try_into().ok()?,
+            right_column: right.UniqueID.try_into().ok()?,
+            null_equal,
+            collation_compatible: [
+                JoinKeyCollationCompatible(eq, left),
+                JoinKeyCollationCompatible(eq, right),
+            ],
+        })
+    }
+}
+
 /// 连接计划树节点种类（叶子、Join、投影、过滤、聚合、Apply、窗口、UnionAll）。
 #[derive(Clone, Debug)]
 pub enum JoinNode {
@@ -342,11 +377,7 @@ impl baseSingleGroupJoinOrderSolver {
     }
     /// 构造一条等值连接边。
     pub fn buildJoinEdge(&self, left: usize, right: usize, nullEqual: bool) -> JoinEdge {
-        JoinEdge {
-            left_column: left,
-            right_column: right,
-            null_equal: nullEqual,
-        }
+        JoinEdge::new(left, right, nullEqual)
     }
     /// 若表达式尚无列下标，则注入投影分配新列并返回（新计划, 列号）。
     pub fn injectExpr(&mut self, plan: JoinPlan, expression: Expression) -> (JoinPlan, usize) {
