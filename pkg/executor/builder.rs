@@ -31,6 +31,270 @@ use astersql_executor_internal_exec::adaptive_limit_controller::{
 };
 use astersql_util_memory::tracker::Tracker;
 
+use astersql_executor_join::index_lookup_join::IndexLookUpJoin;
+use astersql_planner_core_base::PhysicalPlan as AdaptivePlan;
+use astersql_planner_core_operator_physicalop as adaptive_op;
+
+/// Runtime reader properties not represented by the physical scan in Rust.
+#[derive(Default, Clone, Copy)]
+pub struct AdaptiveReaderProperties {
+    pub dummy: bool,
+    pub grouped_ranges: bool,
+    pub group_by_columns: bool,
+    pub by_items: bool,
+    pub partition_ranges: bool,
+    pub custom_range_builder: bool,
+}
+
+fn skip_adaptive_limit_projections(mut plan: &dyn AdaptivePlan) -> Option<&dyn AdaptivePlan> {
+    while plan.as_any().is::<adaptive_op::PhysicalProjection>() {
+        let children = plan.children();
+        let [child] = children.as_slice() else {
+            return None;
+        };
+        plan = *child;
+    }
+    Some(plan)
+}
+
+// Coprocessor filters run before admission. Only the scan at the leaf determines order.
+fn adaptive_scan(mut plan: &dyn AdaptivePlan) -> Option<&dyn AdaptivePlan> {
+    loop {
+        let children = plan.children();
+        match children.as_slice() {
+            [] => return Some(plan),
+            [child] => plan = *child,
+            _ => return None,
+        }
+    }
+}
+
+pub(crate) fn adaptive_limit_single_read_eligible(
+    plan: &dyn AdaptivePlan,
+    props: AdaptiveReaderProperties,
+) -> bool {
+    if props.dummy
+        || props.grouped_ranges
+        || props.group_by_columns
+        || props.by_items
+        || props.partition_ranges
+    {
+        return false;
+    }
+    if let Some(reader) = plan
+        .as_any()
+        .downcast_ref::<adaptive_op::PhysicalIndexReader>()
+    {
+        let Some(scan) = reader
+            .IndexPlan
+            .as_deref()
+            .and_then(adaptive_scan)
+            .and_then(|p| p.as_any().downcast_ref::<adaptive_op::PhysicalIndexScan>())
+        else {
+            return false;
+        };
+        return scan.KeepOrder
+            && !scan.IsPartition
+            && reader.PlanPartInfo.is_none()
+            && scan.Table.as_ref().is_some_and(|t| t.Partition.is_none());
+    }
+    let Some(reader) = plan
+        .as_any()
+        .downcast_ref::<adaptive_op::PhysicalTableReader>()
+    else {
+        return false;
+    };
+    let Some(scan) = reader
+        .TablePlan
+        .as_deref()
+        .and_then(adaptive_scan)
+        .and_then(|p| p.as_any().downcast_ref::<adaptive_op::PhysicalTableScan>())
+    else {
+        return false;
+    };
+    let Some(table) = &scan.Table else {
+        return false;
+    };
+    scan.KeepOrder
+        && !scan.IsPartition
+        && !scan.IsMPPOrBatchCop
+        && reader.StoreType == astersql_kv::StoreType::TiKV
+        && reader.ReadReqType == adaptive_op::ReadReqType::Cop
+        && !props.custom_range_builder
+        && reader.PlanPartInfo.is_none()
+        && table.Partition.is_none()
+        && (!table.PKIsHandle
+            || table
+                .GetPkColInfo()
+                .is_some_and(|pk| !astersql_parser_mysql::r#type::HasUnsignedFlag(pk.GetFlag())))
+}
+
+/// Borrow the actual reader's controller slot only for an eligible ordered lookup.
+pub struct AdaptiveLookup<'a> {
+    slot: &'a mut Option<Arc<AdaptiveLimitController>>,
+    config: AdaptiveLimitConfig,
+}
+
+pub fn adaptive_limit_index_lookup_candidate<'a, B: crate::distsql::DistSqlBackend>(
+    plan: &dyn AdaptivePlan,
+    reader: &'a mut crate::distsql::IndexLookUpExecutor<B>,
+    props: AdaptiveReaderProperties,
+    config: AdaptiveLimitConfig,
+) -> Option<AdaptiveLookup<'a>> {
+    let lookup = skip_adaptive_limit_projections(plan)?
+        .as_any()
+        .downcast_ref::<adaptive_op::PhysicalIndexLookUpReader>()?;
+    if reader.adaptive_limit_controller.is_some()
+        || reader.pushed_limit.is_some()
+        || lookup.PushedLimit.is_some()
+        || !reader.keep_order
+        || reader.context.dist_sql_concurrency <= 1
+        || reader.partition_mode
+        || props.partition_ranges
+        || !reader.grouped_ranges.is_empty()
+        || props.grouped_ranges
+        || lookup.IndexLookUpPushDown
+        || (props.by_items
+            && (props.group_by_columns
+                || !lookup
+                    .IndexPlan
+                    .as_deref()
+                    .and_then(adaptive_scan)
+                    .is_some_and(|p| p.as_any().is::<adaptive_op::PhysicalIndexScan>())))
+    {
+        return None;
+    }
+    Some(AdaptiveLookup {
+        slot: &mut reader.adaptive_limit_controller,
+        config,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct AdaptiveJoinSettings {
+    pub enabled: bool,
+    pub batch_size: usize,
+    pub concurrency: usize,
+    pub max_chunk_size: usize,
+    pub reader: AdaptiveReaderProperties,
+}
+
+/// Build LIMIT over the decoded-row IndexJoin. Projection nodes preserve cardinality,
+/// while a selection, pushed limit or other intervening operator stops admission.
+pub fn build_index_join_limit(
+    plan: &adaptive_op::PhysicalLimit,
+    mut join: IndexLookUpJoin,
+    settings: AdaptiveJoinSettings,
+    lookup: Option<AdaptiveLookup<'_>>,
+) -> crate::select::LimitExec<IndexLookUpJoin> {
+    let end = plan.Offset.wrapping_add(plan.Count);
+    let controller = (|| {
+        if !settings.enabled || !join.adaptive_limit_eligible {
+            return None;
+        }
+        let children = plan.children();
+        let [root] = children.as_slice() else {
+            return None;
+        };
+        let index_join = skip_adaptive_limit_projections(*root)?
+            .as_any()
+            .downcast_ref::<adaptive_op::PhysicalIndexJoin>()?;
+        let children = index_join.children();
+        let outer = skip_adaptive_limit_projections(
+            *children.get(1usize.checked_sub(index_join.BasePhysicalJoin.InnerChildIdx)?)?,
+        )?;
+        let initial = end.min(settings.batch_size as u64).max(1);
+        let maximum = (settings.batch_size as u64).wrapping_mul(settings.concurrency as u64);
+        if let Some(reader) = outer
+            .as_any()
+            .downcast_ref::<adaptive_op::PhysicalIndexLookUpReader>()
+        {
+            if reader.PushedLimit.is_some() || reader.IndexLookUpPushDown {
+                return None;
+            }
+            let lookup = lookup?;
+            let controller = Arc::new(AdaptiveLimitController::NewAdaptiveLimitController(
+                AdaptiveLimitConfig {
+                    demand_rows: end,
+                    initial_outer_window: initial,
+                    max_outer_window: maximum,
+                    ..lookup.config
+                },
+            ));
+            *lookup.slot = Some(Arc::clone(&controller));
+            return Some(controller);
+        }
+        if !adaptive_limit_single_read_eligible(outer, settings.reader) {
+            return None;
+        }
+        Some(Arc::new(
+            AdaptiveLimitController::NewAdaptiveLimitOuterJoinController(AdaptiveLimitConfig {
+                demand_rows: end,
+                initial_outer_window: initial.min(settings.max_chunk_size as u64),
+                max_outer_window: maximum,
+                ..Default::default()
+            }),
+        ))
+    })();
+    join.adaptive_limit_controller = controller.clone();
+    crate::select::LimitExec {
+        runtime: join,
+        begin: plan.Offset,
+        end,
+        cursor: 0,
+        meet_first_batch: false,
+        adaptive_limit_controller: controller,
+    }
+}
+
+impl crate::select::LimitRuntime for IndexLookUpJoin {
+    type Context = ();
+    type Error = String;
+    type Chunk = Vec<astersql_executor_join::joiner::Row>;
+    fn reset_chunk(&mut self, chunk: &mut Self::Chunk) {
+        chunk.clear();
+    }
+    fn chunk_rows(&self, chunk: &Self::Chunk) -> usize {
+        chunk.len()
+    }
+    fn chunk_capacity(&self, chunk: &Self::Chunk) -> usize {
+        chunk.capacity().max(1)
+    }
+    fn truncate_chunk(&mut self, chunk: &mut Self::Chunk, rows: usize) {
+        chunk.truncate(rows);
+    }
+    fn new_chunk(&mut self, capacity: usize) -> Self::Chunk {
+        Vec::with_capacity(capacity)
+    }
+    fn open_child(&mut self, _: &mut (), _: usize) -> Result<(), String> {
+        self.open()
+    }
+    fn close_child(&mut self, _: usize) -> Result<(), String> {
+        self.close();
+        Ok(())
+    }
+    fn next_child(&mut self, _: &mut (), _: usize, chunk: &mut Self::Chunk) -> Result<(), String> {
+        let rows = self.next(chunk.capacity().max(1))?;
+        chunk.clear();
+        chunk.extend(rows);
+        Ok(())
+    }
+    fn selection_take_selected(
+        &mut self,
+        output: &mut Self::Chunk,
+        input: &Self::Chunk,
+        selected: &[bool],
+    ) {
+        output.extend(
+            input
+                .iter()
+                .zip(selected)
+                .filter(|(_, keep)| **keep)
+                .map(|(row, _)| row.clone()),
+        );
+    }
+}
+
 /// Attach an eligible direct lookup and return the shared controller for LimitExec.
 pub fn attach_adaptive_limit_lookup_controller<B: crate::distsql::DistSqlBackend>(
     reader: &mut crate::distsql::IndexLookUpExecutor<B>,

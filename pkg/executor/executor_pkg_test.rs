@@ -306,8 +306,7 @@ fn index_lookup_partition_ranges_prefer_index_join_tracker_and_fall_back_to_exec
     assert!(executor_tracker.BytesConsumed() > 0);
 }
 
-#[test]
-fn ordered_index_lookup_reports_completed_tasks_to_adaptive_limit_controller() {
+fn ordered_lookup_reader() -> IndexLookUpExecutor<RequiredRowsBackend> {
     let backend = RequiredRowsBackend::new(
         vec![
             vec![crate::distsql::Datum::Signed(1)],
@@ -315,7 +314,7 @@ fn ordered_index_lookup_reports_completed_tasks_to_adaptive_limit_controller() {
         ],
         Duration::ZERO,
     );
-    let mut reader = IndexLookUpExecutor {
+    IndexLookUpExecutor {
         context: newIndexLookUpExecutorContext(Arc::new(backend), 2, false),
         table_id: 101,
         index_id: 1,
@@ -353,8 +352,12 @@ fn ordered_index_lookup_reports_completed_tasks_to_adaptive_limit_controller() {
         report_adaptive_limit_stats: false,
         mem_tracker: None,
         range_mem_tracker: None,
-    };
+    }
+}
 
+#[test]
+fn ordered_index_lookup_reports_completed_tasks_to_adaptive_limit_controller() {
+    let mut reader = ordered_lookup_reader();
     let config = AdaptiveLimitConfig {
         demand_rows: 2,
         initial_lookup_window: 2,
@@ -600,4 +603,145 @@ fn TestMergeRuntimeStats() {
     assert_eq!(cloned.writer_detail, stats.writer_detail);
     assert_eq!(cloned.String(), stats.String());
     assert_eq!(cloned.Tp(), TpMViewDeltaMergeAggRuntimeStats);
+}
+
+#[test]
+fn TestAdaptiveLimitEligibility() {
+    use crate::builder::{
+        AdaptiveReaderProperties, adaptive_limit_index_lookup_candidate,
+        adaptive_limit_single_read_eligible,
+    };
+    use astersql_planner_core_base::PhysicalPlan;
+    use astersql_planner_core_operator_physicalop as op;
+    let ctx = crate::physical_plan_runtime_test::context();
+    let mut reader = ordered_lookup_reader();
+    let mut lookup = op::PhysicalIndexLookUpReader::New(ctx.clone());
+    lookup.KeepOrder = true;
+    let mut projection = op::PhysicalProjection::New(ctx.clone());
+    let eligible = |p: &dyn PhysicalPlan, r: &mut IndexLookUpExecutor<RequiredRowsBackend>| {
+        adaptive_limit_index_lookup_candidate(p, r, Default::default(), Default::default())
+            .is_some()
+    };
+    assert!(!eligible(&projection, &mut reader));
+    assert!(eligible(&lookup, &mut reader));
+    projection.set_children(vec![Box::new(lookup)]);
+    assert!(eligible(&projection, &mut reader));
+    reader.pushed_limit = Some(crate::distsql::Limit {
+        offset: 0,
+        count: 10,
+    });
+    assert!(!eligible(&projection, &mut reader));
+    reader.pushed_limit = None;
+    reader.partition_mode = true;
+    assert!(!eligible(&projection, &mut reader));
+    reader.partition_mode = false;
+    reader.context.dist_sql_concurrency = 1;
+    assert!(!eligible(&projection, &mut reader));
+    reader.context.dist_sql_concurrency = 2;
+    reader.keep_order = false;
+    assert!(!eligible(&projection, &mut reader));
+    reader.keep_order = true;
+    crate::builder::attach_adaptive_limit_lookup_controller(
+        &mut reader,
+        Default::default(),
+        false,
+        32,
+    );
+    assert!(!eligible(&projection, &mut reader));
+    reader.adaptive_limit_controller = None;
+    let mut selection = op::PhysicalSelection::New(ctx.clone());
+    selection.set_children(vec![Box::new(projection)]);
+    assert!(!eligible(&selection, &mut reader));
+
+    let mut table = op::PhysicalTableReader::New(ctx.clone());
+    let mut scan = op::PhysicalTableScan::New(ctx.clone());
+    scan.KeepOrder = true;
+    scan.Table = Some(Default::default());
+    table.TablePlan = Some(Box::new(scan));
+    assert!(adaptive_limit_single_read_eligible(
+        &table,
+        Default::default()
+    ));
+    for props in [
+        AdaptiveReaderProperties {
+            dummy: true,
+            ..Default::default()
+        },
+        AdaptiveReaderProperties {
+            grouped_ranges: true,
+            ..Default::default()
+        },
+        AdaptiveReaderProperties {
+            group_by_columns: true,
+            ..Default::default()
+        },
+        AdaptiveReaderProperties {
+            by_items: true,
+            ..Default::default()
+        },
+        AdaptiveReaderProperties {
+            partition_ranges: true,
+            ..Default::default()
+        },
+        AdaptiveReaderProperties {
+            custom_range_builder: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(!adaptive_limit_single_read_eligible(&table, props));
+    }
+    table.StoreType = astersql_kv::StoreType::TiFlash;
+    assert!(!adaptive_limit_single_read_eligible(
+        &table,
+        Default::default()
+    ));
+    table.StoreType = astersql_kv::StoreType::TiKV;
+    let mut scan = op::PhysicalTableScan::New(ctx.clone());
+    scan.KeepOrder = true;
+    scan.Table = Some(astersql_meta_model::TableInfo {
+        PKIsHandle: true,
+        ..Default::default()
+    });
+    table.TablePlan = Some(Box::new(scan));
+    assert!(!adaptive_limit_single_read_eligible(
+        &table,
+        Default::default()
+    ));
+    for unsigned in [true, false] {
+        use astersql_parser_mysql::r#type::{PriKeyFlag, UnsignedFlag};
+        let mut pk = astersql_meta_model::ColumnInfo::default();
+        pk.SetFlag(PriKeyFlag | if unsigned { UnsignedFlag } else { 0 });
+        let mut scan = op::PhysicalTableScan::New(ctx.clone());
+        scan.KeepOrder = true;
+        scan.Table = Some(astersql_meta_model::TableInfo {
+            PKIsHandle: true,
+            Columns: vec![pk],
+            ..Default::default()
+        });
+        table.TablePlan = Some(Box::new(scan));
+        assert_eq!(
+            adaptive_limit_single_read_eligible(&table, Default::default()),
+            !unsigned
+        );
+    }
+    let mut index = op::PhysicalIndexReader::New(ctx.clone());
+    assert!(!adaptive_limit_single_read_eligible(
+        &index,
+        Default::default()
+    ));
+    let mut scan = op::PhysicalIndexScan::New(ctx);
+    scan.Table = Some(Default::default());
+    scan.KeepOrder = true;
+    index.IndexPlan = Some(Box::new(scan));
+    assert!(adaptive_limit_single_read_eligible(
+        &index,
+        Default::default()
+    ));
+    assert!(!adaptive_limit_single_read_eligible(
+        &index,
+        AdaptiveReaderProperties {
+            group_by_columns: true,
+            ..Default::default()
+        }
+    ));
 }

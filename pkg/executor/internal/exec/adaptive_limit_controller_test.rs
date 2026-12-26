@@ -387,3 +387,119 @@ fn direct_lookup_drains_initial_probe_even_after_refill() {
     assert_eq!(c.Snapshot().lookup_window, 160);
     c.Stop();
 }
+
+#[test]
+fn TestAdaptiveLimitControllerOuterOnly() {
+    let c = Arc::new(
+        AdaptiveLimitController::NewAdaptiveLimitOuterJoinController(AdaptiveLimitConfig {
+            demand_rows: 32000,
+            initial_outer_window: 32000,
+            max_outer_window: 125000,
+            ..Default::default()
+        }),
+    );
+    let admit = |rows| {
+        assert_eq!(c.ReserveOuter(25000), (rows, true));
+        c.CommitOuter(rows, rows);
+    };
+    admit(25000);
+    admit(7000);
+    c.ObserveJoinProgress(25000, 0);
+    admit(25000);
+    c.ObserveJoinProgress(7000, 0);
+    assert_eq!(c.Snapshot().outer_window, 64000);
+    admit(25000);
+    let waiter = Arc::clone(&c);
+    let handle = thread::spawn(move || waiter.ReserveOuter(25000));
+    for _ in 0..100 {
+        if c.Snapshot().outer_admission_blocked > Duration::ZERO || handle.is_finished() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(c.Snapshot().outer_admission_blocked > Duration::ZERO);
+    assert!(!handle.is_finished());
+    c.ObserveJoinProgress(25000, 0);
+    assert_eq!(handle.join().unwrap(), (25000, true));
+    c.CommitOuter(25000, 25000);
+    c.Reset();
+    admit(25000);
+    admit(7000);
+
+    let c = AdaptiveLimitController::NewAdaptiveLimitOuterJoinController(AdaptiveLimitConfig {
+        demand_rows: 3,
+        initial_outer_window: 3,
+        max_outer_window: 12,
+        initial_lookup_window: 4,
+        max_lookup_window: 8,
+        ..Default::default()
+    });
+    assert!(!c.HasLookupStage());
+    assert_eq!(c.ReserveLookup(1), (0, false));
+    for output in [0, 3] {
+        assert_eq!(c.Snapshot().outer_window, 3);
+        assert_eq!(c.ReserveOuter(12), (3, true));
+        c.CommitOuter(3, 3);
+        c.ObserveJoinProgress(3, output);
+    }
+    assert!(c.Snapshot().stopped);
+    assert_eq!(c.ReserveLookup(1), (0, false));
+    c.Reset();
+    let s = c.Snapshot();
+    assert!(!s.stopped && !s.has_lookup_stage);
+    assert_eq!(
+        (
+            s.lookup_window,
+            s.lookup_batch_size,
+            s.outer_fetched,
+            s.outer_window
+        ),
+        (0, 0, 0, 3)
+    );
+}
+
+#[test]
+fn TestAdaptiveLimitControllerGrowsWhenConsumedInputHasNoOutput() {
+    let c = controller(128, 16, 128, 16, 64);
+    let read = || {
+        assert_eq!(c.ReserveOuter(16), (16, true));
+        let mut remaining = 16;
+        while remaining > 0 {
+            let (n, ok) = c.ReserveLookup(remaining);
+            assert!(ok && n > 0);
+            c.CompleteLookup(n, n, n);
+            remaining -= n;
+        }
+        c.CommitOuter(16, 16);
+    };
+    read();
+    c.ObserveJoinProgress(16, 1);
+    assert_eq!(c.Snapshot().outer_window, 32);
+    read();
+    read();
+    c.ObserveJoinProgress(16, 0);
+    read();
+    c.ObserveJoinProgress(16, 0);
+    assert_eq!(c.Snapshot().outer_window, 64);
+    assert_eq!(c.SuggestedBatchSize(64), 16);
+    read();
+    read();
+    for _ in 0..4 {
+        c.ObserveJoinProgress(16, 0);
+        read();
+    }
+    assert_eq!(c.Snapshot().outer_window, 128);
+    assert_eq!(c.SuggestedBatchSize(64), 32);
+    assert_eq!(c.Snapshot().lookup_batch_size, 32);
+    c.ObserveJoinProgress(0, 8);
+    assert_eq!(c.SuggestedBatchSize(64), 16);
+    assert_eq!(c.Snapshot().outer_window, 128);
+    assert_eq!(c.recent_outer_totals(), (0, 0));
+    c.ObserveJoinProgress(16, 112);
+    assert!(c.Snapshot().outer_window < 128);
+    assert_eq!(c.SuggestedBatchSize(64), 16);
+    assert_eq!(c.recent_outer_totals(), (16, 120));
+    c.Reset();
+    assert_eq!(c.Snapshot().outer_window, 16);
+    assert_eq!(c.SuggestedBatchSize(64), 16);
+}

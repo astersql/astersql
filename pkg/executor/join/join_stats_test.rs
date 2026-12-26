@@ -78,9 +78,11 @@ fn index_lookup_join_runtime_stats_clone_merge_and_format_match_go() {
 }
 
 #[test]
-fn index_lookup_join_runtime_stats_render_and_retain_adaptive_snapshot() {
+#[allow(non_snake_case)]
+fn TestIndexJoinRuntimeStats() {
     let mut stats = IndexLookUpJoinRuntimeStats {
         adaptive_limit_snapshot: Some(AdaptiveLimitSnapshot {
+            has_lookup_stage: true,
             outer_fetched: 1413,
             outer_consumed: 1000,
             lookup_handles: 1256,
@@ -103,6 +105,10 @@ fn index_lookup_join_runtime_stats_render_and_retain_adaptive_snapshot() {
         }),
         ..IndexLookUpJoinRuntimeStats::default()
     };
+    assert_eq!(
+        other.to_string(),
+        "adaptive:{outer:999/0, outstanding:0, blocked:0ns}"
+    );
     stats.merge(&other);
     assert_eq!(stats.adaptive_limit_snapshot.unwrap().outer_fetched, 1413);
 }

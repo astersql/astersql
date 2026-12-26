@@ -135,7 +135,7 @@ impl OuterWorker {
         self.build_task_with_controller(context, None)
     }
 
-    fn build_task_with_controller(
+    pub(crate) fn build_task_with_controller(
         &mut self,
         context: &OuterCtx,
         controller: Option<&AdaptiveLimitController>,
@@ -282,7 +282,7 @@ pub struct IndexLookUpJoin {
     pub stats: IndexLookUpJoinRuntimeStats,
     /// True when the physical outer property requires ordered output.
     pub adaptive_limit_eligible: bool,
-    /// Controller shared with the eligible outer lookup reader and LIMIT.
+    /// LIMIT owns this controller. Only a double read also shares it with a lookup reader.
     pub adaptive_limit_controller: Option<Arc<AdaptiveLimitController>>,
 }
 
@@ -497,16 +497,27 @@ impl std::fmt::Display for IndexLookUpJoinRuntimeStats {
             }
             write!(
                 formatter,
-                "adaptive:{{outer:{}/{}, lookup:{}/{}, outstanding:{}/{}, blocked:outer={:?},lookup={:?}}}",
-                snapshot.outer_fetched,
-                snapshot.outer_consumed,
-                snapshot.lookup_handles,
-                snapshot.lookup_rows,
-                snapshot.outer_outstanding_at_stop,
-                snapshot.lookup_outstanding_at_stop,
-                snapshot.outer_admission_blocked,
-                snapshot.lookup_admission_blocked,
+                "adaptive:{{outer:{}/{}",
+                snapshot.outer_fetched, snapshot.outer_consumed
             )?;
+            if snapshot.has_lookup_stage {
+                write!(
+                    formatter,
+                    ", lookup:{}/{}, outstanding:{}/{}, blocked:outer={:?},lookup={:?}}}",
+                    snapshot.lookup_handles,
+                    snapshot.lookup_rows,
+                    snapshot.outer_outstanding_at_stop,
+                    snapshot.lookup_outstanding_at_stop,
+                    snapshot.outer_admission_blocked,
+                    snapshot.lookup_admission_blocked
+                )?;
+            } else {
+                write!(
+                    formatter,
+                    ", outstanding:{}, blocked:{:?}}}",
+                    snapshot.outer_outstanding_at_stop, snapshot.outer_admission_blocked
+                )?;
+            }
         }
         Ok(())
     }

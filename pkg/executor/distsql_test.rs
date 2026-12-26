@@ -552,3 +552,220 @@ fn lookup_worker_reserves_up_to_max_after_empty_probe() {
         .collect();
     assert_eq!(sizes, [6, 4]);
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAdaptiveLimitSingleReadIndexJoin() {
+    use crate::builder::{AdaptiveJoinSettings, build_index_join_limit};
+    use astersql_executor_join::index_lookup_join::{
+        IndexJoinExecutorBuilder, IndexJoinLookupContent, IndexLookUpJoin, InnerCtx, OuterCtx,
+    };
+    use astersql_executor_join::joiner::{JoinType, Joiner, Row};
+    use astersql_executor_join::row_table_builder::Value;
+    use astersql_planner_core_base::{JoinType as PlanJoinType, PhysicalPlan};
+    use astersql_planner_core_operator_physicalop as op;
+
+    struct Inner(Vec<i64>);
+    impl IndexJoinExecutorBuilder for Inner {
+        fn build(&self, keys: &[IndexJoinLookupContent]) -> Result<Vec<Row>, String> {
+            Ok(self
+                .0
+                .iter()
+                .map(|id| vec![Value::Int(*id)])
+                .filter(|row| keys.iter().any(|k| k.keys == *row))
+                .collect())
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Access {
+        Table,
+        Index,
+        DescendingIndex,
+        Unordered,
+    }
+    #[derive(Clone, Copy)]
+    enum Matches {
+        Unique,
+        Multiple,
+        Left,
+    }
+    use Access::*;
+    use Matches::*;
+    let run = |ids: Vec<i64>,
+               access: Access,
+               matches: Matches,
+               states: &[bool],
+               offset: u64,
+               count: u64,
+               expected: &[i64]| {
+        let ordered = !matches!(access, Unordered);
+        let left = matches!(matches, Left);
+        let multi = !matches!(matches, Unique);
+        let ctx = crate::physical_plan_runtime_test::context();
+        let mut outer: Box<dyn PhysicalPlan> = if matches!(access, Index | DescendingIndex) {
+            let mut scan = op::PhysicalIndexScan::New(ctx.clone());
+            scan.Table = Some(Default::default());
+            scan.KeepOrder = ordered;
+            scan.Desc = matches!(access, DescendingIndex);
+            let mut reader = op::PhysicalIndexReader::New(ctx.clone());
+            reader.IndexPlan = Some(Box::new(scan));
+            Box::new(reader)
+        } else {
+            let mut scan = op::PhysicalTableScan::New(ctx.clone());
+            scan.KeepOrder = ordered;
+            scan.Table = Some(Default::default());
+            let mut reader = op::PhysicalTableReader::New(ctx.clone());
+            reader.TablePlan = Some(Box::new(scan));
+            Box::new(reader)
+        };
+        if left {
+            let mut pushed = op::PhysicalLimit::New(ctx.clone(), 0, offset + count);
+            pushed.set_children(vec![outer]);
+            outer = Box::new(pushed);
+        }
+        let mut projection = op::PhysicalProjection::New(ctx.clone());
+        projection.set_children(vec![outer]);
+        let mut plan = op::PhysicalIndexJoin::New(op::BasePhysicalJoin::New(
+            op::PhysicalSchemaProducer::New(op::NewBasePhysicalPlan(ctx.clone(), "IndexJoin", 0)),
+            if left {
+                PlanJoinType::LeftOuterJoin
+            } else {
+                PlanJoinType::InnerJoin
+            },
+        ));
+        plan.set_children(vec![
+            Box::new(projection),
+            Box::new(op::PhysicalTableDual::New(ctx.clone(), 1)),
+        ]);
+        let mut projection = op::PhysicalProjection::New(ctx.clone());
+        projection.set_children(vec![Box::new(plan)]);
+        let mut limit = op::PhysicalLimit::New(ctx, offset, count);
+        limit.set_children(vec![Box::new(projection)]);
+        // Reuse the same physical plan across changes to the session setting.
+        let mut stats = String::new();
+        for &enabled in states {
+            let join = IndexLookUpJoin::new(
+                OuterCtx {
+                    rows: ids
+                        .iter()
+                        .copied()
+                        .map(|id| vec![Value::Int(id), Value::Int(id + 100)])
+                        .collect(),
+                    key_columns: vec![1],
+                    filters: vec![],
+                },
+                InnerCtx {
+                    builder: Box::new(Inner(if multi {
+                        vec![101, 101, 102]
+                    } else {
+                        vec![101, 102, 104, 105, 106, 228]
+                    })),
+                    key_columns: vec![0],
+                    key_column_ids: vec![1],
+                    null_safe: false,
+                },
+                Joiner::new(
+                    if left {
+                        JoinType::LeftOuter
+                    } else {
+                        JoinType::Inner
+                    },
+                    false,
+                    vec![Value::Null],
+                    vec![],
+                    None,
+                    false,
+                    8,
+                )
+                .unwrap(),
+                ordered,
+                1,
+                32,
+            )
+            .unwrap();
+            let mut exec = build_index_join_limit(
+                &limit,
+                join,
+                AdaptiveJoinSettings {
+                    enabled,
+                    batch_size: 32,
+                    concurrency: 1,
+                    max_chunk_size: 2,
+                    reader: Default::default(),
+                },
+                None,
+            );
+            let active = enabled && ordered && !left;
+            assert_eq!(exec.adaptive_limit_controller.is_some(), active);
+            if let Some(c) = &exec.adaptive_limit_controller {
+                assert!(!c.HasLookupStage());
+                assert_eq!(c.Snapshot().outer_window, (offset + count).min(2));
+            }
+            exec.Open(&mut ()).unwrap();
+            let mut chunk = Vec::with_capacity(2);
+            let mut result = Vec::new();
+            loop {
+                exec.Next(&mut (), &mut chunk).unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                result.extend(chunk.iter().map(|r| r[0].clone()));
+            }
+            exec.Close().unwrap();
+            assert_eq!(
+                result,
+                expected.iter().copied().map(Value::Int).collect::<Vec<_>>()
+            );
+            stats = exec.runtime.stats.to_string();
+            assert_eq!(stats.contains("adaptive:{outer:"), active);
+            assert!(!stats.contains("lookup:"));
+            if active {
+                assert!(stats.contains(", outstanding:0, blocked:"));
+            }
+        }
+        stats
+    };
+    let both = &[false, true];
+    run((1..=6).collect(), Table, Unique, both, 0, 3, &[1, 2, 4]);
+    run(
+        vec![2, 4, 1, 5, 3, 6],
+        Index,
+        Unique,
+        both,
+        0,
+        3,
+        &[2, 4, 1],
+    );
+    run(
+        vec![6, 3, 5, 1, 4, 2],
+        DescendingIndex,
+        Unique,
+        both,
+        1,
+        2,
+        &[5, 1],
+    );
+    let first_miss = run(vec![3, 4, 5], Table, Unique, &[true], 0, 1, &[4]);
+    assert!(first_miss.contains("adaptive:{outer:2/2, outstanding:0,"));
+    run(
+        (7..=128).collect(),
+        Table,
+        Unique,
+        &[true, false, true],
+        0,
+        1,
+        &[128],
+    );
+    run((7..=127).collect(), Table, Unique, &[true], 0, 1, &[]);
+    run(
+        (7..=128).collect(),
+        Unordered,
+        Unique,
+        &[true],
+        0,
+        1,
+        &[128],
+    );
+    run(vec![1, 2, 3], Table, Multiple, &[true], 1, 2, &[1, 2]);
+    run(vec![1, 2, 3], Table, Left, &[true], 2, 2, &[2, 3]);
+}

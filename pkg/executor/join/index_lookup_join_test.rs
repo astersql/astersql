@@ -298,3 +298,68 @@ fn test_build_task_commit_cd9601b() {
     assert_eq!(snapshot.outer_reserved, 0);
     assert!(snapshot.stopped);
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAdaptiveLimitOuterWorkerOversizedChunk() {
+    use astersql_executor_internal_exec::adaptive_limit_controller::{
+        AdaptiveLimitConfig, AdaptiveLimitController,
+    };
+    // OuterCtx owns the decoded chunk in selection order. The worker retains only a cursor.
+    let input = OuterCtx {
+        rows: (0..8).rev().map(|id| int_row(&[id])).collect(),
+        ..Default::default()
+    };
+    let c = AdaptiveLimitController::NewAdaptiveLimitOuterJoinController(AdaptiveLimitConfig {
+        demand_rows: 3,
+        initial_outer_window: 3,
+        max_outer_window: 3,
+        ..Default::default()
+    });
+    let mut worker = OuterWorker::new(1, 3).unwrap();
+    let mut actual = Vec::new();
+    for n in [3, 3, 2] {
+        let task = worker
+            .build_task_with_controller(&input, Some(&c))
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.outer_rows.len(), n);
+        actual.extend(task.outer_rows);
+        c.ObserveJoinProgress(n, 0);
+        assert_eq!(c.Snapshot().outer_reserved, 0);
+    }
+    assert_eq!(actual, input.rows);
+    assert_eq!(c.Snapshot().outer_fetched, 8);
+    assert!(
+        worker
+            .build_task_with_controller(&input, Some(&c))
+            .unwrap()
+            .is_none()
+    );
+
+    worker.reset();
+    c.Reset();
+    let first = worker
+        .build_task_with_controller(&input, Some(&c))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.outer_rows, input.rows[..3]);
+    c.Stop();
+    assert!(
+        worker
+            .build_task_with_controller(&input, Some(&c))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(c.Snapshot().outer_fetched, 3);
+    worker.reset();
+    c.Reset();
+    assert_eq!(
+        worker
+            .build_task_with_controller(&input, Some(&c))
+            .unwrap()
+            .unwrap()
+            .outer_rows,
+        first.outer_rows
+    );
+}

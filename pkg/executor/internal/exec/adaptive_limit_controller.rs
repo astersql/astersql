@@ -23,6 +23,7 @@ const ADAPTIVE_YIELD_WINDOW_SIZE: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdaptiveLimitMode {
     IndexJoin,
+    OuterOnly,
     DirectIndexLookup,
 }
 
@@ -119,7 +120,7 @@ pub struct AdaptiveLimitConfig {
 /// Point-in-time controller counters used by tests and runtime diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdaptiveLimitSnapshot {
-    pub demand_rows: u64,
+    pub has_lookup_stage: bool,
     pub output_rows: u64,
     pub outer_fetched: u64,
     pub outer_consumed: u64,
@@ -154,6 +155,8 @@ struct ControllerState {
     recent_outer_yield: AdaptiveYieldWindow,
     outer_no_output_rows: u64,
     outer_growth_barrier: u64,
+    outer_in_no_output_growth: bool,
+    join_lookup_batch_size: u64,
     initial_lookup_window: u64,
     max_lookup_window: u64,
     lookup_window: u64,
@@ -192,6 +195,23 @@ impl AdaptiveLimitController {
         Self::new(config, AdaptiveLimitMode::DirectIndexLookup)
     }
 
+    pub fn NewAdaptiveLimitOuterJoinController(config: AdaptiveLimitConfig) -> Self {
+        Self::new(config, AdaptiveLimitMode::OuterOnly)
+    }
+
+    pub fn HasLookupStage(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mode
+            != AdaptiveLimitMode::OuterOnly
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recent_outer_totals(&self) -> (u64, u64) {
+        self.state.lock().unwrap().recent_outer_yield.totals()
+    }
+
     fn new(config: AdaptiveLimitConfig, mode: AdaptiveLimitMode) -> Self {
         let (mut initial_outer_window, mut max_outer_window) =
             normalize_adaptive_window(config.initial_outer_window, config.max_outer_window);
@@ -225,6 +245,8 @@ impl AdaptiveLimitController {
             recent_outer_yield: AdaptiveYieldWindow::default(),
             outer_no_output_rows: 0,
             outer_growth_barrier: 0,
+            outer_in_no_output_growth: false,
+            join_lookup_batch_size: 0,
             initial_lookup_window,
             max_lookup_window,
             lookup_window: initial_lookup_window,
@@ -247,6 +269,14 @@ impl AdaptiveLimitController {
             lookup_admission_blocked: AdmissionBlockStats::default(),
             stopped: false,
         };
+        if mode == AdaptiveLimitMode::OuterOnly {
+            state.initial_lookup_window = 0;
+            state.max_lookup_window = 0;
+            state.lookup_window = 0;
+            state.initial_lookup_batch_size = 0;
+            state.max_lookup_batch_size = 0;
+            state.lookup_batch_size = 0;
+        }
         if config.demand_rows == 0 {
             stop_locked(&mut state);
         }
@@ -272,6 +302,8 @@ impl AdaptiveLimitController {
         state.outer_no_output_rows = 0;
         state.outer_window = state.initial_outer_window;
         state.outer_growth_barrier = 0;
+        state.outer_in_no_output_growth = false;
+        state.join_lookup_batch_size = 0;
         state.lookup_reserved = 0;
         state.lookup_handles = 0;
         state.lookup_rows = 0;
@@ -294,15 +326,6 @@ impl AdaptiveLimitController {
     }
 
     pub fn ReserveOuter(&self, max_rows: usize) -> (usize, bool) {
-        let direct = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mode
-            == AdaptiveLimitMode::DirectIndexLookup;
-        if direct {
-            return (0, false);
-        }
         self.reserve(max_rows, AdmissionStage::OuterRows)
     }
 
@@ -311,14 +334,24 @@ impl AdaptiveLimitController {
     }
 
     fn reserve(&self, max_units: usize, stage: AdmissionStage) -> (usize, bool) {
-        if max_units == 0 {
-            return (0, true);
-        }
         let mut waiting = false;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(
+            (state.mode, stage),
+            (AdaptiveLimitMode::OuterOnly, AdmissionStage::LookupHandles)
+                | (
+                    AdaptiveLimitMode::DirectIndexLookup,
+                    AdmissionStage::OuterRows
+                )
+        ) {
+            return (0, false);
+        }
+        if max_units == 0 {
+            return (0, true);
+        }
         loop {
             if state.stopped {
                 if waiting {
@@ -329,13 +362,26 @@ impl AdaptiveLimitController {
             let (window, outstanding) = match stage {
                 AdmissionStage::OuterRows => (
                     state.outer_window,
-                    state.outer_fetched.saturating_sub(state.outer_consumed) + state.outer_reserved,
+                    state
+                        .outer_fetched
+                        .saturating_sub(state.outer_consumed)
+                        .saturating_add(state.outer_reserved),
                 ),
                 AdmissionStage::LookupHandles => {
                     (lookup_physical_window(&state), state.lookup_reserved)
                 }
             };
-            if outstanding < window {
+            // During sustained misses, wait for a full task only if work can free space.
+            let minimum = if stage == AdmissionStage::OuterRows
+                && state.mode == AdaptiveLimitMode::OuterOnly
+                && state.outer_in_no_output_growth
+                && outstanding != 0
+            {
+                max_units as u64
+            } else {
+                1
+            };
+            if window.saturating_sub(outstanding) >= minimum {
                 if waiting {
                     block_stats_mut(&mut state, stage).end(Instant::now());
                 }
@@ -343,7 +389,7 @@ impl AdaptiveLimitController {
                 match stage {
                     AdmissionStage::OuterRows => state.outer_reserved += units,
                     AdmissionStage::LookupHandles => {
-                        units = units.min(state.lookup_batch_size);
+                        units = units.min(lookup_execution_batch_size(&state));
                         state.lookup_reserved += units;
                     }
                 }
@@ -396,6 +442,12 @@ impl AdaptiveLimitController {
             self.lookup_changed.notify_all();
             return;
         }
+        if output_rows > 0 && state.join_lookup_batch_size != 0 {
+            state.join_lookup_batch_size = 0;
+            if consumed == 0 {
+                self.lookup_changed.notify_all();
+            }
+        }
         if consumed == 0 {
             state.pending_outer_output = state
                 .pending_outer_output
@@ -409,6 +461,7 @@ impl AdaptiveLimitController {
         if paired_output > 0 {
             state.recent_outer_yield.add(consumed, paired_output);
             state.outer_no_output_rows = 0;
+            state.outer_in_no_output_growth = false;
             recompute_outer_window(&mut state);
             recompute_lookup_window(&mut state);
         } else {
@@ -416,7 +469,7 @@ impl AdaptiveLimitController {
                 state.recent_outer_yield = AdaptiveYieldWindow::default();
             }
             state.outer_no_output_rows = state.outer_no_output_rows.saturating_add(consumed);
-            grow_outer_window_if_drained(&mut state);
+            grow_outer_window_on_no_output(&mut state);
         }
         drop(state);
         self.outer_changed.notify_all();
@@ -457,6 +510,7 @@ impl AdaptiveLimitController {
                 state.recent_lookup_yield = AdaptiveYieldWindow::default();
             }
             state.lookup_in_no_output_phase = true;
+            state.join_lookup_batch_size = 0;
             state.lookup_no_output_rows = state
                 .lookup_no_output_rows
                 .saturating_add((handles as u64).max(1));
@@ -487,7 +541,7 @@ impl AdaptiveLimitController {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (state.lookup_batch_size.min(ceiling as u64) as usize).max(1)
+        (lookup_execution_batch_size(&state).min(ceiling as u64) as usize).max(1)
     }
 
     pub fn Stop(&self) {
@@ -508,7 +562,7 @@ impl AdaptiveLimitController {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         AdaptiveLimitSnapshot {
-            demand_rows: state.demand_rows,
+            has_lookup_stage: state.mode != AdaptiveLimitMode::OuterOnly,
             output_rows: state.output_rows,
             outer_fetched: state.outer_fetched,
             outer_consumed: state.outer_consumed,
@@ -519,7 +573,7 @@ impl AdaptiveLimitController {
             lookup_handles: state.lookup_handles,
             lookup_rows: state.lookup_rows,
             lookup_window: state.lookup_window,
-            lookup_batch_size: state.lookup_batch_size,
+            lookup_batch_size: lookup_execution_batch_size(&state),
             lookup_physical_window: lookup_physical_window(&state),
             lookup_outstanding_at_stop: state.lookup_outstanding_at_stop,
             outer_admission_blocked: state.outer_admission_blocked.elapsed(now),
@@ -564,47 +618,18 @@ fn recompute_outer_window(state: &mut ControllerState) {
 }
 
 fn recompute_lookup_window(state: &mut ControllerState) {
-    if state.mode == AdaptiveLimitMode::DirectIndexLookup {
-        recompute_direct_lookup_window(state);
-        return;
-    }
     if state.lookup_rows == 0 || state.lookup_in_no_output_phase {
         return;
     }
-    let lookup_buffered = state.lookup_rows.saturating_sub(state.outer_consumed);
-    let outer_buffered = state.outer_fetched.saturating_sub(state.outer_consumed);
-    let remaining_outer = state
-        .outer_window
-        .saturating_sub(lookup_buffered.max(outer_buffered));
-    let mut target = divide_and_round_up(
-        remaining_outer.saturating_mul(state.lookup_handles),
-        state.lookup_rows,
-    );
-    let (recent_handles, recent_rows) = state.recent_lookup_yield.totals();
-    if recent_rows > 0 {
-        target = target.max(divide_and_round_up(
-            remaining_outer.saturating_mul(recent_handles),
-            recent_rows,
-        ));
-    }
-    let (window, grew) = adjust_adaptive_window(
-        target,
-        state.lookup_window,
-        state.initial_lookup_window,
-        state.max_lookup_window,
-        state.lookup_handles > state.lookup_growth_progress,
-    );
-    state.lookup_window = window;
-    if grew {
-        state.lookup_growth_progress = state.lookup_handles;
-    }
-}
-
-fn recompute_direct_lookup_window(state: &mut ControllerState) {
-    if state.lookup_rows == 0 || state.lookup_in_no_output_phase {
-        return;
-    }
-    let remaining = state.demand_rows.saturating_sub(state.output_rows);
+    let remaining = if state.mode == AdaptiveLimitMode::DirectIndexLookup {
+        state.demand_rows.saturating_sub(state.output_rows)
+    } else {
+        let buffered = state
+            .lookup_rows
+            .max(state.outer_fetched)
+            .saturating_sub(state.outer_consumed);
+        state.outer_window.saturating_sub(buffered)
+    };
     let mut estimated = divide_and_round_up(
         remaining.saturating_mul(state.lookup_handles),
         state.lookup_rows,
@@ -616,7 +641,11 @@ fn recompute_direct_lookup_window(state: &mut ControllerState) {
             recent_rows,
         ));
     }
-    let target = add_adaptive_window_headroom(estimated, remaining, state.demand_rows);
+    let target = if state.mode == AdaptiveLimitMode::DirectIndexLookup {
+        add_adaptive_window_headroom(estimated, remaining, state.demand_rows)
+    } else {
+        estimated
+    };
     let (window, grew) = adjust_adaptive_window(
         target,
         state.lookup_window,
@@ -630,12 +659,36 @@ fn recompute_direct_lookup_window(state: &mut ControllerState) {
     }
 }
 
-fn grow_outer_window_if_drained(state: &mut ControllerState) {
-    let outstanding =
-        state.outer_fetched.saturating_sub(state.outer_consumed) + state.outer_reserved;
-    if outstanding != 0 || state.outer_no_output_rows < state.outer_window {
+fn grow_outer_window_on_no_output(state: &mut ControllerState) {
+    let outstanding = state
+        .outer_fetched
+        .saturating_sub(state.outer_consumed)
+        .saturating_add(state.outer_reserved);
+    if state.outer_no_output_rows < state.outer_window {
         return;
     }
+    if state.mode == AdaptiveLimitMode::OuterOnly {
+        // Retry a drained first probe before increasing speculative input.
+        if state.output_rows == 0
+            && state.outer_consumed == state.initial_outer_window
+            && outstanding == 0
+        {
+            state.outer_no_output_rows = 0;
+            return;
+        }
+    } else {
+        let producing = state.lookup_rows > 0 && !state.lookup_in_no_output_phase;
+        if outstanding != 0 && !producing {
+            return;
+        }
+        if producing && state.outer_in_no_output_growth {
+            state.join_lookup_batch_size = grow_adaptive_window(
+                lookup_execution_batch_size(state),
+                state.max_lookup_batch_size,
+            );
+        }
+    }
+    state.outer_in_no_output_growth = true;
     let next = grow_adaptive_window(state.outer_window, state.max_outer_window);
     if next > state.outer_window {
         state.outer_growth_barrier = state.outer_fetched;
@@ -669,12 +722,17 @@ fn grow_lookup_window_on_no_output(state: &mut ControllerState) {
     state.lookup_no_output_rows = 0;
 }
 
+fn lookup_execution_batch_size(state: &ControllerState) -> u64 {
+    state.lookup_batch_size.max(state.join_lookup_batch_size)
+}
+
 fn lookup_physical_window(state: &ControllerState) -> u64 {
-    if state.lookup_window == 0 || state.lookup_batch_size == 0 {
+    let batch = lookup_execution_batch_size(state);
+    if state.lookup_window == 0 || batch == 0 {
         return 0;
     }
-    divide_and_round_up(state.lookup_window, state.lookup_batch_size)
-        .saturating_mul(state.lookup_batch_size)
+    divide_and_round_up(state.lookup_window, batch)
+        .saturating_mul(batch)
         .min(state.max_lookup_window)
 }
 
@@ -686,14 +744,17 @@ fn stop_locked(state: &mut ControllerState) {
     let now = Instant::now();
     state.outer_admission_blocked.finish(now);
     state.lookup_admission_blocked.finish(now);
-    state.outer_outstanding_at_stop =
-        state.outer_fetched.saturating_sub(state.outer_consumed) + state.outer_reserved;
+    state.outer_outstanding_at_stop = state
+        .outer_fetched
+        .saturating_sub(state.outer_consumed)
+        .saturating_add(state.outer_reserved);
     state.lookup_outstanding_at_stop = state.lookup_reserved;
     state.lookup_reserved = 0;
     state.outer_reserved = 0;
     state.outer_window = 0;
     state.lookup_window = 0;
     state.lookup_batch_size = 0;
+    state.join_lookup_batch_size = 0;
 }
 
 fn normalize_adaptive_window(initial: u64, maximum: u64) -> (u64, u64) {
