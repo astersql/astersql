@@ -959,7 +959,9 @@ impl etcdSyncer {
                 return Err(error);
             }
             attempts += 1;
-            match self.etcdCli.NewSession(ctx, SessionTTL) {
+            match astersql_metrics::owner::observe_session(ddlPrompt, || {
+                self.etcdCli.NewSession(ctx, SessionTTL)
+            }) {
                 Ok(session) => return Ok(Arc::new(session)),
                 Err(error) if attempts >= retries => return Err(error),
                 Err(_) => {

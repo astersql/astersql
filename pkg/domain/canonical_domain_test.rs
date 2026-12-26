@@ -2696,3 +2696,31 @@ fn pg13_037_rename_preserves_foreign_key_publication() {
         "pg13_037 publication: scenarios=3 parent child self_reference ids_preserved unrelated_unchanged"
     );
 }
+
+#[test]
+fn test_acquireks_runtime_commit_c6fe1f5() {
+    let domain = Domain::new(
+        TestStorage::new(),
+        Arc::new(TestSchemaLoader::new(1)),
+        DomainConfig::default(),
+    );
+    domain.install_cross_ks_manager(astersql_domain_crossks::new_manager(
+        false,
+        "SYSTEM",
+        Arc::new(GoMerge43UnavailableCrossKSFactory),
+    ));
+    let ctx = astersql_domain_crossks::Cancellation::default();
+    ctx.cancel();
+    assert_eq!(
+        domain
+            .acquire_ks_runtime_with_context(&ctx, "tenant", "job")
+            .err()
+            .unwrap(),
+        "context canceled"
+    );
+    assert_eq!(
+        domain.acquire_ks_runtime("tenant", "job").err().unwrap(),
+        "runtime unavailable"
+    );
+    domain.close();
+}

@@ -51,19 +51,39 @@ pub const DefaultMaxRetries: i32 = 30;
 /// 重试基础间隔（毫秒）；实际睡眠为 `backoff * attempt`。
 pub const RetryInterval: u64 = 500;
 
-/// 在可重试错误时按指数式间隔重试，直到成功、不可重试或次数耗尽。
-pub fn RunWithRetry<F>(retryCnt: i32, backoff: u64, mut f: F) -> Result<(), Error>
+/// 在可重试错误时按线性间隔重试，直到成功、不可重试或次数耗尽。
+pub fn RunWithRetry<F>(retryCnt: i32, backoff: u64, f: F) -> Result<(), Error>
+where
+    F: FnMut() -> (bool, Option<Error>),
+{
+    RunWithRetryContext(
+        &crate::etcd::CancellationContext::default(),
+        retryCnt,
+        backoff,
+        f,
+    )
+}
+
+pub fn RunWithRetryContext<F>(
+    ctx: &crate::etcd::CancellationContext,
+    retryCnt: i32,
+    backoff: u64,
+    mut f: F,
+) -> Result<(), Error>
 where
     F: FnMut() -> (bool, Option<Error>),
 {
     let mut last_error = None;
     for attempt in 1..=retryCnt {
+        if let Some(error) = ctx.error() {
+            return Err(error);
+        }
         let (retryable, error) = f();
         if error.is_none() || !retryable {
             return error.map_or(Ok(()), Err);
         }
         last_error = error;
-        thread::sleep(Duration::from_millis(backoff * attempt as u64));
+        ctx.wait_backoff(Duration::from_millis(backoff * attempt as u64))?;
     }
     last_error.map_or(Ok(()), Err)
 }

@@ -21,8 +21,8 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 
 use anyhow::Error;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crossbeam_channel::{Receiver, Sender, bounded, never, select};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,11 +35,23 @@ pub const NewSessionDefaultRetryCnt: i32 = 3;
 /// 表示不限制重试次数（用 i64::MAX 近似）。
 pub const NewSessionRetryUnlimited: i64 = i64::MAX;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 /// 可取消且可带截止期限的上下文，模拟 Go `context.Context` 的常用子集。
 pub struct CancellationContext {
-    cancelled: Arc<AtomicBool>,
+    sender: Arc<Mutex<Option<Sender<()>>>>,
+    done: Receiver<()>,
     deadline: Option<Instant>,
+}
+
+impl Default for CancellationContext {
+    fn default() -> Self {
+        let (tx, done) = bounded(0);
+        Self {
+            sender: Arc::new(Mutex::new(Some(tx))),
+            done,
+            deadline: None,
+        }
+    }
 }
 
 impl CancellationContext {
@@ -51,19 +63,43 @@ impl CancellationContext {
     /// 带绝对截止时间的上下文；到期后 `error` 返回 DeadlineExceeded。
     pub fn with_deadline(deadline: Instant) -> Self {
         Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
             deadline: Some(deadline),
+            ..Self::default()
         }
     }
 
     /// 标记已取消；之后 `error` 返回 ContextCanceled。
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        // Disconnecting broadcasts cancellation to all current and future waiters.
+        self.sender.lock().unwrap().take();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.error().is_some()
+    }
+
+    pub fn wait_for_done(&self, other: &Self) -> Result<(), Error> {
+        let deadline = self.deadline.into_iter().chain(other.deadline).min();
+        let timeout = deadline.map_or_else(never, crossbeam_channel::at);
+        select! {
+            recv(self.done) -> _ => {},
+            recv(other.done) -> _ => {},
+            recv(timeout) -> _ => {},
+        }
+        self.error().map_or(Ok(()), Err)
+    }
+
+    pub fn wait_backoff(&self, duration: Duration) -> Result<(), Error> {
+        let duration = self.deadline.map_or(duration, |at| {
+            duration.min(at.saturating_duration_since(Instant::now()))
+        });
+        let _ = self.done.recv_timeout(duration);
+        self.error().map_or(Ok(()), Err)
     }
 
     /// 若已取消或超过截止期限则返回对应错误，否则 None。
     pub fn error(&self) -> Option<Error> {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.done.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected) {
             return Some(Error::new(ContextCanceled));
         }
         self.deadline
@@ -105,6 +141,17 @@ pub fn NewSession<F: SessionFactory>(
     retryCnt: i64,
     ttl: i32,
 ) -> Result<Option<F::Session>, Error> {
+    NewSessionWithMetricLabel(ctx, logPrefix, logPrefix, factory, retryCnt, ttl)
+}
+
+pub fn NewSessionWithMetricLabel<F: SessionFactory>(
+    ctx: &CancellationContext,
+    logPrefix: &str,
+    metricLabel: &str,
+    factory: &mut F,
+    retryCnt: i64,
+    ttl: i32,
+) -> Result<Option<F::Session>, Error> {
     let mut last_error = None;
     for (failed_count, _) in (0..retryCnt).enumerate() {
         if let Some(error) = contextDone(ctx, last_error.as_ref()) {
@@ -112,7 +159,9 @@ pub fn NewSession<F: SessionFactory>(
         }
 
         let started = Instant::now();
-        match factory.new_session(ctx, ttl) {
+        match astersql_metrics::owner::observe_session(metricLabel, || {
+            factory.new_session(ctx, ttl)
+        }) {
             Ok(session) => {
                 log::debug!(
                     "new etcd session established for {logPrefix} in {:?}",

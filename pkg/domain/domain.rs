@@ -5916,6 +5916,30 @@ impl Domain {
             .clone()
     }
 
+    pub fn acquire_ks_runtime(
+        &self,
+        keyspace: &str,
+        holder_id: &str,
+    ) -> Result<astersql_domain_crossks::RuntimeHandle, String> {
+        self.acquire_ks_runtime_with_context(
+            &astersql_domain_crossks::Cancellation::default(),
+            keyspace,
+            holder_id,
+        )
+    }
+
+    pub fn acquire_ks_runtime_with_context(
+        &self,
+        ctx: &astersql_domain_crossks::Cancellation,
+        keyspace: &str,
+        holder_id: &str,
+    ) -> Result<astersql_domain_crossks::RuntimeHandle, String> {
+        self.cross_ks_manager()
+            .ok_or("cross keyspace manager is not installed")?
+            .acquire_with_context(ctx, keyspace, holder_id)
+            .map_err(|e| e.0)
+    }
+
     /// Read-only globals belonging to the target runtime, not this Domain.
     pub fn get_ks_global_var_accessor(
         &self,

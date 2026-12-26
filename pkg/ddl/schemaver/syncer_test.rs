@@ -362,3 +362,41 @@ fn crossks_align_schema_protocol_session_cleanup_and_child_deadline() {
     let expired = Context::Background().WithTimeout(Duration::ZERO);
     assert!(expired.WithTimeout(Duration::from_secs(1)).Done());
 }
+
+#[test]
+fn TestCrossKeyspaceSessionMetricCardinality() {
+    use astersql_domain_serverinfo as info;
+    use astersql_metrics::owner::session_series_count;
+    let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Arc::new(info::MemoryEtcdClient::default());
+    let client = Arc::new(MemoryEtcdClient::default());
+    let create = |id: &str| {
+        let mut syncer = info::NewCrossKSSyncer(
+            id.into(),
+            Arc::new(|| 0),
+            Some(server.clone()),
+            Arc::new(info::NoopMinStartTSReporter),
+            "tenant".into(),
+        );
+        syncer
+            .NewSessionAndStoreServerInfo(info::Context::Background())
+            .unwrap();
+        let schema = NewEtcdSyncer(client.clone(), id);
+        schema.Init(Context::Background()).unwrap();
+        schema.Restart(Context::Background()).unwrap();
+        schema.Close();
+        syncer.RevokeSession();
+    };
+    let samples = |label: &str| {
+        astersql_metrics::owner::SESSION_DURATION
+            .with_label_values(&[label, astersql_metrics::metrics::RetLabel::<()>(None)])
+            .get_sample_count()
+    };
+    create("virtual-1");
+    assert!(samples("server-info-syncer") >= 1);
+    assert!(samples(crate::ddlPrompt) >= 2);
+    let count = session_series_count();
+    assert!(count >= 2);
+    create("virtual-2");
+    assert_eq!(session_series_count(), count);
+}

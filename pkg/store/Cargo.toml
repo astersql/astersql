@@ -14,6 +14,7 @@ default = []
 nextgen = ["kerneltype/nextgen", "keyspace-dependency/nextgen"]
 
 [dependencies]
+astersql-util = { path = "../util" }
 astersql-store-driver = { path = "driver" }
 config-dependency = { package = "astersql-config", path = "../config" }
 etcd-client = { version = "0.19", features = ["tls"] }

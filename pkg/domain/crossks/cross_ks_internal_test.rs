@@ -720,6 +720,7 @@ fn test_runtime_retires_before_store_close() {
         result(&entered);
         assert!(mgr.get("ks").is_none());
         assert!(mgr.all_keyspaces().is_empty());
+        cancel_waiter(&mgr, &waits, "ks");
         let lookup = mgr.clone();
         let replacement = run(move || lookup.get_or_create("ks").unwrap());
         assert_eq!(result(&waits), "lookup");
@@ -920,4 +921,141 @@ fn test_runtime_partial_worker_start_failure_retires_before_retry() {
     assert!(mgr.all_keyspaces().is_empty());
     mgr.acquire("ks", "holder").unwrap().release(true);
     assert_eq!(factory.create_count.load(Ordering::SeqCst), 2);
+}
+
+fn cancel_waiter(mgr: &Arc<Manager>, waits: &Receiver<&str>, ks: &'static str) {
+    let ctx = Cancellation::default();
+    let waiter = ctx.clone();
+    let manager = mgr.clone();
+    let done = run(move || manager.acquire_with_context(&waiter, ks, "canceled").err());
+    assert_eq!(result(waits), "lookup");
+    ctx.cancel();
+    assert_eq!(result(&done), Some(ManagerError("context canceled".into())));
+}
+
+#[test]
+fn test_eager_runtime_release_canceled_before_lookup() {
+    let (mgr, factory, store, _) = new_test_manager(false, SYSTEM_KEYSPACE, "ready");
+    mgr.set_last_release_at("ready", Instant::now() - Duration::from_secs(60));
+    let ctx = Cancellation::default();
+    ctx.cancel();
+    for ks in ["ready", "missing"] {
+        assert_eq!(
+            mgr.acquire_with_context(&ctx, ks, "canceled").err(),
+            Some(ManagerError("context canceled".into()))
+        );
+    }
+    assert_eq!(mgr.all_keyspaces(), ["ready"]);
+    assert_eq!(mgr.active_holder_len("ready"), Some(0));
+    assert_eq!(factory.create_count.load(Ordering::SeqCst), 1);
+    // The canceled lookup must not refresh the original idle timestamp.
+    mgr.sweep_idle_runtimes(Duration::from_secs(30));
+    assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
+    mgr.close();
+}
+
+#[test]
+fn test_eager_runtime_release_canceled_startup_is_evictable() {
+    let ctx = Cancellation::default();
+    let cancel = ctx.clone();
+    let store = TestStore::new("cold");
+    let target = store.clone();
+    let mgr = new_manager(
+        false,
+        SYSTEM_KEYSPACE,
+        Arc::new(Factory(move |_: &str| {
+            let runtime = new_session_manager(target.clone(), TestSessPool::new());
+            let cancel = cancel.clone();
+            runtime.on_start(move || {
+                cancel.cancel();
+                Ok(())
+            });
+            Ok(runtime)
+        })),
+    );
+    assert_eq!(
+        mgr.acquire_with_context(&ctx, "cold", "creator").err(),
+        Some(ManagerError("context canceled".into()))
+    );
+    assert!(mgr.get("cold").is_some());
+    assert_eq!(mgr.active_holder_len("cold"), Some(0));
+    assert!(mgr.last_release_at_is_some("cold"));
+    mgr.sweep_idle_runtimes(Duration::ZERO);
+    assert!(mgr.all_keyspaces().is_empty());
+    assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
+    mgr.close();
+}
+
+struct IsolatedFactory {
+    attempts: AtomicUsize,
+    started: std::sync::mpsc::Sender<()>,
+    gate: Mutex<Receiver<()>>,
+}
+
+impl RuntimeFactory for IsolatedFactory {
+    fn create(&self, ks: &str) -> Result<Arc<SessionManager>, ManagerError> {
+        Ok(new_session_manager(TestStore::new(ks), TestSessPool::new()))
+    }
+
+    fn create_with_context(
+        &self,
+        ctx: &Cancellation,
+        ks: &str,
+        _: Option<&str>,
+    ) -> Result<Arc<SessionManager>, ManagerError> {
+        if ks == "cold" && self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.started.send(()).unwrap();
+            result(&self.gate.lock().unwrap());
+            return Err(ManagerError(
+                ctx.error()
+                    .map_or_else(|| "missing store".into(), |e| e.to_string()),
+            ));
+        }
+        self.create(ks)
+    }
+}
+
+#[test]
+fn test_runtime_initialization_isolation() {
+    for cancel_creator in [true, false] {
+        let (started, entered) = channel();
+        let (resume, gate) = channel();
+        let factory = Arc::new(IsolatedFactory {
+            attempts: AtomicUsize::new(0),
+            started,
+            gate: Mutex::new(gate),
+        });
+        let mgr = new_manager(false, SYSTEM_KEYSPACE, factory.clone());
+        mgr.acquire("ready", "seed").unwrap().release(false);
+        let waits = mgr.observe_waits();
+        let ctx = Cancellation::default();
+        let creator = ctx.clone();
+        let owner = mgr.clone();
+        let init = run(move || {
+            owner
+                .acquire_with_context(&creator, "cold", "creator")
+                .err()
+        });
+        result(&entered);
+        let other = mgr.clone();
+        result(&run(move || {
+            other.acquire("ready", "other").unwrap().release(false)
+        }));
+        cancel_waiter(&mgr, &waits, "cold");
+        let waiter = mgr.clone();
+        let retry = run(move || waiter.acquire("cold", "waiting").unwrap().release(false));
+        assert_eq!(result(&waits), "lookup");
+        let expected = if cancel_creator {
+            ctx.cancel();
+            "context canceled"
+        } else {
+            "missing store"
+        };
+        resume.send(()).unwrap();
+        assert_eq!(result(&init), Some(ManagerError(expected.into())));
+        result(&retry);
+        assert_eq!(factory.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(mgr.active_holder_len("cold"), Some(0));
+        mgr.close();
+    }
 }

@@ -371,6 +371,7 @@ impl CrossKSProductionRuntimeFactory {
 
     fn create_runtime(
         &self,
+        ctx: &crossks::Cancellation,
         keyspace: &str,
         server_info_id: &str,
     ) -> Result<Arc<crossks::SessionManager>, ManagerError> {
@@ -379,7 +380,9 @@ impl CrossKSProductionRuntimeFactory {
             .lock()
             .expect("target etcd cache poisoned")
             .remove(keyspace);
-        let store = (self.store_opener)(&self.pd_endpoints, keyspace)?;
+        let store = super::session_factory::open_runtime_store(ctx, || {
+            (self.store_opener)(&self.pd_endpoints, keyspace)
+        })?;
         let factory = match CanonicalSessionFactory::from_crossks_tikv_store(store.inner().clone())
         {
             Ok(factory) => factory,
@@ -499,10 +502,23 @@ impl CrossKSProductionRuntimeFactory {
 
 impl RuntimeFactory for CrossKSProductionRuntimeFactory {
     fn create(&self, keyspace: &str) -> Result<Arc<crossks::SessionManager>, ManagerError> {
-        self.create_runtime(
-            keyspace,
-            &format!("crossks-{}-{keyspace}", std::process::id()),
-        )
+        self.create_with_context(&crossks::Cancellation::default(), keyspace, None)
+    }
+
+    fn create_with_context(
+        &self,
+        ctx: &crossks::Cancellation,
+        keyspace: &str,
+        server_id: Option<&str>,
+    ) -> Result<Arc<crossks::SessionManager>, ManagerError> {
+        match server_id {
+            Some(id) => self.create_runtime(ctx, keyspace, id),
+            None => self.create_runtime(
+                ctx,
+                keyspace,
+                &format!("crossks-{}-{keyspace}", std::process::id()),
+            ),
+        }
     }
 
     fn create_with_server_info(
@@ -510,7 +526,7 @@ impl RuntimeFactory for CrossKSProductionRuntimeFactory {
         keyspace: &str,
         server_info_id: &str,
     ) -> Result<Arc<crossks::SessionManager>, ManagerError> {
-        self.create_runtime(keyspace, server_info_id)
+        self.create_runtime(&crossks::Cancellation::default(), keyspace, server_info_id)
     }
 
     fn registration_failed(&self, keyspace: &str) {

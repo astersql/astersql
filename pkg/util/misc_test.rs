@@ -88,6 +88,24 @@ fn test_loadtls_certificates_commit_baa826d() {
 #[test]
 /// 验证 `RunWithRetry`：成功重试、耗尽次数失败、以及不可重试立即返回。
 fn TestRunWithRetry() {
+    let ctx = crate::etcd::CancellationContext::new();
+    let mut attempts = 0;
+    let start = std::time::Instant::now();
+    let error = crate::misc::RunWithRetryContext(&ctx, 2, 10_000, || {
+        attempts += 1;
+        ctx.cancel();
+        (true, Some(anyhow!("retry")))
+    })
+    .unwrap_err();
+    assert!(error.is::<crate::etcd::ContextCanceled>());
+    assert_eq!(attempts, 1);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        crate::misc::RunWithRetryContext(&ctx, 1, 1, || panic!("already canceled"))
+            .unwrap_err()
+            .is::<crate::etcd::ContextCanceled>()
+    );
+
     {
         let mut cnt = 0;
         let err = RunWithRetry(3, 1, || {

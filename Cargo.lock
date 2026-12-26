@@ -2752,6 +2752,7 @@ dependencies = [
  "astersql-meta-model",
  "astersql-session-sessmgr",
  "astersql-sessionctx-variable",
+ "astersql-util",
  "uuid",
 ]
 
@@ -2791,6 +2792,7 @@ name = "astersql-domain-serverinfo"
 version = "0.1.0"
 dependencies = [
  "astersql-config",
+ "astersql-metrics",
  "astersql-util-logutil",
  "base64 0.22.1",
  "etcd-client",
@@ -10197,6 +10199,7 @@ dependencies = [
  "astersql-store-driver",
  "astersql-store-mockstore-mockstorage",
  "astersql-testkit-testsetup",
+ "astersql-util",
  "astersql-util-etcd",
  "etcd-client",
  "serial_test",
@@ -11839,6 +11842,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "astersql-config",
+ "astersql-metrics",
  "astersql-parser",
  "astersql-parser-mysql",
  "astersql-session-sessmgr",

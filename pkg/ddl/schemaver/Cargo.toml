@@ -12,6 +12,7 @@ go-package = "pkg/ddl/schemaver"
 legacy-tasks = ["task-816", "task-830"]
 
 [dependencies]
+astersql-metrics = { path = "../../metrics" }
 etcd-client = { version = "0.19", features = ["tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 "astersql-domain-serverinfo" = { package = "astersql-domain-serverinfo", path = "../../domain/serverinfo" }
@@ -20,7 +21,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 "astersql-config-kerneltype" = { package = "astersql-config-kerneltype", path = "../../config/kerneltype" }
 "astersql-ddl-logutil" = { package = "astersql-ddl-logutil", path = "../logutil" }
 "astersql-ddl-util" = { package = "astersql-ddl-util", path = "../util" }
-"astersql-metrics" = { package = "astersql-metrics", path = "../../metrics" }
 "astersql-sessionctx-vardef" = { package = "astersql-sessionctx-vardef", path = "../../sessionctx/vardef" }
 "astersql-util" = { package = "astersql-util", path = "../../util" }
 "astersql-util-disttask" = { package = "astersql-util-disttask", path = "../../util/disttask" }

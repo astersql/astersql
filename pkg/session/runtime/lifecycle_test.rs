@@ -964,3 +964,39 @@ fn crossks_job_check_shares_ordinary_runtime() {
     assert_eq!(manager.active_holder_len("tenant"), Some(0));
     manager.close();
 }
+
+#[test]
+fn crossks_canceled_store_open_skips_runtime_initialization() {
+    for (ks, owned) in [("tenant", true), ("SYSTEM", false)] {
+        let f = Fixture::new();
+        let ctx = astersql_domain_crossks::Cancellation::default();
+        let cancel = ctx.clone();
+        let storage = f.domain.storage_handle();
+        let factory = Arc::new(KeyspaceSessionFactory::with_openers(
+            Arc::new(move |keyspace| {
+                cancel.cancel();
+                Ok(super::session_factory::TargetSessionStore::new(
+                    storage.clone(),
+                    keyspace.into(),
+                    owned,
+                ))
+            }),
+            Arc::new(|_| panic!("canceled open proceeded to server registration")),
+        ));
+        factory
+            .install_on_domain(&f.domain, "source".into())
+            .unwrap();
+        assert_eq!(
+            f.domain
+                .acquire_ks_runtime_with_context(&ctx, ks, "holder")
+                .err()
+                .unwrap(),
+            "context canceled"
+        );
+        let manager = f.domain.cross_ks_manager().unwrap();
+        assert!(manager.all_keyspaces().is_empty());
+        assert_eq!(manager.active_holder_len(ks), None);
+        assert_eq!(f.kv.CloseCount(), if owned { 1 } else { 0 });
+        manager.close();
+    }
+}

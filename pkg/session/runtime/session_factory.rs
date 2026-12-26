@@ -291,9 +291,36 @@ impl crossks::InfoCache for SharedSchemaCache {
     }
 }
 
+/// Driver opens cannot be interrupted. Check again before allocating runtime
+/// resources, leaving the shared SYSTEM store under its original owner.
+pub(super) fn open_runtime_store<S: crossks::Store>(
+    ctx: &crossks::Cancellation,
+    mut open: impl FnMut() -> Result<Arc<S>, ManagerError>,
+) -> Result<Arc<S>, ManagerError> {
+    let store = astersql_store::open_with_retry_context(ctx, || {
+        open().map_err(|e| astersql_store::StoreError::other(e.0))
+    })
+    .map_err(|e| ManagerError(e.to_string()))?;
+    if let Some(error) = ctx.error() {
+        if store.close_on_runtime_shutdown() {
+            let _ = store.close();
+        }
+        return Err(ManagerError(error.to_string()));
+    }
+    Ok(store)
+}
+
 impl RuntimeFactory for KeyspaceSessionFactory {
     fn prepare(&self, keyspace: &str) -> Result<(), ManagerError> {
-        let store = (self.store)(keyspace)?;
+        self.prepare_with_context(&crossks::Cancellation::default(), keyspace)
+    }
+
+    fn prepare_with_context(
+        &self,
+        ctx: &crossks::Cancellation,
+        keyspace: &str,
+    ) -> Result<(), ManagerError> {
+        let store = open_runtime_store(ctx, || (self.store)(keyspace))?;
         let schema_store: Arc<dyn schema::SchemaStore> =
             Arc::new(schema::KvSchemaStore::from_source(store.storage.clone()));
         let mut config = DomainConfig::default();
@@ -343,7 +370,19 @@ impl RuntimeFactory for KeyspaceSessionFactory {
         Ok(())
     }
     fn create(&self, keyspace: &str) -> Result<Arc<crossks::SessionManager>, ManagerError> {
-        self.prepare(keyspace)?;
+        self.create_with_context(&crossks::Cancellation::default(), keyspace, None)
+    }
+
+    fn create_with_context(
+        &self,
+        ctx: &crossks::Cancellation,
+        keyspace: &str,
+        server_id: Option<&str>,
+    ) -> Result<Arc<crossks::SessionManager>, ManagerError> {
+        if let Some(id) = server_id {
+            return self.create_with_server_info(keyspace, id);
+        }
+        self.prepare_with_context(ctx, keyspace)?;
         self.create_with_server_info(keyspace, &uuid::Uuid::new_v4().to_string())
     }
     fn create_with_server_info(

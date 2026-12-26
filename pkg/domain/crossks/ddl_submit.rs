@@ -18,7 +18,6 @@
 // DDL Owner 是集群中唯一推进 DDL 任务的节点；notify_owner 用于唤醒其调度。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// 轮询 DDL 历史任务完成状态的间隔。
@@ -86,21 +85,7 @@ pub enum HistoryJobState {
     /// 任务以非预期状态结束。
     Unexpected(String),
 }
-#[derive(Default)]
-/// 可取消令牌：用于中断等待 DDL 完成的轮询循环。
-pub struct Cancellation {
-    cancelled: AtomicBool,
-}
-impl Cancellation {
-    /// 标记已取消。
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-    /// 查询是否已取消。
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-}
+pub use astersql_util::etcd::CancellationContext as Cancellation;
 
 /// DDL 后端抽象：解析元数据、提交 Job、通知 Owner、查询历史。
 pub trait DdlBackend: Send + Sync {

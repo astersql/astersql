@@ -747,7 +747,9 @@ fn test_domain_acquire_ks_runtime_handle() {
         .auto_id_client()
         .expect("cross-keyspace runtime must own the AutoID client");
     assert!(Arc::ptr_eq(&schema_client, &runtime_client));
-    let check = mgr.acquire(target_ks, "test/job-check").unwrap();
+    let check = mgr
+        .acquire_with_context(&Cancellation::default(), target_ks, "test/job-check")
+        .unwrap();
     assert!(Arc::ptr_eq(
         &handle.system_session_pool(),
         &check.system_session_pool()

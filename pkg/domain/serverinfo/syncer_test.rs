@@ -1297,3 +1297,36 @@ fn status_endpoint_claim_cancels_in_flight_restart() {
     finished.recv_timeout(Duration::from_secs(5)).unwrap();
     worker.join().unwrap();
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCrossKeyspaceSyncerPreservesServerStartTime() {
+    let config = ServerConfig {
+        GitHash: "start-time-test".into(),
+        ..Default::default()
+    };
+    with_config(config, || {
+        let gauge = astersql_metrics::server::SERVER_START_TIME
+            .with_label_values(&[crate::TiDBReleaseVersion, "start-time-test"]);
+        let original = gauge.get();
+        gauge.set(0.0);
+        let primary = NewSyncer(
+            "primary".into(),
+            Arc::new(|| 1),
+            None,
+            Arc::new(NoopMinStartTSReporter),
+        );
+        let start = primary.GetLocalServerInfo().StaticInfo.StartTimestamp as f64;
+        assert_eq!(gauge.get(), start);
+        gauge.set(start - 60.0);
+        let _virtual = NewCrossKSSyncer(
+            "virtual".into(),
+            Arc::new(|| 0),
+            None,
+            Arc::new(NoopMinStartTSReporter),
+            "tenant".into(),
+        );
+        assert_eq!(gauge.get(), start - 60.0);
+        gauge.set(original);
+    });
+}

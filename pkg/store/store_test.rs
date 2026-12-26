@@ -646,6 +646,32 @@ fn test_retry_open_store() {
         opens: AtomicUsize::new(0),
     });
     Register(StoreTypeMockTiKV, driver.clone()).unwrap();
+    let ctx = crate::CancellationContext::default();
+    ctx.cancel();
+    let error =
+        crate::store::new_store_with_context(&ctx, "mocktikv://dummy-store", 3, Duration::ZERO)
+            .err()
+            .unwrap();
+    assert_eq!(error.to_string(), "context canceled");
+    assert_eq!(driver.opens.load(Ordering::SeqCst), 0);
+    let ctx = crate::CancellationContext::new();
+    let mut attempts = 0;
+    let error = crate::open_with_retry_context(&ctx, || {
+        attempts += 1;
+        ctx.cancel();
+        Err::<(), _>(StoreError::new(StoreErrorKind::TxnRetryable, "retry"))
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "context canceled");
+    assert_eq!(attempts, 1);
+
+    let ctx = crate::CancellationContext::new();
+    let opened = crate::open_with_retry_context(&ctx, || {
+        ctx.cancel();
+        Ok("open completed")
+    })
+    .unwrap();
+    assert_eq!(opened, "open completed");
     let mut backoffs = Vec::new();
     assert!(
         newStoreWithRetryAndBackoff(

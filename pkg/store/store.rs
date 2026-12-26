@@ -19,11 +19,11 @@
 // 打开失败时按可重试错误分类做退避重试。同时维护 nextgen 场景下的
 // 全局 SYSTEM keyspace 存储引用。
 
+pub use astersql_util::etcd::CancellationContext;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::thread;
 use std::time::Duration;
 
 use astersql_store_driver::TiKVDriver;
@@ -366,19 +366,54 @@ pub fn newStoreWithRetryAndInterval(
     maxRetries: usize,
     retryInterval: Duration,
 ) -> Result<Option<StorageRef>, StoreError> {
-    newStoreWithRetryAndBackoff(path, maxRetries, retryInterval, thread::sleep)
+    new_store_with_context(
+        &CancellationContext::default(),
+        path,
+        maxRetries,
+        retryInterval,
+    )
 }
 
-/// Runs the store-open retry loop with an injectable backoff operation.
-///
-/// Production entry points pass `thread::sleep`; tests use this seam to verify
-/// the complete Go-compatible backoff schedule without waiting in real time.
+pub(crate) fn new_store_with_context(
+    ctx: &CancellationContext,
+    path: &str,
+    max_retries: usize,
+    interval: Duration,
+) -> Result<Option<StorageRef>, StoreError> {
+    let driver = driver_for_path(path)?;
+    retry_open(
+        ctx,
+        max_retries,
+        interval,
+        || driver.Open(path),
+        |duration| {
+            ctx.wait_backoff(duration)
+                .map_err(|e| StoreError::other(e.to_string()))
+        },
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn newStoreWithRetryAndBackoff(
     path: &str,
     maxRetries: usize,
     retryInterval: Duration,
     mut backoff: impl FnMut(Duration),
 ) -> Result<Option<StorageRef>, StoreError> {
+    let driver = driver_for_path(path)?;
+    retry_open(
+        &CancellationContext::default(),
+        maxRetries,
+        retryInterval,
+        || driver.Open(path),
+        |duration| {
+            backoff(duration);
+            Ok(())
+        },
+    )
+}
+
+fn driver_for_path(path: &str) -> Result<DriverRef, StoreError> {
     // Registry only owns the scheme. The concrete TiKV driver parses the
     // authority because client-go-compatible comma-separated PD endpoints are
     // not representable by the generic URL parser.
@@ -397,6 +432,28 @@ pub(crate) fn newStoreWithRetryAndBackoff(
         ))
     })?;
 
+    Ok(driver)
+}
+
+/// The runtime may supply a TLS-configured opener instead of a registry driver.
+pub fn open_with_retry_context<T>(
+    ctx: &CancellationContext,
+    open: impl FnMut() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    retry_open(ctx, DEFAULT_MAX_RETRIES, RETRY_INTERVAL, open, |duration| {
+        ctx.wait_backoff(duration)
+            .map_err(|e| StoreError::other(e.to_string()))
+    })?
+    .ok_or_else(|| StoreError::other("default retry count unexpectedly produced no storage"))
+}
+
+fn retry_open<T>(
+    ctx: &CancellationContext,
+    maxRetries: usize,
+    retryInterval: Duration,
+    mut open: impl FnMut() -> Result<T, StoreError>,
+    mut backoff: impl FnMut(Duration) -> Result<(), StoreError>,
+) -> Result<Option<T>, StoreError> {
     if maxRetries == 0 {
         return Ok(None);
     }
@@ -404,14 +461,17 @@ pub(crate) fn newStoreWithRetryAndBackoff(
     // 可重试错误则按 attempt 倍数休眠后继续；不可重试则立即返回。
     let mut last_error = None;
     for attempt in 1..=maxRetries {
-        match driver.Open(path) {
+        if let Some(error) = ctx.error() {
+            return Err(StoreError::other(error.to_string()));
+        }
+        match open() {
             Ok(storage) => return Ok(Some(storage)),
             Err(error) => {
                 if !isNewStoreRetryableError(Some(&error)) {
                     return Err(error);
                 }
                 last_error = Some(error);
-                backoff(retryInterval.saturating_mul(attempt as u32));
+                backoff(retryInterval.saturating_mul(attempt as u32))?;
             }
         }
     }
@@ -540,8 +600,17 @@ pub fn BuildStoragePath(store: &str, path: &str, keyspaceName: &str) -> String {
 
 /// 按全局配置构造路径并打开存储。
 pub fn InitStorage(keyspaceName: &str) -> Result<StorageRef, StoreError> {
+    InitStorageWithContext(&CancellationContext::default(), keyspaceName)
+}
+
+pub fn InitStorageWithContext(
+    ctx: &CancellationContext,
+    keyspaceName: &str,
+) -> Result<StorageRef, StoreError> {
     let cfg = config::get_global_config();
-    New(&BuildStoragePath(&cfg.store, &cfg.path, keyspaceName))
+    let path = BuildStoragePath(&cfg.store, &cfg.path, keyspaceName);
+    let driver = driver_for_path(&path)?;
+    open_with_retry_context(ctx, || driver.Open(&path))
 }
 
 /// Clears package globals between integration tests. Production code never

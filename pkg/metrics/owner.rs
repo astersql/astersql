@@ -26,6 +26,22 @@ use crate::*;
 /// 新建 owner session 的耗时直方图。
 pub static mut NEW_SESSION_HISTOGRAM: Option<prometheus::HistogramVec> = None;
 
+// Registration and early observations must use the same collector.
+pub static SESSION_DURATION: std::sync::LazyLock<prometheus::HistogramVec> =
+    std::sync::LazyLock::new(|| {
+        metricscommon::NewHistogramVec(
+            prometheus::HistogramOpts {
+                Namespace: "tidb",
+                Subsystem: "owner",
+                Name: "new_session_duration_seconds",
+                Help: "Bucketed histogram of processing time (s) of new session.",
+                // 保留 Go 的指数桶：从 0.5ms 起翻倍 22 次，覆盖到约 1048 秒。
+                Buckets: prometheus::ExponentialBuckets(0.0005, 2.0, 22),
+            },
+            &[LblType, LblResult],
+        )
+    });
+
 /// watch 因 watcher 关闭而结束。
 pub const WATCHER_CLOSED: &str = "watcher_closed";
 /// watch 被主动取消。
@@ -50,17 +66,7 @@ pub static mut CAMPAIGN_OWNER_COUNTER: Option<prometheus::CounterVec> = None;
 // static mut 仅用于呈现 Go 包级赋值；真实实现应使用 OnceLock 避免并发初始化的数据竞争。
 /// 初始化本文件全部 owner 相关指标。
 pub unsafe fn init_owner_metrics() {
-    NEW_SESSION_HISTOGRAM = Some(metricscommon::NewHistogramVec(
-        prometheus::HistogramOpts {
-            Namespace: "tidb",
-            Subsystem: "owner",
-            Name: "new_session_duration_seconds",
-            Help: "Bucketed histogram of processing time (s) of new session.",
-            // 保留 Go 的指数桶：从 0.5ms 起翻倍 22 次，覆盖到约 1048 秒。
-            Buckets: prometheus::ExponentialBuckets(0.0005, 2.0, 22),
-        },
-        &[LblType, LblResult],
-    ));
+    NEW_SESSION_HISTOGRAM = Some(SESSION_DURATION.clone());
 
     WATCH_OWNER_COUNTER = Some(metricscommon::NewCounterVec(
         prometheus::CounterOpts {
@@ -81,4 +87,23 @@ pub unsafe fn init_owner_metrics() {
         },
         &[LblType, LblResult],
     ));
+}
+
+/// Record each lease attempt independently of the instance-specific log prefix.
+pub fn observe_session<T, E>(component: &str, open: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let start = std::time::Instant::now();
+    let result = open();
+    SESSION_DURATION
+        .with_label_values(&[component, crate::metrics::RetLabel(result.as_ref().err())])
+        .observe(start.elapsed().as_secs_f64());
+    result
+}
+
+pub fn session_series_count() -> usize {
+    use ::prometheus::core::Collector;
+    SESSION_DURATION
+        .collect()
+        .iter()
+        .map(|family| family.get_metric().len())
+        .sum()
 }

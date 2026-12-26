@@ -105,6 +105,17 @@ pub static mut GOGC: Option<prometheus::Gauge> = None;
 pub static mut ConnIdleDurationHistogram: Option<prometheus::HistogramVec> = None;
 /// 服务器信息（值为启动时间戳秒）。
 pub static mut ServerInfo: Option<prometheus::GaugeVec> = None;
+
+// Registration and early observations must use the same collector.
+pub static SERVER_START_TIME: std::sync::LazyLock<prometheus::GaugeVec> =
+    std::sync::LazyLock::new(|| {
+        gauge_vec(
+            "server",
+            "info",
+            "Indicate the tidb server info, and the value is the start timestamp (s).",
+            &[LblVersion, LblHash],
+        )
+    });
 /// 当前并发执行会话占用的 Token 数。
 pub static mut TokenGauge: Option<prometheus::Gauge> = None;
 /// 配置项状态。
@@ -517,12 +528,7 @@ pub fn InitServerMetrics() {
             prometheus::ExponentialBuckets(0.0005, 2.0, 29),
             &[LblInTxn],
         ));
-        ServerInfo = Some(gauge_vec(
-            "server",
-            "info",
-            "Indicate the tidb server info, and the value is the start timestamp (s).",
-            &[LblVersion, LblHash],
-        ));
+        ServerInfo = Some(SERVER_START_TIME.clone());
         TokenGauge = Some(gauge(
             "server",
             "tokens",

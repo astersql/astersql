@@ -574,14 +574,22 @@ pub fn NewSyncerWithOptions(
     reporter: Arc<dyn MinStartTSReporter>,
     options: &[SyncerOption],
 ) -> Box<Syncer> {
-    newSyncer(
+    let syncer = newSyncer(
         uuid,
         server_id_getter,
         etcd_client,
         reporter,
         String::new(),
         options,
-    )
+    );
+    let info = syncer.GetLocalServerInfo();
+    astersql_metrics::server::SERVER_START_TIME
+        .with_label_values(&[
+            crate::TiDBReleaseVersion,
+            info.StaticInfo.VersionInfo.GitHash.as_str(),
+        ])
+        .set(info.StaticInfo.StartTimestamp as f64);
+    syncer
 }
 
 /// 创建跨 keyspace（cross-KS）Syncer，写入假定目标 keyspace。
@@ -696,11 +704,12 @@ impl Syncer {
         }
         // 先清同地址陈旧节点，再建立 session 并落盘。
         self.cleanupStaleServerAndOwnerInfo(context.clone());
-        let lease = self
-            .etcdCli
-            .as_ref()
-            .expect("etcd checked above")
-            .GrantLease(&context, 45)?;
+        let lease = astersql_metrics::owner::observe_session("server-info-syncer", || {
+            self.etcdCli
+                .as_ref()
+                .expect("etcd checked above")
+                .GrantLease(&context, 45)
+        })?;
         self.session = Some(Session::WithLease(45, lease));
         self.tryClaimStatusEndpoint(&context);
         if let Err(error) = self.StoreServerInfo(context) {

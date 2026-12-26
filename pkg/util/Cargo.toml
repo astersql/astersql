@@ -14,6 +14,7 @@ name = "security_2_aster_unit_test"
 path = "security_formal_aster_unit_test.rs"
 
 [dependencies]
+astersql-metrics = { path = "../metrics" }
 anyhow = "1"
 crossbeam-channel = "0.5"
 fail = { version = "0.5", features = ["failpoints"] }

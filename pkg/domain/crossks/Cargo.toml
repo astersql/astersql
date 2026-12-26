@@ -12,6 +12,7 @@ go-package = "pkg/domain/crossks"
 legacy-tasks = ["task-928", "task-1310"]
 
 [dependencies]
+astersql-util = { path = "../../util" }
 astersql-kv = { path = "../../kv" }
 astersql-meta = { path = "../../meta" }
 astersql-meta-autoid = { path = "../../meta/autoid" }

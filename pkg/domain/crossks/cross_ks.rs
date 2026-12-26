@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::{AlterTableModeTarget, Cancellation, DdlClient, SchemaCoordinator};
@@ -131,6 +131,26 @@ impl Drop for ServerInfoRegistration {
 }
 /// 按 keyspace 创建 SessionManager 的工厂。
 pub trait RuntimeFactory: Send + Sync {
+    fn prepare_with_context(
+        &self,
+        _ctx: &Cancellation,
+        keyspace: &str,
+    ) -> Result<(), ManagerError> {
+        self.prepare(keyspace)
+    }
+
+    fn create_with_context(
+        &self,
+        _ctx: &Cancellation,
+        keyspace: &str,
+        server_id: Option<&str>,
+    ) -> Result<Arc<SessionManager>, ManagerError> {
+        match server_id {
+            Some(id) => self.create_with_server_info(keyspace, id),
+            None => self.create(keyspace),
+        }
+    }
+
     /// Prepare the target Store and pool before publishing virtual server info.
     fn prepare(&self, _keyspace: &str) -> Result<(), ManagerError> {
         Ok(())
@@ -230,7 +250,16 @@ struct RegisteredRuntimeFactory {
 
 impl RuntimeFactory for RegisteredRuntimeFactory {
     fn create(&self, keyspace: &str) -> Result<Arc<SessionManager>, ManagerError> {
-        self.inner.prepare(keyspace)?;
+        self.create_with_context(&Cancellation::default(), keyspace, None)
+    }
+
+    fn create_with_context(
+        &self,
+        ctx: &Cancellation,
+        keyspace: &str,
+        _: Option<&str>,
+    ) -> Result<Arc<SessionManager>, ManagerError> {
+        self.inner.prepare_with_context(ctx, keyspace)?;
         let etcd = match (self.etcd)(keyspace) {
             Ok(etcd) => etcd,
             Err(error) => {
@@ -264,7 +293,7 @@ impl RuntimeFactory for RegisteredRuntimeFactory {
             .server_info_id();
         let manager = self
             .inner
-            .create_with_server_info(keyspace, &server_info_id)?;
+            .create_with_context(ctx, keyspace, Some(&server_info_id))?;
         let store = manager.store();
         manager.on_start(move || registered.start(store));
         registration.into_runtime(&manager);
@@ -329,7 +358,7 @@ enum RuntimeState {
 struct RuntimeEntry {
     state: RuntimeState,
     // Unique per reservation, even when a factory returns the same Arc again.
-    done: Arc<Condvar>,
+    done: Arc<Cancellation>,
     session_manager: Option<Arc<SessionManager>>,
     active_holders: HashSet<String>,
     last_release_at: Option<Instant>,
@@ -341,6 +370,8 @@ impl RuntimeEntry {
             .filter(|_| self.state != RuntimeState::Closing)
     }
     fn drain(&mut self) -> Arc<SessionManager> {
+        // Startup and teardown have separate broadcast signals.
+        self.done = Arc::new(Cancellation::default());
         self.state = RuntimeState::Draining;
         self.session_manager.clone().expect("ready runtime")
     }
@@ -431,13 +462,15 @@ impl Manager {
             if let Some(tx) = &state.before_wait {
                 let _ = tx.send("close");
             }
-            state = done.wait(state).unwrap();
+            drop(state);
+            Cancellation::default().wait_for_done(&done).unwrap();
+            state = self.state.lock().unwrap();
         }
     }
 
     fn remove_entry(&self, ks: &str) {
         let entry = self.state.lock().unwrap().runtimes.remove(ks).unwrap();
-        entry.done.notify_all();
+        entry.done.cancel();
     }
 
     fn close_entry(&self, ks: &str, runtime: Arc<SessionManager>) {
@@ -517,13 +550,17 @@ impl Manager {
     // Holders wait until the creator has registered itself and all workers.
     fn lookup(
         &self,
+        ctx: &Cancellation,
         ks: &str,
         holder: Option<&str>,
-    ) -> Result<(Arc<SessionManager>, Arc<Condvar>), ManagerError> {
+    ) -> Result<(Arc<SessionManager>, Arc<Cancellation>), ManagerError> {
         self.validate_target_keyspace(ks)?;
         let closed = || ManagerError("cross keyspace runtime manager is closed".into());
         let mut state = self.state.lock().unwrap();
         loop {
+            if let Some(error) = ctx.error() {
+                return Err(ManagerError(error.to_string()));
+            }
             let shutting_down = self.closed.load(Ordering::Acquire);
             if shutting_down && holder.is_some() {
                 return Err(closed());
@@ -551,10 +588,13 @@ impl Manager {
             if let Some(tx) = &state.before_wait {
                 let _ = tx.send("lookup");
             }
-            state = done.wait(state).unwrap();
+            drop(state);
+            ctx.wait_for_done(&done)
+                .map_err(|e| ManagerError(e.to_string()))?;
+            state = self.state.lock().unwrap();
         }
 
-        let done = Arc::new(Condvar::new());
+        let done = Arc::new(Cancellation::default());
         state.runtimes.insert(
             ks.into(),
             RuntimeEntry {
@@ -568,7 +608,7 @@ impl Manager {
         drop(state);
         let runtime = self
             .factory
-            .create(ks)
+            .create_with_context(ctx, ks, None)
             .inspect_err(|_| self.remove_entry(ks))?;
         let mut state = self.state.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
@@ -586,25 +626,39 @@ impl Manager {
         let mut state = self.state.lock().unwrap();
         let entry = state.runtimes.get_mut(ks).unwrap();
         let shutdown = self.closed.load(Ordering::Acquire);
-        if !shutdown {
-            if let Some(id) = holder {
-                entry.active_holders.insert(id.to_owned());
-            }
+        let canceled = ctx.error();
+        if shutdown || canceled.is_some() {
+            entry.last_release_at = Some(Instant::now());
+        } else if let Some(id) = holder {
+            entry.active_holders.insert(id.to_owned());
         }
         entry.state = RuntimeState::Ready;
-        done.notify_all();
+        done.cancel();
         if shutdown {
             return Err(closed());
+        }
+        if let Some(error) = canceled {
+            return Err(ManagerError(error.to_string()));
         }
         Ok((runtime, done))
     }
 
     pub fn get_or_create(&self, keyspace: &str) -> Result<Arc<SessionManager>, ManagerError> {
-        self.lookup(keyspace, None).map(|(runtime, _)| runtime)
+        self.lookup(&Cancellation::default(), keyspace, None)
+            .map(|(runtime, _)| runtime)
     }
 
     pub fn acquire(
         self: &Arc<Self>,
+        keyspace: &str,
+        holder_id: &str,
+    ) -> Result<RuntimeHandle, ManagerError> {
+        self.acquire_with_context(&Cancellation::default(), keyspace, holder_id)
+    }
+
+    pub fn acquire_with_context(
+        self: &Arc<Self>,
+        ctx: &Cancellation,
         keyspace: &str,
         holder_id: &str,
     ) -> Result<RuntimeHandle, ManagerError> {
@@ -613,7 +667,7 @@ impl Manager {
                 "cross keyspace runtime holderID must not be empty".into(),
             ));
         }
-        let (session_manager, reservation) = self.lookup(keyspace, Some(holder_id))?;
+        let (session_manager, reservation) = self.lookup(ctx, keyspace, Some(holder_id))?;
         Ok(RuntimeHandle {
             manager: Arc::downgrade(self),
             target_keyspace: keyspace.into(),
@@ -770,7 +824,7 @@ pub struct RuntimeHandle {
     target_keyspace: String,
     holder_id: String,
     session_manager: Arc<SessionManager>,
-    reservation: Arc<Condvar>,
+    reservation: Arc<Cancellation>,
     released: std::sync::Once,
 }
 impl RuntimeHandle {
