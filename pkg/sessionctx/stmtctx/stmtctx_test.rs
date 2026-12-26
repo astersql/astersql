@@ -125,6 +125,7 @@ fn test_logical_plan_build_state_restore() {
     sc.InsertLogicalPlanLockTableID(1);
     sc.SetUseDynamicPruneMode(true);
     sc.SetLogicalPlanViewDepth(2);
+    sc.SetIgnoreCalcFoundRows(false);
     sc.InsertLogicalPlanColumnReference(7);
     sc.PlanCacheTracker
         .SetCacheType(PlanCacheType::SessionNonPrepared);
@@ -140,9 +141,11 @@ fn test_logical_plan_build_state_restore() {
     sc.InsertLogicalPlanLockTableID(2);
     sc.SetUseDynamicPruneMode(false);
     sc.SetLogicalPlanViewDepth(9);
+    sc.SetIgnoreCalcFoundRows(true);
     sc.InsertLogicalPlanColumnReference(9);
     sc.PlanCacheTracker.SetSkipPlanCache("candidate reason");
     sc.RestoreLogicalPlanBuildState(&state);
+    assert!(!sc.IgnoreCalcFoundRows());
 
     assert_eq!(1, sc.GetWarnings().len());
     assert_eq!(

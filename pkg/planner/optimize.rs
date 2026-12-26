@@ -924,7 +924,13 @@ fn optimizeNoCacheInner(
                 .with_node(|stmt| {
                     stmt.as_any()
                         .downcast_ref::<ast::SelectStmt>()
-                        .is_some_and(|s| s.SelectStmtOpts.CalcFoundRows)
+                        .is_some_and(|s| {
+                            s.SelectIntoOpt.is_some()
+                                || core::calc_found_rows::should_calc_found_rows(
+                                    sctx.GetSessionVars(),
+                                    s,
+                                )
+                        })
                 })
                 .unwrap_or(false)
             {

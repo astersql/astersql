@@ -87,12 +87,26 @@ pub(crate) fn BuildBorrowedResultSetNode(
     ctx: &dyn crate::context::Context,
     node: &dyn crate::ast::Node,
 ) -> Result<logicalop::LogicalPlanRef, expression::Error> {
-    crate::calc_found_rows::CheckSQLCalcFoundRows(node)
+    crate::calc_found_rows::preprocess(Some(builder.ctx.GetSessionVars()), node)
         .map_err(|err| expression::errors::New(err.to_string()))?;
+    builder.handleHelper.pushMap();
+    // A subquery is built through this same callback.  Preserve the CTEs that
+    // are visible in its outer query while isolating any CTEs declared by the
+    // subquery itself.
+    let mut ctes = builder.runtimeCTEs.clone().unwrap_or_default();
+    let previous_ctes = std::mem::replace(&mut builder.runtimeCTEs, Some(ctes.clone()));
+    let plan_result = build_query_node_with_ctes(builder, ctx, node, &mut ctes);
+    builder.runtimeCTEs = previous_ctes;
+    let mut plan = plan_result?;
     let mut count = None;
     if let Some(select) = node.as_any().downcast_ref::<crate::ast::SelectStmt>()
-        && select.SelectStmtOpts.CalcFoundRows
+        && crate::calc_found_rows::should_calc_found_rows(builder.ctx.GetSessionVars(), select)
     {
+        // The data branch may have triggered view fallback. Only the independent
+        // count branch needs fresh bindings for the shared AST.
+        builder.colMapper.clear();
+        builder.correlatedAggMapper.clear();
+        builder.currentBlockExpand = None;
         let mut unlimited = crate::copy_select_clauses(select);
         unlimited.SelectStmtOpts.CalcFoundRows = false;
         unlimited.Limit = None;
@@ -132,18 +146,7 @@ pub(crate) fn BuildBorrowedResultSetNode(
         ]));
         projection.SetChildren(vec![aggregate]);
         count = Some(Box::new(projection) as logicalop::LogicalPlanRef);
-        builder.colMapper.clear();
-        builder.correlatedAggMapper.clear();
     }
-    builder.handleHelper.pushMap();
-    // A subquery is built through this same callback.  Preserve the CTEs that
-    // are visible in its outer query while isolating any CTEs declared by the
-    // subquery itself.
-    let mut ctes = builder.runtimeCTEs.clone().unwrap_or_default();
-    let previous_ctes = std::mem::replace(&mut builder.runtimeCTEs, Some(ctes.clone()));
-    let plan_result = build_query_node_with_ctes(builder, ctx, node, &mut ctes);
-    builder.runtimeCTEs = previous_ctes;
-    let mut plan = plan_result?;
     plan.base_mut().found_rows_plan = count;
     // Go runs RecheckCTE after the complete logical tree has been built.  The
     // outermost marker controls whether predicates from CTE consumers may be

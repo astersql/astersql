@@ -366,6 +366,7 @@ pub struct LogicalPlanBuildState {
     lockTableIDs: HashSet<i64>,
     tblInfo2UnionScan: Vec<(Arc<TableInfo>, bool)>,
     useDynamicPruneMode: bool,
+    ignoreCalcFoundRows: bool,
     viewDepth: i32,
     colRefFromUpdatePlan: FastIntSet,
     planCacheUseCache: bool,
@@ -382,6 +383,7 @@ struct LogicalPlanMutableState {
     lock_table_ids: HashSet<i64>,
     tbl_info_to_union_scan: Vec<(Arc<TableInfo>, bool)>,
     use_dynamic_prune_mode: bool,
+    ignore_calc_found_rows: bool,
     view_depth: i32,
     col_ref_from_update_plan: FastIntSet,
 }
@@ -394,6 +396,7 @@ impl Default for LogicalPlanMutableState {
             lock_table_ids: HashSet::new(),
             tbl_info_to_union_scan: Vec::new(),
             use_dynamic_prune_mode: false,
+            ignore_calc_found_rows: false,
             view_depth: 0,
             col_ref_from_update_plan: FastIntSet::default(),
         }
@@ -876,6 +879,7 @@ impl StatementContext {
             lockTableIDs: state.lock_table_ids.clone(),
             tblInfo2UnionScan: state.tbl_info_to_union_scan.clone(),
             useDynamicPruneMode: state.use_dynamic_prune_mode,
+            ignoreCalcFoundRows: state.ignore_calc_found_rows,
             viewDepth: state.view_depth,
             colRefFromUpdatePlan: state.col_ref_from_update_plan.Copy(),
             planCacheUseCache: use_cache,
@@ -899,6 +903,7 @@ impl StatementContext {
         current.lock_table_ids = state.lockTableIDs.clone();
         current.tbl_info_to_union_scan = state.tblInfo2UnionScan.clone();
         current.use_dynamic_prune_mode = state.useDynamicPruneMode;
+        current.ignore_calc_found_rows = state.ignoreCalcFoundRows;
         current.view_depth = state.viewDepth;
         current
             .col_ref_from_update_plan
@@ -982,6 +987,20 @@ impl StatementContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .use_dynamic_prune_mode = enabled;
     }
+    pub fn SetIgnoreCalcFoundRows(&self, ignore: bool) {
+        self.logicalPlanBuild
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ignore_calc_found_rows = ignore;
+    }
+
+    pub fn IgnoreCalcFoundRows(&self) -> bool {
+        self.logicalPlanBuild
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ignore_calc_found_rows
+    }
+
     /// 设置当前视图展开深度。
     pub fn SetLogicalPlanViewDepth(&self, depth: i32) {
         self.logicalPlanBuild

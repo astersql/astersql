@@ -214,3 +214,43 @@ fn sql_calc_found_rows_builds_independent_count_even_for_limit_zero() {
     assert_eq!(physical.schema().Len(), 2);
     assert_eq!(physical.children()[1].schema().Len(), 1);
 }
+
+#[test]
+fn sql_calc_found_rows_noop_skips_count_branch() {
+    crate::InstallPlannerExpressionFactory().unwrap();
+    let context: base::ContextRef = Arc::new(TestPlanContext {
+        plan_id: AtomicI32::new(0),
+        session_vars: Default::default(),
+        expr_ctx: exprstatic_dependency::NewExprContext(Vec::new()),
+        builtin_function_usage: Default::default(),
+    });
+    context
+        .GetSessionVars()
+        .SetHintSystemVarWithOldState("tidb_enable_noop_functions", "WARN")
+        .unwrap();
+    let node = crate::ast::NodeRef::new(
+        parser_dependency::Parser::with_dialect(crate::ast::SqlDialect::MySQL)
+            .ParseOneStmt("select SQL_CALC_FOUND_ROWS rand() as a limit 1", "", "")
+            .unwrap(),
+    );
+    let (mut builder, _) = crate::NewPlanBuilder().Init(
+        context.clone(),
+        infoschema_dependency::infoschema::MockInfoSchema(Vec::new()),
+        hint_dependency::NewQBHintHandler(None),
+    );
+    let plan = builder
+        .buildResultSetNode(crate::context::TODO(), &node, false)
+        .unwrap();
+    assert!(plan.base().found_rows_plan.is_none());
+    assert_eq!(context.GetSessionVars().StmtCtx.GetWarnings().len(), 1);
+    node.with_node(|stmt| {
+        assert!(
+            stmt.as_any()
+                .downcast_ref::<crate::ast::SelectStmt>()
+                .unwrap()
+                .SelectStmtOpts
+                .CalcFoundRows
+        );
+    })
+    .unwrap();
+}

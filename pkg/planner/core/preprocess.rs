@@ -33,7 +33,25 @@ pub fn CheckSelectLockTargets(
     in_restricted_sql: bool,
     in_mview_maintenance: bool,
 ) -> std::result::Result<HashSet<i64>, SharedError> {
-    let modifier = crate::calc_found_rows::CheckSQLCalcFoundRows(statement);
+    check_select_lock_targets(
+        None,
+        statement,
+        current_db,
+        lookup_table,
+        in_restricted_sql,
+        in_mview_maintenance,
+    )
+}
+
+pub fn check_select_lock_targets(
+    vars: Option<&variable_dependency::session::SessionVars>,
+    statement: &dyn ast::Node,
+    current_db: &str,
+    lookup_table: impl Fn(&str, &str) -> Option<model_dependency::TableInfo>,
+    in_restricted_sql: bool,
+    in_mview_maintenance: bool,
+) -> std::result::Result<HashSet<i64>, SharedError> {
+    let modifier = crate::calc_found_rows::preprocess(vars, statement);
     let mut visitor = SelectLockVisitor {
         root: statement.as_any().downcast_ref(),
         current_db,

@@ -1698,7 +1698,11 @@ impl ConcreteSession {
             self.calculating_found_rows.replace(true),
         );
         let mut result = self.execute_full_relational_select(&unlimited)?;
-        result.found_rows.total = Some(result.rows.len() as u64);
+        // View expansion can switch to noop while evaluating the data branch.
+        // Keep that result and let EOF publish only the limited row count.
+        if !self.session_vars.StmtCtx.IgnoreCalcFoundRows() {
+            result.found_rows.total = Some(result.rows.len() as u64);
+        }
         result.rows = super::query::execute_relational_limit(result.rows.into(), window)?.into();
         Ok(result)
     }
@@ -3861,7 +3865,10 @@ impl ConcreteSession {
                 } else {
                     rows
                 };
-                if select.SelectStmtOpts.CalcFoundRows {
+                if astersql_planner_core::calc_found_rows::should_calc_found_rows(
+                    &self.session_vars,
+                    select,
+                ) {
                     result.found_rows.total =
                         self.buffered_calc_found_rows(select)?.found_rows.total;
                 }
@@ -3913,7 +3920,10 @@ impl ConcreteSession {
                      enhanced mode is enabled",
                 ));
             }
-            if select.SelectStmtOpts.CalcFoundRows {
+            if astersql_planner_core::calc_found_rows::should_calc_found_rows(
+                &self.session_vars,
+                select,
+            ) {
                 return self.buffered_calc_found_rows(select).map(Some);
             }
             if let Some(result) = self.execute_information_schema_select(select)? {
@@ -4513,6 +4523,8 @@ impl ConcreteSession {
             self.mdl_autocommit_write.set(true);
         }
         let changed = self.refresh_plan_cache_tables(&mut metadata, read_only)?;
+        astersql_planner_core::calc_found_rows::revalidate(&self.session_vars, parsed.as_ref())
+            .map_err(|error| SessionError::with_source(error.to_string(), error))?;
         let lock_failed = metadata.MetadataLockFailed();
         if changed {
             let mut state = self.state.borrow_mut();
@@ -4681,7 +4693,7 @@ impl ConcreteSession {
         metadata.StmtCacheable =
             skip_reason.is_none() && partial_index_cacheable && partition_cacheable;
         let schema_key = self.plan_cache_schema_key(&mut metadata, parsed.as_ref(), plan_cache);
-        let planned = !changed && {
+        let planned = !changed && !self.session_vars.StmtCtx.IgnoreCalcFoundRows() && {
             let state = self.state.borrow();
             state.prepared_by_name.values().any(|candidate| {
                 candidate.planned
@@ -4710,6 +4722,7 @@ impl ConcreteSession {
                 ));
         }
         let cache_allowed = plan_cache
+            && !self.session_vars.StmtCtx.IgnoreCalcFoundRows()
             && !changed
             && skip_reason.is_none()
             && partial_index_cacheable
@@ -4756,9 +4769,6 @@ impl ConcreteSession {
             Ok(None) => {}
             Err(error) => execution = Err(error),
         }
-        if from_plan_cache {
-            GetPlanCacheHitCounter(false).inc();
-        }
         if record_set.is_some() {
             self.record_statement_metric(parsed.as_ref());
         }
@@ -4781,6 +4791,10 @@ impl ConcreteSession {
                     }
                 }
             }
+        }
+        from_plan_cache &= !self.session_vars.StmtCtx.IgnoreCalcFoundRows();
+        if from_plan_cache {
+            GetPlanCacheHitCounter(false).inc();
         }
         let planner_warnings = self
             .session_vars
@@ -4807,6 +4821,7 @@ impl ConcreteSession {
                 && let Some(prepared) = state.prepared_by_name.get_mut(&name)
             {
                 prepared.planned = plan_cache
+                    && !self.session_vars.StmtCtx.IgnoreCalcFoundRows()
                     && !lock_failed
                     && skip_reason.is_none()
                     && partial_index_cacheable
@@ -5030,6 +5045,7 @@ impl ConcreteSession {
                 explain.map_or("", |explain| explain.Format.as_str()),
             );
             self.session_vars.StmtCtx.ResetDistSQLFromCache();
+            self.session_vars.StmtCtx.SetIgnoreCalcFoundRows(false);
             self.state.borrow_mut().statement_txn_start_ts = 0;
             let full_rollback = statement
                 .as_any()
@@ -5079,12 +5095,6 @@ impl ConcreteSession {
             } else {
                 None
             };
-            let non_prepared_cache_hit = non_prepared_cache_key.as_ref().is_some_and(|key| {
-                self.state
-                    .borrow()
-                    .non_prepared_plan_cache_keys
-                    .contains(key)
-            });
             let is_show_warnings = statement
                 .as_any()
                 .downcast_ref::<ast::ShowStmt>()
@@ -5322,8 +5332,12 @@ impl ConcreteSession {
                 );
                 if let Some(key) = non_prepared_cache_key {
                     let mut state = self.state.borrow_mut();
-                    state.non_prepared_plan_cache_keys.insert(key);
-                    state.last_plan_from_cache = non_prepared_cache_hit;
+                    if self.session_vars.StmtCtx.IgnoreCalcFoundRows() {
+                        state.last_plan_from_cache = false;
+                    } else {
+                        state.last_plan_from_cache =
+                            !state.non_prepared_plan_cache_keys.insert(key);
+                    }
                 }
             }
             self.log_general_query(statement.as_ref(), observed_sql);

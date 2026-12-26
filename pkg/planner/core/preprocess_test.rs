@@ -369,3 +369,74 @@ fn sql_calc_found_rows_placement_and_repeatability() {
     .unwrap_err();
     assert!(err.to_string().contains("missing_t"));
 }
+
+#[test]
+fn test_should_calc_found_rows_commit_17da27f() {
+    use crate::calc_found_rows::{check_view, preprocess, revalidate, should_calc_found_rows};
+    let parse = |sql: &str| {
+        parser_dependency::Parser::with_dialect(crate::ast::SqlDialect::MySQL)
+            .ParseOneStmt(sql, "", "")
+            .unwrap()
+    };
+    let vars = variable_dependency::session::SessionVars::default();
+    let sc = &vars.StmtCtx;
+    let native = parse("select SQL_CALC_FOUND_ROWS 1 order by rand() limit 1");
+    let select = native
+        .as_any()
+        .downcast_ref::<crate::ast::SelectStmt>()
+        .unwrap();
+    let view = parse("select SQL_CALC_FOUND_ROWS 1 order by rand()");
+    for mode in ["ON", "WARN", "OFF"] {
+        vars.SetHintSystemVarWithOldState("tidb_enable_noop_functions", mode)
+            .unwrap();
+        sc.SetIgnoreCalcFoundRows(false);
+        sc.SetWarnings(Vec::new());
+        preprocess(Some(&vars), native.as_ref()).unwrap();
+        assert!(should_calc_found_rows(&vars, select));
+        assert!(sc.GetWarnings().is_empty());
+        let baseline = sc.SaveLogicalPlanBuildState();
+        for _ in 0..2 {
+            sc.RestoreLogicalPlanBuildState(&baseline);
+            assert!(should_calc_found_rows(&vars, select));
+            for _ in 0..2 {
+                assert_eq!(
+                    check_view(Some(&vars), view.as_ref()).is_err(),
+                    mode == "OFF"
+                );
+            }
+            assert_eq!(should_calc_found_rows(&vars, select), mode == "OFF");
+            assert_eq!(sc.GetWarnings().len(), usize::from(mode == "WARN"));
+        }
+        for sql in [
+            "select SQL_CALC_FOUND_ROWS 1 union all select 2",
+            "select SQL_CALC_FOUND_ROWS 1 for update",
+            "select SQL_CALC_FOUND_ROWS row_number() over ()",
+            "insert into t select SQL_CALC_FOUND_ROWS 1",
+            "create view v as select SQL_CALC_FOUND_ROWS 1",
+            "select SQL_CALC_FOUND_ROWS @x:=1",
+            "select SQL_CALC_FOUND_ROWS nextval(seq)",
+        ] {
+            sc.RestoreLogicalPlanBuildState(&baseline);
+            let stmt = parse(sql);
+            assert_eq!(
+                preprocess(Some(&vars), stmt.as_ref()).is_err(),
+                mode == "OFF",
+                "{sql}"
+            );
+            assert_eq!(
+                revalidate(&vars, stmt.as_ref()).is_err(),
+                mode == "OFF",
+                "{sql}"
+            );
+            assert_eq!(sc.IgnoreCalcFoundRows(), mode != "OFF");
+            assert_eq!(sc.GetWarnings().len(), usize::from(mode == "WARN"));
+        }
+        for sql in [
+            "select (select SQL_CALC_FOUND_ROWS 1)",
+            "select 1 union all select SQL_CALC_FOUND_ROWS 2",
+        ] {
+            let err = preprocess(Some(&vars), parse(sql).as_ref()).unwrap_err();
+            assert!(err.to_string().contains(":1234]"), "{err}");
+        }
+    }
+}

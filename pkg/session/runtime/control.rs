@@ -8620,6 +8620,9 @@ impl ConcreteSession {
                         self.state.borrow_mut().global_enable_noop_functions =
                             variable_is_on(&value);
                     } else {
+                        self.session_vars
+                            .SetHintSystemVarWithOldState(&name, value.trim_matches(['\'', '"']))
+                            .map_err(|error| session_error("set noop functions mode", error))?;
                         self.state.borrow_mut().enable_noop_functions = variable_is_on(&value);
                     }
                 }

@@ -2074,6 +2074,7 @@ impl ConcreteSession {
     ) -> SessionResult<PlannedKVResult> {
         let current_database = self.current_database();
         self.session_vars.BeginTableCacheStatement();
+        self.session_vars.StmtCtx.SetIgnoreCalcFoundRows(false);
         let mut statements = parse(sql)?;
         if statements.len() != 1 {
             return Err(SessionError::new(
@@ -2231,7 +2232,8 @@ impl ConcreteSession {
             let state = self.state.borrow();
             (state.in_restricted_sql, state.in_mview_maintenance)
         };
-        astersql_planner_core::preprocess::CheckSelectLockTargets(
+        astersql_planner_core::preprocess::check_select_lock_targets(
+            Some(&self.session_vars),
             statement,
             &self.current_database(),
             lookup,
@@ -2247,6 +2249,7 @@ impl ConcreteSession {
         sql: &str,
         info_schema: Arc<dyn astersql_infoschema::infoschema::InfoSchema>,
     ) -> SessionResult<u64> {
+        self.session_vars.StmtCtx.SetIgnoreCalcFoundRows(false);
         let mut statements = self.parse_with_pg_extensions(sql)?;
         if statements.len() != 1 || !statements[0].as_any().is::<ast::SelectStmt>() {
             return Err(SessionError::new(
@@ -2455,6 +2458,7 @@ impl ConcreteSession {
             .PlanCacheTracker
             .SetCacheType(astersql_sessionctx_stmtctx::PlanCacheType::SessionPrepared);
         self.session_vars.StmtCtx.PlanCacheTracker.EnablePlanCache();
+        self.session_vars.StmtCtx.SetIgnoreCalcFoundRows(false);
         let warning_start = self.session_vars.StmtCtx.GetWarnings().len();
         let (prepared_ast, prepared_schema) = self
             .state
@@ -2597,9 +2601,12 @@ impl ConcreteSession {
             self.sql_dialect(),
             cache_key.AsBytes(),
         );
-        let cached_value = self
-            .instance_plan_cache
-            .Get(&instance_key, &parameter_types);
+        let cached_value = if self.session_vars.StmtCtx.IgnoreCalcFoundRows() {
+            None
+        } else {
+            self.instance_plan_cache
+                .Get(&instance_key, &parameter_types)
+        };
         let from_plan_cache = cached_value.is_some();
 
         let (physical, cost) = if from_plan_cache {
@@ -2707,7 +2714,10 @@ impl ConcreteSession {
             .GetSystemVar(astersql_sessionctx_vardef::SQLSelectLimit)
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(self.session_vars.SelectLimit);
-        let pending_cache = if !from_plan_cache && range_cacheable {
+        let pending_cache = if !from_plan_cache
+            && range_cacheable
+            && !self.session_vars.StmtCtx.IgnoreCalcFoundRows()
+        {
             match astersql_planner_core_operator_physicalop::CachedPlan::try_capture(
                 physical.as_ref(),
             ) {

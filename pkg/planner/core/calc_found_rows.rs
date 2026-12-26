@@ -15,6 +15,18 @@
 
 use crate::ast;
 use plannererrors_dependency::{self as errors, errors::SharedError};
+use variable_dependency::session::SessionVars;
+
+pub fn should_calc_found_rows(vars: &SessionVars, select: &ast::SelectStmt) -> bool {
+    select.SelectStmtOpts.CalcFoundRows && !vars.StmtCtx.IgnoreCalcFoundRows()
+}
+
+pub fn revalidate(vars: &SessionVars, node: &dyn ast::Node) -> Result<(), SharedError> {
+    if !allowed(node).is_some_and(|s| s.SelectStmtOpts.CalcFoundRows) {
+        return Ok(());
+    }
+    preprocess(Some(vars), node)
+}
 
 fn allowed(node: &dyn ast::Node) -> Option<&ast::SelectStmt> {
     let n = node.as_any();
@@ -43,6 +55,10 @@ fn allowed(node: &dyn ast::Node) -> Option<&ast::SelectStmt> {
 }
 
 pub fn CheckSQLCalcFoundRows(node: &dyn ast::Node) -> Result<(), SharedError> {
+    preprocess(None, node)
+}
+
+pub fn preprocess(vars: Option<&SessionVars>, node: &dyn ast::Node) -> Result<(), SharedError> {
     if node.as_any().is::<ast::CreateBindingStmt>()
         || node.as_any().is::<ast::DropBindingStmt>()
         || node.as_any().is::<ast::CreateTableStmt>()
@@ -55,6 +71,7 @@ pub fn CheckSQLCalcFoundRows(node: &dyn ast::Node) -> Result<(), SharedError> {
         .and_then(|e| e.stmt.as_deref())
         .unwrap_or(node);
     let mut check = Checker {
+        vars,
         root: allowed(query),
         top: query.as_any().is::<ast::SelectStmt>(),
         set: query.as_any().is::<ast::SetOprStmt>(),
@@ -65,7 +82,15 @@ pub fn CheckSQLCalcFoundRows(node: &dyn ast::Node) -> Result<(), SharedError> {
 }
 
 pub fn CheckFoundRowsView(node: &dyn ast::Node) -> Result<(), SharedError> {
+    check_view(None, node)
+}
+
+pub fn check_view(vars: Option<&SessionVars>, node: &dyn ast::Node) -> Result<(), SharedError> {
+    if vars.is_some_and(|v| v.StmtCtx.IgnoreCalcFoundRows()) {
+        return Ok(());
+    }
     let mut check = Checker {
+        vars,
         view: true,
         active: true,
         ..Default::default()
@@ -76,6 +101,7 @@ pub fn CheckFoundRowsView(node: &dyn ast::Node) -> Result<(), SharedError> {
 
 #[derive(Default)]
 struct Checker<'a> {
+    vars: Option<&'a SessionVars>,
     root: Option<&'a ast::SelectStmt>,
     top: bool,
     set: bool,
@@ -87,6 +113,32 @@ struct Checker<'a> {
 }
 impl Checker<'_> {
     fn reject(&mut self, reason: &str) -> bool {
+        if let Some(vars) = self.vars {
+            let mode = vars.GetSystemVar("tidb_enable_noop_functions");
+            if matches!(mode.as_deref(), Some("ON" | "WARN")) {
+                let sc = &vars.StmtCtx;
+                if mode.as_deref() == Some("WARN") {
+                    use stmtctx_dependency::errors;
+                    let warning = &variable_dependency::error::ErrFunctionsNoopImpl;
+                    let message = warning.format(&["SQL_CALC_FOUND_ROWS"]);
+                    let warned = sc.GetWarnings().iter().any(|existing| {
+                        errors::Cause(existing.Err.as_ref())
+                            .as_ref()
+                            .and_then(|cause| cause.downcast_ref::<errors::Error>())
+                            .is_some_and(|e| {
+                                e.Code() == i32::from(warning.code) && e.GetMsg() == message
+                            })
+                    });
+                    if !warned {
+                        sc.AppendWarningWithCode(warning.code, message);
+                    }
+                }
+                sc.SetIgnoreCalcFoundRows(true);
+                // Continue checking placement even after a valid modifier fell back.
+                self.active = false;
+                return false;
+            }
+        }
         self.error = Some(
             errors::ErrNotSupportedYet
                 .GenWithStackByArgs(&[format!("SQL_CALC_FOUND_ROWS {reason}").into()]),

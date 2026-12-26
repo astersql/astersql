@@ -1085,7 +1085,7 @@ impl PlanBuilder {
         node: &ast::NodeRef,
     ) -> Result<BuiltRuntimePlan, expression::Error> {
         node.with_node(|statement| {
-            crate::calc_found_rows::CheckSQLCalcFoundRows(statement)
+            crate::calc_found_rows::preprocess(Some(self.ctx.GetSessionVars()), statement)
                 .map_err(|err| expression::errors::New(err.to_string()))?;
             if let Some(insert) = statement.as_any().downcast_ref::<ast::InsertStmt>() {
                 return self

@@ -126,6 +126,16 @@ fn sql_calc_found_rows_counts_the_unlimited_query() {
             &["1 2"][..],
             "1",
         ),
+        (
+            "select SQL_CALC_FOUND_ROWS dayname('2026-01-01') as d, count(*) from (select dayname('2026-01-01') as d from found_rows) s where s.d is not null group by dayname('2026-01-01') with rollup order by d limit 1",
+            &["<nil> 3"][..],
+            "2",
+        ),
+        (
+            "with s as (select dayname('2026-01-01') as d from found_rows) select SQL_CALC_FOUND_ROWS dayname('2026-01-01') as d, count(*) from s where s.d is not null group by dayname('2026-01-01') with rollup order by d limit 1",
+            &["<nil> 3"][..],
+            "2",
+        ),
         ("select SQL_CALC_FOUND_ROWS 1 limit 0", &[][..], "1"),
     ] {
         assert_eq!(query(&session, sql), expected, "{sql}");
@@ -206,4 +216,220 @@ fn sql_calc_found_rows_cte_cache_recounts_changed_data() {
         query(&session, "select found_rows(),@@last_plan_from_cache"),
         ["6 1"]
     );
+}
+
+fn check_noop_warning(session: &ConcreteSession, mode: &str) {
+    let warnings = query(session, "show warnings");
+    if mode == "WARN" {
+        assert_eq!(
+            warnings,
+            [
+                "Warning 1235 function SQL_CALC_FOUND_ROWS has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions"
+            ]
+        );
+    } else {
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+fn unsupported(session: &ConcreteSession, sql: &str) {
+    let err = session
+        .execute(sql)
+        .err()
+        .unwrap_or_else(|| panic!("accepted {sql}"));
+    assert!(err.to_string().contains(":1235]"), "{sql}: {err}");
+}
+
+#[test]
+fn sql_calc_found_rows_noop_fallback_shapes() {
+    let (_domain, session) = CreateAnalyzeSession().unwrap();
+    let exec = |sql: &str| {
+        session
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    for sql in [
+        "use test",
+        "create table fr_t(id int primary key, g int, key(g))",
+        "create table fr_u(id int primary key)",
+        "create table fr_d(id int)",
+        "insert into fr_t values (1,1),(2,1),(3,2),(4,2)",
+        "insert into fr_u values (5),(6)",
+        "set tidb_enable_non_prepared_plan_cache=ON",
+        "set tidb_enable_prepared_plan_cache=ON",
+    ] {
+        exec(sql);
+    }
+    let union =
+        "select SQL_CALC_FOUND_ROWS id from fr_t union all select id from fr_u order by id limit 1";
+    let window = "select SQL_CALC_FOUND_ROWS id, row_number() over (order by id) rn from fr_t order by id limit 1";
+    for mode in ["OFF", "ON", "WARN"] {
+        exec(&format!("set tidb_enable_noop_functions={mode}"));
+        assert_eq!(
+            query(
+                &session,
+                "with c as (select 1 as id union all select 2) select SQL_CALC_FOUND_ROWS * from c order by id limit 1"
+            ),
+            ["1"]
+        );
+        assert!(query(&session, "show warnings").is_empty());
+        assert_eq!(query(&session, "select found_rows()"), ["2"]);
+        if mode == "OFF" {
+            unsupported(&session, union);
+            continue;
+        }
+        assert_eq!(
+            query(
+                &session,
+                "select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1"
+            ),
+            ["1"]
+        );
+        assert!(query(&session, "show warnings").is_empty());
+        assert_eq!(query(&session, "select found_rows()"), ["4"]);
+        let fallback = |sql: &str, row: &str| {
+            assert_eq!(query(&session, sql), [row], "{sql}");
+            check_noop_warning(&session, mode);
+            assert_eq!(query(&session, "select found_rows()"), ["1"]);
+        };
+        fallback(union, "1");
+        assert!(
+            query(&session, &format!("explain {union}"))
+                .iter()
+                .all(|line| !line.contains("CalcFoundRows"))
+        );
+        for _ in 0..2 {
+            fallback(window, "1 1");
+        }
+        exec("begin");
+        fallback(
+            "select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1 for update",
+            "1",
+        );
+        fallback(
+            "select SQL_CALC_FOUND_ROWS id from fr_t where id=1 for update",
+            "1",
+        );
+        exec("rollback");
+        exec("delete from fr_d");
+        exec("insert into fr_d select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1");
+        check_noop_warning(&session, mode);
+        assert_eq!(query(&session, "select id from fr_d"), ["1"]);
+        exec(
+            "create or replace view fr_v1 as select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 2",
+        );
+        check_noop_warning(&session, mode);
+        assert!(query(&session, "show create view fr_v1")[0].contains("SQL_CALC_FOUND_ROWS"));
+        assert_eq!(query(&session, "select id from fr_v1"), ["1", "2"]);
+        fallback(
+            "select SQL_CALC_FOUND_ROWS id from fr_t where rand() < 2 order by id limit 1",
+            "1",
+        );
+        fallback(
+            "select SQL_CALC_FOUND_ROWS @fr_v := id from fr_t order by id limit 1",
+            "1",
+        );
+        assert_eq!(query(&session, "select @fr_v"), ["1"]);
+    }
+    exec("set tidb_enable_noop_functions=ON");
+    exec(&format!("prepare st_union from '{union}'"));
+    exec(
+        "prepare st_win from 'select SQL_CALC_FOUND_ROWS id, row_number() over (order by id) rn from fr_t where id >= ? order by id limit 1'",
+    );
+    exec("prepare st_lock from 'select SQL_CALC_FOUND_ROWS id from fr_t where id = ? for update'");
+    exec("set @p=1");
+    for mode in ["ON", "WARN", "OFF"] {
+        exec(&format!("set tidb_enable_noop_functions={mode}"));
+        for (sql, row) in [
+            ("execute st_union", "1"),
+            ("execute st_win using @p", "1 1"),
+            ("execute st_lock using @p", "1"),
+            ("execute st_lock using @p", "1"),
+        ] {
+            if mode == "OFF" {
+                unsupported(&session, sql);
+            } else {
+                assert_eq!(query(&session, sql), [row]);
+                check_noop_warning(&session, mode);
+                assert_eq!(
+                    query(&session, "select found_rows(), @@last_plan_from_cache"),
+                    ["1 0"]
+                );
+            }
+        }
+    }
+    assert_eq!(query(&session, "select id from fr_v1"), ["1", "2"]);
+    unsupported(
+        &session,
+        "create view fr_v2 as select SQL_CALC_FOUND_ROWS id from fr_t limit 2",
+    );
+}
+
+#[test]
+fn sql_calc_found_rows_view_fallback_is_statement_local() {
+    let (_domain, session) = CreateAnalyzeSession().unwrap();
+    let exec = |sql: &str| {
+        session
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    for sql in [
+        "use test",
+        "create table fr_t(id int primary key)",
+        "insert into fr_t values (1),(2),(3),(4)",
+        "create view fr_v_rand as select id from fr_t where rand() < 2",
+        "create view fr_v_rand_nested as select id from fr_v_rand",
+        "create table fr_fts(id int primary key, txt varchar(32))",
+        "insert into fr_fts values (1, 'hello world'), (2, 'hello tidb')",
+        "set tidb_opt_enable_alternative_logical_plans=ON",
+        "set tidb_enable_prepared_plan_cache=ON",
+        "set tidb_enable_noop_functions=ON",
+        "prepare st_view from 'select SQL_CALC_FOUND_ROWS id from fr_v_rand_nested order by id limit 1'",
+        "create sequence fr_seq",
+        "create view fr_v_seq as select nextval(fr_seq) as n",
+        "create view fr_v_seq_exists as select 1 as ok from dual where nextval(fr_seq) > 0",
+    ] {
+        exec(sql);
+    }
+    for mode in ["OFF", "ON", "WARN"] {
+        exec(&format!("set tidb_enable_noop_functions={mode}"));
+        for (sql, row) in [
+            (
+                "select SQL_CALC_FOUND_ROWS f.id from fr_fts f join fr_v_rand_nested v on f.id = v.id where match(f.txt) against ('hello') order by f.id limit 1",
+                "1",
+            ),
+            ("execute st_view", "1"),
+            ("execute st_view", "1"),
+            (
+                "select SQL_CALC_FOUND_ROWS t.id from fr_t t order by (select v.id from fr_v_rand_nested v where v.id = t.id limit 1), t.id limit 1",
+                "1",
+            ),
+            (
+                "select SQL_CALC_FOUND_ROWS (select n from fr_v_seq)",
+                if mode == "WARN" { "3" } else { "1" },
+            ),
+            (
+                "select SQL_CALC_FOUND_ROWS 1 from fr_t where exists (select 1 from fr_v_seq_exists) order by id limit 1",
+                "1",
+            ),
+        ] {
+            if mode == "OFF" {
+                unsupported(&session, sql);
+            } else {
+                assert_eq!(query(&session, sql), [row], "{sql}");
+                check_noop_warning(&session, mode);
+                assert_eq!(query(&session, "select found_rows()"), ["1"]);
+            }
+        }
+    }
+    assert_eq!(query(&session, "select nextval(fr_seq)"), ["5"]);
+    exec("set tidb_enable_noop_functions=OFF");
+    unsupported(&session, "execute st_view");
+    exec("create or replace view fr_v_rand as select id from fr_t");
+    for mode in ["OFF", "ON"] {
+        exec(&format!("set tidb_enable_noop_functions={mode}"));
+        assert_eq!(query(&session, "execute st_view"), ["1"]);
+        assert!(query(&session, "show warnings").is_empty());
+        assert_eq!(query(&session, "select found_rows()"), ["4"]);
+    }
 }
