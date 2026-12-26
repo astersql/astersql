@@ -1581,6 +1581,12 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
     ) -> Result<(), String> {
         astersql_domain_infosync::DeleteTiFlashTableSyncProgress(table).map_err(|e| e.to_string())
     }
+    fn rollback_truncate_affinity(
+        &mut self,
+        table: &astersql_meta_model::TableInfo,
+    ) -> Result<(), String> {
+        create_table_resources::rollback_affinity(&self.0.domain, table)
+    }
     fn delete_drop_table_affinity(
         &mut self,
         table: &astersql_meta_model::TableInfo,
@@ -1634,7 +1640,7 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         create_table_resources::check_columnar(&self.0.domain, t)
     }
     fn create_table_affinity(&mut self, t: &astersql_meta_model::TableInfo) -> Result<(), String> {
-        create_table_resources::create_affinity(&self.0.domain, t)
+        create_table_resources::create_affinity_for_step(&self.0.domain, t, &self.0.sql_killer)
     }
     fn rebase_create_table_ids(
         &mut self,

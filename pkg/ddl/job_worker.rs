@@ -411,6 +411,13 @@ pub trait JobExecutionContext {
     ) -> Result<(), String> {
         Err("drop-table replica resource unavailable".into())
     }
+    /// Rollback must outlive cancellation of the PD create request.
+    fn rollback_truncate_affinity(
+        &mut self,
+        table: &astersql_meta_model::TableInfo,
+    ) -> Result<(), String> {
+        self.delete_drop_table_affinity(table)
+    }
     fn delete_drop_table_affinity(
         &mut self,
         _: &astersql_meta_model::TableInfo,

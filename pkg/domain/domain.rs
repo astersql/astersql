@@ -4058,6 +4058,65 @@ impl Domain {
             .ok_or_else(|| DomainError::Ddl("TRUNCATE TABLE produced no metadata".to_owned()))
     }
 
+    /// Keep the callback's rollback boundary at KV commit. A later cache
+    /// publication error must never delete the newly referenced PD groups.
+    pub fn ddl_truncate_affinity_partitions(
+        &self,
+        database: &str,
+        original: &astersql_meta_model::TableInfo,
+        removed_names: &BTreeSet<String>,
+        mut replacements: Vec<astersql_meta_model::PartitionDefinition>,
+        prepare: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
+        update_indexes: impl FnOnce(
+            &mut dyn astersql_kv::Transaction,
+        ) -> Result<(), astersql_kv::errors::SharedError>,
+        rollback: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
+    ) -> Result<astersql_meta_model::TableInfo, DomainError> {
+        if replacements.is_empty() {
+            return Err(DomainError::Ddl(
+                "no matching partitions to truncate".into(),
+            ));
+        }
+        let ids = self
+            .store
+            .with_storage(|store| {
+                self.ddl_metadata
+                    .reserve_partition_ids(store, replacements.len())
+            })
+            .map_err(|e| DomainError::Ddl(e.to_string()))?;
+        for (definition, id) in replacements.iter_mut().zip(&ids) {
+            definition.ID = *id;
+        }
+        let change = astersql_ddl::partition::prepare_truncate_partitions(
+            original,
+            &ids,
+            prepare,
+            || {
+                self.store.with_storage(|store| {
+                    self.ddl_metadata
+                        .replace_partitions_inner(
+                            store,
+                            database,
+                            &original.Name.L,
+                            removed_names,
+                            replacements,
+                            Some((original.ID, original.Revision)),
+                            update_indexes,
+                        )
+                        .map_err(|e| e.to_string())
+                })
+            },
+            rollback,
+        )
+        .map_err(DomainError::Ddl)?;
+        self.publish_ddl_metadata_change(change)?
+            .new_tables
+            .into_iter()
+            .next()
+            .map(|(_, table)| table)
+            .ok_or_else(|| DomainError::Ddl("TRUNCATE PARTITION produced no metadata".into()))
+    }
+
     /// DDL 替换分区后更新统计。
     pub fn ddl_replace_partitions(
         &self,

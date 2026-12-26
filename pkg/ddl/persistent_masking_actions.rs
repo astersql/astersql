@@ -703,6 +703,31 @@ pub fn truncate_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> R
         Ok(Vec::new())
     })?;
     let old = table.unwrap();
+    if old
+        .Affinity
+        .as_ref()
+        .is_some_and(|a| a.Level == "partition")
+    {
+        let count = old.GetPartitionInfo().map_or(0, |p| p.Definitions.len());
+        if count > args.NewPartitionIDs.len() {
+            // Commit the reservation with the queue row before issuing any PD request.
+            let missing = (count - args.NewPartitionIDs.len()) as i64;
+            context.with_transaction(&mut |txn| {
+                let last = astersql_kv::IncInt64(
+                    txn,
+                    &astersql_meta::transaction_meta_string_key(b"NextGlobalID"),
+                    missing,
+                )
+                .map_err(|e| e.to_string())?;
+                args.NewPartitionIDs.extend(last - missing + 1..=last);
+                Ok(Vec::new())
+            })?;
+            use astersql_meta_model::group_2::JobArgsCompat;
+            job.FillArgs(args);
+            job.encode(true).map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+    }
     let mut t = old.clone();
     if t.TTLInfo.is_some() {
         context.delete_drop_table_ttl(t.ID).map_err(|e| {
@@ -783,6 +808,8 @@ pub fn truncate_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> R
         replica.AvailablePartitionIDs.clear();
     }
     t.ID = args.NewTableID;
+    // Internal SQL may flush the old table deletion out of the statement stage.
+    context.mark_must_rollback_transaction_on_error();
     let policies = policies_on_table(context, old.ID).map_err(|e| {
         job.state = JobState::Cancelled;
         e
@@ -828,9 +855,7 @@ pub fn truncate_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> R
             e
         })?;
     }
-    if old.Affinity.is_some() {
-        let _ = context.delete_drop_table_affinity(&old);
-    }
+    // The Done job will remove old groups after this transaction commits.
     let mut version = 0;
     context.with_transaction(&mut |txn| {
         version=TransactionMutator::new(txn).gen_schema_version()?;

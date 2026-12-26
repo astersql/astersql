@@ -1440,6 +1440,19 @@ impl DdlMetadataService {
         })
     }
 
+    /// Reserve IDs before a direct TRUNCATE PARTITION can expose them to PD.
+    pub(crate) fn reserve_partition_ids(
+        &self,
+        store: &dyn kv::Storage,
+        count: usize,
+    ) -> Result<Vec<i64>, kv::errors::SharedError> {
+        let mut txn = store.Begin(&[])?;
+        let count = i64::try_from(count).map_err(|e| kv::errors::New(e.to_string()))?;
+        let last = kv::IncInt64(txn.as_mut(), &tidb_string_key(b"NextGlobalID"), count)?;
+        txn.Commit(&kv::Context::default())?;
+        Ok((last - count + 1..=last).collect())
+    }
+
     /// 替换分区：删除指定名称分区并追加新定义（重新分配 ID）。
     pub fn replace_partitions(
         &self,
@@ -1447,12 +1460,27 @@ impl DdlMetadataService {
         database: &str,
         table: &str,
         removed_names: &std::collections::BTreeSet<String>,
+        added: Vec<PartitionDefinition>,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        self.replace_partitions_inner(store, database, table, removed_names, added, None, |_| {
+            Ok(())
+        })
+    }
+
+    pub(crate) fn replace_partitions_inner(
+        &self,
+        store: &dyn kv::Storage,
+        database: &str,
+        table: &str,
+        removed_names: &std::collections::BTreeSet<String>,
         mut added: Vec<PartitionDefinition>,
+        reserved_for: Option<(i64, u64)>,
+        update_indexes: impl FnOnce(&mut dyn kv::Transaction) -> Result<(), kv::errors::SharedError>,
     ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
         let database = database.to_ascii_lowercase();
         let table = table.to_ascii_lowercase();
         let removed_names = removed_names.clone();
-        self.mutate(store, move |catalog| {
+        self.mutate_with_kv(store, move |catalog, txn| {
             let key = (database.clone(), table.clone());
             let old = catalog
                 .tables
@@ -1473,17 +1501,38 @@ impl DdlMetadataService {
                 .Definitions
                 .iter()
                 .rposition(|d| removed_names.contains(&d.Name.L));
-            partition
-                .Definitions
-                .retain(|definition| !removed_names.contains(&definition.Name.L));
-            for definition in &mut added {
-                definition.ID = allocate_id(catalog);
+            if let Some(expected) = reserved_for {
+                if (old.ID, old.Revision) != expected || added.len() != removed_names.len() {
+                    return Err(kv::errors::New("table changed during TRUNCATE PARTITION"));
+                }
+                // TRUNCATE may name non-adjacent partitions. Replace IDs in place
+                // so every range, including untouched ranges, keeps its position.
+                let mut replacements = added.into_iter();
+                for definition in &mut partition.Definitions {
+                    if removed_names.contains(&definition.Name.L) {
+                        let replacement = replacements
+                            .next()
+                            .filter(|d| d.Name.L == definition.Name.L)
+                            .ok_or_else(|| kv::errors::New("partition changed during TRUNCATE"))?;
+                        definition.ID = replacement.ID;
+                    }
+                }
+                if replacements.next().is_some() {
+                    return Err(kv::errors::New("missing partition during TRUNCATE"));
+                }
+            } else {
+                partition
+                    .Definitions
+                    .retain(|definition| !removed_names.contains(&definition.Name.L));
+                for definition in &mut added {
+                    definition.ID = allocate_id(catalog);
+                }
+                partition.Definitions.splice(offset..offset, added);
             }
-            partition.Definitions.splice(offset..offset, added);
             astersql_ddl::storage_class::normalize_checked_partitions(&mut new)
                 .map_err(kv::errors::New)?;
             astersql_ddl::storage_class::check_final_definitions(&new).map_err(kv::errors::New)?;
-            if added_count != 0 {
+            if reserved_for.is_none() && added_count != 0 {
                 if let (Some(original), Some(end)) = (&old.Partition, replaced_end) {
                     if original.Type == astersql_meta_model::ast::PartitionTypeRange
                         && end + 1 != original.Definitions.len()
@@ -1514,6 +1563,7 @@ impl DdlMetadataService {
             let partition = new.Partition.as_mut().unwrap();
             partition.Num = partition.Definitions.len() as u64;
             astersql_ddl::partition::check_partition_metadata_update().map_err(kv::errors::New)?;
+            update_indexes(txn)?;
             catalog.tables.insert(key, new.clone());
             Ok(DdlMetadataChange {
                 old_tables: vec![(database.clone(), old)],

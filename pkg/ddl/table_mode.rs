@@ -374,6 +374,24 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> NormalDdlExecutor<B, P> {
         job: &mut astersql_meta_model::group_3::Job,
     ) -> Result<crate::job_worker::DurableJobStep, String> {
         use astersql_meta_model::group_3::JobState;
+        if job.tp == astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE
+            && matches!(job.state, JobState::Done | JobState::Cancelled)
+        {
+            // A masking SQL error reaches finish only after the worker reopened
+            // its transaction and rechecked the queue row.
+            let bytes = job.encode(false).map_err(|e| e.to_string())?;
+            if let Err(error) = session.with_execution_context(Box::new(move |ctx| {
+                let mut current =
+                    astersql_meta_model::group_3::Job::decode(&bytes).map_err(|e| e.to_string())?;
+                crate::affinity::cleanup_truncate_table(ctx, &mut current)?;
+                Ok(Vec::new())
+            })) {
+                eprintln!(
+                    "failed to clean up TRUNCATE affinity groups for job {}: {error}",
+                    job.id
+                );
+            }
+        }
         if job.state == JobState::Done {
             job.state = JobState::Synced
         }

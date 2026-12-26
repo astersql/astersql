@@ -266,7 +266,32 @@ pub(super) fn check_columnar(domain: &Domain, t: &TableInfo) -> Result<(), Strin
         .GenWithStackByArgs(&[ks.into(), v.into()])
         .to_string())
 }
-pub(super) fn create_affinity(domain: &Domain, t: &TableInfo) -> Result<(), String> {
+pub(in crate::runtime) fn create_affinity(domain: &Domain, t: &TableInfo) -> Result<(), String> {
+    create_affinity_with_context(domain, t, &astersql_domain_affinity::BackgroundContext)
+}
+
+pub(in crate::runtime) fn create_affinity_for_step(
+    domain: &Domain,
+    t: &TableInfo,
+    killer: &astersql_domain::SQLKiller,
+) -> Result<(), String> {
+    struct Step<'a>(&'a astersql_domain::SQLKiller);
+    impl astersql_domain_affinity::Context for Step<'_> {
+        fn is_cancelled(&self) -> bool {
+            self.0.GetKillSignal() > 0
+        }
+        fn deadline(&self) -> Option<std::time::Instant> {
+            None
+        }
+    }
+    create_affinity_with_context(domain, t, &Step(killer))
+}
+
+fn create_affinity_with_context(
+    domain: &Domain,
+    t: &TableInfo,
+    ctx: &dyn astersql_domain_affinity::Context,
+) -> Result<(), String> {
     let Some(a) = &t.Affinity else {
         return Ok(());
     };
@@ -314,18 +339,12 @@ pub(super) fn create_affinity(domain: &Domain, t: &TableInfo) -> Result<(), Stri
         );
     }
     if domain.storage_handle().with_storage(|s| s.Name()) == "mock-storage" {
-        astersql_domain_affinity::create_groups_if_not_exists(
-            &astersql_domain_affinity::BackgroundContext,
-            &groups,
-        )
-        .map_err(|e| e.to_string())
+        astersql_domain_affinity::create_groups_if_not_exists(ctx, &groups)
+            .map_err(|e| e.to_string())
     } else {
         let client = pd_client(domain)?;
         astersql_domain_affinity::new_pd_manager(Arc::new(client))
-            .create_affinity_groups_if_not_exists(
-                &astersql_domain_affinity::BackgroundContext,
-                &groups,
-            )
+            .create_affinity_groups_if_not_exists(ctx, &groups)
             .map_err(|e| e.to_string())
     }
 }
@@ -595,7 +614,35 @@ pub(super) fn configure_replica(domain: &Domain, t: &TableInfo) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn delete_affinity(domain: &Domain, table: &TableInfo) -> Result<(), String> {
+pub(in crate::runtime) fn rollback_affinity(
+    domain: &Domain,
+    table: &TableInfo,
+) -> Result<(), String> {
+    struct Cleanup<'a>(&'a Domain, std::time::Instant);
+    impl astersql_domain_affinity::Context for Cleanup<'_> {
+        fn is_cancelled(&self) -> bool {
+            self.0.is_closed()
+        }
+        fn deadline(&self) -> Option<std::time::Instant> {
+            Some(self.1)
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    delete_affinity_with_context(domain, table, &Cleanup(domain, deadline))
+}
+
+pub(in crate::runtime) fn delete_affinity(
+    domain: &Domain,
+    table: &TableInfo,
+) -> Result<(), String> {
+    delete_affinity_with_context(domain, table, &astersql_domain_affinity::BackgroundContext)
+}
+
+fn delete_affinity_with_context(
+    domain: &Domain,
+    table: &TableInfo,
+    ctx: &dyn astersql_domain_affinity::Context,
+) -> Result<(), String> {
     let Some(affinity) = &table.Affinity else {
         return Ok(());
     };
@@ -619,17 +666,18 @@ pub(super) fn delete_affinity(domain: &Domain, table: &TableInfo) -> Result<(), 
             .unwrap_or_default(),
         other => return Err(format!("invalid affinity level: {other}")),
     };
-    if domain.storage_handle().with_storage(|s| s.Name()) == "mock-storage" {
-        astersql_domain_affinity::delete_groups_with_retry(
-            &astersql_domain_affinity::BackgroundContext,
-            &ids,
-        )
-        .map_err(|e| e.to_string())
-    } else {
-        astersql_domain_affinity::new_pd_manager(Arc::new(pd_client(domain)?))
-            .delete_affinity_groups(&astersql_domain_affinity::BackgroundContext, &ids)
-            .map_err(|e| e.to_string())
+    if ids.is_empty() {
+        return Ok(());
     }
+    if domain.storage_handle().with_storage(|s| s.Name()) == "mock-storage" {
+        astersql_domain_affinity::delete_groups_with_retry(ctx, &ids)
+    } else {
+        let manager = astersql_domain_affinity::new_pd_manager(Arc::new(pd_client(domain)?));
+        astersql_domain_affinity::retry_delete(ctx, &ids, || {
+            manager.delete_affinity_groups(ctx, &ids)
+        })
+    }
+    .map_err(|e| e.to_string())
 }
 
 pub(super) fn update_labels(

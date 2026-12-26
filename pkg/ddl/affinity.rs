@@ -309,3 +309,68 @@ pub fn batch_delete_affinity_group_ids(
         .delete_groups_with_retry(&ids.iter().cloned().collect::<Vec<_>>())
         .map_err(AffinityError::Backend)
 }
+
+/// An explicit empty ID list must never fall back to all live partitions.
+pub fn affinity_target(
+    source: &astersql_meta_model::TableInfo,
+    id: i64,
+    partitions: &[i64],
+) -> astersql_meta_model::TableInfo {
+    astersql_meta_model::TableInfo {
+        ID: id,
+        Name: source.Name.clone(),
+        Affinity: source.Affinity.clone(),
+        Partition: Some(astersql_meta_model::PartitionInfo {
+            Enable: true,
+            Definitions: partitions
+                .iter()
+                .map(|&id| astersql_meta_model::PartitionDefinition {
+                    ID: id,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Called when archiving a committed Done job or staging a cancellation.
+/// Repeating the delete after a failed history transaction is safe.
+pub(crate) fn cleanup_truncate_table(
+    context: &mut dyn crate::job_worker::JobExecutionContext,
+    job: &mut astersql_meta_model::group_3::Job,
+) -> Result<(), String> {
+    use astersql_meta_model::group_2::{GetFinishedTruncateTableArgs, GetTruncateTableArgs};
+    use astersql_meta_model::group_3::JobState;
+    match job.state {
+        JobState::Cancelled => {
+            let mut original = None;
+            context.with_transaction(&mut |txn| {
+                original = astersql_meta::TransactionMutator::new(txn)
+                    .get_table(job.schema_id, job.table_id)?;
+                Ok(Vec::new())
+            })?;
+            let Some(original) = original.filter(|t| t.Affinity.is_some()) else {
+                return Ok(());
+            };
+            let args = GetTruncateTableArgs(job).map_err(|e| e.to_string())?;
+            let target = affinity_target(&original, args.NewTableID, &args.NewPartitionIDs);
+            context.rollback_truncate_affinity(&target)
+        }
+        JobState::Done => {
+            let Some(new) = job
+                .binlog_info
+                .as_ref()
+                .and_then(|b| b.table_info.clone())
+                .filter(|t| t.Affinity.is_some())
+            else {
+                return Ok(());
+            };
+            let args = GetFinishedTruncateTableArgs(job).map_err(|e| e.to_string())?;
+            let target = affinity_target(&new, job.table_id, &args.OldPartitionIDs);
+            context.delete_drop_table_affinity(&target)
+        }
+        _ => Ok(()),
+    }
+}

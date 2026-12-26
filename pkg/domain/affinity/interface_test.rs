@@ -228,3 +228,35 @@ fn final_delete_failure_is_logged_once_with_error_and_group_ids() {
     assert!(records[0].1.contains("error=attempt-4"));
     assert!(records[0].1.contains("groupIDs=[\"g1\", \"g2\"]"));
 }
+
+#[test]
+fn test_delete_groups_with_retry_commit_896fc42() {
+    let _guard = lock_package_state();
+    let client = Arc::new(AlwaysFailDeleteClient::default());
+    init_manager(Some(client.clone()));
+    let ids = ["replacement".to_owned()];
+    let cancelled = TestContext {
+        cancelled: true,
+        deadline: None,
+    };
+    delete_groups_with_retry(&cancelled, &[]).unwrap();
+    assert_eq!(
+        delete_groups_with_retry(&cancelled, &ids)
+            .unwrap_err()
+            .to_string(),
+        "context cancelled"
+    );
+    assert_eq!(client.delete_calls.load(Ordering::SeqCst), 0);
+    let expiring = TestContext {
+        cancelled: false,
+        deadline: Some(Instant::now() + Duration::from_millis(30)),
+    };
+    assert_eq!(
+        delete_groups_with_retry(&expiring, &ids)
+            .unwrap_err()
+            .to_string(),
+        "context deadline exceeded"
+    );
+    assert_eq!(client.delete_calls.load(Ordering::SeqCst), 1);
+    init_manager(None);
+}

@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::manager::{
     AffinityError, AffinityGroupKeyRange, AffinityGroupState, Context, Manager, PdClient,
@@ -91,13 +91,35 @@ pub fn delete_groups(ctx: &dyn Context, ids: &[String]) -> Result<(), AffinityEr
 
 /// 带重试的批量删除：最多重试 `MAX_RETRY_TIMES` 次，间隔 `RETRY_INTERVAL`。
 pub fn delete_groups_with_retry(ctx: &dyn Context, ids: &[String]) -> Result<(), AffinityError> {
+    retry_delete(ctx, ids, || delete_groups(ctx, ids))
+}
+
+/// Use the same retry policy for a domain-specific PD client and the package manager.
+pub fn retry_delete(
+    ctx: &dyn Context,
+    ids: &[String],
+    mut delete: impl FnMut() -> Result<(), AffinityError>,
+) -> Result<(), AffinityError> {
+    let check = || {
+        if ctx.is_cancelled() {
+            return Err(AffinityError::new("context cancelled"));
+        }
+        if ctx
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(AffinityError::new("context deadline exceeded"));
+        }
+        Ok(())
+    };
     if ids.is_empty() {
         return Ok(());
     }
     let mut last_error = None;
     // 含首次共 MAX_RETRY_TIMES+1 次尝试；中间失败则 sleep 后重试。
     for attempt in 0..=MAX_RETRY_TIMES {
-        match delete_groups(ctx, ids) {
+        check()?;
+        match delete() {
             Ok(()) => return Ok(()),
             Err(err) => {
                 if attempt == MAX_RETRY_TIMES {
@@ -110,7 +132,13 @@ pub fn delete_groups_with_retry(ctx: &dyn Context, ids: &[String]) -> Result<(),
             }
         }
         if attempt != MAX_RETRY_TIMES {
-            thread::sleep(RETRY_INTERVAL);
+            // Context exposes a cancellation predicate, not a wakeup channel.
+            let until = Instant::now() + RETRY_INTERVAL;
+            let until = ctx.deadline().map_or(until, |d| d.min(until));
+            while let Some(left) = until.checked_duration_since(Instant::now()) {
+                check()?;
+                thread::sleep(left.min(Duration::from_millis(5)));
+            }
         }
     }
     Err(last_error.expect("at least one delete attempt must have failed"))

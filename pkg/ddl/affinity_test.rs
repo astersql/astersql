@@ -367,3 +367,490 @@ fn port_d0665b0713_batch_affinity_error_propagates() {
         Err(AffinityError::Backend("PD unavailable".to_owned()))
     );
 }
+
+use crate::job_worker::JobExecutionContext;
+use crate::partition::{finish_truncate_partitions, prepare_truncate_partitions};
+use astersql_kv::{Context, Storage, Transaction};
+use astersql_meta::TransactionMutator;
+use astersql_meta_model::ast::NewCIStr;
+use astersql_meta_model::group_2::{GetTruncateTableArgs, JobArgsCompat, TruncateTableArgs};
+use astersql_meta_model::group_3::{ACTION_TRUNCATE_TABLE, Job, JobState, JobVersion};
+use astersql_meta_model::{
+    DBInfo, PartitionDefinition, PartitionInfo, SchemaState, TableAffinityInfo, TableInfo,
+};
+use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+
+fn truncate_source(level: &str) -> TableInfo {
+    TableInfo {
+        ID: 2,
+        Name: NewCIStr("t"),
+        State: SchemaState::Public,
+        Affinity: Some(TableAffinityInfo {
+            Level: level.into(),
+        }),
+        Partition: Some(PartitionInfo {
+            Enable: true,
+            Num: 2,
+            Definitions: vec![
+                PartitionDefinition {
+                    ID: 3,
+                    Name: NewCIStr("p0"),
+                    ..Default::default()
+                },
+                PartitionDefinition {
+                    ID: 4,
+                    Name: NewCIStr("p1"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+type Rules = BTreeMap<String, Vec<AffinityGroupKeyRange>>;
+
+fn rules(t: &TableInfo) -> Rules {
+    let level = match t.Affinity.as_ref().unwrap().Level.as_str() {
+        "partition" => AffinityLevel::Partition,
+        "table" => AffinityLevel::Table,
+        other => panic!("unexpected level {other}"),
+    };
+    let ids = t
+        .GetPartitionInfo()
+        .unwrap()
+        .Definitions
+        .iter()
+        .map(|d| d.ID)
+        .collect();
+    build_affinity_group_definitions(None, Some(&table(t.ID, level, ids)), None).unwrap()
+}
+
+#[test]
+fn TestAffinityTruncatePartitionCreateResponseLoss() {
+    use std::cell::RefCell;
+    let before = truncate_source("partition");
+    let original = rules(&before);
+    for fail_delete in [false, true] {
+        let pd = RefCell::new(original.clone());
+        let result = prepare_truncate_partitions(
+            &before,
+            &[7],
+            |target| {
+                let new = rules(target);
+                assert_eq!(new.len(), 1);
+                assert!(new.contains_key("_tidb_pt_2_p7"));
+                pd.borrow_mut().extend(new);
+                Err("injected response loss".into())
+            },
+            || -> Result<(), String> { panic!("must not publish or clean indexes") },
+            |target| {
+                if fail_delete {
+                    return Err("delete failed".into());
+                }
+                for id in rules(target).keys() {
+                    pd.borrow_mut().remove(id);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err(), "injected response loss");
+        let mut expected = original.clone();
+        if fail_delete {
+            expected.extend(rules(&crate::affinity::affinity_target(&before, 2, &[7])));
+        }
+        assert_eq!(pd.into_inner(), expected);
+    }
+}
+
+#[test]
+fn TestAffinityTruncatePartitionCancelDuringCreate() {
+    use std::cell::Cell;
+    let before = truncate_source("partition");
+    let stored = Cell::new(false);
+    let cancelled = Cell::new(false);
+    let result = prepare_truncate_partitions(
+        &before,
+        &[7],
+        |target| {
+            assert_eq!(rules(target).len(), 1);
+            stored.set(true);
+            cancelled.set(true);
+            Err("context cancelled".into())
+        },
+        || -> Result<(), String> { panic!("cancelled") },
+        |target| {
+            assert!(cancelled.get() && stored.replace(false));
+            assert!(rules(target).contains_key("_tidb_pt_2_p7"));
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap_err(), "context cancelled");
+    assert!(!stored.get());
+}
+
+#[test]
+fn TestAffinityTruncatePartitionFailure() {
+    let before = truncate_source("partition");
+    for failure in ["create", "update", "cancel"] {
+        let mut removed = Rules::new();
+        let mut visible = vec![3, 4];
+        let result = prepare_truncate_partitions(
+            &before,
+            &[7],
+            |_| {
+                if failure == "create" {
+                    Err(failure.into())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                if failure != "create" {
+                    return Err(failure.into());
+                }
+                visible[0] = 7;
+                Ok(())
+            },
+            |target| {
+                removed = rules(target);
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err(), failure);
+        assert_eq!(visible, [3, 4]);
+        assert_eq!(removed.len(), 1);
+        assert!(removed.contains_key("_tidb_pt_2_p7"));
+    }
+    let mut current = before.clone();
+    let pd = std::cell::RefCell::new(rules(&before));
+    prepare_truncate_partitions(
+        &before,
+        &[7],
+        |target| {
+            pd.borrow_mut().extend(rules(target));
+            Ok(())
+        },
+        || {
+            current.Partition.as_mut().unwrap().Definitions[0].ID = 7;
+            Ok(())
+        },
+        |_| panic!("successful publication"),
+    )
+    .unwrap();
+    let mut attempts = 0;
+    finish_truncate_partitions(
+        &current,
+        &[3],
+        || false,
+        |target| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err("finalization failure".into());
+            }
+            pd.borrow_mut().extend(rules(target));
+            Ok(())
+        },
+        |target| {
+            for id in rules(target).keys() {
+                pd.borrow_mut().remove(id);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(pd.into_inner(), rules(&current));
+}
+
+struct TruncateContext<'a> {
+    txn: &'a mut dyn Transaction,
+    groups: &'a mut Rules,
+    policy: bool,
+    updated: bool,
+    rollback: bool,
+    failure: &'static str,
+}
+
+impl JobExecutionContext for TruncateContext<'_> {
+    fn with_transaction(
+        &mut self,
+        operation: &mut dyn FnMut(&mut dyn Transaction) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        operation(self.txn)
+    }
+    fn mark_must_rollback_transaction_on_error(&mut self) {
+        self.rollback = true;
+    }
+    fn must_rollback_transaction_on_error(&self) -> bool {
+        self.rollback
+    }
+    fn update_table_labels(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &TableInfo,
+        _: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn masking_policy_timestamp(&mut self) -> Result<String, String> {
+        Ok("2026-12-01 12:00:00".into())
+    }
+    fn query(&mut self, _: &str, label: &str) -> Result<Vec<Vec<String>>, String> {
+        match label {
+            "query-masking-policy" => {
+                assert!(self.rollback);
+                if self.policy {
+                    let mut row = vec![String::new(); 14];
+                    for i in [0, 4, 6] {
+                        row[i] = "2".into();
+                    }
+                    row[8] = "ENABLED".into();
+                    for i in [11, 12] {
+                        row[i] = self.masking_policy_timestamp()?;
+                    }
+                    return Ok(vec![row]);
+                }
+            }
+            "update-masking-policy-table-id" => self.updated = true,
+            "publish-schema-change" if self.failure == "notify" => return Err("notify".into()),
+            "publish-schema-change" => (),
+            other => panic!("unexpected SQL {other}"),
+        }
+        Ok(Vec::new())
+    }
+    fn create_table_affinity(&mut self, t: &TableInfo) -> Result<(), String> {
+        assert_eq!(self.updated, self.policy);
+        if self.failure == "create" {
+            return Err("create".into());
+        }
+        self.groups.extend(rules(t));
+        if self.failure == "response loss" {
+            return Err("response loss".into());
+        }
+        Ok(())
+    }
+    fn delete_drop_table_affinity(&mut self, t: &TableInfo) -> Result<(), String> {
+        for id in rules(t).keys() {
+            self.groups.remove(id);
+        }
+        Ok(())
+    }
+}
+
+fn seed_truncate(
+    store: &dyn Storage,
+    source: &TableInfo,
+    version: JobVersion,
+    new_ids: Vec<i64>,
+) -> Job {
+    let mut txn = store.Begin(&[]).unwrap();
+    let mut meta = TransactionMutator::new(txn.as_mut());
+    meta.create_database(&DBInfo {
+        ID: 1,
+        Name: NewCIStr("test"),
+        State: SchemaState::Public,
+        ..Default::default()
+    })
+    .unwrap();
+    meta.create_table(1, source).unwrap();
+    astersql_kv::IncInt64(
+        txn.as_mut(),
+        &astersql_meta::transaction_meta_string_key(b"NextGlobalID"),
+        20,
+    )
+    .unwrap();
+    txn.Commit(&Context::default()).unwrap();
+    let mut job = Job {
+        id: 10,
+        schema_id: 1,
+        schema_name: "test".into(),
+        table_id: 2,
+        tp: ACTION_TRUNCATE_TABLE,
+        state: JobState::Running,
+        version,
+        ..Default::default()
+    };
+    job.FillArgs(TruncateTableArgs {
+        NewTableID: 5,
+        NewPartitionIDs: new_ids,
+        ..Default::default()
+    });
+    Job::decode(&job.encode(true).unwrap()).unwrap()
+}
+
+fn run_truncate_case(level: &str, policy: bool, failure: &'static str, version: JobVersion) {
+    let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+    let source = truncate_source(level);
+    let mut job = seed_truncate(store.as_ref(), &source, version, vec![6, 7]);
+    let mut groups = rules(&source);
+    let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+    let mut ctx = TruncateContext {
+        txn: txn.as_mut(),
+        groups: &mut groups,
+        policy,
+        updated: false,
+        rollback: false,
+        failure,
+    };
+    let result = crate::persistent_actions::step(&mut ctx, &mut job);
+    assert!(ctx.must_rollback_transaction_on_error());
+    let replacement = crate::affinity::affinity_target(&source, 5, &[6, 7]);
+    let mut expected = rules(&source);
+    if failure != "create" {
+        expected.extend(rules(&replacement));
+    }
+    assert_eq!(groups, expected);
+    if failure.is_empty() {
+        assert!(result.unwrap() > 0);
+        assert_eq!(job.state, JobState::Done);
+        txn.Commit(&Context::default()).unwrap();
+    } else {
+        assert!(result.unwrap_err().contains(failure));
+        if failure == "notify" {
+            assert_eq!(job.state, JobState::Running);
+            job.state = JobState::Cancelled;
+        }
+        assert_eq!(job.state, JobState::Cancelled);
+        txn.Rollback().unwrap();
+    }
+    let mut job = Job::decode(&job.encode(false).unwrap()).unwrap();
+    let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+    let meta = TransactionMutator::new(txn.as_mut());
+    let old = meta.get_table(1, 2).unwrap();
+    let new = meta.get_table(1, 5).unwrap();
+    if failure.is_empty() {
+        assert!(old.is_none());
+        assert_eq!(rules(&new.unwrap()), rules(&replacement));
+    } else {
+        assert!(new.is_none());
+        assert_eq!(
+            astersql_meta_model::EncodeTableInfo(&old.unwrap()).unwrap(),
+            astersql_meta_model::EncodeTableInfo(&source).unwrap()
+        );
+    }
+    let mut ctx = TruncateContext {
+        txn: txn.as_mut(),
+        groups: &mut groups,
+        policy,
+        updated: false,
+        rollback: false,
+        failure: "",
+    };
+    for _ in 0..2 {
+        crate::affinity::cleanup_truncate_table(&mut ctx, &mut job).unwrap();
+    }
+    assert_eq!(
+        groups,
+        if failure.is_empty() {
+            rules(&replacement)
+        } else {
+            rules(&source)
+        }
+    );
+}
+
+#[test]
+fn TestAffinityTruncateTableFailureAtomicity() {
+    for policy in [false, true] {
+        for failure in ["create", "response loss", ""] {
+            run_truncate_case("table", policy, failure, JobVersion::V2);
+        }
+    }
+}
+
+#[test]
+fn TestAffinityTruncateTableCancelKeepsOriginalGroups() {
+    for level in ["table", "partition"] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            run_truncate_case(level, false, "notify", version);
+            run_truncate_case(level, false, "", version);
+        }
+    }
+}
+
+#[test]
+fn TestAffinityTruncateTablePartitionGrowth() {
+    for version in [JobVersion::V1, JobVersion::V2] {
+        for abort in [false, true] {
+            let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+            let source = truncate_source("partition");
+            let mut job = seed_truncate(store.as_ref(), &source, version, vec![6]);
+            let submitted = job.encode(false).unwrap();
+            let mut groups = rules(&source);
+            for discard in [abort, false] {
+                let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+                let mut ctx = TruncateContext {
+                    txn: txn.as_mut(),
+                    groups: &mut groups,
+                    policy: false,
+                    updated: false,
+                    rollback: false,
+                    failure: "",
+                };
+                assert_eq!(crate::persistent_actions::step(&mut ctx, &mut job), Ok(0));
+                assert_eq!(groups, rules(&source));
+                if !discard {
+                    txn.Commit(&Context::default()).unwrap();
+                    break;
+                }
+                txn.Rollback().unwrap();
+                let mut other = Storage::Begin(store.as_ref(), &[]).unwrap();
+                let unrelated = astersql_kv::IncInt64(
+                    other.as_mut(),
+                    &astersql_meta::transaction_meta_string_key(b"NextGlobalID"),
+                    1,
+                )
+                .unwrap();
+                assert_eq!(unrelated, 21);
+                other.Commit(&Context::default()).unwrap();
+                job = Job::decode(&submitted).unwrap();
+            }
+            job = Job::decode(&job.encode(false).unwrap()).unwrap();
+            let ids = GetTruncateTableArgs(&mut job).unwrap().NewPartitionIDs;
+            assert_eq!(ids, [6, if abort { 22 } else { 21 }]);
+            let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+            let mut ctx = TruncateContext {
+                txn: txn.as_mut(),
+                groups: &mut groups,
+                policy: false,
+                updated: false,
+                rollback: false,
+                failure: if abort { "" } else { "response loss" },
+            };
+            let result = crate::persistent_actions::step(&mut ctx, &mut job);
+            let target = crate::affinity::affinity_target(&source, 5, &ids);
+            let mut both = rules(&source);
+            both.extend(rules(&target));
+            assert_eq!(groups, both);
+            if abort {
+                result.unwrap();
+                txn.Commit(&Context::default()).unwrap();
+            } else {
+                assert_eq!(result.unwrap_err(), "response loss");
+                txn.Rollback().unwrap();
+            }
+            let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+            let mut ctx = TruncateContext {
+                txn: txn.as_mut(),
+                groups: &mut groups,
+                policy: false,
+                updated: false,
+                rollback: false,
+                failure: "",
+            };
+            crate::affinity::cleanup_truncate_table(&mut ctx, &mut job).unwrap();
+            assert_eq!(
+                groups,
+                if abort {
+                    rules(&target)
+                } else {
+                    rules(&source)
+                }
+            );
+        }
+    }
+}

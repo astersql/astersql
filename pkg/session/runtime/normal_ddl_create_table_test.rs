@@ -1064,7 +1064,10 @@ fn normal_ddl_plan_create_table_pd_placement_and_tiflash_requests() {
     }
 }
 
+static AFFINITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct AffinityBoundary {
+    deletes: Arc<std::sync::Mutex<Vec<(Vec<String>, Option<std::time::Instant>)>>>,
     requests: Arc<
         std::sync::Mutex<
             Vec<
@@ -1107,10 +1110,14 @@ impl astersql_domain_affinity::PdClient for AffinityBoundary {
     }
     fn batch_delete_affinity_groups(
         &self,
-        _: &dyn astersql_domain_affinity::Context,
-        _: &[String],
+        ctx: &dyn astersql_domain_affinity::Context,
+        ids: &[String],
         _: bool,
     ) -> Result<(), astersql_domain_affinity::AffinityError> {
+        self.deletes
+            .lock()
+            .unwrap()
+            .push((ids.to_vec(), ctx.deadline()));
         Ok(())
     }
     fn get_affinity_groups(
@@ -1135,10 +1142,12 @@ impl astersql_domain_affinity::PdClient for AffinityBoundary {
 }
 #[test]
 fn normal_ddl_plan_create_table_affinity_requests_failure_and_range_encoding() {
+    let _guard = AFFINITY_TEST_LOCK.lock().unwrap();
     for level in ["table", "partition"] {
         for fail in [false, true] {
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
             astersql_domain_affinity::init_manager(Some(Arc::new(AffinityBoundary {
+                deletes: Default::default(),
                 requests: requests.clone(),
                 fail,
             })));
@@ -2506,4 +2515,88 @@ fn pg13_041_serving_label_transport_uses_pd_rules_and_propagates_errors() {
         "PATCH /pd/api/v1/config/region-label/rules HTTP/1.1\r\n"
     );
     assert_eq!(requests[1].1, serde_json::json!({"deletes":ids,"sets":[]}));
+}
+
+#[test]
+fn normal_ddl_truncate_affinity_cleanup_at_history_boundary() {
+    let _guard = AFFINITY_TEST_LOCK.lock().unwrap();
+    let previous = astersql_domain_infosync::getGlobalInfoSyncer().ok();
+    let _labels = astersql_domain_infosync::GlobalInfoSyncerInit(
+        "truncate-affinity".into(),
+        Arc::new(|| 1),
+        None,
+        None,
+        None,
+        astersql_domain_infosync::Codec::default(),
+        false,
+        None,
+    )
+    .unwrap();
+    for fail in [true, false] {
+        let f = Fixture::new();
+        f.pool
+            .acquire()
+            .unwrap()
+            .query("INSERT INTO test.normal_ddl_target VALUES (17,'retained row')")
+            .unwrap();
+        let mut old = f.reader().get_table(f.db, f.table).unwrap().unwrap();
+        old.Affinity = Some(astersql_meta_model::TableAffinityInfo {
+            Level: "table".into(),
+        });
+        let mut txn = f
+            .domain
+            .storage_handle()
+            .with_storage(|s| s.Begin(&[]))
+            .unwrap();
+        astersql_meta::TransactionMutator::new(txn.as_mut())
+            .update_table(f.db, &mut old)
+            .unwrap();
+        txn.Commit(&astersql_kv::Context::default()).unwrap();
+        let replacement = old.ID + 9000;
+        let client = Arc::new(AffinityBoundary {
+            deletes: Default::default(),
+            requests: Default::default(),
+            fail,
+        });
+        astersql_domain_affinity::init_manager(Some(client.clone()));
+        let job = insert_ttl_action(&f, 11, serde_json::json!({"new_table_id":replacement}));
+        run(&f);
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+        assert_eq!(f.reader().get_table(f.db, old.ID).unwrap().is_some(), fail);
+        assert_eq!(
+            f.reader().get_table(f.db, replacement).unwrap().is_some(),
+            !fail
+        );
+        if fail {
+            assert_eq!(
+                f.pool
+                    .acquire()
+                    .unwrap()
+                    .query("SELECT payload FROM test.normal_ddl_target WHERE id=17")
+                    .unwrap()[0][0],
+                "retained row"
+            );
+        } else {
+            assert_eq!(durable(&f, job.id).state, JobState::Done);
+            assert!(client.deletes.lock().unwrap().is_empty());
+            run(&f);
+        }
+        assert_eq!(
+            durable(&f, job.id).state,
+            if fail {
+                JobState::Cancelled
+            } else {
+                JobState::Synced
+            }
+        );
+        let deletes = client.deletes.lock().unwrap();
+        assert_eq!(deletes.len(), 1);
+        let unused = if fail { replacement } else { old.ID };
+        assert_eq!(deletes[0].0, [format!("_tidb_t_{unused}")]);
+        assert_eq!(deletes[0].1.is_some(), fail);
+        astersql_domain_affinity::init_manager(None);
+    }
+    if let Some(original) = previous {
+        astersql_domain_infosync::setGlobalInfoSyncer(original);
+    }
 }

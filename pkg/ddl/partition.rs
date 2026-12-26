@@ -1821,3 +1821,63 @@ pub fn build_table_label_rule(
     );
     Some(rule)
 }
+
+/// The direct partition path has a single metadata commit. Keep its rollback
+/// scope strictly before that boundary, including a lost PD create response.
+pub fn prepare_truncate_partitions<T>(
+    original: &astersql_meta_model::TableInfo,
+    new_ids: &[i64],
+    create: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
+    publish: impl FnOnce() -> Result<T, String>,
+    rollback: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
+) -> Result<T, String> {
+    let target = crate::affinity::affinity_target(original, original.ID, new_ids);
+    let result = create(&target).and_then(|_| publish());
+    if result.is_err()
+        && !new_ids.is_empty()
+        && original
+            .Affinity
+            .as_ref()
+            .is_some_and(|a| a.Level == "partition")
+        && let Err(error) = rollback(&target)
+    {
+        eprintln!(
+            "failed to remove replacement partition groups for {}: {error}",
+            original.ID
+        );
+    }
+    result
+}
+
+/// Once visible, a transient create error can only retry finalization. Never
+/// compensate by deleting a group referenced by the published metadata.
+pub fn finish_truncate_partitions(
+    current: &astersql_meta_model::TableInfo,
+    old_ids: &[i64],
+    stopped: impl Fn() -> bool,
+    mut create: impl FnMut(&astersql_meta_model::TableInfo) -> Result<(), String>,
+    delete: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
+) -> Result<(), String> {
+    // The direct path has no queued worker. Retry only this idempotent
+    // operation while the session is live, never the ID replacement.
+    while let Err(error) = create(current) {
+        if stopped() {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if current
+        .Affinity
+        .as_ref()
+        .is_some_and(|a| a.Level == "partition")
+    {
+        let old = crate::affinity::affinity_target(current, current.ID, old_ids);
+        if let Err(error) = delete(&old) {
+            eprintln!(
+                "failed to remove old partition groups for {}: {error}",
+                current.ID
+            );
+        }
+    }
+    Ok(())
+}
