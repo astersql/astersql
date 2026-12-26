@@ -366,6 +366,26 @@ fn test_truncate_table_args() {
         }
     }
 
+    for v in [JobVersion1, JobVersion2] {
+        for prepared in [false, true] {
+            let args = TruncateTableArgs {
+                AffinityGroupsPrepared: prepared,
+                ..in_args.clone()
+            };
+            let mut job = decode_job(get_job_bytes(&args, v, ActionTruncateTablePartition));
+            let wire: serde_json::Value = serde_json::from_slice(&job.raw_args).unwrap();
+            if v == JobVersion1 {
+                assert_eq!(wire.as_array().unwrap().len(), 2 + usize::from(prepared));
+            } else {
+                assert_eq!(wire.get("affinity_groups_prepared").is_some(), prepared);
+            }
+            let decoded = GetTruncateTableArgs(&mut job).unwrap();
+            assert_eq!(decoded.AffinityGroupsPrepared, prepared);
+            assert_eq!(decoded.OldPartitionIDs, args.OldPartitionIDs);
+            assert_eq!(decoded.NewPartitionIDs, args.NewPartitionIDs);
+        }
+    }
+
     let finished = TruncateTableArgs {
         OldPartitionIDs: vec![5, 6],
         ..Default::default()

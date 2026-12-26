@@ -707,3 +707,74 @@ fn read_only_publication_preserves_older_snapshots() {
     assert!(new.SchemaByName(&ci("ro")).unwrap().read_only);
     assert!(new.SchemaByID(12).unwrap().read_only);
 }
+
+fn affinity_table(id: i64) -> Table {
+    Table::from_model(astersql_meta_model::TableInfo {
+        ID: id,
+        Name: astersql_meta_model::ast::NewCIStr(&format!("t{id}")),
+        Affinity: Some(astersql_meta_model::TableAffinityInfo {
+            Level: "table".into(),
+        }),
+        ..Default::default()
+    })
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestSpecialAttributeGroupsByDatabase() {
+    let data = NewData();
+    for (id, name) in [(1, "a"), (2, "z")] {
+        let db = DBInfo {
+            id,
+            name: ci(name),
+            ..Default::default()
+        };
+        for i in 1..=3 {
+            data.add(&db, affinity_table(id * 10 + i), 1);
+        }
+    }
+    let rows = NewInfoSchemaV2(data, 1, 1)
+        .ListTablesWithSpecialAttribute(astersql_infoschema_context::AffinityAttribute);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.DBName.L.as_str(), r.TableInfos.len()))
+            .collect::<Vec<_>>(),
+        [("z", 3), ("a", 3)]
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestSpecialAttributeCrossDatabaseRename() {
+    for (from, to) in [("a", "z"), ("z", "a")] {
+        for add_first in [false, true] {
+            let data = NewData();
+            let src = DBInfo {
+                id: 1,
+                name: ci(from),
+                ..Default::default()
+            };
+            let dst = DBInfo {
+                id: 2,
+                name: ci(to),
+                ..Default::default()
+            };
+            data.add(&src, affinity_table(100), 1);
+            if add_first {
+                data.add(&dst, affinity_table(100), 2);
+            }
+            data.remove(src.name.clone(), 1, ci("t100"), 100, 2);
+            if !add_first {
+                data.add(&dst, affinity_table(100), 2);
+            }
+            for (version, name) in [(1, from), (2, to)] {
+                let rows = NewInfoSchemaV2(data.clone(), version, 2)
+                    .ListTablesWithSpecialAttribute(astersql_infoschema_context::AffinityAttribute);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].DBName.L, name);
+                assert_eq!(rows[0].TableInfos.len(), 1);
+                assert_eq!(rows[0].TableInfos[0].ID, 100);
+            }
+        }
+    }
+}

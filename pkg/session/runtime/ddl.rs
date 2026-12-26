@@ -3289,7 +3289,7 @@ impl ConcreteSession {
                         use super::system_session::create_table_resources as resources;
                         let batches =
                             self.truncated_partition_global_indexes(&table, &old_physical_ids)?;
-                        let current = self
+                        let (current, args) = self
                             .domain
                             .ddl_truncate_affinity_partitions(
                                 database,
@@ -3324,7 +3324,7 @@ impl ConcreteSession {
                             })?;
                         astersql_ddl::partition::finish_truncate_partitions(
                             &current,
-                            &old_physical_ids,
+                            &args,
                             || self.domain.is_closed() || self.sql_killer.GetKillSignal() > 0,
                             |target| resources::create_affinity(&self.domain, target),
                             |target| {

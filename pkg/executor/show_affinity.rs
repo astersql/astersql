@@ -120,8 +120,8 @@ pub trait ShowAffinityRuntime {
     fn field_filter(&self) -> Option<String>;
     /// LIKE 模式是否匹配小写表名。
     fn field_pattern_matches(&self, lowercase_table_name: &str) -> bool;
-    /// 返回所有已配置亲和的库表。
-    fn tables_with_affinity(&self) -> Vec<AffinitySchemaTables>;
+    /// 本条 SHOW 绑定的快照，含 tidb_snapshot 选择的历史版本。
+    fn statement_schema(&self) -> &dyn astersql_infoschema::InfoSchema;
     /// 表级亲和组 ID。
     fn table_group_id(&self, table_id: i64) -> String;
     /// 分区级亲和组 ID。
@@ -152,55 +152,58 @@ pub fn fetchShowAffinity<R: ShowAffinityRuntime>(
     let checker = runtime.privilege_checker();
     let active_roles = runtime.active_roles();
     let field_filter = runtime.field_filter().unwrap_or_default();
-    let tables = runtime.tables_with_affinity();
+    let tables = runtime
+        .statement_schema()
+        .ListTablesWithSpecialAttribute(astersql_infoschema_context::AffinityAttribute);
     let mut infos = Vec::with_capacity(tables.len());
-
-    // 先按精确名或 LIKE 过滤，再按亲和级别展开为组 ID 列表。
     for schema in tables {
-        for table in schema.tables {
-            let Some(level) = table.level else {
+        for table in schema.TableInfos {
+            let Some(affinity) = &table.Affinity else {
                 continue;
             };
             if let Some(checker) = checker
                 && !checker.request_verification(
                     active_roles,
-                    &schema.database_name,
-                    &table.name,
+                    &schema.DBName.O,
+                    &table.Name.O,
                     "",
                     AllPrivMask,
                 )
             {
                 continue;
             }
-            if !field_filter.is_empty() && table.lowercase_name != field_filter {
+            if !field_filter.is_empty() && table.Name.L != field_filter {
                 continue;
             }
-            if !runtime.field_pattern_matches(&table.lowercase_name) {
+            if !runtime.field_pattern_matches(&table.Name.L) {
                 continue;
             }
-            match level {
-                AffinityLevel::Table => infos.push(TablePartitionInfo {
-                    database_name: schema.database_name.clone(),
-                    table_name: table.name,
+            match affinity.Level.as_str() {
+                "table" => infos.push(TablePartitionInfo {
+                    database_name: schema.DBName.O.clone(),
+                    table_name: table.Name.O.clone(),
                     partition_name: None,
-                    group_id: runtime.table_group_id(table.id),
+                    group_id: runtime.table_group_id(table.ID),
                 }),
-                AffinityLevel::Partition => {
-                    for partition in table.partitions {
+                "partition" => {
+                    for partition in table
+                        .GetPartitionInfo()
+                        .into_iter()
+                        .flat_map(|p| &p.Definitions)
+                    {
                         infos.push(TablePartitionInfo {
-                            database_name: schema.database_name.clone(),
-                            table_name: table.name.clone(),
-                            partition_name: Some(partition.name),
-                            group_id: runtime.partition_group_id(table.id, partition.id),
+                            database_name: schema.DBName.O.clone(),
+                            table_name: table.Name.O.clone(),
+                            partition_name: Some(partition.Name.O.clone()),
+                            group_id: runtime.partition_group_id(table.ID, partition.ID),
                         });
                     }
                 }
-                AffinityLevel::Other => {}
+                _ => {}
             }
         }
     }
 
-    // 只批量拉取通过 SHOW 过滤条件的组，避免跨 keyspace 泄漏或全量扫描。
     let group_ids = infos
         .iter()
         .map(|info| info.group_id.clone())

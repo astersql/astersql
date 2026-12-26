@@ -471,6 +471,11 @@ pub struct TruncateTableArgs {
     pub NewPartitionIDs: Vec<i64>,
     #[serde(rename = "old_partition_ids", skip_serializing_if = "is_default")]
     pub OldPartitionIDs: Vec<i64>,
+    #[serde(
+        rename = "affinity_groups_prepared",
+        skip_serializing_if = "is_default"
+    )]
+    pub AffinityGroupsPrepared: bool,
     #[serde(skip)]
     pub NewPartIDsWithPolicy: Vec<i64>,
     #[serde(skip)]
@@ -489,7 +494,11 @@ impl JobArgs for TruncateTableArgs {
                 arg(&self.OldPartitionIDs.len()),
             ]
         } else {
-            vec![arg(&self.OldPartitionIDs), arg(&self.NewPartitionIDs)]
+            let mut args = vec![arg(&self.OldPartitionIDs), arg(&self.NewPartitionIDs)];
+            if self.AffinityGroupsPrepared {
+                args.push(arg(&self.AffinityGroupsPrepared));
+            }
+            args
         }
     }
     fn decodeV1(&mut self, job: &Job) -> JobArgResult<()> {
@@ -501,8 +510,12 @@ impl JobArgs for TruncateTableArgs {
             ))
             .map_err(errors::Trace)
         } else {
-            job.decodeArgs((&mut self.OldPartitionIDs, &mut self.NewPartitionIDs))
-                .map_err(errors::Trace)
+            job.decodeArgs((
+                &mut self.OldPartitionIDs,
+                &mut self.NewPartitionIDs,
+                &mut self.AffinityGroupsPrepared,
+            ))
+            .map_err(errors::Trace)
         }
     }
 }

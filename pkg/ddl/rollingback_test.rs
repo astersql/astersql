@@ -148,3 +148,20 @@ fn update_null_columns_sets_not_null_and_clears_the_prevent_flag() {
         Err(RollbackError::InvalidState)
     );
 }
+
+#[test]
+fn truncate_partition_rollback_retains_original_error() {
+    let mut truncate = job(JobAction::TruncatePartition, SchemaState::WriteOnly);
+    assert_eq!(
+        convert_job_to_rollback(&mut truncate, "unsupported affinity POST"),
+        Err(RollbackError::Cancelled)
+    );
+    assert_eq!(truncate.state, JobState::RollingBack);
+    assert!(truncate.args_rewritten);
+    assert_eq!(
+        convert_job_to_rollback(&mut truncate, "cancelled"),
+        Err(RollbackError::Cancelled)
+    );
+    assert_eq!(truncate.state, JobState::Cancelled);
+    assert_eq!(truncate.error.as_deref(), Some("unsupported affinity POST"));
+}

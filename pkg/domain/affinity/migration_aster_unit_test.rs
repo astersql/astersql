@@ -60,7 +60,7 @@ impl PdClient for RecordingClient {
             .push((ids, skip_exist_check));
         let mut results = self.create_results.lock().unwrap();
         if results.is_empty() {
-            Ok(HashMap::new())
+            Ok(groups.keys().map(|id| (id.clone(), state(id))).collect())
         } else {
             results.remove(0)
         }
@@ -108,7 +108,7 @@ impl PdClient for RecordingClient {
 
 /// 构造简易 Group 状态。
 fn state(id: &str) -> AffinityGroupState {
-    AffinityGroupState::new(id, 0)
+    AffinityGroupState::new(id, 1)
 }
 
 /// 构造两个示例 Group。
@@ -178,24 +178,23 @@ fn create_does_not_fallback_for_unrelated_status() {
 }
 
 #[test]
-/// 无状态码服务错误触发创建回退。
-fn create_falls_back_for_http_service_error_without_status() {
+/// 无状态码服务错误不触发创建回退。
+fn create_does_not_fall_back_for_http_service_error_without_status() {
     let client = Arc::new(RecordingClient::default());
     client
         .create_results
         .lock()
         .unwrap()
         .push(Err(AffinityError::http_service("service error")));
-    *client.get_result.lock().unwrap() = Some(Ok(HashMap::from([("g1".into(), state("g1"))])));
     let manager = PdManager::new(client.clone());
-    manager
-        .create_affinity_groups_if_not_exists(context(), &groups())
-        .unwrap();
-    assert_eq!(client.create_calls.lock().unwrap().len(), 2);
     assert_eq!(
-        client.create_calls.lock().unwrap()[1],
-        (vec!["g2".into()], false)
+        manager
+            .create_affinity_groups_if_not_exists(context(), &groups())
+            .unwrap_err()
+            .to_string(),
+        "service error"
     );
+    assert_eq!(client.create_calls.lock().unwrap().len(), 1);
 }
 
 #[test]

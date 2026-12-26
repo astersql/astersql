@@ -85,11 +85,14 @@ impl PdClient for ContextRecordingClient {
     fn create_affinity_groups(
         &self,
         ctx: &dyn Context,
-        _groups: &HashMap<String, Vec<AffinityGroupKeyRange>>,
+        groups: &HashMap<String, Vec<AffinityGroupKeyRange>>,
         _skip_exist_check: bool,
     ) -> Result<HashMap<String, AffinityGroupState>, AffinityError> {
         self.record("create", ctx);
-        Ok(HashMap::new())
+        Ok(groups
+            .keys()
+            .map(|id| (id.clone(), AffinityGroupState::new(id, 1)))
+            .collect())
     }
 
     fn batch_delete_affinity_groups(

@@ -561,6 +561,17 @@ pub struct DurableJobStep {
     pub must_rollback_transaction: bool,
 }
 
+pub(crate) fn roll_forward_retry_delay(
+    job: &astersql_meta_model::group_3::Job,
+    previous_errors: i64,
+) -> Option<std::time::Duration> {
+    (job.error_count > previous_errors
+        && job.error.is_some()
+        && job.state == astersql_meta_model::group_3::JobState::Running
+        && !job.is_rollbackable())
+    .then_some(std::time::Duration::from_secs(1))
+}
+
 fn check_job_lease(lease: &dyn JobLease) -> Result<(), String> {
     if !lease.is_owner() {
         return Err("not DDL owner".into());
@@ -597,6 +608,7 @@ impl JobWorker {
         // RU is encoded into the job row in this transaction. Keep the
         // caller-visible job consistent with durable state when any later
         // operation, including commit itself, abandons the transaction.
+        let errors_before_transaction = job.error_count;
         let ru_before_transaction = job.ru;
         let outcome = (|| {
             check_queue_row(session, job.id, expected_bytes)?;
@@ -690,6 +702,10 @@ impl JobWorker {
         if outcome.is_err() {
             session.rollback();
             job.ru = ru_before_transaction;
+        } else if let Some(delay) = roll_forward_retry_delay(job, errors_before_transaction) {
+            // Even a permanent PD error must roll forward once IDs are visible.
+            // Wait only after committing the failed step and releasing KV locks.
+            std::thread::sleep(delay);
         }
         outcome
     }

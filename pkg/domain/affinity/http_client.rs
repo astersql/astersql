@@ -8,6 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 const API: &str = "/pd/api/v2/affinity-groups";
+fn is_affinity_path(path: &str) -> bool {
+    path.ends_with(API) || path.contains(&format!("{API}/"))
+}
+
 pub struct HttpClient {
     client: reqwest::blocking::Client,
     endpoints: Vec<String>,
@@ -73,12 +77,23 @@ impl HttpClient {
             match request.send() {
                 Ok(response) => {
                     let status = response.status();
-                    let bytes = response.bytes().map_err(err)?;
-                    if !status.is_success() {
-                        return Err(AffinityError::http_status(
-                            status.as_u16(),
-                            String::from_utf8_lossy(&bytes),
-                        ));
+                    let affinity = is_affinity_path(response.url().path());
+                    let bytes = response.bytes().map_err(|e| {
+                        if status.as_u16() == 200 {
+                            err(e)
+                        } else {
+                            err(e).with_status(status.as_u16())
+                        }
+                    })?;
+                    if status.as_u16() != 200 {
+                        if !affinity && matches!(status.as_u16(), 404 | 412) {
+                            return Ok(Value::Null);
+                        }
+                        return Err(AffinityError::http_service(format!(
+                            "[domain:8243]{}",
+                            String::from_utf8_lossy(&bytes)
+                        ))
+                        .with_status(status.as_u16()));
                     }
                     return if bytes.is_empty() {
                         Ok(Value::Null)
@@ -105,11 +120,11 @@ impl HttpClient {
                 let count = v
                     .get("range_count")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| AffinityError::new("PD affinity response has no range_count"))?;
+                    .unwrap_or_default();
                 Ok((
                     id.clone(),
                     AffinityGroupState::new(
-                        v.get("id").and_then(Value::as_str).unwrap_or(id),
+                        v.get("id").and_then(Value::as_str).unwrap_or_default(),
                         count as usize,
                     ),
                 ))

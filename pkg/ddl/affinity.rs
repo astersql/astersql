@@ -231,7 +231,8 @@ pub fn collect_affinity_group_ids(
 
 /// 在 PD 上为一张表创建亲和组。
 ///
-/// 这是关键路径操作：创建失败时应让 DDL 失败。
+/// 默认创建所有分区的组。仅处理选中分区时，空选择应跳过调用。
+/// 新 ID 发布前可回滚，发布后创建失败只能重试。
 /// 使用场景：CREATE TABLE、ALTER TABLE AFFINITY = 'xxx'、
 /// TRUNCATE TABLE、TRUNCATE PARTITION。
 pub fn create_table_affinity_groups(

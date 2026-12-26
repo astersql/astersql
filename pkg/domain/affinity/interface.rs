@@ -1,5 +1,5 @@
-// Copyright 2025 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2025 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -115,13 +115,13 @@ pub fn retry_delete(
 }
 
 /// PD may have accepted a partial batch. Repeat the idempotent create on
-/// transport errors and 5xx only, leaving the manager's fallback policy intact.
+/// transport errors, 5xx and unresolved fallback POST conflicts.
 pub fn retry_create(
     ctx: &dyn Context,
     operation: impl FnMut() -> Result<(), AffinityError>,
 ) -> Result<(), AffinityError> {
     retry(ctx, operation, |err| {
-        err.status_code().is_none_or(|status| status >= 500)
+        err.retry_create_conflict() || err.status_code().is_none_or(|status| status >= 500)
     })
 }
 

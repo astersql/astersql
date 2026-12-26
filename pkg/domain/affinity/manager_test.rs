@@ -44,6 +44,7 @@ type States = HashMap<String, AffinityGroupState>;
 #[derive(Default)]
 /// 可记录调用并按队列返回预设结果的 PD Client Mock。
 struct MockPdClient {
+    delete_error: Mutex<Option<AffinityError>>,
     create_calls: Mutex<Vec<(Groups, bool)>>,
     get_calls: Mutex<Vec<Vec<String>>>,
     get_all_calls: Mutex<usize>,
@@ -67,7 +68,7 @@ impl PdClient for MockPdClient {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| Ok(HashMap::new()))
+            .unwrap_or_else(|| Ok(groups.keys().map(|id| (id.clone(), state(id))).collect()))
     }
 
     fn batch_delete_affinity_groups(
@@ -76,7 +77,8 @@ impl PdClient for MockPdClient {
         _ids: &[String],
         _force: bool,
     ) -> Result<(), AffinityError> {
-        Ok(())
+        assert!(_force);
+        self.delete_error.lock().unwrap().take().map_or(Ok(()), Err)
     }
 
     fn get_affinity_groups(
@@ -115,9 +117,9 @@ fn two_groups() -> Groups {
     ])
 }
 
-/// 构造 range_count 为 0 的 Group 状态。
+/// 构造 range_count 为 1 的 Group 状态。
 fn state(id: &str) -> AffinityGroupState {
-    AffinityGroupState::new(id, 0)
+    AffinityGroupState::new(id, 1)
 }
 
 /// 构造带 HTTP 状态码的 PD API 错误（消息格式对齐生产路径）。
@@ -177,31 +179,26 @@ fn TestCreateAffinityGroupsIfNotExistsFallbackWhenSkipExistRejected() {
 }
 
 #[test]
-/// 验证无状态码的 HTTP 服务错误也会触发创建回退。
-fn TestCreateAffinityGroupsIfNotExistsFallbackForHTTPServiceError() {
-    let client = Arc::new(MockPdClient::default());
-    client
-        .create_results
-        .lock()
-        .unwrap()
-        .push_back(Err(AffinityError::http_service("mock service error")));
-    client
-        .get_results
-        .lock()
-        .unwrap()
-        .push_back(Ok(HashMap::from([("g1".into(), state("g1"))])));
-    let manager = PdManager::new(client.clone());
-    let groups = two_groups();
-
-    manager
-        .create_affinity_groups_if_not_exists(context(), &groups)
-        .unwrap();
-
-    assert_eq!(client.create_calls.lock().unwrap().len(), 2);
-    assert_eq!(
-        client.create_calls.lock().unwrap()[1],
-        (HashMap::from([("g2".into(), groups["g2"].clone())]), false)
-    );
+fn TestCreateRejectsNonConflictErrors() {
+    for error in [
+        status_error(400, "Bad Request"),
+        AffinityError::http_service("service error"),
+        AffinityError::http_service(status_error(409, "Conflict").to_string()),
+        AffinityError::new("wrapped status: '409 Conflict'"),
+    ] {
+        let client = Arc::new(MockPdClient::default());
+        client
+            .create_results
+            .lock()
+            .unwrap()
+            .push_back(Err(error.clone()));
+        assert_eq!(
+            PdManager::new(client.clone())
+                .create_affinity_groups_if_not_exists(context(), &two_groups()),
+            Err(error)
+        );
+        assert!(client.get_calls.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -450,4 +447,187 @@ fn TestIsPDHTTPStatusErrorMatchByCodeOnly() {
     );
     assert!(is_pd_http_status_error(&err, 400));
     assert!(!is_pd_http_status_error(&err, 409));
+}
+
+#[test]
+fn TestCreateAffinityGroupsIfNotExistsRejectsIncompleteResponse() {
+    for invalid in [
+        None,
+        Some(AffinityGroupState::new("g2", 0)),
+        Some(state("other")),
+    ] {
+        for fallback in [false, true] {
+            let client = Arc::new(MockPdClient::default());
+            let mut response = States::from([("g1".into(), state("g1"))]);
+            if let Some(s) = invalid.clone() {
+                response.insert("g2".into(), s);
+            }
+            if fallback {
+                client
+                    .create_results
+                    .lock()
+                    .unwrap()
+                    .push_back(Err(status_error(409, "Conflict")));
+                client
+                    .get_results
+                    .lock()
+                    .unwrap()
+                    .push_back(Ok(States::from([("g1".into(), state("g1"))])));
+            }
+            client
+                .create_results
+                .lock()
+                .unwrap()
+                .push_back(Ok(response));
+            let err = PdManager::new(client)
+                .create_affinity_groups_if_not_exists(context(), &two_groups())
+                .unwrap_err();
+            assert!(err.to_string().contains("g2"));
+        }
+    }
+}
+
+#[test]
+fn TestCreateGroupsIfNotExistsRechecksBatchConflict() {
+    for single in [false, true] {
+        for visible in [false, true] {
+            let client = Arc::new(MockPdClient::default());
+            let mut groups = two_groups();
+            if single {
+                groups.remove("g1");
+            }
+            let mut ids: Vec<_> = groups.keys().cloned().collect();
+            ids.sort();
+            let mut stale = states_for(&ids);
+            stale.get_mut("g2").unwrap().range_count = 0;
+            for attempt in 0..4 {
+                let conflict = Err(status_error(409, "Conflict"));
+                client
+                    .create_results
+                    .lock()
+                    .unwrap()
+                    .extend([conflict.clone(), conflict]);
+                let after = if visible && attempt == 3 {
+                    states_for(&ids)
+                } else {
+                    stale.clone()
+                };
+                client
+                    .get_results
+                    .lock()
+                    .unwrap()
+                    .extend([Ok(stale.clone()), Ok(after)]);
+            }
+            let manager = PdManager::new(client.clone());
+            let result = crate::retry_create(context(), || {
+                manager.create_affinity_groups_if_not_exists(context(), &groups)
+            });
+            assert_eq!(result.is_ok(), visible);
+            if let Err(err) = result {
+                assert_eq!(err.status_code(), Some(409));
+                assert_eq!(
+                    std::error::Error::source(&err).unwrap().to_string(),
+                    status_error(409, "Conflict").to_string()
+                );
+            }
+            assert_eq!(*client.get_calls.lock().unwrap(), vec![ids; 8]);
+            let calls = client.create_calls.lock().unwrap();
+            assert_eq!(calls.len(), 8);
+            for pair in calls.chunks_exact(2) {
+                assert_eq!(pair[0], (groups.clone(), true));
+                assert_eq!(
+                    pair[1],
+                    (Groups::from([("g2".into(), groups["g2"].clone())]), false)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn TestDeleteAffinityGroups() {
+    for code in [404, 503] {
+        let client = Arc::new(MockPdClient::default());
+        *client.delete_error.lock().unwrap() = Some(status_error(code, "failed"));
+        let result = PdManager::new(client).delete_affinity_groups(context(), &["g1".into()]);
+        assert_eq!(result.is_ok(), code == 404);
+    }
+}
+
+#[test]
+fn TestAffinityGetPDHTTPNotFound() {
+    let ids: Vec<_> = (0..201).map(|i| format!("g{i}")).collect();
+    for first_ok in [false, true] {
+        let client = Arc::new(MockPdClient::default());
+        let partial = if first_ok {
+            states_for(&ids[..2])
+        } else {
+            States::new()
+        };
+        if first_ok {
+            client
+                .get_results
+                .lock()
+                .unwrap()
+                .push_back(Ok(partial.clone()));
+        }
+        client
+            .get_results
+            .lock()
+            .unwrap()
+            .push_back(Err(status_error(404, "missing")));
+        client
+            .get_all_results
+            .lock()
+            .unwrap()
+            .push_back(Err(status_error(404, "missing")));
+        assert_eq!(
+            PdManager::new(client.clone())
+                .get_affinity_groups(context(), &ids)
+                .unwrap(),
+            partial
+        );
+        assert_eq!(*client.get_all_calls.lock().unwrap(), 1);
+    }
+}
+
+#[test]
+fn conflict_retry_only_posts_remaining_groups() {
+    let client = Arc::new(MockPdClient::default());
+    let mut groups = two_groups();
+    groups.insert("g3".into(), key_range(b"c", b"d"));
+    let first = States::from([("g1".into(), state("g1"))]);
+    let mut second = first.clone();
+    second.insert("g2".into(), state("g2"));
+    client
+        .get_results
+        .lock()
+        .unwrap()
+        .extend([Ok(first), Ok(second.clone()), Ok(second)]);
+    client
+        .create_results
+        .lock()
+        .unwrap()
+        .extend((0..3).map(|_| Err(status_error(409, "Conflict"))));
+    let manager = PdManager::new(client.clone());
+    crate::retry_create(context(), || {
+        manager.create_affinity_groups_if_not_exists(context(), &groups)
+    })
+    .unwrap();
+    let calls = client.create_calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls[1],
+        (
+            Groups::from([
+                ("g2".into(), groups["g2"].clone()),
+                ("g3".into(), groups["g3"].clone())
+            ]),
+            false
+        )
+    );
+    assert_eq!(
+        calls[3],
+        (Groups::from([("g3".into(), groups["g3"].clone())]), false)
+    );
 }

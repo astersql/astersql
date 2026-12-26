@@ -92,7 +92,12 @@ pub fn convert_job_to_rollback(
     job: &mut RollbackJob,
     occurred_error: impl Into<String>,
 ) -> Result<(), RollbackError> {
-    job.error = Some(occurred_error.into());
+    if job.action != JobAction::TruncatePartition
+        || job.state != JobState::RollingBack
+        || job.error.is_none()
+    {
+        job.error = Some(occurred_error.into());
+    }
     match job.action {
         JobAction::AddIndex | JobAction::AddPrimaryKey => convert_add_index(job),
         JobAction::AddColumn => rollback_add_column(job),
@@ -223,6 +228,11 @@ fn rollback_exchange_partition(job: &mut RollbackJob) -> Result<(), RollbackErro
 
 /// 清空分区：Go 仅允许 Public/WriteOnly 阶段取消，其余阶段继续前滚。
 fn convert_truncate_partition(job: &mut RollbackJob) -> Result<(), RollbackError> {
+    if job.schema_state == SchemaState::WriteOnly && job.state != JobState::RollingBack {
+        job.state = JobState::RollingBack;
+        job.args_rewritten = true;
+        return Err(RollbackError::Cancelled);
+    }
     if matches!(
         job.schema_state,
         SchemaState::Public | SchemaState::WriteOnly
@@ -383,4 +393,76 @@ pub(crate) fn convert_partition_metadata_to_rollback(
     }
     job.state = astersql_meta_model::group_3::JobState::Rollingback;
     Ok(())
+}
+
+/// Preserve the cause across the metadata rollback and cancellation steps.
+/// Return a successful transaction step so the worker commits the cleared DDL
+/// markers and the original error together, before archiving the job.
+pub(crate) fn rollback_truncate_partition(
+    context: &mut dyn crate::job_worker::JobExecutionContext,
+    job: &mut astersql_meta_model::group_3::Job,
+    table: &mut astersql_meta_model::TableInfo,
+    cause: String,
+) -> Result<i64, String> {
+    use astersql_meta_model::{
+        SchemaState,
+        group_2::{GetTruncateTableArgs, JobArgsCompat},
+        group_3::JobState,
+    };
+    if !job.is_rollbackable() {
+        job.state = JobState::Running;
+        return Ok(0);
+    }
+    let args = GetTruncateTableArgs(job);
+    let pi = table
+        .Partition
+        .as_ref()
+        .ok_or("partition metadata missing")?;
+    let mut version = 0;
+    if let Ok(args) = &args
+        && table
+            .Affinity
+            .as_ref()
+            .is_some_and(|a| a.Level == "partition")
+    {
+        let ids = args
+            .NewPartitionIDs
+            .iter()
+            .copied()
+            .filter(|id| !pi.Definitions.iter().any(|d| d.ID == *id))
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            let target = crate::affinity::affinity_target(table, table.ID, &ids);
+            if let Err(error) = context.rollback_truncate_affinity(&target) {
+                eprintln!(
+                    "failed to remove replacement groups for {}: {error}",
+                    table.ID
+                );
+            }
+        }
+    }
+    let pi = table.Partition.as_mut().unwrap();
+    if !pi.NewPartitionIDs.is_empty() || pi.DDLAction != 0 || pi.DDLState != SchemaState::None {
+        pi.NewPartitionIDs.clear();
+        pi.DDLAction = 0;
+        pi.DDLState = SchemaState::None;
+        if let Ok(args) = args {
+            job.FillArgs(args);
+            job.encode(true).map_err(|e| e.to_string())?;
+        }
+        context.with_transaction(&mut |txn| {
+            version = crate::persistent_actions::update_version_and_table(
+                &mut astersql_meta::TransactionMutator::new(txn),
+                job,
+                table,
+            )?;
+            Ok(Vec::new())
+        })?;
+        job.state = JobState::Rollingback;
+    } else {
+        job.state = JobState::Cancelled;
+    }
+    job.error = Some(cause);
+    job.error_count += 1;
+    Ok(version)
 }

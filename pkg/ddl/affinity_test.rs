@@ -426,6 +426,14 @@ fn rules(t: &TableInfo) -> Rules {
     build_affinity_group_definitions(None, Some(&table(t.ID, level, ids)), None).unwrap()
 }
 
+fn truncate_partition_args() -> TruncateTableArgs {
+    TruncateTableArgs {
+        OldPartitionIDs: vec![3],
+        NewPartitionIDs: vec![7],
+        ..Default::default()
+    }
+}
+
 #[test]
 fn TestAffinityTruncatePartitionCreateResponseLoss() {
     use std::cell::RefCell;
@@ -435,10 +443,11 @@ fn TestAffinityTruncatePartitionCreateResponseLoss() {
         let pd = RefCell::new(original.clone());
         let result = prepare_truncate_partitions(
             &before,
-            &[7],
+            &mut truncate_partition_args(),
             |target| {
                 let new = rules(target);
-                assert_eq!(new.len(), 1);
+                assert_eq!(new.len(), 2);
+                assert!(new.contains_key("_tidb_pt_2_p4"));
                 assert!(new.contains_key("_tidb_pt_2_p7"));
                 pd.borrow_mut().extend(new);
                 Err("injected response loss".into())
@@ -471,9 +480,9 @@ fn TestAffinityTruncatePartitionCancelDuringCreate() {
     let cancelled = Cell::new(false);
     let result = prepare_truncate_partitions(
         &before,
-        &[7],
+        &mut truncate_partition_args(),
         |target| {
-            assert_eq!(rules(target).len(), 1);
+            assert_eq!(rules(target).len(), 2);
             stored.set(true);
             cancelled.set(true);
             Err("context cancelled".into())
@@ -497,7 +506,7 @@ fn TestAffinityTruncatePartitionFailure() {
         let mut visible = vec![3, 4];
         let result = prepare_truncate_partitions(
             &before,
-            &[7],
+            &mut truncate_partition_args(),
             |_| {
                 if failure == "create" {
                     Err(failure.into())
@@ -526,7 +535,7 @@ fn TestAffinityTruncatePartitionFailure() {
     let pd = std::cell::RefCell::new(rules(&before));
     prepare_truncate_partitions(
         &before,
-        &[7],
+        &mut truncate_partition_args(),
         |target| {
             pd.borrow_mut().extend(rules(target));
             Ok(())
@@ -541,7 +550,7 @@ fn TestAffinityTruncatePartitionFailure() {
     let mut attempts = 0;
     finish_truncate_partitions(
         &current,
-        &[3],
+        &truncate_partition_args(),
         || false,
         |target| {
             attempts += 1;
@@ -626,7 +635,14 @@ impl JobExecutionContext for TruncateContext<'_> {
         if self.failure == "create" {
             return Err("create".into());
         }
-        self.groups.extend(rules(t));
+        let requested = rules(t);
+        if requested
+            .keys()
+            .any(|id| self.groups.get(id).is_some_and(Vec::is_empty))
+        {
+            return Err("409 Conflict".into());
+        }
+        self.groups.extend(requested);
         if self.failure == "response loss" {
             return Err("response loss".into());
         }
@@ -925,7 +941,8 @@ fn cancelled_create_batch_shadow_and_partition_keep_committed_groups() {
 }
 
 #[test]
-fn truncate_partition_stale_ids_only_affect_matches() {
+#[allow(non_snake_case)]
+fn TestAffinityTruncatePartitionWithStaleIDs() {
     use crate::partition::{
         PartitionDefinition, PartitionInfo, PartitionedTableInfo, truncate_table_partitions,
     };
@@ -945,22 +962,25 @@ fn truncate_partition_stale_ids_only_affect_matches() {
     assert_eq!(table.tiflash_available_partition_ids, [3]);
     let (old, new) = truncate_table_partitions(&mut table, &[3, 4], &[7, 8]).unwrap();
     assert!(old.is_empty() && new.is_empty());
+    let original = truncate_source("partition");
+    let mut args = TruncateTableArgs {
+        OldPartitionIDs: vec![99],
+        NewPartitionIDs: vec![7],
+        ..Default::default()
+    };
     prepare_truncate_partitions(
-        &truncate_source("partition"),
-        &[],
-        |_| panic!(),
+        &original,
+        &mut args,
+        |post| {
+            assert_eq!(rules(post), rules(&original));
+            Ok(())
+        },
         || Ok(()),
         |_| panic!(),
     )
     .unwrap();
-    finish_truncate_partitions(
-        &truncate_source("partition"),
-        &[],
-        || false,
-        |_| panic!(),
-        |_| panic!(),
-    )
-    .unwrap();
+    assert!(args.AffinityGroupsPrepared);
+    finish_truncate_partitions(&original, &args, || false, |_| panic!(), |_| panic!()).unwrap();
 }
 
 #[test]
@@ -1010,6 +1030,239 @@ fn TestAffinityMViewOutOfPlaceCutoverCleanup() {
                 expected.extend(rules(&old));
             }
             assert_eq!(groups, expected);
+        }
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAffinityTruncatePartitionPreparation() {
+    use astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE_PARTITION;
+    for version in [JobVersion::V1, JobVersion::V2] {
+        for scenario in [
+            "prepared",
+            "legacy write only",
+            "rollback",
+            "legacy published",
+        ] {
+            let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+            let mut source = truncate_source("partition");
+            let mut groups = rules(&source);
+            groups.remove("_tidb_pt_2_p4");
+            let pi = source.Partition.as_mut().unwrap();
+            pi.DDLState = match scenario {
+                "prepared" => SchemaState::None,
+                "legacy published" => SchemaState::DeleteReorganization,
+                _ => SchemaState::WriteOnly,
+            };
+            if scenario != "prepared" {
+                pi.NewPartitionIDs = vec![7];
+                pi.DDLAction = ACTION_TRUNCATE_TABLE_PARTITION;
+            }
+            if scenario == "legacy published" {
+                pi.DroppingDefinitions = vec![pi.Definitions[0].clone()];
+                pi.Definitions[0].ID = 7;
+            }
+            let state = pi.DDLState;
+            let mut job = seed_truncate(store.as_ref(), &source, version, vec![]);
+            job.tp = ACTION_TRUNCATE_TABLE_PARTITION;
+            job.schema_state = if scenario == "prepared" {
+                SchemaState::Public
+            } else {
+                state
+            };
+            job.FillArgs(truncate_partition_args());
+            job.encode(true).unwrap();
+            let raw = job.raw_args.clone();
+            for step in 0..4 {
+                job = Job::decode(&job.encode(false).unwrap()).unwrap();
+                let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+                let mut ctx = TruncateContext {
+                    txn: txn.as_mut(),
+                    groups: &mut groups,
+                    policy: false,
+                    updated: false,
+                    rollback: false,
+                    failure: match (scenario, step) {
+                        ("rollback", 0) => "response loss",
+                        ("legacy published", 0) => "create",
+                        ("prepared" | "legacy write only", 1..) => "create",
+                        _ => "",
+                    },
+                };
+                let result = crate::persistent_actions::step(&mut ctx, &mut job);
+                if scenario == "legacy published" && step == 0 {
+                    assert_eq!(result.unwrap_err(), "create");
+                    assert_eq!(job.state, JobState::Running);
+                    assert!(!job.is_rollbackable());
+                    txn.Rollback().unwrap();
+                    continue;
+                }
+                result.unwrap();
+                txn.Commit(&Context::default()).unwrap();
+                if scenario == "rollback" {
+                    assert_eq!(job.raw_args, raw);
+                    assert_eq!(job.error.as_deref(), Some("response loss"));
+                    assert!(!groups.contains_key("_tidb_pt_2_p7"));
+                    if step == 0 {
+                        assert_eq!(job.state, JobState::Rollingback);
+                        continue;
+                    }
+                    assert_eq!(job.state, JobState::Cancelled);
+                    break;
+                }
+                if job.state == JobState::Done {
+                    break;
+                }
+                assert!(
+                    GetTruncateTableArgs(&mut job)
+                        .unwrap()
+                        .AffinityGroupsPrepared
+                );
+                assert!(groups.contains_key("_tidb_pt_2_p7"));
+                assert!(groups.contains_key("_tidb_pt_2_p4"));
+            }
+            let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+            let table = TransactionMutator::new(txn.as_mut())
+                .get_table(1, 2)
+                .unwrap()
+                .unwrap();
+            let pi = table.Partition.as_ref().unwrap();
+            assert_eq!(pi.DDLState, SchemaState::None);
+            assert_eq!(pi.DDLAction, 0);
+            assert!(pi.NewPartitionIDs.is_empty());
+            assert_eq!(pi.Definitions[1].ID, 4);
+            if scenario == "rollback" {
+                assert_eq!(pi.Definitions[0].ID, 3);
+                assert_eq!(job.state, JobState::Cancelled);
+            } else {
+                assert_eq!(pi.Definitions[0].ID, 7);
+                assert_eq!(job.state, JobState::Done);
+            }
+            assert_eq!(groups, rules(&table));
+            txn.Rollback().unwrap();
+        }
+    }
+}
+
+#[test]
+fn alter_affinity_conflict_does_not_publish_zero_range_group() {
+    use astersql_meta_model::group_2::{AlterTableAffinityArgs, TableAffinityInfo};
+    use astersql_meta_model::group_3::ACTION_ALTER_TABLE_AFFINITY;
+    for version in [JobVersion::V1, JobVersion::V2] {
+        let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+        let mut source = truncate_source("table");
+        source.Partition = None;
+        source.Affinity = None;
+        let mut job = seed_truncate(store.as_ref(), &source, version, vec![]);
+        job.tp = ACTION_ALTER_TABLE_AFFINITY;
+        job.FillArgs(AlterTableAffinityArgs {
+            Affinity: Some(Box::new(TableAffinityInfo {
+                Level: "table".into(),
+            })),
+            ..Default::default()
+        });
+        job.encode(true).unwrap();
+        let mut groups = Rules::from([("_tidb_t_2".into(), Vec::new())]);
+        let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+        let mut ctx = TruncateContext {
+            txn: txn.as_mut(),
+            groups: &mut groups,
+            policy: false,
+            updated: false,
+            rollback: false,
+            failure: "",
+        };
+        assert_eq!(
+            crate::persistent_actions::step(&mut ctx, &mut job).unwrap_err(),
+            "409 Conflict"
+        );
+        assert_eq!(job.state, JobState::Cancelled);
+        assert!(
+            TransactionMutator::new(txn.as_mut())
+                .get_table(1, 2)
+                .unwrap()
+                .unwrap()
+                .Affinity
+                .is_none()
+        );
+        txn.Rollback().unwrap();
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAffinityCancelledTruncateOnEntryTooLarge() {
+    use astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE_PARTITION;
+    for version in [JobVersion::V1, JobVersion::V2] {
+        for published in [false, true] {
+            let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+            let source = truncate_source("partition");
+            let mut job = seed_truncate(store.as_ref(), &source, version, vec![]);
+            job.tp = ACTION_TRUNCATE_TABLE_PARTITION;
+            job.schema_state = SchemaState::Public;
+            job.FillArgs(truncate_partition_args());
+            job.encode(true).unwrap();
+            let original = rules(&source);
+            let mut groups = original.clone();
+            loop {
+                let before = job.raw_args.clone();
+                let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+                let mut ctx = TruncateContext {
+                    txn: txn.as_mut(),
+                    groups: &mut groups,
+                    policy: false,
+                    updated: false,
+                    rollback: false,
+                    failure: "",
+                };
+                crate::persistent_actions::step(&mut ctx, &mut job).unwrap();
+                if job.schema_state == SchemaState::WriteOnly {
+                    assert_eq!(
+                        groups
+                            .keys()
+                            .filter(|id| !original.contains_key(*id))
+                            .count(),
+                        1
+                    );
+                    assert!(groups.contains_key("_tidb_pt_2_p7"));
+                }
+                let encoded = job.encode(false).unwrap();
+                if !published || job.state == JobState::Done {
+                    // The oversized queue update discards this metadata stage.
+                    // Cleanup reads original args, history keeps the encoded step.
+                    txn.Rollback().unwrap();
+                    let mut history = Job::decode(&encoded).unwrap();
+                    history.state = JobState::Cancelled;
+                    history.error = Some("[kv:8025]entry too large".into());
+                    let mut cleanup = Job::decode(&history.encode(false).unwrap()).unwrap();
+                    cleanup.raw_args = before;
+                    let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+                    let mut ctx = TruncateContext {
+                        txn: txn.as_mut(),
+                        groups: &mut groups,
+                        policy: false,
+                        updated: false,
+                        rollback: false,
+                        failure: "",
+                    };
+                    crate::affinity::cleanup_job(&mut ctx, &mut cleanup).unwrap();
+                    let current = TransactionMutator::new(txn.as_mut())
+                        .get_table(1, 2)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        current.Partition.as_ref().unwrap().Definitions[0].ID,
+                        if published { 7 } else { 3 }
+                    );
+                    assert_eq!(groups, rules(&current));
+                    assert_eq!(history.raw_args, job.raw_args);
+                    txn.Rollback().unwrap();
+                    break;
+                }
+                txn.Commit(&Context::default()).unwrap();
+                job = Job::decode(&encoded).unwrap();
+            }
         }
     }
 }

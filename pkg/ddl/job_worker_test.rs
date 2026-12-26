@@ -574,3 +574,31 @@ fn job_step_state_restore_preserves_decisions_and_missing_reorg_reset() {
         );
     }
 }
+
+#[test]
+fn truncate_partition_roll_forward_waits_only_on_new_errors() {
+    use crate::job_worker::roll_forward_retry_delay;
+    use astersql_meta_model::{
+        SchemaState,
+        group_3::{ACTION_TRUNCATE_TABLE_PARTITION, Job, JobState},
+    };
+    let mut job = Job {
+        tp: ACTION_TRUNCATE_TABLE_PARTITION,
+        state: JobState::Running,
+        schema_state: SchemaState::WriteOnly,
+        error: Some("unsupported affinity POST".into()),
+        error_count: 10,
+        ..Default::default()
+    };
+    assert_eq!(roll_forward_retry_delay(&job, 9), None);
+    for state in [SchemaState::DeleteOnly, SchemaState::DeleteReorganization] {
+        job.schema_state = state;
+        assert_eq!(
+            roll_forward_retry_delay(&job, 9),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(roll_forward_retry_delay(&job, 10), None);
+    }
+    job.state = JobState::Cancelled;
+    assert_eq!(roll_forward_retry_delay(&job, 9), None);
+}

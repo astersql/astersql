@@ -203,8 +203,6 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
                     | astersql_meta_model::group_3::ACTION_REMOVE_PARTITIONING
             ) && matches!(job.state, JobState::Cancelling | JobState::Rollingback);
         if !partition_rollback
-            && !(job.state == JobState::Cancelling
-                && job.tp == astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE_PARTITION)
             && !crate::partition::can_finish_persisted_partition(job)
             && !crate::persistent_actions::handler_available(job.tp)
             && !matches!(
@@ -237,6 +235,9 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
             });
         }
         let dispatch_cancellation = partition_rollback
+            || (job.tp == astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE_PARTITION
+                && matches!(job.state, JobState::Cancelling | JobState::Rollingback)
+                && job.schema_state != astersql_meta_model::SchemaState::None)
             || crate::persistent_add_index::can_convert_cancellation(job)
             || (job.tp == astersql_meta_model::group_3::ACTION_MODIFY_SCHEMA_READ_ONLY
                 && matches!(job.state, JobState::Cancelling | JobState::Rollingback));

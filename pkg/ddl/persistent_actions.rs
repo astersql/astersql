@@ -21,6 +21,7 @@ pub fn handler_available(action: u8) -> bool {
     matches!(
         action,
         astersql_meta_model::group_3::ACTION_ALTER_TABLE_AFFINITY
+            | astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE_PARTITION
             | astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH
             | astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE
             | astersql_meta_model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES
@@ -105,6 +106,9 @@ pub fn step(
     ) && matches!(job.state, JobState::Cancelling | JobState::Rollingback)
     {
         return crate::partition::rollback_persisted_partition(context, job);
+    }
+    if job.tp == astersql_meta_model::group_3::ACTION_TRUNCATE_TABLE_PARTITION {
+        return crate::partition::resume_truncate_partition(context, job);
     }
     if crate::partition::can_finish_persisted_partition(job) {
         return crate::partition::finish_persisted_partition(context, job);

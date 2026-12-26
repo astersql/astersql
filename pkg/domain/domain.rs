@@ -4097,7 +4097,13 @@ impl Domain {
             &mut dyn astersql_kv::Transaction,
         ) -> Result<(), astersql_kv::errors::SharedError>,
         rollback: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
-    ) -> Result<astersql_meta_model::TableInfo, DomainError> {
+    ) -> Result<
+        (
+            astersql_meta_model::TableInfo,
+            astersql_meta_model::group_2::TruncateTableArgs,
+        ),
+        DomainError,
+    > {
         if replacements.is_empty() {
             return Err(DomainError::Ddl(
                 "no matching partitions to truncate".into(),
@@ -4110,12 +4116,17 @@ impl Domain {
                     .reserve_partition_ids(store, replacements.len())
             })
             .map_err(|e| DomainError::Ddl(e.to_string()))?;
-        for (definition, id) in replacements.iter_mut().zip(&ids) {
+        let mut args = astersql_meta_model::group_2::TruncateTableArgs {
+            OldPartitionIDs: replacements.iter().map(|d| d.ID).collect(),
+            NewPartitionIDs: ids,
+            ..Default::default()
+        };
+        for (definition, id) in replacements.iter_mut().zip(&args.NewPartitionIDs) {
             definition.ID = *id;
         }
         let change = astersql_ddl::partition::prepare_truncate_partitions(
             original,
-            &ids,
+            &mut args,
             prepare,
             || {
                 self.store.with_storage(|store| {
@@ -4139,7 +4150,7 @@ impl Domain {
             .new_tables
             .into_iter()
             .next()
-            .map(|(_, table)| table)
+            .map(|(_, table)| (table, args))
             .ok_or_else(|| DomainError::Ddl("TRUNCATE PARTITION produced no metadata".into()))
     }
 

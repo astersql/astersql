@@ -1823,32 +1823,64 @@ pub fn build_table_label_rule(
     Some(rule)
 }
 
+/// Compute the complete post-truncate view without publishing replacement IDs.
+/// Queued IDs can be stale, so keep unmatched definitions and omit stale pairs.
+fn truncate_partition_target(
+    original: &astersql_meta_model::TableInfo,
+    args: &astersql_meta_model::group_2::TruncateTableArgs,
+) -> Result<(astersql_meta_model::TableInfo, Vec<i64>), String> {
+    if args.OldPartitionIDs.len() != args.NewPartitionIDs.len() {
+        return Err("truncate partition ID count mismatch".into());
+    }
+    let mut post = original.clone();
+    let pi = post
+        .Partition
+        .as_mut()
+        .ok_or("partition metadata missing")?;
+    let mut replacements = Vec::new();
+    for (&old, &new) in args.OldPartitionIDs.iter().zip(&args.NewPartitionIDs) {
+        if let Some(def) = pi.Definitions.iter_mut().find(|d| d.ID == old) {
+            def.ID = new;
+            replacements.push(new);
+        }
+    }
+    Ok((post, replacements))
+}
+
 /// The direct partition path has a single metadata commit. Keep its rollback
 /// scope strictly before that boundary, including a lost PD create response.
 pub fn prepare_truncate_partitions<T>(
     original: &astersql_meta_model::TableInfo,
-    new_ids: &[i64],
+    args: &mut astersql_meta_model::group_2::TruncateTableArgs,
     create: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
     publish: impl FnOnce() -> Result<T, String>,
     rollback: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
 ) -> Result<T, String> {
-    if new_ids.is_empty() {
-        return publish();
+    let (post, replacements) = truncate_partition_target(original, args)?;
+    let result = if original.Affinity.is_some() && !args.AffinityGroupsPrepared {
+        create(&post).map(|_| args.AffinityGroupsPrepared = true)
+    } else {
+        Ok(())
     }
-    let target = crate::affinity::affinity_target(original, original.ID, new_ids);
-    let result = create(&target).and_then(|_| publish());
-    if result.is_err()
-        && !new_ids.is_empty()
-        && original
-            .Affinity
-            .as_ref()
-            .is_some_and(|a| a.Level == "partition")
-        && let Err(error) = rollback(&target)
-    {
-        eprintln!(
-            "failed to remove replacement partition groups for {}: {error}",
-            original.ID
-        );
+    .and_then(|_| publish());
+    if result.is_err() {
+        args.AffinityGroupsPrepared = false;
+        if !replacements.is_empty()
+            && original
+                .Affinity
+                .as_ref()
+                .is_some_and(|a| a.Level == "partition")
+            && let Err(error) = rollback(&crate::affinity::affinity_target(
+                original,
+                original.ID,
+                &replacements,
+            ))
+        {
+            eprintln!(
+                "failed to remove replacement partition groups for {}: {error}",
+                original.ID
+            );
+        }
     }
     result
 }
@@ -1857,17 +1889,19 @@ pub fn prepare_truncate_partitions<T>(
 /// compensate by deleting a group referenced by the published metadata.
 pub fn finish_truncate_partitions(
     current: &astersql_meta_model::TableInfo,
-    old_ids: &[i64],
+    args: &astersql_meta_model::group_2::TruncateTableArgs,
     stopped: impl Fn() -> bool,
     mut create: impl FnMut(&astersql_meta_model::TableInfo) -> Result<(), String>,
     delete: impl FnOnce(&astersql_meta_model::TableInfo) -> Result<(), String>,
 ) -> Result<(), String> {
-    if old_ids.is_empty() {
+    if current.Affinity.is_none() {
         return Ok(());
     }
     // The direct path has no queued worker. Retry only this idempotent
     // operation while the session is live, never the ID replacement.
-    while let Err(error) = create(current) {
+    while !args.AffinityGroupsPrepared
+        && let Err(error) = create(current)
+    {
         if stopped() {
             return Err(error);
         }
@@ -1878,7 +1912,22 @@ pub fn finish_truncate_partitions(
         .as_ref()
         .is_some_and(|a| a.Level == "partition")
     {
-        let old = crate::affinity::affinity_target(current, current.ID, old_ids);
+        // Only remove groups whose replacements actually became visible.
+        let live: BTreeSet<_> = current
+            .GetPartitionInfo()
+            .into_iter()
+            .flat_map(|pi| pi.Definitions.iter().map(|d| d.ID))
+            .collect();
+        let old_ids: Vec<_> = args
+            .OldPartitionIDs
+            .iter()
+            .zip(&args.NewPartitionIDs)
+            .filter_map(|(&old, new)| (live.contains(new) && !live.contains(&old)).then_some(old))
+            .collect();
+        if old_ids.is_empty() {
+            return Ok(());
+        }
+        let old = crate::affinity::affinity_target(current, current.ID, &old_ids);
         if let Err(error) = delete(&old) {
             eprintln!(
                 "failed to remove old partition groups for {}: {error}",
@@ -1887,4 +1936,179 @@ pub fn finish_truncate_partitions(
         }
     }
     Ok(())
+}
+
+/// Resume a queued affinity truncate at the owner boundary. New SQL requests
+/// use the single-commit path above. Never restart ID allocation on takeover.
+pub(crate) fn resume_truncate_partition(
+    context: &mut dyn crate::job_worker::JobExecutionContext,
+    job: &mut astersql_meta_model::group_3::Job,
+) -> Result<i64, String> {
+    use astersql_meta_model::{
+        SchemaState as S,
+        group_2::{GetTruncateTableArgs, JobArgsCompat, TruncateTableArgs},
+        group_3::JobState,
+    };
+    let mut table = None;
+    context.with_transaction(&mut |txn| {
+        table = Some(crate::persistent_actions::public_table(
+            &astersql_meta::TransactionMutator::new(txn),
+            job,
+        )?);
+        Ok(Vec::new())
+    })?;
+    let mut table = table.ok_or("truncate partition table missing")?;
+    if matches!(job.state, JobState::Cancelling | JobState::Rollingback) {
+        let cause = job
+            .error
+            .clone()
+            .unwrap_or_else(|| "[ddl:8214]Cancelled DDL job".into());
+        return crate::rollingback::rollback_truncate_partition(context, job, &mut table, cause);
+    }
+    let mut args = GetTruncateTableArgs(job).map_err(|e| e.to_string())?;
+    let pi = table
+        .Partition
+        .as_ref()
+        .ok_or("partition metadata missing")?;
+    // Do not publish IDs for jobs that need the separate online index or
+    // placement executors. Those resources are owned by the direct SQL path.
+    if table.Affinity.is_none()
+        || table.Indices.iter().any(|i| i.Global)
+        || (job.is_rollbackable()
+            && (table.TiFlashReplica.is_some()
+                || table.PlacementPolicyRef.is_some()
+                || pi
+                    .Definitions
+                    .iter()
+                    .any(|d| d.PlacementPolicyRef.is_some())))
+    {
+        return Err("queued truncate requires the full partition DDL executor".into());
+    }
+    let mut dropped = Vec::new();
+    let mut added = Vec::new();
+    match job.schema_state {
+        S::Public | S::WriteOnly => {
+            let (post, replacements) = truncate_partition_target(&table, &args)?;
+            if job.schema_state == S::Public || !args.AffinityGroupsPrepared {
+                if let Err(error) = context.create_table_affinity(&post) {
+                    return crate::rollingback::rollback_truncate_partition(
+                        context, job, &mut table, error,
+                    );
+                }
+                args.AffinityGroupsPrepared = true;
+                job.FillArgs(args.clone());
+                job.encode(true).map_err(|e| e.to_string())?;
+            }
+            let pi = table.Partition.as_mut().unwrap();
+            if job.schema_state == S::Public {
+                pi.NewPartitionIDs = replacements;
+                pi.DDLAction = job.tp;
+                job.schema_state = S::WriteOnly;
+            } else {
+                pi.DroppingDefinitions = args
+                    .OldPartitionIDs
+                    .iter()
+                    .filter_map(|id| pi.Definitions.iter().find(|d| d.ID == *id).cloned())
+                    .collect();
+                pi.Definitions = post.Partition.unwrap().Definitions;
+                job.schema_state = S::DeleteOnly;
+            }
+            pi.DDLState = job.schema_state;
+        }
+        S::DeleteOnly => {
+            job.schema_state = S::DeleteReorganization;
+            table.Partition.as_mut().unwrap().DDLState = job.schema_state;
+        }
+        S::DeleteReorganization => {
+            if !args.AffinityGroupsPrepared {
+                context.create_table_affinity(&table)?;
+            }
+            let pi = table.Partition.as_mut().unwrap();
+            dropped = std::mem::take(&mut pi.DroppingDefinitions);
+            for old in &dropped {
+                let mut new = old.clone();
+                new.ID = args
+                    .OldPartitionIDs
+                    .iter()
+                    .zip(&args.NewPartitionIDs)
+                    .find_map(|(&id, &new)| (id == old.ID).then_some(new))
+                    .ok_or("missing replacement partition ID")?;
+                added.push(new);
+            }
+            pi.NewPartitionIDs.clear();
+            pi.DDLAction = 0;
+            pi.DDLState = S::None;
+            if !dropped.is_empty()
+                && table
+                    .Affinity
+                    .as_ref()
+                    .is_some_and(|a| a.Level == "partition")
+            {
+                let ids = dropped.iter().map(|d| d.ID).collect::<Vec<_>>();
+                if let Err(error) = context.delete_drop_table_affinity(
+                    &crate::affinity::affinity_target(&table, table.ID, &ids),
+                ) {
+                    eprintln!(
+                        "failed to remove old partition groups for {}: {error}",
+                        table.ID
+                    );
+                }
+            }
+            job.schema_state = S::None;
+        }
+        state => return Err(format!("invalid truncate partition schema state {state:?}")),
+    }
+    let mut version = 0;
+    context.with_transaction(&mut |txn| {
+        version = crate::persistent_actions::update_version_and_table(
+            &mut astersql_meta::TransactionMutator::new(txn),
+            job,
+            &mut table,
+        )?;
+        if version > 0 && !dropped.is_empty() {
+            let affected: Vec<_> = dropped
+                .iter()
+                .zip(&added)
+                .map(|(old, new)| {
+                    serde_json::json!({
+                        "schema_id": 0, "old_schema_id": 0,
+                        "table_id": new.ID, "old_table_id": old.ID,
+                    })
+                })
+                .collect();
+            let diff = serde_json::json!({
+                "version": version, "type": job.tp, "schema_id": job.schema_id,
+                "table_id": table.ID, "old_table_id": 0, "old_schema_id": 0,
+                "regenerate_schema_map": false, "affected_options": affected,
+            });
+            txn.Set(
+                astersql_meta::transaction_meta_string_key(format!("Diff:{version}").as_bytes()),
+                serde_json::to_vec(&diff).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(Vec::new())
+    })?;
+    if job.schema_state == S::None {
+        let finished = TruncateTableArgs {
+            OldPartitionIDs: dropped.iter().map(|d| d.ID).collect(),
+            ..Default::default()
+        };
+        let event = astersql_ddl_notifier::NewTruncatePartitionEvent(
+            Some(Box::new(table.clone())),
+            Some(Box::new(astersql_meta_model::PartitionInfo {
+                Definitions: added,
+                ..Default::default()
+            })),
+            Some(Box::new(astersql_meta_model::PartitionInfo {
+                Definitions: dropped,
+                ..Default::default()
+            })),
+        );
+        crate::persistent_actions::async_notify_event(context, job, -1, event)?;
+        job.finish_table_job(JobState::Done, S::None, version, std::sync::Arc::new(table));
+        job.FillFinishedArgs(finished);
+        job.encode(true).map_err(|e| e.to_string())?;
+    }
+    Ok(version)
 }

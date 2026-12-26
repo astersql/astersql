@@ -74,6 +74,9 @@ impl AffinityGroupState {
 pub struct AffinityError {
     message: String,
     http_service_error: bool,
+    status: Option<u16>,
+    cause: Option<Box<AffinityError>>,
+    create_conflict: bool,
 }
 
 impl AffinityError {
@@ -82,6 +85,9 @@ impl AffinityError {
         Self {
             message: message.into(),
             http_service_error: false,
+            status: None,
+            cause: None,
+            create_conflict: false,
         }
     }
 
@@ -96,9 +102,21 @@ impl AffinityError {
     /// 构造无 HTTP 状态码的服务层错误（用于兼容性回退判断）。
     pub fn http_service(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
             http_service_error: true,
+            ..Self::new(message)
         }
+    }
+
+    pub(crate) fn with_status(self, status: u16) -> Self {
+        Self {
+            status: Some(status),
+            cause: Some(Box::new(self.clone())),
+            ..self
+        }
+    }
+
+    pub(crate) fn retry_create_conflict(&self) -> bool {
+        self.create_conflict
     }
 
     /// 若消息中含 PD HTTP status，则解析并返回状态码。
@@ -113,7 +131,11 @@ impl Display for AffinityError {
     }
 }
 
-impl Error for AffinityError {}
+impl Error for AffinityError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.cause.as_deref().map(|e| e as &(dyn Error + 'static))
+    }
+}
 
 /// Go `context.Context` 在 affinity 边界使用的取消与截止期子集。
 ///
@@ -195,6 +217,26 @@ pub struct PdManager {
     client: Arc<dyn PdClient>,
 }
 
+fn valid_state(states: &HashMap<String, AffinityGroupState>, id: &str) -> bool {
+    states
+        .get(id)
+        .is_some_and(|s| s.affinity_group.id == id && s.range_count > 0)
+}
+
+fn validate_created(
+    groups: &HashMap<String, Vec<AffinityGroupKeyRange>>,
+    states: &HashMap<String, AffinityGroupState>,
+) -> Result<(), AffinityError> {
+    for id in groups.keys() {
+        if !valid_state(states, id) {
+            return Err(AffinityError::new(format!(
+                "PD returned no valid affinity group state for group {id:?} after creation"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl PdManager {
     /// 用给定 PD Client 构造 PdManager。
     pub fn new(client: Arc<dyn PdClient>) -> Self {
@@ -212,15 +254,27 @@ impl PdManager {
         let existing = self.get_affinity_groups(ctx, &ids)?;
         let missing: HashMap<_, _> = groups
             .iter()
-            .filter(|(id, _)| !existing.contains_key(*id))
+            .filter(|(id, _)| !valid_state(&existing, id))
             .map(|(id, ranges)| (id.clone(), ranges.clone()))
             .collect();
         if missing.is_empty() {
             return Ok(());
         }
-        self.client
-            .create_affinity_groups(ctx, &missing, false)
-            .map(|_| ())
+        match self.client.create_affinity_groups(ctx, &missing, false) {
+            Ok(states) => validate_created(&missing, &states),
+            Err(err) if err.status_code() == Some(409) => {
+                let current = self.get_affinity_groups(ctx, &ids)?;
+                if ids.iter().all(|id| valid_state(&current, id)) {
+                    return Ok(());
+                }
+                Err(AffinityError {
+                    cause: Some(Box::new(err.clone())),
+                    create_conflict: true,
+                    ..err
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// 回退路径：拉取全部 Group 后按 ids 过滤。
@@ -228,9 +282,13 @@ impl PdManager {
         &self,
         ctx: &dyn Context,
         ids: &[String],
+        partial: HashMap<String, AffinityGroupState>,
     ) -> Result<HashMap<String, AffinityGroupState>, AffinityError> {
-        let all = self.client.get_all_affinity_groups(ctx)?;
-        Ok(filter_affinity_groups(&all, ids))
+        match self.client.get_all_affinity_groups(ctx) {
+            Ok(all) => Ok(filter_affinity_groups(&all, ids)),
+            Err(err) if err.status_code() == Some(404) => Ok(partial),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -244,8 +302,7 @@ impl Manager for PdManager {
             return Ok(());
         }
         match self.client.create_affinity_groups(ctx, groups, true) {
-            Ok(_) => Ok(()),
-            // 旧版 PD 不支持 skip_exist_check 时，改为先查后建缺失项。
+            Ok(states) => validate_created(groups, &states),
             Err(err) if should_fallback_create_affinity_groups(&err) => {
                 self.create_affinity_groups_if_not_exists_by_filtering(ctx, groups)
             }
@@ -261,7 +318,10 @@ impl Manager for PdManager {
         if ids.is_empty() {
             return Ok(());
         }
-        self.client.batch_delete_affinity_groups(ctx, ids, true)
+        match self.client.batch_delete_affinity_groups(ctx, ids, true) {
+            Err(err) if err.status_code() == Some(404) => Ok(()),
+            result => result,
+        }
     }
 
     fn get_affinity_groups(
@@ -282,7 +342,7 @@ impl Manager for PdManager {
             }
             let len = affinity_group_ids_escaped_query_len(std::slice::from_ref(id));
             if len > MAX_AFFINITY_GROUP_IDS_QUERY_LEN {
-                return self.get_affinity_groups_by_scanning_all(ctx, ids);
+                return self.get_affinity_groups_by_scanning_all(ctx, ids, HashMap::new());
             }
             indexes.insert(id.as_str(), unique.len());
             unique.push(id.clone());
@@ -306,7 +366,7 @@ impl Manager for PdManager {
             let groups = match self.client.get_affinity_groups(ctx, &unique[start..end]) {
                 Ok(groups) => groups,
                 Err(err) if should_fallback_get_affinity_groups(&err) => {
-                    return self.get_affinity_groups_by_scanning_all(ctx, &unique);
+                    return self.get_affinity_groups_by_scanning_all(ctx, &unique, result);
                 }
                 Err(err) => return Err(err),
             };
@@ -341,8 +401,12 @@ pub fn affinity_group_ids_escaped_query_len(ids: &[String]) -> usize {
 
 /// 从错误消息中解析 `status: 'NNN ...'` 形式的 HTTP 状态码。
 pub fn extract_pd_http_status_code(err: &AffinityError) -> Option<u16> {
-    let start = err.message.find("status: '")? + "status: '".len();
-    let digits: String = err.message[start..]
+    if err.status.is_some() || err.http_service_error {
+        return err.status;
+    }
+    let digits: String = err
+        .message
+        .strip_prefix("request pd http api failed with status: '")?
         .chars()
         .take_while(char::is_ascii_digit)
         .collect();
@@ -363,11 +427,9 @@ pub fn is_pd_http_service_error_without_status(err: &AffinityError) -> bool {
     extract_pd_http_status_code(err).is_none() && err.http_service_error
 }
 
-/// 创建失败时是否应回退到「过滤后重建」策略（400/409/无状态服务错误）。
+/// 仅当 PD 返回冲突时查询并补建缺失组。
 pub fn should_fallback_create_affinity_groups(err: &AffinityError) -> bool {
-    is_pd_http_status_error(err, 400)
-        || is_pd_http_status_error(err, 409)
-        || is_pd_http_service_error_without_status(err)
+    is_pd_http_status_error(err, 409)
 }
 
 /// 按 ids 查询失败时是否应回退到全量扫描（400/404/414/无状态服务错误）。

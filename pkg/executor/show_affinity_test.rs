@@ -31,10 +31,58 @@ struct AffinityRuntime {
     prefix: Option<String>,
     checker: Option<Grants>,
     roles: Vec<RoleIdentity>,
-    tables: Vec<AffinitySchemaTables>,
+    schema: astersql_infoschema::infoschemaV2,
     states: Result<HashMap<String, AffinityState>, &'static str>,
     requested_group_ids: Vec<Vec<String>>,
     rows: Vec<Vec<ShowAffinityValue>>,
+}
+
+fn snapshot(schemas: Vec<AffinitySchemaTables>) -> astersql_infoschema::infoschemaV2 {
+    use astersql_infoschema::{CiString, DBInfo, NewInfoSchemaV2, NewV2Data, Table};
+    use astersql_meta_model::{
+        PartitionDefinition, PartitionInfo, TableAffinityInfo, TableInfo, ast::NewCIStr,
+    };
+    let data = NewV2Data();
+    for (i, schema) in schemas.into_iter().enumerate() {
+        let db = DBInfo {
+            id: i as i64 + 1,
+            name: CiString::new(schema.database_name),
+            ..Default::default()
+        };
+        data.addDB(1, db.clone());
+        for table in schema.tables {
+            let info = TableInfo {
+                ID: table.id,
+                DBID: db.id,
+                Name: NewCIStr(&table.name),
+                Affinity: table.level.map(|level| TableAffinityInfo {
+                    Level: match level {
+                        AffinityLevel::Table => "table",
+                        AffinityLevel::Partition => "partition",
+                        AffinityLevel::Other => "other",
+                    }
+                    .into(),
+                }),
+                Partition: (!table.partitions.is_empty()).then(|| PartitionInfo {
+                    Enable: true,
+                    Num: table.partitions.len() as _,
+                    Definitions: table
+                        .partitions
+                        .into_iter()
+                        .map(|p| PartitionDefinition {
+                            ID: p.id,
+                            Name: NewCIStr(&p.name),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            data.add(&db, Table::from_model(info), 1);
+        }
+    }
+    NewInfoSchemaV2(data, 1, 1)
 }
 
 impl Default for AffinityRuntime {
@@ -45,7 +93,7 @@ impl Default for AffinityRuntime {
             prefix: None,
             checker: None,
             roles: Vec::new(),
-            tables: vec![AffinitySchemaTables {
+            schema: snapshot(vec![AffinitySchemaTables {
                 database_name: "test".into(),
                 tables: vec![AffinityTable {
                     id: 11,
@@ -54,7 +102,7 @@ impl Default for AffinityRuntime {
                     level: Some(AffinityLevel::Table),
                     partitions: Vec::new(),
                 }],
-            }],
+            }]),
             states: Ok(HashMap::from([(
                 "table-11".into(),
                 AffinityState {
@@ -93,8 +141,8 @@ impl ShowAffinityRuntime for AffinityRuntime {
                 .as_deref()
                 .is_none_or(|prefix| name.starts_with(prefix))
     }
-    fn tables_with_affinity(&self) -> Vec<AffinitySchemaTables> {
-        self.tables.clone()
+    fn statement_schema(&self) -> &dyn astersql_infoschema::InfoSchema {
+        &self.schema
     }
     fn table_group_id(&self, table_id: i64) -> String {
         format!("table-{table_id}")
@@ -135,7 +183,7 @@ fn exact_filter_does_not_bypass_like_pattern() {
 fn partition_affinity_and_missing_state_match_go_rows() {
     let mut runtime = AffinityRuntime {
         field_filter: Some("parts".into()),
-        tables: vec![AffinitySchemaTables {
+        schema: snapshot(vec![AffinitySchemaTables {
             database_name: "db2".into(),
             tables: vec![
                 AffinityTable {
@@ -169,7 +217,7 @@ fn partition_affinity_and_missing_state_match_go_rows() {
                     partitions: Vec::new(),
                 },
             ],
-        }],
+        }]),
         states: Ok(HashMap::from([(
             "partition-20-21".into(),
             AffinityState {
@@ -237,10 +285,10 @@ fn preparing_and_unknown_phases_match_go_status_mapping() {
         affinity_region_count: 0,
     };
     let mut runtime = AffinityRuntime {
-        tables: vec![AffinitySchemaTables {
+        schema: snapshot(vec![AffinitySchemaTables {
             database_name: "test".into(),
             tables: vec![table(1, "a"), table(2, "b")],
-        }],
+        }]),
         states: Ok(HashMap::from([
             ("table-1".into(), state("preparing")),
             ("table-2".into(), state("custom")),
@@ -251,11 +299,11 @@ fn preparing_and_unknown_phases_match_go_status_mapping() {
     fetchShowAffinity(&mut runtime, &mut ()).unwrap();
 
     assert_eq!(
-        runtime.rows[0][5],
+        runtime.rows[1][5],
         ShowAffinityValue::String("Preparing".into())
     );
     assert_eq!(
-        runtime.rows[1][5],
+        runtime.rows[0][5],
         ShowAffinityValue::String("custom".into())
     );
 }
@@ -339,7 +387,7 @@ fn TestShowAffinityPrivilege() {
     use ShowAffinityValue::{Null, String as Text};
 
     let mut runtime = AffinityRuntime {
-        tables: vec![
+        schema: snapshot(vec![
             AffinitySchemaTables {
                 database_name: "secret_db".into(),
                 tables: vec![AffinityTable {
@@ -369,7 +417,7 @@ fn TestShowAffinityPrivilege() {
                     ],
                 }],
             },
-        ],
+        ]),
         states: Ok(HashMap::new()),
         checker: Some(Grants {
             root: true,
@@ -445,4 +493,74 @@ fn TestShowAffinityPrivilege() {
         hostname: "%".into(),
     });
     check_visible(&mut runtime);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestShowAffinitySnapshot() {
+    use ShowAffinityValue::{Null, String as Text};
+    use astersql_infoschema::{CiString, DBInfo, NewInfoSchemaV2, Table};
+    use astersql_meta_model::{TableAffinityInfo, TableInfo, ast::NewCIStr};
+    let historical = snapshot(vec![AffinitySchemaTables {
+        database_name: "test".into(),
+        tables: vec![AffinityTable {
+            id: 1,
+            name: "p".into(),
+            lowercase_name: "p".into(),
+            level: Some(AffinityLevel::Partition),
+            partitions: vec![
+                AffinityPartition {
+                    id: 2,
+                    name: "p0".into(),
+                },
+                AffinityPartition {
+                    id: 3,
+                    name: "p1".into(),
+                },
+            ],
+        }],
+    }]);
+    let data = historical.Data.clone();
+    let db = DBInfo {
+        id: 1,
+        name: CiString::new("test"),
+        ..Default::default()
+    };
+    data.remove(db.name.clone(), 1, CiString::new("p"), 1, 2);
+    data.add(
+        &db,
+        Table::from_model(TableInfo {
+            ID: 4,
+            Name: NewCIStr("current_t"),
+            Affinity: Some(TableAffinityInfo {
+                Level: "table".into(),
+            }),
+            ..Default::default()
+        }),
+        3,
+    );
+    let mut runtime = AffinityRuntime {
+        schema: NewInfoSchemaV2(data, 3, 3),
+        ..Default::default()
+    };
+    fetchShowAffinity(&mut runtime, &mut ()).unwrap();
+    assert_eq!(runtime.rows.len(), 1);
+    assert_eq!(
+        &runtime.rows[0][..3],
+        &[Text("test".into()), Text("current_t".into()), Null]
+    );
+    runtime.rows.clear();
+    runtime.schema = historical;
+    fetchShowAffinity(&mut runtime, &mut ()).unwrap();
+    assert_eq!(runtime.rows.len(), 2);
+    for (row, name) in runtime.rows.iter().zip(["p0", "p1"]) {
+        assert_eq!(
+            &row[..3],
+            &[Text("test".into()), Text("p".into()), Text(name.into())]
+        );
+    }
+    assert_eq!(
+        runtime.requested_group_ids,
+        vec![vec!["table-4"], vec!["partition-1-2", "partition-1-3"]]
+    );
 }

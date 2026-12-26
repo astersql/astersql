@@ -284,7 +284,16 @@ impl Data {
             tomb: true,
         };
         let mut data = self.inner.write().expect("infoschema v2 lock poisoned");
-        insert_table(data.by_id.entry(table_id).or_default(), record.clone());
+        // Cross-database rename may install the destination first. Its live
+        // record and the source tombstone share a version and physical ID.
+        let history = data.by_id.entry(table_id).or_default();
+        if !history.iter().any(|item| {
+            item.schema_version == schema_version
+                && !item.tomb
+                && item.db_name.lower != record.db_name.lower
+        }) {
+            insert_table(history, record.clone());
+        }
         insert_table(
             data.by_name
                 .entry((

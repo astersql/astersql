@@ -93,3 +93,55 @@ fn normal_ddl_plan_create_table_affinity_http_wire() {
     assert!(r[2].0.contains("?delete"));
     assert_eq!(r[2].1["force"], true);
 }
+
+#[test]
+fn affinity_status_survives_gateway_and_truncated_body() {
+    for (path, code, truncated) in [
+        (API, 400, false),
+        (API, 409, true),
+        (API, 409, false),
+        ("/gateway/pd/api/v2/affinity-groups", 404, false),
+        ("/gateway/pd/api/v2/affinity-groups/policies", 412, false),
+        ("/pd/api/v1/config/placement-rule", 404, false),
+        ("/pd/api/v1/config/placement-rule", 412, false),
+        ("/pd/api/v1/config/placement-rule", 400, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            HttpClient::new(vec![listener.local_addr().unwrap().to_string()], None).unwrap();
+        let body = "request pd http api failed with status: '409 Conflict'";
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut bytes = [0; 1024];
+            assert!(socket.read(&mut bytes).unwrap() > 0);
+            write!(
+                socket,
+                "HTTP/1.1 {code} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + usize::from(truncated)
+            )
+            .unwrap();
+        });
+        let response =
+            client.request_json(&crate::BackgroundContext, reqwest::Method::GET, path, None);
+        worker.join().unwrap();
+        if path.contains("placement-rule") && code != 400 {
+            assert_eq!(response.unwrap(), Value::Null);
+        } else {
+            let error = response.unwrap_err();
+            assert_eq!(error.status_code(), Some(code));
+            if !truncated {
+                assert_eq!(error.to_string(), format!("[domain:8243]{body}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn affinity_response_does_not_invent_missing_ids_or_ranges() {
+    let states = HttpClient::states(
+        json!({"affinity_groups":{"g":{"range_count":1},"other":{"id":"other"}}}),
+    )
+    .unwrap();
+    assert_eq!(states["g"].affinity_group.id, "");
+    assert_eq!(states["other"].range_count, 0);
+}
