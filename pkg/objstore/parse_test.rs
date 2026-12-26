@@ -510,6 +510,24 @@ fn test_s3_no_profile_credentials_validation() {
 /// ParseBackend 不回写 options；URL query 覆盖 options 中同名字段。
 #[test]
 fn test_parse_backend() {
+    for raw in [
+        "s3://bucket",
+        "ks3://bucket",
+        "oss://bucket",
+        "tos://bucket",
+        "gcs://bucket",
+        "azure://bucket",
+        "local:///tmp",
+    ] {
+        let url = ParseRawURL(raw).unwrap();
+        let backend = ParseBackend(raw, None).unwrap();
+        assert_eq!(
+            crate::parse::IsS3Like(&url),
+            matches!(backend, StorageBackend::S3(_)),
+            "{raw}"
+        );
+    }
+
     let options = BackendOptions::default();
     ParseBackend(
         "s3://bucket3/prefix/path?endpoint=https://127.0.0.1:9000&force_path_style=0&sse-kms-key-id=TestKey&xyz=abc",

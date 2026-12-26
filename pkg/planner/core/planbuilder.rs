@@ -3230,9 +3230,9 @@ fn normalize_s3_query_key(key: &str) -> String {
     key.to_ascii_lowercase().replace('_', "-")
 }
 
-fn is_s3_like_path(path: &str) -> bool {
+pub(super) fn is_s3_like_path(path: &str) -> bool {
     Url::parse(path)
-        .map(|url| matches!(url.scheme(), "s3" | "oss" | "tos"))
+        .map(|url| matches!(url.scheme(), "s3" | "ks3" | "oss" | "tos"))
         .unwrap_or(false)
 }
 

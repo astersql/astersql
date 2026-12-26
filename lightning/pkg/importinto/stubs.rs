@@ -1558,7 +1558,7 @@ pub mod objstore {
     pub fn IsS3Like(u: &url::Url) -> bool {
         matches!(
             u.scheme(),
-            "s3" | "gs" | "gcs" | "azblob" | "azure" | "oss" | "cos"
+            "s3" | "ks3" | "gs" | "gcs" | "azblob" | "azure" | "oss" | "cos"
         )
     }
 

@@ -154,8 +154,16 @@ impl brieRuntime for MockRuntime {
             scheme: raw.split(':').next().unwrap_or_default().into(),
         })
     }
-    fn restore_brie_query(&self, _: &brieStmt) -> BrieResult<String> {
-        Ok("BACKUP TABLE `a` TO 'noop://'".into())
+    fn restore_brie_query(&self, stmt: &brieStmt) -> BrieResult<String> {
+        let direction = if stmt.kind == brieKind::Restore {
+            "FROM"
+        } else {
+            "TO"
+        };
+        Ok(format!(
+            "{} DATABASE * {direction} '{}'",
+            stmt.kind, stmt.storage
+        ))
     }
     fn read_cipher_key_file(&self, _: &str) -> BrieResult<Vec<u8>> {
         Ok(vec![b'A'; 128])
@@ -526,6 +534,44 @@ fn port_cb395494e6_brie_rejects_malformed_query_without_secret_leak() {
         let error = builder.error.unwrap().to_string();
         assert!(error.contains("invalid destination URL"));
         assert!(!error.contains("secret-value"));
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestBRIEBuilderOptions() {
+    for scheme in ["s3", "ks3", "oss"] {
+        for kind in [brieKind::Backup, brieKind::Restore] {
+            let mut builder = executorBuilder {
+                runtime: Arc::new(MockRuntime::default()),
+                sessionID: 1,
+                error: None,
+            };
+            let storage = format!("{scheme}://bucket/prefix");
+            let mut stmt = statement(kind, vec![]);
+            stmt.tables.clear();
+            stmt.storage =
+                format!("{storage}?access-key=FAKE_AK&secret-access-key=FAKE_SK&region=us-east-1");
+            let Some(crate::brie::brieExecutor::Main(exec)) = builder.buildBRIE(&mut stmt) else {
+                panic!("failed to build {kind} for {scheme}: {:?}", builder.error);
+            };
+            assert!(builder.error.is_none());
+            let info = exec.info.unwrap();
+            let info = info.lock().unwrap();
+            assert_eq!(info.storage, storage);
+            assert!(info.query.contains(&storage));
+            assert!(!info.query.contains("FAKE_AK"));
+            assert!(!info.query.contains("FAKE_SK"));
+            let common = match kind {
+                brieKind::Backup => exec.backupCfg.unwrap().common,
+                brieKind::Restore => exec.restoreCfg.unwrap().common,
+                _ => unreachable!(),
+            };
+            let s3 = common.backendOptions.s3;
+            assert_eq!(s3.access_key, "FAKE_AK");
+            assert_eq!(s3.secret_access_key, "FAKE_SK");
+            assert_eq!(s3.region, "us-east-1");
+        }
     }
 }
 

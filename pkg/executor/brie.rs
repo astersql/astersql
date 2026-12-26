@@ -847,7 +847,7 @@ impl executorBuilder {
         let mut storage_url = astersql_objstore::parse::ParseRawURL(&statement.storage)
             .map_err(|error| BrieError::new(format!("invalid destination URL: {error}")))?;
         match storage_url.scheme.as_str() {
-            "s3" | "tos" => astersql_objstore::parse::ExtractQueryParameters(
+            "s3" | "ks3" | "oss" | "tos" => astersql_objstore::parse::ExtractQueryParameters(
                 &mut storage_url,
                 &mut common.backendOptions.s3,
             ),

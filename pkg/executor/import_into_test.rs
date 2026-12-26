@@ -755,7 +755,10 @@ fn TestClassicS3ExternalID() {
 #[test]
 #[allow(non_snake_case)]
 fn TestNextGenS3ExternalID() {
-    use astersql_objstore::{parse::ParseBackend, storage};
+    use astersql_objstore::{
+        parse::{ParseBackend, StorageBackend},
+        storage,
+    };
     use astersql_planner_core::planbuilder::checkNextGenS3PathWithSem;
     use astersql_planner_core::planbuilder::{checkStarterS3Path, processNextGenS3PathWithSem};
     assert!(
@@ -764,16 +767,68 @@ fn TestNextGenS3ExternalID() {
             .0
             .contains("TOS with role ARN")
     );
-    for scheme in ["s3", "oss", "tos"] {
-        let mut path =
-            format!("{scheme}://bucket?region=cn-beijing&access-key=ak&secret-access-key=sk");
-        if astersql_config_deploymode::IsStarter() {
+    let starter = astersql_config_deploymode::IsStarter();
+    let keyspace = astersql_config::get_global_keyspace_name();
+    for scheme in ["s3", "ks3", "oss", "tos"] {
+        let base = format!("{scheme}://bucket");
+        if !starter {
+            let foreign = if keyspace == "abc" { "other" } else { "abc" };
+            let err =
+                processNextGenS3PathWithSem(&format!("{base}?EXTERNAL-ID={foreign}")).unwrap_err();
+            assert!(err.0.contains("explicit external ID"));
+        }
+        let err = checkNextGenS3PathWithSem(&base).unwrap_err();
+        assert!(
+            err.0
+                .contains("without access key/secret access key or role ARN")
+        );
+
+        let auth = "access-key=ak&secret-access-key=sk";
+        for prefix in ["", "EXTERNAL_ID=&", "external-id=allowed&EXTERNAL_ID=&"] {
+            let err = checkStarterS3Path(&format!("{base}?{prefix}{auth}")).unwrap_err();
+            assert!(
+                err.0
+                    .contains("external ID is required for Starter deployments")
+            );
+        }
+        for (key, value) in [
+            ("external-id", "allowed"),
+            ("EXTERNAL_ID", "caller-provided"),
+        ] {
+            let path = format!("{base}?{key}={value}&{auth}");
+            checkStarterS3Path(&path).unwrap();
+            if starter {
+                assert_eq!(processNextGenS3PathWithSem(&path).unwrap(), path);
+                let err = checkNextGenS3PathWithSem(&format!("{base}?{key}={value}")).unwrap_err();
+                assert!(
+                    err.0
+                        .contains("without access key/secret access key or role ARN")
+                );
+            }
+            assert_eq!(plan_for_resolved_path(&path), path);
+        }
+
+        let mut path = format!("{base}?region=cn-beijing&{auth}");
+        if starter {
             path.push_str("&external-id=allowed");
         }
         let resolved = processNextGenS3PathWithSem(&path).unwrap();
-        assert_eq!(plan_for_resolved_path(&resolved), resolved);
+        let planned = plan_for_resolved_path(&resolved);
+        assert_eq!(planned, resolved);
+        assert!(planned.contains("external-id="));
+        let backend = ParseBackend(&planned, None).unwrap();
+        let StorageBackend::S3(s3) = &backend else {
+            panic!("expected S3 backend for {scheme}");
+        };
+        assert_eq!(
+            s3.external_id,
+            if starter {
+                "allowed"
+            } else {
+                keyspace.as_str()
+            }
+        );
         if scheme == "tos" {
-            let backend = ParseBackend(&resolved, None).unwrap();
             storage::New(&storage::Context::default(), &backend, None)
                 .unwrap()
                 .Close();

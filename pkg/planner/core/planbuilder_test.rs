@@ -399,6 +399,7 @@ fn ddl_option_and_sem_path_validation_is_real() {
             .is_err()
     );
     assert!(checkNextGenS3PathWithSem("oss://bucket/path").is_err());
+    assert!(crate::planbuilder::is_s3_like_path("ks3://bucket"));
     for uri in [
         "tos://bucket?role-arn=arn",
         "tos://bucket?role_arn=arn",
@@ -457,11 +458,21 @@ fn starter_sem_accepts_caller_external_id_and_still_requires_auth() {
             .contains("TOS with role ARN")
     );
     assert!(checkStarterS3Path("oss://bucket?EXTERNAL_ID=caller-provided&role-arn=arn").is_ok());
-    let caller_path = "s3://bucket?EXTERNAL_ID=caller-provided&access-key=ak&secret-access-key=sk";
-    assert_eq!(
-        processNextGenS3PathWithSem(caller_path).expect("process Starter path"),
-        caller_path
-    );
+    for scheme in ["s3", "ks3", "oss", "tos"] {
+        let base = format!("{scheme}://bucket");
+        let err = processNextGenS3PathWithSem(&format!("{base}?external-id=allowed")).unwrap_err();
+        assert!(
+            err.0
+                .contains("without access key/secret access key or role ARN")
+        );
+        for param in ["external-id=allowed", "EXTERNAL_ID=caller-provided"] {
+            let caller_path = format!("{base}?{param}&access-key=ak&secret-access-key=sk");
+            assert_eq!(
+                processNextGenS3PathWithSem(&caller_path).expect("process Starter path"),
+                caller_path
+            );
+        }
+    }
 }
 
 #[test]

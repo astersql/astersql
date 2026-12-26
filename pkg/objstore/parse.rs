@@ -745,7 +745,7 @@ pub fn IsLocal(url: &ParsedURL) -> bool {
 
 /// 判断是否为 S3 兼容 scheme（含 OSS）。
 pub fn IsS3Like(url: &ParsedURL) -> bool {
-    matches!(url.scheme.as_str(), "s3" | "oss" | "tos")
+    matches!(url.scheme.as_str(), "s3" | "ks3" | "oss" | "tos")
 }
 
 // Go url.ParseQuery rejects malformed percent escapes and unescaped semicolons,

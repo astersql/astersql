@@ -76,6 +76,9 @@ use std::sync::Arc;
 const S3_SOURCE_DIR_WITH_EXTERNAL_ID: &str = "s3://bucket/path?role-arn=arn&external-id=remove&External_ID=remove-too&external%5Fid=remove-encoded&region=us-east-1&endpoint=http%3A%2F%2Fminio%3A9000";
 const S3_RESOURCE_PARAMETERS: &str =
     "endpoint=http%3A%2F%2Fminio%3A9000&region=us-east-1&role-arn=arn";
+const KS3_SOURCE_DIR_WITH_EXTERNAL_ID: &str =
+    "ks3://bucket/path?external-id=remove&access-key=ak&secret-access-key=sk&region=us-east-1";
+const KS3_RESOURCE_PARAMETERS: &str = "access-key=ak&region=us-east-1&secret-access-key=sk";
 const OSS_SOURCE_DIR_WITH_EXTERNAL_ID: &str =
     "oss://bucket/path?external-id=remove&role-arn=arn&region=us-east-1";
 const OSS_RESOURCE_PARAMETERS: &str = "region=us-east-1&role-arn=arn";
@@ -196,26 +199,29 @@ fn test_job_submitter_submit_table() {
         assert_eq!(S3_SOURCE_DIR_WITH_EXTERNAL_ID, source);
     }
 
-    // sanitize oss external id as s3 like resource parameters
-    {
+    // Strip external IDs from KS3 and OSS resource parameters.
+    for (source, expected) in [
+        (KS3_SOURCE_DIR_WITH_EXTERNAL_ID, KS3_RESOURCE_PARAMETERS),
+        (OSS_SOURCE_DIR_WITH_EXTERNAL_ID, OSS_RESOURCE_PARAMETERS),
+    ] {
         let mut sdk = importsdk::MockSDK::new();
         sdk.fixed_sql = Some("IMPORT INTO ...".into());
         sdk.fixed_job_id = Some(123);
         let sdk = Arc::new(sdk);
         let mut cfg = config::Config::NewConfig();
-        cfg.Mydumper.SourceDir = OSS_SOURCE_DIR_WITH_EXTERNAL_ID.into();
-        let source = cfg.Mydumper.SourceDir.clone();
+        cfg.Mydumper.SourceDir = source.into();
+        let cfg = Arc::new(cfg);
         let submitter = NewJobSubmitter(
             sdk.clone(),
-            Arc::new(cfg),
+            cfg.clone(),
             group_key.clone(),
             log::L(),
             vec![WithJobSubmitterStripS3ExternalIDForImportSQL(true)],
         );
         submitter.SubmitTable(&ctx, &table).unwrap();
         let opts = sdk.last_import_opts.lock().unwrap().clone().unwrap();
-        assert_eq!(OSS_RESOURCE_PARAMETERS, opts.ResourceParameters);
-        assert_eq!(OSS_SOURCE_DIR_WITH_EXTERNAL_ID, source);
+        assert_eq!(expected, opts.ResourceParameters);
+        assert_eq!(source, cfg.Mydumper.SourceDir);
     }
 
     // keep non s3 resource parameters unchanged
