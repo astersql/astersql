@@ -121,6 +121,44 @@ pub(super) fn definition_with_schema(
         .map(|table| table.ModelMeta())
         .transpose()
         .map_err(|e| session_error("resolve refresh MLog", e))?;
+    let (def, select) = build_definition(database, table, &base, log_id, log.as_deref())?;
+    Ok((def, select, (*base).clone()))
+}
+
+pub(super) fn fast_definition(
+    session: &ConcreteSession,
+    database: &str,
+    table: &astersql_meta_model::TableInfo,
+) -> SessionResult<(MViewDefinition, Box<ast::SelectStmt>, String)> {
+    let schema = session.domain.info_schema();
+    let source = astersql_planner_core::ResolveFastRefreshSource(table, |id| {
+        schema
+            .TableByID(id)
+            .map(|t| t.ModelMeta().map_err(|e| e.to_string()))
+            .transpose()
+    })
+    .map_err(|e| SessionError::new(format!("refresh materialized view fast: {e}")))?;
+    let (def, select) = build_definition(
+        database,
+        table,
+        &source.base_table,
+        source.mlog_table_id,
+        Some(&source.mlog_table),
+    )?;
+    Ok((def, select, source.mlog_table.Name.O.clone()))
+}
+
+fn build_definition(
+    database: &str,
+    table: &astersql_meta_model::TableInfo,
+    base: &astersql_meta_model::TableInfo,
+    log_id: i64,
+    log: Option<&astersql_meta_model::TableInfo>,
+) -> SessionResult<(MViewDefinition, Box<ast::SelectStmt>)> {
+    let info = table
+        .MaterializedView
+        .as_ref()
+        .ok_or_else(|| SessionError::new("target is not a materialized view"))?;
     let select = parse_select(&info.SQLContent)?;
     if select.Fields.Fields.len() != table.Columns.len() {
         return Err(SessionError::new(
@@ -226,7 +264,7 @@ pub(super) fn definition_with_schema(
                 not_null: astersql_parser_mysql::r#type::HasNotNullFlag(column.GetFlag()),
             })
             .collect(),
-        mlog_columns: log.as_ref().map_or_else(Vec::new, |log| {
+        mlog_columns: log.map_or_else(Vec::new, |log| {
             log.Columns
                 .iter()
                 .map(|column| column.Name.L.clone())
@@ -257,7 +295,7 @@ pub(super) fn definition_with_schema(
             })
             .collect(),
     };
-    Ok((definition, select, (*base).clone()))
+    Ok((definition, select))
 }
 
 impl ConcreteSession {

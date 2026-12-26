@@ -638,3 +638,92 @@ fn port_a87bf8db64_sources_preserve_where_layout_and_handles() {
             .unwrap()
     );
 }
+
+#[test]
+fn test_build_materialized_view_source() {
+    use model_dependency as m;
+    let child = m::TableInfo {
+        MaterializedView: Some(m::MaterializedViewInfo {
+            BaseTableIDs: vec![1],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut parent = m::TableInfo {
+        ID: 1,
+        Name: m::ast::NewCIStr("mv_parent"),
+        State: m::StatePublic,
+        MaterializedView: Some(Default::default()),
+        MaterializedViewBase: Some(m::MaterializedViewBaseInfo {
+            MLogID: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut log = m::TableInfo {
+        ID: 2,
+        Name: m::ast::NewCIStr("$mlog$mv_parent"),
+        State: m::StatePublic,
+        MaterializedViewLog: Some(m::MaterializedViewLogInfo {
+            BaseTableID: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for name in [MLOG_OLD_NEW_COLUMN, MLOG_DML_TYPE_COLUMN] {
+        log.Columns.push(m::ColumnInfo {
+            Name: m::ast::NewCIStr(name),
+            ..Default::default()
+        });
+    }
+    let resolve = |base: &m::TableInfo, log: &m::TableInfo| {
+        ResolveFastRefreshSource(&child, |id| {
+            Ok(match id {
+                1 => Some(std::sync::Arc::new(base.clone())),
+                2 => Some(std::sync::Arc::new(log.clone())),
+                _ => None,
+            })
+        })
+    };
+    let source = resolve(&parent, &log).unwrap();
+    assert_eq!((source.base_table_id, source.mlog_table_id), (1, 2));
+    for state in [m::MViewInitBuildBuilding, m::MViewInitBuildDeferred] {
+        parent.MaterializedView.as_mut().unwrap().InitBuildState = state;
+        assert!(
+            resolve(&parent, &log)
+                .err()
+                .unwrap()
+                .contains("source materialized view mv_parent is not ready")
+        );
+    }
+    parent.State = m::SchemaState::WriteOnly;
+    assert!(
+        resolve(&parent, &log)
+            .err()
+            .unwrap()
+            .contains("source object mv_parent is not public")
+    );
+    parent.State = m::StatePublic;
+    parent.MaterializedView = None;
+    resolve(&parent, &log).unwrap();
+    log.State = m::SchemaState::WriteOnly;
+    assert!(
+        resolve(&parent, &log)
+            .err()
+            .unwrap()
+            .contains("materialized view log $mlog$mv_parent is not public")
+    );
+    log.State = m::StatePublic;
+    log.MaterializedViewLog.as_mut().unwrap().BaseTableID = 3;
+    assert!(
+        resolve(&parent, &log)
+            .err()
+            .unwrap()
+            .contains("does not belong to base table")
+    );
+    log.MaterializedViewLog.as_mut().unwrap().BaseTableID = 1;
+    for name in [MLOG_DML_TYPE_COLUMN, MLOG_OLD_NEW_COLUMN] {
+        log.Columns.pop();
+        assert!(resolve(&parent, &log).err().unwrap().contains(name));
+    }
+}

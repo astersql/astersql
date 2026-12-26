@@ -88,3 +88,42 @@ fn modify_column_reorg_scheduling_survives_source_drift() {
     resolve_job_type(&mut job, &mut args, &table, &changed, &column).unwrap();
     assert_eq!(args.modify_column_type, MODIFY_TYPE_REORG);
 }
+
+#[test]
+fn legacy_job_args_without_old_column_id_keep_negotiated_version() {
+    use astersql_meta_model::group_3::get_job_ver_in_use;
+    let negotiated = get_job_ver_in_use();
+    // Use a job-local version so even an assertion failure cannot leak V1.
+    let mut job = Job {
+        version: JobVersion::V1,
+        schema_state: SchemaState::WriteReorganization,
+        ..Default::default()
+    };
+    let mut old = ColumnInfo::default();
+    old.ID = 42;
+    old.Name = astersql_meta_model::ast::NewCIStr("a");
+    old.SetType(mysql::TypeLong);
+    let mut new = old.clone();
+    new.SetType(mysql::TypeVarchar);
+    new.SetFlen(16);
+    save_args(
+        &mut job,
+        &Args {
+            column: Some(Box::new(new.clone())),
+            old_column_name: old.Name.clone(),
+            old_column_id: old.ID,
+            changing_column: Some(Box::new(new.clone())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut raw: Vec<serde_json::Value> = serde_json::from_slice(&job.raw_args).unwrap();
+    assert_eq!(raw.pop().unwrap(), old.ID);
+    job.raw_args = serde_json::to_vec(&raw).unwrap();
+    let mut args = decode(&job).unwrap();
+    assert_eq!(args.old_column_id, 0);
+    assert_eq!(args.old_column_name.L, "a");
+    resolve_job_type(&mut job, &mut args, &TableInfo::default(), &old, &new).unwrap();
+    assert_eq!(args.modify_column_type, MODIFY_TYPE_REORG);
+    assert_eq!(get_job_ver_in_use(), negotiated);
+}

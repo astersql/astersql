@@ -755,11 +755,6 @@ fn output_mlog_ddl() {
         "1"
     );
     query(&s, &format!("select release_lock('{lock}')"));
-    reject(
-        &s,
-        "create materialized view child(a,cnt) as select a,count(1) from mv group by a",
-        "BASE TABLE",
-    );
     for stmt in [
         "drop materialized view mv",
         "drop materialized view if exists mv",
@@ -843,12 +838,36 @@ fn output_mlog_late_dependency() {
         "create materialized view late_mv(k,l,cnt) as select a,b,count(1) from t group by a,b",
     );
     query(&s, "create materialized view log on late_mv(k,l)");
+    query(
+        &s,
+        "create materialized view late_b(l,cnt) as select b,count(1) from t group by b",
+    );
+    query(&s, "create materialized view log on late_b(l)");
+    query(
+        &s,
+        "create materialized view late_child(x,y,cnt) as select k,l,count(1) from known group by k,l",
+    );
+    query(&s, "create materialized view log on late_child(x,y)");
+    query(
+        &s,
+        "create materialized view late_leaf(i,j,cnt) as select x,y,count(1) from late_child group by x,y",
+    );
+    assert!(
+        job.involving_schema_info
+            .iter()
+            .all(|info| !info.table.contains("late"))
+    );
     let names = [
         "$mlog$t",
         "known",
         "$mlog$known",
         "late_mv",
         "$mlog$late_mv",
+        "late_b",
+        "$mlog$late_b",
+        "late_child",
+        "$mlog$late_child",
+        "late_leaf",
     ];
     let ids = names.map(|name| f.domain.table_by_name("test", name).unwrap().ID);
     f.domain
@@ -878,7 +897,12 @@ fn output_mlog_late_dependency() {
     for id in ids {
         assert!(affected.iter().any(|entry| entry["table_id"] == id));
         let table = f.reader().get_table(f.db, id).unwrap().unwrap();
-        for c in &table.Columns[..2] {
+        let count = if table.Name.L.ends_with("late_b") {
+            1
+        } else {
+            2
+        };
+        for c in &table.Columns[..count] {
             assert_eq!(c.GetType(), astersql_parser_mysql::r#type::TypeLonglong);
         }
     }
@@ -1008,3 +1032,6 @@ fn output_mlog_ready_lifecycle() {
     assert_eq!(query(&s, "select * from mv"), vec![vec!["1", "10", "1"]]);
     query(&s, "drop materialized view mv");
 }
+
+#[path = "mview_nested_test.rs"]
+mod nested;

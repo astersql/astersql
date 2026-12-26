@@ -380,34 +380,43 @@ impl ConcreteSession {
                 }
             }
         }
-        let base = self
-            .domain
-            .table_by_name(&db, &src.Name.L)
+        use astersql_ddl::persistent_create_materialized_view as create_mv;
+        let schema = self.domain.info_schema();
+        let base = schema
+            .ModelTableInfoByName(
+                &astersql_infoschema::CiString::new(&db),
+                &astersql_infoschema::CiString::new(&src.Name.L),
+            )
             .map_err(|e| session_error("resolve materialized view base", e))?;
-        if base.MaterializedView.is_some() {
+        create_mv::validate_source_state(&db, &base).map_err(SessionError::new)?;
+        create_mv::validate_nesting_depth(&base, |id| {
+            schema
+                .TableByID(id)
+                .ok_or_else(|| format!("[schema:1146]Table '{db}.(Table ID {id})' doesn't exist"))?
+                .ModelMeta()
+                .map(|t| (*t).clone())
+                .map_err(|e| e.to_string())
+        })
+        .map_err(SessionError::new)?;
+        let log_id = base.MaterializedViewBase.as_ref().map_or(0, |b| b.MLogID);
+        if log_id == 0 {
             return Err(SessionError::new(format!(
-                "[schema:1347]'{}.{}' is not BASE TABLE",
-                db, base.Name.O
+                "materialized view log does not exist for source object {db}.{}",
+                base.Name.O
             )));
         }
-        let missing = || SessionError::new("materialized view log does not exist");
-        let log_id = base
-            .MaterializedViewBase
-            .as_ref()
-            .ok_or_else(missing)?
-            .MLogID;
-        let log = self
-            .domain
-            .table_by_name(
-                &db,
-                &astersql_meta_model::MaterializedViewLogTableName(&base.Name).L,
-            )
-            .map_err(|_| missing())?;
-        let tracked = log
-            .MaterializedViewLog
-            .as_ref()
-            .filter(|m| m.BaseTableID == base.ID && log.ID == log_id)
-            .ok_or_else(missing)?;
+        let log = schema
+            .TableByID(log_id)
+            .ok_or_else(|| {
+                SessionError::new(format!(
+                    "materialized view log id {log_id} does not exist for source object {db}.{}",
+                    base.Name.O
+                ))
+            })?
+            .ModelMeta()
+            .map_err(|e| session_error("resolve materialized view log", e))?;
+        let tracked =
+            create_mv::validate_source_log(&db, &base, &log).map_err(SessionError::new)?;
         let index = group_index(sel, &create.Cols, &base, &tracked.Columns)?;
         let (warning, overdue, failed) = attributes(&create.Attributes)?;
         let refresh = create.Refresh.as_ref();
@@ -512,6 +521,14 @@ impl ConcreteSession {
             tp: ACTION_CREATE_MATERIALIZED_VIEW,
             check_schema_read_only: !self.can_bypass_restricted_read_only(false),
             schema_id: base.DBID,
+            involving_schema_info: [&table.Name, &base.Name, &log.Name]
+                .into_iter()
+                .map(|name| astersql_meta_model::group_3::InvolvingSchemaInfo {
+                    database: db.to_lowercase(),
+                    table: name.L.clone(),
+                    ..Default::default()
+                })
+                .collect(),
             schema_name: db,
             table_name: name.Name.L.clone(),
             sql_mode: mode.0 as u64,

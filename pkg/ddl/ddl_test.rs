@@ -453,3 +453,112 @@ fn test_start_commit_3559916() {
         ddl.stop();
     }
 }
+
+#[test]
+fn validate_materialized_view_source_and_log() {
+    use crate::persistent_create_materialized_view::{validate_source_log, validate_source_state};
+    use astersql_meta_model as m;
+    let mut source = m::TableInfo {
+        ID: 1,
+        State: m::StatePublic,
+        Name: m::ast::NewCIStr("mv_parent"),
+        ..Default::default()
+    };
+    validate_source_state("test", &source).unwrap();
+    source.View = Some(Default::default());
+    assert!(
+        validate_source_state("test", &source)
+            .unwrap_err()
+            .contains("BASE TABLE")
+    );
+    source.View = None;
+    source.MaterializedViewBase = Some(m::MaterializedViewBaseInfo {
+        MLogID: 2,
+        ..Default::default()
+    });
+    let log = m::TableInfo {
+        ID: 2,
+        State: m::StatePublic,
+        MaterializedViewLog: Some(m::MaterializedViewLogInfo {
+            BaseTableID: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    validate_source_log("test", &source, &log).unwrap();
+    for case in 0..3 {
+        let mut bad = log.clone();
+        match case {
+            0 => bad.ID = 3,
+            1 => bad.MaterializedViewLog = None,
+            _ => bad.MaterializedViewLog.as_mut().unwrap().BaseTableID = 3,
+        }
+        assert!(
+            validate_source_log("test", &source, &bad)
+                .err()
+                .unwrap()
+                .contains("is not a materialized view log")
+        );
+    }
+    for auxiliary in [
+        log,
+        m::TableInfo {
+            MaterializedViewShadow: Some(Default::default()),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            validate_source_state("test", &auxiliary)
+                .unwrap_err()
+                .contains("BASE TABLE")
+        );
+    }
+}
+
+#[test]
+fn validate_materialized_view_nesting_depth() {
+    use crate::persistent_create_materialized_view::validate_nesting_depth;
+    use astersql_meta_model as m;
+    let node = |id: i64| m::TableInfo {
+        ID: id,
+        MaterializedView: (id > 0).then(|| m::MaterializedViewInfo {
+            BaseTableIDs: vec![id - 1],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for depth in [15, 16] {
+        let mut root = node(depth);
+        root.MaterializedView
+            .as_mut()
+            .unwrap()
+            .BaseTableIDs
+            .insert(0, 5);
+        let mut leaf_reads = 0;
+        let result = validate_nesting_depth(&root, |id| {
+            if id == 0 {
+                leaf_reads += 1
+            }
+            Ok(node(id))
+        });
+        assert_eq!(leaf_reads, 1);
+        if depth == 15 {
+            result.unwrap()
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("nesting depth exceeds maximum of 16")
+            )
+        }
+    }
+    assert!(
+        validate_nesting_depth(&node(1), |_| Ok(node(1)))
+            .unwrap_err()
+            .contains("maximum of 16")
+    );
+    assert_eq!(
+        validate_nesting_depth(&node(1), |_| Err("missing source".into())).unwrap_err(),
+        "missing source"
+    );
+}

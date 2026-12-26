@@ -26,6 +26,93 @@ pub const MLOG_OLD_NEW_COLUMN: &str = "_MLOG$_OLD_NEW";
 pub const MLOG_DML_TYPE_COLUMN: &str = "_MLOG$_DML_TYPE";
 pub const MLOG_COMMIT_TS_COLUMN: &str = "_tidb_commit_ts";
 
+pub struct FastRefreshSource {
+    pub base_table: std::sync::Arc<model_dependency::TableInfo>,
+    pub mlog_table: std::sync::Arc<model_dependency::TableInfo>,
+    pub base_table_id: i64,
+    pub mlog_table_id: i64,
+}
+
+/// Resolve both objects from one schema snapshot before planning or checking purge history.
+pub fn ResolveFastRefreshSource(
+    mv: &model_dependency::TableInfo,
+    mut lookup: impl FnMut(i64) -> Result<Option<std::sync::Arc<model_dependency::TableInfo>>, String>,
+) -> Result<FastRefreshSource, String> {
+    let view = mv
+        .MaterializedView
+        .as_ref()
+        .ok_or_else(|| format!("table {} is not a materialized view", mv.Name.O))?;
+    let &[base_table_id] = view.BaseTableIDs.as_slice() else {
+        return Err(format!(
+            "materialized view {} has invalid base table list size {}",
+            mv.Name.O,
+            view.BaseTableIDs.len()
+        ));
+    };
+    let base_table = lookup(base_table_id)?
+        .ok_or_else(|| format!("base table id {base_table_id} not found in infoschema"))?;
+    if base_table.State != model_dependency::StatePublic {
+        return Err(format!("source object {} is not public", base_table.Name.O));
+    }
+    if base_table
+        .MaterializedView
+        .as_ref()
+        .is_some_and(|v| !v.GetInitBuildState().IsReady())
+    {
+        return Err(format!(
+            "source materialized view {} is not ready",
+            base_table.Name.O
+        ));
+    }
+    let mlog_table_id = base_table
+        .MaterializedViewBase
+        .as_ref()
+        .map_or(0, |b| b.MLogID);
+    if mlog_table_id == 0 {
+        return Err(format!(
+            "base table {} has no materialized view log",
+            base_table.Name.O
+        ));
+    }
+    let mlog_table = lookup(mlog_table_id)?.ok_or_else(|| {
+        format!("materialized view log table id {mlog_table_id} not found in infoschema")
+    })?;
+    if mlog_table.State != model_dependency::StatePublic {
+        return Err(format!(
+            "materialized view log {} is not public",
+            mlog_table.Name.O
+        ));
+    }
+    let meta = mlog_table
+        .MaterializedViewLog
+        .as_ref()
+        .ok_or_else(|| format!("table {} is not a materialized view log", mlog_table.Name.O))?;
+    if meta.BaseTableID != base_table_id {
+        return Err(format!(
+            "materialized view log {} does not belong to base table id {base_table_id}",
+            mlog_table.Name.O
+        ));
+    }
+    for required in [MLOG_OLD_NEW_COLUMN, MLOG_DML_TYPE_COLUMN] {
+        if !mlog_table
+            .Columns
+            .iter()
+            .any(|c| c.Name.O.eq_ignore_ascii_case(required))
+        {
+            return Err(format!(
+                "materialized view log {} missing required column {required}",
+                mlog_table.Name.O
+            ));
+        }
+    }
+    Ok(FastRefreshSource {
+        base_table,
+        mlog_table,
+        base_table_id,
+        mlog_table_id,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RefreshObserveType {
     #[default]

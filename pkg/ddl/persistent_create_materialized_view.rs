@@ -42,6 +42,125 @@ fn get(meta: &TransactionMutator<'_>, job: &mut Job, id: i64) -> Result<TableInf
     meta.get_table(job.schema_id, id)?
         .ok_or_else(|| missing(job, id))
 }
+
+pub fn validate_source_state(schema: &str, source: &TableInfo) -> Result<(), String> {
+    use astersql_util_dbterror as errors;
+    if source.View.is_some()
+        || source.Sequence.is_some()
+        || source.TempTableType != astersql_meta_model::TempTableNone
+        || source.MaterializedViewShadow.is_some()
+        || source.MaterializedViewLog.is_some()
+    {
+        return Err(errors::ErrWrongObject
+            .GenWithStackByArgs(&[
+                schema.into(),
+                source.Name.O.clone().into(),
+                "BASE TABLE".into(),
+            ])
+            .to_string());
+    }
+    if source.State != SchemaState::Public {
+        return Err(errors::ErrInvalidDDLState
+            .GenWithStack(
+                "source object %s is not in public, but %s",
+                &[
+                    source.Name.O.clone().into(),
+                    source.State.to_string().into(),
+                ],
+            )
+            .to_string());
+    }
+    if source.GetPartitionInfo().is_some() {
+        return Err(errors::ErrGeneralUnsupportedDDL
+            .GenWithStackByArgs(&["CREATE MATERIALIZED VIEW on partition table".into()])
+            .to_string());
+    }
+    if let Some(view) = &source.MaterializedView {
+        let state = view.GetInitBuildState();
+        if !state.IsReady() {
+            return Err(errors::ErrInvalidDDLJob
+                .GenWithStackByArgs(&[state
+                    .AccessErrorMessage(&format!("{schema}.{}", source.Name.O))
+                    .into()])
+                .to_string());
+        }
+    }
+    Ok(())
+}
+
+// Reserve one level for the new view. Only cache finished subtrees so a cycle
+// consumes the same depth budget as an overlong chain.
+pub fn validate_nesting_depth(
+    source: &TableInfo,
+    mut lookup: impl FnMut(i64) -> Result<TableInfo, String>,
+) -> Result<(), String> {
+    use std::collections::HashMap;
+    const LIMIT: usize = 16;
+    fn visit(
+        table: &TableInfo,
+        remaining: usize,
+        depths: &mut HashMap<i64, usize>,
+        lookup: &mut impl FnMut(i64) -> Result<TableInfo, String>,
+    ) -> Result<usize, String> {
+        let Some(view) = &table.MaterializedView else {
+            return Ok(0);
+        };
+        let cached = depths.get(&table.ID).copied().unwrap_or_default();
+        if remaining == 0 || cached > remaining {
+            return Err(astersql_util_dbterror::ErrGeneralUnsupportedDDL
+                .GenWithStack(
+                    &format!("materialized view nesting depth exceeds maximum of {LIMIT}"),
+                    &[],
+                )
+                .to_string());
+        }
+        if cached > 0 {
+            return Ok(cached);
+        }
+        let mut depth = 1;
+        for &id in &view.BaseTableIDs {
+            let parent = lookup(id)?;
+            depth = depth.max(1 + visit(&parent, remaining - 1, depths, lookup)?);
+        }
+        depths.insert(table.ID, depth);
+        Ok(depth)
+    }
+    visit(source, LIMIT - 1, &mut HashMap::new(), &mut lookup).map(|_| ())
+}
+
+pub fn validate_source_log<'a>(
+    schema: &str,
+    source: &TableInfo,
+    log: &'a TableInfo,
+) -> Result<&'a astersql_meta_model::MaterializedViewLogInfo, String> {
+    let id = source.MaterializedViewBase.as_ref().map_or(0, |b| b.MLogID);
+    if id == 0 {
+        return Err(format!(
+            "materialized view log does not exist for source object {schema}.{}",
+            source.Name.O
+        ));
+    }
+    let info = log
+        .MaterializedViewLog
+        .as_ref()
+        .filter(|m| log.ID == id && m.BaseTableID == source.ID)
+        .ok_or_else(|| {
+            format!(
+                "table {} is not a materialized view log for source object {schema}.{}",
+                log.Name.O, source.Name.O
+            )
+        })?;
+    if log.State != SchemaState::Public {
+        return Err(astersql_util_dbterror::ErrInvalidDDLState
+            .GenWithStack(
+                "materialized view log %s is not in public, but %s",
+                &[log.Name.O.clone().into(), log.State.to_string().into()],
+            )
+            .to_string());
+    }
+    Ok(info)
+}
+
 pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64, String> {
     let args = astersql_meta_model::group_2::GetCreateMaterializedViewArgs(job)
         .map_err(|e| cancel(job, e))?;
@@ -172,54 +291,25 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         }
         for id in &ids {
             let base = get(&meta, job, *id)?;
-            if base.MaterializedView.is_some()
-                || base.View.is_some()
-                || base.Sequence.is_some()
-                || base.TempTableType != astersql_meta_model::TempTableNone
-            {
-                return Err(cancel(
-                    job,
-                    astersql_util_dbterror::ErrWrongObject.GenWithStackByArgs(&[
-                        job.schema_name.clone().into(),
-                        base.Name.O.clone().into(),
-                        "BASE TABLE".into(),
-                    ]),
-                ));
-            }
-            if base.GetPartitionInfo().is_some() {
-                return Err(cancel(
-                    job,
-                    astersql_util_dbterror::ErrGeneralUnsupportedDDL.GenWithStackByArgs(&[
-                        "CREATE MATERIALIZED VIEW on partition table".into(),
-                    ]),
-                ));
-            }
-            if base.State != SchemaState::Public {
-                return Err(cancel(
-                    job,
-                    astersql_util_dbterror::ErrInvalidDDLState
-                        .GenWithStackByArgs(&["table".into(), base.State.to_string().into()]),
-                ));
-            }
+            validate_source_state(&job.schema_name, &base).map_err(|e| cancel(job, e))?;
+            // Missing ancestors cancel in get(). Keep other metadata read errors retryable.
+            let mut lookup_failed = false;
+            validate_nesting_depth(&base, |id| {
+                get(&meta, job, id).inspect_err(|_| lookup_failed = true)
+            })
+            .inspect_err(|_| {
+                if !lookup_failed {
+                    job.state = JobState::Cancelled;
+                }
+            })?;
             let log_id = base.MaterializedViewBase.as_ref().map_or(0, |b| b.MLogID);
             if log_id == 0 {
                 return Err(invalid(job, "base table has no materialized view log"));
             }
             let log = get(&meta, job, log_id)?;
-            if !log
-                .MaterializedViewLog
-                .as_ref()
-                .is_some_and(|l| l.BaseTableID == base.ID)
-            {
-                return Err(invalid(job, "invalid materialized view log metadata"));
-            }
-            if log.State != SchemaState::Public {
-                return Err(cancel(
-                    job,
-                    astersql_util_dbterror::ErrInvalidDDLState
-                        .GenWithStackByArgs(&["table".into(), log.State.to_string().into()]),
-                ));
-            }
+            validate_source_log(&job.schema_name, &base, &log).map_err(|e| {
+                invalid(job, &format!("invalid materialized view log metadata: {e}"))
+            })?;
         }
         Ok(vec![])
     })?;

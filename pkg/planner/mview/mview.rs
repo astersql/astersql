@@ -20,9 +20,9 @@
 //! corresponds to Go `pkg/planner/mview`.
 
 pub use astersql_planner_core::mview_refresh_builder::{
-    BuildCompleteDiffSource, BuildMView, CompleteDiffBuildResult, MViewAggregate,
-    MViewBuildOptions as BuildOptions, MViewBuildResult as BuildResult, MViewColumn,
-    MViewDefinition, MViewHandleKind,
+    BuildCompleteDiffSource, BuildMView, CompleteDiffBuildResult, FastRefreshSource,
+    MViewAggregate, MViewBuildOptions as BuildOptions, MViewBuildResult as BuildResult,
+    MViewColumn, MViewDefinition, MViewHandleKind, ResolveFastRefreshSource,
 };
 pub use astersql_planner_core::mview_refresh_lookup::{
     DeriveMViewFullUpdateOutputMVOffsetsByInnerSchema, ExtractMViewFullUpdateLookupTemplate,

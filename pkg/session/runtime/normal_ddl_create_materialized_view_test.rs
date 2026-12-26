@@ -1298,3 +1298,112 @@ fn refresh_source_duplicate_rolls_back_create() {
             .is_empty()
     );
 }
+
+#[test]
+fn worker_rechecks_nested_source_and_depth() {
+    use astersql_meta_model as m;
+    for (case, expected) in [
+        ("ready", ""),
+        ("building", "initial build is in progress"),
+        ("deferred", "initial build has not completed"),
+        ("source_not_public", "not in public"),
+        ("wrong_owner", "invalid materialized view log metadata"),
+        ("log_not_public", "invalid materialized view log metadata"),
+        ("at_limit", ""),
+        ("over_limit", "nesting depth exceeds maximum of 16"),
+    ] {
+        let (f, table, mut job) = setup(JobVersion::V2);
+        let mut base = f.reader().get_table(f.db, f.table).unwrap().unwrap();
+        let mut log = f
+            .reader()
+            .get_table(f.db, base.MaterializedViewBase.as_ref().unwrap().MLogID)
+            .unwrap()
+            .unwrap();
+        let depth = match case {
+            "at_limit" => 15,
+            "over_limit" => 16,
+            _ => 1,
+        };
+        let mut parent = base.clone();
+        parent.ID += 20000;
+        parent.MaterializedViewBase = None;
+        seed(&f, &parent);
+        for _ in 1..depth {
+            parent.MaterializedView = Some(m::MaterializedViewInfo {
+                BaseTableIDs: vec![parent.ID],
+                ..Default::default()
+            });
+            parent.ID += 1;
+            seed(&f, &parent);
+        }
+        base.MaterializedView = Some(m::MaterializedViewInfo {
+            BaseTableIDs: vec![parent.ID],
+            InitBuildState: match case {
+                "building" => m::MViewInitBuildBuilding,
+                "deferred" => m::MViewInitBuildDeferred,
+                _ => m::MViewInitBuildReady,
+            },
+            ..Default::default()
+        });
+        match case {
+            "source_not_public" => base.State = SchemaState::WriteOnly,
+            "wrong_owner" => log.MaterializedViewLog.as_mut().unwrap().BaseTableID = -1,
+            "log_not_public" => log.State = SchemaState::WriteOnly,
+            _ => {}
+        }
+        seed(&f, &base);
+        seed(&f, &log);
+        run(&f, &mut job).unwrap();
+        if expected.is_empty() {
+            assert!(job.error.is_none(), "{case}: {:?}", job.error);
+            assert_eq!(job.schema_state, SchemaState::WriteReorganization);
+        } else {
+            assert_eq!(job.state, JobState::Cancelled);
+            assert!(
+                job.error.as_deref().unwrap().contains(expected),
+                "{case}: {:?}",
+                job.error
+            );
+            assert!(f.reader().get_table(f.db, table.ID).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn nested_initial_build_rollback_preserves_parent_log() {
+    let (f, mut table, mut job) = setup(JobVersion::V2);
+    let mut base = f.reader().get_table(f.db, f.table).unwrap().unwrap();
+    base.MaterializedView = Some(Default::default());
+    let log = base.MaterializedViewBase.as_ref().unwrap().MLogID;
+    seed(&f, &base);
+    table.MaterializedView.as_mut().unwrap().SQLContent =
+        "SELECT missing FROM test.normal_ddl_target".into();
+    rewrite_args(&mut job, &table, &[log]);
+    replace(&f, &mut job);
+    run(&f, &mut job).unwrap();
+    assert_eq!(job.schema_state, SchemaState::WriteReorganization);
+    f.domain.reload().unwrap();
+    run(&f, &mut job).unwrap();
+    assert_eq!(job.state, JobState::Rollingback);
+    run(&f, &mut job).unwrap();
+    assert!(f.reader().get_table(f.db, table.ID).unwrap().is_none());
+    let links = f
+        .reader()
+        .get_table(f.db, f.table)
+        .unwrap()
+        .unwrap()
+        .MaterializedViewBase
+        .unwrap();
+    assert_eq!(links.MLogID, log);
+    assert_eq!(links.MViewIDs, [7001]);
+    assert_eq!(
+        f.reader()
+            .get_table(f.db, log)
+            .unwrap()
+            .unwrap()
+            .MaterializedViewLog
+            .unwrap()
+            .DependentMViewIDs,
+        [7001]
+    );
+}

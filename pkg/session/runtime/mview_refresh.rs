@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::mview_source::{RefreshResources, definition};
+use super::mview_source::{RefreshResources, definition, fast_definition};
 use super::*;
 use astersql_executor::adapter::{ExecExecutor, ExecutionContext};
 use astersql_executor::builder::TypedRuntimeStats;
@@ -1220,31 +1220,28 @@ impl RefreshMaterializedViewExec {
             ));
             return Ok(());
         }
-        let (definition, select, _) = definition(maintenance, database, table)?;
-        if mode == Mode::Fast {
+        let (definition, select, log_name) = if mode == Mode::Fast {
             if target_ts > 0 && target_ts < watermark.unwrap_or(0) {
                 return Err(SessionError::new(
                     "refresh materialized view fast as of timestamp: target tso is older than LAST_SUCCESS_READ_TSO",
                 ));
             }
-            check_log_integrity(history, &definition, watermark.unwrap_or(0))?;
-        }
+            let resolved = fast_definition(maintenance, database, table)?;
+            check_log_integrity(history, &resolved.0, watermark.unwrap_or(0))?;
+            resolved
+        } else {
+            let (def, select, _) = definition(maintenance, database, table)?;
+            (def, select, String::new())
+        };
         let mut handles = Vec::new();
         let mut delta = None;
         let mut complete = None;
         let source = if mode == Mode::Fast {
-            let log = maintenance
-                .domain
-                .info_schema()
-                .TableByID(definition.mlog_table_id)
-                .ok_or_else(|| SessionError::new("materialized view log does not exist"))?
-                .ModelMeta()
-                .map_err(|e| session_error("read MLog metadata", e))?;
             let (source, plan) =
                 astersql_planner_core::mview_refresh_source::BuildFastRefreshSource(
                     &definition,
                     &table.Name.O,
-                    &log.Name.O,
+                    &log_name,
                     &select,
                     MViewBuildOptions {
                         from_ts: watermark.unwrap_or(0),
@@ -2763,7 +2760,6 @@ impl ConcreteSession {
                 );
             }
             Mode::Fast | Mode::CompleteDeltaApply => {
-                let (definition, select, _) = definition(&maintenance, database, &table)?;
                 let read_ts = self
                     .domain
                     .storage()
@@ -2772,7 +2768,7 @@ impl ConcreteSession {
                     .Ver;
                 let mut fast_merge = None;
                 let mut target_ts = 0;
-                let (source, operator) = if mode == Mode::Fast {
+                let (source, operator, definition) = if mode == Mode::Fast {
                     let history = ConcreteSession::new(self.domain.clone());
                     let history_rows = rows(
                         &history,
@@ -2796,24 +2792,19 @@ impl ConcreteSession {
                     if target_ts > 0 && target_ts == watermark {
                         return Ok(plans);
                     }
+                    let (definition, select, log_name) =
+                        fast_definition(&maintenance, database, &table)?;
                     check_log_integrity(&history, &definition, watermark)?;
                     if target_ts > 0 && target_ts < watermark {
                         return Err(SessionError::new(format!(
                             "refresh materialized view fast as of timestamp: target tso {target_ts} is older than LAST_SUCCESS_READ_TSO {watermark}"
                         )));
                     }
-                    let log = self
-                        .domain
-                        .info_schema()
-                        .TableByID(definition.mlog_table_id)
-                        .ok_or_else(|| SessionError::new("materialized view log does not exist"))?
-                        .ModelMeta()
-                        .map_err(|e| session_error("read MLog plan metadata", e))?;
                     let (source, merge) =
                         astersql_planner_core::mview_refresh_source::BuildFastRefreshSource(
                             &definition,
                             &table.Name.O,
-                            &log.Name.O,
+                            &log_name,
                             &select,
                             MViewBuildOptions {
                                 from_ts: watermark,
@@ -2822,8 +2813,9 @@ impl ConcreteSession {
                         )
                         .map_err(SessionError::new)?;
                     fast_merge = Some(merge);
-                    (source, "MViewDeltaMerge")
+                    (source, "MViewDeltaMerge", definition)
                 } else {
+                    let (definition, select, _) = definition(&maintenance, database, &table)?;
                     let (source, _) =
                         astersql_planner_core::mview_refresh_source::BuildCompleteRefreshSource(
                             &definition,
@@ -2831,7 +2823,7 @@ impl ConcreteSession {
                             *select,
                         )
                         .map_err(SessionError::new)?;
-                    (source, "MViewCompleteDeltaApply")
+                    (source, "MViewCompleteDeltaApply", definition)
                 };
                 // Building this executor compiles its physical source without opening it:
                 // no history, watermark, shadow or table mutation is performed.

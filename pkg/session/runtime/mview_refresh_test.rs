@@ -2576,6 +2576,7 @@ fn port_63ec01b244_bounded_minmax_with_index_schema_changes() {
 #[test]
 fn port_63ec01b244_dry_run_window_and_purge_guards() {
     let (f, session) = fixture();
+    let before = query(&session, "select * from mv_runtime order by g");
     let last = query(
         &session,
         "SELECT LAST_SUCCESS_READ_TSO FROM mysql.tidb_mview_refresh_info",
@@ -2648,6 +2649,25 @@ fn port_63ec01b244_dry_run_window_and_purge_guards() {
             "SELECT COUNT(*) FROM mysql.tidb_mview_refresh_hist"
         ),
         vec![vec!["0"]]
+    );
+    assert_eq!(
+        query(&session, "select * from mv_runtime order by g"),
+        before
+    );
+    assert_eq!(
+        query(
+            &session,
+            "select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info"
+        ),
+        vec![vec![last.to_string()]]
+    );
+    let err = session
+        .execute("refresh materialized view mv_runtime fast")
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string()
+            .contains("materialized view log may have been purged beyond LAST_SUCCESS_READ_TSO")
     );
 }
 
@@ -3121,6 +3141,18 @@ fn port_63ec01b244_cutover_failure_rolls_back_metadata_info_alerts_and_progress(
         let before_sources = query(
             &session,
             "SELECT * FROM mysql.tidb_mview_fast_refresh_source_info",
+        );
+        let input = f
+            .domain
+            .table_by_name("test", "$mlog$src_runtime")
+            .unwrap()
+            .ID;
+        assert_eq!(
+            query(
+                &session,
+                "select MVIEW_ID,MLOG_ID from mysql.tidb_mview_fast_refresh_source_info"
+            ),
+            vec![vec![old.to_string(), input.to_string()]]
         );
         let before = query(&session, "SELECT * FROM mv_runtime ORDER BY g");
         let watermark = query(
