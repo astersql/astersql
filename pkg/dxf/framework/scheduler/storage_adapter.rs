@@ -406,6 +406,11 @@ impl TaskManager for StorageTaskManagerAdapter {
             })
             .map_err(error)
     }
+    fn cancel_paused_subtasks(&self, task_id: i64) -> Result<()> {
+        self.manager
+            .CancelPausedSubtasks(context(), task_id)
+            .map_err(error)
+    }
     fn resume_subtasks(&self, task_id: i64) -> Result<()> {
         self.manager
             .ResumeSubtasks(context(), task_id)

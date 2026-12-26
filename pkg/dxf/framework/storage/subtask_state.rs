@@ -24,7 +24,7 @@
 
 impl TaskManager {
     // StartSubtask updates the subtask state to running.
-    /// 将子任务置为 running，并校验 AffectedRows（归属 exec_id）非 0。
+    /// 仅启动 pending 子任务，允许同一执行节点重试已启动的子任务。
     pub fn StartSubtask(&self, ctx: Context, subtaskID: i64, execID: String) -> Result<(), Error> {
         injectfailpoint::DXFRandomErrorWithOnePercent()?;
         self.WithNewTxn(ctx.clone(), |se| {
@@ -32,11 +32,19 @@ impl TaskManager {
             sqlexec::ExecSQL(
                 ctx.clone(),
                 se.GetSQLExecutor(),
-                "update mysql.tidb_background_subtask set state = %?, start_time = unix_timestamp(), state_update_time = unix_timestamp() where id = %? and exec_id = %?",
-                vec![proto::SubtaskStateRunning.into(), subtaskID.into(), execID.clone().into()],
+                "update mysql.tidb_background_subtask set state = %?, start_time = unix_timestamp(), state_update_time = unix_timestamp() where id = %? and exec_id = %? and state = %?",
+                vec![proto::SubtaskStateRunning.into(), subtaskID.into(), execID.clone().into(), proto::SubtaskStatePending.into()],
             )?;
-            // Go 通过 AffectedRows 判断是否仍归该 exec_id 所有，失败映射为 ErrSubtaskNotFound。
             if vars.StmtCtx().AffectedRows() == 0 {
+                let rows = sqlexec::ExecSQL(
+                    ctx,
+                    se.GetSQLExecutor(),
+                    "select state from mysql.tidb_background_subtask where id = %? and exec_id = %?",
+                    vec![subtaskID.into(), execID.into()],
+                )?;
+                if rows.first().is_some_and(|row| row.GetString(0) == proto::SubtaskStateRunning) {
+                    return Ok(());
+                }
                 return Err(ErrSubtaskNotFound.into());
             }
             Ok(())
@@ -106,14 +114,35 @@ impl TaskManager {
         Ok(())
     }
 
-    // PauseSubtasks update all running/pending subtasks to pasued state.
+    // PauseSubtasks update all running/pending subtasks to paused state.
     /// 将该节点上该任务的 running/pending 子任务置为 paused。
     pub fn PauseSubtasks(&self, ctx: Context, execID: String, taskID: i64) -> Result<(), Error> {
         injectfailpoint::DXFRandomErrorWithOnePercent()?;
         self.ExecuteSQLWithNewSession(
             ctx,
-            "update mysql.tidb_background_subtask set state = \"paused\" where task_key = %? and state in (\"running\", \"pending\") and exec_id = %?",
-            vec![TaskIDToKey(taskID).into(), execID.into()],
+            "update mysql.tidb_background_subtask set state = %?, state_update_time = unix_timestamp() where task_key = %? and state in (%?, %?) and exec_id = %?",
+            vec![
+                proto::SubtaskStatePaused.into(),
+                TaskIDToKey(taskID).into(),
+                proto::SubtaskStateRunning.into(),
+                proto::SubtaskStatePending.into(),
+                execID.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 分批发布可能已写入后续步骤，因此按任务取消所有暂停子任务。
+    pub fn CancelPausedSubtasks(&self, ctx: Context, taskID: i64) -> Result<(), Error> {
+        injectfailpoint::DXFRandomErrorWithOnePercent()?;
+        self.ExecuteSQLWithNewSession(
+            ctx,
+            "update mysql.tidb_background_subtask set state = %?, state_update_time = unix_timestamp(), end_time = CURRENT_TIMESTAMP() where task_key = %? and state = %?",
+            vec![
+                proto::SubtaskStateCanceled.into(),
+                TaskIDToKey(taskID).into(),
+                proto::SubtaskStatePaused.into(),
+            ],
         )?;
         Ok(())
     }

@@ -146,3 +146,20 @@ fn task_executor_mock_dispatches_cancel_handler() {
 
     assert_eq!(executor.Cancel.call_count(), 1);
 }
+
+#[test]
+fn test_cancel_paused_subtasks_commit_f964de3() {
+    let mut manager = crate::NewMockTaskManager(&());
+    manager.EXPECT().CancelPausedSubtasks.set(Box::new(|_, id| {
+        assert_eq!(id, 42);
+        Err(storage::Error::new("cancel paused err"))
+    }));
+    assert_eq!(
+        manager
+            .CancelPausedSubtasks((), 42)
+            .unwrap_err()
+            .to_string(),
+        "cancel paused err"
+    );
+    assert_eq!(manager.CancelPausedSubtasks.call_count(), 1);
+}

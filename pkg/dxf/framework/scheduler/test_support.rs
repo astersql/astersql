@@ -22,6 +22,9 @@ pub(super) struct TestTaskManager {
     pub active_subtasks: Mutex<HashMap<i64, Vec<SubtaskBase>>>,
     /// 按任务和步骤预置的子任务统计及错误。
     pub state_counts: Mutex<HashMap<(i64, Step), HashMap<SubtaskState, i64>>>,
+    pub cancel_paused_error: Mutex<Option<SchedulerError>>,
+    pub reverted_error: Mutex<Option<SchedulerError>>,
+    pub transition_calls: Mutex<Vec<&'static str>>,
     pub task_errors: Mutex<HashMap<i64, Vec<SchedulerError>>>,
     pub slot_reads: AtomicUsize,
     pub used_slots: Mutex<HashMap<String, i32>>,
@@ -244,6 +247,10 @@ impl TaskManager for TestTaskManager {
     }
 
     fn reverted_task(&self, task_id: i64) -> Result<()> {
+        self.transition_calls.lock().unwrap().push("reverted");
+        if let Some(error) = self.reverted_error.lock().unwrap().take() {
+            return Err(error);
+        }
         self.change_state(task_id, TASK_STATE_REVERTED)
     }
 
@@ -367,6 +374,7 @@ impl TaskManager for TestTaskManager {
         task_id: i64,
         step: Step,
     ) -> Result<HashMap<SubtaskState, i64>> {
+        self.transition_calls.lock().unwrap().push("count");
         Ok(self
             .state_counts
             .lock()
@@ -384,6 +392,21 @@ impl TaskManager for TestTaskManager {
             .get(&task_id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn cancel_paused_subtasks(&self, task_id: i64) -> Result<()> {
+        self.transition_calls.lock().unwrap().push("cancel");
+        if let Some(error) = self.cancel_paused_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        if let Some(subtasks) = self.active_subtasks.lock().unwrap().get_mut(&task_id) {
+            for subtask in subtasks {
+                if subtask.state == SUBTASK_STATE_PAUSED {
+                    subtask.state = SUBTASK_STATE_CANCELED;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resume_subtasks(&self, task_id: i64) -> Result<()> {
@@ -460,6 +483,7 @@ pub(super) struct TestExtension {
     /// 对应回调的单次错误注入；回调读取后即清空。
     pub prepare_error: Mutex<Option<SchedulerError>>,
     pub plan_error: Mutex<Option<SchedulerError>>,
+    pub check_done: Option<Box<dyn Fn(&Task) + Send + Sync>>,
     pub done_error: Mutex<Option<SchedulerError>>,
     /// 控制错误分类，并记录各生命周期回调的调用次数。
     pub retryable: AtomicBool,
@@ -493,7 +517,10 @@ impl Extension for TestExtension {
         Ok(self.metas.lock().expect("metas lock poisoned").clone())
     }
 
-    fn on_done(&self, _handle: &dyn TaskHandle, _task: &mut Task) -> Result<()> {
+    fn on_done(&self, _handle: &dyn TaskHandle, task: &mut Task) -> Result<()> {
+        if let Some(check) = &self.check_done {
+            check(task);
+        }
         self.done_calls.fetch_add(1, Ordering::AcqRel);
         if let Some(error) = self
             .done_error

@@ -294,6 +294,8 @@ pub struct MockTaskManager {
     pub PausedTask: Handler<dyn FnMut(storage::Context, i64) -> MockResult<()> + Send>,
     /// 恢复子任务。
     pub ResumeSubtasks: Handler<dyn FnMut(storage::Context, i64) -> MockResult<()> + Send>,
+    /// 取消所有步骤中的暂停子任务。
+    pub CancelPausedSubtasks: Handler<dyn FnMut(storage::Context, i64) -> MockResult<()> + Send>,
     /// 确认任务已恢复。
     pub ResumedTask: Handler<dyn FnMut(storage::Context, i64) -> MockResult<()> + Send>,
     /// 启动任务回滚。
@@ -464,6 +466,7 @@ impl MockTaskManager {
     );
     mock_method!(PausedTask(context: storage::Context, task_id: i64) -> MockResult<()>);
     mock_method!(ResumeSubtasks(context: storage::Context, task_id: i64) -> MockResult<()>);
+    mock_method!(CancelPausedSubtasks(context: storage::Context, task_id: i64) -> MockResult<()>);
     mock_method!(ResumedTask(context: storage::Context, task_id: i64) -> MockResult<()>);
     mock_method!(
         RevertTask(

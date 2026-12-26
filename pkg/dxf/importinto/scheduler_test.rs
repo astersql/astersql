@@ -824,6 +824,9 @@ fn registered_import_scheduler_reuses_encode_runtime_services() {
         fn subtask_errors(&self, _: i64) -> framework::Result<Vec<framework::SchedulerError>> {
             unreachable!()
         }
+        fn cancel_paused_subtasks(&self, _: i64) -> framework::Result<()> {
+            unreachable!()
+        }
         fn resume_subtasks(&self, _: i64) -> framework::Result<()> {
             unreachable!()
         }

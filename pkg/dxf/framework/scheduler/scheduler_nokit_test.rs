@@ -310,12 +310,20 @@ fn test_scheduler_not_allocate_slots() {
     let manager = Arc::new(TestTaskManager::default());
     let scheduler = scheduler(
         task(1, TASK_STATE_PENDING),
-        manager,
+        manager.clone(),
         Arc::new(TestExtension::default()),
         false,
     );
     assert!(scheduler.schedule_once().unwrap());
     assert_eq!(scheduler.task().base.state, TASK_STATE_PENDING);
+
+    manager.insert_task(task(1, TASK_STATE_REVERTING));
+    assert!(!scheduler.schedule_once().unwrap());
+    assert_eq!(scheduler.task().base.state, TASK_STATE_REVERTED);
+    assert_eq!(
+        *manager.transition_calls.lock().unwrap(),
+        ["cancel", "count", "reverted"]
+    );
 }
 
 // 每轮决策前需刷新持久层中的任务，避免使用调度器持有的过期状态。
@@ -341,6 +349,75 @@ fn test_scheduler_refresh_task() {
 // 修改流程同时处理内建并发参数和扩展自定义参数，完成后恢复原状态并清空修改项。
 #[test]
 fn test_scheduler_maintain_task_fields() {
+    let manager = Arc::new(TestTaskManager::default());
+    let observed = manager.clone();
+    let extension = Arc::new(TestExtension {
+        check_done: Some(Box::new(move |_| {
+            observed.transition_calls.lock().unwrap().push("done");
+        })),
+        ..Default::default()
+    });
+    let mut expected = task(7, TASK_STATE_RESUMING);
+    expected.base.step = 1;
+    expected.meta = b"preserve".to_vec();
+    manager
+        .state_counts
+        .lock()
+        .unwrap()
+        .insert((7, 1), HashMap::from([(SUBTASK_STATE_RUNNING, 1)]));
+    let sch = scheduler(expected.clone(), manager.clone(), extension.clone(), true);
+    assert!(!sch.schedule_once().unwrap());
+    expected.base.state = TASK_STATE_RUNNING;
+    assert_eq!(sch.task(), expected);
+    assert_eq!(manager.task(7), expected);
+
+    expected.base.state = TASK_STATE_REVERTING;
+    manager.insert_task(expected.clone());
+    manager.state_counts.lock().unwrap().clear();
+    manager.transition_calls.lock().unwrap().clear();
+    for (failure, calls) in [
+        ("cancel paused err", vec!["cancel"]),
+        ("on done err", vec!["cancel", "count", "done"]),
+        ("reverted err", vec!["cancel", "count", "done", "reverted"]),
+    ] {
+        let target = match failure {
+            "cancel paused err" => &manager.cancel_paused_error,
+            "on done err" => &extension.done_error,
+            _ => &manager.reverted_error,
+        };
+        *target.lock().unwrap() = Some(SchedulerError::new(failure));
+        assert_eq!(sch.schedule_once().unwrap_err().to_string(), failure);
+        assert_eq!(sch.task(), expected);
+        assert_eq!(manager.task(7), expected);
+        assert_eq!(
+            std::mem::take(&mut *manager.transition_calls.lock().unwrap()),
+            calls
+        );
+    }
+
+    // A paused row observed after the drain still blocks completion.
+    manager
+        .state_counts
+        .lock()
+        .unwrap()
+        .insert((7, 1), HashMap::from([(SUBTASK_STATE_PAUSED, 1)]));
+    assert!(!sch.schedule_once().unwrap());
+    assert_eq!(sch.task(), expected);
+    assert_eq!(extension.tick_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        std::mem::take(&mut *manager.transition_calls.lock().unwrap()),
+        ["cancel", "count"]
+    );
+    manager.state_counts.lock().unwrap().clear();
+    assert!(!sch.schedule_once().unwrap());
+    expected.base.state = TASK_STATE_REVERTED;
+    assert_eq!(sch.task(), expected);
+    assert_eq!(manager.task(7), expected);
+    assert_eq!(
+        *manager.transition_calls.lock().unwrap(),
+        ["cancel", "count", "done", "reverted"]
+    );
+
     let manager = Arc::new(TestTaskManager::default());
     let extension = Arc::new(TestExtension::default());
     let mut modifying = task(1, TASK_STATE_MODIFYING);

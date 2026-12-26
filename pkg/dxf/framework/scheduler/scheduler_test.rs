@@ -461,3 +461,88 @@ fn test_manager_schedule_loop() {
     manager.stop();
     assert_eq!(manager.scheduler_count(), 0);
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestOnRevertingDrainsNextStepPausedSubtasks() {
+    let manager = Arc::new(TestTaskManager::default());
+    let mut current = task(42, TASK_STATE_RUNNING);
+    current.base.step = 1;
+    let mut next = SubtaskBase {
+        id: 73,
+        task_id: 42,
+        step: 2,
+        state: SUBTASK_STATE_PAUSED,
+        exec_id: ":4000".into(),
+        concurrency: 1,
+        ordinal: 1,
+    };
+    let mut first = SubtaskBase {
+        id: 72,
+        step: 1,
+        exec_id: ":4001".into(),
+        ..next.clone()
+    };
+    let pending = SubtaskBase {
+        id: 70,
+        state: SUBTASK_STATE_PENDING,
+        ..first.clone()
+    };
+    let running = SubtaskBase {
+        id: 71,
+        state: SUBTASK_STATE_RUNNING,
+        ..first.clone()
+    };
+    manager.active_subtasks.lock().unwrap().insert(
+        42,
+        vec![
+            pending.clone(),
+            running.clone(),
+            first.clone(),
+            next.clone(),
+        ],
+    );
+    manager.state_counts.lock().unwrap().insert(
+        (42, 1),
+        HashMap::from([(SUBTASK_STATE_PENDING, 1), (SUBTASK_STATE_RUNNING, 1)]),
+    );
+    first.state = SUBTASK_STATE_CANCELED;
+    next.state = SUBTASK_STATE_CANCELED;
+    let observed = manager.clone();
+    let canceled = vec![first.clone(), next.clone()];
+    let extension = Arc::new(TestExtension {
+        check_done: Some(Box::new(move |task| {
+            assert_eq!(task.base.step, 1);
+            assert_eq!(observed.task(task.base.id).base.state, TASK_STATE_REVERTING);
+            assert_eq!(
+                observed.active_subtasks.lock().unwrap()[&task.base.id],
+                canceled
+            );
+        })),
+        ..Default::default()
+    });
+    let sch = scheduler(current, manager.clone(), extension.clone(), false);
+    manager
+        .revert_task(42, TASK_STATE_RUNNING, SchedulerError::new("revert err"))
+        .unwrap();
+    assert!(!sch.schedule_once().unwrap());
+    assert_eq!(extension.done_calls.load(Ordering::Acquire), 0);
+    assert_eq!(
+        manager.active_subtasks.lock().unwrap()[&42],
+        [pending, running, first.clone(), next.clone()]
+    );
+
+    // The workers finish the two live subtasks before the next tick.
+    manager
+        .active_subtasks
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .retain(|row| row.state == SUBTASK_STATE_CANCELED);
+    manager.state_counts.lock().unwrap().clear();
+    assert!(!sch.schedule_once().unwrap());
+    assert_eq!(extension.done_calls.load(Ordering::Acquire), 1);
+    assert_eq!(manager.task(42).base.state, TASK_STATE_REVERTED);
+    assert_eq!(manager.active_subtasks.lock().unwrap()[&42], [first, next]);
+}

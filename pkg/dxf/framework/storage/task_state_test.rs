@@ -24,6 +24,8 @@ use crate::*;
 /// 串联 Cancel/Fail/Revert/Reverted/Succeed，校验目标 state 与 SQL 参数。
 fn TestTaskState() {
     let manager = TaskManager::new();
+    manager.push_result(vec![chunk::Row::new(vec![proto::TaskStateRunning.into()])]);
+    manager.set_affected_rows(1);
     manager.CancelTask((), 9).unwrap();
     manager
         .FailTask((), 9, proto::TaskStateRunning, Error::new("boom"))
@@ -46,6 +48,8 @@ fn TestTaskState() {
         )
         .unwrap();
     let calls = manager.calls();
+    assert!(calls[0].sql.ends_with("where id = %? for update"));
+    let calls = &calls[1..];
     assert_eq!(calls.len(), 5);
     assert_eq!(
         calls[0].args[0],
@@ -227,5 +231,210 @@ fn cancellation_error_recognizes_only_user_marker() {
         ("wrapped: cancelled by user: details", true),
     ] {
         assert_eq!(IsCancelledErr(Some(&Error::new(message))), expected);
+    }
+}
+
+fn cancel_by_id_or_key(manager: &TaskManager, by_id: bool) -> Result<(), Error> {
+    if by_id {
+        manager.CancelTask((), 9)
+    } else {
+        manager.WithNewTxn((), |se| {
+            manager.CancelTaskByKeySession((), se, "example".into())
+        })
+    }
+}
+
+#[test]
+fn TestCancelTaskNonTerminalStatesAndSubtasks() {
+    for (by_id, field, key) in [
+        (true, "id", Value::Int(9)),
+        (false, "task_key", Value::from("example")),
+    ] {
+        for state in [
+            proto::TaskStatePending,
+            proto::TaskStateRunning,
+            proto::TaskStateAwaitingResolution,
+            proto::TaskStatePaused,
+        ] {
+            let manager = TaskManager::new();
+            manager.push_result(vec![chunk::Row::new(vec![state.into()])]);
+            manager.set_affected_rows(1);
+            cancel_by_id_or_key(&manager, by_id).unwrap();
+            let calls = manager.calls();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[0].sql,
+                format!("select state from mysql.tidb_global_task where {field} = %? for update")
+            );
+            assert_eq!(calls[0].args, vec![key.clone()]);
+            assert_eq!(
+                calls[1].sql,
+                format!(
+                    "update mysql.tidb_global_task set state = %?, state_update_time = CURRENT_TIMESTAMP() where {field} = %? and state = %?"
+                )
+            );
+            assert_eq!(
+                calls[1].args,
+                vec![proto::TaskStateCancelling.into(), key.clone(), state.into()]
+            );
+        }
+
+        for state in [
+            proto::TaskStateCancelling,
+            proto::TaskStateReverting,
+            proto::TaskStateSucceed,
+            proto::TaskStateReverted,
+            proto::TaskStateFailed,
+        ] {
+            let manager = TaskManager::new();
+            manager.push_result(vec![chunk::Row::new(vec![state.into()])]);
+            cancel_by_id_or_key(&manager, by_id).unwrap();
+            assert_eq!(manager.calls().len(), 1);
+        }
+        let manager = TaskManager::new();
+        cancel_by_id_or_key(&manager, by_id).unwrap();
+        assert_eq!(manager.calls().len(), 1);
+        manager.push_result(vec![chunk::Row::new(vec![proto::TaskStatePaused.into()])]);
+        manager.set_affected_rows(0);
+        assert_eq!(
+            cancel_by_id_or_key(&manager, by_id).unwrap_err(),
+            ErrTaskChanged
+        );
+    }
+
+    let manager = TaskManager::new();
+    manager.set_affected_rows(1);
+    manager.StartSubtask((), 11, ":4000".into()).unwrap();
+    assert_eq!(manager.calls().len(), 1);
+    let start = &manager.calls()[0];
+    assert!(
+        start
+            .sql
+            .ends_with("where id = %? and exec_id = %? and state = %?")
+    );
+    assert_eq!(
+        start.args,
+        vec![
+            Value::from("running"),
+            11.into(),
+            ":4000".into(),
+            "pending".into()
+        ]
+    );
+
+    manager.set_affected_rows(0);
+    manager.push_result(vec![]);
+    manager.push_result(vec![chunk::Row::new(vec![
+        proto::SubtaskStateRunning.into(),
+    ])]);
+    manager.StartSubtask((), 11, ":4000".into()).unwrap();
+    let lookup = &manager.calls()[2];
+    assert_eq!(
+        lookup.sql,
+        "select state from mysql.tidb_background_subtask where id = %? and exec_id = %?"
+    );
+    assert_eq!(lookup.args, vec![Value::Int(11), ":4000".into()]);
+    manager.CancelSubtask((), ":4000".into(), 9).unwrap();
+    for state in [
+        proto::SubtaskStateCanceled,
+        proto::SubtaskStatePaused,
+        proto::SubtaskStateSucceed,
+    ] {
+        manager.push_result(vec![]);
+        manager.push_result(vec![chunk::Row::new(vec![state.into()])]);
+        assert_eq!(
+            manager.StartSubtask((), 12, ":4000".into()).unwrap_err(),
+            ErrSubtaskNotFound
+        );
+    }
+    assert_eq!(
+        manager.StartSubtask((), 11, ":4001".into()).unwrap_err(),
+        ErrSubtaskNotFound
+    );
+}
+
+#[test]
+fn TestCancelTaskRejectsIntermediateStates() {
+    for state in [
+        proto::TaskStatePausing,
+        proto::TaskStateResuming,
+        proto::TaskStateModifying,
+    ] {
+        for by_id in [true, false] {
+            let manager = TaskManager::new();
+            manager.push_result(vec![chunk::Row::new(vec![state.into()])]);
+            let err = cancel_by_id_or_key(&manager, by_id).unwrap_err();
+            assert_eq!(err, ErrTaskStateNotAllow);
+            assert!(
+                err.to_string()
+                    .contains(&format!("cannot cancel task in {state} state"))
+            );
+            assert_eq!(manager.calls().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn TestCancelPausedSubtasks() {
+    let manager = TaskManager::new();
+    manager.CancelPausedSubtasks((), 9).unwrap();
+    let calls = manager.calls();
+    assert_eq!(calls.len(), 1);
+    // Only the task key and paused state constrain the update, across steps and executors.
+    assert_eq!(
+        calls[0].sql,
+        "update mysql.tidb_background_subtask set state = %?, state_update_time = unix_timestamp(), end_time = CURRENT_TIMESTAMP() where task_key = %? and state = %?"
+    );
+    assert_eq!(
+        calls[0].args,
+        vec![Value::from("canceled"), "9".into(), "paused".into()]
+    );
+}
+
+#[test]
+fn cancel_task_locks_and_updates_in_one_transaction() {
+    struct Backend {
+        calls: Mutex<Vec<String>>,
+        affected: u64,
+    }
+    impl SQLBackend for Backend {
+        fn execute(&self, sql: &str, _: Vec<Value>) -> Result<SQLResult, Error> {
+            self.calls.lock().unwrap().push(sql.to_owned());
+            let rows = if sql.starts_with("select state") {
+                vec![chunk::Row::new(vec![proto::TaskStatePaused.into()])]
+            } else {
+                vec![]
+            };
+            Ok(SQLResult {
+                rows,
+                affected_rows: self.affected,
+            })
+        }
+    }
+    for by_id in [true, false] {
+        for affected in [0, 1] {
+            let backend = Arc::new(Backend {
+                calls: Mutex::new(Vec::new()),
+                affected,
+            });
+            let manager = NewTaskManager(util::SessionPool::with_factory({
+                let backend = backend.clone();
+                move || Ok(sessionctx::Context::with_backend(backend.clone()))
+            }));
+            let result = cancel_by_id_or_key(&manager, by_id);
+            let finish = if affected == 0 {
+                assert_eq!(result.unwrap_err(), ErrTaskChanged);
+                "rollback"
+            } else {
+                result.unwrap();
+                "commit"
+            };
+            let calls = backend.calls.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[0], "begin");
+            assert!(calls[1].ends_with("for update"));
+            assert!(calls[2].starts_with("update mysql.tidb_global_task"));
+            assert_eq!(calls[3], finish);
+        }
     }
 }

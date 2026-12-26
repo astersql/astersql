@@ -152,12 +152,17 @@ impl BaseScheduler {
     /// 处理 Reverting：活跃子任务结束后回调 OnDone 并标记 Reverted。
     fn on_reverting(&self) -> Result<bool> {
         let mut task = self.task();
+        // 分批发布时，后续步骤也可能已有暂停子任务。
+        self.param
+            .task_manager
+            .cancel_paused_subtasks(task.base.id)?;
         let counts = self
             .param
             .task_manager
             .subtask_count_by_states(task.base.id, task.base.step)?;
         let active = state_count(&counts, SUBTASK_STATE_PENDING)
-            + state_count(&counts, SUBTASK_STATE_RUNNING);
+            + state_count(&counts, SUBTASK_STATE_RUNNING)
+            + state_count(&counts, SUBTASK_STATE_PAUSED);
         if active == 0 {
             self.extension
                 .on_done_with_context(&self.context, self, &mut task)?;

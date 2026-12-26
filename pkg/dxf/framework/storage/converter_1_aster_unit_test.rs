@@ -175,13 +175,39 @@ fn history_validation_nodes_and_state_sql_match_go() {
     assert_eq!(GetDXFCPUCount(), 12);
 
     let manager = TaskManager::new();
+    manager.push_result(vec![chunk::Row::new(vec![proto::TaskStatePaused.into()])]);
+    manager.set_affected_rows(1);
     manager.CancelTask((), 9).unwrap();
     manager.PauseSubtasks((), "node-1".into(), 9).unwrap();
     let calls = manager.calls();
-    assert_eq!(calls.len(), 2);
-    assert!(calls[0].sql.contains("state in (%?, %?, %?)"));
-    assert_eq!(calls[0].args[1], Value::Int(9));
-    assert!(calls[1].sql.contains("state in (\"running\", \"pending\")"));
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].sql.ends_with("where id = %? for update"));
+    assert_eq!(calls[0].args, vec![Value::Int(9)]);
+    assert!(calls[1].sql.ends_with("where id = %? and state = %?"));
+    assert_eq!(
+        calls[1].args,
+        vec![Value::from("cancelling"), 9.into(), "paused".into()]
+    );
+    assert!(
+        calls[2]
+            .sql
+            .contains("state_update_time = unix_timestamp()")
+    );
+    assert!(
+        calls[2]
+            .sql
+            .ends_with("where task_key = %? and state in (%?, %?) and exec_id = %?")
+    );
+    assert_eq!(
+        calls[2].args,
+        vec![
+            Value::from("paused"),
+            "9".into(),
+            "running".into(),
+            "pending".into(),
+            "node-1".into()
+        ]
+    );
 }
 
 #[test]

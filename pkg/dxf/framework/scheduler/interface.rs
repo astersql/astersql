@@ -422,6 +422,7 @@ pub trait TaskManager: Send + Sync {
         step: Step,
     ) -> Result<HashMap<SubtaskState, i64>>;
     fn subtask_errors(&self, task_id: i64) -> Result<Vec<SchedulerError>>;
+    fn cancel_paused_subtasks(&self, task_id: i64) -> Result<()>;
     fn resume_subtasks(&self, task_id: i64) -> Result<()>;
     fn update_subtask_exec_ids(&self, subtasks: &[SubtaskBase]) -> Result<()>;
     fn previous_subtask_metas(&self, task_id: i64, step: Step) -> Result<Vec<Vec<u8>>>;

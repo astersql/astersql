@@ -30,45 +30,67 @@ pub fn IsCancelledErr(error: Option<&dyn std::fmt::Display>) -> bool {
 }
 
 impl TaskManager {
-    /// 将 pending/running/awaiting_resolution 任务标记为 cancelling（取消中）。
-    // CancelTask cancels task.
+    /// 按 ID 在新事务中锁定任务并发起取消。
     pub fn CancelTask(&self, ctx: Context, taskID: i64) -> Result<(), Error> {
         injectfailpoint::DXFRandomErrorWithOnePercent()?;
-        self.ExecuteSQLWithNewSession(
-            ctx,
-            "update mysql.tidb_global_task set state = %?, state_update_time = CURRENT_TIMESTAMP() where id = %? and state in (%?, %?, %?)",
-            vec![
-                proto::TaskStateCancelling.into(),
-                taskID.into(),
-                proto::TaskStatePending.into(),
-                proto::TaskStateRunning.into(),
-                proto::TaskStateAwaitingResolution.into(),
-            ],
-        )?;
-        Ok(())
+        self.WithNewTxn(ctx, |se| {
+            Self::cancelTaskByField(ctx, se, true, taskID.into())
+        })
     }
 
-    /// 在调用方提供的 session 上按 task_key 发起取消，避免另开会话。
-    // CancelTaskByKeySession cancels task by key using input session.
+    /// 按 task_key 复用调用方的会话和事务。
     pub fn CancelTaskByKeySession(
         &self,
         ctx: Context,
         se: sessionctx::Context,
         taskKey: String,
     ) -> Result<(), Error> {
-        sqlexec::ExecSQL(
+        Self::cancelTaskByField(ctx, se, false, taskKey.into())
+    }
+
+    fn cancelTaskByField(
+        ctx: Context,
+        se: sessionctx::Context,
+        byID: bool,
+        keyOrID: Value,
+    ) -> Result<(), Error> {
+        let field = if byID { "id" } else { "task_key" };
+        let rows = sqlexec::ExecSQL(
             ctx,
             se.GetSQLExecutor(),
-            "update mysql.tidb_global_task set state = %?, state_update_time = CURRENT_TIMESTAMP() where task_key = %? and state in (%?, %?, %?)",
-            vec![
-                proto::TaskStateCancelling.into(),
-                taskKey.into(),
-                proto::TaskStatePending.into(),
-                proto::TaskStateRunning.into(),
-                proto::TaskStateAwaitingResolution.into(),
-            ],
+            format!("select state from mysql.tidb_global_task where {field} = %? for update"),
+            vec![keyOrID.clone()],
         )?;
-        Ok(())
+        let Some(row) = rows.first() else {
+            return Ok(());
+        };
+        let state = row.GetString(0);
+        match state.as_str() {
+            proto::TaskStatePending
+            | proto::TaskStateRunning
+            | proto::TaskStateAwaitingResolution
+            | proto::TaskStatePaused => {
+                sqlexec::ExecSQL(
+                    ctx,
+                    se.GetSQLExecutor(),
+                    format!(
+                        "update mysql.tidb_global_task set state = %?, state_update_time = CURRENT_TIMESTAMP() where {field} = %? and state = %?"
+                    ),
+                    vec![proto::TaskStateCancelling.into(), keyOrID, state.into()],
+                )?;
+                if se.GetSessionVars().StmtCtx().AffectedRows() == 0 {
+                    return Err(ErrTaskChanged.into());
+                }
+                Ok(())
+            }
+            proto::TaskStatePausing | proto::TaskStateResuming | proto::TaskStateModifying => {
+                Err(errors::Annotatef(
+                    ErrTaskStateNotAllow,
+                    format!("cannot cancel task in {state} state"),
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// 在期望当前状态下将任务置为 failed，并写入序列化 error、结束时间。
