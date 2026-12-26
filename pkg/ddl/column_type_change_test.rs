@@ -282,7 +282,7 @@ fn test_column_type_change_ignore_display_length() {
     // Go 回归是 tinyint(3) -> tinyint(1)：显示宽度缩小也不能进入 WriteReorg。
     let old = integer("a", 3, false);
     let narrower = integer("a", 1, false);
-    assert!(!no_reorg_data_strict(&old, &narrower, &[], &[]));
+    assert!(no_reorg_data_strict(&old, &narrower, &[], &[]));
     assert!(!need_row_reorganization(&old, &narrower));
 
     let mut table = table_with(old.clone());

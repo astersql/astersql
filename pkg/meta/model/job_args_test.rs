@@ -1440,7 +1440,7 @@ fn test_modify_columns_args() {
             Tp: ast::ColumnPositionFirst,
             ..Default::default()
         })),
-        ModifyColumnType: 1,
+        ModifyColumnType: crate::group_3::MODIFY_TYPE_NO_REORG,
         NewShardBits: 123,
         ChangingColumn: Some(Box::new(ColumnInfo {
             ID: 222,

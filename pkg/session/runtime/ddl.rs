@@ -3696,21 +3696,6 @@ impl ConcreteSession {
                                 statement.Table.Name.L
                             ))
                         })?;
-                    if definition.Tp.GetType() == astersql_parser_mysql::r#type::TypeBlob
-                        && definition.Tp.GetCharset().eq_ignore_ascii_case("binary")
-                        && info
-                            .Columns
-                            .iter()
-                            .find(|column| column.Name.L == definition.Name.Name.L)
-                            .is_some_and(|column| {
-                                !column.GetCharset().eq_ignore_ascii_case("binary")
-                            })
-                    {
-                        return Err(SessionError::new(format!(
-                            "Unsupported column type change from character string to BLOB for '{}'",
-                            definition.Name.Name.O
-                        )));
-                    }
                     use astersql_parser_mysql::r#type as mysql;
                     let primary = info
                         .GetPkColInfo()
@@ -3931,7 +3916,7 @@ impl ConcreteSession {
                                     && s.Position.Tp == ast::ColumnPositionType::None
                             })
                         {
-                            if !astersql_ddl::persistent_modify_column::no_reorg_data_strict(
+                            if !astersql_ddl::persistent_modify_column::is_meta_only_change(
                                 &info,
                                 &info.Columns[offset],
                                 &column,
@@ -3970,6 +3955,12 @@ impl ConcreteSession {
                         handled_additive_spec = true;
                         continue;
                     }
+                    astersql_ddl::persistent_modify_column::analyze_modify_column(
+                        &info,
+                        &info.Columns[offset],
+                        &column,
+                    )
+                    .map_err(SessionError::new)?;
                     self.domain
                         .ddl_modify_column(
                             database,
@@ -4049,6 +4040,12 @@ impl ConcreteSession {
                         handled_additive_spec = true;
                         continue;
                     }
+                    astersql_ddl::persistent_modify_column::analyze_modify_column(
+                        &info,
+                        &info.Columns[offset],
+                        &column,
+                    )
+                    .map_err(SessionError::new)?;
                     let existing_rows = self.scan_registered_table(&info)?;
                     self.domain
                         .ddl_change_column(

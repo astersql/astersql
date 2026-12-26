@@ -1285,6 +1285,13 @@ pub fn init_for_reorg_indexes(
     if indexes.is_empty() {
         return Ok(());
     }
+    if job
+        .reorg_meta
+        .as_ref()
+        .is_some_and(|meta| meta.IsDistReorg && !meta.IsFastReorg)
+    {
+        return Err(astersql_util_dbterror::ErrUnsupportedDistTask.to_string());
+    }
     let uri = environment.load_cloud_storage_uri(job.id)?;
     let meta = job
         .reorg_meta

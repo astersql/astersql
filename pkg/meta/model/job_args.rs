@@ -2052,7 +2052,7 @@ pub struct ModifyColumnArgs {
     #[serde(rename = "position", skip_serializing_if = "is_default")]
     pub Position: Option<Box<ast::ColumnPosition>>,
     #[serde(rename = "modify_column_type", skip_serializing_if = "is_default")]
-    pub ModifyColumnType: u8,
+    pub ModifyColumnType: group_3::ModifyColumnType,
     #[serde(rename = "new_shard_bits", skip_serializing_if = "is_default")]
     pub NewShardBits: u64,
     #[serde(rename = "changing_column", skip_serializing_if = "is_default")]

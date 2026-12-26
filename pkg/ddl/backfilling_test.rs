@@ -519,7 +519,7 @@ fn preserves_started_type_and_go_fallbacks() {
             reorg_meta: Some(DDLReorgMeta {
                 ReorgTp: old,
                 IsFastReorg: fast,
-                IsDistReorg: true,
+                IsDistReorg: fast,
                 ..Default::default()
             }),
             ..Default::default()
@@ -543,7 +543,7 @@ fn preserves_started_type_and_go_fallbacks() {
         );
         let meta = job.reorg_meta.as_ref().unwrap();
         assert_eq!(meta.ReorgTp, expected);
-        assert_eq!(meta.UseCloudStorage, cloud);
+        assert_eq!(meta.UseCloudStorage, cloud && fast);
         assert_eq!((env.loads, env.probes), (1, probes));
         for index in indexes {
             assert_eq!(
@@ -588,7 +588,7 @@ fn partial_index_errors_follow_selection_and_loading() {
         let mut job = Job {
             reorg_meta: Some(DDLReorgMeta {
                 IsFastReorg: fast,
-                IsDistReorg: true,
+                IsDistReorg: fast,
                 ..Default::default()
             }),
             ..Default::default()
@@ -616,7 +616,7 @@ fn partial_index_errors_follow_selection_and_loading() {
                 .to_string()
         );
         assert_eq!(job.reorg_meta.as_ref().unwrap().ReorgTp, expected);
-        assert!(job.reorg_meta.as_ref().unwrap().UseCloudStorage);
+        assert_eq!(job.reorg_meta.as_ref().unwrap().UseCloudStorage, fast);
         assert_eq!((env.loads, env.probes), (1, 0));
         assert!(
             indexes
@@ -769,4 +769,34 @@ fn reject_local_sort() {
     let global_meta = global_job.reorg_meta.as_ref().unwrap();
     assert!(global_meta.UseCloudStorage);
     assert_eq!(global_meta.ReorgTp, ReorgType::ReorgTypeIngest);
+}
+
+#[test]
+fn modify_column_defers_dist_task_error_until_index_initialization() {
+    use astersql_meta_model::group_3::{ACTION_MODIFY_COLUMN, DDLReorgMeta, Job};
+    let mut env = CommitD0Environment {
+        uri: "s3://bucket".into(),
+        initialized: true,
+        disk_error: None,
+        loads: 0,
+        probes: 0,
+    };
+    let mut job = Job {
+        tp: ACTION_MODIFY_COLUMN,
+        need_reorg: true,
+        reorg_meta: Some(DDLReorgMeta {
+            IsDistReorg: true,
+            IsFastReorg: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(job.may_need_reorg());
+    crate::index::init_for_reorg_indexes(&mut env, &mut job, &mut []).unwrap();
+    let mut indexes = [astersql_meta_model::IndexInfo::default()];
+    assert_eq!(
+        crate::index::init_for_reorg_indexes(&mut env, &mut job, &mut indexes).unwrap_err(),
+        astersql_util_dbterror::ErrUnsupportedDistTask.to_string()
+    );
+    assert_eq!((env.loads, env.probes), (0, 0));
 }

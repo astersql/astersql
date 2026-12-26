@@ -141,7 +141,12 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "TestIndexChangeWithModifyColumn",
-        required: &["sync.WaitGroup", "modify column c", "when index is defined"],
+        required: &[
+            "sync.WaitGroup",
+            "modify column c",
+            "require.NoError(t, checkErr)",
+            "force index (idx) where c = 'AA'",
+        ],
     },
     Scenario {
         name: "TestModifyColumnWithMultipleIndex",

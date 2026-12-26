@@ -452,12 +452,13 @@ fn test_alter_table_modify_column() {
             .is_empty()
     );
     tk.MustExec("alter table mc modify column c1 bigint", Vec::new());
-    assert!(
-        !tk.ExecToErr("alter table mc modify column c2 blob")
-            .message()
-            .is_empty()
-    );
+    tk.MustExec("insert into mc values (1, 'é', b'1')", Vec::new());
+    tk.MustExec("alter table mc modify column c2 blob", Vec::new());
+    tk.MustQuery("select hex(c2) from mc", Vec::new())
+        .Check(Rows(&["C3A9"]));
     tk.MustExec("alter table mc modify column c2 varchar(8)", Vec::new());
+    tk.MustQuery("select c2 from mc", Vec::new())
+        .Check(Rows(&["é"]));
     tk.MustExec("alter table mc modify column c2 varchar(11)", Vec::new());
     tk.MustExec("alter table mc modify column c2 text(13)", Vec::new());
     tk.MustExec("alter table mc modify column c2 text", Vec::new());
@@ -1398,4 +1399,85 @@ fn test_def_shard_tables() {
         "{temp_sql}"
     );
     assert!(temp_sql.contains("ON COMMIT DELETE ROWS"), "{temp_sql}");
+}
+
+#[test]
+fn modify_column_charset_conversion_and_index_lookup() {
+    let mut tk = ddl_testkit();
+    tk.MustExec("set sql_mode='STRICT_ALL_TABLES'", Vec::new());
+    for (from, to, value) in [
+        ("binary(2)", "varchar(10) character set utf8mb4", "x'FFFE'"),
+        (
+            "char(4) character set utf8mb4",
+            "varchar(10) character set utf8",
+            "'😀'",
+        ),
+        (
+            "char(4) character set utf8mb4",
+            "varchar(10) character set ascii",
+            "'é'",
+        ),
+        ("char(4) character set utf8mb4", "varbinary(4)", "'éééé'"),
+    ] {
+        tk.MustExec("drop table if exists mc_charset", Vec::new());
+        tk.MustExec(&format!("create table mc_charset(c {from})"), Vec::new());
+        tk.MustExec(
+            &format!("insert into mc_charset values ({value})"),
+            Vec::new(),
+        );
+        let before = tk
+            .MustQuery("select hex(c) from mc_charset", Vec::new())
+            .Rows();
+        assert!(
+            !tk.ExecToErr(&format!("alter table mc_charset modify c {to}"))
+                .message()
+                .is_empty()
+        );
+        assert_eq!(
+            before,
+            tk.MustQuery("select hex(c) from mc_charset", Vec::new())
+                .Rows()
+        );
+    }
+    tk.MustExec("drop table mc_charset", Vec::new());
+    tk.MustExec(
+        "create table mc_charset(c varchar(255) collate utf8mb4_bin)",
+        Vec::new(),
+    );
+    tk.MustExec(
+        "insert into mc_charset values (repeat('Å',128))",
+        Vec::new(),
+    );
+    let alter = "alter table mc_charset modify c tinytext collate utf8mb4_bin";
+    assert!(tk.ExecToErr(alter).message().contains("Data truncated"));
+    tk.MustQuery(
+        "select char_length(c),length(c) from mc_charset",
+        Vec::new(),
+    )
+    .Check(Rows(&["128 256"]));
+    tk.MustExec("delete from mc_charset", Vec::new());
+    tk.MustExec(
+        "insert into mc_charset values (concat(repeat('Å',127),'x'))",
+        Vec::new(),
+    );
+    tk.MustExec(alter, Vec::new());
+    tk.MustQuery("select length(c) from mc_charset", Vec::new())
+        .Check(Rows(&["255"]));
+    tk.MustExec("drop table mc_charset", Vec::new());
+    tk.MustExec(
+        "create table mc_charset(c varchar(10) collate utf8_bin, index idx(c))",
+        Vec::new(),
+    );
+    tk.MustExec("insert into mc_charset values ('aa'),('B')", Vec::new());
+    tk.MustExec(
+        "alter table mc_charset modify c varchar(10) collate utf8_general_ci",
+        Vec::new(),
+    );
+    tk.MustQuery(
+        "select c from mc_charset force index (idx) where c='AA'",
+        Vec::new(),
+    )
+    .Check(Rows(&["aa"]));
+    tk.MustExec("admin check table mc_charset", Vec::new());
+    tk.MustExec("drop table mc_charset", Vec::new());
 }

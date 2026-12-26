@@ -253,13 +253,17 @@ pub fn action_type_string(action: ActionType) -> &'static str {
 }
 
 // ModifyColumnType 保留旧版可能把数值 6 当 mysql.TypeNull 的兼容约束。
-pub const MODIFY_TYPE_NONE: u8 = 0;
-pub const MODIFY_TYPE_NO_REORG: u8 = 1;
-pub const MODIFY_TYPE_NO_REORG_WITH_CHECK: u8 = 2;
-pub const MODIFY_TYPE_INDEX_REORG: u8 = 3;
-pub const MODIFY_TYPE_REORG: u8 = 4;
-pub const MODIFY_TYPE_PRECHECK: u8 = 5;
-pub fn modify_type_to_string(tp: u8) -> &'static str {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModifyColumnType(pub u8);
+
+pub const MODIFY_TYPE_NONE: ModifyColumnType = ModifyColumnType(0);
+pub const MODIFY_TYPE_NO_REORG: ModifyColumnType = ModifyColumnType(1);
+pub const MODIFY_TYPE_NO_REORG_WITH_CHECK: ModifyColumnType = ModifyColumnType(2);
+pub const MODIFY_TYPE_INDEX_REORG: ModifyColumnType = ModifyColumnType(3);
+pub const MODIFY_TYPE_REORG: ModifyColumnType = ModifyColumnType(4);
+pub const MODIFY_TYPE_PRECHECK: ModifyColumnType = ModifyColumnType(5);
+pub fn modify_type_to_string(tp: ModifyColumnType) -> &'static str {
     match tp {
         MODIFY_TYPE_NONE => "none",
         MODIFY_TYPE_NO_REORG => "modify meta only",

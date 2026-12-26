@@ -30,7 +30,7 @@ struct Args {
     old_column_id: i64,
     old_column_name: astersql_meta_model::ast::CIStr,
     position: Option<serde_json::Value>,
-    modify_column_type: u8,
+    modify_column_type: ModifyColumnType,
     new_shard_bits: u64,
     changing_column: Option<Box<ColumnInfo>>,
     changing_indexes: Vec<astersql_meta_model::IndexInfo>,
@@ -88,146 +88,51 @@ pub(crate) fn finished_range_ids(job: &Job) -> Result<(Vec<i64>, Vec<i64>), Stri
     Ok((args.index_ids, args.partition_ids))
 }
 
-fn charset_change_requires_reorg(old: &ColumnInfo, new: &ColumnInfo) -> bool {
-    !crate::executor::can_modify_charset_and_collate_without_reorg(
-        old.GetCharset(),
-        old.GetCollate(),
-        new.GetCharset(),
-        new.GetCollate(),
-    )
-}
+#[cfg(test)]
+#[path = "modify_column_change_test.rs"]
+mod change_test;
 
-/// Check character conversions before queuing a MODIFY or CHANGE COLUMN job.
-pub fn check_charset_change(
+#[path = "modify_column_change.rs"]
+pub(crate) mod change;
+use astersql_meta_model::group_3::{
+    MODIFY_TYPE_INDEX_REORG, MODIFY_TYPE_NO_REORG, MODIFY_TYPE_NO_REORG_WITH_CHECK,
+    MODIFY_TYPE_NONE, MODIFY_TYPE_PRECHECK, MODIFY_TYPE_REORG, ModifyColumnType,
+};
+pub use change::{
+    analyze_modify_column, convert_between_char_and_varchar, is_meta_only_change,
+    resolve_modify_column_type,
+};
+
+/// RENAME COLUMN is already resolved. MODIFY/CHANGE must reserve reorg
+/// even when the current table would allow a metadata-only change.
+pub fn prepare_modify_job(
+    job: &mut Job,
     table: &TableInfo,
     old: &ColumnInfo,
     new: &ColumnInfo,
+    stored: ModifyColumnType,
 ) -> Result<(), String> {
-    if !matches!(old.GetType(), 15 | 254) || !matches!(new.GetType(), 15 | 254) {
-        return Ok(());
-    }
-    let indexed = table
-        .Indices
-        .iter()
-        .any(|i| i.Columns.iter().any(|c| c.Name.L == old.Name.L));
-    crate::executor::check_modify_charset_and_collation(
-        old.GetCharset(),
-        old.GetCollate(),
-        new.GetCharset(),
-        new.GetCollate(),
-        indexed,
-        astersql_types::field::CheckModifyTypeCompatible(&old.FieldType, &new.FieldType).0,
-    )
+    analyze_modify_column(table, old, new)?;
+    job.need_reorg = stored != MODIFY_TYPE_NO_REORG;
+    Ok(())
 }
 
-/// Go noReorgDataStrict over canonical persisted column types.
-pub fn no_reorg_data_strict(table: &TableInfo, old: &ColumnInfo, new: &ColumnInfo) -> bool {
-    if charset_change_requires_reorg(old, new) {
-        return false;
+pub(crate) fn preserve_origin_default(new: &mut ColumnInfo, old: &ColumnInfo) {
+    new.OriginDefaultValue = old.OriginDefaultValue.clone();
+    new.OriginDefaultValueBit = old.OriginDefaultValueBit.clone();
+    new.Version = old.Version;
+    if new.GetOriginDefaultValue().is_none() || old.FieldType.Equals(&new.FieldType) {
+        return;
     }
-    let unsigned = |c: &ColumnInfo| c.GetFlag() & astersql_parser_mysql::r#type::UnsignedFlag != 0;
-    let truncation = (new.GetFlen() > 0
-        && (new.GetFlen() < old.GetFlen() || new.GetDecimal() < old.GetDecimal()))
-        || unsigned(old) != unsigned(new);
-    let string = |tp| matches!(tp, 15 | 253 | 254 | 249 | 250 | 251 | 252);
-    let integer = |tp| matches!(tp, 1 | 2 | 3 | 8 | 9);
-    if old.GetType() == new.GetType() {
-        match old.GetType() {
-            246 => {
-                return old.GetFlen() == new.GetFlen()
-                    && old.GetDecimal() == new.GetDecimal()
-                    && unsigned(old) == unsigned(new);
-            }
-            247 | 248 => {
-                return new.GetElems().len() >= old.GetElems().len()
-                    && old
-                        .GetElems()
-                        .iter()
-                        .zip(new.GetElems())
-                        .all(|(a, b)| a == b);
-            }
-            1 | 2 | 3 | 8 | 9 => return unsigned(old) == unsigned(new),
-            254 if old.GetCharset() == "binary" => return new.GetFlen() == old.GetFlen(),
-            astersql_parser_mysql::r#type::TypeTiDBVectorFloat32 => {
-                return new.GetFlen() == -1 || old.GetFlen() == new.GetFlen();
-            }
-            _ => {}
-        }
-        return !truncation;
-    }
-    if matches!(old.GetType(), 15 | 253) && new.GetType() == 254 {
-        return false;
-    }
-    if old.GetType() == 254
-        && matches!(new.GetType(), 15 | 253)
-        && table
-            .Indices
-            .iter()
-            .any(|i| i.Columns.iter().any(|c| c.Name.L == old.Name.L))
-    {
-        return false;
-    }
-    if string(old.GetType()) && string(new.GetType()) {
-        return !truncation;
-    }
-    if integer(old.GetType()) && integer(new.GetType()) {
-        let (old_len, _) =
-            astersql_parser_mysql::util::GetDefaultFieldLengthAndDecimal(old.GetType());
-        let (new_len, _) =
-            astersql_parser_mysql::util::GetDefaultFieldLengthAndDecimal(new.GetType());
-        return !(new_len > 0 && new_len < old_len) && unsigned(old) == unsigned(new);
-    }
-    false
-}
-pub fn choose_type(
-    table: &TableInfo,
-    old: &ColumnInfo,
-    new: &ColumnInfo,
-    sql_mode: u64,
-    compat: u8,
-) -> u8 {
-    let notnull = |c: &ColumnInfo| c.GetFlag() & astersql_parser_mysql::r#type::NotNullFlag != 0;
-    if no_reorg_data_strict(table, old, new) {
-        return if !notnull(old) && notnull(new) { 2 } else { 1 };
-    }
-    if compat == 6
-        || table.Partition.is_some()
-        || table.TiFlashReplica.as_ref().is_some_and(|r| r.Count > 0)
-    {
-        return 4;
-    }
-    let integer = |tp| matches!(tp, 1 | 2 | 3 | 8 | 9 | 13);
-    let chars = |tp| matches!(tp, 15 | 253 | 254);
-    let sign = |c: &ColumnInfo| c.GetFlag() & astersql_parser_mysql::r#type::UnsignedFlag;
-    if integer(old.GetType()) && integer(new.GetType()) && sign(old) != sign(new)
-        || chars(old.GetType())
-            && chars(new.GetType())
-            && !astersql_util_collate::CompatibleCollate(&old.GetCollate(), &new.GetCollate())
-    {
-        return 4;
-    }
-    if !astersql_parser_mysql::r#const::SQLMode(sql_mode as i64).HasStrictMode() {
-        return 4;
-    }
-    let row = !(integer(old.GetType()) && integer(new.GetType()))
-        && (!(chars(old.GetType()) && chars(new.GetType()))
-            || charset_change_requires_reorg(old, new)
-            || old.GetCharset() == "binary"
-            || new.GetCharset() == "binary");
-    if row {
-        return 4;
-    }
-    let indexed = table
-        .Indices
-        .iter()
-        .any(|i| i.Columns.iter().any(|c| c.Name.L == old.Name.L));
-    if !indexed
-        || astersql_types::metadata::NeedRestoredData(&old.FieldType)
-            == astersql_types::metadata::NeedRestoredData(&new.FieldType)
-    {
-        2
-    } else {
-        3
+    use astersql_expression_exprstatic::{
+        NewEvalContext, NewExprContext, WithEvalCtx, WithTypeFlags,
+    };
+    let eval = NewEvalContext(vec![WithTypeFlags(astersql_types::scalar::StrictFlags)]);
+    let build = NewExprContext(vec![WithEvalCtx(std::sync::Arc::new(eval))]);
+    let col = astersql_table::column::ToColumn(Box::new(new.clone()));
+    if astersql_table::column::GetColOriginDefaultValue(&build, &col).is_err() {
+        new.OriginDefaultValue = None;
+        new.OriginDefaultValueBit = None;
     }
 }
 
@@ -540,9 +445,9 @@ fn check_data(
     let quoted = |s: &str| format!("`{}`", s.replace('`', "``"));
     let name = quoted(&old.Name.O);
     let mut conditions = Vec::new();
-    if !no_reorg_data_strict(&table, &old, &new) {
-        if matches!(old.GetType(), 1 | 2 | 3 | 8 | 9 | 13)
-            && matches!(new.GetType(), 1 | 2 | 3 | 8 | 9 | 13)
+    if !is_meta_only_change(&table, &old, &new) {
+        if astersql_parser_mysql::util::IsIntegerType(old.GetType())
+            && astersql_parser_mysql::util::IsIntegerType(new.GetType())
         {
             if new.GetFlag() & astersql_parser_mysql::r#type::UnsignedFlag != 0 {
                 conditions.push(format!(
@@ -557,16 +462,13 @@ fn check_data(
                 ));
             }
         } else {
-            let len_fn = if matches!(old.GetType(), 15 | 254)
-                && matches!(new.GetType(), 15 | 254)
-                && new.GetCharset() != "binary"
-            {
-                "CHAR_LENGTH"
-            } else {
+            let len_fn = if change::byte_length(new) {
                 "LENGTH"
+            } else {
+                "CHAR_LENGTH"
             };
             conditions.push(format!("{len_fn}({name}) > {}", new.GetFlen()));
-            if matches!(old.GetType(), 15 | 253) && new.GetType() == 254 {
+            if old.GetType() == 15 && new.GetType() == 254 {
                 conditions.push(format!("{name} LIKE '% '"));
             }
         }
@@ -600,7 +502,7 @@ fn advance_reorg(
     new: &ColumnInfo,
 ) -> Result<i64, String> {
     use astersql_meta_model::group_3::{DDLReorgMeta, ReorgStage, ReorgType};
-    let index_only = args.modify_column_type == 3;
+    let index_only = args.modify_column_type == MODIFY_TYPE_INDEX_REORG;
     if args.changing_column.is_none() && (!index_only || job.schema_state == SchemaState::None) {
         let mut column = if index_only { old.clone() } else { new.clone() };
         if !index_only {
@@ -926,6 +828,7 @@ fn advance_reorg(
             let old_offset = table.Columns.iter().position(|c| c.ID == old.ID).unwrap();
             if index_only {
                 let mut replacement = new.clone();
+                preserve_origin_default(&mut replacement, old);
                 replacement.ID = old.ID;
                 replacement.Offset = old.Offset;
                 replacement.State = SchemaState::Public;
@@ -1172,7 +1075,7 @@ pub fn related_column_updates(
                         | mysql::GeneratedColumnFlag,
                 );
                 column.AddFlag(flags);
-                if !no_reorg_data_strict(&table, &table.Columns[i], &column) {
+                if !is_meta_only_change(&table, &table.Columns[i], &column) {
                     return Err("MODIFY COLUMN with materialized view dependencies only supports no-reorg compatible type changes".into());
                 }
                 if table.MaterializedViewBase.is_some() {
@@ -1188,6 +1091,31 @@ pub fn related_column_updates(
         }
     }
     Ok(updates)
+}
+
+fn resolve_job_type(
+    job: &mut Job,
+    args: &mut Args,
+    table: &TableInfo,
+    old: &ColumnInfo,
+    new: &ColumnInfo,
+) -> Result<(), String> {
+    if matches!(
+        args.modify_column_type,
+        MODIFY_TYPE_NONE | ModifyColumnType(6)
+    ) {
+        args.modify_column_type = if args.changing_column.is_some() {
+            // An older owner already created objects. Resume or remove them on the same path.
+            MODIFY_TYPE_REORG
+        } else {
+            resolve_modify_column_type(table, old, new, job.sql_mode, args.modify_column_type)
+                .inspect_err(|_| job.state = JobState::Cancelled)?
+        };
+        save_args(job, args)?;
+    } else if !job.is_rollingback() {
+        analyze_modify_column(table, old, new).inspect_err(|_| job.state = JobState::Cancelled)?;
+    }
+    Ok(())
 }
 
 pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64, String> {
@@ -1223,23 +1151,13 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         .column
         .clone()
         .ok_or("missing modify column definition")?;
-    if args.modify_column_type == 0 || args.modify_column_type == 6 {
-        args.modify_column_type =
-            choose_type(&table, &old, &new, job.sql_mode, args.modify_column_type);
-        if matches!(old.GetType(), 15 | 253)
-            && new.GetType() == 254
-            && matches!(args.modify_column_type, 2 | 3)
-        {
-            args.modify_column_type = 5;
-        }
-        save_args(job, &args)?;
-    }
+    resolve_job_type(job, &mut args, &table, &old, &new)?;
     if job.is_rollingback() {
         let flag = table.Columns[offset].GetFlag();
         table.Columns[offset].SetFlag(flag & !astersql_parser_mysql::r#type::PreventNullInsertFlag);
         table.Columns[offset].ChangingFieldType = None;
         args.index_ids.clear();
-        if args.modify_column_type == 3 {
+        if args.modify_column_type == MODIFY_TYPE_INDEX_REORG {
             args.index_ids = table
                 .Indices
                 .iter()
@@ -1290,7 +1208,8 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         );
         return Ok(version);
     }
-    if args.modify_column_type == 3 && job.schema_state == SchemaState::Public {
+    if args.modify_column_type == MODIFY_TYPE_INDEX_REORG && job.schema_state == SchemaState::Public
+    {
         let removed: Vec<_> = table
             .Indices
             .iter()
@@ -1342,7 +1261,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         );
         return Ok(version);
     }
-    if args.modify_column_type == 4 && job.schema_state == SchemaState::Public {
+    if args.modify_column_type == MODIFY_TYPE_REORG && job.schema_state == SchemaState::Public {
         let changing_id = args
             .changing_column
             .as_ref()
@@ -1460,10 +1379,16 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         }
         return Ok(version);
     }
-    if matches!(args.modify_column_type, 3 | 4) {
+    if matches!(
+        args.modify_column_type,
+        MODIFY_TYPE_INDEX_REORG | MODIFY_TYPE_REORG
+    ) {
         return advance_reorg(context, job, &mut table, &mut args, &old, &new);
     }
-    if matches!(args.modify_column_type, 2 | 5) {
+    if matches!(
+        args.modify_column_type,
+        MODIFY_TYPE_NO_REORG_WITH_CHECK | MODIFY_TYPE_PRECHECK
+    ) {
         let prevent = astersql_parser_mysql::r#type::PreventNullInsertFlag;
         if old.ChangingFieldType.is_none() && old.GetFlag() & prevent == 0 {
             if old.GetFlag() & astersql_parser_mysql::r#type::NotNullFlag == 0
@@ -1471,7 +1396,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
             {
                 table.Columns[offset].SetFlag(old.GetFlag() | prevent);
             }
-            if !no_reorg_data_strict(&table, &old, &new) {
+            if !is_meta_only_change(&table, &old, &new) {
                 table.Columns[offset].ChangingFieldType = Some(new.FieldType.clone());
             }
             return write_table(context, job, &mut table);
@@ -1479,10 +1404,10 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         let rows = check_data(context, job, &table, &old, &new)?;
         {
             if let Some(row) = rows.first() {
-                if args.modify_column_type == 5 {
+                if args.modify_column_type == MODIFY_TYPE_PRECHECK {
                     table.Columns[offset].SetFlag(old.GetFlag() & !prevent);
                     table.Columns[offset].ChangingFieldType = None;
-                    args.modify_column_type = 4;
+                    args.modify_column_type = MODIFY_TYPE_REORG;
                     save_args(job, &args)?;
                     return write_table(context, job, &mut table);
                 }
@@ -1497,14 +1422,15 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
                 });
             }
         }
-        if args.modify_column_type == 5 {
-            args.modify_column_type = choose_type(&table, &old, &new, job.sql_mode, 0);
+        if args.modify_column_type == MODIFY_TYPE_PRECHECK {
+            args.modify_column_type =
+                change::after_precheck(&table, &old, &new, job.sql_mode, args.modify_column_type);
             save_args(job, &args)?;
             return Ok(0);
         }
-        args.modify_column_type = 1;
+        args.modify_column_type = MODIFY_TYPE_NO_REORG;
     }
-    if args.modify_column_type != 1 {
+    if args.modify_column_type != MODIFY_TYPE_NO_REORG {
         return Err("MODIFY COLUMN reorganization handler unavailable".into());
     }
     if table
@@ -1522,6 +1448,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     if converting_auto_increment {
         new.AddFlag(old.GetFlag() & (mysql::PriKeyFlag | mysql::NotNullFlag));
     }
+    preserve_origin_default(&mut new, &old);
     new.ID = old.ID;
     new.Offset = old.Offset;
     new.State = SchemaState::Public;
@@ -1565,12 +1492,13 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
                 .position(|c| c.Name.L == column.Name.L)
                 .ok_or("missing batch column")?;
             let prior = table.Columns[i].clone();
-            if !no_reorg_data_strict(&table, &prior, &column)
+            if !is_meta_only_change(&table, &prior, &column)
                 || changes.iter().any(|(old, _)| old.ID == prior.ID)
             {
                 job.state = JobState::Cancelled;
                 return Err("invalid materialized view no-reorg column batch".into());
             }
+            preserve_origin_default(&mut column, &prior);
             column.ID = prior.ID;
             column.State = SchemaState::Public;
             column.Offset = prior.Offset;

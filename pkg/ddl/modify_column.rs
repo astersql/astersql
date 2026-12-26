@@ -25,10 +25,9 @@ use crate::column::{
     ColumnError, ColumnInfo, ColumnKind, ColumnPosition, DefaultValue, IndexInfo, SchemaState,
     TableInfo, locate_offset_to_move, update_index_column,
 };
-use crate::executor::{
-    can_modify_charset_and_collate_without_reorg, check_modify_charset_and_collation,
-};
 use crate::generated_column::{GeneratedColumnError, has_dependent_generated_column};
+use crate::persistent_modify_column::change;
+use astersql_meta_model::{ColumnInfo as ModelColumn, group_3 as job};
 
 /// 列修改采用的物理变更路径。
 ///
@@ -207,15 +206,6 @@ pub fn is_character_change(old: &ColumnInfo, new: &ColumnInfo) -> bool {
     )
 }
 
-fn charset_change_requires_reorg(old: &ColumnInfo, new: &ColumnInfo) -> bool {
-    !can_modify_charset_and_collate_without_reorg(
-        &old.field_type.charset,
-        &old.field_type.collation,
-        &new.field_type.charset,
-        &new.field_type.collation,
-    )
-}
-
 /// ENUM/SET 元素是否发生缩减或同位改写（相对旧列表）。
 pub fn elements_changed(old_elements: &[String], new_elements: &[String]) -> bool {
     old_elements.len() > new_elements.len()
@@ -225,108 +215,89 @@ pub fn elements_changed(old_elements: &[String], new_elements: &[String]) -> boo
             .any(|(old, new)| old != new)
 }
 
-/// 严格模式下判断类型变更是否“纯扩大”、可免于数据重组。
-///
-/// 例如同符号整型变宽、同字符集/排序规则下字符串变长、ENUM/SET 未删改元素等。
+// The in-memory DDL model encodes integer bit widths in flen. Convert at
+// this boundary so row and index decisions use the persisted worker's rules.
+fn model_column(column: &ColumnInfo, elems: &[String]) -> ModelColumn {
+    use astersql_parser_mysql::r#type as m;
+    let ft = &column.field_type;
+    let mut result = ModelColumn::default();
+    result.ID = column.id;
+    result.SetType(match ft.kind {
+        ColumnKind::Integer => match ft.flen {
+            8 => m::TypeTiny,
+            16 => m::TypeShort,
+            24 => m::TypeInt24,
+            64 => m::TypeLonglong,
+            _ => m::TypeLong,
+        },
+        ColumnKind::Varchar => m::TypeVarchar,
+        ColumnKind::String => m::TypeString,
+        ColumnKind::Bit => m::TypeBit,
+        ColumnKind::Year => m::TypeYear,
+        ColumnKind::Timestamp => m::TypeTimestamp,
+        ColumnKind::DateTime => m::TypeDatetime,
+        ColumnKind::Enum => m::TypeEnum,
+        ColumnKind::Set => m::TypeSet,
+        ColumnKind::TinyBlob => m::TypeTinyBlob,
+        ColumnKind::Blob => m::TypeBlob,
+        ColumnKind::MediumBlob => m::TypeMediumBlob,
+        ColumnKind::LongBlob => m::TypeLongBlob,
+    });
+    result.SetFlen(ft.flen as isize);
+    result.SetDecimal(ft.decimal as isize);
+    result.SetCharset(ft.charset.clone());
+    result.SetCollate(ft.collation.clone());
+    result.SetElems(elems.to_vec());
+    if ft.unsigned {
+        result.AddFlag(m::UnsignedFlag)
+    }
+    if column.not_null {
+        result.AddFlag(m::NotNullFlag)
+    }
+    result
+}
+
 pub fn no_reorg_data_strict(
     old: &ColumnInfo,
     new: &ColumnInfo,
     old_elements: &[String],
     new_elements: &[String],
 ) -> bool {
-    if charset_change_requires_reorg(old, new) {
-        return false;
-    }
-    if old.field_type.kind == new.field_type.kind {
-        return match old.field_type.kind {
-            ColumnKind::Integer => {
-                old.field_type.unsigned == new.field_type.unsigned
-                    && new.field_type.flen >= old.field_type.flen
-            }
-            ColumnKind::Varchar | ColumnKind::String => new.field_type.flen >= old.field_type.flen,
-            ColumnKind::Enum | ColumnKind::Set => !elements_changed(old_elements, new_elements),
-            _ => {
-                new.field_type.flen >= old.field_type.flen
-                    && new.field_type.decimal >= old.field_type.decimal
-            }
-        };
-    }
-    matches!(
-        (old.field_type.kind, new.field_type.kind),
-        (ColumnKind::String, ColumnKind::Varchar) | (ColumnKind::Varchar, ColumnKind::String)
-    ) && new.field_type.flen >= old.field_type.flen
+    change::row_change(
+        &model_column(old, old_elements),
+        &model_column(new, new_elements),
+    ) == job::MODIFY_TYPE_NO_REORG
 }
-
-/// 是否需要重写行数据：非整型变更默认需要；字符类型需检查字符集转换与二进制填充。
 pub fn need_row_reorganization(old: &ColumnInfo, new: &ColumnInfo) -> bool {
-    if is_integer_change(old, new) {
-        return false;
-    }
-    if !is_character_change(old, new) {
-        return true;
-    }
-    charset_change_requires_reorg(old, new)
-        || old.field_type.charset == "binary"
-        || new.field_type.charset == "binary"
+    change::row_change(&model_column(old, &[]), &model_column(new, &[])) == job::MODIFY_TYPE_REORG
 }
-
-/// 是否需要重建索引：整型看有无符号变化；字符类型看排序规则或 CHAR/VARCHAR 互换。
 pub fn need_index_reorganization(old: &ColumnInfo, new: &ColumnInfo) -> bool {
-    if is_integer_change(old, new) {
-        return old.field_type.unsigned != new.field_type.unsigned;
-    }
-    debug_assert!(is_character_change(old, new));
-    !astersql_util_collate::CompatibleCollate(&old.field_type.collation, &new.field_type.collation)
-        || old.field_type.kind != new.field_type.kind
+    change::index_change(&model_column(old, &[]), &model_column(new, &[]))
 }
 
-/// 综合类型兼容性、分区/副本/SQL Mode 与索引情况，选定 `ModifyColumnType`。
 pub fn get_modify_column_type(
     table: &TableInfo,
     args: &ModifyColumnArgs,
     old: &ColumnInfo,
     context: &ModifyColumnContext,
 ) -> ModifyColumnType {
-    let new = &args.column;
-    // 纯扩大类型：最多做 NULL→NOT NULL 的数据检查。
-    if no_reorg_data_strict(old, new, &args.old_elements, &args.new_elements) {
-        return if is_null_to_not_null_change(old, new) {
-            ModifyColumnType::NoReorgWithCheck
-        } else {
-            ModifyColumnType::NoReorg
-        };
-    }
-    // 分区表、TiFlash 副本、关闭无损优化或非严格模式：直接走完整 Reorg。
-    if context.partition.is_some()
-        || table.tiflash_replica
-        || context.disable_lossy_optimization
-        || !context.strict_sql_mode
-    {
-        return ModifyColumnType::Reorg;
-    }
-    if is_integer_change(old, new) && old.field_type.unsigned != new.field_type.unsigned {
-        return ModifyColumnType::Reorg;
-    }
-    if is_character_change(old, new)
-        && !astersql_util_collate::CompatibleCollate(
-            &old.field_type.collation,
-            &new.field_type.collation,
-        )
-    {
-        return ModifyColumnType::Reorg;
-    }
-    if need_row_reorganization(old, new) {
-        return ModifyColumnType::Reorg;
-    }
-    let indexed = table
-        .indices
-        .iter()
-        .any(|index| index.columns.iter().any(|column| column.name == old.name));
-    // 有索引且索引键表示变化 → IndexReorg；否则只做数据检查。
-    if !indexed || !need_index_reorganization(old, new) {
-        ModifyColumnType::NoReorgWithCheck
-    } else {
-        ModifyColumnType::IndexReorg
+    let a = model_column(old, &args.old_elements);
+    let b = model_column(&args.column, &args.new_elements);
+    let base = change::classify_indexed(&a, &b, !related_indices(table, &old.name).is_empty());
+    match change::restrict(
+        &a,
+        &b,
+        base,
+        false,
+        context.partition.is_some()
+            || table.tiflash_replica
+            || context.disable_lossy_optimization
+            || !context.strict_sql_mode,
+    ) {
+        job::MODIFY_TYPE_NO_REORG => ModifyColumnType::NoReorg,
+        job::MODIFY_TYPE_NO_REORG_WITH_CHECK => ModifyColumnType::NoReorgWithCheck,
+        job::MODIFY_TYPE_INDEX_REORG => ModifyColumnType::IndexReorg,
+        _ => ModifyColumnType::Reorg,
     }
 }
 
@@ -347,7 +318,7 @@ pub fn check_column_already_exists(
     Ok(())
 }
 
-/// 校验类型变更是否允许：拒绝生成列变更；GBK 改字符集、索引列改排序规则等受限。
+/// Validate target metadata independently of the execution restrictions.
 pub fn check_modify_types(
     old: &ColumnInfo,
     new: &ColumnInfo,
@@ -356,28 +327,14 @@ pub fn check_modify_types(
     if old.generated || new.generated {
         return Err(ModifyColumnError::UnsupportedTypeChange);
     }
-    if is_character_change(old, new) {
-        check_modify_charset_and_collation(
-            &old.field_type.charset,
-            &old.field_type.collation,
-            &new.field_type.charset,
-            &new.field_type.collation,
-            indexed,
-            old.field_type.kind != new.field_type.kind
-                || (new.field_type.flen > 0 && new.field_type.flen < old.field_type.flen),
-        )
-        .map_err(|_| ModifyColumnError::UnsupportedCharsetChange)?;
-    } else if old.field_type.charset != new.field_type.charset
-        && (old.field_type.charset == "gbk" || new.field_type.charset == "gbk")
-    {
-        return Err(ModifyColumnError::UnsupportedCharsetChange);
-    }
-    Ok(())
+    let a = model_column(old, &[]);
+    let b = model_column(new, &[]);
+    change::validate(&a, &b, change::classify_indexed(&a, &b, indexed)).map_err(|(kind, _)| kind)
 }
 
 /// 构造“整型值是否超出目标位宽/符号范围”的 WHERE 子句片段。
 pub fn build_check_range_for_integer(column: &ColumnInfo, changing: &ColumnInfo) -> String {
-    let name = format!("`{}`", column.name);
+    let name = format!("`{}`", column.name.replace('`', "``"));
     let bits = changing.field_type.flen.clamp(1, 64) as u32;
     if changing.field_type.unsigned {
         let upper = if bits == 64 {
@@ -409,19 +366,18 @@ pub fn build_check_sql_from_modify_column(
     changing: &ColumnInfo,
     check_value_range: bool,
 ) -> String {
-    let name = format!("`{}`", old.name);
+    let name = format!("`{}`", old.name.replace('`', "``"));
     let mut conditions = Vec::new();
     if check_value_range {
         if is_integer_change(old, changing) {
             conditions.push(build_check_range_for_integer(old, changing));
         } else {
             // 字符串过长，或 VARCHAR→CHAR 时尾部空格会导致截断。
-            let len_fn =
-                if is_character_change(old, changing) && changing.field_type.charset != "binary" {
-                    "CHAR_LENGTH"
-                } else {
-                    "LENGTH"
-                };
+            let len_fn = if !change::byte_length(&model_column(changing, &[])) {
+                "CHAR_LENGTH"
+            } else {
+                "LENGTH"
+            };
             conditions.push(format!("{len_fn}({name}) > {}", changing.field_type.flen));
             if old.field_type.kind == ColumnKind::Varchar
                 && changing.field_type.kind == ColumnKind::String
@@ -442,7 +398,9 @@ pub fn build_check_sql_from_modify_column(
     } else {
         format!(
             "SELECT {name} FROM `{database_name}`.`{table_name}` WHERE {} LIMIT 1",
-            conditions.join(" OR ")
+            conditions.join(" OR "),
+            database_name = database_name.replace('`', "``"),
+            table_name = table_name.replace('`', "``")
         )
     }
 }
@@ -905,7 +863,24 @@ pub fn advance_modify_column(
         });
     }
     let indexed = !related_indices(table, &old.name).is_empty();
-    check_modify_types(&old, &args.column, indexed)?;
+    let legacy = args.modify_type == ModifyColumnType::None && args.changing_column_id.is_some();
+    if legacy {
+        args.modify_type = ModifyColumnType::Reorg;
+    } else {
+        check_modify_types(&old, &args.column, indexed)?;
+        if table
+            .indices
+            .iter()
+            .any(|idx| idx.primary && idx.columns.iter().any(|part| part.name == old.name))
+            && change::classify_indexed(
+                &model_column(&old, &args.old_elements),
+                &model_column(&args.column, &args.new_elements),
+                true,
+            ) != job::MODIFY_TYPE_NO_REORG
+        {
+            return Err(ModifyColumnError::PrimaryKey);
+        }
+    }
     if let Some(partition) = &context.partition {
         check_partition_column_modifiable(
             partition,
@@ -940,13 +915,10 @@ pub fn advance_modify_column(
     }
 
     if args.modify_type == ModifyColumnType::Precheck {
-        if !data_is_valid {
-            return Err(ModifyColumnError::DataTruncated);
-        }
-        args.modify_type = if indexed {
-            ModifyColumnType::IndexReorg
+        args.modify_type = if data_is_valid {
+            get_modify_column_type(table, args, &old, context)
         } else {
-            ModifyColumnType::NoReorgWithCheck
+            ModifyColumnType::Reorg
         };
     }
     // 无需重组：校验通过后直接写回最终列定义。
@@ -961,7 +933,9 @@ pub fn advance_modify_column(
                 ModifyColumnError::DataTruncated
             });
         }
-        apply_modified_column(table, old.id, args.column.clone(), &args.position)?;
+        let mut replacement = args.column.clone();
+        replacement.origin_default_value = old.origin_default_value.clone();
+        apply_modified_column(table, old.id, replacement, &args.position)?;
         *schema_version += 1;
         return Ok(ModifyColumnOutcome {
             schema_state: SchemaState::Public,
@@ -1011,6 +985,9 @@ pub fn advance_modify_column(
     }
     // Public：把目标定义落到原列 ID，并删除临时 changing 列/索引。
     let mut final_column = args.column.clone();
+    if args.modify_type == ModifyColumnType::IndexReorg {
+        final_column.origin_default_value = old.origin_default_value.clone();
+    }
     final_column.id = old.id;
     apply_modified_column(table, old.id, final_column, &args.position)?;
     table.columns.retain(|column| column.id != changing_id);
@@ -1031,10 +1008,10 @@ pub fn advance_modify_column(
 
 /// 是否为 CHAR ↔ VARCHAR 之间的类型互换。
 pub fn convert_between_char_and_varchar(old: ColumnKind, new: ColumnKind) -> bool {
-    matches!(
-        (old, new),
-        (ColumnKind::String, ColumnKind::Varchar) | (ColumnKind::Varchar, ColumnKind::String)
-    )
+    old == ColumnKind::Varchar && new == ColumnKind::String
+        || old == ColumnKind::String
+            && new == ColumnKind::Varchar
+            && astersql_util_collate::NewCollationEnabled()
 }
 
 /// 同步写入修改后列的默认值与原始默认值字段。

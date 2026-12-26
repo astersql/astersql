@@ -214,26 +214,8 @@ fn default_type_for_value_covers_go_scalar_and_literal_cases() {
     assert_ne!(0, field_type.GetFlag() & mysql::UnsignedFlag);
 }
 
-/// 校验列修改兼容性（变短需 reorg）与 varchar 长度上限。
 #[test]
-fn modify_compatibility_and_varchar_limits_match_go() {
-    let mut origin = NewFieldType(mysql::TypeVarchar);
-    origin.SetFlen(20);
-    let mut wider = NewFieldType(mysql::TypeVarchar);
-    wider.SetFlen(30);
-    assert!(CheckModifyTypeCompatible(&origin, &wider).1.is_none());
-
-    let mut narrower = NewFieldType(mysql::TypeVarchar);
-    narrower.SetFlen(10);
-    let (can_reorg, error) = CheckModifyTypeCompatible(&origin, &narrower);
-    assert!(can_reorg);
-    assert!(
-        error
-            .unwrap()
-            .to_string()
-            .contains("length 10 is less than origin 20")
-    );
-
+fn varchar_limits_match_go() {
     assert!(IsVarcharTooBigFieldLength(UnspecifiedLength, "c", charset::CharsetUTF8MB4).is_ok());
     assert!(
         IsVarcharTooBigFieldLength(

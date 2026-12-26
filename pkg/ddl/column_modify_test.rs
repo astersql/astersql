@@ -352,13 +352,14 @@ fn test_issue37611() {
 fn TestModifyColumnCrossCharsetRequiresReorg() {
     use crate::modify_column::{build_check_sql_from_modify_column, need_row_reorganization};
     use crate::persistent_modify_column::{
-        check_charset_change, choose_type, no_reorg_data_strict,
+        analyze_modify_column, is_meta_only_change, resolve_modify_column_type,
     };
     use astersql_meta_model as model;
     use astersql_parser_mysql::r#const::ModeStrictAllTables;
     use astersql_parser_mysql::r#type::{TypeString, TypeVarchar};
     use astersql_table::column::{CastColumnValueWithStrictMode, CastErrorKind};
     use astersql_types::datum::{NewBytesDatum, NewStringDatum};
+    use model::group_3::MODIFY_TYPE_NONE;
 
     fn column(tp: u8, len: isize, charset: &str, collate: &str) -> model::ColumnInfo {
         let mut col = model::ColumnInfo::default();
@@ -380,11 +381,9 @@ fn TestModifyColumnCrossCharsetRequiresReorg() {
     let mut shorter = utf8.clone();
     shorter.SetFlen(5);
 
-    // t6 等长降级在提交前拒绝，缩短时进入回填转换。
-    assert!(
-        check_charset_change(&table, &mb4, &utf8)
-            .unwrap_err()
-            .contains("8200")
+    assert_eq!(
+        analyze_modify_column(&table, &mb4, &utf8).unwrap(),
+        model::group_3::MODIFY_TYPE_REORG
     );
     for (old, new, value, expected) in [
         (
@@ -412,9 +411,14 @@ fn TestModifyColumnCrossCharsetRequiresReorg() {
             CastErrorKind::InvalidCharacter,
         ),
     ] {
-        check_charset_change(&table, old, &new).unwrap();
-        assert!(!no_reorg_data_strict(&table, old, &new));
-        assert_eq!(choose_type(&table, old, &new, strict, 0), 4);
+        analyze_modify_column(&table, old, &new).unwrap();
+        assert!(!is_meta_only_change(&table, old, &new));
+        assert_eq!(
+            resolve_modify_column_type(&table, old, &new, strict, MODIFY_TYPE_NONE)
+                .unwrap()
+                .0,
+            4
+        );
         let err = CastColumnValueWithStrictMode(value, &new.FieldType)
             .err()
             .expect("invalid conversion");
@@ -437,8 +441,13 @@ fn TestModifyColumnCrossCharsetRequiresReorg() {
     );
     let ci = column(TypeVarchar, 4, "utf8mb4", "utf8mb4_general_ci");
     let bin = column(TypeVarchar, 4, "utf8mb4", "utf8mb4_bin");
-    check_charset_change(&table, &bin, &ci).unwrap();
-    assert_eq!(choose_type(&table, &bin, &ci, strict, 0), 1);
+    analyze_modify_column(&table, &bin, &ci).unwrap();
+    assert_eq!(
+        resolve_modify_column_type(&table, &bin, &ci, strict, MODIFY_TYPE_NONE)
+            .unwrap()
+            .0,
+        1
+    );
     assert!(CastColumnValueWithStrictMode(NewStringDatum("éééé".into()), &ci.FieldType).is_ok());
     new.field_type.charset = "binary".into();
     new.field_type.collation = "binary".into();
@@ -463,15 +472,27 @@ fn TestModifyColumnCrossCharsetRequiresReorg() {
     narrow.SetFlen(5);
     for (target, expected) in [(&mb4, 1), (&narrow, 2)] {
         let source = &table.Columns[0];
-        check_charset_change(&table, source, target).unwrap();
-        assert_eq!(choose_type(&table, source, target, strict, 0), expected);
+        analyze_modify_column(&table, source, target).unwrap();
+        assert_eq!(
+            resolve_modify_column_type(&table, source, target, strict, MODIFY_TYPE_NONE)
+                .unwrap()
+                .0,
+            expected
+        );
         assert!(
             CastColumnValueWithStrictMode(NewStringDatum("abc".into()), &target.FieldType).is_ok()
         );
         table.Columns[0] = target.clone();
     }
     if astersql_util_collate::NewCollationEnabled() {
-        assert!(check_charset_change(&table, &narrow, &ci).is_err());
+        assert_eq!(
+            analyze_modify_column(&table, &narrow, &ci).unwrap(),
+            model::group_3::MODIFY_TYPE_INDEX_REORG
+        );
+        assert_eq!(
+            resolve_modify_column_type(&table, &narrow, &ci, strict, MODIFY_TYPE_NONE).unwrap(),
+            model::group_3::MODIFY_TYPE_REORG
+        );
     }
 }
 
@@ -520,4 +541,239 @@ fn test_modify_column_compatible_charset_preserves_index() {
         assert_eq!(table.columns[1].field_type, job.column.field_type);
         assert_eq!(table.indices, indices);
     }
+}
+
+mod conversion {
+    use crate::persistent_modify_column::{
+        analyze_modify_column as analyze, change::after_precheck, convert_between_char_and_varchar,
+        preserve_origin_default, resolve_modify_column_type as resolve,
+    };
+    use astersql_meta_model::{
+        ColumnInfo, DefaultValue, IndexColumn, IndexInfo, TableInfo,
+        group_3::{
+            MODIFY_TYPE_INDEX_REORG as INDEX, MODIFY_TYPE_NO_REORG as META,
+            MODIFY_TYPE_NO_REORG_WITH_CHECK as CHECK, MODIFY_TYPE_NONE as NONE,
+            MODIFY_TYPE_PRECHECK as PRE, MODIFY_TYPE_REORG as REORG, ModifyColumnType,
+        },
+    };
+    use astersql_parser_mysql::{r#const::ModeStrictAllTables, r#type as m};
+    const STRICT: u64 = ModeStrictAllTables.0 as u64;
+
+    fn column(tp: u8, len: isize) -> ColumnInfo {
+        let mut c = ColumnInfo::default();
+        c.ID = 1;
+        c.Name = astersql_parser_ast::NewCIStr("a");
+        c.SetType(tp);
+        c.SetFlen(len);
+        let string = astersql_types::field::IsString(tp);
+        c.SetCharset(if string { "utf8mb4" } else { "binary" }.into());
+        c.SetCollate(if string { "utf8mb4_bin" } else { "binary" }.into());
+        c
+    }
+    fn indexed(c: &ColumnInfo) -> TableInfo {
+        let mut table = TableInfo::default();
+        table.Columns.push(c.clone());
+        let mut index = IndexInfo::default();
+        index.Columns.push(IndexColumn {
+            Name: c.Name.clone(),
+            Offset: 0,
+            ..Default::default()
+        });
+        table.Indices.push(index);
+        table
+    }
+
+    #[test]
+    fn modify_column_execution_restrictions() {
+        let mut t = TableInfo::default();
+        let mut small = column(m::TypeLong, 20);
+        let mut big = column(m::TypeLonglong, 1);
+        assert_eq!(resolve(&t, &small, &big, 0, NONE).unwrap(), META);
+        assert_eq!(resolve(&t, &big, &small, STRICT, NONE).unwrap(), CHECK);
+        assert_eq!(resolve(&t, &big, &small, 0, NONE).unwrap(), REORG);
+        assert_eq!(
+            resolve(&t, &big, &small, STRICT, ModifyColumnType(m::TypeNull)).unwrap(),
+            REORG
+        );
+        t.Partition = Some(Default::default());
+        assert_eq!(resolve(&t, &big, &small, STRICT, NONE).unwrap(), REORG);
+        t.Partition = None;
+        t.TiFlashReplica = Some(Default::default());
+        t.TiFlashReplica.as_mut().unwrap().Count = 1;
+        assert_eq!(resolve(&t, &big, &small, STRICT, NONE).unwrap(), REORG);
+        big.AddFlag(m::NotNullFlag);
+        assert_eq!(resolve(&t, &small, &big, 0, NONE).unwrap(), CHECK);
+        small.AddFlag(m::UnsignedFlag);
+        assert_eq!(analyze(&indexed(&small), &small, &big).unwrap(), INDEX);
+        assert_eq!(
+            resolve(&indexed(&small), &small, &big, STRICT, NONE).unwrap(),
+            REORG
+        );
+        big.AddFlag(m::PriKeyFlag);
+        assert!(
+            analyze(&indexed(&big), &big, &small)
+                .unwrap_err()
+                .contains("primary key flag")
+        );
+    }
+
+    #[test]
+    fn modify_column_string_indexes_and_precheck() {
+        let t = TableInfo::default();
+        let v = column(m::TypeVarchar, 20);
+        let c = column(m::TypeString, 10);
+        let enabled = astersql_util_collate::NewCollationEnabled();
+        for tp in [m::TypeVarchar, m::TypeVarString] {
+            assert!(convert_between_char_and_varchar(tp, m::TypeString));
+            assert_eq!(convert_between_char_and_varchar(m::TypeString, tp), enabled);
+        }
+        assert!(!convert_between_char_and_varchar(
+            m::TypeLong,
+            m::TypeString
+        ));
+        for (table, want) in [
+            (t, CHECK),
+            (indexed(&v), if enabled { INDEX } else { CHECK }),
+        ] {
+            assert_eq!(resolve(&table, &v, &c, STRICT, NONE).unwrap(), PRE);
+            assert_eq!(after_precheck(&table, &v, &c, STRICT, PRE), want);
+            assert_eq!(after_precheck(&table, &v, &c, 0, PRE), REORG);
+        }
+        assert_eq!(
+            analyze(&indexed(&c), &c, &v).unwrap(),
+            if enabled { INDEX } else { META }
+        );
+        let mut pk = c.clone();
+        pk.AddFlag(m::PriKeyFlag);
+        assert_eq!(analyze(&indexed(&pk), &pk, &v).is_err(), enabled);
+        let mut ci = v.clone();
+        ci.SetCollate("utf8mb4_general_ci".into());
+        pk.SetCollate(ci.GetCollate().into());
+        assert_eq!(analyze(&indexed(&pk), &pk, &ci).unwrap(), META);
+        let text = column(m::TypeBlob, 65535);
+        let mut target = text.clone();
+        target.SetCollate(ci.GetCollate().into());
+        assert_eq!(
+            analyze(&indexed(&text), &text, &target).unwrap(),
+            if enabled { REORG } else { META }
+        );
+    }
+
+    #[test]
+    fn modify_column_charset_byte_limit_and_type_matrix() {
+        let t = TableInfo::default();
+        let tiny = column(m::TypeTinyBlob, 255);
+        for (len, expected) in [(-1, CHECK), (63, META), (64, CHECK), (255, CHECK)] {
+            assert_eq!(
+                analyze(&t, &column(m::TypeVarchar, len), &tiny).unwrap(),
+                expected
+            );
+        }
+        let mut src = column(m::TypeVarchar, 255);
+        src.SetCharset("utf8".into());
+        src.SetCollate("utf8_bin".into());
+        assert_eq!(analyze(&t, &src, &tiny).unwrap(), REORG);
+        let mut gbk = src.clone();
+        gbk.SetCharset("gbk".into());
+        gbk.SetCollate("gbk_bin".into());
+        assert!(
+            analyze(&t, &src, &gbk)
+                .unwrap_err()
+                .contains("charset from utf8 to gbk")
+        );
+        let mut other = gbk.clone();
+        other.SetCollate("gbk_chinese_ci".into());
+        assert!(
+            analyze(&t, &gbk, &other)
+                .unwrap_err()
+                .contains("change collate")
+        );
+        other.SetCollate("utf8_bin".into());
+        assert!(analyze(&t, &gbk, &other).unwrap_err().contains("1115"));
+        for (from, to) in [
+            (m::TypeDate, m::TypeBit),
+            (m::TypeVarchar, m::TypeBit),
+            (m::TypeJSON, m::TypeSet),
+            (m::TypeDouble, m::TypeEnum),
+            (m::TypeNewDecimal, m::TypeDatetime),
+            (m::TypeSet, m::TypeDuration),
+            (m::TypeTiDBVectorFloat32, m::TypeLong),
+            (m::TypeLong, m::TypeTiDBVectorFloat32),
+        ] {
+            assert!(
+                analyze(&t, &column(from, 8), &column(to, 8))
+                    .unwrap_err()
+                    .contains("currently unsupported")
+            );
+        }
+        for tp in [m::TypeEnum, m::TypeSet] {
+            let mut old = column(tp, 4);
+            old.SetElems(vec!["".into(), "a".into()]);
+            let mut new = old.clone();
+            new.SetCharset("utf8mb4".into());
+            new.SetCollate("utf8mb4_bin".into());
+            new.SetElems(vec!["".into(), "a".into(), "b".into()]);
+            assert_eq!(analyze(&t, &old, &new).unwrap(), META);
+            new.SetElems(vec!["a".into(), "".into()]);
+            assert_eq!(analyze(&t, &old, &new).unwrap(), REORG);
+        }
+        let dec = column(m::TypeNewDecimal, 10);
+        let mut drift = dec.clone();
+        drift.SetDecimal(dec.GetDecimal() + 1);
+        assert_eq!(analyze(&t, &dec, &dec).unwrap(), META);
+        assert_eq!(resolve(&t, &drift, &dec, STRICT, NONE).unwrap(), REORG);
+        let vector = column(m::TypeTiDBVectorFloat32, 3);
+        assert_eq!(
+            analyze(&t, &vector, &column(m::TypeTiDBVectorFloat32, -1)).unwrap(),
+            META
+        );
+        assert_eq!(
+            analyze(&t, &vector, &column(m::TypeTiDBVectorFloat32, 4)).unwrap(),
+            REORG
+        );
+    }
+
+    #[test]
+    fn modify_column_preserves_valid_origin_only() {
+        let mut old = column(m::TypeVarchar, 20);
+        old.Version = 1;
+        old.OriginDefaultValue = Some(DefaultValue::String(b"abcd".to_vec()));
+        old.OriginDefaultValueBit = Some(vec![1]);
+        let mut target = column(m::TypeVarchar, 4);
+        target.DefaultValue = Some(DefaultValue::String(b"x".to_vec()));
+        preserve_origin_default(&mut target, &old);
+        assert_eq!(target.Version, 1);
+        assert_eq!(target.OriginDefaultValue, old.OriginDefaultValue);
+        assert_eq!(target.OriginDefaultValueBit, old.OriginDefaultValueBit);
+        target.SetFlen(3);
+        preserve_origin_default(&mut target, &old);
+        assert!(target.OriginDefaultValue.is_none() && target.OriginDefaultValueBit.is_none());
+        assert_eq!(
+            target.DefaultValue,
+            Some(DefaultValue::String(b"x".to_vec()))
+        );
+    }
+}
+
+#[test]
+fn modify_column_check_quoted_identifiers_and_byte_length() {
+    use crate::modify_column::build_check_sql_from_modify_column as sql;
+    let mut old = integer("a`b");
+    old.field_type.kind = ColumnKind::Varchar;
+    old.field_type.charset = "utf8mb4".into();
+    let mut new = old.clone();
+    new.field_type.kind = ColumnKind::TinyBlob;
+    new.field_type.flen = 255;
+    new.not_null = true;
+    assert_eq!(
+        sql("d`b", "t`x", &old, &new, true),
+        "SELECT `a``b` FROM `d``b`.`t``x` WHERE LENGTH(`a``b`) > 255 OR `a``b` IS NULL LIMIT 1"
+    );
+    new.field_type.kind = ColumnKind::String;
+    assert!(
+        sql("db", "t", &old, &new, true).contains("CHAR_LENGTH(`a``b`) > 255 OR `a``b` LIKE '% '")
+    );
+    let mut number = integer("i`d");
+    number.field_type.flen = 8;
+    assert!(sql("db", "t", &number, &number, true).contains("(`i``d` < -128 OR `i``d` > 127)"));
 }
