@@ -514,3 +514,41 @@ fn port_e48ac5fef1_index_reader_request_uses_unique_key_bound() {
         reader.Close().unwrap();
     }
 }
+
+#[test]
+fn lookup_worker_reserves_up_to_max_after_empty_probe() {
+    use astersql_executor_internal_exec::adaptive_limit_controller::{
+        AdaptiveLimitConfig, AdaptiveLimitController,
+    };
+    use std::sync::{Arc, mpsc};
+
+    let rows = (0..10).map(|i| vec![Datum::Signed(i)]).collect();
+    let (mut worker, _) = lookup_workers_with_rows(false, rows);
+    let c = Arc::new(AdaptiveLimitController::NewAdaptiveLimitLookupController(
+        AdaptiveLimitConfig {
+            demand_rows: 2,
+            initial_lookup_window: 2,
+            max_lookup_window: 16,
+            initial_lookup_batch_size: 2,
+            max_lookup_batch_size: 8,
+            no_output_lookup_batch_size: 32,
+            no_output_lookup_window: 160,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(c.ReserveLookup(8), (2, true));
+    c.CompleteLookup(2, 2, 0);
+    assert_eq!(c.Snapshot().lookup_window, 16);
+    assert_eq!(c.Snapshot().lookup_batch_size, 8);
+    worker.adaptive_limit_controller = Some(c);
+    worker.batch_size = 2;
+    worker.max_batch_size = 6;
+    let (tx, rx) = mpsc::sync_channel(10);
+    worker.table_tx = tx;
+    worker.fetchHandles().unwrap();
+    let sizes: Vec<_> = rx
+        .try_iter()
+        .map(|task| task.adaptive_limit_reservation)
+        .collect();
+    assert_eq!(sizes, [6, 4]);
+}

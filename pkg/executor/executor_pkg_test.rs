@@ -30,9 +30,7 @@ use crate::distsql::{
 };
 use crate::slow_query::slowQueryRuntimeStats;
 use crate::table_readers_required_rows_test::RequiredRowsBackend;
-use astersql_executor_internal_exec::adaptive_limit_controller::{
-    AdaptiveLimitConfig, AdaptiveLimitController,
-};
+use astersql_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitConfig;
 use astersql_util_memory::tracker::Tracker;
 
 #[test]
@@ -317,16 +315,6 @@ fn ordered_index_lookup_reports_completed_tasks_to_adaptive_limit_controller() {
         ],
         Duration::ZERO,
     );
-    let controller = Arc::new(AdaptiveLimitController::NewAdaptiveLimitLookupController(
-        AdaptiveLimitConfig {
-            demand_rows: 2,
-            initial_lookup_window: 2,
-            max_lookup_window: 8,
-            initial_lookup_batch_size: 2,
-            max_lookup_batch_size: 8,
-            ..AdaptiveLimitConfig::default()
-        },
-    ));
     let mut reader = IndexLookUpExecutor {
         context: newIndexLookUpExecutorContext(Arc::new(backend), 2, false),
         table_id: 101,
@@ -361,12 +349,39 @@ fn ordered_index_lookup_reports_completed_tasks_to_adaptive_limit_controller() {
         current: VecDeque::new(),
         adaptive_current: VecDeque::new(),
         stats: Arc::new(Mutex::new(IndexLookUpRunTimeStats::default())),
-        adaptive_limit_controller: Some(Arc::clone(&controller)),
-        report_adaptive_limit_stats: true,
+        adaptive_limit_controller: None,
+        report_adaptive_limit_stats: false,
         mem_tracker: None,
         range_mem_tracker: None,
     };
 
+    let config = AdaptiveLimitConfig {
+        demand_rows: 2,
+        initial_lookup_window: 2,
+        max_lookup_window: 16,
+        initial_lookup_batch_size: 2,
+        max_lookup_batch_size: 8,
+        ..Default::default()
+    };
+    for (paging, chunk, batch, window) in [(false, 32, 4, 4), (true, 2, 4, 4), (true, 32, 8, 16)] {
+        let c = crate::builder::attach_adaptive_limit_lookup_controller(
+            &mut reader,
+            config,
+            paging,
+            chunk,
+        );
+        assert!(reader.report_adaptive_limit_stats);
+        assert!(Arc::ptr_eq(
+            reader.adaptive_limit_controller.as_ref().unwrap(),
+            &c
+        ));
+        assert_eq!(c.ReserveLookup(8), (2, true));
+        c.CompleteLookup(2, 2, 0);
+        assert_eq!(c.Snapshot().lookup_batch_size, batch);
+        assert_eq!(c.Snapshot().lookup_window, window);
+    }
+    let controller =
+        crate::builder::attach_adaptive_limit_lookup_controller(&mut reader, config, true, 32);
     reader.Open().unwrap();
     assert_eq!(reader.Next(1).unwrap().len(), 1);
     assert_eq!(controller.Snapshot().lookup_reserved, 2);

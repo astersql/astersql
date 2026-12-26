@@ -26,7 +26,33 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use astersql_executor_internal_exec::adaptive_limit_controller::{
+    AdaptiveLimitConfig, AdaptiveLimitController,
+};
 use astersql_util_memory::tracker::Tracker;
+
+/// Attach an eligible direct lookup and return the shared controller for LimitExec.
+pub fn attach_adaptive_limit_lookup_controller<B: crate::distsql::DistSqlBackend>(
+    reader: &mut crate::distsql::IndexLookUpExecutor<B>,
+    mut config: AdaptiveLimitConfig,
+    index_paging: bool,
+    init_chunk_size: usize,
+) -> Arc<AdaptiveLimitController> {
+    if index_paging {
+        let floor = (init_chunk_size as u64).min(config.max_lookup_batch_size);
+        if config.initial_lookup_batch_size < floor {
+            config.no_output_lookup_batch_size = floor;
+            config.no_output_lookup_window =
+                floor.wrapping_mul(reader.context.dist_sql_concurrency as u64);
+        }
+    }
+    let controller = Arc::new(AdaptiveLimitController::NewAdaptiveLimitLookupController(
+        config,
+    ));
+    reader.adaptive_limit_controller = Some(Arc::clone(&controller));
+    reader.report_adaptive_limit_stats = true;
+    controller
+}
 
 /// Builder results must expose the same typed Chunk lifecycle consumed by the
 /// statement adapter; a marker-only executor cannot be opened or drained.

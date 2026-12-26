@@ -257,3 +257,44 @@ fn index_lookup_join_can_reopen_after_close() {
     executor.open().unwrap();
     assert_eq!(executor.next(8).unwrap(), [int_row(&[1, 1, 10])]);
 }
+
+#[test]
+fn test_build_task_commit_cd9601b() {
+    use astersql_executor_internal_exec::adaptive_limit_controller::{
+        AdaptiveLimitConfig, AdaptiveLimitController,
+    };
+
+    let controller = Arc::new(AdaptiveLimitController::NewAdaptiveLimitController(
+        AdaptiveLimitConfig {
+            demand_rows: 2,
+            initial_outer_window: 1,
+            max_outer_window: 1,
+            initial_lookup_window: 2,
+            max_lookup_window: 16,
+            initial_lookup_batch_size: 2,
+            max_lookup_batch_size: 8,
+            ..Default::default()
+        },
+    ));
+    let mut join = IndexLookUpJoin::new(
+        OuterCtx {
+            rows: vec![int_row(&[1]), int_row(&[2]), int_row(&[3])],
+            key_columns: vec![0],
+            filters: vec![],
+        },
+        inner_context(vec![int_row(&[1]), int_row(&[2]), int_row(&[3])]),
+        Joiner::new(JoinType::Inner, false, vec![], vec![], None, false, 8).unwrap(),
+        true,
+        4,
+        8,
+    )
+    .unwrap();
+    join.adaptive_limit_controller = Some(Arc::clone(&controller));
+    assert_eq!(join.next(8).unwrap(), [int_row(&[1, 1]), int_row(&[2, 2])]);
+    assert_eq!(join.stats.inner_worker.tasks, 2);
+    let snapshot = controller.Snapshot();
+    assert_eq!(snapshot.outer_fetched, 2);
+    assert_eq!(snapshot.outer_consumed, 2);
+    assert_eq!(snapshot.outer_reserved, 0);
+    assert!(snapshot.stopped);
+}

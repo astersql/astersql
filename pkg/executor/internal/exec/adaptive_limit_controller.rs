@@ -111,6 +111,9 @@ pub struct AdaptiveLimitConfig {
     pub max_lookup_window: u64,
     pub initial_lookup_batch_size: u64,
     pub max_lookup_batch_size: u64,
+    /// Optional floors applied after a window completes without producing rows.
+    pub no_output_lookup_batch_size: u64,
+    pub no_output_lookup_window: u64,
 }
 
 /// Point-in-time controller counters used by tests and runtime diagnostics.
@@ -156,6 +159,8 @@ struct ControllerState {
     lookup_window: u64,
     initial_lookup_batch_size: u64,
     max_lookup_batch_size: u64,
+    no_output_lookup_batch_size: u64,
+    no_output_lookup_window: u64,
     lookup_batch_size: u64,
     lookup_reserved: u64,
     lookup_handles: u64,
@@ -225,6 +230,10 @@ impl AdaptiveLimitController {
             lookup_window: initial_lookup_window,
             initial_lookup_batch_size,
             max_lookup_batch_size,
+            no_output_lookup_batch_size: config
+                .no_output_lookup_batch_size
+                .min(max_lookup_batch_size),
+            no_output_lookup_window: config.no_output_lookup_window.min(max_lookup_window),
             lookup_batch_size: initial_lookup_batch_size,
             lookup_reserved: 0,
             lookup_handles: 0,
@@ -451,7 +460,7 @@ impl AdaptiveLimitController {
             state.lookup_no_output_rows = state
                 .lookup_no_output_rows
                 .saturating_add((handles as u64).max(1));
-            grow_lookup_window_if_drained(&mut state);
+            grow_lookup_window_on_no_output(&mut state);
         }
         drop(state);
         self.lookup_changed.notify_all();
@@ -638,17 +647,25 @@ fn grow_outer_window_if_drained(state: &mut ControllerState) {
     }
 }
 
-fn grow_lookup_window_if_drained(state: &mut ControllerState) {
-    if state.lookup_reserved != 0 || state.lookup_no_output_rows < state.lookup_window {
+fn grow_lookup_window_on_no_output(state: &mut ControllerState) {
+    // Drain the initial probe. Fast growth then counts completed work even during refills.
+    let can_grow_with_in_flight = state.no_output_lookup_batch_size
+        > state.initial_lookup_batch_size
+        && state.lookup_batch_size >= state.no_output_lookup_batch_size;
+    if state.lookup_no_output_rows < state.lookup_window
+        || (state.lookup_reserved != 0 && !can_grow_with_in_flight)
+    {
         return;
     }
-    let next = grow_adaptive_window(state.lookup_window, state.max_lookup_window);
+    let next = grow_adaptive_window(state.lookup_window, state.max_lookup_window)
+        .max(state.no_output_lookup_window);
     if next > state.lookup_window {
         state.lookup_growth_progress = state.lookup_handles;
     }
     state.lookup_window = next;
     state.lookup_batch_size =
-        grow_adaptive_window(state.lookup_batch_size, state.max_lookup_batch_size);
+        grow_adaptive_window(state.lookup_batch_size, state.max_lookup_batch_size)
+            .max(state.no_output_lookup_batch_size);
     state.lookup_no_output_rows = 0;
 }
 

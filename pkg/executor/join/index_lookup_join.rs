@@ -132,14 +132,34 @@ impl OuterWorker {
     }
     /// 切下一批外表行并评估 filter，随后放大下一批 batch。
     pub fn build_task(&mut self, context: &OuterCtx) -> Result<Option<LookUpJoinTask>, String> {
+        self.build_task_with_controller(context, None)
+    }
+
+    fn build_task_with_controller(
+        &mut self,
+        context: &OuterCtx,
+        controller: Option<&AdaptiveLimitController>,
+    ) -> Result<Option<LookUpJoinTask>, String> {
         if self.cursor >= context.rows.len() {
             return Ok(None);
         }
-        // Go buildTask 在计算 requiredRows 前先扩大当前 batch。
-        self.increase_batch_size();
-        let end = (self.cursor + self.batch_size).min(context.rows.len());
+        // The cursor retains excess rows even when the outer reader has a lookup stage.
+        let required = if let Some(controller) = controller {
+            let (reserved, admitted) = controller.ReserveOuter(self.max_batch_size);
+            if !admitted {
+                return Ok(None);
+            }
+            reserved
+        } else {
+            self.increase_batch_size();
+            self.batch_size
+        };
+        let end = self.cursor + required.min(context.rows.len() - self.cursor);
         let mut task = LookUpJoinTask::new(context.rows[self.cursor..end].to_vec());
         self.cursor = end;
+        if let Some(controller) = controller {
+            controller.CommitOuter(required, task.outer_rows.len());
+        }
         // 不满足 filter 的外表行标记为 false，后续不再构造 lookup key。
         for (index, row) in task.outer_rows.iter().enumerate() {
             task.outer_match[index] = filters_match(row, &context.filters)?;
@@ -316,7 +336,12 @@ impl IndexLookUpJoin {
     /// 驱动全部外表任务：inner worker 建 lookup map 后按外表顺序 Joiner 出结果。
     fn execute(&mut self) -> Result<(), String> {
         let start = Instant::now();
-        while let Some(mut task) = self.worker.build_task(&self.outer_context)? {
+        let controller = self.adaptive_limit_controller.as_deref();
+        while let Some(mut task) = self
+            .worker
+            .build_task_with_controller(&self.outer_context, controller)?
+        {
+            let previous_output = self.output.len();
             let inner_start = Instant::now();
             {
                 let worker = InnerWorker {
@@ -348,6 +373,12 @@ impl IndexLookUpJoin {
                     self.joiner
                         .on_miss_match(result.has_null, outer, &mut self.output);
                 }
+            }
+            if let Some(controller) = controller {
+                controller.ObserveJoinProgress(
+                    task.outer_rows.len(),
+                    self.output.len() - previous_output,
+                );
             }
         }
         self.stats.probe += start.elapsed();

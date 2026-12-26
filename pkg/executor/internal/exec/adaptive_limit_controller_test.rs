@@ -34,6 +34,7 @@ fn controller(
         max_lookup_window,
         initial_lookup_batch_size: initial_lookup_window,
         max_lookup_batch_size: max_lookup_window,
+        ..Default::default()
     })
 }
 
@@ -167,6 +168,7 @@ fn bounds_lookup_admission_and_rounds_to_execution_batches() {
         max_lookup_window: 100_000,
         initial_lookup_batch_size: 1024,
         max_lookup_batch_size: 20_000,
+        ..Default::default()
     });
     let snapshot = c.Snapshot();
     assert_eq!(snapshot.lookup_window, 1);
@@ -265,4 +267,123 @@ fn merges_overlapping_lookup_block_intervals() {
     let snapshot = c.Snapshot();
     assert!(snapshot.lookup_admission_blocked > Duration::ZERO);
     assert_eq!(snapshot.lookup_reserved, 0);
+}
+
+fn small_limit_lookup(demand: usize) -> Arc<AdaptiveLimitController> {
+    Arc::new(AdaptiveLimitController::NewAdaptiveLimitLookupController(
+        AdaptiveLimitConfig {
+            demand_rows: demand as u64,
+            initial_lookup_window: demand as u64,
+            max_lookup_window: 5000,
+            initial_lookup_batch_size: demand as u64,
+            max_lookup_batch_size: 1000,
+            no_output_lookup_batch_size: 32,
+            no_output_lookup_window: 160,
+            ..Default::default()
+        },
+    ))
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAdaptiveLimitControllerDirectLookupGrowsOnNoOutput() {
+    for (demand, first_rows) in [(1, 0), (2, 0), (2, 1), (2, 2)] {
+        let c = small_limit_lookup(demand);
+        assert_eq!(c.ReserveLookup(1000), (demand, true));
+        if first_rows == demand {
+            c.CompleteLookup(demand, demand, first_rows);
+            assert!(c.Snapshot().stopped);
+            assert_eq!(c.Snapshot().lookup_reserved, 0);
+            continue;
+        }
+        if first_rows > 0 {
+            c.CompleteLookup(demand, demand, first_rows);
+            let mut remaining = c.Snapshot().lookup_physical_window as usize;
+            let mut pending = Vec::new();
+            while remaining > 0 {
+                let n = remaining.min(demand);
+                assert_eq!(c.ReserveLookup(1000), (n, true));
+                pending.push(n);
+                remaining -= n;
+            }
+            for (i, &n) in pending.iter().enumerate() {
+                c.CompleteLookup(n, n, 0);
+                if i + 1 < pending.len() {
+                    assert_eq!(c.Snapshot().lookup_batch_size, demand as u64);
+                }
+            }
+            assert_eq!(c.ReserveLookup(1000), (32, true));
+        } else {
+            let waiter = Arc::clone(&c);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let join = thread::spawn(move || tx.send(waiter.ReserveLookup(1000)));
+            let start = std::time::Instant::now();
+            while c.Snapshot().lookup_admission_blocked.is_zero() {
+                if start.elapsed() >= Duration::from_secs(1) {
+                    c.Stop();
+                    panic!("lookup did not block on the initial probe");
+                }
+                thread::yield_now();
+            }
+            c.CompleteLookup(demand, demand, 0);
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            if result.is_err() {
+                c.Stop();
+            }
+            join.join().unwrap().unwrap();
+            assert_eq!(result.unwrap(), (32, true));
+        }
+        for _ in 0..4 {
+            assert_eq!(c.ReserveLookup(1000), (32, true));
+        }
+        assert_eq!(c.Snapshot().lookup_reserved, 160);
+        c.CompleteLookup(32, 32, demand - first_rows);
+        assert!(c.Snapshot().stopped);
+        assert_eq!(c.Snapshot().lookup_reserved, 0);
+        c.Reset();
+        assert_eq!(c.ReserveLookup(1000), (demand, true));
+        c.Stop();
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAdaptiveLimitControllerDirectLookupGrowsOnNoOutput_small_limit_sustained_miss_with_in_flight_tasks()
+ {
+    let c = small_limit_lookup(2);
+    assert_eq!(c.ReserveLookup(1000), (2, true));
+    c.CompleteLookup(2, 2, 0);
+    for _ in 0..5 {
+        assert_eq!(c.ReserveLookup(1000), (32, true));
+    }
+    for _ in 0..4 {
+        c.CompleteLookup(32, 32, 0);
+        assert_eq!(c.Snapshot().lookup_batch_size, 32);
+        assert_eq!(c.Snapshot().lookup_window, 160);
+        assert_eq!(c.ReserveLookup(1000), (32, true));
+    }
+    c.CompleteLookup(32, 32, 0);
+    let snapshot = c.Snapshot();
+    assert_eq!(snapshot.lookup_reserved, 128);
+    assert_eq!(snapshot.lookup_window, 320);
+    assert_eq!(snapshot.lookup_batch_size, 64);
+    assert_eq!(c.ReserveLookup(1000), (64, true));
+    assert_eq!(c.Snapshot().lookup_reserved, 192);
+    c.Stop();
+}
+
+#[test]
+fn direct_lookup_drains_initial_probe_even_after_refill() {
+    let c = small_limit_lookup(2);
+    assert_eq!(c.ReserveLookup(1), (1, true));
+    assert_eq!(c.ReserveLookup(1), (1, true));
+    c.CompleteLookup(1, 1, 0);
+    assert_eq!(c.ReserveLookup(1), (1, true));
+    c.CompleteLookup(1, 1, 0);
+    assert_eq!(c.Snapshot().lookup_batch_size, 2);
+    assert_eq!(c.Snapshot().lookup_window, 2);
+    c.CompleteLookup(1, 1, 0);
+    assert_eq!(c.Snapshot().lookup_batch_size, 32);
+    assert_eq!(c.Snapshot().lookup_window, 160);
+    c.Stop();
 }

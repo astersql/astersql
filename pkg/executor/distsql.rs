@@ -628,6 +628,11 @@ impl<B: DistSqlBackend> IndexLookUpExecutor<B> {
         let cancelled = Arc::clone(&self.cancelled);
         let stats = Arc::clone(&self.stats);
         let adaptive_limit_controller = self.adaptive_limit_controller.clone();
+        let max_batch_size = if adaptive_limit_controller.is_some() {
+            self.max_batch_size.max(1)
+        } else {
+            1024
+        };
         let check_index_value = self.check_index_value.is_some();
         let index_error_tx = result_tx.clone();
         // index worker：扫索引抽 handle，按批 dispatch 到 table_tx。
@@ -644,7 +649,7 @@ impl<B: DistSqlBackend> IndexLookUpExecutor<B> {
                 check_index_value,
                 pushed_limit: limit,
                 batch_size: init_batch_size.max(1),
-                max_batch_size: 1024,
+                max_batch_size,
                 scanned_keys: 0,
                 stats,
                 adaptive_limit_controller,
@@ -988,7 +993,8 @@ impl<B: DistSqlBackend> indexWorker<B> {
         while cursor < rows.len() && !self.limitReached() {
             let mut reservation = 0;
             if let Some(controller) = &self.adaptive_limit_controller {
-                let (reserved, admitted) = controller.ReserveLookup(self.batch_size);
+                // A blocked reservation must use the controller's batch size at wake-up.
+                let (reserved, admitted) = controller.ReserveLookup(self.max_batch_size);
                 if !admitted {
                     break;
                 }
