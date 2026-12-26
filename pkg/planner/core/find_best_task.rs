@@ -1485,9 +1485,14 @@ pub fn exploreEnforcedPlan(ds: &DataSource) -> bool {
     !ds.sample && !ds.memory_db
 }
 
+fn accessesExtraCommitTSColumn(ds: &DataSource) -> bool {
+    ds.columns
+        .contains(&(model_dependency::ExtraCommitTSID as usize))
+}
+
 /// 路径是否可实现为 PointGet。
 pub fn isPointGetPath(ds: &DataSource, path: &AccessPath) -> bool {
-    if path.ranges.is_empty() {
+    if path.ranges.is_empty() || accessesExtraCommitTSColumn(ds) {
         return false;
     }
     if !path.is_int_handle {
@@ -1601,7 +1606,8 @@ pub fn convertToIndexScan(
     prop: &PhysicalProperty,
     candidate: &candidatePath,
 ) -> Task {
-    if prop.task_type == TaskType::Mpp
+    if (candidate.path.is_single_scan && accessesExtraCommitTSColumn(ds))
+        || prop.task_type == TaskType::Mpp
         || candidate.path.index.is_none()
         || (!prop.is_sort_empty() && !candidate.matchPropResult.matched())
         || (prop.is_sort_empty() && candidate.path.force_keep_order)
@@ -1708,7 +1714,8 @@ pub fn convertToIndexMergeScan(
     prop: &PhysicalProperty,
     candidate: &candidatePath,
 ) -> Task {
-    if candidate.path.partial_index_paths.is_empty()
+    if accessesExtraCommitTSColumn(ds)
+        || candidate.path.partial_index_paths.is_empty()
         || prop.task_type == TaskType::Mpp
         || (!prop.is_sort_empty() && !candidate.matchPropResult.matched())
     {

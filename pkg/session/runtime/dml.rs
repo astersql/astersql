@@ -4634,6 +4634,21 @@ impl ConcreteSession {
         } else {
             None
         };
+        // Only the read schema includes the MVCC column. Encoding mutations
+        // and maintaining indexes must use the physical table metadata.
+        let mut refs = CommitTsReferences::default();
+        for expr in plan
+            .Predicate
+            .iter()
+            .chain(plan.Order.iter().map(|item| &item.Expr))
+            .chain(plan.Assignments.iter().map(|(_, expr)| expr))
+        {
+            ast::Node::accept(expr, &mut refs);
+        }
+        let mut scan_table = std::borrow::Cow::Borrowed(&table);
+        if !refs.is_empty() {
+            refs.add_to_scan(scan_table.to_mut(), &plan.Table)?;
+        }
         let mlog = RuntimeMLog::for_table(self, database, &table, flags)?;
         self.record_transaction_table_write(&table);
         let statement_timestamp = self.mysql_statement_timestamp();
@@ -4698,9 +4713,9 @@ impl ConcreteSession {
         };
         if lock_updates {
             let rows = if let Some(ranges) = primary_key_ranges.as_deref() {
-                self.scan_latest_with_transaction_overlay_ranges(&table, ranges)?
+                self.scan_latest_with_transaction_overlay_ranges(&scan_table, ranges)?
             } else {
-                self.scan_latest_with_transaction_overlay(&table)?
+                self.scan_latest_with_transaction_overlay(&scan_table)?
             };
             let candidates = select_candidates(rows)?;
             let domain_id = Arc::as_ptr(&self.domain) as usize;
@@ -4733,14 +4748,14 @@ impl ConcreteSession {
         }
         let stats_before_with_handles = if lock_updates {
             if let Some(ranges) = primary_key_ranges.as_deref() {
-                self.scan_latest_with_transaction_overlay_ranges(&table, ranges)?
+                self.scan_latest_with_transaction_overlay_ranges(&scan_table, ranges)?
             } else {
-                self.scan_latest_with_transaction_overlay(&table)?
+                self.scan_latest_with_transaction_overlay(&scan_table)?
             }
         } else if let Some(ranges) = primary_key_ranges.as_deref() {
-            self.scan_registered_table_ranges(&table, ranges)?
+            self.scan_registered_table_ranges(&scan_table, ranges)?
         } else {
-            self.scan_registered_table(&table)?
+            self.scan_registered_table(&scan_table)?
         };
         let selected_keys = select_candidates(stats_before_with_handles.clone())?
             .into_iter()
@@ -5432,97 +5447,118 @@ impl ConcreteSession {
             .first()
             .copied()
             .ok_or_else(|| SessionError::new("UPDATE join has no target table"))?;
-        let database = if target_source.Source.Schema.L.is_empty() {
-            self.current_database()
-        } else {
-            target_source.Source.Schema.L.clone()
+        // All RHS values must refer to the same pre-update record versions.
+        // Collect mutations for both sides before committing either target.
+        let joined = {
+            let _scope = self.source_commit_ts_scope(statement);
+            self.execute_insert_select_join(&table_refs.TableRefs)?
         };
-        let (_, table) = self
-            .mdl_stats_table(&database, &target_source.Source.Name.L)
-            .ok_or_else(|| {
-                SessionError::new(format!("unknown DML table {}", target_source.Source.Name.O))
-            })?;
-        let qualifier = if target_source.AsName.L.is_empty() {
-            target_source.Source.Name.L.as_str()
-        } else {
-            target_source.AsName.L.as_str()
-        };
-        let flags = self.dml_type_flags();
-        let mlog = RuntimeMLog::for_table(self, &database, &table, flags)?;
-        let stats_before = self
-            .scan_registered_table(&table)?
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect::<Vec<_>>();
-        let joined = self.execute_insert_select_join(&table_refs.TableRefs)?;
         let mut mutations = Vec::new();
-        let mut updated_rows = stats_before.clone();
-        let mut updated_keys = HashSet::new();
+        let mut lock_keys = Vec::new();
+        let mut stats = Vec::new();
         let mut affected_rows = 0_u64;
-        for joined_row in joined.rows {
-            if let Some(predicate) = statement.Where.as_ref()
-                && !self.insert_select_predicate(predicate, &joined_row)?
-            {
+        let mut matched_rows = 0_u64;
+        for (position, source) in sources.iter().copied().enumerate() {
+            let alias = if source.AsName.L.is_empty() {
+                &source.Source.Name.L
+            } else {
+                &source.AsName.L
+            };
+            let assignments = statement
+                .List
+                .iter()
+                .filter(|assignment| {
+                    let name = &assignment.Column.Table.L;
+                    if name.is_empty() {
+                        position == 0
+                    } else {
+                        name == alias
+                    }
+                })
+                .collect::<Vec<_>>();
+            if assignments.is_empty() {
                 continue;
             }
-            let original = Self::relational_join_target_row(&table, qualifier, &joined_row);
-            let (old_key, _) = encode_relational_row(&table, &original, flags)?;
-            if !updated_keys.insert(old_key.0.clone()) {
-                continue;
-            }
-            let mut updated = original.clone();
-            for assignment in &statement.List {
-                if !assignment.Column.Table.L.is_empty()
-                    && assignment.Column.Table.L != qualifier
-                    && assignment.Column.Table.L != target_source.Source.Name.L
+            let database = if source.Source.Schema.L.is_empty() {
+                self.current_database()
+            } else {
+                source.Source.Schema.L.clone()
+            };
+            let (_, table) = self
+                .mdl_stats_table(&database, &source.Source.Name.L)
+                .ok_or_else(|| {
+                    SessionError::new(format!("unknown DML table {}", source.Source.Name.O))
+                })?;
+            let flags = self.dml_type_flags();
+            let mlog = RuntimeMLog::for_table(self, &database, &table, flags)?;
+            let stats_before = self
+                .scan_registered_table(&table)?
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>();
+            let mut updated_rows = stats_before.clone();
+            let mut updated_keys = HashSet::new();
+            for joined_row in &joined.rows {
+                if let Some(predicate) = statement.Where.as_ref()
+                    && !self.insert_select_predicate(predicate, joined_row)?
                 {
                     continue;
                 }
-                let value =
-                    self.relational_query_expression_value(&assignment.Expr, &joined_row, None)?;
-                updated.insert(assignment.Column.Name.L.clone(), value);
-            }
-            self.evaluate_generated_columns(&table, &mut updated)?;
-            if updated == original {
-                continue;
-            }
-            let (new_key, new_value) =
-                self.encode_relational_row_for_write(&table, &updated, flags)?;
-            if new_key != old_key {
-                mutations.push((old_key, None));
-            }
-            mutations.extend(relational_index_mutations(
-                &table,
-                Some(&original),
-                Some(&updated),
-                flags,
-            )?);
-            mutations.push((new_key, Some(new_value)));
-            if let Some(mlog) = &mlog
-                && mlog.tracked_changed(&table, &original, &updated)
-            {
-                mlog.append(
+                let original = Self::relational_join_target_row(&table, alias, joined_row);
+                let (old_key, _) = encode_relational_row(&table, &original, flags)?;
+                if !updated_keys.insert(old_key.0.clone()) {
+                    continue;
+                }
+                let mut updated = original.clone();
+                for assignment in &assignments {
+                    let value =
+                        self.relational_query_expression_value(&assignment.Expr, joined_row, None)?;
+                    updated.insert(assignment.Column.Name.L.clone(), value);
+                }
+                self.evaluate_generated_columns(&table, &mut updated)?;
+                if updated == original {
+                    continue;
+                }
+                let (new_key, new_value) =
+                    self.encode_relational_row_for_write(&table, &updated, flags)?;
+                if new_key != old_key {
+                    mutations.push((old_key, None));
+                }
+                mutations.extend(relational_index_mutations(
                     &table,
-                    &original,
-                    astersql_table::mview_log::MLogDMLType::Update,
-                    -1,
-                    &mut mutations,
-                )?;
-                mlog.append(
-                    &table,
-                    &updated,
-                    astersql_table::mview_log::MLogDMLType::Update,
-                    1,
-                    &mut mutations,
-                )?;
+                    Some(&original),
+                    Some(&updated),
+                    flags,
+                )?);
+                mutations.push((new_key, Some(new_value)));
+                if let Some(mlog) = &mlog
+                    && mlog.tracked_changed(&table, &original, &updated)
+                {
+                    mlog.append(
+                        &table,
+                        &original,
+                        astersql_table::mview_log::MLogDMLType::Update,
+                        -1,
+                        &mut mutations,
+                    )?;
+                    mlog.append(
+                        &table,
+                        &updated,
+                        astersql_table::mview_log::MLogDMLType::Update,
+                        1,
+                        &mut mutations,
+                    )?;
+                }
+                if let Some(row) = updated_rows.iter_mut().find(|row| **row == original) {
+                    *row = updated;
+                }
+                affected_rows += 1;
             }
-            if let Some(row) = updated_rows.iter_mut().find(|row| **row == original) {
-                *row = updated;
-            }
-            affected_rows += 1;
+            Self::validate_unique_indexes(&table, updated_rows.iter(), flags)?;
+            matched_rows += updated_keys.len() as u64;
+            lock_keys.extend(unique_lock_keys_for_rows(&table, updated_rows.iter()));
+            stats.push((table, stats_before));
         }
-        Self::validate_unique_indexes(&table, updated_rows.iter(), flags)?;
-        let matched_rows = updated_keys.len() as u64;
         let reported_affected_rows = if self.state.borrow().client_capability
             & astersql_parser_mysql::r#const::ClientFoundRows
             != 0
@@ -5535,7 +5571,7 @@ impl ConcreteSession {
             &target_source.Source.Name.L,
             "Update",
             mutations,
-            unique_lock_keys_for_rows(&table, updated_rows.iter()),
+            lock_keys,
             reported_affected_rows,
             0,
             0,
@@ -5545,17 +5581,15 @@ impl ConcreteSession {
         self.state.borrow_mut().last_message = format!(
             "Rows matched: {matched_rows}  Changed: {affected_rows}  Warnings: {warning_count}"
         );
-        let stats_after = self
-            .scan_registered_table(&table)?
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect::<Vec<_>>();
-        self.record_relational_stats(
-            &target_source.Source.Name.L,
-            &table,
-            &stats_before,
-            &stats_after,
-        )
+        for (table, stats_before) in stats {
+            let stats_after = self
+                .scan_registered_table(&table)?
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>();
+            self.record_relational_stats(&table.Name.L, &table, &stats_before, &stats_after)?;
+        }
+        Ok(())
     }
 
     /// 执行关系型 DELETE 计划。
@@ -5587,6 +5621,20 @@ impl ConcreteSession {
         } else {
             None
         };
+        // Only the read schema includes the MVCC column. Encoding mutations
+        // and maintaining indexes must use the physical table metadata.
+        let mut refs = CommitTsReferences::default();
+        for expr in plan
+            .Predicate
+            .iter()
+            .chain(plan.Order.iter().map(|item| &item.Expr))
+        {
+            ast::Node::accept(expr, &mut refs);
+        }
+        let mut scan_table = std::borrow::Cow::Borrowed(&table);
+        if !refs.is_empty() {
+            refs.add_to_scan(scan_table.to_mut(), &plan.Table)?;
+        }
         let mlog = RuntimeMLog::for_table(self, database, &table, flags)?;
         self.record_transaction_table_write(&table);
         let matches_plan = |row: &HashMap<String, Option<String>>| -> SessionResult<bool> {
@@ -5613,7 +5661,7 @@ impl ConcreteSession {
         };
         let mut stats_before_with_handles = match self.pg_move_source_rows(table.ID, "delete") {
             Some(rows) => rows,
-            None => self.scan_registered_table(&table)?,
+            None => self.scan_registered_table(&scan_table)?,
         };
         let mut candidates = stats_before_with_handles
             .iter()
@@ -5650,7 +5698,7 @@ impl ConcreteSession {
             )?;
             // A concurrent UPDATE may commit while DELETE waits for the record.
             // Build deletions from the current row, including its new index keys.
-            stats_before_with_handles = self.scan_latest_with_transaction_overlay(&table)?;
+            stats_before_with_handles = self.scan_latest_with_transaction_overlay(&scan_table)?;
         }
         let stats_before = stats_before_with_handles
             .iter()

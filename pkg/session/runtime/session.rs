@@ -722,6 +722,7 @@ pub struct ConcreteSessionInner {
         RefCell<HashMap<String, super::system_session::SystemSessionLease>>,
     pub(super) sql_dialect: ast::SqlDialect,
     pub(super) calculating_found_rows: Cell<bool>,
+    pub(super) source_commit_ts: RefCell<CommitTsReferences>,
     pub(super) statement_ru_scope_depth: Cell<usize>,
     pub(super) statement_ru_pending:
         RefCell<Option<super::typed_adapter_bridge::PendingStatementRU>>,
@@ -1962,6 +1963,7 @@ impl ConcreteSession {
                 mdl_metadata_error: RefCell::new(None),
                 mdl_databases: RefCell::new(HashMap::new()),
                 mdl_autocommit_write: std::cell::Cell::new(false),
+                source_commit_ts: RefCell::default(),
                 mdl_tables: RefCell::new(HashMap::new()),
                 cte_scopes: RefCell::new(Vec::new()),
                 pg_move_read_view: RefCell::new(None),

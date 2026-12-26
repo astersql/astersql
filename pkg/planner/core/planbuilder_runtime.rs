@@ -1087,6 +1087,8 @@ impl PlanBuilder {
         node.with_node(|statement| {
             crate::calc_found_rows::preprocess(Some(self.ctx.GetSessionVars()), statement)
                 .map_err(|err| expression::errors::New(err.to_string()))?;
+            crate::preprocess::checkCommitTSWrite(statement)
+                .map_err(|err| expression::errors::New(err.to_string()))?;
             if let Some(insert) = statement.as_any().downcast_ref::<ast::InsertStmt>() {
                 return self
                     .buildInsert(ctx, insert)
@@ -1174,12 +1176,8 @@ impl PlanBuilder {
         // Go inserts this projection after WHERE/ORDER/LIMIT to freeze the
         // update input's column order before assignment rewriting.
         let frozen_columns = logical.Schema().Columns.clone();
-        for column in &frozen_columns {
-            self.ctx
-                .GetSessionVars()
-                .StmtCtx
-                .InsertLogicalPlanColumnReference(column.UniqueID as i32);
-        }
+        let mut updated_aliases = HashSet::new();
+        let mut referenced_ids = HashSet::new();
         let frozen_names = logical.OutputNames().Shallow();
         let frozen_expressions = expression::Column2Exprs(&frozen_columns);
         let mut projection = logicalop::LogicalProjection {
@@ -1202,6 +1200,9 @@ impl PlanBuilder {
                     ])
                 })?;
             let column = logical.Schema().Columns[target].Clone();
+            if let Some(Some(name)) = logical.OutputNames().0.get(target) {
+                updated_aliases.insert(name.TblName.L.clone());
+            }
             let (rewritten, rewritten_plan) = crate::expression_rewriter::rewrite(
                 self,
                 crate::context::TODOArc(),
@@ -1215,10 +1216,7 @@ impl PlanBuilder {
                 expression::errors::New("UPDATE assignment produced no scalar value")
             })?;
             for referenced in expression::ExtractColumns(expression.as_ref()) {
-                self.ctx
-                    .GetSessionVars()
-                    .StmtCtx
-                    .InsertLogicalPlanColumnReference(referenced.UniqueID as i32);
+                referenced_ids.insert(referenced.UniqueID);
             }
             all_assignments_are_constant &= expression.ConstLevel() != expression::ConstNone;
             ordered_list.push(expression::Assignment {
@@ -1227,6 +1225,53 @@ impl PlanBuilder {
                 Expr: expression,
                 LazyErr: None,
             });
+        }
+        // Resolve all RHS expressions before pruning the frozen row. The
+        // timestamp is readable but is never part of an alias's writable row.
+        let mut columns = Vec::new();
+        let mut names = Vec::new();
+        let mut exprs = Vec::new();
+        let projection = logical
+            .as_any()
+            .downcast_ref::<logicalop::LogicalProjection>();
+        for (i, col) in logical.Schema().Columns.iter().enumerate() {
+            let name = logical.OutputNames().0.get(i).cloned().flatten();
+            let updated = name
+                .as_ref()
+                .is_some_and(|n| updated_aliases.contains(&n.TblName.L));
+            if referenced_ids.contains(&col.UniqueID)
+                || (updated && col.ID != expression::model::ExtraCommitTSID)
+            {
+                self.ctx
+                    .GetSessionVars()
+                    .StmtCtx
+                    .InsertLogicalPlanColumnReference(col.UniqueID as i32);
+                columns.push(col.Clone());
+                names.push(name);
+                if let Some(proj) = projection {
+                    exprs.push(proj.Exprs[i].clone());
+                }
+            }
+        }
+        if columns.len() < logical.Schema().Len() {
+            if let Some(proj) = logical
+                .as_any_mut()
+                .downcast_mut::<logicalop::LogicalProjection>()
+            {
+                proj.Exprs = exprs;
+                proj.SetSchema(expression::NewSchema(columns));
+                proj.SetOutputNames(expression::types::NameSlice(names));
+            } else {
+                let mut proj = logicalop::LogicalProjection {
+                    Exprs: expression::Column2Exprs(&columns),
+                    ..Default::default()
+                }
+                .Init(self.ctx.clone(), 0);
+                proj.SetSchema(expression::NewSchema(columns));
+                proj.SetOutputNames(expression::types::NameSlice(names));
+                proj.SetChildren(vec![logical]);
+                logical = Box::new(proj);
+            }
         }
         let output_names = logical.OutputNames().Shallow();
         // Go keeps the freeze projection through UPDATE subplan optimization;

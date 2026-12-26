@@ -7798,6 +7798,19 @@ impl ConcreteSession {
                                 || candidate.table_as_name.L == column.Table.L)
                     });
                     let Some(candidate) = candidates.next() else {
+                        if column.Name.L == astersql_meta_model::ExtraCommitTSName.L
+                            && !source_fields.is_empty()
+                        {
+                            result.push(ConcreteResultField {
+                                column: astersql_meta_model::NewExtraCommitTSColInfo(),
+                                column_as_name: ast::NewCIStr(&output),
+                                table_name: column.Table.clone(),
+                                table_as_name: column.Table.clone(),
+                                db_name: ast::NewCIStr(&self.current_database()),
+                                column_origin: None,
+                            });
+                            continue;
+                        }
                         if column.Name.L == "_tidb_rowid" {
                             result.push(ConcreteResultField {
                                 column: astersql_meta_model::ColumnInfo {
@@ -8794,7 +8807,10 @@ impl ConcreteSession {
                 database, source.Source.Name.O
             )));
         };
-        if let Some(primary_key) = table.GetPkColInfo()
+        let commit_ts_refs = CommitTsReferences::collect(statement);
+        let reads_commit_ts = commit_ts_refs.add_to_scan(&mut table, &source.AsName.L)?;
+        if !reads_commit_ts
+            && let Some(primary_key) = table.GetPkColInfo()
             && statement.Where.as_ref().is_some_and(|predicate| {
                 predicate_contains_point_equality(predicate, &primary_key.Name.L)
             })
@@ -8886,6 +8902,8 @@ impl ConcreteSession {
                     right_database, right_source.Source.Name.O
                 )));
             };
+            let mut right_table = right_table;
+            commit_ts_refs.add_to_scan(&mut right_table, &right_source.AsName.L)?;
             Some(right_table)
         } else {
             None
@@ -8998,12 +9016,15 @@ impl ConcreteSession {
                     .flatten()
             })
             .map(|mut access| {
-                if has_lock {
+                if has_lock || reads_commit_ts {
                     access.covering = false;
                 }
                 access
             });
-        let index_merge_access = if uses_mv_index_merge {
+        let index_merge_access = if reads_commit_ts {
+            self.check_commit_ts_merge(&table, statement)?;
+            None
+        } else if uses_mv_index_merge {
             mv_index_merge
         } else if primary_key_access_ranges.is_none() && secondary_index_access.is_none() {
             self.relational_index_merge_access(&table, statement)?
@@ -9216,10 +9237,11 @@ impl ConcreteSession {
                 statement.Where.as_ref(),
                 index_merge_embedded_window,
             )?
-        } else if let Some(access) = secondary_index_access
-            .as_ref()
-            .filter(|access| uses_hinted_timestamp_index || access.ranges.len() > 1)
-        {
+        } else if let Some(access) = secondary_index_access.as_ref().filter(|access| {
+            (reads_commit_ts && self.state.borrow().transaction.is_none())
+                || uses_hinted_timestamp_index
+                || access.ranges.len() > 1
+        }) {
             self.scan_registered_table_at_with_index_window(
                 &table,
                 statement_read_ts,

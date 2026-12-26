@@ -308,11 +308,6 @@ impl ChunkDecoder {
         for colIdx in 0..self.decoder.columns.len() {
             let col = &self.decoder.columns[colIdx];
             if col.ID == model::ExtraCommitTSID {
-                // ExtraCommitTSID 出现时 Go 通过 intest.Assert 要求 commitTS 有效；Release 下仍按值决定追加 NULL。
-                intest::Assert(
-                    commitTS > 0,
-                    &["commitTS should be valid if ExtraCommitTSID exists".into()],
-                );
                 if commitTS > 0 {
                     chk.AppendUint64(colIdx, commitTS);
                 } else {

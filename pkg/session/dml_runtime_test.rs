@@ -2472,3 +2472,135 @@ fn dxf_metadata_case_selects_binary_literal_without_utf8_conversion() {
         matches!(&value.Datum, astersql_parser_ast::ValueDatum::HexLiteral(bytes) if bytes == &[0, 255, 123, 125])
     );
 }
+
+#[test]
+fn TestMViewCommitTSAccessIndependentOfMViewEnable() {
+    let session = canonical_mlog_session();
+    for sql in [
+        "set tidb_mview_enable=on",
+        "create table t_mlog_commit_ts_gate (a int primary key, b int)",
+        "create materialized view log on t_mlog_commit_ts_gate (a,b)",
+        "insert into t_mlog_commit_ts_gate values (1,10)",
+    ] {
+        session.execute(sql).unwrap();
+    }
+    let scalar = |sql: &str| {
+        let mut rows = session.execute(sql).unwrap().remove(0);
+        rows.Next().unwrap().unwrap()[0].clone()
+    };
+    let count = "select count(*) from `$mlog$t_mlog_commit_ts_gate`";
+    let read = "select _tidb_commit_ts > 0 from `$mlog$t_mlog_commit_ts_gate`";
+    assert_eq!(scalar(read), "1");
+    session.execute("set tidb_mview_enable=off").unwrap();
+    assert_eq!(scalar(read), "1");
+    session
+        .execute("delete from t_mlog_commit_ts_gate where _tidb_commit_ts = 0")
+        .unwrap();
+    assert_eq!(scalar("select count(*) from t_mlog_commit_ts_gate"), "1");
+    session.execute("set tidb_mview_enable=on").unwrap();
+    let maintenance = ConcreteSession::new(Arc::clone(session.domain()));
+    maintenance.SetInRestrictedSQL(true);
+    maintenance.SetInMViewMaintenance(true);
+    maintenance
+        .execute("delete from test.`$mlog$t_mlog_commit_ts_gate` where _tidb_commit_ts = 0")
+        .unwrap();
+    assert_eq!(scalar(count), "1");
+    maintenance
+        .execute("delete from test.`$mlog$t_mlog_commit_ts_gate` where _tidb_commit_ts > 0 limit 1")
+        .unwrap();
+    assert_eq!(scalar(count), "0");
+    session
+        .execute("insert into t_mlog_commit_ts_gate values (2,20)")
+        .unwrap();
+    session
+        .execute("purge materialized view log on t_mlog_commit_ts_gate")
+        .unwrap();
+    assert_eq!(scalar(count), "0");
+}
+
+#[test]
+fn commit_ts_projection_predicate_assignment_and_delete() {
+    let session = concrete_session();
+    session
+        .execute("create table t_commit_ts (a int primary key, b int, index idx_b(b))")
+        .unwrap();
+    session
+        .execute("insert into t_commit_ts values (1,1),(2,2)")
+        .unwrap();
+    for mode in ["off", "on"] {
+        session
+            .execute(&format!("set tidb_mview_enable={mode}"))
+            .unwrap();
+        for sql in [
+            "select _tidb_commit_ts > 0 from t_commit_ts where a = 1",
+            "select _tidb_commit_ts > 0 from t_commit_ts use index(idx_b) where b = 1",
+        ] {
+            let mut rows = session.execute(sql).unwrap().remove(0);
+            assert_eq!(rows.Next().unwrap().unwrap(), ["1"], "{mode} {sql}");
+        }
+        assert!(
+            session
+                .execute("update t_commit_ts set _tidb_commit_ts=1")
+                .is_err()
+        );
+    }
+    session
+        .execute("update t_commit_ts set b=b+10 where a=1 and _tidb_commit_ts>0")
+        .unwrap();
+    session
+        .execute("update t_commit_ts set b=20+(_tidb_commit_ts>0) where a=2")
+        .unwrap();
+    session
+        .execute("update t_commit_ts set b=b+100 where _tidb_commit_ts=0")
+        .unwrap();
+    let mut rows = session
+        .execute("select * from t_commit_ts order by a")
+        .unwrap()
+        .remove(0);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["1", "11"]);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["2", "21"]);
+    session
+        .execute("create table t_commit_ts_copy (a int, ts bigint unsigned)")
+        .unwrap();
+    session.execute("insert into t_commit_ts_copy select a, _tidb_commit_ts from t_commit_ts where _tidb_commit_ts > 0").unwrap();
+    let mut rows = session
+        .execute("select a, ts > 0 from t_commit_ts_copy order by a")
+        .unwrap()
+        .remove(0);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["1", "1"]);
+    assert_eq!(rows.Next().unwrap().unwrap(), ["2", "1"]);
+    session.execute("update t_commit_ts_copy set ts=0").unwrap();
+    session.execute("update t_commit_ts t join t_commit_ts_copy s on t.a=s.a set t.b=10+(s._tidb_commit_ts>0), s.ts=t._tidb_commit_ts").unwrap();
+    assert_eq!(
+        session
+            .execute("select count(*) from t_commit_ts_copy where ts>0")
+            .unwrap()
+            .remove(0)
+            .Next()
+            .unwrap()
+            .unwrap(),
+        ["2"]
+    );
+    assert_eq!(
+        session
+            .execute("select count(*) from t_commit_ts where b=11")
+            .unwrap()
+            .remove(0)
+            .Next()
+            .unwrap()
+            .unwrap(),
+        ["2"]
+    );
+    for (predicate, count) in [("=0", "2"), (">0 limit 1", "1"), (">0", "0")] {
+        session
+            .execute(&format!(
+                "delete from t_commit_ts where _tidb_commit_ts{predicate}"
+            ))
+            .unwrap();
+        let mut rows = session
+            .execute("select count(*) from t_commit_ts")
+            .unwrap()
+            .remove(0);
+        assert_eq!(rows.Next().unwrap().unwrap(), [count]);
+    }
+}

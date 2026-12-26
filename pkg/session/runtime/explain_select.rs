@@ -3652,6 +3652,25 @@ impl ConcreteSession {
                         })
                 }));
         self.collect_statement_predicate_stats(statement)?;
+        // Bypass the point and covering-index shortcuts. EXPLAIN must use
+        // the same pruned record schema as the physical optimizer.
+        if !CommitTsReferences::collect(statement).is_empty() {
+            if let Some(from) = statement.From.as_ref()
+                && from.TableRefs.Right.is_none()
+                && let Some(ast::ResultSetNode::TableSource(source)) =
+                    from.TableRefs.Left.as_deref()
+            {
+                let database = if source.Source.Schema.L.is_empty() {
+                    self.current_database()
+                } else {
+                    source.Source.Schema.L.clone()
+                };
+                if let Some(table) = self.resolve_runtime_table(&database, &source.Source.Name.L) {
+                    self.check_commit_ts_merge(&table, statement)?;
+                }
+            }
+            return self.explain_optimized_relational_select(statement_sql);
+        }
         if format.eq_ignore_ascii_case("plan_tree")
             && let Some(plan) = self.outer2inner_compat_plan(&normalized_statement_sql)
         {

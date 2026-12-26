@@ -1520,5 +1520,7 @@ fn TestDecodeWithCommitTS() {
     let decoded = decode_chunk(&data, &encoded, vec![-1], None, 123_456, None);
     assert_eq!("test1", decoded[0].GetString());
     assert_eq!(123_456, decoded[1].GetUint64());
+    let missing = decode_chunk(&data, &encoded, vec![-1], None, 0, None);
+    assert!(missing[1].IsNull());
     assert_eq!("test2", decoded[2].GetString());
 }

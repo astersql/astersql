@@ -979,3 +979,93 @@ fn expression_index_merge_sort_preserves_nullability_and_branch_columns() {
     );
     assert_eq!(candidate.matchedSortCols, vec![27]);
 }
+
+#[test]
+fn TestTiFlashExtraColumnPruneCommitTS() {
+    use crate::find_best_task::*;
+    let ts = model_dependency::ExtraCommitTSID as usize;
+    let ds = DataSource {
+        columns: vec![ts],
+        ..Default::default()
+    };
+    let prop = PhysicalProperty::default();
+    let mut path = AccessPath {
+        is_int_handle: true,
+        ..Default::default()
+    };
+    for store in [StoreType::TiKv, StoreType::TiFlash] {
+        path.store = Some(store);
+        let task = convertToTableScan(&ds, &prop, &getTableCandidate(&ds, &path, &prop));
+        assert_eq!(root_plan(&task).kind, PlanKind::TableScan);
+        assert_eq!(root_plan(&task).store, store);
+    }
+    path.table_filters.push(Expression {
+        name: "_tidb_commit_ts > 0".into(),
+        column: Some(ts),
+        ..Default::default()
+    });
+    let cop = PhysicalProperty {
+        task_type: TaskType::CopSingleRead,
+        ..Default::default()
+    };
+    let task = convertToTableScan(&ds, &cop, &getTableCandidate(&ds, &path, &cop));
+    let Task::Cop {
+        table_plan: Some(filter),
+        store: StoreType::TiFlash,
+        ..
+    } = task
+    else {
+        panic!("expected TiFlash cop task");
+    };
+    assert_eq!(filter.kind, PlanKind::Selection);
+    assert_eq!(filter.conditions[0].column, Some(ts));
+    assert_eq!(filter.children[0].store, StoreType::TiFlash);
+    path.table_filters.clear();
+    path.store = Some(StoreType::TiKv);
+    for id in [1, 2] {
+        path.ranges.push(Range {
+            low: vec![Datum::Int(id)],
+            high: vec![Datum::Int(id)],
+            ..Default::default()
+        });
+        assert!(isPointGetPath(&DataSource::default(), &path));
+        assert!(!isPointGetPath(&ds, &path));
+        let mut input = ds.clone();
+        input.paths.push(path.clone());
+        let task = findBestTask4LogicalDataSource(&input, &prop, 1);
+        assert_eq!(root_plan(&task).kind, PlanKind::TableScan);
+        assert_eq!(root_plan(&task).ranges, path.ranges.len());
+    }
+    path.is_int_handle = false;
+    path.index = Some(IndexInfo {
+        columns: vec![2],
+        prefix_lengths: vec![None],
+        unique: false,
+        global: false,
+        multi_valued: false,
+        vector: false,
+    });
+    path.is_single_scan = true;
+    assert!(convertToIndexScan(&ds, &prop, &getIndexCandidate(&ds, &path, &prop)).is_invalid());
+    path.is_single_scan = false;
+    let lookup = PhysicalProperty {
+        task_type: TaskType::CopMultiRead,
+        ..Default::default()
+    };
+    assert!(matches!(
+        convertToIndexScan(&ds, &lookup, &getIndexCandidate(&ds, &path, &lookup)),
+        Task::Cop {
+            index_plan: Some(_),
+            table_plan: Some(_),
+            ..
+        }
+    ));
+    let merge = AccessPath {
+        partial_index_paths: vec![path.clone(), path],
+        ..Default::default()
+    };
+    assert!(
+        convertToIndexMergeScan(&ds, &prop, &getIndexMergeCandidate(&ds, &merge, &prop))
+            .is_invalid()
+    );
+}

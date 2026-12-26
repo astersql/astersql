@@ -182,9 +182,9 @@ impl TypedKVScan {
                 } else if legacy_point_row {
                     decoded.remove(&column.ID).unwrap_or_default()
                 } else {
-                    return Err(errors::New(
-                        "MV source record commit timestamp is unavailable",
-                    ));
+                    // Zero is the missing MVCC timestamp sentinel, including
+                    // rows read from the transaction's own write buffer.
+                    Default::default()
                 }
             } else {
                 decoded.remove(&column.ID).unwrap_or_default()

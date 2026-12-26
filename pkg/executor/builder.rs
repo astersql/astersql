@@ -127,6 +127,9 @@ pub fn BuildTypedPointGet(
         .TblInfo
         .as_ref()
         .ok_or_else(|| BuildError::new("PointGet has no TableInfo"))?;
+    if table.TableCacheStatusType == astersql_meta_model::TableCacheStatusEnable {
+        validateCachedTableSchema(point.Schema().Columns.iter().map(|c| c.ID))?;
+    }
     let (partition_index, pruned) = point.PrunePartitions();
     let physical_table_id = if let Some(index) = partition_index {
         table
@@ -1029,6 +1032,7 @@ fn build_typed_physical_plan_inner(
                 "typed UnionScan requires the session cached-table read view",
             ));
         }
+        validateCachedTableSchema(plan.schema().Columns.iter().map(|c| c.ID))?;
         // The session supplies the complete snapshot/cache KV view. Dirty
         // transactions use its relational UnionScan path rather than this
         // read-only typed adapter; conditions still apply to cached rows.
@@ -2115,6 +2119,7 @@ pub struct BatchPointGetPruneResult {
 
 /// 批量点查询计划的构建数据接口。
 pub trait BatchPointGetPlanData: PlanData {
+    fn schema_column_ids(&self) -> &[i64];
     /// table。
     fn table(&self) -> &dyn TableReadSpec;
     /// lock。
@@ -4014,14 +4019,30 @@ pub fn collectColIdxFromByItems(
     Ok(indexes)
 }
 
+pub(crate) fn validateCachedTableSchema(
+    ids: impl IntoIterator<Item = i64>,
+) -> Result<(), BuildError> {
+    if ids
+        .into_iter()
+        .any(|id| id == astersql_meta_model::ExtraCommitTSID)
+    {
+        return Err(BuildError::new(
+            "'_tidb_commit_ts' is unsupported on cache tables.",
+        ));
+    }
+    Ok(())
+}
+
 /// 处理Cached表。
 pub fn handleCachedTable(
     dependencies: &dyn ExecutorBuilderDependencies,
+    schema_column_ids: &[i64],
     in_update_statement: bool,
     in_delete_statement: bool,
     in_insert_statement: bool,
     in_explain_statement: bool,
 ) -> Result<(), BuildError> {
+    validateCachedTableSchema(schema_column_ids.iter().copied())?;
     dependencies.handle_cached_table(
         in_update_statement || in_delete_statement || in_insert_statement,
         in_explain_statement,
@@ -5823,6 +5844,14 @@ impl executorBuilder {
             }
         };
         let cache = if plan.table().cache_enabled() {
+            if let Err(error) = validateCachedTableSchema(plan.schema_column_ids().iter().copied())
+            {
+                self.err = Some(error);
+                if reset_select_lock {
+                    self.inSelectLockStmt = false;
+                }
+                return None;
+            }
             match self.getCacheTable(plan.table(), snapshot_ts) {
                 Ok(cache) => cache,
                 Err(error) => {

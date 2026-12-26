@@ -280,6 +280,7 @@ fn first_row_plan(mode: AggFunctionMode) -> PhysicalStreamAgg {
 pub(crate) struct MemoryRetriever {
     /// 按 key 字节序维护的条目列表。
     entries: Mutex<Vec<(astersql_kv::Key, Vec<u8>)>>,
+    commit_ts: Mutex<std::collections::HashMap<Vec<u8>, u64>>,
     iter_calls: AtomicUsize,
 }
 
@@ -293,6 +294,11 @@ impl MemoryRetriever {
             entries.push((key, value));
             entries.sort_by(|left, right| left.0.0.cmp(&right.0.0));
         }
+    }
+
+    pub(crate) fn put_version(&self, key: astersql_kv::Key, value: Vec<u8>, ts: u64) {
+        self.commit_ts.lock().unwrap().insert(key.0.clone(), ts);
+        self.Put(key, value);
     }
 
     pub(crate) fn IterCalls(&self) -> usize {
@@ -337,7 +343,17 @@ impl astersql_kv::Getter for MemoryRetriever {
             .expect("memory KV lock")
             .iter()
             .find(|(entry_key, _)| *entry_key == key)
-            .map(|(_, value)| astersql_kv::NewValueEntry(value.clone(), 0))
+            .map(|(_, value)| {
+                astersql_kv::NewValueEntry(
+                    value.clone(),
+                    self.commit_ts
+                        .lock()
+                        .unwrap()
+                        .get(&key.0)
+                        .copied()
+                        .unwrap_or_default(),
+                )
+            })
             .ok_or_else(|| astersql_kv::ErrNotExist.FastGenByArgs(&[]))
     }
 }

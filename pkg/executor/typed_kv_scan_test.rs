@@ -183,7 +183,11 @@ fn typed_kv_scan_reads_real_codec_rows_only_on_next_and_pages_without_duplicates
     let retriever = Arc::new(MemoryRetriever::default());
     for (handle, a, b) in [(1, 10, "one"), (2, 20, "two"), (3, 30, "three")] {
         let (key, value) = encode_row(88, handle, a, b);
-        retriever.Put(key, value);
+        retriever.put_version(
+            key,
+            value,
+            if handle == 2 { 0 } else { handle as u64 + 100 },
+        );
     }
     let start = astersql_kv::Key(astersql_tablecodec::GenTableRecordPrefix(88).0);
     let end = start.PrefixNext();
@@ -200,6 +204,7 @@ fn typed_kv_scan_reads_real_codec_rows_only_on_next_and_pages_without_duplicates
             FieldType: astersql_parser_types::NewFieldType(TypeVarchar),
             ..ColumnInfo::default()
         },
+        astersql_meta_model::NewExtraCommitTSColInfo(),
     ];
     let mut scan = TypedKVScan::new(
         retriever.clone(),
@@ -220,6 +225,11 @@ fn typed_kv_scan_reads_real_codec_rows_only_on_next_and_pages_without_duplicates
         assert_eq!(output.NumRows(), 1);
         assert_eq!(output.GetRow(0).GetInt64(0), a);
         assert_eq!(output.GetRow(0).GetBytes(1), b.as_bytes());
+        if handle == 2 {
+            assert!(output.GetRow(0).IsNull(2));
+        } else {
+            assert_eq!(output.GetRow(0).GetUint64(2), handle as u64 + 100);
+        }
         let (encoded, _) = encode_row(88, handle, a, b);
         assert_eq!(scan.TakeLockKeys(), vec![encoded.0]);
         assert!(

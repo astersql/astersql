@@ -669,4 +669,8 @@ fn extra_commit_ts_schema_column_is_unsigned_longlong() {
     let field = column.RetType.as_ref().unwrap();
     assert_eq!(field.GetType(), mysql::r#type::TypeLonglong);
     assert!(mysql::r#type::HasUnsignedFlag(field.GetFlag()));
+    source
+        .LogicalSchemaProducer
+        .SetSchema(expression::NewSchema(vec![column.Clone()]));
+    assert!(!source.IsSingleScan(&[column], &[-1]));
 }

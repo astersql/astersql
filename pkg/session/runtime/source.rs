@@ -851,6 +851,10 @@ impl ConcreteSession {
             };
             return Ok(self.qualify_insert_select_rows(result, qualifier));
         }
+        let mut table = table;
+        self.source_commit_ts
+            .borrow()
+            .add_to_scan(&mut table, &source.AsName.L)?;
         let columns = table
             .Columns
             .iter()
@@ -2167,6 +2171,7 @@ impl ConcreteSession {
         select: &ast::SelectStmt,
         outer: Option<&HashMap<String, Option<String>>>,
     ) -> SessionResult<InsertSelectRows> {
+        let _scope = self.source_commit_ts_scope(select);
         // Bind before observing rows, including an empty outer source. A private
         // column carries each emitted value through the ordinary scalar projection.
         let calls = if self.sql_dialect() == ast::SqlDialect::PostgreSQL {

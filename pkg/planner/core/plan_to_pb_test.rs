@@ -198,3 +198,30 @@ fn test_generated_column_flag_for_tiflash() {
     assert_ne!(protos[0].Flag & GENERATED_COLUMN_FLAG, 0);
     assert_eq!(protos[1].Flag & GENERATED_COLUMN_FLAG, 0);
 }
+
+#[test]
+fn TestColumnToProtoCommitTS() {
+    let info = model_dependency::NewExtraCommitTSColInfo();
+    let columns = ColumnsToProto(
+        &[TestColumn {
+            id: info.ID,
+            tp: i32::from(info.GetType()),
+            flag: info.GetFlag() as i32,
+            primary_key: false,
+            ..column()
+        }],
+        true,
+        false,
+        false,
+    );
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].ColumnId, model_dependency::ExtraCommitTSID);
+    assert_eq!(
+        columns[0].Tp,
+        i32::from(model_dependency::mysql::TypeLonglong)
+    );
+    assert_ne!(
+        columns[0].Flag & model_dependency::mysql::UnsignedFlag as i32,
+        0
+    );
+}

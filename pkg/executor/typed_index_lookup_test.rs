@@ -16,7 +16,7 @@ fn typed_index_lookup_reads_canonical_index_kv_then_records_in_index_order_and_r
     let retriever = Arc::new(MemoryRetriever::default());
     for (handle, value) in [(1, 10), (2, 20)] {
         let (key, row) = encode_row(92, handle, value, "row");
-        retriever.Put(key, row);
+        retriever.put_version(key, row, 100 + handle as u64);
     }
     for (index_value, handle) in [(8, 1), (5, 2)] {
         let mut suffix = astersql_util_codec::EncodeKey(
@@ -31,12 +31,15 @@ fn typed_index_lookup_reads_canonical_index_kv_then_records_in_index_order_and_r
         retriever.Put(astersql_kv::Key(key.0), vec![0]);
     }
     let start = astersql_tablecodec::EncodeIndexSeekKey(92, 7, None);
-    let columns = vec![astersql_meta_model::ColumnInfo {
-        ID: 1,
-        Name: NewCIStr("a"),
-        FieldType: astersql_parser_types::NewFieldType(TypeLonglong),
-        ..Default::default()
-    }];
+    let columns = vec![
+        astersql_meta_model::ColumnInfo {
+            ID: 1,
+            Name: NewCIStr("a"),
+            FieldType: astersql_parser_types::NewFieldType(TypeLonglong),
+            ..Default::default()
+        },
+        astersql_meta_model::NewExtraCommitTSColInfo(),
+    ];
     let decoder = TypedKVScan::new(
         retriever.clone(),
         92,
@@ -64,6 +67,7 @@ fn typed_index_lookup_reads_canonical_index_kv_then_records_in_index_order_and_r
         .Next(&mut output)
         .expect("first index entry and record");
     assert_eq!(output.GetRow(0).GetInt64(0), 20);
+    assert_eq!(output.GetRow(0).GetUint64(1), 102);
     let (first_record, _) = encode_row(92, 2, 20, "row");
     assert_eq!(lookup.TakeLockKeys(), vec![first_record.0]);
     let mut detached = lookup.Detach().expect("owned lookup can detach");
@@ -72,6 +76,7 @@ fn typed_index_lookup_reads_canonical_index_kv_then_records_in_index_order_and_r
         .Next(&mut output)
         .expect("detached second index entry");
     assert_eq!(output.GetRow(0).GetInt64(0), 10);
+    assert_eq!(output.GetRow(0).GetUint64(1), 101);
     let (second_record, _) = encode_row(92, 1, 10, "row");
     assert_eq!(detached.TakeLockKeys(), vec![second_record.0]);
     detached.Next(&mut output).expect("index EOF");

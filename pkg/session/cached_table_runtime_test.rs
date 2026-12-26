@@ -504,3 +504,31 @@ fn cached_table_ddl_uses_both_persistent_schema_steps_and_is_idempotent() {
             .is_err()
     );
 }
+
+#[test]
+fn TestIssue32422CommitTS() {
+    let session = canonical_cached_table_session();
+    cache_query(&session, "create table test.t (id int, c int, index(id))");
+    cache_query(&session, "insert into test.t values (3,3), (4,4), (5,5)");
+    cache_query(&session, "alter table test.t cache");
+    warm_cached_table(
+        &session,
+        "select id+1, c from test.t where c=4",
+        &[vec!["5".into(), "4".into()]],
+    );
+    for sql in [
+        "select id, _tidb_commit_ts from test.t where c=4",
+        "select id, _tidb_commit_ts from test.t use index(id) where id=4",
+    ] {
+        let error = session
+            .execute(sql)
+            .err()
+            .expect("cache lacks version metadata");
+        assert!(
+            error
+                .to_string()
+                .contains("'_tidb_commit_ts' is unsupported on cache tables."),
+            "{sql}: {error}"
+        );
+    }
+}

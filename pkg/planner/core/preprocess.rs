@@ -24,6 +24,30 @@ use parser_ast_dependency as ast;
 use plannererrors_dependency::{self as plannererrors, errors::SharedError};
 use std::collections::{HashMap, HashSet};
 
+/// Only explicit write targets are forbidden. Predicates and assignment
+/// expressions can read the record timestamp regardless of tidb_mview_enable.
+pub(crate) fn checkCommitTSWrite(node: &dyn ast::Node) -> std::result::Result<(), SharedError> {
+    let (columns, assignments) =
+        if let Some(update) = node.as_any().downcast_ref::<ast::UpdateStmt>() {
+            (&[][..], update.List.as_slice())
+        } else if let Some(insert) = node.as_any().downcast_ref::<ast::InsertStmt>() {
+            (insert.Columns.as_slice(), insert.OnDuplicate.as_slice())
+        } else {
+            return Ok(());
+        };
+    if columns
+        .iter()
+        .chain(assignments.iter().map(|a| &a.Column))
+        .any(|col| col.Name.L == model_dependency::ExtraCommitTSName.L)
+    {
+        return Err(plannererrors::ErrInternal.GenWithStack(
+            "Usage of column name '_tidb_commit_ts' is not supported for now",
+            &[],
+        ));
+    }
+    Ok(())
+}
+
 /// Validate each locking SELECT and return the root SELECT's resolved OF table IDs.
 /// An empty set preserves the executor's lock-all fallback.
 pub fn CheckSelectLockTargets(
@@ -95,6 +119,10 @@ impl<F: Fn(&str, &str) -> Option<model_dependency::TableInfo>> ast::Visitor
     for SelectLockVisitor<'_, F>
 {
     fn enter(&mut self, node: &dyn ast::Node) -> bool {
+        if let Err(error) = checkCommitTSWrite(node) {
+            self.result = Err(error);
+            return true;
+        }
         if node.as_any().is::<ast::SelectStmt>()
             || node.as_any().is::<ast::SetOprStmt>()
             || node.as_any().is::<ast::SetOprSelectList>()
@@ -105,6 +133,9 @@ impl<F: Fn(&str, &str) -> Option<model_dependency::TableInfo>> ast::Visitor
     }
 
     fn leave(&mut self, node: &dyn ast::Node) -> bool {
+        if self.result.is_err() {
+            return false;
+        }
         if node
             .as_any()
             .downcast_ref::<ast::CreateIndexStmt>()

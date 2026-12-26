@@ -1880,6 +1880,16 @@ impl DataSource {
 
     /// 判断索引是否覆盖所需列/条件（可单扫，无需回表）。
     pub fn IsSingleScan(&self, index_columns: &[Column], index_lens: &[isize]) -> bool {
+        // MVCC timestamps come from the record, even if prefix-index
+        // pruning has dropped all ordinary full-length columns.
+        if self
+            .Schema()
+            .Columns
+            .iter()
+            .any(|c| c.ID == model::ExtraCommitTSID)
+        {
+            return false;
+        }
         let use_pruned_columns = self
             .SCtx()
             .is_some_and(|context| context.GetRangerCtx().OptPrefixIndexSingleScan)

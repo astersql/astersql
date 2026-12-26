@@ -482,3 +482,53 @@ fn TestValidatorGeometry() {
         );
     }
 }
+
+#[test]
+fn TestValidatorCommitTS() {
+    for (sql, write) in [
+        ("SELECT _tidb_commit_ts FROM t WHERE a = 1", false),
+        ("SELECT a FROM t WHERE _tidb_commit_ts > 0", false),
+        (
+            "SELECT _tidb_commit_ts FROM t UNION ALL SELECT _tidb_commit_ts FROM t",
+            false,
+        ),
+        ("UPDATE t SET a = a + 1 WHERE _tidb_commit_ts > 0", false),
+        ("UPDATE t SET a = (_tidb_commit_ts > 0)", false),
+        ("INSERT INTO t (a) SELECT _tidb_commit_ts FROM t", false),
+        ("DELETE FROM t WHERE _tidb_commit_ts > 0", false),
+        (
+            "DELETE FROM t WHERE _tidb_commit_ts > 0 AND _tidb_commit_ts <= 1 LIMIT 1",
+            false,
+        ),
+        ("UPDATE t SET t._tidb_commit_ts = 1", true),
+        ("UPDATE t SET _tidb_commit_ts = 1", true),
+        ("INSERT INTO t (_TIDB_COMMIT_TS) VALUES (1)", true),
+        ("INSERT INTO t (_tidb_commit_ts) SELECT a FROM t", true),
+        ("INSERT INTO t SET _tidb_commit_ts = 1", true),
+        (
+            "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE _tidb_commit_ts = 1",
+            true,
+        ),
+    ] {
+        let stmt = parser_dependency::New().ParseOneStmt(sql, "", "").unwrap();
+        let result = crate::preprocess::CheckSelectLockTargets(
+            stmt.as_ref(),
+            "test",
+            |_, _| None,
+            false,
+            false,
+        );
+        if write {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains(":1815]")
+                    && err.contains(
+                        "Usage of column name '_tidb_commit_ts' is not supported for now"
+                    ),
+                "{sql}: {err}"
+            );
+        } else {
+            assert!(result.is_ok(), "{sql}: {result:?}");
+        }
+    }
+}

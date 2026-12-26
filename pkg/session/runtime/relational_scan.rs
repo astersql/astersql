@@ -17,7 +17,98 @@
 
 use super::*;
 
+/// Track explicit references only. Wildcards must neither expose this column
+/// nor request a record version from a cache table.
+#[derive(Default)]
+pub(super) struct CommitTsReferences(HashSet<String>);
+
+impl ast::Visitor for CommitTsReferences {
+    fn enter(&mut self, node: &dyn ast::Node) -> bool {
+        if let Some(expr) = node.as_any().downcast_ref::<ast::ExprNode>()
+            && let ast::ExprKind::Column(column) = &expr.Kind
+            && column.Name.L == astersql_meta_model::ExtraCommitTSName.L
+        {
+            self.0.insert(column.Table.L.clone());
+        }
+        false
+    }
+    fn leave(&mut self, _: &dyn ast::Node) -> bool {
+        true
+    }
+}
+
+impl CommitTsReferences {
+    pub(super) fn collect(node: &dyn ast::Node) -> Self {
+        let mut refs = Self::default();
+        node.accept(&mut refs);
+        refs
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn add_to_scan(
+        &self,
+        table: &mut astersql_meta_model::TableInfo,
+        alias: &str,
+    ) -> SessionResult<bool> {
+        let qualifier = if alias.is_empty() {
+            &table.Name.L
+        } else {
+            alias
+        };
+        if !self.0.contains("") && !self.0.contains(qualifier) {
+            return Ok(false);
+        }
+        if table.TableCacheStatusType == astersql_meta_model::TableCacheStatusEnable {
+            return Err(SessionError::new(
+                "'_tidb_commit_ts' is unsupported on cache tables.",
+            ));
+        }
+        let mut column = astersql_meta_model::NewExtraCommitTSColInfo();
+        column.Hidden = true;
+        table.Columns.push(column);
+        Ok(true)
+    }
+}
+
+pub(super) struct SourceCommitTsScope<'a>(&'a RefCell<CommitTsReferences>, CommitTsReferences);
+
+impl Drop for SourceCommitTsScope<'_> {
+    fn drop(&mut self) {
+        self.0.replace(std::mem::take(&mut self.1));
+    }
+}
+
 impl ConcreteSession {
+    pub(super) fn check_commit_ts_merge(
+        &self,
+        table: &astersql_meta_model::TableInfo,
+        statement: &ast::SelectStmt,
+    ) -> SessionResult<()> {
+        if statement
+            .TableHints
+            .iter()
+            .any(|hint| hint.HintName.L == "use_index_merge")
+            && self
+                .relational_index_merge_access(table, statement)?
+                .is_some()
+        {
+            return Err(SessionError::new(
+                "[planner:1815]Internal : Can't find a proper physical plan for this query",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn source_commit_ts_scope(&self, node: &dyn ast::Node) -> SourceCommitTsScope<'_> {
+        let previous = self
+            .source_commit_ts
+            .replace(CommitTsReferences::collect(node));
+        SourceCommitTsScope(&self.source_commit_ts, previous)
+    }
+
     pub(super) fn scan_relational_ann_rows(
         &self,
         table: &astersql_meta_model::TableInfo,
@@ -1366,6 +1457,7 @@ pub(super) fn relational_handle_filter(
 }
 
 pub(super) fn consume_relational_row_iterator(
+    retriever: &dyn kv::Retriever,
     iterator: &mut dyn kv::Iterator,
     table: &astersql_meta_model::TableInfo,
     fields: &HashMap<i64, Box<astersql_tablecodec::types::FieldType>>,
@@ -1389,12 +1481,19 @@ pub(super) fn consume_relational_row_iterator(
             if *remaining_offset != 0 {
                 *remaining_offset -= 1;
             } else {
-                rows.push(decode_relational_row_value(
-                    table,
-                    fields,
-                    handle.as_ref(),
-                    &iterator.Value(),
-                )?);
+                let mut row =
+                    decode_relational_row_value(table, fields, handle.as_ref(), &iterator.Value())?;
+                if fields.contains_key(&astersql_meta_model::ExtraCommitTSID) {
+                    let ts = retriever
+                        .Get(&kv::Context::todo(), key, &[])
+                        .map_err(|error| session_error("read record commit timestamp", error))?
+                        .CommitTs;
+                    row.1.insert(
+                        astersql_meta_model::ExtraCommitTSName.L.clone(),
+                        (ts != 0).then(|| ts.to_string()),
+                    );
+                }
+                rows.push(row);
             }
         }
         iterator
@@ -1888,6 +1987,7 @@ pub(super) fn scan_relational_row_ranges_with_handle_filter(
         }
         .map_err(|error| session_error("scan relational rows", error))?;
         let result = consume_relational_row_iterator(
+            retriever,
             iterator.as_mut(),
             table,
             &fields,
@@ -2028,7 +2128,15 @@ pub(super) fn scan_relational_secondary_index_window(
                     access.index.Name.O
                 ))
             })?;
-            decode_relational_row_value(table, &fields, handle.as_ref(), &value.Value)
+            let mut row =
+                decode_relational_row_value(table, &fields, handle.as_ref(), &value.Value)?;
+            if fields.contains_key(&astersql_meta_model::ExtraCommitTSID) {
+                row.1.insert(
+                    astersql_meta_model::ExtraCommitTSName.L.clone(),
+                    (value.CommitTs != 0).then(|| value.CommitTs.to_string()),
+                );
+            }
+            Ok(row)
         })
         .collect()
 }

@@ -737,6 +737,12 @@ fn build_point_get_inner(builder: &mut dyn PointGetBuilder, plan: &PointGetPlan)
         }
     };
     if plan.table.cache_enabled {
+        if let Err(error) =
+            crate::builder::validateCachedTableSchema(plan.schema.columns.iter().map(|c| c.id))
+        {
+            builder.set_error(PointGetError::new(error.to_string()));
+            return BuiltPointGet::Failed;
+        }
         if let Err(error) = builder.wrap_cache_table_snapshot(
             &mut executor.snapshot,
             &plan.table,

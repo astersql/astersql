@@ -247,3 +247,37 @@ fn union_scan_propagates_merge_comparison_errors_without_consuming_rows() {
     assert_eq!(union_scan.added_row, Some(2));
     assert_eq!(union_scan.snapshot_cursor, 0);
 }
+
+#[test]
+fn TestIssue32422() {
+    use astersql_meta_model::{ExtraCommitTSID, TableCacheStatusEnable, TableInfo};
+    let expected = "'_tidb_commit_ts' is unsupported on cache tables.";
+    crate::builder::validateCachedTableSchema([1, 2]).unwrap();
+    for columns in [[1, ExtraCommitTSID], [ExtraCommitTSID, 1]] {
+        assert_eq!(
+            crate::builder::validateCachedTableSchema(columns)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+    let mut plan = astersql_planner_core_operator_physicalop::PointGetPlan::New(
+        crate::physical_plan_runtime_test::context(),
+    );
+    plan.TblInfo = Some(TableInfo {
+        ID: 24,
+        TableCacheStatusType: TableCacheStatusEnable,
+        ..Default::default()
+    });
+    let ts = astersql_meta_model::NewExtraCommitTSColInfo();
+    plan.SetSchema(astersql_expression::NewSchema(vec![
+        astersql_expression::Column::new(ts.FieldType.clone(), ts.ID, 1, 0),
+    ]));
+    plan.Columns = vec![ts];
+    let retriever =
+        std::sync::Arc::new(crate::physical_plan_runtime_test::MemoryRetriever::default());
+    let error = crate::builder::BuildTypedPointGet(&plan, retriever, 1, 1)
+        .err()
+        .expect("reject before cache access");
+    assert_eq!(error.to_string(), expected);
+}
