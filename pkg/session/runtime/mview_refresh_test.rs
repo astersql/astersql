@@ -5497,3 +5497,19 @@ fn test_execute_refresh_materialized_view_commit_357915c() {
     assert_intermediate_mlog_rejected(&s, &lock);
     assert!(f.domain.info_schema().SchemaMetaVersion() > version);
 }
+
+#[test]
+fn test_create_unique_index_on_materialized_view_hypo() {
+    let (_fixture, session) = fixture();
+    for (name, table, keys) in [
+        ("idx_mv_hypo_expr", "mv_runtime", "(cnt + 1)"),
+        ("idx_mv_hypo", "mv_runtime", "cnt"),
+        ("idx_base_hypo_expr", "src_runtime", "(v + 1)"),
+    ] {
+        query(
+            &session,
+            &format!("create index {name} type hypo on {table} ({keys})"),
+        );
+        query(&session, &format!("drop hypo index {name} on {table}"));
+    }
+}

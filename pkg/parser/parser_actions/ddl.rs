@@ -5057,6 +5057,23 @@ fn apply_rule(rule: DdlRule, mut rhs: Rhs<'_>, context: Context<'_>) -> Result<b
                 .as_deref()
                 .and_then(|item| item.downcast_ref::<parser_ast::IndexLockAndAlgorithm>())
                 .cloned();
+            let mut option = rhs
+                .borrow(rhs_len - 1)
+                .and_then(|value| value.item.as_deref())
+                .and_then(|item| item.downcast_ref::<parser_ast::IndexOption>())
+                .cloned();
+            // TYPE HYPO precedes ON. An explicit trailing index type has priority.
+            if rhs
+                .borrow(rhs_len - 7)
+                .and_then(|value| value.item.as_deref())
+                .and_then(|item| item.downcast_ref::<parser_ast::IndexType>())
+                == Some(&parser_ast::IndexType::Hypo)
+                && option
+                    .as_ref()
+                    .is_none_or(|opt| opt.Tp == parser_ast::IndexType::Invalid)
+            {
+                option.get_or_insert_with(Default::default).Tp = parser_ast::IndexType::Hypo;
+            }
             out.statement = Some(Box::new(parser_ast::CreateIndexStmt {
                 node_text: Default::default(),
                 IfNotExists: rhs
@@ -5096,13 +5113,7 @@ fn apply_rule(rule: DdlRule, mut rhs: Rhs<'_>, context: Context<'_>) -> Result<b
                     .and_then(|item| item.downcast_ref::<parser_ast::IndexKeyType>())
                     .copied()
                     .unwrap_or_default(),
-                Option: rhs
-                    .borrow(rhs_len - (1))
-                    .expect("DDL RHS position")
-                    .item
-                    .as_deref()
-                    .and_then(|item| item.downcast_ref::<parser_ast::IndexOption>())
-                    .cloned(),
+                Option: option,
                 LockAlg: lock_algorithm,
             }));
         }

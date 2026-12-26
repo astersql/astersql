@@ -2450,6 +2450,20 @@ impl ConcreteSession {
                         drop_index.Table.Name.L
                     ))
                 })?;
+            if drop_index.IsHypo {
+                let mut all = self.session_vars.HypoIndexes.write().unwrap();
+                let removed = all
+                    .get_mut(&database.to_lowercase())
+                    .and_then(|tables| tables.get_mut(&table.Name.L))
+                    .and_then(|indexes| indexes.remove(&drop_index.IndexName.to_lowercase()));
+                if removed.is_none() && !drop_index.IfExists {
+                    return Err(SessionError::new(format!(
+                        "[ddl:1091]index {} doesn't exist",
+                        drop_index.IndexName
+                    )));
+                }
+                return Ok(None);
+            }
             if !table
                 .Indices
                 .iter()

@@ -288,3 +288,21 @@ fn index_prefix_requires_ordered_leading_columns() {
     ));
     assert!(!IsIndexPrefixCovered(&table, &index, &[ast::NewCIStr("b")]));
 }
+
+#[test]
+fn test_hypo_index_info_commit_c09f627() {
+    let mut col = new_column_for_test(8, 3);
+    col.Hidden = true;
+    col.GeneratedExprString = "`a` + 1".into();
+    let index = new_index_for_test(7, &[&col]);
+    let ordinary = serde_json::to_value(&index).unwrap();
+    let mut entry: HypoIndexInfo = serde_json::from_value(ordinary.clone()).unwrap();
+    assert!(entry.HiddenColumns.is_empty());
+    assert_eq!(serde_json::to_value(&entry).unwrap(), ordinary);
+    entry.HiddenColumns.push(col);
+    let json = serde_json::to_value(entry).unwrap();
+    assert_eq!(json["hidden_columns"][0]["id"], 8);
+    let decoded: HypoIndexInfo = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.IndexInfo.Columns[0].Offset, 3);
+    assert_eq!(decoded.HiddenColumns[0].GeneratedExprString, "`a` + 1");
+}

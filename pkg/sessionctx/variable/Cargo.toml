@@ -10,6 +10,7 @@ path = "lib.rs"
 doctest = false
 
 [dependencies]
+model = { package = "astersql-meta-model", path = "../../meta/model" }
 fixcontrol = { package = "astersql-planner-util-fixcontrol", path = "../../planner/util/fixcontrol" }
 url = "2"
 chrono = "0.4"

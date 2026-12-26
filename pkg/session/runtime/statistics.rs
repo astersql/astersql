@@ -2599,6 +2599,9 @@ impl ConcreteSession {
             (base > 0).then_some(base)
         });
         let auto_random = (table.AutoRandID > 0).then_some(table.AutoRandID);
+        let (private, indexes) = self.session_vars.GetHypoIndexTableInfo(&database, &table);
+        let mut table = private.unwrap_or(table);
+        table.Indices.extend(indexes);
         let create = Self::render_show_create_table(
             &database,
             &table,
@@ -2687,10 +2690,18 @@ impl ConcreteSession {
             let columns = index
                 .Columns
                 .iter()
-                .map(|column| quote_show_identifier(&column.Name.O, ansi_quotes))
+                .map(|column| {
+                    if index.Tp == ast::model::IndexType::Hypo
+                        && let Some(info) = table.Columns.get(column.Offset as usize)
+                        && info.Hidden
+                    {
+                        return format!("({})", info.GeneratedExprString);
+                    }
+                    quote_show_identifier(&column.Name.O, ansi_quotes)
+                })
                 .collect::<Vec<_>>()
                 .join(",");
-            let definition = if index.Primary || index.Name.L == "primary" {
+            let mut definition = if index.Primary || index.Name.L == "primary" {
                 format!(
                     "  PRIMARY KEY ({columns}) /*T![clustered_index] {} */",
                     if table.HasClusteredIndex() {
@@ -2720,6 +2731,9 @@ impl ConcreteSession {
                     quote_show_identifier(&index.Name.O, ansi_quotes)
                 )
             };
+            if index.Tp == ast::model::IndexType::Hypo {
+                definition.push_str(" /* HYPO INDEX */");
+            }
             definitions.push(definition);
         }
         let database = database.to_lowercase();

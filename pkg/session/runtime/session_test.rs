@@ -472,3 +472,74 @@ fn port_f137844d4f_real_dst_and_system_variables() {
         assert!(states["sys-vars"].get("tx_read_ts").is_none());
     }
 }
+
+#[test]
+fn test_hypo_index_hint_expression_session_and_migration() {
+    use crate::runtime::ConcreteSession;
+    let (domain, session) = CreateAnalyzeSession().unwrap();
+    let other = ConcreteSession::new(domain.clone());
+    let rows = |sql| port_f137844d4f_rows(&session, sql);
+    let show =
+        |s: &ConcreteSession| port_f137844d4f_rows(s, "show create table test.t1")[0][1].clone();
+    let explain = |s: &ConcreteSession, sql: &str| {
+        port_f137844d4f_rows(s, &format!("explain format = 'brief' {sql}"))
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let check_range = |s: &ConcreteSession, sql: &str, index: &str, range: &str| {
+        let plan = explain(s, sql);
+        assert!(plan.contains("IndexRangeScan"), "{plan}");
+        assert!(plan.contains(&format!("index:{index}(")), "{plan}");
+        assert!(plan.contains(&format!("range:{range}")), "{plan}");
+    };
+    rows("create table test.t1 (a int,b int,c int)");
+    rows("insert into test.t1 values (41,41,44)");
+    rows("create index hypo_expr_a type hypo on test.t1 ((a + 1))");
+    let single = "select * from test.t1 where a + 1 = 42";
+    let mixed = "select b + 2, c from test.t1 where b + 2 = 43 and c = 44";
+    check_range(&session, single, "hypo_expr_a", "[42,42]");
+    rows("create index hypo_expr_bc type hypo on test.t1 ((b + 2), c)");
+    check_range(&session, mixed, "hypo_expr_bc", "[43 44,43 44]");
+    let ddl = show(&session);
+    assert!(
+        ddl.contains("KEY `hypo_expr_a` ((`a` + 1)) /* HYPO INDEX */"),
+        "{ddl}"
+    );
+    assert!(
+        ddl.contains("KEY `hypo_expr_bc` ((`b` + 2),`c`) /* HYPO INDEX */"),
+        "{ddl}"
+    );
+    assert!(!ddl.contains("_V$_"));
+    assert!(!show(&other).contains("HYPO INDEX"));
+    for s in [&session, &other] {
+        assert_eq!(
+            port_f137844d4f_rows(s, "select * from test.t1"),
+            vec![vec!["41", "41", "44"]]
+        );
+    }
+    let table = domain.table_by_name("test", "t1").unwrap();
+    assert_eq!(table.Columns.len(), 3);
+    assert!(table.Indices.is_empty());
+
+    let json = rows("show session_states")[0][0].clone();
+    other
+        .execute(&format!(
+            "set session_states '{}'",
+            json.replace('\\', "\\\\").replace('\'', "''")
+        ))
+        .unwrap();
+    assert_eq!(show(&other), ddl);
+    let projected = "select a + 1 from test.t1 where a + 1 = 42";
+    check_range(&other, projected, "hypo_expr_a", "[42,42]");
+    assert!(explain(&other, projected).contains("index:hypo_expr_a(`a` + 1)"));
+    for s in [&other, &session] {
+        s.execute("drop hypo index hypo_expr_a on test.t1").unwrap();
+        check_range(s, mixed, "hypo_expr_bc", "[43 44,43 44]");
+        s.execute("drop hypo index hypo_expr_bc on test.t1")
+            .unwrap();
+        assert!(!explain(s, single).contains("IndexRangeScan"));
+        assert!(!show(s).contains("HYPO INDEX"));
+    }
+}

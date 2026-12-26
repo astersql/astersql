@@ -99,3 +99,65 @@ fn test_prepare_dedup_cache_key_commit_b0f09ba() {
     assert_ne!(key("gbk"), key("latin1"));
     assert_ne!(key("gbk"), key(""));
 }
+
+#[test]
+fn test_session_vars_commit_c09f627() {
+    use model::{ColumnInfo, HypoIndexInfo, IndexColumn, IndexInfo, TableInfo, ast::NewCIStr};
+    let vars = SessionVars::new();
+    let table = TableInfo {
+        Name: NewCIStr("T"),
+        Columns: vec![ColumnInfo::New(4, NewCIStr("c"))],
+        MaxColumnID: 12,
+        ..Default::default()
+    };
+    let make = |name: &str| {
+        let mut hidden = ColumnInfo::New(13, NewCIStr(&format!("_V$_{name}_0")));
+        hidden.Hidden = true;
+        hidden.Offset = 1;
+        HypoIndexInfo {
+            IndexInfo: IndexInfo {
+                Name: NewCIStr(name),
+                Table: table.Name.clone(),
+                Columns: vec![
+                    IndexColumn {
+                        Name: hidden.Name.clone(),
+                        Offset: 1,
+                        ..Default::default()
+                    },
+                    IndexColumn {
+                        Name: NewCIStr("C"),
+                        Offset: 9,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            HiddenColumns: vec![hidden],
+        }
+    };
+    vars.add_hypo_index("Test", make("z")).unwrap();
+    vars.add_hypo_index("Test", make("A")).unwrap();
+    assert!(vars.add_hypo_index("test", make("a")).is_err());
+    let (private, indexes) = vars.GetHypoIndexTableInfo("test", &table);
+    let private = private.unwrap();
+    assert_eq!(indexes[0].Name.O, "A");
+    assert_eq!(indexes[1].Columns[0].Offset, 2);
+    assert_eq!(indexes[1].Columns[1].Offset, 0);
+    assert_eq!(private.Columns[2].ID, 14);
+    assert_eq!(private.Columns[2].State, model::StatePublic);
+    assert_eq!(private.MaxColumnID, 14);
+    assert!(vars.GetHypoIndexTableInfo("test", &private).0.is_none());
+    vars.HypoIndexes
+        .write()
+        .unwrap()
+        .get_mut("test")
+        .unwrap()
+        .get_mut("t")
+        .unwrap()
+        .remove("a");
+    let (private, indexes) = vars.GetHypoIndexTableInfo("test", &table);
+    assert_eq!(indexes[0].Columns[0].Offset, 1);
+    assert_eq!(private.unwrap().Columns[1].ID, 13);
+    assert_eq!(table.Columns.len(), 1);
+    assert_eq!(table.MaxColumnID, 12);
+}

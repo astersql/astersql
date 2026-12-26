@@ -1458,6 +1458,41 @@ pub fn MaterializeExpressionIndexColumns(
     materialize_expression_index_columns(constraint, columns, offsets)
 }
 
+/// Build the same key parts as ADD INDEX without writing a table or submitting a job.
+pub fn build_hypo_index(
+    table: &model::TableInfo,
+    mut constraint: ast::Constraint,
+) -> BuildResult<model::HypoIndexInfo> {
+    let mut offsets = table
+        .Columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| (col.Name.L.clone(), i))
+        .collect();
+    let mut hidden = Vec::new();
+    if constraint.Keys.iter().any(|part| part.Expr.is_some()) {
+        let mut columns = table.Columns.clone();
+        materialize_expression_index_columns(&mut constraint, &mut columns, &mut offsets)?;
+        hidden = columns.split_off(table.Columns.len());
+        for (i, col) in hidden.iter_mut().enumerate() {
+            col.ID = table.MaxColumnID + i as i64 + 1;
+        }
+    }
+    let index = make_index(
+        0,
+        &table.Name,
+        ast::NewCIStr(&constraint.Name),
+        index_columns(&constraint.Keys, &offsets)?,
+        false,
+        constraint.Tp == ast::ConstraintType::Unique,
+        constraint.Option.as_ref(),
+    );
+    Ok(model::HypoIndexInfo {
+        IndexInfo: index,
+        HiddenColumns: hidden,
+    })
+}
+
 /// 判断列定义中是否包含指定类型的列选项。
 fn contains_column_option(definition: &ast::ColumnDef, option_type: ast::ColumnOptionType) -> bool {
     definition

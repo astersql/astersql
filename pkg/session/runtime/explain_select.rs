@@ -4102,7 +4102,7 @@ impl ConcreteSession {
                 "TableDual root  rows:0".to_owned(),
             ]));
         }
-        let has_view_source = statement.From.as_ref().is_some_and(|from| {
+        let needs_optimizer = statement.From.as_ref().is_some_and(|from| {
             let node = ast::ResultSetNode::Join(Box::new(from.TableRefs.clone()));
             let mut sources = Vec::new();
             collect_physical_table_sources(&node, &mut sources);
@@ -4112,12 +4112,23 @@ impl ConcreteSession {
                 } else {
                     source.Source.Schema.L.clone()
                 };
+                if self
+                    .session_vars
+                    .HypoIndexes
+                    .read()
+                    .unwrap()
+                    .get(&database.to_lowercase())
+                    .and_then(|tables| tables.get(&source.Source.Name.L))
+                    .is_some_and(|indexes| !indexes.is_empty())
+                {
+                    return true;
+                }
                 self.domain
                     .stats_table(&database, &source.Source.Name.L)
                     .is_some_and(|(_, table)| table.View.is_some())
             })
         });
-        if has_view_source {
+        if needs_optimizer {
             return self.explain_optimized_relational_select(statement_sql);
         }
         if statement.With.is_some() {

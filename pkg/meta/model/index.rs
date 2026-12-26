@@ -304,6 +304,22 @@ impl IndexColumn {
     }
 }
 
+/// Session-local expression columns travel with the index during migration.
+/// Flattening keeps the wire format of ordinary hypothetical indexes unchanged.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct HypoIndexInfo {
+    #[serde(flatten)]
+    pub IndexInfo: IndexInfo,
+    #[serde(
+        default,
+        rename = "hidden_columns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub HiddenColumns: Vec<super::ColumnInfo>,
+}
+
+pub type HypoIndexes = HashMap<String, HashMap<String, HashMap<String, HypoIndexInfo>>>;
+
 /// 完整索引元数据：列列表、唯一/主键、列存扩展、partial 条件等。
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]

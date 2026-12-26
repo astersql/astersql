@@ -2770,6 +2770,17 @@ impl ConcreteSession {
                 "[ddl:8267]Change system table '{database}.{table}' to partitioned table is forbidden"
             )));
         }
+        // A session-only index never enters the persistent ALTER job queue.
+        if let [spec] = statement.Specs.as_slice()
+            && spec.Tp == ast::AlterTableType::AddConstraint
+            && spec
+                .Constraint
+                .as_ref()
+                .and_then(|c| c.Option.as_ref())
+                .is_some_and(|option| option.Tp == ast::IndexType::Hypo)
+        {
+            return self.execute_alter_table_inner(statement, 0);
+        }
         // COMPRESSION='NONE' has no DDL job or metadata side effect.
         // Keep the existing option validation and table lookup in the inner path.
         if !statement.Specs.is_empty()
@@ -3015,12 +3026,16 @@ impl ConcreteSession {
         let contains_add_index = statement.Specs.iter().any(|spec| {
             spec.Tp == ast::AlterTableType::AddConstraint
                 && spec.Constraint.as_ref().is_some_and(|constraint| {
-                    matches!(
-                        constraint.Tp,
-                        ast::ConstraintType::Index
-                            | ast::ConstraintType::Unique
-                            | ast::ConstraintType::Vector
-                    )
+                    !constraint
+                        .Option
+                        .as_ref()
+                        .is_some_and(|opt| opt.Tp == ast::IndexType::Hypo)
+                        && matches!(
+                            constraint.Tp,
+                            ast::ConstraintType::Index
+                                | ast::ConstraintType::Unique
+                                | ast::ConstraintType::Vector
+                        )
                 })
         });
         let contains_partial_index = statement.Specs.iter().any(|spec| {
@@ -4212,8 +4227,12 @@ impl ConcreteSession {
                                 statement.Table.Name.L
                             ))
                         })?;
+                    let hypo = constraint
+                        .Option
+                        .as_ref()
+                        .is_some_and(|option| option.Tp == ast::IndexType::Hypo);
                     if current_table.MaterializedView.is_some() {
-                        if constraint.Keys.iter().any(|part| part.Expr.is_some()) {
+                        if !hypo && constraint.Keys.iter().any(|part| part.Expr.is_some()) {
                             return Err(SessionError::new(
                                 "[ddl:8200]Unsupported expression index on materialized view table",
                             ));
@@ -4249,6 +4268,15 @@ impl ConcreteSession {
                             "duplicate index {}",
                             constraint.Name
                         )));
+                    }
+                    if hypo {
+                        let index = astersql_ddl::build_hypo_index(&current_table, constraint)
+                            .map_err(|error| session_error("CREATE INDEX", error))?;
+                        self.session_vars
+                            .add_hypo_index(database, index)
+                            .map_err(SessionError::new)?;
+                        handled_additive_spec = true;
+                        continue;
                     }
                     // Distributed ADD INDEX phase boundaries. These are
                     // reached by the real SQL/DDL path; failpoint callbacks

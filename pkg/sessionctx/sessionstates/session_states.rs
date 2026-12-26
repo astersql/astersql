@@ -25,7 +25,7 @@
 use base64::Engine;
 use contextutil::SQLWarn;
 use dbterror::{dbterror as error_class, errors as tidb_errors};
-use model::group_4::IndexInfo;
+use model::HypoIndexes;
 use parser_types::types::FieldType;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
@@ -235,7 +235,7 @@ pub struct SessionStates {
     /// 当前资源组名称。
     pub ResourceGroupName: String,
     /// 假设索引（hypo index）：库 → 表 → 索引名 → IndexInfo。
-    pub HypoIndexes: HashMap<String, HashMap<String, HashMap<String, Box<IndexInfo>>>>,
+    pub HypoIndexes: HypoIndexes,
     /// 假设 TiFlash 副本：库 → 表 → 占位。
     pub HypoTiFlashReplicas: HashMap<String, HashMap<String, ()>>,
 }

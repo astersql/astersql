@@ -904,7 +904,18 @@ impl ConcreteSession {
                     index
                         .Columns
                         .iter()
-                        .map(|column| column.Name.O.as_str())
+                        .map(|column| {
+                            if index.Tp == ast::model::IndexType::Hypo
+                                && let Some(info) = index_scan
+                                    .Table
+                                    .as_ref()
+                                    .and_then(|table| table.Columns.get(column.Offset as usize))
+                                && info.Hidden
+                            {
+                                return info.GeneratedExprString.as_str();
+                            }
+                            column.Name.O.as_str()
+                        })
                         .collect::<Vec<_>>()
                         .join(", ")
                 })

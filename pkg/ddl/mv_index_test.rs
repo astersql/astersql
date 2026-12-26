@@ -186,3 +186,58 @@ fn online_ddl_callback_matches_go_dml_and_counter_progression() {
         ]
     );
 }
+
+#[test]
+fn build_hypo_expression_index_uses_private_columns() {
+    use astersql_meta_model as model;
+    use astersql_parser_ast as ast;
+    let mut table = model::TableInfo {
+        Name: ast::NewCIStr("t"),
+        MaxColumnID: 17,
+        ..Default::default()
+    };
+    table
+        .Columns
+        .push(model::ColumnInfo::New(3, ast::NewCIStr("v")));
+    let stmt = astersql_parser::New()
+        .ParseOneStmt(
+            "create index ix type hypo on t ((v + 1), v, (v + 2))",
+            "",
+            "",
+        )
+        .unwrap();
+    let create = stmt
+        .as_any()
+        .downcast_ref::<ast::CreateIndexStmt>()
+        .unwrap();
+    let entry = crate::build_hypo_index(
+        &table,
+        ast::Constraint {
+            Name: create.IndexName.clone(),
+            Keys: create.IndexPartSpecifications.clone(),
+            Option: create.Option.clone(),
+            Tp: ast::ConstraintType::Index,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(entry.IndexInfo.Tp, model::ast::IndexType::Hypo);
+    assert_eq!(
+        entry
+            .IndexInfo
+            .Columns
+            .iter()
+            .map(|c| c.Offset)
+            .collect::<Vec<_>>(),
+        [1, 0, 2]
+    );
+    assert_eq!(entry.HiddenColumns.len(), 2);
+    for (i, col) in entry.HiddenColumns.iter().enumerate() {
+        assert!(col.Hidden);
+        assert_eq!(col.ID, 18 + i as i64);
+        assert_eq!(col.Offset, 1 + i as isize);
+        assert_eq!(col.State, model::StatePublic);
+    }
+    assert_eq!(table.Columns.len(), 1);
+    assert!(table.Indices.is_empty());
+}

@@ -9363,6 +9363,7 @@ dependencies = [
  "astersql-config-deploymode",
  "astersql-config-kerneltype",
  "astersql-kv",
+ "astersql-meta-model",
  "astersql-parser-ast",
  "astersql-parser-auth",
  "astersql-parser-charset",

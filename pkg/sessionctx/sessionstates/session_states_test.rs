@@ -2101,3 +2101,33 @@ fn session_states_json_round_trip_matches_go_tags_and_omitempty() {
         serde_json::json!({})
     );
 }
+
+#[test]
+fn test_session_ctx_hypo_indexes_migration() {
+    let mut states = SessionStates::default();
+    let indexes = states
+        .HypoIndexes
+        .entry("test".into())
+        .or_default()
+        .entry("t1".into())
+        .or_default();
+    let mut entry = model::HypoIndexInfo::default();
+    entry.IndexInfo.Name = model::ast::NewCIStr("ordinary");
+    indexes.insert("ordinary".into(), entry.clone());
+    entry.IndexInfo.Name = model::ast::NewCIStr("expr");
+    entry.HiddenColumns.push(model::ColumnInfo {
+        Hidden: true,
+        GeneratedExprString: "`id` + 1".into(),
+        ..Default::default()
+    });
+    indexes.insert("expr".into(), entry);
+    let json = serde_json::to_value(&states).unwrap();
+    let table = &json["hypo-indexes"]["test"]["t1"];
+    assert!(table["ordinary"].get("hidden_columns").is_none());
+    assert!(table["ordinary"].get("idx_name").is_some());
+    assert_eq!(table["expr"]["hidden_columns"].as_array().unwrap().len(), 1);
+    let restored: SessionStates = serde_json::from_value(json).unwrap();
+    let expr = &restored.HypoIndexes["test"]["t1"]["expr"];
+    assert_eq!(expr.HiddenColumns[0].GeneratedExprString, "`id` + 1");
+    assert!(expr.HiddenColumns[0].Hidden);
+}

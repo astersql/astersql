@@ -730,6 +730,7 @@ pub struct SessionVars {
     pub RetryInfo: RetryInfo,
     pub TxnCtx: TransactionContext,
     pub StmtCtx: StatementContext,
+    pub HypoIndexes: RwLock<model::HypoIndexes>,
     /// Cumulative processed keys for the session status variable `tidb_keys_examined`.
     pub KeysExamined: AtomicU64,
     /// Number of rows found by the previous completed SELECT, matching Go LastFoundRows.
@@ -892,6 +893,71 @@ impl Default for SessionVars {
     }
 }
 impl SessionVars {
+    pub fn add_hypo_index(&self, db: &str, index: model::HypoIndexInfo) -> Result<(), String> {
+        let mut all = self.HypoIndexes.write().unwrap();
+        let indexes = all
+            .entry(db.to_lowercase())
+            .or_default()
+            .entry(index.IndexInfo.Table.L.clone())
+            .or_default();
+        let name = &index.IndexInfo.Name.L;
+        if indexes.contains_key(name) {
+            return Err(format!("conflict hypo index name {name}"));
+        }
+        indexes.insert(name.clone(), index);
+        Ok(())
+    }
+
+    /// Rebuild offsets from the current table on each use, including after DROP.
+    /// None means the caller can reuse the original metadata.
+    pub fn GetHypoIndexTableInfo(
+        &self,
+        db: &str,
+        table: &model::TableInfo,
+    ) -> (Option<model::TableInfo>, Vec<model::IndexInfo>) {
+        let all = self.HypoIndexes.read().unwrap();
+        let Some(entries) = all
+            .get(&db.to_lowercase())
+            .and_then(|tables| tables.get(&table.Name.L))
+        else {
+            return (None, Vec::new());
+        };
+        let mut ordered: Vec<_> = entries.values().collect();
+        ordered.sort_by(|a, b| a.IndexInfo.Name.O.cmp(&b.IndexInfo.Name.O));
+        let mut offsets: HashMap<_, _> = table
+            .Columns
+            .iter()
+            .map(|col| (col.Name.L.clone(), col.Offset))
+            .collect();
+        let mut private = None;
+        let mut indexes = Vec::with_capacity(ordered.len());
+        for entry in ordered {
+            let mut index = entry.IndexInfo.clone();
+            for hidden in &entry.HiddenColumns {
+                if offsets.contains_key(&hidden.Name.L) {
+                    continue;
+                }
+                let copy = private.get_or_insert_with(|| table.clone());
+                let mut column = hidden.clone();
+                copy.MaxColumnID += 1;
+                column.ID = copy.MaxColumnID;
+                column.Offset = copy.Columns.len() as isize;
+                column.State = model::StatePublic;
+                offsets.insert(column.Name.L.clone(), column.Offset);
+                copy.Columns.push(column);
+            }
+            if !entry.HiddenColumns.is_empty() {
+                for part in &mut index.Columns {
+                    if let Some(offset) = offsets.get(&part.Name.L) {
+                        part.Offset = *offset;
+                    }
+                }
+            }
+            indexes.push(index);
+        }
+        (private, indexes)
+    }
+
     /// 返回会话当前数据库的快照。
     pub fn CurrentDB(&self) -> String {
         self.current_db
@@ -953,6 +1019,7 @@ impl SessionVars {
             RetryInfo: RetryInfo::default(),
             TxnCtx: TransactionContext::default(),
             StmtCtx: *stmtctx_dependency::NewStmtCtx(),
+            HypoIndexes: RwLock::default(),
             KeysExamined: AtomicU64::new(0),
             LastFoundRows: AtomicU64::new(0),
             PrevTraceID: Mutex::new(Vec::new()),

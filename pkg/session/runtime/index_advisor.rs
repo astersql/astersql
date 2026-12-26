@@ -21,7 +21,7 @@ use astersql_infoschema::infoschema::{CiString, InfoSchema};
 use astersql_meta_model::{IndexColumn, IndexInfo, TableInfo};
 use astersql_parser_ast as ast;
 use astersql_parser_mysql::r#type as mysql;
-use astersql_planner_core::{DataSourceProvider, DoOptimize, NewPlanBuilder, context};
+use astersql_planner_core::{DoOptimize, NewPlanBuilder, context};
 use astersql_planner_indexadvisor::{
     indexadvisor::advise_indexes_for_workload,
     model::{Column, Index, Query, Recommendation},
@@ -200,6 +200,42 @@ impl SessionAdvisorOptimizer<'_> {
         let mut variables = SessionVars::new();
         variables.SetCurrentDB(database);
         variables.SetSystemVar(astersql_sessionctx_vardef::TiDBOptFixControl, "43817:ON")?;
+        for index in indexes {
+            let table_info = self.table(&index.schema_name, &index.table_name)?;
+            let columns = index
+                .columns
+                .iter()
+                .map(|column| {
+                    let offset = table_info
+                        .Columns
+                        .iter()
+                        .position(|item| item.Name.L == column.column_name)
+                        .ok_or_else(|| format!("column {} not found", column.key()))?;
+                    Ok(IndexColumn {
+                        Name: table_info.Columns[offset].Name.clone(),
+                        Offset: offset as isize,
+                        Length: astersql_parser_types::types::UnspecifiedLength as isize,
+                        ..Default::default()
+                    })
+                })
+                .collect::<Result<_, String>>()?;
+            let info = IndexInfo {
+                ID: 0,
+                Name: ast::NewCIStr(&index.index_name),
+                Table: table_info.Name.clone(),
+                Columns: columns,
+                State: astersql_meta_model::StatePublic,
+                Tp: ast::model::IndexType::Hypo,
+                ..Default::default()
+            };
+            variables.add_hypo_index(
+                &index.schema_name,
+                astersql_meta_model::HypoIndexInfo {
+                    IndexInfo: info,
+                    ..Default::default()
+                },
+            )?;
+        }
         let variables = Arc::new(variables);
         let plan_context = plan_context_with_params_and_explain(
             Arc::clone(&variables),
@@ -212,11 +248,8 @@ impl SessionAdvisorOptimizer<'_> {
             ast::SqlDialect::MySQL,
         );
         let (mut builder, _) = NewPlanBuilder()
-            .withDataSourceProvider(Arc::new(AdvisorDataSourceProvider {
-                stats: SessionDomainDataSourceProvider {
-                    domain: Arc::clone(&self.domain),
-                },
-                indexes: indexes.to_vec(),
+            .withDataSourceProvider(Arc::new(SessionDomainDataSourceProvider {
+                domain: Arc::clone(&self.domain),
             }))
             .Init(
                 plan_context.clone(),
@@ -355,62 +388,6 @@ impl Optimizer for SessionAdvisorOptimizer<'_> {
 
     fn workload_query_plan_cost(&self, query: &Query, indexes: &[Index]) -> Result<f64, String> {
         self.plan_cost(&query.text, &query.schema_name, indexes)
-    }
-}
-
-struct AdvisorDataSourceProvider {
-    stats: SessionDomainDataSourceProvider,
-    indexes: Vec<Index>,
-}
-
-impl DataSourceProvider for AdvisorDataSourceProvider {
-    fn Populate(
-        &self,
-        ctx: &dyn context::Context,
-        plan_context: &astersql_planner_core_base::ContextRef,
-        schema: &dyn InfoSchema,
-        table: &ast::TableName,
-        source: &mut astersql_planner_core_operator_logicalop::DataSource,
-    ) -> Result<(), astersql_expression::Error> {
-        self.stats
-            .Populate(ctx, plan_context, schema, table, source)?;
-        let table_info = &mut source.TableInfo;
-        for index in self.indexes.iter().filter(|index| {
-            index.schema_name == source.DBName.L && index.table_name == table_info.Name.L
-        }) {
-            let columns = index
-                .columns
-                .iter()
-                .map(|column| {
-                    let offset = table_info
-                        .Columns
-                        .iter()
-                        .position(|item| item.Name.L == column.column_name)
-                        .ok_or_else(|| {
-                            astersql_expression::errors::New(format!(
-                                "column {} not found",
-                                column.key()
-                            ))
-                        })?;
-                    Ok(IndexColumn {
-                        Name: table_info.Columns[offset].Name.clone(),
-                        Offset: offset as isize,
-                        Length: astersql_parser_types::types::UnspecifiedLength as isize,
-                        ..Default::default()
-                    })
-                })
-                .collect::<Result<_, astersql_expression::Error>>()?;
-            table_info.Indices.push(IndexInfo {
-                ID: -(table_info.Indices.len() as i64 + 1),
-                Name: ast::NewCIStr(&index.index_name),
-                Table: table_info.Name.clone(),
-                Columns: columns,
-                State: astersql_meta_model::StatePublic,
-                Tp: ast::model::IndexType::Hypo,
-                ..Default::default()
-            });
-        }
-        Ok(())
     }
 }
 

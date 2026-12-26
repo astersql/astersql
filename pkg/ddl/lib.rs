@@ -25,7 +25,7 @@ mod create_table;
 pub use create_table::{
     BuildColumnInfoFromAST, BuildPartialIndexCondition, BuildPartitionInfo, BuildTableInfoFromAST,
     BuildTableInfoWithStmt, MaterializeExpressionIndexColumns,
-    alter_interval_partition_definitions, check_spatial_column, expression_text,
+    alter_interval_partition_definitions, build_hypo_index, check_spatial_column, expression_text,
     interval_null_partition_offset,
 };
 

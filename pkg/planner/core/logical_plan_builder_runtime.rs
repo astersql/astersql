@@ -4819,6 +4819,16 @@ fn build_table_source_runtime(
         &table_source.Source,
     )
     .map_err(|error| expression::errors::New(error.to_string()))?;
+    let base_column_count = table_info.Columns.len();
+    let (private, hypo_indexes) = if builder.ctx.GetBuildPBCtx().InExplainStmt {
+        builder
+            .ctx
+            .GetSessionVars()
+            .GetHypoIndexTableInfo(&schema_name, &table_info)
+    } else {
+        (None, Vec::new())
+    };
+    let mut table_info = private.map(Arc::new).unwrap_or(table_info);
     let auth_error = builder.ctx.GetSessionVars().User.as_ref().map(|user| {
         plannererrors::ErrTableaccessDenied
             .FastGenByArgs(&[
@@ -4852,6 +4862,15 @@ fn build_table_source_runtime(
         &table_info.Columns,
         table_info.as_ref(),
     )?;
+    // The DDL materializer only knows the input type. Use the resolved expression
+    // type for private columns so GC substitution can compare exact return types.
+    for (offset, column) in columns.iter_mut().enumerate().skip(base_column_count) {
+        if let Some(expr) = &column.VirtualExpr {
+            let ty = expr.GetType(builder.ctx.GetExprCtx().GetEvalCtx()).clone();
+            column.RetType = Some(ty.clone());
+            Arc::make_mut(&mut table_info).Columns[offset].FieldType = ty;
+        }
+    }
     if !table_source.AsName.O.is_empty() {
         for name in names.0.iter_mut().flatten() {
             let mut aliased = name.Clone();
@@ -4995,8 +5014,29 @@ fn build_table_source_runtime(
         source.AppendTableCol(column);
     }
     builder.populateDataSource(ctx, &table_source.Source, &mut source)?;
+    for mut index in hypo_indexes {
+        index.ID = -(source.TableInfo.Indices.len() as i64 + 1);
+        source.TableInfo.Indices.push(index);
+    }
     install_declared_index_paths(builder, table_source, &mut source);
     install_hypothetical_indexes(builder, select, table_source, &mut source)?;
+    if source
+        .PossibleAccessPaths
+        .iter()
+        .filter_map(|path| path.Index.as_ref())
+        .filter(|index| index.State == expression::model::StatePublic)
+        .any(|index| {
+            index.Columns.iter().any(|part| {
+                source
+                    .TableInfo
+                    .Columns
+                    .get(part.Offset as usize)
+                    .is_some_and(|col| col.IsVirtualGenerated())
+            })
+        })
+    {
+        builder.optFlag |= rule::FLAG_GC_SUBSTITUTE;
+    }
     let effective_table_name = source
         .TableAsName
         .as_ref()

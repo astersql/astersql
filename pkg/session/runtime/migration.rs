@@ -62,6 +62,7 @@ impl ConcreteSession {
         }
         let mut states = astersql_sessionctx_sessionstates::SessionStates {
             SystemVars: values,
+            HypoIndexes: self.session_vars.HypoIndexes.read().unwrap().clone(),
             ..Default::default()
         };
         let state = self.state.borrow();
@@ -136,6 +137,7 @@ impl ConcreteSession {
                 .ok_or_else(|| SessionError::new("invalid session-state variable assignment"))?;
             self.execute_set(set)?;
         }
+        *self.session_vars.HypoIndexes.write().unwrap() = states.HypoIndexes;
         Ok(())
     }
 }
