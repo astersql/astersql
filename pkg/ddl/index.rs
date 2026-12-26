@@ -972,37 +972,57 @@ impl fmt::Display for JobErrorKind {
 
 impl StdError for JobErrorKind {}
 
-fn job_error_kind(error: &(dyn StdError + 'static)) -> Option<JobErrorKind> {
+// errdef 使用带命名空间的 RFC 码，Lightning 的重试表使用对应的 Go 符号名。
+fn is_retryable_ingest_error(error: &astersql_ingestor_errdef::NormalizedError) -> bool {
+    use astersql_ingestor_errdef as errdef;
+    use astersql_lightning_common::{CommonError, IsRetryableError};
+
+    let id = [
+        (&errdef::ErrNoLeader, "ErrNoLeader"),
+        (&errdef::ErrKVNotLeader, "ErrKVNotLeader"),
+        (&errdef::ErrKVRegionNotFound, "ErrKVRegionNotFound"),
+        (&errdef::ErrKVEpochNotMatch, "ErrKVEpochNotMatch"),
+        (&errdef::ErrKVServerIsBusy, "ErrKVServerIsBusy"),
+        (&errdef::ErrKVReadIndexNotReady, "ErrKVReadIndexNotReady"),
+        (&errdef::ErrKVIngestFailed, "ErrKVIngestFailed"),
+        (&errdef::ErrKVRaftProposalDropped, "ErrKVRaftProposalDropped"),
+    ]
+    .into_iter()
+    .find_map(|(kind, id)| error.Is(kind).then_some(id))
+    .unwrap_or(error.ID());
+    IsRetryableError(Some(&CommonError::rfc(id, error.GetMsg())))
+}
+
+/// 沿 source 链识别导入和 DDL 错误。已知的永久错误（如磁盘满）不走未知错误策略。
+pub fn is_retryable_error(error: &(dyn StdError + 'static), retry_unknown: bool) -> bool {
     let mut current = Some(error);
     while let Some(candidate) = current {
+        if let Some(ingest) = candidate.downcast_ref::<astersql_ingestor_errdef::NormalizedError>() {
+            return is_retryable_ingest_error(ingest);
+        }
+        if let Some(common) = candidate.downcast_ref::<astersql_lightning_common::CommonError>() {
+            if astersql_lightning_common::IsRetryableError(Some(common)) {
+                return true;
+            }
+        }
         if let Some(kind) = candidate.downcast_ref::<JobErrorKind>() {
-            return Some(*kind);
+            return match kind {
+                JobErrorKind::WriteConflict
+                | JobErrorKind::RegionUnavailable
+                | JobErrorKind::Timeout
+                | JobErrorKind::PdClientCreateTsoStream
+                | JobErrorKind::PdClientTsoStreamClosed => true,
+                JobErrorKind::Unknown => retry_unknown,
+                JobErrorKind::DuplicateKey
+                | JobErrorKind::Cancelled
+                | JobErrorKind::PdClientProtoUnmarshal => false,
+            };
         }
         current = candidate.source();
     }
-    None
+    retry_unknown
 }
 
-/// 判断错误是否可重试：写冲突、Region 不可用、超时以及 PD TSO stream
-/// 创建/关闭错误属于瞬时错误；错误身份会沿 `source` 链追溯，未知错误由
-/// `retry_unknown` 决定。
-pub fn is_retryable_error(error: &(dyn StdError + 'static), retry_unknown: bool) -> bool {
-    match job_error_kind(error) {
-        Some(
-            JobErrorKind::WriteConflict
-            | JobErrorKind::RegionUnavailable
-            | JobErrorKind::Timeout
-            | JobErrorKind::PdClientCreateTsoStream
-            | JobErrorKind::PdClientTsoStreamClosed,
-        ) => true,
-        Some(JobErrorKind::Unknown) | None => retry_unknown,
-        Some(
-            JobErrorKind::DuplicateKey
-            | JobErrorKind::Cancelled
-            | JobErrorKind::PdClientProtoUnmarshal,
-        ) => false,
-    }
-}
 /// 判断作业级错误是否可重试：累计错误次数达到 5 次即放弃。
 pub fn is_retryable_job_error(error: &(dyn StdError + 'static), error_count: i64) -> bool {
     error_count + 1 < 5 && is_retryable_error(error, true)

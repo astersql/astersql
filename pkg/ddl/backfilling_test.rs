@@ -141,25 +141,46 @@ fn test_index_info_not_found_is_non_retryable() {
 }
 
 #[derive(Debug)]
-struct AnnotatedJobError(JobErrorKind);
+struct AnnotatedJobError<E>(E);
 
-impl std::fmt::Display for AnnotatedJobError {
+impl<E: std::fmt::Display> std::fmt::Display for AnnotatedJobError<E> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "wrapped: {}", self.0)
     }
 }
 
-impl std::error::Error for AnnotatedJobError {
+impl<E: std::error::Error + 'static> std::error::Error for AnnotatedJobError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0)
     }
 }
 
-/// PD TSO stream setup/closure failures are transient during reorg and retain
-/// their retry identity through wrappers and the distributed executor policy.
+/// 回填期间的导入路由错误和 PD TSO 流错误在包装后仍可重试，且受作业错误次数限制。
 #[test]
 #[allow(non_snake_case)]
 fn TestBackfillRetryableErrors() {
+    use astersql_ingestor_errdef as errdef;
+
+    for error in [
+        errdef::ErrNoLeader.GenWithStackByArgs(1),
+        errdef::ErrKVNotLeader.GenWithStack("not leader"),
+        errdef::ErrKVRegionNotFound.GenWithStack("region not found"),
+        errdef::ErrKVEpochNotMatch.GenWithStack("epoch mismatch"),
+    ] {
+        assert!(is_retryable_error(&error, false));
+        assert!(is_retryable_error(&AnnotatedJobError(error.clone()), false));
+        assert!(is_retryable_job_error(&error, 0));
+        assert!(!is_retryable_job_error(&error, 4));
+    }
+
+    let busy = astersql_lightning_common::CommonError::rfc("ErrKVServerIsBusy", "busy");
+    assert!(is_retryable_error(&busy.annotate("wrapped"), false));
+
+    let disk_full = errdef::ErrKVDiskFull.GenWithStack("store disk full");
+    assert!(!is_retryable_error(&disk_full, false));
+    assert!(!is_retryable_job_error(&disk_full, 0));
+    assert!(!BackfillDistExecutor::is_retryable_error(&disk_full));
+
     for error in [
         JobErrorKind::PdClientCreateTsoStream,
         JobErrorKind::PdClientTsoStreamClosed,

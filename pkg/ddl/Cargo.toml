@@ -13,6 +13,7 @@ astersql-meta-autoid = { path = "../meta/autoid" }
 "astersql-config" = { package = "astersql-config", path = "../config" }
 astersql-ingestor-errdef = { path = "../ingestor/errdef" }
 astersql-ingestor-globalsort = { path = "../ingestor/globalsort" }
+"astersql-lightning-common" = { package = "astersql-lightning-common", path = "../lightning/common" }
 "astersql-util-logutil" = { package = "astersql-util-logutil", path = "../util/logutil" }
 astersql-expression = { path = "../expression" }
 astersql-expression-exprstatic = { path = "../expression/exprstatic" }
@@ -120,7 +121,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-keyspace" = { package = "astersql-keyspace", path = "../keyspace" }
 "astersql-kv" = { package = "astersql-kv", path = "../kv" }
 "astersql-lightning-backend" = { package = "astersql-lightning-backend", path = "../lightning/backend" }
-"astersql-lightning-common" = { package = "astersql-lightning-common", path = "../lightning/common" }
 "astersql-lightning-config" = { package = "astersql-lightning-config", path = "../lightning/config" }
 "astersql-lightning-metric" = { package = "astersql-lightning-metric", path = "../lightning/metric" }
 "astersql-meta" = { package = "astersql-meta", path = "../meta" }
