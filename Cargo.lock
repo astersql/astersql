@@ -10339,6 +10339,7 @@ dependencies = [
  "astersql-util-dbterror",
  "astersql-util-intest",
  "astersql-util-logutil",
+ "tempfile",
 ]
 
 [[package]]

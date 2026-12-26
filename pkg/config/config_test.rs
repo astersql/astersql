@@ -1168,3 +1168,24 @@ fn port_79dd440700_diagnostic_skip_grant_table_config() {
         }
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestDisableGCConfig() {
+    assert!(!new_config().disable_gc);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    for (content, initial, expected) in [
+        ("", false, false),
+        ("disable-gc = true", false, true),
+        ("disable-gc = false", true, false),
+    ] {
+        fs::write(&path, content).unwrap();
+        let mut config = new_config();
+        config.disable_gc = initial;
+        config.load(&path).unwrap();
+        assert_eq!(config.disable_gc, expected);
+        let settings = serde_json::to_value(&config).unwrap();
+        assert_eq!(settings["disable-gc"], expected);
+    }
+}

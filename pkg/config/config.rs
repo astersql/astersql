@@ -1045,6 +1045,8 @@ pub struct Config {
     pub enable_telemetry: bool,
     /// 是否启用跨节点 KILL。
     pub enable_global_kill: bool,
+    /// 启动时覆盖 tidb_gc_enable，阻止本实例推进事务和 GC 安全点。
+    pub disable_gc: bool,
     /// 是否使用自动扩缩容器（AutoScaler）调度 TiFlash 计算资源。
     #[serde(rename = "use-autoscaler")]
     pub use_auto_scaler: bool,
@@ -1143,6 +1145,7 @@ impl Default for Config {
             use_auto_scaler: false,
             metering_storage_uri: String::new(),
             enable_global_kill: true,
+            disable_gc: false,
             log: Log::default(),
             instance: Instance::default(),
             security: Security::default(),

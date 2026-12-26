@@ -437,6 +437,7 @@ pub struct GCWorker {
     pub uuid: String,
     pub desc: String,
     pub keyspaceID: u32,
+    disable_gc: bool,
     runtime: Arc<dyn GCWorkerRuntime>,
     state: Arc<Mutex<WorkerState>>,
     cancel: CancellationToken,
@@ -458,6 +459,7 @@ pub fn NewGCWorker(runtime: Arc<dyn GCWorkerRuntime>) -> GCResult<GCWorker> {
             SystemTime::now()
         ),
         keyspaceID: runtime.KeyspaceID(),
+        disable_gc: astersql_config::get_global_config().disable_gc,
         runtime,
         state: Arc::new(Mutex::new(WorkerState {
             gc_is_running: false,
@@ -578,7 +580,7 @@ impl GCWorker {
     }
 
     /// 单次 tick：检查领导者身份并在成为领导者时执行 `leaderTick`。
-    fn tick(&self, done: &mpsc::Sender<GCResult>) {
+    pub(crate) fn tick(&self, done: &mpsc::Sender<GCResult>) {
         match self.checkLeader() {
             // 当前实例是 GC 领导者。
             Ok(true) => {
@@ -675,6 +677,11 @@ impl GCWorker {
     /// 检查启用状态、运行间隔并计算新的事务安全点。
     fn checkPrepare(&self) -> GCResult<Option<u64>> {
         if !self.checkGCEnable()? {
+            self.runtime.RecordEvent(if self.disable_gc {
+                "gc status is disabled. reason=disable-gc"
+            } else {
+                "gc status is disabled. reason=tidb_gc_enable"
+            });
             return Ok(None);
         }
         let now = self.getOracleTime()?;
@@ -695,7 +702,10 @@ impl GCWorker {
     }
 
     /// 读取是否启用 GC。
-    fn checkGCEnable(&self) -> GCResult<bool> {
+    pub(crate) fn checkGCEnable(&self) -> GCResult<bool> {
+        if self.disable_gc {
+            return Ok(false);
+        }
         self.loadBooleanWithDefault(gcEnableKey, gcDefaultEnableValue)
     }
 

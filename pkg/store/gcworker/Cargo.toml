@@ -12,6 +12,7 @@ go-package = "pkg/store/gcworker"
 legacy-tasks = ["task-1273", "task-1275", "task-1277", "task-1278"]
 
 [dependencies]
+"astersql-config" = { package = "astersql-config", path = "../../config" }
 astersql-extworkload = { path = "../../extworkload" }
 "astersql-config-deploymode" = { package = "astersql-config-deploymode", path = "../../config/deploymode" }
 "astersql-ddl" = { package = "astersql-ddl", path = "../../ddl" }
@@ -36,7 +37,7 @@ astersql-extworkload = { path = "../../extworkload" }
 "astersql-util-logutil" = { package = "astersql-util-logutil", path = "../../util/logutil" }
 
 [dev-dependencies]
-"astersql-config" = { package = "astersql-config", path = "../../config" }
+tempfile = "3"
 "astersql-config-kerneltype" = { package = "astersql-config-kerneltype", path = "../../config/kerneltype" }
 "astersql-domain" = { package = "astersql-domain", path = "../../domain" }
 "astersql-store-mockstore" = { package = "astersql-store-mockstore", path = "../mockstore" }

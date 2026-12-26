@@ -125,7 +125,14 @@ struct FakeRuntime {
     state: Arc<Mutex<FakeState>>,
 }
 
+struct FakeController {
+    keyspace_id: u32,
+    txn: u64,
+    barriers: HashMap<String, (u64, Option<Duration>)>,
+}
+
 struct FakeState {
+    controller: Option<FakeController>,
     external_manager: Option<Arc<Mutex<Box<dyn astersql_extworkload::Manager>>>>,
     values: HashMap<String, String>,
     oracle_time: SystemTime,
@@ -160,6 +167,7 @@ struct FakeState {
 impl Default for FakeState {
     fn default() -> Self {
         Self {
+            controller: None,
             external_manager: None,
             values: HashMap::new(),
             oracle_time: SystemTime::UNIX_EPOCH + Duration::from_secs(3_600),
@@ -285,7 +293,12 @@ impl GCWorkerRuntime for FakeRuntime {
         42
     }
     fn KeyspaceID(&self) -> u32 {
-        0
+        self.state
+            .lock()
+            .unwrap()
+            .controller
+            .as_ref()
+            .map_or(0, |c| c.keyspace_id)
     }
     fn IsUnifiedGC(&self) -> bool {
         self.state.lock().unwrap().unified_gc
@@ -332,20 +345,48 @@ impl GCWorkerRuntime for FakeRuntime {
     fn GetGCSafePoint(&self) -> GCResult<u64> {
         Ok(self.state.lock().unwrap().safe_point)
     }
-    fn AdvanceTxnSafePoint(&self, _target: u64) -> GCResult<SafePointAdvance> {
-        Ok(self.state.lock().unwrap().txn_result.clone())
+    fn AdvanceTxnSafePoint(&self, target: u64) -> GCResult<SafePointAdvance> {
+        let mut state = self.state.lock().unwrap();
+        let Some(controller) = state.controller.as_mut() else {
+            return Ok(state.txn_result.clone());
+        };
+        let old = controller.txn;
+        let limit = controller
+            .barriers
+            .values()
+            .map(|(ts, _)| *ts)
+            .min()
+            .unwrap_or(target);
+        controller.txn = old.max(target.min(limit));
+        let new = controller.txn;
+        state.calls.push(format!("advance_txn:{target}"));
+        Ok(SafePointAdvance {
+            old_safe_point: old,
+            new_safe_point: new,
+            blocker_description: String::new(),
+        })
     }
     fn UpdateServiceGCSafePoint(&self, _id: &str, safe_point: u64) -> GCResult<u64> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .service_min_safe_point
-            .min(safe_point))
+        let state = self.state.lock().unwrap();
+        assert!(
+            state.controller.is_none() || state.null_keyspace,
+            "global service safepoint write"
+        );
+        Ok(state.service_min_safe_point.min(safe_point))
     }
     fn AdvanceGCSafePoint(&self, safe_point: u64) -> GCResult<SafePointAdvance> {
         self.update(|state| state.calls.push(format!("advance_gc:{safe_point}")));
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if let Some(controller) = &state.controller {
+            assert_eq!(safe_point, controller.txn);
+            let old = state.safe_point;
+            state.safe_point = old.max(safe_point);
+            return Ok(SafePointAdvance {
+                old_safe_point: old,
+                new_safe_point: state.safe_point,
+                blocker_description: String::new(),
+            });
+        }
         if state.fail_broadcast {
             return Err(GCError::new("broadcast failed"));
         }
@@ -471,7 +512,11 @@ impl GCWorkerRuntime for FakeRuntime {
     }
 }
 
+// Serialize startup snapshots with tests that temporarily change the process config.
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
 fn worker_fixture() -> (GCWorker, FakeRuntime) {
+    let _guard = CONFIG_LOCK.lock().unwrap();
     let runtime = FakeRuntime::new();
     let worker = super::gc_worker::NewGCWorker(Arc::new(runtime.clone())).unwrap();
     (worker, runtime)
@@ -1343,4 +1388,170 @@ fn gc_placement_rules_for_mview_cutover_preserve_shadow() {
     let retained = manager.GetRuleBundle(&placement::GroupID(41)).unwrap();
     assert!(!retained.IsEmpty());
     assert_eq!(retained.String(), shadow.String());
+}
+
+mod freeze {
+    use super::{CONFIG_LOCK, FakeController, FakeRuntime};
+    use crate::gc_worker::{
+        GCWorker, GCWorkerRuntime, NewGCWorker, booleanFalse, booleanTrue, format_system_time,
+        gcDefaultLifeTime, gcEnableKey, gcLastRunTimeKey, gcLeaderLeaseKey, gcLeaderUUIDKey,
+        gcSafePointKey, gcWorkerLease, parse_system_time,
+    };
+    use astersql_config::{Config, get_global_config, store_global_config, update_global};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, SystemTime};
+
+    struct RestoreConfig(Arc<Config>);
+
+    impl Drop for RestoreConfig {
+        fn drop(&mut self) {
+            store_global_config(self.0.as_ref().clone());
+        }
+    }
+
+    fn new_worker(runtime: &FakeRuntime) -> GCWorker {
+        NewGCWorker(Arc::new(runtime.clone())).unwrap()
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestCheckGCEnableWithDisableGC() {
+        let _guard = CONFIG_LOCK.lock().unwrap();
+        let _restore = RestoreConfig(get_global_config());
+        let runtime = FakeRuntime::new();
+        for (disabled, sql, expected) in [
+            (true, booleanTrue, false),
+            (true, booleanFalse, false),
+            (false, booleanTrue, true),
+            (false, booleanFalse, false),
+        ] {
+            update_global(|config| config.disable_gc = disabled);
+            let worker = new_worker(&runtime);
+            update_global(|config| config.disable_gc = !disabled);
+            runtime.update(|state| {
+                state.values.insert(gcEnableKey.into(), sql.into());
+            });
+            assert_eq!(worker.checkGCEnable().unwrap(), expected);
+            if !expected {
+                assert_eq!(worker.prepare().unwrap(), None);
+                let reason = if disabled {
+                    "disable-gc"
+                } else {
+                    "tidb_gc_enable"
+                };
+                assert_eq!(
+                    runtime.snapshot().events.last().unwrap(),
+                    &format!("gc status is disabled. reason={reason}")
+                );
+            }
+            assert_eq!(runtime.snapshot().values[gcEnableKey], sql);
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestDisableGCDoesNotInitializeEnable() {
+        let _guard = CONFIG_LOCK.lock().unwrap();
+        let _restore = RestoreConfig(get_global_config());
+        let runtime = FakeRuntime::new();
+        update_global(|config| config.disable_gc = true);
+        let worker = new_worker(&runtime);
+        let calls = runtime.snapshot().calls;
+        assert!(!worker.checkGCEnable().unwrap());
+        assert_eq!(runtime.snapshot().calls, calls);
+        assert!(!runtime.snapshot().values.contains_key(gcEnableKey));
+
+        update_global(|config| config.disable_gc = false);
+        assert!(new_worker(&runtime).checkGCEnable().unwrap());
+        assert_eq!(runtime.snapshot().values[gcEnableKey], booleanTrue);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestDisableGCAcrossWorkerRestart() {
+        let _guard = CONFIG_LOCK.lock().unwrap();
+        let _restore = RestoreConfig(get_global_config());
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("tidb.toml");
+        for keyspace_id in [u32::MAX, 42] {
+            let runtime = FakeRuntime::new();
+            let now = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+            let old_last_run = now - Duration::from_secs(3600);
+            let old_time = now - Duration::from_secs(7200);
+            let old = runtime.TimestampFromTime(old_time);
+            let barrier = runtime.TimestampFromTime(now - Duration::from_secs(300));
+            let target = runtime.TimestampFromTime(now - gcDefaultLifeTime);
+            runtime.update(|state| {
+                state.oracle_time = now;
+                state.null_keyspace = keyspace_id == u32::MAX;
+                // Starter's first tick is eligible immediately, without sleeping for gcWaitTime.
+                state.starter_mode = true;
+                state.in_test = false;
+                state.txn_safe_point_sync_wait_time = Duration::ZERO;
+                state.safe_point = old;
+                state.controller = Some(FakeController {
+                    keyspace_id,
+                    txn: old,
+                    barriers: [("backup".into(), (barrier, None))].into(),
+                });
+                state.values.insert(gcEnableKey.into(), booleanTrue.into());
+                state
+                    .values
+                    .insert(gcLastRunTimeKey.into(), format_system_time(old_last_run));
+                state
+                    .values
+                    .insert(gcSafePointKey.into(), format_system_time(old_time));
+            });
+
+            for frozen in [true, false] {
+                std::fs::write(&file, format!("disable-gc = {frozen}")).unwrap();
+                update_global(|config| config.load(&file).unwrap());
+                runtime.update(|state| {
+                    state.current_version += 1;
+                    state.values.insert(
+                        gcLeaderLeaseKey.into(),
+                        format_system_time(SystemTime::now() - gcWorkerLease),
+                    );
+                });
+                let worker = new_worker(&runtime);
+                assert_eq!(worker.keyspaceID, keyspace_id);
+                let (done, result) = mpsc::channel();
+                worker.tick(&done);
+                drop(done);
+                if frozen {
+                    assert!(matches!(
+                        result.try_recv(),
+                        Err(mpsc::TryRecvError::Disconnected)
+                    ));
+                } else {
+                    result
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap()
+                        .unwrap();
+                }
+                let state = runtime.state.lock().unwrap();
+                assert!(state.failures.is_empty(), "{:?}", state.failures);
+                assert_eq!(state.values[gcLeaderUUIDKey], worker.uuid);
+                assert_eq!(state.values[gcEnableKey], booleanTrue);
+                let last = parse_system_time(&state.values[gcLastRunTimeKey]).unwrap();
+                assert_eq!(last, if frozen { old_last_run } else { now });
+                let sql = parse_system_time(&state.values[gcSafePointKey]).unwrap();
+                assert_eq!(state.safe_point, if frozen { old } else { target });
+                assert_eq!(runtime.TimestampFromTime(sql), state.safe_point);
+                let controller = state.controller.as_ref().unwrap();
+                assert_eq!(controller.txn, state.safe_point);
+                assert_eq!(controller.barriers.len(), 1);
+                assert_eq!(controller.barriers["backup"], (barrier, None));
+                assert_eq!(state.events.iter().any(|event| event == "run_job"), !frozen);
+                assert_eq!(
+                    state
+                        .calls
+                        .iter()
+                        .filter(|call| call.starts_with("advance_"))
+                        .count(),
+                    if frozen { 0 } else { 2 }
+                );
+            }
+        }
+    }
 }
