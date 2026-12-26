@@ -15,6 +15,7 @@ go-package = "pkg/dxf/importinto"
 legacy-tasks = ["task-1211", "task-1212", "task-1213", "task-1216", "task-1566", "task-1567"]
 
 [dependencies]
+astersql-importinto-jobstats = { path = "../../importinto/jobstats" }
 base64 = "0.22"
 anyhow = "1"
 chrono = "0.4"

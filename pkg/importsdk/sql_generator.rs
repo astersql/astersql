@@ -223,7 +223,7 @@ fn escapeIdentifier(value: &str) -> String {
 }
 
 // escapeString 对应 Go SQL 字符串转义，先处理反斜杠，再处理单引号。
-fn escapeString(value: &str) -> String {
+pub(crate) fn escapeString(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "''")
 }
 

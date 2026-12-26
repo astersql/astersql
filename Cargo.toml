@@ -252,6 +252,7 @@ members = [
     "pkg/extworkload/client",
     "pkg/inference",
     "pkg/format/textrow",
+    "pkg/importinto/jobstats",
     "pkg/importsdk",
     "pkg/importsdk/mock",
     "pkg/infoschema",

@@ -583,3 +583,69 @@ fn subtask_sql_binds_large_task_ids_as_decimal_strings() {
         assert!(call.args.contains(&Value::Int(ID)));
     }
 }
+
+#[test]
+fn raw_import_batch_reads_bind_keys_and_group_summaries() {
+    let manager = TaskManager::new();
+    assert!(
+        manager
+            .GetTasksByKeysWithHistory((), &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        manager
+            .GetSubtaskSummaries::<execute::SubtaskSummary>((), &HashMap::new())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(manager.calls().is_empty());
+    let keys = vec!["task-7".to_string(), "task-8".to_string()];
+    manager.push_result(vec![
+        task_base_row(7, proto::TaskStateRunning),
+        task_base_row(8, proto::TaskStateSucceed),
+    ]);
+    let tasks = manager.GetTasksByKeysWithHistory((), &keys).unwrap();
+    assert_eq!(tasks["task-7"].ID, 7);
+    assert_eq!(tasks["task-8"].ID, 8);
+    let steps = HashMap::from([(7, 1), (8, 2)]);
+    manager.push_result(
+        [("7", 1), ("8", 2), ("7", 3)]
+            .into_iter()
+            .map(|(id, n)| {
+                chunk::Row::new(vec![
+                    Cell::String(id.into()),
+                    Cell::Json(format!(r#"{{"row_count":{n}}}"#)),
+                ])
+            })
+            .collect(),
+    );
+    let values = manager
+        .GetSubtaskSummaries::<execute::SubtaskSummary>((), &steps)
+        .unwrap();
+    assert_eq!(values[&7][1].RowCount, 3);
+    assert_eq!(values[&8][0].RowCount, 2);
+    let calls = manager.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].sql.contains("tidb_global_task_history"));
+    assert_eq!(
+        calls[0].args,
+        keys.iter()
+            .chain(&keys)
+            .cloned()
+            .map(Value::String)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(calls[1].args.len(), 4);
+    for (key, json) in [("bad", "{}"), ("7", "{")] {
+        manager.push_result(vec![chunk::Row::new(vec![
+            Cell::String(key.into()),
+            Cell::Json(json.into()),
+        ])]);
+        assert!(
+            manager
+                .GetSubtaskSummaries::<execute::SubtaskSummary>((), &steps)
+                .is_err()
+        );
+    }
+}

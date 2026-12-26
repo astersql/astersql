@@ -1010,6 +1010,90 @@ impl ConcreteSession {
         ))
     }
 
+    pub(super) fn execute_show_raw_import(
+        &self,
+        show: &ast::ShowStmt,
+    ) -> SessionResult<ConcreteRecordSet> {
+        use astersql_parser_mysql::r#type as mysql;
+        use astersql_planner_core_operator_logicalop::{ShowContents, ShowKind};
+        if !astersql_config_kerneltype::IsNextGen() {
+            let error = astersql_util_dbterror_plannererrors::ErrNotSupportedYet
+                .GenWithStackByArgs(&["SHOW RAW IMPORT JOB(S) in classic kernel".into()]);
+            return Err(SessionError::with_source(error.to_string(), error));
+        }
+        let has_super = match (
+            self.login_user.as_deref(),
+            self.authenticated_host.as_deref(),
+        ) {
+            (Some(user), Some(host)) => runtime_privilege_handle(&self.domain)
+                .Get()
+                .RequestVerification(
+                    &self.active_roles.borrow(),
+                    user,
+                    host,
+                    "",
+                    "",
+                    "",
+                    astersql_privilege_privileges::SuperPriv,
+                ),
+            _ => false,
+        };
+        let contents = ShowContents {
+            Tp: ShowKind::ImportJobs,
+            RawImportJob: show.ImportJobRaw,
+            ImportJobID: show.ImportJobID,
+            ..Default::default()
+        };
+        let plan = astersql_executor::show::RawImportPlan::from_show(
+            &contents,
+            self.authenticated_user_string(),
+            has_super,
+            astersql_sessionctx_vardef::DefMaxChunkSize as usize,
+        )
+        .expect("raw import statement");
+        let rows = plan
+            .fetch_with_manager(&self.import_query_manager())
+            .map_err(|error| SessionError::with_source(error.to_string(), error))?;
+        let pattern = show
+            .Pattern
+            .as_ref()
+            .map(|expr| match &expr.Kind {
+                ast::ExprKind::Like { Pattern, .. } => literal(Pattern),
+                _ => literal(expr),
+            })
+            .transpose()?;
+        let rows = rows
+            .into_iter()
+            .filter(|(id, _, _)| {
+                pattern
+                    .as_deref()
+                    .is_none_or(|p| relational_like(p, &id.to_string()))
+            })
+            .map(|(id, group, json)| {
+                vec![
+                    id.to_string(),
+                    if group.is_empty() {
+                        CONCRETE_NULL_VALUE.to_owned()
+                    } else {
+                        group
+                    },
+                    json.String(),
+                ]
+            })
+            .collect();
+        let columns = ["Job_ID", "Group_Key", "Raw_Stats"];
+        let fields = show_result_fields(
+            &columns,
+            &[mysql::TypeLonglong, mysql::TypeString, mysql::TypeJSON],
+            &[],
+        );
+        Ok(ConcreteRecordSet::new_with_fields(
+            columns.into_iter().map(str::to_owned).collect(),
+            rows,
+            fields,
+        ))
+    }
+
     pub(super) fn execute_show_process_list(&self, full: bool) -> ConcreteRecordSet {
         use astersql_executor::show::{FetchShowProcessListRows, ShowValue};
 

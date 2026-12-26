@@ -2855,6 +2855,9 @@ impl ConcreteSession {
                 return Ok(Some(self.execute_show_materialized(show)?));
             }
 
+            if show.Tp == ast::ShowStmtType::ImportJobs && show.ImportJobRaw {
+                return Ok(Some(self.execute_show_raw_import(show)?));
+            }
             if show.Tp == ast::ShowStmtType::Builtins {
                 let rows = astersql_expression::formal_registry::GetBuiltinList()
                     .into_iter()
@@ -5503,7 +5506,18 @@ impl ConcreteSession {
                         .collect::<Vec<_>>();
                     let mut filtered = VecDeque::new();
                     for row in std::mem::take(&mut record_set.rows) {
-                        if Self::show_predicate(predicate, &columns, &row)? {
+                        let mut predicate_row;
+                        let values = if show.Tp == ast::ShowStmtType::ImportJobs
+                            && show.ImportJobRaw
+                            && row[1] == CONCRETE_NULL_VALUE
+                        {
+                            predicate_row = row.clone();
+                            predicate_row[1] = SHOW_NULL_CELL.to_owned();
+                            &predicate_row
+                        } else {
+                            &row
+                        };
+                        if Self::show_predicate(predicate, &columns, values)? {
                             filtered.push_back(row);
                         }
                     }

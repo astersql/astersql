@@ -4181,6 +4181,12 @@ pub mod testkit {
                 return self.import_into(&s);
             }
 
+            if lower.starts_with("show raw import job") {
+                if !kerneltype::IsNextGen() {
+                    return Err("SHOW RAW IMPORT JOB(S) in classic kernel".into());
+                }
+                return self.show_import_job(&s, lower.starts_with("show raw import jobs"));
+            }
             if lower.starts_with("show import job ") {
                 return self.show_import_job(&lower, false);
             }
@@ -4604,9 +4610,78 @@ pub mod testkit {
             Ok(ResultSet { rows })
         }
 
-        fn show_import_job(&self, lower: &str, all: bool) -> Result<ResultSet, String> {
+        fn show_import_job(&self, sql: &str, all: bool) -> Result<ResultSet, String> {
+            let lower = sql.to_ascii_lowercase();
+            let raw = lower.starts_with("show raw ");
+            let group = if raw && all && lower.contains(" where ") {
+                sql.split_once('=').and_then(|(_, s)| extract_quoted(s))
+            } else {
+                None
+            };
             let sess = self.Session();
             let e = eng();
+            let project = |job: &ImportJob| -> Result<Vec<String>, String> {
+                if !raw {
+                    return Ok(job.to_result_row());
+                }
+                use astersql_importinto_jobstats as stats;
+                let info = job.to_job_info();
+                let summary = info.Summary.map(|s| stats::RawSummary {
+                    ImportedRows: s.ImportedRows,
+                    ..Default::default()
+                });
+                let step = if job.status == stats::StatusRunning {
+                    let task = e
+                        .tasks
+                        .get(&importinto::TaskKeyInKeyspace(&job.keyspace, job.id))
+                        .or_else(|| e.tasks.get(&importinto::TaskKey(job.id)))
+                        .ok_or("task not found")?;
+                    let name = match task.Step {
+                        proto::ImportStepImport => "import",
+                        proto::ImportStepPostProcess => "post-process",
+                        proto::ImportStepEncodeAndSort => "encode",
+                        proto::ImportStepMergeSort => "merge-sort",
+                        proto::ImportStepWriteAndIngest => "ingest",
+                        proto::ImportStepCollectConflicts => "collect-conflicts",
+                        proto::ImportStepConflictResolution => "conflict-resolution",
+                        _ => "init",
+                    };
+                    Some(stats::RawStepStats {
+                        Name: name.into(),
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                };
+                let data = stats::RawStats {
+                    Version: stats::ContractVersion,
+                    DataSource: job.file_location.clone(),
+                    TargetTable: utils_br::EncloseDBAndTable(&job.table_schema, &job.table_name),
+                    TableID: job.table_id,
+                    Phase: job.step.clone(),
+                    Status: job.status.clone(),
+                    StatusCategory: stats::ClassifyStatus(&job.status).into(),
+                    SourceFileSizeBytes: job.source_file_size,
+                    CreatedBy: job.created_by.clone(),
+                    ImportedRows: if matches!(job.status.as_str(), "running" | "finished") {
+                        summary.as_ref().map(|s| s.ImportedRows)
+                    } else {
+                        None
+                    },
+                    Summary: summary,
+                    CurrentStep: step,
+                    ..Default::default()
+                };
+                Ok(vec![
+                    job.id.to_string(),
+                    if job.group_key.is_empty() {
+                        "<nil>".into()
+                    } else {
+                        job.group_key.clone()
+                    },
+                    serde_json::to_string(&data).map_err(|e| e.to_string())?,
+                ])
+            };
             if all {
                 let rows: Vec<Vec<String>> = e
                     .import_jobs
@@ -4614,8 +4689,9 @@ pub mod testkit {
                     .filter(|j| {
                         sess.is_super || j.created_by == sess.created_by() || sess.user == "root"
                     })
-                    .map(|j| j.to_result_row())
-                    .collect();
+                    .filter(|j| group.as_ref().is_none_or(|g| &j.group_key == g))
+                    .map(project)
+                    .collect::<Result<_, _>>()?;
                 return Ok(ResultSet { rows });
             }
             let id = lower
@@ -4626,7 +4702,7 @@ pub mod testkit {
             let job = e.import_jobs.iter().find(|j| j.id == id);
             match job {
                 Some(j) if sess.is_super || j.created_by == sess.created_by() => Ok(ResultSet {
-                    rows: vec![j.to_result_row()],
+                    rows: vec![project(j)?],
                 }),
                 Some(_) => Err(plannererrors::ErrSpecificAccessDenied.into()),
                 None => Err(exeerrors::ErrLoadDataJobNotFound.to_string()),

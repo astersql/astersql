@@ -515,60 +515,105 @@ struct WireSubtaskSummary {
     progresses: Vec<WireProgress>,
 }
 
+fn snapshot_from_task(
+    task: storage::proto::Task,
+    wires: Vec<WireSubtaskSummary>,
+) -> Result<TaskRuntimeSnapshot, errors::SharedError> {
+    let now = SystemTime::now();
+    let mut subtasks = Vec::with_capacity(wires.len());
+    for wire in wires {
+        let mut summary = execute::SubtaskSummary::default();
+        summary.Progresses = wire
+            .progresses
+            .into_iter()
+            .map(|point| {
+                let time = point
+                    .update_time
+                    .as_deref()
+                    .map(chrono::DateTime::parse_from_rfc3339)
+                    .transpose()
+                    .map_err(|error| errors::New(error.to_string()))?
+                    .map(|time| time.with_timezone(&chrono::Utc).into())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                Ok(execute::Progress {
+                    RowCnt: point.row_count,
+                    Processed: point.bytes,
+                    UpdateTime: time,
+                })
+            })
+            .collect::<Result<Vec<_>, errors::SharedError>>()?;
+        subtasks.push(SubtaskRuntimeSummary {
+            Processed: wire.bytes,
+            RowCount: wire.row_count,
+            Speed: summary.GetSpeedInTimeRange(now, execute::SubtaskSpeedUpdateInterval),
+            UpdateTime: summary.UpdateTime(),
+        });
+    }
+    Ok(TaskRuntimeSnapshot {
+        State: task.State,
+        Step: task.Step,
+        Meta: task.Meta,
+        ErrorMessage: task.Error,
+        Subtasks: subtasks,
+    })
+}
+
+impl StorageRuntimeInfoProvider {
+    pub fn GetRuntimeInfos(
+        &self,
+        location: chrono_tz::Tz,
+        job_ids: &[i64],
+    ) -> Result<HashMap<i64, RuntimeInfo>, errors::SharedError> {
+        let keys: Vec<_> = job_ids.iter().copied().map(TaskKey).collect();
+        let tasks = self
+            .manager
+            .GetTasksByKeysWithHistory((), &keys)
+            .map_err(|e| errors::New(e.to_string()))?;
+        let steps = tasks
+            .values()
+            .filter(|task| task.Error.is_none())
+            .map(|task| (task.ID, task.Step))
+            .collect();
+        let mut summaries = self
+            .manager
+            .GetSubtaskSummaries::<WireSubtaskSummary>((), &steps)
+            .map_err(|e| errors::New(e.to_string()))?;
+        let mut result = HashMap::with_capacity(job_ids.len());
+        for (&id, key) in job_ids.iter().zip(keys) {
+            if result.contains_key(&id) {
+                continue;
+            }
+            let task = tasks
+                .get(&key)
+                .ok_or_else(|| errors::New(storage::ErrTaskNotFound.to_string()))?;
+            let snapshot =
+                snapshot_from_task(task.clone(), summaries.remove(&task.ID).unwrap_or_default())?;
+            result.insert(id, build_runtime_info(snapshot, location)?);
+        }
+        Ok(result)
+    }
+}
+
 impl RuntimeInfoProvider for StorageRuntimeInfoProvider {
     fn GetTaskRuntime(&self, task_key: &str) -> Result<TaskRuntimeSnapshot, errors::SharedError> {
         let task = self
             .manager
             .GetTaskByKeyWithHistory((), task_key.to_owned())
             .map_err(|error| errors::New(error.to_string()))?;
-        // Go decodes task meta before inspecting task.Error or reading summaries.
-        TaskMeta::Unmarshal(&task.Meta)?;
-        let mut subtasks = Vec::new();
-        if task.Error.is_none() {
-            let rows = self.manager.ExecuteSQLWithNewSession(
+        let rows = self.manager
+            .ExecuteSQLWithNewSession(
                 (),
                 "select summary from mysql.tidb_background_subtask where task_key = %? and step = %?",
                 vec![storage::TaskIDToKey(task.ID).into(), task.Step.into()],
-            ).map_err(|error| errors::New(error.to_string()))?;
-            let now = SystemTime::now();
-            for row in rows {
-                let wire: WireSubtaskSummary = serde_json::from_slice(&row.GetBytes(0))
-                    .map_err(|error| errors::New(error.to_string()))?;
-                let mut summary = execute::SubtaskSummary::default();
-                summary.Progresses = wire
-                    .progresses
-                    .into_iter()
-                    .map(|point| {
-                        let time = point
-                            .update_time
-                            .as_deref()
-                            .map(chrono::DateTime::parse_from_rfc3339)
-                            .transpose()
-                            .map_err(|error| errors::New(error.to_string()))?
-                            .map(|time| time.with_timezone(&chrono::Utc).into())
-                            .unwrap_or(SystemTime::UNIX_EPOCH);
-                        Ok(execute::Progress {
-                            RowCnt: point.row_count,
-                            Processed: point.bytes,
-                            UpdateTime: time,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, errors::SharedError>>()?;
-                subtasks.push(SubtaskRuntimeSummary {
-                    Processed: wire.bytes,
-                    RowCount: wire.row_count,
-                    Speed: summary.GetSpeedInTimeRange(now, execute::SubtaskSpeedUpdateInterval),
-                    UpdateTime: summary.UpdateTime(),
-                });
-            }
-        }
-        Ok(TaskRuntimeSnapshot {
-            State: task.State,
-            Step: task.Step,
-            Meta: task.Meta,
-            ErrorMessage: task.Error,
-            Subtasks: subtasks,
-        })
+            )
+            .map_err(|error| errors::New(error.to_string()))?;
+        let wires = rows
+            .into_iter()
+            .map(|row| {
+                serde_json::from_slice(&row.GetBytes(0)).map_err(|e| errors::New(e.to_string()))
+            })
+            .collect::<Result<Vec<WireSubtaskSummary>, _>>()?;
+        snapshot_from_task(task, wires)
     }
 
     fn GetJobLastUpdateTime(
@@ -708,55 +753,8 @@ impl RuntimeInfo {
 }
 
 /// 将字节数格式化为 B/KiB/MiB/... 字符串。
-fn format_bytes(value: i64) -> String {
-    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"];
-    let mut size = value as f64;
-    let mut unit = 0;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
-        size /= 1024.0;
-        unit += 1;
-    }
-    // docker/go-units BytesSize uses `%.4g%s`: four significant digits,
-    // without a space, and only scales values >= 1024 (including negative values).
-    let exponent = if size == 0.0 {
-        0
-    } else {
-        size.abs().log10().floor() as i32
-    };
-    let digits = (3 - exponent).max(0) as usize;
-    let formatted = if exponent >= 4 {
-        let scientific = format!("{size:.3e}");
-        let (mantissa, power) = scientific.split_once('e').expect("scientific notation");
-        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
-        let power: i32 = power.parse().expect("scientific exponent");
-        format!("{mantissa}e{power:+03}")
-    } else {
-        let fixed = format!("{size:.digits$}");
-        if fixed.contains('.') {
-            fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
-        } else {
-            fixed
-        }
-    };
-    format!("{formatted}{}", UNITS[unit])
-}
-
-/// 将秒数格式化为 `HH:MM:SS`，超过一天则带 `N d` 前缀。
-pub fn FormatSecondAsTime(seconds: i64) -> String {
-    // Go converts seconds to a signed nanosecond time.Duration, including its
-    // overflow and truncation behavior, before formatting each component.
-    let duration = seconds.wrapping_mul(1_000_000_000) as f64;
-    let total_hours = duration / 3_600_000_000_000.0;
-    let hours = total_hours as i64 % 24;
-    let minutes = (duration / 60_000_000_000.0) as i64 % 60;
-    let seconds = (duration / 1_000_000_000.0) as i64 % 60;
-    if total_hours >= 24.0 {
-        let days = (total_hours / 24.0) as i64;
-        format!("{days} d {hours:02}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{hours:02}:{minutes:02}:{seconds:02}")
-    }
-}
+pub use astersql_importinto_jobstats::FormatSecondAsTime;
+use astersql_importinto_jobstats::format_bytes;
 
 /// 按 job ID 聚合运行时信息：合并子任务摘要并按步骤选取 Total/ImportRows。
 pub fn GetRuntimeInfoForJob(
@@ -765,6 +763,12 @@ pub fn GetRuntimeInfoForJob(
     job_id: i64,
 ) -> Result<RuntimeInfo, errors::SharedError> {
     let snapshot = provider.GetTaskRuntime(&TaskKey(job_id))?;
+    build_runtime_info(snapshot, location)
+}
+fn build_runtime_info(
+    snapshot: TaskRuntimeSnapshot,
+    location: chrono_tz::Tz,
+) -> Result<RuntimeInfo, errors::SharedError> {
     let task_meta = TaskMeta::Unmarshal(&snapshot.Meta)?;
     let has_error = snapshot.ErrorMessage.is_some();
     let mut info = RuntimeInfo {

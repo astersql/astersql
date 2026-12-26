@@ -1131,6 +1131,60 @@ impl TaskManager {
     }
 
     /// 活跃+history 按 task_key 取任务。
+    pub fn GetTasksByKeysWithHistory(
+        &self,
+        ctx: Context,
+        keys: &[String],
+    ) -> Result<HashMap<String, proto::Task>, Error> {
+        let mut tasks = HashMap::with_capacity(keys.len());
+        if keys.is_empty() {
+            return Ok(tasks);
+        }
+        let placeholders = vec!["%?"; keys.len()].join(",");
+        let args = keys.iter().chain(keys).cloned().map(Into::into).collect();
+        let sql = format!(
+            "select {TaskColumns} from mysql.tidb_global_task t where task_key in ({placeholders}) \
+             union select {TaskColumns} from mysql.tidb_global_task_history t where task_key in ({placeholders})"
+        );
+        let rows = self.ExecuteSQLWithNewSession(ctx, sql, args)?;
+        for row in rows {
+            let task = Row2Task(row);
+            tasks.insert(task.Key.clone(), task);
+        }
+        Ok(tasks)
+    }
+
+    // The import runtime also needs the progress history, beyond storage's row-count view.
+    pub fn GetSubtaskSummaries<T: serde::de::DeserializeOwned>(
+        &self,
+        ctx: Context,
+        steps: &HashMap<i64, proto::Step>,
+    ) -> Result<HashMap<i64, Vec<T>>, Error> {
+        let mut result = HashMap::new();
+        if steps.is_empty() {
+            return Ok(result);
+        }
+        let mut args = Vec::with_capacity(2 * steps.len());
+        for (&id, &step) in steps {
+            args.push(TaskIDToKey(id).into());
+            args.push(step.into());
+        }
+        let predicate = vec!["(task_key = %? and step = %?)"; steps.len()].join(" or ");
+        let rows = self.ExecuteSQLWithNewSession(
+            ctx,
+            format!(
+                "select task_key, summary from mysql.tidb_background_subtask where {predicate}"
+            ),
+            args,
+        )?;
+        for row in rows {
+            let id = row.GetString(0).parse::<i64>().map_err(errors::Trace)?;
+            let summary = json::Unmarshal::<T>(row.GetBytes(1)).map_err(errors::Trace)?;
+            result.entry(id).or_insert_with(Vec::new).push(summary);
+        }
+        Ok(result)
+    }
+
     // GetTaskByKeyWithHistory gets the task from history table by the task key.
     pub fn GetTaskByKeyWithHistory(&self, ctx: Context, key: String) -> Result<proto::Task, Error> {
         let rs = self.ExecuteSQLWithNewSession(

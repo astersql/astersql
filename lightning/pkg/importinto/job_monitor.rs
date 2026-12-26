@@ -295,7 +295,7 @@ impl DefaultJobMonitor {
                 stats.failedCnt += 1;
             } else if status.IsCancelled() {
                 stats.cancelledCnt += 1;
-            } else if status.Status == "running" {
+            } else if status.Status == astersql_importinto_jobstats::StatusRunning {
                 stats.runningCnt += 1;
             } else {
                 stats.pendingCnt += 1;
@@ -318,6 +318,11 @@ impl DefaultJobMonitor {
                         firstErr = Some(errors::Errorf(format!(
                             "job {} was cancelled",
                             status.JobID
+                        )));
+                    } else {
+                        firstErr = Some(errors::Errorf(format!(
+                            "job {} reached terminal state with unknown status {:?}",
+                            status.JobID, status.Status
                         )));
                     }
                 }

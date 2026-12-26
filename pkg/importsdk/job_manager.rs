@@ -21,9 +21,13 @@
 
 use crate::{ErrInvalidOptions, ErrJobNotFound, ErrNoJobIDReturned, GroupStatus, JobStatus};
 use astersql_errors as errors;
+use astersql_importinto_jobstats as stats;
 use chrono::{NaiveDate, NaiveDateTime};
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// `SHOW IMPORT` 时间列的解析格式（与 Go 侧 layout 一致）。
 const TIME_LAYOUT: &str = "%Y-%m-%d %H:%M:%S";
@@ -138,15 +142,50 @@ pub trait JobManager: Send + Sync {
 
 /// 基于 `JobDatabase` 的默认作业管理实现。
 pub struct JobManagerImpl {
+    raw_unsupported: AtomicBool,
     db: Arc<dyn JobDatabase>,
 }
 
 /// 用给定数据库抽象构造 `JobManagerImpl`。
 pub fn NewJobManager(db: Arc<dyn JobDatabase>) -> JobManagerImpl {
-    JobManagerImpl { db }
+    JobManagerImpl {
+        db,
+        raw_unsupported: AtomicBool::new(false),
+    }
 }
 
 impl JobManagerImpl {
+    // Only errors opening our fixed RAW templates can change the server capability.
+    fn status_rows(
+        &self,
+        ctx: &(dyn Any + Send + Sync),
+        target: &str,
+    ) -> Result<(Box<dyn JobRows>, bool), errors::SharedError> {
+        if !self.raw_unsupported.load(Ordering::Acquire) {
+            match self
+                .db
+                .QueryContext(ctx, &format!("SHOW RAW IMPORT {target}"))
+            {
+                Ok(rows) => return Ok((rows, true)),
+                Err(error) => {
+                    let cause = errors::Cause(Some(&error));
+                    let code = cause.as_ref().and_then(|error| {
+                        error
+                            .downcast_ref::<astersql_parser_mysql::error::SQLError>()
+                            .map(|e| i32::from(e.Code))
+                            .or_else(|| error.downcast_ref::<errors::Error>().map(|e| e.Code()))
+                    });
+                    if !matches!(code, Some(1064 | 1235)) {
+                        return Err(error);
+                    }
+                    self.raw_unsupported.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.db
+            .QueryContext(ctx, &format!("SHOW IMPORT {target}"))
+            .map(|rows| (rows, false))
+    }
     /// 执行查询并解码恰好一行；无行时返回 `missing`；优先保留业务错误再关闭游标。
     fn queryOne<T>(
         &self,
@@ -184,12 +223,13 @@ impl JobManager for JobManagerImpl {
         ctx: &(dyn Any + Send + Sync),
         job_id: i64,
     ) -> Result<JobStatus, errors::SharedError> {
-        self.queryOne(
-            ctx,
-            &format!("SHOW IMPORT JOB {job_id}"),
-            &ErrJobNotFound,
-            scanJobStatus,
-        )
+        let (mut rows, raw) = self.status_rows(ctx, &format!("JOB {job_id}"))?;
+        let result = rows.Next().and_then(|row| match row {
+            Some(row) => decode_status(&row, raw),
+            None => Err((*ErrJobNotFound).clone()),
+        });
+        let _ = rows.Close();
+        result
     }
 
     fn CancelJob(
@@ -210,7 +250,7 @@ impl JobManager for JobManagerImpl {
         if group_key.is_empty() {
             return Err((*ErrInvalidOptions).clone());
         }
-        let escaped = group_key.replace('\'', "''");
+        let escaped = crate::sql_generator::escapeString(group_key);
         self.queryOne(
             ctx,
             &format!("SHOW IMPORT GROUP '{escaped}'"),
@@ -228,16 +268,14 @@ impl JobManager for JobManagerImpl {
         if group_key.is_empty() {
             return Err((*ErrInvalidOptions).clone());
         }
-        let escaped = group_key.replace('\'', "''");
-        let mut rows = self.db.QueryContext(
-            ctx,
-            &format!("SHOW IMPORT JOBS WHERE GROUP_KEY = '{escaped}'"),
-        )?;
+        let escaped = crate::sql_generator::escapeString(group_key);
+        let (mut rows, raw) =
+            self.status_rows(ctx, &format!("JOBS WHERE GROUP_KEY = '{escaped}'"))?;
         let mut jobs = Vec::new();
         // 逐行解码；空结果集合法（返回空 Vec，不是 ErrJobNotFound）。
         let result = loop {
             match rows.Next() {
-                Ok(Some(row)) => match scanJobStatus(&row) {
+                Ok(Some(row)) => match decode_status(&row, raw) {
                     Ok(status) => jobs.push(status),
                     Err(error) => break Err(error),
                 },
@@ -276,6 +314,7 @@ fn scanJobStatus(row: &[SQLValue]) -> Result<JobStatus, errors::SharedError> {
         Percent: nullableString(row, 18, "percent")?,
         Speed: nullableString(row, 19, "speed")?,
         ETA: nullableString(row, 20, "eta")?,
+        ..Default::default()
     })
 }
 
@@ -373,4 +412,121 @@ fn zeroTime() -> NaiveDateTime {
         .expect("year 1 is a valid Gregorian date")
         .and_hms_opt(0, 0, 0)
         .expect("midnight is a valid time")
+}
+
+fn decode_status(row: &[SQLValue], raw: bool) -> Result<JobStatus, errors::SharedError> {
+    if !raw {
+        return scanJobStatus(row);
+    }
+    requireColumns(row, 3, "SHOW RAW IMPORT JOB")?;
+    let id = requiredInt(row, 0, "job_id")?;
+    let group = nullableString(row, 1, "group_key")?;
+    let mut s: stats::RawStats = serde_json::from_str(&requiredString(row, 2, "raw_stats")?)
+        .map_err(|e| errors::New(e.to_string()))?;
+    if s.Version != stats::ContractVersion {
+        return Err(errors::New(format!(
+            "unsupported SHOW RAW IMPORT JOB stats contract version {} (supported version: {})",
+            s.Version,
+            stats::ContractVersion
+        )));
+    }
+    s.JobID = id;
+    s.GroupKey = group;
+    Ok(status_from_raw(s))
+}
+
+fn unix_time(seconds: i64) -> NaiveDateTime {
+    if seconds == 0 {
+        return zeroTime();
+    }
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|t| t.naive_utc())
+        .unwrap_or_else(zeroTime)
+}
+
+fn status_from_raw(s: stats::RawStats) -> JobStatus {
+    use stats::*;
+    let message = s
+        .Error
+        .as_ref()
+        .map(|e| e.Message.clone())
+        .unwrap_or_default();
+    let result = if s.IsFinished() {
+        let mut items = Vec::new();
+        if let Some(summary) = &s.Summary {
+            if summary.ConflictRows > 0 {
+                items.push(format!("{} conflicted rows.", summary.ConflictRows))
+            }
+            if summary.TooManyConflicts {
+                items.push("Too many conflicted rows, checksum skipped.".into())
+            }
+        }
+        items.join(" ")
+    } else {
+        message.clone()
+    };
+    let size = if s.SourceFileSizeBytes > 0 {
+        format_bytes(s.SourceFileSizeBytes)
+    } else if s.Status == StatusPending || (s.Status == StatusRunning && s.Phase == "preparing") {
+        "N/A".into()
+    } else {
+        format_bytes(0)
+    };
+    let mut job = JobStatus {
+        JobID: s.JobID,
+        GroupKey: s.GroupKey,
+        DataSource: s.DataSource,
+        TargetTable: s.TargetTable,
+        TableID: s.TableID,
+        Phase: s.Phase,
+        Status: s.Status,
+        ContractVersion: s.Version,
+        StatusCategory: s.StatusCategory,
+        SourceFileSizeBytes: s.SourceFileSizeBytes,
+        SourceFileSize: size,
+        Error: s.Error,
+        ErrorMessage: message,
+        ResultMessage: result,
+        Summary: s.Summary,
+        ImportedRows: s.ImportedRows.unwrap_or_default(),
+        CreatedBy: s.CreatedBy,
+        CurrentStep: s.CurrentStep,
+        CreateTimeUnix: s.CreateTimeUnix,
+        StartTimeUnix: s.StartTimeUnix,
+        EndTimeUnix: s.EndTimeUnix,
+        UpdateTimeUnix: s.UpdateTimeUnix,
+        CreateTime: unix_time(s.CreateTimeUnix),
+        StartTime: unix_time(s.StartTimeUnix),
+        EndTime: unix_time(s.EndTimeUnix),
+        UpdateTime: unix_time(s.UpdateTimeUnix),
+        ..Default::default()
+    };
+    if let Some(step) = &job.CurrentStep {
+        job.Step = step.Name.clone();
+        let (processed, total) = if IsConflictStep(&step.Name) {
+            job.ProcessedSize = format!("{} conflicts", step.ProcessedConflicts);
+            job.TotalSize = format!("{} conflicts", step.TotalConflicts);
+            job.Speed = format!("{} conflicts/s", step.SpeedConflictsPerSec);
+            (step.ProcessedConflicts, step.TotalConflicts)
+        } else {
+            job.ProcessedSize = format_bytes(step.ProcessedBytes);
+            job.TotalSize = format_bytes(step.TotalBytes);
+            job.Speed = format!("{}/s", format_bytes(step.SpeedBytesPerSec));
+            (step.ProcessedBytes, step.TotalBytes)
+        };
+        job.Percent = if matches!(step.Name.as_str(), StepPostProcess | StepInit) {
+            "N/A".into()
+        } else if total > 0 {
+            ((processed as f64 / total as f64 * 100.) as i64)
+                .min(100)
+                .to_string()
+        } else {
+            "0".into()
+        };
+        job.ETA = step
+            .RemainingSeconds
+            .map(FormatSecondAsTime)
+            .unwrap_or_else(|| "N/A".into());
+    }
+    job
 }

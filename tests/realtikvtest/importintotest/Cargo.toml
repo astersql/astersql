@@ -54,6 +54,8 @@ path = "util_test.rs"
 # RealTiKV / SQL / IMPORT INTO / failpoint / fake-GCS / ImportSDK boundaries are
 # local slim stubs in this crate (+ parent realtikvtest). Do not pull heavy deps.
 [dependencies]
+astersql-importinto-jobstats = { path = "../../../pkg/importinto/jobstats" }
+serde_json = "1"
 "astersql-tests-realtikvtest" = { package = "astersql-tests-realtikvtest", path = ".." }
 
 astersql-parser-ast = { path = "../../../pkg/parser/ast" }

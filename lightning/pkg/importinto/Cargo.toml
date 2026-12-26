@@ -16,6 +16,7 @@ lane = 1
 # arm64 darwin: no kv/domain/kvproto/grpcio.
 # Prefer already-ported precheck; local stubs cover importsdk/SQL/objstore/config/common/log.
 [dependencies]
+astersql-importinto-jobstats = { path = "../../../pkg/importinto/jobstats" }
 "astersql-lightning-pkg-precheck" = { package = "astersql-lightning-pkg-precheck", path = "../precheck" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

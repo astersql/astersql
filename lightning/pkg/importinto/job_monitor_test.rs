@@ -479,3 +479,40 @@ fn test_job_monitor_wait_for_jobs() {
         }
     }
 }
+
+#[test]
+fn raw_monitor_waits_for_category_and_reports_unknown_terminal() {
+    let mut sdk = importsdk::MockSDK::new();
+    for (status, category) in [("finished", "running"), ("future", "terminal")] {
+        sdk.push_get_jobs(Ok(vec![importsdk::JobStatus {
+            JobID: 1,
+            Status: status.into(),
+            ContractVersion: 1,
+            StatusCategory: category.into(),
+            ..Default::default()
+        }]));
+    }
+    let cp = Arc::new(ScriptCheckpointManager::new());
+    let monitor = NewJobMonitor(
+        Arc::new(sdk),
+        cp.clone(),
+        Duration::from_millis(1),
+        Duration::from_secs(3600),
+        log::L(),
+        None,
+    );
+    let job = ImportJob {
+        JobID: 1,
+        GroupKey: "g".into(),
+        TableMeta: Some(importsdk::TableMeta {
+            Database: "db".into(),
+            Table: "t".into(),
+            ..Default::default()
+        }),
+    };
+    let err = monitor
+        .WaitForJobs(&context::Background(), &[job])
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown status \"future\""));
+    assert_eq!(cp.updates.lock().unwrap().len(), 1);
+}

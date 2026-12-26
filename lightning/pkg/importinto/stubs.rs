@@ -1243,6 +1243,10 @@ pub mod importsdk {
     /// `JobStatus` 把作业生命周期压缩成一组字符串字段，方便与 Go SDK 结果做近似对照。
     #[derive(Clone, Debug, Default)]
     pub struct JobStatus {
+        pub ContractVersion: i64,
+        pub StatusCategory: String,
+        pub SourceFileSizeBytes: i64,
+        pub CurrentStep: Option<astersql_importinto_jobstats::RawStepStats>,
         pub JobID: i64,
         pub GroupKey: String,
         pub Phase: String,
@@ -1258,15 +1262,18 @@ pub mod importsdk {
     impl JobStatus {
         /// `finished`、`failed`、`cancelled` 是当前调用方真正关心的终态集合。
         pub fn IsFinished(&self) -> bool {
-            self.Status == "finished"
+            self.Status == astersql_importinto_jobstats::StatusFinished
         }
         pub fn IsFailed(&self) -> bool {
-            self.Status == "failed"
+            self.Status == astersql_importinto_jobstats::StatusFailed
         }
         pub fn IsCancelled(&self) -> bool {
-            self.Status == "cancelled"
+            self.Status == astersql_importinto_jobstats::StatusCancelled
         }
         pub fn IsCompleted(&self) -> bool {
+            if self.ContractVersion > 0 {
+                return self.StatusCategory == astersql_importinto_jobstats::StatusCategoryTerminal;
+            }
             self.IsFinished() || self.IsFailed() || self.IsCancelled()
         }
     }

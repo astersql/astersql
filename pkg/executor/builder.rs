@@ -1568,6 +1568,9 @@ pub trait ExecutePlanData: PlanData {}
 
 /// SHOW计划的构建数据接口。
 pub trait ShowPlanData: PlanData {
+    fn raw_import_plan(&self) -> Option<&crate::show::RawImportPlan> {
+        None
+    }
     /// needsstartts。
     fn needs_start_ts(&self) -> bool;
 }
@@ -3172,6 +3175,9 @@ impl executorBuilder {
         {
             self.err = Some(error);
             return None;
+        }
+        if let Some(raw) = plan.raw_import_plan() {
+            return Some(Box::new(raw.executor()));
         }
         self.build_leaf(ExecutorKind::Show, plan)
     }

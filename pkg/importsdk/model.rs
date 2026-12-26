@@ -124,8 +124,19 @@ pub struct GroupStatus {
 }
 
 /// 单个导入作业的完整状态，对应 `SHOW IMPORT JOB` 的列布局。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct JobStatus {
+    pub ContractVersion: i64,
+    pub StatusCategory: String,
+    pub SourceFileSizeBytes: i64,
+    pub ErrorMessage: String,
+    pub Error: Option<astersql_importinto_jobstats::RawError>,
+    pub Summary: Option<astersql_importinto_jobstats::RawSummary>,
+    pub CurrentStep: Option<astersql_importinto_jobstats::RawStepStats>,
+    pub CreateTimeUnix: i64,
+    pub StartTimeUnix: i64,
+    pub EndTimeUnix: i64,
+    pub UpdateTimeUnix: i64,
     pub JobID: i64,
     pub GroupKey: String,
     pub DataSource: String,
@@ -156,21 +167,24 @@ pub struct JobStatus {
 impl JobStatus {
     /// 作业是否已成功结束（status == finished）。
     pub fn IsFinished(&self) -> bool {
-        self.Status == "finished"
+        self.Status == astersql_importinto_jobstats::StatusFinished
     }
 
     /// 作业是否失败。
     pub fn IsFailed(&self) -> bool {
-        self.Status == "failed"
+        self.Status == astersql_importinto_jobstats::StatusFailed
     }
 
     /// 作业是否被取消。
     pub fn IsCancelled(&self) -> bool {
-        self.Status == "cancelled"
+        self.Status == astersql_importinto_jobstats::StatusCancelled
     }
 
     /// 作业是否已终结（成功、失败或取消任一）。
     pub fn IsCompleted(&self) -> bool {
+        if self.ContractVersion > 0 {
+            return self.StatusCategory == astersql_importinto_jobstats::StatusCategoryTerminal;
+        }
         self.IsFinished() || self.IsFailed() || self.IsCancelled()
     }
 }

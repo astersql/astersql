@@ -75,3 +75,33 @@ fn test_build_projection_field_commit_787e9e1() {
         );
     }
 }
+
+#[test]
+fn raw_import_job_schema_and_classic_gate() {
+    let result = crate::main_test::build_logical_for_test("show raw import job 42");
+    if !config_kerneltype_dependency::IsNextGen() {
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .contains("SHOW RAW IMPORT JOB(S) in classic kernel")
+        );
+        return;
+    }
+    let (_, plan) = result.unwrap();
+    let show = plan
+        .as_any()
+        .downcast_ref::<logicalop::LogicalShow>()
+        .unwrap();
+    assert!(show.ShowContents.RawImportJob);
+    assert_eq!(show.ShowContents.ImportJobID, Some(42));
+    assert_eq!(plan.Schema().Columns.len(), 3);
+    let names = plan.OutputNames();
+    for (i, name) in ["Job_ID", "Group_Key", "Raw_Stats"].iter().enumerate() {
+        assert_eq!(names.0[i].as_ref().unwrap().ColName.O, *name);
+    }
+    assert!(
+        crate::main_test::build_logical_for_test("show raw import jobs where group_key = 'g'")
+            .is_ok()
+    );
+}

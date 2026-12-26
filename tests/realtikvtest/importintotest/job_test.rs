@@ -49,6 +49,14 @@ fn object(s: &MockGCSSuite, bucket: &str, name: &str, content: &str) {
 fn source(bucket: &str, name: &str) -> String {
     format!("gs://{bucket}/{name}?endpoint={}", gcs_endpoint())
 }
+fn raw_stats(row: &[String]) -> astersql_importinto_jobstats::RawStats {
+    assert_eq!(row.len(), 3);
+    let raw: serde_json::Value = serde_json::from_str(&row[2]).unwrap();
+    assert!(raw.get("job_id").is_none() && raw.get("group_key").is_none());
+    let s: astersql_importinto_jobstats::RawStats = serde_json::from_value(raw).unwrap();
+    assert_eq!(s.Version, 1);
+    s
+}
 fn show(s: &MockGCSSuite, id: i64) -> Vec<String> {
     let rows = s.tk.MustQuery(&format!("show import job {id}")).Rows();
     assert_eq!(rows.len(), 1);
@@ -288,6 +296,25 @@ fn test_show_job() {
     expected.Summary = Some(importer::Summary { ImportedRows: 2 });
     compare_job_info_without_time(&s, &expected, &result2[0]);
     assert_eq!(s.tk.MustQuery("show import jobs").Rows(), result2);
+    if kerneltype::IsNextGen() {
+        let single = s.tk.MustQuery(&format!("show raw import job {id2}")).Rows();
+        assert_eq!(single, s.tk.MustQuery("show raw import jobs").Rows());
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0][0], id2.to_string());
+        assert_eq!(single[0][1], "<nil>");
+        let stats = raw_stats(&single[0]);
+        assert!(stats.IsCompleted());
+        assert!(stats.CurrentStep.is_none());
+        assert_eq!(stats.Status, expected.Status);
+        assert_eq!(stats.Phase, expected.Step);
+        assert_eq!(stats.TableID, expected.TableID);
+        assert_eq!(stats.TargetTable, "`test_show_job`.`t2`");
+        assert_eq!(stats.DataSource, expected.Parameters.FileLocation);
+        assert_eq!(stats.CreatedBy, expected.CreatedBy);
+        assert_eq!(stats.SourceFileSizeBytes, expected.SourceFileSize);
+        assert_eq!(stats.ImportedRows, Some(2));
+        assert_eq!(stats.Summary.unwrap().ImportedRows, 2);
+    }
     let check_jobs = |rows: Vec<Vec<String>>| {
         assert!(rows.len() >= 2);
         let mut matched = 0;
@@ -308,6 +335,12 @@ fn test_show_job() {
     s.tk.MustExec("GRANT SUPER on *.* to 'test_show_job2'@'localhost'");
     auth_as(&s, "test_show_job2", "localhost");
     check_jobs(s.tk.MustQuery("show import jobs").Rows());
+    if kerneltype::IsNextGen() {
+        let all = s.tk.MustQuery("show raw import jobs").Rows();
+        for row in [&result1[0], &result2[0]] {
+            assert!(all.iter().any(|r| r[0] == row[0]))
+        }
+    }
     let counter = Arc::new(AtomicI32::new(0));
     let count = counter.clone();
     let tk = testkit::NewTestKit(&s.t, s.store.clone());
@@ -342,6 +375,17 @@ fn test_show_job() {
                 .Rows();
             assert_eq!(rows.len(), 1);
             snapshots.lock().unwrap().push(rows[0].clone());
+            if kerneltype::IsNextGen() {
+                let id = &rows[0][0];
+                let single =
+                    raw_stats(&tk.MustQuery(&format!("show raw import job {id}")).Rows()[0]);
+                let all = tk.MustQuery("show raw import jobs").Rows();
+                let from_list = raw_stats(all.iter().find(|r| &r[0] == id).unwrap());
+                assert_eq!(single, from_list);
+                assert_eq!(single.Status, "running");
+                assert!(!single.IsCompleted());
+                assert!(!single.CurrentStep.unwrap().Name.is_empty());
+            }
             if n == 1 {
                 let procs = tk.MustQuery("show full processlist").Rows();
                 let mut got = false;
@@ -379,6 +423,35 @@ fn test_show_job() {
     s.tk.MustQuery("select * from t3")
         .Sort()
         .Check(&testkit::Rows(&["1", "2", "3", "4"]));
+    if kerneltype::IsNextGen() {
+        auth_as(&s, "root", "localhost");
+        for t in ["t4", "t5"] {
+            s.tk.MustExec(&format!("create table {t} (i int primary key)"));
+        }
+        auth_as(&s, "test_show_job2", "localhost");
+        let mut ids = std::collections::HashSet::new();
+        for t in ["t4", "t5"] {
+            s.tk.MustQuery(&format!(
+                "import into {t} FROM '{}' with group_key='test_show_raw_group'",
+                source("test-show-job", "t.csv")
+            ));
+            ids.insert(
+                importer::TestLastImportJobID
+                    .load(Ordering::SeqCst)
+                    .to_string(),
+            );
+        }
+        let group =
+            s.tk.MustQuery("show raw import jobs where group_key = 'test_show_raw_group'")
+                .Rows();
+        assert_eq!(group.len(), 2);
+        for row in group {
+            assert!(ids.remove(&row[0]));
+            assert_eq!(row[1], "test_show_raw_group");
+            assert!(raw_stats(&row).IsCompleted());
+        }
+        assert!(ids.is_empty());
+    }
     s.tear_down();
 }
 

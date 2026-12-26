@@ -193,7 +193,14 @@ fn build_show_runtime(
 ) -> Result<logicalop::LogicalPlanRef, expression::Error> {
     use crate::ast::ShowStmtType;
 
+    let raw = show.Tp == ShowStmtType::ImportJobs && show.ImportJobRaw;
+    if raw && !config_kerneltype_dependency::IsNextGen() {
+        return Err(plannererrors::ErrNotSupportedYet
+            .GenWithStackByArgs(&["SHOW RAW IMPORT JOB(S) in classic kernel".into()])
+            .into());
+    }
     let columns: &[&str] = match show.Tp {
+        ShowStmtType::ImportJobs if raw => &["Job_ID", "Group_Key", "Raw_Stats"],
         ShowStmtType::Columns => &["Field", "Type", "Null", "Key", "Default", "Extra"],
         ShowStmtType::Databases => &["Database"],
         ShowStmtType::Tables => &["Tables_in_database"],
@@ -224,7 +231,15 @@ fn build_show_runtime(
     let mut names = expression::types::NameSlice(Vec::with_capacity(columns.len()));
     for (index, name) in columns.iter().enumerate() {
         let mut field_type = expression::types::NewFieldType(expression::mysql::TypeVarchar);
-        if matches!(show.Tp, ShowStmtType::Warnings | ShowStmtType::Errors)
+        if raw {
+            field_type = expression::types::NewFieldType(
+                [
+                    expression::mysql::TypeLonglong,
+                    expression::mysql::TypeString,
+                    expression::mysql::TypeJSON,
+                ][index],
+            );
+        } else if matches!(show.Tp, ShowStmtType::Warnings | ShowStmtType::Errors)
             && ((*name == "Code") || (*name == "Count"))
         {
             field_type = expression::types::NewFieldType(expression::mysql::TypeLonglong);
@@ -243,7 +258,9 @@ fn build_show_runtime(
     let schema = expression::NewSchema(schema_columns);
     let mut logical_show = logicalop::LogicalShow {
         ShowContents: logicalop::ShowContents {
-            Tp: if show.Tp == ShowStmtType::StatsMeta {
+            Tp: if raw {
+                logicalop::ShowKind::ImportJobs
+            } else if show.Tp == ShowStmtType::StatsMeta {
                 logicalop::ShowKind::StatsMeta
             } else {
                 logicalop::ShowKind::Other
@@ -259,6 +276,7 @@ fn build_show_runtime(
             GlobalScope: show.GlobalScope,
             Extended: show.Extended,
             ImportJobID: show.ImportJobID,
+            RawImportJob: raw,
             ImportGroupKey: show.ShowGroupKey.clone(),
             DistributionJobID: show.DistributionJobID,
         },

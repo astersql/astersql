@@ -108,7 +108,7 @@ impl storage::SQLBackend for RuntimeBackend {
         sql: &str,
         _args: Vec<storage::Value>,
     ) -> Result<storage::SQLResult, storage::Error> {
-        let rows = if sql.contains("from mysql.tidb_global_task t where task_key = %?") {
+        let rows = if sql.contains("from mysql.tidb_global_task t where task_key ") {
             vec![storage::chunk::Row::new(vec![
                 42_i64.into(),
                 TaskKey(11).into(),
@@ -128,6 +128,11 @@ impl storage::SQLBackend for RuntimeBackend {
                 "".into(),
                 storage::Value::Null,
                 storage::Value::Null,
+            ])]
+        } else if sql.starts_with("select task_key, summary from mysql.tidb_background_subtask") {
+            vec![storage::chunk::Row::new(vec![
+                "42".into(),
+                storage::Value::Json(self.summary.clone()),
             ])]
         } else if sql.starts_with("select summary from mysql.tidb_background_subtask") {
             if self.fail_summary {
@@ -442,6 +447,11 @@ fn storage_runtime_provider_decodes_go_progress_history_and_speed() {
     let manager = storage::NewTaskManager(storage::util::SessionPool::new(session));
     let provider = StorageRuntimeInfoProvider::WithManager(manager);
     let info = GetRuntimeInfoForJob(&provider, chrono_tz::UTC, 11).unwrap();
+    let batch = provider.GetRuntimeInfos(chrono_tz::UTC, &[11, 11]).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[&11].Processed, info.Processed);
+    assert_eq!(batch[&11].ImportRows, info.ImportRows);
+    assert!(provider.GetRuntimeInfos(chrono_tz::UTC, &[11, 12]).is_err());
     assert_eq!(info.Processed, 100);
     assert_eq!(info.ImportRows, 9);
     assert!(info.Speed > 0);
@@ -449,7 +459,7 @@ fn storage_runtime_provider_decodes_go_progress_history_and_speed() {
 }
 
 #[test]
-fn invalid_task_meta_error_precedes_subtask_summary_error_like_go() {
+fn subtask_summary_error_precedes_invalid_task_meta_like_go() {
     let backend = Arc::new(RuntimeBackend {
         meta: b"not-json".to_vec(),
         summary: String::new(),
@@ -459,7 +469,7 @@ fn invalid_task_meta_error_precedes_subtask_summary_error_like_go() {
     let manager = storage::NewTaskManager(storage::util::SessionPool::new(session));
     let provider = StorageRuntimeInfoProvider::WithManager(manager);
     let error = GetRuntimeInfoForJob(&provider, chrono_tz::UTC, 11).unwrap_err();
-    assert!(!error.to_string().contains("summary failure"));
+    assert!(error.to_string().contains("summary failure"));
 }
 
 #[test]

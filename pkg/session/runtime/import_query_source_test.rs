@@ -637,3 +637,64 @@ fn test_import_query_plan_execution() {
         }
     }
 }
+
+#[test]
+fn raw_import_sql_observes_owner_group_and_terminal_summary() {
+    let (domain, mut session) =
+        crate::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+    if !astersql_config_kerneltype::IsNextGen() {
+        for sql in ["show raw import jobs", "show raw import job 41"] {
+            let error = session
+                .execute(sql)
+                .err()
+                .expect("classic kernel should reject RAW");
+            assert!(error.to_string().contains("1235"));
+        }
+        return;
+    }
+    session
+        .execute("create database if not exists mysql")
+        .unwrap();
+    session
+        .execute(astersql_meta_metadef::CreateTiDBImportJobsTable)
+        .unwrap();
+    session.execute(r#"insert into mysql.tidb_import_jobs
+(id,create_time,table_schema,table_name,table_id,created_by,group_key,parameters,source_file_size,status,step,summary)
+values (41,'2024-01-01 00:00:00','test','t',42,'owner@%','g','{"file-location":"s3://bucket/file"}',100,'finished','','{"row-count":9}'),
+(42,'2024-01-01 00:00:00','test','t',42,'other@%','g','{}',100,'pending','',null),
+(43,'2024-01-01 00:00:00','test','t',42,'owner@%','','{}',100,'pending','',null)"#).unwrap();
+    session.SetAuthenticatedUser("owner".into(), false);
+    let mut result = session
+        .execute("show raw import jobs where group_key='g'")
+        .unwrap()
+        .remove(0);
+    assert_eq!(result.Columns(), ["Job_ID", "Group_Key", "Raw_Stats"]);
+    assert_eq!(
+        result.result_fields()[2].as_ref().unwrap().column.GetType(),
+        astersql_parser_mysql::r#type::TypeJSON
+    );
+    let row = result.Next().unwrap().unwrap();
+    assert!(result.Next().unwrap().is_none());
+    assert_eq!(row[..2], ["41", "g"]);
+    let json: serde_json::Value = serde_json::from_str(&row[2]).unwrap();
+    assert_eq!(json["imported_rows"], 9);
+    assert_eq!(json["status_category"], "terminal");
+    assert_eq!(json["data_source"], "s3://bucket/file");
+    assert_eq!(
+        session.execute("show raw import job 41").unwrap()[0]
+            .Next()
+            .unwrap()
+            .unwrap(),
+        row
+    );
+    assert!(session.execute("show raw import job 42").is_err());
+    let null = session
+        .execute("show raw import jobs where group_key is null")
+        .unwrap()[0]
+        .Next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(null[0], "43");
+    assert_eq!(null[1], crate::runtime::CONCRETE_NULL_VALUE);
+    drop(domain);
+}

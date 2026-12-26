@@ -206,6 +206,7 @@ fn submit_job_matches_go_cases() {
 #[test]
 fn get_job_status_matches_go_cases() {
     let db = Arc::new(CanonicalDatabase::default());
+    db.push_query_error(unsupported(1064));
     let manager = NewJobManager(db.clone());
     let job_id = 123_i64;
 
@@ -223,6 +224,7 @@ fn get_job_status_matches_go_cases() {
 
     assert_eq!(
         vec![
+            format!("SHOW RAW IMPORT JOB {job_id}"),
             format!("SHOW IMPORT JOB {job_id}"),
             format!("SHOW IMPORT JOB {job_id}"),
             format!("SHOW IMPORT JOB {job_id}"),
@@ -236,6 +238,7 @@ fn get_job_status_matches_go_cases() {
 #[test]
 fn invalid_job_times_use_go_zero_time() {
     let db = Arc::new(CanonicalDatabase::default());
+    db.push_query_error(unsupported(1064));
     let manager = NewJobManager(db.clone());
     let mut row = job_status_row(123, "", "db.table", "finished");
     row[10] = SQLValue::String(String::new());
@@ -332,6 +335,7 @@ fn get_group_summary_matches_go_cases() {
 #[test]
 fn get_jobs_by_group_matches_go_cases() {
     let db = Arc::new(CanonicalDatabase::default());
+    db.push_query_error(unsupported(1064));
     let manager = NewJobManager(db.clone());
     let group_key = "test_group";
 
@@ -363,11 +367,108 @@ fn get_jobs_by_group_matches_go_cases() {
 
     assert_eq!(
         vec![
+            "SHOW RAW IMPORT JOBS WHERE GROUP_KEY = 'test_group'".to_owned(),
             "SHOW IMPORT JOBS WHERE GROUP_KEY = 'test_group'".to_owned(),
             "SHOW IMPORT JOBS WHERE GROUP_KEY = 'test_group'".to_owned(),
             "SHOW IMPORT JOBS WHERE GROUP_KEY = 'test_group'".to_owned(),
             "SHOW IMPORT JOBS WHERE GROUP_KEY = 'group''1'".to_owned(),
         ],
         *db.queries.lock().unwrap()
+    );
+}
+
+fn unsupported(code: i32) -> errors::SharedError {
+    errors::Normalize("unsupported", &[errors::MySQLErrorCode(code)]).GenWithStackByArgs(&[])
+}
+fn raw_row(json: &str) -> Vec<SQLValue> {
+    vec![
+        SQLValue::Int64(42),
+        SQLValue::Null,
+        SQLValue::String(json.into()),
+    ]
+}
+
+#[test]
+fn raw_status_preserves_identity_legacy_display_and_structured_fields() {
+    let db = Arc::new(CanonicalDatabase::default());
+    let manager = NewJobManager(db.clone());
+    db.push_rows(vec![raw_row(r#"{"version":1,"job_id":99,"group_key":"ignored","status":"running","status_category":"running","job_phase":"importing","create_time_unix":1,"source_file_size_bytes":104857600,"current_step":{"name":"import","processed_bytes":52428800,"total_bytes":104857600,"speed_bytes_per_sec":10485760,"remaining_seconds":9}}"#)]);
+    let s = manager.GetJobStatus(&(), 42).unwrap();
+    assert_eq!(s.JobID, 42);
+    assert!(s.GroupKey.is_empty());
+    assert!(!s.IsCompleted());
+    assert_eq!(s.CreateTime.and_utc().timestamp(), 1);
+    assert_eq!(
+        [
+            s.SourceFileSize,
+            s.ProcessedSize,
+            s.TotalSize,
+            s.Percent,
+            s.Speed,
+            s.ETA
+        ],
+        ["100MiB", "50MiB", "100MiB", "50", "10MiB/s", "00:00:09"]
+    );
+    let mut a = raw_row(
+        r#"{"version":1,"status":"finished","status_category":"terminal","summary":{"conflict_rows":2,"too_many_conflicts":true}}"#,
+    );
+    a[1] = SQLValue::String("g".into());
+    db.push_rows(vec![a,raw_row(r#"{"version":1,"status":"awaiting-resolution","status_category":"attention_needed","error":{"message":"resolve","user_action_required":true},"current_step":{"name":"collect-conflicts","processed_conflicts":4,"total_conflicts":3,"speed_conflicts_per_sec":2}}"#)]);
+    let jobs = manager.GetJobsByGroup(&(), "g").unwrap();
+    assert_eq!(jobs[0].GroupKey, "g");
+    assert!(jobs[0].IsCompleted());
+    assert_eq!(
+        jobs[0].ResultMessage,
+        "2 conflicted rows. Too many conflicted rows, checksum skipped."
+    );
+    assert_eq!(jobs[1].ErrorMessage, "resolve");
+    assert!(jobs[1].Error.as_ref().unwrap().UserActionRequired);
+    assert_eq!(jobs[1].Percent, "100");
+    assert_eq!(jobs[1].Speed, "2 conflicts/s");
+    assert_eq!(
+        *db.queries.lock().unwrap(),
+        [
+            "SHOW RAW IMPORT JOB 42",
+            "SHOW RAW IMPORT JOBS WHERE GROUP_KEY = 'g'"
+        ]
+    );
+}
+
+#[test]
+fn raw_unsupported_is_cached_across_templates_only_for_server_codes() {
+    let db = Arc::new(CanonicalDatabase::default());
+    let manager = NewJobManager(db.clone());
+    for error in [errors::New("1064 syntax error"), unsupported(1045)] {
+        db.push_query_error(error);
+        assert!(manager.GetJobStatus(&(), 1).is_err());
+    }
+    for json in ["{", "{}", r#"{"version":2}"#] {
+        db.push_rows(vec![raw_row(json)]);
+        assert!(manager.GetJobStatus(&(), 1).is_err());
+    }
+    db.push_query_error(errors::SharedError::new(
+        astersql_parser_mysql::error::SQLError {
+            Code: 1235,
+            Message: "RAW disabled".into(),
+            State: "42000".into(),
+        },
+    ));
+    db.push_rows(vec![job_status_row(1, "", "t", "finished")]);
+    let legacy = manager.GetJobStatus(&(), 1).unwrap();
+    assert_eq!(legacy.ContractVersion, 0);
+    assert!(legacy.IsCompleted());
+    db.push_rows(vec![]);
+    manager.GetJobsByGroup(&(), r"a\'b").unwrap();
+    db.push_rows(vec![]);
+    assert!(manager.GetGroupSummary(&(), r"a\'b").is_err());
+    let queries = db.queries.lock().unwrap();
+    assert_eq!(&queries[..6], vec!["SHOW RAW IMPORT JOB 1"; 6]);
+    assert_eq!(
+        &queries[6..],
+        [
+            "SHOW IMPORT JOB 1",
+            r"SHOW IMPORT JOBS WHERE GROUP_KEY = 'a\\''b'",
+            r"SHOW IMPORT GROUP 'a\\''b'"
+        ]
     );
 }

@@ -172,3 +172,50 @@ fn test_job_progress_estimator_scientific_notation_size() {
     assert_eq!(1_000, job_total_size[&job_id]);
     assert_eq!(250, job_finished_size[&job_id]);
 }
+
+#[test]
+fn raw_progress_prefers_exact_counters_and_detects_global_sort() {
+    use astersql_importinto_jobstats::RawStepStats;
+    let mut estimator = newJobProgressEstimator(log::L());
+    let job = ImportJob {
+        JobID: 1,
+        TableMeta: None,
+        GroupKey: String::new(),
+    };
+    let mut s = importsdk::JobStatus {
+        JobID: 1,
+        Phase: "importing".into(),
+        Step: "encode".into(),
+        Percent: "99".into(),
+        SourceFileSizeBytes: 120,
+        SourceFileSize: "1GB".into(),
+        CurrentStep: Some(RawStepStats {
+            Name: "import".into(),
+            ProcessedBytes: 1,
+            TotalBytes: 3,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (mut total, mut done) = (HashMap::new(), HashMap::new());
+    estimator.updateJobProgress(&job, &s, &mut total, &mut done);
+    assert!(!estimator.isGlobalSort);
+    assert_eq!((total[&1], done[&1]), (120, 20));
+    s.SourceFileSizeBytes = 0;
+    s.SourceFileSize.clear();
+    total.clear();
+    estimator.updateJobProgress(&job, &s, &mut total, &mut done);
+    assert_eq!(total[&1], 3);
+    s.Phase = "resolving-conflicts".into();
+    s.CurrentStep = Some(RawStepStats {
+        Name: "conflict-resolution".into(),
+        ProcessedConflicts: 2,
+        TotalConflicts: 4,
+        ..Default::default()
+    });
+    estimator.updateJobProgress(&job, &s, &mut total, &mut done);
+    assert!(estimator.isGlobalSort);
+    assert_eq!(estimator.jobProgress(&s), 0.6875);
+    s.CurrentStep.as_mut().unwrap().TotalConflicts = 0;
+    assert_eq!(estimator.jobProgress(&s), 0.625);
+}

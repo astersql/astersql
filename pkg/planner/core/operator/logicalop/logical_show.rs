@@ -80,6 +80,7 @@ pub enum ShowKind {
     #[default]
     /// 其它 SHOW 类型。
     Other,
+    ImportJobs,
     /// SHOW STATS_META。
     StatsMeta,
 }
@@ -110,6 +111,7 @@ pub struct ShowContents {
     pub Extended: bool,
     /// 导入任务 ID。
     pub ImportJobID: Option<i64>,
+    pub RawImportJob: bool,
     /// 导入分组键。
     pub ImportGroupKey: String,
     /// 分布任务 ID。

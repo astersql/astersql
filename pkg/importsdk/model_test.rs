@@ -45,6 +45,7 @@ fn status(value: &str) -> JobStatus {
         Percent: String::new(),
         Speed: String::new(),
         ETA: String::new(),
+        ..Default::default()
     }
 }
 

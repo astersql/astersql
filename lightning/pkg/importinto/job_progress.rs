@@ -71,6 +71,7 @@
 
 use crate::job_submitter::ImportJob;
 use crate::stubs::*;
+use astersql_importinto_jobstats as stats;
 use std::collections::HashMap;
 
 pub(crate) struct jobProgressEstimator {
@@ -85,6 +86,12 @@ pub(crate) fn newJobProgressEstimator(logger: log::Logger) -> jobProgressEstimat
     }
 }
 
+fn effective_step(status: &importsdk::JobStatus) -> &str {
+    status
+        .CurrentStep
+        .as_ref()
+        .map_or(status.Step.as_str(), |s| s.Name.as_str())
+}
 impl jobProgressEstimator {
     fn parseHumanSize(&self, jobID: i64, sizeText: &str, warnMsg: &str) -> (i64, bool) {
         if sizeText.is_empty() {
@@ -120,6 +127,9 @@ impl jobProgressEstimator {
             }
         }
         if total <= 0 {
+            total = total.max(status.SourceFileSizeBytes)
+        }
+        if total <= 0 {
             let (size, ok) = self.parseHumanSize(
                 jobID,
                 &status.SourceFileSize,
@@ -128,6 +138,11 @@ impl jobProgressEstimator {
             if ok {
                 total = total.max(size);
             }
+        }
+        if total <= 0
+            && let Some(step) = &status.CurrentStep
+        {
+            total = total.max(step.TotalBytes)
         }
         if total <= 0 {
             let (size, ok) =
@@ -147,13 +162,28 @@ impl jobProgressEstimator {
             "global-sorting" | "resolving-conflicts" => return true,
             _ => {}
         }
-        matches!(
-            status.Step.as_str(),
-            "encode" | "merge-sort" | "ingest" | "collect-conflicts" | "conflict-resolution"
-        )
+        let step = effective_step(status);
+        let in_phases = |global| {
+            jobProgressPhases(global)
+                .iter()
+                .any(|phase| phase.steps.contains(&step))
+        };
+        in_phases(true) && !in_phases(false)
     }
 
     fn stepRatio(&self, status: &importsdk::JobStatus) -> f64 {
+        if let Some(step) = &status.CurrentStep {
+            let (processed, total) = if step.TotalBytes > 0 {
+                (step.ProcessedBytes, step.TotalBytes)
+            } else {
+                (step.ProcessedConflicts, step.TotalConflicts)
+            };
+            return if total > 0 {
+                mathutil::Clamp(processed as f64 / total as f64, 0., 1.)
+            } else {
+                0.
+            };
+        }
         if status.Percent.is_empty() || status.Percent == "N/A" {
             return 0.0;
         }
@@ -186,7 +216,7 @@ impl jobProgressEstimator {
             return 0.0;
         }
         let mut ratio = self.stepRatio(status);
-        let (mut stepIdx, ok) = findStep(&phases[phaseIdx].steps, &status.Step);
+        let (mut stepIdx, ok) = findStep(&phases[phaseIdx].steps, effective_step(status));
         if !ok {
             stepIdx = 0;
             ratio = 0.0;
@@ -309,11 +339,11 @@ fn jobProgressPhases(isGlobalSort: bool) -> Vec<jobProgressPhase> {
             },
             jobProgressPhase {
                 phase: "resolving-conflicts",
-                steps: &["collect-conflicts", "conflict-resolution"],
+                steps: &[stats::StepCollectConflicts, stats::StepConflictResolution],
             },
             jobProgressPhase {
                 phase: "validating",
-                steps: &["post-process"],
+                steps: &[stats::StepPostProcess],
             },
         ];
     }
@@ -324,7 +354,7 @@ fn jobProgressPhases(isGlobalSort: bool) -> Vec<jobProgressPhase> {
         },
         jobProgressPhase {
             phase: "validating",
-            steps: &["post-process"],
+            steps: &[stats::StepPostProcess],
         },
     ]
 }

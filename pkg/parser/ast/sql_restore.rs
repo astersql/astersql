@@ -799,8 +799,23 @@ pub fn restore_node(node: &dyn parser_ast::Node) -> Result<String, String> {
         ) {
             return show.restore_materialized();
         }
-        if show.Tp == parser_ast::ShowStmtType::StorageClassTransitions {
-            let mut sql = "SHOW STORAGE_CLASS TRANSITIONS".to_owned();
+        if matches!(
+            show.Tp,
+            ShowStmtType::StorageClassTransitions | ShowStmtType::ImportJobs
+        ) {
+            let mut sql = if show.Tp == ShowStmtType::ImportJobs {
+                let prefix = if show.ImportJobRaw {
+                    "SHOW RAW"
+                } else {
+                    "SHOW"
+                };
+                if let Some(id) = show.ImportJobID {
+                    return Ok(format!("{prefix} IMPORT JOB {id}"));
+                }
+                format!("{prefix} IMPORT JOBS")
+            } else {
+                "SHOW STORAGE_CLASS TRANSITIONS".to_owned()
+            };
             if let Some(pattern) = &show.Pattern {
                 sql.push_str(" LIKE ");
                 sql.push_str(&restore_expr(pattern)?);

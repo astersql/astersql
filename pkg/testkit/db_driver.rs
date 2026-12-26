@@ -58,6 +58,11 @@ impl fmt::Display for DbValue {
     }
 }
 
+impl From<astersql_types::json_binary::BinaryJSON> for DbValue {
+    fn from(value: astersql_types::json_binary::BinaryJSON) -> Self {
+        Self::String(value.String())
+    }
+}
 impl From<&str> for DbValue {
     fn from(value: &str) -> Self {
         Self::String(value.to_owned())

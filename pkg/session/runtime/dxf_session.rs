@@ -56,7 +56,7 @@ fn bind(sql: &str, args: Vec<dxf::Value>) -> Result<String, dxf::Error> {
     Ok(output)
 }
 fn cell(column: &str, value: String) -> dxf::Value {
-    if value == SHOW_NULL_CELL {
+    if value == SHOW_NULL_CELL || value == CONCRETE_NULL_VALUE {
         return dxf::Value::Null;
     }
     if let Some(bytes) = super::row_codec::binary_runtime_bytes(&value) {
@@ -64,7 +64,7 @@ fn cell(column: &str, value: String) -> dxf::Value {
     }
     if matches!(
         column.rsplit('.').next().unwrap_or(column),
-        "create_time" | "start_time" | "state_update_time" | "end_time"
+        "create_time" | "start_time" | "state_update_time" | "update_time" | "end_time"
     ) {
         if let Ok(time) = chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S%.f") {
             return dxf::Value::Time(time.and_utc().into());
@@ -289,13 +289,16 @@ impl ConcreteSession {
             };
             setup.execute(&sql)?;
         }
+        Ok(self.import_query_manager())
+    }
+
+    // SHOW reads existing tables and must never run the schema setup above.
+    pub(super) fn import_query_manager(&self) -> dxf::TaskManager {
         let domain = self.domain.clone();
-        Ok(dxf::NewTaskManager(dxf::util::SessionPool::with_factory(
-            move || {
-                Ok(dxf::sessionctx::Context::with_backend(Backend::start(
-                    domain.clone(),
-                )))
-            },
-        )))
+        dxf::NewTaskManager(dxf::util::SessionPool::with_factory(move || {
+            Ok(dxf::sessionctx::Context::with_backend(Backend::start(
+                domain.clone(),
+            )))
+        }))
     }
 }

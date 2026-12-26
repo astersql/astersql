@@ -2050,3 +2050,24 @@ fn parser_3_rejects_go_invalid_semantic_cases() {
         assert!(New().Parse(sql, "", "").is_err(), "{sql}");
     }
 }
+
+#[test]
+fn raw_import_jobs_parse_and_restore() {
+    for (sql, raw, id) in [
+        ("SHOW IMPORT JOB 1", false, Some(1)),
+        ("SHOW RAW IMPORT JOB 42", true, Some(42)),
+        ("SHOW RAW IMPORT JOBS", true, None),
+        ("SHOW IMPORT JOBS", false, None),
+    ] {
+        let mut lexer = Scanner::default();
+        lexer.reset(sql.into());
+        let mut p = Parser::default();
+        assert_eq!(yyParse(&mut lexer, &mut p), 0);
+        let stmt = p.result[0]
+            .as_any()
+            .downcast_ref::<parser_ast::ShowStmt>()
+            .unwrap();
+        assert_eq!((stmt.ImportJobRaw, stmt.ImportJobID), (raw, id));
+        assert_eq!(parser_ast::sql_restore::restore_node(stmt).unwrap(), sql);
+    }
+}

@@ -3302,6 +3302,7 @@ dependencies = [
  "astersql-dxf-operator",
  "astersql-errors",
  "astersql-executor-importer",
+ "astersql-importinto-jobstats",
  "astersql-infoschema",
  "astersql-ingestor-engineapi",
  "astersql-ingestor-globalsort",
@@ -3523,6 +3524,7 @@ dependencies = [
  "astersql-expression-exprstatic",
  "astersql-expression-sessionexpr",
  "astersql-extension",
+ "astersql-importinto-jobstats",
  "astersql-infoschema",
  "astersql-infoschema-context",
  "astersql-keyspace",
@@ -3681,9 +3683,11 @@ dependencies = [
  "astersql-util-topsql-stmtstats",
  "astersql-util-traceevent",
  "astersql-util-tracing",
+ "chrono-tz",
  "fail 0.5.1",
  "libc",
  "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=de31a47f395c2f46dbfea2545517ea1b27ad0096)",
+ "serde_json",
  "tipb",
 ]
 
@@ -5176,12 +5180,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "astersql-importinto-jobstats"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "astersql-importsdk"
 version = "0.1.0"
 dependencies = [
  "astersql-ddl",
  "astersql-errors",
  "astersql-executor-importer",
+ "astersql-importinto-jobstats",
  "astersql-lightning-common",
  "astersql-lightning-config",
  "astersql-lightning-importdef",
@@ -5199,6 +5212,7 @@ dependencies = [
  "astersql-util-table-filter",
  "chrono",
  "flate2",
+ "serde_json",
  "tempfile",
  "url",
 ]
@@ -5840,6 +5854,7 @@ version = "0.1.0"
 name = "astersql-lightning-pkg-importinto"
 version = "0.1.0"
 dependencies = [
+ "astersql-importinto-jobstats",
  "astersql-lightning-pkg-precheck",
  "serde",
  "serde_json",
@@ -11148,9 +11163,11 @@ dependencies = [
 name = "astersql-tests-realtikvtest-importintotest"
 version = "0.1.0"
 dependencies = [
+ "astersql-importinto-jobstats",
  "astersql-parser-ast",
  "astersql-tests-realtikvtest",
  "regex",
+ "serde_json",
  "url",
 ]
 

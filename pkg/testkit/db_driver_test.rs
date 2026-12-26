@@ -140,3 +140,18 @@ fn mock_stmt_does_not_count_question_marks_inside_sql_literals_as_parameters() {
         .expect("only the actual parameter marker requires an argument");
     assert_eq!(value, "?");
 }
+
+#[test]
+fn raw_import_json_is_available_as_driver_text() {
+    let json = astersql_types::json_binary::ParseBinaryJSONFromString(
+        r#"{"version":1,"table_id":9007199254740993}"#,
+    )
+    .unwrap();
+    let crate::db_driver::DbValue::String(text) = json.into() else {
+        panic!("expected driver text")
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["table_id"],
+        9007199254740993_i64
+    );
+}
