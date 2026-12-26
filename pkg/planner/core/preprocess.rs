@@ -173,6 +173,24 @@ impl<F: Fn(&str, &str) -> Option<model_dependency::TableInfo>> ast::Visitor
     }
 
     fn enter_embedded(&mut self, node: &dyn std::any::Any) -> bool {
+        if let Some(table) = node.downcast_ref::<ast::TableSource>()
+            && table.QuerySource.is_none()
+            && table.FunctionSource.is_none()
+            && let Some(sample) = &table.TableSample
+        {
+            let reason = match sample.SampleMethod {
+                ast::SampleMethodType::TiDBRegion => {
+                    if sample.Expr.is_none() && sample.RepeatableSeed.is_none() {
+                        return false;
+                    }
+                    "REGIONS sampling does not support sample size or REPEATABLE"
+                }
+                _ => "Only supports REGIONS sampling method",
+            };
+            self.result = Err(expression_dependency::ErrInvalidTableSample
+                .GenWithStackByArgs(&[reason.into()]));
+            return true;
+        }
         if let Some(scope) = self.cte_scopes.last_mut() {
             if let Some(with) = node.downcast_ref::<ast::WithClause>() {
                 scope.recursive = with.IsRecursive;
@@ -186,6 +204,9 @@ impl<F: Fn(&str, &str) -> Option<model_dependency::TableInfo>> ast::Visitor
     }
 
     fn leave_embedded(&mut self, node: &dyn std::any::Any) -> bool {
+        if self.result.is_err() {
+            return false;
+        }
         if node
             .downcast_ref::<ast::Constraint>()
             .is_some_and(|c| c.Tp == ast::ConstraintType::Spatial)

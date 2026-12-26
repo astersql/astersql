@@ -360,6 +360,7 @@ mod expression_schema;
 mod expression_simple_rewriter;
 #[path = "extension.rs"]
 mod extension_kernel;
+pub use expression_errors_kernel::ErrInvalidTableSample;
 pub use expropt::{
     CurrentUserPropProvider, CurrentUserPropReader, PrivilegeChecker, PrivilegeCheckerProvider,
     SessionVarsPropProvider,

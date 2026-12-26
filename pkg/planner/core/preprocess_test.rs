@@ -532,3 +532,35 @@ fn TestValidatorCommitTS() {
         }
     }
 }
+
+#[test]
+fn TestValidatorTableSampleRegions() {
+    let options = "[expression:8128]Invalid TABLESAMPLE: REGIONS sampling does not support sample size or REPEATABLE";
+    let method = "[expression:8128]Invalid TABLESAMPLE: Only supports REGIONS sampling method";
+    for (clause, expected) in [
+        ("regions()", None),
+        ("regions(0 rows)", Some(options)),
+        ("regions(0 percent)", Some(options)),
+        ("regions(100 percent)", Some(options)),
+        ("regions(1)", Some(options)),
+        ("regions() repeatable (0)", Some(options)),
+        ("regions(1 rows) repeatable (1)", Some(options)),
+        ("regions(? rows)", Some(options)),
+        ("regions() repeatable (?)", Some(options)),
+        ("bernoulli()", Some(method)),
+        ("bernoulli(10 rows)", Some(method)),
+        ("bernoulli(23 percent) repeatable (23)", Some(method)),
+        ("system() repeatable (10)", Some(method)),
+    ] {
+        let sql = format!("select * from t tablesample {clause};");
+        let stmt = parser_dependency::New().ParseOneStmt(&sql, "", "").unwrap();
+        let result = crate::preprocess::CheckSelectLockTargets(
+            stmt.as_ref(),
+            "test",
+            |_, _| None,
+            false,
+            false,
+        );
+        assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected, "{sql}");
+    }
+}
