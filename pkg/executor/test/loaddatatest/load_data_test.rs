@@ -630,3 +630,144 @@ fn shared_priority_checker_filters_markers_enabled_state_and_command_types() {
     );
     client.close().unwrap();
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestLoadDataMissingDefaults() {
+    crate::main_test::with_shared_load_data_store(|domain, _, _| {
+        let session = astersql_session::runtime::ConcreteSession::new(domain.clone());
+        session.execute("use test").unwrap();
+        session.execute("set time_zone='+00:00'").unwrap();
+        session.execute("create table missing_defaults (
+            id int primary key, a int not null default 100, b varchar(20) not null default 'fallback',
+            d date not null default '2000-01-01', ts timestamp not null default '2000-01-01 01:02:03',
+            n int, nullable_default int default 7, expr_default varchar(36) default (uuid()),
+            generated_value int as (a+1), current_ts timestamp not null default current_timestamp)").unwrap();
+        let load = |data: &'static [u8], columns: &str| {
+            session.execute_with_load_data_reader(
+                &format!("load data local infile '/tmp/missing_defaults.csv' into table missing_defaults {columns}"),
+                std::io::Cursor::new(data),
+            ).unwrap();
+        };
+        load(
+            include_bytes!(
+                "../../../../tests/integrationtest/t/executor/load_data_missing_defaults.csv"
+            ),
+            "",
+        );
+        assert_eq!(
+            query_rows(&session, "show warnings"),
+            [
+                "Warning|1261|Row 1 doesn't contain data for all columns",
+                "Warning|1261|Row 2 doesn't contain data for all columns",
+            ]
+        );
+        assert_eq!(
+            query_rows(
+                &session,
+                "select id,a,b,d,ts,n,nullable_default,length(expr_default),generated_value from missing_defaults order by id"
+            ),
+            [
+                "1|100|fallback|2000-01-01|2000-01-01 01:02:03|<nil>|7|36|101",
+                "2|100|fallback|2000-01-01|2000-01-01 01:02:03|<nil>|7|36|101",
+            ]
+        );
+        assert_eq!(
+            query_rows(
+                &session,
+                "select count(distinct expr_default) from missing_defaults"
+            ),
+            ["2"]
+        );
+        assert_eq!(
+            query_rows(
+                &session,
+                "select count(*) from missing_defaults where current_ts between current_timestamp - interval 1 minute and current_timestamp"
+            ),
+            ["2"]
+        );
+        session
+            .execute("admin check table missing_defaults")
+            .unwrap();
+        session.execute("set @missing=123").unwrap();
+        load(b"3\n", "(id,@missing,b,a) set n=ifnull(@missing,9)");
+        assert_eq!(
+            query_rows(
+                &session,
+                "select a,b,n,generated_value from missing_defaults where id=3"
+            ),
+            ["100|fallback|9|101"]
+        );
+        load(b"4\t\\N\t\n", "(id,nullable_default,b)");
+        assert_eq!(
+            query_rows(
+                &session,
+                "select nullable_default,b='' from missing_defaults where id=4"
+            ),
+            ["<nil>|1"]
+        );
+        session.execute("drop table missing_defaults").unwrap();
+        session.execute("create table missing_defaults (id int primary key, a int not null, b varchar(10) not null, d date not null, seq int auto_increment unique)").unwrap();
+        load(b"1\n", "");
+        assert_eq!(
+            query_rows(&session, "select id,a,b='',d,seq from missing_defaults"),
+            ["1|0|1|0000-00-00|1"]
+        );
+    });
+}
+
+#[test]
+fn test_load_data_short_records() {
+    crate::main_test::with_shared_load_data_store(|domain, _, _| {
+        let session = astersql_session::runtime::ConcreteSession::new(domain.clone());
+        session.execute("use test").unwrap();
+        session.execute("create table short_records (id int primary key auto_increment, c1 int, c2 varchar(255) default 'def', c3 int)").unwrap();
+        let check = |data: &'static [u8], fields: &str, expected: &[&str], warnings: usize| {
+            session.execute_with_load_data_reader(
+                &format!("load data local infile '/tmp/short.csv' ignore into table short_records {fields}"),
+                std::io::Cursor::new(data),
+            ).unwrap();
+            assert_eq!(
+                session.LastMessage(),
+                format!(
+                    "Records: {}  Deleted: 0  Skipped: 0  Warnings: {warnings}",
+                    expected.len()
+                )
+            );
+            assert_eq!(
+                query_rows(&session, "select * from short_records order by id"),
+                expected
+            );
+            session.execute("delete from short_records").unwrap();
+        };
+        check(b"\n", "", &["1|<nil>|def|<nil>"], 2);
+        check(b"\t\n", "", &["2|0|def|<nil>"], 3);
+        check(
+            b"4\t2\t3\t4\t5||5\t22\t33||6\t222||",
+            "lines terminated by '||'",
+            &["4|2|3|4", "5|22|33|<nil>", "6|222|def|<nil>"],
+            3,
+        );
+        let custom = r"fields terminated by '\\' lines starting by 'xxx' terminated by '|!#^'";
+        check(b"xxx|!#^", custom, &["7|<nil>|def|<nil>"], 2);
+        check(b"xxx\\|!#^", custom, &["8|0|def|<nil>"], 3);
+        check(
+            br"xxx24\2\3\4\5|!#^xxx25\22\33|!#^xxx26\222|!#^",
+            custom,
+            &["24|2|3|4", "25|22|33|<nil>", "26|222|def|<nil>"],
+            3,
+        );
+        check(
+            br"xxx25\2\3\4\5|!#^26\22\33|!#^xxx27\222|!#^",
+            custom,
+            &["25|2|3|4", "27|222|def|<nil>"],
+            2,
+        );
+        check(
+            b"xxx1#\nxxx2#\n",
+            r#"fields terminated by '#' enclosed by '"' lines starting by 'xxx' terminated by '#\n'"#,
+            &["1|<nil>|def|<nil>", "2|<nil>|def|<nil>"],
+            2,
+        );
+    });
+}

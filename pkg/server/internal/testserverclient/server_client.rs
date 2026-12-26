@@ -1069,7 +1069,7 @@ impl TestServerClient {
             check_rows(
                 &default_rows,
                 &[
-                    &["", "<nil>", "1"],
+                    &["", "default value", "1"],
                     &["xxx row2_col1", "- row2_col2", "2"],
                     &["xxxy row3_col1", "- row3_col2", "3"],
                     &["xxx row4_col1", "- ", "4"],

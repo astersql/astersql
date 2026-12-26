@@ -179,7 +179,8 @@ pub trait LoadDataBackend: Send + Sync + 'static {
         variables: &BTreeMap<String, Datum>,
     ) -> Result<Datum, LoadDataError>;
     fn normalize_row(&self, row_number: u64, row: Vec<Datum>) -> Result<Vec<Datum>, LoadDataError>;
-    fn current_timestamp(&self, column: &ColumnInfo) -> Datum;
+    /// Resolve the mapped schema column, evaluating expression defaults per row.
+    fn column_default(&self, column: &ColumnInfo) -> Result<Datum, LoadDataError>;
     fn begin_transaction(&self) -> Result<(), LoadDataError>;
     fn set_transaction_low_priority(&self) -> Result<(), LoadDataError>;
     fn add_record(
@@ -658,7 +659,7 @@ impl<B: LoadDataBackend> encodeWorker<B> {
         }
     }
 
-    /// 字段映射、生成列/时间默认值、SET 赋值与行规范化。
+    /// 字段映射、生成列与列默认值、SET 赋值与行规范化。
     pub fn parserData2TableData(
         &mut self,
         parser_data: &[Datum],
@@ -695,10 +696,8 @@ impl<B: LoadDataBackend> encodeWorker<B> {
                     }
                 }
                 FieldMapping::Column(column) if column.generated => row.push(Datum::Null),
-                FieldMapping::Column(column)
-                    if index >= parser_data.len() && column.time_type && column.not_null =>
-                {
-                    row.push(self.backend.current_timestamp(column))
+                FieldMapping::Column(column) if index >= parser_data.len() => {
+                    row.push(self.backend.column_default(column)?)
                 }
                 FieldMapping::Column(_) => row.push(value),
             }

@@ -132,6 +132,15 @@ fn load_assignment_value(
                 .flatten(),
             Vec::new(),
         )),
+        ast::ExprKind::Function { FnName, Args, .. } if FnName.L == "ifnull" && Args.len() == 2 => {
+            let (value, mut warnings) = load_assignment_value(&Args[0], variables)?;
+            if value.is_some() {
+                return Ok((value, warnings));
+            }
+            let (fallback, more) = load_assignment_value(&Args[1], variables)?;
+            warnings.extend(more);
+            Ok((fallback, warnings))
+        }
         ast::ExprKind::Parentheses(inner) => load_assignment_value(inner, variables),
         ast::ExprKind::Cast {
             Expr,
@@ -257,6 +266,57 @@ impl ConcreteSession {
     /// Return the SQL text stored in Go's `sessionctx.QueryString` slot.
     pub fn QueryString(&self) -> String {
         self.state.borrow().last_query_string.clone()
+    }
+
+    /// Evaluate a missing field before SET, using the mapped schema column.
+    fn load_missing_default(
+        &self,
+        info: &astersql_meta_model::ColumnInfo,
+        mode: astersql_parser_mysql::r#const::SQLMode,
+        row_number: u64,
+    ) -> SessionResult<Option<String>> {
+        use astersql_parser_mysql::r#type as mysql;
+        let default = self.insert_column_default(info)?;
+        if default.is_some()
+            || !mysql::HasNotNullFlag(info.GetFlag())
+            || mysql::HasAutoIncrementFlag(info.GetFlag())
+        {
+            return Ok(default);
+        }
+        if info.GetType() == mysql::TypeEnum {
+            return Ok(info.GetElems().first().cloned());
+        }
+
+        // Restrictive loads already failed the field count check. In IGNORE
+        // mode a required column without a default gets its typed zero value.
+        self.set_warning_with_code(
+            1364,
+            format!("Field '{}' doesn't have a default value", info.Name.O),
+        );
+        let column = astersql_table::column::ToColumn(Box::new(info.clone()));
+        let zero = astersql_table::column::GetZeroValue(&column);
+        let value = datum_to_runtime_value(&zero, Some(info))?;
+        if mode.HasNoZeroDateMode()
+            && matches!(
+                info.GetType(),
+                mysql::TypeDate | mysql::TypeDatetime | mysql::TypeTimestamp
+            )
+        {
+            let kind = if info.GetType() == mysql::TypeDate {
+                "date"
+            } else {
+                "datetime"
+            };
+            self.set_warning_with_code(
+                1292,
+                format!(
+                    "Incorrect {kind} value: '{}' for column '{}' at row {row_number}",
+                    value.as_deref().unwrap_or_default(),
+                    info.Name.O
+                ),
+            );
+        }
+        Ok(value)
     }
 
     /// Execute the same validation, client/remote read, row mapping and
@@ -624,9 +684,30 @@ impl ConcreteSession {
                 let value = parsed.get(index).and_then(mydump_value);
                 match target {
                     LoadFieldTarget::Column(column) => {
-                        values_by_column.insert(column.Name.L.clone(), value);
+                        // Only the implicit list contains generated columns.
+                        // Consume their position but leave evaluation to INSERT.
+                        if !available_columns.contains(column.Name.L.as_str()) {
+                            continue;
+                        }
+                        let missing = index >= parsed.len();
+                        let value = if missing {
+                            let info = table
+                                .Columns
+                                .iter()
+                                .find(|info| info.Name.L == column.Name.L)
+                                .expect("validated LOAD DATA column");
+                            self.load_missing_default(info, mode, row_number)?
+                        } else {
+                            value
+                        };
+                        values_by_column.insert(column.Name.L.clone(), (value, missing));
                     }
                     LoadFieldTarget::UserVariable(name) => {
+                        if index >= parsed.len() {
+                            let mut state = self.state.borrow_mut();
+                            state.user_variables.remove(name);
+                            state.string_user_variables.remove(name);
+                        }
                         variables.insert(name.clone(), value);
                     }
                 }
@@ -641,7 +722,7 @@ impl ConcreteSession {
                 for warning in warnings {
                     self.set_warning_with_code(1292, warning);
                 }
-                values_by_column.insert(assignment.Column.Name.L.clone(), value);
+                values_by_column.insert(assignment.Column.Name.L.clone(), (value, false));
             }
 
             let mut expressions = Vec::with_capacity(insert_columns.len());
@@ -651,7 +732,13 @@ impl ConcreteSession {
                     .iter()
                     .find(|candidate| candidate.Name.L == column.Name.L)
                     .expect("validated LOAD DATA column");
-                let mut value = values_by_column.remove(&column.Name.L).unwrap_or(None);
+                let (mut value, from_default) = values_by_column
+                    .remove(&column.Name.L)
+                    .expect("mapped LOAD DATA column or SET assignment");
+                if from_default {
+                    expressions.push(ast::NewValueExpr(value, "utf8mb4", "utf8mb4_bin"));
+                    continue;
+                }
                 if value.is_none() && astersql_parser_mysql::r#type::HasNotNullFlag(info.GetFlag())
                 {
                     let message = format!(
@@ -684,7 +771,7 @@ impl ConcreteSession {
                     && text.parse::<i128>().is_err()
                 {
                     let (numeric, truncated) = load_numeric(text);
-                    if truncated {
+                    if truncated || (text.is_empty() && parsed.len() < field_targets.len()) {
                         self.set_warning_with_code(
                             1366,
                             format!(
@@ -713,6 +800,8 @@ impl ConcreteSession {
             rows.push(expressions);
         }
         if rows.is_empty() {
+            self.state.borrow_mut().last_message =
+                "Records: 0  Deleted: 0  Skipped: 0  Warnings: 0".into();
             return Ok(());
         }
 

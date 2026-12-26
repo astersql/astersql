@@ -50,8 +50,12 @@ impl LoadDataBackend for TestBackend {
     fn normalize_row(&self, _: u64, row: Vec<Datum>) -> Result<Vec<Datum>, LoadDataError> {
         Ok(row)
     }
-    fn current_timestamp(&self, _: &ColumnInfo) -> Datum {
-        Datum::Timestamp(42)
+    fn column_default(&self, column: &ColumnInfo) -> Result<Datum, LoadDataError> {
+        match column.name.as_str() {
+            "created_at" => Ok(Datum::Timestamp(42)),
+            "a" => Ok(Datum::Integer(100)),
+            _ => Err(LoadDataError::Backend("invalid default".into())),
+        }
     }
     fn begin_transaction(&self) -> Result<(), LoadDataError> {
         Ok(())
@@ -172,4 +176,50 @@ fn parser_close_error_is_non_fatal_like_go_deferred_cleanup() {
     );
 
     assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn test_parser_data2_table_data_commit_9919555() {
+    let load = worker(Arc::new(TestBackend::default()));
+    let (mut encoder, _) = initEncodeCommitWorkers(&load).unwrap();
+    assert!(matches!(
+        encoder.parserData2TableData(&[]),
+        Err(LoadDataError::ColumnCount { .. })
+    ));
+    let config = Arc::make_mut(&mut encoder.controller);
+    config.restrictive = false;
+    let mut a = config.insert_columns[0].clone();
+    a.name = "a".into();
+    a.time_type = false;
+    let mut generated = a.clone();
+    generated.name = "generated".into();
+    generated.generated = true;
+    config.field_mappings.extend([
+        FieldMapping::UserVariable("Missing".into()),
+        FieldMapping::Column(a.clone()),
+        FieldMapping::Column(generated.clone()),
+    ]);
+    config.insert_columns.extend([a, generated]);
+    config.field_count = 4;
+    encoder
+        .userVariables
+        .insert("missing".into(), Datum::Integer(123));
+    assert_eq!(
+        encoder.parserData2TableData(&[]).unwrap(),
+        [Datum::Timestamp(42), Datum::Integer(100), Datum::Null]
+    );
+    assert!(encoder.userVariables.is_empty());
+    assert_eq!(
+        encoder
+            .parserData2TableData(&[Datum::Null, Datum::Null, Datum::Text(String::new())])
+            .unwrap(),
+        [Datum::Null, Datum::Text(String::new()), Datum::Null]
+    );
+    let config = Arc::make_mut(&mut encoder.controller);
+    config.insert_columns[2].generated = false;
+    config.field_mappings[3] = FieldMapping::Column(config.insert_columns[2].clone());
+    assert_eq!(
+        encoder.parserData2TableData(&[]),
+        Err(LoadDataError::Backend("invalid default".into()))
+    );
 }

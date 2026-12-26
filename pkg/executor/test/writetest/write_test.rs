@@ -120,8 +120,8 @@ impl LoadDataBackend for LoadDataCaptureBackend {
         Ok(row)
     }
 
-    fn current_timestamp(&self, _column: &LoadColumnInfo) -> LoadDatum {
-        LoadDatum::Timestamp(1_722_000_000)
+    fn column_default(&self, _column: &LoadColumnInfo) -> Result<LoadDatum, LoadDataError> {
+        Ok(LoadDatum::Null)
     }
 
     fn begin_transaction(&self) -> Result<(), LoadDataError> {
@@ -220,63 +220,52 @@ fn load_column(name: &str, time_type: bool, not_null: bool) -> LoadColumnInfo {
     }
 }
 
-/// Go TestLoadDataMissingColumn: a missing NOT NULL timestamp column is
-/// filled by the worker's current-timestamp path and counted as one warning.
+/// Go TestLoadDataMissingColumn exercises schema changes on the same session.
 #[test]
 fn TestLoadDataMissingColumn() {
-    let id = load_column("id", false, false);
-    let timestamp = load_column("t", true, true);
-    let controller = |columns: Vec<LoadColumnInfo>| LoadDataController {
-        path: "/tmp/nonexistence.csv".into(),
-        restrictive: false,
-        ignore_lines: 0,
-        field_count: columns.len(),
-        field_mappings: columns.iter().cloned().map(FieldMapping::Column).collect(),
-        insert_columns: columns,
-        assignment_count: 0,
-        expression_warnings: Vec::new(),
-        on_duplicate: OnDuplicateKeyHandling::Error,
-        max_rows_in_batch: 32,
-        low_priority: false,
-        shard_allocate_step: 0,
-    };
-
-    let (empty_message, empty_rows) =
-        run_load_rows(controller(vec![id.clone(), timestamp.clone()]), vec![]);
-    assert_eq!(
-        empty_message,
-        "Records: 0  Deleted: 0  Skipped: 0  Warnings: 0"
-    );
-    assert!(empty_rows.is_empty());
-
-    let (message, rows) = run_load_rows(
-        controller(vec![id, timestamp]),
-        vec![vec![LoadDatum::Text("12".into())]],
-    );
-    assert_eq!(message, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1");
-    assert_eq!(
-        rows,
-        vec![vec![
-            LoadDatum::Text("12".into()),
-            LoadDatum::Timestamp(1_722_000_000)
-        ]]
-    );
-
-    let id = load_column("id", false, false);
-    let timestamp = load_column("t", true, true);
-    let nullable_timestamp = load_column("t2", true, false);
-    let (message, rows) = run_load_rows(
-        controller(vec![id, timestamp, nullable_timestamp]),
-        vec![vec![LoadDatum::Text("12".into())]],
-    );
-    assert_eq!(message, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1");
-    assert_eq!(
-        rows,
-        vec![vec![
-            LoadDatum::Text("12".into()),
-            LoadDatum::Timestamp(1_722_000_000),
-            LoadDatum::Null,
-        ]]
+    let (_store, domain) = CreateMockStoreAndDomainWithoutSystemSchemasForTest();
+    let session = astersql_session::runtime::ConcreteSession::new(domain);
+    session.execute("use test").unwrap();
+    session
+        .execute("create table load_data_missing (id int, t timestamp not null)")
+        .unwrap();
+    let load_sql =
+        "load data local infile '/tmp/nonexistence.csv' ignore into table load_data_missing";
+    let check =
+        |input: &'static [u8], projection: &str, expected: Option<&str>, warnings: usize| {
+            session
+                .execute_with_load_data_reader(load_sql, std::io::Cursor::new(input))
+                .unwrap();
+            let count = usize::from(expected.is_some());
+            assert_eq!(
+                session.LastMessage(),
+                format!("Records: {count}  Deleted: 0  Skipped: 0  Warnings: {warnings}")
+            );
+            let mut set = session
+                .execute(&format!("select {projection} from load_data_missing"))
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(
+                set.next_row().unwrap().map(|row| row.join("|")).as_deref(),
+                expected
+            );
+            assert!(set.next_row().unwrap().is_none());
+            set.close().unwrap();
+            session.execute("delete from load_data_missing").unwrap();
+        };
+    check(b"", "id,t", None, 0);
+    check(b"12\n", "id,t", Some("12|0000-00-00 00:00:00"), 3);
+    session
+        .execute("alter table load_data_missing add column t2 timestamp null")
+        .unwrap();
+    check(b"12\n", "id,t,t2", Some("12|0000-00-00 00:00:00|<nil>"), 3);
+    session.execute("alter table load_data_missing modify column t timestamp not null default current_timestamp").unwrap();
+    check(
+        b"12\n",
+        "id,t between current_timestamp - interval 1 minute and current_timestamp,t2",
+        Some("12|1|<nil>"),
+        1,
     );
 }
 
