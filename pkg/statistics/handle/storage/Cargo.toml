@@ -11,6 +11,9 @@ path = "lib.rs"
 go-package = "pkg/statistics/handle/storage"
 legacy-tasks = ["task-939", "task-1633"]
 
+[dependencies]
+"astersql-statistics-handle-util" = { package = "astersql-statistics-handle-util", path = "../util" }
+
 [dev-dependencies]
 "astersql-statistics" = { package = "astersql-statistics", path = "../.." }
 
@@ -33,7 +36,6 @@ legacy-tasks = ["task-939", "task-1633"]
 "astersql-statistics-handle-metrics" = { package = "astersql-statistics-handle-metrics", path = "../metrics" }
 "astersql-statistics-handle-types" = { package = "astersql-statistics-handle-types", path = "../types" }
 "astersql-statistics-handle-usage-predicatecolumn" = { package = "astersql-statistics-handle-usage-predicatecolumn", path = "../usage/predicatecolumn" }
-"astersql-statistics-handle-util" = { package = "astersql-statistics-handle-util", path = "../util" }
 "astersql-statistics-util" = { package = "astersql-statistics-util", path = "../../util" }
 "astersql-table" = { package = "astersql-table", path = "../../../table" }
 "astersql-types" = { package = "astersql-types", path = "../../../types" }

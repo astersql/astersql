@@ -68,19 +68,7 @@ fn public_traits_accept_the_real_dependency_contracts() {
         let _: aster_sql_statistics_handle_usage_indexusage::Sample = usage.GetIndexUsage(1, 2);
     }
 
-    fn assert_handle_util_supertraits<T: StatsHandle + ?Sized>() {
-        fn require<
-            U: aster_sql_statistics_handle_util::Pool
-                + aster_sql_statistics_handle_util::AutoAnalyzeProcIdGenerator
-                + aster_sql_statistics_handle_util::LeaseGetter
-                + aster_sql_statistics_handle_util::TableInfoGetter
-                + ?Sized,
-        >() {
-        }
-        require::<T>();
-    }
-
-    fn assert_analyze_accepts_any_error<T: StatsAnalyze + ?Sized>(
+    fn assert_analyze_accepts_any_error<T: AnalyzeJobRecorder + ?Sized>(
         analyze: &T,
         job: &aster_sql_statistics::AnalyzeJob,
         analyze_type: aster_sql_statistics::JobType,
@@ -91,13 +79,12 @@ fn public_traits_accept_the_real_dependency_contracts() {
 
     let _ = assert_gc::<dyn StatsGC>;
     let _ = assert_index_usage::<dyn IndexUsage>;
-    let _ = assert_handle_util_supertraits::<dyn StatsHandle>;
-    let _ = assert_analyze_accepts_any_error::<dyn StatsAnalyze>;
+    let _ = assert_analyze_accepts_any_error::<dyn AnalyzeJobRecorder>;
 }
 
 #[test]
 fn context_and_callback_signatures_preserve_go_cancellation_and_nil_json() {
-    fn assert_cache_update<T: StatsCache + ?Sized>(
+    fn assert_cache_update<T: StatsCacheLoader + ?Sized>(
         cache: &T,
         context: &ExecutionContext,
         info_schema: &dyn aster_sql_infoschema::InfoSchema,
@@ -116,7 +103,7 @@ fn context_and_callback_signatures_preserve_go_cancellation_and_nil_json() {
         loader.SubLoadWorker(exit, wait_group);
     }
 
-    let _ = assert_cache_update::<dyn StatsCache>;
+    let _ = assert_cache_update::<dyn StatsCacheLoader>;
     let _ = assert_sync_load::<dyn StatsSyncLoad>;
 
     let context = ExecutionContext::new();

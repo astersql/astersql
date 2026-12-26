@@ -12,6 +12,7 @@ go-package = "pkg/domain"
 legacy-tasks = ["task-1046", "task-1047", "task-1048", "task-1049", "task-1051", "task-1309"]
 
 [dependencies]
+astersql-util-filter = { path = "../util/filter" }
 "astersql-util-memory" = { package = "astersql-util-memory", path = "../util/memory" }
 astersql-util-mviewutil = { path = "../util/mviewutil" }
 "astersql-ddl-notifier" = { package = "astersql-ddl-notifier", path = "../ddl/notifier" }

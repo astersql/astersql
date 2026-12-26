@@ -12,6 +12,7 @@ go-package = "pkg/statistics/handle/usage"
 legacy-tasks = ["task-954", "task-1489"]
 
 [dependencies]
+"astersql-statistics-handle-util" = { package = "astersql-statistics-handle-util", path = "../util" }
 "astersql-statistics-handle-storage" = { package = "astersql-statistics-handle-storage", path = "../storage" }
 
 [target.'cfg(any())'.dependencies]
@@ -27,7 +28,6 @@ legacy-tasks = ["task-954", "task-1489"]
 "astersql-statistics-handle-types" = { package = "astersql-statistics-handle-types", path = "../types" }
 "astersql-statistics-handle-usage-indexusage" = { package = "astersql-statistics-handle-usage-indexusage", path = "indexusage" }
 "astersql-statistics-handle-usage-predicatecolumn" = { package = "astersql-statistics-handle-usage-predicatecolumn", path = "predicatecolumn" }
-"astersql-statistics-handle-util" = { package = "astersql-statistics-handle-util", path = "../util" }
 "astersql-types" = { package = "astersql-types", path = "../../../types" }
 "astersql-util" = { package = "astersql-util", path = "../../../util" }
 "astersql-util-intest" = { package = "astersql-util-intest", path = "../../../util/intest" }

@@ -155,10 +155,14 @@ impl Drop for GoroutinePool {
     }
 }
 
-/// 统计子系统资源池：线程池 + 会话池。
-pub trait Pool: Send + Sync {
+/// 只向并发任务提供工作线程池。
+pub trait GoroutinePoolProvider: Send + Sync {
     fn g_pool(&self) -> Arc<GoroutinePool>;
+}
+pub trait SessionPoolProvider: Send + Sync {
     fn s_pool(&self) -> Arc<dyn SessionPool>;
+}
+pub trait Pool: GoroutinePoolProvider + SessionPoolProvider {
     fn close(&self);
 }
 
@@ -181,15 +185,17 @@ impl StatsPool {
     }
 }
 
-impl Pool for StatsPool {
+impl GoroutinePoolProvider for StatsPool {
     fn g_pool(&self) -> Arc<GoroutinePool> {
         Arc::clone(&self.goroutine_pool)
     }
-
+}
+impl SessionPoolProvider for StatsPool {
     fn s_pool(&self) -> Arc<dyn SessionPool> {
         Arc::clone(&self.session_pool)
     }
-
+}
+impl Pool for StatsPool {
     fn close(&self) {
         self.goroutine_pool.close();
     }

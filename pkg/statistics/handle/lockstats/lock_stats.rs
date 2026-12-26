@@ -26,14 +26,14 @@ pub const insertSQL: &str = "INSERT INTO mysql.stats_table_locked (table_id) VAL
 pub const updateMetaVersionSQL: &str =
     "UPDATE mysql.stats_meta SET version = %? WHERE table_id = %?";
 /// 基于会话池的统计锁实现。
-pub struct statsLockImpl {
+pub struct Locker {
     pool: SessionRef,
 }
 /// 构造统计锁句柄。
-pub fn NewStatsLock(pool: SessionRef) -> statsLockImpl {
-    statsLockImpl { pool }
+pub fn NewLocker(pool: SessionRef) -> Locker {
+    Locker { pool }
 }
-impl statsLockImpl {
+impl Locker {
     /// 在事务中为多张表（含其分区）加统计锁，返回跳过说明。
     pub fn LockTables(&self, tables: &HashMap<i64, StatsLockTable>) -> Result<String, StatsError> {
         let mut result = None;

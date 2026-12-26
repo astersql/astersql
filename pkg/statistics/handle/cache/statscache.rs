@@ -31,11 +31,7 @@ pub const LeaseOffset: i64 = 5;
 /// 批量更新默认批大小（与 Go `batchSizeOfUpdateBatch` 对齐）。
 pub const batchSizeOfUpdateBatch: usize = 10;
 
-/// The storage capabilities needed by cache refresh. Full StatsHandle implementations
-/// implement this boundary automatically; SQL still runs through the real session pool.
-pub trait StatsCacheHandle: Send + Sync {
-    fn lease(&self) -> std::time::Duration;
-    fn session_pool(&self) -> Arc<dyn stats_util::SessionPool>;
+pub trait TableStatsReader: Send + Sync {
     fn table_stats_from_storage(
         &self,
         table: &model::TableInfo,
@@ -43,6 +39,9 @@ pub trait StatsCacheHandle: Send + Sync {
         load_all: bool,
         snapshot: u64,
     ) -> stats_types::Result<Option<Arc<StatisticsTable>>>;
+}
+
+pub trait TableLookup: Send + Sync {
     fn table_info_by_id(
         &self,
         schema: &dyn stats_types::InfoSchema,
@@ -61,63 +60,35 @@ pub trait StatsCacheHandle: Send + Sync {
     }
 }
 
-impl<T: stats_types::StatsHandle + ?Sized> StatsCacheHandle for T {
-    fn lease(&self) -> std::time::Duration {
-        stats_util::LeaseGetter::lease(self)
-    }
-    fn session_pool(&self) -> Arc<dyn stats_util::SessionPool> {
-        self.s_pool()
-    }
-    fn table_stats_from_storage(
-        &self,
-        table: &model::TableInfo,
-        id: i64,
-        load_all: bool,
-        snapshot: u64,
-    ) -> stats_types::Result<Option<Arc<StatisticsTable>>> {
-        self.TableStatsFromStorage(table, id, load_all, snapshot)
-    }
+pub(crate) struct RefreshDependencies {
+    pub(crate) pool: Arc<dyn stats_util::SessionPool>,
+    pub(crate) lease: Arc<dyn stats_util::LeaseGetter>,
+    pub(crate) tables: Arc<dyn TableLookup>,
+    pub(crate) reader: Arc<dyn TableStatsReader>,
 }
 
 pub struct StatsCacheImpl {
     cache: RwLock<Arc<StatsCache>>,
-    handle: Option<Arc<dyn StatsCacheHandle>>,
+    refresh: Option<RefreshDependencies>,
     // Tests exercise both real backends without changing process-global configuration.
     settings: Option<(bool, i64)>,
 }
 
-// Keep an extra shared indirection so both concrete handles and Arc<dyn StatsHandle>
-// can enter the constructor without requiring an invalid cross-trait-object cast.
-struct SharedHandle<H: ?Sized>(Arc<H>);
-impl<H: StatsCacheHandle + ?Sized> StatsCacheHandle for SharedHandle<H> {
-    fn lease(&self) -> std::time::Duration {
-        self.0.lease()
-    }
-    fn session_pool(&self) -> Arc<dyn stats_util::SessionPool> {
-        self.0.session_pool()
-    }
-    fn table_stats_from_storage(
-        &self,
-        info: &model::TableInfo,
-        id: i64,
-        all: bool,
-        snapshot: u64,
-    ) -> stats_types::Result<Option<Arc<StatisticsTable>>> {
-        self.0.table_stats_from_storage(info, id, all, snapshot)
-    }
-    fn table_info_by_id(
-        &self,
-        schema: &dyn stats_types::InfoSchema,
-        id: i64,
-    ) -> stats_types::Result<Option<Arc<model::TableInfo>>> {
-        self.0.table_info_by_id(schema, id)
-    }
-}
-
-pub fn NewStatsCacheImpl<H: StatsCacheHandle + ?Sized + 'static>(
-    handle: Arc<H>,
+pub fn NewStatsCacheImpl(
+    pool: Arc<dyn stats_util::SessionPool>,
+    lease: Arc<dyn stats_util::LeaseGetter>,
+    tables: Arc<dyn TableLookup>,
+    reader: Arc<dyn TableStatsReader>,
 ) -> Result<StatsCacheImpl, crate::CacheError> {
-    StatsCacheImpl::new(Some(Arc::new(SharedHandle(handle))), None)
+    StatsCacheImpl::new(
+        Some(RefreshDependencies {
+            pool,
+            lease,
+            tables,
+            reader,
+        }),
+        None,
+    )
 }
 
 pub fn NewStatsCacheImplForTest() -> Result<StatsCacheImpl, crate::CacheError> {
@@ -192,7 +163,7 @@ impl StatsCacheImpl {
     }
 
     pub(crate) fn new(
-        handle: Option<Arc<dyn StatsCacheHandle>>,
+        refresh: Option<RefreshDependencies>,
         settings: Option<(bool, i64)>,
     ) -> Result<Self, crate::CacheError> {
         let cache = match settings {
@@ -201,7 +172,7 @@ impl StatsCacheImpl {
         };
         Ok(Self {
             cache: RwLock::new(Arc::new(cache)),
-            handle,
+            refresh,
             settings,
         })
     }
@@ -215,7 +186,11 @@ impl StatsCacheImpl {
     }
 
     pub fn GetNextCheckVersionWithOffset(&self) -> u64 {
-        let lease = self.handle.as_ref().map(|h| h.lease()).unwrap_or_default();
+        let lease = self
+            .refresh
+            .as_ref()
+            .map(|deps| deps.lease.lease())
+            .unwrap_or_default();
         // Go time.Duration multiplies signed nanoseconds before truncating to ms.
         let nanos = (lease.as_nanos() as i64).wrapping_mul(LeaseOffset);
         let offset = ((nanos / 1_000_000) as u64).wrapping_shl(18);
@@ -261,8 +236,8 @@ impl StatsCacheImpl {
         ids: &[i64],
     ) -> stats_types::Result<()> {
         let _timer = LoadTimer(std::time::Instant::now());
-        let handle = self
-            .handle
+        let deps = self
+            .refresh
             .as_ref()
             .ok_or_else(|| stats_types::Error("statistics handle is not configured".into()))?;
         let only_for_analyzed_tables = !ids.is_empty();
@@ -290,7 +265,7 @@ impl StatsCacheImpl {
         query.push_str("order by version");
         let mut rows = Vec::new();
         stats_util::call_with_sctx(
-            handle.session_pool().as_ref(),
+            deps.pool.as_ref(),
             |session| {
                 rows = stats_util::exec_rows(session, &query, &args)?.0;
                 Ok(())
@@ -315,7 +290,7 @@ impl StatsCacheImpl {
             if ctx.is_cancelled() {
                 return Err(stats_types::Error("context canceled".into()));
             }
-            let Some(info) = handle.table_info_by_id(schema, id)? else {
+            let Some(info) = deps.tables.table_info_by_id(schema, id)? else {
                 log::debug!(
                     "unknown physical ID in stats meta table, maybe it has been dropped: {id}"
                 );
@@ -334,7 +309,7 @@ impl StatsCacheImpl {
             {
                 old.CopyAs(statistics::CopyIntent::MetaOnly)
             } else {
-                match handle.table_stats_from_storage(&info, id, false, 0) {
+                match deps.reader.table_stats_from_storage(&info, id, false, 0) {
                     Err(error) => {
                         log::warn!(
                             "error occurred when read table stats: table={}, error={error}",
@@ -508,42 +483,19 @@ impl stats_types::StatsCache for StatsCacheImpl {
     fn Clear(&self) {
         self.Clear()
     }
-    fn Update(
-        &self,
-        ctx: &stats_types::ExecutionContext,
-        schema: &dyn stats_types::InfoSchema,
-        ids: &[i64],
-    ) -> stats_types::Result<()> {
-        self.Update(ctx, schema, ids)
-    }
+
     fn MemConsumed(&self) -> i64 {
         self.MemConsumed()
     }
-    fn Get(&self, id: i64) -> Option<Arc<StatisticsTable>> {
-        self.Get(id)
-    }
+
     fn Put(&self, id: i64, table: Arc<StatisticsTable>) {
         self.Put(id, table)
     }
-    fn UpdateStatsCache(&self, update: stats_types::CacheUpdate) {
-        self.UpdateStatsCache(
-            &update.Updated,
-            &update.Deleted,
-            update.Options.SkipMoveForward,
-        )
-    }
-    fn GetNextCheckVersionWithOffset(&self) -> u64 {
-        self.GetNextCheckVersionWithOffset()
-    }
+
     fn MaxTableStatsVersion(&self) -> u64 {
         self.MaxTableStatsVersion()
     }
-    fn Values(&self) -> Vec<Arc<StatisticsTable>> {
-        self.Values()
-    }
-    fn Len(&self) -> usize {
-        self.Len()
-    }
+
     fn SetStatsCacheCapacity(&self, capacity: i64) {
         self.SetStatsCacheCapacity(capacity)
     }
@@ -561,5 +513,47 @@ impl stats_types::StatsCache for StatsCacheImpl {
     }
     fn WaitForAsyncUpdates(&self) {
         self.WaitForAsyncUpdates()
+    }
+}
+
+impl stats_types::StatsCacheLoader for StatsCacheImpl {
+    fn Update(
+        &self,
+        ctx: &stats_types::ExecutionContext,
+        schema: &dyn stats_types::InfoSchema,
+        ids: &[i64],
+    ) -> stats_types::Result<()> {
+        self.Update(ctx, schema, ids)
+    }
+}
+
+impl stats_types::StatsCacheGetter for StatsCacheImpl {
+    fn Get(&self, id: i64) -> Option<Arc<StatisticsTable>> {
+        self.Get(id)
+    }
+}
+
+impl stats_types::StatsCacheUpdater for StatsCacheImpl {
+    fn UpdateStatsCache(&self, update: stats_types::CacheUpdate) {
+        self.UpdateStatsCache(
+            &update.Updated,
+            &update.Deleted,
+            update.Options.SkipMoveForward,
+        )
+    }
+}
+
+impl stats_types::StatsCacheVersionGetter for StatsCacheImpl {
+    fn GetNextCheckVersionWithOffset(&self) -> u64 {
+        self.GetNextCheckVersionWithOffset()
+    }
+}
+
+impl stats_types::StatsCacheLister for StatsCacheImpl {
+    fn Values(&self) -> Vec<Arc<StatisticsTable>> {
+        self.Values()
+    }
+    fn Len(&self) -> usize {
+        self.Len()
     }
 }

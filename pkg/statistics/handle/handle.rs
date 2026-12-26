@@ -23,6 +23,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use astersql_statistics_handle_util::{LeaseGetter, LeaseHolder};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use crate::runtime_stats::{RuntimeAnalyzeJob, RuntimeColumnUsage};
@@ -380,17 +382,26 @@ pub struct Handle<B> {
     pub(crate) cache: StatsCache,
     pub(crate) backend: B,
     ddl_events: VecDeque<String>,
-    system_database_ids: HashSet<i64>,
+    table_stats: TableStatsGetter,
     pub init_stats_done: bool,
     next_stats_version: u64,
     column_usage: HashMap<(i64, i64), RuntimeColumnUsage>,
     analyze_jobs: Vec<RuntimeAnalyzeJob>,
-    lease: Duration,
+    lease: Arc<LeaseHolder>,
 }
 
 impl<B: HandleBackend> Handle<B> {
     /// 创建统计句柄；非测试且存在 DDL notifier 时注册 DDL 处理器。
-    pub fn new(mut backend: B, notifier_present: bool, in_test: bool) -> Result<Self, Error> {
+    pub fn new(backend: B, notifier_present: bool, in_test: bool) -> Result<Self, Error> {
+        Self::new_with_lease(backend, Duration::ZERO, notifier_present, in_test)
+    }
+
+    pub fn new_with_lease(
+        mut backend: B,
+        lease: Duration,
+        notifier_present: bool,
+        in_test: bool,
+    ) -> Result<Self, Error> {
         if notifier_present && !in_test {
             backend.register_ddl_handler();
         }
@@ -398,12 +409,12 @@ impl<B: HandleBackend> Handle<B> {
             cache: StatsCache::default(),
             backend,
             ddl_events: VecDeque::with_capacity(1_000),
-            system_database_ids: HashSet::new(),
+            table_stats: TableStatsGetter::default(),
             init_stats_done: false,
             next_stats_version: 0,
             column_usage: HashMap::new(),
             analyze_jobs: Vec::new(),
-            lease: Duration::ZERO,
+            lease: Arc::new(LeaseHolder::new(lease)),
         })
     }
 
@@ -431,12 +442,16 @@ impl<B: HandleBackend> Handle<B> {
     /// refreshes with asynchronous statistics loading.
     /// 设置统计租约（lease），用于与异步加载协调缓存刷新。
     pub fn set_lease(&mut self, lease: Duration) {
-        self.lease = lease;
+        self.lease.set_lease_for_test(lease);
     }
 
     /// 返回当前统计租约。
     pub fn lease(&self) -> Duration {
-        self.lease
+        self.lease.lease()
+    }
+
+    pub fn lease_getter(&self) -> Arc<dyn LeaseGetter> {
+        self.lease.clone()
     }
 
     /// Persists pending statistics deltas through the configured backend.
@@ -473,80 +488,27 @@ impl<B: HandleBackend> Handle<B> {
         stats.last_stats_hist_version = last_histogram_version;
     }
 
-    /// 分配下一个单调递增的统计版本号。
-    pub fn allocate_stats_version(&mut self) -> u64 {
-        self.next_stats_version = self.next_stats_version.saturating_add(1);
-        self.next_stats_version
+    /// ANALYZE 只借用结果发布、版本分配与作业记录所需的状态。
+    pub fn analyze_handle(&mut self) -> AnalyzeHandle<'_> {
+        AnalyzeHandle {
+            cache: &mut self.cache,
+            next_stats_version: &mut self.next_stats_version,
+            analyze_jobs: &mut self.analyze_jobs,
+        }
     }
 
-    /// 发布 ANALYZE 结果到缓存。
+    pub fn allocate_stats_version(&mut self) -> u64 {
+        self.analyze_handle().allocate_stats_version()
+    }
+
     pub fn publish_runtime_stats(
         &mut self,
         version: u64,
         profiles: Vec<TableStats>,
         jobs: Vec<RuntimeAnalyzeJob>,
     ) -> Result<(), Error> {
-        // 同一批内物理表 ID 不得重复，且必须已在缓存中注册。
-        let mut physical_ids = HashSet::new();
-        for profile in &profiles {
-            if !physical_ids.insert(profile.physical_id) {
-                return Err(Error(format!(
-                    "duplicate statistics table {} in analyze batch",
-                    profile.physical_id
-                )));
-            }
-            if self.cache.get(profile.physical_id).is_none() {
-                return Err(Error(format!(
-                    "unknown statistics table {}",
-                    profile.physical_id
-                )));
-            }
-        }
-        // 若携带 ANALYZE 作业，则作业覆盖的物理表集合须与 profiles 完全一致。
-        if !jobs.is_empty() {
-            let mut job_physical_ids = HashSet::new();
-            for job in &jobs {
-                if job.physical_ids.is_empty() {
-                    return Err(Error(format!(
-                        "analyze job for {}.{} has no physical table IDs",
-                        job.database, job.table
-                    )));
-                }
-                for physical_id in &job.physical_ids {
-                    if !physical_ids.contains(physical_id) {
-                        return Err(Error(format!(
-                            "analyze job for {}.{} references unknown batch table {}",
-                            job.database, job.table, physical_id
-                        )));
-                    }
-                    // Go records separate global-merge jobs for columns and
-                    // indexes, so multiple jobs may legitimately cover the
-                    // same physical table in one analyze batch.
-                    job_physical_ids.insert(*physical_id);
-                }
-            }
-            if job_physical_ids != physical_ids {
-                return Err(Error(
-                    "analyze jobs do not cover every statistics table in the batch".to_owned(),
-                ));
-            }
-        }
-        // 先在副本上组装，成功后再替换，保证提交原子性。
-        let mut next_cache = self.cache.clone();
-        for mut profile in profiles {
-            profile.version = version;
-            profile.last_analyze_version = version;
-            profile.last_stats_hist_version = version;
-            profile.modify_count = 0;
-            // ANALYZE 成功后以当前行数作为后续自动分析比例的分母。
-            profile.analyze_count = profile.realtime_count;
-            profile.pseudo = false;
-            next_cache.put(profile);
-        }
-        self.cache = next_cache;
-        self.next_stats_version = self.next_stats_version.max(version);
-        self.record_analyze_jobs(jobs);
-        Ok(())
+        self.analyze_handle()
+            .publish_runtime_stats(version, profiles, jobs)
     }
 
     /// 批量应用行增量/修改计数并推进版本。
@@ -636,17 +598,8 @@ impl<B: HandleBackend> Handle<B> {
         self.analyze_jobs.clear();
     }
 
-    /// 追加 ANALYZE 作业记录。
     pub fn record_analyze_jobs(&mut self, jobs: Vec<RuntimeAnalyzeJob>) {
-        for job in jobs {
-            self.analyze_jobs.retain(|existing| {
-                existing.database != job.database
-                    || existing.table != job.table
-                    || existing.partition != job.partition
-                    || existing.state != "running"
-            });
-            self.analyze_jobs.push(job);
-        }
+        self.analyze_handle().record_analyze_jobs(jobs);
     }
 
     /// 从缓存与列使用中移除物理表。
@@ -691,7 +644,7 @@ impl<B: HandleBackend> Handle<B> {
                 for (column_id, column) in &profile.columns {
                     if let Some(existing) = merged.columns.get_mut(column_id) {
                         existing.analyzed_or_synthesized = column.analyzed_or_synthesized;
-                        if !self.lease.is_zero() && existing.stats_version != 0 {
+                        if !self.lease.lease().is_zero() && existing.stats_version != 0 {
                             existing.loaded_or_evicted = false;
                             existing.buckets.clear();
                             existing.top_n.clear();
@@ -703,7 +656,7 @@ impl<B: HandleBackend> Handle<B> {
                 for (index_id, index) in &profile.indexes {
                     if let Some(existing) = merged.indexes.get_mut(index_id) {
                         existing.analyzed = index.analyzed;
-                        if !self.lease.is_zero() && existing.stats_version != 0 {
+                        if !self.lease.lease().is_zero() && existing.stats_version != 0 {
                             existing.fully_loaded = false;
                             existing.buckets.clear();
                             existing.top_n.clear();
@@ -788,68 +741,24 @@ impl<B: HandleBackend> Handle<B> {
 
     /// 清空系统库 ID 缓存。
     pub fn reset_system_database_id_cache(&mut self) {
-        self.system_database_ids.clear();
+        self.table_stats.system_database_ids.clear();
     }
 
     /// 测试用：返回系统库 ID 缓存大小。
     pub fn system_database_id_cache_len_for_test(&self) -> usize {
-        self.system_database_ids.len()
+        self.table_stats.system_database_ids.len()
     }
 
     /// 取物理表统计；缺失时按表信息生成（并可能缓存）伪统计。
     pub fn physical_table_stats(&mut self, physical_id: i64, table: &TableInfo) -> TableStats {
-        self.stats_by_physical_id(physical_id, Some(table))
+        self.table_stats
+            .stats_by_physical_id(&mut self.cache, &mut self.backend, physical_id, Some(table))
             .expect("table info always produces pseudo statistics")
     }
 
-    /// 仅当缓存中存在非伪统计时返回。
+    /// 只读取缓存，允许返回已缓存的伪统计，不为缺失项创建伪统计。
     pub fn non_pseudo_physical_table_stats(&self, physical_id: i64) -> Option<&TableStats> {
-        self.cache.get(physical_id).filter(|table| !table.pseudo)
-    }
-
-    /// 按物理 ID 取统计；未命中则构造伪统计并按分区/临时表/系统库规则决定是否入缓存。
-    fn stats_by_physical_id(
-        &mut self,
-        physical_id: i64,
-        info: Option<&TableInfo>,
-    ) -> Option<TableStats> {
-        if let Some(table) = self.cache.get(physical_id) {
-            return Some(table.clone());
-        }
-        let info = info?;
-        let pseudo = TableStats::pseudo(physical_id);
-        // 分区表伪统计受数量上限约束；临时表不写入缓存。
-        let should_cache = !info.partitioned || self.cache.len() < PSEUDO_PARTITION_CACHE_LIMIT;
-        if !should_cache || info.temporary != TemporaryTableType::None {
-            return Some(pseudo);
-        }
-        match self.is_system_table(physical_id, info) {
-            Ok(true) | Err(_) => Some(pseudo),
-            Ok(false) => {
-                self.cache.put(pseudo.clone());
-                Some(pseudo)
-            }
-        }
-    }
-
-    /// 判定是否系统库表，命中后缓存 database_id 以免重复查询。
-    fn is_system_table(&mut self, physical_id: i64, info: &TableInfo) -> Result<bool, Error> {
-        if info.database_id <= 0 {
-            return Err(Error(format!(
-                "invalid database ID {} for table {physical_id}",
-                info.database_id
-            )));
-        }
-        if self.backend.memory_schema_id(info.database_id)
-            || self.system_database_ids.contains(&info.database_id)
-        {
-            return Ok(true);
-        }
-        let system = self.backend.system_schema(info.database_id)?;
-        if system {
-            self.system_database_ids.insert(info.database_id);
-        }
-        Ok(system)
+        self.cache.get(physical_id)
     }
 
     /// 强制刷盘统计增量；失败时仅告警不向上返回。
@@ -940,5 +849,161 @@ impl<B: HandleBackend> AnalyzeStatsStorage for Handle<B> {
         self.publish_runtime_stats(version, vec![profile], Vec::new())
             .map_err(|error| Error(error.to_string()))?;
         Ok(version)
+    }
+}
+
+#[derive(Default)]
+struct TableStatsGetter {
+    system_database_ids: HashSet<i64>,
+}
+
+impl TableStatsGetter {
+    /// 按物理 ID 取统计；未命中则构造伪统计并按分区/临时表/系统库规则决定是否入缓存。
+    fn stats_by_physical_id(
+        &mut self,
+        cache: &mut StatsCache,
+        backend: &mut impl HandleBackend,
+        physical_id: i64,
+        info: Option<&TableInfo>,
+    ) -> Option<TableStats> {
+        if let Some(table) = cache.get(physical_id) {
+            return Some(table.clone());
+        }
+        let info = info?;
+        let pseudo = TableStats::pseudo(physical_id);
+        // 分区表伪统计受数量上限约束；临时表不写入缓存。
+        let should_cache = !info.partitioned || cache.len() < PSEUDO_PARTITION_CACHE_LIMIT;
+        if !should_cache || info.temporary != TemporaryTableType::None {
+            return Some(pseudo);
+        }
+        match self.is_system_table(backend, physical_id, info) {
+            Ok(true) | Err(_) => Some(pseudo),
+            Ok(false) => {
+                cache.put(pseudo.clone());
+                Some(pseudo)
+            }
+        }
+    }
+
+    /// 判定是否系统库表，命中后缓存 database_id 以免重复查询。
+    fn is_system_table(
+        &mut self,
+        backend: &mut impl HandleBackend,
+        physical_id: i64,
+        info: &TableInfo,
+    ) -> Result<bool, Error> {
+        if info.database_id <= 0 {
+            return Err(Error(format!(
+                "invalid database ID {} for table {physical_id}",
+                info.database_id
+            )));
+        }
+        if backend.memory_schema_id(info.database_id)
+            || self.system_database_ids.contains(&info.database_id)
+        {
+            return Ok(true);
+        }
+        let system = backend.system_schema(info.database_id)?;
+        if system {
+            self.system_database_ids.insert(info.database_id);
+        }
+        Ok(system)
+    }
+}
+
+pub struct AnalyzeHandle<'a> {
+    cache: &'a mut StatsCache,
+    next_stats_version: &'a mut u64,
+    analyze_jobs: &'a mut Vec<RuntimeAnalyzeJob>,
+}
+
+impl AnalyzeHandle<'_> {
+    /// 分配下一个单调递增的统计版本号。
+    pub fn allocate_stats_version(&mut self) -> u64 {
+        *self.next_stats_version = self.next_stats_version.saturating_add(1);
+        *self.next_stats_version
+    }
+
+    /// 发布 ANALYZE 结果到缓存。
+    pub fn publish_runtime_stats(
+        &mut self,
+        version: u64,
+        profiles: Vec<TableStats>,
+        jobs: Vec<RuntimeAnalyzeJob>,
+    ) -> Result<(), Error> {
+        // 同一批内物理表 ID 不得重复，且必须已在缓存中注册。
+        let mut physical_ids = HashSet::new();
+        for profile in &profiles {
+            if !physical_ids.insert(profile.physical_id) {
+                return Err(Error(format!(
+                    "duplicate statistics table {} in analyze batch",
+                    profile.physical_id
+                )));
+            }
+            if self.cache.get(profile.physical_id).is_none() {
+                return Err(Error(format!(
+                    "unknown statistics table {}",
+                    profile.physical_id
+                )));
+            }
+        }
+        // 若携带 ANALYZE 作业，则作业覆盖的物理表集合须与 profiles 完全一致。
+        if !jobs.is_empty() {
+            let mut job_physical_ids = HashSet::new();
+            for job in &jobs {
+                if job.physical_ids.is_empty() {
+                    return Err(Error(format!(
+                        "analyze job for {}.{} has no physical table IDs",
+                        job.database, job.table
+                    )));
+                }
+                for physical_id in &job.physical_ids {
+                    if !physical_ids.contains(physical_id) {
+                        return Err(Error(format!(
+                            "analyze job for {}.{} references unknown batch table {}",
+                            job.database, job.table, physical_id
+                        )));
+                    }
+                    // Go records separate global-merge jobs for columns and
+                    // indexes, so multiple jobs may legitimately cover the
+                    // same physical table in one analyze batch.
+                    job_physical_ids.insert(*physical_id);
+                }
+            }
+            if job_physical_ids != physical_ids {
+                return Err(Error(
+                    "analyze jobs do not cover every statistics table in the batch".to_owned(),
+                ));
+            }
+        }
+        // 先在副本上组装，成功后再替换，保证提交原子性。
+        let mut next_cache = self.cache.clone();
+        for mut profile in profiles {
+            profile.version = version;
+            profile.last_analyze_version = version;
+            profile.last_stats_hist_version = version;
+            profile.modify_count = 0;
+            // ANALYZE 成功后以当前行数作为后续自动分析比例的分母。
+            profile.analyze_count = profile.realtime_count;
+            profile.pseudo = false;
+            next_cache.put(profile);
+        }
+        *self.cache = next_cache;
+        *self.next_stats_version = (*self.next_stats_version).max(version);
+        self.record_analyze_jobs(jobs);
+        Ok(())
+    }
+
+    /// 追加 ANALYZE 作业记录。
+    pub fn record_analyze_jobs(&mut self, jobs: Vec<RuntimeAnalyzeJob>) {
+        for job in jobs {
+            self.analyze_jobs.retain(|existing| {
+                existing.database != job.database
+                    || existing.table != job.table
+                    || existing.partition != job.partition
+                    || existing.state != "running"
+            });
+            self.analyze_jobs.push(job);
+        }
     }
 }

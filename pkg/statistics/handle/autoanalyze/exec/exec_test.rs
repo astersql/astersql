@@ -175,7 +175,6 @@ fn test_run_analyze_stmt_releases_process_id_when_tracking_fails() {
             self.0.store(true, Ordering::SeqCst);
         }
     }
-    impl crate::StatsHandleOps for RecordingHandle {}
 
     struct FailingTracker(AtomicBool);
     impl SysProcTracker for FailingTracker {

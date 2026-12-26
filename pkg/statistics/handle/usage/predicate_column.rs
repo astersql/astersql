@@ -41,14 +41,15 @@ pub struct ColumnTimeInfo {
     pub last_analyzed_at: Option<SystemTime>,
 }
 
-/// 持久化存储抽象：统计元数据、delta、列使用时间读写与索引 GC。
-pub trait UsageStore: Send + Sync {
+/// 统计增量刷盘所需的表行数。
+pub trait TableStatsReader: Send + Sync {
     /// 读取表的 stats meta 行数（用于判断 delta 是否达到刷盘比例）。
     fn stats_meta_count(&self, table_id: i64) -> Result<Option<i64>, Error>;
+}
+
+pub trait UsageStore: Send + Sync {
     /// 将表级增量（delta）写入存储；`locked` 表示表统计是否被锁定。
     fn update_delta(&self, table_id: i64, delta: TableDelta, locked: bool) -> Result<(), Error>;
-    /// Stats cache lease. Zero disables slow-write version refreshes.
-    fn lease(&self) -> Duration;
     /// Refresh only `stats_meta.version` for a completed slow delta dump.
     fn update_stats_meta_version(&self, table_ids: &[i64]) -> Result<u64, Error>;
     /// 批量保存列使用时间条目。
@@ -61,9 +62,11 @@ pub trait UsageStore: Send + Sync {
     fn gc_index_usage(&self) -> Result<(), Error>;
 }
 
-/// 只读 schema 视图：判断表是否存在、统计是否锁定。
+/// 只读 schema 视图，用于判断表是否存在。
 pub trait SchemaState: Send + Sync {
     fn table_exists(&self, id: i64) -> bool;
+}
+pub trait LockedTablesGetter: Send + Sync {
     fn table_locked(&self, id: i64) -> bool;
 }
 
@@ -72,6 +75,9 @@ pub struct StatsUsageImpl {
     pub store: Arc<dyn UsageStore>,
     pub sessions: Arc<SessionStatsList>,
     pub schema: Arc<dyn SchemaState>,
+    lease: Arc<dyn astersql_statistics_handle_util::LeaseGetter>,
+    locker: Arc<dyn LockedTablesGetter>,
+    tables: Arc<dyn TableStatsReader>,
     /// 相对行数的 delta 刷盘比例阈值。
     pub dump_ratio: f64,
     /// delta 超过该年龄则强制刷盘。
@@ -80,11 +86,20 @@ pub struct StatsUsageImpl {
 }
 impl StatsUsageImpl {
     /// 构造默认实现（dump_ratio=1/10000，max_delta_age=1h）。
-    pub fn new(store: Arc<dyn UsageStore>, schema: Arc<dyn SchemaState>) -> Self {
+    pub fn new(
+        store: Arc<dyn UsageStore>,
+        schema: Arc<dyn SchemaState>,
+        lease: Arc<dyn astersql_statistics_handle_util::LeaseGetter>,
+        locker: Arc<dyn LockedTablesGetter>,
+        tables: Arc<dyn TableStatsReader>,
+    ) -> Self {
         Self {
             store,
             sessions: Arc::new(SessionStatsList::default()),
             schema,
+            lease,
+            locker,
+            tables,
             dump_ratio: DUMP_STATS_DELTA_RATIO,
             max_delta_age: DUMP_STATS_MAX_DURATION,
             index_usage: crate::IndexUsageCollector::default(),
@@ -132,7 +147,7 @@ impl StatsUsageImpl {
                 if delta.init_time.is_none() {
                     delta.init_time = Some(now());
                 }
-                let count = match self.store.stats_meta_count(id) {
+                let count = match self.tables.stats_meta_count(id) {
                     Ok(count) => count,
                     Err(error) => {
                         pending.insert(id, delta);
@@ -148,7 +163,7 @@ impl StatsUsageImpl {
                     .and_then(|time| now().duration_since(time).ok())
                     .is_some_and(|age| age > self.max_delta_age);
                 if force || old || ratio {
-                    let locked = self.schema.table_locked(id);
+                    let locked = self.locker.table_locked(id);
                     if let Err(error) = self.store.update_delta(id, delta, locked) {
                         pending.insert(id, delta);
                         return Err(error);
@@ -165,7 +180,7 @@ impl StatsUsageImpl {
         if result.is_ok()
             && !unlocked_updates.is_empty()
             && astersql_statistics_handle_storage::is_stats_meta_write_too_slow(
-                self.store.lease(),
+                self.lease.lease(),
                 dump_started.elapsed(),
             )
         {

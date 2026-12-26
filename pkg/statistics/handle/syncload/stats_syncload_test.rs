@@ -137,11 +137,11 @@ impl StatsStorage for MockStorage {
     }
 }
 
-/// 内存表缓存 + MockStorage 的 StatsHandle 实现。
+/// 内存表缓存 + MockStorage 的测试依赖。
 struct MockHandle {
     tables: Mutex<HashMap<i64, TableStats>>,
     infos: Mutex<HashMap<i64, TableInfo>>,
-    storage: MockStorage,
+    storage: Arc<MockStorage>,
 }
 
 impl MockHandle {
@@ -169,7 +169,7 @@ impl MockHandle {
             analyzed_columns: analyzed,
             ..Default::default()
         };
-        let storage = MockStorage::default();
+        let storage = Arc::new(MockStorage::default());
         for &id in column_ids {
             storage.seed_column(id);
         }
@@ -182,26 +182,20 @@ impl MockHandle {
 }
 
 /// 读写内存中的 TableStats / TableInfo。
-impl StatsHandle for MockHandle {
+impl StatsCache for MockHandle {
     fn Get(&self, table_id: i64) -> Option<TableStats> {
         self.tables.lock().unwrap().get(&table_id).cloned()
-    }
-
-    fn TableInfoByID(&self, table_id: i64) -> Option<TableInfo> {
-        self.infos.lock().unwrap().get(&table_id).cloned()
     }
 
     fn UpdateStatsCache(&self, table_id: i64, table: TableStats) -> Result<()> {
         self.tables.lock().unwrap().insert(table_id, table);
         Ok(())
     }
+}
 
-    fn Storage(&self) -> &dyn StatsStorage {
-        &self.storage
-    }
-
-    fn Lease(&self) -> Duration {
-        Duration::from_millis(1)
+impl TableInfoGetter for MockHandle {
+    fn TableInfoByID(&self, table_id: i64) -> Option<TableInfo> {
+        self.infos.lock().unwrap().get(&table_id).cloned()
     }
 }
 
@@ -227,7 +221,7 @@ fn hist_topn_len(col: &Column) -> usize {
 }
 
 /// 在 scope 内启动 worker 循环，直到 SyncWaitStatsLoad 返回后置 exit。
-fn drain_until_wait(sync: &statsSyncLoad, stmt: &mut StatementContext, exit: &AtomicBool) {
+fn drain_until_wait(sync: &Loader, stmt: &mut StatementContext, exit: &AtomicBool) {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !exit.load(Ordering::Acquire) {
@@ -249,7 +243,7 @@ fn TestConcurrentLoadHist() {
     let table_id = 100;
     let column_ids = [1_i64, 2, 3];
     let handle = MockHandle::new(table_id, &column_ids);
-    let sync = NewStatsSyncLoad(handle.clone(), 64);
+    let sync = test_loader(handle.clone(), 64);
     let exit = AtomicBool::new(false);
 
     let mut stmt = StatementContext::default();
@@ -269,7 +263,7 @@ fn TestConcurrentLoadHistTimeout() {
     let table_id = 101;
     let column_ids = [1_i64, 2, 3];
     let handle = MockHandle::new(table_id, &column_ids);
-    let sync = NewStatsSyncLoad(handle.clone(), 64);
+    let sync = test_loader(handle.clone(), 64);
 
     let mut stmt = StatementContext::default();
     let items = needed_columns(table_id, &column_ids);
@@ -285,7 +279,7 @@ fn TestConcurrentLoadHistWithPanicAndFail() {
     let table_id = 102;
     let column_ids = [1_i64, 2, 3];
     let handle = MockHandle::new(table_id, &column_ids);
-    let sync = NewStatsSyncLoad(handle.clone(), 64);
+    let sync = test_loader(handle.clone(), 64);
     let exit = AtomicBool::new(false);
     let items = needed_columns(table_id, &[3]);
     let timeout = Duration::from_secs(5);
@@ -350,7 +344,7 @@ fn TestRetry() {
     let table_id = 103;
     let column_ids = [1_i64, 2, 3];
     let handle = MockHandle::new(table_id, &column_ids);
-    let sync = NewStatsSyncLoad(handle.clone(), 64);
+    let sync = test_loader(handle.clone(), 64);
     let exit = AtomicBool::new(false);
     let items = needed_columns(table_id, &[3]);
     let timeout = Duration::from_secs(5);
@@ -380,7 +374,7 @@ fn TestSendLoadRequestsWaitTooLong() {
     let column_ids = [1_i64, 2, 3];
     let handle = MockHandle::new(table_id, &column_ids);
     // 与 Go 回归保持一致：队列足够容纳任务，但没有 worker 返回结果。
-    let sync = NewStatsSyncLoad(handle.clone(), 10_000);
+    let sync = test_loader(handle.clone(), 10_000);
     let items = needed_columns(table_id, &column_ids);
     let timeout = Duration::from_millis(20);
 
@@ -414,7 +408,7 @@ fn TestSendLoadRequestsWaitTooLong() {
 fn zero_capacity_queue_preserves_unbuffered_send_timeout() {
     let table_id = 106;
     let handle = MockHandle::new(table_id, &[1]);
-    let sync = NewStatsSyncLoad(handle, 0);
+    let sync = test_loader(handle, 0);
     let mut stmt = StatementContext::default();
 
     sync.SendLoadRequests(
@@ -449,7 +443,7 @@ fn TestSyncLoadOnObjectWhichCanNotFoundInStorage() {
         stats.analyzed_columns = [1_i64, 2, 4].into_iter().collect();
     }
 
-    let sync = NewStatsSyncLoad(handle.clone(), 64);
+    let sync = test_loader(handle.clone(), 64);
     let exit = AtomicBool::new(false);
     let items = needed_columns(table_id, &column_ids);
     let mut stmt = StatementContext::default();
@@ -499,7 +493,7 @@ fn isVaildForRetry_respects_retry_count() {
 fn failed_request_before_wait_timer_reports_incomplete_load() {
     for capacity in [0, 1] {
         let handle = MockHandle::new(107, &[1, 2]);
-        let sync = NewStatsSyncLoad(handle, capacity);
+        let sync = test_loader(handle, capacity);
         let items = needed_columns(107, &[2]);
         let mut stmt = StatementContext::default();
         let mut observer = StatementContext::default();
@@ -529,7 +523,7 @@ fn failed_request_before_wait_timer_reports_incomplete_load() {
 fn delivered_worker_error_is_recorded_without_request_timeout() {
     let handle = MockHandle::new(108, &[1, 2]);
     handle.storage.fail_next.store(100, Ordering::SeqCst);
-    let sync = NewStatsSyncLoad(handle, 1);
+    let sync = test_loader(handle, 1);
     let mut stmt = StatementContext::default();
     sync.SendLoadRequests(
         &mut stmt,
@@ -549,7 +543,7 @@ fn delivered_worker_error_is_recorded_without_request_timeout() {
 
 #[test]
 fn mixed_delivery_results_preserve_missing_items_and_worker_errors() {
-    let sync = NewStatsSyncLoad(MockHandle::new(109, &[1, 2]), 1);
+    let sync = test_loader(MockHandle::new(109, &[1, 2]), 1);
     let items = needed_columns(109, &[1, 2]);
     let mut stmt = StatementContext::default();
     stmt.StatsLoad.Timeout = Duration::from_secs(1);
@@ -574,4 +568,42 @@ fn mixed_delivery_results_preserve_missing_items_and_worker_errors() {
     assert!(stmt.StatsLoad.NeededItems.is_empty());
     assert_eq!(sync.metrics().0, 2);
     assert_eq!(sync.metrics().1, 1);
+}
+
+fn test_loader(handle: Arc<MockHandle>, capacity: usize) -> Loader {
+    NewLoader(
+        handle.storage.clone(),
+        astersql_statistics_handle_util::new_lease_getter(Duration::from_millis(1)),
+        handle.clone(),
+        handle,
+        capacity,
+    )
+}
+
+#[test]
+fn loader_reads_metadata_and_writes_stats_through_separate_dependencies() {
+    let cache = MockHandle::new(901, &[1]);
+    let tables = MockHandle::new(901, &[1]);
+    let storage = Arc::new(MockStorage::default());
+    storage.seed_column(1);
+    cache.infos.lock().unwrap().clear();
+    cache.storage.hist_meta.lock().unwrap().clear();
+    let loader = NewLoader(
+        storage,
+        astersql_statistics_handle_util::new_lease_getter(Duration::ZERO),
+        tables.clone(),
+        cache.clone(),
+        8,
+    );
+    let mut stmt = StatementContext::default();
+    loader
+        .SendLoadRequests(
+            &mut stmt,
+            &needed_columns(901, &[1]),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    drain_until_wait(&loader, &mut stmt, &AtomicBool::new(false));
+    assert!(cache.Get(901).unwrap().columns.contains_key(&1));
+    assert!(tables.Get(901).unwrap().columns.is_empty());
 }

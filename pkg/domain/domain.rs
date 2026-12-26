@@ -880,6 +880,8 @@ pub struct Domain {
     internal_session_stats: astersql_statistics_handle_usage::SessionStatsList,
     internal_index_usage: astersql_statistics_handle_usage::IndexUsageCollector,
     stats_store: Arc<KvStatsStore<DomainStatsBackend>>,
+    stats_locker: lockstats::Locker,
+    stats_lease: Arc<dyn astersql_statistics_handle::LeaseGetter>,
     stats_catalog:
         Arc<RwLock<BTreeMap<(String, String), (StatsTableKey, astersql_meta_model::TableInfo)>>>,
     stats_catalog_history: Arc<
@@ -1008,6 +1010,7 @@ fn origin_default_value_bytes(column: &astersql_meta_model::ColumnInfo) -> Optio
 #[derive(Clone, Default)]
 /// Domain 实现的统计 Handle 后端适配。
 pub struct DomainStatsBackend {
+    schemas: std::sync::Weak<InfoCache>,
     preflush_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -1030,11 +1033,18 @@ impl DomainStatsBackend {
 }
 
 impl HandleBackend for DomainStatsBackend {
-    fn memory_schema_id(&self, _database_id: i64) -> bool {
-        false
+    fn memory_schema_id(&self, database_id: i64) -> bool {
+        astersql_meta_autoid::is_mem_schema_id(database_id)
     }
-    fn system_schema(&mut self, _database_id: i64) -> Result<bool, StatsHandleError> {
-        Ok(false)
+    fn system_schema(&mut self, database_id: i64) -> Result<bool, StatsHandleError> {
+        let schema = self
+            .schemas
+            .upgrade()
+            .and_then(|cache| cache.GetLatest())
+            .ok_or_else(|| StatsHandleError("statistics schema is unavailable".into()))?;
+        Ok(schema
+            .SchemaByID(database_id)
+            .is_some_and(|db| astersql_util_filter::IsSystemSchema(&db.name.lower)))
     }
     fn reset_session_stats_list(&mut self) {}
     fn dump_stats_delta(&mut self, _dump_all: bool) -> Result<(), StatsHandleError> {
@@ -1055,10 +1065,6 @@ impl HandleBackend for DomainStatsBackend {
 }
 
 impl stats_storage::StatsCatalog for Domain {
-    fn lease(&self) -> Duration {
-        self.config.stats_lease
-    }
-
     fn table_exists(&self, physical_id: i64) -> bool {
         self.stats_catalog
             .read()
@@ -1362,9 +1368,18 @@ impl Domain {
         let cache = Arc::new(astersql_infoschema::NewCache(
             config.info_cache_capacity.max(1),
         ));
-        let mut handle = Handle::new(DomainStatsBackend::default(), false, false)
-            .expect("construct domain statistics handle");
+        let mut handle = Handle::new_with_lease(
+            DomainStatsBackend {
+                schemas: Arc::downgrade(&cache),
+                ..Default::default()
+            },
+            config.stats_lease,
+            false,
+            false,
+        )
+        .expect("construct domain statistics handle");
         handle.cache_mut().set_capacity(config.stats_cache_capacity);
+        let stats_lease = handle.lease_getter();
         let stats_handle = Arc::new(Mutex::new(handle));
         let stats_store = Arc::new(KvStatsStore::new(
             Arc::clone(&storage) as Arc<dyn astersql_statistics_handle::StatsKvStorage>,
@@ -1422,6 +1437,8 @@ impl Domain {
             stats_handle,
             internal_session_stats: Default::default(),
             internal_index_usage: Default::default(),
+            stats_locker: lockstats::NewLocker(stats_store.clone()),
+            stats_lease,
             stats_store,
             stats_catalog: Arc::new(RwLock::new(BTreeMap::new())),
             stats_catalog_history: Arc::new(RwLock::new(vec![(0, BTreeMap::new())])),
@@ -2863,8 +2880,8 @@ impl Domain {
     }
 
     /// 返回统计锁实现。
-    pub fn stats_lock(&self) -> lockstats::statsLockImpl {
-        lockstats::NewStatsLock(Arc::clone(&self.stats_store) as lockstats::SessionRef)
+    pub fn stats_lock(&self) -> &lockstats::Locker {
+        &self.stats_locker
     }
 
     /// 列出已锁定统计的表行。
@@ -3013,7 +3030,7 @@ impl Domain {
         // first instead of waiting for their `mysql.stats_meta` version to fall
         // inside the scanned window.
         self.stats_context().gc_dropped_stats()?;
-        stats_storage::new_stats_gc(self.stats_store.as_ref(), self)
+        stats_storage::new_stats_gc(self.stats_store.as_ref(), self.stats_lease.as_ref(), self)
             .gc_stats(ddl_lease)
             .map_err(|error| DomainError::Stats(error.to_string()))?;
         self.dropped_stats_ids
@@ -6783,7 +6800,7 @@ impl Domain {
             }
         }
 
-        let lease = self.stats_handle.lock().unwrap().lease();
+        let lease = self.stats_lease.lease();
         if lease.is_zero() {
             self.set_stats_updating(false);
             return;

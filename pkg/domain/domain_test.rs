@@ -473,3 +473,58 @@ fn TestStatWorkRecoverFromPanic() {
     assert!(counter.get() >= before + 4.0);
     assert!(!domain.stats_updating());
 }
+
+#[test]
+fn stats_components_share_domain_lease_and_latest_schema() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    let storage = Arc::try_unwrap(
+        astersql_store_mockstore_mockstorage::NewMockStorage(
+            astersql_store_mockstore_mockstorage::KVStore::NewMemoryWithWallClockTSO(),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap_or_else(|_| panic!("mock storage retained"));
+    let domain = crate::Domain::new(
+        storage,
+        Arc::new(crate::KvInfoSchemaLoader::default()),
+        crate::DomainConfig {
+            stats_lease: Duration::from_secs(7),
+            ..Default::default()
+        },
+    );
+    let handle = domain.stats_handle();
+    assert!(std::ptr::eq(domain.stats_lock(), domain.stats_lock()));
+    let lease = handle.lock().unwrap().lease_getter();
+    assert_eq!(lease.lease(), Duration::from_secs(7));
+    domain.set_stats_lease(Duration::from_millis(12)).unwrap();
+    assert_eq!(lease.lease(), Duration::from_millis(12));
+
+    let mut schema = astersql_infoschema::infoSchema::new(10);
+    for (id, name) in [(10, "mysql"), (11, "app")] {
+        schema.add_schema(
+            astersql_infoschema::DBInfo {
+                id,
+                name: astersql_infoschema::CiString::new(name),
+                ..Default::default()
+            },
+            vec![],
+        );
+    }
+    assert!(domain.info_cache().Insert(Arc::new(schema), 10));
+    let mut handle = handle.lock().unwrap();
+    for (id, database_id) in [(100, 10), (101, 11)] {
+        let info = astersql_statistics_handle::TableInfo {
+            id,
+            database_id,
+            ..Default::default()
+        };
+        assert!(handle.physical_table_stats(id, &info).pseudo);
+    }
+    assert!(handle.cache().get(100).is_none());
+    assert!(handle.cache().get(101).unwrap().pseudo);
+    assert_eq!(handle.system_database_id_cache_len_for_test(), 1);
+    handle.clear();
+    assert_eq!(handle.system_database_id_cache_len_for_test(), 0);
+}

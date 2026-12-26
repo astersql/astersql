@@ -27,10 +27,8 @@ use crate::{Error, SqlStore};
 /// 记录上次成功 GC 水位的系统变量名（写入 `mysql.tidb` 一类系统表）。
 pub const GC_LAST_TS_VARIABLE: &str = "tidb_stats_gc_last_ts";
 
-/// 向 GC 提供 schema 视角：lease、表/直方图是否仍存在。
+/// 向 GC 提供 schema 视角：表/直方图是否仍存在。
 pub trait StatsCatalog {
-    /// 统计 handle 的 lease（租约）时长。
-    fn lease(&self) -> Duration;
     /// 物理表是否仍在当前 schema 中。
     fn table_exists(&self, physical_id: i64) -> bool;
     /// 指定列/索引直方图是否仍存在于 schema。
@@ -40,18 +38,27 @@ pub trait StatsCatalog {
 /// 绑定 `SqlStore` 与 `StatsCatalog` 的 GC 门面。
 pub struct StatsGc<'a> {
     store: &'a dyn SqlStore,
+    lease: &'a dyn astersql_statistics_handle_util::LeaseGetter,
     catalog: &'a dyn StatsCatalog,
 }
 
 /// 构造 `StatsGc`。
-pub fn new_stats_gc<'a>(store: &'a dyn SqlStore, catalog: &'a dyn StatsCatalog) -> StatsGc<'a> {
-    StatsGc { store, catalog }
+pub fn new_stats_gc<'a>(
+    store: &'a dyn SqlStore,
+    lease: &'a dyn astersql_statistics_handle_util::LeaseGetter,
+    catalog: &'a dyn StatsCatalog,
+) -> StatsGc<'a> {
+    StatsGc {
+        store,
+        lease,
+        catalog,
+    }
 }
 
 impl StatsGc<'_> {
     /// 执行一轮统计 GC（见 `gc_stats`）。
     pub fn gc_stats(&self, ddl_lease: Duration) -> Result<(), Error> {
-        gc_stats(self.store, self.catalog, ddl_lease)
+        gc_stats(self.store, self.catalog, self.lease.lease(), ddl_lease)
     }
     /// 从 KV/系统表删除给定物理表的统计（`soft` 时保留部分 meta）。
     pub fn delete_table_stats_from_kv(&self, ids: &[i64], soft: bool) -> Result<(), Error> {
@@ -62,10 +69,11 @@ impl StatsGc<'_> {
 pub fn gc_stats(
     store: &dyn SqlStore,
     catalog: &dyn StatsCatalog,
+    stats_lease: Duration,
     ddl_lease: Duration,
 ) -> Result<(), Error> {
-    // 取 catalog lease 与 DDL lease 的较大者，再乘 10 作为安全偏移。
-    let lease = catalog.lease().max(ddl_lease);
+    // 取 stats lease 与 DDL lease 的较大者，再乘 10 作为安全偏移。
+    let lease = stats_lease.max(ddl_lease);
     let offset = duration_to_ts(lease.saturating_mul(10));
     // The statistics versions come from the backing store's transaction clock.
     // A wall-clock-only timestamp can lag a transaction started in the same

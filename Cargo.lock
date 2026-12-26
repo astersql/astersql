@@ -2700,6 +2700,7 @@ dependencies = [
  "astersql-util-etcd",
  "astersql-util-execdetails",
  "astersql-util-expensivequery",
+ "astersql-util-filter",
  "astersql-util-gctuner",
  "astersql-util-globalconn",
  "astersql-util-intest",
@@ -10040,6 +10041,9 @@ dependencies = [
 [[package]]
 name = "astersql-statistics-handle-syncload"
 version = "0.1.0"
+dependencies = [
+ "astersql-statistics-handle-util",
+]
 
 [[package]]
 name = "astersql-statistics-handle-types"

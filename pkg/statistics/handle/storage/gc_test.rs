@@ -225,10 +225,6 @@ impl crate::SqlStore for StartTimestampStore {
 struct EmptyCatalog;
 
 impl crate::StatsCatalog for EmptyCatalog {
-    fn lease(&self) -> std::time::Duration {
-        std::time::Duration::ZERO
-    }
-
     fn table_exists(&self, _physical_id: i64) -> bool {
         false
     }
@@ -241,8 +237,13 @@ impl crate::StatsCatalog for EmptyCatalog {
 #[test]
 fn gc_uses_the_store_transaction_clock_for_its_scan_window() {
     let store = StartTimestampStore::default();
-    crate::gc_stats(&store, &EmptyCatalog, std::time::Duration::ZERO)
-        .expect("statistics GC succeeds");
+    crate::new_stats_gc(
+        &store,
+        &astersql_statistics_handle_util::LeaseHolder::new(std::time::Duration::ZERO),
+        &EmptyCatalog,
+    )
+    .gc_stats(std::time::Duration::ZERO)
+    .expect("statistics GC succeeds");
     assert_eq!(
         *store
             .scan_upper_bound
@@ -250,4 +251,20 @@ fn gc_uses_the_store_transaction_clock_for_its_scan_window() {
             .expect("GC scan bound lock poisoned"),
         Some(u64::MAX)
     );
+}
+
+#[test]
+fn gc_reuses_the_live_lease_and_respects_the_larger_ddl_lease() {
+    use std::time::Duration;
+    let store = StartTimestampStore::default();
+    let lease = astersql_statistics_handle_util::LeaseHolder::new(Duration::from_millis(3));
+    let gc = crate::new_stats_gc(&store, &lease, &EmptyCatalog);
+    for (stats_ms, expected_ms) in [(3, 30), (1, 20)] {
+        lease.set_lease_for_test(Duration::from_millis(stats_ms));
+        gc.gc_stats(Duration::from_millis(2)).unwrap();
+        assert_eq!(
+            *store.scan_upper_bound.lock().unwrap(),
+            Some(u64::MAX - (expected_ms << 18))
+        );
+    }
 }

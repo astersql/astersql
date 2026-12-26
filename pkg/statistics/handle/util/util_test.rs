@@ -706,3 +706,19 @@ fn TestUpdateSCtxVarsForStatsRestore() {
     assert_eq!("Asia/Shanghai", variables.time_zone());
     assert_eq!("Asia/Shanghai", variables.statement_time_zone());
 }
+
+#[test]
+fn stats_pool_exposes_the_original_sessions_and_shared_workers() {
+    let sessions: Arc<dyn SessionPool> = Arc::new(FakeSessionPool {
+        context: FakeSessionContext::new(Arc::new(FakeGlobalVars {
+            values: Mutex::new(default_global_vars("UTC")),
+        })),
+        released: Arc::new(AtomicBool::new(false)),
+    });
+    let pool = StatsPool::new(sessions.clone());
+    let sessions_only: &dyn SessionPoolProvider = &pool;
+    let workers_only: &dyn GoroutinePoolProvider = &pool;
+    assert!(Arc::ptr_eq(&sessions_only.s_pool(), &sessions));
+    assert!(Arc::ptr_eq(&workers_only.g_pool(), &pool.g_pool()));
+    pool.close();
+}

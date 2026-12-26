@@ -253,6 +253,10 @@ pub struct TableInfo {
 
 /// 从持久化存储高优先级读取直方图元数据、完整直方图与 CMSketch/TopN。
 pub trait StatsStorage: Send + Sync {
+    fn AnalyzeSkipColumnTypes(&self) -> Result<HashSet<String>> {
+        Ok(HashSet::new())
+    }
+
     /// 读取直方图元数据（不含桶细节），返回 (Histogram, stats_version)。
     fn HistMetaFromStorageWithHighPriority(
         &self,
@@ -276,26 +280,13 @@ pub trait StatsStorage: Send + Sync {
     ) -> Result<(Option<CmsSketch>, Option<TopN>)>;
 }
 
-/// Handle 侧依赖：读缓存、表信息、更新缓存与访问 StatsStorage。
-pub trait StatsHandle: Send + Sync {
-    /// 获取表统计缓存快照。
+pub trait StatsCache: Send + Sync {
     fn Get(&self, table_id: i64) -> Option<TableStats>;
-    /// 按表 ID 取表结构信息。
-    fn TableInfoByID(&self, table_id: i64) -> Option<TableInfo>;
-    /// 写回更新后的表统计缓存。
     fn UpdateStatsCache(&self, table_id: i64, table: TableStats) -> Result<()>;
-    /// 返回底层存储访问器。
-    fn Storage(&self) -> &dyn StatsStorage;
+}
 
-    /// ANALYZE 应跳过的列类型集合（默认空）。
-    fn AnalyzeSkipColumnTypes(&self) -> Result<HashSet<String>> {
-        Ok(HashSet::new())
-    }
-
-    /// 统计租约时长，影响 worker 退避间隔。
-    fn Lease(&self) -> Duration {
-        Duration::from_secs(1)
-    }
+pub trait TableInfoGetter: Send + Sync {
+    fn TableInfoByID(&self, table_id: i64) -> Option<TableInfo>;
 }
 
 #[derive(Clone, Debug)]
@@ -369,8 +360,11 @@ pub struct StatementContext {
 type WaiterMap = HashMap<String, Vec<mpsc::SyncSender<StatsLoadResult>>>;
 
 /// 同步加载调度器：双队列（needed/timeout）、singleflight 与指标计数。
-pub struct statsSyncLoad {
-    stats_handle: Arc<dyn StatsHandle>,
+pub struct Loader {
+    storage: Arc<dyn StatsStorage>,
+    lease: Arc<dyn astersql_statistics_handle_util::LeaseGetter>,
+    tables: Arc<dyn TableInfoGetter>,
+    cache: Arc<dyn StatsCache>,
     needed_items_sender: mpsc::SyncSender<NeededItemTask>,
     needed_items_receiver: Mutex<mpsc::Receiver<NeededItemTask>>,
     timeout_items_sender: mpsc::SyncSender<NeededItemTask>,
@@ -382,12 +376,21 @@ pub struct statsSyncLoad {
     sync_load_dedup_count: Arc<AtomicU64>,
 }
 
-/// 创建有界同步通道的 statsSyncLoad。
-pub fn NewStatsSyncLoad(stats_handle: Arc<dyn StatsHandle>, queue_size: usize) -> statsSyncLoad {
+/// 创建有界同步通道的 Loader。
+pub fn NewLoader(
+    storage: Arc<dyn StatsStorage>,
+    lease: Arc<dyn astersql_statistics_handle_util::LeaseGetter>,
+    tables: Arc<dyn TableInfoGetter>,
+    cache: Arc<dyn StatsCache>,
+    queue_size: usize,
+) -> Loader {
     let (needed_items_sender, needed_items_receiver) = mpsc::sync_channel(queue_size);
     let (timeout_items_sender, timeout_items_receiver) = mpsc::sync_channel(queue_size);
-    statsSyncLoad {
-        stats_handle,
+    Loader {
+        storage,
+        lease,
+        tables,
+        cache,
         needed_items_sender,
         needed_items_receiver: Mutex::new(needed_items_receiver),
         timeout_items_sender,
@@ -400,7 +403,7 @@ pub fn NewStatsSyncLoad(stats_handle: Arc<dyn StatsHandle>, queue_size: usize) -
     }
 }
 
-impl statsSyncLoad {
+impl Loader {
     /// 过滤已加载项后，为每个剩余项注册 singleflight 并尝试入队；向语句上下文挂结果接收端。
     pub fn SendLoadRequests(
         &self,
@@ -583,7 +586,7 @@ impl statsSyncLoad {
         needed_items
             .iter()
             .filter_map(|item| {
-                let table = self.stats_handle.Get(item.TableItemID.TableID)?;
+                let table = self.cache.Get(item.TableItemID.TableID)?;
                 let needed = if item.TableItemID.IsIndex {
                     table.IndexIsLoadNeeded(item.TableItemID.ID).1
                 } else {
@@ -624,18 +627,14 @@ impl statsSyncLoad {
                 Ok(task) => {
                     if task.is_some() {
                         let jitter = Instant::now().elapsed().subsec_nanos() as u64 % 500;
-                        std::thread::sleep(
-                            self.stats_handle.Lease() / 10 + Duration::from_micros(jitter),
-                        );
+                        std::thread::sleep(self.lease.lease() / 10 + Duration::from_micros(jitter));
                     }
                     last_task = task;
                 }
                 Err(Error::Exit) => return,
                 Err(_) => {
                     let jitter = Instant::now().elapsed().subsec_nanos() as u64 % 500;
-                    std::thread::sleep(
-                        self.stats_handle.Lease() / 10 + Duration::from_micros(jitter),
-                    );
+                    std::thread::sleep(self.lease.lease() / 10 + Duration::from_micros(jitter));
                     last_task = None;
                 }
             }
@@ -686,15 +685,12 @@ impl statsSyncLoad {
 
     /// 判断是否需加载、跳过类型、读存储并更新缓存。
     fn handleOneItemTaskWithSCtx(&self, task: &NeededItemTask) -> Result<()> {
-        let skip_types = self
-            .stats_handle
-            .AnalyzeSkipColumnTypes()
-            .unwrap_or_default();
+        let skip_types = self.storage.AnalyzeSkipColumnTypes().unwrap_or_default();
         let item = task.Item.TableItemID;
-        let Some(table_stats) = self.stats_handle.Get(item.TableID) else {
+        let Some(table_stats) = self.cache.Get(item.TableID) else {
             return Ok(());
         };
-        let Some(table_info) = self.stats_handle.TableInfoByID(item.TableID) else {
+        let Some(table_info) = self.tables.TableInfoByID(item.TableID) else {
             return Ok(());
         };
         let mut wrapper = StatsWrapper::default();
@@ -761,24 +757,19 @@ impl statsSyncLoad {
         full_load: bool,
     ) -> Result<StatsWrapper> {
         let Some((mut histogram, stats_version)) = self
-            .stats_handle
-            .Storage()
+            .storage
             .HistMetaFromStorageWithHighPriority(item, wrapper.column_info.as_ref())?
         else {
             return Err(Error::HistogramMetaNotFound);
         };
         // 非 FullLoad 仅保留元数据级 Histogram，状态标为 Evicted。
         let (cms, top_n) = if full_load {
-            histogram = self
-                .stats_handle
-                .Storage()
-                .HistogramFromStorageWithHighPriority(
-                    item,
-                    wrapper.column_info.as_ref(),
-                    &histogram,
-                )?;
-            self.stats_handle
-                .Storage()
+            histogram = self.storage.HistogramFromStorageWithHighPriority(
+                item,
+                wrapper.column_info.as_ref(),
+                &histogram,
+            )?;
+            self.storage
                 .CMSketchAndTopNFromStorageWithHighPriority(item, stats_version)?
         } else {
             (None, None)
@@ -909,7 +900,7 @@ impl statsSyncLoad {
             .mutex_for_stats_cache
             .lock()
             .map_err(|_| Error::Poisoned)?;
-        let Some(mut table) = self.stats_handle.Get(item.TableID) else {
+        let Some(mut table) = self.cache.Get(item.TableID) else {
             return Ok(false);
         };
         if !item.IsIndex {
@@ -949,7 +940,7 @@ impl statsSyncLoad {
             }
             table.indices.insert(item.ID, index);
         }
-        self.stats_handle.UpdateStatsCache(item.TableID, table)?;
+        self.cache.UpdateStatsCache(item.TableID, table)?;
         Ok(true)
     }
 

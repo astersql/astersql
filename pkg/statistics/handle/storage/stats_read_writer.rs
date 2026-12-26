@@ -16,7 +16,7 @@
 // 统计信息读写门面与共享存储抽象。
 //
 // 定义 `SqlStore`（执行系统表 SQL）、表/列统计内存结构，以及 `StatsReadWriter`：
-// 封装 ANALYZE 结果保存、元数据版本更新、按快照加载表统计，并维护内存缓存。
+// 封装 ANALYZE 结果保存、元数据版本更新、按快照加载表统计，并读取调用方提供的缓存基线。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -276,58 +276,56 @@ pub struct AnalyzeResults {
     pub columns: Vec<(bool, ColumnStats)>,
 }
 
-/// 上层 Handle 依赖：提供 SqlStore 和租约。
-/// Lease（租约）控制统计缓存刷新与同步加载超时相关节奏。
-pub trait StatsHandler: Send + Sync {
-    fn store(&self) -> Arc<dyn SqlStore>;
-    fn lease(&self) -> Duration;
-}
+pub type TableStatsCache = Mutex<HashMap<i64, TableStats>>;
 
-/// 统计读写器：委托存储层函数，并缓存已加载的 TableStats。
+/// 统计读写器与调用方共享物理表缓存。
 pub struct StatsReadWriter {
-    handler: Arc<dyn StatsHandler>,
-    cached_tables: Mutex<HashMap<i64, TableStats>>,
+    store: Arc<dyn SqlStore>,
+    lease: Arc<dyn astersql_statistics_handle_util::LeaseGetter>,
+    cached_tables: Arc<TableStatsCache>,
 }
 
-/// 构造空缓存的 StatsReadWriter。
-pub fn new_stats_read_writer(handler: Arc<dyn StatsHandler>) -> StatsReadWriter {
+/// 注入 SQL 存储、租约和缓存。
+pub fn new_stats_read_writer(
+    store: Arc<dyn SqlStore>,
+    lease: Arc<dyn astersql_statistics_handle_util::LeaseGetter>,
+    cached_tables: Arc<TableStatsCache>,
+) -> StatsReadWriter {
     StatsReadWriter {
-        handler,
-        cached_tables: Mutex::new(HashMap::new()),
+        store,
+        lease,
+        cached_tables,
     }
 }
 
 impl StatsReadWriter {
     /// 将全局统计各系统表中的 table_id 从 from 改到 to（分区/表 ID 变更）。
     pub fn change_global_stats_id(&self, from: i64, to: i64) -> Result<(), Error> {
-        crate::change_global_stats_id(self.handler.store().as_ref(), from, to)
+        crate::change_global_stats_id(self.store.as_ref(), from, to)
     }
 
     /// 刷新 meta 版本供 GC 识别。
     pub fn update_stats_meta_version_for_gc(&self, physical_id: i64) -> Result<(), Error> {
         crate::update_stats_meta_version_and_last_histogram_version(
-            self.handler.store().as_ref(),
+            self.store.as_ref(),
             physical_id,
         )?;
         Ok(())
     }
 
-    /// 保存 ANALYZE 结果；若耗时超过租约一半则再 bump 版本。
+    /// 保存 ANALYZE 结果；若耗时达到缓存回溯窗口则刷新版本。
     pub fn save_analyze_result(
         &self,
         results: &AnalyzeResults,
         analyze_snapshot: bool,
     ) -> Result<(), Error> {
         let started = Instant::now();
-        let version = crate::save_analyze_result_to_storage(
-            self.handler.store().as_ref(),
-            results,
-            analyze_snapshot,
-        )?;
+        let version =
+            crate::save_analyze_result_to_storage(self.store.as_ref(), results, analyze_snapshot)?;
         // 写入过慢时重新推进 version，避免租约窗口内版本落后。
-        if version != 0 && is_stats_meta_write_too_slow(self.handler.lease(), started.elapsed()) {
+        if version != 0 && is_stats_meta_write_too_slow(self.lease.lease(), started.elapsed()) {
             crate::update_stats_meta_version_and_last_histogram_version(
-                self.handler.store().as_ref(),
+                self.store.as_ref(),
                 results.table_id,
             )
             .map_err(|error| Error(format!("failed to update stats meta version while saving statistics; the system may be too busy; please retry the operation later: {error}")))?;
@@ -337,11 +335,8 @@ impl StatsReadWriter {
 
     /// 读取表的 count 与 modify_count。
     pub fn stats_meta_count_and_modify_count(&self, table_id: i64) -> Result<(i64, i64), Error> {
-        let (count, modify, _) = crate::stats_meta_count_and_modify_count(
-            self.handler.store().as_ref(),
-            table_id,
-            false,
-        )?;
+        let (count, modify, _) =
+            crate::stats_meta_count_and_modify_count(self.store.as_ref(), table_id, false)?;
         Ok((count, modify))
     }
 
@@ -357,17 +352,7 @@ impl StatsReadWriter {
             .expect("stats cache mutex poisoned")
             .get(&table_id)
             .cloned();
-        let table = crate::table_stats_from_storage(
-            self.handler.store().as_ref(),
-            table_id,
-            snapshot,
-            cached,
-        )?;
-        self.cached_tables
-            .lock()
-            .expect("stats cache mutex poisoned")
-            .insert(table_id, table.clone());
-        Ok(table)
+        crate::table_stats_from_storage(self.store.as_ref(), table_id, snapshot, cached)
     }
 }
 

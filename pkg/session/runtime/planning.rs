@@ -60,7 +60,7 @@ impl kv::Client for SessionPushdownCapabilityClient {
     }
 }
 
-/// 将 Domain 统计句柄适配为 syncload StatsHandle。
+/// 将 Domain 统计句柄适配为同步加载所需的缓存、表信息与存储接口。
 struct DomainStatsSyncLoadHandle {
     handle:
         Arc<Mutex<astersql_statistics_handle::Handle<astersql_domain::domain::DomainStatsBackend>>>,
@@ -68,6 +68,21 @@ struct DomainStatsSyncLoadHandle {
 }
 
 impl DomainStatsSyncLoadHandle {
+    fn loader(self: Arc<Self>, queue_size: usize) -> astersql_statistics_handle_syncload::Loader {
+        let lease = self
+            .handle
+            .lock()
+            .expect("domain stats handle lock poisoned")
+            .lease_getter();
+        astersql_statistics_handle_syncload::NewLoader(
+            self.clone(),
+            lease,
+            self.clone(),
+            self,
+            queue_size,
+        )
+    }
+
     fn histogram_from_column(
         column: &astersql_statistics_handle::ColumnStats,
     ) -> astersql_statistics_handle_syncload::Histogram {
@@ -200,7 +215,7 @@ impl astersql_statistics_handle_syncload::StatsStorage for DomainStatsSyncLoadHa
     }
 }
 
-impl astersql_statistics_handle_syncload::StatsHandle for DomainStatsSyncLoadHandle {
+impl astersql_statistics_handle_syncload::StatsCache for DomainStatsSyncLoadHandle {
     fn Get(&self, table_id: i64) -> Option<astersql_statistics_handle_syncload::TableStats> {
         let handle = self.handle.lock().ok()?;
         let table = handle.stats_meta(table_id)?;
@@ -268,26 +283,6 @@ impl astersql_statistics_handle_syncload::StatsHandle for DomainStatsSyncLoadHan
             column_exists: table.columns.keys().map(|id| (*id, true)).collect(),
             index_exists: table.indexes.keys().map(|id| (*id, true)).collect(),
             stats_version: i32::try_from(table.stats_version).unwrap_or_default(),
-        })
-    }
-
-    fn TableInfoByID(
-        &self,
-        table_id: i64,
-    ) -> Option<astersql_statistics_handle_syncload::TableInfo> {
-        let table = self.Get(table_id)?;
-        Some(astersql_statistics_handle_syncload::TableInfo {
-            pk_is_handle: false,
-            columns: table
-                .columns
-                .iter()
-                .map(|(id, column)| (*id, column.info.clone()))
-                .collect(),
-            indices: table
-                .indices
-                .iter()
-                .map(|(id, index)| (*id, index.info.clone()))
-                .collect(),
         })
     }
 
@@ -359,19 +354,72 @@ impl astersql_statistics_handle_syncload::StatsHandle for DomainStatsSyncLoadHan
         handle.cache_mut().put(cached);
         Ok(())
     }
+}
 
-    fn Storage(&self) -> &dyn astersql_statistics_handle_syncload::StatsStorage {
-        self
-    }
-
-    fn Lease(&self) -> Duration {
-        Duration::from_millis(1)
+impl astersql_statistics_handle_syncload::TableInfoGetter for DomainStatsSyncLoadHandle {
+    fn TableInfoByID(
+        &self,
+        table_id: i64,
+    ) -> Option<astersql_statistics_handle_syncload::TableInfo> {
+        if let Some(domain) = &self.domain {
+            let schema = domain.upgrade()?.info_cache().GetLatest()?;
+            let table = schema.TableByID(table_id).or_else(|| {
+                schema
+                    .FindTableByPartitionID(table_id)
+                    .map(|(table, _, _)| table)
+            })?;
+            let info = table.ModelMeta().ok()?;
+            return Some(astersql_statistics_handle_syncload::TableInfo {
+                pk_is_handle: info.PKIsHandle,
+                columns: info
+                    .Columns
+                    .iter()
+                    .map(|column| {
+                        (
+                            column.ID,
+                            astersql_statistics_handle_syncload::ColumnInfo {
+                                id: column.ID,
+                                field_type: column.GetType().to_string(),
+                                primary_key: astersql_parser_mysql::r#type::HasPriKeyFlag(
+                                    column.GetFlag(),
+                                ),
+                            },
+                        )
+                    })
+                    .collect(),
+                indices: info
+                    .Indices
+                    .iter()
+                    .map(|index| {
+                        (
+                            index.ID,
+                            astersql_statistics_handle_syncload::IndexInfo { id: index.ID },
+                        )
+                    })
+                    .collect(),
+            });
+        }
+        // Standalone adapters have no Domain schema.
+        let table = astersql_statistics_handle_syncload::StatsCache::Get(self, table_id)?;
+        Some(astersql_statistics_handle_syncload::TableInfo {
+            pk_is_handle: false,
+            columns: table
+                .columns
+                .iter()
+                .map(|(id, column)| (*id, column.info.clone()))
+                .collect(),
+            indices: table
+                .indices
+                .iter()
+                .map(|(id, index)| (*id, index.info.clone()))
+                .collect(),
+        })
     }
 }
 
 /// Own worker lifetimes without retaining the Domain through the loader.
 struct DomainStatsLoadWorkers {
-    loader: Arc<astersql_statistics_handle_syncload::statsSyncLoad>,
+    loader: Arc<astersql_statistics_handle_syncload::Loader>,
     exit: Arc<AtomicBool>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -387,7 +435,7 @@ impl Drop for DomainStatsLoadWorkers {
 
 /// 会话统计同步加载适配器，实现 StatsLoadWaiter。
 pub(crate) struct SessionStatsSyncLoadAdapter {
-    loader: Arc<astersql_statistics_handle_syncload::statsSyncLoad>,
+    loader: Arc<astersql_statistics_handle_syncload::Loader>,
     consume_tasks: bool,
     _workers: Option<Arc<DomainStatsLoadWorkers>>,
 }
@@ -399,15 +447,12 @@ impl SessionStatsSyncLoadAdapter {
             Mutex<astersql_statistics_handle::Handle<astersql_domain::domain::DomainStatsBackend>>,
         >,
     ) -> Self {
-        let handle: Arc<dyn astersql_statistics_handle_syncload::StatsHandle> =
-            Arc::new(DomainStatsSyncLoadHandle {
-                handle,
-                domain: None,
-            });
+        let handle = Arc::new(DomainStatsSyncLoadHandle {
+            handle,
+            domain: None,
+        });
         Self {
-            loader: Arc::new(astersql_statistics_handle_syncload::NewStatsSyncLoad(
-                handle, 128,
-            )),
+            loader: Arc::new(handle.loader(128)),
             consume_tasks: true,
             _workers: None,
         }
@@ -438,14 +483,11 @@ impl SessionStatsSyncLoadAdapter {
             0 => astersql_statistics_handle_syncload::GetSyncLoadConcurrencyByCPU(),
             value => value.max(0) as usize,
         };
-        let handle: Arc<dyn astersql_statistics_handle_syncload::StatsHandle> =
-            Arc::new(DomainStatsSyncLoadHandle {
-                handle: domain.stats_handle(),
-                domain: Some(Arc::downgrade(&domain)),
-            });
-        let loader = Arc::new(astersql_statistics_handle_syncload::NewStatsSyncLoad(
-            handle, queue_size,
-        ));
+        let handle = Arc::new(DomainStatsSyncLoadHandle {
+            handle: domain.stats_handle(),
+            domain: Some(Arc::downgrade(&domain)),
+        });
+        let loader = Arc::new(handle.loader(queue_size));
         let exit = Arc::new(AtomicBool::new(false));
         let mut worker_handles = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {

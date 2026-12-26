@@ -345,15 +345,21 @@ fn table(id: i64, version: u64) -> StatisticsTable {
 fn cache_with_lease(millis: u64) -> crate::StatsCacheImpl {
     let handle = Arc::new(TestHandle::new(Vec::new()));
     handle
-        .lease_ms
-        .store(millis, std::sync::atomic::Ordering::Release);
-    NewStatsCacheImpl(handle).unwrap()
+        .lease
+        .set_lease_for_test(std::time::Duration::from_millis(millis));
+    NewStatsCacheImpl(
+        handle.session.clone(),
+        handle.lease.clone(),
+        handle.clone(),
+        handle,
+    )
+    .unwrap()
 }
 
 use stats_util::{Row, SqlValue, StatsError};
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
 };
 
 struct Globals;
@@ -424,7 +430,7 @@ impl stats_util::RestrictedSqlExecutor for QueryExecutor {
 }
 struct TestHandle {
     panic_on_lookup: std::sync::atomic::AtomicBool,
-    lease_ms: AtomicU64,
+    lease: Arc<stats_util::LeaseHolder>,
     session: Arc<TestSession>,
     loaded: Mutex<Vec<i64>>,
     missing: Mutex<Vec<i64>>,
@@ -435,7 +441,7 @@ impl TestHandle {
     fn new(rows: Vec<Row>) -> Self {
         Self {
             panic_on_lookup: Default::default(),
-            lease_ms: AtomicU64::new(0),
+            lease: Arc::new(stats_util::LeaseHolder::new(std::time::Duration::ZERO)),
             session: Arc::new(TestSession {
                 state: Arc::new(Mutex::new(QueryState {
                     rows,
@@ -451,13 +457,7 @@ impl TestHandle {
         }
     }
 }
-impl crate::StatsCacheHandle for TestHandle {
-    fn lease(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.lease_ms.load(Ordering::Acquire))
-    }
-    fn session_pool(&self) -> Arc<dyn stats_util::SessionPool> {
-        self.session.clone()
-    }
+impl crate::TableLookup for TestHandle {
     fn table_info_by_id(
         &self,
         _: &dyn stats_types::InfoSchema,
@@ -474,6 +474,8 @@ impl crate::StatsCacheHandle for TestHandle {
             })
         }))
     }
+}
+impl crate::TableStatsReader for TestHandle {
     fn table_stats_from_storage(
         &self,
         info: &model::TableInfo,
@@ -512,7 +514,16 @@ fn meta(id: i64, version: u64, hist: Option<u64>) -> Row {
     }
 }
 fn refresh_cache(handle: Arc<TestHandle>, quota: bool) -> crate::StatsCacheImpl {
-    crate::StatsCacheImpl::new(Some(handle), Some((quota, 5_000_000))).unwrap()
+    crate::StatsCacheImpl::new(
+        Some(crate::RefreshDependencies {
+            pool: handle.session.clone(),
+            lease: handle.lease.clone(),
+            tables: handle.clone(),
+            reader: handle,
+        }),
+        Some((quota, 5_000_000)),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -665,9 +676,13 @@ fn lease_is_read_dynamically_and_tso_underflow_is_zero() {
     let handle = Arc::new(TestHandle::new(vec![]));
     let cache = refresh_cache(handle.clone(), true);
     cache.Put(1, Arc::new(table(1, 10_000 << 18)));
-    handle.lease_ms.store(1_000, Ordering::Release);
+    handle
+        .lease
+        .set_lease_for_test(std::time::Duration::from_millis(1_000));
     assert_eq!(cache.GetNextCheckVersionWithOffset(), 5_000 << 18);
-    handle.lease_ms.store(3_000, Ordering::Release);
+    handle
+        .lease
+        .set_lease_for_test(std::time::Duration::from_millis(3_000));
     assert_eq!(cache.GetNextCheckVersionWithOffset(), 0);
     assert!(crate::NewStatsCacheWithCapacity(true, -1).is_err());
 }
@@ -703,7 +718,13 @@ fn global_configuration_metrics_and_failpoints() {
     }
     config::update_global(|c| c.performance.enable_stats_cache_mem_quota = false);
     let handle = Arc::new(TestHandle::new(vec![]));
-    let cache = NewStatsCacheImpl(handle.clone()).unwrap();
+    let cache = NewStatsCacheImpl(
+        handle.session.clone(),
+        handle.lease.clone(),
+        handle.clone(),
+        handle.clone(),
+    )
+    .unwrap();
     let mut original = cache_testutil::NewMockStatisticsTable(1, 0, true, false, false);
     original.PhysicalID = 1;
     original.Version = 1;
@@ -753,7 +774,15 @@ fn global_configuration_metrics_and_failpoints() {
     }
     config::update_global(|c| c.performance.enable_stats_cache_mem_quota = true);
     vardef::StatsCacheMemQuota.Store(-1);
-    assert!(NewStatsCacheImpl(handle.clone()).is_err());
+    assert!(
+        NewStatsCacheImpl(
+            handle.session.clone(),
+            handle.lease.clone(),
+            handle.clone(),
+            handle.clone()
+        )
+        .is_err()
+    );
     assert!(NewStatsCacheImplForTest().is_err());
     cache.Clear(); // A failed new cache must preserve the current one.
     assert_eq!(cache.Len(), 2);
@@ -794,14 +823,9 @@ fn global_configuration_metrics_and_failpoints() {
 
 #[test]
 fn refresh_uses_real_schema_metadata_and_partitions() {
-    struct Handle(Arc<TestHandle>);
-    impl crate::StatsCacheHandle for Handle {
-        fn lease(&self) -> std::time::Duration {
-            std::time::Duration::ZERO
-        }
-        fn session_pool(&self) -> Arc<dyn stats_util::SessionPool> {
-            self.0.session.clone()
-        }
+    struct Reader;
+    impl crate::TableLookup for Reader {}
+    impl crate::TableStatsReader for Reader {
         fn table_stats_from_storage(
             &self,
             info: &model::TableInfo,
@@ -842,7 +866,13 @@ fn refresh_uses_real_schema_metadata_and_partitions() {
         meta(11, 2, None),
         meta(12, 3, None),
     ]));
-    let cache = NewStatsCacheImpl(Arc::new(Handle(h))).unwrap();
+    let cache = NewStatsCacheImpl(
+        h.session.clone(),
+        h.lease.clone(),
+        Arc::new(Reader),
+        Arc::new(Reader),
+    )
+    .unwrap();
     cache.Put(12, Arc::new(table(12, 0)));
     cache.Update(&Default::default(), &schema, &[]).unwrap();
     assert!(cache.Get(12).is_none());
@@ -852,11 +882,25 @@ fn refresh_uses_real_schema_metadata_and_partitions() {
 }
 
 #[test]
-fn constructor_accepts_existing_dynamic_stats_handle_contract() {
-    let _constructor: fn(
-        Arc<dyn stats_types::StatsHandle>,
-    ) -> Result<crate::StatsCacheImpl, crate::CacheError> =
-        NewStatsCacheImpl::<dyn stats_types::StatsHandle>;
+fn refresh_uses_independently_supplied_pool_tables_and_reader() {
+    let source = TestHandle::new(vec![meta(7, 9, None), meta(8, 10, None)]);
+    let tables = Arc::new(TestHandle::new(vec![]));
+    tables.missing.lock().unwrap().push(8);
+    let reader = Arc::new(TestHandle::new(vec![]));
+    let cache = NewStatsCacheImpl(
+        source.session.clone(),
+        source.lease.clone(),
+        tables.clone(),
+        reader.clone(),
+    )
+    .unwrap();
+    cache
+        .Update(&Default::default(), &infoschema::infoSchema::new(1), &[])
+        .unwrap();
+    assert_eq!(*reader.loaded.lock().unwrap(), vec![7]);
+    assert!(tables.loaded.lock().unwrap().is_empty());
+    assert_eq!(cache.Get(7).unwrap().Version, 9);
+    assert!(cache.Get(8).is_none());
 }
 
 #[test]

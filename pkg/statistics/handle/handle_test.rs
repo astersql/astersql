@@ -92,3 +92,29 @@ fn clear_preserves_embedded_service_state() {
     assert_eq!(handle.column_usage().len(), 1);
     assert_eq!(handle.analyze_jobs().len(), 1);
 }
+
+#[test]
+fn analyze_and_physical_getters_share_the_current_cache() {
+    let mut handle = Handle::new(RecordingBackend::default(), false, true).unwrap();
+    let info = crate::TableInfo {
+        id: 5,
+        database_id: 1,
+        ..Default::default()
+    };
+    assert!(handle.non_pseudo_physical_table_stats(5).is_none());
+    assert!(handle.cache().is_empty());
+    let mut profile = handle.physical_table_stats(5, &info);
+    assert!(handle.non_pseudo_physical_table_stats(5).unwrap().pseudo);
+    profile.realtime_count = 27;
+    let mut analyze = handle.analyze_handle();
+    let version = analyze.allocate_stats_version();
+    analyze
+        .publish_runtime_stats(version, vec![profile], vec![])
+        .unwrap();
+    let stats = handle.physical_table_stats(5, &info);
+    assert!(!stats.pseudo);
+    assert_eq!(stats.analyze_count, 27);
+    assert_eq!(stats.version, version);
+    handle.clear();
+    assert!(handle.non_pseudo_physical_table_stats(5).is_none());
+}

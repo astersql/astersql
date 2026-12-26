@@ -28,17 +28,14 @@ use std::time::Duration;
 
 struct NoopStore;
 
-impl UsageStore for NoopStore {
+impl crate::TableStatsReader for NoopStore {
     fn stats_meta_count(&self, _table_id: i64) -> Result<Option<i64>, Error> {
         Ok(None)
     }
-
+}
+impl UsageStore for NoopStore {
     fn update_delta(&self, _table_id: i64, _delta: TableDelta, _locked: bool) -> Result<(), Error> {
         Ok(())
-    }
-
-    fn lease(&self) -> Duration {
-        Duration::ZERO
     }
 
     fn update_stats_meta_version(&self, _table_ids: &[i64]) -> Result<u64, Error> {
@@ -68,7 +65,8 @@ impl SchemaState for NoopSchema {
     fn table_exists(&self, _id: i64) -> bool {
         false
     }
-
+}
+impl crate::LockedTablesGetter for NoopSchema {
     fn table_locked(&self, _id: i64) -> bool {
         false
     }
@@ -77,7 +75,13 @@ impl SchemaState for NoopSchema {
 /// 对齐 Go export_test.go 的 getter/setter 契约：默认为 1h，测试可覆盖为短时长。
 #[test]
 fn canonical_dump_stats_duration_accepts_test_override() {
-    let mut usage = StatsUsageImpl::new(Arc::new(NoopStore), Arc::new(NoopSchema));
+    let mut usage = StatsUsageImpl::new(
+        Arc::new(NoopStore),
+        Arc::new(NoopSchema),
+        astersql_statistics_handle_util::new_lease_getter(Duration::ZERO),
+        Arc::new(NoopSchema),
+        Arc::new(NoopStore),
+    );
     assert_eq!(DUMP_STATS_MAX_DURATION, Duration::from_secs(60 * 60));
     assert_eq!(usage.max_delta_age, DUMP_STATS_MAX_DURATION);
 

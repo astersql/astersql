@@ -665,6 +665,7 @@ impl astersql_executor::analyze::CanonicalAnalyzeRuntime for SessionAnalyzeRunti
             .stats_handle()
             .lock()
             .expect("domain stats handle lock poisoned")
+            .analyze_handle()
             .allocate_stats_version();
         let mut profile_inputs = Vec::new();
         for input in &self.inputs {
@@ -1007,6 +1008,7 @@ impl astersql_executor::analyze::CanonicalAnalyzeRuntime for SessionAnalyzeRunti
             .stats_handle()
             .lock()
             .expect("domain stats handle lock poisoned")
+            .analyze_handle()
             .record_analyze_jobs(self.jobs("running", None));
         astersql_testkit_testfailpoint::inject(
             "github.com/pingcap/tidb/pkg/statistics/handle/storage/saveAnalyzeResultToStorage",
@@ -1086,6 +1088,7 @@ impl astersql_executor::analyze::CanonicalAnalyzeRuntime for SessionAnalyzeRunti
             let handle = self.domain.stats_handle();
             let mut handle = handle.lock().expect("domain stats handle lock poisoned");
             handle
+                .analyze_handle()
                 .publish_runtime_stats(batch.version, batch.profiles, batch.jobs)
                 .map_err(|error| astersql_executor::analyze::AnalyzeError(error.to_string()))?;
             let existing_usage = handle
@@ -1184,6 +1187,7 @@ impl astersql_executor::analyze::CanonicalAnalyzeRuntime for SessionAnalyzeRunti
             .stats_handle()
             .lock()
             .expect("domain stats handle lock poisoned")
+            .analyze_handle()
             .record_analyze_jobs(self.jobs("failed", Some(error.to_string())));
     }
 }
@@ -3284,6 +3288,7 @@ impl ConcreteSession {
             .stats_handle()
             .lock()
             .expect("domain stats handle lock poisoned")
+            .analyze_handle()
             .record_analyze_jobs(jobs);
         Ok(true)
     }

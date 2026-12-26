@@ -91,10 +91,9 @@ pub trait IndexUsage: Send + Sync {
 
 /// 列/谓词用量加载，以及 delta/用量落盘到 KV。
 /// Delta：相对上次 dump 的行数与修改量增量。
-pub trait StatsUsage: IndexUsage {
+pub trait StatsUsage: PredicateColumnsGetter + IndexUsage {
     fn LoadColumnStatsUsage(&self, location: &Tz)
     -> Result<HashMap<TableItemID, ColStatsTimeInfo>>;
-    fn GetPredicateColumns(&self, table_id: i64) -> Result<Vec<i64>>;
     fn NewSessionStatsItem(&self) -> Box<dyn Any + Send>;
     fn ResetSessionStatsList(&self);
     fn DumpStatsDeltaToKV(&self, force_dump: bool, table_ids: &[i64]) -> Result<()>;
@@ -146,16 +145,7 @@ pub struct IndicatorsJSON {
 }
 
 /// ANALYZE 作业生命周期、自动分析与优先级队列管理。
-pub trait StatsAnalyze: Send + Sync {
-    fn InsertAnalyzeJob(&self, job: &AnalyzeJob, instance: &str, proc_id: u64) -> Result<()>;
-    fn StartAnalyzeJob(&self, job: &AnalyzeJob);
-    fn UpdateAnalyzeJobProgress(&self, job: &AnalyzeJob, row_count: i64);
-    fn FinishAnalyzeJob(
-        &self,
-        job: &AnalyzeJob,
-        fail_reason: Option<&dyn std::error::Error>,
-        analyze_type: JobType,
-    );
+pub trait StatsAnalyze: AnalyzeJobRecorder + Send + Sync {
     fn DeleteAnalyzeJobs(&self, update_time: SystemTime) -> Result<()>;
     fn CleanupCorruptedAnalyzeJobsOnCurrentInstance(
         &self,
@@ -185,23 +175,21 @@ pub struct UpdateOptions {
 }
 
 /// 内存统计缓存：查询、替换、容量与驱逐控制。
-pub trait StatsCache: Send + Sync + Any {
+pub trait StatsCache:
+    StatsCacheLoader
+    + StatsCacheGetter
+    + StatsCacheUpdater
+    + StatsCacheVersionGetter
+    + StatsCacheLister
+    + Send
+    + Sync
+    + Any
+{
     fn Close(&self);
     fn Clear(&self);
-    fn Update(
-        &self,
-        context: &ExecutionContext,
-        info_schema: &dyn InfoSchema,
-        table_and_partition_ids: &[i64],
-    ) -> Result<()>;
     fn MemConsumed(&self) -> i64;
-    fn Get(&self, table_id: i64) -> Option<Arc<Table>>;
     fn Put(&self, table_id: i64, table: Arc<Table>);
-    fn UpdateStatsCache(&self, update: CacheUpdate);
-    fn GetNextCheckVersionWithOffset(&self) -> u64;
     fn MaxTableStatsVersion(&self) -> u64;
-    fn Values(&self) -> Vec<Arc<Table>>;
-    fn Len(&self) -> usize;
     fn SetStatsCacheCapacity(&self, capacity_bytes: i64);
     fn Replace(&self, cache: &dyn StatsCache);
     fn UpdateStatsHealthyMetrics(&self);
@@ -218,7 +206,7 @@ pub struct StatsLockTable {
 }
 
 /// 表/分区级统计锁的加锁、解锁与查询。
-pub trait StatsLock: Send + Sync {
+pub trait StatsLock: LockedTablesGetter + Send + Sync {
     fn LockTables(&self, tables: &HashMap<i64, StatsLockTable>) -> Result<String>;
     fn LockPartitions(
         &self,
@@ -233,7 +221,6 @@ pub trait StatsLock: Send + Sync {
         table_name: &str,
         partition_names: &HashMap<i64, String>,
     ) -> Result<String>;
-    fn GetLockedTables(&self, table_ids: &[i64]) -> Result<HashSet<i64>>;
     fn GetTableLockedAndClearForTest(&self) -> Result<HashSet<i64>>;
 }
 
@@ -256,7 +243,9 @@ pub struct MetaUpdate {
 }
 
 /// 统计读写：从存储/JSON 加载，保存 ANALYZE/元数据，导出与持久化。
-pub trait StatsReadWriter: Send + Sync {
+pub trait StatsReadWriter:
+    StatsMetaReader + AnalyzeResultSaver + ColOrIdxStatsSaver + Send + Sync
+{
     fn TableStatsFromStorage(
         &self,
         table_info: &TableInfo,
@@ -269,27 +258,7 @@ pub trait StatsReadWriter: Send + Sync {
         table_info: &TableInfo,
         partition: &PartitionDefinition,
     ) -> Result<Arc<Table>>;
-    fn StatsMetaCountAndModifyCount(&self, table_id: i64) -> Result<(i64, i64)>;
     fn LoadNeededHistograms(&self, info_schema: &dyn InfoSchema) -> Result<()>;
-    #[allow(clippy::too_many_arguments)]
-    fn SaveColOrIdxStatsToStorage(
-        &self,
-        table_id: i64,
-        count: i64,
-        modify_count: i64,
-        is_index: i32,
-        histogram: &Histogram,
-        cms: Option<&CMSketch>,
-        top_n: Option<&TopN>,
-        fm_sketch: Option<&FMSketch>,
-        stats_version: i32,
-        update_analyze_time: bool,
-    ) -> Result<()>;
-    fn SaveAnalyzeResultToStorage(
-        &self,
-        results: &AnalyzeResults,
-        analyze_snapshot: bool,
-    ) -> Result<()>;
     fn SaveMetaToStorage(
         &self,
         refresh_last_histogram_version: bool,
@@ -387,7 +356,7 @@ pub struct GlobalStatsInfo {
 pub type AnalyzeOptions = HashMap<aster_sql_parser_ast::AnalyzeOptionType, u64>;
 
 /// 将分区统计合并为全局（按表 ID）统计。
-pub trait StatsGlobal: Send + Sync {
+pub trait GlobalStatsMerger: Send + Sync {
     fn MergePartitionStats2GlobalStatsByTableID(
         &self,
         session_context: &dyn SessionContext,
@@ -410,21 +379,86 @@ pub trait DDL: Send + Sync {
     fn DDLEventCh(&self) -> &Receiver<SchemaChangeEvent>;
 }
 
-/// 完整统计 Handle：组合上述各子系统能力，并提供物理表统计读取。
-pub trait StatsHandle:
-    Pool
-    + AutoAnalyzeProcIDGenerator
-    + LeaseGetter
-    + TableInfoGetter
-    + StatsGC
-    + StatsUsage
-    + StatsAnalyze
-    + StatsCache
-    + StatsLock
-    + StatsReadWriter
-    + StatsGlobal
-    + DDL
-{
+pub trait PhysicalTableStatsGetter: Send + Sync {
     fn GetPhysicalTableStats(&self, physical_table_id: i64, table_info: &TableInfo) -> Arc<Table>;
+}
+pub trait NonPseudoPhysicalTableStatsGetter: Send + Sync {
     fn GetNonPseudoPhysicalTableStats(&self, physical_table_id: i64) -> Option<Arc<Table>>;
 }
+
+pub trait StatsCacheLoader: Send + Sync {
+    fn Update(
+        &self,
+        context: &ExecutionContext,
+        info_schema: &dyn InfoSchema,
+        table_and_partition_ids: &[i64],
+    ) -> Result<()>;
+}
+
+pub trait StatsCacheGetter: Send + Sync {
+    fn Get(&self, table_id: i64) -> Option<Arc<Table>>;
+}
+
+pub trait StatsCacheUpdater: Send + Sync {
+    fn UpdateStatsCache(&self, update: CacheUpdate);
+}
+
+pub trait StatsCacheVersionGetter: Send + Sync {
+    fn GetNextCheckVersionWithOffset(&self) -> u64;
+}
+
+pub trait StatsCacheLister: Send + Sync {
+    fn Values(&self) -> Vec<Arc<Table>>;
+    fn Len(&self) -> usize;
+}
+
+pub trait PredicateColumnsGetter: Send + Sync {
+    fn GetPredicateColumns(&self, table_id: i64) -> Result<Vec<i64>>;
+}
+
+pub trait AnalyzeJobRecorder: Send + Sync {
+    fn InsertAnalyzeJob(&self, job: &AnalyzeJob, instance: &str, proc_id: u64) -> Result<()>;
+    fn StartAnalyzeJob(&self, job: &AnalyzeJob);
+    fn UpdateAnalyzeJobProgress(&self, job: &AnalyzeJob, row_count: i64);
+    fn FinishAnalyzeJob(
+        &self,
+        job: &AnalyzeJob,
+        fail_reason: Option<&dyn std::error::Error>,
+        analyze_type: JobType,
+    );
+}
+
+pub trait LockedTablesGetter: Send + Sync {
+    fn GetLockedTables(&self, table_ids: &[i64]) -> Result<HashSet<i64>>;
+}
+
+pub trait StatsMetaReader: Send + Sync {
+    fn StatsMetaCountAndModifyCount(&self, table_id: i64) -> Result<(i64, i64)>;
+}
+
+pub trait AnalyzeResultSaver: Send + Sync {
+    fn SaveAnalyzeResultToStorage(
+        &self,
+        results: &AnalyzeResults,
+        analyze_snapshot: bool,
+    ) -> Result<()>;
+}
+
+pub trait ColOrIdxStatsSaver: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn SaveColOrIdxStatsToStorage(
+        &self,
+        table_id: i64,
+        count: i64,
+        modify_count: i64,
+        is_index: i32,
+        histogram: &Histogram,
+        cms: Option<&CMSketch>,
+        top_n: Option<&TopN>,
+        fm_sketch: Option<&FMSketch>,
+        stats_version: i32,
+        update_analyze_time: bool,
+    ) -> Result<()>;
+}
+
+pub use GlobalStatsMerger as StatsGlobal;

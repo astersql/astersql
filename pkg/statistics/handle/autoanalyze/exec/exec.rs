@@ -77,16 +77,6 @@ pub trait SysProcTracker: Send + Sync {
     fn KillSysProcess(&self, id: u64);
 }
 
-/// 统计 Handle 上分配/释放自动分析进程 ID 的接口。
-pub trait StatsHandleOps: AutoAnalyzeProcIdGenerator + Send + Sync {
-    fn AutoAnalyzeProcID(&self) -> u64 {
-        self.auto_analyze_proc_id()
-    }
-    fn ReleaseAutoAnalyzeProcID(&self, id: u64) {
-        self.release_auto_analyze_proc_id(id);
-    }
-}
-
 /// 用 sqlescape 转义 `%n` 等占位符；失败时回退到原 SQL。
 fn escape_analyze_sql(sql: &str, params: &[&str]) -> String {
     let args: Vec<SqlArg> = params
@@ -125,7 +115,7 @@ pub fn execOptionForAnalyzeVersion(
 /// 执行自动分析任务；成功返回 true，失败记错误日志并返回 false。
 pub fn AutoAnalyze(
     sctx: &dyn AnalyzeExecutor,
-    handle: &dyn StatsHandleOps,
+    handle: &dyn AutoAnalyzeProcIdGenerator,
     tracker: &dyn SysProcTracker,
     stats_ver: i32,
     need_warn: bool,
@@ -154,7 +144,7 @@ pub fn AutoAnalyze(
 /// Go's `defer statsHandle.ReleaseAutoAnalyzeProcID` + tracker UnTrack.
 /// 析构时释放进程 ID 并 UnTrack，对应 Go 的 defer Release + UnTrack。
 struct ProcIdGuard<'a> {
-    handle: &'a dyn StatsHandleOps,
+    handle: &'a dyn AutoAnalyzeProcIdGenerator,
     tracker: &'a dyn SysProcTracker,
     id: u64,
 }
@@ -163,7 +153,7 @@ impl Drop for ProcIdGuard<'_> {
     fn drop(&mut self) {
         GLOBAL_AUTO_ANALYZE_PROCESS_LIST.untrack(self.id);
         self.tracker.UnTrack(self.id);
-        self.handle.ReleaseAutoAnalyzeProcID(self.id);
+        self.handle.release_auto_analyze_proc_id(self.id);
     }
 }
 
@@ -171,7 +161,7 @@ impl Drop for ProcIdGuard<'_> {
 /// 转义 SQL、登记进程、执行 ANALYZE；`ProcIdGuard` 保证退出时清理。
 pub fn RunAnalyzeStmt(
     sctx: &dyn AnalyzeExecutor,
-    handle: &dyn StatsHandleOps,
+    handle: &dyn AutoAnalyzeProcIdGenerator,
     tracker: &dyn SysProcTracker,
     stats_ver: i32,
     need_warn: bool,
@@ -179,7 +169,7 @@ pub fn RunAnalyzeStmt(
     params: &[&str],
 ) -> Result<(), AnalyzeError> {
     let escaped = execOptionForAnalyzeVersion(stats_ver, need_warn, sql, params);
-    let auto_analyze_proc_id = handle.AutoAnalyzeProcID();
+    let auto_analyze_proc_id = handle.auto_analyze_proc_id();
     // Go records the ID in GlobalAutoAnalyzeProcessList before the Track callback.
     // Install the guard before the fallible callback: Go's deferred process-ID
     // release also covers an error returned while installing execution options.
@@ -379,7 +369,7 @@ pub fn KillAutoAnalyzeOutsideWindow(
 
 /// Test helper: a process-id generator that allocates sequential ids.
 /// 测试用进程 ID 生成器：顺序分配 ID。
-pub fn new_test_handle_ops() -> Arc<dyn StatsHandleOps> {
+pub fn new_test_handle_ops() -> Arc<dyn AutoAnalyzeProcIdGenerator> {
     use std::sync::atomic::{AtomicU64, Ordering};
     struct Gen {
         next: AtomicU64,
@@ -390,7 +380,7 @@ pub fn new_test_handle_ops() -> Arc<dyn StatsHandleOps> {
         }
         fn release_auto_analyze_proc_id(&self, _id: u64) {}
     }
-    impl StatsHandleOps for Gen {}
+
     Arc::new(Gen {
         next: AtomicU64::new(1),
     })

@@ -21,33 +21,37 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// 统计缓存租约的获取与设置。
+/// 组件只读取租约，修改由持有者负责。
 pub trait LeaseGetter: Send + Sync {
     fn lease(&self) -> Duration;
-    fn set_lease(&self, lease: Duration);
 }
 
 /// 基于 `AtomicU64`（纳秒）的租约实现，读写无锁。
-pub struct AtomicLeaseGetter {
+#[derive(Default)]
+pub struct LeaseHolder {
     nanos: AtomicU64,
 }
 
-impl AtomicLeaseGetter {
+impl LeaseHolder {
     /// 以给定初始租约构造。
     pub fn new(lease: Duration) -> Self {
         Self {
             nanos: AtomicU64::new(duration_nanos(lease)),
         }
     }
-}
 
-impl LeaseGetter for AtomicLeaseGetter {
-    fn lease(&self) -> Duration {
+    pub fn lease(&self) -> Duration {
         Duration::from_nanos(self.nanos.load(Ordering::Acquire))
     }
 
-    fn set_lease(&self, lease: Duration) {
+    pub fn set_lease_for_test(&self, lease: Duration) {
         self.nanos.store(duration_nanos(lease), Ordering::Release);
+    }
+}
+
+impl LeaseGetter for LeaseHolder {
+    fn lease(&self) -> Duration {
+        LeaseHolder::lease(self)
     }
 }
 
@@ -58,5 +62,5 @@ fn duration_nanos(duration: Duration) -> u64 {
 
 /// 构造 trait 对象形式的租约 getter。
 pub fn new_lease_getter(lease: Duration) -> Arc<dyn LeaseGetter> {
-    Arc::new(AtomicLeaseGetter::new(lease))
+    Arc::new(LeaseHolder::new(lease))
 }

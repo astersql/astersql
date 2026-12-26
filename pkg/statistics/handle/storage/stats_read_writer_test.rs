@@ -243,28 +243,16 @@ impl crate::SqlStore for SlowUpdateFailureStore {
     }
 }
 
-struct SlowUpdateFailureHandler {
-    store: std::sync::Arc<SlowUpdateFailureStore>,
-}
-
-impl crate::StatsHandler for SlowUpdateFailureHandler {
-    fn store(&self) -> std::sync::Arc<dyn crate::SqlStore> {
-        self.store.clone()
-    }
-
-    fn lease(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(2)
-    }
-}
-
-/// The slow-save error includes the original storage cause.
 #[test]
 fn slow_analyze_version_refresh_uses_canonical_error() {
     let store = std::sync::Arc::new(SlowUpdateFailureStore {
         start_ts_calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let writer =
-        crate::new_stats_read_writer(std::sync::Arc::new(SlowUpdateFailureHandler { store }));
+    let writer = crate::new_stats_read_writer(
+        store,
+        astersql_statistics_handle_util::new_lease_getter(std::time::Duration::from_nanos(2)),
+        Default::default(),
+    );
 
     let error = writer
         .save_analyze_result(
@@ -287,17 +275,12 @@ fn slow_analyze_version_refresh_uses_canonical_error() {
 
 #[test]
 fn update_stats_meta_version_for_gc_writes_only_current_meta() {
-    struct Handler(std::sync::Arc<RecordingStore>);
-    impl crate::StatsHandler for Handler {
-        fn store(&self) -> std::sync::Arc<dyn crate::SqlStore> {
-            self.0.clone()
-        }
-        fn lease(&self) -> std::time::Duration {
-            std::time::Duration::ZERO
-        }
-    }
     let store = std::sync::Arc::new(RecordingStore::new());
-    let writer = crate::new_stats_read_writer(std::sync::Arc::new(Handler(store.clone())));
+    let writer = crate::new_stats_read_writer(
+        store.clone(),
+        astersql_statistics_handle_util::new_lease_getter(std::time::Duration::ZERO),
+        Default::default(),
+    );
     writer.update_stats_meta_version_for_gc(7).unwrap();
     assert_eq!(
         store.statements.lock().unwrap().as_slice(),
@@ -305,4 +288,31 @@ fn update_stats_meta_version_for_gc_writes_only_current_meta() {
             "update mysql.stats_meta set version = 321, last_stats_histograms_version = 321 where table_id in (7)"
         ]
     );
+}
+
+#[test]
+fn read_writer_uses_the_callers_live_cache_baseline() {
+    use std::sync::Arc;
+    let cache = Arc::new(crate::TableStatsCache::default());
+    let writer = crate::new_stats_read_writer(
+        Arc::new(RecordingStore::new()),
+        astersql_statistics_handle_util::new_lease_getter(std::time::Duration::ZERO),
+        cache.clone(),
+    );
+    for count in [7, 19] {
+        cache.lock().unwrap().insert(
+            4,
+            crate::TableStats {
+                physical_id: 4,
+                count,
+                ..Default::default()
+            },
+        );
+        assert_eq!(writer.table_stats_from_storage(4, 0).unwrap().count, count);
+    }
+    assert_eq!(
+        writer.table_stats_from_storage(5, 0).unwrap().physical_id,
+        5
+    );
+    assert!(!cache.lock().unwrap().contains_key(&5));
 }

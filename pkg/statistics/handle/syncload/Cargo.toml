@@ -10,3 +10,6 @@ path = "lib.rs"
 [package.metadata.porting]
 go-package = "pkg/statistics/handle/syncload"
 legacy-tasks = ["task-953", "task-1634"]
+
+[dependencies]
+"astersql-statistics-handle-util" = { package = "astersql-statistics-handle-util", path = "../util" }

@@ -37,17 +37,18 @@ struct MockStore {
     meta: Mutex<HashMap<i64, Option<i64>>>,
     delta_updates: Mutex<Vec<(i64, TableDelta, bool)>>,
     paused_delta_write: Mutex<Option<PausedDeltaWrite>>,
-    lease: Mutex<Duration>,
+    lease: Arc<astersql_statistics_handle_util::LeaseHolder>,
     version_updates: Mutex<Vec<Vec<i64>>>,
     column_saves: Mutex<Vec<Vec<crate::ColStatsUsageEntry>>>,
     save_error: Mutex<Option<Error>>,
 }
 
-impl UsageStore for MockStore {
+impl crate::TableStatsReader for MockStore {
     fn stats_meta_count(&self, table_id: i64) -> Result<Option<i64>, Error> {
         Ok(self.meta.lock().unwrap().get(&table_id).copied().flatten())
     }
-
+}
+impl UsageStore for MockStore {
     fn update_delta(&self, table_id: i64, delta: TableDelta, locked: bool) -> Result<(), Error> {
         let paused = self
             .paused_delta_write
@@ -69,10 +70,6 @@ impl UsageStore for MockStore {
             .unwrap()
             .push((table_id, delta, locked));
         Ok(())
-    }
-
-    fn lease(&self) -> Duration {
-        *self.lease.lock().unwrap()
     }
 
     fn update_stats_meta_version(&self, table_ids: &[i64]) -> Result<u64, Error> {
@@ -119,7 +116,8 @@ impl SchemaState for MockSchema {
             .copied()
             .unwrap_or(false)
     }
-
+}
+impl crate::LockedTablesGetter for MockSchema {
     fn table_locked(&self, id: i64) -> bool {
         self.locked
             .lock()
@@ -136,7 +134,13 @@ fn stats_usage_fixture() -> (Arc<MockStore>, Arc<MockSchema>, StatsUsageImpl) {
     (
         store.clone(),
         schema.clone(),
-        StatsUsageImpl::new(store, schema),
+        StatsUsageImpl::new(
+            store.clone(),
+            schema.clone(),
+            store.lease.clone(),
+            schema,
+            store,
+        ),
     )
 }
 
@@ -223,7 +227,7 @@ fn TestDumpStatsDeltaMergeKeepsEarliestInitTime() {
         .extend([(table, true), (lock_table, true)]);
     usage.dump_ratio = 0.5;
     usage.max_delta_age = Duration::from_secs(1);
-    *store.lease.lock().unwrap() = Duration::from_nanos(1);
+    store.lease.set_lease_for_test(Duration::from_nanos(1));
 
     let first_init = SystemTime::UNIX_EPOCH;
     let second_init = first_init + usage.max_delta_age + Duration::from_millis(100);
@@ -327,4 +331,25 @@ fn canonical_column_dump_skips_empty_writes_and_requeues_failed_batches() {
         usage.sessions.stats_usage().take()[&item],
         SystemTime::UNIX_EPOCH
     );
+}
+
+#[test]
+fn delta_uses_supplied_table_stats_and_locker() {
+    let store = Arc::new(MockStore::default());
+    let tables = Arc::new(MockStore::default());
+    tables.meta.lock().unwrap().insert(7, Some(20_000));
+    let schema = Arc::new(MockSchema::default());
+    schema.existing.lock().unwrap().insert(7, true);
+    let locker = Arc::new(MockSchema::default());
+    locker.locked.lock().unwrap().insert(7, true);
+    let usage = StatsUsageImpl::new(store.clone(), schema, store.lease.clone(), locker, tables);
+    let session = usage.new_session_stats_item();
+    session.update(7, 1, 1);
+    usage.dump_stats_delta_to_kv(false, &[]).unwrap();
+    assert!(store.delta_updates.lock().unwrap().is_empty());
+    usage.dump_stats_delta_to_kv(true, &[]).unwrap();
+    let updates = store.delta_updates.lock().unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].0, 7);
+    assert!(updates[0].2);
 }

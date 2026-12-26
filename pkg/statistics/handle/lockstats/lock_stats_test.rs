@@ -315,7 +315,7 @@ fn public_lock_methods_wrap_all_mutations_in_a_transaction() {
         ..Default::default()
     });
     let pool: SessionRef = session.clone();
-    let lock = crate::NewStatsLock(pool);
+    let lock = crate::NewLocker(pool);
     let tables = HashMap::from([(1, table("test.t1", &[]))]);
 
     assert_eq!(
