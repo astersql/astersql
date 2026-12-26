@@ -825,3 +825,45 @@ fn test_build_commit_40a24ee() {
         );
     }
 }
+
+#[test]
+fn test_filter_skip_column_types_commit_452929b() {
+    use crate::planbuilder::{addAnalyzeVirtualDependencies, filterAnalyzeColumnTypes};
+    use model_dependency::{ColumnInfo, mysql};
+    use std::collections::BTreeSet;
+
+    let column = |id, name: &str, tp, stored, dependency: &str| {
+        let mut col = ColumnInfo::New(id, parser_ast_dependency::NewCIStr(name));
+        col.SetType(tp);
+        if !dependency.is_empty() {
+            col.GeneratedExprString = dependency.to_owned();
+            col.GeneratedStored = stored;
+            col.Dependences.insert(dependency.to_owned(), ());
+        }
+        col
+    };
+    let columns = [
+        column(1, "v", mysql::TypeTiDBVectorFloat32, false, ""),
+        column(2, "unused", mysql::TypeTiDBVectorFloat32, false, ""),
+        column(3, "expr", mysql::TypeLong, false, "v"),
+        column(4, "indexed", mysql::TypeLong, false, "expr"),
+        column(5, "j", mysql::TypeJSON, false, ""),
+        column(6, "first", mysql::TypeLong, false, "j"),
+        column(7, "second", mysql::TypeLong, true, "first"),
+        column(8, "materialized", mysql::TypeLong, true, "j"),
+        column(9, "last", mysql::TypeLong, false, "materialized"),
+    ];
+    let mut required = BTreeSet::from([4, 8]);
+    addAnalyzeVirtualDependencies(&columns, &mut required);
+    assert_eq!(required, BTreeSet::from([1, 3, 4, 8]));
+    let selected = columns.iter().map(|col| col.ID).collect();
+    let filter = |skip| filterAnalyzeColumnTypes(&columns, &selected, &required, &skip);
+    assert_eq!(
+        filter(BTreeSet::from(["json".to_owned()])),
+        ["v", "expr", "indexed", "materialized", "last"]
+    );
+    assert_eq!(
+        filter(BTreeSet::new()),
+        ["v", "expr", "indexed", "j", "first", "second", "materialized", "last"]
+    );
+}

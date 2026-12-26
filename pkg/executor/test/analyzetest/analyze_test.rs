@@ -1513,16 +1513,30 @@ fn analyze_generated_columns_and_indexes() {
     let mut tk = TestKit::new(store);
     tk.MustExec("use test", Vec::new());
     tk.MustExec(
-        "create table test_gen_cols(id int primary key,data json,\
-         virtual_col varchar(50) as (json_unquote(json_extract(data,'$.name'))) virtual,\
-         stored_col varchar(50) as (json_unquote(json_extract(data,'$.status'))) stored,\
-         json_unused json,index idx_virtual(virtual_col),index idx_stored(stored_col))",
+        r#"CREATE TABLE test_gen_cols (
+            id INT PRIMARY KEY,
+            data JSON,
+            virtual_col VARCHAR(50) AS (JSON_UNQUOTE(JSON_EXTRACT(data, '$.name'))) VIRTUAL,
+            stored_col VARCHAR(50) AS (JSON_UNQUOTE(JSON_EXTRACT(data, '$.status'))) STORED,
+            json_but_not_used_by_generated_column JSON,
+            skipped_data JSON,
+            virtual_on_skipped INT AS (JSON_EXTRACT(skipped_data, '$.x')) VIRTUAL,
+            stored_on_skipped INT AS (JSON_EXTRACT(skipped_data, '$.x')) STORED,
+            virtual_on_virtual INT AS (virtual_on_skipped + 1) VIRTUAL,
+            virtual_on_stored INT AS (stored_on_skipped + 1) VIRTUAL,
+            stored_on_generated INT AS (virtual_on_virtual + virtual_on_stored) STORED,
+            vector_col VECTOR(3),
+            INDEX idx_virtual (virtual_col),
+            INDEX idx_stored (stored_col),
+            INDEX idx_vector_is_null ((vector_col IS NULL))
+        )"#,
         Vec::new(),
     );
     tk.MustExec(
-        "insert into test_gen_cols(id,data,json_unused) values\
-         (1,'{\"name\":\"user1\",\"status\":\"active\"}','{}'),\
-         (2,'{\"name\":\"user2\",\"status\":\"inactive\"}','{}')",
+        r#"INSERT INTO test_gen_cols (id, data, json_but_not_used_by_generated_column, skipped_data, vector_col) VALUES
+            (1, '{"name": "user1", "status": "active"}', '{"category": "admin", "level": 1}', '{"x": 1}', '[1,2,3]'),
+            (2, '{"name": "user2", "status": "inactive"}', '{"category": "user", "level": 2}', '{"x": 2}', NULL),
+            (3, '{"name": "user3", "status": "active"}', '{"category": "user", "level": 1}', '{"x": 3}', '[4,5,6]')"#,
         Vec::new(),
     );
     tk.MustExec("analyze table test_gen_cols", Vec::new());
@@ -1532,7 +1546,30 @@ fn analyze_generated_columns_and_indexes() {
         .unwrap();
     let stats = domain.stats_context().physical_stats(table.ID).unwrap();
     assert!(stats.version > 0);
-    assert!(stats.indexes.len() >= 2);
+    assert!(stats.stats_version > 0);
+    let analyzed = |name: &str| {
+        let column = table.FindPublicColumnByName(name).expect(name);
+        stats.columns[&column.ID].stats_version > 0
+    };
+    for name in ["data", "stored_col", "vector_col"] {
+        assert!(analyzed(name), "{name}");
+    }
+    for name in [
+        "virtual_col",
+        "json_but_not_used_by_generated_column",
+        "skipped_data",
+        "virtual_on_skipped",
+        "stored_on_skipped",
+        "virtual_on_virtual",
+        "virtual_on_stored",
+        "stored_on_generated",
+    ] {
+        assert!(!analyzed(name), "{name}");
+    }
+    for name in ["idx_virtual", "idx_stored", "idx_vector_is_null"] {
+        let index = table.FindIndexByName(name).expect(name);
+        assert!(stats.indexes[&index.ID].analyzed, "{name}");
+    }
 }
 
 /// Go `TestSkipStatsForGeneratedColumnsOnSkippedColumns`：跳过 JSON 后依赖

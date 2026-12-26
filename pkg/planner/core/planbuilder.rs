@@ -21,7 +21,7 @@
 
 use crate::find_best_task::{AccessPath, IndexInfo};
 use crate::task::{Expression, FieldType, PlanKind, PlanNode, TypeCode};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use url::Url;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2389,6 +2389,68 @@ pub fn filterSkipColumnTypes(
         required.contains(&c.id) || !matches!(c.field_type.code, TypeCode::Vector | TypeCode::Bytes)
     })
 }
+
+/// Expand indexed virtual expressions in reverse definition order. Stored
+/// generated columns are decoded directly and do not require their inputs.
+pub fn addAnalyzeVirtualDependencies(
+    columns: &[model_dependency::ColumnInfo],
+    required: &mut BTreeSet<i64>,
+) {
+    let ids: HashMap<_, _> = columns
+        .iter()
+        .map(|col| (col.Name.L.as_str(), col.ID))
+        .collect();
+    for col in columns.iter().rev() {
+        if required.contains(&col.ID) && col.IsVirtualGenerated() {
+            required.extend(
+                col.Dependences
+                    .keys()
+                    .filter_map(|name| ids.get(name.as_str()).copied()),
+            );
+        }
+    }
+}
+
+/// Session ANALYZE uses full schema metadata, including generated dependencies
+/// and the configured skip types, which the typed plan's ColumnInfo lacks.
+pub fn filterAnalyzeColumnTypes(
+    columns: &[model_dependency::ColumnInfo],
+    selected: &BTreeSet<i64>,
+    required: &BTreeSet<i64>,
+    skip_types: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut skipped = HashSet::new();
+    let mut candidates = Vec::new();
+    for col in columns.iter().filter(|col| selected.contains(&col.ID)) {
+        let tp = col.GetType();
+        let skip = tp == model_dependency::mysql::TypeTiDBVectorFloat32
+            || skip_types.contains(&model_dependency::types::TypeToStr(tp, col.GetCharset()));
+        if skip && !required.contains(&col.ID) {
+            skipped.insert(col.Name.L.as_str());
+        } else {
+            candidates.push(col);
+        }
+    }
+
+    // Generated dependencies precede their consumers. Propagate each skip
+    // immediately, including through stored columns that are not required.
+    let mut analyzed = Vec::with_capacity(candidates.len());
+    for col in candidates {
+        if col.IsGenerated()
+            && !(col.GeneratedStored && required.contains(&col.ID))
+            && col
+                .Dependences
+                .keys()
+                .any(|name| skipped.contains(name.as_str()))
+        {
+            skipped.insert(col.Name.L.as_str());
+        } else {
+            analyzed.push(col.Name.O.clone());
+        }
+    }
+    analyzed
+}
+
 /// 合并AnalyzeOptions（对应同名 Go 逻辑）。
 pub fn mergeAnalyzeOptions(
     mut statement: HashMap<AnalyzeOptionType, u64>,

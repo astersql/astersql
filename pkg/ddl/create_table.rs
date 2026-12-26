@@ -1231,6 +1231,7 @@ fn collect_expression_columns(expression: &ast::ExprNode, columns: &mut HashSet<
         }
         ast::ExprKind::Unary { V, .. }
         | ast::ExprKind::Parentheses(V)
+        | ast::ExprKind::IsNull { Expr: V, .. }
         | ast::ExprKind::Cast { Expr: V, .. } => {
             collect_expression_columns(V, columns);
         }
@@ -1360,6 +1361,7 @@ fn field_type_for_expression_index(
 ) -> model::types::FieldType {
     match &expression.Kind {
         ast::ExprKind::Cast { Tp, .. } => Tp.clone(),
+        ast::ExprKind::IsNull { .. } => model::types::NewFieldType(model::mysql::TypeLonglong),
         ast::ExprKind::Parentheses(inner) => {
             field_type_for_expression_index(inner, columns, offsets)
         }

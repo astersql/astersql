@@ -4960,7 +4960,7 @@ impl ConcreteSession {
         info: &astersql_meta_model::TableInfo,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
         // Go `getMustAnalyzedColumns`: indexed columns plus the integer handle.
-        let must_analyze = info
+        let mut must_analyze = info
             .Indices
             .iter()
             .filter(|index| {
@@ -4968,6 +4968,7 @@ impl ConcreteSession {
                     || (index.State == astersql_meta_model::SchemaState::WriteReorganization
                         && self.session_vars.EnableDDLAnalyzeExecOpt))
                     && !index.MVIndex
+                    && !index.IsColumnarIndex()
             })
             .flat_map(|index| index.Columns.iter())
             .filter_map(|column| {
@@ -4982,6 +4983,10 @@ impl ConcreteSession {
                     .flatten(),
             )
             .collect::<BTreeSet<_>>();
+        astersql_planner_core::planbuilder::addAnalyzeVirtualDependencies(
+            &info.Columns,
+            &mut must_analyze,
+        );
         let choice = match statement.ColumnChoice {
             ast::ColumnChoice::Default => astersql_sessionctx_vardef::AnalyzeColumnOptions.Load(),
             ast::ColumnChoice::All => "ALL".to_owned(),
@@ -5037,26 +5042,12 @@ impl ConcreteSession {
         } else {
             Vec::new()
         };
-        let skip_types = self.domain.stats_session_vars().analyze_skip_column_types;
-        let analyzed = info
-            .Columns
-            .iter()
-            .filter(|column| selected.contains(&column.ID))
-            .filter(|column| {
-                // Go hardcodes the vector type as never collectable.
-                if column.FieldType.GetType()
-                    == astersql_parser_mysql::r#type::TypeTiDBVectorFloat32
-                {
-                    return false;
-                }
-                let type_name = astersql_parser_types::TypeToStr(
-                    column.FieldType.GetType(),
-                    &column.FieldType.GetCharset(),
-                );
-                !skip_types.contains(&type_name) || must_analyze.contains(&column.ID)
-            })
-            .map(|column| column.Name.O.clone())
-            .collect();
+        let analyzed = astersql_planner_core::planbuilder::filterAnalyzeColumnTypes(
+            &info.Columns,
+            &selected,
+            &must_analyze,
+            &self.domain.stats_session_vars().analyze_skip_column_types,
+        );
         (analyzed, missing, invalid)
     }
 
