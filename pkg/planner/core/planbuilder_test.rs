@@ -901,3 +901,124 @@ fn test_filter_skip_column_types_commit_452929b() {
         ["v", "expr", "indexed", "j", "first", "second", "materialized", "last"]
     );
 }
+
+#[test]
+fn test_fetch_record_from_cluster_stmt_summary_commit_095cb8b() {
+    use crate::planbuilder::{
+        constructSQLBindOPFromPlanDigest, fetchRecordFromClusterStmtSummary,
+        getHintedStmtThroughPlanDigest, statement_summary_sql,
+    };
+    use planctx_dependency::sqlexec::{
+        GoError, RecordSet, SQLExecutor, SimpleRecordSet, ast, chunk, context, resolve, types,
+    };
+    use std::any::Any;
+    use std::rc::Rc;
+
+    const DIGEST: &str = "sample'with%?quote";
+    const FIELDS: &str = "stmt_type, schema_name, digest_text, sample_user, prepared, query_sample_text, charset, collation, plan_hint, plan_digest";
+    let expected = format!(
+        "select {FIELDS} from information_schema.tidb_statements_stats where plan_digest = %? union distinct \
+         select {FIELDS} from information_schema.statements_summary_history where plan_digest = %? \
+         order by length(plan_digest) desc"
+    );
+    assert_eq!(
+        statement_summary_sql(false),
+        expected.replace("information_schema.", "information_schema.cluster_")
+    );
+
+    struct Executor {
+        expected: String,
+        result: Result<Option<Box<dyn RecordSet>>, GoError>,
+    }
+
+    impl SQLExecutor for Executor {
+        fn Execute(
+            &mut self,
+            _: &context::Context,
+            _: &str,
+        ) -> Result<Vec<Box<dyn RecordSet>>, GoError> {
+            unreachable!()
+        }
+
+        fn ExecuteInternal(
+            &mut self,
+            ctx: &context::Context,
+            sql: &str,
+            args: Vec<Box<dyn Any>>,
+        ) -> Result<Option<Box<dyn RecordSet>>, GoError> {
+            assert_eq!(
+                kv_dependency::GetInternalSourceType(ctx),
+                kv_dependency::InternalTxnBindInfo
+            );
+            assert_eq!(sql, self.expected);
+            assert_eq!(args.len(), 2);
+            for arg in args {
+                assert_eq!(arg.downcast_ref::<String>().unwrap(), DIGEST);
+            }
+            std::mem::replace(&mut self.result, Ok(None))
+        }
+
+        fn ExecuteStmt(
+            &mut self,
+            _: &context::Context,
+            _: ast::NodeRef,
+        ) -> Result<Option<Box<dyn RecordSet>>, GoError> {
+            unreachable!()
+        }
+    }
+
+    let fields = (0..10)
+        .map(|idx| {
+            let mut column = resolve::model::ColumnInfo::default();
+            column.FieldType = *types::NewFieldType(if idx == 4 {
+                chunk::mysql::TypeLonglong
+            } else {
+                chunk::mysql::TypeVarString
+            });
+            resolve::ResultField {
+                column: Some(Rc::new(column)),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let row = |kind: &str, user: &str| -> Vec<Box<dyn Any>> {
+        vec![
+            Box::new(kind.to_owned()),
+            Box::new("db".to_owned()),
+            Box::new("select ?".to_owned()),
+            Box::new(user.to_owned()),
+            Box::new(1_i64),
+            Box::new("select ?[arguments: 1]".to_owned()),
+            Box::new("utf8mb4".to_owned()),
+            Box::new("utf8mb4_bin".to_owned()),
+            Box::new(format!("/*+ {user} */")),
+            Box::new(DIGEST.to_owned()),
+        ]
+    };
+    let rows = vec![
+        row("Select", ""),
+        row("Show", "ignored"),
+        row("Select", "chosen"),
+    ];
+    let mut exec = Executor {
+        expected,
+        result: Ok(Some(Box::new(SimpleRecordSet::new(fields, rows, 1)))),
+    };
+    assert_eq!(
+        constructSQLBindOPFromPlanDigest(&mut exec as &mut dyn SQLExecutor, DIGEST).unwrap(),
+        ("select ?".into(), "/*+ chosen */ select ?".into())
+    );
+    assert_eq!(
+        fetchRecordFromClusterStmtSummary(&mut exec, DIGEST)
+            .unwrap_err()
+            .0,
+        format!("can't find any records for '{DIGEST}' in statement summary")
+    );
+    exec.result = Err("lookup failed".into());
+    assert_eq!(
+        getHintedStmtThroughPlanDigest(&mut exec, DIGEST)
+            .unwrap_err()
+            .0,
+        "lookup failed"
+    );
+}

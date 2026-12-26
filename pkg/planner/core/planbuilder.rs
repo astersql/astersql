@@ -1916,7 +1916,7 @@ pub fn checkIsAllSpecialGlobalIndex(table: &TableInfo, names: &[String]) -> Resu
 }
 /// 获取HintedStmtThroughPlanDigest（对应同名 Go 逻辑）。
 pub fn getHintedStmtThroughPlanDigest(
-    records: &HashMap<String, (String, String, String, String, String)>,
+    records: impl StatementSummarySource,
     digest: &str,
 ) -> Result<String> {
     let (_, sql, hint, _, _) = fetchRecordFromClusterStmtSummary(records, digest)?;
@@ -2026,15 +2026,85 @@ pub fn checkHintedSQL(sql: &str, charset: &str, collation: &str, _db: &str) -> R
     }
     Ok(())
 }
+/// Schema, sample SQL, plan hint, charset and collation.
+pub type StatementSummaryRecord = (String, String, String, String, String);
+
+/// Accept both materialized records and the session's GetSQLExecutor() result.
+pub trait StatementSummarySource {
+    fn lookup(self, digest: &str) -> Result<StatementSummaryRecord>;
+}
+
+impl StatementSummarySource for &HashMap<String, StatementSummaryRecord> {
+    fn lookup(self, digest: &str) -> Result<StatementSummaryRecord> {
+        self.get(digest)
+            .cloned()
+            .ok_or_else(|| BuilderError("plan digest not found in statement summary".into()))
+    }
+}
+
+pub(crate) fn statement_summary_sql(in_test: bool) -> String {
+    let prefix = if in_test { "" } else { "cluster_" };
+    let fields = "stmt_type, schema_name, digest_text, sample_user, prepared, query_sample_text, charset, collation, plan_hint, plan_digest";
+    format!(
+        "select {fields} from information_schema.{prefix}tidb_statements_stats where plan_digest = %? union distinct \
+         select {fields} from information_schema.{prefix}statements_summary_history where plan_digest = %? \
+         order by length(plan_digest) desc"
+    )
+}
+
+impl<T: planctx_dependency::sqlexec::SQLExecutor + ?Sized> StatementSummarySource for &mut T {
+    fn lookup(self, digest: &str) -> Result<StatementSummaryRecord> {
+        let ctx = kv_dependency::WithInternalSourceType(
+            kv_dependency::Context::default(),
+            kv_dependency::InternalTxnBindInfo,
+        );
+        let mut rs = self
+            .ExecuteInternal(
+                &ctx,
+                &statement_summary_sql(cfg!(test)),
+                vec![Box::new(digest.to_owned()), Box::new(digest.to_owned())],
+            )
+            .map_err(|err| BuilderError(err.to_string()))?
+            .ok_or_else(|| {
+                BuilderError(format!(
+                    "can't find any records for '{digest}' in statement summary"
+                ))
+            })?;
+        let rows = planctx_dependency::sqlexec::DrainRecordSetAndClose(&ctx, rs.as_mut(), 8)
+            .map_err(|err| BuilderError(err.source.to_string()))?;
+        for row in rows {
+            if row.GetString(3).is_empty()
+                || !matches!(
+                    row.GetString(0).as_str(),
+                    "Select" | "Delete" | "Update" | "Insert" | "Replace"
+                )
+            {
+                continue;
+            }
+            let mut query = row.GetString(5);
+            if row.GetInt64(4) == 1 {
+                if let Some(idx) = query.rfind("[arguments:") {
+                    query.truncate(idx);
+                }
+            }
+            return Ok((
+                row.GetString(1),
+                query,
+                row.GetString(8),
+                row.GetString(6),
+                row.GetString(7),
+            ));
+        }
+        Ok(Default::default())
+    }
+}
+
 /// 拉取RecordFromClusterStmtSummary（对应同名 Go 逻辑）。
 pub fn fetchRecordFromClusterStmtSummary(
-    records: &HashMap<String, (String, String, String, String, String)>,
+    records: impl StatementSummarySource,
     digest: &str,
-) -> Result<(String, String, String, String, String)> {
-    records
-        .get(digest)
-        .cloned()
-        .ok_or_else(|| BuilderError("plan digest not found in statement summary".into()))
+) -> Result<StatementSummaryRecord> {
+    records.lookup(digest)
 }
 /// 收集StrOrUserVarList（对应同名 Go 逻辑）。
 pub fn collectStrOrUserVarList(
@@ -2054,7 +2124,7 @@ pub fn collectStrOrUserVarList(
 }
 /// 构造SQLBindOPFromPlanDigest（对应同名 Go 逻辑）。
 pub fn constructSQLBindOPFromPlanDigest(
-    records: &HashMap<String, (String, String, String, String, String)>,
+    records: impl StatementSummarySource,
     digest: &str,
 ) -> Result<(String, String)> {
     let (_, sql, hint, _, _) = fetchRecordFromClusterStmtSummary(records, digest)?;
