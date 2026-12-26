@@ -77,3 +77,38 @@ fn test_find_table_and_schema_by_name_commit_193e3a5() {
         [1, 3]
     );
 }
+
+#[test]
+fn test_info_schema_ddl_job_id_extractor() {
+    use crate::{InfoSchemaDDLExtractor, Predicate::*, PredicateValue::*};
+    let ge = |n| Ge("job_id".into(), I64(n));
+    let table = Eq("table_name".into(), String("t".into()));
+    let mut ex = InfoSchemaDDLExtractor::default();
+    for (predicates, min) in [
+        (vec![ge(42)], 42),
+        (vec![ge(42), ge(100), ge(50)], 100),
+        (vec![ge(i64::MAX)], i64::MAX),
+        (vec![Ge("JOB_ID".into(), U64(i64::MAX as u64))], i64::MAX),
+        (vec![Ge("job_id".into(), U64(i64::MAX as u64 + 1))], 0),
+        (vec![ge(-1)], 0),
+        (vec![Gt("job_id".into(), I64(42))], 0),
+        (vec![Le("job_id".into(), I64(42))], 0),
+        (vec![Ge("abs(job_id)".into(), I64(42))], 0),
+        (vec![Or(vec![ge(42), table.clone()])], 0),
+        (vec![table.clone()], 0),
+        (vec![Ge("job_id".into(), F64(42.5))], 0),
+        (vec![Ge("job_id".into(), String("42".into()))], 0),
+    ] {
+        assert_eq!(ex.ExtractPredicates(&predicates), predicates);
+        assert_eq!(ex.MinJobID, min);
+        if min > 0 {
+            assert_eq!(ex.ExplainInfo(), format!("min_job_id:{min}"));
+        } else {
+            assert!(!ex.ExplainInfo().contains("min_job_id"));
+        }
+        ex.ExtractPredicates(&[]);
+        assert_eq!(ex.MinJobID, 0);
+    }
+    ex.ExtractPredicates(&[table, ge(42)]);
+    assert_eq!(ex.ExplainInfo(), "table_name:[t], min_job_id:42");
+}

@@ -216,3 +216,275 @@ fn ddl_subjob_comments_preserve_ingest_dxf_cloud_semantics() {
         ""
     );
 }
+
+mod lower_bound {
+    use super::{add_index_job, runtime_config};
+    use crate::show_ddl_jobs::*;
+    use astersql_meta::{self as meta, LastJobIterator as _};
+    use astersql_planner_core::{InfoSchemaDDLExtractor, Predicate, PredicateValue};
+    use std::collections::HashSet;
+
+    const FIRST: i64 = 1_000_000;
+    type Error = meta::errors::Error;
+
+    struct Backend;
+    struct History(meta::HLastJobIterator);
+
+    impl LastJobIterator<DDLJob, Error> for History {
+        fn get_last_jobs(
+            &mut self,
+            count: usize,
+            mut cache: Vec<DDLJob>,
+        ) -> Result<Vec<DDLJob>, Error> {
+            cache.clear();
+            for row in self.0.get_last_jobs(count)? {
+                let mut job = add_index_job();
+                job.id = row.id;
+                job.schema_name = row.schema_name;
+                job.table_name = row.table_name;
+                job.state = "synced".into();
+                job.query = "create table target (a int)".into();
+                job.action = DDLAction {
+                    name: "create table".into(),
+                    ..Default::default()
+                };
+                if job.id == FIRST + 3 {
+                    job.action.name = "multi-schema change".into();
+                    job.action.is_multi_schema_change = true;
+                    job.sub_jobs.push(SubJob {
+                        action: DDLAction {
+                            name: "add column".into(),
+                            ..Default::default()
+                        },
+                        schema_state: "public".into(),
+                        row_count: 0,
+                        real_start_ts: 0,
+                        state: "synced".into(),
+                        reorg_type: ReorgType::None,
+                    });
+                }
+                cache.push(job);
+            }
+            Ok(cache)
+        }
+    }
+
+    impl ShowDDLJobsBackend for Backend {
+        type Context = ();
+        type Error = Error;
+        type Session = ();
+        type Transaction = meta::Mutator;
+        type Time = u64;
+        type Role = ();
+        type HistoryIterator = History;
+        fn open_base(&mut self, _: &()) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn close_base(&mut self) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn max_chunk_size(&self) -> usize {
+            50
+        }
+        fn default_history_job_count(&self) -> usize {
+            50
+        }
+        fn runtime_config(&self) -> DDLRuntimeConfig {
+            runtime_config(false)
+        }
+        fn get_system_session(&mut self) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn release_system_session(&mut self, _: ()) {
+            unreachable!()
+        }
+        fn new_transaction(&mut self, _: &mut ()) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn transaction(&mut self, _: &mut (), _: bool) -> Result<meta::Mutator, Error> {
+            unreachable!()
+        }
+        fn set_in_transaction(&mut self, _: &mut (), _: bool) {
+            unreachable!()
+        }
+        fn running_jobs(&mut self, _: &()) -> Result<Vec<DDLJob>, Error> {
+            let mut job = add_index_job();
+            job.id = FIRST;
+            job.state = "running".into();
+            Ok(vec![job])
+        }
+        fn history_iterator(
+            &mut self,
+            m: meta::Mutator,
+            schemas: HashSet<String>,
+            tables: HashSet<String>,
+            min: i64,
+        ) -> Result<History, Error> {
+            m.get_last_history_ddl_jobs_iterator_with_filter(schemas, tables, min)
+                .map(History)
+        }
+        fn schema_name_by_id(&self, _: i64) -> Option<String> {
+            None
+        }
+        fn table_name_by_id(&self, _: i64) -> Option<String> {
+            None
+        }
+        fn timestamp_to_time(&self, ts: u64) -> u64 {
+            ts
+        }
+    }
+
+    struct Reader;
+    impl DDLPrivilegeChecker<()> for Reader {
+        fn request_verification(&self, _: &[()], schema: &str, table: &str) -> bool {
+            schema == "ddl_job_bound" && table == "target"
+        }
+    }
+
+    #[derive(Default)]
+    struct Rows(Vec<[Option<String>; 13]>);
+    impl ShowDDLChunk for Rows {
+        type Time = u64;
+        fn grow_and_reset(&mut self, _: usize) {
+            self.0.clear();
+        }
+        fn capacity(&self) -> usize {
+            50
+        }
+        fn append_i64(&mut self, column: usize, value: i64) {
+            if column == 0 {
+                self.0.push(Default::default());
+            }
+            self.append_string(column, &value.to_string());
+        }
+        fn append_string(&mut self, column: usize, value: &str) {
+            self.0.last_mut().unwrap()[column] = Some(value.into());
+        }
+        fn append_time(&mut self, column: usize, value: &u64) {
+            self.append_string(column, &value.to_string());
+        }
+        fn append_null(&mut self, _: usize) {}
+    }
+
+    fn retrieve(predicates: &[Predicate], corrupt: bool) -> DDLJobRetriever<History, u64, ()> {
+        let mut m = meta::new_mutator(meta::kv::Transaction::default(), vec![]);
+        for id in FIRST..=FIRST + 3 {
+            m.add_history_ddl_job_public(
+                &meta::model::Job {
+                    id,
+                    schema_name: "ddl_job_bound".into(),
+                    table_name: if id == FIRST + 2 { "other" } else { "target" }.into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        }
+        if corrupt {
+            m.txn
+                .hset(b"DDLJobHistory", &FIRST.to_be_bytes(), b"invalid job JSON")
+                .unwrap();
+        }
+        let mut ex = InfoSchemaDDLExtractor::default();
+        assert_eq!(ex.ExtractPredicates(predicates), predicates);
+        let mut retriever = DDLJobRetriever {
+            runningJobs: vec![],
+            historyJobIter: None,
+            cursor: 0,
+            activeRoles: vec![],
+            cacheJobs: vec![],
+            TZLoc: 0,
+            extractor: Some((&ex).into()),
+        };
+        retriever.initial(&mut Backend, m, &()).unwrap();
+        retriever
+    }
+
+    fn history(
+        predicates: &[Predicate],
+        corrupt: bool,
+        restricted: bool,
+        keep: impl Fn(&DDLJob) -> bool,
+    ) -> Result<Rows, Error> {
+        let mut retriever = retrieve(predicates, corrupt);
+        let jobs = retriever
+            .historyJobIter
+            .as_mut()
+            .unwrap()
+            .get_last_jobs(50, vec![])?;
+        let mut rows = Rows::default();
+        let checker: Option<&dyn DDLPrivilegeChecker<()>> =
+            if restricted { Some(&Reader) } else { None };
+        for job in jobs.iter().filter(|job| keep(job)) {
+            retriever.appendJobToChunk(&Backend, &mut rows, job, checker, false);
+        }
+        Ok(rows)
+    }
+
+    #[test]
+    fn test_info_schema_ddl_jobs_job_id_lower_bound() {
+        use Predicate::{Eq, Ge, Or};
+        use PredicateValue::{F64, I64, String};
+        let ge = |n| Ge("job_id".into(), I64(FIRST + n));
+        let table = |name: &str| Eq("table_name".into(), String(name.into()));
+        let db = Eq("db_name".into(), String("ddl_job_bound".into()));
+        for (extra, min, name, disjunction) in [
+            (vec![], 0, "", false),
+            (vec![table("target"), ge(1)], 1, "target", false),
+            (vec![table("other"), ge(1)], 1, "other", false),
+            (vec![ge(3)], 3, "", false),
+            (vec![ge(4)], 4, "", false),
+            (vec![ge(0), ge(1)], 1, "", false),
+            (vec![Or(vec![ge(3), table("other")])], 3, "", true),
+            (vec![Ge("job_id".into(), F64(1000001.5))], 2, "", false),
+            (
+                vec![Ge("job_id".into(), String("1000001".into()))],
+                1,
+                "",
+                false,
+            ),
+        ] {
+            let mut predicates = vec![db.clone()];
+            predicates.extend(extra);
+            let keep = |job: &DDLJob| {
+                (job.id >= FIRST + min && (name.is_empty() || job.table_name == name))
+                    || (disjunction && job.table_name == "other")
+            };
+            for restricted in [false, true] {
+                let expected = history(&[], false, restricted, keep).unwrap();
+                assert_eq!(
+                    history(&predicates, false, restricted, keep).unwrap().0,
+                    expected.0
+                );
+            }
+        }
+        for (predicates, expected) in [
+            (vec![db, table("target"), ge(1)], vec![3, 3, 1]),
+            (
+                vec![Eq("db_name".into(), String("missing".into())), ge(1)],
+                vec![],
+            ),
+            (vec![ge(4)], vec![]),
+            (vec![ge(3)], vec![3, 3]),
+            (vec![ge(1)], vec![3, 3, 2, 1]),
+        ] {
+            let rows = history(&predicates, true, false, |_| true).unwrap();
+            let ids: Vec<_> = rows
+                .0
+                .iter()
+                .map(|row| row[0].as_ref().unwrap().parse::<i64>().unwrap() - FIRST)
+                .collect();
+            assert_eq!(ids, expected);
+        }
+        assert!(history(&[], true, false, |_| true).is_err());
+        for offset in [0, 1] {
+            let r = retrieve(
+                &[Eq("state".into(), String("running".into())), ge(offset)],
+                false,
+            );
+            assert!(r.historyJobIter.is_none());
+            assert_eq!(r.runningJobs.len(), 1);
+            assert_eq!(r.runningJobs[0].id >= FIRST + offset, offset == 0);
+        }
+    }
+}

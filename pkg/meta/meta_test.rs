@@ -688,3 +688,49 @@ fn test_get_system_db_id() {
         Ok(reserved)
     );
 }
+
+#[test]
+fn TestHistoryDDLJobIteratorLowerBound() {
+    let mut m = mutator();
+    for id in [10, 20, 30, 40] {
+        let job = model::Job {
+            id,
+            schema_name: "db".into(),
+            table_name: if id == 30 { "other" } else { "target" }.into(),
+            ..Default::default()
+        };
+        m.add_history_ddl_job_public(&job, true).unwrap();
+    }
+    for (min, table, expected, scanned) in [
+        (20, "target", vec![40, 20], vec![40, 30, 20]),
+        (21, "target", vec![40], vec![40, 30]),
+        (20, "missing", vec![], vec![40, 30, 20]),
+        (41, "target", vec![], vec![]),
+        (1, "target", vec![40, 20, 10], vec![40, 30, 20, 10]),
+        (0, "target", vec![40, 20, 10], vec![40, 30, 20, 10]),
+        (-1, "target", vec![40, 20, 10], vec![40, 30, 20, 10]),
+    ] {
+        let mut iter = m
+            .get_last_history_ddl_jobs_iterator_with_filter(
+                HashSet::from(["db".into()]),
+                HashSet::from([table.into()]),
+                min,
+            )
+            .unwrap();
+        let mut jobs = Vec::new();
+        while let Some(job) = iter.get_last_jobs(1).unwrap().first() {
+            jobs.push(job.id);
+        }
+        assert_eq!(jobs, expected, "{min}");
+        assert!(iter.get_last_jobs(1).unwrap().is_empty());
+        assert_eq!(
+            iter.iter.lower_bound,
+            (min > 0).then(|| ddl_job_history_key(&m, min))
+        );
+        let keys: Vec<_> = scanned
+            .into_iter()
+            .map(|id| ddl_job_history_key(&m, id))
+            .collect();
+        assert_eq!(iter.iter.scanned_keys, keys, "{min}");
+    }
+}

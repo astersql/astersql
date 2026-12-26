@@ -679,6 +679,10 @@ pub mod structure {
     #[derive(Clone, Debug, Default)]
     /// 反向遍历 hash value 的迭代器。
     pub struct ReverseHashIterator {
+        #[cfg(test)]
+        pub(crate) lower_bound: Option<Vec<u8>>,
+        #[cfg(test)]
+        pub(crate) scanned_keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
         index: usize,
     }
@@ -704,12 +708,34 @@ pub mod structure {
         txn: &TxStructure,
         hash: &[u8],
     ) -> Result<ReverseHashIterator, errors::Error> {
-        let mut pairs = txn.hget_all(hash)?;
-        pairs.reverse();
-        Ok(ReverseHashIterator {
-            values: pairs.into_iter().map(|p| p.value).collect(),
-            index: 0,
-        })
+        new_hash_reverse_iter_with_lower_bound(txn, hash, &[])
+    }
+
+    /// Seek in the field index before copying values or applying job filters.
+    pub fn new_hash_reverse_iter_with_lower_bound(
+        txn: &TxStructure,
+        hash: &[u8],
+        lower: &[u8],
+    ) -> Result<ReverseHashIterator, errors::Error> {
+        let state = txn.state.lock().unwrap();
+        let mut iter = ReverseHashIterator::default();
+        #[cfg(test)]
+        {
+            iter.lower_bound = (!lower.is_empty()).then(|| txn.encode_hash_data_key(hash, lower));
+        }
+        iter.values = state
+            .hashes
+            .get(&txn.state_key(hash))
+            .into_iter()
+            .flat_map(|fields| fields.range(lower.to_vec()..).rev())
+            .map(|(_field, value)| {
+                #[cfg(test)]
+                iter.scanned_keys
+                    .push(txn.encode_hash_data_key(hash, _field));
+                value.clone()
+            })
+            .collect();
+        Ok(iter)
     }
 
     /// 从 start field 起（含）反向迭代 hash 值。
@@ -725,7 +751,7 @@ pub mod structure {
         pairs.reverse();
         Ok(ReverseHashIterator {
             values: pairs.into_iter().map(|p| p.value).collect(),
-            index: 0,
+            ..Default::default()
         })
     }
 }

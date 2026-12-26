@@ -124,6 +124,21 @@ pub struct DDLJob {
 /// 从 WHERE 提取的列谓词，用于跳过运行中/历史作业或按库表过滤。
 pub struct DDLJobPredicates {
     pub column_predicates: HashMap<String, HashSet<String>>,
+    pub min_job_id: i64,
+}
+
+impl From<&astersql_planner_core::InfoSchemaDDLExtractor> for DDLJobPredicates {
+    fn from(extractor: &astersql_planner_core::InfoSchemaDDLExtractor) -> Self {
+        Self {
+            column_predicates: extractor
+                .Base
+                .ColPredicates
+                .iter()
+                .map(|(name, values)| (name.clone(), values.iter().cloned().collect()))
+                .collect(),
+            min_job_id: extractor.MinJobID,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -193,6 +208,7 @@ pub trait ShowDDLJobsBackend {
         transaction: Self::Transaction,
         schema_names: HashSet<String>,
         table_names: HashSet<String>,
+        min_job_id: i64,
     ) -> Result<Self::HistoryIterator, Self::Error>;
 
     fn schema_name_by_id(&self, id: i64) -> Option<String>;
@@ -213,7 +229,7 @@ pub struct DDLJobRetriever<I, T, R> {
 
 impl<I, T, R> DDLJobRetriever<I, T, R> {
     /// 按谓词决定是否加载运行中/历史作业，并初始化游标。
-    fn initial<B>(
+    pub(super) fn initial<B>(
         &mut self,
         backend: &mut B,
         transaction: B::Transaction,
@@ -255,15 +271,19 @@ impl<I, T, R> DDLJobRetriever<I, T, R> {
             self.runningJobs = backend.running_jobs(session)?;
         }
         if !skip_history_jobs {
-            self.historyJobIter =
-                Some(backend.history_iterator(transaction, schema_names, table_names)?);
+            self.historyJobIter = Some(backend.history_iterator(
+                transaction,
+                schema_names,
+                table_names,
+                self.extractor.as_ref().map_or(0, |ex| ex.min_job_id),
+            )?);
         }
         self.cursor = 0;
         Ok(())
     }
 
     /// 将单条作业（及多 schema 子作业）编码为结果行，含权限过滤。
-    fn appendJobToChunk<B, C>(
+    pub(super) fn appendJobToChunk<B, C>(
         &self,
         backend: &B,
         request: &mut C,

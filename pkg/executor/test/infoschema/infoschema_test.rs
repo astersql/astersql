@@ -1193,3 +1193,63 @@ fn invalid_view_does_not_abort_columns_enumeration() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn infoschema_ddl_jobs_job_id_lower_bound() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    for sql in [
+        "create database ddl_job_bound",
+        "create table ddl_job_bound.target (a int)",
+        "create table ddl_job_bound.other (a int)",
+        "alter table ddl_job_bound.target add column b int",
+    ] {
+        tk.MustExec(sql, vec![]);
+    }
+    let query = "select job_id, table_name, job_type, state from information_schema.ddl_jobs where db_name = 'ddl_job_bound'";
+    let rows = tk
+        .MustQuery(&format!("{query} order by job_id desc"), vec![])
+        .Rows();
+    assert!(rows.len() >= 3);
+    let newest = rows
+        .iter()
+        .map(|row| row[0].parse::<i64>().unwrap())
+        .max()
+        .unwrap();
+    for (condition, lower, other) in [
+        (format!("job_id >= {newest}"), newest, false),
+        (format!("job_id >= 1 and job_id >= {newest}"), newest, false),
+        (format!("job_id >= '{}'", newest), newest, false),
+        (
+            format!("(job_id >= {newest} or table_name = 'other')"),
+            newest,
+            true,
+        ),
+        (format!("job_id >= {}", newest + 1), newest + 1, false),
+    ] {
+        let expected: Vec<_> = rows
+            .iter()
+            .filter(|row| row[0].parse::<i64>().unwrap() >= lower || (other && row[1] == "other"))
+            .cloned()
+            .collect();
+        let actual = tk
+            .MustQuery(
+                &format!("{query} and {condition} order by job_id desc limit 50"),
+                vec![],
+            )
+            .Rows();
+        assert_eq!(actual, expected, "{condition}");
+    }
+
+    tk.MustExec("prepare bound_query from 'select job_id from information_schema.ddl_jobs where job_id >= ? order by job_id desc'",vec![]);
+    for bound in [newest + 1, newest] {
+        tk.MustExec(&format!("set @bound = {bound}"), vec![]);
+        let result = tk
+            .MustQuery("execute bound_query using @bound", vec![])
+            .Rows();
+        let expected = tk.MustQuery(&format!("select job_id from information_schema.ddl_jobs where job_id >= {bound} order by job_id desc"),vec![]).Rows();
+        assert_eq!(result, expected);
+        assert_eq!(result.is_empty(), bound > newest);
+    }
+    tk.MustExec("deallocate prepare bound_query", vec![]);
+}

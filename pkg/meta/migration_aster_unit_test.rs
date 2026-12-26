@@ -257,6 +257,7 @@ fn scalar_policy_history_and_schema_state_match_go() {
         .get_last_history_ddl_jobs_iterator_with_filter(
             HashSet::from(["app".to_owned()]),
             HashSet::from(["t1".to_owned()]),
+            0,
         )
         .unwrap();
     assert_eq!(iterator.get_last_jobs(10).unwrap(), vec![first]);

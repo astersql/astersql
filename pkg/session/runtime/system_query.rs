@@ -20,6 +20,42 @@ use super::*;
 use super::query::format_unix_timestamp;
 use super::session::RuntimeTimeZone;
 
+// This virtual table reads runtime jobs directly. Only forward integer literals
+// in top-level conjuncts and leave the complete WHERE for project_virtual_rows.
+fn ddl_job_min_id(predicate: &ast::ExprNode) -> i64 {
+    use astersql_planner_core::{InfoSchemaDDLExtractor, Predicate, PredicateValue};
+
+    fn collect(expr: &ast::ExprNode, out: &mut Vec<Predicate>) {
+        match &expr.Kind {
+            ast::ExprKind::Parentheses(inner) => collect(inner, out),
+            ast::ExprKind::Binary { Op, L, R } if Op.eq_ignore_ascii_case("and") => {
+                collect(L, out);
+                collect(R, out);
+            }
+            ast::ExprKind::Binary { Op, L, R } if Op == ">=" => {
+                let (ast::ExprKind::Column(column), ast::ExprKind::Value(value)) =
+                    (&L.Kind, &R.Kind)
+                else {
+                    return;
+                };
+                let bound = match &value.Datum {
+                    ast::ValueDatum::Int64(n) => PredicateValue::I64(*n),
+                    ast::ValueDatum::Uint64(n) => PredicateValue::U64(*n),
+                    _ => return,
+                };
+                out.push(Predicate::Ge(column.Name.L.clone(), bound));
+            }
+            _ => {}
+        }
+    }
+
+    let mut predicates = Vec::new();
+    collect(predicate, &mut predicates);
+    let mut extractor = InfoSchemaDDLExtractor::default();
+    extractor.ExtractPredicates(&predicates);
+    extractor.MinJobID
+}
+
 pub(crate) fn performance_schema_connection_summary_rows(
     summaries: &[astersql_session_sessmgr::PerformanceSchemaAccountSummary],
     table_name: &str,
@@ -2063,6 +2099,10 @@ impl ConcreteSession {
             )?));
         }
         if table_name.eq_ignore_ascii_case("ddl_jobs") {
+            let min_job_id = statement
+                .Where
+                .as_ref()
+                .map_or(0, |expr| ddl_job_min_id(expr));
             let domain_id = Arc::as_ptr(&self.domain) as usize;
             let jobs = RUNTIME_DDL_JOBS
                 .lock()
@@ -2070,6 +2110,8 @@ impl ConcreteSession {
             let rows = jobs
                 .history
                 .iter()
+                // Jobs finish out of ID order. Active jobs still use SQL filtering.
+                .filter(|job| min_job_id == 0 || job.id >= min_job_id)
                 .chain(jobs.active.values())
                 .filter(|job| job.domain_id == domain_id)
                 .map(|job| {

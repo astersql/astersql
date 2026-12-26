@@ -844,9 +844,15 @@ impl Mutator {
         &self,
         schemas: HashSet<String>,
         tables: HashSet<String>,
+        min_job_id: i64,
     ) -> Result<HLastJobIterator, errors::Error> {
+        let lower = (min_job_id > 0).then(|| Self::job_id_key(min_job_id));
         Ok(HLastJobIterator {
-            iter: structure::new_hash_reverse_iter(&self.txn, DDL_JOB_HISTORY_KEY)?,
+            iter: structure::new_hash_reverse_iter_with_lower_bound(
+                &self.txn,
+                DDL_JOB_HISTORY_KEY,
+                lower.as_ref().map_or(&[], |key| key.as_slice()),
+            )?,
             schema_names: schemas,
             table_names: tables,
         })

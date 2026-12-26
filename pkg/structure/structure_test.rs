@@ -125,3 +125,27 @@ fn TestError() {
         assert_eq!(sql_error.Code, error.Code() as u16);
     }
 }
+
+#[test]
+fn TestHashReverseIteratorLowerBound() {
+    let (mut tx, _) = writable(&[9]);
+    tx.HSet(b"hash", b"1", b"1").unwrap();
+    tx.HSet(b"hash", b"2", b"2").unwrap();
+    for (lower, expected) in [
+        ("", vec!["2", "1"]),
+        ("1", vec!["2", "1"]),
+        ("2", vec!["2"]),
+        ("15", vec!["2"]),
+        ("3", vec![]),
+    ] {
+        let mut iter =
+            super::NewHashReverseIterWithLowerBound(&tx, b"hash", lower.as_bytes()).unwrap();
+        let mut values = Vec::new();
+        while iter.Valid() {
+            values.push(String::from_utf8(iter.Value()).unwrap());
+            iter.Next().unwrap();
+        }
+        assert_eq!(values, expected, "{lower}");
+        iter.Close();
+    }
+}

@@ -61,7 +61,8 @@ mod hash_impl {
     include!("hash.rs");
 }
 pub use hash_impl::{
-    HashPair, NewHashReverseIter, NewHashReverseIterBeginWithField, ReverseHashIterator,
+    HashPair, NewHashReverseIter, NewHashReverseIterBeginWithField,
+    NewHashReverseIterWithLowerBound, ReverseHashIterator,
 };
 
 #[cfg(test)]

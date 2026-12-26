@@ -410,6 +410,8 @@ impl InfoSchemaTablesExtractor {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InfoSchemaDDLExtractor {
+    /// Inclusive history scan bound. Zero leaves the scan unbounded.
+    pub MinJobID: i64,
     pub Base: InfoSchemaBaseExtractor,
 }
 impl InfoSchemaDDLExtractor {
@@ -423,7 +425,37 @@ impl InfoSchemaDDLExtractor {
     pub fn ExtractPredicates(&mut self, predicates: &[Predicate]) -> Vec<Predicate> {
         self.Base
             .ExtractPredicates(predicates, &[DBName, TableName, DDLStateName]);
+        self.MinJobID = 0;
+        for predicate in predicates {
+            let Predicate::Ge(column, value) = predicate else {
+                continue;
+            };
+            if !column.eq_ignore_ascii_case("job_id") {
+                continue;
+            }
+            // Never coerce strings or fractional values into a scan boundary.
+            let bound = match value {
+                PredicateValue::I64(value) => *value,
+                PredicateValue::U64(value) => match i64::try_from(*value) {
+                    Ok(bound) => bound,
+                    Err(_) => continue,
+                },
+                _ => continue,
+            };
+            self.MinJobID = self.MinJobID.max(bound);
+        }
         predicates.to_vec()
+    }
+
+    pub fn ExplainInfo(&self) -> String {
+        let mut info = self.Base.ExplainInfo();
+        if self.MinJobID > 0 {
+            if !info.is_empty() {
+                info.push_str(", ");
+            }
+            info.push_str(&format!("min_job_id:{}", self.MinJobID));
+        }
+        info
     }
 }
 base_extractor!(

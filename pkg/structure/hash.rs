@@ -409,7 +409,16 @@ pub fn NewHashReverseIter<'a>(
     structure: &'a TxStructure,
     key: &[u8],
 ) -> Result<ReverseHashIterator<'a>, errors::SharedError> {
-    newHashReverseIter(structure, key, None)
+    newHashReverseIter(structure, key, None, None)
+}
+
+/// Scan descending fields down to and including lower_bound. Empty means unbounded.
+pub fn NewHashReverseIterWithLowerBound<'a>(
+    structure: &'a TxStructure,
+    key: &[u8],
+    lower_bound: &[u8],
+) -> Result<ReverseHashIterator<'a>, errors::SharedError> {
+    newHashReverseIter(structure, key, None, Some(lower_bound))
 }
 
 /// 从指定 field 之后（编码序）开始创建反向迭代器。
@@ -418,7 +427,7 @@ pub fn NewHashReverseIterBeginWithField<'a>(
     key: &[u8],
     field: &[u8],
 ) -> Result<ReverseHashIterator<'a>, errors::SharedError> {
-    newHashReverseIter(structure, key, Some(field))
+    newHashReverseIter(structure, key, Some(field), None)
 }
 
 /// 构造反向迭代器：无 field 时从前缀上界开始，否则从该 field 的下一键开始。
@@ -426,13 +435,17 @@ fn newHashReverseIter<'a>(
     structure: &'a TxStructure,
     key: &[u8],
     field: Option<&[u8]>,
+    lower_bound: Option<&[u8]>,
 ) -> Result<ReverseHashIterator<'a>, errors::SharedError> {
     let prefix = structure.hashDataKeyPrefix(key);
     let start = match field {
         None | Some([]) => prefix.PrefixNext(),
         Some(field) => structure.encodeHashDataKey(key, field).PrefixNext(),
     };
-    let iterator = structure.reader.IterReverse(Some(start), None)?;
+    let lower = lower_bound
+        .filter(|field| !field.is_empty())
+        .map(|field| structure.encodeHashDataKey(key, field));
+    let iterator = structure.reader.IterReverse(Some(start), lower)?;
     Ok(ReverseHashIterator {
         t: structure,
         iter: iterator,
