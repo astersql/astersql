@@ -32,6 +32,8 @@ pub struct ProcessPlanSnapshot {
     pub Operators: Vec<String>,
     /// 索引范围（Index Range）描述字符串。
     pub IndexRanges: Vec<String>,
+    /// 物理索引扫描实际使用的索引名称。
+    pub IndexNames: Vec<String>,
 }
 
 /// 预处理 KV Select 的一次执行结果：行集、是否命中缓存、告警与计划快照。

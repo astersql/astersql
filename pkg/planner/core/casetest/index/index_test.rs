@@ -986,7 +986,11 @@ fn test_partial_index_with_plan_cache() {
 }
 
 fn run_partial_index_with_plan_cache_round(cascades: bool) {
-    let (_domain, mut tk) = new_testkit_with_domain();
+    use astersql_executor_sortexec::SortValue;
+    use astersql_session::{runtime::ConcreteSession, testutil::TestSession as _};
+    use astersql_types::datum::NewIntDatum;
+
+    let (domain, mut tk) = new_testkit_with_domain();
     tk.MustExec("use test", Vec::new());
     tk.MustExec(
         &format!(
@@ -1065,6 +1069,61 @@ fn run_partial_index_with_plan_cache_round(cascades: bool) {
         tk.MustExec("set @a = 30", Vec::new());
         assert_query_rows(&tk, "execute stmt using @a", &[]);
         assert_last_plan_from_cache(&tk, query, 30, "1");
+    }
+
+    tk.MustExec("drop table if exists pi_pc_outer, pi_pc_inner", Vec::new());
+    tk.MustExec("create table pi_pc_outer(a int, b int)", Vec::new());
+    tk.MustExec(
+        "create table pi_pc_inner(a int, b int, index idx_a(a) where a is not null)",
+        Vec::new(),
+    );
+    tk.MustExec(
+        "insert into pi_pc_outer values (1, 10), (2, 20), (null, 30), (3, 40)",
+        Vec::new(),
+    );
+    tk.MustExec(
+        "insert into pi_pc_inner values (1, 100), (2, 200), (null, 999), (3, 300)",
+        Vec::new(),
+    );
+    let query = "select /* issue:69524 */ /*+ INL_JOIN(pi_pc_inner) */ pi_pc_outer.a, pi_pc_inner.b \
+                 from pi_pc_outer join pi_pc_inner on pi_pc_outer.a = pi_pc_inner.a \
+                 where pi_pc_inner.a = ? order by pi_pc_outer.b";
+    // EXPLAIN FOR CONNECTION records only single-table access in this runtime.
+    // Inspect the physical snapshot returned by the same prepared execution.
+    let session = ConcreteSession::new(domain.clone());
+    session.Execute("use test").unwrap();
+    session
+        .Execute(&format!(
+            "set @@tidb_enable_cascades_planner = {}",
+            u8::from(cascades)
+        ))
+        .unwrap();
+    session
+        .Execute("set tidb_enable_prepared_plan_cache=1")
+        .unwrap();
+    session
+        .Execute("set tidb_enable_collect_execution_info=0")
+        .unwrap();
+    let statement = session
+        .PreparePlannedKVSelect(query, domain.info_schema())
+        .unwrap();
+    for (key, value) in [(1, 100), (2, 200), (3, 300)] {
+        let result = session
+            .ExecutePreparedPlannedKVSelectThroughAdapter(statement, &[NewIntDatum(key)])
+            .unwrap();
+        assert_eq!(result.Rows.len(), 1);
+        assert_eq!(
+            result.Rows[0].0,
+            vec![SortValue::Int(key), SortValue::Int(value)]
+        );
+        if key == 2 {
+            assert!(result.Plan.Operators.iter().any(|op| op.contains("IndexJoin")));
+            assert!(result.Plan.IndexNames.iter().any(|name| name == "idx_a"));
+        }
+        if key == 3 {
+            assert!(result.FromPlanCache);
+            assert!(session.LastPlanFromCache());
+        }
     }
 }
 

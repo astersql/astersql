@@ -304,3 +304,22 @@ fn test_split_cor_col_access_cond_from_filters_commit_2a6eaa1() {
     assert_eq!(remained.len(), 2);
     assert_eq!(path.ConstCols, vec![false, true, true]);
 }
+
+#[test]
+fn test_is_index_join_unapplicable_commit_b7806e8() {
+    let mut path = AccessPath::default();
+    assert!(!path.IsIndexJoinUnapplicable());
+    path.Index = Some(model::IndexInfo::default());
+    assert!(!path.IsIndexJoinUnapplicable());
+
+    path.Index.as_mut().unwrap().ConditionExprString = "a is not null".to_owned();
+    assert!(path.IsUndetermined());
+    assert!(!path.IsIndexJoinUnapplicable());
+
+    path.Index.as_mut().unwrap().MVIndex = true;
+    assert!(path.IsIndexJoinUnapplicable());
+    path.Index.as_mut().unwrap().ConditionExprString.clear();
+    assert!(path.IsIndexJoinUnapplicable());
+    path.IsCommonHandlePath = true;
+    assert!(!path.IsIndexJoinUnapplicable());
+}

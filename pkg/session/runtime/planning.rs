@@ -1218,6 +1218,9 @@ fn collect_process_plan_snapshot(
             scan.PlanCacheTP()
                 .map_err(|error| session_error("classify cached index ranges", error))?,
         );
+        if let Some(index) = scan.Index.as_ref() {
+            snapshot.IndexNames.push(index.Name.O.clone());
+        }
         snapshot.IndexRanges.push(
             scan.PlanCacheRangeString()
                 .map_err(|error| session_error("rebuild cached index ranges", error))?,

@@ -6958,14 +6958,17 @@ version = "0.1.0"
 dependencies = [
  "astersql-domain",
  "astersql-domain-infosync",
+ "astersql-executor-sortexec",
  "astersql-parser-ast",
  "astersql-planner-util",
+ "astersql-session",
  "astersql-session-sessmgr",
  "astersql-store-mockstore",
  "astersql-testkit",
  "astersql-testkit-testfailpoint",
  "astersql-testkit-testmain",
  "astersql-testkit-testsetup",
+ "astersql-types",
 ]
 
 [[package]]

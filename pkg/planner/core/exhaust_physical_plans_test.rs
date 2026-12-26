@@ -85,6 +85,35 @@ fn access_path(columns: &[usize], prefix_lengths: &[Option<usize>]) -> AccessPat
     }
 }
 
+#[test]
+fn test_build_data_source2_index_scan_by_index_join_prop_commit_b7806e8() {
+    use super::exhaust_physical_plans::{
+        IndexJoinRuntimeProp, buildDataSource2IndexScanByIndexJoinProp,
+    };
+    use super::find_best_task::DataSource;
+
+    let mut mv = access_path(&[0], &[None]);
+    mv.index.as_mut().unwrap().multi_valued = true;
+    let mut ds = DataSource {
+        paths: vec![AccessPath::default(), mv],
+        ..Default::default()
+    };
+    let build = |source: &DataSource| {
+        buildDataSource2IndexScanByIndexJoinProp(
+            source,
+            &PhysicalProperty::default(),
+            &IndexJoinRuntimeProp::default(),
+        )
+    };
+    assert!(build(&ds).is_invalid());
+
+    // The lightweight enumerator receives only paths left after predicate pruning.
+    let mut eligible = access_path(&[0], &[None]);
+    eligible.count_after_access = 2.0;
+    ds.paths.push(eligible);
+    assert!(!build(&ds).is_invalid());
+}
+
 /// 调用 indexJoinPathBuild，返回查找路径结果与是否为空。
 fn build_path(
     path: &AccessPath,

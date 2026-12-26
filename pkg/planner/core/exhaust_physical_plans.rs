@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2017 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -11,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Copyright 2026 AsterSQL.
 
 // 穷举物理计划：将逻辑 Join/Apply/聚合/Limit 等展开为候选物理算子。
 //
@@ -621,6 +621,7 @@ pub fn buildDataSource2IndexScanByIndexJoinProp(
 ) -> Task {
     let mut best: Option<candidatePath> = None;
     for path in &ds.paths {
+        // 部分索引在枚举前已通过谓词检查。MV 索引的前缀扫描可能返回重复句柄。
         if path.is_table_path() || path.index.as_ref().is_some_and(|i| i.multi_valued) {
             continue;
         }

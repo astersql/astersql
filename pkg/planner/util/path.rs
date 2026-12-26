@@ -413,9 +413,9 @@ impl AccessPath {
             .is_some_and(|index| index.MVIndex || !index.ConditionExprString.is_empty())
     }
 
-    /// IndexJoin 是否不可用（与 IsUndetermined 相同判定）。
+    /// 部分索引已通过下推谓词检查。MV 索引的前缀扫描可能返回重复句柄，不能用于 IndexJoin。
     pub fn IsIndexJoinUnapplicable(&self) -> bool {
-        self.IsUndetermined()
+        !self.IsTablePath() && self.Index.as_ref().is_some_and(|index| index.MVIndex)
     }
 }
 
