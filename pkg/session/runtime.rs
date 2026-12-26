@@ -275,6 +275,10 @@ use source::*;
 use statistics::*;
 use system_query::*;
 
+#[cfg(test)]
+pub(crate) use session::bootstrap_next_gen_schemas;
+#[cfg(all(test, feature = "nextgen"))]
+pub(crate) use session::init_bootstrap_dependent_tables;
 pub(crate) use session::ValidateDiagnosticBootstrap;
 pub use session::{
     AddRecordWithoutAutoIDRebaseForTest, BootstrapCanonicalDomain, BootstrapCanonicalDomainWithDDL,

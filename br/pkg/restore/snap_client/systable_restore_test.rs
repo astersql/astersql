@@ -547,7 +547,7 @@ fn test_monitor_the_system_table_incremental() {
             .last()
             .unwrap()
             .version,
-        321
+        322
     );
     use crate::systable_restore::SchemaVersionPairT;
     let pair = SchemaVersionPairT {

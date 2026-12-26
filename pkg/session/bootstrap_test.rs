@@ -160,10 +160,44 @@ pub fn globalVarsCount() -> i64 {
 /// bootstrap 中途失败后，后续 session 应能继续完成初始化。
 #[test]
 pub fn TestBootstrapWithError() {
-    let store = new_embed_unistore();
-    if is_next_gen() {
-        bootstrap_schemas(&store);
+    if astersql_config_kerneltype::IsNextGen() {
+        let (domain, _) = crate::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+        crate::runtime::bootstrap_next_gen_schemas(&domain, astersql_config_deploymode::Get())
+            .unwrap();
+        // Stop after the reserved schema DDL, before the bootstrap marker is written.
+        let session = crate::runtime::BootstrapCanonicalDomain(domain.clone()).unwrap();
+        let mut rows = session
+            .execute("SELECT Host, User, plugin FROM mysql.user WHERE User='root'")
+            .unwrap();
+        assert_eq!(
+            rows[0].next_row().unwrap().unwrap(),
+            ["%", "root", "mysql_native_password"]
+        );
+        for table in [
+            "global_priv",
+            "db",
+            "tables_priv",
+            "columns_priv",
+            "role_edges",
+            "default_roles",
+            "tidb_background_subtask",
+            "tidb_background_subtask_history",
+            "tidb_ttl_table_status",
+            "tidb_workload_values",
+            "global_variables",
+        ] {
+            session
+                .execute(&format!("SELECT * FROM mysql.{table}"))
+                .unwrap();
+        }
+        let mut rows = session
+            .execute("SELECT variable_value FROM mysql.tidb WHERE variable_name='bootstrapped'")
+            .unwrap();
+        assert_eq!(rows[0].next_row().unwrap().unwrap(), ["True"]);
+        domain.close();
+        return;
     }
+    let store = new_embed_unistore();
     // 手工构造 session，完成 InitDDLTables、domain.Start(ddl.Bootstrap)、checkBootstrapped=false、doDDLWorks 后中断。
     run_partial_bootstrap_until_ddl_works(&store);
     close_domain_for_store(&store);
@@ -673,6 +707,37 @@ pub fn TestBindInfoUniqueIndex() {
 /// 校验 versionedBootstrapSchemas 表数量与 ID 不变式。
 #[test]
 pub fn TestVersionedBootstrapSchemas() {
+    if astersql_config_kerneltype::IsNextGen() {
+        let (domain, _) = crate::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+        let apply = || {
+            crate::runtime::bootstrap_next_gen_schemas(&domain, astersql_config_deploymode::Get())
+                .unwrap()
+        };
+        apply();
+        let id = astersql_meta_metadef::TiDBMViewFastRefreshSourceInfoTableID;
+        domain.storage_handle().with_storage(|store| {
+            let mut txn = store.Begin(&[]).unwrap();
+            astersql_meta::TransactionMutator::new(txn.as_mut())
+                .drop_table_only(astersql_meta_metadef::SystemDatabaseID, id)
+                .unwrap();
+            txn.Set(
+                astersql_meta::transaction_meta_string_key(b"BootTableVersion"),
+                b"4".to_vec(),
+            )
+            .unwrap();
+            txn.Commit(&astersql_kv::Context::default()).unwrap();
+        });
+        apply();
+        apply();
+        assert_eq!(
+            domain
+                .table_by_name("mysql", "tidb_mview_fast_refresh_source_info")
+                .unwrap()
+                .ID,
+            id
+        );
+        domain.close();
+    }
     let schemas = crate::bootstrap::versionedBootstrapSchemas;
     let migration = schemas.iter().find(|s| s.version == 5).unwrap();
     assert_eq!(
@@ -815,17 +880,11 @@ fn bootstrap_session(_store: &StorageDraft) -> DomainDraft {
 }
 /// 关闭与 store 关联的 domain。
 fn close_domain_for_store(_store: &StorageDraft) {}
-/// 执行 next-gen bootstrapSchemas。
-fn bootstrap_schemas(_store: &StorageDraft) {}
 /// 执行到 doDDLWorks 后中断的部分 bootstrap。
 fn run_partial_bootstrap_until_ddl_works(_store: &StorageDraft) {}
 /// 统计全局作用域系统变量个数。
 fn count_global_scope_sysvars() -> i64 {
     0
-}
-/// 是否为 next-gen 内核。
-fn is_next_gen() -> bool {
-    false
 }
 /// 在 next-gen 下跳过用例。
 fn skip_in_next_gen(_msg: &str) {}

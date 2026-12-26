@@ -121,3 +121,183 @@ fn canonical_deploy_mode_parser_selects_starter_without_trimming() {
     assert!(Parse(" starter").is_err());
     assert_eq!(Starter.String(), "starter");
 }
+
+#[cfg(feature = "nextgen")]
+#[test]
+fn test_bootstrap_schemas_deployment_check() {
+    use astersql_config_deploymode::{ModeList, Starter};
+    use astersql_meta_metadef::{SysDatabaseID, SystemDatabaseID as RESERVED};
+    let current = unsafe { crate::upgrade_def::currentBootstrapVersion };
+    for mode in ModeList() {
+        for (reserved, legacy, version, error) in [
+            (false, 0, 0, ""),
+            (true, 0, 0, ""),
+            (true, 0, current, ""),
+            (false, 1, 0, "interrupted Classic bootstrap"),
+            (false, 10, 0, "interrupted Classic bootstrap"),
+            (false, 1, current, ""),
+            (false, 0, current, ""),
+            (true, 1, 0, "both reserved-ID and legacy-ID mysql databases"),
+            (
+                true,
+                10,
+                current,
+                "both reserved-ID and legacy-ID mysql databases",
+            ),
+        ] {
+            let (domain, _) = crate::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+            let ctx = astersql_kv::Context::default();
+            domain.storage_handle().with_storage(|store| {
+                let mut txn = store.Begin(&[]).unwrap();
+                let mut meta = astersql_meta::TransactionMutator::new(txn.as_mut());
+                for (id, name) in [
+                    (2, "other"),
+                    (legacy, "mysql"),
+                    (if reserved { RESERVED } else { 0 }, "mysql"),
+                ] {
+                    if id != 0 {
+                        meta.create_database(&astersql_meta_model::DBInfo {
+                            ID: id,
+                            Name: astersql_meta_model::ast::NewCIStr(name),
+                            State: astersql_meta_model::SchemaState::Public,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    }
+                }
+                txn.Set(
+                    astersql_meta::transaction_meta_string_key(b"BootstrapKey"),
+                    version.to_string().into_bytes(),
+                )
+                .unwrap();
+                txn.Commit(&ctx).unwrap();
+            });
+            let classic = !reserved && version > 0;
+            let expected = if classic && mode != Starter {
+                r#"please start with starter deployment mode (deploy-mode="starter")"#
+            } else {
+                error
+            };
+            let result = crate::runtime::bootstrap_next_gen_schemas(&domain, mode);
+            if expected.is_empty() {
+                result.unwrap();
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains(expected), "{message}");
+            }
+            let unchanged = classic || !expected.is_empty();
+            domain.storage_handle().with_storage(|store| {
+                let mut txn = store.Begin(&[]).unwrap();
+                let meta = astersql_meta::TransactionMutator::new(txn.as_mut());
+                let db = meta.get_database(RESERVED).unwrap();
+                assert_eq!(db.is_some(), reserved || !unchanged);
+                if let Some(db) = db {
+                    assert_eq!(db.Name.L, "mysql");
+                    assert_eq!(meta.list_tables(RESERVED).unwrap().is_empty(), unchanged);
+                }
+                assert_eq!(
+                    meta.get_database(SysDatabaseID).unwrap().is_none(),
+                    unchanged
+                );
+                let read = |key| {
+                    astersql_kv::GetInt64(
+                        &ctx,
+                        txn.as_ref(),
+                        &astersql_meta::transaction_meta_string_key(key),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(read(b"BootstrapKey"), version);
+                assert_eq!(read(b"BootTableVersion"), if unchanged { 0 } else { 5 });
+                txn.Rollback().unwrap();
+            });
+            domain.close();
+        }
+    }
+}
+
+#[cfg(feature = "nextgen")]
+#[test]
+fn test_bootstrap_dependent_tables_native_next_gen() {
+    let (domain, _) = crate::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+    let id = astersql_meta_metadef::SystemDatabaseID;
+    domain
+        .ddl_create_database_with_id("mysql", true, Some(id))
+        .unwrap();
+    crate::runtime::init_bootstrap_dependent_tables(&domain, Some(251)).unwrap();
+    domain.storage_handle().with_storage(|store| {
+        let mut txn = store.Begin(&[]).unwrap();
+        assert!(
+            astersql_meta::TransactionMutator::new(txn.as_mut())
+                .list_tables(id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            astersql_kv::GetInt64(
+                &astersql_kv::Context::default(),
+                txn.as_ref(),
+                &astersql_meta::transaction_meta_string_key(b"NextGlobalID")
+            )
+            .unwrap(),
+            0
+        );
+        txn.Rollback().unwrap();
+    });
+    domain.close();
+}
+
+/// Serialize tests that temporarily change the process-wide deployment mode.
+pub(crate) fn with_starter_if_nextgen(run: impl FnOnce()) {
+    use astersql_config_deploymode as mode;
+    if !astersql_config_kerneltype::IsNextGen() {
+        return run();
+    }
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    struct Restore(mode::Mode);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            mode::Set(self.0).unwrap();
+        }
+    }
+    let _restore = Restore(mode::Get());
+    mode::Set(mode::Starter).unwrap();
+    run();
+}
+
+/// Leave ID 1 free for moving mysql, even when the fresh test database is allocated first.
+pub(crate) fn upgrade_domain() -> std::sync::Arc<astersql_domain::Domain> {
+    let (domain, _) = crate::runtime::CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
+    if astersql_config_kerneltype::IsNextGen() {
+        domain.storage_handle().with_storage(|store| {
+            let mut txn = store.Begin(&[]).unwrap();
+            txn.Set(
+                astersql_meta::transaction_meta_string_key(b"NextGlobalID"),
+                b"10".to_vec(),
+            )
+            .unwrap();
+            txn.Commit(&astersql_kv::Context::default()).unwrap();
+        });
+    }
+    crate::runtime::BootstrapCanonicalDomain(domain.clone()).unwrap();
+    domain
+}
+
+pub(crate) fn move_mysql_to_legacy(txn: &mut dyn astersql_kv::Transaction) {
+    let reserved = astersql_meta_metadef::SystemDatabaseID;
+    let mut meta = astersql_meta::TransactionMutator::new(txn);
+    let mut db = meta.get_database(reserved).unwrap().unwrap();
+    db.ID = 1;
+    meta.create_database(&db).unwrap();
+    for mut table in meta.list_tables(reserved).unwrap() {
+        table.DBID = 1;
+        meta.create_table(1, &table).unwrap();
+        meta.drop_table_only(reserved, table.ID).unwrap();
+    }
+    txn.Delete(astersql_meta::transaction_meta_hash_key(
+        b"DBs",
+        format!("DB:{reserved}").as_bytes(),
+    ))
+    .unwrap();
+}

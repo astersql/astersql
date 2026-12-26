@@ -771,8 +771,52 @@ pub fn getBootstrapVersion<R: BootstrapRuntime>(
         .map_err(|_| BootstrapError::InvalidBootstrapVersion(value))
 }
 
+pub(crate) fn legacy_mysql_id(meta: &astersql_meta::TransactionMutator<'_>) -> Result<i64, String> {
+    astersql_meta::get_legacy_system_db_id(|id| {
+        meta.get_database(id)
+            .map(|db| db.filter(|db| db.Name.L == "mysql").map(|db| db.ID))
+    })
+}
+
+/// Read all three markers in the same transaction before applying any schema version.
+pub(crate) fn checkBootstrapSchemaDeployment(
+    txn: &mut dyn astersql_kv::Transaction,
+    mode: astersql_config_deploymode::Mode,
+) -> Result<bool, String> {
+    let system =
+        astersql_meta::TransactionMutator::new(txn).get_database(metadef::SystemDatabaseID)?;
+    let version = astersql_kv::GetInt64(
+        &astersql_kv::Context::default(),
+        txn,
+        &astersql_meta::transaction_meta_string_key(b"BootstrapKey"),
+    )
+    .map_err(|e| e.to_string())?;
+    let meta = astersql_meta::TransactionMutator::new(txn);
+    let legacy = legacy_mysql_id(&meta)?;
+    if system.is_none() && version > 0 && mode != astersql_config_deploymode::Starter {
+        return Err(format!(
+            "the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode=\"starter\"); bootstrap version is {version}, configured deploy-mode is {:?}",
+            mode.String()
+        ));
+    }
+    if legacy != 0 {
+        if let Some(db) = &system {
+            return Err(format!(
+                "both reserved-ID and legacy-ID mysql databases exist: reserved ID {}, legacy ID {legacy}; resolve the mixed system schema layout before starting NextGen TiDB",
+                db.ID
+            ));
+        }
+        if version == 0 {
+            return Err(format!(
+                "interrupted Classic bootstrap detected: mysql database has legacy ID {legacy} but bootstrap version is 0; complete Classic bootstrap before starting NextGen TiDB"
+            ));
+        }
+    }
+    Ok(system.is_none() && version > 0)
+}
+
 /// 按 versionedBootstrapSchemas 增量创建尚未应用的系统库表。
-pub fn bootstrapSchemas<R: BootstrapSchemaRuntime>(
+pub(crate) fn applyNextGenSchemaVersions<R: BootstrapSchemaRuntime>(
     runtime: &mut R,
 ) -> Result<(), BootstrapError<R::Error>> {
     let current = runtime.nextgen_schema_version()?;

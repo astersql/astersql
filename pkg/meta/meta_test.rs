@@ -345,18 +345,30 @@ fn test_iter_databases() {
 }
 
 /// Corresponds to Go `TestCreateMySQLDatabase`.
-/// 确保 `mysql` 系统库存在；nextgen 使用固定 SYSTEM_DATABASE_ID。
+/// 已有 mysql 沿用原 ID，空库按内核分配 ID。
 #[test]
 fn test_create_mysql_database() {
-    let mut m = mutator();
-    let db_id = m.create_mysql_database_if_not_exists().unwrap();
-    if kerneltype::is_next_gen() {
-        assert_eq!(db_id, metadef::SYSTEM_DATABASE_ID);
-    } else {
-        assert_eq!(db_id, 1);
+    let reserved = metadef::SYSTEM_DATABASE_ID;
+    for id in [0, 1, 10, reserved] {
+        let mut m = mutator();
+        if id != 0 {
+            m.create_sys_database_by_id("mysql", id).unwrap();
+            m.finish_bootstrap(1).unwrap();
+        }
+        let want = if id != 0 {
+            id
+        } else if kerneltype::is_next_gen() {
+            reserved
+        } else {
+            1
+        };
+        for _ in 0..2 {
+            assert_eq!(m.create_mysql_database_if_not_exists().unwrap(), want);
+        }
+        if want != reserved {
+            assert!(m.get_database(reserved).unwrap().is_none());
+        }
     }
-    let another = m.create_mysql_database_if_not_exists().unwrap();
-    assert_eq!(db_id, another);
 }
 
 /// Corresponds to Go `TestIsTableInfoMustLoad`.
@@ -646,19 +658,37 @@ fn test_get_schema_diff_committs_commit_61709c5() {
 #[test]
 fn test_get_system_db_id() {
     let reserved = metadef::SYSTEM_DATABASE_ID;
-    for id in [0, reserved, 1, 10, 11] {
+    for (id, mixed) in [
+        (0, false),
+        (reserved, false),
+        (1, false),
+        (10, false),
+        (11, false),
+        (10, true),
+    ] {
         let mut m = mutator();
         m.create_sys_database_by_id("other", 2).unwrap();
         if id != 0 {
             m.create_sys_database_by_id("mysql", id).unwrap();
         }
+        if mixed {
+            m.create_sys_database_by_id("mysql", reserved).unwrap();
+        }
+        let legacy = get_legacy_system_db_id(|key| {
+            m.get_database(key)
+                .map(|db| db.filter(|db| db.name.lower == "mysql").map(|db| db.id))
+        })
+        .unwrap();
+        assert_eq!(legacy, if (1..=10).contains(&id) { id } else { 0 });
         assert_eq!(
             Reader::is_legacy_next_gen(&m).unwrap(),
-            kerneltype::is_next_gen() && id != reserved
+            kerneltype::is_next_gen() && id != reserved && !mixed
         );
         assert_eq!(
             Reader::get_system_db_id(&m).unwrap(),
-            if kerneltype::is_next_gen() && id == 11 {
+            if kerneltype::is_next_gen() && mixed {
+                reserved
+            } else if kerneltype::is_next_gen() && id == 11 {
                 0
             } else {
                 id

@@ -1353,16 +1353,16 @@ impl Mutator {
 
     // system DB 构造保留 classic 动态全局 ID 与 nextgen 固定 ID 两条路径。
     pub fn create_mysql_database_if_not_exists(&mut self) -> Result<i64, errors::Error> {
+        let existing = self.get_system_db_id()?;
+        if existing != 0 {
+            return Ok(existing);
+        }
         if kerneltype::is_next_gen() {
             self.create_sys_database_by_id_if_not_exists(
                 mysql::SYSTEM_DB,
                 metadef::SYSTEM_DATABASE_ID,
             )?;
             return Ok(metadef::SYSTEM_DATABASE_ID);
-        }
-        let existing = self.get_system_db_id()?;
-        if existing != 0 {
-            return Ok(existing);
         }
         let id = self.gen_global_id()?;
         self.create_sys_database_by_id(mysql::SYSTEM_DB, id)?;
@@ -1485,7 +1485,17 @@ pub fn is_drop_schema_diff(bytes: &[u8], version: i64, schema_id: i64) -> bool {
 pub fn nextgen_system_db_id<E>(
     mut lookup_mysql: impl FnMut(i64) -> Result<Option<i64>, E>,
 ) -> Result<i64, E> {
-    for id in std::iter::once(metadef::SYSTEM_DATABASE_ID).chain(1..=10) {
+    if let Some(id) = lookup_mysql(metadef::SYSTEM_DATABASE_ID)? {
+        return Ok(id);
+    }
+    get_legacy_system_db_id(lookup_mysql)
+}
+
+/// Ignore the reserved ID, including when checking for mixed layouts.
+pub fn get_legacy_system_db_id<E>(
+    mut lookup_mysql: impl FnMut(i64) -> Result<Option<i64>, E>,
+) -> Result<i64, E> {
+    for id in 1..=10 {
         if let Some(found) = lookup_mysql(id)? {
             return Ok(found);
         }

@@ -217,6 +217,7 @@ pub const version319: i64 = 319;
 /// Adds restore name-routing identity to mysql.tidb_restore_registry.
 pub const version320: i64 = 320;
 pub const version321: i64 = 321;
+pub const version322: i64 = 322;
 
 /// 版本号与升级函数指针的配对（对应 Go upgradeToVerFunctions 表项）。
 pub struct VersionedUpgradeFunction {
@@ -271,7 +272,7 @@ pub struct bindingDigestPair {
     pub planDigest: String,
 }
 /// 当前代码支持的最新 bootstrap 版本。
-pub static mut currentBootstrapVersion: i64 = version321;
+pub static mut currentBootstrapVersion: i64 = version322;
 /// 有序升级函数表，对应 Go `upgradeToVerFunctions`。
 pub static upgradeToVerFunctions: LazyLock<Vec<VersionedUpgradeFunction>> = LazyLock::new(|| {
     macro_rules! upgrade_function {
@@ -818,6 +819,9 @@ pub static upgradeToVerFunctions: LazyLock<Vec<VersionedUpgradeFunction>> = Lazy
         (321) => {
             upgradeToVer321
         };
+        (322) => {
+            upgradeToVer322
+        };
     }
     macro_rules! upgrades {
         ($($version:tt),+ $(,)?) => {
@@ -839,7 +843,7 @@ pub static upgradeToVerFunctions: LazyLock<Vec<VersionedUpgradeFunction>> = Lazy
         141, 142, 143, 144, 146, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179,
         190, 191, 192, 193, 194, 195, 196, 197, 198, 209, 210, 211, 212, 213, 214, 215, 216, 217,
         218, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
-        256, 277, 278, 279, 280, 281, 282, 283, 284, 285, 316, 317, 318, 319, 320, 321,
+        256, 277, 278, 279, 280, 281, 282, 283, 284, 285, 316, 317, 318, 319, 320, 321, 322,
     ]
 });
 
@@ -1621,9 +1625,8 @@ fn upgrade_action(name: &str) {
         .unwrap_or_else(|| panic!("upgrade executor is not installed for {name}"));
     handler(name);
 }
-/// 占位 Session 类型，避免本定义文件依赖完整 session API。
 mod sessionapi {
-    pub struct Session;
+    pub use crate::runtime::ConcreteSession as Session;
 }
 
 /// Dispatch the analyze-default migration using its current Go version.
@@ -1668,4 +1671,10 @@ pub fn upgradeToVer320(_s: &sessionapi::Session, _version: i64) {
 
 pub fn upgradeToVer321(_s: &sessionapi::Session, _version: i64) {
     upgrade_action("upgradeToVer321");
+}
+
+/// Legacy keyspaces skip the reserved-ID versioned bootstrap.
+pub fn upgradeToVer322(s: &sessionapi::Session, _version: i64) {
+    s.upgrade_storage_class_transition_history()
+        .expect("upgrade storage-class transition history to version 322");
 }

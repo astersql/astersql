@@ -3051,10 +3051,48 @@ fn upgrade_canonical_domain(
              ADD COLUMN IF NOT EXISTS summary JSON",
         )?;
     }
+    // The v252 column changes can consult masking policies before v280.
+    if previous_bootstrap_version.is_some_and(|v| v > 0 && v < crate::upgrade_def::version252) {
+        for column in ["create_time", "update_time"] {
+            session.execute(&format!(
+                "ALTER TABLE mysql.bind_info CHANGE {column} {column} TIMESTAMP(6)"
+            ))?;
+        }
+    }
     if previous_bootstrap_version.is_some_and(|version| version < crate::upgrade_def::version282) {
         refresh_canonical_binding_digests(session)?;
     }
+    if previous_bootstrap_version.is_some_and(|v| v > 0 && v < crate::upgrade_def::version322)
+        && unsafe { crate::upgrade_def::currentBootstrapVersion } >= crate::upgrade_def::version322
+    {
+        session.upgrade_storage_class_transition_history()?;
+    }
     Ok(())
+}
+
+impl ConcreteSession {
+    pub(crate) fn upgrade_storage_class_transition_history(&self) -> SessionResult<()> {
+        if !astersql_config_kerneltype::IsNextGen() {
+            return Ok(());
+        }
+        let legacy = self
+            .domain
+            .storage_handle()
+            .with_storage(|store| -> SessionResult<bool> {
+                let version = store
+                    .CurrentVersion("global")
+                    .map_err(|e| session_error("read upgrade snapshot version", e))?;
+                let reader = astersql_meta::SnapshotReader::new(store.GetSnapshot(version));
+                Ok(reader
+                    .get_database(astersql_meta_metadef::SystemDatabaseID)
+                    .map_err(|e| session_error("read NextGen mysql database", e))?
+                    .is_none())
+            })?;
+        if legacy {
+            self.execute(astersql_meta_metadef::CreateTiDBStorageClassTransitionHistoryTable)?;
+        }
+        Ok(())
+    }
 }
 
 fn refresh_canonical_binding_digests(session: &ConcreteSession) -> SessionResult<()> {
@@ -3217,11 +3255,20 @@ impl crate::bootstrap::BootstrapSchemaRuntime for CanonicalBootstrapSchemaRuntim
             .map_err(|e| e.to_string())
     }
 }
-fn bootstrap_canonical_nextgen_schemas(domain: &Arc<Domain>) -> SessionResult<()> {
+pub(crate) fn bootstrap_next_gen_schemas(
+    domain: &Arc<Domain>,
+    mode: astersql_config_deploymode::Mode,
+) -> SessionResult<()> {
     domain.storage_handle().with_storage(|store| {
-        kv::RunInNewTxn(&kv::Context::default(), store, true, |_, txn| {
-            let mut runtime = CanonicalBootstrapSchemaRuntime {txn, changed:false};
-            crate::bootstrap::bootstrapSchemas(&mut runtime).map_err(|e|kv::errors::New(format!("bootstrap reserved schemas: {e:?}")))?;
+        let context = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+        kv::RunInNewTxn(&context, store, true, |_, txn| {
+            if crate::bootstrap::checkBootstrapSchemaDeployment(txn, mode).map_err(kv::errors::New)? {
+                BgLogger().log(LogLevel::Info, "skip NextGen schema bootstrap for a cluster already bootstrapped with a non-NextGen binary", []);
+                return Ok(());
+            }
+            let mut runtime = CanonicalBootstrapSchemaRuntime { txn, changed: false };
+            crate::bootstrap::applyNextGenSchemaVersions(&mut runtime)
+                .map_err(|e| kv::errors::New(format!("bootstrap reserved schemas: {e:?}")))?;
             if runtime.changed {
                 let version = astersql_meta::TransactionMutator::new(runtime.txn).gen_schema_version().map_err(kv::errors::New)?;
                 runtime.txn.Set(astersql_meta::transaction_meta_string_key(format!("Diff:{version}").as_bytes()), serde_json::to_vec(&serde_json::json!({"version":version,"type":0,"schema_id":0,"table_id":0,"regenerate_schema_map":true})).map_err(|e|kv::errors::New(e.to_string()))?)?;
@@ -3249,14 +3296,13 @@ fn bootstrap_canonical_nextgen_schemas(domain: &Arc<Domain>) -> SessionResult<()
     Ok(())
 }
 
-/// Create the masking table through KV metadata before classic upgrade DDL can
+/// Create the masking table through KV metadata before Classic or legacy NextGen upgrade DDL can
 /// consult it. The caller has re-read the version while holding the owner lock.
-pub(super) fn init_bootstrap_dependent_tables(
+pub(crate) fn init_bootstrap_dependent_tables(
     domain: &Arc<Domain>,
     version: Option<i64>,
 ) -> SessionResult<()> {
-    if astersql_config_kerneltype::IsNextGen()
-        || !version.is_some_and(|v| v > 0 && v < crate::upgrade_def::version280)
+    if !version.is_some_and(|v| v > 0 && v < crate::upgrade_def::version280)
         || unsafe { crate::upgrade_def::currentBootstrapVersion } < crate::upgrade_def::version280
     {
         return Ok(());
@@ -3266,12 +3312,27 @@ pub(super) fn init_bootstrap_dependent_tables(
         let context = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
         kv::RunInNewTxn(&context, store, true, |_, txn| {
             created = false;
-            let databases = astersql_meta::TransactionMutator::new(txn)
-                .list_databases().map_err(kv::errors::New)?;
-            let database_id = databases.iter().find(|db| db.Name.L == "mysql")
-                .map_or(astersql_meta_metadef::SystemDatabaseID, |db| db.ID);
+            let meta = astersql_meta::TransactionMutator::new(txn);
+            let nextgen = astersql_config_kerneltype::IsNextGen();
+            let existing = if nextgen {
+                if meta.get_database(astersql_meta_metadef::SystemDatabaseID)
+                    .map_err(kv::errors::New)?.is_some() {
+                    return Ok(());
+                }
+                crate::bootstrap::legacy_mysql_id(&meta).map_err(kv::errors::New)?
+            } else {
+                meta.list_databases().map_err(kv::errors::New)?.iter()
+                    .find(|db| db.Name.L == "mysql").map_or(0, |db| db.ID)
+            };
+            let database_id = if existing != 0 {
+                existing
+            } else if nextgen {
+                astersql_meta_metadef::SystemDatabaseID
+            } else {
+                kv::IncInt64(txn, &astersql_meta::transaction_meta_string_key(b"NextGlobalID"), 1)?
+            };
             let mut runtime = CanonicalBootstrapSchemaRuntime { txn, changed: false };
-            if !databases.iter().any(|db| db.Name.L == "mysql") {
+            if existing == 0 {
                 crate::bootstrap::BootstrapSchemaRuntime::create_system_database(
                     &mut runtime,
                     crate::bootstrap::DatabaseBasicInfo { id: database_id, name: "mysql", tables: &[] },
@@ -3335,7 +3396,7 @@ pub fn BootstrapCanonicalDomainWithDDL<G>(
     use astersql_ddl::ddl::StartMode as Mode;
 
     if astersql_config_kerneltype::IsNextGen() {
-        bootstrap_canonical_nextgen_schemas(&domain)?;
+        bootstrap_next_gen_schemas(&domain, astersql_config_deploymode::Get())?;
     }
     let session = ConcreteSession::new(Arc::clone(&domain));
     let was_bootstrapped = canonical_bootstrapped(&session, &domain)?;

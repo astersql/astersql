@@ -260,12 +260,12 @@ fn bootstrap_variable_backfills_stop_at_their_renumbered_versions() {
 
 #[test]
 fn upgrade_to_ver320_adds_restore_route_identity() {
-    use crate::upgrade_def::{currentBootstrapVersion, upgradeToVerFunctions, version321};
+    use crate::upgrade_def::{currentBootstrapVersion, upgradeToVerFunctions, version322};
 
     // SAFETY: the test only reads the compatibility variable.
-    assert_eq!(unsafe { currentBootstrapVersion }, version321);
+    assert_eq!(unsafe { currentBootstrapVersion }, version322);
     let latest = upgradeToVerFunctions.last().expect("latest upgrade");
-    assert_eq!(latest.version, version321);
+    assert_eq!(latest.version, version322);
 
     let sql = astersql_meta_metadef::CreateTiDBRestoreRegistryTable;
     for fragment in [

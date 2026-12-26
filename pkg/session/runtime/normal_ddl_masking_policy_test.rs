@@ -294,16 +294,30 @@ impl Drop for LabelResources {
 }
 
 fn assert_masking_policy_upgrade_recreates_missing_table_after_restart(version: i64) {
-    if astersql_config_kerneltype::IsNextGen() {
+    if astersql_config_kerneltype::IsNextGen() && !matches!(version, 251 | 254) {
         return;
     }
-    let (domain, _) = super::CreateAnalyzeSession().unwrap();
+    crate::session_nextgen_test::with_starter_if_nextgen(|| run_masking_upgrade(version));
+}
+
+fn run_masking_upgrade(version: i64) {
+    let domain = crate::session_nextgen_test::upgrade_domain();
     let pool = super::system_session::SystemSessionPool::new(domain.clone());
     let handle = domain.storage_handle();
     let policy = domain
         .table_by_name("mysql", "tidb_masking_policy")
         .unwrap();
     pool.acquire().unwrap().query(format!("UPDATE mysql.tidb SET variable_value='{version}' WHERE variable_name='tidb_server_version'")).unwrap();
+    if version < 252 {
+        let sql = pool.acquire().unwrap();
+        sql.query("SET SESSION sql_mode = ''").unwrap();
+        for column in ["create_time", "update_time"] {
+            sql.query(format!(
+                "ALTER TABLE mysql.bind_info CHANGE {column} {column} TIMESTAMP"
+            ))
+            .unwrap();
+        }
+    }
     let mut txn = handle.with_storage(|s| s.Begin(&[])).unwrap();
     txn.Set(
         astersql_meta::transaction_meta_string_key(b"BootstrapKey"),
@@ -320,8 +334,22 @@ fn assert_masking_policy_upgrade_recreates_missing_table_after_restart(version: 
             .is_none()
     );
     txn.Commit(&astersql_kv::Context::default()).unwrap();
+    assert_eq!(
+        pool.acquire()
+            .unwrap()
+            .query(
+                "SELECT variable_value FROM mysql.tidb WHERE variable_name='tidb_server_version'"
+            )
+            .unwrap(),
+        vec![vec![version.to_string()]]
+    );
     pool.close();
     domain.close();
+    if astersql_config_kerneltype::IsNextGen() {
+        let mut txn = handle.with_storage(|s| s.Begin(&[])).unwrap();
+        crate::session_nextgen_test::move_mysql_to_legacy(txn.as_mut());
+        txn.Commit(&astersql_kv::Context::default()).unwrap();
+    }
     let mut config = astersql_domain::DomainConfig::default();
     config.schema_lease = std::time::Duration::ZERO;
     config.stats_lease = std::time::Duration::ZERO;
@@ -347,7 +375,20 @@ fn assert_masking_policy_upgrade_recreates_missing_table_after_restart(version: 
     let table = restarted
         .table_by_name("mysql", "tidb_masking_policy")
         .unwrap();
-    assert!(!astersql_meta_metadef::IsReservedID(policy.ID));
+    assert_eq!(
+        astersql_meta_metadef::IsReservedID(policy.ID),
+        astersql_config_kerneltype::IsNextGen()
+    );
+    if astersql_config_kerneltype::IsNextGen() {
+        assert_eq!(table.DBID, 1);
+        assert!(
+            !restarted
+                .info_schema()
+                .AllSchemas()
+                .iter()
+                .any(|db| db.id == astersql_meta_metadef::SystemDatabaseID)
+        );
+    }
     assert!(!astersql_meta_metadef::IsReservedID(table.ID));
     assert_ne!(policy.ID, table.ID);
     let expected = [
@@ -420,6 +461,11 @@ fn assert_masking_policy_upgrade_recreates_missing_table_after_restart(version: 
 #[test]
 fn masking_policy_upgrade_from_189_recreates_missing_table_after_restart() {
     assert_masking_policy_upgrade_recreates_missing_table_after_restart(189);
+}
+
+#[test]
+fn masking_policy_upgrade_from_251_recreates_missing_table_after_restart() {
+    assert_masking_policy_upgrade_recreates_missing_table_after_restart(251);
 }
 
 #[test]
