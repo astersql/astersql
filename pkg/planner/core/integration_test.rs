@@ -4168,6 +4168,209 @@ pub fn test_issue54870() {
 }
 
 #[test]
+fn TestUnionStringCastLength() {
+    use expression::chunk::mutrow::{GoAny, MutRowFromValues};
+    use expression::mysql;
+
+    let context = integration_plan_context(&[kv_dependency::StoreType::TiKV], "tikv", false, false);
+    let eval = context.GetExprCtx().GetEvalCtx();
+    let mut text_type = *expression::types::NewFieldType(mysql::TypeLongBlob);
+    text_type.SetCharset("utf8mb4".into());
+    text_type.SetCollate("utf8mb4_bin".into());
+    text_type.SetFlen(mysql::GetDefaultFieldLengthAndDecimal(mysql::TypeLongBlob).0);
+    let model = Arc::new(expression::model::TableInfo {
+        ID: 71233,
+        Name: crate::ast::NewCIStr("union_text"),
+        Columns: vec![expression::model::ColumnInfo {
+            ID: 1,
+            Name: crate::ast::NewCIStr("v"),
+            State: expression::model::StatePublic,
+            FieldType: text_type,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let info_schema = infoschema_dependency::infoschema::MockInfoSchema(vec![
+        infoschema_dependency::infoschema::TableInfo {
+            id: model.ID,
+            name: infoschema_dependency::infoschema::CiString::new("union_text"),
+            columns: vec![infoschema_dependency::infoschema::ColumnInfo {
+                id: 1,
+                name: infoschema_dependency::infoschema::CiString::new("v"),
+                ..Default::default()
+            }],
+            model_meta: Some(model),
+            ..Default::default()
+        },
+    ]);
+    let build = |sql: &str| {
+        let statement =
+            crate::ast::NodeRef::new(parser_dependency::New().ParseOneStmt(sql, "", "").unwrap());
+        let (mut builder, _) = crate::NewPlanBuilder()
+            .withDataSourceProvider(Arc::new(IntegrationStatsProvider {
+                row_count: 3.0,
+                pseudo: true,
+                apply_isolation_filter: false,
+            }))
+            .Init(
+                context.clone(),
+                info_schema.clone(),
+                hint_dependency::NewQBHintHandler(None),
+            );
+        let crate::BuiltRuntimePlan::Logical(plan) = builder
+            .BuildNodeRef(crate::context::TODO(), &statement)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+        else {
+            panic!("expected logical plan for {sql}");
+        };
+        plan
+    };
+
+    for sql in [
+        "select 'a' c union all select null",
+        "select null c union select 'a'",
+    ] {
+        let plan = build(sql);
+        let tp = plan.Schema().Columns[0].GetType(eval);
+        assert!(matches!(
+            tp.GetType(),
+            mysql::TypeVarString | mysql::TypeVarchar
+        ));
+        assert_eq!(tp.GetFlen(), 1);
+        assert!(!mysql::HasNotNullFlag(tp.GetFlag()), "{sql}");
+    }
+
+    fn has_null_aware_in(plan: &logicalop::LogicalPlanRef) -> bool {
+        if let Some(apply) = plan.as_any().downcast_ref::<logicalop::LogicalApply>() {
+            let join = &apply.LogicalJoin;
+            return join
+                .OtherConditions
+                .iter()
+                .chain(&join.RightConditions)
+                .chain(&join.EqualConditions)
+                .any(|condition| expression::IsEQCondFromIn(condition.as_ref()));
+        }
+        plan.Children().iter().any(has_null_aware_in)
+    }
+    for sql in [
+        "select 2 in (select 5 union select null)",
+        "select 2 in (select null union select 5)",
+        "select 2 in (select 5 union select null) from union_text",
+    ] {
+        assert!(has_null_aware_in(&build(sql)), "{sql}");
+    }
+
+    let short = "select cast('q' as char(255)) as v where false";
+    let text = "select v from union_text";
+    let numeric = "select cast(10 as double)*cast(10 as double) as v where false";
+    // Follow the non-empty branch through both levels of the nested UNION.
+    for (sql, path) in [
+        (
+            format!("{short} union all {text} union all {numeric}"),
+            vec![1usize],
+        ),
+        (
+            format!("{numeric} union all {short} union all {text}"),
+            vec![2],
+        ),
+        (
+            format!("({short} union all {text}) union all {numeric}"),
+            vec![0, 1],
+        ),
+    ] {
+        let plan = build(&sql);
+        let mut union = &plan;
+        let mut casts = Vec::new();
+        for index in path {
+            let tp = union.Schema().Columns[0].GetType(eval);
+            let flen = if tp.GetFlen() < 0 {
+                mysql::GetDefaultFieldLengthAndDecimal(tp.GetType()).0
+            } else {
+                tp.GetFlen()
+            };
+            assert!(flen >= 1592, "{sql}: {flen}");
+            let projection = union.Children()[index]
+                .as_any()
+                .downcast_ref::<logicalop::LogicalProjection>()
+                .expect("UNION projection");
+            casts.push(&projection.Exprs[0]);
+            union = &projection.Children()[0];
+        }
+        for expected in [Some("z".repeat(1592)), Some("界".repeat(600)), None] {
+            let mut value = expected.clone();
+            for cast in casts.iter().rev() {
+                let row = MutRowFromValues(vec![value.map_or(GoAny::Nil, GoAny::String)]);
+                let (result, null) = cast.EvalString(eval, row.ToRow()).unwrap();
+                value = (!null).then_some(result);
+            }
+            assert_eq!(value, expected, "{sql}");
+        }
+    }
+
+    // Supply the folded REPEAT result to the planner and evaluate CHAR_LENGTH
+    // on the actual value produced by the middle UNION projection.
+    let repeated = "z".repeat(1592);
+    let query = format!("{short} union all select '{repeated}' union all {numeric}");
+    let plan = build(&query);
+    let projection = plan.Children()[1]
+        .as_any()
+        .downcast_ref::<logicalop::LogicalProjection>()
+        .unwrap();
+    let row = MutRowFromValues(vec![GoAny::String(repeated)]);
+    let (value, null) = projection.Exprs[0].EvalString(eval, row.ToRow()).unwrap();
+    assert!(!null);
+    let outer = build(&format!("select char_length(v) from ({query}) u"));
+    let length = outer
+        .as_any()
+        .downcast_ref::<logicalop::LogicalProjection>()
+        .unwrap();
+    let row = MutRowFromValues(vec![GoAny::String(value)]);
+    assert_eq!(
+        length.Exprs[0].EvalInt(eval, row.ToRow()).unwrap(),
+        (1592, false)
+    );
+}
+
+#[test]
+fn TestUnionStringCastLengthCompact() {
+    use crate::logical_plan_builder::unionJoinFieldType;
+    use crate::task::{FieldType, PlanKind, PlanNode, TypeCode};
+
+    let field = |code, flen| FieldType {
+        code,
+        flen,
+        decimal: 0,
+        unsigned: false,
+    };
+    let null = field(TypeCode::Null, 0);
+    let text = field(TypeCode::String, -1);
+    assert_eq!(unionJoinFieldType(&text, &null), text);
+    assert_eq!(unionJoinFieldType(&null, &text), text);
+    assert_eq!(unionJoinFieldType(&null, &null), null);
+    let branch = |tp| {
+        let mut plan = PlanNode::new(PlanKind::Projection);
+        plan.schema.push(tp);
+        plan
+    };
+    let mut union = crate::planbuilder::NewPlanBuilder(&[])
+        .buildUnionAll(vec![
+            branch(field(TypeCode::String, 255)),
+            branch(text.clone()),
+            branch(field(TypeCode::Float, 22)),
+        ])
+        .unwrap();
+    let target = |plan: &PlanNode| plan.expressions[0].return_type.clone().unwrap();
+    assert_eq!(target(&union.children[0]), text);
+    union.children[0].expressions[0]
+        .return_type
+        .as_mut()
+        .unwrap()
+        .flen = 255;
+    assert_eq!(union.schema[0], text);
+    assert_eq!(target(&union.children[2]), text);
+}
+
+#[test]
 pub fn test_issue52472() {
     let sqls = [
         "select c1 from t1 union all select c1 from t2",

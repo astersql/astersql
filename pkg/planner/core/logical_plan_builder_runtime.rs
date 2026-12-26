@@ -1231,12 +1231,21 @@ fn union_join_field_type(
         .copied()
         .filter(|field_type| field_type.GetType() != expression::mysql::TypeNull)
         .collect::<Vec<_>>();
-    let mut result = if non_null.is_empty() {
-        *expression::types::NewFieldType(expression::mysql::TypeNull)
-    } else {
-        *types::field::AggFieldType(&non_null)
+    // NULL contributes nullability only. Keep the surviving type intact,
+    // including flags and length, when there is no other value type to merge.
+    let mut result = match non_null.as_slice() {
+        [] => field_types
+            .last()
+            .copied()
+            .cloned()
+            .unwrap_or_else(|| *expression::types::NewFieldType(expression::mysql::TypeNull)),
+        [only] => (**only).clone(),
+        _ => *types::field::AggFieldType(&non_null),
     };
-    if !non_null.is_empty() {
+    if non_null.len() != field_types.len() {
+        result.DelFlag(expression::mysql::NotNullFlag);
+    }
+    if non_null.len() > 1 {
         let all_unsigned = non_null
             .iter()
             .all(|field_type| expression::mysql::HasUnsignedFlag(field_type.GetFlag()));

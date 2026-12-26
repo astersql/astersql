@@ -728,6 +728,13 @@ impl PlanBuilder {
                 let old = std::mem::replace(child, PlanNode::new(PlanKind::Projection));
                 child.schema = schema.clone();
                 child.expressions = column_exprs(&old);
+                for (expr, target) in child.expressions.iter_mut().zip(&schema) {
+                    if expr.return_type.as_ref() != Some(target) {
+                        expr.name = "cast".into();
+                        expr.function_count = 1;
+                        expr.return_type = Some(target.clone());
+                    }
+                }
                 child.children = vec![old];
             }
         }
@@ -1887,6 +1894,13 @@ pub fn findColFromNaturalUsingJoin(plan: &PlanNode, column: usize) -> Option<Str
 }
 /// UNION 两侧字段类型对齐合并。
 pub fn unionJoinFieldType(left: &FieldType, right: &FieldType) -> FieldType {
+    // Compact FieldType has no NOT NULL flag. Preserve the value type verbatim.
+    if left.code == TypeCode::Null {
+        return right.clone();
+    }
+    if right.code == TypeCode::Null {
+        return left.clone();
+    }
     let mixed_integer_sign = matches!(left.code, TypeCode::Int | TypeCode::UInt)
         && matches!(right.code, TypeCode::Int | TypeCode::UInt)
         && left.unsigned != right.unsigned;
@@ -1903,9 +1917,12 @@ pub fn unionJoinFieldType(left: &FieldType, right: &FieldType) -> FieldType {
         (TypeCode::UInt, TypeCode::UInt) => TypeCode::UInt,
         _ => TypeCode::Int,
     };
+    let unspecified_string = code == TypeCode::String && (left.flen == -1 || right.flen == -1);
     FieldType {
         code,
-        flen: if mixed_integer_sign && integer_flen < 20 {
+        flen: if unspecified_string {
+            -1
+        } else if mixed_integer_sign && integer_flen < 20 {
             20
         } else {
             integer_flen
