@@ -496,7 +496,7 @@ fn default_columns(name: &str) -> Vec<columnInfo> {
             columnInfo::typed("MVIEW_ID", ColumnType::Longlong, 21).not_null(),
             columnInfo::varchar("MVIEW_NAME", 64).not_null(),
             columnInfo::typed("MVIEW_SQL_CONTENT", ColumnType::LongBlob, 0).not_null(),
-            columnInfo::varchar("MVIEW_COMMENT", 128),
+            columnInfo::varchar("MVIEW_COMMENT", 2048),
             columnInfo::typed("MVIEW_MODIFY_TIME", ColumnType::Datetime, 0).not_null(),
             columnInfo::varchar("REFRESH_METHOD", 32),
             columnInfo::varchar("REFRESH_START", 128),

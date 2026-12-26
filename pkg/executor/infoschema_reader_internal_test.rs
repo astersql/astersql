@@ -29,6 +29,7 @@ struct InternalTestSource {
     attr_privileges: Option<astersql_privilege_privileges::UserPrivileges>,
     attr_rows: Vec<Row>,
     attr_error: bool,
+    mview_comment: Option<String>,
 }
 
 impl InternalTestSource {
@@ -40,6 +41,7 @@ impl InternalTestSource {
             attr_privileges: None,
             attr_rows: Vec::new(),
             attr_error: false,
+            mview_comment: None,
         }
     }
 
@@ -125,7 +127,7 @@ impl InfoSchemaDataSource for InternalTestSource {
                 Datum::Int(11),
                 text("mv"),
                 text("select * from t"),
-                Datum::Null,
+                self.mview_comment.clone().map_or(Datum::Null, Datum::Text),
                 text("2026-10-28 00:00:00"),
                 Datum::Null,
                 Datum::Null,
@@ -221,6 +223,93 @@ fn port_bb23c55235_materialized_view_metadata_dispatch_preserves_nulls() {
             DataRequest::TiDBTableMViewDependencies,
         ]
     );
+}
+
+#[test]
+fn materialized_view_comment_metadata() {
+    use astersql_infoschema::tables::{
+        TableTables, TableTiDBMViews, buildTableMeta, table_registry,
+    };
+
+    for (table, column) in [
+        (TableTables, "TABLE_COMMENT"),
+        (TableTiDBMViews, "MVIEW_COMMENT"),
+    ] {
+        let columns = &table_registry()[table].columns;
+        let offset = columns.iter().position(|col| col.name == column).unwrap();
+        let meta = buildTableMeta(table, columns).model_meta.unwrap();
+        let field = &meta.Columns[offset].FieldType;
+        assert_eq!(field.GetType(), astersql_parser_mysql::r#type::TypeVarchar);
+        assert_eq!(field.GetFlen(), 2048);
+        assert_eq!(
+            crate::infoschema_reader::calcCharOctLength(field.GetFlen() as i32, field.GetCharset()),
+            8192
+        );
+    }
+
+    let comment = "c".repeat(2048);
+    let mut source = InternalTestSource::new();
+    source.mview_comment = Some(comment.clone());
+    let mut reader = retriever(Arc::new(source));
+    reader.table.name = TableTiDBMViews.to_owned();
+    reader.table.columns = table_registry()[TableTiDBMViews]
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(offset, col)| ColumnInfo {
+            name: col.name.to_owned(),
+            offset,
+        })
+        .collect();
+    reader.columns = vec![
+        reader
+            .table
+            .columns
+            .iter()
+            .find(|col| col.name == "MVIEW_COMMENT")
+            .unwrap()
+            .clone(),
+    ];
+    assert_eq!(reader.retrieve().unwrap(), vec![vec![Datum::Text(comment)]]);
+}
+
+#[test]
+fn materialized_view_metadata_memory_accounting() {
+    #[derive(Default)]
+    struct Tracker(Mutex<i64>);
+
+    impl crate::infoschema_reader::MemoryTracker for Tracker {
+        fn consume(&self, bytes: i64) {
+            *self.0.lock().unwrap() += bytes;
+        }
+    }
+
+    for table in ["tidb_mviews", "tidb_mlogs", "tidb_table_mview_dependencies"] {
+        let mut source = InternalTestSource::new();
+        source.mview_comment = Some("c".repeat(2048));
+        let mut reader = retriever(Arc::new(source));
+        reader.table.name = table.to_owned();
+        let tracker = Arc::new(Tracker::default());
+        reader.mem_tracker = Some(tracker.clone());
+
+        let rows = reader.retrieve().unwrap();
+        assert!(!rows.is_empty(), "{table}");
+        let bytes = *tracker.0.lock().unwrap();
+        let expected: i64 = rows
+            .iter()
+            .flatten()
+            .map(|value| match value {
+                Datum::Text(text) => text.len() as i64,
+                Datum::Int(_) => 8,
+                Datum::Null => 0,
+                other => panic!("unexpected {table} value: {other:?}"),
+            })
+            .sum();
+        assert!(expected > 0);
+        assert_eq!(bytes, expected, "{table}");
+        assert!(reader.retrieve().unwrap().is_empty());
+        assert_eq!(*tracker.0.lock().unwrap(), bytes, "{table}");
+    }
 }
 
 fn text(value: &str) -> Datum {
