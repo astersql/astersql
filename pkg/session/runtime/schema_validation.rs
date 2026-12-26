@@ -30,15 +30,17 @@ pub(super) fn checker(
     validator: Arc<validator::Validator>,
     version: i64,
     tables: Vec<i64>,
-    delta: bool,
+    mdl: bool,
+    skipped: Vec<i64>,
 ) -> astersql_kv::TransactionSchemaChecker {
     let retry = validator.schema_checker_retry_for_test();
-    let mut checker = astersql_domain::schema_checker::SchemaChecker::new(
-        Arc::new(SharedValidator(validator)),
-        version,
-        tables,
-        delta,
-    );
+    use astersql_domain::schema_checker::SchemaChecker;
+    let validator = Arc::new(SharedValidator(validator));
+    let mut checker = if mdl {
+        SchemaChecker::new_with_skipped_mdl(validator, version, tables, skipped)
+    } else {
+        SchemaChecker::new(validator, version, tables, true)
+    };
     if let Some((interval, times)) = retry {
         checker = checker.with_retry(interval, times);
     }

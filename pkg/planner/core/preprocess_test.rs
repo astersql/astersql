@@ -564,3 +564,24 @@ fn TestValidatorTableSampleRegions() {
         assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected, "{sql}");
     }
 }
+
+#[test]
+fn test_try_lockmdl_and_update_schema_if_necessary_commit_fd41804() {
+    use crate::preprocess::{is_ddl_system_table, skip_internal_read_mdl};
+    for table in [
+        "tidb_ddl_job",
+        "tidb_ddl_history",
+        "tidb_ddl_reorg",
+        "tidb_mdl_info",
+        "tidb_ddl_notifier",
+    ] {
+        assert!(is_ddl_system_table("mysql", table));
+        assert!(!is_ddl_system_table("test", table));
+    }
+    assert!(!is_ddl_system_table("mysql", "tidb_import_jobs"));
+    assert!(skip_internal_read_mdl(true, false, false, false));
+    assert!(!skip_internal_read_mdl(false, false, false, false));
+    assert!(!skip_internal_read_mdl(true, true, false, false));
+    assert!(!skip_internal_read_mdl(true, false, true, false));
+    assert!(!skip_internal_read_mdl(true, false, false, true));
+}

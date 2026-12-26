@@ -866,8 +866,9 @@ impl ConcreteSession {
         locking_table_ids: &HashSet<i64>,
     ) -> SessionResult<bool> {
         let latest_schema = self.domain.info_schema();
+        let skipped = self.session_vars.GetSkippedMDLTableIDs();
         if start_schema.SchemaMetaVersion() == latest_schema.SchemaMetaVersion()
-            || related_table_ids.is_empty()
+            || (related_table_ids.is_empty() && skipped.is_empty())
         {
             return Ok(false);
         }
@@ -879,7 +880,18 @@ impl ConcreteSession {
                 ))
             })
             .collect::<HashSet<_>>();
-        for table_id in related_table_ids {
+        let mut check_ids = related_table_ids.clone();
+        if !transaction_write_keys.is_empty() {
+            check_ids.extend(skipped.iter().copied());
+        }
+        for table_id in &check_ids {
+            if self.transaction_mdl.enabled()
+                && astersql_sessionctx_vardef::IsMDLEnabled()
+                && self.transaction_mdl.holds(*table_id)
+                && !skipped.contains(table_id)
+            {
+                continue;
+            }
             let start = start_schema
                 .TableByID(*table_id)
                 .map(|table| {
@@ -905,7 +917,10 @@ impl ConcreteSession {
                     })
                 });
             // Go includes tables accessed by locking reads in the commit schema check.
-            if !table_has_writes && !locking_table_ids.contains(table_id) {
+            if !table_has_writes
+                && !locking_table_ids.contains(table_id)
+                && (transaction_write_keys.is_empty() || !skipped.contains(table_id))
+            {
                 continue;
             }
             let latest = latest_schema
@@ -955,7 +970,43 @@ impl ConcreteSession {
     }
 
     pub(super) fn finish_transaction(&self, commit: bool) -> SessionResult<()> {
-        self.finish_transaction_with_retry(commit, true)
+        let writes = self.state.borrow_mut().internal_writes.take();
+        let skipped = self.session_vars.GetSkippedMDLTableIDs();
+        let replay = commit
+            && !skipped.is_empty()
+            && !self.session_vars.HasReadOnlySkippedMDL()
+            && writes.as_ref().is_some_and(|writes| !writes.is_empty());
+        let mut result = self.finish_transaction_with_retry(commit, !replay);
+        if replay && result.is_err() {
+            let limit = self
+                .session_vars
+                .GetSystemVar("tidb_retry_limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(astersql_sessionctx_vardef::DefTiDBRetryLimit as usize);
+            let writes = writes.unwrap();
+            for _ in 0..limit {
+                if !result
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("[kv:9007]"))
+                {
+                    break;
+                }
+                self.state.borrow_mut().pending_stats_deltas.clear();
+                self.begin_transaction(&ast::BeginStmt {
+                    Mode: "optimistic".into(),
+                    ..Default::default()
+                })?;
+                for sql in &writes {
+                    if let Err(error) = self.execute(sql) {
+                        self.finish_transaction_with_retry(false, false)?;
+                        return Err(error);
+                    }
+                }
+                self.state.borrow_mut().internal_writes = None;
+                result = self.finish_transaction_with_retry(true, false);
+            }
+        }
+        result
     }
 
     /// A DDL worker retries by reloading the Job and rechecking its owner. Raw
@@ -1098,6 +1149,7 @@ impl ConcreteSession {
                 .flatten();
             let need_min_commit_ts = commit
                 && had_transaction
+                && self.session_vars.GetSkippedMDLTableIDs().is_empty()
                 && state.guarantee_linearizability
                 && (state.enable_async_commit || state.enable_1pc);
             let was_stale = state.transaction_stale_read_ts.is_some();
@@ -1167,6 +1219,11 @@ impl ConcreteSession {
                 return Ok(());
             };
             if commit {
+                let skipped = self.session_vars.GetSkippedMDLTableIDs();
+                if !skipped.is_empty() {
+                    transaction.SetOption(kv::EnableAsyncCommit, Some(Box::new(false)));
+                    transaction.SetOption(kv::Enable1PC, Some(Box::new(false)));
+                }
                 let schema_checker = if !transaction.IsReadOnly() {
                     self.schema_validator
                         .borrow()
@@ -1193,13 +1250,16 @@ impl ConcreteSession {
                                         })
                                 })
                                 .collect::<Vec<_>>();
+                            tables.extend(skipped.iter().copied());
                             tables.sort_unstable();
                             tables.dedup();
                             super::schema_validation::checker(
                                 validator,
                                 schema.SchemaMetaVersion(),
                                 tables,
-                                !self.session_vars.TxnCtx.noNeedToRestore.EnableMDL,
+                                self.transaction_mdl.enabled()
+                                    && astersql_sessionctx_vardef::IsMDLEnabled(),
+                                skipped.clone(),
                             )
                         })
                 } else {
@@ -1333,7 +1393,11 @@ impl ConcreteSession {
                                 &conflict_keys,
                             )?));
                 if conflict {
-                    if in_restricted_sql && allow_mutation_retry && !namespace_dirty {
+                    if in_restricted_sql
+                        && allow_mutation_retry
+                        && !namespace_dirty
+                        && !self.session_vars.HasReadOnlySkippedMDL()
+                    {
                         let mutations = transaction_write_keys
                             .iter()
                             .map(|key| {
@@ -1360,6 +1424,10 @@ impl ConcreteSession {
                             .map_err(|error| {
                                 session_error("begin restricted transaction retry", error)
                             })?;
+                        if !skipped.is_empty() {
+                            retry.SetOption(kv::EnableAsyncCommit, Some(Box::new(false)));
+                            retry.SetOption(kv::Enable1PC, Some(Box::new(false)));
+                        }
                         for (key, value) in mutations {
                             match value {
                                 Some(value) => retry.Set(kv::Key(key), value),
@@ -1585,11 +1653,18 @@ impl ConcreteSession {
         state.pg_xid = None;
         state.transaction = Some(transaction);
         state.transaction_info_schema = Some(transaction_info_schema);
-        self.transaction_mdl.clear();
+        let source = self.transaction_mdl.request_source();
+        self.transaction_mdl.initialize(
+            state.transaction.as_ref().unwrap().StartTS(),
+            astersql_sessionctx_vardef::IsMDLEnabled(),
+            state.in_restricted_sql,
+            &source.1,
+        );
         self.mdl_tables.borrow_mut().clear();
         self.mdl_policy_schemas.borrow_mut().clear();
         self.mdl_databases.borrow_mut().clear();
         self.mdl_metadata_error.borrow_mut().take();
+        state.internal_writes = (state.in_restricted_sql && !pessimistic).then(Vec::new);
         state.transaction_related_table_ids.clear();
         state.transaction_locking_table_ids.clear();
         state.statement_txn_start_ts = state
@@ -3193,7 +3268,9 @@ impl ConcreteSession {
     /// 标记为内部受限 SQL 会话，使 ANALYZE 记为自动分析任务。
     pub fn SetInRestrictedSQL(&self, restricted: bool) {
         self.state.borrow_mut().in_restricted_sql = restricted;
-        self.transaction_mdl.set_restricted(restricted);
+        self.session_vars
+            .TxnCtx
+            .SetRequestSource(restricted, &self.session_vars.RequestSourceType);
     }
 
     /// Enable the materialized-view locking bypass for a restricted maintenance session.

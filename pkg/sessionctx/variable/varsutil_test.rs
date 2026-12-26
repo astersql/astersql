@@ -1347,3 +1347,85 @@ fn port_f137844d4f_system_timezone_replay_after_offset_change() {
     destination.SetSystemVar("tx_read_ts", &value).unwrap();
     assert_eq!(destination.TxnReadTS, source.TxnReadTS);
 }
+
+#[test]
+fn TestRemoveLockDDLJobsForInternalSession() {
+    use astersql_session_sessmgr::mdldef::JobMDL;
+    let mut vars = crate::session::SessionVars::default();
+    vars.TxnCtx.SetRequestSource(true, "TTL");
+    let mdl = vars.TxnCtx.noNeedToRestore.mdl.clone();
+    let jobs = || {
+        HashMap::from([(
+            1,
+            Arc::new(JobMDL {
+                ver: 20,
+                table_ids: [100].into_iter().collect(),
+            }),
+        )])
+    };
+    for (version, count) in [(10, 0), (20, 1), (30, 1)] {
+        mdl.finish_table(100, version);
+        let mut pending = jobs();
+        mdl.check_jobs(&mut pending);
+        assert_eq!(pending.len(), count);
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..200 {
+                mdl.check_jobs(&mut jobs());
+            }
+        });
+        for _ in 0..200 {
+            vars.TxnCtx.SetRequestSource(true, "TTL");
+            mdl.finish_table(100, 10);
+            vars.TxnCtx.Cleanup();
+        }
+    });
+    assert_eq!(mdl.request_source(), (false, String::new()));
+}
+
+#[test]
+fn TestSchemaDeltaCheckTableIDs() {
+    use std::sync::atomic::Ordering;
+    let mut vars = crate::session::SessionVars::default();
+    assert!(vars.GetSkippedMDLTableIDs().is_empty());
+    vars.TxnCtx
+        .noNeedToRestore
+        .CouldRetry
+        .store(true, Ordering::Release);
+    let mut table = model::TableInfo {
+        ID: 10,
+        ..Default::default()
+    };
+    let partition = table.Partition.get_or_insert_with(Default::default);
+    partition.Enable = true;
+    for id in [11, 12] {
+        partition.Definitions.push(Default::default());
+        partition.Definitions.last_mut().unwrap().ID = id;
+    }
+    vars.RecordSkippedMDL(&table, false);
+    let mut ids = vars.GetSkippedMDLTableIDs();
+    ids.sort_unstable();
+    assert_eq!(ids, [10, 11, 12]);
+    assert!(!vars.HasReadOnlySkippedMDL());
+    assert!(
+        vars.TxnCtx
+            .noNeedToRestore
+            .CouldRetry
+            .load(Ordering::Acquire)
+    );
+    table.Partition = None;
+    vars.RecordSkippedMDL(&table, true);
+    vars.RecordSkippedMDL(&table, false);
+    assert!(vars.HasReadOnlySkippedMDL());
+    assert!(
+        !vars
+            .TxnCtx
+            .noNeedToRestore
+            .CouldRetry
+            .load(Ordering::Acquire)
+    );
+    vars.TxnCtx.Cleanup();
+    assert!(!vars.HasReadOnlySkippedMDL());
+    assert!(vars.GetSkippedMDLTableIDs().is_empty());
+}

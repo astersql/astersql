@@ -121,3 +121,39 @@ fn zero_retry_limit_expires_without_calling_the_validator() {
     assert_eq!(checker.check(100), Err(SchemaCheckError::InfoSchemaExpired));
     assert!(validator.calls.lock().unwrap().is_empty());
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestSchemaCheckerSimple() {
+    use astersql_sessionctx_vardef::{IsMDLEnabled, SetEnableMDL};
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SetEnableMDL(self.0);
+        }
+    }
+    let _restore = Restore(IsMDLEnabled());
+    struct Delta;
+    impl SchemaValidator for Delta {
+        fn check(&self, _: u64, version: i64, ids: &[i64], delta: bool) -> SchemaCheckResult {
+            assert_eq!(version, 10);
+            assert!(delta);
+            assert!(ids.contains(&10));
+            if ids.contains(&20) {
+                SchemaCheckResult::Fail(None)
+            } else {
+                SchemaCheckResult::Success
+            }
+        }
+    }
+    SetEnableMDL(true);
+    let checker = SchemaChecker::new_with_skipped_mdl(Arc::new(Delta), 10, vec![10, 20], vec![10]);
+    assert_eq!(checker.check(100), Ok(()));
+    SetEnableMDL(false);
+    if !IsMDLEnabled() {
+        assert_eq!(
+            checker.check(101),
+            Err(SchemaCheckError::InfoSchemaChanged(None))
+        );
+    }
+}

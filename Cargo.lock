@@ -9381,6 +9381,7 @@ dependencies = [
  "astersql-parser-auth",
  "astersql-parser-charset",
  "astersql-planner-util-fixcontrol",
+ "astersql-session-sessmgr",
  "astersql-sessionctx-stmtctx",
  "astersql-sessionctx-vardef",
  "astersql-util-execdetails",

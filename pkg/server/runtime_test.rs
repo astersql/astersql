@@ -759,9 +759,7 @@ fn normal_ddl_plan_user_mdl_real_driver_and_domain_lifecycle() {
     );
     let table = domain.table_by_name("test", "user_mdl_target").unwrap();
     assert_eq!(table.Columns.len(), 2);
-    // The registration API accepts non-restricted sessions too. Acquire MDL
-    // through real SQL, while the production restricted pool is covered below
-    // in normal_ddl_test and must preserve Go's restricted-SQL bypass.
+    // A pessimistic internal read must participate alongside the client.
     let internal_session = astersql_session::runtime::ConcreteSession::new(domain.clone());
     internal_session.execute("CREATE TABLE internal_mdl_target (id INT PRIMARY KEY, payload VARCHAR(30)); INSERT INTO internal_mdl_target VALUES (2, 'internal')").unwrap();
     let internal_table = domain.table_by_name("test", "internal_mdl_target").unwrap();
@@ -807,7 +805,8 @@ fn normal_ddl_plan_user_mdl_real_driver_and_domain_lifecycle() {
             ),
         ])
     };
-    internal_session.execute("BEGIN").unwrap();
+    internal_session.SetInRestrictedSQL(true);
+    internal_session.execute("BEGIN PESSIMISTIC").unwrap();
     let mut internal_rows = internal_session
         .execute("SELECT * FROM internal_mdl_target")
         .unwrap();

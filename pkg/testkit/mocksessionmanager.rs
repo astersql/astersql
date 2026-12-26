@@ -53,7 +53,7 @@ struct State {
     explicit_transactions: Vec<TxnInfo>,
     connections: HashMap<u64, SessionSnapshot>,
     connection_attributes: HashMap<u64, HashMap<String, String>>,
-    internal_sessions: HashMap<u64, Option<TxnInfo>>,
+    internal_sessions: HashMap<u64, SessionSnapshot>,
     server_id: u64,
 }
 
@@ -227,7 +227,21 @@ impl MockSessionManager {
             .lock()
             .expect("session manager poisoned")
             .internal_sessions
-            .insert(id, txn_info);
+            .insert(
+                id,
+                SessionSnapshot {
+                    txn_info,
+                    ..Default::default()
+                },
+            );
+    }
+
+    pub fn StoreInternalSessionSnapshot(&self, session: SessionSnapshot) {
+        self.state
+            .lock()
+            .expect("session manager poisoned")
+            .internal_sessions
+            .insert(session.connection_id, session);
     }
 
     pub fn ContainsInternalSession(&self, id: u64) -> bool {
@@ -265,7 +279,7 @@ impl MockSessionManager {
             .expect("session manager poisoned")
             .internal_sessions
             .values()
-            .filter_map(|txn| txn.as_ref().map(|txn| txn.start_ts))
+            .filter_map(|session| session.txn_info.as_ref().map(|txn| txn.start_ts))
             .collect()
     }
 
@@ -281,8 +295,15 @@ impl MockSessionManager {
 
     pub fn CheckOldRunningTxn(&self, jobs: &mut HashSet<i64>) {
         let state = self.state.lock().expect("session manager poisoned");
-        for session in state.connections.values() {
-            jobs.retain(|job| !session.lock_ddl_jobs.contains(job));
+        let locks: Vec<_> = state
+            .connections
+            .values()
+            .chain(state.internal_sessions.values())
+            .map(|session| session.lock_ddl_jobs.clone())
+            .collect();
+        drop(state);
+        for held in locks {
+            jobs.retain(|job| !held.contains(job));
         }
     }
 

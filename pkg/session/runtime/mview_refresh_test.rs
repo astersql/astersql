@@ -5513,3 +5513,93 @@ fn test_create_unique_index_on_materialized_view_hypo() {
         query(&session, &format!("drop hypo index {name} on {table}"));
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMDLInternalSessionMViewRefreshBlocksDDL() {
+    use astersql_session_sessmgr::{
+        InfoSchemaCoordinator, InternalSession, TransactionMDL, mdldef::JobMDL,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Registry(Mutex<Vec<InternalSession>>);
+    impl InfoSchemaCoordinator for Registry {
+        fn StoreInternalSession(&self, handle: InternalSession) {
+            self.0.lock().unwrap().push(handle);
+        }
+        fn DeleteInternalSession(&self, handle: &InternalSession) {
+            self.0
+                .lock()
+                .unwrap()
+                .retain(|entry| !Arc::ptr_eq(entry, handle));
+        }
+        fn ContainsInternalSession(&self, handle: &InternalSession) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| Arc::ptr_eq(entry, handle))
+        }
+        fn InternalSessionCount(&self) -> isize {
+            self.0.lock().unwrap().len() as isize
+        }
+        fn CheckOldRunningTxn(&self, jobs: &mut HashMap<i64, Arc<JobMDL>>) {
+            let sessions = self.0.lock().unwrap().clone();
+            for session in sessions {
+                session
+                    .downcast_ref::<TransactionMDL>()
+                    .unwrap()
+                    .check_jobs(jobs);
+            }
+        }
+        fn KillNonFlashbackClusterConn(&self) {}
+    }
+    struct Probe {
+        registry: Arc<dyn InfoSchemaCoordinator>,
+        job: Arc<JobMDL>,
+        held: bool,
+    }
+    impl Probe {
+        fn blocked(&self) -> bool {
+            let mut jobs = HashMap::from([(1, self.job.clone())]);
+            self.registry.CheckOldRunningTxn(&mut jobs);
+            jobs.is_empty()
+        }
+    }
+    impl StepObserver for Probe {
+        fn on_step_start(&mut self, _: &ObserveStep, _: SystemTime) {}
+        fn on_step_end(&mut self, _: &ObserveStep, _: SystemTime, _: Option<&str>) {}
+        fn on_step_plan_rows(&mut self, _: &ObserveStep, _: Vec<Vec<String>>) {
+            assert!(self.blocked());
+            assert!(
+                self.blocked(),
+                "checking a job must not release the refresh lock"
+            );
+            self.held = true;
+        }
+    }
+    let _restore = super::normal_ddl_test::barrier_set_mdl(true);
+    let (f, session) = fixture();
+    let registry: Arc<dyn InfoSchemaCoordinator> = Arc::new(Registry::default());
+    f.domain.set_schema_coordinator(Arc::downgrade(&registry));
+    let view = f.domain.table_by_name("test", "mv_runtime").unwrap();
+    let mut probe = Probe {
+        registry,
+        held: false,
+        job: Arc::new(JobMDL {
+            ver: f.domain.info_schema().SchemaMetaVersion() + 1,
+            table_ids: [view.ID].into_iter().collect(),
+        }),
+    };
+    query(&session, "INSERT INTO src_runtime VALUES (4,2,10)");
+    run(&session, "fast", &mut probe).1.unwrap();
+    assert!(probe.held);
+    assert!(!probe.blocked());
+    assert_eq!(probe.registry.InternalSessionCount(), 0);
+    query(&session, "CREATE INDEX idx_s ON mv_runtime(s)");
+    assert_eq!(
+        query(&session, "SELECT * FROM mv_runtime ORDER BY g"),
+        vec![vec!["1", "30", "2"], vec!["2", "40", "2"]]
+    );
+}

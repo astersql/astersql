@@ -85,8 +85,13 @@ impl SchemaCoordinator {
     ///
     /// 日志打印间隔至少 10 秒，避免高频刷屏；`print` 为 true 时要求 Session 输出日志。
     pub fn check_old_running_transaction(&self, jobs: &mut HashMap<i64, JobMdl>) {
-        // 与 Go 一致，在遍历和回调期间持续持有 Session 读锁，阻止并发增删。
-        let sessions = self.sessions.read().expect("coordinator lock poisoned");
+        let sessions: Vec<_> = self
+            .sessions
+            .read()
+            .expect("coordinator lock poisoned")
+            .values()
+            .cloned()
+            .collect();
         let print = {
             let mut print_mdl_log_time = self
                 .print_mdl_log_time
@@ -98,7 +103,7 @@ impl SchemaCoordinator {
             }
             print
         };
-        for session in sessions.values() {
+        for session in sessions {
             session.remove_lock_ddl_jobs(jobs, print);
         }
     }
@@ -115,7 +120,7 @@ impl InternalSession for RegisteredMDLSession {
     fn id(&self) -> u64 {
         self.id
     }
-    fn remove_lock_ddl_jobs(&self, jobs: &mut HashMap<i64, JobMdl>, _print_log: bool) {
+    fn remove_lock_ddl_jobs(&self, jobs: &mut HashMap<i64, JobMdl>, print_log: bool) {
         let mut shared = jobs
             .iter()
             .map(|(id, job)| {
@@ -128,7 +133,7 @@ impl InternalSession for RegisteredMDLSession {
                 )
             })
             .collect();
-        self.mdl.check_jobs(&mut shared);
+        self.mdl.check_jobs_with_log(&mut shared, print_log);
         jobs.retain(|id, _| shared.contains_key(id));
     }
 }

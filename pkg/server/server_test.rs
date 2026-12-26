@@ -814,3 +814,32 @@ fn test_run_commit_13377f0() {
     assert!(crate::server::should_start_slow_query_cache());
     astersql_util_intest::InTest.store(previous, Ordering::SeqCst);
 }
+
+#[test]
+fn test_check_old_running_txn_commit_fd41804() {
+    use astersql_session_sessmgr::{
+        InfoSchemaCoordinator, InternalSession, TransactionMDL, mdldef::JobMDL,
+    };
+    let server = Server::new_test(ServerConfig::default(), Arc::new(Driver));
+    let mdl = Arc::new(TransactionMDL::default());
+    mdl.set_request_source(true, "TTL");
+    mdl.finish_table(100, 10);
+    let handle: InternalSession = mdl.clone();
+    server.StoreInternalSession(handle.clone());
+    let jobs = || {
+        HashMap::from([(
+            1,
+            Arc::new(JobMDL {
+                ver: 20,
+                table_ids: [100].into_iter().collect(),
+            }),
+        )])
+    };
+    let mut pending = jobs();
+    server.CheckOldRunningTxn(&mut pending);
+    assert!(pending.is_empty());
+    server.DeleteInternalSession(&handle);
+    let mut pending = jobs();
+    server.CheckOldRunningTxn(&mut pending);
+    assert_eq!(pending.len(), 1);
+}

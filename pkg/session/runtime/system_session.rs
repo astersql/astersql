@@ -931,6 +931,10 @@ impl jobsubmit::Session for SystemSessionLease {
                     .transaction
                     .as_mut()
                     .ok_or_else(|| sys_error("active transaction required"))?;
+                session
+                    .session_vars
+                    .TxnCtx
+                    .SetRequestSource(true, kv::InternalTxnDDL);
                 txn.SetOption(kv::RequestSourceInternal, Some(Box::new(true)));
                 txn.SetOption(
                     kv::RequestSourceType,
@@ -2220,6 +2224,10 @@ impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
                     .transaction
                     .as_mut()
                     .ok_or_else(|| sys_error("active transaction required"))?;
+                session
+                    .session_vars
+                    .TxnCtx
+                    .SetRequestSource(true, kv::InternalTxnDDL);
                 transaction.SetOption(kv::RequestSourceInternal, Some(Box::new(true)));
                 transaction.SetOption(
                     kv::RequestSourceType,

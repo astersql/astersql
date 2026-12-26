@@ -45,6 +45,15 @@ impl astersql_domain::plan_replayer::PlanReplayerTaskSource for SessionPlanRepla
                 .RequestSource()
                 .is_some_and(|source| source.RequestSourceInternal),
         );
+        if let Some(source) = context
+            .RequestSource()
+            .filter(|source| source.RequestSourceInternal && !source.RequestSourceType.is_empty())
+        {
+            self.0
+                .session_vars
+                .TxnCtx
+                .SetRequestSource(true, &source.RequestSourceType);
+        }
         let args: Vec<_> = args
             .iter()
             .map(|value| SqlArg::String((*value).into()))
@@ -717,8 +726,8 @@ impl ConcreteSession {
         ))
     }
 
-    fn record_statement_metric(&self, statement: &dyn ast::Node) {
-        let statement_type = if statement.as_any().is::<ast::CreateTableStmt>() {
+    fn statement_label(statement: &dyn ast::Node) -> Option<&'static str> {
+        if statement.as_any().is::<ast::CreateTableStmt>() {
             Some("CreateTable")
         } else if let Some(insert) = statement.as_any().downcast_ref::<ast::InsertStmt>() {
             Some(if insert.IsReplace {
@@ -736,8 +745,11 @@ impl ConcreteSession {
             Some("Prepare")
         } else {
             None
-        };
-        if let Some(statement_type) = statement_type {
+        }
+    }
+
+    fn record_statement_metric(&self, statement: &dyn ast::Node) {
+        if let Some(statement_type) = Self::statement_label(statement) {
             astersql_metrics::executor::IncStatementCounter(statement_type, "", "default");
         }
     }
@@ -1713,6 +1725,36 @@ impl ConcreteSession {
         statement: &dyn ast::Node,
         statement_sql: Option<&str>,
     ) -> SessionResult<Option<ConcreteRecordSet>> {
+        struct RestoreReadOnly<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for RestoreReadOnly<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _read_only = RestoreReadOnly(
+            &self.mdl_read_only,
+            self.mdl_read_only
+                .replace(ast::util::IsReadOnly(statement, true)),
+        );
+        if !self.state.borrow().in_restricted_sql {
+            let label = if self
+                .state
+                .borrow()
+                .transaction
+                .as_ref()
+                .is_some_and(|txn| txn.Valid() && txn.IsPipelined())
+            {
+                "pdml"
+            } else {
+                match Self::statement_label(statement) {
+                    Some(label) => label,
+                    None => statement_sql
+                        .and_then(|sql| sql.split_whitespace().next())
+                        .unwrap_or_default(),
+                }
+            };
+            self.session_vars.TxnCtx.SetRequestSource(false, label);
+        }
         let redact = self.check_masked_reads(statement)?;
         if redact {
             self.session_vars.StmtCtx.SetRedactDiagnostics();
@@ -1720,6 +1762,22 @@ impl ConcreteSession {
         self.state.borrow_mut().redact_masked_diagnostics |= redact;
         let result = self.execute_statement_inner(statement, statement_sql);
         let mut state = self.state.borrow_mut();
+        if result.is_ok() && state.internal_writes.is_some() {
+            if statement.as_any().is::<ast::InsertStmt>()
+                || statement.as_any().is::<ast::UpdateStmt>()
+                || statement.as_any().is::<ast::DeleteStmt>()
+            {
+                if let Some(sql) = statement_sql {
+                    state.internal_writes.as_mut().unwrap().push(sql.to_owned());
+                } else {
+                    state.internal_writes = None;
+                }
+            } else if statement.as_any().is::<ast::RollbackStmt>()
+                || statement.as_any().is::<ast::SavepointStmt>()
+            {
+                state.internal_writes = None;
+            }
+        }
         if redact {
             state.masked_transaction = state.transaction.as_ref().map(|txn| txn.StartTS());
         }

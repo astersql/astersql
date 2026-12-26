@@ -263,11 +263,11 @@ pub struct TxnCtxNoNeedToRestore {
     unchangedKeys: Mutex<HashMap<Vec<u8>, bool>>,
     pub PessimisticCacheHit: i32,
     pub StatementCount: i32,
-    pub CouldRetry: bool,
+    pub CouldRetry: AtomicBool,
     pub IsPessimistic: bool,
     tdmLock: Mutex<()>,
     pub EnableMDL: bool,
-    relatedTableForMDL: Option<HashMap<i64, i64>>,
+    pub mdl: Arc<astersql_session_sessmgr::TransactionMDL>,
     pub CurrentStmtPessimisticLockCache: HashMap<String, Vec<u8>>,
 }
 /// 单表在事务中的行数/字节变化增量。
@@ -286,6 +286,12 @@ pub struct SavepointRecord {
 }
 
 impl TransactionContext {
+    pub fn SetRequestSource(&self, internal: bool, source: &str) {
+        self.noNeedToRestore
+            .mdl
+            .set_request_source(internal, source);
+    }
+
     pub fn SetStartTS(&self, ts: u64) {
         self.noNeedToRestore.StartTS.store(ts, Ordering::Release);
     }
@@ -369,7 +375,7 @@ impl TransactionContext {
         self.needToRestore.TableDeltaMap.clear();
         self.needToRestore.pessimisticLockCache.clear();
         self.noNeedToRestore.CurrentStmtPessimisticLockCache.clear();
-        self.noNeedToRestore.relatedTableForMDL = None;
+        self.noNeedToRestore.mdl.clear();
         self.noNeedToRestore.Savepoints.clear();
         self.noNeedToRestore.IsStaleness = false;
         self.noNeedToRestore.EnableMDL = false;
@@ -893,6 +899,29 @@ impl Default for SessionVars {
     }
 }
 impl SessionVars {
+    pub fn RecordSkippedMDL(&self, table: &model::TableInfo, read_only: bool) {
+        if read_only {
+            self.TxnCtx
+                .noNeedToRestore
+                .CouldRetry
+                .store(false, Ordering::Release);
+        }
+        let partitions = table
+            .GetPartitionInfo()
+            .into_iter()
+            .flat_map(|p| p.Definitions.iter().map(|d| d.ID));
+        self.TxnCtx
+            .noNeedToRestore
+            .mdl
+            .record_skipped(std::iter::once(table.ID).chain(partitions), read_only);
+    }
+    pub fn GetSkippedMDLTableIDs(&self) -> Vec<i64> {
+        self.TxnCtx.noNeedToRestore.mdl.skipped_ids()
+    }
+    pub fn HasReadOnlySkippedMDL(&self) -> bool {
+        self.TxnCtx.noNeedToRestore.mdl.has_read_only_skip()
+    }
+
     pub fn add_hypo_index(&self, db: &str, index: model::HypoIndexInfo) -> Result<(), String> {
         let mut all = self.HypoIndexes.write().unwrap();
         let indexes = all

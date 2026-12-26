@@ -25,6 +25,7 @@ use super::{ConcreteSession, quote_argument};
 /// Owns one executable session for a TTL scan or delete worker. The concrete
 /// session is thread confined, so each worker must construct its own adapter.
 pub struct TtlWorkerSqlSession {
+    _registration: Option<super::session::InternalMDLRegistration>,
     session: ConcreteSession,
     state: SessionState,
     reusable: bool,
@@ -33,7 +34,9 @@ pub struct TtlWorkerSqlSession {
 
 impl TtlWorkerSqlSession {
     pub fn new(session: ConcreteSession) -> Self {
+        session.SetInRestrictedSQL(true);
         Self {
+            _registration: session.register_internal_mdl(),
             session,
             state: SessionState::default(),
             reusable: true,
@@ -67,6 +70,10 @@ impl WorkerSession for TtlWorkerSqlSession {
 
     fn execute(&mut self, sql: &str, args: &[Datum]) -> Result<Vec<Row>, SessionError> {
         let sql = bind_ttl_parameters(sql, args)?;
+        self.session
+            .session_vars
+            .TxnCtx
+            .SetRequestSource(true, astersql_kv::InternalTxnTTL);
         let result_sets = self
             .session
             .execute(&sql)

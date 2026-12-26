@@ -644,7 +644,8 @@ impl RefreshMaterializedViewExec {
         let maintenance = ConcreteSession::new(self.session.domain.clone());
         let history = ConcreteSession::new(self.session.domain.clone());
         let _collectors = InternalCollectorGuard::attach(&maintenance);
-        maintenance.state.borrow_mut().in_restricted_sql = true;
+        maintenance.SetInRestrictedSQL(true);
+        let _registration = maintenance.register_internal_mdl();
         maintenance.SetInMViewMaintenance(true);
         history.state.borrow_mut().in_restricted_sql = true;
         sql(&maintenance, &format!("USE {}", ident(&database)))?;
@@ -729,6 +730,21 @@ impl RefreshMaterializedViewExec {
                     step(observer, &steps[0], || {
                         sql(&maintenance, "BEGIN PESSIMISTIC")?;
                         transaction_started = Some(transaction_start);
+                        maintenance
+                            .session_vars
+                            .TxnCtx
+                            .SetRequestSource(true, kv::InternalTxnMViewMaintenance);
+                        // Fast refresh writes through a physical plan, bypassing SQL name resolution.
+                        maintenance
+                            .mdl_stats_table(&database, &table.Name.O)
+                            .filter(|(_, pinned)| {
+                                pinned.ID == table.ID && pinned.Revision == table.Revision
+                            })
+                            .ok_or_else(|| {
+                                SessionError::new(
+                                    "Information schema is changed: refresh target changed",
+                                )
+                            })?;
                         Ok(())
                     })?;
                     let locked = timed_step(

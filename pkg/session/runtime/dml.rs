@@ -1130,6 +1130,23 @@ impl ConcreteSession {
                     ))
                 })
                 .collect::<HashSet<_>>();
+            let skipped = self.session_vars.GetSkippedMDLTableIDs();
+            if !skipped.is_empty() {
+                transaction.SetOption(kv::EnableAsyncCommit, Some(Box::new(false)));
+                transaction.SetOption(kv::Enable1PC, Some(Box::new(false)));
+                if let Some(validator) = self.schema_validator.borrow().clone() {
+                    let mut ids = related_table_ids.clone();
+                    ids.extend(skipped.iter().copied());
+                    let checker = super::schema_validation::checker(
+                        validator,
+                        start_schema.SchemaMetaVersion(),
+                        ids.into_iter().collect(),
+                        astersql_sessionctx_vardef::IsMDLEnabled(),
+                        skipped,
+                    );
+                    transaction.SetOption(kv::SchemaChecker, Some(Box::new(checker)));
+                }
+            }
             let schema_check = self.transaction_schema_changed(
                 &start_schema,
                 &related_table_ids,

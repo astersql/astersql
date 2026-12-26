@@ -185,6 +185,100 @@ fn test_import_from_select_cleanup() {
         });
         check_import_dir_empty(&import_dir).unwrap();
 
+        use crate as importer;
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct CleanupStats(Mutex<Vec<(i64, i64)>>);
+        impl importer::TableImporterService for CleanupStats {
+            fn RuntimeConfig(&self) -> importer::ImportRuntimeConfig {
+                unreachable!()
+            }
+            fn NewEncodingTable(
+                &self,
+                _: &importer::LoadDataController,
+            ) -> Result<Arc<dyn astersql_lightning_backend_encode::Table>, String> {
+                unreachable!()
+            }
+            fn NewBackend(
+                &self,
+                _: &importer::LoadDataController,
+                _: &std::path::Path,
+            ) -> Result<Arc<dyn astersql_lightning_backend::Backend>, String> {
+                unreachable!()
+            }
+            fn RegionSplitSizeKeys(&self) -> Result<(i64, i64), String> {
+                unreachable!()
+            }
+            fn NewParser(
+                &self,
+                _: &importer::LoadDataController,
+                _: &importer::Chunk,
+            ) -> Result<Box<dyn astersql_lightning_mydump::Parser + Send>, String> {
+                unreachable!()
+            }
+            fn EstimateParquetReaderMemory(
+                &self,
+                _: &importer::LoadDataController,
+                _: &str,
+            ) -> Result<i64, String> {
+                unreachable!()
+            }
+            fn MakeTableRegions(
+                &self,
+                _: &importer::LoadDataController,
+                _: i64,
+            ) -> Result<Vec<importer::TableRegion>, String> {
+                unreachable!()
+            }
+            fn EstimateCompactionThreshold(&self, _: i64) -> i64 {
+                unreachable!()
+            }
+            fn ImportedKVCount(&self, _: &astersql_lightning_backend::ClosedEngine) -> i64 {
+                unreachable!()
+            }
+            fn DiskCapacity(&self, _: &std::path::Path) -> Result<u64, String> {
+                unreachable!()
+            }
+            fn CheckDiskQuota(
+                &self,
+                _: &dyn astersql_lightning_backend::Backend,
+                _: i64,
+            ) -> importer::DiskQuotaState {
+                unreachable!()
+            }
+            fn FlushAndImportLargeEngines(
+                &self,
+                _: &dyn astersql_lightning_backend::Backend,
+                _: &[i32],
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+            fn RebaseAllocatorBases(
+                &self,
+                _: &std::collections::HashMap<astersql_lightning_backend_kv::AllocatorType, i64>,
+                _: &importer::Plan,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+            fn RemoteChecksumTableBySQL(
+                &self,
+                _: &importer::Plan,
+                _: usize,
+                _: i32,
+            ) -> Result<importer::RemoteChecksum, importer::RemoteChecksumError> {
+                unreachable!()
+            }
+            fn FlushTableStats(&self, table: i64, rows: i64) -> Result<(), String> {
+                self.0.lock().unwrap().push((table, rows));
+                Ok(())
+            }
+            fn AllocatorMaximums(
+                &self,
+            ) -> std::collections::HashMap<astersql_lightning_backend_kv::AllocatorType, i64>
+            {
+                unreachable!()
+            }
+        }
         let required_fragments = [
             "t.cleanup(tidb::restore_func());",
             "tidb::update_global(|config| config.temp_dir = t.temp_dir());",
@@ -219,6 +313,14 @@ fn test_import_from_select_cleanup() {
                 .count(),
             "the import root must be checked before and after the failed import"
         );
+        check_import_dir_empty(&import_dir).unwrap();
+        let stats = CleanupStats::default();
+        let table = astersql_meta_model::TableInfo {
+            ID: 42,
+            ..Default::default()
+        };
+        crate::FlushTableStats(table.ID, 3, &stats).unwrap();
+        assert_eq!(*stats.0.lock().unwrap(), [(table.ID, 3)]);
     }
     assert_eq!(
         original_temp_dir,

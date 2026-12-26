@@ -182,6 +182,9 @@ pub(super) struct SessionState {
     /// An IMPORT worker sees only its snapshot-validated source definitions.
     pub(super) import_query_schema: Option<SchemaRef>,
     /// Non-temporary physical tables written or locked by the transaction.
+    // Restricted optimistic DML can retry a framework-table conflict only
+    // by recomputing the write against the new row, not copying stale KV bytes.
+    pub(super) internal_writes: Option<Vec<String>>,
     pub(super) transaction_related_table_ids: HashSet<i64>,
     pub(super) schema_write_tokens: HashMap<String, Arc<()>>,
     pub(super) transaction_locking_table_ids: HashSet<i64>,
@@ -524,6 +527,7 @@ impl Default for SessionState {
             pending_create_jobs: Vec::new(),
             transaction_info_schema: None,
             import_query_schema: None,
+            internal_writes: None,
             transaction_related_table_ids: HashSet::new(),
             schema_write_tokens: HashMap::new(),
             transaction_locking_table_ids: HashSet::new(),
@@ -744,6 +748,7 @@ pub struct ConcreteSessionInner {
     pub(super) schema_validator: RefCell<Option<Arc<astersql_infoschema_isvalidator::Validator>>>,
     pub(super) mdl_metadata_error: RefCell<Option<String>>,
     pub(super) mdl_databases: RefCell<HashMap<i64, Arc<astersql_infoschema::infoschema::DBInfo>>>,
+    pub(super) mdl_read_only: std::cell::Cell<bool>,
     pub(super) mdl_autocommit_write: std::cell::Cell<bool>,
     pub(super) mdl_policy_schemas: RefCell<HashMap<i64, (i64, SchemaRef)>>,
     pub(super) mdl_tables: RefCell<
@@ -1635,7 +1640,7 @@ impl ConcreteSession {
         let state = self.state.borrow();
         astersql_sessionctx_vardef::IsMDLEnabled()
             && (state.transaction.is_some() || self.mdl_autocommit_write.get())
-            && !state.in_restricted_sql
+            && (state.transaction.is_none() || self.transaction_mdl.enabled())
             && state.transaction_stale_read_ts.is_none()
             && !state.current_statement_is_stale
             && state.snapshot_read_ts.is_none()
@@ -1675,7 +1680,17 @@ impl ConcreteSession {
                 name.to_lowercase()
             },
         );
+        let internal = self.state.borrow().in_restricted_sql;
+        let framework =
+            internal && astersql_planner_core::preprocess::is_ddl_system_table(database, name);
+        let read_only = self.mdl_read_only.get() && !self.mdl_autocommit_write.get();
         if let Some(table) = self.mdl_tables.borrow().get(&key) {
+            if framework
+                && !read_only
+                && table.1.TempTableType == astersql_meta_model::TempTableNone
+            {
+                self.session_vars.RecordSkippedMDL(&table.1, false);
+            }
             return Some(table.clone());
         }
         let initial = self
@@ -1694,7 +1709,48 @@ impl ConcreteSession {
         if initial.1.TempTableType == astersql_meta_model::TempTableLocal {
             return Some(initial);
         }
-        let skip_lock = initial.1.TempTableType == astersql_meta_model::TempTableGlobal;
+        let temporary = initial.1.TempTableType == astersql_meta_model::TempTableGlobal;
+        let skip_lock = temporary || framework;
+        if framework && !read_only && !temporary {
+            self.session_vars.RecordSkippedMDL(&initial.1, false);
+        }
+        if internal && !skip_lock {
+            let state = self.state.borrow();
+            let bulk = self
+                .session_vars
+                .GetSystemVar("tidb_dml_type")
+                .is_some_and(|v| v.eq_ignore_ascii_case("bulk"));
+            if astersql_planner_core::preprocess::skip_internal_read_mdl(
+                read_only,
+                state.transaction_pessimistic,
+                bulk,
+                state
+                    .transaction
+                    .as_ref()
+                    .is_some_and(|txn| txn.Valid() && txn.IsPipelined()),
+            ) {
+                if self.transaction_mdl.holds(initial.1.ID) {
+                    return Some(initial);
+                }
+                if !self.transaction_mdl.was_skipped(initial.1.ID) {
+                    let db = astersql_infoschema::CiString::new(database);
+                    if let Some((old, latest)) = state
+                        .transaction_info_schema
+                        .as_ref()
+                        .and_then(|schema| schema.SchemaByName(&db))
+                        .zip(self.domain.info_schema().SchemaByName(&db))
+                        && old.read_only != latest.read_only
+                    {
+                        *self.mdl_metadata_error.borrow_mut() = Some(format!(
+                            "Information schema is changed: public schema {database} read only state has changed"
+                        ));
+                        return None;
+                    }
+                }
+                self.session_vars.RecordSkippedMDL(&initial.1, true);
+                return Some(initial);
+            }
+        }
         if !skip_lock {
             self.transaction_mdl.begin_table(initial.1.ID);
         }
@@ -1761,6 +1817,21 @@ impl ConcreteSession {
                     return None;
                 }
             }
+        }
+        if let Some(attached) = self
+            .mdl_tables
+            .borrow()
+            .values()
+            .find(|(_, t)| t.ID == table.ID)
+        {
+            if attached.1.Revision != table.Revision {
+                self.transaction_mdl.remove_table(table.ID);
+                *self.mdl_metadata_error.borrow_mut() = Some(format!(
+                    "Information schema is changed: table {database}.{name} has changed"
+                ));
+                return None;
+            }
+            return Some(attached.clone());
         }
         if let Some(db) = schema.SchemaByName(&astersql_infoschema::CiString::new(database)) {
             self.mdl_databases.borrow_mut().insert(table.DBID, db);
@@ -1972,10 +2043,11 @@ impl ConcreteSession {
                 mview_plan_rows: RefCell::new(Vec::new()),
                 instance_plan_cache,
                 state: RefCell::new(state),
-                transaction_mdl: Arc::new(Default::default()),
+                transaction_mdl: session_vars.TxnCtx.noNeedToRestore.mdl.clone(),
                 schema_validator: RefCell::new(None),
                 mdl_metadata_error: RefCell::new(None),
                 mdl_databases: RefCell::new(HashMap::new()),
+                mdl_read_only: std::cell::Cell::new(true),
                 mdl_autocommit_write: std::cell::Cell::new(false),
                 source_commit_ts: RefCell::default(),
                 mdl_tables: RefCell::new(HashMap::new()),
@@ -4369,4 +4441,27 @@ pub(super) fn has_new_column_id(
     new.Columns
         .iter()
         .any(|c| c.State == astersql_meta_model::StatePublic && !public.contains(&c.ID))
+}
+
+/// Internal sessions created outside SystemSessionPool need the same
+/// census lifetime as a borrowed pool session, including on unwinding.
+pub(super) struct InternalMDLRegistration {
+    coordinator: Arc<dyn astersql_session_sessmgr::InfoSchemaCoordinator>,
+    handle: astersql_session_sessmgr::InternalSession,
+}
+impl Drop for InternalMDLRegistration {
+    fn drop(&mut self) {
+        self.coordinator.DeleteInternalSession(&self.handle);
+    }
+}
+impl ConcreteSession {
+    pub(super) fn register_internal_mdl(&self) -> Option<InternalMDLRegistration> {
+        let coordinator = self.domain.schema_coordinator()?;
+        let handle: astersql_session_sessmgr::InternalSession = self.transaction_mdl();
+        coordinator.StoreInternalSession(handle.clone());
+        Some(InternalMDLRegistration {
+            coordinator,
+            handle,
+        })
+    }
 }

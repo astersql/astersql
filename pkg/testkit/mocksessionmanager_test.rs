@@ -150,3 +150,27 @@ fn test_delete_internal_session_commit_7981253() {
     manager.DeleteInternalSession(7981253);
     assert_eq!(*observed.lock().unwrap(), [false, false]);
 }
+
+#[test]
+fn test_check_old_running_txn_commit_fd41804() {
+    let manager = MockSessionManager::default();
+    manager.StoreConnection(
+        1,
+        SessionSnapshot {
+            lock_ddl_jobs: HashSet::from([1]),
+            ..Default::default()
+        },
+    );
+    manager.StoreInternalSessionSnapshot(SessionSnapshot {
+        connection_id: 2,
+        lock_ddl_jobs: HashSet::from([2]),
+        ..Default::default()
+    });
+    let mut jobs = HashSet::from([1, 2, 3]);
+    manager.CheckOldRunningTxn(&mut jobs);
+    assert_eq!(jobs, HashSet::from([3]));
+    manager.DeleteInternalSession(2);
+    jobs.insert(2);
+    manager.CheckOldRunningTxn(&mut jobs);
+    assert!(jobs.contains(&2));
+}

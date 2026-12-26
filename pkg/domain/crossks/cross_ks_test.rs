@@ -681,6 +681,29 @@ fn test_manager() {
         coordinator.store_internal_session(session.clone());
         assert!(coordinator.contains_internal_session(42));
         assert!(coordinator.internal_session_count() >= 1);
+        let mdl = Arc::new(astersql_session_sessmgr::TransactionMDL::default());
+        mdl.set_request_source(true, "DDL");
+        coordinator.store_internal_session(Arc::new(crate::RegisteredMDLSession {
+            id: 43,
+            mdl: mdl.clone(),
+        }));
+        let jobs = || {
+            HashMap::from([(
+                1,
+                crate::JobMdl {
+                    version: 20,
+                    table_ids: [100].into_iter().collect(),
+                },
+            )])
+        };
+        mdl.record_skipped([100], true);
+        let mut pending = jobs();
+        coordinator.check_old_running_transaction(&mut pending);
+        assert_eq!(pending.len(), 1);
+        mdl.finish_table(100, 10);
+        coordinator.check_old_running_transaction(&mut pending);
+        assert!(pending.is_empty());
+        coordinator.delete_internal_session(43);
         coordinator.delete_internal_session(42);
         assert_eq!(coordinator.internal_session_count(), 0);
 

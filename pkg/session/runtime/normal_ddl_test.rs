@@ -1870,7 +1870,7 @@ fn crossks_align_normal_ddl_coordinator_fences_user_and_internal_transactions() 
 }
 
 #[test]
-fn normal_ddl_plan_user_mdl_real_internal_pool_preserves_go_restricted_bypass() {
+fn normal_ddl_plan_user_mdl_real_internal_pool_skips_only_read_only_scans() {
     use super::system_session::{SystemSessionCallbacks, transaction_mdl};
     use astersql_infoschema_issyncer::InfoSchemaCoordinator;
     struct RestoreMdl(bool);
@@ -1911,7 +1911,7 @@ fn normal_ddl_plan_user_mdl_real_internal_pool_preserves_go_restricted_bypass() 
         domain: Arc::downgrade(&f.domain),
         internal: internal.clone(),
     };
-    lease.query("BEGIN").unwrap();
+    lease.query("BEGIN OPTIMISTIC").unwrap();
     assert_eq!(
         lease.query("SELECT * FROM test.normal_ddl_target").unwrap(),
         vec![vec!["1".to_owned(), "internal-held".to_owned()]]
@@ -1927,8 +1927,41 @@ fn normal_ddl_plan_user_mdl_real_internal_pool_preserves_go_restricted_bypass() 
     coordinator.CheckOldRunningTxn(&mut jobs);
     assert!(
         jobs.contains_key(&77),
-        "Go RemoveLockDDLJobs skips the real pool's InRestrictedSQL sessions"
+        "optimistic internal read should not block DDL"
     );
+    lease
+        .query("DELETE FROM test.normal_ddl_target WHERE id = -1")
+        .unwrap();
+    coordinator.CheckOldRunningTxn(&mut jobs);
+    assert!(
+        jobs.is_empty(),
+        "even an empty internal delete must hold MDL"
+    );
+    let mut system_jobs = std::collections::HashMap::new();
+    for (job, table) in [(78, "tidb_import_jobs"), (79, "tidb_ddl_job")] {
+        let id = f.domain.table_by_name("mysql", table).unwrap().ID;
+        system_jobs.insert(
+            job,
+            astersql_infoschema_issyncer::JobMDL {
+                Ver: f.domain.info_schema().SchemaMetaVersion() + 1,
+                TableIDs: [id].into_iter().collect(),
+            },
+        );
+    }
+    lease
+        .query("SELECT count(*) FROM mysql.tidb_import_jobs")
+        .unwrap();
+    coordinator.CheckOldRunningTxn(&mut system_jobs);
+    assert_eq!(system_jobs.len(), 2);
+    lease
+        .query("DELETE FROM mysql.tidb_import_jobs WHERE id = -1")
+        .unwrap();
+    lease
+        .query("DELETE FROM mysql.tidb_ddl_job WHERE job_id = -1")
+        .unwrap();
+    coordinator.CheckOldRunningTxn(&mut system_jobs);
+    assert!(!system_jobs.contains_key(&78));
+    assert!(system_jobs.contains_key(&79));
     let id = lease.session_id();
     lease.query("COMMIT").unwrap();
     drop(lease);
@@ -4889,14 +4922,14 @@ fn normal_ddl_plan_schema_barrier_unsynced_nodes_prevent_history_and_restart_rec
     second.Close();
 }
 
-struct BarrierMdlRestore(bool, bool);
+pub(super) struct BarrierMdlRestore(bool, bool);
 impl Drop for BarrierMdlRestore {
     fn drop(&mut self) {
         astersql_sessionctx_vardef::SetEnableMDL(self.0);
         astersql_ddl_schemaver::SetMDLEnabled(self.1);
     }
 }
-fn barrier_set_mdl(enabled: bool) -> BarrierMdlRestore {
+pub(super) fn barrier_set_mdl(enabled: bool) -> BarrierMdlRestore {
     let restore = BarrierMdlRestore(
         astersql_sessionctx_vardef::IsMDLEnabled(),
         astersql_ddl_schemaver::IsMDLEnabled(),
@@ -4917,6 +4950,16 @@ fn barrier_wait_for(mut predicate: impl FnMut() -> bool) {
 }
 #[test]
 fn normal_ddl_plan_schema_barrier_mdl_old_transaction_and_second_node_hold_history() {
+    run_mdl_barrier(false);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMDLInternalSessionBlocksDDL() {
+    run_mdl_barrier(true);
+}
+
+fn run_mdl_barrier(internal: bool) {
     let _serial = NORMAL_SCHEMA_RUNTIME_TEST_LOCK.lock().unwrap();
     use astersql_ddl_schemaver::{
         Context, DDLAllSchemaVersionsByJob, EtcdClient, MemoryEtcdClient, NewEtcdSyncer,
@@ -4987,7 +5030,11 @@ fn normal_ddl_plan_schema_barrier_mdl_old_transaction_and_second_node_hold_histo
         }
         rows
     };
-    user_query("BEGIN");
+    old.SetInRestrictedSQL(internal);
+    user_query("BEGIN OPTIMISTIC");
+    if internal {
+        user_query("INSERT INTO test.normal_ddl_target VALUES (2,'internal')");
+    }
     assert_eq!(
         user_query("SELECT payload FROM test.normal_ddl_target WHERE id=1")[0][0],
         "mdl existing row"
@@ -5057,7 +5104,15 @@ fn normal_ddl_plan_schema_barrier_mdl_old_transaction_and_second_node_hold_histo
         "old real SQL transaction must prevent local MDL publication"
     );
     assert!(f.reader().get_history_ddl_job(99502).unwrap().is_none());
-    user_query("ROLLBACK");
+    if internal {
+        user_query("COMMIT");
+        assert_eq!(
+            user_query("SELECT payload FROM test.normal_ddl_target WHERE id=2")[0][0],
+            "internal"
+        );
+    } else {
+        user_query("ROLLBACK");
+    }
     barrier_wait_for(|| {
         client
             .Get(
@@ -6166,4 +6221,253 @@ fn cancelled_pending_schema_read_only_restores_writes() {
             .state,
         JobState::RollbackDone
     );
+}
+
+#[allow(non_snake_case)]
+mod internal_mdl {
+    use super::super::{ConcreteSession, mview_refresh_test::query};
+    use super::*;
+
+    fn sessions() -> (Fixture, ConcreteSession, ConcreteSession, BarrierMdlRestore) {
+        let f = Fixture::new();
+        let restore = barrier_set_mdl(true);
+        let writer = ConcreteSession::new(f.domain.clone());
+        writer.SetInRestrictedSQL(true);
+        let ddl = ConcreteSession::new(f.domain.clone());
+        (f, writer, ddl, restore)
+    }
+
+    #[test]
+    fn TestMDLInternalSessionDoesNotBlockDDLSystemTableDDL() {
+        let _lock = NORMAL_SCHEMA_RUNTIME_TEST_LOCK.lock().unwrap();
+        let (f, writer, ddl, _restore) = sessions();
+        query(&writer, "begin optimistic");
+        for (table, key) in [
+            ("tidb_ddl_job", "job_id"),
+            ("tidb_ddl_reorg", "job_id"),
+            ("tidb_mdl_info", "job_id"),
+            ("tidb_ddl_notifier", "ddl_job_id"),
+        ] {
+            query(
+                &writer,
+                &format!("delete from mysql.{table} where {key} = -1"),
+            );
+        }
+        query(
+            &writer,
+            "insert into mysql.tidb_ddl_history(job_id,db_name,table_name) values (999991,'test','t')",
+        );
+        for name in [
+            "tidb_ddl_job",
+            "tidb_ddl_reorg",
+            "tidb_mdl_info",
+            "tidb_ddl_notifier",
+            "tidb_ddl_history",
+        ] {
+            let id = f.domain.table_by_name("mysql", name).unwrap().ID;
+            assert!(!writer.transaction_mdl().holds(id));
+            assert!(writer.session_vars.GetSkippedMDLTableIDs().contains(&id));
+        }
+        query(
+            &ddl,
+            "alter table mysql.tidb_ddl_history add column mdl_test_col int",
+        );
+        query(&writer, "rollback");
+        query(
+            &ddl,
+            "insert into mysql.tidb_ddl_history(job_id,db_name,table_name) values (999994,'test','init')",
+        );
+        query(&writer, "set tidb_retry_limit=2");
+        query(&writer, "begin optimistic");
+        query(
+            &writer,
+            "select db_name from mysql.tidb_ddl_history where job_id=999994",
+        );
+        assert!(!writer.session_vars.HasReadOnlySkippedMDL());
+        query(
+            &ddl,
+            "update mysql.tidb_ddl_history set table_name='concurrent' where job_id=999994",
+        );
+        query(
+            &writer,
+            "update mysql.tidb_ddl_history set db_name='retried' where job_id=999994",
+        );
+        query(&writer, "commit");
+        assert_eq!(
+            query(
+                &ddl,
+                "select db_name,table_name from mysql.tidb_ddl_history where job_id=999994"
+            ),
+            vec![vec!["retried", "concurrent"]]
+        );
+    }
+
+    #[test]
+    fn TestMDLInternalSessionDDLSystemTableWriteValidatedAtCommit() {
+        let _lock = NORMAL_SCHEMA_RUNTIME_TEST_LOCK.lock().unwrap();
+        let (_f, writer, ddl, _restore) = sessions();
+        for sql in [
+            "set tidb_retry_limit=0",
+            "set tidb_enable_1pc=1",
+            "set tidb_enable_async_commit=1",
+            "begin optimistic",
+            "insert into mysql.tidb_ddl_history(job_id,db_name,table_name) values (999992,'test','t')",
+        ] {
+            query(&writer, sql);
+        }
+        query(
+            &ddl,
+            "alter table mysql.tidb_ddl_history add column mdl_commit_col int",
+        );
+        assert!(
+            writer
+                .execute("commit")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Information schema is changed")
+        );
+        assert!(
+            query(
+                &ddl,
+                "select job_id from mysql.tidb_ddl_history where job_id=999992"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn TestMDLInternalSessionReadOnlyDoesNotBlockDDLAndValidatesWrite() {
+        let _lock = NORMAL_SCHEMA_RUNTIME_TEST_LOCK.lock().unwrap();
+        let (f, writer, ddl, _restore) = sessions();
+        query(&ddl, "create table mysql.mdl_sys_ro(a int)");
+        query(&ddl, "create table test.t_w(a int)");
+        query(&ddl, "create table test.t_rw(a int)");
+        query(&writer, "set tidb_retry_limit=2");
+        query(&writer, "begin optimistic");
+        for name in ["test.normal_ddl_target", "mysql.mdl_sys_ro"] {
+            query(&writer, &format!("select * from {name}"));
+            query(&ddl, &format!("alter table {name} add column b int"));
+        }
+        assert!(writer.session_vars.HasReadOnlySkippedMDL());
+        assert!(!writer.transaction_mdl().holds(f.table));
+        query(&writer, "insert into test.t_w values (1)");
+        assert!(
+            writer
+                .execute("commit")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Information schema is changed")
+        );
+        assert_eq!(query(&ddl, "select count(*) from test.t_w")[0][0], "0");
+        query(&writer, "set tidb_retry_limit=0");
+        query(&writer, "begin optimistic");
+        query(&ddl, "alter table test.t_rw add column b int");
+        query(&writer, "insert into test.t_rw(a) values (1)");
+        query(&writer, "select * from test.t_rw");
+        assert!(!writer.session_vars.HasReadOnlySkippedMDL());
+        query(&writer, "commit");
+        assert_eq!(
+            query(&ddl, "select a from test.t_rw where b is null")[0][0],
+            "1"
+        );
+    }
+
+    #[test]
+    fn TestMDLInternalSessionPessimisticSystemWriteDoesNotFailOnUserTableSchemaUpgrade() {
+        let _lock = NORMAL_SCHEMA_RUNTIME_TEST_LOCK.lock().unwrap();
+        let (f, writer, ddl, _restore) = sessions();
+        query(
+            &ddl,
+            "create table mysql.mdl_sys_meta(id int primary key,v int)",
+        );
+        query(&ddl, "insert into mysql.mdl_sys_meta values (1,0)");
+        query(&writer, "set tidb_retry_limit=0");
+        query(&writer, "begin pessimistic");
+        query(
+            &writer,
+            "insert into mysql.tidb_ddl_history(job_id,db_name,table_name) values (999993,'test','normal_ddl_target')",
+        );
+        query(
+            &ddl,
+            "alter table test.normal_ddl_target add column extra int",
+        );
+        query(
+            &writer,
+            "insert into test.normal_ddl_target(id,payload) values (1,'10')",
+        );
+        query(&writer, "commit");
+        query(&writer, "begin pessimistic");
+        query(
+            &writer,
+            "select v from mysql.mdl_sys_meta where id=1 for update",
+        );
+        assert!(
+            writer
+                .transaction_mdl()
+                .holds(f.domain.table_by_name("mysql", "mdl_sys_meta").unwrap().ID)
+        );
+        query(
+            &ddl,
+            "alter table test.normal_ddl_target add column extra2 int",
+        );
+        query(
+            &writer,
+            "insert into test.normal_ddl_target(id,payload) values (2,'20')",
+        );
+        query(&writer, "update mysql.mdl_sys_meta set v=1 where id=1");
+        query(&writer, "commit");
+        assert_eq!(
+            query(
+                &ddl,
+                "select id,payload from test.normal_ddl_target where extra is null and extra2 is null order by id"
+            ),
+            vec![vec!["1", "10"], vec!["2", "20"]]
+        );
+        assert_eq!(query(&ddl, "select v from mysql.mdl_sys_meta")[0][0], "1");
+    }
+
+    #[test]
+    fn TestPanicOnRollbackKilledTxn() {
+        let _lock = NORMAL_SCHEMA_RUNTIME_TEST_LOCK.lock().unwrap();
+        let (_f, writer, ddl, _restore) = sessions();
+        query(&writer, "begin optimistic");
+        writer.session_vars.TxnCtx.SetRequestSource(true, "TTL");
+        query(&writer, "select * from test.normal_ddl_target");
+        assert!(writer.session_vars.HasReadOnlySkippedMDL());
+        assert_eq!(
+            writer.transaction_mdl().request_source(),
+            (true, "TTL".into())
+        );
+        query(
+            &writer,
+            "insert into test.normal_ddl_target values (1,'one')",
+        );
+        // ConcreteSession is thread-confined. Hold its enclosing lock across
+        // both calls, just as a Go caller can hold TxnCtxMu.
+        let locked = std::sync::Mutex::new(writer);
+        let writer = locked.lock().unwrap();
+        writer.finish_transaction(true).unwrap();
+        assert!(!writer.session_vars.HasReadOnlySkippedMDL());
+        assert_eq!(
+            writer.transaction_mdl().request_source(),
+            (false, String::new())
+        );
+        writer.SetInRestrictedSQL(false);
+        query(&writer, "begin optimistic");
+        query(
+            &writer,
+            "insert into test.normal_ddl_target values (2,'two')",
+        );
+        assert_eq!(
+            writer.transaction_mdl().request_source(),
+            (false, "Insert".into())
+        );
+        writer.finish_transaction(false).unwrap();
+        assert_eq!(
+            query(&ddl, "select count(*) from test.normal_ddl_target")[0][0],
+            "1"
+        );
+    }
 }

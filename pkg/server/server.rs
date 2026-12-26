@@ -786,7 +786,7 @@ pub struct Server {
     advertised_status_check: Mutex<Option<astersql_server_internal::advertisedstatus::CheckHandle>>,
     connection_workers: Mutex<Vec<JoinHandle<()>>>,
     normal_closed: Mutex<NormalCloseCache>,
-    internal_sessions: Mutex<HashMap<usize, u64>>,
+    internal_sessions: Mutex<HashMap<usize, (u64, Option<InternalSession>)>>,
     capability: AtomicU32,
     health: AtomicBool,
     running: AtomicBool,
@@ -1932,7 +1932,7 @@ impl Server {
         self.internal_sessions
             .lock()
             .expect("internal sessions lock poisoned")
-            .insert(identity, start_ts);
+            .insert(identity, (start_ts, None));
     }
 
     /// 是否已登记该内部会话。
@@ -1965,7 +1965,7 @@ impl Server {
             .lock()
             .expect("internal sessions lock poisoned")
             .values()
-            .copied()
+            .map(|(ts, _)| *ts)
             .collect()
     }
 
@@ -2253,7 +2253,10 @@ fn internal_session_identity(session: &InternalSession) -> usize {
 
 impl InfoSchemaCoordinator for Server {
     fn StoreInternalSession(&self, session: InternalSession) {
-        self.store_internal_session(internal_session_identity(&session), 0);
+        self.internal_sessions
+            .lock()
+            .expect("internal sessions lock poisoned")
+            .insert(internal_session_identity(&session), (0, Some(session)));
     }
 
     fn DeleteInternalSession(&self, session: &InternalSession) {
@@ -2272,9 +2275,36 @@ impl InfoSchemaCoordinator for Server {
         &self,
         jobs: &mut HashMap<i64, Arc<astersql_session_sessmgr::mdldef::JobMDL>>,
     ) {
-        for connection in self.clients.read().expect("clients lock poisoned").values() {
+        let clients: Vec<_> = self
+            .clients
+            .read()
+            .expect("clients lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for connection in clients {
             if let Some(mdl) = connection.transaction_mdl() {
-                mdl.check_jobs(jobs);
+                mdl.check_jobs_with_log(jobs, true);
+            }
+        }
+        // Looking at a transaction can block. Release the pool registry first.
+        let sessions: Vec<_> = self
+            .internal_sessions
+            .lock()
+            .expect("internal sessions lock poisoned")
+            .values()
+            .filter_map(|(_, session)| session.clone())
+            .collect();
+        for session in sessions {
+            if let Some(mdl) = session.downcast_ref::<astersql_session_sessmgr::TransactionMDL>() {
+                mdl.check_jobs_with_log(jobs, true);
+            } else if let Some(vars) =
+                session.downcast_ref::<astersql_sessionctx_variable::session::SessionVars>()
+            {
+                vars.TxnCtx
+                    .noNeedToRestore
+                    .mdl
+                    .check_jobs_with_log(jobs, true);
             }
         }
     }

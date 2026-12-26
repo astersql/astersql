@@ -178,6 +178,8 @@ pub struct TxnContextState {
     pub is_pessimistic: bool,
     pub isolation: Option<IsolationLevel>,
     pub could_retry: bool,
+    pub mdl_request_source: (bool, String),
+    pub skipped_mdl_tables: std::collections::BTreeMap<i64, bool>,
     pub has_history: bool,
     pub is_staleness: bool,
     pub current_stmt_lock_cache: bool,
@@ -382,6 +384,9 @@ pub struct CommitOptions {
     pub pipelined_noop: bool,
     pub schema_version: u64,
     pub check_schema_by_delta: bool,
+    pub skipped_mdl_table_ids: Vec<i64>,
+    pub enable_async_commit: bool,
+    pub enable_one_pc: bool,
     pub related_physical_table_ids: Vec<i64>,
     pub temporary_table_ids: Vec<i64>,
     pub install_temporary_table_filter: bool,
@@ -510,7 +515,10 @@ impl BaseTxnContextProvider {
         self.enter_new_txn_type = enter;
         self.info_schema = Some(self.runtime.latest_info_schema());
         let scope = self.runtime.configured_txn_scope();
+        let session = self.runtime.session();
+        let mdl_request_source = (session.restricted_sql, session.request_source_type.clone());
         self.runtime.session_mut().txn = TxnContextState {
+            mdl_request_source,
             txn_scope: scope,
             info_schema_version: self
                 .info_schema
@@ -873,16 +881,32 @@ impl BaseTxnContextProvider {
             }
         }
         let temporary_table_ids = session.temporary_table_ids.clone();
-        let related_physical_table_ids = session
+        let mut related_physical_table_ids: Vec<_> = session
             .table_delta_ids
             .iter()
             .copied()
             .filter(|id| !temporary_table_ids.contains(id))
             .collect();
+        let skipped_mdl_table_ids: Vec<_> = session
+            .txn
+            .skipped_mdl_tables
+            .keys()
+            .copied()
+            .filter(|id| !temporary_table_ids.contains(id))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        related_physical_table_ids.extend(skipped_mdl_table_ids.iter().copied());
+        related_physical_table_ids.retain(|id| seen.insert(*id));
+        let needs_two_phase = !skipped_mdl_table_ids.is_empty();
         let options = CommitOptions {
             pipelined_noop: session.pipelined,
             schema_version,
-            check_schema_by_delta: !session.enable_mdl,
+            check_schema_by_delta: !session.enable_mdl
+                || !astersql_sessionctx_vardef::IsMDLEnabled()
+                || needs_two_phase,
+            skipped_mdl_table_ids,
+            enable_async_commit: session.enable_async_commit && !needs_two_phase,
+            enable_one_pc: session.enable_one_pc && !needs_two_phase,
             related_physical_table_ids,
             temporary_table_ids,
             install_temporary_table_filter: session.temporary_table_count != 0,

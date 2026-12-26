@@ -26,7 +26,7 @@ impl InternalSession for BlockingSession {
 }
 
 #[test]
-fn deleting_a_session_waits_for_an_in_progress_mdl_check() {
+fn deleting_a_session_does_not_wait_for_an_in_progress_mdl_check() {
     let coordinator = Arc::new(new_schema_coordinator());
     let (entered_tx, entered_rx) = mpsc::sync_channel(0);
     let release = Arc::new(Barrier::new(2));
@@ -52,19 +52,18 @@ fn deleting_a_session_waits_for_an_in_progress_mdl_check() {
             .expect("test must still observe deletion completion");
     });
 
-    let deletion_finished_during_callback =
-        match deleted_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(()) => true,
-            Err(RecvTimeoutError::Timeout) => false,
-            Err(RecvTimeoutError::Disconnected) => panic!("deletion worker disconnected"),
-        };
+    let deletion_finished_during_callback = match deleted_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(()) => true,
+        Err(RecvTimeoutError::Timeout) => false,
+        Err(RecvTimeoutError::Disconnected) => panic!("deletion worker disconnected"),
+    };
     release.wait();
     checker.join().expect("MDL check worker must not panic");
     deleter.join().expect("deletion worker must not panic");
 
     assert!(
-        !deletion_finished_during_callback,
-        "Go keeps the coordinator read lock through each Session callback"
+        deletion_finished_during_callback,
+        "MDL callbacks must run outside the registry lock"
     );
     assert_eq!(coordinator.internal_session_count(), 0);
 }

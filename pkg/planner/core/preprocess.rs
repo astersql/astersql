@@ -1759,6 +1759,29 @@ pub fn implicit_mlog_mdl(
     (id != 0).then_some(id)
 }
 
+/// DDL and the MDL syncer must be able to update their own bookkeeping
+/// during upgrades. Other mysql tables use the ordinary locking policy.
+pub fn is_ddl_system_table(db: &str, table: &str) -> bool {
+    db.eq_ignore_ascii_case("mysql")
+        && matches!(
+            table.to_ascii_lowercase().as_str(),
+            "tidb_ddl_job"
+                | "tidb_ddl_reorg"
+                | "tidb_ddl_history"
+                | "tidb_mdl_info"
+                | "tidb_ddl_notifier"
+        )
+}
+
+pub fn skip_internal_read_mdl(
+    read_only: bool,
+    pessimistic: bool,
+    bulk: bool,
+    pipelined: bool,
+) -> bool {
+    read_only && !pessimistic && !bulk && !pipelined
+}
+
 /// 尝试加 MDL 并在需要时刷新 schema。
 pub fn tryLockMDLAndUpdateSchemaIfNecessary(
     table: &TableInfo,

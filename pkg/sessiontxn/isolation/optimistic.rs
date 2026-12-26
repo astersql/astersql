@@ -162,6 +162,7 @@ fn IsPointGetCandidate(plan: &dyn PlanInspection) -> bool {
 pub fn IsOptimisticTxnRetryable(session: &crate::SessionState, enter: EnterNewTxnType) -> bool {
     if enter == EnterNewTxnType::Default
         || session.pipelined
+        || session.txn.skipped_mdl_tables.values().any(|ro| *ro)
         || session.retry_limit == 0
         || session.snapshot_ts != 0
     {

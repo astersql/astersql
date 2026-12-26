@@ -86,6 +86,7 @@ pub struct SchemaChecker {
     schema_version: i64,
     /// 本事务涉及的表 ID。
     related_table_ids: Vec<i64>,
+    skipped_mdl_ids: Vec<i64>,
     /// 是否按 delta（增量）方式检查。
     check_by_delta: bool,
     /// Unknown 时的退避间隔（默认 500ms）。
@@ -106,10 +107,22 @@ impl SchemaChecker {
             validator,
             schema_version,
             related_table_ids,
+            skipped_mdl_ids: Vec::new(),
             check_by_delta,
             retry_interval: Duration::from_millis(500),
             retry_times: 10,
         }
+    }
+
+    pub fn new_with_skipped_mdl(
+        validator: Arc<dyn SchemaValidator>,
+        version: i64,
+        related: Vec<i64>,
+        skipped: Vec<i64>,
+    ) -> Self {
+        let mut checker = Self::new(validator, version, related, !skipped.is_empty());
+        checker.skipped_mdl_ids = skipped;
+        checker
     }
 
     /// 覆盖重试间隔与次数（测试或调优用）。
@@ -134,7 +147,11 @@ impl SchemaChecker {
             match self.validator.check(
                 txn_ts,
                 schema_version,
-                &self.related_table_ids,
+                if !self.skipped_mdl_ids.is_empty() && astersql_sessionctx_vardef::IsMDLEnabled() {
+                    &self.skipped_mdl_ids
+                } else {
+                    &self.related_table_ids
+                },
                 self.check_by_delta,
             ) {
                 SchemaCheckResult::Success => return Ok(()),
