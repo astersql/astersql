@@ -52,6 +52,16 @@ fn TestSlowQueryInMemoryOriginalQuery() {
     let mut tk = slow_query_testkit();
     tk.MustExec("set tidb_slow_log_threshold=0", Vec::new());
     tk.MustExec("set @@session.tidb_redact_log=on", Vec::new());
+    for (predicate, count) in [
+        ("binary column_name = 'In_memory_original_query'", "2"),
+        ("lower(column_name) = 'unredacted_query'", "0"),
+    ] {
+        tk.MustQuery(
+            &format!("select count(*) from information_schema.columns where table_name in ('SLOW_QUERY', 'CLUSTER_SLOW_QUERY') and {predicate}"),
+            Vec::new(),
+        )
+        .Check(Rows(&[count]));
+    }
     tk.MustQuery("select 123456789", Vec::new())
         .Check(Rows(&["123456789"]));
     let sql = "select query, in_memory_original_query from information_schema.slow_query where in_memory_original_query = 'select 123456789'";

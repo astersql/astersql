@@ -677,12 +677,22 @@ fn index_usage_table_lists_supported_indexes_and_filters() {
         rows.iter()
             .any(|r| r == &["test", "infoschema_string_pk", "primary"])
     );
-    tk.MustQuery(
-        "select table_schema, table_name, index_name \
-         from information_schema.tidb_index_usage where index_name='IDX_VALUE'",
-        Vec::new(),
-    )
-    .Check(RowsWithSep("|", &["test|infoschema_index_usage|idx_value"]));
+    for (value, expected) in [
+        ("'IDX_VALUE'", Rows(&[])),
+        (
+            "'IDX_VALUE' collate utf8mb4_general_ci",
+            RowsWithSep("|", &["test|infoschema_index_usage|idx_value"]),
+        ),
+        (
+            "'idx_value'",
+            RowsWithSep("|", &["test|infoschema_index_usage|idx_value"]),
+        ),
+    ] {
+        tk.MustQuery(
+            &format!("select table_schema, table_name, index_name from information_schema.tidb_index_usage where index_name={value}"),
+            Vec::new(),
+        ).Check(expected);
+    }
     tk.MustQuery(
         "select table_schema, table_name, index_name \
          from information_schema.tidb_index_usage where table_name='missing_table'",
@@ -1252,4 +1262,75 @@ fn infoschema_ddl_jobs_job_id_lower_bound() {
         assert_eq!(result.is_empty(), bound > newest);
     }
     tk.MustExec("deallocate prepare bound_query", vec![]);
+}
+
+#[test]
+fn primary_constraint_schema_uses_stored_spelling() {
+    let (store, _domain) = CreateMockStoreAndDomainWithoutSystemSchemasForTest();
+    let mut tk = TestKit::new(store);
+    for (table, db) in [("table_constraints", "Db0"), ("key_column_usage", "Db1")] {
+        tk.MustExec(&format!("create database {db}"), Vec::new());
+        for name in ["t1", "t2"] {
+            tk.MustExec(
+                &format!("create table {db}.{name} (id int primary key)"),
+                Vec::new(),
+            );
+        }
+        let sql = format!(
+            "select constraint_name, table_schema from information_schema.{table} where constraint_name='PRIMARY' and table_schema="
+        );
+        let lower = db.to_lowercase();
+        tk.MustQuery(&format!("{sql}'{lower}'"), Vec::new())
+            .Check(Rows(&[]));
+        let row = format!("PRIMARY {db}");
+        for value in [
+            format!("'{db}'"),
+            format!("'{lower}' collate utf8mb4_general_ci"),
+        ] {
+            tk.MustQuery(&format!("{sql}{value}"), Vec::new())
+                .Check(Rows(&[&row, &row]));
+        }
+    }
+}
+
+#[test]
+fn information_schema_column_name_collation() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    tk.MustExec("use test", Vec::new());
+    tk.MustExec("create table t (s set('a','bc','def','ghij'))", Vec::new());
+    for (value, expected) in [
+        ("'s'", Rows(&["s 13"])),
+        ("'S'", Rows(&[])),
+        ("'S' collate utf8mb4_general_ci", Rows(&["s 13"])),
+    ] {
+        tk.MustQuery(&format!("select column_name, character_maximum_length from information_schema.columns where table_schema=database() and table_name='t' and column_name={value}"), Vec::new()).Check(expected);
+    }
+    for (predicate, expected) in [
+        ("lower(column_name)=lower('S')", Rows(&["s"])),
+        ("column_name=lower('S')", Rows(&["s"])),
+        ("table_name='t' and table_name in ('t','B')", Rows(&["s"])),
+        ("table_name='T'", Rows(&[])),
+    ] {
+        tk.MustQuery(&format!("select column_name from information_schema.columns where table_schema='test' and table_name='t' and {predicate}"), Vec::new()).Check(expected);
+    }
+}
+
+#[test]
+fn system_column_filters_use_stored_names() {
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let tk = TestKit::new(store);
+    tk.MustQuery("select count(*) from information_schema.columns where table_name='SLOW_QUERY' and column_name='Has_more_results'", Vec::new()).Check(Rows(&["1"]));
+    tk.MustQuery(
+        "select column_type, character_maximum_length, character_octet_length
+         from information_schema.columns where table_schema='INFORMATION_SCHEMA'
+         and ((table_name='TABLES' and column_name='TABLE_COMMENT')
+           or (table_name='TIDB_MVIEWS' and column_name='MVIEW_COMMENT'))
+         order by table_name",
+        Vec::new(),
+    )
+    .Check(Rows(&[
+        "varchar(2048) 2048 8192",
+        "varchar(2048) 2048 8192",
+    ]));
 }

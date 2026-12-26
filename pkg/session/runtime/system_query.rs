@@ -162,6 +162,116 @@ fn show_result_fields(
         .collect()
 }
 
+fn info_schema_filter_columns(table: &str) -> &'static [&'static str] {
+    use astersql_planner_core as planner;
+    match table {
+        "tables" => planner::InfoSchemaTablesExtractor::EXTRACTABLE_COLUMNS,
+        "columns" => planner::InfoSchemaColumnsExtractor::EXTRACTABLE_COLUMNS,
+        "table_constraints" => planner::InfoSchemaTableConstraintsExtractor::EXTRACTABLE_COLUMNS,
+        "key_column_usage" => planner::InfoSchemaKeyColumnUsageExtractor::EXTRACTABLE_COLUMNS,
+        "tidb_index_usage" => planner::InfoSchemaTiDBIndexUsageExtractor::EXTRACTABLE_COLUMNS,
+        "statistics" => planner::InfoSchemaStatisticsExtractor::EXTRACTABLE_COLUMNS,
+        "partitions" => planner::InfoSchemaPartitionsExtractor::EXTRACTABLE_COLUMNS,
+        "views" => planner::InfoSchemaViewsExtractor::EXTRACTABLE_COLUMNS,
+        "tidb_indexes" => planner::InfoSchemaIndexesExtractor::EXTRACTABLE_COLUMNS,
+        "check_constraints" => planner::InfoSchemaCheckConstraintsExtractor::EXTRACTABLE_COLUMNS,
+        "tidb_check_constraints" => {
+            planner::InfoSchemaTiDBCheckConstraintsExtractor::EXTRACTABLE_COLUMNS
+        }
+        "referential_constraints" => planner::InfoSchemaReferConstExtractor::EXTRACTABLE_COLUMNS,
+        "schemata" => planner::InfoSchemaSchemataExtractor::EXTRACTABLE_COLUMNS,
+        "sequences" => planner::InfoSchemaSequenceExtractor::EXTRACTABLE_COLUMNS,
+        "tidb_mviews" => planner::InfoSchemaTiDBMViewsExtractor::EXTRACTABLE_COLUMNS,
+        "tidb_mlogs" => planner::InfoSchemaTiDBMLogsExtractor::EXTRACTABLE_COLUMNS,
+        "tidb_table_mview_dependencies" => {
+            planner::InfoSchemaTiDBTableMViewDependenciesExtractor::EXTRACTABLE_COLUMNS
+        }
+        _ => &[],
+    }
+}
+
+// The direct virtual-table path bypasses logical predicate pushdown. Recheck
+// names against the original row here too, keeping other simple filters intact.
+fn matches_info_schema_where(
+    columns: &[&str],
+    row: &HashMap<String, Option<String>>,
+    predicate: &ast::ExprNode,
+) -> bool {
+    use super::relational_value::relational_expression_value;
+    use ast::ExprKind as E;
+
+    fn is_name(columns: &[&str], expr: &ast::ExprNode) -> bool {
+        match &expr.Kind {
+            E::Column(column) => {
+                columns.contains(&column.Name.L.as_str()) && !column.Name.L.ends_with("_id")
+            }
+            E::Parentheses(inner) | E::Collate { Expr: inner, .. } => is_name(columns, inner),
+            E::Cast { Expr, Tp, .. } if Tp.GetCharset() == "binary" => is_name(columns, Expr),
+            E::Function { FnName, Args, .. }
+                if matches!(FnName.L.as_str(), "lower" | "upper") && Args.len() == 1 =>
+            {
+                is_name(columns, &Args[0])
+            }
+            _ => false,
+        }
+    }
+    fn collation(expr: &ast::ExprNode) -> Option<&str> {
+        match &expr.Kind {
+            E::Collate { Collation, .. } => Some(Collation),
+            E::Parentheses(inner) => collation(inner),
+            E::Cast { Tp, .. } if Tp.GetCharset() == "binary" => Some("binary"),
+            _ => None,
+        }
+    }
+
+    let (name, values, negate) = match &predicate.Kind {
+        E::Parentheses(inner) => return matches_info_schema_where(columns, row, inner),
+        E::Binary { Op, L, R } if Op.eq_ignore_ascii_case("and") => {
+            return matches_info_schema_where(columns, row, L)
+                && matches_info_schema_where(columns, row, R);
+        }
+        E::Binary { Op, L, R } if Op.eq_ignore_ascii_case("or") => {
+            return matches_info_schema_where(columns, row, L)
+                || matches_info_schema_where(columns, row, R);
+        }
+        E::Binary { Op, L, R } if matches!(Op.as_str(), "=" | "==" | "!=" | "<>") => {
+            let (name, value) = if is_name(columns, L) {
+                (L, R)
+            } else if is_name(columns, R) {
+                (R, L)
+            } else {
+                return row_matches_simple_where(row, predicate);
+            };
+            (
+                name.as_ref(),
+                std::slice::from_ref(value.as_ref()),
+                matches!(Op.as_str(), "!=" | "<>"),
+            )
+        }
+        E::InList {
+            Expr, List, Not, ..
+        } if is_name(columns, Expr) => (Expr.as_ref(), List.as_slice(), *Not),
+        _ => return row_matches_simple_where(row, predicate),
+    };
+    let Ok(Some(actual)) = relational_expression_value(name, row) else {
+        return false;
+    };
+    let collate = collation(name)
+        .or_else(|| values.iter().find_map(collation))
+        .unwrap_or("utf8mb4_bin");
+    let comparator = astersql_util_collate::GetCollatorWithCollate(true, collate);
+    let mut has_null = false;
+    for value in values {
+        match relational_expression_value(value, row) {
+            Ok(Some(expected)) if comparator.Compare(&actual, &expected) == 0 => return !negate,
+            Ok(Some(_)) => {}
+            Ok(None) => has_null = true,
+            Err(_) => return row_matches_simple_where(row, predicate),
+        }
+    }
+    negate && !has_null
+}
+
 fn project_virtual_rows_with_evaluator(
     statement: &ast::SelectStmt,
     available_columns: &[&str],
@@ -302,6 +412,12 @@ fn project_virtual_rows_with_evaluator(
                     Err(error) => Some(Err(error)),
                 })
                 .collect::<SessionResult<Vec<_>>>()?;
+        } else if let Some(source) = sources.first()
+            && matches!(source.Source.Schema.L.as_str(), "" | "information_schema")
+            && !info_schema_filter_columns(&source.Source.Name.L).is_empty()
+        {
+            let columns = info_schema_filter_columns(&source.Source.Name.L);
+            rows.retain(|row| matches_info_schema_where(columns, row, predicate));
         } else {
             rows.retain(|row| row_matches_simple_where(row, predicate));
         }
@@ -1945,10 +2061,33 @@ impl ConcreteSession {
                 rows,
             )?));
         }
+        // Catalog and privilege lookup use folded names. Only restore the
+        // stored spelling after visibility checks, for metadata name filters.
+        let schema_names = (self.sql_dialect() == ast::SqlDialect::MySQL
+            && !info_schema_filter_columns(table_name).is_empty())
+        .then(|| {
+            let mut names = self
+                .domain
+                .info_schema()
+                .AllSchemas()
+                .into_iter()
+                .map(|db| (db.name.lower.clone(), db.name.original.clone()))
+                .collect::<HashMap<_, _>>();
+            names.insert("information_schema".into(), "INFORMATION_SCHEMA".into());
+            names
+        });
         let metadata_catalog = self
             .metadata_catalog()?
             .into_iter()
             .filter(|((database, table), _)| self.information_schema_table_visible(database, table))
+            .map(|((database, name), table)| {
+                if let Some(names) = &schema_names {
+                    let database = names.get(&database).cloned().unwrap_or(database);
+                    ((database, table.Name.O.clone()), table)
+                } else {
+                    ((database, name), table)
+                }
+            })
             .collect::<SessionMetadataCatalog>();
         // The default PG namespace is public, while storage and privileges use
         // the current native database. Apply this after physical privilege checks.
@@ -2292,6 +2431,12 @@ impl ConcreteSession {
                     &["CATALOG_NAME", "SCHEMA_NAME", "OPTIONS"],
                     rows,
                 )?));
+            }
+            if let Some(names) = &schema_names {
+                databases = databases
+                    .into_iter()
+                    .map(|db| names.get(&db.to_lowercase()).cloned().unwrap_or(db))
+                    .collect();
             }
             let rows = databases
                 .into_iter()

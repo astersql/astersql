@@ -761,3 +761,92 @@ fn infoschema_table_name_like_honors_custom_escape() {
         vec![vec!["abc#x".to_owned()], vec!["abc_def".to_owned()]]
     );
 }
+
+#[test]
+fn info_schema_id_predicate_is_not_rechecked() {
+    let _guard = MEMTABLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let mut tk = TestKit::new(store);
+    must_exec(&mut tk, "create table test.exact_id_filter (a int)");
+    let ids = query_scalars(
+        &tk,
+        "select tidb_table_id from information_schema.tables where table_schema='test' and table_name='exact_id_filter'",
+    );
+    assert_eq!(ids.len(), 1);
+    for suffix in ["", " and table_name='exact_id_filter'"] {
+        let sql = format!(
+            "select table_name from information_schema.tables where tidb_table_id={}{suffix}",
+            ids[0]
+        );
+        assert_eq!(query_scalars(&tk, &sql), ["exact_id_filter"]);
+        let plan = tk
+            .MustQuery(&format!("explain format='brief' {sql}"), Vec::new())
+            .Rows();
+        let mut selection = false;
+        for row in &plan {
+            if row[0].contains("Selection") {
+                selection = true;
+                assert!(
+                    !row[4].to_ascii_lowercase().contains("tidb_table_id"),
+                    "{row:?}"
+                );
+            }
+        }
+        assert_eq!(selection, !suffix.is_empty(), "{sql}: {plan:?}");
+    }
+}
+
+#[test]
+fn info_schema_name_equality_collation() {
+    let _guard = MEMTABLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (store, _domain) = CreateMockStoreAndDomain();
+    let tk = TestKit::new(store);
+    for (predicate, count) in [
+        ("table_name='tables'", "0"),
+        ("table_name='TABLES_PRIV'", "0"),
+        ("table_name='tables' and table_name<>'tables'", "0"),
+        ("table_name in ('tables','TABLES_PRIV')", "0"),
+        ("table_name='tables' collate utf8mb4_bin", "0"),
+        ("table_name='TABLES'", "1"),
+        ("table_name between 'TABLES' and 'TABLES'", "1"),
+        ("lower(table_name)='tables'", "1"),
+        ("table_name='tables' collate utf8mb4_general_ci", "1"),
+    ] {
+        assert_eq!(
+            query_scalars(
+                &tk,
+                format!("select count(*) from information_schema.tables where {predicate}")
+            ),
+            [count],
+            "{predicate}"
+        );
+    }
+
+    let mut expected = astersql_infoschema::tables::table_registry()
+        .values()
+        .map(|table| table.name.to_lowercase())
+        .collect::<Vec<_>>();
+    expected.sort();
+    for (value, names) in [
+        ("'INFORMATION_SCHEMA'", expected.as_slice()),
+        ("'information_schema'", &[][..]),
+        (
+            "'information_schema' collate utf8mb4_general_ci",
+            expected.as_slice(),
+        ),
+    ] {
+        let mut rows = tk.MustQuery(&format!("select lower(table_name) from information_schema.tables where table_schema={value}"), Vec::new()).Rows();
+        rows.sort();
+        assert_eq!(
+            rows,
+            names
+                .iter()
+                .map(|name| vec![name.clone()])
+                .collect::<Vec<_>>()
+        );
+    }
+}

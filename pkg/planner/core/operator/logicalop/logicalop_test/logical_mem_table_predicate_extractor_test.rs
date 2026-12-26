@@ -390,6 +390,21 @@ fn TestTikvRegionPeersExtractor() {
 #[test]
 fn TestColumns() {
     let mut extractor = InfoSchemaColumnsExtractor::NewInfoSchemaColumnsExtractor();
+    for predicates in [
+        vec![Predicate::Eq("column_name".into(), text("t"))],
+        vec![Predicate::Eq("column_name".into(), text("T"))],
+        vec![Predicate::Eq("table_schema".into(), text("TEST"))],
+        vec![Predicate::Eq("table_name".into(), text("TEST"))],
+        vec![Predicate::Eq("table_name".into(), text("a"))],
+        vec![
+            Predicate::In("table_name".into(), vec![text("TEST"), text("t")]),
+            Predicate::In("column_name".into(), vec![text("A"), text("b")]),
+        ],
+    ] {
+        assert_eq!(extractor.ExtractPredicates(&predicates), predicates);
+    }
+    assert!(extractor.Base.Has("column_name", "a"));
+    assert!(!extractor.Base.Has("column_name", "c"));
     extractor.ExtractPredicates(&[
         Predicate::Eq("table_schema".into(), text("Test")),
         Predicate::In("table_name".into(), vec![text("t1"), text("t2")]),

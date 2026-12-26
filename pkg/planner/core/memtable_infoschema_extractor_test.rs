@@ -114,3 +114,75 @@ fn test_info_schema_ddl_job_id_extractor() {
     ex.ExtractPredicates(&[table, ge(42)]);
     assert_eq!(ex.ExplainInfo(), "table_name:[t], min_job_id:42");
 }
+
+#[test]
+fn test_extract_commit_c4994b2() {
+    use super::memtable_infoschema_extractor::*;
+    use crate::{Predicate::*, PredicateValue::*};
+
+    let id = Eq(TidbTableID.into(), I64(42));
+    let name = Eq(TableName.into(), String("TABLES".into()));
+    let schema = In(
+        TableSchema.into(),
+        vec![String("Db0".into()), String("Db1".into())],
+    );
+    let pattern = Like(TableName.into(), "TA%".into());
+    let other = Gt("table_rows".into(), I64(3));
+    let mut tables = InfoSchemaTablesExtractor::default();
+    assert!(tables.ExtractPredicates(&[id.clone()]).is_empty());
+    assert_eq!(
+        tables.ExtractPredicates(&[
+            name.clone(),
+            id,
+            pattern.clone(),
+            schema.clone(),
+            other.clone(),
+            name.clone(),
+        ]),
+        [pattern, other.clone(), name.clone(), schema, name.clone()]
+    );
+    assert!(tables.HasTableName("tables"));
+    assert!(tables.HasTableSchema("db0"));
+    assert!(!tables.HasTableSchema("db2"));
+    assert_eq!(
+        tables.ExtractPredicates(&[
+            name.clone(),
+            other.clone(),
+            Eq(TableName.into(), String("x".into()))
+        ]),
+        [other]
+    );
+    assert!(tables.Base.SkipRequest);
+    assert_eq!(tables.ExtractPredicates(&[name.clone()]), [name]);
+    assert!(!tables.Base.SkipRequest);
+
+    let mut partitions = InfoSchemaPartitionsExtractor::default();
+    let part = Eq(PartitionName.into(), String("P0".into()));
+    assert_eq!(
+        partitions.ExtractPredicates(&[
+            In(TidbPartitionID.into(), vec![I64(11), I64(12)]),
+            part.clone()
+        ]),
+        [part]
+    );
+    let log = Eq(MLogID.into(), I64(7));
+    let view = Eq(MViewID.into(), I64(8));
+    let base = Eq(BaseTableID.into(), I64(9));
+    assert!(
+        InfoSchemaTiDBMViewsExtractor::default()
+            .ExtractPredicates(&[view.clone()])
+            .is_empty()
+    );
+    assert_eq!(
+        InfoSchemaTiDBMLogsExtractor::default().ExtractPredicates(&[log.clone(), base.clone()]),
+        [base]
+    );
+    assert_eq!(
+        InfoSchemaTiDBTableMViewDependenciesExtractor::default().ExtractPredicates(&[
+            Eq(TableID.into(), I64(9)),
+            log.clone(),
+            view.clone(),
+        ]),
+        [log, view]
+    );
+}

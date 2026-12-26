@@ -129,11 +129,24 @@ impl InfoSchemaBaseExtractor {
     pub fn GetBase(&self) -> &InfoSchemaBaseExtractor {
         self
     }
-    /// 抽取 `columns` 白名单内的等值/IN/LIKE 谓词，返回未消费的剩余谓词。
+    /// 抽取 `columns` 白名单内的等值/IN/LIKE 谓词，返回仍需按 SQL 排序规则复查的谓词。
     pub fn ExtractPredicates(
         &mut self,
         predicates: &[Predicate],
         columns: &[&str],
+    ) -> Vec<Predicate> {
+        self.extract_with_ids(
+            predicates,
+            columns,
+            &[TidbTableID, TidbPartitionID, TableID],
+        )
+    }
+
+    fn extract_with_ids(
+        &mut self,
+        predicates: &[Predicate],
+        columns: &[&str],
+        exact_ids: &[&str],
     ) -> Vec<Predicate> {
         self.ColPredicates.clear();
         self.LikePatterns.clear();
@@ -147,22 +160,26 @@ impl InfoSchemaBaseExtractor {
             .collect::<BTreeSet<_>>();
         let mut initialized = BTreeSet::new();
         let mut remaining = Vec::new();
+        let mut recheck = Vec::new();
         for predicate in predicates {
-            match predicate {
+            let field = match predicate {
                 Predicate::Like(field, pattern) if allowed.contains(&field.to_lowercase()) => {
                     self.push_like(field, pattern, b'\\');
                     remaining.push(predicate.clone());
+                    continue;
                 }
                 Predicate::LikeWithEscape(field, pattern, crate::LikeEscape::Constant(escape))
                     if allowed.contains(&field.to_lowercase()) =>
                 {
                     self.push_like(field, pattern, *escape);
                     remaining.push(predicate.clone());
+                    continue;
                 }
                 Predicate::Ilike(field, pattern, crate::LikeEscape::Constant(escape))
                     if allowed.contains(&field.to_lowercase()) =>
                 {
                     self.push_like(field, pattern, *escape);
+                    continue;
                 }
                 Predicate::Eq(field, value) if allowed.contains(&field.to_lowercase()) => {
                     // 等值与 IN 合并进 ColPredicates，同列多次条件取交集。
@@ -171,6 +188,7 @@ impl InfoSchemaBaseExtractor {
                         [predicate_value_as_string(value)].into_iter().collect(),
                         &mut initialized,
                     );
+                    field
                 }
                 Predicate::In(field, values) if allowed.contains(&field.to_lowercase()) => {
                     let values = values
@@ -178,8 +196,15 @@ impl InfoSchemaBaseExtractor {
                         .map(predicate_value_as_string)
                         .collect::<BTreeSet<_>>();
                     self.merge(field, values, &mut initialized);
+                    field
                 }
-                _ => remaining.push(predicate.clone()),
+                _ => {
+                    remaining.push(predicate.clone());
+                    continue;
+                }
+            };
+            if !exact_ids.iter().any(|id| field.eq_ignore_ascii_case(id)) {
+                recheck.push(predicate);
             }
         }
         // 任一已初始化列的允许集为空 => 不可能命中，跳过请求。
@@ -188,6 +213,11 @@ impl InfoSchemaBaseExtractor {
                 .get(field)
                 .is_some_and(BTreeSet::is_empty)
         });
+        // Folded names only narrow the scan. Keep the original expressions in
+        // input order after pattern extraction, unless the scan is empty.
+        if !self.SkipRequest {
+            remaining.extend(recheck.into_iter().cloned());
+        }
         remaining
     }
     fn push_like(&mut self, field: &str, pattern: &str, escape: u8) {
@@ -353,12 +383,15 @@ impl<'a> SchemaTableSorter<'a> {
 
 /// 生成嵌入 `InfoSchemaBaseExtractor` 的具体抽取器类型及构造/抽取方法。
 macro_rules! base_extractor {
-    ($name:ident,$constructor:ident,[$($column:expr),* $(,)?]) => {
+    ($name:ident,$constructor:ident,[$($column:expr),* $(,)?] $(, $id:expr)?) => {
         #[derive(Clone,Debug,Default,PartialEq)] pub struct $name{pub Base:InfoSchemaBaseExtractor}
         impl $name{
+            pub const EXTRACTABLE_COLUMNS: &'static [&'static str] = &[$($column),*];
             pub fn $constructor()->Self{Self::default()}
             pub fn GetBase(&self)->&InfoSchemaBaseExtractor{&self.Base}
-            pub fn ExtractPredicates(&mut self,p:&[Predicate])->Vec<Predicate>{self.Base.ExtractPredicates(p,&[$($column),*])}
+            pub fn ExtractPredicates(&mut self, predicates: &[Predicate]) -> Vec<Predicate> {
+                self.Base.extract_with_ids(predicates, Self::EXTRACTABLE_COLUMNS, &[$($id)?])
+            }
         }
     };
 }
@@ -372,7 +405,8 @@ base_extractor!(
 base_extractor!(
     InfoSchemaTablesExtractor,
     NewInfoSchemaTablesExtractor,
-    [TableSchema, TableName, TidbTableID]
+    [TableSchema, TableName, TidbTableID],
+    TidbTableID
 );
 /// TABLES 视图：按 table_name / table_schema 过滤。
 impl InfoSchemaTablesExtractor {
@@ -506,7 +540,8 @@ impl InfoSchemaTableConstraintsExtractor {
 base_extractor!(
     InfoSchemaPartitionsExtractor,
     NewInfoSchemaPartitionsExtractor,
-    [TableSchema, TableName, TidbPartitionID, PartitionName]
+    [TableSchema, TableName, TidbPartitionID, PartitionName],
+    TidbPartitionID
 );
 /// PARTITIONS：分区名与 tidb_partition_id 过滤。
 impl InfoSchemaPartitionsExtractor {
@@ -569,7 +604,8 @@ impl InfoSchemaCheckConstraintsExtractor {
 base_extractor!(
     InfoSchemaTiDBCheckConstraintsExtractor,
     NewInfoSchemaTiDBCheckConstraintsExtractor,
-    [ConstraintSchema, TableName, TableID, ConstraintName]
+    [ConstraintSchema, TableName, TableID, ConstraintName],
+    TableID
 );
 /// TIDB_CHECK_CONSTRAINTS：约束名过滤。
 impl InfoSchemaTiDBCheckConstraintsExtractor {
@@ -670,7 +706,8 @@ impl InfoSchemaTiDBIndexUsageExtractor {
 base_extractor!(
     InfoSchemaTiDBMViewsExtractor,
     NewInfoSchemaTiDBMViewsExtractor,
-    [TableSchema, MViewName, MViewID]
+    [TableSchema, MViewName, MViewID],
+    MViewID
 );
 
 base_extractor!(
@@ -683,7 +720,8 @@ base_extractor!(
         BaseTableSchema,
         BaseTableName,
         BaseTableID
-    ]
+    ],
+    MLogID
 );
 
 impl InfoSchemaTiDBMLogsExtractor {
@@ -782,7 +820,8 @@ base_extractor!(
         MViewSchema,
         MViewName,
         MViewID
-    ]
+    ],
+    TableID
 );
 
 impl InfoSchemaTiDBTableMViewDependenciesExtractor {
