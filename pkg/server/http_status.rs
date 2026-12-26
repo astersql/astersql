@@ -2670,7 +2670,7 @@ fn build_status_tls_config(
 }
 
 /// Accept 循环：健康且未强制关闭时处理连接；WouldBlock 则短暂休眠。
-fn serve_status_loop(
+pub(super) fn serve_status_loop(
     server: Arc<Server>,
     listener: StatusListener,
     router: Router,
@@ -2870,7 +2870,15 @@ fn serve_http_request<S: Read + Write>(
     use astersql_server_handler_tikvhandler::keyspace_jobs;
     let mut prefix = std::borrow::Cow::Borrowed(buffer);
     let route = b"POST /keyspaces/jobs/active";
-    if !prefix.is_empty() && (route.starts_with(&prefix) || prefix.starts_with(route)) {
+    // A partial PATCH prefix (e.g. "PA") already rules out the gRPC preface,
+    // but the HTTP handler still needs the complete method and request target.
+    let patch = b"PATCH ";
+    if !prefix.is_empty()
+        && (route.starts_with(&prefix)
+            || prefix.starts_with(route)
+            || patch.starts_with(&prefix)
+            || prefix.starts_with(patch))
+    {
         while !prefix.windows(4).any(|w| w == b"\r\n\r\n") && prefix.len() < 65536 {
             let mut bytes = [0; 4096];
             match stream.read(&mut bytes) {

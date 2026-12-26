@@ -72,6 +72,94 @@ fn is_timeout(error: &std::io::Error) -> bool {
 
 #[test]
 #[allow(non_snake_case)]
+fn TestStatusServerHTTPMethods() {
+    use crate::http_status::{Method, Response, Router, serve_status_loop};
+
+    // Supply our own mux on the normal status serving loop.
+    let mut config = status_config();
+    config.status.report_status = false;
+    let server = Server::new_test(config, Arc::new(Driver));
+    server.run(Arc::new(TestDomain)).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let listener = StatusListener::new(socket).unwrap();
+    let address = listener.local_addr();
+    server.set_status_listener(listener.clone());
+    let mut grpc = grpcio::ServerBuilder::new(Arc::new(grpcio::Environment::new(1)))
+        .build()
+        .unwrap();
+    grpc.start();
+    *server.status_grpc.lock().unwrap() = Some(grpc);
+    let router = Router::default();
+    router.add(
+        "/",
+        Arc::new(|request| {
+            let method = match &request.method {
+                Method::Get => "GET",
+                Method::Post => "POST",
+                Method::Put => "PUT",
+                Method::Delete => "DELETE",
+                Method::Other(name) => name.as_str(),
+            };
+            Response {
+                status: 204,
+                headers: [("X-Request-Method".into(), method.into())].into(),
+                body: Vec::new(),
+            }
+        }),
+    );
+    let worker = server.clone();
+    server.set_status_worker(std::thread::spawn(move || {
+        serve_status_loop(worker, listener, router, None);
+    }));
+
+    // Classify each method on its own connection, including a fragmented PATCH.
+    let responses = std::panic::catch_unwind(|| {
+        for method in [
+            "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
+        ] {
+            let mut stream = TcpStream::connect_timeout(&address, WAIT).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let request =
+                format!("{method} / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+            if method == "PATCH" {
+                stream.set_nodelay(true).unwrap();
+                stream.write_all(&request.as_bytes()[..2]).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .unwrap();
+                assert!(
+                    matches!(stream.peek(&mut [0]), Err(error) if is_timeout(&error)),
+                    "status server responded to an incomplete PATCH method"
+                );
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream.write_all(&request.as_bytes()[2..]).unwrap();
+            } else {
+                stream.write_all(request.as_bytes()).unwrap();
+            }
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 204 "),
+                "{method}: {response}"
+            );
+            assert!(
+                response.contains(&format!("\r\nX-Request-Method: {method}\r\n")),
+                "{response}"
+            );
+        }
+    });
+    close_async(&server)
+        .recv_timeout(WAIT)
+        .expect("status serving did not finish");
+    if let Err(error) = responses {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn TestStatusServerClose() {
     for (name, tls, prefix) in [
         ("silent-tcp", false, b"".as_slice()),
