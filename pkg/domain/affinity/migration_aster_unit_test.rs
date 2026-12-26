@@ -24,7 +24,6 @@ use astersql_domain_affinity::manager::{
     AffinityError, AffinityGroupKeyRange, AffinityGroupState, BackgroundContext, Context,
     MAX_AFFINITY_GROUP_IDS_COUNT, MAX_AFFINITY_GROUP_IDS_QUERY_LEN, Manager, PdClient, PdManager,
     affinity_group_ids_escaped_query_len, filter_affinity_groups, new_mock_manager,
-    should_use_get_all_affinity_groups,
 };
 
 static BACKGROUND_CONTEXT: BackgroundContext = BackgroundContext;
@@ -240,7 +239,14 @@ fn escaped_query_and_count_boundaries_match_go() {
     let ids: Vec<_> = (0..=MAX_AFFINITY_GROUP_IDS_COUNT)
         .map(|i| format!("g{i}"))
         .collect();
-    assert!(should_use_get_all_affinity_groups(&ids));
+    let client = Arc::new(RecordingClient::default());
+    let manager = PdManager::new(client.clone());
+    manager.get_affinity_groups(context(), &ids).unwrap();
+    assert_eq!(
+        *client.get_calls.lock().unwrap(),
+        vec![ids[..100].to_vec(), ids[100..].to_vec()]
+    );
+    assert_eq!(*client.get_all_calls.lock().unwrap(), 0);
 }
 
 #[test]

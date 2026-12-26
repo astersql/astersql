@@ -1,5 +1,5 @@
-// Copyright 2025 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
+// Copyright 2025 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,9 +24,9 @@ use std::fmt::{Display, Formatter};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-/// URL 编码后 ids 查询串的最大允许长度，超出则改走 get-all。
+/// URL 编码后 ids 查询串的最大允许长度。
 pub const MAX_AFFINITY_GROUP_IDS_QUERY_LEN: usize = 4096;
-/// 单次按 ids 查询的最大 Group 数量，超出则改走 get-all。
+/// 单次按 ids 查询的最大 Group 数量。
 pub const MAX_AFFINITY_GROUP_IDS_COUNT: usize = 100;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -272,18 +272,56 @@ impl Manager for PdManager {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        // ids 过多或查询串过长：直接全量扫描再过滤。
-        if should_use_get_all_affinity_groups(ids) {
-            return self.get_affinity_groups_by_scanning_all(ctx, ids);
-        }
-        match self.client.get_affinity_groups(ctx, ids) {
-            Ok(groups) => Ok(filter_affinity_groups(&groups, ids)),
-            // 旧版 PD 不支持按 ids 查询时，回退到 get-all。
-            Err(err) if should_fallback_get_affinity_groups(&err) => {
-                self.get_affinity_groups_by_scanning_all(ctx, ids)
+        // 先检查全部 ID，避免前几批发出后才发现单个参数已超过预算。
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut indexes = HashMap::with_capacity(ids.len());
+        let mut lengths = Vec::with_capacity(ids.len());
+        for id in ids {
+            if indexes.contains_key(id.as_str()) {
+                continue;
             }
-            Err(err) => Err(err),
+            let len = affinity_group_ids_escaped_query_len(std::slice::from_ref(id));
+            if len > MAX_AFFINITY_GROUP_IDS_QUERY_LEN {
+                return self.get_affinity_groups_by_scanning_all(ctx, ids);
+            }
+            indexes.insert(id.as_str(), unique.len());
+            unique.push(id.clone());
+            lengths.push(len);
         }
+
+        let mut result = HashMap::with_capacity(unique.len());
+        let mut start = 0;
+        while start < unique.len() {
+            let mut end = start;
+            let mut query_len = 0;
+            while end < unique.len() && end - start < MAX_AFFINITY_GROUP_IDS_COUNT {
+                let extra = lengths[end] + usize::from(end > start); // '&'
+                if query_len + extra > MAX_AFFINITY_GROUP_IDS_QUERY_LEN {
+                    break;
+                }
+                query_len += extra;
+                end += 1;
+            }
+
+            let groups = match self.client.get_affinity_groups(ctx, &unique[start..end]) {
+                Ok(groups) => groups,
+                Err(err) if should_fallback_get_affinity_groups(&err) => {
+                    return self.get_affinity_groups_by_scanning_all(ctx, &unique);
+                }
+                Err(err) => return Err(err),
+            };
+            // 旧 PD 可能忽略 ids。只要返回批外组，就复用该响应过滤全部请求。
+            if groups.keys().any(|id| {
+                !indexes
+                    .get(id.as_str())
+                    .is_some_and(|index| (start..end).contains(index))
+            }) {
+                return Ok(filter_affinity_groups(&groups, &unique));
+            }
+            result.extend(groups);
+            start = end;
+        }
+        Ok(result)
     }
 }
 
@@ -299,12 +337,6 @@ pub fn affinity_group_ids_escaped_query_len(ids: &[String]) -> usize {
         serializer.append_pair("ids", id);
     }
     serializer.finish().len()
-}
-
-/// 判断是否应跳过按 ids 查询、直接扫描全量 Group。
-pub fn should_use_get_all_affinity_groups(ids: &[String]) -> bool {
-    ids.len() > MAX_AFFINITY_GROUP_IDS_COUNT
-        || affinity_group_ids_escaped_query_len(ids) > MAX_AFFINITY_GROUP_IDS_QUERY_LEN
 }
 
 /// 从错误消息中解析 `status: 'NNN ...'` 形式的 HTTP 状态码。

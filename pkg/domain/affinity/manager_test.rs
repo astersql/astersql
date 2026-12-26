@@ -28,7 +28,6 @@ use astersql_domain_affinity::manager::{
     AffinityError, AffinityGroupKeyRange, AffinityGroupState, BackgroundContext, Context,
     MAX_AFFINITY_GROUP_IDS_COUNT, MAX_AFFINITY_GROUP_IDS_QUERY_LEN, Manager, PdClient, PdManager,
     affinity_group_ids_escaped_query_len, is_pd_http_status_error,
-    should_use_get_all_affinity_groups,
 };
 
 static BACKGROUND_CONTEXT: BackgroundContext = BackgroundContext;
@@ -269,7 +268,7 @@ fn TestGetAffinityGroupsFallbackByEscapedQueryLen() {
     let manager = PdManager::new(client.clone());
 
     let result = manager
-        .get_affinity_groups(context(), std::slice::from_ref(&id))
+        .get_affinity_groups(context(), &["short".into(), id.clone()])
         .unwrap();
 
     assert_eq!(result, HashMap::from([(id.clone(), state(&id))]));
@@ -344,13 +343,103 @@ fn TestAffinityGroupIDsEscapedQueryLenBoundary() {
     );
 }
 
+fn states_for(ids: &[String]) -> States {
+    ids.iter().map(|id| (id.clone(), state(id))).collect()
+}
+
+fn assert_batches(ids: Vec<String>, sizes: &[usize]) {
+    let client = Arc::new(MockPdClient::default());
+    let mut start = 0;
+    let mut calls = Vec::new();
+    for &size in sizes {
+        let batch = &ids[start..start + size];
+        assert!(batch.len() <= MAX_AFFINITY_GROUP_IDS_COUNT);
+        assert!(affinity_group_ids_escaped_query_len(batch) <= MAX_AFFINITY_GROUP_IDS_QUERY_LEN);
+        calls.push(batch.to_vec());
+        client
+            .get_results
+            .lock()
+            .unwrap()
+            .push_back(Ok(states_for(batch)));
+        start += size;
+    }
+    let manager = PdManager::new(client.clone());
+    let original = ids.clone();
+    assert_eq!(
+        manager.get_affinity_groups(context(), &ids).unwrap(),
+        states_for(&original)
+    );
+    assert_eq!(ids, original);
+    assert_eq!(*client.get_calls.lock().unwrap(), calls);
+    assert_eq!(*client.get_all_calls.lock().unwrap(), 0);
+}
+
 #[test]
-/// 验证 Group 数量超过阈值时改走 get-all。
-fn TestShouldUseGetAllAffinityGroupsByIDCount() {
-    let ids: Vec<_> = (0..=MAX_AFFINITY_GROUP_IDS_COUNT)
-        .map(|i| format!("g{i}"))
-        .collect();
-    assert!(should_use_get_all_affinity_groups(&ids));
+fn TestGetAffinityGroupsBatches() {
+    for (count, suffix, sizes) in [
+        (250, String::new(), vec![100, 100, 50]),
+        (30, "/".repeat(200), vec![6; 5]),
+    ] {
+        let mut ids: Vec<_> = (0..count).map(|i| format!("g{i:03}{suffix}")).collect();
+        ids.extend_from_within(0..1);
+        ids.push(ids[count - 1].clone());
+        assert_batches(ids, &sizes);
+    }
+}
+
+#[test]
+fn TestGetAffinityGroupsBatchQueryBoundary() {
+    assert_batches(vec!["/".repeat(1364), "other".into()], &[1, 1]);
+}
+
+#[test]
+fn TestGetAffinityGroupsBatchesCompatibility() {
+    let ids: Vec<_> = (0..250).map(|i| format!("g{i:03}")).collect();
+    let expected = states_for(&ids);
+    let mut all = expected.clone();
+    all.insert("unrequested".into(), state("unrequested"));
+
+    // PD may ignore ids even if its full response contains only requested groups.
+    for response in [all.clone(), expected.clone()] {
+        let client = Arc::new(MockPdClient::default());
+        client.get_results.lock().unwrap().push_back(Ok(response));
+        let manager = PdManager::new(client.clone());
+        assert_eq!(
+            manager.get_affinity_groups(context(), &ids).unwrap(),
+            expected
+        );
+        assert_eq!(*client.get_calls.lock().unwrap(), vec![ids[..100].to_vec()]);
+        assert_eq!(*client.get_all_calls.lock().unwrap(), 0);
+    }
+
+    for (error, fallback) in [
+        (status_error(400, "Bad Request"), true),
+        (AffinityError::new("context canceled"), false),
+    ] {
+        let client = Arc::new(MockPdClient::default());
+        client
+            .get_results
+            .lock()
+            .unwrap()
+            .extend([Ok(states_for(&ids[..100])), Err(error.clone())]);
+        client
+            .get_all_results
+            .lock()
+            .unwrap()
+            .push_back(Ok(all.clone()));
+        let manager = PdManager::new(client.clone());
+        let result = manager.get_affinity_groups(context(), &ids);
+        if fallback {
+            assert_eq!(result.unwrap(), expected);
+        } else {
+            assert_eq!(result.unwrap_err(), error);
+        }
+        assert_eq!(
+            *client.get_calls.lock().unwrap(),
+            vec![ids[..100].to_vec(), ids[100..200].to_vec()]
+        );
+        assert_eq!(*client.get_all_calls.lock().unwrap(), usize::from(fallback));
+    }
 }
 
 #[test]

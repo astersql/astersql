@@ -18,14 +18,19 @@
 use std::collections::HashMap;
 
 use crate::show_affinity::{
-    AffinityLevel, AffinityPartition, AffinitySchemaTables, AffinityState, AffinityTable,
-    ShowAffinityRuntime, ShowAffinityValue, fetchShowAffinity,
+    AffinityLevel, AffinityPartition, AffinityPrivilegeChecker, AffinitySchemaTables,
+    AffinityState, AffinityTable, ShowAffinityRuntime, ShowAffinityValue, fetchShowAffinity,
 };
+use astersql_parser_mysql::privs::{AllPrivMask, PrivilegeType, SelectPriv};
+use astersql_privilege::RoleIdentity;
 
 /// 测试用运行时：可组合过滤器、库表清单与 PD 状态。
 struct AffinityRuntime {
     field_filter: Option<String>,
     pattern_result: bool,
+    prefix: Option<String>,
+    checker: Option<Grants>,
+    roles: Vec<RoleIdentity>,
     tables: Vec<AffinitySchemaTables>,
     states: Result<HashMap<String, AffinityState>, &'static str>,
     requested_group_ids: Vec<Vec<String>>,
@@ -37,6 +42,9 @@ impl Default for AffinityRuntime {
         Self {
             field_filter: None,
             pattern_result: true,
+            prefix: None,
+            checker: None,
+            roles: Vec::new(),
             tables: vec![AffinitySchemaTables {
                 database_name: "test".into(),
                 tables: vec![AffinityTable {
@@ -67,11 +75,23 @@ impl ShowAffinityRuntime for AffinityRuntime {
     type Context = ();
     type Error = &'static str;
 
+    type Checker = Grants;
+
+    fn privilege_checker(&self) -> Option<&Grants> {
+        self.checker.as_ref()
+    }
+    fn active_roles(&self) -> &[RoleIdentity] {
+        &self.roles
+    }
     fn field_filter(&self) -> Option<String> {
         self.field_filter.clone()
     }
-    fn field_pattern_matches(&self, _: &str) -> bool {
+    fn field_pattern_matches(&self, name: &str) -> bool {
         self.pattern_result
+            && self
+                .prefix
+                .as_deref()
+                .is_none_or(|prefix| name.starts_with(prefix))
     }
     fn tables_with_affinity(&self) -> Vec<AffinitySchemaTables> {
         self.tables.clone()
@@ -281,4 +301,148 @@ fn show_affinity_maps_group_state_to_visible_row() {
         runtime.requested_group_ids,
         vec![vec!["table-11".to_owned()]]
     );
+}
+
+#[derive(Default)]
+struct Grants {
+    root: bool,
+    table_select: bool,
+    reader_granted: bool,
+}
+
+impl AffinityPrivilegeChecker for Grants {
+    fn request_verification(
+        &self,
+        roles: &[RoleIdentity],
+        db: &str,
+        table: &str,
+        column: &str,
+        mask: PrivilegeType,
+    ) -> bool {
+        assert_eq!(column, "");
+        assert_eq!(mask, AllPrivMask);
+        let reader = self.reader_granted
+            && roles
+                .iter()
+                .any(|role| role.username == "affinity_reader" && role.hostname == "%");
+        self.root
+            || (db == "pub_db"
+                && table == "part_t"
+                && mask.0 & SelectPriv.0 != 0
+                && (self.table_select || reader))
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestShowAffinityPrivilege() {
+    use ShowAffinityValue::{Null, String as Text};
+
+    let mut runtime = AffinityRuntime {
+        tables: vec![
+            AffinitySchemaTables {
+                database_name: "secret_db".into(),
+                tables: vec![AffinityTable {
+                    id: 10,
+                    name: "secret_t".into(),
+                    lowercase_name: "secret_t".into(),
+                    level: Some(AffinityLevel::Table),
+                    partitions: vec![],
+                }],
+            },
+            AffinitySchemaTables {
+                database_name: "pub_db".into(),
+                tables: vec![AffinityTable {
+                    id: 20,
+                    name: "part_t".into(),
+                    lowercase_name: "part_t".into(),
+                    level: Some(AffinityLevel::Partition),
+                    partitions: vec![
+                        AffinityPartition {
+                            id: 21,
+                            name: "p0".into(),
+                        },
+                        AffinityPartition {
+                            id: 22,
+                            name: "p1".into(),
+                        },
+                    ],
+                }],
+            },
+        ],
+        states: Ok(HashMap::new()),
+        checker: Some(Grants {
+            root: true,
+            ..Grants::default()
+        }),
+        ..AffinityRuntime::default()
+    };
+    let partitions = ["p0", "p1"].map(|name| {
+        vec![
+            Text("pub_db".into()),
+            Text("part_t".into()),
+            Text(name.into()),
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+        ]
+    });
+    fetchShowAffinity(&mut runtime, &mut ()).unwrap();
+    assert_eq!(
+        runtime.rows[0],
+        vec![
+            Text("secret_db".into()),
+            Text("secret_t".into()),
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+            Null
+        ]
+    );
+    assert_eq!(&runtime.rows[1..], &partitions);
+    assert_eq!(
+        runtime.requested_group_ids,
+        vec![vec!["table-10", "partition-20-21", "partition-20-22"]]
+    );
+    runtime.rows.clear();
+    runtime.requested_group_ids.clear();
+
+    let check_hidden = |runtime: &mut AffinityRuntime| {
+        fetchShowAffinity(runtime, &mut ()).unwrap();
+        assert!(runtime.rows.is_empty());
+        assert!(runtime.requested_group_ids.is_empty());
+    };
+    let check_visible = |runtime: &mut AffinityRuntime| {
+        for (prefix, exact) in [(None, None), (Some("part"), None), (None, Some("part_t"))] {
+            runtime.prefix = prefix.map(str::to_owned);
+            runtime.field_filter = exact.map(str::to_owned);
+            fetchShowAffinity(runtime, &mut ()).unwrap();
+            assert_eq!(runtime.rows, partitions);
+            assert_eq!(
+                runtime.requested_group_ids,
+                vec![vec!["partition-20-21", "partition-20-22"]]
+            );
+            runtime.rows.clear();
+            runtime.requested_group_ids.clear();
+        }
+        runtime.field_filter = None;
+    };
+
+    runtime.checker = Some(Grants::default());
+    check_hidden(&mut runtime);
+    runtime.checker.as_mut().unwrap().table_select = true;
+    check_visible(&mut runtime);
+    runtime.checker.as_mut().unwrap().table_select = false;
+    check_hidden(&mut runtime);
+    runtime.checker.as_mut().unwrap().reader_granted = true;
+    check_hidden(&mut runtime);
+    runtime.roles.push(RoleIdentity {
+        username: "affinity_reader".into(),
+        hostname: "%".into(),
+    });
+    check_visible(&mut runtime);
 }

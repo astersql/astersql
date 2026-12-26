@@ -23,6 +23,9 @@
 
 use std::collections::HashMap;
 
+use astersql_parser_mysql::privs::{AllPrivMask, PrivilegeType};
+use astersql_privilege::{Manager, RoleIdentity};
+
 /// 亲和作用粒度：整表、分区，或其他未识别级别。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AffinityLevel {
@@ -78,10 +81,40 @@ pub enum ShowAffinityValue {
     Null,
 }
 
+/// SHOW AFFINITY 只需要权限管理器的静态权限检查。
+pub trait AffinityPrivilegeChecker {
+    fn request_verification(
+        &self,
+        roles: &[RoleIdentity],
+        db: &str,
+        table: &str,
+        column: &str,
+        mask: PrivilegeType,
+    ) -> bool;
+}
+
+impl AffinityPrivilegeChecker for dyn Manager + '_ {
+    fn request_verification(
+        &self,
+        roles: &[RoleIdentity],
+        db: &str,
+        table: &str,
+        column: &str,
+        mask: PrivilegeType,
+    ) -> bool {
+        self.RequestVerification(roles, db, table, column, mask)
+    }
+}
+
 /// 运行时边界：过滤条件、表清单、组状态查询与结果行写出。
 pub trait ShowAffinityRuntime {
     type Context;
     type Error;
+    type Checker: AffinityPrivilegeChecker + ?Sized;
+
+    /// 会话未绑定权限管理器时返回 None。
+    fn privilege_checker(&self) -> Option<&Self::Checker>;
+    fn active_roles(&self) -> &[RoleIdentity];
 
     /// 精确表名过滤（非空时只匹配该表）。
     fn field_filter(&self) -> Option<String>;
@@ -116,6 +149,8 @@ pub fn fetchShowAffinity<R: ShowAffinityRuntime>(
     runtime: &mut R,
     context: &mut R::Context,
 ) -> Result<(), R::Error> {
+    let checker = runtime.privilege_checker();
+    let active_roles = runtime.active_roles();
     let field_filter = runtime.field_filter().unwrap_or_default();
     let tables = runtime.tables_with_affinity();
     let mut infos = Vec::with_capacity(tables.len());
@@ -126,6 +161,17 @@ pub fn fetchShowAffinity<R: ShowAffinityRuntime>(
             let Some(level) = table.level else {
                 continue;
             };
+            if let Some(checker) = checker
+                && !checker.request_verification(
+                    active_roles,
+                    &schema.database_name,
+                    &table.name,
+                    "",
+                    AllPrivMask,
+                )
+            {
+                continue;
+            }
             if !field_filter.is_empty() && table.lowercase_name != field_filter {
                 continue;
             }
