@@ -595,6 +595,11 @@ pub trait ServerDriver: Send + Sync {
 
 /// 域（Domain）：提供 server_id 与启动时间戳。
 pub trait Domain: Send + Sync {
+    /// Only serving TiKV domains supply an etcd-backed allocator store.
+    fn auto_id_backend(&self) -> Option<AutoIdBackend> {
+        None
+    }
+
     fn server_id(&self) -> u64;
     fn start_timestamp(&self) -> i64;
     /// DDL UUID used by /info and advertised endpoint verification.
@@ -681,6 +686,12 @@ pub trait Domain: Send + Sync {
     }
 }
 
+pub struct AutoIdBackend {
+    pub endpoints: Vec<String>,
+    pub options: etcd_client::ConnectOptions,
+    pub store: Arc<dyn astersql_autoid_service::AutoIdStorage>,
+}
+
 /// 自动分配 ID 服务：关闭与 owner 判定。
 pub trait AutoIdService: Send + Sync {
     fn close(&self);
@@ -743,6 +754,11 @@ pub struct Server {
     postgres_service: Mutex<Option<Arc<crate::pg_conn::PgService>>>,
     #[cfg(unix)]
     unix_listener: Mutex<Option<UnixListener>>,
+    #[cfg(test)]
+    pub(crate) before_status_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(crate) status_init: tokio_util::sync::CancellationToken,
+    pub(crate) status_closed: Mutex<bool>,
+    pub(crate) status_grpc: Mutex<Option<grpcio::Server>>,
     status_listener: Mutex<Option<StatusListener>>,
     listen_addr: RwLock<Option<SocketAddr>>,
     postgres_addr: RwLock<Option<SocketAddr>>,
@@ -816,6 +832,11 @@ impl Server {
             postgres_service: Mutex::new(None),
             #[cfg(unix)]
             unix_listener: Mutex::new(None),
+            #[cfg(test)]
+            before_status_publish: Mutex::new(None),
+            status_init: tokio_util::sync::CancellationToken::new(),
+            status_closed: Mutex::new(false),
+            status_grpc: Mutex::new(None),
             status_listener: Mutex::new(None),
             listen_addr: RwLock::new(None),
             postgres_addr: RwLock::new(None),
@@ -1144,6 +1165,7 @@ impl Server {
             self.running.store(false, Ordering::Release);
             self.close_listeners();
             self.join_listener_workers();
+            self.auto_id_service_close();
             return Err(error);
         }
         let tls = &self.config.status;
@@ -1575,6 +1597,11 @@ impl Server {
 
     /// 关闭 SQL/状态监听并清空地址。
     pub fn close_listeners(&self) {
+        // Lease creation may be holding status_closed. Signal it before waiting
+        // and seal publication before the Starter shutdown callback runs.
+        self.status_init.cancel();
+        *self.status_closed.lock().unwrap() = true;
+        self.status_grpc.lock().unwrap().take();
         // Cancel and join diagnostics while their serving listeners are still
         // alive; shutdown must never produce a spurious endpoint warning.
         self.advertised_status_check.lock().unwrap().take();
@@ -2040,11 +2067,23 @@ impl Server {
 
     /// 设置 AutoID 服务。
     pub fn set_auto_id_service(&self, service: Arc<dyn AutoIdService>) {
+        let closed = self.status_closed.lock().unwrap();
+        if *closed || self.status_init.is_cancelled() {
+            drop(closed);
+            service.close();
+            return;
+        }
+        self.publish_auto_id_service(service);
+    }
+
+    // Called with status_closed held, before the worker is published.
+    pub(crate) fn publish_auto_id_service(&self, service: Arc<dyn AutoIdService>) {
         *self.auto_id_service.write().expect("auto id lock poisoned") = Some(service);
     }
 
     /// 取出并关闭 AutoID 服务。
     pub fn auto_id_service_close(&self) {
+        let _status = self.status_closed.lock().unwrap();
         if let Some(service) = self
             .auto_id_service
             .write()
@@ -2057,6 +2096,7 @@ impl Server {
 
     /// 本实例是否为 AutoID owner。
     pub fn is_auto_id_owner(&self) -> bool {
+        let _status = self.status_closed.lock().unwrap();
         self.auto_id_service
             .read()
             .expect("auto id lock poisoned")

@@ -1476,6 +1476,11 @@ impl Domain {
         Arc::clone(&self.store)
     }
 
+    /// Reuse the transactional allocator store opened by this Domain.
+    pub fn auto_id_store(&self) -> Arc<dyn IdStore> {
+        Arc::clone(&self.auto_id_store)
+    }
+
     /// 返回 InfoSchema 缓存（InfoCache）。
     pub fn info_cache(&self) -> Arc<InfoCache> {
         self.info_cache.clone()

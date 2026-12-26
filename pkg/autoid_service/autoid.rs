@@ -72,6 +72,10 @@ const TABLE_INFO_VERSION_5: u16 = 5;
 /// 服务初始化阶段可能出现的错误：etcd 连接失败或 owner 选举失败。
 #[derive(Debug, Error)]
 pub enum InitError {
+    #[error("etcdclient: no available endpoints")]
+    NoEndpoints,
+    #[error("context canceled")]
+    Cancelled,
     #[error(transparent)]
     Etcd(#[from] etcd_client::Error),
     #[error(transparent)]
@@ -397,7 +401,9 @@ struct ServiceInner {
     /// 内层锁保护单个表的分配状态，两级锁降低不同表之间的争用。
     auto_id_map: Mutex<HashMap<AutoIdCacheKey, Arc<Mutex<AutoIdValue>>>>,
     /// owner 选举管理器；mock 模式下为 `None`（视自身始终为 owner）。
-    manager: Option<Arc<dyn Manager>>,
+    manager: Mutex<Option<Arc<dyn Manager>>>,
+    lifetime: CancellationToken,
+    closed: tokio::sync::OnceCell<()>,
     /// 底层持久化存储。
     store: Arc<dyn AutoIdStorage>,
 }
@@ -416,72 +422,152 @@ impl Service {
         store: Arc<dyn AutoIdStorage>,
         options: Option<ConnectOptions>,
     ) -> std::result::Result<Self, InitError> {
-        let client = EtcdClient::connect(endpoints, options).await?;
-        Self::new_with_client(self_address, client, store).await
+        Self::new_with_context(
+            &CancellationToken::new(),
+            self_address,
+            endpoints,
+            store,
+            options,
+        )
+        .await
     }
 
-    /// 使用已建立的 etcd 客户端创建服务：注册 leader 切换监听器
-    /// 并发起 owner 竞选（campaign）。
+    pub async fn new_with_context(
+        startup: &CancellationToken,
+        self_address: impl Into<String>,
+        endpoints: &[String],
+        store: Arc<dyn AutoIdStorage>,
+        options: Option<ConnectOptions>,
+    ) -> std::result::Result<Self, InitError> {
+        if endpoints.is_empty() {
+            return Err(InitError::NoEndpoints);
+        }
+        let client = tokio::select! {
+            biased;
+            _ = startup.cancelled() => return Err(InitError::Cancelled),
+            result = EtcdClient::connect(endpoints, options) => result?,
+        };
+        Self::new_with_client_context(startup, self_address, client, store).await
+    }
+
     pub async fn new_with_client(
         self_address: impl Into<String>,
         client: EtcdClient,
         store: Arc<dyn AutoIdStorage>,
     ) -> std::result::Result<Self, InitError> {
+        Self::new_with_client_context(&CancellationToken::new(), self_address, client, store).await
+    }
+
+    pub async fn new_with_client_context(
+        startup: &CancellationToken,
+        self_address: impl Into<String>,
+        client: EtcdClient,
+        store: Arc<dyn AutoIdStorage>,
+    ) -> std::result::Result<Self, InitError> {
+        Self::start_campaign(startup, self_address, client, store, |_| async {}).await
+    }
+
+    pub(crate) async fn start_campaign<F, Fut>(
+        startup: &CancellationToken,
+        self_address: impl Into<String>,
+        client: EtcdClient,
+        store: Arc<dyn AutoIdStorage>,
+        after_campaign: F,
+    ) -> std::result::Result<Self, InitError>
+    where
+        F: FnOnce(Service) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let lifetime = CancellationToken::new();
         let self_address = self_address.into();
         let election_path = format!("{}{}", store.etcd_namespace(), AUTO_ID_LEADER_PATH);
         let manager = NewOwnerManager(
-            CancellationToken::new(),
+            lifetime.clone(),
             client,
             "autoid",
             self_address.clone(),
             election_path,
         );
-        let service = Self::with_manager(store, manager.clone());
+        let service = Self::build(store, Some(manager.clone()), lifetime.clone());
         manager
             .SetListener(Arc::new(OwnerListener {
                 service: Arc::downgrade(&service.inner),
                 self_address,
             }))
             .await;
-        manager.CampaignOwner(&[10]).await?;
+        // Do not drop a partially completed grant. Let the manager revoke
+        // any lease it has received before we return the cancellation.
+        let campaign = manager.CampaignOwner(&[10]);
+        tokio::pin!(campaign);
+        let result = tokio::select! {
+            biased;
+            _ = startup.cancelled() => {
+                lifetime.cancel();
+                campaign.await
+            },
+            result = &mut campaign => result,
+        };
+        after_campaign(service.clone()).await;
+        if startup.is_cancelled() {
+            service.close().await;
+            return Err(InitError::Cancelled);
+        }
+        if let Err(error) = result {
+            service.close().await;
+            return Err(error.into());
+        }
         Ok(service)
     }
 
     /// 使用外部提供的 owner 管理器构造服务（不发起竞选）。
     pub fn with_manager(store: Arc<dyn AutoIdStorage>, manager: Arc<dyn Manager>) -> Self {
-        Self {
-            inner: Arc::new(ServiceInner {
-                auto_id_map: Mutex::new(HashMap::new()),
-                manager: Some(manager),
-                store,
-            }),
-        }
+        Self::build(store, Some(manager), CancellationToken::new())
     }
 
-    /// 创建无选举的 mock 服务（测试用），自身始终视为 owner。
     pub fn new_mock(store: Arc<dyn AutoIdStorage>) -> Self {
+        Self::build(store, None, CancellationToken::new())
+    }
+
+    fn build(
+        store: Arc<dyn AutoIdStorage>,
+        manager: Option<Arc<dyn Manager>>,
+        lifetime: CancellationToken,
+    ) -> Self {
         Self {
             inner: Arc::new(ServiceInner {
                 auto_id_map: Mutex::new(HashMap::new()),
-                manager: None,
+                manager: Mutex::new(manager),
+                lifetime,
+                closed: tokio::sync::OnceCell::new(),
                 store,
             }),
         }
     }
 
-    /// 关闭服务，退出 owner 选举。
     pub async fn close(&self) {
-        if let Some(manager) = &self.inner.manager {
-            manager.Close().await;
-        }
+        self.inner
+            .closed
+            .get_or_init(|| async {
+                self.inner.lifetime.cancel();
+                let manager = self.inner.manager.lock().unwrap().clone();
+                if let Some(manager) = manager {
+                    manager.Close().await;
+                    // Drop the service's client handle, preserving caller-owned clones.
+                    self.inner.manager.lock().unwrap().take();
+                }
+            })
+            .await;
     }
 
-    /// 判断当前实例是否为 autoid 服务的 owner（leader）。
     pub fn is_owner(&self) -> bool {
-        self.inner
-            .manager
-            .as_ref()
-            .is_some_and(|manager| manager.IsOwner())
+        !self.inner.lifetime.is_cancelled()
+            && self
+                .inner
+                .manager
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|manager| manager.IsOwner())
     }
 
     /// 成为 owner 时清空内存缓存，强制之后的分配从存储重新加载，
@@ -510,11 +596,14 @@ impl Service {
 
     /// 校验当前实例是 owner，否则返回 "not leader" 错误让客户端重试其他节点。
     fn ensure_owner(&self) -> Result<()> {
-        if self
-            .inner
-            .manager
-            .as_ref()
-            .is_some_and(|manager| !manager.IsOwner())
+        if self.inner.lifetime.is_cancelled()
+            || self
+                .inner
+                .manager
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|manager| !manager.IsOwner())
         {
             Err(AutoIdError::Rpc("not leader".to_owned()))
         } else {

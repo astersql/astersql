@@ -8130,6 +8130,7 @@ dependencies = [
  "astersql-keyspace",
  "astersql-kv",
  "astersql-meta",
+ "astersql-meta-autoid",
  "astersql-meta-model",
  "astersql-metrics",
  "astersql-param",
@@ -8228,10 +8229,13 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
+ "etcd-client",
  "grpcio",
  "kvproto",
  "rustls 0.23.45",
  "serde_json",
+ "tokio",
+ "tokio-util",
  "toml",
 ]
 

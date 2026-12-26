@@ -686,3 +686,29 @@ fn test_listeners_wrapper() {
     assert_eq!(*listener1.events.lock().unwrap(), vec!["become", "retire"]);
     assert_eq!(*listener2.events.lock().unwrap(), vec!["become", "retire"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn test_close_session_commit_e52b313() {
+    let mut client = new_client().await;
+    let context = Context::new();
+    let path = "/e52b313/owner";
+    let manager = NewOwnerManager(context.clone(), client.clone(), "autoid", "owner", path);
+    manager.CampaignOwner(&[60]).await.unwrap();
+    wait_owner(&manager, true).await;
+    let owner_key = client
+        .get(path, Some(etcd_client::GetOptions::new().with_prefix()))
+        .await
+        .unwrap();
+    let lease = owner_key.kvs()[0].lease();
+    assert!(client.lease_time_to_live(lease, None).await.unwrap().ttl() > 0);
+    context.cancel();
+    tokio::time::timeout(Duration::from_secs(5), manager.Close())
+        .await
+        .unwrap();
+    assert_eq!(
+        client.lease_time_to_live(lease, None).await.unwrap().ttl(),
+        -1
+    );
+    assert!(!manager.IsOwner());
+}

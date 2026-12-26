@@ -107,6 +107,11 @@ pub struct KeyValue {
 
 /// Syncer 依赖的 etcd 客户端抽象（Get/Put/Delete）。
 pub trait EtcdClient: Send + Sync {
+    /// Connection settings from the open TiKV store, if available.
+    fn auto_id_connection(&self) -> Option<(Vec<String>, etcd_client::ConnectOptions, String)> {
+        None
+    }
+
     /// Grant a lease used by the server-info session.
     fn GrantLease(&self, _context: &Context, _ttl: i32) -> Result<i64, SyncError> {
         Ok(NEXT_LEASE_ID.fetch_add(1, Ordering::SeqCst))

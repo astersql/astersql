@@ -454,7 +454,64 @@ impl CanonicalServerDomain {
     }
 }
 
+struct ServingAutoIdStore {
+    store: Arc<dyn astersql_meta_autoid::IdStore>,
+    uuid: String,
+    namespace: String,
+    keyspace_id: u32,
+}
+
+impl astersql_meta_autoid::IdStore for ServingAutoIdStore {
+    fn run_in_transaction(
+        &self,
+        operation: &mut dyn FnMut(
+            &mut dyn astersql_meta_autoid::IdTransaction,
+        ) -> astersql_meta_autoid::Result<()>,
+    ) -> astersql_meta_autoid::Result<()> {
+        self.store.run_in_transaction(operation)
+    }
+}
+
+impl astersql_autoid_service::AutoIdStorage for ServingAutoIdStore {
+    fn uuid(&self) -> &str {
+        &self.uuid
+    }
+    fn keyspace_id(&self) -> u32 {
+        self.keyspace_id
+    }
+    fn etcd_namespace(&self) -> String {
+        self.namespace.clone()
+    }
+}
+
 impl ServerDomain for CanonicalServerDomain {
+    fn auto_id_backend(&self) -> Option<crate::server::AutoIdBackend> {
+        let syncer = self.domain.server_info_syncer()?;
+        let client = syncer.lock().unwrap().etcdCli.clone()?;
+        let (endpoints, options, namespace) = client.auto_id_connection()?;
+        // TiKV's cached namespace is /keyspaces/tidb/<numeric ID>. Avoid a
+        // second PD metadata lookup while shutdown is waiting for startup.
+        let (namespace, keyspace_id) = if namespace.is_empty() {
+            (String::new(), u32::MAX)
+        } else {
+            let prefix = namespace.trim_end_matches('/');
+            (
+                format!("{prefix}/"),
+                prefix.rsplit('/').next()?.parse().ok()?,
+            )
+        };
+        Some(crate::server::AutoIdBackend {
+            endpoints,
+            options,
+            store: Arc::new(ServingAutoIdStore {
+                store: self.domain.auto_id_store(),
+                uuid: self.domain.storage().with_storage(|storage| storage.UUID()),
+                namespace,
+                keyspace_id,
+            }),
+        })
+    }
+
     fn local_ddl_id(&self) -> String {
         self.domain
             .ddl()

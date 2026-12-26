@@ -273,10 +273,28 @@ impl OwnerManager {
                 return Err(OwnerError::Cancelled);
             }
             let mut client = self.inner.client.clone();
-            match client.lease_grant(ttl as i64, None).await {
+            // Prefer a ready grant so cancellation cannot discard a known lease ID.
+            let grant = tokio::select! {
+                biased;
+                result = client.lease_grant(ttl as i64, None) => result,
+                _ = self.inner.root_context.cancelled() => return Err(OwnerError::Cancelled),
+            };
+            match grant {
                 Ok(grant) => {
                     let lease_id = grant.id();
-                    let (mut keeper, mut stream) = client.lease_keep_alive(lease_id).await?;
+                    let keep_alive = run_with_context(
+                        &self.inner.root_context,
+                        client.lease_keep_alive(lease_id),
+                    )
+                    .await
+                    .and_then(|result| result.map_err(OwnerError::from));
+                    let (mut keeper, mut stream) = match keep_alive {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            self.revoke_session_lease(lease_id).await;
+                            return Err(error);
+                        }
+                    };
                     let cancel = CancellationToken::new();
                     let cancelled = cancel.clone();
                     let lost = CancellationToken::new();
@@ -315,7 +333,11 @@ impl OwnerManager {
                 Err(error) => {
                     last_error = Some(error);
                     if attempt + 1 < NEW_SESSION_DEFAULT_RETRY_COUNT {
-                        tokio::time::sleep(KEY_OP_RETRY_INTERVAL).await;
+                        run_with_context(
+                            &self.inner.root_context,
+                            tokio::time::sleep(KEY_OP_RETRY_INTERVAL),
+                        )
+                        .await?;
                     }
                 }
             }
@@ -337,17 +359,23 @@ impl OwnerManager {
         let runtime = self.inner.session.lock().await.take();
         if let Some(runtime) = runtime {
             runtime.cancel.cancel();
+            // A keepalive may be blocked in stream.message(), outside its select.
+            runtime.keep_alive.abort();
             let _ = runtime.keep_alive.await;
-            let mut client = self.inner.client.clone();
-            if let Err(error) = client.lease_revoke(runtime.lease_id).await {
-                tracing::warn!(
-                    ?error,
-                    lease_id = runtime.lease_id,
-                    "failed to revoke owner lease"
-                );
-            }
+            self.revoke_session_lease(runtime.lease_id).await;
         }
         self.inner.session_lease.store(0, Ordering::Release);
+    }
+
+    // The Rust lease client is independent of root_context. Use it directly
+    // with a fresh deadline even when cancellation interrupted campaigning.
+    async fn revoke_session_lease(&self, lease_id: i64) {
+        let mut client = self.inner.client.clone();
+        match tokio::time::timeout(KEY_OP_DEFAULT_TIMEOUT, client.lease_revoke(lease_id)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(?error, lease_id, "failed to revoke owner lease"),
+            Err(_) => tracing::warn!(lease_id, "owner lease revocation timed out"),
+        }
     }
 
     /// 返回当前 lease_id 与 session 丢失令牌快照。
@@ -434,7 +462,11 @@ impl OwnerManager {
             }
             if !session_lost.is_cancelled() {
                 let mut client = self.inner.client.clone();
-                match client.lease_time_to_live(lease_id, None).await {
+                let ttl_result = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    result = client.lease_time_to_live(lease_id, None) => result,
+                };
+                match ttl_result {
                     Ok(response) if response.ttl() <= 0 => session_lost.cancel(),
                     Err(error) => {
                         tracing::warn!(?error, lease_id, "failed to verify owner session lease")
@@ -463,12 +495,14 @@ impl OwnerManager {
     ) -> Result<()> {
         let key_text = String::from_utf8_lossy(&key).into_owned();
         let mut client = self.inner.client.clone();
-        let mut watch = client
-            .watch(
+        let mut watch = run_with_context(
+            cancel,
+            client.watch(
                 key,
                 Some(WatchOptions::new().with_start_revision(revision + 1)),
-            )
-            .await?;
+            ),
+        )
+        .await??;
         loop {
             let response = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),

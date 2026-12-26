@@ -2440,11 +2440,108 @@ fn build_diagnostic_router(server: Arc<Server>) -> Router {
     router
 }
 
+struct StatusAutoId {
+    runtime: tokio::runtime::Runtime,
+    service: astersql_autoid_service::Service,
+}
+
+impl crate::server::AutoIdService for StatusAutoId {
+    fn close(&self) {
+        self.runtime.block_on(self.service.close());
+    }
+
+    fn is_owner(&self) -> bool {
+        self.service.is_owner()
+    }
+}
+
 impl Server {
+    pub(crate) fn setup_auto_id_service(
+        &self,
+        address: std::net::SocketAddr,
+    ) -> Result<Option<(Arc<dyn crate::server::AutoIdService>, grpcio::Server)>, String> {
+        let Some(backend) = self.domain().and_then(|domain| domain.auto_id_backend()) else {
+            return Ok(None);
+        };
+        if backend.endpoints.is_empty() || self.status_init.is_cancelled() {
+            return Ok(None);
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let config = self.config();
+        let host = config.advertise_address.trim_matches(['[', ']']);
+        let address = match host {
+            "" => address.to_string(),
+            host if host.contains(':') => format!("[{host}]:{}", address.port()),
+            host => format!("{host}:{}", address.port()),
+        };
+        let service = match runtime.block_on(astersql_autoid_service::Service::new_with_context(
+            &self.status_init,
+            address,
+            &backend.endpoints,
+            backend.store,
+            Some(backend.options),
+        )) {
+            Ok(service) => service,
+            Err(_) if self.status_init.is_cancelled() => return Ok(None),
+            Err(error) => return Err(format!("initialize auto ID service failed: {error}")),
+        };
+        let grpc = grpcio::ServerBuilder::new(Arc::new(grpcio::Environment::new(1)))
+            .register_service(astersql_autoid_service::create_grpc_service(
+                service.clone(),
+            ))
+            .build();
+        match grpc {
+            Ok(mut grpc) => {
+                grpc.start();
+                Ok(Some((Arc::new(StatusAutoId { runtime, service }), grpc)))
+            }
+            Err(error) => {
+                runtime.block_on(service.close());
+                Err(format!("register auto ID service failed: {error}"))
+            }
+        }
+    }
+
+    pub(crate) fn initialize_status(&self, address: std::net::SocketAddr) -> Result<bool, String> {
+        let closed = self.status_closed.lock().unwrap();
+        if *closed || self.status_init.is_cancelled() {
+            return Ok(false);
+        }
+        let resources = match self.setup_auto_id_service(address) {
+            Err(_) if self.status_init.is_cancelled() => return Ok(false),
+            result => result?,
+        };
+        #[cfg(test)]
+        if resources.is_some() {
+            if let Some(hook) = self.before_status_publish.lock().unwrap().take() {
+                hook();
+            }
+        }
+        if self.status_init.is_cancelled() {
+            if let Some((service, _grpc)) = resources {
+                service.close();
+            }
+            return Ok(false);
+        }
+        if let Some((service, grpc)) = resources {
+            self.publish_auto_id_service(service);
+            *self.status_grpc.lock().unwrap() = Some(grpc);
+        }
+        Ok(true)
+    }
+
     /// 启动 status HTTP 监听与工作线程；report_status 关闭时直接返回。
     pub fn start_status_http(self: &Arc<Self>) -> Result<(), String> {
         if !self.config().status.report_status {
             return Ok(());
+        }
+        let closed = self.status_closed.lock().unwrap();
+        if *closed || self.status_init.is_cancelled() {
+            return Err("status listener is closed".into());
         }
         if self.status_listener_addr().is_some() {
             return Ok(());
@@ -2462,17 +2559,33 @@ impl Server {
         let listener = StatusListener::new(listener)
             .map_err(|error| format!("wrap status listener: {error}"))?;
         let worker_listener = listener.clone();
-        self.set_status_listener(listener);
         let server = Arc::clone(self);
-        let router = if diagnostic {
-            build_diagnostic_router(Arc::clone(self))
-        } else {
-            build_status_router(Arc::clone(self))
-        };
         let worker = thread::Builder::new()
             .name("astersql-status-http".into())
-            .spawn(move || serve_status_loop(server, worker_listener, router, tls_config))
+            .spawn(move || {
+                // Wait for listener and worker publication, then run callbacks
+                // outside the lifecycle lock so Close can interrupt startup.
+                if *server.status_closed.lock().unwrap() {
+                    return;
+                }
+                let router = if diagnostic {
+                    build_diagnostic_router(Arc::clone(&server))
+                } else {
+                    let router = build_status_router(Arc::clone(&server));
+                    match server.initialize_status(worker_listener.local_addr()) {
+                        Ok(true) => router,
+                        Ok(false) => return,
+                        Err(error) => {
+                            // A live TiKV server cannot safely continue without AutoID.
+                            eprintln!("{error}");
+                            std::process::exit(1);
+                        }
+                    }
+                };
+                serve_status_loop(server, worker_listener, router, tls_config);
+            })
             .map_err(|error| format!("start status worker: {error}"))?;
+        self.set_status_listener(listener);
         self.set_status_worker(worker);
         Ok(())
     }
@@ -2515,11 +2628,14 @@ fn build_status_tls_config(
         .ok_or_else(|| "status TLS configuration is empty".to_owned())?
         .server_config()
         .map_err(|error| format!("build status TLS configuration: {error}"))?;
-    if diagnostic {
-        Arc::get_mut(&mut config)
-            .expect("new status TLS configuration must be uniquely owned")
-            .alpn_protocols = vec![b"http/1.1".to_vec()];
-    }
+    let protocols = if diagnostic {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec(), b"h2".to_vec()]
+    };
+    Arc::get_mut(&mut config)
+        .expect("new status TLS configuration must be uniquely owned")
+        .alpn_protocols = protocols;
     Ok(Some(config))
 }
 
@@ -2537,6 +2653,7 @@ fn serve_status_loop(
                     continue;
                 }
                 let router = router.clone();
+                let status = Arc::clone(&server);
                 let tls_config = tls_config.clone();
                 let _ = thread::Builder::new()
                     .name("astersql-status-request".into())
@@ -2548,12 +2665,17 @@ fn serve_status_loop(
                                     &router,
                                     &remote_addr.to_string(),
                                     |stream| &stream.sock,
+                                    &status,
                                 );
                             }
                         } else {
-                            serve_stream(stream, &router, &remote_addr.to_string(), |stream| {
-                                stream
-                            });
+                            serve_stream(
+                                stream,
+                                &router,
+                                &remote_addr.to_string(),
+                                |stream| stream,
+                                &status,
+                            );
                         }
                     });
             }
@@ -2573,12 +2695,90 @@ fn serve_stream<S: Read + Write>(
     router: &Router,
     remote_addr: &str,
     transport: fn(&S) -> &StatusConnection,
+    status: &Server,
 ) {
     let mut buffer = vec![0; 64 << 10];
     let Ok(read) = stream.read(&mut buffer) else {
         return;
     };
-    let request_text = String::from_utf8_lossy(&buffer[..read]);
+    #[cfg(unix)]
+    if read > 0 && buffer[0] == b'P' && status.status_grpc.lock().unwrap().is_some() {
+        let mut prefix = read;
+        while prefix < 4 && b"PRI ".starts_with(&buffer[..prefix]) {
+            match stream.read(&mut buffer[prefix..]) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => prefix += n,
+            }
+        }
+        if buffer[..prefix].starts_with(b"PRI ") {
+            let _ = serve_status_grpc(status, &mut stream, transport, &buffer[..prefix]);
+            return;
+        }
+        return serve_http_request(stream, router, remote_addr, transport, &buffer[..prefix]);
+    }
+    serve_http_request(stream, router, remote_addr, transport, &buffer[..read]);
+}
+
+// grpcio accepts a connected descriptor. Keep the status socket (including
+// its TLS state and listener tracking) on this side of the socket pair.
+#[cfg(unix)]
+fn serve_status_grpc<S: Read + Write>(
+    status: &Server,
+    stream: &mut S,
+    transport: fn(&S) -> &StatusConnection,
+    prefix: &[u8],
+) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    let (mut proxy, channel) = UnixStream::pair()?;
+    channel.set_nonblocking(true)?;
+    {
+        let mut grpc = status.status_grpc.lock().unwrap();
+        let Some(grpc) = grpc.as_mut() else {
+            return Ok(());
+        };
+        // SAFETY: the connected stream is exclusively transferred to grpcio.
+        unsafe { grpc.add_channel_from_fd(channel.into_raw_fd()) };
+    }
+    proxy.write_all(prefix)?;
+    let poll = Some(Duration::from_millis(5));
+    proxy.set_read_timeout(poll)?;
+    transport(stream).set_read_timeout(poll)?;
+    let mut buffer = [0; 16384];
+    while !status.status_init.is_cancelled() {
+        for outgoing in [false, true] {
+            let read = if outgoing {
+                proxy.read(&mut buffer)
+            } else {
+                stream.read(&mut buffer)
+            };
+            match read {
+                Ok(0) => return Ok(()),
+                Ok(n) if outgoing => {
+                    stream.write_all(&buffer[..n])?;
+                    stream.flush()?;
+                }
+                Ok(n) => proxy.write_all(&buffer[..n])?,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn serve_http_request<S: Read + Write>(
+    mut stream: S,
+    router: &Router,
+    remote_addr: &str,
+    transport: fn(&S) -> &StatusConnection,
+    buffer: &[u8],
+) {
+    let request_text = String::from_utf8_lossy(buffer);
     let mut lines = request_text.split("\r\n");
     let mut first = lines.next().unwrap_or_default().split_whitespace();
     let method = Method::parse(first.next().unwrap_or_default());

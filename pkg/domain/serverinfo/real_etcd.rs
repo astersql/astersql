@@ -21,6 +21,7 @@ pub struct RealEtcdClient {
     client: Mutex<Client>,
     keepalive: Mutex<HashMap<i64, JoinHandle<()>>>,
     namespace: String,
+    connection: Option<(Vec<String>, ConnectOptions)>,
 }
 
 impl RealEtcdClient {
@@ -52,13 +53,14 @@ impl RealEtcdClient {
             );
         }
         let client = runtime
-            .block_on(Client::connect(endpoints, Some(options)))
+            .block_on(Client::connect(&endpoints, Some(options.clone())))
             .map_err(|error| SyncError(format!("connect etcd: {error}")))?;
         Ok(Self {
             runtime: Arc::new(runtime),
             client: Mutex::new(client),
             keepalive: Mutex::new(HashMap::new()),
             namespace: String::new(),
+            connection: Some((endpoints, options)),
         })
     }
 
@@ -74,6 +76,7 @@ impl RealEtcdClient {
             client: Mutex::new(client),
             keepalive: Mutex::new(HashMap::new()),
             namespace: String::new(),
+            connection: None,
         })
     }
 
@@ -128,6 +131,11 @@ pub(crate) fn run_with_context<T>(
 }
 
 impl EtcdClient for RealEtcdClient {
+    fn auto_id_connection(&self) -> Option<(Vec<String>, ConnectOptions, String)> {
+        let (endpoints, options) = self.connection.clone()?;
+        Some((endpoints, options, self.namespace.clone()))
+    }
+
     fn GrantLease(&self, context: &Context, ttl: i32) -> Result<i64, SyncError> {
         if context.Done() {
             return Err(SyncError("context cancelled".into()));

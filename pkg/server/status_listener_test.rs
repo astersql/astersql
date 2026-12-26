@@ -230,3 +230,327 @@ fn TestStatusListenerCloseDuringAccept() {
         .close()
         .expect("close status listener twice");
 }
+
+#[path = "../owner/etcdhelper/test_server.rs"]
+mod test_server;
+
+use crate::server::AutoIdBackend;
+use crate::standby::{StandbyController, StandbyReadyServer, StandbyShutdownServer};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+struct StatusStore(Vec<String>);
+
+impl astersql_meta_autoid::IdStore for StatusStore {
+    fn run_in_transaction(
+        &self,
+        _: &mut dyn FnMut(
+            &mut dyn astersql_meta_autoid::IdTransaction,
+        ) -> astersql_meta_autoid::Result<()>,
+    ) -> astersql_meta_autoid::Result<()> {
+        panic!("campaigning must not allocate IDs")
+    }
+}
+
+impl astersql_autoid_service::AutoIdStorage for StatusStore {
+    fn uuid(&self) -> &str {
+        "status-test"
+    }
+    fn keyspace_id(&self) -> u32 {
+        u32::MAX
+    }
+    fn etcd_namespace(&self) -> String {
+        String::new()
+    }
+}
+
+impl Domain for StatusStore {
+    fn server_id(&self) -> u64 {
+        1
+    }
+    fn start_timestamp(&self) -> i64 {
+        1
+    }
+    fn auto_id_backend(&self) -> Option<AutoIdBackend> {
+        Some(AutoIdBackend {
+            endpoints: self.0.clone(),
+            options: etcd_client::ConnectOptions::new(),
+            store: Arc::new(StatusStore(self.0.clone())),
+        })
+    }
+}
+
+fn status_config() -> ServerConfig {
+    ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        status: StatusConfig {
+            port: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn close_async(server: &Arc<Server>) -> mpsc::Receiver<()> {
+    let server = server.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        server.close();
+        let _ = tx.send(());
+    });
+    rx
+}
+
+fn assert_closed(server: &Server) {
+    assert!(server.status_listener_addr().is_none());
+    assert!(server.status_grpc.lock().unwrap().is_none());
+    assert!(!server.is_auto_id_owner());
+    assert!(server.status_init.is_cancelled());
+}
+
+fn eventually(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !condition() {
+        assert!(Instant::now() < deadline, "status lifecycle deadline");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatusServerClose_startup_errors() {
+    let server = Server::new_test(status_config(), Arc::new(Driver));
+    let address = "127.0.0.1:1234".parse().unwrap();
+    server.set_domain(Arc::new(StatusStore(Vec::new())));
+    assert!(server.setup_auto_id_service(address).unwrap().is_none());
+    server.set_domain(Arc::new(StatusStore(vec!["http://[invalid".into()])));
+    assert!(
+        server
+            .setup_auto_id_service(address)
+            .err()
+            .unwrap()
+            .starts_with("initialize auto ID service failed")
+    );
+    assert!(server.status_grpc.lock().unwrap().is_none());
+    server.close();
+    assert!(server.setup_auto_id_service(address).unwrap().is_none());
+    assert!(!server.initialize_status(address).unwrap());
+    assert!(server.start_status_http().is_err());
+    assert_closed(&server);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatusServerClose_blocked_lease() {
+    let _guard = crate::diagnostic_http_test::DIAGNOSTIC_MODE_TEST_LOCK
+        .lock()
+        .unwrap();
+    // Accept the etcd HTTP/2 connection but never answer the grant.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = Server::new_test(status_config(), Arc::new(Driver));
+    server.set_domain(Arc::new(StatusStore(vec![
+        listener.local_addr().unwrap().to_string(),
+    ])));
+    server.start_status_http().unwrap();
+    let mut accepted = None;
+    eventually(|| {
+        accepted = listener.accept().ok();
+        accepted.is_some()
+    });
+    let (mut stream, _) = accepted.unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut preface = [0; 24];
+    stream.read_exact(&mut preface).unwrap();
+    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    // Send HTTP/2 SETTINGS and wait for the first gRPC DATA frame. This
+    // excludes cancellation during connect, before the LeaseGrant request.
+    stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+    loop {
+        let mut header = [0; 9];
+        stream.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let mut payload = vec![0; len];
+        stream.read_exact(&mut payload).unwrap();
+        if header[3] == 0 && len > 5 {
+            assert_eq!(&payload[5..], &[8, 10]); // LeaseGrantRequest TTL = 10
+            break;
+        }
+    }
+    close_async(&server).recv_timeout(WAIT).unwrap();
+    assert_closed(&server);
+    let mut bytes = [0; 4096];
+    loop {
+        match stream.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("lease connection still active: {error}"),
+        }
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatusServerClose_blocked_campaign() {
+    let _guard = crate::diagnostic_http_test::DIAGNOSTIC_MODE_TEST_LOCK
+        .lock()
+        .unwrap();
+    let etcd = test_server::TestEtcd::start();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let endpoints = vec![etcd.endpoint.clone()];
+    let mut client = runtime
+        .block_on(etcd_client::Client::connect(&endpoints, None))
+        .unwrap();
+    let store = Arc::new(StatusStore(endpoints));
+    let owner = runtime
+        .block_on(astersql_autoid_service::Service::new_with_client(
+            "existing",
+            client.clone(),
+            store.clone(),
+        ))
+        .unwrap();
+    eventually(|| owner.is_owner());
+    let original = runtime.block_on(client.leases()).unwrap().leases()[0].id();
+    for initializing in [true, false] {
+        let server = Server::new_test(status_config(), Arc::new(Driver));
+        server.set_domain(store.clone());
+        let (entered, waiting) = mpsc::channel();
+        if initializing {
+            let token = server.status_init.clone();
+            *server.before_status_publish.lock().unwrap() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                eventually(|| token.is_cancelled());
+            }));
+        }
+        server.start_status_http().unwrap();
+        if initializing {
+            waiting.recv_timeout(WAIT).unwrap();
+        } else {
+            eventually(|| server.status_grpc.lock().unwrap().is_some());
+        }
+        eventually(|| {
+            runtime
+                .block_on(client.get(
+                    astersql_autoid_service::AUTO_ID_LEADER_PATH,
+                    Some(etcd_client::GetOptions::new().with_prefix()),
+                ))
+                .unwrap()
+                .kvs()
+                .len()
+                == 2
+        });
+        close_async(&server).recv_timeout(WAIT).unwrap();
+        assert_closed(&server);
+        let leases = runtime.block_on(client.leases()).unwrap();
+        assert_eq!(leases.leases().len(), 1);
+        assert_eq!(leases.leases()[0].id(), original);
+        assert!(owner.is_owner());
+    }
+    runtime.block_on(owner.close());
+
+    #[cfg(unix)]
+    {
+        // Verify that the published service actually receives RPCs on the
+        // status listener. A mismatched keyspace must be rejected before KV.
+        let server = Server::new_test(status_config(), Arc::new(Driver));
+        server.run(store).unwrap();
+        eventually(|| server.is_auto_id_owner());
+        let address = server.status_listener_addr().unwrap();
+        let channel = grpcio::ChannelBuilder::new(Arc::new(grpcio::Environment::new(1)))
+            .connect(&address.to_string());
+        let rpc = kvproto::autoid::AutoIdAllocClient::new(channel);
+        let request = kvproto::autoid::AutoIdRequest {
+            keyspace: Some(kvproto::autoid::AutoIDRequest_oneof_keyspace::KeyspaceId(1)),
+            ..Default::default()
+        };
+        let err = rpc
+            .alloc_auto_id_opt(&request, grpcio::CallOption::default().timeout(WAIT))
+            .unwrap_err();
+        assert!(err.to_string().contains("not leader"), "{err}");
+        close_async(&server).recv_timeout(WAIT).unwrap();
+        assert_closed(&server);
+        assert!(
+            runtime
+                .block_on(client.leases())
+                .unwrap()
+                .leases()
+                .is_empty()
+        );
+    }
+}
+
+struct Drain {
+    entering: mpsc::Sender<()>,
+    resume: Mutex<mpsc::Receiver<()>>,
+    draining: mpsc::Sender<()>,
+    drained: Mutex<mpsc::Receiver<()>>,
+}
+
+impl StandbyController for Drain {
+    fn wait_for_activate(&self) {}
+    fn end_standby(&self, _: Result<(), String>) {}
+    fn handler(
+        &self,
+        _: Arc<dyn StandbyShutdownServer>,
+    ) -> Option<(String, crate::http_status::Router)> {
+        self.entering.send(()).unwrap();
+        self.resume.lock().unwrap().recv_timeout(WAIT).unwrap();
+        None
+    }
+    fn on_connection_active(&self) {}
+    fn prepare_for_activation(&self, _: &dyn StandbyReadyServer) -> Result<(), String> {
+        Ok(())
+    }
+    fn on_server_created(&self, _: &dyn StandbyReadyServer) {}
+    fn on_server_shutdown(&self, server: &dyn StandbyShutdownServer) {
+        server.auto_id_service_close();
+        self.draining.send(()).unwrap();
+        self.drained.lock().unwrap().recv_timeout(WAIT).unwrap();
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestStatusServerClose_async_init_and_starter_drain() {
+    let _guard = crate::diagnostic_http_test::DIAGNOSTIC_MODE_TEST_LOCK
+        .lock()
+        .unwrap();
+    let (entering, entered) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let (draining, drain_started) = mpsc::channel();
+    let (finish, drained) = mpsc::channel();
+    let server = Server::with_standby(
+        status_config(),
+        Arc::new(Driver),
+        Arc::new(Drain {
+            entering,
+            resume: Mutex::new(paused),
+            draining,
+            drained: Mutex::new(drained),
+        }),
+    )
+    .unwrap();
+    server.set_domain(Arc::new(StatusStore(vec!["http://[invalid".into()])));
+    server.start_status_http().unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    let closed = close_async(&server);
+    drain_started.recv_timeout(WAIT).unwrap();
+    assert!(
+        !server
+            .initialize_status("127.0.0.1:1".parse().unwrap())
+            .unwrap()
+    );
+    assert!(server.start_status_http().is_err());
+    finish.send(()).unwrap();
+    assert!(matches!(
+        closed.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(server.is_shutdown());
+    resume.send(()).unwrap();
+    closed.recv_timeout(WAIT).unwrap();
+    assert_closed(&server);
+}

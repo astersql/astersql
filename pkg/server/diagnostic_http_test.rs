@@ -26,7 +26,7 @@ use rustls::{ClientConnection, StreamOwned};
 
 use crate::server::{Domain, Server, ServerConfig, ServerDriver, StatusConfig};
 
-static DIAGNOSTIC_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static DIAGNOSTIC_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct Driver;
 
@@ -264,5 +264,11 @@ fn diagnostic_http_status_disabled_and_full_status_visibility_match_go() {
 
         let enabled = Server::new_test(ServerConfig::default(), Arc::new(Driver));
         assert_eq!(enabled.status_server_addr().is_some(), !diagnostic);
+        enabled.close();
+        assert_eq!(
+            enabled.start_status_http().unwrap_err(),
+            "status listener is closed"
+        );
+        assert_eq!(enabled.status_listener_addr(), None);
     }
 }

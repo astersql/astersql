@@ -461,15 +461,39 @@ fn go_merge_1_keyspace_oneof_getter_matches_go() {
     );
 }
 
-/// Corresponds to Go `TestGRPC`.
-///
-/// Go spins etcd for leadership; the Rust port uses `Service::new_mock` (always owner)
-/// and serves the real kvproto gRPC contract, matching the integration intent of
-/// `AllocAutoID` over the wire.
-///
-/// gRPC 集成测试：Go 版依赖 etcd 选主（leader 选举，保证同一时刻只有一个
-/// 节点提供分配服务）；Rust 移植版用 `Service::new_mock` 直接充当 owner，
-/// 重点验证真实 kvproto gRPC 协议链路上的 `AllocAutoID` 调用可用。
+#[path = "../owner/etcdhelper/test_server.rs"]
+mod test_server;
+
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[test]
+#[allow(non_snake_case)]
+fn TestNew() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let result = runtime.block_on(Service::new(
+        "",
+        &[],
+        Arc::new(MemoryStore::new("empty", NULLSPACE_ID)),
+        None,
+    ));
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "etcdclient: no available endpoints"
+    );
+}
+
+async fn wait_for_owner(service: &Service) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !service.is_owner() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Exercise real ownership and the kvproto RPC on the same service.
 #[test]
 fn test_grpc() {
     let keyspace_id = if IsClassic() {
@@ -481,9 +505,29 @@ fn test_grpc() {
 
     // 在本地随机端口启动真实 gRPC 服务端，注册 autoid 服务
     let store = Arc::new(MemoryStore::new("grpc", keyspace_id));
-    let service = Service::new_mock(store);
+    let etcd = test_server::TestEtcd::start();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let endpoints = [etcd.endpoint.clone()];
+    let mut client = runtime
+        .block_on(etcd_client::Client::connect(&endpoints, None))
+        .unwrap();
+    let startup = CancellationToken::new();
+    let service = runtime
+        .block_on(Service::new_with_context(
+            &startup,
+            "owner",
+            &endpoints,
+            store.clone(),
+            None,
+        ))
+        .unwrap();
+    startup.cancel();
+    runtime.block_on(wait_for_owner(&service));
+    let leases = runtime.block_on(client.leases()).unwrap();
+    assert_eq!(leases.leases().len(), 1);
+    let lease = leases.leases()[0].id();
     let environment = Arc::new(Environment::new(1));
-    let grpc_service = create_grpc_service(service);
+    let grpc_service = create_grpc_service(service.clone());
     let mut server = ServerBuilder::new(environment.clone())
         .register_service(grpc_service)
         .build()
@@ -509,4 +553,75 @@ fn test_grpc() {
         })
         .expect("AllocAutoID over gRPC");
     assert!(resp.errmsg.is_empty(), "{:?}", resp.errmsg);
+
+    runtime.block_on(async {
+        tokio::join!(service.close(), service.close());
+        assert_eq!(
+            client.lease_time_to_live(lease, None).await.unwrap().ttl(),
+            -1
+        );
+
+        for with_owner in [false, true] {
+            let mut observer = client.clone();
+            let owner = if with_owner {
+                let owner = Service::new_with_client("existing", client.clone(), store.clone())
+                    .await
+                    .unwrap();
+                wait_for_owner(&owner).await;
+                Some(owner)
+            } else {
+                None
+            };
+            let before = client.leases().await.unwrap();
+            assert_eq!(before.leases().len(), usize::from(with_owner));
+            let startup = CancellationToken::new();
+            let cancel = startup.clone();
+            let original = before.leases().first().map(|lease| lease.id());
+            let mut candidate_lease = None;
+            let lease_slot = &mut candidate_lease;
+            let result = Service::start_campaign(
+                &startup,
+                "candidate",
+                client.clone(),
+                store.clone(),
+                |candidate| async move {
+                    if with_owner {
+                        assert!(!candidate.is_owner());
+                    } else {
+                        wait_for_owner(&candidate).await;
+                    }
+                    let leases = observer.leases().await.unwrap();
+                    assert_eq!(leases.leases().len(), 1 + usize::from(with_owner));
+                    *lease_slot = leases
+                        .leases()
+                        .iter()
+                        .map(|lease| lease.id())
+                        .find(|id| Some(*id) != original);
+                    cancel.cancel();
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(crate::InitError::Cancelled)));
+            assert_eq!(
+                client
+                    .lease_time_to_live(candidate_lease.unwrap(), None)
+                    .await
+                    .unwrap()
+                    .ttl(),
+                -1
+            );
+            let remaining = client.leases().await.unwrap();
+            assert_eq!(remaining.leases().len(), before.leases().len());
+            assert_eq!(remaining.leases().first().map(|lease| lease.id()), original);
+            if let Some(owner) = owner {
+                assert!(owner.is_owner());
+                let next = Service::new_with_client("next", client.clone(), store.clone())
+                    .await
+                    .unwrap();
+                next.close().await;
+                assert!(owner.is_owner());
+                owner.close().await;
+            }
+        }
+    });
 }
