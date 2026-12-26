@@ -1289,3 +1289,632 @@ fn flashback_timestamp_validation_matches_gc_and_active_transaction_rules() {
         ErrorKind::ActiveTransaction,
     );
 }
+
+mod materialized_flashback {
+    use super::{CreateMockStoreAndDomain, NewTestKit};
+    use astersql_testkit::{TestKit, mockstore::AnalyzeStatsStore};
+    use astersql_testkit_testfailpoint as fp;
+    use std::sync::{Arc, Mutex};
+    static SERIAL: Mutex<()> = Mutex::new(());
+    type Rows = Vec<Vec<String>>;
+    const STATE: [&str; 3] = [
+        "tidb_mview_refresh_info",
+        "tidb_mlog_purge_info",
+        "tidb_mview_fast_refresh_source_info",
+    ];
+    fn exec(t: &mut TestKit, statements: &[&str]) {
+        for sql in statements {
+            t.MustExec(sql, vec![]);
+        }
+    }
+    fn rows(t: &TestKit, sql: &str) -> Rows {
+        t.MustQuery(sql, vec![]).Rows()
+    }
+    fn check(t: &TestKit, sql: &str, expected: &[&str]) {
+        assert_eq!(
+            rows(t, sql).iter().map(|r| r.join(" ")).collect::<Vec<_>>(),
+            expected,
+            "{sql}"
+        );
+    }
+    fn state(t: &TestKit) -> [Rows; 3] {
+        STATE.map(|table| rows(t, &format!("select * from mysql.{table} order by 1,2")))
+    }
+    fn setup() -> (Arc<AnalyzeStatsStore>, TestKit) {
+        let (store, _) = CreateMockStoreAndDomain();
+        let mut t = NewTestKit(store.clone());
+        exec(
+            &mut t,
+            &[
+                "set tidb_mview_enable=on",
+                "insert into mysql.tidb(variable_name,variable_value,comment) values ('tikv_gc_safe_point','20060102-15:04:05 +0000 UTC','') on duplicate key update variable_value=values(variable_value)",
+            ],
+        );
+        (store, t)
+    }
+    fn base(t: &mut TestKit, db: &str) {
+        exec(
+            t,
+            &[
+                &format!("create database {db}"),
+                &format!("use {db}"),
+                "create table t (a int not null)",
+                "insert into t values (1)",
+                "create materialized view log on t (a)",
+                "create materialized view mv (a,cnt) as select a,count(*) from t group by a",
+            ],
+        );
+    }
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestFlashbackSchemaViews() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for rename in [false, true] {
+            let (store, mut t) = setup();
+            exec(
+                &mut t,
+                &[
+                    "create database view_recover",
+                    "create table view_recover.t (a int not null)",
+                    "insert into view_recover.t values (1),(2)",
+                    "create database view_recover_external",
+                    "create table view_recover_external.t (a int not null)",
+                    "insert into view_recover_external.t values (10)",
+                    "set sql_mode='ANSI_QUOTES'",
+                    r#"create algorithm=merge sql security invoker view view_recover.v (a,literal,encoded) as select "view_recover"."t"."a",'view_recover.t',_latin1'view_recover.t' from "view_recover"."t""#,
+                    "set sql_mode=default",
+                    "create view view_recover.v_nested as select a from view_recover.v where exists (select 1 from view_recover.t where t.a=v.a)",
+                    "create view view_recover.v_external as select t.a,e.a as external_a from view_recover.t as t cross join view_recover_external.t as e",
+                    "create view view_recover.v_star as select view_recover.t.* from view_recover.t",
+                    "create view view_recover.v_cte as with view_recover as (select a from view_recover.t) select view_recover.a from view_recover union all select a from view_recover_external.t",
+                ],
+            );
+            let verify = |t: &TestKit, db: &str, n: usize| {
+                check(
+                    t,
+                    &format!("select a,literal,encoded,charset(encoded) from {db}.v order by a"),
+                    &[
+                        "1 view_recover.t view_recover.t latin1",
+                        "2 view_recover.t view_recover.t latin1",
+                        "3 view_recover.t view_recover.t latin1",
+                    ][..n],
+                );
+                for v in ["v_nested", "v_star"] {
+                    check(
+                        t,
+                        &format!("select * from {db}.{v} order by a"),
+                        &["1", "2", "3"][..n],
+                    );
+                }
+                check(
+                    t,
+                    &format!("select * from {db}.v_external order by a"),
+                    &["1 10", "2 10", "3 10"][..n],
+                );
+                let mut values = vec!["1", "2", "3"];
+                values.truncate(n);
+                values.push("10");
+                check(t, &format!("select * from {db}.v_cte order by a"), &values);
+            };
+            verify(&t, "view_recover", 2);
+            let original = store.domain().table_by_name("view_recover", "v").unwrap();
+            let db = if rename {
+                "view_recovered"
+            } else {
+                "view_recover"
+            };
+            exec(
+                &mut t,
+                &[
+                    "drop database view_recover",
+                    if rename {
+                        "flashback database view_recover to view_recovered"
+                    } else {
+                        "flashback database view_recover"
+                    },
+                ],
+            );
+            let restored = store.domain().table_by_name(db, "v").unwrap();
+            let mut copy = (*restored).clone();
+            copy.View.as_mut().unwrap().SelectStmt =
+                original.View.as_ref().unwrap().SelectStmt.clone();
+            let mut expected = copy.clone();
+            expected.View = original.View.clone();
+            assert_eq!(
+                astersql_meta_model::EncodeTableInfo(&copy).unwrap(),
+                astersql_meta_model::EncodeTableInfo(&expected).unwrap()
+            );
+            verify(&t, db, 2);
+            if rename {
+                exec(
+                    &mut t,
+                    &[
+                        "create database view_recover",
+                        "create table view_recover.t(a int)",
+                        "insert into view_recover.t values (99)",
+                    ],
+                );
+                verify(&t, db, 2);
+            }
+            exec(&mut t, &[&format!("insert into {db}.t values (3)")]);
+            verify(&t, db, 3);
+            if rename {
+                exec(
+                    &mut t,
+                    &[
+                        "drop database view_recovered",
+                        "flashback database view_recovered to view_recovered_again",
+                    ],
+                );
+                verify(&t, "view_recovered_again", 3);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestFlashbackSchemaMaterializedViews() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for rename in [false, true] {
+            let (store, mut t) = setup();
+            exec(
+                &mut t,
+                &[
+                    "create database mv_recover",
+                    "use mv_recover",
+                    "create table t (a int not null)",
+                    "insert into t values (1),(1),(2)",
+                    "create materialized view log on t (a)",
+                    "create materialized view mv1 (a,cnt) as select mv_recover.t.a,count(*) from mv_recover.t group by mv_recover.t.a",
+                    "create materialized view log on mv1 (a)",
+                    "create materialized view mv2 (a,cnt) as select a,count(*) from mv1 group by a",
+                    "create database mv_unrelated",
+                    "create table mv_unrelated.t(a int not null)",
+                    "create materialized view log on mv_unrelated.t(a)",
+                    "create materialized view mv_unrelated.mv(a,cnt) as select a,count(*) from mv_unrelated.t group by a",
+                ],
+            );
+            let old = state(&t);
+            let before = Arc::new(Mutex::new(None));
+            let captured = before.clone();
+            let other = store.clone();
+            let hook = fp::enable_value_call(
+                "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep",
+                move |name| {
+                    if name != "mv_recover" {
+                        return;
+                    }
+                    let mut writer = NewTestKit(other.clone());
+                    exec(
+                        &mut writer,
+                        &[
+                            "set tidb_mview_enable=on",
+                            "use mv_recover",
+                            "insert into t values (2),(3)",
+                            "refresh materialized view mv1 fast",
+                            "refresh materialized view mv2 fast",
+                            "purge materialized view log on t",
+                            "purge materialized view log on mv1",
+                            "update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=2100000000",
+                            "update mysql.tidb_mlog_purge_info set NEXT_PURGE_UNIX_SECONDS=2100000000",
+                        ],
+                    );
+                    *captured.lock().unwrap() = Some(state(&writer));
+                },
+            );
+            exec(&mut t, &["drop database mv_recover"]);
+            drop(hook);
+            let before = before.lock().unwrap().take().unwrap();
+            assert_ne!(old[0], before[0]);
+            assert!(state(&t).iter().all(|r| r.len() == 1));
+            exec(
+                &mut t,
+                &[
+                    if rename {
+                        "flashback database mv_recover to mv_recovered"
+                    } else {
+                        "flashback database mv_recover"
+                    },
+                    if rename {
+                        "use mv_recovered"
+                    } else {
+                        "use mv_recover"
+                    },
+                ],
+            );
+            assert_eq!(state(&t), before);
+            check(&t, "select * from mv1 order by a", &["1 2", "2 2", "3 1"]);
+            check(&t, "select * from mv2 order by a", &["1 1", "2 1", "3 1"]);
+            exec(
+                &mut t,
+                &[
+                    "insert into t values (1),(4)",
+                    "refresh materialized view mv1 fast",
+                    "refresh materialized view mv2 fast",
+                ],
+            );
+            check(
+                &t,
+                "select * from mv1 order by a",
+                &["1 3", "2 2", "3 1", "4 1"],
+            );
+            for sql in [
+                "refresh materialized view mv2 complete in place",
+                "purge materialized view log on t",
+            ] {
+                check(
+                    &t,
+                    "select * from mv2 order by a",
+                    &["1 1", "2 1", "3 1", "4 1"],
+                );
+                exec(&mut t, &[sql]);
+            }
+            exec(&mut t, &["purge materialized view log on mv1"]);
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestFlashbackSchemaMaterializedViewEscapedDefinition() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for (mode, literal) in [
+            ("", r"'x\\y'"),
+            ("NO_BACKSLASH_ESCAPES,ANSI_QUOTES", r"'x\y'"),
+        ] {
+            let (store, mut t) = setup();
+            exec(
+                &mut t,
+                &[
+                    "create database mv_recover_escaped",
+                    "use mv_recover_escaped",
+                    "create table t(a int not null,s varchar(20) not null)",
+                    "create materialized view log on t(a,s)",
+                    &format!("set sql_mode='{mode}'"),
+                    &format!(
+                        "create materialized view mv(a,cnt) as select a,count(*) from mv_recover_escaped.t where s={literal} group by a"
+                    ),
+                    &format!(
+                        "create view v as select a from mv_recover_escaped.t where s={literal}"
+                    ),
+                    "set sql_mode=default",
+                    "insert into t values (1,x'785c79'),(2,x'785c5c79')",
+                    "refresh materialized view mv fast",
+                ],
+            );
+            let mut db = "mv_recover_escaped";
+            let saved_mode = |db: &str| {
+                store
+                    .domain()
+                    .table_by_name(db, "mv")
+                    .unwrap()
+                    .MaterializedView
+                    .as_ref()
+                    .unwrap()
+                    .DefinitionSQLMode
+            };
+            let original = saved_mode(db);
+            for (i, new) in ["mv_recovered_escaped", "mv_recovered_escaped_again"]
+                .into_iter()
+                .enumerate()
+            {
+                exec(
+                    &mut t,
+                    &[
+                        &format!("drop database {db}"),
+                        &format!("flashback database {db} to {new}"),
+                        &format!("use {new}"),
+                    ],
+                );
+                db = new;
+                assert_eq!(saved_mode(db), original);
+                check(&t, "select * from mv", &[&format!("1 {}", i + 1)]);
+                exec(
+                    &mut t,
+                    &[
+                        "insert into t values (1,x'785c79'),(2,x'785c5c79')",
+                        "refresh materialized view mv fast",
+                    ],
+                );
+                for sql in ["select * from mv", "select a,count(*) from v group by a"] {
+                    check(&t, sql, &[&format!("1 {}", i + 2)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestFlashbackSchemaMaterializedViewLog() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, mut t) = setup();
+        exec(
+            &mut t,
+            &[
+                "create database mlog_recover",
+                "use mlog_recover",
+                "create table t(a int)",
+                "create materialized view log on t(a)",
+                "insert into t values (1)",
+                "purge materialized view log on t",
+                "insert into t values (2)",
+            ],
+        );
+        let before = state(&t);
+        exec(
+            &mut t,
+            &[
+                "drop database mlog_recover",
+                "flashback database mlog_recover",
+                "use mlog_recover",
+            ],
+        );
+        assert_eq!(state(&t), before);
+        exec(&mut t, &["insert into t values (3)"]);
+        check(&t, "select a from `$mlog$t` order by a", &["2", "3"]);
+        exec(&mut t, &["purge materialized view log on t"]);
+        check(&t, "select count(*) from `$mlog$t`", &["0"]);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestFlashbackSchemaMaterializedViewAtomicity() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for name in [
+            "mockRecoverSchemaMaterializedViewInfoError",
+            "afterUpdateJobToTable",
+        ] {
+            let (store, mut t) = setup();
+            base(&mut t, "mv_recover_atomic");
+            let before = state(&t);
+            exec(&mut t, &["drop database mv_recover_atomic"]);
+            let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = injected.clone();
+            let _observer = fp::enable_value_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+                move |schema| {
+                    if schema != "mv_recover_atomic" {
+                        return;
+                    }
+                    let observer = NewTestKit(store.clone());
+                    assert!(state(&observer).iter().all(Vec::is_empty));
+                    check(&observer, "show databases like 'mv_recover_atomic'", &[]);
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            );
+            let _failure = fp::enable(
+                &format!("github.com/pingcap/tidb/pkg/ddl/{name}"),
+                "1*return(injected)",
+            );
+            exec(&mut t, &["flashback database mv_recover_atomic"]);
+            assert!(injected.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(state(&t), before);
+            exec(
+                &mut t,
+                &[
+                    "use mv_recover_atomic",
+                    "insert into t values (2)",
+                    "refresh materialized view mv fast",
+                ],
+            );
+            check(&t, "select * from mv order by a", &["1 1", "2 1"]);
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestFlashbackSchemaMaterializedViewLogBaseline() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, mut t) = setup();
+        exec(
+            &mut t,
+            &[
+                "create database mv_recover_baseline",
+                "use mv_recover_baseline",
+                "create table t(a int not null)",
+                "insert into t values (1)",
+                "create materialized view log on t(a)",
+                "create materialized view mv1(a,cnt) as select a,count(*) from t group by a",
+                "create materialized view log on mv1(a)",
+                "create materialized view mv2(a,cnt) as select a,count(*) from mv1 group by a",
+                "refresh materialized view mv1 complete out of place",
+            ],
+        );
+        let before = state(&t);
+        let reject = |t: &mut TestKit| {
+            assert!(
+                t.ExecToErr("refresh materialized view mv2 fast")
+                    .message()
+                    .contains("input log baseline has changed")
+            )
+        };
+        reject(&mut t);
+        exec(
+            &mut t,
+            &[
+                "drop database mv_recover_baseline",
+                "flashback database mv_recover_baseline",
+                "use mv_recover_baseline",
+            ],
+        );
+        assert_eq!(state(&t), before);
+        reject(&mut t);
+        exec(
+            &mut t,
+            &[
+                "refresh materialized view mv2 complete in place",
+                "insert into t values (2)",
+                "refresh materialized view mv1 fast",
+                "refresh materialized view mv2 fast",
+            ],
+        );
+        check(&t, "select * from mv2 order by a", &["1 1", "2 1"]);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn TestFlashbackSchemaMaterializedViewMissingMaintenance() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for table in STATE {
+            let (_, mut t) = setup();
+            base(&mut t, "mv_recover_missing");
+            exec(
+                &mut t,
+                &[
+                    &format!("delete from mysql.{table}"),
+                    "drop database mv_recover_missing",
+                ],
+            );
+            let err = t.ExecToErr("flashback database mv_recover_missing");
+            assert!(
+                err.message()
+                    .contains(&format!("maintenance records missing from mysql.{table}")),
+                "{err}"
+            );
+            check(&t, "show databases like 'mv_recover_missing'", &[]);
+            assert!(state(&t).iter().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn flashback_table_history_and_current_objects() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, mut t) = setup();
+        exec(
+            &mut t,
+            &[
+                "use test",
+                "create table base(a int not null)",
+                "insert into base values(1)",
+                "create table mv(a int)",
+                "drop table mv",
+                "create table `$mlog$base`(a int)",
+                "drop table `$mlog$base`",
+                "create materialized view log on base(a)",
+                "create materialized view mv(a,cnt) as select a,count(*) from base group by a",
+            ],
+        );
+        for (name, kind, drop_sql) in [
+            ("mv", "materialized view table", "drop materialized view mv"),
+            (
+                "$mlog$base",
+                "materialized view log table",
+                "drop materialized view log on base",
+            ),
+        ] {
+            for dropped in [false, true] {
+                if dropped {
+                    exec(&mut t, &[drop_sql]);
+                }
+                for suffix in ["", " to restored"] {
+                    t.MustGetErrMsg(
+                        &format!("flashback table `{name}`{suffix}"),
+                        &format!("[ddl:8200]Unsupported FLASHBACK TABLE on {kind}"),
+                    );
+                }
+            }
+            exec(
+                &mut t,
+                &[
+                    &format!("create table `{name}`(a int)"),
+                    &format!("insert into `{name}` values(20)"),
+                    &format!("drop table `{name}`"),
+                    &format!("flashback table `{name}` to restored"),
+                ],
+            );
+            check(&t, "select * from restored", &["20"]);
+            exec(&mut t, &["drop table restored"]);
+        }
+    }
+}
+
+#[test]
+fn flashback_rewrites_only_bound_schema_names() {
+    use astersql_ddl::mview_recover::rewrite_recovered_view_schema as rewrite;
+    let mut table = astersql_meta_model::TableInfo::default();
+    table.View=Some(astersql_meta_model::ViewInfo{
+        SelectStmt:r"SELECT /*+ HASH_JOIN(src.t,other.u) */ src.t.*,src.t.a,src.a,_latin1'src.t','x\\y' FROM src.t AS src JOIN other.u ON src.a=other.u.a".into(),
+        ..Default::default()
+    });
+    let original = table.View.as_ref().unwrap().SelectStmt.clone();
+    rewrite(&mut table, "Src", "src").unwrap();
+    assert_eq!(table.View.as_ref().unwrap().SelectStmt, original);
+    rewrite(&mut table, "src", "dest").unwrap();
+    rewrite(&mut table, "dest", "again").unwrap();
+    assert_eq!(
+        table.View.unwrap().SelectStmt,
+        r"SELECT /*+ HASH_JOIN(`again`.t,other.u) */ `again`.t.*,`again`.t.a,src.a,_latin1'src.t','x\\y' FROM `again`.t AS src JOIN other.u ON src.a=other.u.a"
+    );
+    let mut invalid = astersql_meta_model::TableInfo::default();
+    invalid.MaterializedView = Some(Default::default());
+    invalid.MaterializedView.as_mut().unwrap().SQLContent = "SELECT * FROM".into();
+    assert!(
+        rewrite(&mut invalid, "src", "dest")
+            .unwrap_err()
+            .contains("parse definition")
+    );
+}
+
+#[test]
+fn flashback_maintenance_batches_preserve_all_sources_and_nulls() {
+    use astersql_ddl::mview_recover::recover_schema_materialized_view_infos as restore;
+    let tables = (1..=1001)
+        .map(|id| astersql_meta_model::TableInfo {
+            ID: id,
+            MaterializedView: Some(Default::default()),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let mut inserts = Vec::new();
+    restore(
+        &tables,
+        87,
+        |query| {
+            let ids = query
+                .split_once(" IN (")
+                .unwrap()
+                .1
+                .split_once(')')
+                .unwrap()
+                .0;
+            let mut rows = Vec::new();
+            for id in ids.split(',') {
+                if query.contains("fast_refresh_source") {
+                    for log in ["20", "21"] {
+                        rows.push(vec![id.to_owned(), log.to_owned()]);
+                    }
+                } else {
+                    rows.push(vec![
+                        id.to_owned(),
+                        u64::MAX.to_string(),
+                        "<nil>".into(),
+                        "NULL".into(),
+                    ]);
+                }
+            }
+            Ok(rows)
+        },
+        |sql| {
+            inserts.push(sql.to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(inserts.len(), 4);
+    assert!(inserts[1].ends_with("(1001,18446744073709551615,NULL,NULL)"));
+    assert!(inserts[3].ends_with("(1001,20),(1001,21)"));
+    let err = restore(
+        &tables[..2],
+        87,
+        |_| {
+            Ok(vec![
+                vec!["1".into(), "2".into(), "3".into(), "4".into()];
+                2
+            ])
+        },
+        |_| panic!(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("maintenance records missing from mysql.tidb_mview_refresh_info at TSO 87")
+    );
+}

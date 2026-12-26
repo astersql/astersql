@@ -618,3 +618,27 @@ fn port_da76b94491_metadata_scan_serial_callback_and_errors() {
     .unwrap_err();
     assert_eq!(error.to_string(), "context canceled");
 }
+
+#[test]
+fn test_get_schema_diff_committs_commit_61709c5() {
+    assert_eq!(
+        get_schema_diff_commit_ts(7, 101, |key, ts| {
+            assert_eq!(key.0, transaction_meta_string_key(b"Diff:7").0);
+            assert_eq!(ts, 101);
+            Ok(Some(92))
+        })
+        .unwrap(),
+        92
+    );
+    for write in [None, Some(0), Some(102)] {
+        assert!(
+            get_schema_diff_commit_ts(7, 101, |_, _| Ok(write))
+                .unwrap_err()
+                .contains("no Write MVCC")
+        );
+    }
+    assert_eq!(
+        get_schema_diff_commit_ts(7, 101, |_, _| Err("read failed".into())).unwrap_err(),
+        "read failed"
+    );
+}

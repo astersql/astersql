@@ -2179,8 +2179,21 @@ impl ConcreteSession {
     }
 
     /// 执行 DROP DATABASE。
-    fn drop_mview_database(&self, name: &str) -> SessionResult<()> {
+    fn drop_database_with_history(
+        &self,
+        name: &str,
+        job_id: i64,
+        start_ts: u64,
+    ) -> SessionResult<()> {
         use super::mview_refresh::sql;
+        let schema_id = self
+            .domain
+            .info_schema()
+            .AllSchemas()
+            .into_iter()
+            .find(|db| db.name.lower == name)
+            .ok_or_else(|| SessionError::new("missing DROP DATABASE metadata"))?
+            .id;
         let maintenance = ConcreteSession::new(self.domain.clone());
         maintenance.state.borrow_mut().in_restricted_sql = true;
         let _guard = self.domain.lock_transactional_ddl();
@@ -2214,7 +2227,32 @@ impl ConcreteSession {
                     &format!("DELETE FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID={id}"),
                 )?;
             }
+            for (_, table) in &change.old_tables {
+                if table.MaterializedViewLog.is_some() {
+                    sql(
+                        &maintenance,
+                        &format!(
+                            "DELETE FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID={}",
+                            table.ID
+                        ),
+                    )?;
+                }
+            }
             maintenance.commit_ddl_transaction()?;
+            if let Some(job) = RUNTIME_DDL_JOBS
+                .lock()
+                .expect("runtime DDL jobs lock poisoned")
+                .active
+                .get_mut(&job_id)
+            {
+                job.old_tables = change.old_tables.clone();
+                job.drop_schema = Some(DropSchemaCommit {
+                    schema_id,
+                    version: change.schema_version,
+                    start_ts,
+                    commit_ts: maintenance.state.borrow().last_observed_store_ts,
+                });
+            }
             Ok(change)
         })();
         drop(_guard);
@@ -2277,22 +2315,20 @@ impl ConcreteSession {
                 statement.Name
             )));
         }
+        let start_ts = self
+            .domain
+            .storage()
+            .with_storage(|s| s.CurrentVersion("global"))
+            .map_err(|e| session_error("read DROP DATABASE start timestamp", e))?
+            .Ver;
         let job_id = begin_runtime_ddl_job(&self.domain, &name, "", "drop schema");
         let job_guard = RuntimeDdlJobGuard::new(job_id);
-        let old_tables: Vec<_> = self
-            .domain
-            .stats_context()
-            .catalog()
-            .into_iter()
-            .filter(|((database, _), _)| database.eq_ignore_ascii_case(&name))
-            .map(|((database, _), (_, table))| (database, table))
-            .collect();
-        let has_views = old_tables
-            .iter()
-            .any(|(_, table)| table.MaterializedView.is_some());
-        attach_runtime_ddl_snapshot(job_id, old_tables);
-        let result = if has_views {
-            self.drop_mview_database(&name)
+        astersql_testkit_testfailpoint::inject_value(
+            "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep",
+            &name,
+        );
+        let result = if metadata_exists {
+            self.drop_database_with_history(&name, job_id, start_ts)
         } else {
             self.domain
                 .ddl_drop_database(&name, true)

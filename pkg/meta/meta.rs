@@ -1439,3 +1439,25 @@ impl Mutator {
         self.txn.hdel(&db_key(db_id), &sequence_key(table_id))
     }
 }
+
+/// A schema diff is immutable. Read its MVCC write at the caller's snapshot,
+/// never the commit timestamp of the mutable SchemaVersionKey.
+pub fn get_schema_diff_commit_ts(
+    version: i64,
+    start_ts: u64,
+    read_write: impl FnOnce(astersql_kv::Key, u64) -> Result<Option<u64>, String>,
+) -> Result<u64, String> {
+    let key = crate::transaction_meta_string_key(format!("Diff:{version}").as_bytes());
+    read_write(key, start_ts)?
+        .filter(|ts| *ts != 0 && *ts <= start_ts)
+        .ok_or_else(|| "There is no Write MVCC info for the schema version".into())
+}
+
+pub fn is_drop_schema_diff(bytes: &[u8], version: i64, schema_id: i64) -> bool {
+    let Ok(diff) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    diff["version"] == version
+        && diff["type"] == astersql_meta_model::group_3::ACTION_DROP_SCHEMA
+        && diff["schema_id"] == schema_id
+}

@@ -162,7 +162,21 @@ impl super::ConcreteSession {
         action: u8,
         args: serde_json::Value,
     ) -> super::SessionResult<()> {
-        self.submit_runtime_action(0, database, table, action, args)
+        use astersql_meta_model::group_3::*;
+        let kind = match action {
+            ACTION_DROP_MATERIALIZED_VIEW => "drop materialized view",
+            ACTION_DROP_MATERIALIZED_VIEW_LOG => "drop materialized view log",
+            ACTION_DROP_MATERIALIZED_VIEW_SHADOW => "drop materialized view shadow table",
+            _ => return self.submit_runtime_action(0, database, table, action, args),
+        };
+        let id = super::begin_runtime_ddl_job(&self.domain, database, table, kind);
+        let guard = super::RuntimeDdlJobGuard::new(id);
+        if let Some(info) = self.snapshot_table(&self.domain.info_schema(), database, table) {
+            super::attach_runtime_ddl_snapshot(id, vec![(database.to_owned(), (*info).clone())]);
+        }
+        let result = self.submit_runtime_action(id, database, table, action, args);
+        guard.finish(&result);
+        result
     }
 
     pub(super) fn submit_runtime_action(

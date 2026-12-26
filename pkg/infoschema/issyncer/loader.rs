@@ -52,6 +52,9 @@ const MetricsSchemaID: i64 = -2;
 /// Loader 依赖的存储抽象：对应 Go 侧 `kv.Storage` + `meta.Reader` 的组合能力。
 /// 默认方法返回空结果，便于只测 keyspace / crossKS 的轻量 stub。
 pub trait SchemaReader {
+    fn schema_diff_commit_ts(&self, _version: i64, _start_ts: u64) -> Result<u64, SyncError> {
+        Err(SyncError("cannot get store from domain".into()))
+    }
     /// Latest schema version whose diff is committed in this snapshot.
     fn MaxDiffVersion(&self) -> Result<i64, SyncError> {
         Ok(0)
@@ -243,6 +246,7 @@ impl Loader {
         let snapshot = store.Snapshot(startTS)?;
         let reader: &dyn SchemaReader = snapshot.as_deref().unwrap_or(store.as_ref());
         let neededSchemaVersion = reader.MaxDiffVersion()?;
+        let schema_ts = schema_timestamp(reader, neededSchemaVersion, startTS);
 
         // 读取缓存：当前版本、是否已有该目标版本快照、旧的 latest。
         let (currentSchemaVersion, cacheHit, oldLatest) = {
@@ -256,7 +260,7 @@ impl Loader {
         if let Some(hit) = cacheHit {
             let mut cache = self.cache.lock().unwrap();
             cache.latest = Some(hit.clone());
-            self.cache.publish(&hit, startTS);
+            self.cache.publish(&hit, schema_ts);
             return Ok((hit, true, 0, None));
         }
 
@@ -273,7 +277,7 @@ impl Loader {
                     let mut cache = self.cache.lock().unwrap();
                     cache.byVersion.insert(neededSchemaVersion, is.clone());
                     cache.latest = Some(is.clone());
-                    self.cache.publish(&is, startTS);
+                    self.cache.publish(&is, schema_ts);
                     return Ok((is, false, currentSchemaVersion, Some(change)));
                 }
                 // We can fall back to full load, don't need to return the error.
@@ -286,7 +290,7 @@ impl Loader {
         let mut cache = self.cache.lock().unwrap();
         cache.byVersion.insert(neededSchemaVersion, is.clone());
         cache.latest = Some(is.clone());
-        self.cache.publish(&is, startTS);
+        self.cache.publish(&is, schema_ts);
         Ok((is, false, currentSchemaVersion, None))
     }
 
@@ -543,6 +547,19 @@ struct GoAffected {
     old_table_id: i64,
 }
 impl SchemaReader for KvMetaReader {
+    fn schema_diff_commit_ts(&self, version: i64, start_ts: u64) -> Result<u64, SyncError> {
+        astersql_meta::get_schema_diff_commit_ts(version, start_ts, |key, _| {
+            self.snapshot
+                .Get(
+                    &astersql_kv::Context::default(),
+                    key,
+                    &[astersql_kv::GetOption::default()],
+                )
+                .map(|entry| Some(entry.CommitTs))
+                .map_err(|e| e.to_string())
+        })
+        .map_err(SyncError)
+    }
     fn SchemaVersion(&self) -> Result<i64, SyncError> {
         Ok(self
             .get(Self::string_key(b"SchemaVersionKey"))?
@@ -727,5 +744,13 @@ impl crate::SchemaStore for KvSchemaStore {
 
     fn CurrentVersion(&self) -> Result<i64, crate::SyncError> {
         self.store.current_version().map(|ts| ts as i64)
+    }
+}
+
+pub(crate) fn schema_timestamp(reader: &dyn SchemaReader, version: i64, start_ts: u64) -> u64 {
+    if version > 0 {
+        reader.schema_diff_commit_ts(version, start_ts).unwrap_or(0)
+    } else {
+        0
     }
 }

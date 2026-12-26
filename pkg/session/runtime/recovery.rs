@@ -129,6 +129,7 @@ impl ConcreteSession {
             .rev()
             .find(|job| {
                 job.domain_id == domain_id
+                    && job.state == "synced"
                     && job_id.is_none_or(|id| job.id == id)
                     && kinds.iter().any(|kind| job.kind == *kind)
                     && job.database.eq_ignore_ascii_case(database)
@@ -188,6 +189,7 @@ impl ConcreteSession {
         job: RuntimeDdlJob,
         table_name: Option<&str>,
         new_name: Option<&str>,
+        for_flashback: bool,
     ) -> SessionResult<()> {
         self.validate_recovery_safe_point(&job)?;
         let (database, table) = job
@@ -196,6 +198,10 @@ impl ConcreteSession {
             .find(|(_, info)| table_name.is_none_or(|name| info.Name.L.eq_ignore_ascii_case(name)))
             .cloned()
             .ok_or_else(|| SessionError::new("recoverable table metadata is missing"))?;
+        if for_flashback {
+            astersql_executor::ddl::check_flashback_table_materialized_view(&table)
+                .map_err(SessionError::new)?;
+        }
         // Frontend guard: reject before a recovery job is visible to the owner.
         let _ = self.prepare_runtime_recovery_table(&database, &table, new_name)?;
         astersql_testkit_testfailpoint::inject_value(
@@ -278,7 +284,7 @@ impl ConcreteSession {
                 &["drop table", "truncate table"],
             )?
         };
-        self.execute_runtime_table_recovery(job, table_name.as_deref(), None)
+        self.execute_runtime_table_recovery(job, table_name.as_deref(), None, false)
     }
 
     pub(super) fn execute_flashback_table(
@@ -290,16 +296,28 @@ impl ConcreteSession {
         } else {
             statement.Table.Schema.L.clone()
         };
+        let name = &statement.Table.Name.L;
+        if let Some(current) = self.snapshot_table(&self.domain.info_schema(), &database, name) {
+            astersql_executor::ddl::check_flashback_table_materialized_view(&current)
+                .map_err(SessionError::new)?;
+        }
         let job = self.runtime_recovery_job(
             None,
             &database,
-            Some(&statement.Table.Name.L),
-            &["drop table", "truncate table"],
+            Some(name),
+            &[
+                "drop table",
+                "truncate table",
+                "drop materialized view",
+                "drop materialized view log",
+                "drop materialized view shadow table",
+            ],
         )?;
         self.execute_runtime_table_recovery(
             job,
             Some(&statement.Table.Name.L),
             (!statement.NewName.is_empty()).then_some(statement.NewName.as_str()),
+            true,
         )
     }
 
@@ -330,15 +348,9 @@ impl ConcreteSession {
             begin_runtime_ddl_job(&self.domain, &destination, "", "flashback database");
         let guard = RuntimeDdlJobGuard::new(recovery_id);
         let result = (|| {
-            self.domain
-                .ddl_create_database(&destination, false)
-                .map_err(|error| session_error("restore database metadata", error))?;
-            let mut restored = Vec::with_capacity(job.old_tables.len());
-            for (_, table) in job.old_tables {
-                restored.push(self.restore_runtime_table(&destination, table, None)?);
-            }
-            if let Some(table) = restored.first().cloned() {
-                attach_runtime_ddl_table_info(recovery_id, table);
+            let change = self.restore_database_snapshot(&job, &destination)?;
+            if let Some((_, table)) = change.new_tables.first() {
+                attach_runtime_ddl_table_info(recovery_id, table.clone());
             }
             let domain_id = Arc::as_ptr(&self.domain) as usize;
             RUNTIME_DATABASES
@@ -355,5 +367,188 @@ impl ConcreteSession {
         })();
         guard.finish(&result);
         result
+    }
+
+    pub(super) fn check_runtime_flashback_cluster(
+        &self,
+        stmt: &ast::FlashBackToTimestampStmt,
+    ) -> SessionResult<()> {
+        use super::mview_refresh::{rows, sql};
+        let target = match &stmt.FlashbackTS {
+            Some(expr) => self.evaluate_stale_read_ts(expr)?,
+            None => stmt.FlashbackTSO,
+        };
+        let reader = ConcreteSession::new(self.domain.clone());
+        reader.state.borrow_mut().in_restricted_sql = true;
+        astersql_ddl::cluster::check_flashback_materialized_views(target, |ts, query| {
+            if ts != 0 {
+                sql(&reader, &format!("SET tidb_snapshot='{ts}'")).map_err(|e| e.to_string())?;
+            }
+            rows(&reader, query)
+                .map_err(|e| e.to_string())?
+                .first()
+                .map(|row| {
+                    row.first()
+                        .ok_or("empty maintenance record")?
+                        .parse::<i64>()
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()
+        })
+        .map_err(|e| SessionError::new(e.to_string()))
+    }
+
+    fn restore_database_snapshot(
+        &self,
+        job: &RuntimeDdlJob,
+        destination: &str,
+    ) -> SessionResult<astersql_domain::DdlMetadataChange> {
+        use super::mview_refresh::{rows, sql};
+        use astersql_ddl::mview_recover::{
+            recover_schema_materialized_view_infos, rewrite_recovered_view_schema,
+        };
+        use astersql_testkit_testfailpoint as fp;
+        let drop_info = job.drop_schema.ok_or_else(|| {
+            SessionError::new("flashback database: dropped database has no final schema version")
+        })?;
+        let (ts, reader) = self.domain.storage().with_storage(|store| {
+            let now = store
+                .CurrentVersion("global")
+                .map_err(|e| session_error("read current version", e))?
+                .Ver;
+            let ts = astersql_executor::ddl::flashback_database_snapshot(
+                drop_info.schema_id,
+                drop_info.version,
+                drop_info.start_ts,
+                now,
+                |key, ts| {
+                    let entry = store
+                        .GetSnapshot(astersql_kv::Version { Ver: ts })
+                        .Get(
+                            &astersql_kv::Context::default(),
+                            key,
+                            &[astersql_kv::GetOption::default()],
+                        )
+                        .map_err(|e| if astersql_kv::IsErrNotFound(&e) {
+                            "flashback database: final drop schema diff is missing or inconsistent".to_owned()
+                        } else {e.to_string()})?;
+                    // Some KV adapters omit CommitTs. The DROP transaction itself
+                    // recorded its actual store commit timestamp in job history.
+                    let commit = if entry.CommitTs == 0 {
+                        drop_info.commit_ts
+                    } else {
+                        entry.CommitTs
+                    };
+                    Ok((entry.Value, commit))
+                },
+            )
+            .map_err(SessionError::new)?;
+            Ok::<_, SessionError>((
+                ts,
+                astersql_meta::SnapshotReader::new(
+                    store.GetSnapshot(astersql_kv::Version { Ver: ts }),
+                ),
+            ))
+        })?;
+        let mut db = reader
+            .get_database(drop_info.schema_id)
+            .map_err(|e| session_error("read dropped schema", e))?
+            .filter(|db| db.Name.L == job.database)
+            .ok_or_else(|| {
+                SessionError::new("flashback database: schema metadata missing before drop commit")
+            })?;
+        db.Name = ast::NewCIStr(destination);
+        db.State = astersql_meta_model::StatePublic;
+        let ids = job.old_tables.iter().map(|(_, t)| t.ID).collect::<Vec<_>>();
+        let mut tables = Vec::with_capacity(ids.len());
+        for table in reader
+            .get_tables(&astersql_kv::Context::default(), db.ID, &ids)
+            .map_err(|e| session_error("read recovered tables", e))?
+        {
+            let mut table =
+                table.ok_or_else(|| SessionError::new("recoverable table metadata is missing"))?;
+            if !table.ForeignKeys.is_empty() {
+                table = self.prepare_runtime_recovery_table(destination, &table, None)?;
+            }
+            rewrite_recovered_view_schema(&mut table, &job.database, destination)
+                .map_err(SessionError::new)?;
+            if let Some(ttl) = table.TTLInfo.as_mut() {
+                ttl.Enable = false;
+            }
+            tables.push(table);
+        }
+        let history = ConcreteSession::new(self.domain.clone());
+        history.state.borrow_mut().in_restricted_sql = true;
+        if tables
+            .iter()
+            .any(|t| t.MaterializedView.is_some() || t.MaterializedViewLog.is_some())
+        {
+            sql(&history, &format!("SET tidb_snapshot='{ts}'"))?;
+        }
+        let mut retried = false;
+        loop {
+            let writer = ConcreteSession::new(self.domain.clone());
+            writer.state.borrow_mut().in_restricted_sql = true;
+            let lock = self.domain.lock_transactional_ddl();
+            sql(&writer, "BEGIN OPTIMISTIC")?;
+            let mut injected = false;
+            let attempt = (|| {
+                let change = {
+                    let mut state = writer.state.borrow_mut();
+                    let txn = state.transaction.as_mut().ok_or_else(|| {
+                        SessionError::new("missing FLASHBACK DATABASE transaction")
+                    })?;
+                    astersql_domain::DdlMetadataService::recover_database_in_transaction(
+                        txn.as_mut(),
+                        db.clone(),
+                        tables.clone(),
+                    )
+                    .map_err(|e| session_error("restore database metadata", e))?
+                };
+                recover_schema_materialized_view_infos(
+                    &tables,
+                    ts,
+                    |query| rows(&history, query).map_err(|e| e.to_string()),
+                    |insert| {
+                        sql(&writer, insert).map_err(|e| e.to_string())?;
+                        if let Some(error) = fp::eval_string(
+                            "github.com/pingcap/tidb/pkg/ddl/mockRecoverSchemaMaterializedViewInfoError",
+                        ) {
+                            injected = true;
+                            return Err(error);
+                        }
+                        Ok(())
+                    },
+                ).map_err(SessionError::new)?;
+                if let Some(error) =
+                    fp::eval_string("github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable")
+                {
+                    injected = true;
+                    return Err(SessionError::new(error));
+                }
+                writer.commit_ddl_transaction()?;
+                Ok(change)
+            })();
+            drop(lock);
+            match attempt {
+                Ok(change) => {
+                    return self
+                        .domain
+                        .publish_recovered_database(change)
+                        .map_err(|e| session_error("publish FLASHBACK DATABASE", e));
+                }
+                Err(error) => {
+                    sql(&writer, "ROLLBACK")?;
+                    fp::inject_value(
+                        "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+                        destination,
+                    );
+                    if !injected || retried {
+                        return Err(error);
+                    }
+                    retried = true;
+                }
+            }
+        }
     }
 }

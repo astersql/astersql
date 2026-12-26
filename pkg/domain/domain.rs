@@ -3579,6 +3579,13 @@ impl Domain {
         .map_err(|error| DomainError::Ddl(error.to_string()))
     }
 
+    pub fn publish_recovered_database(
+        &self,
+        change: DdlMetadataChange,
+    ) -> Result<DdlMetadataChange, DomainError> {
+        self.publish_ddl_metadata_change(change)
+    }
+
     pub fn publish_drop_database(&self, change: DdlMetadataChange) -> Result<(), DomainError> {
         let change = self.publish_ddl_metadata_change(change)?;
         self.remove_tiflash_rules_for_dropped_tables(&change.old_tables)

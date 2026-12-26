@@ -186,6 +186,7 @@ pub trait DdlRuntime {
     fn recover_table_by_name(
         &mut self,
         statement: &Self::Statement,
+        for_flashback: bool,
     ) -> Result<(Self::Job, Self::TableInfo), Self::Error>;
     fn recover_table_uses_name(&self, statement: &Self::Statement) -> bool;
     fn recover_database_by_name(
@@ -204,7 +205,7 @@ pub trait DdlRuntime {
         schema: Self::RecoverSchemaInfo,
     ) -> Result<(), Self::Error>;
 
-    fn job_is_drop_or_truncate_table(&self, job: &Self::Job) -> bool;
+    fn job_action_type(&self, job: &Self::Job) -> astersql_ddl::ddl::ActionType;
     fn job_snapshot_is_after_gc(&self, job: &Self::Job, gc_safe_point: u64) -> bool;
     fn table_at_job_snapshot(
         &mut self,
@@ -418,7 +419,7 @@ impl<R: DdlRuntime> DDLExec<R> {
     /// RECOVER TABLE：按表名或 job id 恢复。
     pub fn executeRecoverTable(&mut self, _context: &mut R::Context) -> Result<(), R::Error> {
         let (job, table) = if self.runtime.recover_table_uses_name(&self.stmt) {
-            self.getRecoverTableByTableName()?
+            self.getRecoverTableByTableName(false)?
         } else {
             self.getRecoverTableByJobID()?
         };
@@ -429,8 +430,12 @@ impl<R: DdlRuntime> DDLExec<R> {
         self.runtime.recover_table_by_job_id(&self.stmt)
     }
     /// 按表名获取待恢复表信息。
-    pub fn getRecoverTableByTableName(&mut self) -> Result<(R::Job, R::TableInfo), R::Error> {
-        self.runtime.recover_table_by_name(&self.stmt)
+    pub fn getRecoverTableByTableName(
+        &mut self,
+        for_flashback: bool,
+    ) -> Result<(R::Job, R::TableInfo), R::Error> {
+        self.runtime
+            .recover_table_by_name(&self.stmt, for_flashback)
     }
     /// FLASHBACK CLUSTER。
     pub fn executeFlashBackCluster(&mut self, context: &mut R::Context) -> Result<(), R::Error> {
@@ -438,7 +443,7 @@ impl<R: DdlRuntime> DDLExec<R> {
     }
     /// FLASHBACK TABLE：复用 recover 路径。
     pub fn executeFlashbackTable(&mut self, _context: &mut R::Context) -> Result<(), R::Error> {
-        let (job, table) = self.getRecoverTableByTableName()?;
+        let (job, table) = self.getRecoverTableByTableName(true)?;
         self.runtime.execute_recover_table(&self.stmt, job, table)
     }
     /// FLASHBACK DATABASE。
@@ -517,13 +522,17 @@ pub fn GetDropOrTruncateTableInfoFromJobs<R, F>(
     jobs: Vec<R::Job>,
     gc_safe_point: u64,
     mut handle: F,
+    extra_job_types: &[astersql_ddl::ddl::ActionType],
 ) -> Result<bool, R::Error>
 where
     R: DdlRuntime,
     F: FnMut(R::Job, R::TableInfo) -> Result<bool, R::Error>,
 {
     for job in jobs {
-        if !runtime.job_is_drop_or_truncate_table(&job)
+        use astersql_ddl::ddl::ActionType;
+        let action = runtime.job_action_type(&job);
+        if (!matches!(action, ActionType::DropTable | ActionType::TruncateTable)
+            && !extra_job_types.contains(&action))
             || !runtime.job_snapshot_is_after_gc(&job, gc_safe_point)
         {
             continue;
@@ -535,4 +544,52 @@ where
         }
     }
     Ok(false)
+}
+
+pub fn check_flashback_table_materialized_view(
+    table: &astersql_meta_model::TableInfo,
+) -> Result<(), String> {
+    let kind = if table.MaterializedView.is_some() {
+        "materialized view table"
+    } else if table.MaterializedViewLog.is_some() {
+        "materialized view log table"
+    } else if table.MaterializedViewShadow.is_some() {
+        "materialized view shadow table"
+    } else {
+        return Ok(());
+    };
+    Err(format!("[ddl:8200]Unsupported FLASHBACK TABLE on {kind}"))
+}
+
+/// Metadata and maintenance rows must be read immediately before the final
+/// DROP commit. A refresh may have committed after job submission.
+pub fn flashback_database_snapshot(
+    schema_id: i64,
+    version: i64,
+    start_ts: u64,
+    read_ts: u64,
+    read: impl FnOnce(astersql_kv::Key, u64) -> Result<(Vec<u8>, u64), String>,
+) -> Result<u64, String> {
+    if version <= 0 {
+        return Err("flashback database: dropped database has no final schema version".into());
+    }
+    let inconsistent = "flashback database: final drop schema diff is missing or inconsistent";
+    let commit = astersql_meta::get_schema_diff_commit_ts(version, read_ts, |key, ts| {
+        let (bytes, commit) = read(key, ts)?;
+        if !astersql_meta::is_drop_schema_diff(&bytes, version, schema_id) {
+            return Err(inconsistent.into());
+        }
+        Ok(Some(commit))
+    })
+    .map_err(|e| {
+        if e == inconsistent {
+            e
+        } else {
+            format!("flashback database: cannot determine drop commit timestamp: {e}")
+        }
+    })?;
+    if commit <= start_ts {
+        return Err("flashback database: invalid drop commit timestamp".into());
+    }
+    Ok(commit - 1)
 }

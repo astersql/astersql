@@ -121,11 +121,15 @@ pub enum ClusterError {
     InvalidRange,
     /// 当前状态下不允许执行该动作（状态机转移非法）。
     InvalidState,
+    MaterializedView(String),
 }
 
 // 用 Debug 表示直接作为 Display 输出，便于错误信息展示。
 impl std::fmt::Display for ClusterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::MaterializedView(message) = self {
+            return f.write_str(message);
+        }
         write!(f, "{self:?}")
     }
 }
@@ -277,10 +281,12 @@ impl FlashbackJob {
         &mut self,
         action: FlashbackAction,
         settings: &mut ClusterSettings,
+        read: impl FnMut(u64, &str) -> Result<Option<i64>, String>,
     ) -> Result<(), ClusterError> {
         match (self.state, action) {
             // 首次 Prepare：保存并关闭集群设置，进入准备阶段。
             (FlashbackState::Pending, FlashbackAction::Prepare) => {
+                check_flashback_materialized_views(self.flashback_ts, read)?;
                 self.saved_settings = Some(close_cluster_for_flashback(settings));
                 self.state = FlashbackState::Preparing;
             }
@@ -321,4 +327,37 @@ impl FlashbackJob {
         self.state = FlashbackState::Cancelled;
         Ok(())
     }
+}
+
+pub fn check_flashback_materialized_views(
+    target: u64,
+    mut read: impl FnMut(u64, &str) -> Result<Option<i64>, String>,
+) -> Result<(), ClusterError> {
+    for (ts, state) in [
+        (0, "current state".to_owned()),
+        (target, format!("target snapshot at TSO {target}")),
+    ] {
+        for (kind, query) in [
+            (
+                "materialized view",
+                "SELECT MVIEW_ID FROM mysql.tidb_mview_refresh_info LIMIT 1",
+            ),
+            (
+                "materialized view log",
+                "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info LIMIT 1",
+            ),
+        ] {
+            let id = read(ts, query).map_err(|e| {
+                ClusterError::MaterializedView(format!(
+                    "check {kind} in {state} failed, can't do flashback: {e}"
+                ))
+            })?;
+            if let Some(id) = id {
+                return Err(ClusterError::MaterializedView(format!(
+                    "Detected {kind} (ID: {id}) in {state}, can't do flashback"
+                )));
+            }
+        }
+    }
+    Ok(())
 }

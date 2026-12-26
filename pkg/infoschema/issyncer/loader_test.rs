@@ -680,3 +680,20 @@ fn test_load_for_br() {
         "metrics_schema should be loaded"
     );
 }
+
+#[test]
+fn test_get_timestamp_for_schema_version_with_non_empty_diff_commit_61709c5() {
+    struct Reader;
+    impl SchemaReader for Reader {
+        fn schema_diff_commit_ts(&self, version: i64, ts: u64) -> Result<u64, SyncError> {
+            assert_eq!((version, ts), (12, 101));
+            Ok(95)
+        }
+    }
+    assert_eq!(crate::loader::schema_timestamp(&Reader, 12, 101), 95);
+    assert_eq!(crate::loader::schema_timestamp(&Reader, 0, 101), 0);
+    assert_eq!(
+        crate::loader::schema_timestamp(&TestStoreWithKS, 12, 101),
+        0
+    );
+}

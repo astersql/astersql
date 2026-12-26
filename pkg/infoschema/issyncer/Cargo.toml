@@ -12,6 +12,7 @@ go-package = "pkg/infoschema/issyncer"
 legacy-tasks = ["task-920", "task-926"]
 
 [dependencies]
+"astersql-meta" = { package = "astersql-meta", path = "../../meta" }
 "astersql-config" = { path = "../../config" }
 "astersql-sessionctx-vardef" = { path = "../../sessionctx/vardef" }
 "astersql-config-kerneltype" = { path = "../../config/kerneltype" }
@@ -36,7 +37,6 @@ metadef = { package = "astersql-meta-metadef", path = "../../meta/metadef" }
 "astersql-infoschema-metrics" = { package = "astersql-infoschema-metrics", path = "../metrics" }
 "astersql-infoschema-validatorapi" = { package = "astersql-infoschema-validatorapi", path = "../validatorapi" }
 "astersql-kv" = { package = "astersql-kv", path = "../../kv" }
-"astersql-meta" = { package = "astersql-meta", path = "../../meta" }
 "astersql-meta-autoid" = { package = "astersql-meta-autoid", path = "../../meta/autoid" }
 "astersql-meta-model" = { package = "astersql-meta-model", path = "../../meta/model" }
 "astersql-metrics" = { package = "astersql-metrics", path = "../../metrics" }

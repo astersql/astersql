@@ -67,11 +67,11 @@ fn production_rejects_cancel_after_flashback_writes_begin() {
     let original = cluster_settings();
     let mut settings = original.clone();
     let mut job = FlashbackJob::new(10, vec![key_range(1, 2)]);
-    job.apply_action(FlashbackAction::Prepare, &mut settings)
+    job.apply_action(FlashbackAction::Prepare, &mut settings, |_, _| Ok(None))
         .unwrap();
-    job.apply_action(FlashbackAction::Prepare, &mut settings)
+    job.apply_action(FlashbackAction::Prepare, &mut settings, |_, _| Ok(None))
         .unwrap();
-    job.apply_action(FlashbackAction::Flashback, &mut settings)
+    job.apply_action(FlashbackAction::Flashback, &mut settings, |_, _| Ok(None))
         .unwrap();
 
     assert_eq!(Err(ClusterError::InvalidState), job.cancel(&mut settings));
@@ -87,7 +87,9 @@ fn production_finish_and_early_cancel_restore_go_settings() {
     let mut cancelled_settings = original.clone();
     let mut cancelled = FlashbackJob::new(10, vec![key_range(1, 2)]);
     cancelled
-        .apply_action(FlashbackAction::Prepare, &mut cancelled_settings)
+        .apply_action(FlashbackAction::Prepare, &mut cancelled_settings, |_, _| {
+            Ok(None)
+        })
         .unwrap();
     assert_eq!(Ok(()), cancelled.cancel(&mut cancelled_settings));
     assert_eq!(FlashbackState::Cancelled, cancelled.state);
@@ -103,7 +105,7 @@ fn production_finish_and_early_cancel_restore_go_settings() {
         FlashbackAction::Finish,
     ] {
         finished
-            .apply_action(action, &mut finished_settings)
+            .apply_action(action, &mut finished_settings, |_, _| Ok(None))
             .unwrap();
     }
     assert_eq!(FlashbackState::Done, finished.state);
@@ -323,4 +325,110 @@ fn test_cancel_flashback_cluster() {
     );
     late.finish();
     assert!(!late.variables.ttl_jobs_enabled);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestFlashbackClusterWithMaterializedViews() {
+    // Rows in refresh/purge maintenance tables at current and target TSO.
+    // Ordinary views, similarly named tables and intermediate drops leave neither.
+    for (current, target, expected) in [
+        ([None, None], [None, None], None),
+        (
+            [None, Some(5)],
+            [None, None],
+            Some("materialized view log (ID: 5) in current state"),
+        ),
+        (
+            [Some(6), Some(5)],
+            [None, None],
+            Some("materialized view (ID: 6) in current state"),
+        ),
+        (
+            [None, None],
+            [None, Some(5)],
+            Some("materialized view log (ID: 5) in target snapshot at TSO 10"),
+        ),
+        (
+            [None, None],
+            [Some(6), Some(5)],
+            Some("materialized view (ID: 6) in target snapshot at TSO 10"),
+        ),
+        (
+            [None, None],
+            [Some(7), Some(8)],
+            Some("materialized view (ID: 7) in target snapshot at TSO 10"),
+        ),
+    ] {
+        let mut settings = cluster_settings();
+        let mut job = FlashbackJob::new(10, vec![key_range(1, 2)]);
+        let result = job.apply_action(FlashbackAction::Prepare, &mut settings, |ts, sql| {
+            let endpoint = match ts {
+                0 => current,
+                10 => target,
+                _ => panic!("unexpected intermediate snapshot"),
+            };
+            Ok(endpoint[usize::from(sql.contains("MLOG_ID"))])
+        });
+        if let Some(msg) = expected {
+            assert!(result.unwrap_err().to_string().contains(msg));
+            assert_eq!(job.state, FlashbackState::Pending);
+            assert_eq!(settings, cluster_settings());
+            assert!(job.saved_settings.is_none());
+        } else {
+            result.unwrap();
+            assert_eq!(job.state, FlashbackState::Preparing);
+        }
+    }
+    let error = crate::cluster::check_flashback_materialized_views(10, |ts, q| {
+        if ts == 10 && q.contains("MLOG_ID") {
+            Err("read error".into())
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "check materialized view log in target snapshot at TSO 10 failed, can't do flashback: read error"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestFlashbackTableMaterializedViews() {
+    use crate::ddl::{
+        ActionType::*, Job, drop_or_truncate_table_info_from_jobs_with_types as scan,
+    };
+    let extra = [
+        DropMaterializedView,
+        DropMaterializedViewLog,
+        DropMaterializedViewShadow,
+    ];
+    for action in extra {
+        let mut ordinary = Job::new(1, 2, 3, "drop table");
+        ordinary.action_type = DropTable;
+        ordinary.start_ts = 10;
+        let mut mv = ordinary.clone();
+        mv.action_type = action;
+        mv.id = 2;
+        mv.start_ts = 20;
+        let history = [mv.clone(), ordinary.clone()];
+        assert_eq!(
+            scan(&history, 9, &extra, |job| if job.id == 2 {
+                Err("unsupported".into())
+            } else {
+                Ok(true)
+            }),
+            Err("unsupported".into())
+        );
+        assert!(scan(&history, 9, &[], |job| Ok(job.id == 1)).unwrap());
+        ordinary.start_ts = 30;
+        assert!(scan(&[ordinary, mv], 21, &extra, |job| Ok(job.id == 1)).unwrap());
+        assert!(
+            scan(&history, 21, &extra, |_| panic!())
+                .unwrap_err()
+                .contains("GC safe point")
+        );
+    }
 }

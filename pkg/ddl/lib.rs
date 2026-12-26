@@ -84,6 +84,7 @@ pub mod mock;
 mod mock_test;
 pub mod modify_column;
 pub mod multi_schema_change;
+pub mod mview_recover;
 pub mod options;
 pub mod owner_mgr;
 pub mod partition;

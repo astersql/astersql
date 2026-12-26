@@ -106,6 +106,8 @@ mod query;
 #[cfg(test)]
 mod query_binary_test;
 mod recovery;
+#[cfg(test)]
+mod recovery_test;
 mod relational_scan;
 pub use paging::SetResourceGroupRuntimeStates;
 pub(crate) use relational_scan::scan_mlog_record_commit_ts;
@@ -1059,6 +1061,14 @@ pub fn RegisterRuntimeTopology(domain: &Arc<Domain>, nodes: Vec<(u64, String)>) 
         .insert(Arc::as_ptr(domain) as usize, nodes);
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DropSchemaCommit {
+    schema_id: i64,
+    version: i64,
+    start_ts: u64,
+    commit_ts: u64,
+}
+
 #[derive(Clone, Debug)]
 struct RuntimeDdlJob {
     id: i64,
@@ -1079,6 +1089,7 @@ struct RuntimeDdlJob {
     checkpoint_rows: usize,
     start_ts: u64,
     real_start_ts: u64,
+    drop_schema: Option<DropSchemaCommit>,
     old_tables: Vec<(String, astersql_meta_model::TableInfo)>,
     table_info: Option<astersql_meta_model::TableInfo>,
 }
@@ -1147,6 +1158,7 @@ fn begin_runtime_ddl_job(domain: &Arc<Domain>, database: &str, table: &str, kind
                 checkpoint_rows: 0,
                 start_ts,
                 real_start_ts: 0,
+                drop_schema: None,
                 old_tables: Vec::new(),
                 table_info: None,
             },

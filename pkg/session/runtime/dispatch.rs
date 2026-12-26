@@ -2672,6 +2672,14 @@ impl ConcreteSession {
             self.execute_recover_table(recover)?;
             return Ok(None);
         }
+        if let Some(cluster) = statement
+            .as_any()
+            .downcast_ref::<ast::FlashBackToTimestampStmt>()
+            && cluster.Tables.is_empty()
+            && cluster.DBName.L.is_empty()
+        {
+            self.check_runtime_flashback_cluster(cluster)?;
+        }
         if let Some(flashback) = statement.as_any().downcast_ref::<ast::FlashBackTableStmt>() {
             self.execute_flashback_table(flashback)?;
             return Ok(None);

@@ -380,8 +380,16 @@ impl DdlMetadataService {
         // TiFlash reloads the complete schema when this flag is set. This is
         // required while the canonical DDL path does not emit action-specific
         // TiDB schema diffs, and keeps table ID mappings in sync after DDL.
+        // Record the final drop identity in the same write as Diff:<version>.
+        let dropped = previous
+            .databases
+            .iter()
+            .find(|(name, _)| !catalog.databases.contains_key(*name));
+        let (action, schema_id) = dropped.map_or((0, 0), |(_, db)| {
+            (astersql_meta_model::group_3::ACTION_DROP_SCHEMA, db.ID)
+        });
         let diff = format!(
-            "{{\"version\":{},\"type\":0,\"schema_id\":0,\"table_id\":0,\"old_table_id\":0,\"old_schema_id\":0,\"regenerate_schema_map\":true,\"affected_options\":null}}",
+            "{{\"version\":{},\"type\":{action},\"schema_id\":{schema_id},\"table_id\":0,\"old_table_id\":0,\"old_schema_id\":0,\"regenerate_schema_map\":true,\"affected_options\":null}}",
             catalog.version
         );
         transaction.Set(
@@ -509,6 +517,46 @@ impl DdlMetadataService {
             store,
             Self::drop_database_operation(database, if_exists, before_drop),
         )
+    }
+
+    /// Stage the whole recovered schema alongside the maintenance inserts.
+    pub fn recover_database_in_transaction(
+        transaction: &mut dyn kv::Transaction,
+        db: DBInfo,
+        tables: Vec<TableInfo>,
+    ) -> Result<DdlMetadataChange, kv::errors::SharedError> {
+        Self::mutate_transaction(transaction, move |catalog, txn| {
+            let name = db.Name.L.clone();
+            if catalog.databases.contains_key(&name)
+                || catalog.databases.values().any(|d| d.ID == db.ID)
+            {
+                return Err(kv::errors::New(format!("database {name} already exists")));
+            }
+            let mut change = DdlMetadataChange {
+                changed: true,
+                ..Default::default()
+            };
+            txn.Set(
+                tidb_hash_key(b"PgDatabasePolicy", db.ID.to_string().as_bytes()),
+                br#"{"is_template":false,"allow_connections":true}"#.to_vec(),
+            )?;
+            catalog.databases.insert(name.clone(), db);
+            let mut ids: std::collections::HashSet<_> =
+                catalog.tables.values().map(|t| t.ID).collect();
+            for table in tables {
+                if !ids.insert(table.ID) {
+                    return Err(kv::errors::New(format!(
+                        "table ID {} already exists",
+                        table.ID
+                    )));
+                }
+                catalog
+                    .tables
+                    .insert((name.clone(), catalog_table_name(&table)), table.clone());
+                change.new_tables.push((name.clone(), table));
+            }
+            Ok(change)
+        })
     }
 
     pub(crate) fn drop_database_in_transaction(

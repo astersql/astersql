@@ -117,6 +117,9 @@ pub enum ActionType {
     DropTable,
     /// TRUNCATE TABLE。
     TruncateTable,
+    DropMaterializedView,
+    DropMaterializedViewLog,
+    DropMaterializedViewShadow,
 }
 /// 一次 DDL 变更任务的元信息。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -457,11 +460,21 @@ pub fn drop_or_truncate_table_info_from_jobs(
     gc_safe_point: u64,
     mut visit: impl FnMut(&Job) -> bool,
 ) -> Result<bool, String> {
+    drop_or_truncate_table_info_from_jobs_with_types(jobs, gc_safe_point, &[], |job| Ok(visit(job)))
+}
+
+pub fn drop_or_truncate_table_info_from_jobs_with_types(
+    jobs: &[Job],
+    gc_safe_point: u64,
+    extra: &[ActionType],
+    mut visit: impl FnMut(&Job) -> Result<bool, String>,
+) -> Result<bool, String> {
     for job in jobs {
         if !matches!(
             job.action_type,
             ActionType::DropTable | ActionType::TruncateTable
-        ) {
+        ) && !extra.contains(&job.action_type)
+        {
             continue;
         }
         let snapshot_ts = recover_snapshot_ts(job);
@@ -470,7 +483,7 @@ pub fn drop_or_truncate_table_info_from_jobs(
                 "snapshot timestamp {snapshot_ts} is older than GC safe point {gc_safe_point}"
             ));
         }
-        if visit(job) {
+        if visit(job)? {
             return Ok(true);
         }
     }
