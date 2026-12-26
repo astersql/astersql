@@ -165,6 +165,16 @@ pub struct tikvRegionPeersExtractor {
     pub regionIDs: Vec<u64>,
 }
 
+impl From<astersql_planner_core::TikvRegionPeersExtractor> for tikvRegionPeersExtractor {
+    fn from(plan: astersql_planner_core::TikvRegionPeersExtractor) -> Self {
+        Self {
+            skipRequest: plan.SkipRequest,
+            storeIDs: plan.StoreIDs.into_iter().collect(),
+            regionIDs: plan.RegionIDs.into_iter().collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// 配置项：键、值与是否隐藏。
 /// 单条配置项；hidden 表示对用户不可见。

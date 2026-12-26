@@ -326,6 +326,38 @@ fn TestTiDBHotRegionsHistoryTableExtractor() {
 #[test]
 fn TestTikvRegionPeersExtractor() {
     let mut extractor = TikvRegionPeersExtractor::default();
+    for (field, valid) in [("region_id", 100), ("store_id", 200)] {
+        for predicate in [
+            Predicate::Eq(field.into(), PredicateValue::I64(-1)),
+            Predicate::Eq(field.into(), PredicateValue::I64(0)),
+            Predicate::In(
+                field.into(),
+                vec![PredicateValue::I64(-1), PredicateValue::I64(0)],
+            ),
+        ] {
+            assert!(extractor.ExtractPredicates(&[predicate]).is_empty());
+            assert!(extractor.SkipRequest);
+            assert!(extractor.RegionIDs.is_empty() && extractor.StoreIDs.is_empty());
+        }
+
+        let mixed = Predicate::In(
+            field.into(),
+            vec![-1, 0, valid]
+                .into_iter()
+                .map(PredicateValue::I64)
+                .collect(),
+        );
+        assert!(extractor.ExtractPredicates(&[mixed]).is_empty());
+        assert!(!extractor.SkipRequest);
+        let (ids, other) = if field == "region_id" {
+            (&extractor.RegionIDs, &extractor.StoreIDs)
+        } else {
+            (&extractor.StoreIDs, &extractor.RegionIDs)
+        };
+        assert_eq!(*ids, [valid as u64].into_iter().collect());
+        assert!(other.is_empty());
+    }
+
     extractor.ExtractPredicates(&[
         Predicate::In(
             "region_id".into(),

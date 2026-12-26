@@ -1239,36 +1239,53 @@ fn evaluate_summary_time_bound(
 #[derive(Clone, Debug, Default, PartialEq)]
 /// TiKV Region Peer 表：按 region_id / store_id 过滤。
 pub struct TikvRegionPeersExtractor {
-    pub RegionIDs: BTreeSet<i64>,
-    pub StoreIDs: BTreeSet<i64>,
+    pub RegionIDs: BTreeSet<u64>,
+    pub StoreIDs: BTreeSet<u64>,
     pub SkipRequest: bool,
 }
 impl TikvRegionPeersExtractor {
-    pub fn ExtractPredicates(&mut self, p: &[Predicate]) -> Vec<Predicate> {
-        *self = Self::default();
-        let mut rest = Vec::new();
-        let mut region_initialized = false;
-        let mut store_initialized = false;
-        for pred in p {
-            let mut consumed = false;
-            for (field, target, initialized) in [
-                ("region_id", &mut self.RegionIDs, &mut region_initialized),
-                ("store_id", &mut self.StoreIDs, &mut store_initialized),
-            ] {
-                if let Some(raw) = values(pred, field) {
-                    if let Some(set) = i64s(&raw.into_iter().cloned().collect::<Vec<_>>()) {
-                        intersect(target, set, initialized);
-                        consumed = true;
-                        break;
-                    }
-                }
-            }
-            if !consumed {
-                rest.push(pred.clone())
+    fn extract_ids(predicates: &[Predicate], field: &str) -> (Vec<Predicate>, BTreeSet<u64>, bool) {
+        let mut remaining = Vec::new();
+        let mut raw_ids = BTreeSet::new();
+        let mut initialized = false;
+        for predicate in predicates {
+            let Some(raw) = values(predicate, field) else {
+                remaining.push(predicate.clone());
+                continue;
+            };
+            let incoming = raw
+                .into_iter()
+                .map(|value| match value {
+                    PredicateValue::String(s) => s.clone(),
+                    PredicateValue::I64(n) => n.to_string(),
+                    PredicateValue::U64(n) => n.to_string(),
+                    PredicateValue::F64(n) => n.to_string(),
+                    PredicateValue::Bool(b) => u8::from(*b).to_string(),
+                })
+                .collect();
+            intersect(&mut raw_ids, incoming, &mut initialized);
+            if raw_ids.is_empty() {
+                return (Vec::new(), BTreeSet::new(), true);
             }
         }
-        self.SkipRequest = (region_initialized && self.RegionIDs.is_empty())
-            || (store_initialized && self.StoreIDs.is_empty());
+
+        // PD IDs are nonzero. Only an absent predicate permits an unrestricted scan.
+        let ids: BTreeSet<u64> = raw_ids
+            .iter()
+            .filter(|s| !s.starts_with('+'))
+            .filter_map(|s| s.parse::<u64>().ok())
+            .filter(|&id| id != 0)
+            .collect();
+        let skip = initialized && ids.is_empty();
+        (remaining, ids, skip)
+    }
+
+    pub fn ExtractPredicates(&mut self, p: &[Predicate]) -> Vec<Predicate> {
+        let (rest, regions, region_skip) = Self::extract_ids(p, "region_id");
+        let (rest, stores, store_skip) = Self::extract_ids(&rest, "store_id");
+        self.RegionIDs = regions;
+        self.StoreIDs = stores;
+        self.SkipRequest = region_skip || store_skip;
         if self.SkipRequest { Vec::new() } else { rest }
     }
 

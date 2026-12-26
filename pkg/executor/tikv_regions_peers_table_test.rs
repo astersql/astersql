@@ -171,6 +171,56 @@ fn row_values(row: &[datum]) -> Vec<i64> {
 }
 
 #[test]
+fn TestTikvRegionPeers() {
+    use astersql_planner_core::{Predicate, PredicateValue, TikvRegionPeersExtractor};
+
+    let eq = |field: &str, id| Predicate::Eq(field.into(), PredicateValue::I64(id));
+    let list = |field: &str, ids: &[i64]| {
+        Predicate::In(
+            field.into(),
+            ids.iter().copied().map(PredicateValue::I64).collect(),
+        )
+    };
+    let extract = |predicates: &[Predicate]| {
+        let mut planner = TikvRegionPeersExtractor::default();
+        assert!(planner.ExtractPredicates(predicates).is_empty());
+        let mut retriever = go_fixture_retriever(Vec::new(), Vec::new());
+        retriever.extractor = planner.into();
+        retriever
+    };
+    for predicates in [
+        vec![eq("region_id", -1)],
+        vec![eq("store_id", -1)],
+        vec![eq("region_id", 0)],
+        vec![eq("store_id", 0)],
+        vec![list("region_id", &[-1, 0])],
+        vec![list("store_id", &[-1, 0])],
+        vec![eq("region_id", -1), eq("store_id", 1)],
+        vec![eq("region_id", 1), eq("store_id", -1)],
+        vec![Predicate::Eq(
+            "region_id".into(),
+            PredicateValue::String("not-an-id".into()),
+        )],
+    ] {
+        let mut retriever = extract(&predicates);
+        assert!(retriever.retrieve().unwrap().is_empty(), "{predicates:?}");
+        assert!(
+            !retriever.retrieved,
+            "unexpected request for {predicates:?}"
+        );
+    }
+
+    let mut retriever = extract(&[
+        list("region_id", &[-1, 0, 1]),
+        list("store_id", &[-1, 0, 2]),
+    ]);
+    let rows = retriever.retrieve().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = row_values(&rows[0]);
+    assert_eq!((row[0], row[2]), (1, 2));
+}
+
+#[test]
 fn tikv_region_peers_matches_go_query_cases() {
     struct Case {
         store_ids: Vec<u64>,

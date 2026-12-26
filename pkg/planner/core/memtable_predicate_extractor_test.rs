@@ -149,3 +149,41 @@ fn like_extraction_distinguishes_prefilters_and_raw_display_patterns() {
         Some(("^FOO$".into(), false))
     );
 }
+
+#[test]
+fn test_extract_commit_f0dda3a() {
+    let mut extractor = super::TikvRegionPeersExtractor::default();
+    let residual = Predicate::Eq("is_leader".into(), PredicateValue::I64(1));
+    for invalid in ["not-an-id", "18446744073709551616", "+1"] {
+        let predicates = [
+            Predicate::Eq("region_id".into(), string(invalid)),
+            residual.clone(),
+        ];
+        assert!(extractor.ExtractPredicates(&predicates).is_empty());
+        assert!(extractor.SkipRequest);
+        assert_eq!(extractor.ExplainInfo(), "skip_request:true");
+    }
+
+    let predicates = [
+        Predicate::In(
+            "store_id".into(),
+            vec![
+                string("bad"),
+                string("0"),
+                string("2"),
+                PredicateValue::U64(u64::MAX),
+            ],
+        ),
+        residual.clone(),
+    ];
+    assert_eq!(extractor.ExtractPredicates(&predicates), [residual.clone()]);
+    assert!(!extractor.SkipRequest);
+    assert_eq!(extractor.StoreIDs, [2, u64::MAX].into_iter().collect());
+
+    assert_eq!(
+        extractor.ExtractPredicates(std::slice::from_ref(&residual)),
+        [residual]
+    );
+    assert!(!extractor.SkipRequest);
+    assert!(extractor.RegionIDs.is_empty() && extractor.StoreIDs.is_empty());
+}
