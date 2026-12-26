@@ -19,6 +19,7 @@
 // 断言每个错误码均出现在 `MySQLErrName` 中，且不得落入预留区间 `[8800, 8900)`。
 
 use crate::errname::MySQLErrName;
+use regex::Regex;
 
 // 对应 Go 的 //go:embed errcode.go；用 include_str! 表达同目录源码作为测试输入。
 /// 嵌入的 Go 错误码源文件文本，供解析常量定义。
@@ -84,5 +85,35 @@ fn test_reserved_err_code_range() {
             RESERVED_END,
             code
         );
+    }
+}
+
+// Redaction replaces arguments with strings, so each selected verb must accept a string.
+#[test]
+fn test_redact_args_use_string_verbs() {
+    let verb_re =
+        Regex::new(r"%[-+# 0]*(?:[0-9]+|\*)?(?:\.(?:[0-9]+|\*))?([a-zA-Z%])").unwrap();
+    for (code, msg) in MySQLErrName.iter() {
+        if msg.RedactArgPos.is_empty() {
+            continue;
+        }
+        let verbs: Vec<_> = verb_re
+            .captures_iter(&msg.Raw)
+            .map(|captures| captures[1].as_bytes()[0])
+            .filter(|&verb| verb != b'%')
+            .collect();
+        for &pos in &msg.RedactArgPos {
+            assert!(
+                pos < verbs.len(),
+                "ErrCode {code}: redacted argument {pos} out of range in {:?}",
+                msg.Raw
+            );
+            assert!(
+                matches!(verbs[pos], b's' | b'v' | b'q'),
+                "ErrCode {code}: redacted argument {pos} uses %{} in {:?}",
+                char::from(verbs[pos]),
+                msg.Raw
+            );
+        }
     }
 }

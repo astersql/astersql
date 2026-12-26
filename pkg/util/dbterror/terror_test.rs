@@ -265,5 +265,15 @@ fn test_error_redact() {
                 check_err_msg(mode, &message, case.keeps_public_value);
             }
         }
+
+        // The JSON path position is public and must still render as an integer.
+        let error = class
+            .NewStd(errno::ErrInvalidJSONPath)
+            .GenWithStackByArgs(&[ErrorArg::from(1)]);
+        let message = error.to_string();
+        assert!(
+            message.contains("The error is around character position 1."),
+            "{message}"
+        );
     }
 }
