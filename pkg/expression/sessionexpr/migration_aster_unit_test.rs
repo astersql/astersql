@@ -784,3 +784,23 @@ fn read_only_sequence_checks_latest_schema_before_mutation() {
     );
     assert!(sequence.set_sequence_val(42).is_err());
 }
+
+#[test]
+fn evaluation_uses_live_statement_redaction_and_restores_the_session_mode() {
+    let session = Arc::new(TestSession::new());
+    let ctx = NewEvalContext(session.clone());
+    let sc = &session.vars.StmtCtx;
+    sc.SetRedactTxnDiagnostics();
+    assert_eq!(ctx.GetTiDBRedactLog(), "MARKER");
+    sc.SetRedactDiagnostics();
+    assert_eq!(ctx.GetTiDBRedactLog(), "ON");
+    ctx.AppendWarning(contextutil::errors::NewNoStackError("secret"));
+    ctx.AppendNote(contextutil::errors::NewNoStackError("secret"));
+    let warnings = ctx.CopyWarnings(Vec::new());
+    assert_eq!(warnings.len(), 2);
+    for warning in warnings {
+        assert!(!warning.Err.unwrap().to_string().contains("secret"));
+    }
+    sc.ResetMaskingDiagnostics();
+    assert_eq!(ctx.GetTiDBRedactLog(), "MARKER");
+}

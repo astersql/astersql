@@ -19,6 +19,18 @@ fn policy_type(expr: &ast::ExprNode) -> String {
 }
 
 impl ConcreteSession {
+    pub(super) fn plan_redact_log(&self) -> String {
+        if self
+            .session_vars
+            .StmtCtx
+            .ReadsMaskedColumn
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            "ON".to_owned()
+        } else {
+            self.state.borrow().redact_log.clone()
+        }
+    }
     fn policy_table(
         &self,
         target: &ast::TableName,
@@ -417,8 +429,13 @@ impl ProjectionInputs {
     }
 }
 
-fn parse_policy(sql: &str) -> SessionResult<ast::ExprNode> {
-    let node = astersql_parser::New()
+fn parse_policy(sql: &str, mode: &str) -> SessionResult<ast::ExprNode> {
+    let mut parser = astersql_parser::New();
+    parser.SetSQLMode(
+        astersql_parser_mysql::r#const::GetSQLMode(mode)
+            .map_err(|e| session_error("masking policy SQL mode", e))?,
+    );
+    let node = parser
         .ParseOneStmt(&format!("SELECT {sql}"), "", "")
         .map_err(|_| SessionError::new("invalid masking policy expression"))?;
     let select = node
@@ -433,7 +450,10 @@ fn parse_policy(sql: &str) -> SessionResult<ast::ExprNode> {
 }
 
 impl ConcreteSession {
-    fn masking_schema(&self, table: i64) -> SessionResult<Option<astersql_infoschema::SchemaRef>> {
+    pub(super) fn masking_schema(
+        &self,
+        table: i64,
+    ) -> SessionResult<Option<astersql_infoschema::SchemaRef>> {
         let read_ts = {
             let state = self.state.borrow();
             state.snapshot_read_ts.or(state.transaction_stale_read_ts)
@@ -451,7 +471,12 @@ impl ConcreteSession {
         {
             return Ok(None);
         }
-        if schema.MaskingLoader().is_none() {
+        let schema = if read_ts.is_none() && !self.mdl_policy_schemas.borrow().is_empty() {
+            self.transaction_mdl_schema(schema)
+        } else {
+            schema
+        };
+        if schema.MaskingLoader().is_none() || !self.mdl_policy_schemas.borrow().is_empty() {
             schema.InstallMaskingLoader(Arc::new(PolicyLoader(Arc::downgrade(&self.domain))));
         }
         Ok(Some(schema))
@@ -487,6 +512,110 @@ impl ConcreteSession {
             }
         }
         Ok(policies)
+    }
+
+    // Bind the final projection after cache capture. A prepared plan must not
+    // retain constants folded for a previous role or authenticated account.
+    pub(super) fn physical_masking_projection(
+        &self,
+        plan: Box<dyn PhysicalPlan>,
+        node: &dyn ast::Node,
+    ) -> SessionResult<Box<dyn PhysicalPlan>> {
+        use astersql_expression as expression;
+        use astersql_planner_core_operator_physicalop::{
+            PhysicalProjection, PointGetPlan, BatchPointGetPlan,
+        };
+        if plan
+            .as_any()
+            .downcast_ref::<PointGetPlan>()
+            .is_some_and(|p| !p.MaskingExprs.is_empty())
+            || plan
+                .as_any()
+                .downcast_ref::<BatchPointGetPlan>()
+                .is_some_and(|p| !p.PointGetPlan.MaskingExprs.is_empty())
+        {
+            return Ok(plan);
+        }
+        let fields = self.relational_query_node_result_fields(node, &[])?;
+        let mut output = plan.schema().Clone();
+        let ctx = plan.s_ctx().GetExprCtx();
+        let mut exprs: Vec<expression::ExprBox> = Vec::with_capacity(output.Columns.len());
+        let mut changed = false;
+        if fields.len() != output.Columns.len() {
+            return Err(SessionError::new(
+                "masking policy cannot be preserved through projection",
+            ));
+        }
+        for (index, (field, col)) in fields.iter().zip(&mut output.Columns).enumerate() {
+            let mut source = col.Clone();
+            source.Index = index as isize;
+            let Some(origin) = field.column_origin.as_ref() else {
+                let refs = node
+                    .as_any()
+                    .downcast_ref::<ast::SelectStmt>()
+                    .and_then(|s| s.Fields.Fields.get(index))
+                    .and_then(|f| f.Expr.as_ref())
+                    .map(|e| references(e, false))
+                    .unwrap_or_default();
+                if !refs.is_empty() {
+                    return Err(SessionError::new(
+                        "masking policy cannot be preserved through projection",
+                    ));
+                }
+                exprs.push(Box::new(source));
+                continue;
+            };
+            let Some(schema) = self.masking_schema(origin.table_id)? else {
+                exprs.push(Box::new(source));
+                continue;
+            };
+            let Some(policy) = schema
+                .MaskingPolicyByTableColumn(origin.table_id, field.column.ID)
+                .map_err(|e| SessionError::new(e.to_string()))?
+                .filter(|p| p.status == astersql_infoschema::MaskingPolicyStatus::Enabled)
+            else {
+                exprs.push(Box::new(source));
+                continue;
+            };
+            let ast = self.session_policy(&policy.expression)?;
+            if matches!(&ast.Kind,ast::ExprKind::Column(c) if c.Name.L==field.column.Name.L) {
+                exprs.push(Box::new(source));
+                continue;
+            }
+            let expr = self.build_policy(ctx, &ast, &field.column)?;
+            let placeholder = expression::ExtractColumns(expr.as_ref())
+                .first()
+                .map(|c| c.Clone());
+            let expr = if let Some(placeholder) = placeholder {
+                let (failed, masked) = expression::ColumnSubstituteAll(
+                    ctx,
+                    expr,
+                    &expression::NewSchema(vec![placeholder]),
+                    &[Box::new(source)],
+                );
+                if failed {
+                    return Err(SessionError::new(
+                        "masking policy cannot be preserved through expression substitution",
+                    ));
+                }
+                masked
+            } else {
+                expr
+            };
+            col.RetType = Some(expr.GetType(ctx.GetEvalCtx()).clone());
+            exprs.push(expr);
+            changed = true;
+        }
+        if !changed {
+            return Ok(plan);
+        }
+        let mut projection = PhysicalProjection::New(plan.s_ctx().clone());
+        projection.PhysicalSchemaProducer.SetSchema(output);
+        projection.Exprs = exprs;
+        projection.AvoidColumnEvaluator = true;
+        projection.set_output_names(plan.output_names());
+        projection.set_children(vec![plan]);
+        Ok(Box::new(projection))
     }
 
     fn build_policy(
@@ -614,6 +743,11 @@ struct Reads {
     mutable: bool,
     recursive: bool,
     skip_aggregates: bool,
+    columns_only: bool,
+    qualifiers: HashMap<String, HashSet<String>>,
+    table_aliases: HashMap<String, HashSet<String>>,
+    state_writes: Vec<(String, HashSet<String>)>,
+    lateral: HashSet<String>,
 }
 
 impl Reads {
@@ -656,6 +790,10 @@ impl ast::Visitor for Reads {
             match &expr.Kind {
                 ast::ExprKind::Column(c) => {
                     self.columns.insert(c.Name.L.clone());
+                    self.qualifiers
+                        .entry(c.Name.L.clone())
+                        .or_default()
+                        .insert(c.Table.L.clone());
                 }
                 ast::ExprKind::Function { FnName, .. }
                     if astersql_expression::has_mutable_effect(&FnName.L) =>
@@ -666,6 +804,26 @@ impl ast::Visitor for Reads {
                     if self.skip_aggregates =>
                 {
                     return true;
+                }
+                _ => {}
+            }
+        }
+        if self.columns_only {
+            return false;
+        }
+        if let Some(expr) = node.as_any().downcast_ref::<ast::ExprNode>() {
+            match &expr.Kind {
+                ast::ExprKind::Variable { Value: Some(v), .. } => {
+                    self.state_writes
+                        .push(("user variable assignment".into(), stored_columns(v)));
+                }
+                ast::ExprKind::Function { FnName, Args, .. }
+                    if matches!(FnName.L.as_str(), "last_insert_id" | "get_lock" | "setvar") =>
+                {
+                    let count = if FnName.L == "setvar" { 2 } else { 1 };
+                    let deps = Args.iter().take(count).flat_map(stored_columns).collect();
+                    self.state_writes
+                        .push((FnName.L.to_ascii_uppercase(), deps));
                 }
                 _ => {}
             }
@@ -693,6 +851,24 @@ impl ast::Visitor for Reads {
         false
     }
     fn enter_embedded(&mut self, node: &dyn std::any::Any) -> bool {
+        if self.columns_only {
+            return false;
+        }
+        if let Some(source) = node.downcast_ref::<ast::TableSource>() {
+            self.table_aliases
+                .entry(source.Source.Name.L.clone())
+                .or_default()
+                .insert(source.AsName.L.clone());
+            if source.Lateral
+                && let Some(query) = &source.QuerySource
+            {
+                query.with_node(|q| {
+                    let mut reads = Reads::default();
+                    q.accept(&mut reads);
+                    self.lateral.extend(reads.outputs);
+                });
+            }
+        }
         if let Some(cte) = node.downcast_ref::<ast::CommonTableExpression>() {
             self.record_aliases(cte.Query.as_ref(), &cte.ColNameList);
             self.recursive |= cte.IsRecursive;
@@ -717,10 +893,116 @@ fn references(expr: &ast::ExprNode, skip_aggregates: bool) -> HashSet<String> {
     use ast::Node;
     let mut reads = Reads {
         skip_aggregates,
+        columns_only: true,
         ..Default::default()
     };
     expr.accept(&mut reads);
     reads.columns
+}
+
+// Subqueries used as stored values have their own result projection.
+fn stored_columns(expr: &ast::ExprNode) -> HashSet<String> {
+    use ast::Node;
+    struct Stored(HashSet<String>);
+    impl ast::Visitor for Stored {
+        fn enter(&mut self, node: &dyn ast::Node) -> bool {
+            if let Some(expr) = node.as_any().downcast_ref::<ast::ExprNode>() {
+                match &expr.Kind {
+                    ast::ExprKind::Column(c) => {
+                        self.0.insert(c.Name.L.clone());
+                    }
+                    ast::ExprKind::Subquery { .. } => return true,
+                    ast::ExprKind::Function { FnName, .. } if FnName.L == "values" => return true,
+                    _ => {}
+                }
+            }
+            false
+        }
+        fn leave(&mut self, _: &dyn ast::Node) -> bool {
+            true
+        }
+    }
+    let mut visitor = Stored(HashSet::new());
+    expr.accept(&mut visitor);
+    visitor.0
+}
+
+// Check result expressions before any side-effecting function can run.
+struct OutputSafety<'a> {
+    column: &'a str,
+    reads: &'a Reads,
+    unsafe_shape: Option<&'static str>,
+    mutable: bool,
+}
+impl OutputSafety<'_> {
+    fn depends(&self, expr: &ast::ExprNode) -> bool {
+        self.reads
+            .expand(&references(expr, false))
+            .contains(self.column)
+    }
+}
+impl ast::Visitor for OutputSafety<'_> {
+    fn enter(&mut self, node: &dyn ast::Node) -> bool {
+        let Some(expr) = node.as_any().downcast_ref::<ast::ExprNode>() else {
+            return false;
+        };
+        match &expr.Kind {
+            ast::ExprKind::WindowFunction { Args, .. } => {
+                if Args.iter().any(|a| self.depends(a)) {
+                    self.unsafe_shape = Some("window function");
+                }
+                return true;
+            }
+            ast::ExprKind::AggregateFunction { Name, Args, .. } => {
+                if Args.iter().any(|a| self.depends(a))
+                    && !(matches!(Name.to_ascii_lowercase().as_str(), "min" | "max")
+                        && Args.len() == 1
+                        && matches!(Args[0].Kind, ast::ExprKind::Column(_)))
+                {
+                    self.unsafe_shape = Some("aggregate");
+                }
+                return true;
+            }
+            ast::ExprKind::Subquery { Query, .. } => {
+                Query.with_node(|q| {
+                    let mut nested = Reads::default();
+                    q.accept(&mut nested);
+                    if nested.wildcard || self.reads.expand(&nested.outputs).contains(self.column) {
+                        self.unsafe_shape = Some("scalar subquery");
+                    }
+                });
+                return true;
+            }
+            ast::ExprKind::Function { FnName, .. } => {
+                self.mutable |= astersql_expression::has_mutable_effect(&FnName.L)
+            }
+            ast::ExprKind::Variable { Value: Some(_), .. } => self.mutable = true,
+            _ => {}
+        }
+        false
+    }
+    fn leave(&mut self, _: &dyn ast::Node) -> bool {
+        true
+    }
+}
+fn check_output_safety(expr: &ast::ExprNode, key: &str, reads: &Reads) -> SessionResult<()> {
+    use ast::Node;
+    let mut safety = OutputSafety {
+        column: key,
+        reads,
+        unsafe_shape: None,
+        mutable: false,
+    };
+    expr.accept(&mut safety);
+    if let Some(shape) = safety
+        .unsafe_shape
+        .or_else(|| (safety.mutable && safety.depends(expr)).then_some("mutable expression"))
+    {
+        return Err(SessionError::new(format!(
+            "masking policy cannot be preserved through {shape}"
+        )));
+    }
+    Ok(())
 }
 
 struct FoldSession<'a>(&'a ConcreteSession);
@@ -776,7 +1058,7 @@ impl ast::InPlaceVisitor for FoldSession<'_> {
 }
 
 impl ConcreteSession {
-    fn session_policy(&self, sql: &str) -> SessionResult<ast::ExprNode> {
+    pub(super) fn session_policy(&self, sql: &str) -> SessionResult<ast::ExprNode> {
         let mut expr = {
             let mut cache = self.policy_expressions.borrow_mut();
             let version = self.catalog_schema_snapshot().SchemaMetaVersion();
@@ -789,7 +1071,7 @@ impl ConcreteSession {
             if let Some(expr) = cache.parsed.get(sql) {
                 expr.clone()
             } else {
-                let expr = parse_policy(sql)?;
+                let expr = parse_policy(sql, mode)?;
                 cache.parsed.insert(sql.into(), expr.clone());
                 expr
             }
@@ -854,6 +1136,12 @@ impl ConcreteSession {
             return Ok(false);
         }
         let any = node.as_any();
+        if let Some(explain) = any.downcast_ref::<ast::ExplainStmt>() {
+            return explain
+                .stmt
+                .as_deref()
+                .map_or(Ok(false), |stmt| self.check_masked_reads(stmt));
+        }
         let (op, assignments): (u8, &[ast::Assignment]) =
             if let Some(stmt) = any.downcast_ref::<ast::InsertStmt>() {
                 (
@@ -882,7 +1170,7 @@ impl ConcreteSession {
             {
                 continue;
             }
-            assigned.extend(references(&a.Expr, false));
+            assigned.extend(stored_columns(&a.Expr));
         }
         let mut redact = false;
         for name in &reads.tables {
@@ -908,17 +1196,24 @@ impl ConcreteSession {
                 };
                 let key = &col.Name.L;
                 if !reads.wildcard
+                    && reads.qualifiers.get(key).is_some_and(|qs| {
+                        !qs.contains("")
+                            && !qs.contains(&name.Name.L)
+                            && !reads
+                                .table_aliases
+                                .get(&name.Name.L)
+                                .is_some_and(|aliases| !aliases.is_disjoint(qs))
+                    })
+                {
+                    continue;
+                }
+                if !reads.wildcard
                     && !reads.columns.contains(key)
                     && !reads.outputs.contains(key)
                     && !assigned.contains(key)
                 {
                     continue;
                 }
-                let expr = self.session_policy(&policy.expression)?;
-                if matches!(&expr.Kind,ast::ExprKind::Column(c) if &c.Name.L==key) {
-                    continue;
-                }
-                redact = true;
                 let mut ops = if reads.wildcard || reads.outputs.contains(key) {
                     op
                 } else {
@@ -926,6 +1221,49 @@ impl ConcreteSession {
                 };
                 if assigned.contains(key) {
                     ops |= ast::MaskingPolicyRestrictOpUpdateSelect;
+                }
+                let check = astersql_sessionctx_stmtctx::MaskingPolicyCheck {
+                    PolicyID: policy.id,
+                    TableID: table.ID,
+                    ColumnID: col.ID,
+                    Operation: ops,
+                };
+                {
+                    let mut checks = self
+                        .session_vars
+                        .StmtCtx
+                        .MaskingPolicyChecks
+                        .lock()
+                        .unwrap();
+                    if !checks.contains(&check) {
+                        checks.push(check);
+                    }
+                }
+                let expr = self.session_policy(&policy.expression)?;
+                if matches!(&expr.Kind,ast::ExprKind::Column(c) if &c.Name.L==key) {
+                    continue;
+                }
+                redact = true;
+                if let Some((shape, _)) = reads
+                    .state_writes
+                    .iter()
+                    .find(|(_, names)| reads.expand(names).contains(key))
+                {
+                    return Err(SessionError::new(format!(
+                        "masking policy cannot be preserved through {shape}"
+                    )));
+                }
+                if reads.lateral.contains(key) {
+                    return Err(SessionError::new(
+                        "masking policy cannot be preserved through scalar subquery",
+                    ));
+                }
+                if let Some(select) = any.downcast_ref::<ast::SelectStmt>() {
+                    for field in &select.Fields.Fields {
+                        if let Some(e) = &field.Expr {
+                            check_output_safety(e, key, &reads)?;
+                        }
+                    }
                 }
                 if policy.restrict_ops.0 & ops != 0 {
                     return Err(SessionError::new(
@@ -955,93 +1293,7 @@ impl ConcreteSession {
     }
 }
 
-const HIDDEN: &str =
-    "the error message is hidden because the statement reads a column masked by a masking policy";
-pub(super) fn masked_diagnostic(code: u16, text: &str) -> String {
-    use astersql_errno::{errcode::*, errname::MySQLErrName};
-    static VERB: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"%[-+# 0]*\d*(?:\.\d+)?[a-zA-Z]").unwrap());
-    if matches!(
-        code,
-        ErrDBaccessDenied
-            | ErrTableaccessDenied
-            | ErrColumnaccessDenied
-            | ErrSpecificAccessDenied
-            | ErrAccessDeniedToMaskedColumn
-            | ErrBadDB
-            | ErrNoSuchTable
-            | ErrBadField
-            | ErrBadNull
-            | ErrDataTooLong
-    ) {
-        return text.into();
-    }
-    if code == ErrUnknown {
-        return HIDDEN.into();
-    }
-    let mark = if text.ends_with("[try again later]") {
-        " [try again later]"
-    } else {
-        ""
-    };
-    let alias = if code == ErrTruncatedWrongValue {
-        Some(ErrWrongValue)
-    } else {
-        None
-    };
-    for c in std::iter::once(code).chain(alias) {
-        let Some(msg) = MySQLErrName.get(&c) else {
-            continue;
-        };
-        let first = match c {
-            ErrWrongValueForType | ErrInvalidJSONData => 1,
-            ErrInvalidJSONTextInParam | ErrInvalidJSONType => 2,
-            ErrRegexp
-            | ErrUnknownTimeZone
-            | ErrWrongStringLength
-            | ErrUnknownLocale
-            | ErrCannotConvertString
-            | ErrInvalidWeekModeFormat
-            | ErrLazyUniquenessCheckFailure
-            | ErrUserLockWrongName
-            | ErrTimeStampInDSTTransition
-            | ErrTooBigPrecision => 0,
-            _ => msg.RedactArgPos.iter().copied().min().unwrap_or(0),
-        };
-        let mut rest = text;
-        let mut last = 0;
-        for (i, m) in VERB.find_iter(&msg.Raw).enumerate() {
-            let literal = &msg.Raw[last..m.start()];
-            if i == 0 {
-                let Some(tail) = rest.strip_prefix(literal) else {
-                    break;
-                };
-                rest = tail;
-            } else {
-                if literal.is_empty() {
-                    break;
-                }
-                let Some((_, tail)) = rest.split_once(literal) else {
-                    break;
-                };
-                rest = tail;
-            }
-            if i == first {
-                return format!(
-                    "{}{}{mark}",
-                    &text[..text.len() - rest.len()],
-                    VERB.replace_all(&msg.Raw[m.start()..], "?")
-                );
-            }
-            last = m.end();
-        }
-    }
-    let message = MySQLErrName
-        .get(&code)
-        .map(|msg| VERB.replace_all(&msg.Raw, "?").into_owned())
-        .unwrap_or_else(|| HIDDEN.into());
-    format!("{message}{mark}")
-}
+pub(super) use astersql_sessionctx_stmtctx::{masked_diagnostic, HIDDEN};
 
 impl ConcreteSession {
     fn validate_policy_expression(
@@ -1179,16 +1431,33 @@ impl ConcreteSession {
         }
         for (index, field) in result.result_fields.iter().enumerate() {
             let origin = field.as_ref().and_then(|f| f.column_origin.as_ref());
-            let output_deps = reads
+            let mut output_deps = reads
                 .projections
                 .first()
                 .and_then(|fields| fields.get(index))
                 .map(|columns| reads.expand(columns))
                 .unwrap_or_default();
+            let extremum = node
+                .as_any()
+                .downcast_ref::<ast::SelectStmt>()
+                .and_then(|s| s.Fields.Fields.get(index))
+                .and_then(|field| field.Expr.as_ref())
+                .and_then(|expr| match &expr.Kind {
+                    ast::ExprKind::AggregateFunction { Name, Args, .. }
+                        if matches!(Name.to_ascii_lowercase().as_str(), "min" | "max") =>
+                    {
+                        Args.first()
+                    }
+                    _ => None,
+                });
+            if let Some(arg) = extremum {
+                output_deps = reads.expand(&references(arg, false));
+            }
             let projected = bound
                 .iter()
                 .any(|(_, col, _)| output_deps.contains(&col.Name.L));
             if projected
+                && extremum.is_none()
                 && let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>()
                 && let Some(expr) = select
                     .Fields
@@ -1197,13 +1466,47 @@ impl ConcreteSession {
                     .and_then(|field| field.Expr.as_ref())
                 && !matches!(expr.Kind, ast::ExprKind::Column(_))
             {
-                let deps = reads.expand(&references(expr, true));
-                if reads.mutable {
+                use ast::Node;
+                let mut projection = Reads {
+                    skip_aggregates: true,
+                    columns_only: true,
+                    ..Default::default()
+                };
+                expr.accept(&mut projection);
+                let deps = reads.expand(&projection.columns);
+                if projection.mutable {
                     return Err(SessionError::new(
                         "masking policy cannot be preserved through mutable expression",
                     ));
                 }
                 let sources = self.relational_select_source_fields(select)?;
+                // Match each qualified reference against its own relation, even
+                // when a second input exposes a column with the same name.
+                let referenced = sources
+                    .iter()
+                    .filter(|source| {
+                        projection
+                            .qualifiers
+                            .get(&source.column_as_name.L)
+                            .is_some_and(|qs| {
+                                qs.contains("") || qs.contains(&source.table_as_name.L)
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                if projection
+                    .columns
+                    .iter()
+                    .all(|name| referenced.iter().any(|f| &f.column_as_name.L == name))
+                    && referenced.iter().all(|f| {
+                        f.column_origin.as_ref().is_some_and(|origin| {
+                            !bound
+                                .iter()
+                                .any(|(id, col, _)| *id == origin.table_id && col.ID == f.column.ID)
+                        })
+                    })
+                {
+                    continue;
+                }
                 for (out, raw) in result.rows.iter_mut().zip(outputs) {
                     let mut values = inputs
                         .source(raw)
@@ -1218,7 +1521,7 @@ impl ConcreteSession {
                         if !deps.contains(&col.Name.L) {
                             continue;
                         }
-                        for source in sources.iter().filter(|f| {
+                        for source in referenced.iter().filter(|f| {
                             f.column_origin.as_ref().is_some_and(|o| o.table_id == *id)
                                 && f.column.ID == col.ID
                         }) {
@@ -1286,6 +1589,66 @@ impl ConcreteSession {
 }
 
 impl ConcreteSession {
+    pub(super) fn predicate_query(
+        &self,
+        node: &dyn ast::Node,
+        outer: &Values,
+    ) -> SessionResult<InsertSelectRows> {
+        let select = node.as_any().downcast_ref::<ast::SelectStmt>();
+        if !self.check_masked_reads(node)? {
+            return self.execute_insert_select_node_with_outer(node, Some(outer));
+        }
+        self.session_vars.StmtCtx.SetRedactDiagnostics();
+        let mut inputs = ProjectionInputs::default();
+        let mut selected = if let Some(select) = select {
+            self.validate_only_full_group_by(select)?;
+            self.execute_insert_select_query_with_outer_unchecked(
+                select,
+                Some(outer),
+                Some(&mut inputs),
+            )?
+        } else {
+            self.execute_insert_select_node_with_outer(node, Some(outer))?
+        };
+        if selected.rows.is_empty() {
+            return Ok(selected);
+        }
+        let fields = self.relational_query_node_result_fields(node, &selected.columns)?;
+        let rows = selected
+            .rows
+            .iter()
+            .map(|row| {
+                selected
+                    .columns
+                    .iter()
+                    .map(|key| {
+                        row.get(key)
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_else(|| SHOW_NULL_CELL.to_owned())
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut result = ConcreteRecordSet::new_with_fields(
+            selected.columns.clone(),
+            rows,
+            fields.into_iter().map(Some).collect(),
+        );
+        self.mask_query_result(node, &mut result, &inputs, &selected.rows)?;
+        for (row, values) in selected.rows.iter_mut().zip(result.rows) {
+            for (idx, (key, value)) in selected.columns.iter().zip(values).enumerate() {
+                // Relational predicates compare the raw MIN/MAX result.
+                if select.and_then(|s|s.Fields.Fields.get(idx)).and_then(|f| f.Expr.as_ref()).is_some_and(|expr|
+                    matches!(&expr.Kind,ast::ExprKind::AggregateFunction{Name,..} if matches!(Name.to_ascii_lowercase().as_str(),"min"|"max"))) {
+                    continue;
+                }
+                row.insert(key.clone(), (value != SHOW_NULL_CELL).then_some(value));
+            }
+        }
+        Ok(selected)
+    }
+
     pub(super) fn check_masked_shard(
         &self,
         stmt: &ast::NonTransactionalDMLStmt,

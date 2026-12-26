@@ -90,6 +90,13 @@ impl Checker {
                     settings.rule.processed_keys,
                 )
             });
+        let deadline = if deadline != 0 {
+            manager
+                .test_times(&resource_group_name)
+                .map_or(deadline, |times| times.0)
+        } else {
+            0
+        };
         Self {
             manager,
             resource_group_name,
@@ -345,6 +352,10 @@ impl Checker {
             .total_processed_keys
             .fetch_add(process_keys, Ordering::AcqRel)
             .saturating_add(process_keys);
+        let check_time = self
+            .manager
+            .test_times(&self.resource_group_name)
+            .map_or(check_time, |times| times.1);
         let cause = self.exceedsThresholds(check_time, ru, processed);
         if cause.is_empty() {
             return original_error;

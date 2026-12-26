@@ -292,12 +292,16 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
             if current.state != JobState::Rollingback && !dispatch_cancellation {
                 current.state = JobState::Running;
             }
+            let was_rolling_back = current.state == JobState::Rollingback;
             let restore = snapshot_job_step(&current);
             let action = crate::persistent_actions::step(context, &mut current);
             match action {
                 Ok(version) => {
-                    if current.state == JobState::Cancelled
-                        && context.must_rollback_transaction_on_error()
+                    let discard_policy = context.masking_policy_transaction()
+                        && masking_step_failed(was_rolling_back, current.state);
+                    if discard_policy
+                        || (current.state == JobState::Cancelled
+                            && context.must_rollback_transaction_on_error())
                     {
                         rollback_transaction_after_step
                             .store(true, std::sync::atomic::Ordering::Release);
@@ -307,11 +311,12 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
                         txn.ReleaseStatement(stage).map_err(|e| e.to_string())?;
                         Ok(Vec::new())
                     })?;
-                    current.last_schema_version = if current.state == JobState::Cancelled {
-                        0
-                    } else {
-                        version
-                    };
+                    current.last_schema_version =
+                        if discard_policy || current.state == JobState::Cancelled {
+                            0
+                        } else {
+                            version
+                        };
                 }
                 Err(error) => {
                     rollback_transaction_after_step.store(
@@ -631,4 +636,13 @@ pub(crate) fn snapshot_job_step(
             info.sub_jobs = saved;
         }
     }
+}
+
+pub(crate) fn masking_step_failed(
+    was_rolling_back: bool,
+    state: astersql_meta_model::group_3::JobState,
+) -> bool {
+    use astersql_meta_model::group_3::JobState;
+    matches!(state, JobState::Cancelled | JobState::Cancelling)
+        || state == JobState::Rollingback && !was_rolling_back
 }

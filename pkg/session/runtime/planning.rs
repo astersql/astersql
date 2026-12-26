@@ -1436,6 +1436,7 @@ fn plan_context_with_eval_options(
     let new_expression = || {
         let eval = Arc::new(astersql_expression_exprstatic::NewEvalContext(
             vec![
+                astersql_expression_exprstatic::WithEnableRedactLog(variables.PlanRedactLog()),
                 astersql_expression_exprstatic::WithParamList(parameters.to_vec()),
                 astersql_expression_exprstatic::WithSQLDialect(sql_dialect),
             ]
@@ -2134,6 +2135,10 @@ impl ConcreteSession {
                 "planned KV execution only supports SELECT",
             ));
         }
+        let masked = self.check_masked_reads(statement.as_ref())?;
+        if masked {
+            self.session_vars.StmtCtx.SetRedactDiagnostics();
+        }
         let lock_table_ids = self.check_select_lock_targets(statement.as_ref(), |db, table| {
             self.snapshot_table(&info_schema, db, table)
                 .map(|info| (*info).clone())
@@ -2152,6 +2157,13 @@ impl ConcreteSession {
                 self.session_vars.IsPartialOrderedIndexForTopNEnabled();
             let new_expression = || {
                 astersql_expression_exprstatic::NewExprContext(vec![
+                    astersql_expression_exprstatic::WithEvalCtx(Arc::new(
+                        astersql_expression_exprstatic::NewEvalContext(vec![
+                            astersql_expression_exprstatic::WithEnableRedactLog(
+                                self.plan_redact_log(),
+                            ),
+                        ]),
+                    )),
                     astersql_expression_exprstatic::WithColumnIDAllocator(Arc::new(
                         SessionPlanColumnIDAllocator(Arc::clone(&self.session_vars)),
                     )),
@@ -2237,6 +2249,11 @@ impl ConcreteSession {
                 &mut logical,
             )
             .map_err(|error| session_error("optimize SELECT", error))?;
+            let physical = if masked {
+                self.physical_masking_projection(physical, statement.as_ref())?
+            } else {
+                physical
+            };
             let mut operators = Vec::new();
             collect_physical_operators(physical.as_ref(), &mut operators);
             let source =
@@ -2518,6 +2535,33 @@ impl ConcreteSession {
             .with_node(|node| self.register_statement_mdl(node))
             .ok_or_else(|| SessionError::new("prepared SELECT AST is unavailable"))??;
         let planning_schema = self.transaction_mdl_schema(prepared_schema);
+        let sc = &self.session_vars.StmtCtx;
+        sc.MaskingPolicyChecks.lock().unwrap().clear();
+        let masked = prepared_ast
+            .with_node(|node| self.check_masked_reads(node))
+            .ok_or_else(|| SessionError::new("prepared SELECT AST is unavailable"))??;
+        if masked {
+            sc.SetRedactDiagnostics();
+        }
+        let checks = sc.MaskingPolicyChecks.lock().unwrap().clone();
+        // Rebind role-dependent expressions for every hit, before borrowing the
+        // session state for the remainder of physical planning.
+        let mut bindings = HashMap::new();
+        for check in &checks {
+            let Some(policy) = planning_schema
+                .MaskingPolicyByTableColumn(check.TableID, check.ColumnID)
+                .map_err(|e| SessionError::new(e.to_string()))?
+            else {
+                return Err(SessionError::new("masking policy changed during planning"));
+            };
+            if policy.id != check.PolicyID {
+                return Err(SessionError::new("masking policy changed during planning"));
+            }
+            bindings.insert(
+                (check.TableID, check.ColumnID),
+                self.session_policy(&policy.expression)?,
+            );
+        }
         let lock_table_ids = prepared_ast
             .with_node(|node| {
                 self.check_select_lock_targets(node, |db, table| {
@@ -2651,10 +2695,11 @@ impl ConcreteSession {
         } else {
             self.instance_plan_cache
                 .Get(&instance_key, &parameter_types)
+                .filter(|value| value.masking_policy_checks == checks)
         };
         let from_plan_cache = cached_value.is_some();
 
-        let (physical, cost) = if from_plan_cache {
+        let (mut physical, cost) = if from_plan_cache {
             // A shared physical plan can hit even on the first EXECUTE in this session.
             if self.sql_dialect() != ast::SqlDialect::PostgreSQL {
                 self.check_cached_select_privilege(&table_db, &table_name)?;
@@ -2728,6 +2773,64 @@ impl ConcreteSession {
             .map_err(|error| session_error("optimize prepared SELECT", error))?
         };
 
+        if !bindings.is_empty() {
+            use astersql_planner_core_operator_physicalop::{PointGetPlan, BatchPointGetPlan};
+            let point = if physical.as_any().is::<PointGetPlan>() {
+                physical.as_any_mut().downcast_mut::<PointGetPlan>()
+            } else {
+                physical
+                    .as_any_mut()
+                    .downcast_mut::<BatchPointGetPlan>()
+                    .map(|batch| &mut batch.PointGetPlan)
+            };
+            if let Some(point) = point {
+                let mut table = point
+                    .TblInfo
+                    .clone()
+                    .ok_or_else(|| SessionError::new("PointGet has no TableInfo"))?;
+                table.Columns = point.Columns.clone();
+                for (offset, column) in table.Columns.iter_mut().enumerate() {
+                    column.Offset = offset as _;
+                }
+                let mut masks = Vec::with_capacity(table.Columns.len());
+                for column in &table.Columns {
+                    let Some(expr) = bindings.get(&(table.ID, column.ID)) else {
+                        masks.push(None);
+                        continue;
+                    };
+                    if matches!(&expr.Kind,ast::ExprKind::Column(c) if c.Name.L == column.Name.L) {
+                        masks.push(None);
+                        continue;
+                    }
+                    let ctx = point.GetCtx().GetExprCtx();
+                    let mask = astersql_planner_core::PlannerBuildSimpleExpr(
+                        ctx,
+                        expr,
+                        vec![
+                            astersql_expression::WithTableInfo("", &table),
+                            astersql_expression::WithDisableConstantFolding(),
+                        ],
+                    )
+                    .map_err(|e| SessionError::new(e.to_string()))?;
+                    let ty = mask.GetType(ctx.GetEvalCtx());
+                    use astersql_parser_mysql::r#type::{TypeFloat, HasNotNullFlag};
+                    if !ty.Equal(&column.FieldType)
+                        || column.GetType() == TypeFloat
+                        || HasNotNullFlag(ty.GetFlag()) != HasNotNullFlag(column.GetFlag())
+                    {
+                        return Err(SessionError::new(
+                            "masking result requires a different column representation",
+                        ));
+                    }
+                    masks.push(Some(mask));
+                }
+                point.MaskingExprs = if masks.iter().all(Option::is_none) {
+                    vec![]
+                } else {
+                    masks
+                };
+            }
+        }
         if let Some(value) = &cached_value {
             astersql_planner_core::RestoreCachedLockTargets(&self.session_vars.StmtCtx, value);
         } else {
@@ -2776,6 +2879,7 @@ impl ConcreteSession {
                         &parameter_types,
                         &astersql_util_hint::StmtHints::default(),
                         astersql_planner_core::PlanCacheValueBuildInfo {
+                            masking_policy_checks: checks,
                             plan_memory_usage: physical.memory_usage(),
                             lock_table_ids: self.session_vars.StmtCtx.LogicalPlanLockTableIDs(),
                             ..Default::default()
@@ -2809,7 +2913,18 @@ impl ConcreteSession {
             .collect::<Vec<_>>();
         let sql_text = prepared.Statement.StmtText.clone();
         state.last_plan_from_cache = from_plan_cache;
+        if masked {
+            snapshot.IndexRanges.fill("?".to_owned());
+        }
         state.process_plan_snapshot = Some(snapshot.clone());
+        drop(state);
+        let physical = if masked {
+            prepared_ast
+                .with_node(|node| self.physical_masking_projection(physical, node))
+                .ok_or_else(|| SessionError::new("prepared SELECT AST is unavailable"))??
+        } else {
+            physical
+        };
         let _ = cost;
         Ok(PreparedKVPhysicalPlan {
             Plan: physical,

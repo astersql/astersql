@@ -622,6 +622,9 @@ fn leaf_point_get_round_trip_matches_fast_clone() {
     plan.IdxCols = vec![column(61)];
     plan.IdxColLens = vec![10];
     plan.AccessConditions = vec![Box::new(column(62))];
+    let base = plan.MemoryUsage();
+    plan.MaskingExprs = vec![None, Some(Box::new(column(64)))];
+    assert!(plan.MemoryUsage() > base);
     plan.UnsignedHandle = true;
     plan.Lock = true;
     plan.LockWaitTime = 77;
@@ -646,6 +649,11 @@ fn leaf_point_get_round_trip_matches_fast_clone() {
         restored.IndexValues[0].GetInt64(),
         fast.IndexValues[0].GetInt64()
     );
+    for plan in [&fast, restored] {
+        assert!(plan.MaskingExprs[0].is_none());
+        assert!(plan.MaskingExprs[1].is_some());
+        assert!(!plan.OperatorInfo(false).contains("88"));
+    }
     assert_eq!(restored.IdxCols[0].UniqueID, 61);
     assert_eq!(restored.AccessColumns[0].UniqueID, 63);
     assert_eq!(

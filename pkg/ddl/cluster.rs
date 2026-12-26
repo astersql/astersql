@@ -263,6 +263,28 @@ pub fn restore_cluster_after_flashback(
 }
 
 impl FlashbackJob {
+    pub fn from_table_ranges<'a>(
+        flashback_ts: u64,
+        tables: impl IntoIterator<Item = (i64, &'a str, &'a str)>,
+    ) -> Result<Self, ClusterError> {
+        let mut included = Vec::new();
+        let mut excluded = Vec::new();
+        for (id, db, table) in tables {
+            let target = if db.eq_ignore_ascii_case("mysql")
+                && exclude_system_table_from_flashback(&table.to_ascii_lowercase())
+            {
+                &mut excluded
+            } else {
+                &mut included
+            };
+            target.push(table_key_range(id));
+        }
+        Ok(Self::new(
+            flashback_ts,
+            merge_continuous_key_ranges(included, &excluded)?,
+        ))
+    }
+
     /// 创建一个处于 Pending 状态的新闪回任务。
     pub fn new(flashback_ts: u64, ranges: Vec<KeyRange>) -> Self {
         Self {

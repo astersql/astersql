@@ -1781,7 +1781,7 @@ pub fn adjustNullFlagForReturnType(
 }
 
 /// 结果恒非 NULL 的函数名集合。
-const ALWAYS_NOT_NULL: &[&str] = &["rand", "uuid", "connection_id", "row_count"];
+const ALWAYS_NOT_NULL: &[&str] = &["rand", "uuid", "connection_id", "row_count", "current_role"];
 /// 结果恒可空的函数名集合。
 const ALWAYS_NULLABLE: &[&str] = &["nullif", "from_unixtime", "json_extract"];
 /// 当所有参数非 NULL 时结果非 NULL 的函数名集合。

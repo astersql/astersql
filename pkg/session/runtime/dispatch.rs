@@ -792,7 +792,7 @@ impl ConcreteSession {
             return;
         }
 
-        let redact_mode = self.state.borrow().redact_log.clone();
+        let redact_mode = self.plan_redact_log();
         let redact = !redact_mode.eq_ignore_ascii_case(astersql_sessionctx_vardef::Off);
         let adapter_key = self
             .state
@@ -1381,7 +1381,7 @@ impl ConcreteSession {
         let effective_info_schema_version = effective_read_ts
             .and_then(|read_ts| {
                 self.domain
-                    .snapshot_info_schema(read_ts)
+                    .historical_info_schema(read_ts)
                     .ok()
                     .map(|schema| schema.SchemaMetaVersion())
                     .or_else(|| {
@@ -1714,6 +1714,9 @@ impl ConcreteSession {
         statement_sql: Option<&str>,
     ) -> SessionResult<Option<ConcreteRecordSet>> {
         let redact = self.check_masked_reads(statement)?;
+        if redact {
+            self.session_vars.StmtCtx.SetRedactDiagnostics();
+        }
         self.state.borrow_mut().redact_masked_diagnostics |= redact;
         let result = self.execute_statement_inner(statement, statement_sql);
         let mut state = self.state.borrow_mut();
@@ -1779,6 +1782,7 @@ impl ConcreteSession {
                 if !self.1 && self.0.state.borrow().transaction.is_none() {
                     self.0.transaction_mdl.clear();
                     self.0.mdl_tables.borrow_mut().clear();
+                    self.0.mdl_policy_schemas.borrow_mut().clear();
                     self.0.mdl_databases.borrow_mut().clear();
                     self.0.mdl_metadata_error.borrow_mut().take();
                 }
@@ -5157,7 +5161,11 @@ impl ConcreteSession {
                 if ts != state.masked_transaction {
                     state.masked_transaction = None;
                 }
+                self.session_vars.StmtCtx.ResetMaskingDiagnostics();
                 state.redact_masked_diagnostics = state.masked_transaction.is_some();
+                if state.redact_masked_diagnostics {
+                    self.session_vars.StmtCtx.SetRedactTxnDiagnostics();
+                }
             }
             if !is_show_warnings {
                 self.state.borrow_mut().current_warnings.clear();

@@ -2027,6 +2027,7 @@ impl CachedIndexScan {
 
 #[derive(Clone)]
 pub struct CachedPointGet {
+    masking: Vec<Option<expression::CachedExpression>>,
     output_names: Vec<Option<std::sync::Arc<types::metadata::FieldName>>>,
     producer: CachedSchemaProducer,
     db_name: String,
@@ -2062,6 +2063,18 @@ impl CachedPointGet {
             index_values: value.IndexValues.clone(),
             index_columns: capture_columns(&value.IdxCols)?,
             index_column_lengths: value.IdxColLens.clone(),
+            masking: value
+                .MaskingExprs
+                .iter()
+                .map(|expr| {
+                    expr.as_ref()
+                        .map(|e| {
+                            expression::CachedExpression::try_from_expression(e.as_ref())
+                                .map_err(|error| unsupported(error.to_string()))
+                        })
+                        .transpose()
+                })
+                .collect::<Result<_, _>>()?,
             access_conditions: capture_expressions(&value.AccessConditions)?,
             unsigned_handle: value.UnsignedHandle,
             is_table_dual: value.IsTableDual,
@@ -2087,6 +2100,18 @@ impl CachedPointGet {
             IndexValues: self.index_values.clone(),
             IdxCols: restore_columns(&self.index_columns, expression_context)?,
             IdxColLens: self.index_column_lengths.clone(),
+            MaskingExprs: self
+                .masking
+                .iter()
+                .map(|expr| {
+                    expr.as_ref()
+                        .map(|e| {
+                            e.restore(expression_context)
+                                .map_err(|error| unsupported(error.to_string()))
+                        })
+                        .transpose()
+                })
+                .collect::<Result<_, _>>()?,
             AccessConditions: restore_expressions(&self.access_conditions, expression_context)?,
             UnsignedHandle: self.unsigned_handle,
             IsTableDual: self.is_table_dual,

@@ -185,6 +185,7 @@ fn _assert_StaticWarnHandler_implements_WarnHandler<T: WarnHandler>() {}
 // StaticWarnHandler 用互斥锁保护 warning 切片，对应 Go 结构体里嵌入 sync.Mutex 的设计。
 pub struct StaticWarnHandler {
     pub warnings: Mutex<Vec<SQLWarn>>,
+    redactor: Mutex<Option<fn(errors::SharedError) -> errors::SharedError>>,
 }
 
 // NewStaticWarnHandler creates a new StaticWarnHandler.
@@ -198,6 +199,7 @@ pub fn NewStaticWarnHandler(sliceCap: isize) -> StaticWarnHandler {
     };
     StaticWarnHandler {
         warnings: Mutex::new(warnings),
+        redactor: Mutex::new(None),
     }
 }
 
@@ -224,6 +226,21 @@ pub fn NewStaticWarnHandlerWithHandler(h: Option<&dyn WarnHandler>) -> StaticWar
 }
 
 impl StaticWarnHandler {
+    pub fn SetRedactor(&self, f: Option<fn(errors::SharedError) -> errors::SharedError>) {
+        *self.redactor.lock().unwrap() = f;
+    }
+    pub fn Redacting(&self) -> bool {
+        self.redactor.lock().unwrap().is_some()
+    }
+    fn redactWarnings(&self, mut warnings: Vec<SQLWarn>) -> Vec<SQLWarn> {
+        if let Some(f) = *self.redactor.lock().unwrap() {
+            for warning in &mut warnings {
+                warning.Err = warning.Err.take().map(f);
+            }
+        }
+        warnings
+    }
+
     // Reset resets the warnings of this handler.
     /// 清空 warning 但保留 Vec 容量（对应 Go `warnings[:0]`）。
     // Reset 清空已有 warning 但保留 Vec 容量，对应 Go 的 h.warnings[:0]。
@@ -232,6 +249,7 @@ impl StaticWarnHandler {
             .warnings
             .lock()
             .expect("StaticWarnHandler mutex poisoned");
+        self.SetRedactor(None);
         if !warnings.is_empty() {
             warnings.clear();
         }
@@ -244,6 +262,10 @@ impl StaticWarnHandler {
             .lock()
             .expect("StaticWarnHandler mutex poisoned");
         if warnings.len() < u16::MAX as usize {
+            let warn = match *self.redactor.lock().unwrap() {
+                Some(f) => f(warn),
+                None => warn,
+            };
             warnings.push(SQLWarn {
                 Level: level.to_owned(),
                 Err: Some(warn),
@@ -321,7 +343,7 @@ impl WarnHandlerExt for StaticWarnHandler {
             .lock()
             .expect("StaticWarnHandler mutex poisoned");
         if warnings.len() < u16::MAX as usize {
-            warnings.extend(warns);
+            warnings.extend(self.redactWarnings(warns));
         }
     }
 
@@ -354,7 +376,7 @@ impl WarnHandlerExt for StaticWarnHandler {
             .warnings
             .lock()
             .expect("StaticWarnHandler mutex poisoned");
-        *warnings = warns;
+        *warnings = self.redactWarnings(warns);
     }
 
     // NumErrorWarnings returns the number of warnings with level 'Error' and the total number of warnings.

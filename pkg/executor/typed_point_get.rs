@@ -53,6 +53,10 @@ pub struct TypedPointGet {
     lock: bool,
     lock_wait_ms: i64,
     lock_runtime: Option<Rc<dyn PointLockRuntime>>,
+    masking: Option<(
+        astersql_planner_core_base::ContextRef,
+        Vec<Option<astersql_expression::ExprBox>>,
+    )>,
     table_dual: bool,
     done: bool,
     opened: bool,
@@ -61,7 +65,56 @@ pub struct TypedPointGet {
     scanned_rows: usize,
 }
 
+pub(crate) fn apply_masking_exprs(
+    eval: &dyn astersql_expression::EvalContext,
+    schema: &[SchemaColumn],
+    exprs: &[Option<astersql_expression::ExprBox>],
+    input: &mut chunk::Chunk,
+    masked: &mut chunk::Chunk,
+) -> AdapterResult {
+    if input.NumRows() == 0 || exprs.is_empty() {
+        return Ok(());
+    }
+    if schema.len() != exprs.len() {
+        return Err(errors::New(format!(
+            "masking expr count mismatch: got {}, schema has {} columns",
+            exprs.len(),
+            schema.len()
+        )));
+    }
+    masked.Reset();
+    for i in 0..input.NumRows() {
+        let row = input.GetRow(i);
+        for (j, expr) in exprs.iter().enumerate() {
+            let value = match expr {
+                Some(expr) => expr
+                    .Eval(eval, row.clone())
+                    .map_err(|e| errors::New(e.to_string()))?,
+                None => row.GetDatum(j, &schema[j].field_type),
+            };
+            masked.AppendDatum(j, &value);
+        }
+    }
+    input.SwapColumns(masked);
+    Ok(())
+}
+
 impl TypedPointGet {
+    pub(crate) fn WithMasking(
+        mut self,
+        plan: &astersql_planner_core_operator_physicalop::PointGetPlan,
+    ) -> Self {
+        if !plan.MaskingExprs.is_empty() {
+            self.masking = Some((
+                plan.GetCtx().clone(),
+                plan.MaskingExprs
+                    .iter()
+                    .map(|e| e.as_ref().map(|e| e.CloneExpr()))
+                    .collect(),
+            ));
+        }
+        self
+    }
     /// A cached actor gets the current statement's pinned snapshot and statistics.
     pub fn RebindRetriever(
         &mut self,
@@ -150,6 +203,15 @@ impl TypedPointGet {
         {
             return Err(errors::New("cached PointGet shape changed"));
         }
+        self.masking = (!plan.MaskingExprs.is_empty()).then(|| {
+            (
+                plan.GetCtx().clone(),
+                plan.MaskingExprs
+                    .iter()
+                    .map(|e| e.as_ref().map(|e| e.CloneExpr()))
+                    .collect(),
+            )
+        });
         self.handle = plan.Handle;
         self.index_values = plan.IndexValues.clone();
         self.ignored_partitions = table.GetPartitionInfo().map_or_else(
@@ -209,6 +271,7 @@ impl TypedPointGet {
             lock: false,
             lock_wait_ms: 0,
             lock_runtime: None,
+            masking: None,
             table_dual,
             done: false,
             opened: false,
@@ -428,6 +491,19 @@ impl TypedPointGet {
             table_id,
             output,
         )?;
+        if let Some((ctx, exprs)) = &self.masking {
+            let mut masked = self.decoder.NewChunk();
+            if let Err(err) = apply_masking_exprs(
+                ctx.GetExprCtx().GetEvalCtx(),
+                self.decoder.Schema(),
+                exprs,
+                output,
+                &mut masked,
+            ) {
+                output.Reset();
+                return Err(err);
+            }
+        }
         self.page_keys.push(key.0);
         self.scanned_rows += 1;
         Ok(())
@@ -636,6 +712,15 @@ impl ExecExecutor for TypedPointGet {
             lock: false,
             lock_wait_ms: self.lock_wait_ms,
             lock_runtime: None,
+            masking: self.masking.as_ref().map(|(ctx, exprs)| {
+                (
+                    ctx.clone(),
+                    exprs
+                        .iter()
+                        .map(|e| e.as_ref().map(|e| e.CloneExpr()))
+                        .collect(),
+                )
+            }),
             table_dual: self.table_dual,
             done: self.done,
             opened: self.opened,

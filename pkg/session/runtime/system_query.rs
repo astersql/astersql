@@ -1291,7 +1291,10 @@ impl ConcreteSession {
         let context = self.domain.stats_context();
         let (snapshot_read_ts, snapshot_catalog_version) = {
             let state = self.state.borrow();
-            (state.snapshot_read_ts, state.snapshot_catalog_version)
+            (
+                state.snapshot_read_ts.or(state.transaction_stale_read_ts),
+                state.snapshot_catalog_version,
+            )
         };
         // Use the same private snapshot as name resolution until user exit.
         // No pending metadata is added to the shared Domain or stats catalog.
@@ -1300,7 +1303,7 @@ impl ConcreteSession {
         } else if let Some(ts) = snapshot_read_ts.filter(|ts| *ts != 0) {
             Some(
                 self.domain
-                    .snapshot_info_schema(ts)
+                    .historical_info_schema(ts)
                     .map_err(|error| session_error("load snapshot metadata catalog", error))?,
             )
         } else {

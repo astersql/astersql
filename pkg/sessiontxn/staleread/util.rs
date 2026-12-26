@@ -123,7 +123,7 @@ pub trait SessionBackend: Send + Sync {
     /// 读取 `tidb_external_ts` 全局外部时间戳。
     fn external_timestamp(&self) -> Result<u64, Error>;
     /// 按 ts 取快照 InfoSchema。
-    fn snapshot_info_schema(&self, ts: u64) -> Result<InfoSchema, Error>;
+    fn historical_info_schema(&self, ts: u64) -> Result<InfoSchema, Error>;
     /// 进入新事务前必要时先提交当前事务。
     fn commit_before_enter_new_txn(&self) -> Result<(), Error>;
     /// 以指定 start_ts 创建事务。
@@ -324,7 +324,7 @@ pub fn get_session_snapshot_info_schema(
             .map_err(|_| Error::backend("session lock poisoned"))?
             .backend,
     );
-    let mut info = backend.snapshot_info_schema(snapshot_ts)?;
+    let mut info = backend.historical_info_schema(snapshot_ts)?;
     info.local_temporary_tables_attached = true;
     Ok(info)
 }

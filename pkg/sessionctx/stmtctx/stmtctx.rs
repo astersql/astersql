@@ -359,6 +359,7 @@ impl StatementHints {
 
 /// 逻辑计划构建期可保存/恢复的快照（告警、表引用、分区裁剪、计划缓存标志等）。
 pub struct LogicalPlanBuildState {
+    masking_checks: Vec<crate::MaskingPolicyCheck>,
     warnings: Vec<SQLWarn>,
     extraWarnings: Vec<SQLWarn>,
     tables: Vec<TableEntry>,
@@ -415,21 +416,33 @@ struct TypeWarnBridge {
 
 impl types_crate::scalar::TypeWarnAppender for TypeWarnBridge {
     fn AppendWarning(&self, err: errors::SharedError) {
-        WarnAppender::AppendWarning(self.warnings.as_ref(), err);
+        WarnAppender::AppendWarning(
+            self.warnings.as_ref(),
+            crate::eval_warning(&self.warnings, err),
+        );
     }
 
     fn AppendNote(&self, err: errors::SharedError) {
-        WarnAppender::AppendNote(self.warnings.as_ref(), err);
+        WarnAppender::AppendNote(
+            self.warnings.as_ref(),
+            crate::eval_warning(&self.warnings, err),
+        );
     }
 }
 
 impl err_contextutil::WarnAppender for ErrWarnBridge {
     fn AppendWarning(&self, err: err_errors::SharedError) {
-        WarnAppender::AppendWarning(self.warnings.as_ref(), err);
+        WarnAppender::AppendWarning(
+            self.warnings.as_ref(),
+            crate::eval_warning(&self.warnings, err),
+        );
     }
 
     fn AppendNote(&self, err: err_errors::SharedError) {
-        WarnAppender::AppendNote(self.warnings.as_ref(), err);
+        WarnAppender::AppendNote(
+            self.warnings.as_ref(),
+            crate::eval_warning(&self.warnings, err),
+        );
     }
 }
 
@@ -497,6 +510,8 @@ pub struct StatementContext {
     pub InRestrictedSQL: bool,
     mu: Arc<Mutex<stmtCtxMu>>,
     affectedRows: AtomicU64,
+    pub MaskingPolicyChecks: Mutex<Vec<crate::MaskingPolicyCheck>>,
+    pub ReadsMaskedColumn: AtomicBool,
     pub WarnHandler: Arc<StaticWarnHandler>,
     pub ExtraWarnHandler: Arc<StaticWarnHandler>,
     pub SyncExecDetails: SyncExecDetails,
@@ -708,6 +723,8 @@ impl StatementContext {
             InRestrictedSQL: false,
             mu,
             affectedRows: AtomicU64::new(0),
+            MaskingPolicyChecks: Mutex::new(Vec::new()),
+            ReadsMaskedColumn: AtomicBool::new(false),
             WarnHandler: warnings,
             ExtraWarnHandler: extra_warnings,
             SyncExecDetails: SyncExecDetails::default(),
@@ -872,6 +889,7 @@ impl StatementContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         LogicalPlanBuildState {
+            masking_checks: self.MaskingPolicyChecks.lock().unwrap().clone(),
             warnings: self.GetWarnings(),
             extraWarnings: self.GetExtraWarnings(),
             tables: state.tables.clone(),
@@ -892,6 +910,7 @@ impl StatementContext {
 
     /// 恢复逻辑计划构建期快照，覆盖当前构建态与计划缓存标志。
     pub fn RestoreLogicalPlanBuildState(&self, state: &LogicalPlanBuildState) {
+        *self.MaskingPolicyChecks.lock().unwrap() = state.masking_checks.clone();
         self.SetWarnings(state.warnings.clone());
         self.SetExtraWarnings(state.extraWarnings.clone());
         let mut current = self

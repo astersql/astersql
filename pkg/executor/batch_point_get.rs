@@ -182,9 +182,17 @@ pub trait BatchPointGetRuntime {
     ) -> Result<(), Self::Error>;
 }
 
+pub struct BatchMasking {
+    ctx: astersql_planner_core_base::ContextRef,
+    schema: Vec<crate::adapter::SchemaColumn>,
+    exprs: Vec<Option<astersql_expression::ExprBox>>,
+    scratch: Option<Box<Chunk>>,
+}
+
 /// 批量点查执行器状态：句柄/索引值、锁选项、输出游标与行解码器。
 pub struct BatchPointGetExec<R: BatchPointGetRuntime> {
     pub runtime: R,
+    pub masking: Option<BatchMasking>,
     pub table_info: BatchPointGetTableInfo,
     pub index_info: Option<BatchPointGetIndexInfo>,
     pub handles: Vec<R::Handle>,
@@ -206,6 +214,29 @@ pub struct BatchPointGetExec<R: BatchPointGetRuntime> {
 }
 
 impl<R: BatchPointGetRuntime> BatchPointGetExec<R> {
+    pub fn bind_masking(
+        &mut self,
+        plan: &astersql_planner_core_operator_physicalop::BatchPointGetPlan,
+    ) {
+        let point = &plan.PointGetPlan;
+        self.masking = (!point.MaskingExprs.is_empty()).then(|| BatchMasking {
+            ctx: point.GetCtx().clone(),
+            schema: point
+                .Columns
+                .iter()
+                .map(|column| crate::adapter::SchemaColumn {
+                    field_type: column.FieldType.clone(),
+                })
+                .collect(),
+            exprs: point
+                .MaskingExprs
+                .iter()
+                .map(|expr| expr.as_ref().map(|e| e.CloneExpr()))
+                .collect(),
+            scratch: None,
+        });
+    }
+
     /// 根据列定义初始化虚拟列元信息。
     pub fn buildVirtualColumnInfo(&mut self) {
         let (indices, field_types) = self.runtime.build_virtual_column_info(&self.columns);
@@ -232,7 +263,10 @@ impl<R: BatchPointGetRuntime> BatchPointGetExec<R> {
     }
 
     /// 拉取下一批结果行到 Chunk；首次调用时完成 initialize。
-    pub fn Next(&mut self, ctx: &mut R::Context, request: &mut Chunk) -> Result<(), R::Error> {
+    pub fn Next(&mut self, ctx: &mut R::Context, request: &mut Chunk) -> Result<(), R::Error>
+    where
+        R::Error: From<String>,
+    {
         self.runtime.reset_output_chunk(request);
         // 惰性初始化：完成键收集、batch_get 与可选加锁
         if !self.initialized {
@@ -264,7 +298,29 @@ impl<R: BatchPointGetRuntime> BatchPointGetExec<R> {
             &self.virtual_column_indices,
             &self.columns,
             request,
-        )
+        )?;
+        if let Some(mask) = &mut self.masking {
+            let scratch = mask.scratch.get_or_insert_with(|| {
+                astersql_util_chunk::NewChunkWithCapacity(
+                    mask.schema
+                        .iter()
+                        .map(|column| column.field_type.clone())
+                        .collect(),
+                    request.NumRows(),
+                )
+            });
+            if let Err(err) = crate::typed_point_get::apply_masking_exprs(
+                mask.ctx.GetExprCtx().GetEvalCtx(),
+                &mask.schema,
+                &mask.exprs,
+                request,
+                scratch,
+            ) {
+                request.Reset();
+                return Err(R::Error::from(err.to_string()));
+            }
+        }
+        Ok(())
     }
 
     /// 初始化：经唯一索引或主键收集句柄，再批量取行并按需加锁。

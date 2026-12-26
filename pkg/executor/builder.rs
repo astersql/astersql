@@ -170,6 +170,7 @@ pub fn BuildTypedPointGet(
     } else {
         point_reader
     }
+    .WithMasking(point)
     .WithPartitionVisibility(table, point.PartitionNames.clone())
     .WithLockPlan(point.Lock && !pruned, point.LockWaitTime))
 }

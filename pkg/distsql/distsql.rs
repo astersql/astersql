@@ -168,6 +168,8 @@ pub struct DAGRequest {
 /// DistSQL 运行时上下文（简化版）：客户端、chunk 开关、并发与 TiFlash 配额。
 #[derive(Clone)]
 pub struct DistSQLContext {
+    pub select_request_hook: Option<Arc<dyn Fn(&mut KvRequest) + Send + Sync>>,
+    pub warning_sink: Option<crate::WarningSink>,
     /// 发送请求的 KV 客户端。
     pub client: Arc<dyn KvClient>,
     /// SQL captured for this request. It must outlive later statement-context changes.
@@ -224,6 +226,7 @@ pub fn GenSelectResultFromMPPResponse(
             false,
         )
     };
+    result.inner.warning_sink = context.warning_sink.clone();
     result.inner = result.inner.with_stats_context(ResultStatsContext {
         exec_details: context.exec_details.clone(),
         runtime_stats: context.runtime_stats.clone(),
@@ -261,6 +264,9 @@ pub fn Select(
             });
         }));
     }
+    if let Some(hook) = &context.select_request_hook {
+        hook(&mut request);
+    }
     let response = context.client.send(&request)?;
     let mut result = new_select_result(
         response,
@@ -275,6 +281,7 @@ pub fn Select(
         request.store_type,
         request.paging,
     );
+    result.inner.warning_sink = context.warning_sink.clone();
     result.inner = result.inner.with_stats_context(ResultStatsContext {
         exec_details: context.exec_details.clone(),
         runtime_stats: context.runtime_stats.clone(),
@@ -299,6 +306,7 @@ pub fn SelectWithRuntimeStats(
     let mut result = Select(context, request, _field_types)?;
     result.cop_plan_ids = _plan_ids.to_vec();
     result.root_plan_id = _root_id;
+    result.inner.warning_sink = context.warning_sink.clone();
     result.inner = result.inner.with_stats_context(ResultStatsContext {
         exec_details: context.exec_details.clone(),
         runtime_stats: context.runtime_stats.clone(),
@@ -339,6 +347,7 @@ pub fn Analyze(
         false,
     );
     result.root_plan_id = plan_id;
+    result.inner.warning_sink = context.warning_sink.clone();
     result.inner = result.inner.with_stats_context(ResultStatsContext {
         exec_details: context.exec_details.clone(),
         runtime_stats: context.runtime_stats.clone(),

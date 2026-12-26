@@ -635,6 +635,12 @@ pub trait AdapterRuntime {
     fn CleanupAfterFinish(&self) {}
     fn RestrictedSQL(&self) -> bool;
     fn RedactLog(&self) -> bool;
+    fn RedactDiagnostics(&self) -> bool {
+        false
+    }
+    fn RedactExecError(&self, error: errors::SharedError) -> errors::SharedError {
+        error
+    }
 }
 
 struct ForeignKeyTriggerGuard(Arc<dyn AdapterRuntime>);
@@ -759,11 +765,14 @@ impl recordSet {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
                 self.stmt.abortStatementRU();
-                Err(error)
+                Err(self.stmt.Ctx.RedactExecError(error))
             }
             Err(panic) => {
                 self.stmt.abortStatementRU();
-                Err(panicError(panic.as_ref(), "recordSet.Next"))
+                Err(self
+                    .stmt
+                    .Ctx
+                    .RedactExecError(panicError(panic.as_ref(), "recordSet.Next")))
             }
         }
     }
@@ -818,9 +827,10 @@ impl recordSet {
         if let Some(last_error) = last_error {
             final_errors.push(last_error);
         }
-        let final_error = joinRecordSetErrors(&final_errors);
+        let final_error =
+            joinRecordSetErrors(&final_errors).map(|error| self.stmt.Ctx.RedactExecError(error));
         self.stmt.CloseRecordSet(self.txnStartTS, final_error);
-        result
+        result.map_err(|error| self.stmt.Ctx.RedactExecError(error))
     }
 
     /// Finish 后调用 CloseRecordSet 完成语句收尾。
@@ -836,6 +846,9 @@ impl recordSet {
 
     /// 尝试 Detach 执行器，得到可独立消费的结果集副本。
     pub fn TryDetach(&mut self) -> AdapterResult<(Option<Box<dyn RecordSet>>, bool)> {
+        if self.stmt.Ctx.RedactDiagnostics() {
+            return Ok((None, false));
+        }
         let Some(executor) = self.executor.as_mut() else {
             return Ok((None, false));
         };

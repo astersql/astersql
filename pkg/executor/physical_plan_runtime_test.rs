@@ -1405,3 +1405,23 @@ fn pg09_29_execution() {
     let mut probe = session.execute("SELECT 1::int4 AS c").unwrap();
     assert_eq!(probe[0].next_row().unwrap(), Some(vec!["1".into()]));
 }
+
+#[test]
+fn final_masking_projection_runs_after_raw_limit() {
+    let ctx = context();
+    let scan = PhysicalTableScan::New(ctx.clone());
+    let mut limit = PhysicalLimit::New(ctx.clone(), 1, 1);
+    limit.set_children(vec![Box::new(scan)]);
+    let mut projection = astersql_planner_core_operator_physicalop::PhysicalProjection::New(ctx);
+    projection.AvoidColumnEvaluator = true;
+    projection.Exprs = vec![Box::new(astersql_expression::NewInt64Const(42))];
+    projection.set_children(vec![Box::new(limit)]);
+    let source = FixedRowsSource(vec![
+        Row(vec![SortValue::Int(1)]),
+        Row(vec![SortValue::Int(2)]),
+    ]);
+    assert_eq!(
+        ExecutePhysicalPlan(&projection, &source).unwrap(),
+        vec![Row(vec![SortValue::Int(42)])]
+    );
+}

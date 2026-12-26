@@ -276,6 +276,12 @@ pub trait JobExecutionContext {
     /// Mark an internal SQL mutation whose later error invalidates the entire
     /// DDL transaction rather than only the current statement stage.
     fn mark_must_rollback_transaction_on_error(&mut self) {}
+    fn mark_masking_policy_transaction(&mut self) {
+        self.mark_must_rollback_transaction_on_error();
+    }
+    fn masking_policy_transaction(&self) -> bool {
+        false
+    }
     fn must_rollback_transaction_on_error(&self) -> bool {
         false
     }

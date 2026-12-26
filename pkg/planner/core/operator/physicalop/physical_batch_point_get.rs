@@ -50,6 +50,8 @@ pub struct PointGetPlan {
     pub IdxColLens: Vec<i32>,
     /// 访问条件表达式，用于相关列提取与索引解析。
     pub AccessConditions: Vec<ExprBox>,
+    /// Empty for an unmasked lookup. BatchPointGet uses its embedded PointGetPlan.
+    pub MaskingExprs: Vec<Option<ExprBox>>,
     /// handle 是否按无符号解释。
     pub UnsignedHandle: bool,
     /// 条件恒假时退化为 TableDual，代价为 0。
@@ -86,6 +88,7 @@ impl PointGetPlan {
             IdxCols: Vec::new(),
             IdxColLens: Vec::new(),
             AccessConditions: Vec::new(),
+            MaskingExprs: Vec::new(),
             UnsignedHandle: false,
             IsTableDual: false,
             Lock: false,
@@ -128,6 +131,11 @@ impl PointGetPlan {
             IndexValues: self.IndexValues.clone(),
             IdxCols: self.IdxCols.iter().map(Column::Clone).collect(),
             IdxColLens: self.IdxColLens.clone(),
+            MaskingExprs: self
+                .MaskingExprs
+                .iter()
+                .map(|e| e.as_ref().map(|e| e.CloneExpr()))
+                .collect(),
             AccessConditions: self
                 .AccessConditions
                 .iter()
@@ -280,7 +288,7 @@ impl PointGetPlan {
                 String::new()
             };
         };
-        let handle = if normalized {
+        let handle = if normalized || !self.MaskingExprs.is_empty() {
             "?".to_owned()
         } else if self.UnsignedHandle {
             (handle as u64).to_string()
@@ -381,6 +389,13 @@ impl PointGetPlan {
     /// 估算内存占用。
     pub fn MemoryUsage(&self) -> i64 {
         self.PhysicalSchemaProducer.MemoryUsage()
+            + (self.MaskingExprs.capacity() * std::mem::size_of::<Option<ExprBox>>()) as i64
+            + self
+                .MaskingExprs
+                .iter()
+                .flatten()
+                .map(|e| e.MemoryUsage())
+                .sum::<i64>()
             + self.DBName.len() as i64
             + self.IndexValues.iter().map(Datum::MemUsage).sum::<i64>()
             + self.IdxCols.iter().map(Column::MemoryUsage).sum::<i64>()
@@ -761,7 +776,7 @@ impl BatchPointGetPlan {
     pub fn OperatorInfo(&self, normalized: bool) -> String {
         let mut parts = Vec::new();
         if self.PointGetPlan.IndexInfo.is_none() {
-            if normalized {
+            if normalized || !self.PointGetPlan.MaskingExprs.is_empty() {
                 parts.push("handle:?".to_owned());
             } else {
                 let handles = self

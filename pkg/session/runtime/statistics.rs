@@ -2602,7 +2602,35 @@ impl ConcreteSession {
         let (private, indexes) = self.session_vars.GetHypoIndexTableInfo(&database, &table);
         let mut table = private.unwrap_or(table);
         table.Indices.extend(indexes);
-        let create = Self::render_show_create_table(
+        let mut policies = std::collections::HashMap::new();
+        if self.sql_dialect() == ast::SqlDialect::MySQL
+            && table.TempTableType == astersql_meta_model::TempTableNone
+            && let Some(schema) = self.masking_schema(table.ID)?
+        {
+            for policy in schema
+                .AllMaskingPolicies()
+                .map_err(|e| SessionError::new(e.to_string()))?
+            {
+                if policy.table_id == table.ID {
+                    let status =
+                        if policy.status == astersql_infoschema::MaskingPolicyStatus::Enabled {
+                            "ENABLED"
+                        } else {
+                            "DISABLED"
+                        };
+                    policies.insert(
+                        policy.column_id,
+                        format!(
+                            " /* MASKING POLICY {} {} */",
+                            quote_show_identifier(&policy.name.original, ansi_quotes),
+                            status
+                        ),
+                    );
+                }
+            }
+        }
+        let create = Self::render_show_create_with_policies(
+            &policies,
             &database,
             &table,
             ansi_quotes,
@@ -2617,6 +2645,23 @@ impl ConcreteSession {
 
     /// Render table metadata using SHOW CREATE settings and the source allocator values.
     pub fn render_show_create_table(
+        database: &str,
+        table: &astersql_meta_model::TableInfo,
+        ansi_quotes: bool,
+        auto_increment: Option<u64>,
+        auto_random: Option<i64>,
+    ) -> SessionResult<String> {
+        Self::render_show_create_with_policies(
+            &std::collections::HashMap::new(),
+            database,
+            table,
+            ansi_quotes,
+            auto_increment,
+            auto_random,
+        )
+    }
+    fn render_show_create_with_policies(
+        policies: &std::collections::HashMap<i64, String>,
         database: &str,
         table: &astersql_meta_model::TableInfo,
         ansi_quotes: bool,
@@ -2660,6 +2705,9 @@ impl ConcreteSession {
             }
             if astersql_parser_mysql::r#type::HasAutoIncrementFlag(column.GetFlag()) {
                 definition.push_str(" AUTO_INCREMENT");
+            }
+            if let Some(comment) = policies.get(&column.ID) {
+                definition.push_str(comment);
             }
             definitions.push(definition);
         }

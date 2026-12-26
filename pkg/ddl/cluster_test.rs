@@ -500,3 +500,18 @@ fn flashback_checks_policy_table_and_all_rename_destinations() {
     assert!(!exclude_system_table_from_flashback("tidb_masking_policy"));
     assert!(exclude_system_table_from_flashback("user"));
 }
+
+#[test]
+fn flashback_ranges_include_policy_rows_and_exclude_other_mysql_tables() {
+    use crate::cluster::table_key_range;
+    let job = FlashbackJob::from_table_ranges(
+        99,
+        [
+            (1, "mysql", "tidb_masking_policy"),
+            (2, "mysql", "user"),
+            (3, "test", "t"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(job.ranges, vec![table_key_range(1), table_key_range(3)]);
+}

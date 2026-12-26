@@ -1063,6 +1063,20 @@ pub fn GetBriefBinaryPlan(plan: Option<&PlanNode>) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+/// Capture row-format output in the owner's context. The viewer must never
+/// re-evaluate parameter values in a different session.
+pub fn GetExplainRowsForPlan(plan: Option<&PlanNode>) -> Vec<Vec<String>> {
+    let mut explain = Explain {
+        TargetPlan: plan.cloned(),
+        Format: "row".into(),
+        ..Default::default()
+    };
+    if explain.RenderResult().is_err() {
+        return Vec::new();
+    }
+    explain.Rows
+}
+
 /// 渲染并返回 EXPLAIN ANALYZE 行。
 pub fn GetExplainAnalyzeRowsForPlan(plan: &mut Explain) -> Vec<Vec<String>> {
     let _ = plan.RenderResult();

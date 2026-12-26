@@ -478,12 +478,11 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
         let (weak_consistency, redact_mode) = self.session.WithSessionVars(|vars| {
             (
                 vars.StmtCtx.WeakConsistency,
-                vars.GetSystemVar("tidb_redact_log")
-                    .unwrap_or_else(|| "OFF".into())
-                    .to_ascii_uppercase(),
+                vars.PlanRedactLog().to_ascii_uppercase(),
             )
         });
         if start_ts == u64::MAX
+            && point.MaskingExprs.is_empty()
             && !point.Lock
             && self.session.state.borrow().transaction.is_none()
             && point.PartitionIdx.is_none()
@@ -2039,8 +2038,14 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
     fn RestrictedSQL(&self) -> bool {
         self.session.state.borrow().in_restricted_sql
     }
+    fn RedactDiagnostics(&self) -> bool {
+        self.session.session_vars.StmtCtx.WarnHandler.Redacting()
+    }
+    fn RedactExecError(&self, error: errors::SharedError) -> errors::SharedError {
+        self.session.session_vars.StmtCtx.RedactExecError(error)
+    }
     fn RedactLog(&self) -> bool {
-        let mode = self.session.state.borrow().redact_log.clone();
+        let mode = self.session.plan_redact_log();
         mode.eq_ignore_ascii_case(astersql_sessionctx_vardef::On)
             || mode.eq_ignore_ascii_case(astersql_sessionctx_vardef::Marker)
     }

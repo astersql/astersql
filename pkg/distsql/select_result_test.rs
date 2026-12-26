@@ -272,10 +272,7 @@ fn response(rows: &[&[&str]], warnings: &[&str], scanned: u64) -> SelectResponse
             .iter()
             .map(|row| row.iter().map(|value| (*value).to_owned()).collect())
             .collect(),
-        warnings: warnings
-            .iter()
-            .map(|warning| (*warning).to_owned())
-            .collect(),
+        warnings: warnings.iter().map(|warning| (*warning).into()).collect(),
         scanned_keys: scanned,
         error: None,
         ..Default::default()

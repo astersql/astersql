@@ -745,6 +745,7 @@ pub struct ConcreteSessionInner {
     pub(super) mdl_metadata_error: RefCell<Option<String>>,
     pub(super) mdl_databases: RefCell<HashMap<i64, Arc<astersql_infoschema::infoschema::DBInfo>>>,
     pub(super) mdl_autocommit_write: std::cell::Cell<bool>,
+    pub(super) mdl_policy_schemas: RefCell<HashMap<i64, (i64, SchemaRef)>>,
     pub(super) mdl_tables: RefCell<
         HashMap<
             (String, String),
@@ -1607,7 +1608,7 @@ impl ConcreteSession {
             schema
         } else {
             match self.state.borrow().snapshot_read_ts {
-                Some(ts) => self.domain.snapshot_info_schema(ts).ok()?,
+                Some(ts) => self.domain.historical_info_schema(ts).ok()?,
                 None => self.domain.info_schema(),
             }
         };
@@ -1768,6 +1769,11 @@ impl ConcreteSession {
             astersql_statistics_handle::StatsTableKey::new(database, name, table.ID),
             table,
         );
+        if result.1.ID != initial.1.ID || has_new_column_id(&initial.1, &result.1) {
+            self.mdl_policy_schemas
+                .borrow_mut()
+                .insert(result.1.ID, (initial.1.ID, schema));
+        }
         self.mdl_tables.borrow_mut().insert(key, result.clone());
         Some(result)
     }
@@ -1874,6 +1880,9 @@ impl ConcreteSession {
             return base;
         }
         let mut extended = astersql_infoschema::infoschema::SessionExtendedInfoSchema::new(base);
+        for (id, (old, source)) in self.mdl_policy_schemas.borrow().iter() {
+            extended.SetMaskingPolicySchema(*old, *id, source.clone());
+        }
         for (_, (_, model)) in self.mdl_tables.borrow().iter() {
             if let Some(db) = self.mdl_databases.borrow().get(&model.DBID) {
                 // Model DBID is authoritative in Go meta. Retain it on the
@@ -1970,6 +1979,7 @@ impl ConcreteSession {
                 mdl_autocommit_write: std::cell::Cell::new(false),
                 source_commit_ts: RefCell::default(),
                 mdl_tables: RefCell::new(HashMap::new()),
+                mdl_policy_schemas: RefCell::new(HashMap::new()),
                 cte_scopes: RefCell::new(Vec::new()),
                 pg_move_read_view: RefCell::new(None),
                 import_files: RefCell::new(Default::default()),
@@ -3318,6 +3328,13 @@ pub(crate) fn init_bootstrap_dependent_tables(
     {
         return Ok(());
     }
+    if astersql_testkit_testfailpoint::is_active(
+        "github.com/pingcap/tidb/pkg/session/mockInitBootstrapDependentTablesError",
+    ) {
+        return Err(SessionError::new(
+            "mock init bootstrap dependent tables error",
+        ));
+    }
     let mut created = false;
     domain.storage_handle().with_storage(|store| {
         let context = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
@@ -4334,4 +4351,22 @@ impl ConcreteSession {
         });
         Ok(())
     }
+}
+
+pub(super) fn has_new_column_id(
+    old: &astersql_meta_model::TableInfo,
+    new: &astersql_meta_model::TableInfo,
+) -> bool {
+    if std::ptr::eq(old, new) || old.UpdateTS == new.UpdateTS {
+        return false;
+    }
+    let public = old
+        .Columns
+        .iter()
+        .filter(|c| c.State == astersql_meta_model::StatePublic)
+        .map(|c| c.ID)
+        .collect::<HashSet<_>>();
+    new.Columns
+        .iter()
+        .any(|c| c.State == astersql_meta_model::StatePublic && !public.contains(&c.ID))
 }

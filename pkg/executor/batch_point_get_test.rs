@@ -124,7 +124,16 @@ impl BatchPointGetRuntime for IndexRuntime {
     fn output_chunk_is_full(&self, _: &Chunk) -> bool {
         false
     }
-    fn decode_row(&mut self, _: &i64, _: &[u8], _: &mut Chunk, _: &mut ()) -> Result<(), String> {
+    fn decode_row(
+        &mut self,
+        handle: &i64,
+        _: &[u8],
+        output: &mut Chunk,
+        _: &mut (),
+    ) -> Result<(), String> {
+        if output.NumCols() != 0 {
+            output.AppendDatum(0, &astersql_types::datum::NewIntDatum(*handle));
+        }
         Ok(())
     }
     fn fill_row_checksum(
@@ -179,6 +188,7 @@ fn batch_point_get_lock_cache_returns_values_and_rejects_commit_ts_option() {
 
 fn index_executor(global: bool) -> BatchPointGetExec<IndexRuntime> {
     BatchPointGetExec {
+        masking: None,
         runtime: IndexRuntime::default(),
         table_info: BatchPointGetTableInfo {
             id: 1,
@@ -243,4 +253,34 @@ fn test_initialize_commit_377c9e6() {
     assert_eq!(executor.plan_physical_ids, vec![43]);
     assert_eq!(executor.handles, vec![8]);
     assert_eq!(executor.values, vec![b"visible row".to_vec()]);
+}
+
+#[test]
+fn batch_masks_decoded_rows_and_discards_raw_output_on_error() {
+    let mut executor = index_executor(false);
+    executor.initialized = true;
+    executor.handles = vec![1, 2];
+    executor.values = vec![vec![1], vec![2]];
+    let mut plan = astersql_planner_core_operator_physicalop::BatchPointGetPlan::New(
+        crate::physical_plan_runtime_test::context(),
+    );
+    let ty = astersql_parser_types::NewFieldType(astersql_parser_mysql::r#type::TypeLonglong);
+    plan.PointGetPlan.Columns = vec![astersql_meta_model::ColumnInfo {
+        FieldType: ty.clone(),
+        ..Default::default()
+    }];
+    plan.PointGetPlan.MaskingExprs = vec![Some(Box::new(astersql_expression::NewInt64Const(42)))];
+    executor.bind_masking(&plan);
+    let mut output = astersql_util_chunk::NewChunkWithCapacity(vec![ty], 2);
+    executor.Next(&mut (), &mut output).unwrap();
+    assert_eq!(output.NumRows(), 2);
+    for i in 0..2 {
+        assert_eq!(output.GetRow(i).GetInt64(0), 42);
+    }
+    output.Reset();
+    executor.cursor = 0;
+    plan.PointGetPlan.MaskingExprs.push(None);
+    executor.bind_masking(&plan);
+    assert!(executor.Next(&mut (), &mut output).is_err());
+    assert_eq!(output.NumRows(), 0);
 }

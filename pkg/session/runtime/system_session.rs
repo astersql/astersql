@@ -1263,6 +1263,7 @@ struct ConcreteJobExecutionContext<'a>(
     Arc<astersql_ddl::storage_class_transition::StorageClassTransitionManager>,
     bool,
     Arc<Mutex<Option<RefreshLock>>>,
+    bool,
 );
 impl astersql_ddl::index::ReorgIndexEnvironment for ConcreteJobExecutionContext<'_> {
     fn load_cloud_storage_uri(&mut self, job_id: i64) -> Result<String, String> {
@@ -1303,6 +1304,13 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         self.0.wait_schema_transactions(database, exclude_ts)
     }
 
+    fn mark_masking_policy_transaction(&mut self) {
+        self.4 = true;
+        self.6 = true;
+    }
+    fn masking_policy_transaction(&self) -> bool {
+        self.6
+    }
     fn mark_must_rollback_transaction_on_error(&mut self) {
         self.4 = true;
     }
@@ -2170,6 +2178,7 @@ impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
                     storage_class_transitions,
                     false,
                     refresh_lock,
+                    false,
                 ))
                 .map_err(sys_error)
             })

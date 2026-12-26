@@ -9337,6 +9337,7 @@ name = "astersql-sessionctx-stmtctx"
 version = "0.1.0"
 dependencies = [
  "astersql-errctx",
+ "astersql-errno",
  "astersql-meta-model",
  "astersql-parser",
  "astersql-types",
@@ -9345,6 +9346,7 @@ dependencies = [
  "astersql-util-intset",
  "astersql-util-memory",
  "chrono-tz",
+ "regex",
 ]
 
 [[package]]

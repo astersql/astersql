@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2024 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
 //
@@ -473,7 +474,11 @@ fn compare_rendered_metadata(
     }
 }
 
-fn normalize_show_create_table(mut value: String, remove_shard_pre_split: bool) -> String {
+pub(crate) fn normalize_show_create_table(
+    mut value: String,
+    remove_shard_pre_split: bool,
+) -> String {
+    value = remove_tidb_comment(value, " /* MASKING POLICY ");
     for comment in [
         " /*T![clustered_index] NONCLUSTERED */",
         " /*T![clustered_index] CLUSTERED */",

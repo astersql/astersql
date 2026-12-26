@@ -328,3 +328,56 @@ fn masking_cancelled_initiator_releases_waiters_without_publishing_late_rows() {
     assert!(schema.MaskingPolicyByTableColumn(7, 8).unwrap().is_none());
     assert_eq!(loader.1.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn mdl_policy_source_replaces_both_ids_and_survives_detach() {
+    let base = Arc::new(infoSchema::new(1));
+    let latest = Arc::new(infoSchema::new(2));
+    for schema in [&base, &latest] {
+        schema.set_masking_policies_loaded(true);
+    }
+    for (schema, id, table, name) in [
+        (&base, 1, 10, "old"),
+        (&base, 2, 11, "stale"),
+        (&base, 3, 20, "shared"),
+        (&latest, 4, 11, "shared"),
+        (&latest, 5, 30, "unrelated"),
+    ] {
+        schema.put_masking_policy(MaskingPolicyInfo {
+            id,
+            table_id: table,
+            column_id: 7,
+            name: CiString::new(name),
+            ..Default::default()
+        });
+    }
+    let mut extended = crate::infoschema::SessionExtendedInfoSchema::new(base);
+    extended.SetMaskingPolicySchema(10, 11, latest);
+    let detached = extended.DetachTemporaryTableInfoSchema();
+    assert!(detached.HasMaskingPolicies().unwrap());
+    assert_eq!(
+        detached
+            .MaskingPolicyByTableColumn(11, 7)
+            .unwrap()
+            .unwrap()
+            .id,
+        4
+    );
+    for name in ["old", "stale", "shared", "unrelated"] {
+        assert!(
+            detached
+                .MaskingPolicyByName(&CiString::new(name))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        detached
+            .AllMaskingPolicies()
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+}

@@ -476,3 +476,26 @@ fn kill_polling_and_concurrent_reset_match_go() {
         worker.join().unwrap();
     }
 }
+
+#[test]
+fn injected_deadline_is_group_local_and_inclusive() {
+    let manager = manager_with(vec![]);
+    manager.SetRunawayTimesForTest("g", Some((1234, 1233)));
+    let checker = Checker::NewChecker(
+        manager.clone(),
+        "g".into(),
+        Some(settings(RunawayAction::Kill)),
+        "select 1".into(),
+        "digest".into(),
+        "plan".into(),
+        10,
+    );
+    assert_eq!(manager.test_times("other"), None);
+    assert!(checker.CheckThresholds(None, 0, None).is_none());
+    manager.SetRunawayTimesForTest("g", Some((1234, 1234)));
+    assert!(
+        matches!(checker.CheckThresholds(None,0,None), Some(Error::QueryInterrupted(cause)) if cause.contains("1234"))
+    );
+    manager.SetRunawayTimesForTest("g", None);
+    assert!(manager.test_times("g").is_none());
+}

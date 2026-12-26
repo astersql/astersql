@@ -227,3 +227,18 @@ fn crossks_align_normal_ddl_error_wire_is_structured_and_roundtrips() {
     let decoded = astersql_meta::decode_go_history_job(&wire).unwrap();
     assert_eq!(decoded.error, job.error);
 }
+
+#[test]
+fn policy_transaction_rolls_back_on_transition_but_not_during_cleanup() {
+    use astersql_meta_model::group_3::JobState;
+    use crate::table_mode::masking_step_failed;
+    for state in [
+        JobState::Cancelled,
+        JobState::Cancelling,
+        JobState::Rollingback,
+    ] {
+        assert!(masking_step_failed(false, state));
+    }
+    assert!(!masking_step_failed(true, JobState::Rollingback));
+    assert!(!masking_step_failed(false, JobState::Done));
+}

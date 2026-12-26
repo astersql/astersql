@@ -1017,6 +1017,7 @@ impl ConcreteSession {
             fn drop(&mut self) {
                 self.0.transaction_mdl.clear();
                 self.0.mdl_tables.borrow_mut().clear();
+                self.0.mdl_policy_schemas.borrow_mut().clear();
                 self.0.mdl_databases.borrow_mut().clear();
                 self.0.mdl_metadata_error.borrow_mut().take();
             }
@@ -1586,6 +1587,7 @@ impl ConcreteSession {
         state.transaction_info_schema = Some(transaction_info_schema);
         self.transaction_mdl.clear();
         self.mdl_tables.borrow_mut().clear();
+        self.mdl_policy_schemas.borrow_mut().clear();
         self.mdl_databases.borrow_mut().clear();
         self.mdl_metadata_error.borrow_mut().take();
         state.transaction_related_table_ids.clear();
@@ -6475,6 +6477,7 @@ impl ConcreteSession {
             )));
         }
         *self.active_roles.borrow_mut() = requested;
+        *self.policy_expressions.borrow_mut() = Default::default();
         Ok(())
     }
 
@@ -7996,19 +7999,19 @@ impl ConcreteSession {
                         (None, None)
                     } else if let Ok(version) = value.parse::<u64>() {
                         let context = self.domain.stats_context();
-                        let catalog_version =
-                            self.state
-                                .borrow()
-                                .tso_catalog_versions
-                                .range(..=version)
-                                .next_back()
-                                .map(|(_, catalog_version)| *catalog_version)
-                                .or_else(|| context.has_catalog_version(version).then_some(version))
-                                .or_else(|| {
-                                    self.domain.snapshot_info_schema(version).ok().and_then(
-                                        |schema| u64::try_from(schema.SchemaMetaVersion()).ok(),
-                                    )
-                                });
+                        let catalog_version = self
+                            .state
+                            .borrow()
+                            .tso_catalog_versions
+                            .range(..=version)
+                            .next_back()
+                            .map(|(_, catalog_version)| *catalog_version)
+                            .or_else(|| context.has_catalog_version(version).then_some(version))
+                            .or_else(|| {
+                                self.domain.historical_info_schema(version).ok().and_then(
+                                    |schema| u64::try_from(schema.SchemaMetaVersion()).ok(),
+                                )
+                            });
                         (Some(version), catalog_version)
                     } else {
                         let micros =

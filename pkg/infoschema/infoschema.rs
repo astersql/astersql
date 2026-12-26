@@ -1341,14 +1341,19 @@ pub struct SessionExtendedInfoSchema {
     pub base: Arc<dyn InfoSchema>,
     pub temporary: SessionTables,
     pub mdl_tables: SessionTables,
+    mdl_policy_schemas: HashMap<i64, (i64, Arc<dyn InfoSchema>)>,
 }
 
 impl SessionExtendedInfoSchema {
+    pub fn SetMaskingPolicySchema(&mut self, old_id: i64, table: i64, source: Arc<dyn InfoSchema>) {
+        self.mdl_policy_schemas.insert(table, (old_id, source));
+    }
     pub fn new(base: Arc<dyn InfoSchema>) -> Self {
         Self {
             base,
             temporary: SessionTables::new(),
             mdl_tables: SessionTables::new(),
+            mdl_policy_schemas: HashMap::new(),
         }
     }
     /// Pin complete metadata used under MDL, preserving dropped schema lookup.
@@ -1423,11 +1428,81 @@ impl SessionExtendedInfoSchema {
             base: self.base.clone(),
             temporary: SessionTables::new(),
             mdl_tables: self.mdl_tables.clone(),
+            mdl_policy_schemas: self.mdl_policy_schemas.clone(),
         })
     }
 }
 
 impl InfoSchema for SessionExtendedInfoSchema {
+    fn MaskingPolicyByTableColumn(
+        &self,
+        table: i64,
+        column: i64,
+    ) -> Result<Option<Arc<MaskingPolicyInfo>>, InfoSchemaError> {
+        let schema = self
+            .mdl_policy_schemas
+            .get(&table)
+            .map_or(&self.base, |(_, schema)| schema);
+        schema.MaskingPolicyByTableColumn(table, column)
+    }
+    fn AllMaskingPolicies(&self) -> Result<Vec<Arc<MaskingPolicyInfo>>, InfoSchemaError> {
+        let mut policies = self.base.AllMaskingPolicies()?;
+        if self.mdl_policy_schemas.is_empty() {
+            return Ok(policies);
+        }
+        let replaced: std::collections::HashSet<_> = self
+            .mdl_policy_schemas
+            .iter()
+            .flat_map(|(table, (old, _))| [*table, *old])
+            .collect();
+        policies.retain(|policy| !replaced.contains(&policy.table_id));
+        for (id, (_, schema)) in &self.mdl_policy_schemas {
+            policies.extend(
+                schema
+                    .AllMaskingPolicies()?
+                    .into_iter()
+                    .filter(|p| p.table_id == *id),
+            );
+        }
+        policies.sort_by(|a, b| a.name.lower.cmp(&b.name.lower).then(a.id.cmp(&b.id)));
+        Ok(policies)
+    }
+    fn MaskingPolicyByName(
+        &self,
+        name: &CiString,
+    ) -> Result<Option<Arc<MaskingPolicyInfo>>, InfoSchemaError> {
+        if self.mdl_policy_schemas.is_empty() {
+            return self.base.MaskingPolicyByName(name);
+        }
+        let mut matches = self
+            .AllMaskingPolicies()?
+            .into_iter()
+            .filter(|p| p.name.lower == name.lower);
+        let first = matches.next();
+        Ok(if matches.next().is_some() {
+            None
+        } else {
+            first
+        })
+    }
+    fn HasMaskingPolicies(&self) -> Result<bool, InfoSchemaError> {
+        if self.base.HasMaskingPolicies()? {
+            return Ok(true);
+        }
+        for (_, schema) in self.mdl_policy_schemas.values() {
+            if schema.HasMaskingPolicies()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn InstallMaskingLoader(&self, loader: Arc<dyn MaskingPolicyLoader>) {
+        self.base.InstallMaskingLoader(loader.clone());
+        for (_, source) in self.mdl_policy_schemas.values() {
+            source.InstallMaskingLoader(loader.clone());
+        }
+    }
+
     fn SchemaMetaVersion(&self) -> i64 {
         self.base.SchemaMetaVersion()
     }

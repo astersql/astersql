@@ -460,6 +460,7 @@ fn global_index_batch_rows(
     domain.storage().with_storage(|store| {
         let snapshot = store.GetSnapshot(store.CurrentVersion("global").unwrap());
         let mut executor = BatchPointGetExec {
+            masking: None,
             runtime: GlobalIndexBatch {
                 table,
                 index,

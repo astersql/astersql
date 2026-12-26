@@ -2141,7 +2141,7 @@ impl ConcreteSession {
             || snapshot_database_exists
             || snapshot_read_ts.is_some_and(|read_ts| {
                 self.domain
-                    .snapshot_info_schema(read_ts)
+                    .historical_info_schema(read_ts)
                     .is_ok_and(|schema| {
                         schema
                             .AllSchemas()

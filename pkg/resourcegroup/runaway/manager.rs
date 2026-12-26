@@ -51,6 +51,7 @@ struct WatchEntry {
 
 /// Manager 的内部共享状态。
 struct ManagerInner {
+    test_times: Mutex<HashMap<String, (Timestamp, Timestamp)>>,
     catalog: CatalogRef,
     executor: ExecutorRef,
     server_id: String,
@@ -71,6 +72,19 @@ struct ManagerInner {
 pub struct Manager(Arc<ManagerInner>);
 
 impl Manager {
+    /// Per-manager, per-group injection for deterministic deadline tests.
+    pub fn SetRunawayTimesForTest(&self, group: &str, times: Option<(Timestamp, Timestamp)>) {
+        let mut state = self.0.test_times.lock().unwrap();
+        if let Some(times) = times {
+            state.insert(group.to_owned(), times);
+        } else {
+            state.remove(group);
+        }
+    }
+    pub(crate) fn test_times(&self, group: &str) -> Option<(Timestamp, Timestamp)> {
+        self.0.test_times.lock().unwrap().get(group).copied()
+    }
+
     /// 构造管理器并初始化空同步器与空监视列表。
     pub fn NewRunawayManager(
         catalog: CatalogRef,
@@ -79,6 +93,7 @@ impl Manager {
         system_tables: Arc<dyn SystemTableCatalog>,
     ) -> Self {
         Self(Arc::new(ManagerInner {
+            test_times: Mutex::new(HashMap::new()),
             catalog,
             server_id: server_id.into(),
             syncer: Mutex::new(Syncer::new(executor.clone(), system_tables)),

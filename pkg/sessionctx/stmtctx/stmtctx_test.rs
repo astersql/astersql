@@ -360,3 +360,78 @@ fn explain_context_updates_shared_statement_state_and_resets() {
     assert_eq!(observer.ExplainContext(), (false, false, String::new()));
     assert!(!observer.IsInExplainAnalyzeStmt());
 }
+
+#[test]
+fn masking_diagnostics_distinguish_evaluation_from_planner_warnings() {
+    use task_context::WarnAppender;
+    use std::sync::atomic::Ordering;
+    let sc = NewStmtCtx();
+    sc.SetRedactTxnDiagnostics();
+    assert!(!sc.ReadsMaskedColumn.load(Ordering::Acquire));
+    sc.AppendWarning(errors::NewNoStackError("planner hint"));
+    sc.EvalWarnAppender()
+        .AppendNote(errors::NewNoStackError("secret"));
+    assert_eq!(
+        sc.GetWarnings()[0].Err.as_ref().unwrap().to_string(),
+        "planner hint"
+    );
+    assert_eq!(
+        sc.GetWarnings()[1].Err.as_ref().unwrap().to_string(),
+        HIDDEN
+    );
+    sc.SetRedactDiagnostics();
+    assert!(sc.ReadsMaskedColumn.load(Ordering::Acquire));
+    sc.AppendWarningWithCode(1292, "Truncated incorrect DOUBLE value: 'secret'");
+    let warnings = sc.GetWarnings();
+    let err = warnings[2].Err.as_ref().unwrap();
+    assert!(!err.to_string().contains("secret"));
+    assert_eq!(
+        errors::Cause(Some(err))
+            .unwrap()
+            .downcast_ref::<errors::Error>()
+            .unwrap()
+            .Code(),
+        1292
+    );
+    sc.SetExtraWarnings(warnings.clone());
+    assert!(
+        !sc.GetExtraWarnings()[2]
+            .Err
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("secret")
+    );
+    sc.SetWarnings(warnings.clone());
+    sc.AppendWarnings(warnings);
+    assert!(
+        !sc.GetWarnings()[5]
+            .Err
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("secret")
+    );
+    sc.ResetMaskingDiagnostics();
+    assert_eq!(
+        sc.RedactExecError(errors::NewNoStackError("visible"))
+            .to_string(),
+        "visible"
+    );
+}
+
+#[test]
+fn masking_checks_follow_saved_logical_plan_state() {
+    let sc = NewStmtCtx();
+    let check = MaskingPolicyCheck {
+        PolicyID: 1,
+        TableID: 2,
+        ColumnID: 3,
+        Operation: 4,
+    };
+    sc.MaskingPolicyChecks.lock().unwrap().push(check);
+    let saved = sc.SaveLogicalPlanBuildState();
+    sc.MaskingPolicyChecks.lock().unwrap().clear();
+    sc.RestoreLogicalPlanBuildState(&saved);
+    assert_eq!(*sc.MaskingPolicyChecks.lock().unwrap(), vec![check]);
+}

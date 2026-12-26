@@ -3953,3 +3953,167 @@ fn masking_union_requires_the_same_direct_policy_column() {
         assert!(session.execute(&sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn masking_rejects_unsafe_results_before_evaluation_and_masks_predicate_values() {
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    session
+        .execute("INSERT INTO test.normal_ddl_target VALUES (1,'secret')")
+        .unwrap();
+    session.execute("CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS MASK_FULL(payload) ENABLE").unwrap();
+    for (expr, shape) in [
+        ("group_concat(payload)", "aggregate"),
+        ("max(payload) over ()", "window function"),
+        ("(select t.payload)", "scalar subquery"),
+        ("concat(payload,rand())", "mutable expression"),
+        ("@a:=payload", "user variable assignment"),
+        ("get_lock(payload,0)", "GET_LOCK"),
+        ("last_insert_id(payload)", "LAST_INSERT_ID"),
+    ] {
+        let query = format!("SELECT {expr} FROM test.normal_ddl_target t");
+        let err = session
+            .execute(&query)
+            .err()
+            .expect("unpreservable result")
+            .to_string();
+        assert!(err.contains(shape), "{query}: {err}");
+    }
+    for (expr, expected) in [
+        ("max(payload)", "XXXXXX"),
+        ("min(payload)", "XXXXXX"),
+        ("payload", "XXXXXX"),
+    ] {
+        let query = format!("SELECT {expr} FROM test.normal_ddl_target");
+        assert_eq!(
+            session.execute(&query).unwrap()[0].Next().unwrap().unwrap(),
+            [expected]
+        );
+    }
+    for (left, found) in [("payload", false), ("'XXXXXX'", true)] {
+        let query = format!(
+            "SELECT id FROM test.normal_ddl_target WHERE {left}=(SELECT payload FROM test.normal_ddl_target WHERE id=1)"
+        );
+        assert_eq!(
+            session.execute(&query).unwrap()[0]
+                .Next()
+                .unwrap()
+                .is_some(),
+            found
+        );
+    }
+}
+#[test]
+fn show_create_uses_current_masking_status_and_skips_dropped_policy() {
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    for (sql, status) in [
+        (
+            "CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS MASK_FULL(payload) ENABLE",
+            "ENABLED",
+        ),
+        (
+            "ALTER TABLE test.normal_ddl_target DISABLE MASKING POLICY p",
+            "DISABLED",
+        ),
+        (
+            "ALTER TABLE test.normal_ddl_target DROP MASKING POLICY p",
+            "",
+        ),
+    ] {
+        session.execute(sql).unwrap();
+        let row = session
+            .execute("SHOW CREATE TABLE test.normal_ddl_target")
+            .unwrap()[0]
+            .Next()
+            .unwrap()
+            .unwrap();
+        if status.is_empty() {
+            assert!(!row[1].contains("MASKING POLICY"));
+        } else {
+            assert!(row[1].contains(&format!(" /* MASKING POLICY `p` {status} */")));
+        }
+    }
+}
+
+#[test]
+fn masking_bootstrap_failure_can_be_retried() {
+    let f = Fixture::new();
+    let guard = astersql_testkit_testfailpoint::enable(
+        "github.com/pingcap/tidb/pkg/session/mockInitBootstrapDependentTablesError",
+        "return(true)",
+    );
+    let error = super::session::init_bootstrap_dependent_tables(&f.domain, Some(279)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("mock init bootstrap dependent tables error")
+    );
+    drop(guard);
+    super::session::init_bootstrap_dependent_tables(&f.domain, Some(279)).unwrap();
+}
+#[test]
+fn masking_explain_for_connection_keeps_owner_redaction() {
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    session.execute("CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS MASK_FULL(payload) ENABLE").unwrap();
+    session
+        .execute("SELECT payload FROM test.normal_ddl_target WHERE id=728139")
+        .unwrap();
+    let sql = format!("EXPLAIN FOR CONNECTION {}", session.connection_id());
+    let mut plan = session.execute(&sql).unwrap().remove(0);
+    let row = plan.Next().unwrap().unwrap();
+    assert!(!row.join(" ").contains("728139"));
+}
+
+#[test]
+fn mdl_only_rebinds_when_a_new_column_id_becomes_public() {
+    let mut old = astersql_meta_model::TableInfo::default();
+    old.UpdateTS = 10;
+    old.Columns.push(astersql_meta_model::ColumnInfo {
+        ID: 1,
+        State: astersql_meta_model::StatePublic,
+        ..Default::default()
+    });
+    old.Columns.push(astersql_meta_model::ColumnInfo {
+        ID: 2,
+        State: astersql_meta_model::StateWriteOnly,
+        ..Default::default()
+    });
+    let mut next = old.clone();
+    next.UpdateTS = 11;
+    assert!(!super::session::has_new_column_id(&old, &next));
+    next.Columns[1].State = astersql_meta_model::StatePublic;
+    assert!(super::session::has_new_column_id(&old, &next));
+    next.UpdateTS = 10;
+    assert!(!super::session::has_new_column_id(&old, &next));
+}
+
+#[test]
+fn masking_tracks_cte_aliases_and_qualified_join_sources() {
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    session
+        .execute("INSERT INTO test.normal_ddl_target VALUES (1,'secret')")
+        .unwrap();
+    session.execute("CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS MASK_FULL(payload) ENABLE").unwrap();
+    for query in [
+        "WITH c(v) AS (SELECT payload FROM test.normal_ddl_target), d(w) AS (SELECT v FROM c) SELECT w FROM d",
+        "SELECT d.v FROM (SELECT payload AS v FROM test.normal_ddl_target) d",
+    ] {
+        assert_eq!(
+            session.execute(query).unwrap()[0].Next().unwrap().unwrap(),
+            ["XXXXXX"],
+            "{query}"
+        );
+    }
+    let query = "SELECT a.payload, b.payload FROM test.normal_ddl_target a JOIN (SELECT id, id AS payload FROM test.normal_ddl_target) b ON a.id=b.id";
+    assert_eq!(
+        session.execute(query).unwrap()[0].Next().unwrap().unwrap(),
+        ["XXXXXX", "1"]
+    );
+}

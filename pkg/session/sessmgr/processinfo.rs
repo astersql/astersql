@@ -217,6 +217,30 @@ impl Drop for ReferenceGuard<'_> {
 }
 
 impl ProcessInfo {
+    /// Preserve a finished plan across the transition to Sleep. A masked plan
+    /// is exclusively represented by rows rendered by its owner.
+    pub fn SetPlanSnapshot(
+        &mut self,
+        masked: bool,
+        binary: String,
+        rows: Vec<Vec<String>>,
+        previous: Option<&ProcessInfo>,
+    ) {
+        if !masked
+            && binary.is_empty()
+            && rows.is_empty()
+            && let Some(old) = previous
+        {
+            self.RedactPlanValues = old.RedactPlanValues;
+            self.BriefBinaryPlan = old.BriefBinaryPlan.clone();
+            self.PlanExplainRows = old.PlanExplainRows.clone();
+            return;
+        }
+        self.RedactPlanValues = masked;
+        self.BriefBinaryPlan = if masked { String::new() } else { binary };
+        self.PlanExplainRows = rows;
+    }
+
     /// Clone returns the same shallow snapshot copy as Go's `cp := *pi`.
     /// 浅拷贝快照，与 Go 对结构体解引用赋值行为一致。
     pub fn Clone(&self) -> ProcessInfo {

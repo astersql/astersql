@@ -121,6 +121,7 @@ pub struct selectResult<S: ResponseSource> {
     concurrency: usize,
     extra_concurrency: usize,
     pub runtime_stats: selectResultRuntimeStats,
+    pub(crate) warning_sink: Option<crate::WarningSink>,
     stats_context: Option<ResultStatsContext>,
     raw_scan: execdetails::util::ScanDetail,
     close_error: Option<DistSqlError>,
@@ -137,6 +138,7 @@ impl<S: ResponseSource + 'static> selectResult<S> {
             concurrency,
             extra_concurrency: 0,
             runtime_stats: selectResultRuntimeStats::default(),
+            warning_sink: None,
             stats_context: None,
             raw_scan: execdetails::util::ScanDetail::default(),
             close_error: None,
@@ -179,6 +181,11 @@ impl<S: ResponseSource + 'static> selectResult<S> {
         self.runtime_stats.response_count += 1;
         self.runtime_stats.scanned_keys += response.scanned_keys;
         self.runtime_stats.warning_count += response.warnings.len();
+        if let Some(append) = &self.warning_sink {
+            for warning in &response.warnings {
+                append(warning.code, &warning.message);
+            }
+        }
         if let Some(context) = &self.stats_context {
             if context
                 .mpp_reports_directly

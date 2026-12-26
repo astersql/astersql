@@ -244,7 +244,7 @@ impl SessionBackend for MockBackend {
     }
 
     /// 构造带 snapshot_ts 的桩 InfoSchema。
-    fn snapshot_info_schema(&self, ts: u64) -> Result<InfoSchema, Error> {
+    fn historical_info_schema(&self, ts: u64) -> Result<InfoSchema, Error> {
         self.calls
             .lock()
             .expect("mock backend calls lock poisoned")

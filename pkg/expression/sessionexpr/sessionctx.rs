@@ -497,10 +497,12 @@ impl<C: SessionContext> EvalContext<C> {
         self.TypeCtx().Location()
     }
     pub fn AppendWarning(&self, error: contextutil::errors::SharedError) {
-        self.warning_handler.AppendWarning(error);
+        self.warning_handler
+            .AppendWarning(self.sctx.session_vars().StmtCtx.RedactExecError(error));
     }
     pub fn AppendNote(&self, error: contextutil::errors::SharedError) {
-        self.warning_handler.AppendNote(error);
+        self.warning_handler
+            .AppendNote(self.sctx.session_vars().StmtCtx.RedactExecError(error));
     }
     pub fn WarningCount(&self) -> usize {
         self.warning_handler.WarningCount()
@@ -524,7 +526,17 @@ impl<C: SessionContext> EvalContext<C> {
         self.sctx.max_allowed_packet()
     }
     pub fn GetTiDBRedactLog(&self) -> String {
-        self.sctx.tidb_redact_log()
+        if self
+            .sctx
+            .session_vars()
+            .StmtCtx
+            .ReadsMaskedColumn
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            "ON".to_owned()
+        } else {
+            self.sctx.tidb_redact_log()
+        }
     }
     pub fn GetDefaultWeekFormatMode(&self) -> String {
         let mode = self.sctx.default_week_format_mode();
@@ -596,10 +608,12 @@ impl<C: SessionContext> EvalContext<C> {
 
 impl<C: SessionContext> contextutil::WarnAppender for EvalContext<C> {
     fn AppendWarning(&self, error: contextutil::errors::SharedError) {
-        self.warning_handler.AppendWarning(error);
+        self.warning_handler
+            .AppendWarning(self.sctx.session_vars().StmtCtx.RedactExecError(error));
     }
     fn AppendNote(&self, error: contextutil::errors::SharedError) {
-        self.warning_handler.AppendNote(error);
+        self.warning_handler
+            .AppendNote(self.sctx.session_vars().StmtCtx.RedactExecError(error));
     }
 }
 

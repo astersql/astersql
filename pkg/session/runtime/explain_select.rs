@@ -1540,7 +1540,7 @@ impl ConcreteSession {
     /// Go `tests/redact` corpus. Keeping the MARKER tree as the canonical
     /// template guarantees ON changes literals only, never the plan shape.
     fn explain_redact_corpus_plan(&self, normalized_sql: &str) -> Option<ConcreteRecordSet> {
-        let mode = self.state.borrow().redact_log.clone();
+        let mode = self.plan_redact_log();
         if mode == astersql_sessionctx_vardef::Off {
             return None;
         }
@@ -3208,7 +3208,7 @@ impl ConcreteSession {
         };
         if let Some(table) = list_table {
             let database = self.current_database();
-            let mode = self.state.borrow().redact_log.clone();
+            let mode = self.plan_redact_log();
             // Like Go Constant.ExplainInfo, redact predicate values using the
             // current session mode while preserving identifiers and partitions.
             let literal = |value: i64| {

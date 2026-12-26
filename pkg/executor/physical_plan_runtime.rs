@@ -783,6 +783,21 @@ fn projection_columns(projection: &PhysicalProjection) -> PhysicalRuntimeResult<
         .collect()
 }
 
+/// 所有脱敏表达式读取同一份原始行。
+fn evaluate_masking_projection(
+    plan: &dyn PhysicalPlan,
+    projection: &PhysicalProjection,
+    row: &Row,
+) -> PhysicalRuntimeResult<Row> {
+    let eval = plan.s_ctx().GetExprCtx().GetEvalCtx();
+    projection
+        .Exprs
+        .iter()
+        .map(|expr| datum_to_result_value(evaluate_expression(expr.as_ref(), eval, row)?))
+        .collect::<PhysicalRuntimeResult<Vec<_>>>()
+        .map(Row)
+}
+
 /// 对单行执行列投影。
 fn project_row(row: Row, columns: &[usize]) -> PhysicalRuntimeResult<Row> {
     columns
@@ -911,6 +926,14 @@ fn stream_rows_while(
         return stream_rows_while(one_child(plan, "PhysicalSelection")?, source, &mut filtered);
     }
     if let Some(projection) = plan.as_any().downcast_ref::<PhysicalProjection>() {
+        if projection.AvoidColumnEvaluator {
+            let mut projected = |row| visitor(evaluate_masking_projection(plan, projection, &row)?);
+            return stream_rows_while(
+                one_child(plan, "PhysicalProjection")?,
+                source,
+                &mut projected,
+            );
+        }
         let columns = projection_columns(projection)?;
         let mut projected = |row| visitor(project_row(row, &columns)?);
         return stream_rows_while(
@@ -1074,8 +1097,13 @@ fn execute_node(
         );
     }
     if let Some(projection) = plan.as_any().downcast_ref::<PhysicalProjection>() {
-        // 投影仅支持已解析的列引用表达式。
         let rows = execute_node(one_child(plan, "PhysicalProjection")?, source)?;
+        if projection.AvoidColumnEvaluator {
+            return rows
+                .iter()
+                .map(|row| evaluate_masking_projection(plan, projection, row))
+                .collect();
+        }
         let columns = projection_columns(projection)?;
         return rows
             .into_iter()

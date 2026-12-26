@@ -244,6 +244,8 @@ fn test_context(client: Arc<dyn production::KvClient>) -> production::DistSQLCon
     production::DistSQLContext {
         client,
         original_sql: String::new(),
+        select_request_hook: None,
+        warning_sink: None,
         lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
@@ -272,6 +274,8 @@ fn go_merge_42_select_keeps_explicit_and_query_limiters_independent() {
     let context = production::DistSQLContext {
         client: client.clone(),
         original_sql: String::new(),
+        select_request_hook: None,
+        warning_sink: None,
         lock_event_logger: None,
         query_cop_store_limiter: Some(query_limiter.clone()),
         exec_details: None,
@@ -620,6 +624,8 @@ fn select_sends_request_and_returns_all_rows() {
     let context = production::DistSQLContext {
         client: Arc::new(client),
         original_sql: String::new(),
+        select_request_hook: None,
+        warning_sink: None,
         lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
@@ -666,6 +672,8 @@ fn select_with_runtime_stats_preserves_request_behavior() {
     let context = production::DistSQLContext {
         client: Arc::new(client),
         original_sql: String::new(),
+        select_request_hook: None,
+        warning_sink: None,
         lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
@@ -782,6 +790,8 @@ fn tiflash_metadata_matches_go_sentinel_and_quota_rules() {
     let context = production::DistSQLContext {
         client: Arc::new(TestClient { responses: vec![] }),
         original_sql: String::new(),
+        select_request_hook: None,
+        warning_sink: None,
         lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
@@ -823,6 +833,8 @@ fn encode_type_requires_chunk_flag_and_records_system_endian() {
     let context = production::DistSQLContext {
         client: Arc::new(TestClient { responses: vec![] }),
         original_sql: String::new(),
+        select_request_hook: None,
+        warning_sink: None,
         lock_event_logger: None,
         query_cop_store_limiter: None,
         exec_details: None,
@@ -896,4 +908,52 @@ fn port_74dc8d6e87_analyze_uses_backend_scan_bytes() {
         assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(coll.lock().unwrap().GetAnalyzeScanBytes(42), Some(123.0));
     }
+}
+
+#[test]
+fn select_request_hook_includes_internal_and_restricted_requests() {
+    for (internal, restricted) in [(false, false), (true, false), (true, true), (false, true)] {
+        let client = Arc::new(CapturingClient {
+            request: Mutex::new(None),
+        });
+        let mut ctx = test_context(client.clone());
+        ctx.in_restricted_sql = restricted;
+        ctx.select_request_hook = Some(Arc::new(|request| request.concurrency = 37));
+        let mut request = production_request(RequestType::Dag);
+        if internal {
+            request.request_source = "internal".into();
+        }
+        production::Select(&ctx, &request, &[])
+            .unwrap()
+            .Close()
+            .unwrap();
+        assert_eq!(
+            client.request.lock().unwrap().as_ref().unwrap().concurrency,
+            37
+        );
+    }
+}
+#[test]
+fn store_warning_preserves_mysql_code_after_formatting() {
+    let mut ctx = test_context(Arc::new(TestClient {
+        responses: vec![Ok(SelectResponse {
+            warnings: vec![StoreWarning {
+                code: 1292,
+                message: "formatted".into(),
+            }],
+            ..Default::default()
+        })],
+    }));
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let saved = warnings.clone();
+    ctx.warning_sink = Some(Arc::new(move |code, message| {
+        saved.lock().unwrap().push((code, message.to_owned()))
+    }));
+    let mut result = production::Select(&ctx, &production_request(RequestType::Dag), &[]).unwrap();
+    result.Next(&mut Vec::new(), 1).unwrap();
+    result.Close().unwrap();
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        vec![(1292, String::from("formatted"))]
+    );
 }

@@ -12,6 +12,8 @@ extern crate self as astersql_sessionctx_stmtctx;
 
 /// 语句上下文核心实现（对应 Go `stmtctx` 包）。
 mod stmtctx;
+mod masking_diagnostics;
+pub use masking_diagnostics::*;
 pub use stmtctx::*;
 
 /// 规划器相关状态的迁移期单元测试（hint 交换、统计加载等）。

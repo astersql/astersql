@@ -85,3 +85,14 @@ fn test_process_info_shallow_cp() {
     assert_eq!(cp.RedactSQL, info.RedactSQL);
     assert_eq!(cp.SessionAlias, info.SessionAlias);
 }
+
+#[test]
+fn sleeping_process_keeps_only_redacted_owner_rows() {
+    let mut running = crate::ProcessInfo::default();
+    running.SetPlanSnapshot(true, "raw".into(), vec![vec!["handle:?".into()]], None);
+    let mut sleeping = crate::ProcessInfo::default();
+    sleeping.SetPlanSnapshot(false, String::new(), vec![], Some(&running));
+    assert!(sleeping.RedactPlanValues);
+    assert!(sleeping.BriefBinaryPlan.is_empty());
+    assert_eq!(sleeping.PlanExplainRows, running.PlanExplainRows);
+}

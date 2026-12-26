@@ -1152,7 +1152,7 @@ impl ConcreteSession {
             return Err(SessionError::new("subquery expression is not a query"));
         };
         Query
-            .with_node(|node| self.execute_insert_select_node_with_outer(node, Some(outer)))
+            .with_node(|node| self.predicate_query(node, outer))
             .unwrap_or_else(|| Err(SessionError::new("subquery query is unavailable")))
     }
 
@@ -1746,6 +1746,24 @@ impl ConcreteSession {
         row: &HashMap<String, Option<String>>,
         group_rows: Option<&[HashMap<String, Option<String>>]>,
     ) -> SessionResult<Option<String>> {
+        if self.sql_dialect() == ast::SqlDialect::MySQL
+            && let ast::ExprKind::Function { FnName, Args, .. } = &expression.Kind
+            && FnName.L == "current_role"
+            && Args.is_empty()
+        {
+            let mut roles = self
+                .active_roles
+                .borrow()
+                .iter()
+                .map(|role| format!("`{}`@`{}`", role.Username, role.Hostname))
+                .collect::<Vec<_>>();
+            roles.sort();
+            return Ok(Some(if roles.is_empty() {
+                "NONE".into()
+            } else {
+                roles.join(",")
+            }));
+        }
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
             if let Some(declaration) = self.pg_resolve_declared_function(expression, &[])? {
                 let ast::ExprKind::Function { Args, .. } = &expression.Kind else {

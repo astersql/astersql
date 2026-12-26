@@ -127,7 +127,7 @@ impl ConcreteSession {
                             reason.to_owned(),
                         ]
                     },
-                    RedactMode: self.state.borrow().redact_log.clone(),
+                    RedactMode: self.plan_redact_log(),
                 }
                 .to_string(),
             )

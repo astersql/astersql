@@ -1221,6 +1221,18 @@ impl SessionVars {
         self.SetPrevTraceID(Vec::new());
     }
     /// 按 Hint 变量 → 会话 map → Hint 钩子顺序读取系统变量。
+    pub fn PlanRedactLog(&self) -> String {
+        if self
+            .StmtCtx
+            .ReadsMaskedColumn
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return "ON".into();
+        }
+        self.GetSystemVar("tidb_redact_log")
+            .unwrap_or_else(|| "OFF".into())
+    }
+
     pub fn GetSystemVar(&self, name: &str) -> Option<String> {
         if name.eq_ignore_ascii_case(vardef::TiDBEnableTiKVShortCircuitExpression) {
             return Some(crate::BoolToOnOff(self.EnableTiKVShortCircuitExpression()).to_owned());

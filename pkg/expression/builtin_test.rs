@@ -550,3 +550,13 @@ pub fn get_varchar_con() {
     // Go: return varcharCon.Clone()
     // Go: }
 }
+
+#[test]
+fn current_role_without_roles_still_has_not_null_type() {
+    use crate::expression_builtin::{SimpleBuildContext, newBaseBuiltinFuncWithTp, mysql, types};
+    let ctx = SimpleBuildContext::new(1);
+    let mut built =
+        newBaseBuiltinFuncWithTp(Some(&ctx), "current_role", Vec::new(), types::ETString, &[])
+            .unwrap();
+    assert!(mysql::HasNotNullFlag(built.getRetTp().GetFlag()));
+}

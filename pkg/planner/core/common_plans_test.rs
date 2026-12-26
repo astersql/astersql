@@ -304,3 +304,14 @@ fn port_59bfe3daab_compare_plan_privileges_schema_and_preprocess() {
     assert!(!preprocessor.Enter(&node));
     assert!(preprocessor.Leave(&node));
 }
+
+#[test]
+fn owner_plan_rows_are_an_independent_snapshot() {
+    let mut plan = PlanNode::New(1, PlanKind::TableScan { table: "t".into() }, vec![]);
+    plan.operator_info = "range:[?,?]".into();
+    let rows = crate::GetExplainRowsForPlan(Some(&plan));
+    plan.operator_info = "secret".into();
+    assert!(!rows.is_empty());
+    assert!(!format!("{rows:?}").contains("secret"));
+    assert!(crate::GetExplainRowsForPlan(None).is_empty());
+}

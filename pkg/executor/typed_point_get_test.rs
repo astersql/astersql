@@ -545,3 +545,44 @@ fn go_merge_187_runtime_evidence_bridge_point_rebind() {
     );
     point.Close().unwrap();
 }
+
+#[test]
+fn masked_point_get_and_batch_evaluate_against_original_rows() {
+    let retriever = Arc::new(MemoryRetriever::default());
+    let (key, data) = encode_row(100, 9, 45, "indexed row");
+    retriever.Put(key, data);
+    let mut plan = astersql_planner_core_operator_physicalop::PointGetPlan::New(
+        crate::physical_plan_runtime_test::context(),
+    );
+    plan.TblInfo = Some(astersql_meta_model::TableInfo {
+        ID: 100,
+        Columns: columns(),
+        ..Default::default()
+    });
+    plan.Handle = Some(9);
+    plan.Columns = columns();
+    plan.MaskingExprs = vec![Some(Box::new(astersql_expression::NewInt64Const(77)))];
+    let mut point = crate::builder::BuildTypedPointGet(&plan, retriever, 2, 2).unwrap();
+    point.Open().unwrap();
+    let mut output = point.NewChunk();
+    point.Next(&mut output).unwrap();
+    assert_eq!(output.GetRow(0).GetInt64(0), 77);
+    output.AppendDatum(0, &astersql_types::datum::NewIntDatum(8));
+    let mut next = point.NewChunk();
+    let eval = plan.GetCtx().GetExprCtx().GetEvalCtx();
+    use crate::typed_point_get::apply_masking_exprs;
+    assert!(
+        apply_masking_exprs(eval, point.Schema(), &[None, None], &mut output, &mut next).is_err()
+    );
+    assert_eq!(output.GetRow(1).GetInt64(0), 8);
+    apply_masking_exprs(
+        eval,
+        point.Schema(),
+        &plan.MaskingExprs,
+        &mut output,
+        &mut next,
+    )
+    .unwrap();
+    assert_eq!(output.NumRows(), 2);
+    assert_eq!(output.GetRow(1).GetInt64(0), 77);
+}

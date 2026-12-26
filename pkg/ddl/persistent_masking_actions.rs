@@ -92,7 +92,7 @@ pub(crate) fn write_policy(
     sql: &str,
     label: &str,
 ) -> Result<(), String> {
-    context.mark_must_rollback_transaction_on_error();
+    context.mark_masking_policy_transaction();
     context.query(sql, label).map(|_| ())
 }
 

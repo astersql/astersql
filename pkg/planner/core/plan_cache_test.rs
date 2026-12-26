@@ -268,3 +268,14 @@ fn test_get_plan_from_plan_cache_commit_032f17c() {
     assert_eq!(stmt.PointGet.TakeExecutor(), Some(()));
     assert_eq!(check(false), Err(1142));
 }
+
+#[test]
+fn masking_checks_are_accounted_in_plan_cache() {
+    let mut value = crate::NewPlanCacheValueForTest(10);
+    let base = crate::NewPlanCacheValueForTest(10).MemoryUsage();
+    value.masking_policy_checks = vec![stmtctx_dependency::MaskingPolicyCheck::default(); 4];
+    assert!(
+        value.MemoryUsage()
+            >= base + 4 * std::mem::size_of::<stmtctx_dependency::MaskingPolicyCheck>() as i64
+    );
+}

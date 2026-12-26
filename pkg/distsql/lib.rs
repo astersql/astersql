@@ -222,7 +222,7 @@ pub struct SelectResponse {
     /// 本批行数据（每行若干字符串列，测试用简化表示）。
     pub rows: Vec<Vec<String>>,
     /// 本批告警消息。
-    pub warnings: Vec<String>,
+    pub warnings: Vec<StoreWarning>,
     /// 本批扫描 key 数。
     pub scanned_keys: u64,
     /// 若存在则表示本批失败原因。
@@ -409,3 +409,27 @@ mod request_builder_test;
 #[cfg(test)]
 #[path = "select_result_test.rs"]
 mod select_result_test;
+
+/// Warning identity is needed after store-side message formatting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoreWarning {
+    pub code: u16,
+    pub message: String,
+}
+impl From<&str> for StoreWarning {
+    fn from(message: &str) -> Self {
+        Self {
+            code: 1105,
+            message: message.into(),
+        }
+    }
+}
+impl From<String> for StoreWarning {
+    fn from(message: String) -> Self {
+        Self {
+            code: 1105,
+            message,
+        }
+    }
+}
+pub type WarningSink = std::sync::Arc<dyn Fn(u16, &str) + Send + Sync>;

@@ -8,6 +8,8 @@ publish.workspace = true
 path = "lib.rs"
 
 [dependencies]
+astersql-errno = { path = "../../errno" }
+regex = "1"
 chrono-tz = "0.10"
 task-context = { package = "astersql-util-context", path = "../../util/context" }
 task-errctx = { package = "astersql-errctx", path = "../../errctx" }

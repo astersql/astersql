@@ -124,7 +124,7 @@ impl ConcreteSession {
             self.state.borrow_mut().last_explain_for_rows = None;
             return;
         };
-        let equality = select
+        let mut equality = select
             .Where
             .as_ref()
             .and_then(|predicate| match &predicate.Kind {
@@ -146,6 +146,14 @@ impl ConcreteSession {
                 _ => None,
             })
             .unwrap_or_else(|| (String::new(), "?".to_owned()));
+        if self
+            .session_vars
+            .StmtCtx
+            .ReadsMaskedColumn
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            equality.1 = "?".to_owned();
+        }
         let row_count = result.rows.len();
         let database = if source.Source.Schema.L.is_empty() {
             self.current_database()

@@ -205,3 +205,13 @@ fn create_schema_with_info_preserves_complete_metadata() {
     assert_eq!(tracked.Charset, "latin1");
     assert_eq!(tracked.Collate, "latin1_bin");
 }
+
+#[test]
+fn schema_comparison_ignores_only_masking_annotations() {
+    let sql = "a int /* MASKING POLICY `p` ENABLED */, b text /* MASKING POLICY `q
+2` DISABLED */ COMMENT 'visible'";
+    assert_eq!(
+        crate::checker::normalize_show_create_table(sql.into(), false),
+        "a int, b text COMMENT 'visible'"
+    );
+}
