@@ -105,6 +105,9 @@ pub fn ExplainForConnection<P: ExplainForConnectionProvider>(
 /// required so adapters cannot accidentally skip Open/Next/Close behavior.
 /// EXPLAIN ANALYZE 子执行器适配：Open/Next/Close 等必须全部实现。
 pub trait ExplainAnalyzeExecutor: Send {
+    fn FoundRows(&self) -> Option<u64> {
+        None
+    }
     fn Open(&mut self, ctx: ExplainContext) -> Result<(), errors::SharedError>;
     fn Next(
         &mut self,
@@ -204,6 +207,14 @@ pub struct ExplainExec {
 }
 
 impl ExplainExec {
+    pub fn FoundRows(&self) -> Option<u64> {
+        if self.explain.Analyze() {
+            self.analyzeExec.as_ref()?.FoundRows()
+        } else {
+            None
+        }
+    }
+
     // Open：ANALYZE 时转发到子执行器 Open。
     // Open implements the Executor Open interface.
     pub fn Open(&mut self, ctx: ExplainContext) -> Result<(), errors::SharedError> {

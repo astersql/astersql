@@ -87,6 +87,54 @@ pub(crate) fn BuildBorrowedResultSetNode(
     ctx: &dyn crate::context::Context,
     node: &dyn crate::ast::Node,
 ) -> Result<logicalop::LogicalPlanRef, expression::Error> {
+    crate::calc_found_rows::CheckSQLCalcFoundRows(node)
+        .map_err(|err| expression::errors::New(err.to_string()))?;
+    let mut count = None;
+    if let Some(select) = node.as_any().downcast_ref::<crate::ast::SelectStmt>()
+        && select.SelectStmtOpts.CalcFoundRows
+    {
+        let mut unlimited = crate::copy_select_clauses(select);
+        unlimited.SelectStmtOpts.CalcFoundRows = false;
+        unlimited.Limit = None;
+        unlimited.OrderBy.clear();
+        if !select_aggregate_nodes(select).is_empty()
+            && select_aggregate_nodes(&unlimited).is_empty()
+            && select.GroupBy.is_empty()
+        {
+            unlimited.OrderBy = select.OrderBy.clone();
+        }
+        let source = BuildBorrowedResultSetNode(builder, ctx, &unlimited)?;
+        builder.handleHelper.popMap();
+        let mut count_select = crate::ast::SelectStmt::default();
+        let mut expr = crate::ast::ExprNode::IntValue(1);
+        expr.Kind = crate::ast::ExprKind::AggregateFunction {
+            Name: "count".into(),
+            Args: vec![],
+            Distinct: false,
+            Order: vec![],
+            Filter: None,
+        };
+        count_select.Fields.Fields.push(crate::ast::SelectField {
+            Expr: Some(expr),
+            ..Default::default()
+        });
+        let offset = select.QueryBlockOffset as i32;
+        let aggregate = build_select_aggregation(builder, &count_select, source, None, offset)?;
+        let col = aggregate.Schema().Columns[0].Clone();
+        let mut projection = logicalop::LogicalProjection {
+            Exprs: vec![Box::new(col.Clone())],
+            ..Default::default()
+        }
+        .Init(builder.ctx.clone(), offset);
+        projection.SetSchema(expression::NewSchema(vec![col]));
+        projection.SetOutputNames(expression::types::NameSlice(vec![
+            aggregate.OutputNames().0[0].clone(),
+        ]));
+        projection.SetChildren(vec![aggregate]);
+        count = Some(Box::new(projection) as logicalop::LogicalPlanRef);
+        builder.colMapper.clear();
+        builder.correlatedAggMapper.clear();
+    }
     builder.handleHelper.pushMap();
     // A subquery is built through this same callback.  Preserve the CTEs that
     // are visible in its outer query while isolating any CTEs declared by the
@@ -96,6 +144,7 @@ pub(crate) fn BuildBorrowedResultSetNode(
     let plan_result = build_query_node_with_ctes(builder, ctx, node, &mut ctes);
     builder.runtimeCTEs = previous_ctes;
     let mut plan = plan_result?;
+    plan.base_mut().found_rows_plan = count;
     // Go runs RecheckCTE after the complete logical tree has been built.  The
     // outermost marker controls whether predicates from CTE consumers may be
     // collected into the shared seed plan.

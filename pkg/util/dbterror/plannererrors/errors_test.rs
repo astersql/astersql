@@ -34,6 +34,7 @@ fn TestError() {
         &*ErrWrongParamCount,
         &*ErrSchemaChanged,
         &*ErrTablenameNotAllowedHere,
+        &*ErrCantUseOptionHere,
         &*ErrNotSupportedYet,
         &*ErrWrongUsage,
         &*ErrUnknownTable,

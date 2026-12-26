@@ -210,6 +210,8 @@ mod inference_test;
 #[cfg(test)]
 mod metadata_table_test;
 mod source;
+#[cfg(test)]
+mod sql_calc_found_rows_test;
 mod statistics;
 pub(crate) mod system_query;
 mod transaction;

@@ -1312,9 +1312,9 @@ fn go_test_session_statement_counters_and_retry_reset() {
         statement.AddRecordRows(1);
         assert_eq!(statement.RecordRows(), 2);
 
-        statement.AddFoundRows(1);
+        statement.SetFoundRows(1);
         assert_eq!(statement.FoundRows(), 1);
-        statement.AddFoundRows(1);
+        statement.SetFoundRows(2);
         assert_eq!(statement.FoundRows(), 2);
 
         statement.AddUpdatedRows(1);

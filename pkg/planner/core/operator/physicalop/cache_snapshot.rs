@@ -322,6 +322,7 @@ pub enum CachedPlan {
     Projection(Box<CachedProjection>),
     TopN(Box<CachedTopN>),
     Limit(Box<CachedLimit>),
+    CalcFoundRows(Box<CachedSchemaProducer>),
     SelectLock(Box<CachedSelectLock>),
     StreamAgg(Box<CachedStreamAgg>),
     HashAgg(Box<CachedHashAgg>),
@@ -429,6 +430,11 @@ impl CachedPlan {
         if let Some(value) = plan.as_any().downcast_ref::<PhysicalTopN>() {
             return Ok(Self::TopN(Box::new(CachedTopN::capture(value)?)));
         }
+        if let Some(value) = plan.as_any().downcast_ref::<crate::PhysicalCalcFoundRows>() {
+            return Ok(Self::CalcFoundRows(Box::new(
+                CachedSchemaProducer::try_from_producer(&value.PhysicalSchemaProducer)?,
+            )));
+        }
         if let Some(value) = plan.as_any().downcast_ref::<PhysicalLimit>() {
             return Ok(Self::Limit(Box::new(CachedLimit::capture(value)?)));
         }
@@ -487,6 +493,9 @@ impl CachedPlan {
             Self::Selection(plan) => Ok(Box::new(plan.restore(context)?)),
             Self::Projection(plan) => Ok(Box::new(plan.restore(context)?)),
             Self::TopN(plan) => Ok(Box::new(plan.restore(context)?)),
+            Self::CalcFoundRows(plan) => Ok(Box::new(crate::PhysicalCalcFoundRows {
+                PhysicalSchemaProducer: plan.restore(context)?,
+            })),
             Self::Limit(plan) => Ok(Box::new(plan.restore(context)?)),
             Self::SelectLock(plan) => Ok(Box::new(plan.restore(context)?)),
             Self::StreamAgg(plan) => Ok(Box::new(plan.restore(context)?)),

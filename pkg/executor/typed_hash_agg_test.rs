@@ -1599,3 +1599,33 @@ fn pg09_22_fraction_diagnostics() {
         }
     }
 }
+
+#[test]
+fn calc_found_rows_limit_and_count_share_snapshot_and_delay_second_scan() {
+    use astersql_planner_core_operator_physicalop::{NewPhysicalCalcFoundRows, PhysicalLimit};
+    let retriever = Arc::new(MemoryRetriever::default());
+    for handle in 1..=4 {
+        let (key, row) = encode_row(98, handle, handle * 10, "unused");
+        retriever.Put(key, row);
+    }
+    let ctx = context();
+    let count = hash_agg_plan_context(false, ctx.clone());
+    let scan = count.children()[0].clone_physical(ctx.clone()).unwrap();
+    let mut page = PhysicalLimit::New(ctx.clone(), 1, 1);
+    page.set_children(vec![scan]);
+    let plan = NewPhysicalCalcFoundRows(ctx, Box::new(page), Box::new(count));
+    let mut executor =
+        crate::builder::BuildTypedPhysicalPlan(plan.as_ref(), retriever.clone(), ranges(), 1, 1)
+            .unwrap();
+    executor.Open().unwrap();
+    let mut output = executor.NewChunk();
+    executor.Next(&mut output).unwrap();
+    assert_eq!(output.GetRow(0).GetInt64(0), 20);
+    assert_eq!(executor.FoundRows(), None);
+    let calls = retriever.IterCalls();
+    executor.Next(&mut output).unwrap();
+    assert_eq!(output.NumRows(), 0);
+    assert!(retriever.IterCalls() > calls);
+    assert_eq!(executor.FoundRows(), Some(4));
+    executor.Close().unwrap();
+}

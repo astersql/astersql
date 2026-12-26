@@ -51,7 +51,9 @@ fn task_ids_and_reference_count_preserve_go_atomic_behavior() {
 #[test]
 fn retry_reset_clears_all_go_fields_through_shared_statement_context() {
     let sc = Arc::new(NewStmtCtx());
-    sc.AddFoundRows(9);
+    sc.SetFoundRows(4);
+    sc.SetFoundRows(9);
+    assert_eq!(sc.FoundRows(), 9);
     sc.AddAffectedRows(3);
     sc.AppendWarning(errors::NewNoStackError("first attempt warning"));
     sc.TableIDs.lock().unwrap().push(81);

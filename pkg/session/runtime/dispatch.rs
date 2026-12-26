@@ -1665,6 +1665,32 @@ impl ConcreteSession {
         )
     }
 
+    // This path already materializes complete relational results. Count that
+    // snapshot before applying the outer page, leaving all nested limits intact.
+    fn buffered_calc_found_rows(
+        &self,
+        select: &ast::SelectStmt,
+    ) -> SessionResult<ConcreteRecordSet> {
+        let window = super::query::relational_limit_window(select)?;
+        let mut unlimited = astersql_planner_core::copy_select_clauses(select);
+        unlimited.SelectStmtOpts.CalcFoundRows = false;
+        unlimited.Limit = None;
+        struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(
+            &self.calculating_found_rows,
+            self.calculating_found_rows.replace(true),
+        );
+        let mut result = self.execute_full_relational_select(&unlimited)?;
+        result.found_rows.total = Some(result.rows.len() as u64);
+        result.rows = super::query::execute_relational_limit(result.rows.into(), window)?.into();
+        Ok(result)
+    }
+
     /// 按 AST 类型分发到具体执行路径。
     pub(super) fn execute_statement(
         &self,
@@ -3810,11 +3836,16 @@ impl ConcreteSession {
                 self.record_replica_read_request(select, statement_sql.unwrap_or_default());
                 let rows = self
                     .explain_analyze_relational_select(select, statement_sql.unwrap_or_default())?;
-                return Ok(Some(if ru_format {
+                let mut result = if ru_format {
                     Self::explain_analyze_ru_rows(rows)?
                 } else {
                     rows
-                }));
+                };
+                if select.SelectStmtOpts.CalcFoundRows {
+                    result.found_rows.total =
+                        self.buffered_calc_found_rows(select)?.found_rows.total;
+                }
+                return Ok(Some(result));
             }
             self.state.borrow_mut().last_dml_report = None;
             let child_record_set = self.execute_statement(child, None)?;
@@ -3861,6 +3892,9 @@ impl ConcreteSession {
                     "[planner:8132]Feature 'SELECT INTO' is not supported when security \
                      enhanced mode is enabled",
                 ));
+            }
+            if select.SelectStmtOpts.CalcFoundRows {
+                return self.buffered_calc_found_rows(select).map(Some);
             }
             if let Some(result) = self.execute_information_schema_select(select)? {
                 return Ok(Some(self.finish_select_into(select, result)?));
@@ -4711,7 +4745,12 @@ impl ConcreteSession {
             let statements = self.parse_with_pg_extensions(&sql)?;
             for prepared_statement in &statements {
                 match self.execute_statement(prepared_statement.as_ref(), Some(&sql)) {
-                    Ok(result) => {
+                    Ok(mut result) => {
+                        if let Some(set) = result.as_mut() {
+                            set.found_rows.preserve = astersql_executor::select::PreserveFoundRows(
+                                prepared_statement.as_ref(),
+                            );
+                        }
                         self.record_statement_metric(prepared_statement.as_ref());
                         record_set = result.or(record_set);
                     }
@@ -5439,12 +5478,15 @@ impl ConcreteSession {
                         record_set
                             .truncate_rows(usize::try_from(select_limit).unwrap_or(usize::MAX));
                     }
-                    let result_row_count = record_set.as_ref().map(|set| set.rows.len());
+                    if let Some(set) = record_set.as_mut() {
+                        set.found_rows.session = Some(self.session_vars.clone());
+                        set.found_rows.preserve |=
+                            astersql_executor::select::PreserveFoundRows(statement.as_ref());
+                    }
                     let dml_report = self.state.borrow().last_dml_report.clone();
                     {
                         let mut state = self.state.borrow_mut();
-                        if let Some(row_count) = result_row_count {
-                            state.info_found_rows = row_count;
+                        if record_set.is_some() {
                             state.info_row_count = -1;
                         } else if let Some(report) = dml_report {
                             state.info_row_count = report.AffectedRows as i64;

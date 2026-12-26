@@ -1255,3 +1255,26 @@ fn port_e2f259adf7_cached_scan_retains_owned_forced_column_ids() {
         [101, 102]
     );
 }
+
+#[test]
+fn calc_found_rows_cache_preserves_both_children_and_only_data_schema() {
+    let mut data = PhysicalTableDual::New(context(), 0);
+    data.PhysicalSchemaProducer
+        .SetSchema(expression::NewSchema(vec![column(31)]));
+    let mut count = PhysicalTableDual::New(context(), 1);
+    count
+        .PhysicalSchemaProducer
+        .SetSchema(expression::NewSchema(vec![column(32)]));
+    let plan = crate::NewPhysicalCalcFoundRows(context(), Box::new(data), Box::new(count));
+    for restored in [
+        round_trip(plan.as_ref()),
+        plan.clone_physical(context()).unwrap(),
+    ] {
+        assert_eq!(restored.tp(&[]), "CalcFoundRows");
+        assert_eq!(restored.schema().Columns[0].UniqueID, 31);
+        let children = restored.children();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].schema().Columns[0].UniqueID, 31);
+        assert_eq!(children[1].schema().Columns[0].UniqueID, 32);
+    }
+}

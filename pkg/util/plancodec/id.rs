@@ -96,6 +96,7 @@ pub const TypeDelete: &str = "Delete";
 pub const TypeMViewDeltaMerge: &str = "MViewDeltaMerge";
 /// Materialized-view COMPLETE DELTA APPLY operator.
 pub const TypeMViewCompleteDeltaApply: &str = "MViewCompleteDeltaApply";
+pub const TypeCalcFoundRows: &str = "CalcFoundRows";
 // TypeIndexLookUp is the type of IndexLookUp.
 pub const TypeIndexLookUp: &str = "IndexLookUp";
 // TypeLocalIndexLookUp is the type of LocalIndexLookUp.
@@ -233,6 +234,7 @@ const typePhysicalCTESourceID: isize = 63;
 const typeAnalyzeID: isize = 64;
 const typeMViewDeltaMergeID: isize = 65;
 const typeMViewCompleteDeltaApplyID: isize = 66;
+const typeCalcFoundRowsID: isize = 67;
 
 // TypeStringToPhysicalID converts the plan type string to plan id.
 // TypeStringToPhysicalID 对应 Go 的同名函数，把计划类型字符串转换成稳定的物理计划 ID。
@@ -273,6 +275,7 @@ pub fn TypeStringToPhysicalID(tp: &str) -> isize {
         x if x == TypeDelete => typeDeleteID,
         x if x == TypeMViewDeltaMerge => typeMViewDeltaMergeID,
         x if x == TypeMViewCompleteDeltaApply => typeMViewCompleteDeltaApplyID,
+        x if x == TypeCalcFoundRows => typeCalcFoundRowsID,
         x if x == TypeIndexLookUp => typeIndexLookUpID,
         x if x == TypeLocalIndexLookUp => typeLocalIndexLookUpID,
         x if x == TypeTableReader => typeTableReaderID,
@@ -354,6 +357,7 @@ pub fn PhysicalIDToTypeString(id: isize) -> String {
         x if x == typeDeleteID => TypeDelete.to_string(),
         x if x == typeMViewDeltaMergeID => TypeMViewDeltaMerge.to_string(),
         x if x == typeMViewCompleteDeltaApplyID => TypeMViewCompleteDeltaApply.to_string(),
+        x if x == typeCalcFoundRowsID => TypeCalcFoundRows.to_string(),
         x if x == typeIndexLookUpID => TypeIndexLookUp.to_string(),
         x if x == typeLocalIndexLookUpID => TypeLocalIndexLookUp.to_string(),
         x if x == typeTableReaderID => TypeTableReader.to_string(),

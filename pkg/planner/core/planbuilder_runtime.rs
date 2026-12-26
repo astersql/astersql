@@ -539,7 +539,13 @@ fn clone_select_without_ctes(select: &ast::SelectStmt) -> Option<ast::SelectStmt
     if select.With.is_some() || !select.children.is_empty() {
         return None;
     }
-    Some(ast::SelectStmt {
+    Some(copy_select_clauses(select))
+}
+
+// Child nodes used for traversal are not cloned. FROM, subqueries and WITH
+// retain their own parser references and are resolved anew in each branch.
+pub fn copy_select_clauses(select: &ast::SelectStmt) -> ast::SelectStmt {
+    ast::SelectStmt {
         node_text: Default::default(),
         Kind: select.Kind,
         SelectStmtOpts: select.SelectStmtOpts.clone(),
@@ -555,14 +561,14 @@ fn clone_select_without_ctes(select: &ast::SelectStmt) -> Option<ast::SelectStmt
         TableHints: select.TableHints.clone(),
         IsInBraces: select.IsInBraces,
         QueryBlockOffset: select.QueryBlockOffset,
-        With: None,
+        With: select.With.clone(),
         WithBeforeBraces: select.WithBeforeBraces,
         lock_info: select.lock_info.clone(),
         children: Vec::new(),
         Lists: select.Lists.clone(),
         WindowSpecs: select.WindowSpecs.clone(),
         SelectIntoOpt: select.SelectIntoOpt.clone(),
-    })
+    }
 }
 
 /// Storage/statistics boundary for a resolved logical table.  The default AST
@@ -1079,6 +1085,8 @@ impl PlanBuilder {
         node: &ast::NodeRef,
     ) -> Result<BuiltRuntimePlan, expression::Error> {
         node.with_node(|statement| {
+            crate::calc_found_rows::CheckSQLCalcFoundRows(statement)
+                .map_err(|err| expression::errors::New(err.to_string()))?;
             if let Some(insert) = statement.as_any().downcast_ref::<ast::InsertStmt>() {
                 return self
                     .buildInsert(ctx, insert)

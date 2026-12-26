@@ -1094,6 +1094,35 @@ pub fn ExecutePhysicalPlan(
     plan: &dyn PhysicalPlan,
     source: &dyn PhysicalTableSource,
 ) -> PhysicalRuntimeResult<Vec<Row>> {
+    if plan
+        .as_any()
+        .is::<astersql_planner_core_operator_physicalop::PhysicalCalcFoundRows>()
+    {
+        let children = plan.children();
+        let [data, count] = children.as_slice() else {
+            return Err(PhysicalRuntimeError(
+                "CalcFoundRows requires two children".into(),
+            ));
+        };
+        let rows = execute_node(*data, source)?;
+        let result = execute_node(*count, source)?;
+        let [Row(values)] = result.as_slice() else {
+            return Err(PhysicalRuntimeError(
+                "SQL_CALC_FOUND_ROWS count plan did not produce a count".into(),
+            ));
+        };
+        let Some(SortValue::Int(total)) = values.first() else {
+            return Err(PhysicalRuntimeError(
+                "SQL_CALC_FOUND_ROWS count plan did not produce a count".into(),
+            ));
+        };
+        let vars = plan.s_ctx().GetSessionVars();
+        vars.StmtCtx.SetFoundRows(*total as u64);
+        if !vars.StmtCtx.PreserveFoundRows {
+            vars.SetLastFoundRows(*total as u64);
+        }
+        return Ok(rows);
+    }
     execute_node(plan, source)
 }
 

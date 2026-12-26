@@ -39,6 +39,7 @@ fn all_planner_errors_preserve_go_codes_and_classes() {
         &*ErrWrongParamCount,
         &*ErrSchemaChanged,
         &*ErrTablenameNotAllowedHere,
+        &*ErrCantUseOptionHere,
         &*ErrNotSupportedYet,
         &*ErrWrongUsage,
         &*ErrUnknown,
@@ -170,7 +171,7 @@ fn all_planner_errors_preserve_go_codes_and_classes() {
 
     assert_eq!(
         optimizer_errors.len() + expression_errors.len() + executor_errors.len(),
-        98
+        99
     );
     assert_eq!(
         ErrAccessDenied.MessageTemplate(),

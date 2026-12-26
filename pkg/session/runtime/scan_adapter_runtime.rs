@@ -915,14 +915,31 @@ impl AdapterRuntime for SessionBoundAdapterOwner {
     fn SetPriority(&self, priority: Priority) {
         self.statement_context.borrow_mut().priority = priority;
     }
+    fn PreserveFoundRows(&self, node: &StatementNode) -> bool {
+        let sql = if node.text.is_empty() {
+            &node.original_text
+        } else {
+            &node.text
+        };
+        let Ok(mode) =
+            astersql_parser_mysql::r#const::GetSQLMode(&self.session.state.borrow().sql_mode)
+        else {
+            return false;
+        };
+        super::parse_with_dialect(sql, mode, self.session.sql_dialect())
+            .ok()
+            .is_some_and(|stmts| {
+                stmts.len() == 1 && astersql_executor::select::PreserveFoundRows(stmts[0].as_ref())
+            })
+    }
     fn SetLastFoundRows(&self, rows: u64) {
         self.session
             .WithSessionVars(|vars| vars.SetLastFoundRows(rows));
         self.effects.borrow_mut().last_found_rows = rows;
     }
-    fn AddFoundRows(&self, rows: u64) {
+    fn SetFoundRows(&self, rows: u64) {
         self.session
-            .WithSessionVars(|vars| vars.StmtCtx.AddFoundRows(rows));
+            .WithSessionVars(|vars| vars.StmtCtx.SetFoundRows(rows));
         self.effects
             .borrow_mut()
             .events

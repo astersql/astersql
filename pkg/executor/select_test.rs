@@ -279,3 +279,53 @@ fn select_lock_table_filter_retains_whitelisted_keys() {
     filterLockTableKeys(&runtime, &mut keys);
     assert_eq!(keys, vec![2]);
 }
+
+#[test]
+fn sql_calc_found_rows_show_and_explain_preservation() {
+    use crate::select::PreserveFoundRows;
+    use astersql_parser_ast::{ExplainStmt, SelectStmt, ShowStmt, ShowStmtType as T};
+    for tp in [
+        T::Warnings,
+        T::Errors,
+        T::CreateTable,
+        T::CreateDatabase,
+        T::CreateUser,
+        T::CreateSequence,
+        T::CreateView,
+        T::CreatePlacementPolicy,
+        T::CreateResourceGroup,
+        T::Grants,
+        T::Privileges,
+        T::Profiles,
+        T::MasterStatus,
+        T::BinlogStatus,
+        T::ProcessList,
+        T::SessionStates,
+    ] {
+        let mut show = ShowStmt {
+            Tp: tp,
+            ..Default::default()
+        };
+        assert!(PreserveFoundRows(&show));
+        if matches!(show.Tp, T::Warnings | T::Errors) {
+            show.CountWarningsOrErrors = true;
+            assert!(!PreserveFoundRows(&show));
+        }
+    }
+    assert!(!PreserveFoundRows(&ShowStmt {
+        Tp: T::Tables,
+        ..Default::default()
+    }));
+    assert!(PreserveFoundRows(&ExplainStmt::new(
+        false,
+        Box::new(SelectStmt::default())
+    )));
+    assert!(!PreserveFoundRows(&ExplainStmt::new(
+        true,
+        Box::new(SelectStmt::default())
+    )));
+    assert!(!PreserveFoundRows(&ExplainStmt::new(
+        false,
+        Box::new(ShowStmt::default())
+    )));
+}

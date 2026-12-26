@@ -918,7 +918,20 @@ fn optimizeNoCacheInner(
         sctx.GetSessionVars()
             .IsolationReadEngines
             .contains(&astersql_kv::StoreType::TiKV),
-        || service.try_fast_plan(ctx, sctx, node),
+        || {
+            if node
+                .node
+                .with_node(|stmt| {
+                    stmt.as_any()
+                        .downcast_ref::<ast::SelectStmt>()
+                        .is_some_and(|s| s.SelectStmtOpts.CalcFoundRows)
+                })
+                .unwrap_or(false)
+            {
+                return Ok(None);
+            }
+            service.try_fast_plan(ctx, sctx, node)
+        },
     )? {
         return Ok(fast_plan);
     }

@@ -2038,7 +2038,7 @@ fn session_states_json_round_trip_matches_go_tags_and_omitempty() {
             Query: "create table t(a int)".to_owned(),
             SeqNum: 9,
         })),
-        LastFoundRows: 3,
+        LastFoundRows: 5,
         FoundInPlanCache: true,
         FoundInBinding: true,
         LastAffectedRows: -1,
@@ -2074,6 +2074,7 @@ fn session_states_json_round_trip_matches_go_tags_and_omitempty() {
         .insert("test".to_owned(), HashMap::from([("t".to_owned(), ())]));
 
     let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(json["found-rows"], 5);
     assert_eq!(json["current-db"], "test");
     assert_eq!(json["user-var-values"]["answer"]["k"], 1);
     assert_eq!(json["user-var-values"]["answer"]["i"], 42);
@@ -2087,6 +2088,7 @@ fn session_states_json_round_trip_matches_go_tags_and_omitempty() {
     );
 
     let decoded: SessionStates = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.LastFoundRows, 5);
     assert_eq!(decoded.CurrentDB, state.CurrentDB);
     assert_eq!(decoded.UserVars["answer"].GetInt64(), 42);
     assert_eq!(decoded.UserVarTypes["answer"].GetType(), 8);

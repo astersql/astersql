@@ -171,3 +171,46 @@ fn pg_dialect_15_planner_uses_exact_physical_identity() {
         assert_eq!(ids, vec![expected], "{sql}");
     }
 }
+
+#[test]
+fn sql_calc_found_rows_builds_independent_count_even_for_limit_zero() {
+    crate::InstallPlannerExpressionFactory().unwrap();
+    let context: base::ContextRef = Arc::new(TestPlanContext {
+        plan_id: AtomicI32::new(0),
+        session_vars: Default::default(),
+        expr_ctx: exprstatic_dependency::NewExprContext(Vec::new()),
+        builtin_function_usage: Default::default(),
+    });
+    let node = crate::ast::NodeRef::new(
+        parser_dependency::Parser::with_dialect(crate::ast::SqlDialect::MySQL)
+            .ParseOneStmt("select SQL_CALC_FOUND_ROWS 1 as a, 2 as b limit 0", "", "")
+            .unwrap(),
+    );
+    let (mut builder, _) = crate::NewPlanBuilder().Init(
+        context.clone(),
+        infoschema_dependency::infoschema::MockInfoSchema(Vec::new()),
+        hint_dependency::NewQBHintHandler(None),
+    );
+    let mut logical = builder
+        .buildResultSetNode(crate::context::TODO(), &node, false)
+        .unwrap();
+    let count = logical.base().found_rows_plan.as_ref().unwrap();
+    assert_eq!(count.Schema().Len(), 1);
+    assert!(
+        count.Children()[0]
+            .as_any()
+            .is::<logicalop_dependency::LogicalAggregation>()
+    );
+    assert_eq!(logical.Schema().Len(), 2);
+    let (physical, _) = crate::DoOptimize(
+        crate::context::TODO(),
+        &context,
+        builder.GetOptFlag(),
+        &mut logical,
+    )
+    .unwrap();
+    assert_eq!(physical.tp(&[]), "CalcFoundRows");
+    assert_eq!(physical.children().len(), 2);
+    assert_eq!(physical.schema().Len(), 2);
+    assert_eq!(physical.children()[1].schema().Len(), 1);
+}

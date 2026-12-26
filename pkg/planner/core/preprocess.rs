@@ -33,6 +33,7 @@ pub fn CheckSelectLockTargets(
     in_restricted_sql: bool,
     in_mview_maintenance: bool,
 ) -> std::result::Result<HashSet<i64>, SharedError> {
+    let modifier = crate::calc_found_rows::CheckSQLCalcFoundRows(statement);
     let mut visitor = SelectLockVisitor {
         root: statement.as_any().downcast_ref(),
         current_db,
@@ -43,7 +44,9 @@ pub fn CheckSelectLockTargets(
         result: Ok(HashSet::new()),
     };
     statement.accept(&mut visitor);
-    visitor.result
+    let targets = visitor.result?;
+    modifier?;
+    Ok(targets)
 }
 
 struct SelectLockVisitor<'a, F> {

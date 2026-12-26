@@ -314,3 +314,58 @@ fn test_try_lockmdl_and_update_schema_if_necessary_commit_7aa6d52() {
     table.State = StateDeleteOnly;
     assert_eq!(implicit_mlog_mdl(&table, false, false), None);
 }
+
+#[test]
+fn sql_calc_found_rows_placement_and_repeatability() {
+    let parse = |sql: &str| {
+        parser_dependency::Parser::with_dialect(crate::ast::SqlDialect::MySQL)
+            .ParseOneStmt(sql, "", "")
+            .unwrap()
+    };
+    for (sql, code) in [
+        ("select (select SQL_CALC_FOUND_ROWS 1)", 1234),
+        ("select 1 union all select SQL_CALC_FOUND_ROWS 2", 1234),
+        ("select * from (select SQL_CALC_FOUND_ROWS 1 as a) s", 1234),
+        (
+            "with c as (select SQL_CALC_FOUND_ROWS 1 as a) select * from c",
+            1234,
+        ),
+        ("select SQL_CALC_FOUND_ROWS 1 union all select 2", 1235),
+        ("insert into t select SQL_CALC_FOUND_ROWS 1", 1235),
+        ("create view v as select SQL_CALC_FOUND_ROWS 1", 1235),
+        ("select SQL_CALC_FOUND_ROWS * from t for update", 1235),
+        ("select SQL_CALC_FOUND_ROWS rand()", 1235),
+        (
+            "select SQL_CALC_FOUND_ROWS 1 order by (select rand())",
+            1235,
+        ),
+        ("select SQL_CALC_FOUND_ROWS @x:=1", 1235),
+        ("select SQL_CALC_FOUND_ROWS last_insert_id(1)", 1235),
+        ("select SQL_CALC_FOUND_ROWS row_number() over ()", 1235),
+    ] {
+        let err = crate::calc_found_rows::CheckSQLCalcFoundRows(parse(sql).as_ref()).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(":{code}]")),
+            "{sql}: {err}"
+        );
+    }
+    for sql in [
+        "select SQL_CALC_FOUND_ROWS 1 order by rand()",
+        "explain select SQL_CALC_FOUND_ROWS last_insert_id()",
+        "select rand()",
+    ] {
+        crate::calc_found_rows::CheckSQLCalcFoundRows(parse(sql).as_ref()).unwrap();
+    }
+    let view = parse("select SQL_CALC_FOUND_ROWS 1 order by rand()");
+    assert!(crate::calc_found_rows::CheckFoundRowsView(view.as_ref()).is_err());
+    let locked = parse("select SQL_CALC_FOUND_ROWS * from t for update of missing_t");
+    let err = crate::preprocess::CheckSelectLockTargets(
+        locked.as_ref(),
+        "test",
+        |_, _| None,
+        false,
+        false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("missing_t"));
+}

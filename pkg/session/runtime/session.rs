@@ -295,8 +295,6 @@ pub(super) struct SessionState {
     pub(super) info_last_insert_id: u64,
     /// Auto-increment IDs replayed by a retrying statement, in allocation order.
     pub(super) retry_auto_increment_ids: VecDeque<u64>,
-    /// Number of rows produced by the immediately preceding result set.
-    pub(super) info_found_rows: usize,
     /// MySQL ROW_COUNT(): affected rows for DML, -1 for result-set statements.
     pub(super) info_row_count: i64,
     pub(super) last_autocommit_retry_attempts: usize,
@@ -610,7 +608,6 @@ impl Default for SessionState {
             client_capability: 0,
             info_last_insert_id: 0,
             retry_auto_increment_ids: VecDeque::new(),
-            info_found_rows: 0,
             info_row_count: 0,
             last_autocommit_retry_attempts: 1,
             next_autocommit_retry_tso_failures: None,
@@ -722,6 +719,7 @@ pub struct ConcreteSessionInner {
     pub(super) advisory_sessions:
         RefCell<HashMap<String, super::system_session::SystemSessionLease>>,
     pub(super) sql_dialect: ast::SqlDialect,
+    pub(super) calculating_found_rows: Cell<bool>,
     pub(super) statement_ru_scope_depth: Cell<usize>,
     pub(super) statement_ru_pending:
         RefCell<Option<super::typed_adapter_bridge::PendingStatementRU>>,
@@ -1945,6 +1943,7 @@ impl ConcreteSession {
                 advisory_pool: Default::default(),
                 advisory_sessions: Default::default(),
                 sql_dialect,
+                calculating_found_rows: Cell::new(false),
                 statement_ru_scope_depth: Cell::new(0),
                 statement_ru_pending: RefCell::new(None),
                 statement_ru_delayed: RefCell::new(None),
@@ -2234,7 +2233,33 @@ impl ConcreteSession {
 /// Concrete result metadata and buffered rows, or an owned session-thread SRF iterator.
 type DeferredRows = Box<dyn FnOnce() -> SessionResult<Vec<Vec<String>>>>;
 
+#[derive(Default)]
+pub(super) struct ResultRowCount {
+    pub(super) session: Option<Arc<astersql_sessionctx_variable::session::SessionVars>>,
+    pub(super) preserve: bool,
+    pub(super) total: Option<u64>,
+    returned: u64,
+}
+impl ResultRowCount {
+    fn observe(&mut self, row: &SessionResult<Option<Vec<String>>>) {
+        match row {
+            Ok(Some(_)) => self.returned += 1,
+            Ok(None) => {
+                if let Some(vars) = self.session.take() {
+                    let total = self.total.unwrap_or(self.returned);
+                    vars.StmtCtx.SetFoundRows(total);
+                    if !self.preserve {
+                        vars.SetLastFoundRows(total);
+                    }
+                }
+            }
+            Err(_) => self.session = None,
+        }
+    }
+}
+
 pub struct ConcreteRecordSet {
+    pub(super) found_rows: ResultRowCount,
     pub(super) columns: Vec<String>,
     pub(super) result_fields: Vec<Option<ConcreteResultField>>,
     pub(super) rows: VecDeque<Vec<String>>,
@@ -2294,6 +2319,11 @@ impl ConcreteRecordSet {
     }
     /// Consume one row, closing live execution on failure or exhaustion.
     pub fn next_row(&mut self) -> SessionResult<Option<Vec<String>>> {
+        let row = self.read_next_row();
+        self.found_rows.observe(&row);
+        row
+    }
+    fn read_next_row(&mut self) -> SessionResult<Option<Vec<String>>> {
         if self.closed {
             return Err(SessionError::new("record set is closed"));
         }
@@ -2345,6 +2375,7 @@ impl ConcreteRecordSet {
     }
     fn from_buffered(buffered: BufferedRecordSet) -> Self {
         Self {
+            found_rows: buffered.found_rows,
             columns: buffered.columns,
             result_fields: buffered.result_fields,
             rows: buffered.rows,
@@ -2375,6 +2406,7 @@ impl ConcreteRecordSet {
             self.rows = rows;
         }
         Ok(Box::new(BufferedRecordSet {
+            found_rows: self.found_rows,
             columns: self.columns,
             result_fields: self.result_fields,
             rows: self.rows,
@@ -2386,6 +2418,7 @@ impl ConcreteRecordSet {
 
 /// Portable, already evaluated rows for the Send testutil boundary.
 struct BufferedRecordSet {
+    found_rows: ResultRowCount,
     pub(super) columns: Vec<String>,
     pub(super) result_fields: Vec<Option<ConcreteResultField>>,
     pub(super) rows: VecDeque<Vec<String>>,
@@ -2402,6 +2435,7 @@ impl BufferedRecordSet {
             columns,
             rows: rows.into(),
             closed: false,
+            found_rows: Default::default(),
             store_read: None,
         }
     }
@@ -2421,6 +2455,7 @@ impl BufferedRecordSet {
             result_fields,
             rows: rows.into(),
             closed: false,
+            found_rows: Default::default(),
             store_read: None,
         }
     }
@@ -2468,6 +2503,11 @@ impl BufferedRecordSet {
 
     /// Consume one row through the production record-set boundary.
     pub fn next_row(&mut self) -> SessionResult<Option<Vec<String>>> {
+        let row = self.read_next_row();
+        self.found_rows.observe(&row);
+        row
+    }
+    fn read_next_row(&mut self) -> SessionResult<Option<Vec<String>>> {
         if self.closed {
             return Err(SessionError::new("record set is closed"));
         }

@@ -273,6 +273,9 @@ mod typed_index_reader_test;
 pub mod typed_kv_scan;
 #[cfg(test)]
 mod typed_kv_scan_test;
+pub mod calc_found_rows;
+#[cfg(test)]
+mod calc_found_rows_test;
 pub mod typed_limit;
 #[cfg(test)]
 mod typed_limit_test;

@@ -1094,3 +1094,37 @@ pub fn deduplicateLockKeys<K: Clone + Eq + std::hash::Hash>(keys: &mut Vec<K>) {
 
 /// 物理表 ID 到列映射的别名。
 pub type PhysicalTableColumnMap<C> = HashMap<i64, C>;
+
+/// SHOW introspection and non-executing EXPLAIN preserve the previous session total.
+pub fn PreserveFoundRows(statement: &dyn astersql_parser_ast::Node) -> bool {
+    use astersql_parser_ast::{ExplainForStmt, ExplainStmt, ShowStmt, ShowStmtType::*};
+    let node = statement.as_any();
+    if let Some(explain) = node.downcast_ref::<ExplainStmt>() {
+        return !explain.analyze
+            && !explain
+                .stmt
+                .as_deref()
+                .is_some_and(|child| child.as_any().is::<ShowStmt>());
+    }
+    if let Some(show) = node.downcast_ref::<ShowStmt>() {
+        return match show.Tp {
+            Warnings | Errors => !show.CountWarningsOrErrors,
+            CreateTable
+            | CreateView
+            | CreateDatabase
+            | CreateUser
+            | CreateSequence
+            | CreatePlacementPolicy
+            | CreateResourceGroup
+            | Grants
+            | Privileges
+            | Profiles
+            | MasterStatus
+            | BinlogStatus
+            | ProcessList
+            | SessionStates => true,
+            _ => false,
+        };
+    }
+    node.is::<ExplainForStmt>()
+}

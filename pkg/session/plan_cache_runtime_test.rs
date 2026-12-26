@@ -350,7 +350,7 @@ fn prepared_uncovered_index_select_uses_a_double_read_physical_plan() {
             ..Default::default()
         },
     };
-    owner.AddFoundRows(9);
+    owner.SetFoundRows(9);
     let mut locked = stmt
         .Exec()
         .expect("execute canonical prepared indexed FOR UPDATE")

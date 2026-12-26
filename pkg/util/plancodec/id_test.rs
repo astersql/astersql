@@ -85,6 +85,7 @@ fn test_plan_id_changed() {
         (TypeAnalyze, 64),
         (TypeMViewDeltaMerge, 65),
         (TypeMViewCompleteDeltaApply, 66),
+        (TypeCalcFoundRows, 67),
     ];
 
     for (plan_type, expected) in test_cases {
@@ -93,9 +94,9 @@ fn test_plan_id_changed() {
 }
 
 #[test]
-/// 校验 ID 1..=66 的编码/解码往返一致。
+/// 校验 ID 1..=67 的编码/解码往返一致。
 fn test_reverse() {
-    for id in 1..=66 {
+    for id in 1..=67 {
         assert_eq!(TypeStringToPhysicalID(&PhysicalIDToTypeString(id)), id);
     }
 }

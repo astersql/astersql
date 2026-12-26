@@ -801,6 +801,10 @@ impl ConcreteSession {
                 .first()
                 .and_then(|statement| statement.as_any().downcast_ref::<ast::CreateViewStmt>())
                 .ok_or_else(|| SessionError::new("stored view SQL is not CREATE VIEW"))?;
+            if self.calculating_found_rows.get() {
+                astersql_planner_core::calc_found_rows::CheckFoundRowsView(create.Select.as_ref())
+                    .map_err(|error| SessionError::with_source(error.to_string(), error))?;
+            }
             let mut result = self.execute_insert_select_node(create.Select.as_ref())?;
             let view_columns = if view.Cols.is_empty() {
                 table

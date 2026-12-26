@@ -4174,7 +4174,7 @@ impl ConcreteSession {
                 ast::ExprKind::Function { FnName, Args, .. }
                     if FnName.L.eq_ignore_ascii_case("found_rows") && Args.is_empty() =>
                 {
-                    self.state.borrow().info_found_rows.to_string()
+                    self.session_vars.GetLastFoundRows().to_string()
                 }
                 ast::ExprKind::Function { FnName, Args, .. }
                     if FnName.L.eq_ignore_ascii_case("row_count") && Args.is_empty() =>

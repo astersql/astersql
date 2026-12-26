@@ -41,6 +41,8 @@ pub static ErrSchemaChanged: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrSchemaChanged));
 pub static ErrTablenameNotAllowedHere: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrTablenameNotAllowedHere));
+pub static ErrCantUseOptionHere: LazyLock<Box<terror::Error>> =
+    LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrCantUseOptionHere));
 pub static ErrNotSupportedYet: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrNotSupportedYet));
 pub static ErrWrongUsage: LazyLock<Box<terror::Error>> =
@@ -241,13 +243,14 @@ pub static ErrNoReferencedRow2: LazyLock<Box<terror::Error>> =
 pub static ErrSpDoesNotExist: LazyLock<Box<terror::Error>> =
     LazyLock::new(|| dbterror::ClassOptimizer.NewStd(mysql::ErrSpDoesNotExist));
 
-static PLANNER_ERRORS: [&LazyLock<Box<terror::Error>>; 98] = [
+static PLANNER_ERRORS: [&LazyLock<Box<terror::Error>>; 99] = [
     &ErrUnsupportedType,
     &ErrAnalyzeMissIndex,
     &ErrAnalyzeMissColumn,
     &ErrWrongParamCount,
     &ErrSchemaChanged,
     &ErrTablenameNotAllowedHere,
+    &ErrCantUseOptionHere,
     &ErrNotSupportedYet,
     &ErrWrongUsage,
     &ErrUnknown,

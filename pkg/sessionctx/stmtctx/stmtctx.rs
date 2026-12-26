@@ -479,6 +479,7 @@ pub struct StatementContext {
     pub InSelectStmt: bool,
     pub InLoadDataStmt: bool,
     explainContext: Mutex<Option<(bool, bool, String)>>,
+    pub PreserveFoundRows: bool,
     pub InExplainStmt: bool,
     pub InExplainAnalyzeStmt: bool,
     pub StmtHints: StatementHints,
@@ -689,6 +690,7 @@ impl StatementContext {
             InSelectStmt: false,
             InLoadDataStmt: false,
             explainContext: Mutex::new(None),
+            PreserveFoundRows: false,
             InExplainStmt: false,
             InExplainAnalyzeStmt: false,
             StmtHints: StatementHints::default(),
@@ -1509,6 +1511,9 @@ impl StatementContext {
     /// SELECT 找到的行数（FOUND_ROWS）。
     pub fn FoundRows(&self) -> u64 {
         self.read_rows(|mu| mu.foundRows)
+    }
+    pub fn SetFoundRows(&self, rows: u64) {
+        self.add_rows(|mu| mu.foundRows = rows, rows);
     }
     /// 累加 FOUND_ROWS。
     pub fn AddFoundRows(&self, rows: u64) {

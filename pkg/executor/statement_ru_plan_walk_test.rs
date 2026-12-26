@@ -2712,7 +2712,7 @@ impl crate::adapter::AdapterRuntime for RUTerminalRuntime {
     fn CancelMaximumExecutionTime(&self) {}
     fn SetPriority(&self, _priority: Priority) {}
     fn SetLastFoundRows(&self, _rows: u64) {}
-    fn AddFoundRows(&self, _rows: u64) {}
+    fn SetFoundRows(&self, _rows: u64) {}
     fn ResetStatementForRetry(&self) {}
     fn InheritExecuteStatement(&self, _statement: &mut StatementNode) -> AdapterResult {
         Ok(())

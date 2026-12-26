@@ -63,6 +63,7 @@ mod point_get_plan_runtime_test;
 mod point_get_plan_test;
 /// AST 预处理。
 pub mod preprocess;
+pub mod calc_found_rows;
 /// CTE 重入检查。
 pub mod recheck_cte;
 pub mod rule_aggregation_elimination;

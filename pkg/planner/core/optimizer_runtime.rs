@@ -8312,7 +8312,19 @@ pub fn DoOptimize(
     flag: u64,
     plan: &mut logicalop::LogicalPlanRef,
 ) -> Result<(Box<dyn base::PhysicalPlan>, f64), expression::Error> {
-    do_optimize_with_update_projection_policy(sctx, flag, plan, false)
+    // The logical root carries the independent count until optimization.
+    // Keep it outside Children so pruning and LIMIT pushdown cannot cross branches.
+    let count = plan.base_mut().found_rows_plan.take();
+    let (data, cost) = do_optimize_with_update_projection_policy(sctx, flag, plan, false)?;
+    let Some(mut count) = count else {
+        return Ok((data, cost));
+    };
+    let (count, count_cost) =
+        do_optimize_with_update_projection_policy(sctx, flag, &mut count, false)?;
+    Ok((
+        physicalop::NewPhysicalCalcFoundRows(sctx.clone(), data, count),
+        cost + count_cost,
+    ))
 }
 
 pub(crate) fn DoOptimizeForUpdate(

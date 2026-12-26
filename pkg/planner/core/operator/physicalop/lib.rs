@@ -74,6 +74,7 @@ mod physical_insert;
 mod physical_limit;
 #[cfg(test)]
 mod physical_limit_test;
+mod physical_calc_found_rows;
 mod physical_max_one_row;
 #[cfg(test)]
 mod physical_max_one_row_test;
@@ -202,6 +203,7 @@ pub use physical_indexmerge_reader::*;
 pub use physical_insert::*;
 pub use physical_limit::*;
 pub use physical_lock::*;
+pub use physical_calc_found_rows::*;
 pub use physical_max_one_row::*;
 pub use physical_mem_table::*;
 pub use physical_merge_join::*;
@@ -1724,6 +1726,7 @@ impl_schema_leaf_operator!(PhysicalMemTable);
 impl_schema_leaf_operator!(PhysicalTableSample);
 impl_schema_leaf_operator!(PhysicalShow);
 impl_schema_leaf_operator!(PhysicalMaxOneRow);
+impl_schema_leaf_operator!(PhysicalCalcFoundRows);
 impl_schema_leaf_operator!(LegacyPhysicalLock);
 
 impl ConcretePhysicalOperator for PhysicalWindow {

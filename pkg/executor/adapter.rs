@@ -222,6 +222,7 @@ pub struct Digest {
 /// 单次语句执行期上下文：计划、RU、网络流量、缓存命中等。
 pub struct StatementContext {
     pub priority: Priority,
+    pub preserve_found_rows: bool,
     pub found_rows: u64,
     pub affected_rows: u64,
     pub statement_type: String,
@@ -252,6 +253,7 @@ impl Default for StatementContext {
     fn default() -> Self {
         Self {
             priority: Priority::Unspecified,
+            preserve_found_rows: false,
             found_rows: 0,
             affected_rows: 0,
             statement_type: String::new(),
@@ -309,6 +311,9 @@ pub trait CascadeBatch {
 /// Canonical session expressions and transactions are thread bound. Individual
 /// detached scan implementations can still be Send when they own their source.
 pub trait ExecExecutor {
+    fn FoundRows(&self) -> Option<u64> {
+        None
+    }
     fn Open(&mut self) -> AdapterResult;
     fn Close(&mut self) -> AdapterResult;
     fn Next(&mut self, output: &mut chunk::Chunk) -> AdapterResult;
@@ -507,8 +512,11 @@ pub trait AdapterRuntime {
     fn CancelMaximumExecutionTime(&self);
     fn FinalizePreparedExecution(&self, _scanned_rows: usize, _success: bool) {}
     fn SetPriority(&self, priority: Priority);
+    fn PreserveFoundRows(&self, _node: &StatementNode) -> bool {
+        false
+    }
     fn SetLastFoundRows(&self, rows: u64);
-    fn AddFoundRows(&self, rows: u64);
+    fn SetFoundRows(&self, rows: u64);
     fn ResetStatementForRetry(&self);
     fn InheritExecuteStatement(&self, statement: &mut StatementNode) -> AdapterResult;
     fn PreparedStatementSQL(&self) -> String;
@@ -639,6 +647,7 @@ impl Drop for ForeignKeyTriggerGuard {
 
 /// 流式结果集：持有执行器，按 chunk 拉取并在关闭时收尾。
 pub struct recordSet {
+    returned_rows: u64,
     fields: Vec<ResultField>,
     executor: Option<Box<dyn ExecExecutor>>,
     schema: Vec<SchemaColumn>,
@@ -694,13 +703,15 @@ impl recordSet {
             }
             let rows = request.NumRows();
             if rows == 0 {
+                let total = executor.FoundRows().unwrap_or(self.returned_rows);
                 self.stmt.recordStatementRURootEOF();
-                self.stmt
-                    .Ctx
-                    .SetLastFoundRows(self.stmt.StatementCtx.found_rows);
+                self.stmt.StatementCtx.found_rows = total;
+                self.stmt.Ctx.SetFoundRows(total);
+                if !self.stmt.StatementCtx.preserve_found_rows {
+                    self.stmt.Ctx.SetLastFoundRows(total);
+                }
             } else {
-                self.stmt.StatementCtx.found_rows += rows as u64;
-                self.stmt.Ctx.AddFoundRows(rows as u64);
+                self.returned_rows += rows as u64;
             }
             Ok(())
         }));
@@ -1303,6 +1314,9 @@ impl ExecStmt {
             ));
         }
         self.inheritContextFromExecuteStmt()?;
+        if self.StmtNode.kind == StatementKind::Other {
+            self.StatementCtx.preserve_found_rows = self.Ctx.PreserveFoundRows(&self.StmtNode);
+        }
         if self.Plan.kind == PlanKind::PointGet {
             return self
                 .PointGet()
@@ -1500,6 +1514,7 @@ impl ExecStmt {
         let schema = executor.Schema().to_vec();
         let config = executor.ChunkConfig();
         recordSet {
+            returned_rows: 0,
             fields: Vec::new(),
             executor: Some(executor),
             schema,

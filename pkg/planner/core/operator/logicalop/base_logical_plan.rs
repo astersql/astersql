@@ -238,6 +238,7 @@ pub struct BaseLogicalPlan {
     max_one_row: bool,
     fd_set: Option<fd::FDSet>,
     has_ti_flash: bool,
+    pub found_rows_plan: Option<LogicalPlanRef>,
     pub Flag: u64,
 }
 
@@ -260,6 +261,7 @@ impl Default for BaseLogicalPlan {
             max_one_row: false,
             fd_set: None,
             has_ti_flash: false,
+            found_rows_plan: None,
             Flag: 0,
         }
     }

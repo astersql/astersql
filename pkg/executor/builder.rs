@@ -292,6 +292,12 @@ fn find_typed_table_scan(
         return reader.GetTablePlan().and_then(find_typed_table_scan);
     }
     let children = plan.children();
+    if plan
+        .as_any()
+        .is::<astersql_planner_core_operator_physicalop::PhysicalCalcFoundRows>()
+    {
+        return children.into_iter().find_map(find_typed_table_scan);
+    }
     (children.len() == 1)
         .then(|| find_typed_table_scan(children[0]))
         .flatten()
@@ -506,6 +512,41 @@ fn build_typed_physical_plan_inner(
         PhysicalTableScan, PhysicalUnionAll, PointGetPlan,
     };
 
+    if plan
+        .as_any()
+        .is::<astersql_planner_core_operator_physicalop::PhysicalCalcFoundRows>()
+    {
+        let children = plan.children();
+        let [data, count] = children.as_slice() else {
+            return Err(BuildError::new(
+                "CalcFoundRows requires data and count children",
+            ));
+        };
+        // Both branches read the same snapshot bindings, even if LIMIT 0 removed the data scan.
+        let mut count_index = *binding_index;
+        let data = build_typed_physical_plan(
+            *data,
+            bindings,
+            binding_index,
+            initial_capacity,
+            maximum_chunk_size,
+            locking,
+            stats,
+        )?;
+        let count = build_typed_physical_plan(
+            *count,
+            bindings,
+            &mut count_index,
+            initial_capacity,
+            maximum_chunk_size,
+            locking,
+            stats,
+        )?;
+        *binding_index = (*binding_index).max(count_index);
+        return Ok(Box::new(crate::calc_found_rows::CalcFoundRowsExec::new(
+            data, count,
+        )));
+    }
     if let Some(dual) = plan.as_any().downcast_ref::<PhysicalTableDual>() {
         if !(0..=1).contains(&dual.RowCount) {
             return Err(BuildError::new("invalid row count for dual table"));
@@ -6172,6 +6213,9 @@ struct TypedRuntimeStatsExecutor {
     plan_id: i32,
 }
 impl crate::adapter::ExecExecutor for TypedRuntimeStatsExecutor {
+    fn FoundRows(&self) -> Option<u64> {
+        self.child.FoundRows()
+    }
     fn Open(&mut self) -> crate::adapter::AdapterResult {
         let start = std::time::Instant::now();
         let result = self.child.Open();

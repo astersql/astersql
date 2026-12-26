@@ -29,6 +29,9 @@ pub fn TryFastIntegerPointGet(
     context: &ContextRef,
     logical: &dyn LogicalPlan,
 ) -> Option<Box<dyn PhysicalPlan>> {
+    if logical.base().found_rows_plan.is_some() {
+        return None;
+    }
     let projection = logical.as_any().downcast_ref::<LogicalProjection>()?;
     let [selection] = projection.Children() else {
         return None;

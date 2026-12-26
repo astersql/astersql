@@ -123,6 +123,9 @@ impl BasicRuntimeStats {
 
 /// 执行器接口：火山模型生命周期与 chunk/子树/统计挂钩。
 pub trait Executor: Send {
+    fn FoundRows(&self) -> Option<u64> {
+        None
+    }
     fn executorType(&self) -> &'static str;
     fn Open(&mut self, ctx: &ExecContext) -> Result<()>;
     fn Next(&mut self, ctx: &ExecContext, req: &mut Chunk) -> Result<()>;
