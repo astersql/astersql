@@ -119,6 +119,26 @@ fn detached_record_set_owns_executor_and_closes_once_without_session() {
 }
 
 #[test]
+fn TestWriteSlowLog_memory_cancellation_before_next_is_not_success() {
+    use crate::statement_ru_plan_walk_test::{RUTerminalRuntime, ru_terminal_stmt};
+    use astersql_util_dbterror_exeerrors::exeerrors::ErrMemoryExceedForQuery;
+    use astersql_util_sqlkiller::sqlkiller::QueryMemoryExceeded;
+
+    let runtime = Arc::new(RUTerminalRuntime::default());
+    let mut stmt = ru_terminal_stmt();
+    stmt.Ctx = runtime.clone();
+    let mut rows = stmt.Exec().unwrap().unwrap();
+    runtime.slow_query_success.borrow_mut().clear();
+    runtime.killer.SendKillSignal(QueryMemoryExceeded);
+    let mut output = rows.NewChunk();
+    let error = rows.Next(&mut output).unwrap_err();
+    runtime.killer.Reset();
+    assert!(ErrMemoryExceedForQuery.Equal(Some(&error)), "{error}");
+    rows.Close().unwrap();
+    assert_eq!(runtime.slow_query_success.borrow().as_slice(), &[false]);
+}
+
+#[test]
 fn record_set_close_joins_all_original_errors_in_order() {
     let first = errors::New("first");
     let second = errors::New("second");

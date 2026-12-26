@@ -2514,7 +2514,7 @@ fn go_merge_187_mpp_cte_site_reader_collects_both_join_scans() {
     assert_eq!(calc.finalize().unwrap().engine_ru.tikv, 0.0);
 }
 
-fn ru_terminal_stmt() -> crate::adapter::ExecStmt {
+pub(crate) fn ru_terminal_stmt() -> crate::adapter::ExecStmt {
     use crate::adapter::*;
     let runtime = Arc::new(RUTerminalRuntime::default());
     let typed = physicalop::PhysicalTableDual::New(ru_join_context(), 0);
@@ -2617,7 +2617,9 @@ fn ru_log_selection_preserves_unfinalized_details_and_zero_total() {
     assert_eq!(finalized.RUWaitDuration(), Duration::from_millis(20));
 }
 #[derive(Default)]
-struct RUTerminalRuntime {
+pub(crate) struct RUTerminalRuntime {
+    pub(crate) killer: astersql_util_sqlkiller::sqlkiller::SQLKiller,
+    pub(crate) slow_query_success: std::cell::RefCell<Vec<bool>>,
     state: crate::statement_ru_result::StatementRUInstallState,
     panic_evidence: bool,
     ru_version: Option<u8>,
@@ -2695,7 +2697,7 @@ impl crate::adapter::AdapterRuntime for RUTerminalRuntime {
         if self.stream_mode == 5 {
             Err(errors::New("killed"))
         } else {
-            Ok(())
+            self.killer.HandleSignal()
         }
     }
     fn CurrentDatabase(&self) -> String {
@@ -2809,9 +2811,10 @@ impl crate::adapter::AdapterRuntime for RUTerminalRuntime {
         &self,
         _transaction_ts: u64,
         _sql: &str,
-        _success: bool,
+        success: bool,
         _has_more_results: bool,
     ) -> Option<crate::slow_query_cache::slowQueryKey> {
+        self.slow_query_success.borrow_mut().push(success);
         None
     }
     fn Summary(&self, _summary: &StatementSummary) {}
@@ -2987,6 +2990,27 @@ fn go_merge_187_terminal_once_suppression_and_first_outcome() {
     stmt.recordStatementRURootEOF();
     stmt.abortStatementRU();
     assert!(stmt.finishStatementRU(None).is_none());
+}
+
+#[test]
+fn TestStatementRUTerminalFirstCallWins() {
+    use astersql_util_sqlkiller::sqlkiller::QueryInterrupted;
+
+    let runtime = Arc::new(RUTerminalRuntime::default());
+    let mut stmt = ru_terminal_stmt();
+    stmt.Ctx = runtime.clone();
+    let owner = stmt.StatementCtx.statement_ru_owner.clone().unwrap();
+    let mut rows = stmt.PointGet().unwrap();
+    stmt.RecordStatementRUFinalOutcome(true);
+    runtime.killer.SendKillSignal(QueryInterrupted);
+    let mut output = rows.NewChunk();
+    let error = rows.Next(&mut output).unwrap_err();
+    runtime.killer.Reset();
+    assert_eq!(rows.last_errors_for_test().len(), 1);
+    assert!(rows.last_errors_for_test()[0].ptr_eq(&error));
+    assert!(owner.take_terminal_setup().is_none());
+    assert!(stmt.finishStatementRU(None).is_none());
+    rows.Close().unwrap();
 }
 
 #[test]

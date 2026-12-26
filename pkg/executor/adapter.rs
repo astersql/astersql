@@ -660,6 +660,11 @@ pub struct recordSet {
 }
 
 impl recordSet {
+    #[cfg(test)]
+    pub(crate) fn last_errors_for_test(&self) -> &[errors::SharedError] {
+        &self.lastErrs
+    }
+
     /// 懒构建并返回结果列元数据。
     pub fn Fields(&mut self) -> &[ResultField] {
         if self.fields.is_empty() {
@@ -676,6 +681,7 @@ impl recordSet {
     pub fn Next(&mut self, request: &mut chunk::Chunk) -> AdapterResult {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> AdapterResult {
             if let Err(error) = self.stmt.Ctx.KillSignal() {
+                self.lastErrs.push(error.clone());
                 return Err(error);
             }
             let executor = self
