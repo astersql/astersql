@@ -232,6 +232,8 @@ mod job_worker_test;
 #[cfg(test)]
 mod main_test;
 #[cfg(test)]
+mod masking_policy_internal_test;
+#[cfg(test)]
 mod masking_policy_test;
 #[cfg(test)]
 mod metabuild_test;

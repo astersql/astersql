@@ -363,17 +363,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     if finished {
         let t = table.unwrap();
         if !rollingback {
-            let col = dropped_id;
-            for policy in crate::persistent_masking_actions::policies_on_column(context, t.ID, col)?
-            {
-                context.query(
-                    &format!(
-                        "DELETE FROM mysql.tidb_masking_policy WHERE policy_id={}",
-                        policy[0]
-                    ),
-                    "drop-masking-policy",
-                )?;
-            }
+            crate::persistent_masking_actions::drop_policies_on_column(context, t.ID, dropped_id)?;
             args.PartitionIDs = t
                 .GetPartitionInfo()
                 .map(|p| p.Definitions.iter().map(|d| d.ID).collect())

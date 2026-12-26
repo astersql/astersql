@@ -52,7 +52,7 @@ pub enum MaskingPolicyType {
 /// 例如 `INSERT INTO ... SELECT`、`UPDATE ... SELECT`、`DELETE ... SELECT`、
 /// CTAS（CREATE TABLE AS SELECT）在包含受限标志时会被拦截。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct MaskingPolicyRestrictOps(u8);
+pub struct MaskingPolicyRestrictOps(pub(crate) u8);
 
 impl MaskingPolicyRestrictOps {
     /// 禁止 INSERT INTO ... SELECT 读取脱敏列。

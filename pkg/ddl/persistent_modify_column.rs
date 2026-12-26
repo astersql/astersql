@@ -395,7 +395,25 @@ pub fn sync_policy(
         } else {
             restrict.join(",")
         };
-        context.query(&format!("UPDATE mysql.tidb_masking_policy SET policy_name={},db_name={},table_name={},table_id={},column_id={},column_name={},expression={},status={},masking_type={},restrict_on={},updated_at={} WHERE policy_id={}",quote(&policy[1]),quote(&policy[2]),quote(&table.Name.O),table.ID,new.ID,quote(&new.Name.O),quote(&expression),quote(status),quote(masking_type),quote(&restrict),quote(&now),policy[0]),"update-masking-policy")?;
+        crate::persistent_masking_actions::write_policy(
+            context,
+            &format!(
+                "UPDATE mysql.tidb_masking_policy SET policy_name={},db_name={},table_name={},table_id={},column_id={},column_name={},expression={},status={},masking_type={},restrict_on={},updated_at={} WHERE policy_id={}",
+                quote(&policy[1]),
+                quote(&policy[2]),
+                quote(&table.Name.O),
+                table.ID,
+                new.ID,
+                quote(&new.Name.O),
+                quote(&expression),
+                quote(status),
+                quote(masking_type),
+                quote(&restrict),
+                quote(&now),
+                policy[0]
+            ),
+            "update-masking-policy",
+        )?;
     }
     Ok(())
 }

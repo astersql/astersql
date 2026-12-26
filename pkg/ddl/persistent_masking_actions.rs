@@ -89,20 +89,111 @@ fn read_policies(
     }
     Ok(rows)
 }
-pub fn drop_policies_on_table(
+/// Internal SQL can flush staged metadata even when the statement fails.
+pub(crate) fn write_policy(
     context: &mut dyn JobExecutionContext,
-    table: i64,
+    sql: &str,
+    label: &str,
 ) -> Result<(), String> {
-    for policy in policies_on_table(context, table)? {
-        context.query(
-            &format!(
-                "DELETE FROM mysql.tidb_masking_policy WHERE policy_id={}",
-                policy[0].parse::<i64>().map_err(|e| e.to_string())?
-            ),
+    context.mark_must_rollback_transaction_on_error();
+    context.query(sql, label).map(|_| ())
+}
+
+pub fn insert_policy(
+    context: &mut dyn JobExecutionContext,
+    policy: &mut astersql_meta_model::group_3::MaskingPolicyInfo,
+) -> Result<(), String> {
+    use crate::masking_policy::{MaskingPolicyRestrictOps, masking_policy_restrict_ops_to_string};
+    use crate::table_mode::sql_text as quote;
+    let restrict =
+        masking_policy_restrict_ops_to_string(MaskingPolicyRestrictOps(policy.RestrictOps));
+    let sql = format!(
+        "INSERT INTO mysql.tidb_masking_policy \
+         (policy_name,db_name,table_name,table_id,column_name,column_id,expression,status,\
+         masking_type,restrict_on,created_at,updated_at,created_by) \
+         VALUES ({},{},{},{},{},{},{},{},{},{},{},{},{})",
+        quote(&policy.Name.O),
+        quote(&policy.DBName.O),
+        quote(&policy.TableName.O),
+        policy.TableID,
+        quote(&policy.ColumnName.O),
+        policy.ColumnID,
+        quote(&policy.Expression),
+        quote(policy.Status.String()),
+        quote(&policy.MaskingType),
+        quote(&restrict),
+        quote(&policy.CreatedAt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()),
+        quote(&policy.UpdatedAt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()),
+        quote(&policy.CreatedBy),
+    );
+    write_policy(context, &sql, "create-masking-policy")?;
+    let rows = context.query("SELECT LAST_INSERT_ID()", "last-insert-id-masking-policy")?;
+    if rows.len() != 1 {
+        return Err(format!(
+            "unexpected last insert id row count: {}",
+            rows.len()
+        ));
+    }
+    policy.ID = rows[0]
+        .first()
+        .ok_or("missing last insert id")?
+        .parse::<i64>()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn drop_policies_by_database(
+    context: &mut dyn JobExecutionContext,
+    database: &str,
+) -> Result<(), String> {
+    let sql = format!(
+        "DELETE FROM mysql.tidb_masking_policy WHERE db_name={}",
+        crate::table_mode::sql_text(database)
+    );
+    match write_policy(context, &sql, "drop-masking-policies-by-db") {
+        Err(error)
+            if matches!(
+                error.as_str(),
+                "Table 'mysql.tidb_masking_policy' doesn't exist"
+                    | "[schema:1146]Table 'mysql.tidb_masking_policy' doesn't exist"
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn delete_policies(
+    context: &mut dyn JobExecutionContext,
+    policies: Vec<Vec<String>>,
+) -> Result<(), String> {
+    for policy in policies {
+        let id = policy[0].parse::<i64>().map_err(|e| e.to_string())?;
+        write_policy(
+            context,
+            &format!("DELETE FROM mysql.tidb_masking_policy WHERE policy_id={id}"),
             "drop-masking-policy",
         )?;
     }
     Ok(())
+}
+
+pub fn drop_policies_on_table(
+    context: &mut dyn JobExecutionContext,
+    table: i64,
+) -> Result<(), String> {
+    let policies = policies_on_table(context, table)?;
+    delete_policies(context, policies)
+}
+
+pub(crate) fn drop_policies_on_column(
+    context: &mut dyn JobExecutionContext,
+    table: i64,
+    column: i64,
+) -> Result<(), String> {
+    let policies = policies_on_column(context, table, column)?;
+    delete_policies(context, policies)
 }
 
 pub fn drop_mview_dependency_error(table: &astersql_meta_model::TableInfo) -> Option<&'static str> {
@@ -422,7 +513,7 @@ fn update_materialized_view_dependencies(
 fn sql_string(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
-fn update_policy_names(
+pub(crate) fn update_policy_names(
     context: &mut dyn JobExecutionContext,
     id: i64,
     schema: &str,
@@ -435,7 +526,17 @@ fn update_policy_names(
             continue;
         }
         let now = context.masking_policy_timestamp()?;
-        context.query(&format!("UPDATE mysql.tidb_masking_policy SET db_name={},table_name={},updated_at={} WHERE policy_id={}",sql_string(schema),sql_string(table),sql_string(&now),policy[0]),"update-masking-policy-names")?;
+        write_policy(
+            context,
+            &format!(
+                "UPDATE mysql.tidb_masking_policy SET db_name={},table_name={},updated_at={} WHERE policy_id={}",
+                sql_string(schema),
+                sql_string(table),
+                sql_string(&now),
+                policy[0]
+            ),
+            "update-masking-policy-names",
+        )?;
     }
     Ok(())
 }
@@ -675,6 +776,38 @@ fn txn_delete_table(meta: &mut TransactionMutator<'_>, db: i64, id: i64) -> Resu
     meta.drop_table_only(db, id)
 }
 
+pub(crate) fn update_policy_table_id_after_truncate(
+    context: &mut dyn JobExecutionContext,
+    old_id: i64,
+    new_id: i64,
+    job: &mut Job,
+) -> Result<(), String> {
+    // Internal SQL may flush the old table deletion out of the statement stage.
+    context.mark_must_rollback_transaction_on_error();
+    let policies = policies_on_table(context, old_id).map_err(|e| {
+        job.state = JobState::Cancelled;
+        e
+    })?;
+    let now = context.masking_policy_timestamp()?;
+    for policy in policies {
+        write_policy(
+            context,
+            &format!(
+                "UPDATE mysql.tidb_masking_policy SET table_id={},updated_at={} WHERE policy_id={}",
+                new_id,
+                sql_string(&now),
+                policy[0]
+            ),
+            "update-masking-policy-table-id",
+        )
+        .map_err(|e| {
+            job.state = JobState::Cancelled;
+            e
+        })?;
+    }
+    Ok(())
+}
+
 pub fn truncate_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64, String> {
     let mut args = astersql_meta_model::group_2::GetTruncateTableArgs(job).map_err(|e| {
         job.state = JobState::Cancelled;
@@ -808,16 +941,7 @@ pub fn truncate_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> R
         replica.AvailablePartitionIDs.clear();
     }
     t.ID = args.NewTableID;
-    // Internal SQL may flush the old table deletion out of the statement stage.
-    context.mark_must_rollback_transaction_on_error();
-    let policies = policies_on_table(context, old.ID).map_err(|e| {
-        job.state = JobState::Cancelled;
-        e
-    })?;
-    let now = context.masking_policy_timestamp()?;
-    for policy in policies {
-        context.query(&format!("UPDATE mysql.tidb_masking_policy SET table_id={},updated_at={} WHERE policy_id={}",t.ID,sql_string(&now),policy[0]),"update-masking-policy-table-id").map_err(|e|{job.state=JobState::Cancelled;e})?;
-    }
+    update_policy_table_id_after_truncate(context, old.ID, t.ID, job)?;
     let mut bundles = Vec::new();
     context.with_transaction(&mut |txn| {
         let meta = TransactionMutator::new(txn);
