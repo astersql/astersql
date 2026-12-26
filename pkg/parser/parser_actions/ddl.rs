@@ -19,6 +19,9 @@ use super::{Context, Rhs};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum DdlRule {
+    Geometry(parser_types::GeometryType),
+    ColumnSrid,
+    SpatialIndex,
     PgColumnType,
     PgIdentityAlways,
     PgIdentity,
@@ -641,6 +644,36 @@ enum DdlRule {
 
 fn identify(rule_id: RuleId) -> Option<DdlRule> {
     match rule_id.as_str() {
+        "geometrytypename_geometry--063e5d7c41ae1dbf" => {
+            Some(DdlRule::Geometry(parser_types::GeomGeometry))
+        }
+        "geometrysubtypename_point--35c24bd188a5cbbf" => {
+            Some(DdlRule::Geometry(parser_types::GeomPoint))
+        }
+        "geometrysubtypename_linestring--106d7a69766217a6" => {
+            Some(DdlRule::Geometry(parser_types::GeomLineString))
+        }
+        "geometrysubtypename_polygon--b59f65f31d724d27" => {
+            Some(DdlRule::Geometry(parser_types::GeomPolygon))
+        }
+        "geometrysubtypename_multipoint--0386486eca65bf14" => {
+            Some(DdlRule::Geometry(parser_types::GeomMultiPoint))
+        }
+        "geometrysubtypename_multilinestring--5f8526b567dd10cb" => {
+            Some(DdlRule::Geometry(parser_types::GeomMultiLineString))
+        }
+        "geometrysubtypename_multipolygon--1d90d5e55ef49cd4" => {
+            Some(DdlRule::Geometry(parser_types::GeomMultiPolygon))
+        }
+        "geometrysubtypename_geometrycollection--0ed319ff95f7ab5f" => {
+            Some(DdlRule::Geometry(parser_types::GeomGeometryCollection))
+        }
+        "geometrysubtypename_geomcollection--b816d6f3e0e28297" => {
+            Some(DdlRule::Geometry(parser_types::GeomGeometryCollection))
+        }
+        "columnoption_srid_hexlit--1277df3327a8084f"
+        | "columnoption_srid_num--c9637c315276d713" => Some(DdlRule::ColumnSrid),
+        "constraintelem_spatial_keyorindexopt_indexname_i--925dd1747bf27932" => Some(DdlRule::SpatialIndex),
         id if id.starts_with("stringtype_varchar_prec_empty--") => Some(DdlRule::PgUnboundedVarchar),
         id if id.starts_with("dateandtimetype_pginterval_pgintervalopt--") || id.starts_with("dateandtimetype_pginterval_prec_empty--") => Some(DdlRule::PgIntervalColumn),
         "pgunsupportedconstraint_check_expression_notsym--a6cedb10a696815f" => Some(DdlRule::PgUnsupportedNotValid),
@@ -1998,6 +2031,30 @@ fn apply_rule(rule: DdlRule, mut rhs: Rhs<'_>, context: Context<'_>) -> Result<b
         lexer: yylex,
     } = context;
     match rule {
+        DdlRule::Geometry(subtype) => {
+            let mut tp = parser_types::NewFieldType(parser_mysql::r#type::TypeGeometry);
+            tp.SetGeometryType(subtype);
+            parser_test_driver::SetBinChsClnFlag(&mut tp);
+            out.item = Some(Box::new(tp));
+        }
+        DdlRule::ColumnSrid => {
+            let value = rhs[2].item.as_deref().ok_or(1isize)?;
+            let srid = match value.downcast_ref::<parser_test_driver::HexLiteral>() {
+                Some(hex) => getUint64FromBinaryLiteral(hex),
+                None => Some(getUint64FromNUM(value)),
+            };
+            let Some(srid) = srid.and_then(|n| u32::try_from(n).ok()) else {
+                yylex.AppendError(
+                    ErrDataOutOfRange.GenWithStackByArgs(&["SRID".into(), "SRID".into()]),
+                );
+                return Err(1);
+            };
+            out.item = Some(Box::new(parser_ast::ColumnOption {
+                Tp: parser_ast::ColumnOptionType::SRID,
+                SRID: srid,
+                ..Default::default()
+            }));
+        }
         DdlRule::PgColumnType => {
             if parser_state.sql_dialect() != parser_ast::SqlDialect::PostgreSQL {
                 yylex.AppendError(ErrSyntax.GenWithStackByArgs(&[]));
@@ -4660,7 +4717,8 @@ fn apply_rule(rule: DdlRule, mut rhs: Rhs<'_>, context: Context<'_>) -> Result<b
             out.item = Some(Box::new(false))
         }
         DdlRule::VirtualOrStoredAlt03 => out.item = Some(Box::new(true)),
-        DdlRule::ConstraintElemAlt01
+        DdlRule::SpatialIndex
+        | DdlRule::ConstraintElemAlt01
         | DdlRule::ConstraintElemAlt02
         | DdlRule::ConstraintElemAlt03
         | DdlRule::ConstraintElemAlt04
@@ -4668,6 +4726,7 @@ fn apply_rule(rule: DdlRule, mut rhs: Rhs<'_>, context: Context<'_>) -> Result<b
         | DdlRule::ConstraintElemAlt06 => {
             let mut constraint = parser_ast::Constraint::default();
             constraint.Tp = match rule {
+                DdlRule::SpatialIndex => parser_ast::ConstraintType::Spatial,
                 DdlRule::ConstraintElemAlt01 => parser_ast::ConstraintType::PrimaryKey,
                 DdlRule::ConstraintElemAlt02 => parser_ast::ConstraintType::Fulltext,
                 DdlRule::ConstraintElemAlt03 => parser_ast::ConstraintType::Index,
@@ -4744,7 +4803,7 @@ fn apply_rule(rule: DdlRule, mut rhs: Rhs<'_>, context: Context<'_>) -> Result<b
                 {
                     constraint.Name = name.String.clone();
                     constraint.IsEmptyIndex = name.Empty;
-                    if rule == DdlRule::ConstraintElemAlt02 {
+                    if matches!(rule, DdlRule::ConstraintElemAlt02 | DdlRule::SpatialIndex) {
                         constraint.Option = Some(
                             rhs.borrow(rhs_len - (0))
                                 .expect("DDL RHS position")

@@ -1455,3 +1455,41 @@ fn port_4150cef7a2_binary_expression_default_metadata() {
     );
     assert!(table.Columns[5].GetDefaultValue().is_none());
 }
+
+#[test]
+fn TestGeometryColumnNotSupported() {
+    let context = metabuild::NewContext::<(), std::convert::Infallible>(Vec::new());
+    let reject = |definition: &str, expected: &str| {
+        let stmt = parse_create(&format!("create table t ({definition})"));
+        let err = BuildTableInfoFromAST(&context, &stmt)
+            .err()
+            .expect(definition);
+        assert_eq!(err.to_string(), expected, "{definition}");
+    };
+    let geometry = "[ddl:1235]This version of TiDB doesn't yet support 'geometry columns'";
+    let srid = "[ddl:1221]Incorrect usage of SRID and non-geometry column";
+    for name in [
+        "geometry",
+        "point",
+        "linestring",
+        "polygon",
+        "multipoint",
+        "multilinestring",
+        "multipolygon",
+        "geometrycollection",
+        "geomcollection",
+    ] {
+        reject(&format!("a int, g {name}"), geometry);
+    }
+    reject("g point not null srid 4326", geometry);
+    reject("g geometry as (null) stored srid 0", geometry);
+    for value in ["1", "'abc'", "x'00'", "(1)"] {
+        reject(&format!("g point default {value}"), geometry);
+    }
+    reject("a int srid 4326", srid);
+    reject("a varchar(10) not null srid 0", srid);
+    reject(
+        "g point not null srid 4326, spatial key sk (g)",
+        "[ddl:8200]SPATIAL index is not supported",
+    );
+}

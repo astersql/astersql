@@ -970,4 +970,13 @@ mod token {
     pub const pgOverriding: i32 = 58287;
     pub const pgValidate: i32 = 58288;
     pub const pgValid: i32 = 58289;
+    pub const geomCollection: i32 = 58290;
+    pub const geometry: i32 = 58291;
+    pub const geometryCollection: i32 = 58292;
+    pub const lineString: i32 = 58293;
+    pub const multiLineString: i32 = 58294;
+    pub const multiPoint: i32 = 58295;
+    pub const multiPolygon: i32 = 58296;
+    pub const polygon: i32 = 58297;
+    pub const srid: i32 = 58298;
 }

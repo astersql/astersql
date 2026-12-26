@@ -25,6 +25,9 @@ use std::any::Any as YyAny;
 use std::sync::LazyLock as YyLazyLock;
 
 // 下列错误值对应 Go 包级 parser 错误；构造方式保留 terror 错误类与 MySQL 错误码的映射。
+pub static ErrDataOutOfRange: YyLazyLock<Box<terror::Error>> = YyLazyLock::new(|| {
+    terror::ClassParser.NewStd(terror::ErrCode(mysql::ErrDataOutOfRange as isize))
+});
 /// 语法错误（MySQL ErrSyntax）。
 pub static ErrSyntax: YyLazyLock<Box<terror::Error>> =
     YyLazyLock::new(|| terror::ClassParser.NewStd(terror::ErrCode(mysql::ErrSyntax as isize)));
@@ -694,6 +697,13 @@ fn toBit(lexer: &mut dyn yyLexer, lval: &mut yySymType, text: &str) -> i32 {
             invalid
         }
     }
+}
+
+// Checked big-endian accumulation naturally ignores any number of leading zero bytes.
+fn getUint64FromBinaryLiteral(lit: &parser_test_driver::HexLiteral) -> Option<u64> {
+    lit.0.iter().try_fold(0u64, |value, &byte| {
+        value.checked_mul(256)?.checked_add(u64::from(byte))
+    })
 }
 
 // getUint64FromNUM 对应 Go 的类型 switch，只接受 i64/u64，其他动态类型返回零。

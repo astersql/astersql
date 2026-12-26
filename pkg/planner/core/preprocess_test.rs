@@ -440,3 +440,45 @@ fn test_should_calc_found_rows_commit_17da27f() {
         }
     }
 }
+
+#[test]
+fn TestValidatorGeometry() {
+    let index = "[ddl:8200]SPATIAL index is not supported";
+    let cast = "[planner:1235]This version of TiDB doesn't yet support 'spatial type casts'";
+    for (sql, expected) in [
+        (
+            "CREATE TABLE t(g POINT NOT NULL SRID 4326, SPATIAL KEY sk (g))",
+            index,
+        ),
+        (
+            "CREATE TABLE t(g GEOMETRY NOT NULL, SPATIAL INDEX (g))",
+            index,
+        ),
+        ("CREATE TABLE t(g GEOMETRY NOT NULL, SPATIAL (g))", index),
+        ("ALTER TABLE t ADD SPATIAL INDEX ai (g)", index),
+        (
+            "SELECT CAST(0x00000000010100000000000000000000000000000000000000 AS POINT)",
+            cast,
+        ),
+        ("SELECT CONVERT(0x00, MULTIPOLYGON)", cast),
+        ("SELECT CAST('[]' AS POINT ARRAY)", cast),
+        ("SELECT JSON_SUM_CRC32('[]' AS POINT ARRAY)", cast),
+        ("CREATE SPATIAL INDEX sk ON t (a)", index),
+        ("SELECT CAST(1 AS SIGNED)", ""),
+        ("CREATE TABLE t (a POINT SRID 0)", ""),
+    ] {
+        let stmt = parser_dependency::New().ParseOneStmt(sql, "", "").unwrap();
+        let result = crate::preprocess::CheckSelectLockTargets(
+            stmt.as_ref(),
+            "test",
+            |_, _| None,
+            false,
+            false,
+        );
+        assert_eq!(
+            result.err().map(|e| e.to_string()).unwrap_or_default(),
+            expected,
+            "{sql}"
+        );
+    }
+}

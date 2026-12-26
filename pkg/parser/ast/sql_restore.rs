@@ -262,7 +262,23 @@ pub fn restore_expr(expr: &parser_ast::ExprNode) -> Result<String, String> {
                 .iter()
                 .map(restore_expr)
                 .collect::<Result<Vec<_>, _>>()?
-                .join(",");
+                .join(
+                    if matches!(
+                        function.as_str(),
+                        "POINT"
+                            | "LINESTRING"
+                            | "POLYGON"
+                            | "MULTIPOINT"
+                            | "MULTILINESTRING"
+                            | "MULTIPOLYGON"
+                            | "GEOMETRYCOLLECTION"
+                            | "GEOMCOLLECTION"
+                    ) {
+                        ", "
+                    } else {
+                        ","
+                    },
+                );
             if Schema.O.is_empty() {
                 Ok(format!("{function}({args})"))
             } else {
@@ -396,7 +412,14 @@ pub fn restore_expr(expr: &parser_ast::ExprNode) -> Result<String, String> {
             FunctionType,
             ExplicitCharSet,
         } => {
-            let value = restore_expr(Expr)?;
+            let value = if Tp.ArrayType().GetType() == parser_mysql::r#type::TypeGeometry
+                && let ExprKind::Value(v) = &Expr.Kind
+                && matches!(&v.Datum, ValueDatum::HexLiteral(_))
+            {
+                format!("x'{}'", &v.text()[2..])
+            } else {
+                restore_expr(Expr)?
+            };
             if Tp.GetFlag() & parser_mysql::r#type::IsBooleanFlag != 0 {
                 return Ok(format!("CAST({value} AS BOOLEAN)"));
             }
@@ -659,7 +682,181 @@ fn restore_grant_users(users: &[parser_ast::UserSpec]) -> String {
         .join(", ")
 }
 
+// The generic DDL fallback returns the original SQL. Rebuild spatial definitions
+// from the AST so aliases, literal bases and optional KEY/INDEX normalize.
+fn restore_spatial_column(col: &ColumnDef) -> Option<String> {
+    use parser_types::format;
+    let mut bytes = Vec::new();
+    col.Tp
+        .Restore(&mut format::NewRestoreCtx(
+            format::DefaultRestoreFlags,
+            &mut bytes,
+        ))
+        .ok()?;
+    let mut sql = format!(
+        "{} {}",
+        restore_column_name(&col.Name),
+        String::from_utf8(bytes).ok()?
+    );
+    for opt in &col.Options {
+        sql.push(' ');
+        sql.push_str(&match opt.Tp {
+            ColumnOptionType::SRID => format!("SRID {}", opt.SRID),
+            ColumnOptionType::NotNull => "NOT NULL".into(),
+            ColumnOptionType::Null => "NULL".into(),
+            ColumnOptionType::DefaultValue => {
+                format!("DEFAULT {}", restore_expr(opt.Expr.as_ref()?).ok()?)
+            }
+            ColumnOptionType::Comment => format!(
+                "COMMENT '{}'",
+                match &opt.Expr.as_ref()?.Kind {
+                    ExprKind::Value(v) => v.text(),
+                    _ => return None,
+                }
+                .replace('\'', "''")
+            ),
+            ColumnOptionType::Generated => format!(
+                "GENERATED ALWAYS AS({}) {}",
+                restore_expr(opt.Expr.as_ref()?).ok()?,
+                if opt.Stored { "STORED" } else { "VIRTUAL" }
+            ),
+            _ => return None,
+        });
+    }
+    Some(sql)
+}
+
+fn spatial_keys(keys: &[IndexPartSpecification], option: Option<&IndexOption>) -> Option<String> {
+    let parts = keys
+        .iter()
+        .map(|key| {
+            let part = if let Some(column) = &key.Column {
+                ddl::IndexPartSpecification::column(
+                    &column.Name.O,
+                    (key.Length > 0).then_some(key.Length as u64),
+                    key.Desc,
+                )
+            } else {
+                ddl::IndexPartSpecification::expression(
+                    restore_expr(key.Expr.as_ref()?).ok()?,
+                    key.Desc,
+                )
+            };
+            Some(part.restore())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut sql = format!("({})", parts.join(","));
+    if let Some(opt) = option.filter(|opt| !opt.is_empty()) {
+        sql.push(' ');
+        sql.push_str(&opt.restore());
+    }
+    Some(sql)
+}
+
+fn restore_spatial_constraint(c: &Constraint) -> Option<String> {
+    if c.Tp != ConstraintType::Spatial {
+        return None;
+    }
+    let mut sql = "SPATIAL".to_owned();
+    if !c.Name.is_empty() || c.IsEmptyIndex {
+        sql.push(' ');
+        sql.push_str(&quote(&c.Name));
+    }
+    sql.push_str(&spatial_keys(&c.Keys, c.Option.as_ref())?);
+    Some(sql)
+}
+
+fn restore_spatial_ddl(node: &dyn Node) -> Option<String> {
+    let spatial = |col: &ColumnDef| {
+        col.Tp.GetType() == parser_mysql::r#type::TypeGeometry
+            || col.Options.iter().any(|o| o.Tp == ColumnOptionType::SRID)
+    };
+    let n = node.as_any();
+    if let Some(stmt) = n.downcast_ref::<CreateTableStmt>() {
+        if stmt.IfNotExists
+            || stmt.TemporaryKeyword != TemporaryKeyword::None
+            || !stmt.Options.is_empty()
+            || stmt.Partition.is_some()
+            || stmt.Select.is_some()
+            || !stmt.SplitIndex.is_empty()
+            || stmt.ReferTable.is_some()
+            || !(stmt.Cols.iter().any(spatial)
+                || stmt
+                    .Constraints
+                    .iter()
+                    .any(|c| c.Tp == ConstraintType::Spatial))
+        {
+            return None;
+        }
+        let defs = stmt
+            .Cols
+            .iter()
+            .map(restore_spatial_column)
+            .chain(stmt.Constraints.iter().map(restore_spatial_constraint))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(format!(
+            "CREATE TABLE {} ({})",
+            restore_table_name_core(&stmt.Table),
+            defs.join(",")
+        ));
+    }
+    if let Some(stmt) = n.downcast_ref::<AlterTableStmt>() {
+        let mut parts = vec![];
+        for spec in &stmt.Specs {
+            if spec.IfExists || spec.IfNotExists || spec.Position.Tp != ColumnPositionType::None {
+                return None;
+            }
+            if let Some(c) = &spec.Constraint {
+                parts.push(format!("ADD {}", restore_spatial_constraint(c)?));
+                continue;
+            }
+            let [col] = spec.NewColumns.as_slice() else {
+                return None;
+            };
+            if !spatial(col) {
+                return None;
+            }
+            let op = match spec.Tp {
+                AlterTableType::AddColumns => "ADD COLUMN".into(),
+                AlterTableType::ModifyColumn => "MODIFY COLUMN".into(),
+                AlterTableType::ChangeColumn => format!(
+                    "CHANGE COLUMN {}",
+                    restore_column_name(spec.OldColumnName.as_ref()?)
+                ),
+                _ => return None,
+            };
+            parts.push(format!("{op} {}", restore_spatial_column(col)?));
+        }
+        if !parts.is_empty() {
+            return Some(format!(
+                "ALTER TABLE {} {}",
+                restore_table_name_core(&stmt.Table),
+                parts.join(", ")
+            ));
+        }
+    }
+    if let Some(stmt) = n.downcast_ref::<CreateIndexStmt>()
+        && stmt.KeyType == IndexKeyType::Spatial
+        && !stmt.IfNotExists
+        && stmt
+            .LockAlg
+            .as_ref()
+            .is_none_or(|a| *a == IndexLockAndAlgorithm::default())
+    {
+        return Some(format!(
+            "CREATE SPATIAL INDEX {} ON {} {}",
+            quote(&stmt.IndexName),
+            restore_table_name_core(&stmt.Table),
+            spatial_keys(&stmt.IndexPartSpecifications, stmt.Option.as_ref())?
+        ));
+    }
+    None
+}
+
 pub fn restore_node(node: &dyn parser_ast::Node) -> Result<String, String> {
+    if let Some(sql) = restore_spatial_ddl(node) {
+        return Ok(sql);
+    }
     if let Some(stmt) = node.as_any().downcast_ref::<parser_ast::SetRoleStmt>() {
         let mut sql = "SET ROLE".to_owned();
         sql.push_str(match stmt.SetRoleOpt {

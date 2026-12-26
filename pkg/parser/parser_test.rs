@@ -7326,3 +7326,185 @@ fn alter_database_read_only_options() {
         assert!(parser::New().ParseOneStmt(sql, "", "").is_err(), "{sql}");
     }
 }
+
+#[test]
+fn TestGeometryType() {
+    let mut parser = parser::New();
+    for (sql, expected) in [
+        (
+            "create table t (a Geometry, b point, c LineString, d POLYGON, e MultiPoint, f multilinestring, g MULTIPOLYGON, h GeometryCollection, i GeomCollection)",
+            "CREATE TABLE `t` (`a` GEOMETRY,`b` POINT,`c` LINESTRING,`d` POLYGON,`e` MULTIPOINT,`f` MULTILINESTRING,`g` MULTIPOLYGON,`h` GEOMCOLLECTION,`i` GEOMCOLLECTION)",
+        ),
+        (
+            "alter table t add column p point, modify column l linestring, change column a b geomcollection",
+            "ALTER TABLE `t` ADD COLUMN `p` POINT, MODIFY COLUMN `l` LINESTRING, CHANGE COLUMN `a` `b` GEOMCOLLECTION",
+        ),
+        (
+            "create table t (p point srid 4326)",
+            "CREATE TABLE `t` (`p` POINT SRID 4326)",
+        ),
+        (
+            "create table t (p point SRID 4326 not null, q point not null srid 0)",
+            "CREATE TABLE `t` (`p` POINT SRID 4326 NOT NULL,`q` POINT NOT NULL SRID 0)",
+        ),
+        (
+            "create table t (p point default null srid 0 comment 'c' srid 4326)",
+            "CREATE TABLE `t` (`p` POINT DEFAULT NULL SRID 0 COMMENT 'c' SRID 4326)",
+        ),
+        (
+            "create table t (p point as (point(1, 2)) stored srid 0)",
+            "CREATE TABLE `t` (`p` POINT GENERATED ALWAYS AS(POINT(1, 2)) STORED SRID 0)",
+        ),
+        (
+            "alter table t add column p point srid 4326, modify column q geometry srid 0, change column r s polygon srid 4326",
+            "ALTER TABLE `t` ADD COLUMN `p` POINT SRID 4326, MODIFY COLUMN `q` GEOMETRY SRID 0, CHANGE COLUMN `r` `s` POLYGON SRID 4326",
+        ),
+        (
+            "create table t (a int srid 4326)",
+            "CREATE TABLE `t` (`a` INT SRID 4326)",
+        ),
+        (
+            "create table t (p point not null /*!80003 SRID 4326 */)",
+            "CREATE TABLE `t` (`p` POINT NOT NULL SRID 4326)",
+        ),
+        (
+            "create table t (p point srid 04326)",
+            "CREATE TABLE `t` (`p` POINT SRID 4326)",
+        ),
+        (
+            "create table t (p point srid 4294967295)",
+            "CREATE TABLE `t` (`p` POINT SRID 4294967295)",
+        ),
+        (
+            "create table t (p point srid 0x10E6, q point srid 0x10e6)",
+            "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4326)",
+        ),
+        (
+            "create table t (p point srid X'10E6', q point srid x'10e6')",
+            "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4326)",
+        ),
+        (
+            "create table t (p point srid 0x0000000000000000000010E6, q point srid 0xFFFFFFFF)",
+            "CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4294967295)",
+        ),
+        (
+            "create table t (p point srid X'', q point srid 0x00)",
+            "CREATE TABLE `t` (`p` POINT SRID 0,`q` POINT SRID 0)",
+        ),
+        (
+            "create table geometry (geometry geometry, point point, linestring linestring, polygon polygon, multipoint multipoint, multilinestring multilinestring, multipolygon multipolygon, geometrycollection geometrycollection, geomcollection geomcollection, srid int srid 0)",
+            "CREATE TABLE `geometry` (`geometry` GEOMETRY,`point` POINT,`linestring` LINESTRING,`polygon` POLYGON,`multipoint` MULTIPOINT,`multilinestring` MULTILINESTRING,`multipolygon` MULTIPOLYGON,`geometrycollection` GEOMCOLLECTION,`geomcollection` GEOMCOLLECTION,`srid` INT SRID 0)",
+        ),
+        (
+            "select geometry, srid, geomcollection as geometrycollection from srid as linestring",
+            "SELECT `geometry`,`srid`,`geomcollection` AS `geometrycollection` FROM `srid` AS `linestring`",
+        ),
+        (
+            "select Point(1, 2), LineString(Point(0, 0), Point(1, 1)), Polygon(LineString(Point(0, 0), Point(1, 0), Point(0, 1), Point(0, 0)))",
+            "SELECT POINT(1, 2),LINESTRING(POINT(0, 0), POINT(1, 1)),POLYGON(LINESTRING(POINT(0, 0), POINT(1, 0), POINT(0, 1), POINT(0, 0)))",
+        ),
+        (
+            "select MultiPoint(p), MultiLineString(l), MultiPolygon(y), GeometryCollection(p, l), GeomCollection(p, l)",
+            "SELECT MULTIPOINT(`p`),MULTILINESTRING(`l`),MULTIPOLYGON(`y`),GEOMETRYCOLLECTION(`p`, `l`),GEOMCOLLECTION(`p`, `l`)",
+        ),
+        (
+            "create table t (g point not null srid 4326, spatial key sk (g))",
+            "CREATE TABLE `t` (`g` POINT NOT NULL SRID 4326,SPATIAL `sk`(`g`))",
+        ),
+        (
+            "create table t (g geometry not null, spatial index (g), spatial (g) comment 'c' invisible)",
+            "CREATE TABLE `t` (`g` GEOMETRY NOT NULL,SPATIAL(`g`),SPATIAL(`g`) COMMENT 'c' INVISIBLE)",
+        ),
+        (
+            "alter table t add spatial index ai (g), add spatial key (g)",
+            "ALTER TABLE `t` ADD SPATIAL `ai`(`g`), ADD SPATIAL(`g`)",
+        ),
+        (
+            "create spatial index si on t (g)",
+            "CREATE SPATIAL INDEX `si` ON `t` (`g`)",
+        ),
+        (
+            "select cast(g as point), cast(g as LineString), convert(g, polygon), cast(g as multipoint), cast(g as multilinestring), cast(g as multipolygon), cast(g as geometrycollection), cast(g as geomcollection) from t",
+            "SELECT CAST(`g` AS POINT),CAST(`g` AS LINESTRING),CONVERT(`g`, POLYGON),CAST(`g` AS MULTIPOINT),CAST(`g` AS MULTILINESTRING),CAST(`g` AS MULTIPOLYGON),CAST(`g` AS GEOMCOLLECTION),CAST(`g` AS GEOMCOLLECTION) FROM `t`",
+        ),
+        (
+            "select cast(0x00000000010100000000000000000000000000000000000000 as point)",
+            "SELECT CAST(x'00000000010100000000000000000000000000000000000000' AS POINT)",
+        ),
+        (
+            "select cast(g as point array) from t",
+            "SELECT CAST(`g` AS POINT ARRAY) FROM `t`",
+        ),
+    ] {
+        let stmt = parser
+            .ParseOneStmt(sql, "", "")
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(
+            parser_ast::sql_restore::restore_node(stmt.as_ref()).unwrap(),
+            expected,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "create table t (p point(10))",
+        "create table t (p point unsigned)",
+        "create table t (p point binary)",
+        "create table t (p point character set utf8mb4)",
+        "create table t (p point charset binary)",
+        "create table t (p point srid)",
+        "create table t (p point srid 4326.0)",
+        "create table t (p point srid 4.326e3)",
+        "create table t (p point srid 18446744073709551616)",
+        "create table t (p point srid 0X10E6)",
+        "create table t (p point srid b'1000011100110')",
+        "create table t (p point srid 0b1000011100110)",
+        "create table t (p point srid -1)",
+        "create table t (p point srid +4326)",
+        "create table t (p point srid '4326')",
+        "create table t (p point srid (4326))",
+        "create table t (p point srid 0 + 4326)",
+        "create table t (p point srid (0 + 4326))",
+        "create table t (p point srid cast(4326 as unsigned))",
+        "create table t (p point srid @v)",
+        "select Geometry(p)",
+        "select SRID(p)",
+        "create table t (g point not null spatial)",
+        "select cast(g as geometry) from t",
+        "select cast(g as point srid 4326) from t",
+    ] {
+        assert!(parser.ParseOneStmt(sql, "", "").is_err(), "{sql}");
+    }
+    for sql in [
+        "create table t (p point srid 4294967296)",
+        "create table t (p point srid 18446744073709551615)",
+        "create table t (p point srid 0x100000000)",
+        "create table t (p point srid X'010000000000000000')",
+        "alter table t add column p point srid 4294967296",
+    ] {
+        let err = parser.ParseOneStmt(sql, "", "").err().expect(sql);
+        assert_eq!(
+            err.to_string(),
+            "[parser:1690]SRID value is out of range in 'SRID'",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn geometry_column_metadata() {
+    let stmt = parser::New().ParseOneStmt(
+        "create table t (a geometry,b point,c linestring,d polygon,e multipoint,f multilinestring,g multipolygon,h geometrycollection,i geomcollection)", "", "").unwrap();
+    let table = stmt
+        .as_any()
+        .downcast_ref::<parser_ast::CreateTableStmt>()
+        .unwrap();
+    assert_eq!(table.Cols.len(), 9);
+    for (col, code) in table.Cols.iter().zip([0, 1, 2, 3, 4, 5, 6, 7, 7]) {
+        let tp = &col.Tp;
+        assert_eq!(tp.GetType(), parser_mysql::r#type::TypeGeometry);
+        assert_eq!(tp.GetGeometryType().0, code);
+        assert_eq!(tp.GetCharset(), "binary");
+        assert_eq!(tp.GetCollate(), "binary");
+        assert!(parser_mysql::r#type::HasBinaryFlag(tp.GetFlag()));
+    }
+}

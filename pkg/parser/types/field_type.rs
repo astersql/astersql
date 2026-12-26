@@ -128,13 +128,81 @@ pub struct FieldType {
     elems: Option<Vec<String>>,
     elemsIsBinaryLit: Option<Vec<bool>>,
     array: bool,
+    subtype: GeometryType,
     postgresql_declaration: bool,
     postgresql_text_oid: Option<u32>,
     postgresql_array_element: Option<PostgreSQLArrayElement>,
     postgresql_record_fields: Option<Vec<PostgreSQLRecordField>>,
 }
 
+/// Stable OGC WKB codes stored in table metadata. Zero accepts every subtype.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct GeometryType(pub u8);
+
+pub const GeomGeometry: GeometryType = GeometryType(0);
+pub const GeomPoint: GeometryType = GeometryType(1);
+pub const GeomLineString: GeometryType = GeometryType(2);
+pub const GeomPolygon: GeometryType = GeometryType(3);
+pub const GeomMultiPoint: GeometryType = GeometryType(4);
+pub const GeomMultiLineString: GeometryType = GeometryType(5);
+pub const GeomMultiPolygon: GeometryType = GeometryType(6);
+pub const GeomGeometryCollection: GeometryType = GeometryType(7);
+
+impl GeometryType {
+    fn is_generic(&self) -> bool {
+        *self == GeomGeometry
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GeomGeometry => "geometry",
+            GeomPoint => "point",
+            GeomLineString => "linestring",
+            GeomPolygon => "polygon",
+            GeomMultiPoint => "multipoint",
+            GeomMultiLineString => "multilinestring",
+            GeomMultiPolygon => "multipolygon",
+            GeomGeometryCollection => "geomcollection",
+            _ => "",
+        }
+    }
+}
+
+impl std::fmt::Display for GeometryType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 impl FieldType {
+    pub fn SetGeometryType(&mut self, subtype: GeometryType) {
+        self.subtype = subtype;
+    }
+
+    pub fn GetGeometryType(&self) -> GeometryType {
+        self.subtype
+    }
+
+    fn type_name(&self) -> String {
+        if self.GetType() == mysql::TypeGeometry {
+            self.subtype.to_string()
+        } else {
+            TypeToStr(self.GetType(), &self.charset)
+        }
+    }
+
     /// DeepCopy 深复制 FieldType；`None` 对应 Go 的 nil 接收者。
     // DeepCopy 对应 Go 的深复制；Option 保留 nil 接收者可返回 nil 的语义。
     pub fn DeepCopy(value: Option<&Self>) -> Option<Self> {
@@ -159,6 +227,7 @@ impl FieldType {
             h.HashBool(*elem);
         }
         h.HashBool(self.array);
+        h.HashByte(self.subtype.0);
         if self.postgresql_declaration { h.HashBool(true); }
         if let Some(oid) = self.postgresql_text_oid {
             h.HashUint64(oid as u64);
@@ -198,6 +267,7 @@ impl FieldType {
             && self.GetElemsIsBinaryLit() == other.GetElemsIsBinaryLit()
             && self.postgresql_declaration == other.postgresql_declaration
             && self.array == other.array
+            && self.subtype == other.subtype
             && self.postgresql_text_oid == other.postgresql_text_oid
             && self.postgresql_array_element == other.postgresql_array_element
             && self.postgresql_record_fields == other.postgresql_record_fields
@@ -285,6 +355,7 @@ impl FieldType {
     pub fn SetType(&mut self, tp: u8) {
         self.tp = tp;
         self.array = false;
+        self.subtype = GeomGeometry;
         self.postgresql_declaration = false;
         self.postgresql_text_oid = None;
         self.postgresql_array_element = None;
@@ -473,6 +544,7 @@ impl FieldType {
         self.postgresql_text_oid == other.postgresql_text_oid
             && self.postgresql_record_fields == other.postgresql_record_fields
             && self.postgresql_array_element == other.postgresql_array_element
+            && self.subtype == other.subtype
             && tpEqual
             && (ignoreDecimal || self.decimal == other.decimal)
             && self.charset == other.charset
@@ -549,7 +621,7 @@ impl FieldType {
         self.compact_str_with_integer_width(strict_integer_width())
     }
     fn compact_str_with_integer_width(&self, strict_integer_width: bool) -> String {
-        let ts = TypeToStr(self.GetType(), &self.charset);
+        let ts = self.type_name();
         let (defaultFlen, defaultDecimal) = mysql::GetDefaultFieldLengthAndDecimal(self.GetType());
         let isDecimalNotDefault = self.decimal != defaultDecimal
             && self.decimal != 0
@@ -695,7 +767,7 @@ impl FieldType {
             }
             return Ok(());
         }
-        ctx.WriteKeyWord(&TypeToStr(self.GetType(), &self.charset))?;
+        ctx.WriteKeyWord(&self.type_name())?;
         let (mut precision, mut scale) = (UnspecifiedLength, UnspecifiedLength);
         match self.GetType() {
             mysql::TypeEnum | mysql::TypeSet => {
@@ -837,6 +909,7 @@ impl FieldType {
             mysql::TypeDouble => ctx.WriteKeyWord("DOUBLE")?,
             mysql::TypeFloat => ctx.WriteKeyWord("FLOAT")?,
             mysql::TypeYear => ctx.WriteKeyWord("YEAR")?,
+            mysql::TypeGeometry => ctx.WriteKeyWord(self.subtype.name())?,
             mysql::TypeTiDBVectorFloat32 => ctx.WriteKeyWord("VECTOR")?,
             _ => {}
         }
@@ -959,6 +1032,8 @@ struct jsonFieldType {
     Elems: Option<Vec<String>>,
     ElemsIsBinaryLit: Option<Vec<bool>>,
     Array: bool,
+    #[serde(default, skip_serializing_if = "GeometryType::is_generic")]
+    Subtype: GeometryType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     PostgreSQLTextOid: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -981,6 +1056,7 @@ impl From<&FieldType> for jsonFieldType {
             Elems: ft.elems.clone(),
             ElemsIsBinaryLit: ft.elemsIsBinaryLit.clone(),
             Array: ft.array,
+            Subtype: ft.subtype,
             PostgreSQLDeclaration: ft.postgresql_declaration,
             PostgreSQLTextOid: ft.postgresql_text_oid,
             PostgreSQLArrayElement: ft.postgresql_array_element,
@@ -1001,6 +1077,7 @@ impl From<jsonFieldType> for FieldType {
             elems: value.Elems,
             elemsIsBinaryLit: value.ElemsIsBinaryLit,
             array: value.Array,
+            subtype: value.Subtype,
             postgresql_declaration: value.PostgreSQLDeclaration,
             postgresql_text_oid: value.PostgreSQLTextOid,
             postgresql_array_element: value.PostgreSQLArrayElement,

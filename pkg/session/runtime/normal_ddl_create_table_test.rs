@@ -2600,3 +2600,44 @@ fn normal_ddl_truncate_affinity_cleanup_at_history_boundary() {
         astersql_domain_infosync::setGlobalInfoSyncer(original);
     }
 }
+
+#[test]
+fn geometry_ddl_rejection_preserves_table() {
+    let fixture = Fixture::new();
+    let mut session = fixture.pool.acquire().unwrap();
+    session.query("use test").unwrap();
+    session.query("create table t (a int, b int)").unwrap();
+    let before = session.query("show create table t").unwrap();
+    let geometry = "[ddl:1235]This version of TiDB doesn't yet support 'geometry columns'";
+    let srid = "[ddl:1221]Incorrect usage of SRID and non-geometry column";
+    let index = "[ddl:8200]SPATIAL index is not supported";
+    for (sql, expected) in [
+        ("create table g (p point not null srid 4326)", geometry),
+        ("create table g (a int srid 4326)", srid),
+        ("create table g (p point not null srid 4326, spatial key sk (p))", index),
+        ("alter table t add column g point", geometry),
+        ("alter table t add column g geometry srid 4326", geometry),
+        ("alter table t add column c int srid 0", srid),
+        ("alter table t modify column a point", geometry),
+        (
+            "alter table t change column a g geomcollection srid 0",
+            geometry,
+        ),
+        ("alter table t modify column a int srid 4326", srid),
+        ("alter table t change column a c bigint srid 0", srid),
+        (
+            "alter table t add column c int, modify column b int srid 0",
+            srid,
+        ),
+        ("alter table t add spatial index sk (a)", index),
+        ("create spatial index sk on t (a)", index),
+    ] {
+        assert_eq!(
+            session.query(sql).unwrap_err().to_string(),
+            expected,
+            "{sql}"
+        );
+    }
+    assert_eq!(session.query("show create table t").unwrap(), before);
+    session.query("drop table t").unwrap();
+}

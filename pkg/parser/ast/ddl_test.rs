@@ -651,3 +651,25 @@ fn read_only_option_restores_canonical_sql() {
         assert_eq!(option.restore(), format!("READ ONLY = {value}"));
     }
 }
+
+#[test]
+fn test_column_option_commit_6775607() {
+    let mut stmt = parser_ast::CreateTableStmt::default();
+    stmt.Table.Name = parser_ast::NewCIStr("t");
+    stmt.Cols.push(parser_ast::ColumnDef {
+        Name: parser_ast::ColumnName {
+            Name: parser_ast::NewCIStr("g"),
+            ..Default::default()
+        },
+        Tp: parser_types::NewFieldType(parser_mysql::r#type::TypeGeometry),
+        Options: vec![parser_ast::ColumnOption {
+            Tp: parser_ast::ColumnOptionType::SRID,
+            SRID: u32::MAX,
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        parser_ast::sql_restore::restore_node(&stmt).unwrap(),
+        "CREATE TABLE `t` (`g` GEOMETRY SRID 4294967295)"
+    );
+}

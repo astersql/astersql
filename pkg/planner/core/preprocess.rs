@@ -67,6 +67,14 @@ pub fn check_select_lock_targets(
     Ok(targets)
 }
 
+fn spatial_index_error() -> SharedError {
+    plannererrors::dbterror::ErrUnsupportedIndexType.FastGen("SPATIAL index is not supported", &[])
+}
+
+fn spatial_cast_error() -> SharedError {
+    plannererrors::ErrNotSupportedYet.GenWithStackByArgs(&["spatial type casts".into()])
+}
+
 struct SelectLockVisitor<'a, F> {
     root: Option<&'a ast::SelectStmt>,
     current_db: &'a str,
@@ -97,6 +105,22 @@ impl<F: Fn(&str, &str) -> Option<model_dependency::TableInfo>> ast::Visitor
     }
 
     fn leave(&mut self, node: &dyn ast::Node) -> bool {
+        if node
+            .as_any()
+            .downcast_ref::<ast::CreateIndexStmt>()
+            .is_some_and(|stmt| stmt.KeyType == ast::IndexKeyType::Spatial)
+        {
+            self.result = Err(spatial_index_error());
+            return false;
+        }
+        if let Some(expr) = node.as_any().downcast_ref::<ast::ExprNode>()
+            && let ast::ExprKind::Cast { Tp, .. } | ast::ExprKind::JSONSumCrc32 { Tp, .. } =
+                &expr.Kind
+            && Tp.ArrayType().GetType() == model_dependency::mysql::TypeGeometry
+        {
+            self.result = Err(spatial_cast_error());
+            return false;
+        }
         if let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>() {
             match self.check_select(select) {
                 Ok(ids) if self.root.is_some_and(|root| std::ptr::eq(root, select)) => {
@@ -131,6 +155,13 @@ impl<F: Fn(&str, &str) -> Option<model_dependency::TableInfo>> ast::Visitor
     }
 
     fn leave_embedded(&mut self, node: &dyn std::any::Any) -> bool {
+        if node
+            .downcast_ref::<ast::Constraint>()
+            .is_some_and(|c| c.Tp == ast::ConstraintType::Spatial)
+        {
+            self.result = Err(spatial_index_error());
+            return false;
+        }
         if let Some(cte) = node.downcast_ref::<ast::CommonTableExpression>()
             && let Some(scope) = self.cte_scopes.last_mut()
         {
@@ -1311,6 +1342,19 @@ impl preprocessor {
     /// 校验 CAST 目标类型长度与精度。
     pub fn checkFuncCastExpr(&self, target: &str, flen: i32, decimal: i32) -> Result<()> {
         let target = target.to_ascii_lowercase();
+        if matches!(
+            target.strip_suffix(" array").unwrap_or(&target),
+            "point"
+                | "linestring"
+                | "polygon"
+                | "multipoint"
+                | "multilinestring"
+                | "multipolygon"
+                | "geometrycollection"
+                | "geomcollection"
+        ) {
+            return Err(BuilderError(spatial_cast_error().to_string()));
+        }
         if ![
             "binary", "char", "date", "datetime", "decimal", "signed", "time", "unsigned", "json",
             "vector",
@@ -1450,6 +1494,9 @@ pub fn checkColumnOptions(isTempTable: bool, options: &[ColumnOption]) -> Result
 }
 /// 校验索引选项（列存索引不可为全局等）。
 pub fn checkIndexOptions(isColumnar: bool, option: &IndexOption) -> Result<()> {
+    if option.index_type.eq_ignore_ascii_case("spatial") {
+        return Err(BuilderError(spatial_index_error().to_string()));
+    }
     if option.comment.len() > 1024 {
         return Err(BuilderError("index comment is too long".into()));
     }

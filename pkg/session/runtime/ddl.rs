@@ -846,6 +846,11 @@ impl ConcreteSession {
                         return super::query::pg_union_error(&message, state);
                     }
                 }
+                if astersql_util_dbterror::ErrNotSupportedYet.Equal(Some(&error))
+                    || astersql_util_dbterror::ErrWrongUsage.Equal(Some(&error))
+                {
+                    return SessionError::with_source(message, error);
+                }
                 session_error("build CREATE TABLE metadata", error)
             })?
         };
@@ -2719,6 +2724,8 @@ impl ConcreteSession {
                 }
             }
             for column in &spec.NewColumns {
+                astersql_ddl::check_spatial_column(column)
+                    .map_err(|error| SessionError::with_source(error.to_string(), error))?;
                 Self::validate_ddl_collation(column.Tp.GetCollate())?;
                 let charset = column.Tp.GetCharset().to_ascii_lowercase();
                 let collation = column.Tp.GetCollate().to_ascii_lowercase();

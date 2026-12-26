@@ -707,3 +707,46 @@ fn pg13_009_declaration_survives_json() {
     native.SetType(crate::mysql::TypeLong);
     assert!(!native.IsPostgreSQLDeclaration());
 }
+
+#[test]
+#[serial]
+fn TestGeometryFieldType() {
+    use crate::{FieldType, GeomGeometry, GeomPoint, GeometryType};
+    use mysql::r#type::TypeGeometry;
+    let geometry = NewFieldType(TypeGeometry);
+    for (code, name) in [
+        "geometry",
+        "point",
+        "linestring",
+        "polygon",
+        "multipoint",
+        "multilinestring",
+        "multipolygon",
+        "geomcollection",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut tp = geometry.Clone();
+        tp.SetGeometryType(GeometryType(code as u8));
+        assert!(!HasCharset(&tp));
+        assert_eq!(tp.CompactStr(), name);
+        assert_eq!(tp.InfoSchemaStr(), name);
+        assert!(tp.Equal(&tp.Clone()));
+        assert!(tp.Equals(&FieldType::DeepCopy(Some(&tp)).unwrap()));
+        let raw = serde_json::to_value(&tp).unwrap();
+        assert_eq!(
+            raw.get("Subtype").and_then(|v| v.as_u64()),
+            (code != 0).then_some(code as u64)
+        );
+        let decoded: FieldType = serde_json::from_value(raw).unwrap();
+        assert!(tp.Equal(&decoded));
+        assert_eq!(geometry.Equals(&tp), code == 0);
+        assert_eq!(geometry.Equal(&tp), code == 0);
+    }
+    let mut tp = geometry.Clone();
+    tp.SetGeometryType(GeomPoint);
+    tp.SetType(TypeBlob);
+    tp.SetType(TypeGeometry);
+    assert_eq!(tp.GetGeometryType(), GeomGeometry);
+}

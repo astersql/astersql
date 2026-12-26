@@ -424,10 +424,39 @@ pub fn BuildPartialIndexCondition(
     expression_text(expression)
 }
 
+/// Multi-spec ALTER applies specs in order. Reject unsupported definitions before
+/// an earlier spec can publish metadata or submit a job.
+pub fn check_spatial_column(definition: &ast::ColumnDef) -> BuildResult<()> {
+    if definition.Tp.GetType() == model::mysql::TypeGeometry {
+        return Err(geometry_column_error());
+    }
+    if definition
+        .Options
+        .iter()
+        .any(|opt| opt.Tp == ast::ColumnOptionType::SRID)
+    {
+        return Err(srid_usage_error());
+    }
+    Ok(())
+}
+
+fn geometry_column_error() -> parser::errors::Error {
+    astersql_util_dbterror::ErrNotSupportedYet.GenWithStackByArgs(&["geometry columns".into()])
+}
+
+fn srid_usage_error() -> parser::errors::Error {
+    astersql_util_dbterror::ErrWrongUsage
+        .GenWithStackByArgs(&["SRID".into(), "non-geometry column".into()])
+}
+
 /// 由列定义 AST 构建 `ColumnInfo` 列元数据（对应 Go 的 columnDefToCol）。
 /// 依次设置类型信息、校验精度约束，再逐个处理列选项
 /// （主键、非空、自增、默认值、注释、排序规则、生成列等）。
 fn build_column(definition: &ast::ColumnDef, offset: usize) -> BuildResult<model::ColumnInfo> {
+    // Reject before evaluating defaults, including expressions and binary literals.
+    if definition.Tp.GetType() == model::mysql::TypeGeometry {
+        return Err(geometry_column_error());
+    }
     // 列 ID 从 1 开始，Offset 为该列在表中的位置（从 0 开始）。
     let mut column = model::ColumnInfo::New((offset + 1) as i64, definition.Name.Name.clone());
     column.Offset = offset as isize;
@@ -663,6 +692,7 @@ fn build_column(definition: &ast::ColumnDef, offset: usize) -> BuildResult<model
             // 外键引用与 CHECK 约束在表级流程中单独处理；AUTO_RANDOM 由
             // set_table_auto_random_bits 统一校验并设置到表元数据。
             ast::ColumnOptionType::Reference | ast::ColumnOptionType::Check => {}
+            ast::ColumnOptionType::SRID => return Err(srid_usage_error()),
             ast::ColumnOptionType::AutoRandom => {}
             ast::ColumnOptionType::Fulltext
             | ast::ColumnOptionType::ColumnFormat
@@ -1588,6 +1618,14 @@ pub fn BuildTableInfoWithStmt<C: ?Sized + 'static, E: 'static>(
     db_collate: &str,
     placement_policy_ref: Option<&model::PolicyRefInfo>,
 ) -> BuildResult<model::TableInfo> {
+    if statement
+        .Constraints
+        .iter()
+        .any(|c| c.Tp == ast::ConstraintType::Spatial)
+    {
+        return Err(astersql_util_dbterror::ErrUnsupportedIndexType
+            .FastGen("SPATIAL index is not supported", &[]));
+    }
     // CREATE TABLE LIKE / AS SELECT 需要额外的源表或计划器信息，此处不支持。
     if statement.ReferTable.is_some() {
         return Err(build_error(
@@ -2199,6 +2237,7 @@ pub fn BuildTableInfoWithStmt<C: ?Sized + 'static, E: 'static>(
                 }
                 (false, true)
             }
+            ast::ConstraintType::Spatial => unreachable!("SPATIAL rejected before columns"),
             ast::ConstraintType::Vector => unreachable!("VECTOR handled above"),
             ast::ConstraintType::Columnar => (false, false),
         };

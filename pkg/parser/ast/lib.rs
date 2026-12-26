@@ -1720,6 +1720,7 @@ pub enum ColumnOptionType {
     SecondaryEngineAttribute,
     MariaDBRowStart,
     MariaDBRowEnd,
+    SRID,
     PostgreSQLIdentity,
 }
 
@@ -1748,6 +1749,7 @@ pub struct PostgreSQLIdentity {
 /// 列选项结构体。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ColumnOption {
+    pub SRID: u32,
     pub PostgreSQLIdentity: Option<PostgreSQLIdentity>,
     pub Tp: ColumnOptionType,
     pub Expr: Option<ExprNode>,
@@ -2490,6 +2492,7 @@ pub enum ConstraintType {
     Check,
     Vector,
     Columnar,
+    Spatial,
 }
 /// 匹配类型枚举。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
