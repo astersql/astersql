@@ -5238,52 +5238,360 @@ fn output_mlog_null_and_minmax() {
     }
 }
 
+thread_local! {
+    static RELOAD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAIL_RELOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce(&ConcreteSession, i64)>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_schema_reload_lock(session: &ConcreteSession, required: i64) {
+    RELOAD_ATTEMPTS.set(RELOAD_ATTEMPTS.get() + 1);
+    if let Some(callback) = BEFORE_LOCK.take() {
+        callback(session, required);
+    }
+}
+
+pub(super) fn schema_reload_fault() -> SessionResult<()> {
+    if FAIL_RELOAD.get() {
+        return Err(SessionError::new("mock reload failed"));
+    }
+    Ok(())
+}
+
+fn schema_fixture() -> (Fixture, ConcreteSession) {
+    super::mview_sql_ddl_test::setup(&[
+        "create table t_schema (a int not null, b int not null)",
+        "insert into t_schema values (1,10)",
+        "create materialized view log on t_schema (a,b)",
+    ])
+}
+
+fn assert_schema_rows(s: &ConcreteSession, view: &str) {
+    assert_eq!(
+        query(s, &format!("select * from {view} order by a")),
+        [["1", "10", "1"], ["2", "20", "1"]]
+    );
+}
+
+fn check_v2_schema_load(f: &Fixture, s: &ConcreteSession, fail: bool) {
+    use astersql_infoschema::{NewInfoSchemaV2, NewV2Data, Table};
+    let old = f.domain.info_schema();
+    let version = old.SchemaMetaVersion();
+    let db = old.SchemaByID(f.db).unwrap();
+    let view = f.domain.table_by_name("test", "mv_schema").unwrap().ID;
+    let base = f.domain.table_by_name("test", "t_schema").unwrap().ID;
+    let data = NewV2Data();
+    data.addDB(version, (*db).clone());
+    data.add(&db, old.TableByID(view).unwrap(), version);
+    let mut source = old.TableByID(base).unwrap().Meta().clone();
+    if fail {
+        // Leave the name index intact but make the full metadata unavailable.
+        source.model_meta = None;
+    }
+    data.add(&db, Table::new(source.clone()), version);
+    let v2 = Arc::new(NewInfoSchemaV2(data, version, 0));
+    v2.EvictTable(&db.name, &source.name);
+    assert!(!v2.TableIsCached(base));
+    f.domain.info_cache().Upsert(v2.clone(), 0)();
+    let result = super::mview_refresh::ensure_refresh_schema(s, view);
+    f.domain.info_cache().Upsert(old, 0)();
+    if fail {
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("failed to load related table") && err.contains("t_schema"),
+            "{err}"
+        );
+    } else {
+        result.unwrap();
+        assert!(v2.TableIsCached(base));
+    }
+    assert_eq!(RELOAD_ATTEMPTS.get(), 0);
+}
+
 #[test]
-fn output_mlog_schema_versions() {
-    let (f, s) = super::mview_sql_ddl_test::setup(&["create table version_test(a int)"]);
-    let bump = |diff: bool| {
-        let mut transaction = f
-            .domain
-            .storage()
-            .with_storage(|store| store.Begin(&[]))
-            .unwrap();
-        let mut meta = astersql_meta::TransactionMutator::new(transaction.as_mut());
-        let version = meta.gen_schema_version().unwrap();
-        if diff {
-            meta.set_table_schema_diff(
-                &astersql_meta_model::group_3::Job {
-                    schema_id: f.db,
-                    table_id: f.domain.table_by_name("test", "version_test").unwrap().ID,
-                    tp: 12,
-                    ..Default::default()
-                },
-                version,
-            )
-            .unwrap();
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshSchemaVersion() {
+    for scenario in [
+        "current",
+        "empty_versions",
+        "unrelated",
+        "unrelated_fast",
+        "unrelated_empty_versions",
+        "mlog",
+        "mlog_then_unrelated",
+        "reload_failure",
+        "input_mlog_columns",
+        "output_mlog_columns",
+        "source_oop",
+        "schema_change",
+        "schema_cache_miss",
+        "schema_load_failure",
+        "mlog_then_add_column",
+        "related_empty_versions",
+    ] {
+        let (f, s) = schema_fixture();
+        let exec = |sql: &str| {
+            query(&s, sql);
+        };
+        exec(
+            "create materialized view mv_schema (a,s,cnt) as select a,sum(b),count(1) from t_schema group by a",
+        );
+        exec("insert into t_schema values (2,20)");
+        match scenario {
+            "input_mlog_columns" => exec("alter table t_schema add column c int"),
+            "output_mlog_columns" => exec("create materialized view log on mv_schema (a)"),
+            "source_oop" => {
+                exec("create materialized view log on mv_schema (a,s,cnt)");
+                exec(
+                    "create materialized view mv_child (a,s,cnt) as select a,s,count(1) from mv_schema group by a,s",
+                );
+            }
+            _ => {}
         }
-        transaction.Commit(&kv::Context::default()).unwrap();
-        version
-    };
+        let sql = match scenario {
+            "unrelated_fast"
+            | "input_mlog_columns"
+            | "output_mlog_columns"
+            | "mlog_then_add_column" => "refresh materialized view mv_schema fast",
+            "source_oop" => "refresh materialized view mv_child complete in place",
+            _ => "refresh materialized view mv_schema complete in place",
+        };
+        let old = f.domain.info_schema();
+        let version = old.SchemaMetaVersion();
+        match scenario {
+            "unrelated"
+            | "unrelated_fast"
+            | "unrelated_empty_versions"
+            | "schema_cache_miss"
+            | "schema_load_failure" => {
+                exec("create table schema_bump (a int)");
+                exec("alter table schema_bump add column b int");
+                exec("drop table schema_bump");
+            }
+            "mlog" | "mlog_then_unrelated" => {
+                exec("create materialized view log on mv_schema (a,s,cnt)");
+                if scenario == "mlog_then_unrelated" {
+                    exec("create table schema_bump (a int)");
+                }
+            }
+            "mlog_then_add_column" => {
+                exec("create materialized view log on mv_schema (a)");
+                let intermediate = f.domain.info_schema();
+                exec("alter materialized view log on mv_schema add (s)");
+                BEFORE_LOCK.set(Some(Box::new(move |session, required| {
+                    assert!(required > intermediate.SchemaMetaVersion());
+                    session.domain.info_cache().Upsert(intermediate, 0)();
+                })));
+            }
+            "reload_failure" | "related_empty_versions" => {
+                exec("alter table t_schema add column c int")
+            }
+            "input_mlog_columns" => exec("alter materialized view log on t_schema add (c)"),
+            "output_mlog_columns" => exec("alter materialized view log on mv_schema add (s)"),
+            "source_oop" => exec("refresh materialized view mv_schema complete out of place"),
+            "schema_change" => exec("create database schema_bump"),
+            "current" | "empty_versions" => {}
+            _ => unreachable!(),
+        }
+        if scenario.ends_with("empty_versions") {
+            let mut txn = f
+                .domain
+                .storage()
+                .with_storage(|store| store.Begin(&[]))
+                .unwrap();
+            let mut meta = astersql_meta::TransactionMutator::new(txn.as_mut());
+            meta.gen_schema_version().unwrap();
+            meta.gen_schema_version().unwrap();
+            txn.Commit(&kv::Context::default()).unwrap();
+        }
+        let committed = f.domain.info_schema().SchemaMetaVersion();
+        if !matches!(scenario, "current" | "empty_versions") {
+            assert!(committed > version, "{scenario}");
+            f.domain.info_cache().Upsert(old, 0)();
+        }
+        RELOAD_ATTEMPTS.set(0);
+        FAIL_RELOAD.set(!matches!(scenario, "mlog" | "mlog_then_unrelated"));
+        match scenario {
+            "current"
+            | "empty_versions"
+            | "unrelated"
+            | "unrelated_fast"
+            | "unrelated_empty_versions"
+            | "schema_cache_miss"
+            | "schema_load_failure" => {
+                if scenario.starts_with("schema_") {
+                    check_v2_schema_load(&f, &s, scenario == "schema_load_failure");
+                }
+                exec(sql);
+                assert_eq!(RELOAD_ATTEMPTS.get(), 0, "{scenario}");
+            }
+            "mlog" | "mlog_then_unrelated" => {
+                let err = s.execute(sql).err().expect(scenario).to_string();
+                assert!(err.contains("with a materialized view log"), "{err}");
+                assert!(f.domain.info_schema().SchemaMetaVersion() >= committed);
+                assert_eq!(query(&s, "select * from mv_schema"), [["1", "10", "1"]]);
+                continue;
+            }
+            _ => {
+                let err = s.execute(sql).err().expect(scenario).to_string();
+                assert!(err.contains("mock reload failed"), "{scenario}: {err}");
+                FAIL_RELOAD.set(false);
+                exec(sql);
+                assert!(f.domain.info_schema().SchemaMetaVersion() >= committed);
+            }
+        }
+        FAIL_RELOAD.set(false);
+        assert_schema_rows(&s, "mv_schema");
+        if scenario == "source_oop" {
+            assert_schema_rows(&s, "mv_child");
+        }
+        if scenario == "mlog_then_add_column" {
+            assert_eq!(
+                query(&s, "select a,s from `$mlog$mv_schema`"),
+                [["2", "20"]]
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshSchemaReloadConcurrent() {
+    const COUNT: usize = 10;
+    let (f, s) = schema_fixture();
+    for i in 0..COUNT {
+        query(
+            &s,
+            &format!(
+                "create materialized view mv_schema_{i} (a,s,cnt) as select a,sum(b),count(1) from t_schema group by a"
+            ),
+        );
+    }
+    query(&s, "insert into t_schema values (2,20)");
+    let old = f.domain.info_schema();
+    query(&s, "alter table t_schema add column c int");
+    let required = f.domain.info_schema().SchemaMetaVersion();
+    assert!(required > old.SchemaMetaVersion());
+    f.domain.info_cache().Upsert(old, 0)();
     let before = f.domain.schema_reload_count();
-    bump(false);
-    bump(false);
-    super::mview_refresh::ensure_refresh_schema(&s).unwrap();
-    assert_eq!(f.domain.schema_reload_count(), before);
-    let required = bump(true);
-    let barrier = std::sync::Barrier::new(4);
+    let (waiting, versions) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        for _ in 0..4 {
+        let mut resume = Vec::new();
+        for i in 0..COUNT {
             let domain = f.domain.clone();
-            let gate = &barrier;
+            let waiting = waiting.clone();
+            let (release, gate) = std::sync::mpsc::channel();
+            resume.push(release);
             scope.spawn(move || {
                 let session = ConcreteSession::new(domain);
-                gate.wait();
-                super::mview_refresh::ensure_refresh_schema(&session).unwrap();
+                query(&session, "use test");
+                query(&session, "set tidb_mview_enable=on");
+                BEFORE_LOCK.set(Some(Box::new(move |_, version| {
+                    waiting.send(version).unwrap();
+                    gate.recv_timeout(Duration::from_secs(15)).unwrap();
+                })));
+                query(
+                    &session,
+                    &format!("refresh materialized view mv_schema_{i} fast"),
+                );
             });
         }
+        drop(waiting);
+        for _ in 0..COUNT {
+            assert_eq!(
+                versions.recv_timeout(Duration::from_secs(15)).unwrap(),
+                required
+            );
+        }
+        for release in resume {
+            release.send(()).unwrap();
+        }
     });
-    assert_eq!(f.domain.info_schema().SchemaMetaVersion(), required);
+    assert!(f.domain.info_schema().SchemaMetaVersion() >= required);
     assert_eq!(f.domain.schema_reload_count(), before + 1);
+    for i in 0..COUNT {
+        assert_schema_rows(&s, &format!("mv_schema_{i}"));
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshSchemaVersion_diff_options() {
+    use super::mview_refresh::refresh_schema_diff_affects_tables;
+    use astersql_infoschema::builder::AffectedOption;
+    use astersql_infoschema_issyncer::{ActionType, SchemaDiff};
+    let ids = std::collections::HashSet::from([42]);
+    let affects = |diff: &SchemaDiff| refresh_schema_diff_affects_tables(diff, &ids);
+    let mut diff = SchemaDiff::default();
+    assert!(affects(&diff));
+    diff.Type = ActionType::from_code(astersql_meta_model::group_3::ACTION_CREATE_TABLES);
+    diff.AffectedOptions.push(AffectedOption {
+        table_id: 17,
+        ..Default::default()
+    });
+    assert!(!affects(&diff));
+    diff.AffectedOptions[0].old_table_id = 42;
+    assert!(affects(&diff));
+    diff.AffectedOptions[0].old_table_id = 0;
+    diff.AffectedOptions[0].table_id = 42;
+    assert!(affects(&diff));
+    diff.AffectedOptions.clear();
+    diff.TableID = 17;
+    diff.OldTableID = 42;
+    assert!(affects(&diff));
+    diff.OldTableID = 0;
+    assert!(!affects(&diff));
+    diff.ReadTableFromMeta = true;
+    assert!(affects(&diff));
+    diff.ReadTableFromMeta = false;
+    diff.RegenerateSchemaMap = true;
+    assert!(affects(&diff));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshSchemaVersion_gap_threshold() {
+    use astersql_infoschema_issyncer::LoadSchemaDiffVersionGapThreshold;
+    let (f, s) = schema_fixture();
+    query(
+        &s,
+        "create materialized view mv_schema (a,s,cnt) as select a,sum(b),count(1) from t_schema group by a",
+    );
+    let id = f.domain.table_by_name("test", "mv_schema").unwrap().ID;
+    let old = f.domain.info_schema();
+    let latest = old.SchemaMetaVersion() + LoadSchemaDiffVersionGapThreshold;
+    query(&s, "create table schema_bump (a int)");
+    let committed = f.domain.info_schema().SchemaMetaVersion();
+    f.domain.info_cache().Upsert(old, 0)();
+    let mut txn = f
+        .domain
+        .storage()
+        .with_storage(|store| store.Begin(&[]))
+        .unwrap();
+    // Reserve the gap in one write and leave the last two versions empty.
+    txn.Set(
+        astersql_meta::transaction_meta_string_key(b"SchemaVersionKey"),
+        latest.to_string().into_bytes(),
+    )
+    .unwrap();
+    let raw =
+        serde_json::to_vec(&serde_json::json!({"version":latest-2, "type":3, "table_id":id+100}))
+            .unwrap();
+    txn.Set(
+        astersql_meta::transaction_meta_string_key(format!("Diff:{}", latest - 2).as_bytes()),
+        raw,
+    )
+    .unwrap();
+    txn.Commit(&kv::Context::default()).unwrap();
+    assert!(committed < latest - 2);
+    BEFORE_LOCK.set(Some(Box::new(move |_, required| {
+        assert_eq!(required, latest - 2)
+    })));
+    FAIL_RELOAD.set(true);
+    let err = super::mview_refresh::ensure_refresh_schema(&s, id).unwrap_err();
+    FAIL_RELOAD.set(false);
+    assert!(err.to_string().contains("mock reload failed"));
+    assert!(BEFORE_LOCK.take().is_none());
 }
 
 #[test]

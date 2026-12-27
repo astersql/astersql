@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 /// reload domain by loading schema diffs.
 ///
 /// 版本间隙阈值：当前与目标版本差小于该值时优先走增量 diff 加载，否则全量。
-const LoadSchemaDiffVersionGapThreshold: i64 = 10000;
+pub const LoadSchemaDiffVersionGapThreshold: i64 = 10000;
 
 /// memory schema IDs used only to identify the two always-present in-memory
 /// databases (`information_schema`, `metrics_schema`); they never collide
@@ -678,6 +678,7 @@ impl SchemaReader for KvMetaReader {
     }
     fn GetSchemaDiff(&self, version: i64) -> Result<Option<SchemaDiff>, SyncError> {
         self.get(Self::string_key(format!("Diff:{version}").as_bytes()))?
+            .filter(|bytes| !bytes.is_empty())
             .map(|bytes| {
                 let diff: GoDiff = serde_json::from_slice(&bytes)
                     .map_err(|e| SyncError(format!("decode schema diff {version}: {e}")))?;

@@ -27,16 +27,83 @@ use std::time::{Duration, Instant, SystemTime};
 use astersql_meta_model::group_2::MViewRefreshSource;
 use astersql_util_mviewutil::refresh_source as source;
 
-/// Check committed schema diffs under the same advisory lock as CREATE MLog.
-pub(super) fn ensure_refresh_schema(session: &ConcreteSession) -> SessionResult<()> {
-    static RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let check = || {
-        session
-            .sql_killer
-            .HandleSignal()
-            .map_err(|e| SessionError::new(e.to_string()))
+use astersql_infoschema_issyncer::{
+    KvMetaReader, LoadSchemaDiffVersionGapThreshold, SchemaDiff, SchemaReader,
+};
+use std::collections::HashSet;
+
+pub(super) fn refresh_schema_diff_affects_tables(diff: &SchemaDiff, ids: &HashSet<i64>) -> bool {
+    // Batch CREATE TABLE describes all its tables in the affected options.
+    diff.RegenerateSchemaMap
+        || diff.ReadTableFromMeta
+        || (diff.TableID <= 0
+            && diff.Type.code() != astersql_meta_model::group_3::ACTION_CREATE_TABLES)
+        || ids.contains(&diff.TableID)
+        || ids.contains(&diff.OldTableID)
+        || diff
+            .AffectedOptions
+            .iter()
+            .any(|opt| ids.contains(&opt.table_id) || ids.contains(&opt.old_table_id))
+}
+
+fn refresh_related_table_ids(
+    schema: &dyn astersql_infoschema::InfoSchema,
+    view_id: i64,
+) -> SessionResult<HashSet<i64>> {
+    let load = |id| {
+        let item = schema.TableItemByID(id).ok_or_else(|| {
+            SessionError::new(format!(
+                "refresh materialized view: related table ID {id} not found in infoschema"
+            ))
+        })?;
+        // Name lookup populates the V2 cache and preserves the load error.
+        schema
+            .TableByName(&item.DBName, &item.TableName)
+            .and_then(|table| table.ModelMeta())
+            .map_err(|e| {
+                session_error("refresh materialized view: failed to load related table", e)
+            })
     };
-    check()?;
+    let view = load(view_id)?;
+    let info = view
+        .MaterializedView
+        .as_ref()
+        .filter(|info| !info.BaseTableIDs.is_empty())
+        .ok_or_else(|| {
+            SessionError::new(format!(
+                "refresh materialized view: invalid metadata for materialized view ID {view_id}"
+            ))
+        })?;
+    let log_id = |table: &astersql_meta_model::TableInfo| {
+        table
+            .MaterializedViewBase
+            .as_ref()
+            .map(|base| base.MLogID)
+            .filter(|id| *id != 0)
+    };
+    let mut ids = HashSet::from([view_id]);
+    ids.extend(log_id(&view));
+    for &id in &info.BaseTableIDs {
+        ids.insert(id);
+        let base = load(id)?;
+        ids.insert(log_id(&base).ok_or_else(|| {
+            SessionError::new(format!(
+                "refresh materialized view: source table ID {id} has no materialized view log"
+            ))
+        })?);
+    }
+    Ok(ids)
+}
+
+fn check_schema_signal(session: &ConcreteSession) -> SessionResult<()> {
+    session
+        .sql_killer
+        .HandleSignal()
+        .map_err(|e| SessionError::new(e.to_string()))
+}
+
+fn refresh_required_schema_version(session: &ConcreteSession, view_id: i64) -> SessionResult<i64> {
+    check_schema_signal(session)?;
     let domain = &session.domain;
     let snapshot = domain
         .storage()
@@ -47,41 +114,58 @@ pub(super) fn ensure_refresh_schema(session: &ConcreteSession) -> SessionResult<
                 e,
             )
         })?;
-    let read = |name: &[u8]| match snapshot.Get(
-        &kv::Context::default(),
-        astersql_meta::transaction_meta_string_key(name),
-        &[],
-    ) {
-        Ok(raw) => Ok(Some(raw.Value)),
-        Err(e) if kv::IsErrNotFound(&e) => Ok(None),
-        Err(e) => Err(session_error(
-            "refresh materialized view: failed to read schema metadata",
-            e,
-        )),
-    };
-    let Some(raw) = read(b"SchemaVersionKey")? else {
-        return Ok(());
-    };
-    let mut required = std::str::from_utf8(&raw)
-        .map_err(|e| SessionError::new(e.to_string()))?
-        .parse::<i64>()
-        .map_err(|e| SessionError::new(e.to_string()))?;
-    let current = domain.info_schema().SchemaMetaVersion();
-    while required > current {
-        check()?;
-        if read(format!("Diff:{required}").as_bytes())?.is_some_and(|v| !v.is_empty()) {
-            break;
-        }
-        required -= 1;
+    let reader = KvMetaReader::new(snapshot);
+    let latest = reader
+        .SchemaVersion()
+        .map_err(|e| session_error("refresh materialized view: failed to get schema version", e))?;
+    let schema = domain.info_schema();
+    let current = schema.SchemaMetaVersion();
+    if current >= latest {
+        return Ok(0);
     }
+    let ids = refresh_related_table_ids(schema.as_ref(), view_id)?;
+    let mut newest = 0;
+    for version in (current + 1..=latest).rev() {
+        check_schema_signal(session)?;
+        let Some(diff) = reader.GetSchemaDiff(version).map_err(|e| {
+            session_error(
+                &format!(
+                    "refresh materialized view: failed to get schema diff for version {version}"
+                ),
+                e,
+            )
+        })?
+        else {
+            continue;
+        };
+        // A related change may add dependencies unknown to the pinned schema.
+        newest = newest.max(version);
+        if latest - current >= LoadSchemaDiffVersionGapThreshold
+            || refresh_schema_diff_affects_tables(&diff, &ids)
+        {
+            return Ok(newest);
+        }
+    }
+    Ok(0)
+}
+
+/// Check committed schema diffs under the same advisory lock as CREATE MLog.
+pub(super) fn ensure_refresh_schema(session: &ConcreteSession, view_id: i64) -> SessionResult<()> {
+    static RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let required = refresh_required_schema_version(session, view_id)?;
+    let domain = &session.domain;
     if domain.info_schema().SchemaMetaVersion() >= required {
         return Ok(());
     }
+    #[cfg(test)]
+    super::mview_refresh_test::before_schema_reload_lock(session, required);
     let _guard = RELOAD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check()?;
+    check_schema_signal(session)?;
     if domain.info_schema().SchemaMetaVersion() < required {
+        #[cfg(test)]
+        super::mview_refresh_test::schema_reload_fault()?;
         domain
             .reload()
             .map_err(|e| session_error("refresh materialized view: failed to reload schema", e))?;
@@ -737,7 +821,7 @@ impl RefreshMaterializedViewExec {
                     )));
                 }
                 acquired_lock = true;
-                ensure_refresh_schema(&self.session)?;
+                ensure_refresh_schema(&self.session, table.ID)?;
                 let current = self.session.domain.info_schema();
                 let table = current
                     .TableByID(table.ID)
