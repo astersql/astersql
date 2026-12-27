@@ -81,6 +81,20 @@ pub struct EngineManager {
     closed: AtomicBool,
 }
 
+// This backend uses synchronous directory creation without a Pebble FS worker.
+// Keep the constructor local until the path is ready so an error drops its
+// captures and never publishes a partially opened DB.
+pub(crate) fn openPebbleDB<T>(path: &Path, new_db: impl FnOnce() -> T) -> Result<T> {
+    if !IN_MEM_TEST.load(Ordering::Relaxed) {
+        fs::create_dir_all(path)?;
+    }
+    Ok(new_db())
+}
+
+pub(crate) fn openDuplicateDB(store_dir: &Path) -> Result<Arc<Mutex<Vec<crate::KvPair>>>> {
+    openPebbleDB(&store_dir.join("duplicates"), || Arc::new(Mutex::new(Vec::new())))
+}
+
 /// 准备排序目录并根据是否开启重复检测选择 KeyAdapter。
 pub fn newEngineManager(
     config: BackendConfig,
@@ -88,6 +102,11 @@ pub fn newEngineManager(
     buffer_pool: Arc<crate::local::membuf::Pool>,
 ) -> Result<EngineManager> {
     prepareSortDir(&config)?;
+    let duplicate_data = if config.duplicate_detection {
+        openDuplicateDB(Path::new(&config.local_store_dir))?
+    } else {
+        Arc::default()
+    };
     let key_adapter: Arc<dyn KeyAdapter> = if config.duplicate_detection {
         Arc::new(DupDetectKeyAdapter)
     } else {
@@ -98,7 +117,7 @@ pub fn newEngineManager(
         store_helper: helper,
         buffer_pool,
         engines: Mutex::new(HashMap::new()),
-        duplicate_data: Arc::new(Mutex::new(Vec::new())),
+        duplicate_data,
         key_adapter,
         closed: AtomicBool::new(false),
     })
@@ -182,10 +201,9 @@ impl EngineManager {
             return Ok(Arc::clone(engine));
         }
         let engine_path = Path::new(&self.config.local_store_dir).join(engine_id.to_string());
-        if !IN_MEM_TEST.load(Ordering::Relaxed) {
-            fs::create_dir_all(&engine_path)?;
-        }
-        let engine = Arc::new(Engine::new(engine_id, region_split_size, region_split_keys));
+        let engine = openPebbleDB(&engine_path, || {
+            Arc::new(Engine::new(engine_id, region_split_size, region_split_keys))
+        })?;
         engine.lockUnless(IMPORT_MUTEX_STATE_OPEN, 0);
         self.allocateTSIfNotExists(token, &engine)?;
         engine.unlock();

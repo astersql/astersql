@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use crate::engine_mgr::{StoreHelper, newEngineManager};
+use crate::engine_mgr::{StoreHelper, newEngineManager, openDuplicateDB, openPebbleDB};
 use crate::local::BackendConfig;
 use crate::{CancellationToken, EngineId, Result};
 
@@ -107,6 +107,79 @@ pub fn TestEngineManager() {
     assert_eq!("api-v2", manager.GetTiKVCodec());
     manager.close();
     assert!(!std::path::Path::new(&path).exists());
+}
+
+#[test]
+fn TestOpenDuplicateDBCleansUpAfterFailure() {
+    let (_, directory) = getBackendConfig();
+    let store_dir = directory.0.join("not-a-directory");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    std::io::Write::write_all(&mut options.open(&store_dir).unwrap(), b"x").unwrap();
+
+    assert!(matches!(openDuplicateDB(&store_dir), Err(crate::Error::Io(_))));
+    assert_eq!(std::fs::read(&store_dir).unwrap(), b"x");
+
+    // A failed open must drop resources captured by the pending DB constructor.
+    let resource = Arc::new(());
+    let weak = Arc::downgrade(&resource);
+    let result = openPebbleDB(&store_dir.join("duplicates"), move || resource);
+    assert!(result.is_err());
+    assert!(weak.upgrade().is_none());
+
+    std::fs::remove_file(&store_dir).unwrap();
+    let db = openDuplicateDB(&store_dir).unwrap();
+    assert!(db.lock().unwrap().is_empty());
+    assert!(store_dir.join("duplicates").is_dir());
+}
+
+#[test]
+fn duplicate_db_open_failure_prevents_manager_creation_only_when_enabled() {
+    let (mut config, directory) = getBackendConfig();
+    let path = directory.0.join("duplicates");
+    std::fs::write(&path, b"x").unwrap();
+    let new_manager = |config| {
+        newEngineManager(
+            config,
+            Arc::new(TestStoreHelper),
+            crate::local::membuf::NewPool(vec![]),
+        )
+    };
+    config.duplicate_detection = true;
+    assert!(matches!(new_manager(config.clone()), Err(crate::Error::Io(_))));
+    config.duplicate_detection = false;
+    let manager = new_manager(config).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"x");
+    manager.close();
+}
+
+#[test]
+fn failed_engine_open_leaves_registry_empty_for_retry() {
+    let (config, directory) = getBackendConfig();
+    let manager = newEngineManager(
+        config,
+        Arc::new(TestStoreHelper),
+        crate::local::membuf::NewPool(vec![]),
+    )
+    .unwrap();
+    let token = CancellationToken::default();
+    let id = EngineId::new();
+    let path = directory.0.join(id.to_string());
+    std::fs::write(&path, b"x").unwrap();
+    assert!(matches!(
+        manager.openEngine(&token, id, 96, 32),
+        Err(crate::Error::Io(_))
+    ));
+    assert!(manager.engineFileSizes().is_empty());
+    std::fs::remove_file(&path).unwrap();
+    manager.openEngine(&token, id, 96, 32).unwrap();
+    assert!(path.is_dir());
+    manager.close();
 }
 
 /// 与 Go 的 LoadOrStore/open 语义一致：重复打开同一 ID 不新增引擎也不报错。
