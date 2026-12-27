@@ -620,14 +620,37 @@ fn TestTiDBOptEnableSkipScan() {
     assert_eq!(variable.Type, vardef::TypeBool);
     assert!(variable.IsHintUpdatableVerified);
     assert!(!vars.GetEnableSkipScan());
-    vars.ResetRelevantOptVarsAndFixes(true);
     variable.SetSessionFromHook(&mut vars, vardef::On).unwrap();
     assert!(vars.GetEnableSkipScan());
-    assert_eq!(
-        vars.RelevantOptVarsAndFixes().0,
-        vec![vardef::TiDBOptEnableSkipScan]
-    );
     variable.SetSessionFromHook(&mut vars, vardef::Off).unwrap();
+    assert!(!vars.GetEnableSkipScan());
+}
+
+#[test]
+fn TestTiDBOptEnableSkipScanSessionAndHint() {
+    let mut vars = session::SessionVars::new();
+    let name = vardef::TiDBOptEnableSkipScan;
+    assert!(!vars.GetEnableSkipScan());
+    vars.ResetRelevantOptVarsAndFixes(true);
+    vars.SetSystemVar(name, "1").unwrap();
+    assert!(vars.RelevantOptVarsAndFixes().0.is_empty());
+    assert!(vars.GetEnableSkipScan());
+    assert_eq!(vars.RelevantOptVarsAndFixes().0, vec![name]);
+
+    let old = vars
+        .SetHintSystemVarWithOldState(name, vardef::Off)
+        .unwrap();
+    vars.AddHintSystemVarRestore(name, &old);
+    assert_eq!(old, vardef::On);
+    assert!(!vars.GetEnableSkipScan());
+    vars.FinishHintStatement().unwrap();
+    assert!(vars.GetEnableSkipScan());
+    vars.SetEnableSkipScan(false);
+    assert_eq!(vars.GetHintSystemVar(name).unwrap(), vardef::Off);
+    assert_eq!(
+        vars.GetSessionStatesSystemVar(name),
+        (vardef::Off.to_owned(), true)
+    );
     assert!(!vars.GetEnableSkipScan());
 }
 

@@ -249,6 +249,7 @@ pub struct SessionVars {
     pub ForeignKeyCheckInSharedLock: bool,
     pub EnableSharedLockUpgrade: bool,
     pub EnableAdaptiveLimitScan: bool,
+    enable_skip_scan: bool,
     /// Child-task limit for Analyze store batches; 0 disables batching.
     pub AnalyzeStoreBatchSize: i64,
     /// TiKV cop request concurrency per store within one query; zero disables the limit.
@@ -308,6 +309,7 @@ impl SessionVars {
             ForeignKeyCheckInSharedLock: vardef::DefTiDBForeignKeyCheckInSharedLock,
             EnableSharedLockUpgrade: vardef::DefTiDBEnableSharedLockUpgrade,
             EnableAdaptiveLimitScan: vardef::DefTiDBEnableAdaptiveLimitScan,
+            enable_skip_scan: vardef::DefOptEnableSkipScan,
             AnalyzeStoreBatchSize: vardef::DefTiDBAnalyzeStoreBatchSize,
             QueryCopStoreLimit: vardef::DefTiDBQueryCopStoreLimit,
             DMLBatchSize: vardef::DefDMLBatchSize,
@@ -351,6 +353,14 @@ impl SessionVars {
             ActiveRoles: Vec::new(),
             location: FixedOffset::east_opt(0).expect("UTC offset is valid"),
         }
+    }
+
+    pub fn GetEnableSkipScan(&self) -> bool {
+        self.enable_skip_scan
+    }
+
+    pub fn SetEnableSkipScan(&mut self, enabled: bool) {
+        self.enable_skip_scan = enabled;
     }
 
     /// 读取会话侧已加载的系统变量字符串值。

@@ -566,6 +566,8 @@ fn register_compatibility_vars() {
         vardef::DefOptEnableSkipScan,
         scope_both(),
     );
+    skip_scan.IsHintUpdatableVerified =
+        crate::setvar_affect::HINT_UPDATABLE_VERIFIED.contains(&vardef::TiDBOptEnableSkipScan);
     skip_scan.SetSession = Some(Arc::new(|vars, value| {
         vars.SetEnableSkipScan(TiDBOptOn(value));
         Ok(())

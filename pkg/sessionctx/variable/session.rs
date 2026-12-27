@@ -719,7 +719,6 @@ pub struct SessionVars {
     pub EnableSharedLockUpgrade: bool,
     /// Enables statement-local adaptive admission for early-stop ordered LIMIT scans.
     pub EnableAdaptiveLimitScan: bool,
-    enable_skip_scan: bool,
     pub SelectLimit: u64,
     pub UserVars: UserVars,
     systems: HashMap<String, String>,
@@ -1031,7 +1030,6 @@ impl SessionVars {
             ForeignKeyCheckInSharedLock: vardef::DefTiDBForeignKeyCheckInSharedLock,
             EnableSharedLockUpgrade: vardef::DefTiDBEnableSharedLockUpgrade,
             EnableAdaptiveLimitScan: vardef::DefTiDBEnableAdaptiveLimitScan,
-            enable_skip_scan: vardef::DefOptEnableSkipScan,
             SelectLimit: u64::MAX,
             UserVars: UserVars::new(),
             systems: HashMap::new(),
@@ -1701,13 +1699,27 @@ impl SessionVars {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .SetSystemVarWithRelaxedValidation(name, value)
     }
+
+    /// Read the same value that SET and statement-local SET_VAR hooks update.
     pub fn GetEnableSkipScan(&self) -> bool {
         self.RecordRelevantOptVar(vardef::TiDBOptEnableSkipScan);
-        self.enable_skip_scan
+        self.hint_system_vars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .GetEnableSkipScan()
     }
 
     pub fn SetEnableSkipScan(&mut self, enabled: bool) {
-        self.enable_skip_scan = enabled;
+        let vars = self
+            .hint_system_vars
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vars.SetEnableSkipScan(enabled);
+        // Keep SET_VAR restoration and session export in sync with direct writes.
+        let value = crate::BoolToOnOff(enabled);
+        vars.set_system(vardef::TiDBOptEnableSkipScan, &value);
+        self.systems
+            .insert(vardef::TiDBOptEnableSkipScan.to_owned(), value);
     }
 
     /// 记录本语句相关的优化器变量名。
