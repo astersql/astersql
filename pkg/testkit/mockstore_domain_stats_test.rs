@@ -35,7 +35,7 @@ struct StatsCacheQuotaGuard {
 }
 
 impl StatsCacheQuotaGuard {
-    /// 加进程锁、开启配额配置并写入目标配额。
+    /// 加进程锁、禁用旧开关并写入目标配额。
     fn set(quota: i64) -> Self {
         static CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         let lock = CONFIG_LOCK
@@ -45,7 +45,7 @@ impl StatsCacheQuotaGuard {
         let restore_config = astersql_config::restore_func();
         let previous_quota = vardef::StatsCacheMemQuota.Load();
         astersql_config::update_global(|config| {
-            config.performance.enable_stats_cache_mem_quota = true;
+            config.performance.enable_stats_cache_mem_quota = false;
         });
         vardef::StatsCacheMemQuota.Store(quota);
         Self {

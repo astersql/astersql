@@ -513,9 +513,7 @@ members = [
     "pkg/statistics/handle/autoanalyze/priorityqueue/intervaltimezone",
     "pkg/statistics/handle/autoanalyze/refresher",
     "pkg/statistics/handle/cache",
-    "pkg/statistics/handle/cache/internal",
     "pkg/statistics/handle/cache/internal/lfu",
-    "pkg/statistics/handle/cache/internal/mapcache",
     "pkg/statistics/handle/cache/internal/testutil",
     "pkg/statistics/handle/cache/metrics",
     "pkg/statistics/handle/ddl",
@@ -1001,9 +999,7 @@ facade_sessionctx_variable = { package = "astersql-sessionctx-variable", path = 
 facade_sessiontxn_internal = { package = "astersql-sessiontxn-internal", path = "pkg/sessiontxn/internal" }
 facade_sessiontxn_isolation_metrics = { package = "astersql-sessiontxn-isolation-metrics", path = "pkg/sessiontxn/isolation/metrics" }
 facade_statistics_handle_cache_metrics = { package = "astersql-statistics-handle-cache-metrics", path = "pkg/statistics/handle/cache/metrics" }
-facade_statistics_handle_cache_internal = { package = "astersql-statistics-handle-cache-internal", path = "pkg/statistics/handle/cache/internal" }
 facade_statistics_handle_cache_internal_lfu = { package = "astersql-statistics-handle-cache-internal-lfu", path = "pkg/statistics/handle/cache/internal/lfu" }
-facade_statistics_handle_cache_internal_mapcache = { package = "astersql-statistics-handle-cache-internal-mapcache", path = "pkg/statistics/handle/cache/internal/mapcache" }
 facade_statistics_handle_cache_internal_testutil = { package = "astersql-statistics-handle-cache-internal-testutil", path = "pkg/statistics/handle/cache/internal/testutil" }
 facade_statistics_handle_initstats = { package = "astersql-statistics-handle-initstats", path = "pkg/statistics/handle/initstats" }
 facade_statistics_handle_internal = { package = "astersql-statistics-handle-internal", path = "pkg/statistics/handle/internal" }

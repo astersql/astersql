@@ -47,17 +47,13 @@ fn test_main_matches_go_common_test_setup() {
         output.as_array().expect("MPP output cases").len()
     );
 
-    // Go TestMain 设置该配置以稳定统计缓存行为；AsyncCommit 两个字段在 Rust
-    // config 中尚未提供，因此只驱动现有且实际可观察的配置项。
     let restore = astersql_config::restore_func();
     astersql_config::update_global(|config| {
-        config.performance.enable_stats_cache_mem_quota = true;
+        config.tikv_client.async_commit.safe_window = 0;
+        config.tikv_client.async_commit.allowed_clock_drift = 0;
     });
-    assert!(
-        astersql_config::get_global_config()
-            .as_ref()
-            .performance
-            .enable_stats_cache_mem_quota
-    );
+    let config = astersql_config::get_global_config();
+    assert_eq!(config.tikv_client.async_commit.safe_window, 0);
+    assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
     restore();
 }

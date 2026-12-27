@@ -16,7 +16,7 @@
 // LFU 统计缓存的单元与并发测试。
 //
 // 覆盖 Put/Get/Del、内存成本跟踪、超大条目拒绝、长度与壳表淘汰状态、
-// 多线程并发读写、容量缩减内存控制，以及 Copy/Close 的共享与幂等语义。
+// 多线程并发读写、容量缩减内存控制，以及 Close 的幂等语义。
 
 use statistics::{AllEvicted, Table};
 use std::sync::{Arc, Barrier};
@@ -303,17 +303,17 @@ fn TestMemoryControlWithUpdate() {
     assert_eq!(lfu.Cost(), 0);
 }
 
-/// Copy 与原实例共享状态；Close 幂等且关闭后 Put 返回 false。
+/// Close 幂等且关闭后 Put 返回 false。
 #[test]
-fn shared_copy_and_close_are_idempotent() {
+fn close_clears_both_layers_and_is_idempotent() {
     let lfu = NewLFU(100).unwrap();
     lfu.Put(1, table(1, 1, true, false, false));
     lfu.WaitForAsyncUpdates();
-    let mut copy = lfu.Copy();
-    copy.Del(1);
-    copy.WaitForAsyncUpdates();
+    assert_eq!(lfu.Len(), 1);
+    lfu.Close();
+    lfu.Close();
+    assert_eq!(lfu.Len(), 0);
+    assert!(lfu.Values().is_empty());
     assert!(lfu.Get(1).is_none());
-    lfu.Close();
-    lfu.Close();
     assert!(!lfu.Put(2, table(1, 1, true, false, false)));
 }

@@ -25,7 +25,7 @@ use std::path::Path;
 use astersql_testkit::testdata::LoadTestSuiteDataWithCascades;
 
 #[test]
-fn test_main_matches_go_common_test_setup_and_stats_cache_quota() {
+fn test_main_matches_go_common_test_setup() {
     // 对齐 Go testsetup.SetupForCommonTest() 的进程级公共初始化。
     astersql_testkit_testsetup::SetupForCommonTest();
 
@@ -72,11 +72,9 @@ fn test_main_matches_go_common_test_setup_and_stats_cache_quota() {
     astersql_config::update_global(|conf| {
         conf.tikv_client.async_commit.safe_window = 0;
         conf.tikv_client.async_commit.allowed_clock_drift = 0;
-        conf.performance.enable_stats_cache_mem_quota = true;
     });
     let config = astersql_config::get_global_config();
     assert_eq!(config.tikv_client.async_commit.safe_window, 0);
     assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
-    assert!(config.performance.enable_stats_cache_mem_quota);
     restore();
 }

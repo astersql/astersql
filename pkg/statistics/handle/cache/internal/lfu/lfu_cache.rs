@@ -20,7 +20,6 @@
 // TinyLFU（Least Frequently Used 近似）按访问频率与权重做准入与淘汰；
 // Moka 维护日志异步，`WaitForAsyncUpdates` 是可见性/淘汰屏障。
 
-use cache_internal::StatsCacheInner;
 use moka::notification::RemovalCause;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
@@ -406,11 +405,6 @@ impl LFU {
         self.state.resultKeySet.Len()
     }
 
-    /// 浅拷贝为 `StatsCacheInner` 装箱对象（共享底层状态）。
-    pub fn Copy(&self) -> Box<dyn StatsCacheInner> {
-        Box::new(self.clone())
-    }
-
     /// 调整最大容量：重建主缓存并按新上限重新准入或淘汰驻留项。
     pub fn SetCapacity(&self, maxCost: i64) {
         let Ok(maxCost) = adjustMemCost(maxCost) else {
@@ -468,19 +462,6 @@ impl LFU {
             .clear();
     }
 
-    /// 清空内容但不关闭，后续仍可 Put。
-    pub fn Clear(&self) {
-        let cache = self.cache.read().expect("LFU primary cache lock poisoned");
-        cache.invalidate_all();
-        cache.run_pending_tasks();
-        self.state.resultKeySet.Clear();
-        self.state
-            .frequencies
-            .lock()
-            .expect("LFU frequency lock poisoned")
-            .clear();
-    }
-
     /// 若当前成本超过上限则等待异步淘汰完成。
     fn triggerEvict(&self) {
         if self.Cost() > self.state.maxCost.load(Ordering::Acquire) {
@@ -491,43 +472,6 @@ impl LFU {
     /// 对外触发一次可能的异步淘汰等待。
     pub fn TriggerEvict(&self) {
         self.triggerEvict();
-    }
-}
-
-/// 将 `LFU` 适配为 `StatsCacheInner` 统一接口。
-impl StatsCacheInner for LFU {
-    fn Get(&self, tid: i64) -> Option<Arc<Table>> {
-        LFU::Get(self, tid)
-    }
-    fn Put(&mut self, tid: i64, table: Arc<Table>) -> bool {
-        LFU::Put(self, tid, table)
-    }
-    fn Del(&mut self, tid: i64) {
-        LFU::Del(self, tid)
-    }
-    fn Cost(&self) -> i64 {
-        LFU::Cost(self)
-    }
-    fn Values(&self) -> Vec<Arc<Table>> {
-        LFU::Values(self)
-    }
-    fn Len(&self) -> usize {
-        LFU::Len(self)
-    }
-    fn Copy(&self) -> Box<dyn StatsCacheInner> {
-        LFU::Copy(self)
-    }
-    fn SetCapacity(&mut self, capacity: i64) {
-        LFU::SetCapacity(self, capacity)
-    }
-    fn Close(&mut self) {
-        LFU::Close(self)
-    }
-    fn TriggerEvict(&mut self) {
-        LFU::TriggerEvict(self)
-    }
-    fn WaitForAsyncUpdates(&mut self) {
-        LFU::WaitForAsyncUpdates(self)
     }
 }
 

@@ -1507,3 +1507,21 @@ fn port_79dd440700_diagnostic_initializes_before_configuration() {
             .any(|event| event.starts_with("config.InitializeConfig"))
     );
 }
+
+#[test]
+fn deprecated_stats_cache_switch_warns_only_when_disabled() {
+    let _g = stubs::test_guard();
+    stubs::reset_all_for_test();
+    view_stop();
+    for enabled in [true, false] {
+        config::UpdateGlobal(|cfg| cfg.Performance.EnableStatsCacheMemQuota = enabled);
+        stubs::clear_logs();
+        setGlobalVars();
+        let warnings = stubs::take_logs()
+            .into_iter()
+            .filter(|line| line == "WARN:performance.enable-stats-cache-mem-quota is deprecated and has no effect; the stats cache always uses its memory quota")
+            .count();
+        assert_eq!(warnings, usize::from(!enabled));
+    }
+    stubs::reset_all_for_test();
+}

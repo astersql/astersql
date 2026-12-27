@@ -14,7 +14,7 @@
 #[path = "join_test.rs"]
 mod join_test;
 
-/// 对应 Go TestMain：全局配置（如 stats cache 内存配额）初始化断言。
+/// 对应 Go TestMain：异步提交配置初始化断言。
 #[cfg(test)]
 #[path = "main_test.rs"]
 mod main_test;

@@ -28,11 +28,8 @@ mod statscache;
 mod statscacheinner;
 pub use stats_table_row_cache::*;
 pub use statscache::*;
-pub use statscacheinner::*;
+use statscacheinner::{NewStatsCache, StatsCache};
 
-#[cfg(test)]
-#[path = "bench_test.rs"]
-mod bench_test;
 #[cfg(test)]
 #[path = "stats_table_row_cache_test.rs"]
 mod stats_table_row_cache_test;

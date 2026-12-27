@@ -18,9 +18,9 @@
 // 覆盖批满自动 flush、健康度分桶指标刷新，以及桶边界索引与 Go 对齐。
 
 use crate::{
-    ColumnMeta, IndexColumnMeta, IndexMeta, NewStatsCacheImpl, NewStatsCacheImplForTest,
-    RowStatsProvider, StatisticsTable, StatsTableRowCache, TableMeta, buildInTableIDsString,
-    newCacheOfBatchUpdate, statsHealthyBucketIndex,
+    ColumnMeta, IndexColumnMeta, IndexMeta, NewStatsCacheImpl, RowStatsProvider, StatisticsTable,
+    StatsTableRowCache, TableMeta, buildInTableIDsString, newCacheOfBatchUpdate,
+    statsHealthyBucketIndex,
 };
 
 #[test]
@@ -32,7 +32,7 @@ fn next_check_version_uses_tidb_tso_duration_offset() {
 
 #[test]
 fn cache_update_applies_go_put_then_delete_order() {
-    let cache = NewStatsCacheImplForTest().unwrap();
+    let cache = crate::StatsCacheImpl::new(None).unwrap();
     cache.UpdateStatsCache(&[Arc::new(table(42, 7))], &[42], false);
     assert!(cache.Get(42).is_none());
     assert_eq!(cache.MaxTableStatsVersion(), 7);
@@ -236,12 +236,10 @@ fn TestUpdateStatsHealthyMetrics() {
         new_mock_table(7, false, 800, 500, 0),   // unneeded analyze
     ];
 
-    let cache_impl = NewStatsCacheImplForTest().unwrap();
-    for table in tables {
-        let id = table.PhysicalID;
-        cache_impl.Put(id, Arc::new(table));
-    }
+    let cache_impl = crate::StatsCacheImpl::new(None).unwrap();
+    cache_impl.UpdateStatsCache(&tables.map(Arc::new), &[], false);
     cache_impl.UpdateStatsHealthyMetrics();
+    cache_impl.Close();
 
     assert_eq!(StatsHealthyGauges.len(), StatsHealthyBucketCount);
     let expected = [
@@ -318,7 +316,7 @@ impl Drop for HealthyGaugeGuard {
 
 #[test]
 fn quota_eviction_retains_table_metadata_like_go_lfu() {
-    let cache = NewStatsCacheImplForTest().unwrap();
+    let cache = crate::StatsCacheImpl::new(None).unwrap();
     let mut table = cache_testutil::NewMockStatisticsTable(1, 1, true, true, true);
     table.PhysicalID = 42;
     table.Version = 7;
@@ -513,16 +511,13 @@ fn meta(id: i64, version: u64, hist: Option<u64>) -> Row {
         ],
     }
 }
-fn refresh_cache(handle: Arc<TestHandle>, quota: bool) -> crate::StatsCacheImpl {
-    crate::StatsCacheImpl::new(
-        Some(crate::RefreshDependencies {
-            pool: handle.session.clone(),
-            lease: handle.lease.clone(),
-            tables: handle.clone(),
-            reader: handle,
-        }),
-        Some((quota, 5_000_000)),
-    )
+fn refresh_cache(handle: Arc<TestHandle>) -> crate::StatsCacheImpl {
+    crate::StatsCacheImpl::new(Some(crate::RefreshDependencies {
+        pool: handle.session.clone(),
+        lease: handle.lease.clone(),
+        tables: handle.clone(),
+        reader: handle,
+    }))
     .unwrap()
 }
 
@@ -530,7 +525,7 @@ fn refresh_cache(handle: Arc<TestHandle>, quota: bool) -> crate::StatsCacheImpl 
 fn refresh_selects_stats_meta_index_for_refresh_mode() {
     for (ids, hint) in [(Vec::new(), "idx_ver"), (vec![7], "tbl")] {
         let handle = Arc::new(TestHandle::new(Vec::new()));
-        let cache = refresh_cache(handle.clone(), false);
+        let cache = refresh_cache(handle.clone());
         cache
             .Update(&Default::default(), &infoschema::infoSchema::new(1), &ids)
             .unwrap();
@@ -545,36 +540,34 @@ fn refresh_selects_stats_meta_index_for_refresh_mode() {
 }
 
 #[test]
-fn refresh_sorts_ids_and_preserves_go_version_rules_in_both_backends() {
-    for quota in [true, false] {
-        let handle = Arc::new(TestHandle::new(vec![meta(2, 8, Some(5)), meta(3, 9, None)]));
-        let cache = refresh_cache(handle.clone(), quota);
-        cache.Put(1, Arc::new(table(1, 4)));
-        let ids = [3, 2, 3];
-        cache
-            .Update(&Default::default(), &infoschema::infoSchema::new(1), &ids)
-            .unwrap();
-        assert_eq!(ids, [3, 2, 3]);
-        let state = handle.session.state.lock().unwrap();
-        assert_eq!(state.queries[0], (
+fn refresh_sorts_ids_and_preserves_go_version_rules() {
+    let handle = Arc::new(TestHandle::new(vec![meta(2, 8, Some(5)), meta(3, 9, None)]));
+    let cache = refresh_cache(handle.clone());
+    cache.Put(1, Arc::new(table(1, 4)));
+    let ids = [3, 2, 3];
+    cache
+        .Update(&Default::default(), &infoschema::infoSchema::new(1), &ids)
+        .unwrap();
+    assert_eq!(ids, [3, 2, 3]);
+    let state = handle.session.state.lock().unwrap();
+    assert_eq!(state.queries[0], (
             "SELECT /*+ use_index(mysql.stats_meta, tbl) */ version, table_id, modify_count, count, snapshot, last_stats_histograms_version from mysql.stats_meta where version > %? and table_id in (%?) order by version".into(),
             vec![SqlValue::Unsigned(4), SqlValue::StringList(vec!["2".into(), "3".into()])]
         ));
-        assert_eq!(handle.session.returned.load(Ordering::Relaxed), 1);
-        assert_eq!(cache.MaxTableStatsVersion(), if quota { 4 } else { 9 });
-        let updated = cache.Get(2).unwrap();
-        assert_eq!(
-            (
-                updated.Version,
-                updated.LastStatsHistVersion,
-                updated.LastAnalyzeVersion,
-                updated.TblInfoUpdateTS
-            ),
-            (8, 5, 123, 99)
-        );
-        assert_eq!((updated.RealtimeCount, updated.ModifyCount), (100, 8));
-        assert_eq!(cache.Get(3).unwrap().LastStatsHistVersion, 0);
-    }
+    assert_eq!(handle.session.returned.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.MaxTableStatsVersion(), 4);
+    let updated = cache.Get(2).unwrap();
+    assert_eq!(
+        (
+            updated.Version,
+            updated.LastStatsHistVersion,
+            updated.LastAnalyzeVersion,
+            updated.TblInfoUpdateTS
+        ),
+        (8, 5, 123, 99)
+    );
+    assert_eq!((updated.RealtimeCount, updated.ModifyCount), (100, 8));
+    assert_eq!(cache.Get(3).unwrap().LastStatsHistVersion, 0);
 }
 
 #[test]
@@ -589,7 +582,7 @@ fn refresh_reuses_histograms_skips_old_rows_and_handles_missing_and_failed_loads
         .lock()
         .unwrap()
         .insert(3, Err(stats_types::Error("DDL changed".into())));
-    let cache = refresh_cache(handle.clone(), true);
+    let cache = refresh_cache(handle.clone());
     for id in 1..=6 {
         let mut t = cache_testutil::NewMockStatisticsTable(1, 1, true, true, true);
         t.PhysicalID = id;
@@ -631,7 +624,7 @@ fn refresh_errors_cancel_without_flushing_pending_batch() {
     ));
     let context = stats_types::ExecutionContext::default();
     *handle.cancel_after.lock().unwrap() = Some((12, context.clone()));
-    let cache = refresh_cache(handle.clone(), true);
+    let cache = refresh_cache(handle.clone());
     assert_eq!(
         cache
             .Update(&context, &infoschema::infoSchema::new(1), &[])
@@ -653,28 +646,28 @@ fn refresh_errors_cancel_without_flushing_pending_batch() {
 }
 
 #[test]
-fn replace_shares_cache_and_map_copy_preserves_prior_snapshot() {
-    let first = crate::StatsCacheImpl::new(None, Some((false, 0))).unwrap();
+fn replace_shares_in_place_updates_until_clear() {
+    let first = crate::StatsCacheImpl::new(None).unwrap();
     first.Put(1, Arc::new(table(1, 1)));
-    let second = crate::StatsCacheImpl::new(None, Some((false, 0))).unwrap();
+    let second = crate::StatsCacheImpl::new(None).unwrap();
     stats_types::StatsCache::Replace(&second, &first);
     second.Put(2, Arc::new(table(2, 2)));
     assert!(first.Get(2).is_some());
     second.UpdateStatsCache(&[Arc::new(table(3, 3))], &[1], true);
-    assert!(first.Get(1).is_some());
-    assert!(first.Get(3).is_none());
+    assert!(first.Get(1).is_none());
+    assert_eq!(first.Get(3).unwrap().Version, 3);
     assert!(second.Get(1).is_none());
-    assert_eq!(second.MaxTableStatsVersion(), 3);
+    assert_eq!(second.MaxTableStatsVersion(), 2);
     second.Clear();
     assert_eq!(second.Len(), 0);
     assert_eq!(second.MaxTableStatsVersion(), 0);
-    assert_eq!(first.Len(), 2);
+    assert_eq!(first.Len(), 0);
 }
 
 #[test]
 fn lease_is_read_dynamically_and_tso_underflow_is_zero() {
     let handle = Arc::new(TestHandle::new(vec![]));
-    let cache = refresh_cache(handle.clone(), true);
+    let cache = refresh_cache(handle.clone());
     cache.Put(1, Arc::new(table(1, 10_000 << 18)));
     handle
         .lease
@@ -684,7 +677,7 @@ fn lease_is_read_dynamically_and_tso_underflow_is_zero() {
         .lease
         .set_lease_for_test(std::time::Duration::from_millis(3_000));
     assert_eq!(cache.GetNextCheckVersionWithOffset(), 0);
-    assert!(crate::NewStatsCacheWithCapacity(true, -1).is_err());
+    assert!(cache_lfu::NewLFU(-1).is_err());
 }
 
 /// Configuration and Prometheus handles are process-wide in Go; isolate mutations
@@ -717,6 +710,7 @@ fn global_configuration_metrics_and_failpoints() {
         metrics::stats::InitStatsMetrics();
     }
     config::update_global(|c| c.performance.enable_stats_cache_mem_quota = false);
+    vardef::StatsCacheMemQuota.Store(5_000_000);
     let handle = Arc::new(TestHandle::new(vec![]));
     let cache = NewStatsCacheImpl(
         handle.session.clone(),
@@ -732,7 +726,7 @@ fn global_configuration_metrics_and_failpoints() {
     assert!(cache.Get(1).is_some());
     assert!(cache.Get(2).is_none());
     cache.UpdateStatsCache(&[Arc::new(table(2, 2))], &[], true);
-    assert_eq!(cache.MaxTableStatsVersion(), 2);
+    assert_eq!(cache.MaxTableStatsVersion(), 1);
     unsafe {
         assert_eq!(
             cache_metrics::cache_metrics::CostGauge
@@ -760,7 +754,7 @@ fn global_configuration_metrics_and_failpoints() {
                 .as_ref()
                 .unwrap()
                 .get(),
-            1.0
+            2.0
         );
     }
     const POINT: &str = "github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil";
@@ -772,7 +766,13 @@ fn global_configuration_metrics_and_failpoints() {
         let _guard = testfailpoint::enable(POINT, "off");
         assert!(cache.Get(1).is_some());
     }
-    config::update_global(|c| c.performance.enable_stats_cache_mem_quota = true);
+    // The deprecated false value cannot bypass eviction or invalid quota errors.
+    assert!(cache.MemConsumed() > 1);
+    cache.SetStatsCacheCapacity(1);
+    cache.TriggerEvict();
+    cache.WaitForAsyncUpdates();
+    assert!(cache.MemConsumed() <= 1);
+    assert_eq!(cache.Get(1).unwrap().Version, 1);
     vardef::StatsCacheMemQuota.Store(-1);
     assert!(
         NewStatsCacheImpl(
@@ -783,7 +783,7 @@ fn global_configuration_metrics_and_failpoints() {
         )
         .is_err()
     );
-    assert!(NewStatsCacheImplForTest().is_err());
+    assert!(crate::StatsCacheImpl::new(None).is_err());
     cache.Clear(); // A failed new cache must preserve the current one.
     assert_eq!(cache.Len(), 2);
     cache
@@ -804,9 +804,18 @@ fn global_configuration_metrics_and_failpoints() {
             2
         );
     }
-    vardef::StatsCacheMemQuota.Store(5_000_000);
+    vardef::StatsCacheMemQuota.Store(1);
     cache.Clear();
     assert_eq!(cache.Len(), 0);
+    let mut oversized = cache_testutil::NewMockStatisticsTable(1, 0, true, false, false);
+    oversized.PhysicalID = 4;
+    cache.UpdateStatsCache(&[Arc::new(oversized)], &[], false);
+    cache.WaitForAsyncUpdates();
+    assert_eq!(
+        cache.Get(4).unwrap().MemoryUsage().TotalTrackingMemUsage(),
+        0
+    );
+    assert_eq!(cache.MemConsumed(), 0);
     cache.UpdateStatsCache(&[Arc::new(table(3, 3))], &[3], false);
     unsafe {
         assert_eq!(
@@ -907,7 +916,7 @@ fn refresh_uses_independently_supplied_pool_tables_and_reader() {
 fn test_update_commit_12d84a9() {
     let handle = Arc::new(TestHandle::new(vec![meta(2, 8, Some(5))]));
     handle.panic_on_lookup.store(true, Ordering::SeqCst);
-    let cache = refresh_cache(handle.clone(), false);
+    let cache = refresh_cache(handle.clone());
     let schema = infoschema::infoSchema::new(1);
     let update = || cache.Update(&Default::default(), &schema, &[]);
     assert!(

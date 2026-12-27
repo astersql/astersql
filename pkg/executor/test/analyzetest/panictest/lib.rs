@@ -8,9 +8,6 @@
 
 #![allow(dead_code)]
 
-/// 包级 TestMain：stats cache 配额开关。
-#[cfg(test)]
-mod main_test;
 /// panic 转 AnalyzeError 的核心用例与 SQL fixture。
 #[cfg(test)]
 mod panic_test;

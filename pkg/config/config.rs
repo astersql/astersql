@@ -628,7 +628,7 @@ pub struct Performance {
     pub enforce_mpp: bool,
     /// 启动时是否强制等待统计信息初始化完成。
     pub force_init_stats: bool,
-    /// 是否启用统计信息缓存的内存配额限制。
+    /// 已废弃，仅兼容旧配置。统计缓存始终使用内存配额。
     pub enable_stats_cache_mem_quota: bool,
 }
 impl Default for Performance {

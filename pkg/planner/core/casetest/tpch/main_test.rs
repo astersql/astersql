@@ -76,12 +76,10 @@ fn test_main_matches_go_common_test_setup() {
     astersql_config::update_global(|config| {
         config.tikv_client.async_commit.safe_window = 0;
         config.tikv_client.async_commit.allowed_clock_drift = 0;
-        config.performance.enable_stats_cache_mem_quota = true;
     });
     let config = astersql_config::get_global_config();
     assert_eq!(config.tikv_client.async_commit.safe_window, 0);
     assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
-    assert!(config.performance.enable_stats_cache_mem_quota);
     restore();
 }
 

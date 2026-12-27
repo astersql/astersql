@@ -795,6 +795,7 @@ pub mod config {
     pub struct Performance {
         pub MaxProcs: u32,
         pub GOGC: i32,
+        pub EnableStatsCacheMemQuota: bool,
         pub StatsLease: String,
         pub PlanReplayerGCLease: String,
         pub BindInfoLease: String,
@@ -813,6 +814,7 @@ pub mod config {
             Self {
                 MaxProcs: 0,
                 GOGC: 100,
+                EnableStatsCacheMemQuota: true,
                 StatsLease: "3s".into(),
                 PlanReplayerGCLease: "10m".into(),
                 BindInfoLease: "3s".into(),

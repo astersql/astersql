@@ -1301,12 +1301,8 @@ pub mod statistics {
         pub mod cache {
             pub use facade_statistics_handle_cache::*;
             pub mod internal {
-                pub use facade_statistics_handle_cache_internal::*;
                 pub mod lfu {
                     pub use facade_statistics_handle_cache_internal_lfu::*;
-                }
-                pub mod mapcache {
-                    pub use facade_statistics_handle_cache_internal_mapcache::*;
                 }
                 pub mod testutil {
                     pub use facade_statistics_handle_cache_internal_testutil::*;

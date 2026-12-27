@@ -25,7 +25,6 @@ fn apply_plan_replayer_test_main() {
         config.tikv_client.async_commit.safe_window = 0;
         config.tikv_client.async_commit.allowed_clock_drift = 0;
         config.experimental.allows_expression_index = true;
-        config.performance.enable_stats_cache_mem_quota = true;
     });
 }
 
@@ -42,7 +41,6 @@ fn test_main_applies_and_restores_go_process_contract() {
     assert_eq!(config.tikv_client.async_commit.safe_window, 0);
     assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
     assert!(config.experimental.allows_expression_index);
-    assert!(config.performance.enable_stats_cache_mem_quota);
     astersql_meta_autoid::set_step(old_step);
     restore_config();
 }

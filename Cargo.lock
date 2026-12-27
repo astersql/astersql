@@ -769,9 +769,7 @@ dependencies = [
  "astersql-statistics-handle-autoanalyze-priorityqueue-intervaltimezone",
  "astersql-statistics-handle-autoanalyze-refresher",
  "astersql-statistics-handle-cache",
- "astersql-statistics-handle-cache-internal",
  "astersql-statistics-handle-cache-internal-lfu",
- "astersql-statistics-handle-cache-internal-mapcache",
  "astersql-statistics-handle-cache-internal-testutil",
  "astersql-statistics-handle-cache-metrics",
  "astersql-statistics-handle-ddl",
@@ -4255,7 +4253,6 @@ dependencies = [
 name = "astersql-executor-test-analyzetest"
 version = "0.1.0"
 dependencies = [
- "astersql-config",
  "astersql-config-kerneltype",
  "astersql-domain",
  "astersql-domain-infosync",
@@ -4286,7 +4283,6 @@ dependencies = [
 name = "astersql-executor-test-analyzetest-columns"
 version = "0.1.0"
 dependencies = [
- "astersql-config",
  "astersql-parser-ast",
  "astersql-testkit",
  "astersql-testkit-testsetup",
@@ -4296,7 +4292,6 @@ dependencies = [
 name = "astersql-executor-test-analyzetest-memorycontrol"
 version = "0.1.0"
 dependencies = [
- "astersql-config",
  "astersql-session-sessmgr",
  "astersql-sessionctx-vardef",
  "astersql-statistics",
@@ -4312,7 +4307,6 @@ dependencies = [
 name = "astersql-executor-test-analyzetest-options"
 version = "0.1.0"
 dependencies = [
- "astersql-config",
  "astersql-parser-ast",
  "astersql-statistics",
  "astersql-testkit",
@@ -4323,7 +4317,6 @@ dependencies = [
 name = "astersql-executor-test-analyzetest-panictest"
 version = "0.1.0"
 dependencies = [
- "astersql-config",
  "astersql-testkit",
  "astersql-testkit-testfailpoint",
  "astersql-testkit-testsetup",
@@ -9778,25 +9771,15 @@ dependencies = [
  "astersql-metrics",
  "astersql-sessionctx-vardef",
  "astersql-statistics",
- "astersql-statistics-handle-cache-internal",
  "astersql-statistics-handle-cache-internal-lfu",
- "astersql-statistics-handle-cache-internal-mapcache",
  "astersql-statistics-handle-cache-internal-testutil",
  "astersql-statistics-handle-cache-metrics",
  "astersql-statistics-handle-metrics",
  "astersql-statistics-handle-types",
  "astersql-statistics-handle-util",
  "astersql-testkit-testfailpoint",
- "astersql-util-benchdaily",
  "fail 0.5.1",
  "log",
-]
-
-[[package]]
-name = "astersql-statistics-handle-cache-internal"
-version = "0.1.0"
-dependencies = [
- "astersql-statistics",
 ]
 
 [[package]]
@@ -9804,19 +9787,10 @@ name = "astersql-statistics-handle-cache-internal-lfu"
 version = "0.1.0"
 dependencies = [
  "astersql-statistics",
- "astersql-statistics-handle-cache-internal",
  "astersql-statistics-handle-cache-internal-testutil",
  "astersql-statistics-handle-cache-metrics",
  "moka",
  "sysinfo",
-]
-
-[[package]]
-name = "astersql-statistics-handle-cache-internal-mapcache"
-version = "0.1.0"
-dependencies = [
- "astersql-statistics",
- "astersql-statistics-handle-cache-internal",
 ]
 
 [[package]]
@@ -9938,7 +9912,6 @@ dependencies = [
 name = "astersql-statistics-handle-handletest-lockstats"
 version = "0.1.0"
 dependencies = [
- "astersql-config",
  "astersql-domain",
  "astersql-kv",
  "astersql-meta-model",

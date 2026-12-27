@@ -17,29 +17,17 @@
 //
 // 对应 `pkg/executor/test/analyzetest/memorycontrol/main_test.go` 的 `TestMain`。
 // ANALYZE（统计信息收集）会占用 stats cache 与会话内存；
-// 本模块在跑用例前启用 stats cache 内存配额，并校验相关全局变量可读写。
+// 本模块在跑用例前校验相关全局变量可读写。
 
 #![allow(non_snake_case)]
 
 /// 测试用 stats cache 内存配额（字节），对应会话变量 `tidb_stats_cache_mem_quota`。
 const STATS_CACHE_MEM_QUOTA: i64 = 1_000_000;
 
-/// 包级初始化：公共测试夹具、开启 stats cache 配额，并校验配额变量可临时改写。
+/// 包级初始化：公共测试夹具、并校验配额变量可临时改写。
 #[test]
 fn TestMain() {
     astersql_testkit_testsetup::SetupForCommonTest();
-
-    // 开启 performance.enable_stats_cache_mem_quota，限制统计缓存常驻内存。
-    let restore = astersql_config::restore_func();
-    astersql_config::update_global(|config| {
-        config.performance.enable_stats_cache_mem_quota = true;
-    });
-    assert!(
-        astersql_config::get_global_config()
-            .performance
-            .enable_stats_cache_mem_quota
-    );
-    restore();
 
     // 临时改写 StatsCacheMemQuota 原子变量，确认可读写后还原，避免污染其它用例。
     let previous = astersql_sessionctx_vardef::StatsCacheMemQuota.Load();

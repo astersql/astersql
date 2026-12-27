@@ -19,7 +19,7 @@
 // 重复加锁/解锁告警；多表批量锁定；DROP/TRUNCATE 后锁信息 GC；
 // 分区表整表锁定与解锁时全局 count 回写；锁定期 delta 可为负。
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,41 +29,6 @@ use astersql_testkit::mockstore::{AnalyzeStatsStore, CreateMockStoreAndDomain};
 use astersql_testkit::{TestKit, result::Result};
 
 use crate::main_test::setup_common_tests;
-
-/// 临时开启统计缓存内存配额的配置守卫；Drop 时恢复原配置。
-struct StatsCacheConfigGuard {
-    /// 配置互斥锁，避免并行测例互相覆盖全局 config。
-    _lock: MutexGuard<'static, ()>,
-    /// 退出时调用的配置恢复闭包。
-    restore: Option<Box<dyn FnOnce()>>,
-}
-
-impl StatsCacheConfigGuard {
-    /// 启用 `enable_stats_cache_mem_quota`，并持有进程级配置锁。
-    fn enable() -> Self {
-        static CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let lock = CONFIG_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("statistics cache config lock poisoned");
-        let restore = astersql_config::restore_func();
-        astersql_config::update_global(|config| {
-            config.performance.enable_stats_cache_mem_quota = true;
-        });
-        Self {
-            _lock: lock,
-            restore: Some(Box::new(restore)),
-        }
-    }
-}
-
-impl Drop for StatsCacheConfigGuard {
-    fn drop(&mut self) {
-        if let Some(restore) = self.restore.take() {
-            restore();
-        }
-    }
-}
 
 /// 查询 `mysql.stats_table_locked` 锁记录条数的 SQL。
 pub(super) const SELECT_TABLE_LOCK_SQL: &str = "select count(*) from mysql.stats_table_locked";
@@ -296,13 +261,7 @@ fn test_lock_table_and_unlock_table_stats_repeatedly() {
 /// 多表批量 LOCK/UNLOCK：两表统计均冻结，解锁后各自 realtime_count 更新。
 #[test]
 fn test_lock_and_unlock_tables_stats() {
-    let _config = StatsCacheConfigGuard::enable();
     setup_common_tests();
-    assert!(
-        astersql_config::get_global_config()
-            .performance
-            .enable_stats_cache_mem_quota
-    );
     let (_store, domain) = CreateMockStoreAndDomain();
     let mut testkit = TestKit::new(_store.clone());
     exec(&mut testkit, "set @@tidb_analyze_version = 2");

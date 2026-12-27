@@ -70,12 +70,11 @@ pub fn load_test_suite_data(map: &mut BookKeeper, dir: &str, suite: &str, with_c
     map.insert(suite.to_owned(), data);
 }
 
-/// 固定异步提交时钟窗口并开启统计缓存配额，避免分区规划用例受环境默认值影响。
+/// 固定异步提交时钟窗口，避免分区规划用例受环境默认值影响。
 pub fn update_global_config_for_partition_tests() {
     update_global(|config| {
         config.tikv_client.async_commit.safe_window = 0;
         config.tikv_client.async_commit.allowed_clock_drift = 0;
-        config.performance.enable_stats_cache_mem_quota = true;
     });
 }
 

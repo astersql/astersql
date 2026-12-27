@@ -57,17 +57,15 @@ fn TestMain() {
     // 对齐 Go TestMain 的 BookKeeper.LoadTestSuiteData("testdata", "integration_suite", true)。
     let _integration_suite = load_integration_suite();
 
-    // 对应 Go TestMain 里的 config.UpdateGlobal：稳定异步提交与统计缓存行为。
+    // 对应 Go TestMain 里的 config.UpdateGlobal：稳定异步提交行为。
     let restore = astersql_config::restore_func();
     astersql_config::update_global(|config| {
         config.tikv_client.async_commit.safe_window = 0;
         config.tikv_client.async_commit.allowed_clock_drift = 0;
-        config.performance.enable_stats_cache_mem_quota = true;
     });
     let config = astersql_config::get_global_config();
     assert_eq!(config.tikv_client.async_commit.safe_window, 0);
     assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
-    assert!(config.performance.enable_stats_cache_mem_quota);
     restore();
 }
 

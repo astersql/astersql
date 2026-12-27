@@ -994,11 +994,6 @@ fn go_test_flush_pending_stats_delta_before_analyze() {
         .Check(vec![vec!["5", "0"]]);
 }
 
-/// 上游 Go 跳过：列被驱逐后的 loaded 状态（此处 ignore）。
-#[test]
-#[ignore = "Go TestEvictedColumnLoadedStatus is skipped upstream"]
-fn go_test_evicted_column_loaded_status() {}
-
 /// 未 ANALYZE 时列/索引未初始化；伪统计标志行为。
 #[test]
 fn go_test_uninitialized_stats_status() {

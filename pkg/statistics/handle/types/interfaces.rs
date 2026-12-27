@@ -169,7 +169,7 @@ pub struct CacheUpdate {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-/// 缓存更新选项；SkipMoveForward 为真时不推进版本游标。
+/// 局部刷新时设置 SkipMoveForward，保持缓存最大版本不变，避免下次全量刷新跳过其他表的 stats_meta 更新。
 pub struct UpdateOptions {
     pub SkipMoveForward: bool,
 }

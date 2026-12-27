@@ -3750,12 +3750,7 @@ fn create_analyze_domain() -> SessionResult<Arc<Domain>> {
     let mut config = DomainConfig::default();
     config.schema_lease = Duration::ZERO;
     config.stats_lease = Duration::ZERO;
-    if astersql_config::get_global_config()
-        .performance
-        .enable_stats_cache_mem_quota
-    {
-        config.stats_cache_capacity = astersql_sessionctx_vardef::StatsCacheMemQuota.Load();
-    }
+    config.stats_cache_capacity = astersql_sessionctx_vardef::StatsCacheMemQuota.Load();
     let domain = Arc::new(Domain::new(
         storage,
         Arc::new(KvInfoSchemaLoader::new()),

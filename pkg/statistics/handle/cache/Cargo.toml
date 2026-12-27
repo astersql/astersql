@@ -13,9 +13,7 @@ legacy-tasks = ["task-930", "task-937"]
 
 [dependencies]
 statistics = { package = "astersql-statistics", path = "../.." }
-cache-internal = { package = "astersql-statistics-handle-cache-internal", path = "internal" }
 cache-lfu = { package = "astersql-statistics-handle-cache-internal-lfu", path = "internal/lfu" }
-cache-map = { package = "astersql-statistics-handle-cache-internal-mapcache", path = "internal/mapcache" }
 cache-metrics = { package = "astersql-statistics-handle-cache-metrics", path = "metrics" }
 stats-types = { package = "astersql-statistics-handle-types", path = "../types" }
 stats-util = { package = "astersql-statistics-handle-util", path = "../util" }
@@ -32,5 +30,3 @@ fail = { version = "0.5.1", features = ["failpoints"] }
 testfailpoint = { package = "astersql-testkit-testfailpoint", path = "../../../testkit/testfailpoint" }
 infoschema = { package = "astersql-infoschema", path = "../../../infoschema" }
 cache-testutil = { package = "astersql-statistics-handle-cache-internal-testutil", path = "internal/testutil" }
-
-"astersql-util-benchdaily" = { package = "astersql-util-benchdaily", path = "../../../util/benchdaily" }

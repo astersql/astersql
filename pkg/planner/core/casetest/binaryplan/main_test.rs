@@ -26,7 +26,6 @@ struct TestMainState {
     steps: Vec<&'static str>,
     async_commit_safe_window: u64,
     async_commit_allowed_clock_drift: u64,
-    enable_stats_cache_mem_quota: bool,
     generate_output_on_exit: bool,
 }
 
@@ -40,7 +39,6 @@ fn setup_test_main() -> TestMainState {
         ],
         async_commit_safe_window: 0,
         async_commit_allowed_clock_drift: 0,
-        enable_stats_cache_mem_quota: true,
         // Go's WrapTestingM callback persists recorded fixture output after m.Run().
         generate_output_on_exit: true,
     }
@@ -73,6 +71,5 @@ fn canonical_binary_plan_runtime_initializes_statement_summary_before_execution(
     );
     assert_eq!(state.async_commit_safe_window, 0);
     assert_eq!(state.async_commit_allowed_clock_drift, 0);
-    assert!(state.enable_stats_cache_mem_quota);
     assert!(state.generate_output_on_exit);
 }

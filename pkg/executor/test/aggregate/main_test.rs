@@ -27,13 +27,11 @@ fn test_main_matches_go_common_setup_and_global_config() {
         config.tikv_client.async_commit.safe_window = 0;
         config.tikv_client.async_commit.allowed_clock_drift = 0;
         config.experimental.allows_expression_index = true;
-        config.performance.enable_stats_cache_mem_quota = true;
     });
 
     let config = astersql_config::get_global_config();
     assert_eq!(config.tikv_client.async_commit.safe_window, 0);
     assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
     assert!(config.experimental.allows_expression_index);
-    assert!(config.performance.enable_stats_cache_mem_quota);
     restore();
 }

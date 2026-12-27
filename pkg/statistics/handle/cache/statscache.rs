@@ -70,8 +70,6 @@ pub(crate) struct RefreshDependencies {
 pub struct StatsCacheImpl {
     cache: RwLock<Arc<StatsCache>>,
     refresh: Option<RefreshDependencies>,
-    // Tests exercise both real backends without changing process-global configuration.
-    settings: Option<(bool, i64)>,
 }
 
 pub fn NewStatsCacheImpl(
@@ -80,19 +78,12 @@ pub fn NewStatsCacheImpl(
     tables: Arc<dyn TableLookup>,
     reader: Arc<dyn TableStatsReader>,
 ) -> Result<StatsCacheImpl, crate::CacheError> {
-    StatsCacheImpl::new(
-        Some(RefreshDependencies {
-            pool,
-            lease,
-            tables,
-            reader,
-        }),
-        None,
-    )
-}
-
-pub fn NewStatsCacheImplForTest() -> Result<StatsCacheImpl, crate::CacheError> {
-    StatsCacheImpl::new(None, None)
+    StatsCacheImpl::new(Some(RefreshDependencies {
+        pool,
+        lease,
+        tables,
+        reader,
+    }))
 }
 
 /// Batch buffer used by Go `cacheOfBatchUpdate` when flushing table cache updates.
@@ -162,26 +153,11 @@ impl StatsCacheImpl {
         self.cache.read().unwrap().clone()
     }
 
-    pub(crate) fn new(
-        refresh: Option<RefreshDependencies>,
-        settings: Option<(bool, i64)>,
-    ) -> Result<Self, crate::CacheError> {
-        let cache = match settings {
-            Some((quota, capacity)) => crate::NewStatsCacheWithCapacity(quota, capacity)?,
-            None => NewStatsCache()?,
-        };
+    pub(crate) fn new(refresh: Option<RefreshDependencies>) -> Result<Self, crate::CacheError> {
+        let cache = NewStatsCache()?;
         Ok(Self {
             cache: RwLock::new(Arc::new(cache)),
             refresh,
-            settings,
-        })
-    }
-
-    fn quota_enabled(&self) -> bool {
-        self.settings.map(|(quota, _)| quota).unwrap_or_else(|| {
-            config::get_global_config()
-                .performance
-                .enable_stats_cache_mem_quota
         })
     }
 
@@ -208,12 +184,7 @@ impl StatsCacheImpl {
     }
 
     pub fn UpdateStatsCache(&self, updated: &[Arc<StatisticsTable>], deleted: &[i64], skip: bool) {
-        let cache = self.Load();
-        if self.quota_enabled() {
-            cache.Update(updated, deleted, skip);
-        } else {
-            self.replace(Arc::new(cache.CopyAndUpdate(updated, deleted)));
-        }
+        self.Load().Update(updated, deleted, skip);
     }
 
     /// Load stats_meta in version order, retaining Go's partial-batch/error semantics.
@@ -345,11 +316,7 @@ impl StatsCacheImpl {
 
     /// 清空缓存：替换为新建的空 `StatsCache`。
     pub fn Clear(&self) {
-        let new = match self.settings {
-            Some((quota, capacity)) => crate::NewStatsCacheWithCapacity(quota, capacity),
-            None => NewStatsCache(),
-        };
-        match new {
+        match NewStatsCache() {
             Ok(new) => self.replace(Arc::new(new)),
             Err(error) => log::warn!("create stats cache failed: {error}"),
         }

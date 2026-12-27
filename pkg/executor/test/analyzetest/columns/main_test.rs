@@ -15,37 +15,13 @@
 
 // 对应 `pkg/executor/test/analyzetest/columns/main_test.go` 的 `TestMain`。
 //
-// 初始化公共测试环境，临时开启统计缓存内存配额（StatsCacheMemQuota）。
+// 初始化公共测试环境。
 
 #![allow(non_snake_case)]
 
-/// 对应 Go `TestMain`：公共初始化并开启 stats cache 内存配额。
+/// 对应 Go `TestMain`：公共初始化。
 #[test]
 fn TestMain() {
     // 公共测试夹具：域、store 等共享初始化。
     astersql_testkit_testsetup::SetupForCommonTest();
-
-    // 从禁用状态验证包级初始化会像 Go TestMain 一样持续开启该配置。
-    let restore = astersql_config::restore_func();
-    astersql_config::update_global(|config| {
-        config.performance.enable_stats_cache_mem_quota = false;
-    });
-    astersql_config::update_global(|config| {
-        // 启用统计缓存内存配额，便于后续 ANALYZE 相关内存路径测试。
-        config.performance.enable_stats_cache_mem_quota = true;
-    });
-    assert!(
-        astersql_config::get_global_config()
-            .performance
-            .enable_stats_cache_mem_quota
-    );
-    assert!(
-        astersql_config::get_global_config()
-            .performance
-            .enable_stats_cache_mem_quota,
-        "Go TestMain keeps stats cache memory quota enabled while package tests run"
-    );
-
-    // Rust 测试进程可能承载其它 crate，用例结束后才恢复隔离状态。
-    restore();
 }

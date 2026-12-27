@@ -3,43 +3,30 @@
 // Licensed under the Apache License, Version 2.0.
 
 use crate::{CacheError, StatisticsTable};
-use cache_internal::StatsCacheInner;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
-/// Go StatsCache: select LFU or map storage, retaining the lifetime version watermark.
-pub struct StatsCache {
-    inner: Mutex<Box<dyn StatsCacheInner>>,
+/// Go StatsCache: use quota-controlled LFU storage, retaining the lifetime version watermark.
+pub(super) struct StatsCache {
+    inner: cache_lfu::LFU,
     maxTblStatsVer: AtomicU64,
 }
 
-pub fn NewStatsCache() -> Result<StatsCache, CacheError> {
-    NewStatsCacheWithCapacity(
-        config::get_global_config()
-            .performance
-            .enable_stats_cache_mem_quota,
-        vardef::StatsCacheMemQuota.Load(),
-    )
-}
-
-pub fn NewStatsCacheWithCapacity(quota: bool, capacity: i64) -> Result<StatsCache, CacheError> {
-    let inner: Box<dyn StatsCacheInner> = if quota {
-        Box::new(cache_lfu::NewLFU(capacity).map_err(|e| CacheError(e.to_string()))?)
-    } else {
-        Box::new(cache_map::NewMapCache())
-    };
+pub(super) fn NewStatsCache() -> Result<StatsCache, CacheError> {
+    let inner = cache_lfu::NewLFU(vardef::StatsCacheMemQuota.Load())
+        .map_err(|e| CacheError(e.to_string()))?;
     Ok(StatsCache {
-        inner: Mutex::new(inner),
+        inner,
         maxTblStatsVer: AtomicU64::new(0),
     })
 }
 
 impl StatsCache {
     pub fn Len(&self) -> usize {
-        self.inner.lock().unwrap().Len()
+        self.inner.Len()
     }
     pub fn Get(&self, id: i64) -> (Option<Arc<StatisticsTable>>, bool) {
-        let table = self.inner.lock().unwrap().Get(id);
+        let table = self.inner.Get(id);
         count(if table.is_some() { "hit" } else { "miss" });
         let found = table.is_some();
         (table, found)
@@ -48,7 +35,7 @@ impl StatsCache {
         let mut attempts = 1;
         loop {
             count("update");
-            if self.inner.lock().unwrap().Put(id, table.clone()) {
+            if self.inner.Put(id, table.clone()) {
                 self.maxTblStatsVer
                     .fetch_max(table.Version, Ordering::AcqRel);
                 return;
@@ -62,46 +49,28 @@ impl StatsCache {
         }
     }
     pub fn Values(&self) -> Vec<Arc<StatisticsTable>> {
-        self.inner.lock().unwrap().Values()
+        self.inner.Values()
     }
     pub fn Cost(&self) -> i64 {
-        self.inner.lock().unwrap().Cost()
+        self.inner.Cost()
     }
     pub fn SetCapacity(&self, capacity: i64) {
-        self.inner.lock().unwrap().SetCapacity(capacity);
+        self.inner.SetCapacity(capacity);
     }
     pub fn Close(&self) {
-        self.inner.lock().unwrap().Close();
+        self.inner.Close();
     }
     pub fn Version(&self) -> u64 {
         self.maxTblStatsVer.load(Ordering::Acquire)
     }
-    pub fn CopyAndUpdate(&self, tables: &[Arc<StatisticsTable>], deleted: &[i64]) -> StatsCache {
-        let mut inner = self.inner.lock().unwrap().Copy();
-        let mut version = self.Version();
+    pub fn Update(&self, tables: &[Arc<StatisticsTable>], deleted: &[i64], skip: bool) {
         for table in tables {
-            inner.Put(table.PhysicalID, table.clone());
-            version = version.max(table.Version);
+            count("update");
+            self.inner.Put(table.PhysicalID, table.clone());
         }
         for id in deleted {
-            inner.Del(*id);
-        }
-        StatsCache {
-            inner: Mutex::new(inner),
-            maxTblStatsVer: AtomicU64::new(version),
-        }
-    }
-    pub fn Update(&self, tables: &[Arc<StatisticsTable>], deleted: &[i64], skip: bool) {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            for table in tables {
-                count("update");
-                inner.Put(table.PhysicalID, table.clone());
-            }
-            for id in deleted {
-                count("del");
-                inner.Del(*id);
-            }
+            count("del");
+            self.inner.Del(*id);
         }
         if !skip {
             for table in tables {
@@ -111,10 +80,10 @@ impl StatsCache {
         }
     }
     pub fn TriggerEvict(&self) {
-        self.inner.lock().unwrap().TriggerEvict();
+        self.inner.TriggerEvict();
     }
     pub fn WaitForAsyncUpdates(&self) {
-        self.inner.lock().unwrap().WaitForAsyncUpdates();
+        self.inner.WaitForAsyncUpdates();
     }
 }
 

@@ -8,7 +8,6 @@ publish.workspace = true
 path = "lib.rs"
 
 [dependencies]
-cache-internal = { package = "astersql-statistics-handle-cache-internal", path = ".." }
 cache-metrics = { package = "astersql-statistics-handle-cache-metrics", path = "../../metrics" }
 moka = { version = "0.12", features = ["sync"] }
 statistics = { package = "astersql-statistics", path = "../../../../" }

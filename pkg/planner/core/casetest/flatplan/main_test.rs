@@ -56,7 +56,6 @@ pub fn apply_flat_plan_global_config() {
     update_global(|config| {
         config.tikv_client.async_commit.safe_window = 0;
         config.tikv_client.async_commit.allowed_clock_drift = 0;
-        config.performance.enable_stats_cache_mem_quota = true;
     });
 }
 
@@ -97,6 +96,5 @@ fn test_main_applies_all_go_global_config_overrides() {
     let config = astersql_config::get_global_config();
     assert_eq!(config.tikv_client.async_commit.safe_window, 0);
     assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
-    assert!(config.performance.enable_stats_cache_mem_quota);
     restore();
 }

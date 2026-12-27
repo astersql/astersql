@@ -36,7 +36,6 @@ fn TestMain() {
         config.tikv_client.async_commit.safe_window = 0;
         config.tikv_client.async_commit.allowed_clock_drift = 0;
         config.experimental.allows_expression_index = true;
-        config.performance.enable_stats_cache_mem_quota = true;
     });
 
     let config = astersql_config::get_global_config();
@@ -45,7 +44,6 @@ fn TestMain() {
     assert_eq!(config.tikv_client.async_commit.safe_window, 0);
     assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
     assert!(config.experimental.allows_expression_index);
-    assert!(config.performance.enable_stats_cache_mem_quota);
     assert!(TIKV_FAILPOINTS_ENABLED);
     let original = astersql_planner_core::GetPreparedPlanCacheMaxMemory();
     astersql_planner_core::SetPreparedPlanCacheMaxMemory(64 * 1024);

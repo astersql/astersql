@@ -47,14 +47,12 @@ fn test_main_applies_go_test_environment_overrides() {
         conf.tikv_client.async_commit.safe_window = 0;
         conf.tikv_client.async_commit.allowed_clock_drift = 0;
         conf.experimental.allows_expression_index = true;
-        conf.performance.enable_stats_cache_mem_quota = true;
     });
     let config = get_global_config();
     assert_eq!(config.instance.slow_threshold, 30_000);
     assert_eq!(config.tikv_client.async_commit.safe_window, 0);
     assert_eq!(config.tikv_client.async_commit.allowed_clock_drift, 0);
     assert!(config.experimental.allows_expression_index);
-    assert!(config.performance.enable_stats_cache_mem_quota);
     assert_eq!(astersql_meta_autoid::get_step(), 5_000);
     assert!(TIKV_FAILPOINTS_ENABLED);
     set_step(old_step);

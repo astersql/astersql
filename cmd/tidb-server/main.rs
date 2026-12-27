@@ -1579,6 +1579,9 @@ pub fn setGlobalVars() {
     }
     vardef::SetSchemaLease(schemaLeaseDuration);
     vardef::SetStatsLease(parseDuration(&cfg.Performance.StatsLease));
+    if !cfg.Performance.EnableStatsCacheMemQuota {
+        log::Warn("performance.enable-stats-cache-mem-quota is deprecated and has no effect; the stats cache always uses its memory quota");
+    }
     vardef::SetPlanReplayerGCLease(parseDuration(&cfg.Performance.PlanReplayerGCLease));
     // bindinfo lease 单独走自己的全局入口，但仍遵守相同的 duration 解析规则。
     bindinfo::set_Lease(parseDuration(&cfg.Performance.BindInfoLease));

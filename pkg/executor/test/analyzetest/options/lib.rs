@@ -10,6 +10,3 @@
 /// 已保存 ANALYZE 选项在分区刷新等场景的复用语义测试。
 #[cfg(test)]
 mod analyze_saved_options_test;
-/// 包级 TestMain / 运行时生命周期夹具。
-#[cfg(test)]
-mod main_test;

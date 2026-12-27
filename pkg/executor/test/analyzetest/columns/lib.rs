@@ -11,6 +11,6 @@
 /// `ANALYZE ... COLUMNS` / `PREDICATE COLUMNS` 用例与 fixture。
 #[cfg(test)]
 mod analyze_columns_with_test;
-/// 包级 TestMain：公共测试初始化与统计缓存内存配额开关。
+/// 包级 TestMain：公共测试初始化。
 #[cfg(test)]
 mod main_test;

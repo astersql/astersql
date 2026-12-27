@@ -8,7 +8,7 @@
 
 #![allow(dead_code)]
 
-/// 包级 TestMain：启用统计缓存内存配额并设置 StatsCacheMemQuota。
+/// 包级 TestMain：设置 StatsCacheMemQuota。
 #[cfg(test)]
 mod main_test;
 /// ANALYZE 内存限额、Tracker 与会话取消链路用例。

@@ -12,7 +12,6 @@ go-package = "pkg/executor/test/analyzetest/memorycontrol"
 legacy-tasks = ["task-1330"]
 
 [dev-dependencies]
-astersql-config = { package = "astersql-config", path = "../../../../config" }
 astersql-session-sessmgr = { package = "astersql-session-sessmgr", path = "../../../../session/sessmgr" }
 astersql-sessionctx-vardef = { package = "astersql-sessionctx-vardef", path = "../../../../sessionctx/vardef" }
 astersql-statistics = { package = "astersql-statistics", path = "../../../../statistics" }

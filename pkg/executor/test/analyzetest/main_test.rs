@@ -28,19 +28,3 @@ fn analyze_loaded_status_distinguishes_full_and_evicted_stats() {
     let evicted = astersql_statistics::NewStatsAllEvictedStatus();
     assert_ne!(full, evicted);
 }
-
-/// Go `TestMain` enables the statistics-cache memory quota before running the
-/// package tests. Keep that package-level setup observable in Rust as well.
-#[test]
-fn analyzetest_main_enables_stats_cache_mem_quota() {
-    let restore = astersql_config::restore_func();
-    astersql_config::update_global(|config| {
-        config.performance.enable_stats_cache_mem_quota = true;
-    });
-    assert!(
-        astersql_config::get_global_config()
-            .performance
-            .enable_stats_cache_mem_quota
-    );
-    restore();
-}
