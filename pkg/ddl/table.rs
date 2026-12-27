@@ -893,3 +893,29 @@ impl Drop for RecoverGCBarrier {
         let _ = self.finish();
     }
 }
+
+pub(crate) fn check_constraint_names_not_exists(
+    meta: &astersql_meta::TransactionMutator<'_>,
+    job: &mut astersql_meta_model::group_3::Job,
+    constraints: &[astersql_meta_model::ConstraintInfo],
+) -> Result<(), String> {
+    use astersql_meta_model::{SchemaState, group_3::JobState};
+
+    if constraints.is_empty() {
+        return Ok(());
+    }
+    meta.iter_tables(job.schema_id, |table| {
+        for constraint in constraints {
+            if constraint.State != SchemaState::WriteOnly
+                && table.FindConstraintInfoByName(&constraint.Name.L).is_some()
+            {
+                job.state = JobState::Cancelled;
+                return Err(format!(
+                    "[schema:3822]Duplicate check constraint name '{}'",
+                    constraint.Name.L
+                ));
+            }
+        }
+        Ok(())
+    })
+}

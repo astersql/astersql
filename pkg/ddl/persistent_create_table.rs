@@ -89,34 +89,22 @@ pub(crate) fn create_table(
         if meta.get_database(job.schema_id)?.is_none() {
             return Err(cancel(job, "[schema:1049]Unknown database ''"));
         }
-        let existing = meta.list_tables(job.schema_id)?;
-        if existing.iter().any(|t| {
-            if table.ExactName {
+        // Keep table-name errors ahead of constraint errors without retaining every table.
+        meta.iter_tables(job.schema_id, |t| {
+            let exists = if table.ExactName {
                 t.Name.O == table.Name.O
             } else {
                 t.Name.L == table.Name.L
+            };
+            if exists {
+                return Err(cancel(
+                    job,
+                    format!("[schema:1050]Table '{}' already exists", table.Name.O),
+                ));
             }
-        }) {
-            return Err(cancel(
-                job,
-                format!("[schema:1050]Table '{}' already exists", table.Name.O),
-            ));
-        }
-        for t in &existing {
-            for c in &table.Constraints {
-                if c.State != SchemaState::WriteOnly
-                    && t.Constraints.iter().any(|old| old.Name.L == c.Name.L)
-                {
-                    return Err(cancel(
-                        job,
-                        format!(
-                            "[schema:3822]Duplicate check constraint name '{}'",
-                            c.Name.L
-                        ),
-                    ));
-                }
-            }
-        }
+            Ok(())
+        })?;
+        crate::table::check_constraint_names_not_exists(&meta, job, &table.Constraints)?;
         check_foreign_keys(&meta, job, table, fk_check).map_err(|e| cancel(job, e))?;
         for fk in &mut table.ForeignKeys {
             table.MaxForeignKeyID += 1;

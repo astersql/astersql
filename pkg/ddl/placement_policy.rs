@@ -194,9 +194,28 @@ impl PlacementPolicyCatalog {
         Ok(self.schema_version)
     }
 
+    /// Use the transaction for schema references when the cached objects are stale.
+    pub fn drop_step_from_meta(
+        &mut self,
+        meta: &astersql_meta::TransactionMutator<'_>,
+        policy_id: i64,
+    ) -> Result<PolicyState, String> {
+        let policy = self
+            .policies
+            .get(&policy_id)
+            .ok_or_else(|| PolicyError::NotFound.to_string())?;
+        check_placement_policy_not_in_use_from_meta(meta, policy)?;
+        self.check_range(policy).map_err(|e| e.to_string())?;
+        self.advance_drop(policy_id).map_err(|e| e.to_string())
+    }
+
     /// 推进删除状态机一步；到达 None 时从目录移除策略。
     pub fn drop_step(&mut self, policy_id: i64) -> Result<PolicyState, PolicyError> {
         self.check_not_in_use(policy_id)?;
+        self.advance_drop(policy_id)
+    }
+
+    fn advance_drop(&mut self, policy_id: i64) -> Result<PolicyState, PolicyError> {
         let policy = self
             .policies
             .get_mut(&policy_id)
@@ -251,6 +270,10 @@ impl PlacementPolicyCatalog {
         {
             return Err(PolicyError::InUse);
         }
+        self.check_range(policy)
+    }
+
+    fn check_range(&self, policy: &PolicyInfo) -> Result<(), PolicyError> {
         // 系统 key range 上的放置规则也可能引用该策略名。
         if self
             .range_policy_names
@@ -427,4 +450,33 @@ pub fn collect_policy_ids(objects: &[PlacementObject]) -> BTreeSet<i64> {
         })
         .map(|reference| reference.id)
         .collect()
+}
+
+/// Check references in the worker transaction when the schema cache is stale.
+pub fn check_placement_policy_not_in_use_from_meta(
+    meta: &astersql_meta::TransactionMutator<'_>,
+    policy: &PolicyInfo,
+) -> Result<(), String> {
+    let check = |reference: &Option<astersql_meta_model::PolicyRefInfo>| {
+        if reference.as_ref().is_some_and(|r| r.ID == policy.id) {
+            return Err(format!(
+                "[ddl:8241]Placement policy '{}' is still in use",
+                policy.name
+            ));
+        }
+        Ok(())
+    };
+    for db in meta.list_databases()? {
+        check(&db.PlacementPolicyRef)?;
+        meta.iter_tables(db.ID, |table| {
+            check(&table.PlacementPolicyRef)?;
+            if let Some(partition) = table.Partition {
+                for definition in partition.Definitions {
+                    check(&definition.PlacementPolicyRef)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

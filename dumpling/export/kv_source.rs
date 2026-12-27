@@ -53,30 +53,50 @@ struct Table {
     filtered: bool,
 }
 
+pub(super) fn load_kv_tables(
+    reader: &Metadata,
+    context: &tcontext::Context,
+    conf: &crate::Config,
+) -> Result<Vec<(DBInfo, Vec<TableInfo>)>> {
+    let mut selected = Vec::new();
+    for database in reader.databases()? {
+        if database.State != SchemaState::Public || !conf.TableFilter.MatchSchema(&database.Name.O)
+        {
+            continue;
+        }
+        let mut tables = Vec::new();
+        reader.iter_tables(&database, |info| {
+            if context.Done() {
+                return Err(errors_new("context canceled"));
+            }
+            if info.State != SchemaState::Public
+                || info.IsView()
+                || info.IsSequence()
+                || !conf.TableFilter.MatchTable(&database.Name.O, &info.Name.O)
+            {
+                return Ok(());
+            }
+            tables.push(info);
+            Ok(())
+        })?;
+        if !tables.is_empty() || conf.DumpEmptyDatabase {
+            tables.sort_by(|a, b| a.Name.L.cmp(&b.Name.L));
+            selected.push((database, tables));
+        }
+    }
+    selected.sort_by(|a, b| a.0.Name.L.cmp(&b.0.Name.L));
+    Ok(selected)
+}
+
 impl KvSource {
     pub fn prepare(dumper: &Dumper) -> Result<Self> {
         let conf = &dumper.conf;
         let client = Client::new(&conf.DumpService)?;
         let reader = Metadata::new(MetadataSnapshot::new(&dumper.tctx, client.clone())?);
         let mut databases = Vec::new();
-        for database in reader.databases()? {
-            if database.State != SchemaState::Public
-                || !conf.TableFilter.MatchSchema(&database.Name.O)
-            {
-                continue;
-            }
-            let mut tables = Vec::new();
-            for info in reader.tables(&database)? {
-                if dumper.tctx.Done() {
-                    return Err(errors_new("context canceled"));
-                }
-                if info.State != SchemaState::Public
-                    || info.IsView()
-                    || info.IsSequence()
-                    || !conf.TableFilter.MatchTable(&database.Name.O, &info.Name.O)
-                {
-                    continue;
-                }
+        for (database, infos) in load_kv_tables(&reader, &dumper.tctx, conf)? {
+            let mut tables = Vec::with_capacity(infos.len());
+            for info in infos {
                 let visible = visible_columns(&info, conf.includeStoredGeneratedColumns());
                 let names = visible
                     .iter()
@@ -132,15 +152,11 @@ impl KvSource {
                     filtered,
                 });
             }
-            if !tables.is_empty() || conf.DumpEmptyDatabase {
-                tables.sort_by(|a, b| a.info.Name.L.cmp(&b.info.Name.L));
-                databases.push(Database {
-                    info: database,
-                    tables,
-                });
-            }
+            databases.push(Database {
+                info: database,
+                tables,
+            });
         }
-        databases.sort_by(|a, b| a.info.Name.L.cmp(&b.info.Name.L));
         if !conf.NoSchemas
             && databases
                 .iter()

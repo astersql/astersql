@@ -767,28 +767,43 @@ impl<'a> TransactionMutator<'a> {
     }
     /// Go ListTables on the canonical DB hash, in this worker transaction.
     pub fn list_tables(&self, db: i64) -> Result<Vec<astersql_meta_model::TableInfo>, String> {
+        let mut tables = Vec::new();
+        self.iter_tables(db, |table| {
+            tables.push(table);
+            Ok(())
+        })?;
+        Ok(tables)
+    }
+
+    /// Go IterTables. Close the transaction cursor even on a visitor or decode error.
+    pub fn iter_tables(
+        &self,
+        db: i64,
+        mut visit: impl FnMut(astersql_meta_model::TableInfo) -> Result<(), String>,
+    ) -> Result<(), String> {
         let prefix = astersql_util_codec::EncodeUint(
             astersql_util_codec::EncodeBytes(vec![b'm'], format!("DB:{db}").as_bytes()),
             b'h' as u64,
         );
+        let start = astersql_kv::Key(prefix.clone());
         let mut iter = self
             .txn
-            .Iter(astersql_kv::Key(prefix.clone()), None)
+            .Iter(start.clone(), Some(start.PrefixNext()))
             .map_err(|e| e.to_string())?;
-        let mut tables = Vec::new();
-        while iter.Valid() && iter.Key().0.starts_with(&prefix) {
-            let (_, field) = astersql_util_codec::DecodeBytes(&iter.Key().0[prefix.len()..], None)
-                .map_err(|e| e.to_string())?;
-            if field.starts_with(b"Table:") {
-                tables.push(
-                    astersql_meta_model::DecodeTableInfo(&iter.Value())
-                        .map_err(|e| e.to_string())?,
-                );
+        let result = (|| {
+            while iter.Valid() && iter.Key().0.starts_with(&prefix) {
+                let (_, field) =
+                    astersql_util_codec::DecodeBytes(&iter.Key().0[prefix.len()..], None)
+                        .map_err(|e| e.to_string())?;
+                if field.starts_with(b"Table:") {
+                    visit(astersql_meta_model::DecodeTableInfo(&iter.Value())?)?;
+                }
+                iter.Next().map_err(|e| e.to_string())?;
             }
-            iter.Next().map_err(|e| e.to_string())?;
-        }
+            Ok(())
+        })();
         iter.Close();
-        Ok(tables)
+        result
     }
     pub fn create_table(
         &mut self,

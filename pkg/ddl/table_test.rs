@@ -523,3 +523,80 @@ pub fn test_refresh_meta_basic() {
     // 场景 5：kv 创建 database test2，infoschema 没有；RefreshMeta 后 infoschema 中 DBInfo 与 kvDBInfo 相等。
     // Go 源码多次 store.Begin()/txn.Commit(context.Background())，这里只保留事务边界和断言顺序。
 }
+
+#[test]
+fn test_check_constraint_names_not_exists_commit_347e8c6() {
+    use crate::table::check_constraint_names_not_exists;
+    use astersql_kv::Storage;
+    use astersql_meta::{TransactionMutator, transaction_meta_hash_key};
+    use astersql_meta_model::{
+        ConstraintInfo, DBInfo, SchemaState, TableInfo,
+        ast::NewCIStr,
+        group_3::{Job, JobState},
+    };
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+
+    let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+    let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+    let mut meta = TransactionMutator::new(txn.as_mut());
+    meta.create_database(&DBInfo {
+        ID: 1,
+        Name: NewCIStr("app"),
+        ..Default::default()
+    })
+    .unwrap();
+    let constraint = |name: &str, state| ConstraintInfo {
+        Name: NewCIStr(name),
+        State: state,
+        ..Default::default()
+    };
+    meta.create_table(
+        1,
+        &TableInfo {
+            ID: 2,
+            Name: NewCIStr("t"),
+            Constraints: vec![constraint("Check_A", SchemaState::Public)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut job = Job {
+        schema_id: 1,
+        state: JobState::Running,
+        ..Default::default()
+    };
+    check_constraint_names_not_exists(
+        &meta,
+        &mut job,
+        &[
+            constraint("check_a", SchemaState::WriteOnly),
+            constraint("other", SchemaState::Public),
+        ],
+    )
+    .unwrap();
+    txn.Set(
+        transaction_meta_hash_key(b"DB:1", b"Table:9"),
+        b"{".to_vec(),
+    )
+    .unwrap();
+    let meta = TransactionMutator::new(txn.as_mut());
+    check_constraint_names_not_exists(&meta, &mut job, &[]).unwrap();
+    assert!(
+        check_constraint_names_not_exists(
+            &meta,
+            &mut job,
+            &[constraint("other", SchemaState::Public)]
+        )
+        .is_err()
+    );
+    assert_eq!(job.state, JobState::Running);
+    assert_eq!(
+        check_constraint_names_not_exists(
+            &meta,
+            &mut job,
+            &[constraint("CHECK_A", SchemaState::Public)]
+        ),
+        Err("[schema:3822]Duplicate check constraint name 'check_a'".into())
+    );
+    assert_eq!(job.state, JobState::Cancelled);
+}

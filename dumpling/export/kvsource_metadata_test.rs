@@ -82,7 +82,13 @@ fn TestMetadataSnapshotMatchesSQLMetadata() {
         (&dbs[0].Name, dbs[0].ID, &dbs[0].Charset),
         (&db.Name, db.ID, &db.Charset)
     );
-    let tables = metadata.tables(&db).unwrap();
+    let mut tables = Vec::new();
+    metadata
+        .iter_tables(&db, |table| {
+            tables.push(table);
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(
         metadata.auto_id(db.ID, &tables[0]).unwrap(),
         (Some(42), None)
@@ -142,4 +148,68 @@ fn test_dump_service_metadata_rejects_duplicate_and_out_of_range_keys() {
             assert!(error.to_string().contains(message), "{error}");
         }
     }
+}
+
+#[test]
+fn test_loadkv_tables_commit_347e8c6() {
+    use crate::kv_source::load_kv_tables;
+    use astersql_meta_model::{SchemaState, ast::NewCIStr};
+
+    let db = database();
+    let mut infos = Vec::new();
+    for (i, name) in ["z", "Alpha", "hidden", "view", "seq", "excluded"]
+        .iter()
+        .enumerate()
+    {
+        let mut info = table();
+        info.ID = i as i64 + 1;
+        info.Name = NewCIStr(name);
+        infos.push(info);
+    }
+    infos[2].State = SchemaState::WriteOnly;
+    infos[3].View = Some(Default::default());
+    infos[4].Sequence = Some(Default::default());
+    let context = tcontext::Background();
+    let (server, _) = service(metadata(&db, &infos), None, Failure::None);
+    let reader = Metadata::new(
+        MetadataSnapshot::new(&context, Client::new(&server.address).unwrap()).unwrap(),
+    );
+    let mut conf = crate::DefaultConfig();
+    conf.TableFilter =
+        crate::ParseTableFilter(&[], &["app.*".into(), "!app.excluded".into()]).unwrap();
+    let selected = load_kv_tables(&reader, &context, &conf).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(
+        selected[0]
+            .1
+            .iter()
+            .map(|t| t.Name.O.as_str())
+            .collect::<Vec<_>>(),
+        ["Alpha", "z"]
+    );
+    conf.TableFilter = crate::ParseTableFilter(&[], &["app.missing".into()]).unwrap();
+    conf.DumpEmptyDatabase = false;
+    assert!(load_kv_tables(&reader, &context, &conf).unwrap().is_empty());
+    conf.DumpEmptyDatabase = true;
+    let empty = load_kv_tables(&reader, &context, &conf).unwrap();
+    assert_eq!(empty.len(), 1);
+    assert!(empty[0].1.is_empty());
+
+    // Cancellation on the first (filtered) table must win over a later decode error.
+    let mut pairs = metadata(&db, &infos[..2]);
+    pairs.last_mut().unwrap().1 = b"{".to_vec();
+    let (broken, _) = service(pairs, None, Failure::None);
+    let reader = Metadata::new(
+        MetadataSnapshot::new(&context, Client::new(&broken.address).unwrap()).unwrap(),
+    );
+    let (cancelled, cancel) = context.WithCancel();
+    cancel.call();
+    assert_eq!(
+        load_kv_tables(&reader, &cancelled, &conf)
+            .err()
+            .unwrap()
+            .msg,
+        "context canceled"
+    );
+    assert!(load_kv_tables(&reader, &context, &conf).is_err());
 }

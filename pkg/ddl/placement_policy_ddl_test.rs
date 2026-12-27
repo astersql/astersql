@@ -152,3 +152,81 @@ fn placement_policy_in_use_matches_info_schema_and_meta() {
         info_schema.depended_object_ids(policies[2].id).unwrap()
     );
 }
+
+#[test]
+fn test_check_placement_policy_not_in_use_from_meta_commit_347e8c6() {
+    use astersql_kv::Storage;
+    use astersql_meta::{TransactionMutator, transaction_meta_hash_key};
+    use astersql_meta_model::{
+        DBInfo, PartitionDefinition, PartitionInfo, PolicyRefInfo, TableInfo, ast::NewCIStr,
+    };
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+
+    let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+    let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+    let reference = |id| {
+        Some(PolicyRefInfo {
+            ID: id,
+            Name: NewCIStr("old_name"),
+        })
+    };
+    let mut meta = TransactionMutator::new(txn.as_mut());
+    meta.create_database(&DBInfo {
+        ID: 1,
+        Name: NewCIStr("app"),
+        PlacementPolicyRef: reference(1),
+        ..Default::default()
+    })
+    .unwrap();
+    meta.create_table(
+        1,
+        &TableInfo {
+            ID: 2,
+            Name: NewCIStr("t"),
+            PlacementPolicyRef: reference(2),
+            Partition: Some(PartitionInfo {
+                Definitions: vec![PartitionDefinition {
+                    ID: 3,
+                    Name: NewCIStr("p"),
+                    PlacementPolicyRef: reference(3),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut catalog = PlacementPolicyCatalog::default();
+    for id in 1..=4 {
+        test_create_placement_policy(
+            &mut catalog,
+            test_placement_policy_info(id, &format!("p{id}"), &PlacementSettings::default()),
+        );
+    }
+    assert_eq!(
+        catalog.drop_step_from_meta(&meta, 4),
+        Ok(PolicyState::WriteOnly)
+    );
+    txn.Set(
+        transaction_meta_hash_key(b"DB:1", b"Table:9"),
+        b"{".to_vec(),
+    )
+    .unwrap();
+    let meta = TransactionMutator::new(txn.as_mut());
+    let version = catalog.schema_version;
+    for id in 1..=3 {
+        assert_eq!(
+            catalog.drop_step_from_meta(&meta, id),
+            Err(format!(
+                "[ddl:8241]Placement policy 'p{id}' is still in use"
+            ))
+        );
+        assert_eq!(
+            catalog.by_name(&format!("p{id}")).unwrap().state,
+            PolicyState::Public
+        );
+    }
+    assert!(catalog.drop_step_from_meta(&meta, 4).is_err());
+    assert_eq!(catalog.schema_version, version);
+}

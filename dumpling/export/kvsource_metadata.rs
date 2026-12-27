@@ -249,14 +249,20 @@ impl Metadata {
             .collect()
     }
 
-    pub fn tables(&self, database: &DBInfo) -> Result<Vec<TableInfo>> {
+    pub fn iter_tables(
+        &self,
+        database: &DBInfo,
+        mut visit: impl FnMut(TableInfo) -> Result<()>,
+    ) -> Result<()> {
         self.0
-            .HGetAll(format!("DB:{}", database.ID).as_bytes())
-            .map_err(|err| errors_new(err.to_string()))?
-            .into_iter()
-            .filter(|pair| is_table_key(&pair.Field))
-            .map(|pair| DecodeTableInfo(&pair.Value).map_err(|err| errors_new(err.to_string())))
-            .collect()
+            .IterateHash(format!("DB:{}", database.ID).as_bytes(), |field, value| {
+                if is_table_key(field) {
+                    let table = DecodeTableInfo(value).map_err(astersql_errors::New)?;
+                    visit(table).map_err(shared_error)?;
+                }
+                Ok(())
+            })
+            .map_err(|err| errors_new(err.to_string()))
     }
 
     pub fn policies(&self) -> Result<Vec<PolicyInfo>> {
