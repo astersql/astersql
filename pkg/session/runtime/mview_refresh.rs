@@ -180,13 +180,19 @@ pub(super) fn snapshot_sources(
     id: i64,
     ts: u64,
 ) -> SessionResult<Vec<MViewRefreshSource>> {
-    let schema = session.domain.snapshot_info_schema(ts).map_err(|e| {
+    sources(refresh_snapshot_schema(session, ts)?, id)
+}
+
+fn refresh_snapshot_schema(
+    session: &ConcreteSession,
+    ts: u64,
+) -> SessionResult<astersql_infoschema::SchemaRef> {
+    session.domain.snapshot_info_schema(ts).map_err(|e| {
         session_error(
             "refresh materialized view: cannot load computation snapshot schema",
             e,
         )
-    })?;
-    sources(schema, id)
+    })
 }
 
 fn registered_logs(
@@ -209,21 +215,47 @@ fn registered_logs(
     Ok(logs)
 }
 
+pub(super) fn advisory_lock_conflict(detail: String) -> SessionError {
+    let error = astersql_util_dbterror_exeerrors::exeerrors::ErrMVAdvisoryLockConflict
+        .FastGenByArgs(&[detail.into()]);
+    SessionError::with_source(error.to_string(), error)
+}
+
+fn check_current_baseline(
+    schema: astersql_infoschema::SchemaRef,
+    id: i64,
+    registered: &[i64],
+) -> SessionResult<()> {
+    let bindings = sources(schema.clone(), id)?;
+    check_baseline(&schema, id, &bindings, registered)
+}
+
 pub(super) fn check_baseline(
+    schema: &astersql_infoschema::SchemaRef,
+    id: i64,
     bindings: &[MViewRefreshSource],
     registered: &[i64],
 ) -> SessionResult<()> {
-    if bindings.iter().any(|s| s.MLogID == 0) {
-        return Err(SessionError::new(
-            "refresh materialized view fast: source has no materialized view log; run COMPLETE refresh to rebuild the input log baseline",
-        ));
+    use astersql_util_dbterror_exeerrors::exeerrors::ErrMVRefreshLogBaselineChanged;
+    let missing = bindings.iter().any(|s| s.MLogID == 0);
+    if !missing && source::log_ids(bindings) == registered {
+        return Ok(());
     }
-    if source::log_ids(bindings) != registered {
-        return Err(SessionError::new(
-            "refresh materialized view fast: input log baseline has changed; run COMPLETE refresh to rebuild it",
-        ));
-    }
-    Ok(())
+    // Resolve diagnostic names only on failure, against the same source snapshot.
+    let (db, view) = schema
+        .TableItemByID(id)
+        .map(|item| (item.DBName.original, item.TableName.original))
+        .unwrap_or_default();
+    let args = [db.into(), view.into()];
+    let error = if missing {
+        ErrMVRefreshLogBaselineChanged.FastGen(
+            "refresh materialized view %s.%s fast: source has no materialized view log; cannot perform FAST refresh",
+            &args,
+        )
+    } else {
+        ErrMVRefreshLogBaselineChanged.FastGenByArgs(&args)
+    };
+    Err(SessionError::with_source(error.to_string(), error))
 }
 
 pub(super) fn ident(name: &str) -> String {
@@ -699,8 +731,8 @@ impl RefreshMaterializedViewExec {
                     .and_then(|row| row.first())
                     .is_none_or(|value| value != "1")
                 {
-                    return Err(SessionError::new(format!(
-                        "[executor:8182]another refresh or materialized view log creation is running for materialized view {database}.{}, please retry later",
+                    return Err(advisory_lock_conflict(format!(
+                        "another refresh or materialized view log creation is running for materialized view {database}.{}, please retry later",
                         table.Name.O
                     )));
                 }
@@ -766,8 +798,9 @@ impl RefreshMaterializedViewExec {
                     registered_logs(&maintenance, table.ID, None)?
                 };
                 if mode == Mode::Fast {
-                    check_baseline(
-                        &sources(maintenance.domain.info_schema(), table.ID)?,
+                    check_current_baseline(
+                        maintenance.domain.info_schema(),
+                        table.ID,
                         &registered,
                     )?;
                 }
@@ -855,8 +888,9 @@ impl RefreshMaterializedViewExec {
                     fault("mockRefreshMaterializedViewErrorAfterDataChanges")?;
                     if mode == Mode::Fast {
                         // A parent can switch physical logs while the child reads an older snapshot.
-                        check_baseline(
-                            &sources(maintenance.domain.info_schema(), table.ID)?,
+                        check_current_baseline(
+                            maintenance.domain.info_schema(),
+                            table.ID,
                             &registered,
                         )?;
                     }
@@ -1319,10 +1353,11 @@ impl RefreshMaterializedViewExec {
             statement: Arc::from(astersql_sessionctx_stmtctx::NewStmtCtx()),
         });
         let statement_context = resources.statement.clone();
-        let bindings = snapshot_sources(maintenance, table.ID, read_ts)?;
+        let schema = refresh_snapshot_schema(maintenance, read_ts)?;
+        let bindings = sources(schema.clone(), table.ID)?;
         let mut executor = if let Some(mut plan) = delta {
             plan.registered_mlog_ids = implementation.RegisteredMLogIDs;
-            check_baseline(&bindings, &plan.registered_mlog_ids)?;
+            check_baseline(&schema, table.ID, &bindings, &plan.registered_mlog_ids)?;
             astersql_executor::mview_delta_merge_builder::validate_binding(&plan, &bindings)
                 .map_err(SessionError::new)?;
             let reader = ReaderSnapshot {

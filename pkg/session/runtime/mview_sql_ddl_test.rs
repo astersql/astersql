@@ -957,7 +957,7 @@ fn output_mlog_lock_until_sync() {
             conflict
                 .unwrap()
                 .to_string()
-                .contains("another refresh or materialized view log creation is running")
+                .contains("[executor:8182]materialized view advisory lock conflict: another refresh or materialized view log creation is running")
         );
         if rollback {
             let e = result.unwrap_err();

@@ -198,13 +198,14 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     }
     validate_shadow_table(job, &promoted, args.OldMViewID)?;
 
-    if args.OldMLogID != 0 {
-        if let Err(error) = context.lock_mlog_for_cutover(args.OldMLogID) {
-            if error.contains("timed out waiting for materialized view log purge") {
-                job.state = JobState::Cancelled;
-            }
-            return Err(error);
-        }
+    if args.OldMLogID != 0 && !context.lock_mlog_for_cutover(args.OldMLogID)? {
+        let detail = format!(
+            "refresh materialized view complete OUT OF PLACE cutover for {}.{}: timed out waiting for materialized view log purge; retry refresh",
+            job.schema_name, job.table_name
+        );
+        let error = astersql_util_dbterror_exeerrors::exeerrors::ErrMVAdvisoryLockConflict
+            .FastGenByArgs(&[detail.into()]);
+        return Err(cancel(job, error));
     }
     let mut updates = Vec::new();
     let mut old_log = None;

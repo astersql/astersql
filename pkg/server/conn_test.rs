@@ -1490,6 +1490,17 @@ fn assert_session_error_packet(
 }
 
 #[test]
+fn materialized_view_maintenance_error_packets() {
+    for (code, message) in [
+        (8182, "materialized view advisory lock conflict: another purge or materialized view cutover is running for materialized view log on test.t_mv_source_info, please retry later"),
+        (8183, "refresh materialized view test.mv_source_info fast: input log baseline has changed; run COMPLETE refresh to rebuild it"),
+        (8183, "refresh materialized view test.mv_source_info fast: source has no materialized view log; cannot perform FAST refresh"),
+    ] {
+        assert_session_error_packet(&format!("[executor:{code}]{message}"), code, b"HY000", message);
+    }
+}
+
+#[test]
 fn ttl_import_precheck_error_is_encoded_as_8173() {
     let message = "[executor:8173]PreCheck failed: target table has TTL enabled, please disable TTL before IMPORT INTO";
     assert_session_error_packet(message, 8173, b"HY000", message);

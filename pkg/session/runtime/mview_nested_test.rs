@@ -370,7 +370,7 @@ fn nested_source_recovery_atomicity() {
     reject(
         &s,
         "refresh materialized view mv_child fast",
-        "run COMPLETE refresh",
+        "[executor:8183]refresh materialized view test.mv_child fast:",
     );
     assert_eq!((child(), watermark("mv_child")), old);
     query(
@@ -816,7 +816,7 @@ fn TestMaterializedViewRefreshCompleteOutOfPlaceRebindsDependentMaterializedView
         reject(
             &s,
             &format!("refresh materialized view {name} fast"),
-            "run COMPLETE refresh",
+            &format!("[executor:8183]refresh materialized view test.{name} fast:"),
         );
     }
     query(
@@ -838,7 +838,7 @@ fn TestMaterializedViewRefreshCompleteOutOfPlaceRebindsDependentMaterializedView
     reject(
         &s,
         "refresh materialized view leaf fast",
-        "run COMPLETE refresh",
+        "[executor:8183]refresh materialized view test.leaf fast:",
     );
     query(&s, "refresh materialized view leaf complete delta apply");
     query(&s, "insert into t values(4,40)");
@@ -1058,7 +1058,7 @@ fn TestMaterializedViewRefreshCompleteOutOfPlacePurgeConcurrency() {
         let purge = run_concurrently(&f, PURGE);
         let first = early.as_ref().unwrap_or(&pause);
         assert!(first.wait_until_reached_timeout(Duration::from_secs(30)));
-        reject(&s, PURGE, "mlog purge lock conflict");
+        reject(&s, PURGE, "[executor:8182]materialized view advisory lock conflict: another purge or materialized view cutover is running");
         let budget = timeout.then(|| {
             enable(
                 "github.com/pingcap/tidb/pkg/ddl/mockMViewOutOfPlacePurgeAdvisoryLockTimeout",
@@ -1105,7 +1105,7 @@ fn TestMaterializedViewRefreshCompleteOutOfPlacePurgeConcurrency() {
                     .join()
                     .unwrap()
                     .unwrap_err()
-                    .contains("timed out waiting for materialized view log purge")
+                    .contains("[executor:8182]materialized view advisory lock conflict: refresh materialized view complete OUT OF PLACE cutover for test.mv_parent: timed out waiting for materialized view log purge; retry refresh")
             );
             assert_eq!(log(), old);
             assert_eq!(

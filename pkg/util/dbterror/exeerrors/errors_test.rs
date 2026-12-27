@@ -45,3 +45,21 @@ fn TestTruncateWrongInsertValueRedaction() {
         );
     }
 }
+
+#[test]
+fn test_errors_commit_0a914c5() {
+    use crate::exeerrors::{ErrMVAdvisoryLockConflict, ErrMVRefreshLogBaselineChanged};
+    let lock = ErrMVAdvisoryLockConflict.FastGenByArgs(&["busy".into()]);
+    assert!(ErrMVAdvisoryLockConflict.Equal(Some(&lock)));
+    assert_eq!(
+        lock.to_string(),
+        "[executor:8182]materialized view advisory lock conflict: busy"
+    );
+    let changed = ErrMVRefreshLogBaselineChanged.FastGenByArgs(&["test".into(), "mv".into()]);
+    assert!(ErrMVRefreshLogBaselineChanged.Equal(Some(&changed)));
+    assert!(!ErrMVAdvisoryLockConflict.Equal(Some(&changed)));
+    assert_eq!(
+        changed.to_string(),
+        "[executor:8183]refresh materialized view test.mv fast: input log baseline has changed; run COMPLETE refresh to rebuild it"
+    );
+}

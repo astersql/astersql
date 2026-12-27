@@ -132,13 +132,13 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     })?;
     let mut base = base.ok_or("base table metadata unavailable")?;
     if base.MaterializedView.is_some() && !context.lock_mview_refresh(job.schema_id, base.ID)? {
-        return Err(cancel(
-            job,
-            format!(
-                "cannot create materialized view log on {}.{}: materialized view refresh is running, please retry later",
-                job.schema_name, base.Name.O
-            ),
-        ));
+        let detail = format!(
+            "cannot create materialized view log on {}.{}: materialized view refresh is running, please retry later",
+            job.schema_name, base.Name.O
+        );
+        let error = astersql_util_dbterror_exeerrors::exeerrors::ErrMVAdvisoryLockConflict
+            .FastGenByArgs(&[detail.into()]);
+        return Err(cancel(job, error));
     }
     crate::persistent_create_table::create_table(context, job, &mut log, false)?;
     base.MaterializedViewBase

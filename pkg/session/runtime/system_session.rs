@@ -1644,13 +1644,13 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         Ok(())
     }
 
-    fn lock_mlog_for_cutover(&mut self, id: i64) -> Result<(), String> {
+    fn lock_mlog_for_cutover(&mut self, id: i64) -> Result<bool, String> {
         use std::time::{Duration, Instant};
         let name = astersql_util_mviewutil::purge_advisory_lock_name(id);
         let mut guard = self.5.lock().unwrap();
         if let Some(held) = guard.as_ref() {
             return if held.key.1 == name {
-                Ok(())
+                Ok(true)
             } else {
                 Err("worker already holds a different advisory lock".into())
             };
@@ -1662,7 +1662,6 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(60));
         let deadline = Instant::now() + budget;
-        let timeout = "refresh materialized view complete OUT OF PLACE cutover: timed out waiting for materialized view log purge; retry refresh";
         // Publish cancellation on a separate autocommit session while DDL waits.
         let request = SystemSessionLease {
             refresh_lock: Default::default(),
@@ -1672,12 +1671,12 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         };
         loop {
             if Instant::now() >= deadline {
-                return Err(timeout.into());
+                return Ok(false);
             }
             let result = request.query(format!("UPDATE mysql.tidb_mlog_purge_hist SET CANCEL_REQUEST_TIME='{}', CANCEL_REQUESTED_BY='materialized view cutover' WHERE MLOG_ID={id} AND PURGE_STATUS='running' AND CANCEL_REQUEST_TIME IS NULL", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.6f")));
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(timeout.into());
+                return Ok(false);
             }
             result?;
             *guard = RefreshLock::acquire_named(
@@ -1687,10 +1686,10 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
                 remaining.min(Duration::from_secs(5)),
             );
             if Instant::now() >= deadline {
-                return Err(timeout.into());
+                return Ok(false);
             }
             if guard.is_some() {
-                return Ok(());
+                return Ok(true);
             }
             astersql_testkit_testfailpoint::inject_value(
                 "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlacePurgeAdvisoryLockRetry",

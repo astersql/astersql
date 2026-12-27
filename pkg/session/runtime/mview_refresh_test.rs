@@ -3872,6 +3872,67 @@ fn port_63ec01b244_execution_variable_apply_failure_matrix() {
 }
 
 #[test]
+fn TestMaterializedViewRefreshCompleteConcurrentNowait() {
+    let (f, session) = fixture();
+    let locker = ConcreteSession::new(f.domain.clone());
+    locker
+        .connection_id
+        .store(101, std::sync::atomic::Ordering::Release);
+    let mv = f.domain.table_by_name("test", "mv_runtime").unwrap();
+    let lock = format!("mv_refresh_{}_{}", mv.DBID, mv.ID);
+    assert_eq!(
+        query(&locker, &format!("select get_lock('{lock}',1)")),
+        vec![vec!["1"]]
+    );
+    for method in [
+        "fast",
+        "complete delta apply",
+        "complete in place",
+        "complete out of place",
+    ] {
+        let err = run(&session, method, &mut Observer::default())
+            .1
+            .unwrap_err();
+        assert!(err.to_string().contains("[executor:8182]materialized view advisory lock conflict: another refresh or materialized view log creation is running for materialized view test.mv_runtime"), "{method}: {err}");
+        assert!(
+            astersql_util_dbterror_exeerrors::exeerrors::ErrMVAdvisoryLockConflict
+                .Equal(Some(&err.into_shared()))
+        );
+    }
+    assert_eq!(
+        query(&locker, &format!("select release_lock('{lock}')")),
+        vec![vec!["1"]]
+    );
+}
+
+#[test]
+fn TestPurgeMaterializedViewLogNowaitConflict() {
+    let (f, session) = fixture();
+    let locker = ConcreteSession::new(f.domain.clone());
+    locker
+        .connection_id
+        .store(101, std::sync::atomic::Ordering::Release);
+    let log = f.domain.table_by_name("test", "$mlog$src_runtime").unwrap();
+    let lock = format!("mlog_purge_{}", log.ID);
+    assert_eq!(
+        query(&locker, &format!("select get_lock('{lock}',1)")),
+        vec![vec!["1"]]
+    );
+    let err = session
+        .execute("purge materialized view log on src_runtime")
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.to_string(),
+        "[executor:8182]materialized view advisory lock conflict: another purge or materialized view cutover is running for materialized view log on test.src_runtime, please retry later"
+    );
+    assert_eq!(
+        query(&locker, &format!("select release_lock('{lock}')")),
+        vec![vec!["1"]]
+    );
+}
+
+#[test]
 fn port_63ec01b244_complete_refresh_nowait_and_outer_timestamp_semantics() {
     let (f, session) = fixture();
     let locker = ConcreteSession::new(f.domain.clone());
@@ -4783,7 +4844,7 @@ fn refresh_source_baseline_recovery_and_atomicity() {
                 .1
                 .unwrap_err();
             assert!(
-                err.to_string().contains("input log baseline has changed"),
+                err.to_string().contains("[executor:8183]refresh materialized view test.mv_runtime fast: input log baseline has changed"),
                 "{err}"
             );
             assert_eq!(data(), before);
@@ -4892,20 +4953,28 @@ fn refresh_source_snapshot_identity_and_missing_log() {
     for replacement in [log + 10000, 0] {
         base.MaterializedViewBase.as_mut().unwrap().MLogID = replacement;
         save_meta(&f, base.clone());
-        let snapshot = snapshot_sources(&session, id, current()).unwrap();
+        let ts = current();
+        let snapshot = snapshot_sources(&session, id, ts).unwrap();
         assert_eq!(snapshot[0].MLogID, replacement);
-        let err = check_baseline(&snapshot, &[log]).unwrap_err();
+        let schema = f.domain.snapshot_info_schema(ts).unwrap();
+        let err = check_baseline(&schema, id, &snapshot, &[log]).unwrap_err();
+        let reason = if replacement == 0 {
+            "source has no materialized view log; cannot perform FAST refresh"
+        } else {
+            "input log baseline has changed; run COMPLETE refresh to rebuild it"
+        };
+        assert_eq!(
+            err.to_string(),
+            format!("[executor:8183]refresh materialized view test.mv_runtime fast: {reason}")
+        );
         assert!(
-            err.to_string().contains(if replacement == 0 {
-                "source has no materialized view log"
-            } else {
-                "baseline has changed"
-            }),
-            "{err}"
+            astersql_util_dbterror_exeerrors::exeerrors::ErrMVRefreshLogBaselineChanged
+                .Equal(Some(&err.into_shared()))
         );
         let prior = snapshot_sources(&session, id, original).unwrap();
         assert_eq!(prior[0].TableID, base.ID);
-        check_baseline(&prior, &[log]).unwrap();
+        let prior_schema = f.domain.snapshot_info_schema(original).unwrap();
+        check_baseline(&prior_schema, id, &prior, &[log]).unwrap();
     }
 }
 
@@ -4950,7 +5019,7 @@ fn refresh_source_sql_lifecycle() {
             .err()
             .unwrap()
             .to_string()
-            .contains("baseline has changed")
+            .contains("[executor:8183]refresh materialized view test.mv_source_info fast: input log baseline has changed")
     );
     assert_eq!(data(), vec![vec!["1", "15", "2"], vec!["2", "20", "1"]]);
     query(
@@ -4969,7 +5038,7 @@ fn refresh_source_sql_lifecycle() {
             .err()
             .unwrap()
             .to_string()
-            .contains("baseline has changed")
+            .contains("[executor:8183]refresh materialized view test.mv_source_info fast: input log baseline has changed")
     );
     query(
         &session,
@@ -5259,7 +5328,7 @@ fn output_mlog_conflicts_with_active_refresh() {
             let (_, result) = run(&s, mode, &mut observer);
             drop(fault);
             let error = observer.1.unwrap();
-            assert!(error.contains("refresh is running"), "{mode}: {error}");
+            assert!(error.contains("[executor:8182]materialized view advisory lock conflict: cannot create materialized view log on test.mv_runtime: materialized view refresh is running"), "{mode}: {error}");
             if rollback {
                 assert!(
                     result

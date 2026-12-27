@@ -102,6 +102,10 @@ pub static ErrResourceGroupQueryRunawayInterrupted: LazyLock<dbterror::Error> =
     });
 pub static ErrQueryExecStopped: LazyLock<dbterror::Error> =
     LazyLock::new(|| dbterror::ClassExecutor.NewStd(mysql::ErrQueryExecStopped));
+pub static ErrMVAdvisoryLockConflict: LazyLock<dbterror::Error> =
+    LazyLock::new(|| dbterror::ClassExecutor.NewStd(mysql::ErrMVAdvisoryLockConflict));
+pub static ErrMVRefreshLogBaselineChanged: LazyLock<dbterror::Error> =
+    LazyLock::new(|| dbterror::ClassExecutor.NewStd(mysql::ErrMVRefreshLogBaselineChanged));
 pub static ErrResourceGroupQueryRunawayQuarantine: LazyLock<dbterror::Error> =
     LazyLock::new(|| dbterror::ClassExecutor.NewStd(mysql::ErrResourceGroupQueryRunawayQuarantine));
 pub static ErrDynamicPrivilegeNotRegistered: LazyLock<dbterror::Error> =

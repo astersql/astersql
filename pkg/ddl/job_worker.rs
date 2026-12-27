@@ -342,7 +342,8 @@ pub trait JobExecutionContext {
     }
 
     /// Drain running purges and exclude new ones until the scheduler releases the lock.
-    fn lock_mlog_for_cutover(&mut self, _: i64) -> Result<(), String> {
+    /// Ok(false) means the wait timed out. Other failures remain retryable.
+    fn lock_mlog_for_cutover(&mut self, _: i64) -> Result<bool, String> {
         Err("materialized view log purge lock unavailable".into())
     }
 

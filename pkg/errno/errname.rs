@@ -1197,6 +1197,8 @@ pub static MySQLErrName: LazyLock<HashMap<u16, mysql::ErrMessage>> = LazyLock::n
         ErrResourceGroupQueryRunawayQuarantine =>    mysql::Message("Quarantined and interrupted because of being in runaway watch list", &[]),
         ErrResourceGroupInvalidBackgroundTaskName => mysql::Message("Unknown background task name '%-.192s'", &[]),
         ErrQueryExecStopped =>                       mysql::Message("Query execution was stopped by the global memory arbitrator [reason=%s] [conn=%d]", &[]),
+        ErrMVAdvisoryLockConflict =>                 mysql::Message("materialized view advisory lock conflict: %s", &[]),
+        ErrMVRefreshLogBaselineChanged =>            mysql::Message("refresh materialized view %s.%s fast: input log baseline has changed; run COMPLETE refresh to rebuild it", &[]),
 
         ErrEngineAttributeInvalidFormat =>             mysql::Message("Invalid engine attribute format: %s", &[]),
         ErrStorageClassInvalidSpec =>                  mysql::Message("Invalid storage class: %s", &[]),

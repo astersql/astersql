@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+"astersql-util-dbterror-exeerrors" = { package = "astersql-util-dbterror-exeerrors", path = "../util/dbterror/exeerrors" }
 semver = "1"
 astersql-ddl-label = { path = "label" }
 astersql-testkit-testfailpoint = { path = "../testkit/testfailpoint" }
@@ -168,7 +169,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-util-collate" = { package = "astersql-util-collate", path = "../util/collate" }
 "astersql-util-context" = { package = "astersql-util-context", path = "../util/context" }
 "astersql-util-dbterror" = { package = "astersql-util-dbterror", path = "../util/dbterror" }
-"astersql-util-dbterror-exeerrors" = { package = "astersql-util-dbterror-exeerrors", path = "../util/dbterror/exeerrors" }
 "astersql-util-dbutil" = { package = "astersql-util-dbutil", path = "../util/dbutil" }
 "astersql-util-domainutil" = { package = "astersql-util-domainutil", path = "../util/domainutil" }
 "astersql-util-engine" = { package = "astersql-util-engine", path = "../util/engine" }
