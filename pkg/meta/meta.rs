@@ -53,6 +53,7 @@ const SEQUENCE_CYCLE_PREFIX: &str = "SequenceCycle";
 const TABLE_ID_PREFIX: &str = "TID";
 const INC_ID_PREFIX: &str = "IID";
 const RANDOM_ID_PREFIX: &str = "TARID";
+pub const LEGACY_ECDSA_DISABLED_KEY: &[u8] = b"LegacyECDSASessionTokenDisabled";
 const BOOTSTRAP_KEY: &[u8] = b"BootstrapKey";
 const STARTER_BOOTSTRAP_KEY: &[u8] = b"StarterBootstrapKey";
 const SCHEMA_DIFF_PREFIX: &str = "Diff";
@@ -890,6 +891,14 @@ impl Mutator {
             .hget(DXF_SCHEDULE_TUNE_KEY, keyspace.as_bytes())?
             .map(|v| json::unmarshal(&v))
             .transpose()
+    }
+
+    pub fn get_legacy_ecdsa_session_token_disabled(&self) -> Result<bool, errors::Error> {
+        Ok(self.txn.get_i64(LEGACY_ECDSA_DISABLED_KEY)? == 1)
+    }
+
+    pub fn set_legacy_ecdsa_session_token_disabled(&mut self) -> Result<(), errors::Error> {
+        self.txn.set(LEGACY_ECDSA_DISABLED_KEY, b"1")
     }
 
     pub fn get_bootstrap_version(&self) -> Result<i64, errors::Error> {

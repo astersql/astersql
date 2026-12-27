@@ -84,7 +84,7 @@ fn session_state_and_token_behaviors_match_go() {
 
     // 无证书时 CreateSessionToken 应失败。
     ResetSigningCertForTest();
-    let err = CreateSessionToken("test_user").unwrap_err();
+    let err = CreateSessionToken("test_user", "%").unwrap_err();
     assert_eq!(err.code(), 8146);
     assert!(err.to_string().contains("no certificate or key file"));
 
@@ -95,15 +95,15 @@ fn session_state_and_token_behaviors_match_go() {
     SetKeyPath(first_key.to_string_lossy().into_owned());
     SetCertPath(first_cert.to_string_lossy().into_owned());
 
-    let token = CreateSessionToken("Test_User").unwrap();
+    let token = CreateSessionToken("test_user", "%").unwrap();
     assert_eq!(token.ExpireTime - token.SignTime, Duration::minutes(1));
     let token_bytes = serde_json::to_vec(&token).unwrap();
     assert!(
         serde_json::from_slice::<serde_json::Value>(&token_bytes).unwrap()["signature"].is_string()
     );
-    ValidateSessionToken(&token_bytes, "test_user").unwrap();
+    ValidateSessionToken(&token_bytes, "test_user", "%").unwrap();
     assert!(
-        ValidateSessionToken(&token_bytes, "another_user")
+        ValidateSessionToken(&token_bytes, "another_user", "%")
             .unwrap_err()
             .to_string()
             .contains("username does not match")
@@ -114,7 +114,7 @@ fn session_state_and_token_behaviors_match_go() {
     forged.Username = "another_user".to_owned();
     let forged_bytes = serde_json::to_vec(&forged).unwrap();
     assert!(
-        ValidateSessionToken(&forged_bytes, "another_user")
+        ValidateSessionToken(&forged_bytes, "another_user", "%")
             .unwrap_err()
             .to_string()
             .contains("verification")
@@ -123,7 +123,7 @@ fn session_state_and_token_behaviors_match_go() {
     // 时间偏移超过有效期应报 token expired。
     SetMockNowOffset(Duration::minutes(2));
     assert!(
-        ValidateSessionToken(&token_bytes, "test_user")
+        ValidateSessionToken(&token_bytes, "test_user", "%")
             .unwrap_err()
             .to_string()
             .contains("token expired")
@@ -135,18 +135,18 @@ fn session_state_and_token_behaviors_match_go() {
     let second_key = second_dir.path().join("key.pem");
     create_rsa_cert(&second_cert, &second_key, &PKCS_RSA_SHA256);
     SetKeyPath(second_key.to_string_lossy().into_owned());
-    CreateSessionToken("test_user").unwrap(); // mismatched pair keeps the old certificate usable
+    CreateSessionToken("test_user", "%").unwrap(); // mismatched pair keeps the old certificate usable
     SetCertPath(second_cert.to_string_lossy().into_owned());
-    ValidateSessionToken(&token_bytes, "test_user").unwrap(); // old cert remains in the grace window
+    ValidateSessionToken(&token_bytes, "test_user", "%").unwrap(); // old cert remains in the grace window
 
     // 多线程并发校验同一令牌。
-    let shared = Arc::new(serde_json::to_vec(&CreateSessionToken("worker").unwrap()).unwrap());
+    let shared = Arc::new(serde_json::to_vec(&CreateSessionToken("worker", "%").unwrap()).unwrap());
     let workers: Vec<_> = (0..4)
         .map(|_| {
             let shared = Arc::clone(&shared);
             thread::spawn(move || {
                 for _ in 0..20 {
-                    ValidateSessionToken(&shared, "WORKER").unwrap();
+                    ValidateSessionToken(&shared, "worker", "%").unwrap();
                 }
             })
         })
@@ -159,7 +159,7 @@ fn session_state_and_token_behaviors_match_go() {
     SetMockNowOffset(LoadCertInterval + oldCertValidTime + Duration::minutes(1));
     ReloadSigningCert();
     assert!(
-        ValidateSessionToken(&token_bytes, "test_user")
+        ValidateSessionToken(&token_bytes, "test_user", "%")
             .unwrap_err()
             .to_string()
             .contains("verification")
@@ -178,15 +178,15 @@ fn session_state_and_token_behaviors_match_go() {
         create(&cert, &key);
         SetKeyPath(key.to_string_lossy().into_owned());
         SetCertPath(cert.to_string_lossy().into_owned());
-        let bytes = serde_json::to_vec(&CreateSessionToken(name).unwrap()).unwrap();
-        ValidateSessionToken(&bytes, &name.to_ascii_uppercase()).unwrap();
+        let bytes = serde_json::to_vec(&CreateSessionToken(name, "%").unwrap()).unwrap();
+        ValidateSessionToken(&bytes, name, "%").unwrap();
     }
 
     // Starter 模式使用更长令牌与证书重载间隔。
     if config::kerneltype::IsNextGen() {
         let original_mode = config::deploymode::Get();
         config::deploymode::Set(config::deploymode::Starter).unwrap();
-        let starter_token = CreateSessionToken("starter").unwrap();
+        let starter_token = CreateSessionToken("starter", "%").unwrap();
         assert_eq!(
             starter_token.ExpireTime - starter_token.SignTime,
             starterTokenLifetime
@@ -197,7 +197,7 @@ fn session_state_and_token_behaviors_match_go() {
         assert!(config::deploymode::Set(config::deploymode::Starter).is_err());
     }
 
-    assert!(ValidateSessionToken(b"not-json", "worker").is_err());
+    assert!(ValidateSessionToken(b"not-json", "worker", "%").is_err());
     ResetSigningCertForTest();
 }
 

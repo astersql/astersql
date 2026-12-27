@@ -469,6 +469,11 @@ pub trait ShowRuntimeContext: Send + Sync {
         None
     }
 
+    /// Matched privilege account, including its host pattern.
+    fn AuthenticatedAccount(&self) -> Option<UserIdentity> {
+        None
+    }
+
     /// 登录用户名，对齐 `SessionVars.User.Username`。
     fn LoginUserName(&self) -> Option<String> {
         None
@@ -1164,7 +1169,22 @@ impl ShowExec {
 
     /// SHOW SESSION STATES。
     pub fn fetchShowSessionStates(&mut self) -> ShowResult {
-        self.fetchOperation(ShowOperation::SessionStates)
+        let rows = self
+            .runtime
+            .FetchRows(ShowOperation::SessionStates, &self.request())?;
+        let account = self.runtime.AuthenticatedAccount();
+        let token = session_token_json(
+            account
+                .as_ref()
+                .map(|u| (u.username.as_str(), u.hostname.as_str())),
+        )
+        .map_err(|e| errors::New(e.to_string()))?;
+        for mut row in rows {
+            row.truncate(1);
+            row.push(token.clone().map_or(ShowValue::Null, ShowValue::String));
+            self.appendRow(row);
+        }
+        Ok(())
     }
 
     /// SHOW DISTRIBUTION JOBS：可按 job id 过滤。
@@ -1869,4 +1889,23 @@ pub fn fetchShowCreateTable4MaterializedViewLog(
         write!(sql, " ALERT ROWS {rows}").unwrap();
     }
     sql
+}
+
+/// SHOW SESSION STATES still returns state when signing is not configured.
+pub fn session_token_json(account: Option<(&str, &str)>) -> serde_json::Result<Option<String>> {
+    let Some((username, hostname)) = account else {
+        return Ok(None);
+    };
+    match astersql_sessionctx_sessionstates::CreateSessionToken(username, hostname) {
+        Ok(token) => serde_json::to_string(&token).map(Some),
+        Err(error) => {
+            use astersql_util_logutil::log::{BgLogger, LogField, LogLevel};
+            BgLogger().log(
+                LogLevel::Warn,
+                "create session token failed",
+                [LogField::String("error".into(), error.to_string())],
+            );
+            Ok(None)
+        }
+    }
 }

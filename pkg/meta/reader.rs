@@ -140,6 +140,8 @@ pub trait Reader {
     fn is_legacy_next_gen(&self) -> Result<bool, errors::Error>;
     /// bool 保留 Go isNull，避免把缺失的 cache-size 错当成数值 0。
     fn get_schema_cache_size(&self) -> Result<(u64, bool), errors::Error>;
+    /// 集群是否已永久禁用旧版 ECDSA 会话令牌。
+    fn get_legacy_ecdsa_session_token_disabled(&self) -> Result<bool, errors::Error>;
     /// 集群 bootstrap（初始化）版本号。
     fn get_bootstrap_version(&self) -> Result<i64, errors::Error>;
     /// 已完成的 starter bootstrap 版本号。
@@ -306,6 +308,9 @@ impl Reader for Mutator {
     }
     fn get_schema_cache_size(&self) -> Result<(u64, bool), errors::Error> {
         Mutator::get_schema_cache_size(self)
+    }
+    fn get_legacy_ecdsa_session_token_disabled(&self) -> Result<bool, errors::Error> {
+        Mutator::get_legacy_ecdsa_session_token_disabled(self)
     }
     fn get_bootstrap_version(&self) -> Result<i64, errors::Error> {
         Mutator::get_bootstrap_version(self)
@@ -567,6 +572,36 @@ pub fn transaction_meta_string_key(key: &[u8]) -> astersql_kv::Key {
     use astersql_util_codec::{EncodeBytes, EncodeUint};
     astersql_kv::Key(EncodeUint(EncodeBytes(vec![b'm'], key), b's' as u64))
 }
+/// Read the same flag from a live KV transaction or the latest DDL snapshot.
+pub fn legacy_ecdsa_session_token_disabled(
+    ctx: &astersql_kv::Context,
+    reader: &(impl astersql_kv::Getter + ?Sized),
+) -> Result<bool, astersql_kv::errors::SharedError> {
+    use astersql_kv as kv;
+    match reader.Get(
+        ctx,
+        transaction_meta_string_key(crate::LEGACY_ECDSA_DISABLED_KEY),
+        &[],
+    ) {
+        Ok(entry) => std::str::from_utf8(&entry.Value)
+            .map_err(|e| kv::errors::New(e.to_string()))?
+            .parse::<i64>()
+            .map(|value| value == 1)
+            .map_err(|e| kv::errors::New(e.to_string())),
+        Err(e) if kv::IsErrNotFound(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn disable_legacy_ecdsa_session_token(
+    txn: &mut dyn astersql_kv::Transaction,
+) -> Result<(), astersql_kv::errors::SharedError> {
+    txn.Set(
+        transaction_meta_string_key(crate::LEGACY_ECDSA_DISABLED_KEY),
+        b"1".to_vec(),
+    )
+}
+
 /// Borrow the existing SQL transaction; never opens or commits another Store.
 /// The key layouts follow structure/type.go and meta/meta.go.
 pub struct TransactionMutator<'a> {

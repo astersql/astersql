@@ -1323,6 +1323,21 @@ fn run_session_worker(
                 let _ = response.send(session.pg_scram_credentials(&user, &peer_host, tls_state));
             }
             SessionRequest::VerifyNativeAccount { request, response } => {
+                if request.identity.plugin == crate::conn::AUTH_TIDB_SESSION_TOKEN {
+                    let result = session
+                        .verify_session_token(
+                            &request.identity.username,
+                            &request.identity.hostname,
+                            &request.auth_data,
+                            request.tls_state.is_some(),
+                        )
+                        .map_err(|_| ConnError::AccessDenied {
+                            user: request.identity.username,
+                            host: request.identity.hostname,
+                        });
+                    let _ = response.send(result);
+                    continue;
+                }
                 let result = session
                     .pg_verify_native_account(
                         &request.identity.username,

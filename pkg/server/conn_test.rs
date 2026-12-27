@@ -1819,3 +1819,69 @@ fn TestConnCopRPCExecutionTimeout() {
         domain.close();
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestAuthSessionTokenPlugin() {
+    use crate::runtime::{BootstrapAuthMode, ConcreteSessionDriver};
+    use astersql_sessionctx_sessionstates as sessionstates;
+
+    use astersql_util::misc::{CreateCertificates, PublicKeyAlgorithm, SignatureAlgorithm};
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    CreateCertificates(
+        &cert,
+        &key,
+        2048,
+        PublicKeyAlgorithm::Rsa,
+        SignatureAlgorithm::Unspecified,
+    )
+    .unwrap();
+    sessionstates::SetKeyPath(key.to_string_lossy().into_owned());
+    sessionstates::SetCertPath(cert.to_string_lossy().into_owned());
+
+    let (domain, mut admin) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    for account in ["'testuser'@'%'", "'TESTUSER'@'%'", "'testuser'@'192.0.2.2'"] {
+        admin
+            .execute(&format!(
+                "CREATE USER {account} IDENTIFIED WITH mysql_native_password BY 'password'"
+            ))
+            .unwrap();
+    }
+    admin.SetAuthenticatedIdentity("testuser".into(), "localhost".into(), "%".into(), false);
+    let mut rows = admin.execute("SHOW SESSION STATES").unwrap();
+    let token = rows[0].Next().unwrap().unwrap()[1].as_bytes().to_vec();
+    sessionstates::ValidateSessionToken(&token, "testuser", "%").unwrap();
+    let driver = ConcreteSessionDriver::new_for_test(
+        domain,
+        BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+    );
+    for (id, name, host, allowed) in [
+        (701, "testuser", "localhost", true),
+        (702, "testuser", "192.0.2.1", true),
+        (703, "TESTUSER", "localhost", false),
+        (704, "testuser", "192.0.2.2", false),
+    ] {
+        let context = driver.open_ctx(id, 0, 45, "", None).unwrap();
+        let request = AuthRequest {
+            identity: AuthIdentity {
+                username: name.into(),
+                hostname: host.into(),
+                plugin: AUTH_TIDB_SESSION_TOKEN.into(),
+            },
+            auth_data: token.clone(),
+            salt: vec![],
+            tls_state: None,
+            attributes: Default::default(),
+        };
+        let result = context.authenticate(&request);
+        if allowed {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(ConnError::AccessDenied { .. })));
+        }
+        context.close().unwrap();
+    }
+    sessionstates::ResetSigningCertForTest();
+}

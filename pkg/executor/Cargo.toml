@@ -209,6 +209,7 @@ astersql-lightning-importdef = { path = "../lightning/importdef" }
 fail = { version = "0.5.1", features = ["failpoints"] }
 
 [dev-dependencies]
+tempfile = "3"
 protobuf = "=2.8.0"
 tipb = { git = "https://github.com/pingcap/tipb.git", rev = "59b678398b175538bba2599a1aefd3b4ecb1fd3d", default-features = false, features = ["protobuf-codec"] }
 "astersql-expression-exprstatic" = { package = "astersql-expression-exprstatic", path = "../expression/exprstatic" }

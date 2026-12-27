@@ -108,8 +108,10 @@ mod go_signature_bytes {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionToken {
     #[serde(rename = "username")]
-    /// 签发时的用户名（校验时大小写不敏感）。
+    /// 匹配的权限账户名，区分大小写。
     pub Username: String,
+    #[serde(rename = "hostname", default, skip_serializing_if = "String::is_empty")]
+    pub Hostname: String,
     #[serde(rename = "sign-time")]
     /// 签发时间（UTC）。
     pub SignTime: DateTime<Utc>,
@@ -319,7 +321,7 @@ fn sign_with_key(cert: &X509, key: &PKey<Private>, content: &[u8]) -> Result<Vec
         }
         Id::EC => {
             let ec_key = key.ec_key().map_err(|err| err.to_string())?;
-            EcdsaSig::sign(content, &ec_key)
+            EcdsaSig::sign(&openssl::sha::sha256(content), &ec_key)
                 .and_then(|signature| signature.to_der())
                 .map_err(|err| err.to_string())
         }
@@ -353,9 +355,15 @@ fn verify_with_key(
         }
         Id::EC => {
             let ec_key = key.ec_key().map_err(|err| err.to_string())?;
-            EcdsaSig::from_der(signature)
-                .and_then(|parsed| parsed.verify(content, &ec_key))
+            let parsed =
+                EcdsaSig::from_der(signature).map_err(|_| "verification error".to_owned())?;
+            parsed
+                .verify(&openssl::sha::sha256(content), &ec_key)
                 .map_err(|err| err.to_string())?
+                || (!vardef::IsLegacyECDSASessionTokenDisabled()
+                    && parsed
+                        .verify(content, &ec_key)
+                        .map_err(|err| err.to_string())?)
         }
         Id::RSA | Id::RSA_PSS => {
             let digest = digest_for_certificate(cert)?;
@@ -373,38 +381,16 @@ fn verify_with_key(
     }
 }
 
-/// Compares strings using Unicode simple case folding, matching Go
-/// `strings.EqualFold` without applying length-changing full case mappings.
-fn equal_fold(left: &str, right: &str) -> bool {
-    fn simple_fold(character: char) -> char {
-        let mut lowercase = character.to_lowercase();
-        let lowered = match (lowercase.next(), lowercase.next()) {
-            (Some(value), None) => value,
-            _ => character,
-        };
-        let mut uppercase = lowered.to_uppercase();
-        let uppered = match (uppercase.next(), uppercase.next()) {
-            (Some(value), None) => value,
-            _ => lowered,
-        };
-        let mut canonical = uppered.to_lowercase();
-        match (canonical.next(), canonical.next()) {
-            (Some(value), None) => value,
-            _ => uppered,
-        }
-    }
-
-    left.chars()
-        .map(simple_fold)
-        .eq(right.chars().map(simple_fold))
-}
-
 /// Creates and signs a token for the proxy.
 /// 为代理创建并签名会话令牌：先序列化无签名字段，再填入 Signature。
-pub fn CreateSessionToken(username: impl Into<String>) -> Result<SessionToken, SessionStateError> {
+pub fn CreateSessionToken(
+    username: impl Into<String>,
+    hostname: impl Into<String>,
+) -> Result<SessionToken, SessionStateError> {
     let now = get_now();
     let mut token = SessionToken {
         Username: username.into(),
+        Hostname: hostname.into(),
         SignTime: now,
         ExpireTime: now + currentTokenLifetime(),
         Signature: Vec::new(),
@@ -419,9 +405,12 @@ pub fn CreateSessionToken(username: impl Into<String>) -> Result<SessionToken, S
     Ok(token)
 }
 
-/// Validates JSON, signature, expiry, lifetime, and case-insensitive username.
-/// 校验 JSON、签名、过期时间、生命周期上限，以及用户名（忽略大小写）。
-pub fn ValidateSessionToken(token_bytes: &[u8], username: &str) -> Result<(), SessionStateError> {
+/// Verify the signed payload and the matched privilege account.
+pub fn ValidateSessionToken(
+    token_bytes: &[u8],
+    username: &str,
+    hostname: &str,
+) -> Result<(), SessionStateError> {
     let mut token: SessionToken = serde_json::from_slice(token_bytes)?;
     // 取出签名后重新序列化无签名内容，再验签。
     let signature = std::mem::take(&mut token.Signature);
@@ -446,10 +435,16 @@ pub fn ValidateSessionToken(token_bytes: &[u8], username: &str) -> Result<(), Se
             token.SignTime
         )));
     }
-    if !equal_fold(username, &token.Username) {
+    if username != token.Username {
         return Err(SessionStateError::cannot_migrate(format!(
             "username does not match, {username}, {}",
             token.Username
+        )));
+    }
+    if !token.Hostname.is_empty() && token.Hostname != hostname {
+        return Err(SessionStateError::cannot_migrate(format!(
+            "hostname does not match, {hostname}, {}",
+            token.Hostname
         )));
     }
     Ok(())

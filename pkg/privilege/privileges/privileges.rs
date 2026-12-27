@@ -588,7 +588,45 @@ impl UserPrivileges {
         salt: &[u8],
         session: &SessionVars,
     ) -> Result<VerificationInfo, PrivilegeError> {
-        if SkipWithGrant() {
+        self.verify_connection(
+            user,
+            auth_user,
+            auth_host,
+            authentication,
+            salt,
+            session,
+            false,
+        )
+    }
+
+    pub fn VerifySessionToken(
+        &mut self,
+        user: &UserIdentity,
+        authentication: &[u8],
+        session: &SessionVars,
+    ) -> Result<VerificationInfo, PrivilegeError> {
+        self.verify_connection(
+            user,
+            &user.Username,
+            &user.Hostname,
+            authentication,
+            &[],
+            session,
+            true,
+        )
+    }
+
+    fn verify_connection(
+        &mut self,
+        user: &UserIdentity,
+        auth_user: &str,
+        auth_host: &str,
+        authentication: &[u8],
+        salt: &[u8],
+        session: &SessionVars,
+        session_token: bool,
+    ) -> Result<VerificationInfo, PrivilegeError> {
+        if SkipWithGrant() && !session_token {
             self.user = auth_user.into();
             self.host = auth_host.into();
             return Ok(VerificationInfo {
@@ -623,6 +661,15 @@ impl UserPrivileges {
                 user: user.Username.clone(),
                 host: user.Hostname.clone(),
             });
+        }
+        if session_token {
+            let valid = sessionstates::ValidateSessionToken(
+                authentication,
+                &record.base.User,
+                &record.base.Host,
+            )
+            .is_ok();
+            return VerificationInfoWithSessionToken(record, valid);
         }
         // Matches Go's `else if len(pwd) > 0 || len(authentication) > 0`
         // gate: a no-password account (empty stored primary) presenting no

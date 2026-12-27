@@ -202,3 +202,36 @@ fn TestFillOneImportJobInfo() {
         assert_eq!(rows.last().unwrap()[7], ShowValue::String(expected.into()));
     }
 }
+
+#[test]
+fn test_fetch_show_session_states_commit_573231a() {
+    use crate::show::session_token_json;
+    use astersql_sessionctx_sessionstates as sessionstates;
+    sessionstates::ResetSigningCertForTest();
+    assert!(session_token_json(None).unwrap().is_none());
+    assert!(
+        session_token_json(Some(("matched", "%")))
+            .unwrap()
+            .is_none()
+    );
+
+    use astersql_util::misc::{CreateCertificates, PublicKeyAlgorithm, SignatureAlgorithm};
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    CreateCertificates(
+        &cert,
+        &key,
+        2048,
+        PublicKeyAlgorithm::Rsa,
+        SignatureAlgorithm::Unspecified,
+    )
+    .unwrap();
+    sessionstates::SetKeyPath(key.to_string_lossy().into_owned());
+    sessionstates::SetCertPath(cert.to_string_lossy().into_owned());
+
+    let json = session_token_json(Some(("matched", "%"))).unwrap().unwrap();
+    sessionstates::ValidateSessionToken(json.as_bytes(), "matched", "%").unwrap();
+    assert!(sessionstates::ValidateSessionToken(json.as_bytes(), "matched", "192.0.2.1").is_err());
+    sessionstates::ResetSigningCertForTest();
+}

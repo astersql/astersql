@@ -2038,6 +2038,8 @@ dependencies = [
  "astersql-util-traceevent",
  "astersql-util-tracing",
  "chrono",
+ "fail 0.5.1",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
@@ -3690,6 +3692,7 @@ dependencies = [
  "libc",
  "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=de31a47f395c2f46dbfea2545517ea1b27ad0096)",
  "serde_json",
+ "tempfile",
  "tipb",
 ]
 
@@ -7998,6 +8001,7 @@ version = "0.1.0"
 name = "astersql-privilege-privileges"
 version = "0.1.0"
 dependencies = [
+ "astersql-sessionctx-sessionstates",
  "astersql-sessionctx-vardef",
  "astersql-sessionctx-variable",
  "astersql-util",
@@ -8264,6 +8268,7 @@ dependencies = [
  "kvproto",
  "rustls 0.23.45",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "toml",
@@ -9320,6 +9325,7 @@ dependencies = [
  "astersql-errno",
  "astersql-meta-model",
  "astersql-parser-types",
+ "astersql-sessionctx-vardef",
  "astersql-types",
  "astersql-util-context",
  "astersql-util-dbterror",

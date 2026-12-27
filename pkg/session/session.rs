@@ -27,6 +27,32 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{SessionError, SessionResult};
 
+pub(crate) fn init_legacy_ecdsa_session_token(
+    store: &dyn astersql_kv::Storage,
+    bootstrap: bool,
+) -> SessionResult<()> {
+    use astersql_kv as kv;
+    if astersql_config_kerneltype::IsNextGen() {
+        return Ok(());
+    }
+    let ctx = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnBootstrap);
+    let mut disabled = false;
+    kv::RunInNewTxn(&ctx, store, true, |ctx, txn| {
+        if bootstrap {
+            astersql_meta::disable_legacy_ecdsa_session_token(txn)?;
+            disabled = true;
+        } else {
+            disabled = astersql_meta::legacy_ecdsa_session_token_disabled(ctx, txn)?;
+        }
+        Ok(())
+    })
+    .map_err(|e| SessionError::new(format!("legacy session token metadata: {e}")))?;
+    if disabled {
+        astersql_sessionctx_vardef::SetLegacyECDSASessionTokenDisabled(true);
+    }
+    Ok(())
+}
+
 /// 一条已执行 SQL 语句的文本记录。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Statement {

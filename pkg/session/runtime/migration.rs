@@ -103,14 +103,47 @@ impl ConcreteSession {
         Ok(states)
     }
 
+    pub fn verify_session_token(
+        &self,
+        user: &str,
+        peer_host: &str,
+        token: &[u8],
+        tls: bool,
+    ) -> SessionResult<astersql_privilege_privileges::VerificationInfo> {
+        use astersql_privilege_privileges as privileges;
+        let mut manager = privileges::NewUserPrivileges(runtime_privilege_handle(&self.domain));
+        manager
+            .VerifySessionToken(
+                &privileges::UserIdentity {
+                    Username: user.into(),
+                    Hostname: peer_host.into(),
+                },
+                token,
+                &privileges::SessionVars {
+                    tls_state: tls.then(Default::default),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| SessionError::new(e.to_string()))
+    }
+
     pub(super) fn show_migration_system_vars(&self) -> SessionResult<ConcreteRecordSet> {
         self.CheckCanMigrateStates()?;
         let states = self.encode_import_session_states()?;
         let json = serde_json::to_string(&states)
             .map_err(|error| session_error("encode session states", error))?;
+        let token = astersql_executor::show::session_token_json(
+            self.login_user
+                .as_deref()
+                .zip(self.authenticated_host.as_deref()),
+        )
+        .map_err(|e| session_error("encode session token", e))?;
         Ok(ConcreteRecordSet::new(
-            vec!["Session_states".into()],
-            vec![vec![json]],
+            vec!["Session_states".into(), "Session_token".into()],
+            vec![vec![
+                json,
+                token.unwrap_or_else(|| CONCRETE_NULL_VALUE.into()),
+            ]],
         ))
     }
 

@@ -1322,6 +1322,7 @@ impl CanonicalSessionFactory {
     where
         S: kv::Storage + Send + Sync + 'static,
     {
+        crate::session::init_legacy_ecdsa_session_token(&store, false)?;
         let domain = Arc::new(Domain::new(
             store,
             Arc::new(KvInfoSchemaLoader::new()),
@@ -3495,6 +3496,9 @@ pub fn BootstrapCanonicalDomainWithDDL<G>(
     use crate::upgrade_run::{LegacyMDLMigration, init_mdl_for_bootstrap};
     use astersql_ddl::ddl::StartMode as Mode;
 
+    domain
+        .storage_handle()
+        .with_storage(|store| crate::session::init_legacy_ecdsa_session_token(store, false))?;
     if astersql_config_kerneltype::IsNextGen() {
         bootstrap_next_gen_schemas(&domain, astersql_config_deploymode::Get())?;
     }
@@ -3536,6 +3540,12 @@ pub fn BootstrapCanonicalDomainWithDDL<G>(
         }
     }
 
+    // The serving factory holds the bootstrap owner lock through initialization.
+    if !was_bootstrapped {
+        domain
+            .storage_handle()
+            .with_storage(|store| crate::session::init_legacy_ecdsa_session_token(store, true))?;
+    }
     init_bootstrap_dependent_tables(&domain, previous_bootstrap_version)?;
     if !was_bootstrapped {
         for database in ["mysql", "sys", "test"] {
@@ -3731,11 +3741,66 @@ pub fn BootstrapCanonicalDomainWithDDL<G>(
         });
     });
     drop(temporary);
+    if mode != Mode::Normal {
+        domain
+            .storage_handle()
+            .with_storage(|store| crate::session::init_legacy_ecdsa_session_token(store, false))?;
+    }
     domain
         .storage_handle()
         .with_storage(|store| init_mdl_for_bootstrap(store, Mode::Normal))?;
+    if astersql_config_kerneltype::IsClassic() {
+        start_classic_compatibility(&domain)?;
+    }
     let normal = start(Mode::Normal)?;
     Ok((session, Some(normal)))
+}
+
+fn start_classic_compatibility(domain: &Arc<Domain>) -> SessionResult<()> {
+    let Some(syncer) = domain.server_info_syncer() else {
+        astersql_ddl::ddl::standalone_classic_compatibility();
+        return Ok(());
+    };
+    let detect = move |domain: &Domain| {
+        domain
+            .storage_handle()
+            .with_storage(|store| {
+                astersql_ddl::ddl::detect_and_update_classic_compatibility_once(store, || {
+                    let servers = syncer
+                        .lock()
+                        .map_err(|e| e.to_string())?
+                        .GetAllServerInfo(astersql_domain_serverinfo::Context::Background())
+                        .map_err(|e| e.to_string())?;
+                    Ok(servers
+                        .into_values()
+                        .map(|s| s.StaticInfo.VersionInfo.Version)
+                        .collect())
+                })
+            })
+            .unwrap_or_else(|error| {
+                use astersql_util_logutil::log::{BgLogger, LogField, LogLevel};
+                BgLogger().log(
+                    LogLevel::Warn,
+                    "detect Classic cluster compatibility failed",
+                    [LogField::String("error".into(), error)],
+                );
+                false
+            })
+    };
+    if !detect(domain) {
+        let weak = Arc::downgrade(domain);
+        std::thread::Builder::new()
+            .name("classic-compatibility".into())
+            .spawn(move || {
+                while let Some(domain) = weak.upgrade() {
+                    if domain.wait_closed(std::time::Duration::from_secs(10)) || detect(&domain) {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| session_error("start Classic compatibility detector", e))?;
+    }
+    Ok(())
 }
 
 fn create_analyze_domain() -> SessionResult<Arc<Domain>> {

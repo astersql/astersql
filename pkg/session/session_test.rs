@@ -844,3 +844,85 @@ fn TestMDLInitializationPolicies() {
         }
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestInitLegacyECDSASessionToken() {
+    use crate::session::init_legacy_ecdsa_session_token as init;
+    use astersql_kv::{self as kv, Storage};
+    use astersql_sessionctx_vardef::{
+        IsLegacyECDSASessionTokenDisabled as disabled, SetLegacyECDSASessionTokenDisabled as set,
+    };
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set(self.0);
+        }
+    }
+    let _restore = Restore(disabled());
+    let store = || {
+        std::sync::Arc::try_unwrap(
+            NewMockStorage(KVStore::NewMemoryWithWallClockTSO(), None).unwrap(),
+        )
+        .ok()
+        .unwrap()
+    };
+    let persisted = |db: &dyn Storage| {
+        astersql_meta::legacy_ecdsa_session_token_disabled(
+            &kv::Context::default(),
+            db.GetSnapshot(kv::MaxVersion).as_ref(),
+        )
+        .unwrap()
+    };
+    let (domain, _) = crate::runtime::CreateUnbootstrappedRootSessionForTest().unwrap();
+    crate::runtime::BootstrapCanonicalDomain(domain.clone()).unwrap();
+    assert!(disabled());
+    assert_eq!(
+        domain.storage_handle().with_storage(persisted),
+        astersql_config_kerneltype::IsClassic()
+    );
+    domain.close();
+
+    let bad = store();
+    let mut txn = Storage::Begin(&bad, &[]).unwrap();
+    txn.Set(
+        astersql_meta::transaction_meta_string_key(astersql_meta::LEGACY_ECDSA_DISABLED_KEY),
+        b"invalid".to_vec(),
+    )
+    .unwrap();
+    txn.Commit(&kv::Context::default()).unwrap();
+    drop(txn);
+    if astersql_config_kerneltype::IsNextGen() {
+        init(&bad, false).unwrap();
+        init(&bad, true).unwrap();
+        assert!(disabled());
+        return;
+    }
+    set(false);
+    let db = store();
+    init(&db, false).unwrap();
+    assert!(!disabled());
+    {
+        let _scenario = fail::FailScenario::setup();
+        fail::cfg("mockCommitErrorInNewTxn", "return(no_retry)").unwrap();
+        assert!(
+            init(&db, true)
+                .unwrap_err()
+                .to_string()
+                .contains("mock commit error")
+        );
+    }
+    assert!(!disabled() && !persisted(&db));
+    assert!(init(&bad, false).is_err());
+    assert!(crate::runtime::CanonicalSessionFactory::from_storage_for_test(bad).is_err());
+    assert!(!disabled());
+    init(&db, true).unwrap();
+    assert!(disabled() && persisted(&db));
+    set(false);
+    init(&db, false).unwrap();
+    assert!(disabled());
+    init(&db, true).unwrap();
+    init(&store(), false).unwrap();
+    assert!(disabled());
+}

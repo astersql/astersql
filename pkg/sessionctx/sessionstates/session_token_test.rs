@@ -14,7 +14,7 @@
 // limitations under the License.
 
 // 对应 Go `session_token_test.go`：覆盖 JSON/base64、缺失证书、RSA/RSA-PSS/ECDSA/Ed25519、
-// 验签失败、Unicode 大小写折叠、有效期、旧证宽限、重载与并发读写。
+// 验签失败、Unicode 精确匹配、有效期、旧证宽限、重载与并发读写。
 
 use super::*;
 use chrono::{Duration, TimeZone, Utc};
@@ -38,6 +38,7 @@ fn session_token_json_matches_go_field_names_and_base64_signature() {
     let sign_time = Utc.with_ymd_and_hms(2026, 7, 23, 8, 9, 10).unwrap();
     let token = SessionToken {
         Username: "Test_User".to_owned(),
+        Hostname: String::new(),
         SignTime: sign_time,
         ExpireTime: sign_time + Duration::minutes(1),
         Signature: vec![0, 1, 2, 0xff],
@@ -63,7 +64,7 @@ fn signing_without_certificate_returns_cannot_migrate() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     ResetSigningCertForTest();
-    let error = CreateSessionToken("test_user").unwrap_err();
+    let error = CreateSessionToken("test_user", "%").unwrap_err();
     assert_eq!(error.code(), errno::errcode::ErrCannotMigrateSession);
     assert!(error.to_string().contains("no certificate or key file"));
 }
@@ -115,13 +116,28 @@ fn write_ed25519_x509_pair(cert_path: &Path, key_path: &Path) {
 
 fn assert_token_round_trip(username: &str) {
     ReloadSigningCert();
-    let token = CreateSessionToken(username).unwrap();
-    ValidateSessionToken(&serde_json::to_vec(&token).unwrap(), username).unwrap();
+    let token = CreateSessionToken(username, "%").unwrap();
+    ValidateSessionToken(&serde_json::to_vec(&token).unwrap(), username, "%").unwrap();
+    for host in ["localhost", ""] {
+        let mut changed = token.clone();
+        changed.Hostname = host.into();
+        let err = ValidateSessionToken(&serde_json::to_vec(&changed).unwrap(), username, host)
+            .unwrap_err();
+        assert!(err.to_string().contains("verification"));
+    }
+    let mut changed = token;
+    changed.ExpireTime += Duration::hours(1);
+    assert!(
+        ValidateSessionToken(&serde_json::to_vec(&changed).unwrap(), username, "%")
+            .unwrap_err()
+            .to_string()
+            .contains("verification")
+    );
 }
 
 /// 对应 Go TestSetCertAndKey：缺路径失败、完整路径成功、不匹配密钥保留旧证书。
 #[test]
-fn set_cert_and_key_matches_go() {
+fn TestSetCertAndKey() {
     let _guard = SESSION_TOKEN_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -131,14 +147,14 @@ fn set_cert_and_key_matches_go() {
     let key_path = directory.path().join("key.pem");
     write_rsa_x509_pair(&cert_path, &key_path, 2048, MessageDigest::sha256());
 
-    assert!(CreateSessionToken("test_user").is_err());
+    assert!(CreateSessionToken("test_user", "%").is_err());
     SetKeyPath(key_path.to_string_lossy().into_owned());
-    assert!(CreateSessionToken("test_user").is_err());
+    assert!(CreateSessionToken("test_user", "%").is_err());
     SetKeyPath(String::new());
     SetCertPath(cert_path.to_string_lossy().into_owned());
-    assert!(CreateSessionToken("test_user").is_err());
+    assert!(CreateSessionToken("test_user", "%").is_err());
     SetKeyPath(key_path.to_string_lossy().into_owned());
-    CreateSessionToken("test_user").unwrap();
+    CreateSessionToken("test_user", "%").unwrap();
 
     let other_key_path = directory.path().join("other-key.pem");
     let other_cert_path = directory.path().join("other-cert.pem");
@@ -149,13 +165,13 @@ fn set_cert_and_key_matches_go() {
         MessageDigest::sha256(),
     );
     SetKeyPath(other_key_path.to_string_lossy().into_owned());
-    CreateSessionToken("test_user").unwrap();
+    CreateSessionToken("test_user", "%").unwrap();
     ResetSigningCertForTest();
 }
 
 /// 对应 Go TestSignAlgo：覆盖 RSA PKCS#1/PSS、ECDSA、Ed25519 与密钥尺寸矩阵。
 #[test]
-fn signing_algorithm_matrix_matches_go() {
+fn TestSignAlgo() {
     let _guard = SESSION_TOKEN_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -193,7 +209,7 @@ fn signing_algorithm_matrix_matches_go() {
 
 /// 对应 Go TestVerifyToken：正常、过期、用户名不匹配及字段伪造。
 #[test]
-fn token_verification_failures_match_go() {
+fn TestVerifyToken() {
     let _guard = SESSION_TOKEN_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -205,19 +221,43 @@ fn token_verification_failures_match_go() {
     SetKeyPath(key_path.to_string_lossy().into_owned());
     SetCertPath(cert_path.to_string_lossy().into_owned());
 
-    let token = CreateSessionToken("test_user").unwrap();
+    let token = CreateSessionToken("test_user", "%").unwrap();
     let token_bytes = serde_json::to_vec(&token).unwrap();
-    ValidateSessionToken(&token_bytes, "test_user").unwrap();
+    ValidateSessionToken(&token_bytes, "test_user", "%").unwrap();
+    for (user, host, reason) in [
+        ("TEST_USER", "%", "username"),
+        ("test_user", "localhost", "hostname"),
+    ] {
+        assert!(
+            ValidateSessionToken(&token_bytes, user, host)
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("{reason} does not match"))
+        );
+    }
+    let hostless = serde_json::to_vec(&CreateSessionToken("test_user", "").unwrap()).unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&hostless)
+            .unwrap()
+            .get("hostname")
+            .is_none()
+    );
+    for host in ["", "%", "localhost"] {
+        ValidateSessionToken(&hostless, "test_user", host).unwrap();
+    }
+    for user in ["TEST_USER", "another_user"] {
+        assert!(ValidateSessionToken(&hostless, user, "%").is_err());
+    }
     SetMockNowOffset(tokenLifetime + Duration::minutes(1));
     assert!(
-        ValidateSessionToken(&token_bytes, "test_user")
+        ValidateSessionToken(&token_bytes, "test_user", "%")
             .unwrap_err()
             .to_string()
             .contains("token expired")
     );
     SetMockNowOffset(Duration::zero());
     assert!(
-        ValidateSessionToken(&token_bytes, "another_user")
+        ValidateSessionToken(&token_bytes, "another_user", "%")
             .unwrap_err()
             .to_string()
             .contains("username does not match")
@@ -226,7 +266,7 @@ fn token_verification_failures_match_go() {
     let mut forged = token.clone();
     forged.Username = "another_user".to_owned();
     assert!(
-        ValidateSessionToken(&serde_json::to_vec(&forged).unwrap(), "another_user")
+        ValidateSessionToken(&serde_json::to_vec(&forged).unwrap(), "another_user", "%")
             .unwrap_err()
             .to_string()
             .contains("verification")
@@ -234,7 +274,7 @@ fn token_verification_failures_match_go() {
     forged.Username = "test_user".to_owned();
     forged.ExpireTime = Utc::now() - Duration::minutes(1);
     assert!(
-        ValidateSessionToken(&serde_json::to_vec(&forged).unwrap(), "test_user")
+        ValidateSessionToken(&serde_json::to_vec(&forged).unwrap(), "test_user", "%")
             .unwrap_err()
             .to_string()
             .contains("verification")
@@ -242,10 +282,9 @@ fn token_verification_failures_match_go() {
     ResetSigningCertForTest();
 }
 
-/// Go `strings.EqualFold` uses Unicode simple case folding, including the
-/// ordinary and final lowercase forms of Greek sigma.
+/// Account names must also match exactly for non-ASCII characters.
 #[test]
-fn token_username_uses_go_unicode_case_folding() {
+fn token_username_requires_exact_unicode_match() {
     let _guard = SESSION_TOKEN_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -257,15 +296,15 @@ fn token_username_uses_go_unicode_case_folding() {
     SetKeyPath(key_path.to_string_lossy().into_owned());
     SetCertPath(cert_path.to_string_lossy().into_owned());
 
-    let token = CreateSessionToken("Σ").unwrap();
+    let token = CreateSessionToken("Σ", "%").unwrap();
     let token_bytes = serde_json::to_vec(&token).unwrap();
-    ValidateSessionToken(&token_bytes, "ς").unwrap();
+    assert!(ValidateSessionToken(&token_bytes, "ς", "%").is_err());
     ResetSigningCertForTest();
 }
 
 /// 对应 Go TestStarterSessionTokenLifetime。
 #[test]
-fn starter_token_lifetime_matches_go() {
+fn TestStarterSessionTokenLifetime() {
     // Go TestStarterSessionTokenLifetime only runs in NextGen.
     if !config::kerneltype::IsNextGen() {
         return;
@@ -283,15 +322,15 @@ fn starter_token_lifetime_matches_go() {
     SetKeyPath(key_path.to_string_lossy().into_owned());
     SetCertPath(cert_path.to_string_lossy().into_owned());
 
-    let token = CreateSessionToken("test_user").unwrap();
+    let token = CreateSessionToken("test_user", "%").unwrap();
     let token_bytes = serde_json::to_vec(&token).unwrap();
     assert_eq!(token.ExpireTime - token.SignTime, starterTokenLifetime);
     assert_eq!(GetLoadCertInterval(), starterLoadCertInterval);
     SetMockNowOffset(tokenLifetime + Duration::minutes(1));
-    ValidateSessionToken(&token_bytes, "test_user").unwrap();
+    ValidateSessionToken(&token_bytes, "test_user", "%").unwrap();
     SetMockNowOffset(starterTokenLifetime + Duration::minutes(1));
     assert!(
-        ValidateSessionToken(&token_bytes, "test_user")
+        ValidateSessionToken(&token_bytes, "test_user", "%")
             .unwrap_err()
             .to_string()
             .contains("token expired")
@@ -303,7 +342,7 @@ fn starter_token_lifetime_matches_go() {
 
 /// 对应 Go TestCertExpire：轮换后旧证书先可用，超过宽限期后失效。
 #[test]
-fn certificate_grace_period_matches_go() {
+fn TestCertExpire() {
     let _guard = SESSION_TOKEN_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -314,20 +353,20 @@ fn certificate_grace_period_matches_go() {
     write_rsa_x509_pair(&cert_path, &key_path, 2048, MessageDigest::sha256());
     SetKeyPath(key_path.to_string_lossy().into_owned());
     SetCertPath(cert_path.to_string_lossy().into_owned());
-    let old_token = serde_json::to_vec(&CreateSessionToken("test_user").unwrap()).unwrap();
+    let old_token = serde_json::to_vec(&CreateSessionToken("test_user", "%").unwrap()).unwrap();
 
     let new_cert_path = directory.path().join("new-cert.pem");
     let new_key_path = directory.path().join("new-key.pem");
     write_rsa_x509_pair(&new_cert_path, &new_key_path, 2048, MessageDigest::sha256());
     SetKeyPath(new_key_path.to_string_lossy().into_owned());
     SetCertPath(new_cert_path.to_string_lossy().into_owned());
-    ValidateSessionToken(&old_token, "test_user").unwrap();
+    ValidateSessionToken(&old_token, "test_user", "%").unwrap();
 
     SetMockNowOffset(LoadCertInterval);
     ReloadSigningCert();
     SetMockNowOffset(LoadCertInterval + oldCertValidTime + Duration::minutes(1));
     assert!(
-        ValidateSessionToken(&old_token, "test_user")
+        ValidateSessionToken(&old_token, "test_user", "%")
             .unwrap_err()
             .to_string()
             .contains("verification")
@@ -337,7 +376,7 @@ fn certificate_grace_period_matches_go() {
 
 /// 对应 Go TestLoadAndReadConcurrently：并发写证书、重载、签发和验签。
 #[test]
-fn certificate_reload_and_reads_are_concurrent_safe() {
+fn TestLoadAndReadConcurrently() {
     let _guard = SESSION_TOKEN_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -405,8 +444,8 @@ fn certificate_reload_and_reads_are_concurrent_safe() {
                 let username = format!("test_user_{id}");
                 for _ in 0..32 {
                     let bytes =
-                        serde_json::to_vec(&CreateSessionToken(&username).unwrap()).unwrap();
-                    ValidateSessionToken(&bytes, &username).unwrap();
+                        serde_json::to_vec(&CreateSessionToken(&username, "%").unwrap()).unwrap();
+                    ValidateSessionToken(&bytes, &username, "%").unwrap();
                 }
                 32
             })
@@ -422,4 +461,67 @@ fn certificate_reload_and_reads_are_concurrent_safe() {
         assert_eq!(reader.join().unwrap(), 32);
     }
     ResetSigningCertForTest();
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestLegacyECDSASessionToken() {
+    use openssl::ecdsa::EcdsaSig;
+    let _guard = SESSION_TOKEN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            vardef::SetLegacyECDSASessionTokenDisabled(self.0);
+            ResetSigningCertForTest();
+        }
+    }
+    let _restore = Restore(vardef::IsLegacyECDSASessionTokenDisabled());
+    ResetSigningCertForTest();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    write_ecdsa_x509_pair(&cert, &key, Nid::X9_62_PRIME256V1, MessageDigest::sha256());
+    SetKeyPath(key.to_string_lossy().into_owned());
+    SetCertPath(cert.to_string_lossy().into_owned());
+    let ec = PKey::private_key_from_pem(&fs::read(&key).unwrap())
+        .unwrap()
+        .ec_key()
+        .unwrap();
+    let name = "legacy_user";
+    let now = Utc::now();
+    let mut legacy = SessionToken {
+        Username: name.into(),
+        Hostname: String::new(),
+        SignTime: now,
+        ExpireTime: now + tokenLifetime,
+        Signature: Vec::new(),
+    };
+    let payload = serde_json::to_vec(&legacy).unwrap();
+    legacy.Signature = EcdsaSig::sign(&payload, &ec).unwrap().to_der().unwrap();
+    let old = serde_json::to_vec(&legacy).unwrap();
+    let mut changed = legacy.clone();
+    changed.ExpireTime += Duration::hours(1);
+    let changed = serde_json::to_vec(&changed).unwrap();
+    let mut modern = Vec::new();
+    for disabled in [false, true] {
+        vardef::SetLegacyECDSASessionTokenDisabled(disabled);
+        assert_eq!(ValidateSessionToken(&old, name, "%").is_err(), disabled);
+        assert_eq!(ValidateSessionToken(&changed, name, "%").is_err(), disabled);
+        let mut token = CreateSessionToken(name, "%").unwrap();
+        modern = serde_json::to_vec(&token).unwrap();
+        ValidateSessionToken(&modern, name, "%").unwrap();
+        let sig = EcdsaSig::from_der(&std::mem::take(&mut token.Signature)).unwrap();
+        let unsigned = serde_json::to_vec(&token).unwrap();
+        assert!(sig.verify(&openssl::sha::sha256(&unsigned), &ec).unwrap());
+        assert!(!sig.verify(&unsigned, &ec).unwrap());
+    }
+    write_ecdsa_x509_pair(&cert, &key, Nid::X9_62_PRIME256V1, MessageDigest::sha256());
+    ReloadSigningCert();
+    for disabled in [false, true] {
+        vardef::SetLegacyECDSASessionTokenDisabled(disabled);
+        ValidateSessionToken(&modern, name, "%").unwrap();
+        assert_eq!(ValidateSessionToken(&old, name, "%").is_err(), disabled);
+    }
 }

@@ -128,6 +128,7 @@ aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-
 "astersql-util-plancodec" = { package = "astersql-util-plancodec", path = "../util/plancodec" }
 
 [dev-dependencies]
+tempfile = "3"
 "astersql-store-driver" = { path = "../store/driver" }
 "astersql-domain-serverinfo" = { package = "astersql-domain-serverinfo", path = "../domain/serverinfo" }
 "astersql-meta" = { path = "../meta" }

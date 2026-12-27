@@ -10,9 +10,10 @@ path = "lib.rs"
 [features]
 # Match Go: Classic by default, NextGen only when explicitly selected.
 default = []
-nextgen = ["config/nextgen"]
+nextgen = ["config/nextgen", "vardef/nextgen"]
 
 [dependencies]
+vardef = { package = "astersql-sessionctx-vardef", path = "../vardef" }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 openssl = "0.10"

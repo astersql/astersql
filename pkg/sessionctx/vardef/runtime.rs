@@ -24,8 +24,20 @@ use crate::{
     TiDBDDLDiskQuota, TiDBDDLEnableFastReorg, TiDBDDLReorgMaxWriteSpeed, TiDBEnableDistTask,
     TiDBEnableMDL, TiDBMaxDistTaskNodes,
 };
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
+
+static LEGACY_ECDSA_DISABLED: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(kerneltype::IsNextGen()));
+
+pub fn IsLegacyECDSASessionTokenDisabled() -> bool {
+    LEGACY_ECDSA_DISABLED.load(Ordering::SeqCst)
+}
+
+pub fn SetLegacyECDSASessionTokenDisabled(disabled: bool) {
+    LEGACY_ECDSA_DISABLED.store(disabled, Ordering::SeqCst);
+}
 
 // 这些全局租约对应 Go 包级状态；使用原子变量保留并发读写语义。
 static SCHEMA_LEASE: AtomicI64 = AtomicI64::new(1_000_000_000);

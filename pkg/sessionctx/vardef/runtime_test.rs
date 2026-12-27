@@ -48,3 +48,12 @@ fn test_is_read_only_var_in_next_gen() {
         );
     }
 }
+
+#[test]
+fn test_disable_legacyecdsa_session_token_commit_573231a() {
+    let original = IsLegacyECDSASessionTokenDisabled();
+    assert_eq!(original, kerneltype::IsNextGen());
+    SetLegacyECDSASessionTokenDisabled(!original);
+    assert_eq!(IsLegacyECDSASessionTokenDisabled(), !original);
+    SetLegacyECDSASessionTokenDisabled(original);
+}

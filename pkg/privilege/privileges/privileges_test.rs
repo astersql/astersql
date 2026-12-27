@@ -2257,6 +2257,50 @@ fn TestVerificationInfoWithSessionTokenPlugin() {
     assert!(!info.password_expired);
     assert_eq!(info.resource_group_name, "rg1");
     assert!(VerificationInfoWithSessionToken(&record, false).is_err());
+    let _reset = DeferCleanup(sessionstates::ResetSigningCertForTest);
+
+    use astersql_util::misc::{CreateCertificates, PublicKeyAlgorithm, SignatureAlgorithm};
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    CreateCertificates(
+        &cert,
+        &key,
+        2048,
+        PublicKeyAlgorithm::Rsa,
+        SignatureAlgorithm::Unspecified,
+    )
+    .unwrap();
+    sessionstates::SetKeyPath(key.to_string_lossy().into_owned());
+    sessionstates::SetCertPath(cert.to_string_lossy().into_owned());
+
+    let mut source = RowDataSource::default();
+    source.user = vec![
+        user_row("localhost", "testuser", &[]),
+        user_row("localhost", "TESTUSER", &[]),
+        user_row("%", "testuser", &[]),
+    ];
+    let mut manager = NewUserPrivileges(load(source));
+    let bytes =
+        serde_json::to_vec(&sessionstates::CreateSessionToken("testuser", "localhost").unwrap())
+            .unwrap();
+    for (name, host, allowed) in [
+        ("testuser", "localhost", true),
+        ("testuser", "127.0.0.1", true),
+        ("TESTUSER", "localhost", false),
+        ("testuser", "192.0.2.1", false),
+    ] {
+        let user = UserIdentity {
+            Username: name.into(),
+            Hostname: host.into(),
+        };
+        let result = manager.VerifySessionToken(&user, &bytes, &SessionVars::default());
+        if allowed {
+            assert_eq!(result.unwrap().authenticated_host, "localhost");
+        } else {
+            assert!(matches!(result, Err(PrivilegeError::AccessDenied { .. })));
+        }
+    }
 }
 
 #[test]

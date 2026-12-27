@@ -562,3 +562,99 @@ fn validate_materialized_view_nesting_depth() {
         "missing source"
     );
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestDetectAndUpdateClassicCompatibility() {
+    use crate::ddl::detect_and_update_classic_compatibility_once as detect;
+    use astersql_kv as kv;
+    use astersql_meta_model::group_3::{JobVersion, get_job_ver_in_use, set_job_ver_in_use};
+    use astersql_meta_model::{GetGlobalIndexV1Supported, SetGlobalIndexV1Supported};
+    use astersql_sessionctx_vardef::{
+        IsLegacyECDSASessionTokenDisabled as disabled, SetLegacyECDSASessionTokenDisabled as set,
+    };
+    use astersql_store_mockstore_mockstorage::{KVStore, NewMockStorage};
+    if astersql_config_kerneltype::IsNextGen() {
+        assert!(disabled());
+        return;
+    }
+    struct Restore(JobVersion, bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_job_ver_in_use(self.0);
+            SetGlobalIndexV1Supported(self.1);
+            set(self.2);
+        }
+    }
+    let _restore = Restore(
+        get_job_ver_in_use(),
+        GetGlobalIndexV1Supported(),
+        disabled(),
+    );
+    let store = || NewMockStorage(KVStore::NewMemoryWithWallClockTSO(), None).unwrap();
+    let persisted = |store: &dyn kv::Storage| {
+        astersql_meta::legacy_ecdsa_session_token_disabled(
+            &kv::Context::default(),
+            store.GetSnapshot(kv::MaxVersion).as_ref(),
+        )
+        .unwrap()
+    };
+    let scan = |store: &dyn kv::Storage, versions: &[&str]| {
+        detect(store, || {
+            Ok(versions.iter().map(|v| v.to_string()).collect())
+        })
+    };
+    let minimum = "8.0.11-TiDB-v8.5.9";
+    let old = "8.0.11-TiDB-v8.5.8";
+    set(false);
+    crate::ddl::standalone_classic_compatibility();
+    assert_eq!(get_job_ver_in_use(), JobVersion::V2);
+    assert!(GetGlobalIndexV1Supported());
+    assert!(!disabled());
+    for (versions, job, index, done) in [
+        (vec![], JobVersion::V2, true, false),
+        (vec!["unknown"], JobVersion::V1, false, false),
+        (vec!["8.0.11-TiDB-invalid"], JobVersion::V1, false, false),
+        (vec!["8.0.11-TiDB-v8.3.9"], JobVersion::V1, false, false),
+        (vec!["8.0.11-TiDB-v8.4.0"], JobVersion::V2, false, false),
+        (vec!["8.0.11-TiDB-v8.5.6"], JobVersion::V2, true, false),
+        (vec![old, minimum], JobVersion::V2, true, false),
+        (vec!["8.0.11-TiDB-v8.5.9-alpha"], JobVersion::V2, true, true),
+        (vec![minimum, minimum], JobVersion::V2, true, true),
+        (
+            vec![minimum, "8.0.11-TiDB-v9.0.0-alpha"],
+            JobVersion::V2,
+            true,
+            true,
+        ),
+    ] {
+        set(false);
+        let db = store();
+        assert_eq!(scan(db.as_ref(), &versions).unwrap(), done);
+        assert_eq!(job, get_job_ver_in_use());
+        assert_eq!(index, GetGlobalIndexV1Supported());
+        assert_eq!(disabled(), done);
+        assert_eq!(persisted(db.as_ref()), done);
+    }
+    set(false);
+    let db = store();
+    {
+        let _scenario = fail::FailScenario::setup();
+        fail::cfg("mockCommitErrorInNewTxn", "return(no_retry)").unwrap();
+        assert!(
+            scan(db.as_ref(), &[minimum])
+                .unwrap_err()
+                .contains("mock commit error")
+        );
+        assert!(!disabled() && !persisted(db.as_ref()));
+    }
+    assert!(scan(db.as_ref(), &[minimum]).unwrap());
+    set(false);
+    assert!(!scan(db.as_ref(), &["unknown"]).unwrap());
+    assert!(disabled());
+    assert!(scan(db.as_ref(), &[old]).unwrap());
+    assert!(disabled());
+    set(false);
+    assert!(detect(db.as_ref(), || Err("registry failure".into())).is_err());
+    assert!(disabled());
+}

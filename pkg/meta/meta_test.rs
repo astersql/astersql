@@ -132,7 +132,20 @@ fn test_resource_group() {
 /// 核心路径：建库建表、AutoID 读写、全局 ID、SchemaDiff、DDL 历史。
 #[test]
 fn test_meta() {
-    let mut m = mutator();
+    let txn = kv::Transaction::default();
+    let mut m = new_mutator(txn.clone(), Vec::new());
+    assert!(!m.get_legacy_ecdsa_session_token_disabled().unwrap());
+    for _ in 0..2 {
+        m.set_legacy_ecdsa_session_token_disabled().unwrap();
+    }
+    assert!(m.get_legacy_ecdsa_session_token_disabled().unwrap());
+    let reopened = new_mutator(txn.clone(), Vec::new());
+    assert!(reopened.get_legacy_ecdsa_session_token_disabled().unwrap());
+    assert!(
+        new_reader(txn.snapshot())
+            .get_legacy_ecdsa_session_token_disabled()
+            .unwrap()
+    );
     let db = model::DbInfo {
         id: 1,
         name: ast::CiString::new("a"),

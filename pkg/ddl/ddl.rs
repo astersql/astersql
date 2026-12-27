@@ -289,6 +289,9 @@ impl Ddl {
             "github.com/pingcap/tidb/pkg/ddl/beforeDDLStart",
             &format!("{mode:?}"),
         );
+        if astersql_config_kerneltype::IsClassic() && self.options.etcd_client.is_none() {
+            standalone_classic_compatibility();
+        }
         self.start_mode = mode;
         self.started = true;
         Ok(())
@@ -488,4 +491,68 @@ pub fn drop_or_truncate_table_info_from_jobs_with_types(
         }
     }
     Ok(false)
+}
+
+/// Standalone Classic has no registry and must not infer a durable upgrade.
+pub fn standalone_classic_compatibility() {
+    use astersql_meta_model::group_3::{JobVersion, set_job_ver_in_use};
+    set_job_ver_in_use(JobVersion::V2);
+    astersql_meta_model::SetGlobalIndexV1Supported(true);
+}
+
+/// Returns true only when all three Classic transitions are complete.
+pub fn detect_and_update_classic_compatibility_once(
+    store: &dyn astersql_kv::Storage,
+    registry: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Result<bool, String> {
+    use astersql_kv as kv;
+    use astersql_meta_model::group_3::{JobVersion, set_job_ver_in_use};
+    use astersql_sessionctx_vardef as vardef;
+
+    if !vardef::IsLegacyECDSASessionTokenDisabled()
+        && astersql_meta::legacy_ecdsa_session_token_disabled(
+            &kv::Context::default(),
+            store.GetSnapshot(kv::MaxVersion).as_ref(),
+        )
+        .map_err(|e| e.to_string())?
+    {
+        vardef::SetLegacyECDSASessionTokenDisabled(true);
+    }
+    let versions = registry()?;
+    let mut job_v2 = true;
+    let mut index_v1 = true;
+    let mut modern = !versions.is_empty();
+    for version in versions {
+        let parsed = version.split_once("-TiDB-").and_then(|(_, release)| {
+            semver::Version::parse(release.strip_prefix('v').unwrap_or(release)).ok()
+        });
+        let Some(v) = parsed else {
+            job_v2 = false;
+            index_v1 = false;
+            modern = false;
+            break;
+        };
+        let release = (v.major, v.minor, v.patch);
+        job_v2 &= release >= (8, 4, 0);
+        index_v1 &= release >= (8, 5, 6);
+        modern &= release >= (8, 5, 9);
+        if !job_v2 && !index_v1 {
+            break;
+        }
+    }
+    set_job_ver_in_use(if job_v2 {
+        JobVersion::V2
+    } else {
+        JobVersion::V1
+    });
+    astersql_meta_model::SetGlobalIndexV1Supported(index_v1);
+    if modern && !vardef::IsLegacyECDSASessionTokenDisabled() {
+        let ctx = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+        kv::RunInNewTxn(&ctx, store, true, |_, txn| {
+            astersql_meta::disable_legacy_ecdsa_session_token(txn)
+        })
+        .map_err(|e| e.to_string())?;
+        vardef::SetLegacyECDSASessionTokenDisabled(true);
+    }
+    Ok(job_v2 && index_v1 && vardef::IsLegacyECDSASessionTokenDisabled())
 }
