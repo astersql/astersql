@@ -464,3 +464,85 @@ fn port_d1f1bd2b2a_truncate_returns_request_id_order() {
         vec![100, 200]
     );
 }
+
+#[test]
+fn test_lock_tables_commit_2a6eb11() {
+    use crate::executor::{
+        ColumnInfo, Executor, ExecutorError, Ident, MemoryJobBackend, OnExist, TableInfo,
+    };
+
+    struct Restore(astersql_config::Config);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            astersql_config::store_global_config(self.0.clone());
+        }
+    }
+    let _restore = Restore((*astersql_config::get_global_config()).clone());
+    let mut ddl = Executor::new(MemoryJobBackend::default(), std::time::Duration::ZERO);
+    let mut session = SessionContext::default();
+    let target = Ident::new("test", "target");
+    let source = Ident::new("test", "source");
+    let table = |name| TableInfo::new(name, vec![ColumnInfo::integer("a")]);
+    ddl.create_schema(&mut session, "test", &[], None, OnExist::Error)
+        .unwrap();
+    let id = ddl
+        .create_table(&mut session, "test", table("target"), OnExist::Error)
+        .unwrap();
+    ddl.create_table(&mut session, "test", table("source"), OnExist::Error)
+        .unwrap();
+    ddl.lock_tables(&mut session, &[(target.clone(), TableLockType::Write)])
+        .unwrap();
+    let before = ddl.backend().history().len();
+    astersql_config::update_global(|config| config.maintenance_mode = true);
+    let lock = ddl.lock_tables(&mut session, &[(source.clone(), TableLockType::Write)]);
+    if astersql_config_kerneltype::IsClassic() {
+        lock.unwrap();
+        ddl.unlock_tables(&mut session).unwrap();
+        return;
+    }
+    assert_eq!(lock, Err(ExecutorError::MaintenanceMode));
+    assert_eq!(
+        session.locked_tables,
+        BTreeMap::from([(id, TableLockType::Write)])
+    );
+    assert_eq!(
+        ddl.schemas["test"].tables["target"].table_lock,
+        Some(TableLockType::Write)
+    );
+    assert_eq!(ddl.schemas["test"].tables["source"].table_lock, None);
+    let mut pending = job(0, DdlAction::CreateTable, JobState::None, ObjectState::None);
+    let error = ddl
+        .do_ddl_job_wrapper(&mut session, &mut pending)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "[executor:8277]During the maintenance window, DDL is currently unavailable. It will be available after maintenance finishes"
+    );
+    assert_eq!(pending.id, 0);
+    assert_eq!(session.ddl_job_id, None);
+    assert_eq!(
+        ddl.add_column(&mut session, &target, ColumnInfo::integer("b"), None, false),
+        Err(ExecutorError::MaintenanceMode)
+    );
+    assert_eq!(ddl.schemas["test"].tables["target"].columns.len(), 1);
+    assert_eq!(ddl.backend().history().len(), before);
+    ddl.unlock_tables(&mut session).unwrap();
+    assert!(session.locked_tables.is_empty());
+    assert_eq!(ddl.schemas["test"].tables["target"].table_lock, None);
+    assert_eq!(
+        ddl.backend().history().last().unwrap().action,
+        DdlAction::UnlockTable
+    );
+    assert_eq!(
+        ddl.lock_tables(&mut session, &[(target.clone(), TableLockType::Write)]),
+        Err(ExecutorError::MaintenanceMode)
+    );
+    assert!(session.locked_tables.is_empty());
+    session.in_restricted_sql = true;
+    ddl.add_column(&mut session, &target, ColumnInfo::integer("b"), None, false)
+        .unwrap();
+    session.in_restricted_sql = false;
+    astersql_config::update_global(|config| config.maintenance_mode = false);
+    ddl.drop_table(&mut session, &target, false, false).unwrap();
+    assert!(!ddl.table_exists(&target));
+}

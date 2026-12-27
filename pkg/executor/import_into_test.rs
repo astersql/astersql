@@ -848,3 +848,35 @@ fn TestNextGenS3ExternalID() {
         assert_eq!(plan_for_resolved_path(&processed), processed);
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaintenanceMode() {
+    use crate::import_into::open_import;
+
+    for nextgen in [false, true] {
+        for maintenance in [false, true] {
+            for restricted in [false, true] {
+                let mut opened = false;
+                let result = open_import::<String>(nextgen, maintenance, restricted, || {
+                    opened = true;
+                    Ok(())
+                });
+                if nextgen && maintenance && !restricted {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        "[executor:8277]During the maintenance window, IMPORT INTO is currently unavailable. It will be available after maintenance finishes"
+                    );
+                    assert!(!opened);
+                } else {
+                    result.unwrap();
+                    assert!(opened);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        open_import::<String>(true, true, true, || Err("child failed".into())),
+        Err("child failed".into())
+    );
+}

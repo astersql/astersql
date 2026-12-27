@@ -849,6 +849,7 @@ pub enum ExecutorError {
     InvisiblePrimaryKey,
     GlobalIndexNeedsPartition,
     Unsupported(String),
+    MaintenanceMode,
     /// 作业提交到后端失败。
     JobSubmit(String),
     /// 作业执行失败（后端返回错误）。
@@ -876,6 +877,11 @@ pub enum ExecutorError {
 
 impl std::fmt::Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if matches!(self, Self::MaintenanceMode) {
+            let error = astersql_util_dbterror_exeerrors::exeerrors::ErrMaintenanceMode
+                .GenWithStackByArgs(&["DDL".into()]);
+            return write!(f, "{error}");
+        }
         write!(f, "{self:?}")
     }
 }
@@ -973,6 +979,7 @@ impl JobBackend for MemoryJobBackend {
 /// 会话上下文：保存执行 DDL 时所需的会话级状态。
 #[derive(Clone, Debug)]
 pub struct SessionContext {
+    pub in_restricted_sql: bool,
     /// 当前正在执行的 SQL 语句文本。
     pub query: String,
     /// 客户端连接 ID。
@@ -1002,12 +1009,25 @@ pub struct SessionContext {
     pub last_ddl_sequence: u64,
 }
 
+// This executor edits its in-memory catalog before submitting a job. Check
+// before those edits as well as at the public job submission boundary.
+fn check_user_ddl_job_allowed(session: &SessionContext) -> Result<(), ExecutorError> {
+    if astersql_config_kerneltype::IsNextGen()
+        && astersql_config::get_global_config().maintenance_mode
+        && !session.in_restricted_sql
+    {
+        return Err(ExecutorError::MaintenanceMode);
+    }
+    Ok(())
+}
+
 impl Default for SessionContext {
     fn default() -> Self {
         Self {
             query: String::new(),
             connection_id: 0,
             killed: false,
+            in_restricted_sql: false,
             batch_tiflash_abort: false,
             shutting_down: false,
             ddl_job_id: None,
@@ -1110,6 +1130,7 @@ impl<B: JobBackend> Executor<B> {
             .map(String::as_str)
             .unwrap_or("utf8mb4_bin");
         let (charset, collation) = resolve_charset_collation(charset_options, default_collation)?;
+        check_user_ddl_job_allowed(session)?;
         let id = self.alloc_id();
         let info = SchemaInfo {
             id,
@@ -1140,6 +1161,7 @@ impl<B: JobBackend> Executor<B> {
         {
             return Ok(());
         }
+        check_user_ddl_job_allowed(session)?;
         schema.charset = charset.to_ascii_lowercase();
         schema.collation = collation.to_ascii_lowercase();
         let id = schema.id;
@@ -1164,6 +1186,7 @@ impl<B: JobBackend> Executor<B> {
     ) -> Result<(), ExecutorError> {
         let schema = self.schema_mut(name)?;
         // 指定 default 策略等价于清除策略。
+        check_user_ddl_job_allowed(session)?;
         schema.placement_policy = if ignore
             || policy
                 .as_ref()
@@ -1199,6 +1222,9 @@ impl<B: JobBackend> Executor<B> {
                 "[ddl:8267]Drop '{key}' database is forbidden"
             )));
         }
+        if self.schemas.contains_key(&key) {
+            check_user_ddl_job_allowed(session)?;
+        }
         let Some(schema) = self.schemas.remove(&key) else {
             return if if_exists {
                 session.notes.push(format!("schema {name} does not exist"));
@@ -1227,6 +1253,7 @@ impl<B: JobBackend> Executor<B> {
             return Err(ExecutorError::SchemaExists(schema.name));
         }
         let id = schema.id;
+        check_user_ddl_job_allowed(session)?;
         self.schemas.insert(key, schema);
         self.submit_simple_job(session, DdlAction::RecoverSchema, id, 0, BTreeMap::new())
     }
@@ -1262,6 +1289,7 @@ impl<B: JobBackend> Executor<B> {
                 _ => Err(ExecutorError::TableExists(table.name)),
             };
         }
+        check_user_ddl_job_allowed(session)?;
         if table.id == 0 {
             table.id = self.alloc_id();
         }
@@ -1329,6 +1357,9 @@ impl<B: JobBackend> Executor<B> {
         }
         let schema = self.schema_mut(&ident.schema)?;
         let key = ident.table.to_ascii_lowercase();
+        if schema.tables.contains_key(&key) {
+            check_user_ddl_job_allowed(session)?;
+        }
         let Some(table) = schema.tables.remove(&key) else {
             return if if_exists {
                 Err(ExecutorError::TableNotFound(ident.key()))
@@ -1365,6 +1396,7 @@ impl<B: JobBackend> Executor<B> {
                 ident.key()
             )));
         }
+        check_user_ddl_job_allowed(session)?;
         let new_id = self.alloc_id();
         let schema = self.schema_mut(&ident.schema)?;
         let table = schema
@@ -1418,6 +1450,7 @@ impl<B: JobBackend> Executor<B> {
             }
         }
         // 先整体摘除所有源表，再统一放到目标位置，保证批内原子性。
+        check_user_ddl_job_allowed(session)?;
         let mut moved = Vec::new();
         for (source, target) in renames {
             let schema = self.schema_mut(&source.schema)?;
@@ -1492,6 +1525,7 @@ impl<B: JobBackend> Executor<B> {
                 .map(|index| index + 1)
                 .ok_or_else(|| ExecutorError::ColumnNotFound(name.into()))?,
         };
+        check_user_ddl_job_allowed(session)?;
         table.columns.insert(position, column);
         let (schema_id, table_id) = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -1548,6 +1582,7 @@ impl<B: JobBackend> Executor<B> {
         {
             return Err(ExecutorError::Dependency(name.into()));
         }
+        check_user_ddl_job_allowed(session)?;
         table.columns.remove(index);
         let (schema_id, table_id) = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -1589,6 +1624,7 @@ impl<B: JobBackend> Executor<B> {
         }
         // 保留原列 ID，保证底层数据仍然可以按 ID 关联。
         new_column.id = table.columns[index].id;
+        check_user_ddl_job_allowed(session)?;
         table.columns[index] = new_column;
         let (schema_id, table_id) = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -1648,6 +1684,7 @@ impl<B: JobBackend> Executor<B> {
             DdlAction::AddIndex
         };
         let columnar = index.vector;
+        check_user_ddl_job_allowed(session)?;
         table.indexes.push(index);
         if columnar && table.tiflash_replica_count == 0 {
             table.tiflash_replica_count = 1;
@@ -1719,6 +1756,7 @@ impl<B: JobBackend> Executor<B> {
             }
         }
         let primary = index.primary;
+        check_user_ddl_job_allowed(session)?;
         table.indexes.remove(position);
         let (schema_id, table_id) = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -1757,6 +1795,7 @@ impl<B: JobBackend> Executor<B> {
         }) {
             return Err(ExecutorError::IndexExists(new_name.into()));
         }
+        check_user_ddl_job_allowed(session)?;
         table.indexes[source].name = new_name.into();
         let ids = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -1797,6 +1836,7 @@ impl<B: JobBackend> Executor<B> {
                 return Err(ExecutorError::ColumnNotFound(name.clone()));
             }
         }
+        check_user_ddl_job_allowed(session)?;
         table.foreign_keys.push(foreign_key);
         let ids = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -1821,6 +1861,7 @@ impl<B: JobBackend> Executor<B> {
             .iter()
             .position(|foreign_key| foreign_key.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| ExecutorError::ForeignKeyNotFound(name.into()))?;
+        check_user_ddl_job_allowed(session)?;
         table.foreign_keys.remove(index);
         let ids = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -1862,6 +1903,7 @@ impl<B: JobBackend> Executor<B> {
                 "duplicate partition".into(),
             ));
         }
+        check_user_ddl_job_allowed(session)?;
         table.partitions.extend(definitions);
         let ids = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -1902,6 +1944,7 @@ impl<B: JobBackend> Executor<B> {
             .filter(|part| wanted.contains(&part.name.to_ascii_lowercase()))
             .map(|part| part.id)
             .collect();
+        check_user_ddl_job_allowed(session)?;
         table
             .partitions
             .retain(|part| !wanted.contains(&part.name.to_ascii_lowercase()));
@@ -1946,6 +1989,7 @@ impl<B: JobBackend> Executor<B> {
         let normal_id = normal_table.id;
         let partition_id = partition.id;
         // 互换物理 ID：分区拿普通表的 ID，普通表拿分区的 ID。
+        check_user_ddl_job_allowed(session)?;
         self.table_mut(partitioned)?
             .partitions
             .iter_mut()
@@ -1982,6 +2026,7 @@ impl<B: JobBackend> Executor<B> {
         } else {
             new_base.max(table.auto_increment)
         };
+        check_user_ddl_job_allowed(session)?;
         table.auto_increment = adjusted;
         let ids = (table.schema_id, table.id);
         self.submit_simple_job(
@@ -2013,6 +2058,7 @@ impl<B: JobBackend> Executor<B> {
         if bits < table.max_shard_row_id_bits {
             return Err(ExecutorError::InvalidShardBits);
         }
+        check_user_ddl_job_allowed(session)?;
         table.shard_row_id_bits = bits;
         table.max_shard_row_id_bits = table.max_shard_row_id_bits.max(bits);
         let ids = (table.schema_id, table.id);
@@ -2044,6 +2090,7 @@ impl<B: JobBackend> Executor<B> {
         {
             return Ok(());
         }
+        check_user_ddl_job_allowed(session)?;
         if overwrite_columns {
             for column in &mut table.columns {
                 if matches!(column.kind, ColumnKind::String | ColumnKind::Blob) {
@@ -2105,6 +2152,7 @@ impl<B: JobBackend> Executor<B> {
                 "TiFlash unsupported table type".into(),
             ));
         }
+        check_user_ddl_job_allowed(session)?;
         table.tiflash_replica_count = count;
         if count == 0 {
             table.tiflash_available_ids.clear();
@@ -2195,6 +2243,7 @@ impl<B: JobBackend> Executor<B> {
                 if table.id == physical_id
                     || table.partitions.iter().any(|part| part.id == physical_id)
                 {
+                    check_user_ddl_job_allowed(session)?;
                     if available {
                         table.tiflash_available_ids.insert(physical_id);
                     } else {
@@ -2229,6 +2278,7 @@ impl<B: JobBackend> Executor<B> {
         ttl_column: Option<String>,
     ) -> Result<(), ExecutorError> {
         let table = self.table_mut(ident)?;
+        check_user_ddl_job_allowed(session)?;
         let mut actions = Vec::new();
         if let Some(comment) = comment {
             table.comment = validate_comment_length(&comment, 2048, &mut session.warnings);
@@ -2281,6 +2331,7 @@ impl<B: JobBackend> Executor<B> {
         session: &mut SessionContext,
         locks: &[(Ident, TableLockType)],
     ) -> Result<(), ExecutorError> {
+        check_user_ddl_job_allowed(session)?;
         for (ident, lock_type) in locks {
             let table = self.table_mut(ident)?;
             if table.table_lock.is_some() {
@@ -2370,6 +2421,9 @@ impl<B: JobBackend> Executor<B> {
         session: &mut SessionContext,
         job: &mut DdlJob,
     ) -> Result<(), ExecutorError> {
+        if job.action != DdlAction::UnlockTable {
+            check_user_ddl_job_allowed(session)?;
+        }
         validate_involving_schema(&job.involving_schema)?;
         set_ddl_job_query(session, job);
         let result = self.backend.submit(job).map_err(ExecutorError::JobSubmit)?;

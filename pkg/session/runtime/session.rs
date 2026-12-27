@@ -3546,6 +3546,12 @@ pub fn BootstrapCanonicalDomainWithDDL<G>(
             .storage_handle()
             .with_storage(|store| crate::session::init_legacy_ecdsa_session_token(store, true))?;
     }
+    // Bootstrap and upgrades submit internal DDL even during maintenance.
+    let maintenance = astersql_config_kerneltype::IsNextGen()
+        && astersql_config::get_global_config().maintenance_mode;
+    if maintenance {
+        session.SetInRestrictedSQL(true);
+    }
     init_bootstrap_dependent_tables(&domain, previous_bootstrap_version)?;
     if !was_bootstrapped {
         for database in ["mysql", "sys", "test"] {
@@ -3702,6 +3708,9 @@ pub fn BootstrapCanonicalDomainWithDDL<G>(
         domain
             .ddl_create_table("sys", table, true)
             .map_err(|error| session_error("persist sys.schema_unused_indexes view", error))?;
+    }
+    if maintenance {
+        session.SetInRestrictedSQL(false);
     }
     // Bootstrap may have inserted missing rows after constructing the session.
     // Refresh the authoritative catalog and its hooks before exposing it to the

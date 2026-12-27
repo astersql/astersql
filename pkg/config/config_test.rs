@@ -1202,3 +1202,45 @@ fn TestDisableGCConfig() {
         assert_eq!(settings["disable-gc"], expected);
     }
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaintenanceModeConfig() {
+    const ERROR: &str = "maintenance-mode can only be configured for nextgen TiDB";
+    assert!(!new_config().maintenance_mode);
+    assert_eq!(
+        serde_json::to_value(new_config()).unwrap()["maintenance-mode"],
+        false
+    );
+    let mut modes = vec![""];
+    if astersql_config_kerneltype::IsNextGen() {
+        modes.extend(["premium", "premium_reserved", "starter"]);
+    }
+    for mode in modes {
+        for enabled in [false, true] {
+            let mut input = format!("maintenance-mode = {enabled}\n");
+            if !mode.is_empty() {
+                input.push_str(&format!("deploy-mode = {mode:?}\n"));
+            }
+            let loaded = load_config(&input);
+            if astersql_config_kerneltype::IsClassic() {
+                assert!(loaded.unwrap_err().to_string().contains(ERROR));
+                let mut config = new_config();
+                config.maintenance_mode = enabled;
+                if enabled {
+                    assert!(config.valid().unwrap_err().to_string().contains(ERROR));
+                } else {
+                    config.valid().unwrap();
+                }
+            } else {
+                let mut config = loaded.unwrap();
+                config.valid().unwrap();
+                assert_eq!(config.maintenance_mode, enabled);
+                assert_eq!(
+                    serde_json::to_value(config).unwrap()["maintenance-mode"],
+                    enabled
+                );
+            }
+        }
+    }
+}

@@ -1102,6 +1102,8 @@ pub struct Config {
     /// 是否为 keyspace 激活模式（与 standby 互斥）。
     #[serde(rename = "keyspace-activate")]
     pub keyspace_activate_mode: bool,
+    /// NextGen 维护期间暂停接收用户持久化 DDL 和 IMPORT INTO。
+    pub maintenance_mode: bool,
     /// 错误消息扩展规则列表。
     pub error_msg_extension: Vec<ErrorMessageExtension>,
     /// 事务摘要配置。
@@ -1170,6 +1172,7 @@ impl Default for Config {
             isolation_read: IsolationRead::default(),
             standby: Standby::default(),
             keyspace_activate_mode: false,
+            maintenance_mode: false,
             error_msg_extension: Vec::new(),
             trx_summary: TrxSummary::default(),
             cse: Cse::default(),
@@ -1249,6 +1252,11 @@ impl Config {
         }
         loaded.token_limit = loaded.token_limit.min(MAX_TOKEN_LIMIT);
         // 以下配置项只在特定部署模式下允许出现，通过检查原始文本判断用户是否显式配置。
+        if document.contains_key("maintenance-mode") && !astersql_config_kerneltype::IsNextGen() {
+            return Err(message(
+                "maintenance-mode can only be configured for nextgen TiDB",
+            ));
+        }
         if document.contains_key("error-msg-extension") && !loaded.deploy_mode.is_starter() {
             return Err(message(
                 "error-msg-extension can only be configured when deploy-mode is starter",
@@ -1410,6 +1418,11 @@ impl Config {
             ));
         }
         self.keyspace_observability.Valid().map_err(message)?;
+        if self.maintenance_mode && !astersql_config_kerneltype::IsNextGen() {
+            return Err(message(
+                "maintenance-mode can only be configured for nextgen TiDB",
+            ));
+        }
         // 待机模式与 keyspace 激活模式互斥。
         if self.standby.standby_mode && self.keyspace_activate_mode {
             return Err(message(

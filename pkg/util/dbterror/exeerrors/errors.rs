@@ -248,6 +248,9 @@ pub static ErrLoadDataLocalUnsupportedOption: LazyLock<dbterror::Error> =
 pub static ErrLoadDataPreCheckFailed: LazyLock<dbterror::Error> =
     LazyLock::new(|| dbterror::ClassExecutor.NewStd(mysql::ErrLoadDataPreCheckFailed));
 
+pub static ErrMaintenanceMode: LazyLock<dbterror::Error> =
+    LazyLock::new(|| dbterror::ClassExecutor.NewStd(mysql::ErrMaintenanceMode));
+
 /// 单次读取的 key 数量超过上限。
 pub static ErrMaxKeysReadExceeded: LazyLock<dbterror::Error> =
     LazyLock::new(|| dbterror::ClassExecutor.NewStd(mysql::ErrMaxKeysReadExceeded));

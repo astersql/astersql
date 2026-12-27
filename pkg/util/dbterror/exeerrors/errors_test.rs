@@ -63,3 +63,16 @@ fn test_errors_commit_0a914c5() {
         "[executor:8183]refresh materialized view test.mv fast: input log baseline has changed; run COMPLETE refresh to rebuild it"
     );
 }
+
+#[test]
+fn test_errors_commit_2a6eb11() {
+    use crate::exeerrors::ErrMaintenanceMode;
+    for operation in ["DDL", "IMPORT INTO"] {
+        let error = ErrMaintenanceMode.FastGenByArgs(&[operation.into()]);
+        assert!(ErrMaintenanceMode.Equal(Some(&error)));
+        assert_eq!(
+            error.to_string(),
+            format!("[executor:8277]During the maintenance window, {operation} is currently unavailable. It will be available after maintenance finishes")
+        );
+    }
+}

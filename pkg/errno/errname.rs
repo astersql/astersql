@@ -1205,6 +1205,7 @@ pub static MySQLErrName: LazyLock<HashMap<u16, mysql::ErrMessage>> = LazyLock::n
         ErrModifyColumnReferencedByPartialCondition => mysql::Message("Cannot drop, change or modify column '%s': it is referenced in partial index '%s'", &[]),
         ErrCheckPartialIndexWithoutFastCheck =>        mysql::Message("Validation of partial indexes requires tidb_enable_fast_table_check=ON", &[]),
         ErrMaxKeysReadExceeded =>                      mysql::Message("tidb_max_keys_read limit exceeded", &[]),
+        ErrMaintenanceMode =>                         mysql::Message("During the maintenance window, %s is currently unavailable. It will be available after maintenance finishes", &[]),
 
         // TiKV/PD errors.
         // TiKV / PD / TiFlash 分布式存储层错误消息。

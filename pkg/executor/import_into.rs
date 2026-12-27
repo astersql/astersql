@@ -146,6 +146,17 @@ pub trait ImportIntoRuntime {
     ) -> Result<(), Self::Error>;
     /// 是否启用新一代导入内核（需额外计算资源参数）。
     fn next_generation_kernel(&self) -> bool;
+    fn in_restricted_sql(&self) -> bool {
+        false
+    }
+    /// Runtimes that defer opening their SELECT child to the pipeline need no setup.
+    fn open_select_executor(
+        &mut self,
+        _context: &mut Self::Context,
+        _child: &mut Self::SelectExecutor,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
     /// 按集群与文件规模估算导入资源参数。
     fn calculate_resource_parameters(
         &mut self,
@@ -274,6 +285,7 @@ pub struct ImportIntoExec<R: ImportIntoRuntime> {
     pub plan: R::Plan,
     pub table: R::Table,
     pub data_filled: bool,
+    opened: bool,
 }
 
 /// 构造尚未执行的导入执行器。
@@ -292,10 +304,42 @@ pub fn newImportIntoExec<R: ImportIntoRuntime>(
         plan,
         table,
         data_filled: false,
+        opened: false,
     }
 }
 
+pub(crate) fn open_import<E: From<String>>(
+    nextgen: bool,
+    maintenance: bool,
+    restricted: bool,
+    open_children: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    if nextgen && maintenance && !restricted {
+        let error = astersql_util_dbterror_exeerrors::exeerrors::ErrMaintenanceMode
+            .GenWithStackByArgs(&["IMPORT INTO".into()]);
+        return Err(error.to_string().into());
+    }
+    open_children()
+}
+
 impl<R: ImportIntoRuntime> ImportIntoExec<R> {
+    pub fn Open(&mut self, context: &mut R::Context) -> Result<(), R::Error> {
+        if self.opened {
+            return Ok(());
+        }
+        open_import(
+            self.runtime.next_generation_kernel(),
+            astersql_config::get_global_config().maintenance_mode,
+            self.runtime.in_restricted_sql(),
+            || match self.select_executor.as_mut() {
+                Some(child) => self.runtime.open_select_executor(context, child),
+                None => Ok(()),
+            },
+        )?;
+        self.opened = true;
+        Ok(())
+    }
+
     /// 执行导入：建计划、校验赋值、提交任务，必要时等待并填充作业信息。
     /// 若存在 SELECT 子执行器则走 `importFromSelect`。
     pub fn Next(
@@ -303,6 +347,8 @@ impl<R: ImportIntoRuntime> ImportIntoExec<R> {
         context: &mut R::Context,
         request: &mut R::Request,
     ) -> Result<(), R::Error> {
+        // Some callers drive Next directly. Admit only once per Open/Close cycle.
+        self.Open(context)?;
         self.runtime.grow_and_reset_request(request);
         if self.data_filled {
             return Ok(());
@@ -436,6 +482,7 @@ impl<R: ImportIntoRuntime> ImportIntoExec<R> {
         if let Some(controller) = &mut self.controller {
             self.runtime.close_controller(controller);
         }
+        self.opened = false;
         self.runtime.close_base_executor()
     }
 }

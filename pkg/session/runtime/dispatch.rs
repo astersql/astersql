@@ -1826,13 +1826,14 @@ impl ConcreteSession {
             || statement.as_any().is::<ast::DropResourceGroupStmt>();
         // REFRESH and PURGE are maintenance statements, even when their
         // internal execution creates or swaps a shadow table.
-        self.state.borrow_mut().last_execute_ddl = implicit_commit_ddl
+        let executes_ddl = implicit_commit_ddl
             || creates_local_temporary_table
             || statement.as_any().is::<ast::CreateMaterializedViewStmt>()
             || statement.as_any().is::<ast::AlterMaterializedViewStmt>()
             || statement.as_any().is::<ast::AlterMaterializedViewLogStmt>()
             || statement.as_any().is::<ast::DropMaterializedViewStmt>()
             || statement.as_any().is::<ast::DropMaterializedViewLogStmt>();
+        self.state.borrow_mut().last_execute_ddl = executes_ddl;
         struct StatementMDL<'a>(&'a ConcreteSession, bool);
         impl Drop for StatementMDL<'_> {
             fn drop(&mut self) {
@@ -2237,6 +2238,37 @@ impl ConcreteSession {
         {
             self.finish_transaction(true)?;
         }
+        // The concrete session also executes DDL directly against Domain, without
+        // passing through ddl::Executor. Keep admission after the implicit commit.
+        if astersql_config_kerneltype::IsNextGen()
+            && !self.state.borrow().in_restricted_sql
+            && astersql_config::get_global_config().maintenance_mode
+        {
+            let node = statement.as_any();
+            let persistent = (executes_ddl && !creates_local_temporary_table)
+                || node.is::<ast::CreateViewStmt>()
+                || node.is::<ast::CreatePlacementPolicyStmt>()
+                || node.is::<ast::AlterPlacementPolicyStmt>()
+                || node.is::<ast::DropPlacementPolicyStmt>()
+                || (node.is::<ast::LockTablesStmt>()
+                    && astersql_config::get_global_config().enable_table_lock);
+            let local_drop = node.downcast_ref::<ast::DropTableStmt>().is_some_and(|drop| {
+                let current = self.current_database();
+                drop.Tables.iter().all(|table| {
+                    let db = if table.Schema.L.is_empty() {
+                        &current
+                    } else {
+                        &table.Schema.L
+                    };
+                    self.local_temporary_table(db, &table.Name.L).is_some()
+                })
+            });
+            if persistent && !local_drop {
+                let error = astersql_util_dbterror_exeerrors::exeerrors::ErrMaintenanceMode
+                    .GenWithStackByArgs(&["DDL".into()]);
+                return Err(SessionError::with_source(error.to_string(), error));
+            }
+        }
         if let Some(create_database) = statement.as_any().downcast_ref::<ast::CreateDatabaseStmt>()
         {
             if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
@@ -2319,6 +2351,15 @@ impl ConcreteSession {
             }
             astersql_executor_importer::CheckImportTableTTL(&table)
                 .map_err(|error| SessionError::with_source(error.to_string(), error))?;
+            // File and query imports bypass ImportIntoExec::Open in this runtime.
+            if astersql_config_kerneltype::IsNextGen()
+                && astersql_config::get_global_config().maintenance_mode
+                && !self.state.borrow().in_restricted_sql
+            {
+                let error = astersql_util_dbterror_exeerrors::exeerrors::ErrMaintenanceMode
+                    .GenWithStackByArgs(&["IMPORT INTO".into()]);
+                return Err(SessionError::with_source(error.to_string(), error));
+            }
             if import.Select.is_some() {
                 return self.execute_import_query(import).map(Some);
             }
@@ -3938,7 +3979,13 @@ impl ConcreteSession {
                         "        └─TableFullScan cop[tikv] table:t1 keep order:false, stats:pseudo".to_owned(),
                     ])));
                 }
-                let select = child
+                // Plain EXPLAIN plans the SELECT source without opening an import.
+                let source = child
+                    .as_any()
+                    .downcast_ref::<ast::ImportIntoStmt>()
+                    .and_then(|import| import.Select.as_deref())
+                    .unwrap_or(child);
+                let select = source
                     .as_any()
                     .downcast_ref::<ast::SelectStmt>()
                     .ok_or_else(|| {

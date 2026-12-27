@@ -1208,6 +1208,7 @@ pub const ErrStorageClassInvalidSpec: u16 = 8271;
 pub const ErrModifyColumnReferencedByPartialCondition: u16 = 8272;
 pub const ErrCheckPartialIndexWithoutFastCheck: u16 = 8273;
 pub const ErrMaxKeysReadExceeded: u16 = 8274;
+pub const ErrMaintenanceMode: u16 = 8277;
 
 // [8800, 8900) are reserved for a downstream fork
 // 下游 fork 预留区间，本仓库不得在此范围新增错误码。
