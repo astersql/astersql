@@ -7,6 +7,9 @@ publish.workspace = true
 [dependencies]
 fs2 = "0.4"
 fail = { version = "0.5", features = ["failpoints"] }
+astersql-config = { path = "../../config" }
+astersql-ingestor-ingestctrl = { path = "../../ingestor/ingestctrl" }
+astersql-lightning-common = { path = "../../lightning/common" }
 astersql-util-dbterror = { path = "../../util/dbterror" }
 
 [lib]
@@ -17,16 +20,13 @@ go-package = "pkg/ddl/ingest"
 legacy-tasks = ["task-1001", "task-1002", "task-1004", "task-1544"]
 
 [target.'cfg(windows)'.dependencies]
-"astersql-config" = { package = "astersql-config", path = "../../config" }
 "astersql-ddl-logutil" = { package = "astersql-ddl-logutil", path = "../logutil" }
 "astersql-ddl-session" = { package = "astersql-ddl-session", path = "../session" }
 "astersql-ddl-util" = { package = "astersql-ddl-util", path = "../util" }
-"astersql-ingestor-ingestctrl" = { package = "astersql-ingestor-ingestctrl", path = "../../ingestor/ingestctrl" }
 "astersql-kv" = { package = "astersql-kv", path = "../../kv" }
 "astersql-lightning-backend" = { package = "astersql-lightning-backend", path = "../../lightning/backend" }
 "astersql-lightning-backend-encode" = { package = "astersql-lightning-backend-encode", path = "../../lightning/backend/encode" }
 "astersql-lightning-backend-kv" = { package = "astersql-lightning-backend-kv", path = "../../lightning/backend/kv" }
-"astersql-lightning-common" = { package = "astersql-lightning-common", path = "../../lightning/common" }
 "astersql-lightning-config" = { package = "astersql-lightning-config", path = "../../lightning/config" }
 "astersql-lightning-importdef" = { package = "astersql-lightning-importdef", path = "../../lightning/importdef" }
 "astersql-lightning-log" = { package = "astersql-lightning-log", path = "../../lightning/log" }
