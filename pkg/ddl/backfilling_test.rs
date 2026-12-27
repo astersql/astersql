@@ -821,3 +821,67 @@ fn modify_column_defers_dist_task_error_until_index_initialization() {
     );
     assert_eq!((env.loads, env.probes), (0, 0));
 }
+
+#[test]
+fn test_partial_index_standalone_transactional_merge() {
+    use astersql_meta_model::group_3::{
+        ACTION_ADD_INDEX, ACTION_ADD_PRIMARY_KEY, ACTION_MODIFY_COLUMN, DDLReorgMeta, Job,
+        ReorgType::*,
+    };
+    let _serial = COMMIT_D0_METRICS.lock().unwrap();
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            astersql_kv::StandAloneTiDB.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _restore =
+        Restore(astersql_kv::StandAloneTiDB.swap(true, std::sync::atomic::Ordering::Relaxed));
+    let mut env = CommitD0Environment {
+        uri: String::new(),
+        initialized: false,
+        disk_error: None,
+        loads: 0,
+        probes: 0,
+    };
+    for (standalone, action, fast, condition, allowed) in [
+        (true, ACTION_ADD_INDEX, true, "enabled = 1", true),
+        (true, ACTION_ADD_INDEX, true, "", true),
+        (true, ACTION_ADD_INDEX, false, "enabled = 1", false),
+        (true, ACTION_MODIFY_COLUMN, true, "enabled = 1", false),
+        (true, ACTION_ADD_PRIMARY_KEY, true, "enabled = 1", false),
+        (false, ACTION_ADD_INDEX, true, "enabled = 1", false),
+    ] {
+        astersql_kv::StandAloneTiDB.store(standalone, std::sync::atomic::Ordering::Relaxed);
+        let mut job = Job {
+            tp: action,
+            reorg_meta: Some(DDLReorgMeta {
+                IsFastReorg: fast,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut indexes = [astersql_meta_model::IndexInfo {
+            ConditionExprString: condition.into(),
+            ..Default::default()
+        }];
+        let result = crate::index::init_for_reorg_indexes(&mut env, &mut job, &mut indexes);
+        assert_eq!(
+            job.reorg_meta.unwrap().ReorgTp,
+            if fast {
+                ReorgTypeTxnMerge
+            } else {
+                ReorgTypeTxn
+            }
+        );
+        if allowed {
+            result.unwrap();
+            assert_eq!(
+                indexes[0].BackfillState,
+                astersql_meta_model::BackfillStateRunning
+            );
+        } else {
+            assert!(result.unwrap_err().contains("without fast reorg"));
+        }
+    }
+}

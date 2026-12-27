@@ -121,6 +121,16 @@ pub struct BackfillTaskContext {
     pub finish_ts: u64,
 }
 
+impl BackfillTaskContext {
+    /// Each transactional ADD INDEX scan visits every (row, index) pair,
+    /// including predicate misses and keys already present on replay.
+    pub fn index_row_count(&self, index_count: usize) -> i64 {
+        self.scan_count
+            .checked_div(index_count as i64)
+            .unwrap_or(self.added_count)
+    }
+}
+
 /// 整个回填任务执行完毕后的汇总结果。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BackfillResult {

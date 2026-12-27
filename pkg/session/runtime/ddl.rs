@@ -2414,8 +2414,15 @@ impl ConcreteSession {
                     })
             })
             .collect::<SessionResult<Vec<_>>>()?;
+        let condition = constraint
+            .Option
+            .as_ref()
+            .and_then(|option| option.Condition.as_ref());
         let mut seen = HashSet::new();
         for (_, row) in self.scan_registered_table(&table)? {
+            if condition.is_some_and(|expr| !row_matches_simple_where(&row, expr)) {
+                continue;
+            }
             let values = columns
                 .iter()
                 .map(|column| row.get(column).cloned().flatten())
@@ -4338,6 +4345,33 @@ impl ConcreteSession {
                         && astersql_sessionctx_vardef::EnableDistTask.Load()
                         && self.persistent_actions_enabled()
                         && constraint.Tp == ast::ConstraintType::Index;
+                    let condition = constraint
+                        .Option
+                        .as_ref()
+                        .and_then(|option| option.Condition.as_ref())
+                        .map(|condition| {
+                            astersql_ddl::BuildPartialIndexCondition(condition, &current_table)
+                                .map_err(|error| {
+                                    SessionError::new(format!(
+                                        "[ddl:8200]Unsupported DDL operation: {error}"
+                                    ))
+                                })
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    if !condition.is_empty()
+                        && kv::StandAloneTiDB.load(std::sync::atomic::Ordering::Relaxed)
+                        && astersql_ddl::index::initialized_disk_root().is_none()
+                    {
+                        astersql_ddl::index::check_partial_index_on_txn_merge(
+                            &current_table,
+                            &[astersql_meta_model::IndexInfo {
+                                ConditionExprString: condition.clone(),
+                                ..Default::default()
+                            }],
+                        )
+                        .map_err(SessionError::new)?;
+                    }
                     let _pending_write_index = if persistent_nextgen_index {
                         None
                     } else {
@@ -4374,6 +4408,7 @@ impl ConcreteSession {
                                     &statement.Table.Name.L,
                                     astersql_meta_model::IndexInfo {
                                         ID: astersql_tablecodec::TempIndexPrefix | index_id,
+                                        ConditionExprString: condition.clone(),
                                         Name: ast::NewCIStr(&constraint.Name),
                                         Table: current_table.Name.clone(),
                                         Columns: columns,
@@ -4928,21 +4963,6 @@ impl ConcreteSession {
                                 None,
                             )
                     };
-                    let condition = constraint
-                        .Option
-                        .as_ref()
-                        .and_then(|option| option.Condition.as_ref())
-                        .map(|condition| {
-                            astersql_ddl::BuildPartialIndexCondition(condition, &table).map_err(
-                                |error| {
-                                    SessionError::new(format!(
-                                        "[ddl:8200]Unsupported DDL operation: {error}"
-                                    ))
-                                },
-                            )
-                        })
-                        .transpose()?
-                        .unwrap_or_default();
                     let prepared_index = astersql_meta_model::IndexInfo {
                         ID: table
                             .Indices

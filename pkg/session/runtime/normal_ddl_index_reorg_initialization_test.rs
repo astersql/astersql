@@ -5,7 +5,7 @@ use astersql_ddl::job_worker::{JobLease, JobWorker, WorkerType};
 use astersql_meta_model::group_3::{DDLReorgMeta, Job, JobState, ReorgType};
 use std::sync::Mutex;
 
-static CONFIG: Mutex<()> = Mutex::new(());
+pub(super) static CONFIG: Mutex<()> = Mutex::new(());
 const DISK_FAULT: &str = "github.com/pingcap/tidb/pkg/ddl/ingest/mockIngestCheckEnvFailed";
 struct Lease;
 impl JobLease for Lease {

@@ -2226,9 +2226,15 @@ impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
         &mut self,
         request: astersql_ddl::backfilling::IndexBackfillBatch,
     ) -> Result<astersql_ddl::backfilling::BackfillTaskContext, String> {
-        self.concrete()
+        // The shared decoder counts source rows. Only the ADD INDEX worker
+        // reports scans per index, including filtered records with no KV.
+        let index_count = request.index_ids.len() as i64;
+        let mut batch = self
+            .concrete()
             .call(move |session| backfill_index_batch(session, request).map_err(sys_error))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        batch.scan_count *= index_count;
+        Ok(batch)
     }
     fn register_delete_ranges(
         &mut self,
@@ -2437,14 +2443,32 @@ pub(super) fn generate_index_backfill_records(
     {
         return Err("DDL backfill index is not in write reorganization".into());
     }
-    // Transactional add-index explicitly rejects partial indexes in Go.
     if !ingest
         && indexes
             .iter()
-            .any(|index| !index.ConditionExprString.is_empty())
+            .any(|idx| !idx.ConditionExprString.is_empty())
     {
-        return Err("[ddl:8200]Unsupported add partial index without fast reorg".into());
+        if !kv::StandAloneTiDB.load(std::sync::atomic::Ordering::Relaxed)
+            || indexes.iter().any(|idx| {
+                !idx.ConditionExprString.is_empty()
+                    && idx.BackfillState != astersql_meta_model::BackfillStateRunning
+            })
+        {
+            return Err("[ddl:8200]Unsupported add partial index without fast reorg".into());
+        }
+        astersql_ddl::index::check_partial_index_on_txn_merge(&table, &indexes)?;
     }
+    // Keep metadata and predicates aligned even when earlier indexes skip
+    // the row. Each emitted record carries its own index for unique checks.
+    let predicates = indexes
+        .iter()
+        .map(|index| {
+            (!index.ConditionExprString.is_empty())
+                .then(|| crate::dml_runtime::ParseGeneratedExpr(&index.ConditionExprString))
+                .transpose()
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     txn.SetOption(kv::Priority, Some(Box::new(request.task.priority)));
     txn.SetOption(
         kv::ResourceGroupName,
@@ -2567,14 +2591,12 @@ pub(super) fn generate_index_backfill_records(
                 row.insert(col.Name.L.clone(), value);
                 datums.insert(col.ID, datum);
             }
-            for index in &indexes {
-                if !index.ConditionExprString.is_empty() {
-                    let condition =
-                        crate::dml_runtime::ParseGeneratedExpr(&index.ConditionExprString)
-                            .map_err(|e| e.to_string())?;
-                    if !super::row_matches_simple_where(&row, &condition) {
-                        continue;
-                    }
+            for (index, predicate) in indexes.iter().zip(&predicates) {
+                if predicate
+                    .as_ref()
+                    .is_some_and(|expr| !super::row_matches_simple_where(&row, expr))
+                {
+                    continue;
                 }
                 let values =
                     if index.MVIndex || index.Columns.iter().any(|part| part.UseChangingType) {

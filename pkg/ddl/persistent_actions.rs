@@ -670,7 +670,25 @@ pub fn initialize_reorg_indexes(
     if indexes.is_empty() {
         return Ok(());
     }
-    crate::index::init_for_reorg_indexes(context.reorg_index_environment()?, job, indexes)
+    crate::index::init_for_reorg_indexes(context.reorg_index_environment()?, job, indexes)?;
+    if job.tp == ACTION_ADD_INDEX
+        && job.reorg_meta.as_ref().is_some_and(|meta| {
+            meta.ReorgTp == astersql_meta_model::group_3::ReorgType::ReorgTypeTxnMerge
+        })
+        && indexes
+            .iter()
+            .any(|index| !index.ConditionExprString.is_empty())
+    {
+        context.with_transaction(&mut |txn| {
+            let table = public_table(&astersql_meta::TransactionMutator::new(txn), job)?;
+            crate::index::check_partial_index_on_txn_merge(&table, indexes).map_err(|error| {
+                job.state = JobState::Cancelled;
+                error
+            })?;
+            Ok(Vec::new())
+        })?;
+    }
+    Ok(())
 }
 
 /// Resume the initialization phase using the action's prepared canonical indexes.

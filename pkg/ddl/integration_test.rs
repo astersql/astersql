@@ -547,3 +547,37 @@ fn test_job_version_and_global_index_v1_support_for_next_gen() {
         ],
     });
 }
+
+#[test]
+fn test_partial_index_timestamp_predicate() {
+    use astersql_meta_model::{ColumnInfo, IndexColumn, IndexInfo, TableInfo};
+    let mut ts = ColumnInfo::default();
+    ts.Name = astersql_meta_model::ast::NewCIStr("ts");
+    ts.SetType(astersql_parser_mysql::r#type::TypeTimestamp);
+    let mut k = ColumnInfo::default();
+    k.Name = astersql_meta_model::ast::NewCIStr("k");
+    let table = TableInfo {
+        Columns: vec![ts, k],
+        ..Default::default()
+    };
+    let check = |sql: &str, offset| {
+        let index = IndexInfo {
+            ConditionExprString: sql.into(),
+            AffectColumn: Some(vec![IndexColumn {
+                Offset: offset,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        crate::index::check_partial_index_on_txn_merge(&table, &[IndexInfo::default(), index])
+    };
+    for op in ["=", "!=", ">", "<", ">=", "<="] {
+        let error = check(&format!("ts {op} '2025-07-28 00:00:00'"), 0).unwrap_err();
+        assert!(error.contains("TIMESTAMP comparisons"), "{error}");
+    }
+    assert!(check("'2025-07-28 00:00:00' = ts", 0).is_err());
+    assert!(check("ts =", 0).is_err());
+    check("ts is null", 0).unwrap();
+    check("ts is not null", 0).unwrap();
+    check("k > 0", 1).unwrap();
+}

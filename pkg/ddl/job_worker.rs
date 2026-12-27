@@ -761,7 +761,11 @@ impl JobWorker {
             .ok_or("DDL reorg metadata missing")?;
         // Never silently route an ingest/DXF job through ordinary transactions.
         // The action retains responsibility for selecting/starting those backends.
-        if meta.IsDistReorg || meta.ReorgTp != ReorgType::ReorgTypeTxn {
+        let standalone_merge = meta.ReorgTp == ReorgType::ReorgTypeTxnMerge
+            && meta.IsFastReorg
+            && job.tp == astersql_meta_model::group_3::ACTION_ADD_INDEX
+            && astersql_kv::StandAloneTiDB.load(std::sync::atomic::Ordering::Relaxed);
+        if meta.IsDistReorg || (meta.ReorgTp != ReorgType::ReorgTypeTxn && !standalone_merge) {
             return Err("transaction worker cannot execute selected ingest/DXF backend".into());
         }
         if job.state != JobState::Running
@@ -899,7 +903,9 @@ impl JobWorker {
             result.total_added_count += context.added_count;
             result.total_scan_count += context.scan_count;
             merge_warnings_and_counts(&mut result.warnings, &mut result.warning_counts, &context);
-            reorg.runtime.increase_row_count(context.added_count);
+            reorg
+                .runtime
+                .increase_row_count(context.index_row_count(index_ids.len()));
             reorg
                 .runtime
                 .merge_warnings(&context.warnings, &context.warning_counts);

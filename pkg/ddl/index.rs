@@ -1296,6 +1296,58 @@ pub fn pick_job_backfill_type(
     Ok(selected)
 }
 
+/// Validate before publishing delete-only metadata, even on an empty table.
+/// SQL-built indexes can omit AffectColumn, so resolve the predicate operand
+/// from the AST in that case. The indexed key itself is irrelevant.
+pub fn check_partial_index_on_txn_merge(
+    table: &astersql_meta_model::TableInfo,
+    indexes: &[astersql_meta_model::IndexInfo],
+) -> Result<(), String> {
+    use astersql_parser_ast::ExprKind;
+    use astersql_parser_mysql::r#type::TypeTimestamp;
+    for index in indexes {
+        if index.ConditionExprString.is_empty() {
+            continue;
+        }
+        let affected = index.AffectColumn.as_deref().unwrap_or_default();
+        if !affected.is_empty() {
+            let mut timestamp = false;
+            for part in affected {
+                let col = table
+                    .Columns
+                    .get(part.Offset as usize)
+                    .ok_or("invalid partial index predicate column offset")?;
+                timestamp |= col.GetType() == TypeTimestamp;
+            }
+            if !timestamp {
+                continue;
+            }
+        }
+        let expr = astersql_util_generatedexpr::ParseExpression(&index.ConditionExprString)
+            .map_err(|error| error.to_string())?;
+        if matches!(expr.Kind, ExprKind::IsNull { .. }) {
+            continue;
+        }
+        if affected.is_empty() {
+            let ExprKind::Binary { L, R, .. } = &expr.Kind else {
+                return Err("invalid partial index predicate".into());
+            };
+            if ![&L.Kind, &R.Kind].iter().any(|kind| {
+                matches!(kind, ExprKind::Column(name) if table.Columns.iter().any(|col|
+                    col.Name.L == name.Name.L && col.GetType() == TypeTimestamp))
+            }) {
+                continue;
+            }
+        }
+        return Err(astersql_util_dbterror::ErrUnsupportedAddPartialIndex
+            .GenWithStackByArgs(&[
+                "TIMESTAMP comparisons with transactional backfill are not supported".into(),
+            ])
+            .to_string());
+    }
+    Ok(())
+}
+
 /// Go initForReorgIndexes, shared by index creation and changing-index reorg.
 pub fn init_for_reorg_indexes(
     environment: &mut dyn ReorgIndexEnvironment,
@@ -1337,13 +1389,15 @@ pub fn init_for_reorg_indexes(
             .to_string());
     }
     let selected = pick_job_backfill_type(environment, job)?;
-    if matches!(
-        selected,
-        astersql_meta_model::group_3::ReorgType::ReorgTypeTxn
-            | astersql_meta_model::group_3::ReorgType::ReorgTypeTxnMerge
-    ) && indexes
-        .iter()
-        .any(|index| !index.ConditionExprString.is_empty())
+    use astersql_meta_model::group_3::{ACTION_ADD_INDEX, ReorgType};
+    let standalone_merge = selected == ReorgType::ReorgTypeTxnMerge
+        && job.tp == ACTION_ADD_INDEX
+        && astersql_kv::StandAloneTiDB.load(std::sync::atomic::Ordering::Relaxed);
+    if selected != ReorgType::ReorgTypeIngest
+        && !standalone_merge
+        && indexes
+            .iter()
+            .any(|index| !index.ConditionExprString.is_empty())
     {
         return Err(astersql_util_dbterror::ErrUnsupportedAddPartialIndex
             .GenWithStackByArgs(&["add partial index without fast reorg is not supported".into()])

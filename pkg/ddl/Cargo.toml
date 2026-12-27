@@ -56,6 +56,7 @@ astersql-ddl-schemaver = { path = "schemaver" }
 "astersql-sessionctx-variable" = { package = "astersql-sessionctx-variable", path = "../sessionctx/variable" }
 "astersql-util-dbterror" = { package = "astersql-util-dbterror", path = "../util/dbterror" }
 "astersql-util-sqlescape" = { package = "astersql-util-sqlescape", path = "../util/sqlescape" }
+"astersql-util-generatedexpr" = { package = "astersql-util-generatedexpr", path = "../util/generatedexpr" }
 astersql-util-timeutil = { path = "../util/timeutil" }
 
 [features]
@@ -176,7 +177,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-util-execdetails" = { package = "astersql-util-execdetails", path = "../util/execdetails" }
 "astersql-util-filter" = { package = "astersql-util-filter", path = "../util/filter" }
 "astersql-util-gcutil" = { package = "astersql-util-gcutil", path = "../util/gcutil" }
-"astersql-util-generatedexpr" = { package = "astersql-util-generatedexpr", path = "../util/generatedexpr" }
 "astersql-util-generic" = { package = "astersql-util-generic", path = "../util/generic" }
 "astersql-util-hack" = { package = "astersql-util-hack", path = "../util/hack" }
 "astersql-util-intest" = { package = "astersql-util-intest", path = "../util/intest" }

@@ -6471,3 +6471,189 @@ mod internal_mdl {
         );
     }
 }
+
+struct StandaloneIndexGuard(bool, Option<std::path::PathBuf>);
+
+impl StandaloneIndexGuard {
+    fn install() -> Self {
+        Self(
+            astersql_kv::StandAloneTiDB.swap(true, Ordering::Relaxed),
+            astersql_ddl::index::replace_global_lightning_env_for_test(None),
+        )
+    }
+}
+
+impl Drop for StandaloneIndexGuard {
+    fn drop(&mut self) {
+        astersql_kv::StandAloneTiDB.store(self.0, Ordering::Relaxed);
+        astersql_ddl::index::replace_global_lightning_env_for_test(self.1.take());
+    }
+}
+
+#[test]
+fn test_partial_index_transactional_scan_progress() {
+    use astersql_meta_model::group_3::ReorgType::ReorgTypeTxnMerge;
+    let _serial = super::normal_ddl_index_reorg_initialization_test::CONFIG
+        .lock()
+        .unwrap();
+    let _standalone = StandaloneIndexGuard::install();
+    for mixed in [false, true] {
+        let (f, mut job, mut reorg) =
+            backfill_owner_fixture(true, "(1,'a'),(2,'a'),(3,'a'),(4,'b')");
+        let mut table = f.reader().get_table(f.db, f.table).unwrap().unwrap();
+        let index = table.Indices.iter_mut().find(|idx| idx.ID == 81).unwrap();
+        index.ConditionExprString = "id = 0".into();
+        let mut ids = vec![81];
+        if mixed {
+            let mut matching = index.clone();
+            matching.ID = 82;
+            matching.Name = astersql_meta_model::ast::NewCIStr("matching");
+            matching.ConditionExprString = "id = 1".into();
+            let mut normal = matching.clone();
+            normal.ID = 83;
+            normal.Name = astersql_meta_model::ast::NewCIStr("normal");
+            normal.Unique = false;
+            normal.ConditionExprString.clear();
+            table.Indices.extend([normal, matching]);
+            ids.extend([83, 82]);
+        }
+        let meta = job.reorg_meta.as_mut().unwrap();
+        meta.IsFastReorg = true;
+        meta.ReorgTp = astersql_meta_model::group_3::ReorgType::ReorgTypeNone;
+        meta.SetBatchSize(2);
+        let bytes = astersql_meta::encode_go_ddl_job(&mut job, false).unwrap();
+        let mut session = f.pool.acquire().unwrap();
+        session
+            .query(format!(
+                "UPDATE mysql.tidb_ddl_job SET job_meta=X'{}' WHERE job_id=89001",
+                hex(&bytes)
+            ))
+            .unwrap();
+        let mut worker = JobWorker::new(WorkerType::AddIndex);
+        let lease = backfill_election();
+        let indexes = table
+            .Indices
+            .iter()
+            .filter(|idx| ids.contains(&idx.ID))
+            .cloned()
+            .collect();
+        let initialized = worker
+            .initialize_persisted_index_reorg(&mut session, &lease, &mut job, &bytes, indexes)
+            .unwrap();
+        assert_eq!(job.reorg_meta.as_ref().unwrap().ReorgTp, ReorgTypeTxnMerge);
+        for index in initialized {
+            let slot = table.Indices.iter_mut().find(|idx| idx.ID == index.ID).unwrap();
+            *slot = index;
+        }
+        table_validation_seed(&f, &table);
+        let result = worker
+            .run_transactional_index_backfill(&mut session, &lease, &job, &mut reorg, &ids)
+            .unwrap();
+        assert_eq!(result.total_scan_count, 4 * ids.len() as i64);
+        assert_eq!(result.total_added_count, if mixed { 5 } else { 0 });
+        assert_eq!(reorg.runtime.row_count(), 4);
+        assert_eq!(reorg.info.start_key, reorg.info.end_key);
+        assert!(backfill_owner_entries(&f).is_empty());
+    }
+}
+
+#[test]
+fn test_partial_index_standalone_merge_dml_and_timestamp() {
+    let _serial = super::normal_ddl_index_reorg_initialization_test::CONFIG
+        .lock()
+        .unwrap();
+    let _standalone = StandaloneIndexGuard::install();
+    let f = Fixture::new();
+    let sql = f.pool.acquire().unwrap();
+    for statement in [
+        "use test",
+        "set tidb_enable_fast_table_check = on",
+        "set tidb_ddl_enable_fast_reorg = on",
+        "create table standalone_idx (id int primary key, b int)",
+        "insert into standalone_idx values (1,10),(2,10),(3,10),(4,20)",
+        "alter table standalone_idx add column enabled int default 1",
+        "update standalone_idx set enabled = 0 where id = 2",
+        "update standalone_idx set enabled = null where id = 3",
+    ] {
+        sql.query(statement).unwrap();
+    }
+    let pool = f.pool.clone();
+    let ran = Arc::new(AtomicBool::new(false));
+    let observed = ran.clone();
+    let hook = astersql_testkit_testfailpoint::enable_concurrent_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge",
+        move || {
+            pool.acquire().unwrap().query(
+                "update test.standalone_idx set b = b + 20, enabled = 1 - enabled where id in (2,4)"
+            ).unwrap();
+            observed.store(true, Ordering::Release);
+        },
+    );
+    sql.query("create unique index idx_partial on standalone_idx(b) where enabled = 1")
+        .unwrap();
+    drop(hook);
+    assert!(ran.load(Ordering::Acquire));
+    sql.query("create index idx_normal on standalone_idx(b)")
+        .unwrap();
+    sql.query("create index idx_sparse on standalone_idx(b) where enabled = 2")
+        .unwrap();
+    assert_eq!(sql.query("admin show ddl jobs 1").unwrap()[0][7], "4");
+    sql.query("alter table standalone_idx add index idx_empty(b) where enabled = 2, add index idx_mixed(id)").unwrap();
+    assert_eq!(sql.query("admin show ddl jobs 1").unwrap()[0][7], "4");
+    sql.query("admin check table standalone_idx").unwrap();
+    for b in [10, 30] {
+        let error = sql
+            .query(format!("insert into standalone_idx values (5,{b},1)"))
+            .unwrap_err();
+        assert!(error.contains("1062"), "{error}");
+    }
+    sql.query("insert into standalone_idx values (5,20,1),(6,10,0)")
+        .unwrap();
+
+    sql.query("set time_zone = '+00:00'").unwrap();
+    sql.query("create table standalone_ts (id int primary key, k int, ts timestamp null)")
+        .unwrap();
+    sql.query("insert into standalone_ts values (1,10,'2025-07-28 00:00:00')")
+        .unwrap();
+    sql.query("set time_zone = '+08:00'").unwrap();
+    for predicate in [
+        "ts = '2025-07-28 00:00:00'",
+        "ts != '2025-07-28 00:00:00'",
+        "ts > '2025-07-28 00:00:00'",
+        "ts < '2025-07-28 00:00:00'",
+        "ts >= '2025-07-28 00:00:00'",
+        "ts <= '2025-07-28 00:00:00'",
+        "'2025-07-28 00:00:00' = ts",
+    ] {
+        let error = sql
+            .query(format!(
+                "create unique index idx_ts on standalone_ts(k) where {predicate}"
+            ))
+            .unwrap_err();
+        assert!(error.contains("TIMESTAMP comparisons"), "{error}");
+    }
+    sql.query("create table standalone_ts_empty like standalone_ts")
+        .unwrap();
+    let error = sql
+        .query(
+            "alter table standalone_ts_empty add index idx_ts(k) where ts = '2025-07-28 00:00:00'",
+        )
+        .unwrap_err();
+    assert!(error.contains("TIMESTAMP comparisons"), "{error}");
+    sql.query("insert into standalone_ts values (2,10,null)")
+        .unwrap();
+    sql.query("create unique index idx_not_null on standalone_ts(k) where ts is not null")
+        .unwrap();
+    sql.query("create unique index idx_null on standalone_ts(k) where ts is null")
+        .unwrap();
+    sql.query("create index idx_ts_key on standalone_ts(ts) where k > 0")
+        .unwrap();
+    sql.query("set time_zone = '+00:00'").unwrap();
+    for value in ["'2025-07-28 00:00:00'", "null"] {
+        let error = sql
+            .query(format!("insert into standalone_ts values (3,10,{value})"))
+            .unwrap_err();
+        assert!(error.contains("1062"), "{error}");
+    }
+    sql.query("admin check table standalone_ts").unwrap();
+}
