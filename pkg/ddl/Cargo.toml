@@ -28,6 +28,7 @@ astersql-table = { path = "../table" }
 astersql-types = { path = "../types" }
 astersql-metrics = { path = "../metrics" }
 astersql-ddl-ingest = { path = "ingest" }
+astersql-domain-infosync = { path = "../domain/infosync" }
 astersql-dxf-framework-handle = { path = "../dxf/framework/handle" }
 "astersql-distsql-context" = { package = "astersql-distsql-context", path = "../distsql/context" }
 astersql-ddl-placement = { path = "placement" }
@@ -103,7 +104,6 @@ astersql-store-mockstore-mockstorage = { path = "../store/mockstore/mockstorage"
 "astersql-ddl-util" = { package = "astersql-ddl-util", path = "util" }
 "astersql-distsql" = { package = "astersql-distsql", path = "../distsql" }
 "astersql-domain-affinity" = { package = "astersql-domain-affinity", path = "../domain/affinity" }
-"astersql-domain-infosync" = { package = "astersql-domain-infosync", path = "../domain/infosync" }
 "astersql-dxf-framework-dxfmetric" = { package = "astersql-dxf-framework-dxfmetric", path = "../dxf/framework/dxfmetric" }
 "astersql-dxf-framework-handle" = { package = "astersql-dxf-framework-handle", path = "../dxf/framework/handle" }
 "astersql-dxf-framework-metering" = { package = "astersql-dxf-framework-metering", path = "../dxf/framework/metering" }
