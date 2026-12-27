@@ -3898,6 +3898,38 @@ fn masking_diagnostic_keeps_identifiers_and_retry_mark_only() {
 }
 
 #[test]
+fn masking_planned_kv_select_applies_policy_to_projected_column() {
+    use astersql_executor_sortexec::{Row, SortValue};
+
+    let f = Fixture::new();
+    let _service = install_service(&f);
+    let session = super::ConcreteSession::new(f.domain.clone());
+    session
+        .execute("INSERT INTO test.normal_ddl_target VALUES (1,'abc')")
+        .unwrap();
+    session
+        .execute(
+            "CREATE MASKING POLICY p ON test.normal_ddl_target(payload) AS MASK_FULL(payload) ENABLE",
+        )
+        .unwrap();
+    let snapshot = f
+        .domain
+        .storage_handle()
+        .with_storage(|store| store.GetSnapshot(store.CurrentVersion("global").unwrap()));
+    let result = session
+        .ExecutePlannedKVSelect(
+            "SELECT payload FROM test.normal_ddl_target",
+            f.domain.info_schema(),
+            snapshot.as_ref(),
+        )
+        .unwrap();
+    assert_eq!(
+        result.Rows,
+        vec![Row(vec![SortValue::Bytes(b"XXX".to_vec())])]
+    );
+}
+
+#[test]
 fn masking_computed_projection_and_session_branch_rebind() {
     let f = Fixture::new();
     let _service = install_service(&f);

@@ -2250,7 +2250,9 @@ impl ConcreteSession {
             )
             .map_err(|error| session_error("optimize SELECT", error))?;
             let physical = if masked {
-                self.physical_masking_projection(physical, statement.as_ref())?
+                statement
+                    .with_node(|node| self.physical_masking_projection(physical, node))
+                    .ok_or_else(|| SessionError::new("planned SELECT AST is unavailable"))??
             } else {
                 physical
             };
