@@ -143,6 +143,36 @@ fn reload(source: &RowDataSource) -> MySQLPrivilege {
 #[serial(privileges)]
 /// 表级权限校验。
 fn TestCheckTablePrivilege() {
+    {
+        let mut source = RowDataSource::default();
+        source.user = vec![user_row("localhost", "delete_join", &[])];
+        source.db = vec![db_row(
+            "localhost",
+            "delete_priv_a",
+            "delete_join",
+            &["select", "delete"],
+        )];
+        let handle = load(source.clone());
+        let user = auth_as(&handle, "delete_join", "localhost");
+        let allowed = |db: &str, privilege| user.RequestVerification(&[], db, "t", "", privilege);
+        assert!(allowed("delete_priv_a", DeletePriv));
+        assert!(allowed("delete_priv_a", SelectPriv));
+        assert!(!allowed("delete_priv_b", SelectPriv));
+        source.db.push(db_row(
+            "localhost",
+            "delete_priv_b",
+            "delete_join",
+            &["select"],
+        ));
+        handle.merge(reload(&source));
+        assert!(allowed("delete_priv_b", SelectPriv));
+        assert!(!allowed("delete_priv_b", DeletePriv));
+        source.db[0] = db_row("localhost", "delete_priv_a", "delete_join", &["delete"]);
+        handle.merge(reload(&source));
+        assert!(allowed("delete_priv_a", DeletePriv));
+        assert!(!allowed("delete_priv_a", SelectPriv));
+    }
+
     let mut source = RowDataSource::default();
     source.user = vec![
         user_row("localhost", "test1", &[]),

@@ -5843,6 +5843,11 @@ impl ConcreteSession {
         if target_sources.is_empty() {
             return Err(SessionError::new("DELETE join has no target table"));
         }
+        if self.sql_dialect() == ast::SqlDialect::MySQL {
+            for target in &target_sources {
+                self.check_delete_target_privilege(target)?;
+            }
+        }
         let flags = self.dml_type_flags();
         let joined = self.execute_insert_select_join(&table_refs.TableRefs)?;
         let mut joined_rows = Vec::new();

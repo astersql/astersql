@@ -221,6 +221,20 @@ pub struct UpdateStmt {
     pub limit: Option<LimitClause>,
     pub ignore: bool,
 }
+/// Only an unqualified base table can omit SELECT. ON and USING read
+/// joined tables even when there is no WHERE or ORDER BY.
+pub fn delete_requires_select(statement: &crate::ast::DeleteStmt) -> bool {
+    statement.Where.is_some()
+        || !statement.Order.is_empty()
+        || statement.Using.is_some()
+        || !statement.TableRefs.as_ref().is_some_and(|refs| {
+            refs.TableRefs.Right.is_none()
+                && matches!(refs.TableRefs.Left.as_deref(),
+                    Some(crate::ast::ResultSetNode::TableSource(source))
+                        if source.QuerySource.is_none() && source.FunctionSource.is_none())
+        })
+}
+
 /// DELETE 语句：源、目标表、WHERE/ORDER/LIMIT。
 #[derive(Clone, Debug)]
 pub struct DeleteStmt {
@@ -1827,6 +1841,12 @@ impl PlanBuilder {
         }
         if let Some(limit) = &delete.limit {
             plan = self.buildLimit(plan, limit)?;
+        }
+        if delete.where_clause.is_none()
+            && delete.order_by.is_empty()
+            && matches!(&delete.source, ResultSet::Table(_))
+        {
+            self.popVisitInfo(1);
         }
         let positions = pruneAndBuildColPositionInfoForDelete(&delete.tables, &plan)?;
         let mut delete_plan = PlanNode::new(PlanKind::Other("Delete".into()));

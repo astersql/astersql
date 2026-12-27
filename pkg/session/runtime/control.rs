@@ -3987,6 +3987,21 @@ impl ConcreteSession {
                 collect_physical_table_sources(right, &mut sources);
             }
         }
+        if self.sql_dialect() == ast::SqlDialect::MySQL {
+            if astersql_planner_core::logical_plan_builder::delete_requires_select(statement) {
+                for source in &sources {
+                    let db = if source.Source.Schema.L.is_empty() {
+                        self.current_database()
+                    } else {
+                        source.Source.Schema.L.clone()
+                    };
+                    self.check_cached_select_privilege(&db, &source.Source.Name.L)?;
+                }
+            }
+            if let [source] = sources.as_slice() {
+                self.check_delete_target_privilege(source)?;
+            }
+        }
         if sources.len() > 1 {
             return self.execute_relational_join_delete(statement);
         }
@@ -4004,6 +4019,41 @@ impl ConcreteSession {
             return self.apply_session_kv_mutations("Delete", Vec::new(), 0);
         }
         self.apply_session_kv_mutations("Delete", vec![(plan.Key, None)], 1)
+    }
+
+    pub(super) fn check_delete_target_privilege(
+        &self,
+        source: &ast::TableSource,
+    ) -> SessionResult<()> {
+        let (Some(user), Some(host)) = (
+            self.login_user.as_deref(),
+            self.authenticated_host.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let db = if source.Source.Schema.L.is_empty() {
+            self.current_database()
+        } else {
+            source.Source.Schema.L.clone()
+        };
+        let table = &source.Source.Name.L;
+        if runtime_privilege_handle(&self.domain)
+            .Get()
+            .RequestVerification(
+                &self.active_roles.borrow(),
+                user,
+                host,
+                &db,
+                table,
+                "",
+                astersql_privilege_privileges::DeletePriv,
+            )
+        {
+            return Ok(());
+        }
+        Err(SessionError::new(format!(
+            "[planner:1142]DELETE command denied to user '{user}'@'{host}' for table '{table}'"
+        )))
     }
 
     /// 构造 DML EXPLAIN 结果集。

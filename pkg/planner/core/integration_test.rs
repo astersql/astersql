@@ -5475,3 +5475,84 @@ fn TestUnionAllCorrelatedQuantifiedPredicate() {
         assert_eq!(plan.schema().Len(), 1, "{sql}");
     }
 }
+
+#[test]
+fn test_build_delete_commit_31134f3() {
+    use crate::planbuilder::Privilege;
+    for (sql, reads) in [
+        ("delete from t", vec![]),
+        ("delete a from (t a)", vec![]),
+        ("delete from a using (t a)", vec![]),
+        ("delete from t where id=1", vec!["t"]),
+        ("delete from t order by id", vec!["t"]),
+        ("delete a from t a join s b on a.id=b.id", vec!["t", "s"]),
+        ("delete a from s b join t a using(id)", vec!["s", "t"]),
+        ("delete a from (t a join t b on a.id=b.id)", vec!["t", "t"]),
+    ] {
+        let context =
+            integration_plan_context(&[kv_dependency::StoreType::TiKV], "tikv", false, false);
+        let statement =
+            crate::ast::NodeRef::new(parser_dependency::New().ParseOneStmt(sql, "", "").unwrap());
+        let (mut builder, _) = crate::NewPlanBuilder()
+            .withDataSourceProvider(Arc::new(IntegrationStatsProvider {
+                row_count: 1_000.0,
+                pseudo: true,
+                apply_isolation_filter: true,
+            }))
+            .Init(
+                context,
+                integration_multi_info_schema(&["t", "s"], false, None, &[]),
+                hint_dependency::NewQBHintHandler(None),
+            );
+        builder
+            .BuildNodeRef(crate::context::TODO(), &statement)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let tables = |privilege: Privilege| {
+            builder
+                .GetVisitInfo()
+                .iter()
+                .filter(|visit| visit.privilege.as_ref() == Some(&privilege))
+                .map(|visit| visit.table.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tables(Privilege::Select), reads, "{sql}");
+        assert_eq!(tables(Privilege::Delete), ["t"], "{sql}");
+    }
+}
+
+#[test]
+fn test_build_delete_commit_31134f3_typed_visits() {
+    use crate::logical_plan_builder::{DeleteStmt, JoinSpec, ResultSet};
+    use crate::planbuilder::{NewPlanBuilder, Privilege};
+    let mut builder = NewPlanBuilder(&[]);
+    let source = typed_table_source(typed_table("t", &["id"]));
+    let mut delete = DeleteStmt {
+        source: source.clone(),
+        tables: vec![9000],
+        where_clause: None,
+        order_by: Vec::new(),
+        limit: None,
+        ignore: false,
+    };
+    builder.buildResultSetNode(&source, false).unwrap();
+    builder.buildDelete(&delete).unwrap();
+    assert_eq!(builder.GetVisitInfo().len(), 1);
+    delete.source = ResultSet::Join(JoinSpec {
+        join_type: crate::task::JoinType::Inner,
+        left: Box::new(source),
+        right: Box::new(typed_table_source(typed_table("s", &["id"]))),
+        on: vec![crate::task::Expression::default()],
+        using_columns: Vec::new(),
+        natural: false,
+        lateral: false,
+        straight: false,
+    });
+    builder.buildDelete(&delete).unwrap();
+    let reads = builder
+        .GetVisitInfo()
+        .iter()
+        .filter(|visit| visit.privilege == Privilege::Select)
+        .map(|visit| visit.table.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(reads, ["t", "t", "s"]);
+}

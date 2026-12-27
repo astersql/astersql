@@ -812,10 +812,18 @@ fn apply_general_rule(
                     .and_then(|item| item.downcast_ref::<bool>())
                     .copied()
                     .unwrap_or(false),
-                IsMultiTable: using_clause && !is_postgresql_using,
+                IsMultiTable: !is_postgresql_using,
                 BeforeFrom: before_from,
                 Tables: if is_postgresql_using {
                     Vec::new()
+                } else if before_from {
+                    // TableAliasRefList produces names, unlike DeleteUsingTargetList.
+                    rhs[rhs_len - tables_back]
+                        .item
+                        .as_deref()
+                        .and_then(|item| item.downcast_ref::<Vec<parser_ast::TableName>>())
+                        .cloned()
+                        .ok_or(1isize)?
                 } else {
                     targets.iter().map(|target| target.Source.clone()).collect()
                 },

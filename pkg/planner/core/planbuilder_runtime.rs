@@ -1337,6 +1337,7 @@ impl PlanBuilder {
         };
         let previous_delete = self.inDeleteStmt;
         let previous_update_read = self.isForUpdateRead;
+        let visit_start = self.visitInfo.len();
         self.inDeleteStmt = true;
         self.isForUpdateRead = true;
         let result =
@@ -1348,6 +1349,7 @@ impl PlanBuilder {
         #[derive(Clone)]
         /// DeleteSource：计划构建相关符号（对齐 Go 同名定义）。
         struct DeleteSource {
+            db: String,
             info: expression::model::TableInfo,
             alias: String,
             columns: Vec<expression::Column>,
@@ -1362,6 +1364,7 @@ impl PlanBuilder {
                         .collect()
                 });
                 out.push(DeleteSource {
+                    db: source.DBName.L.clone(),
                     info: source.TableInfo.Clone(),
                     alias: source
                         .TableAsName
@@ -1378,6 +1381,12 @@ impl PlanBuilder {
 
         let mut sources = Vec::new();
         collect_sources(logical.as_ref(), &mut sources);
+        if !crate::logical_plan_builder::delete_requires_select(statement)
+            && self.visitInfo.len() == visit_start + 1
+            && self.visitInfo[visit_start].privilege == Some(crate::planbuilder::Privilege::Select)
+        {
+            self.visitInfo.pop();
+        }
         let explicit_targets = statement
             .Tables
             .iter()
@@ -1399,6 +1408,26 @@ impl PlanBuilder {
         let mut layouts = Vec::new();
         let mut output_offset = 0usize;
         for source in &sources {
+            let error = self.ctx.GetSessionVars().User.as_ref().map(|user| {
+                plannererrors::ErrTableaccessDenied
+                    .FastGenByArgs(&[
+                        "DELETE".into(),
+                        user.auth_username.clone().into(),
+                        user.auth_hostname.clone().into(),
+                        source.info.Name.L.clone().into(),
+                    ])
+                    .into()
+            });
+            self.visitInfo.push(VisitInfo {
+                privilege: Some(crate::planbuilder::Privilege::Delete),
+                db: source.db.clone(),
+                table: source.info.Name.L.clone(),
+                column: String::new(),
+                error,
+                alterWritable: false,
+                dynamicPrivs: Vec::new(),
+                dynamicWithGrant: false,
+            });
             let partitioned = source.info.Partition.is_some();
             let mut local_offsets = std::collections::BTreeSet::new();
             if partitioned {

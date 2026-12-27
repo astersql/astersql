@@ -514,10 +514,22 @@ pub fn PlanDelete(statement: &ast::DeleteStmt) -> SessionResult<DeletePlan> {
         }
         _ => String::new(),
     };
+    // DELETE a FROM t a and DELETE FROM a USING t a have one physical
+    // source. table_name above already rejected joins.
     if statement.IsMultiTable {
-        return Err(SessionError::new(
-            "multi-table DELETE requires the full executor",
-        ));
+        let Some(ast::ResultSetNode::TableSource(source)) = table.TableRefs.Left.as_deref() else {
+            return Err(SessionError::new("expected one physical table"));
+        };
+        let name = if source.AsName.L.is_empty() {
+            &source.Source.Name.L
+        } else {
+            &source.AsName.L
+        };
+        if !matches!(statement.Tables.as_slice(), [target]
+            if &target.Name.L == name && (target.Schema.L.is_empty() || target.Schema.L == Schema))
+        {
+            return Err(SessionError::new("DELETE target is not in table references"));
+        }
     }
     if Table == SESSION_KV_TABLE && (!statement.Order.is_empty() || statement.Limit.is_some()) {
         return Err(SessionError::new(

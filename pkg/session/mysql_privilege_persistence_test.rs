@@ -429,3 +429,89 @@ fn mysql_alter_user_require_mutations_are_atomic() {
         vec![vec!["Y".to_owned()]]
     );
 }
+
+#[test]
+fn delete_join_privileges() {
+    let (domain, admin) = CreateAnalyzeSession().unwrap();
+    for sql in [
+        "create database delete_priv_a",
+        "create database delete_priv_b",
+        "create table delete_priv_a.t(id int)",
+        "create table delete_priv_b.t(id int)",
+        "insert into delete_priv_a.t values (1)",
+        "insert into delete_priv_b.t values (1)",
+        "create user 'delete_join'@'localhost'",
+        "grant select,delete on delete_priv_a.* to 'delete_join'@'localhost'",
+    ] {
+        execute(&admin, sql);
+    }
+    let login = || {
+        let mut user = ConcreteSession::new(Arc::clone(&domain));
+        user.AuthenticateUserForTest(&identity("delete_join", "localhost"))
+            .unwrap();
+        user
+    };
+    let denied = |user: &ConcreteSession, sql: &str| {
+        let error = user.execute(sql).err().expect("expected SELECT denial");
+        assert!(
+            error.to_string().contains("[planner:1142]SELECT"),
+            "{sql}: {error}"
+        );
+    };
+    let join = "delete a from delete_priv_a.t a join delete_priv_b.t b on a.id=b.id";
+    for sql in [
+        "delete a from delete_priv_a.t a join delete_priv_b.t b where a.id=b.id",
+        join,
+        "delete a from delete_priv_a.t a join delete_priv_b.t b using(id)",
+        "delete a from (delete_priv_a.t a join delete_priv_b.t b on a.id=b.id)",
+        "delete a from delete_priv_b.t b join delete_priv_a.t a on a.id=b.id",
+    ] {
+        let user = login();
+        execute(&user, "begin");
+        denied(&user, sql);
+        execute(&user, "rollback");
+    }
+    let user = login();
+    let delete_one = |sql: &str| {
+        execute(&user, "begin");
+        execute(&user, sql);
+        assert_eq!(user.LastDmlReport().unwrap().AffectedRows, 1, "{sql}");
+        execute(&user, "rollback");
+    };
+    execute(
+        &admin,
+        "grant select on delete_priv_b.* to 'delete_join'@'localhost'",
+    );
+    delete_one(join);
+    let error = user
+        .execute("delete b from delete_priv_a.t a join delete_priv_b.t b on a.id=b.id")
+        .err()
+        .expect("SELECT on b does not grant DELETE");
+    assert!(
+        error.to_string().contains("[planner:1142]DELETE"),
+        "{error}"
+    );
+    execute(
+        &admin,
+        "revoke select on delete_priv_a.* from 'delete_join'@'localhost'",
+    );
+    execute(&user, "set tidb_opt_fix_control='52592:ON'");
+    for sql in [
+        "delete from delete_priv_a.t",
+        "delete a from delete_priv_a.t a",
+        "delete from a using delete_priv_a.t a",
+        "delete a from (delete_priv_a.t a)",
+        "delete from a using (delete_priv_a.t a)",
+    ] {
+        delete_one(sql);
+    }
+    denied(
+        &user,
+        "delete a from delete_priv_a.t a join delete_priv_a.t b on a.id=b.id",
+    );
+    denied(&user, "delete from delete_priv_a.t order by id");
+    assert_eq!(
+        rows(&admin, "select * from delete_priv_a.t"),
+        vec![vec!["1".to_owned()]]
+    );
+}
