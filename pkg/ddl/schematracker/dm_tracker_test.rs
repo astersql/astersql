@@ -1066,3 +1066,142 @@ fn test_check_table_info_commit_39a43d9() {
         .unwrap();
     assert_eq!(*schemas.lock().unwrap(), ["test", "test"]);
 }
+
+fn log_spec(col: &str, id: i64, ignore: bool) -> CreateTableSpec {
+    let mut log = table("$mlog$t", vec![column(col)]);
+    log.ID = id;
+    log.MaterializedViewLog = Some(model::MaterializedViewLogInfo {
+        Columns: vec![name(col)],
+        ..Default::default()
+    });
+    CreateTableSpec {
+        schema: name("test"),
+        table: log,
+        if_not_exists: ignore,
+    }
+}
+
+fn log_tracker() -> SchemaTracker {
+    let mut tracker = tracker();
+    let mut t = table("t", vec![column("a"), column("b")]);
+    t.ID = 9;
+    create(&mut tracker, t);
+    tracker
+}
+
+#[test]
+fn TestCreateMaterializedViewLogIfNotExists() {
+    let mut tracker = log_tracker();
+    tracker
+        .CreateMaterializedViewLog(&name("t"), log_spec("a", 0, true))
+        .unwrap();
+    let snapshot = |tracker: &SchemaTracker| {
+        let base = get(tracker, "t");
+        let log = get(tracker, "$mlog$t");
+        (
+            base.MaterializedViewBase.as_ref().unwrap().MLogID,
+            log.ID,
+            log.MaterializedViewLog.as_ref().unwrap().BaseTableID,
+            log.Columns[0].Name.O.clone(),
+        )
+    };
+    assert_eq!(snapshot(&tracker), (1, 0, 9, "a".into()));
+    tracker
+        .CreateMaterializedViewLog(&name("t"), log_spec("b", 20, true))
+        .unwrap();
+    assert_eq!(snapshot(&tracker), (1, 0, 9, "a".into()));
+    assert!(matches!(
+        tracker.CreateMaterializedViewLog(&name("t"), log_spec("b", 20, false)),
+        Err(Error::TableExists(..))
+    ));
+    assert!(matches!(
+        tracker.CreateMaterializedViewLog(&name("missing"), log_spec("b", 20, true)),
+        Err(Error::TableNotExists(..))
+    ));
+}
+
+struct LogExecutor(SchemaTracker);
+impl DdlExecutor for LogExecutor {
+    fn Execute(&mut self, command: DdlCommand) -> Result<(), Error> {
+        let DdlCommand::CreateMaterializedViewLog(base, spec) = command else {
+            unreachable!()
+        };
+        self.0.CreateMaterializedViewLog(&base, spec)
+    }
+    fn TableByName(
+        &self,
+        schema: &ast::CIStr,
+        table: &ast::CIStr,
+    ) -> Result<Option<model::TableInfo>, Error> {
+        self.0
+            .InfoStore
+            .TableByName(schema, table)
+            .map(|t| Some(t.clone()))
+    }
+    fn ConstructResultOfShowCreateTable(
+        &self,
+        _: &ast::CIStr,
+        t: &model::TableInfo,
+    ) -> Result<String, Error> {
+        Ok(format!(
+            "{} {} {} {}",
+            t.Name.O,
+            t.ID,
+            t.Columns[0].Name.O,
+            t.MaterializedViewBase
+                .as_ref()
+                .map_or(0, |base| base.MLogID)
+        ))
+    }
+}
+
+fn log_checker() -> Checker {
+    let mut checker = NewChecker(Box::new(LogExecutor(log_tracker())), 2);
+    checker.tracker = log_tracker();
+    checker
+}
+
+#[test]
+fn TestCreateMaterializedViewLogIfNotExistsWithDDLChecker() {
+    let mut checker = log_checker();
+    for col in ["a", "b"] {
+        checker
+            .CreateMaterializedViewLog(name("t"), log_spec(col, 21, true))
+            .unwrap();
+    }
+    assert_eq!(get(&checker.tracker, "$mlog$t").Columns[0].Name.O, "a");
+}
+
+#[test]
+fn TestCreateMaterializedViewLogIfNotExistsConcurrentWithDDLChecker() {
+    use std::sync::{Barrier, Mutex};
+    let checker = Mutex::new(log_checker());
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (col, id) in [("a", 21), ("b", 22)] {
+            let (checker, start) = (&checker, &start);
+            scope.spawn(move || {
+                start.wait();
+                checker
+                    .lock()
+                    .unwrap()
+                    .CreateMaterializedViewLog(name("t"), log_spec(col, id, true))
+                    .unwrap();
+            });
+        }
+    });
+    let checker = checker.into_inner().unwrap();
+    let log = get(&checker.tracker, "$mlog$t");
+    assert!(matches!(
+        (log.Columns[0].Name.O.as_str(), log.ID),
+        ("a", 21) | ("b", 22)
+    ));
+    assert_eq!(
+        get(&checker.tracker, "t")
+            .MaterializedViewBase
+            .as_ref()
+            .unwrap()
+            .MLogID,
+        log.ID
+    );
+}

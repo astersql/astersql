@@ -43,6 +43,7 @@ pub enum DdlCommand {
     DropSchema(ast::CIStr, bool),
     /// 创建表。
     CreateTable(CreateTableSpec),
+    CreateMaterializedViewLog(ast::CIStr, CreateTableSpec),
     /// 创建视图。
     CreateView(CreateTableSpec),
     /// 删除多表；末参为 IF EXISTS。
@@ -230,6 +231,9 @@ impl Checker {
             }
             DdlCommand::DropSchema(name, ignore) => self.tracker.DropSchema(&name, ignore),
             DdlCommand::CreateTable(spec) => self.tracker.CreateTable(spec),
+            DdlCommand::CreateMaterializedViewLog(base, spec) => {
+                self.tracker.CreateMaterializedViewLog(&base, spec)
+            }
             DdlCommand::CreateView(spec) => self.tracker.CreateView(spec),
             DdlCommand::DropTable(schema, tables, ignore) => {
                 self.tracker.DropTable(&schema, &tables, ignore)
@@ -281,6 +285,27 @@ impl Checker {
         self.tracker.CreateTable(spec)?;
         self.checkTableInfo(&schema, &table)
     }
+    /// Exclusive access spans real execution and both tracker updates.
+    pub fn CreateMaterializedViewLog(
+        &mut self,
+        base: ast::CIStr,
+        spec: CreateTableSpec,
+    ) -> Result<(), Error> {
+        let schema = spec.schema.clone();
+        let name = model::MaterializedViewLogTableName(&base);
+        self.realExecutor
+            .Execute(DdlCommand::CreateMaterializedViewLog(
+                base.clone(),
+                spec.clone(),
+            ))?;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.tracker.CreateMaterializedViewLog(&base, spec)?;
+        self.checkTableInfo(&schema, &base)?;
+        self.checkTableInfo(&schema, &name)
+    }
+
     /// 创建视图：当前与建表走同一路径。
     pub fn CreateView(&mut self, spec: CreateTableSpec) -> Result<(), Error> {
         let schema = spec.schema.clone();

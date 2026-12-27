@@ -210,6 +210,31 @@ impl<B: DdlSchemaBarrier, P: DdlJobPolicy> crate::job_worker::DurableJobExecutor
                 JobState::Done | JobState::Synced | JobState::Cancelled | JobState::RollbackDone
             )
         {
+            // Directly queued index jobs still need the owner safeguard even
+            // when the general persistent index handler is unavailable.
+            if crate::persistent_actions::needs_group_key_check(job) {
+                let mut current = astersql_meta_model::group_3::Job::decode(
+                    &job.encode(false).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                current.args = job.args.clone();
+                let violation = session.with_transaction(Box::new(move |txn| {
+                    let meta = astersql_meta::TransactionMutator::new(txn);
+                    if let Some(table) = meta.get_table(current.schema_id, current.table_id)?
+                        && let Some(error) =
+                            crate::persistent_actions::group_key_violation(&mut current, &table)?
+                    {
+                        return Ok(error.into_bytes());
+                    }
+                    Ok(Vec::new())
+                }))?;
+                if !violation.is_empty() {
+                    job.state = JobState::Cancelled;
+                    job.error = Some(String::from_utf8(violation).map_err(|e| e.to_string())?);
+                    job.error_count += 1;
+                    return self.finish(session, job);
+                }
+            }
             return Err(format!(
                 "normal DDL persistent handler unavailable for action {}",
                 job.tp

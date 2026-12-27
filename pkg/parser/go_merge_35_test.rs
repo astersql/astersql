@@ -109,7 +109,41 @@ fn go_merge_35_long_literal_does_not_count_as_expression_depth() {
 
 #[test]
 fn go_merge_35_materialized_view_restore() {
+    materialized_view_statements(Default::default());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewDDLStatements() {
+    materialized_view_statements(crate::mysql::ModeHighNotPrecedence);
+}
+
+fn materialized_view_statements(mode: crate::mysql::SQLMode) {
     let cases = [
+        (
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS test.mv (a) AS SELECT 1",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS `test`.`mv` (`a`) AS SELECT 1",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS mv (a) COMMENT = 'c1' SHARD_ROW_ID_BITS = 4 REFRESH FAST ATTRIBUTES = 'x' AS SELECT 1",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS `mv` (`a`) COMMENT = 'c1' SHARD_ROW_ID_BITS = 4 REFRESH FAST ATTRIBUTES = 'x' AS SELECT 1",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON test.t (a,b)",
+            "CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON `test`.`t` (`a`, `b`)",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON t (a) SHARD_ROW_ID_BITS = 4 PURGE START WITH now() NEXT 300 ALERT ROWS 100",
+            "CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON `t` (`a`) SHARD_ROW_ID_BITS = 4 PURGE START WITH NOW() NEXT 300 ALERT ROWS 100",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW log (a) AS SELECT 1",
+            "CREATE MATERIALIZED VIEW `log` (`a`) AS SELECT 1",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS log (a) AS SELECT 1",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS `log` (`a`) AS SELECT 1",
+        ),
         (
             "CREATE MATERIALIZED VIEW mv (a) AS SELECT 1",
             "CREATE MATERIALIZED VIEW `mv` (`a`) AS SELECT 1",
@@ -167,8 +201,29 @@ fn go_merge_35_materialized_view_restore() {
             "DROP MATERIALIZED VIEW LOG IF EXISTS ON `t`",
         ),
     ];
+    let mut parser = crate::New();
+    parser.SetSQLMode(mode);
+    for sql in [
+        "CREATE MATERIALIZED VIEW mv IF NOT EXISTS (a) AS SELECT 1",
+        "CREATE MATERIALIZED VIEW LOG ON IF NOT EXISTS t (a)",
+    ] {
+        assert!(parser.ParseOneStmt(sql, "", "").is_err(), "{sql}");
+    }
     for (sql, expected) in cases {
-        let statement = crate::New().ParseOneStmt(sql, "", "").expect(sql);
+        let statement = parser.ParseOneStmt(sql, "", "").expect(sql);
+        if sql.starts_with("CREATE MATERIALIZED VIEW LOG ") {
+            let log = statement
+                .as_any()
+                .downcast_ref::<crate::ast::CreateMaterializedViewLogStmt>()
+                .unwrap();
+            assert_eq!(log.IfNotExists, sql.contains("IF NOT EXISTS"));
+        } else if sql.starts_with("CREATE MATERIALIZED VIEW ") {
+            let view = statement
+                .as_any()
+                .downcast_ref::<crate::ast::CreateMaterializedViewStmt>()
+                .unwrap();
+            assert_eq!(view.IfNotExists, sql.contains("IF NOT EXISTS"));
+        }
         assert_eq!(
             crate::ast::sql_restore::restore_node(statement.as_ref()).unwrap(),
             expected,

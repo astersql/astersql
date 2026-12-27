@@ -843,7 +843,7 @@ impl ConcreteSession {
             .resolve_runtime_table(&database, &target.Name.L)
             .ok_or_else(|| {
                 SessionError::new(format!(
-                    "base table {}.{} does not exist",
+                    "[schema:1146]Table '{}.{}' doesn't exist",
                     database, target.Name.O
                 ))
             })?;
@@ -865,6 +865,9 @@ impl ConcreteSession {
             return Err(SessionError::new(
                 "CREATE MATERIALIZED VIEW LOG requires a base table",
             ));
+        }
+        if self.domain.table_by_name(&database, &log_name.L).is_ok() {
+            return self.mview_duplicate(&database, &log_name.O, statement.IfNotExists);
         }
         let (purge_method, purge_start_with, purge_next) =
             self.mlog_purge_metadata(statement.Purge.as_ref(), true)?;
@@ -1040,8 +1043,21 @@ impl ConcreteSession {
         } else {
             None
         };
-        self.domain
-            .ddl_create_materialized_view_log(&database, &base.Name.L, log, next_purge_unix_seconds)
-            .map_err(|error| session_error("create materialized view log", error))
+        #[cfg(test)]
+        astersql_testkit_testfailpoint::inject_value("beforeCreateMViewSubmit", &log_name.L);
+        match self.domain.ddl_create_materialized_view_log(
+            &database,
+            &base.Name.L,
+            log,
+            next_purge_unix_seconds,
+        ) {
+            Err(astersql_domain::DomainError::Ddl(message))
+                if message == "materialized view log already exists"
+                    || message == format!("table {database}.{} already exists", log_name.L) =>
+            {
+                self.mview_duplicate(&database, &log_name.O, statement.IfNotExists)
+            }
+            result => result.map_err(|error| session_error("create materialized view log", error)),
+        }
     }
 }

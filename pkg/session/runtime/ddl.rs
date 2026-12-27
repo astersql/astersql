@@ -2769,7 +2769,34 @@ impl ConcreteSession {
             statement.Table.Schema.L.clone()
         };
         let table = statement.Table.Name.L.clone();
-        if let Some((_, object)) = self.domain.stats_table(&database, &table)
+        // Validate the entire ALTER before any preceding spec can publish changes.
+        let object = self.domain.table_by_name(&database, &table).ok();
+        if let Some(info) = object.as_deref()
+            && info.MaterializedView.is_some()
+        {
+            use ast::AlterTableType::*;
+            for spec in &statement.Specs {
+                let (name, operation) = match spec.Tp {
+                    DropPrimaryKey => ("PRIMARY", "DROP INDEX"),
+                    DropIndex => (
+                        if spec.IndexName.L.is_empty() {
+                            spec.Name.as_str()
+                        } else {
+                            &spec.IndexName.L
+                        },
+                        "DROP INDEX",
+                    ),
+                    RenameIndex => (spec.FromKey.L.as_str(), "RENAME INDEX"),
+                    IndexInvisible if spec.Visibility == ast::IndexVisibility::Invisible => {
+                        (spec.IndexName.L.as_str(), "ALTER INDEX INVISIBLE")
+                    }
+                    _ => continue,
+                };
+                astersql_util_mviewutil::check_group_key_index(info, name, operation)
+                    .map_err(SessionError::new)?;
+            }
+        }
+        if let Some(object) = object
             && (object.View.is_some() || object.Sequence.is_some())
         {
             return Err(SessionError::new(format!(

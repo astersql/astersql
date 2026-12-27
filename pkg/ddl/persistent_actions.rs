@@ -54,6 +54,69 @@ pub fn handler_available(action: u8) -> bool {
     )
 }
 
+pub(crate) fn needs_group_key_check(job: &Job) -> bool {
+    use astersql_meta_model::group_3::*;
+    matches!(
+        job.tp,
+        ACTION_DROP_INDEX
+            | ACTION_DROP_PRIMARY_KEY
+            | ACTION_RENAME_INDEX
+            | ACTION_ALTER_INDEX_VISIBILITY
+    ) && matches!(
+        job.state,
+        JobState::Queueing | JobState::Running | JobState::None
+    )
+}
+
+pub(crate) fn group_key_violation(
+    job: &mut Job,
+    table: &astersql_meta_model::TableInfo,
+) -> Result<Option<String>, String> {
+    use astersql_meta_model::group_2::{
+        GetAlterIndexVisibilityArgs, GetDropIndexArgs, GetModifyIndexArgs,
+    };
+    use astersql_meta_model::group_3::{ACTION_ALTER_INDEX_VISIBILITY, ACTION_RENAME_INDEX};
+    use astersql_util_mviewutil::check_group_key_index;
+    if table.MaterializedView.is_none() || !needs_group_key_check(job) {
+        return Ok(None);
+    }
+    match job.tp {
+        ACTION_ALTER_INDEX_VISIBILITY => {
+            let args = GetAlterIndexVisibilityArgs(job).map_err(|e| e.to_string())?;
+            if args.Invisible {
+                return Ok(check_group_key_index(
+                    table,
+                    &args.IndexName.L,
+                    "ALTER INDEX INVISIBLE",
+                )
+                .err());
+            }
+        }
+        ACTION_RENAME_INDEX => {
+            let args = GetModifyIndexArgs(job).map_err(|e| e.to_string())?;
+            if let Some(from) = args.IndexArgs.first() {
+                return Ok(check_group_key_index(table, &from.IndexName.L, "RENAME INDEX").err());
+            }
+        }
+        _ => {
+            for arg in GetDropIndexArgs(job).map_err(|e| e.to_string())?.IndexArgs {
+                // A drop past its public state cannot be cancelled safely.
+                let name = &arg.IndexName.L;
+                if table
+                    .Indices
+                    .iter()
+                    .find(|idx| idx.Name.L == *name)
+                    .is_none_or(|idx| idx.State == SchemaState::Public)
+                    && let Err(error) = check_group_key_index(table, name, "DROP INDEX")
+                {
+                    return Ok(Some(error));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub fn step(
     context: &mut dyn crate::job_worker::JobExecutionContext,
     job: &mut Job,
@@ -178,6 +241,14 @@ pub fn step(
 }
 
 fn step_metadata(txn: &mut dyn astersql_kv::Transaction, job: &mut Job) -> Result<i64, String> {
+    if needs_group_key_check(job)
+        && let Some(table) =
+            astersql_meta::TransactionMutator::new(txn).get_table(job.schema_id, job.table_id)?
+        && let Some(error) = group_key_violation(job, &table)?
+    {
+        job.state = JobState::Cancelled;
+        return Err(error);
+    }
     match job.tp {
         1 => create_schema(txn, job),
         10 => drop_foreign_key(txn, job),

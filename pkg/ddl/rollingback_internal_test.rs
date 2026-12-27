@@ -163,3 +163,127 @@ fn TestCancelQueuedAddIndexKeepsExistingIndex() {
         }
     }
 }
+
+#[test]
+fn TestMaterializedViewDDLProtectsGroupKeyIndexOwner() {
+    use astersql_meta_model::group_2::{AlterIndexVisibilityArgs, ast};
+    use astersql_meta_model::group_3::{
+        ACTION_ALTER_INDEX_VISIBILITY, ACTION_DROP_INDEX, ACTION_DROP_PRIMARY_KEY,
+        ACTION_RENAME_INDEX,
+    };
+    for (primary, handle) in [(false, false), (true, false), (true, true)] {
+        let name = if primary { "PRIMARY" } else { "g1" };
+        let mut table = TableInfo {
+            ID: 2,
+            Name: NewCIStr("mv"),
+            State: SchemaState::Public,
+            MaterializedView: Some(Default::default()),
+            PKIsHandle: handle,
+            ..Default::default()
+        };
+        if !handle {
+            table.Indices.push(IndexInfo {
+                ID: 3,
+                Name: NewCIStr(name),
+                Unique: true,
+                Primary: primary,
+                State: SchemaState::Public,
+                ..Default::default()
+            });
+        }
+        let store = NewMockStorage(KVStore::NewMemory(), None).unwrap();
+        let mut txn = Storage::Begin(store.as_ref(), &[]).unwrap();
+        let mut meta = TransactionMutator::new(txn.as_mut());
+        meta.create_database(&DBInfo {
+            ID: 1,
+            Name: NewCIStr("test"),
+            State: SchemaState::Public,
+            ..Default::default()
+        })
+        .unwrap();
+        meta.create_table(1, &table).unwrap();
+        let drop_action = if primary {
+            ACTION_DROP_PRIMARY_KEY
+        } else {
+            ACTION_DROP_INDEX
+        };
+        for version in [JobVersion::V1, JobVersion::V2] {
+            for tp in [
+                drop_action,
+                ACTION_RENAME_INDEX,
+                ACTION_ALTER_INDEX_VISIBILITY,
+            ] {
+                let mut job = Job {
+                    id: 10,
+                    tp,
+                    schema_id: 1,
+                    table_id: 2,
+                    state: JobState::Running,
+                    schema_state: SchemaState::Public,
+                    version,
+                    ..Default::default()
+                };
+                let key = ast::NewCIStr(&name.to_lowercase());
+                if tp == ACTION_ALTER_INDEX_VISIBILITY {
+                    job.FillArgs(AlterIndexVisibilityArgs {
+                        IndexName: key,
+                        Invisible: true,
+                    });
+                } else {
+                    let mut args = vec![IndexArg {
+                        IndexName: key,
+                        IfExist: true,
+                        ..Default::default()
+                    }];
+                    if tp == ACTION_RENAME_INDEX {
+                        args.push(IndexArg {
+                            IndexName: ast::NewCIStr("renamed"),
+                            ..Default::default()
+                        });
+                    }
+                    job.FillArgs(ModifyIndexArgs {
+                        IndexArgs: args,
+                        ..Default::default()
+                    });
+                }
+                let mut job = Job::decode(&job.encode(true).unwrap()).unwrap();
+                let error = persistent_actions::step(&mut MetadataContext(txn.as_mut()), &mut job)
+                    .unwrap_err();
+                assert!(
+                    error.contains(&format!(
+                        "on automatically created index {name} of materialized view mv"
+                    )),
+                    "{error}"
+                );
+                assert_eq!(job.state, JobState::Cancelled);
+                let current = TransactionMutator::new(txn.as_mut())
+                    .get_table(1, 2)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(current).unwrap(),
+                    serde_json::to_value(&table).unwrap()
+                );
+                if tp == drop_action {
+                    job.state = JobState::Rollingback;
+                    assert!(
+                        persistent_actions::group_key_violation(&mut job, &table)
+                            .unwrap()
+                            .is_none()
+                    );
+                    if !handle {
+                        job.state = JobState::Running;
+                        let mut later = table.clone();
+                        later.Indices[0].State = SchemaState::WriteOnly;
+                        assert!(
+                            persistent_actions::group_key_violation(&mut job, &later)
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
+                }
+            }
+        }
+        txn.Rollback().unwrap();
+    }
+}

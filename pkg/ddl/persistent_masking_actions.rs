@@ -261,7 +261,13 @@ pub fn drop_table(context: &mut dyn JobExecutionContext, job: &mut Job) -> Resul
                 }
                 let kind=if t.MaterializedViewLog.is_some() {Some("materialized view log table")}
                     else if t.MaterializedView.is_some() {Some("materialized view table")}
-                    else if t.MaterializedViewShadow.is_some() {Some("materialized view shadow table")}
+                    else if t.MaterializedViewShadow.is_some() {
+                        if job.tp == astersql_meta_model::group_3::ACTION_DROP_TABLE {
+                            astersql_util_mviewutil::check_shadow_drop(&t)
+                                .inspect_err(|_| job.state = JobState::Cancelled)?;
+                        }
+                        None
+                    }
                     else if t.MaterializedViewBase.as_ref().is_some_and(|b| !b.MViewIDs.is_empty()) {Some("base table with materialized view dependencies")}
                     else if t.MaterializedViewBase.as_ref().is_some_and(|b| b.MLogID!=0) {Some("base table with materialized view log")} else {None};
                 if let Some(kind)=kind.filter(|_| job.tp == astersql_meta_model::group_3::ACTION_DROP_TABLE) {

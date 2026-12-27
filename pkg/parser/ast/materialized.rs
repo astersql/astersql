@@ -230,7 +230,12 @@ impl MLogAccumulationAlertClause {
 impl CreateMaterializedViewStmt {
     pub fn restore(&self) -> Result<String, String> {
         let mut sql = format!(
-            "CREATE MATERIALIZED VIEW {} (",
+            "CREATE MATERIALIZED VIEW {}{} (",
+            if self.IfNotExists {
+                "IF NOT EXISTS "
+            } else {
+                ""
+            },
             required_name(&self.ViewName, "CreateMaterializedViewStmt.ViewName")?
         );
         sql.push_str(
@@ -279,7 +284,12 @@ impl CreateMaterializedViewStmt {
 impl CreateMaterializedViewLogStmt {
     pub fn restore(&self) -> Result<String, String> {
         let mut sql = format!(
-            "CREATE MATERIALIZED VIEW LOG ON {} (",
+            "CREATE MATERIALIZED VIEW LOG {}ON {} (",
+            if self.IfNotExists {
+                "IF NOT EXISTS "
+            } else {
+                ""
+            },
             required_name(&self.Table, "CreateMaterializedViewLogStmt.Table")?
         );
         sql.push_str(

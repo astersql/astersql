@@ -185,3 +185,48 @@ pub fn refresh_advisory_lock_name(schema_id: i64, mview_id: i64) -> String {
 pub fn purge_advisory_lock_name(mlog_id: i64) -> String {
     format!("mlog_purge_{mlog_id}")
 }
+
+pub const SHADOW_TABLE_PREFIX: &str = "__mv_shadow_";
+
+pub fn shadow_table_expired(name: &str, now_ns: i64) -> bool {
+    const RETENTION_NS: i64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+    name.strip_prefix(SHADOW_TABLE_PREFIX)
+        .and_then(|suffix| suffix.split_once('_'))
+        .and_then(|(_, timestamp)| timestamp.parse::<i64>().ok())
+        .is_some_and(|created| created > 0 && created <= now_ns.saturating_sub(RETENTION_NS))
+}
+
+pub fn check_shadow_drop(table: &TableInfo) -> Result<(), String> {
+    if table.MaterializedViewShadow.is_none() {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or_default();
+    if shadow_table_expired(&table.Name.L, now) {
+        return Ok(());
+    }
+    Err("[ddl:8200]Unsupported DDL operation: DROP TABLE on materialized view shadow table younger than 7 days or with an invalid creation timestamp".into())
+}
+
+/// Extra unique keys are prohibited on MVs. Clustered integer keys have no IndexInfo.
+pub fn check_group_key_index(table: &TableInfo, name: &str, operation: &str) -> Result<(), String> {
+    if table.MaterializedView.is_none() {
+        return Ok(());
+    }
+    let name = match table
+        .Indices
+        .iter()
+        .find(|idx| idx.Name.L.eq_ignore_ascii_case(name))
+    {
+        Some(idx) if idx.Unique || idx.Primary => idx.Name.O.as_str(),
+        None if table.PKIsHandle && name.eq_ignore_ascii_case("PRIMARY") => "PRIMARY",
+        _ => return Ok(()),
+    };
+    Err(format!(
+        "[ddl:8200]Unsupported DDL operation: {operation} on automatically created index {name} of materialized view {}",
+        table.Name.O
+    ))
+}

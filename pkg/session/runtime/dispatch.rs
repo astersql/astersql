@@ -2546,6 +2546,12 @@ impl ConcreteSession {
                 }
                 return Ok(None);
             }
+            astersql_util_mviewutil::check_group_key_index(
+                &table,
+                &drop_index.IndexName,
+                "DROP INDEX",
+            )
+            .map_err(SessionError::new)?;
             if !table
                 .Indices
                 .iter()

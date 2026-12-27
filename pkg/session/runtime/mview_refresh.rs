@@ -2226,7 +2226,8 @@ impl ShadowGuard {
         source: astersql_meta_model::TableInfo,
     ) -> Self {
         let name = format!(
-            "__mv_shadow_{}_{}",
+            "{}{}_{}",
+            astersql_util_mviewutil::SHADOW_TABLE_PREFIX,
             source.ID,
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
@@ -2526,10 +2527,14 @@ impl ConcreteSession {
             } else {
                 table.Schema.O.clone()
             };
-            if !self
+            let Some(info) = self
                 .snapshot_table(&schema, &database, &table.Name.O)
-                .is_some_and(|info| info.MaterializedViewShadow.is_some())
-            {
+                .filter(|info| info.MaterializedViewShadow.is_some())
+            else {
+                continue;
+            };
+            if ddl == Some("DROP TABLE") {
+                astersql_util_mviewutil::check_shadow_drop(&info).map_err(SessionError::new)?;
                 continue;
             }
             if let Some(operation) = ddl {

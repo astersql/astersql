@@ -2019,6 +2019,7 @@ dependencies = [
  "astersql-util-mathutil",
  "astersql-util-memory",
  "astersql-util-mock",
+ "astersql-util-mviewutil",
  "astersql-util-ppcpuusage",
  "astersql-util-ranger",
  "astersql-util-regionsplit",

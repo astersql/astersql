@@ -152,3 +152,46 @@ fn go_merge_30_select_rejects_unsupported_clauses() {
     )));
     assert!(crate::CheckMaterializedViewSelect(&join).is_ok());
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewShadowTableExpiration() {
+    let now = 1_700_000_000_000_000_000i64;
+    let cutoff = now - 7 * 86400 * 1_000_000_000;
+    for (timestamp, expired) in [
+        (cutoff - 1, true),
+        (cutoff, true),
+        (cutoff + 1, false),
+        (now + 3600_000_000_000, false),
+        (0, false),
+        (-1, false),
+    ] {
+        assert_eq!(
+            crate::shadow_table_expired(&format!("__mv_shadow_1_{timestamp}"), now),
+            expired
+        );
+    }
+    for name in [
+        "__mv_shadow_1",
+        "__mv_shadow_1_invalid",
+        "__mv_shadow_1_9223372036854775808",
+        "__mv_shadow_1_1_suffix",
+        "mv_shadow_1_1",
+    ] {
+        assert!(!crate::shadow_table_expired(name, now), "{name}");
+    }
+}
+
+#[test]
+fn test_shadow_table_prefix_commit_6aec16d() {
+    assert_eq!(crate::SHADOW_TABLE_PREFIX, "__mv_shadow_");
+    let mut table = TableInfo {
+        Name: ast::NewCIStr("__mv_shadow_1_invalid"),
+        ..Default::default()
+    };
+    assert!(crate::check_shadow_drop(&table).is_ok());
+    table.MaterializedViewShadow = Some(Default::default());
+    assert!(crate::check_shadow_drop(&table).is_err());
+    table.Name = ast::NewCIStr("__mv_shadow_1_1");
+    assert!(crate::check_shadow_drop(&table).is_ok());
+}

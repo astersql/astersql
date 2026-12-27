@@ -47,6 +47,7 @@ fn go_merge_7_materialized_view_restore() {
     let mut select = parsed_select();
     select.SetText(None, b"SELECT 1");
     let stmt = CreateMaterializedViewStmt {
+        IfNotExists: false,
         node_text: base::AstNode::default(),
         ViewName: Some(table("mv")),
         Cols: vec![CIStr {
@@ -192,6 +193,7 @@ fn go_merge_7_materialized_action_branches_and_errors() {
         "ALTER MATERIALIZED VIEW LOG ON `base` PURGE NEXT NOW(), ADD COLUMN (`c`)"
     );
     let missing_select = CreateMaterializedViewStmt {
+        IfNotExists: false,
         node_text: base::AstNode::default(),
         ViewName: Some(table("mv")),
         Cols: vec![],
@@ -217,6 +219,7 @@ fn go_merge_7_materialized_view_restores_typed_select_without_source_text() {
         ..SelectField::default()
     });
     let stmt = CreateMaterializedViewStmt {
+        IfNotExists: false,
         node_text: base::AstNode::default(),
         ViewName: Some(table("mv")),
         Cols: vec![],
@@ -295,6 +298,7 @@ fn go_merge_7_materialized_view_restores_complex_typed_select_without_source_tex
         Offset: None,
     });
     let stmt = CreateMaterializedViewStmt {
+        IfNotExists: false,
         node_text: base::AstNode::default(),
         ViewName: Some(table("mv")),
         Cols: vec![NewCIStr("total")],
@@ -457,5 +461,36 @@ fn go_merge_7_nested_expression_restore_without_source_text() {
         sql_restore::restore_expr(&match_against)
             .unwrap_err()
             .contains("BOOLEAN MODE")
+    );
+}
+
+#[test]
+fn test_create_materialized_view_stmt_commit_6aec16d() {
+    let mut select = parsed_select();
+    select.SetText(None, b"SELECT 1");
+    let view = CreateMaterializedViewStmt {
+        IfNotExists: true,
+        node_text: Default::default(),
+        ViewName: Some(table("log")),
+        Cols: vec![NewCIStr("a")],
+        Comment: String::new(),
+        Refresh: None,
+        Attributes: String::new(),
+        Options: vec![],
+        Select: Some(Box::new(select)),
+    };
+    assert_eq!(
+        view.restore().unwrap(),
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS `log` (`a`) AS SELECT 1"
+    );
+    let log = CreateMaterializedViewLogStmt {
+        IfNotExists: true,
+        Table: Some(table("t")),
+        Cols: vec![NewCIStr("a")],
+        ..Default::default()
+    };
+    assert_eq!(
+        log.restore().unwrap(),
+        "CREATE MATERIALIZED VIEW LOG IF NOT EXISTS ON `t` (`a`)"
     );
 }

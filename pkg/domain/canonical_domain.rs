@@ -1195,6 +1195,7 @@ impl DdlMetadataService {
                         .unwrap_or(folded)
                 };
                 if let Some(old) = catalog.tables.remove(&key) {
+                    astersql_util_mviewutil::check_shadow_drop(&old).map_err(kv::errors::New)?;
                     old_tables.push((database, old));
                 } else if !if_exists {
                     return Err(kv::errors::New(format!("unknown table {database}.{table}")));
@@ -1934,6 +1935,10 @@ impl DdlMetadataService {
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| kv::errors::New(format!("unknown table {}.{}", key.0, key.1)))?;
+            for name in &indexes {
+                astersql_util_mviewutil::check_group_key_index(&old, name, "DROP INDEX")
+                    .map_err(kv::errors::New)?;
+            }
             let mut new = old.clone();
             let removed_column_ids = new
                 .Columns
@@ -2398,6 +2403,8 @@ impl DdlMetadataService {
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| kv::errors::New(format!("unknown table {}.{}", key.0, key.1)))?;
+            astersql_util_mviewutil::check_group_key_index(&old, &from, "RENAME INDEX")
+                .map_err(kv::errors::New)?;
             let mut new = old.clone();
             if from == to.L && new.Indices.iter().any(|index| index.Name.L == from) {
                 return Ok(DdlMetadataChange {
@@ -2443,6 +2450,14 @@ impl DdlMetadataService {
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| kv::errors::New(format!("unknown table {}.{}", key.0, key.1)))?;
+            if invisible {
+                astersql_util_mviewutil::check_group_key_index(
+                    &old,
+                    &index_name,
+                    "ALTER INDEX INVISIBLE",
+                )
+                .map_err(kv::errors::New)?;
+            }
             let mut new = old.clone();
             let implicit_primary = invisible
                 && !new.PKIsHandle
@@ -2454,7 +2469,7 @@ impl DdlMetadataService {
                 .iter_mut()
                 .find(|index| index.Name.L == index_name)
                 .ok_or_else(|| kv::errors::New(format!("unknown index {index_name}")))?;
-            if index.Primary {
+            if index.Primary && (invisible || new.MaterializedView.is_none()) {
                 return Err(kv::errors::New("A primary key index cannot be invisible"));
             }
             if index.Invisible == invisible {

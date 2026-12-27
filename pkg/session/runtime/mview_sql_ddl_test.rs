@@ -1033,3 +1033,404 @@ fn output_mlog_ready_lifecycle() {
 
 #[path = "mview_nested_test.rs"]
 mod nested;
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCreateMaterializedViewIfNotExists() {
+    let (f, s) = setup(&[
+        "create table t(a int not null,b int not null)",
+        "insert into t values(1,10)",
+        "create materialized view log if not exists on t(a,b)",
+        "create materialized view if not exists mv(a,s,cnt) as select a,sum(b),count(*) from t group by a",
+    ]);
+    query(&s, "insert into t values(2,20)");
+    let snapshot = || {
+        let metadata = ["mv", "$mlog$t", "t"].map(|name| {
+            serde_json::to_value(f.domain.table_by_name("test", name).unwrap().as_ref()).unwrap()
+        });
+        let rows = [
+            "`$mlog$t`",
+            "mysql.tidb_mview_refresh_info",
+            "mysql.tidb_mview_fast_refresh_source_info",
+            "mysql.tidb_mlog_purge_info",
+        ]
+        .map(|table| query(&s, &format!("select * from {table}")));
+        (metadata, rows)
+    };
+    let before = snapshot();
+    for (sql, name) in [
+        (
+            "create materialized view log if not exists on t(a)",
+            "$mlog$t",
+        ),
+        (
+            "create materialized view if not exists mv(a,cnt) as select a,count(*) from t group by a",
+            "mv",
+        ),
+    ] {
+        query(&s, sql);
+        assert_eq!(
+            query(&s, "show warnings"),
+            vec![vec![
+                "Note".to_owned(),
+                "1050".into(),
+                format!("Table 'test.{name}' already exists")
+            ]]
+        );
+        assert_eq!(snapshot(), before);
+        reject(&s, &sql.replace(" if not exists", ""), "1050");
+    }
+    assert_eq!(query(&s, "select * from mv"), vec![vec!["1", "10", "1"]]);
+    reject(
+        &s,
+        "create materialized view log if not exists on missing(a)",
+        "1146",
+    );
+    reject(
+        &s,
+        "create materialized view if not exists missing_mv(a,cnt) as select a,count(*) from missing group by a",
+        "1146",
+    );
+    query(&s, "create table occupied(a int)");
+    query(
+        &s,
+        "create materialized view if not exists occupied(a,cnt) as select a,count(*) from t group by a",
+    );
+    assert_eq!(
+        query(&s, "show warnings"),
+        vec![vec!["Note", "1050", "Table 'test.occupied' already exists"]]
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCreateMaterializedViewIfNotExistsConcurrent() {
+    use std::sync::{Arc, Condvar, Mutex};
+    for (sql, target) in [
+        (
+            "create materialized view log if not exists on race154(a)",
+            "$mlog$race154",
+        ),
+        (
+            "create materialized view if not exists mv_race154(a,cnt) as select a,count(*) from race154 group by a",
+            "mv_race154",
+        ),
+    ] {
+        let (f, s) = setup(&[
+            "create table race154(a int not null)",
+            "insert into race154 values(1)",
+        ]);
+        if target == "mv_race154" {
+            query(&s, "create materialized view log on race154(a)");
+        }
+        let gate = Arc::new((Mutex::new(0), Condvar::new()));
+        let _guard = astersql_testkit_testfailpoint::enable_value_call(
+            "beforeCreateMViewSubmit",
+            move |name| {
+                if name != target {
+                    return;
+                }
+                let (count, ready) = &*gate;
+                let mut arrived = count.lock().unwrap();
+                *arrived += 1;
+                ready.notify_all();
+                let (_arrived, timeout) = ready
+                    .wait_timeout_while(arrived, std::time::Duration::from_secs(10), |n| *n < 2)
+                    .unwrap();
+                assert!(!timeout.timed_out(), "both creators must pass the precheck");
+            },
+        );
+        let creators = [0, 1].map(|_| {
+            let domain = f.domain.clone();
+            std::thread::spawn(move || {
+                let s = ConcreteSession::new(domain);
+                query(&s, "use test");
+                query(&s, "set tidb_mview_enable=on");
+                query(&s, sql);
+                let warnings = query(&s, "show warnings");
+                for row in &warnings {
+                    assert_eq!(&row[..2], &["Note", "1050"]);
+                }
+                warnings.len()
+            })
+        });
+        assert_eq!(
+            creators
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(
+            query(
+                &s,
+                &format!(
+                    "select count(*) from information_schema.tables where table_schema='test' and table_name='{target}'"
+                )
+            ),
+            vec![vec!["1"]]
+        );
+        assert_eq!(
+            query(&s, "select count(*) from mysql.tidb_mlog_purge_info"),
+            vec![vec!["1"]]
+        );
+        if target == "mv_race154" {
+            assert_eq!(query(&s, "select * from mv_race154"), vec![vec!["1", "1"]]);
+            for table in [
+                "tidb_mview_refresh_info",
+                "tidb_mview_fast_refresh_source_info",
+            ] {
+                assert_eq!(
+                    query(&s, &format!("select count(*) from mysql.{table}")),
+                    vec![vec!["1"]]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewDDLProtectsGroupKeyIndex() {
+    for (nullable, composite, clustered) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, false),
+        (false, false, true),
+        (false, true, true),
+    ] {
+        let null = if nullable { "" } else { "not null" };
+        let group = if composite { "g1,g2" } else { "g1" };
+        let (f, s) = setup(&[
+            &format!(
+                "set tidb_enable_clustered_index={}",
+                if clustered { "on" } else { "off" }
+            ),
+            &format!("create table t(g1 int {null},g2 int not null)"),
+            "insert into t values(1,10),(1,20),(2,30)",
+            if nullable {
+                "insert into t values(null,40)"
+            } else {
+                "insert into t values(3,40)"
+            },
+            "create materialized view log on t(g1,g2)",
+            &format!(
+                "create materialized view mv({group},cnt) as select {group},count(*) from t group by {group}"
+            ),
+            "create index idx_user on mv(g1)",
+        ]);
+        let view = || f.domain.table_by_name("test", "mv").unwrap();
+        let mv = view();
+        assert_eq!(mv.PKIsHandle, clustered && !nullable && !composite);
+        assert_eq!(mv.IsCommonHandle, clustered && !nullable && composite);
+        let key = if mv.PKIsHandle {
+            assert!(!nullable);
+            "PRIMARY"
+        } else {
+            let index = mv
+                .Indices
+                .iter()
+                .find(|idx| idx.Unique || idx.Primary)
+                .unwrap();
+            assert!(index.Unique && !index.Invisible);
+            assert_eq!(index.Primary, !nullable);
+            index.Name.O.as_str()
+        };
+        assert_eq!(key, if nullable { "g1" } else { "PRIMARY" });
+        let original = serde_json::to_value(mv.as_ref()).unwrap();
+        let rows = query(&s, &format!("select * from mv order by {group}"));
+        let error = format!("on automatically created index {key} of materialized view mv");
+        let mut operations = vec![
+            format!("drop index `{key}` on mv"),
+            format!("drop index if exists `{key}` on mv"),
+            format!("alter table mv drop index `{key}`"),
+            format!("alter table mv drop index if exists `{key}`"),
+            format!("alter table mv rename index `{key}` to renamed_group_key"),
+            format!("alter table mv rename key `{key}` to renamed_group_key"),
+            format!(
+                "alter table mv rename index `{key}` to `{}`",
+                if nullable {
+                    key.to_uppercase()
+                } else {
+                    key.to_lowercase()
+                }
+            ),
+            format!("alter table mv add index idx_added(cnt), drop index `{key}`"),
+            format!("alter table mv rename index idx_user to idx_renamed, drop index `{key}`"),
+            format!(
+                "alter table mv rename index `{key}` to renamed_group_key, add index idx_added(cnt)"
+            ),
+            format!("alter table mv alter index `{key}` invisible"),
+            format!("alter table mv add index idx_added(cnt), alter index `{key}` invisible"),
+            format!(
+                "alter table mv rename index idx_user to idx_renamed, alter index `{key}` invisible"
+            ),
+            format!("alter table mv alter index `{key}` invisible, add index idx_added(cnt)"),
+        ];
+        if !nullable {
+            operations.push("alter table mv drop primary key".into());
+            operations.push("alter table mv add index idx_added(cnt), drop primary key".into());
+        }
+        for sql in operations {
+            reject(&s, &sql, &error);
+            assert_eq!(
+                serde_json::to_value(view().as_ref()).unwrap(),
+                original,
+                "{sql}"
+            );
+        }
+        if !clustered && !composite {
+            use astersql_meta_model::group_3::{
+                ACTION_ALTER_INDEX_VISIBILITY, ACTION_DROP_INDEX, ACTION_DROP_PRIMARY_KEY,
+                ACTION_RENAME_INDEX, Job, JobState,
+            };
+            let index = ast::NewCIStr(key);
+            let drop_action = if nullable {
+                ACTION_DROP_INDEX
+            } else {
+                ACTION_DROP_PRIMARY_KEY
+            };
+            for (tp, args) in [
+                (
+                    drop_action,
+                    serde_json::json!({"index_args":[{"index_name":index,"if_exist":true}]}),
+                ),
+                (
+                    ACTION_RENAME_INDEX,
+                    serde_json::json!({"index_args":[{"index_name":index},{"index_name":ast::NewCIStr("renamed")}]}),
+                ),
+                (
+                    ACTION_ALTER_INDEX_VISIBILITY,
+                    serde_json::json!({"index_name":index,"invisible":true}),
+                ),
+            ] {
+                let mut job = Job {
+                    tp,
+                    schema_id: f.db,
+                    table_id: mv.ID,
+                    schema_name: "test".into(),
+                    table_name: "mv".into(),
+                    schema_state: astersql_meta_model::StatePublic,
+                    raw_args: serde_json::to_vec(&args).unwrap(),
+                    ..Default::default()
+                };
+                let result = f
+                    .domain
+                    .ddl()
+                    .unwrap()
+                    .submit_persistent_job(&mut job)
+                    .unwrap_err();
+                assert!(result.contains(&error), "{result}");
+                let history = f.reader().get_history_ddl_job(job.id).unwrap().unwrap();
+                assert_eq!(history.state, JobState::Cancelled);
+                assert_eq!(serde_json::to_value(view().as_ref()).unwrap(), original);
+            }
+        }
+        if !mv.PKIsHandle {
+            query(&s, &format!("alter table mv alter index `{key}` visible"));
+        }
+        for invisible in [true, false] {
+            query(
+                &s,
+                if invisible {
+                    "alter table mv alter index idx_user invisible"
+                } else {
+                    "alter table mv alter index idx_user visible"
+                },
+            );
+            assert_eq!(
+                view()
+                    .Indices
+                    .iter()
+                    .find(|idx| idx.Name.L == "idx_user")
+                    .unwrap()
+                    .Invisible,
+                invisible
+            );
+        }
+        for sql in [
+            "alter table mv rename index idx_user to idx_renamed",
+            "alter table mv drop index idx_renamed",
+            "create index idx_user on mv(cnt)",
+            "drop index idx_user on mv",
+            "drop index if exists missing_index on mv",
+            "create unique index idx_base on t(g2)",
+            "alter table t rename index idx_base to idx_base_renamed",
+            "drop index idx_base_renamed on t",
+        ] {
+            query(&s, sql);
+        }
+        assert_eq!(
+            query(&s, &format!("select * from mv order by {group}")),
+            rows
+        );
+        query(&s, "insert into t values(1,10)");
+        query(&s, "refresh materialized view mv fast");
+        assert_eq!(
+            query(&s, &format!("select * from mv order by {group}")),
+            query(
+                &s,
+                &format!("select {group},count(*) from t group by {group} order by {group}")
+            )
+        );
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewShadowManualDrop() {
+    use astersql_meta_model::group_3::ACTION_DROP_TABLE;
+    for drop_source in [false, true] {
+        let (f, s) = setup(&[
+            "create table t(a int not null)",
+            "insert into t values(1)",
+            "create materialized view log on t(a)",
+            "create materialized view mv(a,cnt) as select a,count(*) from t group by a",
+        ]);
+        let id = f.domain.table_by_name("test", "mv").unwrap().ID;
+        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        let name = |days: i64| format!("__mv_shadow_{id}_{}", now - days * 86_400_000_000_000);
+        let ordinary = name(0);
+        let expired = name(8);
+        let protected = [name(6), name(-1), format!("__mv_shadow_{id}_invalid")];
+        query(&s, &format!("create table `{ordinary}`(a int)"));
+        for shadow in protected.iter().chain([&expired]) {
+            query(&s, &format!("create table `{shadow}`(a int, cnt bigint)"));
+            let mut table = (*f.domain.table_by_name("test", shadow).unwrap()).clone();
+            table.MaterializedViewShadow =
+                Some(astersql_meta_model::MaterializedViewShadowInfo { SourceMViewID: id });
+            super::mview_refresh_test::save_meta(&f, table);
+        }
+        if drop_source {
+            query(&s, "drop materialized view mv");
+        }
+        for shadow in &protected {
+            reject(
+                &s,
+                &format!("drop table `{shadow}`"),
+                "DROP TABLE on materialized view shadow table",
+            );
+        }
+        let args = super::mview_refresh::drop_shadow_args("test", &protected[0]).unwrap();
+        let error = s
+            .submit_normal_action("test", &protected[0], ACTION_DROP_TABLE, args)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("DROP TABLE on materialized view shadow table")
+        );
+        query(&s, &format!("drop table `{expired}`, `{ordinary}`"));
+        query(&s, &format!("drop table if exists `{expired}`"));
+        for table in [&expired, &ordinary] {
+            assert!(f.domain.table_by_name("test", table).is_err());
+        }
+        for table in protected {
+            assert!(f.domain.table_by_name("test", &table).is_ok());
+        }
+        if !drop_source {
+            assert_eq!(query(&s, "select * from mv"), vec![vec!["1", "1"]]);
+            reject(&s, "drop table mv", "DROP TABLE on materialized view table");
+        }
+    }
+}

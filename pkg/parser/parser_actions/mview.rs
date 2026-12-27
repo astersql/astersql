@@ -311,22 +311,26 @@ pub(super) fn apply(
             ..Default::default()
         }));
     } else if name.starts_with("creatematerializedviewstmt_") {
-        let view_name = table(4);
+        let offset = rhs.len() - 12;
+        let view_name = table(offset + 4);
         let options = rhs
-            .borrow_mut(8)
+            .borrow_mut(offset + 8)
             .and_then(|value| value.item.take())
             .and_then(|item| item.downcast::<mviewCreateOptions>().ok())
             .map(|item| *item)
             .unwrap_or_default();
-        let select = rhs.borrow_mut(12).and_then(|value| value.statement.take());
+        let select = rhs
+            .borrow_mut(offset + 12)
+            .and_then(|value| value.statement.take());
         context.output.statement = Some(Box::new(ast::CreateMaterializedViewStmt {
             node_text: Default::default(),
+            IfNotExists: offset != 0,
             ViewName: view_name,
-            Cols: item::<Vec<ast::CIStr>>(&rhs, 6).unwrap_or_default(),
+            Cols: item::<Vec<ast::CIStr>>(&rhs, offset + 6).unwrap_or_default(),
             Comment: options.comment,
-            Refresh: item::<ast::MViewRefreshClause>(&rhs, 9),
+            Refresh: item::<ast::MViewRefreshClause>(&rhs, offset + 9),
             Attributes: rhs
-                .borrow(10)
+                .borrow(offset + 10)
                 .map(|value| value.ident.clone())
                 .unwrap_or_default(),
             Options: options.options,
@@ -468,19 +472,20 @@ pub(super) fn apply(
             Rows: item::<i64>(&rhs, 3).unwrap_or_default(),
         }));
     } else if name.starts_with("creatematerializedviewlogstmt_") {
-        let log_table = table(6);
+        let log_table = table(7);
         let options = rhs
-            .borrow_mut(10)
+            .borrow_mut(11)
             .and_then(|value| value.item.take())
             .and_then(|item| item.downcast::<mlogCreateOptions>().ok())
             .map(|item| *item)
             .unwrap_or_default();
         context.output.statement = Some(Box::new(ast::CreateMaterializedViewLogStmt {
+            IfNotExists: item::<bool>(&rhs, 5).unwrap_or_default(),
             Table: log_table,
-            Cols: item::<Vec<ast::CIStr>>(&rhs, 8).unwrap_or_default(),
+            Cols: item::<Vec<ast::CIStr>>(&rhs, 9).unwrap_or_default(),
             Options: options.options,
-            Purge: item::<ast::MLogPurgeClause>(&rhs, 11),
-            AccumulationAlert: item::<ast::MLogAccumulationAlertClause>(&rhs, 12),
+            Purge: item::<ast::MLogPurgeClause>(&rhs, 12),
+            AccumulationAlert: item::<ast::MLogAccumulationAlertClause>(&rhs, 13),
             ..Default::default()
         }));
     } else if name.starts_with("altermlogpurgeclause_") {

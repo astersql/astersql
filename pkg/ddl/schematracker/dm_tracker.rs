@@ -219,6 +219,57 @@ impl SchemaTracker {
         }
         self.InfoStore.PutTable(schema, table)
     }
+    /// The caller supplies the built log definition, as for CreateTable.
+    pub fn CreateMaterializedViewLog(
+        &mut self,
+        base_name: &ast::CIStr,
+        mut spec: CreateTableSpec,
+    ) -> Result<(), Error> {
+        let schema = spec.schema.clone();
+        let mut base = self.InfoStore.TableByName(&schema, base_name)?.clone();
+        if base.View.is_some()
+            || base.Sequence.is_some()
+            || base.TempTableType != model::TempTableNone
+            || base.MaterializedView.is_some()
+            || base.MaterializedViewShadow.is_some()
+            || base.MaterializedViewLog.is_some()
+        {
+            return Err(Error::WrongObject(
+                schema.O,
+                base_name.O.clone(),
+                "BASE TABLE",
+            ));
+        }
+        if base.Partition.is_some() {
+            return Err(Error::Unsupported(
+                "CREATE MATERIALIZED VIEW LOG on partition table",
+            ));
+        }
+        let name = model::MaterializedViewLogTableName(&base.Name);
+        if self.InfoStore.TableByName(&schema, &name).is_ok() {
+            return if spec.if_not_exists {
+                Ok(())
+            } else {
+                Err(Error::TableExists(schema.O, name.O))
+            };
+        }
+        spec.table.Name = name;
+        let log = spec
+            .table
+            .MaterializedViewLog
+            .as_mut()
+            .ok_or(Error::Unsupported(
+                "missing materialized view log definition",
+            ))?;
+        log.BaseTableID = base.ID;
+        let id = spec.table.ID;
+        self.CreateTable(spec)?;
+        base.MaterializedViewBase
+            .get_or_insert_with(Default::default)
+            .MLogID = if id == 0 { 1 } else { id };
+        self.InfoStore.PutTable(schema, base)
+    }
+
     /// 创建视图：当前复用建表路径。
     pub fn CreateView(&mut self, spec: CreateTableSpec) -> Result<(), Error> {
         self.CreateTable(spec)

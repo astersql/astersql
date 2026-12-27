@@ -3366,66 +3366,103 @@ fn port_63ec01b244_complete_basic_history_fields_match_go() {
 
 #[test]
 fn port_63ec01b244_cutover_and_shadow_cleanup_register_gc_ranges() {
-    for fail_build in [false, true] {
-        let (f, session) = fixture();
-        EnableMockDDLForTest(&f.domain).unwrap();
-        let before = query(&session, "SELECT * FROM mv_runtime ORDER BY g");
-        query(&session, "INSERT INTO src_runtime VALUES (4,3,40)");
-        let guard = fail_build.then(|| astersql_testkit_testfailpoint::enable("github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow", "return(\"shadow load failed\")"));
-        let result = run(&session, "complete out of place", &mut Observer::default()).1;
-        if fail_build {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("shadow load failed")
-            );
-            assert_eq!(
-                query(&session, "SELECT * FROM mv_runtime ORDER BY g"),
-                before
-            );
-        } else {
-            result.unwrap();
-        }
-        drop(guard);
-        let action = if fail_build { 94 } else { 92 };
-        let jobs = query(
-            &session,
-            "SELECT job_id FROM mysql.tidb_ddl_history ORDER BY job_id DESC LIMIT 20",
-        );
-        let job = jobs
-            .iter()
-            .filter_map(|row| {
-                f.reader()
-                    .get_history_ddl_job(row[0].parse::<i64>().unwrap())
-                    .unwrap()
-            })
-            .find(|job| job.tp == action)
-            .expect("real cutover/drop-shadow DDL history must exist");
-        let pending = query(
-            &session,
-            &format!(
-                "SELECT COUNT(*) FROM mysql.gc_delete_range WHERE job_id={}",
-                job.id
-            ),
-        )[0][0]
-            .parse::<u64>()
-            .unwrap();
-        let completed = query(
-            &session,
-            &format!(
-                "SELECT COUNT(*) FROM mysql.gc_delete_range_done WHERE job_id={}",
-                job.id
-            ),
-        )[0][0]
-            .parse::<u64>()
-            .unwrap();
-        assert!(
-            pending + completed > 0,
-            "action {action}, job {} must retain physical-range cleanup",
-            job.id
-        );
+    check_shadow_gc(false, None);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshCompleteOutOfPlaceBuildFailureCleansShadow() {
+    for panic_at in [
+        None,
+        Some("OUT_OF_PLACE_CREATE_SHADOW"),
+        Some("OUT_OF_PLACE_LOAD_SHADOW"),
+    ] {
+        check_shadow_gc(true, panic_at);
     }
+}
+
+fn check_shadow_gc(fail_build: bool, panic_at: Option<&'static str>) {
+    let (f, session) = fixture();
+    EnableMockDDLForTest(&f.domain).unwrap();
+    let before = query(&session, "SELECT * FROM mv_runtime ORDER BY g");
+    query(&session, "INSERT INTO src_runtime VALUES (4,3,40)");
+    let guard = (fail_build && panic_at.is_none()).then(|| astersql_testkit_testfailpoint::enable("github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow", "return(\"shadow load failed\")"));
+    let old_id = f.domain.table_by_name("test", "mv_runtime").unwrap().ID;
+    let result = run(
+        &session,
+        "complete out of place",
+        &mut Observer {
+            panic_at,
+            ..Default::default()
+        },
+    )
+    .1;
+    if fail_build {
+        let error = result.unwrap_err().to_string();
+        if panic_at.is_some() {
+            assert!(error.contains("original refresh panic"), "{error}");
+        } else {
+            assert!(error.contains("shadow load failed"), "{error}");
+            assert_eq!(
+                query(
+                    &session,
+                    &format!(
+                        "select refresh_status,refresh_method,refresh_read_tso is null,refresh_failed_reason is not null from mysql.tidb_mview_refresh_hist where mview_id={old_id} order by refresh_job_id desc limit 1"
+                    )
+                ),
+                vec![vec!["failed", "complete out of place manual", "1", "1"]]
+            );
+        }
+        assert!(query(&session, "show tables like '__mv_shadow_%'").is_empty());
+        assert_eq!(
+            f.domain.table_by_name("test", "mv_runtime").unwrap().ID,
+            old_id
+        );
+        assert_eq!(
+            query(&session, "SELECT * FROM mv_runtime ORDER BY g"),
+            before
+        );
+    } else {
+        result.unwrap();
+    }
+    drop(guard);
+    let action = if fail_build { 94 } else { 92 };
+    let jobs = query(
+        &session,
+        "SELECT job_id FROM mysql.tidb_ddl_history ORDER BY job_id DESC LIMIT 20",
+    );
+    let job = jobs
+        .iter()
+        .filter_map(|row| {
+            f.reader()
+                .get_history_ddl_job(row[0].parse::<i64>().unwrap())
+                .unwrap()
+        })
+        .find(|job| job.tp == action)
+        .expect("real cutover/drop-shadow DDL history must exist");
+    let pending = query(
+        &session,
+        &format!(
+            "SELECT COUNT(*) FROM mysql.gc_delete_range WHERE job_id={}",
+            job.id
+        ),
+    )[0][0]
+        .parse::<u64>()
+        .unwrap();
+    let completed = query(
+        &session,
+        &format!(
+            "SELECT COUNT(*) FROM mysql.gc_delete_range_done WHERE job_id={}",
+            job.id
+        ),
+    )[0][0]
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        pending + completed > 0,
+        "action {action}, job {} must retain physical-range cleanup",
+        job.id
+    );
 }
 
 #[test]

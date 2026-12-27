@@ -300,6 +300,18 @@ fn group_index(
 }
 
 impl ConcreteSession {
+    pub(super) fn mview_duplicate(&self, db: &str, name: &str, ignore: bool) -> SessionResult<()> {
+        let message = format!("Table '{db}.{name}' already exists");
+        if !ignore {
+            return Err(SessionError::new(format!("[schema:1050]{message}")));
+        }
+        self.state
+            .borrow_mut()
+            .current_warnings
+            .push(SessionWarning::note_with_code(1050, message));
+        Ok(())
+    }
+
     pub(super) fn execute_create_mview(
         &self,
         create: &ast::CreateMaterializedViewStmt,
@@ -314,6 +326,9 @@ impl ConcreteSession {
         } else {
             name.Schema.L.clone()
         };
+        if create.IfNotExists && self.domain.table_by_name(&db, &name.Name.L).is_ok() {
+            return self.mview_duplicate(&db, &name.Name.O, true);
+        }
         let node = create
             .Select
             .as_deref()
@@ -387,7 +402,16 @@ impl ConcreteSession {
                 &astersql_infoschema::CiString::new(&db),
                 &astersql_infoschema::CiString::new(&src.Name.L),
             )
-            .map_err(|e| session_error("resolve materialized view base", e))?;
+            .map_err(|e| {
+                if e.code == "ErrNoSuchTable" {
+                    SessionError::new(format!(
+                        "[schema:1146]Table '{db}.{}' doesn't exist",
+                        src.Name.O
+                    ))
+                } else {
+                    session_error("resolve materialized view base", e)
+                }
+            })?;
         create_mv::validate_source_state(&db, &base).map_err(SessionError::new)?;
         create_mv::validate_nesting_depth(&base, |id| {
             schema
@@ -471,8 +495,11 @@ impl ConcreteSession {
                 }
             })
             .collect();
-        let context =
-            astersql_meta_metabuild::NewContext::<(), std::convert::Infallible>(Vec::new());
+        let context = astersql_meta_metabuild::NewContext::<(), std::convert::Infallible>(vec![
+            astersql_meta_metabuild::WithClusteredIndexDefMode(
+                self.state.borrow().clustered_index_def_mode,
+            ),
+        ]);
         let mut table = astersql_ddl::BuildTableInfoFromAST(
             &context,
             &ast::CreateTableStmt {
@@ -543,11 +570,19 @@ impl ConcreteSession {
             .map_err(|e| session_error("encode view job", e))?,
             ..Default::default()
         };
-        self.domain
+        #[cfg(test)]
+        astersql_testkit_testfailpoint::inject_value("beforeCreateMViewSubmit", &name.Name.L);
+        let result = self
+            .domain
             .ddl()
             .ok_or_else(|| SessionError::new("normal DDL service unavailable"))?
-            .submit_persistent_job(&mut job)
-            .map_err(SessionError::new)?;
+            .submit_persistent_job(&mut job);
+        if let Err(error) = result {
+            if create.IfNotExists && error.contains("[schema:1050]") {
+                return self.mview_duplicate(&job.schema_name, &name.Name.O, true);
+            }
+            return Err(SessionError::new(error));
+        }
         self.domain
             .refresh_materialized_view_metadata()
             .map_err(|e| session_error("reload materialized view", e))?;

@@ -2135,6 +2135,7 @@ pub struct MLogAccumulationAlertClause {
 }
 
 pub struct CreateMaterializedViewStmt {
+    pub IfNotExists: bool,
     pub node_text: base::AstNode,
     pub ViewName: Option<TableName>,
     pub Cols: Vec<CIStr>,
@@ -2147,6 +2148,7 @@ pub struct CreateMaterializedViewStmt {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CreateMaterializedViewLogStmt {
+    pub IfNotExists: bool,
     pub node_text: base::AstNode,
     pub Table: Option<TableName>,
     pub Cols: Vec<CIStr>,

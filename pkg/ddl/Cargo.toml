@@ -9,6 +9,7 @@ semver = "1"
 astersql-ddl-label = { path = "label" }
 astersql-testkit-testfailpoint = { path = "../testkit/testfailpoint" }
 astersql-store-driver-error = { path = "../store/driver/error" }
+astersql-util-mviewutil = { path = "../util/mviewutil" }
 astersql-util-regionsplit = { path = "../util/regionsplit" }
 astersql-meta-autoid = { path = "../meta/autoid" }
 "astersql-config" = { package = "astersql-config", path = "../config" }
