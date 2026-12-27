@@ -945,12 +945,21 @@ impl astersql_executor::analyze::CanonicalAnalyzeRuntime for SessionAnalyzeRunti
             else {
                 continue;
             };
-            if info.GetPartitionInfo().is_some() && profile.physical_id == info.ID {
+            if info.GetPartitionInfo().is_none() {
+                continue;
+            }
+            if profile.physical_id == info.ID {
                 for column in profile.columns.values_mut() {
                     column.fm_sketch.clear();
                 }
                 for index in profile.indexes.values_mut() {
                     index.fm_sketch.clear();
+                }
+            } else {
+                // The merge consumes partition samples, but only the logical
+                // table publishes statistics for global indexes.
+                for index in info.Indices.iter().filter(|index| index.Global) {
+                    profile.indexes.remove(&index.ID);
                 }
             }
         }

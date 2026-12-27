@@ -300,6 +300,60 @@ fn global_stats_same_upper_group_at_bucket_boundary() {
 }
 
 #[test]
+#[allow(non_snake_case)]
+fn TestMixedGlobalAndLocalIndexPartitionStats() {
+    let (domain, session) = CreateAnalyzeSession().unwrap();
+    // Domain registers physical statistics synchronously during CREATE TABLE.
+    for sql in [
+        "use test",
+        "create table t (a int, b int, c int, d varchar(20), index b(b), \
+         unique index b_s((b+1)) global, unique index d_s(d(3)) global) \
+         partition by hash(a) partitions 5",
+        "insert into t values (1,1,1,'abc'), (2,2,2,'abd'), (3,3,3,'axe'), \
+         (4,4,4,'axf'), (5,5,5,'azd')",
+        "analyze table t index b, b_s, d_s",
+    ] {
+        session.execute(sql).expect(sql);
+    }
+
+    // Inspect the cache published by ANALYZE before any subsequent refresh.
+    let info = domain.table_by_name("test", "t").unwrap();
+    let partitions = &info.GetPartitionInfo().unwrap().Definitions;
+    assert_eq!(partitions.len(), 5);
+    assert_eq!(info.Columns.iter().filter(|col| !col.Hidden).count(), 4);
+    assert_eq!(info.Indices.len(), 3);
+    assert_eq!(info.Indices.iter().filter(|idx| idx.Global).count(), 2);
+    let handle = domain.stats_handle();
+    let handle = handle.lock().unwrap();
+    let cache = handle.cache();
+    cache.wait_for_async_updates();
+    for def in partitions {
+        let name = &def.Name.O;
+        let stats = cache.get(def.ID).unwrap_or_else(|| panic!("missing {name}"));
+        assert!(!stats.pseudo, "{name}");
+        for col in info.Columns.iter().filter(|col| !col.Hidden) {
+            let hist = stats.columns.get(&col.ID).expect(&col.Name.O);
+            assert!(hist.loaded_or_evicted, "{name}.{}", col.Name.O);
+            assert_eq!((hist.ndv, hist.null_count), (1, 0), "{name}.{}", col.Name.O);
+        }
+        for idx in &info.Indices {
+            let hist = stats.indexes.get(&idx.ID);
+            if idx.Global {
+                assert!(
+                    !hist.is_some_and(|h| h.analyzed || h.fully_loaded || h.stats_version != 0),
+                    "{name}.{}",
+                    idx.Name.O
+                );
+                continue;
+            }
+            let hist = hist.expect(&idx.Name.O);
+            assert!(hist.fully_loaded, "{name}.{}", idx.Name.O);
+            assert_eq!((hist.ndv, hist.null_count), (1, 0), "{name}.{}", idx.Name.O);
+        }
+    }
+}
+
+#[test]
 fn combined_merge_global_index_exact_topn_estimates() {
     let (_domain, session) = CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
     for sql in [
