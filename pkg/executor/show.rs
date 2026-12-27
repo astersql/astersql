@@ -302,18 +302,15 @@ pub struct RegionDistribution {
     pub region_peer_read_query: u64,
 }
 
-/// 运行中 IMPORT 作业的运行时进度信息。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ImportRuntimeInfo {
-    pub import_rows: u64,
-    pub update_time: Option<SystemTime>,
-    pub step: String,
-    pub processed_size: String,
-    pub total_size: String,
-    pub percent: String,
-    pub speed: String,
-    pub eta: String,
-    pub awaiting_resolution_error: Option<String>,
+use astersql_dxf_framework_proto as import_proto;
+pub use astersql_dxf_importinto::taskinfo::RuntimeInfo as ImportRuntimeInfo;
+use astersql_dxf_importinto::taskinfo::{GetJobRuntimeInfo, StorageRuntimeInfoProvider};
+
+fn import_update_time(info: &ImportRuntimeInfo) -> Option<SystemTime> {
+    info.UpdateTime
+        .filter(|time| !time.IsZero())
+        .and_then(|time| time.GoTime(chrono_tz::UTC).ok())
+        .map(SystemTime::from)
 }
 
 /// IMPORT INTO 作业的持久化/展示信息。
@@ -445,7 +442,10 @@ pub trait ShowRuntimeContext: Send + Sync {
         table: &TableName,
     ) -> ShowResult<Vec<showTableRegionRowItem>>;
     fn ImportJobs(&self, request: &ShowRequest) -> ShowResult<Vec<ImportJobInfo>>;
-    fn ImportRuntime(&self, job_id: i64) -> ShowResult<Option<ImportRuntimeInfo>>;
+    fn ImportRuntime(&self, job_id: i64) -> ShowResult<Option<ImportRuntimeInfo>> {
+        let provider = StorageRuntimeInfoProvider::New()?;
+        GetJobRuntimeInfo(&provider, chrono_tz::UTC, job_id).map(Some)
+    }
     fn DistributionJobs(&self, request: &ShowRequest) -> ShowResult<Vec<DistributionJob>>;
     /// Current store keyspace, None only outside keyspace mode.
     fn DistributionKeyspaceID(&self) -> Option<u32>;
@@ -1219,7 +1219,7 @@ impl ShowExec {
             };
             let update_time = runtime
                 .as_ref()
-                .and_then(|info| info.update_time)
+                .and_then(import_update_time)
                 .or(job.update_time);
             let group = groups
                 .entry(job.group_key.clone())
@@ -1270,12 +1270,12 @@ impl ShowExec {
                 None
             };
             // 运行时若存在待解决冲突错误，覆盖展示状态。
-            if let Some(message) = runtime
+            if let Some(info) = runtime
                 .as_ref()
-                .and_then(|runtime| runtime.awaiting_resolution_error.as_ref())
+                .filter(|info| info.Status == import_proto::TaskStateAwaitingResolution)
             {
                 job.status = "awaiting-resolution".to_owned();
-                job.error_message = message.clone();
+                job.error_message = info.ErrorMsg.clone();
             }
             handleImportJobInfo(self.result_mut(), &job, runtime.as_ref());
         }
@@ -1482,12 +1482,19 @@ pub fn FillOneImportJobInfo(
         escapeIdentifier(&info.table_schema),
         escapeIdentifier(&info.table_name)
     );
-    let source_size = info.source_file_size.map_or_else(
-        || ShowValue::String("N/A".to_owned()),
-        |size| ShowValue::String(formatBytes(size)),
-    );
+    let source_size = info
+        .source_file_size
+        .filter(|&size| {
+            size > 0
+                || !(info.status == "pending"
+                    || (info.status == "running" && info.step == "preparing"))
+        })
+        .map_or_else(
+            || ShowValue::String("N/A".to_owned()),
+            |size| ShowValue::String(formatBytes(size)),
+        );
     let imported_rows = run_info
-        .map(|runtime| ShowValue::Uint64(runtime.import_rows))
+        .map(|runtime| ShowValue::Uint64(runtime.ImportRows as u64))
         .or_else(|| {
             info.IsSuccess()
                 .then_some(ShowValue::Uint64(info.imported_rows))
@@ -1506,7 +1513,7 @@ pub fn FillOneImportJobInfo(
         info.error_message.clone()
     };
     let update_time = match run_info {
-        Some(runtime) => runtime.update_time.or(info.update_time),
+        Some(runtime) => import_update_time(runtime).or(info.update_time),
         None => info.end_time,
     };
     let mut row = vec![
@@ -1532,12 +1539,12 @@ pub fn FillOneImportJobInfo(
     ];
     if let Some(runtime) = run_info {
         row.extend([
-            runtime.step.clone().into(),
-            runtime.processed_size.clone().into(),
-            runtime.total_size.clone().into(),
-            runtime.percent.clone().into(),
-            runtime.speed.clone().into(),
-            runtime.eta.clone().into(),
+            import_proto::Step2Str(import_proto::ImportInto, runtime.Step).into(),
+            runtime.ProcessedSize().into(),
+            runtime.TotalSize().into(),
+            runtime.Percent().into(),
+            runtime.SpeedStr().into(),
+            runtime.ETA().into(),
         ]);
     } else {
         row.extend(std::iter::repeat_n(ShowValue::Null, 6));

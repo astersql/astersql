@@ -237,8 +237,8 @@ fn dangling_import_job_cancellation_preserves_state_guards_on_real_sql() {
 #[cfg(feature = "nextgen")]
 #[test]
 fn user_keyspace_job_cancelled_before_task_commit_stops_admission() {
-    use astersql_dxf_importinto::job::{
-        StorageSessionTableModeChanger, StorageTaskSubmissionService, SubmitTask,
+    use crate::import_into::{
+        StorageSessionTableModeChanger, StorageTaskSubmissionService, SubmitImportTask,
     };
     use astersql_dxf_importinto::scheduler::{
         ImportJobJsonCodec, checkImportJobNotCancelled, withImportJobSession,
@@ -266,7 +266,7 @@ fn user_keyspace_job_cancelled_before_task_commit_stops_admission() {
         move |id| {
             assert_eq!(
                 sys_manager
-                    .GetTaskBaseByKeyWithHistory((), astersql_dxf_importinto::TaskKey(id))
+                    .GetTaskBaseByKeyWithHistory((), astersql_dxf_importinto::taskkey::ForJob(id))
                     .unwrap_err(),
                 astersql_dxf_framework_storage::ErrTaskNotFound
             );
@@ -298,7 +298,7 @@ fn user_keyspace_job_cancelled_before_task_commit_stops_admission() {
         }),
         ..Default::default()
     };
-    let task = SubmitTask(
+    let task = SubmitImportTask(
         &service,
         &mut plan,
         "IMPORT INTO test.t FROM 'gs://bucket/data.csv'",
@@ -359,7 +359,7 @@ fn task_started_after_probe_miss_cannot_cancel_a_running_job() {
         Ok(())
     })
     .unwrap();
-    let key = astersql_dxf_importinto::TaskKey(id);
+    let key = astersql_dxf_importinto::taskkey::ForJob(id);
     let error = crate::import_into_storage::cancelImportJobWithFallbackHook(
         &Default::default(),
         id,
@@ -480,7 +480,7 @@ fn archived_reverted_task_does_not_cancel_pending_user_job() {
         Ok(())
     })
     .unwrap();
-    let key = astersql_dxf_importinto::TaskKey(id);
+    let key = astersql_dxf_importinto::taskkey::ForJob(id);
     let task_id = tasks
         .CreateTask(
             (),
@@ -560,7 +560,7 @@ fn task_committed_after_lookup_miss_does_not_delay_pending_job_cancel() {
         Ok(())
     })
     .unwrap();
-    let key = astersql_dxf_importinto::TaskKey(id);
+    let key = astersql_dxf_importinto::taskkey::ForJob(id);
     assert_eq!(
         tasks
             .GetTaskBaseByKeyWithHistory((), key.clone())
@@ -691,7 +691,7 @@ fn TestNewImportPlanMatchesResolvedInput() {
         assert_eq!(sql.ImportantSysVars, input.ImportantSysVars);
         assert_eq!(sql.SpecifiedOptionNames, input.SpecifiedOptionNames);
         let encode = |plan| {
-            let bytes = astersql_dxf_importinto::TaskMeta {
+            let bytes = astersql_dxf_importinto::taskinfo::TaskMeta {
                 Plan: plan,
                 ..Default::default()
             }

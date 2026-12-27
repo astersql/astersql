@@ -130,7 +130,7 @@ fn check_split_file(session: &ConcreteSession, real_tikv: bool) {
     let job_id: i64 = result[0][0].parse().unwrap();
     let manager = session.ImportTaskManager().unwrap();
     let persisted = manager
-        .GetTaskByKeyWithHistory((), astersql_dxf_importinto::TaskKey(job_id))
+        .GetTaskByKeyWithHistory((), astersql_dxf_importinto::taskkey::ForJob(job_id))
         .unwrap();
     let persisted_subtasks = manager
         .GetSubtasksWithHistory(
@@ -141,7 +141,7 @@ fn check_split_file(session: &ConcreteSession, real_tikv: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(persisted_subtasks.len(), 3);
-    let metadata = astersql_dxf_importinto::TaskMeta::Unmarshal(&persisted.Meta).unwrap();
+    let metadata = astersql_dxf_importinto::taskinfo::TaskMeta::Unmarshal(&persisted.Meta).unwrap();
     assert_eq!(metadata.JobID, job_id);
     assert_eq!(metadata.Plan.Path, source);
     assert!(metadata.Plan.SplitFile);
@@ -176,7 +176,7 @@ fn check_split_file(session: &ConcreteSession, real_tikv: bool) {
     // The active rows must have been moved, not copied into a session cache.
     assert!(manager.GetTaskByID((), persisted.ID).is_err());
     let task = session
-        .ImportFileTaskByKeyWithHistory(&astersql_dxf_importinto::TaskKey(job_id))
+        .ImportFileTaskByKeyWithHistory(&astersql_dxf_importinto::taskkey::ForJob(job_id))
         .unwrap();
     assert_eq!(task.state, "succeed");
     assert_eq!(
@@ -213,10 +213,10 @@ fn check_split_file(session: &ConcreteSession, real_tikv: bool) {
             let task = manager
                 .GetTaskByKeyWithHistory(
                     (),
-                    astersql_dxf_importinto::TaskKey(result[0][0].parse().unwrap()),
+                    astersql_dxf_importinto::taskkey::ForJob(result[0][0].parse().unwrap()),
                 )
                 .unwrap();
-            let meta = astersql_dxf_importinto::TaskMeta::Unmarshal(&task.Meta).unwrap();
+            let meta = astersql_dxf_importinto::taskinfo::TaskMeta::Unmarshal(&task.Meta).unwrap();
             let mut layout = meta
                 .ChunkMap
                 .iter()
@@ -347,7 +347,7 @@ fn check_split_file(session: &ConcreteSession, real_tikv: bool) {
     );
     assert_eq!(failed_job.len(), 1);
     let failed = session
-        .ImportFileTaskByKeyWithHistory(&astersql_dxf_importinto::TaskKey(
+        .ImportFileTaskByKeyWithHistory(&astersql_dxf_importinto::taskkey::ForJob(
             failed_job[0][0].parse().unwrap(),
         ))
         .unwrap();

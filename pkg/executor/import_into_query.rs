@@ -16,8 +16,9 @@
 //! IMPORT INTO FROM SELECT 的 DXF worker 路由、计划准备与结果恢复。
 
 use astersql_dxf_framework_proto as proto;
-use astersql_dxf_importinto::TaskMeta;
+use astersql_dxf_importinto::taskinfo::TaskMeta;
 use astersql_errors as errors;
+pub use astersql_executor_import_query::{QuerySession, RunImportQuery, SelectRows};
 use astersql_executor_importer as importer;
 
 /// NextGen 的 SELECT 在 DXF worker 执行；Classic 继续使用提交会话本地管线。

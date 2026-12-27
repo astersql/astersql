@@ -650,11 +650,11 @@ fn test_detached_job_without_prepare_mode_still_succeeds() {
     object(&s, "detached-job-without-prepare-mode-sort", "seed", "seed");
     testfailpoint::Enable(
         &s.t,
-        "github.com/pingcap/tidb/pkg/dxf/importinto/mockDisableAsyncPrepare",
+        "github.com/pingcap/tidb/pkg/executor/importer/mockDisableAsyncPrepare",
         "return",
     );
     let scheduler = block_scheduler(&s);
-    assert!(!importinto::ShouldUseAsyncPrepare(&importer::Plan {
+    assert!(!importer::ShouldUseAsyncPrepare(&importer::Plan {
         CloudStorageURI: "gs://mock-bucket/mock-path".into(),
         ..Default::default()
     }));

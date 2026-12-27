@@ -1481,15 +1481,6 @@ pub mod importinto {
             TaskKey(job_id)
         }
     }
-
-    pub fn ShouldUseAsyncPrepare(plan: &importer::Plan) -> bool {
-        if failpoint::is_enabled(
-            "github.com/pingcap/tidb/pkg/dxf/importinto/mockDisableAsyncPrepare",
-        ) {
-            return false;
-        }
-        kerneltype::IsNextGen() && !plan.CloudStorageURI.is_empty()
-    }
 }
 
 pub mod execute {
@@ -1522,6 +1513,14 @@ pub mod execute {
 }
 
 pub mod importer {
+    pub fn ShouldUseAsyncPrepare(plan: &Plan) -> bool {
+        if failpoint::is_enabled(
+            "github.com/pingcap/tidb/pkg/executor/importer/mockDisableAsyncPrepare",
+        ) {
+            return false;
+        }
+        kerneltype::IsNextGen() && !deploymode::IsStarter() && !plan.CloudStorageURI.is_empty()
+    }
     use super::*;
     use std::sync::atomic::AtomicI64;
 
@@ -4812,7 +4811,7 @@ pub mod testkit {
             if job_runtime::cancelled(job_id) {
                 return Err("cancelled by user".into());
             }
-            let async_prepare = importinto::ShouldUseAsyncPrepare(&importer::Plan {
+            let async_prepare = importer::ShouldUseAsyncPrepare(&importer::Plan {
                 CloudStorageURI: cloud_uri.clone().unwrap_or_default(),
                 ..Default::default()
             });

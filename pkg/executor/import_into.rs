@@ -539,3 +539,5 @@ pub fn NewImportPlan(
     };
     importer::NewImportPlanFromInput(session, Some(&input), target_node_cpu_count)
 }
+
+pub use crate::import_submission::*;

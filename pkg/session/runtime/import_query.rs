@@ -11,71 +11,48 @@ use astersql_lightning_verification as verification;
 use std::sync::mpsc;
 
 /// 在 DXF worker 的系统会话中恢复查询快照并执行 IMPORT FROM SELECT。
-pub struct ImportQueryWorkerRunner {
+pub struct ImportQueryWorkerSession {
     domain: Arc<astersql_domain::Domain>,
 }
 
-impl ImportQueryWorkerRunner {
+impl ImportQueryWorkerSession {
     pub fn new(domain: Arc<astersql_domain::Domain>) -> Self {
         Self { domain }
     }
 }
 
-impl astersql_dxf_importinto::ImportQueryRunner for ImportQueryWorkerRunner {
-    fn RunImportQuery(
+impl astersql_executor::import_into_query::QuerySession for ImportQueryWorkerSession {
+    fn SelectAtSnapshot(
         &self,
-        context: astersql_dxf_framework_taskexecutor_execute::Context,
-        source: Arc<importer::QuerySource>,
+        source: &importer::QuerySource,
         statement: &str,
         column_count: usize,
         memory_quota: i64,
-        output: astersql_dxf_importinto::QueryChunkSender,
-    ) -> Result<(), astersql_errors::SharedError> {
-        let run = || -> SessionResult<()> {
-            if context.is_cancelled() || output.IsCancelled() {
-                return Err(error("import query was cancelled"));
-            }
-            let mut worker = ConcreteSession::new(self.domain.clone());
-            let selected = worker.execute_worker_select(
-                &source,
+    ) -> Result<astersql_executor::import_into_query::SelectRows, astersql_errors::SharedError>
+    {
+        let mut worker = ConcreteSession::new(self.domain.clone());
+        let selected = worker
+            .execute_worker_select(
+                source,
                 statement,
                 column_count,
                 memory_quota,
                 astersql_config_kerneltype::IsNextGen(),
-            )?;
-            let mut row_id_offset = 0_i64;
-            for batch in selected.rows.chunks(1024) {
-                if context.is_cancelled() || output.IsCancelled() {
-                    return Err(error("import query was cancelled"));
-                }
-                let rows = batch
-                    .iter()
-                    .map(|row| {
-                        selected
-                            .columns
-                            .iter()
-                            .map(|column| match row.get(column).cloned().flatten() {
-                                None => encode::Datum::Null,
-                                Some(value) => match super::row_codec::binary_runtime_bytes(&value)
-                                {
-                                    Some(bytes) => encode::Datum::Bytes(bytes),
-                                    None => encode::Datum::String(value),
-                                },
-                            })
-                            .collect()
-                    })
-                    .collect();
-                output
-                    .Send(importer::QueryChunk {
-                        rows,
-                        row_id_offset,
-                    })
-                    .map_err(error)?;
-                row_id_offset = row_id_offset.wrapping_add(batch.len() as i64);
-            }
-            Ok(())
-        };
-        run().map_err(|error| astersql_errors::New(error.to_string()))
+            )
+            .map_err(|error| astersql_errors::New(error.to_string()))?;
+        let columns = selected.columns;
+        Ok(Box::new(selected.rows.into_iter().map(move |row| {
+            columns
+                .iter()
+                .map(|column| match row.get(column).cloned().flatten() {
+                    None => encode::Datum::Null,
+                    Some(value) => match super::row_codec::binary_runtime_bytes(&value) {
+                        Some(bytes) => encode::Datum::Bytes(bytes),
+                        None => encode::Datum::String(value),
+                    },
+                })
+                .collect()
+        })))
     }
 }
 

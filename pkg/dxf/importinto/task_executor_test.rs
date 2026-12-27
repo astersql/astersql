@@ -146,22 +146,21 @@ fn import_step_dispatch_uses_bound_runtime_store_for_all_host_stages() {
         fn TaskStore(&self) -> Arc<dyn astersql_kv::Storage + Send + Sync> {
             self.store.clone()
         }
-        fn QueryRunner(&self) -> Option<Arc<dyn crate::task_executor::ImportQueryRunner>> {
-            struct Runner;
-            impl crate::task_executor::ImportQueryRunner for Runner {
-                fn RunImportQuery(
+        fn QuerySession(&self) -> Option<Arc<dyn crate::QuerySession>> {
+            struct Session;
+            impl crate::QuerySession for Session {
+                fn SelectAtSnapshot(
                     &self,
-                    _: execute::Context,
-                    _: Arc<astersql_executor_importer::QuerySource>,
+                    _: &astersql_executor_importer::QuerySource,
                     _: &str,
                     _: usize,
                     _: i64,
-                    _: crate::task_executor::QueryChunkSender,
-                ) -> Result<(), astersql_errors::SharedError> {
-                    Ok(())
+                ) -> Result<astersql_executor_import_query::SelectRows, astersql_errors::SharedError>
+                {
+                    Ok(Box::new(std::iter::empty()))
                 }
             }
-            Some(Arc::new(Runner))
+            Some(Arc::new(Session))
         }
         fn NewWriteIngestBackend(
             &self,

@@ -126,3 +126,79 @@ fn test_show_create_table_formatter_receives_owning_database() {
         "Owner.t"
     );
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestFillOneImportJobInfo() {
+    use astersql_dxf_framework_proto as proto;
+    use astersql_dxf_importinto::taskinfo::RuntimeInfo;
+
+    let mut job = ImportJobInfo {
+        update_time: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(10)),
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    FillOneImportJobInfo(&mut rows, &job, None);
+    for column in [8, 11, 12] {
+        assert_eq!(rows[0][column], ShowValue::Null);
+    }
+    let mut runtime = RuntimeInfo::default();
+    FillOneImportJobInfo(&mut rows, &job, Some(&runtime));
+    assert_eq!(rows[1][8], ShowValue::Uint64(0));
+    assert_eq!(rows[1][11], ShowValue::Null);
+    assert_eq!(rows[1][12], ShowValue::Null);
+    assert_eq!(rows[1][14], ShowValue::String("10.000000000".into()));
+
+    job.status = "finished".into();
+    job.imported_rows = 123;
+    job.start_time = job.update_time;
+    job.end_time = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(20));
+    FillOneImportJobInfo(&mut rows, &job, None);
+    assert_eq!(rows[2][8], ShowValue::Uint64(123));
+    assert_ne!(rows[2][11], ShowValue::Null);
+    assert_ne!(rows[2][12], ShowValue::Null);
+    runtime.Step = proto::ImportStepImport;
+    runtime.Processed = 10;
+    runtime.Total = 100_000;
+    runtime.Speed = 2;
+    FillOneImportJobInfo(&mut rows, &job, Some(&runtime));
+    for (col, value) in [(16, "10B"), (17, "97.66KiB"), (18, "0"), (20, "13:53:15")] {
+        assert_eq!(rows[3][col], ShowValue::String(value.into()));
+    }
+    runtime.UpdateTime = Some(astersql_types::time::NewTime(
+        astersql_types::time::FromDate(1970, 1, 1, 0, 0, 30, 0),
+        astersql_parser_mysql::r#type::TypeDatetime,
+        0,
+    ));
+    FillOneImportJobInfo(&mut rows, &job, Some(&runtime));
+    assert_eq!(rows[4][14], ShowValue::String("30.000000000".into()));
+    runtime.Step = proto::ImportStepCollectConflicts;
+    runtime.Processed = 12;
+    runtime.Total = 34;
+    runtime.Speed = 5;
+    FillOneImportJobInfo(&mut rows, &job, Some(&runtime));
+    for (col, value) in [
+        (16, "12 conflicts"),
+        (17, "34 conflicts"),
+        (19, "5 conflicts/s"),
+    ] {
+        assert_eq!(rows[5][col], ShowValue::String(value.into()));
+    }
+    job.step = "preparing".into();
+    runtime.Step = proto::StepInit;
+    FillOneImportJobInfo(&mut rows, &job, Some(&runtime));
+    assert_eq!(rows[6][5], ShowValue::String("preparing".into()));
+    assert_eq!(rows[6][15], ShowValue::String("init".into()));
+    for (status, step, size, expected) in [
+        ("pending", "", 0, "N/A"),
+        ("running", "preparing", 0, "N/A"),
+        ("running", "importing", 0, "0B"),
+        ("running", "preparing", 3, "3B"),
+    ] {
+        job.status = status.into();
+        job.step = step.into();
+        job.source_file_size = Some(size);
+        FillOneImportJobInfo(&mut rows, &job, None);
+        assert_eq!(rows.last().unwrap()[7], ShowValue::String(expected.into()));
+    }
+}

@@ -35,9 +35,10 @@ pub use task_executor::*;
 /// 逻辑计划到物理计划/子任务 meta 的规划器。
 pub mod planner;
 pub use planner::*;
-/// IMPORT INTO 作业生命周期管理。
-pub mod job;
-pub use job::*;
+/// 持久化任务信息与 SHOW IMPORT 运行时进度。
+pub mod taskinfo;
+pub use taskinfo::*;
+pub use astersql_dxf_importinto_taskkey::taskkey;
 /// 导入结束后的表模式恢复与资源清理。
 pub mod clean_up;
 pub use clean_up::*;
@@ -60,12 +61,6 @@ mod conflictrows_test;
 #[cfg(test)]
 #[path = "encode_and_sort_operator_test.rs"]
 mod encode_and_sort_operator_test;
-#[cfg(test)]
-#[path = "job_test.rs"]
-mod job_test;
-#[cfg(test)]
-#[path = "job_testkit_test.rs"]
-mod job_testkit_test;
 #[cfg(test)]
 #[path = "metrics_test.rs"]
 mod metrics_test;

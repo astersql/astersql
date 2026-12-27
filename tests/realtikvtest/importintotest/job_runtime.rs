@@ -283,7 +283,7 @@ impl ImportIntoRuntime for Runtime {
             .find(" from ")
             .ok_or_else(|| Error("missing FROM".into()))?;
         let uri = extract_quoted(&sql[pos + 6..]).ok_or_else(|| Error("missing URI".into()))?;
-        let asynchronous = importinto::ShouldUseAsyncPrepare(&importer::Plan {
+        let asynchronous = importer::ShouldUseAsyncPrepare(&importer::Plan {
             CloudStorageURI: extract_with_cloud_uri(&sql).unwrap_or_default(),
             ..Default::default()
         });

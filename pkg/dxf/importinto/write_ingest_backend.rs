@@ -324,8 +324,8 @@ impl ImportStepHost for GlobalSortImportHost {
     fn TaskStore(&self) -> Arc<dyn astersql_kv::Storage + Send + Sync> {
         self.inner.TaskStore()
     }
-    fn QueryRunner(&self) -> Option<Arc<dyn crate::task_executor::ImportQueryRunner>> {
-        self.inner.QueryRunner()
+    fn QuerySession(&self) -> Option<Arc<dyn crate::task_executor::QuerySession>> {
+        self.inner.QuerySession()
     }
     fn NewWriteIngestBackend(
         &self,

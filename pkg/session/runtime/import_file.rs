@@ -238,7 +238,7 @@ impl ConcreteSession {
             job_id = rows.first().ok_or_else(|| dxf::Error::new("missing import job ID"))?.GetInt64(0);
             Ok(())
         }).map_err(error)?;
-        let mut task_meta = astersql_dxf_importinto::TaskMeta {
+        let mut task_meta = astersql_dxf_importinto::taskinfo::TaskMeta {
             JobID: job_id,
             Stmt: sql.to_owned(),
             Plan: importer::Plan {
@@ -288,7 +288,7 @@ impl ConcreteSession {
         let task_id = manager
             .CreateTask(
                 (),
-                astersql_dxf_importinto::TaskKey(job_id),
+                astersql_dxf_importinto::taskkey::ForJob(job_id),
                 dxf::proto::ImportInto,
                 String::new(),
                 1,

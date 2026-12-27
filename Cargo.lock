@@ -3101,7 +3101,6 @@ dependencies = [
 name = "astersql-dxf-framework-planner"
 version = "0.1.0"
 dependencies = [
- "astersql-dxf-framework-handle",
  "astersql-dxf-framework-mock",
  "astersql-dxf-framework-proto",
  "astersql-dxf-framework-storage",
@@ -3304,6 +3303,7 @@ dependencies = [
  "astersql-dxf-importinto-taskkey",
  "astersql-dxf-operator",
  "astersql-errors",
+ "astersql-executor-import-query",
  "astersql-executor-importer",
  "astersql-importinto-jobstats",
  "astersql-infoschema",
@@ -3502,6 +3502,7 @@ dependencies = [
  "astersql-errors",
  "astersql-executor-aggfuncs",
  "astersql-executor-aggregate",
+ "astersql-executor-import-query",
  "astersql-executor-importer",
  "astersql-executor-internal-applycache",
  "astersql-executor-internal-builder",
@@ -3757,6 +3758,17 @@ dependencies = [
  "astersql-util-mock",
  "astersql-util-serialization",
  "astersql-util-set",
+]
+
+[[package]]
+name = "astersql-executor-import-query"
+version = "0.1.0"
+dependencies = [
+ "astersql-dxf-framework-taskexecutor-execute",
+ "astersql-errors",
+ "astersql-executor-importer",
+ "astersql-lightning-backend-encode",
+ "astersql-resourcemanager-pool-workerpool",
 ]
 
 [[package]]

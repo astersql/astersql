@@ -140,7 +140,6 @@ pub struct LogicalPlan {
     pub Stmt: String,
     pub EligibleInstances: Vec<ServerInfo>,
     pub ChunkMap: HashMap<i32, Vec<importer::Chunk>>,
-    pub PrepareMode: dxfproto::PrepareMode,
     pub PreparedChunkMapExternalPath: String,
     pub Logger: Logger,
     pub summary: importer::StepSummary,
@@ -174,7 +173,6 @@ impl Default for LogicalPlan {
             Stmt: String::new(),
             EligibleInstances: Vec::new(),
             ChunkMap: HashMap::new(),
-            PrepareMode: dxfproto::PrepareModeDisabled,
             PreparedChunkMapExternalPath: String::new(),
             Logger: astersql_lightning_log::L(),
             summary: importer::StepSummary::default(),
@@ -255,11 +253,10 @@ impl LogicalPlan {
         }
         Ok(())
     }
-    /// 从 Plan 提取任务级 ExtraParams（手动恢复、prepare 模式等）。
+    /// 从 Plan 提取任务级 ExtraParams（手动恢复）。
     pub fn GetTaskExtraParams(&self) -> dxfproto::ExtraParams {
         dxfproto::ExtraParams {
             ManualRecovery: self.Plan.ManualRecovery,
-            PrepareMode: self.PrepareMode,
             ..Default::default()
         }
     }

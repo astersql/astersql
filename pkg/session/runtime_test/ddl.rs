@@ -822,9 +822,9 @@ fn importinto_submission_uses_canonical_sql_and_classic_ddl_backend() {
     manager
         .InitMeta((), "submit-host".into(), "background".into())
         .expect("managed node");
-    let service = astersql_dxf_importinto::job::StorageTaskSubmissionService::WithManagers(
+    let service = astersql_executor::import_into::StorageTaskSubmissionService::WithManagers(
         false,
-        std::sync::Arc::new(astersql_dxf_importinto::job::StorageSessionTableModeChanger),
+        std::sync::Arc::new(astersql_executor::import_into::StorageSessionTableModeChanger),
         manager.clone(),
         manager,
         "scope".into(),
@@ -839,7 +839,7 @@ fn importinto_submission_uses_canonical_sql_and_classic_ddl_backend() {
         User: "root@%".into(),
         ..Default::default()
     };
-    let submitted = astersql_dxf_importinto::job::SubmitTask(&service, &mut plan, "import")
+    let submitted = astersql_executor::import_into::SubmitImportTask(&service, &mut plan, "import")
         .expect("submit IMPORT INTO job and DXF task");
     assert!(submitted.JobID > 0);
     assert!(submitted.TaskID > 0);

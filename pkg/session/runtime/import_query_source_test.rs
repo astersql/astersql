@@ -64,9 +64,9 @@ fn test_import_query_worker_executes_captured_snapshot() {
         sender,
         astersql_resourcemanager_pool_workerpool::Context::background(),
     );
-    let runner = super::import_query::ImportQueryWorkerRunner::new(domain);
-    astersql_dxf_importinto::ImportQueryRunner::RunImportQuery(
-        &runner,
+    let session = super::ImportQueryWorkerSession::new(domain);
+    astersql_executor::import_into_query::RunImportQuery(
+        &session,
         astersql_dxf_framework_taskexecutor_execute::Context::default(),
         source,
         statement,
@@ -743,7 +743,7 @@ fn test_import_query_plan_execution_column_count() {
             .CaptureImportQuerySource("import into unused_target from select i from query_src")
             .unwrap(),
     );
-    let runner = super::import_query::ImportQueryWorkerRunner::new(domain);
+    let session = super::ImportQueryWorkerSession::new(domain);
     for filter in ["", " where 1=0"] {
         for (projection, expected, actual) in [
             ("i", 2, 1),
@@ -755,8 +755,8 @@ fn test_import_query_plan_execution_column_count() {
                 "import into unused_target from (select {projection} from query_src{filter})"
             );
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            let result = astersql_dxf_importinto::ImportQueryRunner::RunImportQuery(
-                &runner,
+            let result = astersql_executor::import_into_query::RunImportQuery(
+                &session,
                 Default::default(),
                 source.clone(),
                 &sql,
@@ -807,8 +807,8 @@ fn test_import_query_step_explicit_input_fields() {
         astersql_executor_importer::buildFieldMappings(&adapter, &args.ColumnsAndUserVars).unwrap();
     assert_eq!(fields.len(), 2);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    astersql_dxf_importinto::ImportQueryRunner::RunImportQuery(
-        &super::import_query::ImportQueryWorkerRunner::new(domain),
+    astersql_executor::import_into_query::RunImportQuery(
+        &super::ImportQueryWorkerSession::new(domain),
         Default::default(),
         source,
         sql,

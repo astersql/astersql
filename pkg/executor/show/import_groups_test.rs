@@ -170,7 +170,19 @@ fn import_job_rows_keep_go_progress_column_order() {
         ),
         ("post-process", "0B", "0B", "N/A", "0B/s", "N/A", 100),
     ];
-    for (step, processed, total, percent, speed, eta, imported_rows) in cases {
+    let counters = [
+        (import_proto::StepInit, 0, 0, 0),
+        (import_proto::ImportStepEncodeAndSort, 500, 1000, 100),
+        (import_proto::ImportStepMergeSort, 0, 0, 0),
+        (import_proto::ImportStepWriteAndIngest, 500, 1000, 50),
+        (import_proto::ImportStepCollectConflicts, 500, 1000, 50),
+        (import_proto::ImportStepConflictResolution, 500, 500, 50),
+        (import_proto::ImportStepPostProcess, 0, 0, 0),
+    ];
+    assert_eq!(cases.len(), counters.len());
+    for ((step, processed, total, percent, speed, eta, imported_rows), (stage, done, size, rate)) in
+        cases.into_iter().zip(counters)
+    {
         let runtime = Arc::new(GroupRuntime {
             jobs: vec![ImportJobInfo {
                 id: 11,
@@ -178,13 +190,11 @@ fn import_job_rows_keep_go_progress_column_order() {
                 ..Default::default()
             }],
             import_runtime: Some(ImportRuntimeInfo {
-                step: step.into(),
-                processed_size: processed.into(),
-                total_size: total.into(),
-                percent: percent.into(),
-                speed: speed.into(),
-                eta: eta.into(),
-                import_rows: imported_rows,
+                Step: stage,
+                Processed: done,
+                Total: size,
+                Speed: rate,
+                ImportRows: imported_rows as i64,
                 ..Default::default()
             }),
             limit: AtomicU64::new(1),

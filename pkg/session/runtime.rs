@@ -72,6 +72,7 @@ mod explain_select;
 mod import_compression;
 mod import_file;
 mod import_query;
+pub use import_query::ImportQueryWorkerSession;
 mod import_query_source;
 #[cfg(test)]
 #[path = "runtime/import_query_source_test.rs"]

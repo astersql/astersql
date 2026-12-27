@@ -16,7 +16,6 @@ default = []
 kv-runtime = ["dep:astersql-kv"]
 
 [dependencies]
-"astersql-dxf-framework-handle" = { package = "astersql-dxf-framework-handle", path = "../handle" }
 "astersql-dxf-framework-proto" = { package = "astersql-dxf-framework-proto", path = "../proto" }
 "astersql-dxf-framework-storage" = { package = "astersql-dxf-framework-storage", path = "../storage" }
 "astersql-kv" = { package = "astersql-kv", path = "../../../kv", optional = true }

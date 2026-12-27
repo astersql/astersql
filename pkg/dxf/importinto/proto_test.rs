@@ -151,7 +151,7 @@ fn TestPlanMetadataCompatibility() {
     assert_eq!(meta.Plan.LineFieldsInfo.FieldsTerminatedBy, ",");
     assert_eq!(meta.Plan.LineFieldsInfo.LinesTerminatedBy, "\n");
     let encoded: serde_json::Value = serde_json::from_slice(&meta.Marshal().unwrap()).unwrap();
-    let plan = encoded["plan"].as_object().unwrap();
+    let plan = encoded["Plan"].as_object().unwrap();
     for (key, value) in legacy.as_object().unwrap() {
         assert_eq!(plan.get(key), Some(value), "{key}");
     }

@@ -1,0 +1,15 @@
+[package]
+name = "astersql-executor-import-query"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+astersql-dxf-framework-taskexecutor-execute = { path = "../../dxf/framework/taskexecutor/execute" }
+astersql-errors = { path = "../../errors" }
+astersql-executor-importer = { path = "../importer" }
+astersql-lightning-backend-encode = { path = "../../lightning/backend/encode" }
+astersql-resourcemanager-pool-workerpool = { path = "../../resourcemanager/pool/workerpool" }

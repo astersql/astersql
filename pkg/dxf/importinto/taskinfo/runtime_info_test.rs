@@ -15,11 +15,12 @@
 
 // IMPORT INTO job 相关 testkit 集成测试与可执行边界用例。
 
+use super::TaskMeta;
 use crate::FormatSecondAsTime;
-use crate::job::{
-    GetRuntimeInfoForJob, RuntimeInfoProvider, SubtaskRuntimeSummary, TaskKey, TaskRuntimeSnapshot,
+use crate::taskinfo::{
+    GetJobRuntimeInfo, RuntimeInfoProvider, SubtaskRuntimeSummary, TaskRuntimeSnapshot,
 };
-use crate::proto::TaskMeta;
+use crate::taskkey::ForJob as TaskKey;
 use astersql_dxf_framework_proto as dxfproto;
 use astersql_executor_importer as importer;
 use std::time::SystemTime;
@@ -94,7 +95,7 @@ fn imported_rows_match_go_local_and_global_sort_steps() {
         },
         &[(300, 4_000, 0), (400, 4_000, 0)],
     );
-    let info = GetRuntimeInfoForJob(&local, chrono_tz::UTC, 111).unwrap();
+    let info = GetJobRuntimeInfo(&local, chrono_tz::UTC, 111).unwrap();
     assert_eq!(info.ImportRows, 700);
     assert_eq!(info.Percent(), "80");
 
@@ -113,7 +114,7 @@ fn imported_rows_match_go_local_and_global_sort_steps() {
         },
         &[(100, 1_000, 0), (200, 2_000, 0)],
     );
-    let info = GetRuntimeInfoForJob(&global, chrono_tz::UTC, 222).unwrap();
+    let info = GetJobRuntimeInfo(&global, chrono_tz::UTC, 222).unwrap();
     assert_eq!(info.ImportRows, 300);
     assert_eq!(info.Percent(), "30");
 }
@@ -216,179 +217,13 @@ fn show_import_progress_fields_match_go_step_matrix() {
             vec![(20, 200, speed / 2), (30, 300, speed - speed / 2)]
         };
         let provider = runtime_case(333, step, meta.clone(), &rows);
-        let info = GetRuntimeInfoForJob(&provider, chrono_tz::UTC, 333).unwrap();
+        let info = GetJobRuntimeInfo(&provider, chrono_tz::UTC, 333).unwrap();
         assert_eq!(info.ProcessedSize(), processed, "step {step:?}");
         assert_eq!(info.TotalSize(), total, "step {step:?}");
         assert_eq!(info.Percent(), percent, "step {step:?}");
         assert_eq!(info.SpeedStr(), speed_str, "step {step:?}");
         assert_eq!(info.ETA(), eta, "step {step:?}");
         assert_eq!(info.ImportRows, imported_rows, "step {step:?}");
-    }
-}
-
-#[cfg(feature = "nextgen")]
-mod nextgen_submission_tests {
-    use super::*;
-    use crate::job::{StorageSessionTableModeChanger, StorageTaskSubmissionService, SubmitTask};
-    use astersql_dxf_framework_storage as storage;
-    use astersql_meta_model as model;
-    use astersql_parser_ast as ast;
-    use std::sync::{Arc, Mutex};
-
-    struct KeyspaceBackend(Arc<Mutex<Vec<(String, Vec<storage::Value>)>>>);
-
-    impl storage::SQLBackend for KeyspaceBackend {
-        fn execute(
-            &self,
-            sql: &str,
-            args: Vec<storage::Value>,
-        ) -> Result<storage::SQLResult, storage::Error> {
-            self.0.lock().unwrap().push((sql.to_owned(), args));
-            let rows = if sql == "SELECT LAST_INSERT_ID();" {
-                vec![storage::chunk::Row::new(vec![11_i64.into()])]
-            } else if sql == "select @@last_insert_id" {
-                vec![storage::chunk::Row::new(vec![42_i64.into()])]
-            } else if sql.starts_with("select host, role, cpu_count") {
-                vec![storage::chunk::Row::new(vec![
-                    "host".into(),
-                    "background".into(),
-                    8_i64.into(),
-                ])]
-            } else if sql.contains("from mysql.tidb_global_task t where id = %?") {
-                vec![storage::chunk::Row::new(vec![
-                    42_i64.into(),
-                    TaskKey(11).into(),
-                    "ImportInto".into(),
-                    "pending".into(),
-                    0_i64.into(),
-                    0_i64.into(),
-                    1_i64.into(),
-                    storage::Value::Time(SystemTime::UNIX_EPOCH),
-                    "scope".into(),
-                    1_i64.into(),
-                    storage::Value::Json("{}".into()),
-                    "".into(),
-                ])]
-            } else {
-                vec![]
-            };
-            Ok(storage::SQLResult {
-                rows,
-                affected_rows: 1,
-            })
-        }
-    }
-
-    fn manager(calls: Arc<Mutex<Vec<(String, Vec<storage::Value>)>>>) -> storage::TaskManager {
-        let session = storage::sessionctx::Context::with_backend(Arc::new(KeyspaceBackend(calls)));
-        storage::NewTaskManager(storage::util::SessionPool::new(session))
-    }
-
-    fn plan(global_sort: bool) -> importer::Plan {
-        importer::Plan {
-            TableInfo: Some(Arc::new(model::TableInfo {
-                ID: 7,
-                Name: ast::NewCIStr("t"),
-                ..Default::default()
-            })),
-            Parameters: Some(importer::ImportParameters::default()),
-            ThreadCnt: if global_sort { 16 } else { 1 },
-            MaxNodeCnt: if global_sort { 8 } else { 1 },
-            CloudStorageURI: if global_sort {
-                "local:///tmp/prepare-mode-sort".into()
-            } else {
-                String::new()
-            },
-            ..Default::default()
-        }
-    }
-
-    fn inserted_rows(calls: &Arc<Mutex<Vec<(String, Vec<storage::Value>)>>>, table: &str) -> usize {
-        calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(sql, _)| {
-                sql.to_ascii_lowercase()
-                    .starts_with(&format!("insert into mysql.{table}"))
-            })
-            .count()
-    }
-
-    #[test]
-    fn nextgen_submission_routes_jobs_and_tasks_to_go_keyspaces_and_uses_async_prepare() {
-        let sys = Arc::new(Mutex::new(Vec::new()));
-        let user = Arc::new(Mutex::new(Vec::new()));
-        let sys_manager = manager(sys.clone());
-        let user_manager = manager(user.clone());
-        let table_mode = Arc::new(StorageSessionTableModeChanger);
-
-        let system_service = StorageTaskSubmissionService::WithManagers(
-            false,
-            table_mode.clone(),
-            sys_manager.clone(),
-            sys_manager.clone(),
-            "dxf_service".into(),
-            false,
-        );
-        let submitted = SubmitTask(
-            &system_service,
-            &mut plan(false),
-            "import into t from '/path/to/file'",
-        )
-        .unwrap();
-        assert_eq!((submitted.JobID, submitted.TaskID), (11, 42));
-        assert_eq!(inserted_rows(&sys, "tidb_import_jobs"), 1);
-        assert_eq!(inserted_rows(&sys, "tidb_global_task"), 1);
-        assert_eq!(inserted_rows(&user, "tidb_import_jobs"), 0);
-        assert_eq!(inserted_rows(&user, "tidb_global_task"), 0);
-
-        sys.lock().unwrap().clear();
-        let user_service = StorageTaskSubmissionService::WithManagers(
-            true,
-            table_mode.clone(),
-            user_manager,
-            sys_manager.clone(),
-            "dxf_service".into(),
-            false,
-        );
-        SubmitTask(
-            &user_service,
-            &mut plan(false),
-            "import into t from '/path/to/file'",
-        )
-        .unwrap();
-        assert_eq!(inserted_rows(&user, "tidb_import_jobs"), 1);
-        assert_eq!(inserted_rows(&user, "tidb_global_task"), 0);
-        assert_eq!(inserted_rows(&sys, "tidb_global_task"), 1);
-        assert_eq!(inserted_rows(&sys, "tidb_import_jobs"), 0);
-
-        sys.lock().unwrap().clear();
-        let mut global_plan = plan(true);
-        SubmitTask(
-            &system_service,
-            &mut global_plan,
-            "import into t from 's3://bucket/test.csv'",
-        )
-        .unwrap();
-        assert_eq!((global_plan.ThreadCnt, global_plan.MaxNodeCnt), (1, 1));
-        assert_eq!(inserted_rows(&sys, "tidb_import_jobs"), 1);
-        assert_eq!(inserted_rows(&sys, "tidb_global_task"), 1);
-        let task_insert = sys
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(sql, _)| sql.starts_with("insert into mysql.tidb_global_task"))
-            .cloned()
-            .unwrap();
-        assert_eq!(task_insert.1[4], storage::Value::Int(1));
-        assert_eq!(task_insert.1[8], storage::Value::Int(1));
-        assert!(
-            task_insert
-                .1
-                .iter()
-                .any(|value| *value == storage::Value::Json("{\"prepare_mode\":1}".into()))
-        );
     }
 }
 
@@ -404,7 +239,7 @@ fn import_progress_time_format_matches_go_boundaries() {
 
 #[test]
 fn large_task_ids_isolate_active_subtasks_and_last_update_time() {
-    use crate::job::{RuntimeInfoProvider, StorageRuntimeInfoProvider};
+    use crate::taskinfo::{RuntimeInfoProvider, StorageRuntimeInfoProvider};
     use astersql_dxf_framework_storage as storage;
     let (_store, domain) = astersql_testkit::mockstore::CreateMockStoreAndDomain();
     let session = astersql_session::runtime::ConcreteSession::new(domain);
@@ -413,7 +248,7 @@ fn large_task_ids_isolate_active_subtasks_and_last_update_time() {
     const TARGET: i64 = ADJACENT + 1;
     // Explicit IDs avoid depending on allocator implementation, while using the real tables.
     for (id, job) in [(ADJACENT, 9528), (TARGET, 9527)] {
-        manager.ExecuteSQLWithNewSession((), "insert into mysql.tidb_global_task(id, task_key, type, state, step, concurrency, meta, extra_params) values (%?, %?, 'ImportInto', 'running', 1, 8, '{}', '{}')", vec![id.into(), crate::job::TaskKey(job).into()]).unwrap();
+        manager.ExecuteSQLWithNewSession((), "insert into mysql.tidb_global_task(id, task_key, type, state, step, concurrency, meta, extra_params) values (%?, %?, 'ImportInto', 'running', 1, 8, '{}', '{}')", vec![id.into(), crate::taskkey::ForJob(job).into()]).unwrap();
         manager.ExecuteSQLWithNewSession((), "insert into mysql.tidb_background_subtask(task_key, step, exec_id, state, type, concurrency, state_update_time, meta, summary, checkpoint) values (%?, 1, 'large-id-exec', 'succeed', 1, 8, %?, '{}', '{}', '{}')", vec![id.to_string().into(), if id == TARGET {1000_i64} else {2000_i64}.into()]).unwrap();
     }
     let tasks = [TARGET, ADJACENT]
@@ -433,7 +268,9 @@ fn large_task_ids_isolate_active_subtasks_and_last_update_time() {
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].TaskID, TARGET);
     let provider = StorageRuntimeInfoProvider::WithManager(manager.clone());
-    let runtime = provider.GetTaskRuntime(&crate::job::TaskKey(9527)).unwrap();
+    let runtime = provider
+        .GetTaskRuntime(&crate::taskkey::ForJob(9527))
+        .unwrap();
     assert_eq!(
         runtime.Subtasks.len(),
         1,
@@ -483,7 +320,7 @@ fn large_task_ids_isolate_active_subtasks_and_last_update_time() {
             let provider = StorageRuntimeInfoProvider::WithManager(projected_manager);
             assert_eq!(
                 provider
-                    .GetJobLastUpdateTime(&crate::job::TaskKey(9527))
+                    .GetJobLastUpdateTime(&crate::taskkey::ForJob(9527))
                     .unwrap(),
                 Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1500))
             );

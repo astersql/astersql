@@ -118,6 +118,9 @@ mod foreign_key_test;
 pub mod grant;
 /// IMPORT INTO 批量导入。
 pub mod import_into;
+mod import_submission;
+#[cfg(test)]
+mod import_submission_test;
 pub mod import_into_query;
 /// IMPORT INTO 作业存储与分布式任务取消。
 pub mod import_into_storage;

@@ -34,7 +34,7 @@ pub(crate) fn cancelImportJobWithFallbackHook(
     before_fallback: impl FnOnce(),
 ) -> Result<(), astersql_dxf_framework_storage::Error> {
     use astersql_dxf_framework_storage as storage;
-    let key = astersql_dxf_importinto::TaskKey(job_id);
+    let key = astersql_dxf_importinto::taskkey::ForJob(job_id);
     match task_manager.GetTaskBaseByKeyWithHistory((), key.clone()) {
         Ok(_) => {
             task_manager.WithNewTxn((), |session| {

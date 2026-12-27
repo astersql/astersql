@@ -86,3 +86,6 @@ mod table_import_testkit_test;
 #[cfg(test)]
 #[path = "meta_service_group_test.rs"]
 mod meta_service_group_test;
+
+#[cfg(test)]
+mod async_prepare_test;

@@ -19,8 +19,8 @@ use super::{ShowResult, chunk, errors};
 use crate::{adapter, builder};
 use astersql_dxf_framework_proto as proto;
 use astersql_dxf_importinto::{
-    job::{GetRuntimeInfoForJob, RuntimeInfo, StorageRuntimeInfoProvider},
     scheduler::{ImportJobJsonCodec, withImportJobSession},
+    taskinfo::{GetJobRuntimeInfo, RuntimeInfo, StorageRuntimeInfoProvider},
 };
 use astersql_executor_importer as importer;
 use astersql_importinto_jobstats::*;
@@ -251,7 +251,7 @@ impl RawImportPlan {
         }
         let provider = StorageRuntimeInfoProvider::New()?;
         if let Some(id) = self.job_id {
-            let runtime = GetRuntimeInfoForJob(&provider, chrono_tz::UTC, id)?;
+            let runtime = GetJobRuntimeInfo(&provider, chrono_tz::UTC, id)?;
             return Ok(vec![raw_row(&jobs[0], Some(&runtime))?]);
         }
         let runtime = provider.GetRuntimeInfos(chrono_tz::UTC, &ids)?;

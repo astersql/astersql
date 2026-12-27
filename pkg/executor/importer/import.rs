@@ -2208,3 +2208,18 @@ pub(crate) fn open_parquet_file(
     let parser = FileParser::new_with_location(source, location).map_err(|e| e.to_string())?;
     Ok(parser)
 }
+
+/// Query imports have no source files to discover. Starter needs synchronous size checks.
+pub fn ShouldUseAsyncPrepare(plan: Option<&Plan>) -> bool {
+    if astersql_testkit_testfailpoint::is_active(
+        "github.com/pingcap/tidb/pkg/executor/importer/mockDisableAsyncPrepare",
+    ) {
+        return false;
+    }
+    plan.is_some_and(|plan| {
+        plan.QuerySource.is_none()
+            && astersql_config_kerneltype::IsNextGen()
+            && !astersql_config_deploymode::IsStarter()
+            && plan.IsGlobalSort()
+    })
+}
