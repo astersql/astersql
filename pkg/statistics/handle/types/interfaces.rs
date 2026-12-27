@@ -20,7 +20,7 @@
 
 use aster_sql_ddl_notifier::SchemaChangeEvent;
 pub use aster_sql_infoschema::InfoSchema;
-use aster_sql_meta_model::{PartitionDefinition, StatsLoadItem, TableInfo, TableItemID};
+use aster_sql_meta_model::{StatsLoadItem, TableInfo, TableItemID};
 pub use aster_sql_sessionctx_stmtctx::{StatementContext, StatsLoadResult};
 use aster_sql_statistics::{
     AnalyzeJob, AnalyzeResults, CMSketch, FMSketch, Histogram, JobType, Table, TopN,
@@ -253,11 +253,6 @@ pub trait StatsReadWriter:
         load_all: bool,
         snapshot: u64,
     ) -> Result<Option<Arc<Table>>>;
-    fn LoadTablePartitionStats(
-        &self,
-        table_info: &TableInfo,
-        partition: &PartitionDefinition,
-    ) -> Result<Arc<Table>>;
     fn LoadNeededHistograms(&self, info_schema: &dyn InfoSchema) -> Result<()>;
     fn SaveMetaToStorage(
         &self,

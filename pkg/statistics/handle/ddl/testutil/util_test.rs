@@ -14,7 +14,7 @@ use aster_sql_statistics_handle_util::{
     RestrictedSqlExecutor, ResultField, Row, SessionContext, SessionPool, SessionVariables,
     SqlExecutor, SqlValue, StatsError, TIDB_ANALYZE_PARTITION_CONCURRENCY,
     TIDB_ANALYZE_SKIP_COLUMN_TYPES, TIDB_ANALYZE_STORE_BATCH_SIZE, TIDB_ANALYZE_VERSION,
-    TIDB_ENABLE_ANALYZE_SNAPSHOT, TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS,
+    TIDB_ENABLE_ANALYZE_SNAPSHOT,
     TIDB_MERGE_PARTITION_STATS_CONCURRENCY, TIDB_PARTITION_PRUNE_MODE,
     TIDB_SKIP_MISSING_PARTITION_STATS, TIME_ZONE, Transaction,
 };
@@ -29,7 +29,6 @@ struct TestGlobalVariables;
 impl GlobalVariableAccessor for TestGlobalVariables {
     fn get_global_sys_var(&self, name: &str) -> std::result::Result<String, StatsError> {
         let values = HashMap::from([
-            (TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS, "0"),
             (TIDB_ANALYZE_PARTITION_CONCURRENCY, "1"),
             (TIDB_ANALYZE_STORE_BATCH_SIZE, "4"),
             (TIDB_ANALYZE_VERSION, "2"),

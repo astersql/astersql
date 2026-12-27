@@ -571,6 +571,19 @@ fn register_compatibility_vars() {
         Ok(())
     }));
     RegisterSysVar(skip_scan);
+    let mut async_merge = bool_var(vardef::TiDBEnableAsyncMergeGlobalStats, true, scope_both());
+    // Version 177 persisted OFF without going through validation.
+    async_merge.GetSession = Some(Arc::new(|_| Ok(vardef::On.to_owned())));
+    async_merge.GetGlobal = Some(Arc::new(|_, _| Ok(vardef::On.to_owned())));
+    async_merge.Validation = Some(Arc::new(|vars, normalized, _, _| {
+        if !TiDBOptOn(normalized) {
+            vars.StmtCtx.append_warning(error(
+                "global statistics are always merged asynchronously, so this will have no effect",
+            ));
+        }
+        Ok(vardef::On.to_owned())
+    }));
+    RegisterSysVar(async_merge);
     // Keep the global values readable for old configurations. No setter
     // should start a worker or change retention of existing rows.
     const REMOVED_STATS_WARNING: &str =

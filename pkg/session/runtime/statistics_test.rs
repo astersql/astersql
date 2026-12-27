@@ -278,7 +278,6 @@ fn global_stats_same_upper_group_at_bucket_boundary() {
     for sql in [
         "use test",
         "set tidb_partition_prune_mode='dynamic'",
-        "set tidb_enable_async_merge_global_stats=off",
         "set tidb_analyze_version=2",
         "create table same_upper_group (id int, v bigint) partition by hash(id) partitions 12",
         "insert into same_upper_group values (0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0)",
@@ -414,72 +413,29 @@ fn combined_merge_sql_100010_rows_seven_partitions() {
 }
 
 #[test]
-fn combined_merge_sql_53_partitions_diverse_distributions_repeatable() {
-    let (_domain, session) = CreateUnbootstrappedAnalyzeSessionForTest().unwrap();
-    for sql in [
-        "create database mysql",
-        astersql_meta_metadef::CreateAnalyzeOptionsTable,
-        "create database test",
-        "use test",
-        "set tidb_partition_prune_mode='dynamic'",
-        "set tidb_analyze_version=2",
-        "create table combined_paths(id int primary key auto_increment,uniform_col int not null,skewed_col int not null,sparse_col int,bimodal_col int not null,str_col varchar(64) not null,key idx_uniform(uniform_col),key idx_skewed(skewed_col),key idx_bimodal(bimodal_col),key idx_str(str_col)) partition by hash(id) partitions 53",
-    ] {
-        session.execute(sql).expect(sql);
-    }
-    let values = (1..=100)
-        .map(|i| {
-            format!(
-                "({},{},{},{},'v{:04}_{}')",
-                i % 97,
-                if i % 10 == 0 { i % 5 + 1 } else { 0 },
-                if i % 3 == 0 {
-                    "NULL".into()
-                } else {
-                    (i % 50).to_string()
-                },
-                if i > 50 { 500 + i % 20 } else { i % 20 },
-                i % 80,
-                "x".repeat(i % 17)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    session.execute(&format!("insert into combined_paths(uniform_col,skewed_col,sparse_col,bimodal_col,str_col) values{values}")).unwrap();
-    for _ in 0..7 {
-        session.execute("insert into combined_paths(uniform_col,skewed_col,sparse_col,bimodal_col,str_col) select uniform_col,skewed_col,sparse_col,bimodal_col,str_col from combined_paths").unwrap();
-    }
-    let collect = |sql: &str| {
-        let mut rs = session.execute(sql).unwrap().remove(0);
-        let mut rows = Vec::new();
-        while let Some(row) = rs.Next().unwrap() {
-            rows.push(row);
+fn deprecated_async_merge_global_stats_sql() {
+    let (domain, session) = CreateAnalyzeSession().unwrap();
+    let name = "tidb_enable_async_merge_global_stats";
+    domain.set_global_system_variable(name, "OFF");
+    for scope in ["session", "global"] {
+        let mut rows = session
+            .execute(&format!("select @@session.{name}, @@global.{name}"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(rows.Next().unwrap().unwrap(), vec!["1", "1"]);
+        for value in ["OFF", "ON"] {
+            session
+                .execute(&format!("set @@{scope}.{name}={value}"))
+                .unwrap();
+            let mut rows = session.execute("show warnings").unwrap().remove(0);
+            if value == "OFF" {
+                assert!(
+                    rows.Next().unwrap().unwrap()[2]
+                        .contains("global statistics are always merged asynchronously")
+                );
+            }
+            assert!(rows.Next().unwrap().is_none());
         }
-        rows.sort();
-        rows
-    };
-    let mut previous = None;
-    // Rust's existing SQL runtime publishes merges before ANALYZE returns.
-    // This checks the Go fixture's result consistency; background job timing
-    // remains an existing runtime capability outside a17d9ca122's increment.
-    for flag in ["OFF", "ON"] {
-        session
-            .execute(&format!("set tidb_enable_async_merge_global_stats={flag}"))
-            .unwrap();
-        session
-            .execute("analyze table combined_paths with 10 topn,20 buckets")
-            .unwrap();
-        let top = collect(
-            "show stats_topn where table_name='combined_paths' and partition_name='global'",
-        );
-        let buckets = collect(
-            "show stats_buckets where table_name='combined_paths' and partition_name='global'",
-        );
-        assert!(!top.is_empty() && !buckets.is_empty());
-        if let Some(previous) = previous.take() {
-            assert_eq!(previous, (top.clone(), buckets.clone()));
-        }
-        previous = Some((top, buckets));
     }
 }
 

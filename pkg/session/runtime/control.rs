@@ -4682,6 +4682,9 @@ impl ConcreteSession {
         if name == astersql_sessionctx_vardef::TiDBEnableAutoAnalyzePriorityQueue {
             return Ok("1".into());
         }
+        if name == astersql_sessionctx_vardef::TiDBEnableAsyncMergeGlobalStats {
+            return Ok("1".into());
+        }
         if name == astersql_sessionctx_vardef::TiDBMergePartitionStatsConcurrency {
             return Ok("1".into());
         }
@@ -7902,7 +7905,8 @@ impl ConcreteSession {
             }
             if matches!(
                 name.as_str(),
-                astersql_sessionctx_vardef::TiDBEnableHistoricalStats
+                astersql_sessionctx_vardef::TiDBEnableAsyncMergeGlobalStats
+                    | astersql_sessionctx_vardef::TiDBEnableHistoricalStats
                     | astersql_sessionctx_vardef::TiDBEnableHistoricalStatsForCapture
                     | astersql_sessionctx_vardef::TiDBHistoricalStatsDuration
             ) {
@@ -7918,7 +7922,9 @@ impl ConcreteSession {
                 for warning in warnings {
                     self.set_warning(warning.to_string());
                 }
-                self.domain.set_global_system_variable(&name, &normalized);
+                if is_global {
+                    self.domain.set_global_system_variable(&name, &normalized);
+                }
                 continue;
             }
             if name == astersql_sessionctx_vardef::TiDBMergePartitionStatsConcurrency {

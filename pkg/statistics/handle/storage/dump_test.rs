@@ -134,6 +134,87 @@ fn fm_sketch_dump_load_persists_columns_and_indices() {
 }
 
 #[test]
+fn test_load_stats_fm_sketch_concurrent_analyze() {
+    // Interleave a second save at the histogram write. The original load
+    // must not overwrite the newer sketch after this point.
+    struct InterleavedStore {
+        writes: DumpLoadStore,
+        is_index: bool,
+        analyzed: ColumnStats,
+    }
+
+    impl crate::SqlStore for InterleavedStore {
+        fn start_ts(&self) -> Result<u64, Error> {
+            Ok(122)
+        }
+
+        fn execute(&self, sql: &str) -> Result<Vec<crate::Row>, Error> {
+            let result = self.writes.execute(sql)?;
+            if sql.starts_with("replace into mysql.stats_histograms") {
+                crate::save_column_or_index_stats(&self.writes, 42, self.is_index, &self.analyzed)?;
+            }
+            Ok(result)
+        }
+    }
+
+    fn sketch(hashes: &[u64]) -> Vec<u8> {
+        let n = hashes.len() as i64;
+        let fm = astersql_statistics::NewSampledFMSketchFromHashes(hashes, &[], n, n, 0);
+        astersql_statistics::EncodeFMSketch(Some(&fm)).unwrap()
+    }
+
+    for is_index in [false, true] {
+        let mut json = complete_json_table();
+        let stats = if is_index {
+            json.stats.indices.get_mut("idx").unwrap()
+        } else {
+            json.stats.columns.get_mut("a").unwrap()
+        };
+        stats.histogram.id = 1;
+        stats.histogram.ndv = 2;
+        stats.fm_sketch = Some(sketch(&[1, 2]));
+        let loaded = table_stats_from_json(42, &json);
+        let old = if is_index {
+            &loaded.indices["idx"]
+        } else {
+            &loaded.columns["a"]
+        };
+        let mut analyzed = old.clone();
+        analyzed.histogram.ndv = 3;
+        analyzed.fm_sketch = Some(sketch(&[1, 2, 3]));
+        let store = InterleavedStore {
+            writes: DumpLoadStore::default(),
+            is_index,
+            analyzed,
+        };
+        crate::save_column_or_index_stats(&store, 42, is_index, old).unwrap();
+
+        let writes = store.writes.statements();
+        let hist = writes
+            .iter()
+            .rev()
+            .find(|sql| sql.starts_with("replace into mysql.stats_histograms"))
+            .unwrap();
+        let fm = writes
+            .iter()
+            .rev()
+            .find(|sql| sql.contains("mysql.stats_fm_sketch"))
+            .unwrap();
+        let key = format!("values (42,{},1,", i32::from(is_index));
+        assert!(hist.contains(&format!("{key}3,123,")));
+        let bytes = store.analyzed.fm_sketch.as_deref().unwrap();
+        assert!(fm.ends_with(&format!(
+            "{key}{})",
+            crate::stats_read_writer::sql_bytes(bytes)
+        )));
+        let decoded = astersql_statistics::DecodeFMSketch(Some(bytes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.NDV(), 3);
+    }
+}
+
+#[test]
 fn sampled_fm_sketch_dump_load_preserves_envelope() {
     let sketch = astersql_statistics::NewSampledFMSketchFromHashes(&[1, 3], &[2], 10, 3, 3);
     let encoded = astersql_statistics::EncodeFMSketch(Some(&sketch)).unwrap();

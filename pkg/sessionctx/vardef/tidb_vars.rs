@@ -1197,7 +1197,7 @@ pub const TiDBOptUseInvisibleIndexes: &str = "tidb_opt_use_invisible_indexes";
 pub const TiDBAnalyzePartitionConcurrency: &str = "tidb_analyze_partition_concurrency";
 // TiDBMergePartitionStatsConcurrency is deprecated and always returns 1.
 pub const TiDBMergePartitionStatsConcurrency: &str = "tidb_merge_partition_stats_concurrency";
-// TiDBEnableAsyncMergeGlobalStats indicates whether to enable async merge global stats
+// Deprecated compatibility variable. Global statistics always merge asynchronously.
 pub const TiDBEnableAsyncMergeGlobalStats: &str = "tidb_enable_async_merge_global_stats";
 // TiDBOptPrefixIndexSingleScan indicates whether to do some optimizations to avoid double scan for prefix index.
 // When set to true, `col is (not) null`(`col` is index prefix column) is regarded as index filter rather than table filter.
@@ -1964,7 +1964,6 @@ pub const DefTiDBGOGCMaxValue: i64 = 500;
 pub const DefTiDBGOGCMinValue: i64 = 100;
 pub const DefTiDBOptPrefixIndexSingleScan: bool = true;
 pub const DefTiDBOptPartialOrderedIndexForTopN: &str = "DISABLE";
-pub const DefTiDBEnableAsyncMergeGlobalStats: bool = true;
 pub const DefTiDBExternalTS: i64 = 0;
 pub const DefTiDBEnableExternalTSRead: bool = false;
 pub const DefTiDBEnableReusechunk: bool = true;

@@ -1263,6 +1263,9 @@ impl SessionVars {
     }
 
     pub fn GetSystemVar(&self, name: &str) -> Option<String> {
+        if name.eq_ignore_ascii_case(vardef::TiDBEnableAsyncMergeGlobalStats) {
+            return Some(vardef::On.to_owned());
+        }
         if name.eq_ignore_ascii_case(vardef::TiDBEnableTiKVShortCircuitExpression) {
             return Some(crate::BoolToOnOff(self.EnableTiKVShortCircuitExpression()).to_owned());
         }
@@ -1599,6 +1602,9 @@ impl SessionVars {
     }
     /// 通过全局变量访问器读取全局系统变量。
     pub fn GetGlobalSystemVar<C>(&self, _ctx: C, name: &str) -> Result<String, String> {
+        if name.eq_ignore_ascii_case(vardef::TiDBEnableAsyncMergeGlobalStats) {
+            return Ok(vardef::On.to_owned());
+        }
         self.GlobalVarsAccessor
             .get_global_sys_var_from_hook(name)
             .map_err(|error| error.to_string())

@@ -143,7 +143,6 @@ fn test_is_special_global_index() {
 /// 构造 `update_sctx_vars_for_stats` 所需的默认全局变量表。
 fn default_global_vars(time_zone: &str) -> HashMap<&'static str, String> {
     HashMap::from([
-        (TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS, "0".to_owned()),
         (TIDB_ANALYZE_PARTITION_CONCURRENCY, "0".to_owned()),
         (TIDB_ANALYZE_VERSION, "0".to_owned()),
         (TIDB_ANALYZE_STORE_BATCH_SIZE, "4".to_owned()),
@@ -452,7 +451,6 @@ fn test_update_sctx_vars_filters_analyze_skip_column_types() {
     let values = default_global_vars("UTC");
     let global_vars = Arc::new(FakeGlobalVars {
         values: Mutex::new(HashMap::from([
-            (TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS, "0".to_owned()),
             (TIDB_ANALYZE_PARTITION_CONCURRENCY, "0".to_owned()),
             (TIDB_ANALYZE_VERSION, "0".to_owned()),
             (TIDB_ANALYZE_STORE_BATCH_SIZE, "7".to_owned()),
@@ -623,7 +621,6 @@ fn stats_refresh_ignores_deprecated_merge_concurrency() {
 fn TestCallWithSCtxRestoresStatsSessionVars() {
     let global_vars = Arc::new(FakeGlobalVars {
         values: Mutex::new(HashMap::from([
-            (TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS, "1".to_owned()),
             (TIDB_ANALYZE_PARTITION_CONCURRENCY, "3".to_owned()),
             (TIDB_ANALYZE_VERSION, "1".to_owned()),
             (TIDB_ANALYZE_STORE_BATCH_SIZE, "9".to_owned()),
@@ -648,7 +645,6 @@ fn TestCallWithSCtxRestoresStatsSessionVars() {
         &pool,
         |context| {
             let variables = context.session_variables();
-            assert!(!variables.enable_async_merge_global_stats());
             assert_eq!(0, variables.analyze_partition_concurrency());
             assert_eq!(0, variables.analyze_version());
             assert_eq!(4, variables.analyze_store_batch_size());
@@ -662,7 +658,6 @@ fn TestCallWithSCtxRestoresStatsSessionVars() {
     .expect_err("callback error should propagate");
 
     let variables = pool.context.session_variables();
-    assert!(variables.enable_async_merge_global_stats());
     assert_eq!(3, variables.analyze_partition_concurrency());
     assert_eq!(1, variables.analyze_version());
     assert_eq!(9, variables.analyze_store_batch_size());
@@ -687,7 +682,6 @@ fn TestUpdateSCtxVarsForStatsRestore() {
 
     {
         let mut values = global_vars.values.lock().unwrap();
-        values.insert(TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS, "1".to_owned());
         values.insert(TIDB_ANALYZE_PARTITION_CONCURRENCY, "8".to_owned());
         values.insert(TIDB_ANALYZE_VERSION, "2".to_owned());
         values.insert(TIDB_ANALYZE_STORE_BATCH_SIZE, "11".to_owned());
@@ -697,7 +691,6 @@ fn TestUpdateSCtxVarsForStatsRestore() {
 
     assert!(update_sctx_vars_for_stats(&context).is_err());
     let variables = context.session_variables();
-    assert!(!variables.enable_async_merge_global_stats());
     assert_eq!(0, variables.analyze_partition_concurrency());
     assert_eq!(0, variables.analyze_version());
     assert_eq!(4, variables.analyze_store_batch_size());

@@ -46,8 +46,6 @@ pub fn ExecRowsTimeout() -> Result<(), String> {
     Ok(())
 }
 
-/// 全局变量名：是否异步合并分区全局统计。
-pub const TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS: &str = "tidb_enable_async_merge_global_stats";
 /// 全局变量名：ANALYZE 分区并发度。
 pub const TIDB_ANALYZE_PARTITION_CONCURRENCY: &str = "tidb_analyze_partition_concurrency";
 /// 全局变量名：ANALYZE 统计版本（Version1/Version2）。
@@ -195,7 +193,6 @@ pub trait GlobalVariableAccessor: Send + Sync {
 /// 统计相关会话变量缓存（原子/锁保护），由 `update_sctx_vars_for_stats` 刷新。
 pub struct SessionVariables {
     pub global_vars_accessor: Arc<dyn GlobalVariableAccessor>,
-    enable_async_merge_global_stats: AtomicBool,
     analyze_partition_concurrency: AtomicI64,
     analyze_version: AtomicI64,
     analyze_store_batch_size: AtomicI64,
@@ -213,7 +210,6 @@ impl SessionVariables {
     pub fn new(global_vars_accessor: Arc<dyn GlobalVariableAccessor>) -> Self {
         Self {
             global_vars_accessor,
-            enable_async_merge_global_stats: AtomicBool::new(false),
             analyze_partition_concurrency: AtomicI64::new(0),
             analyze_version: AtomicI64::new(0),
             analyze_store_batch_size: AtomicI64::new(0),
@@ -225,11 +221,6 @@ impl SessionVariables {
             time_zone: RwLock::new(String::new()),
             statement_time_zone: RwLock::new(String::new()),
         }
-    }
-
-    /// 是否异步合并全局统计。
-    pub fn enable_async_merge_global_stats(&self) -> bool {
-        self.enable_async_merge_global_stats.load(Ordering::Acquire)
     }
 
     /// ANALYZE 分区并发度。
@@ -327,7 +318,6 @@ fn global(variables: &SessionVariables, name: &str) -> Result<String, StatsError
 
 #[derive(Clone)]
 struct StatsSessionVarsSnapshot {
-    enable_async_merge_global_stats: bool,
     analyze_partition_concurrency: i64,
     analyze_version: i64,
     analyze_store_batch_size: i64,
@@ -347,7 +337,6 @@ impl StatsSessionVarsSnapshot {
         let analyze_store_batch_size = variables.analyze_store_batch_size();
         let time_zone = variables.time_zone();
         Self {
-            enable_async_merge_global_stats: variables.enable_async_merge_global_stats(),
             analyze_partition_concurrency: variables.analyze_partition_concurrency(),
             analyze_version: variables.analyze_version(),
             analyze_store_batch_size,
@@ -377,9 +366,6 @@ impl StatsSessionVarsSnapshot {
             &self.analyze_store_batch_size_value,
         );
         let _ = context.set_system_variable(TIME_ZONE, &self.time_zone_value);
-        variables
-            .enable_async_merge_global_stats
-            .store(self.enable_async_merge_global_stats, Ordering::Release);
         variables
             .analyze_partition_concurrency
             .store(self.analyze_partition_concurrency, Ordering::Release);
@@ -438,11 +424,6 @@ pub fn update_sctx_vars_for_stats(
     let variables = context.session_variables();
     let snapshot = StatsSessionVarsSnapshot::capture(context, &variables);
     let update = (|| {
-        let value = global(&variables, TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS)?;
-        variables
-            .enable_async_merge_global_stats
-            .store(option_on(&value), Ordering::Release);
-
         let value = global(&variables, TIDB_ANALYZE_PARTITION_CONCURRENCY)?;
         variables.analyze_partition_concurrency.store(
             parse_i64(TIDB_ANALYZE_PARTITION_CONCURRENCY, &value)?,

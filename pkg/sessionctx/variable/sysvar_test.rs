@@ -2981,7 +2981,35 @@ fn port_f95ec32c8c_sysvar_cache_values() {
 }
 
 #[test]
-fn TestRemovedHistoricalStatsVarsWarn() {
+fn TestRemovedFeatureVarsWarn() {
+    let name = vardef::TiDBEnableAsyncMergeGlobalStats;
+    let sv = sysvar(name);
+    assert_eq!(sv.Value, "ON");
+    for scope in [vardef::ScopeSession, vardef::ScopeGlobal] {
+        for (input, count) in [("OFF", 1), ("0", 1), ("ON", 0), ("1", 0)] {
+            let (mut vars, _) = session();
+            assert_eq!(sv.Validate(&mut vars, input, scope).unwrap(), "ON");
+            assert_eq!(vars.StmtCtx.warnings().len(), count);
+            for warning in vars.StmtCtx.warnings() {
+                assert!(
+                    warning
+                        .to_string()
+                        .contains("global statistics are always merged asynchronously")
+                );
+            }
+        }
+    }
+    let (mut vars, mut accessor) = session();
+    accessor
+        .set_global_sys_var_only(&Context, name, "OFF", false)
+        .unwrap();
+    assert_eq!(sv.GetGlobalFromHook(&Context, &mut vars).unwrap(), "ON");
+    assert_eq!(
+        vars.GetSessionOrGlobalSystemVar(&Context, name).unwrap(),
+        "ON"
+    );
+    assert!(vars.StmtCtx.warnings().is_empty());
+
     for (name, input, expected, count) in [
         (vardef::TiDBEnableHistoricalStats, "ON", "ON", 1),
         (vardef::TiDBEnableHistoricalStats, "OFF", "OFF", 0),

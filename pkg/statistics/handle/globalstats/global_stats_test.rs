@@ -15,17 +15,14 @@
 
 // 分区统计合并为全局统计的回归测试。
 //
-// 通过两个固定分区构造直方图、TopN 与 FM Sketch，覆盖同步/异步入口、
+// 通过两个固定分区构造直方图、TopN 与 FM Sketch，覆盖异步入口、
 // 串并行合并一致性、取消传播、NDV 计算及缺失统计跳过等关键行为。
 
 use crate::{
-    AsyncMergePartitionStats, FmSketch, GlobalStatsItem, Histogram, MergeOptions,
-    PartitionItemStats, PartitionStats, PartitionStatsProvider, TopN, TopNMeta,
-    merge_partition_stats_to_global,
+    FmSketch, GlobalStatsItem, Histogram, MergeOptions, PartitionItemStats, PartitionStats,
+    PartitionStatsProvider, TopN, TopNMeta, merge_partition_stats_to_global,
 };
 use std::sync::atomic::AtomicBool;
-
-pub const ASYNC_MERGE_WARN: &str = "async global stats merge";
 
 #[derive(Clone)]
 /// 仅接受固定全局表 ID 的分区统计数据源，避免测试依赖存储层。
@@ -99,7 +96,7 @@ fn options(concurrency: usize) -> MergeOptions {
     }
 }
 
-/// 经同步入口合并共享夹具，供各统计分量的断言复用。
+/// 经统一入口合并共享夹具，供各统计分量的断言复用。
 fn merged(concurrency: usize) -> crate::GlobalStats {
     merge_partition_stats_to_global(
         &provider(),
@@ -112,18 +109,11 @@ fn merged(concurrency: usize) -> crate::GlobalStats {
 }
 
 #[test]
-fn test_show_global_stats_with_async_merge_global() {
-    let input = provider();
-    let mut task = AsyncMergePartitionStats::new(&input, 42, 1);
-    task.merge(options(2), &AtomicBool::new(false)).unwrap();
-    assert_eq!(task.result().unwrap().count, 18);
-    assert!(task.missing_partitions().is_empty());
-}
-
-#[test]
-fn test_show_global_stats_without_async_merge_global() {
-    assert_eq!(merged(1).count, 18);
-    assert_eq!(merged(1).modify_count, 3);
+fn test_show_global_stats() {
+    let result = merged(2);
+    assert_eq!(result.count, 18);
+    assert_eq!(result.modify_count, 3);
+    assert!(result.missing_partition_stats.is_empty());
 }
 
 fn simple_test() -> crate::GlobalStats {
@@ -238,7 +228,7 @@ fn test_global_stats_ndv() {
 }
 
 #[test]
-fn global_stats_sampled_ndv() {
+fn test_global_stats_sampled_ndv() {
     fn sampled(rows: i64, singles: Vec<u64>, multis: Vec<u64>) -> FmSketch {
         FmSketch::from_detailed(astersql_statistics::NewSampledFMSketchFromHashes(
             &singles, &multis, rows, 100, 0,
@@ -355,18 +345,13 @@ fn test_global_stats_ndv_sums_local_keys_and_preserves_sketch_estimates() {
 
     let cancelled = AtomicBool::new(false);
     let item_count = opts.items.len();
-    let sync =
-        merge_partition_stats_to_global(&input, 42, item_count, opts.clone(), &cancelled).unwrap();
-    let mut asynchronous = AsyncMergePartitionStats::new(&input, 42, item_count);
-    asynchronous.merge(opts, &cancelled).unwrap();
-    for result in [&sync, asynchronous.result().unwrap()] {
-        let ndvs = result
-            .histograms
-            .iter()
-            .map(|hist| hist.as_ref().unwrap().ndv)
-            .collect::<Vec<_>>();
-        assert_eq!(ndvs, [32_766, 32_766, 32_766, 16_128, 16_128]);
-    }
+    let result = merge_partition_stats_to_global(&input, 42, item_count, opts, &cancelled).unwrap();
+    let ndvs = result
+        .histograms
+        .iter()
+        .map(|hist| hist.as_ref().unwrap().ndv)
+        .collect::<Vec<_>>();
+    assert_eq!(ndvs, [32_766, 32_766, 32_766, 16_128, 16_128]);
 }
 
 #[test]
@@ -518,8 +503,6 @@ fn skip_missing_reports_unanalyzed_and_empty_item_like_go() {
 #[test]
 fn empty_histograms_consume_current_default_map() {
     use astersql_planner_core::planbuilder::{AnalyzeOptionDefault, AnalyzeOptionType as O};
-    // The Go caller switched to the public dynamic default map for both
-    // synchronous and asynchronous missing-histogram merges.
     let defaults = AnalyzeOptionDefault();
     let opts = MergeOptions {
         top_n_size: defaults[&O::TopN] as usize,
@@ -538,14 +521,7 @@ fn empty_histograms_consume_current_default_map() {
             .collect(),
     );
     let cancelled = AtomicBool::new(false);
-    let sync = merge_partition_stats_to_global(&provider, 42, 1, opts.clone(), &cancelled).unwrap();
-    let mut asynchronous = crate::AsyncMergePartitionStats::new(&provider, 42, 1);
-    asynchronous.merge(opts, &cancelled).unwrap();
-    assert!(sync.histograms[0].is_none());
-    assert_eq!(sync.missing_partition_stats.len(), 12);
-    assert!(asynchronous.result().unwrap().histograms[0].is_none());
-    assert_eq!(
-        sync.missing_partition_stats,
-        asynchronous.missing_partitions()
-    );
+    let result = merge_partition_stats_to_global(&provider, 42, 1, opts, &cancelled).unwrap();
+    assert!(result.histograms[0].is_none());
+    assert_eq!(result.missing_partition_stats.len(), 12);
 }

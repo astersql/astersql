@@ -43,27 +43,7 @@
 //! `check_collation_buckets_and_topn` 默认保留现有调用顺序、错误语义与共享夹具，本次只补中文背景说明。
 //! 对 `check_collation_buckets_and_topn` 的理解应结合它前后的 SQL、桩对象、会话变量或事务步骤，而不是只看名字本身。
 //! 如果后续要排查 `statistics_test.rs` 的回归，可以把 `check_collation_buckets_and_topn` 当作定位同类问题的索引锚点。
-//! 符号 `test_block_merge_fm_sketch` 是当前文件里的测试用例。
-//! `test_block_merge_fm_sketch` 所处的位置主要服务 `统计信息与分析任务` 主题下的一个阅读切面。
-//! 阅读 `test_block_merge_fm_sketch` 时可先判断它关联的是哪一段前置准备、主路径执行、结果断言或资源收尾。
-//! 如果 Go 同名文件里也出现 `test_block_merge_fm_sketch`，阅读时应优先核对场景目标、断言顺序和清理时机。
-//! `test_block_merge_fm_sketch` 默认保留现有调用顺序、错误语义与共享夹具，本次只补中文背景说明。
-//! 对 `test_block_merge_fm_sketch` 的理解应结合它前后的 SQL、桩对象、会话变量或事务步骤，而不是只看名字本身。
-//! 如果后续要排查 `statistics_test.rs` 的回归，可以把 `test_block_merge_fm_sketch` 当作定位同类问题的索引锚点。
-//! 符号 `test_async_merge_fm_sketch` 是当前文件里的测试用例。
-//! `test_async_merge_fm_sketch` 所处的位置主要服务 `统计信息与分析任务` 主题下的一个阅读切面。
-//! 阅读 `test_async_merge_fm_sketch` 时可先判断它关联的是哪一段前置准备、主路径执行、结果断言或资源收尾。
-//! 如果 Go 同名文件里也出现 `test_async_merge_fm_sketch`，阅读时应优先核对场景目标、断言顺序和清理时机。
-//! `test_async_merge_fm_sketch` 默认保留现有调用顺序、错误语义与共享夹具，本次只补中文背景说明。
-//! 对 `test_async_merge_fm_sketch` 的理解应结合它前后的 SQL、桩对象、会话变量或事务步骤，而不是只看名字本身。
-//! 如果后续要排查 `statistics_test.rs` 的回归，可以把 `test_async_merge_fm_sketch` 当作定位同类问题的索引锚点。
-//! 符号 `check_fm_sketch` 是当前文件里的辅助函数。
-//! `check_fm_sketch` 所处的位置主要服务 `统计信息与分析任务` 主题下的一个阅读切面。
-//! 阅读 `check_fm_sketch` 时可先判断它关联的是哪一段前置准备、主路径执行、结果断言或资源收尾。
-//! 如果 Go 同名文件里也出现 `check_fm_sketch`，阅读时应优先核对场景目标、断言顺序和清理时机。
-//! `check_fm_sketch` 默认保留现有调用顺序、错误语义与共享夹具，本次只补中文背景说明。
-//! 对 `check_fm_sketch` 的理解应结合它前后的 SQL、桩对象、会话变量或事务步骤，而不是只看名字本身。
-//! 如果后续要排查 `statistics_test.rs` 的回归，可以把 `check_fm_sketch` 当作定位同类问题的索引锚点。
+//! `test_merge_fm_sketch` 校验分区截断后重新分析得到的全局 NDV。
 //! 符号 `test_no_need_index_stats_loading` 是当前文件里的测试用例。
 //! `test_no_need_index_stats_loading` 所处的位置主要服务 `统计信息与分析任务` 主题下的一个阅读切面。
 //! 阅读 `test_no_need_index_stats_loading` 时可先判断它关联的是哪一段前置准备、主路径执行、结果断言或资源收尾。
@@ -112,9 +92,7 @@
 //!
 //! Mapping:
 //! - `TestNewCollationStatsWithPrefixIndex` → [`test_new_collation_stats_with_prefix_index`]
-//! - `TestBlockMergeFMSketch` → [`test_block_merge_fm_sketch`]
-//! - `TestAsyncMergeFMSketch` → [`test_async_merge_fm_sketch`]
-//! - `checkFMSketch` → [`check_fm_sketch`]
+//! - `TestMergeFMSketch` → [`test_merge_fm_sketch`]
 //! - `TestNoNeedIndexStatsLoading` → [`test_no_need_index_stats_loading`]
 //! - `checkTableIDInItems` → [`check_table_id_in_items`]
 //! - `TestLoadNonExistentIndexStats` → [`test_load_non_existent_index_stats`]
@@ -280,35 +258,15 @@ fn check_collation_buckets_and_topn(tk: &testkit::TestKit) {
         .Check(&testkit::Rows(&refs));
 }
 
-/// `TestBlockMergeFMSketch`
+/// `TestMergeFMSketch`
 #[test]
-fn test_block_merge_fm_sketch() {
+fn test_merge_fm_sketch() {
     let _serial = serial_guard();
     reset_engine();
     let t = TestCtx::new();
     let store = CreateMockStoreAndSetup(&t);
     let tk = testkit::NewTestKit(&t, store);
     tk.MustExec("use test");
-    tk.MustExec("set @@tidb_enable_async_merge_global_stats=OFF;");
-    check_fm_sketch(&tk);
-    tk.MustExec("set @@tidb_enable_async_merge_global_stats=ON;");
-}
-
-/// `TestAsyncMergeFMSketch`
-#[test]
-fn test_async_merge_fm_sketch() {
-    let _serial = serial_guard();
-    reset_engine();
-    let t = TestCtx::new();
-    let store = CreateMockStoreAndSetup(&t);
-    let tk = testkit::NewTestKit(&t, store);
-    tk.MustExec("use test");
-    tk.MustExec("set @@tidb_enable_async_merge_global_stats=ON;");
-    check_fm_sketch(&tk);
-}
-
-/// `checkFMSketch`
-fn check_fm_sketch(tk: &testkit::TestKit) {
     tk.MustExec(
         r#"CREATE TABLE employees  (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,fname VARCHAR(25) NOT NULL,lname VARCHAR(25) NOT NULL,store_id INT NOT NULL,department_id INT NOT NULL
 ) PARTITION BY RANGE(id)  (

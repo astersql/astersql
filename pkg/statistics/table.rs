@@ -639,38 +639,6 @@ impl Table {
         })
     }
 
-    /// 按列或索引 ID 取出直方图、CMSketch、TopN、FMSketch。
-    pub fn GetStatsInfo(
-        &self,
-        id: i64,
-        is_index: bool,
-    ) -> Option<(
-        &crate::Histogram,
-        Option<&crate::CMSketch>,
-        Option<&crate::TopN>,
-        Option<&crate::FMSketch>,
-    )> {
-        if is_index {
-            self.GetIdx(id).map(|index| {
-                (
-                    &index.Histogram,
-                    index.CMSketch.as_ref(),
-                    index.TopN.as_ref(),
-                    index.FMSketch.as_ref(),
-                )
-            })
-        } else {
-            self.GetCol(id).map(|column| {
-                (
-                    &column.Histogram,
-                    column.CMSketch.as_ref(),
-                    column.TopN.as_ref(),
-                    column.FMSketch.as_ref(),
-                )
-            })
-        }
-    }
-
     /// 是否具备自动分析资格：达到自动分析行数阈值且不是伪统计。
     pub fn IsEligibleForAnalysis(&self) -> bool {
         self.MeetAutoAnalyzeMinCnt() && !self.HistColl.Pseudo

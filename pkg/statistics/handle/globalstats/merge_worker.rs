@@ -89,7 +89,7 @@ impl FmSketch {
 
 #[derive(Clone, Debug, Default)]
 /// 一次合并作业持有的各分区直方图与 TopN 列表。
-pub struct StatsWrapper {
+pub(crate) struct StatsWrapper {
     pub histograms: Vec<Histogram>,
     pub top_ns: Vec<TopN>,
 }
@@ -106,7 +106,7 @@ pub struct TopNMergeResponse {
 }
 
 /// 按任务区间遍历分区 TopN，汇总全局频次并回填直方图踢出项。
-pub struct TopNStatsMergeWorker<'a> {
+pub(crate) struct TopNStatsMergeWorker<'a> {
     pub wrapper: &'a mut StatsWrapper,
     pub counter: HashMap<Vec<u8>, f64>,
     pub cancelled: &'a AtomicBool,

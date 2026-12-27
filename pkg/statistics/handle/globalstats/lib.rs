@@ -9,19 +9,18 @@
 /// 分区统计合并到全局统计的核心类型与算法。
 pub mod global_stats;
 /// 异步合并分区统计的任务封装。
-pub mod global_stats_async;
+mod global_stats_merger;
 /// TopN 合并工作器（按分区区间汇总频次）。
 pub mod merge_worker;
 /// 分区 TopN 合并为全局 TopN 的入口函数。
 pub mod topn;
 /// 再导出全局统计相关公共 API。
 pub use global_stats::*;
-pub use global_stats_async::*;
 pub use merge_worker::*;
 pub use topn::*;
 #[cfg(test)]
 /// 异步全局统计任务封装回归测试。
-mod global_stats_async_test;
+mod global_stats_merger_test;
 #[cfg(test)]
 /// 全局统计内部 helper 与 TopN 合并单元测试。
 mod global_stats_internal_test;
