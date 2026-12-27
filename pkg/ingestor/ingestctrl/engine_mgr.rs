@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{
-    Engine, IMPORT_MUTEX_STATE_CLOSE, IMPORT_MUTEX_STATE_IMPORT, IMPORT_MUTEX_STATE_OPEN, Writer,
+    Engine, EngineStorage, IMPORT_MUTEX_STATE_CLOSE, IMPORT_MUTEX_STATE_OPEN, Writer,
 };
 use crate::iterator::{DupDetectKeyAdapter, KeyAdapter, NoopKeyAdapter};
 use crate::local::BackendConfig;
@@ -164,22 +164,37 @@ impl EngineManager {
             .unwrap_or_default()
     }
 
-    /// 刷盘占位：当前实现仅获取并释放读锁。
+    // 本地 KV 表在内存中，单独保存重置后的非零 TS，避免将元数据混入导入批次。
+    fn sync_reset_ts(&self, id: EngineId) -> Result<()> {
+        if !IN_MEM_TEST.load(Ordering::Relaxed) {
+            let path = Path::new(&self.config.local_store_dir)
+                .join(id.to_string())
+                .join("reset-ts");
+            match fs::OpenOptions::new().write(true).open(path) {
+                Ok(file) => file.sync_all()?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub fn flushEngine(&self, engine_id: EngineId) -> Result<()> {
         let engine = self
             .rLockEngine(engine_id)
             .ok_or_else(|| Error::NotFound(format!("engine {engine_id}")))?;
+        let result = self.sync_reset_ts(engine_id);
         engine.rUnlock();
-        Ok(())
+        result
     }
 
-    /// 对所有可读锁引擎执行 flush（当前为解锁占位）。
     pub fn flushAllEngines(&self) -> Result<()> {
-        let engines = self.tryRLockAllEngines();
-        for engine in engines {
+        let mut result = Ok(());
+        for engine in self.tryRLockAllEngines() {
+            result = result.and(self.sync_reset_ts(engine.UUID));
             engine.rUnlock();
         }
-        Ok(())
+        result
     }
 
     /// 打开新本地引擎：建目录、加 OPEN 锁、分配 TSO 并注册。
@@ -205,6 +220,21 @@ impl EngineManager {
             Arc::new(Engine::new(engine_id, region_split_size, region_split_keys))
         })?;
         engine.lockUnless(IMPORT_MUTEX_STATE_OPEN, 0);
+        if !IN_MEM_TEST.load(Ordering::Relaxed) {
+            match fs::read(engine_path.join("reset-ts")) {
+                Ok(bytes) => {
+                    let bytes = bytes
+                        .try_into()
+                        .map_err(|_| Error::InvalidData("invalid reset TS".into()))?;
+                    engine
+                        .engine_meta
+                        .ts
+                        .store(u64::from_be_bytes(bytes), Ordering::Release);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         self.allocateTSIfNotExists(token, &engine)?;
         engine.unlock();
         engines.insert(engine_id, Arc::clone(&engine));
@@ -229,51 +259,53 @@ impl EngineManager {
         Ok(())
     }
 
-    /// 关闭旧引擎后以相同 ID 重新打开；可选是否保留新分配的 TSO。
+    /// 复用已分配的 TS。DDL 传零，稍后由 SetTSBeforeImportEngine 设置。
     pub fn resetEngine(
         &self,
-        token: &CancellationToken,
+        _token: &CancellationToken,
         engine_id: EngineId,
-        allocate_ts: bool,
+        ts: u64,
     ) -> Result<()> {
-        let Some(old) = self.lockEngine(engine_id, IMPORT_MUTEX_STATE_IMPORT) else {
-            // Go treats an unknown engine as an already-reset no-op.
+        let Some(engine) = self.lockEngine(engine_id, IMPORT_MUTEX_STATE_CLOSE) else {
             return Ok(());
         };
-        old.Close()?;
-        old.unlock();
-        self.engines
-            .lock()
-            .map_err(|_| Error::Poisoned)?
-            .remove(&engine_id);
-        let engine = self.openEngine(
-            token,
-            engine_id,
-            old.GetRegionSplitKeys()?.len().max(1) as i64,
-            1,
-        )?;
-        if !allocate_ts {
-            // 调用方要求不保留新 TSO，则清零
-            engine.engine_meta.ts.store(0, Ordering::Release);
-        }
-        Ok(())
+        let result = (|| {
+            engine.Close()?;
+            let root = Path::new(&self.config.local_store_dir);
+            let path = root.join(engine_id.to_string());
+            let in_memory = IN_MEM_TEST.load(Ordering::Relaxed);
+            if !in_memory {
+                engine.Cleanup(root)?;
+            }
+            let storage = openPebbleDB(&path, EngineStorage::default)?;
+            engine.reset_storage(storage, ts)?;
+            if ts > 0 && !in_memory {
+                fs::write(path.join("reset-ts"), ts.to_be_bytes())?;
+            }
+            Ok(())
+        })();
+        engine.unlock();
+        result
     }
 
     /// 若引擎尚未有 ts，则从 StoreHelper 取物理/逻辑 TSO 合成写入。
     pub fn allocateTSIfNotExists(&self, token: &CancellationToken, engine: &Engine) -> Result<()> {
-        if engine.engine_meta.ts.load(Ordering::Acquire) != 0 {
-            return Ok(());
+        if engine.engine_meta.ts.load(Ordering::Acquire) == 0 {
+            engine
+                .engine_meta
+                .ts
+                .store(self.allocate_ts(token)?, Ordering::Release);
         }
+        Ok(())
+    }
+
+    pub(crate) fn allocate_ts(&self, token: &CancellationToken) -> Result<u64> {
         let (physical, logical) = self.store_helper.GetTS(token)?;
         if physical < 0 || logical < 0 {
             return Err(Error::InvalidData("negative TSO".into()));
         }
         // TiDB/PD TSO：高 46 位物理时间 + 低 18 位逻辑计数
-        engine.engine_meta.ts.store(
-            ((physical as u64) << 18) | logical as u64,
-            Ordering::Release,
-        );
-        Ok(())
+        Ok(((physical as u64) << 18) | logical as u64)
     }
 
     /// 关闭并清理本地引擎。

@@ -627,7 +627,7 @@ impl Backend {
             self.imported_counts
                 .lock()
                 .map_err(|_| Error::Poisoned)?
-                .insert(id, count);
+                .insert(id, engine.ImportedStatistics().1);
             Ok(())
         })();
         engine.unlock();
@@ -713,10 +713,11 @@ impl Ingestor {
 }
 
 impl Backend {
-    /// 导入后重置 Engine（分配新 TS）。
+    /// 导入前预分配下一轮 TS，分配失败时保留当前数据与导入统计。
     pub fn UnsafeImportAndReset(&self, token: &CancellationToken, id: EngineId) -> Result<()> {
+        let next_ts = self.engine_manager.allocate_ts(token)?;
         self.ImportEngine(token, id, 0)?;
-        self.engine_manager.resetEngine(token, id, true)
+        self.engine_manager.resetEngine(token, id, next_ts)
     }
 
     /// 查询已导入 KV 条数。
@@ -730,7 +731,7 @@ impl Backend {
 
     /// 重置 Engine 但不分配新 TS。
     pub fn ResetEngineSkipAllocTS(&self, token: &CancellationToken, id: EngineId) -> Result<()> {
-        self.engine_manager.resetEngine(token, id, false)
+        self.engine_manager.resetEngine(token, id, 0)
     }
 
     /// 导入前设置 Engine 元数据中的时间戳。
@@ -822,7 +823,7 @@ pub fn splitRangeBySizeProps(
 /// 校验导入条数与 Engine 内统计一致，防止漏导。
 pub fn verifyImportedStatistics(engine: &Engine, imported_kv_count: i64) -> Result<()> {
     let (_, expected) = engine.KVStatistics();
-    let (_, actual) = engine.ImportedStatistics();
+    let actual = engine.current_imported_count();
     if imported_kv_count != actual || expected != actual {
         Err(Error::InvalidData(format!(
             "imported KV count mismatch: expected={expected}, reported={imported_kv_count}, actual={actual}"

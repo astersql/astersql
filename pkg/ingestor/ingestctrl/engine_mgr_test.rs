@@ -79,28 +79,61 @@ fn getBackendConfig() -> (BackendConfig, BackendDirectory) {
 pub fn TestEngineManager() {
     let (config, _directory) = getBackendConfig();
     let path = config.local_store_dir.clone();
-    let manager = newEngineManager(
-        config,
-        Arc::new(TestStoreHelper),
-        crate::local::membuf::NewPool(vec![]),
-    )
-    .unwrap();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct SingleAllocation(AtomicUsize);
+    impl StoreHelper for SingleAllocation {
+        fn GetTS(&self, token: &CancellationToken) -> Result<(i64, i64)> {
+            token.check()?;
+            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+            Ok((1, 0))
+        }
+
+        fn GetTiKVCodec(&self) -> String {
+            "api-v2".into()
+        }
+    }
+
+    let helper = Arc::new(SingleAllocation::default());
+    let backend = crate::local::NewBackend(config.clone(), helper.clone(), None, None).unwrap();
+    let manager = &backend.engine_manager;
     let token = CancellationToken::default();
     let engine_id = EngineId::new();
     let engine = manager.openEngine(&token, engine_id, 96, 32).unwrap();
-    // open 后应已写入非零合成 TSO
-    assert_ne!(
-        0,
-        engine
-            .engine_meta
-            .ts
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
+    let old_ts = engine.engine_meta.ts.load(Ordering::Acquire);
+    assert_eq!(old_ts, 1 << 18);
+    engine.engine_meta.total_size.store(1, Ordering::Release);
     assert_eq!(1, manager.engineFileSizes().len());
-    manager.closeEngine(engine_id, false).unwrap();
+    let old_db = engine.db_identity();
     assert_eq!(0, manager.getImportedKVCount(engine_id));
     assert!(manager.closeEngine(EngineId::new(), false).is_err());
-    manager.resetEngine(&token, engine_id, false).unwrap();
+
+    let next_ts = old_ts + 1;
+    manager.resetEngine(&token, EngineId::new(), next_ts).unwrap();
+    manager.resetEngine(&token, engine_id, next_ts).unwrap();
+    assert_eq!(engine.engine_meta.ts.load(Ordering::Acquire), next_ts);
+    assert_eq!(engine.KVStatistics(), (0, 0));
+    assert_ne!(old_db, engine.db_identity());
+    let meta = _directory.0.join(engine_id.to_string()).join("reset-ts");
+    assert_eq!(std::fs::read(&meta).unwrap(), next_ts.to_be_bytes());
+
+    manager.flushEngine(engine_id).unwrap();
+    manager.closeEngine(engine_id, false).unwrap();
+    drop(backend);
+    let backend = crate::local::NewBackend(config, helper.clone(), None, None).unwrap();
+    let manager = &backend.engine_manager;
+    let engine = backend.OpenEngine(&token, engine_id).unwrap();
+    assert_eq!(engine.engine_meta.ts.load(Ordering::Acquire), next_ts);
+    assert_eq!(engine.KVStatistics(), (0, 0));
+    assert_eq!(manager.engineFileSizes().len(), 1);
+
+    backend.ResetEngineSkipAllocTS(&token, engine_id).unwrap();
+    assert_eq!(engine.engine_meta.ts.load(Ordering::Acquire), 0);
+    assert!(!meta.exists());
+    backend.SetTSBeforeImportEngine(engine_id, next_ts + 1).unwrap();
+    assert_eq!(engine.engine_meta.ts.load(Ordering::Acquire), next_ts + 1);
+    assert_eq!(helper.0.load(Ordering::SeqCst), 1);
     manager.cleanupEngine(EngineId::new()).unwrap();
     manager.cleanupEngine(engine_id).unwrap();
     assert!(manager.engineFileSizes().is_empty());
@@ -218,7 +251,7 @@ pub fn reset_missing_engine_is_a_noop() {
     .unwrap();
 
     manager
-        .resetEngine(&CancellationToken::default(), EngineId::new(), true)
+        .resetEngine(&CancellationToken::default(), EngineId::new(), 0)
         .unwrap();
 
     manager.close();

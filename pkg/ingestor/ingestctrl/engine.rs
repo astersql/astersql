@@ -220,12 +220,14 @@ impl SizeProperties {
     }
 }
 
+pub(crate) type EngineStorage = Box<BTreeMap<Vec<u8>, Vec<u8>>>;
+
 /// 本地 ingest 引擎：有序 KV、导入状态、Region 切分与冲突信息。
 pub struct Engine {
     pub engine_meta: EngineMeta,
     closed: AtomicBool,
     pub UUID: EngineId,
-    data: RwLock<BTreeMap<Vec<u8>, Vec<u8>>>,
+    data: RwLock<EngineStorage>,
     duplicate_data: Arc<Mutex<Vec<KvPair>>>,
     region_split_size: AtomicI64,
     region_split_key_count: AtomicI64,
@@ -234,6 +236,7 @@ pub struct Engine {
     operation_lock: Mutex<()>,
     imported_kv_size: AtomicI64,
     imported_kv_count: AtomicI64,
+    imported_before_reset: AtomicI64,
     pending_file_size: AtomicI64,
     memory_size: AtomicI64,
     first_error: Mutex<Option<Error>>,
@@ -246,7 +249,7 @@ impl Engine {
             engine_meta: EngineMeta::default(),
             closed: AtomicBool::new(false),
             UUID: id,
-            data: RwLock::new(BTreeMap::new()),
+            data: RwLock::default(),
             duplicate_data: Arc::new(Mutex::new(Vec::new())),
             region_split_size: AtomicI64::new(region_split_size),
             region_split_key_count: AtomicI64::new(region_split_key_count),
@@ -255,10 +258,41 @@ impl Engine {
             operation_lock: Mutex::new(()),
             imported_kv_size: AtomicI64::new(0),
             imported_kv_count: AtomicI64::new(0),
+            imported_before_reset: AtomicI64::new(0),
             pending_file_size: AtomicI64::new(0),
             memory_size: AtomicI64::new(0),
             first_error: Mutex::new(None),
         }
+    }
+
+    /// 替换本轮 KV 存储，保留引擎句柄、切分配置和累计导入统计。
+    pub(crate) fn reset_storage(&self, storage: EngineStorage, ts: u64) -> Result<()> {
+        let _operation = self.operation_lock.lock().map_err(|_| Error::Poisoned)?;
+        let mut data = self.data.write().map_err(|_| Error::Poisoned)?;
+        self.region_split_keys_cache
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .clear();
+        *data = storage;
+        self.engine_meta.ts.store(ts, Ordering::Release);
+        self.engine_meta.length.store(0, Ordering::Relaxed);
+        self.engine_meta.total_size.store(0, Ordering::Relaxed);
+        self.pending_file_size.store(0, Ordering::Relaxed);
+        self.memory_size.store(0, Ordering::Relaxed);
+        self.imported_before_reset
+            .store(self.ImportedStatistics().1, Ordering::Relaxed);
+        self.closed.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn current_imported_count(&self) -> i64 {
+        self.ImportedStatistics().1 - self.imported_before_reset.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db_identity(&self) -> usize {
+        let data = self.data.read().unwrap();
+        &**data as *const _ as usize
     }
 
     /// 仅记录首个错误，后续错误忽略。

@@ -4425,3 +4425,139 @@ fn port_373679dd4d_backend_close_without_tikv_client_is_idempotent() {
     backend.Close();
     assert!(!dir.exists());
 }
+
+#[test]
+fn TestUnsafeImportAndResetTS() {
+    use crate::engine::Engine;
+    use crate::engine_mgr::StoreHelper;
+    use crate::local::{BackendConfig, ImportClient, ImportClientFactory, NewBackend};
+    use crate::{CancellationToken, EngineId, Error, KeyRange, KvPair, Result};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Pd {
+        unavailable: AtomicBool,
+        logical: AtomicI64,
+    }
+
+    impl StoreHelper for Pd {
+        fn GetTS(&self, token: &CancellationToken) -> Result<(i64, i64)> {
+            token.check()?;
+            if self.unavailable.load(Ordering::SeqCst) {
+                return Err(Error::InvalidData("PD unavailable".into()));
+            }
+            Ok((42, self.logical.fetch_add(1, Ordering::SeqCst) + 1))
+        }
+
+        fn GetTiKVCodec(&self) -> String {
+            "api-v1".into()
+        }
+    }
+
+    #[derive(Default)]
+    struct Client {
+        fail: AtomicBool,
+        writes: Mutex<Vec<(u64, Vec<KvPair>)>>,
+    }
+
+    impl ImportClient for Client {
+        fn WriteAndIngest(
+            &self,
+            token: &CancellationToken,
+            engine: &Engine,
+            _: &[KeyRange],
+        ) -> Result<(i64, i64)> {
+            token.check()?;
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(Error::InvalidData("write failed".into()));
+            }
+            let ts = engine.engine_meta.ts.load(Ordering::Acquire);
+            self.writes.lock().unwrap().push((ts, engine.snapshot()?));
+            Ok(engine.KVStatistics())
+        }
+
+        fn Close(&self) {}
+    }
+
+    struct Factory(Arc<Client>);
+    impl ImportClientFactory for Factory {
+        fn Create(&self, token: &CancellationToken, _: u64) -> Result<Arc<dyn ImportClient>> {
+            token.check()?;
+            Ok(self.0.clone())
+        }
+
+        fn Close(&self) {}
+    }
+
+    let pd = Arc::new(Pd::default());
+    let client = Arc::new(Client::default());
+    let id = EngineId::new();
+    let config = BackendConfig {
+        local_store_dir: std::env::temp_dir()
+            .join(format!("quota-reset-{}-{id}", std::process::id()))
+            .to_string_lossy()
+            .into_owned(),
+        worker_concurrency: 1,
+        ..Default::default()
+    };
+    let backend = NewBackend(config, pd.clone(), Some(Arc::new(Factory(client.clone()))), None)
+        .unwrap();
+    let token = CancellationToken::default();
+    let engine = backend.OpenEngine(&token, id).unwrap();
+    let mut expected = Vec::new();
+    for generation in 0..2_i64 {
+        let pair = KvPair {
+            key: vec![b'a' + generation as u8],
+            value: b"value".to_vec(),
+        };
+        let size = pair.size() as i64;
+        let mut writer = backend.LocalWriter(id, 16).unwrap();
+        writer.Append(pair.key.clone(), pair.value.clone()).unwrap();
+        writer.Close().unwrap();
+        backend.FlushEngine(id).unwrap();
+        let db = engine.db_identity();
+        let ts = engine.engine_meta.ts.load(Ordering::Acquire);
+        let unchanged = || {
+            assert_eq!(engine.db_identity(), db);
+            assert_eq!(engine.engine_meta.ts.load(Ordering::Acquire), ts);
+            assert_eq!(engine.snapshot().unwrap(), vec![pair.clone()]);
+            assert_eq!(engine.KVStatistics(), (size, 1));
+            assert_eq!(engine.ImportedStatistics(), (size * generation, generation));
+            assert_eq!(backend.GetImportedKVCount(id), generation);
+            assert_eq!(*client.writes.lock().unwrap(), expected);
+        };
+
+        pd.unavailable.store(true, Ordering::SeqCst);
+        assert_eq!(
+            backend.UnsafeImportAndReset(&token, id),
+            Err(Error::InvalidData("PD unavailable".into()))
+        );
+        unchanged();
+        pd.unavailable.store(false, Ordering::SeqCst);
+
+        if generation == 0 {
+            client.fail.store(true, Ordering::SeqCst);
+            let error = backend.UnsafeImportAndReset(&token, id).unwrap_err();
+            assert!(error.to_string().contains("write failed"), "{error}");
+            assert_eq!(pd.logical.load(Ordering::SeqCst), 2);
+            unchanged();
+            client.fail.store(false, Ordering::SeqCst);
+        }
+
+        let next_ts = (42_u64 << 18) | (pd.logical.load(Ordering::SeqCst) as u64 + 1);
+        backend.UnsafeImportAndReset(&token, id).unwrap();
+        expected.push((ts, vec![pair]));
+        assert_eq!(*client.writes.lock().unwrap(), expected);
+        assert_ne!(ts, next_ts);
+        assert_eq!(engine.engine_meta.ts.load(Ordering::Acquire), next_ts);
+        assert_ne!(engine.db_identity(), db);
+        assert!(engine.snapshot().unwrap().is_empty());
+        assert_eq!(engine.KVStatistics(), (0, 0));
+        let total = generation + 1;
+        assert_eq!(engine.ImportedStatistics(), (size * total, total));
+        assert_eq!(backend.GetImportedKVCount(id), total);
+    }
+    backend.CloseEngine(id).unwrap();
+    backend.Close();
+}
