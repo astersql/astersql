@@ -135,6 +135,8 @@ fn global_index_version_selection_matches_go_compatibility_rules() {
     let mut clustered = index(true, false, "b");
     set_global_index_version(&clustered_table, &mut clustered);
     assert_eq!(clustered.GlobalIndexVersion, GlobalIndexVersionLegacy);
+    drop(_guard);
+    assert_eq!(GetGlobalIndexV1Supported(), original);
 }
 
 /// Go `TestUpdateIndexesResetsGlobalIndexVersion`: changing GLOBAL to LOCAL

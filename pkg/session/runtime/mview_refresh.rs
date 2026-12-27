@@ -154,10 +154,6 @@ fn check_output_log(
     };
     let (operation, reason) = match mode {
         Mode::CompleteInPlace if base.MLogID != 0 => ("IN PLACE", "a materialized view log"),
-        Mode::CompleteOutOfPlace if base.MLogID != 0 || !base.MViewIDs.is_empty() => (
-            "OUT OF PLACE",
-            "a materialized view log or dependent materialized view",
-        ),
         _ => return Ok(()),
     };
     Err(SessionError::new(format!(
@@ -797,6 +793,11 @@ impl RefreshMaterializedViewExec {
                     )
                 })?;
                 history_started = true;
+                if mode == Mode::Fast {
+                    astersql_testkit_testfailpoint::inject(
+                        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning",
+                    );
+                }
                 let mut monitor = TaskMonitor::start(
                     self.session.domain.clone(),
                     job_id,
@@ -852,6 +853,13 @@ impl RefreshMaterializedViewExec {
                 monitor.stop();
                 if mode != Mode::CompleteOutOfPlace {
                     fault("mockRefreshMaterializedViewErrorAfterDataChanges")?;
+                    if mode == Mode::Fast {
+                        // A parent can switch physical logs while the child reads an older snapshot.
+                        check_baseline(
+                            &sources(maintenance.domain.info_schema(), table.ID)?,
+                            &registered,
+                        )?;
+                    }
                     let persisted = if mode == Mode::Fast && target_ts > 0 {
                         if target_ts > read_ts {
                             return Err(SessionError::new(
@@ -1488,6 +1496,7 @@ impl RefreshMaterializedViewExec {
             monitor.check_cancelled()?;
             let args = astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
                 OldMViewID: table.ID,
+                OldMLogID: table.MaterializedViewBase.as_ref().map_or(0, |base| base.MLogID),
                 ShadowTableID: shadow.id.get(),
                 BuildReadTSO: shadow.read_ts.get(),
                 BuildSources: build_sources,
@@ -1507,12 +1516,6 @@ impl RefreshMaterializedViewExec {
             )?;
             shadow.armed.set(false);
             *committed = true;
-            if table.TiFlashReplica.is_some()
-                && astersql_domain_infosync::getGlobalInfoSyncer().is_ok()
-            {
-                astersql_domain_infosync::DeleteTiFlashTableSyncProgress(table)
-                    .map_err(|e| session_error("delete committed MV TiFlash progress", e))?;
-            }
             maintenance
                 .domain
                 .refresh_materialized_view_metadata()
@@ -2261,6 +2264,7 @@ impl ShadowGuard {
         shadow.Revision = 0;
         shadow.Name = ast::NewCIStr(&self.name);
         shadow.MaterializedView = None;
+        shadow.MaterializedViewBase = None;
         shadow.MaterializedViewShadow = Some(astersql_meta_model::MaterializedViewShadowInfo {
             SourceMViewID: self.source.ID,
         });

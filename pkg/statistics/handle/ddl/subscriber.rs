@@ -87,6 +87,7 @@ pub enum SchemaChangeEvent {
     MViewRefreshOutOfPlaceCutover {
         new_table: TableInfo,
         dropped_table: TableInfo,
+        output_logs: Option<(TableInfo, TableInfo)>,
     },
     AlterMaterializedViewRefresh,
     AlterMaterializedViewAttributes,
@@ -229,11 +230,17 @@ impl<B: StatsBackend> Subscriber<B> {
             SchemaChangeEvent::TruncateTable {
                 new_table,
                 dropped_table,
-            }
-            | SchemaChangeEvent::MViewRefreshOutOfPlaceCutover {
+            } => self.handle_truncate_like_event(new_table, dropped_table)?,
+            SchemaChangeEvent::MViewRefreshOutOfPlaceCutover {
                 new_table,
                 dropped_table,
-            } => self.handle_truncate_like_event(new_table, dropped_table)?,
+                output_logs,
+            } => {
+                self.handle_truncate_like_event(new_table, dropped_table)?;
+                if let Some((new_log, old_log)) = output_logs {
+                    self.handle_truncate_like_event(new_log, old_log)?;
+                }
+            }
             SchemaChangeEvent::DropTable(table) => {
                 for id in self.physical_ids(table)? {
                     self.delayed_delete_stats_for_physical_id(id)?;

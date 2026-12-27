@@ -153,3 +153,19 @@ fn history_statement_count_and_action_specific_kinds_match_go() {
         Err(HistorySanityError::NonDdlStatement(8))
     );
 }
+
+#[test]
+fn cutover_range_count_includes_cancelled_replacement_only() {
+    for (old_log, new_log) in [(0, 0), (31, 32)] {
+        let mut cutover = job(DeleteRangeAction::MViewCutover { old_log, new_log });
+        for cancelled in [true, false] {
+            cutover.cancelled = cancelled;
+            let ranges = crate::delete_range::add_delete_range_job(&cutover);
+            crate::sanity_check::check_delete_range_count(&cutover, ranges.len()).unwrap();
+            assert_eq!(
+                ranges.len(),
+                usize::from(!cancelled) + usize::from(old_log != 0)
+            );
+        }
+    }
+}

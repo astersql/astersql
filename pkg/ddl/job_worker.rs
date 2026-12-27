@@ -223,8 +223,12 @@ pub fn build_placement_affects(old_ids: &[i64], new_ids: &[i64]) -> Vec<Affected
 /// A pooled SQL session and its actual KV transaction. Operations stay on the
 /// session's owning thread; SQL job writes and metadata writes share one commit.
 pub trait DurableJobSession {
-    /// End the CREATE MLog critical section after schema synchronization or rollback.
+    /// Release CREATE MLog or cutover locks after schema synchronization or rollback.
     fn release_refresh_lock(&mut self) {}
+    fn holds_cutover_lock(&self) -> bool {
+        false
+    }
+    fn cleanup_cutover_progress(&mut self, _view: i64, _log: i64) {}
     /// Bind transient reorg contexts to one leadership tenure.
     fn bind_owner_epoch(&mut self, _: u64) -> Result<(), String> {
         Ok(())
@@ -337,7 +341,11 @@ pub trait JobExecutionContext {
         Err("materialized view refresh cutover migration unavailable".into())
     }
 
-    /// Keep the refresh lock until the DDL transaction commits or rolls back.
+    /// Drain running purges and exclude new ones until the scheduler releases the lock.
+    fn lock_mlog_for_cutover(&mut self, _: i64) -> Result<(), String> {
+        Err("materialized view log purge lock unavailable".into())
+    }
+
     fn lock_mview_refresh(&mut self, _: i64, _: i64) -> Result<bool, String> {
         Err("materialized view refresh lock unavailable".into())
     }
@@ -699,6 +707,12 @@ impl JobWorker {
             // metadata callback. Neither case is allowed to commit.
             check_job_lease(lease)?;
             session.commit()?;
+            if job.tp == model::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER
+                && job.state == model::JobState::Done
+                && let Ok(args) = astersql_meta_model::group_2::GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+            {
+                session.cleanup_cutover_progress(args.OldMViewID, args.OldMLogID);
+            }
             if job.state == astersql_meta_model::group_3::JobState::Synced && job.ru > 0.0 {
                 astersql_metrics::ru_v2::AddDDLJobRU(job.ru);
                 session.report_ddl_job_ru(job);

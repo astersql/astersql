@@ -53,11 +53,17 @@ pub fn expected_delete_range_count(
     context: &mut DeleteRangeCountContext,
     job: &DeleteRangeJob,
 ) -> usize {
-    // 已取消的作业不应再产生删除范围任务。
-    if job.cancelled {
+    if job.cancelled && !matches!(job.action, DeleteRangeAction::MViewCutover { .. }) {
         return 0;
     }
     match job.action {
+        DeleteRangeAction::MViewCutover { old_log, new_log } => {
+            if job.cancelled {
+                usize::from(new_log != 0)
+            } else {
+                1 + usize::from(old_log != 0)
+            }
+        }
         DeleteRangeAction::DropSchema => job.old_physical_table_ids.len(),
         // 删表/截断表：每个旧物理表一条，外加表本身对应的额外一条。
         DeleteRangeAction::DropTable | DeleteRangeAction::TruncateTable => {

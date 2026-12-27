@@ -97,6 +97,12 @@ pub(super) fn submit_and_wait(
     if spec.job.cdc_write_source == 0 {
         spec.job.cdc_write_source = vars.cdc_write_source;
     }
+    if job.tp == astersql_meta_model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
+        let args: astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs =
+            serde_json::from_slice(&job.raw_args).map_err(|e| e.to_string())?;
+        spec.id_allocated = args.NewMLogID != 0;
+        spec.args = submit::JobArgs::MViewCutover(args);
+    }
     if job.tp == 11 {
         let original: serde_json::Value =
             serde_json::from_slice(&job.raw_args).map_err(|e| e.to_string())?;
@@ -222,6 +228,21 @@ impl super::ConcreteSession {
                 .map_err(|e| super::SessionError::new(e.to_string()))?,
             ..Default::default()
         };
+        if action == astersql_meta_model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
+            let schema = self.domain.info_schema();
+            let shadow = args["shadow_table_id"]
+                .as_i64()
+                .ok_or_else(|| super::SessionError::new("missing shadow table id"))?;
+            let databases = schema.AllSchemas();
+            job.involving_schema_info = cutover_involving_tables(info.ID, shadow, |id| {
+                let table = schema.TableByID(id).ok_or_else(|| {
+                    format!("refresh materialized view complete OUT OF PLACE cutover: table {id} not found")
+                })?.ModelMeta().map_err(|e| e.to_string())?;
+                let db = databases.iter().find(|db| db.id == table.DBID)
+                    .ok_or_else(|| format!("database {} not found", table.DBID))?;
+                Ok((db.name.lower.clone(), (*table).clone()))
+            }).map_err(super::SessionError::new)?;
+        }
         if matches!(action, 81..=83) {
             job.schema_id = args["policy_id"].as_i64().unwrap_or_default();
             job.involving_schema_info = vec![astersql_meta_model::group_3::InvolvingSchemaInfo {
@@ -449,4 +470,57 @@ impl super::ConcreteSession {
         }
         self.update_self_version_with_retry()
     }
+}
+
+pub(super) fn cutover_involving_tables(
+    old: i64,
+    shadow: i64,
+    lookup: impl Fn(i64) -> Result<(String, astersql_meta_model::TableInfo), String>,
+) -> Result<Vec<astersql_meta_model::group_3::InvolvingSchemaInfo>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    let mut add = |id, (database, table): (String, astersql_meta_model::TableInfo)| {
+        if seen.insert(id) {
+            result.push(astersql_meta_model::group_3::InvolvingSchemaInfo {
+                database,
+                table: table.Name.L.clone(),
+                ..Default::default()
+            });
+        }
+        table
+    };
+    let view = add(old, lookup(old)?);
+    let mut inputs = Vec::new();
+    for &id in &view
+        .MaterializedView
+        .as_ref()
+        .ok_or("old materialized view metadata missing")?
+        .BaseTableIDs
+    {
+        let base = add(id, lookup(id)?);
+        if let Some(log) = base.MaterializedViewBase.filter(|b| b.MLogID != 0) {
+            inputs.push(log.MLogID);
+        }
+    }
+    add(shadow, lookup(shadow)?);
+    for id in inputs {
+        let log = lookup(id)?;
+        if log
+            .1
+            .MaterializedViewLog
+            .as_ref()
+            .is_some_and(|l| l.DependentMViewIDs.contains(&old))
+        {
+            add(id, log);
+        }
+    }
+    if let Some(base) = view.MaterializedViewBase {
+        if base.MLogID != 0 {
+            add(base.MLogID, lookup(base.MLogID)?);
+        }
+        for id in base.MViewIDs {
+            add(id, lookup(id)?);
+        }
+    }
+    Ok(result)
 }

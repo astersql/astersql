@@ -180,3 +180,8 @@ mod refresh_source_test;
 pub fn refresh_advisory_lock_name(schema_id: i64, mview_id: i64) -> String {
     format!("mv_refresh_{schema_id}_{mview_id}")
 }
+
+/// Shared by purge and the DDL worker retiring the physical log.
+pub fn purge_advisory_lock_name(mlog_id: i64) -> String {
+    format!("mlog_purge_{mlog_id}")
+}

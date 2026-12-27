@@ -239,7 +239,8 @@ fn TestTruncateTable_inserts_new_and_marks_old() {
 }
 
 #[test]
-fn go_merge_47_materialized_view_cutover_and_metadata_events() {
+#[allow(non_snake_case)]
+fn TestMViewRefreshOutOfPlaceCutoverStats() {
     let backend = RecordingBackend::default();
     let mut handler = DdlHandler::new(backend);
     let old = plain_table(30, &[]);
@@ -248,6 +249,7 @@ fn go_merge_47_materialized_view_cutover_and_metadata_events() {
         .handle_ddl_event(&SchemaChangeEvent::MViewRefreshOutOfPlaceCutover {
             new_table: new,
             dropped_table: old,
+            output_logs: Some((plain_table(41, &[]), plain_table(40, &[]))),
         })
         .unwrap();
     let backend = handler.subscriber().backend();
@@ -264,8 +266,20 @@ fn go_merge_47_materialized_view_cutover_and_metadata_events() {
         handler.handle_ddl_event(&event).unwrap();
     }
     let backend = handler.subscriber().backend();
-    assert_eq!(backend.inserted_tables.len(), 1);
-    assert_eq!(backend.version_updates.len(), 1);
+    assert!(backend.inserted_tables.contains(&(41, 41)));
+    assert!(backend.version_updates.contains(&40));
+    assert_eq!(backend.inserted_tables.len(), 2);
+    assert_eq!(backend.version_updates.len(), 2);
+    handler
+        .handle_ddl_event(&SchemaChangeEvent::MViewRefreshOutOfPlaceCutover {
+            new_table: plain_table(51, &[]),
+            dropped_table: plain_table(50, &[]),
+            output_logs: None,
+        })
+        .unwrap();
+    let backend = handler.subscriber().backend();
+    assert_eq!(backend.inserted_tables.len(), 3);
+    assert_eq!(backend.version_updates.len(), 3);
 }
 
 /// 删除分区应对全局表应用负增量并延迟删除分区统计。

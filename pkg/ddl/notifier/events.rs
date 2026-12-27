@@ -305,6 +305,8 @@ impl SchemaChangeEvent {
             if source.OldTableInfo.is_some() {
                 target.OldTableInfo = source.OldTableInfo.clone();
             }
+            target.MLogTableInfo = source.MLogTableInfo.clone();
+            target.OldMLogTableInfo = source.OldMLogTableInfo.clone();
             if source.AddedPartInfo.is_some() {
                 target.AddedPartInfo = source.AddedPartInfo.clone();
             }
@@ -494,6 +496,8 @@ pub(crate) struct JsonSchemaChangeEvent {
     pub MiniDBInfo: Option<Box<MiniDBInfoForSchemaEvent>>,
     pub TableInfo: Option<Box<model::TableInfo>>,
     pub OldTableInfo: Option<Box<model::TableInfo>>,
+    pub MLogTableInfo: Option<Box<model::TableInfo>>,
+    pub OldMLogTableInfo: Option<Box<model::TableInfo>>,
     pub AddedPartInfo: Option<Box<model::PartitionInfo>>,
     pub DroppedPartInfo: Option<Box<model::PartitionInfo>>,
     pub Columns: Vec<Box<model::ColumnInfo>>,
@@ -534,6 +538,10 @@ struct WireEvent {
     table_info: Option<Box<model::TableInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     old_table_info: Option<Box<model::TableInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mlog_table_info: Option<Box<model::TableInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_mlog_table_info: Option<Box<model::TableInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     added_partition_info: Option<Box<model::PartitionInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -587,6 +595,8 @@ impl From<&JsonSchemaChangeEvent> for WireEvent {
             }),
             table_info: value.TableInfo.clone(),
             old_table_info: value.OldTableInfo.clone(),
+            mlog_table_info: value.MLogTableInfo.clone(),
+            old_mlog_table_info: value.OldMLogTableInfo.clone(),
             added_partition_info: value.AddedPartInfo.clone(),
             dropped_partition_info: value.DroppedPartInfo.clone(),
             columns: value.Columns.clone(),
@@ -628,6 +638,8 @@ impl From<WireEvent> for JsonSchemaChangeEvent {
             }),
             TableInfo: value.table_info,
             OldTableInfo: value.old_table_info,
+            MLogTableInfo: value.mlog_table_info,
+            OldMLogTableInfo: value.old_mlog_table_info,
             AddedPartInfo: value.added_partition_info,
             DroppedPartInfo: value.dropped_partition_info,
             Columns: value.columns,
@@ -643,9 +655,15 @@ impl From<WireEvent> for JsonSchemaChangeEvent {
 event_constructor!(NewAlterMaterializedViewRefreshEvent, model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH, TableInfo: table: Option<Box<model::TableInfo>>, OldTableInfo: old: Option<Box<model::TableInfo>>);
 event_constructor!(NewAlterMaterializedViewAttributesEvent, model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES, TableInfo: table: Option<Box<model::TableInfo>>, OldTableInfo: old: Option<Box<model::TableInfo>>);
 event_constructor!(NewAlterMaterializedViewLogPurgeEvent, model::group_3::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE, TableInfo: table: Option<Box<model::TableInfo>>, OldTableInfo: old: Option<Box<model::TableInfo>>);
-event_constructor!(NewMViewRefreshOutOfPlaceCutoverEvent, model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, TableInfo: table: Option<Box<model::TableInfo>>, OldTableInfo: old: Option<Box<model::TableInfo>>);
+event_constructor!(NewMViewRefreshOutOfPlaceCutoverEvent, model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, TableInfo: table: Option<Box<model::TableInfo>>, OldTableInfo: old: Option<Box<model::TableInfo>>, MLogTableInfo: log: Option<Box<model::TableInfo>>, OldMLogTableInfo: old_log: Option<Box<model::TableInfo>>);
 
 impl SchemaChangeEvent {
+    pub fn GetMViewRefreshOutOfPlaceCutoverMLogInfo(
+        &self,
+    ) -> (Option<Box<model::TableInfo>>, Option<Box<model::TableInfo>>) {
+        let inner = self.expect(model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER);
+        (inner.MLogTableInfo.clone(), inner.OldMLogTableInfo.clone())
+    }
     pub fn GetMViewRefreshOutOfPlaceCutoverInfo(
         &self,
     ) -> (Option<Box<model::TableInfo>>, Option<Box<model::TableInfo>>) {

@@ -955,6 +955,17 @@ pub struct RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
     #[serde(rename = "old_mview_has_affinity", skip_serializing_if = "is_default")]
     pub OldMViewHasAffinity: bool,
 }
+impl RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+    /// Cancelled DDL may have published PD rules before its metadata rolled back.
+    pub fn retired_table_ids(&self, cancelled: bool) -> Vec<i64> {
+        let ids = if cancelled {
+            [self.NewMLogID, 0]
+        } else {
+            [self.OldMViewID, self.OldMLogID]
+        };
+        ids.into_iter().filter(|id| *id != 0).collect()
+    }
+}
 impl_simple_args!(
     RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
     OldMViewID,

@@ -65,6 +65,8 @@ fn cutover_event_keeps_new_and_old_complete_metadata() {
     let event = astersql_ddl_notifier::NewMViewRefreshOutOfPlaceCutoverEvent(
         Some(Box::new(new)),
         Some(Box::new(old)),
+        None,
+        None,
     );
     let (new, old) = event.GetMViewRefreshOutOfPlaceCutoverInfo();
     assert_eq!(new.unwrap().ID, 22);
@@ -169,20 +171,14 @@ fn output_mlog_cutover_dependencies() {
         }),
         ..Default::default()
     };
-    for (log, views, valid) in [(0, vec![], true), (3, vec![], false), (0, vec![4], false)] {
+    for (log, views) in [(0, vec![]), (3, vec![]), (0, vec![4]), (3, vec![4])] {
         table.MaterializedViewBase = Some(MaterializedViewBaseInfo {
             MLogID: log,
             MViewIDs: views,
         });
-        let result = validate_old_materialized_view(&mut Job::default(), &table, None);
-        if valid {
-            assert_eq!(result.unwrap(), 42)
-        } else {
-            assert!(
-                result
-                    .unwrap_err()
-                    .contains("with a materialized view log or dependent materialized view")
-            )
-        }
+        assert_eq!(
+            validate_old_materialized_view(&mut Job::default(), &table, None).unwrap(),
+            [42]
+        );
     }
 }

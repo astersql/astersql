@@ -203,6 +203,7 @@ pub fn required_global_id_count(specs: &[JobSpec]) -> usize {
         }
         // 按 JobArgs 与 JobType 组合决定额外 ID 需求（表、分区、schema、资源组等）。
         count += match &spec.args {
+            JobArgs::MViewCutover(args) => usize::from(args.OldMLogID != 0),
             JobArgs::CreateTable { table }
                 if matches!(
                     spec.job.job_type,
@@ -251,6 +252,9 @@ pub fn assign_global_ids_for_jobs(specs: &mut [JobSpec], ids: &[i64]) -> Result<
     for spec in specs {
         // 按 args/job_type 分支填充对象 ID；最后统一分配 job.id。
         match (&mut spec.args, spec.job.job_type) {
+            (JobArgs::MViewCutover(args), _) if !spec.id_allocated && args.OldMLogID != 0 => {
+                args.NewMLogID = allocator.next()?;
+            }
             (
                 JobArgs::CreateTable { table },
                 JobType::CreateView | JobType::CreateSequence | JobType::CreateTable,
@@ -431,6 +435,13 @@ pub fn job_schema_ids(spec: &JobSpec) -> String {
 /// 根据 job 类型提取涉及的 table_id 列表字符串。
 pub fn job_table_ids(spec: &JobSpec) -> String {
     match &spec.args {
+        JobArgs::MViewCutover(args) => {
+            let mut ids = vec![spec.job.table_id, args.ShadowTableID];
+            if args.OldMLogID != 0 {
+                ids.extend([args.OldMLogID, args.NewMLogID]);
+            }
+            make_string_for_ids(ids)
+        }
         JobArgs::RenameTables { tables } if spec.job.job_type == JobType::RenameTables => {
             make_string_for_ids(tables.iter().map(|info| info.table_id))
         }

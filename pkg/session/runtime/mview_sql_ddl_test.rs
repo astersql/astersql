@@ -765,13 +765,11 @@ fn output_mlog_ddl() {
             "DROP MATERIALIZED VIEW with materialized view log",
         );
     }
-    for mode in ["in place", "out of place"] {
-        reject(
-            &s,
-            &format!("refresh materialized view mv complete {mode}"),
-            "with a materialized view log",
-        );
-    }
+    reject(
+        &s,
+        "refresh materialized view mv complete in place",
+        "with a materialized view log",
+    );
     for mode in ["fast", "complete delta apply"] {
         query(&s, "update t set b=b+1");
         query(&s, &format!("refresh materialized view mv {mode}"));

@@ -516,6 +516,10 @@ impl ConcreteSession {
         }
         self.check_mlog_operate_privilege(&database, &log.Name.L)?;
         let maintenance = ConcreteSession::new(Arc::clone(&self.domain));
+        let _purge_lock = super::system_session::RefreshLock::acquire_named(
+            &self.domain, super::system_session::RefreshLock::worker_id(),
+            astersql_util_mviewutil::purge_advisory_lock_name(log.ID), std::time::Duration::from_secs(1),
+        ).ok_or_else(|| SessionError::new(format!("mlog purge lock conflict: another purge or materialized view cutover is running for materialized view log on {database}.{}, please retry later", base.Name.O)))?;
         let history = ConcreteSession::new(Arc::clone(&self.domain));
         let method = if automatic { "auto" } else { "manual" };
         let started = std::time::Instant::now();
@@ -583,6 +587,9 @@ impl ConcreteSession {
                 log.ID, purge_history_time()
             ))?;
                 history_started = true;
+                astersql_testkit_testfailpoint::inject(
+                    "github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnPurgeDeleteSession",
+                );
             }
             if !skip_by_cutoff_fence
                 && last_purged_tso.is_none_or(|last| safe_tso > last)

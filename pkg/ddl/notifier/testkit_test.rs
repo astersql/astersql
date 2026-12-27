@@ -1,3 +1,4 @@
+// Copyright 2026 AsterSQL.
 // Copyright 2024 PingCAP, Inc.
 // Copyright 2026 AsterSQL.
 //
@@ -600,7 +601,8 @@ fn test_commit_failed() {
 }
 
 #[test]
-fn port_63ec01b244_cutover_event_delivers_new_and_old_ids_once() {
+#[allow(non_snake_case)]
+fn TestMViewRefreshOutOfPlaceCutoverEventPublished() {
     let store = fresh_store("test");
     let notifier = NewDDLNotifier(
         SessionPool::default(),
@@ -615,6 +617,10 @@ fn port_63ec01b244_cutover_event_delivers_new_and_old_ids_once() {
             move |_, event| {
                 if event.GetType() == model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
                     let (new, old) = event.GetMViewRefreshOutOfPlaceCutoverInfo();
+                    let (log, old_log) = event.GetMViewRefreshOutOfPlaceCutoverMLogInfo();
+                    let log = log.unwrap();
+                    assert_eq!((log.ID, old_log.unwrap().ID), (44, 33));
+                    assert_eq!(log.MaterializedViewLog.unwrap().BaseTableID, 22);
                     let new = new.unwrap();
                     let old = old.unwrap();
                     seen.lock().unwrap().push((
@@ -632,7 +638,19 @@ fn port_63ec01b244_cutover_event_delivers_new_and_old_ids_once() {
         &Session::default(),
         63,
         -1,
-        NewMViewRefreshOutOfPlaceCutoverEvent(table(22, "mv"), table(11, "mv")),
+        NewMViewRefreshOutOfPlaceCutoverEvent(
+            table(22, "mv"),
+            table(11, "mv"),
+            {
+                let mut log = table(44, "$mlog$mv").unwrap();
+                log.MaterializedViewLog = Some(model::MaterializedViewLogInfo {
+                    BaseTableID: 22,
+                    ..Default::default()
+                });
+                Some(log)
+            },
+            table(33, "$mlog$mv"),
+        ),
         store.as_ref(),
     )
     .unwrap();

@@ -343,3 +343,29 @@ fn port_d0665b0713_drop_schema_mini_table_info() {
             .is_empty()
     );
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMVAlterEventConstructorsCutover() {
+    for with_log in [false, true] {
+        let table = |id| {
+            Some(Box::new(model::TableInfo {
+                ID: id,
+                ..Default::default()
+            }))
+        };
+        let event = crate::NewMViewRefreshOutOfPlaceCutoverEvent(
+            table(22),
+            table(11),
+            if with_log { table(44) } else { None },
+            if with_log { table(33) } else { None },
+        );
+        let bytes = event.MarshalJSON().unwrap();
+        let mut decoded = SchemaChangeEvent::default();
+        decoded.UnmarshalJSON(&bytes).unwrap();
+        assert_eq!(decoded, event);
+        let (log, old) = decoded.GetMViewRefreshOutOfPlaceCutoverMLogInfo();
+        assert_eq!(log.map(|t| t.ID), with_log.then_some(44));
+        assert_eq!(old.map(|t| t.ID), with_log.then_some(33));
+    }
+}

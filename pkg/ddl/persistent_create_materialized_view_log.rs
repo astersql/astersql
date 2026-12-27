@@ -148,39 +148,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         TransactionMutator::new(txn).update_table(job.schema_id, &mut base)?;
         Ok(Vec::new())
     })?;
-    let (next, should_update) = context.derive_create_mlog_schedule(&job.schema_name, &log)?;
-    let sql = if should_update {
-        format!(
-            "INSERT INTO mysql.tidb_mlog_purge_info (MLOG_ID,NEXT_PURGE_UNIX_SECONDS) VALUES ({},{}) ON DUPLICATE KEY UPDATE NEXT_PURGE_UNIX_SECONDS=VALUES(NEXT_PURGE_UNIX_SECONDS)",
-            log.ID,
-            next.map_or("NULL".into(), |n| n.to_string())
-        )
-    } else {
-        format!(
-            "INSERT IGNORE INTO mysql.tidb_mlog_purge_info (MLOG_ID) VALUES ({})",
-            log.ID
-        )
-    };
-    context.mark_must_rollback_transaction_on_error();
-    let purge_result = if astersql_testkit_testfailpoint::eval_bool(
-        "github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists",
-    ) {
-        Err("unknown DML table tidb_mlog_purge_info".to_string())
-    } else {
-        context.query(&sql, "mlog-purge-info-upsert")
-    };
-    if let Err(error) = purge_result {
-        if is_missing_purge_table(&error) {
-            job.state = JobState::Rollingback;
-            return Err(astersql_util_dbterror::ErrInvalidDDLJob
-                .GenWithStack(
-                    "create materialized view log: required system table mysql.tidb_mlog_purge_info does not exist",
-                    &[],
-                )
-                .to_string());
-        }
-        return Err(error);
-    }
+    upsert_purge_info(context, job, &log)?;
     let mut version = 0;
     context.with_transaction(&mut |txn| {
         let mut meta = TransactionMutator::new(txn);
@@ -262,4 +230,51 @@ fn rollback(
         Ok(Vec::new())
     })?;
     Ok(version)
+}
+
+pub(crate) fn upsert_purge_info(
+    context: &mut dyn JobExecutionContext,
+    job: &mut Job,
+    log: &astersql_meta_model::TableInfo,
+) -> Result<(), String> {
+    let (next, should_update) = context.derive_create_mlog_schedule(&job.schema_name, log)?;
+    let sql = if should_update {
+        format!(
+            "INSERT INTO mysql.tidb_mlog_purge_info (MLOG_ID,NEXT_PURGE_UNIX_SECONDS) VALUES ({},{}) ON DUPLICATE KEY UPDATE NEXT_PURGE_UNIX_SECONDS=VALUES(NEXT_PURGE_UNIX_SECONDS)",
+            log.ID,
+            next.map_or("NULL".into(), |n| n.to_string())
+        )
+    } else {
+        format!(
+            "INSERT IGNORE INTO mysql.tidb_mlog_purge_info (MLOG_ID) VALUES ({})",
+            log.ID
+        )
+    };
+    context.mark_must_rollback_transaction_on_error();
+    let purge_result = if astersql_testkit_testfailpoint::eval_bool(
+        "github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists",
+    ) {
+        Err("unknown DML table tidb_mlog_purge_info".to_string())
+    } else {
+        context.query(&sql, "mlog-purge-info-upsert")
+    };
+    if let Err(error) = purge_result {
+        if is_missing_purge_table(&error) {
+            job.state = if job.tp
+                == astersql_meta_model::group_3::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER
+            {
+                JobState::Cancelled
+            } else {
+                JobState::Rollingback
+            };
+            return Err(astersql_util_dbterror::ErrInvalidDDLJob
+                .GenWithStack(
+                    "create materialized view log: required system table mysql.tidb_mlog_purge_info does not exist",
+                    &[],
+                )
+                .to_string());
+        }
+        return Err(error);
+    }
+    Ok(())
 }

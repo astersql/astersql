@@ -312,8 +312,32 @@ impl JobScheduler {
                 } else {
                     &mut self.general_worker
                 };
-                let step =
-                    worker.transit_persisted_job_step(session, lease, executor, &mut job, bytes);
+                let step = (|| {
+                    use astersql_meta_model::group_3::{
+                        ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, JobState,
+                    };
+                    let mut retry_bytes = None::<Vec<u8>>;
+                    loop {
+                        let errors = job.error_count;
+                        let version = worker.transit_persisted_job_step(
+                            session,
+                            lease,
+                            executor,
+                            &mut job,
+                            retry_bytes.as_deref().unwrap_or(bytes),
+                        )?;
+                        // Keep the purge lock on this session across a rolled-back
+                        // cutover attempt. The next step checks the queue row again.
+                        if job.tp != ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER
+                            || job.state != JobState::Running
+                            || job.error_count <= errors
+                            || !session.holds_cutover_lock()
+                        {
+                            return Ok::<_, String>(version);
+                        }
+                        retry_bytes = Some(astersql_meta::encode_go_ddl_job(&mut job, false)?);
+                    }
+                })();
                 let step = step.and_then(|version| {
                     if job.tp == astersql_meta_model::group_3::ACTION_CREATE_MATERIALIZED_VIEW_LOG {
                         astersql_testkit_testfailpoint::inject_value(

@@ -936,6 +936,7 @@ impl<'a> TransactionMutator<'a> {
         version: i64,
         old_mview_id: i64,
         shadow_table_id: i64,
+        (old_log, new_log): (i64, i64),
         affected: &[i64],
     ) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
@@ -947,6 +948,12 @@ impl<'a> TransactionMutator<'a> {
             "table_id": shadow_table_id,
             "old_table_id": old_mview_id
         })];
+        if old_log != 0 {
+            options.push(serde_json::json!({
+                "schema_id": job.schema_id, "old_schema_id": job.schema_id,
+                "table_id": new_log, "old_table_id": old_log
+            }));
+        }
         options.extend(affected.iter().filter(|id| seen.insert(**id)).map(|id| {
             serde_json::json!({
                 "schema_id": job.schema_id,

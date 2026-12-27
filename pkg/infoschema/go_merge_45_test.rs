@@ -203,7 +203,8 @@ fn go_merge_45_mview_drop_preserves_base_placement_bundle() {
 }
 
 #[test]
-fn go_merge_45_cutover_reloads_base_log_and_mview_metadata() {
+#[allow(non_snake_case)]
+fn TestApplyMViewRefreshOutOfPlaceCutoverDiff() {
     for use_v2 in [false, true] {
         let old_base = modeled_table(
             30,
@@ -256,6 +257,8 @@ fn go_merge_45_cutover_reloads_base_log_and_mview_metadata() {
                 Arc::new(old_base),
                 Arc::new(old_log),
                 Arc::new(old_mv),
+                Arc::new(table(50, "$mlog$mv")),
+                Arc::new(table(70, "child")),
                 Arc::new(shadow),
             ],
             ..Default::default()
@@ -301,9 +304,44 @@ fn go_merge_45_cutover_reloads_base_log_and_mview_metadata() {
             },
         );
         let reader = Reader {
-            tables: [(20, new_mv), (30, new_base), (40, new_log)]
-                .into_iter()
-                .collect(),
+            tables: [
+                (20, new_mv),
+                (30, new_base),
+                (40, new_log),
+                (
+                    60,
+                    modeled_table(
+                        60,
+                        "$mlog$mv",
+                        astersql_meta_model::TableInfo {
+                            MaterializedViewLog: Some(
+                                astersql_meta_model::MaterializedViewLogInfo {
+                                    BaseTableID: 20,
+                                    DependentMViewIDs: vec![70],
+                                    ..Default::default()
+                                },
+                            ),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                (
+                    70,
+                    modeled_table(
+                        70,
+                        "child",
+                        astersql_meta_model::TableInfo {
+                            MaterializedView: Some(astersql_meta_model::MaterializedViewInfo {
+                                BaseTableIDs: vec![20],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect(),
         };
         builder
             .ApplyDiff(
@@ -327,6 +365,18 @@ fn go_merge_45_cutover_reloads_base_log_and_mview_metadata() {
                             table_id: 40,
                             old_table_id: 40,
                         },
+                        AffectedOption {
+                            schema_id: 1,
+                            old_schema_id: 1,
+                            table_id: 60,
+                            old_table_id: 50,
+                        },
+                        AffectedOption {
+                            schema_id: 1,
+                            old_schema_id: 1,
+                            table_id: 70,
+                            old_table_id: 70,
+                        },
                     ],
                     ..Default::default()
                 },
@@ -334,6 +384,21 @@ fn go_merge_45_cutover_reloads_base_log_and_mview_metadata() {
             .unwrap();
         let schema = builder.Build(2);
         assert!(schema.TableByID(10).is_none());
+        assert!(schema.TableByID(50).is_none());
+        let output = schema.TableByID(60).unwrap().ModelMeta().unwrap();
+        assert_eq!(output.MaterializedViewLog.as_ref().unwrap().BaseTableID, 20);
+        assert_eq!(
+            schema
+                .TableByID(70)
+                .unwrap()
+                .ModelMeta()
+                .unwrap()
+                .MaterializedView
+                .as_ref()
+                .unwrap()
+                .BaseTableIDs,
+            [20]
+        );
         let mv = schema.TableByID(20).unwrap().ModelMeta().unwrap();
         assert!(mv.MaterializedView.is_some() && mv.MaterializedViewShadow.is_none());
         assert_eq!(

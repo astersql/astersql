@@ -3109,21 +3109,23 @@ fn port_63ec01b244_complete_refresh_uses_locking_read_after_concurrent_preupdate
 }
 
 #[test]
-fn port_63ec01b244_cutover_failure_rolls_back_metadata_info_alerts_and_progress() {
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshCompleteOutOfPlaceCutoverKeepsTiFlashProgressUntilCommit() {
     use astersql_domain_infosync as infosync;
-    let syncer = infosync::getGlobalInfoSyncer().unwrap_or_else(|_| {
-        infosync::GlobalInfoSyncerInit(
-            "task15-cutover".into(),
-            Arc::new(|| 1),
-            None,
-            None,
-            None,
-            Default::default(),
-            false,
-            None,
-        )
-        .unwrap()
-    });
+    let original = infosync::getGlobalInfoSyncer().ok();
+    let syncer = infosync::GlobalInfoSyncerInit(
+        "nested-cutover".into(),
+        Arc::new(|| 1),
+        None,
+        None,
+        None,
+        Default::default(),
+        false,
+        None,
+    )
+    .unwrap();
+    let tiflash = infosync::NewMockTiFlash();
+    infosync::SetMockTiFlash(tiflash.clone()).unwrap();
     for point in [
         "mockMViewRefreshOutOfPlaceCutoverAfterMigrateRefreshInfoError",
         "asyncNotifyEventError",
@@ -3134,6 +3136,50 @@ fn port_63ec01b244_cutover_failure_rolls_back_metadata_info_alerts_and_progress(
         f.domain
             .set_tiflash_replica_for_test("test", "mv_runtime", 1, true)
             .unwrap();
+        query(
+            &session,
+            "create materialized view log on mv_runtime(g,s,cnt)",
+        );
+        let mut output = (*f.domain.table_by_name("test", "$mlog$mv_runtime").unwrap()).clone();
+        let old_log = output.ID;
+        let policy = astersql_meta_model::group_3::PolicyInfo {
+            ID: 77,
+            Name: ast::NewCIStr("mv_oop_policy"),
+            State: astersql_meta_model::SchemaState::Public,
+            PlacementSettings: astersql_meta_model::group_3::PlacementSettings {
+                Followers: 2,
+                ..Default::default()
+            },
+        };
+        let mut bytes = vec![0];
+        bytes.extend(serde_json::to_vec(&policy).unwrap());
+        let mut txn = f
+            .domain
+            .storage_handle()
+            .with_storage(|store| store.Begin(&[]))
+            .unwrap();
+        txn.Set(
+            super::normal_ddl_fixture::hash(b"Policies", b"Policy:77"),
+            bytes,
+        )
+        .unwrap();
+        txn.Commit(&kv::Context::default()).unwrap();
+        output.PlacementPolicyRef = Some(astersql_meta_model::PolicyRefInfo {
+            ID: 77,
+            Name: policy.Name,
+        });
+        output.TiFlashReplica = Some(astersql_meta_model::TiFlashReplicaInfo {
+            Count: 2,
+            LocationLabels: vec!["zone".into()],
+            Available: true,
+            AvailablePartitionIDs: vec![old_log],
+            ..Default::default()
+        });
+        save_meta(&f, output);
+        let old_replica = f.domain.table_by_name("test", "$mlog$mv_runtime").unwrap();
+        syncer
+            .tiflashReplicaManager
+            .UpdateTiFlashProgressCache(old_log, 1.0);
         let old = f.domain.table_by_name("test", "mv_runtime").unwrap().ID;
         syncer
             .tiflashReplicaManager
@@ -3211,6 +3257,19 @@ fn port_63ec01b244_cutover_failure_rolls_back_metadata_info_alerts_and_progress(
                 .GetTiFlashProgressFromCache(old),
             Some(0.75)
         );
+        assert_eq!(
+            syncer
+                .tiflashReplicaManager
+                .GetTiFlashProgressFromCache(old_log),
+            Some(1.0)
+        );
+        assert_eq!(
+            f.domain
+                .table_by_name("test", "$mlog$mv_runtime")
+                .unwrap()
+                .ID,
+            old_log
+        );
         let base = f.domain.table_by_name("test", "src_runtime").unwrap();
         let schema = f.domain.info_schema();
         assert_eq!(
@@ -3235,6 +3294,31 @@ fn port_63ec01b244_cutover_failure_rolls_back_metadata_info_alerts_and_progress(
                 .GetTiFlashProgressFromCache(old),
             None
         );
+        assert_eq!(
+            syncer
+                .tiflashReplicaManager
+                .GetTiFlashProgressFromCache(old_log),
+            None
+        );
+        let replacement = f.domain.table_by_name("test", "$mlog$mv_runtime").unwrap();
+        assert_ne!(replacement.ID, old_log);
+        assert_eq!(
+            replacement.PlacementPolicyRef.as_ref().unwrap().Name.L,
+            "mv_oop_policy"
+        );
+        let bundle =
+            infosync::GetRuleBundle(&astersql_ddl_placement::GroupID(replacement.ID)).unwrap();
+        assert!(!bundle.IsEmpty());
+        let replica = replacement.TiFlashReplica.as_ref().unwrap();
+        assert_eq!(replica.Count, 2);
+        assert_eq!(replica.LocationLabels, ["zone"]);
+        assert!(!replica.Available && replica.AvailablePartitionIDs.is_empty());
+        assert!(old_replica.TiFlashReplica.as_ref().unwrap().Available);
+        let rules = tiflash.GlobalTiFlashPlacementRules.read().unwrap();
+        let rule = &rules[&format!("table-{}-r", replacement.ID)];
+        assert_eq!(rule.Count, 2);
+        assert_eq!(rule.LocationLabels, ["zone"]);
+        drop(rules);
         assert!(
             query(
                 &session,
@@ -3242,6 +3326,9 @@ fn port_63ec01b244_cutover_failure_rolls_back_metadata_info_alerts_and_progress(
             )
             .is_empty()
         );
+    }
+    if let Some(original) = original {
+        infosync::setGlobalInfoSyncer(original);
     }
 }
 

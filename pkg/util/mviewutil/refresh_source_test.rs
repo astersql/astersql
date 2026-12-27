@@ -64,3 +64,8 @@ fn output_mlog_refresh_advisory_lock_name() {
         "mv_refresh_12_345"
     );
 }
+
+#[test]
+fn test_purge_advisory_lock_name_commit_36b2c7f() {
+    assert_eq!(crate::purge_advisory_lock_name(123), "mlog_purge_123");
+}

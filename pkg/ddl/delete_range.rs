@@ -38,6 +38,8 @@ pub const TEMPORARY_INDEX_PREFIX: i64 = astersql_tablecodec::TempIndexPrefix;
 /// 每种动作对应不同的数据清理策略（整表范围或索引范围）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeleteRangeAction {
+    /// 切换成功时清理旧视图和旧日志，取消时只清理未发布的新日志。
+    MViewCutover { old_log: i64, new_log: i64 },
     /// 删除整个库（schema），需要清理库下所有物理表的数据。
     DropSchema,
     /// 删除表。
@@ -96,7 +98,7 @@ pub struct DeleteRangeJob {
     pub action: DeleteRangeAction,
     /// 回滚是否已完成（AddIndex 回滚完成时需同时清理正式索引数据）。
     pub rollback_done: bool,
-    /// 作业是否已取消；取消的作业不产生任何清理任务。
+    /// 作业是否已取消。切换取消后仍可能需要清理新日志的 PD 规则。
     pub cancelled: bool,
     /// 旧的物理表 ID 列表（如被 drop/truncate 的表或分区的物理 ID）。
     pub old_physical_table_ids: Vec<i64>,
@@ -138,11 +140,16 @@ pub fn insert_job_into_delete_range(
     job: &DeleteRangeJob,
     allocator: &mut ElementIdAllocator,
 ) -> Vec<DeleteRangeTask> {
-    // 已取消的作业没有实际写入数据，无需清理。
-    if job.cancelled {
+    if job.cancelled && !matches!(job.action, DeleteRangeAction::MViewCutover { .. }) {
         return Vec::new();
     }
     match job.action {
+        DeleteRangeAction::MViewCutover { old_log, new_log } => {
+            let args = astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                OldMViewID:job.table_id, OldMLogID:old_log, NewMLogID:new_log, ..Default::default()
+            };
+            table_tasks(job, &args.retired_table_ids(job.cancelled), allocator)
+        }
         // 删库：清理库下所有旧物理表的整表范围。
         DeleteRangeAction::DropSchema => table_tasks(job, &job.old_physical_table_ids, allocator),
         // 删表/清空表：除旧物理 ID（分区）外，还要清理表自身的范围。
@@ -355,6 +362,10 @@ pub trait DeleteRangeExecutor {
 /// Go JobNeedGC, including columnar-index and missing-field warning exclusions.
 pub fn persistent_job_need_gc(job: &mut astersql_meta_model::group_3::Job) -> bool {
     use astersql_meta_model::group_3::*;
+    if job.state == JobState::Cancelled && job.tp == ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
+        return astersql_meta_model::group_2::GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+            .is_ok_and(|args| args.NewMLogID != 0);
+    }
     if job.state == JobState::Cancelled
         || job
             .warning
@@ -507,7 +518,16 @@ fn finished_range_batches(
         }
         ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
             let args = GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)?;
-            batches.push(table_tasks(&identity, &[args.OldMViewID], allocator));
+            let cutover = DeleteRangeJob {
+                table_id: args.OldMViewID,
+                cancelled: job.is_cancelled(),
+                action: DeleteRangeAction::MViewCutover {
+                    old_log: args.OldMLogID,
+                    new_log: args.NewMLogID,
+                },
+                ..identity
+            };
+            batches.push(insert_job_into_delete_range(&cutover, allocator));
         }
         ACTION_DROP_TABLE_PARTITION
         | ACTION_REORGANIZE_PARTITION

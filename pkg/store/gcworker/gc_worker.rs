@@ -1677,7 +1677,7 @@ pub(crate) fn parse_duration(value: &str) -> GCResult<Duration> {
 }
 
 /// Placement cleanup for the out-of-place refresh history job. The promoted
-/// shadow remains live, so only the old view is eligible for removal.
+/// shadow remains live on success. A cancellation retires only the new log.
 pub fn gc_mview_cutover_placement(
     job: &mut astersql_meta_model::group_3::Job,
     manager: &dyn astersql_domain_infosync::PlacementManager,
@@ -1691,11 +1691,20 @@ pub fn gc_mview_cutover_placement(
     }
     let args = GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
         .map_err(|err| GCError::new(err.to_string()))?;
-    if !cache.contains(&args.OldMViewID) {
+    let ids: Vec<_> = args
+        .retired_table_ids(job.is_cancelled())
+        .into_iter()
+        .filter(|id| !cache.contains(id))
+        .collect();
+    if !ids.is_empty() {
+        let bundles: Vec<_> = ids
+            .iter()
+            .map(|&id| astersql_ddl_placement::NewBundle(id))
+            .collect();
         manager
-            .PutRuleBundles(&[astersql_ddl_placement::NewBundle(args.OldMViewID)])
+            .PutRuleBundles(&bundles)
             .map_err(|err| GCError::new(err.to_string()))?;
-        cache.insert(args.OldMViewID);
+        cache.extend(ids);
     }
     Ok(())
 }

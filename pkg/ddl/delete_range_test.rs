@@ -72,3 +72,58 @@ fn dropped_columnar_index_is_filtered_before_range_generation() {
 
     assert!(add_delete_range_job(&drop_index).is_empty());
 }
+
+#[test]
+fn cutover_job_need_gc_and_delete_ranges() {
+    use crate::delete_range::{
+        DeleteRangeExecutor, add_persistent_delete_range_job, persistent_job_need_gc,
+    };
+    use astersql_meta_model::group_3::*;
+    struct Capture(String);
+    impl DeleteRangeExecutor for Capture {
+        fn current_version(&mut self) -> Result<u64, String> {
+            Ok(5)
+        }
+        fn execute(&mut self, sql: &str) -> Result<(), String> {
+            self.0.push_str(sql);
+            Ok(())
+        }
+    }
+    for (state, log, expected) in [
+        (JobState::Synced, 0, vec![10]),
+        (JobState::Synced, 30, vec![10, 30]),
+        (JobState::Cancelled, 0, vec![]),
+        (JobState::Cancelled, 30, vec![40]),
+    ] {
+        let args = serde_json::json!({
+            "old_mview_id": 10, "shadow_table_id": 20,
+            "old_mlog_id": log, "new_mlog_id": if log == 0 { 0 } else { 40 }
+        });
+        let mut job = Job {
+            id: 1,
+            table_id: 10,
+            state,
+            version: JobVersion::V2,
+            tp: ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+            raw_args: serde_json::to_vec(&args).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(persistent_job_need_gc(&mut job), !expected.is_empty());
+        let mut capture = Capture(String::new());
+        add_persistent_delete_range_job(&mut capture, &mut job).unwrap();
+        for id in [10, 20, 30, 40] {
+            let key = |id| {
+                table_prefix(id)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            };
+            assert_eq!(
+                capture
+                    .0
+                    .contains(&format!("'{}','{}'", key(id), key(id + 1))),
+                expected.contains(&id)
+            );
+        }
+    }
+}

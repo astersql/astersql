@@ -1344,7 +1344,8 @@ fn gc_job_notifies_actual_safe_point_and_skips_failed_broadcast() {
 }
 
 #[test]
-fn gc_placement_rules_for_mview_cutover_preserve_shadow() {
+#[allow(non_snake_case)]
+fn TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover() {
     use astersql_ddl_placement as placement;
     use astersql_domain_infosync::{PlacementManager, mockPlacementManager};
     use astersql_meta_model::group_3::{
@@ -1388,6 +1389,40 @@ fn gc_placement_rules_for_mview_cutover_preserve_shadow() {
     let retained = manager.GetRuleBundle(&placement::GroupID(41)).unwrap();
     assert!(!retained.IsEmpty());
     assert_eq!(retained.String(), shadow.String());
+    for cancelled in [false, true] {
+        let mut cache = std::collections::HashSet::new();
+        let bundles: Vec<_> = (40..=43)
+            .map(|id| {
+                let mut bundle = shadow.clone();
+                bundle.ID = placement::GroupID(id);
+                bundle
+            })
+            .collect();
+        manager.PutRuleBundles(&bundles).unwrap();
+        job.raw_args = br#"{"old_mview_id":40,"shadow_table_id":41,"old_mlog_id":42,"new_mlog_id":43,"build_read_tso":1}"#.to_vec();
+        job.clear_decoded_args();
+        job.state = if cancelled {
+            astersql_meta_model::group_3::JobState::Cancelled
+        } else {
+            astersql_meta_model::group_3::JobState::Synced
+        };
+        super::gc_worker::gc_mview_cutover_placement(&mut job, &manager, &mut cache).unwrap();
+        for id in 40..=43 {
+            let retired = if cancelled {
+                id == 43
+            } else {
+                id == 40 || id == 42
+            };
+            assert_eq!(cache.contains(&id), retired);
+            assert_eq!(
+                manager
+                    .GetRuleBundle(&placement::GroupID(id))
+                    .unwrap()
+                    .IsEmpty(),
+                retired
+            );
+        }
+    }
 }
 
 mod freeze {

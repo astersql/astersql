@@ -61,24 +61,11 @@ pub(crate) fn validate_old_materialized_view(
     job: &mut Job,
     old: &TableInfo,
     expected_revision: Option<u64>,
-) -> Result<i64, String> {
+) -> Result<Vec<i64>, String> {
     let mview = old
         .MaterializedView
         .as_ref()
         .ok_or_else(|| invalid(job, "old object is not a materialized view"))?;
-    if old
-        .MaterializedViewBase
-        .as_ref()
-        .is_some_and(|b| b.MLogID != 0 || !b.MViewIDs.is_empty())
-    {
-        return Err(invalid(
-            job,
-            &format!(
-                "refresh materialized view complete OUT OF PLACE is not supported for materialized view {}.{} with a materialized view log or dependent materialized view",
-                job.schema_name, old.Name.O
-            ),
-        ));
-    }
     if mview.BaseTableIDs.len() != 1 {
         return Err(invalid(
             job,
@@ -99,7 +86,7 @@ pub(crate) fn validate_old_materialized_view(
             ),
         ));
     }
-    Ok(mview.BaseTableIDs[0])
+    Ok(mview.BaseTableIDs.clone())
 }
 
 pub(crate) fn validate_shadow_table(
@@ -181,6 +168,10 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
             .map_err(|e| cancel(job, e))?;
     validate_cutover_args(job, args.OldMViewID, args.ShadowTableID, args.BuildReadTSO)?;
 
+    astersql_testkit_testfailpoint::inject_value(
+        "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlaceAllocatedMLog",
+        &args.NewMLogID.to_string(),
+    );
     let mut old = None;
     let mut promoted = None;
     let mut affected = Vec::new();
@@ -192,7 +183,7 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     })?;
     let old = old.ok_or_else(|| invalid(job, "old materialized view does not exist"))?;
     let mut promoted = promoted.ok_or_else(|| invalid(job, "shadow table does not exist"))?;
-    let base_id = validate_old_materialized_view(job, &old, args.ExpectedOldMViewRevision)?;
+    let base_ids = validate_old_materialized_view(job, &old, args.ExpectedOldMViewRevision)?;
     // Legacy ordinary-index DDL can leave Revision unchanged. The shadow is
     // the pre-build index snapshot; compare it inside the worker transaction
     // so concurrent MV index DDL is still subject to the cutover CAS.
@@ -207,46 +198,84 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
     }
     validate_shadow_table(job, &promoted, args.OldMViewID)?;
 
-    let mut base = None;
-    let mut log = None;
+    if args.OldMLogID != 0 {
+        if let Err(error) = context.lock_mlog_for_cutover(args.OldMLogID) {
+            if error.contains("timed out waiting for materialized view log purge") {
+                job.state = JobState::Cancelled;
+            }
+            return Err(error);
+        }
+    }
+    let mut updates = Vec::new();
+    let mut old_log = None;
+    let mut new_log = None;
     context.with_transaction(&mut |txn| {
         let meta = TransactionMutator::new(txn);
-        base = meta.get_table(job.schema_id, base_id)?;
-        if let Some(id) = base
-            .as_ref()
-            .and_then(|t| t.MaterializedViewBase.as_ref())
-            .map(|b| b.MLogID)
-            .filter(|id| *id != 0)
-        {
-            log = meta.get_table(job.schema_id, id)?;
+        let schema = job.schema_id;
+        let load = |job: &mut Job, id| {
+            meta.get_table(schema, id)?
+                .ok_or_else(|| invalid(job, &format!("table {id} not found")))
+        };
+        for &id in &base_ids {
+            let mut base = load(job, id)?;
+            rewrite_materialized_view_base(&mut base, old.ID, promoted.ID)
+                .map_err(|e| invalid(job, &e))?;
+            let log_id = base.MaterializedViewBase.as_ref().unwrap().MLogID;
+            updates.push(base);
+            if log_id != 0 {
+                let mut log = load(job, log_id)?;
+                let info = log
+                    .MaterializedViewLog
+                    .as_mut()
+                    .filter(|l| l.BaseTableID == id)
+                    .ok_or_else(|| invalid(job, "materialized view log metadata is invalid"))?;
+                let (ids, replaced) =
+                    replace_materialized_view_id(&info.DependentMViewIDs, old.ID, promoted.ID);
+                if replaced {
+                    info.DependentMViewIDs = ids;
+                    updates.push(log);
+                }
+            }
+        }
+        let output = old.MaterializedViewBase.as_ref();
+        if output.map_or(0, |b| b.MLogID) != args.OldMLogID {
+            return Err(invalid(job, "output log changed; retry refresh"));
+        }
+        if args.OldMLogID != 0 {
+            let log = load(job, args.OldMLogID)?;
+            if args.NewMLogID <= 0 || args.NewMLogID == args.OldMLogID {
+                return Err(invalid(job, "invalid replacement log id"));
+            }
+            let mut replacement = log.clone();
+            replacement.ID = args.NewMLogID;
+            replacement.Revision = 0;
+            replacement
+                .MaterializedViewLog
+                .as_mut()
+                .filter(|l| l.BaseTableID == old.ID)
+                .ok_or_else(|| invalid(job, "materialized view log metadata is invalid"))?
+                .BaseTableID = promoted.ID;
+            if let Some(replica) = &mut replacement.TiFlashReplica {
+                replica.Available = false;
+                replica.AvailablePartitionIDs.clear();
+            }
+            old_log = Some(Box::new(log));
+            new_log = Some(Box::new(replacement));
+        }
+        if let Some(output) = output {
+            for &id in &output.MViewIDs {
+                let mut child = load(job, id)?;
+                let view = child
+                    .MaterializedView
+                    .as_mut()
+                    .ok_or_else(|| invalid(job, "dependent materialized view metadata missing"))?;
+                view.BaseTableIDs =
+                    replace_materialized_view_id(&view.BaseTableIDs, old.ID, promoted.ID).0;
+                updates.push(child);
+            }
         }
         Ok(Vec::new())
     })?;
-    let mut base = base.ok_or_else(|| invalid(job, "base table does not exist"))?;
-    rewrite_materialized_view_base(&mut base, args.OldMViewID, args.ShadowTableID)
-        .map_err(|e| invalid(job, &e))?;
-    let mut keep_log = false;
-    if let Some(log_table) = &mut log {
-        let info = log_table
-            .MaterializedViewLog
-            .as_mut()
-            .ok_or_else(|| invalid(job, "materialized view log metadata is invalid"))?;
-        if info.BaseTableID != base.ID {
-            return Err(invalid(job, "materialized view log metadata is invalid"));
-        }
-        let (ids, replaced) = replace_materialized_view_id(
-            &info.DependentMViewIDs,
-            args.OldMViewID,
-            args.ShadowTableID,
-        );
-        if replaced {
-            info.DependentMViewIDs = ids;
-            keep_log = true;
-        }
-    }
-    if !keep_log {
-        log = None;
-    }
 
     context.mark_must_rollback_transaction_on_error();
     context
@@ -256,6 +285,27 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         job,
         "mockMViewRefreshOutOfPlaceCutoverAfterMigrateRefreshInfoError",
     )?;
+    promoted.MaterializedViewBase = old.MaterializedViewBase.clone();
+    if let Some(log) = &mut new_log {
+        astersql_testkit_testfailpoint::inject_value(
+            "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlaceBeforeRetireMLog",
+            &args.OldMLogID.to_string(),
+        );
+        context.query(
+            &format!(
+                "DELETE FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID={}",
+                args.OldMLogID
+            ),
+            "mlog-purge-info-retire",
+        )?;
+        crate::persistent_create_materialized_view_log::upsert_purge_info(context, job, log)?;
+        context.with_transaction(&mut |txn| {
+            TransactionMutator::new(txn).drop_table_and_auto_ids(job.schema_id, args.OldMLogID)?;
+            Ok(Vec::new())
+        })?;
+        crate::persistent_create_table::create_table(context, job, log, false)?;
+        promoted.MaterializedViewBase.as_mut().unwrap().MLogID = log.ID;
+    }
     promoted.Name = old.Name.clone();
     promoted.Comment = old.Comment.clone();
     promoted.MaterializedView = old.MaterializedView.clone();
@@ -265,11 +315,10 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         let mut meta = TransactionMutator::new(txn);
         meta.drop_table_and_auto_ids(job.schema_id, args.OldMViewID)?;
         meta.update_table(job.schema_id, &mut promoted)?;
-        meta.update_table(job.schema_id, &mut base)?;
-        affected.push(base.ID);
-        if let Some(log) = &mut log {
-            meta.update_table(job.schema_id, log)?;
-            affected.push(log.ID);
+        for table in &mut updates {
+            table.UpdateTS = meta.start_ts();
+            meta.update_table(job.schema_id, table)?;
+            affected.push(table.ID);
         }
         version = meta.gen_schema_version()?;
         meta.set_mview_cutover_schema_diff(
@@ -277,10 +326,12 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
             version,
             args.OldMViewID,
             args.ShadowTableID,
+            (args.OldMLogID, args.NewMLogID),
             &affected,
         )?;
         Ok(Vec::new())
     })?;
+    cutover_fault(job, "mockMViewRefreshOutOfPlaceCutoverAfterMetadataError")?;
     cutover_fault(job, "asyncNotifyEventError")?;
     args.OldMViewHasAffinity = old.Affinity.is_some();
     crate::persistent_actions::async_notify_event(
@@ -290,6 +341,8 @@ pub fn step(context: &mut dyn JobExecutionContext, job: &mut Job) -> Result<i64,
         astersql_ddl_notifier::NewMViewRefreshOutOfPlaceCutoverEvent(
             Some(Box::new(promoted.clone())),
             Some(Box::new(old)),
+            new_log,
+            old_log,
         ),
     )?;
     cutover_fault(job, "mockMViewRefreshOutOfPlaceCutoverBeforeCommitError")?;
@@ -310,6 +363,9 @@ fn cutover_fault(job: &mut Job, point: &str) -> Result<(), String> {
     if let Some(message) = astersql_testkit_testfailpoint::eval_string(&format!(
         "github.com/pingcap/tidb/pkg/ddl/{point}"
     )) {
+        if message == "retry" {
+            return Err(format!("retry materialized view cutover at {point}"));
+        }
         return Err(cancel(job, message));
     }
     Ok(())

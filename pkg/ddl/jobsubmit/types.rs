@@ -182,6 +182,9 @@ pub struct RenameTableInfo {
 /// Job 参数载荷：按 DDL 种类携带不同结构。
 #[derive(Clone, Debug)]
 pub enum JobArgs {
+    MViewCutover(
+        astersql_meta_model::group_2::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
+    ),
     None,
     CreateTable {
         table: TableInfo,
@@ -465,6 +468,7 @@ fn encode_job_args(version: i64, job_type: JobType, args: &JobArgs) -> Vec<u8> {
 
 fn encode_job_args_v2(args: &JobArgs) -> Value {
     match args {
+        JobArgs::MViewCutover(args) => json!(args),
         JobArgs::None | JobArgs::Opaque(_) => Value::Null,
         JobArgs::CreateTable { table } => json!({ "table_info": table_value(table) }),
         JobArgs::BatchCreateTable { tables } => json!({
@@ -501,6 +505,10 @@ fn encode_job_args_v2(args: &JobArgs) -> Value {
 
 fn encode_job_args_v1(job_type: JobType, args: &JobArgs) -> Value {
     match args {
+        JobArgs::MViewCutover(args) => {
+            use astersql_meta_model::group_2::JobArgs as _;
+            Value::Array(args.getArgsV1(&model::Job::default()))
+        }
         JobArgs::None | JobArgs::Opaque(_) => Value::Null,
         JobArgs::CreateTable { table } => match job_type {
             JobType::CreateTable => json!([table_value(table), false]),

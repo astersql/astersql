@@ -563,3 +563,57 @@ fn canonical_submit_preserves_complete_reorg_metadata() {
         expected
     );
 }
+
+#[test]
+fn test_get_requiredgid_count_commit_36b2c7f() {
+    use astersql_meta_model::{
+        group_2::{
+            GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
+            RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
+        },
+        group_3 as model,
+    };
+    for version in [1, 2] {
+        for (old_log, new_log, allocated, ids, expected) in [
+            (0, 0, false, vec![50], "10,20"),
+            (30, 0, false, vec![40, 50], "10,20,30,40"),
+            (30, 40, true, vec![50], "10,20,30,40"),
+        ] {
+            let mut specs = [JobSpec {
+                job: Job {
+                    version,
+                    job_type: JobType::Other(92),
+                    table_id: 10,
+                    involving_schemas: vec![
+                        ("test".into(), "mv".into()),
+                        ("test".into(), "child".into()),
+                    ],
+                    ..Default::default()
+                },
+                args: crate::JobArgs::MViewCutover(
+                    RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                        OldMViewID: 10,
+                        ShadowTableID: 20,
+                        OldMLogID: old_log,
+                        NewMLogID: new_log,
+                        BuildReadTSO: 1,
+                        ..Default::default()
+                    },
+                ),
+                id_allocated: allocated,
+            }];
+            assert_eq!(required_global_id_count(&specs), ids.len());
+            assign_global_ids_for_jobs(&mut specs, &ids).unwrap();
+            let spec = &specs[0];
+            assert_eq!(crate::job_table_ids(spec), expected);
+            let mut job = model::Job::decode(&spec.job.encode(&spec.args)).unwrap();
+            assert_eq!(job.id, 50);
+            assert_eq!(job.involving_schema_info[1].table, "child");
+            let args = GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(&mut job).unwrap();
+            assert_eq!(
+                (args.OldMLogID, args.NewMLogID),
+                (old_log, if old_log == 0 { 0 } else { 40 })
+            );
+        }
+    }
+}

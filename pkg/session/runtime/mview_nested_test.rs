@@ -103,11 +103,6 @@ fn nested_dependency_chain_and_source_lifecycle() {
             "dependent materialized views exist",
         );
     }
-    reject(
-        &s,
-        "refresh materialized view mv_parent complete out of place",
-        "dependent materialized view",
-    );
     assert!(query(&s, "show tables like '__mv_shadow_%'").is_empty());
     query(&s, "drop materialized view mv_leaf");
     query(&s, "drop materialized view log on mv_child");
@@ -636,5 +631,500 @@ fn nested_fast_and_dry_run_reject_wrong_log_owner() {
             query(&s, "select * from mv_child order by a"),
             vec![vec!["1", "1"], vec!["2", "1"]]
         );
+    }
+}
+
+const PARENT_OOP: &str = "refresh materialized view mv_parent complete out of place";
+
+#[test]
+#[allow(non_snake_case)]
+fn TestBuildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo() {
+    use super::super::normal_ddl_submit::cutover_involving_tables;
+    use astersql_meta_model::*;
+    let lookup = |id, tracked| {
+        let mut table = TableInfo {
+            ID: id,
+            Name: astersql_parser_ast::NewCIStr(&format!("t{id}")),
+            ..Default::default()
+        };
+        match id {
+            1 => {
+                table.MaterializedView = Some(MaterializedViewInfo {
+                    BaseTableIDs: vec![2],
+                    ..Default::default()
+                });
+                table.MaterializedViewBase = Some(MaterializedViewBaseInfo {
+                    MLogID: 5,
+                    MViewIDs: vec![6, 7, 6],
+                });
+            }
+            2 => {
+                table.MaterializedViewBase = Some(MaterializedViewBaseInfo {
+                    MLogID: 4,
+                    MViewIDs: vec![1],
+                })
+            }
+            4 => {
+                table.MaterializedViewLog = Some(MaterializedViewLogInfo {
+                    BaseTableID: 2,
+                    DependentMViewIDs: vec![if tracked { 1 } else { 8 }],
+                    ..Default::default()
+                })
+            }
+            _ => {}
+        }
+        Ok(("test".to_owned(), table))
+    };
+    for tracked in [true, false] {
+        let result = cutover_involving_tables(1, 3, |id| lookup(id, tracked)).unwrap();
+        assert!(result.iter().all(|i| i.database == "test"));
+        let names: Vec<_> = result.iter().map(|i| i.table.as_str()).collect();
+        assert_eq!(
+            names,
+            if tracked {
+                vec!["t1", "t2", "t3", "t4", "t5", "t6", "t7"]
+            } else {
+                vec!["t1", "t2", "t3", "t5", "t6", "t7"]
+            }
+        );
+    }
+    assert!(
+        cutover_involving_tables(1, 3, |id| if id == 4 {
+            Err("missing log".into())
+        } else {
+            lookup(id, false)
+        })
+        .is_err()
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshCompleteOutOfPlaceReplacesMLog() {
+    let (f, s) = setup(&[
+        "create table t(a int not null,b int not null)",
+        "insert into t values(1,10),(2,20)",
+        "create materialized view log on t(a,b)",
+        "create materialized view mv_parent(a,s,cnt) refresh fast as select a,sum(b),count(1) from t group by a",
+        "create materialized view log on mv_parent(a,s,cnt) purge next date_add(now(),interval 1 hour)",
+    ]);
+    let table = |name: &str| f.domain.table_by_name("test", name).unwrap();
+    for _ in 0..2 {
+        let old = table("mv_parent");
+        let log = table("$mlog$mv_parent");
+        query(
+            &s,
+            &format!(
+                "update mysql.tidb_mlog_purge_info set LAST_PURGED_TSO=1 where MLOG_ID={}",
+                log.ID
+            ),
+        );
+        query(&s, PARENT_OOP);
+        let new = table("mv_parent");
+        let replacement = table("$mlog$mv_parent");
+        assert_ne!(old.ID, new.ID);
+        assert_ne!(log.ID, replacement.ID);
+        assert_eq!(
+            new.MaterializedViewBase.as_ref().unwrap().MLogID,
+            replacement.ID
+        );
+        let mut expected = log.MaterializedViewLog.clone().unwrap();
+        expected.BaseTableID = new.ID;
+        assert_eq!(
+            serde_json::to_value(expected).unwrap(),
+            serde_json::to_value(&replacement.MaterializedViewLog).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&log.Columns).unwrap(),
+            serde_json::to_value(&replacement.Columns).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&log.Indices).unwrap(),
+            serde_json::to_value(&replacement.Indices).unwrap()
+        );
+        assert!(f.domain.info_schema().TableByID(log.ID).is_none());
+        assert!(query(&s, "select * from `$mlog$mv_parent`").is_empty());
+        assert!(
+            query(
+                &s,
+                &format!(
+                    "select * from mysql.tidb_mlog_purge_info where MLOG_ID={}",
+                    log.ID
+                )
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            query(
+                &s,
+                &format!(
+                    "select NEXT_PURGE_UNIX_SECONDS is not null,LAST_PURGED_TSO is null from mysql.tidb_mlog_purge_info where MLOG_ID={}",
+                    replacement.ID
+                )
+            ),
+            vec![vec!["1", "1"]]
+        );
+    }
+    query(&s, "insert into t values(3,30)");
+    query(&s, "refresh materialized view mv_parent fast");
+    assert!(!query(&s, "select * from `$mlog$mv_parent`").is_empty());
+    assert!(query(&s, "show tables like '__mv_shadow_%'").is_empty());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshCompleteOutOfPlaceRebindsDependentMaterializedViews() {
+    let (f, s) = nested();
+    let table = |name: &str| f.domain.table_by_name("test", name).unwrap();
+    query(
+        &s,
+        "create materialized view sibling(a,cnt) as select a,count(1) from mv_parent group by a",
+    );
+    query(&s, "create materialized view log on mv_child(a,cnt)");
+    query(
+        &s,
+        "create materialized view leaf(a,cnt) as select a,count(1) from mv_child group by a",
+    );
+    let registered = |name: &str| {
+        query(
+            &s,
+            &format!(
+                "select MLOG_ID from mysql.tidb_mview_fast_refresh_source_info where MVIEW_ID={}",
+                table(name).ID
+            ),
+        )
+    };
+    let old = table("$mlog$mv_parent").ID;
+    query(&s, "insert into t values(3,30)");
+    query(&s, PARENT_OOP);
+    let parent = table("mv_parent");
+    for name in ["mv_child", "sibling"] {
+        let child = table(name);
+        assert!(
+            parent
+                .MaterializedViewBase
+                .as_ref()
+                .unwrap()
+                .MViewIDs
+                .contains(&child.ID)
+        );
+        assert_eq!(
+            child.MaterializedView.as_ref().unwrap().BaseTableIDs,
+            [parent.ID]
+        );
+        assert_eq!(registered(name), vec![vec![old.to_string()]]);
+        reject(
+            &s,
+            &format!("refresh materialized view {name} fast"),
+            "run COMPLETE refresh",
+        );
+    }
+    query(
+        &s,
+        "refresh materialized view mv_child complete delta apply",
+    );
+    query(&s, "refresh materialized view leaf fast");
+    query(&s, "refresh materialized view sibling complete in place");
+    for name in ["mv_child", "sibling"] {
+        assert_eq!(
+            registered(name),
+            vec![vec![table("$mlog$mv_parent").ID.to_string()]]
+        );
+    }
+    query(
+        &s,
+        "refresh materialized view mv_child complete out of place",
+    );
+    reject(
+        &s,
+        "refresh materialized view leaf fast",
+        "run COMPLETE refresh",
+    );
+    query(&s, "refresh materialized view leaf complete delta apply");
+    query(&s, "insert into t values(4,40)");
+    for name in ["mv_parent", "mv_child", "sibling", "leaf"] {
+        query(&s, &format!("refresh materialized view {name} fast"));
+    }
+    assert_eq!(
+        query(&s, "select * from leaf order by a"),
+        vec![
+            vec!["1", "1"],
+            vec!["2", "1"],
+            vec!["3", "1"],
+            vec!["4", "1"]
+        ]
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestNestedMViewRefreshSourceInfoRejectsMissingRecords() {
+    let (f, s) = nested();
+    let id = f.domain.table_by_name("test", "mv_child").unwrap().ID;
+    query(
+        &s,
+        &format!("delete from mysql.tidb_mview_fast_refresh_source_info where MVIEW_ID={id}"),
+    );
+    let state = || {
+        (
+            query(
+                &s,
+                "select * from mysql.tidb_mview_refresh_info order by MVIEW_ID",
+            ),
+            query(&s, "select * from mv_child order by a"),
+        )
+    };
+    let before = state();
+    for mode in [
+        "fast",
+        "complete in place",
+        "complete delta apply",
+        "complete out of place",
+    ] {
+        reject(
+            &s,
+            &format!("refresh materialized view mv_child {mode}"),
+            "input log records are missing",
+        );
+        assert_eq!(state(), before);
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshCompleteOutOfPlaceOutputMLogRollbackAndRetry() {
+    use astersql_testkit_testfailpoint::{enable, enable_value_call};
+    use std::sync::{Arc, Mutex};
+    for point in [
+        "mockMViewRefreshOutOfPlaceCutoverAfterMigrateRefreshInfoError",
+        "mockMViewRefreshOutOfPlaceCutoverAfterMetadataError",
+    ] {
+        let (f, s) = nested();
+        let state = || {
+            (
+                query(
+                    &s,
+                    "select * from mysql.tidb_mview_refresh_info order by MVIEW_ID",
+                ),
+                query(
+                    &s,
+                    "select * from mysql.tidb_mview_fast_refresh_source_info order by MVIEW_ID,MLOG_ID",
+                ),
+                query(
+                    &s,
+                    "select * from mysql.tidb_mlog_purge_info order by MLOG_ID",
+                ),
+                query(
+                    &s,
+                    "select TABLE_NAME,TIDB_TABLE_ID from information_schema.tables where TABLE_SCHEMA='test' order by TABLE_NAME",
+                ),
+                query(&s, "select * from mv_parent order by a"),
+            )
+        };
+        let before = state();
+        query(&s, "insert into t values(3,30)");
+        let path = format!("github.com/pingcap/tidb/pkg/ddl/{point}");
+        let fault = enable(&path, "return(rollback)");
+        reject(&s, PARENT_OOP, "rollback");
+        drop(fault);
+        assert_eq!(state(), before);
+        query(&s, "refresh materialized view mv_child fast");
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let observed = ids.clone();
+        let _capture = enable_value_call(
+            "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlaceAllocatedMLog",
+            move |id| observed.lock().unwrap().push(id.parse::<i64>().unwrap()),
+        );
+        let _fault = enable(&path, "1*return(retry)");
+        query(&s, PARENT_OOP);
+        let ids = ids.lock().unwrap();
+        assert!(ids.len() >= 2);
+        let log = f.domain.table_by_name("test", "$mlog$mv_parent").unwrap();
+        assert!(ids.iter().all(|&id| id > 0 && id == log.ID));
+    }
+}
+
+// Resume paused workers even when a test assertion unwinds.
+struct ScopedPause(astersql_testkit_testfailpoint::PauseGuard);
+impl Drop for ScopedPause {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+impl std::ops::Deref for ScopedPause {
+    type Target = astersql_testkit_testfailpoint::PauseGuard;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+fn enable_pause(name: &str) -> ScopedPause {
+    ScopedPause(astersql_testkit_testfailpoint::enable_pause(name))
+}
+
+fn run_concurrently(
+    f: &Fixture,
+    statement: &'static str,
+) -> std::thread::JoinHandle<Result<(), String>> {
+    let domain = f.domain.clone();
+    std::thread::spawn(move || {
+        let session = ConcreteSession::new(domain);
+        query(&session, "use test");
+        query(&session, "set tidb_mview_enable=on");
+        session
+            .execute(statement)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshCompleteOutOfPlaceConcurrentChildFast() {
+    use std::time::Duration;
+    let (f, s) = nested();
+    let child = f.domain.table_by_name("test", "mv_child").unwrap().ID;
+    let registered = || {
+        query(
+            &s,
+            &format!(
+                "select MLOG_ID from mysql.tidb_mview_fast_refresh_source_info where MVIEW_ID={child}"
+            ),
+        )
+    };
+    let before = registered();
+    let rows = query(&s, "select * from mv_child order by a");
+    query(&s, "insert into t values(3,30)");
+    let pause = enable_pause(
+        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning",
+    );
+    let worker = run_concurrently(&f, "refresh materialized view mv_child fast");
+    assert!(pause.wait_until_reached_timeout(Duration::from_secs(30)));
+    let old = f.domain.table_by_name("test", "mv_parent").unwrap().ID;
+    let parent = run_concurrently(&f, PARENT_OOP);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while f.domain.table_by_name("test", "mv_parent").unwrap().ID == old
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    pause.resume();
+    assert!(worker.join().unwrap().is_err());
+    parent.join().unwrap().unwrap();
+    assert_ne!(f.domain.table_by_name("test", "mv_parent").unwrap().ID, old);
+    assert_eq!(registered(), before);
+    assert_eq!(query(&s, "select * from mv_child order by a"), rows);
+    query(
+        &s,
+        "refresh materialized view mv_child complete delta apply",
+    );
+    query(&s, "refresh materialized view mv_child fast");
+    assert_eq!(
+        query(&s, "select * from mv_child order by a"),
+        vec![vec!["1", "1"], vec!["2", "1"], vec!["3", "1"]]
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMaterializedViewRefreshCompleteOutOfPlacePurgeConcurrency() {
+    use astersql_testkit_testfailpoint::enable;
+    use std::time::{Duration, Instant};
+    const PURGE: &str = "purge materialized view log on mv_parent";
+    for (timeout, before_history) in [(true, false), (false, false), (false, true)] {
+        let (f, s) = nested();
+        let log = || {
+            f.domain
+                .table_by_name("test", "$mlog$mv_parent")
+                .unwrap()
+                .ID
+        };
+        let old = log();
+        query(&s, "insert into t values(3,30)");
+        query(&s, "refresh materialized view mv_parent fast");
+        let before = query(
+            &s,
+            "select * from mysql.tidb_mlog_purge_info order by MLOG_ID",
+        );
+        let early = if before_history {
+            Some(enable_pause(
+                "github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnPurgeSession",
+            ))
+        } else {
+            None
+        };
+        let pause = enable_pause(
+            "github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnPurgeDeleteSession",
+        );
+        let purge = run_concurrently(&f, PURGE);
+        let first = early.as_ref().unwrap_or(&pause);
+        assert!(first.wait_until_reached_timeout(Duration::from_secs(30)));
+        reject(&s, PURGE, "mlog purge lock conflict");
+        let budget = timeout.then(|| {
+            enable(
+                "github.com/pingcap/tidb/pkg/ddl/mockMViewOutOfPlacePurgeAdvisoryLockTimeout",
+                "return(1000)",
+            )
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _retry = astersql_testkit_testfailpoint::enable_value_call(
+            "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlacePurgeAdvisoryLockRetry",
+            move |id| {
+                let _ = tx.send(id.to_owned());
+            },
+        );
+        let cutover = run_concurrently(&f, PARENT_OOP);
+        if let Some(early) = early {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+                old.to_string()
+            );
+            early.resume();
+            assert!(pause.wait_until_reached_timeout(Duration::from_secs(30)));
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let rows = query(
+                &s,
+                &format!(
+                    "select CANCEL_REQUESTED_BY from mysql.tidb_mlog_purge_hist where MLOG_ID={old} and CANCEL_REQUEST_TIME is not null"
+                ),
+            );
+            if !rows.is_empty() {
+                assert_eq!(rows, vec![vec!["materialized view cutover"]]);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "purge cancellation was not published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if timeout {
+            assert!(
+                cutover
+                    .join()
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("timed out waiting for materialized view log purge")
+            );
+            assert_eq!(log(), old);
+            assert_eq!(
+                query(
+                    &s,
+                    "select * from mysql.tidb_mlog_purge_info order by MLOG_ID"
+                ),
+                before
+            );
+            drop(budget);
+            pause.resume();
+            assert!(purge.join().unwrap().unwrap_err().contains("canceled"));
+            query(&s, PARENT_OOP);
+        } else {
+            pause.resume();
+            assert!(purge.join().unwrap().unwrap_err().contains("canceled"));
+            cutover.join().unwrap().unwrap();
+        }
+        assert_ne!(log(), old);
+        query(&s, PURGE);
     }
 }

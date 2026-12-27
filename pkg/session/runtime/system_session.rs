@@ -744,11 +744,22 @@ impl RefreshLock {
     }
 
     pub(super) fn acquire(domain: &Arc<Domain>, owner: u64, schema: i64, id: i64) -> Option<Self> {
-        let key = (
-            super::runtime_domain_id(domain),
+        Self::acquire_named(
+            domain,
+            owner,
             astersql_util_mviewutil::refresh_advisory_lock_name(schema, id),
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            std::time::Duration::from_secs(1),
+        )
+    }
+
+    pub(super) fn acquire_named(
+        domain: &Arc<Domain>,
+        owner: u64,
+        name: String,
+        wait: std::time::Duration,
+    ) -> Option<Self> {
+        let key = (super::runtime_domain_id(domain), name);
+        let deadline = std::time::Instant::now() + wait;
         loop {
             {
                 let mut locks = super::system_query::RUNTIME_USER_LOCKS
@@ -1633,6 +1644,61 @@ impl astersql_ddl::job_worker::JobExecutionContext for ConcreteJobExecutionConte
         Ok(())
     }
 
+    fn lock_mlog_for_cutover(&mut self, id: i64) -> Result<(), String> {
+        use std::time::{Duration, Instant};
+        let name = astersql_util_mviewutil::purge_advisory_lock_name(id);
+        let mut guard = self.5.lock().unwrap();
+        if let Some(held) = guard.as_ref() {
+            return if held.key.1 == name {
+                Ok(())
+            } else {
+                Err("worker already holds a different advisory lock".into())
+            };
+        }
+        let budget = astersql_testkit_testfailpoint::eval_string(
+            "github.com/pingcap/tidb/pkg/ddl/mockMViewOutOfPlacePurgeAdvisoryLockTimeout",
+        )
+        .and_then(|s| s.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(60));
+        let deadline = Instant::now() + budget;
+        let timeout = "refresh materialized view complete OUT OF PLACE cutover: timed out waiting for materialized view log purge; retry refresh";
+        // Publish cancellation on a separate autocommit session while DDL waits.
+        let request = SystemSessionLease {
+            refresh_lock: Default::default(),
+            metadata_error: None,
+            pool: self.1.clone(),
+            context: self.1.get().map_err(|e| e.to_string())?,
+        };
+        loop {
+            if Instant::now() >= deadline {
+                return Err(timeout.into());
+            }
+            let result = request.query(format!("UPDATE mysql.tidb_mlog_purge_hist SET CANCEL_REQUEST_TIME='{}', CANCEL_REQUESTED_BY='materialized view cutover' WHERE MLOG_ID={id} AND PURGE_STATUS='running' AND CANCEL_REQUEST_TIME IS NULL", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.6f")));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout.into());
+            }
+            result?;
+            *guard = RefreshLock::acquire_named(
+                &self.0.domain,
+                self.0.connection_id(),
+                name.clone(),
+                remaining.min(Duration::from_secs(5)),
+            );
+            if Instant::now() >= deadline {
+                return Err(timeout.into());
+            }
+            if guard.is_some() {
+                return Ok(());
+            }
+            astersql_testkit_testfailpoint::inject_value(
+                "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlacePurgeAdvisoryLockRetry",
+                &id.to_string(),
+            );
+        }
+    }
+
     fn lock_mview_refresh(&mut self, schema: i64, id: i64) -> Result<bool, String> {
         let mut guard = self.5.lock().unwrap();
         if guard.is_some() {
@@ -2091,6 +2157,23 @@ impl astersql_ddl::delete_range::DeleteRangeExecutor for SystemSessionLease {
     }
 }
 impl astersql_ddl::job_worker::DurableJobSession for SystemSessionLease {
+    fn cleanup_cutover_progress(&mut self, view: i64, log: i64) {
+        if astersql_domain_infosync::getGlobalInfoSyncer().is_ok() {
+            for id in [view, log].into_iter().filter(|id| *id != 0) {
+                if let Err(err) = astersql_domain_infosync::DeleteTiFlashTableSyncProgress(
+                    &astersql_meta_model::TableInfo {
+                        ID: id,
+                        ..Default::default()
+                    },
+                ) {
+                    eprintln!("failed to delete retired table {id} TiFlash progress: {err}");
+                }
+            }
+        }
+    }
+    fn holds_cutover_lock(&self) -> bool {
+        self.refresh_lock.lock().unwrap().is_some()
+    }
     fn release_refresh_lock(&mut self) {
         self.refresh_lock.lock().unwrap().take();
     }
