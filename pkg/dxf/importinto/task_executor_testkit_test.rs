@@ -144,6 +144,21 @@ fn TestImportStepExecutorCleanupAllLocalEnginesOnRetry() {
         astersql_session::runtime::CreateAnalyzeSession().expect("concrete import session");
     let backend = astersql_session::runtime::NewImportLocalBackend(domain, 4102)
         .expect("concrete local import backend");
+    let mut classic = Plan::default();
+    classic.DataSourceType = astersql_executor_importer::DataSourceType::Query;
+    classic.CloudStorageURI = "s3://bucket/inherited".into();
+    let config = astersql_executor_importer::ImportRuntimeConfig {
+        TempDir: csv_dir.path().into(),
+        Port: 4000,
+        ..Default::default()
+    };
+    let sort =
+        astersql_executor_importer::ImportSortResources::new(&classic, "classic", &config, |_| {
+            Ok(backend.clone())
+        })
+        .unwrap();
+    assert!(sort.Backend().is_some());
+    assert!(std::ptr::eq(sort.Ingestor(), backend.Ingestor()));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let host = Host {
         manager: MakeEngineManager(backend.clone()),
@@ -331,4 +346,38 @@ fn post_process_checksum_wire_values_round_trip() {
     assert_eq!(kv.Sum(), checksum.Sum);
     assert_eq!(kv.SumKVS(), checksum.KVs);
     assert_eq!(kv.SumSize(), checksum.Size);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestImportQueryStep() {
+    use astersql_executor_importer as importer;
+    let temp = TestTempDir::new("query-global-sort");
+    let config = importer::ImportRuntimeConfig {
+        TempDir: temp.path().into(),
+        Port: 4000,
+        ..Default::default()
+    };
+    let root = importer::GetImportRootDir(&config);
+    std::fs::write(&root, b"preserve").unwrap();
+    let mut plan = importer::Plan::default();
+    plan.DataSourceType = importer::DataSourceType::Query;
+    plan.CloudStorageURI = "s3://bucket/query".into();
+    plan.QuerySource = Some(std::sync::Arc::new(importer::QuerySource {
+        ReadTS: 42,
+        SchemaVersion: 9,
+        EncodeTimestamp: 123,
+        Tables: Vec::new(),
+        SessionStates: Default::default(),
+        InMViewMaintenance: false,
+    }));
+    for id in ["1-0-parent", "1-1-worker"] {
+        let resources = importer::ImportSortResources::new(&plan, id, &config, |_| {
+            panic!("query worker opened a local backend")
+        })
+        .unwrap();
+        assert!(resources.Backend().is_none());
+        resources.Close();
+    }
+    assert_eq!(std::fs::read(root).unwrap(), b"preserve");
 }

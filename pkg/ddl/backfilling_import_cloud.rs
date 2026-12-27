@@ -18,7 +18,7 @@
 // 背景：在分布式执行框架下添加索引时，回填分为多个阶段——先由"读取索引"子任务
 // 扫描表数据并把生成的索引键值对（KV）排序后写入云存储（如 S3），再由本模块的
 // `CloudImportExecutor` 把这些已排序的 KV 文件作为"外部引擎"（external engine）
-// 直接传给本地导入后端（lightning local backend），最终批量摄取（ingest）到存储层
+// 直接传给独立的导入控制器，最终批量摄取（ingest）到存储层
 // 各个 Region（TiKV 中的数据分片单元）。这种"先排序后导入"的方式绕过常规事务
 // 写入路径，大幅提升建索引速度。
 //
@@ -47,8 +47,7 @@ pub struct IndexInfo {
 pub enum ImportError {
     /// 执行器尚未调用 `init` 初始化。
     NotInitialized,
-    /// 找不到本地导入后端（local backend）。
-    LocalBackendNotFound,
+
     /// 按引擎 ID 找不到对应的外部引擎。
     ExternalEngineNotFound(String),
     /// 子任务元信息中的元素 ID 列表不符合预期（多于一个）。
@@ -63,9 +62,10 @@ pub enum ImportError {
     Backend(String),
 }
 
-/// 云端导入后端抽象：封装 lightning 本地后端在导入阶段用到的能力，
-/// 便于在测试中用桩实现替换真实后端。
-pub trait CloudImportBackend {
+pub use astersql_ddl_ingest::backend_mgr::create_ingestor;
+
+/// 云端导入仅依赖外部引擎和导入控制。
+pub trait CloudIngestor {
     /// Open the subtask's object-storage handle; ownership stays with the caller.
     fn external_storage(&self) -> std::sync::Arc<dyn astersql_ingestor_globalsort::Storage>;
     /// Allocate a fresh timestamp for metadata written by older TiDB versions.
@@ -123,7 +123,7 @@ pub struct ExternalEngineConfig {
 }
 
 /// 云端导入执行器：负责把云存储上已排序的索引 KV 数据导入存储层。
-/// 泛型参数 `B` 为导入后端实现，生产环境为 lightning 本地后端。
+/// 泛型参数 `B` 提供外部引擎导入能力。
 pub struct CloudImportExecutor<B> {
     /// 所属 DDL 作业 ID。
     pub job_id: i64,
@@ -134,7 +134,7 @@ pub struct CloudImportExecutor<B> {
     /// 云存储 URI（如 s3://...），数据文件的存放位置。
     pub cloud_storage_uri: String,
     /// 导入后端实例。
-    pub backend: B,
+    pub ingestor: B,
     /// 子任务执行统计（读写字节数等汇总信息）。
     pub summary: SubtaskSummary,
     /// 当前写入限速（字节/秒），0 表示不限速。
@@ -145,21 +145,21 @@ pub struct CloudImportExecutor<B> {
     initialized: bool,
 }
 
-impl<B: CloudImportBackend> CloudImportExecutor<B> {
+impl<B: CloudIngestor> CloudImportExecutor<B> {
     /// 创建执行器实例，此时尚未初始化，需再调用 `init`。
     pub fn new(
         job_id: i64,
         table_name: String,
         indexes: Vec<IndexInfo>,
         cloud_storage_uri: String,
-        backend: B,
+        ingestor: B,
     ) -> Self {
         Self {
             job_id,
             table_name,
             indexes,
             cloud_storage_uri,
-            backend,
+            ingestor,
             summary: SubtaskSummary::default(),
             max_write_speed: 0,
             engine_running: false,
@@ -169,7 +169,7 @@ impl<B: CloudImportBackend> CloudImportExecutor<B> {
 
     /// 初始化执行器：按框架资源值设置后端并发度并标记就绪。
     pub fn init(&mut self, concurrency: usize) {
-        self.backend.set_worker_concurrency(concurrency);
+        self.ingestor.set_worker_concurrency(concurrency);
         self.initialized = true;
     }
 
@@ -207,7 +207,7 @@ impl<B: CloudImportBackend> CloudImportExecutor<B> {
             split_keys: meta.range_split_keys.clone(),
             total_file_size: all.total_kv_size,
             timestamp: if meta.ts == 0 {
-                self.backend.alloc_new_ts().map_err(ImportError::Backend)?
+                self.ingestor.alloc_new_ts().map_err(ImportError::Backend)?
             } else {
                 meta.ts
             },
@@ -218,7 +218,7 @@ impl<B: CloudImportBackend> CloudImportExecutor<B> {
         use astersql_ingestor_globalsort::{OnDuplicateKey, engine};
         let engine = engine::NewExternalEngine(
             engine::EngineConfig {
-                ExtStore: self.backend.external_storage(),
+                ExtStore: self.ingestor.external_storage(),
                 DataFiles: config.data_files,
                 StatFiles: config.stat_files,
                 StartKey: config.start_key,
@@ -232,7 +232,7 @@ impl<B: CloudImportBackend> CloudImportExecutor<B> {
                 OnDup: OnDuplicateKey::Error,
                 FilePrefix: String::new(),
             },
-            self.backend.worker_concurrency() as i32,
+            self.ingestor.worker_concurrency() as i32,
             config.timestamp,
         )
         .map_err(|error| ImportError::Backend(error.to_string()))?;
@@ -241,7 +241,7 @@ impl<B: CloudImportBackend> CloudImportExecutor<B> {
         ));
         // 导入期间置位 engine_running，允许期间的资源动态调整。
         self.engine_running = true;
-        let result = self.backend.ingest_external_engine(engine.0.clone());
+        let result = self.ingestor.ingest_external_engine(engine.0.clone());
         self.engine_running = false;
         drop(engine);
         match result {
@@ -257,7 +257,7 @@ impl<B: CloudImportBackend> CloudImportExecutor<B> {
     /// 清理执行器：关闭后端并回到未初始化状态。
     pub fn cleanup(&mut self) {
         self.engine_running = false;
-        self.backend.close();
+        self.ingestor.close();
         self.initialized = false;
     }
     /// 重置子任务统计信息。
@@ -269,7 +269,7 @@ impl<B: CloudImportBackend> CloudImportExecutor<B> {
     pub fn task_meta_modified(&mut self, new_max_write_speed: usize) {
         if self.max_write_speed != new_max_write_speed {
             self.max_write_speed = new_max_write_speed;
-            self.backend.update_write_speed_limit(new_max_write_speed);
+            self.ingestor.update_write_speed_limit(new_max_write_speed);
         }
     }
 
@@ -280,16 +280,16 @@ impl<B: CloudImportBackend> CloudImportExecutor<B> {
         concurrency: usize,
         memory: u64,
     ) -> Result<(), ImportError> {
-        if concurrency == self.backend.worker_concurrency() {
+        if concurrency == self.ingestor.worker_concurrency() {
             return Ok(());
         }
         if !self.engine_running {
             return Err(ImportError::EngineNotStarted);
         }
-        self.backend
+        self.ingestor
             .update_engine_resource(concurrency, memory)
             .map_err(ImportError::Backend)?;
-        self.backend.set_worker_concurrency(concurrency);
+        self.ingestor.set_worker_concurrency(concurrency);
         Ok(())
     }
 }

@@ -102,3 +102,39 @@ fn invalid_directory_names_are_neither_active_nor_removal_candidates() {
     assert!(processing_job_ids(names.clone(), &active).is_empty());
     assert!(stale_temp_directories(Path::new("/tmp"), names, &active).is_empty());
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCreateIngestorTLSFailureDoesNotCreateSortDirectory() {
+    let root = std::env::temp_dir().join(format!(
+        "ddl-tls-{}",
+        astersql_ingestor_ingestctrl::EngineId::new()
+    ));
+    let missing = root.join("missing-ca.pem");
+    let mut security = astersql_config::get_global_config().security.clone();
+    security.cluster_ssl_ca = missing.to_string_lossy().into_owned();
+    let mut config = astersql_ingestor_ingestctrl::local::BackendConfig::default();
+    config.local_store_dir = root.join("sorted-kv").to_string_lossy().into_owned();
+    config.worker_concurrency = 4;
+    let err = crate::backend_mgr::create_ingestor(&security, config, 2, None, None)
+        .err()
+        .unwrap();
+    assert!(err.contains(&security.cluster_ssl_ca));
+    assert!(!root.exists());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestMockBackendLocalStoreDir() {
+    let context = crate::backend::BackendContext::new(
+        123,
+        std::sync::Arc::new(crate::mem_root::MemRootImpl::new(1 << 30)),
+        crate::disk_root::DiskRoot::new("", 1 << 30, 1 << 30),
+        None,
+    );
+    let backend = crate::mock::MockBackendContext::new(context).get_local_backend();
+    assert_eq!(
+        Path::new(backend.ingestor.LocalStoreDir()),
+        std::env::temp_dir().join("mock_backend/123")
+    );
+}

@@ -34,7 +34,7 @@ enum Active {
 pub(super) struct CloudStep {
     base: ReadIndex,
     step: i64,
-    backend: Mutex<Option<Arc<super::super::import_sst::Backend>>>,
+    ingestor: Mutex<Option<Arc<super::super::import_sst::CloudIngestor>>>,
     active: Mutex<Option<Active>>,
     rows: AtomicU64,
 }
@@ -46,17 +46,17 @@ impl CloudStep {
         Ok(Self {
             base,
             step,
-            backend: Mutex::new(None),
+            ingestor: Mutex::new(None),
             active: Mutex::new(None),
             rows: AtomicU64::new(0),
         })
     }
-    fn backend(&self) -> executor::Result<Arc<super::super::import_sst::Backend>> {
-        self.backend
+    fn ingestor(&self) -> executor::Result<Arc<super::super::import_sst::CloudIngestor>> {
+        self.ingestor
             .lock()
             .map_err(error)?
             .clone()
-            .ok_or_else(|| error("local backend not found"))
+            .ok_or_else(|| error("cloud ingestor not found"))
     }
     fn run_merge(
         &self,
@@ -212,15 +212,18 @@ impl CloudStep {
             ts,
         )
         .map_err(error)?;
-        let backend = self.backend()?;
-        backend
-            .set_import_options(control.options.clone())
-            .map_err(error)?;
+        let ingestor = self.ingestor()?;
+        let mut options = control.options.clone();
+        options.write_limiter = Some(Arc::new(NativeWriteLimiter {
+            inner: ingestor.local.WriteLimiter(),
+            local: control.local.clone(),
+        }));
+        ingestor.set_import_options(options).map_err(error)?;
         let source = sort::engine::ExternalEngineGuard(Arc::new(
             sort::engine::ExternalEngineAdapter::new(engine, token.clone()),
         ));
         *self.active.lock().map_err(error)? = Some(Active::Import(source.0.clone(), token));
-        let result = backend
+        let result = ingestor
             .import_external_native(&control.local, source.0.clone())
             .map_err(executor::ExecutorError::with_source);
         self.rows
@@ -256,15 +259,19 @@ impl executor::StepExecutor for CloudStep {
                 astersql_store_copr::network_backend::KeyCodec::v2(String::new(), keyspace)
                     .map_err(error)?
             };
-            *self.backend.lock().map_err(error)? = Some(
-                super::super::import_sst::Backend::new_with_transport(
+            *self.ingestor.lock().map_err(error)? = Some(
+                super::super::import_sst::CloudIngestor::new(
                     self.base.domain.clone(),
-                    self.base.job.id,
                     Default::default(),
                     codec.encode_key(&[]),
                     resource.CPU.max(1) as usize,
                     astersql_config_kerneltype::IsNextGen()
                         && self.base.job.tp == astersql_meta_model::group_3::ACTION_ADD_INDEX,
+                    self.base
+                        .job
+                        .reorg_meta
+                        .as_ref()
+                        .map_or(0, |meta| meta.GetMaxWriteSpeed() as isize),
                 )
                 .map_err(error)?,
             );
@@ -296,7 +303,7 @@ impl executor::StepExecutor for CloudStep {
         }
     }
     fn Cleanup(&self, _: &executor::Context) -> executor::Result<()> {
-        self.backend.lock().map_err(error)?.take();
+        self.ingestor.lock().map_err(error)?.take();
         Ok(())
     }
     fn RealtimeSummary(&self) -> Option<executor::SubtaskSummary> {
@@ -331,7 +338,9 @@ impl executor::StepExecutor for CloudStep {
             .as_ref()
             .ok_or_else(|| error("DXF reorg metadata missing"))?
             .SetMaxWriteSpeed(speed);
-        self.base.write_limiter.UpdateLimit(speed as isize);
+        if let Some(ingestor) = self.ingestor.lock().map_err(error)?.as_ref() {
+            ingestor.local.UpdateWriteSpeedLimit(speed as isize);
+        }
         Ok(())
     }
     fn ResourceModified(
@@ -340,18 +349,21 @@ impl executor::StepExecutor for CloudStep {
         resource: &executor::StepResource,
     ) -> executor::Result<()> {
         // Import's memory-only update is intentionally ignored by Go when the
-        // actual backend concurrency already matches, including idle subtasks.
+        // actual ingestor concurrency already matches, including idle subtasks.
         if self.step == astersql_dxf_framework_proto::BackfillStepWriteAndIngest
-            && self.base.resource.lock().map_err(error)?.CPU == resource.CPU
+            && self.ingestor()?.local.GetWorkerConcurrency() == resource.CPU.max(1) as usize
         {
             return Ok(());
         }
-        let active = self
-            .active
-            .lock()
-            .map_err(error)?
-            .clone()
-            .ok_or_else(|| error("no subtask running"))?;
+        let active = self.active.lock().map_err(error)?.clone().ok_or_else(|| {
+            error(
+                if self.step == astersql_dxf_framework_proto::BackfillStepWriteAndIngest {
+                    "engine not started"
+                } else {
+                    "no subtask running"
+                },
+            )
+        })?;
         match active {
             Active::Merge(op) => op.Tune(resource.CPU.max(1) as usize).map_err(error)?,
             Active::Import(engine, token) => {
@@ -359,7 +371,7 @@ impl executor::StepExecutor for CloudStep {
                     .ResourceHandle()
                     .UpdateResourceWith(&token, resource.CPU, resource.Memory)
                     .map_err(error)?;
-                self.backend()?
+                self.ingestor()?
                     .set_worker_concurrency(resource.CPU.max(1) as usize);
             }
         }

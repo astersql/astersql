@@ -148,3 +148,31 @@ pub fn decode_backend_tag(name: &str) -> Result<i64, String> {
     name.parse()
         .map_err(|_| format!("invalid backend tag {name}"))
 }
+
+/// Cloud backfill uses the caller's store and transport, without registering a local backend.
+pub fn create_ingestor(
+    security: &astersql_config::Security,
+    mut config: astersql_ingestor_ingestctrl::local::BackendConfig,
+    adjusted_concurrency: usize,
+    store: Option<std::sync::Arc<dyn astersql_ingestor_ingestctrl::engine_mgr::StoreHelper>>,
+    factory: Option<std::sync::Arc<dyn astersql_ingestor_ingestctrl::local::ImportClientFactory>>,
+) -> Result<astersql_ingestor_ingestctrl::local::Ingestor, String> {
+    config.local_store_dir.clear();
+    if adjusted_concurrency > 0 {
+        config.SetWorkerConcurrency(adjusted_concurrency);
+    }
+    // The storage transport owns its connections. Validate DDL TLS before starting workers.
+    astersql_lightning_common::NewTLS(
+        security.cluster_ssl_ca.clone(),
+        security.cluster_ssl_cert.clone(),
+        security.cluster_ssl_key.clone(),
+        String::new(),
+        vec![],
+        vec![],
+        vec![],
+    )
+    .map_err(|error| format!("DDL TLS (CA {}): {error}", security.cluster_ssl_ca))?;
+    Ok(astersql_ingestor_ingestctrl::local::NewIngestor(
+        config, store, factory, None,
+    ))
+}

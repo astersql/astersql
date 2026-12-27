@@ -116,7 +116,7 @@ pub struct GlobalSortWriteIngestBackend {
     version_store: Option<Arc<dyn astersql_kv::Storage + Send + Sync>>,
     collector: Mutex<Option<Arc<dyn execute::Collector + Send + Sync>>>,
     token: local::CancellationToken,
-    concurrency: usize,
+    ingestor: local::local::Ingestor,
     import_options: local::import_pipeline::ImportOptions,
 }
 impl GlobalSortWriteIngestBackend {
@@ -131,7 +131,16 @@ impl GlobalSortWriteIngestBackend {
             version_store: None,
             collector: Default::default(),
             token: Default::default(),
-            concurrency: concurrency.max(1),
+            ingestor: local::local::NewIngestor(
+                local::local::BackendConfig {
+                    local_store_dir: String::new(),
+                    worker_concurrency: concurrency,
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            ),
             import_options: Default::default(),
         }
     }
@@ -184,6 +193,7 @@ impl WriteIngestBackend for GlobalSortWriteIngestBackend {
         request: &WriteIngestRequest,
         concurrency: usize,
     ) -> anyhow::Result<Box<dyn WriteIngestEngine>> {
+        self.ingestor.SetWorkerConcurrency(concurrency);
         let on_dup = match request.OnDup {
             api::OnDuplicateKeyIgnore => global::OnDuplicateKey::Ignore,
             api::OnDuplicateKeyRecord => global::OnDuplicateKey::Record,
@@ -207,7 +217,7 @@ impl WriteIngestBackend for GlobalSortWriteIngestBackend {
                 OnDup: on_dup,
                 FilePrefix: request.FilePrefix.clone(),
             },
-            concurrency as i32,
+            self.ingestor.GetWorkerConcurrency() as i32,
             request.TS,
         )?;
         Ok(Box::new(NativeWriteIngestEngine(Arc::new(
@@ -309,6 +319,7 @@ impl WriteIngestBackend for GlobalSortWriteIngestBackend {
     fn Close(&self) {
         self.token.cancel();
         self.transport.Close();
+        self.ingestor.Close();
     }
 }
 

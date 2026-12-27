@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::job_worker::{RegionInfo, RegionJob, RegionJobStage};
-use crate::localhelper::{StoreWriteLimiter, newStoreWriteLimiter};
+use crate::local::NewIngestor;
 use crate::region_job::{
     LocatedRegion, getNextStageOnIngestError, newRegionJobs, newWriteRequest, regionJobRetryer,
     storeBalancer,
@@ -536,20 +536,22 @@ pub fn TestStoreBalancerNoRace() {
 /// 并发更新与读取写速限后，最终 Limit 仍落在合法区间。
 #[test]
 pub fn TestUpdateAndGetLimiterConcurrencySafety() {
-    let limiter = Arc::new(newStoreWriteLimiter(0));
+    let limiter = Arc::new(NewIngestor(Default::default(), None, None, None));
     let mut workers = Vec::new();
     for limit in 0..100 {
         let updater = Arc::clone(&limiter);
-        workers.push(std::thread::spawn(move || updater.UpdateLimit(limit)));
+        workers.push(std::thread::spawn(move || {
+            updater.UpdateWriteSpeedLimit(limit)
+        }));
         let reader = Arc::clone(&limiter);
         workers.push(std::thread::spawn(move || {
-            let _ = reader.Limit();
+            let _ = reader.GetWriteSpeedLimit();
         }));
     }
     for worker in workers {
         worker.join().unwrap();
     }
-    assert!((0..100).contains(&limiter.Limit()));
+    assert!((0..100).contains(&limiter.GetWriteSpeedLimit()));
 }
 
 // TestWorkerPoolWithErrors 对应 Go 同名测试，保留 generator/drainer/failpoint 三类错误传播路径。

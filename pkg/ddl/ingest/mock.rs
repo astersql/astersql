@@ -29,7 +29,29 @@ pub struct MockBackendContext {
     /// 每次 `update_chunk` 记录的 `(chunk_id, count)` 历史。
     pub written_chunks: Vec<(usize, usize)>,
 }
+pub struct MockLocalBackend {
+    pub ingestor: astersql_ingestor_ingestctrl::local::Ingestor,
+}
+
 impl MockBackendContext {
+    pub fn get_local_backend(&self) -> MockLocalBackend {
+        use astersql_ingestor_ingestctrl::local::{BackendConfig, NewIngestor};
+        let path = std::env::temp_dir()
+            .join("mock_backend")
+            .join(self.backend.job_id.to_string());
+        MockLocalBackend {
+            ingestor: NewIngestor(
+                BackendConfig {
+                    local_store_dir: path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            ),
+        }
+    }
+
     /// 用给定后端上下文创建 mock 包装。
     pub fn new(backend: BackendContext) -> Self {
         Self {

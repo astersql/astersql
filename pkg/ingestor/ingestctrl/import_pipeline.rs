@@ -601,6 +601,7 @@ impl RegionJobWorker for ClientWorker {
 }
 
 pub(crate) struct ExternalClientWorker {
+    pub pool: Arc<crate::local::membuf::Pool>,
     pub client: Arc<dyn crate::local::ImportClient>,
     pub token: CancellationToken,
 }
@@ -612,9 +613,12 @@ impl RegionJobWorker for ExternalClientWorker {
             .ok_or_else(|| Error::InvalidData("external region job has no ingest data".into()))?
             .data
             .clone();
-        let (bytes, count) =
-            self.client
-                .WriteAndIngestData(&self.token, data.as_ref(), &[job.key_range.clone()])?;
+        let (bytes, count) = self.client.WriteAndIngestData(
+            &self.token,
+            data.as_ref(),
+            &mut self.pool.as_ref().clone(),
+            &[job.key_range.clone()],
+        )?;
         self.token.check()?;
         job.write_result = Some(crate::job_worker::TikvWriteResult {
             total_bytes: bytes,

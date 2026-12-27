@@ -136,7 +136,11 @@ impl local::engine_mgr::StoreHelper for StoreBridge {
         Ok(((ts >> 18) as i64, (ts & ((1 << 18) - 1)) as i64))
     }
     fn GetTiKVCodec(&self) -> String {
-        "v1".into()
+        if self.key_prefix.is_empty() {
+            "v1".into()
+        } else {
+            "v2".into()
+        }
     }
 }
 impl local::local::ImportClient for StoreBridge {
@@ -144,6 +148,7 @@ impl local::local::ImportClient for StoreBridge {
         &self,
         token: &local::CancellationToken,
         data: &dyn local::local::engineapi::IngestData,
+        pool: &mut local::local::membuf::Pool,
         ranges: &[local::KeyRange],
     ) -> local::Result<(i64, i64)> {
         token.check()?;
@@ -172,15 +177,9 @@ impl local::local::ImportClient for StoreBridge {
             let result = (|| {
                 let mut total_bytes = 0i64;
                 let mut total_count = 0i64;
-                let mut pool = local::local::membuf::NewPool(Vec::new());
+
                 for range in ranges {
-                    let mut iterator = data.NewIter(
-                        &context,
-                        &range.start,
-                        &range.end,
-                        Arc::get_mut(&mut pool)
-                            .ok_or_else(|| local_error("shared import iterator pool"))?,
-                    );
+                    let mut iterator = data.NewIter(&context, &range.start, &range.end, pool);
                     let encoded = (|| {
                         let mut pairs = Vec::new();
                         let mut valid = iterator.First();
@@ -329,7 +328,6 @@ impl local::local::ImportClientFactory for StoreBridge {
 
 pub(super) struct Backend {
     local: local::local::Backend,
-    options: Arc<Mutex<kv::SSTImportOptions>>,
     token: local::CancellationToken,
     seen: Arc<Mutex<HashMap<Uuid, BTreeSet<Vec<u8>>>>>,
     pub stats: Arc<Mutex<kv::SSTImportStats>>,
@@ -413,6 +411,46 @@ impl Backend {
     ) -> astersql_ingestor_ingestctrl::disk_quota::DiskQuotaResult {
         astersql_ingestor_ingestctrl::disk_quota::CheckDiskQuota(&self.local, quota)
     }
+}
+
+pub(super) struct CloudIngestor {
+    pub(super) local: local::local::Ingestor,
+    options: Arc<Mutex<kv::SSTImportOptions>>,
+}
+
+impl CloudIngestor {
+    pub(super) fn new(
+        domain: Arc<Domain>,
+        options: kv::SSTImportOptions,
+        key_prefix: Vec<u8>,
+        concurrency: usize,
+        nextgen: bool,
+        speed: isize,
+    ) -> SessionResult<Arc<Self>> {
+        let options = Arc::new(Mutex::new(options));
+        let bridge = Arc::new(StoreBridge {
+            nextgen,
+            domain,
+            options: options.clone(),
+            stats: Default::default(),
+            key_prefix: key_prefix.clone(),
+        });
+        let local = astersql_ddl::backfilling_import_cloud::create_ingestor(
+            &astersql_config::get_global_config().security,
+            local::local::BackendConfig {
+                keyspace: key_prefix,
+                store_write_bw_limit: speed,
+                ..Default::default()
+            },
+            concurrency,
+            Some(bridge.clone()),
+            Some(bridge),
+        )
+        .map_err(|error| SessionError::new(error))?;
+        Ok(Arc::new(Self { local, options }))
+    }
+
+    #[cfg(test)]
     pub(super) fn import_external(
         &self,
         token: &local::CancellationToken,
@@ -439,6 +477,9 @@ impl Backend {
     pub(super) fn set_worker_concurrency(&self, concurrency: usize) {
         self.local.SetWorkerConcurrency(concurrency);
     }
+}
+
+impl Backend {
     pub fn new(domain: Arc<Domain>, task_id: i64) -> SessionResult<Arc<Self>> {
         Self::new_with_options(domain, task_id, kv::SSTImportOptions::default())
     }
@@ -484,11 +525,12 @@ impl Backend {
             domain,
             options: options.clone(),
             stats: stats.clone(),
-            key_prefix,
+            key_prefix: key_prefix.clone(),
         });
         let local = local::local::NewBackend(
             local::local::BackendConfig {
                 local_store_dir: directory.to_string_lossy().into_owned(),
+                keyspace: key_prefix,
                 duplicate_detection: true,
                 worker_concurrency: concurrency.max(1),
                 ..Default::default()
@@ -500,7 +542,6 @@ impl Backend {
         .map_err(|error| SessionError::new(error.to_string()))?;
         Ok(Arc::new(Self {
             local,
-            options,
             stats,
             directory,
             token: local::CancellationToken::default(),
@@ -514,14 +555,19 @@ impl Backend {
 pub fn NewImportLocalBackend(
     domain: Arc<Domain>,
     task_id: i64,
-) -> SessionResult<Arc<dyn backend::Backend>> {
-    Backend::new(domain, task_id).map(|backend| backend as Arc<dyn backend::Backend>)
+) -> SessionResult<Arc<dyn importer::LocalImportBackend>> {
+    Backend::new(domain, task_id).map(|backend| backend as Arc<dyn importer::LocalImportBackend>)
 }
 impl Drop for Backend {
     fn drop(&mut self) {
         self.local.CleanupAllLocalEngines();
         self.local.Close();
         let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+impl importer::LocalImportBackend for Backend {
+    fn Ingestor(&self) -> &local::local::Ingestor {
+        &self.local.ingestor
     }
 }
 impl backend::Backend for Backend {

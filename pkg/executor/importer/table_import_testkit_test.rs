@@ -115,7 +115,7 @@ fn test_import_from_select_cleanup() {
     let (_, err) = table_importer.import_selected_rows(&ctx, tk.session());
     require::error_contains(&mut t, err, "mock import from select error");
     wg.wait();
-    table_importer.backend().close_engine_mgr();
+    table_importer.backend().close();
     check_import_dir_empty(&mut t);
 }
 "########;
@@ -147,6 +147,38 @@ fn TestStartDiskQuotaCheck() {
         let checker =
             crate::table_import::start_disk_quota_check_with(Duration::from_secs(60), || Ok(()));
         checker.Stop();
+        let config = crate::ImportRuntimeConfig {
+            TempDir: temp_dir.path().to_owned(),
+            Port: 4000,
+            Keyspace: vec![116, 0, 0, 1],
+            ..Default::default()
+        };
+        let root = crate::GetImportRootDir(&config);
+        fs::write(&root, b"preserve").unwrap();
+        for source in [crate::DataSourceType::File, crate::DataSourceType::Query] {
+            let mut plan = crate::Plan::default();
+            plan.CloudStorageURI = "s3://bucket/global-sort".into();
+            plan.DataSourceType = source;
+            if source == crate::DataSourceType::Query {
+                plan.QuerySource = Some(std::sync::Arc::new(crate::QuerySource {
+                    ReadTS: 42,
+                    SchemaVersion: 9,
+                    EncodeTimestamp: 123,
+                    Tables: Vec::new(),
+                    SessionStates: Default::default(),
+                    InMViewMaintenance: false,
+                }));
+            }
+            let sort = crate::ImportSortResources::new(&plan, "global-sort", &config, |_| {
+                panic!("global sort opened a local backend")
+            })
+            .unwrap();
+            assert!(sort.Backend().is_none());
+            assert_eq!(sort.Ingestor().GetTiKVCodec(), "v2");
+            assert_eq!(sort.Ingestor().GetKeySpace(), config.Keyspace.as_slice());
+            sort.Close();
+            assert_eq!(fs::read(&root).unwrap(), b"preserve");
+        }
     }
     assert_eq!(
         original_temp_dir,
@@ -185,6 +217,20 @@ fn test_import_from_select_cleanup() {
         });
         check_import_dir_empty(&import_dir).unwrap();
 
+        let mut plan = crate::Plan::default();
+        plan.DataSourceType = crate::DataSourceType::Query;
+        plan.CloudStorageURI = "s3://bucket/inherited".into();
+        let config = crate::ImportRuntimeConfig {
+            TempDir: temp_dir.path().to_owned(),
+            Port: 4000,
+            ..Default::default()
+        };
+        let result = crate::ImportSortResources::new(&plan, "classic", &config, |path| {
+            assert_eq!(path, import_dir.join("classic"));
+            Err("local backend open failed".into())
+        });
+        assert_eq!(result.err().unwrap(), "local backend open failed");
+        assert!(import_dir.is_dir());
         use crate as importer;
         use std::sync::{Arc, Mutex};
         #[derive(Default)]
@@ -203,7 +249,7 @@ fn test_import_from_select_cleanup() {
                 &self,
                 _: &importer::LoadDataController,
                 _: &std::path::Path,
-            ) -> Result<Arc<dyn astersql_lightning_backend::Backend>, String> {
+            ) -> Result<Arc<dyn importer::LocalImportBackend>, String> {
                 unreachable!()
             }
             fn RegionSplitSizeKeys(&self) -> Result<(i64, i64), String> {
@@ -292,7 +338,7 @@ fn test_import_from_select_cleanup() {
             "table_importer.import_selected_rows",
             "mock import from select error",
             "wg.wait();",
-            "table_importer.backend().close_engine_mgr();",
+            "table_importer.backend().close();",
         ];
         for fragment in required_fragments {
             assert!(

@@ -74,6 +74,8 @@ mod engine_mgr_test;
 /// engine 单元测试。
 mod engine_test;
 #[cfg(test)]
+mod ingestor_test;
+#[cfg(test)]
 /// iterator 单元测试。
 mod iterator_test;
 #[cfg(test)]

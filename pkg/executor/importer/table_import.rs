@@ -182,7 +182,7 @@ pub trait TableImporterService: Send + Sync {
         &self,
         controller: &LoadDataController,
         sort_directory: &Path,
-    ) -> Result<Arc<dyn Backend>, String>;
+    ) -> Result<Arc<dyn LocalImportBackend>, String>;
     fn RegionSplitSizeKeys(&self) -> Result<(i64, i64), String>;
     fn NewParser(
         &self,
@@ -327,20 +327,85 @@ impl LocalEngineCleanup {
     }
 }
 
+/// A local backend owns its controller. Global sort owns just the controller.
+pub trait LocalImportBackend: Backend {
+    fn Ingestor(&self) -> &astersql_ingestor_ingestctrl::local::Ingestor;
+}
+
+pub enum ImportSortResources {
+    Local {
+        directory: PathBuf,
+        backend: Arc<dyn LocalImportBackend>,
+    },
+    Global(astersql_ingestor_ingestctrl::local::Ingestor),
+}
+
+impl ImportSortResources {
+    pub fn new(
+        plan: &Plan,
+        identifier: &str,
+        configuration: &ImportRuntimeConfig,
+        open: impl FnOnce(&Path) -> Result<Arc<dyn LocalImportBackend>, String>,
+    ) -> Result<Self, String> {
+        use astersql_ingestor_ingestctrl::local::{BackendConfig, NewIngestor};
+        // Classic FROM SELECT still writes local engines with an inherited URI.
+        if plan.IsLocalSort()
+            || (plan.DataSourceType == DataSourceType::Query && plan.QuerySource.is_none())
+        {
+            let directory = prepareSortDirPath(identifier, configuration)?;
+            let backend = open(&directory)?;
+            return Ok(Self::Local { directory, backend });
+        }
+        let config = BackendConfig {
+            local_store_dir: String::new(),
+            keyspace: configuration.Keyspace.clone(),
+            keyspace_name: plan.Keyspace.clone(),
+            worker_concurrency: plan.ThreadCnt,
+            store_write_bw_limit: plan.MaxWriteSpeed.0.max(0) as isize,
+            ..Default::default()
+        };
+        Ok(Self::Global(NewIngestor(config, None, None, None)))
+    }
+
+    pub fn Backend(&self) -> Option<&dyn Backend> {
+        match self {
+            Self::Local { backend, .. } => Some(backend.as_ref()),
+            Self::Global(_) => None,
+        }
+    }
+
+    pub fn Ingestor(&self) -> &astersql_ingestor_ingestctrl::local::Ingestor {
+        match self {
+            Self::Local { backend, .. } => backend.Ingestor(),
+            Self::Global(ingestor) => ingestor,
+        }
+    }
+
+    pub fn Close(&self) {
+        match self {
+            Self::Local { backend, .. } => backend.Close(),
+            Self::Global(ingestor) => ingestor.Close(),
+        }
+    }
+}
+
+struct LocalImport {
+    backend: Arc<dyn Backend>,
+    engine_manager: EngineManager,
+    cleanup: LocalEngineCleanup,
+    disk_quota: i64,
+}
+
 pub struct TableImporter {
     pub LoadDataController: LoadDataController,
     id: String,
-    backend: Arc<dyn Backend>,
-    engine_manager: EngineManager,
-    local_engine_cleanup: LocalEngineCleanup,
+    local: Option<LocalImport>,
+    sort: ImportSortResources,
     table_info: TableInfo,
     encoding_table: Arc<dyn EncodingTable>,
-    keyspace: Vec<u8>,
     region_split_size: i64,
     region_split_keys: i64,
-    disk_quota: i64,
     disk_quota_lock: Arc<Mutex<()>>,
-    sort_directory: PathBuf,
     chunk_receiver: Option<SharedQueryChunkReceiver>,
     service: Arc<dyn TableImporterService>,
 }
@@ -353,11 +418,24 @@ pub fn NewTableImporter(
 ) -> Result<TableImporter, String> {
     let identifier = identifier.into();
     let configuration = service.RuntimeConfig();
-    let sort_directory = prepareSortDir(&controller, &identifier, &configuration)?;
     let encoding_table = newEncodingTable(&controller, service.as_ref())?;
-    let backend = service.NewBackend(&controller, &sort_directory)?;
-    let engine_manager = astersql_lightning_backend::MakeEngineManager(Arc::clone(&backend));
-    let (pd_split_size, pd_split_keys) = service.RegionSplitSizeKeys()?;
+    let sort = ImportSortResources::new(&controller.Plan, &identifier, &configuration, |path| {
+        service.NewBackend(&controller, path)
+    })?;
+    let local = if let ImportSortResources::Local { directory, backend } = &sort {
+        let backend: Arc<dyn Backend> = backend.clone();
+        Some(LocalImport {
+            engine_manager: astersql_lightning_backend::MakeEngineManager(backend.clone()),
+            cleanup: LocalEngineCleanup::new(backend.clone(), controller.FullTableName()),
+            disk_quota: adjustDiskQuota(controller.Plan.DiskQuota.0, directory, service.as_ref()),
+            backend,
+        })
+    } else {
+        None
+    };
+    let (pd_split_size, pd_split_keys) = service
+        .RegionSplitSizeKeys()
+        .inspect_err(|_| sort.Close())?;
     // 取配置与 PD 参数的较大值再乘 2，降低导入后 Region 过碎。
     let region_split_size = configuration
         .RegionSplitSize
@@ -367,28 +445,17 @@ pub fn NewTableImporter(
         .RegionSplitKeys
         .max(pd_split_keys)
         .saturating_mul(2);
-    let disk_quota = adjustDiskQuota(
-        controller.Plan.DiskQuota.0,
-        &sort_directory,
-        service.as_ref(),
-    );
     let table_info = controller.Table.Meta().clone();
-    let local_engine_cleanup =
-        LocalEngineCleanup::new(Arc::clone(&backend), controller.FullTableName());
     Ok(TableImporter {
         LoadDataController: controller,
         id: identifier,
-        backend,
-        engine_manager,
-        local_engine_cleanup,
+        local,
+        sort,
         table_info,
         encoding_table,
-        keyspace: configuration.Keyspace,
         region_split_size,
         region_split_keys,
-        disk_quota,
         disk_quota_lock: Arc::new(Mutex::new(())),
-        sort_directory,
         chunk_receiver: None,
         service,
     })
@@ -410,7 +477,7 @@ impl TableImporter {
 
     /// 返回当前 keyspace（多租户键空间前缀）字节。
     pub fn GetKeySpace(&self) -> Vec<u8> {
-        self.keyspace.clone()
+        self.Ingestor().GetKeySpace().to_vec()
     }
 
     /// 估算读取指定 Parquet 文件所需内存。
@@ -508,7 +575,11 @@ impl TableImporter {
             },
             ..EngineConfig::default()
         };
-        let opened = self
+        let local = self
+            .local
+            .as_ref()
+            .ok_or("local backend unavailable for global sort")?;
+        let opened = local
             .engine_manager
             .OpenEngine(
                 context,
@@ -517,7 +588,7 @@ impl TableImporter {
                 engine_id,
             )
             .map_err(|error| error.to_string())?;
-        self.local_engine_cleanup.Record(engine_id);
+        local.cleanup.Record(engine_id);
         Ok(opened)
     }
 
@@ -535,7 +606,11 @@ impl TableImporter {
             }),
             ..EngineConfig::default()
         };
-        let opened = self
+        let local = self
+            .local
+            .as_ref()
+            .ok_or("local backend unavailable for global sort")?;
+        let opened = local
             .engine_manager
             .OpenEngine(
                 context,
@@ -544,7 +619,7 @@ impl TableImporter {
                 engine_id,
             )
             .map_err(|error| error.to_string())?;
-        self.local_engine_cleanup.Record(engine_id);
+        local.cleanup.Record(engine_id);
         Ok(opened)
     }
 
@@ -567,32 +642,43 @@ impl TableImporter {
             .Cleanup(context)
             .map_err(|error| error.to_string());
         if cleanup_result.is_ok() {
-            self.local_engine_cleanup.Forget(closed_engine.GetID());
+            if let Some(local) = &self.local {
+                local.cleanup.Forget(closed_engine.GetID());
+            }
         }
         import_result.and(cleanup_result).map(|_| kv_count)
     }
 
     /// Go import step 的失败收尾：清理该 importer 尚未导入并清理的全部本地引擎。
     pub fn CleanupAllLocalEngines(&self, context: &Context) {
-        self.local_engine_cleanup.CleanupAll(context);
+        if let Some(local) = &self.local {
+            local.cleanup.CleanupAll(context);
+        }
     }
 
     /// 返回底层 Lightning Backend。
-    pub fn Backend(&self) -> &dyn Backend {
-        self.backend.as_ref()
+    pub fn Backend(&self) -> Option<&dyn Backend> {
+        self.sort.Backend()
+    }
+
+    pub fn Ingestor(&self) -> &astersql_ingestor_ingestctrl::local::Ingestor {
+        self.sort.Ingestor()
     }
 
     /// 关闭控制器与后端，释放资源。
     pub fn Close(&mut self) {
         self.LoadDataController.Close();
-        self.backend.Close();
+        self.sort.Close();
     }
 
     /// 检查磁盘配额；若有超限引擎则触发刷盘并导入。
     pub fn CheckDiskQuotaOnce(&self) -> Result<DiskQuotaState, String> {
+        let Some(local) = &self.local else {
+            return Ok(Default::default());
+        };
         let state = self
             .service
-            .CheckDiskQuota(self.backend.as_ref(), self.disk_quota);
+            .CheckDiskQuota(local.backend.as_ref(), local.disk_quota);
         if state.LargeEngineIDs.is_empty() && state.InProgressLargeEngines == 0 {
             return Ok(state);
         }
@@ -602,7 +688,7 @@ impl TableImporter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.service
-                .FlushAndImportLargeEngines(self.backend.as_ref(), &state.LargeEngineIDs)?;
+                .FlushAndImportLargeEngines(local.backend.as_ref(), &state.LargeEngineIDs)?;
         }
         Ok(state)
     }
@@ -611,8 +697,14 @@ impl TableImporter {
     /// so final engine close/import cannot race with a quota-triggered import.
     pub fn StartDiskQuotaCheck(&self) -> DiskQuotaCheckHandle {
         let service = Arc::clone(&self.service);
-        let backend = Arc::clone(&self.backend);
-        let disk_quota = self.disk_quota;
+        let Some(local) = &self.local else {
+            return DiskQuotaCheckHandle {
+                state: Default::default(),
+                worker: None,
+            };
+        };
+        let backend = Arc::clone(&local.backend);
+        let disk_quota = local.disk_quota;
         let disk_quota_lock = Arc::clone(&self.disk_quota_lock);
         start_disk_quota_check_with(CheckDiskQuotaInterval, move || {
             let state = service.CheckDiskQuota(backend.as_ref(), disk_quota);
@@ -686,7 +778,10 @@ impl TableImporter {
 
     /// 本地排序（sort）目录路径。
     pub fn SortDirectory(&self) -> &Path {
-        &self.sort_directory
+        match &self.sort {
+            ImportSortResources::Local { directory, .. } => directory,
+            ImportSortResources::Global(_) => Path::new(""),
+        }
     }
 
     /// 导入任务标识（通常为 job id）。

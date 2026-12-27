@@ -1409,7 +1409,7 @@ pub(crate) fn prepare_import_task_persists_real_file_controller_result() {
             &self,
             _: &importer::LoadDataController,
             _: &std::path::Path,
-        ) -> Result<Arc<dyn astersql_lightning_backend::Backend>, String> {
+        ) -> Result<Arc<dyn importer::LocalImportBackend>, String> {
             unreachable!()
         }
         fn RegionSplitSizeKeys(&self) -> Result<(i64, i64), String> {

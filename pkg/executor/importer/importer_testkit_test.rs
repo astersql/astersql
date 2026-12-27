@@ -174,7 +174,7 @@ pub fn TestProcessChunkWith() {
     assert_eq!(1, checksumMap.len());
     assert_eq!(MakeKVChecksumWithKeyspace(&keyspace, 74 + scanedRows * prefixLenForOneRow, 2, 15625182175392723123), checksumMap[DataKVGroupID]);
     ti.LoadDataController.Close();
-    ti.Backend().CloseEngineMgr();
+    ti.Backend().Close();
 
     // query chunk：手工构造两批 chunk，通过 channel 传给 TableImporter，收集写出的 data kv 并解码 row id。
     let mut ti = getTableImporter(&ctx, &store, "t", "", DataFormatCSV, vec![]);
@@ -192,7 +192,7 @@ pub fn TestProcessChunkWith() {
     let rowIDs = writtenDataKVs.iter().map(|pair| tablecodec::DecodeRowKey(&pair.Key).unwrap()).collect::<Vec<_>>();
     assert_eq_unordered(vec![1, 2, 3], rowIDs);
     ti.LoadDataController.Close();
-    ti.Backend().CloseEngineMgr();
+    ti.Backend().Close();
 }
 
 // TestPopulateChunks 迁移 Go 测试：glob 输入按 __max_engine_size 分成三个 engine，index engine 为空。
@@ -218,7 +218,7 @@ pub fn TestPopulateChunks() {
     assert_eq!(1, engines[1].len());
     assert_eq!(0, engines[IndexEngineID].len());
     ti.LoadDataController.Close();
-    ti.Backend().CloseEngineMgr();
+    ti.Backend().Close();
 }
 
 // TestCalResourceParams 迁移 Go 测试：nextgen 环境根据 total real size 估算 thread/max node/scan concurrency。
@@ -298,7 +298,7 @@ impl TableImporter { pub fn Backend(&self) -> Backend { Backend } pub fn SetSele
 pub struct LoadDataController { pub TotalRealSize: u64, pub Plan: Plan, pub ThreadCnt: i64, pub MaxNodeCnt: i64, pub DistSQLScanConcurrency: i64 }
 impl LoadDataController { pub fn InitDataStore(&mut self, _ctx: &Context) -> Result<(), String> { Ok(()) } pub fn Close(&self) {} pub fn CalResourceParams(&mut self, _ctx: &Context, _r: Option<()>) -> Result<(), String> { self.ThreadCnt = 8; self.MaxNodeCnt = if self.TotalRealSize > TiB { 32 } else { 2 }; self.DistSQLScanConcurrency = if self.TotalRealSize > TiB { 256 } else { 124 }; Ok(()) } }
 pub struct Backend;
-impl Backend { pub fn CloseEngineMgr(&self) {} }
+impl Backend { pub fn Close(&self) {} }
 #[derive(Clone, Default)]
 pub struct Chunk { pub Path: String, pub Type: &'static str, pub EndOffset: i64, pub RowIDMax: i64 }
 pub struct LoadDataOpt;

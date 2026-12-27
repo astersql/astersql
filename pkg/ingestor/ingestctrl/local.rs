@@ -170,6 +170,7 @@ pub trait ImportClient: Send + Sync {
         &self,
         _: &CancellationToken,
         _: &dyn engineapi::IngestData,
+        _: &mut membuf::Pool,
         _: &[KeyRange],
     ) -> Result<(i64, i64)> {
         Err(Error::InvalidArgument(
@@ -282,6 +283,8 @@ impl TargetInfoGetter {
 pub struct BackendConfig {
     /// 本地排序 KV 存储目录。
     pub local_store_dir: String,
+    pub store_write_bw_limit: isize,
+    pub keyspace: Vec<u8>,
     /// Worker 并发度。
     pub worker_concurrency: usize,
     /// 是否启用重复键检测。
@@ -310,6 +313,8 @@ impl Default for BackendConfig {
     fn default() -> Self {
         Self {
             local_store_dir: "./sorted-kv-dir".into(),
+            store_write_bw_limit: 0,
+            keyspace: Vec::new(),
             worker_concurrency: 4,
             duplicate_detection: false,
             max_open_files: 1024,
@@ -350,48 +355,84 @@ pub trait SplitClient: Send + Sync {
     fn SplitKeysAndScatter(&self, token: &CancellationToken, keys: &[Vec<u8>]) -> Result<()>;
 }
 
-pub struct Backend {
-    /// 可变配置。
-    config: Mutex<BackendConfig>,
-    /// Engine 管理器。
-    engine_manager: Arc<EngineManager>,
-    /// 导入客户端工厂；为 None 时仅用本地统计。
+/// Shared SST import resources. No local paths are opened here.
+pub struct Ingestor {
+    config: BackendConfig,
+    store_helper: Option<Arc<dyn StoreHelper>>,
     import_factory: Option<Arc<dyn ImportClientFactory>>,
-    /// Region 分裂客户端。
     split_client: Option<Arc<dyn SplitClient>>,
-    /// 当前 Worker 并发（原子）。
     worker_concurrency: AtomicI32,
-    /// 是否已关闭。
+    limiter: Arc<dyn crate::localhelper::StoreWriteLimiter>,
+    pub(crate) buffer_pool: Arc<membuf::Pool>,
     closed: AtomicBool,
-    /// 各 Engine 已导入 KV 条数缓存。
+}
+
+pub struct Backend {
+    pub ingestor: Ingestor,
+    pub(crate) engine_manager: Arc<EngineManager>,
     imported_counts: Mutex<HashMap<EngineId, i64>>,
 }
 
-/// 校验 rlimit 后创建 Backend 与 EngineManager。
-pub fn NewBackend(
+impl std::ops::Deref for Backend {
+    type Target = Ingestor;
+    fn deref(&self) -> &Ingestor {
+        &self.ingestor
+    }
+}
+
+pub fn NewIngestor(
     mut config: BackendConfig,
+    store_helper: Option<Arc<dyn StoreHelper>>,
+    import_factory: Option<Arc<dyn ImportClientFactory>>,
+    split_client: Option<Arc<dyn SplitClient>>,
+) -> Ingestor {
+    config.adjust();
+    Ingestor {
+        worker_concurrency: AtomicI32::new(config.worker_concurrency as i32),
+        limiter: Arc::new(crate::localhelper::newStoreWriteLimiter(
+            config.store_write_bw_limit,
+        )),
+        config,
+        store_helper,
+        import_factory,
+        split_client,
+        buffer_pool: membuf::NewPool(Vec::new()),
+        closed: AtomicBool::new(false),
+    }
+}
+
+pub fn NewBackend(
+    config: BackendConfig,
     store_helper: Arc<dyn StoreHelper>,
     import_factory: Option<Arc<dyn ImportClientFactory>>,
     split_client: Option<Arc<dyn SplitClient>>,
 ) -> Result<Backend> {
-    config.adjust();
-    // 校验进程可打开文件数满足 max_open_files
-    crate::local_unix::VerifyRLimit(config.max_open_files as u64)?;
-    let concurrency = config.worker_concurrency as i32;
-    let engine_manager = Arc::new(newEngineManager(config.clone(), store_helper)?);
-    Ok(Backend {
-        config: Mutex::new(config),
-        engine_manager,
+    let ingestor = NewIngestor(
+        config,
+        Some(store_helper.clone()),
         import_factory,
         split_client,
-        worker_concurrency: AtomicI32::new(concurrency),
-        closed: AtomicBool::new(false),
+    );
+    crate::local_unix::VerifyRLimit(ingestor.config.max_open_files as u64)?;
+    let engine_manager = Arc::new(newEngineManager(
+        ingestor.config.clone(),
+        store_helper,
+        ingestor.buffer_pool.clone(),
+    )?);
+    Ok(Backend {
+        ingestor,
+        engine_manager,
         imported_counts: Mutex::new(HashMap::new()),
     })
 }
 
-impl Backend {
-    /// 关闭导入工厂与 EngineManager（幂等）。
+impl Drop for Ingestor {
+    fn drop(&mut self) {
+        self.Close();
+    }
+}
+
+impl Ingestor {
     pub fn Close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -399,7 +440,45 @@ impl Backend {
         if let Some(factory) = &self.import_factory {
             factory.Close();
         }
-        self.engine_manager.close();
+        self.buffer_pool.Destroy();
+    }
+
+    pub fn TotalMemoryConsume(&self) -> i64 {
+        self.buffer_pool.TotalSize()
+    }
+    pub fn LocalStoreDir(&self) -> &str {
+        &self.config.local_store_dir
+    }
+    pub fn GetKeySpace(&self) -> &[u8] {
+        &self.config.keyspace
+    }
+    pub fn GetTiKVCodec(&self) -> String {
+        self.store_helper
+            .as_ref()
+            .map(|store| store.GetTiKVCodec())
+            .unwrap_or_else(|| {
+                if self.config.keyspace.is_empty() {
+                    "v1"
+                } else {
+                    "v2"
+                }
+                .into()
+            })
+    }
+    pub fn GetTS(&self, token: &CancellationToken) -> Result<(i64, i64)> {
+        self.store_helper
+            .as_ref()
+            .ok_or_else(|| Error::InvalidArgument("timestamp store missing".into()))?
+            .GetTS(token)
+    }
+    pub fn WriteLimiter(&self) -> Arc<dyn crate::localhelper::StoreWriteLimiter> {
+        self.limiter.clone()
+    }
+    pub fn UpdateWriteSpeedLimit(&self, limit: isize) {
+        self.limiter.UpdateLimit(limit);
+    }
+    pub fn GetWriteSpeedLimit(&self) -> isize {
+        self.limiter.Limit()
     }
 
     /// 读取当前 Worker 并发。
@@ -412,10 +491,16 @@ impl Backend {
         self.worker_concurrency
             .store(concurrency.max(1) as i32, Ordering::Release);
     }
+}
 
+impl Backend {
+    pub fn Close(&self) {
+        self.engine_manager.close();
+        self.ingestor.Close();
+    }
     /// 所有 Engine 内存占用之和。
     pub fn TotalMemoryConsume(&self) -> i64 {
-        self.engine_manager.totalMemoryConsume()
+        self.engine_manager.totalMemoryConsume() + self.ingestor.TotalMemoryConsume()
     }
     /// 刷盘指定 Engine。
     pub fn FlushEngine(&self, id: EngineId) -> Result<()> {
@@ -431,10 +516,7 @@ impl Backend {
     }
     /// 返回导入重试退避时间。
     pub fn RetryImportDelay(&self) -> Duration {
-        self.config
-            .lock()
-            .map(|config| config.retry_backoff)
-            .unwrap_or(DEFAULT_RETRY_BACKOFF_TIME)
+        self.config.retry_backoff
     }
     /// 是否需要导入后处理（恒为 true）。
     pub fn ShouldPostProcess(&self) -> bool {
@@ -443,7 +525,7 @@ impl Backend {
 
     /// 打开（或创建）指定 Engine。
     pub fn OpenEngine(&self, token: &CancellationToken, id: EngineId) -> Result<Arc<Engine>> {
-        let config = self.config.lock().map_err(|_| Error::Poisoned)?.clone();
+        let config = &self.config;
         self.engine_manager.openEngine(
             token,
             id,
@@ -481,9 +563,7 @@ impl Backend {
             // 结束写入阶段，准备生成分裂键并导入
             engine.finishWrite()?;
             let split_keys = engine.GetRegionSplitKeys()?;
-            if let Some(split_client) = &self.split_client {
-                split_client.SplitKeysAndScatter(token, &split_keys)?;
-            }
+            self.split_and_scatter(token, &split_keys)?;
             let key_range = engine.GetKeyRange()?;
             let ranges = split_keys
                 .windows(2)
@@ -553,6 +633,19 @@ impl Backend {
         engine.unlock();
         result
     }
+}
+
+impl Ingestor {
+    pub(crate) fn split_and_scatter(
+        &self,
+        token: &CancellationToken,
+        keys: &[Vec<u8>],
+    ) -> Result<()> {
+        if let Some(client) = &self.split_client {
+            client.SplitKeysAndScatter(token, keys)?;
+        }
+        Ok(())
+    }
 
     /// Ingest a caller-owned external engine. This never registers or closes it.
     pub fn IngestExternalEngine(
@@ -562,13 +655,14 @@ impl Backend {
         store_id: u64,
     ) -> Result<()> {
         token.check()?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
         if engine.KVStatistics().0 == 0 {
             return Ok(());
         }
         let split_keys = engine.GetRegionSplitKeys()?;
-        if let Some(client) = &self.split_client {
-            client.SplitKeysAndScatter(token, &split_keys)?;
-        }
+        self.split_and_scatter(token, &split_keys)?;
         let factory = self.import_factory.clone().ok_or_else(|| {
             Error::InvalidArgument("external import client factory missing".into())
         })?;
@@ -584,8 +678,10 @@ impl Backend {
                 })
                 .collect())
         });
+        let pool = self.buffer_pool.clone();
         let workers: crate::import_pipeline::WorkerFactory = Arc::new(move |token| {
             Ok(Box::new(crate::import_pipeline::ExternalClientWorker {
+                pool: pool.clone(),
                 client: factory.Create(&token, store_id)?,
                 token,
             }))
@@ -614,7 +710,9 @@ impl Backend {
         }
         Ok(())
     }
+}
 
+impl Backend {
     /// 导入后重置 Engine（分配新 TS）。
     pub fn UnsafeImportAndReset(&self, token: &CancellationToken, id: EngineId) -> Result<()> {
         self.ImportEngine(token, id, 0)?;

@@ -147,10 +147,13 @@ fn test_pool_reuses_cached_blocks_in_fifo_order() {
     buffer.AllocBytesWithSliceLocation(1).0.unwrap()[0] = 0x22;
     buffer.Destroy();
 
-    let mut reused = pool.NewBuffer(vec![]);
+    let worker = Arc::new(pool.as_ref().clone());
+    assert_eq!(worker.TotalSize(), 2);
+    let mut reused = worker.NewBuffer(vec![]);
     assert_eq!(0x11, reused.AllocBytesWithSliceLocation(1).0.unwrap()[0]);
     reused.Destroy();
     pool.Destroy();
+    assert_eq!(worker.TotalSize(), 0);
 }
 
 /// 验证 Limiter：阻塞等待、Reset 不释放配额、Destroy 唤醒等待者，以及 Try* 失败原子性。

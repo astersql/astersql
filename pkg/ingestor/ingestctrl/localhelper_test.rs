@@ -33,6 +33,12 @@ struct TestSplitClient {
     calls: AtomicUsize,
 }
 
+impl crate::local::SplitClient for TestSplitClient {
+    fn SplitKeysAndScatter(&self, token: &CancellationToken, keys: &[Vec<u8>]) -> Result<()> {
+        splitAndScatterRegionInBatches(self, token, keys, 50, 0.0)
+    }
+}
+
 impl BatchSplitClient for TestSplitClient {
     fn SplitAndScatter(&self, token: &CancellationToken, keys: &[Vec<u8>]) -> Result<()> {
         token.check()?;
@@ -119,16 +125,13 @@ fn disabling_store_write_limiter_while_creating_bucket_does_not_publish_stale_bu
 }
 
 #[test]
-fn split_and_scatter_runs_coarse_then_fine_batches() {
-    let client = TestSplitClient::default();
-    splitAndScatterRegionInBatches(
-        &client,
-        &CancellationToken::default(),
-        &make_split_keys(121),
-        50,
-        0.0,
-    )
-    .unwrap();
+fn TestSplitAndScatterRegionInBatchesTwoLevel() {
+    let client = Arc::new(TestSplitClient::default());
+    let ingestor = crate::local::NewIngestor(Default::default(), None, None, Some(client.clone()));
+    ingestor
+        .split_and_scatter(&CancellationToken::default(), &make_split_keys(121))
+        .unwrap();
+    ingestor.Close();
 
     let batches = client.batches.lock().unwrap();
     assert_eq!(

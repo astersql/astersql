@@ -4111,17 +4111,13 @@ fn port_373679dd4d_caller_owns_external_data_and_verifies_loaded_statistics() {
             &self,
             token: &crate::CancellationToken,
             data: &dyn api::IngestData,
+            pool: &mut astersql_lightning_membuf::Pool,
             ranges: &[crate::KeyRange],
         ) -> crate::Result<(i64, i64)> {
             token.check()?;
             assert_eq!(data.GetTS(), 1);
-            let mut pool = astersql_lightning_membuf::NewPool(Vec::new());
-            let mut iter = data.NewIter(
-                &Default::default(),
-                &ranges[0].start,
-                &ranges[0].end,
-                Arc::get_mut(&mut pool).unwrap(),
-            );
+            let mut iter =
+                data.NewIter(&Default::default(), &ranges[0].start, &ranges[0].end, pool);
             assert!(iter.First());
             assert_eq!(iter.Key(), b"a");
             assert_eq!(iter.Value(), b"a");
@@ -4154,23 +4150,20 @@ fn port_373679dd4d_caller_owns_external_data_and_verifies_loaded_statistics() {
         local_store_dir: dir.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let backend = crate::local::NewBackend(
+    let ingestor = crate::local::NewIngestor(
         config,
-        Arc::new(GoCommit955fd6550bStoreHelper),
+        Some(Arc::new(GoCommit955fd6550bStoreHelper)),
         Some(Arc::new(Factory)),
         None,
-    )
-    .unwrap();
-    let id = crate::EngineId::new();
-    let result = backend.IngestExternalEngine(&Default::default(), source.clone(), 1);
-    backend.Close();
-    let _ = std::fs::remove_dir_all(dir);
+    );
+    let result = ingestor.IngestExternalEngine(&Default::default(), source.clone(), 1);
+    ingestor.Close();
+    assert!(!dir.exists());
     assert_eq!(result, Ok(()));
     assert_eq!(
         crate::engine_mgr::ExternalEngine::ImportedStatistics(source.as_ref()),
         (2, 1)
     );
-    assert_eq!(backend.GetImportedKVCount(id), 0);
     assert!(
         !source.closed.load(Ordering::Acquire),
         "backend must not close caller-owned external engines"

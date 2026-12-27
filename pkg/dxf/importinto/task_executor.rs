@@ -287,7 +287,14 @@ impl EncodeSortStepExecutor {
             format!("{}-{subtask_id}-parent", self.task_id),
             self.runtime.importer_service(),
         )
-        .map(|importer| Box::new(importer) as Box<dyn EncodeSortImporterHost>)
+        .map(|importer| {
+            if let Some(resource) = execute::StepExecFrameworkInfo::GetResource(self) {
+                importer
+                    .Ingestor()
+                    .SetWorkerConcurrency(resource.CPU.Capacity().max(1) as usize);
+            }
+            Box::new(importer) as Box<dyn EncodeSortImporterHost>
+        })
         .map_err(errors::New)
     }
 
@@ -1196,7 +1203,7 @@ pub struct WriteAndIngestStepExecutor {
     task_id: i64,
     task_meta: TaskMeta,
     runtime: Arc<ConfiguredEncodeSortRuntime>,
-    backend: Arc<dyn WriteIngestBackend>,
+    ingestor: Arc<dyn WriteIngestBackend>,
     summary: execute::SubtaskSummary,
     framework: Option<execute::FrameworkInfo>,
 }
@@ -1205,13 +1212,13 @@ pub fn NewWriteAndIngestStepExecutor(
     task_id: i64,
     task_meta: TaskMeta,
     runtime: Arc<ConfiguredEncodeSortRuntime>,
-    backend: Arc<dyn WriteIngestBackend>,
+    ingestor: Arc<dyn WriteIngestBackend>,
 ) -> WriteAndIngestStepExecutor {
     WriteAndIngestStepExecutor {
         task_id,
         task_meta,
         runtime,
-        backend,
+        ingestor,
         summary: execute::SubtaskSummary::default(),
         framework: None,
     }
@@ -1289,7 +1296,7 @@ impl execute::StepExecutor for WriteAndIngestStepExecutor {
                 .ObjectStoreFactory
                 .as_ref()
                 .map(|_| SubtaskRequestRecorder::new(object_store.clone(), &self.summary));
-            self.backend.BindObjectStore(object_store.clone());
+            self.ingestor.BindObjectStore(object_store.clone());
             let (mut meta, has_job_keys) = readWriteIngestMeta(&subtask.Meta, &object_store)?;
             let resource = execute::StepExecFrameworkInfo::GetResource(self)
                 .ok_or_else(|| anyhow::anyhow!("write ingest resource is unavailable"))?;
@@ -1310,7 +1317,7 @@ impl execute::StepExecutor for WriteAndIngestStepExecutor {
                 SubtaskID: subtask.ID,
                 KVGroup: meta.KVGroup.clone(),
                 TS: if meta.TS == 0 {
-                    self.backend.CurrentVersion()?
+                    self.ingestor.CurrentVersion()?
                 } else {
                     meta.TS
                 },
@@ -1334,18 +1341,18 @@ impl execute::StepExecutor for WriteAndIngestStepExecutor {
                 ),
             };
             let collector_summary = Arc::new(execute::SubtaskSummary::default());
-            self.backend.SetCollector(Arc::new(ingestCollector {
+            self.ingestor.SetCollector(Arc::new(ingestCollector {
                 summary: collector_summary.clone(),
                 kvGroup: meta.KVGroup.clone(),
                 meterRec: execute::StepExecFrameworkInfo::GetMeterRecorder(self)
                     .unwrap_or_else(|| Arc::new(metering::Recorder::default())),
             }));
             let engine = WriteIngestEngineGuard(
-                self.backend
+                self.ingestor
                     .NewExternalEngine(&request, resource.CPU.Capacity() as usize)
                     .map_err(normalizeSubtaskErr)?,
             );
-            self.backend
+            self.ingestor
                 .IngestExternalEngine(engine.0.as_ref(), 96 * 1024 * 1024, 960_000)
                 .map_err(normalizeSubtaskErr)?;
             self.summary.Processed.fetch_add(
@@ -1384,7 +1391,7 @@ impl execute::StepExecutor for WriteAndIngestStepExecutor {
         self.summary.Reset();
     }
     fn Cleanup(&mut self, _: execute::Context) -> anyhow::Result<()> {
-        self.backend.Close();
+        self.ingestor.Close();
         Ok(())
     }
     fn TaskMetaModified(&mut self, _: execute::Context, bytes: Vec<u8>) -> anyhow::Result<()> {
@@ -2208,6 +2215,9 @@ impl importStepExecutor {
         resource: &StepResource,
         max_txn_entry_size: usize,
     ) -> Self {
+        tableImporter
+            .Ingestor()
+            .SetWorkerConcurrency(resource.CPU.Capacity().max(1) as usize);
         let plan = &tableImporter.LoadDataController.Plan;
         // 优先 DesiredTableInfo，否则回退 TableInfo，用于生成索引 GenKV 映射。
         let indicesGenKV = plan

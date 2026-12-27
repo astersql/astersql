@@ -1,7 +1,7 @@
 // Copyright 2026 AsterSQL.
 
 use super::backfilling_import_cloud::{
-    CloudImportBackend, CloudImportExecutor, ExternalEngineConfig, ImportError, IndexInfo,
+    CloudImportExecutor, CloudIngestor, ExternalEngineConfig, ImportError, IndexInfo,
     IngestCollector, get_index_info_and_id,
 };
 use crate::backfilling_import_cloud::BackendImportError;
@@ -12,7 +12,7 @@ struct BackendStub {
     resource_updates: Vec<(usize, u64)>,
 }
 
-impl CloudImportBackend for BackendStub {
+impl CloudIngestor for BackendStub {
     fn external_storage(&self) -> std::sync::Arc<dyn astersql_ingestor_globalsort::Storage> {
         std::sync::Arc::new(astersql_ingestor_globalsort::MemoryStorage::default())
     }
@@ -69,13 +69,13 @@ fn zero_concurrency_is_forwarded_without_rust_only_clamping() {
     );
 
     executor.init(0);
-    assert_eq!(executor.backend.worker_concurrency, 0);
+    assert_eq!(executor.ingestor.worker_concurrency, 0);
 
     executor.engine_running = true;
-    executor.backend.worker_concurrency = 1;
+    executor.ingestor.worker_concurrency = 1;
     assert_eq!(executor.resource_modified(0, 64), Ok(()));
-    assert_eq!(executor.backend.resource_updates, vec![(0, 64)]);
-    assert_eq!(executor.backend.worker_concurrency, 0);
+    assert_eq!(executor.ingestor.resource_updates, vec![(0, 64)]);
+    assert_eq!(executor.ingestor.worker_concurrency, 0);
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn port_373679dd4d_cloud_subtask_owns_engine_and_allocates_only_legacy_ts() {
         import_error: Option<BackendImportError>,
         stub: BackendStub,
     }
-    impl CloudImportBackend for Backend {
+    impl CloudIngestor for Backend {
         fn external_storage(&self) -> Arc<dyn global::Storage> {
             self.store.clone()
         }
@@ -198,9 +198,9 @@ fn port_373679dd4d_cloud_subtask_owns_engine_and_allocates_only_legacy_ts() {
                 })
             ),
         }
-        assert_eq!(executor.backend.allocations, usize::from(timestamp == 0));
+        assert_eq!(executor.ingestor.allocations, usize::from(timestamp == 0));
         assert!(!executor.engine_running);
-        let engine = executor.backend.last.take().unwrap();
+        let engine = executor.ingestor.last.take().unwrap();
         let (out, _) = std::sync::mpsc::sync_channel(1);
         assert!(
             engine
@@ -210,12 +210,44 @@ fn port_373679dd4d_cloud_subtask_owns_engine_and_allocates_only_legacy_ts() {
                 .contains("closed")
         );
         engine.CloseShared().unwrap();
-        executor.backend.allocation_error = true;
+        executor.ingestor.allocation_error = true;
         let old = BackfillSubTaskMeta { ts: 0, ..meta };
         assert_eq!(
             executor.run_subtask(&old, 1024),
             Err(ImportError::Backend("alloc TS failed".into()))
         );
-        assert!(executor.backend.last.is_none());
+        assert!(executor.ingestor.last.is_none());
     }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestGlobalSortReadIndexInitWithoutLocalBackend() {
+    let mut executor = crate::backfilling_read_index::ReadIndexStepExecutor::new(123, vec![1], 1);
+    executor.set_runtime_context("worker", 4);
+    executor.init("s3://bucket").unwrap();
+    assert!(executor.use_cloud_storage);
+    assert!(!executor.backend_open);
+    executor.cleanup();
+    assert!(!executor.backend_open);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn TestCloudImportResourceModifiedUsesIngestor() {
+    let mut executor = CloudImportExecutor::new(
+        1,
+        "t".into(),
+        vec![],
+        "s3://bucket".into(),
+        BackendStub::default(),
+    );
+    executor.init(4);
+    assert_eq!(executor.resource_modified(4, 1 << 30), Ok(()));
+    assert_eq!(
+        executor.resource_modified(8, 1 << 30),
+        Err(ImportError::EngineNotStarted)
+    );
+    assert_eq!(executor.ingestor.worker_concurrency, 4);
+    assert!(executor.ingestor.resource_updates.is_empty());
 }

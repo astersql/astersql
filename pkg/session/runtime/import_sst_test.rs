@@ -167,15 +167,16 @@ fn cloud_external_backend_imports_native_keyspace_files_at_subtask_timestamp() {
         .unwrap()
         .Ver;
     let first_context = kv::Context::new();
-    let backend = import_sst::Backend::new_with_key_prefix(
+    let backend = import_sst::CloudIngestor::new(
         domain.clone(),
-        960610,
         kv::SSTImportOptions {
             context: first_context.clone(),
             ..Default::default()
         },
         prefix.clone(),
         2,
+        false,
+        0,
     )
     .unwrap();
     let new_engine = || {
@@ -205,6 +206,7 @@ fn cloud_external_backend_imports_native_keyspace_files_at_subtask_timestamp() {
         new_engine(),
         Default::default(),
     ));
+    assert!(backend.local.LocalStoreDir().is_empty());
     let imported = backend.import_external(&Default::default(), source.clone());
     imported.unwrap();
     assert_eq!(
@@ -292,7 +294,9 @@ fn cloud_external_backend_preserves_duplicate_key_and_value_error() {
         100,
     )
     .unwrap();
-    let backend = import_sst::Backend::new(domain.clone(), 960611).unwrap();
+    let backend =
+        import_sst::CloudIngestor::new(domain.clone(), Default::default(), vec![], 1, false, 0)
+            .unwrap();
     let id = uuid::Uuid::new_v4();
     let source = Arc::new(sort::engine::ExternalEngineAdapter::new(
         engine,

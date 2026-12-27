@@ -601,7 +601,7 @@ fn empty_chunk_map_runs_real_controller_bridge_and_populates_regions() {
             &self,
             _: &importer::LoadDataController,
             _: &std::path::Path,
-        ) -> Result<Arc<dyn astersql_lightning_backend::Backend>, String> {
+        ) -> Result<Arc<dyn importer::LocalImportBackend>, String> {
             unreachable!()
         }
         fn RegionSplitSizeKeys(&self) -> Result<(i64, i64), String> {

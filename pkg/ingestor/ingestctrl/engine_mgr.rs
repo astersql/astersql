@@ -74,6 +74,7 @@ pub trait ExternalEngine: Send + Sync {
 pub struct EngineManager {
     pub config: BackendConfig,
     store_helper: Arc<dyn StoreHelper>,
+    pub(crate) buffer_pool: Arc<crate::local::membuf::Pool>,
     engines: Mutex<HashMap<EngineId, Arc<Engine>>>,
     duplicate_data: Arc<Mutex<Vec<crate::KvPair>>>,
     key_adapter: Arc<dyn KeyAdapter>,
@@ -84,6 +85,7 @@ pub struct EngineManager {
 pub fn newEngineManager(
     config: BackendConfig,
     helper: Arc<dyn StoreHelper>,
+    buffer_pool: Arc<crate::local::membuf::Pool>,
 ) -> Result<EngineManager> {
     prepareSortDir(&config)?;
     let key_adapter: Arc<dyn KeyAdapter> = if config.duplicate_detection {
@@ -94,6 +96,7 @@ pub fn newEngineManager(
     Ok(EngineManager {
         config,
         store_helper: helper,
+        buffer_pool,
         engines: Mutex::new(HashMap::new()),
         duplicate_data: Arc::new(Mutex::new(Vec::new())),
         key_adapter,

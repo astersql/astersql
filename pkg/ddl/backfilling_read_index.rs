@@ -217,7 +217,7 @@ pub struct ReadIndexStepExecutor {
     /// 是否已完成初始化。
     initialized: bool,
     /// ingest 后端是否处于打开状态。
-    backend_open: bool,
+    pub(crate) backend_open: bool,
 }
 
 impl ReadIndexStepExecutor {
@@ -243,7 +243,7 @@ impl ReadIndexStepExecutor {
         }
     }
 
-    /// 初始化执行器：记录云存储 URI 并打开 ingest 后端。
+    /// 初始化执行器：仅本地排序打开 ingest 后端。
     /// URI 长度非零即视为启用云存储模式，与 Go 的 `len(uri) > 0` 一致。
     pub fn init(&mut self, cloud_storage_uri: impl Into<String>) -> Result<(), ReadIndexError> {
         self.cloud_storage_uri = cloud_storage_uri.into();
@@ -260,7 +260,7 @@ impl ReadIndexStepExecutor {
             )
             .map_err(ReadIndexError::LocalSortDisk)?;
         }
-        self.backend_open = true;
+        self.backend_open = !self.use_cloud_storage;
         self.initialized = true;
         Ok(())
     }
@@ -289,7 +289,7 @@ impl ReadIndexStepExecutor {
         if !self.initialized {
             return Err(ReadIndexError::NotInitialized);
         }
-        if !self.backend_open {
+        if !self.use_cloud_storage && !self.backend_open {
             return Err(ReadIndexError::BackendClosed);
         }
         if subtask.meta.row_start > subtask.meta.row_end {

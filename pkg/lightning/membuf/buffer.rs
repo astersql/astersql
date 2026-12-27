@@ -52,13 +52,15 @@ impl Allocator for stdAllocator {
 }
 
 /// Pool 对应 Go 的块池。Mutex<VecDeque<_>> 表达固定容量 channel 的并发 FIFO 缓存语义。
+// Iterator APIs take a mutable handle. Clones share the same synchronized block cache.
+#[derive(Clone)]
 pub struct Pool {
     /// 实际申请/释放块内存的分配器。
     allocator: Arc<dyn Allocator>,
     /// 每个固定块的字节数。
     blockSize: usize,
     /// 已归还、可复用的块缓存。
-    blockCache: Mutex<VecDeque<Vec<u8>>>,
+    blockCache: Arc<Mutex<VecDeque<Vec<u8>>>>,
     /// 缓存中最多保留的块数。
     blockCacheCapacity: usize,
     /// 可选的借用块总量限制器。
@@ -72,7 +74,7 @@ pub type Option = Box<dyn FnOnce(&mut Pool)>;
 pub fn WithBlockNum(num: usize) -> Option {
     Box::new(move |pool| {
         pool.blockCacheCapacity = num;
-        pool.blockCache = Mutex::new(VecDeque::with_capacity(num));
+        pool.blockCache = Arc::new(Mutex::new(VecDeque::with_capacity(num)));
     })
 }
 
@@ -97,7 +99,7 @@ pub fn NewPool(opts: Vec<Option>) -> Arc<Pool> {
     let mut pool = Pool {
         allocator: Arc::new(stdAllocator),
         blockSize: defaultBlockSize,
-        blockCache: Mutex::new(VecDeque::with_capacity(defaultPoolSize)),
+        blockCache: Arc::new(Mutex::new(VecDeque::with_capacity(defaultPoolSize))),
         blockCacheCapacity: defaultPoolSize,
         limiter: None,
     };

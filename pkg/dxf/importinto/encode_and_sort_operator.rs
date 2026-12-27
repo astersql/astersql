@@ -214,7 +214,7 @@ pub fn NewConfiguredEncodeSortFactoryWithQueryReceiver(
         if let Some(receiver) = &query_receiver {
             table_importer.SetSelectedChunkReceiver(receiver.clone());
         }
-        let keyspace = table_importer.GetKeySpace();
+        let keyspace = table_importer.Ingestor().GetKeySpace().to_vec();
         let indices = meta
             .Plan
             .DesiredTableInfo

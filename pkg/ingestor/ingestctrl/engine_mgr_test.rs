@@ -79,7 +79,12 @@ fn getBackendConfig() -> (BackendConfig, BackendDirectory) {
 pub fn TestEngineManager() {
     let (config, _directory) = getBackendConfig();
     let path = config.local_store_dir.clone();
-    let manager = newEngineManager(config, Arc::new(TestStoreHelper)).unwrap();
+    let manager = newEngineManager(
+        config,
+        Arc::new(TestStoreHelper),
+        crate::local::membuf::NewPool(vec![]),
+    )
+    .unwrap();
     let token = CancellationToken::default();
     let engine_id = EngineId::new();
     let engine = manager.openEngine(&token, engine_id, 96, 32).unwrap();
@@ -109,7 +114,12 @@ pub fn TestEngineManager() {
 pub fn open_engine_is_idempotent_for_an_existing_id() {
     let (config, _directory) = getBackendConfig();
     let path = config.local_store_dir.clone();
-    let manager = newEngineManager(config, Arc::new(TestStoreHelper)).unwrap();
+    let manager = newEngineManager(
+        config,
+        Arc::new(TestStoreHelper),
+        crate::local::membuf::NewPool(vec![]),
+    )
+    .unwrap();
     let token = CancellationToken::default();
     let engine_id = EngineId::new();
 
@@ -127,7 +137,12 @@ pub fn open_engine_is_idempotent_for_an_existing_id() {
 pub fn reset_missing_engine_is_a_noop() {
     let (config, _directory) = getBackendConfig();
     let path = config.local_store_dir.clone();
-    let manager = newEngineManager(config, Arc::new(TestStoreHelper)).unwrap();
+    let manager = newEngineManager(
+        config,
+        Arc::new(TestStoreHelper),
+        crate::local::membuf::NewPool(vec![]),
+    )
+    .unwrap();
 
     manager
         .resetEngine(&CancellationToken::default(), EngineId::new(), true)
@@ -143,7 +158,12 @@ pub fn reset_missing_engine_is_a_noop() {
 pub fn TestCleanupAllLocalEnginesLogsErrorOnly() {
     let (config, _directory) = getBackendConfig();
     let path = config.local_store_dir.clone();
-    let manager = newEngineManager(config, Arc::new(TestStoreHelper)).unwrap();
+    let manager = newEngineManager(
+        config,
+        Arc::new(TestStoreHelper),
+        crate::local::membuf::NewPool(vec![]),
+    )
+    .unwrap();
     let token = CancellationToken::default();
     manager.openEngine(&token, EngineId::new(), 64, 16).unwrap();
     manager.openEngine(&token, EngineId::new(), 64, 16).unwrap();
@@ -164,7 +184,12 @@ fn cross_process_engine_directories_are_isolated() {
     if std::env::var_os(CHILD_ENV).is_some() {
         let (config, _directory) = getBackendConfig();
         let path = config.local_store_dir.clone();
-        let manager = newEngineManager(config, Arc::new(TestStoreHelper)).unwrap();
+        let manager = newEngineManager(
+            config,
+            Arc::new(TestStoreHelper),
+            crate::local::membuf::NewPool(vec![]),
+        )
+        .unwrap();
         manager
             .openEngine(&CancellationToken::default(), EngineId::new(), 96, 32)
             .unwrap();

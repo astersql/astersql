@@ -52,7 +52,7 @@ impl TableImporterService for HostTableImporterService {
         &self,
         controller: &LoadDataController,
         sort_directory: &Path,
-    ) -> Result<Arc<dyn Backend>, String> {
+    ) -> Result<Arc<dyn crate::LocalImportBackend>, String> {
         self.Host.NewBackend(controller, sort_directory)
     }
     fn RegionSplitSizeKeys(&self) -> Result<(i64, i64), String> {
