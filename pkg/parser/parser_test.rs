@@ -584,6 +584,36 @@ pub fn test_error_msg() {
 }
 
 #[test]
+fn introduced_string_restore_roundtrip() {
+    let restore = |expr: &str| {
+        let stmt = parser::New()
+            .ParseOneStmt(&format!("SELECT {expr}"), "", "")
+            .unwrap();
+        let select = stmt
+            .as_any()
+            .downcast_ref::<parser_ast::SelectStmt>()
+            .unwrap();
+        parser_ast::sql_restore::restore_expr(select.Fields.Fields[0].Expr.as_ref().unwrap())
+            .unwrap()
+    };
+    for sql in [
+        "_UTF8MB4'NONE'",
+        "_LATIN1'O''Brien'",
+        r"_UTF8MB4'a\\b'",
+        "_UTF8MB4'001'",
+        "_UTF8MB4'NULL'",
+        "_UTF8MB4'?'",
+        "_UTF8MB4''",
+    ] {
+        assert_eq!(restore(sql), sql);
+    }
+    let policy = restore(
+        "CASE WHEN CURRENT_ROLE()='NONE' THEN MASK_PARTIAL(payload,1,0,'*') ELSE payload END",
+    );
+    assert_eq!(restore(&policy), policy);
+}
+
+#[test]
 /// GROUP_CONCAT SEPARATOR 字符集/排序规则。
 pub fn test_group_concat_separator_charset_collation() {
     for (sql, charset, collate, separator) in [

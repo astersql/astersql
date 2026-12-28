@@ -92,10 +92,11 @@ pub fn restore_expr(expr: &parser_ast::ExprNode) -> Result<String, String> {
             }
             Ok(restore_value_text(&value.text()))
         }
+        // The introducer already supplies the charset. Its payload is always a string.
         ExprKind::IntroducedValue { Value, Charset, .. } => Ok(format!(
-            "_{}{}",
+            "_{}'{}'",
             Charset.to_ascii_uppercase(),
-            restore_value_text(Value)
+            Value.replace('\\', "\\\\").replace('\'', "''")
         )),
         ExprKind::Column(col) => Ok(restore_column_name(col)),
         ExprKind::Variable { Name, .. } => Ok(format!("@{}", quote(Name))),

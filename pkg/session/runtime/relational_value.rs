@@ -112,6 +112,20 @@ pub(super) fn relational_expression_compare(
     right: &str,
     row: &HashMap<String, Option<String>>,
 ) -> std::cmp::Ordering {
+    relational_typed_compare(
+        left,
+        right,
+        relational_expression_is_string(left_expression, row),
+        relational_expression_is_string(right_expression, row),
+    )
+}
+
+pub(super) fn relational_typed_compare(
+    left: &str,
+    right: &str,
+    left_is_string: bool,
+    right_is_string: bool,
+) -> std::cmp::Ordering {
     // A VECTOR compared with its textual literal uses VECTOR semantics after
     // implicit conversion, rather than the generic string/numeric coercion.
     // This also preserves TiDB's dimension-first ordering.
@@ -124,8 +138,6 @@ pub(super) fn relational_expression_compare(
     {
         return left.Compare(&right).cmp(&0);
     }
-    let left_is_string = relational_expression_is_string(left_expression, row);
-    let right_is_string = relational_expression_is_string(right_expression, row);
     if left_is_string != right_is_string {
         return relational_numeric_prefix(left)
             .unwrap_or(0.0)
@@ -1641,6 +1653,7 @@ pub(super) fn relational_expression_value(
             super::pg_record::value(expression, row)
         }
         ast::ExprKind::Array { .. } => super::pg_array::value(expression, row),
+        ast::ExprKind::IntroducedValue { Value, .. } => Ok(Some(Value.clone())),
         ast::ExprKind::Value(value) => Ok(match &value.Datum {
             ast::ValueDatum::Null => None,
             ast::ValueDatum::Bool(value) => Some(if *value { "1" } else { "0" }.to_owned()),

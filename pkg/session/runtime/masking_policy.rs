@@ -1429,41 +1429,57 @@ impl ConcreteSession {
             }
             return Ok(());
         }
+        let select = node.as_any().downcast_ref::<ast::SelectStmt>();
+        let inputs_cache = std::cell::OnceCell::new();
+        let input_fields = |select: &ast::SelectStmt| {
+            inputs_cache
+                .get_or_init(|| self.relational_select_input_fields(select, &HashMap::new(), true))
+                .as_ref()
+                .map_err(Clone::clone)
+        };
         for (index, field) in result.result_fields.iter().enumerate() {
-            let origin = field.as_ref().and_then(|f| f.column_origin.as_ref());
+            let mut source = field.as_ref();
             let mut output_deps = reads
                 .projections
                 .first()
                 .and_then(|fields| fields.get(index))
                 .map(|columns| reads.expand(columns))
                 .unwrap_or_default();
-            let extremum = node
-                .as_any()
-                .downcast_ref::<ast::SelectStmt>()
+            let expression = select
                 .and_then(|s| s.Fields.Fields.get(index))
-                .and_then(|field| field.Expr.as_ref())
-                .and_then(|expr| match &expr.Kind {
-                    ast::ExprKind::AggregateFunction { Name, Args, .. }
-                        if matches!(Name.to_ascii_lowercase().as_str(), "min" | "max") =>
-                    {
-                        Args.first()
-                    }
-                    _ => None,
-                });
+                .and_then(|field| field.Expr.as_ref());
+            let extremum = expression.and_then(|expr| match &expr.Kind {
+                ast::ExprKind::AggregateFunction { Name, Args, .. }
+                    if matches!(Name.to_ascii_lowercase().as_str(), "min" | "max") =>
+                {
+                    Args.first()
+                }
+                _ => None,
+            });
             if let Some(arg) = extremum {
                 output_deps = reads.expand(&references(arg, false));
             }
             let projected = bound
                 .iter()
                 .any(|(_, col, _)| output_deps.contains(&col.Name.L));
+            // A derived column may share a protected label without reading it.
+            // Only recover missing origins for unambiguous, qualified projections.
+            if projected
+                && source.is_none_or(|f| f.column_origin.is_none())
+                && let Some(select) = select
+                && select.With.is_none()
+                && !reads.wildcard
+                && let Some(ast::ExprKind::Column(c)) = expression.map(|expr| &expr.Kind)
+                && !c.Table.L.is_empty()
+                && let Some(input) = input_fields(select)?
+                    .iter()
+                    .find(|f| f.table_as_name.L == c.Table.L && f.column_as_name.L == c.Name.L)
+            {
+                source = Some(input);
+            }
             if projected
                 && extremum.is_none()
-                && let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>()
-                && let Some(expr) = select
-                    .Fields
-                    .Fields
-                    .get(index)
-                    .and_then(|field| field.Expr.as_ref())
+                && let (Some(select), Some(expr)) = (select, expression)
                 && !matches!(expr.Kind, ast::ExprKind::Column(_))
             {
                 use ast::Node;
@@ -1479,7 +1495,7 @@ impl ConcreteSession {
                         "masking policy cannot be preserved through mutable expression",
                     ));
                 }
-                let sources = self.relational_select_source_fields(select)?;
+                let sources = input_fields(select)?;
                 // Match each qualified reference against its own relation, even
                 // when a second input exposes a column with the same name.
                 let referenced = sources
@@ -1550,12 +1566,13 @@ impl ConcreteSession {
                 }
                 continue;
             }
+            let origin = source.and_then(|f| f.column_origin.as_ref());
             let candidates = bound
                 .iter()
                 .filter(|(id, col, _)| {
                     if let Some(origin) = origin {
                         return *id == origin.table_id
-                            && field.as_ref().is_some_and(|f| f.column.ID == col.ID);
+                            && source.is_some_and(|f| f.column.ID == col.ID);
                     }
                     output_deps.contains(&col.Name.L)
                         || reads.wildcard

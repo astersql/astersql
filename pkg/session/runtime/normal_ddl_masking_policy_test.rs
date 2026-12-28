@@ -3930,6 +3930,23 @@ fn masking_planned_kv_select_applies_policy_to_projected_column() {
 }
 
 #[test]
+fn masking_computed_policy_rebinds_restored_role_literal() {
+    use astersql_parser_ast::ExprKind;
+
+    let f = Fixture::new();
+    let session = super::ConcreteSession::new(f.domain.clone());
+    let sql = "CASE WHEN CURRENT_ROLE()=_UTF8MB4'NONE' THEN MASK_PARTIAL(`payload`,1,0,_UTF8MB4'*') ELSE `payload` END";
+    let expr = session.session_policy(sql).unwrap();
+    assert!(matches!(expr.Kind, ExprKind::Function { FnName, .. } if FnName.L == "mask_partial"));
+    session
+        .active_roles
+        .borrow_mut()
+        .push(astersql_privilege_privileges::RoleIdentity::new("r", "%"));
+    let expr = session.session_policy(sql).unwrap();
+    assert!(matches!(expr.Kind, ExprKind::Column(col) if col.Name.L == "payload"));
+}
+
+#[test]
 fn masking_computed_projection_and_session_branch_rebind() {
     let f = Fixture::new();
     let _service = install_service(&f);
@@ -4023,17 +4040,19 @@ fn masking_rejects_unsafe_results_before_evaluation_and_masks_predicate_values()
             [expected]
         );
     }
-    for (left, found) in [("payload", false), ("'XXXXXX'", true)] {
-        let query = format!(
-            "SELECT id FROM test.normal_ddl_target WHERE {left}=(SELECT payload FROM test.normal_ddl_target WHERE id=1)"
-        );
-        assert_eq!(
-            session.execute(&query).unwrap()[0]
-                .Next()
-                .unwrap()
-                .is_some(),
-            found
-        );
+    let subquery = "(SELECT payload FROM test.normal_ddl_target WHERE id=1)";
+    for (left, found) in [("payload", false), ("'XXXXXX'", true), ("'other'", false)] {
+        for predicate in [format!("{left}={subquery}"), format!("{subquery}={left}")] {
+            let query = format!("SELECT id FROM test.normal_ddl_target WHERE {predicate}");
+            assert_eq!(
+                session.execute(&query).unwrap()[0]
+                    .Next()
+                    .unwrap()
+                    .is_some(),
+                found,
+                "{query}"
+            );
+        }
     }
 }
 #[test]
@@ -4147,5 +4166,10 @@ fn masking_tracks_cte_aliases_and_qualified_join_sources() {
     assert_eq!(
         session.execute(query).unwrap()[0].Next().unwrap().unwrap(),
         ["XXXXXX", "1"]
+    );
+    let query = "SELECT a.payload, b.v FROM test.normal_ddl_target a JOIN (SELECT id, payload AS v FROM test.normal_ddl_target) b ON a.id=b.id";
+    assert_eq!(
+        session.execute(query).unwrap()[0].Next().unwrap().unwrap(),
+        ["XXXXXX", "XXXXXX"]
     );
 }

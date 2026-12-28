@@ -1156,6 +1156,26 @@ impl ConcreteSession {
             .unwrap_or_else(|| Err(SessionError::new("subquery query is unavailable")))
     }
 
+    // Keep the projection's string marker after masking. Treating a scalar
+    // subquery as numeric can make two unrelated strings compare equal.
+    fn scalar_subquery_operand(
+        &self,
+        expression: &ast::ExprNode,
+        row: &HashMap<String, Option<String>>,
+    ) -> SessionResult<(Option<String>, bool)> {
+        let result = self.execute_relational_subquery(expression, row)?;
+        if result.rows.len() > 1 {
+            return Err(SessionError::new("Subquery returns more than 1 row"));
+        }
+        let Some((result_row, column)) = result.rows.first().zip(result.columns.first()) else {
+            return Ok((None, false));
+        };
+        Ok((
+            result_row.get(column).cloned().flatten(),
+            result_row.contains_key(&relational_string_column_marker(column)),
+        ))
+    }
+
     pub(super) fn relational_aggregate_value(
         &self,
         name: &str,
@@ -2777,19 +2797,9 @@ impl ConcreteSession {
                 group_rows
                     .ok_or_else(|| SessionError::new("aggregate expression has no input group"))?,
             ),
-            ast::ExprKind::Subquery { .. } => {
-                let result = self.execute_relational_subquery(expression, row)?;
-                if result.rows.len() > 1 {
-                    return Err(SessionError::new("Subquery returns more than 1 row"));
-                }
-                let Some(result_row) = result.rows.first() else {
-                    return Ok(None);
-                };
-                let Some(column) = result.columns.first() else {
-                    return Ok(None);
-                };
-                Ok(result_row.get(column).cloned().unwrap_or(None))
-            }
+            ast::ExprKind::Subquery { .. } => self
+                .scalar_subquery_operand(expression, row)
+                .map(|(value, _)| value),
             ast::ExprKind::CompareSubquery { Op, L, R, All } => {
                 let left = self.relational_query_expression_value(L, row, group_rows)?;
                 let result = self.execute_relational_subquery(R, row)?;
@@ -3482,8 +3492,19 @@ impl ConcreteSession {
                     "=" | "==" | "!=" | "<>" | ">" | ">=" | "<" | "<="
                 ) =>
             {
-                let left = self.relational_query_expression_value(L, row, group_rows)?;
-                let right = self.relational_query_expression_value(R, row, group_rows)?;
+                let operand = |expr: &ast::ExprNode| {
+                    if matches!(expr.Kind, ast::ExprKind::Subquery { .. })
+                        && self.sql_dialect() == ast::SqlDialect::MySQL
+                    {
+                        return self.scalar_subquery_operand(expr, row);
+                    }
+                    Ok((
+                        self.relational_query_expression_value(expr, row, group_rows)?,
+                        relational_expression_is_string(expr, row),
+                    ))
+                };
+                let (left, left_string) = operand(L)?;
+                let (right, right_string) = operand(R)?;
                 let compared = left.as_deref().zip(right.as_deref()).map(|(left, right)| {
                     let ordering = if self.sql_dialect() == ast::SqlDialect::MySQL
                         && matches!(Op.as_str(), "=" | "==")
@@ -3500,12 +3521,10 @@ impl ConcreteSession {
                                 right_bytes.as_deref().unwrap_or_else(|| right.as_bytes()),
                             )
                             .cmp(&0)
-                    } else if relational_expression_is_string(L, row)
-                        && relational_expression_is_string(R, row)
-                    {
+                    } else if left_string && right_string {
                         left.cmp(right)
                     } else {
-                        relational_expression_compare(L, R, left, right, row)
+                        relational_typed_compare(left, right, left_string, right_string)
                     };
                     match Op.as_str() {
                         "=" | "==" => ordering.is_eq(),
@@ -5975,16 +5994,17 @@ impl ConcreteSession {
         source_node: &ast::ResultSetNode,
         fields: &mut Vec<ConcreteResultField>,
         ctes: &HashMap<String, Vec<ConcreteResultField>>,
+        keep_derived_origin: bool,
     ) -> SessionResult<()> {
         let source = match source_node {
             ast::ResultSetNode::TableSource(source) => source,
             ast::ResultSetNode::Join(join) => {
                 self.validate_pg_function_join(join)?;
                 if let Some(left) = join.Left.as_deref() {
-                    self.append_relational_source_fields(left, fields, ctes)?;
+                    self.append_relational_source_fields(left, fields, ctes, keep_derived_origin)?;
                 }
                 if let Some(right) = join.Right.as_deref() {
-                    self.append_relational_source_fields(right, fields, ctes)?;
+                    self.append_relational_source_fields(right, fields, ctes, keep_derived_origin)?;
                 }
                 return Ok(());
             }
@@ -6018,7 +6038,9 @@ impl ConcreteSession {
                 }
             }
             for field in &mut derived_fields {
-                field.column_origin = None;
+                if !keep_derived_origin {
+                    field.column_origin = None;
+                }
                 if self.sql_dialect() == ast::SqlDialect::PostgreSQL
                     || field.column.FieldType.PostgreSQLTextOid() == Some(1042)
                 {
@@ -6102,20 +6124,38 @@ impl ConcreteSession {
         self.relational_select_source_fields_with_ctes(select, &HashMap::new())
     }
 
-    fn relational_select_source_fields_with_ctes(
+    /// Input columns retain their table identities for qualified masking expressions.
+    pub(super) fn relational_select_input_fields(
         &self,
         select: &ast::SelectStmt,
         ctes: &HashMap<String, Vec<ConcreteResultField>>,
+        keep_derived_origin: bool,
     ) -> SessionResult<Vec<ConcreteResultField>> {
         let mut fields = Vec::new();
         if let Some(from) = select.From.as_ref() {
             self.validate_pg_function_join(&from.TableRefs)?;
             if let Some(left) = from.TableRefs.Left.as_deref() {
-                self.append_relational_source_fields(left, &mut fields, ctes)?;
+                self.append_relational_source_fields(left, &mut fields, ctes, keep_derived_origin)?;
             }
             if let Some(right) = from.TableRefs.Right.as_deref() {
-                self.append_relational_source_fields(right, &mut fields, ctes)?;
+                self.append_relational_source_fields(
+                    right,
+                    &mut fields,
+                    ctes,
+                    keep_derived_origin,
+                )?;
             }
+        }
+        Ok(fields)
+    }
+
+    fn relational_select_source_fields_with_ctes(
+        &self,
+        select: &ast::SelectStmt,
+        ctes: &HashMap<String, Vec<ConcreteResultField>>,
+    ) -> SessionResult<Vec<ConcreteResultField>> {
+        let mut fields = self.relational_select_input_fields(select, ctes, false)?;
+        if let Some(from) = select.From.as_ref() {
             // Only the directly bound base-table case is admitted here.
             // Join/derived output lineage keeps its previous unknown origin;
             // do not infer a physical source for coalesced USING expressions.
@@ -7964,22 +8004,8 @@ impl ConcreteSession {
                         // A qualified projection selects one physical column even
                         // through a join. Recover its existing bound origin, while
                         // leaving derived and unqualified USING outputs unknown.
-                        let mut bound_fields = Vec::new();
-                        if let Some(from) = &select.From {
-                            for source in [
-                                from.TableRefs.Left.as_deref(),
-                                from.TableRefs.Right.as_deref(),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            {
-                                self.append_relational_source_fields(
-                                    source,
-                                    &mut bound_fields,
-                                    &ctes,
-                                )?;
-                            }
-                        }
+                        let bound_fields =
+                            self.relational_select_input_fields(select, &ctes, false)?;
                         result_field.column_origin = bound_fields
                             .iter()
                             .find(|field| {
